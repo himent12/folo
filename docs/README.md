@@ -14,7 +14,8 @@ code's own map is [crates/README.md](../crates/README.md) and the README in each
 | [CLOUD](CLOUD.md) | How do I train on a rented GPU (RunPod) or another FOLO server, and how are instances never left behind? |
 | [BENCH](BENCH.md) | How do I build a vision benchmark from my own images and score any model on it? |
 
-The examples are worked runs: [shapes](../examples/shapes/README.md) (the convergence test) and
+The examples are worked runs: [shapes](../examples/shapes/README.md) (the convergence test),
+[world-arena](../examples/world-arena/README.md) (the world-model walkthrough), and
 [coco](../examples/coco/README.md) (pretraining on COCO 2017).
 
 ## Drive FOLO from an agent or a program
@@ -46,6 +47,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [NN](NN.md) | What do folo-nn's layers, init, optimizers, LR schedules, EMA and `.folo` IO do? |
 | [DATA](DATA.md) | How are YOLO and COCO datasets read, checked, converted, augmented and loaded? |
 | [VISION](VISION.md) | Where in folo-vision do the model, loss, assigner, trainer and predictor live, and how do they fit? |
+| [WORLD](WORLD.md) | How do FOLO's flow-matching world models (`folo-world`), ODE rollout engine, trainer and evaluator work? |
 | [MODEL](MODEL.md) | What exactly is the detector: blocks, head, loss, assigner, training recipe, inference path (the normative spec)? |
 | [METRICS](METRICS.md) | How are mAP, precision, recall and the confusion matrix computed, and how do they match pycocotools? |
 | [FORMAT](FORMAT.md) | What is in a `.folo` weights or checkpoint file? |

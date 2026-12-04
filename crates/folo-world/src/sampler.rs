@@ -1,0 +1,320 @@
+//! Device-resident Rectified Flow ODE integrators ([`OdeSolver::Euler`], [`OdeSolver::Midpoint`],
+//! [`OdeSolver::Heun`]) with optional classifier-free guidance (CFG) and zero host-to-device uploads inside
+//! the ODE loop so multi-step integration compiles into a single [`folo_gpu::ForwardPlans::run_many`] plan.
+
+use folo_api::WorldOdeSolver;
+use folo_core::rng::Rng;
+use folo_core::{DType, Device, Tensor};
+use serde::{Deserialize, Serialize};
+
+use crate::config::WorldActionConfig;
+use crate::error::{Result, WorldError};
+use crate::model::{VelocityOutput, WorldModel};
+
+/// Explicit ODE solver for integrating `dx/dt = v_theta(x, context, t, tau, action)` from `t = 0` to `1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OdeSolver {
+    /// First-order explicit Euler (`1` NFE per step).
+    #[default]
+    Euler,
+    /// Second-order explicit midpoint (`2` NFE per step).
+    Midpoint,
+    /// Second-order Heun predictor-corrector (`2` NFE per step).
+    Heun,
+}
+
+impl OdeSolver {
+    /// Numeric tag suitable for [`folo_gpu::ForwardPlans`] keys.
+    pub const fn plan_tag(self) -> u64 {
+        match self {
+            Self::Euler => 0,
+            Self::Midpoint => 1,
+            Self::Heun => 2,
+        }
+    }
+
+    /// Convert from the wire [`WorldOdeSolver`] enum.
+    pub fn from_api(solver: WorldOdeSolver) -> Result<Self> {
+        match solver {
+            WorldOdeSolver::Euler => Ok(Self::Euler),
+            WorldOdeSolver::Midpoint => Ok(Self::Midpoint),
+            WorldOdeSolver::Heun => Ok(Self::Heun),
+            WorldOdeSolver::Unknown => Err(WorldError::Invalid("unsupported WorldOdeSolver::Unknown".into())),
+        }
+    }
+
+    /// Convert to the wire [`WorldOdeSolver`] enum.
+    pub const fn to_api(self) -> WorldOdeSolver {
+        match self {
+            Self::Euler => WorldOdeSolver::Euler,
+            Self::Midpoint => WorldOdeSolver::Midpoint,
+            Self::Heun => WorldOdeSolver::Heun,
+        }
+    }
+}
+
+/// Configuration for [`sample_next_frame`] and [`sample_next_frame_from_noise`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampleConfig {
+    /// ODE integrator.
+    pub solver: OdeSolver,
+    /// Number of integration steps (`>= 1`).
+    pub num_steps: usize,
+    /// Classifier-free guidance scale (`1.0` disables CFG; `> 1.0` amplifies action conditioning).
+    pub cfg_scale: f32,
+    /// Context noise conditioning scalar `tau` passed during inference (typically `0.0`).
+    pub context_noise_level: f32,
+    /// Clamp the integrated frame to `[-1.0, 1.0]` after the final ODE step.
+    pub clamp_output: bool,
+}
+
+impl Default for SampleConfig {
+    fn default() -> Self {
+        Self {
+            solver: OdeSolver::Euler,
+            num_steps: 4,
+            cfg_scale: 1.0,
+            context_noise_level: 0.0,
+            clamp_output: true,
+        }
+    }
+}
+
+impl SampleConfig {
+    /// Construct a [`SampleConfig`] with `solver` and `num_steps`.
+    pub fn new(solver: OdeSolver, num_steps: usize) -> Self {
+        Self { solver, num_steps, ..Self::default() }
+    }
+
+    /// Set the CFG scale (`1.0` disables CFG).
+    pub fn with_cfg_scale(mut self, cfg_scale: f32) -> Self {
+        self.cfg_scale = cfg_scale;
+        self
+    }
+
+    /// Set the inference context noise conditioning level `tau`.
+    pub fn with_context_noise_level(mut self, tau: f32) -> Self {
+        self.context_noise_level = tau;
+        self
+    }
+
+    /// Validate all fields.
+    pub fn validate(&self) -> Result<()> {
+        if self.num_steps == 0 {
+            return Err(WorldError::Invalid("SampleConfig::num_steps must be >= 1".into()));
+        }
+        if !self.cfg_scale.is_finite() || self.cfg_scale < 0.0 {
+            return Err(WorldError::Invalid(format!(
+                "SampleConfig::cfg_scale must be finite and >= 0.0, got {}",
+                self.cfg_scale
+            )));
+        }
+        if !self.context_noise_level.is_finite() || !(0.0..=1.0).contains(&self.context_noise_level) {
+            return Err(WorldError::Invalid(format!(
+                "SampleConfig::context_noise_level must be finite and in [0.0, 1.0], got {}",
+                self.context_noise_level
+            )));
+        }
+        Ok(())
+    }
+
+    /// True if classifier-free guidance requires an unconditioned pass.
+    #[inline]
+    pub fn uses_cfg(&self) -> bool {
+        (self.cfg_scale - 1.0).abs() > 1e-6
+    }
+}
+
+/// Device-resident output of one ODE sampling pass.
+#[derive(Debug, Clone)]
+pub struct SampleOutput {
+    /// Sampled next frame `[B, 3, H, W]` in `[-1.0, 1.0]`.
+    pub frame: Tensor,
+    /// Optional symlog reward `[B, 1]` from the final conditioned evaluation.
+    pub reward: Option<Tensor>,
+    /// Optional 2-class done logits `[B, 2]` from the final conditioned evaluation.
+    pub done_logits: Option<Tensor>,
+}
+
+/// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident
+/// Gaussian noise `z0` (`[B, 3, H, W]`).
+///
+/// Performs **zero host-to-device uploads**: timestep scalars `t_k`, context noise `tau`, and optional CFG
+/// null actions are filled purely via device kernels (`Tensor::full_with` / `Tensor::zeros_with`), making
+/// the entire multi-step integration directly recordable inside a single [`folo_gpu::ForwardPlans::run_many`].
+pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
+    model: &W,
+    context: &Tensor,
+    action: &Tensor,
+    z0: &Tensor,
+    cfg: &SampleConfig,
+) -> Result<SampleOutput> {
+    cfg.validate()?;
+    let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
+        WorldError::Invalid(format!("sample_next_frame: z0 must be [B, 3, H, W], got {:?}", z0.dims()))
+    })?;
+    if cz != 3 {
+        return Err(WorldError::Invalid(format!("sample_next_frame: z0 must have 3 channels, got {cz}")));
+    }
+    let (bc, _, hc, wc) = context.dims4().map_err(|_| {
+        WorldError::Invalid(format!(
+            "sample_next_frame: context must be [B, 3*L, H, W], got {:?}",
+            context.dims()
+        ))
+    })?;
+    if (bc, hc, wc) != (b, hz, wz) {
+        return Err(WorldError::Invalid(format!(
+            "sample_next_frame: z0 [{b}, 3, {hz}, {wz}] incompatible with context [{bc}, _, {hc}, {wc}]"
+        )));
+    }
+
+    let device = z0.device();
+    let dtype = z0.dtype();
+    let dt = 1.0f32 / (cfg.num_steps as f32);
+    let tau = Tensor::full_with([b], cfg.context_noise_level as f64, dtype, device)?;
+    let null_action =
+        if cfg.uses_cfg() { Some(make_null_action(&model.config().action, b, dtype, device)?) } else { None };
+
+    let mut x = z0.clone();
+    let mut last_reward = None;
+    let mut last_done = None;
+
+    for step in 0..cfg.num_steps {
+        let t0 = (step as f32) * dt;
+        let t0_tensor = Tensor::full_with([b], t0 as f64, dtype, device)?;
+
+        match cfg.solver {
+            OdeSolver::Euler => {
+                let out = eval_velocity(
+                    model,
+                    &x,
+                    context,
+                    &t0_tensor,
+                    &tau,
+                    action,
+                    null_action.as_ref(),
+                    cfg.cfg_scale,
+                )?;
+                x = x.add(&out.velocity.mul_scalar(dt)?)?;
+                last_reward = out.reward;
+                last_done = out.done_logits;
+            }
+            OdeSolver::Midpoint => {
+                let out1 = eval_velocity(
+                    model,
+                    &x,
+                    context,
+                    &t0_tensor,
+                    &tau,
+                    action,
+                    null_action.as_ref(),
+                    cfg.cfg_scale,
+                )?;
+                let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
+                let t_mid = Tensor::full_with([b], (t0 + 0.5 * dt) as f64, dtype, device)?;
+                let out2 = eval_velocity(
+                    model,
+                    &x_mid,
+                    context,
+                    &t_mid,
+                    &tau,
+                    action,
+                    null_action.as_ref(),
+                    cfg.cfg_scale,
+                )?;
+                x = x.add(&out2.velocity.mul_scalar(dt)?)?;
+                last_reward = out2.reward;
+                last_done = out2.done_logits;
+            }
+            OdeSolver::Heun => {
+                let out1 = eval_velocity(
+                    model,
+                    &x,
+                    context,
+                    &t0_tensor,
+                    &tau,
+                    action,
+                    null_action.as_ref(),
+                    cfg.cfg_scale,
+                )?;
+                let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
+                if step + 1 < cfg.num_steps {
+                    let t1 = ((step + 1) as f32) * dt;
+                    let t1_tensor = Tensor::full_with([b], t1 as f64, dtype, device)?;
+                    let out2 = eval_velocity(
+                        model,
+                        &x_pred,
+                        context,
+                        &t1_tensor,
+                        &tau,
+                        action,
+                        null_action.as_ref(),
+                        cfg.cfg_scale,
+                    )?;
+                    let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
+                    x = x.add(&v_avg)?;
+                    last_reward = out2.reward;
+                    last_done = out2.done_logits;
+                } else {
+                    // Final Heun step finishes at t = 1 via explicit Euler (standard EDM Alg. 1).
+                    x = x_pred;
+                    last_reward = out1.reward;
+                    last_done = out1.done_logits;
+                }
+            }
+        }
+    }
+
+    let frame = if cfg.clamp_output { x.clamp(-1.0, 1.0)? } else { x };
+    Ok(SampleOutput { frame, reward: last_reward, done_logits: last_done })
+}
+
+/// Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`) and
+/// [`sample_next_frame_from_noise`].
+pub fn sample_next_frame<W: WorldModel + ?Sized>(
+    model: &W,
+    context: &Tensor,
+    action: &Tensor,
+    cfg: &SampleConfig,
+    rng: &mut Rng,
+) -> Result<SampleOutput> {
+    let (b, _, h, w) = context.dims4().map_err(|_| {
+        WorldError::Invalid(format!(
+            "sample_next_frame: context must be [B, 3*L, H, W], got {:?}",
+            context.dims()
+        ))
+    })?;
+    let z0 = Tensor::randn_on([b, 3, h, w], 0.0, 1.0, context.dtype(), context.device(), rng)?;
+    sample_next_frame_from_noise(model, context, action, &z0, cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_velocity<W: WorldModel + ?Sized>(
+    model: &W,
+    x: &Tensor,
+    context: &Tensor,
+    t: &Tensor,
+    tau: &Tensor,
+    action: &Tensor,
+    null_action: Option<&Tensor>,
+    cfg_scale: f32,
+) -> Result<VelocityOutput> {
+    let cond = model.predict_velocity(x, context, t, tau, action)?;
+    let Some(null_act) = null_action else {
+        return Ok(cond);
+    };
+    let uncond = model.predict_velocity(x, context, t, tau, null_act)?;
+    let guided = uncond.velocity.add(&cond.velocity.sub(&uncond.velocity)?.mul_scalar(cfg_scale)?)?;
+    Ok(VelocityOutput { velocity: guided, reward: cond.reward, done_logits: cond.done_logits })
+}
+
+fn make_null_action(cfg: &WorldActionConfig, batch: usize, dtype: DType, device: Device) -> Result<Tensor> {
+    Ok(match *cfg {
+        WorldActionConfig::Discrete { num_actions } => {
+            Tensor::full_with([batch], num_actions as f64, DType::U32, device)?
+        }
+        WorldActionConfig::Continuous { dim } => Tensor::zeros_with([batch, dim], dtype, device)?,
+    })
+}

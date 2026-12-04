@@ -1,0 +1,271 @@
+//! Unit & integration tests for `FlowWorldModel`, `WorldModelConfig`, `SpatialCodec`, `symlog`/`symexp`,
+//! `OdeSolver` (`Euler`/`Midpoint`/`Heun`), CFG guidance, gradient checkpointing, and `RolloutEngine`.
+
+use folo_core::rng::Rng;
+use folo_core::{DType, Device, Tensor, no_grad};
+use folo_data::Image;
+use folo_data::world::Action;
+use folo_nn::Module;
+use folo_world::{
+    FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver, PixelIdentityCodec, RolloutEngine,
+    SampleConfig, SpatialCodec, WorldActionConfig, WorldModel, WorldModelConfig, WorldScale,
+    image_to_neg_one_tensor, neg_one_tensor_to_image, sample_next_frame_from_noise, symexp, symexp_f32,
+    symlog, symlog_f32,
+};
+
+fn f32s(t: &Tensor) -> Vec<f32> {
+    t.to_vec::<f32>().unwrap()
+}
+
+fn bits(t: &Tensor) -> Vec<u32> {
+    f32s(t).into_iter().map(f32::to_bits).collect()
+}
+
+fn assert_close(got: &[f32], want: &[f32], atol: f32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+        assert!((a - b).abs() <= atol, "{label}[{i}]: got {a}, want {b} (atol {atol})");
+    }
+}
+
+#[test]
+fn config_serde_roundtrip_and_validation() {
+    let cfg =
+        WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 })
+            .with_reward_done(true)
+            .with_grad_checkpoint(true);
+    cfg.validate().unwrap();
+
+    let json = serde_json::to_string(&cfg).unwrap();
+    let back: WorldModelConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, cfg);
+
+    // Invalid configs must fail cleanly.
+    let mut bad_ctx = cfg.clone();
+    bad_ctx.context_len = 0;
+    assert!(bad_ctx.validate().is_err());
+
+    let mut bad_size = cfg.clone();
+    bad_size.image_size = [30, 32];
+    assert!(bad_size.validate().is_err());
+
+    let mut bad_act = cfg.clone();
+    bad_act.action = WorldActionConfig::Discrete { num_actions: 0 };
+    assert!(bad_act.validate().is_err());
+
+    let mut bad_noise = cfg.clone();
+    bad_noise.max_context_noise = 1.5;
+    assert!(bad_noise.validate().is_err());
+
+    let mut bad_grid = cfg.clone();
+    bad_grid.max_grid_hw = 4;
+    assert!(bad_grid.validate().is_err());
+}
+
+#[test]
+fn scales_shapes_param_counts_and_zero_init() {
+    let mut rng = Rng::seed(1);
+    let mut prev_params = 0usize;
+
+    for scale in [WorldScale::TinyTest, WorldScale::Nano, WorldScale::Small, WorldScale::Medium] {
+        let cfg = WorldModelConfig::new(scale, [32, 32], 2, WorldActionConfig::Discrete { num_actions: 5 })
+            .with_reward_done(scale == WorldScale::TinyTest);
+        let model = FlowWorldModel::new(cfg, &mut rng).unwrap();
+        let params = model.num_parameters();
+        assert!(params > prev_params, "{scale:?}: params {params} did not grow over {prev_params}");
+        prev_params = params;
+
+        // Run a small 16x16 forward pass on all scales to verify shapes and zero-init velocity.
+        let _g = no_grad();
+        let x_t = Tensor::randn([1, 3, 16, 16], 0.0, 1.0, &mut rng);
+        let ctx = Tensor::randn([1, 6, 16, 16], 0.0, 1.0, &mut rng);
+        let t = Tensor::from_slice(&[0.5f32], [1]).unwrap();
+        let tau = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+        let act = Tensor::from_slice(&[2u32], [1]).unwrap();
+
+        let out = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
+        assert_eq!(out.velocity.dims(), &[1, 3, 16, 16]);
+        // Zero-init `out_conv` yields exact copy-last velocity `(c_last - x_t) / (1 - t)` at init.
+        let c_last = ctx.narrow(1, 3, 3).unwrap();
+        let want_v = c_last.sub(&x_t).unwrap().div_scalar(0.5).unwrap();
+        assert_close(&f32s(&out.velocity), &f32s(&want_v), 1e-5, &format!("{scale:?} zero-init velocity"));
+        if scale == WorldScale::TinyTest {
+            assert_eq!(out.reward.as_ref().unwrap().dims(), &[1, 1]);
+            assert_eq!(out.done_logits.as_ref().unwrap().dims(), &[1, 2]);
+        } else {
+            assert!(out.reward.is_none() && out.done_logits.is_none());
+        }
+    }
+}
+
+#[test]
+fn gradient_flow_discrete_continuous_and_checkpoint_parity() {
+    let mut rng = Rng::seed(42);
+    for (act_cfg, act_tensor) in [
+        (WorldActionConfig::Discrete { num_actions: 4 }, Tensor::from_slice(&[1u32, 3], [2]).unwrap()),
+        (
+            WorldActionConfig::Continuous { dim: 2 },
+            Tensor::from_slice(&[0.5f32, -0.25, -0.8, 0.4], [2, 2]).unwrap(),
+        ),
+    ] {
+        let cfg =
+            WorldModelConfig::new(WorldScale::TinyTest, [16, 16], 2, act_cfg.clone()).with_reward_done(true);
+        let mut model = FlowWorldModel::new(cfg, &mut Rng::seed(7)).unwrap();
+        // Perturb zero-init out_conv slightly so non-zero velocity gradients flow into every upstream layer.
+        {
+            let _g = no_grad();
+            for (name, p) in model.named_parameters() {
+                if name.starts_with("out_conv.") {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.05, &mut rng)).unwrap();
+                }
+            }
+        }
+
+        let x1 = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng);
+        let ctx = Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng);
+        let rew = Tensor::from_slice(&[1.5f32, -0.5], [2]).unwrap();
+        let done = Tensor::from_slice(&[0u8, 1], [2]).unwrap();
+        let obj = FlowObjective::new(FlowObjectiveConfig {
+            context_noise_prob: 0.5,
+            cfg_drop_prob: 0.0,
+            ..FlowObjectiveConfig::default()
+        })
+        .unwrap();
+
+        let loss_no_ckpt = obj
+            .compute_loss(&model, &x1, &ctx, &act_tensor, Some(&rew), Some(&done), &mut Rng::seed(123))
+            .unwrap();
+        let grads_no_ckpt = loss_no_ckpt.total.backward().unwrap();
+
+        // Every trainable parameter (except unused discrete embeddings) must receive a finite gradient.
+        for (name, p) in model.named_parameters() {
+            let g = grads_no_ckpt
+                .get(&p)
+                .unwrap_or_else(|| panic!("missing gradient for `{name}` ({act_cfg:?})"));
+            let vals = f32s(g);
+            assert!(vals.iter().all(|v| v.is_finite()), "non-finite grad in `{name}`");
+        }
+
+        // Enabling `grad_checkpoint = true` must match non-checkpointed loss and gradients tightly.
+        model.set_grad_checkpoint(true);
+        let loss_ckpt = obj
+            .compute_loss(&model, &x1, &ctx, &act_tensor, Some(&rew), Some(&done), &mut Rng::seed(123))
+            .unwrap();
+        assert!((loss_ckpt.total_value - loss_no_ckpt.total_value).abs() < 1e-6);
+        let grads_ckpt = loss_ckpt.total.backward().unwrap();
+        for (name, p) in model.named_parameters() {
+            assert_close(
+                &f32s(grads_ckpt.get(&p).unwrap()),
+                &f32s(grads_no_ckpt.get(&p).unwrap()),
+                1e-5,
+                &format!("ckpt grad {name}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn spatial_codec_and_symlog_roundtrips() {
+    let codec = PixelIdentityCodec;
+    assert_eq!((codec.latent_channels(), codec.spatial_downsample()), (3, 1));
+    let pixels =
+        Tensor::from_slice(&[0.0f32, 0.25, 0.5, 0.75, 1.0, 0.1, 0.2, 0.8, 0.9, 0.3, 0.6, 0.4], [1, 3, 2, 2])
+            .unwrap();
+    let lat = codec.encode(&pixels).unwrap();
+    let back = codec.decode(&lat).unwrap();
+    assert_close(&f32s(&back), &f32s(&pixels), 1e-6, "PixelIdentityCodec");
+
+    // Image <-> [-1, 1] tensor round-trip must be exact for every u8 value.
+    let img = Image { width: 16, height: 16, data: (0..(16 * 16 * 3)).map(|i| (i % 256) as u8).collect() };
+    let t = image_to_neg_one_tensor(&img, Device::Cpu, DType::F32).unwrap();
+    let img_back = neg_one_tensor_to_image(&t).unwrap();
+    assert_eq!(img_back, img);
+
+    // symlog / symexp round-trip across orders of magnitude (scalar & tensor).
+    let raw = [-1000.0f32, -10.5, -1.0, -0.01, 0.0, 0.01, 1.0, 10.5, 1000.0];
+    for &x in &raw {
+        let y = symlog_f32(x);
+        let z = symexp_f32(y);
+        assert!((z - x).abs() <= 1e-4 * x.abs().max(1.0), "scalar symlog({x}) -> {y} -> {z}");
+    }
+    let xt = Tensor::from_slice(&raw, [raw.len()]).unwrap();
+    let yt = symlog(&xt).unwrap();
+    let zt = symexp(&yt).unwrap();
+    for (i, (&x, &z)) in raw.iter().zip(f32s(&zt).iter()).enumerate() {
+        assert!((z - x).abs() <= 1e-3 * x.abs().max(1.0), "tensor symlog[{i}] ({x} -> {z})");
+    }
+}
+
+#[test]
+fn ode_solvers_cfg_and_rollout_fork_determinism() {
+    let mut rng = Rng::seed(99);
+    let cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_reward_done(true);
+    let model = FlowWorldModel::new(cfg, &mut rng).unwrap();
+    // Non-zero output weights so different solvers & CFG scales produce distinct trajectories.
+    {
+        let _g = no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.starts_with("out_conv.") || name.contains("film.proj.") {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.1, &mut rng)).unwrap();
+            }
+        }
+    }
+
+    let _g = no_grad();
+    let ctx = Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng);
+    let z0 = Tensor::randn([1, 3, 16, 16], 0.0, 1.0, &mut rng);
+    let act = Tensor::from_slice(&[2u32], [1]).unwrap();
+
+    let mut solver_outputs = Vec::new();
+    for solver in [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun] {
+        let sc = SampleConfig::new(solver, 3);
+        let out = sample_next_frame_from_noise(&model, &ctx, &act, &z0, &sc).unwrap();
+        assert_eq!(out.frame.dims(), &[1, 3, 16, 16]);
+        assert!(f32s(&out.frame).iter().all(|&v| v.is_finite() && (-1.0..=1.0).contains(&v)));
+        assert!(out.reward.is_some() && out.done_logits.is_some());
+        solver_outputs.push(f32s(&out.frame));
+    }
+    assert_ne!(solver_outputs[0], solver_outputs[1], "Euler and Midpoint should differ");
+    assert_ne!(solver_outputs[0], solver_outputs[2], "Euler and Heun should differ");
+
+    // CFG guidance (`cfg_scale = 2.0`) must differ from unguided (`1.0`).
+    let guided = sample_next_frame_from_noise(
+        &model,
+        &ctx,
+        &act,
+        &z0,
+        &SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0),
+    )
+    .unwrap();
+    let unguided =
+        sample_next_frame_from_noise(&model, &ctx, &act, &z0, &SampleConfig::new(OdeSolver::Euler, 2))
+            .unwrap();
+    assert_ne!(bits(&guided.frame), bits(&unguided.frame), "CFG scale 2.0 must alter output");
+
+    // RolloutEngine fork_state / restore_state produces bit-exact replay on the same action,
+    // and different frames on contrasting actions.
+    let mut engine = RolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 2), 777).unwrap();
+    engine.reset_tensor(ctx, Some(777)).unwrap();
+    let snap = engine.fork_state();
+    let s1 = engine.step(&Action::Discrete(1)).unwrap();
+    let s2 = engine.step(&Action::Discrete(2)).unwrap();
+    assert_eq!((s1.step, s2.step), (1, 2));
+    assert!(s1.reward().unwrap().is_some());
+    assert!(s1.done().unwrap().is_some());
+
+    engine.restore_state(snap.clone()).unwrap();
+    let s1_replay = engine.step(&Action::Discrete(1)).unwrap();
+    let s2_replay = engine.step(&Action::Discrete(2)).unwrap();
+    assert_eq!(bits(&s1.frame), bits(&s1_replay.frame));
+    assert_eq!(bits(&s2.frame), bits(&s2_replay.frame));
+
+    engine.restore_state(snap).unwrap();
+    let s1_alt = engine.step(&Action::Discrete(3)).unwrap();
+    assert_ne!(bits(&s1.frame), bits(&s1_alt.frame), "different action must change rollout frame");
+}

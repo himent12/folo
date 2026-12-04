@@ -1,0 +1,50 @@
+# folo-world
+
+`folo-world` is FOLO's action-conditioned flow-matching world model crate, built as a sibling to
+[`folo-vision`](../folo-vision/README.md) on top of `folo-core`, `folo-nn`, `folo-gpu`, `folo-data`, and `folo-api`.
+It has zero dependencies on `folo-vision`, `folo-bench`, `folo-server`, `tokio`, or any external ML framework, and its
+inference stack (`SpatialCodec`, `WorldModel`, `FlowWorldModel`, `OdeSolver`, `RolloutEngine`, and byte-based `.folo`
+loading) compiles cleanly to `wasm32-unknown-unknown`.
+
+See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectified Flow math, training recipe, `.folo`
+`TaskKind::World` schema, and measured RTX 4080 SUPER rollout speeds.
+
+## Where things are
+
+| Path | What it holds |
+|---|---|
+| `src/lib.rs` | Crate docs and public re-exports |
+| `src/error.rs` | `WorldError` (`Core`, `Nn`, `Data`, `Invalid`, `Io`, `Stopped`) and `Result<T>` |
+| `src/config.rs` | `WorldScale` (`TinyTest`, `Nano`, `Small`, `Medium`), `WorldScaleSpec`, `WorldActionConfig`, `WorldModelConfig` |
+| `src/codec.rs` | `SpatialCodec` trait, `PixelIdentityCodec` (`[0, 1] ↔ [-1, 1]`), RGB `Image` ↔ tensor helpers |
+| `src/model/` | `mod.rs` (`WorldModel`, `VelocityOutput`, `symlog` / `symexp`), `blocks.rs` (`CondEmbed`, `AdaGnResBlock`, `BottleneckAttnBlock`, `RewardDoneHead`), `unet.rs` (`FlowWorldModel`) |
+| `src/flow.rs` | `FlowObjectiveConfig`, `FlowLoss`, `FlowObjective::compute_loss` (Rectified Flow + context noise + CFG dropout + auxiliary reward/done losses) |
+| `src/sampler.rs` | `OdeSolver` (`Euler`, `Midpoint`, `Heun`), `SampleConfig`, zero-upload device-resident `sample_next_frame` / `sample_next_frame_from_noise` |
+| `src/rollout.rs` | `RolloutState`, `RolloutStep`, `RolloutEngine<W>` with O(1) counterfactual branching and `folo_gpu::ForwardPlans::run_many` replay |
+| `src/io.rs` | `WORLD_FORMAT_SPEC`, `WorldWeightsMeta`, `wasm32`-safe `load_world_weights_from_bytes`, plus native save/load/F16 export and resumable checkpoints |
+| `src/train/` | Native-only (`#[cfg(not(target_arch = "wasm32"))]`) `WorldTrainConfig`, `WorldOptimizerChoice`, `WorldTrainer` (WSD + `PC-PEMA` + AMP/`GradScaler` + `WorldEvent` + stop flag) |
+| `src/eval.rs` | `WorldEvalConfig`, `WorldEvalResult`, `WorldEvaluator` (built-in environments and held-out `WorldDataset`s) |
+| `tests/model_and_sampler.rs` | Config validation, all 4 scale shapes & param counts, zero-init velocity, gradient flow, `grad_checkpoint` parity, codec, symlog, ODE solvers, CFG, and rollout fork determinism |
+| `tests/io_and_resume.rs` | `.folo` (`TaskKind::World`) save/load/from-bytes/F16 export and bit-exact `WorldTrainer` checkpoint resume (`AdamW` & `MuSgd`) |
+| `tests/convergence.rs` | Deterministic CPU CI convergence gate (< 5 s) on `arena` 32×32 evaluated through `folo_bench::world::evaluate_world_entry` |
+| `tests/gpu.rs` | GPU vs CPU forward/backward & rollout parity, AMP training step, and `ForwardPlans::run_many` multi-step ODE replay |
+| `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
+
+## Tests and benchmarks
+
+```sh
+cargo test -p folo-world
+cargo check --target wasm32-unknown-unknown -p folo-world
+cargo bench -p folo-world --bench rollout
+cargo run --release -p folo-world --example world-arena
+```
+
+`tests/gpu.rs` skips cleanly with a note when no hardware GPU adapter is available (`FOLO_GPU_TEST_SOFTWARE=1` runs it
+on a software adapter). No test in this crate is `#[ignore]`d.
+
+## Further reading
+
+- [WORLD.md](../../docs/WORLD.md): architecture, mathematics, training recipe, and measured GPU FPS.
+- [ARCHITECTURE.md](../../docs/ARCHITECTURE.md): crate dependency map and change table.
+- [FORMAT.md](../../docs/FORMAT.md): `.folo` `folo.task = "world"` container layout.
+- [examples/world-arena/README.md](../../examples/world-arena/README.md): end-to-end runnable walkthrough.

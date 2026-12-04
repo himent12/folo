@@ -1,0 +1,315 @@
+//! Linear Rectified Flow training objective with logit-normal time sampling, context noise augmentation,
+//! optional classifier-free guidance (CFG) action dropout, and auxiliary symlog reward & done losses.
+
+use folo_core::rng::Rng;
+use folo_core::{DType, Device, Tensor, with_autocast};
+use serde::{Deserialize, Serialize};
+
+use crate::config::WorldActionConfig;
+use crate::error::{Result, WorldError};
+use crate::model::{WorldModel, symlog};
+
+/// Hyperparameters for [`FlowObjective`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowObjectiveConfig {
+    /// Mean `mu` of the logit-normal flow-time distribution `u ~ N(mu, sigma^2)`, `t = sigmoid(u)`.
+    pub logit_normal_mean: f32,
+    /// Standard deviation `sigma > 0` of the logit-normal flow-time distribution.
+    pub logit_normal_std: f32,
+    /// Probability of applying context noise augmentation (`tau ~ U(0, max_context_noise)`) to a sample.
+    pub context_noise_prob: f32,
+    /// Upper bound `tau_max` in `[0.0, 1.0]` for context noise augmentation.
+    pub max_context_noise: f32,
+    /// Probability of replacing the action with the CFG null token during training (`0.0` disables dropout).
+    pub cfg_drop_prob: f32,
+    /// Weight multiplying the auxiliary symlog reward MSE loss when reward head & targets are present.
+    pub reward_loss_weight: f32,
+    /// Weight multiplying the auxiliary 2-class done cross-entropy loss when done head & targets are present.
+    pub done_loss_weight: f32,
+}
+
+impl Default for FlowObjectiveConfig {
+    fn default() -> Self {
+        Self {
+            logit_normal_mean: 0.0,
+            logit_normal_std: 1.0,
+            context_noise_prob: 0.5,
+            max_context_noise: 0.7,
+            cfg_drop_prob: 0.1,
+            reward_loss_weight: 0.5,
+            done_loss_weight: 0.5,
+        }
+    }
+}
+
+impl FlowObjectiveConfig {
+    /// Validate every probability, scale, and weight.
+    pub fn validate(&self) -> Result<()> {
+        if !self.logit_normal_mean.is_finite()
+            || !self.logit_normal_std.is_finite()
+            || self.logit_normal_std <= 0.0
+        {
+            return Err(WorldError::Invalid(format!(
+                "invalid logit-normal params mean={}, std={}",
+                self.logit_normal_mean, self.logit_normal_std
+            )));
+        }
+        for (name, p) in [
+            ("context_noise_prob", self.context_noise_prob),
+            ("max_context_noise", self.max_context_noise),
+            ("cfg_drop_prob", self.cfg_drop_prob),
+        ] {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(WorldError::Invalid(format!("{name} must be finite and in [0.0, 1.0], got {p}")));
+            }
+        }
+        for (name, w) in
+            [("reward_loss_weight", self.reward_loss_weight), ("done_loss_weight", self.done_loss_weight)]
+        {
+            if !w.is_finite() || w < 0.0 {
+                return Err(WorldError::Invalid(format!("{name} must be finite and >= 0, got {w}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Differentiable total loss plus scalar component breakdowns returned by [`FlowObjective::compute_loss`].
+#[derive(Debug, Clone)]
+pub struct FlowLoss {
+    /// Scalar differentiable total loss (`velocity + w_r * reward + w_d * done`).
+    pub total: Tensor,
+    /// Mean rectified-flow velocity MSE (scalar `f32`).
+    pub velocity: f32,
+    /// Auxiliary symlog reward MSE (`0.0` when disabled or target absent).
+    pub reward: f32,
+    /// Auxiliary 2-class done cross-entropy (`0.0` when disabled or target absent).
+    pub done: f32,
+    /// Total weighted scalar loss value.
+    pub total_value: f32,
+}
+
+/// Linear Rectified Flow training objective.
+#[derive(Debug, Clone)]
+pub struct FlowObjective {
+    config: FlowObjectiveConfig,
+}
+
+impl FlowObjective {
+    /// Validate `config` and construct a [`FlowObjective`].
+    pub fn new(config: FlowObjectiveConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    /// Objective configuration.
+    pub fn config(&self) -> &FlowObjectiveConfig {
+        &self.config
+    }
+
+    /// Compute one Rectified Flow training loss batch:
+    ///
+    /// - `u ~ N(mu, sigma^2)`, `t = sigmoid(u) in (0, 1)`
+    /// - `z0 ~ N(0, I)`, `x_t = (1 - t) * z0 + t * x1`, target `v* = x1 - z0`
+    /// - Context noise augmentation: with prob `context_noise_prob`, `tau ~ U(0, tau_max)` and
+    ///   `c_tilde = (1 - tau) * c + tau * eps_c`, else `tau = 0`
+    /// - Optional CFG action dropout (`cfg_drop_prob`)
+    /// - Velocity MSE + optional symlog reward MSE + optional 2-class done cross-entropy (`log_softmax`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_loss<W: WorldModel + ?Sized>(
+        &self,
+        model: &W,
+        x1: &Tensor,
+        context: &Tensor,
+        action: &Tensor,
+        reward_target: Option<&Tensor>,
+        done_target: Option<&Tensor>,
+        rng: &mut Rng,
+    ) -> Result<FlowLoss> {
+        let (b, c, h, w) = x1.dims4().map_err(|_| {
+            WorldError::Invalid(format!("FlowObjective: x1 must be [B, 3, H, W], got {:?}", x1.dims()))
+        })?;
+        if c != 3 {
+            return Err(WorldError::Invalid(format!("FlowObjective: x1 must have 3 channels, got {c}")));
+        }
+        let device = x1.device();
+        let cfg = &self.config;
+        let tau_cap = cfg.max_context_noise.min(model.config().max_context_noise);
+
+        // 1. Logit-normal flow time t = sigmoid(u), u ~ N(mu, sigma^2), bounded away from 1.0 for numerical stability.
+        let mut u_vals = vec![0.0f32; b];
+        rng.fill_normal(&mut u_vals, cfg.logit_normal_mean, cfg.logit_normal_std);
+        let t_vals: Vec<f32> =
+            u_vals.into_iter().map(|u| (1.0 / (1.0 + (-u).exp())).clamp(1e-4, 0.95)).collect();
+        let t_dev = to_device_f32(&t_vals, [b], device)?;
+        let t_4d = t_dev.reshape([b, 1, 1, 1])?;
+        let one_minus_t = t_4d.rsub_scalar(1.0)?;
+
+        // 2. Linear interpolant x_t = (1 - t) * z0 + t * x1, target velocity v* = x1 - z0.
+        let x1_f32 = if x1.dtype() == DType::F32 { x1.clone() } else { x1.to_dtype(DType::F32)? };
+        let z0 = Tensor::randn_on([b, c, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+        let x_t = one_minus_t.mul(&z0)?.add(&t_4d.mul(&x1_f32)?)?;
+        let v_target = x1_f32.sub(&z0)?;
+
+        // 3. Context noise augmentation: tau ~ U(0, tau_cap) with prob context_noise_prob.
+        let mut tau_vals = vec![0.0f32; b];
+        let mut any_noise = false;
+        if cfg.context_noise_prob > 0.0 && tau_cap > 0.0 {
+            for tv in &mut tau_vals {
+                if rng.next_f32() < cfg.context_noise_prob {
+                    *tv = rng.uniform(0.0, tau_cap);
+                    any_noise = true;
+                }
+            }
+        }
+        let tau_dev = to_device_f32(&tau_vals, [b], device)?;
+        let ctx_f32 =
+            if context.dtype() == DType::F32 { context.clone() } else { context.to_dtype(DType::F32)? };
+        let ctx_noisy = if any_noise {
+            let eps_c = Tensor::randn_on(ctx_f32.dims(), 0.0, 1.0, DType::F32, device, rng)?;
+            let tau_4d = tau_dev.reshape([b, 1, 1, 1])?;
+            let keep = tau_4d.rsub_scalar(1.0)?;
+            keep.mul(&ctx_f32)?.add(&tau_4d.mul(&eps_c)?)?
+        } else {
+            ctx_f32
+        };
+
+        // 4. Optional CFG action dropout.
+        let action_in = apply_cfg_dropout(action, &model.config().action, b, cfg.cfg_drop_prob, device, rng)?;
+
+        // 5. Predict velocity (and optional reward/done heads).
+        let pred = model.predict_velocity(&x_t, &ctx_noisy, &t_dev, &tau_dev, &action_in)?;
+
+        // 6. Compute losses in F32 with autocast off for numerical stability under AMP.
+        with_autocast(false, || -> Result<FlowLoss> {
+            let v_pred = if pred.velocity.dtype() == DType::F32 {
+                pred.velocity
+            } else {
+                pred.velocity.to_dtype(DType::F32)?
+            };
+            let vel_loss = v_pred.sub(&v_target)?.square()?.mean_all()?;
+            let vel_val = vel_loss.to_device(Device::Cpu)?.item::<f32>()?;
+            let mut total = vel_loss;
+
+            let mut rew_val = 0.0f32;
+            if let (Some(r_pred), Some(r_tgt)) = (pred.reward, reward_target)
+                && cfg.reward_loss_weight > 0.0
+            {
+                let r_pred_f32 =
+                    if r_pred.dtype() == DType::F32 { r_pred } else { r_pred.to_dtype(DType::F32)? };
+                let r_tgt_f32 = if r_tgt.dtype() == DType::F32 {
+                    r_tgt.reshape([b, 1])?
+                } else {
+                    r_tgt.to_dtype(DType::F32)?.reshape([b, 1])?
+                };
+                let r_tgt_sym = symlog(&r_tgt_f32)?;
+                let r_loss = r_pred_f32.sub(&r_tgt_sym)?.square()?.mean_all()?;
+                rew_val = r_loss.to_device(Device::Cpu)?.item::<f32>()?;
+                total = total.add(&r_loss.mul_scalar(cfg.reward_loss_weight)?)?;
+            }
+
+            let mut done_val = 0.0f32;
+            if let (Some(d_logits), Some(d_tgt)) = (pred.done_logits, done_target)
+                && cfg.done_loss_weight > 0.0
+            {
+                let d_logits_f32 =
+                    if d_logits.dtype() == DType::F32 { d_logits } else { d_logits.to_dtype(DType::F32)? };
+                let log_probs = d_logits_f32.log_softmax(-1)?;
+                let one_hot = build_binary_one_hot(d_tgt, b, device)?;
+                let ce = one_hot.mul(&log_probs)?.sum([1], false)?.neg()?.mean_all()?;
+                done_val = ce.to_device(Device::Cpu)?.item::<f32>()?;
+                total = total.add(&ce.mul_scalar(cfg.done_loss_weight)?)?;
+            }
+
+            let total_value = total.to_device(Device::Cpu)?.item::<f32>()?;
+            Ok(FlowLoss { total, velocity: vel_val, reward: rew_val, done: done_val, total_value })
+        })
+    }
+}
+
+fn to_device_f32(vals: &[f32], shape: impl Into<folo_core::Shape>, device: Device) -> Result<Tensor> {
+    let t = Tensor::from_slice(vals, shape)?;
+    Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+}
+
+fn apply_cfg_dropout(
+    action: &Tensor,
+    cfg: &WorldActionConfig,
+    batch: usize,
+    drop_prob: f32,
+    device: Device,
+    rng: &mut Rng,
+) -> Result<Tensor> {
+    if drop_prob <= 0.0 {
+        return Ok(action.clone());
+    }
+    let mut dropped = vec![false; batch];
+    let mut any = false;
+    for flag in &mut dropped {
+        if rng.next_f32() < drop_prob {
+            *flag = true;
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(action.clone());
+    }
+    match *cfg {
+        WorldActionConfig::Discrete { num_actions } => {
+            let cpu = action.to_device(Device::Cpu)?;
+            let mut vals: Vec<u32> = match cpu.dtype() {
+                DType::U32 => cpu.to_vec::<u32>()?,
+                DType::I64 => cpu.to_vec::<i64>()?.into_iter().map(|v| v as u32).collect(),
+                dt => {
+                    return Err(WorldError::Invalid(format!("discrete action must be U32 or I64, got {dt}")));
+                }
+            };
+            let null_idx = num_actions as u32;
+            for (v, &d) in vals.iter_mut().zip(&dropped) {
+                if d {
+                    *v = null_idx;
+                }
+            }
+            let out = Tensor::from_vec(vals, [batch])?;
+            Ok(if device.is_cpu() { out } else { out.to_device(device)? })
+        }
+        WorldActionConfig::Continuous { dim } => {
+            let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
+            let mask = to_device_f32(&keep, [batch, 1], device)?;
+            let mask = if mask.dtype() == action.dtype() { mask } else { mask.to_dtype(action.dtype())? };
+            if action.dims() != [batch, dim] {
+                return Err(WorldError::Invalid(format!(
+                    "continuous action shape {:?} != [{batch}, {dim}]",
+                    action.dims()
+                )));
+            }
+            Ok(action.mul(&mask)?)
+        }
+    }
+}
+
+fn build_binary_one_hot(done_target: &Tensor, batch: usize, device: Device) -> Result<Tensor> {
+    let cpu = done_target.to_device(Device::Cpu)?;
+    let flags: Vec<u8> = match cpu.dtype() {
+        DType::U8 => cpu.to_vec::<u8>()?,
+        DType::U32 => cpu.to_vec::<u32>()?.into_iter().map(|v| u8::from(v != 0)).collect(),
+        DType::I64 => cpu.to_vec::<i64>()?.into_iter().map(|v| u8::from(v != 0)).collect(),
+        dt => return Err(WorldError::Invalid(format!("done_target must be U8/U32/I64, got {dt}"))),
+    };
+    if flags.len() != batch {
+        return Err(WorldError::Invalid(format!(
+            "done_target length {} does not match batch size {batch}",
+            flags.len()
+        )));
+    }
+    let mut oh = vec![0.0f32; batch * 2];
+    for (i, &f) in flags.iter().enumerate() {
+        if f != 0 {
+            oh[i * 2 + 1] = 1.0;
+        } else {
+            oh[i * 2] = 1.0;
+        }
+    }
+    to_device_f32(&oh, [batch, 2], device)
+}
