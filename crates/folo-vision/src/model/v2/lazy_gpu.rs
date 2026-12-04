@@ -28,6 +28,7 @@ fn hash_act(h: &mut FnvHasher, a: Activation) {
         Activation::Sigmoid => 4u8.hash(h),
         Activation::Tanh => 5u8.hash(h),
         Activation::Hardswish => 6u8.hash(h),
+        Activation::Gelu => 7u8.hash(h),
     }
 }
 
