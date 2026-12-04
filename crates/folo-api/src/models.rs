@@ -43,7 +43,9 @@ enum_str!(Arch [ALL, parse] { N => "folo-n", S => "folo-s", M => "folo-m", L => 
 
 /// Deserializes [`Model::precision`] leniently: `null` and values this version does not know (a newer server's)
 /// read as `None` instead of failing the whole object.
-fn lenient_precision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ModelPrecision>, D::Error> {
+pub(crate) fn lenient_precision<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ModelPrecision>, D::Error> {
     let v = Option::<serde_json::Value>::deserialize(d)?;
     Ok(v.as_ref().and_then(serde_json::Value::as_str).and_then(ModelPrecision::parse))
 }

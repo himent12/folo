@@ -57,13 +57,13 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 
 | status | code | when |
 |---|---|---|
-| 400 | `bad_request`, `invalid_path`, `invalid_query`, `invalid_body`, `invalid_config`, `unknown_format`, `invalid_dataset`, `dataset_unfinished`, `bench_class_mismatch` | malformed input (`invalid_config`: a `TrainConfig` field is out of range, or the dataset has no classes / training images; the message names it. `invalid_dataset`: e.g. more than 4096 classes, a benchmark source without a labeled image. `bench_class_mismatch`: a model entry whose model knows none of the benchmark's classes) |
+| 400 | `bad_request`, `invalid_path`, `invalid_query`, `invalid_body`, `invalid_config`, `unknown_format`, `invalid_dataset`, `dataset_unfinished`, `bench_class_mismatch`, `invalid_action` | malformed input (`invalid_config`: a `TrainConfig` / `WorldTrainConfig` field is out of range, or the dataset has no classes / training images; the message names it. `invalid_dataset`: e.g. more than 4096 classes, a benchmark source without a labeled image. `bench_class_mismatch`: a model entry whose model knows none of the benchmark's classes. `invalid_action`: a world action that does not match the model or environment's action space) |
 | 401 | `unauthorized` | a request without the server's token (see Conventions) |
 | 403 | `forbidden_origin` | a state-changing request from a disallowed browser origin (see Conventions) |
 | 403 | `forbidden_host` | any request to a server on loopback whose `Host` is not a loopback name nor an `--allow-host` one (see Conventions); the hint names `--allow-host` and `--token` |
-| 404 | `dataset_not_found`, `image_not_found`, `model_not_found`, `run_not_found`, `label_job_not_found`, `path_not_found`, `device_not_found`, `no_matching_dataset` (`/eval` of a model no registered dataset has the classes of), `epoch_not_available`, `route_not_found`, `upload_not_found`, `provider_not_found`, `connection_not_found`, `offer_not_found`, `instance_not_found`, `bench_not_found`, `bench_entry_not_found`, `bench_loop_not_found` | something named does not exist (`device_not_found`: a `gpu:<n>` this machine has no usable adapter for; the hint lists the devices it has; `route_not_found` reports the full request path via `OriginalUri`, e.g. `/api/…`). The `*_not_found` of listed things hint at the list that has them |
+| 404 | `dataset_not_found`, `image_not_found`, `model_not_found`, `run_not_found`, `label_job_not_found`, `path_not_found`, `device_not_found`, `no_matching_dataset` (`/eval` of a model no registered dataset has the classes of), `epoch_not_available`, `route_not_found`, `upload_not_found`, `provider_not_found`, `connection_not_found`, `offer_not_found`, `instance_not_found`, `bench_not_found`, `bench_entry_not_found`, `bench_loop_not_found`, `world_env_not_found`, `world_dataset_not_found`, `world_episode_not_found`, `world_run_not_found`, `world_model_not_found`, `world_session_not_found` | something named does not exist (`device_not_found`: a `gpu:<n>` this machine has no usable adapter for; the hint lists the devices it has; `route_not_found` reports the full request path via `OriginalUri`, e.g. `/api/…`). The `*_not_found` of listed things hint at the list that has them |
 | 405 | `method_not_allowed` | wrong HTTP method on a known path (reports the full request path via `OriginalUri`) |
-| 409 | `run_active`, `run_not_active`, `dataset_in_use`, `run_not_resumable`, `run_not_queued`, `label_job_active`, `label_job_not_active`, `label_boxes_changed`, `upload_conflict`, `output_exists`, `connection_in_use`, `cloud_refused`, `bench_frozen`, `bench_active`, `bench_entry_active`, `bench_entry_not_active`, `bench_entry_not_done`, `bench_entry_not_open`, `bench_entry_in_loop`, `bench_loop_active`, `bench_loop_not_active` | deleting (or resuming) a run that is still active; stopping one that is not; deleting a dataset's files while a run is active or another dataset reads them; resuming one that completed; moving one that does not wait in the queue; changing a labeling job while its agent run is active, or an image while it is in an agent call; stopping a job without a run; a box edit or review made on a revision of an image's boxes that is no longer theirs; an upload part out of order or an upload completed before it is whole; removing a cloud connection with live instances or active runs; a cloud provider that says no (no capacity for the offer, no balance, a quota: its message is passed on); changing the plan of a benchmark that has entries; deleting a benchmark with an active entry or loop, an active entry, an entry a running loop uses, or a running loop; stopping an entry or a loop that has ended; the result or images of an entry that is not done; sending predictions to (or finishing) an entry that is not an open external entry |
+| 409 | `run_active`, `run_not_active`, `dataset_in_use`, `run_not_resumable`, `run_not_queued`, `label_job_active`, `label_job_not_active`, `label_boxes_changed`, `upload_conflict`, `output_exists`, `connection_in_use`, `cloud_refused`, `bench_frozen`, `bench_active`, `bench_entry_active`, `bench_entry_not_active`, `bench_entry_not_done`, `bench_entry_not_open`, `bench_entry_in_loop`, `bench_loop_active`, `bench_loop_not_active`, `world_run_active`, `world_run_not_active`, `world_session_limit` | deleting (or resuming) a run that is still active; stopping one that is not; deleting a dataset's files while a run is active or another dataset reads them; resuming one that completed; moving one that does not wait in the queue; changing a labeling job while its agent run is active, or an image while it is in an agent call; stopping a job without a run; a box edit or review made on a revision of an image's boxes that is no longer theirs; an upload part out of order or an upload completed before it is whole; removing a cloud connection with live instances or active runs; a cloud provider that says no (no capacity for the offer, no balance, a quota: its message is passed on); changing the plan of a benchmark that has entries; deleting a benchmark with an active entry or loop, an active entry, an entry a running loop uses, or a running loop; stopping an entry or a loop that has ended; the result or images of an entry that is not done; sending predictions to (or finishing) an entry that is not an open external entry; deleting an active world training run, stopping a finished world run, or exceeding the server's interactive world session limit |
 | 413 | `payload_too_large` | body over the limit (64 MiB for `/api/predict`, image uploads to a labeling job, new benchmark entries and parts of an open one; 32 MiB for `PUT /api/uploads/{id}/parts/{n}`, `max_part_bytes`; 2 MiB elsewhere) |
 | 415 | `unsupported_media_type` | JSON endpoint called without `Content-Type: application/json` |
 | 422 | `invalid_body`, `image_decode_failed`, `invalid_weights`, `invalid_upload`, `cloud_auth_failed` | well-formed JSON with wrong types / missing required fields; an upload that is not an image; a `.folo` file that cannot be read; an uploaded archive that is not a readable tar or holds something unsafe; credentials a cloud provider rejects |
@@ -96,7 +96,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   (`path` on `GET /api/label/jobs/{id}/images`; older servers ignore it), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
-  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), and `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`). `folo mcp --server` refuses the
+  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `world_models` (the `/api/world` endpoints, World models below), and `world_wasm` (Studio includes the in-browser world model runtime). `folo mcp --server` refuses the
   export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
   (wgpu): every physical adapter once, through its preferred backend (software adapters are left out), best first,
   so ordinal 0 is the adapter `gpu:0` and `device: auto` use. `memory_bytes` is the adapter's largest device-local
@@ -1433,6 +1433,80 @@ A loop does not survive the server: one that was running when the server stopped
   server shuts down. A subscriber that fell behind gets a fresh `bench` snapshot resynchronized at the live tail and should load the lists again.
   A new entry sends `entry`, then `bench`; a finished one too; a deleted one `removed`, then `bench`; a `bench`
   event is also sent whenever `active` changes.
+
+## World models
+Action-conditioned interactive world models live under `/api/world`, sibling to detection endpoints (zero changes
+to detection wire types). Servers implementing these endpoints advertise `world_models` in `/api/system`'s
+`features` (and `world_wasm` when Studio bundles the in-browser world model runtime). The Rust wire types live in
+`folo_api::world` (`crates/folo-api/src/world/`).
+
+**Shared primitives**
+- `WorldArch`: `"folo-world-n"`, `"folo-world-s"`, `"folo-world-m"` (unknown values from newer servers decode as
+  `Unknown` on clients and are refused with `400 invalid_config` where a run would train with them).
+- `WorldActionSpace`: `{ "kind": "discrete", "names": [...] }` or `{ "kind": "continuous", "dim", "names"?, "low": [...], "high": [...] }` (unknown future kinds decode to `Unknown` on clients instead of failing list responses).
+- `WorldAction`: untagged on the wire — a non-negative `u32` integer (`0..=4294967295`, including exact integral JSON numbers like `2.0` / `2e0`) for discrete action spaces, or an array of finite `f32` floats (`[0.5, -0.25]`) for continuous action spaces. Out-of-range / non-finite / mismatched actions answer `400 invalid_body` or `400 invalid_action`.
+- `WorldOdeSolver`: `"euler"` (default), `"midpoint"`, or `"heun"` (unknown future solvers decode to `Unknown` in responses and are refused with `400 invalid_config` in requests).
+- **PSNR wire policy:** Every PSNR field (`psnr`, `val_psnr_1step`, `psnr_1step`, `copy_last_delta_psnr`, and entries of `psnr_per_step`) is either a finite `f32` in dB or `null` when undefined/infinite (for example an exact zero-MSE prediction, or a static validation clip where the copy-last baseline has zero MSE). Producers collapse any non-finite value to `null` so SSE and JSON decoders never fail.
+
+**Environments**
+- `GET /api/world/envs` → `WorldEnvList` (`{ "envs": [WorldEnvInfo] }`): built-in simulation environments
+  (`id`, `name`, `description`, `default_resolution`, `fps`, `action_space`, `default_steps`). Unknown environment
+  ids answer `404 world_env_not_found`.
+
+**Datasets**
+- `GET /api/world/datasets` → `WorldDatasetList` (`{ "datasets": [WorldDataset] }`, oldest first, without `stats`).
+  `WorldDataset.splits` (`WorldSplits`) reports episode counts per split (`train`, `val`, `test`); unknown future
+  `format` strings decode to `Unknown` on clients.
+- `POST /api/world/datasets` body `RegisterWorldDataset` (`{ "name"?, "path", "format"?: "auto|packed|frames" }`)
+  → `201 WorldDataset` with `stats`.
+- `POST /api/world/datasets/synthetic` body `SyntheticWorldDataset` (`{ "name", "env", "episodes"?: 100, "steps"?: 64, "resolution"?: 64, "val_fraction"?: 0.2, "seed"?: 0 }`)
+  → `201 WorldDataset` with `stats`.
+- `GET /api/world/datasets/{id}` → `WorldDataset` with `stats`; `404 world_dataset_not_found`.
+- `DELETE /api/world/datasets/{id}` → `204`.
+- `GET /api/world/datasets/{id}/episodes?split=&offset=0&limit=100` → `WorldEpisodePage` (`{ "total", "episodes": [WorldEpisodeSummary] }`).
+- `GET /api/world/datasets/{id}/episodes/{episode_id}` → `WorldEpisodeDetail` (`actions`, optional `rewards` /
+  `dones`, `frame_urls`); `404 world_episode_not_found`.
+- `GET /api/world/datasets/{id}/episodes/{episode_id}/frames/{i}` → PNG/JPEG bytes of frame `i` (`404 world_episode_not_found`).
+
+**Training runs**
+- `GET /api/world/runs` → `WorldRunList` (`{ "runs": [WorldRun] }`, newest first).
+- `POST /api/world/runs` body `WorldTrainConfig` (`{ "dataset_id", "name"?, "arch"?: "folo-world-n", "epochs"?: 50, "batch"?: 16, "imgsz"?: 64, "context_frames"?: 4, "rollout_horizon"?: 8, "denoise_steps"?: 4, "solver"?: "euler", "lr0"?: 0.0003, "optimizer"?: "auto", "device"?: "auto", "amp"?: false, "seed"?: 0, "predict_reward"?: false, "predict_done"?: false }`) → `201 WorldRun`.
+- `GET /api/world/runs/{id}` → `WorldRun`; `404 world_run_not_found`.
+- `POST /api/world/runs/{id}/stop` → `WorldRun`; `409 world_run_not_active` when already finished.
+- `DELETE /api/world/runs/{id}` → `204`; `409 world_run_active` while queued, running or stopping.
+- `GET /api/world/runs/{id}/metrics` → `WorldRunMetrics` (`{ "steps": [WorldStep], "epochs": [WorldEpoch] }`).
+  `WorldEpoch` reports `val_psnr_1step`, `val_ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, and
+  per-horizon `rollout: [WorldHorizonMetric]` (`horizon`, `psnr`, `ssim`, `mse`, `delta_l1`).
+- `GET /api/world/runs/{id}/samples` → `WorldRunSamples` (`{ "epoch", "samples": [WorldSample] }`).
+- `GET /api/world/runs/{id}/samples/{sample_id}.png` → rendered PNG rollout filmstrip (`WorldSample.filmstrip_url`).
+- `GET /api/world/runs/{id}/events` (SSE): streams `WorldEvent` frames with `event:` in
+  `status` (`StatusEvent`), `step` (`WorldStep`), `epoch` (`WorldEpoch`), `sample` (`WorldSample`), and `log`
+  (`LogLine`). Clients skip unknown event names.
+
+**Models**
+- `GET /api/world/models` → `WorldModelList` (`{ "models": [WorldModel] }`, newest first). Unknown `precision`
+  strings decode as `null` (matching `Model.precision`).
+- `GET /api/world/models/{id}` → `WorldModel`; `404 world_model_not_found`.
+- `POST /api/world/models/{id}/eval` body `WorldEvalRequest` (`{ "dataset_id"?, "split"?, "episodes"?, "rollout_horizon"?, "denoise_steps"?, "solver"?, "seed"?: 0 }`)
+  → `WorldEvalReport` (`psnr_1step`, `ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, `rollout`,
+  `step_ms`, `fps`, `reward_mae`, `done_f1`).
+- `POST /api/world/models/{id}/export` body `WorldExportSpec` (`{ "format"?: "folo-f16|folo-f32|onnx", "dynamic"?: false }`)
+  → `WorldExportResult` (`{ "path", "bytes", "format" }`).
+
+**Interactive sessions**
+- `POST /api/world/sessions` body `CreateWorldSession` (`{ "model_id", "init": WorldSessionInit, "denoise_steps"?, "solver"?, "seed"?: 0, "format"?: "url|base64|none" }`)
+  → `201 WorldSession` (`409 world_session_limit` when the server's concurrent session cap is reached).
+  `WorldSessionInit` is `{ "kind": "env_seed", "env", "seed"?: 0 }`, `{ "kind": "dataset_frame", "dataset_id", "episode_id", "frame"?: 0 }`,
+  or `{ "kind": "frame_base64", "png_base64" }`.
+- `GET /api/world/sessions/{id}` → `WorldSession`; `404 world_session_not_found`.
+- `POST /api/world/sessions/{id}/step` body `WorldStepRequest` (`{ "action": WorldAction, "steps"?: 1, "denoise_steps"?, "solver"?, "format"?: "url|base64|none" }`)
+  → `WorldStepResponse` (`session_id`, `step`, `frame`: `WorldStepFrame`, `reward`, `done`, `latency_ms`).
+- `POST /api/world/sessions/{id}/reset` body `WorldResetRequest` (`{ "init"?, "seed"?, "format"?: "url|base64|none" }`)
+  → `WorldSession`.
+- `POST /api/world/sessions/{id}/rollout` body `WorldRolloutRequest` (`{ "branches": [[WorldAction]], "denoise_steps"?, "solver"?, "seed"?, "format"?: "url|base64|none" }`)
+  → `WorldRolloutResponse` (`session_id`, `start_step`, `branches`: `[WorldRolloutBranch]`, `latency_ms`).
+- `GET /api/world/sessions/{id}/frames/{index}` → PNG bytes of frame `index` (`WorldStepFrame.url`).
+- `DELETE /api/world/sessions/{id}` → `204`.
 
 ## Uploads
 Sending a dataset or a weights file to a server that cannot read the sender's disk (feature `uploads`): a cloud

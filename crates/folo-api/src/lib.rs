@@ -133,6 +133,7 @@ mod system;
 mod throughput;
 mod validation;
 pub mod weights;
+pub mod world;
 
 pub use bench::*;
 pub use cloud::*;
@@ -146,6 +147,7 @@ pub use runs::*;
 pub use system::*;
 pub use throughput::*;
 pub use validation::*;
+pub use world::*;
 
 #[cfg(test)]
 mod tests;
