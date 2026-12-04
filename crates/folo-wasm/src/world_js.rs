@@ -94,14 +94,12 @@ impl FoloWorld {
     /// (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub fn step(&self, action: JsValue, options_: Option<JsValue>) -> Promise {
+        let entry_gen = self.inner.generation();
         let inner = self.inner.clone();
         wasm_bindgen_futures::future_to_promise(async move {
             let act = parse_world_action(&action)?;
             let opts = parse_world_step_options(options_.as_ref())?;
-            let out = match act {
-                Action::Discrete(idx) => inner.step_discrete(idx, opts).await.map_err(js_err)?,
-                Action::Continuous(vals) => inner.step_continuous(&vals, opts).await.map_err(js_err)?,
-            };
+            let out = inner.step_action_at(act, opts, Some(entry_gen)).await.map_err(js_err)?;
             step_output_to_js(out)
         })
     }

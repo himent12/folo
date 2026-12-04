@@ -55,23 +55,15 @@ struct WorldInner {
 
 struct StepTxnGuard<'a> {
     inner: &'a RefCell<WorldInner>,
-    prev_state: Option<RolloutState>,
     generation: u64,
-    committed: bool,
 }
 
 impl Drop for StepTxnGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.try_borrow_mut() {
-            if !self.committed
-                && inner.generation == self.generation
-                && let Some(prev) = self.prev_state.take()
-            {
-                let _ = inner.engine.restore_state(prev);
-            }
-            if inner.in_flight_gen == Some(self.generation) {
-                inner.in_flight_gen = None;
-            }
+        if let Ok(mut inner) = self.inner.try_borrow_mut()
+            && inner.in_flight_gen == Some(self.generation)
+        {
+            inner.in_flight_gen = None;
         }
     }
 }
@@ -377,13 +369,18 @@ impl WorldRuntime {
         Ok(rgba)
     }
 
+    /// Monotonic state generation incremented by every `reset_*` and `restore` call.
+    pub fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+
     /// Advance the rollout by one step with a discrete action index (`0..num_actions`).
     pub async fn step_discrete(
         &self,
         action: u32,
         opts: WorldStepOptions,
     ) -> Result<options::WorldStepOutput, String> {
-        self.step_action(Action::Discrete(action), opts).await
+        self.step_action_at(Action::Discrete(action), opts, None).await
     }
 
     /// Advance the rollout by one step with a continuous action vector (`action.len() == dim`).
@@ -392,17 +389,25 @@ impl WorldRuntime {
         action: &[f32],
         opts: WorldStepOptions,
     ) -> Result<options::WorldStepOutput, String> {
-        self.step_action(Action::Continuous(action.to_vec()), opts).await
+        self.step_action_at(Action::Continuous(action.to_vec()), opts, None).await
     }
 
-    async fn step_action(
+    /// Same as [`Self::step_discrete`] / [`Self::step_continuous`], verifying that the runtime is still
+    /// at `expected_gen` (captured synchronously at JS call entry) before applying the action.
+    pub(crate) async fn step_action_at(
         &self,
         action: Action,
         opts: WorldStepOptions,
+        expected_gen: Option<u64>,
     ) -> Result<options::WorldStepOutput, String> {
         let t0 = Instant::now();
-        let (mut txn, step_num, width, height, prepared) = {
+        let (step_gen, next_state, step_num, width, height, prepared) = {
             let mut inner = self.inner.borrow_mut();
+            if let Some(eg) = expected_gen
+                && inner.generation != eg
+            {
+                return Err("step cancelled by concurrent reset or restore".into());
+            }
             if inner.in_flight_gen.is_some() {
                 return Err(
                     "step: another step is already in flight; await it before calling step() again".into()
@@ -415,19 +420,20 @@ impl WorldRuntime {
                 inner.shadow_env.as_deref(),
             )?;
             let [w, h] = inner.engine.model().config().image_size;
-            let step_gen = inner.generation;
             let prev_state = inner.engine.fork_state();
-            inner.in_flight_gen = Some(step_gen);
-            let txn = StepTxnGuard {
-                inner: &self.inner,
-                prev_state: Some(prev_state),
-                generation: step_gen,
-                committed: false,
-            };
             let step_out = inner.engine.step_with_config(&action, &sample_cfg).map_err(err)?;
+            // Stage the next model state and immediately restore `prev_state` before any fallible prep
+            // or async GPU readback, so `fork()` always sees a synchronized `(engine, shadow_env)` pair
+            // and errors leave zero residual mutation.
+            let next_state = inner.engine.fork_state();
+            inner.engine.restore_state(prev_state).map_err(err)?;
             let prepared = prepare_download_tensors(&step_out)?;
-            (txn, step_out.step, w, h, prepared)
+            let step_gen = inner.generation;
+            inner.in_flight_gen = Some(step_gen);
+            (step_gen, next_state, step_out.step, w, h, prepared)
         };
+        // Guard is constructed AFTER `inner` is released so `Drop` can always acquire `self.inner`.
+        let txn = StepTxnGuard { inner: &self.inner, generation: step_gen };
 
         let downloaded =
             if let Some(ctx) = &self.gpu { download_tensors_gpu(ctx, &prepared).await? } else { prepared };
@@ -453,13 +459,13 @@ impl WorldRuntime {
             None => None,
         };
 
-        // Commit the step transactionally: if `reset` or `restore` superseded this generation while GPU
-        // readback was awaiting, abort without advancing `shadow_env` or clobbering the newer state.
+        // Commit the staged model state and shadow environment atomically once readback & decoding succeed.
         let real = {
             let mut inner = self.inner.borrow_mut();
-            if inner.generation != txn.generation {
+            if inner.generation != step_gen {
                 return Err("step cancelled by concurrent reset or restore".into());
             }
+            inner.engine.restore_state(next_state).map_err(err)?;
             let r = if let Some(env) = inner.shadow_env.as_mut() {
                 let out = env.step(&action);
                 let fitted = if [out.frame.width, out.frame.height] == [width, height] {
@@ -471,7 +477,6 @@ impl WorldRuntime {
             } else {
                 None
             };
-            txn.committed = true;
             inner.in_flight_gen = None;
             r
         };
@@ -761,5 +766,58 @@ mod tests {
                 .apply_to(&base)
                 .unwrap();
         assert_eq!((applied.solver, applied.num_steps, applied.cfg_scale), (OdeSolver::Heun, 2, 1.5));
+    }
+
+    #[test]
+    fn step_txn_generation_and_in_flight_guard_work_cleanly() {
+        let mut rng = folo_core::rng::Rng::seed(1);
+        let cfg = folo_world::WorldModelConfig::new(
+            folo_world::WorldScale::TinyTest,
+            [32, 32],
+            2,
+            WorldActionConfig::Discrete { num_actions: 9 },
+        );
+        let model = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
+        let arena_space = create_env("arena", EnvConfig { resolution: [32, 32], ..Default::default() })
+            .unwrap()
+            .action_space();
+        let meta = WorldWeightsMeta::new(cfg, OdeSolver::Euler, 1, Some(arena_space)).unwrap();
+        let bytes = folo_world::write_world_weights_to_bytes(&model, &meta, None).unwrap();
+        let rt = pollster::block_on(WorldRuntime::load(
+            bytes,
+            WorldLoadOptions { backend: BackendChoice::Cpu, denoise_steps: Some(1), ..Default::default() },
+        ))
+        .unwrap();
+        rt.reset_env("arena", 7).unwrap();
+
+        // 1. Stale `expected_gen` (simulating a same-turn reset/restore after JS step() entry) cancels cleanly.
+        let gen0 = rt.generation();
+        rt.reset_env("arena", 8).unwrap();
+        let stale = pollster::block_on(rt.step_action_at(
+            Action::Discrete(1),
+            WorldStepOptions::default(),
+            Some(gen0),
+        ))
+        .unwrap_err();
+        assert!(stale.contains("cancelled"), "{stale}");
+        assert_eq!(rt.inner.borrow().engine.state().step, 0);
+        assert_eq!(rt.inner.borrow().in_flight_gen, None);
+
+        // 2. While `in_flight_gen` is active, an overlapping `step` is rejected, and dropping `StepTxnGuard`
+        //    clears `in_flight_gen` cleanly so subsequent steps succeed.
+        let gen1 = rt.generation();
+        rt.inner.borrow_mut().in_flight_gen = Some(gen1);
+        {
+            let _guard = StepTxnGuard { inner: &rt.inner, generation: gen1 };
+            let overlap = pollster::block_on(rt.step_discrete(1, WorldStepOptions::default())).unwrap_err();
+            assert!(overlap.contains("already in flight"), "{overlap}");
+            // `fork()` while a step is in flight captures the pre-step consistent pair (step 0).
+            let h = rt.fork();
+            assert_eq!(rt.inner.borrow().snapshots.get(&h).unwrap().state.step, 0);
+            rt.drop_snapshot(h);
+        }
+        assert_eq!(rt.inner.borrow().in_flight_gen, None);
+        let ok = pollster::block_on(rt.step_discrete(1, WorldStepOptions::default())).unwrap();
+        assert_eq!(ok.step, 1);
     }
 }
