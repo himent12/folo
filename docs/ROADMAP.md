@@ -78,6 +78,19 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   resume (bounded re-provision and checkpoint recovery on unexpected worker preemption).
   Next: providers that expose a raw port (Vast.ai, Lambda)
 
+- [x] world models: action-conditioned pixel-space Rectified Flow world models (`FlowWorldModel`, `folo-world-n/s/m` +
+  `tiny`) built from scratch across the entire FOLO stack (#933–#945): `folo-core`/`folo-gpu` primitives (`GELU`,
+  `group_norm`, `pixel_shuffle/unshuffle`, `checkpoint`, `with_autocast`, Philox PRNG, `ForwardPlans::run_many`; #936),
+  `folo-nn` layers & `.folo` `TaskKind::World` weights (`GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `FiLM`,
+  `AdaLNZero`, 2-D `RoPE`, `MultiHeadAttention` + transactional `KvCache`, `GRUCell`; #934, #938), `folo-data::world`
+  `.fep` episode shards, `SequenceLoader`, and IEEE-exact zero-`libm` environments (`arena`, `breakout`, `drive`; #935),
+  `crates/folo-world` (`SpatialCodec` + `WorldModel` + `RolloutEngine` at ~856 FPS on RTX 4080 SUPER with O(1)
+  counterfactual branching, `WorldTrainer` with WSD + `PC-PEMA` + AMP, `WorldEvaluator`, `examples/world-arena`,
+  docs/WORLD.md; #939), 4-axis `folo-bench::world` suite (#937), `folo-api::world` (#933), `folo world` CLI (#940),
+  `/api/world/*` HTTP + SSE + interactive rollout sessions (#942), `folo-wasm` `FoloWorld` browser WebGPU/SIMD128
+  runtime (#941), 9 agent-first `folo-mcp` world tools & `folo://world/*` resources (#944), and interactive World Models
+  Playgrounds in both FOLO Studio (#943) and FOLO Desktop (#945)
+
 ## M5 — polish
 - [x] README showcase, QUICKSTART, screenshots, llms.txt (#71)
 - [x] dogfooding report 3 (#134) and its fixes: GPU memory released after runs, published weights as models, AMP refused up front, server-built CLI command (#140); eval provenance (#138)

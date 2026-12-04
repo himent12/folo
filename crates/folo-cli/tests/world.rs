@@ -143,13 +143,14 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
     assert!(insp["params"].as_u64().unwrap() > 0);
     assert!(insp["bytes"].as_u64().unwrap() > 0);
 
-    // Eval on dataset split.
+    // Eval on dataset split (request more episodes than available to verify `episodes` reports actual count).
     let ev_ds = cmd_ok(
         &["world", "eval", "--model", s(&best_wt), "--data", s(&ds)],
-        "--split val --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",
+        "--split val --horizon 2 --episodes 99 --denoise-steps 2 --device cpu --seed 42",
     );
     assert_eq!(ev_ds["source"], "dataset");
     assert_eq!(ev_ds["split"], "val");
+    assert_eq!(ev_ds["episodes"], 1);
     assert_eq!(varr(&ev_ds["report"]["rollout"]).len(), 2);
     assert!(ev_ds["report"]["psnr_1step"].as_f64().is_some());
 
@@ -160,6 +161,7 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
     );
     assert_eq!(ev_env["source"], "env");
     assert_eq!(ev_env["env"], "arena");
+    assert_eq!(ev_env["episodes"], 1);
     assert_eq!(varr(&ev_env["report"]["rollout"]).len(), 2);
     assert!(ev_env["entity_presence_recall"].as_f64().is_some());
 

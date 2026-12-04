@@ -77,6 +77,8 @@ impl WorldEvalConfig {
 pub struct WorldEvalResult {
     /// Wire-format [`WorldEvalReport`] (`folo-api`) ready for HTTP/CLI/Studio reporting.
     pub report: WorldEvalReport,
+    /// Actual number of episodes scored (capped by dataset split length or `max_episodes`).
+    pub episodes_evaluated: usize,
     /// Mean Euclidean entity centroid error in pixels (populated for built-in environments).
     pub mean_centroid_err_px: Option<f32>,
     /// Mean active entity visibility recall in `[0, 1]` (populated for built-in environments).
@@ -190,6 +192,7 @@ impl WorldEvaluator {
         let report = acc.finish_report(acs_acc, acs_div, step_ms, fps, &reward_acc);
         Ok(WorldEvalResult {
             report,
+            episodes_evaluated: cfg.max_episodes,
             mean_centroid_err_px: (ent_err_n > 0).then(|| (ent_err_sum / ent_err_n as f64) as f32),
             entity_presence_recall: (ent_vis_n > 0).then(|| (ent_vis_sum / ent_vis_n as f64) as f32),
             mean_motion_delta_error: acc.mean_motion_delta_error() as f32,
@@ -329,6 +332,7 @@ impl WorldEvaluator {
 
         Ok(WorldEvalResult {
             report,
+            episodes_evaluated: evaluated,
             mean_centroid_err_px: None,
             entity_presence_recall: None,
             mean_motion_delta_error: acc.mean_motion_delta_error() as f32,
