@@ -541,8 +541,8 @@ fn spec1_legacy_weights_load_and_legacy_flow_objective_serde() {
     let bad_spec = WorldWeightsMeta::new_with_spec(nano_cfg, 99, OdeSolver::Euler, 1, None);
     assert!(bad_spec.is_err());
 
-    // 4. Legacy FlowObjectiveConfig JSON (pre-PR fields only) decodes to pre-PR semantics (0.0 / false / 1.0),
-    //    whereas FlowObjectiveConfig::default() uses the v2 defaults (0.15 / true / 4.0).
+    // 4. Legacy FlowObjectiveConfig JSON (both full pre-PR JSON and partial legacy JSON) decodes to
+    //    coherent pure v1 defaults without mixing v1/v2 fields, whereas Default::default() uses v2 defaults.
     let legacy_json = r#"{
         "logit_normal_mean": 0.0,
         "logit_normal_std": 1.0,
@@ -559,8 +559,105 @@ fn spec1_legacy_weights_load_and_legacy_flow_objective_serde() {
     assert_eq!(decoded.logit_normal_mean, 0.0);
     assert_eq!(decoded.context_noise_prob, 0.5);
 
+    let partial_legacy: FlowObjectiveConfig = serde_json::from_str(r#"{"cfg_drop_prob": 0.0}"#).unwrap();
+    assert_eq!(partial_legacy.cfg_drop_prob, 0.0);
+    assert_eq!(partial_legacy.logit_normal_mean, 0.0);
+    assert_eq!(partial_legacy.t_zero_prob, 0.0);
+    assert!(!partial_legacy.x1_loss_weighting);
+    assert_eq!(partial_legacy.context_noise_prob, 0.5);
+    assert_eq!(partial_legacy.max_context_noise, 0.7);
+    assert_eq!(partial_legacy.reward_loss_weight, 0.5);
+    assert_eq!(partial_legacy.done_loss_weight, 0.5);
+    assert_eq!(partial_legacy.done_pos_weight, 1.0);
+
     let fresh = FlowObjectiveConfig::default();
     assert_eq!(fresh.t_zero_prob, 0.15);
     assert!(fresh.x1_loss_weighting);
     assert_eq!(fresh.done_pos_weight, 4.0);
+
+    // 5. End-to-end WorldTrainer::resume on a spec-1 checkpoint with legacy 0.5/0.5 reward/done weights.
+    let ds = synth_arena_dataset(2, 6, 71);
+    let v1_train_cfg = WorldTrainConfig {
+        model: WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [32, 32],
+            2,
+            WorldActionConfig::Discrete { num_actions: 9 },
+        )
+        .with_reward_done(true),
+        flow: partial_legacy,
+        epochs: 2,
+        batch_size: 2,
+        lr0: 1e-3,
+        use_ema: true,
+        amp: false,
+        seed: 71,
+        device: Device::Cpu,
+        eval_every: 0,
+        ..WorldTrainConfig::default()
+    };
+    let v1_ckpt_path = dir.join("v1-ckpt.folo");
+    {
+        let mut init_rng = Rng::seed(folo_data::mix_seed(&[v1_train_cfg.seed, 0x1717_0001]));
+        let v1_model =
+            FlowWorldModel::new_for_spec(v1_train_cfg.model.clone(), WORLD_FORMAT_SPEC_V1, &mut init_rng)
+                .unwrap();
+        let ema_shadow = v1_model.clone_structure(v1_train_cfg.seed.wrapping_add(1)).unwrap();
+        let ema = folo_nn::ModelEma::with_power(ema_shadow, &v1_model, v1_train_cfg.ema_power).unwrap();
+        let opt = v1_train_cfg.build_optimizer(&v1_model).unwrap();
+        let loader = folo_data::world::SequenceLoader::new(
+            ds.clone(),
+            folo_data::world::SequenceLoaderConfig {
+                batch_size: v1_train_cfg.batch_size,
+                context_len: v1_train_cfg.model.context_len,
+                rollout_len: 1,
+                size: v1_train_cfg.model.image_size,
+                u8_frames: false,
+                normalize: folo_data::world::FrameNormalize::NegOneToOne,
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sched = v1_train_cfg.build_schedule(loader.batches_per_epoch() as u64).unwrap();
+        let meta = WorldWeightsMeta::new_with_spec(
+            v1_train_cfg.model.clone(),
+            WORLD_FORMAT_SPEC_V1,
+            v1_train_cfg.sample.solver,
+            v1_train_cfg.sample.num_steps,
+            Some(ds.action_space.clone()),
+        )
+        .unwrap();
+        let rng_state = folo_nn::io::RngState {
+            seed: v1_train_cfg.seed,
+            streams: std::collections::BTreeMap::from([(
+                "flow".to_string(),
+                Rng::seed(folo_data::mix_seed(&[v1_train_cfg.seed, 0xF100_0001])),
+            )]),
+        };
+        let train_json = serde_json::to_value(&v1_train_cfg).unwrap();
+        folo_world::save_world_checkpoint(
+            &v1_ckpt_path,
+            &folo_world::WorldCheckpointParts {
+                model: &v1_model,
+                meta: &meta,
+                ema: Some(&ema),
+                optimizer: opt.as_ref(),
+                schedule: &sched,
+                scaler: None,
+                rng: &rng_state,
+                epoch: 1,
+                best: folo_nn::io::BestState::default(),
+                best_from_val: false,
+                train_config: &train_json,
+                metrics: None,
+            },
+        )
+        .unwrap();
+    }
+    let mut resumed_v1 = WorldTrainer::resume(&v1_ckpt_path, v1_train_cfg, ds, None).unwrap();
+    assert_eq!(resumed_v1.model().format_spec(), WORLD_FORMAT_SPEC_V1);
+    let summary = resumed_v1.train().unwrap();
+    assert_eq!(summary.epochs_completed, 2);
+    assert!(summary.final_train_loss.total.is_finite());
 }

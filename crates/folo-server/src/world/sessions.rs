@@ -21,9 +21,7 @@ use folo_data::world::{
     resize_frame,
 };
 use folo_nn::Module;
-use folo_world::{
-    FlowWorldModel, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, load_world_weights_from_bytes,
-};
+use folo_world::{FlowWorldModel, RolloutEngine, SampleConfig, WorldModel, load_world_weights_from_bytes};
 use image::ImageDecoder as _;
 
 use crate::engine;
@@ -68,6 +66,7 @@ struct LiveSession {
     resolution: u32,
     action_space: WorldActionSpace,
     data_action_space: ActionSpace,
+    meta_action_space: Option<ActionSpace>,
     predict_reward: bool,
     predict_done: bool,
     created: String,
@@ -205,8 +204,13 @@ impl WorldSessions {
 
         let target_size = mref.meta.model.image_size;
         let ctx_len = mref.meta.model.context_len;
-        let (init_frames, init_actions) =
-            resolve_init_frames(&self.datasets, &req.init, target_size, ctx_len, &mref.meta.model.action)?;
+        let (init_frames, init_actions) = resolve_init_frames(
+            &self.datasets,
+            &req.init,
+            target_size,
+            ctx_len,
+            mref.meta.action_space.as_ref(),
+        )?;
         let initial_png = encode_png(init_frames.last().expect("non-empty init frames"))?;
 
         let bytes = std::fs::read(&mref.path).map_err(|e| {
@@ -243,6 +247,7 @@ impl WorldSessions {
             resolution: mref.model.imgsz,
             action_space: mref.model.action_space,
             data_action_space,
+            meta_action_space: mref.meta.action_space,
             predict_reward: mref.model.predict_reward,
             predict_done: mref.model.predict_done,
             created: rfc3339(unix_now()),
@@ -323,9 +328,8 @@ impl WorldSessions {
         let seed = req.seed.unwrap_or(s.original_seed);
         let target_size = s.engine.model().config().image_size;
         let ctx_len = s.engine.model().config().context_len;
-        let action_cfg = s.engine.model().config().action.clone();
         let (frames, init_actions) =
-            resolve_init_frames(&self.datasets, &init, target_size, ctx_len, &action_cfg)?;
+            resolve_init_frames(&self.datasets, &init, target_size, ctx_len, s.meta_action_space.as_ref())?;
         let png = encode_png(frames.last().expect("non-empty init frames"))?;
 
         s.engine.reset_frames_with_actions(&frames, &init_actions, Some(seed)).map_err(world_error)?;
@@ -597,7 +601,7 @@ fn resolve_init_frames(
     init: &WorldSessionInit,
     target_size: [u32; 2],
     ctx_len: usize,
-    model_action: &WorldActionConfig,
+    model_action_space: Option<&ActionSpace>,
 ) -> Result<(Vec<Image>, Vec<Action>)> {
     match init {
         WorldSessionInit::EnvSeed { env, seed } => {
@@ -646,25 +650,23 @@ fn resolve_init_frames(
                 });
             }
             let mut actions = Vec::new();
+            // Seed context actions only when the model's recorded checkpoint `ActionSpace` exactly
+            // matches the dataset's `ActionSpace` (same names/bounds, not just cardinality/dim).
             if f > start
-                && WorldActionConfig::from_action_space(sp.action_space()).ok().as_ref() == Some(model_action)
+                && model_action_space == Some(sp.action_space())
                 && let Ok(trans) = sp.get_transitions(ep_idx)
             {
-                let valid = match (sp.action_space(), model_action) {
-                    (ActionSpace::Discrete { .. }, WorldActionConfig::Discrete { num_actions })
-                        if trans.actions_discrete.len() >= f =>
-                    {
+                let valid = match sp.action_space() {
+                    ActionSpace::Discrete { names } if trans.actions_discrete.len() >= f => {
                         let slice = &trans.actions_discrete[start..f];
-                        if slice.iter().all(|&a| (a as usize) < *num_actions) {
+                        if slice.iter().all(|&a| (a as usize) < names.len()) {
                             actions.extend(slice.iter().map(|&a| Action::Discrete(a)));
                             true
                         } else {
                             false
                         }
                     }
-                    (ActionSpace::Continuous { dim, .. }, WorldActionConfig::Continuous { .. })
-                        if trans.actions_continuous.len() >= f * dim =>
-                    {
+                    ActionSpace::Continuous { dim, .. } if trans.actions_continuous.len() >= f * dim => {
                         let slice = &trans.actions_continuous[start * dim..f * dim];
                         if slice.iter().all(|v| v.is_finite()) {
                             for idx in start..f {

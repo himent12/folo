@@ -578,9 +578,47 @@ fn action_history_conditioning_and_flow_objective_upgrades() {
         l_v.velocity
     );
 
-    // 4. Verify CFG dropout on full [B, L] discrete & [B, L, dim(+1)] continuous histories and
-    //    verify t_zero_prob = 1.0 + done_pos_weight scaling (4.0 vs 1.0 => exact 4x positive-class CE).
-    let act_null = Tensor::from_slice(&[4u32, 4, 4, 4], [2, 2]).unwrap();
+    // 4. Directly verify `t_zero_prob = 1.0` delivers exact `t == 0.0` timesteps and `cfg_drop_prob = 1.0`
+    //    replaces full `[B, L]` discrete and `[B, L, dim(+1)]` continuous histories with exact null tokens/flags.
+    struct RecordingFlowModel {
+        cfg: WorldModelConfig,
+        last_t: std::sync::Mutex<Vec<f32>>,
+        last_act_u32: std::sync::Mutex<Vec<u32>>,
+        last_act_f32: std::sync::Mutex<Vec<f32>>,
+        last_act_dims: std::sync::Mutex<Vec<usize>>,
+    }
+    impl Module for RecordingFlowModel {
+        fn visit_children(&self, _f: &mut dyn FnMut(&str, &dyn Module)) {}
+    }
+    impl WorldModel for RecordingFlowModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn supports_action_history(&self) -> bool {
+            true
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            _context: &Tensor,
+            t: &Tensor,
+            _tau: &Tensor,
+            action: &Tensor,
+        ) -> folo_world::Result<folo_world::VelocityOutput> {
+            *self.last_t.lock().unwrap() = t.to_vec::<f32>().unwrap();
+            *self.last_act_dims.lock().unwrap() = action.dims().to_vec();
+            match action.dtype() {
+                DType::U32 => *self.last_act_u32.lock().unwrap() = action.to_vec::<u32>().unwrap(),
+                _ => *self.last_act_f32.lock().unwrap() = action.to_vec::<f32>().unwrap(),
+            }
+            Ok(folo_world::VelocityOutput {
+                velocity: Tensor::zeros(x_t.dims()),
+                reward: None,
+                done_logits: None,
+            })
+        }
+    }
+
     let obj_drop_all = FlowObjective::new(FlowObjectiveConfig {
         t_zero_prob: 1.0,
         cfg_drop_prob: 1.0,
@@ -589,39 +627,53 @@ fn action_history_conditioning_and_flow_objective_upgrades() {
         ..FlowObjectiveConfig::default()
     })
     .unwrap();
-    let obj_no_drop =
-        FlowObjective::new(FlowObjectiveConfig { cfg_drop_prob: 0.0, ..obj_drop_all.config().clone() })
-            .unwrap();
-    let l_dropped = obj_drop_all
-        .compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(123))
-        .unwrap();
-    let l_explicit_null = obj_no_drop
-        .compute_loss(&model, &x1, &ctx, &act_null, Some(&rew), Some(&done), &mut Rng::seed(123))
-        .unwrap();
-    assert!(
-        (l_dropped.velocity - l_explicit_null.velocity).abs() < 1e-6,
-        "cfg_drop_prob=1.0 on [B, L] must match explicit null history ({} vs {})",
-        l_dropped.velocity,
-        l_explicit_null.velocity
+    let rec_disc = RecordingFlowModel {
+        cfg: WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [16, 16],
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        ),
+        last_t: Default::default(),
+        last_act_u32: Default::default(),
+        last_act_f32: Default::default(),
+        last_act_dims: Default::default(),
+    };
+    obj_drop_all.compute_loss(&rec_disc, &x1, &ctx, &act, None, None, &mut Rng::seed(123)).unwrap();
+    assert_eq!(*rec_disc.last_t.lock().unwrap(), vec![0.0, 0.0], "t_zero_prob=1.0 must pass exact t=0.0");
+    assert_eq!(*rec_disc.last_act_dims.lock().unwrap(), vec![2, 2]);
+    assert_eq!(
+        *rec_disc.last_act_u32.lock().unwrap(),
+        vec![4, 4, 4, 4],
+        "cfg_drop_prob=1.0 must replace every [B, L] discrete slot with null index num_actions"
     );
 
-    // Continuous [B, L, dim] and [B, L, dim + 1] CFG dropout equivalence.
-    let c_cfg =
-        WorldModelConfig::new(WorldScale::TinyTest, [16, 16], 2, WorldActionConfig::Continuous { dim: 2 });
-    let c_model = FlowWorldModel::new(c_cfg, &mut Rng::seed(13)).unwrap();
+    let rec_cont = RecordingFlowModel {
+        cfg: WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [16, 16],
+            2,
+            WorldActionConfig::Continuous { dim: 2 },
+        ),
+        last_t: Default::default(),
+        last_act_u32: Default::default(),
+        last_act_f32: Default::default(),
+        last_act_dims: Default::default(),
+    };
     let c_act_raw = Tensor::from_slice(&[0.5f32, -0.2, 0.3, 0.4, -0.1, 0.8, 0.2, -0.7], [2, 2, 2]).unwrap();
     let c_act_flag =
         Tensor::from_slice(&[0.5f32, -0.2, 1.0, 0.3, 0.4, 1.0, -0.1, 0.8, 1.0, 0.2, -0.7, 1.0], [2, 2, 3])
             .unwrap();
-    let c_act_null = Tensor::zeros([2, 2, 3]);
-    let lc_drop_raw =
-        obj_drop_all.compute_loss(&c_model, &x1, &ctx, &c_act_raw, None, None, &mut Rng::seed(124)).unwrap();
-    let lc_drop_flag =
-        obj_drop_all.compute_loss(&c_model, &x1, &ctx, &c_act_flag, None, None, &mut Rng::seed(124)).unwrap();
-    let lc_null =
-        obj_no_drop.compute_loss(&c_model, &x1, &ctx, &c_act_null, None, None, &mut Rng::seed(124)).unwrap();
-    assert!((lc_drop_raw.velocity - lc_null.velocity).abs() < 1e-6);
-    assert!((lc_drop_flag.velocity - lc_null.velocity).abs() < 1e-6);
+    for (label, c_act) in [("raw [B,L,dim]", &c_act_raw), ("flagged [B,L,dim+1]", &c_act_flag)] {
+        obj_drop_all.compute_loss(&rec_cont, &x1, &ctx, c_act, None, None, &mut Rng::seed(124)).unwrap();
+        assert_eq!(*rec_cont.last_t.lock().unwrap(), vec![0.0, 0.0], "{label}: exact t=0.0");
+        assert_eq!(*rec_cont.last_act_dims.lock().unwrap(), vec![2, 2, 3], "{label}: dropped shape");
+        assert_eq!(
+            *rec_cont.last_act_f32.lock().unwrap(),
+            vec![0.0f32; 12],
+            "{label}: cfg_drop_prob=1.0 must zero coords and trailing cond_flag"
+        );
+    }
 
     let done_all_pos = Tensor::from_slice(&[1u8, 1], [2]).unwrap();
     let obj_pw1 = FlowObjective::new(FlowObjectiveConfig {

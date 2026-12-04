@@ -54,7 +54,7 @@ pub struct FlowObjectiveConfig {
 }
 
 fn default_logit_normal_mean() -> f32 {
-    -0.4
+    0.0
 }
 fn default_logit_normal_std() -> f32 {
     1.0
@@ -66,19 +66,19 @@ fn default_legacy_x1_loss_weighting() -> bool {
     false
 }
 fn default_context_noise_prob() -> f32 {
-    0.15
+    0.5
 }
 fn default_max_context_noise() -> f32 {
-    0.10
+    0.7
 }
 fn default_cfg_drop_prob() -> f32 {
     0.1
 }
 fn default_reward_loss_weight() -> f32 {
-    0.05
+    0.5
 }
 fn default_done_loss_weight() -> f32 {
-    0.02
+    0.5
 }
 fn default_legacy_done_pos_weight() -> f32 {
     1.0
