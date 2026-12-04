@@ -528,6 +528,9 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
         manifest.has_rewards,
         manifest.has_dones,
     )?;
+    for f in &frame_paths {
+        crate::guard::check(f).map_err(|e| DataError::io(f, e))?;
+    }
     let (w, h) = probe_size(&frame_paths[0])?;
     let mut total_bytes = std::fs::metadata(&steps_path).map_or(0, |m| m.len());
     for f in &frame_paths {
@@ -535,6 +538,7 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
     }
     let meta_candidate = ep_dir.join("meta.json");
     let meta_path = if meta_candidate.is_file() {
+        crate::guard::check(&meta_candidate).map_err(|e| DataError::io(&meta_candidate, e))?;
         total_bytes += std::fs::metadata(&meta_candidate).map_or(0, |m| m.len());
         Some(meta_candidate)
     } else {

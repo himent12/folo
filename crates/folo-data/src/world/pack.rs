@@ -142,6 +142,7 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
             for split in Split::ALL {
                 let s = ds.split(split);
                 for (i, shard_path) in s.shard_paths().iter().enumerate() {
+                    crate::guard::check(shard_path).map_err(|e| DataError::io(shard_path, e))?;
                     let rel = format!("shards/{split}-{i:04}.fep");
                     let len = std::fs::metadata(shard_path).map_err(|e| DataError::io(shard_path, e))?.len();
                     canonical_splits.paths_mut(split).push(rel.clone());
@@ -159,6 +160,7 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
                 for ep in s.frame_episodes() {
                     let base = format!("episodes/{split}/{}", ep.id);
                     for frame_path in &ep.frame_paths {
+                        crate::guard::check(frame_path).map_err(|e| DataError::io(frame_path, e))?;
                         let fname = frame_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -167,11 +169,13 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
                             std::fs::metadata(frame_path).map_err(|e| DataError::io(frame_path, e))?.len();
                         entries.push((format!("{base}/frames/{fname}"), frame_path.clone(), len));
                     }
+                    crate::guard::check(&ep.steps_path).map_err(|e| DataError::io(&ep.steps_path, e))?;
                     let slen = std::fs::metadata(&ep.steps_path)
                         .map_err(|e| DataError::io(&ep.steps_path, e))?
                         .len();
                     entries.push((format!("{base}/steps.jsonl"), ep.steps_path.clone(), slen));
                     if let Some(meta_path) = &ep.meta_path {
+                        crate::guard::check(meta_path).map_err(|e| DataError::io(meta_path, e))?;
                         let mlen =
                             std::fs::metadata(meta_path).map_err(|e| DataError::io(meta_path, e))?.len();
                         entries.push((format!("{base}/meta.json"), meta_path.clone(), mlen));
@@ -207,6 +211,7 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
         out.write_all(header.as_bytes()).map_err(|e| DataError::io(name, e))?;
         match content {
             TarContent::File(file, len) => {
+                crate::guard::check(file).map_err(|e| DataError::io(file, e))?;
                 let f = std::fs::File::open(file).map_err(|e| DataError::io(file, e))?;
                 let copied = std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(file, e))?;
                 if copied != len {

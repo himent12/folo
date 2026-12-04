@@ -523,16 +523,53 @@ fn check_frames_path(
         ));
         return;
     }
+    if !dir.is_dir() {
+        report.issues.push(WorldCheckIssue::new(
+            WorldCheckKind::CorruptEpisode,
+            Some(split),
+            None,
+            dir,
+            format!("expected frames split directory at {}, found non-directory", crate::paths::shown(dir)),
+            None,
+        ));
+        return;
+    }
     let ep_dirs: Vec<PathBuf> = if dir.join("frames").is_dir() || dir.join("steps.jsonl").is_file() {
         vec![dir.to_path_buf()]
     } else {
-        let mut subs: Vec<PathBuf> = std::fs::read_dir(dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                report.issues.push(WorldCheckIssue::new(
+                    WorldCheckKind::CorruptEpisode,
+                    Some(split),
+                    None,
+                    dir,
+                    format!("failed to read frames split directory: {e}"),
+                    None,
+                ));
+                return;
+            }
+        };
+        let mut subs: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            match entry {
+                Ok(e) => {
+                    let p = e.path();
+                    if p.is_dir() {
+                        subs.push(p);
+                    }
+                }
+                Err(e) => report.issues.push(WorldCheckIssue::new(
+                    WorldCheckKind::CorruptEpisode,
+                    Some(split),
+                    None,
+                    dir,
+                    format!("failed to read directory entry: {e}"),
+                    None,
+                )),
+            }
+        }
         subs.sort();
         subs
     };

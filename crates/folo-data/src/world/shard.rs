@@ -250,7 +250,7 @@ pub fn encode_frame(img: &Image, codec: FrameCodec, jpeg_quality: u8) -> Result<
     }
 }
 
-/// Decodes frame bytes according to `codec` and expected `(width, height)`.
+/// Decodes frame bytes according to `codec` and validates the declared codec signature and `(width, height)`.
 pub fn decode_frame_bytes(bytes: &[u8], codec: FrameCodec, width: u32, height: u32) -> Result<Image> {
     match codec {
         FrameCodec::RawRgb24 => {
@@ -266,7 +266,32 @@ pub fn decode_frame_bytes(bytes: &[u8], codec: FrameCodec, width: u32, height: u
             }
             Ok(Image { width, height, data: bytes.to_vec() })
         }
-        FrameCodec::Png | FrameCodec::Jpeg => decode(bytes),
+        FrameCodec::Png => {
+            if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                return Err(DataError::Format("frame bytes do not match declared PNG codec".into()));
+            }
+            let img = decode(bytes)?;
+            if img.width != width || img.height != height {
+                return Err(DataError::Format(format!(
+                    "decoded PNG frame is {}x{}, expected {width}x{height}",
+                    img.width, img.height
+                )));
+            }
+            Ok(img)
+        }
+        FrameCodec::Jpeg => {
+            if !bytes.starts_with(&[0xFF, 0xD8]) {
+                return Err(DataError::Format("frame bytes do not match declared JPEG codec".into()));
+            }
+            let img = decode(bytes)?;
+            if img.width != width || img.height != height {
+                return Err(DataError::Format(format!(
+                    "decoded JPEG frame is {}x{}, expected {width}x{height}",
+                    img.width, img.height
+                )));
+            }
+            Ok(img)
+        }
     }
 }
 
@@ -278,6 +303,7 @@ pub struct FepWriter<W: Write + Seek> {
     cursor: u64,
     payload_hash: u64,
     finished: bool,
+    failed: bool,
 }
 
 impl FepWriter<BufWriter<std::fs::File>> {
@@ -313,6 +339,7 @@ impl<W: Write + Seek> FepWriter<W> {
             cursor: FEP_HEADER_SIZE as u64,
             payload_hash: FNV_OFFSET_BASIS,
             finished: false,
+            failed: false,
         })
     }
 
@@ -327,17 +354,24 @@ impl<W: Write + Seek> FepWriter<W> {
     }
 
     fn write_payload(&mut self, bytes: &[u8]) -> Result<()> {
-        self.out.write_all(bytes).map_err(|e| DataError::io("fep payload", e))?;
-        self.payload_hash = fnv1a_update(self.payload_hash, bytes);
-        self.cursor = self
+        let next = self
             .cursor
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| DataError::Config("fep shard size overflow".into()))?;
+        if let Err(e) = self.out.write_all(bytes) {
+            self.failed = true;
+            return Err(DataError::io("fep payload", e));
+        }
+        self.payload_hash = fnv1a_update(self.payload_hash, bytes);
+        self.cursor = next;
         Ok(())
     }
 
     /// Appends one episode to the shard.
     pub fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> {
+        if self.failed {
+            return Err(DataError::Format("FepWriter is poisoned after a prior I/O failure".into()));
+        }
         let n = ep.frames.len();
         if n < 2 {
             return Err(DataError::Config(format!("episode {:?} needs at least 2 frames, got {n}", ep.id)));
@@ -497,6 +531,9 @@ impl<W: Write + Seek> FepWriter<W> {
 
     /// Writes the trailing `EpisodeIndex`, updates the 64-byte header with final magic and digest, and flushes.
     pub fn finish(mut self) -> Result<FepHeader> {
+        if self.failed {
+            return Err(DataError::Format("cannot finalize FepWriter after a prior I/O failure".into()));
+        }
         let index_offset = self.cursor;
         debug_assert_eq!(index_offset % 8, 0);
         for entry in &self.index {

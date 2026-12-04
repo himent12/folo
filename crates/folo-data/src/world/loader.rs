@@ -573,7 +573,7 @@ impl SequenceLoader {
             .and_then(|p| p.checked_mul(3))
             .ok_or_else(|| DataError::Config(format!("target size {:?} overflows frame buffer", cfg.size)))?;
         let elem_bytes = if cfg.u8_frames { 1usize } else { size_of::<f32>() };
-        let _batch_bytes = cfg
+        let batch_bytes = cfg
             .batch_size
             .checked_mul(t_len)
             .and_then(|n| n.checked_mul(frame_elems))
@@ -581,16 +581,23 @@ impl SequenceLoader {
             .ok_or_else(|| {
                 DataError::Config("sequence batch frame allocation size overflows usize".into())
             })?;
+        if batch_bytes > isize::MAX as usize {
+            return Err(DataError::Config("sequence batch frame allocation exceeds isize::MAX".into()));
+        }
         let continuous = ds.action_space().is_continuous();
         let action_dim = if continuous { ds.action_space().size() } else { 0 };
         if continuous {
-            cfg.batch_size
+            let act_bytes = cfg
+                .batch_size
                 .checked_mul(t_len - 1)
                 .and_then(|n| n.checked_mul(action_dim))
                 .and_then(|n| n.checked_mul(size_of::<f32>()))
                 .ok_or_else(|| {
                     DataError::Config("sequence batch action allocation size overflows usize".into())
                 })?;
+            if act_bytes > isize::MAX as usize {
+                return Err(DataError::Config("sequence batch action allocation exceeds isize::MAX".into()));
+            }
         }
         for ep in 0..ds.len() {
             let n = ds.episode_len(ep);
@@ -755,20 +762,22 @@ enum SeqInner {
 fn spawn_seq(shared: Arc<Shared>, specs: Arc<Vec<WindowSpec>>, epoch: u32, num_batches: usize) -> SeqInner {
     let cfg = &shared.cfg;
     let total = specs.len();
+    let workers = cfg.workers.min(total.max(1)).min(1024);
+    let prefetch = cfg.prefetch_batches.clamp(1, num_batches.max(1));
     let window = cfg
         .batch_size
-        .saturating_mul(cfg.prefetch_batches.saturating_add(1))
-        .saturating_add(cfg.workers)
+        .saturating_mul(prefetch.saturating_add(1))
+        .saturating_add(workers)
         .min(total.max(1))
         .max(1);
     let ring_cap = window.next_power_of_two();
     let ring_mask = ring_cap - 1;
     let gate = Arc::new(Gate { state: Mutex::new((0, 0)), cv: Condvar::new(), stop: AtomicBool::new(false) });
     let (sample_tx, sample_rx) = unbounded::<(usize, Result<BuiltWindow>)>();
-    let (batch_tx, batch_rx) = bounded::<Result<SequenceBatch>>(cfg.prefetch_batches.max(1));
-    let mut threads = Vec::with_capacity(cfg.workers + 1);
+    let (batch_tx, batch_rx) = bounded::<Result<SequenceBatch>>(prefetch);
+    let mut threads = Vec::with_capacity(workers + 1);
 
-    for w in 0..cfg.workers {
+    for w in 0..workers {
         let (shared_w, specs_w, gate_w, tx) =
             (shared.clone(), specs.clone(), gate.clone(), sample_tx.clone());
         match std::thread::Builder::new().name(format!("folo-world-{w}")).spawn(move || {
