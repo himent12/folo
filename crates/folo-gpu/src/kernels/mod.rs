@@ -52,6 +52,7 @@ pub mod optim;
 pub mod pool_grad;
 pub mod pooling;
 pub mod reduce;
+pub mod rng;
 pub mod softmax_bwd;
 pub mod strided;
 pub mod vision;
@@ -96,6 +97,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         pool_grad::DEFS,
         pooling::DEFS,
         reduce::DEFS,
+        rng::DEFS,
         softmax_bwd::DEFS,
         strided::DEFS,
         vision::DEFS,

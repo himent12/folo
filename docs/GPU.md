@@ -181,11 +181,12 @@ back. `ctx.bind_cache_len()` is its size; `ctx.set_bind_cache(false)` (or `FOLO_
 created afterwards) turns it off for A/B runs, and the `dispatch_ab` bench of folo-vision compares both in one
 process.
 
-**Forward plans** (`context/plan.rs`, `backend/plan.rs`). An inference forward of one model on one input shape
-encodes the same dispatches on the same buffers every call, so `ForwardPlans::run` records the call once and
+**Forward plans** (`context/plan.rs`, `backend/plan.rs`). An inference forward of one model on one input shape (or
+multi-input call via `ForwardPlans::run_many`, with `ForwardPlans::run` delegating to it)
+encodes the same dispatches on the same buffers every call, so `ForwardPlans::run` / `run_many` records the call once and
 replays it as a flat list: no tensor-op layer, no pool or bind-group lookups, no parameter packing. A recording
 notes every dispatch, copy and clear the context encodes and every buffer the pool hands out; it is refused if the
-call uploads or reads back. Each buffer then gets a role: the caller's input and the results (bound per replay,
+call uploads or reads back. Each buffer then gets a role: the caller's inputs (`Buf::Input(i)`) and the results (bound per replay,
 the results to fresh pool buffers, so a replay never writes a buffer a caller still holds), intermediates (taken
 out of the pool and owned by the plan), the caller's listed tensors and the dummy buffer (kept); any other buffer
 refuses the plan. Bind groups that bind neither input nor results are made once, the others per replay (and kept
@@ -412,6 +413,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | detection candidates | `kernels::vision::detect_candidates` | f32, f16 → u32 (decoded in f32) | one thread per (image, anchor) (`detect.wgsl`, prepending `detect_common.wgsl` for `sigmoid_f`/`fexp`): exploits sigmoid monotonicity by scanning raw class logits first (with an explicit `c = 0` NaN bit-test), evaluating `sigmoid_f` on the winning logit — and, for an above-threshold winner at `c > 0`, on the previous running maximum to decide whether to rescan `0..best` for an earlier f32 tie; above `conf`, computes the DFL softmax expectation of each side (register-caching `R` logits per side in a single global read when `R ∈ 1..=32`, general two-pass fallback otherwise), the box around the anchor times the stride, and appends a 7-word record `(anchor, class, score, x1, y1, x2, y2)` with an atomic counter per image |
 | candidate-first detection | `kernels::detect_sites::{class_sites, scatter_sites, decode_sites}`, `kernels::conv::conv2d_sites` | f32, f16 → u32 | docs/MODEL.md §9.5: `sites_class` (prepending `detect_common.wgsl` for `sigmoid_f` and exploiting sigmoid monotonicity) collects above-`conf` pixels and their 3×3 receptive-field sites into fixed-capacity per-level lists; `conv2d_sites` + `sites_scatter` run the box branch only at those sites; `sites_decode` (prepending `detect_common.wgsl` for `fexp` and register-caching `R` DFL logits per side when `R ∈ 1..=32`) writes the same 7-word candidate records plus a per-image overflow bitmask word (one bit per level, `1 << level`) |
 | multi-label candidates | `kernels::detect::multi_label_candidates` (`detect::multi_label_candidates` on tensors) | f32 → u32 | validation's NMS input (`det_candidates.wgsl`): one thread per (image, anchor) over a decoded `[B, 4 + nc, A]`; for `nc <= 128`, caches per-anchor above-`conf` class hits in a 128-bit bitmask (`array<u32, 4>`), reserves `n` slots with one atomic add on its image's counter, and iterates only set bits via `countTrailingZeros` to write `(anchor, class, score bits)` records up to `cap` (two-pass scan for `nc > 128`; the count keeps going so the host sees an overflow). Scores are copied, not recomputed, so the pairs are the decoded values bit for bit; `folo_vision::nms::non_max_suppression_pairs` sorts them back to `(anchor, class)` order |
+| Philox PRNG | `kernels::rng::{rand_uniform_philox, rand_normal_philox}` | f32, f16 | deterministic counter-based Philox-4x32-10 (`philox_rng.wgsl`, pure `u32` 16-bit half-word multiply, wasm32/WebGPU portable): `MODE = 0` uniform `[lo, hi)` (bit-exact with CPU for `[0, 1)` and exact power-of-two spans; within `max(|lo|, |hi|, hi - lo) * f32::EPSILON` for arbitrary ranges due to GPU FMA contraction; clamped in output dtype to `[lo, hi)`) and `MODE = 1` Box-Muller normal `(mean, std)` |
 
 The f16 kernels need `shader-f16`; without it they return `GpuError::Unsupported`. Everything not listed as f16
 is f32-only. f16 is storage: every f16 kernel widens to f32 on load, computes and accumulates in f32, and rounds once

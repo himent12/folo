@@ -67,7 +67,7 @@ fn with_recorder(ctx: &GpuContext, f: impl FnOnce(&mut Recorder)) {
 #[derive(Clone)]
 enum Buf {
     Fixed(wgpu::Buffer),
-    Input,
+    Input(usize),
     Output(usize),
 }
 
@@ -89,12 +89,12 @@ struct DynamicBind {
 
 fn resolve_buf<'a>(
     buf: &'a Buf,
-    input: Option<&'a wgpu::Buffer>,
+    inputs: &[&'a wgpu::Buffer],
     results: &[&'a wgpu::Buffer],
 ) -> &'a wgpu::Buffer {
     match buf {
         Buf::Fixed(b) => b,
-        Buf::Input => input.expect("a replay of a plan has its input"),
+        Buf::Input(k) => inputs[*k],
         Buf::Output(k) => results[*k],
     }
 }
@@ -104,7 +104,7 @@ fn create_dynamic_bind(
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
     buffers: &[Buf],
-    input: Option<&wgpu::Buffer>,
+    inputs: &[&wgpu::Buffer],
     results: &[&wgpu::Buffer],
 ) -> wgpu::BindGroup {
     const INLINE_REFS: usize = 24;
@@ -112,13 +112,13 @@ fn create_dynamic_bind(
         return super::binds::create(device, layout, uniform, &[]);
     }
     if buffers.len() <= INLINE_REFS {
-        let mut refs = [resolve_buf(&buffers[0], input, results); INLINE_REFS];
+        let mut refs = [resolve_buf(&buffers[0], inputs, results); INLINE_REFS];
         for (slot, buf) in refs.iter_mut().zip(buffers.iter()).skip(1) {
-            *slot = resolve_buf(buf, input, results);
+            *slot = resolve_buf(buf, inputs, results);
         }
         super::binds::create(device, layout, uniform, &refs[..buffers.len()])
     } else {
-        let refs: Vec<_> = buffers.iter().map(|buf| resolve_buf(buf, input, results)).collect();
+        let refs: Vec<_> = buffers.iter().map(|buf| resolve_buf(buf, inputs, results)).collect();
         super::binds::create(device, layout, uniform, &refs)
     }
 }
@@ -166,7 +166,7 @@ pub(crate) struct Plan {
 
 enum Role {
     Keep,
-    Input,
+    Input(usize),
     Output(usize),
     Internal(usize),
 }
@@ -411,14 +411,14 @@ impl GpuContext {
     /// Encodes a [`Frozen`] list into the open command batch.
     pub fn replay_frozen(&self, f: &Frozen) {
         let mut b = self.inner.batch.lock().expect("batch lock");
-        self.encode_steps(&mut b, f, None, &[], &mut []);
+        self.encode_steps(&mut b, f, &[], &[], &mut []);
     }
 
     fn encode_steps(
         &self,
         b: &mut super::Batch,
         f: &Frozen,
-        input: Option<&wgpu::Buffer>,
+        inputs: &[&wgpu::Buffer],
         results: &[&wgpu::Buffer],
         last: &mut [Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>],
     ) {
@@ -438,7 +438,7 @@ impl GpuContext {
                                         && held
                                             .iter()
                                             .zip(&d.buffers)
-                                            .all(|(h, buf)| h == resolve_buf(buf, input, results))
+                                            .all(|(h, buf)| h == resolve_buf(buf, inputs, results))
                             );
                             if !hit {
                                 let u = f.uniform.as_ref().expect("a dispatch makes the buffer");
@@ -447,14 +447,14 @@ impl GpuContext {
                                     &d.layout,
                                     u,
                                     &d.buffers,
-                                    input,
+                                    inputs,
                                     results,
                                 );
                                 self.inner.stats.bind_groups.fetch_add(1, Ordering::Relaxed);
                                 let bufs = d
                                     .buffers
                                     .iter()
-                                    .map(|buf| resolve_buf(buf, input, results).clone())
+                                    .map(|buf| resolve_buf(buf, inputs, results).clone())
                                     .collect();
                                 last[*i] = Some((bufs, g));
                             }
@@ -468,14 +468,14 @@ impl GpuContext {
                     self.inner.stats.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 Step::Copy { src, src_off, dst, dst_off, len } => self.encoder(b).copy_buffer_to_buffer(
-                    resolve_buf(src, input, results),
+                    resolve_buf(src, inputs, results),
                     *src_off,
-                    resolve_buf(dst, input, results),
+                    resolve_buf(dst, inputs, results),
                     *dst_off,
                     *len,
                 ),
                 Step::Clear { buf, bytes } => {
-                    self.encoder(b).clear_buffer(resolve_buf(buf, input, results), 0, Some(*bytes))
+                    self.encoder(b).clear_buffer(resolve_buf(buf, inputs, results), 0, Some(*bytes))
                 }
             }
             b.dispatches += 1;
@@ -490,7 +490,7 @@ impl GpuContext {
     pub(crate) fn build_plan(
         &self,
         rec: Recorder,
-        input: &wgpu::Buffer,
+        inputs: &[wgpu::Buffer],
         outputs: &[wgpu::Buffer],
         externals: &[wgpu::Buffer],
     ) -> std::result::Result<Plan, String> {
@@ -498,6 +498,11 @@ impl GpuContext {
             return Err(format!("the call made {why}"));
         }
         let ext: FxMap<&wgpu::Buffer> = externals.iter().map(|b| (id_of(b), b)).collect();
+        for inp in inputs {
+            if inp == self.dummy() || ext.get(&id_of(inp)).is_some_and(|e| *e == inp) {
+                return Err("an input shares a buffer with a listed external tensor".into());
+            }
+        }
         let mut roles: FxMap<(wgpu::Buffer, Role)> = FxMap::default();
         let mut internal = Vec::new();
         for op in &rec.ops {
@@ -506,8 +511,8 @@ impl GpuContext {
                 if let Some((known, _)) = roles.get(&id) {
                     return if known == buf { Ok(()) } else { Err("two buffers share an id".into()) };
                 }
-                let role = if buf == input {
-                    Role::Input
+                let role = if let Some(k) = inputs.iter().position(|inp| inp == buf) {
+                    Role::Input(k)
                 } else if buf == self.dummy() || ext.get(&id).is_some_and(|e| *e == buf) {
                     Role::Keep
                 } else if !rec.taken.contains(&id) {
@@ -542,7 +547,8 @@ impl GpuContext {
         {
             return Err(format!("result {k} was not written by the call"));
         }
-        let held = input.size() + outputs.iter().map(wgpu::Buffer::size).sum::<u64>();
+        let held = inputs.iter().map(wgpu::Buffer::size).sum::<u64>()
+            + outputs.iter().map(wgpu::Buffer::size).sum::<u64>();
         let exclusive_bytes =
             internal.iter().map(wgpu::Buffer::size).sum::<u64>() + self.uniform_bytes(&rec.ops);
         let pinned = exclusive_bytes + held;
@@ -562,7 +568,7 @@ impl GpuContext {
                 .collect()
         };
         let frozen = self.freeze_mapped(&rec.ops, |b| match roles.get(&id_of(b)).map(|(_, r)| r) {
-            Some(Role::Input) => Buf::Input,
+            Some(Role::Input(k)) => Buf::Input(*k),
             Some(Role::Output(k)) => Buf::Output(*k),
             Some(Role::Internal(k)) => Buf::Fixed(internal[*k].clone()),
             _ => Buf::Fixed(b.clone()),
@@ -584,9 +590,9 @@ impl GpuContext {
         })
     }
 
-    pub(crate) fn replay_plan(&self, plan: &Plan, input: &wgpu::Buffer, results: &[&wgpu::Buffer]) {
+    pub(crate) fn replay_plan(&self, plan: &Plan, inputs: &[&wgpu::Buffer], results: &[&wgpu::Buffer]) {
         let mut b = self.inner.batch.lock().expect("batch lock");
         let mut last = lock_unpoison(&plan.last);
-        self.encode_steps(&mut b, &plan.frozen, Some(input), results, &mut last);
+        self.encode_steps(&mut b, &plan.frozen, inputs, results, &mut last);
     }
 }

@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use folo_core::{Result, Tensor, autocast_dtype, is_grad_enabled};
+use folo_core::{Device, Result, Tensor, autocast_dtype, is_grad_enabled};
 
 use super::convert::Core;
 use super::{context_for, contexts, dense_buffer, raw_tensor_buf, tensor_from_buffer};
@@ -17,9 +17,10 @@ pub type Tensors<'a> = dyn Fn(&mut dyn FnMut(&Tensor)) + 'a;
 
 /// Recorded inference forward plans of one owner (a model).
 ///
-/// Replays a pure `no_grad` non-autocast GPU call bit for bit when forward plans are enabled, the input is dense,
-/// the signature (`key`, input dtype/size/dims, tensor-core switch) and context plan epoch match, and every listed
-/// external tensor retains its recorded [`Tensor::id`] and [`Tensor::storage_version`].
+/// Replays a pure `no_grad` non-autocast GPU call bit for bit when forward plans are enabled, all inputs are
+/// dense and pairwise distinct (and disjoint from listed external tensors), the signature (`key`, per-input
+/// dtype/size/dims, tensor-core switch) and context plan epoch match, and every listed external tensor retains
+/// its recorded [`Tensor::id`] and [`Tensor::storage_version`].
 pub struct ForwardPlans {
     id: u64,
     enabled: AtomicBool,
@@ -65,16 +66,23 @@ impl ForwardPlans {
         }
     }
 
-    fn eligible(&self, x: &Tensor) -> Option<(GpuContext, wgpu::Buffer)> {
-        let dev = x.device();
+    fn eligible_many(&self, xs: &[&Tensor]) -> Option<(GpuContext, Device, Vec<wgpu::Buffer>)> {
+        let dev = xs.first()?.device();
         if dev.is_cpu() || is_grad_enabled() || autocast_dtype().is_some() {
+            return None;
+        }
+        if !xs.iter().all(|x| x.device() == dev) {
             return None;
         }
         let ctx = context_for(dev)?;
         if !ctx.forward_plans() || ctx.profiling() || ctx.tracing() || ctx.is_lost() {
             return None;
         }
-        Some((ctx, dense_buffer(x)?))
+        let inputs = xs.iter().map(|x| dense_buffer(x)).collect::<Option<Vec<_>>>()?;
+        if (1..inputs.len()).any(|i| inputs[..i].contains(&inputs[i])) {
+            return None;
+        }
+        Some((ctx, dev, inputs))
     }
 
     /// Turns this owner's plans on or off; turning them off drops existing plans.
@@ -110,52 +118,86 @@ impl ForwardPlans {
         tensors: &Tensors<'_>,
         f: impl FnOnce(&Tensor) -> std::result::Result<Vec<Tensor>, E>,
     ) -> std::result::Result<Vec<Tensor>, E> {
+        self.run_many(key, &[x], tensors, |xs| f(xs[0]))
+    }
+
+    /// Runs `f(xs)`, replaying a cached multi-input plan for `key` when valid or recording one on the second
+    /// sighting.
+    pub fn run_many<E: From<folo_core::Error>>(
+        &self,
+        key: &[u64],
+        xs: &[&Tensor],
+        tensors: &Tensors<'_>,
+        f: impl FnOnce(&[&Tensor]) -> std::result::Result<Vec<Tensor>, E>,
+    ) -> std::result::Result<Vec<Tensor>, E> {
         if !self.enabled.load(Ordering::Relaxed) {
-            return f(x);
+            return f(xs);
         }
-        let Some((ctx, input)) = self.eligible(x) else { return f(x) };
+        let Some((ctx, dev, inputs)) = self.eligible_many(xs) else { return f(xs) };
         if ctx.recording() {
-            return f(x);
+            return f(xs);
         }
-        const INLINE_SIG: usize = 16;
-        let meta = [x.dtype() as u64, input.size(), ctx.tensor_cores() as u64];
-        let total = 1 + key.len() + meta.len() + x.dims().len();
+        const INLINE_SIG: usize = 24;
+        let total = 3 + key.len() + xs.iter().map(|x| 3 + x.dims().len()).sum::<usize>();
         let mut inline = [0u64; INLINE_SIG];
         let mut heap = Vec::new();
         let sig_slice: &[u64] = if total <= INLINE_SIG {
-            inline[0] = key.len() as u64;
-            inline[1..1 + key.len()].copy_from_slice(key);
-            let p = 1 + key.len();
-            inline[p..p + 3].copy_from_slice(&meta);
-            for (slot, &d) in inline[p + 3..total].iter_mut().zip(x.dims()) {
-                *slot = d as u64;
+            let mut p = 0;
+            inline[p] = key.len() as u64;
+            p += 1;
+            inline[p..p + key.len()].copy_from_slice(key);
+            p += key.len();
+            inline[p] = ctx.tensor_cores() as u64;
+            p += 1;
+            inline[p] = xs.len() as u64;
+            p += 1;
+            for (x, buf) in xs.iter().zip(&inputs) {
+                inline[p] = x.dtype() as u64;
+                inline[p + 1] = buf.size();
+                inline[p + 2] = x.dims().len() as u64;
+                p += 3;
+                for &d in x.dims() {
+                    inline[p] = d as u64;
+                    p += 1;
+                }
             }
             &inline[..total]
         } else {
             heap.reserve(total);
             heap.push(key.len() as u64);
             heap.extend_from_slice(key);
-            heap.extend_from_slice(&meta);
-            heap.extend(x.dims().iter().map(|&d| d as u64));
+            heap.push(ctx.tensor_cores() as u64);
+            heap.push(xs.len() as u64);
+            for (x, buf) in xs.iter().zip(&inputs) {
+                heap.push(x.dtype() as u64);
+                heap.push(buf.size());
+                heap.push(x.dims().len() as u64);
+                heap.extend(x.dims().iter().map(|&d| d as u64));
+            }
             &heap
         };
         let hash_key = crate::context::binds::id_of(&sig_slice);
         let cached = ctx.plans().get(self.id, hash_key);
         if let Some(plan) = cached {
-            if plan.signature.as_slice() == sig_slice
+            let (same_state, aliased_ext) = unchanged(&plan, xs, tensors);
+            if !aliased_ext
+                && plan.signature.as_slice() == sig_slice
                 && plan.epoch == ctx.plan_epoch()
-                && unchanged(&plan, tensors)
+                && same_state
             {
                 self.replays.fetch_add(1, Ordering::Relaxed);
-                return Ok(replay(&ctx, &plan, x, &input)?);
+                return Ok(replay(&ctx, &plan, dev, &inputs)?);
+            }
+            if aliased_ext {
+                return f(xs);
             }
             ctx.plans().remove(self.id, hash_key);
         }
         if !ctx.plans().second_sighting(self.id, hash_key) {
-            return f(x);
+            return f(xs);
         }
-        let Some(guard) = ctx.record_begin() else { return f(x) };
-        let out = f(x);
+        let Some(guard) = ctx.record_begin() else { return f(xs) };
+        let out = f(xs);
         let rec = guard.finish();
         let out = out?;
         let plan = (|| {
@@ -176,7 +218,7 @@ impl ForwardPlans {
                 state_versions.push(t.storage_version());
                 externals.extend(raw_tensor_buf(t));
             });
-            let mut plan = ctx.build_plan(rec, &input, &outputs, &externals)?;
+            let mut plan = ctx.build_plan(rec, &inputs, &outputs, &externals)?;
             plan.results =
                 out.iter().map(|t| PlanOutput { dtype: t.dtype(), shape: t.shape().clone() }).collect();
             plan.state_ids = state_ids;
@@ -206,11 +248,14 @@ impl ForwardPlans {
     }
 }
 
-fn unchanged(plan: &Plan, tensors: &Tensors<'_>) -> bool {
+fn unchanged(plan: &Plan, xs: &[&Tensor], tensors: &Tensors<'_>) -> (bool, bool) {
     let cur_epoch = folo_core::backend::storage_write_epoch();
     let check_ver = cur_epoch != plan.verified_epoch.load(Ordering::Acquire);
-    let (mut i, mut same) = (0, true);
+    let (mut i, mut same, mut aliased_ext) = (0, true, false);
     tensors(&mut |t| {
+        if xs.iter().any(|x| x.same_storage(t)) {
+            aliased_ext = true;
+        }
         same &= plan.state_ids.get(i).is_some_and(|&id| id == t.id())
             && (!check_ver || plan.state_versions.get(i).is_some_and(|&v| v == t.storage_version()));
         i += 1;
@@ -219,28 +264,39 @@ fn unchanged(plan: &Plan, tensors: &Tensors<'_>) -> bool {
     if ok && check_ver {
         plan.verified_epoch.store(cur_epoch, Ordering::Release);
     }
-    ok
+    (ok, aliased_ext)
 }
 
-fn replay(ctx: &GpuContext, plan: &Plan, x: &Tensor, input: &wgpu::Buffer) -> Result<Vec<Tensor>> {
+fn replay(ctx: &GpuContext, plan: &Plan, device: Device, inputs: &[wgpu::Buffer]) -> Result<Vec<Tensor>> {
     let bufs =
         plan.output_sizes.iter().map(|&n| ctx.alloc(n)).collect::<std::result::Result<Vec<_>, _>>().core()?;
-    const INLINE_OUTS: usize = 8;
+    const INLINE: usize = 8;
+    let in_vec: Vec<&wgpu::Buffer>;
+    let mut in_arr = [&inputs[0]; INLINE];
+    let in_refs: &[&wgpu::Buffer] = if inputs.len() <= INLINE {
+        for (slot, b) in in_arr.iter_mut().zip(inputs).skip(1) {
+            *slot = b;
+        }
+        &in_arr[..inputs.len()]
+    } else {
+        in_vec = inputs.iter().collect();
+        &in_vec
+    };
     if bufs.is_empty() {
-        ctx.replay_plan(plan, input, &[]);
-    } else if bufs.len() <= INLINE_OUTS {
-        let mut refs = [bufs[0].raw(); INLINE_OUTS];
+        ctx.replay_plan(plan, in_refs, &[]);
+    } else if bufs.len() <= INLINE {
+        let mut refs = [bufs[0].raw(); INLINE];
         for (slot, b) in refs.iter_mut().zip(&bufs).skip(1) {
             *slot = b.raw();
         }
-        ctx.replay_plan(plan, input, &refs[..bufs.len()]);
+        ctx.replay_plan(plan, in_refs, &refs[..bufs.len()]);
     } else {
         let refs: Vec<&wgpu::Buffer> = bufs.iter().map(|b| b.raw()).collect();
-        ctx.replay_plan(plan, input, &refs);
+        ctx.replay_plan(plan, in_refs, &refs);
     }
     plan.results
         .iter()
         .zip(bufs)
-        .map(|(r, buf)| tensor_from_buffer(x.device(), r.dtype, r.shape.clone(), buf))
+        .map(|(r, buf)| tensor_from_buffer(device, r.dtype, r.shape.clone(), buf))
         .collect()
 }

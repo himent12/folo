@@ -828,4 +828,30 @@ impl Backend for GpuBackend {
     fn detect_decode_sites(&self, levels: &[SiteLevel<'_>], reg_max: usize) -> Result<Storage> {
         self.decode_sites(levels, reg_max)
     }
+
+    fn rand_uniform_philox(
+        &self,
+        _device: Device,
+        dtype: CoreDType,
+        len: usize,
+        lo: f32,
+        hi: f32,
+        key: u64,
+        offset: u64,
+    ) -> Result<Storage> {
+        self.run_rand_uniform_philox(dtype, len, lo, hi, key, offset)
+    }
+
+    fn rand_normal_philox(
+        &self,
+        _device: Device,
+        dtype: CoreDType,
+        len: usize,
+        mean: f32,
+        std: f32,
+        key: u64,
+        offset: u64,
+    ) -> Result<Storage> {
+        self.run_rand_normal_philox(dtype, len, mean, std, key, offset)
+    }
 }

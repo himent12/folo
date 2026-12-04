@@ -68,6 +68,7 @@ named_op_enum! {
         Erf => "erf", "Error function `2/sqrt(pi) * integral_0^x e^(-t^2) dt`.";
         Sigmoid => "sigmoid";
         Silu => "silu", "`x * sigmoid(x)`.";
+        Gelu => "gelu", "Gaussian error linear unit (tanh approximation).";
         Relu => "relu";
         LeakyRelu(f32) => "leaky_relu", "`x` for `x > 0`, else `slope * x`.";
         Hardswish => "hardswish", "`x * relu6(x + 3) / 6`.";

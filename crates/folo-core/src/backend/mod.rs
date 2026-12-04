@@ -108,6 +108,8 @@ pub trait Backend: Send + Sync + 'static {
         "Decode anchor-free detection head into `U32 [B, 1 + 7*A]` candidate records." fn detect_candidates(&self, box_raw: View<'_>, cls_raw: View<'_>, anchors: View<'_>, p: &DetectDecode) -> Result<Storage>;
         "Candidate-first class pass returning `(sites, recs, field)` `U32` tensors." fn detect_class_sites(&self, cls: View<'_>, p: &ClassSites) -> Result<(Storage, Storage, Storage)>;
         "Decode per-level box logits at candidate slots into `U32 [B, 2 + 7*sum(cap)]`." fn detect_decode_sites(&self, levels: &[SiteLevel<'_>], reg_max: usize) -> Result<Storage>;
+        "Deterministic Philox-4x32-10 uniform samples in `[lo, hi)` of `dtype` on `device`." fn rand_uniform_philox(&self, device: Device, dtype: DType, len: usize, lo: f32, hi: f32, key: u64, offset: u64) -> Result<Storage>;
+        "Deterministic Philox-4x32-10 normal samples `(mean, std)` of `dtype` on `device`." fn rand_normal_philox(&self, device: Device, dtype: DType, len: usize, mean: f32, std: f32, key: u64, offset: u64) -> Result<Storage>;
     }
 
     /// [`Backend::conv2d_backward_weight`] stored as `out`; defaults to computing then casting.

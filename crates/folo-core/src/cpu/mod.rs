@@ -805,6 +805,32 @@ impl Backend for CpuBackend {
         let (v, i) = reduce::topk(&xd, x.layout.numel().checked_div(d).unwrap_or(0), d, k, largest);
         Ok((f32_storage(v), Storage::Cpu(CpuStorage::I64(i))))
     }
+
+    fn rand_uniform_philox(
+        &self,
+        _device: Device,
+        dtype: DType,
+        len: usize,
+        lo: f32,
+        hi: f32,
+        key: u64,
+        offset: u64,
+    ) -> Result<Storage> {
+        crate::rng::philox::cpu_rand_uniform(dtype, len, lo, hi, key, offset)
+    }
+
+    fn rand_normal_philox(
+        &self,
+        _device: Device,
+        dtype: DType,
+        len: usize,
+        mean: f32,
+        std: f32,
+        key: u64,
+        offset: u64,
+    ) -> Result<Storage> {
+        crate::rng::philox::cpu_rand_normal(dtype, len, mean, std, key, offset)
+    }
 }
 
 /// conv2d forward over the channel concatenation of `xs` with optional bias, activation, and per-site dispatch.

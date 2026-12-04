@@ -111,7 +111,15 @@ impl UnaryOp {
             UnaryOp::Silu => x / (1.0 + (-x).exp()),
             UnaryOp::Relu => x.max(0.0),
             UnaryOp::Tanh => tanh(x),
-            UnaryOp::Gelu => 0.5 * x * (1.0 + tanh(0.797_884_6 * (x + 0.044715 * x * x * x))),
+            UnaryOp::Gelu => {
+                if x.is_nan() || x >= 10.0 {
+                    x
+                } else if x <= -10.0 {
+                    0.0
+                } else {
+                    0.5 * x * (1.0 + tanh(0.797_884_6 * (x + 0.044715 * x * x * x)))
+                }
+            }
             UnaryOp::LeakyRelu(a) => {
                 if x >= 0.0 {
                     x

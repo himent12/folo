@@ -21,6 +21,7 @@ mod pool;
 mod precompile;
 mod readback;
 mod reduce;
+mod rng;
 mod runtime;
 mod sites;
 mod vision;

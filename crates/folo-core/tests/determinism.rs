@@ -112,9 +112,9 @@ fn elementwise_simd_ops_are_bitwise_reproducible() {
     let xp = Tensor::rand_uniform([40_005], 0.05, 50.0, &mut r).requires_grad_();
     let g = rn(&mut r, &[40_005], 1.0);
     assert_reproducible("elementwise simd", &|| {
-        let ys = [x.exp()?, xp.log()?, x.tanh()?, x.sigmoid()?, x.silu()?, x.softplus()?];
+        let ys = [x.exp()?, xp.log()?, x.tanh()?, x.sigmoid()?, x.silu()?, x.gelu()?, x.softplus()?];
         let mut out = ys.to_vec();
-        for (y, src) in ys.iter().zip([&x, &xp, &x, &x, &x, &x]) {
+        for (y, src) in ys.iter().zip([&x, &xp, &x, &x, &x, &x, &x]) {
             out.push(bwd1(y, &g, src)?);
         }
         Ok(out)
@@ -277,6 +277,36 @@ fn elementwise_activations_binary_where_and_pooling_are_bitwise_reproducible() -
             bwd1(&gap, &g_gap, &x)?,
             bwd1(&ad, &g_ad, &x)?,
         ])
+    });
+    Ok(())
+}
+
+#[test]
+fn philox_and_world_primitives_are_bitwise_reproducible() -> Result<()> {
+    let mut r = Rng::seed(23);
+    let x4 = rg(&mut r, &[4, 16, 20, 20], 1.2);
+    let w = Tensor::randn([16], 1.0, 0.2, &mut r).requires_grad_();
+    let b = rg(&mut r, &[16], 0.2);
+    let g4 = rn(&mut r, &[4, 16, 20, 20], 1.0);
+    assert_reproducible("philox_and_world_primitives", &|| {
+        let mut rng = Rng::seed(777);
+        let u32 = Tensor::rand_uniform_on([40_005], -2.0, 3.0, DType::F32, folo_core::Device::Cpu, &mut rng)?;
+        let n32 = Tensor::randn_on([40_005], 0.5, 1.5, DType::F32, folo_core::Device::Cpu, &mut rng)?;
+        let u16 = Tensor::rand_uniform_on([40_005], 0.0, 1.0, DType::F16, folo_core::Device::Cpu, &mut rng)?
+            .to_dtype(DType::F32)?;
+        let gn = x4.group_norm(4, Some(&w), Some(&b), 1e-5)?;
+        let gr = gn.backward_with(&g4)?;
+        let ps = x4.pixel_shuffle(2)?;
+        let pu = ps.pixel_unshuffle(2)?;
+        let (wc, bc) = (w.clone(), b.clone());
+        let cp = folo_core::checkpoint(&[&x4], &[w.clone(), b.clone()], move |xs| {
+            xs[0].group_norm(4, Some(&wc), Some(&bc), 1e-5)?.gelu()
+        })?;
+        let cgr = cp.backward_with(&g4)?;
+        let mut out = vec![u32, n32, u16, gn, ps, pu, cp];
+        out.extend(take(&gr, &[&x4, &w, &b]));
+        out.extend(take(&cgr, &[&x4, &w, &b]));
+        Ok(out)
     });
     Ok(())
 }

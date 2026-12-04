@@ -182,3 +182,119 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     w.fill_assign(3.0).unwrap();
     assert_eq!((run_w(&[2], &w), plans.replays()), (vec![92.0, 95.0, 98.0, 101.0], before));
 }
+
+#[test]
+fn run_many_records_replays_and_distinguishes_multi_input_signatures() {
+    let Some((ctx, d)) = register_private_dev(15) else { return };
+    let _g = no_grad();
+    let mk = |s: &[f32], shape: &[usize]| on_dev(Tensor::from_slice(s, shape).unwrap(), d);
+    let (a, b, c) = (mk(&[1.0, 2.0, 3.0, 4.0], &[4]), mk(&[10.0, 20.0, 30.0, 40.0], &[4]), mk(&[2.0], &[1]));
+    let w = mk(&[0.5, 1.0, 1.5, 2.0], &[4]);
+    let plans = ForwardPlans::new();
+
+    let call3 = |xs: &[&Tensor]| -> Result<Vec<Tensor>> {
+        let y = xs[0].mul(&w)?.add(xs[1])?.mul(xs[2])?.gelu()?;
+        Ok(vec![y])
+    };
+    let want = |x0: &Tensor, x1: &Tensor, x2: &Tensor| {
+        x0.mul(&w).unwrap().add(x1).unwrap().mul(x2).unwrap().gelu().unwrap().to_vec::<f32>().unwrap()
+    };
+
+    let expected = want(&a, &b, &c);
+    let held: Vec<_> =
+        (0..4).map(|_| plans.run_many(&[7], &[&a, &b, &c], &|f| f(&w), call3).unwrap()).collect();
+    assert_eq!(plans.replays(), 2);
+    assert!(held.iter().all(|o| vals(o) == expected));
+
+    // Dynamic replay with new values for all 3 inputs.
+    let (a2, b2, c2) =
+        (mk(&[-2.0, 0.5, 1.0, -1.0], &[4]), mk(&[1.0, -1.0, 2.0, 0.5], &[4]), mk(&[0.5], &[1]));
+    let out2 = plans.run_many(&[7], &[&a2, &b2, &c2], &|f| f(&w), call3).unwrap();
+    assert_eq!(plans.replays(), 3);
+    assert_eq!(vals(&out2), want(&a2, &b2, &c2));
+    // Previously returned buffers remain isolated.
+    assert!(held.iter().all(|o| vals(o) == expected));
+
+    // Dynamic bind reuse when re-running with same input buffers (warm one replay after switching back from a2/b2/c2).
+    assert_eq!(vals(&plans.run_many(&[7], &[&a, &b, &c], &|f| f(&w), call3).unwrap()), expected);
+    ctx.sync().unwrap();
+    let before = ctx.work_stats().bind_groups;
+    (0..4).for_each(|_| {
+        assert_eq!(vals(&plans.run_many(&[7], &[&a, &b, &c], &|f| f(&w), call3).unwrap()), expected)
+    });
+    assert_eq!(ctx.work_stats().bind_groups - before, 0);
+
+    // Distinct rank splits ([2, 3], [4] vs [2], [3, 4]) must not collide on signature.
+    let p_sig = ForwardPlans::new();
+    let (x23, x4) = (mk(&[1.0; 6], &[2, 3]), mk(&[2.0; 4], &[4]));
+    let (x2, x34) = (mk(&[3.0; 2], &[2]), mk(&[4.0; 12], &[3, 4]));
+    let sum2 = |xs: &[&Tensor]| -> Result<Vec<Tensor>> { Ok(vec![xs[0].sum_all()?.add(&xs[1].sum_all()?)?]) };
+    (0..3)
+        .for_each(|_| assert_eq!(vals(&p_sig.run_many(&[1], &[&x23, &x4], &|_| {}, sum2).unwrap()), [14.0]));
+    assert_eq!(p_sig.replays(), 1);
+    assert_eq!(vals(&p_sig.run_many(&[1], &[&x2, &x34], &|_| {}, sum2).unwrap()), [54.0]);
+    assert_eq!(p_sig.replays(), 1);
+
+    // Aliased inputs bypass planning both before and after warming a distinct-input plan, so a closure
+    // that branches on `same_storage` never replays the distinct-input plan on `[&a, &a]`.
+    let p_alias = ForwardPlans::new();
+    let branch_alias = |xs: &[&Tensor]| -> Result<Vec<Tensor>> {
+        if xs[0].same_storage(xs[1]) {
+            Ok(vec![xs[0].mul_scalar(10.0)?])
+        } else {
+            Ok(vec![xs[0].add(xs[1])?])
+        }
+    };
+    (0..3).for_each(|_| {
+        assert_eq!(
+            vals(&p_alias.run_many(&[0], &[&a, &b], &|_| {}, branch_alias).unwrap()),
+            [11.0, 22.0, 33.0, 44.0]
+        )
+    });
+    assert_eq!(p_alias.replays(), 1);
+    assert_eq!(
+        vals(&p_alias.run_many(&[0], &[&a, &a], &|_| {}, branch_alias).unwrap()),
+        [10.0, 20.0, 30.0, 40.0]
+    );
+    assert_eq!(p_alias.replays(), 1);
+
+    // Input overlapping a listed external must be refused during recording so subsequent substitution
+    // with distinct inputs computes `a + b + w` (not `a + 2 * b`).
+    let p_ext = ForwardPlans::new();
+    let add_with_w = |xs: &[&Tensor]| -> Result<Vec<Tensor>> { Ok(vec![xs[0].add(xs[1])?.add(&w)?]) };
+    let want_aw = a.add(&w).unwrap().add(&w).unwrap().to_vec::<f32>().unwrap();
+    let want_ab = a.add(&b).unwrap().add(&w).unwrap().to_vec::<f32>().unwrap();
+    (0..3).for_each(|_| {
+        assert_eq!(vals(&p_ext.run_many(&[0], &[&a, &w], &|f| f(&w), add_with_w).unwrap()), want_aw)
+    });
+    assert_eq!(p_ext.replays(), 0);
+    assert!(p_ext.refusal().is_some_and(|r| r.contains("external")), "{:?}", p_ext.refusal());
+    assert_eq!(vals(&p_ext.run_many(&[0], &[&a, &b], &|f| f(&w), add_with_w).unwrap()), want_ab);
+    assert_eq!(p_ext.replays(), 0);
+
+    // Warm distinct-input plan must also bypass replay when later called with an input aliasing a listed external.
+    let p_warm_ext = ForwardPlans::new();
+    let branch_ext = |xs: &[&Tensor]| -> Result<Vec<Tensor>> {
+        if xs[1].same_storage(&w) {
+            Ok(vec![xs[0].mul_scalar(100.0)?])
+        } else {
+            Ok(vec![xs[0].add(xs[1])?.add(&w)?])
+        }
+    };
+    (0..3).for_each(|_| {
+        assert_eq!(vals(&p_warm_ext.run_many(&[0], &[&a, &b], &|f| f(&w), branch_ext).unwrap()), want_ab)
+    });
+    assert_eq!(p_warm_ext.replays(), 1);
+    assert_eq!(
+        vals(&p_warm_ext.run_many(&[0], &[&a, &w], &|f| f(&w), branch_ext).unwrap()),
+        [100.0, 200.0, 300.0, 400.0]
+    );
+    assert_eq!(p_warm_ext.replays(), 1);
+
+    // External weight mutation invalidates multi-input plan.
+    let before = plans.replays();
+    w.fill_assign(2.0).unwrap();
+    let out_mut = plans.run_many(&[7], &[&a, &b, &c], &|f| f(&w), call3).unwrap();
+    assert_eq!(plans.replays(), before);
+    assert_eq!(vals(&out_mut), want(&a, &b, &c));
+}

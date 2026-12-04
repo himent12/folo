@@ -20,7 +20,7 @@ and FOLO Desktop (`apps/desktop`) for local inference.
 | `src/kernel_list.rs` | The kernel lists `GpuContext::precompile` records and compiles on worker threads in the next run. |
 | `src/kernels/` | One Rust entry point per kernel, on raw `wgpu::Buffer`s: validation, specialisation, dispatch. `kernels/mod.rs` lists the modules and which front end uses each. |
 | `src/shaders/` | The hand-written WGSL files (below). Many kernels have no file: their source is generated in `src/kernels/`. |
-| `src/backend/` | `GpuBackend`: `ops.rs` (every `Backend` method), `encode.rs` (calls several ops share), `norm.rs` (fused `LayerNorm`, `RMSNorm`, `softmax_backward`, zero-copy channel-slice `BatchNorm` and 2×2 `upsample_nearest2d_backward` hooks), `sites.rs` (candidate-first detection hooks), `convert.rs`, `storage.rs`, `plan.rs` (`ForwardPlans`). |
+| `src/backend/` | `GpuBackend`: `ops.rs` (every `Backend` method), `encode.rs` (calls several ops share), `extra.rs` (Philox-4x32-10 PRNG helpers), `norm.rs` (fused `LayerNorm`, `RMSNorm`, `softmax_backward`, zero-copy channel-slice `BatchNorm` and 2×2 `upsample_nearest2d_backward` hooks), `sites.rs` (candidate-first detection hooks), `convert.rs`, `storage.rs`, `plan.rs` (`ForwardPlans`, including multi-input `run_many`). |
 | `src/tensor.rs` | `GpuTensor`: a standalone buffer + shape + dtype handle for kernel-level work. |
 | `src/detect.rs` | The task-aligned assigner and the detection loss on folo-core GPU tensors. |
 | `src/distill.rs` | The fused distillation term (class and DFL KL against a teacher, docs/MODEL.md §8.9) on folo-core GPU tensors. |
@@ -87,6 +87,7 @@ kernels (`kd_*.wgsl`). Tests are grouped by area, not by op.
 | candidate-first detection | `conv2d_act_sites`, `detect_class_sites`, `detect_decode_sites` (in `backend/sites.rs`) | `kernels::conv::conv2d_sites`, `kernels::detect_sites::*` | `sites_*.wgsl` (`sites_class` / `sites_decode` after `detect_common.wgsl`); generated | `src/tests/sites.rs` |
 | assigner, detection loss & DFL stats (not `Backend` methods) | `folo_gpu::detect::{assign, detection_loss, multi_label_candidates, dfl_stats}` (device-cached static anchors) | `kernels::detect::*` (32-wide subgroup `det_bce_fwd` & `det_combine`, fused VFL/QFL/S-AEIoU/CRPS-DFL, 128-bit `det_candidates`, single-pass `det_dfl_stats`) | `tal_*.wgsl`, `det_*.wgsl`, `dfl_stats.wgsl`, `detect_common.wgsl` | `src/tests/reduce.rs`; folo-vision `tests/gpu/` (`loss.rs`, `loss_math.rs`, `lazy_head.rs`) |
 | distillation term (not a `Backend` method) | `folo_gpu::distill::{distill_loss, distill_loss_with_context}` | `kernels::distill::*` | `kd_*.wgsl` (after `detect_common.wgsl`) | folo-vision `tests/gpu/distill.rs` |
+| deterministic Philox PRNG | `rand_uniform_philox`, `rand_normal_philox` (in `backend/extra.rs`) | `kernels::rng::{rand_uniform_philox, rand_normal_philox}` | `philox_rng.wgsl` | `src/tests/rng.rs` |
 
 `GpuTensor` (`src/tensor.rs`) has one kernel module of its own that the backend does not use: `kernels::elementwise`
 (`unary.wgsl`, `binary.wgsl`, `bias_act.wgsl`, tested in `src/tests/elementwise.rs`). It shares `kernels::layout`,

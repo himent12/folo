@@ -22,6 +22,7 @@ fn unary_ops_and_gradients() {
         U::Tanh,
         U::Sigmoid,
         U::Silu,
+        U::Gelu,
         U::Relu,
         U::LeakyRelu(0.1),
         U::Hardswish,
@@ -57,10 +58,14 @@ fn unary_ops_and_gradients() {
             check_one(dev, input, 1e-5, 1e-5, &format!("{what} transposed"), |t| t.t()?.unary(op));
         }
     }
-    let s =
-        Tensor::from_slice(&[0.5f32, -0.5, 1.5, -2.5, 2.4999998, 0.0, -0.0, f32::NAN, 100.0, -100.0], [10])
-            .unwrap();
-    for op in [U::Round, U::Sign, U::Relu, U::Abs, U::Floor, U::Ceil, U::Sigmoid, U::Tanh, U::Softplus] {
+    let s = Tensor::from_slice(
+        &[0.5f32, -0.5, 1.5, -2.5, 2.4999998, 0.0, -0.0, f32::NAN, 100.0, -100.0, 20.0, -20.0],
+        [12],
+    )
+    .unwrap();
+    for op in
+        [U::Round, U::Sign, U::Relu, U::Abs, U::Floor, U::Ceil, U::Sigmoid, U::Tanh, U::Gelu, U::Softplus]
+    {
         assert_close_t(
             &s.to_device(dev).unwrap().unary(op).unwrap(),
             &s.unary(op).unwrap(),
@@ -69,6 +74,56 @@ fn unary_ops_and_gradients() {
             &format!("{op:?} special values"),
         );
     }
+    // GELU saturation guard on extreme values (+/-20, +/-1e20, +/-inf, NaN) in forward and backward.
+    let ext = Tensor::from_slice(
+        &[f32::NEG_INFINITY, -1e20f32, -20.0, -10.0, 0.0, 10.0, 20.0, 1e20, f32::INFINITY, f32::NAN],
+        [10],
+    )
+    .unwrap();
+    let (ec, eg) = (ext.clone().requires_grad_(), ext.to_device(dev).unwrap().detach().requires_grad_());
+    let (yc, yg) = (ec.gelu().unwrap(), eg.gelu().unwrap());
+    assert_close_t(&yg, &yc, 1e-6, 1e-6, "gelu extreme fwd");
+    let g_ones = Tensor::ones([10]);
+    let (dc, dg) = (
+        yc.backward_with(&g_ones).unwrap().get(&ec).unwrap().clone(),
+        yg.backward_with(&g_ones.to_device(dev).unwrap()).unwrap().get(&eg).unwrap().clone(),
+    );
+    assert_close_t(&dg, &dc, 1e-6, 1e-6, "gelu extreme bwd");
+    assert_eq!(crate::kernels::elementwise::UnaryOp::Gelu.apply(f32::NEG_INFINITY), 0.0);
+    assert_eq!(crate::kernels::elementwise::UnaryOp::Gelu.apply(f32::INFINITY), f32::INFINITY);
+
+    // Fused conv2d_act with GELU (exercises unary_fn.wgsl case 11u + convert::conv_act), including +/-inf.
+    let cx = uniform(&[2, 4, 6, 6], -15.0, 15.0, 99);
+    let cw = uniform(&[8, 4, 3, 3], -0.5, 0.5, 100);
+    let cb = uniform(&[8], -1.0, 1.0, 101);
+    let p = folo_core::Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
+    let _ng = folo_core::no_grad();
+    assert_close_t(
+        &cx.to_device(dev)
+            .unwrap()
+            .conv2d_act(&cw.to_device(dev).unwrap(), Some(&cb.to_device(dev).unwrap()), &p, Some(U::Gelu))
+            .unwrap(),
+        &cx.conv2d_act(&cw, Some(&cb), &p, Some(U::Gelu)).unwrap(),
+        1e-4,
+        1e-4,
+        "conv2d_act gelu",
+    );
+    let p1 = folo_core::Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
+    let inf_x =
+        Tensor::from_slice(&[f32::NEG_INFINITY, -20.0, 0.0, 20.0, f32::INFINITY, f32::NAN], [1, 1, 1, 6])
+            .unwrap();
+    let w1 = Tensor::from_slice(&[1.0f32], [1, 1, 1, 1]).unwrap();
+    assert_close_t(
+        &inf_x
+            .to_device(dev)
+            .unwrap()
+            .conv2d_act(&w1.to_device(dev).unwrap(), None, &p1, Some(U::Gelu))
+            .unwrap(),
+        &inf_x.conv2d_act(&w1, None, &p1, Some(U::Gelu)).unwrap(),
+        1e-6,
+        1e-6,
+        "conv2d_act gelu inf",
+    );
 }
 
 #[test]

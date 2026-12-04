@@ -9,16 +9,18 @@ The crate's file map and its common changes are in [crates/folo-core/README.md](
 ```text
 tensor.rs, layout.rs, shape.rs   the Tensor handle, Layout (shape, strides, offset), shapes and broadcasting
 dtype.rs, device.rs, storage.rs  DType, Device, Storage (CpuStorage, or a backend's DeviceStorage)
-ops/                             the Tensor ops: view, copy, elementwise, reduce, nn (matmul, conv, pooling),
+ops/                             the Tensor ops: view (incl. pixel_shuffle/unshuffle), copy, elementwise (incl. gelu),
+                                 reduce, norm (layer_norm, rms_norm, group_norm), nn (matmul, conv, pooling),
                                  fused, vision (detector hooks), inplace, muon, overload (+ - * /)
-backend.rs                       the Backend trait and the device registry
+backend/                         the Backend trait and the device registry
 cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4)),
                                  elementwise/ (AVX2 & Wasm SIMD128 transcendentals, 8x8 transpose),
                                  softmax/ (cache-tiled online softmax & fused backward), reduce, cast (F16C), index,
                                  pool/ (pooling and 2x2 upsampling), q8/ (int8 convs),
                                  pool_alloc/ (two-level TLS + shared buffer cache)
-autograd.rs, autocast.rs         the tape (Grads, no_grad) and mixed precision
-rng.rs, testing.rs               Rng, grad_check
+autograd.rs, autocast.rs         the tape (Grads, no_grad, enable_grad) and mixed precision (autocast, with_autocast)
+checkpoint.rs                    gradient checkpointing (recompute forward segments on backward)
+rng/, testing.rs                 Rng (xoshiro256++) + Philox-4x32-10 PRNG, grad_check
 ```
 
 ## Tensors, layouts and views
@@ -192,7 +194,7 @@ channel slice of a tensor) in place, so `cat` + conv never writes the concatenat
 
 ### Elementwise, softmax, reductions, transpose and casts
 - **AVX2 & Wasm SIMD128 transcendentals (`cpu/elementwise/simd.rs`, `simd_log_tanh.rs`, `wasm_simd.rs`):** standalone
-  `Exp`, `Sigmoid`, `Silu`, `Log`, `Tanh`, `Softplus`, and their backward kernels use 8-lane non-FMA division-free AVX2
+  `Exp`, `Sigmoid`, `Silu`, `Gelu` (tanh approximation with `|x| >= 10` saturation guard), `Log`, `Tanh`, `Softplus`, and their backward kernels use 8-lane non-FMA division-free AVX2
   implementations on `x86_64` and 4-lane non-FMA Wasm SIMD128 implementations (plus 4-lane binary ops) on
   `wasm32 +simd128` (except `log_bwd`, which runs exact IEEE-754 `g / x`), paired with bit-exact scalar twins for all
   non-NaN inputs (and preserving NaN payloads on single-operand ops). `ln_scalar` / AVX2 `ln8` (`simd_log_tanh.rs`) and
@@ -331,7 +333,12 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
   intermediate gradients in a flat `Vec<Option<Tensor>>` without `HashMap` lookups on the reverse walk, and returns
   `Grads` (keyed by tensor id, leaves only); graphs are retained, so backward can run twice. Graph teardown is
   iterative (deep graphs do not overflow the stack).
-- A thread-local `no_grad()` guard disables recording.
+- A thread-local `no_grad()` guard disables recording (`enable_grad()` / `with_grad()` temporarily re-enable it).
+- `folo_core::checkpoint(inputs, params, f)` trades compute for memory by running `f` under `no_grad` during the
+  forward pass and recomputing it under `with_grad` + saved `with_autocast` on backward, verifying leaf params,
+  output shape/dtype/device, storage versions for all declared inputs/params (including frozen tensors that may
+  be mutated before backward), and rejecting any unlisted `requires_grad` leaf captured by `f` (nested checkpoints
+  supported; `f` must be deterministic across forward and backward recomputation).
 - Fan-in gradients are summed in place when the running sum is a fresh tensor nothing else holds.
 - `testing::grad_check` compares autograd against central finite differences (f64 loss accumulation); every
   differentiable op has a check in `crates/folo-core/tests/grad.rs`.
@@ -375,6 +382,11 @@ all five:
 ## RNG
 Seeded RNG (`folo_core::rng::Rng`, xoshiro256++) for reproducible init, augmentation and tests. `Rng::ALGO`
 (`"xoshiro256pp"`), `state()` and `from_state()` save and resume the exact stream (the `folo.rng` checkpoint entry).
+For device-side deterministic sampling, `folo_core::rng::philox` implements pure-`u32` counter-based Philox-4x32-10
+behind `Tensor::rand_uniform_on` / `Tensor::randn_on` and the optional `Backend::rand_uniform_philox` /
+`Backend::rand_normal_philox` methods (bit-exact across CPU thread counts, and bit-exact CPU/GPU for `[0, 1)`
+and exact power-of-two uniform spans; within `max(|lo|, |hi|, hi - lo) * f32::EPSILON` for arbitrary `[lo, hi)`
+due to GPU FMA contraction).
 
 ## Backend integration contract
 This is the contract for folo-gpu and any other device.
@@ -407,7 +419,7 @@ This is the contract for folo-gpu and any other device.
   into `&mut Storage` arguments (running statistics, parameters, optimizer state) that folo-core has write-locked,
   checked to be contiguous and distinct. The trait has further optional hooks with the same `NotSupported` default
   (`conv2d_act_at`, `conv2d_act_sites`, the multi-tensor `*_many` updates, `unscale_check`, `detect_class_sites`,
-  `detect_decode_sites`); each one's doc comment in `backend.rs` names the `Tensor` method that reaches it.
+  `detect_decode_sites`, `rand_uniform_philox`, `rand_normal_philox`); each one's doc comment in `backend/mod.rs` names the `Tensor` method that reaches it.
 - **Synchronisation.** `synchronize` (default no-op) waits for queued device work and reports asynchronous errors;
   `folo_core::backend::synchronize(device)` calls it. Backends may queue work lazily: only `download` (`to_vec`,
   `to_device(Cpu)`, `item`) and `synchronize` have to wait.

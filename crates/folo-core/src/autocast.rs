@@ -34,6 +34,12 @@ pub fn autocast_dtype() -> Option<DType> {
     AUTOCAST.with(Cell::get)
 }
 
+/// Run `f` with `F16` autocast enabled (`true`) or disabled (`false`) on this thread.
+pub fn with_autocast<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let _g = autocast_as(enabled.then_some(DType::F16));
+    f()
+}
+
 impl Drop for AutocastGuard {
     fn drop(&mut self) {
         AUTOCAST.with(|a| a.set(self.prev));
@@ -42,5 +48,7 @@ impl Drop for AutocastGuard {
 
 #[inline]
 pub(crate) fn casts(t: &crate::Tensor) -> bool {
-    autocast_dtype().is_some() && t.dtype() == DType::F32 && crate::backend::computes_f16(t.device())
+    autocast_dtype() == Some(DType::F16)
+        && t.dtype() == DType::F32
+        && crate::backend::computes_f16(t.device())
 }
