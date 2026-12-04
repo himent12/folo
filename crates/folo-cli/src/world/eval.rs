@@ -106,7 +106,7 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         "denoise_steps": denoise_steps,
         "cfg": args.cfg,
         "horizon": args.horizon,
-        "episodes": args.episodes,
+        "episodes": res.episodes_evaluated,
         "seed": args.seed,
         "report": res.report,
         "mean_centroid_err_px": res.mean_centroid_err_px,

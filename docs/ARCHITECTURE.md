@@ -96,7 +96,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model benchmark suite | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors, tracker, and world models in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision, world | `FoloDetector`, `FoloTracker`, `FoloWorld` (JS), `detector::Detector`, `world::WorldRuntime` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
-| folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, vision | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
+| folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, vision, world | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
 | folo-client | blocking HTTP client of API.md; transfers in parts | api | `Client`, `transfer` | [SERVER.md](SERVER.md), [README](../crates/folo-client/README.md) |
 | folo-cloud | cloud compute providers behind one trait | api, client | `Provider`, `providers()`, `runpod`, `remote`, `bootstrap` | [CLOUD.md](CLOUD.md), [README](../crates/folo-cloud/README.md) |
 | folo-mcp | the MCP server (rmcp, stdio) over the server's `Store`; the labeling and benchmark operations `folo label` and `folo bench` share | api, client, data, server | `build`, `serve_stdio`, `Backend`, `proxy::HttpStore`, `label::Labels`, `bench::Benchmarks` | [MCP.md](MCP.md), [README](../crates/folo-mcp/README.md) |
@@ -361,7 +361,8 @@ events) and FOLO Desktop share. `codes::CODES` lists every error code with its H
 
 ### folo-server
 axum + tokio, implementing [API.md](API.md): datasets, models, training runs with live SSE metrics, inference, cloud
-compute, agent labeling and vision benchmarks. Handlers sit on a `Store` trait: `MockStore` for `--mock`, `RealStore`
+compute, agent labeling, vision benchmarks, and world models (`/api/world/*`: episode datasets, training runs with SSE,
+checkpoints, evaluation, and interactive rollout sessions). Handlers sit on a `Store` trait: `MockStore` for `--mock`, `RealStore`
 for the engine, and folo-mcp's HTTP-backed store. The real store trains with folo-vision's `Trainer` on one background
 worker thread (a FIFO queue, one run at a time), fans the trainer's events out to SSE subscribers through a per-run
 broadcast channel and persists each run under `<data dir>/runs/<id>/`. `folo serve` runs it and serves the built
@@ -381,13 +382,14 @@ script, and `Remote`, a server that already runs. `providers()` lists them. The 
 
 ### folo-mcp
 `folo mcp` ([MCP.md](MCP.md)): an MCP server over stdio on the official `rmcp` SDK, with tools for datasets, training,
-runs, validation, prediction, export and cloud compute, `folo://` resources and prompts. It sits on the same `Store`
+runs, validation, prediction, export, cloud compute, labeling, benchmarks, and world models (9 world tools plus
+`folo://world/*` resources), `folo://` resources and prompts. It sits on the same `Store`
 trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or `proxy::HttpStore`, which forwards to a running
 `folo serve` (`--server`).
 
 ### folo-cli
 The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `export`,
-`quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label` and `mcp` (Model Context Protocol server over
+`quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label`, `world` (`envs|synth|stats|check|train|eval|bench|rollout|export|inspect`) and `mcp` (Model Context Protocol server over
 stdio so agents can train and run models); `bench` and `label` run folo-mcp's benchmark and labeling operations. Every
 command takes
 `--json` (one JSON object per line on stdout, human text on stderr; `folo mcp` keeps stdout for the protocol, also
@@ -417,11 +419,11 @@ diagnostics panel with live ping latency and sanitized report copy. See [web/REA
 
 ### FOLO Desktop
 `apps/desktop/`: a native Rust app on folo-ui, its own UI framework (below), with the same design language and main
-screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground and Settings; agent labeling, run compare,
-benchmark compare and importing external predictions stay in Studio). It talks to a local `folo serve` over the same API
+screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground, Agent Labeling, World Models, and Settings;
+run compare, benchmark compare and importing external predictions are also in Desktop or Studio). It talks to a local `folo serve` over the same API
 (it can spawn one), so the engine and the UI stay decoupled, and Settings provides a direct Studio handoff alongside a
-themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K` palette, `Ctrl+1–6` screens (`Ctrl+5`
-Benchmarks, `Ctrl+6` Playground), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.
+themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K` palette, `Ctrl+1–8` screens (`Ctrl+5`
+Benchmarks, `Ctrl+6` Playground, `Ctrl+7` Agent Labeling, `Ctrl+8` World Models), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.
 Screen capabilities include dataset sorting, image search and clickable class bars, the image inspector (`B`/`L` box
 and label toggles, click-to-zoom, and Try in Playground), run throughput charts with loss smooth/log-y toggles,
 sortable per-class model metrics with export progress guards, and searchable/filterable Benchmarks with plan severity
