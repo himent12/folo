@@ -4,13 +4,14 @@
 use folo_ui::{Context, Focusable, Window};
 
 use crate::api::*;
-use crate::app::{FoloApp, text_input};
+use crate::app::{FoloApp, Route, text_input};
 use crate::store::Load;
 use crate::ui::*;
 
+use super::actions::{sanitize_solver, snap_denoise_steps};
 use super::state::{
     WORLD_ARCHS, WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_EPOCHS_OPTIONS, WORLD_RES_OPTIONS,
-    WORLD_SOLVERS, WORLD_STEPS_OPTIONS, WorldNewRunForm, WorldSynthForm,
+    WORLD_SOLVERS, WORLD_STEPS_OPTIONS, WorldNewRunForm, WorldSynthForm, WorldTab,
 };
 
 impl FoloApp {
@@ -146,12 +147,16 @@ impl FoloApp {
                         }
                         this.world.episodes.remove(&id);
                         if this.world.selected_dataset_id.as_deref() == Some(id.as_str()) {
-                            this.world.selected_dataset_id = this
+                            let next_id = this
                                 .world
                                 .datasets
                                 .ready()
                                 .and_then(|l| l.datasets.first())
                                 .map(|d| d.id.clone());
+                            this.world.selected_dataset_id = next_id.clone();
+                            if let Some(next_id) = next_id {
+                                this.ensure_world_episodes(&next_id, cx);
+                            }
                         }
                         this.toast(Tone::Info, "World dataset removed", None, cx);
                     }
@@ -203,6 +208,7 @@ impl FoloApp {
             epochs_idx: 1,
             imgsz_idx: 0,
             solver_idx: 0,
+            amp: false,
             submitting: false,
             error: None,
         });
@@ -218,6 +224,7 @@ impl FoloApp {
         let Some(datasets) = self.world.datasets.ready().map(|l| l.datasets.clone()) else {
             return;
         };
+        let amp_available = self.world_amp_available();
         let Some(f) = self.world.new_run_form.as_mut().filter(|f| !f.submitting) else {
             return;
         };
@@ -243,7 +250,7 @@ impl FoloApp {
             lr0: 3e-4,
             optimizer: Optimizer::Adamw,
             device: "auto".into(),
-            amp: true,
+            amp: f.amp && amp_available,
             seed: self.world.seed,
             predict_reward: true,
             predict_done: true,
@@ -301,10 +308,18 @@ impl FoloApp {
                 match r {
                     Ok(updated) => {
                         let name = updated.name.clone();
+                        let terminal = !updated.status.is_active();
+                        let updated_id = updated.id.clone();
                         if let Some(list) = this.world.runs.ready_mut()
                             && let Some(slot) = list.runs.iter_mut().find(|r| r.id == updated.id)
                         {
                             *slot = updated;
+                        }
+                        if terminal {
+                            if this.world.selected_run_id.as_deref() == Some(updated_id.as_str()) {
+                                this.refresh_world_run_metrics(&updated_id, cx);
+                            }
+                            this.refresh_world_models(cx);
                         }
                         this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx);
                     }
@@ -336,8 +351,12 @@ impl FoloApp {
                         }
                         this.world.run_metrics.remove(&id);
                         if this.world.selected_run_id.as_deref() == Some(id.as_str()) {
-                            this.world.selected_run_id =
+                            let next_id =
                                 this.world.runs.ready().and_then(|l| l.runs.first()).map(|r| r.id.clone());
+                            this.world.selected_run_id = next_id.clone();
+                            if let Some(next_id) = next_id {
+                                this.ensure_world_run_metrics(&next_id, cx);
+                            }
                         }
                         this.toast(Tone::Info, "World run deleted", None, cx);
                     }
@@ -359,8 +378,8 @@ impl FoloApp {
         let req_id = id.clone();
         let req = WorldEvalRequest {
             rollout_horizon: Some(8),
-            denoise_steps: Some(self.world.denoise_steps),
-            solver: Some(self.world.solver),
+            denoise_steps: Some(snap_denoise_steps(self.world.denoise_steps)),
+            solver: Some(sanitize_solver(self.world.solver)),
             seed: self.world.seed,
             ..Default::default()
         };
@@ -424,23 +443,35 @@ impl FoloApp {
     }
 
     pub fn dismiss_world_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.world.synth_form.take().is_some() || self.world.new_run_form.take().is_some() {
+        if self.route != Route::World {
+            return false;
+        }
+        let dismissed = match self.world.tab {
+            WorldTab::Datasets => self.world.synth_form.take().is_some(),
+            WorldTab::Runs => self.world.new_run_form.take().is_some(),
+            WorldTab::Playground | WorldTab::Models => false,
+        };
+        if dismissed {
             window.focus(&self.root_focus);
             cx.notify();
-            return true;
         }
-        false
+        dismissed
     }
 
     pub fn submit_world_form(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.world.synth_form.is_some() {
-            self.world_submit_synth_form(cx);
-            return true;
+        if self.route != Route::World {
+            return false;
         }
-        if self.world.new_run_form.is_some() {
-            self.world_submit_new_run_form(cx);
-            return true;
+        match self.world.tab {
+            WorldTab::Datasets if self.world.synth_form.is_some() => {
+                self.world_submit_synth_form(cx);
+                true
+            }
+            WorldTab::Runs if self.world.new_run_form.is_some() => {
+                self.world_submit_new_run_form(cx);
+                true
+            }
+            _ => false,
         }
-        false
     }
 }

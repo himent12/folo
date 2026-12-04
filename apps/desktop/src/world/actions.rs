@@ -1,9 +1,10 @@
 //! World Models data loading, interactive session actions, counterfactual branching rollouts,
 //! and dataset/run/model mutations.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use folo_ui::{Context, RenderImage};
+use folo_ui::{BackgroundExecutor, Context, RenderImage};
 
 use crate::api::*;
 use crate::app::{FoloApp, Route};
@@ -15,6 +16,64 @@ use super::state::{WorldBranchPreview, WorldRolloutView, WorldTab};
 /// Extracts the frame cache key `{key}` from a session frame URL `/api/world/sessions/{id}/frames/{key}`.
 pub fn frame_key_from_url(url: &str) -> Option<String> {
     url.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Snaps a model's default denoise steps to the discrete Playground selector options `{1, 2, 4}`.
+pub(super) fn snap_denoise_steps(steps: u32) -> u32 {
+    if steps <= 1 {
+        1
+    } else if steps <= 2 {
+        2
+    } else {
+        4
+    }
+}
+
+/// Maps an unknown/forward-compat ODE solver to `Euler` before sending requests to the server.
+pub(super) fn sanitize_solver(solver: WorldOdeSolver) -> WorldOdeSolver {
+    match solver {
+        WorldOdeSolver::Unknown => WorldOdeSolver::Euler,
+        other => other,
+    }
+}
+
+/// RAII adoption guard for a newly created server session.
+///
+/// If the session is never adopted into `WorldState` (because `epoch`, `session_seq`, or
+/// `backend_gen` changed, or the app closed before the UI callback ran), `Drop` fires a
+/// best-effort `world_delete_session` on the exact backend that created it.
+struct CreatedWorldSession {
+    session: Option<WorldSession>,
+    api: Arc<dyn Backend>,
+    frame: ApiResult<Arc<RenderImage>>,
+    bg: BackgroundExecutor,
+}
+
+impl CreatedWorldSession {
+    fn adopt(mut self) -> (WorldSession, Arc<dyn Backend>, ApiResult<Arc<RenderImage>>) {
+        let session = self.session.take().expect("created world session not yet adopted");
+        let api = self.api.clone();
+        let frame = std::mem::replace(&mut self.frame, Err(ApiError::new("internal", "adopted")));
+        (session, api, frame)
+    }
+
+    fn take_image(&mut self) -> Option<Arc<RenderImage>> {
+        std::mem::replace(&mut self.frame, Err(ApiError::new("internal", "discarded"))).ok()
+    }
+}
+
+impl Drop for CreatedWorldSession {
+    fn drop(&mut self) {
+        if let Some(sess) = self.session.take() {
+            let api = self.api.clone();
+            let id = sess.id;
+            self.bg
+                .spawn(async move {
+                    let _ = api.world_delete_session(&id);
+                })
+                .detach();
+        }
+    }
 }
 
 /// Builds 3–4 deterministic 4-step counterfactual action branches for the given action space.
@@ -62,10 +121,22 @@ fn decode_session_frame(
     api: &dyn Backend,
     session_id: &str,
     frame: &WorldStepFrame,
-) -> Option<Arc<RenderImage>> {
-    let key = frame.url.as_deref().and_then(frame_key_from_url)?;
-    let data = api.world_session_frame(session_id, &key).ok()?;
+) -> ApiResult<Arc<RenderImage>> {
+    let key =
+        frame.url.as_deref().and_then(frame_key_from_url).ok_or_else(|| {
+            ApiError::new("bad_response", "World session response did not include a frame URL")
+        })?;
+    let data = api.world_session_frame(session_id, &key)?;
     to_render_image(data)
+        .ok_or_else(|| ApiError::new("bad_response", "Could not decode world session frame image"))
+}
+
+fn spawn_delete_world_session(api: Arc<dyn Backend>, id: String, cx: &mut Context<FoloApp>) {
+    cx.background_executor()
+        .spawn(async move {
+            let _ = api.world_delete_session(&id);
+        })
+        .detach();
 }
 
 fn infer_env_for_model(model: &WorldModel) -> &'static str {
@@ -85,8 +156,45 @@ impl FoloApp {
         self.store.features.iter().any(|f| f == FEATURE_WORLD_MODELS)
     }
 
-    /// Drops cached World Models state and textures (on backend switch or Retry).
+    /// True when server capabilities explicitly advertise mixed precision (AMP) support.
+    pub fn world_amp_available(&self) -> bool {
+        self.store.capabilities.as_ref().is_some_and(|c| c.amp.available)
+    }
+
+    /// Closes any active Playground session on its originating backend, drops GPU textures, and
+    /// bumps `session_seq` + `rollout_seq` so in-flight requests are discarded cleanly.
+    fn world_invalidate_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(sess) = self.world.session.take() {
+            let api = self.world.session_backend.take().unwrap_or_else(|| self.store.api.clone());
+            spawn_delete_world_session(api, sess.id, cx);
+        } else {
+            self.world.session_backend = None;
+        }
+        for img in self.world.take_textures() {
+            cx.drop_image(img, None);
+        }
+        self.world.session_seq += 1;
+        self.world.rollout_seq += 1;
+        self.world.session_busy = false;
+        self.world.session_error = None;
+        self.world.rollout_busy = false;
+        self.world.rollout_error = None;
+        self.world.last_reward = None;
+        self.world.last_done = None;
+        self.world.last_latency_ms = None;
+        self.world.latency_history.clear();
+        self.world.reward_history.clear();
+    }
+
+    /// Drops cached World Models state, closes any live server session on its originating backend,
+    /// and releases GPU textures (on backend switch or Retry).
     pub fn clear_world(&mut self, cx: &mut Context<Self>) {
+        if let Some(sess) = self.world.session.take() {
+            let api = self.world.session_backend.take().unwrap_or_else(|| self.store.api.clone());
+            spawn_delete_world_session(api, sess.id, cx);
+        } else {
+            self.world.session_backend = None;
+        }
         let textures = self.world.take_textures();
         if !textures.is_empty() {
             cx.defer(move |cx| {
@@ -200,9 +308,9 @@ impl FoloApp {
                     {
                         this.world.selected_model_id = Some(first.id.clone());
                         this.world.selected_env = infer_env_for_model(first).into();
-                        this.world.solver = first.solver;
-                        this.world.denoise_steps = first.denoise_steps.clamp(1, 4);
-                        this.world.sync_continuous_for(&first.action_space);
+                        this.world.solver = sanitize_solver(first.solver);
+                        this.world.denoise_steps = snap_denoise_steps(first.denoise_steps);
+                        this.world.reset_continuous_for(&first.action_space);
                         if this.world.selected_model_detail_id.is_none() {
                             this.world.selected_model_detail_id = Some(first.id.clone());
                         }
@@ -211,6 +319,135 @@ impl FoloApp {
                 },
             );
         }
+    }
+
+    /// Called from the app's 100 ms pump: polls active world training runs every 2 s and stops
+    /// automatically once no runs remain active.
+    pub fn world_pump(&mut self, tick: u64, cx: &mut Context<Self>) -> bool {
+        if !self.world_on() || self.hold_loading {
+            return false;
+        }
+        if tick.is_multiple_of(20) && self.world.has_active_run() {
+            self.poll_world_active_runs(cx);
+        }
+        false
+    }
+
+    /// Polls `world_runs` in place while any run is active; refreshes metrics for active or newly
+    /// finished runs and refreshes `world.models` when any run transitions to a terminal state.
+    pub fn poll_world_active_runs(&mut self, cx: &mut Context<Self>) {
+        if !self.world_on() || self.hold_loading || self.world.runs_polling {
+            return;
+        }
+        if !self.world.has_active_run() {
+            return;
+        }
+        self.world.runs_polling = true;
+        let epoch = self.world.epoch;
+        self.fetch(
+            cx,
+            |api| api.world_runs(),
+            move |this, r, cx| {
+                if this.world.epoch != epoch {
+                    return;
+                }
+                this.world.runs_polling = false;
+                let Ok(next_list) = r else {
+                    return;
+                };
+                let prev_active: HashSet<String> = this
+                    .world
+                    .runs
+                    .ready()
+                    .map(|l| l.runs.iter().filter(|r| r.status.is_active()).map(|r| r.id.clone()).collect())
+                    .unwrap_or_default();
+                let newly_terminal: Vec<String> = next_list
+                    .runs
+                    .iter()
+                    .filter(|r| prev_active.contains(&r.id) && !r.status.is_active())
+                    .map(|r| r.id.clone())
+                    .collect();
+                this.world.runs = Load::Ready(next_list);
+                if !newly_terminal.is_empty() {
+                    this.refresh_world_models(cx);
+                }
+                if let Some(sel_id) = this.world.selected_run_id.clone() {
+                    let sel_finished = newly_terminal.iter().any(|id| id == &sel_id);
+                    let sel_active = this
+                        .world
+                        .runs
+                        .ready()
+                        .and_then(|l| l.runs.iter().find(|r| r.id == sel_id))
+                        .is_some_and(|r| r.status.is_active());
+                    if sel_finished || sel_active {
+                        this.refresh_world_run_metrics(&sel_id, cx);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Refreshes `world_run_metrics` for `run_id` in place without flashing a loading skeleton.
+    pub(super) fn refresh_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if !self.world_on() || self.hold_loading || !self.world.metrics_polling.insert(run_id.to_string()) {
+            return;
+        }
+        let id = run_id.to_string();
+        let key = id.clone();
+        let epoch = self.world.epoch;
+        self.fetch(
+            cx,
+            move |api| api.world_run_metrics(&id),
+            move |this, r, _| {
+                if this.world.epoch != epoch {
+                    return;
+                }
+                this.world.metrics_polling.remove(&key);
+                match r {
+                    Ok(m) => {
+                        this.world.run_metrics.insert(key, Load::Ready(m));
+                    }
+                    Err(e) if !matches!(this.world.run_metrics.get(&key), Some(Load::Ready(_))) => {
+                        this.world.run_metrics.insert(key, Load::Failed(e));
+                    }
+                    Err(_) => {}
+                }
+            },
+        );
+    }
+
+    /// Refreshes `world.models` in place so newly trained checkpoints appear in Models & Playground.
+    pub(super) fn refresh_world_models(&mut self, cx: &mut Context<Self>) {
+        if !self.world_on() || self.hold_loading || self.world.models_polling {
+            return;
+        }
+        self.world.models_polling = true;
+        let epoch = self.world.epoch;
+        self.fetch(
+            cx,
+            |api| api.world_models(),
+            move |this, r, _| {
+                if this.world.epoch != epoch {
+                    return;
+                }
+                this.world.models_polling = false;
+                if let Ok(list) = r {
+                    if this.world.selected_model_id.is_none()
+                        && let Some(first) = list.models.first()
+                    {
+                        this.world.selected_model_id = Some(first.id.clone());
+                        this.world.selected_env = infer_env_for_model(first).into();
+                        this.world.solver = sanitize_solver(first.solver);
+                        this.world.denoise_steps = snap_denoise_steps(first.denoise_steps);
+                        this.world.reset_continuous_for(&first.action_space);
+                        if this.world.selected_model_detail_id.is_none() {
+                            this.world.selected_model_detail_id = Some(first.id.clone());
+                        }
+                    }
+                    this.world.models = Load::Ready(list);
+                }
+            },
+        );
     }
 
     pub fn world_set_tab(&mut self, tab: WorldTab, cx: &mut Context<Self>) {
@@ -232,20 +469,21 @@ impl FoloApp {
     }
 
     pub fn world_select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        let prev_id =
+            self.world.active_model().map(|m| m.id.clone()).or_else(|| self.world.selected_model_id.clone());
+        let switched = prev_id.as_deref() != Some(model_id.as_str())
+            || self.world.session.as_ref().is_some_and(|s| s.model_id != model_id);
+        if switched {
+            self.world_invalidate_session(cx);
+        }
         self.world.selected_model_id = Some(model_id.clone());
         if let Some(m) =
             self.world.models.ready().and_then(|l| l.models.iter().find(|m| m.id == model_id)).cloned()
         {
             self.world.selected_env = infer_env_for_model(&m).into();
-            self.world.solver = m.solver;
-            self.world.denoise_steps = if m.denoise_steps <= 1 {
-                1
-            } else if m.denoise_steps <= 2 {
-                2
-            } else {
-                4
-            };
-            self.world.sync_continuous_for(&m.action_space);
+            self.world.solver = sanitize_solver(m.solver);
+            self.world.denoise_steps = snap_denoise_steps(m.denoise_steps);
+            self.world.reset_continuous_for(&m.action_space);
         }
         cx.notify();
     }
@@ -258,60 +496,95 @@ impl FoloApp {
 
     /// Starts (or replaces) the active interactive World Playground session.
     pub fn world_start_session(&mut self, cx: &mut Context<Self>) {
+        if self.hold_loading {
+            return;
+        }
         let Some(model) = self.world.active_model().cloned() else {
             self.toast(Tone::Warning, "No world model available", None, cx);
             return;
         };
-        let old_id = self.world.session.as_ref().map(|s| s.id.clone());
+        let prev_session = self
+            .world
+            .session
+            .take()
+            .map(|s| (s.id, self.world.session_backend.take().unwrap_or_else(|| self.store.api.clone())));
+        self.world.session_backend = None;
+        for img in self.world.take_textures() {
+            cx.drop_image(img, None);
+        }
         self.world.session_seq += 1;
+        self.world.rollout_seq += 1;
         let seq = self.world.session_seq;
         let epoch = self.world.epoch;
         self.world.session_busy = true;
         self.world.session_error = None;
-        self.world.rollout = None;
+        self.world.rollout_busy = false;
         self.world.rollout_error = None;
+        self.world.last_reward = None;
+        self.world.last_done = None;
+        self.world.last_latency_ms = None;
+        self.world.latency_history.clear();
+        self.world.reward_history.clear();
+        let solver = sanitize_solver(self.world.solver);
+        let denoise_steps = snap_denoise_steps(self.world.denoise_steps);
+        self.world.solver = solver;
+        self.world.denoise_steps = denoise_steps;
         let req = CreateWorldSession {
             model_id: model.id.clone(),
             init: WorldSessionInit::EnvSeed { env: self.world.selected_env.clone(), seed: self.world.seed },
-            denoise_steps: Some(self.world.denoise_steps),
-            solver: Some(self.world.solver),
+            denoise_steps: Some(denoise_steps),
+            solver: Some(solver),
             seed: self.world.seed,
             format: WorldStepFormat::Url,
         };
+        let create_api = self.store.api.clone();
+        let bg = cx.background_executor().clone();
         cx.notify();
         self.fetch(
             cx,
             move |api| {
-                if let Some(prev) = old_id {
-                    let _ = api.world_delete_session(&prev);
+                if let Some((prev_id, prev_api)) = prev_session {
+                    let _ = prev_api.world_delete_session(&prev_id);
                 }
                 let sess = api.world_create_session(&req)?;
-                let img = decode_session_frame(api, &sess.id, &sess.frame);
-                Ok((sess, img))
+                let frame = decode_session_frame(api, &sess.id, &sess.frame);
+                Ok(CreatedWorldSession { session: Some(sess), api: create_api, frame, bg })
             },
             move |this, r, cx| {
                 if this.world.epoch != epoch || this.world.session_seq != seq {
-                    if let Ok((_, Some(img))) = r {
+                    if let Ok(mut created) = r
+                        && let Some(img) = created.take_image()
+                    {
                         cx.drop_image(img, None);
                     }
+                    // `CreatedWorldSession::drop` cleans up the orphaned server session.
                     return;
                 }
                 this.world.session_busy = false;
                 match r {
-                    Ok((sess, img)) => {
-                        let old = this.world.take_textures();
-                        for t in old {
+                    Ok(created) => {
+                        let (sess, sess_api, frame_res) = created.adopt();
+                        for t in this.world.take_textures() {
                             cx.drop_image(t, None);
                         }
                         this.world.sync_continuous_for(&sess.action_space);
                         this.world.session = Some(sess);
-                        this.world.session_frame = img;
+                        this.world.session_backend = Some(sess_api);
                         this.world.last_reward = None;
                         this.world.last_done = Some(false);
                         this.world.last_latency_ms = None;
                         this.world.latency_history.clear();
                         this.world.reward_history.clear();
-                        this.world.session_error = None;
+                        match frame_res {
+                            Ok(img) => {
+                                this.world.session_frame = Some(img);
+                                this.world.session_error = None;
+                            }
+                            Err(e) => {
+                                this.world.session_frame = None;
+                                this.world.session_error = Some(e);
+                            }
+                        }
                     }
                     Err(e) => {
                         this.world.session_error = Some(e);
@@ -323,6 +596,9 @@ impl FoloApp {
 
     /// Steps the active interactive World session with `action`.
     pub fn world_step(&mut self, action: WorldAction, cx: &mut Context<Self>) {
+        if self.hold_loading {
+            return;
+        }
         let Some(sess_id) = self.world.session.as_ref().map(|s| s.id.clone()) else {
             return;
         };
@@ -330,15 +606,21 @@ impl FoloApp {
             return;
         }
         self.world.session_seq += 1;
+        self.world.rollout_seq += 1;
         let seq = self.world.session_seq;
         let epoch = self.world.epoch;
         self.world.session_busy = true;
         self.world.session_error = None;
+        self.world.rollout_busy = false;
+        let solver = sanitize_solver(self.world.solver);
+        let denoise_steps = snap_denoise_steps(self.world.denoise_steps);
+        self.world.solver = solver;
+        self.world.denoise_steps = denoise_steps;
         let req = WorldStepRequest {
             action,
             steps: 1,
-            denoise_steps: Some(self.world.denoise_steps),
-            solver: Some(self.world.solver),
+            denoise_steps: Some(denoise_steps),
+            solver: Some(solver),
             format: WorldStepFormat::Url,
         };
         cx.notify();
@@ -346,27 +628,24 @@ impl FoloApp {
             cx,
             move |api| {
                 let res = api.world_step_session(&sess_id, &req)?;
-                let img = decode_session_frame(api, &res.session_id, &res.frame);
-                Ok((res, img))
+                let frame = decode_session_frame(api, &res.session_id, &res.frame);
+                Ok((res, frame))
             },
             move |this, r, cx| {
                 if this.world.epoch != epoch || this.world.session_seq != seq {
-                    if let Ok((_, Some(img))) = r {
+                    if let Ok((_, Ok(img))) = r {
                         cx.drop_image(img, None);
                     }
                     return;
                 }
                 this.world.session_busy = false;
                 match r {
-                    Ok((res, img)) => {
-                        if let Some(old) = this.world.session_frame.replace_opt(img) {
-                            cx.drop_image(old, None);
-                        }
+                    Ok((res, frame_res)) => {
                         if let Some(sess) = this.world.session.as_mut() {
                             sess.step = res.step;
                             sess.frame = res.frame;
-                            sess.solver = this.world.solver;
-                            sess.denoise_steps = this.world.denoise_steps;
+                            sess.solver = solver;
+                            sess.denoise_steps = denoise_steps;
                         }
                         this.world.last_reward = res.reward;
                         this.world.last_done = res.done;
@@ -374,6 +653,18 @@ impl FoloApp {
                         this.world.push_latency(res.latency_ms);
                         if let Some(rw) = res.reward {
                             this.world.push_reward(rw);
+                        }
+                        match frame_res {
+                            Ok(img) => {
+                                if let Some(old) = this.world.session_frame.replace(img) {
+                                    cx.drop_image(old, None);
+                                }
+                                this.world.session_error = None;
+                            }
+                            Err(e) => {
+                                // Preserve the last valid frame while surfacing the fetch/decode error.
+                                this.world.session_error = Some(e);
+                            }
                         }
                     }
                     Err(e) => {
@@ -386,14 +677,23 @@ impl FoloApp {
 
     /// Resets the active World session to the selected environment & seed.
     pub fn world_reset_session(&mut self, cx: &mut Context<Self>) {
+        if self.hold_loading {
+            return;
+        }
         let Some(sess_id) = self.world.session.as_ref().map(|s| s.id.clone()) else {
             return self.world_start_session(cx);
         };
+        for img in self.world.take_rollout_textures() {
+            cx.drop_image(img, None);
+        }
         self.world.session_seq += 1;
+        self.world.rollout_seq += 1;
         let seq = self.world.session_seq;
         let epoch = self.world.epoch;
         self.world.session_busy = true;
         self.world.session_error = None;
+        self.world.rollout_busy = false;
+        self.world.rollout_error = None;
         let req = WorldResetRequest {
             init: Some(WorldSessionInit::EnvSeed {
                 env: self.world.selected_env.clone(),
@@ -407,31 +707,41 @@ impl FoloApp {
             cx,
             move |api| {
                 let sess = api.world_reset_session(&sess_id, &req)?;
-                let img = decode_session_frame(api, &sess.id, &sess.frame);
-                Ok((sess, img))
+                let frame = decode_session_frame(api, &sess.id, &sess.frame);
+                Ok((sess, frame))
             },
             move |this, r, cx| {
                 if this.world.epoch != epoch || this.world.session_seq != seq {
-                    if let Ok((_, Some(img))) = r {
+                    if let Ok((_, Ok(img))) = r {
                         cx.drop_image(img, None);
                     }
                     return;
                 }
                 this.world.session_busy = false;
                 match r {
-                    Ok((sess, img)) => {
-                        let old = this.world.take_textures();
-                        for t in old {
+                    Ok((sess, frame_res)) => {
+                        for t in this.world.take_rollout_textures() {
                             cx.drop_image(t, None);
                         }
                         this.world.session = Some(sess);
-                        this.world.session_frame = img;
                         this.world.last_reward = None;
                         this.world.last_done = Some(false);
                         this.world.last_latency_ms = None;
                         this.world.latency_history.clear();
                         this.world.reward_history.clear();
                         this.world.rollout_error = None;
+                        match frame_res {
+                            Ok(img) => {
+                                if let Some(old) = this.world.session_frame.replace(img) {
+                                    cx.drop_image(old, None);
+                                }
+                                this.world.session_error = None;
+                            }
+                            Err(e) => {
+                                // Preserve the last valid frame while surfacing the fetch/decode error.
+                                this.world.session_error = Some(e);
+                            }
+                        }
                     }
                     Err(e) => {
                         this.world.session_error = Some(e);
@@ -443,10 +753,13 @@ impl FoloApp {
 
     /// Runs a non-mutating counterfactual branching rollout from the active session's current state.
     pub fn world_compare_counterfactuals(&mut self, cx: &mut Context<Self>) {
+        if self.hold_loading {
+            return;
+        }
         let Some(sess) = self.world.session.as_ref() else {
             return;
         };
-        if self.world.rollout_busy {
+        if self.world.session_busy || self.world.rollout_busy {
             return;
         }
         let specs = build_counterfactual_branches(&sess.action_space);
@@ -456,15 +769,19 @@ impl FoloApp {
         let sess_id = sess.id.clone();
         let labels: Vec<String> = specs.iter().map(|(l, _)| l.clone()).collect();
         let branches: Vec<Vec<WorldAction>> = specs.into_iter().map(|(_, a)| a).collect();
+        let solver = sanitize_solver(self.world.solver);
+        let denoise_steps = snap_denoise_steps(self.world.denoise_steps);
         let req = WorldRolloutRequest {
             branches,
-            denoise_steps: Some(self.world.denoise_steps),
-            solver: Some(self.world.solver),
+            denoise_steps: Some(denoise_steps),
+            solver: Some(solver),
             seed: Some(self.world.seed),
             format: WorldStepFormat::Url,
         };
+        self.world.rollout_seq += 1;
         let epoch = self.world.epoch;
         let seq = self.world.session_seq;
+        let rseq = self.world.rollout_seq;
         self.world.rollout_busy = true;
         self.world.rollout_error = None;
         cx.notify();
@@ -474,8 +791,10 @@ impl FoloApp {
                 let res = api.world_rollout_session(&sess_id, &req)?;
                 let mut previews = Vec::with_capacity(res.branches.len());
                 for (i, br) in res.branches.into_iter().enumerate() {
-                    let decoded =
-                        br.frames.last().and_then(|f| decode_session_frame(api, &res.session_id, f));
+                    let decoded = match br.frames.last() {
+                        Some(f) => Some(decode_session_frame(api, &res.session_id, f)?),
+                        None => None,
+                    };
                     let cumulative_reward = br.rewards.as_ref().map(|rs| rs.iter().copied().sum());
                     let any_done = br.dones.as_ref().is_some_and(|ds| ds.iter().any(|&d| d));
                     let label = labels.get(i).cloned().unwrap_or_else(|| format!("Branch {}", i + 1));
@@ -494,7 +813,13 @@ impl FoloApp {
                 })
             },
             move |this, r, cx| {
-                if this.world.epoch != epoch || this.world.session_seq != seq {
+                if this.world.epoch == epoch && this.world.rollout_seq == rseq {
+                    this.world.rollout_busy = false;
+                }
+                if this.world.epoch != epoch
+                    || this.world.session_seq != seq
+                    || this.world.rollout_seq != rseq
+                {
                     if let Ok(v) = r {
                         for b in v.branches {
                             if let Some(img) = b.decoded {
@@ -504,16 +829,12 @@ impl FoloApp {
                     }
                     return;
                 }
-                this.world.rollout_busy = false;
                 match r {
                     Ok(view) => {
-                        if let Some(prev) = this.world.rollout.replace(view) {
-                            for b in prev.branches {
-                                if let Some(img) = b.decoded {
-                                    cx.drop_image(img, None);
-                                }
-                            }
+                        for img in this.world.take_rollout_textures() {
+                            cx.drop_image(img, None);
                         }
+                        this.world.rollout = Some(view);
                     }
                     Err(e) => {
                         this.world.rollout_error = Some(e);
@@ -521,15 +842,5 @@ impl FoloApp {
                 }
             },
         );
-    }
-}
-
-trait OptionReplaceExt<T> {
-    fn replace_opt(&mut self, next: Option<T>) -> Option<T>;
-}
-
-impl<T> OptionReplaceExt<T> for Option<T> {
-    fn replace_opt(&mut self, next: Option<T>) -> Option<T> {
-        std::mem::replace(self, next)
     }
 }

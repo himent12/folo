@@ -147,3 +147,265 @@ impl HttpBackend {
         self.delete(&format!("/world/sessions/{}", seg(id)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{assert_req_line, canned_server, http_resp, json};
+    use super::*;
+
+    fn png_resp(body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn world_envs_datasets_and_episodes_hit_their_paths_and_decode() {
+        let env_json = r#"{"id":"arena","name":"Arena","description":"2D arena","default_resolution":64,"fps":15.0,"action_space":{"kind":"discrete","names":["Stay","Up","Down","Left","Right"]},"default_steps":64}"#;
+        let ds_json = r#"{"id":"wds_1","name":"arena-64","path":"/tmp/arena","format":"packed","env":"arena","resolution":64,"fps":15.0,"action_space":{"kind":"discrete","names":["Stay","Up"]},"episodes":4,"frames":100,"splits":{"train":3,"val":1,"test":0},"has_rewards":true,"has_dones":true,"created":"2026-11-08T06:00:00Z","stats":null}"#;
+        let ep_sum = r#"{"id":"ep_0","split":"train","frames":25,"total_reward":2.5,"terminated":false,"thumb_url":"/api/world/datasets/wds_1/episodes/ep_0/frames/0"}"#;
+        let ep_det = r#"{"id":"ep_0","dataset_id":"wds_1","split":"train","frames":2,"resolution":64,"actions":[0],"rewards":[0.5],"dones":[false],"frame_urls":["/api/world/datasets/wds_1/episodes/ep_0/frames/0","/api/world/datasets/wds_1/episodes/ep_0/frames/1"]}"#;
+        let fake_png = b"\x89PNG\r\n\x1a\nFAKE";
+        let (url, reqs) = canned_server(vec![
+            json("200 OK", &format!(r#"{{"envs":[{env_json}]}}"#)),
+            json("200 OK", &format!(r#"{{"datasets":[{ds_json}]}}"#)),
+            json("200 OK", ds_json),
+            json("201 Created", ds_json),
+            json("200 OK", &format!(r#"{{"total":1,"episodes":[{ep_sum}]}}"#)),
+            json("200 OK", ep_det),
+            png_resp(fake_png),
+            http_resp("204 No Content", "", ""),
+        ]);
+        let api = HttpBackend::new(&url);
+
+        let envs = api.world_envs().unwrap();
+        assert_eq!(envs.envs.len(), 1);
+        assert_req_line(&reqs, "GET /api/world/envs HTTP/1.1");
+
+        let dss = api.world_datasets().unwrap();
+        assert_eq!(dss.datasets[0].id, "wds_1");
+        assert_req_line(&reqs, "GET /api/world/datasets HTTP/1.1");
+
+        assert_eq!(api.world_dataset("wds_1").unwrap().name, "arena-64");
+        assert_req_line(&reqs, "GET /api/world/datasets/wds_1 HTTP/1.1");
+
+        let synth = api
+            .world_create_synthetic_dataset(&SyntheticWorldDataset {
+                name: "arena-64".into(),
+                env: "arena".into(),
+                episodes: 4,
+                steps: 24,
+                resolution: 64,
+                val_fraction: 0.25,
+                seed: 42,
+            })
+            .unwrap();
+        assert_eq!(synth.id, "wds_1");
+        assert_req_line(&reqs, "POST /api/world/datasets/synthetic HTTP/1.1");
+
+        let eps = api.world_episodes("wds_1", Some(Split::Train), 0, 24).unwrap();
+        assert_eq!((eps.total, eps.episodes[0].id.as_str()), (1, "ep_0"));
+        assert_req_line(
+            &reqs,
+            "GET /api/world/datasets/wds_1/episodes?offset=0&limit=24&split=train HTTP/1.1",
+        );
+
+        let ep = api.world_episode("wds_1", "ep_0").unwrap();
+        assert_eq!(ep.frames, 2);
+        assert_req_line(&reqs, "GET /api/world/datasets/wds_1/episodes/ep_0 HTTP/1.1");
+
+        let frame = api.world_episode_frame("wds_1", "ep_0", 0).unwrap();
+        assert!(matches!(frame, ImageData::Encoded(b) if b == fake_png));
+        assert_req_line(&reqs, "GET /api/world/datasets/wds_1/episodes/ep_0/frames/0 HTTP/1.1");
+
+        api.world_delete_dataset("wds_1").unwrap();
+        assert_req_line(&reqs, "DELETE /api/world/datasets/wds_1 HTTP/1.1");
+    }
+
+    #[test]
+    fn world_runs_and_models_hit_their_paths_and_decode() {
+        let cfg_json = r#"{"name":"arena-n","dataset_id":"wds_1","arch":"folo-world-n","epochs":10,"batch":16,"imgsz":64,"context_frames":4,"rollout_horizon":8,"denoise_steps":4,"solver":"euler","lr0":0.0003,"optimizer":"adamw","device":"auto","amp":false,"seed":42,"predict_reward":true,"predict_done":true}"#;
+        let run_json = format!(
+            r#"{{"id":"wrun_1","name":"arena-n","status":"running","config":{cfg_json},"created":"2026-11-08T06:00:00Z","started":"2026-11-08T06:00:01Z","finished":null,"epoch":2,"epochs":10,"step":8,"steps_per_epoch":4,"eta_s":12.0,"best":null,"device":"cpu","model_id":null,"error":null,"error_code":null,"queue_position":null,"dataset_name":"arena-64"}}"#
+        );
+        let stopped_json = run_json.replace("\"running\"", "\"stopped\"");
+        let metrics_json = r#"{"steps":[],"epochs":[]}"#;
+        let eval_json = r#"{"psnr_1step":28.5,"ssim_1step":0.91,"copy_last_delta_psnr":4.2,"acs_acc":0.93,"acs_div":0.08,"rollout":[{"horizon":1,"psnr":28.5,"ssim":0.91,"mse":0.0014,"delta_l1":0.02}],"step_ms":11.5,"fps":86.9,"reward_mae":0.04,"done_f1":0.95}"#;
+        let model_json = format!(
+            r#"{{"id":"wm_1","name":"arena-n","arch":"folo-world-n","imgsz":64,"context_frames":4,"denoise_steps":4,"solver":"euler","action_space":{{"kind":"discrete","names":["Stay","Up"]}},"predict_reward":true,"predict_done":true,"params":3400000,"bytes":13600000,"created":"2026-11-08T07:00:00Z","run_id":"wrun_1","dataset_id":"wds_1","eval":{eval_json},"precision":"f32","path":null}}"#
+        );
+        let export_json = r#"{"path":"/tmp/arena-n.f16.folo","bytes":6800000,"format":"folo-f16"}"#;
+        let (url, reqs) = canned_server(vec![
+            json("200 OK", &format!(r#"{{"runs":[{run_json}]}}"#)),
+            json("200 OK", &run_json),
+            json("201 Created", &run_json),
+            json("200 OK", &stopped_json),
+            json("200 OK", metrics_json),
+            http_resp("204 No Content", "", ""),
+            json("200 OK", &format!(r#"{{"models":[{model_json}]}}"#)),
+            json("200 OK", &model_json),
+            json("200 OK", eval_json),
+            json("200 OK", export_json),
+        ]);
+        let api = HttpBackend::new(&url);
+
+        assert_eq!(api.world_runs().unwrap().runs[0].id, "wrun_1");
+        assert_req_line(&reqs, "GET /api/world/runs HTTP/1.1");
+
+        assert_eq!(api.world_run("wrun_1").unwrap().epoch, 2);
+        assert_req_line(&reqs, "GET /api/world/runs/wrun_1 HTTP/1.1");
+
+        let cfg = WorldTrainConfig {
+            name: "arena-n".into(),
+            dataset_id: "wds_1".into(),
+            arch: WorldArch::FoloWorldN,
+            epochs: 10,
+            batch: 16,
+            imgsz: 64,
+            context_frames: 4,
+            rollout_horizon: 8,
+            denoise_steps: 4,
+            solver: WorldOdeSolver::Euler,
+            lr0: 3e-4,
+            optimizer: Optimizer::Adamw,
+            device: "auto".into(),
+            amp: false,
+            seed: 42,
+            predict_reward: true,
+            predict_done: true,
+        };
+        assert_eq!(api.world_create_run(&cfg).unwrap().id, "wrun_1");
+        let raw_create = reqs.recv().unwrap();
+        assert!(raw_create.starts_with("POST /api/world/runs HTTP/1.1"));
+        let create_body: serde_json::Value =
+            serde_json::from_str(raw_create.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(create_body["amp"], serde_json::json!(false));
+
+        assert_eq!(api.world_stop_run("wrun_1").unwrap().status, RunStatus::Stopped);
+        assert_req_line(&reqs, "POST /api/world/runs/wrun_1/stop HTTP/1.1");
+
+        assert!(api.world_run_metrics("wrun_1").unwrap().epochs.is_empty());
+        assert_req_line(&reqs, "GET /api/world/runs/wrun_1/metrics HTTP/1.1");
+
+        api.world_delete_run("wrun_1").unwrap();
+        assert_req_line(&reqs, "DELETE /api/world/runs/wrun_1 HTTP/1.1");
+
+        assert_eq!(api.world_models().unwrap().models[0].id, "wm_1");
+        assert_req_line(&reqs, "GET /api/world/models HTTP/1.1");
+
+        assert_eq!(api.world_model("wm_1").unwrap().arch, WorldArch::FoloWorldN);
+        assert_req_line(&reqs, "GET /api/world/models/wm_1 HTTP/1.1");
+
+        let report = api.world_eval_model("wm_1", &WorldEvalRequest::default()).unwrap();
+        assert_eq!(report.psnr_1step, Some(28.5));
+        assert_req_line(&reqs, "POST /api/world/models/wm_1/eval HTTP/1.1");
+
+        let exported = api
+            .world_export_model(
+                "wm_1",
+                &WorldExportSpec { format: WorldExportFormat::FoloF16, dynamic: false },
+            )
+            .unwrap();
+        assert_eq!(exported.format, WorldExportFormat::FoloF16);
+        assert_req_line(&reqs, "POST /api/world/models/wm_1/export HTTP/1.1");
+    }
+
+    #[test]
+    fn world_sessions_hit_their_paths_and_decode_errors() {
+        let frame0 = r#"{"index":0,"width":64,"height":64,"url":"/api/world/sessions/ws_1/frames/0","png_base64":null}"#;
+        let frame1 = r#"{"index":1,"width":64,"height":64,"url":"/api/world/sessions/ws_1/frames/1","png_base64":null}"#;
+        let sess_json = format!(
+            r#"{{"id":"ws_1","model_id":"wm_1","arch":"folo-world-n","resolution":64,"action_space":{{"kind":"discrete","names":["Stay","Up"]}},"denoise_steps":4,"solver":"euler","step":0,"created":"2026-11-08T07:00:00Z","frame":{frame0}}}"#
+        );
+        let step_json = format!(
+            r#"{{"session_id":"ws_1","step":1,"frame":{frame1},"reward":0.5,"done":false,"latency_ms":9.5}}"#
+        );
+        let rollout_json = format!(
+            r#"{{"session_id":"ws_1","start_step":1,"branches":[{{"index":0,"frames":[{frame1}],"rewards":[0.25],"dones":[false]}}],"latency_ms":14.0}}"#
+        );
+        let fake_png = b"\x89PNG\r\n\x1a\nSESS";
+        let (url, reqs) = canned_server(vec![
+            json("201 Created", &sess_json),
+            json("200 OK", &step_json),
+            json("400 Bad Request", r#"{"error":{"code":"invalid_action","message":"action out of range"}}"#),
+            json("200 OK", &sess_json),
+            json("200 OK", &rollout_json),
+            png_resp(fake_png),
+            http_resp("204 No Content", "", ""),
+        ]);
+        let api = HttpBackend::new(&url);
+
+        let created = api
+            .world_create_session(&CreateWorldSession {
+                model_id: "wm_1".into(),
+                init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 42 },
+                denoise_steps: Some(4),
+                solver: Some(WorldOdeSolver::Euler),
+                seed: 42,
+                format: WorldStepFormat::Url,
+            })
+            .unwrap();
+        assert_eq!(created.id, "ws_1");
+        assert_req_line(&reqs, "POST /api/world/sessions HTTP/1.1");
+
+        let stepped = api
+            .world_step_session(
+                "ws_1",
+                &WorldStepRequest {
+                    action: WorldAction::Discrete(1),
+                    steps: 1,
+                    denoise_steps: Some(4),
+                    solver: Some(WorldOdeSolver::Euler),
+                    format: WorldStepFormat::Url,
+                },
+            )
+            .unwrap();
+        assert_eq!((stepped.step, stepped.reward), (1, Some(0.5)));
+        assert_req_line(&reqs, "POST /api/world/sessions/ws_1/step HTTP/1.1");
+
+        let bad = api
+            .world_step_session(
+                "ws_1",
+                &WorldStepRequest {
+                    action: WorldAction::Discrete(99),
+                    steps: 1,
+                    denoise_steps: None,
+                    solver: None,
+                    format: WorldStepFormat::Url,
+                },
+            )
+            .unwrap_err();
+        assert_eq!((bad.code.as_str(), bad.status), ("invalid_action", Some(400)));
+        assert_req_line(&reqs, "POST /api/world/sessions/ws_1/step HTTP/1.1");
+
+        let reset = api.world_reset_session("ws_1", &WorldResetRequest::default()).unwrap();
+        assert_eq!(reset.step, 0);
+        assert_req_line(&reqs, "POST /api/world/sessions/ws_1/reset HTTP/1.1");
+
+        let rollout = api
+            .world_rollout_session(
+                "ws_1",
+                &WorldRolloutRequest {
+                    branches: vec![vec![WorldAction::Discrete(1)]],
+                    denoise_steps: Some(4),
+                    solver: Some(WorldOdeSolver::Euler),
+                    seed: Some(42),
+                    format: WorldStepFormat::Url,
+                },
+            )
+            .unwrap();
+        assert_eq!((rollout.start_step, rollout.branches.len()), (1, 1));
+        assert_req_line(&reqs, "POST /api/world/sessions/ws_1/rollout HTTP/1.1");
+
+        let frame = api.world_session_frame("ws_1", "1").unwrap();
+        assert!(matches!(frame, ImageData::Encoded(b) if b == fake_png));
+        assert_req_line(&reqs, "GET /api/world/sessions/ws_1/frames/1 HTTP/1.1");
+
+        api.world_delete_session("ws_1").unwrap();
+        assert_req_line(&reqs, "DELETE /api/world/sessions/ws_1 HTTP/1.1");
+    }
+}

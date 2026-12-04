@@ -13,6 +13,7 @@ use crate::charts::sparkline;
 use crate::controls::Btn;
 use crate::screens::image_canvas;
 use crate::screens::overview::kit::*;
+use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
 use crate::viz::Fit;
@@ -27,26 +28,29 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let models = self.world.models.ready().map(|l| l.models.clone()).unwrap_or_default();
-        if let Some(err) = self.world.models.error().cloned() {
-            return self.error_panel(&err, "world-models-retry", window, cx);
-        }
-        if self.world.models.is_loading() && models.is_empty() {
-            return panel_col(t)
-                .child(panel_header(t, "World Playground"))
-                .child(crate::screens::loading_rows(t, "world-play-load", 4))
-                .into_any_element();
-        }
-        if models.is_empty() {
-            return empty_panel(
-                t,
-                "icons/layers.svg",
-                "No world models available",
-                "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
-                Tone::Neutral,
-                None,
-            );
-        }
+        let models = match &self.world.models {
+            Load::Loading | Load::Idle => {
+                return panel_col(t)
+                    .child(panel_header(t, "World Playground"))
+                    .child(crate::screens::loading_rows(t, "world-play-load", 4))
+                    .into_any_element();
+            }
+            Load::Failed(err) => {
+                let err = err.clone();
+                return self.error_panel(&err, "world-models-retry", window, cx);
+            }
+            Load::Ready(list) if list.models.is_empty() => {
+                return empty_panel(
+                    t,
+                    "icons/layers.svg",
+                    "No world models available",
+                    "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
+                    Tone::Neutral,
+                    None,
+                );
+            }
+            Load::Ready(list) => list.models.clone(),
+        };
 
         let active_model = self.world.active_model().cloned().unwrap_or_else(|| models[0].clone());
         let selected_idx = models.iter().position(|m| m.id == active_model.id).unwrap_or(0);
@@ -332,6 +336,7 @@ impl FoloApp {
                 Some("icons/git-compare-arrows.svg"),
                 (!has_session)
                     .then_some("Start a session first")
+                    .or(busy.then_some("Session request in flight"))
                     .or(rollout_busy.then_some("Rollout in flight")),
                 |this, _, cx| this.world_compare_counterfactuals(cx),
             )

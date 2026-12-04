@@ -2,10 +2,13 @@
 //! Stop/Delete actions, and selected run metrics summary.
 
 use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use folo_ui::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, px,
+};
 
 use crate::api::*;
-use crate::app::FoloApp;
+use crate::app::{FoloApp, act};
 use crate::controls::Btn;
 use crate::screens::overview::kit::*;
 use crate::screens::{loading_rows, th};
@@ -163,16 +166,20 @@ impl FoloApp {
     ) -> Option<AnyElement> {
         let f = self.world.new_run_form.as_ref()?;
         let datasets = self.world.datasets.ready().map(|l| l.datasets.clone()).unwrap_or_default();
-        let (name_input, ds_idx, arch_idx, ep_idx, sz_idx, solver_idx, submitting, err) = (
+        let (name_input, ds_idx, arch_idx, ep_idx, sz_idx, solver_idx, amp, submitting, err) = (
             f.name.clone(),
             f.dataset_idx.min(datasets.len().saturating_sub(1)),
             f.arch_idx,
             f.epochs_idx,
             f.imgsz_idx,
             f.solver_idx,
+            f.amp,
             f.submitting,
             f.error.clone(),
         );
+        let amp_available = self.world_amp_available();
+        let amp_on = amp && amp_available;
+        sync_disabled_focus(self, "world-run-amp", !amp_available, window, cx);
         let cur_ds = datasets.get(ds_idx).map_or_else(|| "Select dataset".into(), |d| d.name.clone());
         let ds_opts: SelOpts = datasets
             .iter()
@@ -182,6 +189,36 @@ impl FoloApp {
             .collect();
         let name_box =
             text_box(t, self, name_input, false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
+        let amp_switch: AnyElement = if amp_available {
+            self.switch(
+                "world-run-amp",
+                amp_on,
+                window,
+                cx,
+                act(|this, _, cx| {
+                    if let Some(f) = this.world.new_run_form.as_mut() {
+                        f.amp = !f.amp;
+                        cx.notify();
+                    }
+                }),
+            )
+            .into_any_element()
+        } else {
+            let reason = self
+                .amp_blocked("auto")
+                .unwrap_or_else(|| "Mixed precision isn't available on this server".into());
+            self.switch_disabled("world-run-amp", cx).tooltip(tip0(reason)).into_any_element()
+        };
+        let amp_control = hstack(space::S_2).h(px(tsize::CONTROL_LG)).child(amp_switch).child(sm(
+            if amp_available { t.text_secondary } else { t.text_tertiary },
+            if !amp_available {
+                "Unavailable"
+            } else if amp_on {
+                "On"
+            } else {
+                "Off"
+            },
+        ));
         let mut ui = self.kit(window, cx);
         let ds_sel =
             ui.select("world-run-ds-sel", SharedString::from(cur_ds), ds_opts, ds_idx, |this, i, cx| {
@@ -251,7 +288,8 @@ impl FoloApp {
                         .child(world_field(t, "Architecture", arch_seg))
                         .child(world_field(t, "Epochs", ep_seg))
                         .child(world_field(t, "Resolution", sz_seg))
-                        .child(world_field(t, "ODE Solver", solver_seg)),
+                        .child(world_field(t, "ODE Solver", solver_seg))
+                        .child(world_field(t, "Mixed Precision", amp_control)),
                 )
                 .into_any_element(),
         )

@@ -63,7 +63,7 @@ pub(super) fn validate_action(space: &ActionSpace, action: &WorldAction) -> ApiR
         WorldAction::Continuous(v) => Action::Continuous(v.clone()),
     };
     if !space.contains(&data) {
-        return Err(err("invalid_body", "Action does not match the model's action space"));
+        return Err(err("invalid_action", "Action does not match the model's action space"));
     }
     Ok(data)
 }

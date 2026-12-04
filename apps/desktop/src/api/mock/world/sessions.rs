@@ -15,7 +15,88 @@ use super::{
 };
 
 const MAX_SESSIONS: usize = 32;
-const FRAME_CACHE_CAP: usize = 96;
+/// Aligned with `folo-server`'s `SESSION_FRAME_CACHE` so a max-size rollout never evicts its own URLs.
+const SESSION_FRAME_CACHE: usize = 320;
+const MAX_STEP_REPEAT: u32 = 64;
+const MAX_ROLLOUT_BRANCHES: usize = 16;
+const MAX_ROLLOUT_STEPS_PER_BRANCH: usize = 64;
+const MAX_ROLLOUT_TOTAL_STEPS: usize = 256;
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn format_session_frame(
+    session_id: &str,
+    resolution: u32,
+    index: u64,
+    key: &str,
+    png: &[u8],
+    format: WorldStepFormat,
+) -> WorldStepFrame {
+    let (url, png_base64) = match format {
+        WorldStepFormat::Url => (Some(format!("/api/world/sessions/{session_id}/frames/{key}")), None),
+        WorldStepFormat::Base64 => (None, Some(encode_base64(png))),
+        WorldStepFormat::None => (None, None),
+    };
+    WorldStepFrame { index, width: resolution, height: resolution, url, png_base64 }
+}
+
+fn resolve_sample_overrides(
+    default_solver: WorldOdeSolver,
+    default_steps: u32,
+    req_solver: Option<WorldOdeSolver>,
+    req_steps: Option<u32>,
+) -> ApiResult<(WorldOdeSolver, u32)> {
+    let solver = match req_solver {
+        Some(WorldOdeSolver::Unknown) => {
+            return Err(err("invalid_config", "Unknown ODE solver (expected euler, midpoint, or heun)"));
+        }
+        Some(s) => s,
+        None => default_solver,
+    };
+    let steps = match req_steps {
+        Some(n) if (1..=128).contains(&n) => n,
+        Some(_) => return Err(err("invalid_config", "denoise_steps must be in 1..=128")),
+        None => default_steps,
+    };
+    Ok((solver, steps))
+}
+
+fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> ApiResult<()> {
+    if branches.is_empty() || branches.len() > MAX_ROLLOUT_BRANCHES {
+        return Err(err("invalid_body", format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}")));
+    }
+    let mut total = 0usize;
+    for (i, b) in branches.iter().enumerate() {
+        if b.len() > MAX_ROLLOUT_STEPS_PER_BRANCH {
+            return Err(err(
+                "invalid_body",
+                format!("branch {i} has {} steps (max {MAX_ROLLOUT_STEPS_PER_BRANCH})", b.len()),
+            ));
+        }
+        total += b.len();
+    }
+    if total > MAX_ROLLOUT_TOTAL_STEPS {
+        return Err(err(
+            "invalid_body",
+            format!("total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})"),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) struct MockWorldSession {
     id: String,
@@ -47,23 +128,17 @@ impl MockWorldSession {
     }
 
     fn cache_frame(&mut self, key: String, png: Vec<u8>) {
-        if self.frames.len() >= FRAME_CACHE_CAP {
+        if self.frames.len() >= SESSION_FRAME_CACHE {
             self.frames.pop_front();
         }
         self.frames.push_back((key, png));
     }
 
-    fn frame_meta(&self, index: u64, key: &str) -> WorldStepFrame {
-        WorldStepFrame {
-            index,
-            width: self.resolution,
-            height: self.resolution,
-            url: Some(format!("/api/world/sessions/{}/frames/{key}", self.id)),
-            png_base64: None,
-        }
+    fn frame_meta(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
+        format_session_frame(&self.id, self.resolution, index, key, png, format)
     }
 
-    fn to_api(&self) -> WorldSession {
+    fn to_api(&self, format: WorldStepFormat) -> WorldSession {
         WorldSession {
             id: self.id.clone(),
             model_id: self.model_id.clone(),
@@ -74,7 +149,7 @@ impl MockWorldSession {
             solver: self.solver,
             step: self.step,
             created: self.created.clone(),
-            frame: self.frame_meta(self.step, &self.current_key),
+            frame: self.frame_meta(self.step, &self.current_key, &self.current_png, format),
         }
     }
 }
@@ -155,6 +230,12 @@ impl MockWorlds {
         {
             g.sessions.remove(&oldest);
         }
+        let (solver, denoise_steps) = resolve_sample_overrides(
+            entry.model.solver,
+            entry.model.denoise_steps,
+            req.solver,
+            req.denoise_steps,
+        )?;
         let data_space = action_space_to_data(&entry.model.action_space)?;
         let resolution = entry.model.imgsz.max(32);
         let (env, initial_png) =
@@ -170,8 +251,8 @@ impl MockWorlds {
             resolution,
             action_space: entry.model.action_space,
             data_action_space: data_space,
-            denoise_steps: req.denoise_steps.unwrap_or(entry.model.denoise_steps).clamp(1, 32),
-            solver: req.solver.unwrap_or(entry.model.solver),
+            denoise_steps,
+            solver,
             predict_reward: entry.model.predict_reward,
             predict_done: entry.model.predict_done,
             created: time::format(now),
@@ -185,7 +266,7 @@ impl MockWorlds {
             current_png: initial_png,
             frames,
         };
-        let out = sess.to_api();
+        let out = sess.to_api(req.format);
         g.sessions.insert(id, sess);
         Ok(out)
     }
@@ -195,21 +276,19 @@ impl MockWorlds {
         id: &str,
         req: &WorldStepRequest,
     ) -> ApiResult<WorldStepResponse> {
+        if !(1..=MAX_STEP_REPEAT).contains(&req.steps) {
+            return Err(err("invalid_body", format!("steps must be in 1..={MAX_STEP_REPEAT}")));
+        }
         let mut g = self.inner.lock().unwrap();
         let sess = g
             .sessions
             .get_mut(id)
             .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))?;
-        if let Some(s) = req.solver {
-            sess.solver = s;
-        }
-        if let Some(n) = req.denoise_steps {
-            sess.denoise_steps = n.clamp(1, 32);
-        }
         let action = validate_action(&sess.data_action_space, &req.action)?;
-        let steps = req.steps.clamp(1, 16);
+        let (effective_solver, effective_denoise) =
+            resolve_sample_overrides(sess.solver, sess.denoise_steps, req.solver, req.denoise_steps)?;
         let mut last = None;
-        for _ in 0..steps {
+        for _ in 0..req.steps {
             last = Some(sess.env.step(&action));
             sess.step += 1;
         }
@@ -218,15 +297,15 @@ impl MockWorlds {
         let key = sess.next_key();
         sess.cache_frame(key.clone(), png.clone());
         sess.current_key = key.clone();
-        sess.current_png = png;
-        let solver_mult = match sess.solver {
+        sess.current_png = png.clone();
+        let solver_mult = match effective_solver {
             WorldOdeSolver::Euler | WorldOdeSolver::Unknown => 1.0,
             WorldOdeSolver::Midpoint => 1.25,
             WorldOdeSolver::Heun => 1.4,
         };
         let wobble = ((sess.step % 5) as f64 - 2.0) * 0.45;
-        let latency_ms = (5.4 + sess.denoise_steps as f64 * 1.6 * solver_mult + wobble).max(2.0);
-        let frame = sess.frame_meta(sess.step, &key);
+        let latency_ms = (5.4 + effective_denoise as f64 * 1.6 * solver_mult + wobble).max(2.0);
+        let frame = sess.frame_meta(sess.step, &key, &png, req.format);
         Ok(WorldStepResponse {
             session_id: sess.id.clone(),
             step: sess.step,
@@ -259,14 +338,12 @@ impl MockWorlds {
             seed,
         )?;
         sess.env = env;
-        sess.original_init = init;
-        sess.original_seed = seed;
         sess.step = 0;
         let key = sess.next_key();
         sess.cache_frame(key.clone(), png.clone());
         sess.current_key = key;
         sess.current_png = png;
-        Ok(sess.to_api())
+        Ok(sess.to_api(req.format))
     }
 
     pub(in crate::api::mock) fn rollout_session(
@@ -274,14 +351,14 @@ impl MockWorlds {
         id: &str,
         req: &WorldRolloutRequest,
     ) -> ApiResult<WorldRolloutResponse> {
-        if req.branches.is_empty() {
-            return Err(err("invalid_body", "Rollout requires at least one branch"));
-        }
+        validate_rollout_bounds(&req.branches)?;
         let mut g = self.inner.lock().unwrap();
         let sess = g
             .sessions
             .get_mut(id)
             .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))?;
+        let (_effective_solver, effective_denoise) =
+            resolve_sample_overrides(sess.solver, sess.denoise_steps, req.solver, req.denoise_steps)?;
         let mut validated = Vec::with_capacity(req.branches.len());
         for branch in &req.branches {
             let mut acts = Vec::with_capacity(branch.len());
@@ -305,14 +382,17 @@ impl MockWorlds {
                 total_steps += 1;
                 let png = encode_png(&step_out.frame)?;
                 let key = sess.next_key();
-                frames.push(WorldStepFrame {
-                    index: start_step + offset as u64 + 1,
-                    width: resolution,
-                    height: resolution,
-                    url: Some(format!("/api/world/sessions/{session_id}/frames/{key}")),
-                    png_base64: None,
-                });
-                staged.push((key, png));
+                frames.push(format_session_frame(
+                    &session_id,
+                    resolution,
+                    start_step + offset as u64 + 1,
+                    &key,
+                    &png,
+                    req.format,
+                ));
+                if req.format == WorldStepFormat::Url {
+                    staged.push((key, png));
+                }
                 if let Some(rv) = rewards.as_mut() {
                     rv.push(step_out.reward);
                 }
@@ -325,7 +405,7 @@ impl MockWorlds {
         for (k, png) in staged {
             sess.cache_frame(k, png);
         }
-        let latency_ms = (total_steps as f64) * (4.2 + sess.denoise_steps as f64 * 1.1);
+        let latency_ms = (total_steps as f64) * (4.2 + effective_denoise as f64 * 1.1);
         Ok(WorldRolloutResponse { session_id, start_step, branches: out_branches, latency_ms })
     }
 

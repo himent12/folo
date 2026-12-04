@@ -31,7 +31,7 @@ fn keepalive_server(prelude: &'static [u8], write_failed: std::sync::mpsc::Sende
     format!("http://{addr}")
 }
 
-fn canned_server(responses: Vec<Vec<u8>>) -> (String, Receiver<String>) {
+pub(super) fn canned_server(responses: Vec<Vec<u8>>) -> (String, Receiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -68,21 +68,21 @@ fn canned_server(responses: Vec<Vec<u8>>) -> (String, Receiver<String>) {
     (format!("http://{addr}"), rx)
 }
 
-fn http_resp(status: &str, headers: &str, body: &str) -> Vec<u8> {
+pub(super) fn http_resp(status: &str, headers: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
         .into_bytes()
 }
 
-fn json(status: &str, body: &str) -> Vec<u8> {
+pub(super) fn json(status: &str, body: &str) -> Vec<u8> {
     http_resp(status, "content-type: application/json\r\n", body)
 }
 
-fn assert_req(rx: &Receiver<String>, prefix: &str) {
+pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) {
     let got = rx.recv().unwrap();
     assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}");
 }
 
-fn assert_req_line(rx: &Receiver<String>, expected: &str) {
+pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) {
     let got = rx.recv().unwrap();
     assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}");
 }

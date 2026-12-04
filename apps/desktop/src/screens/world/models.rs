@@ -1,7 +1,8 @@
 //! World Models tab: trained world models table, on-demand Evaluate showing PSNR/SSIM/ACS/FPS and
 //! horizon decay metrics, Export (`folo-f16` / `folo-f32`), and Open in Playground action.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::prelude::FluentBuilder;
+use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::api::*;
 use crate::app::FoloApp;
@@ -12,7 +13,55 @@ use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
 
-use super::{action_space_summary, fmt_opt_f32, fmt_pct, world_table_head, world_table_row};
+use super::{action_space_summary, fmt_opt_f32, fmt_pct, world_table_head};
+
+/// Responsive column visibility and widths for the Trained World Models table so all model
+/// operations stay visible and unclipped down to narrow sidebar widths (including 1120px).
+struct WorldModelCols {
+    gap: f32,
+    arch: bool,
+    actions: bool,
+    psnr: bool,
+    ssim: bool,
+    fps: bool,
+    arch_w: f32,
+    actions_w: f32,
+    psnr_w: f32,
+    ssim_w: f32,
+    fps_w: f32,
+    ops_w: f32,
+}
+
+impl WorldModelCols {
+    fn fit(content: f32) -> Self {
+        let wide = content >= 980.;
+        let gap = if wide { space::S_3 } else { space::S_2 };
+        let arch_w = if wide { 92. } else { 84. };
+        let actions_w = 104.;
+        let psnr_w = if wide { 64. } else { 52. };
+        let ssim_w = if wide { 60. } else { 52. };
+        let fps_w = 46.;
+        let ops_w = 352.;
+        // Inner row width: subtract outer mx(4)*2 + px(12)*2 + panel border (2).
+        let inner = (content - 34.).max(0.);
+        let model_min = 148.;
+        let mut used = model_min + ops_w + gap;
+        let mut take = |w: f32| {
+            if used + w + gap <= inner {
+                used += w + gap;
+                true
+            } else {
+                false
+            }
+        };
+        let arch = take(arch_w);
+        let psnr = take(psnr_w);
+        let fps = take(fps_w);
+        let ssim = take(ssim_w);
+        let actions = take(actions_w);
+        Self { gap, arch, actions, psnr, ssim, fps, arch_w, actions_w, psnr_w, ssim_w, fps_w, ops_w }
+    }
+}
 
 impl FoloApp {
     pub(super) fn world_models_tab(
@@ -49,14 +98,26 @@ impl FoloApp {
                     .collect();
                 let exporting = self.world.exporting_models.clone();
 
-                let head = world_table_head(t)
+                let cols = WorldModelCols::fit(self.content_width(window));
+                let head = hstack(cols.gap)
+                    .h(px(tsize::ROW_DENSE))
+                    .mx(px(space::S_1))
+                    .px(px(space::S_3))
+                    .rule_b(t)
                     .child(div().grow().child(th(t, "Model")))
-                    .child(w_fix(space::S_16 * 1.5).child(th(t, "Arch")))
-                    .child(w_fix(space::S_16 * 1.75).child(th(t, "Actions")))
-                    .child(r_cell(space::S_16 + space::S_4, th(t, "PSNR")))
-                    .child(r_cell(space::S_16, th(t, "SSIM")))
-                    .child(r_cell(space::S_16, th(t, "FPS")))
-                    .child(r_cell(space::S_16 * 5.25, th(t, "Operations")));
+                    .when(cols.arch, |d| d.child(w_fix(cols.arch_w).child(th(t, "Arch"))))
+                    .when(cols.actions, |d| d.child(w_fix(cols.actions_w).child(th(t, "Actions"))))
+                    .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, th(t, "PSNR"))))
+                    .when(cols.ssim, |d| d.child(r_cell(cols.ssim_w, th(t, "SSIM"))))
+                    .when(cols.fps, |d| d.child(r_cell(cols.fps_w, th(t, "FPS"))))
+                    .child(
+                        div()
+                            .min_w(px(cols.ops_w))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .child(th(t, "Operations")),
+                    );
 
                 let rows: Vec<AnyElement> = models
                     .into_iter()
@@ -113,28 +174,42 @@ impl FoloApp {
                             move |this, _, cx| this.world_open_model_in_playground(play_id.clone(), cx),
                         );
 
-                        let row_el = world_table_row(t, format!("world-model-row-{}", m.id), is_sel)
-                            .child(
-                                div()
-                                    .grow()
-                                    .child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name)),
+                        let base_row = hstack(cols.gap)
+                            .id(folo_ui::SharedString::from(format!("world-model-row-{}", m.id)))
+                            .h(px(tsize::ROW))
+                            .mx(px(space::S_1))
+                            .px(px(space::S_3))
+                            .rounded(px(radius::MD));
+                        let row_el = (if is_sel {
+                            base_row.bg(t.bg_selected).cursor_pointer()
+                        } else {
+                            base_row.click_bg(t)
+                        })
+                        .child(
+                            div().grow().child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name)),
+                        )
+                        .when(cols.arch, |d| {
+                            d.child(
+                                w_fix(cols.arch_w).child(sm(t.text_secondary, m.arch.as_str()).ellipsis()),
                             )
-                            .child(w_fix(space::S_16 * 1.5).child(sm(t.text_secondary, m.arch.as_str())))
-                            .child(
-                                w_fix(space::S_16 * 1.75)
-                                    .child(sm(t.text_secondary, action_space_summary(&m.action_space))),
-                            )
-                            .child(r_cell(space::S_16 + space::S_4, sm_tnum(t.text_primary, psnr)))
-                            .child(r_cell(space::S_16, sm_tnum(t.text_secondary, ssim)))
-                            .child(r_cell(space::S_16, sm_tnum(t.text_secondary, fps)))
-                            .child(r_cell(
-                                space::S_16 * 5.25,
+                        })
+                        .when(cols.actions, |d| {
+                            d.child(w_fix(cols.actions_w).child(
+                                sm(t.text_secondary, action_space_summary(&m.action_space)).ellipsis(),
+                            ))
+                        })
+                        .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, sm_tnum(t.text_primary, psnr))))
+                        .when(cols.ssim, |d| d.child(r_cell(cols.ssim_w, sm_tnum(t.text_secondary, ssim))))
+                        .when(cols.fps, |d| d.child(r_cell(cols.fps_w, sm_tnum(t.text_secondary, fps))))
+                        .child(
+                            div().min_w(px(cols.ops_w)).flex_none().flex().justify_end().child(
                                 hstack(space::S_1_5)
                                     .child(eval_btn)
                                     .child(f16_btn)
                                     .child(f32_btn)
                                     .child(play_btn),
-                            ));
+                            ),
+                        );
                         ui.bind_any(
                             row_el,
                             &format!("world-model-row-{}", m.id),

@@ -71,6 +71,7 @@ pub struct WorldNewRunForm {
     pub epochs_idx: usize,
     pub imgsz_idx: usize,
     pub solver_idx: usize,
+    pub amp: bool,
     pub submitting: bool,
     pub error: Option<ApiError>,
 }
@@ -109,6 +110,7 @@ pub struct WorldState {
     pub solver: WorldOdeSolver,
     pub denoise_steps: u32,
     pub session: Option<WorldSession>,
+    pub session_backend: Option<Arc<dyn Backend>>,
     pub session_frame: Option<Arc<RenderImage>>,
     pub session_busy: bool,
     pub session_error: Option<ApiError>,
@@ -122,6 +124,7 @@ pub struct WorldState {
     pub rollout_busy: bool,
     pub rollout_error: Option<ApiError>,
     pub session_seq: u64,
+    pub rollout_seq: u64,
 
     // Datasets tab
     pub selected_dataset_id: Option<String>,
@@ -134,11 +137,14 @@ pub struct WorldState {
     pub run_metrics: HashMap<String, Load<WorldRunMetrics>>,
     pub new_run_form: Option<WorldNewRunForm>,
     pub busy_runs: HashSet<String>,
+    pub runs_polling: bool,
+    pub metrics_polling: HashSet<String>,
 
     // Models tab
     pub selected_model_detail_id: Option<String>,
     pub eval_reports: HashMap<String, Load<WorldEvalReport>>,
     pub exporting_models: HashSet<String>,
+    pub models_polling: bool,
 
     pub form_seq: u64,
 }
@@ -158,6 +164,7 @@ impl Default for WorldState {
             solver: WorldOdeSolver::Euler,
             denoise_steps: 4,
             session: None,
+            session_backend: None,
             session_frame: None,
             session_busy: false,
             session_error: None,
@@ -171,6 +178,7 @@ impl Default for WorldState {
             rollout_busy: false,
             rollout_error: None,
             session_seq: 0,
+            rollout_seq: 0,
             selected_dataset_id: None,
             episodes: HashMap::new(),
             synth_form: None,
@@ -179,9 +187,12 @@ impl Default for WorldState {
             run_metrics: HashMap::new(),
             new_run_form: None,
             busy_runs: HashSet::new(),
+            runs_polling: false,
+            metrics_polling: HashSet::new(),
             selected_model_detail_id: None,
             eval_reports: HashMap::new(),
             exporting_models: HashSet::new(),
+            models_polling: false,
             form_seq: 0,
         }
     }
@@ -194,18 +205,29 @@ impl WorldState {
             || self.new_run_form.as_ref().is_some_and(|f| f.name.read(cx).focus_handle(cx).is_focused(window))
     }
 
-    /// Collects all currently held `RenderImage` textures so they can be dropped cleanly.
-    pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> {
+    /// True if any loaded world training run is currently queued, running, or stopping.
+    pub fn has_active_run(&self) -> bool {
+        self.runs.ready().is_some_and(|l| l.runs.iter().any(|r| r.status.is_active()))
+    }
+
+    /// Drops the current counterfactual rollout and returns its decoded textures for GPU release.
+    pub fn take_rollout_textures(&mut self) -> Vec<Arc<RenderImage>> {
         let mut out = Vec::new();
-        if let Some(img) = self.session_frame.take() {
-            out.push(img);
-        }
         if let Some(r) = self.rollout.take() {
             for b in r.branches {
                 if let Some(img) = b.decoded {
                     out.push(img);
                 }
             }
+        }
+        out
+    }
+
+    /// Collects all currently held `RenderImage` textures so they can be dropped cleanly.
+    pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut out = self.take_rollout_textures();
+        if let Some(img) = self.session_frame.take() {
+            out.push(img);
         }
         out
     }
@@ -235,14 +257,30 @@ impl WorldState {
         if let WorldActionSpace::Continuous { dim, low, high, .. } = space {
             let n = *dim as usize;
             if self.continuous_values.len() != n {
-                self.continuous_values = (0..n)
-                    .map(|i| {
-                        let lo = low.get(i).copied().unwrap_or(-1.0);
-                        let hi = high.get(i).copied().unwrap_or(1.0);
-                        0.0f32.clamp(lo, hi)
-                    })
-                    .collect();
+                self.reset_continuous_for(space);
+            } else {
+                for (i, slot) in self.continuous_values.iter_mut().enumerate() {
+                    let lo = low.get(i).copied().unwrap_or(-1.0);
+                    let hi = high.get(i).copied().unwrap_or(1.0);
+                    *slot = slot.clamp(lo, hi);
+                }
             }
+        } else {
+            self.continuous_values.clear();
+        }
+    }
+
+    /// Resets `continuous_values` to clamped zeroes for `space` (used when switching models).
+    pub fn reset_continuous_for(&mut self, space: &WorldActionSpace) {
+        if let WorldActionSpace::Continuous { dim, low, high, .. } = space {
+            let n = *dim as usize;
+            self.continuous_values = (0..n)
+                .map(|i| {
+                    let lo = low.get(i).copied().unwrap_or(-1.0);
+                    let hi = high.get(i).copied().unwrap_or(1.0);
+                    0.0f32.clamp(lo, hi)
+                })
+                .collect();
         } else {
             self.continuous_values.clear();
         }
