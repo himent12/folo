@@ -1,0 +1,171 @@
+// World Models (`#/world`): interactive World Playground, episode datasets, training runs, and trained models.
+import ArrowLeft from '$icons/arrow-left';
+import Globe from '$icons/globe';
+import { computed, effect, signal, untrack } from 'fw';
+import { ApiError } from '$lib/api/client';
+import { hub } from '$lib/api/index';
+import { hasFeature } from '$lib/api/queue';
+import { Resource } from '$lib/api/resource';
+import { FEATURE_WORLD_MODELS, type WorldDataset, type WorldEnvInfo, type WorldModel, type WorldRun } from '$lib/api/types';
+import { num } from '$lib/format';
+import { href, router } from '$lib/router';
+import Page from '$lib/shell/Page';
+import PhoneSections from '$lib/shell/PhoneSections';
+import { setCrumbs } from '$lib/shell/crumbs';
+import Button from '$lib/ui/Button';
+import EmptyState from '$lib/ui/EmptyState';
+import Panel from '$lib/ui/Panel';
+import Tabs, { type Tab } from '$lib/ui/Tabs';
+import DatasetsTab from './world/DatasetsTab';
+import ModelsTab from './world/ModelsTab';
+import PlaygroundTab from './world/PlaygroundTab';
+import RunsTab from './world/RunsTab';
+
+export type WorldTab = 'playground' | 'datasets' | 'runs' | 'models';
+
+const VALID_TABS: readonly WorldTab[] = ['playground', 'datasets', 'runs', 'models'];
+const parseTab = (raw: string | null): WorldTab => (raw && VALID_TABS.includes(raw as WorldTab) ? (raw as WorldTab) : 'playground');
+
+function isWorldUnsupported(error: unknown): boolean {
+  return error instanceof ApiError && ((error.status === 501 && error.code === 'not_implemented') || error.status === 404);
+}
+
+export default function World() {
+  setCrumbs({ label: 'World Models' });
+
+  const tab = signal<WorldTab>(parseTab(untrack(() => router.route.query.get('tab'))));
+  const queryModelId = signal<string | null>(untrack(() => router.route.query.get('model')));
+
+  // Sync URL query params <-> active tab and playground model selection
+  effect(() => {
+    if (router.route.name !== 'world') return;
+    const nextTab = parseTab(router.route.query.get('tab'));
+    const nextModel = router.route.query.get('model');
+    untrack(() => {
+      if (tab.get() !== nextTab) tab.set(nextTab);
+      if (queryModelId.get() !== nextModel) queryModelId.set(nextModel);
+    });
+  });
+
+  function selectTab(next: WorldTab, model?: string | null) {
+    tab.set(next);
+    if (model !== undefined) queryModelId.set(model);
+    const q = new URLSearchParams();
+    if (next !== 'playground' || (model ?? queryModelId.peek())) q.set('tab', next);
+    const m = model !== undefined ? model : queryModelId.peek();
+    if (next === 'playground' && m) q.set('model', m);
+    const qs = q.toString();
+    router.go(`/world${qs ? `?${qs}` : ''}`, { replace: true });
+  }
+
+  const system = new Resource((s) => hub.api.system(s));
+  const lacksFeature = computed(() =>
+    hub.lacks(FEATURE_WORLD_MODELS) || (!!system.data && !hasFeature(system.data, FEATURE_WORLD_MODELS)),
+  );
+
+  const envs = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldEnvInfo[]>([]) : hub.api.worldEnvs(s)));
+  const datasets = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldDataset[]>([]) : hub.api.worldDatasets(s)));
+  const runs = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldRun[]>([]) : hub.api.worldRuns(s)), { poll: 10_000 });
+  const models = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldModel[]>([]) : hub.api.worldModels(s)));
+
+  const unsupported = computed(() =>
+    lacksFeature.get()
+    || isWorldUnsupported(envs.error)
+    || isWorldUnsupported(datasets.error)
+    || isWorldUnsupported(runs.error)
+    || isWorldUnsupported(models.error),
+  );
+
+  const facts = computed<string[] | null>(() => {
+    if (unsupported.get()) return null;
+    const m = models.data, d = datasets.data, r = runs.data;
+    if (!m && !d && !r) return null;
+    const active = (r ?? []).filter((x) => x.status === 'running' || x.status === 'queued').length;
+    return [
+      `${num(m?.length ?? 0)} ${(m?.length ?? 0) === 1 ? 'model' : 'models'}`,
+      `${num(d?.length ?? 0)} ${(d?.length ?? 0) === 1 ? 'dataset' : 'datasets'}`,
+      `${num(r?.length ?? 0)} ${(r?.length ?? 0) === 1 ? 'run' : 'runs'}`,
+      active ? `${active} active` : '',
+    ].filter(Boolean);
+  });
+
+  const tabs = computed<Tab<WorldTab>[]>(() => [
+    { value: 'playground', label: 'Playground' },
+    { value: 'datasets', label: 'Datasets', meta: datasets.data ? String(datasets.data.length) : undefined },
+    { value: 'runs', label: 'Runs', meta: runs.data ? String(runs.data.length) : undefined },
+    { value: 'models', label: 'Models', meta: models.data ? String(models.data.length) : undefined },
+  ]);
+
+  return (
+    <Page
+      title="World Models"
+      sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
+      subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
+    >
+      <PhoneSections
+        label="Playground and world models"
+        items={[
+          { label: 'Playground', path: '/playground', current: false },
+          { label: 'World Models', path: '/world', current: true },
+        ]}
+      />
+
+      {unsupported.get() ? (
+        <Panel pad="none">
+          <EmptyState
+            icon={Globe}
+            title="World models are not enabled on this server"
+            description="Interactive world models require a `folo serve` build that advertises the `world_models` feature on `/api/system`."
+            actions={() => <Button icon={ArrowLeft} href={href('/playground')}>Back to Playground</Button>}
+          />
+        </Panel>
+      ) : (
+        <>
+          <Tabs<WorldTab>
+            idPrefix="world"
+            label="World Models sections"
+            tabs={tabs.get()}
+            value={tab.get()}
+            onchange={(next) => selectTab(next)}
+          />
+
+          <div id="world-panel" role="tabpanel" aria-labelledby={`world-${tab.get()}`}>
+            {tab.get() === 'playground' ? (
+              <PlaygroundTab
+                models={models.data ?? []}
+                envs={envs.data ?? []}
+                datasets={datasets.data ?? []}
+                initialModelId={queryModelId.get()}
+                onGoModels={() => selectTab('models')}
+              />
+            ) : tab.get() === 'datasets' ? (
+              <DatasetsTab
+                datasets={datasets.data ?? []}
+                envs={envs.data ?? []}
+                loading={!datasets.data && !datasets.error}
+                error={datasets.error}
+                onRefresh={() => datasets.refresh()}
+              />
+            ) : tab.get() === 'runs' ? (
+              <RunsTab
+                runs={runs.data ?? []}
+                datasets={datasets.data ?? []}
+                loading={!runs.data && !runs.error}
+                error={runs.error}
+                onRefresh={() => { runs.refresh(); models.refresh(); }}
+              />
+            ) : (
+              <ModelsTab
+                models={models.data ?? []}
+                loading={!models.data && !models.error}
+                error={models.error}
+                onRefresh={() => models.refresh()}
+                onOpenPlayground={(id) => selectTab('playground', id)}
+              />
+            )}
+          </div>
+        </>
+      )}
+    </Page>
+  );
+}

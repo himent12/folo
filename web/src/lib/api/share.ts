@@ -22,6 +22,9 @@ const READS = new Set<string>([
   'labelAgents', 'labelJobs', 'labelJob', 'labelImages', 'labelLogs',
   'benchCatalog', 'benches', 'bench', 'benchEntries', 'benchEntry', 'benchResult',
   'benchEntryImages', 'benchLoops', 'benchLoop', 'benchImages',
+  'worldEnvs', 'worldDatasets', 'worldDataset', 'worldDatasetEpisodes', 'worldEpisode',
+  'worldRuns', 'worldRun', 'worldRunMetrics', 'worldRunSamples',
+  'worldModels', 'worldModel', 'worldSession',
 ]);
 
 interface Shared { key: string; promise: Promise<unknown>; ctrl: AbortController; waiting: number; callers: number; }

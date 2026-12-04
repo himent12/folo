@@ -2,6 +2,7 @@
 import Activity from '$icons/activity';
 import Box from '$icons/box';
 import GitCompare from '$icons/git-compare-arrows';
+import Globe from '$icons/globe';
 import Images from '$icons/images';
 import Keyboard from '$icons/keyboard';
 import PanelLeft from '$icons/panel-left';
@@ -65,6 +66,7 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
     { id: 'label', group: 'Actions', label: 'Label images', match: ['Labeling jobs', 'Claude Code', 'Codex', 'Antigravity'], icon: Tags, run: go('/datasets/label') },
     ...(src.lacksLabel ? [] : [{ id: 'label-new', group: 'Actions', label: 'New labeling job', icon: Plus, run: goNew('label-jobs', '/datasets/label') }]),
     ...(src.benchesOk ? [{ id: 'bench-new', group: 'Actions', label: 'New benchmark', match: ['Benchmark a model', 'Vision benchmark'], icon: Plus, run: goNew('benchmarks', '/benchmarks') }] : []),
+    { id: 'world-playground', group: 'Actions', label: 'Open World Playground', match: ['World Models', 'Counterfactual', 'Rollout', 'Interactive world'], icon: Globe, run: go('/world?tab=playground') },
     { id: 'theme', group: 'Actions', label: `Switch theme (now ${prefs.theme})`, match: ['Toggle theme', 'Dark theme', 'Light theme'], icon: SunMoon, run: () => prefs.cycleTheme() },
     ...themeCommands(),
     ...(src.touchOnly ? [] : [

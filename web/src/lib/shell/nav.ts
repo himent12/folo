@@ -1,6 +1,7 @@
 // App navigation sections shared by Sidebar, TabBar, CommandPalette, and G-chord shortcuts.
 import Activity from '$icons/activity';
 import Box from '$icons/box';
+import Globe from '$icons/globe';
 import Images from '$icons/images';
 import LayoutDashboard from '$icons/layout-dashboard';
 import ScanEye from '$icons/scan-eye';
@@ -17,6 +18,7 @@ export const mainNav: NavItem[] = [
   { id: 'models', label: 'Models', path: '/models', icon: Box, keys: 'G M' },
   { id: 'benchmarks', label: 'Benchmarks', path: '/benchmarks', icon: Target, keys: 'G B', tabUnder: 'models' },
   { id: 'playground', label: 'Playground', path: '/playground', icon: ScanEye, keys: 'G P' },
+  { id: 'world', label: 'World Models', path: '/world', icon: Globe, keys: 'G W', tabUnder: 'playground' },
 ];
 export const tabNav: NavItem[] = mainNav.filter((n) => !n.tabUnder);
 export const tabOf = (section: string): string => mainNav.find((n) => n.id === section)?.tabUnder ?? section;

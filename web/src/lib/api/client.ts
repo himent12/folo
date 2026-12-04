@@ -3,12 +3,16 @@ import type {
   Bench, BenchCatalog, BenchDesign, BenchEntry, BenchEntryImagePage, BenchEntryImagesQuery, BenchEventMap,
   BenchImageOptions, BenchImagePage, BenchImagesQuery, BenchLoop, BenchPrediction, BenchmarkReport, BenchmarkRequest,
   BenchResult, Box, CliCommand, CloudConnection, CloudInstance, CloudOfferList, CloudProvider, ConnectCloud,
-  CreateBench, CreateDataset, CreateLabelJob, CreateRunOptions, CreateSyntheticDataset, Dataset, DatasetImages,
-  DatasetImagesQuery, DatasetIssues, DatasetIssuesQuery, DesignBench, ExportFormat, ExportResult, Health, LabelAgent,
-  LabelDatasetRequest, LabelEventMap, LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob,
-  LogLine, Model, ModelEval, OnnxSwitches, PredictInput, PredictOptions, Prediction, QueueRequest, Run, RunEstimate,
-  RunEventMap, RunLogs, RunMetrics, RunSamples, StartBenchEntry, StartBenchLoop, StartLabeling, SystemInfo,
-  ThroughputTable, TrainConfig, UpdateBench, UpdateLabelJob, ValReport, ValRequest,
+  CreateBench, CreateDataset, CreateLabelJob, CreateRunOptions, CreateSyntheticDataset, CreateWorldRun,
+  CreateWorldSession, Dataset, DatasetImages, DatasetImagesQuery, DatasetIssues, DatasetIssuesQuery, DesignBench,
+  ExportFormat, ExportResult, Health, LabelAgent, LabelDatasetRequest, LabelEventMap, LabelImage, LabelImagePage,
+  LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine, Model, ModelEval, OnnxSwitches, PredictInput, PredictOptions,
+  Prediction, QueueRequest, RegisterWorldDataset, Run, RunEstimate, RunEventMap, RunLogs, RunMetrics, RunSamples,
+  StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, SystemInfo, ThroughputTable, TrainConfig,
+  UpdateBench, UpdateLabelJob, ValReport, ValRequest, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage,
+  WorldEpisodesQuery, WorldEvalReport, WorldEvalRequest, WorldEventMap, WorldExportResult, WorldExportSpec, WorldModel,
+  WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples,
+  WorldSession, WorldStepRequest, WorldStepResponse,
 } from './types';
 import { isArch } from '$lib/arch';
 import { ArchHydrator } from './archHydrate';
@@ -25,10 +29,12 @@ export type EventHandlers<M> = { [K in keyof M]?: (data: M[K]) => void } & {
 export type RunEventHandlers = EventHandlers<RunEventMap>;
 export type LabelEventHandlers = EventHandlers<LabelEventMap>;
 export type BenchEventHandlers = EventHandlers<BenchEventMap>;
+export type WorldEventHandlers = EventHandlers<WorldEventMap>;
 
 export const RUN_EVENTS: readonly (keyof RunEventMap)[] = ['status', 'step', 'epoch', 'log', 'queue', 'cloud'];
 export const LABEL_EVENTS: readonly (keyof LabelEventMap)[] = ['job', 'image', 'removed', 'reload', 'log'];
 export const BENCH_EVENTS: readonly (keyof BenchEventMap)[] = ['bench', 'entry', 'loop', 'removed'];
+export const WORLD_EVENTS: readonly (keyof WorldEventMap)[] = ['status', 'step', 'epoch', 'sample', 'log'];
 /** Silence timeout (ms) before an unresponsive stream is aborted and reopened (3 × 15 s keep-alive). */
 export const STREAM_SILENCE_MS = 45_000;
 
@@ -182,6 +188,11 @@ export function openEventStream<M>(
   };
 }
 
+/** Opens the SSE event stream for a world training run (`GET /api/world/runs/{id}/events`). */
+export function openWorldRunEvents(base: string, id: string, handlers: WorldEventHandlers, watch?: StreamWatch): () => void {
+  return openEventStream(`${base}/api/world/runs/${encodeURIComponent(id)}/events`, WORLD_EVENTS, handlers, undefined, undefined, watch);
+}
+
 // ---------- API errors, interface & helpers ----------
 
 /** Typed HTTP/network error from the Studio API client (`request` is `METHOD /api/path` without query when known). */
@@ -294,6 +305,37 @@ export interface Api {
   stopBenchLoop(id: string, loopId: string): Promise<BenchLoop>;
   deleteBenchLoop(id: string, loopId: string): Promise<void>;
   benchEvents(id: string, handlers: BenchEventHandlers): () => void;
+
+  worldEnvs(signal?: AbortSignal): Promise<WorldEnvInfo[]>;
+  worldDatasets(signal?: AbortSignal): Promise<WorldDataset[]>;
+  worldDataset(id: string, signal?: AbortSignal): Promise<WorldDataset>;
+  registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset>;
+  createSyntheticWorldDataset(body: SyntheticWorldDataset): Promise<WorldDataset>;
+  deleteWorldDataset(id: string): Promise<void>;
+  worldDatasetEpisodes(id: string, q?: WorldEpisodesQuery, signal?: AbortSignal): Promise<WorldEpisodePage>;
+  worldEpisode(datasetId: string, episodeId: string, signal?: AbortSignal): Promise<WorldEpisodeDetail>;
+  worldFrameUrl(url: string): Promise<string>;
+  worldRuns(signal?: AbortSignal): Promise<WorldRun[]>;
+  worldRun(id: string, signal?: AbortSignal): Promise<WorldRun>;
+  createWorldRun(body: CreateWorldRun): Promise<WorldRun>;
+  stopWorldRun(id: string): Promise<WorldRun>;
+  deleteWorldRun(id: string): Promise<void>;
+  worldRunMetrics(id: string, signal?: AbortSignal): Promise<WorldRunMetrics>;
+  worldRunSamples(id: string, signal?: AbortSignal): Promise<WorldRunSamples>;
+  worldRunEvents(id: string, handlers: WorldEventHandlers): () => void;
+  worldModels(signal?: AbortSignal): Promise<WorldModel[]>;
+  worldModel(id: string, signal?: AbortSignal): Promise<WorldModel>;
+  evalWorldModel(id: string, body?: WorldEvalRequest, signal?: AbortSignal): Promise<WorldEvalReport>;
+  exportWorldModel(id: string, body: WorldExportSpec): Promise<WorldExportResult>;
+  worldModelWeights(id: string, signal?: AbortSignal): Promise<ArrayBuffer>;
+  worldModelWeightsUrl(id: string): string;
+  deleteWorldModel(id: string): Promise<void>;
+  createWorldSession(body: CreateWorldSession): Promise<WorldSession>;
+  worldSession(id: string, signal?: AbortSignal): Promise<WorldSession>;
+  stepWorldSession(id: string, body: WorldStepRequest): Promise<WorldStepResponse>;
+  resetWorldSession(id: string, body?: WorldResetRequest): Promise<WorldSession>;
+  rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse>;
+  deleteWorldSession(id: string): Promise<void>;
 }
 
 const enc = encodeURIComponent;
@@ -538,4 +580,48 @@ export class HttpApi implements Api {
   stopBenchLoop = (id: string, loopId: string) => this.#post<BenchLoop>(this.#bn(id, `/loops/${enc(loopId)}/stop`));
   deleteBenchLoop = (id: string, loopId: string) => this.#del(this.#bn(id, `/loops/${enc(loopId)}`));
   benchEvents = (id: string, handlers: BenchEventHandlers) => this.#stream(this.#bn(id, '/events'), BENCH_EVENTS, handlers);
+
+  // ---------- World models ----------
+  worldEnvs = (signal?: AbortSignal) => this.#list<WorldEnvInfo>('/world/envs', 'envs', signal);
+  worldDatasets = (signal?: AbortSignal) => this.#list<WorldDataset>('/world/datasets', 'datasets', signal);
+  worldDataset = (id: string, signal?: AbortSignal) => this.#get<WorldDataset>(`/world/datasets/${enc(id)}`, signal);
+  registerWorldDataset = (body: RegisterWorldDataset) => this.#post<WorldDataset>('/world/datasets', body);
+  createSyntheticWorldDataset = (body: SyntheticWorldDataset) => this.#post<WorldDataset>('/world/datasets/synthetic', body);
+  deleteWorldDataset = (id: string) => this.#del(`/world/datasets/${enc(id)}`);
+  worldDatasetEpisodes = (id: string, q: WorldEpisodesQuery = {}, signal?: AbortSignal) =>
+    this.#envelope<WorldEpisodePage>(`/world/datasets/${enc(id)}/episodes${qs({ split: q.split, offset: q.offset, limit: q.limit })}`, 'episodes', true, signal);
+  worldEpisode = (datasetId: string, episodeId: string, signal?: AbortSignal) =>
+    this.#get<WorldEpisodeDetail>(`/world/datasets/${enc(datasetId)}/episodes/${enc(episodeId)}`, signal);
+  worldFrameUrl = async (url: string) => (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:') || url.startsWith('blob:') ? url : `${this.base}${url.startsWith('/') ? '' : '/'}${url}`);
+  worldRuns = (signal?: AbortSignal) => this.#list<WorldRun>('/world/runs', 'runs', signal);
+  worldRun = (id: string, signal?: AbortSignal) => this.#get<WorldRun>(`/world/runs/${enc(id)}`, signal);
+  createWorldRun = (body: CreateWorldRun) => this.#post<WorldRun>('/world/runs', body);
+  stopWorldRun = (id: string) => this.#post<WorldRun>(`/world/runs/${enc(id)}/stop`);
+  deleteWorldRun = (id: string) => this.#del(`/world/runs/${enc(id)}`);
+  worldRunMetrics = (id: string, signal?: AbortSignal) => this.#get<WorldRunMetrics>(`/world/runs/${enc(id)}/metrics`, signal);
+  worldRunSamples = (id: string, signal?: AbortSignal) => this.#get<WorldRunSamples>(`/world/runs/${enc(id)}/samples`, signal);
+  worldRunEvents = (id: string, handlers: WorldEventHandlers) => {
+    const watch = this.reach || this.access || this.onRecover ? { reach: this.reach, access: this.access, onRecover: this.onRecover } : undefined;
+    return openWorldRunEvents(this.base, id, handlers, watch);
+  };
+  worldModels = (signal?: AbortSignal) => this.#list<WorldModel>('/world/models', 'models', signal);
+  worldModel = (id: string, signal?: AbortSignal) => this.#get<WorldModel>(`/world/models/${enc(id)}`, signal);
+  evalWorldModel = (id: string, body: WorldEvalRequest = {}, signal?: AbortSignal) => this.#post<WorldEvalReport>(`/world/models/${enc(id)}/eval`, body, signal);
+  exportWorldModel = (id: string, body: WorldExportSpec) => this.#post<WorldExportResult>(`/world/models/${enc(id)}/export`, body);
+  async worldModelWeights(id: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+    const res = await this.#fetchRaw(`/world/models/${enc(id)}/weights`, { signal }, `GET /api/world/models/${id}/weights`);
+    if (!res.ok) {
+      const err = ((await res.json().catch(() => undefined)) as ErrShape)?.error;
+      throw new ApiError(res.status, err?.code ?? `http_${res.status}`, err?.message ?? `Could not download world model weights (HTTP ${res.status}).`, err?.hint, `GET /api/world/models/${id}/weights`);
+    }
+    try { return await res.arrayBuffer(); } catch (e) { this.#netErr(e, `GET /api/world/models/${id}/weights`); }
+  }
+  worldModelWeightsUrl = (id: string) => `${this.base}/api/world/models/${enc(id)}/weights`;
+  deleteWorldModel = (id: string) => this.#del(`/world/models/${enc(id)}`);
+  createWorldSession = (body: CreateWorldSession) => this.#post<WorldSession>('/world/sessions', body);
+  worldSession = (id: string, signal?: AbortSignal) => this.#get<WorldSession>(`/world/sessions/${enc(id)}`, signal);
+  stepWorldSession = (id: string, body: WorldStepRequest) => this.#post<WorldStepResponse>(`/world/sessions/${enc(id)}/step`, body);
+  resetWorldSession = (id: string, body: WorldResetRequest = {}) => this.#post<WorldSession>(`/world/sessions/${enc(id)}/reset`, body);
+  rolloutWorldSession = (id: string, body: WorldRolloutRequest) => this.#post<WorldRolloutResponse>(`/world/sessions/${enc(id)}/rollout`, body);
+  deleteWorldSession = (id: string) => this.#del(`/world/sessions/${enc(id)}`);
 }

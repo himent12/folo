@@ -847,6 +847,34 @@
    ]
   ]
  },
+ "git-branch": {
+  "name": "git-branch",
+  "size": 24,
+  "node": [
+   [
+    "path",
+    {
+     "d": "M15 6a9 9 0 0 0-9 9V3"
+    }
+   ],
+   [
+    "circle",
+    {
+     "cx": "18",
+     "cy": "6",
+     "r": "3"
+    }
+   ],
+   [
+    "circle",
+    {
+     "cx": "6",
+     "cy": "18",
+     "r": "3"
+    }
+   ]
+  ]
+ },
  "git-compare-arrows": {
   "name": "git-compare-arrows",
   "size": 24,
@@ -889,6 +917,32 @@
     "path",
     {
      "d": "m9 15 3 3-3 3"
+    }
+   ]
+  ]
+ },
+ "globe": {
+  "name": "globe",
+  "size": 24,
+  "node": [
+   [
+    "circle",
+    {
+     "cx": "12",
+     "cy": "12",
+     "r": "10"
+    }
+   ],
+   [
+    "path",
+    {
+     "d": "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"
+    }
+   ],
+   [
+    "path",
+    {
+     "d": "M2 12h20"
     }
    ]
   ]

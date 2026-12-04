@@ -5,7 +5,7 @@ export type RouteName =
   | 'overview' | 'datasets' | 'dataset' | 'label-jobs' | 'label-job'
   | 'runs' | 'run-new' | 'run-compare' | 'run' | 'models' | 'model'
   | 'benchmarks' | 'benchmark' | 'bench-entry' | 'bench-compare' | 'bench-loop'
-  | 'playground' | 'settings' | 'not-found';
+  | 'playground' | 'world' | 'settings' | 'not-found';
 
 export interface Route { name: RouteName; params: Record<string, string>; query: URLSearchParams; path: string; }
 
@@ -27,6 +27,7 @@ const table: [RouteName, RegExp, string[]][] = [
   ['bench-loop', /^\/benchmarks\/([^/]+)\/loops\/([^/]+)$/, ['id', 'loopId']],
   ['benchmark', /^\/benchmarks\/([^/]+)$/, ['id']],
   ['playground', /^\/playground$/, []],
+  ['world', /^\/world$/, []],
   ['settings', /^\/settings$/, []],
 ];
 

@@ -23,6 +23,12 @@ const GONE: Record<string, { noun: string; list?: { label: string; path: string 
   bench_entry_not_found: { noun: 'entry', list: { label: 'All benchmarks', path: '/benchmarks' } },
   bench_loop_not_found: { noun: 'loop', list: { label: 'All benchmarks', path: '/benchmarks' } },
   image_not_found: { noun: 'image' }, bench_image_not_found: { noun: 'image' }, label_image_not_found: { noun: 'image' },
+  world_dataset_not_found: { noun: 'world dataset', list: { label: 'World Models', path: '/world?tab=datasets' } },
+  world_episode_not_found: { noun: 'episode' },
+  world_run_not_found: { noun: 'world run', list: { label: 'World Models', path: '/world?tab=runs' } },
+  world_model_not_found: { noun: 'world model', list: { label: 'World Models', path: '/world?tab=models' } },
+  world_session_not_found: { noun: 'world session' },
+  world_env_not_found: { noun: 'environment' },
 };
 
 /** Deleted-resource descriptor when `error` is a 404 for a known entity, else null. */
