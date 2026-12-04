@@ -1,0 +1,475 @@
+//! `.folo` (`TaskKind::World`) weights/F16/from-bytes round-trips and `WorldTrainer` bit-exact
+//! checkpoint resume, stop-flag cancellation, and `WorldEvent` streaming tests.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use folo_api::WorldEvent;
+use folo_core::rng::Rng;
+use folo_core::{Device, Tensor, no_grad};
+use folo_data::Split;
+use folo_data::world::{
+    EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind, ScriptedPolicy,
+    create_env,
+};
+use folo_nn::Module;
+use folo_nn::io::{FoloFile, ModelFile, TaskKind};
+use folo_test_support::TestDir;
+use folo_world::{
+    FlowObjectiveConfig, FlowWorldModel, OdeSolver, SampleConfig, WorldActionConfig, WorldModel,
+    WorldModelConfig, WorldOptimizerChoice, WorldScale, WorldTrainConfig, WorldTrainer, WorldWeightsMeta,
+    export_world_f16, load_world_weights, load_world_weights_from_bytes, save_world_weights,
+    write_world_weights_to_bytes,
+};
+
+fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
+    m.named_tensors()
+        .into_iter()
+        .map(|nt| (nt.name, nt.tensor.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()))
+        .collect()
+}
+
+fn synth_arena_dataset(episodes: usize, steps: usize, seed: u64) -> Arc<InMemoryWorldDataset> {
+    let env_cfg =
+        EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: steps as u32 + 4, continuous: Some(false) };
+    let mut eps = Vec::with_capacity(episodes);
+    let mut action_space = None;
+    for ep in 0..episodes {
+        let mut env = create_env("arena", env_cfg.clone()).unwrap();
+        let space = env.action_space();
+        action_space = Some(space.clone());
+        let mut rng = folo_data::Rng::derive(&[seed, ep as u64]);
+        let mut pol = ScriptedPolicy::new(PolicyKind::default());
+        pol.reset();
+
+        let init = env.reset(seed + ep as u64);
+        let mut frames = Vec::with_capacity(steps + 1);
+        let mut actions = Vec::with_capacity(steps);
+        let mut rewards = Vec::with_capacity(steps);
+        let mut dones = Vec::with_capacity(steps);
+        frames.push(init.frame);
+        let mut info = init.info;
+        for _ in 0..steps {
+            let a = pol.act("arena", &space, &info, &mut rng);
+            let out = env.step(&a);
+            actions.push(a.as_discrete().unwrap());
+            rewards.push(out.reward);
+            dones.push(out.done);
+            frames.push(out.frame);
+            info = out.info;
+        }
+        eps.push(InMemoryEpisode {
+            id: format!("ep_{ep:03}"),
+            frames,
+            transitions: EpisodeTransitions {
+                actions_discrete: actions,
+                actions_continuous: Vec::new(),
+                rewards: Some(rewards),
+                dones: Some(dones),
+            },
+            meta_json: None,
+        });
+    }
+    Arc::new(InMemoryWorldDataset {
+        split: Split::Train,
+        action_space: action_space.unwrap(),
+        fps: 15.0,
+        resolution: [32, 32],
+        has_rewards: true,
+        has_dones: true,
+        episodes: eps,
+    })
+}
+
+#[test]
+fn folo_world_weights_from_bytes_and_f16_export() {
+    let dir = TestDir::new("world-io");
+    let mut rng = Rng::seed(11);
+    let cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_reward_done(true);
+    let src = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
+    {
+        let _g = no_grad();
+        for (name, p) in src.named_parameters() {
+            if name.starts_with("out_conv.") {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.1, &mut rng)).unwrap();
+            }
+        }
+    }
+
+    let meta = WorldWeightsMeta::new(cfg, OdeSolver::Midpoint, 2, None).unwrap();
+    let f32_path = dir.join("world-f32.folo");
+    save_world_weights(&f32_path, &src, &meta, Some(serde_json::json!({ "psnr_1step": 28.4 }))).unwrap();
+
+    // Detection ModelFile must refuse world weights.
+    assert!(ModelFile::open(&f32_path).is_err());
+
+    // FoloFile inspects TaskKind::World.
+    let ff = FoloFile::open(&f32_path).unwrap();
+    assert_eq!(ff.task(), TaskKind::World);
+    drop(ff);
+
+    // Load from disk -> bit-exact weights and identical output.
+    let (loaded, loaded_meta) = load_world_weights(&f32_path).unwrap();
+    assert_eq!(loaded_meta, meta);
+    assert_eq!(state_bits(&loaded), state_bits(&src));
+
+    // In-memory wasm32-safe write/load round-trip.
+    let bytes = write_world_weights_to_bytes(&src, &meta, None).unwrap();
+    let (from_bytes, fb_meta) = load_world_weights_from_bytes(bytes).unwrap();
+    assert_eq!(fb_meta, meta);
+    assert_eq!(state_bits(&from_bytes), state_bits(&src));
+
+    // F16 export (`fuse = false`, `folo.fused` stays unset).
+    let f16_path = dir.join("world-f16.folo");
+    export_world_f16(&f16_path, &src, &meta, None).unwrap();
+    let f16_file = FoloFile::open(&f16_path).unwrap();
+    assert!(!f16_file.file_metadata().fused());
+    drop(f16_file);
+
+    let (loaded_f16, _) = load_world_weights(&f16_path).unwrap();
+    let _g = no_grad();
+    let x = Tensor::randn([1, 3, 32, 32], 0.0, 1.0, &mut rng);
+    let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 1.0, &mut rng);
+    let t = Tensor::from_slice(&[0.5f32], [1]).unwrap();
+    let tau = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+    let act = Tensor::from_slice(&[2u32], [1]).unwrap();
+    let y_ref = src.predict_velocity(&x, &ctx, &t, &tau, &act).unwrap().velocity.to_vec::<f32>().unwrap();
+    let y_f16 =
+        loaded_f16.predict_velocity(&x, &ctx, &t, &tau, &act).unwrap().velocity.to_vec::<f32>().unwrap();
+    let max_diff = y_ref.iter().zip(&y_f16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff < 5e-2, "F16 export drift too large: {max_diff}");
+}
+
+#[test]
+fn trainer_checkpoint_bit_exact_resume_and_events() {
+    let dir = TestDir::new("world-resume");
+    let ds = synth_arena_dataset(2, 8, 17);
+
+    for opt in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
+        let model_cfg = WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [32, 32],
+            2,
+            WorldActionConfig::Discrete { num_actions: 9 },
+        )
+        .with_reward_done(true);
+
+        let base_cfg = WorldTrainConfig {
+            model: model_cfg,
+            flow: FlowObjectiveConfig { context_noise_prob: 0.5, cfg_drop_prob: 0.1, ..Default::default() },
+            sample: SampleConfig::new(OdeSolver::Euler, 2),
+            optimizer: opt,
+            epochs: 2,
+            batch_size: 4,
+            lr0: 1e-3,
+            lrf: 0.1,
+            warmup_iters: 2,
+            use_ema: true,
+            seed: 55,
+            device: Device::Cpu,
+            eval_every: 0,
+            loader_workers: 0,
+            ..WorldTrainConfig::default()
+        };
+
+        // Uninterrupted 2-epoch reference run.
+        let mut ref_trainer = WorldTrainer::new(base_cfg.clone(), ds.clone(), None).unwrap();
+        let ref_sum = ref_trainer.train().unwrap();
+        assert_eq!(ref_sum.epochs_completed, 2);
+        let want_live = state_bits(ref_trainer.model());
+        let want_ema = state_bits(ref_trainer.ema_model().unwrap());
+
+        // Split run: train epoch 1 -> save checkpoint -> resume -> train epoch 2.
+        let ckpt_dir = dir.join(format!("run-{opt:?}"));
+        let mut split_cfg = base_cfg.clone();
+        split_cfg.epochs = 1;
+        split_cfg.save_dir = Some(ckpt_dir.clone());
+        // Schedule total steps must match the 2-epoch run so the resumed schedule matches bit-for-bit!
+        // Train 1 epoch of a 2-epoch run by stopping after epoch 1 via checkpoint save.
+        let mut part1_cfg = base_cfg.clone();
+        part1_cfg.save_dir = Some(ckpt_dir.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_cb = stop.clone();
+        let step_events = Arc::new(AtomicUsize::new(0));
+        let epoch_events = Arc::new(AtomicUsize::new(0));
+        let step_cb = step_events.clone();
+        let epoch_cb = epoch_events.clone();
+        let mut t1 = WorldTrainer::new(part1_cfg, ds.clone(), None)
+            .unwrap()
+            .with_stop_flag(stop)
+            .with_event_callback(move |ev| match ev {
+                WorldEvent::Step(_) => {
+                    step_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                WorldEvent::Epoch(ep) => {
+                    epoch_cb.fetch_add(1, Ordering::Relaxed);
+                    if ep.epoch == 1 {
+                        stop_cb.store(true, Ordering::Release);
+                    }
+                }
+                _ => {}
+            });
+        let s1 = t1.train().unwrap();
+        assert_eq!(s1.epochs_completed, 1);
+        assert!(s1.stopped);
+        assert!(step_events.load(Ordering::Relaxed) >= 1);
+        assert_eq!(epoch_events.load(Ordering::Relaxed), 1);
+
+        let ckpt_path = ckpt_dir.join("weights").join("last.folo");
+        assert!(ckpt_path.is_file());
+        assert!(ckpt_dir.join("weights").join("best.folo").is_file());
+
+        let mut t2 = WorldTrainer::resume(&ckpt_path, base_cfg, ds.clone(), None).unwrap();
+        let s2 = t2.train().unwrap();
+        assert_eq!(s2.epochs_completed, 2);
+        assert_eq!(s2.steps_completed, ref_sum.steps_completed);
+        assert_eq!(state_bits(t2.model()), want_live, "{opt:?}: resumed live model must be bit-exact");
+        assert_eq!(
+            state_bits(t2.ema_model().unwrap()),
+            want_ema,
+            "{opt:?}: resumed EMA model must be bit-exact"
+        );
+    }
+}
+
+#[test]
+fn round1_review_regressions_resize_resume_validation_f32_nan_missing_labels_and_meta() {
+    let dir = TestDir::new("world-r1-reg");
+
+    // 1. Metadata cross-validation: mismatched model config or action_space must fail cleanly.
+    let mut rng = Rng::seed(302);
+    let cfg32 = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    );
+    let cfg64 = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [64, 64],
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    );
+    let model32 = FlowWorldModel::new(cfg32.clone(), &mut rng).unwrap();
+    let wrong_meta = WorldWeightsMeta::new(cfg64, OdeSolver::Euler, 1, None).unwrap();
+    assert!(write_world_weights_to_bytes(&model32, &wrong_meta, None).is_err());
+    assert!(save_world_weights(dir.join("bad.folo"), &model32, &wrong_meta, None).is_err());
+    assert!(export_world_f16(dir.join("bad-f16.folo"), &model32, &wrong_meta, None).is_err());
+    assert!(
+        WorldWeightsMeta::new(
+            cfg32.clone(),
+            OdeSolver::Euler,
+            1,
+            Some(folo_data::world::ActionSpace::Continuous {
+                dim: 2,
+                low: vec![-1.0, -1.0],
+                high: vec![1.0, 1.0],
+                names: vec!["x".into(), "y".into()],
+            }),
+        )
+        .is_err()
+    );
+
+    // 2. Evaluator resizes 64x64 validation episodes cleanly when training a 32x32 model!
+    let env_cfg64 = EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: 24, continuous: Some(false) };
+    let mut env64 = create_env("arena", env_cfg64).unwrap();
+    let space = env64.action_space();
+    let mut drng = folo_data::Rng::new(19);
+    let mut pol = ScriptedPolicy::new(PolicyKind::default());
+    let init = env64.reset(19);
+    let mut frames64 = vec![init.frame];
+    let mut acts = Vec::new();
+    let mut info = init.info;
+    for _ in 0..8 {
+        let a = pol.act("arena", &space, &info, &mut drng);
+        let out = env64.step(&a);
+        acts.push(a.as_discrete().unwrap());
+        frames64.push(out.frame);
+        info = out.info;
+    }
+    // Dataset without rewards or dones (`has_rewards = false, has_dones = false`) tests both resize AND
+    // missing-label supervision skipping.
+    let ds64_no_rd = Arc::new(InMemoryWorldDataset {
+        split: Split::Train,
+        action_space: space.clone(),
+        fps: 15.0,
+        resolution: [64, 64],
+        has_rewards: false,
+        has_dones: false,
+        episodes: vec![InMemoryEpisode {
+            id: "ep_64".into(),
+            frames: frames64,
+            transitions: EpisodeTransitions {
+                actions_discrete: acts,
+                actions_continuous: Vec::new(),
+                rewards: None,
+                dones: None,
+            },
+            meta_json: None,
+        }],
+    });
+    let train_cfg = WorldTrainConfig {
+        model: cfg32.clone().with_reward_done(true),
+        sample: SampleConfig::new(OdeSolver::Euler, 1),
+        epochs: 1,
+        batch_size: 4,
+        grad_accum_steps: 2,
+        lr0: 1e-3,
+        use_ema: true,
+        seed: 77,
+        device: Device::Cpu,
+        eval_every: 1,
+        eval_episodes: 1,
+        eval_horizon: 2,
+        save_dir: Some(dir.join("resize-run")),
+        ..WorldTrainConfig::default()
+    };
+    let mut trainer =
+        WorldTrainer::new(train_cfg.clone(), ds64_no_rd.clone(), Some(ds64_no_rd.clone())).unwrap();
+    let summary = trainer.train().unwrap();
+    assert_eq!(summary.epochs_completed, 1);
+    assert_eq!(summary.final_train_loss.reward, 0.0, "absent rewards must not fabricate reward loss");
+    assert_eq!(summary.final_train_loss.done, 0.0, "absent dones must not fabricate done loss");
+    assert!(summary.best_val_psnr.is_some(), "resized validation must succeed and report PSNR");
+
+    // 3. Resume must reject mismatched trajectory-defining settings (`seed`, `batch_size`, `amp`).
+    let ckpt = dir.join("resize-run").join("weights").join("last.folo");
+    let mut bad_seed = train_cfg.clone();
+    bad_seed.seed = 999;
+    assert!(WorldTrainer::resume(&ckpt, bad_seed, ds64_no_rd.clone(), None).is_err());
+
+    let mut bad_bs = train_cfg.clone();
+    bad_bs.batch_size = 2;
+    assert!(WorldTrainer::resume(&ckpt, bad_bs, ds64_no_rd.clone(), None).is_err());
+
+    let mut bad_amp = train_cfg.clone();
+    bad_amp.amp = true;
+    assert!(WorldTrainer::resume(&ckpt, bad_amp, ds64_no_rd.clone(), None).is_err());
+
+    // 3b. Resuming with `model.grad_checkpoint` toggled, `epochs` extended, `sample` overridden,
+    //     a new `save_dir`, and `val_ds = None` / `eval_every = 0` must:
+    //     - extend the LR schedule cleanly so the saved `last.folo` reopens & resumes without error,
+    //     - refresh `grad_checkpoint`, `default_solver`, and `default_denoise_steps` in metadata,
+    //     - preserve `best_val_psnr` provenance AND carry over `best.folo` into the new directory.
+    let mut toggled_ckpt_cfg = train_cfg.clone();
+    toggled_ckpt_cfg.model.grad_checkpoint = true;
+    toggled_ckpt_cfg.sample = SampleConfig::new(OdeSolver::Midpoint, 2);
+    toggled_ckpt_cfg.epochs = 2;
+    toggled_ckpt_cfg.eval_every = 0;
+    toggled_ckpt_cfg.save_dir = Some(dir.join("resize-run-resumed"));
+    let mut t_resumed =
+        WorldTrainer::resume(&ckpt, toggled_ckpt_cfg.clone(), ds64_no_rd.clone(), None).unwrap();
+    let res_sum = t_resumed.train().unwrap();
+    assert_eq!(res_sum.epochs_completed, 2);
+    assert_eq!(
+        res_sum.best_val_psnr, summary.best_val_psnr,
+        "resuming without val_ds must preserve saved validation PSNR provenance"
+    );
+    let resumed_last = dir.join("resize-run-resumed").join("weights").join("last.folo");
+    let resumed_best = dir.join("resize-run-resumed").join("weights").join("best.folo");
+    assert!(resumed_last.is_file());
+    assert!(resumed_best.is_file(), "resuming into a new save_dir must carry over best.folo");
+
+    // Reopen and validate the extended-epoch `last.folo` (verifies `SchedContract` step <= total)
+    // and confirm refreshed metadata fields.
+    let reopened_meta = folo_world::inspect_world_meta(&resumed_last).unwrap();
+    assert!(reopened_meta.model.grad_checkpoint);
+    assert_eq!(reopened_meta.default_solver, OdeSolver::Midpoint);
+    assert_eq!(reopened_meta.default_denoise_steps, 2);
+    let _ = load_world_weights(&resumed_last).unwrap();
+    let _ = folo_world::inspect_world_meta(&resumed_best).unwrap();
+    // Second resume from the extended checkpoint must also succeed.
+    let mut third_cfg = toggled_ckpt_cfg.clone();
+    third_cfg.epochs = 3;
+    let _ = WorldTrainer::resume(&resumed_last, third_cfg, ds64_no_rd.clone(), None).unwrap();
+    // Shrinking `epochs` below checkpoint schedule must be rejected.
+    let mut shrunk_cfg = toggled_ckpt_cfg.clone();
+    shrunk_cfg.epochs = 1;
+    assert!(WorldTrainer::resume(&resumed_last, shrunk_cfg, ds64_no_rd.clone(), None).is_err());
+
+    // 3c. Eager `val_ds` action-space validation in `WorldTrainer::new` (both kind mismatch and
+    //     reordered discrete action names) AND checkpoint resume action-mapping mismatch.
+    let bad_val_ds = Arc::new(InMemoryWorldDataset {
+        split: Split::Val,
+        action_space: folo_data::world::ActionSpace::Continuous {
+            dim: 2,
+            low: vec![-1.0, -1.0],
+            high: vec![1.0, 1.0],
+            names: vec!["x".into(), "y".into()],
+        },
+        fps: 15.0,
+        resolution: [32, 32],
+        has_rewards: false,
+        has_dones: false,
+        episodes: Vec::new(),
+    });
+    assert!(WorldTrainer::new(train_cfg.clone(), ds64_no_rd.clone(), Some(bad_val_ds)).is_err());
+
+    let mut reordered_names = match ds64_no_rd.action_space.clone() {
+        folo_data::world::ActionSpace::Discrete { names } => names,
+        _ => unreachable!(),
+    };
+    reordered_names.swap(0, 1);
+    let reordered_ds = Arc::new(InMemoryWorldDataset {
+        action_space: folo_data::world::ActionSpace::Discrete { names: reordered_names },
+        ..(*ds64_no_rd).clone()
+    });
+    assert!(
+        WorldTrainer::new(train_cfg.clone(), ds64_no_rd.clone(), Some(reordered_ds.clone())).is_err(),
+        "val_ds with reordered discrete action names must be rejected"
+    );
+    assert!(
+        WorldTrainer::resume(&ckpt, train_cfg, reordered_ds, None).is_err(),
+        "resume with reordered discrete action names must be rejected"
+    );
+
+    // 4. Non-finite F32 batch must NOT corrupt live weights, EMA, or advance optimizer step count.
+    let ds32 = synth_arena_dataset(1, 6, 23);
+    let f32_cfg = WorldTrainConfig {
+        model: cfg32,
+        epochs: 1,
+        batch_size: 2,
+        lr0: 1e-3,
+        use_ema: true,
+        amp: false,
+        seed: 88,
+        device: Device::Cpu,
+        eval_every: 0,
+        ..WorldTrainConfig::default()
+    };
+    let mut nan_trainer = WorldTrainer::new(f32_cfg, ds32.clone(), None).unwrap();
+    let before_live = state_bits(nan_trainer.model());
+    let before_ema = state_bits(nan_trainer.ema_model().unwrap());
+    let before_steps = nan_trainer.step_count();
+    let loader = folo_data::world::SequenceLoader::new(
+        ds32,
+        folo_data::world::SequenceLoaderConfig {
+            batch_size: 2,
+            context_len: 2,
+            rollout_len: 1,
+            size: [32, 32],
+            u8_frames: false,
+            normalize: folo_data::world::FrameNormalize::NegOneToOne,
+            workers: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut nan_batch = loader.epoch(0).next().unwrap().unwrap();
+    nan_batch.frames[0] = f32::NAN;
+    let loss = nan_trainer.step_batch(&nan_batch).unwrap();
+    assert!(!loss.total.is_finite());
+    assert_eq!(nan_trainer.step_count(), before_steps, "NaN F32 batch must not step optimizer");
+    assert_eq!(state_bits(nan_trainer.model()), before_live, "NaN F32 batch must not corrupt live weights");
+    assert_eq!(
+        state_bits(nan_trainer.ema_model().unwrap()),
+        before_ema,
+        "NaN F32 batch must not corrupt EMA"
+    );
+}

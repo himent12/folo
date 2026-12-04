@@ -117,6 +117,9 @@ opt-level = 3
 [profile.dev.package.folo-vision]
 opt-level = 3
 
+[profile.dev.package.folo-world]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

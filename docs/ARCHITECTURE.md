@@ -40,15 +40,15 @@ table in [The crates](#the-crates) lists them all).
      │   └──► folo-bench
      │            │                folo-wasm        folo-desktop (apps/desktop/, on folo-ui)
      ▼            ▼                    │                 │
- folo-vision ◄────┴────────────────────┴─────────────────┘
-     │
-     ├──► folo-data
-     ├──► folo-nn ───┐
-     └──► folo-gpu ──┴──► folo-core
+ folo-vision ◄────┴────────────────────┴─────────────────┘    folo-world (sibling to folo-vision)
+     │                                                             │
+     ├──► folo-data ◄──────────────────────────────────────────────┤
+     ├──► folo-nn ───┐ ◄───────────────────────────────────────────┤
+     └──► folo-gpu ──┴──► folo-core ◄──────────────────────────────┘
 
  Among the edges not drawn: folo-api is a direct dependency of folo-cli, folo-mcp, folo-server, folo-cloud,
- folo-bench, folo-vision, folo-wasm and folo-desktop; folo-wasm and folo-desktop also use folo-nn, folo-gpu,
- folo-data and folo-core. folo-test-support is a dev-dependency only.
+ folo-bench, folo-vision, folo-world, folo-wasm and folo-desktop; folo-wasm and folo-desktop also use folo-nn,
+ folo-gpu, folo-data and folo-core. folo-test-support is a dev-dependency only.
 ```
 
 The running processes. `┄` lines are not cargo dependencies: they are HTTP, SSE, stdio or spawned processes.
@@ -69,13 +69,13 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 
 | path | what it is | read more |
 |---|---|---|
-| `crates/` | the cargo workspace of the engine and services: the 14 crates below | [The crates](#the-crates) |
+| `crates/` | the cargo workspace of the engine and services: the 15 crates below | [The crates](#the-crates) |
 | `web/` | FOLO Studio: TypeScript + Vite on fw, FOLO's own UI framework (`web/framework/`) | [web/README.md](../web/README.md) |
 | `apps/desktop/` | FOLO Desktop, its own cargo workspace: the app and `ui/` (folo-ui, its UI framework) | [apps/desktop/README.md](../apps/desktop/README.md) |
 | `design/` | the design system both apps share: `tokens.json` (with the built-in colour themes under `themes`), fonts, the logo, `UNIFIED.md` (screen by screen), `THEMES.md` (themes and the custom theme format, with examples in `themes/` and the shared cases in `theme-cases.json`), `contrast.mjs` (the colour checks) | [design/README.md](../design/README.md) |
 | `docs/` | the documentation; `docs/notes/` holds the engineering notebooks, `docs/img/` the README's images | [docs/README.md](README.md) |
 | `site/` | the docs website, generated from `docs/*.md`, `README.md` and `examples/*/README.md` | [site/README.md](../site/README.md) |
-| `examples/` | the shapes and COCO walkthroughs, and `bench_external.py` (any model on a FOLO benchmark) | [examples/README.md](../examples/README.md) |
+| `examples/` | the shapes, world-arena and COCO walkthroughs, and `bench_external.py` (any model on a FOLO benchmark) | [examples/README.md](../examples/README.md) |
 | `bench/` | measurement scripts outside cargo: incumbent baselines, fine-tuning comparisons, ONNX parity | [bench/README.md](../bench/README.md), [BENCHMARKS.md](BENCHMARKS.md) |
 | `tools/` | CI and development helpers: `file-size.sh`, `test-tmp.sh`, `ci-retry.sh` (+ `ci-retry-test.sh`), `bench-ab.ps1`, `boat.py`, `charts/` | [tools/README.md](../tools/README.md) |
 | `scripts/` | `build-wasm.sh` / `.ps1` (folo-wasm into `web/public/folo-wasm/`), `install.sh` / `.ps1` (the CLI from a release) | [scripts/README.md](../scripts/README.md) |
@@ -92,6 +92,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-nn | modules, layers, init, optimizers, schedules, EMA, loss scaling, `.folo` files | core | `Module`, `Forward`, `ConvBnAct`, `optim`, `LrSchedule`, `ModelEma`, `GradScaler`, `io::ModelFile` | [NN.md](NN.md), [FORMAT.md](FORMAT.md), [README](../crates/folo-nn/README.md) |
 | folo-data | image IO, YOLO / COCO datasets, augmentation, the data loader, synthetic data | none | `open`, `open_with`, `Dataset`, `DataLoader`, `AugmentConfig`, `synthetic`, `pack` | [DATA.md](DATA.md), [README](../crates/folo-data/README.md) |
 | folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
+| folo-world | flow-matching world models (`folo-world-n/s/m`), ODE sampler, rollout engine, trainer, evaluator | api, core, data, gpu, nn | `FlowWorldModel`, `WorldModel`, `SpatialCodec`, `FlowObjective`, `RolloutEngine`, `WorldTrainer`, `WorldEvaluator` | [WORLD.md](WORLD.md), [README](../crates/folo-world/README.md) |
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model benchmark suite | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision | `FoloDetector` (JS), `detector::Detector` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
@@ -198,6 +199,7 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | add an augmentation | `folo-data/src/augment/` (the transform, its knob in `AugmentConfig` and `validate`, the chain in `pipeline.rs`); `Augment` in `folo-api/src/runs.rs`, `AugmentConfig` use in `folo-vision/src/train/config/mod.rs`, the flag in `folo-cli/src/cli.rs` and `train/config.rs`, `folo-server/src/cli.rs` | `folo-data/tests/augment.rs`; `train_defaults_match_the_api` in `folo-cli/src/main.rs` | [DATA.md](DATA.md), [API.md](API.md), [CLI.md](CLI.md) |
 | add a dataset format | a reader in `folo-data/src/dataset/` (as `yolo.rs`, `coco/`), `Format` and `detect_format` in `dataset/mod.rs`, `check.rs`, `convert/`; `DatasetFormat` in `folo-api/src/datasets.rs`; `FormatArg` in `folo-cli/src/cli/dataset.rs` with `format_of` and `format_name` in `folo-cli/src/dataset/mod.rs`; in folo-server, `data_format` in `index.rs` and `runs/mod.rs`, the `ds.format` match in `index.rs` (its `_ => Yolo` arm would label a new format YOLO) and the format match in `cli.rs`; the `DatasetFormat` match in `server_cli_commands_train_the_servers_config` (`folo-cli/src/train/tests.rs`); for a format that can be written, `TargetFormatArg` in `folo-cli/src/cli/dataset.rs` and its match in `convert` (`folo-cli/src/dataset/mod.rs`); `Label for DatasetFormat` in `apps/desktop/src/api/mod.rs`; Studio's `DatasetFormat` in `web/src/lib/api/types.ts` | `folo-data/tests/formats.rs` | [DATA.md](DATA.md), [API.md](API.md) |
 | change the detector | `folo-vision/src/model/` (`blocks.rs`, `head.rs`, `mod.rs`, `v2/` for FOLO v2-Iso, `quant/` for int8 inference); ONNX graphs mirror `forward` in `export/onnx/blocks.rs` (v1) and `export/onnx/v2.rs` (v2) | `folo-vision/tests/model/` (`v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `folo-vision/tests/detect/` (`int8.rs`, `int8_v2.rs`); CLI ONNX parity `folo-cli/tests/onnx.rs` | [MODEL.md](MODEL.md) (normative), [VISION.md](VISION.md) |
+| change the world model or ODE rollout engine | `folo-world/src/model/` (`blocks.rs`, `unet.rs`, `mod.rs`), `flow.rs`, `sampler.rs`, `rollout.rs`, `io.rs`, `train/`, `eval.rs` | `folo-world/tests/` (`model_and_sampler.rs`, `io_and_resume.rs`, `convergence.rs`, `gpu.rs`); `cargo check --target wasm32-unknown-unknown -p folo-world`; `cargo bench -p folo-world --bench rollout` | [WORLD.md](WORLD.md) |
 | change the loss or assigner | `folo-vision/src/loss/` (`mod.rs`, `assignment.rs`, `terms/`, `device.rs`, `distill/`) and `assign.rs`; the GPU path in `folo-gpu/src/detect.rs` / `distill.rs`, `kernels/detect.rs` / `distill.rs` and the `det_*` / `tal_*` / `kd_*` / `dfl_stats.wgsl` shaders | `folo-vision/tests/train/` (`assign_loss.rs`, `wave7.rs`, `distill.rs`), `folo-vision/tests/gpu/` (`loss.rs`, `loss_math.rs`, `distill.rs`) | [MODEL.md](MODEL.md) §7, §8.9, [VISION.md](VISION.md) |
 | change the `.folo` format | `folo-nn/src/io/` (`safetensors.rs`, `meta.rs`, `file.rs`, `checkpoint.rs`, `export.rs`); the trainer's side in `folo-vision/src/train/checkpoint.rs` | `folo-nn/tests/folo_io/` | [FORMAT.md](FORMAT.md), [NN.md](NN.md) |
 | add a metric | `folo-vision/src/metrics.rs` (`Evaluator`), `cocoeval.rs` for COCOeval numbers | `folo-vision/tests/detect/metrics_coco.rs` | [METRICS.md](METRICS.md) |
@@ -300,6 +302,18 @@ on a GPU. Box ops, NMS / box fusion (`nms/`, `fusion/`) and metrics work on plai
 ([METRICS.md](METRICS.md) defines mAP). The `Trainer` runs MODEL.md §8 end to end and reports through docs/API.md's
 event types; the `Predictor` evaluates the head candidate-first on both devices; `export::onnx` writes an opset-17
 graph that mirrors `forward`.
+
+### folo-world
+Action-conditioned flow-matching world models ([WORLD.md](WORLD.md)), built as a sibling to `folo-vision` (no dependency
+on `folo-vision` or any service crate). `FlowWorldModel` is a 4-level AdaGN UNet with 2-D RoPE QK-RMSNorm bottleneck
+attention, sinusoidal flow-time (`t`) and context-noise (`tau`) conditioning, discrete/continuous action encoders,
+Rectified-Flow x1-residual output, optional symlog reward & done heads, and optional activation checkpointing.
+`FlowObjective` implements Linear Rectified Flow with logit-normal time sampling, context noise augmentation, and CFG
+action dropout. `sampler` (Euler / Midpoint / Heun) and `RolloutEngine` run zero-upload GPU inference compiled into
+`folo_gpu::ForwardPlans::run_many` with O(1) counterfactual state branching; the inference & byte-loading path compiles
+cleanly to `wasm32-unknown-unknown`. `WorldTrainer` (native) trains with WSD + `PC-PEMA` + AMP/`GradScaler` and
+bit-exact `.folo` (`TaskKind::World`) checkpoint resume; `WorldEvaluator` scores horizon, counterfactual ACS, entity
+tracking, and reward/done metrics.
 
 ### folo-bench
 Vision benchmarks ([BENCH.md](BENCH.md)): a pure library (no files, no server types) that folo-server's `/api/bench`

@@ -1,0 +1,34 @@
+[package]
+name = "folo-world"
+description = "FOLO flow-matching world models, ODE rollout engine, training, and evaluation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+folo-api.workspace = true
+folo-core.workspace = true
+folo-data.workspace = true
+folo-gpu.workspace = true
+folo-nn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+folo-bench.workspace = true
+folo-test-support.workspace = true
+
+[[bench]]
+name = "rollout"
+harness = false
+
+[[example]]
+name = "world-arena"
+path = "../../examples/world-arena/main.rs"

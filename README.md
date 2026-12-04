@@ -208,6 +208,7 @@ and augmentation — is written from scratch in Rust; commodity crates handle IO
  folo-bench    vision benchmarks       folo-cloud    RunPod, remote servers   folo-wasm    WebGPU / Wasm build
  folo-client   blocking HTTP client with chunked resumable transfers
  folo-vision   detectors (folo / folo2), loss, assigner, NMS/fusion, tracking, mAP, trainer, predictor, ONNX
+ folo-world    action-conditioned flow world models (folo-world-n/s/m), ODE rollout engine, trainer, evaluator
  folo-nn       layers, optimizers      folo-data     datasets, augmentation   folo-gpu     wgpu, WGSL kernels
  folo-core     tensors, autograd, CPU/SIMD/INT8 kernels, Backend trait        folo-api     shared wire types
 ```
@@ -277,6 +278,7 @@ Browse by task in [docs/README.md](docs/README.md), try the examples ([shapes](e
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | Repository map: crates, execution flows, where to change what |
 | [MODEL](docs/MODEL.md) | Detector architecture, losses, and training recipe (normative spec) |
 | [VISION](docs/VISION.md) | Tour of `folo-vision`: models, loss, assigner, trainer, predictor |
+| [WORLD](docs/WORLD.md) | Flow-matching world models (`folo-world`), ODE rollout engine, trainer, benchmarks |
 | [DATA](docs/DATA.md) | Dataset formats, augmentation, curation, and the data loader |
 | [WASM](docs/WASM.md) | FOLO in the browser: build, JS API, WebGPU & SIMD128 performance |
 | [CORE](docs/CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |

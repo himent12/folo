@@ -1,0 +1,97 @@
+//! World-model trait ([`WorldModel`]), velocity prediction outputs ([`VelocityOutput`]), symlog helpers,
+//! and the flow-matching UNet implementation ([`FlowWorldModel`]).
+
+mod blocks;
+mod unet;
+
+use folo_core::{DType, Device, Tensor};
+use folo_nn::Module;
+
+use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec};
+use crate::config::WorldModelConfig;
+use crate::error::Result;
+
+pub use blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
+pub use unet::FlowWorldModel;
+
+/// Output of one velocity-field evaluation (`v_theta(x_t, context, t, tau, action)`).
+#[derive(Debug, Clone)]
+pub struct VelocityOutput {
+    /// Predicted rectified-flow velocity `[B, C_z, H_z, W_z]` (`[B, 3, H, W]` in pixel space).
+    pub velocity: Tensor,
+    /// Optional predicted scalar reward in symlog space `[B, 1]`.
+    pub reward: Option<Tensor>,
+    /// Optional 2-class termination logits `[B, 2]` (`[running, done]`).
+    pub done_logits: Option<Tensor>,
+}
+
+/// Trait implemented by action-conditioned flow-matching world models.
+pub trait WorldModel: Module {
+    /// Model configuration.
+    fn config(&self) -> &WorldModelConfig;
+
+    /// Predict the rectified-flow velocity (and optional reward/done heads) at flow time `t` and context
+    /// noise level `tau`.
+    ///
+    /// Shapes:
+    /// - `x_t`: `[B, 3, H, W]` noisy target frame in latent/pixel space (`[-1, 1]`).
+    /// - `context`: `[B, 3 * L, H, W]` stacked context frames in `[-1, 1]`.
+    /// - `t`: `[B]` or `[B, 1]` flow time in `[0, 1]`.
+    /// - `tau`: `[B]` or `[B, 1]` context noise level in `[0, 1]`.
+    /// - `action`: `[B]` (`U32` or `I64`, with null index `num_actions` for CFG) for discrete actions, or
+    ///   `[B, A]` (implicitly conditioned) / `[B, A + 1]` (explicit trailing conditioning flag `1.0` real /
+    ///   `0.0` null for CFG) float for continuous actions.
+    fn predict_velocity(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+    ) -> Result<VelocityOutput>;
+
+    /// Spatial codec associated with this model (defaults to [`PIXEL_IDENTITY_CODEC`]).
+    fn codec(&self) -> &dyn SpatialCodec {
+        &PIXEL_IDENTITY_CODEC
+    }
+
+    /// Device on which the model's parameters reside (`Device::Cpu` if parameterless).
+    fn device(&self) -> Device {
+        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
+    }
+
+    /// Floating dtype of the model's parameters (`F32` or `F16`).
+    fn weight_dtype(&self) -> DType {
+        Module::dtype(self)
+    }
+}
+
+/// Scalar symmetric logarithm: `sign(x) * ln(1 + |x|)` (compresses multi-order reward magnitudes).
+#[inline]
+pub fn symlog_f32(x: f32) -> f32 {
+    if x == 0.0 { 0.0 } else { x.signum() * x.abs().ln_1p() }
+}
+
+/// Inverse of [`symlog_f32`]: `sign(y) * (exp(|y|) - 1)`.
+#[inline]
+pub fn symexp_f32(y: f32) -> f32 {
+    if y == 0.0 { 0.0 } else { y.signum() * y.abs().exp_m1() }
+}
+
+/// Elementwise tensor symmetric logarithm: `sign(x) * ln(1 + |x|)`.
+pub fn symlog(x: &Tensor) -> Result<Tensor> {
+    let abs_p1 = x.abs()?.add_scalar(1.0)?;
+    Ok(x.sign()?.mul(&abs_p1.log()?)?)
+}
+
+/// Elementwise inverse of [`symlog`]: `sign(y) * (exp(|y|) - 1)`.
+pub fn symexp(y: &Tensor) -> Result<Tensor> {
+    let exp_m1 = y.abs()?.exp()?.sub_scalar(1.0)?;
+    Ok(y.sign()?.mul(&exp_m1)?)
+}
+
+/// Cast `t` to `target` dtype if it differs (no-op clone when already matching).
+#[inline]
+pub(crate) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
+    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
+}
