@@ -64,7 +64,7 @@ Common `args` recipes:
 | Mock dry-run | `["mcp", "--mock"]` | deterministic demo datasets and simulated runs, no GPU or disk writes needed |
 
 ## Status
-Implemented: both protocol revisions, all 45 tools with generated input and output schemas, every resource and
+Implemented: both protocol revisions, all 54 tools with generated input and output schemas, every resource and
 both subscription flows, the three prompts, paging and size limits, `--read-only`, `--confine`, and proxy mode. Every
 tool goes through the [`Store`](../crates/folo-server/src/store.rs) behind the server, so what works depends on
 it:
@@ -85,6 +85,7 @@ it:
 | `cloud_*`, `train` with `compute` | the data dir's connections and instance ledger; cloud runs on their worker (docs/CLOUD.md) | the mock's RunPod connection `cc_4d2a`, simulated cloud runs | `/api/cloud/...`, `POST /api/runs` |
 | labeling (`*_label_*`, `start_labeling`, `stop_labeling`, `label_status`) | the data dir's labeling jobs; runs call the `claude` / `codex` / `agy` CLI of this machine (docs/LABELING.md) | `not_implemented` (the mock has no labeler) | `/api/label/...` |
 | benchmarks (`bench_*`, `*_benchmark*`, `*_bench_entry`, `compare_bench_entries`) | the data dir's benchmarks; a model entry runs in this process on `--device` and stops with the session | `not_implemented` (the mock has no benchmarks) | `/api/bench/...` (a server that lists `vision_bench`, else `not_implemented`); entries run in the server and outlive the session |
+| world models (`world_*`, `folo://world/*`) | `<data_dir>/world/` datasets, FIFO training runs (stopped on exit), trained models, eval, interactive sessions (closed on exit) and non-mutating MPC lookahead | 3 seeded datasets (`arena`, `breakout`, `drive`), completed runs, models, and live env-backed sessions + MPC rollouts | `/api/world/...` (a server that lists `world_models`, else `not_implemented`); sessions opened by this MCP connection are closed on exit |
 
 `get_dataset`'s `issues` and `list_dataset_issues` come from `Store::list_issues` (`/api/datasets/{id}/issues`
 in proxy mode). Real mode has no `not_implemented` tool left. `export` takes the ONNX switches `half`, `dynamic` and
@@ -127,9 +128,8 @@ in proxy mode). Real mode has no `not_implemented` tool left. `export` takes the
 Every tool declares an `inputSchema` and an `outputSchema`. The schemas are generated from the same Rust types as the
 HTTP API (`schemars`), so `folo describe --json` prints identical schemas, and docs/API.md is the source of field
 meanings. Each tool's compacted input and output schemas are generated once and memoized in `OnceLock` (`Arc<JsonObject>`),
-so `tools/list` and validation reuse them without rebuilding. They are compacted for `tools/list` (about 112 KB for all 45 tools, 13.7 KB of it the ten labeling
-tools and 12.7 KB the nine benchmark tools; a test keeps the whole under 116 KiB, the labeling tools under 14
-KiB and the benchmark tools under 13 KiB): no `$schema`,
+so `tools/list` and validation reuse them without rebuilding. They are compacted for `tools/list` (under 132 KiB for all 54 tools: under 14 KiB for the ten labeling
+tools, under 13 KiB for the nine benchmark tools, and under 19 KiB for the nine world-model tools): no `$schema`,
 no numeric `format` annotations, no `minimum: 0` of unsigned types (also optional ones), defaults without f32 noise
 (`0.01`, not `0.009999999776482582`); output schemas also leave out defaults and the field descriptions of the shared
 types, in `$defs` and when the result is one (`Run`, `TrainConfig`, `Epoch`, `Dataset`, `CloudInstance`, ...;
@@ -156,9 +156,10 @@ nested objects included, has `additionalProperties: false`: **an argument the to
   `imgsz`, or a smaller `arch`). Messages are cut to 1000 characters and hints to 500; engine errors (also a
   failed run's `error`) are already cut to 500, so a driver report never floods the context. The `*_not_found`
   codes of listed things hint at the list tool (`list_datasets`, `list_models`, `list_runs`, ...), and
-  `dataset_not_found`, `model_not_found` and `run_not_found` errors also append a fuzzy `did you mean ...?`
-  suggestion against existing IDs and names when a close match exists (under `--confine`, datasets are revalidated
-  fresh so out-of-bounds datasets are never suggested).
+  `dataset_not_found`, `model_not_found`, `run_not_found`, `world_dataset_not_found`, `world_model_not_found` and
+  `world_run_not_found` errors also append a fuzzy `did you mean ...?` suggestion against existing IDs and names when a
+  close match exists (under `--confine`, detection and world datasets are checked fresh in both embedded and local-proxy
+  modes so out-of-bounds datasets are never suggested).
 - **Protocol errors** (malformed JSON-RPC, a malformed `tools/call` envelope, unknown tool or method, unsupported
   protocol version): JSON-RPC errors per the spec, never `isError` results: unknown tool `-32602` (with a fuzzy
   `did you mean ...?` suggestion against the tools visible in the current mode when a close match exists), unknown method
@@ -301,10 +302,30 @@ session ends), through a `folo serve` the server (it goes on after the session, 
 id). The usual loop: `bench_catalog` once, `create_benchmark`, `start_bench_entry`, then `bench_entry` with `wait:
 50` until `result` is there, then `get_benchmark` for the leaderboard.
 
+### World models
+Nine terse, agent-first tools cover the full interactive world-model workflow (`docs/WORLD.md`, `/api/world/*` in
+`docs/API.md`): generating or registering episode datasets, training action-conditioned flow-matching models, evaluating
+them, opening interactive sessions, stepping, and running non-mutating counterfactual MPC lookahead rollouts in one
+tool call. Their schemas use `terse_input` / `terse_output` so all nine stay compact in `tools/list`.
+
+| tool | input | output (`structuredContent`) |
+|---|---|---|
+| `world_synth` | `{ env: "arena"\|"breakout"\|"drive", name, episodes?: 100, steps?: 64, resolution?: 64, val_fraction?: 0.2, seed?: 0 }` or `{ path, name?, format?: "auto"\|"packed"\|"frames" }` (`path` resolved under `--confine`) | `WorldDataset` (`id`, `name`, `path`, `format`, `env?`, `resolution`, `fps`, `action_space`, `episodes`, `frames`, `splits`, `has_rewards`, `has_dones`, `created`, `stats?`) |
+| `world_datasets` | `{ envs?: false, dataset_id?, episodes?: false, split?: "train"\|"val"\|"test", offset?: 0, limit?: 50 }` | `{ envs?, datasets?, dataset?, episodes?, total? }`: built-in env catalog (`envs: true`), dataset list, one dataset with stats (`dataset_id`), or a page of its episodes (`dataset_id` + `episodes: true`) |
+| `world_train` | `{ dataset_id, name?, arch?: "folo-world-n"\|"folo-world-s"\|"folo-world-m", epochs?: 50, batch?: 16, imgsz?: 64, context_frames?: 4, rollout_horizon?: 8, denoise_steps?: 4, solver?: "euler"\|"midpoint"\|"heun", lr0?: 3e-4, optimizer?, device?, amp?: false, seed?: 0, predict_reward?: false, predict_done?: false, wait?: false, wait_seconds?: 50 }` or `{ stop_run_id }` | `{ run_id, name, status, epoch, epochs, step, steps_per_epoch, model_id?, best?, error?, details_uri }` (`details_uri`: `folo://world/runs/{run_id}`). Embedded world runs started by this session are stopped on disconnect |
+| `world_runs` | `{ run_id?, status?, include_metrics?: false, include_samples?: false, epoch?, offset?: 0, limit?: 50 }` | `{ runs?, total?, run?, last_step?, epochs?, samples?, details_uri? }` |
+| `world_eval` | `{ model_id, dataset_id?, split?: "val", episodes?, rollout_horizon?, denoise_steps?, solver?, seed?: 0 }` (mutating: writes/replaces the cached eval report persisted for `world_models`, rejected under `--read-only`) | `{ model_id, psnr_1step, ssim_1step, copy_last_delta_psnr, acs_acc, acs_div, rollout, step_ms, fps, reward_mae, done_f1 }` |
+| `world_models` | `{ model_id?, offset?: 0, limit?: 50 }` | `{ models?, total?, model? }` |
+| `world_session_open` | `{ model_id, init: { kind: "env_seed"\|"dataset_frame"\|"frame_base64", ... }, denoise_steps?, solver?, seed?: 0, include_image?: false }` or `{ reset_session_id, init?, seed?, include_image?: false }` or `{ close_session_id }` (`frame_base64` is validated upfront against the 4 MiB decoded limit) | `{ session_id, closed?, session?, frame_uri? }` (`frame_uri`: `folo://world/sessions/{id}/frame/{key}`), plus an inline `image/png` content block when `include_image: true` (up to 512 KiB raw PNG; larger or unavailable frames are omitted with a summary note without failing the committed open/reset). Sessions opened during an MCP session are closed automatically on disconnect |
+| `world_step` | `{ session_id, action (discrete u32 or continuous f32[]), steps?: 1 (1–64), denoise_steps?, solver?, include_image?: false }` | `{ session_id, step, frame, frame_uri?, reward, done, latency_ms }`, plus an inline `image/png` content block when `include_image: true` (up to 512 KiB raw PNG; larger or unavailable frames are omitted with a summary note without failing the committed step) |
+| `world_rollout` | `{ session_id, branches: WorldAction[][] (1–16 branches, <=64 steps each, <=256 total), denoise_steps?, solver?, seed?, include_images?: false }` | `{ session_id, start_step, best_branch, branches: [{ index, steps, total_reward, terminal_step, rewards?, dones?, frame_uris, final_frame_uri? }], latency_ms }`, plus inline `image/png` blocks for each branch's final frame when `include_images: true` (512 KiB per frame / 1 MiB aggregate raw PNG budget). **Non-mutating** (read-only): branches counterfactual trajectories from the session's current state without advancing it, returning `best_branch` by cumulative finite predicted reward for single-call MPC planning (in `--read-only` mode, uses non-cached frame output so the session's shared frame cache and `frame_seq` stay completely untouched) |
+
 Read-only mode (`--read-only`) exposes only `folo_info`, `list_*`,
 `get_dataset`, `run_status`, `val`, `predict`, `predict_batch`, `compare_runs`, `cloud_connections`, `cloud_offers`,
-`cloud_instances`, `label_status`, `view_label_image`, `bench_catalog`, `get_benchmark`, `bench_entry` and `compare_bench_entries` (`list_*`
-includes `list_label_jobs`, `list_label_images` and `list_benchmarks`). Mutating tools are not listed, and they are **also rejected at dispatch** (`read_only` tool
+`cloud_instances`, `label_status`, `view_label_image`, `bench_catalog`, `get_benchmark`, `bench_entry`,
+`compare_bench_entries`, `world_datasets`, `world_runs`, `world_models` and `world_rollout` (`list_*`
+includes `list_label_jobs`, `list_label_images` and `list_benchmarks`). Mutating tools (including `world_synth`,
+`world_train`, `world_eval`, `world_session_open` and `world_step`) are not listed, and they are **also rejected at dispatch** (`read_only` tool
 error) if called anyway.
 
 Every tool carries MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`):
@@ -360,9 +381,16 @@ Each resource read returns a JSON snapshot, unless stated otherwise.
   contain only ASCII letters, digits, `_`, or `-`, never path separators, dots, null bytes, or traversal segments;
   the filesystem is never touched). Unknown valid names return resource-not-found (with a fuzzy suggestion when a
   close match exists).
+- `folo://world/envs`: built-in world simulation environments (`{ envs }`).
+- `folo://world/datasets`: registered world episode datasets (`{ datasets }`).
+- `folo://world/runs`: world model training runs (`{ runs }`).
+- `folo://world/runs/{id}`: `{ run, metrics, metrics_total, metrics_truncated }` of one world training run (`metrics.steps` and `metrics.epochs` are tail-capped to the latest 200 entries and bounded to 256 KiB).
+- `folo://world/models`: trained world models (`{ models }`).
+- `folo://world/sessions/{id}/frame/{key}`: cached PNG frame (`image/png` blob, capped at 4 MiB) from an interactive world session.
 
-`resources/list` lists datasets, runs (with their metrics and epochs), the throughput table and docs, 100 per page; images,
-samples, predictions and estimates are reached through `resources/templates/list`.
+`resources/list` lists datasets, runs (with their metrics and epochs), the throughput table, world-model collections
+and world runs, and docs, 100 per page; images, samples, predictions, estimates and world session frames are reached
+through `resources/templates/list`.
 
 ## Prompts
 Prompt retrieval (`prompts/get`) **only returns messages**. It never starts jobs or touches files; the agent then
@@ -418,7 +446,12 @@ In read-only mode, `train_on_folder` and `label_folder` are not listed.
   `GET /api/system` to serve a separate remote `data_dir` that does not exist locally skip this local dataset path
   check); `create_synthetic_dataset` allows `--mock` servers, refuses non-loopback remote servers (`not_supported`),
   and checks on loopback real servers that the reported `<data_dir>/datasets` lies inside this MCP process's
-  `--data-dir` (refusing with `path_outside_data_dir` if missing or outside);
+  `--data-dir` (refusing with `path_outside_data_dir` if missing or outside); world-model dataset operations
+  (`world_synth`, `world_datasets`, `world_train`, `world_eval` with explicit or omitted `dataset_id`,
+  `world_session_open` with `dataset_frame`, `folo://world/datasets`, and `world_dataset_not_found` hints) enforce the
+  same embedded and local-proxy `--confine` rules, validating `world.yaml` and referenced split/episode paths locally
+  before opening or registering any folder while skipping local path checks only for `mock://` datasets and verified
+  remote servers;
   the labeling tools that would have the server read image files (`create_label_job` with paths, `start_labeling`,
   `view_label_image`, `export_label_dataset`) are refused in proxy mode with `not_supported` (run `folo mcp --confine`
   on the data dir itself to label confined); a job without paths reads nothing and can be made there. All nine

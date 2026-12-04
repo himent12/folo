@@ -374,10 +374,18 @@ impl WorldSessions {
 
                 for (step_offset, act) in acts.iter().enumerate() {
                     let step_out = s.engine.step_with_config(act, &sample_cfg).map_err(world_error)?;
-                    let img = step_out.frame_image().map_err(world_error)?;
-                    let png = encode_png(&img)?;
-                    next_seq += 1;
-                    let key = next_seq.to_string();
+                    let png = if req.format == WorldStepFormat::None {
+                        Vec::new()
+                    } else {
+                        let img = step_out.frame_image().map_err(world_error)?;
+                        encode_png(&img)?
+                    };
+                    let key = if req.format == WorldStepFormat::Url {
+                        next_seq += 1;
+                        next_seq.to_string()
+                    } else {
+                        String::new()
+                    };
                     let frame_idx = start_step + (step_offset as u64) + 1;
                     frames.push(format_session_frame(
                         &session_id,
@@ -412,9 +420,11 @@ impl WorldSessions {
         let branches = run_result?;
         restore_res?;
 
-        s.frame_seq = next_seq;
-        for (k, png) in staged_frames {
-            s.cache_frame(k, png);
+        if req.format == WorldStepFormat::Url {
+            s.frame_seq = next_seq;
+            for (k, png) in staged_frames {
+                s.cache_frame(k, png);
+            }
         }
 
         Ok(WorldRolloutResponse {

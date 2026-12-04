@@ -10,3 +10,4 @@ mod harness;
 mod protocol;
 mod proxy;
 mod real_store;
+mod world;

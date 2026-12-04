@@ -39,6 +39,16 @@ pub static VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::V_2026_07_28, Prot
 /// The most often a subscribed resource is checked for changes, and poll period without live events.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const SAFETY_POLL: u64 = 10;
+const WORLD_RUN_RESOURCE_MAX_STEPS: usize = 200;
+const WORLD_RUN_RESOURCE_MAX_EPOCHS: usize = 200;
+const MAX_WORLD_RUN_RESOURCE_BYTES: usize = 256 * 1024;
+
+/// Coordinates interactive world sessions opened by this MCP connection with shutdown cleanup.
+#[derive(Default)]
+pub(crate) struct WorldSessionTracker {
+    pub(crate) shutting_down: bool,
+    pub(crate) sessions: Vec<String>,
+}
 
 /// State shared by every request of the connection.
 pub struct Inner {
@@ -51,6 +61,8 @@ pub struct Inner {
     pub(crate) paths: PathPolicy,
     pub(crate) confinement: Confinement,
     pub(crate) created_runs: Mutex<Vec<String>>,
+    pub(crate) created_world_runs: Mutex<Vec<String>>,
+    pub(crate) world_sessions: Arc<Mutex<WorldSessionTracker>>,
     pub(crate) batches: Mutex<BatchCache>,
     revisions: Mutex<HashMap<String, (u64, u64)>>,
     pub(crate) legacy_subs: Mutex<HashMap<String, AbortHandle>>,
@@ -236,6 +248,8 @@ impl FoloMcp {
                 opts,
                 paths,
                 created_runs: Mutex::new(Vec::new()),
+                created_world_runs: Mutex::new(Vec::new()),
+                world_sessions: Arc::new(Mutex::new(WorldSessionTracker::default())),
                 batches: Mutex::new(BatchCache::new()),
                 revisions: Mutex::new(HashMap::new()),
                 legacy_subs: Mutex::new(HashMap::new()),
@@ -243,7 +257,7 @@ impl FoloMcp {
         }
     }
 
-    /// Stops active runs started by this session and aborts any legacy subscriptions.
+    /// Stops active runs and closes interactive world sessions started by this session, and aborts any legacy subscriptions.
     pub async fn stop_session_runs(&self) {
         let ids = std::mem::take(&mut *self.inner.created_runs.lock().unwrap());
         if !ids.is_empty() {
@@ -255,6 +269,46 @@ impl FoloMcp {
                             match s.stop_run(&id) {
                                 Ok(_) => tracing::info!(run = %id, "stopped run on disconnect"),
                                 Err(e) => tracing::warn!(run = %id, "could not stop run: {e}"),
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        let world_runs =
+            std::mem::take(&mut *self.inner.created_world_runs.lock().unwrap_or_else(|e| e.into_inner()));
+        let world_sessions = {
+            let mut tracker = self.inner.world_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.shutting_down = true;
+            std::mem::take(&mut tracker.sessions)
+        };
+        if !world_runs.is_empty() || !world_sessions.is_empty() {
+            let _ = self
+                .inner
+                .blocking(move |s| {
+                    if let Ok(w) = s.worlds() {
+                        for id in world_runs {
+                            if w.get_run(&id).is_ok_and(|r| r.status.is_active()) {
+                                match w.stop_run(&id) {
+                                    Ok(_) => {
+                                        tracing::info!(world_run = %id, "stopped world run on disconnect")
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(world_run = %id, "could not stop world run: {e}")
+                                    }
+                                }
+                            }
+                        }
+                        for id in world_sessions {
+                            match w.delete_session(&id) {
+                                Ok(()) => {
+                                    tracing::info!(world_session = %id, "closed world session on disconnect")
+                                }
+                                Err(e) if e.body.code == "world_session_not_found" => {}
+                                Err(e) => {
+                                    tracing::warn!(world_session = %id, "could not close world session: {e}")
+                                }
                             }
                         }
                     }
@@ -354,6 +408,47 @@ fn json_resource(uri: String, mut v: Value) -> ResourceContents {
 }
 fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents {
     ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime)
+}
+
+/// Tail-caps `metrics.steps` and `metrics.epochs` for `folo://world/runs/{id}` so long runs
+/// stay within the MCP resource byte budget while reporting totals and truncation status.
+pub(crate) fn capped_world_run_resource(
+    run: folo_api::WorldRun,
+    mut metrics: folo_api::WorldRunMetrics,
+) -> Value {
+    let steps_total = metrics.steps.len();
+    let epochs_total = metrics.epochs.len();
+    if metrics.steps.len() > WORLD_RUN_RESOURCE_MAX_STEPS {
+        let drop = metrics.steps.len() - WORLD_RUN_RESOURCE_MAX_STEPS;
+        metrics.steps.drain(..drop);
+    }
+    if metrics.epochs.len() > WORLD_RUN_RESOURCE_MAX_EPOCHS {
+        let drop = metrics.epochs.len() - WORLD_RUN_RESOURCE_MAX_EPOCHS;
+        metrics.epochs.drain(..drop);
+    }
+    let build = |r: &folo_api::WorldRun, m: &folo_api::WorldRunMetrics| {
+        let truncated = m.steps.len() < steps_total || m.epochs.len() < epochs_total;
+        json!({
+            "run": r,
+            "metrics": m,
+            "metrics_total": { "steps": steps_total, "epochs": epochs_total },
+            "metrics_truncated": truncated,
+        })
+    };
+    let mut val = build(&run, &metrics);
+    while serde_json::to_vec(&val).map_or(usize::MAX, |b| b.len()) > MAX_WORLD_RUN_RESOURCE_BYTES {
+        if metrics.steps.len() > 1 {
+            let cut = (metrics.steps.len() / 2).max(1);
+            metrics.steps.drain(..cut);
+        } else if metrics.epochs.len() > 1 {
+            let cut = (metrics.epochs.len() / 2).max(1);
+            metrics.epochs.drain(..cut);
+        } else {
+            break;
+        }
+        val = build(&run, &metrics);
+    }
+    val
 }
 
 fn instructions(read_only: bool) -> &'static str {
@@ -570,6 +665,56 @@ impl ServerHandler for FoloMcp {
                 ResourceContents::text(text, uri).with_mime_type("text/markdown")
             }
             FoloUri::Throughput => self.read_json(uri, None, |s| s.throughput()).await?,
+            FoloUri::WorldEnvs => {
+                self.read_json(uri, None, |s| Ok(folo_api::WorldEnvList { envs: s.worlds()?.list_envs()? }))
+                    .await?
+            }
+            FoloUri::WorldDatasets => {
+                let c = self.inner.confinement.clone();
+                self.read_json(uri, None, move |s| {
+                    let datasets = c.filter_world_datasets(s.worlds()?.list_datasets()?)?;
+                    Ok(folo_api::WorldDatasetList { datasets })
+                })
+                .await?
+            }
+            FoloUri::WorldRuns => {
+                self.read_json(uri, None, |s| Ok(folo_api::WorldRunList { runs: s.worlds()?.list_runs()? }))
+                    .await?
+            }
+            FoloUri::WorldRun(id) => {
+                self.read_json(uri, Some(NotFoundTarget::WorldRun(id.clone())), move |s| {
+                    let w = s.worlds()?;
+                    let run = w.get_run(&id)?;
+                    let metrics = w.run_metrics(&id)?;
+                    Ok(capped_world_run_resource(run, metrics))
+                })
+                .await?
+            }
+            FoloUri::WorldModels => {
+                self.read_json(uri, None, |s| {
+                    Ok(folo_api::WorldModelList { models: s.worlds()?.list_models()? })
+                })
+                .await?
+            }
+            FoloUri::WorldSessionFrame(id, key) => {
+                let img =
+                    self.read_blocking(&uri, None, move |s| s.worlds()?.session_frame(&id, &key)).await?;
+                if img.bytes.len() > crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES {
+                    return Err(resource_error(
+                        &uri,
+                        Error::new(
+                            http::StatusCode::PAYLOAD_TOO_LARGE,
+                            "payload_too_large",
+                            format!(
+                                "world session frame is {} bytes, over the {}-byte MCP resource limit",
+                                img.bytes.len(),
+                                crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES
+                            ),
+                        ),
+                    ));
+                }
+                blob_resource(uri, &img.bytes, img.content_type)
+            }
         };
         Ok(ReadResourceResult::new(vec![contents]).into())
     }

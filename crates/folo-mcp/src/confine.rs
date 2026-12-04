@@ -180,7 +180,7 @@ impl Confinement {
         self.proxy.as_ref().is_some_and(|p| !is_local_url(p.base()))
     }
 
-    fn is_verified_remote_proxy(&self) -> Result<bool, Error> {
+    pub(crate) fn is_verified_remote_proxy(&self) -> Result<bool, Error> {
         let Some(proxy) = &self.proxy else { return Ok(false) };
         if is_local_url(proxy.base()) {
             return Ok(false);
@@ -662,6 +662,9 @@ fn in_dataset(mut e: Error, id: &str) -> Error {
     }
     e
 }
+
+#[path = "confine_world.rs"]
+mod world;
 
 #[cfg(test)]
 #[path = "confine_tests.rs"]

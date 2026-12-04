@@ -103,9 +103,11 @@ macro_rules! predict_args_struct {
 pub mod bench;
 pub mod curate;
 pub mod label;
+pub mod world;
 pub use bench::*;
 pub use curate::*;
 pub use label::*;
+pub use world::*;
 
 /// Default page size of list tools.
 pub const DEFAULT_LIMIT: u32 = 50;

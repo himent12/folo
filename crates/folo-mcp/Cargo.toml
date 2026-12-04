@@ -29,3 +29,4 @@ folo-client.workspace = true
 
 [dev-dependencies]
 folo-test-support.workspace = true
+jsonschema.workspace = true

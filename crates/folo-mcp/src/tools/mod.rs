@@ -14,6 +14,7 @@ mod models;
 mod results;
 mod runs;
 mod schemas;
+mod world;
 
 use std::sync::{Arc, OnceLock};
 
@@ -25,7 +26,10 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Value, json};
 
 use crate::types::*;
-use schemas::{api_output, create_benchmark_input, input, output, terse_input, terse_output, train_input};
+use schemas::{
+    api_output, create_benchmark_input, input, output, terse_input, terse_output, train_input,
+    world_session_open_input, world_synth_input, world_train_input,
+};
 
 pub(crate) use arguments::closest_match;
 pub use dispatch::Progress;
@@ -81,7 +85,7 @@ macro_rules! tool_table {
 /// Every tool, in the order of docs/MCP.md.
 pub static TOOLS: &[ToolDef] = &TOOL_TABLE;
 
-static TOOL_TABLE: [ToolDef; 45] = tool_table! {
+static TOOL_TABLE: [ToolDef; 54] = tool_table! {
     "folo_info" [ro] input::<NoArgs> => output::<FoloInfo> =>
         "FOLO version, compute devices (CPU, GPUs), data dir, read-only flag and the model scales \
          (params / GFLOPs). Call this first to pick a device, scale and image size.";
@@ -200,6 +204,32 @@ static TOOL_TABLE: [ToolDef; 45] = tool_table! {
         "Compares two finished entries of a benchmark head-to-head: overall score delta, \
          per-axis deltas, accuracy deltas with 95% CI overlap, speed delta, and per-condition \
          robustness deltas.";
+    "world_synth" [rw] world_synth_input => terse_output::<WorldSynthResult> =>
+        "Generates a synthetic world episode dataset (`env`: arena/breakout/drive + `name`) or \
+         registers an existing world dataset folder (`path`).";
+    "world_datasets" [ro] terse_input::<WorldDatasetsArgs> => terse_output::<WorldDatasetsResult> =>
+        "Lists built-in world envs (`envs: true`), lists world datasets, inspects one (`dataset_id`), \
+         or browses its episodes (`dataset_id` + `episodes: true`).";
+    "world_train" [rw] world_train_input => terse_output::<WorldTrainResult> =>
+        "Starts a world model training run (`dataset_id`, optionally `wait: true` up to 50 s) or \
+         stops an active world run (`stop_run_id`).";
+    "world_runs" [ro] terse_input::<WorldRunsArgs> => terse_output::<WorldRunsResult> =>
+        "Lists world training runs or inspects one (`run_id`) with optional `include_metrics` and \
+         `include_samples`.";
+    "world_eval" [rw] terse_input::<WorldEvalArgs> => terse_output::<WorldEvalToolResult> =>
+        "Evaluates a trained world model (`model_id`) on a dataset split and caches the report: \
+         1-step PSNR/SSIM, copy-last delta, action-conditioning sensitivity (ACS), rollout horizons, and FPS.";
+    "world_models" [ro] terse_input::<WorldModelsArgs> => terse_output::<WorldModelsResult> =>
+        "Lists trained world models or inspects one (`model_id`).";
+    "world_session_open" [rw] world_session_open_input => terse_output::<WorldSessionOpenResult> =>
+        "Opens an interactive world rollout session (`model_id` + `init`), resets one \
+         (`reset_session_id`), or closes one (`close_session_id`); optional `include_image: true`.";
+    "world_step" [rw] terse_input::<WorldStepArgs> => terse_output::<WorldStepToolResult> =>
+        "Advances an interactive world session by one or more steps of `action`, returning step, \
+         reward, done, latency_ms, frame URI, and optional inline PNG (`include_image: true`).";
+    "world_rollout" [ro] terse_input::<WorldRolloutArgs> => terse_output::<WorldRolloutToolResult> =>
+        "Non-mutating counterfactual MPC lookahead: branches candidate action sequences from a \
+         session's current state and returns per-branch cumulative reward, terminal step, and `best_branch`.";
 };
 
 impl ToolDef {
@@ -272,3 +302,7 @@ mod bench_tests;
 mod label_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod world_security_tests;
+#[cfg(test)]
+mod world_tests;

@@ -461,3 +461,90 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
     );
     drop(store);
 }
+
+#[tokio::test]
+async fn rollout_non_url_format_leaves_frame_seq_and_cache_untouched() {
+    let dir = TestDir::new("world-rollout-side-effect-free");
+    let store = Arc::new(RealStore::open(dir.to_path_buf()).device("cpu").tiny_world_scale(true));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    let ds: WorldDataset = c
+        .created(
+            "/api/world/datasets/synthetic",
+            json!({
+                "name": "ro-arena",
+                "env": "arena",
+                "episodes": 2,
+                "steps": 4,
+                "resolution": 32,
+                "val_fraction": 0.5,
+                "seed": 3
+            }),
+        )
+        .await;
+    let run: WorldRun = c
+        .created(
+            "/api/world/runs",
+            json!({
+                "dataset_id": ds.id,
+                "name": "ro-run",
+                "epochs": 1,
+                "batch": 2,
+                "imgsz": 32,
+                "context_frames": 2,
+                "rollout_horizon": 1,
+                "denoise_steps": 1,
+                "device": "cpu"
+            }),
+        )
+        .await;
+    let done = wait_async("ro run", Duration::from_secs(30), || async {
+        let r: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+        (!r.status.is_active()).then_some(r)
+    })
+    .await;
+    assert_eq!(done.status, RunStatus::Completed);
+    let model_id = done.model_id.unwrap();
+
+    let sess: WorldSession = c
+        .created(
+            "/api/world/sessions",
+            json!({
+                "model_id": model_id,
+                "init": { "kind": "env_seed", "env": "arena", "seed": 1 },
+                "denoise_steps": 1
+            }),
+        )
+        .await;
+    let s1: WorldStepResponse =
+        c.post_ok(&format!("/api/world/sessions/{}/step", sess.id), json!({ "action": 0, "steps": 1 })).await;
+    assert!(s1.frame.url.as_deref().unwrap().ends_with("/frames/1"));
+
+    // Rollout with format=none and format=base64 must not bump frame_seq or cache/evict frames.
+    for fmt in ["none", "base64"] {
+        let roll: WorldRolloutResponse = c
+            .post_ok(
+                &format!("/api/world/sessions/{}/rollout", sess.id),
+                json!({ "branches": [[0, 1], [2, 3]], "denoise_steps": 1, "format": fmt }),
+            )
+            .await;
+        for b in &roll.branches {
+            for f in &b.frames {
+                assert!(f.url.is_none());
+                assert_eq!(f.png_base64.is_some(), fmt == "base64");
+            }
+        }
+    }
+
+    // Frame "1" is still cached, and the next step receives key "2" (frame_seq untouched!).
+    let (_, png1) = c.bytes(&format!("/api/world/sessions/{}/frames/1", sess.id)).await;
+    assert!(png1.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let s2: WorldStepResponse =
+        c.post_ok(&format!("/api/world/sessions/{}/step", sess.id), json!({ "action": 1, "steps": 1 })).await;
+    assert!(
+        s2.frame.url.as_deref().unwrap().ends_with("/frames/2"),
+        "expected frame key 2 after non-url rollouts, got {:?}",
+        s2.frame.url
+    );
+    drop(store);
+}

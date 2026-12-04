@@ -21,6 +21,9 @@ pub(crate) enum NotFoundTarget {
     Run(String),
     /// Positional slots of `compare_runs.run_ids`; `None` marks an empty/overlong/non-string slot.
     Runs(Vec<Option<String>>),
+    WorldDataset(String),
+    WorldModel(String),
+    WorldRun(String),
 }
 
 struct CallIds {
@@ -45,7 +48,9 @@ impl CallIds {
         Self {
             dataset_id: take("dataset_id"),
             model_id: take("model_id").or_else(|| (tool == "train").then(|| take("weights")).flatten()),
-            run_id: take("run_id").or_else(|| (tool == "train").then(|| take("resume_run_id")).flatten()),
+            run_id: take("run_id")
+                .or_else(|| (tool == "train").then(|| take("resume_run_id")).flatten())
+                .or_else(|| (tool == "world_train").then(|| take("stop_run_id")).flatten()),
             run_ids,
         }
     }
@@ -59,6 +64,9 @@ impl CallIds {
                     (!self.run_ids.is_empty()).then(|| NotFoundTarget::Runs(self.run_ids.clone()))
                 })
             }
+            "world_dataset_not_found" => self.dataset_id.clone().map(NotFoundTarget::WorldDataset),
+            "world_model_not_found" => self.model_id.clone().map(NotFoundTarget::WorldModel),
+            "world_run_not_found" => self.run_id.clone().map(NotFoundTarget::WorldRun),
             _ => None,
         }
     }
@@ -149,7 +157,8 @@ impl Inner {
                 list_label_images, view_label_image, set_label_boxes, review_label_images,
                 export_label_dataset, bench_catalog, list_benchmarks, get_benchmark,
                 create_benchmark, delete_benchmark, start_bench_entry, bench_entry,
-                stop_bench_entry, compare_bench_entries,
+                stop_bench_entry, compare_bench_entries, world_synth, world_datasets, world_train,
+                world_runs, world_eval, world_models, world_session_open, world_step, world_rollout,
             }
             progress { "create_synthetic_dataset" => create_synthetic, "val" => val, "predict_batch" => predict_batch }
             raw { "train" => train }
@@ -189,13 +198,36 @@ impl Inner {
             ("run_not_found", NotFoundTarget::Runs(ids)) if ids.first().is_some_and(Option::is_some) => {
                 self.blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect())).await
             }
+            ("world_dataset_not_found", NotFoundTarget::WorldDataset(id)) if within_suggest_limit(id) => {
+                let c = self.confinement.clone();
+                self.blocking(move |s| {
+                    Ok(c.filter_world_datasets(s.worlds()?.list_datasets()?)?
+                        .into_iter()
+                        .map(|d| (d.id, d.name))
+                        .collect())
+                })
+                .await
+            }
+            ("world_model_not_found", NotFoundTarget::WorldModel(id)) if within_suggest_limit(id) => {
+                self.blocking(|s| {
+                    Ok(s.worlds()?.list_models()?.into_iter().map(|m| (m.id, m.name)).collect())
+                })
+                .await
+            }
+            ("world_run_not_found", NotFoundTarget::WorldRun(id)) if within_suggest_limit(id) => {
+                self.blocking(|s| Ok(s.worlds()?.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect()))
+                    .await
+            }
             _ => return e,
         };
         let Ok(items): Result<Vec<(String, String)>, _> = fetched else { return e };
         let needle = match &target {
-            NotFoundTarget::Dataset(id) | NotFoundTarget::Model(id) | NotFoundTarget::Run(id) => {
-                Some(id.as_str())
-            }
+            NotFoundTarget::Dataset(id)
+            | NotFoundTarget::Model(id)
+            | NotFoundTarget::Run(id)
+            | NotFoundTarget::WorldDataset(id)
+            | NotFoundTarget::WorldModel(id)
+            | NotFoundTarget::WorldRun(id) => Some(id.as_str()),
             NotFoundTarget::Runs(ids) => ids
                 .iter()
                 .find(|slot| slot.as_deref().is_none_or(|id| !items.iter().any(|(ex, _)| ex == id)))
