@@ -21,7 +21,7 @@ pub const RUN_LOCK: &str = "train.lock";
 const MARKER_BODY: &str = "{\"owner\":\"folo train\"}\n";
 
 /// A `folo train` process's hold on its run folder; dropping removes any pending stop request, then unlocks.
-pub(super) struct RunClaim {
+pub(crate) struct RunClaim {
     dir: PathBuf,
     _lock: File,
 }
@@ -29,7 +29,7 @@ pub(super) struct RunClaim {
 impl RunClaim {
     /// Claims `run_dir`'s lock and writes [`RUN_MARKER`] if absent. Returns `None` if already locked,
     /// or `AlreadyExists` if an existing [`RUN_MARKER`] was not written by `folo train`.
-    pub(super) fn take(run_dir: &Path) -> std::io::Result<Option<RunClaim>> {
+    pub(crate) fn take(run_dir: &Path) -> std::io::Result<Option<RunClaim>> {
         let marker = run_dir.join(RUN_MARKER);
         let marked = match std::fs::read(&marker) {
             Ok(b) if is_marker(&b) => true,
@@ -74,7 +74,7 @@ impl Drop for RunClaim {
 }
 
 /// Polls `<run_dir>/stop` every 200 ms and raises `stop` when it appears.
-pub(super) fn watch_stop_file(run_dir: &Path, stop: Arc<AtomicBool>) {
+pub(crate) fn watch_stop_file(run_dir: &Path, stop: Arc<AtomicBool>) {
     let file = run_dir.join(STOP_FILE);
     std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {

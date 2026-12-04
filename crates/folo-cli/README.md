@@ -2,8 +2,8 @@
 
 The `folo` binary: training, evaluation, inference, export, int8 calibration (`folo quantize`), dataset tools,
 published weights, cloud compute, agent
-labeling, vision benchmarks, the Studio server (`folo serve`) and the MCP server (`folo mcp`). It sits on top of the stack and depends on folo-api,
-folo-client, folo-data, folo-gpu, folo-nn, folo-server, folo-mcp and folo-vision; no workspace crate depends on it.
+labeling, vision benchmarks, world models (`folo world`), the Studio server (`folo serve`) and the MCP server (`folo mcp`). It sits on top of the stack and depends on folo-api,
+folo-bench, folo-client, folo-data, folo-gpu, folo-nn, folo-server, folo-mcp, folo-vision and folo-world; no workspace crate depends on it.
 Its contract is [docs/CLI.md](../../docs/CLI.md). The library target (`src/lib.rs`) holds only the clap command tree
 and two constants, so tests can parse commands with the real parser; every command is a module of the binary
 (`src/main.rs`).
@@ -14,7 +14,7 @@ and two constants, so tests can parse commands with the real parser; every comma
 |---|---|
 | `src/main.rs` | `main`: parses the command line, dispatches each subcommand (`run`), turns on the caches, resolves `--data-dir` |
 | `src/lib.rs` | `VERSION` (`folo --version`), `WEIGHTS_REPO` (default of `weights pull --repo`), `pub mod cli` |
-| `src/cli.rs` | The clap tree: `Cli`, `Command` and every `*Args` struct (`src/cli/infer.rs`: `val` / `predict` / `export` / `quantize`; `src/cli/dataset.rs`: `folo dataset`'s; `src/cli/label.rs`: `folo label`'s; `src/cli/bench.rs`: `folo bench`'s; `src/cli/bounds.rs`: shared numeric validation bounds). Help strings, bounds and defaults here are what `folo describe` prints |
+| `src/cli.rs` | The clap tree: `Cli`, `Command` and every `*Args` struct (`src/cli/infer.rs`: `val` / `predict` / `export` / `quantize`; `src/cli/dataset.rs`: `folo dataset`'s; `src/cli/label.rs`: `folo label`'s; `src/cli/bench.rs`: `folo bench`'s; `src/cli/world.rs`: `folo world`'s; `src/cli/bounds.rs`: shared numeric validation bounds). Help strings, bounds and defaults here are what `folo describe` prints |
 | `src/output.rs` | `Out` (human text vs `--json` records), `CliError` and its JSON envelope, `ExitCode` |
 | `src/describe.rs` | `folo describe`: the clap tree as JSON, plus the MCP tool schemas from folo-mcp. Each argument carries `"bounds"` (`null` when unbounded, or an object with any active subset of `minimum`, `exclusive_minimum`, `maximum`, `exclusive_maximum`, and `multiple_of`) and `"requires"` (peer flags required whenever the argument is supplied), backed by `src/cli/bounds.rs` |
 | `src/engine.rs` | Opening datasets, registering the GPU backend for `--device`, engine errors as `CliError` |
@@ -33,6 +33,7 @@ and two constants, so tests can parse commands with the real parser; every comma
 | `src/cloud.rs` | `folo cloud ...` on the data dir, through `folo_server::cloud` |
 | `src/label/` | `folo label ...`: `mod.rs` opens the data dir's `folo serve` (or `--server`, else the data dir's labeler in this process, holding its lock; the store only for `export`) and runs folo-mcp's labeling operations (`folo_mcp::label::Labels`) with CLI hints; `print.rs` is the human output |
 | `src/bench/` | `folo bench ...`: `mod.rs` opens the data dir's `folo serve` (or `--server`, else the data dir's store in this process, holding its lock), resolves `--model` by id or name, follows an entry, and runs folo-mcp's benchmark operations (`folo_mcp::bench::Benchmarks`) with CLI hints; `compare.rs` formats `folo bench compare` (`table`, `markdown`, `csv`, `--out`, `--fail-on-regression`); `print.rs` is the human output |
+| `src/world/` | `folo world ...`: `mod.rs` (`envs`, `stats`, `check`, shared helpers), `synth.rs` (atomic `packed` / `frames` synthetic episode generation), `train.rs` (`WorldTrainer` + streaming events + Ctrl+C / `folo stop`), `eval.rs` (`WorldEvaluator` + 4-axis `folo-bench::world` suite), `rollout.rs` (autoregressive rollout + atomic PNG filmstrip), `export.rs` (atomic `f16`/`f32` export + header inspection) |
 | `build.rs` | Bakes `FOLO_GIT_SHA` and `FOLO_BUILD_DATE` into `folo --version` |
 | `tests/` | Integration tests that run the built binary; see [Tests](#tests-and-benchmarks) |
 
@@ -54,6 +55,7 @@ From the `Command` enum in `src/cli.rs` and the `run` match in `src/main.rs`.
 | `weights list \| pull` | `src/weights/mod.rs`, `src/weights/download.rs` |
 | `cloud providers \| connect \| connections \| check \| disconnect \| offers \| instances \| terminate` | `src/cloud.rs` |
 | `label agents \| jobs \| create \| add \| start \| stop \| status \| images \| view \| set \| review \| export` | `src/label/`, on folo-mcp's `label` module |
+| `world envs \| synth \| stats \| check \| train \| eval \| bench \| rollout \| export \| inspect` | `src/world/`, on [folo-world](../folo-world/README.md), `folo_data::world` and `folo_bench::world` |
 | `mcp` | `src/mcp.rs`, on [folo-mcp](../folo-mcp/README.md) |
 
 ### The `--json` contract (`src/output.rs`)
@@ -114,6 +116,7 @@ bash tools/test-tmp.sh cargo test -p folo-cli   # as CI runs them: fails if a te
 | `tests/cloud.rs` | `folo cloud` against a `folo serve --token` child as a `remote` connection |
 | `tests/label.rs` | `folo label`'s flags, JSON records and exit codes with a fake `claude` script, in process and through a `folo serve` child (found by its data dir, and with `--server`); every child has a deadline |
 | `tests/bench.rs` | `folo bench`'s flags, JSON records and exit codes on a synthetic dataset and an untrained folo-n on the CPU, in process and through a `folo serve` child; a file of predictions, also one that is refused |
+| `tests/world.rs` | `folo world` end to end on deterministic CPU fixtures: `envs`, `synth` (`packed` & `frames`), `stats`, `check`, `train` + `--resume`, `inspect`, `eval`, `bench`, `rollout` (PNG filmstrip), `export` (`f16` & `f32`) and error exit codes |
 | `tests/codes.rs` | Every error code the CLI, server and MCP sources construct is in `folo_api::codes` |
 | `tests/version.rs` | Every version in the repository matches the workspace version |
 | `tests/onnx.rs` | ONNX export parity against onnxruntime (see below) |

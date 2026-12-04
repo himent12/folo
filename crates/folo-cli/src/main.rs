@@ -18,6 +18,7 @@ mod serve;
 mod serve_lock;
 mod train;
 mod weights;
+mod world;
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -55,6 +56,17 @@ fn parse() -> Result<Cli, clap::Error> {
     let matches = Cli::command().try_get_matches()?;
     let mut cli = Cli::from_arg_matches(&matches)?;
     if let (Command::Train(t), Some(("train", m))) = (&mut cli.command, matches.subcommand()) {
+        t.explicit = m
+            .ids()
+            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
+            .map(|id| id.to_string())
+            .collect();
+    } else if let (
+        Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }),
+        Some(("world", wm)),
+    ) = (&mut cli.command, matches.subcommand())
+        && let Some(("train", m)) = wm.subcommand()
+    {
         t.explicit = m
             .ids()
             .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
@@ -223,6 +235,7 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
         Command::Weights(cmd) => weights::run(cmd, out),
         Command::Cloud(cmd) => cloud::run(cmd, out),
         Command::Label(cmd) => label::run(cmd, out),
+        Command::World(args) => world::run(args.command, out),
         Command::Mcp(args) => mcp::mcp(args),
     }
 }
@@ -410,7 +423,7 @@ mod tests {
             d["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
         for want in [
             "serve", "describe", "doctor", "train", "stop", "val", "predict", "export", "quantize", "bench",
-            "dataset", "mcp",
+            "dataset", "world", "mcp",
         ] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }

@@ -1,0 +1,400 @@
+//! `folo world train`: train or resume a `FlowWorldModel` with streaming `WorldEvent` output,
+//! Ctrl+C cooperative cancellation, and `folo stop` compatibility when `--out` is set.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use folo_api::{WorldEvent, json};
+use folo_data::world::WorldDataset;
+use folo_nn::io::{FileKind, FoloFile, TaskKind};
+use folo_world::{
+    FlowObjectiveConfig, SampleConfig, WorldActionConfig, WorldModelConfig, WorldTrainConfig, WorldTrainer,
+};
+use serde_json::json;
+
+use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::cli::{WorldTrainArgs, bounds};
+use crate::output::{CliError, ExitCode, Out};
+use crate::train::{RunClaim, watch_interrupt, watch_stop_file};
+
+use super::{
+    device_label, invalid_config, open_world_dataset, parse_size, resolve_world_device, solver_name,
+    world_error, world_weights_error,
+};
+
+pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
+    validate_train_args(&args)?;
+
+    let resume_cfg = match &args.resume {
+        Some(ckpt) => Some(read_resume_config(ckpt)?),
+        None => None,
+    };
+    let want_amp = args.amp || resume_cfg.as_ref().is_some_and(|c| c.amp);
+    if want_amp {
+        folo_gpu::context::request_tensor_cores();
+    }
+    let device = resolve_world_device("world train", &args.device)?;
+    if want_amp && device.is_cpu() {
+        return Err(CliError::new(
+            ExitCode::NotImplemented,
+            "not_supported",
+            "mixed-precision world training (`--amp`) requires a GPU device",
+        )
+        .hint("remove `--amp` for CPU training, or run on a GPU with `--device auto` / `--device gpu:0`"));
+    }
+
+    let train_loaded = open_world_dataset(&args.data)?;
+    if train_loaded.train.is_empty() {
+        return Err(rt_err(
+            "invalid_dataset",
+            format!("{} has no training episodes", json::path(&args.data)),
+        )
+        .hint("generate a world dataset with `folo world synth` or add episodes to the `train` split"));
+    }
+    let val_ds: Option<Arc<dyn WorldDataset>> = if args.no_val {
+        None
+    } else if let Some(ref val_path) = args.val {
+        let val_loaded = open_world_dataset(val_path)?;
+        if !val_loaded.val.is_empty() {
+            Some(Arc::new(val_loaded.val))
+        } else if !val_loaded.train.is_empty() {
+            Some(Arc::new(val_loaded.train))
+        } else {
+            return Err(rt_err(
+                "invalid_dataset",
+                format!("validation dataset {} has no episodes", json::path(val_path)),
+            ));
+        }
+    } else if !train_loaded.val.is_empty() {
+        Some(Arc::new(train_loaded.val.clone()))
+    } else {
+        None
+    };
+    let train_ds: Arc<dyn WorldDataset> = Arc::new(train_loaded.train);
+
+    let cfg = build_train_config(&args, resume_cfg, train_ds.as_ref(), device)?;
+
+    // Claim `--out` run directory so `folo stop <out>` can cooperatively stop this process.
+    let claim = match &args.out {
+        Some(dir) => Some(claim_run_dir(dir)?),
+        None => None,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    watch_interrupt(
+        stop.clone(),
+        "stopping world training after the current batch (interrupt again to abort)…",
+    );
+    if let Some(ref dir) = args.out {
+        watch_stop_file(dir, stop.clone());
+    }
+
+    let mut trainer = match &args.resume {
+        Some(ckpt) => WorldTrainer::resume(ckpt, cfg.clone(), train_ds, val_ds)
+            .map_err(|e| world_error("world train", e))?,
+        None => {
+            WorldTrainer::new(cfg.clone(), train_ds, val_ds).map_err(|e| world_error("world train", e))?
+        }
+    };
+
+    let mut last_step_emit = Instant::now() - Duration::from_secs(1);
+    let total_epochs = cfg.epochs;
+    trainer = trainer.with_stop_flag(stop).with_event_callback(move |ev| match ev {
+        WorldEvent::Step(s) => {
+            let now = Instant::now();
+            let is_boundary =
+                s.step <= 1 || (s.steps_per_epoch > 0 && s.step.is_multiple_of(s.steps_per_epoch));
+            if is_boundary || now.duration_since(last_step_emit) >= Duration::from_millis(100) {
+                last_step_emit = now;
+                let mut val = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("event".into(), json!("step"));
+                }
+                out.record(&val);
+            }
+        }
+        WorldEvent::Epoch(ep) => {
+            let mut val = serde_json::to_value(&ep).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("event".into(), json!("epoch"));
+            }
+            out.record(&val);
+            let val_str = match ep.val_psnr_1step {
+                Some(p) => {
+                    format!("  val_psnr={p:.2}dB  ssim={:.3}  acs={:.2}", ep.val_ssim_1step, ep.acs_acc)
+                }
+                None => String::new(),
+            };
+            out.human(format!(
+                "epoch {:>4}/{total_epochs}  loss={:.4} (flow={:.4} rew={:.4} done={:.4}){val_str}  {:.2}s",
+                ep.epoch,
+                ep.train_loss.total,
+                ep.train_loss.flow,
+                ep.train_loss.reward,
+                ep.train_loss.done,
+                ep.duration_s,
+            ));
+        }
+        WorldEvent::Log(l) => {
+            out.record(&json!({ "event": "log", "level": l.level, "message": l.message }));
+            let lvl = match l.level {
+                folo_api::LogLevel::Debug => "debug",
+                folo_api::LogLevel::Info => "info",
+                folo_api::LogLevel::Warn => "warn",
+                folo_api::LogLevel::Error => "error",
+            };
+            out.human(format!("{lvl}: {}", l.message));
+        }
+        WorldEvent::Status(st) => {
+            out.record(&json!({ "event": "status", "status": st.status }));
+        }
+        WorldEvent::Sample(sample) => {
+            let mut val = serde_json::to_value(&sample).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("event".into(), json!("sample"));
+            }
+            out.record(&val);
+        }
+    });
+
+    out.human(format!(
+        "training {} ({}x{}, ctx={}, device={}, epochs={}, batch={}, grad_accum={}, lr={})",
+        cfg.model.scale.as_str(),
+        cfg.model.image_size[0],
+        cfg.model.image_size[1],
+        cfg.model.context_len,
+        device_label(device),
+        cfg.epochs,
+        cfg.batch_size,
+        cfg.grad_accum_steps,
+        cfg.lr0,
+    ));
+    if let Some(ref dir) = args.out {
+        out.human(format!("run dir: {}", json::path(dir)));
+    }
+
+    let t0 = Instant::now();
+    let summary = trainer.train().map_err(|e| world_error("world train", e))?;
+    drop(claim);
+    let secs = t0.elapsed().as_secs_f64();
+
+    let status = if summary.stopped { "stopped" } else { "completed" };
+    let weights_json = args.out.as_ref().map(|dir| {
+        let last = dir.join("weights").join("last.folo");
+        let best = dir.join("weights").join("best.folo");
+        json!({
+            "last_path": last.is_file().then(|| json::path(&last)),
+            "best_path": best.is_file().then(|| json::path(&best)),
+        })
+    });
+    out.record(&json!({
+        "event": "done",
+        "status": status,
+        "scale": cfg.model.scale.as_str(),
+        "image_size": cfg.model.image_size,
+        "context_len": cfg.model.context_len,
+        "device": device_label(device),
+        "solver": solver_name(cfg.sample.solver),
+        "denoise_steps": cfg.sample.num_steps,
+        "epochs_completed": summary.epochs_completed,
+        "epochs": cfg.epochs,
+        "steps_completed": summary.steps_completed,
+        "final_train_loss": summary.final_train_loss,
+        "best_val_psnr": summary.best_val_psnr,
+        "best_epoch": summary.best_epoch,
+        "stopped": summary.stopped,
+        "out_dir": args.out.as_deref().map(json::path),
+        "weights": weights_json,
+        "seconds": secs,
+    }));
+    out.human(format!(
+        "world training {status}: {}/{} epochs, {} steps, final flow loss {:.4} in {secs:.2}s",
+        summary.epochs_completed, cfg.epochs, summary.steps_completed, summary.final_train_loss.flow
+    ));
+    Ok(())
+}
+
+fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
+    if !bounds::TRAIN_EPOCHS.contains_u64(u64::from(args.epochs)) {
+        return Err(invalid_config(format!("--epochs must be in 1..=10000, got {}", args.epochs)));
+    }
+    if !bounds::POSITIVE_INT.contains_u64(args.batch as u64) {
+        return Err(invalid_config("--batch must be at least 1"));
+    }
+    if !bounds::POSITIVE_INT.contains_u64(args.grad_accum as u64) {
+        return Err(invalid_config("--grad-accum must be at least 1"));
+    }
+    if !bounds::POSITIVE_INT.contains_u64(args.context as u64) {
+        return Err(invalid_config("--context must be at least 1"));
+    }
+    if !bounds::TRAIN_LR0.contains_f64(args.lr) {
+        return Err(invalid_config(format!("--lr must be finite in (0, 10), got {}", args.lr)));
+    }
+    if !bounds::POSITIVE_INT.contains_u64(args.eval_episodes as u64) {
+        return Err(invalid_config("--eval-episodes must be at least 1"));
+    }
+    if !bounds::POSITIVE_INT.contains_u64(args.eval_horizon as u64) {
+        return Err(invalid_config("--eval-horizon must be at least 1"));
+    }
+    if !bounds::POSITIVE_INT.contains_u64(args.denoise_steps as u64) {
+        return Err(invalid_config("--denoise-steps must be at least 1"));
+    }
+    let _ = parse_size(&args.size, 8, 1024, 8)?;
+    if let Some(ref dir) = args.out
+        && dir.as_os_str().is_empty()
+    {
+        return Err(usage_err("--out directory path must not be empty"));
+    }
+    Ok(())
+}
+
+fn read_resume_config(ckpt: &Path) -> Result<WorldTrainConfig, CliError> {
+    if !ckpt.exists() {
+        return Err(not_found_err(
+            "world_model_not_found",
+            format!("{} does not exist", json::path(ckpt)),
+        )
+        .hint("pass a checkpoint `.folo` file written by `folo world train --out <DIR>` (weights/last.folo)"));
+    }
+    let file = FoloFile::open(ckpt).map_err(|e| world_weights_error(ckpt, e.into()))?;
+    if file.task() != TaskKind::World {
+        return Err(rt_err(
+            "invalid_weights",
+            format!("{} has folo.task = `{}`, expected `world`", json::path(ckpt), file.task()),
+        ));
+    }
+    let cm = file
+        .as_custom_metadata()
+        .ok_or_else(|| rt_err("invalid_weights", "checkpoint is missing custom metadata"))?;
+    if cm.kind != FileKind::Checkpoint {
+        return Err(rt_err(
+            "invalid_weights",
+            format!("{} is a weights file, not a resumable training checkpoint", json::path(ckpt)),
+        )
+        .hint("pass `weights/last.folo` from a previous `folo world train --out <DIR>` run"));
+    }
+    let cp = file
+        .checkpoint()
+        .ok_or_else(|| rt_err("invalid_weights", "checkpoint is missing checkpoint metadata"))?;
+    serde_json::from_value::<WorldTrainConfig>(cp.train.clone())
+        .map_err(|e| rt_err("invalid_weights", format!("invalid checkpoint training config: {e}")))
+}
+
+fn build_train_config(
+    args: &WorldTrainArgs,
+    resume_cfg: Option<WorldTrainConfig>,
+    train_ds: &dyn WorldDataset,
+    device: folo_core::Device,
+) -> Result<WorldTrainConfig, CliError> {
+    let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
+    if let Some(mut saved) = resume_cfg {
+        // Apply explicit overrides so runtime flags take effect and conflicting trajectory flags fail cleanly.
+        if is_explicit("scale") {
+            saved.model.scale = args.scale.to_world_scale();
+        }
+        if is_explicit("size") {
+            saved.model.image_size = parse_size(&args.size, 8, 1024, 8)?;
+        }
+        if is_explicit("context") {
+            saved.model.context_len = args.context;
+        }
+        if is_explicit("batch") {
+            saved.batch_size = args.batch;
+        }
+        if is_explicit("grad_accum") {
+            saved.grad_accum_steps = args.grad_accum;
+        }
+        if is_explicit("lr") {
+            saved.lr0 = args.lr;
+        }
+        if is_explicit("optimizer") {
+            saved.optimizer = args.optimizer.to_optimizer();
+        }
+        if is_explicit("amp") {
+            saved.amp = args.amp;
+        }
+        if is_explicit("no_ema") {
+            saved.use_ema = !args.no_ema;
+        }
+        if is_explicit("seed") {
+            saved.seed = args.seed;
+        }
+        if is_explicit("epochs") {
+            saved.epochs = args.epochs;
+        }
+        if is_explicit("grad_checkpoint") {
+            saved.model.grad_checkpoint = args.grad_checkpoint;
+        }
+        if is_explicit("eval_every") {
+            saved.eval_every = args.eval_every;
+        }
+        if is_explicit("eval_episodes") {
+            saved.eval_episodes = args.eval_episodes;
+        }
+        if is_explicit("eval_horizon") {
+            saved.eval_horizon = args.eval_horizon;
+        }
+        if is_explicit("solver") {
+            saved.sample.solver = args.solver.to_solver();
+        }
+        if is_explicit("denoise_steps") {
+            saved.sample.num_steps = args.denoise_steps;
+        }
+        saved.device = device;
+        saved.save_dir = args.out.clone();
+        return Ok(saved);
+    }
+
+    let image_size = parse_size(&args.size, 8, 1024, 8)?;
+    let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space())
+        .map_err(|e| world_error("world train", e))?;
+    let predict_reward_done = args.reward || args.done;
+    let model_cfg = WorldModelConfig::new(args.scale.to_world_scale(), image_size, args.context, action_cfg)
+        .with_reward_done(predict_reward_done)
+        .with_grad_checkpoint(args.grad_checkpoint);
+
+    let default_flow = FlowObjectiveConfig::default();
+    let flow = FlowObjectiveConfig {
+        reward_loss_weight: if args.reward { default_flow.reward_loss_weight } else { 0.0 },
+        done_loss_weight: if args.done { default_flow.done_loss_weight } else { 0.0 },
+        ..default_flow
+    };
+
+    Ok(WorldTrainConfig {
+        model: model_cfg,
+        flow,
+        sample: SampleConfig::new(args.solver.to_solver(), args.denoise_steps),
+        optimizer: args.optimizer.to_optimizer(),
+        epochs: args.epochs,
+        batch_size: args.batch,
+        lr0: args.lr,
+        grad_accum_steps: args.grad_accum,
+        use_ema: !args.no_ema,
+        amp: args.amp,
+        seed: args.seed,
+        device,
+        eval_every: args.eval_every,
+        eval_episodes: args.eval_episodes,
+        eval_horizon: args.eval_horizon,
+        save_dir: args.out.clone(),
+        ..WorldTrainConfig::default()
+    })
+}
+
+fn claim_run_dir(dir: &Path) -> Result<RunClaim, CliError> {
+    std::fs::create_dir_all(dir).map_err(|e| io_err(format!("cannot create {}: {e}", json::path(dir))))?;
+    match RunClaim::take(dir) {
+        Ok(Some(claim)) => Ok(claim),
+        Ok(None) => Err(rt_err(
+            "run_active",
+            format!("another `folo` training process already owns {}", json::path(dir)),
+        )
+        .hint("pick another --out directory or stop the active run with `folo stop`")),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(usage_err(format!("{}/folo-train.json exists and was not written by FOLO", json::path(dir)))
+                .hint("pick another --out directory or move that file aside"))
+        }
+        Err(e) => Err(io_err(format!("cannot lock {}: {e}", json::path(dir)))),
+    }
+}
