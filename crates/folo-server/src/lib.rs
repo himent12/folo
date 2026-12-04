@@ -49,6 +49,7 @@ pub mod tls;
 mod uploads;
 mod util;
 pub mod web;
+pub mod world;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

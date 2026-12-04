@@ -25,6 +25,7 @@ folo-data.workspace = true
 folo-gpu.workspace = true
 folo-nn.workspace = true
 folo-vision.workspace = true
+folo-world.workspace = true
 walkdir.workspace = true
 serde.workspace = true
 serde_json.workspace = true

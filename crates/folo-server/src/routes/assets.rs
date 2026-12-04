@@ -303,6 +303,12 @@ async fn model_weights(
             .hint("format=f16 is already the half-precision .folo file; leave the switches out"));
     }
     let w = blocking(&st, move |s| s.model_weights(&id, format)).await?;
+    serve_weights(&headers, w).await
+}
+
+/// Streams a [`crate::store::Weights`] response with `ETag`, `Last-Modified`, `If-Match`/`If-None-Match`,
+/// `Accept-Ranges` / `206 Partial Content`, `Content-Disposition`, and `application/octet-stream`.
+pub(crate) async fn serve_weights(headers: &HeaderMap, w: crate::store::Weights) -> Result<Response> {
     let etag = HeaderValue::from_str(&w.etag).map_err(|e| Error::internal(format!("bad ETag: {e}")))?;
     let validators = [
         (header::ETAG, etag),
@@ -310,13 +316,13 @@ async fn model_weights(
         (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
         (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
     ];
-    if !crate::web::if_match(&headers, &w.etag) {
+    if !crate::web::if_match(headers, &w.etag) {
         return Ok((StatusCode::PRECONDITION_FAILED, validators).into_response());
     }
-    if not_modified(&headers, &w.etag, w.modified) {
+    if not_modified(headers, &w.etag, w.modified) {
         return Ok((StatusCode::NOT_MODIFIED, validators).into_response());
     }
-    let (status, range) = match byte_range(&headers, w.len) {
+    let (status, range) = match byte_range(headers, w.len) {
         ByteRange::Whole => (StatusCode::OK, 0..w.len),
         ByteRange::Part(r) => (StatusCode::PARTIAL_CONTENT, r),
         ByteRange::Unsatisfiable => {

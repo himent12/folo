@@ -8,6 +8,7 @@
 //! - `cache/eval/<model id>.json`, `cache/weights/<model id>.<hash>.*`: cached evals and derived weights.
 //! - `throughput.json`: measured throughput table; `uploads/<id>/`, `uploads.json`: upload sessions/fingerprints.
 //! - `cloud/connections.json`, `cloud/instances/`: cloud control plane; `label/<id>/`: labeling; `bench/<id>/`: benches.
+//! - `world/datasets.json`, `world/datasets/`, `world/runs/<id>/`, `world/models/`: world datasets, training runs, and models ([`crate::world`]).
 //!
 //! Files: `mod.rs`, `store.rs`, `datasets.rs`, `registry.rs`, `thumbs.rs`, `deletion.rs`, `training.rs`,
 //! `models.rs`, `uploads.rs`, `gpu_idle.rs`, `tests.rs`.
@@ -41,6 +42,7 @@ use crate::models::Models;
 use crate::runs::Runs;
 use crate::throughput::Throughput;
 use crate::uploads::Uploads;
+use crate::world::Worlds;
 use datasets::load_or_build;
 use gpu_idle::{GpuIdle, spawn_idle_sweeper};
 use registry::{RegistryCache, read_registry};
@@ -208,12 +210,13 @@ pub struct RealStore {
     cloud: Cloud,
     labeler: Labeler,
     benches: Option<Benches>,
+    worlds: Worlds,
 }
 
 impl RealStore {
     /// Checks that core subdirectories under `data_dir` are readable directories where they exist.
     pub fn check_layout(data_dir: &Path) -> std::result::Result<(), String> {
-        for name in ["runs", "label", "bench", "datasets", "models", "uploads"] {
+        for name in ["runs", "label", "bench", "datasets", "models", "uploads", "world"] {
             let p = data_dir.join(name);
             let Ok(meta) = std::fs::metadata(&p) else { continue };
             if !meta.is_dir() {
@@ -306,6 +309,7 @@ impl RealStore {
         let uploads = Uploads::open(&data_dir);
         let cloud = Cloud::with(&data_dir, providers, tuning);
         cloud.recover_and_reap(&runs);
+        let worlds = Worlds::open(&data_dir);
         RealStore {
             labeler: Labeler::open(&data_dir),
             models: Models::new(data_dir.clone()),
@@ -325,6 +329,7 @@ impl RealStore {
             uploads,
             cloud,
             benches,
+            worlds,
         }
     }
 
@@ -340,6 +345,14 @@ impl RealStore {
         if let Some(benches) = &self.benches {
             benches.set_device(&self.device);
         }
+        self.worlds.set_device(&self.device);
+        self
+    }
+
+    /// Test support: trains world models with `WorldScale::TinyTest` for fast CPU integration tests.
+    #[doc(hidden)]
+    pub fn tiny_world_scale(self, on: bool) -> RealStore {
+        self.worlds.set_tiny_scale(on);
         self
     }
 
@@ -426,6 +439,7 @@ impl Drop for RealStore {
             benches.shutdown();
         }
         self.labeler.shutdown();
+        self.worlds.shutdown(None);
         self.runs.shutdown(None);
     }
 }

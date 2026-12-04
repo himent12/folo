@@ -27,6 +27,7 @@ uploads/           upload sessions (/api/uploads): cached uploads.json, condvar 
 cloud/             the cloud control plane: connections, ledger, reaper, executor/ (one thread per cloud run)
 label/             agent labeling: jobs, parallel image probes, the Agent trait, claude.rs, codex.rs and antigravity/
 bench/             vision benchmarks: storage, single-flight variant render caches, entries, scheduling and loops
+world/             world models (/api/world/*): envs, datasets, FIFO training runs + SSE, models and interactive rollout sessions
 throughput/        the measured throughput table and run-time estimates
 cli.rs             the `folo train` command of a TrainConfig (GET /api/runs/{id}/cli)
 probe.rs           POST /api/system/benchmark
@@ -176,6 +177,7 @@ out through `Store::labeler` and `Store::benches`; the mock has neither.
 | `cloud/connections.json`, `cloud/instances/` | cloud connections and the instance ledger |
 | `label/<id>/` | labeling jobs |
 | `bench/<id>/` | vision benchmarks |
+| `world/datasets.json`, `world/datasets/`, `world/runs/<id>/`, `world/models/` | world episode datasets, training runs, and trained/exported world models |
 | `serve.lock`, `serve.json` | the lock of the one store that owns the data dir, and the address of the server that holds it |
 
 ## Cloud compute
@@ -306,4 +308,4 @@ layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.m
 - `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models, uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
 - `cloud/` (`lifecycle.rs`, `recovery.rs`, `harness.rs`): the cloud control plane against in-process workers;
 - `label/` and `bench/`: agent labeling and vision benchmarks over HTTP, with scripted agents;
-- single files: `confined_diagnostics.rs`, `real_system.rs` and the ignored `label_live.rs`.
+- single files: `confined_diagnostics.rs`, `real_system.rs`, `world.rs` and the ignored `label_live.rs`.
