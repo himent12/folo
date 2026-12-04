@@ -26,7 +26,7 @@ server from the `folo mcp` flags, `folo describe` includes the tool schemas, `fo
 | `src/prompts.rs` | The prompts `train_on_folder`, `label_folder` and `diagnose_run` |
 | `src/proxy.rs`, `src/proxy_wire.rs`, `src/proxy_world.rs`, `src/proxy_tests.rs` | `HttpStore`: the `Store` + `WorldStore` of `--server`, forwarding the request / response calls (including `/api/world/*` when `world_models` is advertised) to a running `folo serve` through `folo_client::Client` (`proxy_wire.rs` holds multipart encoding and older-server header probing); `subscribe` / `subscribe_run_sse` answer `not_implemented` |
 | `src/paths.rs` | `PathPolicy`: relative input paths resolve against `--data-dir`; with `--confine`, canonical paths must stay inside it (its tests are `paths_tests.rs`) |
-| `src/confine.rs` | `--confine` for datasets: a read guard on every file the dataset reader opens, and the report before a tool reads a dataset (its tests are `confine_tests.rs`) |
+| `src/confine.rs`, `src/confine_world.rs` | `--confine` for datasets (and world datasets): a read guard on every file the dataset reader opens, plus pre-read and local-proxy manifest/symlink verification (`confine_tests.rs`) |
 | `src/errors.rs` | Tool errors: folo-server's error type, plus `invalid_arguments`, `read_only` and `not_implemented` |
 
 ### `src/tools/`
@@ -49,11 +49,11 @@ One `ToolDef` per tool in `TOOLS` (`src/tools/mod.rs`), dispatched by name in `s
 | `cloud.rs` | `cloud_connections`, `cloud_offers`, `cloud_instances`, `cloud_terminate` |
 | `label.rs` | The ten labeling tools on `crate::label::Labels`: path handling, `--confine` of a job's images (and the refusals through a server), MCP hints, the `view_label_image` image content |
 | `bench.rs` | The nine benchmark tools on `crate::bench::Benchmarks`: argument checks, the path of a predictions file, the refusal under `--confine`, `bench_entry`'s `wait` and fitted results, `compare_bench_entries`, MCP hints and one-line summaries |
-| `world.rs` | The nine world-model tools on `Store::worlds()`: `world_synth`, `world_datasets`, `world_train` (with `wait` and `stop_run_id`), `world_runs`, `world_eval`, `world_models`, `world_session_open` (open/reset/close + inline PNG), `world_step`, and non-mutating MPC lookahead `world_rollout` |
+| `world/` | The nine world-model tools on `Store::worlds()`, split by responsibility: `mod.rs` (shared limits, confinement & tracking helpers), `datasets.rs` (`world_synth`, `world_datasets`), `runs.rs` (`world_train` with deadline-bounded `wait` and `stop_run_id`, `world_runs`, `world_eval`, `world_models`), and `sessions.rs` (`world_session_open` open/reset/close with shutdown coordination & inline PNG budgets, `world_step`, and side-effect-free MPC lookahead `world_rollout`) |
 | `tests.rs` | Unit tests, including the tool count the docs state |
 | `label_tests.rs` | The labeling tools with a scripted agent: in process, through a loopback `folo serve` (also an older one without the image filters and revisions), revisions against a gated run, `--confine` |
 | `bench_tests.rs` | The benchmark tools in process and through a loopback `folo serve` (a benchmark, a file of predictions scored, the refusals), and the mock without benchmarks |
-| `world_tests.rs` | The nine world-model tools and `folo://world/*` resources against `MockStore`, `RealStore` (tiny 32×32 CPU MPC workflow), and loopback `folo serve` via `HttpStore`, plus `--read-only`, `--confine`, and disconnect cleanup |
+| `world_tests.rs`, `world_security_tests.rs` | The nine world-model tools and `folo://world/*` resources against `MockStore`, `RealStore` (tiny 32×32 CPU MPC workflow), and loopback `folo serve` via `HttpStore`, plus `--read-only` side-effect invariance, embedded & local-proxy `--confine`, shutdown coordination, optional image fetch resilience, stalled `wait_seconds` deadline bounds, payload byte budgets, `oneOf` input schema validation, and non-finite reward handling |
 
 ### How the flags are applied
 

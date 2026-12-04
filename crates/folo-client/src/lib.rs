@@ -484,6 +484,47 @@ impl Client {
         self.call_no_body(self.agent.get(self.url(path)))
     }
 
+    /// `GET /api{path}` as bytes, refusing any response body larger than `max_bytes` with `413 payload_too_large`
+    /// without buffering the entire oversized response into memory.
+    pub fn get_bytes_limited(&self, path: &str, max_bytes: u64) -> Result<(HeaderMap, Vec<u8>)> {
+        self.check_deadline()?;
+        let res = self.auth(self.agent.get(self.url(path))).call().map_err(|e| self.transport_error(e))?;
+        let (status, headers) = (res.status(), res.headers().clone());
+        if !status.is_success() {
+            return Err(self.failure(status, &read_error_body(res.into_body())));
+        }
+        let too_large = || {
+            Self::make_error(
+                Some(StatusCode::PAYLOAD_TOO_LARGE),
+                "payload_too_large",
+                format!("response body from {} exceeded {max_bytes}-byte limit", self.base),
+                None,
+            )
+        };
+        let encoded = headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"));
+        if !encoded
+            && let Some(cl) =
+                headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(parse_ascii_u64)
+            && cl > max_bytes
+        {
+            return Err(too_large());
+        }
+        let limit = max_bytes.min(MAX_BODY);
+        let mut bytes = Vec::new();
+        res.into_body()
+            .into_reader()
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.unreachable(e))?;
+        if (bytes.len() as u64) > limit {
+            return Err(too_large());
+        }
+        Ok((headers, bytes))
+    }
+
     /// `POST /api{path}` with a JSON body, parsed.
     pub fn post<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
         self.post_with_headers(path, body).map(|(_, v)| v)

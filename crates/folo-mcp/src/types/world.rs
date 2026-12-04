@@ -149,7 +149,7 @@ args_structs! {
         /// RNG seed for sampling noise.
         #[serde(default)] pub seed: Option<u64>,
         /// Attach the current PNG frame as an MCP `image` content block.
-        #[serde(default)] pub include_image: bool,
+        #[serde(default)] pub include_image: Option<bool>,
         /// Reset this existing session instead of opening a new one.
         #[serde(default)] pub reset_session_id: Option<String>,
         /// Close this existing session instead of opening a new one.

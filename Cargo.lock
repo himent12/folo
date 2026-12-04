@@ -863,6 +863,7 @@ dependencies = [
  "glob",
  "http",
  "image",
+ "jsonschema",
  "rmcp",
  "schemars",
  "serde",

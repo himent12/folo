@@ -34,6 +34,7 @@ pub(super) mod wire;
 #[path = "proxy_world.rs"]
 mod world;
 use wire::{multipart, static_content_type};
+pub(crate) use world::MAX_WORLD_FRAME_RESOURCE_BYTES;
 
 const UNREACHABLE_HINT: &str = "is `folo serve` running there? start it, or run `folo mcp` without --server";
 

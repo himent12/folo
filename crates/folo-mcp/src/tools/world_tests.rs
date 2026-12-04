@@ -404,25 +404,23 @@ async fn read_only_and_confine_enforce_world_tool_policies() {
     let outside = root.join("outside-world");
     std::fs::create_dir_all(&outside).unwrap();
 
-    // 1. --read-only hides mutating world tools and allows read-only world tools (including world_rollout!)
+    // 1. --read-only hides mutating world tools (including world_eval) and allows read-only world tools (including world_rollout!)
     let store = Arc::new(folo_server::MockStore::new());
     let ro = read_only_mcp(store.clone(), &data);
     let listed: Vec<&str> = crate::tools::listed(true).map(|t| t.name).collect();
-    for keep in ["world_datasets", "world_runs", "world_models", "world_eval", "world_rollout"] {
+    for keep in ["world_datasets", "world_runs", "world_models", "world_rollout"] {
         assert!(listed.contains(&keep), "read-only must list {keep}");
     }
-    for hide in ["world_synth", "world_train", "world_session_open", "world_step"] {
+    for hide in ["world_synth", "world_train", "world_eval", "world_session_open", "world_step"] {
         assert!(!listed.contains(&hide), "read-only must hide {hide}");
         assert_eq!(call_code(&ro, hide, json!({})).await, "read_only", "{hide}");
     }
     assert_eq!(call_ok(&ro, "world_datasets", json!({ "envs": true })).await["total"], 3);
     assert!(call_ok(&ro, "world_runs", json!({})).await["total"].as_u64().unwrap() >= 2);
     assert!(call_ok(&ro, "world_models", json!({})).await["total"].as_u64().unwrap() >= 3);
-    assert!(
-        call_ok(&ro, "world_eval", json!({ "model_id": "wm_arena" })).await["fps"].as_f64().unwrap() > 0.0
-    );
 
-    // Pre-open a session on the store and verify read-only MCP can still run non-mutating world_rollout!
+    // Pre-open a session, step once (frame key "1"), and verify read-only world_rollout leaves
+    // the session state, frame_seq, and cached frames completely untouched!
     let sess = store
         .worlds()
         .unwrap()
@@ -435,10 +433,66 @@ async fn read_only_and_confine_enforce_world_tool_policies() {
             format: folo_api::WorldStepFormat::Url,
         })
         .unwrap();
-    let roll =
+    let step1 = store
+        .worlds()
+        .unwrap()
+        .step_session(
+            &sess.id,
+            folo_api::WorldStepRequest {
+                action: folo_api::WorldAction::Discrete(0),
+                steps: 1,
+                denoise_steps: None,
+                solver: None,
+                format: folo_api::WorldStepFormat::Url,
+            },
+        )
+        .unwrap();
+    assert!(step1.frame.url.as_deref().unwrap().ends_with("/frames/1"));
+
+    // Read-only rollout without images (uses None format) and with images (uses Base64 format):
+    // run > SESSION_FRAME_CACHE total frames across calls to prove nothing is evicted or bumped.
+    let roll_no_img =
         call_ok(&ro, "world_rollout", json!({ "session_id": sess.id, "branches": [[0, 1], [2, 3]] })).await;
-    assert!(roll["best_branch"].is_u64());
-    assert_eq!(store.worlds().unwrap().get_session(&sess.id).unwrap().step, 0);
+    assert!(roll_no_img["best_branch"].is_u64());
+    assert!(roll_no_img["branches"][0].get("frame_uris").is_none());
+    assert!(roll_no_img["branches"][0].get("final_frame_uri").is_none());
+
+    let roll_with_img = call_raw(
+        &ro,
+        "world_rollout",
+        json!({ "session_id": sess.id, "branches": [[0, 1], [2, 3]], "include_images": true }),
+    )
+    .await
+    .unwrap();
+    assert_png_image_blocks(&roll_with_img.links, 2);
+
+    // Run 2 x 200 = 400 rollout steps (> SESSION_FRAME_CACHE = 320) in read-only mode.
+    let big_branches: Vec<Vec<u32>> = (0..10).map(|_| vec![0; 20]).collect();
+    for _ in 0..2 {
+        call_ok(&ro, "world_rollout", json!({ "session_id": sess.id, "branches": big_branches })).await;
+    }
+    // Session is still at step 1, frame "1" was NOT evicted, and next step gets key "2" (frame_seq untouched)!
+    assert_eq!(store.worlds().unwrap().get_session(&sess.id).unwrap().step, 1);
+    assert!(store.worlds().unwrap().session_frame(&sess.id, "1").is_ok());
+    let step2 = store
+        .worlds()
+        .unwrap()
+        .step_session(
+            &sess.id,
+            folo_api::WorldStepRequest {
+                action: folo_api::WorldAction::Discrete(1),
+                steps: 1,
+                denoise_steps: None,
+                solver: None,
+                format: folo_api::WorldStepFormat::Url,
+            },
+        )
+        .unwrap();
+    assert!(
+        step2.frame.url.as_deref().unwrap().ends_with("/frames/2"),
+        "read-only rollout must not bump frame_seq: {:?}",
+        step2.frame.url
+    );
 
     // 2. --confine rejects registering a world dataset outside --data-dir
     let confined = mock_mcp(&data, true);

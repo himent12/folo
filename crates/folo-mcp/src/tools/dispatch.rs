@@ -199,17 +199,10 @@ impl Inner {
                 self.blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect())).await
             }
             ("world_dataset_not_found", NotFoundTarget::WorldDataset(id)) if within_suggest_limit(id) => {
-                let confine = self.confinement.active() && self.proxy.is_none();
-                let paths = self.paths.clone();
+                let c = self.confinement.clone();
                 self.blocking(move |s| {
-                    Ok(s.worlds()?
-                        .list_datasets()?
+                    Ok(c.filter_world_datasets(s.worlds()?.list_datasets()?)?
                         .into_iter()
-                        .filter(|d| {
-                            !confine
-                                || d.path.starts_with("mock://")
-                                || paths.check_existing_inside(std::path::Path::new(&d.path)).is_ok()
-                        })
                         .map(|d| (d.id, d.name))
                         .collect())
                 })

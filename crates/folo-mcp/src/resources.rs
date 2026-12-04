@@ -355,7 +355,7 @@ pub fn templates() -> Vec<ResourceTemplate> {
         (
             "folo://world/runs/{id}",
             "world run",
-            "{ run, metrics }: one world training run with its step and epoch history.",
+            "{ run, metrics, metrics_total, metrics_truncated }: one world training run with its tail-capped step and epoch history.",
             "application/json",
         ),
         ("folo://world/models", "world models", "Trained world models.", "application/json"),

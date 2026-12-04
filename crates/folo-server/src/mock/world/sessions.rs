@@ -371,9 +371,17 @@ impl MockWorlds {
             let mut dones = predict_done.then(|| Vec::with_capacity(acts.len()));
             for (step_offset, act) in acts.iter().enumerate() {
                 let step_out = fork.step(act);
-                let png = encode_png(&step_out.frame)?;
-                next_seq += 1;
-                let key = next_seq.to_string();
+                let png = if req.format == WorldStepFormat::None {
+                    Vec::new()
+                } else {
+                    encode_png(&step_out.frame)?
+                };
+                let key = if req.format == WorldStepFormat::Url {
+                    next_seq += 1;
+                    next_seq.to_string()
+                } else {
+                    String::new()
+                };
                 frames.push(format_session_frame(
                     &session_id,
                     resolution,
@@ -395,9 +403,11 @@ impl MockWorlds {
             out_branches.push(WorldRolloutBranch { index: b_idx as u32, frames, rewards, dones });
         }
 
-        s.frame_seq = next_seq;
-        for (k, png) in staged_frames {
-            s.cache_frame(k, png);
+        if req.format == WorldStepFormat::Url {
+            s.frame_seq = next_seq;
+            for (k, png) in staged_frames {
+                s.cache_frame(k, png);
+            }
         }
 
         Ok(WorldRolloutResponse {

@@ -39,7 +39,6 @@ fn read_only_hides_and_rejects_mutating_tools() {
         "compare_bench_entries",
         "world_datasets",
         "world_runs",
-        "world_eval",
         "world_models",
         "world_rollout",
     ]);
@@ -61,6 +60,7 @@ fn read_only_hides_and_rejects_mutating_tools() {
         ("stop_bench_entry", json!({"benchmark_id": "bn_1", "entry_id": "be_1"})),
         ("world_synth", json!({"env": "arena", "name": "x"})),
         ("world_train", json!({"dataset_id": "wds_arena"})),
+        ("world_eval", json!({"model_id": "wm_arena"})),
         ("world_session_open", json!({"model_id": "wm_arena", "init": {"kind": "env_seed", "env": "arena"}})),
         ("world_step", json!({"session_id": "ws_1", "action": 0})),
     ] {

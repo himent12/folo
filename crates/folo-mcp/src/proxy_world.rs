@@ -16,9 +16,15 @@ use folo_server::world::{WorldEpisodeQuery, WorldRunSseSubscription, WorldStore}
 use crate::errors::{Error, not_implemented};
 use crate::proxy::{HttpStore, check_segment, header_str, push_opt, seg, store_error, wire};
 
+/// Maximum byte size of a world image/frame read through the MCP proxy or served as a `folo://world/*` blob.
+pub(crate) const MAX_WORLD_FRAME_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
+
 impl HttpStore {
     fn get_world_image(&self, path: &str) -> Result<ImageData, Error> {
-        let (headers, bytes) = self.client().get_bytes(path).map_err(store_error)?;
+        let (headers, bytes) = self
+            .client()
+            .get_bytes_limited(path, MAX_WORLD_FRAME_RESOURCE_BYTES as u64)
+            .map_err(store_error)?;
         Ok(ImageData {
             content_type: wire::static_content_type(
                 header_str(&headers, http::header::CONTENT_TYPE).unwrap_or("image/png"),
