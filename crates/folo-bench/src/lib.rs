@@ -10,6 +10,8 @@
 //! - [`score`]: every number of docs/BENCH.md's *Definitions*: accuracy with its bootstrap interval, robustness,
 //!   self-labeling, calibration, localization and the total, returned as the [`folo_api`] wire types.
 //! - [`source`]: deterministic generated-image benchmark scenes built on `folo-data`'s procedural shapes generator.
+//! - [`world`]: deterministic 4-axis world-model benchmark suite (horizon decay & motion fidelity, counterfactual
+//!   action sensitivity, entity tracking & object permanence, reward & done calibration).
 //! - `pixels.rs` (private): the pixel kernels behind the conditions (sRGB tables, seeded noise, convolution,
 //!   resampling).
 //!
@@ -22,6 +24,7 @@ mod pixels;
 pub mod plan;
 pub mod score;
 pub mod source;
+pub mod world;
 
 pub use conditions::{Condition, Rendered};
 pub use source::{

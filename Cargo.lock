@@ -746,6 +746,8 @@ dependencies = [
  "folo-vision",
  "image",
  "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
