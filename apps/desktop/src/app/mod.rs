@@ -52,6 +52,8 @@ pub(crate) mod test_helpers;
 pub(crate) mod tests;
 #[cfg(test)]
 mod theme_tests;
+#[cfg(test)]
+mod world_tests;
 
 #[cfg(test)]
 mod previews {
@@ -110,6 +112,7 @@ actions!(
         GoBenchmarks,
         GoPlayground,
         GoLabeling,
+        GoWorld,
         GoSettings,
         ToggleTheme,
         ToggleSidebar,
@@ -135,7 +138,8 @@ pub fn bind_keys(cx: &mut App) {
     binds![
         "ctrl-k" => OpenPalette, "ctrl-p" => OpenPalette, "ctrl-n" => NewRunAction,
         "ctrl-1" => GoOverview, "ctrl-2" => GoDatasets, "ctrl-3" => GoRuns, "ctrl-4" => GoModels,
-        "ctrl-5" => GoBenchmarks, "ctrl-6" => GoPlayground, "ctrl-7" => GoLabeling, "ctrl-," => GoSettings,
+        "ctrl-5" => GoBenchmarks, "ctrl-6" => GoPlayground, "ctrl-7" => GoLabeling, "ctrl-8" => GoWorld,
+        "ctrl-," => GoSettings,
         "ctrl-b" => ToggleSidebar, "ctrl-shift-l" => ToggleTheme, "f11" => ToggleFullscreen,
         "alt-left" => Back, "alt-right" => Forward, "escape" => Dismiss, "ctrl-o" => OpenImage,
         "tab" => FocusNext, "shift-tab" => FocusPrev, "f6" => NextRegion, "shift-f6" => PrevRegion,
@@ -366,6 +370,7 @@ pub struct FoloApp {
     pub cloud: crate::cloud::CloudState,
     pub bench: crate::bench::BenchState,
     pub label: crate::label::LabelState,
+    pub world: crate::world::WorldState,
     pub route_pending: Option<Route>,
     pub deleted: navigation::Deleted,
     pub tp_view: usize,
@@ -638,6 +643,7 @@ impl FoloApp {
             cloud: Default::default(),
             bench: Default::default(),
             label: Default::default(),
+            world: Default::default(),
             route_pending: None,
             deleted: Default::default(),
             tp_view: 0,

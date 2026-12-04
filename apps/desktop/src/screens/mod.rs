@@ -9,6 +9,7 @@ pub mod overview;
 pub mod playground;
 pub mod runs;
 pub mod settings;
+pub mod world;
 
 use std::sync::Arc;
 
@@ -266,6 +267,7 @@ impl FoloApp {
         self.clear_cloud();
         self.clear_bench();
         self.clear_label();
+        self.clear_world(cx);
         self.run_compare.clear();
         cx.notify();
     }

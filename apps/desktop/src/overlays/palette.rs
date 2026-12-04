@@ -308,6 +308,7 @@ impl FoloApp {
             ("Benchmarks", "icons/target.svg", Route::Benches, &["Ctrl", "5"]),
             ("Playground", "icons/scan-eye.svg", Route::Playground, &["Ctrl", "6"]),
             ("Labeling", "icons/sparkles.svg", Route::LabelJobs, &["Ctrl", "7"]),
+            ("World Models", "icons/layers.svg", Route::World, &["Ctrl", "8"]),
             ("Settings", "icons/settings.svg", Route::Settings, &["Ctrl", ","]),
         ] {
             push_nav!("Go to", ic, name, "", keys, route);

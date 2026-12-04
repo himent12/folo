@@ -89,6 +89,42 @@ macro_rules! delegate_benches {
     };
 }
 
+macro_rules! delegate_worlds {
+    ($(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<$ret:ty> => $target:ident;)*) => {
+        $(
+            fn $method(&self $(, $arg: $ty)*) -> ApiResult<$ret> {
+                self.check()?;
+                self.worlds.$target($($arg),*)
+            }
+        )*
+    };
+    (empty $(fn $method:ident(&self) -> ApiResult<$ret:ty> => $target:ident;)*) => {
+        $(
+            fn $method(&self) -> ApiResult<$ret> {
+                self.check()?;
+                self.worlds.$target(self.empty)
+            }
+        )*
+    };
+    (now $(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<$ret:ty> => $target:ident;)*) => {
+        $(
+            fn $method(&self $(, $arg: $ty)*) -> ApiResult<$ret> {
+                self.check()?;
+                self.worlds.$target($($arg,)* self.sim_now())
+            }
+        )*
+    };
+    (pixels $(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<ImageData> => $target:ident;)*) => {
+        $(
+            fn $method(&self $(, $arg: $ty)*) -> ApiResult<ImageData> {
+                self.check()?;
+                self.pixels_check()?;
+                self.worlds.$target($($arg),*)
+            }
+        )*
+    };
+}
+
 impl Backend for MockBackend {
     fn describe(&self) -> String {
         if self.fail { "127.0.0.1:7878".into() } else { "Built-in demo".into() }
@@ -153,6 +189,7 @@ impl Backend for MockBackend {
             FEATURE_THRESHOLD_CALIBRATION,
             crate::arch::FEATURE_FOLO2_ARCH,
             folo_api::FEATURE_CLOUD,
+            folo_api::FEATURE_WORLD_MODELS,
         ]
         .into_iter()
         .map(Into::into)
@@ -845,5 +882,38 @@ impl Backend for MockBackend {
         fn stop_labeling(&self, id: &str) -> ApiResult<LabelJob> => stop_labeling;
         fn label_logs(&self, id: &str) -> ApiResult<RunLogs> => label_logs;
         fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> ApiResult<Dataset> => create_label_dataset;
+    }
+
+    delegate_worlds! { empty
+        fn world_datasets(&self) -> ApiResult<WorldDatasetList> => datasets;
+        fn world_runs(&self) -> ApiResult<WorldRunList> => runs;
+        fn world_models(&self) -> ApiResult<WorldModelList> => models;
+    }
+    delegate_worlds! { now
+        fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> ApiResult<WorldDataset> => create_synthetic_dataset;
+        fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> => create_run;
+        fn world_stop_run(&self, id: &str) -> ApiResult<WorldRun> => stop_run;
+        fn world_create_session(&self, req: &CreateWorldSession) -> ApiResult<WorldSession> => create_session;
+    }
+    delegate_worlds! { pixels
+        fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> => episode_frame;
+        fn world_session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> => session_frame;
+    }
+    delegate_worlds! {
+        fn world_envs(&self) -> ApiResult<WorldEnvList> => envs;
+        fn world_dataset(&self, id: &str) -> ApiResult<WorldDataset> => dataset;
+        fn world_delete_dataset(&self, id: &str) -> ApiResult<()> => delete_dataset;
+        fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> ApiResult<WorldEpisodePage> => episodes;
+        fn world_episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail> => episode;
+        fn world_run(&self, id: &str) -> ApiResult<WorldRun> => run;
+        fn world_delete_run(&self, id: &str) -> ApiResult<()> => delete_run;
+        fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> => run_metrics;
+        fn world_model(&self, id: &str) -> ApiResult<WorldModel> => model;
+        fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport> => eval_model;
+        fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult> => export_model;
+        fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> ApiResult<WorldStepResponse> => step_session;
+        fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> ApiResult<WorldSession> => reset_session;
+        fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse> => rollout_session;
+        fn world_delete_session(&self, id: &str) -> ApiResult<()> => delete_session;
     }
 }

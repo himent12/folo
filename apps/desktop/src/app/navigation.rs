@@ -76,6 +76,7 @@ pub enum Route {
     Playground,
     LabelJobs,
     LabelJob(String),
+    World,
     Settings,
 }
 
@@ -88,6 +89,7 @@ pub enum Section {
     Benchmarks,
     Playground,
     Labeling,
+    World,
     Settings,
 }
 
@@ -101,6 +103,7 @@ impl Section {
             Section::Benchmarks => "nav-Benchmarks",
             Section::Playground => "nav-Playground",
             Section::Labeling => "nav-Labeling",
+            Section::World => "nav-World",
             Section::Settings => "nav-Settings",
         }
     }
@@ -134,6 +137,7 @@ impl Route {
             ("playground", None) => Route::Playground,
             ("labeling" | "label", None) => Route::LabelJobs,
             ("label", Some(id)) if ok(id) => Route::LabelJob(id.to_string()),
+            ("world", None) => Route::World,
             ("settings", None) => Route::Settings,
             _ => return None,
         })
@@ -150,6 +154,7 @@ impl Route {
             }
             Route::Playground => Section::Playground,
             Route::LabelJobs | Route::LabelJob(_) => Section::Labeling,
+            Route::World => Section::World,
             Route::Settings => Section::Settings,
         }
     }
@@ -293,6 +298,7 @@ impl FoloApp {
         }
         self.after_bench_navigate();
         self.after_label_navigate();
+        self.after_world_navigate();
         if self.route != Route::Playground {
             self.cancel_play_batch();
             self.play_batch.load_gen += 1;
@@ -462,6 +468,7 @@ impl FoloApp {
                 .is_some_and(|f| [&f.name, &f.gen_images, &f.gen_classes, &f.gen_seed].into_iter().any(check))
             || self.bench.design.as_ref().is_some_and(|f| check(&f.note))
             || self.bench.external.as_ref().is_some_and(|f| check(&f.name) || check(&f.file_path))
+            || self.world.any_input_focused(window, cx)
     }
 
     fn focus_in_scope(&self, window: &Window, cx: &App) -> bool {

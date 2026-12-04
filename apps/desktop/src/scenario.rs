@@ -314,7 +314,7 @@ pub const ALL: &[&str] = &[
     "bench-new", "bench", "bench+light", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "world", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
     "cloud-disconnect", "cloud-disconnect+light", "cloud-terminate", "cloud-terminate+light",
@@ -522,6 +522,7 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         "bench-compare" => app.route = Route::BenchCompare("bn_3c90".into()),
         "labeling" => app.route = Route::LabelJobs,
         "label-job" => app.route = Route::LabelJob("lb_4f10".into()),
+        "world" => app.route = Route::World,
         "playground" => app.route = Route::Playground,
         "settings" | "cloud-connect" | "cloud-disconnect" | "cloud-terminate" => {
             (app.route, app.throughput) = (Route::Settings, app.store.api.throughput().into());
@@ -552,6 +553,8 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
             preload_bench(app, &app.route.clone());
         } else if screen == "labeling" || screen == "label-job" {
             preload_label(app, &app.route.clone());
+        } else if screen == "world" {
+            preload_world(app);
         }
     }
     match screen {
@@ -758,6 +761,75 @@ fn preload_label(app: &mut FoloApp, route: &Route) {
         app.label.images.insert(id.clone(), api.label_images(id, 0, 500).map(|p| p.images).into());
         app.label.logs.insert(id.clone(), api.label_logs(id).map(|r| r.lines).into());
     }
+}
+
+fn preload_world(app: &mut FoloApp) {
+    use crate::api::*;
+    preload_system(app);
+    let api = app.store.api.clone();
+    let envs = api.world_envs();
+    let datasets = api.world_datasets();
+    let runs = api.world_runs();
+    let models = api.world_models();
+    if let Ok(list) = &datasets
+        && let Some(first) = list.datasets.first()
+    {
+        app.world.selected_dataset_id = Some(first.id.clone());
+        app.world.episodes.insert(first.id.clone(), api.world_episodes(&first.id, None, 0, 24).into());
+    }
+    if let Ok(list) = &runs
+        && let Some(first) = list.runs.first()
+    {
+        app.world.selected_run_id = Some(first.id.clone());
+        app.world.run_metrics.insert(first.id.clone(), api.world_run_metrics(&first.id).into());
+    }
+    if let Ok(list) = &models
+        && let Some(first) = list.models.first()
+    {
+        app.world.selected_model_id = Some(first.id.clone());
+        app.world.selected_model_detail_id = Some(first.id.clone());
+        app.world.selected_env = "arena".into();
+        app.world.solver = first.solver;
+        app.world.denoise_steps = first.denoise_steps.clamp(1, 4);
+        let req = CreateWorldSession {
+            model_id: first.id.clone(),
+            init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: app.world.seed },
+            denoise_steps: Some(app.world.denoise_steps),
+            solver: Some(app.world.solver),
+            seed: app.world.seed,
+            format: WorldStepFormat::Url,
+        };
+        if let Ok(mut sess) = api.world_create_session(&req) {
+            for act in [WorldAction::Discrete(1), WorldAction::Discrete(2), WorldAction::Discrete(1)] {
+                let sreq = WorldStepRequest {
+                    action: act,
+                    steps: 1,
+                    denoise_steps: Some(app.world.denoise_steps),
+                    solver: Some(app.world.solver),
+                    format: WorldStepFormat::Url,
+                };
+                if let Ok(res) = api.world_step_session(&sess.id, &sreq) {
+                    sess.step = res.step;
+                    sess.frame = res.frame;
+                    app.world.last_reward = res.reward;
+                    app.world.last_done = res.done;
+                    app.world.last_latency_ms = Some(res.latency_ms);
+                    app.world.push_latency(res.latency_ms);
+                    if let Some(rw) = res.reward {
+                        app.world.push_reward(rw);
+                    }
+                }
+            }
+            if let Some(key) = sess.frame.url.as_deref().and_then(crate::world::frame_key_from_url)
+                && let Ok(img_data) = api.world_session_frame(&sess.id, &key)
+            {
+                app.world.session_frame = crate::store::to_render_image(img_data);
+            }
+            app.world.session = Some(sess);
+        }
+    }
+    (app.world.envs, app.world.datasets, app.world.runs, app.world.models) =
+        (envs.into(), datasets.into(), runs.into(), models.into());
 }
 
 fn preload_run_compare(app: &mut FoloApp) {

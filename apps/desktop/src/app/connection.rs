@@ -115,6 +115,7 @@ impl FoloApp {
         self.server_mode = mode;
         self.clear_bench();
         self.clear_label();
+        self.clear_world(cx);
         self.run_compare.clear();
         self.subscriptions.clear();
         self.subscribing.clear();
@@ -281,6 +282,7 @@ impl FoloApp {
         forget_unreachable(&mut l.logs);
         reset_if_unreachable(&mut l.jobs);
         reset_if_unreachable(&mut l.agents);
+        self.forget_unreachable_world();
         if refresh_cloud && self.cloud_on() {
             self.refresh_instances(cx);
         }

@@ -13,7 +13,7 @@ use crate::ui::*;
 
 pub(super) const COLUMN_MAX: f32 = 880.;
 
-const GO_TO_KEYS: [(&str, &[&str]); 10] = [
+const GO_TO_KEYS: [(&str, &[&str]); 11] = [
     ("Overview", &["Ctrl", "1"]),
     ("Datasets", &["Ctrl", "2"]),
     ("Runs", &["Ctrl", "3"]),
@@ -21,6 +21,7 @@ const GO_TO_KEYS: [(&str, &[&str]); 10] = [
     ("Benchmarks", &["Ctrl", "5"]),
     ("Playground", &["Ctrl", "6"]),
     ("Labeling", &["Ctrl", "7"]),
+    ("World Models", &["Ctrl", "8"]),
     ("Settings", &["Ctrl", "Comma"]),
     ("Next region", &["F6"]),
     ("Previous region", &["Shift", "F6"]),
@@ -229,11 +230,12 @@ mod tests {
 
     #[test]
     fn every_page_shortcut_is_listed() {
-        for n in ["1", "2", "3", "4", "5", "6"] {
+        for n in ["1", "2", "3", "4", "5", "6", "7", "8"] {
             assert!(super::GO_TO_KEYS.iter().any(|(_, k)| *k == ["Ctrl", n]), "Ctrl {n}");
         }
         assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "Benchmarks" && *k == ["Ctrl", "5"]));
         assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "Playground" && *k == ["Ctrl", "6"]));
+        assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "World Models" && *k == ["Ctrl", "8"]));
     }
 
     #[test]

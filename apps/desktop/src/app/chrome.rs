@@ -56,6 +56,7 @@ impl FoloApp {
             (Section::Benchmarks, "Benchmarks", "icons/target.svg", Route::Benches, "Ctrl 5"),
             (Section::Playground, "Playground", "icons/scan-eye.svg", Route::Playground, "Ctrl 6"),
             (Section::Labeling, "Labeling", "icons/sparkles.svg", Route::LabelJobs, "Ctrl 7"),
+            (Section::World, "World Models", "icons/layers.svg", Route::World, "Ctrl 8"),
         ];
         let items: Vec<AnyElement> = nav
             .into_iter()

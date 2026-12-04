@@ -15,7 +15,7 @@ pub mod tokens {
     include!(concat!(env!("OUT_DIR"), "/tokens.rs"));
 }
 
-pub use tokens::{Colors, TypeStep, layout, radius, size, ty};
+pub use tokens::{Colors, TypeStep, layout, radius, size, space, ty};
 
 /// Compatibility re-exports for `crate::theme::catalog::*`.
 pub mod catalog {

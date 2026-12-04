@@ -1,0 +1,436 @@
+//! Interactive World Playground tab: model/env/seed/solver/denoise controls, crisp rendered frame
+//! stage, discrete action pad & continuous axis steppers, non-mutating counterfactual rollout
+//! comparison, and live KPI strip with latency sparkline.
+
+use std::sync::Arc;
+
+use folo_ui::prelude::FluentBuilder;
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+
+use crate::api::*;
+use crate::app::FoloApp;
+use crate::charts::sparkline;
+use crate::controls::Btn;
+use crate::screens::image_canvas;
+use crate::screens::overview::kit::*;
+use crate::theme::{Theme, radius, size as tsize, space, ty};
+use crate::ui::*;
+use crate::viz::Fit;
+use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS};
+
+use super::world_field;
+
+impl FoloApp {
+    pub(super) fn world_playground_tab(
+        &mut self,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let models = self.world.models.ready().map(|l| l.models.clone()).unwrap_or_default();
+        if let Some(err) = self.world.models.error().cloned() {
+            return self.error_panel(&err, "world-models-retry", window, cx);
+        }
+        if self.world.models.is_loading() && models.is_empty() {
+            return panel_col(t)
+                .child(panel_header(t, "World Playground"))
+                .child(crate::screens::loading_rows(t, "world-play-load", 4))
+                .into_any_element();
+        }
+        if models.is_empty() {
+            return empty_panel(
+                t,
+                "icons/layers.svg",
+                "No world models available",
+                "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
+                Tone::Neutral,
+                None,
+            );
+        }
+
+        let active_model = self.world.active_model().cloned().unwrap_or_else(|| models[0].clone());
+        let selected_idx = models.iter().position(|m| m.id == active_model.id).unwrap_or(0);
+        let env_idx =
+            WORLD_ENV_OPTIONS.iter().position(|&e| e == self.world.selected_env.as_str()).unwrap_or(0);
+        let solver_idx = WORLD_SOLVERS.iter().position(|&s| s == self.world.solver).unwrap_or(0);
+        let denoise_idx =
+            WORLD_DENOISE_STEPS.iter().position(|&d| d == self.world.denoise_steps).unwrap_or(2);
+        let seed_val = self.world.seed;
+        let has_session = self.world.session.is_some();
+        let busy = self.world.session_busy;
+        let rollout_busy = self.world.rollout_busy;
+
+        // Controls bar
+        let model_opts: SelOpts = models
+            .iter()
+            .map(|m| (SharedString::from(m.name.clone()), Some(SharedString::from(m.arch.as_str()))))
+            .collect();
+        let model_ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+
+        let controls_panel = {
+            let mut ui = self.kit(window, cx);
+            let model_sel = ui.select(
+                "world-model-select",
+                SharedString::from(active_model.name.clone()),
+                model_opts,
+                selected_idx,
+                move |this, i, cx| {
+                    if let Some(id) = model_ids.get(i).cloned() {
+                        this.world_select_model(id, cx);
+                    }
+                },
+            );
+            let env_seg = ui.seg("world-env-seg", &["Arena", "Breakout", "Drive"], env_idx, |this, i, cx| {
+                this.world.selected_env = WORLD_ENV_OPTIONS[i % WORLD_ENV_OPTIONS.len()].into();
+                cx.notify();
+            });
+            let solver_seg =
+                ui.seg("world-solver-seg", &["Euler", "Midpoint", "Heun"], solver_idx, |this, i, cx| {
+                    this.world.solver = WORLD_SOLVERS[i % WORLD_SOLVERS.len()];
+                    cx.notify();
+                });
+            let denoise_seg = ui.seg("world-denoise-seg", &["1", "2", "4"], denoise_idx, |this, i, cx| {
+                this.world.denoise_steps = WORLD_DENOISE_STEPS[i % WORLD_DENOISE_STEPS.len()];
+                cx.notify();
+            });
+            let seed_dec = ui.sec("world-seed-dec", "−", None, |this, _, cx| {
+                this.world.seed = this.world.seed.saturating_sub(1);
+                cx.notify();
+            });
+            let seed_inc = ui.sec("world-seed-inc", "+", None, |this, _, cx| {
+                this.world.seed = this.world.seed.saturating_add(1);
+                cx.notify();
+            });
+            let seed_rand =
+                ui.ico("world-seed-rand", "icons/repeat.svg", "Next seed (+17)", |this, _, cx| {
+                    this.world.seed = this.world.seed.wrapping_add(17) % 10_000;
+                    cx.notify();
+                });
+            let start_label = if has_session { "Restart session" } else { "Start session" };
+            let start_btn = ui.opt(
+                "world-start-session",
+                start_label,
+                Btn::Primary,
+                Some("icons/play.svg"),
+                busy.then_some("Session request in flight"),
+                |this, _, cx| this.world_start_session(cx),
+            );
+            let reset_btn = ui.opt(
+                "world-reset-session",
+                "Reset",
+                Btn::Secondary,
+                Some("icons/refresh-cw.svg"),
+                (!has_session).then_some("Start a session first").or(busy.then_some("Busy")),
+                |this, _, cx| this.world_reset_session(cx),
+            );
+
+            panel_col(t)
+                .child(
+                    panel_header(t, "Session Controls")
+                        .child(hstack(space::S_2).child(reset_btn).child(start_btn)),
+                )
+                .child(
+                    hwrap(space::S_4)
+                        .pad_xy(space::S_4, space::S_3)
+                        .child(div().w(px(tsize::SIDEBAR)).child(world_field(t, "Model", model_sel)))
+                        .child(world_field(t, "Seed Env", env_seg))
+                        .child(world_field(
+                            t,
+                            "Seed",
+                            hstack(space::S_1)
+                                .child(seed_dec)
+                                .child(
+                                    div()
+                                        .h(px(tsize::CONTROL_MD))
+                                        .min_w(px(space::S_12))
+                                        .px(px(space::S_2))
+                                        .rounded(px(radius::MD))
+                                        .bg(t.bg_inset)
+                                        .border_1()
+                                        .border_color(t.line_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(sm_tnum(t.text_primary, seed_val.to_string())),
+                                )
+                                .child(seed_inc)
+                                .child(seed_rand),
+                        ))
+                        .child(world_field(t, "ODE Solver", solver_seg))
+                        .child(world_field(t, "Denoise Steps", denoise_seg)),
+                )
+        };
+
+        // Live KPI strip + latency sparkline
+        let step_str = self.world.session.as_ref().map_or_else(|| "–".into(), |s| int(s.step));
+        let lat_str = self.world.last_latency_ms.map_or_else(|| "–".into(), |ms| format!("{ms:.1}"));
+        let fps_str = self
+            .world
+            .last_latency_ms
+            .filter(|&ms| ms > 0.0)
+            .map_or_else(|| "–".into(), |ms| format!("{:.1}", 1000.0 / ms));
+        let reward_str = self.world.last_reward.map_or_else(|| "–".into(), |r| format!("{r:+.2}"));
+        let done_str = match self.world.last_done {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "–",
+        };
+        let lat_points = Arc::new(self.world.latency_history.clone());
+
+        let kpi_strip = panel(t).pad_xy(space::S_4, space::S_3).child(
+            hstack(space::S_6)
+                .child(div().grow().child(stat_at(t, "Step", step_str, "", None, KPI_VALUE)))
+                .child(div().grow().child(stat_at(t, "Latency", lat_str, "ms", None, KPI_VALUE)))
+                .child(div().grow().child(stat_at(t, "Frame Rate", fps_str, "fps", None, KPI_VALUE)))
+                .child(div().grow().child(stat_at(t, "Reward", reward_str, "", None, KPI_VALUE)))
+                .child(div().grow().child(stat_at(t, "Done", done_str, "", None, KPI_VALUE)))
+                .child(
+                    div().w(px(space::S_16 * 2.5)).flex_none().child(
+                        vstack(space::S_1).child(kpi_label(t, "Latency History")).child(
+                            div()
+                                .w_full()
+                                .h(px(tsize::CONTROL_LG))
+                                .rounded(px(radius::SM))
+                                .bg(t.bg_inset)
+                                .px(px(space::S_1))
+                                .flex()
+                                .items_center()
+                                .child(if lat_points.len() >= 2 {
+                                    sparkline(
+                                        t,
+                                        lat_points,
+                                        t.chart_series[0],
+                                        tsize::CONTROL_MD,
+                                        has_session,
+                                    )
+                                } else {
+                                    sm(t.text_tertiary, "Step to plot").into_any_element()
+                                }),
+                        ),
+                    ),
+                ),
+        );
+
+        // Main interactive stage + Action Pad
+        let session_snap = self.world.session.clone();
+        let frame_img = self.world.session_frame.clone();
+        let session_err = self.world.session_error.clone();
+        let stage_res = session_snap.as_ref().map_or(active_model.imgsz.max(64), |s| s.resolution) as f32;
+        let stage_badge = match (&session_snap, busy) {
+            (_, true) => badge(t, "Stepping…", Tone::Accent),
+            (Some(s), false) => badge(
+                t,
+                format!("{} · {}×{} · step {}", s.solver.label(), s.resolution, s.resolution, s.step),
+                Tone::Success,
+            ),
+            (None, false) => badge(t, "Idle", Tone::Neutral),
+        };
+
+        let stage_canvas: AnyElement = if let Some(img) = frame_img {
+            image_canvas(t, Some(img), (stage_res, stage_res), Vec::new(), Fit::Contain, false, false)
+        } else {
+            empty_state(
+                t,
+                "icons/play.svg",
+                "Ready to simulate",
+                "Click Start session to seed the world model and step frames interactively.",
+                Tone::Neutral,
+            )
+            .into_any_element()
+        };
+
+        let action_space = session_snap
+            .as_ref()
+            .map(|s| s.action_space.clone())
+            .unwrap_or_else(|| active_model.action_space.clone());
+        let continuous_vals = self.world.continuous_values.clone();
+
+        let action_controls: AnyElement = match action_space {
+            WorldActionSpace::Discrete { names } => {
+                let mut ui = self.kit(window, cx);
+                let btns: Vec<AnyElement> = names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, name)| {
+                        let key = format!("world-act-{idx}");
+                        ui.opt(
+                            &key,
+                            name,
+                            Btn::Secondary,
+                            None,
+                            (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
+                            move |this, _, cx| this.world_step(WorldAction::Discrete(idx as u32), cx),
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+                hwrap(space::S_2).children(btns).into_any_element()
+            }
+            WorldActionSpace::Continuous { dim, names, low, high } => {
+                let n = dim as usize;
+                let mut ui = self.kit(window, cx);
+                let mut rows = Vec::with_capacity(n);
+                for axis in 0..n {
+                    let lo = low.get(axis).copied().unwrap_or(-1.0);
+                    let hi = high.get(axis).copied().unwrap_or(1.0);
+                    let cur = continuous_vals.get(axis).copied().unwrap_or(0.0).clamp(lo, hi);
+                    let label = names.get(axis).cloned().unwrap_or_else(|| format!("Axis {axis}"));
+                    let dec =
+                        ui.sec(&format!("world-cont-dec-{axis}"), "−0.25", None, move |this, _, cx| {
+                            if let Some(slot) = this.world.continuous_values.get_mut(axis) {
+                                *slot = (*slot - 0.25).clamp(lo, hi);
+                            }
+                            cx.notify();
+                        });
+                    let zero = ui.sec(&format!("world-cont-zero-{axis}"), "0", None, move |this, _, cx| {
+                        if let Some(slot) = this.world.continuous_values.get_mut(axis) {
+                            *slot = 0.0f32.clamp(lo, hi);
+                        }
+                        cx.notify();
+                    });
+                    let inc = ui.sec(&format!("world-cont-inc-{axis}"), "+0.25", None, move |this, _, cx| {
+                        if let Some(slot) = this.world.continuous_values.get_mut(axis) {
+                            *slot = (*slot + 0.25).clamp(lo, hi);
+                        }
+                        cx.notify();
+                    });
+                    rows.push(
+                        hstack(space::S_2)
+                            .child(div().w(px(space::S_16 + space::S_6)).child(sm(t.text_secondary, label)))
+                            .child(dec)
+                            .child(zero)
+                            .child(inc)
+                            .child(sm_tnum(t.text_primary, format!("{cur:+.2}")))
+                            .into_any_element(),
+                    );
+                }
+                let step_btn = ui.opt(
+                    "world-act-cont-step",
+                    "Step Action",
+                    Btn::Secondary,
+                    Some("icons/play.svg"),
+                    (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
+                    |this, _, cx| {
+                        let vals = this.world.continuous_values.clone();
+                        this.world_step(WorldAction::Continuous(vals), cx);
+                    },
+                );
+                vstack(space::S_2)
+                    .children(rows)
+                    .child(div().pt(px(space::S_1)).child(step_btn))
+                    .into_any_element()
+            }
+            WorldActionSpace::Unknown => sm(t.text_tertiary, "Unsupported action space").into_any_element(),
+        };
+
+        let compare_btn = self
+            .kit(window, cx)
+            .opt(
+                "world-rollout-btn",
+                if rollout_busy { "Comparing…" } else { "Compare Counterfactuals" },
+                Btn::Secondary,
+                Some("icons/git-compare-arrows.svg"),
+                (!has_session)
+                    .then_some("Start a session first")
+                    .or(rollout_busy.then_some("Rollout in flight")),
+                |this, _, cx| this.world_compare_counterfactuals(cx),
+            )
+            .into_any_element();
+
+        let stage_panel = panel_col(t)
+            .grow()
+            .child(panel_header(t, "Interactive Frame Stage").child(stage_badge))
+            .when_some(session_err, |d, e| {
+                d.child(div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message)))
+            })
+            .child(
+                div().w_full().h(px(space::S_16 * 5.)).bg(t.bg_inset).p(px(space::S_3)).child(stage_canvas),
+            )
+            .child(
+                div().rule_t(t).pad_xy(space::S_4, space::S_3).child(
+                    vstack(space::S_2)
+                        .child(
+                            hstack(space::S_2)
+                                .justify_between()
+                                .child(overline(t, "Actions"))
+                                .child(compare_btn),
+                        )
+                        .child(action_controls),
+                ),
+            );
+
+        // Counterfactual comparison panel (non-mutating branches)
+        let rollout_panel = self.world_rollout_panel(t);
+
+        vstack(space::S_4)
+            .child(controls_panel)
+            .child(kpi_strip)
+            .child(stage_panel)
+            .children(rollout_panel)
+            .into_any_element()
+    }
+
+    fn world_rollout_panel(&self, t: &Theme) -> Option<AnyElement> {
+        if let Some(err) = &self.world.rollout_error {
+            return Some(
+                panel_col(t)
+                    .child(panel_header(t, "Counterfactual Branches"))
+                    .child(div().p(px(space::S_4)).child(sm(t.danger_text, err.message.clone())))
+                    .into_any_element(),
+            );
+        }
+        let view = self.world.rollout.as_ref()?;
+        let cards: Vec<AnyElement> = view
+            .branches
+            .iter()
+            .map(|br| {
+                let res = br.frames.last().map_or(64.0, |f| f.width.max(1) as f32);
+                let preview =
+                    image_canvas(t, br.decoded.clone(), (res, res), Vec::new(), Fit::Contain, false, false);
+                let rew = br.cumulative_reward.map_or_else(|| "–".into(), |r| format!("{r:+.2} rew"));
+                let done_badge = if br.any_done {
+                    badge(t, "Terminal", Tone::Warning)
+                } else {
+                    badge(t, format!("+{} steps", br.frames.len()), Tone::Neutral)
+                };
+                div()
+                    .grow()
+                    .bg(t.bg_raised)
+                    .border_1()
+                    .border_color(t.line_subtle)
+                    .rounded(px(radius::MD))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(space::S_16 * 2.5))
+                            .bg(t.bg_inset)
+                            .p(px(space::S_2))
+                            .child(preview),
+                    )
+                    .child(
+                        vstack(space::S_1)
+                            .pad_xy(space::S_3, space::S_2)
+                            .child(text(ty::SM, t.text_primary).med().ellipsis().child(br.label.clone()))
+                            .child(
+                                hstack(space::S_2)
+                                    .justify_between()
+                                    .child(sm_tnum(t.text_secondary, rew))
+                                    .child(done_badge),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            panel_col(t)
+                .child(panel_header(t, "Counterfactual Branching Rollouts").child(sm_tnum(
+                    t.text_tertiary,
+                    format!("Non-mutating preview from step {} · {:.1} ms", view.start_step, view.latency_ms),
+                )))
+                .child(row(space::S_3).p(px(space::S_4)).children(cards))
+                .into_any_element(),
+        )
+    }
+}
