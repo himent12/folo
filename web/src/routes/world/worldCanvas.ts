@@ -1,9 +1,18 @@
 // Canvas frame drawing, RGBA-to-dataURL conversion, action labels, and keyboard mappings for World Playground.
 import type { WorldAction, WorldActionSpace } from '$lib/api/types';
 
+const canvasDrawSeq = new WeakMap<HTMLCanvasElement, number>();
+
+function nextCanvasDrawSeq(canvas: HTMLCanvasElement): number {
+  const seq = (canvasDrawSeq.get(canvas) ?? 0) + 1;
+  canvasDrawSeq.set(canvas, seq);
+  return seq;
+}
+
 /** Renders tight RGBA bytes onto a 2D canvas without smoothing so low-res world frames stay crisp. */
 export function drawRgbaToCanvas(canvas: HTMLCanvasElement | undefined, rgba: Uint8Array, width: number, height: number): void {
   if (!canvas || width <= 0 || height <= 0) return;
+  nextCanvasDrawSeq(canvas);
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext('2d');
@@ -15,16 +24,18 @@ export function drawRgbaToCanvas(canvas: HTMLCanvasElement | undefined, rgba: Ui
   }
 }
 
-/** Draws an image URL or base64 PNG onto a 2D canvas without smoothing. */
+/** Draws an image URL or base64 PNG onto a 2D canvas without smoothing; newer draws cancel stale pending loads. */
 export function drawUrlToCanvas(canvas: HTMLCanvasElement | undefined, src: string, width: number, height: number): Promise<void> {
   if (!canvas || !src) return Promise.resolve();
-  if (canvas.width !== width) canvas.width = width;
-  if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) return Promise.resolve();
+  const seq = nextCanvasDrawSeq(canvas);
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
+      if (canvasDrawSeq.get(canvas) !== seq) { resolve(); return; }
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
       ctx.imageSmoothingEnabled = false;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -96,13 +107,13 @@ export function keyHintForAction(name: string, index: number): string {
   return String(index + 1);
 }
 
-/** Default candidate actions for counterfactual branch comparisons (2–3 distinct actions). */
+/** Candidate actions for counterfactual branch comparisons (all discrete actions ordered non-noop first, or 3 continuous presets). */
 export function defaultCounterfactualActions(space: WorldActionSpace): { id: string; label: string; action: WorldAction }[] {
   if (space.kind === 'discrete') {
     const picks = space.names.map((name, idx) => ({ id: String(idx), label: name, action: idx as WorldAction }));
-    // Prefer non-noop directional actions first if present, up to 3
     const nonNoop = picks.filter((p) => p.label.toLowerCase() !== 'noop');
-    return (nonNoop.length >= 2 ? nonNoop : picks).slice(0, 3);
+    const noop = picks.filter((p) => p.label.toLowerCase() === 'noop');
+    return nonNoop.length >= 2 ? [...nonNoop, ...noop] : picks;
   }
   if (space.kind === 'continuous') {
     const mk = (vals: number[]) => Array.from({ length: space.dim }, (_, i) => {

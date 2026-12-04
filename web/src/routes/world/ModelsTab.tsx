@@ -5,7 +5,7 @@ import Gauge from '$icons/gauge';
 import Play from '$icons/play';
 import Trash2 from '$icons/trash-2';
 import Upload from '$icons/upload';
-import { computed, css, effect, For, signal, untrack } from 'fw';
+import { computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { WorldEvalReport, WorldExportFormat, WorldExportResult, WorldModel } from '$lib/api/types';
 import { bytes, compact, ms, num, pct } from '$lib/format';
@@ -38,6 +38,9 @@ const EXPORT_FORMATS: { value: WorldExportFormat; label: string }[] = [
   { value: 'folo-f32', label: 'FOLO f32' },
 ];
 
+const formatDeltaPsnr = (v: number | null): string | undefined =>
+  v === null ? undefined : `${v >= 0 ? '+' : ''}${num(v, 2)} dB vs copy-last`;
+
 export default function ModelsTab(props: ModelsTabProps) {
   const selectedId = signal<string | null>(null);
   const evalBusyId = signal<string | null>(null);
@@ -50,6 +53,23 @@ export default function ModelsTab(props: ModelsTabProps) {
   const exportBusy = signal(false);
   const exportResult = signal<WorldExportResult | null>(null);
   const exportErr = signal<string | null>(null);
+
+  let alive = true;
+  let evalSeq = 0;
+  let exportSeq = 0;
+  onCleanup(() => {
+    alive = false;
+    evalSeq++;
+    exportSeq++;
+  });
+
+  // Invalidate any in-flight export if the dialog closes
+  effect(() => {
+    if (!exportOpen.get()) {
+      exportSeq++;
+      exportBusy.set(false);
+    }
+  });
 
   effect(() => {
     const cur = untrack(() => selectedId.get());
@@ -69,22 +89,27 @@ export default function ModelsTab(props: ModelsTabProps) {
 
   async function runEval(m: WorldModel) {
     // page-level: table/panel evaluation action
+    const seq = ++evalSeq;
+    const api = hub.api;
     selectedId.set(m.id);
     evalBusyId.set(m.id);
     try {
-      const report = await hub.api.evalWorldModel(m.id, { solver: m.solver, denoise_steps: m.denoise_steps });
+      const report = await api.evalWorldModel(m.id, { solver: m.solver, denoise_steps: m.denoise_steps });
+      if (!alive) return;
       evalOverride.set((prev) => ({ ...prev, [m.id]: report }));
       props.onRefresh();
       // page-level: evaluation runs from table/panel outside any dialog
       toast.success(`Evaluated ${m.name}`, `${formatPsnr(report.psnr_1step)} · ${num(report.fps, 1)} FPS`);
     } catch (err) {
-      toast.error(err, 'World model evaluation failed');
+      if (alive) toast.error(err, 'World model evaluation failed');
     } finally {
-      evalBusyId.set(null);
+      if (alive && seq === evalSeq && evalBusyId.peek() === m.id) evalBusyId.set(null);
     }
   }
 
   function openExport(m: WorldModel) {
+    exportSeq++;
+    exportBusy.set(false);
     exportModelTarget.set(m);
     exportFormat.set('folo-f16');
     exportResult.set(null);
@@ -92,18 +117,32 @@ export default function ModelsTab(props: ModelsTabProps) {
     exportOpen.set(true);
   }
 
+  function changeExportFormat(next: WorldExportFormat) {
+    exportSeq++;
+    exportBusy.set(false);
+    exportFormat.set(next);
+    exportResult.set(null);
+    exportErr.set(null);
+  }
+
   async function doExport() {
     const m = exportModelTarget.peek();
-    if (!m) return;
+    if (!m || exportBusy.peek()) return;
+    const format = exportFormat.peek();
+    const seq = ++exportSeq;
+    const api = hub.api;
     exportBusy.set(true);
     exportErr.set(null);
+    exportResult.set(null);
     try {
-      const res = await hub.api.exportWorldModel(m.id, { format: exportFormat.peek() });
+      const res = await api.exportWorldModel(m.id, { format });
+      if (!alive || seq !== exportSeq || !exportOpen.peek() || exportModelTarget.peek()?.id !== m.id || exportFormat.peek() !== format) return;
       exportResult.set(res);
     } catch (err) {
+      if (!alive || seq !== exportSeq || !exportOpen.peek() || exportModelTarget.peek()?.id !== m.id || exportFormat.peek() !== format) return;
       exportErr.set(err instanceof Error ? err.message : String(err));
     } finally {
-      exportBusy.set(false);
+      if (alive && seq === exportSeq) exportBusy.set(false);
     }
   }
 
@@ -154,7 +193,17 @@ export default function ModelsTab(props: ModelsTabProps) {
                   {(m) => {
                     const ev = () => reportOf(m());
                     return (
-                      <tr class="link" class:on={selectedId.get() === m().id} onclick={() => selectedId.set(m().id)}>
+                      <tr
+                        class="link"
+                        class:on={selectedId.get() === m().id}
+                        tabindex={0}
+                        aria-selected={selectedId.get() === m().id}
+                        onclick={() => selectedId.set(m().id)}
+                        onkeydown={(e) => {
+                          if (e.target !== e.currentTarget) return;
+                          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedId.set(m().id); }
+                        }}
+                      >
                         <td><span class="name">{m().name}</span></td>
                         <td><Ident value={m().arch} /></td>
                         <td class="hide-md num muted">{`${m().imgsz}px · ${m().context_frames}f`}</td>
@@ -183,7 +232,9 @@ export default function ModelsTab(props: ModelsTabProps) {
                               variant="ghost"
                               icon={Download}
                               aria-label={`Download ${m().name} weights`}
-                              href={hub.api.worldModelWeightsUrl(m().id)}
+                              disabled={hub.mode === 'mock'}
+                              title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}
+                              href={hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(m().id)}
                             />
                             <Button size="sm" variant="ghost" icon={Trash2} aria-label={`Delete ${m().name}`} onclick={() => void removeModel(m())} />
                           </div>
@@ -217,7 +268,7 @@ export default function ModelsTab(props: ModelsTabProps) {
           {selectedReport.get() ? (
             <div class="eval-report" data-world-eval-report>
               <KpiStrip min="136px" label="World model evaluation summary">
-                <Stat label="1-step PSNR" value={formatPsnr(selectedReport.get()!.psnr_1step)} sub={selectedReport.get()!.copy_last_delta_psnr !== null ? `+${num(selectedReport.get()!.copy_last_delta_psnr, 2)} dB vs copy-last` : undefined} />
+                <Stat label="1-step PSNR" value={formatPsnr(selectedReport.get()!.psnr_1step)} sub={formatDeltaPsnr(selectedReport.get()!.copy_last_delta_psnr)} />
                 <Stat label="1-step SSIM" value={num(selectedReport.get()!.ssim_1step, 3)} />
                 <Stat label="ACS Accuracy" value={pct(selectedReport.get()!.acs_acc, 1)} sub={`div ${num(selectedReport.get()!.acs_div, 4)}`} />
                 <Stat label="Interactive Speed" value={num(selectedReport.get()!.fps, 1)} unit="fps" sub={ms(selectedReport.get()!.step_ms)} />
@@ -270,7 +321,7 @@ export default function ModelsTab(props: ModelsTabProps) {
       >
         <div class="export-body">
           <Field label="Format" hint={hub.mode === 'mock' ? 'Demo mode previews the export path without writing to disk.' : undefined}>
-            <Segmented<WorldExportFormat> label="Export format" value={exportFormat.get()} onchange={(v) => exportFormat.set(v)} options={EXPORT_FORMATS} />
+            <Segmented<WorldExportFormat> label="Export format" value={exportFormat.get()} onchange={changeExportFormat} options={EXPORT_FORMATS} />
           </Field>
           {exportErr.get() ? <p class="err-msg" role="alert">{exportErr.get()}</p> : null}
           {exportResult.get() ? (

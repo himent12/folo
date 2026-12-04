@@ -24,6 +24,7 @@ import RunsTab from './world/RunsTab';
 export type WorldTab = 'playground' | 'datasets' | 'runs' | 'models';
 
 const VALID_TABS: readonly WorldTab[] = ['playground', 'datasets', 'runs', 'models'];
+const TERMINAL_RUN_STATUS = new Set(['completed', 'failed', 'stopped']);
 const parseTab = (raw: string | null): WorldTab => (raw && VALID_TABS.includes(raw as WorldTab) ? (raw as WorldTab) : 'playground');
 
 function isWorldUnsupported(error: unknown): boolean {
@@ -67,6 +68,32 @@ export default function World() {
   const datasets = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldDataset[]>([]) : hub.api.worldDatasets(s)));
   const runs = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldRun[]>([]) : hub.api.worldRuns(s)), { poll: 10_000 });
   const models = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldModel[]>([]) : hub.api.worldModels(s)));
+
+  // Refresh the world model catalog whenever a run transitions to terminal or publishes a new model_id
+  let seenRuns: Map<string, { status: string; modelId: string | null }> | null = null;
+  effect(() => {
+    const list = runs.data;
+    if (!list) return;
+    if (!seenRuns) {
+      seenRuns = new Map(list.map((r) => [r.id, { status: r.status, modelId: r.model_id }]));
+      return;
+    }
+    let shouldRefreshModels = false;
+    for (const r of list) {
+      const prev = seenRuns.get(r.id);
+      const becameTerminal = TERMINAL_RUN_STATUS.has(r.status) && (!prev || !TERMINAL_RUN_STATUS.has(prev.status));
+      const gainedModel = !!r.model_id && (!prev || prev.modelId !== r.model_id);
+      if (becameTerminal || gainedModel) shouldRefreshModels = true;
+    }
+    seenRuns = new Map(list.map((r) => [r.id, { status: r.status, modelId: r.model_id }]));
+    if (shouldRefreshModels) untrack(() => models.refresh());
+  });
+
+  function onPlaygroundModelSelect(id: string) {
+    if (queryModelId.peek() !== null && queryModelId.peek() !== id) {
+      selectTab('playground', id);
+    }
+  }
 
   const unsupported = computed(() =>
     lacksFeature.get()
@@ -135,7 +162,11 @@ export default function World() {
                 models={models.data ?? []}
                 envs={envs.data ?? []}
                 datasets={datasets.data ?? []}
+                loading={!models.data && !models.error}
+                error={models.error}
                 initialModelId={queryModelId.get()}
+                onRefresh={() => { models.refresh(); envs.refresh(); datasets.refresh(); }}
+                onSelectModel={onPlaygroundModelSelect}
                 onGoModels={() => selectTab('models')}
               />
             ) : tab.get() === 'datasets' ? (

@@ -32,9 +32,21 @@ export interface DatasetsTabProps {
   onRefresh: () => void;
 }
 
+const PAGE_SIZE = 40;
+const MAX_SYNTHETIC_WORLD_BYTES = 128 * 1024 * 1024;
+
+function parseWholeInt(raw: string): number | null {
+  const t = raw.trim();
+  if (!/^-?\d+$/.test(t)) return null;
+  const n = Number(t);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 export default function DatasetsTab(props: DatasetsTabProps) {
   const selectedId = signal<string | null>(null);
   const episodes = signal<WorldEpisodeSummary[]>([]);
+  const epLoadedDatasetId = signal<string | null>(null);
+  const epOffset = signal(0);
   const epTotal = signal(0);
   const epId = signal<string>('');
   const epDetail = signal<WorldEpisodeDetail | null>(null);
@@ -43,16 +55,21 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   const epLoading = signal(false);
   const epError = signal<unknown>(null);
 
-  // Synthetic dataset dialog state
+  // Synthetic dataset dialog state (raw strings so validation reports exact out-of-range inputs without silently clamping)
   const synthOpen = signal(false);
   const synthName = signal('arena-synth');
   const synthEnv = signal('arena');
-  const synthEpisodes = signal(64);
-  const synthSteps = signal(64);
-  const synthRes = signal(64);
-  const synthSeed = signal(0);
+  const synthEpisodes = signal('64');
+  const synthSteps = signal('64');
+  const synthRes = signal('64');
+  const synthSeed = signal('0');
   const synthBusy = signal(false);
   const synthErr = signal<string | null>(null);
+
+  let prevDsId: string | null = null;
+  let pageSeq = 0;
+  let detailSeq = 0;
+  let frameSeq = 0;
 
   const selectedDataset = computed(() => props.datasets.find((d) => d.id === selectedId.get()) ?? null);
 
@@ -66,37 +83,93 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     }
   });
 
-  // Load episode page when selected dataset changes
+  // Load episode page when selected dataset or page offset changes; clear stale episode state immediately on dataset switch
   effect(() => {
     const id = selectedId.get();
-    if (!id) { episodes.set([]); epDetail.set(null); frameUrl.set(null); return; }
+    let offset = epOffset.get();
+    if (id !== prevDsId) {
+      prevDsId = id;
+      if (offset !== 0) {
+        untrack(() => epOffset.set(0));
+        offset = 0;
+      }
+      untrack(() => {
+        episodes.set([]);
+        epTotal.set(0);
+        epLoadedDatasetId.set(null);
+        epId.set('');
+        epDetail.set(null);
+        epError.set(null);
+        frameIdx.set(0);
+        frameUrl.set(null);
+      });
+    }
+    if (!id) {
+      pageSeq++;
+      epLoading.set(false);
+      return;
+    }
+    const seq = ++pageSeq;
+    const api = hub.api;
     let cancelled = false;
-    epLoading.set(true);
-    epError.set(null);
-    void hub.api.worldDatasetEpisodes(id, { limit: 40 }).then(
+    untrack(() => {
+      epLoading.set(true);
+      epError.set(null);
+      epLoadedDatasetId.set(null);
+      epId.set('');
+      epDetail.set(null);
+      frameIdx.set(0);
+      frameUrl.set(null);
+    });
+    void api.worldDatasetEpisodes(id, { offset, limit: PAGE_SIZE }).then(
       (page) => {
-        if (cancelled) return;
+        if (cancelled || seq !== pageSeq) return;
         episodes.set(page.episodes);
         epTotal.set(page.total);
+        epLoadedDatasetId.set(id);
         const first = page.episodes[0]?.id ?? '';
         epId.set(first);
         frameIdx.set(0);
         epLoading.set(false);
       },
-      (e) => { if (!cancelled) { epError.set(e); epLoading.set(false); } },
+      (e) => {
+        if (!cancelled && seq === pageSeq) {
+          epError.set(e);
+          epLoading.set(false);
+        }
+      },
     );
     return () => { cancelled = true; };
   });
 
-  // Load episode detail when epId changes
+  // Load episode detail ONLY when epId belongs to the current dataset's loaded episode page
   effect(() => {
     const dsId = selectedId.get();
+    const loadedDs = epLoadedDatasetId.get();
     const id = epId.get();
-    if (!dsId || !id) { epDetail.set(null); frameUrl.set(null); return; }
+    const list = episodes.get();
+    if (!dsId || !id || loadedDs !== dsId || !list.some((e) => e.id === id)) {
+      detailSeq++;
+      epDetail.set(null);
+      frameUrl.set(null);
+      return;
+    }
+    const seq = ++detailSeq;
+    const api = hub.api;
     let cancelled = false;
-    void hub.api.worldEpisode(dsId, id).then(
-      (detail) => { if (!cancelled) { epDetail.set(detail); frameIdx.set(0); } },
-      (e) => { if (!cancelled) epError.set(e); },
+    untrack(() => {
+      epError.set(null);
+      epDetail.set(null);
+      frameUrl.set(null);
+    });
+    void api.worldEpisode(dsId, id).then(
+      (detail) => {
+        if (cancelled || seq !== detailSeq) return;
+        epError.set(null);
+        epDetail.set(detail);
+        frameIdx.set(0);
+      },
+      (e) => { if (!cancelled && seq === detailSeq) epError.set(e); },
     );
     return () => { cancelled = true; };
   });
@@ -106,9 +179,11 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     const detail = epDetail.get();
     const idx = frameIdx.get();
     const raw = detail?.frame_urls[idx];
-    if (!raw) { frameUrl.set(null); return; }
+    if (!raw) { frameSeq++; frameUrl.set(null); return; }
+    const seq = ++frameSeq;
+    const api = hub.api;
     let cancelled = false;
-    void hub.api.worldFrameUrl(raw).then((u) => { if (!cancelled) frameUrl.set(u); }, () => {});
+    void api.worldFrameUrl(raw).then((u) => { if (!cancelled && seq === frameSeq) frameUrl.set(u); }, () => {});
     return () => { cancelled = true; };
   });
 
@@ -143,16 +218,33 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     e.preventDefault();
     const name = synthName.peek().trim();
     if (!name) { synthErr.set('Enter a dataset name.'); return; }
+    if ([...name].length > 64) { synthErr.set('Dataset name must be at most 64 characters.'); return; }
+    const eps = parseWholeInt(synthEpisodes.peek());
+    if (eps === null || eps < 1 || eps > 10_000) { synthErr.set('Episodes must be an integer between 1 and 10,000.'); return; }
+    const steps = parseWholeInt(synthSteps.peek());
+    if (steps === null || steps < 2 || steps > 4096) { synthErr.set('Steps per episode must be an integer between 2 and 4,096.'); return; }
+    const resolution = parseWholeInt(synthRes.peek());
+    if (resolution === null || resolution < 32 || resolution > 512 || resolution % 8 !== 0) {
+      synthErr.set('Resolution must be a multiple of 8 between 32 and 512 px.');
+      return;
+    }
+    const seedVal = parseWholeInt(synthSeed.peek());
+    if (seedVal === null || seedVal < 0) { synthErr.set('Seed must be a non-negative integer.'); return; }
+    const totalBytes = eps * (steps + 1) * resolution * resolution * 3;
+    if (!Number.isFinite(totalBytes) || totalBytes > MAX_SYNTHETIC_WORLD_BYTES) {
+      synthErr.set('Dataset exceeds the 128 MiB uncompressed frame budget. Reduce episodes, steps, or resolution.');
+      return;
+    }
     synthBusy.set(true);
     synthErr.set(null);
     try {
       const created = await hub.api.createSyntheticWorldDataset({
         name,
         env: synthEnv.peek(),
-        episodes: Math.max(2, synthEpisodes.peek()),
-        steps: Math.max(4, synthSteps.peek()),
-        resolution: Math.max(16, synthRes.peek()),
-        seed: synthSeed.peek(),
+        episodes: eps,
+        steps,
+        resolution,
+        seed: seedVal,
       });
       synthOpen.set(false);
       selectedId.set(created.id);
@@ -221,7 +313,17 @@ export default function DatasetsTab(props: DatasetsTabProps) {
               ) : (
                 <For each={props.datasets} key={(d) => d.id}>
                   {(d) => (
-                    <tr class="link" class:on={selectedId.get() === d().id} onclick={() => selectedId.set(d().id)}>
+                    <tr
+                      class="link"
+                      class:on={selectedId.get() === d().id}
+                      tabindex={0}
+                      aria-selected={selectedId.get() === d().id}
+                      onclick={() => selectedId.set(d().id)}
+                      onkeydown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedId.set(d().id); }
+                      }}
+                    >
                       <td><span class="name">{d().name}</span></td>
                       <td>{d().env ? <Badge>{d().env}</Badge> : <span class="faint">—</span>}</td>
                       <td class="r num">{`${d().resolution}×${d().resolution}`}</td>
@@ -251,16 +353,43 @@ export default function DatasetsTab(props: DatasetsTabProps) {
           title={`Episode Inspector · ${selectedDataset.get()!.name}`}
           meta={epTotal.get() ? `${num(epTotal.get())} episodes` : undefined}
           actions={() => (
-            episodeOptions.get().length ? (
-              <div class="ep-pick">
-                <Select
-                  id="world-ep-select"
-                  size="sm"
-                  label="Select episode"
-                  value={epId.get()}
-                  options={episodeOptions.get()}
-                  onchange={(v) => epId.set(v)}
-                />
+            episodeOptions.get().length || epTotal.get() > PAGE_SIZE ? (
+              <div class="ep-head-acts">
+                {epTotal.get() > PAGE_SIZE ? (
+                  <div class="ep-pager" role="group" aria-label="Episode pages">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={ChevronLeft}
+                      aria-label="Previous episode page"
+                      disabled={epOffset.get() <= 0 || epLoading.get()}
+                      onclick={() => epOffset.set((o) => Math.max(0, o - PAGE_SIZE))}
+                    />
+                    <span class="ep-page-num num">
+                      {`${epOffset.get() + 1}–${Math.min(epTotal.get(), epOffset.get() + Math.max(episodes.get().length, 1))} / ${num(epTotal.get())}`}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={ChevronRight}
+                      aria-label="Next episode page"
+                      disabled={epOffset.get() + PAGE_SIZE >= epTotal.get() || epLoading.get()}
+                      onclick={() => epOffset.set((o) => o + PAGE_SIZE)}
+                    />
+                  </div>
+                ) : null}
+                {episodeOptions.get().length ? (
+                  <div class="ep-pick">
+                    <Select
+                      id="world-ep-select"
+                      size="sm"
+                      label="Select episode"
+                      value={epId.get()}
+                      options={episodeOptions.get()}
+                      onchange={(v) => epId.set(v)}
+                    />
+                  </div>
+                ) : null}
               </div>
             ) : null
           )}
@@ -342,19 +471,19 @@ export default function DatasetsTab(props: DatasetsTabProps) {
             <Select id="synth-env" label="Environment" value={synthEnv.get()} options={envOptions.get()} onchange={(v) => { synthEnv.set(v); synthName.set(`${v}-synth`); }} />
           </Field>
           <div class="two-col">
-            <Field label="Episodes" for="synth-eps">
-              <Input id="synth-eps" type="number" value={synthEpisodes.get()} oninput={(e) => synthEpisodes.set(Number((e.currentTarget as HTMLInputElement).value) || 64)} />
+            <Field label="Episodes" for="synth-eps" hint="1–10,000">
+              <Input id="synth-eps" type="number" min={1} max={10000} value={synthEpisodes.get()} oninput={(e) => synthEpisodes.set((e.currentTarget as HTMLInputElement).value)} />
             </Field>
-            <Field label="Steps per episode" for="synth-steps">
-              <Input id="synth-steps" type="number" value={synthSteps.get()} oninput={(e) => synthSteps.set(Number((e.currentTarget as HTMLInputElement).value) || 64)} />
+            <Field label="Steps per episode" for="synth-steps" hint="2–4,096">
+              <Input id="synth-steps" type="number" min={2} max={4096} value={synthSteps.get()} oninput={(e) => synthSteps.set((e.currentTarget as HTMLInputElement).value)} />
             </Field>
           </div>
           <div class="two-col">
-            <Field label="Resolution (px)" for="synth-res">
-              <Input id="synth-res" type="number" value={synthRes.get()} oninput={(e) => synthRes.set(Number((e.currentTarget as HTMLInputElement).value) || 64)} />
+            <Field label="Resolution (px)" for="synth-res" hint="32–512, multiple of 8">
+              <Input id="synth-res" type="number" min={32} max={512} step={8} value={synthRes.get()} oninput={(e) => synthRes.set((e.currentTarget as HTMLInputElement).value)} />
             </Field>
-            <Field label="Seed" for="synth-seed">
-              <Input id="synth-seed" type="number" value={synthSeed.get()} oninput={(e) => synthSeed.set(Number((e.currentTarget as HTMLInputElement).value) || 0)} />
+            <Field label="Seed" for="synth-seed" hint="≥ 0">
+              <Input id="synth-seed" type="number" min={0} value={synthSeed.get()} oninput={(e) => synthSeed.set((e.currentTarget as HTMLInputElement).value)} />
             </Field>
           </div>
         </form>
@@ -368,6 +497,9 @@ css`
   .scroll { overflow-x: auto; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
   .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); }
+  .ep-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+  .ep-pager { display: inline-flex; align-items: center; gap: var(--space-1); }
+  .ep-page-num { font-size: var(--type-sm-size); color: var(--text-secondary); padding: 0 var(--space-1); }
   .ep-pick { min-width: 220px; }
   .inspector { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: var(--space-4); align-items: center; }
   .scrubber-stage { display: grid; place-items: center; padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }

@@ -32,9 +32,15 @@ export interface PlaygroundTabProps {
   models: WorldModel[];
   envs: WorldEnvInfo[];
   datasets: WorldDataset[];
+  loading: boolean;
+  error: unknown;
   initialModelId: string | null;
+  onRefresh: () => void;
+  onSelectModel?: (id: string) => void;
   onGoModels?: () => void;
 }
+
+const INTERACTIVE_SELECTOR = 'button, a, [role="button"], [role="tab"], [role="radio"], [role="checkbox"], [role="switch"], summary';
 
 const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
   { value: 'euler', label: 'Euler' },
@@ -75,12 +81,15 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     if (f.realRgba) drawRgbaToCanvas(realCanvas, f.realRgba, f.width, f.height);
   });
 
-  // Live keyboard controls for discrete action spaces (disabled while typing or when keyboard toggle is off)
+  // Live keyboard controls for discrete action spaces (disabled while typing, on interactive controls, or while busy/rollout runs)
   effect(() => {
     if (!st.keyboardActive.get()) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTyping(e)) return;
       if (document.querySelector('dialog[open]')) return;
+      const target = e.target as Element | null;
+      if ((e.key === ' ' || e.key === 'Spacebar' || e.key === 'Enter') && target?.closest(INTERACTIVE_SELECTOR)) return;
+      if (st.busy.peek() || st.cfRunning.peek()) return;
       const space = st.actionSpace.peek();
       if (!space || space.kind !== 'discrete') return;
       const idx = keyToDiscreteAction(e.key, space.names);
@@ -91,6 +100,9 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     window.addEventListener('keydown', onKeyDown);
     onCleanup(() => window.removeEventListener('keydown', onKeyDown));
   });
+
+  const locked = computed(() => st.busy.get() || st.cfRunning.get());
+  const canReset = computed(() => !locked.get() && (st.initMode.get() !== 'dataset' || st.canSeedDataset.get()));
 
   const modelOptions = computed(() =>
     props.models.map((m) => ({ value: m.id, label: m.name })),
@@ -124,7 +136,15 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
 
   return (
     <div class="world-pg" data-world-tab="playground">
-      {!props.models.length ? (
+      {props.error && !props.models.length ? (
+        <Panel pad="none">
+          <ErrorState error={props.error} title="Could not load world models" retry={props.onRefresh} />
+        </Panel>
+      ) : props.loading && !props.models.length ? (
+        <Panel>
+          <p class="muted-note">Loading world models…</p>
+        </Panel>
+      ) : !props.models.length ? (
         <Panel pad="none">
           <EmptyState
             icon={Sparkles}
@@ -144,7 +164,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                 actions={() => (
                   <div class="stage-acts">
                     {st.model.get() ? <Ident value={st.model.get()!.arch} /> : null}
-                    <Button size="sm" icon={RotateCcw} disabled={st.busy.get()} onclick={() => void st.reset()}>Reset</Button>
+                    <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>
                   </div>
                 )}
               >
@@ -213,7 +233,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                       label="World model"
                       value={st.modelId.get()}
                       options={modelOptions.get()}
-                      onchange={(v) => st.modelId.set(v)}
+                      onchange={(v) => { st.modelId.set(v); props.onSelectModel?.(v); }}
                     />
                   </Field>
 
@@ -250,7 +270,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                             label="Environment"
                             value={st.envId.get()}
                             options={envOptions.get()}
-                            onchange={(v) => st.envId.set(v)}
+                            onchange={(v) => st.selectEnv(v)}
                           />
                           <Input
                             size="sm"
@@ -259,7 +279,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                             value={st.seed.get()}
                             oninput={(e) => st.seed.set(Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0))}
                           />
-                          <Button size="sm" onclick={() => void st.reset()}>Apply</Button>
+                          <Button size="sm" disabled={locked.get()} onclick={() => void st.reset()}>Apply</Button>
                         </div>
                       ) : (
                         <div class="init-ds">
@@ -278,9 +298,10 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                               label="Episode"
                               value={st.episodeId.get()}
                               options={episodeOptions.get()}
+                              disabled={st.episodesLoading.get() || !episodeOptions.get().length}
                               onchange={(v) => st.episodeId.set(v)}
                             />
-                            <Button size="sm" onclick={() => void st.reset()}>Seed</Button>
+                            <Button size="sm" disabled={locked.get() || !st.canSeedDataset.get()} onclick={() => void st.reset()}>Seed</Button>
                           </div>
                         </div>
                       )}
@@ -320,7 +341,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                         {(name, idx) => (
                           <Button
                             variant="secondary"
-                            disabled={st.busy.get()}
+                            disabled={locked.get()}
                             onclick={() => void st.step(idx())}
                           >
                             <span class="act-btn">
@@ -362,7 +383,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                         );
                       }}
                     </Index>
-                    <Button variant="primary" icon={Play} disabled={st.busy.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>
+                    <Button variant="primary" icon={Play} disabled={locked.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>
                       Step action
                     </Button>
                   </div>

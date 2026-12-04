@@ -590,8 +590,8 @@ export class MockApi extends MockServer implements Api {
       (now) => this.state.world.tickRun(id, now),
     );
   }
-  worldModels(): Promise<WorldModel[]> { return this.#worldCall('GET /api/world/models', () => this.state.world.models()); }
-  worldModel(id: string): Promise<WorldModel> { return this.#worldCall(`GET /api/world/models/${id}`, () => this.state.world.model(id)); }
+  worldModels(): Promise<WorldModel[]> { return this.#worldCall('GET /api/world/models', () => this.state.world.models(Date.now())); }
+  worldModel(id: string): Promise<WorldModel> { return this.#worldCall(`GET /api/world/models/${id}`, () => this.state.world.model(id, Date.now())); }
   evalWorldModel(id: string, body: WorldEvalRequest = {}): Promise<WorldEvalReport> { return this.#worldCall(`POST /api/world/models/${id}/eval`, () => this.state.world.evalModel(id, body), 260); }
   exportWorldModel(id: string, body: WorldExportSpec): Promise<WorldExportResult> { return this.#worldCall(`POST /api/world/models/${id}/export`, () => this.state.world.exportModel(id, body), 300); }
   worldModelWeights(id: string): Promise<ArrayBuffer> { return Promise.reject(new ApiError(501, 'not_implemented', `Demo world model ${id} has no binary weights file.`, 'Connect to a live folo serve instance to run world models in the browser.')); }

@@ -1,9 +1,9 @@
 // Reactive state controller for the interactive World Playground (Server, Browser WebGPU, and Browser CPU modes).
 import { computed, effect, onCleanup, signal, untrack } from 'fw';
-import { hub } from '$lib/api/index';
+import { hub, type Api } from '$lib/api/index';
 import type {
-  WorldAction, WorldDataset, WorldEnvInfo, WorldEpisodeSummary, WorldModel, WorldOdeSolver, WorldSession,
-  WorldSessionInit,
+  WorldAction, WorldActionSpace, WorldDataset, WorldEnvInfo, WorldEpisodeSummary, WorldModel, WorldOdeSolver,
+  WorldSession, WorldSessionInit,
 } from '$lib/api/types';
 import { BrowserWorldEngine, hasBrowserWorld, hasWebGpu, type WorldInfo } from '$lib/inference/worldBrowser';
 import { defaultCounterfactualActions, formatAction, rgbaToDataUrl } from './worldCanvas';
@@ -37,6 +37,33 @@ export interface PlaygroundStateSources {
 
 const HISTORY_LIMIT = 30;
 
+function actionSpacesCompatible(a: WorldActionSpace, b: WorldActionSpace): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'discrete' && b.kind === 'discrete') return a.names.length === b.names.length;
+  if (a.kind === 'continuous' && b.kind === 'continuous') return a.dim === b.dim;
+  return true;
+}
+
+function fallbackEnvForModel(m: WorldModel): string {
+  if (m.action_space.kind === 'continuous') return 'drive';
+  if (m.action_space.kind === 'discrete' && m.action_space.names.length === 3) return 'breakout';
+  return 'arena';
+}
+
+function pickCompatibleEnv(m: WorldModel, envList: readonly WorldEnvInfo[], dsList: readonly WorldDataset[]): string | null {
+  if (!envList.length) return null;
+  const matchedDs = dsList.find((d) => d.id === m.dataset_id);
+  if (matchedDs?.env) {
+    const dsEnv = envList.find((e) => e.id === matchedDs.env && actionSpacesCompatible(e.action_space, m.action_space));
+    if (dsEnv) return dsEnv.id;
+  }
+  const preferredId = fallbackEnvForModel(m);
+  const preferred = envList.find((e) => e.id === preferredId && actionSpacesCompatible(e.action_space, m.action_space));
+  if (preferred) return preferred.id;
+  const anyCompat = envList.find((e) => actionSpacesCompatible(e.action_space, m.action_space));
+  return anyCompat?.id ?? envList[0]!.id;
+}
+
 export function createPlaygroundState(src: PlaygroundStateSources) {
   const browser = new BrowserWorldEngine();
   const modelId = signal<string>('');
@@ -48,6 +75,8 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   const episodeId = signal<string>('');
   const episodeFrame = signal<number>(0);
   const episodes = signal<WorldEpisodeSummary[]>([]);
+  const episodesDatasetId = signal<string | null>(null);
+  const episodesLoading = signal<boolean>(false);
   const solver = signal<WorldOdeSolver>('euler');
   const denoiseSteps = signal<number>(4);
   const keyboardActive = signal<boolean>(true);
@@ -78,6 +107,11 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   const webgpuAvailable = hasWebGpu();
   let alive = true;
   let sessionSeq = 0;
+  let sessionApi: Api | null = null;
+  let appliedInitialModelId: string | null = null;
+  let lastEnvModelId: string | null = null;
+  let envUserPicked = false;
+  let epLoadSeq = 0;
 
   if (hub.mode !== 'mock') {
     void hasBrowserWorld().then((ok) => { if (alive) wasmWorldReady.set(ok); });
@@ -106,39 +140,43 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     return space ? defaultCounterfactualActions(space) : [];
   });
 
-  // Sync default model & defaults when models/envs arrive
+  const canSeedDataset = computed(() => {
+    const dsId = datasetId.get();
+    const ep = episodeId.get();
+    return !!dsId && !!ep && episodesDatasetId.get() === dsId && episodes.get().some((e) => e.id === ep);
+  });
+
+  function selectEnv(id: string) {
+    envUserPicked = true;
+    envId.set(id);
+  }
+
+  // Apply URL `?model=` once per distinct requested value, and fall back to first model if current disappears
   effect(() => {
     const list = src.models();
     if (!list.length) return;
     const requested = src.initialModelId();
     const cur = untrack(() => modelId.get());
-    if (requested && list.some((m) => m.id === requested) && cur !== requested) {
-      modelId.set(requested);
+    if (requested && requested !== appliedInitialModelId && list.some((m) => m.id === requested)) {
+      appliedInitialModelId = requested;
+      if (cur !== requested) modelId.set(requested);
     } else if (!cur || !list.some((m) => m.id === cur)) {
       modelId.set(list[0]!.id);
     }
   });
 
-  // Keep solver, denoiseSteps, envId, continuous sliders, and counterfactual choices synced to selected model
+  // Keep solver, denoiseSteps, continuous sliders, and counterfactual choices synced to selected model
   effect(() => {
     const m = model.get();
     if (!m) return;
     untrack(() => {
       solver.set(m.solver);
       denoiseSteps.set(m.denoise_steps);
-      const envList = src.envs();
-      const matchedDs = src.datasets().find((d) => d.id === m.dataset_id);
-      if (matchedDs?.env && envList.some((e) => e.id === matchedDs.env)) {
-        envId.set(matchedDs.env);
-      } else if (m.action_space.kind === 'continuous' && envList.some((e) => e.id === 'drive')) {
-        envId.set('drive');
-      } else if (m.action_space.kind === 'discrete' && m.action_space.names.length === 3 && envList.some((e) => e.id === 'breakout')) {
-        envId.set('breakout');
-      } else if (envList.length && !envList.some((e) => e.id === envId.get())) {
-        envId.set(envList[0]!.id);
-      }
+      envUserPicked = false;
+      if (!src.envs().length) envId.set(fallbackEnvForModel(m));
       if (m.action_space.kind === 'continuous') {
-        continuousValues.set(m.action_space.low.map((lo, i) => (lo + (m.action_space.kind === 'continuous' ? m.action_space.high[i]! : 1)) / 2));
+        const sp = m.action_space;
+        continuousValues.set(sp.low.map((lo, i) => (lo + (sp.high[i] ?? 1)) / 2));
       }
       const choices = defaultCounterfactualActions(m.action_space);
       cfSelected.set(choices.slice(0, 3).map((c) => c.id));
@@ -146,39 +184,108 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     });
   });
 
+  // Reactively keep envId compatible with the selected model's action_space as envs/datasets load or model changes
+  effect(() => {
+    const m = model.get();
+    const envList = src.envs();
+    const dsList = src.datasets();
+    if (!m || !envList.length) return;
+    untrack(() => {
+      const curEnv = envId.get();
+      const curEnvObj = envList.find((e) => e.id === curEnv);
+      const curCompat = !!curEnvObj && actionSpacesCompatible(curEnvObj.action_space, m.action_space);
+      if (m.id !== lastEnvModelId || !curCompat || !envUserPicked) {
+        const nextEnv = pickCompatibleEnv(m, envList, dsList);
+        if (nextEnv && nextEnv !== curEnv) envId.set(nextEnv);
+        lastEnvModelId = m.id;
+      }
+    });
+  });
+
+  // Dispose browser engine when returning to server mode; auto-switch dataset initMode to env in browser modes
+  effect(() => {
+    const mode = runOn.get();
+    untrack(() => {
+      if (mode === 'server') {
+        browser.dispose();
+        browserInfo.set(null);
+      } else if (initMode.peek() === 'dataset') {
+        initMode.set('env');
+      }
+    });
+  });
+
   // Keep dataset/episode dropdowns populated when datasets load
   effect(() => {
     const dsList = src.datasets();
-    if (!dsList.length) return;
+    if (!dsList.length) {
+      untrack(() => {
+        if (datasetId.get()) datasetId.set('');
+        episodes.set([]);
+        episodesDatasetId.set(null);
+        episodeId.set('');
+      });
+      return;
+    }
     const cur = untrack(() => datasetId.get());
     if (!cur || !dsList.some((d) => d.id === cur)) datasetId.set(dsList[0]!.id);
   });
 
   effect(() => {
     const dsId = datasetId.get();
-    if (!dsId || initMode.get() !== 'dataset') return;
-    let cancelled = false;
-    void hub.api.worldDatasetEpisodes(dsId, { limit: 30 }).then((page) => {
-      if (cancelled || !alive) return;
-      episodes.set(page.episodes);
-      if (page.episodes.length && !page.episodes.some((e) => e.id === episodeId.peek())) {
-        episodeId.set(page.episodes[0]!.id);
+    const mode = initMode.get();
+    if (!dsId || mode !== 'dataset') {
+      epLoadSeq++;
+      episodesLoading.set(false);
+      if (!dsId) {
+        episodes.set([]);
+        episodesDatasetId.set(null);
+        episodeId.set('');
         episodeFrame.set(0);
       }
-    }, () => {});
+      return;
+    }
+    const seq = ++epLoadSeq;
+    const api = hub.api;
+    let cancelled = false;
+    untrack(() => {
+      episodes.set([]);
+      episodesDatasetId.set(null);
+      episodeId.set('');
+      episodeFrame.set(0);
+      episodesLoading.set(true);
+    });
+    void api.worldDatasetEpisodes(dsId, { limit: 30 }).then(
+      (page) => {
+        if (cancelled || !alive || seq !== epLoadSeq) return;
+        episodes.set(page.episodes);
+        episodesDatasetId.set(dsId);
+        episodeId.set(page.episodes[0]?.id ?? '');
+        episodeFrame.set(0);
+        episodesLoading.set(false);
+      },
+      () => {
+        if (!cancelled && alive && seq === epLoadSeq) episodesLoading.set(false);
+      },
+    );
     return () => { cancelled = true; };
   });
 
   async function closeServerSession() {
     const cur = session.peek();
     if (!cur) return;
+    const api = sessionApi ?? hub.api;
     session.set(null);
-    try { await hub.api.deleteWorldSession(cur.id); } catch { /* ignore */ }
+    sessionApi = null;
+    try { await api.deleteWorldSession(cur.id); } catch { /* ignore */ }
   }
 
-  function currentInit(): WorldSessionInit {
-    if (initMode.peek() === 'dataset' && datasetId.peek() && episodeId.peek()) {
-      return { kind: 'dataset_frame', dataset_id: datasetId.peek(), episode_id: episodeId.peek(), frame: episodeFrame.peek() };
+  function currentInit(allowEnvFallback = false): WorldSessionInit | null {
+    if (initMode.peek() === 'dataset') {
+      if (canSeedDataset.peek()) {
+        return { kind: 'dataset_frame', dataset_id: datasetId.peek(), episode_id: episodeId.peek(), frame: episodeFrame.peek() };
+      }
+      if (!allowEnvFallback) return null;
     }
     return { kind: 'env_seed', env: envId.peek() || 'arena', seed: seed.peek() };
   }
@@ -186,30 +293,47 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   async function startSession(): Promise<void> {
     const m = model.peek();
     if (!m) return;
+    const init = currentInit(true);
+    if (!init) return;
     const seq = ++sessionSeq;
+    const api = hub.api;
     busy.set(true);
     error.set(null);
+    cfRunning.set(false);
     cfBranches.set([]);
     cfError.set(null);
     try {
       const mode = runOn.peek();
       if (mode === 'server') {
+        browser.dispose();
+        browserInfo.set(null);
         await closeServerSession();
-        const created = await hub.api.createWorldSession({
+        if (!alive || seq !== sessionSeq) return;
+        const created = await api.createWorldSession({
           model_id: m.id,
-          init: currentInit(),
+          init,
           denoise_steps: denoiseSteps.peek(),
           solver: solver.peek(),
           seed: seed.peek(),
           format: 'url',
         });
         if (!alive || seq !== sessionSeq) {
-          void hub.api.deleteWorldSession(created.id).catch(() => {});
+          void api.deleteWorldSession(created.id).catch(() => {});
           return;
         }
-        const url = created.frame.url ? await hub.api.worldFrameUrl(created.frame.url) : null;
-        if (!alive || seq !== sessionSeq) return;
+        let url: string | null;
+        try {
+          url = created.frame.url ? await api.worldFrameUrl(created.frame.url) : null;
+        } catch (e) {
+          void api.deleteWorldSession(created.id).catch(() => {});
+          throw e;
+        }
+        if (!alive || seq !== sessionSeq) {
+          void api.deleteWorldSession(created.id).catch(() => {});
+          return;
+        }
         session.set(created);
+        sessionApi = api;
         browserInfo.set(null);
         frame.set({ url, rgba: null, realRgba: null, width: created.frame.width, height: created.frame.height });
         stepCount.set(created.step);
@@ -220,16 +344,16 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         rewardHistory.set([]);
       } else {
         await closeServerSession();
+        if (!alive || seq !== sessionSeq) return;
         await browser.load({
           modelId: m.id,
-          download: () => hub.api.worldModelWeights(m.id),
+          download: (sig) => api.worldModelWeights(m.id, sig),
           backend: mode,
           solver: solver.peek(),
           denoiseSteps: denoiseSteps.peek(),
           seed: seed.peek(),
         });
         if (!alive || seq !== sessionSeq) return;
-        const init = currentInit();
         const env = init.kind === 'env_seed' ? init.env : (envId.peek() || 'arena');
         const rgba = browser.resetEnv(env, seed.peek());
         const info = browser.info;
@@ -264,17 +388,23 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   });
 
   async function reset(): Promise<void> {
+    if (busy.peek() || cfRunning.peek()) return;
+    const init = currentInit(false);
+    if (!init) return;
     const mode = runOn.peek();
     const s = session.peek();
     if (mode === 'server' && s) {
+      const seq = sessionSeq;
+      const api = sessionApi ?? hub.api;
       busy.set(true);
       error.set(null);
       cfBranches.set([]);
+      cfError.set(null);
       try {
-        const next = await hub.api.resetWorldSession(s.id, { init: currentInit(), seed: seed.peek(), format: 'url' });
-        if (!alive) return;
-        const url = next.frame.url ? await hub.api.worldFrameUrl(next.frame.url) : null;
-        if (!alive) return;
+        const next = await api.resetWorldSession(s.id, { init, seed: seed.peek(), format: 'url' });
+        if (!alive || seq !== sessionSeq) return;
+        const url = next.frame.url ? await api.worldFrameUrl(next.frame.url) : null;
+        if (!alive || seq !== sessionSeq) return;
         session.set(next);
         frame.set({ url, rgba: null, realRgba: null, width: next.frame.width, height: next.frame.height });
         stepCount.set(next.step);
@@ -284,9 +414,9 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         latencyHistory.set([]);
         rewardHistory.set([]);
       } catch (e) {
-        if (alive) error.set(e);
+        if (alive && seq === sessionSeq) error.set(e);
       } finally {
-        if (alive) busy.set(false);
+        if (alive && seq === sessionSeq) busy.set(false);
       }
       return;
     }
@@ -294,24 +424,30 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   }
 
   async function step(action: WorldAction): Promise<void> {
-    if (busy.peek()) return;
+    if (busy.peek() || cfRunning.peek()) return;
     const mode = runOn.peek();
+    if (mode === 'server' && !session.peek()) {
+      await startSession();
+      return;
+    }
+    const seq = sessionSeq;
+    const api = sessionApi ?? hub.api;
     busy.set(true);
     error.set(null);
     try {
       if (mode === 'server') {
         const s = session.peek();
-        if (!s) { busy.set(false); await startSession(); return; }
-        const res = await hub.api.stepWorldSession(s.id, {
+        if (!s) return;
+        const res = await api.stepWorldSession(s.id, {
           action,
           steps: 1,
           solver: solver.peek(),
           denoise_steps: denoiseSteps.peek(),
           format: 'url',
         });
-        if (!alive) return;
-        const url = res.frame.url ? await hub.api.worldFrameUrl(res.frame.url) : null;
-        if (!alive) return;
+        if (!alive || seq !== sessionSeq) return;
+        const url = res.frame.url ? await api.worldFrameUrl(res.frame.url) : null;
+        if (!alive || seq !== sessionSeq) return;
         frame.set({ url, rgba: null, realRgba: null, width: res.frame.width, height: res.frame.height });
         stepCount.set(res.step);
         lastReward.set(res.reward);
@@ -321,7 +457,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         if (res.reward !== null) rewardHistory.set((h) => [...h, res.reward!].slice(-HISTORY_LIMIT));
       } else {
         const res = await browser.step(action, { solver: solver.peek(), denoiseSteps: denoiseSteps.peek() });
-        if (!alive) return;
+        if (!alive || seq !== sessionSeq) return;
         frame.set({ url: null, rgba: res.rgba, realRgba: res.realRgba, width: res.width, height: res.height });
         stepCount.set(res.step);
         lastReward.set(res.reward);
@@ -331,9 +467,9 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         if (res.reward !== null) rewardHistory.set((h) => [...h, res.reward!].slice(-HISTORY_LIMIT));
       }
     } catch (e) {
-      if (alive) error.set(e);
+      if (alive && seq === sessionSeq) error.set(e);
     } finally {
-      if (alive) busy.set(false);
+      if (alive && seq === sessionSeq) busy.set(false);
     }
   }
 
@@ -345,7 +481,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   }
 
   async function runCounterfactuals(): Promise<void> {
-    if (cfRunning.peek()) return;
+    if (busy.peek() || cfRunning.peek()) return;
     const space = actionSpace.peek();
     if (!space) return;
     const choices = counterfactualChoices.peek();
@@ -354,6 +490,8 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     if (!active.length) return;
     const horizon = Math.max(1, Math.min(8, cfHorizon.peek()));
     const branches = active.map((c) => Array.from({ length: horizon }, () => c.action));
+    const seq = sessionSeq;
+    const api = sessionApi ?? hub.api;
 
     cfRunning.set(true);
     cfError.set(null);
@@ -361,19 +499,20 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       if (runOn.peek() === 'server') {
         const s = session.peek();
         if (!s) return;
-        const res = await hub.api.rolloutWorldSession(s.id, {
+        const res = await api.rolloutWorldSession(s.id, {
           branches,
           solver: solver.peek(),
           denoise_steps: denoiseSteps.peek(),
           seed: seed.peek(),
           format: 'url',
         });
-        if (!alive) return;
+        if (!alive || seq !== sessionSeq) return;
         const views: CounterfactualBranchView[] = [];
         for (let i = 0; i < res.branches.length; i++) {
           const b = res.branches[i]!;
           const c = active[i]!;
-          const urls = await Promise.all(b.frames.map((f) => (f.url ? hub.api.worldFrameUrl(f.url) : Promise.resolve(''))));
+          const urls = await Promise.all(b.frames.map((f) => (f.url ? api.worldFrameUrl(f.url) : Promise.resolve(''))));
+          if (!alive || seq !== sessionSeq) return;
           const cumReward = b.rewards && b.rewards.length ? b.rewards.reduce((acc, v) => acc + v, 0) : null;
           views.push({
             index: b.index,
@@ -384,12 +523,12 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
             anyDone: !!b.dones?.some(Boolean),
           });
         }
-        if (!alive) return;
+        if (!alive || seq !== sessionSeq) return;
         cfBranches.set(views);
         cfLatencyMs.set(res.latency_ms);
       } else {
         const res = await browser.rollout(branches, { solver: solver.peek(), denoiseSteps: denoiseSteps.peek() });
-        if (!alive) return;
+        if (!alive || seq !== sessionSeq) return;
         cfBranches.set(res.branches.map((b, i) => {
           const c = active[i]!;
           const nums = b.rewards.filter((v): v is number => v !== null);
@@ -405,21 +544,23 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         cfLatencyMs.set(res.latencyMs);
       }
     } catch (e) {
-      if (alive) cfError.set(e);
+      if (alive && seq === sessionSeq) cfError.set(e);
     } finally {
-      if (alive) cfRunning.set(false);
+      if (alive && seq === sessionSeq) cfRunning.set(false);
     }
   }
 
   onCleanup(() => {
     alive = false;
     sessionSeq++;
+    epLoadSeq++;
     void closeServerSession();
     browser.dispose();
   });
 
   return {
-    modelId, model, actionSpace, runOn, initMode, envId, seed, datasetId, episodeId, episodeFrame, episodes,
+    modelId, model, actionSpace, runOn, initMode, envId, selectEnv, seed, datasetId, episodeId, episodeFrame, episodes,
+    episodesLoading, canSeedDataset,
     solver, denoiseSteps, keyboardActive, session, browserInfo, browserPhase: () => browser.phase,
     frame, stepCount, lastReward, lastDone, lastLatencyMs, fps, latencyHistory, rewardHistory,
     continuousValues, busy, error,

@@ -1,10 +1,21 @@
 // @vitest-environment happy-dom
 // Component and end-to-end route tests for `#/world` (World Models & Interactive World Playground).
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, type WorldEventHandlers } from '$lib/api/client';
+import { MockApi } from '$lib/api/mock';
+import { FEATURE_WORLD_MODELS, type WorldExportResult, type WorldStepResponse } from '$lib/api/types';
 import {
   btn, chooseOpt, click, fireKey, openRoute, q, qa, stubDialogEnv, submitForm, teardownRoute, textOf, typeIn, until,
 } from './routeTestHarness.testing';
+import Playground from './Playground';
 import World from './World';
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
 
 afterEach(teardownRoute);
 
@@ -120,5 +131,256 @@ describe('World Models route (#/world)', () => {
     click(btn(breakoutRow, 'Playground'));
     await until(() => q('[data-world-tab="playground"] canvas', target), 'switched to playground');
     expect(q<HTMLSelectElement>('#world-model-select', target)?.value).toBe('wm_breakout_n');
+  });
+
+  it('Playground tab: deletes superseded server session during worldFrameUrl and ignores stale step results', async () => {
+    const api = new MockApi('normal', 0);
+    const origCreate = api.createWorldSession.bind(api);
+    const origFrameUrl = api.worldFrameUrl.bind(api);
+    const origStep = api.stepWorldSession.bind(api);
+    const origDelete = api.deleteWorldSession.bind(api);
+
+    const createdIds: string[] = [];
+    const deletedIds: string[] = [];
+    const firstFrameGate = deferred<void>();
+    let gatedFirstFrame = false;
+    const stepGate = deferred<WorldStepResponse>();
+
+    api.createWorldSession = async (body) => {
+      const s = await origCreate(body);
+      createdIds.push(s.id);
+      return s;
+    };
+    api.worldFrameUrl = async (url) => {
+      const resolved = await origFrameUrl(url);
+      if (!gatedFirstFrame) {
+        gatedFirstFrame = true;
+        await firstFrameGate.promise;
+      }
+      return resolved;
+    };
+    api.deleteWorldSession = async (id) => {
+      deletedIds.push(id);
+      return origDelete(id);
+    };
+    api.stepWorldSession = async (id, body) => {
+      const res = await origStep(id, body);
+      return stepGate.promise.then(() => res);
+    };
+
+    const { target } = openRoute('/world', () => <World />, { api });
+    await until(() => createdIds.length === 1 && gatedFirstFrame, 'initial session created while worldFrameUrl pending');
+    const firstSessionId = createdIds[0]!;
+
+    // Switch model BEFORE first session's worldFrameUrl resolves -> resolving it MUST delete firstSessionId, not leak it
+    const modelSel = q<HTMLSelectElement>('#world-model-select', target)!;
+    chooseOpt(modelSel, 'wm_breakout_n');
+    await until(() => createdIds.length === 2 && !q<HTMLButtonElement>('[aria-label="Discrete actions"] button', target)?.disabled, 'second session ready');
+    firstFrameGate.resolve();
+    await until(() => deletedIds.includes(firstSessionId), 'superseded first session deleted after pending worldFrameUrl');
+
+    // Start a slow step on session 2, then switch to session 3 before it settles
+    const actionBtn = qa<HTMLButtonElement>('[aria-label="Discrete actions"] button', target)[0]!;
+    click(actionBtn);
+    chooseOpt(modelSel, 'wm_arena_s');
+    await until(() => createdIds.length === 3 && !q<HTMLButtonElement>('[aria-label="Discrete actions"] button', target)?.disabled, 'third session ready');
+
+    // Resolve stale step from session 2: step counter on session 3 MUST remain 0
+    stepGate.resolve({
+      session_id: createdIds[1]!, step: 99, frame: { index: 99, width: 64, height: 64, url: '' },
+      reward: 1, done: false, latency_ms: 10,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const stepVal = () => textOf(qa('[aria-label="Live rollout telemetry"] .stat .value', target)[0]);
+    expect(stepVal()).toBe('0');
+    expect(deletedIds).toContain(firstSessionId);
+    expect(deletedIds).toContain(createdIds[1]!);
+  });
+
+  it('Playground tab: does not hijack Space on focused interactive buttons, shows all discrete CF choices, and renders ErrorState on models load failure', async () => {
+    const api = new MockApi('normal', 0);
+    const { target } = openRoute('/world', () => <World />, { api });
+    await until(() => q('[aria-label="Discrete actions"] button:not([disabled])', target), 'playground ready');
+
+    // All 5 arena discrete actions appear in the counterfactual picker (default 3 selected)
+    const chips = qa<HTMLButtonElement>('.cf-chip', target);
+    expect(chips.length).toBe(5);
+    expect(chips.filter((c) => c.getAttribute('aria-pressed') === 'true').length).toBe(3);
+
+    // Space key targeted at a focused button MUST NOT fire a world step
+    const stepVal = () => textOf(qa('[aria-label="Live rollout telemetry"] .stat .value', target)[0]);
+    const resetBtn = btn(target, 'Reset');
+    resetBtn.focus();
+    fireKey(resetBtn, ' ');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(stepVal()).toBe('0');
+
+    // Failed GET /api/world/models shows ErrorState with Retry instead of EmptyState
+    const errApi = new MockApi('normal', 0);
+    errApi.worldModels = async () => { throw new ApiError(500, 'internal', 'World catalog unavailable'); };
+    const { target: errTarget } = openRoute('/world', () => <World />, { api: errApi });
+    await until(() => textOf(errTarget).includes('Could not load world models'), 'models error state');
+    expect(textOf(errTarget)).not.toContain('No world models available');
+    expect(btn(errTarget, 'Retry')).toBeTruthy();
+  });
+
+  it('Runs tab: newly created run receives live SSE before list refresh and switching runs clears stale errors/samples', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    const origRuns = api.worldRuns.bind(api);
+    const origEvents = api.worldRunEvents.bind(api);
+    const origMetrics = api.worldRunMetrics.bind(api);
+
+    let holdRefresh = false;
+    const refreshGate = deferred<void>();
+    const handlersByRun = new Map<string, WorldEventHandlers>();
+
+    api.worldRuns = async () => {
+      if (holdRefresh) await refreshGate.promise;
+      return origRuns();
+    };
+    api.worldRunEvents = (id, h) => {
+      handlersByRun.set(id, h);
+      return origEvents(id, h);
+    };
+    api.worldRunMetrics = async (id) => {
+      if (id === 'wrun_drive_done') throw new ApiError(500, 'metrics_err', 'Drive metrics failed');
+      return origMetrics(id);
+    };
+
+    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    await until(() => q('[data-world-run-detail]', target), 'initial run detail');
+
+    // Switch to drive run (triggers metrics error), then switch back -> error clears immediately
+    const driveRow = qa('tbody tr', target).find((tr) => textOf(tr).includes('drive-world-n'))!;
+    click(driveRow);
+    await until(() => textOf(target).includes('Could not load run metrics'), 'metrics error shown');
+    const liveRow = qa('tbody tr', target).find((tr) => textOf(tr).includes('arena-world-n-live'))!;
+    click(liveRow);
+    await until(() => !textOf(target).includes('Could not load run metrics'), 'metrics error cleared on switch');
+
+    // Create a new run while worldRuns() refresh is held back -> live SSE still updates activeRun!
+    holdRefresh = true;
+    click(btn(target, 'New World Run'));
+    await until(() => q('dialog[open]', target), 'create dialog');
+    typeIn(q<HTMLInputElement>('#wrun-name', target)!, 'sse-early-run');
+    await submitForm(q('dialog[open]', target)!);
+
+    let createdId = '';
+    await until(() => {
+      for (const id of handlersByRun.keys()) {
+        if (!['wrun_arena_live', 'wrun_arena_done', 'wrun_drive_done'].includes(id)) { createdId = id; return true; }
+      }
+      return false;
+    }, 'SSE subscribed for newly created run');
+
+    handlersByRun.get(createdId)?.step?.({
+      epoch: 3, step: 48, lr: 0.0003, loss: { flow: 0.12, reward: 0.02, done: 0, total: 0.14 },
+      samples_per_s: 190, eta_s: 60, steps_per_epoch: 16, epochs: 40,
+    });
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('3 / 40'), 'live SSE updated epoch before list refresh');
+    refreshGate.resolve();
+  });
+
+  it('Datasets tab: switches datasets without stale episode 404, validates synthetic bounds, and paginates >40 episodes', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    const origEpisode = api.worldEpisode.bind(api);
+    const requestedPairs: string[] = [];
+    let failFirstEp = true;
+    api.worldEpisode = async (dsId, epId) => {
+      requestedPairs.push(`${dsId}:${epId}`);
+      if (failFirstEp && dsId === 'wds_arena') {
+        failFirstEp = false;
+        throw new ApiError(500, 'ep_boom', 'Transient episode load failure');
+      }
+      return origEpisode(dsId, epId);
+    };
+
+    const { target } = openRoute('/world?tab=datasets', () => <World />, { api });
+    await until(() => textOf(target).includes('Could not load episode'), 'initial episode error');
+
+    // Switch to breakout dataset: previous error MUST clear and no stale arena episode requested for breakout
+    const breakoutRow = qa('tbody tr', target).find((tr) => textOf(tr).includes('breakout-64'))!;
+    click(breakoutRow);
+    await until(() => q('[data-episode-inspector]', target), 'breakout episode loaded');
+    expect(textOf(target)).not.toContain('Could not load episode');
+
+    // Episode pagination controls appear because mock dataset has 60 episodes (> 40 page size)
+    const nextPageBtn = q<HTMLButtonElement>('button[aria-label="Next episode page"]', target)!;
+    expect(nextPageBtn).toBeTruthy();
+    expect(nextPageBtn.disabled).toBe(false);
+    click(nextPageBtn);
+    await until(() => textOf(target).includes('41–60 / 60'), 'second episode page');
+
+    // Synthetic dataset validation rejects < 32 px resolution and > 128 MiB budget without calling API
+    const createSpy = vi.spyOn(api, 'createSyntheticWorldDataset');
+    click(btn(target, 'Generate Synthetic'));
+    await until(() => q('dialog[open]', target), 'synth dialog');
+    typeIn(q<HTMLInputElement>('#synth-res', target)!, '16');
+    await submitForm(q('dialog[open]', target)!);
+    expect(textOf(q('dialog[open]', target))).toContain('multiple of 8 between 32 and 512');
+    expect(createSpy).not.toHaveBeenCalled();
+
+    typeIn(q<HTMLInputElement>('#synth-res', target)!, '512');
+    typeIn(q<HTMLInputElement>('#synth-eps', target)!, '500');
+    typeIn(q<HTMLInputElement>('#synth-steps', target)!, '100');
+    await submitForm(q('dialog[open]', target)!);
+    expect(textOf(q('dialog[open]', target))).toContain('128 MiB');
+    expect(createSpy).not.toHaveBeenCalled();
+  });
+
+  it('Models tab: disables weights download in mock mode, isolates export dialog across model switches, and formats negative delta PSNR', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    const origModels = api.worldModels.bind(api);
+    const exportA = deferred<WorldExportResult>();
+    api.worldModels = async () => {
+      const list = await origModels();
+      if (list[0]?.eval) list[0].eval.copy_last_delta_psnr = -1.23;
+      return list;
+    };
+    api.exportWorldModel = async (id, body) => {
+      if (id === 'wm_arena_s') return exportA.promise;
+      return { path: `D:/folo/exports/${id}-${body.format}.folo`, bytes: 1234, format: body.format ?? 'folo-f16' };
+    };
+
+    const { target } = openRoute('/world?tab=models', () => <World />, { api });
+    await until(() => q('[data-world-eval-report]', target), 'eval report');
+
+    // Negative copy_last_delta_psnr must not render "+-1.23 dB"
+    const reportText = textOf(q('[data-world-eval-report]', target));
+    expect(reportText).toContain('-1.23 dB vs copy-last');
+    expect(reportText).not.toContain('+-1.23');
+
+    // Weights download renders as disabled <button> (not <a href>) in mock mode
+    const dlBtn = q<HTMLButtonElement>('button[aria-label="Download arena-world-s-best weights"]', target)!;
+    expect(dlBtn).toBeTruthy();
+    expect(dlBtn.tagName).toBe('BUTTON');
+    expect(dlBtn.disabled).toBe(true);
+    expect(q('a[aria-label="Download arena-world-s-best weights"]', target)).toBeNull();
+
+    // Start export for Model A, close and switch export dialog to Model B -> Model A's result MUST NOT appear under Model B
+    click(q<HTMLButtonElement>('button[aria-label="Export arena-world-s-best"]', target)!);
+    await until(() => q('dialog[open]', target), 'export dialog A');
+    click(btn(q('dialog[open]', target)!, 'Export'));
+    click(btn(q('dialog[open]', target)!, 'Close'));
+
+    click(q<HTMLButtonElement>('button[aria-label="Export breakout-world-n"]', target)!);
+    await until(() => textOf(q('dialog[open]', target)).includes('Export breakout-world-n'), 'export dialog B');
+
+    exportA.resolve({ path: 'D:/folo/exports/STALE-MODEL-A.folo', bytes: 9999, format: 'folo-f16' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(textOf(q('dialog[open]', target))).not.toContain('STALE-MODEL-A.folo');
+  });
+
+  it('Playground route renders PhoneSections link to #/world when world_models feature is active and omits it otherwise', async () => {
+    const { target } = openRoute('/playground', () => <Playground />, { api: 'normal', features: [FEATURE_WORLD_MODELS] });
+    await until(() => q('nav[aria-label="Playground and world models"]', target), 'phone sections shown on Playground');
+    expect(q('nav[aria-label="Playground and world models"] a[href="#/world"]', target)).toBeTruthy();
+
+    const { target: noWorldTarget } = openRoute('/playground', () => <Playground />, { api: 'no-world', features: [] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(q('nav[aria-label="Playground and world models"]', noWorldTarget)).toBeNull();
   });
 });

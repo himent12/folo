@@ -108,8 +108,9 @@ describe('MockApi world models', () => {
 
     const s2 = await api.stepWorldSession(sess.id, { action: 2, steps: 1 });
     expect(s2.step).toBe(2);
+    const liveDataUrlBefore = await api.worldFrameUrl(s2.frame.url!);
 
-    // Counterfactual rollout MUST NOT advance the live session
+    // Counterfactual rollout MUST NOT advance the live session OR replace the live session's current frame
     const rollout = await api.rolloutWorldSession(sess.id, { branches: [[1, 1, 1], [3, 3, 3], [4, 4, 4]] });
     expect(rollout.start_step).toBe(2);
     expect(rollout.branches.length).toBe(3);
@@ -117,12 +118,28 @@ describe('MockApi world models', () => {
 
     const after = await api.worldSession(sess.id);
     expect(after.step).toBe(2);
+    expect(after.frame.index).toBe(s2.frame.index);
+    expect(after.frame.url).toBe(s2.frame.url);
+    expect(await api.worldFrameUrl(after.frame.url!)).toBe(liveDataUrlBefore);
 
     const reset = await api.resetWorldSession(sess.id, { seed: 99 });
     expect(reset.step).toBe(0);
 
     await api.deleteWorldSession(sess.id);
     await expect(api.worldSession(sess.id)).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('publishes a WorldModel into the mock catalog when a simulated run completes', async () => {
+    const api = new MockApi('normal', 0);
+    const created = await api.createWorldRun({ dataset_id: 'wds_arena', name: 'finish-fast', arch: 'folo-world-n', epochs: 1 });
+    expect(created.status).toBe('completed');
+    expect(created.model_id).toBeTruthy();
+
+    const models = await api.worldModels();
+    const published = models.find((m) => m.id === created.model_id);
+    expect(published).toBeDefined();
+    expect(published?.run_id).toBe(created.id);
+    expect(published?.name).toBe('finish-fast-best');
   });
 });
 

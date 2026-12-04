@@ -139,7 +139,7 @@ export { hasWebGpu };
 
 export interface LoadWorldRequest {
   modelId: string;
-  download: () => Promise<ArrayBuffer>;
+  download: (signal?: AbortSignal) => Promise<ArrayBuffer>;
   backend: Backend;
   precision?: WorldPrecisionChoice;
   solver?: WorldOdeSolver;
@@ -154,6 +154,9 @@ export class BrowserWorldEngine {
   #handle: FoloWorldHandle | null = null;
   #key: string | null = null;
   #loadSeq = 0;
+  #loadCtrl: AbortController | null = null;
+  #activeOps = new Set<FoloWorldHandle>();
+  #pendingFree = new Set<FoloWorldHandle>();
 
   constructor(private readonly loadModule: () => Promise<WorldWasmModule> = loadWorldWasm) {}
 
@@ -161,10 +164,39 @@ export class BrowserWorldEngine {
   get info(): WorldInfo | null { return this.#info.get(); }
   get active(): FoloWorldHandle | null { return this.#handle; }
 
+  #isHandleLive(handle: FoloWorldHandle): boolean {
+    return this.#handle === handle && !this.#pendingFree.has(handle);
+  }
+
+  #beginOp(handle: FoloWorldHandle): void {
+    if (this.#activeOps.has(handle) || this.#pendingFree.has(handle)) {
+      throw new Error('Browser world model operation already in progress.');
+    }
+    this.#activeOps.add(handle);
+  }
+
+  #endOp(handle: FoloWorldHandle): void {
+    this.#activeOps.delete(handle);
+    if (this.#pendingFree.delete(handle)) {
+      try { handle.free(); } catch { /* ignore */ }
+    }
+  }
+
+  #releaseHandle(handle: FoloWorldHandle): void {
+    if (this.#activeOps.has(handle)) {
+      this.#pendingFree.add(handle);
+      return;
+    }
+    try { handle.free(); } catch { /* ignore */ }
+  }
+
   async load(req: LoadWorldRequest): Promise<FoloWorldHandle> {
+    const seq = ++this.#loadSeq;
+    this.#loadCtrl?.abort();
+    this.#loadCtrl = null;
     const precision = req.precision ?? 'auto';
     const key = `${req.modelId}|${req.backend}|${precision}`;
-    if (this.#handle && this.#key === key) {
+    if (this.#handle && this.#key === key && !this.#activeOps.has(this.#handle)) {
       if (req.solver || req.denoiseSteps !== undefined) {
         this.#handle.setSampleConfig({ solver: req.solver, denoiseSteps: req.denoiseSteps });
         this.#info.set(this.#handle.info());
@@ -172,112 +204,150 @@ export class BrowserWorldEngine {
       this.#phase.set('ready');
       return this.#handle;
     }
-    const seq = ++this.#loadSeq;
-    this.#phase.set('runtime');
-    const mod = await this.loadModule();
-    if (seq !== this.#loadSeq) throw new DOMException('Superseded', 'AbortError');
-    if (typeof mod.FoloWorld?.load !== 'function') {
-      this.#phase.set('idle');
-      throw new ApiError(501, 'world_wasm_unsupported', NO_WORLD_WASM, `Rebuild folo-wasm with ${BUILD_WASM_HINT}.`);
+    const ctrl = new AbortController();
+    this.#loadCtrl = ctrl;
+    try {
+      this.#phase.set('runtime');
+      const mod = await this.loadModule();
+      if (seq !== this.#loadSeq) throw new DOMException('Superseded', 'AbortError');
+      if (typeof mod.FoloWorld?.load !== 'function') {
+        throw new ApiError(501, 'world_wasm_unsupported', NO_WORLD_WASM, `Rebuild folo-wasm with ${BUILD_WASM_HINT}.`);
+      }
+      this.#phase.set('weights');
+      const buf = await req.download(ctrl.signal);
+      if (seq !== this.#loadSeq) throw new DOMException('Superseded', 'AbortError');
+      this.#phase.set('compile');
+      const world = await mod.FoloWorld.load(new Uint8Array(buf), {
+        backend: req.backend,
+        precision,
+        solver: req.solver,
+        denoiseSteps: req.denoiseSteps,
+        seed: req.seed ?? 0,
+      });
+      if (seq !== this.#loadSeq) {
+        world.free();
+        throw new DOMException('Superseded', 'AbortError');
+      }
+      this.#freeCurrent();
+      this.#handle = world;
+      this.#key = key;
+      this.#info.set(world.info());
+      this.#phase.set('ready');
+      return world;
+    } catch (err) {
+      if (seq === this.#loadSeq) this.#phase.set('idle');
+      throw err;
+    } finally {
+      if (this.#loadCtrl === ctrl) this.#loadCtrl = null;
     }
-    this.#phase.set('weights');
-    const buf = await req.download();
-    if (seq !== this.#loadSeq) throw new DOMException('Superseded', 'AbortError');
-    this.#phase.set('compile');
-    const world = await mod.FoloWorld.load(new Uint8Array(buf), {
-      backend: req.backend,
-      precision,
-      solver: req.solver,
-      denoiseSteps: req.denoiseSteps,
-      seed: req.seed ?? 0,
-    });
-    if (seq !== this.#loadSeq) {
-      world.free();
-      throw new DOMException('Superseded', 'AbortError');
-    }
-    this.#freeCurrent();
-    this.#handle = world;
-    this.#key = key;
-    this.#info.set(world.info());
-    this.#phase.set('ready');
-    return world;
   }
 
   resetEnv(envId: string, seed = 0): Uint8Array {
-    if (!this.#handle) throw new Error('No browser world model loaded.');
-    const rgba = this.#handle.resetEnv(envId, seed);
-    this.#info.set(this.#handle.info());
+    const handle = this.#handle;
+    if (!handle) throw new Error('No browser world model loaded.');
+    if (this.#activeOps.has(handle)) throw new Error('Browser world model operation already in progress.');
+    const rgba = handle.resetEnv(envId, seed);
+    this.#info.set(handle.info());
     return rgba;
   }
 
   resetRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number, seed = 0): void {
-    if (!this.#handle) throw new Error('No browser world model loaded.');
-    this.#handle.resetRgba(rgba, width, height, seed);
-    this.#info.set(this.#handle.info());
+    const handle = this.#handle;
+    if (!handle) throw new Error('No browser world model loaded.');
+    if (this.#activeOps.has(handle)) throw new Error('Browser world model operation already in progress.');
+    handle.resetRgba(rgba, width, height, seed);
+    this.#info.set(handle.info());
   }
 
   async step(action: WorldAction, options?: WorldStepOptions): Promise<WorldStepJsResult> {
-    if (!this.#handle) throw new Error('No browser world model loaded.');
-    return this.#handle.step(action, options);
+    const handle = this.#handle;
+    if (!handle) throw new Error('No browser world model loaded.');
+    this.#beginOp(handle);
+    try {
+      const res = await handle.step(action, options);
+      if (!this.#isHandleLive(handle)) throw new DOMException('Disposed', 'AbortError');
+      return res;
+    } finally {
+      this.#endOp(handle);
+    }
   }
 
   setSampleConfig(options: WorldStepOptions): void {
-    if (!this.#handle) return;
-    this.#handle.setSampleConfig(options);
-    this.#info.set(this.#handle.info());
+    const handle = this.#handle;
+    if (!handle || this.#activeOps.has(handle)) return;
+    handle.setSampleConfig(options);
+    this.#info.set(handle.info());
   }
 
   fork(): number {
-    if (!this.#handle) throw new Error('No browser world model loaded.');
-    return this.#handle.fork();
+    const handle = this.#handle;
+    if (!handle) throw new Error('No browser world model loaded.');
+    if (this.#activeOps.has(handle)) throw new Error('Browser world model operation already in progress.');
+    return handle.fork();
   }
 
-  restore(handle: number): void {
-    if (!this.#handle) throw new Error('No browser world model loaded.');
-    this.#handle.restore(handle);
+  restore(snap: number): void {
+    const handle = this.#handle;
+    if (!handle) throw new Error('No browser world model loaded.');
+    if (this.#activeOps.has(handle)) throw new Error('Browser world model operation already in progress.');
+    handle.restore(snap);
   }
 
-  dropSnapshot(handle: number): void {
-    this.#handle?.dropSnapshot(handle);
+  dropSnapshot(snap: number): void {
+    this.#handle?.dropSnapshot(snap);
   }
 
   /** Runs counterfactual branches using O(1) `fork()`/`restore()` without mutating the live session state. */
   async rollout(branches: WorldAction[][], options?: WorldStepOptions): Promise<{ branches: BrowserRolloutBranch[]; latencyMs: number }> {
-    if (!this.#handle) throw new Error('No browser world model loaded.');
-    const snap = this.#handle.fork();
+    const handle = this.#handle;
+    if (!handle) throw new Error('No browser world model loaded.');
+    this.#beginOp(handle);
+    const snap = handle.fork();
     const t0 = performance.now();
     const out: BrowserRolloutBranch[] = [];
     try {
       for (let i = 0; i < branches.length; i++) {
-        this.#handle.restore(snap);
+        if (!this.#isHandleLive(handle)) throw new DOMException('Disposed', 'AbortError');
+        handle.restore(snap);
         const frames: { width: number; height: number; rgba: Uint8Array }[] = [];
         const rewards: (number | null)[] = [];
         const dones: (boolean | null)[] = [];
         for (const action of branches[i]!) {
-          const res = await this.#handle.step(action, options);
+          if (!this.#isHandleLive(handle)) throw new DOMException('Disposed', 'AbortError');
+          const res = await handle.step(action, options);
+          if (!this.#isHandleLive(handle)) throw new DOMException('Disposed', 'AbortError');
           frames.push({ width: res.width, height: res.height, rgba: res.rgba });
           rewards.push(res.reward);
           dones.push(res.done);
         }
         out.push({ index: i, frames, rewards, dones });
       }
-      this.#handle.restore(snap);
+      return { branches: out, latencyMs: performance.now() - t0 };
     } finally {
-      this.#handle.dropSnapshot(snap);
+      try {
+        if (this.#isHandleLive(handle)) {
+          try { handle.restore(snap); } catch { /* ignore */ }
+        }
+      } finally {
+        try { handle.dropSnapshot(snap); } catch { /* ignore */ }
+        this.#endOp(handle);
+      }
     }
-    return { branches: out, latencyMs: performance.now() - t0 };
   }
 
   #freeCurrent(): void {
-    if (this.#handle) {
-      try { this.#handle.free(); } catch { /* ignore */ }
+    const handle = this.#handle;
+    if (handle) {
       this.#handle = null;
       this.#key = null;
+      this.#releaseHandle(handle);
     }
   }
 
   dispose(): void {
     this.#loadSeq++;
+    this.#loadCtrl?.abort();
+    this.#loadCtrl = null;
     this.#freeCurrent();
     this.#info.set(null);
     this.#phase.set('idle');

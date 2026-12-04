@@ -38,6 +38,31 @@ export interface RunsTabProps {
 }
 
 const ACTIVE_STATUS = new Set(['queued', 'running', 'stopping']);
+const TERMINAL_STATUS = new Set(['completed', 'failed', 'stopped']);
+type ResolvedSample = { sample: WorldSample; src: string };
+
+function mergeSteps(existing: WorldStep[], incoming: WorldStep[]): WorldStep[] {
+  const byStep = new Map<number, WorldStep>();
+  for (const s of incoming) byStep.set(s.step, s);
+  for (const s of existing) byStep.set(s.step, s);
+  return [...byStep.values()].sort((a, b) => a.step - b.step);
+}
+
+function mergeEpochs(existing: WorldEpoch[], incoming: WorldEpoch[]): WorldEpoch[] {
+  const byEpoch = new Map<number, WorldEpoch>();
+  for (const e of incoming) byEpoch.set(e.epoch, e);
+  for (const e of existing) byEpoch.set(e.epoch, e);
+  return [...byEpoch.values()].sort((a, b) => a.epoch - b.epoch);
+}
+
+function mergeSamples(existing: ResolvedSample[], incoming: ResolvedSample[]): ResolvedSample[] {
+  const byId = new Map<string, ResolvedSample>();
+  for (const s of incoming) byId.set(s.sample.sample_id, s);
+  for (const s of existing) byId.set(s.sample.sample_id, s);
+  return [...byId.values()]
+    .sort((a, b) => b.sample.epoch - a.sample.epoch || a.sample.sample_id.localeCompare(b.sample.sample_id))
+    .slice(0, 4);
+}
 const ARCH_OPTIONS: { value: WorldArch; label: string }[] = [
   { value: 'folo-world-n', label: 'folo-world-n' },
   { value: 'folo-world-s', label: 'folo-world-s' },
@@ -72,14 +97,40 @@ export default function RunsTab(props: RunsTabProps) {
   const createBusy = signal(false);
   const createErr = signal<string | null>(null);
 
-  // Auto-select first run & default dataset
+  // Auto-select first run & default dataset (without clobbering a freshly created run before list refresh finishes)
   effect(() => {
     const cur = untrack(() => selectedId.get());
-    if (props.runs.length && (!cur || !props.runs.some((r) => r.id === cur))) {
-      selectedId.set(props.runs[0]!.id);
-    } else if (!props.runs.length && cur) {
+    const live = untrack(() => liveRun.get());
+    if (props.runs.length) {
+      if (!cur || (!props.runs.some((r) => r.id === cur) && live?.id !== cur)) {
+        selectedId.set(props.runs[0]!.id);
+      }
+    } else if (cur && live?.id !== cur) {
       selectedId.set(null);
     }
+  });
+
+  // Sync fresh list snapshots (e.g. model_id or terminal status) into liveRun without regressing live SSE progress
+  effect(() => {
+    const id = selectedId.get();
+    if (!id) return;
+    const fromList = props.runs.find((r) => r.id === id);
+    if (!fromList) return;
+    untrack(() => {
+      liveRun.set((cur) => {
+        if (!cur || cur.id !== id) return fromList;
+        const best = (fromList.best?.val_psnr_1step ?? -Infinity) > (cur.best?.val_psnr_1step ?? -Infinity) ? fromList.best : cur.best;
+        return {
+          ...fromList,
+          step: Math.max(fromList.step, cur.step),
+          epoch: Math.max(fromList.epoch, cur.epoch),
+          best,
+          status: TERMINAL_STATUS.has(cur.status) && !TERMINAL_STATUS.has(fromList.status) ? cur.status : fromList.status,
+          error: fromList.error ?? cur.error,
+          model_id: fromList.model_id ?? cur.model_id,
+        };
+      });
+    });
   });
 
   effect(() => {
@@ -89,73 +140,123 @@ export default function RunsTab(props: RunsTabProps) {
     }
   });
 
-  // Subscribe to selected run SSE + fetch history & filmstrip samples
+  // Subscribe to selected run SSE BEFORE fetching history/samples, and merge + re-sync on reconnect
   effect(() => {
     const id = selectedId.get();
+    steps.set([]);
+    epochs.set([]);
+    samples.set([]);
+    detailErr.set(null);
     if (!id) {
-      liveRun.set(null); steps.set([]); epochs.set([]); samples.set([]); detailErr.set(null);
+      liveRun.set(null);
       return;
     }
-    const base = untrack(() => props.runs.find((r) => r.id === id) ?? null);
+    const fromProps = untrack(() => props.runs.find((r) => r.id === id) ?? null);
+    const curLive = untrack(() => liveRun.get());
+    const base = fromProps ?? (curLive?.id === id ? curLive : null);
     liveRun.set(base);
-    detailErr.set(null);
     let closed = false;
-    const ctrl = new AbortController();
+    let fetchCtrl: AbortController | null = null;
+    const api = hub.api;
 
-    const loadSamples = async (list: WorldSample[]) => {
+    const loadSamples = async (list: WorldSample[], sig: AbortSignal) => {
       const resolved = await Promise.all(list.map(async (s) => ({
         sample: s,
-        src: await hub.api.worldFrameUrl(s.filmstrip_url),
+        src: await api.worldFrameUrl(s.filmstrip_url),
       })));
-      if (!closed) samples.set(resolved);
+      if (!closed && !sig.aborted) {
+        samples.set((prev) => mergeSamples(prev, resolved));
+      }
     };
 
-    void Promise.all([
-      hub.api.worldRunMetrics(id, ctrl.signal),
-      hub.api.worldRunSamples(id, ctrl.signal).catch(() => ({ epoch: 0, samples: [] as WorldSample[] })),
-    ]).then(
-      ([metrics, samp]) => {
-        if (closed) return;
-        steps.set(metrics.steps);
-        epochs.set(metrics.epochs);
-        void loadSamples(samp.samples);
-      },
-      (e) => { if (!closed) detailErr.set(e); },
-    );
+    const syncRun = (includeStatus: boolean) => {
+      fetchCtrl?.abort();
+      const ctrl = new AbortController();
+      fetchCtrl = ctrl;
+      const sig = ctrl.signal;
+      void Promise.all([
+        api.worldRunMetrics(id, sig),
+        api.worldRunSamples(id, sig).catch(() => ({ epoch: 0, samples: [] as WorldSample[] })),
+        includeStatus ? api.worldRun(id, sig).catch(() => null) : Promise.resolve<WorldRun | null>(null),
+      ]).then(
+        ([metrics, samp, fetchedRun]) => {
+          if (closed || sig.aborted) return;
+          detailErr.set(null);
+          steps.set((prev) => mergeSteps(prev, metrics.steps));
+          epochs.set((prev) => mergeEpochs(prev, metrics.epochs));
+          void loadSamples(samp.samples, sig);
+          if (fetchedRun) {
+            const prev = liveRun.peek();
+            const becameTerminal = TERMINAL_STATUS.has(fetchedRun.status) && prev?.status !== fetchedRun.status;
+            const gainedModel = !!fetchedRun.model_id && prev?.model_id !== fetchedRun.model_id;
+            liveRun.set((cur) => {
+              if (!cur || cur.id !== id) return fetchedRun;
+              const best = (fetchedRun.best?.val_psnr_1step ?? -Infinity) > (cur.best?.val_psnr_1step ?? -Infinity) ? fetchedRun.best : cur.best;
+              return {
+                ...fetchedRun,
+                step: Math.max(fetchedRun.step, cur.step),
+                epoch: Math.max(fetchedRun.epoch, cur.epoch),
+                best,
+              };
+            });
+            if (becameTerminal || gainedModel) props.onRefresh();
+          }
+        },
+        (e) => {
+          if (!closed && !sig.aborted) detailErr.set(e);
+        },
+      );
+    };
 
-    const unsub = hub.api.worldRunEvents(id, {
+    // Subscribe FIRST so SSE frames arriving while history is in flight are captured and merged
+    const unsub = api.worldRunEvents(id, {
       status: (ev) => {
         if (closed) return;
-        liveRun.set((cur) => (cur ? { ...cur, status: ev.status, error: ev.error, ...(ev.epochs ? { epochs: ev.epochs } : {}), ...(ev.steps_per_epoch ? { steps_per_epoch: ev.steps_per_epoch } : {}) } : cur));
+        const prevStatus = liveRun.peek()?.status;
+        liveRun.set((cur) => (cur ? {
+          ...cur,
+          status: ev.status,
+          error: ev.error,
+          ...(ev.epochs ? { epochs: ev.epochs } : {}),
+          ...(ev.steps_per_epoch ? { steps_per_epoch: ev.steps_per_epoch } : {}),
+        } : cur));
+        if (TERMINAL_STATUS.has(ev.status) && prevStatus !== ev.status) {
+          props.onRefresh();
+        }
       },
       step: (s) => {
         if (closed) return;
-        steps.set((prev) => (prev.length && prev[prev.length - 1]!.step >= s.step ? prev : [...prev, s]));
-        liveRun.set((cur) => (cur ? { ...cur, step: s.step, epoch: s.epoch, eta_s: s.eta_s } : cur));
+        steps.set((prev) => mergeSteps([s], prev));
+        liveRun.set((cur) => (cur ? { ...cur, step: Math.max(cur.step, s.step), epoch: Math.max(cur.epoch, s.epoch), eta_s: s.eta_s } : cur));
       },
       epoch: (ep) => {
         if (closed) return;
-        epochs.set((prev) => (prev.length && prev[prev.length - 1]!.epoch >= ep.epoch ? prev : [...prev, ep]));
+        epochs.set((prev) => mergeEpochs([ep], prev));
         liveRun.set((cur) => {
           if (!cur) return cur;
           const prevBest = cur.best?.val_psnr_1step ?? -Infinity;
           const nextBest = ep.val_psnr_1step !== null && ep.val_psnr_1step > prevBest
             ? { epoch: ep.epoch, val_psnr_1step: ep.val_psnr_1step, val_ssim_1step: ep.val_ssim_1step, acs_acc: ep.acs_acc }
             : cur.best;
-          return { ...cur, epoch: ep.epoch, best: nextBest };
+          return { ...cur, epoch: Math.max(cur.epoch, ep.epoch), best: nextBest };
         });
       },
       sample: (s) => {
         if (closed) return;
-        void hub.api.worldFrameUrl(s.filmstrip_url).then((src) => {
-          if (!closed) samples.set((prev) => [{ sample: s, src }, ...prev.filter((x) => x.sample.sample_id !== s.sample_id)].slice(0, 4));
+        void api.worldFrameUrl(s.filmstrip_url).then((src) => {
+          if (!closed) samples.set((prev) => mergeSamples([{ sample: s, src }], prev));
         }, () => {});
+      },
+      reconnect: () => {
+        if (!closed) syncRun(true);
       },
     });
 
+    syncRun(!base);
+
     onCleanup(() => {
       closed = true;
-      ctrl.abort();
+      fetchCtrl?.abort();
       unsub();
     });
   });
@@ -210,6 +311,7 @@ export default function RunsTab(props: RunsTabProps) {
       });
       createOpen.set(false);
       formName.set('');
+      liveRun.set(created);
       selectedId.set(created.id);
       props.onRefresh();
       toast.success(`Started world run ${created.name}.`);
@@ -235,7 +337,7 @@ export default function RunsTab(props: RunsTabProps) {
     // page-level: table row action
     try {
       await hub.api.deleteWorldRun(r.id);
-      if (selectedId.peek() === r.id) selectedId.set(null);
+      if (selectedId.peek() === r.id) { liveRun.set(null); selectedId.set(null); }
       props.onRefresh();
       toast.info(`Deleted world run ${r.name}.`);
     } catch (err) {
@@ -293,7 +395,17 @@ export default function RunsTab(props: RunsTabProps) {
               ) : (
                 <For each={props.runs} key={(r) => r.id}>
                   {(r) => (
-                    <tr class="link" class:on={selectedId.get() === r().id} onclick={() => selectedId.set(r().id)}>
+                    <tr
+                      class="link"
+                      class:on={selectedId.get() === r().id}
+                      tabindex={0}
+                      aria-selected={selectedId.get() === r().id}
+                      onclick={() => selectedId.set(r().id)}
+                      onkeydown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedId.set(r().id); }
+                      }}
+                    >
                       <td><span class="name">{r().name}</span></td>
                       <td><StatusBadge plain run={r()} /></td>
                       <td class="hide-md"><Ident value={r().config.arch} /></td>
