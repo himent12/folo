@@ -147,7 +147,7 @@ impl FlowWorldModel {
         let cond_dim = spec.cond_dim;
 
         let in_conv = Conv2d::try_new(Conv2dConfig::new(config.in_channels(), ch[0], 3).padding(1), rng)?;
-        let cond_embed = CondEmbed::new(spec.time_dim, cond_dim, &config.action, rng)?;
+        let cond_embed = CondEmbed::new(spec.time_dim, cond_dim, config.context_len, &config.action, rng)?;
 
         let mut down_levels = Vec::with_capacity(4);
         for level in 0..4 {

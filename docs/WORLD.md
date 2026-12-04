@@ -48,13 +48,16 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   `SpatialCodec` trait so latent-space VAEs or tokenizers drop in without rewriting the ODE loop.
 - **Joint conditioning (`CondEmbed`):** Encodes flow time `t` and context noise level `tau` (each scaled
   by `1000.0`) via `folo_nn::SinusoidalTimeEmbedding` (precomputed `"freqs"` buffers — zero GPU uploads
-  during forward) plus two-layer GELU MLPs, summed with the action encoder:
-  - *Discrete:* `Embedding(num_actions + 1, cond_dim)` initialised at `std = 0.5` to match sinusoidal
-    MLP scale; index `num_actions` is the classifier-free guidance (CFG) null token.
-  - *Continuous:* `Linear(dim + 1, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`; a trailing
-    conditioning-present flag (`1.0` for real actions, `0.0` for unconditional CFG dropout) keeps genuine
-    zero actions distinct from dropped conditioning. Callers may pass either `[B, dim]` (implicitly
-    conditioned) or `[B, dim + 1]` (explicit `[action, cond_flag]`).
+  during forward) plus two-layer GELU MLPs, summed with the `context_len`-step action-history encoder
+  (`slot_dim = max(cond_dim / context_len, 16)`):
+  - *Discrete:* `Embedding(num_actions + 1, slot_dim)` initialised at `std = 0.5` followed by
+    `Linear(context_len * slot_dim, cond_dim)`; index `num_actions` is the CFG / missing-history null token.
+    Accepts `[B, L]` (full action history `[a_{t-L+1}..a_t]`) or `[B]` / `[B, 1]` (left-padded with null
+    tokens on-device).
+  - *Continuous:* `Linear(dim + 1, slot_dim) -> GELU -> flatten -> Linear(context_len * slot_dim, cond_dim)`;
+    a trailing per-step conditioning-present flag (`1.0` real action, `0.0` CFG dropout or absent pre-reset
+    history) keeps genuine zero actions distinct from dropped conditioning. Accepts `[B, L, dim]`,
+    `[B, L, dim + 1]`, `[B, dim]`, or `[B, dim + 1]`.
   The sum passes through a 2-layer GELU fusion MLP to produce `cond [B, cond_dim]`.
 - **AdaGN residual blocks (`AdaGnResBlock`):**
   `GroupNorm -> GELU -> Conv3x3 -> GroupNorm -> FiLM(AdaGN, zero-init) -> GELU -> Conv3x3 + skip`
@@ -68,10 +71,11 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   flow directly to the last context frame `c_last` rather than white noise, and the UNet only models the
   noise-free physical transition `x1 - c_last` instead of pushing raw i.i.d. Gaussian noise through
   `GroupNorm -> GELU`.
-- **Optional symlog reward & done head (`RewardDoneHead`):** Taps `mid.res1`, applies global average
-  pooling over `(H/8, W/8)`, concatenates `cond`, and predicts `reward_symlog [B, 1]` and
-  `done_logits [B, 2]` (`[running, done]`) through separate linear heads (so each output is a distinct
-  contiguous GPU buffer under `ForwardPlans::run_many`). Scalar and tensor `symlog` / `symexp` helpers
+- **Optional symlog reward & done head (`RewardDoneHead`):** Taps `mid.res1`, concatenates **both** global
+  average pooling and global max pooling over `(H/8, W/8)` (preserving localized small-object events such as
+  collisions or pickups) with `cond`, and predicts `reward_symlog [B, 1]` and `done_logits [B, 2]`
+  (`[running, done]`) through separate linear heads (so each output is a distinct contiguous GPU buffer
+  under `ForwardPlans::run_many`). Scalar and tensor `symlog` / `symexp` helpers
   (`sign(x) * ln(1 + |x|)` and `sign(y) * (exp(|y|) - 1)`) compress multi-order reward scales.
 - **Activation checkpointing:** Setting `WorldModelConfig::grad_checkpoint = true` wraps every
   `AdaGnResBlock` and `BottleneckAttnBlock` in `folo_nn::checkpoint_module` during training.
@@ -83,30 +87,36 @@ Parameter counts measured with `context_len = 4`, `image_size = [64, 64]`, `Disc
 
 | scale | `folo.arch` | channels `[c0, c1, c2, c3]` | blocks/level | attn layers | heads | `time_dim` | `cond_dim` | GN groups | params |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| `TinyTest` | `folo-world-tiny` | `[16, 32, 64, 64]` | 1 | 1 | 2 | 32 | 64 | 4 | 821,587 |
-| `Nano` | `folo-world-n` | `[32, 64, 128, 256]` | 1 | 1 | 4 | 64 | 128 | 8 | 7,976,355 |
-| `Small` | `folo-world-s` | `[64, 128, 192, 256]` | 2 | 1 | 4 | 128 | 256 | 8 | 16,272,259 |
-| `Medium` | `folo-world-m` | `[96, 192, 256, 384]` | 2 | 2 | 6 | 128 | 384 | 8 | 35,246,563 |
+| `TinyTest` | `folo-world-tiny` | `[16, 32, 64, 64]` | 1 | 1 | 2 | 32 | 64 | 4 | 825,267 |
+| `Nano` | `folo-world-n` | `[64, 96, 128, 192]` | 1 | 1 | 4 | 64 | 128 | 8 | 5,861,827 |
+| `Small` | `folo-world-s` | `[64, 128, 192, 256]` | 2 | 1 | 4 | 128 | 256 | 8 | 16,336,131 |
+| `Medium` | `folo-world-m` | `[96, 192, 256, 384]` | 2 | 2 | 6 | 128 | 384 | 8 | 35,391,523 |
 
 ## Rectified Flow objective (`FlowObjective`)
 
 Given clean target frame `x1 [B, 3, H, W]` and stacked context `c [B, 3 * L, H, W]` in `[-1, 1]`:
 
-1. **Logit-normal flow time:** Sample `u ~ N(mu, sigma^2)` (`default mu = 0.0, sigma = 1.0`) and map
-   `t = clamp(sigmoid(u), 1e-4, 0.95)`.
+1. **Shifted logit-normal + boundary flow time:** With probability `t_zero_prob` (default `0.15`), set
+   `t = 0.0` so step-0 of 1-step and few-step Euler rollouts is densely supervised; otherwise sample
+   `u ~ N(mu, sigma^2)` (default `mu = -0.4, sigma = 1.0`) and map `t = clamp(sigmoid(u), 1e-4, 0.95)`.
 2. **Linear interpolant & velocity target:** Sample `z0 ~ N(0, I)` on device via Philox
    (`Tensor::randn_on`), form `x_t = (1 - t) * z0 + t * x1`, and target `v* = x1 - z0`.
-3. **Context noise augmentation:** With probability `context_noise_prob` (default `0.5`), sample
-   `tau ~ U(0, min(cfg.max_context_noise, model.max_context_noise))` and corrupt the context
-   `c_tilde = (1 - tau) * c + tau * eps_c`; otherwise `tau = 0`. Conditioning on `tau` prevents
-   autoregressive rollout drift when predicted frames replace ground-truth frames.
-4. **CFG action dropout:** With probability `cfg_drop_prob` (default `0.1`), replace the discrete
-   action with the null token `num_actions` (or zero out continuous action coordinates and set the trailing
-   conditioning flag to `0.0`, keeping real zero actions distinct).
+3. **Context noise augmentation:** With probability `context_noise_prob` (default `0.15`), sample
+   `tau ~ U(0, min(cfg.max_context_noise, model.max_context_noise))` (default `max_context_noise = 0.10`)
+   and corrupt the context `c_tilde = (1 - tau) * c + tau * eps_c`; otherwise `tau = 0`. Conditioning on
+   `tau` prevents autoregressive rollout drift without degrading clean-context sprite detail.
+4. **CFG action dropout:** With probability `cfg_drop_prob` (default `0.1`), replace all `L` action history
+   slots with the discrete null token `num_actions` (or zero out continuous action coordinates and set the
+   trailing conditioning flags to `0.0`, keeping real zero actions distinct). Padded start-of-episode slots
+   also receive null tokens via `SequenceBatch::step_mask`.
 5. **Losses (computed in `F32` with autocast disabled):**
-   - Velocity MSE: `mean((v_pred - v*)^2)`
-   - Optional symlog reward MSE: `reward_loss_weight * mean((r_pred - symlog(r_target))^2)`
-   - Optional 2-class terminal CE: `done_loss_weight * mean(-log_softmax(done_logits)[y_done])`
+   - Balanced `x1`-space flow MSE (`x1_loss_weighting = true`, default):
+     `mean(((v_pred - v*) * (1 - t))^2)` (`== mean((x1_hat - x1)^2)`), eliminating the `1 / (1 - t)^2`
+     (up to 400×) gradient skew near `t = 0.95` while keeping unweighted velocity MSE selectable via
+     `x1_loss_weighting = false`.
+   - Optional symlog reward MSE: `reward_loss_weight * mean((r_pred - symlog(r_target))^2)` (default `0.05`).
+   - Optional positive-weighted 2-class terminal CE: `done_loss_weight` (default `0.02`) with
+     `done_pos_weight` (default `4.0`) on the rare `Terminated` class.
 
 ## Training recipe (`WorldTrainer`)
 
@@ -170,34 +180,34 @@ For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `f
 ## Benchmarks (RTX 4080 SUPER)
 
 Measured with `cargo bench -p folo-world --bench rollout` on **NVIDIA GeForce RTX 4080 SUPER**
-(Vulkan, `shader_f16 = true`), `folo-world-n` (7,976,355 params) at **64×64**, `context_len = 4`,
-`batch = 1`, 30 timed steps after 4 warmup steps (with `ForwardPlans::run_many` achieving 30/30 plan
-replays in every mode):
+(Vulkan, `shader_f16 = true`), `folo-world-n` (5,861,827 params, `[64, 96, 128, 192]`) at **64×64**,
+`context_len = 4`, `batch = 1`, 30 timed steps after 4 warmup steps (with `ForwardPlans::run_many`
+achieving 30/30 plan replays including the device-resident action-history ring shift in every mode):
 
 | precision & solver | mode | ms / step | interactive FPS | `ForwardPlans` replays |
 |---|---|---:|---:|---:|
-| F32 1-step Euler | eager | 1.379 | 724.9 | 0/30 |
-| F32 1-step Euler | `ForwardPlans` | **1.168** | **856.4** | 30/30 |
-| F32 3-step Euler | eager | 3.520 | 284.1 | 0/30 |
-| F32 3-step Euler | `ForwardPlans` | **3.420** | **292.4** | 30/30 |
-| F32 2-step Midpoint | eager | 4.716 | 212.0 | 0/30 |
-| F32 2-step Midpoint | `ForwardPlans` | **4.646** | **215.2** | 30/30 |
-| F16 1-step Euler | eager | 1.453 | 688.1 | 0/30 |
-| F16 1-step Euler | `ForwardPlans` | **1.291** | **774.4** | 30/30 |
-| F16 3-step Euler | eager | 3.938 | 254.0 | 0/30 |
-| F16 3-step Euler | `ForwardPlans` | **3.793** | **263.6** | 30/30 |
-| F16 2-step Midpoint | eager | 6.118 | 163.5 | 0/30 |
-| F16 2-step Midpoint | `ForwardPlans` | **5.084** | **196.7** | 30/30 |
+| F32 1-step Euler | eager | 1.562 | 640.3 | 0/30 |
+| F32 1-step Euler | `ForwardPlans` | **1.575** | **634.8** | 30/30 |
+| F32 3-step Euler | eager | 4.460 | 224.2 | 0/30 |
+| F32 3-step Euler | `ForwardPlans` | **4.332** | **230.8** | 30/30 |
+| F32 2-step Midpoint | eager | 5.890 | 169.8 | 0/30 |
+| F32 2-step Midpoint | `ForwardPlans` | **5.782** | **172.9** | 30/30 |
+| F16 1-step Euler | eager | 1.587 | 630.0 | 0/30 |
+| F16 1-step Euler | `ForwardPlans` | **1.542** | **648.6** | 30/30 |
+| F16 3-step Euler | eager | 4.770 | 209.6 | 0/30 |
+| F16 3-step Euler | `ForwardPlans` | **4.684** | **213.5** | 30/30 |
+| F16 2-step Midpoint | eager | 6.350 | 157.5 | 0/30 |
+| F16 2-step Midpoint | `ForwardPlans` | **6.233** | **160.4** | 30/30 |
 
 ## CPU CI convergence gate
 
 `crates/folo-world/tests/convergence.rs` trains `folo-world-tiny` deterministically from scratch on
-synthetic 32×32 `arena` episodes in **< 5 s** on CPU and evaluates it via
+synthetic 32×32 `arena` episodes in **~5 s** on CPU and evaluates it via
 `folo_bench::world::evaluate_world_entry("arena", ...)`:
 
-- Flow loss drops by ~45% (`0.0971 -> 0.0537`),
-- 2-step rollout PSNR reaches `19.27 dB` vs copy-last `18.64 dB` (`copy_last_delta_psnr = +0.63 dB > 0`),
-- Counterfactual action sensitivity reaches `acs_accuracy = 1.0` (`>= 0.5`) with `acs_divergence = 0.0111 > 0`.
+- `x1`-space flow loss drops by ~36% (`0.0313 -> 0.0201`),
+- 2-step rollout PSNR reaches `19.34 dB` vs copy-last `18.64 dB` (`copy_last_delta_psnr = +0.70 dB > 0`),
+- Counterfactual action sensitivity reaches `acs_accuracy = 0.75` (`>= 0.5`) with `acs_divergence = 0.0051 > 0`.
 
 ## Further reading
 

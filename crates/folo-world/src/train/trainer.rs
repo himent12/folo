@@ -790,20 +790,34 @@ fn unpack_batch(
     let mut ctx = Tensor::from_vec(ctx_buf, [b, 3 * l, h, w])?;
     let mut x1 = Tensor::from_vec(x1_buf, [b, 3, h, w])?;
     let mut act = match cfg.action {
-        WorldActionConfig::Discrete { .. } => {
-            let mut a = Vec::with_capacity(b);
+        WorldActionConfig::Discrete { num_actions } => {
+            let null_idx = num_actions as u32;
+            let mut a = Vec::with_capacity(b * l);
             for bi in 0..b {
-                a.push(batch.actions_discrete[bi * steps + act_step]);
+                for slot in 0..l {
+                    let idx = bi * steps + slot;
+                    let valid = slot == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    a.push(if valid { batch.actions_discrete[idx] } else { null_idx });
+                }
             }
-            Tensor::from_vec(a, [b])?
+            Tensor::from_vec(a, [b, l])?
         }
         WorldActionConfig::Continuous { dim } => {
-            let mut a = Vec::with_capacity(b * dim);
+            let mut a = Vec::with_capacity(b * l * (dim + 1));
             for bi in 0..b {
-                let off = (bi * steps + act_step) * dim;
-                a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
+                for slot in 0..l {
+                    let idx = bi * steps + slot;
+                    let valid = slot == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    if valid {
+                        let off = idx * dim;
+                        a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
+                        a.push(1.0);
+                    } else {
+                        a.extend(std::iter::repeat_n(0.0f32, dim + 1));
+                    }
+                }
             }
-            Tensor::from_vec(a, [b, dim])?
+            Tensor::from_vec(a, [b, l, dim + 1])?
         }
     };
 

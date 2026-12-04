@@ -103,7 +103,7 @@ impl WorldScale {
                 groups: 4,
             },
             Self::Nano => WorldScaleSpec {
-                channels: [32, 64, 128, 256],
+                channels: [64, 96, 128, 192],
                 blocks_per_level: 1,
                 attn_layers: 1,
                 attn_heads: 4,

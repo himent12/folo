@@ -16,96 +16,157 @@ use crate::error::{Result, WorldError};
 /// Scale factor mapping unit flow/noise scalars `[0, 1]` to `[0, 1000]` before sinusoidal encoding.
 const TIME_SCALE: f32 = 1000.0;
 
-/// Action encoder branch inside [`CondEmbed`].
+/// Action encoder branch inside [`CondEmbed`], supporting full `context_len`-step action history
+/// (`[B, L]` discrete or `[B, L, dim]` / `[B, L, dim + 1]` continuous) as well as single-action
+/// inputs (`[B]` or `[B, dim]` / `[B, dim + 1]`, left-padded with null tokens on-device).
 pub enum ActionEncoder {
-    /// Discrete action lookup table `[num_actions + 1, cond_dim]` (index `num_actions` is the CFG null token).
+    /// Discrete action lookup table `[num_actions + 1, slot_dim]` + projection `Linear(L * slot_dim, cond_dim)`
+    /// (index `num_actions` is the CFG / missing-history null token).
     Discrete {
-        /// Token embedding table.
+        /// Per-step token embedding table.
         emb: Embedding,
+        /// Temporal concatenation projection (`context_len * slot_dim -> cond_dim`).
+        proj: Linear,
         /// Number of valid discrete actions (null token index).
         num_actions: usize,
+        /// Number of action history slots `L == context_len`.
+        context_len: usize,
+        /// Embedding width per action slot.
+        slot_dim: usize,
     },
-    /// Continuous action MLP `Linear(dim + 1, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`.
+    /// Continuous action encoder `Linear(dim + 1, slot_dim) -> GELU -> flatten(L * slot_dim) -> Linear(L * slot_dim, cond_dim)`.
     ///
-    /// The extra trailing feature is a conditioning-present flag (`1.0` for real actions, `0.0` for
-    /// classifier-free guidance null conditioning), keeping genuine zero actions distinct from dropped CFG.
+    /// The extra trailing feature per step is a conditioning-present flag (`1.0` for real actions, `0.0` for
+    /// CFG dropout or absent pre-reset history), keeping genuine zero actions distinct from dropped conditioning.
     Continuous {
-        /// First linear projection (`dim + 1 -> cond_dim`).
+        /// Per-step projection (`dim + 1 -> slot_dim`).
         fc1: Linear,
-        /// Second linear projection (`cond_dim -> cond_dim`).
+        /// Temporal fusion projection (`context_len * slot_dim -> cond_dim`).
         fc2: Linear,
-        /// Expected continuous action dimension (without the trailing CFG flag).
+        /// Expected continuous action dimension (without the trailing conditioning flag).
         dim: usize,
+        /// Number of action history slots `L == context_len`.
+        context_len: usize,
+        /// Per-step hidden width.
+        slot_dim: usize,
     },
 }
 
 impl ActionEncoder {
-    /// Construct an action encoder matching `cfg`.
-    pub fn new(cfg: &WorldActionConfig, cond_dim: usize, rng: &mut Rng) -> Result<Self> {
+    /// Construct an action encoder matching `cfg` across `context_len` temporal action slots.
+    pub fn new(cfg: &WorldActionConfig, cond_dim: usize, context_len: usize, rng: &mut Rng) -> Result<Self> {
         cfg.validate()?;
+        if context_len == 0 {
+            return Err(WorldError::Invalid("ActionEncoder: context_len must be >= 1".into()));
+        }
+        let slot_dim = (cond_dim / context_len).max(16);
+        let flat_dim = context_len * slot_dim;
         Ok(match *cfg {
             WorldActionConfig::Discrete { num_actions } => {
                 // Match the O(1) scale of the sinusoidal time/tau MLP outputs so action conditioning
                 // receives immediate, balanced gradients alongside flow time `t`.
-                let weight = folo_nn::init::normal([num_actions + 1, cond_dim], 0.5, rng).requires_grad_();
+                let weight = folo_nn::init::normal([num_actions + 1, slot_dim], 0.5, rng).requires_grad_();
                 let emb = Embedding::from_tensor(weight)?;
-                Self::Discrete { emb, num_actions }
+                let proj = Linear::new(flat_dim, cond_dim, true, rng);
+                Self::Discrete { emb, proj, num_actions, context_len, slot_dim }
             }
             WorldActionConfig::Continuous { dim } => {
-                let fc1 = Linear::new(dim + 1, cond_dim, true, rng);
-                let fc2 = Linear::new(cond_dim, cond_dim, true, rng);
-                Self::Continuous { fc1, fc2, dim }
+                let fc1 = Linear::new(dim + 1, slot_dim, true, rng);
+                let fc2 = Linear::new(flat_dim, cond_dim, true, rng);
+                Self::Continuous { fc1, fc2, dim, context_len, slot_dim }
             }
         })
     }
 
     /// Encode `action` into `[B, cond_dim]`.
     ///
-    /// For continuous action spaces, accepts either `[B, dim]` (implicitly conditioned, appending a `1.0`
-    /// flag on-device) or `[B, dim + 1]` (explicit `[action, cond_flag]` for CFG dropout/unconditional eval).
+    /// - Discrete: accepts `[B, L]` (full action history ending with the current action) or `[B]` / `[B, 1]`
+    ///   (single current action, left-padded on-device with `L - 1` null tokens `num_actions`).
+    /// - Continuous: accepts `[B, L, dim]`, `[B, L, dim + 1]`, `[B, dim]`, or `[B, dim + 1]` (single-step
+    ///   inputs are left-padded on-device with `L - 1` unconditioned `[0..0, 0.0]` slots).
     pub fn forward(&self, action: &Tensor, batch: usize) -> Result<Tensor> {
         match self {
-            Self::Discrete { emb, num_actions } => {
+            Self::Discrete { emb, proj, num_actions, context_len, slot_dim } => {
                 if !matches!(action.dtype(), DType::U32 | DType::I64) {
                     return Err(WorldError::Invalid(format!(
                         "discrete action must have dtype U32 or I64, got {}",
                         action.dtype()
                     )));
                 }
-                let flat = match action.dims() {
-                    [b] if *b == batch => action.clone(),
-                    [b, 1] if *b == batch => action.reshape([batch])?,
+                let seq = match action.dims() {
+                    [b, l] if *b == batch && *l == *context_len => action.clone(),
+                    [b] if *b == batch => {
+                        let cur = action.reshape([batch, 1])?;
+                        if *context_len == 1 {
+                            cur
+                        } else {
+                            let pad = Tensor::full_with(
+                                [batch, context_len - 1],
+                                *num_actions as f64,
+                                cur.dtype(),
+                                cur.device(),
+                            )?;
+                            Tensor::cat(&[pad, cur], 1)?
+                        }
+                    }
+                    [b, 1] if *b == batch => {
+                        if *context_len == 1 {
+                            action.clone()
+                        } else {
+                            let pad = Tensor::full_with(
+                                [batch, context_len - 1],
+                                *num_actions as f64,
+                                action.dtype(),
+                                action.device(),
+                            )?;
+                            Tensor::cat(&[pad, action.clone()], 1)?
+                        }
+                    }
                     dims => {
                         return Err(WorldError::Invalid(format!(
-                            "discrete action must have shape [{batch}] or [{batch}, 1], got {dims:?} (num_actions={num_actions})"
+                            "discrete action must have shape [{batch}, {context_len}], [{batch}], or [{batch}, 1], got {dims:?} (num_actions={num_actions})"
                         )));
                     }
                 };
-                Ok(emb.forward(&flat)?)
+                let flat_ids = seq.reshape([batch * context_len])?;
+                let embedded = emb.forward(&flat_ids)?.reshape([batch, context_len * slot_dim])?;
+                Ok(proj.forward(&embedded)?)
             }
-            Self::Continuous { fc1, fc2, dim } => {
-                let (b, d) = action.dims2().map_err(|_| {
-                    WorldError::Invalid(format!(
-                        "continuous action must have shape [{batch}, {dim}] or [{batch}, {}], got {:?}",
-                        dim + 1,
-                        action.dims()
-                    ))
-                })?;
-                if b != batch || (d != *dim && d != *dim + 1) {
-                    return Err(WorldError::Invalid(format!(
-                        "continuous action shape [{b}, {d}] does not match expected [{batch}, {dim}] or [{batch}, {}]",
-                        dim + 1
-                    )));
-                }
+            Self::Continuous { fc1, fc2, dim, context_len, slot_dim } => {
                 let dt = fc1.weight.dtype();
                 let a = match_dtype(action, dt)?;
-                let a_with_flag = if d == *dim {
-                    let flag = Tensor::full_with([batch, 1], 1.0, dt, a.device())?;
-                    Tensor::cat(&[a, flag], 1)?
-                } else {
-                    a
+                let seq_with_flag = match a.dims() {
+                    [b, l, d] if *b == batch && *l == *context_len && *d == *dim => {
+                        let flag = Tensor::full_with([batch, *context_len, 1], 1.0, dt, a.device())?;
+                        Tensor::cat(&[a, flag], 2)?
+                    }
+                    [b, l, d] if *b == batch && *l == *context_len && *d == *dim + 1 => a,
+                    [b, d] if *b == batch && (*d == *dim || *d == *dim + 1) => {
+                        let cur = if *d == *dim {
+                            let flag = Tensor::full_with([batch, 1], 1.0, dt, a.device())?;
+                            Tensor::cat(&[a, flag], 1)?
+                        } else {
+                            a
+                        };
+                        let cur_3d = cur.reshape([batch, 1, dim + 1])?;
+                        if *context_len == 1 {
+                            cur_3d
+                        } else {
+                            let pad =
+                                Tensor::zeros_with([batch, context_len - 1, dim + 1], dt, cur_3d.device())?;
+                            Tensor::cat(&[pad, cur_3d], 1)?
+                        }
+                    }
+                    dims => {
+                        return Err(WorldError::Invalid(format!(
+                            "continuous action must have shape [{batch}, {context_len}, {dim}|{}] or [{batch}, {dim}|{}], got {dims:?}",
+                            dim + 1,
+                            dim + 1
+                        )));
+                    }
                 };
-                let h = fc1.forward(&a_with_flag)?.gelu()?;
+                let flat = seq_with_flag.reshape([batch * context_len, dim + 1])?;
+                let h = fc1.forward(&flat)?.gelu()?.reshape([batch, context_len * slot_dim])?;
                 Ok(fc2.forward(&h)?)
             }
         }
@@ -115,7 +176,10 @@ impl ActionEncoder {
 impl Module for ActionEncoder {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         match self {
-            Self::Discrete { emb, .. } => f("emb", emb),
+            Self::Discrete { emb, proj, .. } => {
+                f("emb", emb);
+                f("proj", proj);
+            }
             Self::Continuous { fc1, fc2, .. } => {
                 f("fc1", fc1);
                 f("fc2", fc2);
@@ -147,10 +211,12 @@ pub struct CondEmbed {
 }
 
 impl CondEmbed {
-    /// Create a [`CondEmbed`] module with sinusoidal width `time_dim` and output width `cond_dim`.
+    /// Create a [`CondEmbed`] module with sinusoidal width `time_dim`, output width `cond_dim`, and
+    /// `context_len` temporal action history slots.
     pub fn new(
         time_dim: usize,
         cond_dim: usize,
+        context_len: usize,
         action_cfg: &WorldActionConfig,
         rng: &mut Rng,
     ) -> Result<Self> {
@@ -160,7 +226,7 @@ impl CondEmbed {
         let tau_emb = SinusoidalTimeEmbedding::new(time_dim)?;
         let tau_fc1 = Linear::new(time_dim, cond_dim, true, rng);
         let tau_fc2 = Linear::new(cond_dim, cond_dim, true, rng);
-        let action = ActionEncoder::new(action_cfg, cond_dim, rng)?;
+        let action = ActionEncoder::new(action_cfg, cond_dim, context_len, rng)?;
         let out_fc1 = Linear::new(cond_dim, cond_dim, true, rng);
         let out_fc2 = Linear::new(cond_dim, cond_dim, true, rng);
         Ok(Self { time_emb, time_fc1, time_fc2, tau_emb, tau_fc1, tau_fc2, action, out_fc1, out_fc2 })
@@ -298,9 +364,9 @@ impl Module for BottleneckAttnBlock {
     }
 }
 
-/// Auxiliary symlog reward and 2-class terminal (`done`) head tapping `mid.res1` + `cond`.
+/// Auxiliary symlog reward and 2-class terminal (`done`) head tapping `mid.res1` (mean + max spatial pool) + `cond`.
 pub struct RewardDoneHead {
-    /// Hidden projection `Linear(c3 + cond_dim, cond_dim)`.
+    /// Hidden projection `Linear(2 * c3 + cond_dim, cond_dim)`.
     pub fc1: Linear,
     /// Scalar symlog reward output `Linear(cond_dim, 1)`.
     pub reward_out: Linear,
@@ -309,14 +375,14 @@ pub struct RewardDoneHead {
 }
 
 impl RewardDoneHead {
-    /// Construct a [`RewardDoneHead`] consuming pooled bottleneck features `feat_dim` and `cond_dim`.
+    /// Construct a [`RewardDoneHead`] consuming mean- and max-pooled bottleneck features `feat_dim` and `cond_dim`.
     pub fn new(feat_dim: usize, cond_dim: usize, rng: &mut Rng) -> Result<Self> {
         if feat_dim == 0 || cond_dim == 0 {
             return Err(WorldError::Invalid(format!(
                 "RewardDoneHead: feat_dim ({feat_dim}) and cond_dim ({cond_dim}) must be > 0"
             )));
         }
-        let fc1 = Linear::new(feat_dim + cond_dim, cond_dim, true, rng);
+        let fc1 = Linear::new(2 * feat_dim + cond_dim, cond_dim, true, rng);
         let reward_out = Linear::new(cond_dim, 1, true, rng);
         let done_out = Linear::new(cond_dim, 2, true, rng);
         Ok(Self { fc1, reward_out, done_out })
@@ -324,10 +390,11 @@ impl RewardDoneHead {
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `mid_feat [B, C, H, W]` and `cond [B, cond_dim]`.
     pub fn forward(&self, mid_feat: &Tensor, cond: &Tensor) -> Result<(Tensor, Tensor)> {
-        let pooled = mid_feat.mean([2, 3], false)?;
-        let target_dt = pooled.dtype();
+        let pooled_mean = mid_feat.mean([2, 3], false)?;
+        let pooled_max = mid_feat.max([2, 3], false)?;
+        let target_dt = pooled_mean.dtype();
         let cond_c = match_dtype(cond, target_dt)?;
-        let joined = Tensor::cat(&[pooled, cond_c], 1)?;
+        let joined = Tensor::cat(&[pooled_mean, pooled_max, cond_c], 1)?;
         let h = self.fc1.forward(&joined)?.gelu()?;
         let reward = self.reward_out.forward(&h)?;
         let done_logits = self.done_out.forward(&h)?;

@@ -486,3 +486,109 @@ fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot
         assert_eq!(res.report.acs_acc, 0.0, "non-finite rollout ({bad_val}) must not score ACS hits");
     }
 }
+
+#[test]
+fn action_history_conditioning_and_flow_objective_upgrades() {
+    // 1. Validate new FlowObjectiveConfig bounds.
+    let bad_tz = FlowObjectiveConfig { t_zero_prob: 1.5, ..Default::default() };
+    assert!(bad_tz.validate().is_err());
+
+    let bad_pw = FlowObjectiveConfig { done_pos_weight: 0.0, ..Default::default() };
+    assert!(bad_pw.validate().is_err());
+
+    // 2. Verify action history slots affect velocity & single-action inputs match left-null-padded history.
+    let mut rng = Rng::seed(99);
+    for (act_cfg, single_act, padded_hist, varied_hist) in [
+        (
+            WorldActionConfig::Discrete { num_actions: 5 },
+            Tensor::from_slice(&[2u32], [1]).unwrap(),
+            Tensor::from_slice(&[5u32, 5, 2], [1, 3]).unwrap(),
+            Tensor::from_slice(&[1u32, 3, 2], [1, 3]).unwrap(),
+        ),
+        (
+            WorldActionConfig::Continuous { dim: 2 },
+            Tensor::from_slice(&[0.5f32, -0.25], [1, 2]).unwrap(),
+            Tensor::from_slice(&[0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25, 1.0], [1, 3, 3]).unwrap(),
+            Tensor::from_slice(&[0.8f32, 0.2, 1.0, -0.4, 0.6, 1.0, 0.5, -0.25, 1.0], [1, 3, 3]).unwrap(),
+        ),
+    ] {
+        let cfg =
+            WorldModelConfig::new(WorldScale::TinyTest, [16, 16], 3, act_cfg.clone()).with_reward_done(true);
+        let model = FlowWorldModel::new(cfg, &mut Rng::seed(11)).unwrap();
+        {
+            let _g = no_grad();
+            for (name, p) in model.named_parameters() {
+                if name.starts_with("out_conv.") || name.contains("film") {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.1, &mut rng)).unwrap();
+                }
+            }
+        }
+        let _g = no_grad();
+        let x_t = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng);
+        let ctx = Tensor::randn([1, 9, 16, 16], 0.0, 0.5, &mut rng);
+        let t = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+        let tau = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+
+        let v_single = model.predict_velocity(&x_t, &ctx, &t, &tau, &single_act).unwrap().velocity;
+        let v_padded = model.predict_velocity(&x_t, &ctx, &t, &tau, &padded_hist).unwrap().velocity;
+        let v_varied = model.predict_velocity(&x_t, &ctx, &t, &tau, &varied_hist).unwrap().velocity;
+
+        assert_close(&f32s(&v_single), &f32s(&v_padded), 1e-5, "single action == left-null-padded history");
+        let max_diff =
+            f32s(&v_padded).iter().zip(f32s(&v_varied)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-4, "older action history slots must influence velocity (max_diff={max_diff})");
+    }
+
+    // 3. Verify x1_loss_weighting produces strictly smaller loss than 1/(1-t)^2 velocity MSE near t -> 0.95.
+    let cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_reward_done(true);
+    let model = FlowWorldModel::new(cfg, &mut Rng::seed(5)).unwrap();
+    let x1 = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng);
+    let ctx = Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng);
+    let act = Tensor::from_slice(&[1u32, 2, 0, 3], [2, 2]).unwrap();
+    let rew = Tensor::from_slice(&[0.0f32, 1.0], [2]).unwrap();
+    let done = Tensor::from_slice(&[0u8, 1], [2]).unwrap();
+
+    let obj_x1 = FlowObjective::new(FlowObjectiveConfig {
+        logit_normal_mean: 2.0,
+        logit_normal_std: 0.2,
+        t_zero_prob: 0.0,
+        x1_loss_weighting: true,
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        ..FlowObjectiveConfig::default()
+    })
+    .unwrap();
+    let obj_v =
+        FlowObjective::new(FlowObjectiveConfig { x1_loss_weighting: false, ..obj_x1.config().clone() })
+            .unwrap();
+    let l_x1 =
+        obj_x1.compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(77)).unwrap();
+    let l_v =
+        obj_v.compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(77)).unwrap();
+    assert!(
+        l_x1.velocity < l_v.velocity * 0.25,
+        "x1_loss_weighting should damp 1/(1-t)^2 blowup near t~0.9 (x1={}, v={})",
+        l_x1.velocity,
+        l_v.velocity
+    );
+
+    // 4. Verify RolloutEngine::reset_frames_with_actions + fork_state/restore_state preserves history.
+    let mut engine = RolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 42).unwrap();
+    let f0 = Image::new(16, 16, [20, 40, 60]);
+    let f1 = Image::new(16, 16, [40, 60, 80]);
+    engine.reset_frames_with_actions(&[f0, f1], &[Action::Discrete(2)], Some(42)).unwrap();
+    let branch = engine.fork_state();
+    let s1 = engine.step(&Action::Discrete(3)).unwrap();
+    let s2 = engine.step(&Action::Discrete(1)).unwrap();
+    engine.restore_state(branch).unwrap();
+    let s1_rep = engine.step(&Action::Discrete(3)).unwrap();
+    let s2_rep = engine.step(&Action::Discrete(1)).unwrap();
+    assert_eq!(bits(&s1.frame), bits(&s1_rep.frame));
+    assert_eq!(bits(&s2.frame), bits(&s2_rep.frame));
+}

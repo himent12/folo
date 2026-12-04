@@ -181,8 +181,11 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
     let dtype = z0.dtype();
     let dt = 1.0f32 / (cfg.num_steps as f32);
     let tau = Tensor::full_with([b], cfg.context_noise_level as f64, dtype, device)?;
-    let null_action =
-        if cfg.uses_cfg() { Some(make_null_action(&model.config().action, b, dtype, device)?) } else { None };
+    let null_action = if cfg.uses_cfg() {
+        Some(make_null_action(&model.config().action, b, model.config().context_len, dtype, device)?)
+    } else {
+        None
+    };
 
     let mut x = z0.clone();
     let mut last_reward = None;
@@ -325,12 +328,20 @@ fn eval_velocity<W: WorldModel + ?Sized>(
     Ok(VelocityOutput { velocity: guided, reward: cond.reward, done_logits: cond.done_logits })
 }
 
-fn make_null_action(cfg: &WorldActionConfig, batch: usize, dtype: DType, device: Device) -> Result<Tensor> {
+fn make_null_action(
+    cfg: &WorldActionConfig,
+    batch: usize,
+    context_len: usize,
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
     Ok(match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
-            Tensor::full_with([batch], num_actions as f64, DType::U32, device)?
+            Tensor::full_with([batch, context_len], num_actions as f64, DType::U32, device)?
         }
         // Trailing column is `cond_flag = 0.0`, keeping dropped CFG distinct from real zero actions.
-        WorldActionConfig::Continuous { dim } => Tensor::zeros_with([batch, dim + 1], dtype, device)?,
+        WorldActionConfig::Continuous { dim } => {
+            Tensor::zeros_with([batch, context_len, dim + 1], dtype, device)?
+        }
     })
 }
