@@ -75,8 +75,8 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   const features = introBlocks.find((b) => isType(b, 'bullet_list_open'));
   const status = introBlocks.find((b) => isType(b, 'blockquote_open'));
 
-  const [numbers, quick, studio, desktop, agent, projectStatus, docsTable] = [
-    'Why FOLO: the numbers', 'Quickstart', 'FOLO Studio', 'FOLO Desktop', 'Use FOLO from an agent', 'Project status', 'Docs',
+  const [numbers, world, quick, studio, desktop, agent, projectStatus, docsTable] = [
+    'Why FOLO: the numbers', 'World models', 'Quickstart', 'FOLO Studio', 'FOLO Desktop', 'Use FOLO from an agent', 'Project status', 'Docs',
   ].map(need);
 
   const studioShot = blocks(studio.tokens).map(imageOf).find(Boolean);
@@ -102,6 +102,8 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
 
   addSubAnchors(numbers);
   const numbersHtml = section(numbers, 'l-numbers', `<div class="l-prose prose">${render(numbers.tokens)}</div>`, 'Benchmarks');
+  addSubAnchors(world);
+  const worldHtml = section(world, 'l-world', `<div class="l-prose prose">${render(world.tokens)}</div>`, 'Simulation');
   addSubAnchors(quick);
   const quickHtml = section(quick, 'l-quick', `<div class="l-prose prose">${render(quick.tokens)}</div>`, 'Get started');
 
@@ -143,6 +145,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   const indexedSections: SearchSection[] = [
     { id: '', title: page.title, text: plainText([...lead, ...(features ?? []), ...(status ?? [])]) },
     ...sectionEntries(numbers, anchors),
+    ...sectionEntries(world, anchors),
     ...sectionEntries(quick, anchors),
     ...appSections,
     { id: agent.id, title: agent.title, text: plainText([...(agentPara ?? []), ...(agentCode ?? [])]) },
@@ -151,7 +154,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   ];
 
   return {
-    main: `<div class="landing">\n${hero}\n${featureCards}\n${numbersHtml}\n${quickHtml}\n${appsHtml}\n${agentHtml}\n${docsHtml}\n${statusHtml}\n</div>`,
+    main: `<div class="landing">\n${hero}\n${featureCards}\n${numbersHtml}\n${worldHtml}\n${quickHtml}\n${appsHtml}\n${agentHtml}\n${docsHtml}\n${statusHtml}\n</div>`,
     anchors, description: plain, sections: indexedSections,
   };
 }

@@ -7,26 +7,31 @@
 
 # FOLO
 
-**FOLO Only Looks Once.** A from-scratch, real-time vision framework in Rust: train, evaluate, benchmark, track, and
-deploy YOLO-style object detectors from one native binary — with custom tensors, autograd, CPU/GPU kernels, Studio,
-Desktop, and first-class agent tooling.
+**Forecast Outcomes, Look Once.** A from-scratch, real-time vision and world-model framework in Rust: detect objects in
+one pass and simulate interactive, action-conditioned futures from one native binary — with custom tensors, autograd,
+CPU/WGSL GPU kernels, Studio, Desktop, browser WebGPU/Wasm, and first-class agent tooling.
 
-- **One binary, zero Python or CUDA.** Custom Rust engine and `wgpu`/WGSL shaders run on Vulkan, DX12, Metal, AVX2/VNNI
-  CPUs (including INT8), or WebGPU/Wasm in the browser (~14 ms on WebGPU for `folo-n` at 640×640 in Chrome).
-- **Full vision workflow.** Curate YOLO/COCO/VOC datasets, label raw images with coding agents, train `folo` and
-  `folo2` models locally (or `folo` models on cloud GPUs with spot auto-resume), evaluate with pycocotools-exact mAP,
-  and export `.folo` or ONNX.
-- **Production inference built in.** Run f32, GPU f16/tensor-core, or CPU INT8 inference with SAHI tiling, TTA,
-  ByteTrack multi-object tracking, calibrated per-class thresholds, and 5-axis vision benchmarks.
-- **Built for agents.** CLI commands support `--json` with stable exit codes, `folo describe --json` dumps the full
-  schema, and `folo mcp` gives Claude Code, Codex, Antigravity, or any MCP client 54 tools.
+- **One native binary, zero Python or CUDA.** Custom Rust engine and `wgpu`/WGSL shaders run on Vulkan, DX12, Metal,
+  AVX2/AVX-VNNI/AVX-512 VNNI CPUs (including INT8), or WebGPU/Wasm in the browser (~14 ms on WebGPU for `folo-n` at
+  640×640 in Chrome).
+- **Real-time object detection.** Curate and agent-label YOLO/COCO/VOC datasets, train `folo` and `folo2` detectors
+  (`folo-vision`) locally or on cloud GPUs (with RunPod spot auto-resume), evaluate with pycocotools-exact mAP and
+  5-axis vision benchmarks, and deploy f32, GPU f16/tensor-core, CPU INT8, or ONNX with SAHI tiling, TTA, and ByteTrack.
+- **Interactive world models.** Train action-conditioned Rectified Flow world models (`folo-world-n/s/m`) with symlog
+  reward/done heads, roll out at up to 856 FPS on an RTX 4080 SUPER via recorded GPU `ForwardPlans` (or in-browser via
+  WebGPU/Wasm), fork counterfactual futures in O(1), and grade on the 4-axis world benchmark suite.
+- **Built for humans and agents.** Drive every workflow from **FOLO Studio** (`folo serve`), **FOLO Desktop** (native
+  CPU-rendered `folo-ui`), `--json` CLI commands with stable exit codes (`folo describe --json`), or `folo mcp` (54 tools
+  across detection, labeling, cloud, benchmarks, and counterfactual world rollouts).
 
-> **Status: early (v0.1).** Trains and runs on CPU and GPU with published COCO weights (`folo weights pull folo-s-coco`
-> / `folo-n-coco-v5`). Faster than Ultralytics YOLO26 on every measured row; COCO accuracy is not yet level, and
-> interfaces may still change. See [Project status](#project-status).
+> **Status: early (v0.1).** Trains and runs detectors (with published COCO weights: `folo weights pull folo-s-coco` /
+> `folo-n-coco-v5`) and action-conditioned flow world models on CPU, GPU, and WebGPU/Wasm. Faster than Ultralytics
+> YOLO26 on every measured row; COCO accuracy is not yet level, and interfaces may still change. See
+> [Project status](#project-status).
 
-**[Benchmarks](#why-folo-the-numbers)** · **[Quickstart](#quickstart)** · **[Studio](#folo-studio)** ·
-**[Desktop](#folo-desktop)** · **[Agents & MCP](#use-folo-from-an-agent)** · **[Docs](#docs)**
+**[Benchmarks](#why-folo-the-numbers)** · **[World models](#world-models)** · **[Quickstart](#quickstart)** ·
+**[Studio](#folo-studio)** · **[Desktop](#folo-desktop)** · **[Agents & MCP](#use-folo-from-an-agent)** ·
+**[Docs](#docs)**
 
 ## Why FOLO: the numbers
 
@@ -42,7 +47,7 @@ method, `folo-s` numbers, and raw data: [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 </p>
 
 <details>
-<summary>Full benchmark table and measurement notes</summary>
+<summary>Full detection benchmark table and measurement notes</summary>
 
 | metric (640×640) | folo-n | yolo26n (best config) | ratio |
 |---|---:|---:|---|
@@ -80,6 +85,46 @@ small datasets (`folo-n-coco-v2` vs `yolo26n`) `folo-n` is level on three of fou
   </picture>
 </p>
 
+## World models
+
+![FOLO Studio: interactive World Models Playground with Counterfactual Branching](docs/img/studio-world-playground.webp)
+
+`folo-world` brings from-scratch, action-conditioned **Rectified Flow** world models to the same Rust + WGSL engine
+(`FlowWorldModel`: 4-level AdaGN UNet with 2-D RoPE QK-RMSNorm bottleneck attention, discrete or continuous action
+encoders, and optional symlog reward & done heads):
+
+- **Zero-upload GPU rollouts.** `RolloutEngine` compiles multi-step ODE integration (`Euler`, `Midpoint`, `Heun`) and
+  context-window shifting into one cached GPU command list (`ForwardPlans::run_many`) — reaching **856.4 FPS**
+  (**1.168 ms / step**) for `folo-world-n` (7.98M params, 64×64) on an RTX 4080 SUPER.
+- **O(1) counterfactual branching.** Fork and restore immutable device-resident rollout states with zero GPU copies to
+  compare candidate action sequences side by side in Studio, Desktop, CLI, or `folo mcp`'s `world_rollout` MPC lookahead.
+- **Complete workflow, native & browser.** Generate deterministic `.fep` episode shards from built-in zero-`libm`
+  environments (`arena`, `breakout`, `drive`) or your own recordings, train with WSD + `PC-PEMA` + AMP and bit-exact
+  `.folo` (`TaskKind::World`) resume, grade on the 4-axis `folo-bench::world` suite, and run interactively in the browser
+  via `folo-wasm` (`FoloWorld` on WebGPU or SIMD128 CPU).
+
+| `folo-world-n` @ 64×64, RTX 4080 SUPER (`ForwardPlans`) | ms / step | interactive FPS |
+|---|---:|---:|
+| F32 · 1-step Euler | **1.168 ms** | **856.4 FPS** |
+| F16 · 1-step Euler | **1.291 ms** | **774.4 FPS** |
+| F32 · 3-step Euler | **3.420 ms** | **292.4 FPS** |
+| F32 · 2-step Midpoint | **4.646 ms** | **215.2 FPS** |
+
+<details>
+<summary>World model scales and links</summary>
+
+| scale | `folo.arch` | channels | blocks/lvl | attn layers | heads | params (`64×64`, `L=4`, 9 actions) |
+|---|---|---|---:|---:|---:|---:|
+| `TinyTest` | `folo-world-tiny` | `[16, 32, 64, 64]` | 1 | 1 | 2 | 0.82M |
+| `Nano` | `folo-world-n` | `[32, 64, 128, 256]` | 1 | 1 | 4 | 7.98M |
+| `Small` | `folo-world-s` | `[64, 128, 192, 256]` | 2 | 1 | 4 | 16.27M |
+| `Medium` | `folo-world-m` | `[96, 192, 256, 384]` | 2 | 2 | 6 | 35.25M |
+
+Architecture, Rectified Flow objective, full RTX 4080 SUPER benchmarks, and CPU CI convergence gate:
+[docs/WORLD.md](docs/WORLD.md) · runnable walkthrough: [examples/world-arena](examples/world-arena/README.md).
+
+</details>
+
 ## Quickstart
 
 ### Install
@@ -93,7 +138,7 @@ npm --prefix web ci && npm --prefix web run build          # build Studio once
 cargo install --path crates/folo-cli --features embed-web  # or omit --features embed-web for CLI/API only
 ```
 
-For in-browser WebGPU/Wasm inference in Studio, build `folo-wasm` before `npm --prefix web run build`
+For in-browser WebGPU/Wasm detection and world rollouts in Studio, build `folo-wasm` before `npm --prefix web run build`
 (`scripts/build-wasm.sh` / `scripts/build-wasm.ps1`, see [docs/WASM.md](docs/WASM.md)).
 
 <details>
@@ -115,7 +160,7 @@ irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
 
 </details>
 
-### Train and run in 4 commands
+### Detect: train and predict in 4 commands
 
 ```sh
 folo doctor                                                               # check GPU/SIMD readiness
@@ -124,8 +169,21 @@ folo train --data datasets/shapes --model folo-n --imgsz 320 --epochs 30  # ~83 
 folo predict --model runs/shapes-n/weights/best.folo datasets/shapes/images/val --save runs/shapes-n/pred
 ```
 
+### Simulate: train and roll out a world model in 4 commands
+
+```sh
+folo world synth --env arena --out datasets/arena --episodes 32 --steps 32 --size 64
+folo world train --data datasets/arena --scale folo-world-n --epochs 20 --out runs/arena-world
+folo world eval --model runs/arena-world/weights/best.folo --env arena --horizon 8
+folo world rollout --model runs/arena-world/weights/best.folo --env arena --actions up,right,down --out strip.png
+```
+
+Or run the zero-download CPU walkthrough in ~5 s: `cargo run --release -p folo-world --example world-arena`.
+
+### Launch Studio
+
 Start the web UI with demo data (or copy `runs/shapes-n/weights/best.folo` into `<data dir>/models/`, default
-`~/.folo/models/`, and run `folo serve` without `--mock` to test your trained model in Studio):
+`~/.folo/models/`, and run `folo serve` without `--mock` to test your trained models in Studio):
 
 ```sh
 folo serve --mock   # serves FOLO Studio at http://127.0.0.1:7878 (open in your browser)
@@ -149,8 +207,10 @@ design system):
   errors, compare entries head-to-head, and run self-improvement loops ([docs/BENCH.md](docs/BENCH.md)).
 - **Playground** — test images, video, or live camera on the server or in-browser via WebGPU/Wasm
   ([docs/WASM.md](docs/WASM.md)), with A/B compare, per-class thresholds, and instant filtering.
+- **World Models** — step interactive world models on the server or in-browser (`FoloWorld`), inspect episode datasets,
+  follow flow-matching training runs, and compare counterfactual action rollouts side by side ([docs/WORLD.md](docs/WORLD.md)).
 
-![FOLO Studio: the Playground](docs/img/studio-playground.webp)
+![FOLO Studio: the Detection Playground](docs/img/studio-playground.webp)
 
 Frontend dev guide: [web/README.md](web/README.md).
 
@@ -159,13 +219,15 @@ Frontend dev guide: [web/README.md](web/README.md).
 ![FOLO Desktop: a live training run](docs/img/desktop-run-live.webp)
 
 A native Rust app on `folo-ui` sharing Studio's design system and screens (Overview, Datasets, Labeling, Runs & Compare,
-Models, Benchmarks & Compare, Playground A/B & per-class thresholds, and Settings). The UI renders on the CPU so your
-GPU stays 100% free for training and inference, includes a command palette and custom themes, and auto-starts a local
-`folo serve` (or connect with `--server URL`, or `--mock` for demo data):
+Models, Benchmarks & Compare, Playground A/B & per-class thresholds, World Models, and Settings). The UI renders on the
+CPU so your GPU stays 100% free for training and inference, includes a command palette and custom themes, and
+auto-starts a local `folo serve` (or connect with `--server URL`, or `--mock` for demo data):
 
 ```sh
 cd apps/desktop && cargo run --release -- --mock
 ```
+
+![FOLO Desktop: interactive World Models Playground](docs/img/desktop-world.webp)
 
 Lives in its own cargo workspace so engine builds stay fast ([apps/desktop/README.md](apps/desktop/README.md)).
 
@@ -173,7 +235,8 @@ Lives in its own cargo workspace so engine builds stay fast ([apps/desktop/READM
 
 **MCP.** `folo mcp` speaks [Model Context Protocol](https://modelcontextprotocol.io) over stdio with **54 tools**
 covering datasets, curation/dedup, agent labeling, local & cloud training, evaluation, tiled/TTA inference with
-calibrated thresholds, export, vision benchmarks, and interactive world models (including counterfactual MPC lookahead) — plus `folo://` resources and prompts.
+calibrated thresholds, export, vision benchmarks, and interactive world models (including non-mutating counterfactual
+MPC lookahead via `world_rollout`) — plus `folo://` resources and prompts.
 
 ```sh
 claude mcp add folo -- folo mcp   # Claude Code
@@ -189,28 +252,29 @@ unsupported), and `folo describe --json` dumps the full CLI and MCP schema.
 ```sh
 folo train --data datasets/shapes --model folo-n --epochs 30 --json
 folo val --model runs/shapes-n/weights/best.folo --data datasets/shapes --diagnostics --json
+folo world bench --model runs/arena-world/weights/best.folo --envs arena --json
 ```
 
 Guides: [docs/AGENT_COOKBOOK.md](docs/AGENT_COOKBOOK.md) · [docs/MCP.md](docs/MCP.md) · [llms.txt](llms.txt).
 
 ## Architecture at a glance
 
-Every ML layer — tensors, autograd, CPU/WGSL kernels, layers, optimizers, detectors, losses, assigner, NMS, metrics,
-and augmentation — is written from scratch in Rust; commodity crates handle IO and serving (`wgpu`, `rayon`, `serde`,
-`axum`, `clap`). Each row depends only on rows below it:
+Every ML layer — tensors, autograd, CPU/WGSL kernels, layers, optimizers, detectors, flow world models, losses, assigner,
+NMS, metrics, and augmentation — is written from scratch in Rust; commodity crates handle IO and serving (`wgpu`,
+`rayon`, `serde`, `axum`, `clap`). Each row depends only on rows below it:
 
 ```text
  FOLO Studio (web/)   FOLO Desktop (apps/desktop/)     the apps: HTTP + SSE to folo-server (docs/API.md)
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
- folo-cli      the `folo` binary: train, val, predict, export, quantize, bench, label, serve, mcp, cloud, ...
+ folo-cli      the `folo` binary: train, val, predict, export, quantize, bench, label, world, serve, mcp, cloud
  folo-mcp      `folo mcp`: 54-tool MCP server over stdio (embedded or proxying `folo serve`)
- folo-server   axum HTTP + SSE: datasets, runs queue, models, labeling, cloud runs, benchmarks; serves Studio
- folo-bench    vision benchmarks       folo-cloud    RunPod, remote servers   folo-wasm    WebGPU / Wasm build
+ folo-server   axum HTTP + SSE: datasets, runs queue, models, labeling, cloud, benchmarks, /api/world; Studio
+ folo-bench    vision & world benchmarks   folo-cloud    RunPod, remote servers   folo-wasm    WebGPU / Wasm
  folo-client   blocking HTTP client with chunked resumable transfers
  folo-vision   detectors (folo / folo2), loss, assigner, NMS/fusion, tracking, mAP, trainer, predictor, ONNX
  folo-world    action-conditioned flow world models (folo-world-n/s/m), ODE rollout engine, trainer, evaluator
- folo-nn       layers, optimizers      folo-data     datasets, augmentation   folo-gpu     wgpu, WGSL kernels
- folo-core     tensors, autograd, CPU/SIMD/INT8 kernels, Backend trait        folo-api     shared wire types
+ folo-nn       layers, optimizers      folo-data     datasets, episodes, augment   folo-gpu    wgpu, WGSL
+ folo-core     tensors, autograd, CPU/SIMD/INT8 kernels, Backend trait             folo-api    shared wire types
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (including **"Where do I change ...?"**) and
@@ -226,7 +290,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (including **"Where do I change
 | [apps/desktop/](apps/desktop/README.md) | FOLO Desktop and `folo-ui` (`ui/`), custom native CPU-rendered UI framework |
 | [design/](design/README.md) | Shared design tokens, fonts, themes, contrast checks, and logos |
 | [docs/](docs/README.md) | User guides, specs, and `docs/notes/` engineering notebooks |
-| [examples/](examples/README.md) | Worked runs: shapes convergence test, COCO pretraining, external bench entry |
+| [examples/](examples/README.md) | Worked runs: shapes convergence test, world-arena walkthrough, COCO pretraining, external bench entry |
 | [bench/](bench/README.md) | Python harnesses: Ultralytics baselines, fine-tuning accuracy, parity |
 | [tools/](tools/README.md) | CI/dev helpers and the zero-dep SVG chart generator (`tools/charts/`) |
 | [scripts/](scripts/README.md) | WebAssembly build scripts and release installers |
@@ -238,19 +302,25 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (including **"Where do I change
 ## Project status
 
 **Works today (v0.1):**
-- `folo-n/s/m/l/x` and `folo2-n/s/m/l/x` training on CPU or GPU (`--amp`, `--batch auto`, `--head o2o`, `--teacher`
-  distillation, MuSGD, bit-exact resume) plus GPU f16/tensor-core and CPU INT8 (`folo quantize`) inference.
-- Published COCO weights via `folo weights pull` (`folo-s-coco` AP 0.416, `folo-n-coco-v5` AP 0.370; `+0.0065–0.0076`
-  AP with `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`).
-- YOLO/COCO/VOC curation & conversion, pycocotools-exact `val` with error diagnostics & per-class threshold calibration,
-  SAHI/TTA/ByteTrack `predict`, and `.folo` / ONNX export.
-- FOLO Studio (`folo serve`), FOLO Desktop, `folo mcp` (54 tools), in-browser WebGPU/Wasm, agent labeling, cloud GPU
-  training (v1 models, with RunPod spot auto-resume), vision benchmarks, and release tooling ([CHANGELOG.md](CHANGELOG.md)).
+- **Detection (`folo-vision`):** `folo-n/s/m/l/x` and `folo2-n/s/m/l/x` training on CPU or GPU (`--amp`, `--batch auto`,
+  `--head o2o`, `--teacher` distillation, MuSGD, bit-exact resume), GPU f16/tensor-core and CPU INT8 (`folo quantize`)
+  inference, published COCO weights (`folo-s-coco` AP 0.416, `folo-n-coco-v5` AP 0.370; `+0.0065–0.0076` AP with
+  `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`), YOLO/COCO/VOC curation & conversion, pycocotools-exact
+  `val` with error diagnostics & per-class threshold calibration, SAHI/TTA/ByteTrack `predict`, and `.folo` / ONNX export.
+- **World models (`folo-world`):** action-conditioned Rectified Flow models (`folo-world-n/s/m` + `tiny`) with ODE
+  rollouts up to 856 FPS on RTX 4080 SUPER (`ForwardPlans::run_many`), O(1) counterfactual state branching, `.fep`
+  episode datasets & zero-`libm` environments (`arena`, `breakout`, `drive`), WSD + `PC-PEMA` + AMP training with
+  bit-exact `.folo` (`TaskKind::World`) resume, 4-axis `folo-bench::world` suite, `folo world` CLI, `/api/world/*`,
+  in-browser `FoloWorld` (WebGPU/SIMD128), and 9 MCP world tools.
+- **Apps & ecosystem:** FOLO Studio (`folo serve`), FOLO Desktop, `folo mcp` (54 tools), in-browser WebGPU/Wasm, agent
+  labeling, cloud GPU training (v1 detectors, with RunPod spot auto-resume), vision benchmarks, and release tooling
+  ([CHANGELOG.md](CHANGELOG.md)).
 
 **Not yet:**
 - COCO accuracy level with Objects365-pretrained incumbents or an equal-budget full-COCO run ([Accuracy](#accuracy));
+- latent-space VAE / tokenizer codecs beyond pixel-space `PixelIdentityCodec` for high-resolution world models;
 - a CLI speed-benchmark subcommand (speed numbers come from `cargo bench`, [docs/BENCHMARKS.md](docs/BENCHMARKS.md);
-  `folo bench` runs vision benchmarks);
+  `folo bench` runs vision benchmarks and `folo world bench` runs world-model quality benchmarks);
 - prebuilt macOS release binaries (and published `latest` binary release artifacts).
 
 Live checklist: [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -258,7 +328,8 @@ Live checklist: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## Docs
 
 Browse by task in [docs/README.md](docs/README.md), try the examples ([shapes](examples/shapes/README.md),
-[coco](examples/coco/README.md)), or run the docs site locally (`cd site && npm ci && npm run dev`).
+[world-arena](examples/world-arena/README.md), [coco](examples/coco/README.md)), or run the docs site locally
+(`cd site && npm ci && npm run dev`).
 
 <details>
 <summary>All documentation</summary>
@@ -266,7 +337,7 @@ Browse by task in [docs/README.md](docs/README.md), try the examples ([shapes](e
 | doc | what it covers |
 |---|---|
 | [QUICKSTART](docs/QUICKSTART.md) | Walkthrough: your own data, fine-tuning, export, in-browser inference |
-| [CLI](docs/CLI.md) | Every `folo` command, `--json`, exit codes, dataset tools |
+| [CLI](docs/CLI.md) | Every `folo` command, `--json`, exit codes, dataset and world-model tools |
 | [LABELING](docs/LABELING.md) | Unlabeled images to a dataset with Claude Code, Codex or Antigravity |
 | [BENCH](docs/BENCH.md) | Vision benchmarks from your own images: conditions, 5-axis scoring, loops |
 | [CLOUD](docs/CLOUD.md) | Training on rented GPUs (RunPod) or remote FOLO servers with spot auto-resume |
