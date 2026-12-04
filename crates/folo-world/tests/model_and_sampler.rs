@@ -578,17 +578,214 @@ fn action_history_conditioning_and_flow_objective_upgrades() {
         l_v.velocity
     );
 
-    // 4. Verify RolloutEngine::reset_frames_with_actions + fork_state/restore_state preserves history.
-    let mut engine = RolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 42).unwrap();
-    let f0 = Image::new(16, 16, [20, 40, 60]);
-    let f1 = Image::new(16, 16, [40, 60, 80]);
-    engine.reset_frames_with_actions(&[f0, f1], &[Action::Discrete(2)], Some(42)).unwrap();
-    let branch = engine.fork_state();
-    let s1 = engine.step(&Action::Discrete(3)).unwrap();
-    let s2 = engine.step(&Action::Discrete(1)).unwrap();
-    engine.restore_state(branch).unwrap();
-    let s1_rep = engine.step(&Action::Discrete(3)).unwrap();
-    let s2_rep = engine.step(&Action::Discrete(1)).unwrap();
-    assert_eq!(bits(&s1.frame), bits(&s1_rep.frame));
-    assert_eq!(bits(&s2.frame), bits(&s2_rep.frame));
+    // 4. Verify CFG dropout on full [B, L] discrete & [B, L, dim(+1)] continuous histories and
+    //    verify t_zero_prob = 1.0 + done_pos_weight scaling (4.0 vs 1.0 => exact 4x positive-class CE).
+    let act_null = Tensor::from_slice(&[4u32, 4, 4, 4], [2, 2]).unwrap();
+    let obj_drop_all = FlowObjective::new(FlowObjectiveConfig {
+        t_zero_prob: 1.0,
+        cfg_drop_prob: 1.0,
+        context_noise_prob: 0.0,
+        done_pos_weight: 1.0,
+        ..FlowObjectiveConfig::default()
+    })
+    .unwrap();
+    let obj_no_drop =
+        FlowObjective::new(FlowObjectiveConfig { cfg_drop_prob: 0.0, ..obj_drop_all.config().clone() })
+            .unwrap();
+    let l_dropped = obj_drop_all
+        .compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(123))
+        .unwrap();
+    let l_explicit_null = obj_no_drop
+        .compute_loss(&model, &x1, &ctx, &act_null, Some(&rew), Some(&done), &mut Rng::seed(123))
+        .unwrap();
+    assert!(
+        (l_dropped.velocity - l_explicit_null.velocity).abs() < 1e-6,
+        "cfg_drop_prob=1.0 on [B, L] must match explicit null history ({} vs {})",
+        l_dropped.velocity,
+        l_explicit_null.velocity
+    );
+
+    // Continuous [B, L, dim] and [B, L, dim + 1] CFG dropout equivalence.
+    let c_cfg =
+        WorldModelConfig::new(WorldScale::TinyTest, [16, 16], 2, WorldActionConfig::Continuous { dim: 2 });
+    let c_model = FlowWorldModel::new(c_cfg, &mut Rng::seed(13)).unwrap();
+    let c_act_raw = Tensor::from_slice(&[0.5f32, -0.2, 0.3, 0.4, -0.1, 0.8, 0.2, -0.7], [2, 2, 2]).unwrap();
+    let c_act_flag =
+        Tensor::from_slice(&[0.5f32, -0.2, 1.0, 0.3, 0.4, 1.0, -0.1, 0.8, 1.0, 0.2, -0.7, 1.0], [2, 2, 3])
+            .unwrap();
+    let c_act_null = Tensor::zeros([2, 2, 3]);
+    let lc_drop_raw =
+        obj_drop_all.compute_loss(&c_model, &x1, &ctx, &c_act_raw, None, None, &mut Rng::seed(124)).unwrap();
+    let lc_drop_flag =
+        obj_drop_all.compute_loss(&c_model, &x1, &ctx, &c_act_flag, None, None, &mut Rng::seed(124)).unwrap();
+    let lc_null =
+        obj_no_drop.compute_loss(&c_model, &x1, &ctx, &c_act_null, None, None, &mut Rng::seed(124)).unwrap();
+    assert!((lc_drop_raw.velocity - lc_null.velocity).abs() < 1e-6);
+    assert!((lc_drop_flag.velocity - lc_null.velocity).abs() < 1e-6);
+
+    let done_all_pos = Tensor::from_slice(&[1u8, 1], [2]).unwrap();
+    let obj_pw1 = FlowObjective::new(FlowObjectiveConfig {
+        t_zero_prob: 1.0,
+        cfg_drop_prob: 0.0,
+        context_noise_prob: 0.0,
+        done_loss_weight: 1.0,
+        done_pos_weight: 1.0,
+        ..FlowObjectiveConfig::default()
+    })
+    .unwrap();
+    let obj_pw4 =
+        FlowObjective::new(FlowObjectiveConfig { done_pos_weight: 4.0, ..obj_pw1.config().clone() }).unwrap();
+    let l_pw1 =
+        obj_pw1.compute_loss(&model, &x1, &ctx, &act, None, Some(&done_all_pos), &mut Rng::seed(55)).unwrap();
+    let l_pw4 =
+        obj_pw4.compute_loss(&model, &x1, &ctx, &act, None, Some(&done_all_pos), &mut Rng::seed(55)).unwrap();
+    let ce1 = l_pw1.done;
+    let ce4 = l_pw4.done;
+    assert!(
+        (ce4 - 4.0 * ce1).abs() < 1e-4,
+        "done_pos_weight=4.0 on all-positive targets must scale CE by 4x (ce1={ce1}, ce4={ce4})"
+    );
+
+    // 5. Verify action-sensitive RolloutEngine::reset_frames_with_actions, exact action_history
+    //    contents across reset/step/fork/restore, overlong context_actions rejection, and restore validation.
+    for is_continuous in [false, true] {
+        let act_cfg = if is_continuous {
+            WorldActionConfig::Continuous { dim: 2 }
+        } else {
+            WorldActionConfig::Discrete { num_actions: 4 }
+        };
+        let m_cfg = WorldModelConfig::new(WorldScale::TinyTest, [16, 16], 3, act_cfg);
+        let sens_model = FlowWorldModel::new(m_cfg, &mut Rng::seed(31)).unwrap();
+        {
+            let _g = no_grad();
+            for (name, p) in sens_model.named_parameters() {
+                if name.starts_with("out_conv.") || name.contains("film") {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
+                }
+            }
+        }
+        let mut engine = RolloutEngine::new(sens_model, SampleConfig::new(OdeSolver::Euler, 1), 42).unwrap();
+        let f0 = Image::new(16, 16, [20, 40, 60]);
+        let f1 = Image::new(16, 16, [40, 60, 80]);
+        let f2 = Image::new(16, 16, [60, 80, 100]);
+
+        let a_hist_1 = if is_continuous { Action::Continuous(vec![0.7, -0.3]) } else { Action::Discrete(2) };
+        let a_hist_2 = if is_continuous { Action::Continuous(vec![-0.4, 0.9]) } else { Action::Discrete(1) };
+        let a_step = if is_continuous { Action::Continuous(vec![0.1, 0.2]) } else { Action::Discrete(3) };
+
+        // Must reject more context_actions than frames.len() - 1 (prevents seeding left-padded frame slots).
+        assert!(
+            engine
+                .reset_frames_with_actions(
+                    std::slice::from_ref(&f0),
+                    std::slice::from_ref(&a_hist_1),
+                    Some(42),
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .reset_frames_with_actions(
+                    &[f0.clone(), f1.clone()],
+                    &[a_hist_1.clone(), a_hist_2.clone()],
+                    Some(42)
+                )
+                .is_err()
+        );
+
+        // Comparing reset_frames (all null history) vs reset_frames_with_actions must change step-1 output.
+        engine.reset_frames(&[f0.clone(), f1.clone(), f2.clone()], Some(42)).unwrap();
+        let out_null_hist = engine.step(&a_step).unwrap();
+
+        engine
+            .reset_frames_with_actions(&[f0, f1, f2], &[a_hist_1.clone(), a_hist_2.clone()], Some(42))
+            .unwrap();
+        if !is_continuous {
+            assert_eq!(engine.state().action_history.to_vec::<u32>().unwrap(), vec![4, 2, 1]);
+        }
+        let branch = engine.fork_state();
+        let s1 = engine.step(&a_step).unwrap();
+        assert_ne!(
+            bits(&out_null_hist.frame),
+            bits(&s1.frame),
+            "seeded action history must affect step-1 frame (continuous={is_continuous})"
+        );
+        if !is_continuous {
+            assert_eq!(engine.state().action_history.to_vec::<u32>().unwrap(), vec![2, 1, 3]);
+        }
+        let s2 = engine.step(&a_hist_2).unwrap();
+        if !is_continuous {
+            assert_eq!(engine.state().action_history.to_vec::<u32>().unwrap(), vec![1, 3, 1]);
+        }
+        engine.restore_state(branch).unwrap();
+        if !is_continuous {
+            assert_eq!(engine.state().action_history.to_vec::<u32>().unwrap(), vec![4, 2, 1]);
+        }
+        let s1_rep = engine.step(&a_step).unwrap();
+        let s2_rep = engine.step(&a_hist_2).unwrap();
+        assert_eq!(bits(&s1.frame), bits(&s1_rep.frame));
+        assert_eq!(bits(&s2.frame), bits(&s2_rep.frame));
+
+        // restore_state must reject mismatched action_history shape or dtype.
+        let mut bad_state = engine.fork_state();
+        bad_state.action_history = Tensor::zeros([1, 1]);
+        assert!(engine.restore_state(bad_state).is_err());
+    }
+
+    // 6. Custom single-action WorldModel (`supports_action_history() == false`) keeps receiving
+    //    single-step `[B]` / `[B, A]` actions in both RolloutEngine and CFG sample_next_frame.
+    struct StrictSingleActionModel {
+        cfg: WorldModelConfig,
+    }
+    impl Module for StrictSingleActionModel {
+        fn visit_children(&self, _f: &mut dyn FnMut(&str, &dyn Module)) {}
+    }
+    impl WorldModel for StrictSingleActionModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            _context: &Tensor,
+            _t: &Tensor,
+            _tau: &Tensor,
+            action: &Tensor,
+        ) -> folo_world::Result<folo_world::VelocityOutput> {
+            match self.cfg.action {
+                WorldActionConfig::Discrete { .. } => {
+                    assert_eq!(action.dims(), [x_t.dims()[0]], "single-action discrete model expects [B]");
+                }
+                WorldActionConfig::Continuous { dim } => {
+                    assert!(
+                        action.dims() == [x_t.dims()[0], dim] || action.dims() == [x_t.dims()[0], dim + 1],
+                        "single-action continuous model expects [B, dim(+1)], got {:?}",
+                        action.dims()
+                    );
+                }
+            }
+            Ok(folo_world::VelocityOutput {
+                velocity: Tensor::zeros(x_t.dims()),
+                reward: None,
+                done_logits: None,
+            })
+        }
+    }
+    for act_cfg in [WorldActionConfig::Discrete { num_actions: 4 }, WorldActionConfig::Continuous { dim: 2 }]
+    {
+        for ctx_len in [1usize, 3] {
+            let m = StrictSingleActionModel {
+                cfg: WorldModelConfig::new(WorldScale::TinyTest, [16, 16], ctx_len, act_cfg.clone()),
+            };
+            let cfg_sample = SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(1.5);
+            let mut eng = RolloutEngine::new(m, cfg_sample, 7).unwrap();
+            eng.reset_frames(&[Image::new(16, 16, [1, 2, 3])], Some(7)).unwrap();
+            let step_act = match act_cfg {
+                WorldActionConfig::Discrete { .. } => Action::Discrete(1),
+                WorldActionConfig::Continuous { .. } => Action::Continuous(vec![0.5, -0.5]),
+            };
+            assert!(eng.step(&step_act).is_ok());
+            assert!(eng.step(&step_act).is_ok());
+        }
+    }
 }

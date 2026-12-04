@@ -171,6 +171,29 @@ fn gpu_flow_world_model_parity_and_forward_plans_run_many() {
         gpu_engine.plan_refusal()
     );
 
+    // 3. context_len == 1 repeating the exact same discrete action must still hit ForwardPlans replay
+    //    (verifies action_history is omitted from plan inputs so there is no duplicate-buffer aliasing).
+    let cfg_l1 = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        1,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    );
+    let mut gpu_l1 = FlowWorldModel::new(cfg_l1, &mut Rng::seed(29)).unwrap();
+    gpu_l1.to_device(dev).unwrap();
+    gpu_l1.eval();
+    let mut eng_l1 = RolloutEngine::new(gpu_l1, SampleConfig::new(OdeSolver::Euler, 1), 99).unwrap();
+    eng_l1.reset_tensor(Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng), Some(99)).unwrap();
+    for _ in 0..4 {
+        eng_l1.step(&Action::Discrete(2)).unwrap();
+    }
+    assert!(
+        eng_l1.plan_replays() >= 2,
+        "expected ForwardPlans replay when repeating a discrete action at context_len=1 (replays={}, refusal={:?})",
+        eng_l1.plan_replays(),
+        eng_l1.plan_refusal()
+    );
+
     // Also verify 3-step Euler replays cleanly on the same engine.
     let replays_before = gpu_engine.plan_replays();
     gpu_engine.set_sample_config(SampleConfig::new(OdeSolver::Euler, 3)).unwrap();

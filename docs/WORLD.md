@@ -22,7 +22,7 @@ Encoder (4 levels: H, H/2, H/4, H/8)    │      CondEmbed(t, tau, action) ─�
    │                                    │                                    │
    ▼                                    │                                    │
 Bottleneck (H/8, c3)                    │                                    │
-  mid.res1 (AdaGnResBlock) ─────────────┼──► optional RewardDoneHead (GAP + cond -> symlog r, done[2])
+  mid.res1 (AdaGnResBlock) ─────────────┼──► optional RewardDoneHead (GAP + GMP + cond -> symlog r, done[2])
   M × BottleneckAttnBlock               │
       (GroupNorm + MultiHeadAttention   │
        with QK-RMSNorm & RoPE2d + skip) │
@@ -143,15 +143,19 @@ with `FrameNormalize::NegOneToOne`:
   interior steps, explicit Euler on the final step at `t = 1`).
 - **Classifier-free guidance:** When `cfg_scale != 1.0`, evaluates conditioned and null-action passes and
   combines `v = v_uncond + cfg_scale * (v_cond - v_uncond)`.
-- **Zero-upload GPU execution:** Timesteps `t_k`, context noise `tau`, and CFG null actions are created
-  with on-device `Tensor::full_with` / `Tensor::zeros_with`, initial noise `z0` is generated on-device via
-  Philox `Tensor::randn_on`, and discrete actions (`0..num_actions`) are pre-cached on device by
-  `RolloutEngine::new`.
+- **Zero-upload GPU execution (discrete actions):** Timesteps `t_k`, context noise `tau`, and CFG null
+  actions are created with on-device `Tensor::full_with` / `Tensor::zeros_with`, initial noise `z0` is
+  generated on-device via Philox `Tensor::randn_on`, and discrete actions (`0..num_actions`) are pre-cached
+  on device by `RolloutEngine::new` (continuous-action rollouts upload only the small current-step action
+  vector per step).
 - **Command-list replay (`ForwardPlans::run_many`):** `RolloutEngine::step` compiles the entire multi-step
-  ODE integration plus context-window shift (`[frame_1..L-1, next_frame]`) into one cached GPU command
-  list keyed by `(solver, num_steps, cfg_scale, tau, clamp_output, context_len, has_reward_done)`.
-- **Counterfactual branching:** `RolloutState` holds an immutable device-resident context tensor, step
-  count, and Philox counter; `fork_state()` and `restore_state()` are O(1) with zero GPU copies.
+  ODE integration plus the context-window shift (`[frame_1..L-1, next_frame]`) and, when
+  `context_len > 1` and `WorldModel::supports_action_history()` is `true`, the device-resident
+  action-history ring shift (`[act_1..L-1, action]`) into one cached GPU command list keyed by
+  `(solver, num_steps, cfg_scale, tau, clamp_output, context_len, has_reward_done, use_history)`.
+- **Counterfactual branching:** `RolloutState` holds immutable device-resident `context` and
+  `action_history` tensors, step count, and Philox counter; `fork_state()` and `restore_state()` are O(1)
+  with zero GPU copies.
 
 ## `.folo` world format (`TaskKind::World`)
 
@@ -159,8 +163,10 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
 
 - `folo.task = "world"` (rejected cleanly by detection `ModelFile::open` with `Error::Metadata`).
 - `folo.arch`: `"folo-world-tiny"`, `"folo-world-n"`, `"folo-world-s"`, or `"folo-world-m"`.
-- `folo.config`: JSON object of `WorldWeightsMeta` containing `"family": "folo-world"`, `"spec": 1`,
-  `model` (`WorldModelConfig`), `default_solver`, `default_denoise_steps`, and optional `action_space`.
+- `folo.config`: JSON object of `WorldWeightsMeta` containing `"family": "folo-world"`, `"spec": 2`
+  (legacy `"spec": 1` single-action / GAP-only / `[32, 64, 128, 256]` Nano files remain supported for
+  loading and resuming), `model` (`WorldModelConfig`), `default_solver`, `default_denoise_steps`, and
+  optional `action_space`.
 - `export_world_f16` writes unfused `F16` weights (`fuse = false`, leaving `folo.fused` unset since
   `FlowWorldModel` uses `GroupNorm`, not `BatchNorm`).
 - `load_world_weights_from_bytes` and `write_world_weights_to_bytes` are `wasm32`-clean for in-browser

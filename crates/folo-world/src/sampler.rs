@@ -182,7 +182,7 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
     let dt = 1.0f32 / (cfg.num_steps as f32);
     let tau = Tensor::full_with([b], cfg.context_noise_level as f64, dtype, device)?;
     let null_action = if cfg.uses_cfg() {
-        Some(make_null_action(&model.config().action, b, model.config().context_len, dtype, device)?)
+        Some(make_null_action(&model.config().action, b, action, dtype, device)?)
     } else {
         None
     };
@@ -331,17 +331,33 @@ fn eval_velocity<W: WorldModel + ?Sized>(
 fn make_null_action(
     cfg: &WorldActionConfig,
     batch: usize,
-    context_len: usize,
+    action: &Tensor,
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    Ok(match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            Tensor::full_with([batch, context_len], num_actions as f64, DType::U32, device)?
-        }
+    match *cfg {
+        WorldActionConfig::Discrete { num_actions } => match action.dims() {
+            [b] if *b == batch => Ok(Tensor::full_with([batch], num_actions as f64, DType::U32, device)?),
+            [b, l] if *b == batch => {
+                Ok(Tensor::full_with([batch, *l], num_actions as f64, DType::U32, device)?)
+            }
+            dims => Err(WorldError::Invalid(format!(
+                "sample_next_frame: discrete action must have shape [{batch}] or [{batch}, L], got {dims:?}"
+            ))),
+        },
         // Trailing column is `cond_flag = 0.0`, keeping dropped CFG distinct from real zero actions.
-        WorldActionConfig::Continuous { dim } => {
-            Tensor::zeros_with([batch, context_len, dim + 1], dtype, device)?
-        }
-    })
+        WorldActionConfig::Continuous { dim } => match action.dims() {
+            [b, d] if *b == batch && (*d == dim || *d == dim + 1) => {
+                Ok(Tensor::zeros_with([batch, dim + 1], dtype, device)?)
+            }
+            [b, l, d] if *b == batch && (*d == dim || *d == dim + 1) => {
+                Ok(Tensor::zeros_with([batch, *l, dim + 1], dtype, device)?)
+            }
+            dims => Err(WorldError::Invalid(format!(
+                "sample_next_frame: continuous action must have shape [{batch}, {dim}|{}] or [{batch}, L, {dim}|{}], got {dims:?}",
+                dim + 1,
+                dim + 1
+            ))),
+        },
+    }
 }

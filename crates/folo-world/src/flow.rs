@@ -10,33 +10,78 @@ use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, symlog};
 
 /// Hyperparameters for [`FlowObjective`].
+///
+/// Deserializing a legacy JSON config that omits the newer fields (`t_zero_prob`, `x1_loss_weighting`,
+/// `done_pos_weight`) preserves pre-v2 objective semantics (`0.0`, `false`, `1.0`) so resumed checkpoints
+/// keep their exact loss and RNG sequence, while [`FlowObjectiveConfig::default`] provides the recommended
+/// defaults for fresh runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct FlowObjectiveConfig {
     /// Mean `mu` of the logit-normal flow-time distribution `u ~ N(mu, sigma^2)`, `t = sigmoid(u)`.
+    #[serde(default = "default_logit_normal_mean")]
     pub logit_normal_mean: f32,
     /// Standard deviation `sigma > 0` of the logit-normal flow-time distribution.
+    #[serde(default = "default_logit_normal_std")]
     pub logit_normal_std: f32,
     /// Probability of sampling exact `t = 0.0` so step-0 of 1-step and few-step Euler rollouts is
     /// densely supervised (`0.0` disables boundary sampling).
+    #[serde(default = "default_legacy_t_zero_prob")]
     pub t_zero_prob: f32,
-    /// When `true` (default), weight the velocity residual by `(1 - t)` so the flow MSE operates in
-    /// clean `x1`-space (`mean(((v_pred - v*) * (1 - t))^2) == mean((x1_hat - x1)^2)`), eliminating the
-    /// `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95`.
+    /// When `true` (default in [`Self::default`]), weight the velocity residual by `(1 - t)` so the flow MSE
+    /// operates in clean `x1`-space (`mean(((v_pred - v*) * (1 - t))^2) == mean((x1_hat - x1)^2)`), eliminating
+    /// the `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95`.
+    #[serde(default = "default_legacy_x1_loss_weighting")]
     pub x1_loss_weighting: bool,
     /// Probability of applying context noise augmentation (`tau ~ U(0, max_context_noise)`) to a sample.
+    #[serde(default = "default_context_noise_prob")]
     pub context_noise_prob: f32,
     /// Upper bound `tau_max` in `[0.0, 1.0]` for context noise augmentation.
+    #[serde(default = "default_max_context_noise")]
     pub max_context_noise: f32,
     /// Probability of replacing the action with the CFG null token during training (`0.0` disables dropout).
+    #[serde(default = "default_cfg_drop_prob")]
     pub cfg_drop_prob: f32,
     /// Weight multiplying the auxiliary symlog reward MSE loss when reward head & targets are present.
+    #[serde(default = "default_reward_loss_weight")]
     pub reward_loss_weight: f32,
     /// Weight multiplying the auxiliary 2-class done cross-entropy loss when done head & targets are present.
+    #[serde(default = "default_done_loss_weight")]
     pub done_loss_weight: f32,
-    /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`>= 1.0`),
-    /// preventing rare terminal transitions from collapsing to all-`Running`.
+    /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`> 0.0`,
+    /// default `4.0`), preventing rare terminal transitions from collapsing to all-`Running`.
+    #[serde(default = "default_legacy_done_pos_weight")]
     pub done_pos_weight: f32,
+}
+
+fn default_logit_normal_mean() -> f32 {
+    -0.4
+}
+fn default_logit_normal_std() -> f32 {
+    1.0
+}
+fn default_legacy_t_zero_prob() -> f32 {
+    0.0
+}
+fn default_legacy_x1_loss_weighting() -> bool {
+    false
+}
+fn default_context_noise_prob() -> f32 {
+    0.15
+}
+fn default_max_context_noise() -> f32 {
+    0.10
+}
+fn default_cfg_drop_prob() -> f32 {
+    0.1
+}
+fn default_reward_loss_weight() -> f32 {
+    0.05
+}
+fn default_done_loss_weight() -> f32 {
+    0.02
+}
+fn default_legacy_done_pos_weight() -> f32 {
+    1.0
 }
 
 impl Default for FlowObjectiveConfig {

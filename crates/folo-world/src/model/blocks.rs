@@ -34,6 +34,15 @@ pub enum ActionEncoder {
         /// Embedding width per action slot.
         slot_dim: usize,
     },
+    /// Legacy `spec = 1` discrete action lookup table `[num_actions + 1, cond_dim]` (single current action).
+    DiscreteV1 {
+        /// Token embedding table directly in `cond_dim`.
+        emb: Embedding,
+        /// Number of valid discrete actions (null token index).
+        num_actions: usize,
+        /// Model context length `L` (for validating optional `[B, L]` inputs).
+        context_len: usize,
+    },
     /// Continuous action encoder `Linear(dim + 1, slot_dim) -> GELU -> flatten(L * slot_dim) -> Linear(L * slot_dim, cond_dim)`.
     ///
     /// The extra trailing feature per step is a conditioning-present flag (`1.0` for real actions, `0.0` for
@@ -50,14 +59,53 @@ pub enum ActionEncoder {
         /// Per-step hidden width.
         slot_dim: usize,
     },
+    /// Legacy `spec = 1` continuous action MLP `Linear(dim + 1, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`
+    /// (single current action).
+    ContinuousV1 {
+        /// First projection (`dim + 1 -> cond_dim`).
+        fc1: Linear,
+        /// Second projection (`cond_dim -> cond_dim`).
+        fc2: Linear,
+        /// Expected continuous action dimension (without the trailing conditioning flag).
+        dim: usize,
+        /// Model context length `L` (for validating optional `[B, L, dim(+1)]` inputs).
+        context_len: usize,
+    },
 }
 
 impl ActionEncoder {
-    /// Construct an action encoder matching `cfg` across `context_len` temporal action slots.
+    /// Construct an action encoder matching `cfg` across `context_len` temporal action slots
+    /// (current [`crate::WORLD_FORMAT_SPEC`]).
     pub fn new(cfg: &WorldActionConfig, cond_dim: usize, context_len: usize, rng: &mut Rng) -> Result<Self> {
+        Self::new_with_spec(cfg, cond_dim, context_len, crate::io::WORLD_FORMAT_SPEC, rng)
+    }
+
+    /// Construct an action encoder for a specific `.folo` world format `format_spec` (`1` or `2`).
+    pub(crate) fn new_with_spec(
+        cfg: &WorldActionConfig,
+        cond_dim: usize,
+        context_len: usize,
+        format_spec: u32,
+        rng: &mut Rng,
+    ) -> Result<Self> {
         cfg.validate()?;
         if context_len == 0 {
             return Err(WorldError::Invalid("ActionEncoder: context_len must be >= 1".into()));
+        }
+        if format_spec == crate::io::WORLD_FORMAT_SPEC_V1 {
+            return Ok(match *cfg {
+                WorldActionConfig::Discrete { num_actions } => {
+                    let weight =
+                        folo_nn::init::normal([num_actions + 1, cond_dim], 0.5, rng).requires_grad_();
+                    let emb = Embedding::from_tensor(weight)?;
+                    Self::DiscreteV1 { emb, num_actions, context_len }
+                }
+                WorldActionConfig::Continuous { dim } => {
+                    let fc1 = Linear::new(dim + 1, cond_dim, true, rng);
+                    let fc2 = Linear::new(cond_dim, cond_dim, true, rng);
+                    Self::ContinuousV1 { fc1, fc2, dim, context_len }
+                }
+            });
         }
         let slot_dim = (cond_dim / context_len).max(16);
         let flat_dim = context_len * slot_dim;
@@ -86,6 +134,27 @@ impl ActionEncoder {
     ///   inputs are left-padded on-device with `L - 1` unconditioned `[0..0, 0.0]` slots).
     pub fn forward(&self, action: &Tensor, batch: usize) -> Result<Tensor> {
         match self {
+            Self::DiscreteV1 { emb, num_actions, context_len } => {
+                if !matches!(action.dtype(), DType::U32 | DType::I64) {
+                    return Err(WorldError::Invalid(format!(
+                        "discrete action must have dtype U32 or I64, got {}",
+                        action.dtype()
+                    )));
+                }
+                let ids = match action.dims() {
+                    [b] if *b == batch => action.clone(),
+                    [b, 1] if *b == batch => action.reshape([batch])?,
+                    [b, l] if *b == batch && *l == *context_len => {
+                        action.narrow(1, context_len - 1, 1)?.reshape([batch])?
+                    }
+                    dims => {
+                        return Err(WorldError::Invalid(format!(
+                            "discrete action must have shape [{batch}], [{batch}, 1], or [{batch}, {context_len}], got {dims:?} (num_actions={num_actions})"
+                        )));
+                    }
+                };
+                Ok(emb.forward(&ids)?)
+            }
             Self::Discrete { emb, proj, num_actions, context_len, slot_dim } => {
                 if !matches!(action.dtype(), DType::U32 | DType::I64) {
                     return Err(WorldError::Invalid(format!(
@@ -169,6 +238,35 @@ impl ActionEncoder {
                 let h = fc1.forward(&flat)?.gelu()?.reshape([batch, context_len * slot_dim])?;
                 Ok(fc2.forward(&h)?)
             }
+            Self::ContinuousV1 { fc1, fc2, dim, context_len } => {
+                let dt = fc1.weight.dtype();
+                let a = match_dtype(action, dt)?;
+                let with_flag = match a.dims() {
+                    [b, d] if *b == batch && *d == *dim => {
+                        let flag = Tensor::full_with([batch, 1], 1.0, dt, a.device())?;
+                        Tensor::cat(&[a, flag], 1)?
+                    }
+                    [b, d] if *b == batch && *d == *dim + 1 => a,
+                    [b, l, d] if *b == batch && *l == *context_len && (*d == *dim || *d == *dim + 1) => {
+                        let last = a.narrow(1, context_len - 1, 1)?.reshape([batch, *d])?;
+                        if *d == *dim {
+                            let flag = Tensor::full_with([batch, 1], 1.0, dt, last.device())?;
+                            Tensor::cat(&[last, flag], 1)?
+                        } else {
+                            last
+                        }
+                    }
+                    dims => {
+                        return Err(WorldError::Invalid(format!(
+                            "continuous action must have shape [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}], got {dims:?}",
+                            dim + 1,
+                            dim + 1
+                        )));
+                    }
+                };
+                let h = fc1.forward(&with_flag)?.gelu()?;
+                Ok(fc2.forward(&h)?)
+            }
         }
     }
 }
@@ -180,7 +278,10 @@ impl Module for ActionEncoder {
                 f("emb", emb);
                 f("proj", proj);
             }
-            Self::Continuous { fc1, fc2, .. } => {
+            Self::DiscreteV1 { emb, .. } => {
+                f("emb", emb);
+            }
+            Self::Continuous { fc1, fc2, .. } | Self::ContinuousV1 { fc1, fc2, .. } => {
                 f("fc1", fc1);
                 f("fc2", fc2);
             }
@@ -212,12 +313,24 @@ pub struct CondEmbed {
 
 impl CondEmbed {
     /// Create a [`CondEmbed`] module with sinusoidal width `time_dim`, output width `cond_dim`, and
-    /// `context_len` temporal action history slots.
+    /// `context_len` temporal action history slots (current [`crate::WORLD_FORMAT_SPEC`]).
     pub fn new(
         time_dim: usize,
         cond_dim: usize,
         context_len: usize,
         action_cfg: &WorldActionConfig,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        Self::new_with_spec(time_dim, cond_dim, context_len, action_cfg, crate::io::WORLD_FORMAT_SPEC, rng)
+    }
+
+    /// Create a [`CondEmbed`] module matching `.folo` world format `format_spec` (`1` or `2`).
+    pub(crate) fn new_with_spec(
+        time_dim: usize,
+        cond_dim: usize,
+        context_len: usize,
+        action_cfg: &WorldActionConfig,
+        format_spec: u32,
         rng: &mut Rng,
     ) -> Result<Self> {
         let time_emb = SinusoidalTimeEmbedding::new(time_dim)?;
@@ -226,7 +339,7 @@ impl CondEmbed {
         let tau_emb = SinusoidalTimeEmbedding::new(time_dim)?;
         let tau_fc1 = Linear::new(time_dim, cond_dim, true, rng);
         let tau_fc2 = Linear::new(cond_dim, cond_dim, true, rng);
-        let action = ActionEncoder::new(action_cfg, cond_dim, context_len, rng)?;
+        let action = ActionEncoder::new_with_spec(action_cfg, cond_dim, context_len, format_spec, rng)?;
         let out_fc1 = Linear::new(cond_dim, cond_dim, true, rng);
         let out_fc2 = Linear::new(cond_dim, cond_dim, true, rng);
         Ok(Self { time_emb, time_fc1, time_fc2, tau_emb, tau_fc1, tau_fc2, action, out_fc1, out_fc2 })
@@ -364,37 +477,55 @@ impl Module for BottleneckAttnBlock {
     }
 }
 
-/// Auxiliary symlog reward and 2-class terminal (`done`) head tapping `mid.res1` (mean + max spatial pool) + `cond`.
+/// Auxiliary symlog reward and 2-class terminal (`done`) head tapping `mid.res1` (mean + max spatial pool
+/// in spec 2, or mean-only in legacy spec 1) + `cond`.
 pub struct RewardDoneHead {
-    /// Hidden projection `Linear(2 * c3 + cond_dim, cond_dim)`.
+    /// Hidden projection `Linear(2 * c3 + cond_dim, cond_dim)` (spec 2) or `Linear(c3 + cond_dim, cond_dim)` (spec 1).
     pub fc1: Linear,
     /// Scalar symlog reward output `Linear(cond_dim, 1)`.
     pub reward_out: Linear,
     /// 2-class done logits output `Linear(cond_dim, 2)` (`[running, done]`).
     pub done_out: Linear,
+    /// Whether global max pooling is concatenated alongside global average pooling (`true` in spec 2, `false` in spec 1).
+    use_max_pool: bool,
 }
 
 impl RewardDoneHead {
     /// Construct a [`RewardDoneHead`] consuming mean- and max-pooled bottleneck features `feat_dim` and `cond_dim`.
     pub fn new(feat_dim: usize, cond_dim: usize, rng: &mut Rng) -> Result<Self> {
+        Self::new_with_max_pool(feat_dim, cond_dim, true, rng)
+    }
+
+    /// Construct a [`RewardDoneHead`] with explicit `use_max_pool` (`true` = spec 2 GAP+GMP, `false` = spec 1 GAP).
+    pub(crate) fn new_with_max_pool(
+        feat_dim: usize,
+        cond_dim: usize,
+        use_max_pool: bool,
+        rng: &mut Rng,
+    ) -> Result<Self> {
         if feat_dim == 0 || cond_dim == 0 {
             return Err(WorldError::Invalid(format!(
                 "RewardDoneHead: feat_dim ({feat_dim}) and cond_dim ({cond_dim}) must be > 0"
             )));
         }
-        let fc1 = Linear::new(2 * feat_dim + cond_dim, cond_dim, true, rng);
+        let in_dim = if use_max_pool { 2 * feat_dim + cond_dim } else { feat_dim + cond_dim };
+        let fc1 = Linear::new(in_dim, cond_dim, true, rng);
         let reward_out = Linear::new(cond_dim, 1, true, rng);
         let done_out = Linear::new(cond_dim, 2, true, rng);
-        Ok(Self { fc1, reward_out, done_out })
+        Ok(Self { fc1, reward_out, done_out, use_max_pool })
     }
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `mid_feat [B, C, H, W]` and `cond [B, cond_dim]`.
     pub fn forward(&self, mid_feat: &Tensor, cond: &Tensor) -> Result<(Tensor, Tensor)> {
         let pooled_mean = mid_feat.mean([2, 3], false)?;
-        let pooled_max = mid_feat.max([2, 3], false)?;
         let target_dt = pooled_mean.dtype();
         let cond_c = match_dtype(cond, target_dt)?;
-        let joined = Tensor::cat(&[pooled_mean, pooled_max, cond_c], 1)?;
+        let joined = if self.use_max_pool {
+            let pooled_max = mid_feat.max([2, 3], false)?;
+            Tensor::cat(&[pooled_mean, pooled_max, cond_c], 1)?
+        } else {
+            Tensor::cat(&[pooled_mean, cond_c], 1)?
+        };
         let h = self.fc1.forward(&joined)?.gelu()?;
         let reward = self.reward_out.forward(&h)?;
         let done_logits = self.done_out.forward(&h)?;

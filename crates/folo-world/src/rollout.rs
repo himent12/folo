@@ -103,7 +103,7 @@ pub struct RolloutEngine<W: WorldModel> {
     sample_cfg: SampleConfig,
     state: RolloutState,
     plans: ForwardPlans,
-    slot_masks: HashMap<([u64; 7], usize, usize), u8>,
+    slot_masks: HashMap<([u64; 8], usize, usize), u8>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -141,7 +141,8 @@ impl<W: WorldModel> RolloutEngine<W> {
         )?;
         let action_history = empty_action_history(&cfg.action, cfg.context_len, dtype, device)?;
         let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
-        let discrete_actions = build_discrete_action_cache(&cfg.action, device)?;
+        let use_history = model.supports_action_history() && cfg.context_len > 1;
+        let discrete_actions = build_discrete_action_cache(&cfg.action, use_history, device)?;
 
         Ok(Self {
             model,
@@ -202,12 +203,23 @@ impl<W: WorldModel> RolloutEngine<W> {
     /// Reset the context window from RGB [`Image`]s (oldest to newest) and optional chronological
     /// `context_actions` transitioning between consecutive context frames (right-aligned into the
     /// `context_len - 1` history slots preceding the next step).
+    ///
+    /// Rejects `context_actions.len() > frames.len().saturating_sub(1)` so left-padded static frame
+    /// slots never receive real action tokens (matching training's `step_mask` null-padding).
     pub fn reset_frames_with_actions(
         &mut self,
         frames: &[Image],
         context_actions: &[Action],
         seed: Option<u64>,
     ) -> Result<()> {
+        if context_actions.len() > frames.len().saturating_sub(1) {
+            return Err(WorldError::Invalid(format!(
+                "RolloutEngine::reset_frames_with_actions: got {} context_actions for {} frames (at most {} transitions between consecutive frames)",
+                context_actions.len(),
+                frames.len(),
+                frames.len().saturating_sub(1)
+            )));
+        }
         let cfg = self.model.config();
         let codec = self.model.codec();
         let c_z = codec.latent_channels();
@@ -357,10 +369,10 @@ impl<W: WorldModel> RolloutEngine<W> {
             let mut step_rng =
                 Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.rng_counter, 0x574F_524C]));
             let z0 = Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?;
-            let action_tensor = self.prepare_action_tensor(action)?;
-
             let model_cfg = self.model.config();
             let context_len = model_cfg.context_len;
+            let use_history = self.model.supports_action_history() && context_len > 1;
+            let action_tensor = self.prepare_action_tensor(action, use_history)?;
             let has_rd = model_cfg.predict_reward_done;
             let plan_key = [
                 cfg.solver.plan_tag(),
@@ -370,6 +382,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 u64::from(cfg.clamp_output),
                 context_len as u64,
                 u64::from(has_rd),
+                u64::from(use_history),
             ];
             let slot_key = (plan_key, h, w);
 
@@ -388,55 +401,56 @@ impl<W: WorldModel> RolloutEngine<W> {
             let recorded_mask = Cell::new(None::<u8>);
 
             let model = &self.model;
-            let outs = self.plans.run_many::<WorldError>(
-                &plan_key,
-                &[&self.state.context, &z0, &action_tensor, &self.state.action_history],
-                &list_ext,
-                |ins| {
-                    let full_action = if context_len > 1 {
-                        let tail = ins[3].narrow(1, 1, context_len - 1)?;
-                        Tensor::cat(&[tail, ins[2].clone()], 1)?
-                    } else {
-                        ins[2].clone()
-                    };
-                    let sampled = sample_next_frame_from_noise(model, ins[0], &full_action, ins[1], cfg)?;
-                    let mut mask = 0u8;
-                    let mut out = Vec::with_capacity(6);
-                    let rgb_frame = if is_pixel_identity {
-                        sampled.frame.clone()
-                    } else {
-                        model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
-                    };
-                    out.push(rgb_frame);
-                    if context_len > 1 {
-                        let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
-                        let next_ctx = Tensor::cat(&[tail, sampled.frame], 1)?;
-                        out.push(next_ctx);
-                        mask |= SLOT_NEXT_CTX;
-                    } else if !is_pixel_identity {
-                        out.push(sampled.frame);
-                        mask |= SLOT_NEXT_CTX;
-                    }
-                    if cfg.clamp_output || !is_pixel_identity {
-                        out.push(sampled.raw_frame);
-                        mask |= SLOT_RAW_LATENT;
-                    }
-                    if let Some(r) = sampled.reward {
-                        out.push(r);
-                        mask |= SLOT_REWARD;
-                    }
-                    if let Some(d) = sampled.done_logits {
-                        out.push(d);
-                        mask |= SLOT_DONE;
-                    }
-                    if context_len > 1 {
-                        out.push(full_action);
-                        mask |= SLOT_NEXT_ACT_HIST;
-                    }
-                    recorded_mask.set(Some(mask));
-                    Ok(out)
-                },
-            )?;
+            // Omit `self.state.action_history` from plan inputs when `!use_history` (`context_len == 1`
+            // or a single-action `WorldModel`), avoiding GPU buffer-aliasing rejections on repeated
+            // discrete actions and preserving the `[B]` / `[B, A]` action contract for custom models.
+            let plan_inputs: [&Tensor; 4] =
+                [&self.state.context, &z0, &action_tensor, &self.state.action_history];
+            let active_inputs: &[&Tensor] = if use_history { &plan_inputs } else { &plan_inputs[..3] };
+            let outs = self.plans.run_many::<WorldError>(&plan_key, active_inputs, &list_ext, |ins| {
+                let full_action = if use_history {
+                    let tail = ins[3].narrow(1, 1, context_len - 1)?;
+                    Tensor::cat(&[tail, ins[2].clone()], 1)?
+                } else {
+                    ins[2].clone()
+                };
+                let sampled = sample_next_frame_from_noise(model, ins[0], &full_action, ins[1], cfg)?;
+                let mut mask = 0u8;
+                let mut out = Vec::with_capacity(6);
+                let rgb_frame = if is_pixel_identity {
+                    sampled.frame.clone()
+                } else {
+                    model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
+                };
+                out.push(rgb_frame);
+                if context_len > 1 {
+                    let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
+                    let next_ctx = Tensor::cat(&[tail, sampled.frame], 1)?;
+                    out.push(next_ctx);
+                    mask |= SLOT_NEXT_CTX;
+                } else if !is_pixel_identity {
+                    out.push(sampled.frame);
+                    mask |= SLOT_NEXT_CTX;
+                }
+                if cfg.clamp_output || !is_pixel_identity {
+                    out.push(sampled.raw_frame);
+                    mask |= SLOT_RAW_LATENT;
+                }
+                if let Some(r) = sampled.reward {
+                    out.push(r);
+                    mask |= SLOT_REWARD;
+                }
+                if let Some(d) = sampled.done_logits {
+                    out.push(d);
+                    mask |= SLOT_DONE;
+                }
+                if use_history {
+                    out.push(full_action);
+                    mask |= SLOT_NEXT_ACT_HIST;
+                }
+                recorded_mask.set(Some(mask));
+                Ok(out)
+            })?;
 
             let slot_mask = match recorded_mask.get() {
                 Some(m) => {
@@ -464,14 +478,11 @@ impl<W: WorldModel> RolloutEngine<W> {
             };
             let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
             let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
-            let next_action_history = if (slot_mask & SLOT_NEXT_ACT_HIST) != 0 {
-                iter.next().expect("shifted action history output")
-            } else {
-                action_tensor
-            };
+            if (slot_mask & SLOT_NEXT_ACT_HIST) != 0 {
+                self.state.action_history = iter.next().expect("shifted action history output");
+            }
 
             self.state.context = next_context;
-            self.state.action_history = next_action_history;
             self.state.step += 1;
             self.state.rng_counter += 1;
 
@@ -488,7 +499,7 @@ impl<W: WorldModel> RolloutEngine<W> {
         Ok(out)
     }
 
-    fn prepare_action_tensor(&self, action: &Action) -> Result<Tensor> {
+    fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
         match (&self.model.config().action, action) {
             (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
                 let i = *idx as usize;
@@ -509,10 +520,14 @@ impl<W: WorldModel> RolloutEngine<W> {
                 if vals.iter().any(|v| !v.is_finite()) {
                     return Err(WorldError::Invalid("continuous action contains non-finite value".into()));
                 }
-                let mut with_flag = Vec::with_capacity(*dim + 1);
-                with_flag.extend_from_slice(vals);
-                with_flag.push(1.0);
-                let mut t = Tensor::from_vec(with_flag, [1, 1, *dim + 1])?;
+                let mut t = if use_history {
+                    let mut with_flag = Vec::with_capacity(*dim + 1);
+                    with_flag.extend_from_slice(vals);
+                    with_flag.push(1.0);
+                    Tensor::from_vec(with_flag, [1, 1, *dim + 1])?
+                } else {
+                    Tensor::from_slice(vals, [1, *dim])?
+                };
                 if self.dtype != DType::F32 {
                     t = t.to_dtype(self.dtype)?;
                 }
@@ -528,12 +543,21 @@ impl<W: WorldModel> RolloutEngine<W> {
     }
 }
 
-fn build_discrete_action_cache(cfg: &WorldActionConfig, device: Device) -> Result<Vec<Tensor>> {
+fn build_discrete_action_cache(
+    cfg: &WorldActionConfig,
+    use_history: bool,
+    device: Device,
+) -> Result<Vec<Tensor>> {
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let mut cache = Vec::with_capacity(num_actions);
             for i in 0..num_actions {
-                cache.push(Tensor::full_with([1, 1], i as f64, DType::U32, device)?);
+                let t = if use_history {
+                    Tensor::full_with([1, 1], i as f64, DType::U32, device)?
+                } else {
+                    Tensor::full_with([1], i as f64, DType::U32, device)?
+                };
+                cache.push(t);
             }
             Ok(cache)
         }
@@ -568,7 +592,8 @@ fn build_action_history(
     if keep == 0 {
         return empty_action_history(cfg, context_len, dtype, device);
     }
-    let tail = &context_actions[context_actions.len() - keep..];
+    let tail_start = context_actions.len() - keep;
+    let tail = &context_actions[tail_start..];
     let start_slot = context_len - keep;
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
@@ -580,7 +605,8 @@ fn build_action_history(
                     }
                     other => {
                         return Err(WorldError::Invalid(format!(
-                            "context_actions[{offset}] {other:?} invalid for Discrete({num_actions})"
+                            "context_actions[{}] {other:?} invalid for Discrete({num_actions})",
+                            tail_start + offset
                         )));
                     }
                 }
@@ -599,7 +625,8 @@ fn build_action_history(
                     }
                     other => {
                         return Err(WorldError::Invalid(format!(
-                            "context_actions[{offset}] {other:?} invalid for Continuous({dim})"
+                            "context_actions[{}] {other:?} invalid for Continuous({dim})",
+                            tail_start + offset
                         )));
                     }
                 }

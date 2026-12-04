@@ -38,9 +38,11 @@ pub trait WorldModel: Module {
     /// - `context`: `[B, 3 * L, H, W]` stacked context frames in `[-1, 1]`.
     /// - `t`: `[B]` or `[B, 1]` flow time in `[0, 1]`.
     /// - `tau`: `[B]` or `[B, 1]` context noise level in `[0, 1]`.
-    /// - `action`: `[B]` (`U32` or `I64`, with null index `num_actions` for CFG) for discrete actions, or
-    ///   `[B, A]` (implicitly conditioned) / `[B, A + 1]` (explicit trailing conditioning flag `1.0` real /
-    ///   `0.0` null for CFG) float for continuous actions.
+    /// - `action`: single-step `[B]` (`U32` or `I64`, null index `num_actions` for CFG) for discrete
+    ///   actions or `[B, A]` / `[B, A + 1]` float (explicit trailing conditioning flag `1.0` real / `0.0`
+    ///   null for CFG) for continuous actions. Models returning `true` from
+    ///   [`Self::supports_action_history`] additionally accept full `L`-step action histories (`[B, L]`
+    ///   discrete or `[B, L, A]` / `[B, L, A + 1]` continuous, ordered oldest-to-current).
     fn predict_velocity(
         &self,
         x_t: &Tensor,
@@ -49,6 +51,15 @@ pub trait WorldModel: Module {
         tau: &Tensor,
         action: &Tensor,
     ) -> Result<VelocityOutput>;
+
+    /// Whether this model accepts `context_len`-step action histories (`[B, L]` discrete or
+    /// `[B, L, A]` / `[B, L, A + 1]` continuous) in [`Self::predict_velocity`].
+    ///
+    /// Defaults to `false` so custom single-action implementations keep receiving `[B]` / `[B, A]` /
+    /// `[B, A + 1]` from [`crate::RolloutEngine`]. [`FlowWorldModel`] (`spec >= 2`) overrides this to `true`.
+    fn supports_action_history(&self) -> bool {
+        false
+    }
 
     /// Spatial codec associated with this model (defaults to [`PIXEL_IDENTITY_CODEC`]).
     fn codec(&self) -> &dyn SpatialCodec {
