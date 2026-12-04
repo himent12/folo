@@ -54,7 +54,7 @@ pub struct BreakoutEnv {
     ball_r: f32,
     ball_speed: f32,
     bricks: Vec<Brick>,
-    bg_cache: Canvas,
+    bg_cache: std::sync::Arc<Canvas>,
 }
 
 impl BreakoutEnv {
@@ -82,7 +82,7 @@ impl BreakoutEnv {
             ball_r: (w.min(h) as f32 * 0.032).max(2.0),
             ball_speed: (w.min(h) as f32 * 0.042).max(1.5),
             bricks: Vec::new(),
-            bg_cache: Canvas::new(w as usize, h as usize),
+            bg_cache: std::sync::Arc::new(Canvas::new(w as usize, h as usize)),
         };
         env.reset(0);
         env
@@ -107,7 +107,7 @@ impl BreakoutEnv {
         fill_canvas_rect(&mut c, 0, 0, w, m, rail);
         fill_canvas_rect(&mut c, 0, 0, m, h, rail);
         fill_canvas_rect(&mut c, w.saturating_sub(m), 0, w, h, rail);
-        self.bg_cache = c;
+        self.bg_cache = std::sync::Arc::new(c);
     }
 
     fn parse_paddle_cmd(&self, action: &Action) -> f32 {

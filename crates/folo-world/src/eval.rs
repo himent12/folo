@@ -657,6 +657,9 @@ impl RewardDoneAccum {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+struct StepMark;
+
 struct StepTimer {
     total_ms: f64,
     steps: u64,
@@ -673,7 +676,9 @@ impl StepTimer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn mark(&self) {}
+    fn mark(&self) -> StepMark {
+        StepMark
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn record(&mut self, start: std::time::Instant) {
@@ -682,7 +687,7 @@ impl StepTimer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn record(&mut self, _start: ()) {
+    fn record(&mut self, _start: StepMark) {
         self.steps += 1;
     }
 

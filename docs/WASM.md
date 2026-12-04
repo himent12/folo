@@ -1,9 +1,11 @@
 # FOLO in the browser (folo-wasm)
 
-`crates/folo-wasm` runs FOLO detectors entirely in the page: it loads a `.folo` file from bytes and detects objects
-on **WebGPU** (folo-gpu's kernels through wgpu's browser backend) or, without WebGPU, on the **CPU** (folo-core's
-kernels compiled to wasm with SIMD128). Results have the shape of `POST /api/predict` (docs/API.md), so a page can
-switch between the server and the browser without changing how it reads them.
+`crates/folo-wasm` runs FOLO detectors, ByteTrack multi-object tracking, and interactive flow-matching world models
+entirely in the page: it loads a `.folo` file from bytes and runs inference on **WebGPU** (folo-gpu's kernels through
+wgpu's browser backend) or, without WebGPU, on the **CPU** (folo-core's kernels compiled to wasm with SIMD128).
+Detection results have the shape of `POST /api/predict` (docs/API.md), so a page can switch between the server and the
+browser without changing how it reads them; world rollouts (`FoloWorld`) emit tight RGBA `Uint8Array` frames ready for
+HTML5 `<canvas>` `ImageData` and support zero-server Real vs Model stepping against built-in environments.
 
 ## Building
 
@@ -171,14 +173,84 @@ Methods on `FoloTracker`:
 - `tracker.config() → FoloTrackConfig`: returns the resolved validated tracker configuration.
 - `tracker.info() → FoloTrackerInfo`: returns `{ frameId, activeTracks, lostTracks, config }`.
 
+### `FoloWorld` (interactive world models)
+
+Runs action-conditioned flow-matching world models (`folo-world-*`, `folo.task = "world"`) directly in the browser on
+WebGPU (with optional `f16` weights and `ForwardPlans::run_many` command-list replay) or WASM SIMD128 CPU.
+
+```js
+import init, { FoloWorld } from "/folo-wasm/folo_wasm.js";
+
+await init();
+const bytes = new Uint8Array(await (await fetch("./world-arena-f16.folo")).arrayBuffer());
+const world = await FoloWorld.load(bytes, { backend: "auto", precision: "auto", solver: "midpoint", denoiseSteps: 2, seed: 42 });
+
+world.backend();                                       // "webgpu" | "cpu"
+world.info();                                          // arch, width, height, contextFrames, actionSpace, params, ...
+
+// Seed from a built-in pure-Rust environment ("arena" | "breakout" | "drive") — also enables Real vs Model shadow stepping:
+const initRgba = world.resetEnv("arena", 42);          // Uint8Array (width * height * 4)
+// Or seed from custom canvas RGBA pixels (single frame or oldest-to-newest array):
+// world.resetRgba(imageData.data, imageData.width, imageData.height, 42);
+
+// O(1) counterfactual branching + async step:
+const forkId = world.fork();
+const out = await world.step(1, { solver: "euler", denoiseSteps: 3, cfgScale: 1.0 });
+// Draw directly onto a 2D canvas:
+ctx.putImageData(new ImageData(new Uint8ClampedArray(out.rgba.buffer, out.rgba.byteOffset, out.rgba.byteLength), out.width, out.height), 0, 0);
+// Optional Real vs Model shadow frame when seeded with resetEnv:
+if (out.realRgba) { /* draw out.realRgba side by side */ }
+
+world.restore(forkId);                                 // branch again from the exact same state & RNG counter
+const alt = await world.step(2);
+world.dropSnapshot(forkId);
+world.free();
+```
+
+#### `FoloWorld.load(bytes, options?) → Promise<FoloWorld>`
+`bytes` is a `Uint8Array` or `ArrayBuffer` containing a `folo.task = "world"` `.folo` weights or checkpoint file (EMA
+weights are loaded automatically when present; non-world detection `.folo` files reject cleanly). Options (`WorldLoadOptions`, all optional):
+
+| option | default | meaning |
+|---|---|---|
+| `backend` | `"auto"` | `"auto"`: probes WebGPU with a 1-step Euler pass + async readback and falls back to the CPU (`info().fallback` records why). `"webgpu"`: WebGPU or a rejected promise. `"cpu"`: always the CPU |
+| `precision` | `"auto"` | `"auto"` or `"f32"`: runs in `f32`. `"f16"`: casts weights and rollout tensors to `f16` on WebGPU when `shader-f16` is available (otherwise runs in `f32` and explains why in `info().precisionFallback`) |
+| `solver` | file's `default_solver` | default ODE integrator: `"euler"`, `"midpoint"`, or `"heun"` |
+| `denoiseSteps` | file's `default_denoise_steps` | default ODE denoising steps per frame (`>= 1`) |
+| `seed` | `0` | initial Philox RNG seed (non-negative integer) |
+
+#### Methods on `FoloWorld`
+- `world.resetRgba(rgba, width, height, seed?) → void`: resets the context buffer from a single RGBA `Uint8Array` /
+  `Uint8ClampedArray` (or an oldest-to-newest array of frames) of size `width × height × 4`, resizing to the model's
+  `width × height` if needed, and clears any active shadow environment.
+- `world.resetEnv(envId, seed?) → Uint8Array`: resets the context buffer from a built-in pure-Rust environment
+  (`"arena"`, `"breakout"`, or `"drive"`), retains a shadow environment for zero-server Real vs Model stepping, and
+  returns the initial frame as a tight RGBA `Uint8Array` (`width × height × 4`).
+- `world.step(action, options?) → Promise<WorldStepJsResult>`: advances one rollout step with a discrete index
+  (`number`) or continuous vector (`number[]` or `Float32Array`) and optional per-step overrides
+  (`WorldStepOptions`: `{ solver?, denoiseSteps?, cfgScale? }`). On WebGPU, frame, reward, and done tensors are
+  downloaded asynchronously (`download_async` / `download_many_async`, never blocking the page thread). Resolves to
+  `{ step, width, height, rgba, reward, done, latencyMs, realRgba, realReward, realDone }`, where `rgba` (and optional
+  `realRgba`) is a `Uint8Array` of length `width × height × 4` with alpha `255`.
+- `world.fork() → number`: takes an O(1) snapshot of the device-resident context tensor, step/RNG counters, and shadow
+  environment (bounded to 64 live handles, evicting the oldest when full).
+- `world.restore(handle) → void`: restores a previously forked snapshot without consuming it so multiple counterfactual
+  actions can branch from the same handle.
+- `world.dropSnapshot(handle) → void`: releases a snapshot handle.
+- `world.setSampleConfig(options) → void`: updates the default `solver`, `denoiseSteps`, and/or `cfgScale`.
+- `world.info() → WorldInfo`: returns `{ arch, width, height, contextFrames, defaultSolver, defaultDenoiseSteps, actionSpace, predictReward, predictDone, params, backend, precision, device, adapter, fallback, precisionFallback, simd128, threads, shadowEnv }`.
+- `world.backend() → "webgpu" | "cpu"`: returns the active backend.
+- `world.free()`: releases wasm and GPU buffers.
+
 ### Functions
 - `hasWebGpu()`: whether `navigator.gpu` exists. A `true` does not guarantee a usable device; `auto` checks that.
 - `version()`: the crate version.
 
-`folo_wasm.d.ts` types all of the above (`FoloLoadOptions`, `FoloDetectOptions`, `FoloTileDetectOptions`,
+`folo_wasm.d.ts` types all of the above (`FoloBackend`, `FoloLoadOptions`, `FoloDetectOptions`, `FoloTileDetectOptions`,
 `FoloTtaDetectOptions`, `FoloTileMergeMetric`, `FoloBoxFusion`, `FoloDetectResult`, `FoloBox`,
 `FoloDetectorInfo`, `FoloImage`, `FoloTracker`, `FoloTrackOptions`, `FoloTrackConfig`, `FoloTrackInputBox`,
-`FoloTrackState`, `FoloTrackedBox`, `FoloTrackerInfo`). wasm-bindgen's class declaration uses `Symbol.dispose`, so a strict type check of
+`FoloTrackState`, `FoloTrackedBox`, `FoloTrackerInfo`, `FoloWorld`, `WorldOdeSolver`, `WorldPrecisionChoice`,
+`WorldPrecision`, `WorldActionSpace`, `WorldLoadOptions`, `WorldStepOptions`, `WorldInfo`, `WorldStepJsResult`). wasm-bindgen's class declaration uses `Symbol.dispose`, so a strict type check of
 it needs the `esnext.disposable` lib (or `skipLibCheck`, as Studio has). `crates/folo-wasm/demo/api-check.ts`
 exercises the documented calls; CI runs `tsc -p crates/folo-wasm/demo/tsconfig.json` on it.
 

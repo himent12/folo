@@ -12,6 +12,7 @@ on:
       - crates/folo-gpu/**
       - crates/folo-nn/**
       - crates/folo-vision/**
+      - crates/folo-world/**
       - Cargo.toml
       - Cargo.lock
       - .cargo/**

@@ -1,11 +1,12 @@
-//! FOLO detectors and ByteTrack multi-object tracking in the browser:
+//! FOLO detectors, ByteTrack multi-object tracking, and interactive world models in the browser:
 //! [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) bindings over `folo-vision`'s predictor (`folo-*`
-//! and `folo2-*`) and `ByteTracker`, running on WebGPU (`folo-gpu`) or the wasm CPU backend (`folo-core`, SIMD128).
+//! and `folo2-*`), `ByteTracker`, and `folo-world`'s [`folo_world::RolloutEngine`], running on WebGPU
+//! (`folo-gpu`) or the wasm CPU backend (`folo-core`, SIMD128).
 //!
 //! The JS API (docs/WASM.md):
 //!
 //! ```js
-//! import init, { FoloDetector, FoloTracker, hasWebGpu } from "./folo-wasm/folo_wasm.js";
+//! import init, { FoloDetector, FoloTracker, FoloWorld, hasWebGpu } from "./folo-wasm/folo_wasm.js";
 //! await init();
 //! const det = await FoloDetector.load(bytes, { backend: "auto" }); // "auto" | "webgpu" | "cpu"
 //! const res = await det.detect(imageData, undefined, undefined, { conf: 0.25, iou: 0.7, maxDet: 300 });
@@ -13,15 +14,21 @@
 //! const tta = await det.detectTta(imageData, undefined, undefined, { hflip: true, scales: [0.83, 1.0, 1.17] });
 //! const tracker = new FoloTracker({ highThresh: 0.5, lowThresh: 0.1, trackBuffer: 30 });
 //! const tracks = tracker.update(res.boxes);
+//! const world = await FoloWorld.load(worldBytes, { backend: "auto", precision: "auto" });
+//! const initRgba = world.resetEnv("arena", 42);
+//! const step = await world.step(1);
 //! // res: docs/API.md's /api/predict response, plus `backend`
 //! ```
 //!
-//! The logic lives in [`detector`] and [`tracker`], which have no `wasm-bindgen` types and are tested natively.
+//! The logic lives in [`detector`], [`tracker`], and [`world`], which have no `wasm-bindgen` types and are
+//! tested natively.
 
 pub mod detector;
 mod js_util;
 mod simd;
 pub mod tracker;
+pub mod world;
+mod world_js;
 
 use std::rc::Rc;
 
@@ -39,6 +46,11 @@ use js_util::{
 pub use tracker::{
     TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig, TrackerInfo, TrackerOptions,
 };
+pub use world::{
+    MAX_WORLD_SNAPSHOTS, WorldInfo, WorldLoadOptions, WorldPrecision, WorldPrecisionChoice, WorldRuntime,
+    WorldStepOptions, WorldStepOutput,
+};
+pub use world_js::FoloWorld;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &'static str = r#"
@@ -191,6 +203,93 @@ export interface FoloDetector {
 }
 export declare namespace FoloDetector {
   function load(bytes: Uint8Array | ArrayBuffer, options?: FoloLoadOptions): Promise<FoloDetector>;
+}
+
+/** Active execution backend of `FoloDetector` or `FoloWorld`. */
+export type FoloBackend = "webgpu" | "cpu";
+
+/** Rectified Flow ODE solver for `FoloWorld`. */
+export type WorldOdeSolver = "euler" | "midpoint" | "heun";
+
+/** Requested precision for `FoloWorld.load`. */
+export type WorldPrecisionChoice = "auto" | "f16" | "f32";
+
+/** Active floating precision of a loaded `FoloWorld`. */
+export type WorldPrecision = "f32" | "f16";
+
+/** Action space of a loaded world model (`WorldInfo.actionSpace`). */
+export type WorldActionSpace =
+  | { kind: "discrete"; names: string[] }
+  | { kind: "continuous"; dim: number; names: string[]; low: number[]; high: number[] };
+
+/** Options of `FoloWorld.load`. */
+export interface WorldLoadOptions {
+  backend?: "auto" | "webgpu" | "cpu";
+  precision?: WorldPrecisionChoice;
+  solver?: WorldOdeSolver;
+  denoiseSteps?: number;
+  seed?: number;
+}
+
+/** Per-step or configuration override options of `FoloWorld.step` and `FoloWorld.setSampleConfig`. */
+export interface WorldStepOptions {
+  solver?: WorldOdeSolver;
+  denoiseSteps?: number;
+  cfgScale?: number;
+}
+
+/** `FoloWorld.info()`. */
+export interface WorldInfo {
+  arch: string;
+  width: number;
+  height: number;
+  contextFrames: number;
+  defaultSolver: WorldOdeSolver;
+  defaultDenoiseSteps: number;
+  actionSpace: WorldActionSpace;
+  predictReward: boolean;
+  predictDone: boolean;
+  params: number;
+  backend: FoloBackend;
+  precision: WorldPrecision;
+  device: string;
+  adapter: string | null;
+  fallback: string | null;
+  precisionFallback: string | null;
+  simd128: boolean;
+  threads: number;
+  shadowEnv: string | null;
+}
+
+/** Resolved output of `FoloWorld.step`. */
+export interface WorldStepJsResult {
+  step: number;
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  reward: number | null;
+  done: boolean | null;
+  latencyMs: number;
+  realRgba: Uint8Array | null;
+  realReward: number | null;
+  realDone: boolean | null;
+}
+
+export interface FoloWorld {
+  resetRgba(
+    rgba: Uint8Array | Uint8ClampedArray | (Uint8Array | Uint8ClampedArray)[],
+    width: number,
+    height: number,
+    seed?: number,
+  ): void;
+  resetEnv(envId: string, seed?: number): Uint8Array;
+  step(action: number | number[] | Float32Array, options?: WorldStepOptions): Promise<WorldStepJsResult>;
+  restore(handle: number): void;
+  dropSnapshot(handle: number): void;
+  setSampleConfig(options: WorldStepOptions): void;
+}
+export declare namespace FoloWorld {
+  function load(bytes: Uint8Array | ArrayBuffer, options?: WorldLoadOptions): Promise<FoloWorld>;
 }
 "#;
 
