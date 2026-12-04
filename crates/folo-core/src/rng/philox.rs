@@ -1,8 +1,9 @@
 //! Counter-based deterministic Philox-4x32-10 PRNG (Salmon et al., 2011) matching the WGSL GPU kernel.
 //!
 //! Pure 32-bit word arithmetic with 10 rounds; each counter block generates 4 uniform `f32`/`f16` values in
-//! `[lo, hi)` (bit-exact across CPU and GPU for `[0, 1)` and exact power-of-two spans; within 1 ULP for
-//! arbitrary `[lo, hi)` due to GPU FMA contraction) or 4 Box-Muller normal values `(mean, std)`.
+//! `[lo, hi)` (bit-exact across CPU and GPU for `[0, 1)` and exact power-of-two spans; within
+//! `max(|lo|, |hi|, hi - lo) * f32::EPSILON` for arbitrary `[lo, hi)` due to GPU FMA contraction) or 4
+//! Box-Muller normal values `(mean, std)`.
 
 use crate::cpu::{CHUNK, PAR_MIN, alloc_uninit, par_chunks};
 use crate::{CpuStorage, DType, Error, Result, Storage};
@@ -196,9 +197,10 @@ pub fn fill_normal_f32(out: &mut [f32], mean: f32, std: f32, key: u64, offset: u
 }
 
 /// Fill `out` with deterministic Philox-4x32-10 `F16` uniform samples in `[lo, hi)`.
-pub fn fill_uniform_f16(out: &mut [half::f16], lo: f32, hi: f32, key: u64, offset: u64) {
-    let (lo_c, hi_c) = uniform_clamp_bounds(DType::F16, lo, hi).unwrap_or((lo, hi));
+pub fn fill_uniform_f16(out: &mut [half::f16], lo: f32, hi: f32, key: u64, offset: u64) -> Result<()> {
+    let (lo_c, hi_c) = uniform_clamp_bounds(DType::F16, lo, hi)?;
     fill_blocks(out, key, offset, |w| uniform_block(w, lo, hi, lo_c, hi_c).map(half::f16::from_f32));
+    Ok(())
 }
 
 /// Fill `out` with deterministic Philox-4x32-10 `F16` normal samples `(mean, std)`.
@@ -337,7 +339,8 @@ mod tests {
 
         // F16 uniform `[0.0, 1.0)` never rounds up to `1.0`.
         let mut h = vec![half::f16::ZERO; 65_536];
-        fill_uniform_f16(&mut h, 0.0, 1.0, 0, 0);
+        fill_uniform_f16(&mut h, 0.0, 1.0, 0, 0).unwrap();
         assert!(h.iter().all(|x| x.is_finite() && x.to_f32() >= 0.0 && x.to_f32() < 1.0));
+        assert!(fill_uniform_f16(&mut h[..4], 1.0001, 1.0002, 0, 0).is_err());
     }
 }

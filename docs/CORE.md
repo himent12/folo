@@ -385,7 +385,8 @@ Seeded RNG (`folo_core::rng::Rng`, xoshiro256++) for reproducible init, augmenta
 For device-side deterministic sampling, `folo_core::rng::philox` implements pure-`u32` counter-based Philox-4x32-10
 behind `Tensor::rand_uniform_on` / `Tensor::randn_on` and the optional `Backend::rand_uniform_philox` /
 `Backend::rand_normal_philox` methods (bit-exact across CPU thread counts, and bit-exact CPU/GPU for `[0, 1)`
-and exact power-of-two uniform spans; within 1 ULP for arbitrary `[lo, hi)` due to GPU FMA contraction).
+and exact power-of-two uniform spans; within `max(|lo|, |hi|, hi - lo) * f32::EPSILON` for arbitrary `[lo, hi)`
+due to GPU FMA contraction).
 
 ## Backend integration contract
 This is the contract for folo-gpu and any other device.

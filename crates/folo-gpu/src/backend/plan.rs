@@ -17,9 +17,10 @@ pub type Tensors<'a> = dyn Fn(&mut dyn FnMut(&Tensor)) + 'a;
 
 /// Recorded inference forward plans of one owner (a model).
 ///
-/// Replays a pure `no_grad` non-autocast GPU call bit for bit when forward plans are enabled, the input is dense,
-/// the signature (`key`, input dtype/size/dims, tensor-core switch) and context plan epoch match, and every listed
-/// external tensor retains its recorded [`Tensor::id`] and [`Tensor::storage_version`].
+/// Replays a pure `no_grad` non-autocast GPU call bit for bit when forward plans are enabled, all inputs are
+/// dense and pairwise distinct (and disjoint from listed external tensors), the signature (`key`, per-input
+/// dtype/size/dims, tensor-core switch) and context plan epoch match, and every listed external tensor retains
+/// its recorded [`Tensor::id`] and [`Tensor::storage_version`].
 pub struct ForwardPlans {
     id: u64,
     enabled: AtomicBool,
@@ -178,12 +179,17 @@ impl ForwardPlans {
         let hash_key = crate::context::binds::id_of(&sig_slice);
         let cached = ctx.plans().get(self.id, hash_key);
         if let Some(plan) = cached {
-            if plan.signature.as_slice() == sig_slice
+            let (same_state, aliased_ext) = unchanged(&plan, xs, tensors);
+            if !aliased_ext
+                && plan.signature.as_slice() == sig_slice
                 && plan.epoch == ctx.plan_epoch()
-                && unchanged(&plan, tensors)
+                && same_state
             {
                 self.replays.fetch_add(1, Ordering::Relaxed);
                 return Ok(replay(&ctx, &plan, dev, &inputs)?);
+            }
+            if aliased_ext {
+                return f(xs);
             }
             ctx.plans().remove(self.id, hash_key);
         }
@@ -197,9 +203,6 @@ impl ForwardPlans {
         let plan = (|| {
             if out.is_empty() {
                 return Err("the call returned no results".to_string());
-            }
-            if (1..inputs.len()).any(|i| inputs[..i].contains(&inputs[i])) {
-                return Err("two inputs share a buffer".to_string());
             }
             let outputs: Vec<wgpu::Buffer> = out
                 .iter()
@@ -245,11 +248,14 @@ impl ForwardPlans {
     }
 }
 
-fn unchanged(plan: &Plan, tensors: &Tensors<'_>) -> bool {
+fn unchanged(plan: &Plan, xs: &[&Tensor], tensors: &Tensors<'_>) -> (bool, bool) {
     let cur_epoch = folo_core::backend::storage_write_epoch();
     let check_ver = cur_epoch != plan.verified_epoch.load(Ordering::Acquire);
-    let (mut i, mut same) = (0, true);
+    let (mut i, mut same, mut aliased_ext) = (0, true, false);
     tensors(&mut |t| {
+        if xs.iter().any(|x| x.same_storage(t)) {
+            aliased_ext = true;
+        }
         same &= plan.state_ids.get(i).is_some_and(|&id| id == t.id())
             && (!check_ver || plan.state_versions.get(i).is_some_and(|&v| v == t.storage_version()));
         i += 1;
@@ -258,7 +264,7 @@ fn unchanged(plan: &Plan, tensors: &Tensors<'_>) -> bool {
     if ok && check_ver {
         plan.verified_epoch.store(cur_epoch, Ordering::Release);
     }
-    ok
+    (ok, aliased_ext)
 }
 
 fn replay(ctx: &GpuContext, plan: &Plan, device: Device, inputs: &[wgpu::Buffer]) -> Result<Vec<Tensor>> {

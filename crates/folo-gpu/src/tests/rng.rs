@@ -44,8 +44,8 @@ fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
                         let bg: Vec<u32> = vg.into_iter().map(f32::to_bits).collect();
                         assert_eq!(bg, bc, "uniform f32 len={len} [{lo}, {hi}) off={offset:#x}");
                     } else {
-                        // GPU compilers may contract `lo + span * u` to FMA; bound is <= 0.5 * ulp(span * u) <= span * 2^-24.
-                        let tol = span * (1.0 / 16_777_216.0);
+                        // GPU compilers may contract `lo + span * u` to FMA; bound by `max(|lo|, |hi|, span) * eps`.
+                        let tol = lo.abs().max(hi.abs()).max(span) * f32::EPSILON;
                         assert_close(
                             &vg,
                             &vc,

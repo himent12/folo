@@ -10,9 +10,11 @@ use crate::{Error, Result, Tensor};
 /// gradients for `inputs` and `params`.
 ///
 /// # Replay & capture contract
-/// - Every tensor in `params` must be a leaf (`p.is_leaf()`); non-leaf tensors should be passed in `inputs`.
-/// - Any `requires_grad` leaf captured by `f` must be listed in `params` (or passed via `inputs`), otherwise
-///   backward returns [`Error::Autograd`] rather than silently dropping gradients.
+/// - Every tensor in `params` must be a leaf (`p.is_leaf()`); non-leaf tensors should be passed in `inputs`
+///   and read inside `f` through the supplied `&[Tensor]` slice (do not capture a clone of an `inputs` tensor
+///   directly in `f`).
+/// - Any `requires_grad` leaf captured directly by `f` must be listed in `params`, otherwise backward returns
+///   [`Error::Autograd`] rather than silently dropping gradients.
 /// - Every mutable tensor dependency read by `f` — including frozen (`requires_grad == false`) tensors or
 ///   buffers that may be mutated in place before backward — must also be passed in `inputs` or `params` so
 ///   storage-version checks catch in-place mutations (`Error::ModifiedInPlace`) before recomputation.

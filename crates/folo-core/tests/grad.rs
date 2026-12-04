@@ -249,7 +249,7 @@ fn checkpoint_grads_and_semantics() -> Result<()> {
 
     // 5b. In-place mutation of a frozen (requires_grad == false) tensor passed in `params` is also caught.
     let xf = x.clone().requires_grad_();
-    let scale = Tensor::from_vec(vec![2.0f32; 6], [2, 3])?;
+    let scale = Tensor::from_vec(vec![2.0f32; 8], [2, 4])?;
     let scale_c = scale.clone();
     let yf = checkpoint(&[&xf], std::slice::from_ref(&scale), move |xs| xs[0].mul(&scale_c))?;
     {

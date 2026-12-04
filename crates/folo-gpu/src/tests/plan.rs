@@ -272,6 +272,25 @@ fn run_many_records_replays_and_distinguishes_multi_input_signatures() {
     assert_eq!(vals(&p_ext.run_many(&[0], &[&a, &b], &|f| f(&w), add_with_w).unwrap()), want_ab);
     assert_eq!(p_ext.replays(), 0);
 
+    // Warm distinct-input plan must also bypass replay when later called with an input aliasing a listed external.
+    let p_warm_ext = ForwardPlans::new();
+    let branch_ext = |xs: &[&Tensor]| -> Result<Vec<Tensor>> {
+        if xs[1].same_storage(&w) {
+            Ok(vec![xs[0].mul_scalar(100.0)?])
+        } else {
+            Ok(vec![xs[0].add(xs[1])?.add(&w)?])
+        }
+    };
+    (0..3).for_each(|_| {
+        assert_eq!(vals(&p_warm_ext.run_many(&[0], &[&a, &b], &|f| f(&w), branch_ext).unwrap()), want_ab)
+    });
+    assert_eq!(p_warm_ext.replays(), 1);
+    assert_eq!(
+        vals(&p_warm_ext.run_many(&[0], &[&a, &w], &|f| f(&w), branch_ext).unwrap()),
+        [100.0, 200.0, 300.0, 400.0]
+    );
+    assert_eq!(p_warm_ext.replays(), 1);
+
     // External weight mutation invalidates multi-input plan.
     let before = plans.replays();
     w.fill_assign(2.0).unwrap();

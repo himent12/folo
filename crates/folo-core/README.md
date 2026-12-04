@@ -23,7 +23,7 @@ API.
 | `src/layout.rs` | `Layout` (shape, strides, offset) and the row iterator CPU kernels walk strided data with. |
 | `src/shape.rs` | `Shape`, dimension arguments and broadcasting rules. |
 | `src/dtype.rs`, `src/device.rs`, `src/error.rs` | `DType` and `Element`, `Device`, `Error` and `Result`. |
-| `src/rng/` | `mod.rs` (`Rng`: xoshiro256++ seeded through SplitMix64, with a savable state) and `philox.rs` (deterministic counter-based Philox-4x32-10 PRNG for `Tensor::rand_uniform_on` / `randn_on`, bit-exact with GPU uniform). |
+| `src/rng/` | `mod.rs` (`Rng`: xoshiro256++ seeded through SplitMix64, with a savable state) and `philox.rs` (deterministic counter-based Philox-4x32-10 PRNG for `Tensor::rand_uniform_on` / `randn_on`, bit-exact with GPU for `[0, 1)` and exact power-of-two uniform spans). |
 | `src/testing.rs` | `grad_check` / `grad_check_with`: finite-difference gradient checks. |
 | `tests/grad.rs` | A finite-difference gradient check for every differentiable op. |
 | `tests/reference.rs` | Forward results against naive reference implementations, at sizes that take the parallel paths. |
