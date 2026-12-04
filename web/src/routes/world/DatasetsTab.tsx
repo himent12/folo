@@ -307,7 +307,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                     icon={Database}
                     title="No world datasets yet"
                     description="Generate synthetic episodes from built-in environments (Arena, Breakout, Drive) to start training an interactive world model."
-                    actions={() => <Button icon={Plus} onclick={() => synthOpen.set(true)}>Generate Synthetic</Button>}
+                    actions={() => <Button icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate Synthetic</Button>}
                   />
                 </TableState>
               ) : (

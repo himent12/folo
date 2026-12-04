@@ -235,7 +235,11 @@ export class BrowserWorldEngine {
       this.#phase.set('ready');
       return world;
     } catch (err) {
-      if (seq === this.#loadSeq) this.#phase.set('idle');
+      if (seq === this.#loadSeq) {
+        this.#freeCurrent();
+        this.#info.set(null);
+        this.#phase.set('idle');
+      }
       throw err;
     } finally {
       if (this.#loadCtrl === ctrl) this.#loadCtrl = null;
@@ -302,10 +306,11 @@ export class BrowserWorldEngine {
     const handle = this.#handle;
     if (!handle) throw new Error('No browser world model loaded.');
     this.#beginOp(handle);
-    const snap = handle.fork();
+    let snap: number | null = null;
     const t0 = performance.now();
     const out: BrowserRolloutBranch[] = [];
     try {
+      snap = handle.fork();
       for (let i = 0; i < branches.length; i++) {
         if (!this.#isHandleLive(handle)) throw new DOMException('Disposed', 'AbortError');
         handle.restore(snap);
@@ -325,11 +330,13 @@ export class BrowserWorldEngine {
       return { branches: out, latencyMs: performance.now() - t0 };
     } finally {
       try {
-        if (this.#isHandleLive(handle)) {
+        if (snap !== null && this.#isHandleLive(handle)) {
           try { handle.restore(snap); } catch { /* ignore */ }
         }
       } finally {
-        try { handle.dropSnapshot(snap); } catch { /* ignore */ }
+        if (snap !== null) {
+          try { handle.dropSnapshot(snap); } catch { /* ignore */ }
+        }
         this.#endOp(handle);
       }
     }

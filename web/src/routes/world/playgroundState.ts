@@ -345,6 +345,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       } else {
         await closeServerSession();
         if (!alive || seq !== sessionSeq) return;
+        browserInfo.set(null);
         await browser.load({
           modelId: m.id,
           download: (sig) => api.worldModelWeights(m.id, sig),
@@ -379,11 +380,27 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     }
   }
 
-  // Auto-start session whenever model or runOn changes and models are ready
+  // Auto-start session whenever the selected model ID or execution backend changes; release session if catalog empties
+  let startedKey: string | null = null;
   effect(() => {
-    const m = model.get();
-    void runOn.get();
-    if (!m) return;
+    const id = model.get()?.id ?? null;
+    const mode = runOn.get();
+    if (!id) {
+      startedKey = null;
+      untrack(() => {
+        sessionSeq++;
+        busy.set(false);
+        cfRunning.set(false);
+        browser.dispose();
+        browserInfo.set(null);
+        frame.set({ url: null, rgba: null, realRgba: null, width: 64, height: 64 });
+        void closeServerSession();
+      });
+      return;
+    }
+    const nextKey = `${id}::${mode}`;
+    if (nextKey === startedKey) return;
+    startedKey = nextKey;
     untrack(() => void startSession());
   });
 

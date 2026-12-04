@@ -173,4 +173,25 @@ describe('BrowserWorldEngine lifecycle and concurrency', () => {
     expect(calls).toContain('E:drop:1');
     expect(calls).not.toContain('E:free');
   });
+
+  it('clears the previous model handle when switching to a model whose download fails', async () => {
+    const calls: string[] = [];
+    const handleA = makeHandle('A', calls);
+    const mod: WorldWasmModule = {
+      default: vi.fn(async () => {}),
+      FoloWorld: { load: vi.fn(async () => handleA) },
+    };
+    const engine = new BrowserWorldEngine(async () => mod);
+    await engine.load({ modelId: 'wm_a', download: async () => new ArrayBuffer(8), backend: 'cpu' });
+    expect(engine.active).toBe(handleA);
+
+    await expect(
+      engine.load({ modelId: 'wm_b', download: async () => { throw new Error('404 not found'); }, backend: 'cpu' }),
+    ).rejects.toThrow('404 not found');
+
+    expect(engine.active).toBeNull();
+    expect(engine.info).toBeNull();
+    expect(calls).toContain('A:free');
+    await expect(engine.step(0)).rejects.toThrow('No browser world model loaded.');
+  });
 });

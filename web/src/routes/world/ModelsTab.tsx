@@ -256,16 +256,35 @@ export default function ModelsTab(props: ModelsTabProps) {
         <Panel
           title={`Evaluation · ${selectedModel.get()!.name}`}
           meta={selectedReport.get() ? `${ms(selectedReport.get()!.step_ms)} / frame` : 'not evaluated yet'}
-          actions={() => (
-            <Button
-              size="sm"
-              icon={Gauge}
-              loading={evalBusyId.get() === selectedModel.get()!.id}
-              onclick={() => void runEval(selectedModel.get()!)}
-            >
-              Run Evaluate
-            </Button>
-          )}
+          actions={() => {
+            const m = selectedModel.get()!;
+            return (
+              <div class="eval-acts">
+                <Button
+                  size="sm"
+                  icon={Gauge}
+                  loading={evalBusyId.get() === m.id}
+                  onclick={() => void runEval(m)}
+                >
+                  Run Evaluate
+                </Button>
+                <Button size="sm" variant="ghost" icon={Upload} aria-label={`Export ${m.name} from panel`} onclick={() => openExport(m)}>
+                  Export
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={Download}
+                  aria-label={`Download ${m.name} weights from panel`}
+                  disabled={hub.mode === 'mock'}
+                  title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}
+                  href={hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(m.id)}
+                >
+                  Weights
+                </Button>
+              </div>
+            );
+          }}
         >
           {selectedReport.get() ? (
             <div class="eval-report" data-world-eval-report>
@@ -346,6 +365,7 @@ css`
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
   .col-acts { width: 296px; }
   .row-acts, .row-extra { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; flex-shrink: 0; }
+  .eval-acts { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; max-width: 100%; }
   .eval-report { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
   .muted-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .export-body { display: flex; flex-direction: column; gap: var(--space-3); }

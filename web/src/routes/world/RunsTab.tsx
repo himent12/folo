@@ -197,6 +197,9 @@ export default function RunsTab(props: RunsTabProps) {
                 step: Math.max(fetchedRun.step, cur.step),
                 epoch: Math.max(fetchedRun.epoch, cur.epoch),
                 best,
+                status: TERMINAL_STATUS.has(cur.status) && !TERMINAL_STATUS.has(fetchedRun.status) ? cur.status : fetchedRun.status,
+                error: fetchedRun.error ?? cur.error,
+                model_id: fetchedRun.model_id ?? cur.model_id,
               };
             });
             if (becameTerminal || gainedModel) props.onRefresh();
@@ -208,7 +211,8 @@ export default function RunsTab(props: RunsTabProps) {
       );
     };
 
-    // Subscribe FIRST so SSE frames arriving while history is in flight are captured and merged
+    // Subscribe FIRST, and also re-sync history once the initial SSE status event confirms subscription is live
+    let syncedAfterOpen = false;
     const unsub = api.worldRunEvents(id, {
       status: (ev) => {
         if (closed) return;
@@ -220,6 +224,10 @@ export default function RunsTab(props: RunsTabProps) {
           ...(ev.epochs ? { epochs: ev.epochs } : {}),
           ...(ev.steps_per_epoch ? { steps_per_epoch: ev.steps_per_epoch } : {}),
         } : cur));
+        if (!syncedAfterOpen) {
+          syncedAfterOpen = true;
+          syncRun(false);
+        }
         if (TERMINAL_STATUS.has(ev.status) && prevStatus !== ev.status) {
           props.onRefresh();
         }
