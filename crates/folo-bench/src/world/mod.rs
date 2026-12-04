@@ -24,7 +24,10 @@ pub mod report;
 use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, Environment, create_env};
 use folo_data::{Image, Rng};
 
-pub use config::{DEFAULT_ENTITY_COLOR_TOL, MAX_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION, WorldBenchConfig};
+pub use config::{
+    DEFAULT_ENTITY_COLOR_TOL, MAX_BENCH_FRAME_BYTES, MAX_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION,
+    WorldBenchConfig,
+};
 pub use eval::{evaluate_world_entry, evaluate_world_suite};
 pub use report::{
     CounterfactualMetrics, EntityTrackingMetrics, HORIZON_ANCHORS, HorizonMetrics, HorizonStepMetrics,
@@ -122,7 +125,8 @@ pub trait WorldEntry {
 ///
 /// Replays `(episode_seed, prefix_actions)` on [`WorldEntry::reset`] and steps the simulator directly on
 /// [`WorldEntry::step`], serving as the upper-bound sanity oracle (PSNR = `MAX_PSNR_DB`, SSIM = `1.0`,
-/// L1 = `0.0`, ACS accuracy = `1.0`, entity error = `0.0`, reward MAE = `0.0`, done F1 = `1.0`).
+/// L1 = `0.0`, ACS accuracy = `Some(1.0)` on eligible pairs, entity error = `Some(0.0)`, reward MAE =
+/// `Some(0.0)`, and `done_f1 = Some(1.0)` whenever natural terminations occur).
 pub struct OracleEnvEntry {
     name: String,
     env: Option<Box<dyn Environment>>,

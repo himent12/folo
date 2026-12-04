@@ -4,7 +4,7 @@
 use folo_data::world::PolicyKind;
 use serde::{Deserialize, Serialize};
 
-use super::config::WorldBenchConfig;
+use super::config::{WorldBenchConfig, policy_is_finite};
 use super::{Result, WORLD_BENCH_ENGINE_VERSION, WorldBenchError};
 
 /// Standard horizon step anchors surfaced in [`HorizonMetrics::anchors`] (for all anchors `<= horizon`).
@@ -127,12 +127,16 @@ impl HorizonMetrics {
 /// Axis 2 — Counterfactual Action Sensitivity (ACS).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CounterfactualMetrics {
-    /// Number of paired counterfactual branches evaluated.
+    /// Total number of paired counterfactual branches configured and evaluated.
     pub pairs: u32,
+    /// Number of pairs whose ground-truth branches diverged (`gt_div > 0.0`) and were eligible for ACS accuracy.
+    pub eligible_pairs: u32,
     /// Rollout length in steps per branch.
     pub horizon: u32,
-    /// Fraction of pairs where `L1(pred_1, gt_1) + L1(pred_2, gt_2) < L1(pred_1, gt_2) + L1(pred_2, gt_1)`.
-    pub acs_accuracy: f64,
+    /// Fraction of eligible pairs where `L1(pred_1, gt_1) + L1(pred_2, gt_2) < L1(pred_1, gt_2) + L1(pred_2, gt_1)`.
+    /// Absent (`None`) when `eligible_pairs == 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acs_accuracy: Option<f64>,
     /// Mean pixel L1 divergence between the entry's paired rollouts (`pred_1` vs `pred_2`).
     pub acs_divergence: f64,
     /// Mean pixel L1 divergence between the ground-truth paired rollouts (`gt_1` vs `gt_2`).
@@ -144,7 +148,7 @@ pub struct CounterfactualMetrics {
 impl CounterfactualMetrics {
     /// Returns `true` if every floating-point field is finite.
     pub fn is_finite(&self) -> bool {
-        self.acs_accuracy.is_finite()
+        self.acs_accuracy.is_none_or(f64::is_finite)
             && self.acs_divergence.is_finite()
             && self.gt_divergence.is_finite()
             && self.divergence_ratio.is_finite()
@@ -155,7 +159,9 @@ impl CounterfactualMetrics {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EntityTrackingMetrics {
     /// Mean Euclidean centroid error in pixels across entity observations visible in both GT and prediction.
-    pub mean_centroid_err_px: f64,
+    /// Absent (`None`) when `matched_samples == 0` so collapsed blank predictions never score `0.0` px.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_centroid_err_px: Option<f64>,
     /// Precision of predicted entity presence (`TP / (TP + FP)`).
     pub presence_precision: f64,
     /// Recall of predicted entity presence (`TP / (TP + FN)`).
@@ -171,7 +177,7 @@ pub struct EntityTrackingMetrics {
 impl EntityTrackingMetrics {
     /// Returns `true` if every floating-point field is finite.
     pub fn is_finite(&self) -> bool {
-        self.mean_centroid_err_px.is_finite()
+        self.mean_centroid_err_px.is_none_or(f64::is_finite)
             && self.presence_precision.is_finite()
             && self.presence_recall.is_finite()
             && self.presence_accuracy.is_finite()
@@ -196,13 +202,13 @@ pub struct RewardDoneMetrics {
     /// Sign agreement accuracy on steps with non-zero ground-truth reward.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonzero_reward_sign_acc: Option<f64>,
-    /// Precision of terminal (`done.is_done()`) predictions.
+    /// Precision of natural terminal (`DoneFlag::Terminated`) predictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_precision: Option<f64>,
-    /// Recall of terminal (`done.is_done()`) predictions.
+    /// Recall of natural terminal (`DoneFlag::Terminated`) predictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_recall: Option<f64>,
-    /// F1 score of terminal (`done.is_done()`) predictions.
+    /// F1 score of natural terminal (`DoneFlag::Terminated`) predictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_f1: Option<f64>,
 }
@@ -275,16 +281,18 @@ pub struct WorldBenchSummary {
     pub mean_copy_last_psnr: f64,
     /// Macro-average PSNR gain over copy-last across environments.
     pub mean_copy_last_delta_psnr: f64,
-    /// Macro-average counterfactual action-sensitivity accuracy across environments.
-    pub acs_accuracy: f64,
+    /// Macro-average counterfactual action-sensitivity accuracy across environments with eligible pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acs_accuracy: Option<f64>,
     /// Macro-average counterfactual rollout divergence across environments.
     pub acs_divergence: f64,
     /// Macro-average ground-truth counterfactual divergence across environments.
     pub gt_divergence: f64,
     /// Aggregate ratio `acs_divergence / gt_divergence` (`0.0` when `gt_divergence == 0.0`).
     pub divergence_ratio: f64,
-    /// Macro-average entity centroid error (pixels) across environments.
-    pub mean_centroid_err_px: f64,
+    /// Macro-average entity centroid error (pixels) across environments with at least one matched entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_centroid_err_px: Option<f64>,
     /// Macro-average entity presence F1 across environments.
     pub presence_accuracy: f64,
     /// Total active entity-step observations evaluated across all environments.
@@ -298,13 +306,13 @@ pub struct WorldBenchSummary {
     /// Macro-average non-zero reward sign accuracy across environments with non-zero ground-truth rewards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonzero_reward_sign_acc: Option<f64>,
-    /// Macro-average terminal (`done`) precision across environments reporting done flags.
+    /// Macro-average natural terminal (`DoneFlag::Terminated`) precision across environments reporting done flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_precision: Option<f64>,
-    /// Macro-average terminal (`done`) recall across environments reporting done flags.
+    /// Macro-average natural terminal (`DoneFlag::Terminated`) recall across environments reporting done flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_recall: Option<f64>,
-    /// Macro-average terminal (`done`) F1 across environments reporting done flags.
+    /// Macro-average natural terminal (`DoneFlag::Terminated`) F1 across environments reporting done flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_f1: Option<f64>,
 }
@@ -314,7 +322,18 @@ impl WorldBenchSummary {
     pub(crate) fn from_envs(envs: &[WorldEnvReport]) -> Self {
         let n = envs.len().max(1) as f64;
         let avg = |f: fn(&WorldEnvReport) -> f64| clean_f64(envs.iter().map(f).sum::<f64>() / n);
-        let avg_opt = |f: fn(&RewardDoneMetrics) -> Option<f64>| -> Option<f64> {
+        let avg_env_opt = |f: fn(&WorldEnvReport) -> Option<f64>| -> Option<f64> {
+            let mut sum = 0.0;
+            let mut count = 0u64;
+            for r in envs {
+                if let Some(v) = f(r) {
+                    sum += v;
+                    count += 1;
+                }
+            }
+            (count > 0).then(|| clean_f64(sum / count as f64))
+        };
+        let avg_rd_opt = |f: fn(&RewardDoneMetrics) -> Option<f64>| -> Option<f64> {
             let mut sum = 0.0;
             let mut count = 0u64;
             for r in envs {
@@ -342,19 +361,19 @@ impl WorldBenchSummary {
             mean_motion_delta_error: avg(|e| e.horizon.mean_motion_delta_error),
             mean_copy_last_psnr: avg(|e| e.horizon.mean_copy_last_psnr),
             mean_copy_last_delta_psnr: avg(|e| e.horizon.mean_copy_last_delta_psnr),
-            acs_accuracy: avg(|e| e.counterfactual.acs_accuracy),
+            acs_accuracy: avg_env_opt(|e| e.counterfactual.acs_accuracy),
             acs_divergence,
             gt_divergence,
             divergence_ratio,
-            mean_centroid_err_px: avg(|e| e.entity_tracking.mean_centroid_err_px),
+            mean_centroid_err_px: avg_env_opt(|e| e.entity_tracking.mean_centroid_err_px),
             presence_accuracy: avg(|e| e.entity_tracking.presence_accuracy),
             tracked_samples: envs.iter().map(|e| e.entity_tracking.tracked_samples).sum(),
-            reward_mae: avg_opt(|rd| rd.reward_mae),
-            reward_rmse: avg_opt(|rd| rd.reward_rmse),
-            nonzero_reward_sign_acc: avg_opt(|rd| rd.nonzero_reward_sign_acc),
-            done_precision: avg_opt(|rd| rd.done_precision),
-            done_recall: avg_opt(|rd| rd.done_recall),
-            done_f1: avg_opt(|rd| rd.done_f1),
+            reward_mae: avg_rd_opt(|rd| rd.reward_mae),
+            reward_rmse: avg_rd_opt(|rd| rd.reward_rmse),
+            nonzero_reward_sign_acc: avg_rd_opt(|rd| rd.nonzero_reward_sign_acc),
+            done_precision: avg_rd_opt(|rd| rd.done_precision),
+            done_recall: avg_rd_opt(|rd| rd.done_recall),
+            done_f1: avg_rd_opt(|rd| rd.done_f1),
         }
     }
 
@@ -368,11 +387,11 @@ impl WorldBenchSummary {
             && self.mean_motion_delta_error.is_finite()
             && self.mean_copy_last_psnr.is_finite()
             && self.mean_copy_last_delta_psnr.is_finite()
-            && self.acs_accuracy.is_finite()
+            && self.acs_accuracy.is_none_or(f64::is_finite)
             && self.acs_divergence.is_finite()
             && self.gt_divergence.is_finite()
             && self.divergence_ratio.is_finite()
-            && self.mean_centroid_err_px.is_finite()
+            && self.mean_centroid_err_px.is_none_or(f64::is_finite)
             && self.presence_accuracy.is_finite()
             && [
                 self.reward_mae,
@@ -416,9 +435,11 @@ impl WorldBenchReport {
         Ok(report)
     }
 
-    /// Returns `true` if every floating-point number in the report is finite.
+    /// Returns `true` if every floating-point number in the report (including `config.policy`) is finite.
     pub fn is_finite(&self) -> bool {
-        self.envs.iter().all(WorldEnvReport::is_finite) && self.summary.is_finite()
+        policy_is_finite(&self.config.policy)
+            && self.envs.iter().all(WorldEnvReport::is_finite)
+            && self.summary.is_finite()
     }
 
     /// Returns an error if any floating-point field in the report is `NaN` or infinite.
@@ -601,13 +622,14 @@ fn hash_env_report(h: &mut Digest128, env: &WorldEnvReport) {
     h.write_f64(env.horizon.mean_copy_last_delta_psnr);
 
     h.write_u32(env.counterfactual.pairs);
+    h.write_u32(env.counterfactual.eligible_pairs);
     h.write_u32(env.counterfactual.horizon);
-    h.write_f64(env.counterfactual.acs_accuracy);
+    h.write_opt_f64(env.counterfactual.acs_accuracy);
     h.write_f64(env.counterfactual.acs_divergence);
     h.write_f64(env.counterfactual.gt_divergence);
     h.write_f64(env.counterfactual.divergence_ratio);
 
-    h.write_f64(env.entity_tracking.mean_centroid_err_px);
+    h.write_opt_f64(env.entity_tracking.mean_centroid_err_px);
     h.write_f64(env.entity_tracking.presence_precision);
     h.write_f64(env.entity_tracking.presence_recall);
     h.write_f64(env.entity_tracking.presence_accuracy);
@@ -640,11 +662,11 @@ fn hash_summary(h: &mut Digest128, s: &WorldBenchSummary) {
     h.write_f64(s.mean_motion_delta_error);
     h.write_f64(s.mean_copy_last_psnr);
     h.write_f64(s.mean_copy_last_delta_psnr);
-    h.write_f64(s.acs_accuracy);
+    h.write_opt_f64(s.acs_accuracy);
     h.write_f64(s.acs_divergence);
     h.write_f64(s.gt_divergence);
     h.write_f64(s.divergence_ratio);
-    h.write_f64(s.mean_centroid_err_px);
+    h.write_opt_f64(s.mean_centroid_err_px);
     h.write_f64(s.presence_accuracy);
     h.write_u64(s.tracked_samples);
     h.write_opt_f64(s.reward_mae);

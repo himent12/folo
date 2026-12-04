@@ -7,7 +7,7 @@ use folo_bench::world::{
     WorldEntry, WorldRolloutContext, WorldStepPrediction, evaluate_world_entry, evaluate_world_suite,
 };
 use folo_data::Image;
-use folo_data::world::{Action, PolicyKind};
+use folo_data::world::{Action, DoneFlag, PolicyKind};
 use serde_json::Value;
 
 fn fast_suite_config() -> WorldBenchConfig {
@@ -88,8 +88,9 @@ fn assert_report_roundtrip_eq(got: &WorldBenchReport, want: &WorldBenchReport) {
             assert_close(gs.copy_last_delta_psnr, ws.copy_last_delta_psnr, "step.copy_last_delta_psnr");
         }
         assert_eq!(g.counterfactual.pairs, w.counterfactual.pairs);
+        assert_eq!(g.counterfactual.eligible_pairs, w.counterfactual.eligible_pairs);
         assert_eq!(g.counterfactual.horizon, w.counterfactual.horizon);
-        assert_close(g.counterfactual.acs_accuracy, w.counterfactual.acs_accuracy, "acs_accuracy");
+        assert_opt_close(g.counterfactual.acs_accuracy, w.counterfactual.acs_accuracy, "acs_accuracy");
         assert_close(g.counterfactual.acs_divergence, w.counterfactual.acs_divergence, "acs_divergence");
         assert_close(g.counterfactual.gt_divergence, w.counterfactual.gt_divergence, "gt_divergence");
         assert_close(
@@ -99,7 +100,7 @@ fn assert_report_roundtrip_eq(got: &WorldBenchReport, want: &WorldBenchReport) {
         );
         assert_eq!(g.entity_tracking.tracked_samples, w.entity_tracking.tracked_samples);
         assert_eq!(g.entity_tracking.matched_samples, w.entity_tracking.matched_samples);
-        assert_close(
+        assert_opt_close(
             g.entity_tracking.mean_centroid_err_px,
             w.entity_tracking.mean_centroid_err_px,
             "mean_centroid_err_px",
@@ -129,8 +130,8 @@ fn assert_report_roundtrip_eq(got: &WorldBenchReport, want: &WorldBenchReport) {
     assert_close(got.summary.mean_psnr, want.summary.mean_psnr, "summary.mean_psnr");
     assert_close(got.summary.mean_ssim, want.summary.mean_ssim, "summary.mean_ssim");
     assert_close(got.summary.mean_l1, want.summary.mean_l1, "summary.mean_l1");
-    assert_close(got.summary.acs_accuracy, want.summary.acs_accuracy, "summary.acs_accuracy");
-    assert_close(
+    assert_opt_close(got.summary.acs_accuracy, want.summary.acs_accuracy, "summary.acs_accuracy");
+    assert_opt_close(
         got.summary.mean_centroid_err_px,
         want.summary.mean_centroid_err_px,
         "summary.mean_centroid_err_px",
@@ -166,7 +167,8 @@ fn oracle_vs_copy_last_separation() {
         assert_eq!(env.horizon.mean_motion_delta_error, 0.0, "env {}", env.env);
         assert!(env.horizon.mean_copy_last_delta_psnr > 0.0, "env {}", env.env);
 
-        assert_eq!(env.counterfactual.acs_accuracy, 1.0, "env {}", env.env);
+        assert_eq!(env.counterfactual.eligible_pairs, cfg.counterfactual_pairs, "env {}", env.env);
+        assert_eq!(env.counterfactual.acs_accuracy, Some(1.0), "env {}", env.env);
         assert!(env.counterfactual.gt_divergence > 0.0, "env {}", env.env);
         assert!(
             (env.counterfactual.divergence_ratio - 1.0).abs() < 1e-12,
@@ -175,7 +177,7 @@ fn oracle_vs_copy_last_separation() {
             env.counterfactual.divergence_ratio
         );
 
-        assert_eq!(env.entity_tracking.mean_centroid_err_px, 0.0, "env {}", env.env);
+        assert_eq!(env.entity_tracking.mean_centroid_err_px, Some(0.0), "env {}", env.env);
         assert_eq!(env.entity_tracking.presence_accuracy, 1.0, "env {}", env.env);
         assert!(env.entity_tracking.tracked_samples > 0, "env {}", env.env);
 
@@ -185,20 +187,21 @@ fn oracle_vs_copy_last_separation() {
         if let Some(sign) = rd.nonzero_reward_sign_acc {
             assert_eq!(sign, 1.0, "env {}", env.env);
         }
-        assert_eq!(rd.done_precision, Some(1.0), "env {}", env.env);
-        assert_eq!(rd.done_recall, Some(1.0), "env {}", env.env);
-        assert_eq!(rd.done_f1, Some(1.0), "env {}", env.env);
+        // Short 16-step rollouts do not trigger natural `DoneFlag::Terminated` (nor artificial truncation).
+        assert_eq!(rd.done_precision, None, "env {}", env.env);
+        assert_eq!(rd.done_recall, None, "env {}", env.env);
+        assert_eq!(rd.done_f1, None, "env {}", env.env);
     }
 
     let os = &oracle_report.summary;
     assert_eq!(os.mean_ssim, 1.0);
     assert_eq!(os.mean_l1, 0.0);
     assert_eq!(os.mean_motion_delta_error, 0.0);
-    assert_eq!(os.acs_accuracy, 1.0);
-    assert_eq!(os.mean_centroid_err_px, 0.0);
+    assert_eq!(os.acs_accuracy, Some(1.0));
+    assert_eq!(os.mean_centroid_err_px, Some(0.0));
     assert_eq!(os.presence_accuracy, 1.0);
     assert_eq!(os.reward_mae, Some(0.0));
-    assert_eq!(os.done_f1, Some(1.0));
+    assert_eq!(os.done_f1, None);
 
     // CopyLast baseline invariants and strict separation from Oracle.
     for (o_env, c_env) in oracle_report.envs.iter().zip(&copy_report.envs) {
@@ -215,7 +218,7 @@ fn oracle_vs_copy_last_separation() {
         }
         assert!(c_env.horizon.mean_copy_last_delta_psnr.abs() < 1e-6);
         assert_eq!(c_env.counterfactual.acs_divergence, 0.0, "env {}", c_env.env);
-        assert_eq!(c_env.counterfactual.acs_accuracy, 0.0, "env {}", c_env.env);
+        assert_eq!(c_env.counterfactual.acs_accuracy, Some(0.0), "env {}", c_env.env);
         assert_eq!(c_env.counterfactual.divergence_ratio, 0.0, "env {}", c_env.env);
 
         assert!(c_env.horizon.mean_psnr < o_env.horizon.mean_psnr, "env {}", c_env.env);
@@ -227,27 +230,28 @@ fn oracle_vs_copy_last_separation() {
             c_env.env
         );
         assert!(
-            c_env.entity_tracking.mean_centroid_err_px > o_env.entity_tracking.mean_centroid_err_px,
+            c_env.entity_tracking.mean_centroid_err_px.unwrap()
+                > o_env.entity_tracking.mean_centroid_err_px.unwrap(),
             "env {}",
             c_env.env
         );
         let rd = c_env.reward_done.as_ref().expect("copy-last emits 0 reward and Running");
-        assert_eq!(rd.done_f1, Some(0.0), "env {}", c_env.env);
+        assert_eq!(rd.done_f1, None, "env {}", c_env.env);
     }
 
     let cs = &copy_report.summary;
     assert!(cs.mean_copy_last_delta_psnr.abs() < 1e-6);
     assert_eq!(cs.acs_divergence, 0.0);
-    assert_eq!(cs.acs_accuracy, 0.0);
+    assert_eq!(cs.acs_accuracy, Some(0.0));
     assert!(cs.mean_psnr < os.mean_psnr);
     assert!(cs.mean_ssim < os.mean_ssim);
-    assert!(cs.mean_centroid_err_px > os.mean_centroid_err_px);
+    assert!(cs.mean_centroid_err_px.unwrap() > os.mean_centroid_err_px.unwrap());
 
     // Action-blind simulator: sharp physics, yet caught decisively by Axis 2 (ACS = 0).
     let mut const_act = ConstantActionEntry::new();
     let const_report = evaluate_world_suite(&cfg, &mut const_act).unwrap();
     assert_eq!(const_report.summary.acs_divergence, 0.0);
-    assert_eq!(const_report.summary.acs_accuracy, 0.0);
+    assert_eq!(const_report.summary.acs_accuracy, Some(0.0));
     assert!(const_report.summary.mean_psnr > cs.mean_psnr);
 
     // Horizon 32 populates all 5 standard anchors [1, 4, 8, 16, 32].
@@ -308,11 +312,11 @@ fn determinism_and_golden_fingerprint() {
 
     const RE_BLESS: &str = "world benchmark output changed: if intended, bump \
                             folo_bench::world::WORLD_BENCH_ENGINE_VERSION and re-bless tests/world_bench.rs";
-    const GOLDEN_ORACLE_FP: &str = "8c5ae03c8720492b91f27ac3c47cd264";
-    const GOLDEN_COPY_FP: &str = "899d3d27cc33f99b1e41a0a4049f39f8";
+    const GOLDEN_ORACLE_FP: &str = "ef96530847006a52fb84510c0c66784b";
+    const GOLDEN_COPY_FP: &str = "4109fedd5b593227d24be192388ceeca";
     const GOLDEN_COPY_PSNR_BITS: u64 = 0x4034671abe7960bb; // 20.402751831658616
     const GOLDEN_COPY_SSIM_BITS: u64 = 0x3feb6389f061363d; // 0.8559007353703191
-    const GOLDEN_COPY_CENTROID_BITS: u64 = 0x401526581f1ffe71; // 5.287445532157663
+    const GOLDEN_COPY_CENTROID_BITS: u64 = 0x4014f941d07a0b9f; // 5.243415124367771
 
     assert_eq!(oracle_fp_t1, GOLDEN_ORACLE_FP, "{RE_BLESS}: oracle={oracle_fp_t1:?}");
     assert_eq!(copy_fp_t1, GOLDEN_COPY_FP, "{RE_BLESS}: copy={copy_fp_t1:?}");
@@ -330,12 +334,13 @@ fn determinism_and_golden_fingerprint() {
         copy_t1.summary.mean_ssim.to_bits(),
         copy_t1.summary.mean_ssim
     );
+    let centroid = copy_t1.summary.mean_centroid_err_px.expect("copy-last matches visible entities");
     assert_eq!(
-        copy_t1.summary.mean_centroid_err_px.to_bits(),
+        centroid.to_bits(),
         GOLDEN_COPY_CENTROID_BITS,
         "{RE_BLESS}: centroid=0x{:016x} ({})",
-        copy_t1.summary.mean_centroid_err_px.to_bits(),
-        copy_t1.summary.mean_centroid_err_px
+        centroid.to_bits(),
+        centroid
     );
 }
 
@@ -355,7 +360,8 @@ fn config_validation_and_static_json_safety() {
         WorldBenchConfig { envs: vec!["arena".into(), "Arena".into()], ..base.clone() },
         WorldBenchConfig { resolution: [31, 64], ..base.clone() },
         WorldBenchConfig { resolution: [64, 16], ..base.clone() },
-        WorldBenchConfig { resolution: [5000, 64], ..base.clone() },
+        WorldBenchConfig { resolution: [1025, 64], ..base.clone() },
+        WorldBenchConfig { resolution: [1024, 1024], episodes_per_env: 50, horizon: 100, ..base.clone() },
         WorldBenchConfig { context_len: 0, ..base.clone() },
         WorldBenchConfig { horizon: 0, ..base.clone() },
         WorldBenchConfig { episodes_per_env: 0, ..base.clone() },
@@ -522,4 +528,199 @@ fn counterfactual_fork_vs_reset_parity() {
     // 2 episode rollouts + 4 counterfactual pairs: 1 reset/pair with fork (6), 2 resets/pair without fork (10).
     assert_eq!(c_fork.resets, 2 + 4);
     assert_eq!(c_reset.resets, 2 + 4 * 2);
+}
+
+#[test]
+fn benchmark_edge_cases_and_regression_guards() {
+    // 1. Uninformative terminal counterfactual pairs must be excluded from ACS accuracy (`eligible_pairs == 0`,
+    //    `acs_accuracy == None`) rather than penalizing an exact oracle on frozen terminal states.
+    let terminal_cf_cfg = WorldBenchConfig {
+        envs: vec!["breakout".into()],
+        resolution: [32, 32],
+        context_len: 120,
+        horizon: 4,
+        episodes_per_env: 1,
+        counterfactual_pairs: 2,
+        counterfactual_horizon: 4,
+        seed: 1,
+        policy: PolicyKind::Random { sticky_prob: 1.0 },
+        entity_color_tol: 36,
+        continuous: None,
+    };
+    let mut oracle = OracleEnvEntry::new();
+    let term_cf_rep = evaluate_world_suite(&terminal_cf_cfg, &mut oracle).unwrap();
+    assert_eq!(term_cf_rep.envs[0].counterfactual.pairs, 2);
+    assert_eq!(term_cf_rep.envs[0].counterfactual.eligible_pairs, 0);
+    assert_eq!(term_cf_rep.envs[0].counterfactual.acs_accuracy, None);
+    assert_eq!(term_cf_rep.summary.acs_accuracy, None);
+    let term_json: Value = serde_json::to_value(&term_cf_rep).unwrap();
+    assert_no_json_nulls(&term_json, "terminal_cf");
+
+    // 2. Arena's top HUD score bar (which uses exact star RGB) must NOT mask a vanished star in the playfield.
+    struct StarErasingOracle {
+        inner: OracleEnvEntry,
+    }
+    impl WorldEntry for StarErasingOracle {
+        fn name(&self) -> &str {
+            "star-erasing-oracle"
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
+            self.inner.reset(ctx)
+        }
+        fn step(&mut self, action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
+            let mut pred = self.inner.step(action)?;
+            let (w, h) = (pred.frame.width as usize, pred.frame.height as usize);
+            let margin = ((w.min(h) as f32) * 0.04).max(3.0);
+            let top_y = ((h as f32 * 0.09).max(margin + 4.0) as usize).min(h);
+            // Leave rows `0..top_y` (the gold HUD score bar) intact, and erase gold star pixels in the playfield.
+            for y in top_y..h {
+                for x in 0..w {
+                    let idx = (y * w + x) * 3;
+                    let (r, g, b) =
+                        (pred.frame.data[idx], pred.frame.data[idx + 1], pred.frame.data[idx + 2]);
+                    if r.abs_diff(250) <= 45 && g.abs_diff(210) <= 45 && b.abs_diff(35) <= 45 {
+                        pred.frame.data[idx] = 28;
+                        pred.frame.data[idx + 1] = 33;
+                        pred.frame.data[idx + 2] = 43;
+                    }
+                }
+            }
+            Ok(pred)
+        }
+    }
+    // Use Expert policy with long warmup so the player collects stars and populates Arena's gold HUD bar.
+    let arena_hud_cfg = WorldBenchConfig {
+        envs: vec!["arena".into()],
+        resolution: [64, 64],
+        context_len: 40,
+        horizon: 8,
+        episodes_per_env: 2,
+        counterfactual_pairs: 0,
+        counterfactual_horizon: 0,
+        seed: 7,
+        policy: PolicyKind::Expert,
+        entity_color_tol: 36,
+        continuous: None,
+    };
+    let mut eraser = StarErasingOracle { inner: OracleEnvEntry::new() };
+    let erase_rep = evaluate_world_entry("arena", &arena_hud_cfg, &mut eraser).unwrap();
+    assert!(
+        erase_rep.entity_tracking.presence_recall < 1.0,
+        "vanished playfield stars must reduce presence_recall even when HUD score bar is gold; got {}",
+        erase_rep.entity_tracking.presence_recall
+    );
+
+    // 3. Natural `DoneFlag::Terminated` separation on Breakout (ball miss inside the rollout window):
+    //    Oracle achieves `done_f1 == Some(1.0)` while CopyLast gets `done_f1 == Some(0.0)`.
+    let breakout_term_cfg = WorldBenchConfig {
+        envs: vec!["breakout".into()],
+        resolution: [32, 32],
+        context_len: 2,
+        horizon: 80,
+        episodes_per_env: 2,
+        counterfactual_pairs: 0,
+        counterfactual_horizon: 0,
+        seed: 1,
+        policy: PolicyKind::Random { sticky_prob: 1.0 },
+        entity_color_tol: 36,
+        continuous: None,
+    };
+    let oracle_brk = evaluate_world_entry("breakout", &breakout_term_cfg, &mut oracle).unwrap();
+    let mut copy_last = CopyLastEntry::new();
+    let copy_brk = evaluate_world_entry("breakout", &breakout_term_cfg, &mut copy_last).unwrap();
+    let o_rd = oracle_brk.reward_done.as_ref().expect("oracle reward/done");
+    let c_rd = copy_brk.reward_done.as_ref().expect("copy-last reward/done");
+    assert_eq!(o_rd.done_precision, Some(1.0));
+    assert_eq!(o_rd.done_recall, Some(1.0));
+    assert_eq!(o_rd.done_f1, Some(1.0));
+    assert_eq!(c_rd.done_precision, Some(0.0));
+    assert_eq!(c_rd.done_recall, Some(0.0));
+    assert_eq!(c_rd.done_f1, Some(0.0));
+
+    // 4. Hallucinated `DoneFlag::Terminated` on a non-terminating environment must be penalized (`done_f1 = 0.0`).
+    struct AlwaysTerminatedEntry;
+    impl WorldEntry for AlwaysTerminatedEntry {
+        fn name(&self) -> &str {
+            "always-terminated"
+        }
+        fn reset(&mut self, _ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
+            Ok(())
+        }
+        fn step(&mut self, _action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
+            Ok(WorldStepPrediction {
+                frame: Image::new(32, 32, [0, 0, 0]),
+                reward: None,
+                done: Some(DoneFlag::Terminated),
+            })
+        }
+    }
+    let tiny_arena = WorldBenchConfig {
+        envs: vec!["arena".into()],
+        resolution: [32, 32],
+        context_len: 2,
+        horizon: 4,
+        episodes_per_env: 1,
+        counterfactual_pairs: 0,
+        counterfactual_horizon: 0,
+        seed: 5,
+        policy: PolicyKind::Expert,
+        entity_color_tol: 36,
+        continuous: None,
+    };
+    let hall_rep = evaluate_world_entry("arena", &tiny_arena, &mut AlwaysTerminatedEntry).unwrap();
+    // Blank frame also tests collapsed Axis 3 (`presence_accuracy == 0.0`, `mean_centroid_err_px == None`).
+    assert_eq!(hall_rep.entity_tracking.matched_samples, 0);
+    assert_eq!(hall_rep.entity_tracking.presence_accuracy, 0.0);
+    assert_eq!(hall_rep.entity_tracking.mean_centroid_err_px, None);
+    let h_rd = hall_rep.reward_done.as_ref().expect("done head present");
+    assert_eq!(h_rd.done_precision, Some(0.0));
+    assert_eq!(h_rd.done_recall, None);
+    assert_eq!(h_rd.done_f1, Some(0.0));
+
+    // 5. Selective per-step reward/done omission must be rejected with `WorldBenchError::Entry`.
+    struct SelectiveHeadEntry {
+        step_idx: usize,
+        toggle_done: bool,
+    }
+    impl WorldEntry for SelectiveHeadEntry {
+        fn name(&self) -> &str {
+            "selective-head"
+        }
+        fn reset(&mut self, _ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
+            self.step_idx = 0;
+            Ok(())
+        }
+        fn step(&mut self, _action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
+            let emit = self.step_idx.is_multiple_of(2);
+            self.step_idx += 1;
+            Ok(WorldStepPrediction {
+                frame: Image::new(32, 32, [0, 0, 0]),
+                reward: (!self.toggle_done && emit).then_some(0.0),
+                done: (self.toggle_done && emit).then_some(DoneFlag::Running),
+            })
+        }
+    }
+    assert!(matches!(
+        evaluate_world_entry(
+            "arena",
+            &tiny_arena,
+            &mut SelectiveHeadEntry { step_idx: 0, toggle_done: false }
+        ),
+        Err(WorldBenchError::Entry(_))
+    ));
+    assert!(matches!(
+        evaluate_world_entry(
+            "arena",
+            &tiny_arena,
+            &mut SelectiveHeadEntry { step_idx: 0, toggle_done: true }
+        ),
+        Err(WorldBenchError::Entry(_))
+    ));
+
+    // 6. `WorldBenchReport::check_finite()` must catch non-finite floats inside `config.policy`.
+    let mut polluted = evaluate_world_suite(&tiny_arena, &mut oracle).unwrap();
+    assert!(polluted.check_finite().is_ok());
+    polluted.config.policy = PolicyKind::Random { sticky_prob: f32::NAN };
+    assert!(!polluted.is_finite());
+    assert!(polluted.check_finite().is_err());
 }

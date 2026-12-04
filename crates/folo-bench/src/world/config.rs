@@ -10,7 +10,9 @@ use super::{Result, WorldBenchError};
 /// Minimum allowed frame side in pixels (matches `folo_data::world::EnvConfig`).
 pub const MIN_WORLD_RESOLUTION: u32 = 32;
 /// Maximum allowed frame side in pixels to prevent accidental buffer overflow / OOM.
-pub const MAX_WORLD_RESOLUTION: u32 = 4096;
+pub const MAX_WORLD_RESOLUTION: u32 = 1024;
+/// Maximum pre-generated ground-truth RGB frame memory budget per environment (512 MiB).
+pub const MAX_BENCH_FRAME_BYTES: u64 = 512 * 1024 * 1024;
 /// Default per-channel RGB tolerance for colour-signature entity tracking (Axis 3).
 pub const DEFAULT_ENTITY_COLOR_TOL: u8 = 36;
 
@@ -20,7 +22,7 @@ pub const DEFAULT_ENTITY_COLOR_TOL: u8 = 36;
 pub struct WorldBenchConfig {
     /// Environments to evaluate (subset of `["arena", "breakout", "drive"]`, no duplicates).
     pub envs: Vec<String>,
-    /// Frame `[width, height]` in pixels (`32..=4096` per side).
+    /// Frame `[width, height]` in pixels (`32..=1024` per side).
     pub resolution: [u32; 2],
     /// Number of ground-truth context frames provided before autoregressive rollout starts (`>= 1`).
     pub context_len: u32,
@@ -69,45 +71,12 @@ impl WorldBenchConfig {
         }
         let mut seen = HashSet::with_capacity(self.envs.len());
         for name in &self.envs {
-            let canonical = name.trim().to_ascii_lowercase();
-            if !ENV_NAMES.contains(&canonical.as_str()) {
-                return Err(WorldBenchError::Config(format!(
-                    "unknown world environment {name:?}; available: {}",
-                    ENV_NAMES.join(", ")
-                )));
-            }
+            let canonical = Self::validate_env_name(name)?;
             if !seen.insert(canonical.clone()) {
                 return Err(WorldBenchError::Config(format!("duplicate world environment {canonical:?}")));
             }
         }
-        validate_resolution(self.resolution)?;
-        if self.context_len == 0 {
-            return Err(WorldBenchError::Config("context_len must be at least 1".into()));
-        }
-        if self.horizon == 0 {
-            return Err(WorldBenchError::Config("horizon must be at least 1".into()));
-        }
-        if self.episodes_per_env == 0 {
-            return Err(WorldBenchError::Config("episodes_per_env must be at least 1".into()));
-        }
-        if self.counterfactual_pairs > 0 && self.counterfactual_horizon == 0 {
-            return Err(WorldBenchError::Config(
-                "counterfactual_horizon must be at least 1 when counterfactual_pairs > 0".into(),
-            ));
-        }
-        if (self.context_len - 1).checked_add(self.horizon).is_none() {
-            return Err(WorldBenchError::Config("context_len + horizon overflows u32".into()));
-        }
-        if self.counterfactual_pairs > 0
-            && (self.context_len - 1)
-                .checked_add(self.counterfactual_horizon)
-                .and_then(|s| s.checked_add(64))
-                .is_none()
-        {
-            return Err(WorldBenchError::Config("context_len + counterfactual_horizon overflows u32".into()));
-        }
-        validate_policy(&self.policy)?;
-        Ok(())
+        self.validate_common()
     }
 
     /// Returns canonical (trimmed, lower-case) environment names in configured order.
@@ -130,6 +99,11 @@ impl WorldBenchConfig {
     /// Validates all non-`envs` fields (used by [`crate::world::evaluate_world_entry`] when evaluating one env).
     pub(crate) fn validate_for_single_env(&self, env_name: &str) -> Result<String> {
         let canonical = Self::validate_env_name(env_name)?;
+        self.validate_common()?;
+        Ok(canonical)
+    }
+
+    fn validate_common(&self) -> Result<()> {
         validate_resolution(self.resolution)?;
         if self.context_len == 0 {
             return Err(WorldBenchError::Config("context_len must be at least 1".into()));
@@ -145,7 +119,7 @@ impl WorldBenchConfig {
                 "counterfactual_horizon must be at least 1 when counterfactual_pairs > 0".into(),
             ));
         }
-        if (self.context_len - 1).checked_add(self.horizon).is_none() {
+        if (self.context_len - 1).checked_add(self.horizon).and_then(|s| s.checked_add(64)).is_none() {
             return Err(WorldBenchError::Config("context_len + horizon overflows u32".into()));
         }
         if self.counterfactual_pairs > 0
@@ -156,8 +130,9 @@ impl WorldBenchConfig {
         {
             return Err(WorldBenchError::Config("context_len + counterfactual_horizon overflows u32".into()));
         }
+        validate_frame_budget(self)?;
         validate_policy(&self.policy)?;
-        Ok(canonical)
+        Ok(())
     }
 }
 
@@ -174,6 +149,38 @@ fn validate_resolution(res: [u32; 2]) -> Result<()> {
         return Err(WorldBenchError::Config(format!("resolution {res:?} overflows RGB buffer length")));
     }
     Ok(())
+}
+
+fn validate_frame_budget(cfg: &WorldBenchConfig) -> Result<()> {
+    let frame_bytes = (cfg.resolution[0] as u64) * (cfg.resolution[1] as u64) * 3;
+    let ep_frames = (cfg.context_len as u64)
+        .checked_add(cfg.horizon as u64)
+        .and_then(|per_ep| (cfg.episodes_per_env as u64).checked_mul(per_ep));
+    let cf_per_pair = (cfg.context_len as u64)
+        .checked_add(6)
+        .and_then(|n| n.checked_add((cfg.counterfactual_horizon as u64).saturating_mul(2)));
+    let cf_frames = cf_per_pair.and_then(|per_pair| (cfg.counterfactual_pairs as u64).checked_mul(per_pair));
+    let total_bytes = ep_frames
+        .zip(cf_frames)
+        .and_then(|(e, c)| e.checked_add(c))
+        .and_then(|frames| frames.checked_mul(frame_bytes));
+    match total_bytes {
+        Some(bytes) if bytes <= MAX_BENCH_FRAME_BYTES => Ok(()),
+        _ => Err(WorldBenchError::Config(format!(
+            "configured per-environment frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap"
+        ))),
+    }
+}
+
+/// Returns `true` if every floating-point probability in `policy` is finite.
+pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool {
+    match policy {
+        PolicyKind::Random { sticky_prob } => sticky_prob.is_finite(),
+        PolicyKind::Expert => true,
+        PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
+            expert_prob.is_finite() && sticky_prob.is_finite() && edge_probe_prob.is_finite()
+        }
+    }
 }
 
 fn validate_prob(name: &str, p: f32) -> Result<()> {

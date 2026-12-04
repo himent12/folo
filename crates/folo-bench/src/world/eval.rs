@@ -6,7 +6,7 @@
 //! and rayon thread count.
 
 use folo_data::world::{
-    Action, ActionSpace, EntityState, EnvConfig, Policy, ScriptedPolicy, StepOut, create_env, l1,
+    Action, ActionSpace, DoneFlag, EntityState, EnvConfig, Policy, ScriptedPolicy, StepOut, create_env, l1,
     motion_delta_error, motion_delta_l1, mse, psnr, ssim, track_entities_by_color,
 };
 use folo_data::{Image, Rng, mix_seed};
@@ -59,6 +59,7 @@ struct StepEval {
 }
 
 struct PairEval {
+    eligible: bool,
     matched: bool,
     acs_div: f64,
     gt_div: f64,
@@ -130,11 +131,15 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
     let mut reward_sq_sum = 0.0f64;
     let mut nonzero_reward_samples = 0u64;
     let mut nonzero_reward_sign_hits = 0u64;
+    let mut seen_reward_some = false;
+    let mut seen_reward_none = false;
 
     let mut done_samples = 0u64;
     let mut done_tp = 0u64;
     let mut done_fp = 0u64;
     let mut done_fn = 0u64;
+    let mut seen_done_some = false;
+    let mut seen_done_none = false;
 
     for ep in &gt_episodes {
         entry.reset(&ep.ctx)?;
@@ -148,6 +153,7 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
         // Accumulate Axis 4 (Reward & Done calibration) in exact episode/step order.
         for (pred, gt) in preds.iter().zip(&ep.steps) {
             if let Some(pr) = pred.reward {
+                seen_reward_some = true;
                 let err = pr as f64 - gt.reward as f64;
                 reward_samples += 1;
                 reward_abs_sum += err.abs();
@@ -159,16 +165,33 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
                         nonzero_reward_sign_hits += 1;
                     }
                 }
+            } else {
+                seen_reward_none = true;
             }
             if let Some(pd) = pred.done {
+                seen_done_some = true;
                 done_samples += 1;
-                match (gt.done.is_done(), pd.is_done()) {
+                match (matches!(gt.done, DoneFlag::Terminated), matches!(pd, DoneFlag::Terminated)) {
                     (true, true) => done_tp += 1,
                     (false, true) => done_fp += 1,
                     (true, false) => done_fn += 1,
                     (false, false) => {}
                 }
+            } else {
+                seen_done_none = true;
             }
+        }
+        if seen_reward_some && seen_reward_none {
+            return Err(WorldBenchError::Entry(
+                "inconsistent reward head: entry must emit Some(reward) on every step or None on every step"
+                    .into(),
+            ));
+        }
+        if seen_done_some && seen_done_none {
+            return Err(WorldBenchError::Entry(
+                "inconsistent done head: entry must emit Some(done) on every step or None on every step"
+                    .into(),
+            ));
         }
 
         // Score Axes 1 & 3 per rollout step in parallel, collected in exact step order `0..horizon`.
@@ -225,6 +248,7 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
         })
         .collect();
     let horizon_metrics = HorizonMetrics::from_steps(steps);
+    drop(gt_episodes);
 
     // 3. Axis 2 — Counterfactual Action Sensitivity.
     let counterfactual = evaluate_counterfactuals(env_name, env_tag, cfg, entry)?;
@@ -267,7 +291,9 @@ fn generate_gt_episode(
     let env_cfg = EnvConfig {
         resolution: cfg.resolution,
         fps: 15.0,
-        max_steps: warmup + cfg.horizon,
+        // Extra headroom prevents artificial harness `DoneFlag::Truncated` signals inside the rollout window
+        // so Axis 4 scores only genuine physical `DoneFlag::Terminated` events.
+        max_steps: warmup + cfg.horizon + 64,
         continuous: cfg.continuous,
     };
     let mut env = create_env(env_name, env_cfg.clone()).map_err(|e| WorldBenchError::Env(e.to_string()))?;
@@ -324,8 +350,9 @@ fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
     if cfg.counterfactual_pairs == 0 {
         return Ok(CounterfactualMetrics {
             pairs: 0,
+            eligible_pairs: 0,
             horizon: cfg.counterfactual_horizon,
-            acs_accuracy: 0.0,
+            acs_accuracy: None,
             acs_divergence: 0.0,
             gt_divergence: 0.0,
             divergence_ratio: 0.0,
@@ -363,25 +390,30 @@ fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
         .map(|(case, (pred_1, pred_2))| score_counterfactual_pair(pred_1, pred_2, &case.gt_1, &case.gt_2))
         .collect::<Result<Vec<_>>>()?;
 
+    let mut eligible_count = 0u64;
     let mut matched_count = 0u64;
     let mut acs_div_sum = 0.0f64;
     let mut gt_div_sum = 0.0f64;
     for ev in evals {
-        if ev.matched {
-            matched_count += 1;
+        if ev.eligible {
+            eligible_count += 1;
+            if ev.matched {
+                matched_count += 1;
+            }
         }
         acs_div_sum += ev.acs_div;
         gt_div_sum += ev.gt_div;
     }
 
     let n = cfg.counterfactual_pairs as f64;
-    let acs_accuracy = clean_f64(matched_count as f64 / n);
+    let acs_accuracy = (eligible_count > 0).then(|| clean_f64(matched_count as f64 / eligible_count as f64));
     let acs_divergence = clean_f64(acs_div_sum / n);
     let gt_divergence = clean_f64(gt_div_sum / n);
     let divergence_ratio = if gt_divergence > 0.0 { clean_f64(acs_divergence / gt_divergence) } else { 0.0 };
 
     Ok(CounterfactualMetrics {
         pairs: cfg.counterfactual_pairs,
+        eligible_pairs: eligible_count as u32,
         horizon: cfg.counterfactual_horizon,
         acs_accuracy,
         acs_divergence,
@@ -491,7 +523,14 @@ fn score_counterfactual_pair(
         acs_div += l1(&pred_1[t], &pred_2[t]).map_err(env_err)?;
         gt_div += l1(&gt_1[t], &gt_2[t]).map_err(env_err)?;
     }
-    Ok(PairEval { matched: (l1_11 + l1_22) < (l1_12 + l1_21), acs_div: acs_div / n, gt_div: gt_div / n })
+    let gt_div_mean = gt_div / n;
+    let eligible = gt_div_mean > 0.0;
+    Ok(PairEval {
+        eligible,
+        matched: eligible && (l1_11 + l1_22) < (l1_12 + l1_21),
+        acs_div: acs_div / n,
+        gt_div: gt_div_mean,
+    })
 }
 
 fn score_horizon_step(
@@ -513,8 +552,19 @@ fn score_horizon_step(
     let cl_delta = step_psnr - cl_psnr;
 
     let probe_entities = canonical_probe_entities(env_name, &gt.info.entities);
-    let gt_tracks = track_entities_by_color(&gt.frame, &probe_entities, color_tol);
-    let pred_tracks = track_entities_by_color(pred_frame, &probe_entities, color_tol);
+    let (gt_tracks, pred_tracks) = if env_name == "arena" {
+        let gt_play = mask_arena_hud(&gt.frame);
+        let pred_play = mask_arena_hud(pred_frame);
+        (
+            track_entities_by_color(&gt_play, &probe_entities, color_tol),
+            track_entities_by_color(&pred_play, &probe_entities, color_tol),
+        )
+    } else {
+        (
+            track_entities_by_color(&gt.frame, &probe_entities, color_tol),
+            track_entities_by_color(pred_frame, &probe_entities, color_tol),
+        )
+    };
 
     let mut ent_tp = 0u64;
     let mut ent_fp = 0u64;
@@ -553,6 +603,18 @@ fn score_horizon_step(
         ent_fn,
         ent_centroid_err_sum,
     })
+}
+
+/// Masks out Arena's top HUD header strip (`y < top_y`) so the gold score bar (rendered in `ARENA_STAR_RGB`)
+/// can never satisfy star-presence probes or pull star centroids when a star vanishes inside the playfield.
+fn mask_arena_hud(frame: &Image) -> Image {
+    let mut masked = frame.clone();
+    let (w, h) = (frame.width as f32, frame.height as f32);
+    let margin = (w.min(h) * 0.04).max(3.0);
+    let top_y = ((h * 0.09).max(margin + 4.0) as usize).min(frame.height as usize);
+    let hud_bytes = top_y * frame.width as usize * 3;
+    masked.data[..hud_bytes].fill(0);
+    masked
 }
 
 /// Maps ground-truth entities to canonical environment colour probes for Axis 3 tracking.
@@ -667,10 +729,10 @@ fn finalize_entity_tracking(tp: u64, fp: u64, fn_count: u64, err_sum: f64) -> En
         0.0
     };
     let f1 = if 2 * tp + fp + fn_count > 0 { (2 * tp) as f64 / (2 * tp + fp + fn_count) as f64 } else { 1.0 };
-    let mean_err = if tp > 0 { err_sum / tp as f64 } else { 0.0 };
+    let mean_err = (tp > 0).then(|| clean_f64(err_sum / tp as f64));
 
     EntityTrackingMetrics {
-        mean_centroid_err_px: clean_f64(mean_err),
+        mean_centroid_err_px: mean_err,
         presence_precision: clean_f64(precision),
         presence_recall: clean_f64(recall),
         presence_accuracy: clean_f64(f1),
@@ -706,26 +768,17 @@ fn finalize_reward_done(
     };
 
     let (done_precision, done_recall, done_f1) = if done_samples > 0 {
-        let p = if done_tp + done_fp > 0 {
-            done_tp as f64 / (done_tp + done_fp) as f64
-        } else if done_fn == 0 {
-            1.0
+        if done_tp == 0 && done_fp == 0 && done_fn == 0 {
+            (None, None, None)
+        } else if done_tp == 0 && done_fn == 0 {
+            // No natural terminations occurred in ground truth, yet the entry hallucinated `Terminated`.
+            (Some(0.0), None, Some(0.0))
         } else {
-            0.0
-        };
-        let r = if done_tp + done_fn > 0 {
-            done_tp as f64 / (done_tp + done_fn) as f64
-        } else if done_fp == 0 {
-            1.0
-        } else {
-            0.0
-        };
-        let f1 = if 2 * done_tp + done_fp + done_fn > 0 {
-            (2 * done_tp) as f64 / (2 * done_tp + done_fp + done_fn) as f64
-        } else {
-            1.0
-        };
-        (Some(clean_f64(p)), Some(clean_f64(r)), Some(clean_f64(f1)))
+            let p = if done_tp + done_fp > 0 { done_tp as f64 / (done_tp + done_fp) as f64 } else { 0.0 };
+            let r = done_tp as f64 / (done_tp + done_fn) as f64;
+            let f1 = (2 * done_tp) as f64 / (2 * done_tp + done_fp + done_fn) as f64;
+            (Some(clean_f64(p)), Some(clean_f64(r)), Some(clean_f64(f1)))
+        }
     } else {
         (None, None, None)
     };
