@@ -15,19 +15,21 @@ CPU/WGSL GPU kernels, Studio, Desktop, browser WebGPU/Wasm, and first-class agen
   AVX2/AVX-VNNI/AVX-512 VNNI CPUs (including INT8), or WebGPU/Wasm in the browser (~14 ms on WebGPU for `folo-n` at
   640×640 in Chrome).
 - **Real-time object detection.** Curate and agent-label YOLO/COCO/VOC datasets, train `folo` and `folo2` detectors
-  (`folo-vision`) locally or on cloud GPUs (with RunPod spot auto-resume), evaluate with pycocotools-exact mAP and
-  5-axis vision benchmarks, and deploy f32, GPU f16/tensor-core, CPU INT8, or ONNX with SAHI tiling, TTA, and ByteTrack.
+  (`folo-vision`) locally (or v1 `folo` detectors on YOLO/COCO datasets on cloud GPUs with RunPod spot auto-resume),
+  evaluate with pycocotools-exact mAP and 5-axis vision benchmarks, run f32, GPU f16/tensor-core, or CPU INT8 inference
+  with SAHI tiling, TTA, and ByteTrack, or export `.folo` and ONNX weights.
 - **Interactive world models.** Train action-conditioned Rectified Flow world models (`folo-world-n/s/m`) with symlog
-  reward/done heads, roll out at up to 856 FPS on an RTX 4080 SUPER via recorded GPU `ForwardPlans` (or in-browser via
-  WebGPU/Wasm), fork counterfactual futures in O(1), and grade on the 4-axis world benchmark suite.
-- **Built for humans and agents.** Drive every workflow from **FOLO Studio** (`folo serve`), **FOLO Desktop** (native
-  CPU-rendered `folo-ui`), `--json` CLI commands with stable exit codes (`folo describe --json`), or `folo mcp` (54 tools
-  across detection, labeling, cloud, benchmarks, and counterfactual world rollouts).
+  reward/done heads, roll out at up to 856 FPS on an RTX 4080 SUPER via recorded GPU `ForwardPlans` (cached discrete
+  actions, device-resident steps; or run in-browser via WebGPU/Wasm), fork counterfactual futures in O(1), and grade on
+  the 4-axis world benchmark suite.
+- **Built for humans and agents.** Work through FOLO Studio (`folo serve`), FOLO Desktop (native CPU-rendered
+  `folo-ui`), `--json` CLI commands with stable exit codes (`folo describe --json`), or `folo mcp` (54 tools covering
+  detection, labeling, cloud, vision benchmarks, and interactive world sessions/rollouts).
 
-> **Status: early (v0.1).** Trains and runs detectors (with published COCO weights: `folo weights pull folo-s-coco` /
-> `folo-n-coco-v5`) and action-conditioned flow world models on CPU, GPU, and WebGPU/Wasm. Faster than Ultralytics
-> YOLO26 on every measured row; COCO accuracy is not yet level, and interfaces may still change. See
-> [Project status](#project-status).
+> **Status: early (v0.1).** Trains detectors (with published COCO weights: `folo weights pull folo-s-coco` /
+> `folo-n-coco-v5`) and action-conditioned flow world models on native CPU/GPU, and runs detector inference and
+> interactive world rollouts natively or in the browser via WebGPU/Wasm. Faster than Ultralytics YOLO26 on every
+> measured row; COCO accuracy is not yet level, and interfaces may still change. See [Project status](#project-status).
 
 **[Benchmarks](#why-folo-the-numbers)** · **[World models](#world-models)** · **[Quickstart](#quickstart)** ·
 **[Studio](#folo-studio)** · **[Desktop](#folo-desktop)** · **[Agents & MCP](#use-folo-from-an-agent)** ·
@@ -93,17 +95,20 @@ small datasets (`folo-n-coco-v2` vs `yolo26n`) `folo-n` is level on three of fou
 (`FlowWorldModel`: 4-level AdaGN UNet with 2-D RoPE QK-RMSNorm bottleneck attention, discrete or continuous action
 encoders, and optional symlog reward & done heads):
 
-- **Zero-upload GPU rollouts.** `RolloutEngine` compiles multi-step ODE integration (`Euler`, `Midpoint`, `Heun`) and
-  context-window shifting into one cached GPU command list (`ForwardPlans::run_many`) — reaching **856.4 FPS**
-  (**1.168 ms / step**) for `folo-world-n` (7.98M params, 64×64) on an RTX 4080 SUPER.
+- **Zero-upload GPU rollouts (discrete actions).** `RolloutEngine` caches discrete actions on device and compiles
+  multi-step ODE integration (`Euler`, `Midpoint`, `Heun`) plus context-window shifting into one cached GPU command list
+  (`ForwardPlans::run_many`) — reaching **856.4 FPS** (**1.168 ms / step**) for `folo-world-n` (7.98M params, 64×64,
+  device-resident steps without host frame readback) on an RTX 4080 SUPER; continuous actions upload their vector each
+  step.
 - **O(1) counterfactual branching.** Fork and restore immutable device-resident rollout states with zero GPU copies to
-  compare candidate action sequences side by side in Studio, Desktop, CLI, or `folo mcp`'s `world_rollout` MPC lookahead.
+  compare candidate action sequences side by side in Studio, Desktop, `folo-world`'s `RolloutEngine` API, or `folo mcp`'s
+  `world_rollout` MPC lookahead (`folo world rollout` renders single-sequence PNG filmstrips from the CLI).
 - **Complete workflow, native & browser.** Generate deterministic `.fep` episode shards from built-in zero-`libm`
-  environments (`arena`, `breakout`, `drive`) or your own recordings, train with WSD + `PC-PEMA` + AMP and bit-exact
-  `.folo` (`TaskKind::World`) resume, grade on the 4-axis `folo-bench::world` suite, and run interactively in the browser
-  via `folo-wasm` (`FoloWorld` on WebGPU or SIMD128 CPU).
+  environments (`arena`, `breakout`, `drive`) or your own recordings, train with WSD + `PC-PEMA` (with optional GPU AMP
+  and bit-exact `.folo` `TaskKind::World` resume on CPU), grade on the 4-axis `folo-bench::world` suite via
+  `folo world bench` or Rust, and run interactively in the browser via `folo-wasm` (`FoloWorld` on WebGPU or SIMD128 CPU).
 
-| `folo-world-n` @ 64×64, RTX 4080 SUPER (`ForwardPlans`) | ms / step | interactive FPS |
+| `folo-world-n` @ 64×64, RTX 4080 SUPER (`ForwardPlans`, cached discrete actions, device-resident) | ms / step | interactive FPS |
 |---|---:|---:|
 | F32 · 1-step Euler | **1.168 ms** | **856.4 FPS** |
 | F16 · 1-step Euler | **1.291 ms** | **774.4 FPS** |
@@ -182,8 +187,9 @@ Or run the zero-download CPU walkthrough in ~5 s: `cargo run --release -p folo-w
 
 ### Launch Studio
 
-Start the web UI with demo data (or copy `runs/shapes-n/weights/best.folo` into `<data dir>/models/`, default
-`~/.folo/models/`, and run `folo serve` without `--mock` to test your trained models in Studio):
+Start the web UI with demo data (or copy `runs/shapes-n/weights/best.folo` into `<data dir>/models/` and
+`runs/arena-world/weights/best.folo` into `<data dir>/world/models/`, default under `~/.folo/`, then run `folo serve`
+without `--mock` to test your trained models in Studio):
 
 ```sh
 folo serve --mock   # serves FOLO Studio at http://127.0.0.1:7878 (open in your browser)
@@ -308,10 +314,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (including **"Where do I change
   `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`), YOLO/COCO/VOC curation & conversion, pycocotools-exact
   `val` with error diagnostics & per-class threshold calibration, SAHI/TTA/ByteTrack `predict`, and `.folo` / ONNX export.
 - **World models (`folo-world`):** action-conditioned Rectified Flow models (`folo-world-n/s/m` + `tiny`) with ODE
-  rollouts up to 856 FPS on RTX 4080 SUPER (`ForwardPlans::run_many`), O(1) counterfactual state branching, `.fep`
-  episode datasets & zero-`libm` environments (`arena`, `breakout`, `drive`), WSD + `PC-PEMA` + AMP training with
-  bit-exact `.folo` (`TaskKind::World`) resume, 4-axis `folo-bench::world` suite, `folo world` CLI, `/api/world/*`,
-  in-browser `FoloWorld` (WebGPU/SIMD128), and 9 MCP world tools.
+  rollouts up to 856 FPS on RTX 4080 SUPER (`ForwardPlans::run_many`, cached discrete actions, device-resident steps),
+  O(1) counterfactual state branching, `.fep` episode datasets & zero-`libm` environments (`arena`, `breakout`,
+  `drive`), WSD + `PC-PEMA` training (with optional GPU AMP and bit-exact `.folo` `TaskKind::World` resume on CPU),
+  4-axis `folo-bench::world` suite, `folo world` CLI, `/api/world/*`, in-browser `FoloWorld` (WebGPU/SIMD128), and 9 MCP
+  world tools.
 - **Apps & ecosystem:** FOLO Studio (`folo serve`), FOLO Desktop, `folo mcp` (54 tools), in-browser WebGPU/Wasm, agent
   labeling, cloud GPU training (v1 detectors, with RunPod spot auto-resume), vision benchmarks, and release tooling
   ([CHANGELOG.md](CHANGELOG.md)).

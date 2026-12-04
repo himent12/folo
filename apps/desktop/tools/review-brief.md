@@ -3,8 +3,8 @@
 You are a demanding senior product designer reviewing a native desktop app. **Do not edit any files.** Look and report.
 
 ## What it is
-FOLO Desktop is the native app of FOLO ("FOLO Only Looks Once"), a from-scratch Rust vision framework (a YOLO-style
-object detector with training). Built in Rust on folo-ui, its own UI framework, on Windows. Screens: Overview, Datasets
+FOLO Desktop is the native app of FOLO ("Forecast Outcomes, Look Once"), a from-scratch Rust vision and world-model
+framework (YOLO-style object detectors and action-conditioned flow world models). Built in Rust on folo-ui, its own UI framework, on Windows. Screens: Overview, Datasets
 (index + detail with an image grid and statistics), Runs (list + live training dashboard), Models (list + evaluation
 detail), Playground (run a model on an image), Settings. Global: command palette, New run dialog, image inspector,
 toasts, dark and light themes. All data is deterministic mock data; judge the UI, not the numbers.

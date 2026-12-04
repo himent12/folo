@@ -22,7 +22,8 @@ Fastest path for an agent:
   stop_bench_entry and compare_bench_entries (head-to-head score, axis, accuracy, speed, and condition deltas), and
   for world models world_synth, world_datasets, world_train, world_runs, world_eval, world_models,
   world_session_open, world_step and world_rollout (non-mutating counterfactual MPC lookahead).
-- **CLI:** `folo <command> --json`. stdout is then JSON Lines only. Errors end with
+- **CLI:** `folo <command> --json`. stdout is then JSON Lines only (except `folo mcp`, which reserves stdout for MCP,
+  and `--help` / `--version`, which stay plain text). Errors end with
   `{"error":{"code","message","hint"}}`. Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 not implemented or
   not supported on this machine.
 - **Discovery:** `folo describe --json` prints every command, argument and default, plus every MCP tool's input and
@@ -48,7 +49,7 @@ Fastest path for an agent:
   the prompts train_on_folder, label_folder and diagnose_run, and the errors: `isError` results whose text is
   `{code, message, hint}`
 - [CLI](docs/CLI.md): every `folo` command (serve, describe, doctor, train, stop, val, predict, export, quantize,
-  bench, dataset synth|stats|check|convert|split|merge|filter, weights, cloud, label, mcp), its flags and its --json records, plus the
+  bench, dataset synth|stats|check|convert|split|merge|filter, weights, cloud, label, world, mcp), its flags and its --json records, plus the
   error and exit-code conventions
 
 ## Reference

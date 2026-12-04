@@ -213,7 +213,7 @@ Causes in the table: **D** status dot, **P** paths, **I** image atlas neighbours
 
 ## The Settings credit line
 
-Settings ends with "FOLO Only Looks Once · folo-ui · MIT OR Apache-2.0" (it said GPUI): the one intended pixel
+At the time of this parity check, Settings ended with "FOLO Only Looks Once · folo-ui · MIT OR Apache-2.0" (it previously said GPUI): the one intended pixel
 change of the finish. It sits below the fold in every review scenario, so it touches none of the 98 pairs (all
 byte-identical before and after). A 1280 x 2600 render of `settings` shows it: 1866 pixels change, all in that
 line (x 680-908, y 2192-2208 at 1.5).
