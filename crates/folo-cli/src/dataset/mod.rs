@@ -5,7 +5,7 @@ mod export;
 mod filter;
 mod merge;
 mod split;
-mod synth;
+pub(crate) mod synth;
 
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;

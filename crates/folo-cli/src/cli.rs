@@ -24,10 +24,12 @@ pub mod bounds;
 mod dataset;
 mod infer;
 mod label;
+mod world;
 pub use bench::*;
 pub use dataset::*;
 pub use infer::*;
 pub use label::*;
+pub use world::*;
 
 /// FOLO: a from-scratch, very fast vision framework (YOLO-style detector, training, export, Studio).
 #[derive(Debug, Parser)]
@@ -88,6 +90,8 @@ pub enum Command {
     /// Antigravity, review, and the dataset made from them.
     #[command(subcommand)]
     Label(LabelCommand),
+    /// World models (docs/WORLD.md): environments, episode datasets, training, evaluation, benchmarks, rollouts and weights.
+    World(WorldArgs),
     /// Run a Model Context Protocol server over stdio so agents can drive FOLO.
     Mcp(McpArgs),
 }

@@ -49,5 +49,5 @@ pub use stats::{
     ActionStats, ContinuousDimStats, DoneStats, EPISODE_LEN_EDGES, RewardStats, WorldDatasetStats,
     WorldSplitStats, compute_split_stats, compute_world_stats, normalized_discrete_entropy,
 };
-pub use synth::{WorldSynthConfig, WrittenWorldDataset, write_world_synth};
+pub use synth::{WorldSynthConfig, WrittenWorldDataset, write_world_synth, write_world_synth_claimed};
 pub use types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, WindowMeta, event};

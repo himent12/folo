@@ -334,6 +334,28 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo bench create", "max_images", BENCH_MAX_IMAGES),
     ("folo bench create", "seed", BENCH_SEED),
     ("folo bench run", "max_images", POSITIVE_INT),
+    ("folo world synth", "episodes", POSITIVE_INT),
+    ("folo world synth", "steps", POSITIVE_INT),
+    ("folo world synth", "val_fraction", UNIT_INTERVAL),
+    ("folo world train", "epochs", TRAIN_EPOCHS),
+    ("folo world train", "batch", POSITIVE_INT),
+    ("folo world train", "grad_accum", POSITIVE_INT),
+    ("folo world train", "context", POSITIVE_INT),
+    ("folo world train", "lr", TRAIN_LR0),
+    ("folo world train", "eval_episodes", POSITIVE_INT),
+    ("folo world train", "eval_horizon", POSITIVE_INT),
+    ("folo world train", "denoise_steps", POSITIVE_INT),
+    ("folo world eval", "horizon", POSITIVE_INT),
+    ("folo world eval", "episodes", POSITIVE_INT),
+    ("folo world eval", "denoise_steps", POSITIVE_INT),
+    ("folo world eval", "cfg", NON_NEGATIVE_FLOAT),
+    ("folo world bench", "horizon", POSITIVE_INT),
+    ("folo world bench", "episodes", POSITIVE_INT),
+    ("folo world bench", "denoise_steps", POSITIVE_INT),
+    ("folo world bench", "cfg", NON_NEGATIVE_FLOAT),
+    ("folo world rollout", "steps", POSITIVE_INT),
+    ("folo world rollout", "denoise_steps", POSITIVE_INT),
+    ("folo world rollout", "cfg", NON_NEGATIVE_FLOAT),
 ];
 
 /// Looks up the validated numeric bounds for `(cmd_path, arg_id)`, if any.
@@ -367,6 +389,10 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo train", "max_hours", &["cloud"]),
     ("folo train", "disk_gb", &["cloud"]),
     ("folo train", "max_preempt_retries", &["cloud"]),
+    ("folo world eval", "split", &["data"]),
+    ("folo world rollout", "split", &["data"]),
+    ("folo world rollout", "episode", &["data"]),
+    ("folo world rollout", "policy", &["env"]),
 ];
 
 /// Peer arguments required when an env-backed argument is passed explicitly on the command line.
@@ -383,6 +409,10 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = &[
     ("folo train", "max_hours", "12"),
     ("folo train", "max_preempt_retries", "3"),
     ("folo bench compare", "min_delta", "0.0"),
+    ("folo world eval", "split", "val"),
+    ("folo world rollout", "split", "val"),
+    ("folo world rollout", "episode", "0"),
+    ("folo world rollout", "policy", "mixed"),
 ];
 
 /// Looks up the peer argument ids required whenever `(cmd_path, arg_id)` is supplied on the command line.

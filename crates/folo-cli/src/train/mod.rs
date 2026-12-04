@@ -28,10 +28,10 @@ use crate::output::{CliError, ExitCode, Out};
 use config::{apply_sets, config_of};
 use progress::{finish, progress_sink};
 use resume::resume;
-use stop::{RunClaim, watch_ctrl_c, watch_stop_file};
+use stop::watch_ctrl_c;
 
 pub use stop::request_stop;
-pub(crate) use stop::watch_interrupt;
+pub(crate) use stop::{RunClaim, watch_interrupt, watch_stop_file};
 
 /// `folo stop <run_dir>` creates this file in the run folder; `folo train` polls for it and stops after the
 /// current batch.
