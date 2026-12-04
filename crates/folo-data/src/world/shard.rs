@@ -12,11 +12,11 @@
 //!   - `[32..36]`: `fps` (`f32::to_bits`)
 //!   - `[36..40]`: `episode_count`
 //!   - `[40..48]`: `index_offset` (8-byte aligned byte offset of trailing `EpisodeIndex`)
-//!   - `[48..56]`: `payload_hash` (64-bit FNV-1a digest over `[64..index_offset]`)
+//!   - `[48..56]`: `payload_hash` (64-bit FNV-1a digest over `[64..EOF]`, covering payload blocks and trailing `EpisodeIndex`)
 //!   - `[56..64]`: `reserved` (`0`)
 //! - **Episode payload blocks** (`[64..index_offset]`): each 8-byte aligned, holding `num_frames`, `num_transitions`,
 //!   UTF-8 `id` and optional `meta_json`, per-frame offsets/lengths, actions, optional rewards & dones, and frame bytes.
-//! - **Trailing `EpisodeIndex`** (`episode_count * 32` bytes at `index_offset`): O(1) random access per episode.
+//! - **Trailing `EpisodeIndex`** (`episode_count * 32` bytes at `index_offset..EOF`): O(1) random access per episode.
 
 use crate::error::{DataError, Result};
 use crate::image::{Image, ImageFormat, decode, encode};
@@ -26,8 +26,10 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// 8-byte magic header for `.fep` v1 shards.
+/// 8-byte magic header for finalized `.fep` v1 shards.
 pub const FEP_MAGIC: [u8; 8] = *b"FOLOEP01";
+/// Provisional magic written before [`FepWriter::finish`] finalizes the shard; rejected by [`FepShard`].
+const FEP_PROVISIONAL_MAGIC: [u8; 8] = *b"FOLOWIP0";
 /// Supported `.fep` format version.
 pub const FEP_VERSION: u32 = 1;
 /// Fixed header size in bytes (8-byte aligned).
@@ -57,9 +59,10 @@ pub(crate) fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn align_up(v: usize, align: usize) -> usize {
+fn checked_align_up(v: usize, align: usize) -> Option<usize> {
     debug_assert!(align.is_power_of_two());
-    (v + align - 1) & !(align - 1)
+    let mask = align - 1;
+    v.checked_add(mask).map(|x| x & !mask)
 }
 
 /// Parsed 64-byte `.fep` shard header.
@@ -87,7 +90,7 @@ pub struct FepHeader {
     pub episode_count: u32,
     /// Byte offset of the trailing `EpisodeIndex` table.
     pub index_offset: u64,
-    /// 64-bit FNV-1a digest of `[64..index_offset]`.
+    /// 64-bit FNV-1a digest of `[64..EOF]` (payload blocks and trailing `EpisodeIndex`).
     pub payload_hash: u64,
 }
 
@@ -300,7 +303,9 @@ impl<W: Write + Seek> FepWriter<W> {
         {
             return Err(DataError::Config("invalid FepHeader parameters".into()));
         }
-        out.write_all(&header.to_bytes()).map_err(|e| DataError::io("fep header", e))?;
+        let mut provisional = header.to_bytes();
+        provisional[0..8].copy_from_slice(&FEP_PROVISIONAL_MAGIC);
+        out.write_all(&provisional).map_err(|e| DataError::io("fep header", e))?;
         Ok(FepWriter {
             out,
             header,
@@ -324,7 +329,10 @@ impl<W: Write + Seek> FepWriter<W> {
     fn write_payload(&mut self, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes).map_err(|e| DataError::io("fep payload", e))?;
         self.payload_hash = fnv1a_update(self.payload_hash, bytes);
-        self.cursor += bytes.len() as u64;
+        self.cursor = self
+            .cursor
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| DataError::Config("fep shard size overflow".into()))?;
         Ok(())
     }
 
@@ -334,12 +342,17 @@ impl<W: Write + Seek> FepWriter<W> {
         if n < 2 {
             return Err(DataError::Config(format!("episode {:?} needs at least 2 frames, got {n}", ep.id)));
         }
+        let n_u32 =
+            u32::try_from(n).map_err(|_| DataError::Config("episode frame count exceeds u32::MAX".into()))?;
         if ep.width == 0 || ep.height == 0 {
             return Err(DataError::Config(format!("episode {:?} has zero resolution", ep.id)));
         }
         let transitions = n - 1;
+        let transitions_u32 = n_u32 - 1;
         if self.header.continuous_actions {
-            let need = transitions * self.header.action_dim as usize;
+            let need = transitions
+                .checked_mul(self.header.action_dim as usize)
+                .ok_or_else(|| DataError::Config("episode continuous action count overflow".into()))?;
             if ep.actions_continuous.len() != need {
                 return Err(DataError::Config(format!(
                     "episode {:?}: expected {need} continuous action floats, got {}",
@@ -379,7 +392,10 @@ impl<W: Write + Seek> FepWriter<W> {
             }
         }
         if self.header.codec == FrameCodec::RawRgb24 {
-            let expected = ep.width as usize * ep.height as usize * 3;
+            let expected = (ep.width as usize)
+                .checked_mul(ep.height as usize)
+                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| DataError::Config("raw frame dimensions overflow".into()))?;
             for (fi, f) in ep.frames.iter().enumerate() {
                 if f.len() != expected {
                     return Err(DataError::Config(format!(
@@ -396,21 +412,35 @@ impl<W: Write + Seek> FepWriter<W> {
 
         let id_bytes = ep.id.as_bytes();
         let meta_bytes = ep.meta_json.unwrap_or("").as_bytes();
-        let mut head =
-            Vec::with_capacity(16 + id_bytes.len() + meta_bytes.len() + 8 + n * 12 + transitions * 16 + 8);
-        head.extend_from_slice(&(n as u32).to_le_bytes());
-        head.extend_from_slice(&(transitions as u32).to_le_bytes());
-        head.extend_from_slice(&(id_bytes.len() as u32).to_le_bytes());
-        head.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        let id_len_u32 = u32::try_from(id_bytes.len())
+            .map_err(|_| DataError::Config("episode id exceeds u32::MAX".into()))?;
+        let meta_len_u32 = u32::try_from(meta_bytes.len())
+            .map_err(|_| DataError::Config("episode meta_json exceeds u32::MAX".into()))?;
+        let mut head = Vec::with_capacity(
+            16usize
+                .saturating_add(id_bytes.len())
+                .saturating_add(meta_bytes.len())
+                .saturating_add(8)
+                .saturating_add(n.saturating_mul(12))
+                .saturating_add(transitions.saturating_mul(16))
+                .saturating_add(8),
+        );
+        head.extend_from_slice(&n_u32.to_le_bytes());
+        head.extend_from_slice(&transitions_u32.to_le_bytes());
+        head.extend_from_slice(&id_len_u32.to_le_bytes());
+        head.extend_from_slice(&meta_len_u32.to_le_bytes());
         head.extend_from_slice(id_bytes);
         head.extend_from_slice(meta_bytes);
-        let pad4 = align_up(head.len(), 4) - head.len();
-        head.resize(head.len() + pad4, 0);
+        let aligned4 = checked_align_up(head.len(), 4)
+            .ok_or_else(|| DataError::Config("episode header size overflow".into()))?;
+        head.resize(aligned4, 0);
 
         let mut frame_off = 0u64;
         for f in ep.frames {
             head.extend_from_slice(&frame_off.to_le_bytes());
-            frame_off += f.len() as u64;
+            frame_off = frame_off
+                .checked_add(f.len() as u64)
+                .ok_or_else(|| DataError::Config("episode frame offsets overflow u64".into()))?;
         }
         for f in ep.frames {
             let len_u32 = u32::try_from(f.len())
@@ -440,15 +470,16 @@ impl<W: Write + Seek> FepWriter<W> {
                 head.push(d.as_u8());
             }
         }
-        let pad8 = align_up(head.len(), 8) - head.len();
-        head.resize(head.len() + pad8, 0);
+        let aligned8 = checked_align_up(head.len(), 8)
+            .ok_or_else(|| DataError::Config("episode header size overflow".into()))?;
+        head.resize(aligned8, 0);
 
         self.write_payload(&head)?;
         for f in ep.frames {
             self.write_payload(f)?;
         }
         let block_len = self.cursor - start_offset;
-        let trail_pad = align_up(block_len as usize, 8) - block_len as usize;
+        let trail_pad = ((8 - (block_len % 8)) % 8) as usize;
         if trail_pad > 0 {
             let zeros = [0u8; 8];
             self.write_payload(&zeros[..trail_pad])?;
@@ -457,19 +488,21 @@ impl<W: Write + Seek> FepWriter<W> {
         self.index.push(EpisodeIndexEntry {
             offset: start_offset,
             length: total_len,
-            num_frames: n as u32,
+            num_frames: n_u32,
             width: ep.width,
             height: ep.height,
         });
         Ok(())
     }
 
-    /// Writes the trailing `EpisodeIndex`, updates the 64-byte header, and flushes the underlying writer.
+    /// Writes the trailing `EpisodeIndex`, updates the 64-byte header with final magic and digest, and flushes.
     pub fn finish(mut self) -> Result<FepHeader> {
         let index_offset = self.cursor;
         debug_assert_eq!(index_offset % 8, 0);
         for entry in &self.index {
-            self.out.write_all(&entry.to_bytes()).map_err(|e| DataError::io("fep index", e))?;
+            let entry_bytes = entry.to_bytes();
+            self.out.write_all(&entry_bytes).map_err(|e| DataError::io("fep index", e))?;
+            self.payload_hash = fnv1a_update(self.payload_hash, &entry_bytes);
         }
         self.header.episode_count = u32::try_from(self.index.len())
             .map_err(|_| DataError::Config("too many episodes in shard".into()))?;
@@ -480,25 +513,6 @@ impl<W: Write + Seek> FepWriter<W> {
         self.out.flush().map_err(|e| DataError::io("fep flush", e))?;
         self.finished = true;
         Ok(self.header)
-    }
-}
-
-/// Backing byte storage for a [`FepShard`]: memory-mapped on native platforms, owned `Arc<[u8]>` on wasm32 or fallback.
-enum ShardBytes {
-    #[cfg(not(target_arch = "wasm32"))]
-    Mapped(memmap2::Mmap),
-    Owned(Arc<[u8]>),
-}
-
-impl std::ops::Deref for ShardBytes {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        match self {
-            #[cfg(not(target_arch = "wasm32"))]
-            ShardBytes::Mapped(m) => m,
-            ShardBytes::Owned(v) => v,
-        }
     }
 }
 
@@ -526,13 +540,15 @@ pub struct ParsedEpisodeBlock<'a> {
 }
 
 impl<'a> ParsedEpisodeBlock<'a> {
-    /// Returns the raw byte slice of frame `frame_idx` (zero-copy into the shard mapping).
+    /// Returns the raw byte slice of frame `frame_idx` (zero-copy into the shard buffer).
     pub fn frame_bytes(&self, frame_idx: usize) -> Result<&'a [u8]> {
         if frame_idx >= self.num_frames {
             return Err(DataError::OutOfRange { index: frame_idx, len: self.num_frames });
         }
-        let rel_off = read_u64(self.block, self.frame_offsets_pos + frame_idx * 8)? as usize;
-        let len = read_u32(self.block, self.frame_lengths_pos + frame_idx * 4)? as usize;
+        let rel_off = usize::try_from(read_u64(self.block, self.frame_offsets_pos + frame_idx * 8)?)
+            .map_err(|_| DataError::Format("frame offset overflows usize".into()))?;
+        let len = usize::try_from(read_u32(self.block, self.frame_lengths_pos + frame_idx * 4)?)
+            .map_err(|_| DataError::Format("frame length overflows usize".into()))?;
         let start = self
             .frame_blob_pos
             .checked_add(rel_off)
@@ -604,37 +620,24 @@ impl<'a> ParsedEpisodeBlock<'a> {
 
 /// An opened `.fep` v1 binary shard supporting O(1) random access to episodes and frames.
 pub struct FepShard {
-    bytes: ShardBytes,
+    bytes: Arc<[u8]>,
     header: FepHeader,
     index: Vec<EpisodeIndexEntry>,
 }
 
 impl FepShard {
-    /// Opens a `.fep` shard from disk (memory-mapped on native targets with owned fallback, honouring [`crate::guard::check`]).
+    /// Opens a `.fep` shard from disk into owned memory, honouring [`crate::guard::check`].
+    ///
+    /// Note: digest verification is opt-in via [`Self::verify_digest`] (called automatically by
+    /// `check_world` when `verify_digests` is enabled).
     pub fn open(path: &Path) -> Result<Self> {
         crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let bytes = {
-            let f = std::fs::File::open(path).map_err(|e| DataError::io(path, e))?;
-            // SAFETY: Read-only private mapping; FOLO writers produce immutable shards via `unfinished::claim`.
-            match unsafe { memmap2::Mmap::map(&f) } {
-                Ok(m) => ShardBytes::Mapped(m),
-                Err(_) => {
-                    ShardBytes::Owned(Arc::from(std::fs::read(path).map_err(|e| DataError::io(path, e))?))
-                }
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
-        let bytes = ShardBytes::Owned(Arc::from(std::fs::read(path).map_err(|e| DataError::io(path, e))?));
-        Self::from_storage(bytes)
+        let raw = std::fs::read(path).map_err(|e| DataError::io(path, e))?;
+        Self::from_bytes(Arc::from(raw))
     }
 
     /// Opens a `.fep` shard from in-memory bytes.
     pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self> {
-        Self::from_storage(ShardBytes::Owned(bytes))
-    }
-
-    fn from_storage(bytes: ShardBytes) -> Result<Self> {
         let header = FepHeader::from_bytes(&bytes)?;
         let idx_off = usize::try_from(header.index_offset)
             .map_err(|_| DataError::Format("index_offset overflows usize".into()))?;
@@ -650,7 +653,14 @@ impl FepShard {
                 bytes.len()
             )));
         }
+        if bytes.len() != expected_end {
+            return Err(DataError::Format(format!(
+                "corrupt .fep shard: file has {} bytes, expected exact end {expected_end}",
+                bytes.len()
+            )));
+        }
         let mut index = Vec::with_capacity(header.episode_count as usize);
+        let mut prev_end = FEP_HEADER_SIZE as u64;
         for i in 0..header.episode_count as usize {
             let pos = idx_off + i * FEP_INDEX_ENTRY_SIZE;
             let entry = EpisodeIndexEntry::from_bytes(&bytes[pos..pos + FEP_INDEX_ENTRY_SIZE])?;
@@ -658,12 +668,22 @@ impl FepShard {
                 .offset
                 .checked_add(entry.length)
                 .ok_or_else(|| DataError::Format(format!("episode {i} offset/length overflow")))?;
-            if entry.offset < FEP_HEADER_SIZE as u64 || end > header.index_offset {
+            if entry.offset % 8 != 0 || entry.length < 16 || entry.length % 8 != 0 {
                 return Err(DataError::Format(format!(
-                    "episode {i} block [{}..{end}) lies outside payload [64..{})",
+                    "episode {i} block [{}..{end}) is unaligned or shorter than 16 bytes",
+                    entry.offset
+                )));
+            }
+            if entry.offset < prev_end || end > header.index_offset {
+                return Err(DataError::Format(format!(
+                    "episode {i} block [{}..{end}) overlaps prior data or lies outside payload [{prev_end}..{})",
                     entry.offset, header.index_offset
                 )));
             }
+            usize::try_from(entry.offset)
+                .and_then(|_| usize::try_from(end))
+                .map_err(|_| DataError::Format(format!("episode {i} offset overflows usize")))?;
+            prev_end = end;
             if entry.num_frames < 2 {
                 return Err(DataError::Format(format!(
                     "episode {i} has {} frames (need >= 2)",
@@ -703,10 +723,9 @@ impl FepShard {
         self.index.get(ep).copied().ok_or(DataError::OutOfRange { index: ep, len: self.index.len() })
     }
 
-    /// Verifies the 64-bit FNV-1a payload digest stored in the header against `[64..index_offset]`.
+    /// Verifies the 64-bit FNV-1a digest stored in the header against `[64..EOF]` (payload + trailing index).
     pub fn verify_digest(&self) -> Result<()> {
-        let idx_off = self.header.index_offset as usize;
-        let got = fnv1a_bytes(&self.bytes[FEP_HEADER_SIZE..idx_off]);
+        let got = fnv1a_bytes(&self.bytes[FEP_HEADER_SIZE..]);
         if got != self.header.payload_hash {
             return Err(DataError::Format(format!(
                 "corrupt .fep shard: payload FNV-1a digest mismatch (expected 0x{:016x}, got 0x{got:016x})",
@@ -719,9 +738,17 @@ impl FepShard {
     /// Parses episode `ep`'s block header and section offsets in O(1) time.
     pub fn episode(&self, ep: usize) -> Result<ParsedEpisodeBlock<'_>> {
         let entry = self.episode_index(ep)?;
-        let start = entry.offset as usize;
-        let end = start + entry.length as usize;
-        let block = &self.bytes[start..end];
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| DataError::Format(format!("episode {ep} offset overflows usize")))?;
+        let length = usize::try_from(entry.length)
+            .map_err(|_| DataError::Format(format!("episode {ep} length overflows usize")))?;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| DataError::Format(format!("episode {ep} end overflows usize")))?;
+        let block = self
+            .bytes
+            .get(start..end)
+            .ok_or_else(|| DataError::Format(format!("episode {ep} block out of bounds")))?;
         if block.len() < 16 {
             return Err(DataError::Format(format!("episode {ep} block too short ({} bytes)", block.len())));
         }
@@ -749,7 +776,8 @@ impl FepShard {
         let meta_json = std::str::from_utf8(&block[id_end..meta_end])
             .map_err(|_| DataError::Format(format!("episode {ep} meta_json is not valid UTF-8")))?;
 
-        let frame_offsets_pos = align_up(meta_end, 4);
+        let frame_offsets_pos = checked_align_up(meta_end, 4)
+            .ok_or_else(|| DataError::Format("episode frame offsets alignment overflow".into()))?;
         let frame_lengths_pos = frame_offsets_pos
             .checked_add(num_frames.checked_mul(8).ok_or_else(|| DataError::Format("overflow".into()))?)
             .ok_or_else(|| DataError::Format("overflow".into()))?;
@@ -785,7 +813,11 @@ impl FepShard {
         } else {
             None
         };
-        let frame_blob_pos = align_up(cursor, 8);
+        if cursor > block.len() {
+            return Err(DataError::Format(format!("episode {ep} section header exceeds block length")));
+        }
+        let frame_blob_pos = checked_align_up(cursor, 8)
+            .ok_or_else(|| DataError::Format("episode frame blob alignment overflow".into()))?;
         if frame_blob_pos > block.len() {
             return Err(DataError::Format(format!("episode {ep} section header exceeds block length")));
         }
@@ -821,16 +853,18 @@ impl FepShard {
 
 #[inline]
 fn read_u32(buf: &[u8], off: usize) -> Result<u32> {
+    let end = off.checked_add(4).ok_or_else(|| DataError::Format(format!("u32 offset overflow at {off}")))?;
     let slice = buf
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| DataError::Format(format!("unexpected EOF reading u32 at offset {off}")))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 #[inline]
 fn read_u64(buf: &[u8], off: usize) -> Result<u64> {
+    let end = off.checked_add(8).ok_or_else(|| DataError::Format(format!("u64 offset overflow at {off}")))?;
     let slice = buf
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or_else(|| DataError::Format(format!("unexpected EOF reading u64 at offset {off}")))?;
     Ok(u64::from_le_bytes([slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7]]))
 }

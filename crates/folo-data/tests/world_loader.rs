@@ -60,8 +60,16 @@ fn assert_batches_bit_exact(a: &[SequenceBatch], b: &[SequenceBatch], ctx: &str)
             "{ctx} batch {bi} f32 bit mismatch"
         );
         assert_eq!(ba.actions_discrete, bb.actions_discrete, "{ctx} batch {bi} discrete actions");
-        assert_eq!(ba.actions_continuous, bb.actions_continuous, "{ctx} batch {bi} continuous actions");
-        assert_eq!(ba.rewards, bb.rewards, "{ctx} batch {bi} rewards");
+        assert_eq!(ba.actions_continuous.len(), bb.actions_continuous.len(), "{ctx} batch {bi} cont len");
+        assert!(
+            ba.actions_continuous.iter().zip(&bb.actions_continuous).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{ctx} batch {bi} continuous action bit mismatch"
+        );
+        assert_eq!(ba.rewards.len(), bb.rewards.len(), "{ctx} batch {bi} rewards len");
+        assert!(
+            ba.rewards.iter().zip(&bb.rewards).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{ctx} batch {bi} reward bit mismatch"
+        );
         assert_eq!(ba.dones, bb.dones, "{ctx} batch {bi} dones");
         assert_eq!(ba.frame_mask, bb.frame_mask, "{ctx} batch {bi} frame_mask");
         assert_eq!(ba.step_mask, bb.step_mask, "{ctx} batch {bi} step_mask");
@@ -105,7 +113,7 @@ fn deterministic_bit_exact_across_worker_counts() {
         let ref_batches = collect_epoch(&ref_loader, 2);
         assert!(!ref_batches.is_empty());
 
-        for workers in [1usize, 2, 4] {
+        for workers in 1..=16usize {
             let cfg = SequenceLoaderConfig { workers, ..base_cfg.clone() };
             let loader = SequenceLoader::new(ds.clone(), cfg).unwrap();
             let got = collect_epoch(&loader, 2);
@@ -116,6 +124,92 @@ fn deterministic_bit_exact_across_worker_counts() {
             );
         }
     }
+}
+
+#[test]
+fn stride_padding_continuous_flip_center_crop_and_drop_last() {
+    // Build a continuous-action dataset to test stride > 1 + padding, ContinuousNegate flip, CenterCrop, drop_last.
+    let mut episodes = Vec::new();
+    for e in 0..2usize {
+        let n = 10usize;
+        let frames: Vec<Image> = (0..n)
+            .map(|t| {
+                let mut img = Image::new(32, 16, [(e * 50 + 20) as u8, (t * 20) as u8, 120]);
+                img.fill_rect(0, 0, 8, 16, [240, 10, 10]);
+                img
+            })
+            .collect();
+        let actions_continuous: Vec<f32> = (0..n - 1).flat_map(|t| [1.0 + t as f32 * 0.1, -0.5]).collect();
+        let rewards: Vec<f32> = (0..n - 1).map(|t| (t + 1) as f32).collect();
+        episodes.push(InMemoryEpisode {
+            id: format!("c-{e}"),
+            frames,
+            transitions: EpisodeTransitions {
+                actions_discrete: Vec::new(),
+                actions_continuous,
+                rewards: Some(rewards),
+                dones: None,
+            },
+            meta_json: None,
+        });
+    }
+    let ds = Arc::new(InMemoryWorldDataset {
+        split: Split::Train,
+        action_space: ActionSpace::Continuous {
+            dim: 2,
+            names: vec!["steer".into(), "throttle".into()],
+            low: vec![-2.0, -1.0],
+            high: vec![2.0, 1.0],
+        },
+        fps: 15.0,
+        resolution: [32, 16],
+        has_rewards: true,
+        has_dones: false,
+        episodes,
+    });
+    let aug = SequenceAugmentConfig {
+        hsv: [0.0, 0.0, 0.0],
+        flip_lr: 1.0, // always flip
+        flip_action_map: Some(FlipActionMap::ContinuousNegate { dims: vec![0] }),
+    };
+    let cfg = SequenceLoaderConfig {
+        batch_size: 3,
+        context_len: 3,
+        rollout_len: 2,
+        frame_stride: 2,
+        size: [16, 16],
+        resize_mode: ResizeMode::CenterCrop,
+        start_padding: StartPadding::RepeatFirst,
+        sampling: WindowSampling::AllWindows,
+        augment: Some(aug),
+        u8_frames: false,
+        normalize: FrameNormalize::ZeroToOne,
+        workers: 0,
+        shuffle: false,
+        drop_last: true,
+        seed: 7,
+        prefetch_batches: 2,
+        cache: CacheMode::None,
+    };
+    let loader0 = SequenceLoader::new(ds.clone(), cfg.clone()).unwrap();
+    let loader4 = SequenceLoader::new(ds, SequenceLoaderConfig { workers: 4, ..cfg }).unwrap();
+    let b0 = collect_epoch(&loader0, 0);
+    let b4 = collect_epoch(&loader4, 0);
+    assert_batches_bit_exact(&b0, &b4, "stride=2 padded continuous workers 0 vs 4");
+    assert!(b0.iter().all(|b| b.len() == 3), "drop_last must drop incomplete trailing batch");
+    // Window 0 has c_last=0, stride=2, context_len=3 => slots [-4, -2, 0, 2, 4] => 2 padded prefix slots!
+    assert_eq!(&b0[0].frame_mask[0..5], &[0, 0, 1, 1, 1]);
+    assert_eq!(&b0[0].step_mask[0..4], &[0, 0, 1, 1]);
+    assert_eq!(b0[0].meta[0].start_frame, 0);
+    // Window 1 has c_last=1, stride=2, context_len=3 => slots [-3, -1, 1, 3, 5] => start_frame == 1!
+    assert_eq!(b0[0].meta[1].start_frame, 1);
+    assert_eq!(b0[0].meta[1].padded_prefix, 2);
+    // Flip negated dim 0 of continuous actions (positive steer -> negative) and kept dim 1 (-0.5).
+    let step2_off = 2 * 2; // transition k=2 (from frame 0 to frame 2)
+    assert!(b0[0].actions_continuous[step2_off] < 0.0);
+    assert_eq!(b0[0].actions_continuous[step2_off + 1], -0.5);
+    // Strided reward sums substeps [0..2) = 1.0 + 2.0 = 3.0.
+    assert_eq!(b0[0].rewards[2], 3.0);
 }
 
 #[test]

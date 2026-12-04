@@ -19,7 +19,7 @@ pub struct WorldSynthConfig {
     pub environment: String,
     /// Total episodes to generate across `train` and `val`.
     pub episodes: usize,
-    /// Fraction of episodes placed in the `val` split (`[0, 1)`).
+    /// Fraction of episodes placed in the `val` split (`[0, 1]`).
     pub val_fraction: f32,
     /// Frame `[width, height]` in pixels.
     pub resolution: [u32; 2],

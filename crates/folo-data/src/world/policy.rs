@@ -149,8 +149,10 @@ fn arena_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     };
     // Seek nearest active star.
     let target = info.entities.iter().filter(|e| e.kind == "star" && e.active).min_by(|a, b| {
-        let da = (a.x - player.x).powi(2) + (a.y - player.y).powi(2);
-        let db = (b.x - player.x).powi(2) + (b.y - player.y).powi(2);
+        let (adx, ady) = (a.x - player.x, a.y - player.y);
+        let (bdx, bdy) = (b.x - player.x, b.y - player.y);
+        let da = adx * adx + ady * ady;
+        let db = bdx * bdx + bdy * bdy;
         da.total_cmp(&db)
     });
     let (mut dx, mut dy) = match target {

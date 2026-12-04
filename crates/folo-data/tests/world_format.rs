@@ -185,3 +185,105 @@ fn unfinished_marker_refused_by_open_world() {
     let err = open_world(dir.path()).err().expect("unfinished folder must be refused");
     assert!(matches!(err, DataError::Unfinished(_)), "expected Unfinished, got {err:?}");
 }
+
+#[test]
+fn corrupt_fep_shards_and_manifest_mismatches_are_rejected() {
+    let dir = TestDir::new("world-corrupt-fep");
+    let hdr = FepHeader {
+        version: folo_data::world::FEP_VERSION,
+        has_rewards: true,
+        has_dones: true,
+        continuous_actions: false,
+        codec: FrameCodec::RawRgb24,
+        action_dim: 3,
+        width: 4,
+        height: 4,
+        fps: 15.0,
+        episode_count: 0,
+        index_offset: 64,
+        payload_hash: 0,
+    };
+
+    // 1. Unfinished FepWriter leaves provisional magic `FOLOWIP0` which FepShard::open rejects.
+    let wip_path = dir.join("wip.fep");
+    {
+        let mut w = FepWriter::create(&wip_path, hdr).unwrap();
+        let f = vec![vec![0u8; 4 * 4 * 3]; 2];
+        w.write_episode(&EpisodeWrite {
+            id: "ep0",
+            width: 4,
+            height: 4,
+            frames: &f,
+            actions_discrete: &[0],
+            actions_continuous: &[],
+            rewards: Some(&[1.0]),
+            dones: Some(&[DoneFlag::Terminated]),
+            meta_json: None,
+        })
+        .unwrap();
+        // Drop without calling finish()!
+    }
+    assert!(FepShard::open(&wip_path).is_err(), "unfinished provisional shard must fail to open");
+
+    // 2. Finalized shard: trailing bytes fail open; index tamper fails verify_digest().
+    let good_path = dir.join("good.fep");
+    {
+        let mut w = FepWriter::create(&good_path, hdr).unwrap();
+        let f = vec![vec![7u8; 4 * 4 * 3]; 2];
+        w.write_episode(&EpisodeWrite {
+            id: "ep0",
+            width: 4,
+            height: 4,
+            frames: &f,
+            actions_discrete: &[1],
+            actions_continuous: &[],
+            rewards: Some(&[0.5]),
+            dones: Some(&[DoneFlag::Running]),
+            meta_json: None,
+        })
+        .unwrap();
+        w.finish().unwrap();
+    }
+    let good_bytes = std::fs::read(&good_path).unwrap();
+    let shard = FepShard::from_bytes(std::sync::Arc::from(good_bytes.clone())).unwrap();
+    shard.verify_digest().unwrap();
+
+    // Trailing garbage rejected on open.
+    let mut with_tail = good_bytes.clone();
+    with_tail.extend_from_slice(&[0u8; 8]);
+    assert!(FepShard::from_bytes(std::sync::Arc::from(with_tail)).is_err());
+
+    // Tampering with the trailing EpisodeIndex entry (e.g. width field) fails verify_digest().
+    let mut tampered_idx = good_bytes.clone();
+    let last_idx = tampered_idx.len() - 12; // width u32 inside trailing 32-byte index entry
+    tampered_idx[last_idx] ^= 1;
+    let s_tampered = FepShard::from_bytes(std::sync::Arc::from(tampered_idx)).unwrap();
+    assert!(s_tampered.verify_digest().is_err(), "trailing index tamper must fail verify_digest");
+
+    // 3. Manifest has_rewards/has_dones mismatch is rejected by open_world and reported by check_world.
+    let ds_dir = dir.join("mismatch_ds");
+    std::fs::create_dir_all(ds_dir.join("shards")).unwrap();
+    std::fs::copy(&good_path, ds_dir.join("shards/train-0000.fep")).unwrap();
+    let bad_manifest = WorldManifest {
+        format_version: WORLD_FORMAT_VERSION,
+        storage: WorldStorage::Packed,
+        codec: FrameCodec::RawRgb24,
+        fps: 15.0,
+        resolution: [4, 4],
+        environment: None,
+        seed: None,
+        action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into(), "c".into()] },
+        has_rewards: false, // disagrees with shard header (true)
+        has_dones: false,   // disagrees with shard header (true)
+        splits: WorldSplits { train: vec!["shards/train-0000.fep".into()], val: vec![], test: vec![] },
+    };
+    bad_manifest.write_to(&ds_dir.join(WORLD_MANIFEST_FILE)).unwrap();
+    assert!(open_world(&ds_dir).is_err(), "open_world must reject shard/manifest rewards/dones mismatch");
+    let rep =
+        folo_data::world::check_world(&ds_dir, &folo_data::world::WorldCheckOptions::default()).unwrap();
+    assert!(
+        rep.issues.iter().any(|i| i.kind == folo_data::world::WorldCheckKind::CorruptShard),
+        "check_world must flag shard/manifest mismatch: {:?}",
+        rep.issues
+    );
+}

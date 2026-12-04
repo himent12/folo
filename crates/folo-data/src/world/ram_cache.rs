@@ -5,7 +5,7 @@ use crate::error::{DataError, Result};
 use crate::ram_cache::{RAM_CACHE_SHARE, RESERVED, Reservation, available_memory, gib};
 use crate::world::augment::{ResizeMode, resize_frame};
 use crate::world::dataset::{EpisodeTransitions, WorldDataset};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// One episode cached as a single contiguous resized RGB24 buffer (`N * target_w * target_h * 3` bytes).
 pub(crate) struct CachedEpisode {
@@ -29,18 +29,21 @@ impl CachedEpisode {
 }
 
 /// Overhead per cached episode slot (slot + `Arc` control block + struct).
-const EPISODE_OVERHEAD: u64 = (size_of::<OnceLock<Arc<CachedEpisode>>>()
+const EPISODE_OVERHEAD: u64 = (size_of::<Mutex<Option<Arc<CachedEpisode>>>>()
     + size_of::<CachedEpisode>()
     + 2 * size_of::<std::sync::atomic::AtomicUsize>()) as u64;
 
 /// Computes the exact RAM reservation needed to cache every episode of `ds` resized to `size`.
 pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
-    let frame_bytes = size[0] as u64 * size[1] as u64 * 3;
-    let action_bytes_per_step =
-        if ds.action_space().is_continuous() { ds.action_space().size() as u64 * 4 } else { 4 };
+    let frame_bytes = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(3);
+    let action_bytes_per_step = if ds.action_space().is_continuous() {
+        (ds.action_space().size() as u64).saturating_mul(4)
+    } else {
+        4
+    };
     let reward_bytes = if ds.has_rewards() { 4 } else { 0 };
     let done_bytes = if ds.has_dones() { 1 } else { 0 };
-    let step_bytes = action_bytes_per_step + reward_bytes + done_bytes;
+    let step_bytes = action_bytes_per_step.saturating_add(reward_bytes).saturating_add(done_bytes);
     (0..ds.len())
         .map(|ep| {
             let n = ds.episode_len(ep) as u64;
@@ -48,14 +51,14 @@ pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
                 .saturating_add(n.saturating_sub(1).saturating_mul(step_bytes))
                 .saturating_add(EPISODE_OVERHEAD)
         })
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Resized per-episode contiguous RGB24 cache sharing the crate's global 80% memory reservation.
 pub struct WorldRamCache {
     size: [u32; 2],
     resize_mode: ResizeMode,
-    slots: Vec<OnceLock<Arc<CachedEpisode>>>,
+    slots: Vec<Mutex<Option<Arc<CachedEpisode>>>>,
     _reserved: Reservation,
 }
 
@@ -84,19 +87,24 @@ impl WorldRamCache {
         Ok(WorldRamCache {
             size,
             resize_mode,
-            slots: (0..ds.len()).map(|_| OnceLock::new()).collect(),
+            slots: (0..ds.len()).map(|_| Mutex::new(None)).collect(),
             _reserved: reserved,
         })
     }
 
     /// Returns episode `ep` from the cache, decoding and resizing all frames once on first access.
+    ///
+    /// Uses per-episode single-flight locking so concurrent workers requesting the same uncached
+    /// episode never duplicate full-episode allocations, while allowing a failed build to be retried.
     pub(crate) fn get_episode(&self, ep: usize, ds: &dyn WorldDataset) -> Result<Arc<CachedEpisode>> {
         let slot = self.slots.get(ep).ok_or(DataError::OutOfRange { index: ep, len: self.slots.len() })?;
-        if let Some(entry) = slot.get() {
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.as_ref() {
             return Ok(entry.clone());
         }
-        let built = build_cached_episode(ep, ds, self.size, self.resize_mode)?;
-        Ok(slot.get_or_init(|| Arc::new(built)).clone())
+        let built = Arc::new(build_cached_episode(ep, ds, self.size, self.resize_mode)?);
+        *guard = Some(built.clone());
+        Ok(built)
     }
 }
 
@@ -108,7 +116,10 @@ fn build_cached_episode(
 ) -> Result<CachedEpisode> {
     let n = ds.episode_len(ep);
     let orig_size = ds.episode_resolution(ep);
-    let frame_bytes = size[0] as usize * size[1] as usize * 3;
+    let frame_bytes = (size[0] as usize)
+        .checked_mul(size[1] as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| DataError::Config("cached episode frame size overflow".into()))?;
     let total = n
         .checked_mul(frame_bytes)
         .ok_or_else(|| DataError::Config("cached episode pixel buffer overflow".into()))?;

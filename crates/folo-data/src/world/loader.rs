@@ -128,7 +128,11 @@ impl Default for SequenceLoaderConfig {
             augment: None,
             u8_frames: false,
             normalize: FrameNormalize::ZeroToOne,
-            workers: std::thread::available_parallelism().map_or(4, |n| n.get().min(8)),
+            workers: if cfg!(target_arch = "wasm32") {
+                0
+            } else {
+                std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
+            },
             shuffle: true,
             drop_last: false,
             seed: 0,
@@ -236,9 +240,13 @@ impl Shared {
             Some(c) => Some(c.get_episode(spec.ep, &*self.ds)?),
             None => None,
         };
-        let (orig_size, transitions): ([u32; 2], EpisodeTransitions) = match &cached {
-            Some(c) => (c.orig_size, c.transitions.clone()),
-            None => (self.ds.episode_resolution(spec.ep), self.ds.get_transitions(spec.ep)?),
+        let owned_transitions;
+        let (orig_size, transitions): ([u32; 2], &EpisodeTransitions) = match &cached {
+            Some(c) => (c.orig_size, &c.transitions),
+            None => {
+                owned_transitions = self.ds.get_transitions(spec.ep)?;
+                (self.ds.episode_resolution(spec.ep), &owned_transitions)
+            }
         };
 
         let mut frames_f32 = if self.cfg.u8_frames { Vec::new() } else { vec![0.0f32; t_len * frame_elems] };
@@ -248,22 +256,28 @@ impl Shared {
         let mut padded_prefix = 0usize;
         let mut first_real_frame: Option<usize> = None;
 
-        // Resolve frame indices for all T slots.
+        // Resolve frame indices for all T slots using overflow-free unsigned arithmetic.
         let mut slot_indices = Vec::with_capacity(t_len);
-        let c_last_i = spec.c_last as isize;
-        let ctx_off = (self.cfg.context_len - 1) as isize;
+        let ctx_off = self.cfg.context_len - 1;
         for (k, mask) in frame_mask.iter_mut().enumerate() {
-            let signed = c_last_i + (k as isize - ctx_off) * stride as isize;
-            if signed < 0 {
-                padded_prefix += 1;
-                slot_indices.push(None);
+            let maybe_idx = if k < ctx_off {
+                let back = (ctx_off - k) * stride;
+                spec.c_last.checked_sub(back)
             } else {
-                let idx = signed as usize;
-                if first_real_frame.is_none() {
-                    first_real_frame = Some(idx);
+                Some(spec.c_last + (k - ctx_off) * stride)
+            };
+            match maybe_idx {
+                None => {
+                    padded_prefix += 1;
+                    slot_indices.push(None);
                 }
-                *mask = 1;
-                slot_indices.push(Some(idx));
+                Some(idx) => {
+                    if first_real_frame.is_none() {
+                        first_real_frame = Some(idx);
+                    }
+                    *mask = 1;
+                    slot_indices.push(Some(idx));
+                }
             }
         }
 
@@ -543,8 +557,41 @@ impl SequenceLoader {
         let mut all_windows = Vec::new();
         let mut ep_ranges = Vec::new();
         let stride = cfg.frame_stride;
-        let min_c_unpadded = (cfg.context_len - 1) * stride;
-        let rollout_span = cfg.rollout_len * stride;
+        let t_len = cfg
+            .context_len
+            .checked_add(cfg.rollout_len)
+            .ok_or_else(|| DataError::Config("context_len + rollout_len overflow".into()))?;
+        let min_c_unpadded = (cfg.context_len - 1)
+            .checked_mul(stride)
+            .ok_or_else(|| DataError::Config("(context_len - 1) * frame_stride overflow".into()))?;
+        let rollout_span = cfg
+            .rollout_len
+            .checked_mul(stride)
+            .ok_or_else(|| DataError::Config("rollout_len * frame_stride overflow".into()))?;
+        let frame_elems = (cfg.size[0] as usize)
+            .checked_mul(cfg.size[1] as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| DataError::Config(format!("target size {:?} overflows frame buffer", cfg.size)))?;
+        let elem_bytes = if cfg.u8_frames { 1usize } else { size_of::<f32>() };
+        let _batch_bytes = cfg
+            .batch_size
+            .checked_mul(t_len)
+            .and_then(|n| n.checked_mul(frame_elems))
+            .and_then(|n| n.checked_mul(elem_bytes))
+            .ok_or_else(|| {
+                DataError::Config("sequence batch frame allocation size overflows usize".into())
+            })?;
+        let continuous = ds.action_space().is_continuous();
+        let action_dim = if continuous { ds.action_space().size() } else { 0 };
+        if continuous {
+            cfg.batch_size
+                .checked_mul(t_len - 1)
+                .and_then(|n| n.checked_mul(action_dim))
+                .and_then(|n| n.checked_mul(size_of::<f32>()))
+                .ok_or_else(|| {
+                    DataError::Config("sequence batch action allocation size overflows usize".into())
+                })?;
+        }
         for ep in 0..ds.len() {
             let n = ds.episode_len(ep);
             if n <= rollout_span {
@@ -579,8 +626,6 @@ impl SequenceLoader {
             CacheMode::Ram => Some(WorldRamCache::new(&*ds, cfg.size, cfg.resize_mode)?),
             CacheMode::None => None,
         };
-        let continuous = ds.action_space().is_continuous();
-        let action_dim = if continuous { ds.action_space().size() } else { 0 };
         Ok(SequenceLoader {
             shared: Arc::new(Shared { ds, cfg, ram, all_windows, ep_ranges, continuous, action_dim }),
         })
@@ -636,10 +681,13 @@ impl SequenceLoader {
     }
 
     /// Starts `epoch` (0-based) and returns a deterministic iterator over [`SequenceBatch`]es.
+    ///
+    /// On `wasm32-unknown-unknown`, where threads are unavailable, this always executes inline
+    /// regardless of `cfg.workers` (browser callers should supply datasets through the in-memory APIs).
     pub fn epoch(&self, epoch: u32) -> SequenceEpochIter {
         let specs = Arc::new(self.epoch_specs(epoch));
         let num_batches = specs.len().div_ceil(self.shared.cfg.batch_size);
-        if self.shared.cfg.workers == 0 || num_batches == 0 {
+        if cfg!(target_arch = "wasm32") || self.shared.cfg.workers == 0 || num_batches == 0 {
             SequenceEpochIter {
                 inner: SeqInner::Sync {
                     shared: self.shared.clone(),
@@ -683,6 +731,7 @@ impl Gate {
     }
 
     fn shutdown(&self) {
+        let _st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         self.stop.store(true, Ordering::Release);
         self.cv.notify_all();
     }
@@ -720,71 +769,90 @@ fn spawn_seq(shared: Arc<Shared>, specs: Arc<Vec<WindowSpec>>, epoch: u32, num_b
     let mut threads = Vec::with_capacity(cfg.workers + 1);
 
     for w in 0..cfg.workers {
-        let (shared, specs, gate, tx) = (shared.clone(), specs.clone(), gate.clone(), sample_tx.clone());
-        let handle = std::thread::Builder::new()
-            .name(format!("folo-world-{w}"))
-            .spawn(move || {
-                buffers::pooled(|| {
-                    par::serial(|| {
-                        while let Some(pos) = gate.claim(total, window) {
-                            let res = shared.build_window(specs[pos], epoch, pos);
-                            if tx.send((pos, res)).is_err() {
-                                break;
-                            }
+        let (shared_w, specs_w, gate_w, tx) =
+            (shared.clone(), specs.clone(), gate.clone(), sample_tx.clone());
+        match std::thread::Builder::new().name(format!("folo-world-{w}")).spawn(move || {
+            buffers::pooled(|| {
+                par::serial(|| {
+                    while let Some(pos) = gate_w.claim(total, window) {
+                        let res = shared_w.build_window(specs_w[pos], epoch, pos);
+                        if tx.send((pos, res)).is_err() {
+                            break;
                         }
-                    })
+                    }
                 })
             })
-            .expect("failed to spawn world sequence loader thread");
-        threads.push(handle);
+        }) {
+            Ok(handle) => threads.push(handle),
+            Err(_) => {
+                gate.shutdown();
+                drop(sample_tx);
+                drop(sample_rx);
+                drop(batch_tx);
+                drop(batch_rx);
+                for h in threads {
+                    let _ = h.join();
+                }
+                return SeqInner::Sync { shared, specs, epoch, next_batch: 0, num_batches };
+            }
+        }
     }
     drop(sample_tx);
 
-    let collator = {
-        let (shared, gate) = (shared.clone(), gate.clone());
-        std::thread::Builder::new()
-            .name("folo-world-collate".into())
-            .spawn(move || {
-                let bs = shared.cfg.batch_size;
-                let mut pending: Vec<Option<Result<BuiltWindow>>> = (0..ring_cap).map(|_| None).collect();
-                let mut batch_items: Vec<BuiltWindow> = Vec::with_capacity(bs.min(total));
-                for b in 0..num_batches {
-                    let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
-                    let need = hi - lo;
-                    let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
-                    while ready < need {
-                        let Ok((p, item)) = sample_rx.recv() else { return };
-                        let slot = &mut pending[p & ring_mask];
-                        debug_assert!(slot.is_none(), "duplicate window position {p}");
-                        *slot = Some(item);
-                        if p >= lo && p < hi {
-                            ready += 1;
-                        }
-                    }
-                    batch_items.clear();
-                    let mut first_err = None;
-                    for p in lo..hi {
-                        match pending[p & ring_mask].take().expect("ready slot") {
-                            Ok(w) => batch_items.push(w),
-                            Err(e) => {
-                                first_err.get_or_insert(e);
-                            }
-                        }
-                    }
-                    let batch = match first_err {
-                        Some(e) => Err(e),
-                        None => Ok(collate_batch(&shared, &mut batch_items)),
-                    };
-                    gate.advance(hi);
-                    if batch_tx.send(batch).is_err() {
-                        return;
+    let collator_res = {
+        let (shared_c, gate_c) = (shared.clone(), gate.clone());
+        std::thread::Builder::new().name("folo-world-collate".into()).spawn(move || {
+            let bs = shared_c.cfg.batch_size;
+            let mut pending: Vec<Option<Result<BuiltWindow>>> = (0..ring_cap).map(|_| None).collect();
+            let mut batch_items: Vec<BuiltWindow> = Vec::with_capacity(bs.min(total));
+            for b in 0..num_batches {
+                let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
+                let need = hi - lo;
+                let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
+                while ready < need {
+                    let Ok((p, item)) = sample_rx.recv() else { return };
+                    let slot = &mut pending[p & ring_mask];
+                    debug_assert!(slot.is_none(), "duplicate window position {p}");
+                    *slot = Some(item);
+                    if p >= lo && p < hi {
+                        ready += 1;
                     }
                 }
-            })
-            .expect("failed to spawn world sequence collator thread")
+                batch_items.clear();
+                let mut first_err = None;
+                for p in lo..hi {
+                    match pending[p & ring_mask].take().expect("ready slot") {
+                        Ok(w) => batch_items.push(w),
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                }
+                let batch = match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(collate_batch(&shared_c, &mut batch_items)),
+                };
+                gate_c.advance(hi);
+                if batch_tx.send(batch).is_err() {
+                    return;
+                }
+            }
+        })
     };
-    threads.push(collator);
-    SeqInner::Threads { rx: Some(batch_rx), gate, threads }
+    match collator_res {
+        Ok(collator) => {
+            threads.push(collator);
+            SeqInner::Threads { rx: Some(batch_rx), gate, threads }
+        }
+        Err(_) => {
+            gate.shutdown();
+            drop(batch_rx);
+            for h in threads {
+                let _ = h.join();
+            }
+            SeqInner::Sync { shared, specs, epoch, next_batch: 0, num_batches }
+        }
+    }
 }
 
 fn collate_batch(shared: &Shared, items: &mut Vec<BuiltWindow>) -> SequenceBatch {

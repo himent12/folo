@@ -356,6 +356,47 @@ pub fn open_world(path: &Path) -> Result<LoadedWorldDataset> {
     Ok(LoadedWorldDataset { root: loc.root, manifest, train, val, test, sources })
 }
 
+/// Validates that a `.fep` shard header matches the dataset's `world.yaml` manifest contract.
+pub(crate) fn validate_shard_header(
+    hdr: &crate::world::shard::FepHeader,
+    manifest: &WorldManifest,
+    path: &Path,
+) -> Result<()> {
+    if hdr.codec != manifest.codec {
+        return Err(DataError::Format(format!(
+            "shard {} codec {:?} disagrees with world.yaml {:?}",
+            crate::paths::shown(path),
+            hdr.codec,
+            manifest.codec
+        )));
+    }
+    if hdr.continuous_actions != manifest.action_space.is_continuous()
+        || hdr.action_dim as usize != manifest.action_space.size()
+    {
+        return Err(DataError::Format(format!(
+            "shard {} action space disagrees with world.yaml",
+            crate::paths::shown(path)
+        )));
+    }
+    if hdr.has_rewards != manifest.has_rewards {
+        return Err(DataError::Format(format!(
+            "shard {} has_rewards={} disagrees with world.yaml has_rewards={}",
+            crate::paths::shown(path),
+            hdr.has_rewards,
+            manifest.has_rewards
+        )));
+    }
+    if hdr.has_dones != manifest.has_dones {
+        return Err(DataError::Format(format!(
+            "shard {} has_dones={} disagrees with world.yaml has_dones={}",
+            crate::paths::shown(path),
+            hdr.has_dones,
+            manifest.has_dones
+        )));
+    }
+    Ok(())
+}
+
 fn load_packed_split(
     root: &Path,
     split: Split,
@@ -371,22 +412,7 @@ fn load_packed_split(
         sources.push(full.clone());
         let shard = Arc::new(FepShard::open(&full)?);
         let hdr = shard.header();
-        if hdr.codec != manifest.codec {
-            return Err(DataError::Format(format!(
-                "shard {} codec {:?} disagrees with world.yaml {:?}",
-                crate::paths::shown(&full),
-                hdr.codec,
-                manifest.codec
-            )));
-        }
-        if hdr.continuous_actions != manifest.action_space.is_continuous()
-            || hdr.action_dim as usize != manifest.action_space.size()
-        {
-            return Err(DataError::Format(format!(
-                "shard {} action space disagrees with world.yaml",
-                crate::paths::shown(&full)
-            )));
-        }
+        validate_shard_header(&hdr, manifest, &full)?;
         let shard_idx = shards.len();
         for local_idx in 0..shard.len() {
             let block = shard.episode(local_idx)?;

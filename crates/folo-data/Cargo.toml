@@ -27,9 +27,6 @@ walkdir.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-memmap2.workspace = true
-
 [target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
 sysinfo.workspace = true
 

@@ -298,7 +298,7 @@ pub struct WindowMeta {
     pub episode_index: usize,
     /// Episode identifier string.
     pub episode_id: String,
-    /// First real frame index referenced by this window (0 when start-padded).
+    /// First real (non-padded) frame index referenced by this window.
     pub start_frame: usize,
     /// Temporal stride between consecutive window slots.
     pub frame_stride: usize,

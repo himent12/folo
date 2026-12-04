@@ -3,7 +3,7 @@
 use crate::check::Severity;
 use crate::dataset::Split;
 use crate::error::Result;
-use crate::image::{is_image_path, read_image};
+use crate::image::is_image_path;
 use crate::world::dataset::parse_steps_jsonl;
 use crate::world::manifest::{WORLD_MANIFEST_FILE, WorldManifest, WorldStorage};
 use crate::world::shard::{FepShard, fnv1a_update};
@@ -363,13 +363,13 @@ fn check_packed_shard(
         ));
     }
     let hdr = shard.header();
-    if hdr.codec != manifest.codec {
+    if let Err(e) = crate::world::dataset::validate_shard_header(&hdr, manifest, path) {
         report.issues.push(WorldCheckIssue::new(
             WorldCheckKind::CorruptShard,
             Some(split),
             None,
             path,
-            format!("shard codec {:?} does not match world.yaml {:?}", hdr.codec, manifest.codec),
+            e.to_string(),
             None,
         ));
     }
@@ -425,9 +425,48 @@ fn check_packed_shard(
             }
         }
 
-        let disc = block.discrete_actions().unwrap_or_default();
-        let cont = block.continuous_actions().unwrap_or_default();
-        let rewards = block.rewards().unwrap_or(None);
+        let disc = match block.discrete_actions() {
+            Ok(v) => v,
+            Err(e) => {
+                report.issues.push(WorldCheckIssue::new(
+                    WorldCheckKind::CorruptEpisode,
+                    Some(split),
+                    Some(ep_id.clone()),
+                    path,
+                    format!("episode `{ep_id}` discrete actions: {e}"),
+                    None,
+                ));
+                Vec::new()
+            }
+        };
+        let cont = match block.continuous_actions() {
+            Ok(v) => v,
+            Err(e) => {
+                report.issues.push(WorldCheckIssue::new(
+                    WorldCheckKind::CorruptEpisode,
+                    Some(split),
+                    Some(ep_id.clone()),
+                    path,
+                    format!("episode `{ep_id}` continuous actions: {e}"),
+                    None,
+                ));
+                Vec::new()
+            }
+        };
+        let rewards = match block.rewards() {
+            Ok(v) => v,
+            Err(e) => {
+                report.issues.push(WorldCheckIssue::new(
+                    WorldCheckKind::CorruptEpisode,
+                    Some(split),
+                    Some(ep_id.clone()),
+                    path,
+                    format!("episode `{ep_id}` rewards: {e}"),
+                    None,
+                ));
+                None
+            }
+        };
         match block.dones() {
             Ok(_) => {}
             Err(e) => report.issues.push(WorldCheckIssue::new(
@@ -473,6 +512,17 @@ fn check_frames_path(
     cont_max: &mut [f32],
     split_transitions: &mut usize,
 ) {
+    if let Err(e) = crate::guard::check(dir) {
+        report.issues.push(WorldCheckIssue::new(
+            WorldCheckKind::CorruptEpisode,
+            Some(split),
+            None,
+            dir,
+            e.to_string(),
+            None,
+        ));
+        return;
+    }
     let ep_dirs: Vec<PathBuf> = if dir.join("frames").is_dir() || dir.join("steps.jsonl").is_file() {
         vec![dir.to_path_buf()]
     } else {
@@ -489,10 +539,32 @@ fn check_frames_path(
 
     for ep_dir in ep_dirs {
         let ep_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+        if let Err(e) = crate::guard::check(&ep_dir) {
+            report.issues.push(WorldCheckIssue::new(
+                WorldCheckKind::CorruptEpisode,
+                Some(split),
+                Some(ep_id),
+                &ep_dir,
+                e.to_string(),
+                None,
+            ));
+            continue;
+        }
         report.episodes_checked += 1;
         record_id_dupes(&ep_id, split, &ep_dir, seen_in_split, id_splits, report);
 
         let frames_dir = ep_dir.join("frames");
+        if let Err(e) = crate::guard::check(&frames_dir) {
+            report.issues.push(WorldCheckIssue::new(
+                WorldCheckKind::CorruptEpisode,
+                Some(split),
+                Some(ep_id),
+                &frames_dir,
+                e.to_string(),
+                None,
+            ));
+            continue;
+        }
         let mut frames: Vec<PathBuf> = std::fs::read_dir(&frames_dir)
             .ok()
             .into_iter()
@@ -515,11 +587,22 @@ fn check_frames_path(
         let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
         for f in &frames {
             report.frames_checked += 1;
+            if let Err(e) = crate::guard::check(f) {
+                report.issues.push(WorldCheckIssue::new(
+                    WorldCheckKind::CorruptFrame,
+                    Some(split),
+                    Some(ep_id.clone()),
+                    f,
+                    e.to_string(),
+                    None,
+                ));
+                continue;
+            }
             match std::fs::read(f) {
                 Ok(raw) => {
                     content_hash = fnv1a_update(content_hash, &raw);
                     if opts.verify_frames
-                        && let Err(e) = read_image(f)
+                        && let Err(e) = crate::image::decode(&raw)
                     {
                         report.issues.push(WorldCheckIssue::new(
                             WorldCheckKind::CorruptFrame,

@@ -142,10 +142,20 @@ impl ArenaEnv {
         for _ in 0..32 {
             let x = self.rng.uniform(lo_x, hi_x);
             let y = self.rng.uniform(lo_y, hi_y);
-            let clear_p = dist2(x, y, self.player_x, self.player_y) > (r + self.player_r + 6.0).powi(2);
-            let clear_o = self.obstacles.iter().all(|o| dist2(x, y, o.x, o.y) > (r + o.r + 4.0).powi(2));
-            let clear_b = self.bouncers.iter().all(|b| dist2(x, y, b.x, b.y) > (r + b.r + 4.0).powi(2));
-            let clear_s = self.stars.iter().all(|s| dist2(x, y, s.x, s.y) > (r + s.r + 6.0).powi(2));
+            let dp = r + self.player_r + 6.0;
+            let clear_p = dist2(x, y, self.player_x, self.player_y) > dp * dp;
+            let clear_o = self.obstacles.iter().all(|o| {
+                let d = r + o.r + 4.0;
+                dist2(x, y, o.x, o.y) > d * d
+            });
+            let clear_b = self.bouncers.iter().all(|b| {
+                let d = r + b.r + 4.0;
+                dist2(x, y, b.x, b.y) > d * d
+            });
+            let clear_s = self.stars.iter().all(|s| {
+                let d = r + s.r + 6.0;
+                dist2(x, y, s.x, s.y) > d * d
+            });
             if clear_p && clear_o && clear_b && clear_s {
                 return (x, y);
             }
@@ -472,7 +482,8 @@ impl Environment for ArenaEnv {
         // Collect stars (+1.0 & respawn).
         let mut collected = Vec::new();
         for (i, s) in self.stars.iter().enumerate() {
-            if dist2(self.player_x, self.player_y, s.x, s.y) <= (self.player_r + s.r).powi(2) {
+            let collect_r = self.player_r + s.r;
+            if dist2(self.player_x, self.player_y, s.x, s.y) <= collect_r * collect_r {
                 collected.push(i);
             }
         }
