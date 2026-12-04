@@ -279,6 +279,10 @@ fn cpu_continuous_step_matches_native_rollout_engine() {
     assert_eq!(init_rgba, rgb_to_rgba(&ref_init.frame.data));
     native.reset_frames(&[ref_init.frame], Some(99)).unwrap();
 
+    // Out-of-bounds continuous action must be rejected BEFORE advancing either model or shadow env.
+    let err = pollster::block_on(rt.step_continuous(&[1.5, 0.0], WorldStepOptions::default())).unwrap_err();
+    assert!(err.contains("outside active shadow environment"), "{err}");
+
     for action in [[0.5f32, 0.8], [-0.4, 0.3]] {
         let got = pollster::block_on(rt.step_continuous(&action, WorldStepOptions::default())).unwrap();
         let want = native.step(&Action::Continuous(action.to_vec())).unwrap();
@@ -299,9 +303,12 @@ fn reset_env_fork_restore_and_bounded_snapshots() {
     ))
     .unwrap();
 
-    // Seed from built-in pure-Rust `arena` environment (and verify `breakout` also resets cleanly).
-    let br_init = rt.reset_env("breakout", 5).unwrap();
-    assert_eq!(br_init.len(), 32 * 32 * 4);
+    // Seeding a 9-action Arena model with 3-action `breakout` must be rejected so Real & Model stay in sync.
+    let mismatch = rt.reset_env("breakout", 5).unwrap_err();
+    assert!(mismatch.contains("does not match model"), "{mismatch}");
+    assert_eq!(rt.info().shadow_env, None);
+
+    // Seed from matching built-in pure-Rust `arena` environment.
     let arena_init = rt.reset_env("arena", 42).unwrap();
     assert_eq!(arena_init.len(), 32 * 32 * 4);
     assert_eq!(rt.info().shadow_env.as_deref(), Some("arena"));

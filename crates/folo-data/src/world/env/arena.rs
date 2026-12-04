@@ -67,7 +67,7 @@ pub struct ArenaEnv {
     bouncers: Vec<Body>,
     stars: Vec<Star>,
     obstacles: Vec<Obstacle>,
-    bg_cache: Canvas,
+    bg_cache: std::sync::Arc<Canvas>,
 }
 
 impl ArenaEnv {
@@ -91,7 +91,7 @@ impl ArenaEnv {
             bouncers: Vec::new(),
             stars: Vec::new(),
             obstacles: Vec::new(),
-            bg_cache: Canvas::new(w as usize, h as usize),
+            bg_cache: std::sync::Arc::new(Canvas::new(w as usize, h as usize)),
         };
         env.reset(0);
         env
@@ -131,7 +131,7 @@ impl ArenaEnv {
                 &Paint { color: rgb_f32(OBSTACLE_RGB), shade: 0.08, shadow: ([1.5, 1.5], 0.2), rim: 0.12 },
             );
         }
-        self.bg_cache = c;
+        self.bg_cache = std::sync::Arc::new(c);
     }
 
     fn spawn_clear_pos(&mut self, r: f32) -> (f32, f32) {

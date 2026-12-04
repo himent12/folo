@@ -76,7 +76,7 @@ pub struct DriveEnv {
     hazard_vx: f32,
     hazard_vy: f32,
     hazard_r: f32,
-    bg_cache: Canvas,
+    bg_cache: std::sync::Arc<Canvas>,
 }
 
 impl DriveEnv {
@@ -116,7 +116,7 @@ impl DriveEnv {
             hazard_vx: 0.0,
             hazard_vy: 0.0,
             hazard_r: (w.min(h) as f32 * 0.042).max(3.0),
-            bg_cache: Canvas::new(w as usize, h as usize),
+            bg_cache: std::sync::Arc::new(Canvas::new(w as usize, h as usize)),
         };
         env.reset(0);
         env
@@ -168,7 +168,7 @@ impl DriveEnv {
                 c.px[y * w + x] = col;
             }
         }
-        self.bg_cache = c;
+        self.bg_cache = std::sync::Arc::new(c);
     }
 
     fn parse_control(&self, action: &Action) -> (f32, f32) {

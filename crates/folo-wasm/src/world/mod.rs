@@ -49,6 +49,31 @@ struct WorldInner {
     shadow_env_id: Option<String>,
     snapshots: BTreeMap<u32, WorldSnapshot>,
     next_snapshot_id: u32,
+    generation: u64,
+    in_flight_gen: Option<u64>,
+}
+
+struct StepTxnGuard<'a> {
+    inner: &'a RefCell<WorldInner>,
+    prev_state: Option<RolloutState>,
+    generation: u64,
+    committed: bool,
+}
+
+impl Drop for StepTxnGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            if !self.committed
+                && inner.generation == self.generation
+                && let Some(prev) = self.prev_state.take()
+            {
+                let _ = inner.engine.restore_state(prev);
+            }
+            if inner.in_flight_gen == Some(self.generation) {
+                inner.in_flight_gen = None;
+            }
+        }
+    }
 }
 
 /// Stateful autoregressive world-model runtime over [`RolloutEngine<FlowWorldModel>`].
@@ -63,6 +88,7 @@ pub struct WorldRuntime {
     fallback: Option<String>,
     precision_fallback: Option<String>,
     action_space: ActionSpace,
+    has_named_action_space: bool,
     params: usize,
     default_seed: u64,
 }
@@ -100,6 +126,7 @@ impl WorldRuntime {
             .then(|| "f16 inference requires GPU with shader-f16; running in f32".to_string());
         let sample_cfg = sample_config_from(&meta, opts)?;
         let seed = opts.seed.unwrap_or(0);
+        let has_named_action_space = meta.action_space.is_some();
         let action_space = resolve_action_space(&meta);
         let params = model.num_parameters();
         let engine = RolloutEngine::new(model, sample_cfg, seed).map_err(err)?;
@@ -111,6 +138,7 @@ impl WorldRuntime {
             fallback,
             precision_fallback,
             action_space,
+            has_named_action_space,
             params,
             seed,
         ))
@@ -138,6 +166,7 @@ impl WorldRuntime {
 
         let sample_cfg = sample_config_from(&meta, opts)?;
         let seed = opts.seed.unwrap_or(0);
+        let has_named_action_space = meta.action_space.is_some();
         let action_space = resolve_action_space(&meta);
         let params = model.num_parameters();
         let mut engine = RolloutEngine::new(model, sample_cfg, seed).map_err(err)?;
@@ -162,6 +191,7 @@ impl WorldRuntime {
             None,
             precision_fallback,
             action_space,
+            has_named_action_space,
             params,
             seed,
         ))
@@ -176,6 +206,7 @@ impl WorldRuntime {
         fallback: Option<String>,
         precision_fallback: Option<String>,
         action_space: ActionSpace,
+        has_named_action_space: bool,
         params: usize,
         default_seed: u64,
     ) -> Self {
@@ -186,6 +217,8 @@ impl WorldRuntime {
                 shadow_env_id: None,
                 snapshots: BTreeMap::new(),
                 next_snapshot_id: 1,
+                generation: 0,
+                in_flight_gen: None,
             }),
             backend,
             precision,
@@ -193,6 +226,7 @@ impl WorldRuntime {
             fallback,
             precision_fallback,
             action_space,
+            has_named_action_space,
             params,
             default_seed,
         }
@@ -287,23 +321,45 @@ impl WorldRuntime {
         inner.engine.reset_frames(&images, seed).map_err(err)?;
         inner.shadow_env = None;
         inner.shadow_env_id = None;
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.in_flight_gen = None;
         Ok(())
     }
 
     /// Reset the context window from a built-in pure-Rust environment (`"arena"`, `"breakout"`, or `"drive"`),
     /// retaining a shadow [`Environment`] for optional zero-server Real vs Model stepping.
     ///
-    /// Returns the initial frame packed as tight RGBA bytes (`width * height * 4`).
+    /// Rejects environments whose action space does not match the loaded model so Real and Model stepping can
+    /// never desynchronize. Returns the initial frame packed as tight RGBA bytes (`width * height * 4`).
     pub fn reset_env(&self, env_id: &str, seed: u64) -> Result<Vec<u8>, String> {
-        let (target_size, is_continuous) = {
+        let (target_size, model_action) = {
             let inner = self.inner.borrow();
             let cfg = inner.engine.model().config();
-            (cfg.image_size, cfg.action.is_continuous())
+            (cfg.image_size, cfg.action.clone())
         };
         let env_res = [target_size[0].max(32), target_size[1].max(32)];
-        let env_cfg =
-            EnvConfig { resolution: env_res, continuous: Some(is_continuous), ..EnvConfig::default() };
+        let env_cfg = EnvConfig {
+            resolution: env_res,
+            continuous: Some(model_action.is_continuous()),
+            ..EnvConfig::default()
+        };
         let mut env = create_env(env_id, env_cfg).map_err(err)?;
+        let env_space = env.action_space();
+        if self.has_named_action_space {
+            if env_space != self.action_space {
+                return Err(format!(
+                    "reset_env: environment `{env_id}` action space {env_space:?} does not match model action space {:?}",
+                    self.action_space
+                ));
+            }
+        } else {
+            let env_act = WorldActionConfig::from_action_space(&env_space).map_err(err)?;
+            if env_act != model_action {
+                return Err(format!(
+                    "reset_env: environment `{env_id}` action config {env_act:?} does not match model {model_action:?}"
+                ));
+            }
+        }
         let init = env.reset(seed);
         let fitted = if [init.frame.width, init.frame.height] == target_size {
             init.frame
@@ -316,6 +372,8 @@ impl WorldRuntime {
         inner.engine.reset_frames(std::slice::from_ref(&fitted), Some(seed)).map_err(err)?;
         inner.shadow_env = Some(env);
         inner.shadow_env_id = Some(env_id.to_ascii_lowercase());
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.in_flight_gen = None;
         Ok(rgba)
     }
 
@@ -343,27 +401,32 @@ impl WorldRuntime {
         opts: WorldStepOptions,
     ) -> Result<options::WorldStepOutput, String> {
         let t0 = Instant::now();
-        let (step_num, width, height, prepared, real) = {
+        let (mut txn, step_num, width, height, prepared) = {
             let mut inner = self.inner.borrow_mut();
+            if inner.in_flight_gen.is_some() {
+                return Err(
+                    "step: another step is already in flight; await it before calling step() again".into()
+                );
+            }
             let sample_cfg = opts.apply_to(inner.engine.sample_config())?;
+            validate_step_action(
+                &action,
+                &inner.engine.model().config().action,
+                inner.shadow_env.as_deref(),
+            )?;
             let [w, h] = inner.engine.model().config().image_size;
+            let step_gen = inner.generation;
+            let prev_state = inner.engine.fork_state();
+            inner.in_flight_gen = Some(step_gen);
+            let txn = StepTxnGuard {
+                inner: &self.inner,
+                prev_state: Some(prev_state),
+                generation: step_gen,
+                committed: false,
+            };
             let step_out = inner.engine.step_with_config(&action, &sample_cfg).map_err(err)?;
             let prepared = prepare_download_tensors(&step_out)?;
-
-            let real = if let Some(env) = inner.shadow_env.as_mut()
-                && env.action_space().contains(&action)
-            {
-                let out = env.step(&action);
-                let fitted = if [out.frame.width, out.frame.height] == [w, h] {
-                    out.frame
-                } else {
-                    resize_frame(&out.frame, [w, h], ResizeMode::Stretch)
-                };
-                Some((rgb_image_to_rgba(&fitted), out.reward, out.done.is_done()))
-            } else {
-                None
-            };
-            (step_out.step, w, h, prepared, real)
+            (txn, step_out.step, w, h, prepared)
         };
 
         let downloaded =
@@ -389,6 +452,31 @@ impl WorldRuntime {
             }
             None => None,
         };
+
+        // Commit the step transactionally: if `reset` or `restore` superseded this generation while GPU
+        // readback was awaiting, abort without advancing `shadow_env` or clobbering the newer state.
+        let real = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.generation != txn.generation {
+                return Err("step cancelled by concurrent reset or restore".into());
+            }
+            let r = if let Some(env) = inner.shadow_env.as_mut() {
+                let out = env.step(&action);
+                let fitted = if [out.frame.width, out.frame.height] == [width, height] {
+                    out.frame
+                } else {
+                    resize_frame(&out.frame, [width, height], ResizeMode::Stretch)
+                };
+                Some((rgb_image_to_rgba(&fitted), out.reward, out.done.is_done()))
+            } else {
+                None
+            };
+            txn.committed = true;
+            inner.in_flight_gen = None;
+            r
+        };
+        drop(txn);
+
         let (real_rgba, real_reward, real_done) = match real {
             Some((px, r, d)) => (Some(px), Some(r), Some(d)),
             None => (None, None, None),
@@ -446,6 +534,8 @@ impl WorldRuntime {
         inner.engine.restore_state(state).map_err(err)?;
         inner.shadow_env = shadow_env;
         inner.shadow_env_id = shadow_env_id;
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.in_flight_gen = None;
         Ok(())
     }
 
@@ -453,6 +543,44 @@ impl WorldRuntime {
     pub fn drop_snapshot(&self, handle: u32) {
         self.inner.borrow_mut().snapshots.remove(&handle);
     }
+}
+
+fn validate_step_action(
+    action: &Action,
+    model_act: &WorldActionConfig,
+    shadow_env: Option<&dyn Environment>,
+) -> Result<(), String> {
+    match (model_act, action) {
+        (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
+            if (*idx as usize) >= *num_actions {
+                return Err(format!("step: discrete action {idx} is out of range 0..{num_actions}"));
+            }
+        }
+        (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
+            if vals.len() != *dim {
+                return Err(format!(
+                    "step: continuous action length {} does not match model dim {dim}",
+                    vals.len()
+                ));
+            }
+            if vals.iter().any(|x| !x.is_finite()) {
+                return Err("step: continuous action contains non-finite value".into());
+            }
+        }
+        _ => {
+            return Err(format!("step: action {action:?} does not match model action config {model_act:?}"));
+        }
+    }
+    if let Some(env) = shadow_env {
+        let space = env.action_space();
+        if !space.contains(action) {
+            return Err(format!(
+                "step: action {action:?} is outside active shadow environment `{}` action space {space:?}",
+                env.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct StepDownloadTensors {

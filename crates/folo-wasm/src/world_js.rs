@@ -94,13 +94,10 @@ impl FoloWorld {
     /// (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub fn step(&self, action: JsValue, options_: Option<JsValue>) -> Promise {
-        let prepared = parse_world_action(&action).and_then(|act| {
-            let opts = parse_world_step_options(options_.as_ref())?;
-            Ok((act, opts))
-        });
         let inner = self.inner.clone();
         wasm_bindgen_futures::future_to_promise(async move {
-            let (act, opts) = prepared?;
+            let act = parse_world_action(&action)?;
+            let opts = parse_world_step_options(options_.as_ref())?;
             let out = match act {
                 Action::Discrete(idx) => inner.step_discrete(idx, opts).await.map_err(js_err)?,
                 Action::Continuous(vals) => inner.step_continuous(&vals, opts).await.map_err(js_err)?,
@@ -152,22 +149,26 @@ impl FoloWorld {
 }
 
 fn copy_exact_rgba(v: &JsValue, expected: usize, w: u32, h: u32, op: &str) -> Result<Vec<u8>, JsValue> {
-    let (view, byte_len) = byte_view(v, op)?;
+    let (_, byte_len) = byte_view(v, op)?;
     if byte_len != expected {
         return Err(js_err(format!(
             "{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {byte_len}"
         )));
     }
+    // Allocate the destination BEFORE acquiring the final Uint8Array view so any wasm linear-memory growth
+    // happens before validation; if `v` was backed by wasm memory and detached on growth, the re-check
+    // below returns a clean JS Error instead of trapping inside `copy_to`.
+    let mut out = vec![0u8; expected];
+    let (view, post_len) = byte_view(v, op)?;
     let Some(view) = view else {
         return Err(js_err(format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got 0")));
     };
-    if view.length() as usize != expected {
+    if post_len != expected || view.length() as usize != expected {
         return Err(js_err(format!(
-            "{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {}",
+            "{op}: buffer detached or resized during copy (expected {expected} bytes, got {})",
             view.length()
         )));
     }
-    let mut out = vec![0u8; expected];
     view.copy_to(&mut out);
     Ok(out)
 }
@@ -184,10 +185,28 @@ fn parse_world_action(v: &JsValue) -> Result<Action, JsValue> {
         if byte_len == 0 {
             return Ok(Action::Continuous(Vec::new()));
         }
-        let arr = v.unchecked_ref::<Float32Array>();
-        let vals = arr.to_vec();
-        if vals.iter().any(|x| !x.is_finite()) {
-            return Err(js_err("step: continuous action contains non-finite value"));
+        if !byte_len.is_multiple_of(4) || byte_len / 4 > 10_000 {
+            return Err(js_err(format!(
+                "step: invalid Float32Array action byte length {byte_len} (max 10000 floats)"
+            )));
+        }
+        let mut raw = vec![0u8; byte_len];
+        let (view, post_len) = byte_view(v, "step")?;
+        let Some(view) = view else {
+            return Err(js_err("step: Float32Array buffer detached during copy"));
+        };
+        if post_len != byte_len || view.length() as usize != byte_len {
+            return Err(js_err("step: Float32Array buffer detached or resized during copy"));
+        }
+        view.copy_to(&mut raw);
+        let mut vals = Vec::with_capacity(byte_len / 4);
+        let (chunks, _) = raw.as_chunks::<4>();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let x = f32::from_le_bytes(*chunk);
+            if !x.is_finite() {
+                return Err(js_err(format!("step: continuous action[{i}] contains non-finite value")));
+            }
+            vals.push(x);
         }
         return Ok(Action::Continuous(vals));
     }

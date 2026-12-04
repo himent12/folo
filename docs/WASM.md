@@ -182,7 +182,7 @@ WebGPU (with optional `f16` weights and `ForwardPlans::run_many` command-list re
 import init, { FoloWorld } from "/folo-wasm/folo_wasm.js";
 
 await init();
-const bytes = new Uint8Array(await (await fetch("/api/world/models/wm_1/weights?format=f16")).arrayBuffer());
+const bytes = new Uint8Array(await (await fetch("./world-arena-f16.folo")).arrayBuffer());
 const world = await FoloWorld.load(bytes, { backend: "auto", precision: "auto", solver: "midpoint", denoiseSteps: 2, seed: 42 });
 
 world.backend();                                       // "webgpu" | "cpu"
