@@ -153,21 +153,30 @@ fn validate_resolution(res: [u32; 2]) -> Result<()> {
 
 fn validate_frame_budget(cfg: &WorldBenchConfig) -> Result<()> {
     let frame_bytes = (cfg.resolution[0] as u64) * (cfg.resolution[1] as u64) * 3;
+    // Phase 1 (episode rollouts): all GT episodes (`episodes_per_env * (context_len + horizon)`)
+    // plus one active episode's retained predictions (`horizon`).
     let ep_frames = (cfg.context_len as u64)
         .checked_add(cfg.horizon as u64)
-        .and_then(|per_ep| (cfg.episodes_per_env as u64).checked_mul(per_ep));
-    let cf_per_pair = (cfg.context_len as u64)
-        .checked_add(6)
-        .and_then(|n| n.checked_add((cfg.counterfactual_horizon as u64).saturating_mul(2)));
-    let cf_frames = cf_per_pair.and_then(|per_pair| (cfg.counterfactual_pairs as u64).checked_mul(per_pair));
-    let total_bytes = ep_frames
-        .zip(cf_frames)
-        .and_then(|(e, c)| e.checked_add(c))
-        .and_then(|frames| frames.checked_mul(frame_bytes));
-    match total_bytes {
+        .and_then(|per_ep| (cfg.episodes_per_env as u64).checked_mul(per_ep))
+        .and_then(|gt| gt.checked_add(cfg.horizon as u64));
+    // Phase 2 (counterfactuals, after GT episodes are dropped): all GT counterfactual cases
+    // (`pairs * (context_len + 6 + 2 * cf_horizon)`) plus the active pair's predictions (`2 * cf_horizon`).
+    let cf_frames = if cfg.counterfactual_pairs == 0 {
+        Some(0u64)
+    } else {
+        let two_cf_h = (cfg.counterfactual_horizon as u64).checked_mul(2);
+        let per_pair =
+            two_cf_h.and_then(|tw| (cfg.context_len as u64).checked_add(6).and_then(|c| c.checked_add(tw)));
+        per_pair
+            .and_then(|pp| (cfg.counterfactual_pairs as u64).checked_mul(pp))
+            .and_then(|gt| two_cf_h.and_then(|tw| gt.checked_add(tw)))
+    };
+    let peak_bytes =
+        ep_frames.zip(cf_frames).map(|(e, c)| e.max(c)).and_then(|frames| frames.checked_mul(frame_bytes));
+    match peak_bytes {
         Some(bytes) if bytes <= MAX_BENCH_FRAME_BYTES => Ok(()),
         _ => Err(WorldBenchError::Config(format!(
-            "configured per-environment frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap"
+            "configured per-environment peak frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap"
         ))),
     }
 }

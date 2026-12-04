@@ -313,10 +313,10 @@ fn determinism_and_golden_fingerprint() {
     const RE_BLESS: &str = "world benchmark output changed: if intended, bump \
                             folo_bench::world::WORLD_BENCH_ENGINE_VERSION and re-bless tests/world_bench.rs";
     const GOLDEN_ORACLE_FP: &str = "ef96530847006a52fb84510c0c66784b";
-    const GOLDEN_COPY_FP: &str = "4109fedd5b593227d24be192388ceeca";
+    const GOLDEN_COPY_FP: &str = "18524df8b1530b1ed9c10dcc133cfe4e";
     const GOLDEN_COPY_PSNR_BITS: u64 = 0x4034671abe7960bb; // 20.402751831658616
     const GOLDEN_COPY_SSIM_BITS: u64 = 0x3feb6389f061363d; // 0.8559007353703191
-    const GOLDEN_COPY_CENTROID_BITS: u64 = 0x4014f941d07a0b9f; // 5.243415124367771
+    const GOLDEN_COPY_CENTROID_BITS: u64 = 0x4014f941d07e521d; // 5.24341512461663
 
     assert_eq!(oracle_fp_t1, GOLDEN_ORACLE_FP, "{RE_BLESS}: oracle={oracle_fp_t1:?}");
     assert_eq!(copy_fp_t1, GOLDEN_COPY_FP, "{RE_BLESS}: copy={copy_fp_t1:?}");
@@ -362,6 +362,15 @@ fn config_validation_and_static_json_safety() {
         WorldBenchConfig { resolution: [64, 16], ..base.clone() },
         WorldBenchConfig { resolution: [1025, 64], ..base.clone() },
         WorldBenchConfig { resolution: [1024, 1024], episodes_per_env: 50, horizon: 100, ..base.clone() },
+        WorldBenchConfig {
+            resolution: [1024, 1024],
+            context_len: 1,
+            horizon: 1,
+            episodes_per_env: 1,
+            counterfactual_pairs: 1,
+            counterfactual_horizon: 80,
+            ..base.clone()
+        },
         WorldBenchConfig { context_len: 0, ..base.clone() },
         WorldBenchConfig { horizon: 0, ..base.clone() },
         WorldBenchConfig { episodes_per_env: 0, ..base.clone() },
@@ -723,4 +732,132 @@ fn benchmark_edge_cases_and_regression_guards() {
     polluted.config.policy = PolicyKind::Random { sticky_prob: f32::NAN };
     assert!(!polluted.is_finite());
     assert!(polluted.check_finite().is_err());
+
+    // 7. Frozen Breakout post-terminal tail must be excluded from Axis 4 `done` scoring so a model that
+    //    flags the exact termination transition once gets F1 == 1.0, while a 1-step-late model gets F1 == 0.0.
+    struct OneShotOrLateDoneOracle {
+        inner: OracleEnvEntry,
+        seen_term: bool,
+        delay_one_step: bool,
+        prev_was_term: bool,
+    }
+    impl WorldEntry for OneShotOrLateDoneOracle {
+        fn name(&self) -> &str {
+            if self.delay_one_step { "late-done-oracle" } else { "exact-transition-oracle" }
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
+            self.seen_term = false;
+            self.prev_was_term = false;
+            self.inner.reset(ctx)
+        }
+        fn step(&mut self, action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
+            let mut pred = self.inner.step(action)?;
+            let is_term = matches!(pred.done, Some(DoneFlag::Terminated));
+            let emitted = if self.delay_one_step {
+                if self.prev_was_term { DoneFlag::Terminated } else { DoneFlag::Running }
+            } else if is_term && !self.seen_term {
+                self.seen_term = true;
+                DoneFlag::Terminated
+            } else {
+                DoneFlag::Running
+            };
+            self.prev_was_term = is_term;
+            pred.done = Some(emitted);
+            Ok(pred)
+        }
+    }
+    let mut one_shot = OneShotOrLateDoneOracle {
+        inner: OracleEnvEntry::new(),
+        seen_term: false,
+        delay_one_step: false,
+        prev_was_term: false,
+    };
+    let mut late_done = OneShotOrLateDoneOracle {
+        inner: OracleEnvEntry::new(),
+        seen_term: false,
+        delay_one_step: true,
+        prev_was_term: false,
+    };
+    let one_shot_rep = evaluate_world_entry("breakout", &breakout_term_cfg, &mut one_shot).unwrap();
+    let late_done_rep = evaluate_world_entry("breakout", &breakout_term_cfg, &mut late_done).unwrap();
+    assert_eq!(one_shot_rep.reward_done.as_ref().unwrap().done_f1, Some(1.0));
+    assert_eq!(late_done_rep.reward_done.as_ref().unwrap().done_f1, Some(0.0));
+
+    // 8. Cross-environment reward/done omission must be rejected by `evaluate_world_suite`.
+    struct EnvSelectiveHeadEntry {
+        inner: OracleEnvEntry,
+        emit_heads: bool,
+    }
+    impl WorldEntry for EnvSelectiveHeadEntry {
+        fn name(&self) -> &str {
+            "env-selective-head"
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
+            self.emit_heads = ctx.env_name == "arena";
+            self.inner.reset(ctx)
+        }
+        fn step(&mut self, action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
+            let mut pred = self.inner.step(action)?;
+            if !self.emit_heads {
+                pred.reward = None;
+                pred.done = None;
+            }
+            Ok(pred)
+        }
+    }
+    let two_env_cfg = WorldBenchConfig {
+        envs: vec!["arena".into(), "breakout".into()],
+        resolution: [32, 32],
+        context_len: 2,
+        horizon: 2,
+        episodes_per_env: 1,
+        counterfactual_pairs: 0,
+        counterfactual_horizon: 0,
+        seed: 5,
+        policy: PolicyKind::Expert,
+        entity_color_tol: 36,
+        continuous: None,
+    };
+    assert!(matches!(
+        evaluate_world_suite(
+            &two_env_cfg,
+            &mut EnvSelectiveHeadEntry { inner: OracleEnvEntry::new(), emit_heads: true }
+        ),
+        Err(WorldBenchError::Entry(_))
+    ));
+
+    // 9. Cropped Arena HUD rows must never enter entity probes even at high colour tolerance (`150`) where
+    //    black `[0, 0, 0]` would match Arena obstacle colour `[115, 130, 150]`.
+    struct HudPaintOracle {
+        inner: OracleEnvEntry,
+    }
+    impl WorldEntry for HudPaintOracle {
+        fn name(&self) -> &str {
+            "hud-paint-oracle"
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
+            self.inner.reset(ctx)
+        }
+        fn step(&mut self, action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
+            let mut pred = self.inner.step(action)?;
+            let (w, h) = (pred.frame.width as usize, pred.frame.height as usize);
+            let margin = ((w.min(h) as f32) * 0.04).max(3.0);
+            let top_y = ((h as f32 * 0.09).max(margin + 4.0) as usize).min(h);
+            // Corrupt only the HUD strip with obstacle RGB; playfield is untouched so tracking must be exact.
+            for y in 0..top_y {
+                for x in 0..w {
+                    let idx = (y * w + x) * 3;
+                    pred.frame.data[idx] = 115;
+                    pred.frame.data[idx + 1] = 130;
+                    pred.frame.data[idx + 2] = 150;
+                }
+            }
+            Ok(pred)
+        }
+    }
+    let high_tol_arena = WorldBenchConfig { entity_color_tol: 150, ..tiny_arena };
+    let mut hud_paint = HudPaintOracle { inner: OracleEnvEntry::new() };
+    let hud_rep = evaluate_world_entry("arena", &high_tol_arena, &mut hud_paint).unwrap();
+    assert_eq!(hud_rep.entity_tracking.mean_centroid_err_px, Some(0.0));
+    assert_eq!(hud_rep.entity_tracking.presence_accuracy, 1.0);
 }

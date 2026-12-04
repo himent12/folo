@@ -33,6 +33,9 @@ struct GroundTruthEpisode {
     ctx: WorldRolloutContext,
     actions: Vec<Action>,
     steps: Vec<StepOut>,
+    /// True if the ground-truth environment had already naturally terminated (`DoneFlag::Terminated`)
+    /// during the context warmup prefix before the rollout horizon began.
+    prefix_terminated: bool,
 }
 
 struct CounterfactualCase {
@@ -73,8 +76,25 @@ pub fn evaluate_world_suite<E: WorldEntry + ?Sized>(
     cfg.validate()?;
     let canonical_envs = cfg.canonical_envs();
     let mut env_reports = Vec::with_capacity(canonical_envs.len());
+    let mut expected_heads: Option<(bool, bool)> = None;
     for env_name in &canonical_envs {
-        env_reports.push(evaluate_world_entry_inner(env_name, cfg, entry)?);
+        let (report, has_reward, has_done) = evaluate_world_entry_inner(env_name, cfg, entry)?;
+        match expected_heads {
+            None => expected_heads = Some((has_reward, has_done)),
+            Some((exp_r, exp_d)) => {
+                if has_reward != exp_r {
+                    return Err(WorldBenchError::Entry(
+                        "inconsistent reward head across environments: entry must emit Some(reward) or None consistently across the suite".into(),
+                    ));
+                }
+                if has_done != exp_d {
+                    return Err(WorldBenchError::Entry(
+                        "inconsistent done head across environments: entry must emit Some(done) or None consistently across the suite".into(),
+                    ));
+                }
+            }
+        }
+        env_reports.push(report);
     }
     let mut normalized_cfg = cfg.clone();
     normalized_cfg.envs = canonical_envs;
@@ -88,7 +108,7 @@ pub fn evaluate_world_entry<E: WorldEntry + ?Sized>(
     entry: &mut E,
 ) -> Result<WorldEnvReport> {
     let canonical = cfg.validate_for_single_env(env_name)?;
-    let report = evaluate_world_entry_inner(&canonical, cfg, entry)?;
+    let (report, _, _) = evaluate_world_entry_inner(&canonical, cfg, entry)?;
     if !report.is_finite() {
         return Err(WorldBenchError::Entry(format!(
             "world environment report for {canonical:?} contains a non-finite float"
@@ -101,7 +121,7 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
     env_name: &str,
     cfg: &WorldBenchConfig,
     entry: &mut E,
-) -> Result<WorldEnvReport> {
+) -> Result<(WorldEnvReport, bool, bool)> {
     let env_tag = env_domain_tag(env_name);
 
     // 1. Pre-generate ground-truth episodes in parallel (independent seeded streams, collected in index order).
@@ -151,6 +171,7 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
         }
 
         // Accumulate Axis 4 (Reward & Done calibration) in exact episode/step order.
+        let mut gt_already_terminated = ep.prefix_terminated;
         for (pred, gt) in preds.iter().zip(&ep.steps) {
             if let Some(pr) = pred.reward {
                 seen_reward_some = true;
@@ -168,17 +189,25 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
             } else {
                 seen_reward_none = true;
             }
+            let gt_term = matches!(gt.done, DoneFlag::Terminated);
             if let Some(pd) = pred.done {
                 seen_done_some = true;
-                done_samples += 1;
-                match (matches!(gt.done, DoneFlag::Terminated), matches!(pd, DoneFlag::Terminated)) {
-                    (true, true) => done_tp += 1,
-                    (false, true) => done_fp += 1,
-                    (true, false) => done_fn += 1,
-                    (false, false) => {}
+                // Score natural termination up through the first `Terminated` transition and exclude frozen
+                // post-terminal repeats so late predictions cannot accumulate repeated true positives.
+                if !gt_already_terminated {
+                    done_samples += 1;
+                    match (gt_term, matches!(pd, DoneFlag::Terminated)) {
+                        (true, true) => done_tp += 1,
+                        (false, true) => done_fp += 1,
+                        (true, false) => done_fn += 1,
+                        (false, false) => {}
+                    }
                 }
             } else {
                 seen_done_none = true;
+            }
+            if gt_term {
+                gt_already_terminated = true;
             }
         }
         if seen_reward_some && seen_reward_none {
@@ -269,16 +298,20 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
         done_fn,
     );
 
-    Ok(WorldEnvReport {
-        env: env_name.to_string(),
-        entry_name: entry.name().to_string(),
-        resolution: cfg.resolution,
-        episodes: cfg.episodes_per_env,
-        horizon: horizon_metrics,
-        counterfactual,
-        entity_tracking,
-        reward_done,
-    })
+    Ok((
+        WorldEnvReport {
+            env: env_name.to_string(),
+            entry_name: entry.name().to_string(),
+            resolution: cfg.resolution,
+            episodes: cfg.episodes_per_env,
+            horizon: horizon_metrics,
+            counterfactual,
+            entity_tracking,
+            reward_done,
+        },
+        seen_reward_some,
+        seen_done_some,
+    ))
 }
 
 fn generate_gt_episode(
@@ -309,10 +342,14 @@ fn generate_gt_episode(
     let mut prefix_actions = Vec::with_capacity(warmup as usize);
     context_frames.push(init.frame);
     let mut cur_info = init.info;
+    let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
 
     for _ in 0..warmup {
         let action = policy.act(env_name, &action_space, &cur_info, &mut policy_rng);
         let out = env.step(&action);
+        if matches!(out.done, DoneFlag::Terminated) {
+            prefix_terminated = true;
+        }
         prefix_actions.push(action.clone());
         context_actions.push(action);
         context_frames.push(out.frame);
@@ -338,7 +375,7 @@ fn generate_gt_episode(
         context_frames,
         context_actions,
     };
-    Ok(GroundTruthEpisode { ctx, actions, steps })
+    Ok(GroundTruthEpisode { ctx, actions, steps, prefix_terminated })
 }
 
 fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
@@ -365,9 +402,13 @@ fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
         .map(|pair_idx| generate_counterfactual_case(env_name, env_tag, pair_idx, cfg))
         .collect::<Result<Vec<_>>>()?;
 
-    // Run the entry sequentially on each pair (using `fork()` when supported, else resetting from context).
+    // Run and score each pair sequentially (using `fork()` when supported, else resetting from context),
+    // immediately releasing each pair's predictions so peak memory stays within `MAX_BENCH_FRAME_BYTES`.
     let cf_horizon = cfg.counterfactual_horizon as usize;
-    let mut pred_pairs: Vec<(Vec<Image>, Vec<Image>)> = Vec::with_capacity(cases.len());
+    let mut eligible_count = 0u64;
+    let mut matched_count = 0u64;
+    let mut acs_div_sum = 0.0f64;
+    let mut gt_div_sum = 0.0f64;
     for case in &cases {
         entry.reset(&case.ctx)?;
         let (pred_1, pred_2) = if let Some(mut forked) = entry.fork() {
@@ -380,21 +421,7 @@ fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
             let p2 = rollout_entry_frames(entry, &case.action_2, cf_horizon, cfg.resolution)?;
             (p1, p2)
         };
-        pred_pairs.push((pred_1, pred_2));
-    }
-
-    // Score each pair in parallel and accumulate in deterministic pair index order.
-    let evals: Vec<PairEval> = cases
-        .par_iter()
-        .zip(&pred_pairs)
-        .map(|(case, (pred_1, pred_2))| score_counterfactual_pair(pred_1, pred_2, &case.gt_1, &case.gt_2))
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut eligible_count = 0u64;
-    let mut matched_count = 0u64;
-    let mut acs_div_sum = 0.0f64;
-    let mut gt_div_sum = 0.0f64;
-    for ev in evals {
+        let ev = score_counterfactual_pair(&pred_1, &pred_2, &case.gt_1, &case.gt_2)?;
         if ev.eligible {
             eligible_count += 1;
             if ev.matched {
@@ -513,15 +540,28 @@ fn score_counterfactual_pair(
     gt_2: &[Image],
 ) -> Result<PairEval> {
     let n = gt_1.len().max(1) as f64;
+    let per_step: Vec<[f64; 6]> = (0..gt_1.len())
+        .into_par_iter()
+        .map(|t| {
+            Ok([
+                l1(&pred_1[t], &gt_1[t]).map_err(env_err)?,
+                l1(&pred_2[t], &gt_2[t]).map_err(env_err)?,
+                l1(&pred_1[t], &gt_2[t]).map_err(env_err)?,
+                l1(&pred_2[t], &gt_1[t]).map_err(env_err)?,
+                l1(&pred_1[t], &pred_2[t]).map_err(env_err)?,
+                l1(&gt_1[t], &gt_2[t]).map_err(env_err)?,
+            ])
+        })
+        .collect::<Result<Vec<_>>>()?;
     let (mut l1_11, mut l1_22, mut l1_12, mut l1_21) = (0.0, 0.0, 0.0, 0.0);
     let (mut acs_div, mut gt_div) = (0.0, 0.0);
-    for t in 0..gt_1.len() {
-        l1_11 += l1(&pred_1[t], &gt_1[t]).map_err(env_err)?;
-        l1_22 += l1(&pred_2[t], &gt_2[t]).map_err(env_err)?;
-        l1_12 += l1(&pred_1[t], &gt_2[t]).map_err(env_err)?;
-        l1_21 += l1(&pred_2[t], &gt_1[t]).map_err(env_err)?;
-        acs_div += l1(&pred_1[t], &pred_2[t]).map_err(env_err)?;
-        gt_div += l1(&gt_1[t], &gt_2[t]).map_err(env_err)?;
+    for s in per_step {
+        l1_11 += s[0];
+        l1_22 += s[1];
+        l1_12 += s[2];
+        l1_21 += s[3];
+        acs_div += s[4];
+        gt_div += s[5];
     }
     let gt_div_mean = gt_div / n;
     let eligible = gt_div_mean > 0.0;
@@ -551,10 +591,14 @@ fn score_horizon_step(
     let cl_psnr = finite_psnr(ctx_last, &gt.frame)?;
     let cl_delta = step_psnr - cl_psnr;
 
-    let probe_entities = canonical_probe_entities(env_name, &gt.info.entities);
+    let mut probe_entities = canonical_probe_entities(env_name, &gt.info.entities);
     let (gt_tracks, pred_tracks) = if env_name == "arena" {
-        let gt_play = mask_arena_hud(&gt.frame);
-        let pred_play = mask_arena_hud(pred_frame);
+        let top_y = arena_hud_height(gt.frame.width, gt.frame.height);
+        for e in &mut probe_entities {
+            e.y -= top_y as f32;
+        }
+        let gt_play = crop_top_rows(&gt.frame, top_y);
+        let pred_play = crop_top_rows(pred_frame, top_y);
         (
             track_entities_by_color(&gt_play, &probe_entities, color_tol),
             track_entities_by_color(&pred_play, &probe_entities, color_tol),
@@ -605,16 +649,18 @@ fn score_horizon_step(
     })
 }
 
-/// Masks out Arena's top HUD header strip (`y < top_y`) so the gold score bar (rendered in `ARENA_STAR_RGB`)
-/// can never satisfy star-presence probes or pull star centroids when a star vanishes inside the playfield.
-fn mask_arena_hud(frame: &Image) -> Image {
-    let mut masked = frame.clone();
-    let (w, h) = (frame.width as f32, frame.height as f32);
+/// Height in rows of Arena's top HUD header strip (`y < top_y`), matching `ArenaEnv::play_bounds()`.
+fn arena_hud_height(width: u32, height: u32) -> u32 {
+    let (w, h) = (width as f32, height as f32);
     let margin = (w.min(h) * 0.04).max(3.0);
-    let top_y = ((h * 0.09).max(margin + 4.0) as usize).min(frame.height as usize);
-    let hud_bytes = top_y * frame.width as usize * 3;
-    masked.data[..hud_bytes].fill(0);
-    masked
+    ((h * 0.09).max(margin + 4.0) as u32).min(height)
+}
+
+/// Crops away the top `top_y` HUD rows so HUD pixels never enter playfield colour probes at any tolerance.
+fn crop_top_rows(frame: &Image, top_y: u32) -> Image {
+    let top = top_y.min(frame.height);
+    let start = top as usize * frame.width as usize * 3;
+    Image { width: frame.width, height: frame.height - top, data: frame.data[start..].to_vec() }
 }
 
 /// Maps ground-truth entities to canonical environment colour probes for Axis 3 tracking.

@@ -186,7 +186,7 @@ impl WorldEntry for OracleEnvEntry {
 ///
 /// Always repeats the final context frame verbatim, emits `reward = Some(0.0)`, and emits
 /// `done = Some(DoneFlag::Running)`. Guarantees `copy_last_delta_psnr == 0.0`, `acs_divergence == 0.0`,
-/// and `acs_accuracy == 0.0`.
+/// and `acs_accuracy == Some(0.0)` on eligible pairs.
 #[derive(Clone, Debug)]
 pub struct CopyLastEntry {
     name: String,
@@ -240,8 +240,8 @@ impl WorldEntry for CopyLastEntry {
 /// Diagnostic baseline that simulates real physics but ignores incoming actions (always applies the action
 /// space's default no-op action).
 ///
-/// Useful for verifying that Axis 2 (`acs_accuracy == 0.0`, `acs_divergence == 0.0`) catches action-blind
-/// video generators even when their single-frame visual quality is sharp.
+/// Useful for verifying that Axis 2 (`acs_accuracy == Some(0.0)` on eligible pairs, `acs_divergence == 0.0`)
+/// catches action-blind video generators even when their single-frame visual quality is sharp.
 pub struct ConstantActionEntry {
     name: String,
     env: Option<Box<dyn Environment>>,
