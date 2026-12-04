@@ -445,6 +445,11 @@ impl SseFrame {
         Self::new(ev.name(), ev.data_json())
     }
 
+    /// Encodes a [`folo_api::WorldEvent`] once for SSE broadcast.
+    pub fn world(ev: &folo_api::WorldEvent) -> Self {
+        Self::new(ev.name(), ev.data_json())
+    }
+
     /// Turns this shared frame into an axum SSE [`Event`](axum::response::sse::Event).
     pub(crate) fn to_sse(&self) -> axum::response::sse::Event {
         axum::response::sse::Event::default().event(self.event).data(self.data.as_ref())
@@ -879,6 +884,12 @@ pub trait Store: Send + Sync + 'static {
     fn benches(&self) -> Result<&crate::bench::Benches> {
         Err(crate::error::Error::not_implemented("vision benchmarks")
             .hint("vision benchmarks need a real server (`folo serve` without --mock)"))
+    }
+
+    /// The world-models service behind `/api/world` (docs/API.md, World models). Stores without one answer
+    /// `501 not_implemented` (the default).
+    fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
+        Err(crate::error::Error::not_implemented("this store does not implement world models"))
     }
     /// Checks a run's settings as `POST /api/runs` would, all but its dataset (a self-improvement loop checks its
     /// students' runs before their datasets exist). The default takes them as they are.

@@ -902,6 +902,7 @@ dependencies = [
  "folo-nn",
  "folo-test-support",
  "folo-vision",
+ "folo-world",
  "futures-util",
  "getrandom 0.3.4",
  "http-body-util",

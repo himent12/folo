@@ -264,6 +264,7 @@ impl MockStore {
                 Vec::new()
             }),
             cloud,
+            worlds: super::world::MockWorlds::new(),
         }
     }
 

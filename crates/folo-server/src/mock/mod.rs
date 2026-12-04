@@ -15,6 +15,7 @@ mod datasets;
 mod models;
 mod runs;
 mod seed;
+mod world;
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -60,6 +61,7 @@ pub struct MockStore {
     throughput: crate::throughput::Throughput,
     cloud: MockCloud,
     connections: RwLock<Vec<CloudConnection>>,
+    worlds: world::MockWorlds,
 }
 
 /// Environment variable that picks the mock GPU's tensor-core state ([`MockTensorCores`]): `on`, `off`, or `none`.
@@ -385,9 +387,9 @@ impl Store for MockStore {
     }
     fn features(&self) -> &'static [&'static str] {
         if self.cloud == MockCloud::Off {
-            &[folo_api::FEATURE_RUN_CURSORS]
+            &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_WORLD_MODELS]
         } else {
-            &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_CLOUD]
+            &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_CLOUD, folo_api::FEATURE_WORLD_MODELS]
         }
     }
     fn gpus(&self) -> Vec<GpuInfo> {
@@ -639,5 +641,8 @@ impl Store for MockStore {
             DatasetEntry::Disk(_, idx, _) => Some(idx.root.clone()),
             DatasetEntry::Proc(_) => None,
         })
+    }
+    fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
+        Ok(&self.worlds)
     }
 }

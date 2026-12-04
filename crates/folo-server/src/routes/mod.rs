@@ -80,6 +80,7 @@ mod assets;
 mod bench_label;
 mod runs;
 pub(crate) mod system;
+mod world;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -103,7 +104,7 @@ use crate::error::{ApiBytes, ApiJson, ApiPath, Error, Result};
 use crate::store::{SseFrame, Store};
 use crate::uploads::MAX_PART_BYTES;
 
-pub(crate) use assets::serve_image;
+pub(crate) use assets::{serve_image, serve_weights};
 
 pub(super) type St = State<AppState>;
 pub(super) type Path1 = ApiPath<String>;
@@ -162,6 +163,7 @@ pub fn api() -> Router<AppState> {
         .merge(assets::routes())
         .merge(runs::routes())
         .merge(bench_label::routes())
+        .nest("/world", world::routes())
         .fallback(api_not_found)
         .method_not_allowed_fallback(method_not_allowed)
 }

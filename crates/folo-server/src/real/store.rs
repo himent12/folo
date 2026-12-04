@@ -61,6 +61,7 @@ impl Store for RealStore {
             folo_api::FEATURE_RUN_CURSORS,
             folo_api::FEATURE_RUN_CHECKPOINT,
             folo_api::FEATURE_CLOUD,
+            folo_api::FEATURE_WORLD_MODELS,
             crate::store::FEATURE_CLOUD_SPOT_RESUME,
         ]
     }
@@ -662,6 +663,9 @@ impl Store for RealStore {
             .hint("vision benchmarks were disabled when this store was opened")
         })
     }
+    fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
+        Ok(&self.worlds)
+    }
     fn check_run(&self, config: &TrainConfig) -> Result<()> {
         self.run_settings(&mut config.clone(), &mut None).map(|_| ())
     }
@@ -746,6 +750,7 @@ impl Store for RealStore {
             benches.shutdown();
         }
         self.labeler.shutdown();
+        self.worlds.shutdown(Some(SHUTDOWN_WAIT));
         self.runs.shutdown(Some(SHUTDOWN_WAIT));
         self.throughput.flush();
     }
