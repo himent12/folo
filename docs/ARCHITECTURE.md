@@ -92,7 +92,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-nn | modules, layers, init, optimizers, schedules, EMA, loss scaling, `.folo` files | core | `Module`, `Forward`, `ConvBnAct`, `optim`, `LrSchedule`, `ModelEma`, `GradScaler`, `io::ModelFile` | [NN.md](NN.md), [FORMAT.md](FORMAT.md), [README](../crates/folo-nn/README.md) |
 | folo-data | image IO, YOLO / COCO datasets, augmentation, the data loader, synthetic data | none | `open`, `open_with`, `Dataset`, `DataLoader`, `AugmentConfig`, `synthetic`, `pack` | [DATA.md](DATA.md), [README](../crates/folo-data/README.md) |
 | folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
-| folo-bench | stress conditions, plans and scores of vision benchmarks | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
+| folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model benchmark suite | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision | `FoloDetector` (JS), `detector::Detector` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
 | folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, vision | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
@@ -321,6 +321,10 @@ builds on.
   in `score.rs`; the 200-resample bootstrap interval (`score/bootstrap.rs`) precomputes per-image greedy matching once
   in parallel and accumulates weighted/unweighted AP per seeded resample to reproduce `Evaluator`'s `mAP@0.5:0.95`
   bit-identically.
+- `world`: pure in-memory, zero-`libm` 4-axis world-model benchmark suite (`WORLD_BENCH_ENGINE_VERSION`,
+  `WorldEntry`, `WorldBenchConfig`, `evaluate_world_entry`, `evaluate_world_suite`, `WorldBenchReport` with
+  deterministic 128-bit `fingerprint()`) over `folo-data::world`'s deterministic synthetic environments (`arena`,
+  `breakout`, `drive`).
 
 ### folo-wasm
 FOLO in the browser ([WASM.md](WASM.md): JS API, build and limits). `crates/folo-wasm` (wasm-bindgen) loads a `.folo`

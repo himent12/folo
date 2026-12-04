@@ -968,6 +968,7 @@ dependencies = [
  "folo-vision",
  "image",
  "rayon",
+ "serde",
 ]
 
 [[package]]

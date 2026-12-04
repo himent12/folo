@@ -296,8 +296,31 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
 6. **Loops → New loop** runs a self-improvement loop from a model of the server and shows each generation
    against the first teacher's interval.
 
+## World model benchmarks (`folo_bench::world`)
+For interactive action-conditioned world models, `crates/folo-bench` also provides a pure in-memory, IEEE-exact
+(zero-`libm`, zero file IO) 4-axis benchmark suite over FOLO's deterministic synthetic environments (`arena`,
+`breakout`, `drive` from `folo-data::world`). Any contestant implements `WorldEntry` (`reset`, `step`, and an
+optional `fork` for cheap counterfactual branching) and is graded by `evaluate_world_entry` or
+`evaluate_world_suite`:
+
+| Axis | Report type | What it measures |
+|---|---|---|
+| 1. Horizon decay & motion fidelity | `HorizonMetrics` / `HorizonStepMetrics` | Per rollout step `h = 1..=H`: PSNR (capped at `MAX_PSNR_DB = 100.0` dB so exact/static frames never emit `NaN`/`Inf`), 7×7 SSIM, L1, MSE, predicted temporal delta `motion_delta_l1`, `motion_delta_error`, `copy_last_psnr`, and `copy_last_delta_psnr`, with summary anchors at `h = 1, 4, 8, 16, 32`. |
+| 2. Counterfactual action sensitivity | `CounterfactualMetrics` | Paired contrasting actions `(a_1, a_2)` rolled out from exact `Environment::clone_box()` branch points (`WorldEntry::fork()` when supported, else reset from recorded context): `eligible_pairs` (pairs whose ground-truth branches diverged, `gt_div > 0.0`), `acs_accuracy` (strict `L1(pred_1, gt_1) + L1(pred_2, gt_2) < L1(pred_1, gt_2) + L1(pred_2, gt_1)` over eligible pairs; omitted when `eligible_pairs == 0`), `acs_divergence`, `gt_divergence`, and `divergence_ratio`. |
+| 3. Entity tracking & object permanence | `EntityTrackingMetrics` | Colour-signature tracking (`folo_data::world::track_entities_by_color`) using canonical per-environment entity colours (cropping out Arena's top HUD header strip so HUD pixels never enter playfield probes at any tolerance): `mean_centroid_err_px` (omitted when `matched_samples == 0`), presence precision/recall/F1 (`presence_accuracy` catching vanished and hallucinated entities), and `tracked_samples`. |
+| 4. Reward & done calibration | `RewardDoneMetrics` (optional) | Populated when an entry consistently emits rewards and/or `DoneFlag`s on every rollout step across every evaluated environment (selective per-step or per-environment omission is rejected): `reward_mae`, `reward_rmse`, `nonzero_reward_sign_acc`, and natural terminal (`DoneFlag::Terminated`) `done_precision`, `done_recall`, and `done_f1` scored up through the first natural termination transition (excluding frozen post-terminal tails and omitted when no natural terminations occur or are predicted; harness time-limit `DoneFlag::Truncated` is never triggered inside the rollout window). |
+
+Built-in reference entries anchor the scale: `OracleEnvEntry` (exact ground-truth simulator: SSIM `1.0`, L1 `0.0`,
+`acs_accuracy = Some(1.0)` on eligible pairs, centroid error `Some(0.0)`, `reward_mae = Some(0.0)`, `done_f1 = Some(1.0)`
+when natural terminations occur), `CopyLastEntry` (repeats the last context frame with zero reward and `Running`:
+`copy_last_delta_psnr = 0.0`, `acs_divergence = 0.0`, `acs_accuracy = Some(0.0)`), `ConstantActionEntry` (sharp
+physics that ignores actions), and `NoisyOracleEntry` (deterministic seeded RGB perturbation). `WorldBenchReport`
+carries its own `WORLD_BENCH_ENGINE_VERSION` (independent from detection `ENGINE_VERSION`), enforces finite-float
+JSON safety (including `config.policy`), and computes a bit-exact 128-bit `fingerprint()` pinned across Linux, Windows,
+and rayon thread counts in `crates/folo-bench/tests/world_bench.rs`.
+
 ## Limits
-- Detection only (boxes): no masks, keypoints or classification benchmarks yet.
+- Detection benchmarks in Studio / Desktop / `/api/bench` cover boxes only: no masks, keypoints or classification benchmarks yet (world-model rollouts are graded via `folo_bench::world`).
 - Up to 5000 images and 80 classes per benchmark.
 - `folo serve --mock` has no benchmarks. Studio's own demo mode (`?mock=1`) simulates them for a look around.
 - From the command line, `folo bench` ([CLI.md](CLI.md#vision-benchmarks)), and from an agent the MCP benchmark
