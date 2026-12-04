@@ -25,9 +25,7 @@ use folo_api::{
     WorldSplits, WorldStepRequest, WorldStepResponse, WorldTrainConfig,
 };
 use folo_core::rng::Rng as CoreRng;
-use folo_data::world::{
-    ActionSpace, EnvConfig, Policy, PolicyKind, ScriptedPolicy, WorldStorage, create_env, open_world,
-};
+use folo_data::world::{ActionSpace, EnvConfig, Policy, PolicyKind, ScriptedPolicy, create_env};
 use folo_world::{
     FlowWorldModel, OdeSolver, WorldActionConfig, WorldModelConfig, WorldScale, WorldWeightsMeta,
     write_world_weights_to_bytes,
@@ -35,10 +33,12 @@ use folo_world::{
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
-use crate::index::{data_error, requested_path};
+use crate::index::requested_path;
 use crate::store::{ImageData, SseFrame, Weights, WeightsBody, WeightsFormat, weights_file_name};
-use crate::util::{fnv1a, mix64, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, mix64, rfc3339, slug, unique_id, unix_now};
+use crate::world::datasets::open_world_checked;
 use crate::world::envs::{canonical_env, catalog};
+use crate::world::runs::world_run_model_id;
 use crate::world::{
     WorldEpisodeQuery, WorldRunSseResync, WorldRunSseSubscription, WorldStore, action_space_to_api,
     action_space_to_data, action_to_api, default_world_run_name, encode_png, err_dataset_not_found,
@@ -51,7 +51,7 @@ use runs::{
     EVENT_BUFFER, MockEvalCurve, MockRun, MockRunState, mock_eval_report, seeded_completed_run,
     simulate_mock_run,
 };
-use sessions::MockSession;
+use sessions::MockSessionPool;
 
 pub(super) type EpisodeRollout = (Vec<folo_data::Image>, Vec<WorldAction>, Vec<f32>, Vec<bool>);
 
@@ -202,7 +202,7 @@ pub struct MockWorlds {
     datasets: RwLock<Vec<MockDataset>>,
     runs: RwLock<Vec<Arc<MockRun>>>,
     models: Arc<RwLock<Vec<MockModelEntry>>>,
-    sessions: Mutex<HashMap<String, Arc<Mutex<MockSession>>>>,
+    sessions: Mutex<MockSessionPool>,
     weights_cache: Mutex<HashMap<String, axum::body::Bytes>>,
 }
 
@@ -366,7 +366,7 @@ impl MockWorlds {
             datasets: RwLock::new(vec![ds_arena, ds_breakout, ds_drive]),
             runs: RwLock::new(vec![run_a, run_b]),
             models: Arc::new(RwLock::new(models)),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(MockSessionPool::default()),
             weights_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -418,17 +418,7 @@ impl WorldStore for MockWorlds {
             ));
         }
         let path_str = requested_path(&req.path)?;
-        let loaded = open_world(Path::new(&path_str)).map_err(|e| match &e {
-            folo_data::DataError::Format(m) if m.starts_with("UNDETECTED:") => err_unknown_format(m.clone()),
-            _ => data_error(e, &path_str),
-        })?;
-        match (req.format, loaded.manifest.storage) {
-            (WorldDatasetFormat::Packed, WorldStorage::Frames)
-            | (WorldDatasetFormat::Frames, WorldStorage::Packed) => {
-                return Err(err_unknown_format("dataset storage does not match requested format"));
-            }
-            _ => {}
-        }
+        let loaded = open_world_checked(Path::new(&path_str), req.format)?;
         let env_name = loaded.manifest.environment.as_deref().unwrap_or("arena");
         let name =
             req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(
@@ -514,10 +504,11 @@ impl WorldStore for MockWorlds {
         for rel in start..end {
             let idx = base_idx + rel;
             let ep_id = ds.episode_id(idx);
+            let enc_ep = folo_client::encode(&ep_id);
             let split = ds.split_of(idx);
             let rew = ((mix64(ds.seed ^ idx) % 40) as f32) * 0.25;
             episodes.push(WorldEpisodeSummary {
-                thumb_url: Some(format!("/api/world/datasets/{id}/episodes/{ep_id}/frames/0")),
+                thumb_url: Some(format!("/api/world/datasets/{id}/episodes/{enc_ep}/frames/0")),
                 id: ep_id,
                 split,
                 frames: ds.steps_per_ep + 1,
@@ -533,8 +524,9 @@ impl WorldStore for MockWorlds {
         let idx = ds.parse_episode_idx(episode_id).ok_or_else(|| err_episode_not_found(id, episode_id))?;
         let (frames, actions, rewards, dones) = ds.rollout_episode(idx)?;
         let n = frames.len() as u32;
+        let enc_ep = folo_client::encode(episode_id);
         let frame_urls =
-            (0..n).map(|i| format!("/api/world/datasets/{id}/episodes/{episode_id}/frames/{i}")).collect();
+            (0..n).map(|i| format!("/api/world/datasets/{id}/episodes/{enc_ep}/frames/{i}")).collect();
         Ok(WorldEpisodeDetail {
             id: episode_id.to_string(),
             dataset_id: id.to_string(),
@@ -570,6 +562,21 @@ impl WorldStore for MockWorlds {
 
     fn create_run(&self, mut config: WorldTrainConfig) -> Result<WorldRun> {
         validate_world_train_config(&config)?;
+        if let Some(n) = config.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok())
+            && n != 0
+        {
+            return Err(Error::new(
+                StatusCode::NOT_FOUND,
+                "device_not_found",
+                format!("gpu:{n} does not exist (this mock server has only gpu:0)"),
+            )
+            .hint("use auto, cpu or gpu:0"));
+        }
+        if config.amp && config.device == "cpu" {
+            return Err(crate::engine::engine_error(folo_vision::train::amp_not_supported(
+                "the run is on the CPU",
+            )));
+        }
         let ds = self.find_dataset(&config.dataset_id)?;
         if ds.meta.splits.train == 0 {
             return Err(err_invalid_dataset(format!(
@@ -758,11 +765,38 @@ impl WorldStore for MockWorlds {
         {
             return Err(err_invalid_config("rollout_horizon must be in 1..=64"));
         }
-        if let Some(ref ds_id) = req.dataset_id {
-            self.find_dataset(ds_id)?;
+        if let Some(ep) = req.episodes
+            && !(1..=1000).contains(&ep)
+        {
+            return Err(err_invalid_config("episodes must be in 1..=1000"));
         }
         let entry = self.find_model(id)?;
-        let horizon = req.rollout_horizon.unwrap_or(4).clamp(1, 16) as usize;
+        let ds_opt = if let Some(ref ds_id) = req.dataset_id {
+            Some(self.find_dataset(ds_id)?)
+        } else if let Some(ref ds_id) = entry.model.dataset_id {
+            self.find_dataset(ds_id).ok()
+        } else {
+            None
+        };
+        if let Some(ref ds) = ds_opt {
+            let target_split = req.split.unwrap_or(Split::Val);
+            if ds.episode_count(Some(target_split)) == 0 {
+                let err = err_invalid_dataset(format!(
+                    "split '{}' has no episodes to evaluate",
+                    match target_split {
+                        Split::Train => "train",
+                        Split::Val => "val",
+                        Split::Test => "test",
+                    }
+                ));
+                return Err(if target_split == Split::Val && ds.meta.splits.train > 0 {
+                    err.hint("pass `\"split\": \"train\"` to evaluate on the training split")
+                } else {
+                    err
+                });
+            }
+        }
+        let horizon = req.rollout_horizon.unwrap_or(4) as usize;
         let report = mock_eval_report(MockEvalCurve {
             psnr_1: 27.8,
             ssim_1: 0.90,
@@ -792,7 +826,9 @@ impl WorldStore for MockWorlds {
             WorldExportFormat::Onnx => unreachable!(),
         };
         let bytes = entry.model.params * factor + 18_432;
-        let path = format!("mock://world/models/{}-{suffix}.folo", entry.model.name);
+        let stem = slug(&entry.model.name, "world-model");
+        let id_slug = slug(&entry.model.id, "model");
+        let path = format!("mock://world/models/{stem}-{id_slug}-{suffix}.folo");
         let mut models = self.models.write().unwrap_or_else(|p| p.into_inner());
         let new_id = unique_id("wm", fnv1a(path.as_bytes()) ^ unix_now().to_bits(), |c| {
             models.iter().any(|m| m.model.id == c)
@@ -840,15 +876,30 @@ impl WorldStore for MockWorlds {
     }
 
     fn delete_model(&self, id: &str) -> Result<()> {
+        for r in self.runs.read().unwrap_or_else(|p| p.into_inner()).iter() {
+            let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.run.status.is_active()
+                && (world_run_model_id(&st.run.id, false) == id
+                    || world_run_model_id(&st.run.id, true) == id
+                    || st.run.model_id.as_deref() == Some(id))
+            {
+                return Err(err_run_active(&st.run.id));
+            }
+        }
         let entry = self.find_model(id)?;
         if let Some(ref run_id) = entry.model.run_id
             && let Ok(r) = self.find_run(run_id)
-            && r.state.lock().unwrap_or_else(|p| p.into_inner()).run.status.is_active()
         {
-            return Err(err_run_active(run_id));
+            let mut st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.run.status.is_active() {
+                return Err(err_run_active(run_id));
+            }
+            if st.run.model_id.as_deref() == Some(id) {
+                st.run.model_id = None;
+            }
         }
-        let mut models = self.models.write().unwrap_or_else(|p| p.into_inner());
-        models.retain(|m| m.model.id != id);
+        self.models.write().unwrap_or_else(|p| p.into_inner()).retain(|m| m.model.id != id);
+        self.weights_cache.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         Ok(())
     }
 

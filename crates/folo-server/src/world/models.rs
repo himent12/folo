@@ -1,14 +1,15 @@
 //! Trained world models (`/api/world/models`): discovery across completed runs and
-//! `<data_dir>/world/models/`, evaluation with cached reports, F16/F32 export, raw `.folo` weight
-//! streaming downloads, and deletion.
+//! `<data_dir>/world/models/`, evaluation with `(bytes, mtime)`-validated cached reports,
+//! collision-free F16/F32 export, raw `.folo` weight streaming downloads, and atomic deletion.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use folo_api::{
-    ModelPrecision, WorldActionSpace, WorldEvalReport, WorldEvalRequest, WorldExportFormat,
+    ModelPrecision, Split, WorldActionSpace, WorldEvalReport, WorldEvalRequest, WorldExportFormat,
     WorldExportResult, WorldExportSpec, WorldModel,
 };
 use folo_data::world::{ENV_NAMES, EnvConfig, WorldDataset as DataWorldDataset, create_env};
@@ -19,6 +20,7 @@ use folo_world::{
     RolloutEngine, SampleConfig, WorldActionConfig, WorldEvalConfig, WorldEvaluator, WorldWeightsMeta,
     export_world_f16, load_world_weights_from_bytes, save_world_weights,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::engine;
 use crate::error::{Error, Result};
@@ -32,6 +34,15 @@ use super::{
     action_space_to_api, err_invalid_config, err_invalid_dataset, err_model_not_found, err_run_active,
     parse_solver, scale_to_arch, to_data_split, world_error,
 };
+
+const MAX_EVAL_EPISODES: u32 = 1000;
+
+#[derive(Serialize, Deserialize)]
+struct CachedEval {
+    bytes: u64,
+    mtime_ns: u128,
+    report: WorldEvalReport,
+}
 
 /// Resolved world model descriptor with its backing `.folo` file on disk.
 #[derive(Clone, Debug)]
@@ -72,7 +83,8 @@ impl WorldModels {
         self.all_refs().into_iter().find(|r| r.model.id == id).ok_or_else(|| err_model_not_found(id))
     }
 
-    /// Evaluates model `id` on a dataset split (or matching built-in environment) and caches the report.
+    /// Evaluates model `id` on a dataset split (default `val`, full split up to `1000` episodes)
+    /// or matching built-in environment and caches the report keyed to `(bytes, mtime)`.
     pub fn eval(&self, id: &str, req: WorldEvalRequest, device_str: &str) -> Result<WorldEvalReport> {
         let mref = self.resolve(id)?;
         let solver = match req.solver {
@@ -90,18 +102,12 @@ impl WorldModels {
             return Err(err_invalid_config("rollout_horizon must be in 1..=64"));
         }
         if let Some(ep) = req.episodes
-            && !(1..=1000).contains(&ep)
+            && !(1..=MAX_EVAL_EPISODES).contains(&ep)
         {
-            return Err(err_invalid_config("episodes must be in 1..=1000"));
+            return Err(err_invalid_config(format!("episodes must be in 1..={MAX_EVAL_EPISODES}")));
         }
 
-        let bytes = std::fs::read(&mref.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                err_model_not_found(id)
-            } else {
-                Error::io(format!("reading {}: {e}", mref.path.display()))
-            }
-        })?;
+        let (bytes, stamp) = read_weights_with_stamp(&mref.path, id)?;
         let (mut model, _meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
         let device = engine::resolve(device_str)?;
         if !device.is_cpu() {
@@ -120,30 +126,28 @@ impl WorldModels {
 
         let ctx_len = mref.meta.model.context_len;
         let result = if let Some((_, loaded)) = ds_pair {
-            let split_ds = match req.split {
-                Some(s) => {
-                    let sp = loaded.split(to_data_split(s));
-                    if sp.is_empty() {
-                        return Err(err_invalid_dataset("requested split has no episodes"));
-                    }
-                    sp
-                }
-                None => {
-                    if !loaded.val.is_empty() {
-                        &loaded.val
-                    } else if !loaded.train.is_empty() {
-                        &loaded.train
-                    } else {
-                        return Err(err_invalid_dataset("dataset has no episodes to evaluate"));
-                    }
-                }
-            };
+            let target_split = req.split.unwrap_or(Split::Val);
+            let split_ds = loaded.split(to_data_split(target_split));
+            if split_ds.is_empty() {
+                let err = err_invalid_dataset(format!(
+                    "split '{}' has no episodes to evaluate",
+                    split_name(target_split)
+                ));
+                return Err(if target_split == Split::Val && !loaded.train.is_empty() {
+                    err.hint("pass `\"split\": \"train\"` to evaluate on the training split")
+                } else {
+                    err
+                });
+            }
             let max_ep_len = (0..split_ds.len()).map(|i| split_ds.episode_len(i)).max().unwrap_or(0);
             let horizon = match req.rollout_horizon {
                 Some(h) => h as usize,
                 None => max_ep_len.saturating_sub(ctx_len).clamp(1, 8),
             };
-            let max_episodes = req.episodes.map(|e| e as usize).unwrap_or(split_ds.len().min(8));
+            let max_episodes = req
+                .episodes
+                .map(|e| e as usize)
+                .unwrap_or_else(|| split_ds.len().min(MAX_EVAL_EPISODES as usize));
             let eval_cfg = WorldEvalConfig {
                 sample: sample_cfg,
                 horizon,
@@ -184,11 +188,12 @@ impl WorldModels {
         if !device.is_cpu() {
             engine::release_gpu_memory(device);
         }
-        self.write_cached_eval(id, &result.report);
+        self.write_cached_eval(id, stamp, &result.report);
         Ok(result.report)
     }
 
-    /// Exports model `id` as `folo-f16` or `folo-f32` into `<data_dir>/world/models/` (`onnx` is `501`).
+    /// Exports model `id` as `folo-f16` or `folo-f32` into `<data_dir>/world/models/` (`onnx` is `501`),
+    /// embedding the source model id and publishing atomically without overwriting existing files.
     pub fn export(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult> {
         if spec.format == WorldExportFormat::Onnx {
             return Err(Error::not_implemented("ONNX export for world models")
@@ -211,16 +216,22 @@ impl WorldModels {
             WorldExportFormat::Onnx => unreachable!(),
         };
         let stem = slug(&mref.model.name, "world-model");
-        let out_path = self.models_dir.join(format!("{stem}-{suffix}.folo"));
-        match spec.format {
-            WorldExportFormat::FoloF16 => {
-                export_world_f16(&out_path, &model, &meta, None).map_err(world_error)?;
-            }
-            WorldExportFormat::FoloF32 => {
-                save_world_weights(&out_path, &model, &meta, None).map_err(world_error)?;
-            }
+        let id_slug = slug(&mref.model.id, "model");
+        let name = |n: u32| {
+            let tag = if n == 1 { String::new() } else { format!("-{n}") };
+            self.models_dir.join(format!("{stem}-{id_slug}-{suffix}{tag}.folo"))
+        };
+        let creating = |e: std::io::Error| Error::io(format!("creating {}: {e}", name(1).display()));
+        let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
+        let write_res = match spec.format {
+            WorldExportFormat::FoloF16 => export_world_f16(&tmp, &model, &meta, None).map_err(world_error),
+            WorldExportFormat::FoloF32 => save_world_weights(&tmp, &model, &meta, None).map_err(world_error),
             WorldExportFormat::Onnx => unreachable!(),
         }
+        .and_then(|()| folo_nn::io::publish_free(&tmp, name).map_err(creating));
+        let out_path = write_res.inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
         let written_bytes = std::fs::metadata(&out_path)
             .map_err(|e| Error::io(format!("stat {}: {e}", out_path.display())))?
             .len();
@@ -240,21 +251,60 @@ impl WorldModels {
     }
 
     /// Deletes a world model (`409 world_run_active` if its owning run is active).
+    ///
+    /// Removes weight files from disk before clearing `run.model_id` so a failed delete leaves
+    /// disk state and `run.json` consistent.
     pub fn delete(&self, id: &str) -> Result<()> {
+        for entry in self.runs.entries() {
+            let run = entry.run();
+            if run.status.is_active()
+                && (world_run_model_id(&run.id, false) == id
+                    || world_run_model_id(&run.id, true) == id
+                    || run.model_id.as_deref() == Some(id))
+            {
+                return Err(err_run_active(&run.id));
+            }
+        }
         let mref = self.resolve(id)?;
-        if let Some(ref run_id) = mref.model.run_id
-            && let Ok(entry) = self.runs.get_entry(run_id)
-        {
-            if entry.run().status.is_active() {
-                return Err(err_run_active(run_id));
+        let owning_entry = if let Some(ref run_id) = mref.model.run_id {
+            match self.runs.get_entry(run_id) {
+                Ok(entry) => {
+                    if entry.run().status.is_active() {
+                        return Err(err_run_active(run_id));
+                    }
+                    Some((run_id.clone(), entry))
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((run_id, entry)) = owning_entry {
+            let wdir = entry.dir().join("weights");
+            for name in ["best.folo", "last.folo"] {
+                let p = wdir.join(name);
+                if let Err(e) = std::fs::remove_file(&p)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(Error::io(format!("removing {}: {e}", p.display())));
+                }
             }
             entry.clear_model_id_if(id);
+            let _ = std::fs::remove_file(
+                self.eval_dir.join(format!("{}.json", world_run_model_id(&run_id, false))),
+            );
+            let _ = std::fs::remove_file(
+                self.eval_dir.join(format!("{}.json", world_run_model_id(&run_id, true))),
+            );
+        } else {
+            if let Err(e) = std::fs::remove_file(&mref.path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(Error::io(format!("removing {}: {e}", mref.path.display())));
+            }
+            let _ = std::fs::remove_file(self.eval_dir.join(format!("{id}.json")));
         }
-        if mref.path.is_file() {
-            std::fs::remove_file(&mref.path)
-                .map_err(|e| Error::io(format!("removing {}: {e}", mref.path.display())))?;
-        }
-        let _ = std::fs::remove_file(self.eval_dir.join(format!("{id}.json")));
         Ok(())
     }
 
@@ -351,11 +401,12 @@ impl WorldModels {
             .map(|t| t.shape.iter().product::<usize>() as u64)
             .sum();
         let precision = match map.get("folo.dtype").map(String::as_str) {
+            None | Some("F32") => Some(ModelPrecision::F32),
             Some("F16") => Some(ModelPrecision::F16),
-            Some("F32") => Some(ModelPrecision::F32),
-            _ => Some(ModelPrecision::F32),
+            Some(_) => None,
         };
         let fs = std::fs::metadata(path).ok()?;
+        let stamp = file_stamp(&fs);
         let mtime = fs
             .modified()
             .ok()
@@ -368,7 +419,7 @@ impl WorldModels {
         };
         let predict_reward = meta.model.predict_reward_done && (run_id.is_none() || run_predict_reward);
         let predict_done = meta.model.predict_reward_done && (run_id.is_none() || run_predict_done);
-        let eval = self.read_cached_eval(&id);
+        let eval = self.read_cached_eval(&id, stamp);
 
         let model = WorldModel {
             id,
@@ -393,15 +444,48 @@ impl WorldModels {
         Some(WorldModelRef { model, path: path.to_path_buf(), meta })
     }
 
-    fn read_cached_eval(&self, id: &str) -> Option<WorldEvalReport> {
+    fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> {
         let bytes = std::fs::read(self.eval_dir.join(format!("{id}.json"))).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let cached: CachedEval = serde_json::from_slice(&bytes).ok()?;
+        ((cached.bytes, cached.mtime_ns) == stamp).then_some(cached.report)
     }
 
-    fn write_cached_eval(&self, id: &str, report: &WorldEvalReport) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(report) {
+    fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) {
+        let cached = CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&cached) {
             let _ = write_atomic(&self.eval_dir.join(format!("{id}.json")), &bytes);
         }
+    }
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> (u64, u128) {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    (meta.len(), mtime_ns)
+}
+
+fn read_weights_with_stamp(path: &Path, id: &str) -> Result<(Vec<u8>, (u64, u128))> {
+    let mut f = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            err_model_not_found(id)
+        } else {
+            Error::io(format!("reading {}: {e}", path.display()))
+        }
+    })?;
+    let meta = f.metadata().map_err(|e| Error::io(format!("stat {}: {e}", path.display())))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    f.read_to_end(&mut bytes).map_err(|e| Error::io(format!("reading {}: {e}", path.display())))?;
+    Ok((bytes, file_stamp(&meta)))
+}
+
+fn split_name(split: Split) -> &'static str {
+    match split {
+        Split::Train => "train",
+        Split::Val => "val",
+        Split::Test => "test",
     }
 }
 

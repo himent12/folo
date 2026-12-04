@@ -1,13 +1,11 @@
 //! Live interactive mock world sessions backed by the built-in `arena` / `breakout` / `drive`
 //! environments (`Environment::clone_box` for non-mutating counterfactual branching rollouts).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::http::StatusCode;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use folo_api::{
     CreateWorldSession, WorldActionSpace, WorldArch, WorldOdeSolver, WorldResetRequest, WorldRolloutBranch,
     WorldRolloutRequest, WorldRolloutResponse, WorldSession, WorldSessionInit, WorldStepFormat,
@@ -21,14 +19,34 @@ use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 use crate::world::envs::canonical_env;
 use crate::world::sessions::{
     MAX_STEP_REPEAT, MAX_WORLD_SESSIONS, SESSION_FRAME_CACHE, SESSION_IDLE_TTL, decode_init_base64,
-    validate_rollout_bounds,
+    format_session_frame, validate_rollout_bounds,
 };
 use crate::world::{
-    action_space_to_api, encode_png, err_episode_not_found, err_invalid_config, err_session_limit,
+    action_space_to_data, encode_png, err_episode_not_found, err_invalid_config, err_session_limit,
     err_session_not_found, parse_solver, validate_action,
 };
 
 use super::MockWorlds;
+
+#[derive(Default)]
+pub(super) struct MockSessionPool {
+    pub sessions: HashMap<String, Arc<Mutex<MockSession>>>,
+    pub reserved: usize,
+}
+
+struct MockSlotGuard<'a> {
+    pool: &'a Mutex<MockSessionPool>,
+    committed: bool,
+}
+
+impl Drop for MockSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            p.reserved = p.reserved.saturating_sub(1);
+        }
+    }
+}
 
 pub(super) struct MockSession {
     pub id: String,
@@ -42,11 +60,11 @@ pub(super) struct MockSession {
     pub predict_reward: bool,
     pub predict_done: bool,
     pub created: String,
-    pub env_name: String,
+    pub model_env_name: String,
     pub env: Box<dyn Environment>,
     pub step: u64,
-    pub default_init: WorldSessionInit,
-    pub default_seed: u64,
+    pub original_init: WorldSessionInit,
+    pub original_seed: u64,
     pub frame_seq: u64,
     pub current_frame_key: String,
     pub current_png: Vec<u8>,
@@ -68,12 +86,7 @@ impl MockSession {
     }
 
     fn format_frame(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
-        let (url, png_base64) = match format {
-            WorldStepFormat::Url => (Some(format!("/api/world/sessions/{}/frames/{key}", self.id)), None),
-            WorldStepFormat::Base64 => (None, Some(BASE64.encode(png))),
-            WorldStepFormat::None => (None, None),
-        };
-        WorldStepFrame { index, width: self.resolution, height: self.resolution, url, png_base64 }
+        format_session_frame(&self.id, self.resolution, index, key, png, format)
     }
 
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
@@ -95,17 +108,27 @@ impl MockSession {
 impl MockWorlds {
     fn lookup_session(&self, id: &str) -> Result<Arc<Mutex<MockSession>>> {
         let mut pool = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        pool.retain(|_, s| s.try_lock().map_or(true, |g| g.last_used.elapsed() < SESSION_IDLE_TTL));
-        pool.get(id).cloned().ok_or_else(|| err_session_not_found(id))
+        pool.sessions.retain(|_, s| s.try_lock().map_or(true, |g| g.last_used.elapsed() < SESSION_IDLE_TTL));
+        pool.sessions.get(id).cloned().ok_or_else(|| err_session_not_found(id))
     }
 
     fn init_mock_env(
         &self,
-        default_env: &str,
+        model_env_name: &str,
+        model_action_space: &ActionSpace,
         resolution: u32,
         init: &WorldSessionInit,
         session_seed: u64,
     ) -> Result<(Box<dyn Environment>, Vec<u8>)> {
+        let make_model_env = |seed: u64| -> Result<Box<dyn Environment>> {
+            let mut sim = create_env(
+                model_env_name,
+                EnvConfig { resolution: [resolution, resolution], max_steps: 4096, ..EnvConfig::default() },
+            )
+            .map_err(|e| Error::internal(e.to_string()))?;
+            sim.reset(seed);
+            Ok(sim)
+        };
         match init {
             WorldSessionInit::EnvSeed { env, seed } => {
                 let env_id = canonical_env(env)?;
@@ -119,7 +142,11 @@ impl MockWorlds {
                 )
                 .map_err(|e| Error::internal(e.to_string()))?;
                 let first = sim.reset(*seed);
-                Ok((sim, encode_png(&first.frame)?))
+                let png = encode_png(&first.frame)?;
+                // Keep stepping environment compatible with the model's action space (matching Real).
+                let stepper =
+                    if &sim.action_space() == model_action_space { sim } else { make_model_env(*seed)? };
+                Ok((stepper, png))
             }
             WorldSessionInit::DatasetFrame { dataset_id, episode_id, frame } => {
                 let ds = self.find_dataset(dataset_id)?;
@@ -130,6 +157,7 @@ impl MockWorlds {
                 let img = frames
                     .get(*frame as usize)
                     .ok_or_else(|| err_episode_not_found(dataset_id, episode_id))?;
+                let sim_seed = folo_data::mix_seed(&[ds.seed, ep_idx, *frame as u64]);
                 let mut sim = create_env(
                     &ds.env_name,
                     EnvConfig {
@@ -139,27 +167,34 @@ impl MockWorlds {
                     },
                 )
                 .map_err(|e| Error::internal(e.to_string()))?;
-                sim.reset(folo_data::mix_seed(&[ds.seed, ep_idx, *frame as u64]));
-                Ok((sim, encode_png(img)?))
+                let stepper = if &sim.action_space() == model_action_space {
+                    sim.reset(sim_seed);
+                    sim
+                } else {
+                    make_model_env(sim_seed)?
+                };
+                Ok((stepper, encode_png(img)?))
             }
             WorldSessionInit::FrameBase64 { png_base64 } => {
                 let img = decode_init_base64(png_base64, [resolution, resolution])?;
-                let mut sim = create_env(
-                    default_env,
-                    EnvConfig {
-                        resolution: [resolution, resolution],
-                        max_steps: 4096,
-                        ..EnvConfig::default()
-                    },
-                )
-                .map_err(|e| Error::internal(e.to_string()))?;
-                sim.reset(session_seed);
+                let sim = make_model_env(session_seed)?;
                 Ok((sim, encode_png(&img)?))
             }
         }
     }
 
     pub(super) fn create_session_impl(&self, req: CreateWorldSession) -> Result<WorldSession> {
+        let mut slot = {
+            let mut pool = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            pool.sessions
+                .retain(|_, s| s.try_lock().map_or(true, |g| g.last_used.elapsed() < SESSION_IDLE_TTL));
+            if pool.sessions.len() + pool.reserved >= MAX_WORLD_SESSIONS {
+                return Err(err_session_limit(MAX_WORLD_SESSIONS));
+            }
+            pool.reserved += 1;
+            MockSlotGuard { pool: &self.sessions, committed: false }
+        };
+
         let entry = self.find_model(&req.model_id)?;
         let solver = match req.solver {
             Some(s) => {
@@ -174,19 +209,20 @@ impl MockWorlds {
             None => entry.model.denoise_steps,
         };
 
-        let (env, initial_png) =
-            self.init_mock_env(&entry.env_name, entry.model.imgsz.max(32), &req.init, req.seed)?;
-        let data_action_space = env.action_space();
-        let action_space = action_space_to_api(&data_action_space);
-        let env_name = env.name().to_string();
+        let data_action_space = action_space_to_data(&entry.model.action_space)?;
+        let action_space = entry.model.action_space.clone();
+        let (env, initial_png) = self.init_mock_env(
+            &entry.env_name,
+            &data_action_space,
+            entry.model.imgsz.max(32),
+            &req.init,
+            req.seed,
+        )?;
 
         let mut pool = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        pool.retain(|_, s| s.try_lock().map_or(true, |g| g.last_used.elapsed() < SESSION_IDLE_TTL));
-        if pool.len() >= MAX_WORLD_SESSIONS {
-            return Err(err_session_limit(MAX_WORLD_SESSIONS));
-        }
-        let id =
-            unique_id("ws", fnv1a(req.model_id.as_bytes()) ^ unix_now().to_bits(), |c| pool.contains_key(c));
+        let id = unique_id("ws", fnv1a(req.model_id.as_bytes()) ^ unix_now().to_bits(), |c| {
+            pool.sessions.contains_key(c)
+        });
         let mut frames = VecDeque::with_capacity(16);
         frames.push_back(("0".to_string(), initial_png.clone()));
         let sess = MockSession {
@@ -201,11 +237,11 @@ impl MockWorlds {
             predict_reward: entry.model.predict_reward,
             predict_done: entry.model.predict_done,
             created: rfc3339(unix_now()),
-            env_name,
+            model_env_name: entry.env_name,
             env,
             step: 0,
-            default_init: req.init,
-            default_seed: req.seed,
+            original_init: req.init,
+            original_seed: req.seed,
             frame_seq: 0,
             current_frame_key: "0".to_string(),
             current_png: initial_png,
@@ -213,7 +249,9 @@ impl MockWorlds {
             last_used: Instant::now(),
         };
         let api = sess.to_api(req.format);
-        pool.insert(id, Arc::new(Mutex::new(sess)));
+        pool.sessions.insert(id, Arc::new(Mutex::new(sess)));
+        pool.reserved = pool.reserved.saturating_sub(1);
+        slot.committed = true;
         Ok(api)
     }
 
@@ -276,16 +314,12 @@ impl MockWorlds {
         let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
         s.last_used = Instant::now();
 
-        let init = req.init.unwrap_or_else(|| s.default_init.clone());
-        let seed = req.seed.unwrap_or(s.default_seed);
-        let (env, png) = self.init_mock_env(&s.env_name, s.resolution, &init, seed)?;
-        s.data_action_space = env.action_space();
-        s.action_space = action_space_to_api(&s.data_action_space);
-        s.env_name = env.name().to_string();
+        let init = req.init.unwrap_or_else(|| s.original_init.clone());
+        let seed = req.seed.unwrap_or(s.original_seed);
+        let (env, png) =
+            self.init_mock_env(&s.model_env_name, &s.data_action_space, s.resolution, &init, seed)?;
         s.env = env;
         s.step = 0;
-        s.default_init = init;
-        s.default_seed = seed;
         let key = s.next_key();
         s.cache_frame(key.clone(), png.clone());
         s.current_frame_key = key;
@@ -321,21 +355,36 @@ impl MockWorlds {
         }
 
         let start_step = s.step;
+        let session_id = s.id.clone();
+        let resolution = s.resolution;
+        let predict_reward = s.predict_reward;
+        let predict_done = s.predict_done;
+        let mut next_seq = s.frame_seq;
+        let mut staged_frames: Vec<(String, Vec<u8>)> = Vec::new();
+
         let t0 = Instant::now();
         let mut out_branches = Vec::with_capacity(validated.len());
         for (b_idx, acts) in validated.iter().enumerate() {
             let mut fork = s.env.clone_box();
             let mut frames = Vec::with_capacity(acts.len());
-            let mut rewards = s.predict_reward.then(|| Vec::with_capacity(acts.len()));
-            let mut dones = s.predict_done.then(|| Vec::with_capacity(acts.len()));
+            let mut rewards = predict_reward.then(|| Vec::with_capacity(acts.len()));
+            let mut dones = predict_done.then(|| Vec::with_capacity(acts.len()));
             for (step_offset, act) in acts.iter().enumerate() {
                 let step_out = fork.step(act);
                 let png = encode_png(&step_out.frame)?;
-                let key = s.next_key();
+                next_seq += 1;
+                let key = next_seq.to_string();
+                frames.push(format_session_frame(
+                    &session_id,
+                    resolution,
+                    start_step + step_offset as u64 + 1,
+                    &key,
+                    &png,
+                    req.format,
+                ));
                 if req.format == WorldStepFormat::Url {
-                    s.cache_frame(key.clone(), png.clone());
+                    staged_frames.push((key, png));
                 }
-                frames.push(s.format_frame(start_step + step_offset as u64 + 1, &key, &png, req.format));
                 if let Some(ref mut rv) = rewards {
                     rv.push(step_out.reward);
                 }
@@ -345,8 +394,14 @@ impl MockWorlds {
             }
             out_branches.push(WorldRolloutBranch { index: b_idx as u32, frames, rewards, dones });
         }
+
+        s.frame_seq = next_seq;
+        for (k, png) in staged_frames {
+            s.cache_frame(k, png);
+        }
+
         Ok(WorldRolloutResponse {
-            session_id: s.id.clone(),
+            session_id,
             start_step,
             branches: out_branches,
             latency_ms: t0.elapsed().as_secs_f64() * 1e3,
@@ -357,6 +412,13 @@ impl MockWorlds {
         let handle = self.lookup_session(id)?;
         let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
         s.last_used = Instant::now();
+        if key == s.current_frame_key {
+            return Ok(ImageData {
+                content_type: "image/png",
+                bytes: s.current_png.clone(),
+                immutable: true,
+            });
+        }
         let bytes =
             s.frames.iter().rev().find(|(k, _)| k == key).map(|(_, b)| b.clone()).ok_or_else(|| {
                 Error::new(
@@ -370,6 +432,6 @@ impl MockWorlds {
 
     pub(super) fn delete_session_impl(&self, id: &str) -> Result<()> {
         let mut pool = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        pool.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id))
+        pool.sessions.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id))
     }
 }

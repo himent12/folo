@@ -3,7 +3,7 @@
 //!
 //! Files: `mod.rs` ([`WorldStore`], [`Worlds`], shared conversions & error helpers), `envs.rs` (built-in
 //! environment catalog), `datasets.rs` (dataset registry, synthetic generation, episode browsing and frame
-//! rendering), `runs.rs` (FIFO training queue, worker thread, SSE broadcast, metrics and filmstrip samples),
+//! rendering), `runs/` (FIFO training queue, worker thread, SSE broadcast, metrics and filmstrip samples),
 //! `models.rs` (model catalog, evaluation, export, weight downloads and deletion), and `sessions.rs` (bounded
 //! interactive rollout session pool and non-mutating counterfactual branching).
 
@@ -580,6 +580,9 @@ pub fn default_world_run_name(dataset: &str, arch: WorldArch) -> String {
     format!("{}-{suffix}", base.trim_end())
 }
 
+/// Maximum uncompressed RGB24 frame bytes allowed for one synthetic world dataset (128 MiB).
+pub const MAX_SYNTHETIC_WORLD_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Validates a `SyntheticWorldDataset` request (`400 invalid_body` / `404 world_env_not_found`).
 pub fn validate_synthetic_world_req(req: &SyntheticWorldDataset) -> Result<&'static str> {
     let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
@@ -601,6 +604,21 @@ pub fn validate_synthetic_world_req(req: &SyntheticWorldDataset) -> Result<&'sta
     }
     if !req.val_fraction.is_finite() || !(0.0..=1.0).contains(&req.val_fraction) {
         return Err(bad("val_fraction must be finite and in 0..=1".into()));
+    }
+    let frames_per_ep = (req.steps as u64).checked_add(1);
+    let frame_bytes =
+        (req.resolution as u64).checked_mul(req.resolution as u64).and_then(|px| px.checked_mul(3));
+    let total_bytes = frames_per_ep
+        .and_then(|f| f.checked_mul(req.episodes as u64))
+        .and_then(|f| frame_bytes.and_then(|b| f.checked_mul(b)));
+    if total_bytes.is_none_or(|b| b > MAX_SYNTHETIC_WORLD_BYTES) {
+        return Err(bad(format!(
+            "synthetic world dataset exceeds the {} MiB uncompressed budget",
+            MAX_SYNTHETIC_WORLD_BYTES / (1024 * 1024)
+        ))
+        .hint(
+            "reduce episodes, steps, or resolution so episodes * (steps + 1) * resolution^2 * 3 <= 128 MiB",
+        ));
     }
     Ok(env_id)
 }

@@ -1,9 +1,9 @@
 //! World episode datasets (`/api/world/datasets`): registration, synthetic generation, persistence
 //! under `<data_dir>/world/datasets.json`, episode browsing, and PNG frame rendering.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use axum::http::StatusCode;
 use folo_api::{
@@ -13,9 +13,11 @@ use folo_api::{
 };
 use folo_data::world::{
     ActionSpace, ActionStats, DoneFlag, FrameCodec, LoadedWorldDataset, WorldDataset as DataWorldDataset,
-    WorldSplitDataset, WorldStorage, WorldSynthConfig, open_world, write_world_synth,
+    WorldManifest, WorldSplitDataset, WorldStorage, WorldSynthConfig, locate_world, open_world,
+    write_world_synth,
 };
 use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
 
 use crate::error::{Error, Result};
 use crate::index::{data_error, requested_path, write_atomic};
@@ -24,10 +26,44 @@ use crate::util::{claim_dir, fnv1a, rfc3339, slug, unique_id, unix_now};
 
 use super::{
     WorldEpisodeQuery, action_space_to_api, encode_png, err_dataset_not_found, err_episode_not_found,
-    err_unknown_format, from_data_split, to_data_split, validate_synthetic_world_req,
+    err_invalid_dataset, err_unknown_format, from_data_split, to_data_split, validate_synthetic_world_req,
 };
 
 const REGISTRY_FILE: &str = "datasets.json";
+const MAX_CONCURRENT_SYNTH: usize = 2;
+
+struct SynthGate {
+    active: Mutex<usize>,
+    ready: Condvar,
+    limit: usize,
+}
+
+impl SynthGate {
+    fn new(limit: usize) -> Self {
+        Self { active: Mutex::new(0), ready: Condvar::new(), limit }
+    }
+
+    fn acquire(&self) -> SynthGateGuard<'_> {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        while *active >= self.limit {
+            active = self.ready.wait(active).unwrap_or_else(|p| p.into_inner());
+        }
+        *active += 1;
+        SynthGateGuard { gate: self }
+    }
+}
+
+struct SynthGateGuard<'a> {
+    gate: &'a SynthGate,
+}
+
+impl Drop for SynthGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(|p| p.into_inner());
+        *active = active.saturating_sub(1);
+        self.gate.ready.notify_one();
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RegistryFile {
@@ -80,10 +116,13 @@ impl DatasetRecord {
 }
 
 /// Manages registered world datasets and caches opened handles for fast episode/frame queries.
+///
+/// Lock order whenever both locks are held: `records` -> `cache`.
 pub struct WorldDatasets {
     root: PathBuf,
     records: RwLock<Vec<DatasetRecord>>,
     cache: Mutex<HashMap<String, Arc<LoadedWorldDataset>>>,
+    synth_gate: SynthGate,
 }
 
 impl WorldDatasets {
@@ -100,7 +139,12 @@ impl WorldDatasets {
             },
             Err(_) => Vec::new(),
         };
-        Self { root: world_root, records: RwLock::new(records), cache: Mutex::new(HashMap::new()) }
+        Self {
+            root: world_root,
+            records: RwLock::new(records),
+            cache: Mutex::new(HashMap::new()),
+            synth_gate: SynthGate::new(MAX_CONCURRENT_SYNTH),
+        }
     }
 
     fn persist(&self, records: &[DatasetRecord]) -> Result<()> {
@@ -147,6 +191,7 @@ impl WorldDatasets {
     /// Generates a synthetic world episode dataset atomically under `<data_dir>/world/datasets/` and registers it.
     pub fn create_synthetic(&self, req: SyntheticWorldDataset) -> Result<WorldDataset> {
         let env_id = validate_synthetic_world_req(&req)?;
+        let _slot = self.synth_gate.acquire();
         let dir_base = slug(&req.name, env_id);
         let dir = claim_dir(&self.root.join("datasets"), &dir_base)
             .map_err(|e| Error::io(format!("creating world dataset dir: {e}")))?;
@@ -160,25 +205,15 @@ impl WorldDatasets {
             seed: req.seed,
             ..WorldSynthConfig::default()
         };
-        if let Err(e) = write_world_synth(&synth_cfg, &dir) {
+        let res = (|| {
+            write_world_synth(&synth_cfg, &dir).map_err(|e| data_error(e, &dir.to_string_lossy()))?;
+            let loaded = open_world_checked(&dir, WorldDatasetFormat::Packed)?;
+            let stats = build_api_stats(&loaded)?;
+            self.insert_record(req.name.trim().to_string(), &loaded, Some(env_id.to_string()), stats)
+        })();
+        res.inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(data_error(e, &dir.to_string_lossy()));
-        }
-        let loaded = match open_world(&dir) {
-            Ok(ds) => ds,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(data_error(e, &dir.to_string_lossy()));
-            }
-        };
-        let stats = match build_api_stats(&loaded) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-        };
-        self.insert_record(req.name.trim().to_string(), &loaded, Some(env_id.to_string()), stats)
+        })
     }
 
     fn insert_record(
@@ -219,7 +254,6 @@ impl WorldDatasets {
             recs.pop();
             return Err(e);
         }
-        drop(recs);
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(id, Arc::new(loaded.clone()));
         Ok(rec.to_api(Some(stats)))
     }
@@ -242,7 +276,6 @@ impl WorldDatasets {
             recs.insert(pos, removed);
             return Err(e);
         }
-        drop(recs);
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         Ok(())
     }
@@ -286,9 +319,9 @@ impl WorldDatasets {
         let trans = ds.get_transitions(ep_idx).map_err(|e| data_error(e, id))?;
         let actions = extract_api_actions(ds.action_space(), &trans);
         let dones = trans.dones.map(|v| v.into_iter().map(|d| d.is_done()).collect());
-        let frame_urls = (0..frames)
-            .map(|i| format!("/api/world/datasets/{id}/episodes/{episode_id}/frames/{i}"))
-            .collect();
+        let enc_ep = folo_client::encode(episode_id);
+        let frame_urls =
+            (0..frames).map(|i| format!("/api/world/datasets/{id}/episodes/{enc_ep}/frames/{i}")).collect();
         Ok(WorldEpisodeDetail {
             id: episode_id.to_string(),
             dataset_id: id.to_string(),
@@ -341,28 +374,34 @@ impl WorldDatasets {
     }
 
     fn open_loaded(&self, id: &str) -> Result<(DatasetRecord, Arc<LoadedWorldDataset>)> {
-        let rec = self
-            .records
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find(|r| r.id == id)
-            .cloned()
-            .ok_or_else(|| err_dataset_not_found(id))?;
-        if let Some(cached) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned() {
-            return Ok((rec, cached));
-        }
+        let rec = {
+            let recs = self.records.read().unwrap_or_else(|p| p.into_inner());
+            let rec = recs.iter().find(|r| r.id == id).cloned().ok_or_else(|| err_dataset_not_found(id))?;
+            if let Some(cached) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned() {
+                return Ok((rec, cached));
+            }
+            rec
+        };
         let loaded = Arc::new(open_world_checked(Path::new(&rec.path), WorldDatasetFormat::Auto)?);
-        self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), loaded.clone());
+        let recs = self.records.read().unwrap_or_else(|p| p.into_inner());
+        if recs.iter().any(|r| r.id == id) {
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), loaded.clone());
+        }
         Ok((rec, loaded))
     }
 }
 
-fn open_world_checked(path: &Path, expected: WorldDatasetFormat) -> Result<LoadedWorldDataset> {
-    let loaded = open_world(path).map_err(|e| match &e {
+/// Validates manifest split-path containment, storage format, and episode ID uniqueness, then opens the dataset.
+pub(crate) fn open_world_checked(path: &Path, expected: WorldDatasetFormat) -> Result<LoadedWorldDataset> {
+    let map_open_err = |e: folo_data::DataError| match &e {
         folo_data::DataError::Format(m) if m.starts_with("UNDETECTED:") => err_unknown_format(m.clone()),
         _ => data_error(e, &path.to_string_lossy()),
-    })?;
+    };
+    let loc = locate_world(path).map_err(map_open_err)?;
+    let manifest = WorldManifest::read_from(&loc.manifest).map_err(map_open_err)?;
+    validate_manifest_containment(&loc.root, &loc.manifest, &manifest)?;
+
+    let loaded = open_world(path).map_err(map_open_err)?;
     match (expected, loaded.manifest.storage) {
         (WorldDatasetFormat::Packed, WorldStorage::Frames) => {
             return Err(err_unknown_format(format!(
@@ -381,7 +420,84 @@ fn open_world_checked(path: &Path, expected: WorldDatasetFormat) -> Result<Loade
         }
         _ => {}
     }
+
+    let mut seen_eps = HashSet::new();
+    for sp in [&loaded.train, &loaded.val, &loaded.test] {
+        for i in 0..sp.len() {
+            let ep_id = sp.episode_id(i);
+            if ep_id.is_empty() {
+                return Err(err_invalid_dataset("world dataset contains an empty episode id"));
+            }
+            if !seen_eps.insert(ep_id) {
+                return Err(err_invalid_dataset(format!(
+                    "world dataset contains duplicate episode id '{ep_id}'"
+                )));
+            }
+        }
+    }
     Ok(loaded)
+}
+
+fn validate_manifest_containment(root: &Path, manifest_path: &Path, manifest: &WorldManifest) -> Result<()> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| err_invalid_dataset(format!("resolving dataset root {}: {e}", root.display())))?;
+    let canon_manifest = std::fs::canonicalize(manifest_path)
+        .map_err(|e| err_invalid_dataset(format!("resolving manifest {}: {e}", manifest_path.display())))?;
+    if !canon_manifest.starts_with(&canon_root) {
+        return Err(err_invalid_dataset("world.yaml escapes the dataset root directory"));
+    }
+    for raw in manifest.splits.train.iter().chain(&manifest.splits.val).chain(&manifest.splits.test) {
+        validate_split_path(&canon_root, root, raw)?;
+    }
+    Ok(())
+}
+
+fn validate_split_path(canon_root: &Path, root: &Path, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_invalid_dataset("world.yaml split entry must not be empty"));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(err_invalid_dataset(format!(
+            "world.yaml split path '{raw}' must be relative to the dataset root"
+        )));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(err_invalid_dataset(format!("world.yaml split path '{raw}' escapes the dataset root")));
+    }
+    let joined = root.join(p);
+    if joined.exists() || joined.symlink_metadata().is_ok() {
+        let canon_target = std::fs::canonicalize(&joined).map_err(|e| {
+            err_invalid_dataset(format!("world.yaml split path '{raw}' cannot be resolved: {e}"))
+        })?;
+        if !canon_target.starts_with(canon_root) {
+            return Err(err_invalid_dataset(format!(
+                "world.yaml split path '{raw}' escapes the dataset root"
+            )));
+        }
+        if canon_target.is_dir() {
+            for entry in WalkDir::new(&canon_target).max_depth(3) {
+                let entry =
+                    entry.map_err(|e| err_invalid_dataset(format!("inspecting split path '{raw}': {e}")))?;
+                let canon_entry = std::fs::canonicalize(entry.path())
+                    .map_err(|e| err_invalid_dataset(format!("resolving {}: {e}", entry.path().display())))?;
+                if !canon_entry.starts_with(canon_root) {
+                    return Err(err_invalid_dataset(format!(
+                        "world.yaml split path '{raw}' contains a link escaping the dataset root"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_api_stats(loaded: &LoadedWorldDataset) -> Result<WorldDatasetStats> {
@@ -443,13 +559,14 @@ fn find_episode<'a>(
 
 fn summarize_episode(dataset_id: &str, ds: &WorldSplitDataset, ep_idx: usize) -> Result<WorldEpisodeSummary> {
     let ep_id = ds.episode_id(ep_idx).to_string();
+    let enc_ep = folo_client::encode(&ep_id);
     let frames = ds.episode_len(ep_idx) as u32;
     let trans = ds.get_transitions(ep_idx).map_err(|e| data_error(e, dataset_id))?;
     let total_reward = trans.rewards.as_ref().map(|r| r.iter().copied().sum());
     let terminated =
         trans.dones.as_ref().is_some_and(|d| d.iter().any(|f| matches!(f, DoneFlag::Terminated)));
     Ok(WorldEpisodeSummary {
-        thumb_url: Some(format!("/api/world/datasets/{dataset_id}/episodes/{ep_id}/frames/0")),
+        thumb_url: Some(format!("/api/world/datasets/{dataset_id}/episodes/{enc_ep}/frames/0")),
         id: ep_id,
         split: from_data_split(ds.split()),
         frames,

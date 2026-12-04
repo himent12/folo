@@ -1,6 +1,7 @@
-//! Interactive world sessions (`/api/world/sessions`): bounded concurrent session pool, idle TTL
-//! eviction, stepping, reset, per-session bounded PNG frame cache, and non-mutating counterfactual
-//! branching rollouts via [`RolloutEngine::fork_state`] / [`RolloutEngine::restore_state`].
+//! Interactive world sessions (`/api/world/sessions`): bounded concurrent session pool with
+//! upfront RAII slot reservation, idle TTL eviction, stepping, reset to original initializer,
+//! per-session bounded PNG frame cache with live-frame preservation, and non-mutating
+//! counterfactual branching rollouts via [`RolloutEngine::fork_state`] / [`RolloutEngine::restore_state`].
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use folo_data::world::{
 };
 use folo_nn::Module;
 use folo_world::{FlowWorldModel, RolloutEngine, SampleConfig, WorldModel, load_world_weights_from_bytes};
+use image::ImageDecoder as _;
 
 use crate::engine;
 use crate::error::{Error, Result};
@@ -38,10 +40,15 @@ use super::{
 pub const MAX_WORLD_SESSIONS: usize = 16;
 /// Idle timeout before an unused session is evicted automatically.
 pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
-/// Maximum cached PNG frames kept per session.
-pub const SESSION_FRAME_CACHE: usize = 128;
+/// Maximum cached PNG frames kept per session (`>= MAX_ROLLOUT_TOTAL_STEPS` so every URL returned
+/// by a max-size rollout remains fetchable).
+pub const SESSION_FRAME_CACHE: usize = 320;
 /// Maximum decoded byte size for `WorldSessionInit::FrameBase64`.
 pub const MAX_FRAME_BASE64_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum PNG width or height accepted by `WorldSessionInit::FrameBase64`.
+pub const MAX_INIT_PNG_DIM: u32 = 4096;
+/// Maximum decompressed decode allocation accepted by `WorldSessionInit::FrameBase64` (32 MiB).
+pub const MAX_INIT_PNG_ALLOC: u64 = 32 * 1024 * 1024;
 /// Maximum consecutive steps per `POST /api/world/sessions/{id}/step`.
 pub const MAX_STEP_REPEAT: u32 = 64;
 /// Maximum branches per `POST /api/world/sessions/{id}/rollout`.
@@ -61,8 +68,8 @@ struct LiveSession {
     predict_reward: bool,
     predict_done: bool,
     created: String,
-    default_init: WorldSessionInit,
-    default_seed: u64,
+    original_init: WorldSessionInit,
+    original_seed: u64,
     engine: RolloutEngine<FlowWorldModel>,
     frame_seq: u64,
     current_frame_key: String,
@@ -85,12 +92,7 @@ impl LiveSession {
     }
 
     fn format_frame(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
-        let (url, png_base64) = match format {
-            WorldStepFormat::Url => (Some(format!("/api/world/sessions/{}/frames/{key}", self.id)), None),
-            WorldStepFormat::Base64 => (None, Some(BASE64.encode(png))),
-            WorldStepFormat::None => (None, None),
-        };
-        WorldStepFrame { index, width: self.resolution, height: self.resolution, url, png_base64 }
+        format_session_frame(&self.id, self.resolution, index, key, png, format)
     }
 
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
@@ -115,11 +117,47 @@ impl LiveSession {
     }
 }
 
+/// Formats a [`WorldStepFrame`] for `session_id` without requiring `&LiveSession`.
+pub(crate) fn format_session_frame(
+    session_id: &str,
+    resolution: u32,
+    index: u64,
+    key: &str,
+    png: &[u8],
+    format: WorldStepFormat,
+) -> WorldStepFrame {
+    let (url, png_base64) = match format {
+        WorldStepFormat::Url => (Some(format!("/api/world/sessions/{session_id}/frames/{key}")), None),
+        WorldStepFormat::Base64 => (None, Some(BASE64.encode(png))),
+        WorldStepFormat::None => (None, None),
+    };
+    WorldStepFrame { index, width: resolution, height: resolution, url, png_base64 }
+}
+
+struct SessionPool {
+    sessions: HashMap<String, Arc<Mutex<LiveSession>>>,
+    reserved: usize,
+}
+
+struct SlotGuard<'a> {
+    pool: &'a Mutex<SessionPool>,
+    committed: bool,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            p.reserved = p.reserved.saturating_sub(1);
+        }
+    }
+}
+
 /// Bounded concurrent pool of interactive [`RolloutEngine`] sessions.
 pub struct WorldSessions {
     datasets: Arc<WorldDatasets>,
     models: Arc<WorldModels>,
-    pool: Mutex<HashMap<String, Arc<Mutex<LiveSession>>>>,
+    pool: Mutex<SessionPool>,
     max_sessions: usize,
     idle_ttl: Duration,
 }
@@ -130,21 +168,26 @@ impl WorldSessions {
         Self {
             datasets,
             models,
-            pool: Mutex::new(HashMap::new()),
+            pool: Mutex::new(SessionPool { sessions: HashMap::new(), reserved: 0 }),
             max_sessions: MAX_WORLD_SESSIONS,
             idle_ttl: SESSION_IDLE_TTL,
         }
     }
 
     /// Creates a new interactive world session backed by `FlowWorldModel` + `RolloutEngine`.
+    ///
+    /// Reserves a slot under the pool mutex before decoding frames or loading model weights so
+    /// concurrent requests cannot bypass `MAX_WORLD_SESSIONS`.
     pub fn create(&self, req: CreateWorldSession, device_str: &str) -> Result<WorldSession> {
-        self.evict_expired();
-        {
-            let pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-            if pool.len() >= self.max_sessions {
+        let mut slot = {
+            let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+            evict_expired_locked(&mut pool.sessions, self.idle_ttl);
+            if pool.sessions.len() + pool.reserved >= self.max_sessions {
                 return Err(err_session_limit(self.max_sessions));
             }
-        }
+            pool.reserved += 1;
+            SlotGuard { pool: &self.pool, committed: false }
+        };
 
         let mref = self.models.resolve(&req.model_id)?;
         let solver = match req.solver {
@@ -182,12 +225,8 @@ impl WorldSessions {
         let data_action_space = action_space_to_data(&mref.model.action_space)?;
 
         let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        evict_expired_locked(&mut pool, self.idle_ttl);
-        if pool.len() >= self.max_sessions {
-            return Err(err_session_limit(self.max_sessions));
-        }
         let seed_hash = fnv1a(req.model_id.as_bytes()) ^ unix_now().to_bits();
-        let id = unique_id("ws", seed_hash, |cand| pool.contains_key(cand));
+        let id = unique_id("ws", seed_hash, |cand| pool.sessions.contains_key(cand));
 
         let mut frames = VecDeque::with_capacity(16);
         frames.push_back(("0".to_string(), initial_png.clone()));
@@ -201,8 +240,8 @@ impl WorldSessions {
             predict_reward: mref.model.predict_reward,
             predict_done: mref.model.predict_done,
             created: rfc3339(unix_now()),
-            default_init: req.init,
-            default_seed: req.seed,
+            original_init: req.init,
+            original_seed: req.seed,
             engine: rollout_engine,
             frame_seq: 0,
             current_frame_key: "0".to_string(),
@@ -211,7 +250,9 @@ impl WorldSessions {
             last_used: Instant::now(),
         };
         let api = session.to_api(req.format);
-        pool.insert(id, Arc::new(Mutex::new(session)));
+        pool.sessions.insert(id, Arc::new(Mutex::new(session)));
+        pool.reserved = pool.reserved.saturating_sub(1);
+        slot.committed = true;
         Ok(api)
     }
 
@@ -266,22 +307,20 @@ impl WorldSessions {
         Ok(WorldStepResponse { session_id: s.id.clone(), step, frame, reward, done, latency_ms })
     }
 
-    /// Resets session `id` to its original or a new [`WorldSessionInit`].
+    /// Resets session `id` to its original initializer (when `req.init` is `None`) or a new [`WorldSessionInit`].
     pub fn reset(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> {
         let handle = self.lookup(id)?;
         let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
         s.last_used = Instant::now();
 
-        let init = req.init.unwrap_or_else(|| s.default_init.clone());
-        let seed = req.seed.unwrap_or(s.default_seed);
+        let init = req.init.unwrap_or_else(|| s.original_init.clone());
+        let seed = req.seed.unwrap_or(s.original_seed);
         let target_size = s.engine.model().config().image_size;
         let ctx_len = s.engine.model().config().context_len;
         let frames = resolve_init_frames(&self.datasets, &init, target_size, ctx_len)?;
         let png = encode_png(frames.last().expect("non-empty init frames"))?;
 
         s.engine.reset_frames(&frames, Some(seed)).map_err(world_error)?;
-        s.default_init = init;
-        s.default_seed = seed;
         let key = s.next_key();
         s.cache_frame(key.clone(), png.clone());
         s.current_frame_key = key;
@@ -290,6 +329,9 @@ impl WorldSessions {
     }
 
     /// Runs non-mutating counterfactual branching rollouts from session `id`'s current state.
+    ///
+    /// Staged frames and `frame_seq` are committed to the session only after every branch and
+    /// `restore_state` succeed so an error leaves the session cache untouched.
     pub fn rollout(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> {
         validate_rollout_bounds(&req.branches)?;
         let handle = self.lookup(id)?;
@@ -311,6 +353,12 @@ impl WorldSessions {
         let saved = s.engine.fork_state();
         let start_step = saved.step;
         let shared_seed = req.seed.unwrap_or(saved.seed);
+        let session_id = s.id.clone();
+        let resolution = s.resolution;
+        let predict_reward = s.predict_reward;
+        let predict_done = s.predict_done;
+        let mut next_seq = s.frame_seq;
+        let mut staged_frames: Vec<(String, Vec<u8>)> = Vec::new();
 
         let t0 = Instant::now();
         let run_result: Result<Vec<WorldRolloutBranch>> = (|| {
@@ -321,19 +369,27 @@ impl WorldSessions {
                 s.engine.restore_state(branch_state).map_err(world_error)?;
 
                 let mut frames = Vec::with_capacity(acts.len());
-                let mut rewards = s.predict_reward.then(|| Vec::with_capacity(acts.len()));
-                let mut dones = s.predict_done.then(|| Vec::with_capacity(acts.len()));
+                let mut rewards = predict_reward.then(|| Vec::with_capacity(acts.len()));
+                let mut dones = predict_done.then(|| Vec::with_capacity(acts.len()));
 
                 for (step_offset, act) in acts.iter().enumerate() {
                     let step_out = s.engine.step_with_config(act, &sample_cfg).map_err(world_error)?;
                     let img = step_out.frame_image().map_err(world_error)?;
                     let png = encode_png(&img)?;
-                    let key = s.next_key();
-                    if req.format == WorldStepFormat::Url {
-                        s.cache_frame(key.clone(), png.clone());
-                    }
+                    next_seq += 1;
+                    let key = next_seq.to_string();
                     let frame_idx = start_step + (step_offset as u64) + 1;
-                    frames.push(s.format_frame(frame_idx, &key, &png, req.format));
+                    frames.push(format_session_frame(
+                        &session_id,
+                        resolution,
+                        frame_idx,
+                        &key,
+                        &png,
+                        req.format,
+                    ));
+                    if req.format == WorldStepFormat::Url {
+                        staged_frames.push((key, png));
+                    }
                     if let Some(ref mut rv) = rewards {
                         rv.push(step_out.reward().map_err(world_error)?.unwrap_or(0.0));
                     }
@@ -356,19 +412,31 @@ impl WorldSessions {
         let branches = run_result?;
         restore_res?;
 
+        s.frame_seq = next_seq;
+        for (k, png) in staged_frames {
+            s.cache_frame(k, png);
+        }
+
         Ok(WorldRolloutResponse {
-            session_id: s.id.clone(),
+            session_id,
             start_step,
             branches,
             latency_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }
 
-    /// Serves a cached PNG frame of session `id` by key.
+    /// Serves a cached PNG frame of session `id` by key, always preserving the live current frame.
     pub fn frame(&self, id: &str, key: &str) -> Result<ImageData> {
         let handle = self.lookup(id)?;
         let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
         s.last_used = Instant::now();
+        if key == s.current_frame_key {
+            return Ok(ImageData {
+                content_type: "image/png",
+                bytes: s.current_png.clone(),
+                immutable: true,
+            });
+        }
         let bytes =
             s.frames.iter().rev().find(|(k, _)| k == key).map(|(_, b)| b.clone()).ok_or_else(|| {
                 Error::new(
@@ -383,18 +451,13 @@ impl WorldSessions {
     /// Closes and removes session `id`.
     pub fn delete(&self, id: &str) -> Result<()> {
         let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        pool.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id))
+        pool.sessions.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id))
     }
 
     fn lookup(&self, id: &str) -> Result<Arc<Mutex<LiveSession>>> {
         let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        evict_expired_locked(&mut pool, self.idle_ttl);
-        pool.get(id).cloned().ok_or_else(|| err_session_not_found(id))
-    }
-
-    fn evict_expired(&self) {
-        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        evict_expired_locked(&mut pool, self.idle_ttl);
+        evict_expired_locked(&mut pool.sessions, self.idle_ttl);
+        pool.sessions.get(id).cloned().ok_or_else(|| err_session_not_found(id))
     }
 }
 
@@ -442,7 +505,9 @@ pub fn override_sample_config(
     Ok(cfg)
 }
 
-/// Decodes and validates a base64 PNG frame from [`WorldSessionInit::FrameBase64`].
+/// Decodes and strictly validates a PNG-only base64 frame from [`WorldSessionInit::FrameBase64`],
+/// enforcing dimension and decompressed allocation limits (`400 invalid_body` on invalid/non-PNG
+/// or bomb payloads, `413 payload_too_large` above 4 MiB encoded/decoded bytes).
 pub fn decode_init_base64(png_base64: &str, target_size: [u32; 2]) -> Result<Image> {
     let trimmed = png_base64.trim();
     if trimmed.is_empty() {
@@ -466,9 +531,42 @@ pub fn decode_init_base64(png_base64: &str, target_size: [u32; 2]) -> Result<Ima
             format!("decoded image exceeds maximum size of {MAX_FRAME_BASE64_BYTES} bytes"),
         ));
     }
-    let img = folo_data::decode(&raw).map_err(|e| {
-        Error::new(StatusCode::UNPROCESSABLE_ENTITY, "image_decode_failed", format!("invalid image: {e}"))
-    })?;
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_INIT_PNG_DIM);
+    limits.max_image_height = Some(MAX_INIT_PNG_DIM);
+    limits.max_alloc = Some(MAX_INIT_PNG_ALLOC);
+
+    let bad_png = |e: image::ImageError| {
+        Error::new(StatusCode::BAD_REQUEST, "invalid_body", format!("invalid PNG image: {e}"))
+    };
+    let mut dec = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(&raw), limits.clone())
+        .map_err(bad_png)?;
+    let (w, h) = dec.dimensions();
+    if w == 0 || h == 0 || w > MAX_INIT_PNG_DIM || h > MAX_INIT_PNG_DIM {
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            format!("PNG dimensions {w}x{h} exceed limit {MAX_INIT_PNG_DIM}x{MAX_INIT_PNG_DIM}"),
+        ));
+    }
+    limits.reserve(dec.total_bytes()).map_err(bad_png)?;
+    let rgb_bytes = (w as u64)
+        .checked_mul(h as u64)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| Error::new(StatusCode::BAD_REQUEST, "invalid_body", "PNG dimensions overflow"))?;
+    if rgb_bytes > MAX_INIT_PNG_ALLOC {
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            format!("decoded PNG exceeds maximum allocation of {MAX_INIT_PNG_ALLOC} bytes"),
+        ));
+    }
+    dec.set_limits(limits).map_err(bad_png)?;
+    let rgb = image::DynamicImage::from_decoder(dec).map_err(bad_png)?.into_rgb8();
+    let (width, height) = rgb.dimensions();
+    let img = Image { width, height, data: rgb.into_raw() };
+
     Ok(if [img.width, img.height] == target_size {
         img
     } else {

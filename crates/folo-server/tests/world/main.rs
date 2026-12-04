@@ -1,8 +1,9 @@
 //! End-to-end HTTP + SSE + interactive rollout session tests for `/api/world/*`
 //! covering both `MockStore` and `RealStore` (`TestDir`, CPU, 32x32).
 
-#[path = "common/mod.rs"]
+#[path = "../common/mod.rs"]
 mod common;
+mod regressions;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -289,7 +290,7 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
     assert_eq!(reset.step, 0);
     assert!(reset.frame.url.is_none() && reset.frame.png_base64.is_none());
 
-    // Invalid base64 / invalid image bytes
+    // Invalid base64 / invalid PNG bytes -> 400 invalid_body
     c.err_post(
         "/api/world/sessions",
         json!({ "model_id": "wm_arena", "init": { "kind": "frame_base64", "png_base64": "!!!not-b64!!!" } }),
@@ -300,8 +301,8 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
     c.err_post(
         "/api/world/sessions",
         json!({ "model_id": "wm_arena", "init": { "kind": "frame_base64", "png_base64": BASE64.encode(b"not-a-png") } }),
-        422,
-        "image_decode_failed",
+        400,
+        "invalid_body",
     )
     .await;
 
@@ -560,7 +561,7 @@ async fn real_store_world_end_to_end_cpu() {
     assert_eq!(step2.step, 2);
     assert_eq!(step2.frame.png_base64.as_deref(), Some(expected_b0_f0.as_str()));
 
-    // Reset with frame_base64
+    // Reset with frame_base64, then reset with `init: null` restores original dataset_frame init
     let reset_sess: WorldSession = c
         .post_ok(
             &format!("/api/world/sessions/{}/reset", sess.id),
@@ -573,6 +574,12 @@ async fn real_store_world_end_to_end_cpu() {
     assert_eq!(reset_sess.step, 0);
     let (_, reset_png) = c.bytes(reset_sess.frame.url.as_deref().unwrap()).await;
     assert!(reset_png.starts_with(b"\x89PNG"));
+    assert_ne!(reset_png, init_frame_bytes);
+
+    let restored_orig: WorldSession =
+        c.post_ok(&format!("/api/world/sessions/{}/reset", sess.id), json!({ "format": "url" })).await;
+    let (_, restored_png) = c.bytes(restored_orig.frame.url.as_deref().unwrap()).await;
+    assert_eq!(restored_png, init_frame_bytes, "reset with init: null must restore original initializer");
 
     c.del(&format!("/api/world/sessions/{}", sess.id)).await;
     c.err_get(&format!("/api/world/sessions/{}", sess.id), 404, "world_session_not_found").await;
