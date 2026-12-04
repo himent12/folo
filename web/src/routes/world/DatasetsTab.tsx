@@ -287,14 +287,14 @@ export default function DatasetsTab(props: DatasetsTabProps) {
               <thead>
                 <tr>
                   <th>Name</th>
-                  <th style:width="104px">Env</th>
-                  <th class="r" style:width="96px">Resolution</th>
+                  <th class="hide-sm" style:width="104px">Env</th>
+                  <th class="r hide-sm" style:width="96px">Resolution</th>
                   <th class="hide-md" style:width="136px">Splits</th>
-                  <th class="r" style:width="96px">Episodes</th>
+                  <th class="r" style:width="84px">Episodes</th>
                   <th class="r hide-md" style:width="104px">Frames</th>
                   <th class="hide-lg" style:width="144px">Action space</th>
                   <th class="r hide-lg" style:width="96px">Created</th>
-                  <th class="r" style:width="128px">Actions</th>
+                  <th class="r" style:width="88px">Actions</th>
                 </tr>
               </thead>
             ) : null}
@@ -325,8 +325,8 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                       }}
                     >
                       <td><span class="name">{d().name}</span></td>
-                      <td>{d().env ? <Badge>{d().env}</Badge> : <span class="faint">—</span>}</td>
-                      <td class="r num">{`${d().resolution}×${d().resolution}`}</td>
+                      <td class="hide-sm">{d().env ? <Badge>{d().env}</Badge> : <span class="faint">—</span>}</td>
+                      <td class="r num hide-sm">{`${d().resolution}×${d().resolution}`}</td>
                       <td class="hide-md num muted">{`${d().splits.train} / ${d().splits.val}${d().splits.test ? ` / ${d().splits.test}` : ''}`}</td>
                       <td class="r num">{num(d().episodes)}</td>
                       <td class="r num muted hide-md">{num(d().frames)}</td>
@@ -497,10 +497,10 @@ css`
   .scroll { overflow-x: auto; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
   .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); }
-  .ep-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+  .ep-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
   .ep-pager { display: inline-flex; align-items: center; gap: var(--space-1); }
   .ep-page-num { font-size: var(--type-sm-size); color: var(--text-secondary); padding: 0 var(--space-1); }
-  .ep-pick { min-width: 220px; }
+  .ep-pick { min-width: 220px; max-width: 100%; }
   .inspector { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: var(--space-4); align-items: center; }
   .scrubber-stage { display: grid; place-items: center; padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
   .ep-frame { width: 160px; height: 160px; image-rendering: pixelated; border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-app); }
@@ -511,5 +511,5 @@ css`
   .muted-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .dialog-form { display: flex; flex-direction: column; gap: var(--space-3); }
   .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
-  @media (max-width: 767px) { .inspector { grid-template-columns: minmax(0, 1fr); } .two-col { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 767px) { .inspector { grid-template-columns: minmax(0, 1fr); } .two-col { grid-template-columns: minmax(0, 1fr); } .ep-pick { min-width: 0; width: 100%; } }
 `;

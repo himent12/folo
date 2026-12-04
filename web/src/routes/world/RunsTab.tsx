@@ -369,14 +369,14 @@ export default function RunsTab(props: RunsTabProps) {
               <thead>
                 <tr>
                   <th>Name</th>
-                  <th style:width="112px">Status</th>
+                  <th style:width="104px">Status</th>
                   <th class="hide-md" style:width="120px">Arch</th>
                   <th class="hide-md" style:width="128px">Dataset</th>
-                  <th class="r" style:width="96px">Epoch</th>
-                  <th class="r" style:width="104px">Best PSNR</th>
+                  <th class="r hide-sm" style:width="96px">Epoch</th>
+                  <th class="r hide-sm" style:width="104px">Best PSNR</th>
                   <th class="r hide-lg" style:width="88px">ACS Acc</th>
                   <th class="hide-lg" style:width="144px">Device</th>
-                  <th class="r" style:width="96px">Actions</th>
+                  <th class="r" style:width="64px">Actions</th>
                 </tr>
               </thead>
             ) : null}
@@ -410,8 +410,8 @@ export default function RunsTab(props: RunsTabProps) {
                       <td><StatusBadge plain run={r()} /></td>
                       <td class="hide-md"><Ident value={r().config.arch} /></td>
                       <td class="hide-md muted">{r().dataset_name ?? r().config.dataset_id}</td>
-                      <td class="r num">{`${r().epoch} / ${r().epochs}`}</td>
-                      <td class="r num">{formatPsnr(r().best?.val_psnr_1step)}</td>
+                      <td class="r num hide-sm">{`${r().epoch} / ${r().epochs}`}</td>
+                      <td class="r num hide-sm">{formatPsnr(r().best?.val_psnr_1step)}</td>
                       <td class="r num hide-lg">{r().best ? pct(r().best!.acs_acc, 1) : '—'}</td>
                       <td class="hide-lg muted">{deviceName(r().device)}</td>
                       <td class="r" onclick={(e) => e.stopPropagation()}>
@@ -457,34 +457,36 @@ export default function RunsTab(props: RunsTabProps) {
           <div class="detail-grid">
             {/* Horizon Decay Table */}
             <Panel title="Horizon Decay" meta={latestEpoch.get() ? `epoch ${latestEpoch.get()!.epoch}` : undefined} pad="none">
-              <table class="table dense" aria-label="Autoregressive rollout horizon decay">
-                <thead>
-                  <tr>
-                    <th style:width="80px">Horizon</th>
-                    <th class="r" style:width="96px">PSNR</th>
-                    <th class="r" style:width="80px">SSIM</th>
-                    <th class="r" style:width="88px">MSE</th>
-                    <th class="r" style:width="88px">ΔL1</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {latestEpoch.get()?.rollout.length ? (
-                    <For each={latestEpoch.get()!.rollout} key={(h) => h.horizon}>
-                      {(h) => (
-                        <tr>
-                          <td class="num">{`${h().horizon}-step`}</td>
-                          <td class="r num">{formatPsnr(h().psnr)}</td>
-                          <td class="r num">{num(h().ssim, 3)}</td>
-                          <td class="r num muted">{num(h().mse, 4)}</td>
-                          <td class="r num muted">{num(h().delta_l1, 4)}</td>
-                        </tr>
-                      )}
-                    </For>
-                  ) : (
-                    <TableState cols={5}><p class="muted-note">No validation epochs recorded yet.</p></TableState>
-                  )}
-                </tbody>
-              </table>
+              <div class="scroll">
+                <table class="table dense" aria-label="Autoregressive rollout horizon decay">
+                  <thead>
+                    <tr>
+                      <th style:width="80px">Horizon</th>
+                      <th class="r" style:width="96px">PSNR</th>
+                      <th class="r" style:width="80px">SSIM</th>
+                      <th class="r hide-sm" style:width="88px">MSE</th>
+                      <th class="r hide-sm" style:width="88px">ΔL1</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {latestEpoch.get()?.rollout.length ? (
+                      <For each={latestEpoch.get()!.rollout} key={(h) => h.horizon}>
+                        {(h) => (
+                          <tr>
+                            <td class="num">{`${h().horizon}-step`}</td>
+                            <td class="r num">{formatPsnr(h().psnr)}</td>
+                            <td class="r num">{num(h().ssim, 3)}</td>
+                            <td class="r num muted hide-sm">{num(h().mse, 4)}</td>
+                            <td class="r num muted hide-sm">{num(h().delta_l1, 4)}</td>
+                          </tr>
+                        )}
+                      </For>
+                    ) : (
+                      <TableState cols={5}><p class="muted-note">No validation epochs recorded yet.</p></TableState>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </Panel>
 
             {/* Epoch Rollout Filmstrip Samples */}

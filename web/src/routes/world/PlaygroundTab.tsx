@@ -488,7 +488,7 @@ css`
   .world-pg { display: flex; flex-direction: column; gap: var(--space-4); }
   .pg-grid { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: var(--space-4); align-items: start; }
   .stage-col, .rail-col { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
-  .stage-acts { display: flex; align-items: center; gap: var(--space-2); }
+  .stage-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
   .phase-note { margin-bottom: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .canvas-well { display: grid; place-items: center; padding: var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
   .canvas-well.split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
@@ -512,7 +512,7 @@ css`
   .kbd-toggle { padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
   .cont-controls { display: flex; flex-direction: column; gap: var(--space-3); }
   .muted-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .cf-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+  .cf-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
   .cf-body { display: flex; flex-direction: column; gap: var(--space-3); }
   .cf-picker { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
   .cf-label { font-size: var(--type-sm-size); color: var(--text-secondary); font-weight: var(--weight-medium); }

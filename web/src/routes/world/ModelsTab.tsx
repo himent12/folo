@@ -167,13 +167,13 @@ export default function ModelsTab(props: ModelsTabProps) {
               <thead>
                 <tr>
                   <th>Model</th>
-                  <th style:width="112px">Arch</th>
+                  <th class="hide-sm" style:width="112px">Arch</th>
                   <th class="hide-md" style:width="120px">Res · Ctx</th>
                   <th class="hide-lg" style:width="128px">Sampler</th>
                   <th class="hide-lg" style:width="72px">Dtype</th>
                   <th class="r hide-md" style:width="128px">Params · Size</th>
-                  <th class="r" style:width="160px">PSNR · ACS · FPS</th>
-                  <th class="r" style:width="240px">Actions</th>
+                  <th class="r hide-sm" style:width="160px">PSNR · ACS · FPS</th>
+                  <th class="r col-acts">Actions</th>
                 </tr>
               </thead>
             ) : null}
@@ -205,12 +205,12 @@ export default function ModelsTab(props: ModelsTabProps) {
                         }}
                       >
                         <td><span class="name">{m().name}</span></td>
-                        <td><Ident value={m().arch} /></td>
+                        <td class="hide-sm"><Ident value={m().arch} /></td>
                         <td class="hide-md num muted">{`${m().imgsz}px · ${m().context_frames}f`}</td>
                         <td class="hide-lg muted">{`${m().solver} · ${m().denoise_steps}s`}</td>
                         <td class="hide-lg">{m().precision ? <Badge mono>{m().precision}</Badge> : <span class="faint">—</span>}</td>
                         <td class="r hide-md num muted">{`${compact(m().params)} · ${bytes(m().bytes, prefs.units)}`}</td>
-                        <td class="r num">
+                        <td class="r num hide-sm">
                           {ev() ? `${formatPsnr(ev()!.psnr_1step)} · ${pct(ev()!.acs_acc, 0)} · ${num(ev()!.fps, 0)}` : '—'}
                         </td>
                         <td class="r" onclick={(e) => e.stopPropagation()}>
@@ -218,24 +218,26 @@ export default function ModelsTab(props: ModelsTabProps) {
                             <Button size="sm" variant="primary" icon={Play} onclick={() => props.onOpenPlayground(m().id)}>
                               Playground
                             </Button>
-                            <Button
-                              size="sm"
-                              icon={Gauge}
-                              loading={evalBusyId.get() === m().id}
-                              onclick={() => void runEval(m())}
-                            >
-                              Evaluate
-                            </Button>
-                            <Button size="sm" variant="ghost" icon={Upload} aria-label={`Export ${m().name}`} onclick={() => openExport(m())} />
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={Download}
-                              aria-label={`Download ${m().name} weights`}
-                              disabled={hub.mode === 'mock'}
-                              title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}
-                              href={hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(m().id)}
-                            />
+                            <span class="row-extra">
+                              <Button
+                                size="sm"
+                                icon={Gauge}
+                                loading={evalBusyId.get() === m().id}
+                                onclick={() => void runEval(m())}
+                              >
+                                Evaluate
+                              </Button>
+                              <Button size="sm" variant="ghost" icon={Upload} aria-label={`Export ${m().name}`} onclick={() => openExport(m())} />
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={Download}
+                                aria-label={`Download ${m().name} weights`}
+                                disabled={hub.mode === 'mock'}
+                                title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}
+                                href={hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(m().id)}
+                              />
+                            </span>
                             <Button size="sm" variant="ghost" icon={Trash2} aria-label={`Delete ${m().name}`} onclick={() => void removeModel(m())} />
                           </div>
                         </td>
@@ -275,32 +277,34 @@ export default function ModelsTab(props: ModelsTabProps) {
                 <Stat label="Reward MAE" value={selectedReport.get()!.reward_mae !== null ? num(selectedReport.get()!.reward_mae, 3) : '—'} sub={selectedReport.get()!.done_f1 !== null ? `Done F1 ${num(selectedReport.get()!.done_f1, 3)}` : undefined} />
               </KpiStrip>
 
-              <table class="table dense" aria-label="Evaluation rollout horizon decay">
-                <thead>
-                  <tr>
-                    <th style:width="104px">Horizon</th>
-                    <th class="r" style:width="112px">PSNR</th>
-                    <th class="r" style:width="96px">SSIM</th>
-                    <th class="r" style:width="104px">MSE</th>
-                    <th class="r" style:width="104px">ΔL1</th>
-                    <th class="rest"></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={selectedReport.get()!.rollout} key={(h) => h.horizon}>
-                    {(h) => (
-                      <tr>
-                        <td class="num">{`${h().horizon}-step`}</td>
-                        <td class="r num">{formatPsnr(h().psnr)}</td>
-                        <td class="r num">{num(h().ssim, 3)}</td>
-                        <td class="r num muted">{num(h().mse, 4)}</td>
-                        <td class="r num muted">{num(h().delta_l1, 4)}</td>
-                        <td class="rest"></td>
-                      </tr>
-                    )}
-                  </For>
-                </tbody>
-              </table>
+              <div class="scroll">
+                <table class="table dense" aria-label="Evaluation rollout horizon decay">
+                  <thead>
+                    <tr>
+                      <th style:width="88px">Horizon</th>
+                      <th class="r" style:width="96px">PSNR</th>
+                      <th class="r" style:width="84px">SSIM</th>
+                      <th class="r hide-sm" style:width="96px">MSE</th>
+                      <th class="r hide-sm" style:width="96px">ΔL1</th>
+                      <th class="rest hide-sm"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={selectedReport.get()!.rollout} key={(h) => h.horizon}>
+                      {(h) => (
+                        <tr>
+                          <td class="num">{`${h().horizon}-step`}</td>
+                          <td class="r num">{formatPsnr(h().psnr)}</td>
+                          <td class="r num">{num(h().ssim, 3)}</td>
+                          <td class="r num muted hide-sm">{num(h().mse, 4)}</td>
+                          <td class="r num muted hide-sm">{num(h().delta_l1, 4)}</td>
+                          <td class="rest hide-sm"></td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              </div>
             </div>
           ) : (
             <p class="muted-note">Run Evaluate to measure 1-step PSNR, action-conditioning sensitivity, interactive FPS, and autoregressive horizon decay.</p>
@@ -340,10 +344,12 @@ css`
   .world-models { display: flex; flex-direction: column; gap: var(--space-4); }
   .scroll { overflow-x: auto; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
-  .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; }
-  .eval-report { display: flex; flex-direction: column; gap: var(--space-4); }
+  .col-acts { width: 296px; }
+  .row-acts, .row-extra { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; flex-shrink: 0; }
+  .eval-report { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
   .muted-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .export-body { display: flex; flex-direction: column; gap: var(--space-3); }
   .export-res { padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); display: flex; flex-direction: column; gap: var(--space-1); }
   .err-msg { font-size: var(--type-sm-size); color: var(--danger-text); }
+  @media (max-width: 767px) { .col-acts { width: auto; } .row-extra { display: none; } }
 `;
