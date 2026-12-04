@@ -1,9 +1,10 @@
 # FOLO
-> FOLO Only Looks Once: a from-scratch Rust vision framework. It has its own tensors, autograd, CPU kernels and
-> wgpu/WGSL GPU kernels, a YOLO-style detector (folo-n/s/m/l/x), and training, evaluation and export. It ships one
+> Forecast Outcomes, Look Once: a from-scratch Rust vision and world-model framework. It has its own tensors, autograd,
+> CPU kernels and wgpu/WGSL GPU kernels, YOLO-style object detectors (`folo-n/s/m/l/x`, `folo2-n/s/m/l/x`),
+> action-conditioned Rectified Flow world models (`folo-world-n/s/m`), and training, evaluation and export. It ships one
 > `folo` CLI (every command supports `--json`, with stable exit codes), an HTTP + SSE API (`folo serve`), an MCP
-> server for agents (`folo mcp`), the FOLO Studio web app, the FOLO Desktop native app, and in-browser inference
-> (wasm + WebGPU). Status: v0.1, early. COCO-pretrained weights are published and download over HTTPS (`folo weights
+> server for agents (`folo mcp`), the FOLO Studio web app, the FOLO Desktop native app, and in-browser inference and
+> world rollouts (wasm + WebGPU). Status: v0.1, early. COCO-pretrained weights are published and download over HTTPS (`folo weights
 > pull folo-s-coco`, folo-s, val2017 AP 0.416; `folo weights pull folo-n-coco-v5`, folo-n, AP 0.370). Build from source
 > (README, Install); prebuilt Windows and Linux installers apply once a tagged binary release is published.
 
@@ -21,7 +22,8 @@ Fastest path for an agent:
   stop_bench_entry and compare_bench_entries (head-to-head score, axis, accuracy, speed, and condition deltas), and
   for world models world_synth, world_datasets, world_train, world_runs, world_eval, world_models,
   world_session_open, world_step and world_rollout (non-mutating counterfactual MPC lookahead).
-- **CLI:** `folo <command> --json`. stdout is then JSON Lines only. Errors end with
+- **CLI:** `folo <command> --json`. stdout is then JSON Lines only (except `folo mcp`, which reserves stdout for MCP,
+  and `--help` / `--version`, which stay plain text). Errors end with
   `{"error":{"code","message","hint"}}`. Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 not implemented or
   not supported on this machine.
 - **Discovery:** `folo describe --json` prints every command, argument and default, plus every MCP tool's input and
@@ -29,9 +31,10 @@ Fastest path for an agent:
 - **From a checkout:** `cargo folo ...` (an alias for `cargo run --release -p folo-cli -- ...`).
 
 ## Start here
-- [README](README.md): what FOLO is and the end-to-end workflow, the speed and accuracy charts against Ultralytics
-  yolo26n, quickstart, Studio and Desktop, agent setup (Claude Code / Codex / Antigravity; JSON configs in docs/MCP.md),
-  architecture at a glance, where each folder is, and project status
+- [README](README.md): what FOLO is (Forecast Outcomes, Look Once), speed and accuracy charts against Ultralytics
+  yolo26n, interactive flow world models (`folo-world`), quickstart for detection and world models, Studio and Desktop,
+  agent setup (Claude Code / Codex / Antigravity; JSON configs in docs/MCP.md), architecture at a glance, where each
+  folder is, and project status
 - [Docs index](docs/README.md): every doc in docs/, grouped by task (use FOLO, drive it from an agent, the apps, the
   internals, measuring, contributing), and a reading order for a new contributor
 - [Quickstart](docs/QUICKSTART.md): the longer walkthrough. It covers building, synthetic data, training on your
@@ -46,7 +49,7 @@ Fastest path for an agent:
   the prompts train_on_folder, label_folder and diagnose_run, and the errors: `isError` results whose text is
   `{code, message, hint}`
 - [CLI](docs/CLI.md): every `folo` command (serve, describe, doctor, train, stop, val, predict, export, quantize,
-  bench, dataset synth|stats|check|convert|split|merge|filter, weights, cloud, label, mcp), its flags and its --json records, plus the
+  bench, dataset synth|stats|check|convert|split|merge|filter, weights, cloud, label, world, mcp), its flags and its --json records, plus the
   error and exit-code conventions
 
 ## Reference

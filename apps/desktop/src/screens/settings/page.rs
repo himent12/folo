@@ -197,7 +197,7 @@ impl FoloApp {
                             .med()
                             .child(format!("FOLO Desktop {}", env!("CARGO_PKG_VERSION"))),
                     )
-                    .child(sm(t.text_tertiary, "FOLO Only Looks Once · folo-ui · MIT OR Apache-2.0")),
+                    .child(sm(t.text_tertiary, "Forecast Outcomes, Look Once · folo-ui · MIT OR Apache-2.0")),
             ),
         );
         let body = vstack(16.)

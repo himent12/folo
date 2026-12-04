@@ -36,10 +36,11 @@
   padding: var(--space-5); border: var(--size-hairline) solid var(--line-default); border-radius: var(--radius-lg);
   background: var(--bg-raised); color: var(--text-secondary); font-size: var(--type-md-size); line-height: 22px;
 }
-.feature strong {
+.feature > strong:first-child, .feature > p:first-child > strong:first-child {
   display: block; margin-bottom: var(--space-2); color: var(--text-primary);
   font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold);
 }
+.feature strong { color: var(--text-primary); font-weight: var(--weight-medium); }
 .feature code { padding: 0 var(--space-0-5); border-radius: var(--radius-xs); background: var(--bg-active); color: var(--text-primary); font-family: var(--font-mono); font-size: 0.86em; }
 
 .l-section { margin-top: var(--space-16); padding-top: var(--space-12); border-top: var(--size-hairline) solid var(--line-subtle); }

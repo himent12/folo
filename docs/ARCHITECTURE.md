@@ -1,8 +1,9 @@
 # FOLO architecture
 
-FOLO ("**F**OLO **O**nly **L**ooks **O**nce" — a play on YOLO) is a vision framework written from scratch in Rust: a
-tensor engine with autograd, CPU and GPU kernels, neural-network layers, a YOLO-style real-time object detector, a
-training and evaluation pipeline, a server, a CLI, a web studio and a native desktop app on its own UI framework.
+FOLO ("**F**orecast **O**utcomes, **L**ook **O**nce") is a vision and world-model framework written from scratch in
+Rust: a tensor engine with autograd, CPU and GPU kernels, neural-network layers, YOLO-style real-time object detectors,
+action-conditioned Rectified Flow world models, training and evaluation pipelines, a server, a CLI, a web studio and a
+native desktop app on its own UI framework.
 This file is the map: how the parts fit, how a request travels through them and which files to open for a change.
 Each crate's details are in its deep-dive doc and its README, linked from [The crates](#the-crates).
 

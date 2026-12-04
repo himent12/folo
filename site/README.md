@@ -22,9 +22,9 @@ npm run shoot      # screenshots of the built site into site/shots (installed Ch
   `agent-cookbook/`, `examples/shapes/README.md` → `examples/shapes/`). The sidebar groups and labels are in
   `scripts/config.ts` (`NAV`); a doc missing from `NAV` fails the build.
 - **Landing page.** Built from `README.md` by heading: the pitch and highlights, "Why FOLO: the numbers" (the headline
-  comparison, whose every number comes from docs/BENCHMARKS.md), the quickstart, Studio and Desktop with their
-  screenshots, agent setup, the docs index (with the README's docs table as blurbs) and project status. Renaming one
-  of those README headings fails the build rather than silently dropping a section.
+  comparison, whose every number comes from docs/BENCHMARKS.md), "World models", the quickstart, Studio and Desktop
+  with their screenshots, agent setup, the docs index (with the README's docs table as blurbs) and project status.
+  Renaming one of those README headings fails the build rather than silently dropping a section.
 - **Links.** Relative links are written for GitHub (`../docs/CLI.md#onnx-export`). The generator resolves each one
   against the repository: a page becomes its site URL and its `#anchor` is checked against that page's headings
   (GitHub-style ids, github-slugger); any other existing file or folder links to GitHub; anything else is an error.

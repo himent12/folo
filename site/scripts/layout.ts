@@ -44,7 +44,7 @@ export function toc(headings: Heading[]): string {
 
 export function shell(p: ShellPage): string {
   const { dark: darkBg, light: lightBg } = themeColors(), root = relUrl(p.slug, '');
-  const title = p.slug === '' ? `${SITE_NAME}: FOLO Only Looks Once` : `${p.title} · ${SITE_NAME}`;
+  const title = p.slug === '' ? `${SITE_NAME}: Forecast Outcomes, Look Once` : `${p.title} · ${SITE_NAME}`;
   return `<!doctype html>
 <html lang="en">
 <head>
