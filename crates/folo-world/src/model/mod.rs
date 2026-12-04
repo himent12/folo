@@ -38,7 +38,9 @@ pub trait WorldModel: Module {
     /// - `context`: `[B, 3 * L, H, W]` stacked context frames in `[-1, 1]`.
     /// - `t`: `[B]` or `[B, 1]` flow time in `[0, 1]`.
     /// - `tau`: `[B]` or `[B, 1]` context noise level in `[0, 1]`.
-    /// - `action`: `[B]` (`U32` or `I64`) for discrete actions, or `[B, A]` float for continuous actions.
+    /// - `action`: `[B]` (`U32` or `I64`, with null index `num_actions` for CFG) for discrete actions, or
+    ///   `[B, A]` (implicitly conditioned) / `[B, A + 1]` (explicit trailing conditioning flag `1.0` real /
+    ///   `0.0` null for CFG) float for continuous actions.
     fn predict_velocity(
         &self,
         x_t: &Tensor,

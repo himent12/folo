@@ -156,7 +156,8 @@ pub enum WorldActionConfig {
         /// Number of valid discrete actions (`>= 1`).
         num_actions: usize,
     },
-    /// Continuous action vectors of fixed dimension `dim` (zero vector acts as null token for CFG).
+    /// Continuous action vectors of fixed dimension `dim` (an extra trailing conditioning flag `1.0` real /
+    /// `0.0` null keeps genuine zero actions distinct from CFG dropout).
     Continuous {
         /// Continuous action dimension (`>= 1`).
         dim: usize,
@@ -299,6 +300,18 @@ impl WorldModelConfig {
     pub fn with_max_grid_hw(mut self, max_grid_hw: usize) -> Self {
         self.max_grid_hw = max_grid_hw;
         self
+    }
+
+    /// True if `self` and `other` define identical architecture, tensors, and conditioning (ignoring the
+    /// runtime-only `grad_checkpoint` toggle).
+    pub fn same_architecture(&self, other: &Self) -> bool {
+        self.scale == other.scale
+            && self.context_len == other.context_len
+            && self.image_size == other.image_size
+            && self.action == other.action
+            && self.predict_reward_done == other.predict_reward_done
+            && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
+            && self.max_grid_hw == other.max_grid_hw
     }
 
     /// Validate all configuration invariants.

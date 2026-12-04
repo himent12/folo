@@ -51,8 +51,10 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   during forward) plus two-layer GELU MLPs, summed with the action encoder:
   - *Discrete:* `Embedding(num_actions + 1, cond_dim)` initialised at `std = 0.5` to match sinusoidal
     MLP scale; index `num_actions` is the classifier-free guidance (CFG) null token.
-  - *Continuous:* `Linear(dim, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`; the zero vector acts
-    as the CFG null action.
+  - *Continuous:* `Linear(dim + 1, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`; a trailing
+    conditioning-present flag (`1.0` for real actions, `0.0` for unconditional CFG dropout) keeps genuine
+    zero actions distinct from dropped conditioning. Callers may pass either `[B, dim]` (implicitly
+    conditioned) or `[B, dim + 1]` (explicit `[action, cond_flag]`).
   The sum passes through a 2-layer GELU fusion MLP to produce `cond [B, cond_dim]`.
 - **AdaGN residual blocks (`AdaGnResBlock`):**
   `GroupNorm -> GELU -> Conv3x3 -> GroupNorm -> FiLM(AdaGN, zero-init) -> GELU -> Conv3x3 + skip`
@@ -99,7 +101,8 @@ Given clean target frame `x1 [B, 3, H, W]` and stacked context `c [B, 3 * L, H, 
    `c_tilde = (1 - tau) * c + tau * eps_c`; otherwise `tau = 0`. Conditioning on `tau` prevents
    autoregressive rollout drift when predicted frames replace ground-truth frames.
 4. **CFG action dropout:** With probability `cfg_drop_prob` (default `0.1`), replace the discrete
-   action with the null token `num_actions` (or zero out continuous action vectors).
+   action with the null token `num_actions` (or zero out continuous action coordinates and set the trailing
+   conditioning flag to `0.0`, keeping real zero actions distinct).
 5. **Losses (computed in `F32` with autocast disabled):**
    - Velocity MSE: `mean((v_pred - v*)^2)`
    - Optional symlog reward MSE: `reward_loss_weight * mean((r_pred - symlog(r_target))^2)`

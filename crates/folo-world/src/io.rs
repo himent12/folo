@@ -111,7 +111,7 @@ impl WorldWeightsMeta {
 
 fn check_meta_matches_model(model: &FlowWorldModel, meta: &WorldWeightsMeta) -> Result<()> {
     meta.validate()?;
-    if meta.model != *model.config() {
+    if !meta.model.same_architecture(model.config()) {
         return Err(WorldError::Invalid(format!(
             "WorldWeightsMeta model config {:?} does not match actual model config {:?}",
             meta.model,
@@ -232,6 +232,8 @@ mod native {
         pub epoch: u64,
         /// Best-epoch tracking (`folo.best`).
         pub best: BestState,
+        /// Whether `best.fitness` came from validation PSNR (`true`) rather than negative train loss (`false`).
+        pub best_from_val: bool,
         /// Serialised training config (`folo.train`).
         pub train_config: &'a serde_json::Value,
         /// Optional latest metrics (`folo.metrics`).
@@ -245,6 +247,10 @@ mod native {
         if let Some(scaler) = parts.scaler {
             cm.extra.insert("folo.amp".into(), scaler.to_json());
         }
+        cm.extra.insert(
+            "folo.world.best_from_val".into(),
+            if parts.best_from_val { "true" } else { "false" }.into(),
+        );
         let nn_parts = CheckpointParts {
             model: parts.model,
             ema: parts.ema,
@@ -267,6 +273,8 @@ mod native {
         pub resumed: Resumed,
         /// Optional restored [`GradScaler`] if `folo.amp` was present in the checkpoint.
         pub scaler: Option<GradScaler>,
+        /// Saved provenance of `resumed.best.fitness` (`Some(true)` = validation PSNR, `Some(false)` = train loss).
+        pub best_from_val: Option<bool>,
     }
 
     /// Open a world checkpoint and restore `model`, `optimizer`, optional `ema`, `schedule`, `rng`, and
@@ -289,7 +297,7 @@ mod native {
             .ok_or_else(|| WorldError::Invalid("world checkpoint is missing CustomMetadata".into()))?;
         let meta: WorldWeightsMeta = cm.parse_config()?;
         meta.validate()?;
-        if meta.model != *model.config() {
+        if !meta.model.same_architecture(model.config()) {
             return Err(WorldError::Invalid(format!(
                 "checkpoint model config {:?} does not match target model config {:?}",
                 meta.model,
@@ -297,8 +305,18 @@ mod native {
             )));
         }
         let scaler = cm.extra.get("folo.amp").map(|s| GradScaler::from_json(s)).transpose()?;
+        let best_from_val = match cm.extra.get("folo.world.best_from_val").map(String::as_str) {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            Some(other) => {
+                return Err(WorldError::Invalid(format!(
+                    "invalid folo.world.best_from_val metadata value {other:?}"
+                )));
+            }
+            None => None,
+        };
         let resumed = file.resume(model, optimizer, ema)?;
-        Ok(WorldResumed { meta, resumed, scaler })
+        Ok(WorldResumed { meta, resumed, scaler, best_from_val })
     }
 
     /// Inspect only the [`WorldWeightsMeta`] of a world `.folo` file without building or loading weights.

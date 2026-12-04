@@ -340,4 +340,71 @@ fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot
     let step = engine.step(&Action::Discrete(0)).unwrap();
     assert!(step.reward().unwrap().is_none(), "done-only model must leave reward slot None");
     assert_eq!(step.done().unwrap(), Some(folo_data::world::DoneFlag::Terminated));
+
+    // Custom 3-channel, 1x spatial-downsample codec must NOT be bypassed by `RolloutEngine` (only
+    // `PixelIdentityCodec` opts into `is_pixel_identity() == true`).
+    struct InvertColorCodec;
+    impl SpatialCodec for InvertColorCodec {
+        fn latent_channels(&self) -> usize {
+            3
+        }
+        fn spatial_downsample(&self) -> usize {
+            1
+        }
+        fn encode(&self, pixels: &Tensor) -> folo_world::Result<Tensor> {
+            // Invert pixels: `1.0 - pixels` mapped into `[-1, 1]`.
+            Ok(pixels.mul_scalar(-2.0)?.add_scalar(1.0)?)
+        }
+        fn decode(&self, latents: &Tensor) -> folo_world::Result<Tensor> {
+            // Invert back: `(1.0 - latents) * 0.5`.
+            Ok(latents.clamp(-1.0, 1.0)?.mul_scalar(-0.5)?.add_scalar(0.5)?)
+        }
+    }
+    static INVERT_CODEC: InvertColorCodec = InvertColorCodec;
+    struct CustomCodecCopyModel {
+        cfg: WorldModelConfig,
+    }
+    impl Module for CustomCodecCopyModel {}
+    impl WorldModel for CustomCodecCopyModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn codec(&self) -> &dyn SpatialCodec {
+            &INVERT_CODEC
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            context: &Tensor,
+            _t: &Tensor,
+            _tau: &Tensor,
+            _action: &Tensor,
+        ) -> folo_world::Result<folo_world::VelocityOutput> {
+            // Exact 1-step Euler flow from `x_t` to the last context latent (`c_last - x_t`).
+            let c_last = context.narrow(1, 3 * (self.cfg.context_len - 1), 3)?;
+            Ok(folo_world::VelocityOutput { velocity: c_last.sub(x_t)?, reward: None, done_logits: None })
+        }
+    }
+    let cc_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 2 },
+    );
+    let mut cc_engine =
+        RolloutEngine::new(CustomCodecCopyModel { cfg: cc_cfg }, SampleConfig::new(OdeSolver::Euler, 1), 3)
+            .unwrap();
+    let white = Image::new(16, 16, [255, 255, 255]);
+    cc_engine.reset_frames(&[white.clone(), white.clone()], Some(3)).unwrap();
+    // Under InvertColorCodec, white `[1.0]` encodes to latent `-1.0` (whereas PixelIdentityCodec gives `+1.0`).
+    let latent_vals = cc_engine.state().context.to_vec::<f32>().unwrap();
+    assert!(
+        latent_vals.iter().all(|&v| (v + 1.0).abs() < 1e-4),
+        "custom 3ch 1x codec::encode must be called on reset_frames (got {})",
+        latent_vals[0]
+    );
+    // And decode inverts `-1.0` back to white `[255, 255, 255]`!
+    let cc_step = cc_engine.step(&Action::Discrete(0)).unwrap();
+    let decoded = cc_step.frame_image().unwrap();
+    assert!(decoded.data.iter().all(|&b| b == 255), "custom 3ch 1x codec::decode must recover white pixels");
 }

@@ -23,6 +23,12 @@ pub trait SpatialCodec: Send + Sync {
 
     /// Decode latents `[B, C_z, H / s, W / s]` back into RGB pixels `[B, 3, H, W]` in `[0, 1]`.
     fn decode(&self, latents: &Tensor) -> Result<Tensor>;
+
+    /// True ONLY when this codec is the linear `[0, 1] <-> [-1, 1]` pixel identity transform
+    /// ([`PixelIdentityCodec`]), allowing callers to skip redundant rescale passes.
+    fn is_pixel_identity(&self) -> bool {
+        false
+    }
 }
 
 /// Identity spatial codec mapping `[0, 1]` RGB pixels linearly to `[-1, 1]` and back.
@@ -39,6 +45,10 @@ impl SpatialCodec for PixelIdentityCodec {
 
     fn spatial_downsample(&self) -> usize {
         1
+    }
+
+    fn is_pixel_identity(&self) -> bool {
+        true
     }
 
     fn encode(&self, pixels: &Tensor) -> Result<Tensor> {

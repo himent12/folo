@@ -82,6 +82,9 @@ impl WorldTrainer {
     ) -> Result<Self> {
         cfg.validate()?;
         validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
+        if let Some(ref vds) = val_ds {
+            validate_dataset_action_compat(&cfg.model.action, vds.action_space())?;
+        }
         let train_has_rewards = train_ds.has_rewards();
         let train_has_dones = train_ds.has_dones();
         let loader = build_sequence_loader(train_ds.clone(), &cfg)?;
@@ -188,13 +191,16 @@ impl WorldTrainer {
         }
 
         trainer.meta = resumed.meta;
+        trainer.meta.model.grad_checkpoint = trainer.cfg.model.grad_checkpoint;
         trainer.schedule = resumed.resumed.schedule;
         trainer.rng = resumed.resumed.rng;
         trainer.start_epoch = resumed.resumed.epoch as u32;
         trainer.best = resumed.resumed.best;
-        trainer.best_from_val = trainer.val_ds.is_some()
-            && trainer.cfg.eval_every > 0
-            && trainer.best.fitness.is_some_and(|v| v >= 0.0);
+        trainer.best_from_val = resumed.best_from_val.unwrap_or_else(|| {
+            trainer.val_ds.is_some()
+                && trainer.cfg.eval_every > 0
+                && trainer.best.fitness.is_some_and(|v| v >= 0.0)
+        });
         trainer.model.train();
         Ok(trainer)
     }
@@ -273,6 +279,7 @@ impl WorldTrainer {
             rng: &self.rng,
             epoch,
             best: self.best,
+            best_from_val: self.best_from_val,
             train_config: &train_json,
             metrics: None,
         };
@@ -634,11 +641,7 @@ fn validate_dataset_action_compat(
 }
 
 fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfig) -> Result<()> {
-    let mut saved_model = saved.model.clone();
-    let mut cur_model = cur.model.clone();
-    saved_model.grad_checkpoint = false;
-    cur_model.grad_checkpoint = false;
-    if saved_model != cur_model {
+    if !saved.model.same_architecture(&cur.model) {
         return Err(WorldError::Invalid(format!(
             "cannot resume: model config {:?} does not match saved checkpoint {:?}",
             cur.model, saved.model

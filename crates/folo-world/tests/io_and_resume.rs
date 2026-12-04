@@ -352,6 +352,39 @@ fn round1_review_regressions_resize_resume_validation_f32_nan_missing_labels_and
     bad_amp.amp = true;
     assert!(WorldTrainer::resume(&ckpt, bad_amp, ds64_no_rd.clone(), None).is_err());
 
+    // 3b. Resuming with `model.grad_checkpoint` toggled AND `val_ds = None` / `eval_every = 0` must
+    //     succeed, preserve `best_val_psnr` provenance from the checkpoint, and save a new checkpoint cleanly.
+    let mut toggled_ckpt_cfg = train_cfg.clone();
+    toggled_ckpt_cfg.model.grad_checkpoint = true;
+    toggled_ckpt_cfg.epochs = 2;
+    toggled_ckpt_cfg.eval_every = 0;
+    toggled_ckpt_cfg.save_dir = Some(dir.join("resize-run-resumed"));
+    let mut t_resumed = WorldTrainer::resume(&ckpt, toggled_ckpt_cfg, ds64_no_rd.clone(), None).unwrap();
+    let res_sum = t_resumed.train().unwrap();
+    assert_eq!(res_sum.epochs_completed, 2);
+    assert_eq!(
+        res_sum.best_val_psnr, summary.best_val_psnr,
+        "resuming without val_ds must preserve saved validation PSNR provenance"
+    );
+    assert!(dir.join("resize-run-resumed").join("weights").join("last.folo").is_file());
+
+    // 3c. Eager `val_ds` action-space validation in `WorldTrainer::new`.
+    let bad_val_ds = Arc::new(InMemoryWorldDataset {
+        split: Split::Val,
+        action_space: folo_data::world::ActionSpace::Continuous {
+            dim: 2,
+            low: vec![-1.0, -1.0],
+            high: vec![1.0, 1.0],
+            names: vec!["x".into(), "y".into()],
+        },
+        fps: 15.0,
+        resolution: [32, 32],
+        has_rewards: false,
+        has_dones: false,
+        episodes: Vec::new(),
+    });
+    assert!(WorldTrainer::new(train_cfg, ds64_no_rd, Some(bad_val_ds)).is_err());
+
     // 4. Non-finite F32 batch must NOT corrupt live weights, EMA, or advance optimizer step count.
     let ds32 = synth_arena_dataset(1, 6, 23);
     let f32_cfg = WorldTrainConfig {

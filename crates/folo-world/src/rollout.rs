@@ -85,7 +85,7 @@ pub struct RolloutEngine<W: WorldModel> {
     sample_cfg: SampleConfig,
     state: RolloutState,
     plans: ForwardPlans,
-    slot_masks: HashMap<[u64; 7], u8>,
+    slot_masks: HashMap<([u64; 7], usize, usize), u8>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -183,8 +183,8 @@ impl<W: WorldModel> RolloutEngine<W> {
         let ds = codec.spatial_downsample();
         let ctx_rgb =
             images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
-        let ctx = if c_z == 3 && ds == 1 {
-            // Fast path for `PixelIdentityCodec` (already `[-1, 1]` matching `encode(pixels_01)`).
+        let ctx = if codec.is_pixel_identity() {
+            // Fast path exclusively for `PixelIdentityCodec` (already `[-1, 1]` matching `encode(pixels_01)`).
             ctx_rgb
         } else {
             let [w, h] = cfg.image_size;
@@ -280,8 +280,7 @@ impl<W: WorldModel> RolloutEngine<W> {
             let (_, _, h, w) = self.state.context.dims4()?;
             let codec = self.model.codec();
             let c_z = codec.latent_channels();
-            let ds = codec.spatial_downsample();
-            let is_pixel_identity = c_z == 3 && ds == 1;
+            let is_pixel_identity = codec.is_pixel_identity();
 
             let mut step_rng =
                 Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.rng_counter, 0x574F_524C]));
@@ -300,6 +299,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 context_len as u64,
                 u64::from(has_rd),
             ];
+            let slot_key = (plan_key, h, w);
 
             let externals = &self.externals;
             let list_ext = |f: &mut dyn FnMut(&Tensor)| {
@@ -352,10 +352,10 @@ impl<W: WorldModel> RolloutEngine<W> {
 
             let slot_mask = match recorded_mask.get() {
                 Some(m) => {
-                    self.slot_masks.insert(plan_key, m);
+                    self.slot_masks.insert(slot_key, m);
                     m
                 }
-                None => self.slot_masks.get(&plan_key).copied().ok_or_else(|| {
+                None => self.slot_masks.get(&slot_key).copied().ok_or_else(|| {
                     WorldError::Invalid(
                         "RolloutEngine: missing cached output slot mask for replayed plan".into(),
                     )
