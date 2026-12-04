@@ -1,6 +1,7 @@
 //! The [`Module`] trait (named parameters/buffers, train/eval mode, traversal), [`Forward`], and [`Layer`].
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::{DType, Device, Tensor};
@@ -217,6 +218,28 @@ pub trait Forward {
 /// A [`Module`] that is also a [`Forward`] (element type of [`crate::Sequential`]).
 pub trait Layer: Module + Forward {}
 impl<T: Module + Forward> Layer for T {}
+
+/// Activation-checkpoint a closure over `module` and `inputs` via [`folo_core::checkpoint`].
+///
+/// Automatically collects all unique leaf tensors from `module.named_tensors()` — both learnable parameters
+/// and non-grad leaf buffers (such as `freqs`, `cos`, `sin`, or running statistics) — so callers do not need
+/// to enumerate them manually and in-place buffer mutations before backward are caught by storage-version
+/// checks.
+pub fn checkpoint_module<M, F>(module: &M, inputs: &[&Tensor], f: F) -> Result<Tensor>
+where
+    M: Module + ?Sized,
+    F: Fn(&[Tensor]) -> Result<Tensor> + Send + Sync + 'static,
+{
+    let mut seen = HashSet::new();
+    let params: Vec<Tensor> =
+        module.named_tensors().into_iter().map(|nt| nt.tensor).filter(|t| seen.insert(t.id())).collect();
+    Ok(folo_core::checkpoint(inputs, &params, move |xs| {
+        f(xs).map_err(|e| match e {
+            Error::Core(c) => c,
+            other => folo_core::Error::Autograd(other.to_string()),
+        })
+    })?)
+}
 
 fn filter_kind(ts: Vec<NamedTensor>, kind: TensorKind) -> Vec<(String, Tensor)> {
     ts.into_iter().filter(|t| t.kind == kind).map(|t| (t.name, t.tensor)).collect()

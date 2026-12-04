@@ -201,6 +201,11 @@ impl Graph {
             Activation::Sigmoid => self.node("Sigmoid", &format!("{p}.sigmoid"), &[x], vec![]),
             Activation::Tanh => self.node("Tanh", &format!("{p}.tanh"), &[x], vec![]),
             Activation::Hardswish => self.node("HardSwish", &format!("{p}.hardswish"), &[x], vec![]),
+            Activation::Gelu => {
+                return Err(Error::Unsupported(format!(
+                    "ONNX export (opset {OPSET}): `{p}` uses Activation::Gelu, which is not supported"
+                )));
+            }
         })
     }
 

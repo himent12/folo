@@ -18,6 +18,9 @@ are normative, this one is the map.
   forwards the list's `visit_children` gets MODEL.md's `<p>.block0.*` names without an extra segment.
 - Mode is an atomic flag owned by the modules that need it (`BatchNorm2d`), so `train()` / `eval()` take `&self`
   and propagate with the same visitor as names.
+- **Activation checkpointing.** `checkpoint_module(module, inputs, f)` wraps `folo_core::checkpoint`, automatically
+  collecting all unique leaf parameters and buffers from `module.named_tensors()` so callers do not need to list them
+  manually and in-place buffer mutations before backward are caught by storage-version checks.
 - **Devices.** `to_device(&mut self, Device)` moves every parameter and buffer in place (folo-core's
   `Tensor::to_device_`): each tensor keeps its identity (`TensorId`), name, dtype and `requires_grad`, and the mode is
   unchanged, so parameter groups, `GradAccumulator` slots and an EMA's source built earlier stay valid.
@@ -32,7 +35,13 @@ are normative, this one is the map.
 | `Conv2d` | groups, stride, padding, dilation, optional bias. Init per MODEL.md §2.9: weight then bias, `U(±1/sqrt(fan_in))` |
 | `BatchNorm2d` | `eps = 1e-3`, `momentum = 0.03`. Train: batch mean and biased variance, running update with the unbiased variance under `no_grad`; `N·H·W < 2` is an error. Eval: running statistics. On the CPU, train mode is one fused kernel (`f64` statistics in `256`-float L1 blocks, hand-written L1-blocked backward in `256`-float tiles — `bwd_act_and_sum` + `bwd_write_dx` — fused per channel when a channel's planes fit in `32_768` floats, via `Tensor::custom_op`), about 5× faster than composite ops. On the GPU, train mode is folo-gpu's fused BatchNorm kernels (Welford statistics, the running update inside the kernel, subgroup-reduced finalization, analytic backward) recorded as one `batch_norm2d_act` custom op; `forward_act(x, act)` fuses the following SiLU / ReLU in as well. Other devices compose tensor ops |
 | `ConvBnAct` | MODEL.md's `Conv` (§2.1): bias-free conv, BN, activation. `fuse_()` folds the BN into the conv; `new_fused` builds the fused structure for loading `folo.fused` files. Forward: fused → `Tensor::conv2d_act` (on the GPU one kernel with bias and activation in the epilogue when nothing is recorded); train → conv then `BatchNorm2d::forward_act`; eval on a non-CPU device (or on the CPU under `no_grad`) → the BN folded into the conv weights on the fly (small per-channel ops, still differentiable) then `conv2d_act`; eval on the CPU with recording → conv, BN, activation. `forward_cat(&[..])` is `forward(cat(.., 1))` that reads the parts in place when the conv runs fused (`Tensor::conv2d_act_cat`) |
-| `Linear`, `Activation` (Identity, SiLU, ReLU, LeakyReLU, Sigmoid, Tanh, Hardswish), `MaxPool2d`, `Upsample` (nearest), `Concat` (several inputs, so not a `Forward`), `Identity`, `Sequential`, `ModuleList` | |
+| `Linear`, `Activation` (Identity, SiLU, ReLU, LeakyReLU, Sigmoid, Tanh, Hardswish, GELU), `MaxPool2d`, `Upsample` (nearest), `PixelShuffle`, `PixelUnshuffle`, `Concat` (several inputs, so not a `Forward`), `Identity`, `Sequential`, `ModuleList` | |
+| `GroupNorm`, `LayerNorm`, `RmsNorm` | Normalisation over NCHW channel groups (`GroupNorm`, default `eps = 1e-5`) or the last dimension (`LayerNorm` `1e-5`, `RmsNorm` `1e-6`), with `.eps(f64)` and `.affine(bool)` builders; 1-D `weight` parameters land in `StandardGroups::bn` (no weight decay) |
+| `Embedding`, `SinusoidalTimeEmbedding` | Discrete lookup (`[V, D]` initialised `N(0, 0.02²)`, accepts `I64`/`U32` of any rank) and sinusoidal timestep embedding (`[B]` or `[B, 1]` → `[B, dim]`) with a registered `freqs` buffer so GPU forward performs zero host uploads (`ForwardPlans`-compatible) |
+| `FiLM`, `AdaLNZero` | Zero-initialised conditioning projections: `FiLM` (`cond_dim → 2·C`) for AdaGN `modulate_4d`/`modulate_3d` (exact identity at init), and DiT-style `AdaLNZero` (`cond_dim → 6·D`) returning `AdaLNZeroMod` with `modulate` and `gate` helpers |
+| `RoPE`, `RoPE2d` | 1-D (`[B, H, N, D]`, `offset`) and 2-D spatial (`[B, H, h·w, D]`, independent Y/X halves) rotary embeddings storing `cos`/`sin` tables as registered `Buffer`s for upload-free GPU replay |
+| `MultiHeadAttention`, `KvCache` | Fused QKV self-attention (`MultiHeadAttentionConfig`: optional per-head QK-`RmsNorm` on by default, `bias`, `causal`, `out_zero_init`), `forward`, `forward_with` (1-D/2-D RoPE, additive `attn_mask`, incremental `KvCache` with `truncate` for branching rollouts), and `forward_2d` (`NCHW → NCHW`), AMP/`F16`-safe |
+| `GRUCell`, `NormGRUCell` | Standard PyTorch-equation `GRUCell` (`ih`, `hh`) and DreamerV3-style `LayerNorm`-stabilised `NormGRUCell` (`proj`, `norm`, default `update_bias = -1.0`) for RSSM / recurrent world models |
 
 `RunningStats` (`layers/batchnorm/stats.rs`, alongside `mod.rs`, `cpu.rs`, and `tests.rs` in the split
 `layers/batchnorm/` module) implements the non-finite batch guard of MODEL.md §8.3: `RunningStats::capture(model)`
@@ -57,8 +66,9 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
 ## Optimizers (`folo_nn::optim`)
 - `ParamGroup`: name, `(name, tensor)` list, base LR / momentum (μ or β1) / weight decay / Nesterov / β2 / ε, plus
   the current `lr` and `momentum` the schedule writes.
-- `StandardGroups::from_module(model)` splits MODEL.md §8.2's `decay` (weights), `bn` (BatchNorm γ plus 1-D no-decay
-  scale/gate parameters `gamma_id` and `alpha_raw` used by FOLO v2-Iso) and `bias` (every `*.bias`) groups;
+- `StandardGroups::from_module(model)` splits MODEL.md §8.2's `decay` (weights), `bn` (normalisation γ for
+  `BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm` plus 1-D no-decay scale/gate parameters `gamma_id` and
+  `alpha_raw` used by FOLO v2-Iso) and `bias` (every `*.bias`) groups;
   `into_groups(lr, momentum, wd)` gives decay to `decay` only.
 - `Sgd`: L2 (coupled) decay, `buf = μ·buf + g` (zero-initialised, so the first step is `buf = g`), Nesterov
   `p −= lr·(g + μ·buf)`. `AdamW`: decoupled decay `p *= 1 − lr·wd`, bias-corrected moments with per-parameter step

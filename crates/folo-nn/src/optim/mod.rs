@@ -581,14 +581,15 @@ fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
     t.dims().len() == 1 && matches!(name.rsplit('.').next(), Some("gamma_id" | "alpha_raw"))
 }
 
-/// docs/MODEL.md §8.2's three groups: `decay`, `bn` (BN γ and 1-D scale/gate params), and `bias`.
+/// docs/MODEL.md §8.2's three groups: `decay`, `bn` (norm γ and 1-D scale/gate params), and `bias`.
 #[derive(Debug, Clone, Default)]
 pub struct StandardGroups {
     /// Weights that get weight decay.
     pub decay: Vec<(String, Tensor)>,
-    /// BatchNorm γ and 1-D scale/gate parameters (`gamma_id`, `alpha_raw`) with no weight decay.
+    /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`) and 1-D scale/gate parameters
+    /// (`gamma_id`, `alpha_raw`) with no weight decay.
     pub bn: Vec<(String, Tensor)>,
-    /// Biases (BatchNorm β and layer biases).
+    /// Biases (normalisation β and layer biases).
     pub bias: Vec<(String, Tensor)>,
     /// Names of depthwise conv weights in `decay`.
     pub depthwise: HashSet<String>,
@@ -599,9 +600,22 @@ impl StandardGroups {
     pub fn from_module(model: &dyn Module) -> Self {
         let (mut bn_ids, mut dw_ids) = (HashSet::new(), HashSet::new());
         let mut note = |m: &dyn Module| {
-            if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
+            let any = m as &dyn std::any::Any;
+            if let Some(bn) = any.downcast_ref::<BatchNorm2d>() {
                 bn_ids.insert(bn.weight.id());
-            } else if let Some(conv) = (m as &dyn std::any::Any).downcast_ref::<crate::Conv2d>() {
+            } else if let Some(gn) = any.downcast_ref::<crate::GroupNorm>() {
+                if let Some(w) = &gn.weight {
+                    bn_ids.insert(w.id());
+                }
+            } else if let Some(ln) = any.downcast_ref::<crate::LayerNorm>() {
+                if let Some(w) = &ln.weight {
+                    bn_ids.insert(w.id());
+                }
+            } else if let Some(rn) = any.downcast_ref::<crate::RmsNorm>() {
+                if let Some(w) = &rn.weight {
+                    bn_ids.insert(w.id());
+                }
+            } else if let Some(conv) = any.downcast_ref::<crate::Conv2d>() {
                 let c = conv.config();
                 if c.groups > 1 && c.groups == c.in_channels && c.groups == c.out_channels {
                     dw_ids.insert(conv.weight.id());

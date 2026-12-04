@@ -146,6 +146,8 @@ pub enum Activation {
     Tanh,
     /// `x · relu6(x + 3) / 6`.
     Hardswish,
+    /// Gaussian error linear unit (tanh approximation).
+    Gelu,
 }
 
 impl Activation {
@@ -159,6 +161,7 @@ impl Activation {
             Self::Sigmoid => UnaryOp::Sigmoid,
             Self::Tanh => UnaryOp::Tanh,
             Self::Hardswish => UnaryOp::Hardswish,
+            Self::Gelu => UnaryOp::Gelu,
         })
     }
 }
@@ -175,6 +178,7 @@ impl Forward for Activation {
             Self::Sigmoid => x.sigmoid()?,
             Self::Tanh => x.tanh()?,
             Self::Hardswish => x.hardswish()?,
+            Self::Gelu => x.gelu()?,
         })
     }
 }
@@ -232,6 +236,54 @@ impl Module for Upsample {}
 impl Forward for Upsample {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(x.upsample_nearest2d(self.scale)?)
+    }
+}
+
+/// Rearranges `[N, C * r * r, H, W]` into `[N, C, H * r, W * r]` (no tensors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelShuffle {
+    /// Spatial upscaling factor `r >= 1`.
+    pub upscale_factor: usize,
+}
+
+impl PixelShuffle {
+    /// PixelShuffle with spatial upscaling factor `upscale_factor >= 1`.
+    pub fn new(upscale_factor: usize) -> Result<Self> {
+        if upscale_factor == 0 {
+            return Err(Error::Invalid("PixelShuffle: upscale_factor must be >= 1".into()));
+        }
+        Ok(Self { upscale_factor })
+    }
+}
+
+impl Module for PixelShuffle {}
+impl Forward for PixelShuffle {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.pixel_shuffle(self.upscale_factor)?)
+    }
+}
+
+/// Rearranges `[N, C, H * r, W * r]` into `[N, C * r * r, H, W]` (no tensors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelUnshuffle {
+    /// Spatial downscaling factor `r >= 1`.
+    pub downscale_factor: usize,
+}
+
+impl PixelUnshuffle {
+    /// PixelUnshuffle with spatial downscaling factor `downscale_factor >= 1`.
+    pub fn new(downscale_factor: usize) -> Result<Self> {
+        if downscale_factor == 0 {
+            return Err(Error::Invalid("PixelUnshuffle: downscale_factor must be >= 1".into()));
+        }
+        Ok(Self { downscale_factor })
+    }
+}
+
+impl Module for PixelUnshuffle {}
+impl Forward for PixelUnshuffle {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.pixel_unshuffle(self.downscale_factor)?)
     }
 }
 
