@@ -8,14 +8,19 @@ mod meta;
 mod publish;
 mod replace;
 pub mod safetensors;
+mod task;
 
 pub use checkpoint::{
     BestState, CheckpointMeta, CheckpointParts, FileContents, Resumed, RngState, checkpoint_contents,
-    save_checkpoint,
+    checkpoint_contents_any, save_checkpoint, save_checkpoint_any,
 };
-pub use export::{export_module, export_tensors, fuse_bn_tensors, save_weights, write_export, write_weights};
+pub use export::{
+    export_module, export_module_any, export_tensors, export_tensors_any, fuse_bn_tensors, save_weights,
+    save_weights_any, write_export, write_export_any, write_weights, write_weights_any,
+};
 pub use file::{
-    LoadOptions, LoadReport, ModelFile, Namespace, Purpose, SkipReason, Skipped, Source, is_class_output,
+    FoloFile, LoadOptions, LoadReport, ModelFile, Namespace, Purpose, SkipReason, Skipped, Source,
+    is_class_output,
 };
 pub use meta::{
     FOLO2_SPEC, FOLO2_SPEC_LEGACY, FORMAT_VERSION, FileKind, FloatDType, Metadata, Metrics, ModelConfig,
@@ -23,6 +28,7 @@ pub use meta::{
 };
 pub use publish::{TEMP_PREFIX, publish_free, publish_new, temp_path};
 pub use replace::{RenameRetry, rename_over, rename_over_observed, rename_over_with};
+pub use task::{CustomMetadata, FileMetadata, TaskKind};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

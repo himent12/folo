@@ -159,27 +159,27 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
   the FOLO layout (descending dtype size, then name; header padded so data starts 8-aligned); `write_file` writes
   a fresh, uniquely named temporary file next to the target (`create_temp_beside`, `create_new`, so it never
   truncates an existing file) and renames it.
-- `Metadata` / `ModelConfig`: typed `folo.*` keys, validated (format major version, MODEL.md §3 config rules,
-  `num_classes == len(classes)`); unknown keys are kept in `extra` and written back.
-- `ModelFile::open` (memory-mapped) / `from_bytes` / `import` (plain safetensors plus caller metadata) validate
-  the namespaces: weights files hold only the model namespace; checkpoints must have consistent step counters,
-  a complete `ema.` set, and every group parameter in the model; `folo.dtype` must match the tensors.
-- `ModelFile::load(model, &LoadOptions)`: source selection (EMA for inference when present, model namespace for
-  training), strict (every offending name listed; class lists must be identical) or partial (load matching names,
-  shapes and convertible dtypes; skip and report the rest; skip the class-output layers `head.cls.*.out.*` whenever
-  the class lists differ), `F16 → F32` conversion (and `F16` files into an `F16` model as they are), fused files for
-  inference only. `LoadReport` lists the loaded,
-  skipped (with reasons) and missing names.
-- Checkpoints: `save_checkpoint(path, &meta, &CheckpointParts { model, ema, optimizer, schedule, rng, epoch, best,
-  train_config })` writes the model, `ema.*` + `ema.__updates`, `optim.*` + `optim.__step`, `sched.__step` and the
-  `folo.train/optim/sched/ema/rng/epoch/best` contracts. `ModelFile::resume(model, optimizer, ema, classes)` checks
-  and restores all of it and returns the schedule, RNG streams, epoch and early-stopping state. Resuming then
-  stepping is bit-identical to never having stopped (tested).
-- Export: `ModelFile::export(path, F32 | F16)` takes the EMA (or model) tensors, fuses Conv+BN in `F32`
-  (`fuse_bn_tensors`), optionally casts to `F16`, and writes a fused `weights` file. `save_weights`,
-  `export_module` and `export_tensors` do the same from in-memory modules and tensor lists. `write_weights`,
-  `write_export` and `ModelFile::export_to` write the same bytes to any `io::Write` (a `.folo` file held in
-  memory, e.g. the mock server's weights).
+- `Metadata` / `ModelConfig` (detection) and `TaskKind` / `CustomMetadata` / `FileMetadata` (task-agnostic): typed
+  `folo.*` keys, validated (format major version, `folo.task`, MODEL.md §3 config rules and `num_classes == len(classes)`
+  for detection, `family`/`spec` envelope for custom tasks); unknown keys are kept in `extra` and written back.
+- `FoloFile` (any task) and `ModelFile` (detection-only wrapper over `FoloFile`): `open` (memory-mapped) / `from_bytes`
+  / `import` (plain safetensors plus caller metadata) validate the namespaces: weights files hold only the model
+  namespace; checkpoints must have consistent step counters, a complete `ema.` set covering all floating model tensors,
+  and every group parameter in the model; `folo.dtype` must match the tensors.
+- `ModelFile::load` / `FoloFile::load(model, &LoadOptions)`: source selection (EMA for inference when present, carrying
+  any non-floating buffers from the model namespace; model namespace for training), strict (every offending name listed;
+  class lists must be identical for detection) or partial (load matching names, shapes and convertible dtypes; skip and
+  report the rest; skip the class-output layers `head.cls.*.out.*` whenever detection class lists differ), `F16 → F32`
+  conversion (and `F16` files into an `F16` model as they are), fused files for inference only. `LoadReport` lists the
+  loaded, skipped (with reasons) and missing names.
+- Checkpoints: `save_checkpoint` / `save_checkpoint_any` (`checkpoint_contents_any`) write the model, `ema.*` +
+  `ema.__updates`, `optim.*` + `optim.__step`, `sched.__step` and the `folo.train/optim/sched/ema/rng/epoch/best`
+  contracts. `ModelFile::resume` and `FoloFile::resume` check and restore all of it and return the schedule, RNG
+  streams, epoch and early-stopping state. Resuming then stepping is bit-identical to never having stopped (tested).
+- Export: `ModelFile::export` / `FoloFile::export(path, F32 | F16, fuse)` take the EMA (or model) tensors, optionally
+  fuse Conv+BN in `F32` (`fuse_bn_tensors`), cast floats to `F16`/`F32`, and write a `weights` file (`save_weights`,
+  `save_weights_any`, `export_module`, `export_module_any`, `export_tensors`, `export_tensors_any`, plus `write_*` and
+  `export_to` into any `io::Write`).
 
 ## Example
 See the crate docs (`cargo doc -p folo-nn --open`): a two-block model with SGD, the schedule, gradient

@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{DType, Tensor};
 use serde::{Deserialize, Serialize};
 
-use super::file::{LoadOptions, LoadReport, ModelFile, Namespace, Purpose};
+use super::file::{FoloFile, LoadOptions, LoadReport, ModelFile, Namespace, Purpose};
 use super::meta::{FileKind, Metadata};
+use super::task::FileMetadata;
 use super::{ensure_err, parse_json, req_meta, safetensors, to_json};
 use crate::ema::{EmaContract, EmaState};
 use crate::module::Module;
@@ -118,14 +119,14 @@ pub struct CheckpointMeta {
     pub best: BestState,
 }
 
-pub(crate) fn validate(file: &ModelFile) -> Result<CheckpointMeta> {
-    let meta = file.metadata();
+pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
+    let meta = file.file_metadata();
     ensure_err!(
-        !meta.fused,
+        !meta.fused(),
         Metadata,
         "a checkpoint cannot be fused (folo.fused = \"true\" is inference-only)"
     );
-    let req = |k| req_meta(&meta.extra, k, "checkpoint is missing ");
+    let req = |k| req_meta(meta.extra(), k, "checkpoint is missing ");
     let optim: OptimContract = parse_json("folo.optim", req("folo.optim")?)?;
     let sched: SchedContract = parse_json("folo.sched", req("folo.sched")?)?;
     let rng = RngState::from_json(req("folo.rng")?)?;
@@ -221,7 +222,7 @@ pub(crate) fn validate(file: &ModelFile) -> Result<CheckpointMeta> {
         .filter(|n| !n.starts_with("ema.__"))
         .map(|n| &n["ema.".len()..])
         .collect();
-    let ema = meta.extra.get("folo.ema").map(|s| parse_json::<EmaContract>("folo.ema", s)).transpose()?;
+    let ema = meta.extra().get("folo.ema").map(|s| parse_json::<EmaContract>("folo.ema", s)).transpose()?;
     if let Some(p) = ema.as_ref().and_then(|e| e.power) {
         p.validate().map_err(|e| Error::Metadata(format!("folo.ema: {e}")))?;
     }
@@ -235,12 +236,21 @@ pub(crate) fn validate(file: &ModelFile) -> Result<CheckpointMeta> {
             None
         }
         (true, true) => {
+            // ModelEma tracks every floating model tensor (parameters and floating buffers);
+            // non-floating buffers (e.g. U32/I64 index buffers) stay in the model namespace only,
+            // though legacy custom EmaState checkpoints that also snapshot non-floating model buffers
+            // remain valid as long as every `ema.*` tensor matches a model tensor of identical shape.
+            let tracked: BTreeSet<&str> = model
+                .iter()
+                .copied()
+                .filter(|n| file.info(n).is_some_and(|i| i.dtype.to_core().is_some_and(DType::is_float)))
+                .collect();
             let (missing, extra): (Vec<_>, Vec<_>) =
-                (model.difference(&ema_names).collect(), ema_names.difference(&model).collect());
+                (tracked.difference(&ema_names).collect(), ema_names.difference(&model).collect());
             ensure_err!(
                 missing.is_empty() && extra.is_empty(),
                 Metadata,
-                "the ema. set must cover the model exactly; missing {missing:?}, unexpected {extra:?}"
+                "the ema. set must cover the model's floating tensors (and no non-model tensors); missing {missing:?}, unexpected {extra:?}"
             );
             for n in &ema_names {
                 let (a, b) = (file.info(n).expect("model"), file.info(&format!("ema.{n}")).expect("ema"));
@@ -290,7 +300,13 @@ pub type FileContents = (BTreeMap<String, String>, Vec<(String, Tensor)>);
 
 /// Tensors and metadata map of a checkpoint (what [`save_checkpoint`] writes).
 pub fn checkpoint_contents(meta: &Metadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
-    ensure_err!(!meta.fused, Invalid, "a checkpoint cannot be fused");
+    checkpoint_contents_any(&FileMetadata::Detect(meta.clone()), p)
+}
+
+/// Tensors and metadata map of a checkpoint for any task (what [`save_checkpoint_any`] writes).
+pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
+    meta.validate()?;
+    ensure_err!(!meta.fused(), Invalid, "a checkpoint cannot be fused");
     let step = p.optimizer.step_count();
     ensure_err!(
         step == p.schedule.step(),
@@ -299,6 +315,9 @@ pub fn checkpoint_contents(meta: &Metadata, p: &CheckpointParts<'_>) -> Result<F
         p.schedule.step()
     );
     let model = p.model.named_tensors();
+    for t in &model {
+        super::file::validate_model_tensor_name(&t.name)?;
+    }
     let params: BTreeSet<&str> =
         model.iter().filter(|t| t.kind == crate::TensorKind::Parameter).map(|t| t.name.as_str()).collect();
     let grouped: BTreeSet<&str> =
@@ -312,7 +331,7 @@ pub fn checkpoint_contents(meta: &Metadata, p: &CheckpointParts<'_>) -> Result<F
     }
 
     let mut m = meta.clone();
-    m.kind = FileKind::Checkpoint;
+    m.set_kind(FileKind::Checkpoint);
     let mut map = m.to_map();
     map.remove("folo.ema");
     map.extend([
@@ -342,7 +361,17 @@ pub fn save_checkpoint(path: impl AsRef<Path>, meta: &Metadata, parts: &Checkpoi
     safetensors::write_file(path.as_ref(), Some(&map), &tensors)
 }
 
-/// Non-tensor state restored by [`ModelFile::resume`].
+/// Write a checkpoint for any task atomically to `path`.
+pub fn save_checkpoint_any(
+    path: impl AsRef<Path>,
+    meta: &FileMetadata,
+    parts: &CheckpointParts<'_>,
+) -> Result<()> {
+    let (map, tensors) = checkpoint_contents_any(meta, parts)?;
+    safetensors::write_file(path.as_ref(), Some(&map), &tensors)
+}
+
+/// Non-tensor state restored by [`ModelFile::resume`] or [`FoloFile::resume`].
 #[derive(Debug, Clone)]
 pub struct Resumed {
     /// Schedule at the saved step.
@@ -359,9 +388,19 @@ pub struct Resumed {
     pub report: LoadReport,
 }
 
-impl ModelFile {
-    /// Resume training: strictly load model, restore optimizer, rebuild schedule, and restore EMA.
+impl FoloFile {
+    /// Resume training for any task without class-list checking: strictly load model, restore optimizer,
+    /// rebuild schedule, and restore EMA.
     pub fn resume(
+        &self,
+        model: &dyn Module,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+    ) -> Result<Resumed> {
+        self.resume_inner(model, optimizer, ema, None)
+    }
+
+    pub(super) fn resume_inner(
         &self,
         model: &dyn Module,
         optimizer: &mut dyn Optimizer,
@@ -407,9 +446,10 @@ impl ModelFile {
 
         if let (Some(ema), Some(contract)) = (ema, c.ema) {
             let t = self
-                .source_names(super::file::Source::Ema)
+                .names(Namespace::Ema)
                 .into_iter()
-                .map(|(m, f)| Ok((m, self.tensor(f)?)))
+                .filter(|n| !n.starts_with("ema.__"))
+                .map(|f| Ok((f["ema.".len()..].to_string(), self.tensor(f)?)))
                 .collect::<Result<HashMap<_, _>>>()?;
             ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)?;
         }
@@ -421,6 +461,19 @@ impl ModelFile {
             train_config: c.train.clone(),
             report,
         })
+    }
+}
+
+impl ModelFile {
+    /// Resume training: strictly load model, restore optimizer, rebuild schedule, and restore EMA.
+    pub fn resume(
+        &self,
+        model: &dyn Module,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+        classes: Option<Vec<String>>,
+    ) -> Result<Resumed> {
+        self.0.resume_inner(model, optimizer, ema, classes)
     }
 }
 
