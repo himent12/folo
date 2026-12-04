@@ -250,7 +250,7 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
             ensure_err!(
                 missing.is_empty() && extra.is_empty(),
                 Metadata,
-                "the ema. set must cover every floating model tensor (and no non-model tensors); missing {missing:?}, unexpected {extra:?}"
+                "the ema. set must cover the model's floating tensors (and no non-model tensors); missing {missing:?}, unexpected {extra:?}"
             );
             for n in &ema_names {
                 let (a, b) = (file.info(n).expect("model"), file.info(&format!("ema.{n}")).expect("ema"));
