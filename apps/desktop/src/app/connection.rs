@@ -109,6 +109,7 @@ impl FoloApp {
         if !api.local_inference() {
             self.play_target = None;
         }
+        self.clear_world(cx);
         self.store.api = api;
         self.store.clear_arch_caches();
         self.store.sync_known_archs();
@@ -200,6 +201,10 @@ impl FoloApp {
             self.label.export_ds.as_mut().map(|f| &mut f.error),
             Some(&mut self.label.start_error),
             Some(&mut self.label.review_error),
+            Some(&mut self.world.session_error),
+            Some(&mut self.world.rollout_error),
+            self.world.synth_form.as_mut().map(|f| &mut f.error),
+            self.world.new_run_form.as_mut().map(|f| &mut f.error),
             self.cloud.disconnect.as_mut().map(|c| &mut c.error),
             self.cloud.terminate.as_mut().map(|c| &mut c.error),
         ]
@@ -281,6 +286,7 @@ impl FoloApp {
         forget_unreachable(&mut l.logs);
         reset_if_unreachable(&mut l.jobs);
         reset_if_unreachable(&mut l.agents);
+        self.forget_unreachable_world();
         if refresh_cloud && self.cloud_on() {
             self.refresh_instances(cx);
         }

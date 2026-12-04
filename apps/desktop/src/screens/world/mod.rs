@@ -1,0 +1,134 @@
+//! World Models screen: feature check, header, sub-tabs (`Playground | Datasets | Runs | Models`),
+//! and shared layout helpers strictly backed by `design/tokens.json` tokens.
+
+mod datasets;
+mod models;
+mod playground;
+mod runs;
+
+use std::rc::Rc;
+
+use folo_ui::{
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
+};
+
+use crate::api::*;
+use crate::app::{FoloApp, Route};
+use crate::controls::Tab;
+use crate::screens::overview::kit::*;
+use crate::screens::page_header;
+use crate::theme::{Theme, radius, size as tsize, space, theme, ty};
+use crate::ui::*;
+use crate::world::WorldTab;
+
+pub(super) fn action_space_summary(space: &WorldActionSpace) -> String {
+    match space {
+        WorldActionSpace::Discrete { names } => format!("Discrete ({})", names.len()),
+        WorldActionSpace::Continuous { dim, .. } => format!("Continuous ({dim}D)"),
+        WorldActionSpace::Unknown => "Unknown".into(),
+    }
+}
+
+pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{x:.digits$}"),
+        _ => "–".into(),
+    }
+}
+
+pub(super) fn fmt_pct(v: f32) -> String {
+    if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() }
+}
+
+pub(super) fn world_table_head(t: &Theme) -> Div {
+    hstack(space::S_3).h(px(tsize::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t)
+}
+
+pub(super) fn world_table_row(t: &Theme, key: String, selected: bool) -> folo_ui::Stateful<Div> {
+    let row = hstack(space::S_3)
+        .id(folo_ui::SharedString::from(key))
+        .h(px(tsize::ROW))
+        .mx(px(space::S_1))
+        .px(px(space::S_3))
+        .rounded(px(radius::MD));
+    if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) }
+}
+
+pub(super) fn world_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
+    vstack(space::S_1).child(text(ty::SM, t.text_secondary).med().child(label)).child(control)
+}
+
+impl FoloApp {
+    /// Root World Models screen (`Route::World`).
+    pub fn world_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        self.ensure_world(cx);
+
+        if self.store.system.ready().is_some() && !self.world_on() {
+            return self.world_unsupported_frame(&t, window, cx);
+        }
+        if let Some(err) = self.store.system.error().cloned()
+            && self.world.models.ready().is_none()
+            && self.world.datasets.ready().is_none()
+        {
+            let header = page_header(&t, "World Models", "Action-conditioned video world models", vec![]);
+            let body = self.error_panel(&err, "world-retry", window, cx);
+            return self.page_frame(&t, header, body, cx);
+        }
+
+        let ds_count = self.world.datasets.ready().map(|l| l.datasets.len().to_string());
+        let run_count = self.world.runs.ready().map(|l| l.runs.len().to_string());
+        let model_count = self.world.models.ready().map(|l| l.models.len().to_string());
+
+        let tab_bar = self.tabs(
+            "world-tabs",
+            vec![
+                Tab::new("Playground", None),
+                Tab::new("Datasets", ds_count),
+                Tab::new("Runs", run_count),
+                Tab::new("Models", model_count),
+            ],
+            self.world.tab.index(),
+            window,
+            cx,
+            Rc::new(|this, idx, _, cx| this.world_set_tab(WorldTab::from_index(idx), cx)),
+        );
+
+        let subtitle = match self.world.tab {
+            WorldTab::Playground => "Step an interactive world model and compare counterfactual rollouts.",
+            WorldTab::Datasets => "Episode datasets from built-in environments or local recordings.",
+            WorldTab::Runs => "Flow-matching world model training runs and rollout quality metrics.",
+            WorldTab::Models => "Evaluate, export, and launch trained world models in the Playground.",
+        };
+
+        let header = page_header(&t, "World Models", subtitle, vec![]);
+        let tab_content = match self.world.tab {
+            WorldTab::Playground => self.world_playground_tab(&t, window, cx),
+            WorldTab::Datasets => self.world_datasets_tab(&t, window, cx),
+            WorldTab::Runs => self.world_runs_tab(&t, window, cx),
+            WorldTab::Models => self.world_models_tab(&t, window, cx),
+        };
+
+        let body = vstack(space::S_4).child(div().w_full().rule_b(&t).child(tab_bar)).child(tab_content);
+        self.page_frame(&t, header, body, cx)
+    }
+
+    fn world_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let header = page_header(t, "World Models", "Not available on this server", vec![]);
+        let settings = self
+            .kit(window, cx)
+            .sec("world-settings", "Connection settings", Some("icons/settings.svg"), |this, w, cx| {
+                this.navigate(Route::Settings, w, cx)
+            })
+            .into_any_element();
+        let body = empty_panel(
+            t,
+            "icons/lock.svg",
+            "This server does not support world models",
+            "World Models require a `folo serve` advertising the `world_models` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.",
+            Tone::Neutral,
+            Some(settings),
+        );
+        self.page_frame(t, header, body, cx)
+    }
+}

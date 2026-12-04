@@ -19,6 +19,7 @@ mod theme;
 mod ui;
 mod viz;
 mod window_state;
+mod world;
 
 pub(crate) use local::arch;
 pub(crate) use scenario::synth;
@@ -74,7 +75,7 @@ Options:
   --open SCREEN         Start on a screen: overview, datasets, dataset:ID, runs, run:ID,
                         runs-compare, models, model:ID, models-compare, benchmarks, bench:ID,
                         bench-entry:ID/ENTRY, bench-compare:ID, playground, labeling, label:ID,
-                        settings, or new-run (the dialog)
+                        world, settings, or new-run (the dialog)
   --theme MODE|THEME    The mode (dark, light or system), or a theme: dark, midnight, dim,
                         contrast-dark, light, paper, contrast-light, or a custom theme's id
                         (midnight: mode dark with Midnight) [default: the last one, else dark]
@@ -488,6 +489,7 @@ mod tests {
             "playground",
             "labeling",
             "label:ID",
+            "world",
             "settings",
         ] {
             assert!(app::Route::parse(target).is_some(), "{target}");

@@ -5,6 +5,7 @@ mod cloud;
 #[cfg(test)]
 mod tests;
 mod training;
+mod world;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -259,6 +260,7 @@ pub struct MockBackend {
     measured: Mutex<(Vec<TrainThroughput>, Vec<InferThroughput>)>,
     connections: Mutex<Vec<CloudConnection>>,
     benches: Arc<super::mock_bench::MockBench>,
+    worlds: Arc<world::MockWorlds>,
     faults: Faults,
     run_archs: Mutex<HashMap<String, String>>,
     model_archs: Mutex<HashMap<String, String>>,
@@ -590,6 +592,7 @@ impl MockBackend {
             empty: false,
             connections: Mutex::new(vec![runpod_connection()]),
             benches: Arc::new(crate::api::mock_bench::MockBench::new(frozen, now)),
+            worlds: world::new_mock_worlds(),
             faults: Faults::default(),
             run_archs: Mutex::new(HashMap::from([("run_d204".into(), "folo2-n".into())])),
             model_archs: Mutex::new(HashMap::from([("m_7c12".into(), "folo2-n".into())])),

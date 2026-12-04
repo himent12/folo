@@ -13,7 +13,7 @@ use crate::ui::*;
 use super::navigation::REVEAL;
 use super::{
     Back, Dismiss, FocusNext, FocusPrev, FoloApp, Forward, GoBenchmarks, GoDatasets, GoLabeling, GoModels,
-    GoOverview, GoPlayground, GoRuns, GoSettings, NewRunAction, NextRegion, OpenImage, OpenPalette,
+    GoOverview, GoPlayground, GoRuns, GoSettings, GoWorld, NewRunAction, NextRegion, OpenImage, OpenPalette,
     PrevRegion, Route, Submit, ToggleFullscreen, ToggleSidebar, ToggleTheme,
 };
 
@@ -76,6 +76,7 @@ impl FoloApp {
             Route::Playground => self.playground(window, cx),
             Route::LabelJobs => self.label_jobs_screen(window, cx),
             Route::LabelJob(id) => self.label_job_view(&id, window, cx),
+            Route::World => self.world_screen(window, cx),
             Route::Settings => self.settings(window, cx),
         }
     }
@@ -526,7 +527,11 @@ impl FoloApp {
             self.submit_new_run(w, cx);
         } else if self.synth.is_some() {
             self.submit_synth(w, cx);
-        } else if !self.modal_open() && self.palette.is_none() && !self.submit_label_form(cx) {
+        } else if !self.modal_open()
+            && self.palette.is_none()
+            && !self.submit_label_form(cx)
+            && !self.submit_world_form(cx)
+        {
             self.submit_bench_form(cx);
         }
     }
@@ -661,7 +666,7 @@ impl Render for FoloApp {
         on_nav!(root,
             GoOverview => Route::Overview, GoDatasets => Route::Datasets, GoRuns => Route::Runs,
             GoModels => Route::Models, GoBenchmarks => Route::Benches, GoPlayground => Route::Playground,
-            GoLabeling => Route::LabelJobs, GoSettings => Route::Settings,
+            GoLabeling => Route::LabelJobs, GoWorld => Route::World, GoSettings => Route::Settings,
         )
         .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
         .on_action(cx.listener(|this, _: &NewRunAction, w, cx| {

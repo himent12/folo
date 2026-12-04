@@ -133,8 +133,8 @@ impl ModelExportOptions {
 }
 
 macro_rules! unsupported_methods {
-    ($err:expr; $( fn $name:ident(&self $(, $arg:ident : $ty:ty)* ) -> $ret:ty; )+) => {
-        $( fn $name(&self $(, $arg : $ty)*) -> $ret { Err($err) } )+
+    ($err:expr; $( $(#[$meta:meta])* fn $name:ident(&self $(, $arg:ident : $ty:ty)* ) -> $ret:ty; )+) => {
+        $( $(#[$meta])* fn $name(&self $(, $arg : $ty)*) -> $ret { Err($err) } )+
     };
 }
 
@@ -277,11 +277,48 @@ pub trait Backend: Send + Sync + 'static {
         fn label_events(&self, _id: &str) -> ApiResult<LabelSubscription>;
         fn create_label_dataset(&self, _id: &str, _req: &LabelDatasetRequest) -> ApiResult<Dataset>;
     }
+
+    unsupported_methods! { no_world();
+        fn world_envs(&self) -> ApiResult<WorldEnvList>;
+        fn world_datasets(&self) -> ApiResult<WorldDatasetList>;
+        #[allow(dead_code)]
+        fn world_dataset(&self, _id: &str) -> ApiResult<WorldDataset>;
+        fn world_create_synthetic_dataset(&self, _req: &SyntheticWorldDataset) -> ApiResult<WorldDataset>;
+        fn world_delete_dataset(&self, _id: &str) -> ApiResult<()>;
+        fn world_episodes(&self, _id: &str, _split: Option<Split>, _offset: u64, _limit: u64) -> ApiResult<WorldEpisodePage>;
+        #[allow(dead_code)]
+        fn world_episode(&self, _id: &str, _episode_id: &str) -> ApiResult<WorldEpisodeDetail>;
+        #[allow(dead_code)]
+        fn world_episode_frame(&self, _id: &str, _episode_id: &str, _frame: u32) -> ApiResult<ImageData>;
+        fn world_runs(&self) -> ApiResult<WorldRunList>;
+        #[allow(dead_code)]
+        fn world_run(&self, _id: &str) -> ApiResult<WorldRun>;
+        fn world_create_run(&self, _req: &WorldTrainConfig) -> ApiResult<WorldRun>;
+        fn world_stop_run(&self, _id: &str) -> ApiResult<WorldRun>;
+        fn world_delete_run(&self, _id: &str) -> ApiResult<()>;
+        fn world_run_metrics(&self, _id: &str) -> ApiResult<WorldRunMetrics>;
+        fn world_models(&self) -> ApiResult<WorldModelList>;
+        #[allow(dead_code)]
+        fn world_model(&self, _id: &str) -> ApiResult<WorldModel>;
+        fn world_eval_model(&self, _id: &str, _req: &WorldEvalRequest) -> ApiResult<WorldEvalReport>;
+        fn world_export_model(&self, _id: &str, _req: &WorldExportSpec) -> ApiResult<WorldExportResult>;
+        fn world_create_session(&self, _req: &CreateWorldSession) -> ApiResult<WorldSession>;
+        fn world_step_session(&self, _id: &str, _req: &WorldStepRequest) -> ApiResult<WorldStepResponse>;
+        fn world_reset_session(&self, _id: &str, _req: &WorldResetRequest) -> ApiResult<WorldSession>;
+        fn world_rollout_session(&self, _id: &str, _req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse>;
+        fn world_session_frame(&self, _id: &str, _key: &str) -> ApiResult<ImageData>;
+        fn world_delete_session(&self, _id: &str) -> ApiResult<()>;
+    }
 }
 
 fn no_bench() -> ApiError {
     ApiError::new("not_supported", "Vision benchmarks need a real folo serve")
         .with_hint("Start folo serve without --mock, or switch to the built-in demo in Settings.")
+}
+
+fn no_world() -> ApiError {
+    ApiError::new("not_supported", "This server does not support world models")
+        .with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.")
 }
 
 /// A `.folo` file and its ETag.
@@ -334,20 +371,28 @@ pub mod types {
         BenchSpeed, BenchStudent, BenchmarkReport, BenchmarkRequest, BestEpoch, Capabilities, ClassMetrics,
         CliCommand, CloudAvailability, CloudConnection, CloudConnectionStatus, CloudField, CloudInstance,
         CloudInstanceStatus, CloudOffer, CloudOfferList, CloudPhase, CloudProvider, Compute, Confidence,
-        ConnectCloud, CostEstimate, CpuInfo, CreateBench, CreateLabelJob, Dataset, DatasetFormat,
-        DatasetStats, DesignBench, Epoch, EstimateBasis, EstimatePhase, ExportResult, FEATURE_AGENT_LABELING,
-        FEATURE_VISION_BENCH, GpuBackend, GpuInfo, Head, Health, Histogram, ImageInfo, ImagePage, ImageSize,
-        ImportLabelImages, InferPrecision, InferThroughput, IssueCounts, IssuePage, LabelAgent, LabelAgentId,
-        LabelAgentList, LabelCounts, LabelDatasetRequest, LabelEffort, LabelEvent, LabelImage,
-        LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelJob, LabelJobList, LabelJobStatus,
-        LabelModel, LabelOutcome, LabelRun, LabelScope, LabelSource, LabelUsage, LogLevel, LogLine, Loss,
-        MemoryInfo, Model, ModelEval, ModelMetrics, ModelSource, Optimizer, PhaseKind, PrCurve,
-        PredictResponse, QueueAction, QueueRequest, RegisterDataset, ResolvedOptimizer, ResolvedTrain, Run,
-        RunCloud, RunDataset, RunEstimate, RunEvent, RunLogs, RunMetrics, RunSamples, RunStatus, Sample,
-        ScoredBox, Split, Splits, StartBenchEntry, StartBenchLoop, StartLabeling, StatusEvent, Step,
-        SyntheticDataset, SystemInfo, SystemResponse, TensorCoreSupport, ThroughputSource, ThroughputTable,
-        Timing, TrainConfig, TrainThroughput, TransferProgress, UpdateBench, UpdateLabelImage, ValMetrics,
-        label_box_revision,
+        ConnectCloud, CostEstimate, CpuInfo, CreateBench, CreateLabelJob, CreateWorldSession, Dataset,
+        DatasetFormat, DatasetStats, DesignBench, Epoch, EstimateBasis, EstimatePhase, ExportResult,
+        FEATURE_AGENT_LABELING, FEATURE_VISION_BENCH, FEATURE_WORLD_MODELS, GpuBackend, GpuInfo, Head,
+        Health, Histogram, ImageInfo, ImagePage, ImageSize, ImportLabelImages, InferPrecision,
+        InferThroughput, IssueCounts, IssuePage, LabelAgent, LabelAgentId, LabelAgentList, LabelCounts,
+        LabelDatasetRequest, LabelEffort, LabelEvent, LabelImage, LabelImagePage, LabelImageStatus,
+        LabelImagesAdded, LabelJob, LabelJobList, LabelJobStatus, LabelModel, LabelOutcome, LabelRun,
+        LabelScope, LabelSource, LabelUsage, LogLevel, LogLine, Loss, MemoryInfo, Model, ModelEval,
+        ModelMetrics, ModelPrecision, ModelSource, Optimizer, PhaseKind, PrCurve, PredictResponse,
+        QueueAction, QueueRequest, RegisterDataset, ResolvedOptimizer, ResolvedTrain, Run, RunCloud,
+        RunDataset, RunEstimate, RunEvent, RunLogs, RunMetrics, RunSamples, RunStatus, Sample, ScoredBox,
+        Split, Splits, StartBenchEntry, StartBenchLoop, StartLabeling, StatusEvent, Step, SyntheticDataset,
+        SyntheticWorldDataset, SystemInfo, SystemResponse, TensorCoreSupport, ThroughputSource,
+        ThroughputTable, Timing, TrainConfig, TrainThroughput, TransferProgress, UpdateBench,
+        UpdateLabelImage, ValMetrics, WorldAction, WorldActionSpace, WorldArch, WorldBestEpoch, WorldDataset,
+        WorldDatasetFormat, WorldDatasetList, WorldDatasetStats, WorldEnvInfo, WorldEnvList,
+        WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary, WorldEpoch, WorldEvalReport,
+        WorldEvalRequest, WorldExportFormat, WorldExportResult, WorldExportSpec, WorldHorizonMetric,
+        WorldLoss, WorldModel, WorldModelList, WorldOdeSolver, WorldResetRequest, WorldRolloutBranch,
+        WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunList, WorldRunMetrics, WorldSession,
+        WorldSessionInit, WorldSplits, WorldStep, WorldStepFormat, WorldStepFrame, WorldStepRequest,
+        WorldStepResponse, WorldTrainConfig, label_box_revision,
     };
 
     /// Display labels for wire enums.
@@ -383,6 +428,10 @@ pub mod types {
         BenchConditionGroup { Light => "Light", Blur => "Blur", Noise => "Noise", Medium => "Medium", Digital => "Digital", Geometry => "Geometry" }
         BenchReadiness { Ready => "Ready to self-label", Partial => "Partly ready", NotReady => "Not ready" }
         LabelEffort { Low => "Low", Medium => "Medium", High => "High" }
+        WorldOdeSolver { Euler => "Euler", Midpoint => "Midpoint", Heun => "Heun", Unknown => "Unknown" }
+        WorldArch { FoloWorldN => "folo-world-n", FoloWorldS => "folo-world-s", FoloWorldM => "folo-world-m", Unknown => "unknown" }
+        WorldDatasetFormat { Auto => "Auto", Packed => "Packed", Frames => "Frames", Unknown => "Unknown" }
+        WorldExportFormat { FoloF16 => "folo-f16", FoloF32 => "folo-f32", Onnx => "onnx" }
     }
 
     /// Derived values of a run.

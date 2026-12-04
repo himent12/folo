@@ -2,6 +2,7 @@
 
 mod refused;
 mod server;
+mod world;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
@@ -420,6 +421,7 @@ macro_rules! http_routes {
     (@body $self:ident, post_empty($path:expr)) => { $self.post_empty($path) };
     (@body $self:ident, put($path:expr, $body:expr)) => { $self.put($path, $body) };
     (@body $self:ident, delete($path:expr)) => { $self.delete($path) };
+    (@body $self:ident, call($m:ident $(, $a:expr)*)) => { $self.$m($($a),*) };
     ($( fn $name:ident(&$self:ident $(, $arg:ident : $ty:ty)* ) -> $ret:ty => $kind:ident ( $($args:tt)+ ); )+) => {
         $( fn $name(&$self $(, $arg : $ty)*) -> ApiResult<$ret> { http_routes!(@body $self, $kind($($args)+)) } )+
     };
@@ -525,6 +527,31 @@ impl Backend for HttpBackend {
         fn stop_labeling(&self, id: &str) -> LabelJob => post_empty(&format!("/label/jobs/{}/stop", seg(id)));
         fn label_logs(&self, id: &str) -> RunLogs => get(&format!("/label/jobs/{}/logs?limit=500", seg(id)));
         fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Dataset => post_slow(&format!("/label/jobs/{}/dataset", seg(id)), req);
+
+        fn world_envs(&self) -> WorldEnvList => call(world_envs_impl);
+        fn world_datasets(&self) -> WorldDatasetList => call(world_datasets_impl);
+        fn world_dataset(&self, id: &str) -> WorldDataset => call(world_dataset_impl, id);
+        fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> WorldDataset => call(world_create_synthetic_dataset_impl, req);
+        fn world_delete_dataset(&self, id: &str) -> () => call(world_delete_dataset_impl, id);
+        fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> WorldEpisodePage => call(world_episodes_impl, id, split, offset, limit);
+        fn world_episode(&self, id: &str, episode_id: &str) -> WorldEpisodeDetail => call(world_episode_impl, id, episode_id);
+        fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ImageData => call(world_episode_frame_impl, id, episode_id, frame);
+        fn world_runs(&self) -> WorldRunList => call(world_runs_impl);
+        fn world_run(&self, id: &str) -> WorldRun => call(world_run_impl, id);
+        fn world_create_run(&self, req: &WorldTrainConfig) -> WorldRun => call(world_create_run_impl, req);
+        fn world_stop_run(&self, id: &str) -> WorldRun => call(world_stop_run_impl, id);
+        fn world_delete_run(&self, id: &str) -> () => call(world_delete_run_impl, id);
+        fn world_run_metrics(&self, id: &str) -> WorldRunMetrics => call(world_run_metrics_impl, id);
+        fn world_models(&self) -> WorldModelList => call(world_models_impl);
+        fn world_model(&self, id: &str) -> WorldModel => call(world_model_impl, id);
+        fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> WorldEvalReport => call(world_eval_model_impl, id, req);
+        fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> WorldExportResult => call(world_export_model_impl, id, req);
+        fn world_create_session(&self, req: &CreateWorldSession) -> WorldSession => call(world_create_session_impl, req);
+        fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> WorldStepResponse => call(world_step_session_impl, id, req);
+        fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> WorldSession => call(world_reset_session_impl, id, req);
+        fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> WorldRolloutResponse => call(world_rollout_session_impl, id, req);
+        fn world_session_frame(&self, id: &str, key: &str) -> ImageData => call(world_session_frame_impl, id, key);
+        fn world_delete_session(&self, id: &str) -> () => call(world_delete_session_impl, id);
     }
 
     fn val_thresholds(

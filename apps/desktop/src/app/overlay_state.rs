@@ -199,7 +199,7 @@ impl FoloApp {
         self.toast_with(tone, title, body, None, cx);
     }
 
-    pub(super) fn toast_api_err(&mut self, e: ApiError, cx: &mut Context<Self>) {
+    pub(crate) fn toast_api_err(&mut self, e: ApiError, cx: &mut Context<Self>) {
         self.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
     }
 
@@ -484,7 +484,10 @@ impl FoloApp {
             self.close_synth(window, cx);
         } else if self.inspector.is_some() {
             self.close_inspector(window, cx);
-        } else if self.dismiss_label_form(window, cx) || self.dismiss_bench_form(window, cx) {
+        } else if self.dismiss_label_form(window, cx)
+            || self.dismiss_world_form(window, cx)
+            || self.dismiss_bench_form(window, cx)
+        {
         } else if self.route == Route::Playground && self.play_batch.running {
             self.cancel_play_batch();
             self.toast(Tone::Neutral, "Batch run cancelled", None, cx);
