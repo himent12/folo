@@ -312,4 +312,101 @@ fn world_error_paths_and_exit_codes() {
         2,
         "invalid_action",
     );
+
+    // Non-world folder passed to `stats` returns `unknown_format` (not `invalid_dataset`).
+    let non_world = dir.join("not_a_world_ds");
+    std::fs::create_dir_all(&non_world).unwrap();
+    cmd_err(&["world", "stats", s(&non_world)], "", 1, "unknown_format");
+
+    // Fresh `world train --out` must refuse overwriting an existing non-empty run directory.
+    cmd_err(
+        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
+        1,
+        "output_exists",
+    );
+
+    // Passing only `--reward` or only `--done` is rejected (shared head requires both or neither).
+    cmd_err(
+        &["world", "train", "--data", s(&ds)],
+        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --reward --device cpu",
+        2,
+        "invalid_config",
+    );
+    // Resuming a no-reward/done checkpoint with explicit `--reward --done` fails with `invalid_config`.
+    let ckpt = run_dir.join("weights").join("last.folo");
+    cmd_err(
+        &["world", "train", "--data", s(&ds), "--resume", s(&ckpt)],
+        "--epochs 2 --reward --done --device cpu",
+        2,
+        "invalid_config",
+    );
+
+    // Short auto-detected validation split fails upfront before burning an epoch (exit 2).
+    let short_ds = dir.join("short_val_ds");
+    cmd_ok(
+        &["world", "synth", "--env", "arena", "--out", s(&short_ds)],
+        "--episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 1",
+    );
+    cmd_err(
+        &["world", "train", "--data", s(&short_ds)],
+        "--scale tiny --epochs 1 --batch 4 --size 32 --context 4 --eval-every 1 --eval-horizon 8 --device cpu",
+        2,
+        "invalid_config",
+    );
+
+    // Existing empty folder already claimed by another writer must NOT be wiped by a losing synth!
+    let claimed = dir.join("claimed_empty");
+    let _winner = folo_data::unfinished::claim(&claimed).unwrap();
+    let winner_file = claimed.join("world.yaml");
+    std::fs::write(&winner_file, "# winner in progress\n").unwrap();
+    cmd_err(
+        &["world", "synth", "--env", "arena", "--out", s(&claimed)],
+        "--episodes 2 --steps 4 --size 32",
+        1,
+        "output_exists",
+    );
+    assert!(claimed.join(folo_data::unfinished::MARKER).is_file(), "winner marker must survive");
+    assert!(winner_file.is_file(), "winner files must survive");
+
+    // Continuous drive model:
+    // 1. Auto-inferred `world bench` must only run `drive` (NOT `arena`, despite both being continuous(2)).
+    // 2. Explicit `--envs arena` must fail with `invalid_config`.
+    // 3. Negative comma-separated `--actions -0.5,0.2` must parse cleanly (`allow_hyphen_values`).
+    // 4. Out-of-bounds continuous `--actions [[2.0,0.0]]` must fail with `invalid_action`.
+    let drive_ds = dir.join("drive_cont_ds");
+    let drive_run = dir.join("drive_cont_run");
+    cmd_ok(
+        &["world", "synth", "--env", "drive", "--out", s(&drive_ds)],
+        "--episodes 2 --steps 6 --size 32 --continuous --val-fraction 0.0 --seed 2",
+    );
+    cmd_ok(
+        &["world", "train", "--data", s(&drive_ds), "--out", s(&drive_run)],
+        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
+    );
+    let drive_model = drive_run.join("weights").join("best.folo");
+    let drive_bench = cmd_ok(
+        &["world", "bench", "--model", s(&drive_model)],
+        "--horizon 1 --episodes 1 --denoise-steps 1 --device cpu",
+    );
+    let benched_envs: Vec<&str> =
+        varr(&drive_bench["report"]["envs"]).iter().map(|e| vs(&e["env"])).collect();
+    assert_eq!(benched_envs, ["drive"], "continuous drive model must only auto-bench drive");
+    cmd_err(
+        &["world", "bench", "--model", s(&drive_model)],
+        "--envs arena --horizon 1 --episodes 1 --denoise-steps 1 --device cpu",
+        2,
+        "invalid_config",
+    );
+    let neg_roll = cmd_ok(
+        &["world", "rollout", "--model", s(&drive_model)],
+        "--env drive --actions -0.5,0.2 --steps 2 --denoise-steps 1 --device cpu",
+    );
+    assert_eq!(neg_roll["steps"], 2);
+    cmd_err(
+        &["world", "rollout", "--model", s(&drive_model)],
+        "--env drive --actions [[2.0,0.0]] --denoise-steps 1 --device cpu",
+        2,
+        "invalid_action",
+    );
 }

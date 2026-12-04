@@ -156,7 +156,7 @@ fn rename_fallback(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Renames directory `from` to `to` without replacing an existing `to` (even an empty directory).
-fn rename_dir_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         folo_nn::io::publish_new(from, to)

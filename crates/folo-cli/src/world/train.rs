@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::{WorldTrainArgs, bounds};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, Out};
 use crate::train::{RunClaim, watch_interrupt, watch_stop_file};
 
 use super::{
@@ -36,13 +36,8 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device("world train", &args.device)?;
-    if want_amp && device.is_cpu() {
-        return Err(CliError::new(
-            ExitCode::NotImplemented,
-            "not_supported",
-            "mixed-precision world training (`--amp`) requires a GPU device",
-        )
-        .hint("remove `--amp` for CPU training, or run on a GPU with `--device auto` / `--device gpu:0`"));
+    if want_amp {
+        folo_vision::train::amp_support(device).map_err(|e| crate::engine::engine_error("world train", e))?;
     }
 
     let train_loaded = open_world_dataset(&args.data)?;
@@ -76,9 +71,31 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
 
     let cfg = build_train_config(&args, resume_cfg, train_ds.as_ref(), device)?;
 
-    // Claim `--out` run directory so `folo stop <out>` can cooperatively stop this process.
+    // Preflight validation split length against context_len + eval_horizon before training begins
+    // so short auto-detected validation episodes do not fail after burning an epoch.
+    if let Some(ref vds) = val_ds
+        && cfg.eval_every > 0
+    {
+        let needed = cfg.model.context_len + cfg.eval_horizon;
+        let longest = (0..vds.len()).map(|i| vds.episode_len(i)).max().unwrap_or(0);
+        if longest < needed {
+            return Err(invalid_config(format!(
+                "validation split longest episode has {longest} frames, but context ({}) + eval_horizon ({}) requires at least {needed}",
+                cfg.model.context_len, cfg.eval_horizon
+            ))
+            .hint(format!(
+                "lower `--eval-horizon` to at most {}, pass `--no-val` / `--eval-every 0`, or generate longer episodes",
+                longest.saturating_sub(cfg.model.context_len).max(1)
+            )));
+        }
+    }
+
+    // Reserve/check `--out` before claiming so fresh runs never overwrite an unrelated run's weights.
     let claim = match &args.out {
-        Some(dir) => Some(claim_run_dir(dir)?),
+        Some(dir) => {
+            check_out_dir_safety(dir, args.resume.as_deref())?;
+            Some(claim_run_dir(dir)?)
+        }
         None => None,
     };
     let stop = Arc::new(AtomicBool::new(false));
@@ -341,15 +358,32 @@ fn build_train_config(
         if is_explicit("denoise_steps") {
             saved.sample.num_steps = args.denoise_steps;
         }
+        if is_explicit("reward") || is_explicit("done") {
+            if args.reward != args.done {
+                return Err(invalid_config(
+                    "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither",
+                ));
+            }
+            let default_flow = FlowObjectiveConfig::default();
+            saved.model.predict_reward_done = true;
+            saved.flow.reward_loss_weight = default_flow.reward_loss_weight;
+            saved.flow.done_loss_weight = default_flow.done_loss_weight;
+        }
         saved.device = device;
         saved.save_dir = args.out.clone();
         return Ok(saved);
     }
 
+    if args.reward != args.done {
+        return Err(invalid_config(
+            "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither",
+        ));
+    }
+
     let image_size = parse_size(&args.size, 8, 1024, 8)?;
     let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space())
         .map_err(|e| world_error("world train", e))?;
-    let predict_reward_done = args.reward || args.done;
+    let predict_reward_done = args.reward && args.done;
     let model_cfg = WorldModelConfig::new(args.scale.to_world_scale(), image_size, args.context, action_cfg)
         .with_reward_done(predict_reward_done)
         .with_grad_checkpoint(args.grad_checkpoint);
@@ -380,6 +414,36 @@ fn build_train_config(
         save_dir: args.out.clone(),
         ..WorldTrainConfig::default()
     })
+}
+
+fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), CliError> {
+    let exists = dir.exists() || std::fs::symlink_metadata(dir).is_ok();
+    if !exists {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(rt_err("output_exists", format!("{} exists and is not a directory", json::path(dir)))
+            .hint("pick a new --out directory"));
+    }
+    let is_empty = std::fs::read_dir(dir).map(|mut rd| rd.next().is_none()).unwrap_or(false);
+    if is_empty {
+        return Ok(());
+    }
+    if let Some(ckpt) = resume_ckpt
+        && let (Ok(canon_dir), Ok(canon_ckpt)) = (std::fs::canonicalize(dir), std::fs::canonicalize(ckpt))
+        && canon_ckpt.starts_with(&canon_dir)
+    {
+        return Ok(());
+    }
+    Err(rt_err(
+        "output_exists",
+        format!("{} already exists and is not an empty run directory", json::path(dir)),
+    )
+    .hint(if resume_ckpt.is_some() {
+        "pick a new --out directory, or resume a checkpoint inside that run directory"
+    } else {
+        "pick a new --out directory, or resume with `--resume <DIR>/weights/last.folo`"
+    }))
 }
 
 fn claim_run_dir(dir: &Path) -> Result<RunClaim, CliError> {

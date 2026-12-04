@@ -8,7 +8,7 @@ use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, Namespace, TaskK
 use folo_world::{inspect_world_meta, load_world_weights};
 use serde_json::json;
 
-use crate::bench::{not_found_err, rt_err};
+use crate::bench::{not_found_err, rt_err, usage_err};
 use crate::cli::{WorldExportArgs, WorldExportDtypeArg, WorldInspectArgs};
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
@@ -16,6 +16,11 @@ use crate::output_file::OutputFile;
 use super::{describe_action_space, format_bytes, solver_name, world_error, world_weights_error};
 
 pub(super) fn export(args: WorldExportArgs, out: Out) -> Result<(), CliError> {
+    if let Some(ref output) = args.output
+        && output.as_os_str().is_empty()
+    {
+        return Err(usage_err("--output path must not be empty"));
+    }
     if !args.model.exists() {
         return Err(not_found_err(
             "world_model_not_found",

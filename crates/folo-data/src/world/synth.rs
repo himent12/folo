@@ -183,12 +183,21 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
 /// and `world.yaml` into `dir`, and protects the output folder with [`crate::unfinished::claim`].
 pub fn write_world_synth(cfg: &WorldSynthConfig, dir: &Path) -> Result<WrittenWorldDataset> {
     cfg.validate()?;
+    let claim = crate::unfinished::claim(dir)?;
+    write_world_synth_claimed(cfg, claim)
+}
+
+/// Same as [`write_world_synth`], writing into a folder already owned via [`crate::unfinished::claim`].
+pub fn write_world_synth_claimed(
+    cfg: &WorldSynthConfig,
+    claim: crate::unfinished::Claim,
+) -> Result<WrittenWorldDataset> {
+    cfg.validate()?;
     let proto = create_env(&cfg.environment, cfg.env_config())?;
     let action_space = proto.action_space();
     let resolution = proto.resolution();
     let fps = proto.fps();
 
-    let claim = crate::unfinished::claim(dir)?;
     let shards_dir = claim.dir().join("shards");
     std::fs::create_dir_all(&shards_dir).map_err(|e| DataError::io(&shards_dir, e))?;
 

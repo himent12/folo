@@ -330,26 +330,64 @@ pub(super) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliE
 
 pub(super) fn world_data_error(e: DataError, path: &Path) -> CliError {
     use std::io::ErrorKind;
+    let display_path = |err_path: &Path| {
+        if !err_path.as_os_str().is_empty() {
+            json::path(err_path)
+        } else if !path.as_os_str().is_empty() {
+            json::path(path)
+        } else {
+            "<unknown path>".to_string()
+        }
+    };
     match e {
-        DataError::Io { source, .. } if source.kind() == ErrorKind::NotFound => {
-            not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(path)))
+        DataError::Io { path: err_path, source } if source.kind() == ErrorKind::NotFound => {
+            not_found_err("world_dataset_not_found", format!("{} does not exist", display_path(&err_path)))
                 .hint("pass a world dataset folder or `world.yaml` path")
         }
-        DataError::Io { source, .. }
+        DataError::Io { path: err_path, source }
             if matches!(source.kind(), ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty) =>
         {
-            rt_err("output_exists", format!("{} exists and is not an empty folder", json::path(path)))
+            rt_err("output_exists", format!("{} exists and is not an empty folder", display_path(&err_path)))
                 .hint("pick a new folder, or delete this one first")
         }
         e @ DataError::Unfinished(_) => {
             rt_err("dataset_unfinished", e.to_string()).hint(folo_data::unfinished::HINT)
         }
-        DataError::Format(m) if m.starts_with(folo_data::UNDETECTED) => rt_err("unknown_format", m)
-            .hint("expected a world dataset folder containing `world.yaml` (`folo world synth`)"),
+        DataError::Format(m) if m.starts_with(folo_data::UNDETECTED) || m.starts_with("UNDETECTED:") => {
+            rt_err("unknown_format", m)
+                .hint("expected a world dataset folder containing `world.yaml` (`folo world synth`)")
+        }
         DataError::Format(m) => rt_err("invalid_dataset", m),
+        e @ DataError::Label { .. } => rt_err("invalid_dataset", e.to_string()),
         DataError::Config(m) => invalid_config(m),
         e => io_err(e.to_string()),
     }
+}
+
+pub(super) fn check_action_space_compat(
+    meta: &WorldWeightsMeta,
+    candidate: &ActionSpace,
+    source_label: &str,
+) -> Result<(), CliError> {
+    if let Some(ref expected) = meta.action_space {
+        if expected != candidate {
+            return Err(invalid_config(format!(
+                "{source_label} action space ({}) does not match model action space ({})",
+                describe_action_space(candidate),
+                describe_action_space(expected),
+            )));
+        }
+        return Ok(());
+    }
+    let cand_cfg =
+        folo_world::WorldActionConfig::from_action_space(candidate).map_err(|e| world_error("world", e))?;
+    if cand_cfg != meta.model.action {
+        return Err(invalid_config(format!(
+            "{source_label} action space {cand_cfg:?} does not match model {:?}",
+            meta.model.action
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn load_world_model(

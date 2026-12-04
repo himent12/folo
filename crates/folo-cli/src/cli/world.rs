@@ -248,7 +248,7 @@ pub struct WorldTrainArgs {
     /// Gradient accumulation micro-batches per optimizer step [>= 1].
     #[arg(long, default_value_t = 1)]
     pub grad_accum: usize,
-    /// Frame resolution as square `N` or `WxH` (`>= 8` and divisible by 8 per side).
+    /// Frame resolution as square `N` or `WxH` (`8..=1024` and divisible by 8 per side).
     #[arg(long, value_name = "WxH", default_value = "64")]
     pub size: String,
     /// Number of past context frames concatenated along channels [>= 1].
@@ -400,7 +400,7 @@ pub struct WorldRolloutArgs {
     pub episode: Option<usize>,
     /// Action sequence: comma-separated discrete indices (`1,2,3`), action names (`up,right,down`), or JSON list
     /// (`[0,1,2]` or `[[0.5,0.2],[-0.5,0.2]]`).
-    #[arg(long, value_name = "SPEC")]
+    #[arg(long, value_name = "SPEC", allow_hyphen_values = true)]
     pub actions: Option<String>,
     /// Number of rollout steps [>= 1] [default: length of `--actions`, or 8 when `--actions` is omitted].
     #[arg(long)]

@@ -9,9 +9,9 @@ use folo_api::json;
 use folo_data::world::{
     Action, DoneFlag, EnvConfig, FrameCodec, Policy, ScriptedPolicy, WORLD_FORMAT_VERSION,
     WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage, WorldSynthConfig, WrittenWorldDataset,
-    create_env, encode_frame, write_world_synth,
+    create_env, encode_frame, write_world_synth_claimed,
 };
-use folo_data::{DataError, Rng, mix_seed};
+use folo_data::{DataError, Rng, mix_seed, unfinished::Claim};
 use serde_json::json;
 
 use crate::bench::{rt_err, usage_err};
@@ -61,9 +61,9 @@ pub(super) fn synth(args: WorldSynthArgs, out: Out) -> Result<(), CliError> {
     cfg.validate().map_err(|e| world_data_error(e, &args.out))?;
 
     let t0 = Instant::now();
-    let written = run_staged(&args.out, |dir| match args.format {
-        WorldFormatArg::Packed => write_world_synth(&cfg, dir),
-        WorldFormatArg::Frames => write_world_synth_frames(&cfg, dir),
+    let written = run_staged(&args.out, |claim| match args.format {
+        WorldFormatArg::Packed => write_world_synth_claimed(&cfg, claim),
+        WorldFormatArg::Frames => write_world_synth_frames(&cfg, claim),
     })?;
     let secs = t0.elapsed().as_secs_f64();
 
@@ -163,7 +163,7 @@ fn generate_frame_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<Frame
     })
 }
 
-fn write_world_synth_frames(cfg: &WorldSynthConfig, dir: &Path) -> Result<WrittenWorldDataset, DataError> {
+fn write_world_synth_frames(cfg: &WorldSynthConfig, claim: Claim) -> Result<WrittenWorldDataset, DataError> {
     let env_cfg = EnvConfig {
         resolution: cfg.resolution,
         fps: cfg.fps,
@@ -175,7 +175,6 @@ fn write_world_synth_frames(cfg: &WorldSynthConfig, dir: &Path) -> Result<Writte
     let resolution = proto.resolution();
     let fps = proto.fps();
 
-    let claim = folo_data::unfinished::claim(dir)?;
     let episodes: Vec<FrameEpisode> =
         (0..cfg.episodes).map(|i| generate_frame_episode(cfg, i)).collect::<Result<Vec<_>, _>>()?;
 
@@ -321,7 +320,7 @@ impl WorldSynthStage {
         }
         let mut tries = 0;
         let res = loop {
-            match folo_nn::io::publish_new(&self.stage, &self.target) {
+            match crate::dataset::synth::rename_dir_noreplace(&self.stage, &self.target) {
                 Ok(()) => break Ok(()),
                 Err(e)
                     if tries < 10
@@ -418,9 +417,19 @@ impl Drop for CleanEmptyGuard {
     }
 }
 
+fn remap_stage_error(err: DataError, stage: &Path, target: &Path) -> DataError {
+    match err {
+        DataError::Io { path, source } => {
+            let mapped = path.strip_prefix(stage).map(|rel| target.join(rel)).unwrap_or(path);
+            DataError::Io { path: mapped, source }
+        }
+        other => other,
+    }
+}
+
 fn run_staged(
     out_dir: &Path,
-    writer: impl FnOnce(&Path) -> Result<WrittenWorldDataset, DataError>,
+    writer: impl FnOnce(Claim) -> Result<WrittenWorldDataset, DataError>,
 ) -> Result<WrittenWorldDataset, CliError> {
     let can_stage = !out_dir.is_dir()
         && out_dir.file_name().is_some()
@@ -431,14 +440,19 @@ fn run_staged(
     if can_stage {
         let stage = WorldSynthStage::new(out_dir)?;
         let stage_path = stage.stage.clone();
-        let mut written = writer(&stage_path).map_err(|e| world_data_error(e, out_dir))?;
+        let map_err = |e| world_data_error(remap_stage_error(e, &stage_path, out_dir), out_dir);
+        let claim = folo_data::unfinished::claim(&stage_path).map_err(map_err)?;
+        let mut written = writer(claim).map_err(map_err)?;
         let final_root = stage.publish()?;
         written.manifest_path = final_root.join(WORLD_MANIFEST_FILE);
         written.root = final_root;
         Ok(written)
     } else {
+        // Acquire the directory claim BEFORE arming CleanEmptyGuard so a losing writer never
+        // deletes another writer's marker or dataset files.
+        let claim = folo_data::unfinished::claim(out_dir).map_err(|e| world_data_error(e, out_dir))?;
         let mut guard = CleanEmptyGuard { dir: out_dir.to_path_buf(), finished: false };
-        let written = writer(out_dir).map_err(|e| world_data_error(e, out_dir))?;
+        let written = writer(claim).map_err(|e| world_data_error(e, out_dir))?;
         guard.finished = true;
         Ok(written)
     }

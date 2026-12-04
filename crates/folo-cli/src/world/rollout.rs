@@ -20,8 +20,8 @@ use crate::output::{CliError, ExitCode, Out};
 use crate::output_file::OutputFile;
 
 use super::{
-    device_label, invalid_config, load_world_model, open_world_dataset, resolve_world_device, solver_name,
-    validate_env_name, world_error,
+    check_action_space_compat, device_label, invalid_config, load_world_model, open_world_dataset,
+    resolve_world_device, solver_name, validate_env_name, world_error,
 };
 
 const DEFAULT_ROLLOUT_STEPS: usize = 8;
@@ -40,10 +40,14 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
     if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.cfg)) {
         return Err(invalid_config(format!("--cfg must be finite and >= 0, got {}", args.cfg)));
     }
-    if let Some(ref out_path) = args.out
-        && out_path.as_os_str().is_empty()
-    {
-        return Err(usage_err("--out path must not be empty"));
+    if let Some(ref out_path) = args.out {
+        if out_path.as_os_str().is_empty() {
+            return Err(usage_err("--out path must not be empty"));
+        }
+        if std::fs::symlink_metadata(out_path).is_ok() {
+            return Err(rt_err("output_exists", format!("{} already exists", json::path(out_path)))
+                .hint("pick a new --out path, or delete the existing file first"));
+        }
     }
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
 
@@ -60,37 +64,35 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
 
     // Prepare context frames, action sequence, and optional ground-truth future frames.
     let (ctx_frames, actions, gt_frames, source_kind) = if let Some(ref env_id) = env_name {
-        let planned_steps = args.steps.unwrap_or(DEFAULT_ROLLOUT_STEPS);
-        let env_cfg = EnvConfig {
+        let probe_cfg = EnvConfig {
             resolution: target_size,
             fps: 15.0,
-            max_steps: (ctx_len + planned_steps + 128) as u32,
+            max_steps: 32,
             continuous: Some(meta.model.action.is_continuous()),
         };
-        let mut env = create_env(env_id, env_cfg).map_err(|e| invalid_config(e.to_string()))?;
-        let space = env.action_space();
-        let env_act =
-            WorldActionConfig::from_action_space(&space).map_err(|e| world_error("world rollout", e))?;
-        if env_act != meta.model.action {
-            return Err(invalid_config(format!(
-                "environment `{env_id}` action space {env_act:?} does not match model {:?}",
-                meta.model.action
-            )));
-        }
+        let probe_env = create_env(env_id, probe_cfg).map_err(|e| invalid_config(e.to_string()))?;
+        let space = probe_env.action_space();
+        drop(probe_env);
+        check_action_space_compat(&meta, &space, &format!("environment `{env_id}`"))?;
         let explicit_actions = args
             .actions
             .as_deref()
             .map(|spec| parse_actions(spec, &meta.model.action, Some(&space)))
             .transpose()?;
         let num_steps = match (&explicit_actions, args.steps) {
-            (Some(acts), Some(n)) => {
-                let _ = acts;
-                n
-            }
+            (Some(_), Some(n)) => n,
             (Some(acts), None) => acts.len(),
             (None, Some(n)) => n,
             (None, None) => DEFAULT_ROLLOUT_STEPS,
         };
+        let env_cfg = EnvConfig {
+            resolution: target_size,
+            fps: 15.0,
+            max_steps: u32::try_from(ctx_len.saturating_add(num_steps).saturating_add(128))
+                .unwrap_or(u32::MAX),
+            continuous: Some(meta.model.action.is_continuous()),
+        };
+        let mut env = create_env(env_id, env_cfg).map_err(|e| invalid_config(e.to_string()))?;
 
         let policy_kind = args.policy.unwrap_or(WorldPolicyArg::Mixed).to_policy_kind();
         let mut policy = ScriptedPolicy::new(policy_kind);
@@ -146,14 +148,7 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
             .hint(format!("pass `--episode` in 0..{}", split_ds.len())));
         }
         let space = split_ds.action_space().clone();
-        let ds_act =
-            WorldActionConfig::from_action_space(&space).map_err(|e| world_error("world rollout", e))?;
-        if ds_act != meta.model.action {
-            return Err(invalid_config(format!(
-                "dataset action space {ds_act:?} does not match model {:?}",
-                meta.model.action
-            )));
-        }
+        check_action_space_compat(&meta, &space, "dataset")?;
         let ep_len = split_ds.episode_len(ep_idx);
         if ep_len < ctx_len {
             return Err(rt_err(
@@ -429,6 +424,13 @@ fn parse_actions(
                 }
                 if v.iter().any(|x| !x.is_finite()) {
                     return Err(invalid_action(format!("action[{i}] contains non-finite value")));
+                }
+                if let Some(sp @ ActionSpace::Continuous { low, high, .. }) = space
+                    && !sp.contains(act)
+                {
+                    return Err(invalid_action(format!(
+                        "action[{i}] = {v:?} is outside allowed continuous bounds low={low:?}, high={high:?}"
+                    )));
                 }
             }
             _ => {

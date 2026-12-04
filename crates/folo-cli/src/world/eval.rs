@@ -10,7 +10,7 @@ use folo_bench::world::{
 use folo_data::Split;
 use folo_data::world::{Action, ENV_NAMES, EnvConfig, WorldDataset, create_env};
 use folo_world::{
-    FlowWorldModel, RolloutEngine, SampleConfig, WorldActionConfig, WorldEvalConfig, WorldEvaluator,
+    FlowWorldModel, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvaluator, WorldWeightsMeta,
 };
 use serde_json::json;
 
@@ -19,8 +19,8 @@ use crate::cli::{SplitArg, WorldBenchArgs, WorldEvalArgs, bounds};
 use crate::output::{CliError, Out};
 
 use super::{
-    device_label, invalid_config, load_world_model, open_world_dataset, resolve_world_device, solver_name,
-    validate_env_name, world_error,
+    check_action_space_compat, device_label, invalid_config, load_world_model, open_world_dataset,
+    resolve_world_device, solver_name, validate_env_name, world_error,
 };
 
 // ---- eval --------------------------------------------------------------------------------------------------------
@@ -72,6 +72,7 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
             )
             .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
         }
+        check_action_space_compat(&meta, split_ds.action_space(), "dataset")?;
         let r = WorldEvaluator::evaluate_dataset(&mut engine, split_ds, &eval_cfg)
             .map_err(|e| world_error("world eval", e))?;
         ("dataset", Some(split.to_string()), r)
@@ -80,9 +81,13 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         let env_cfg = EnvConfig {
             resolution: meta.model.image_size,
             fps: 15.0,
-            max_steps: (meta.model.context_len + args.horizon + 64) as u32,
+            max_steps: u32::try_from(meta.model.context_len.saturating_add(args.horizon).saturating_add(64))
+                .unwrap_or(u32::MAX),
             continuous: Some(meta.model.action.is_continuous()),
         };
+        let probe = create_env(env_id, env_cfg.clone()).map_err(|e| invalid_config(e.to_string()))?;
+        check_action_space_compat(&meta, &probe.action_space(), &format!("environment `{env_id}`"))?;
+        drop(probe);
         let r = WorldEvaluator::evaluate_env(&mut engine, env_id, env_cfg, &eval_cfg)
             .map_err(|e| world_error("world eval", e))?;
         ("env", None, r)
@@ -216,10 +221,10 @@ pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
     let (model, meta) = load_world_model(&args.model, device)?;
 
     let envs = if explicit_envs.is_empty() {
-        infer_compatible_envs(&meta.model.action)?
+        infer_compatible_envs(&meta)?
     } else {
         for env_name in &explicit_envs {
-            check_env_action_compat(env_name, &meta.model.action)?;
+            check_env_action_compat(env_name, &meta)?;
         }
         explicit_envs
     };
@@ -320,46 +325,40 @@ pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-fn infer_compatible_envs(action: &WorldActionConfig) -> Result<Vec<String>, CliError> {
-    let continuous = Some(action.is_continuous());
+fn infer_compatible_envs(meta: &WorldWeightsMeta) -> Result<Vec<String>, CliError> {
+    let continuous = Some(meta.model.action.is_continuous());
     let mut matched = Vec::new();
     for env_name in ENV_NAMES {
         let cfg = EnvConfig { resolution: [64, 64], max_steps: 32, continuous, ..EnvConfig::default() };
         if let Ok(env) = create_env(env_name, cfg)
-            && let Ok(env_act) = WorldActionConfig::from_action_space(&env.action_space())
-            && &env_act == action
+            && check_action_space_compat(meta, &env.action_space(), env_name).is_ok()
         {
             matched.push(env_name.to_string());
         }
     }
     if matched.is_empty() {
         return Err(invalid_config(format!(
-            "no built-in environment matches model action space {action:?}"
+            "no built-in environment matches model action space {:?}",
+            meta.action_space.as_ref().map(super::describe_action_space).unwrap_or_else(|| format!("{:?}", meta.model.action))
         ))
         .hint("built-in envs support discrete(9)=arena, discrete(3)=breakout, discrete(5)=drive, continuous(2)=arena/drive, continuous(1)=breakout"));
     }
     Ok(matched)
 }
 
-fn check_env_action_compat(env_name: &str, action: &WorldActionConfig) -> Result<(), CliError> {
+fn check_env_action_compat(env_name: &str, meta: &WorldWeightsMeta) -> Result<(), CliError> {
     let cfg = EnvConfig {
         resolution: [64, 64],
         max_steps: 32,
-        continuous: Some(action.is_continuous()),
+        continuous: Some(meta.model.action.is_continuous()),
         ..EnvConfig::default()
     };
     let env = create_env(env_name, cfg).map_err(|e| invalid_config(e.to_string()))?;
-    let env_act = WorldActionConfig::from_action_space(&env.action_space())
-        .map_err(|e| world_error("world bench", e))?;
-    if &env_act != action {
-        return Err(invalid_config(format!(
-            "environment `{env_name}` action space {env_act:?} does not match model action space {action:?}"
-        ))
-        .hint(
+    check_action_space_compat(meta, &env.action_space(), &format!("environment `{env_name}`")).map_err(|e| {
+        e.hint(
             "pass a compatible `--envs` list or omit `--envs` to infer compatible environments automatically",
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Deterministic 0..=100 composite score over the 4 benchmark axes.
