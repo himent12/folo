@@ -3,7 +3,7 @@ import { computed, effect, onCleanup, onWindow, signal, untrack, type MediaQuery
 import { hub } from '$lib/api/index';
 import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
-import type { Dataset, DatasetImage as Img, Model, Prediction, Run } from '$lib/api/types';
+import { FEATURE_WORLD_MODELS, type Dataset, type DatasetImage as Img, type Model, type Prediction, type Run } from '$lib/api/types';
 import { archFamily, archScaleRank } from '$lib/arch';
 import { sentence } from '$lib/format';
 import { hasWebGpu, inferenceShortTag, NO_WASM, probeWasm, servedBy, wasmFromFeatures, wasmFromSystem, type BrowserEngine } from '$lib/inference/browser';
@@ -264,7 +264,12 @@ export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => b
     if (hub.api.mock || hub.serverMock === true || hub.offline) return false;
     return hub.features !== null ? hub.features.includes('predict_options') : !!system.data?.features?.includes('predict_options');
   });
-  return { webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions };
+  const hasWorldModels = computed(() =>
+    hub.features !== null
+      ? hub.features.includes(FEATURE_WORLD_MODELS)
+      : !!system.data?.features?.includes(FEATURE_WORLD_MODELS),
+  );
+  return { webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels };
 }
 
 export function useLocalWeights(input: { modelAId: () => string | null; modelBId: () => string | null; isDestroyed: () => boolean }) {

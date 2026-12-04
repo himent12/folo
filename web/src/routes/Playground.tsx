@@ -14,6 +14,7 @@ import { BrowserEngine, type Backend } from '$lib/inference/browser';
 import { isOom } from '$lib/oom';
 import { router } from '$lib/router';
 import Page from '$lib/shell/Page';
+import PhoneSections from '$lib/shell/PhoneSections';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -57,7 +58,7 @@ export default function Playground() {
   const engine = new BrowserEngine();
   onCleanup(() => engine.dispose());
   const mediaActive = signal(false);
-  const { webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions } = useWasmAvailability(runOn, () => mediaActive.get());
+  const { webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels } = useWasmAvailability(runOn, () => mediaActive.get());
 
   let getCompareRunOn: () => RunOn | null = () => null, getComparePredB: () => Prediction | null = () => null;
   let syncModelUrl: ((id: string) => void) | null = null, clearCompare = () => {}, stopMedia = () => {}, clearBatch = () => {};
@@ -357,6 +358,15 @@ export default function Playground() {
           </>
         )}
       >
+        {hasWorldModels.get() ? (
+          <PhoneSections
+            label="Playground and world models"
+            items={[
+              { label: 'Playground', path: '/playground', current: true },
+              { label: 'World Models', path: '/world', current: false },
+            ]}
+          />
+        ) : null}
         {narrow.current && ranked.get().length ? pickers(false) : null}
 
         {models.error && !models.data ? (

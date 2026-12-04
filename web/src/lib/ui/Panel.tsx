@@ -31,7 +31,7 @@ css`
   .title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: var(--space-2); font-size: var(--type-base-size); line-height: var(--type-base-line); letter-spacing: var(--type-base-tracking); font-weight: var(--weight-medium); color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .meta { font-size: var(--type-sm-size); letter-spacing: 0; color: var(--text-tertiary); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
   .actions { display: flex; align-items: center; gap: var(--space-1); flex-shrink: 0; }
-  @media (max-width: 767px) { header { flex-wrap: wrap; row-gap: var(--space-2); } .title { flex: 1 0 auto; max-width: 100%; } .actions { flex-wrap: wrap; margin-left: auto; } }
+  @media (max-width: 767px) { header { flex-wrap: wrap; row-gap: var(--space-2); } .title { flex: 1 0 auto; max-width: 100%; } .actions { flex-wrap: wrap; margin-left: auto; max-width: 100%; } }
   .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .pad-md .body { padding: 0 var(--space-4) var(--space-4); }
   .pad-md header ~ .body, .pad-md > .body:first-child { padding-top: var(--space-4); }

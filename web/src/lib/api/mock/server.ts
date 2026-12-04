@@ -12,6 +12,7 @@ import { FOLO2_FEATURE } from '../../arch';
 import { BENCH_FEATURE, BENCH_GENERATED_FEATURE } from '../../bench/rules';
 import { CLOUD_SPOT_RESUME_FEATURE } from '../../cloud';
 import { LABEL_FEATURE } from '../../label';
+import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
 import { instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
@@ -21,6 +22,7 @@ import { renderImage } from './render';
 import { hash, smoothNoise } from './rng';
 import { clamp, DAY, HOUR, iso, mean, MIN, normPath, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
 import { archInfo, bestOf, epochAt, GPU_NAME, profiles, progressAt, toRun, trainEnd, type RunProfile } from './runs';
+import { MockWorld } from './world';
 
 export { sleep } from './util';
 
@@ -31,6 +33,7 @@ export type Scenario =
   | 'tensor-cores-off' | 'no-tensor-cores' | 'finishing' | 'train-split' | 'no-throughput'
   | 'amp-refused' | 'stale' | 'stale-lists' | 'no-wasm' | 'no-labeling' | 'all-agents'
   | 'no-bench' | 'bench-agent-fails' | 'bench-loop-gen0' | 'bench-failed-only'
+  | 'no-world'
   | 'cloud-none' | 'cloud-off' | 'cloud-trouble' | 'cloud-training' | 'cloud-upload';
 
 /** The `stale` scenario: how long the server answers before it stops. */
@@ -268,6 +271,7 @@ export class MockState {
   created = new Set<string>();
   label!: MockLabeling;
   bench!: MockBench;
+  world!: MockWorld;
   connections!: CloudConnection[];
   cloudOn!: boolean;
   unplugged = false;
@@ -293,6 +297,7 @@ export class MockServer {
       labeling: this.state.label, agents: () => mockAgents(this.scenario === 'all-agents'),
     });
     this.state.bench.designFails = scenario === 'bench-agent-fails';
+    this.state.world = new MockWorld(t0, scenario === 'empty');
     this.state.cloudOn = !['cloud-off', 'no-throughput'].includes(scenario);
     this.state.connections = this.state.cloudOn && !['empty', 'cloud-none'].includes(scenario) ? [seedConnection(t0, scenario === 'cloud-trouble')] : [];
     this.state.queue = this.state.runs.filter((p) => p.startedAt === null && !p.terminal).sort((a, b) => a.createdAt - b.createdAt).map((p) => p.id);
@@ -335,6 +340,7 @@ export class MockServer {
   protected capabilities = (): Capabilities => capabilities(this.state.ampRefused ? 'tensor-cores-off' : this.scenario);
   protected labeling = () => this.scenario !== 'no-labeling' && this.scenario !== 'no-throughput';
   protected benching = () => this.scenario !== 'no-bench' && this.labeling();
+  protected worldOn = () => this.scenario !== 'no-world' && this.scenario !== 'no-throughput';
 
   // ---------- system ----------
 
@@ -375,6 +381,7 @@ export class MockServer {
           ...(this.scenario === 'no-wasm' ? [] : ['web_wasm']),
           ...(this.labeling() ? [LABEL_FEATURE] : []),
           ...(this.benching() ? [BENCH_FEATURE, BENCH_GENERATED_FEATURE] : []),
+          ...(this.worldOn() ? [FEATURE_WORLD_MODELS] : []),
           ...(this.state.cloudOn ? ['cloud', CLOUD_SPOT_RESUME_FEATURE] : []),
         ],
         capabilities: this.capabilities(),

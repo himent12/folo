@@ -8,6 +8,7 @@
 import { overviewScenes, runCompareScenes, runNewScenes, runScenes } from './scenes/training.mjs';
 import { benchScenes, datasetScenes, labelScenes, modelScenes } from './scenes/catalog.mjs';
 import { playgroundScenes, settingsScenes, shellScenes, stateScenes } from './scenes/app.mjs';
+import { worldScenes } from './scenes/world.mjs';
 
 /** @type {Scene[]} */
 export const scenes = [
@@ -18,6 +19,7 @@ export const scenes = [
   ...runCompareScenes,
   ...modelScenes,
   ...playgroundScenes,
+  ...worldScenes,
   ...settingsScenes,
   ...labelScenes,
   ...benchScenes,

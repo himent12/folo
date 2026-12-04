@@ -1,0 +1,136 @@
+// Canvas frame drawing, RGBA-to-dataURL conversion, action labels, and keyboard mappings for World Playground.
+import type { WorldAction, WorldActionSpace } from '$lib/api/types';
+
+const canvasDrawSeq = new WeakMap<HTMLCanvasElement, number>();
+
+function nextCanvasDrawSeq(canvas: HTMLCanvasElement): number {
+  const seq = (canvasDrawSeq.get(canvas) ?? 0) + 1;
+  canvasDrawSeq.set(canvas, seq);
+  return seq;
+}
+
+/** Renders tight RGBA bytes onto a 2D canvas without smoothing so low-res world frames stay crisp. */
+export function drawRgbaToCanvas(canvas: HTMLCanvasElement | undefined, rgba: Uint8Array, width: number, height: number): void {
+  if (!canvas || width <= 0 || height <= 0) return;
+  nextCanvasDrawSeq(canvas);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.imageSmoothingEnabled = false;
+  const clamped = new Uint8ClampedArray(rgba);
+  if (typeof ImageData !== 'undefined') {
+    ctx.putImageData(new ImageData(clamped, width, height), 0, 0);
+  }
+}
+
+/** Draws an image URL or base64 PNG onto a 2D canvas without smoothing; newer draws cancel stale pending loads. */
+export function drawUrlToCanvas(canvas: HTMLCanvasElement | undefined, src: string, width: number, height: number): Promise<void> {
+  if (!canvas || !src) return Promise.resolve();
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return Promise.resolve();
+  const seq = nextCanvasDrawSeq(canvas);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      if (canvasDrawSeq.get(canvas) !== seq) { resolve(); return; }
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve();
+    };
+    img.onerror = () => resolve();
+    img.src = src;
+  });
+}
+
+/** Converts tight RGBA bytes into a PNG data URL (used for browser counterfactual filmstrips). */
+export function rgbaToDataUrl(rgba: Uint8Array, width: number, height: number): string {
+  if (typeof document === 'undefined' || width <= 0 || height <= 0) return '';
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx || typeof ImageData === 'undefined') return '';
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+    return canvas.toDataURL('image/png');
+  } catch {
+    return '';
+  }
+}
+
+/** Formats any discrete or continuous action cleanly for badges, scrubbers, and branch cards. */
+export function formatAction(space: WorldActionSpace | null | undefined, action: WorldAction): string {
+  if (typeof action === 'number') {
+    if (space?.kind === 'discrete') return space.names[action] ?? `action ${action}`;
+    return String(action);
+  }
+  const names = space?.kind === 'continuous' ? (space.names ?? []) : [];
+  return action.map((v, i) => `${names[i] ? `${names[i]} ` : ''}${v.toFixed(2)}`).join(', ');
+}
+
+/** Summarizes an action space into a concise human-readable label. */
+export function formatActionSpace(space: WorldActionSpace): string {
+  if (space.kind === 'discrete') return `Discrete (${space.names.length})`;
+  if (space.kind === 'continuous') return `Continuous (${space.dim}D)`;
+  return 'Unknown';
+}
+
+/** Maps a keyboard event key to a discrete action index based on action names (`up`/`down`/`left`/`right`/`noop`). */
+export function keyToDiscreteAction(key: string, names: readonly string[]): number | null {
+  const k = key.toLowerCase();
+  const find = (re: RegExp) => names.findIndex((n) => re.test(n));
+  if (k === 'arrowup' || k === 'w') { const i = find(/^(up|north|forward|accelerate)$/i); return i >= 0 ? i : null; }
+  if (k === 'arrowdown' || k === 's') { const i = find(/^(down|south|back|backward|brake)$/i); return i >= 0 ? i : null; }
+  if (k === 'arrowleft' || k === 'a') { const i = find(/^(left|west|steer_left)$/i); return i >= 0 ? i : null; }
+  if (k === 'arrowright' || k === 'd') { const i = find(/^(right|east|steer_right)$/i); return i >= 0 ? i : null; }
+  if (key === ' ' || k === 'spacebar') { const i = find(/^(noop|fire|action|stay|idle|brake)$/i); return i >= 0 ? i : 0; }
+  const digit = /^[1-9]$/.exec(k);
+  if (digit) {
+    const idx = Number(digit[0]) - 1;
+    return idx < names.length ? idx : null;
+  }
+  return null;
+}
+
+/** Short keycap hint displayed on discrete action pad buttons. */
+export function keyHintForAction(name: string, index: number): string {
+  const n = name.toLowerCase();
+  if (n === 'up' || n === 'north' || n === 'forward') return 'W / ↑';
+  if (n === 'down' || n === 'south' || n === 'back') return 'S / ↓';
+  if (n === 'left' || n === 'west') return 'A / ←';
+  if (n === 'right' || n === 'east') return 'D / →';
+  if (n === 'noop' || n === 'stay' || n === 'idle') return 'Space';
+  return String(index + 1);
+}
+
+/** Candidate actions for counterfactual branch comparisons (all discrete actions ordered non-noop first, or 3 continuous presets). */
+export function defaultCounterfactualActions(space: WorldActionSpace): { id: string; label: string; action: WorldAction }[] {
+  if (space.kind === 'discrete') {
+    const picks = space.names.map((name, idx) => ({ id: String(idx), label: name, action: idx as WorldAction }));
+    const nonNoop = picks.filter((p) => p.label.toLowerCase() !== 'noop');
+    const noop = picks.filter((p) => p.label.toLowerCase() === 'noop');
+    return nonNoop.length >= 2 ? [...nonNoop, ...noop] : picks;
+  }
+  if (space.kind === 'continuous') {
+    const mk = (vals: number[]) => Array.from({ length: space.dim }, (_, i) => {
+      const lo = space.low[i] ?? -1, hi = space.high[i] ?? 1;
+      const v = vals[i] ?? 0;
+      return Math.max(lo, Math.min(hi, v));
+    });
+    return [
+      { id: 'left', label: 'Steer left', action: mk([-0.75, 0.5]) },
+      { id: 'straight', label: 'Straight', action: mk([0, 0.6]) },
+      { id: 'right', label: 'Steer right', action: mk([0.75, 0.5]) },
+    ];
+  }
+  return [];
+}
+
+/** Formats PSNR in dB or an em-dash when null / undefined (exact zero MSE). */
+export function formatPsnr(psnr: number | null | undefined): string {
+  return typeof psnr === 'number' && Number.isFinite(psnr) ? `${psnr.toFixed(2)} dB` : '—';
+}

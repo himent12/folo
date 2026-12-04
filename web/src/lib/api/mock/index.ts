@@ -1,14 +1,18 @@
 // In-browser mock of the Studio API (`?mock=1`): training runs, agent labeling, vision benchmarks, and inference.
 // Extends `./server` (scenarios, throughput, shared state, system, datasets, models, cloud compute).
 
-import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RunEventHandlers } from '../client';
+import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RunEventHandlers, type WorldEventHandlers } from '../client';
 import type {
   Bench, BenchCatalog, BenchDesign, BenchEntry, BenchEntryImagePage, BenchEntryImagesQuery, BenchImageOptions,
   BenchImagePage, BenchImagesQuery, BenchLoop, BenchPrediction, BenchResult, Box, CliCommand, CloudConnection,
-  CloudOffer, CreateBench, CreateLabelJob, CreateRunOptions, Dataset, DesignBench, LabelAgent, LabelDatasetRequest,
-  LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine, PredictBox, PredictInput,
-  PredictOptions, Prediction, QueueRequest, Run, RunCloud, RunEstimate, RunLogs, RunMetrics, RunSamples, Sample,
-  StartBenchEntry, StartBenchLoop, StartLabeling, TrainConfig, UpdateBench, UpdateLabelJob,
+  CloudOffer, CreateBench, CreateLabelJob, CreateRunOptions, CreateWorldRun, CreateWorldSession, Dataset, DesignBench,
+  LabelAgent, LabelDatasetRequest, LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine,
+  PredictBox, PredictInput, PredictOptions, Prediction, QueueRequest, RegisterWorldDataset, Run, RunCloud, RunEstimate,
+  RunLogs, RunMetrics, RunSamples, Sample, StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset,
+  TrainConfig, UpdateBench, UpdateLabelJob, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage,
+  WorldEpisodesQuery, WorldEvalReport, WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel,
+  WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples,
+  WorldSession, WorldStepRequest, WorldStepResponse,
 } from '../types';
 import { applyQueueMove } from '../queue';
 import { uploadInChunks, type UploadProgress } from '../upload';
@@ -548,6 +552,57 @@ export class MockApi extends MockServer implements Api {
     const enabled = this.benching() && this.scenario !== 'no-throughput';
     return this.#pollStream(enabled, 250, (s) => h.connection?.(s), () => this.#benchState().subscribe(id, h), () => h.bench?.(this.#benchState().get(id, Date.now())), (now) => this.#benchState().tick(id, now));
   }
+
+  // ---------- world models ----------
+
+  async #worldCall<T>(path: string, fn: () => T, latency?: number): Promise<T> {
+    return this.call(() => {
+      if (this.scenario === 'no-throughput') throw this.noRoute(path);
+      if (!this.worldOn()) throw new ApiError(501, 'not_implemented', 'World models are not enabled on this server.', 'Upgrade folo serve to a build with world_models support.');
+      return fn();
+    }, latency);
+  }
+
+  worldEnvs(): Promise<WorldEnvInfo[]> { return this.#worldCall('GET /api/world/envs', () => this.state.world.envs(), 50); }
+  worldDatasets(): Promise<WorldDataset[]> { return this.#worldCall('GET /api/world/datasets', () => this.state.world.datasets()); }
+  worldDataset(id: string): Promise<WorldDataset> { return this.#worldCall(`GET /api/world/datasets/${id}`, () => this.state.world.dataset(id)); }
+  registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset> { return this.#worldCall('POST /api/world/datasets', () => this.state.world.registerDataset(body), 240); }
+  createSyntheticWorldDataset(body: SyntheticWorldDataset): Promise<WorldDataset> { return this.#worldCall('POST /api/world/datasets/synthetic', () => this.state.world.createSyntheticDataset(body), 350); }
+  deleteWorldDataset(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/datasets/${id}`, () => this.state.world.deleteDataset(id)); }
+  worldDatasetEpisodes(id: string, q: WorldEpisodesQuery = {}): Promise<WorldEpisodePage> { return this.#worldCall(`GET /api/world/datasets/${id}/episodes`, () => this.state.world.datasetEpisodes(id, q), 70); }
+  worldEpisode(datasetId: string, episodeId: string): Promise<WorldEpisodeDetail> { return this.#worldCall(`GET /api/world/datasets/${datasetId}/episodes/${episodeId}`, () => this.state.world.episode(datasetId, episodeId), 70); }
+  async worldFrameUrl(url: string): Promise<string> { return this.state.world.frameUrl(url); }
+  worldRuns(): Promise<WorldRun[]> { return this.#worldCall('GET /api/world/runs', () => this.state.world.runs(Date.now())); }
+  worldRun(id: string): Promise<WorldRun> { return this.#worldCall(`GET /api/world/runs/${id}`, () => this.state.world.run(id, Date.now())); }
+  createWorldRun(body: CreateWorldRun): Promise<WorldRun> { return this.#worldCall('POST /api/world/runs', () => this.state.world.createRun(body, Date.now()), 260); }
+  stopWorldRun(id: string): Promise<WorldRun> { return this.#worldCall(`POST /api/world/runs/${id}/stop`, () => this.state.world.stopRun(id, Date.now())); }
+  deleteWorldRun(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/runs/${id}`, () => this.state.world.deleteRun(id, Date.now())); }
+  worldRunMetrics(id: string): Promise<WorldRunMetrics> { return this.#worldCall(`GET /api/world/runs/${id}/metrics`, () => this.state.world.runMetrics(id, Date.now()), 120); }
+  worldRunSamples(id: string): Promise<WorldRunSamples> { return this.#worldCall(`GET /api/world/runs/${id}/samples`, () => this.state.world.runSamples(id, Date.now()), 120); }
+  worldRunEvents(id: string, h: WorldEventHandlers): () => void {
+    const enabled = this.worldOn() && this.scenario !== 'no-throughput';
+    return this.#pollStream(
+      enabled,
+      300,
+      (s) => h.connection?.(s),
+      () => this.state.world.subscribeRun(id, h),
+      () => { const r = this.state.world.run(id, Date.now()); h.status?.({ status: r.status, error: r.error, steps_per_epoch: r.steps_per_epoch, epochs: r.epochs }); },
+      (now) => this.state.world.tickRun(id, now),
+    );
+  }
+  worldModels(): Promise<WorldModel[]> { return this.#worldCall('GET /api/world/models', () => this.state.world.models(Date.now())); }
+  worldModel(id: string): Promise<WorldModel> { return this.#worldCall(`GET /api/world/models/${id}`, () => this.state.world.model(id, Date.now())); }
+  evalWorldModel(id: string, body: WorldEvalRequest = {}): Promise<WorldEvalReport> { return this.#worldCall(`POST /api/world/models/${id}/eval`, () => this.state.world.evalModel(id, body), 260); }
+  exportWorldModel(id: string, body: WorldExportSpec): Promise<WorldExportResult> { return this.#worldCall(`POST /api/world/models/${id}/export`, () => this.state.world.exportModel(id, body), 300); }
+  worldModelWeights(id: string): Promise<ArrayBuffer> { return Promise.reject(new ApiError(501, 'not_implemented', `Demo world model ${id} has no binary weights file.`, 'Connect to a live folo serve instance to run world models in the browser.')); }
+  worldModelWeightsUrl(id: string): string { return `/api/world/models/${encodeURIComponent(id)}/weights`; }
+  deleteWorldModel(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/models/${id}`, () => this.state.world.deleteModel(id, Date.now())); }
+  createWorldSession(body: CreateWorldSession): Promise<WorldSession> { return this.#worldCall('POST /api/world/sessions', () => this.state.world.createSession(body, Date.now()), 120); }
+  worldSession(id: string): Promise<WorldSession> { return this.#worldCall(`GET /api/world/sessions/${id}`, () => this.state.world.session(id)); }
+  stepWorldSession(id: string, body: WorldStepRequest): Promise<WorldStepResponse> { return this.#worldCall(`POST /api/world/sessions/${id}/step`, () => this.state.world.stepSession(id, body), 35); }
+  resetWorldSession(id: string, body: WorldResetRequest = {}): Promise<WorldSession> { return this.#worldCall(`POST /api/world/sessions/${id}/reset`, () => this.state.world.resetSession(id, body), 80); }
+  rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse> { return this.#worldCall(`POST /api/world/sessions/${id}/rollout`, () => this.state.world.rolloutSession(id, body), 120); }
+  deleteWorldSession(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/sessions/${id}`, () => this.state.world.deleteSession(id)); }
 
   // ---------- inference ----------
 

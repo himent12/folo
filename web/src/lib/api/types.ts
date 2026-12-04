@@ -307,3 +307,5 @@ export interface BenchLoop {
   verdict: BenchLoopVerdict | null; error: string | null; hint?: string | null;
 }
 export interface BenchEventMap { bench: Bench; entry: BenchEntry; loop: BenchLoop; removed: { id: string }; }
+
+export * from './worldTypes';

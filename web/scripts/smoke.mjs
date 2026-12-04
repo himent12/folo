@@ -15,7 +15,7 @@ const paths = [
   '/runs', ...runIds.map((/** @type {string} */ id) => `/runs/${id}`), '/runs/new',
   runIds.length ? `/runs/compare?ids=${runIds.slice(0, 3).join(',')}` : '/runs/compare',
   '/models', ...models.models.map((/** @type {{ id: string }} */ m) => `/models/${m.id}`),
-  modelId ? `/playground?model=${modelId}` : '/playground', '/settings',
+  modelId ? `/playground?model=${modelId}` : '/playground', '/world', '/settings',
 ];
 
 const browser = await launchBrowser({ fallback: false });

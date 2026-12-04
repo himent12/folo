@@ -8,7 +8,7 @@ export const ROUTES: Record<Exclude<RouteName, 'not-found'>, string> = {
   'bench-compare': 'BenchCompare', 'bench-entry': 'BenchEntry', 'bench-loop': 'BenchLoop',
   benchmark: 'Benchmark', benchmarks: 'Benchmarks', dataset: 'Dataset', datasets: 'Datasets',
   'label-job': 'LabelJob', 'label-jobs': 'LabelJobs', model: 'Model', models: 'Models',
-  overview: 'Overview', playground: 'Playground',
+  overview: 'Overview', playground: 'Playground', world: 'World',
   run: 'Run', 'run-compare': 'RunCompare', 'run-new': 'RunNew', runs: 'Runs', settings: 'Settings',
 };
 
@@ -17,7 +17,7 @@ type ScreenComponent = Component<Record<string, never>>;
 export type ScreenModule = { default: ScreenComponent };
 export interface StaggerOptions { batch?: number; delayMs?: number; order?: readonly ScreenName[] }
 
-const NAV_ORDER: readonly ScreenName[] = ['overview', 'datasets', 'runs', 'models', 'benchmarks', 'playground', 'settings'];
+const NAV_ORDER: readonly ScreenName[] = ['overview', 'datasets', 'runs', 'models', 'benchmarks', 'playground', 'world', 'settings'];
 const STAGGER_ORDER: readonly ScreenName[] = [...NAV_ORDER, ...(Object.keys(ROUTES) as ScreenName[]).filter((n) => !NAV_ORDER.includes(n))];
 
 /** Reactive lazy screen chunk loader with per-route caching, failure tracking, and idle staggered preloading. */
