@@ -53,7 +53,17 @@ fn cpu_refuses_f16_compute() {
 #[test]
 fn unary_ops() {
     let dev = dev16!();
-    let ops = [U::Silu, U::Sigmoid, U::Exp, U::Relu, U::Tanh, U::MulScalar(0.37), U::AddScalar(-1.5), U::Neg];
+    let ops = [
+        U::Silu,
+        U::Gelu,
+        U::Sigmoid,
+        U::Exp,
+        U::Relu,
+        U::Tanh,
+        U::MulScalar(0.37),
+        U::AddScalar(-1.5),
+        U::Neg,
+    ];
     for shape in [&[8usize, 64][..], &[3, 37], &[5, 7, 9]] {
         let x = randn(shape, 1);
         ops.into_iter().for_each(|op| c1(dev, &x, (1e-4, 1e-3), |t| t.unary(op)));

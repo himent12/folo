@@ -1,7 +1,8 @@
 //! Counter-based deterministic Philox-4x32-10 PRNG (Salmon et al., 2011) matching the WGSL GPU kernel.
 //!
-//! Pure 32-bit word arithmetic with 10 rounds; each counter block generates 4 uniform `f32` values in
-//! `[lo, hi)` (bit-exact across CPU and GPU) or 4 Box-Muller normal `f32` values `(mean, std)`.
+//! Pure 32-bit word arithmetic with 10 rounds; each counter block generates 4 uniform `f32`/`f16` values in
+//! `[lo, hi)` (bit-exact across CPU and GPU for `[0, 1)` and exact power-of-two spans; within 1 ULP for
+//! arbitrary `[lo, hi)` due to GPU FMA contraction) or 4 Box-Muller normal values `(mean, std)`.
 
 use crate::cpu::{CHUNK, PAR_MIN, alloc_uninit, par_chunks};
 use crate::{CpuStorage, DType, Error, Result, Storage};
@@ -43,14 +44,98 @@ pub fn philox_block(key: u64, offset: u64, block: u64) -> [u32; 4] {
     philox4x32_10([c as u32, (c >> 32) as u32, 0, 0], [key as u32, (key >> 32) as u32])
 }
 
+fn f16_next_up(h: half::f16) -> Option<half::f16> {
+    if h.to_f32() == 0.0 {
+        return Some(half::f16::from_bits(0x0001));
+    }
+    let b = h.to_bits();
+    if b == 0x7bff {
+        return None;
+    }
+    if h.is_sign_positive() {
+        Some(half::f16::from_bits(b + 1))
+    } else {
+        let nb = b - 1;
+        Some(if nb == 0x8000 { half::f16::ZERO } else { half::f16::from_bits(nb) })
+    }
+}
+
+fn f16_next_down(h: half::f16) -> Option<half::f16> {
+    if h.to_f32() == 0.0 {
+        return Some(half::f16::from_bits(0x8001));
+    }
+    let b = h.to_bits();
+    if b == 0xfbff {
+        return None;
+    }
+    if h.is_sign_negative() { Some(half::f16::from_bits(b + 1)) } else { Some(half::f16::from_bits(b - 1)) }
+}
+
+fn f16_ceil(x: f32) -> Option<half::f16> {
+    if x > half::f16::MAX.to_f32() {
+        return None;
+    }
+    if x <= half::f16::MIN.to_f32() {
+        return Some(half::f16::MIN);
+    }
+    let h = half::f16::from_f32(x);
+    if h.to_f32() < x { f16_next_up(h) } else { Some(h) }
+}
+
+fn f16_strict_below(x: f32) -> Option<half::f16> {
+    if x <= half::f16::MIN.to_f32() {
+        return None;
+    }
+    if x > half::f16::MAX.to_f32() {
+        return Some(half::f16::MAX);
+    }
+    let h = half::f16::from_f32(x);
+    if h.to_f32() >= x { f16_next_down(h) } else { Some(h) }
+}
+
+/// Validate `[lo, hi)` for `dtype` and return `(lo_clamp, hi_clamp)` in `f32` such that clamping a
+/// candidate value to `[lo_clamp, hi_clamp]` and casting to `dtype` always yields a finite value in
+/// `[lo, hi)` (or `lo` when `lo == hi`).
+pub fn uniform_clamp_bounds(dtype: DType, lo: f32, hi: f32) -> Result<(f32, f32)> {
+    let op = "rand_uniform_philox";
+    if !lo.is_finite() || !hi.is_finite() || lo > hi || !(hi - lo).is_finite() {
+        return Err(Error::invalid_arg(op, format!("bad range [{lo}, {hi})")));
+    }
+    match dtype {
+        DType::F32 => {
+            let hi_clamp = if lo < hi { hi.next_down() } else { lo };
+            Ok((lo, hi_clamp))
+        }
+        DType::F16 => {
+            if lo == hi {
+                let h = half::f16::from_f32(lo);
+                if !h.is_finite() {
+                    return Err(Error::invalid_arg(op, format!("f16 range endpoint {lo} is not finite")));
+                }
+                let v = h.to_f32();
+                return Ok((v, v));
+            }
+            let lo_h = f16_ceil(lo)
+                .ok_or_else(|| Error::invalid_arg(op, format!("no finite f16 in [{lo}, {hi})")))?;
+            let hi_h = f16_strict_below(hi)
+                .ok_or_else(|| Error::invalid_arg(op, format!("no finite f16 in [{lo}, {hi})")))?;
+            if lo_h.to_f32() > hi_h.to_f32() {
+                return Err(Error::invalid_arg(op, format!("no representable f16 in [{lo}, {hi})")));
+            }
+            Ok((lo_h.to_f32(), hi_h.to_f32()))
+        }
+        _ => Err(Error::UnsupportedDType { op, dtype }),
+    }
+}
+
 #[inline(always)]
-fn uniform_block(w: [u32; 4], lo: f32, hi: f32) -> [f32; 4] {
+fn uniform_block(w: [u32; 4], lo: f32, hi: f32, lo_clamp: f32, hi_clamp: f32) -> [f32; 4] {
     let span = hi - lo;
     [
-        lo + span * ((w[0] >> 8) as f32 * INV_2_24),
-        lo + span * ((w[1] >> 8) as f32 * INV_2_24),
-        lo + span * ((w[2] >> 8) as f32 * INV_2_24),
-        lo + span * ((w[3] >> 8) as f32 * INV_2_24),
+        (lo + span * ((w[0] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
+        (lo + span * ((w[1] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
+        (lo + span * ((w[2] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
+        (lo + span * ((w[3] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
     ]
 }
 
@@ -101,7 +186,8 @@ fn fill_blocks<T: Copy + Send>(
 
 /// Fill `out` with deterministic Philox-4x32-10 uniform samples in `[lo, hi)`.
 pub fn fill_uniform_f32(out: &mut [f32], lo: f32, hi: f32, key: u64, offset: u64) {
-    fill_blocks(out, key, offset, |w| uniform_block(w, lo, hi));
+    let hi_clamp = if lo < hi { hi.next_down() } else { lo };
+    fill_blocks(out, key, offset, |w| uniform_block(w, lo, hi, lo, hi_clamp));
 }
 
 /// Fill `out` with deterministic Philox-4x32-10 normal samples `(mean, std)`.
@@ -111,7 +197,8 @@ pub fn fill_normal_f32(out: &mut [f32], mean: f32, std: f32, key: u64, offset: u
 
 /// Fill `out` with deterministic Philox-4x32-10 `F16` uniform samples in `[lo, hi)`.
 pub fn fill_uniform_f16(out: &mut [half::f16], lo: f32, hi: f32, key: u64, offset: u64) {
-    fill_blocks(out, key, offset, |w| uniform_block(w, lo, hi).map(half::f16::from_f32));
+    let (lo_c, hi_c) = uniform_clamp_bounds(DType::F16, lo, hi).unwrap_or((lo, hi));
+    fill_blocks(out, key, offset, |w| uniform_block(w, lo, hi, lo_c, hi_c).map(half::f16::from_f32));
 }
 
 /// Fill `out` with deterministic Philox-4x32-10 `F16` normal samples `(mean, std)`.
@@ -128,15 +215,18 @@ pub(crate) fn cpu_rand_uniform(
     key: u64,
     offset: u64,
 ) -> Result<Storage> {
+    let (lo_c, hi_c) = uniform_clamp_bounds(dtype, lo, hi)?;
     match dtype {
         DType::F32 => {
             let mut v = alloc_uninit(len);
-            fill_uniform_f32(&mut v, lo, hi, key, offset);
+            fill_blocks(&mut v, key, offset, |w| uniform_block(w, lo, hi, lo_c, hi_c));
             Ok(Storage::Cpu(CpuStorage::F32(v)))
         }
         DType::F16 => {
             let mut v = vec![half::f16::ZERO; len];
-            fill_uniform_f16(&mut v, lo, hi, key, offset);
+            fill_blocks(&mut v, key, offset, |w| {
+                uniform_block(w, lo, hi, lo_c, hi_c).map(half::f16::from_f32)
+            });
             Ok(Storage::Cpu(CpuStorage::F16(v)))
         }
         _ => Err(Error::UnsupportedDType { op: "rand_uniform_philox", dtype }),
@@ -229,5 +319,25 @@ mod tests {
             "{z_mean} {}",
             z_var.sqrt()
         );
+    }
+
+    #[test]
+    fn uniform_endpoint_bounds_and_span_validation() {
+        // Overflowing span is rejected.
+        assert!(uniform_clamp_bounds(DType::F32, -f32::MAX, f32::MAX).is_err());
+        assert!(uniform_clamp_bounds(DType::F16, -f32::MAX, f32::MAX).is_err());
+        // Empty F16 interval with no representable f16 value is rejected.
+        assert!(uniform_clamp_bounds(DType::F16, 1.0001, 1.0002).is_err());
+
+        // Single-ULP F32 interval `[1.0, 1.0.next_up())` stays strictly below `hi`.
+        let hi = 1.0f32.next_up();
+        let mut u = [0.0f32; 16];
+        fill_uniform_f32(&mut u, 1.0, hi, 0, 0);
+        assert!(u.iter().all(|&x| x >= 1.0 && x < hi), "{u:?}");
+
+        // F16 uniform `[0.0, 1.0)` never rounds up to `1.0`.
+        let mut h = vec![half::f16::ZERO; 65_536];
+        fill_uniform_f16(&mut h, 0.0, 1.0, 0, 0);
+        assert!(h.iter().all(|x| x.is_finite() && x.to_f32() >= 0.0 && x.to_f32() < 1.0));
     }
 }

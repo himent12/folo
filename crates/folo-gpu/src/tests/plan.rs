@@ -185,7 +185,7 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
 
 #[test]
 fn run_many_records_replays_and_distinguishes_multi_input_signatures() {
-    let Some((ctx, d)) = register_private_dev(14) else { return };
+    let Some((ctx, d)) = register_private_dev(15) else { return };
     let _g = no_grad();
     let mk = |s: &[f32], shape: &[usize]| on_dev(Tensor::from_slice(s, shape).unwrap(), d);
     let (a, b, c) = (mk(&[1.0, 2.0, 3.0, 4.0], &[4]), mk(&[10.0, 20.0, 30.0, 40.0], &[4]), mk(&[2.0], &[1]));
@@ -235,18 +235,42 @@ fn run_many_records_replays_and_distinguishes_multi_input_signatures() {
     assert_eq!(vals(&p_sig.run_many(&[1], &[&x2, &x34], &|_| {}, sum2).unwrap()), [54.0]);
     assert_eq!(p_sig.replays(), 1);
 
-    // Aliased inputs during recording are refused cleanly.
+    // Aliased inputs bypass planning both before and after warming a distinct-input plan, so a closure
+    // that branches on `same_storage` never replays the distinct-input plan on `[&a, &a]`.
     let p_alias = ForwardPlans::new();
-    let add2 = |xs: &[&Tensor]| -> Result<Vec<Tensor>> { Ok(vec![xs[0].add(xs[1])?]) };
+    let branch_alias = |xs: &[&Tensor]| -> Result<Vec<Tensor>> {
+        if xs[0].same_storage(xs[1]) {
+            Ok(vec![xs[0].mul_scalar(10.0)?])
+        } else {
+            Ok(vec![xs[0].add(xs[1])?])
+        }
+    };
     (0..3).for_each(|_| {
-        assert_eq!(vals(&p_alias.run_many(&[0], &[&a, &a], &|_| {}, add2).unwrap()), [2.0, 4.0, 6.0, 8.0])
+        assert_eq!(
+            vals(&p_alias.run_many(&[0], &[&a, &b], &|_| {}, branch_alias).unwrap()),
+            [11.0, 22.0, 33.0, 44.0]
+        )
     });
-    assert_eq!(p_alias.replays(), 0);
-    assert!(
-        p_alias.refusal().is_some_and(|r| r.contains("two inputs share a buffer")),
-        "{:?}",
-        p_alias.refusal()
+    assert_eq!(p_alias.replays(), 1);
+    assert_eq!(
+        vals(&p_alias.run_many(&[0], &[&a, &a], &|_| {}, branch_alias).unwrap()),
+        [10.0, 20.0, 30.0, 40.0]
     );
+    assert_eq!(p_alias.replays(), 1);
+
+    // Input overlapping a listed external must be refused during recording so subsequent substitution
+    // with distinct inputs computes `a + b + w` (not `a + 2 * b`).
+    let p_ext = ForwardPlans::new();
+    let add_with_w = |xs: &[&Tensor]| -> Result<Vec<Tensor>> { Ok(vec![xs[0].add(xs[1])?.add(&w)?]) };
+    let want_aw = a.add(&w).unwrap().add(&w).unwrap().to_vec::<f32>().unwrap();
+    let want_ab = a.add(&b).unwrap().add(&w).unwrap().to_vec::<f32>().unwrap();
+    (0..3).for_each(|_| {
+        assert_eq!(vals(&p_ext.run_many(&[0], &[&a, &w], &|f| f(&w), add_with_w).unwrap()), want_aw)
+    });
+    assert_eq!(p_ext.replays(), 0);
+    assert!(p_ext.refusal().is_some_and(|r| r.contains("external")), "{:?}", p_ext.refusal());
+    assert_eq!(vals(&p_ext.run_many(&[0], &[&a, &b], &|f| f(&w), add_with_w).unwrap()), want_ab);
+    assert_eq!(p_ext.replays(), 0);
 
     // External weight mutation invalidates multi-input plan.
     let before = plans.replays();

@@ -498,6 +498,11 @@ impl GpuContext {
             return Err(format!("the call made {why}"));
         }
         let ext: FxMap<&wgpu::Buffer> = externals.iter().map(|b| (id_of(b), b)).collect();
+        for inp in inputs {
+            if inp == self.dummy() || ext.get(&id_of(inp)).is_some_and(|e| *e == inp) {
+                return Err("an input shares a buffer with a listed external tensor".into());
+            }
+        }
         let mut roles: FxMap<(wgpu::Buffer, Role)> = FxMap::default();
         let mut internal = Vec::new();
         for op in &rec.ops {

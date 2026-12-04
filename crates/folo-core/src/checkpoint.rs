@@ -9,9 +9,15 @@ use crate::{Error, Result, Tensor};
 /// Run `f(inputs)` without retaining intermediate activations, recomputing `f` during backward to obtain
 /// gradients for `inputs` and `params`.
 ///
-/// Every tensor in `params` must be a leaf (`p.is_leaf()`); non-leaf tensors should be passed in `inputs`.
-/// Any `requires_grad` leaf captured by `f` must be listed in `params` (or passed via `inputs`), otherwise
-/// backward returns [`Error::Autograd`] rather than silently dropping gradients.
+/// # Replay & capture contract
+/// - Every tensor in `params` must be a leaf (`p.is_leaf()`); non-leaf tensors should be passed in `inputs`.
+/// - Any `requires_grad` leaf captured by `f` must be listed in `params` (or passed via `inputs`), otherwise
+///   backward returns [`Error::Autograd`] rather than silently dropping gradients.
+/// - Every mutable tensor dependency read by `f` — including frozen (`requires_grad == false`) tensors or
+///   buffers that may be mutated in place before backward — must also be passed in `inputs` or `params` so
+///   storage-version checks catch in-place mutations (`Error::ModifiedInPlace`) before recomputation.
+/// - `f` must be deterministic across the forward and backward recomputation passes (for example, any
+///   stochastic op inside `f` should use an explicit seeded/counter RNG state rather than mutating shared RNG).
 ///
 /// Nested checkpoints are supported: inner checkpoints run directly under `no_grad` during the outer forward
 /// pass and record their own checkpoint nodes during outer backward recomputation.
@@ -37,9 +43,10 @@ where
         return f(&owned);
     }
 
-    let saved_autocast = autocast_dtype();
+    let saved_autocast = autocast_dtype().is_some();
     let detached_inputs: Vec<Tensor> = inputs.iter().map(|t| t.detach()).collect();
     let out = with_no_grad(|| f(&detached_inputs))?.detach();
+    let (out_dtype, out_device) = (out.dtype(), out.device());
 
     let saved_inputs: Vec<(Tensor, bool)> = inputs.iter().map(|t| (t.detach(), t.requires_grad())).collect();
     let saved_params: Vec<Tensor> = params.to_vec();
@@ -63,6 +70,12 @@ where
                 lhs: y.shape().clone(),
                 rhs: g.shape().clone(),
             });
+        }
+        if y.dtype() != out_dtype {
+            return Err(Error::DTypeMismatch { op: "checkpoint", expected: out_dtype, got: y.dtype() });
+        }
+        if y.device() != out_device {
+            return Err(Error::DeviceMismatch { op: "checkpoint", lhs: out_device, rhs: y.device() });
         }
         if !y.requires_grad() {
             return Ok(smallvec::smallvec![None; local_inputs.len() + saved_params.len()]);

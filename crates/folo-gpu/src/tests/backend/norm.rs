@@ -572,5 +572,19 @@ fn group_norm_and_pixel_shuffle_match_cpu() {
         );
         assert_close_t(g16.get(&w32).unwrap(), g32.get(&wr).unwrap(), 1e-2, 5e-3, "gn mixed f16 dw");
         assert_close_t(g16.get(&b32).unwrap(), g32.get(&br).unwrap(), 1e-2, 5e-3, "gn mixed f16 db");
+
+        // All-F16 GroupNorm forward + backward, and F32 input rejecting F16 parameters.
+        let (xa, wa, ba) = (lift(&x_q, DType::F16), lift(&w_f32, DType::F16), lift(&b_f32, DType::F16));
+        let ya = xa.group_norm(4, Some(&wa), Some(&ba), 1e-5).unwrap();
+        assert_eq!(ya.dtype(), DType::F16);
+        let ga = ya.backward_with(&gu.to_dtype(DType::F16).unwrap()).unwrap();
+        assert_eq!(
+            (ga.get(&xa).unwrap().dtype(), ga.get(&wa).unwrap().dtype(), ga.get(&ba).unwrap().dtype()),
+            (DType::F16, DType::F16, DType::F16)
+        );
+        assert!(matches!(
+            x32.group_norm(4, Some(&wa), None, 1e-5),
+            Err(folo_core::Error::DTypeMismatch { .. })
+        ));
     }
 }

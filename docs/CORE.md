@@ -336,7 +336,9 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
 - A thread-local `no_grad()` guard disables recording (`enable_grad()` / `with_grad()` temporarily re-enable it).
 - `folo_core::checkpoint(inputs, params, f)` trades compute for memory by running `f` under `no_grad` during the
   forward pass and recomputing it under `with_grad` + saved `with_autocast` on backward, verifying leaf params,
-  storage versions, and rejecting any unlisted `requires_grad` leaf captured by `f` (nested checkpoints supported).
+  output shape/dtype/device, storage versions for all declared inputs/params (including frozen tensors that may
+  be mutated before backward), and rejecting any unlisted `requires_grad` leaf captured by `f` (nested checkpoints
+  supported; `f` must be deterministic across forward and backward recomputation).
 - Fan-in gradients are summed in place when the running sum is a fresh tensor nothing else holds.
 - `testing::grad_check` compares autograd against central finite differences (f64 loss accumulation); every
   differentiable op has a check in `crates/folo-core/tests/grad.rs`.
@@ -382,7 +384,8 @@ Seeded RNG (`folo_core::rng::Rng`, xoshiro256++) for reproducible init, augmenta
 (`"xoshiro256pp"`), `state()` and `from_state()` save and resume the exact stream (the `folo.rng` checkpoint entry).
 For device-side deterministic sampling, `folo_core::rng::philox` implements pure-`u32` counter-based Philox-4x32-10
 behind `Tensor::rand_uniform_on` / `Tensor::randn_on` and the optional `Backend::rand_uniform_philox` /
-`Backend::rand_normal_philox` methods (bit-exact across CPU thread counts and GPU for uniform).
+`Backend::rand_normal_philox` methods (bit-exact across CPU thread counts, and bit-exact CPU/GPU for `[0, 1)`
+and exact power-of-two uniform spans; within 1 ULP for arbitrary `[lo, hi)` due to GPU FMA contraction).
 
 ## Backend integration contract
 This is the contract for folo-gpu and any other device.

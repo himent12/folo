@@ -1,7 +1,8 @@
 // Counter-based deterministic Philox-4x32-10 PRNG (pure u32 arithmetic; wasm32 / WebGPU portable).
 // Spec: MODE (0 = uniform [lo, hi), 1 = Box-Muller normal (mean, std)), optional f16 (alias T = f32 | f16).
 // Params: 0 = len (elements), 1 = blocks (ceil(len / 4)), 2 = key_lo, 3 = key_hi,
-//         4 = off_lo, 5 = off_hi, 6 = lo | mean, 7 = hi | std.
+//         4 = off_lo, 5 = off_hi, 6 = lo | mean, 7 = hi | std,
+//         8 = lo_clamp (MODE 0), 9 = hi_clamp (MODE 0).
 
 const PHILOX_M0: u32 = 0xD2511F53u;
 const PHILOX_M1: u32 = 0xCD9E8D57u;
@@ -68,22 +69,24 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     if (MODE == 0u) {
         let lo = pf(6u);
         let span = pf(7u) - lo;
+        let lo_c = pf(8u);
+        let hi_c = pf(9u);
         vals = vec4<f32>(
-            lo + span * (f32(w.x >> 8u) * INV_2_24),
-            lo + span * (f32(w.y >> 8u) * INV_2_24),
-            lo + span * (f32(w.z >> 8u) * INV_2_24),
-            lo + span * (f32(w.w >> 8u) * INV_2_24),
+            clamp(lo + span * (f32(w.x >> 8u) * INV_2_24), lo_c, hi_c),
+            clamp(lo + span * (f32(w.y >> 8u) * INV_2_24), lo_c, hi_c),
+            clamp(lo + span * (f32(w.z >> 8u) * INV_2_24), lo_c, hi_c),
+            clamp(lo + span * (f32(w.w >> 8u) * INV_2_24), lo_c, hi_c),
         );
     } else {
         let mean = pf(6u);
         let std_dev = pf(7u);
         let u1_a = 1.0 - f32(w.x >> 8u) * INV_2_24;
         let u2_a = f32(w.y >> 8u) * INV_2_24;
-        let r_a = sqrt(-2.0 * log(u1_a));
+        let r_a = sqrt(max(-2.0 * log(u1_a), 0.0));
         let th_a = TAU * u2_a;
         let u1_b = 1.0 - f32(w.z >> 8u) * INV_2_24;
         let u2_b = f32(w.w >> 8u) * INV_2_24;
-        let r_b = sqrt(-2.0 * log(u1_b));
+        let r_b = sqrt(max(-2.0 * log(u1_b), 0.0));
         let th_b = TAU * u2_b;
         vals = vec4<f32>(
             mean + std_dev * (r_a * cos(th_a)),

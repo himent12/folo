@@ -19,15 +19,31 @@ impl GpuBackend {
         offset: u64,
     ) -> Result<Storage> {
         let _p = profile::scope(|| format!("philox_uniform {len}"));
+        let clamp = folo_core::rng::philox::uniform_clamp_bounds(dtype, lo, hi)?;
         match dtype {
             CoreDType::F32 => self.alloc_wrap(dtype, len, |out| {
-                rng::rand_uniform_philox(&self.ctx, out, len, lo, hi, key, offset, kdt(dtype)).core()
+                rng::rand_uniform_philox_clamped(&self.ctx, out, len, lo, hi, clamp, key, offset, kdt(dtype))
+                    .core()
             }),
             CoreDType::F16 if self.ctx.caps().shader_f16 => self.alloc_wrap(dtype, len, |out| {
-                rng::rand_uniform_philox(&self.ctx, out, len, lo, hi, key, offset, kdt(dtype)).core()
+                rng::rand_uniform_philox_clamped(&self.ctx, out, len, lo, hi, clamp, key, offset, kdt(dtype))
+                    .core()
             }),
             CoreDType::F16 => {
-                let tmp = self.run_rand_uniform_philox(CoreDType::F32, len, lo, hi, key, offset)?;
+                let tmp = self.alloc_wrap(CoreDType::F32, len, |out| {
+                    rng::rand_uniform_philox_clamped(
+                        &self.ctx,
+                        out,
+                        len,
+                        lo,
+                        hi,
+                        clamp,
+                        key,
+                        offset,
+                        kdt(CoreDType::F32),
+                    )
+                    .core()
+                })?;
                 self.cast(View::new(&tmp, &Layout::contiguous(Shape::new(&[len]))), CoreDType::F16)
             }
             _ => Err(Error::UnsupportedDType { op: "rand_uniform_philox", dtype }),

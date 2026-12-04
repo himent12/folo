@@ -247,6 +247,17 @@ fn checkpoint_grads_and_semantics() -> Result<()> {
     }
     assert!(matches!(yi.sum_all()?.backward(), Err(Error::ModifiedInPlace { op: "checkpoint", .. })));
 
+    // 5b. In-place mutation of a frozen (requires_grad == false) tensor passed in `params` is also caught.
+    let xf = x.clone().requires_grad_();
+    let scale = Tensor::from_vec(vec![2.0f32; 6], [2, 3])?;
+    let scale_c = scale.clone();
+    let yf = checkpoint(&[&xf], std::slice::from_ref(&scale), move |xs| xs[0].mul(&scale_c))?;
+    {
+        let _g = no_grad();
+        scale.fill_assign(3.0)?;
+    }
+    assert!(matches!(yf.sum_all()?.backward(), Err(Error::ModifiedInPlace { op: "checkpoint", .. })));
+
     // 6. Autocast dtype is preserved during backward recomputation even after guard is dropped.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_c = seen.clone();

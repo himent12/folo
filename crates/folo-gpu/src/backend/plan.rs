@@ -78,6 +78,9 @@ impl ForwardPlans {
             return None;
         }
         let inputs = xs.iter().map(|x| dense_buffer(x)).collect::<Option<Vec<_>>>()?;
+        if (1..inputs.len()).any(|i| inputs[..i].contains(&inputs[i])) {
+            return None;
+        }
         Some((ctx, dev, inputs))
     }
 

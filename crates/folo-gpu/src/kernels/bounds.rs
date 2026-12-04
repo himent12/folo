@@ -69,7 +69,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "arg_reduce_rows" => spec.get_u32("MODE", 0) <= 2,
         "reduce_var_rows" => super::reduce::var_rows_fits(spec),
         "muon_gemm" => super::muon::gemm_fits(spec),
-        "philox_rng" => spec.get_u32("MODE", 0) <= 1,
+        "philox_rng" => matches!(spec.get("MODE"), Some(SpecVal::U32(0 | 1))),
         _ => true,
     }
 }
@@ -262,6 +262,8 @@ mod tests {
             ("tal_topk", sp!(K = 65)),
             ("tal_targets", sp!(K = 10, K2 = 65536)),
             ("det_box", sp!(R = 33)),
+            ("philox_rng", sp!()),
+            ("philox_rng", sp!(MODE = true)),
             ("philox_rng", sp!(MODE = 2)),
         ];
         for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {

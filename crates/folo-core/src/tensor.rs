@@ -205,9 +205,7 @@ impl Tensor {
         if !dtype.is_float() {
             return Err(Error::UnsupportedDType { op, dtype });
         }
-        if !lo.is_finite() || !hi.is_finite() || lo > hi {
-            return Err(Error::invalid_arg(op, format!("bad range [{lo}, {hi})")));
-        }
+        crate::rng::philox::uniform_clamp_bounds(dtype, lo, hi)?;
         let shape = shape.into();
         let b = backend::backend(device)?;
         let (key, offset) = (rng.next_u64(), rng.next_u64());
