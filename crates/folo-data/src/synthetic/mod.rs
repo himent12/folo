@@ -3,8 +3,8 @@
 //! `raster.rs` holds the anti-aliased signed-distance rasteriser and procedural backgrounds, `math.rs` the IEEE
 //! basic-operation sine, cosine and powers of two so a seed gives the same bytes on every build and platform.
 
-mod math;
-mod raster;
+pub(crate) mod math;
+pub(crate) mod raster;
 
 use crate::bbox::BBox;
 use crate::convert::{format_yolo_yaml, mkdir};

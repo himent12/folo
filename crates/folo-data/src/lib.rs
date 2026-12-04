@@ -14,6 +14,9 @@
 //! - **Loading** ([`DataLoader`]): worker threads decode and augment ahead; batches are identical for a given seed
 //!   and epoch whatever the number of workers.
 //! - **Synthetic data** ([`synthetic`]): procedural shapes datasets for tests, demos and benchmarks.
+//! - **World models** ([`world`]): `.fep` v1 binary episode shards, loose `frames` datasets, deterministic
+//!   multi-threaded [`world::SequenceLoader`], RAM caching, IEEE-exact synthetic environments (`arena`,
+//!   `breakout`, `drive`), scripted policies, and dataset validation/statistics.
 //! - **Tools** ([`audit`], [`check`], [`convert`], [`curate`], [`split`], [`pack`]): exact & perceptual (`dHash`)
 //!   duplicate and cross-split leakage auditing, line-level dataset validation, YOLO / COCO / Pascal VOC conversion,
 //!   dataset merging, class remapping and subset filtering, deterministic multi-label stratified splitting, and a
@@ -81,6 +84,7 @@ mod stats;
 pub mod synthetic;
 pub mod unfinished;
 pub mod warp;
+pub mod world;
 
 pub use audit::{
     AuditImageRef, AuditOptions, AuditReport, DEFAULT_DHASH_THRESHOLD, DuplicateGroup, NearDuplicateGroup,

@@ -118,6 +118,7 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[derive(Clone)]
 pub(crate) struct Canvas {
     pub w: usize,
     pub h: usize,
@@ -213,6 +214,29 @@ impl Canvas {
                 }
             }
         }
+    }
+
+    pub(crate) fn copy_from(&mut self, src: &Canvas) {
+        self.w = src.w;
+        self.h = src.h;
+        if self.px.len() == src.px.len() {
+            self.px.copy_from_slice(&src.px);
+        } else {
+            self.px.clear();
+            self.px.extend_from_slice(&src.px);
+        }
+    }
+
+    pub(crate) fn to_image_clean(&self) -> Image {
+        let len =
+            self.w.checked_mul(self.h).and_then(|n| n.checked_mul(3)).expect("synthetic image size overflow");
+        let mut data = buffers::scratch(len);
+        for (o, p) in data.as_chunks_mut::<3>().0.iter_mut().zip(&self.px) {
+            o[0] = (p[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+            o[1] = (p[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+            o[2] = (p[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        Image { width: self.w as u32, height: self.h as u32, data }
     }
 
     pub(crate) fn to_image(&self, grain: f32, seed: u64) -> Image {
