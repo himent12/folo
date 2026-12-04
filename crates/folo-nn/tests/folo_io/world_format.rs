@@ -470,7 +470,8 @@ impl WorldWithIntBuf {
     fn new(seed: u64) -> Self {
         let mut rng = Rng::seed(seed);
         let enc = Conv2d::new(Conv2dConfig::new(3, 4, 3).bias(true), &mut rng);
-        let indices = Tensor::from_vec(vec![0u32, 3, 1, 2], [4]).unwrap();
+        let s = seed as u32;
+        let indices = Tensor::from_vec(vec![s, s + 3, s + 1, s + 2], [4]).unwrap();
         Self { enc, indices }
     }
 }
@@ -534,13 +535,13 @@ fn world_ema_checkpoint_handles_non_floating_buffers() {
     let rep = file.load(&infer_dst, &LoadOptions::strict(Purpose::Inference)).unwrap();
     assert_eq!(rep.source, Source::Ema);
     assert!(rep.missing.is_empty() && rep.skipped.is_empty());
-    assert_eq!(infer_dst.indices.to_vec::<u32>().unwrap(), vec![0, 3, 1, 2]);
+    assert_eq!(infer_dst.indices.to_vec::<u32>().unwrap(), vec![5, 8, 6, 7]);
     assert_eq!(bits(&infer_dst.enc.weight), bits(&ema.module().enc.weight));
 
     let exp_path = dir.join("exp-intbuf.folo");
     file.export(&exp_path, FloatDType::F16, false).unwrap();
     let exp = FoloFile::open(&exp_path).unwrap();
-    assert_eq!(exp.tensor("indices").unwrap().to_vec::<u32>().unwrap(), vec![0, 3, 1, 2]);
+    assert_eq!(exp.tensor("indices").unwrap().to_vec::<u32>().unwrap(), vec![5, 8, 6, 7]);
 
     let resume_dst = WorldWithIntBuf::new(100);
     let mut resume_ema = ModelEma::new(WorldWithIntBuf::new(101), &resume_dst).unwrap();
@@ -549,7 +550,7 @@ fn world_ema_checkpoint_handles_non_floating_buffers() {
     let mut resume_opt = AdamW::new(r_groups).unwrap();
     let resumed = file.resume(&resume_dst, &mut resume_opt, Some(&mut resume_ema)).unwrap();
     assert!(resumed.report.missing.is_empty());
-    assert_eq!(resume_dst.indices.to_vec::<u32>().unwrap(), vec![0, 3, 1, 2]);
+    assert_eq!(resume_dst.indices.to_vec::<u32>().unwrap(), vec![5, 8, 6, 7]);
 }
 
 #[test]
@@ -590,8 +591,10 @@ fn custom_writers_reject_reserved_prefixes_and_unfused_fake_fusion() {
     fused_file.export(&fused_f16, FloatDType::F16, false).unwrap();
     assert!(FoloFile::open(&fused_f16).unwrap().file_metadata().fused());
 
-    // Invalid `bn_eps` values are rejected on fused custom export.
-    for bad_eps in [serde_json::json!(0.0), serde_json::json!(-1e-3), serde_json::json!("bad")] {
+    // Invalid `bn_eps` values (including subnormal f64 values that round to 0.0 in f32) are rejected.
+    for bad_eps in
+        [serde_json::json!(0.0), serde_json::json!(1e-50), serde_json::json!(-1e-3), serde_json::json!("bad")]
+    {
         cfg["bn_eps"] = bad_eps;
         let bad_cm =
             CustomMetadata::new(TaskKind::World, FileKind::Weights, "world-bn", cfg.clone()).unwrap();

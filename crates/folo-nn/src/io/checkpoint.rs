@@ -237,18 +237,20 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
         }
         (true, true) => {
             // ModelEma tracks every floating model tensor (parameters and floating buffers);
-            // non-floating buffers (e.g. U32/I64 index buffers) stay in the model namespace only.
+            // non-floating buffers (e.g. U32/I64 index buffers) stay in the model namespace only,
+            // though legacy custom EmaState checkpoints that also snapshot non-floating model buffers
+            // remain valid as long as every `ema.*` tensor matches a model tensor of identical shape.
             let tracked: BTreeSet<&str> = model
                 .iter()
                 .copied()
                 .filter(|n| file.info(n).is_some_and(|i| i.dtype.to_core().is_some_and(DType::is_float)))
                 .collect();
             let (missing, extra): (Vec<_>, Vec<_>) =
-                (tracked.difference(&ema_names).collect(), ema_names.difference(&tracked).collect());
+                (tracked.difference(&ema_names).collect(), ema_names.difference(&model).collect());
             ensure_err!(
                 missing.is_empty() && extra.is_empty(),
                 Metadata,
-                "the ema. set must cover the model's floating tensors exactly; missing {missing:?}, unexpected {extra:?}"
+                "the ema. set must cover every floating model tensor (and no non-model tensors); missing {missing:?}, unexpected {extra:?}"
             );
             for n in &ema_names {
                 let (a, b) = (file.info(n).expect("model"), file.info(&format!("ema.{n}")).expect("ema"));

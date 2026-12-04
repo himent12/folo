@@ -159,9 +159,9 @@ object and the optimizer groups, the LR and momentum of every group at any itera
 ## Loading rules
 1. Parse and validate the header (acceptance rules above). Partition tensors by namespace.
 2. Choose the source: for inference or export, the EMA weights if present (every `ema.<model name>` tensor with the
-   prefix stripped; the counter `ema.__updates` and any other `ema.__*` scalar are EMA state, never model tensors),
-   otherwise the model namespace. For resume, the model namespace, with `ema.` / `optim.` / `sched.` routed to their
-   owners.
+   prefix stripped, plus any non-floating model buffers from the model namespace not present under `ema.`; the counter
+   `ema.__updates` and any other `ema.__*` scalar are EMA state, never model tensors), otherwise the model namespace.
+   For resume, the model namespace, with `ema.` / `optim.` / `sched.` routed to their owners.
 3. **Strict** (the default) compares only the chosen source against the model's parameters and buffers. Missing names,
    unexpected names and shape mismatches are errors that list every offending name. When loading a detection file into
    an existing model that has its own class list, strict loading also requires `folo.classes` to be identical (same
@@ -186,7 +186,8 @@ Take the EMA state (or the model namespace), fuse Conv+BN in **F32**, then optio
 preserved from the source metadata, i.e. unset for unfused files): `folo export --format weights` always writes `F32`,
 while the Rust `export_tensors_any` / `FoloFile::export` APIs with `fuse = false` support both `F32` and `F16` (for
 models without BatchNorm; passing `fuse = true` on an unfused custom-task model requires at least one
-`<prefix>.conv.weight` + `<prefix>.bn.{weight,bias,running_mean,running_var}` Conv+BN pair). Every
+`<prefix>.conv.weight` + `<prefix>.bn.{weight,bias,running_mean,running_var}` Conv+BN pair and honours optional
+positive `f32`-finite `folo.config.bn_eps`, defaulting to `1e-3`). Every
 weights export drops the checkpoint-only metadata keys listed above (`folo.train`, `folo.optim`, `folo.sched`,
 `folo.ema`, `folo.rng`, `folo.epoch`, `folo.best`, `folo.amp`), preserves `folo.metrics`, `folo.created` and unknown
 `folo.*` keys, and stamps `folo.version` with the exporter's version.

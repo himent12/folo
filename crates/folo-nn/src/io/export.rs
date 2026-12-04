@@ -169,8 +169,15 @@ fn bn_eps_for(meta: &FileMetadata) -> Result<f64> {
             None => Ok(crate::BN_EPS),
             Some(v) => v
                 .as_f64()
-                .filter(|&eps| eps > 0.0 && eps.is_finite())
-                .ok_or_else(|| Error::Metadata("folo.config.bn_eps must be a positive finite number".into())),
+                .filter(|&eps| {
+                    let eps32 = eps as f32;
+                    eps > 0.0 && eps.is_finite() && eps32 > 0.0 && eps32.is_finite()
+                })
+                .ok_or_else(|| {
+                    Error::Metadata(
+                        "folo.config.bn_eps must be a positive finite f32-representable number".into(),
+                    )
+                }),
         },
     }
 }
@@ -182,8 +189,12 @@ fn export_contents_any(
     fuse: bool,
 ) -> Result<FileContents> {
     meta.validate()?;
+    let mut seen = std::collections::HashSet::with_capacity(tensors.len());
     for (n, _) in &tensors {
         super::file::validate_model_tensor_name(n)?;
+        if !seen.insert(n.as_str()) {
+            return Err(Error::Invalid(format!("duplicate model tensor name `{n}`")));
+        }
     }
     let tensors = if fuse && !meta.fused() {
         let before_len = tensors.len();
