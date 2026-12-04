@@ -407,4 +407,82 @@ fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot
     let cc_step = cc_engine.step(&Action::Discrete(0)).unwrap();
     let decoded = cc_step.frame_image().unwrap();
     assert!(decoded.data.iter().all(|&b| b == 255), "custom 3ch 1x codec::decode must recover white pixels");
+
+    // Non-finite ODE outputs (`NaN` / `+inf`) must NOT be silently clamped into black `[0, 0, 0]`
+    // and awarded 100 dB PSNR against a black target frame.
+    struct NonFiniteModel {
+        cfg: WorldModelConfig,
+        val: f32,
+    }
+    impl Module for NonFiniteModel {}
+    impl WorldModel for NonFiniteModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            _context: &Tensor,
+            _t: &Tensor,
+            _tau: &Tensor,
+            _action: &Tensor,
+        ) -> folo_world::Result<folo_world::VelocityOutput> {
+            let v = Tensor::full_with(x_t.dims(), self.val as f64, x_t.dtype(), x_t.device())?;
+            Ok(folo_world::VelocityOutput { velocity: v, reward: None, done_logits: None })
+        }
+    }
+    for bad_val in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        let nf_cfg = WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [16, 16],
+            2,
+            WorldActionConfig::Discrete { num_actions: 2 },
+        );
+        let black = Image::new(16, 16, [0, 0, 0]);
+        let black_ds = folo_data::world::InMemoryWorldDataset {
+            split: folo_data::Split::Val,
+            action_space: folo_data::world::ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
+            fps: 15.0,
+            resolution: [16, 16],
+            has_rewards: false,
+            has_dones: false,
+            episodes: vec![folo_data::world::InMemoryEpisode {
+                id: "black".into(),
+                frames: vec![black.clone(); 4],
+                transitions: folo_data::world::EpisodeTransitions {
+                    actions_discrete: vec![0, 1, 0],
+                    actions_continuous: Vec::new(),
+                    rewards: None,
+                    dones: None,
+                },
+                meta_json: None,
+            }],
+        };
+        let mut nf_engine = RolloutEngine::new(
+            NonFiniteModel { cfg: nf_cfg, val: bad_val },
+            SampleConfig::new(OdeSolver::Euler, 1),
+            7,
+        )
+        .unwrap();
+        let eval_cfg = folo_world::WorldEvalConfig {
+            sample: SampleConfig::new(OdeSolver::Euler, 1),
+            horizon: 2,
+            max_episodes: 1,
+            counterfactual_pairs: 1,
+            counterfactual_horizon: 1,
+            entity_color_tol: 36,
+            seed: 7,
+        };
+        let res = folo_world::WorldEvaluator::evaluate_dataset(&mut nf_engine, &black_ds, &eval_cfg).unwrap();
+        assert!(
+            res.report.psnr_1step.is_none(),
+            "non-finite rollout ({bad_val}) must invalidate psnr_1step, got {:?}",
+            res.report.psnr_1step
+        );
+        assert!(
+            res.report.copy_last_delta_psnr.is_none(),
+            "non-finite rollout ({bad_val}) must invalidate copy_last_delta_psnr"
+        );
+        assert_eq!(res.report.acs_acc, 0.0, "non-finite rollout ({bad_val}) must not score ACS hits");
+    }
 }

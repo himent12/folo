@@ -130,8 +130,11 @@ impl SampleConfig {
 /// Device-resident output of one ODE sampling pass.
 #[derive(Debug, Clone)]
 pub struct SampleOutput {
-    /// Sampled next frame `[B, 3, H, W]` in `[-1.0, 1.0]`.
+    /// Sampled next frame/latent `[B, C_z, H, W]` (clamped to `[-1.0, 1.0]` when `clamp_output` is set).
     pub frame: Tensor,
+    /// Pre-clamp ODE output `[B, C_z, H, W]` preserved so evaluators can detect non-finite rollouts
+    /// before clamping maps `±inf` or `NaN` into finite bounds.
+    pub raw_frame: Tensor,
     /// Optional symlog reward `[B, 1]` from the final conditioned evaluation.
     pub reward: Option<Tensor>,
     /// Optional 2-class done logits `[B, 2]` from the final conditioned evaluation.
@@ -271,8 +274,8 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
         }
     }
 
-    let frame = if cfg.clamp_output { x.clamp(-1.0, 1.0)? } else { x };
-    Ok(SampleOutput { frame, reward: last_reward, done_logits: last_done })
+    let (frame, raw_frame) = if cfg.clamp_output { (x.clamp(-1.0, 1.0)?, x) } else { (x.clone(), x) };
+    Ok(SampleOutput { frame, raw_frame, reward: last_reward, done_logits: last_done })
 }
 
 /// Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`) and

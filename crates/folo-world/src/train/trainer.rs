@@ -84,6 +84,13 @@ impl WorldTrainer {
         validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
         if let Some(ref vds) = val_ds {
             validate_dataset_action_compat(&cfg.model.action, vds.action_space())?;
+            if vds.action_space() != train_ds.action_space() {
+                return Err(WorldError::Invalid(format!(
+                    "validation dataset action space {:?} does not match training dataset action space {:?}",
+                    vds.action_space(),
+                    train_ds.action_space()
+                )));
+            }
         }
         let train_has_rewards = train_ds.has_rewards();
         let train_has_dones = train_ds.has_dones();
@@ -160,17 +167,46 @@ impl WorldTrainer {
         train_ds: Arc<dyn WorldDataset>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
+        let train_space = train_ds.action_space().clone();
         let mut trainer = Self::new(cfg, train_ds, val_ds)?;
         let ema_ref: Option<&mut dyn EmaState> = match trainer.ema.as_mut() {
             Some(e) => Some(e),
             None => None,
         };
         let resumed =
-            resume_world_checkpoint(ckpt_path, &trainer.model, trainer.optimizer.as_mut(), ema_ref)?;
+            resume_world_checkpoint(&ckpt_path, &trainer.model, trainer.optimizer.as_mut(), ema_ref)?;
 
         let saved_cfg: WorldTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
             .map_err(|e| WorldError::Invalid(format!("checkpoint folo.train config is invalid: {e}")))?;
         validate_resume_config_compat(&saved_cfg, &trainer.cfg)?;
+
+        if let Some(ref saved_space) = resumed.meta.action_space
+            && saved_space != &train_space
+        {
+            return Err(WorldError::Invalid(format!(
+                "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
+            )));
+        }
+
+        let want_sched = trainer.schedule.contract();
+        let got_sched = resumed.resumed.schedule.contract();
+        if want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind {
+            return Err(WorldError::Invalid(format!(
+                "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
+                got_sched.epochs,
+                got_sched.steps_per_epoch,
+                got_sched.kind,
+                want_sched.epochs,
+                want_sched.steps_per_epoch,
+                want_sched.kind
+            )));
+        }
+        if want_sched.epochs < got_sched.epochs {
+            return Err(WorldError::Invalid(format!(
+                "cannot resume: requested epochs ({}) is smaller than checkpoint schedule epochs ({})",
+                want_sched.epochs, got_sched.epochs
+            )));
+        }
 
         match (trainer.cfg.amp, resumed.scaler) {
             (true, Some(sc)) => trainer.scaler = Some(sc),
@@ -190,17 +226,42 @@ impl WorldTrainer {
             return Err(WorldError::Invalid("checkpoint folo.rng is missing required `flow` stream".into()));
         }
 
+        trainer.schedule = if want_sched.epochs > got_sched.epochs {
+            let mut extended = got_sched.clone();
+            extended.epochs = want_sched.epochs;
+            LrSchedule::from_contract(extended)?
+        } else {
+            resumed.resumed.schedule
+        };
         trainer.meta = resumed.meta;
         trainer.meta.model.grad_checkpoint = trainer.cfg.model.grad_checkpoint;
-        trainer.schedule = resumed.resumed.schedule;
+        trainer.meta.default_solver = trainer.cfg.sample.solver;
+        trainer.meta.default_denoise_steps = trainer.cfg.sample.num_steps;
         trainer.rng = resumed.resumed.rng;
         trainer.start_epoch = resumed.resumed.epoch as u32;
         trainer.best = resumed.resumed.best;
-        trainer.best_from_val = resumed.best_from_val.unwrap_or_else(|| {
-            trainer.val_ds.is_some()
-                && trainer.cfg.eval_every > 0
-                && trainer.best.fitness.is_some_and(|v| v >= 0.0)
+        trainer.best_from_val = resumed.best_from_val.unwrap_or_else(|| match trainer.best.fitness {
+            Some(v) if v > 0.0 => true,
+            Some(v) if v < 0.0 => false,
+            _ => trainer.val_ds.is_some() && trainer.cfg.eval_every > 0,
         });
+
+        // If resuming into a different save directory, carry over the matching `best.folo` artifact
+        // when present so the new directory is not left without a best checkpoint if later epochs do
+        // not surpass the restored best metric.
+        if let Some(ref save_dir) = trainer.cfg.save_dir {
+            let dst_best = save_dir.join("weights").join("best.folo");
+            if !dst_best.exists()
+                && let Some(src_best) = ckpt_path.as_ref().parent().map(|p| p.join("best.folo"))
+                && src_best.is_file()
+            {
+                if let Some(parent) = dst_best.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&src_best, &dst_best)?;
+            }
+        }
+
         trainer.model.train();
         Ok(trainer)
     }

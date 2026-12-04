@@ -11,7 +11,9 @@ use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
 use folo_gpu::ForwardPlans;
 
-use crate::codec::{images_to_context_tensor, neg_one_tensor_to_image};
+use crate::codec::{
+    images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
+};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, symexp_f32};
@@ -38,6 +40,9 @@ pub struct RolloutState {
 pub struct RolloutStep {
     /// Device-resident predicted frame `[1, 3, H, W]` in `[-1.0, 1.0]`.
     pub frame: Tensor,
+    /// Pre-clamp sampled latent `[1, C_z, H_z, W_z]` directly from the ODE integrator so evaluators
+    /// can detect `NaN`/`±inf` before clamping or RGB conversion hides divergence.
+    pub raw_latent: Tensor,
     /// Optional device-resident symlog reward `[1, 1]`.
     pub reward_tensor: Option<Tensor>,
     /// Optional device-resident 2-class done logits `[1, 2]` (`[running, done]`).
@@ -50,6 +55,15 @@ impl RolloutStep {
     /// Download and convert [`Self::frame`] into an RGB [`Image`].
     pub fn frame_image(&self) -> Result<Image> {
         neg_one_tensor_to_image(&self.frame)
+    }
+
+    /// Download and convert [`Self::frame`] into an RGB [`Image`], returning `Ok(None)` if either
+    /// [`Self::raw_latent`] (pre-clamp) or [`Self::frame`] contains any non-finite value (`NaN`/`±inf`).
+    pub fn frame_image_checked(&self) -> Result<Option<Image>> {
+        if !tensor_all_finite(&self.raw_latent)? {
+            return Ok(None);
+        }
+        neg_one_tensor_to_image_checked(&self.frame)
     }
 
     /// Download and invert the symlog reward scalar, if predicted.
@@ -309,8 +323,9 @@ impl<W: WorldModel> RolloutEngine<W> {
             };
 
             const SLOT_NEXT_CTX: u8 = 1 << 0;
-            const SLOT_REWARD: u8 = 1 << 1;
-            const SLOT_DONE: u8 = 1 << 2;
+            const SLOT_RAW_LATENT: u8 = 1 << 1;
+            const SLOT_REWARD: u8 = 1 << 2;
+            const SLOT_DONE: u8 = 1 << 3;
             let recorded_mask = Cell::new(None::<u8>);
 
             let model = &self.model;
@@ -321,7 +336,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 |ins| {
                     let sampled = sample_next_frame_from_noise(model, ins[0], ins[2], ins[1], cfg)?;
                     let mut mask = 0u8;
-                    let mut out = Vec::with_capacity(4);
+                    let mut out = Vec::with_capacity(5);
                     let rgb_frame = if is_pixel_identity {
                         sampled.frame.clone()
                     } else {
@@ -336,6 +351,10 @@ impl<W: WorldModel> RolloutEngine<W> {
                     } else if !is_pixel_identity {
                         out.push(sampled.frame);
                         mask |= SLOT_NEXT_CTX;
+                    }
+                    if cfg.clamp_output || !is_pixel_identity {
+                        out.push(sampled.raw_frame);
+                        mask |= SLOT_RAW_LATENT;
                     }
                     if let Some(r) = sampled.reward {
                         out.push(r);
@@ -369,6 +388,11 @@ impl<W: WorldModel> RolloutEngine<W> {
             } else {
                 frame.clone()
             };
+            let raw_latent = if (slot_mask & SLOT_RAW_LATENT) != 0 {
+                iter.next().expect("raw latent output")
+            } else {
+                frame.clone()
+            };
             let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
             let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
 
@@ -376,7 +400,7 @@ impl<W: WorldModel> RolloutEngine<W> {
             self.state.step += 1;
             self.state.rng_counter += 1;
 
-            Ok(RolloutStep { frame, reward_tensor, done_logits, step: self.state.step })
+            Ok(RolloutStep { frame, raw_latent, reward_tensor, done_logits, step: self.state.step })
         })
     }
 

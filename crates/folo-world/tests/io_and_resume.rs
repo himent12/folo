@@ -352,23 +352,49 @@ fn round1_review_regressions_resize_resume_validation_f32_nan_missing_labels_and
     bad_amp.amp = true;
     assert!(WorldTrainer::resume(&ckpt, bad_amp, ds64_no_rd.clone(), None).is_err());
 
-    // 3b. Resuming with `model.grad_checkpoint` toggled AND `val_ds = None` / `eval_every = 0` must
-    //     succeed, preserve `best_val_psnr` provenance from the checkpoint, and save a new checkpoint cleanly.
+    // 3b. Resuming with `model.grad_checkpoint` toggled, `epochs` extended, `sample` overridden,
+    //     a new `save_dir`, and `val_ds = None` / `eval_every = 0` must:
+    //     - extend the LR schedule cleanly so the saved `last.folo` reopens & resumes without error,
+    //     - refresh `grad_checkpoint`, `default_solver`, and `default_denoise_steps` in metadata,
+    //     - preserve `best_val_psnr` provenance AND carry over `best.folo` into the new directory.
     let mut toggled_ckpt_cfg = train_cfg.clone();
     toggled_ckpt_cfg.model.grad_checkpoint = true;
+    toggled_ckpt_cfg.sample = SampleConfig::new(OdeSolver::Midpoint, 2);
     toggled_ckpt_cfg.epochs = 2;
     toggled_ckpt_cfg.eval_every = 0;
     toggled_ckpt_cfg.save_dir = Some(dir.join("resize-run-resumed"));
-    let mut t_resumed = WorldTrainer::resume(&ckpt, toggled_ckpt_cfg, ds64_no_rd.clone(), None).unwrap();
+    let mut t_resumed =
+        WorldTrainer::resume(&ckpt, toggled_ckpt_cfg.clone(), ds64_no_rd.clone(), None).unwrap();
     let res_sum = t_resumed.train().unwrap();
     assert_eq!(res_sum.epochs_completed, 2);
     assert_eq!(
         res_sum.best_val_psnr, summary.best_val_psnr,
         "resuming without val_ds must preserve saved validation PSNR provenance"
     );
-    assert!(dir.join("resize-run-resumed").join("weights").join("last.folo").is_file());
+    let resumed_last = dir.join("resize-run-resumed").join("weights").join("last.folo");
+    let resumed_best = dir.join("resize-run-resumed").join("weights").join("best.folo");
+    assert!(resumed_last.is_file());
+    assert!(resumed_best.is_file(), "resuming into a new save_dir must carry over best.folo");
 
-    // 3c. Eager `val_ds` action-space validation in `WorldTrainer::new`.
+    // Reopen and validate the extended-epoch `last.folo` (verifies `SchedContract` step <= total)
+    // and confirm refreshed metadata fields.
+    let reopened_meta = folo_world::inspect_world_meta(&resumed_last).unwrap();
+    assert!(reopened_meta.model.grad_checkpoint);
+    assert_eq!(reopened_meta.default_solver, OdeSolver::Midpoint);
+    assert_eq!(reopened_meta.default_denoise_steps, 2);
+    let _ = load_world_weights(&resumed_last).unwrap();
+    let _ = folo_world::inspect_world_meta(&resumed_best).unwrap();
+    // Second resume from the extended checkpoint must also succeed.
+    let mut third_cfg = toggled_ckpt_cfg.clone();
+    third_cfg.epochs = 3;
+    let _ = WorldTrainer::resume(&resumed_last, third_cfg, ds64_no_rd.clone(), None).unwrap();
+    // Shrinking `epochs` below checkpoint schedule must be rejected.
+    let mut shrunk_cfg = toggled_ckpt_cfg.clone();
+    shrunk_cfg.epochs = 1;
+    assert!(WorldTrainer::resume(&resumed_last, shrunk_cfg, ds64_no_rd.clone(), None).is_err());
+
+    // 3c. Eager `val_ds` action-space validation in `WorldTrainer::new` (both kind mismatch and
+    //     reordered discrete action names) AND checkpoint resume action-mapping mismatch.
     let bad_val_ds = Arc::new(InMemoryWorldDataset {
         split: Split::Val,
         action_space: folo_data::world::ActionSpace::Continuous {
@@ -383,7 +409,25 @@ fn round1_review_regressions_resize_resume_validation_f32_nan_missing_labels_and
         has_dones: false,
         episodes: Vec::new(),
     });
-    assert!(WorldTrainer::new(train_cfg, ds64_no_rd, Some(bad_val_ds)).is_err());
+    assert!(WorldTrainer::new(train_cfg.clone(), ds64_no_rd.clone(), Some(bad_val_ds)).is_err());
+
+    let mut reordered_names = match ds64_no_rd.action_space.clone() {
+        folo_data::world::ActionSpace::Discrete { names } => names,
+        _ => unreachable!(),
+    };
+    reordered_names.swap(0, 1);
+    let reordered_ds = Arc::new(InMemoryWorldDataset {
+        action_space: folo_data::world::ActionSpace::Discrete { names: reordered_names },
+        ..(*ds64_no_rd).clone()
+    });
+    assert!(
+        WorldTrainer::new(train_cfg.clone(), ds64_no_rd.clone(), Some(reordered_ds.clone())).is_err(),
+        "val_ds with reordered discrete action names must be rejected"
+    );
+    assert!(
+        WorldTrainer::resume(&ckpt, train_cfg, reordered_ds, None).is_err(),
+        "resume with reordered discrete action names must be rejected"
+    );
 
     // 4. Non-finite F32 batch must NOT corrupt live weights, EMA, or advance optimizer step count.
     let ds32 = synth_arena_dataset(1, 6, 23);

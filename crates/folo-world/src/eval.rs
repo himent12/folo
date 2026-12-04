@@ -10,6 +10,7 @@ use folo_data::world::{
 use folo_data::{Image, Rng, mix_seed};
 use serde::{Deserialize, Serialize};
 
+use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
@@ -100,6 +101,15 @@ impl WorldEvaluator {
         env_cfg.validate()?;
         let ctx_len = engine.model().config().context_len;
         let h_steps = cfg.horizon;
+        let probe_env = create_env(env_name, env_cfg.clone())?;
+        let env_act = WorldActionConfig::from_action_space(&probe_env.action_space())?;
+        if env_act != engine.model().config().action {
+            return Err(WorldError::Invalid(format!(
+                "evaluate_env: environment `{env_name}` action config {env_act:?} does not match model {:?}",
+                engine.model().config().action
+            )));
+        }
+        drop(probe_env);
 
         let mut acc = HorizonAccum::new(h_steps);
         let mut reward_acc = RewardDoneAccum::default();
@@ -144,26 +154,31 @@ impl WorldEvaluator {
 
                 let t0 = timer.mark();
                 let pred = engine.step_with_config(&a, &cfg.sample)?;
-                let pred_img = pred.frame_image()?;
+                let pred_checked = pred.frame_image_checked()?;
                 timer.record(t0);
 
-                acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt.frame)?;
+                if let Some(pred_img) = pred_checked {
+                    acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt.frame)?;
+                    if !gt.info.entities.is_empty() {
+                        let tracks =
+                            track_entities_by_color(&pred_img, &gt.info.entities, cfg.entity_color_tol);
+                        if let Some(err) = mean_tracking_error(&tracks) {
+                            ent_err_sum += err as f64;
+                            ent_err_n += 1;
+                        }
+                        ent_vis_sum += visibility_recall(&tracks) as f64;
+                        ent_vis_n += 1;
+                    }
+                    pred_prev = pred_img;
+                } else {
+                    acc.mark_non_finite(step_i);
+                    pred_prev = pred.frame_image()?;
+                }
                 reward_acc.record(pred.reward()?, gt.reward, pred.done()?, gt.done, gt_already_terminated);
                 if matches!(gt.done, DoneFlag::Terminated) {
                     gt_already_terminated = true;
                 }
 
-                if !gt.info.entities.is_empty() {
-                    let tracks = track_entities_by_color(&pred_img, &gt.info.entities, cfg.entity_color_tol);
-                    if let Some(err) = mean_tracking_error(&tracks) {
-                        ent_err_sum += err as f64;
-                        ent_err_n += 1;
-                    }
-                    ent_vis_sum += visibility_recall(&tracks) as f64;
-                    ent_vis_n += 1;
-                }
-
-                pred_prev = pred_img;
                 gt_prev = gt.frame;
             }
         }
@@ -200,6 +215,13 @@ impl WorldEvaluator {
         let target_size = engine.model().config().image_size;
         let h_steps = cfg.horizon;
         let space = ds.action_space();
+        let ds_act = WorldActionConfig::from_action_space(space)?;
+        if ds_act != engine.model().config().action {
+            return Err(WorldError::Invalid(format!(
+                "evaluate_dataset: dataset action config {ds_act:?} does not match model {:?}",
+                engine.model().config().action
+            )));
+        }
 
         let mut acc = HorizonAccum::new(h_steps);
         let mut reward_acc = RewardDoneAccum::default();
@@ -242,16 +264,21 @@ impl WorldEvaluator {
 
                 let t0 = timer.mark();
                 let pred = engine.step_with_config(&a, &cfg.sample)?;
-                let pred_img = pred.frame_image()?;
+                let pred_checked = pred.frame_image_checked()?;
                 timer.record(t0);
 
-                if step_i == 0 {
-                    first_gt = Some(gt_frame.clone());
-                    first_pred = Some(pred_img.clone());
-                    first_act = Some(a.clone());
+                if let Some(pred_img) = pred_checked {
+                    if step_i == 0 {
+                        first_gt = Some(gt_frame.clone());
+                        first_pred = Some(pred_img.clone());
+                        first_act = Some(a.clone());
+                    }
+                    acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt_frame)?;
+                    pred_prev = pred_img;
+                } else {
+                    acc.mark_non_finite(step_i);
+                    pred_prev = pred.frame_image()?;
                 }
-
-                acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt_frame)?;
                 if ds.has_rewards() || ds.has_dones() {
                     let gt_r = trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]);
                     let gt_d = trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx]);
@@ -267,7 +294,6 @@ impl WorldEvaluator {
                     }
                 }
 
-                pred_prev = pred_img;
                 gt_prev = gt_frame;
             }
 
@@ -277,11 +303,12 @@ impl WorldEvaluator {
                 && let Some(alt) = contrasting_action(space, &act1)
             {
                 engine.restore_state(branch_state)?;
-                let pred_alt = engine.step_with_config(&alt, &cfg.sample)?.frame_image()?;
-                let div = l1(&pred1, &pred_alt)?;
-                acs_div_sum += div;
-                if l1(&pred1, &gt1)? < l1(&pred_alt, &gt1)? {
-                    acs_acc_hits += 1;
+                if let Some(pred_alt) = engine.step_with_config(&alt, &cfg.sample)?.frame_image_checked()? {
+                    let div = l1(&pred1, &pred_alt)?;
+                    acs_div_sum += div;
+                    if l1(&pred1, &gt1)? < l1(&pred_alt, &gt1)? {
+                        acs_acc_hits += 1;
+                    }
                 }
                 acs_pairs += 1;
             }
@@ -356,28 +383,48 @@ fn evaluate_env_counterfactuals<W: WorldModel>(
         engine.reset_frames(&ctx_frames, Some(mix_seed(&[cfg.seed, 0xCF02, pair_idx as u64])))?;
         let branch = engine.fork_state();
         let mut p1 = Vec::with_capacity(cf_h);
+        let mut pair_finite = true;
         for _ in 0..cf_h {
-            p1.push(engine.step_with_config(&a1, &cfg.sample)?.frame_image()?);
+            match engine.step_with_config(&a1, &cfg.sample)?.frame_image_checked()? {
+                Some(img) => p1.push(img),
+                None => {
+                    pair_finite = false;
+                    break;
+                }
+            }
         }
         engine.restore_state(branch)?;
         let mut p2 = Vec::with_capacity(cf_h);
-        for _ in 0..cf_h {
-            p2.push(engine.step_with_config(&a2, &cfg.sample)?.frame_image()?);
+        if pair_finite {
+            for _ in 0..cf_h {
+                match engine.step_with_config(&a2, &cfg.sample)?.frame_image_checked()? {
+                    Some(img) => p2.push(img),
+                    None => {
+                        pair_finite = false;
+                        break;
+                    }
+                }
+            }
         }
 
-        let (mut l11, mut l22, mut l12, mut l21, mut pdiv, mut gdiv) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut gdiv = 0.0;
         for t in 0..cf_h {
-            l11 += l1(&p1[t], &gt1[t])?;
-            l22 += l1(&p2[t], &gt2[t])?;
-            l12 += l1(&p1[t], &gt2[t])?;
-            l21 += l1(&p2[t], &gt1[t])?;
-            pdiv += l1(&p1[t], &p2[t])?;
             gdiv += l1(&gt1[t], &gt2[t])?;
         }
-        div_sum += pdiv / (cf_h as f64);
         if gdiv > 0.0 {
             eligible += 1;
-            if (l11 + l22) < (l12 + l21) {
+        }
+        if pair_finite {
+            let (mut l11, mut l22, mut l12, mut l21, mut pdiv) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for t in 0..cf_h {
+                l11 += l1(&p1[t], &gt1[t])?;
+                l22 += l1(&p2[t], &gt2[t])?;
+                l12 += l1(&p1[t], &gt2[t])?;
+                l21 += l1(&p2[t], &gt1[t])?;
+                pdiv += l1(&p1[t], &p2[t])?;
+            }
+            div_sum += pdiv / (cf_h as f64);
+            if gdiv > 0.0 && (l11 + l22) < (l12 + l21) {
                 matched += 1;
             }
         }
@@ -451,6 +498,7 @@ fn finite_psnr(a: &Image, b: &Image) -> Result<f64> {
 
 struct HorizonAccum {
     counts: Vec<u64>,
+    non_finite: Vec<bool>,
     psnr_sum: Vec<f64>,
     ssim_sum: Vec<f64>,
     mse_sum: Vec<f64>,
@@ -463,6 +511,7 @@ impl HorizonAccum {
     fn new(horizon: usize) -> Self {
         Self {
             counts: vec![0; horizon],
+            non_finite: vec![false; horizon],
             psnr_sum: vec![0.0; horizon],
             ssim_sum: vec![0.0; horizon],
             mse_sum: vec![0.0; horizon],
@@ -470,6 +519,10 @@ impl HorizonAccum {
             motion_err_sum: vec![0.0; horizon],
             cl_delta_sum: vec![0.0; horizon],
         }
+    }
+
+    fn mark_non_finite(&mut self, h: usize) {
+        self.non_finite[h] = true;
     }
 
     fn add_step(
@@ -515,22 +568,24 @@ impl HorizonAccum {
         rd: &RewardDoneAccum,
     ) -> WorldEvalReport {
         let mut rollout = Vec::with_capacity(self.counts.len());
+        let any_non_finite = self.non_finite.iter().any(|&b| b);
         for h in 0..self.counts.len() {
+            let valid = !self.non_finite[h] && self.counts[h] > 0;
             let n = self.counts[h].max(1) as f64;
-            let psnr_h = (self.counts[h] > 0).then(|| (self.psnr_sum[h] / n) as f32);
+            let psnr_h = valid.then(|| (self.psnr_sum[h] / n) as f32);
             rollout.push(WorldHorizonMetric {
                 horizon: (h + 1) as u32,
                 psnr: psnr_h,
-                ssim: (self.ssim_sum[h] / n) as f32,
-                mse: (self.mse_sum[h] / n) as f32,
-                delta_l1: (self.delta_l1_sum[h] / n) as f32,
+                ssim: if valid { (self.ssim_sum[h] / n) as f32 } else { 0.0 },
+                mse: if valid { (self.mse_sum[h] / n) as f32 } else { 0.0 },
+                delta_l1: if valid { (self.delta_l1_sum[h] / n) as f32 } else { 0.0 },
             });
         }
         let psnr_1step = rollout.first().and_then(|m| m.psnr);
         let ssim_1step = rollout.first().map_or(0.0, |m| m.ssim);
         let total_n: u64 = self.counts.iter().sum();
-        let copy_last_delta_psnr =
-            (total_n > 0).then(|| (self.cl_delta_sum.iter().sum::<f64>() / total_n as f64) as f32);
+        let copy_last_delta_psnr = (!any_non_finite && total_n > 0)
+            .then(|| (self.cl_delta_sum.iter().sum::<f64>() / total_n as f64) as f32);
 
         WorldEvalReport {
             psnr_1step,
@@ -550,6 +605,7 @@ impl HorizonAccum {
 #[derive(Default)]
 struct RewardDoneAccum {
     reward_n: u64,
+    reward_non_finite: bool,
     reward_abs_sum: f64,
     done_n: u64,
     done_tp: u64,
@@ -567,8 +623,12 @@ impl RewardDoneAccum {
         gt_already_terminated: bool,
     ) {
         if let Some(pr) = pred_r {
-            self.reward_n += 1;
-            self.reward_abs_sum += (pr as f64 - gt_r as f64).abs();
+            if pr.is_finite() {
+                self.reward_n += 1;
+                self.reward_abs_sum += (pr as f64 - gt_r as f64).abs();
+            } else {
+                self.reward_non_finite = true;
+            }
         }
         if let Some(pd) = pred_d
             && !gt_already_terminated
@@ -584,7 +644,8 @@ impl RewardDoneAccum {
     }
 
     fn reward_mae(&self) -> Option<f32> {
-        (self.reward_n > 0).then(|| (self.reward_abs_sum / self.reward_n as f64) as f32)
+        (!self.reward_non_finite && self.reward_n > 0)
+            .then(|| (self.reward_abs_sum / self.reward_n as f64) as f32)
     }
 
     fn done_f1(&self) -> Option<f32> {

@@ -214,6 +214,50 @@ pub fn neg_one_tensor_to_image(frame: &Tensor) -> Result<Image> {
     Ok(Image { width: w as u32, height: h as u32, data: rgb })
 }
 
+/// Convert a `[1, 3, H, W]` or `[3, H, W]` tensor in `[-1.0, 1.0]` to an RGB [`Image`], returning
+/// `Ok(None)` if any value in `frame` is non-finite (`NaN` or `±inf`).
+pub fn neg_one_tensor_to_image_checked(frame: &Tensor) -> Result<Option<Image>> {
+    let (h, w) = match frame.dims() {
+        [1, 3, h, w] => (*h, *w),
+        [3, h, w] => (*h, *w),
+        dims => {
+            return Err(WorldError::Invalid(format!(
+                "neg_one_tensor_to_image_checked: expected [1, 3, H, W] or [3, H, W], got {dims:?}"
+            )));
+        }
+    };
+    let cpu = if frame.dtype() == DType::F32 {
+        frame.to_device(Device::Cpu)?
+    } else {
+        frame.to_dtype(DType::F32)?.to_device(Device::Cpu)?
+    };
+    let vals = cpu.to_vec::<f32>()?;
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Ok(None);
+    }
+    let plane = h * w;
+    let (r, rest) = vals.split_at(plane);
+    let (g, b) = rest.split_at(plane);
+    let mut rgb = vec![0u8; 3 * plane];
+    for i in 0..plane {
+        rgb[i * 3] = neg_one_to_u8(r[i]);
+        rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
+        rgb[i * 3 + 2] = neg_one_to_u8(b[i]);
+    }
+    Ok(Some(Image { width: w as u32, height: h as u32, data: rgb }))
+}
+
+/// Return `true` iff every element in `tensor` is finite (`!NaN && !Inf`).
+pub fn tensor_all_finite(tensor: &Tensor) -> Result<bool> {
+    let cpu = if tensor.dtype() == DType::F32 {
+        tensor.to_device(Device::Cpu)?
+    } else {
+        tensor.to_dtype(DType::F32)?.to_device(Device::Cpu)?
+    };
+    let vals = cpu.to_vec::<f32>()?;
+    Ok(vals.iter().all(|v| v.is_finite()))
+}
+
 #[inline]
 fn neg_one_to_u8(v: f32) -> u8 {
     if !v.is_finite() {
