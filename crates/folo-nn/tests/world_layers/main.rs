@@ -2,6 +2,8 @@
 //! `KvCache` causal/branching equivalence, `StandardGroups` norm grouping, GPU parity +
 //! `ForwardPlans::run_many` replay, and `FoloFile` (`TaskKind::World`) round-trip.
 
+mod regressions;
+
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
@@ -13,23 +15,23 @@ use folo_nn::*;
 use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
 
-fn core(e: Error) -> folo_core::Error {
+pub(crate) fn core(e: Error) -> folo_core::Error {
     match e {
         Error::Core(c) => c,
         other => folo_core::Error::InvalidArgument { op: "test", msg: other.to_string() },
     }
 }
 
-fn f32s(t: &Tensor) -> Vec<f32> {
+pub(crate) fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_vec::<f32>().unwrap()
 }
 
-fn bits(t: &Tensor) -> Vec<u32> {
+pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
     f32s(t).into_iter().map(f32::to_bits).collect()
 }
 
 #[track_caller]
-fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+pub(crate) fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
     assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
     let (g, w) = (f32s(got), f32s(want));
     for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
@@ -40,7 +42,7 @@ fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) 
     }
 }
 
-fn gpu() -> Option<Device> {
+pub(crate) fn gpu() -> Option<Device> {
     let ctx = match folo_gpu::GpuContext::shared() {
         Ok(c) => c,
         Err(e) => {

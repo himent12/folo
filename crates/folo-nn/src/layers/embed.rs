@@ -81,7 +81,16 @@ impl Forward for Embedding {
         let mut out_shape = indices.dims().to_vec();
         out_shape.push(self.embedding_dim());
         let flat = indices.reshape([indices.numel()])?;
-        let selected = self.weight.index_select(0, &flat)?;
+        // `index_select_backward` requires F32 gradients on both CPU and GPU; gather through F32 when
+        // differentiating a trainable F16 table and cast the result back to F16.
+        let selected = if self.weight.dtype() == DType::F16
+            && self.weight.requires_grad()
+            && folo_core::is_grad_enabled()
+        {
+            self.weight.to_dtype(DType::F32)?.index_select(0, &flat)?.to_dtype(DType::F16)?
+        } else {
+            self.weight.index_select(0, &flat)?
+        };
         Ok(selected.reshape(out_shape)?)
     }
 }
@@ -176,7 +185,9 @@ impl Forward for SinusoidalTimeEmbedding {
         let half = self.dim / 2;
         let t_col = t.reshape([b, 1])?;
         let freqs_row = self.freqs.reshape([1, half])?;
-        let (t_in, freqs_in, out_dtype) = if t_col.dtype() == freqs_row.dtype() {
+        // Always evaluate phase multiplication and trig in F32 to preserve accuracy at large timesteps
+        // (and support CPU F16 inputs where elementwise trig kernels require F32).
+        let (t_in, freqs_in, out_dtype) = if t_col.dtype() == DType::F32 && freqs_row.dtype() == DType::F32 {
             (t_col, freqs_row, None)
         } else {
             let dt = t_col.dtype();

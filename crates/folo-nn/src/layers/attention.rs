@@ -68,8 +68,8 @@ impl KvCache {
         Ok(())
     }
 
-    /// Append new `(k, v)` tensors (`[B, H, T_new, head_dim]`) and return the full concatenated `(K, V)`.
-    pub fn append(&mut self, k: Tensor, v: Tensor) -> Result<(Tensor, Tensor)> {
+    /// Validate and build the concatenated `(K, V)` tensors without mutating `self`.
+    fn preview_append(&self, k: Tensor, v: Tensor) -> Result<(Tensor, Tensor)> {
         let (bk, hk, _, dk) = k.dims4().map_err(|_| {
             Error::Invalid(format!("KvCache::append: k must be [B, H, T, D], got {:?}", k.dims()))
         })?;
@@ -92,7 +92,7 @@ impl KvCache {
                 v.device()
             )));
         }
-        let (full_k, full_v) = match (&self.k, &self.v) {
+        match (&self.k, &self.v) {
             (Some(pk), Some(pv)) => {
                 let (bp, hp, _, dp) = pk.dims4()?;
                 if (bp, hp, dp) != (bk, hk, dk) || (bp, hp, dp) != (bv, hv, dv) {
@@ -109,12 +109,29 @@ impl KvCache {
                         pk.device()
                     )));
                 }
-                (Tensor::cat(&[pk, &k], 2)?, Tensor::cat(&[pv, &v], 2)?)
+                if k.dims()[2] == 0 {
+                    Ok((pk.clone(), pv.clone()))
+                } else {
+                    Ok((Tensor::cat(&[pk, &k], 2)?, Tensor::cat(&[pv, &v], 2)?))
+                }
             }
-            _ => (k, v),
-        };
-        self.k = Some(full_k.clone());
-        self.v = Some(full_v.clone());
+            _ => Ok((k, v)),
+        }
+    }
+
+    fn commit(&mut self, full_k: Tensor, full_v: Tensor) {
+        if full_k.dims()[2] == 0 {
+            self.clear();
+        } else {
+            self.k = Some(full_k);
+            self.v = Some(full_v);
+        }
+    }
+
+    /// Append new `(k, v)` tensors (`[B, H, T_new, head_dim]`) and return the full concatenated `(K, V)`.
+    pub fn append(&mut self, k: Tensor, v: Tensor) -> Result<(Tensor, Tensor)> {
+        let (full_k, full_v) = self.preview_append(k, v)?;
+        self.commit(full_k.clone(), full_v.clone());
         Ok((full_k, full_v))
     }
 }
@@ -202,8 +219,13 @@ impl MultiHeadAttention {
     pub fn try_new(config: MultiHeadAttentionConfig, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
         let d = config.dim;
+        let qkv_out =
+            d.checked_mul(3).ok_or_else(|| Error::Invalid("MultiHeadAttention: 3 * dim overflow".into()))?;
+        let _ = qkv_out
+            .checked_mul(d)
+            .ok_or_else(|| Error::Invalid("MultiHeadAttention: projection weight size overflow".into()))?;
         let hd = d / config.num_heads;
-        let qkv = Linear::new(d, 3 * d, config.bias, rng);
+        let qkv = Linear::new(d, qkv_out, config.bias, rng);
         let q_norm = config.qk_norm.then(|| RmsNorm::new(hd)).transpose()?;
         let k_norm = config.qk_norm.then(|| RmsNorm::new(hd)).transpose()?;
         let out_proj = if config.out_zero_init {
@@ -226,12 +248,14 @@ impl MultiHeadAttention {
         out_proj: Linear,
     ) -> Result<Self> {
         config.validate()?;
-        let (d, hd) = (config.dim, config.dim / config.num_heads);
-        if qkv.weight.dims() != [3 * d, d] {
+        let d = config.dim;
+        let qkv_out =
+            d.checked_mul(3).ok_or_else(|| Error::Invalid("MultiHeadAttention: 3 * dim overflow".into()))?;
+        let hd = d / config.num_heads;
+        if qkv.weight.dims() != [qkv_out, d] {
             return Err(Error::Invalid(format!(
-                "MultiHeadAttention: qkv weight {:?} does not match [{}, {d}]",
-                qkv.weight.dims(),
-                3 * d
+                "MultiHeadAttention: qkv weight {:?} does not match [{qkv_out}, {d}]",
+                qkv.weight.dims()
             )));
         }
         if out_proj.weight.dims() != [d, d] {
@@ -239,6 +263,11 @@ impl MultiHeadAttention {
                 "MultiHeadAttention: out_proj weight {:?} does not match [{d}, {d}]",
                 out_proj.weight.dims()
             )));
+        }
+        if qkv.bias.is_some() != config.bias || out_proj.bias.is_some() != config.bias {
+            return Err(Error::Invalid(
+                "MultiHeadAttention: qkv/out_proj bias presence must match config.bias".into(),
+            ));
         }
         if q_norm.is_some() != config.qk_norm || k_norm.is_some() != config.qk_norm {
             return Err(Error::Invalid(
@@ -275,7 +304,16 @@ impl MultiHeadAttention {
     }
 
     /// Run attention on `x` (`[B, N, D]`) with optional 1-D `rope`, 2-D `rope2d` `(table, h, w)`,
-    /// incremental `kv_cache`, and broadcastable additive `attn_mask` (e.g. `0.0` / `-inf`).
+    /// incremental `kv_cache`, and additive `attn_mask` (e.g. `0.0` / `-inf`) that broadcasts *into*
+    /// `[B, H, N, kv_len]` (rank `<= 4`).
+    ///
+    /// - Attention scores, scaling, masking, and softmax are computed in `F32` (with autocast disabled on the
+    ///   score product) to prevent `F16` logit overflow before scaling.
+    /// - When `attn_mask` masks every key of a query row (`-inf`), that query row outputs zero attention weights
+    ///   (and zero score gradients) rather than `NaN`.
+    /// - `kv_cache` is updated transactionally only after the forward pass succeeds; on error it is unchanged.
+    /// - With 1-D `rope`, positions start at `kv_cache.len()`. With `rope2d`, every chunk uses local
+    ///   `(0..h, 0..w)` spatial grid coordinates (for per-frame temporal KV caching, not partial spatial tiles).
     pub fn forward_with(
         &self,
         x: &Tensor,
@@ -301,6 +339,12 @@ impl MultiHeadAttention {
         let h = self.config.num_heads;
         let hd = d / h;
 
+        let past_len = kv_cache.as_deref().map_or(0, KvCache::len);
+        let kv_len = past_len + n;
+        if let Some(mask) = attn_mask {
+            validate_attn_mask(mask, [b, h, n, kv_len])?;
+        }
+
         let qkv = self.qkv.forward(x)?;
         let q = qkv.narrow(2, 0, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
         let k = qkv.narrow(2, d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
@@ -315,7 +359,6 @@ impl MultiHeadAttention {
             None => k,
         };
 
-        let past_len = kv_cache.as_deref().map_or(0, KvCache::len);
         let (q, k) = if let Some(r) = rope {
             (r.apply(&q, past_len)?, r.apply(&k, past_len)?)
         } else if let Some((r2, gh, gw)) = rope2d {
@@ -324,32 +367,55 @@ impl MultiHeadAttention {
             (q, k)
         };
 
-        let (k, v) = match kv_cache {
-            Some(cache) => cache.append(k, v)?,
+        let (k_full, v_full) = match kv_cache.as_deref() {
+            Some(cache) => cache.preview_append(k, v)?,
             None => (k, v),
         };
-        let kv_len = k.dims()[2];
 
+        // Keep score matmul, pre-scaling, masking, and softmax in F32 with autocast off to prevent F16
+        // overflow before scaling (even when `qk_norm = false` or `head_dim` is large).
         let scale = (hd as f64).powf(-0.5) as f32;
-        let mut scores = q.matmul(&k.transpose(-2, -1)?)?.mul_scalar(scale)?;
+        let mut scores = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+            let q32 = if q.dtype() == DType::F32 { q.clone() } else { q.to_dtype(DType::F32)? };
+            let k32 =
+                if k_full.dtype() == DType::F32 { k_full.clone() } else { k_full.to_dtype(DType::F32)? };
+            q32.mul_scalar(scale)?.matmul(&k32.transpose(-2, -1)?)
+        })?;
 
         if self.config.causal && n > 1 {
-            let mask = causal_mask(n, kv_len, past_len, scores.dtype(), scores.device())?;
-            scores = scores.add(&mask)?;
+            let future = build_causal_future_mask(n, kv_len, past_len, scores.device())?;
+            let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
+            scores = future.where_cond(&neg_inf, &scores)?;
         }
         if let Some(mask) = attn_mask {
-            let mask =
-                if mask.dtype() == scores.dtype() { mask.clone() } else { mask.to_dtype(scores.dtype())? };
-            scores = scores.add(&mask)?;
+            let mask32 = if mask.dtype() == DType::F32 { mask.clone() } else { mask.to_dtype(DType::F32)? };
+            scores = scores.add(&mask32)?;
         }
 
-        let attn = scores.softmax(-1)?;
-        let out = attn.matmul(&v)?;
+        let attn = if attn_mask.is_some() {
+            // Protect fully `-inf` query rows (e.g. padded queries) from producing NaN in softmax.
+            let valid = scores.gt_scalar(f32::NEG_INFINITY)?;
+            let has_valid = valid.sum(-1, true)?.gt_scalar(0.0)?;
+            let zero = Tensor::zeros_with([1], DType::F32, scores.device())?;
+            let safe_scores = has_valid.where_cond(&scores, &zero)?;
+            has_valid.where_cond(&safe_scores.softmax(-1)?, &zero)?
+        } else {
+            scores.softmax(-1)?
+        };
+        let attn = if attn.dtype() == v_full.dtype() { attn } else { attn.to_dtype(v_full.dtype())? };
+        let out = attn.matmul(&v_full)?;
         let out = out.transpose(1, 2)?.reshape([b, n, d])?;
-        self.out_proj.forward(&out)
+        let projected = self.out_proj.forward(&out)?;
+
+        if let Some(cache) = kv_cache {
+            cache.commit(k_full, v_full);
+        }
+        Ok(projected)
     }
 
     /// Run spatial self-attention over an `NCHW` feature map `[B, C, H, W] -> [B, C, H, W]`.
+    ///
+    /// Always returns a contiguous NCHW tensor so it can sit directly at a `ForwardPlans` boundary.
     pub fn forward_2d(&self, x: &Tensor, rope2d: Option<&RoPE2d>) -> Result<Tensor> {
         let (b, c, h, w) = x.dims4().map_err(|_| {
             Error::Invalid(format!("MultiHeadAttention::forward_2d: expected NCHW, got {:?}", x.dims()))
@@ -362,35 +428,51 @@ impl MultiHeadAttention {
         }
         let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
         let out = self.forward_with(&tokens, None, rope2d.map(|r| (r, h, w)), None, None)?;
-        Ok(out.transpose(1, 2)?.reshape([b, c, h, w])?)
+        Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
     }
 }
 
-fn causal_mask(
+fn validate_attn_mask(mask: &Tensor, target: [usize; 4]) -> Result<()> {
+    let dims = mask.dims();
+    if dims.len() > 4 {
+        return Err(Error::Invalid(format!(
+            "MultiHeadAttention: attn_mask rank {} exceeds 4 (target scores shape {target:?})",
+            dims.len()
+        )));
+    }
+    let offset = 4 - dims.len();
+    for (i, &md) in dims.iter().enumerate() {
+        let td = target[offset + i];
+        if md != 1 && md != td {
+            return Err(Error::Invalid(format!(
+                "MultiHeadAttention: attn_mask shape {dims:?} does not broadcast into scores shape {target:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Build a `[1, 1, q_len, kv_len]` `0.0 / 1.0` mask (`1.0` where `k_pos > past_len + q_pos`) purely on
+/// `device` via `O(log2(kv_len))` doubling `cat` ops (zero host-to-device uploads, `ForwardPlans`-safe).
+fn build_causal_future_mask(
     q_len: usize,
     kv_len: usize,
     past_len: usize,
-    dtype: DType,
     device: folo_core::Device,
 ) -> Result<Tensor> {
-    let mut vals = vec![0.0f32; q_len * kv_len];
-    for i in 0..q_len {
-        let max_key = past_len + i;
-        let row = &mut vals[i * kv_len..(i + 1) * kv_len];
-        for (j, cell) in row.iter_mut().enumerate() {
-            if j > max_key {
-                *cell = f32::NEG_INFINITY;
-            }
+    folo_core::with_no_grad(|| -> Result<Tensor> {
+        let mut pos = Tensor::zeros_with([1], DType::F32, device)?;
+        let mut len = 1usize;
+        while len < kv_len {
+            let take = len.min(kv_len - len);
+            let next = pos.narrow(0, 0, take)?.add_scalar(len as f32)?;
+            pos = Tensor::cat(&[pos, next], 0)?;
+            len += take;
         }
-    }
-    let mut mask = Tensor::from_vec(vals, [1, 1, q_len, kv_len])?;
-    if !device.is_cpu() {
-        mask = mask.to_device(device)?;
-    }
-    if dtype != DType::F32 {
-        mask = mask.to_dtype(dtype)?;
-    }
-    Ok(mask)
+        let q_pos = pos.narrow(0, 0, q_len)?.add_scalar(past_len as f32)?.reshape([1, 1, q_len, 1])?;
+        let k_pos = pos.reshape([1, 1, 1, kv_len])?;
+        Ok(k_pos.gt(&q_pos)?)
+    })
 }
 
 impl Module for MultiHeadAttention {

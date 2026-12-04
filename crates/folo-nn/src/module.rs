@@ -225,6 +225,14 @@ impl<T: Module + Forward> Layer for T {}
 /// and non-grad leaf buffers (such as `freqs`, `cos`, `sin`, or running statistics) — so callers do not need
 /// to enumerate them manually and in-place buffer mutations before backward are caught by storage-version
 /// checks.
+///
+/// # Replay contract for stateful layers
+/// During backward recomputation, [`crate::no_bn_stats_update`] is enabled automatically so a training-mode
+/// [`crate::BatchNorm2d`] updates its running statistics once (on forward) rather than twice. If the same
+/// training-mode `BatchNorm2d` is checkpointed multiple times before a single backward pass, wrap those
+/// forward calls in [`crate::no_bn_stats_update`] (or prefer stateless norms such as [`crate::GroupNorm`],
+/// [`crate::LayerNorm`], or [`crate::RmsNorm`]) so later forwards do not mutate the earlier checkpoint's
+/// saved buffer versions.
 pub fn checkpoint_module<M, F>(module: &M, inputs: &[&Tensor], f: F) -> Result<Tensor>
 where
     M: Module + ?Sized,
@@ -233,7 +241,10 @@ where
     let mut seen = HashSet::new();
     let params: Vec<Tensor> =
         module.named_tensors().into_iter().map(|nt| nt.tensor).filter(|t| seen.insert(t.id())).collect();
+    let replaying = std::sync::atomic::AtomicBool::new(false);
     Ok(folo_core::checkpoint(inputs, &params, move |xs| {
+        let is_replay = replaying.swap(true, std::sync::atomic::Ordering::AcqRel);
+        let _bn_guard = is_replay.then(crate::no_bn_stats_update);
         f(xs).map_err(|e| match e {
             Error::Core(c) => c,
             other => folo_core::Error::Autograd(other.to_string()),

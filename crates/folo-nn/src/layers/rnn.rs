@@ -76,7 +76,10 @@ impl GRUCell {
     pub fn from_linears(ih: Linear, hh: Linear) -> Result<Self> {
         let (ih_out, input_size) = ih.weight.dims2()?;
         let (hh_out, hidden_size) = hh.weight.dims2()?;
-        if input_size == 0 || hidden_size == 0 || ih_out != 3 * hidden_size || hh_out != 3 * hidden_size {
+        let gates = hidden_size
+            .checked_mul(3)
+            .ok_or_else(|| Error::Invalid("GRUCell: 3 * hidden_size overflow".into()))?;
+        if input_size == 0 || hidden_size == 0 || ih_out != gates || hh_out != gates {
             return Err(Error::Invalid(format!(
                 "GRUCell: incompatible linear shapes ih={:?}, hh={:?}",
                 ih.weight.dims(),
@@ -112,7 +115,8 @@ impl GRUCell {
         let hs = self.hidden_size;
 
         let gi = self.ih.forward(x)?;
-        let gh = self.hh.forward(&h_cur)?;
+        let h_in = match_dtype(&h_cur, x.dtype())?;
+        let gh = self.hh.forward(&h_in)?;
         let dt = gi.dtype();
         let gh = match_dtype(&gh, dt)?;
 
@@ -205,12 +209,16 @@ impl NormGRUCell {
                 "NormGRUCell: update_bias must be finite, got {update_bias}"
             )));
         }
-        let gates = 3 * hidden_size;
-        if proj.weight.dims() != [gates, input_size + hidden_size] {
+        let in_total = input_size
+            .checked_add(hidden_size)
+            .ok_or_else(|| Error::Invalid("NormGRUCell: input_size + hidden_size overflow".into()))?;
+        let gates = hidden_size
+            .checked_mul(3)
+            .ok_or_else(|| Error::Invalid("NormGRUCell: 3 * hidden_size overflow".into()))?;
+        if proj.weight.dims() != [gates, in_total] {
             return Err(Error::Invalid(format!(
-                "NormGRUCell: proj weight {:?} does not match [{gates}, {}]",
-                proj.weight.dims(),
-                input_size + hidden_size
+                "NormGRUCell: proj weight {:?} does not match [{gates}, {in_total}]",
+                proj.weight.dims()
             )));
         }
         if norm.dim() != gates {

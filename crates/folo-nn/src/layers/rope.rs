@@ -111,13 +111,15 @@ impl RoPE {
         }
         let half = d / 2;
         let dt = x.dtype();
-        let c = match_dtype(&self.cos.narrow(0, offset, n)?, dt)?.reshape([1, 1, n, half])?;
-        let s = match_dtype(&self.sin.narrow(0, offset, n)?, dt)?.reshape([1, 1, n, half])?;
-        let x1 = x.narrow(3, 0, half)?;
-        let x2 = x.narrow(3, half, half)?;
+        let x_in = match_dtype(x, DType::F32)?;
+        let c = match_dtype(&self.cos.narrow(0, offset, n)?, DType::F32)?.reshape([1, 1, n, half])?;
+        let s = match_dtype(&self.sin.narrow(0, offset, n)?, DType::F32)?.reshape([1, 1, n, half])?;
+        let x1 = x_in.narrow(3, 0, half)?;
+        let x2 = x_in.narrow(3, half, half)?;
         let y1 = x1.mul(&c)?.sub(&x2.mul(&s)?)?;
         let y2 = x1.mul(&s)?.add(&x2.mul(&c)?)?;
-        Ok(Tensor::cat(&[y1, y2], 3)?)
+        let y = Tensor::cat(&[y1, y2], 3)?;
+        match_dtype(&y, dt)
     }
 }
 
@@ -215,23 +217,24 @@ impl RoPE2d {
         let axis_dim = d / 2;
         let q = d / 4;
         let dt = x.dtype();
-        let x5 = x.reshape([b, heads, h, w, d])?;
+        let x5 = match_dtype(x, DType::F32)?.reshape([b, heads, h, w, d])?;
 
-        let ch = match_dtype(&self.cos_h.narrow(0, 0, h)?, dt)?.reshape([1, 1, h, 1, q])?;
-        let sh = match_dtype(&self.sin_h.narrow(0, 0, h)?, dt)?.reshape([1, 1, h, 1, q])?;
+        let ch = match_dtype(&self.cos_h.narrow(0, 0, h)?, DType::F32)?.reshape([1, 1, h, 1, q])?;
+        let sh = match_dtype(&self.sin_h.narrow(0, 0, h)?, DType::F32)?.reshape([1, 1, h, 1, q])?;
         let xy1 = x5.narrow(4, 0, q)?;
         let xy2 = x5.narrow(4, q, q)?;
         let ry1 = xy1.mul(&ch)?.sub(&xy2.mul(&sh)?)?;
         let ry2 = xy1.mul(&sh)?.add(&xy2.mul(&ch)?)?;
 
-        let cw = match_dtype(&self.cos_w.narrow(0, 0, w)?, dt)?.reshape([1, 1, 1, w, q])?;
-        let sw = match_dtype(&self.sin_w.narrow(0, 0, w)?, dt)?.reshape([1, 1, 1, w, q])?;
+        let cw = match_dtype(&self.cos_w.narrow(0, 0, w)?, DType::F32)?.reshape([1, 1, 1, w, q])?;
+        let sw = match_dtype(&self.sin_w.narrow(0, 0, w)?, DType::F32)?.reshape([1, 1, 1, w, q])?;
         let xx1 = x5.narrow(4, axis_dim, q)?;
         let xx2 = x5.narrow(4, axis_dim + q, q)?;
         let rx1 = xx1.mul(&cw)?.sub(&xx2.mul(&sw)?)?;
         let rx2 = xx1.mul(&sw)?.add(&xx2.mul(&cw)?)?;
 
-        Ok(Tensor::cat(&[ry1, ry2, rx1, rx2], 4)?.reshape([b, heads, n, d])?)
+        let y = Tensor::cat(&[ry1, ry2, rx1, rx2], 4)?.reshape([b, heads, n, d])?;
+        match_dtype(&y, dt)
     }
 }
 

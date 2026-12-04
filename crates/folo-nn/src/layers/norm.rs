@@ -96,16 +96,25 @@ impl GroupNorm {
         bias: Option<Tensor>,
         eps: f64,
     ) -> Result<Self> {
-        let mut gn = Self::new(num_groups, num_channels)?.eps(eps)?;
+        if num_groups == 0 {
+            return Err(Error::Invalid("GroupNorm: num_groups must be > 0".into()));
+        }
+        if num_channels == 0 {
+            return Err(Error::Invalid("GroupNorm: num_channels must be > 0".into()));
+        }
+        if !num_channels.is_multiple_of(num_groups) {
+            return Err(Error::Invalid(format!(
+                "GroupNorm: num_channels ({num_channels}) must be divisible by num_groups ({num_groups})"
+            )));
+        }
+        validate_eps("GroupNorm", eps)?;
         if let Some(w) = &weight {
             validate_param_1d("GroupNorm", "weight", w, num_channels)?;
         }
         if let Some(b) = &bias {
             validate_param_1d("GroupNorm", "bias", b, num_channels)?;
         }
-        gn.weight = weight;
-        gn.bias = bias;
-        Ok(gn)
+        Ok(Self { weight, bias, num_groups, num_channels, eps })
     }
 
     /// Number of channel groups.
@@ -206,16 +215,17 @@ impl LayerNorm {
 
     /// Construct from existing optional `[dim]` affine tensors.
     pub fn from_tensors(dim: usize, weight: Option<Tensor>, bias: Option<Tensor>, eps: f64) -> Result<Self> {
-        let mut ln = Self::new(dim)?.eps(eps)?;
+        if dim == 0 {
+            return Err(Error::Invalid("LayerNorm: dim must be > 0".into()));
+        }
+        validate_eps("LayerNorm", eps)?;
         if let Some(w) = &weight {
             validate_param_1d("LayerNorm", "weight", w, dim)?;
         }
         if let Some(b) = &bias {
             validate_param_1d("LayerNorm", "bias", b, dim)?;
         }
-        ln.weight = weight;
-        ln.bias = bias;
-        Ok(ln)
+        Ok(Self { weight, bias, dim, eps })
     }
 
     /// Normalised feature dimension.
@@ -299,12 +309,14 @@ impl RmsNorm {
 
     /// Construct from an existing optional `[dim]` scale tensor.
     pub fn from_tensors(dim: usize, weight: Option<Tensor>, eps: f64) -> Result<Self> {
-        let mut rn = Self::new(dim)?.eps(eps)?;
+        if dim == 0 {
+            return Err(Error::Invalid("RmsNorm: dim must be > 0".into()));
+        }
+        validate_eps("RmsNorm", eps)?;
         if let Some(w) = &weight {
             validate_param_1d("RmsNorm", "weight", w, dim)?;
         }
-        rn.weight = weight;
-        Ok(rn)
+        Ok(Self { weight, dim, eps })
     }
 
     /// Normalised feature dimension.
