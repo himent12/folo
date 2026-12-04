@@ -8,6 +8,7 @@ use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 
 use crate::tracker::{TrackInputBox, TrackerOptions};
+use crate::world::{WorldLoadOptions, WorldStepOptions};
 
 pub(crate) fn js_err(msg: impl std::fmt::Display) -> JsValue {
     js_sys::Error::new(&msg.to_string()).into()
@@ -297,6 +298,89 @@ pub(crate) fn parse_track_options(v: Option<&JsValue>) -> Result<TrackerOptions,
     parse_options_with(v, validate_track_option_f64_ranges)
 }
 
+/// Validate `f64` world-model load option ranges before `serde` deserialization.
+pub(crate) fn validate_world_load_option_ranges(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(v) = map.get("denoiseSteps").filter(|v| !v.is_null())
+        && let Some(f) = v.as_f64()
+        && (!f.is_finite() || f < 1.0 || f > u32::MAX as f64 || f.fract() != 0.0)
+    {
+        return Err(format!("invalid options: denoiseSteps must be a positive integer, got {f}"));
+    }
+    if let Some(v) = map.get("seed").filter(|v| !v.is_null())
+        && let Some(f) = v.as_f64()
+        && (!f.is_finite() || f < 0.0 || f >= 18446744073709551616.0 || f.fract() != 0.0)
+    {
+        return Err(format!("invalid options: seed must be a non-negative integer, got {f}"));
+    }
+    Ok(())
+}
+
+/// Validate `f64` world-model step option ranges BEFORE `serde` narrows `cfgScale` to `f32`.
+pub(crate) fn validate_world_step_option_ranges(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(v) = map.get("denoiseSteps").filter(|v| !v.is_null())
+        && let Some(f) = v.as_f64()
+        && (!f.is_finite() || f < 1.0 || f > u32::MAX as f64 || f.fract() != 0.0)
+    {
+        return Err(format!("invalid options: denoiseSteps must be a positive integer, got {f}"));
+    }
+    if let Some(v) = map.get("cfgScale").filter(|v| !v.is_null())
+        && let Some(f) = v.as_f64()
+        && (!f.is_finite() || f < 0.0 || !(f as f32).is_finite())
+    {
+        return Err(format!("invalid options: cfgScale must be finite and >= 0, got {f}"));
+    }
+    Ok(())
+}
+
+/// Parse and validate JS `WorldLoadOptions` (undefined / null give defaults).
+pub(crate) fn parse_world_load_options(v: Option<&JsValue>) -> Result<WorldLoadOptions, JsValue> {
+    let opts: WorldLoadOptions = parse_options_with(v, validate_world_load_option_ranges)?;
+    opts.validate().map_err(js_err)?;
+    Ok(opts)
+}
+
+/// Parse and validate JS `WorldStepOptions` (undefined / null give defaults).
+pub(crate) fn parse_world_step_options(v: Option<&JsValue>) -> Result<WorldStepOptions, JsValue> {
+    let opts: WorldStepOptions = parse_options_with(v, validate_world_step_option_ranges)?;
+    opts.validate().map_err(js_err)?;
+    Ok(opts)
+}
+
+/// Parse a required JS `WorldStepOptions` object (rejects `undefined`, `null`, arrays, and primitives).
+pub(crate) fn parse_required_world_step_options(v: &JsValue, op: &str) -> Result<WorldStepOptions, JsValue> {
+    if v.is_undefined() || v.is_null() || !v.is_object() || is_js_array(v)? {
+        return Err(js_err(format!("{op}: options must be an object")));
+    }
+    parse_world_step_options(Some(v))
+}
+
+/// Parse an optional non-negative integer seed from JS (`undefined` / `null` -> `None`).
+pub(crate) fn parse_optional_seed(v: Option<&JsValue>, op: &str) -> Result<Option<u64>, JsValue> {
+    let Some(v) = v.filter(|v| !v.is_undefined() && !v.is_null()) else { return Ok(None) };
+    let Some(f) = v.as_f64() else {
+        return Err(js_err(format!("{op}: seed must be a non-negative integer")));
+    };
+    if !f.is_finite() || f < 0.0 || f >= 18446744073709551616.0 || f.fract() != 0.0 {
+        return Err(js_err(format!("{op}: seed must be a non-negative integer, got {f}")));
+    }
+    Ok(Some(f as u64))
+}
+
+/// Parse a non-negative `u32` snapshot handle strictly (rejecting `NaN`, `Infinity`, negatives, fractions).
+pub(crate) fn parse_u32_handle(v: &JsValue, op: &str) -> Result<u32, JsValue> {
+    let Some(f) = v.as_f64() else {
+        return Err(js_err(format!("{op}: handle must be a non-negative integer")));
+    };
+    if !f.is_finite() || f < 0.0 || f > u32::MAX as f64 || f.fract() != 0.0 {
+        return Err(js_err(format!("{op}: handle must be a non-negative integer, got {f}")));
+    }
+    Ok(f as u32)
+}
+
 /// Validate parsed JSON box entries (each must be a JSON object, and every float field must remain finite when
 /// narrowed to `f32`) before deserializing into [`TrackInputBox`]. Prevents positional arrays or `f64` overflows
 /// like `1e39` (which narrow to `f32::INFINITY`) from silently passing validation and advancing tracker state.
@@ -401,7 +485,8 @@ pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
 mod tests {
     use super::{
         parse_track_boxes_json, reject_omitted_js_field, validate_option_f64_ranges,
-        validate_track_option_f64_ranges,
+        validate_track_option_f64_ranges, validate_world_load_option_ranges,
+        validate_world_step_option_ranges,
     };
     use crate::tracker::Tracker;
 
@@ -500,5 +585,42 @@ mod tests {
 
         // Tracker frame_id and active tracks must remain completely untouched after rejected inputs.
         assert_eq!((trk.frame_id(), trk.active_tracks(), trk.lost_tracks()), (1, 1, 0));
+    }
+
+    #[test]
+    fn world_option_range_validators_catch_invalid_values() {
+        for ok in [
+            r#"{"backend":"auto","precision":"auto","solver":"euler","denoiseSteps":4,"seed":0}"#,
+            r#"{"backend":"webgpu","precision":"f16","denoiseSteps":1,"seed":9007199254740991}"#,
+            r#"{"denoiseSteps":null,"seed":null}"#,
+        ] {
+            assert!(validate_world_load_option_ranges(&parse_map(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            r#"{"denoiseSteps":0}"#,
+            r#"{"denoiseSteps":-1}"#,
+            r#"{"denoiseSteps":1.5}"#,
+            r#"{"denoiseSteps":4294967296}"#,
+            r#"{"seed":-1}"#,
+            r#"{"seed":1.25}"#,
+        ] {
+            assert!(validate_world_load_option_ranges(&parse_map(bad)).is_err(), "{bad}");
+        }
+
+        for ok in [
+            r#"{"solver":"midpoint","denoiseSteps":2,"cfgScale":1.5}"#,
+            r#"{"cfgScale":0.0}"#,
+            r#"{"cfgScale":null,"denoiseSteps":null}"#,
+        ] {
+            assert!(validate_world_step_option_ranges(&parse_map(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            r#"{"denoiseSteps":0}"#,
+            r#"{"denoiseSteps":2.5}"#,
+            r#"{"cfgScale":-1e-12}"#,
+            r#"{"cfgScale":1e39}"#,
+        ] {
+            assert!(validate_world_step_option_ranges(&parse_map(bad)).is_err(), "{bad}");
+        }
     }
 }

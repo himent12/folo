@@ -3,8 +3,10 @@
 import init, {
   FoloDetector,
   FoloTracker,
+  FoloWorld,
   hasWebGpu,
   version,
+  type FoloBackend,
   type FoloDetectResult,
   type FoloDetectorInfo,
   type FoloTileDetectOptions,
@@ -13,6 +15,10 @@ import init, {
   type FoloTrackedBox,
   type FoloTrackerInfo,
   type FoloTtaDetectOptions,
+  type WorldInfo,
+  type WorldLoadOptions,
+  type WorldStepJsResult,
+  type WorldStepOptions,
 } from "../../../web/public/folo-wasm/folo_wasm.js";
 
 export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageData, rgba: Uint8ClampedArray): Promise<number> {
@@ -96,6 +102,32 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   tracker.free();
   defaultTracker.free();
 
+  const worldOpts: WorldLoadOptions = {
+    backend: "auto",
+    precision: "auto",
+    solver: "midpoint",
+    denoiseSteps: 2,
+    seed: 42,
+  };
+  const world: FoloWorld = await FoloWorld.load(bytes, worldOpts);
+  const world2: FoloWorld = await FoloWorld.load(buffer);
+  const worldBackend: FoloBackend = world.backend();
+  const worldInfo: WorldInfo = world.info();
+  const envInit: Uint8Array = world.resetEnv("arena", 42);
+  world.resetRgba(rgba, 64, 48);
+  world.resetRgba(rgba, 64, 48, 7);
+  world.resetRgba([rgba, envInit], 64, 48, 9);
+  const stepOpts: WorldStepOptions = { solver: "heun", denoiseSteps: 2, cfgScale: 1.5 };
+  world.setSampleConfig(stepOpts);
+  const snap: number = world.fork();
+  const ws1: WorldStepJsResult = await world.step(1, stepOpts);
+  const ws2: WorldStepJsResult = await world.step([0.25, -0.5]);
+  const ws3: WorldStepJsResult = await world.step(new Float32Array([0.1, 0.2]));
+  world.restore(snap);
+  world.dropSnapshot(snap);
+  world.free();
+  world2.free();
+
   a.free();
   b.free();
   c.free();
@@ -103,5 +135,7 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + r6.boxes.length + r7.boxes.length + info.classes.length + backend.length
     + precision.length + (why ?? "").length + family.length + headMode.length
     + (hasO2o ? 1 : 0) + (hasIouHead ? 1 : 0) + firstTrackId + cfg.trackBuffer + tinfo.frameId
-    + (hasWebGpu() ? 1 : 0) + version().length + (a.backend === "cpu" ? 0 : 1);
+    + worldBackend.length + worldInfo.params + envInit.length + ws1.rgba.length + ws2.step
+    + (ws3.realRgba?.length ?? 0) + (hasWebGpu() ? 1 : 0) + version().length
+    + (a.backend === "cpu" ? 0 : 1);
 }

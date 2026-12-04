@@ -961,6 +961,7 @@ dependencies = [
  "folo-nn",
  "folo-test-support",
  "folo-vision",
+ "folo-world",
  "js-sys",
  "pollster",
  "serde",

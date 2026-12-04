@@ -17,6 +17,7 @@ folo-gpu = { path = "crates/folo-gpu" }
 folo-nn = { path = "crates/folo-nn" }
 folo-data = { path = "crates/folo-data" }
 folo-vision = { path = "crates/folo-vision" }
+folo-world = { path = "crates/folo-world" }
 folo-server = { path = "crates/folo-server" }
 folo-mcp = { path = "crates/folo-mcp" }
 folo-client = { path = "crates/folo-client" }

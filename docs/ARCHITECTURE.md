@@ -94,7 +94,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
 | folo-world | flow-matching world models (`folo-world-n/s/m`), ODE sampler, rollout engine, trainer, evaluator | api, core, data, gpu, nn | `FlowWorldModel`, `WorldModel`, `SpatialCodec`, `FlowObjective`, `RolloutEngine`, `WorldTrainer`, `WorldEvaluator` | [WORLD.md](WORLD.md), [README](../crates/folo-world/README.md) |
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model benchmark suite | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
-| folo-wasm | detectors in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision | `FoloDetector` (JS), `detector::Detector` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
+| folo-wasm | detectors, tracker, and world models in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision, world | `FoloDetector`, `FoloTracker`, `FoloWorld` (JS), `detector::Detector`, `world::WorldRuntime` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
 | folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, vision | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
 | folo-client | blocking HTTP client of API.md; transfers in parts | api | `Client`, `transfer` | [SERVER.md](SERVER.md), [README](../crates/folo-client/README.md) |
@@ -341,12 +341,15 @@ builds on.
   `breakout`, `drive`).
 
 ### folo-wasm
-FOLO in the browser ([WASM.md](WASM.md): JS API, build and limits). `crates/folo-wasm` (wasm-bindgen) loads a `.folo`
-file from bytes and runs `folo_vision::Predictor`'s steps on WebGPU (folo-gpu's browser backend, async device
-creation and candidate-compacted async readback via `Tensor::detect_candidates`) or on folo-core's CPU kernels
-compiled to wasm (single-threaded, built with SIMD128, including direct SIMD128 RGBA→planar-`f32` letterboxing in
-`src/simd/` and candidate-first decode). `detect` resolves to `/api/predict`'s response shape plus the backend, so
-Studio can run models in the page. `scripts/build-wasm.sh` builds it into `web/public/folo-wasm/`.
+FOLO in the browser ([WASM.md](WASM.md): JS API, build and limits). `crates/folo-wasm` (wasm-bindgen) loads `.folo`
+files from bytes and runs `folo_vision::Predictor`, `folo_vision::ByteTracker`, and `folo_world::RolloutEngine` on
+WebGPU (folo-gpu's browser backend, async device creation, candidate-compacted async readback via
+`Tensor::detect_candidates`, and batched async world frame/reward/done readback via `download_many_async`) or on
+folo-core's CPU kernels compiled to wasm (single-threaded, built with SIMD128, including direct SIMD128
+RGBA→planar-`f32` letterboxing in `src/simd/` and candidate-first decode). `FoloDetector.detect` resolves to
+`/api/predict`'s response shape plus the backend, and `FoloWorld.step` resolves to tight RGBA `Uint8Array` frames (plus
+optional shadow environment frames for Real vs Model split-screen), so Studio can run both detection and interactive
+world models in the page. `scripts/build-wasm.sh` builds it into `web/public/folo-wasm/`.
 
 ## The service crates
 How they fit together, with the server's internals: [SERVER.md](SERVER.md).
