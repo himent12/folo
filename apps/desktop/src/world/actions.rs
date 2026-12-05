@@ -531,6 +531,8 @@ impl FoloApp {
         self.world.denoise_steps = denoise_steps;
         let req = CreateWorldSession {
             model_id: model.id.clone(),
+            run_id: None,
+            checkpoint: None,
             init: WorldSessionInit::EnvSeed { env: self.world.selected_env.clone(), seed: self.world.seed },
             denoise_steps: Some(denoise_steps),
             solver: Some(solver),

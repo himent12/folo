@@ -31,10 +31,12 @@ use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 
 use super::datasets::WorldDatasets;
 use super::envs::canonical_env;
-use super::models::WorldModels;
+use super::models::{WorldModels, fallback_action_space};
+use super::runs::{WorldRuns, world_run_model_id};
 use super::{
-    action_space_to_data, encode_png, err_episode_not_found, err_invalid_config, err_model_not_found,
-    err_session_limit, err_session_not_found, parse_solver, validate_action, world_error,
+    action_space_to_api, action_space_to_data, encode_png, err_episode_not_found, err_invalid_config,
+    err_model_not_found, err_run_not_found, err_session_limit, err_session_not_found, parse_solver,
+    scale_to_arch, validate_action, world_error,
 };
 
 /// Maximum concurrent interactive world sessions per server.
@@ -63,7 +65,9 @@ struct LiveSession {
     id: String,
     model_id: String,
     arch: WorldArch,
-    resolution: u32,
+    size: [u32; 2],
+    memory_channels: u32,
+    latent_space: bool,
     action_space: WorldActionSpace,
     data_action_space: ActionSpace,
     meta_action_space: Option<ActionSpace>,
@@ -94,7 +98,7 @@ impl LiveSession {
     }
 
     fn format_frame(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
-        format_session_frame(&self.id, self.resolution, index, key, png, format)
+        format_session_frame(&self.id, self.size, index, key, png, format)
     }
 
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
@@ -103,7 +107,7 @@ impl LiveSession {
             id: self.id.clone(),
             model_id: self.model_id.clone(),
             arch: self.arch,
-            resolution: self.resolution,
+            resolution: self.size[0].max(self.size[1]),
             action_space: self.action_space.clone(),
             denoise_steps: sc.num_steps as u32,
             solver: sc.solver.to_api(),
@@ -115,6 +119,10 @@ impl LiveSession {
                 &self.current_png,
                 format,
             ),
+            width: Some(self.size[0]),
+            height: Some(self.size[1]),
+            memory_channels: self.memory_channels,
+            latent_space: self.latent_space,
         }
     }
 }
@@ -122,7 +130,7 @@ impl LiveSession {
 /// Formats a [`WorldStepFrame`] for `session_id` without requiring `&LiveSession`.
 pub(crate) fn format_session_frame(
     session_id: &str,
-    resolution: u32,
+    size: [u32; 2],
     index: u64,
     key: &str,
     png: &[u8],
@@ -133,7 +141,7 @@ pub(crate) fn format_session_frame(
         WorldStepFormat::Base64 => (None, Some(BASE64.encode(png))),
         WorldStepFormat::None => (None, None),
     };
-    WorldStepFrame { index, width: resolution, height: resolution, url, png_base64 }
+    WorldStepFrame { index, width: size[0], height: size[1], url, png_base64 }
 }
 
 struct SessionPool {
@@ -159,6 +167,7 @@ impl Drop for SlotGuard<'_> {
 pub struct WorldSessions {
     datasets: Arc<WorldDatasets>,
     models: Arc<WorldModels>,
+    runs: Arc<WorldRuns>,
     pool: Mutex<SessionPool>,
     max_sessions: usize,
     idle_ttl: Duration,
@@ -166,17 +175,19 @@ pub struct WorldSessions {
 
 impl WorldSessions {
     /// Creates an empty session pool with default cap (`16`) and idle TTL (`30 min`).
-    pub fn new(datasets: Arc<WorldDatasets>, models: Arc<WorldModels>) -> Self {
+    pub fn new(datasets: Arc<WorldDatasets>, models: Arc<WorldModels>, runs: Arc<WorldRuns>) -> Self {
         Self {
             datasets,
             models,
+            runs,
             pool: Mutex::new(SessionPool { sessions: HashMap::new(), reserved: 0 }),
             max_sessions: MAX_WORLD_SESSIONS,
             idle_ttl: SESSION_IDLE_TTL,
         }
     }
 
-    /// Creates a new interactive world session backed by `FlowWorldModel` + `RolloutEngine`.
+    /// Creates a new interactive world session backed by `FlowWorldModel` + `RolloutEngine`,
+    /// loading either a registered `model_id` or a live/completed training run checkpoint (`run_id`).
     ///
     /// Reserves a slot under the pool mutex before decoding frames or loading model weights so
     /// concurrent requests cannot bypass `MAX_WORLD_SESSIONS`.
@@ -191,36 +202,128 @@ impl WorldSessions {
             SlotGuard { pool: &self.pool, committed: false }
         };
 
-        let mref = self.models.resolve(&req.model_id)?;
+        let model_id_arg = req.model_id.trim();
+        let run_id_arg = req.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if model_id_arg.is_empty() && run_id_arg.is_none() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "specify either `model_id` or `run_id`",
+            ));
+        }
+        if !model_id_arg.is_empty() && run_id_arg.is_some() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "specify either `model_id` or `run_id`, not both",
+            ));
+        }
+        if run_id_arg.is_none() && req.checkpoint.is_some() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "`checkpoint` is only valid when `run_id` is specified",
+            ));
+        }
+        if let Some(ref ckpt) = req.checkpoint
+            && !matches!(ckpt.as_str(), "best" | "last")
+        {
+            return Err(err_invalid_config(format!("checkpoint must be `best` or `last`, got `{ckpt}`")));
+        }
+
+        let loaded = if let Some(run_id) = run_id_arg {
+            let entry = self.runs.get_entry(run_id)?;
+            if entry.is_deleted() {
+                return Err(err_run_not_found(run_id));
+            }
+            let run = entry.run();
+            let wdir = entry.dir().join("weights");
+            let (ckpt_path, is_last, label) = match req.checkpoint.as_deref() {
+                Some("best") => (wdir.join("best.folo"), false, "best"),
+                Some("last") => (wdir.join("last.folo"), true, "last"),
+                None => {
+                    let best = wdir.join("best.folo");
+                    if best.is_file() {
+                        (best, false, "best")
+                    } else {
+                        (wdir.join("last.folo"), true, "best/last")
+                    }
+                }
+                Some(_) => unreachable!("validated above"),
+            };
+            let bytes = std::fs::read(&ckpt_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Error::new(
+                        StatusCode::NOT_FOUND,
+                        "world_model_not_found",
+                        format!("world run '{run_id}' has no {label} checkpoint saved yet"),
+                    )
+                    .hint(
+                        "wait for at least one epoch to finish saving weights/last.folo or weights/best.folo",
+                    )
+                } else {
+                    Error::io(format!("reading {}: {e}", ckpt_path.display()))
+                }
+            })?;
+            let (model, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
+            let action_space = match &meta.action_space {
+                Some(sp) => action_space_to_api(sp),
+                None => fallback_action_space(&meta.model.action),
+            };
+            let predict_reward = meta.model.predict_reward_done && run.config.predict_reward;
+            let predict_done = meta.model.predict_reward_done && run.config.predict_done;
+            LoadedSessionModel {
+                model_id: world_run_model_id(run_id, is_last),
+                arch: scale_to_arch(meta.model.scale),
+                action_space,
+                predict_reward,
+                predict_done,
+                model,
+                meta,
+            }
+        } else {
+            let mref = self.models.resolve(model_id_arg)?;
+            let bytes = std::fs::read(&mref.path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    err_model_not_found(model_id_arg)
+                } else {
+                    Error::io(format!("reading {}: {e}", mref.path.display()))
+                }
+            })?;
+            let (model, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
+            LoadedSessionModel {
+                model_id: mref.model.id,
+                arch: mref.model.arch,
+                action_space: mref.model.action_space,
+                predict_reward: mref.model.predict_reward,
+                predict_done: mref.model.predict_done,
+                model,
+                meta,
+            }
+        };
+
         let solver = match req.solver {
             Some(s) => parse_solver(s)?,
-            None => mref.meta.default_solver,
+            None => loaded.meta.default_solver,
         };
         let denoise_steps = match req.denoise_steps {
             Some(n) if (1..=128).contains(&n) => n as usize,
             Some(_) => return Err(err_invalid_config("denoise_steps must be in 1..=128")),
-            None => mref.meta.default_denoise_steps,
+            None => loaded.meta.default_denoise_steps,
         };
 
-        let target_size = mref.meta.model.image_size;
-        let ctx_len = mref.meta.model.context_len;
+        let target_size = loaded.meta.model.image_size;
+        let ctx_len = loaded.meta.model.context_len;
         let (init_frames, init_actions) = resolve_init_frames(
             &self.datasets,
             &req.init,
             target_size,
             ctx_len,
-            mref.meta.action_space.as_ref(),
+            loaded.meta.action_space.as_ref(),
         )?;
         let initial_png = encode_png(init_frames.last().expect("non-empty init frames"))?;
 
-        let bytes = std::fs::read(&mref.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                err_model_not_found(&req.model_id)
-            } else {
-                Error::io(format!("reading {}: {e}", mref.path.display()))
-            }
-        })?;
-        let (mut model, _meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
+        let mut model = loaded.model;
         let device = engine::resolve(device_str)?;
         if !device.is_cpu() {
             model.to_device(device).map_err(engine::nn_error)?;
@@ -232,24 +335,26 @@ impl WorldSessions {
             .reset_frames_with_actions(&init_frames, &init_actions, Some(req.seed))
             .map_err(world_error)?;
 
-        let data_action_space = action_space_to_data(&mref.model.action_space)?;
+        let data_action_space = action_space_to_data(&loaded.action_space)?;
 
         let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        let seed_hash = fnv1a(req.model_id.as_bytes()) ^ unix_now().to_bits();
+        let seed_hash = fnv1a(loaded.model_id.as_bytes()) ^ unix_now().to_bits();
         let id = unique_id("ws", seed_hash, |cand| pool.sessions.contains_key(cand));
 
         let mut frames = VecDeque::with_capacity(16);
         frames.push_back(("0".to_string(), initial_png.clone()));
         let session = LiveSession {
             id: id.clone(),
-            model_id: mref.model.id,
-            arch: mref.model.arch,
-            resolution: mref.model.imgsz,
-            action_space: mref.model.action_space,
+            model_id: loaded.model_id,
+            arch: loaded.arch,
+            size: target_size,
+            memory_channels: loaded.meta.model.memory_channels as u32,
+            latent_space: loaded.meta.model.latent_space,
+            action_space: loaded.action_space,
             data_action_space,
-            meta_action_space: mref.meta.action_space,
-            predict_reward: mref.model.predict_reward,
-            predict_done: mref.model.predict_done,
+            meta_action_space: loaded.meta.action_space,
+            predict_reward: loaded.predict_reward,
+            predict_done: loaded.predict_done,
             created: rfc3339(unix_now()),
             original_init: req.init,
             original_seed: req.seed,
@@ -366,7 +471,7 @@ impl WorldSessions {
         let start_step = saved.step;
         let shared_seed = req.seed.unwrap_or(saved.seed);
         let session_id = s.id.clone();
-        let resolution = s.resolution;
+        let size = s.size;
         let predict_reward = s.predict_reward;
         let predict_done = s.predict_done;
         let mut next_seq = s.frame_seq;
@@ -399,14 +504,7 @@ impl WorldSessions {
                         String::new()
                     };
                     let frame_idx = start_step + (step_offset as u64) + 1;
-                    frames.push(format_session_frame(
-                        &session_id,
-                        resolution,
-                        frame_idx,
-                        &key,
-                        &png,
-                        req.format,
-                    ));
+                    frames.push(format_session_frame(&session_id, size, frame_idx, &key, &png, req.format));
                     if req.format == WorldStepFormat::Url {
                         staged_frames.push((key, png));
                     }
@@ -481,6 +579,16 @@ impl WorldSessions {
         evict_expired_locked(&mut pool.sessions, self.idle_ttl);
         pool.sessions.get(id).cloned().ok_or_else(|| err_session_not_found(id))
     }
+}
+
+struct LoadedSessionModel {
+    model_id: String,
+    arch: WorldArch,
+    action_space: WorldActionSpace,
+    predict_reward: bool,
+    predict_done: bool,
+    model: FlowWorldModel,
+    meta: folo_world::WorldWeightsMeta,
 }
 
 fn evict_expired_locked(pool: &mut HashMap<String, Arc<Mutex<LiveSession>>>, ttl: Duration) {

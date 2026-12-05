@@ -1,6 +1,7 @@
 //! Instance termination and background reaper: retries unconfirmed terminations, reaps orphaned/superseded
 //! instances, watches never-found launches ([`LISTED_WITHIN`]), and prunes expired records.
 
+use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,15 @@ use crate::error::Result;
 use crate::util::{parse_rfc3339, unix_now};
 
 pub(crate) const LISTED_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+fn active_instance_id(run_dir: &Path) -> Option<String> {
+    if let Some(id) = super::state::Private::load(run_dir).instance_id {
+        return Some(id);
+    }
+    let bytes = std::fs::read(run_dir.join("run.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.pointer("/run/cloud/instance_id")?.as_str().map(str::to_string)
+}
 
 fn recent(created: &str, now: f64) -> bool {
     parse_rfc3339(created).is_some_and(|t| t <= now && now - t < LISTED_WITHIN.as_secs_f64())
@@ -97,11 +107,8 @@ impl Core {
             let run_dir = rec.run_id.as_deref().map(|r| self.run_dir(r));
             match run_dir.as_deref().map(files::try_lock_run).transpose() {
                 Ok(Some(None)) => {
-                    let active = run_dir
-                        .as_deref()
-                        .and_then(|d| super::state::Private::load(d).instance_id)
-                        .as_deref()
-                        == Some(rec.id.as_str());
+                    let active =
+                        run_dir.as_deref().and_then(active_instance_id).as_deref() == Some(rec.id.as_str());
                     if active || rec.status != CloudInstanceStatus::Terminating {
                         continue;
                     }

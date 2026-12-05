@@ -2,7 +2,9 @@
 //! control plane (`docs/CLOUD.md`). Paths are relative to `/api`, bodies are JSON, non-2xx answers carry the
 //! `{ "error": { code, message, hint } }` envelope, and `--token` servers get `Authorization: Bearer`.
 
+pub mod sse;
 pub mod transfer;
+pub mod world;
 
 use std::io::Read;
 use std::ops::Range;

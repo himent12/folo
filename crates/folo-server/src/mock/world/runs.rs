@@ -116,6 +116,16 @@ pub(super) fn seeded_completed_run(
         seed: 0,
         predict_reward: true,
         predict_done: true,
+        width: None,
+        height: None,
+        memory_channels: 0,
+        bptt_steps: 1,
+        self_forcing_prob: None,
+        terminal_oversample: None,
+        cache_ram: false,
+        flip_augment: false,
+        vae_id: None,
+        compute: None,
     };
     let mut steps = Vec::new();
     let mut epochs = Vec::new();
@@ -206,6 +216,9 @@ pub(super) fn seeded_completed_run(
         error_code: None,
         queue_position: None,
         dataset_name: Some(ds.meta.name.clone()),
+        cloud: None,
+        has_checkpoint: true,
+        has_best: true,
     };
     let (sse_tx, _) = broadcast::channel(EVENT_BUFFER);
     Arc::new(MockRun {
@@ -303,6 +316,8 @@ pub(super) fn simulate_mock_run(
         {
             let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
             st.run.epoch = ep;
+            st.run.has_checkpoint = true;
+            st.run.has_best = true;
             st.run.best = Some(WorldBestEpoch {
                 epoch: ep,
                 val_psnr_1step: epoch_ev.val_psnr_1step,
@@ -365,6 +380,10 @@ pub(super) fn simulate_mock_run(
                 eval: None,
                 precision: Some(ModelPrecision::F32),
                 path: None,
+                width: Some(cfg.resolved_size()[0]),
+                height: Some(cfg.resolved_size()[1]),
+                memory_channels: cfg.memory_channels,
+                latent_space: false,
             },
             env_name: ds.env_name,
         });

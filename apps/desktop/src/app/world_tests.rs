@@ -401,6 +401,8 @@ fn mock_world_backend_detail_and_frame_contract() {
     let sess = api
         .world_create_session(&CreateWorldSession {
             model_id: "wm_arena".into(),
+            run_id: None,
+            checkpoint: None,
             init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 7 },
             denoise_steps: Some(4),
             solver: None,
@@ -781,6 +783,8 @@ fn mock_world_session_parity_with_server() {
     let s_b64 = api
         .world_create_session(&CreateWorldSession {
             model_id: "wm_arena".into(),
+            run_id: None,
+            checkpoint: None,
             init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 7 },
             denoise_steps: Some(4),
             solver: Some(WorldOdeSolver::Euler),

@@ -80,6 +80,34 @@ impl WorldModels {
     }
 
     pub(crate) fn resolve(&self, id: &str) -> Result<WorldModelRef> {
+        if let Some(rest) = id.strip_prefix("wm_") {
+            let (suffix, is_last) = match rest.strip_suffix("-last") {
+                Some(s) => (s, true),
+                None => (rest, false),
+            };
+            let run_id = format!("wrun_{suffix}");
+            if let Ok(entry) = self.runs.get_entry(&run_id)
+                && !entry.is_deleted()
+            {
+                let run = entry.run();
+                let wdir = entry.dir().join("weights");
+                let path = wdir.join(if is_last { "last.folo" } else { "best.folo" });
+                let name = if is_last { format!("{} (last)", run.name) } else { run.name.clone() };
+                if path.is_file()
+                    && let Some(r) = self.inspect_file(
+                        &path,
+                        id.to_string(),
+                        name,
+                        Some(run.id),
+                        Some(run.config.dataset_id),
+                        run.config.predict_reward,
+                        run.config.predict_done,
+                    )
+                {
+                    return Ok(r);
+                }
+            }
+        }
         self.all_refs().into_iter().find(|r| r.model.id == id).ok_or_else(|| err_model_not_found(id))
     }
 
@@ -282,21 +310,30 @@ impl WorldModels {
 
         if let Some((run_id, entry)) = owning_entry {
             let wdir = entry.dir().join("weights");
-            for name in ["best.folo", "last.folo"] {
-                let p = wdir.join(name);
+            let best_id = world_run_model_id(&run_id, false);
+            let last_id = world_run_model_id(&run_id, true);
+            if id == last_id && wdir.join("best.folo").is_file() {
+                let p = wdir.join("last.folo");
                 if let Err(e) = std::fs::remove_file(&p)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
                     return Err(Error::io(format!("removing {}: {e}", p.display())));
                 }
+                let _ = std::fs::remove_file(self.eval_dir.join(format!("{last_id}.json")));
+                entry.replace_model_id_if(&last_id, Some(best_id));
+            } else {
+                for name in ["best.folo", "last.folo"] {
+                    let p = wdir.join(name);
+                    if let Err(e) = std::fs::remove_file(&p)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(Error::io(format!("removing {}: {e}", p.display())));
+                    }
+                }
+                entry.clear_model_id();
+                let _ = std::fs::remove_file(self.eval_dir.join(format!("{best_id}.json")));
+                let _ = std::fs::remove_file(self.eval_dir.join(format!("{last_id}.json")));
             }
-            entry.clear_model_id_if(id);
-            let _ = std::fs::remove_file(
-                self.eval_dir.join(format!("{}.json", world_run_model_id(&run_id, false))),
-            );
-            let _ = std::fs::remove_file(
-                self.eval_dir.join(format!("{}.json", world_run_model_id(&run_id, true))),
-            );
         } else {
             if let Err(e) = std::fs::remove_file(&mref.path)
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -440,6 +477,10 @@ impl WorldModels {
             eval,
             precision,
             path: Some(folo_api::json::path(path)),
+            width: Some(meta.model.image_size[0]),
+            height: Some(meta.model.image_size[1]),
+            memory_channels: meta.model.memory_channels as u32,
+            latent_space: meta.model.latent_space,
         };
         Some(WorldModelRef { model, path: path.to_path_buf(), meta })
     }
@@ -489,7 +530,7 @@ fn split_name(split: Split) -> &'static str {
     }
 }
 
-fn fallback_action_space(cfg: &WorldActionConfig) -> WorldActionSpace {
+pub(crate) fn fallback_action_space(cfg: &WorldActionConfig) -> WorldActionSpace {
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
             WorldActionSpace::Discrete { names: (0..num_actions).map(|i| format!("action_{i}")).collect() }

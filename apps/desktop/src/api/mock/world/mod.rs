@@ -406,6 +406,16 @@ impl MockWorlds {
                 seed: 42,
                 predict_reward: true,
                 predict_done: true,
+                width: None,
+                height: None,
+                memory_channels: 0,
+                bptt_steps: 1,
+                self_forcing_prob: None,
+                terminal_oversample: None,
+                cache_ram: false,
+                flip_augment: false,
+                vae_id: None,
+                compute: None,
             };
         let mk_run = |id: &str,
                       name: &str,
@@ -445,6 +455,9 @@ impl MockWorlds {
                     error_code: None,
                     queue_position: None,
                     dataset_name: Some(ds_name.into()),
+                    cloud: None,
+                    has_checkpoint: ep > 0,
+                    has_best: ep > 0,
                 },
                 metrics: build_run_metrics(ep, 4, psnr),
             }
@@ -521,6 +534,10 @@ impl MockWorlds {
                 eval: Some(eval),
                 precision: Some(ModelPrecision::F32),
                 path: None,
+                width: Some(64),
+                height: Some(64),
+                memory_channels: 0,
+                latent_space: false,
             },
             env_name: env_name.into(),
         };
@@ -789,6 +806,9 @@ impl MockWorlds {
             error_code: None,
             queue_position: None,
             dataset_name: Some(ds.meta.name),
+            cloud: None,
+            has_checkpoint: true,
+            has_best: true,
         };
         let metrics = build_run_metrics(1, spe, 23.8);
         g.runs.insert(0, MockWorldRun { run: run.clone(), metrics });

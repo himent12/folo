@@ -1,6 +1,7 @@
 //! End-to-end HTTP + SSE + interactive rollout session tests for `/api/world/*`
 //! covering both `MockStore` and `RealStore` (`TestDir`, CPU, 32x32).
 
+mod cloud_and_knobs;
 #[path = "../common/mod.rs"]
 mod common;
 mod regressions;

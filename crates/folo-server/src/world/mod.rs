@@ -147,11 +147,16 @@ pub struct Worlds {
 impl Worlds {
     /// Opens or initializes `<data_dir>/world/{datasets,runs,models}/`.
     pub fn open(data_dir: &std::path::Path) -> Self {
+        Self::open_with_cloud(data_dir, None)
+    }
+
+    /// Opens `<data_dir>/world/` with an optional cloud control plane for remote GPU world runs.
+    pub fn open_with_cloud(data_dir: &std::path::Path, cloud: Option<Arc<crate::cloud::Cloud>>) -> Self {
         let root = data_dir.join("world");
         let datasets = Arc::new(WorldDatasets::open(root.clone()));
-        let runs = WorldRuns::open(root.join("runs"), datasets.clone());
+        let runs = WorldRuns::open_with_cloud(root.join("runs"), datasets.clone(), cloud);
         let models = Arc::new(WorldModels::open(root.join("models"), datasets.clone(), runs.clone()));
-        let sessions = Arc::new(WorldSessions::new(datasets.clone(), models.clone()));
+        let sessions = Arc::new(WorldSessions::new(datasets.clone(), models.clone(), runs.clone()));
         Self { root, device: std::sync::RwLock::new("auto".into()), datasets, runs, models, sessions }
     }
 
@@ -551,13 +556,14 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
         ((1..=10_000).contains(&c.epochs), "epochs", "must be in 1..=10000"),
         ((1..=1024).contains(&c.batch), "batch", "must be in 1..=1024"),
         (
-            (16..=512).contains(&c.imgsz) && c.imgsz.is_multiple_of(8),
+            (8..=512).contains(&c.imgsz) && c.imgsz.is_multiple_of(8),
             "imgsz",
-            "must be a multiple of 8 in 16..=512",
+            "must be a multiple of 8 in 8..=512",
         ),
         ((1..=16).contains(&c.context_frames), "context_frames", "must be in 1..=16"),
         ((1..=64).contains(&c.rollout_horizon), "rollout_horizon", "must be in 1..=64"),
         ((1..=128).contains(&c.denoise_steps), "denoise_steps", "must be in 1..=128"),
+        ((1..=64).contains(&c.bptt_steps), "bptt_steps", "must be in 1..=64"),
         (c.lr0.is_finite() && c.lr0 > 0.0 && c.lr0 < 10.0, "lr0", "must be finite and in (0, 10)"),
     ];
     for (ok, field, why) in checks {
@@ -565,9 +571,61 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
             return Err(err_invalid_config(format!("{field}: {why}")));
         }
     }
-    let gpu_ord = c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
-    if c.device != "auto" && c.device != "cpu" && gpu_ord.is_none() {
-        return Err(err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`"));
+    for (name, dim) in [("width", c.width), ("height", c.height)] {
+        if let Some(v) = dim
+            && (!(8..=512).contains(&v) || !v.is_multiple_of(8))
+        {
+            return Err(err_invalid_config(format!("{name}: must be a multiple of 8 in 8..=512")));
+        }
+    }
+    if c.memory_channels > 0 {
+        let scale = WorldScale::from_arch(c.arch).map_err(world_error)?;
+        let groups = scale.spec().groups as u32;
+        let m = c.memory_channels;
+        let group_align = groups.min(m);
+        if !(4..=512).contains(&m) || !m.is_multiple_of(4) || !m.is_multiple_of(group_align) {
+            return Err(err_invalid_config(format!(
+                "memory_channels: must be 0, 4, or a multiple of {groups} in 4..=512 (got {m})"
+            )));
+        }
+    }
+    if let Some(p) = c.self_forcing_prob
+        && (!p.is_finite() || !(0.0..=1.0).contains(&p))
+    {
+        return Err(err_invalid_config("self_forcing_prob: must be finite and in [0, 1]"));
+    }
+    if let Some(t) = c.terminal_oversample
+        && !(1..=64).contains(&t)
+    {
+        return Err(err_invalid_config("terminal_oversample: must be in 1..=64"));
+    }
+    if let Some(ref vae_id) = c.vae_id {
+        if vae_id.trim().is_empty() {
+            return Err(err_invalid_config("vae_id: must not be empty when specified"));
+        }
+        return Err(err_invalid_config(
+            "vae_id: latent VAE world training execution is not yet enabled on the server (lands in the follow-up latent server PR)",
+        ));
+    }
+    if c.flip_augment {
+        return Err(err_invalid_config(
+            "flip_augment: horizontal flip sequence augmentation is not yet enabled on the server",
+        ));
+    }
+    if let Some(ref compute) = c.compute {
+        crate::cloud::check_limits(compute)?;
+        if !matches!(c.device.trim().to_ascii_lowercase().as_str(), "" | "auto") {
+            return Err(err_invalid_config(format!(
+                "device is `{}`, but a cloud world run trains on the device its worker picks",
+                c.device
+            ))
+            .hint("leave `device` out (or set it to auto) when `compute` is set"));
+        }
+    } else {
+        let gpu_ord = c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
+        if c.device != "auto" && c.device != "cpu" && gpu_ord.is_none() {
+            return Err(err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`"));
+        }
     }
     Ok(())
 }
