@@ -35,8 +35,27 @@ be a worker, and a provider only has to start one.
   price per hour and availability. A remote server has one offer, its own GPU, at no price.
 - **Instance**: a machine FOLO launched (`/api/cloud/instances`), with what it costs so far. FOLO terminates every
   instance it launches; the list is where you check, and where you terminate one by hand.
-- **Cloud run**: a run whose `TrainConfig.compute` names a connection and an offer. `Run.cloud` says where it is in
-  its lifecycle.
+- **Cloud run**: a detector run (`TrainConfig.compute`) or world-model run (`WorldTrainConfig.compute`) naming a
+  connection and an offer. `Run.cloud` / `WorldRun.cloud` says where it is in its lifecycle.
+
+## Cloud world-model runs
+`POST /api/world/runs` accepts the same `compute` object (`connection_id`, `offer_id`, `max_hours`, `disk_gb`) as
+detector runs (`WorldTrainConfig.device` must be omitted or `"auto"`). World cloud runs share the same provider
+connections, offer catalogs, instance ledger, cost tracking, watchdog self-termination, and panic-safe RAII instance
+release:
+
+- **Worker check:** Verifies `/api/system` advertises `world_models` in addition to `uploads` (plus a usable GPU on
+  provisioned instances and `capabilities.amp.available` when `amp: true`).
+- **World dataset upload:** Streams the dataset via `/api/uploads` with `kind: "world_dataset"` as a fingerprinted tar
+  archive produced on the fly by `folo_data::world::pack_world`, so already-uploaded world datasets on a `remote`
+  worker are reused automatically.
+- **Live SSE mirroring & weight collection:** Starts `POST /api/world/runs` on the worker, mirrors live SSE events
+  (`GET /api/world/runs/{id}/events`: `status`, `step`, `epoch`, `sample`, `log`) plus filmstrip sample PNGs into the
+  local run directory, broadcasts `WorldEvent::Cloud` updates, and downloads `best.folo` / `last.folo` via ETag-checked
+  range requests on completion or stop — immediately exposing the trained checkpoint in World Models & Playground.
+- **Studio & Desktop UI:** Both FOLO Studio and FOLO Desktop expose a **Run on** cloud compute selector (connection,
+  GPU offer, and **Stop after** hour cap) directly inside the **New World Run** form and surface `WorldRun.cloud`
+  phase/GPU/cost status in the World Runs table and diagnostics header.
 
 ## A cloud run, step by step
 `POST /api/runs` with `compute` answers at once with the run (`queued`); a thread of its own drives it from there

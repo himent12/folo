@@ -1469,8 +1469,13 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 - `GET /api/world/datasets/{id}/episodes/{episode_id}/frames/{i}` → PNG/JPEG bytes of frame `i` (`404 world_episode_not_found`).
 
 **Training runs**
-- `GET /api/world/runs` → `WorldRunList` (`{ "runs": [WorldRun] }`, newest first).
-- `POST /api/world/runs` body `WorldTrainConfig` (`{ "dataset_id", "name"?, "arch"?: "folo-world-n", "epochs"?: 50, "batch"?: 16, "imgsz"?: 64, "context_frames"?: 4, "rollout_horizon"?: 8, "denoise_steps"?: 4, "solver"?: "euler", "lr0"?: 0.0003, "optimizer"?: "auto", "device"?: "auto", "amp"?: false, "seed"?: 0, "predict_reward"?: false, "predict_done"?: false }`) → `201 WorldRun`.
+- `GET /api/world/runs` → `WorldRunList` (`{ "runs": [WorldRun] }`, newest first). Each `WorldRun` includes optional
+  `cloud: RunCloud` (absent for local runs), `has_checkpoint: bool` (`true` once `weights/last.folo` or
+  `weights/best.folo` exists on disk for mid-run Playground sessions), and `has_best: bool`.
+- `POST /api/world/runs` body `WorldTrainConfig` (`{ "dataset_id", "name"?, "arch"?: "folo-world-n", "epochs"?: 50, "batch"?: 16, "imgsz"?: 64, "width"?, "height"?, "context_frames"?: 4, "rollout_horizon"?: 8, "denoise_steps"?: 4, "solver"?: "euler", "lr0"?: 0.0003, "optimizer"?: "auto", "device"?: "auto", "amp"?: false, "seed"?: 0, "predict_reward"?: false, "predict_done"?: false, "memory_channels"?: 0, "bptt_steps"?: 1, "self_forcing_prob"?, "terminal_oversample"?, "cache_ram"?: false, "flip_augment"?: false, "vae_id"?, "compute"?: Compute }`) → `201 WorldRun`.
+  - `width` / `height` (optional multiples of 8 in `8..=512`) override square `imgsz` for rectangular frames (e.g. `128×72`, `256×144`).
+  - `memory_channels` (`0` or a group-aligned multiple in `4..=512`), `bptt_steps` (`1..=64`), `self_forcing_prob` (`[0, 1]`), `terminal_oversample` (`1..=64`), `cache_ram`, `flip_augment`, and optional `vae_id` configure SOTA world training.
+  - `compute` (`Compute`, matching `TrainConfig.compute`; requires `device` omitted or `"auto"`) launches the world run on a cloud GPU connection (docs/CLOUD.md).
 - `GET /api/world/runs/{id}` → `WorldRun`; `404 world_run_not_found`.
 - `POST /api/world/runs/{id}/stop` → `WorldRun`; `409 world_run_not_active` when already finished.
 - `DELETE /api/world/runs/{id}` → `204`; `409 world_run_active` while queued, running or stopping.
@@ -1480,12 +1485,13 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 - `GET /api/world/runs/{id}/samples` → `WorldRunSamples` (`{ "epoch", "samples": [WorldSample] }`).
 - `GET /api/world/runs/{id}/samples/{sample_id}.png` → rendered PNG rollout filmstrip (`WorldSample.filmstrip_url`).
 - `GET /api/world/runs/{id}/events` (SSE): streams `WorldEvent` frames with `event:` in
-  `status` (`StatusEvent`), `step` (`WorldStep`), `epoch` (`WorldEpoch`), `sample` (`WorldSample`), and `log`
-  (`LogLine`). Clients skip unknown event names.
+  `status` (`StatusEvent`), `step` (`WorldStep`), `epoch` (`WorldEpoch`), `sample` (`WorldSample`), `log`
+  (`LogLine`), and `cloud` (`RunCloud`). Clients skip unknown event names.
 
 **Models**
-- `GET /api/world/models` → `WorldModelList` (`{ "models": [WorldModel] }`, newest first). Unknown `precision`
-  strings decode as `null` (matching `Model.precision`).
+- `GET /api/world/models` → `WorldModelList` (`{ "models": [WorldModel] }`, newest first). `WorldModel` includes
+  optional `width`, `height`, `memory_channels` (omitted when `0`), and `latent_space` (omitted when `false`); unknown
+  `precision` strings decode as `null` (matching `Model.precision`).
 - `GET /api/world/models/{id}` → `WorldModel`; `404 world_model_not_found`.
 - `POST /api/world/models/{id}/eval` body `WorldEvalRequest` (`{ "dataset_id"?, "split"?, "episodes"?, "rollout_horizon"?, "denoise_steps"?, "solver"?, "seed"?: 0 }`)
   → `WorldEvalReport` (`psnr_1step`, `ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, `rollout`,
@@ -1497,8 +1503,9 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 - `DELETE /api/world/models/{id}` → `204`; `409 world_run_active` if its owning training run is still active.
 
 **Interactive sessions**
-- `POST /api/world/sessions` body `CreateWorldSession` (`{ "model_id", "init": WorldSessionInit, "denoise_steps"?, "solver"?, "seed"?: 0, "format"?: "url|base64|none" }`)
+- `POST /api/world/sessions` body `CreateWorldSession` (`{ "model_id"?, "run_id"?, "checkpoint"?: "best|last", "init": WorldSessionInit, "denoise_steps"?, "solver"?, "seed"?: 0, "format"?: "url|base64|none" }`)
   → `201 WorldSession` (`409 world_session_limit` when the server's concurrent session cap is reached).
+  Specify either `model_id` (a trained model) **or** `run_id` (with optional `checkpoint`: `"best"` or `"last"` — omitting `checkpoint` tries `"best"` and falls back to `"last"` — for mid-run or completed checkpoint testing; returns `404 world_model_not_found` before a checkpoint exists on disk). `WorldSession` reports rectangular `width` / `height`, `memory_channels`, and `latent_space`.
   `WorldSessionInit` is `{ "kind": "env_seed", "env", "seed"?: 0 }`, `{ "kind": "dataset_frame", "dataset_id", "episode_id", "frame"?: 0 }`,
   or `{ "kind": "frame_base64", "png_base64" }`.
 - `GET /api/world/sessions/{id}` → `WorldSession`; `404 world_session_not_found`.
@@ -1512,24 +1519,24 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 - `DELETE /api/world/sessions/{id}` → `204`.
 
 ## Uploads
-Sending a dataset or a weights file to a server that cannot read the sender's disk (feature `uploads`): a cloud
+Sending a dataset, world dataset, or weights file to a server that cannot read the sender's disk (feature `uploads`): a cloud
 worker, a server on another machine. An upload is a byte stream cut into parts, so every request is small,
 retryable and independent of proxy limits; the control plane of a cloud run uses exactly this (docs/CLOUD.md).
 
-- `POST /api/uploads` body `{ "kind": "dataset|model", "name", "format"?: "auto|yolo|coco", "fingerprint"?,
+- `POST /api/uploads` body `{ "kind": "dataset|model|world_dataset", "name", "format"?: "auto|yolo|coco", "fingerprint"?,
   "bytes"? }` → `201 { "upload": Upload, "existing": null }`. `fingerprint` (at most 128 characters) names the
-  content: when this server already holds a finished upload of that kind with it (and the dataset is still
-  registered, the model still listed), the answer is `200 { "upload": null, "existing": { "dataset": Dataset } }`
-  (or `{ "model": Model }`) and there is nothing to send. `bytes` is an optional stream length accepted on creation
-  (ignored by the server and not returned in `Upload`). `400 invalid_body`: a blank `name`, a `format` with
-  `kind: model`, a longer fingerprint.
+  content: when this server already holds a finished upload of that kind with it (and the dataset/world dataset is still
+  registered, or the model is still listed), the answer is `200 { "upload": null, "existing": { "dataset": Dataset } }`
+  (or `{ "model": Model }` or `{ "world_dataset": WorldDataset }`) and there is nothing to send. `bytes` is an optional stream length accepted on creation
+  (ignored by the server and not returned in `Upload`). `400 invalid_body`: a blank `name`, a non-`auto` `format` with
+  `kind: model` or `kind: world_dataset`, a longer fingerprint.
 - `PUT /api/uploads/{id}/parts/{n}` body: the next bytes of the stream (`Content-Type:
   application/octet-stream`, at most `max_part_bytes`, else `413 payload_too_large`) → `Upload`. `n` must be
   `Upload.part`. Sending part `n - 1` again (a retry after a lost answer) is accepted when it has the length of the
   part received and changes nothing; any other `n` is `409 upload_conflict`, and the hint names the part to send.
   One part at a time per upload.
 - `GET /api/uploads/{id}` → `Upload` (where to continue after a failure).
-- `POST /api/uploads/{id}/complete` → `201 { "dataset": Dataset }` (with `stats`) or `201 { "model": Model }`.
+- `POST /api/uploads/{id}/complete` → `201 { "dataset": Dataset }` (with `stats`), `201 { "model": Model }`, or `201 { "world_dataset": WorldDataset }` (with `stats`).
   A dataset's archive is whole once its end-of-archive marker has arrived: completing it earlier (inside a file,
   or between files) is `409 upload_conflict`, and the session stays open for the rest. Content that is not usable
   drops the session with its files: `422 invalid_upload` / `invalid_weights`, or what registering the dataset

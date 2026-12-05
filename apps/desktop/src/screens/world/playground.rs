@@ -17,9 +17,9 @@ use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
 use crate::viz::Fit;
-use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS};
+use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS, is_world_vae};
 
-use super::world_field;
+use super::{fmt_world_size, world_arch_meta_badges, world_field};
 
 impl FoloApp {
     pub(super) fn world_playground_tab(
@@ -28,32 +28,47 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let has_run_or_session = self.world.active_run_source.is_some() || self.world.session.is_some();
         let models = match &self.world.models {
-            Load::Loading | Load::Idle => {
+            Load::Loading | Load::Idle if !has_run_or_session => {
                 return panel_col(t)
                     .child(panel_header(t, "World Playground"))
                     .child(crate::screens::loading_rows(t, "world-play-load", 4))
                     .into_any_element();
             }
-            Load::Failed(err) => {
+            Load::Failed(err) if !has_run_or_session => {
                 let err = err.clone();
                 return self.error_panel(&err, "world-models-retry", window, cx);
             }
-            Load::Ready(list) if list.models.is_empty() => {
-                return empty_panel(
-                    t,
-                    "icons/layers.svg",
-                    "No world models available",
-                    "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
-                    Tone::Neutral,
-                    None,
-                );
+            Load::Ready(list) => {
+                let runnable: Vec<WorldModel> =
+                    list.models.iter().filter(|m| !is_world_vae(m)).cloned().collect();
+                if runnable.is_empty() && !has_run_or_session {
+                    return empty_panel(
+                        t,
+                        "icons/layers.svg",
+                        "No world models available",
+                        "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
+                        Tone::Neutral,
+                        None,
+                    );
+                }
+                runnable
             }
-            Load::Ready(list) => list.models.clone(),
+            _ => Vec::new(),
         };
 
-        let active_model = self.world.active_model().cloned().unwrap_or_else(|| models[0].clone());
-        let selected_idx = models.iter().position(|m| m.id == active_model.id).unwrap_or(0);
+        let active_model = self.world.active_model().cloned().or_else(|| models.first().cloned());
+        let active_run_source = self.world.active_run_source.clone();
+        let active_run = active_run_source.as_ref().and_then(|(rid, _)| {
+            self.world.runs.ready().and_then(|l| l.runs.iter().find(|r| r.id == *rid)).cloned()
+        });
+        let active_run_label = active_run_source.as_ref().map(|(rid, ckpt)| {
+            let rname = active_run.as_ref().map_or_else(|| rid.clone(), |r| r.name.clone());
+            format!("{rname} ({ckpt} ckpt)")
+        });
+        let selected_idx =
+            active_model.as_ref().and_then(|am| models.iter().position(|m| m.id == am.id)).unwrap_or(0);
         let env_idx =
             WORLD_ENV_OPTIONS.iter().position(|&e| e == self.world.selected_env.as_str()).unwrap_or(0);
         let solver_idx = WORLD_SOLVERS.iter().position(|&s| s == self.world.solver).unwrap_or(0);
@@ -67,17 +82,32 @@ impl FoloApp {
         // Controls bar
         let model_opts: SelOpts = models
             .iter()
-            .map(|m| (SharedString::from(m.name.clone()), Some(SharedString::from(m.arch.as_str()))))
+            .map(|m| {
+                let sz = fmt_world_size(m.width, m.height, m.imgsz);
+                let mut detail = format!("{} · {sz}", m.arch.as_str());
+                if m.memory_channels > 0 {
+                    detail.push_str(&format!(" · {}ch", m.memory_channels));
+                }
+                if m.latent_space {
+                    detail.push_str(" · VAE");
+                }
+                (SharedString::from(m.name.clone()), Some(SharedString::from(detail)))
+            })
             .collect();
         let model_ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        let model_shown: SharedString = active_run_label
+            .clone()
+            .or_else(|| active_model.as_ref().map(|m| m.name.clone()))
+            .unwrap_or_else(|| "Run checkpoint".into())
+            .into();
 
         let controls_panel = {
             let mut ui = self.kit(window, cx);
             let model_sel = ui.select(
                 "world-model-select",
-                SharedString::from(active_model.name.clone()),
+                model_shown,
                 model_opts,
-                selected_idx,
+                if active_run_source.is_some() { models.len() } else { selected_idx },
                 move |this, i, cx| {
                     if let Some(id) = model_ids.get(i).cloned() {
                         this.world_select_model(id, cx);
@@ -219,19 +249,43 @@ impl FoloApp {
         let session_snap = self.world.session.clone();
         let frame_img = self.world.session_frame.clone();
         let session_err = self.world.session_error.clone();
-        let stage_res = session_snap.as_ref().map_or(active_model.imgsz.max(64), |s| s.resolution) as f32;
+        let (stage_w, stage_h) = match &session_snap {
+            Some(s) => (
+                s.width.unwrap_or(s.frame.width.max(s.resolution)).max(8) as f32,
+                s.height.unwrap_or(s.frame.height.max(s.resolution)).max(8) as f32,
+            ),
+            None => match &active_run {
+                Some(r) => {
+                    let [w, h] = r.config.resolved_size();
+                    (w.max(8) as f32, h.max(8) as f32)
+                }
+                None => active_model.as_ref().map_or((64.0, 64.0), |m| {
+                    (m.width.unwrap_or(m.imgsz).max(8) as f32, m.height.unwrap_or(m.imgsz).max(8) as f32)
+                }),
+            },
+        };
+        let stage_meta_badges = match &session_snap {
+            Some(s) => world_arch_meta_badges(t, s.memory_channels, s.latent_space),
+            None => match &active_run {
+                Some(r) => world_arch_meta_badges(t, r.config.memory_channels, r.config.vae_id.is_some()),
+                None => active_model
+                    .as_ref()
+                    .map(|m| world_arch_meta_badges(t, m.memory_channels, m.latent_space))
+                    .unwrap_or_default(),
+            },
+        };
+        let ckpt_badge = active_run_label.map(|lbl| badge(t, format!("Checkpoint · {lbl}"), Tone::Info));
         let stage_badge = match (&session_snap, busy) {
             (_, true) => badge(t, "Stepping…", Tone::Accent),
-            (Some(s), false) => badge(
-                t,
-                format!("{} · {}×{} · step {}", s.solver.label(), s.resolution, s.resolution, s.step),
-                Tone::Success,
-            ),
+            (Some(s), false) => {
+                let sz = fmt_world_size(s.width, s.height, s.resolution);
+                badge(t, format!("{} · {sz} · step {}", s.solver.label(), s.step), Tone::Success)
+            }
             (None, false) => badge(t, "Idle", Tone::Neutral),
         };
 
         let stage_canvas: AnyElement = if let Some(img) = frame_img {
-            image_canvas(t, Some(img), (stage_res, stage_res), Vec::new(), Fit::Contain, false, false)
+            image_canvas(t, Some(img), (stage_w, stage_h), Vec::new(), Fit::Contain, false, false)
         } else {
             empty_state(
                 t,
@@ -243,10 +297,19 @@ impl FoloApp {
             .into_any_element()
         };
 
+        let active_run_action_space = active_run.as_ref().and_then(|r| {
+            self.world
+                .datasets
+                .ready()
+                .and_then(|l| l.datasets.iter().find(|d| d.id == r.config.dataset_id))
+                .map(|d| d.action_space.clone())
+        });
         let action_space = session_snap
             .as_ref()
             .map(|s| s.action_space.clone())
-            .unwrap_or_else(|| active_model.action_space.clone());
+            .or(active_run_action_space)
+            .or_else(|| active_model.as_ref().map(|m| m.action_space.clone()))
+            .unwrap_or(WorldActionSpace::Unknown);
         let continuous_vals = self.world.continuous_values.clone();
 
         let action_controls: AnyElement = match action_space {
@@ -344,7 +407,9 @@ impl FoloApp {
 
         let stage_panel = panel_col(t)
             .grow()
-            .child(panel_header(t, "Interactive Frame Stage").child(stage_badge))
+            .child(panel_header(t, "Interactive Frame Stage").child(
+                hstack(space::S_2).children(ckpt_badge).children(stage_meta_badges).child(stage_badge),
+            ))
             .when_some(session_err, |d, e| {
                 d.child(div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message)))
             })
@@ -389,9 +454,12 @@ impl FoloApp {
             .branches
             .iter()
             .map(|br| {
-                let res = br.frames.last().map_or(64.0, |f| f.width.max(1) as f32);
+                let (bw, bh) = br
+                    .frames
+                    .last()
+                    .map_or((64.0, 64.0), |f| (f.width.max(1) as f32, f.height.max(1) as f32));
                 let preview =
-                    image_canvas(t, br.decoded.clone(), (res, res), Vec::new(), Fit::Contain, false, false);
+                    image_canvas(t, br.decoded.clone(), (bw, bh), Vec::new(), Fit::Contain, false, false);
                 let rew = br.cumulative_reward.map_or_else(|| "–".into(), |r| format!("{r:+.2} rew"));
                 let done_badge = if br.any_done {
                     badge(t, "Terminal", Tone::Warning)

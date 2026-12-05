@@ -12,8 +12,11 @@ use crate::screens::{loading_rows, th};
 use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
+use crate::world::is_world_vae;
 
-use super::{action_space_summary, fmt_opt_f32, fmt_pct, world_table_head};
+use super::{
+    action_space_summary, fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_table_head,
+};
 
 /// Responsive column visibility and widths for the Trained World Models table so all model
 /// operations stay visible and unclipped down to narrow sidebar widths (including 1120px).
@@ -122,6 +125,7 @@ impl FoloApp {
                 let rows: Vec<AnyElement> = models
                     .into_iter()
                     .map(|m| {
+                        let is_vae = is_world_vae(&m);
                         let is_sel = selected_id.as_deref() == Some(m.id.as_str());
                         let evaluating = eval_loading.iter().any(|id| id == &m.id);
                         let exp_f16 = exporting.contains(&format!("{}:folo-f16", m.id));
@@ -143,7 +147,13 @@ impl FoloApp {
                             if evaluating { "Evaluating…" } else { "Evaluate" },
                             Btn::Secondary,
                             Some("icons/gauge.svg"),
-                            evaluating.then_some("Evaluation running"),
+                            if is_vae {
+                                Some("Spatial VAE codec — use in New World Run")
+                            } else if evaluating {
+                                Some("Evaluation running")
+                            } else {
+                                None
+                            },
                             move |this, _, cx| this.world_eval_model(eval_id.clone(), cx),
                         );
                         let f16_btn = ui.opt(
@@ -151,7 +161,13 @@ impl FoloApp {
                             "f16",
                             Btn::Secondary,
                             Some("icons/download.svg"),
-                            exp_f16.then_some("Exporting f16"),
+                            if is_vae {
+                                Some("Spatial VAE codec")
+                            } else if exp_f16 {
+                                Some("Exporting f16")
+                            } else {
+                                None
+                            },
                             move |this, _, cx| {
                                 this.world_export_model(f16_id.clone(), WorldExportFormat::FoloF16, cx);
                             },
@@ -161,16 +177,23 @@ impl FoloApp {
                             "f32",
                             Btn::Secondary,
                             Some("icons/download.svg"),
-                            exp_f32.then_some("Exporting f32"),
+                            if is_vae {
+                                Some("Spatial VAE codec")
+                            } else if exp_f32 {
+                                Some("Exporting f32")
+                            } else {
+                                None
+                            },
                             move |this, _, cx| {
                                 this.world_export_model(f32_id.clone(), WorldExportFormat::FoloF32, cx);
                             },
                         );
-                        let play_btn = ui.btn(
+                        let play_btn = ui.opt(
                             &format!("world-model-play-{}", m.id),
                             "Playground",
-                            if is_sel { Btn::Primary } else { Btn::Secondary },
+                            if is_sel && !is_vae { Btn::Primary } else { Btn::Secondary },
                             Some("icons/play.svg"),
+                            is_vae.then_some("Spatial VAE codec — select as Spatial VAE in New World Run"),
                             move |this, _, cx| this.world_open_model_in_playground(play_id.clone(), cx),
                         );
 
@@ -180,13 +203,18 @@ impl FoloApp {
                             .mx(px(space::S_1))
                             .px(px(space::S_3))
                             .rounded(px(radius::MD));
+                        let meta_badges = world_arch_meta_badges(t, m.memory_channels, m.latent_space);
                         let row_el = (if is_sel {
                             base_row.bg(t.bg_selected).cursor_pointer()
                         } else {
                             base_row.click_bg(t)
                         })
                         .child(
-                            div().grow().child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name)),
+                            hstack(space::S_2)
+                                .grow()
+                                .min_w_0()
+                                .child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name))
+                                .children(meta_badges),
                         )
                         .when(cols.arch, |d| {
                             d.child(
@@ -242,7 +270,10 @@ impl FoloApp {
             .selected_model_detail_id
             .as_deref()
             .and_then(|id| models.iter().find(|m| m.id == id))
-            .or_else(|| models.first())?;
+            .or_else(|| models.iter().find(|m| !is_world_vae(m)))?;
+        if is_world_vae(model) {
+            return None;
+        }
 
         let report = match self.world.eval_reports.get(&model.id) {
             Some(Load::Loading) => {
@@ -322,19 +353,20 @@ impl FoloApp {
                 .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.4}", h.delta_l1))))
         });
 
+        let size_str = fmt_world_size(model.width, model.height, model.imgsz);
+        let eval_meta_badges = world_arch_meta_badges(t, model.memory_channels, model.latent_space);
         Some(
             panel_col(t)
-                .child(panel_header(t, &format!("Evaluation & Horizon Decay · {}", model.name)).child(
-                    sm_tnum(
-                        t.text_tertiary,
-                        format!(
-                            "{} · {}×{} · {size_val} {size_unit}",
-                            model.arch.as_str(),
-                            model.imgsz,
-                            model.imgsz
-                        ),
+                .child(
+                    panel_header(t, &format!("Evaluation & Horizon Decay · {}", model.name)).child(
+                        hstack(space::S_2)
+                            .child(sm_tnum(
+                                t.text_tertiary,
+                                format!("{} · {size_str} · {size_val} {size_unit}", model.arch.as_str()),
+                            ))
+                            .children(eval_meta_badges),
                     ),
-                ))
+                )
                 .child(div().pad_xy(space::S_4, space::S_3).rule_b(t).child(kpis))
                 .child(horizon_head)
                 .children(horizon_rows)

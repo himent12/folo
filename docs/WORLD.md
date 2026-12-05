@@ -156,8 +156,27 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
 ## Training recipe (`WorldTrainer`)
 
 `WorldTrainer` (native-only, `#[cfg(not(target_arch = "wasm32"))]`) drives `folo_data::world::SequenceLoader`
-with `FrameNormalize::NegOneToOne`:
+with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache` for VAE latent-space runs:
 
+- **Latent-space training & pre-encoded cache (`WorldTrainer::new_latent`, `LatentEpisodeCache`):** Passing a
+  frozen `WorldVae` to `WorldTrainer::new_latent` (or reusing a pre-built `LatentEpisodeCache`) encodes every
+  training episode once up front in `no_grad` batches sized automatically by `auto_latent_encode_batch` to stay
+  within the 64 MiB GPU binding budget (optionally pre-encoding horizontally flipped frames when `augment.flip_lr > 0`).
+  Subsequent epochs slice compact host `f32` latent tensors directly without re-running `WorldVae::encode`. A
+  deterministic 64-bit FNV-1a VAE fingerprint covering config, `latent_scale`, and every parameter tensor is verified
+  on cache reuse and checkpoint resume so mismatched VAEs or recalibrated scales are rejected early.
+- **In-RAM episode cache (`WorldRamCache`, `WorldTrainConfig::cache_ram`):** For pixel-space training, setting
+  `cache_ram = true` decodes and resizes training episodes once into host RAM under FOLO's process-wide 80% memory
+  budget (`world_ram_cache_bytes`), eliminating per-epoch PNG/JPEG decode overhead on disk-backed datasets.
+- **Temporally consistent sequence augmentation (`SequenceAugmentConfig`, `infer_flip_action_map`):**
+  `WorldTrainConfig::augment` applies consistent per-window HSV color jitter and action-mapped horizontal flips
+  (`FlipActionMap`, automatically inferred from discrete action names or continuous steering axes via
+  `folo_data::world::import::infer_flip_action_map`) to training windows only (never validation). Latent-space
+  pre-encoded training supports `flip_lr` with `flip_action_map` and rejects pixel-only HSV jitter.
+- **Custom dataset importers (`folo_data::world::import`):** Real-world and custom RL/robotics recordings can be
+  imported into packed `.fep` shards or loose `frames/` datasets via `import_frames_with_log` (single or multi-episode
+  `frames/` + CSV/JSONL action logs with timestamp alignment), `import_video_with_log` (MP4/MKV/WebM/AVI via system
+  `ffmpeg` with optional fixed-length episode chunking), and `import_episodes_jsonl` (Gymnasium/Atari/LeRobot exports).
 - **Terminal-transition oversampling:** `terminal_oversample` (`1..=64`, default `4` when
   `predict_reward_done && train_ds.has_dones()`, legacy serde default `1`) deterministically repeats
   windows containing a `DoneFlag::Terminated` rollout transition in `SequenceLoader` without modifying
@@ -166,7 +185,7 @@ with `FrameNormalize::NegOneToOne`:
   to single-step training (`bptt_steps == 1`; inactive when `bptt_steps > 1`). It requests one preceding
   context frame (`T = L + 2`, keeping `rollout_len = 1` so 100% of episode-final terminal transitions remain
   included) and, after `warmup_iters`, replaces the most recent context frame with a `no_grad` 1-step `t = 0`
-  model prediction (clamped to `[-1, 1]`, skipping padded/terminal/truncated predecessors) so the model
+  model prediction (clamped to `[-1, 1]` in pixel space, skipping padded/terminal/truncated predecessors) so the model
   trains on its own autoregressive rollout distribution. When `bptt_steps == 1` and `memory_channels > 0`,
   both the generated predecessor and supervised transition start from zero recurrent state.
 

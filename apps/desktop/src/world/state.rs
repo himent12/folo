@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use folo_ui::{App, Entity, Focusable, RenderImage, Window};
+use folo_ui::{App, Entity, Focusable, RenderImage, Subscription, Window};
 
 use crate::api::*;
 use crate::input::TextInput;
@@ -17,8 +17,18 @@ pub const WORLD_DENOISE_STEPS: [u32; 3] = [1, 2, 4];
 pub const WORLD_EPISODES_OPTIONS: [u32; 3] = [8, 16, 32];
 pub const WORLD_STEPS_OPTIONS: [u32; 3] = [16, 32, 64];
 pub const WORLD_RES_OPTIONS: [u32; 2] = [64, 128];
+pub const WORLD_SIZE_PRESETS: [(u32, u32); 5] = [(64, 64), (128, 72), (128, 128), (256, 144), (256, 256)];
 pub const WORLD_ARCHS: [WorldArch; 3] = [WorldArch::FoloWorldN, WorldArch::FoloWorldS, WorldArch::FoloWorldM];
 pub const WORLD_EPOCHS_OPTIONS: [u32; 3] = [10, 25, 50];
+pub const WORLD_MEMORY_OPTIONS: [u32; 4] = [0, 16, 32, 64];
+pub const WORLD_BPTT_OPTIONS: [u32; 4] = [1, 2, 4, 8];
+pub const WORLD_SELF_FORCING_OPTIONS: [Option<f32>; 5] = [None, Some(0.0), Some(0.25), Some(0.5), Some(0.75)];
+pub const WORLD_TERMINAL_OVERSAMPLE_OPTIONS: [Option<u32>; 4] = [None, Some(2), Some(4), Some(8)];
+
+/// Parses a world frame width or height: must be a multiple of 8 in `8..=512`.
+pub fn parse_world_dim(s: &str) -> Option<u32> {
+    s.trim().parse::<u32>().ok().filter(|&v| (8..=512).contains(&v) && v.is_multiple_of(8))
+}
 
 /// Active sub-tab of the World Models screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -62,18 +72,37 @@ pub struct WorldSynthForm {
     pub error: Option<ApiError>,
 }
 
-/// Inline form to launch a new world model training run.
+/// Inline form to launch a new world model training run (rectangular W×H, SOTA memory/BPTT/
+/// self-forcing/terminal/RAM/flip/VAE controls, and optional cloud compute target).
 pub struct WorldNewRunForm {
     pub seq: u64,
     pub name: Entity<TextInput>,
     pub dataset_idx: usize,
     pub arch_idx: usize,
     pub epochs_idx: usize,
-    pub imgsz_idx: usize,
+    pub width: u32,
+    pub height: u32,
+    pub width_input: Entity<TextInput>,
+    pub height_input: Entity<TextInput>,
+    pub width_invalid: bool,
+    pub height_invalid: bool,
     pub solver_idx: usize,
     pub amp: bool,
+    pub memory_idx: usize,
+    pub bptt_idx: usize,
+    pub self_forcing_idx: usize,
+    pub terminal_oversample_idx: usize,
+    pub cache_ram: bool,
+    pub flip_augment: bool,
+    pub vae_id: Entity<TextInput>,
+    pub run_on: Option<String>,
+    pub offer: Option<String>,
+    pub max_hours: f32,
+    pub hours_input: Entity<TextInput>,
+    pub hours_invalid: bool,
     pub submitting: bool,
     pub error: Option<ApiError>,
+    pub _subs: Vec<Subscription>,
 }
 
 /// One decoded counterfactual branch in the Playground comparison view.
@@ -105,6 +134,9 @@ pub struct WorldState {
 
     // Interactive World Playground state
     pub selected_model_id: Option<String>,
+    /// When set (`(run_id, checkpoint)` where checkpoint is `"best"` or `"last"`), Playground
+    /// starts/restarts sessions directly from that world training run's checkpoint.
+    pub active_run_source: Option<(String, String)>,
     pub selected_env: String,
     pub seed: u64,
     pub solver: WorldOdeSolver,
@@ -159,6 +191,7 @@ impl Default for WorldState {
             runs: Load::Idle,
             models: Load::Idle,
             selected_model_id: None,
+            active_run_source: None,
             selected_env: "arena".into(),
             seed: 42,
             solver: WorldOdeSolver::Euler,
@@ -202,7 +235,13 @@ impl WorldState {
     /// True if any inline World form text field currently holds focus.
     pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.synth_form.as_ref().is_some_and(|f| f.name.read(cx).focus_handle(cx).is_focused(window))
-            || self.new_run_form.as_ref().is_some_and(|f| f.name.read(cx).focus_handle(cx).is_focused(window))
+            || self.new_run_form.as_ref().is_some_and(|f| {
+                f.name.read(cx).focus_handle(cx).is_focused(window)
+                    || f.width_input.read(cx).focus_handle(cx).is_focused(window)
+                    || f.height_input.read(cx).focus_handle(cx).is_focused(window)
+                    || f.vae_id.read(cx).focus_handle(cx).is_focused(window)
+                    || f.hours_input.read(cx).focus_handle(cx).is_focused(window)
+            })
     }
 
     /// True if any loaded world training run is currently queued, running, or stopping.
@@ -286,12 +325,19 @@ impl WorldState {
         }
     }
 
-    /// Returns the currently selected model, falling back to the first available model.
+    /// Returns the currently selected runnable world model (excluding registered VAE codecs),
+    /// falling back to the first runnable model.
     pub fn active_model(&self) -> Option<&WorldModel> {
         let models = &self.models.ready()?.models;
         self.selected_model_id
             .as_deref()
-            .and_then(|id| models.iter().find(|m| m.id == id))
-            .or_else(|| models.first())
+            .and_then(|id| models.iter().find(|m| m.id == id && !is_world_vae(m)))
+            .or_else(|| models.iter().find(|m| !is_world_vae(m)))
     }
+}
+
+/// True when a catalog entry is a registered `world-vae` spatial codec rather than a runnable
+/// world flow model (`folo-server` marks VAE entries with `imgsz == 0`).
+pub fn is_world_vae(m: &WorldModel) -> bool {
+    m.imgsz == 0
 }

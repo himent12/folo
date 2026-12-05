@@ -238,6 +238,14 @@ impl FoloApp {
             .into_iter()
             .flatten()
             .filter_map(|r| r.cloud.as_ref()?.instance_id.clone())
+            .chain(
+                self.world
+                    .runs
+                    .ready()
+                    .into_iter()
+                    .flat_map(|l| l.runs.iter())
+                    .filter_map(|r| r.cloud.as_ref()?.instance_id.clone()),
+            )
             .collect()
     }
 
@@ -297,6 +305,7 @@ impl FoloApp {
             move |this, r, cx| {
                 this.cloud.offers.insert(b, r.into());
                 this.sync_compute(cx);
+                this.world_sync_compute(cx);
             },
         );
     }

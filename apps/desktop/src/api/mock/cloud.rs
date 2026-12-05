@@ -480,14 +480,19 @@ impl MockBackend {
         c: &Compute,
         config: &TrainConfig,
     ) -> ApiResult<(CloudConnection, CloudOffer)> {
+        self.compute_offer_for_device(c, &config.device)
+    }
+
+    pub(super) fn compute_offer_for_device(
+        &self,
+        c: &Compute,
+        device: &str,
+    ) -> ApiResult<(CloudConnection, CloudOffer)> {
         ensure!(
-            config.device == "auto",
+            device == "auto",
             err(
                 "invalid_config",
-                format!(
-                    "device must be auto for a cloud run (got {}): the worker picks its GPU",
-                    config.device
-                )
+                format!("device must be auto for a cloud run (got {device}): the worker picks its GPU")
             )
         );
         ensure!(
