@@ -193,6 +193,12 @@ impl WorldModels {
                                 ));
                             }
                             let (vpath, vmeta) = self.resolve_vae(&vid)?;
+                            if world_meta.model.latent_channels != vmeta.vae.latent_channels {
+                                return Err(err_invalid_config(format!(
+                                    "latent world model latent_channels ({}) does not match VAE '{vid}' latent_channels ({})",
+                                    world_meta.model.latent_channels, vmeta.vae.latent_channels
+                                )));
+                            }
                             validate_latent_size(world_meta.model.image_size, &vmeta.vae)?;
                             let vbytes = std::fs::read(&vpath).map_err(|e| {
                                 if e.kind() == std::io::ErrorKind::NotFound {

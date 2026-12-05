@@ -13,8 +13,9 @@ use folo_core::rng::Rng as CoreRng;
 use folo_nn::io::Namespace;
 use folo_nn::io::safetensors::Container;
 use folo_world::{
-    FlowWorldModel, OdeSolver, WORLD_VAE_TASK, WorldActionConfig, WorldModelConfig, WorldScale,
-    WorldWeightsMeta, load_world_vae_from_bytes, write_world_weights_to_bytes,
+    FlowWorldModel, OdeSolver, WORLD_VAE_TASK, WorldActionConfig, WorldModelConfig, WorldScale, WorldVae,
+    WorldVaeConfig, WorldVaeMeta, WorldWeightsMeta, load_world_vae_from_bytes, write_world_vae_to_bytes,
+    write_world_weights_to_bytes,
 };
 
 use crate::error::{Error, Result};
@@ -147,6 +148,12 @@ impl MockWorlds {
                         )));
                     }
                     if let Some(ref vcfg) = vae.vae_config {
+                        if meta.model.latent_channels != vcfg.latent_channels {
+                            return Err(err_invalid_config(format!(
+                                "latent world model latent_channels ({}) does not match VAE '{vid}' latent_channels ({})",
+                                meta.model.latent_channels, vcfg.latent_channels
+                            )));
+                        }
                         validate_latent_size(meta.model.image_size, vcfg)?;
                     }
                 }
@@ -335,6 +342,17 @@ impl MockWorlds {
             let mut cache = self.weights_cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(b) = cache.get(id) {
                 b.clone()
+            } else if entry.is_vae {
+                let vcfg = entry
+                    .vae_config
+                    .clone()
+                    .unwrap_or_else(|| WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4));
+                let vae = WorldVae::new(vcfg.clone(), &mut CoreRng::seed(0)).map_err(world_error)?;
+                let vmeta = WorldVaeMeta::new(vcfg).map_err(world_error)?;
+                let raw = write_world_vae_to_bytes(&vae, &vmeta, None).map_err(world_error)?;
+                let b = axum::body::Bytes::from(raw);
+                cache.insert(id.to_string(), b.clone());
+                b
             } else {
                 let action_space = action_space_to_data(&entry.model.action_space)?;
                 let action_cfg = WorldActionConfig::from_action_space(&action_space).map_err(world_error)?;
