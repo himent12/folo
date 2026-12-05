@@ -2,6 +2,8 @@
 //! `branch_state` / `narrow()` slice replays, `B = 1, L = 1` shared-slot modes, `Independent`
 //! noise, and `F16` tests for [`BatchedRolloutEngine`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_autocast};
 use folo_data::world::Action;
@@ -11,7 +13,10 @@ use folo_world::{
     SampleConfig, WorldActionConfig, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig,
 };
 
-use super::{assert_close, clone_flow_model, clone_latent_model, randomize_zero_init_layers, synth_image};
+use super::{
+    SchemaFlipWorldModel, assert_close, clone_flow_model, clone_latent_model, randomize_zero_init_layers,
+    synth_image,
+};
 
 fn gpu() -> Option<(Device, bool)> {
     let ctx = match folo_gpu::GpuContext::shared() {
@@ -363,4 +368,44 @@ fn gpu_batched_latent_autocast_and_shared_slot_modes() {
             planned.plan_refusal()
         );
     }
+
+    // 3. GPU schema-flip on step 2 (the ForwardPlans recording sighting) must fail inside the
+    //    closure WITHOUT caching a poisoned plan so reverting to the original schema succeeds and
+    //    replays cleanly on subsequent steps.
+    let flip_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [8, 8],
+        1,
+        WorldActionConfig::Discrete { num_actions: 2 },
+    )
+    .with_reward_done(true);
+    let flip_model = SchemaFlipWorldModel { cfg: flip_cfg, dev, emit_reward: AtomicBool::new(true) };
+    let mut flip_eng =
+        BatchedRolloutEngine::new(flip_model, SampleConfig::new(OdeSolver::Euler, 1), 2, 77).unwrap();
+    let flip_acts = [Action::Discrete(0), Action::Discrete(1)];
+
+    // Step 1 (first sighting, eager): records expected schema (reward + done).
+    let fs1 = flip_eng.step_batch(&flip_acts).unwrap();
+    assert!(fs1.reward_tensor.is_some());
+    assert!(fs1.done_logits.is_some());
+
+    // Step 2 (second sighting, plan recording): flip schema -> must error & NOT poison plan cache.
+    flip_eng.model().emit_reward.store(false, Ordering::Relaxed);
+    assert!(flip_eng.step_batch(&flip_acts).is_err(), "GPU recording schema flip must fail");
+    assert_eq!(flip_eng.state().step, 1);
+
+    // Steps 3–5 (revert to original schema): step 3 re-arms sighting, step 4 records the valid
+    // plan, and step 5 replays it cleanly with both reward & done intact.
+    flip_eng.model().emit_reward.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        let fs = flip_eng.step_batch(&flip_acts).unwrap();
+        assert!(fs.reward_tensor.is_some());
+        assert!(fs.done_logits.is_some());
+    }
+    assert!(
+        flip_eng.plan_replays() >= 1,
+        "expected clean GPU replay after aborted schema-flip recording (replays={}, refusal={:?})",
+        flip_eng.plan_replays(),
+        flip_eng.plan_refusal()
+    );
 }

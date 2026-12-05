@@ -643,6 +643,12 @@ fn batched_step_helpers_and_error_validation() {
     missing_mem.memory = None;
     assert!(engine.restore_state(missing_mem).is_err(), "missing memory on stateful model");
 
+    // Zero-dim memory shape (h < 8 on stateful model) rejected cleanly by restore_state.
+    let mut tiny_hw_state = engine.fork_state();
+    tiny_hw_state.context = Tensor::zeros([2, 6, 4, 4]);
+    tiny_hw_state.memory = Some(Tensor::zeros([2, 4, 0, 0]));
+    assert!(engine.restore_state(tiny_hw_state).is_err(), "zero-dim memory_shape on restore");
+
     // Continuous non-finite action rejected.
     let cont_cfg =
         WorldModelConfig::new(WorldScale::TinyTest, [16, 16], 2, WorldActionConfig::Continuous { dim: 2 });
@@ -662,10 +668,12 @@ fn batched_step_helpers_and_error_validation() {
 }
 
 /// Mock model that flips its optional `reward` output presence on demand to verify that
-/// `BatchedRolloutEngine` rejects mid-stream schema changes without corrupting cached slot masks.
-struct SchemaFlipWorldModel {
-    cfg: WorldModelConfig,
-    emit_reward: AtomicBool,
+/// `BatchedRolloutEngine` rejects mid-stream schema changes without corrupting cached slot masks
+/// or poisoning GPU `ForwardPlans`.
+pub(crate) struct SchemaFlipWorldModel {
+    pub(crate) cfg: WorldModelConfig,
+    pub(crate) dev: Device,
+    pub(crate) emit_reward: AtomicBool,
 }
 
 impl Module for SchemaFlipWorldModel {
@@ -675,6 +683,10 @@ impl Module for SchemaFlipWorldModel {
 impl WorldModel for SchemaFlipWorldModel {
     fn config(&self) -> &WorldModelConfig {
         &self.cfg
+    }
+
+    fn device(&self) -> Device {
+        self.dev
     }
 
     fn predict_velocity(
@@ -705,7 +717,7 @@ fn batched_engine_rejects_inconsistent_output_schema() {
         WorldActionConfig::Discrete { num_actions: 2 },
     )
     .with_reward_done(true);
-    let model = SchemaFlipWorldModel { cfg, emit_reward: AtomicBool::new(true) };
+    let model = SchemaFlipWorldModel { cfg, dev: Device::Cpu, emit_reward: AtomicBool::new(true) };
     let mut engine = BatchedRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 2, 1).unwrap();
     let acts = [Action::Discrete(0), Action::Discrete(1)];
 

@@ -23,8 +23,8 @@ pub(super) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
     Ok(dst)
 }
 
-/// Validate that `dims` element count and byte size for `dtype` do not overflow `usize` (crucial
-/// on `wasm32` where `usize` is 32-bit).
+/// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`
+/// (Rust's `Vec` / slice byte limit, crucial on 32-bit `wasm32`).
 pub(super) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> Result<usize> {
     let mut numel = 1usize;
     for &d in dims {
@@ -32,9 +32,16 @@ pub(super) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> 
             .checked_mul(d)
             .ok_or_else(|| WorldError::Invalid(format!("{label}: shape {dims:?} overflows element count")))?;
     }
-    numel
-        .checked_mul(dtype.size_in_bytes())
-        .ok_or_else(|| WorldError::Invalid(format!("{label}: shape {dims:?} ({dtype}) overflows byte size")))
+    let bytes = numel.checked_mul(dtype.size_in_bytes()).ok_or_else(|| {
+        WorldError::Invalid(format!("{label}: shape {dims:?} ({dtype}) overflows byte size"))
+    })?;
+    if bytes > isize::MAX as usize {
+        return Err(WorldError::Invalid(format!(
+            "{label}: shape {dims:?} ({dtype}, {bytes} bytes) exceeds allocation limit {}",
+            isize::MAX
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Broadcast a `[1, d1, ...]` tensor to a tight, contiguous `[batch_size, d1, ...]` tensor on the
@@ -49,6 +56,7 @@ pub(super) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     }
     let mut target = dims.to_vec();
     target[0] = batch_size;
+    checked_shape_bytes(&target, single.dtype(), "tile_batch")?;
     Ok(single.broadcast_to(target)?.contiguous()?)
 }
 
@@ -283,6 +291,9 @@ pub(super) fn validate_memory<W: WorldModel>(
 ) -> Result<()> {
     match (model.memory_shape(batch_size, latent_hw), memory) {
         (None, None) => Ok(()),
+        (Some(expected_shape), _) if expected_shape.contains(&0) => Err(WorldError::Invalid(format!(
+            "{caller}: invalid memory_shape {expected_shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
+        ))),
         (Some(expected_shape), Some(mem)) => {
             if mem.dims() != expected_shape || mem.device() != device || mem.dtype() != dtype {
                 return Err(WorldError::Invalid(format!(

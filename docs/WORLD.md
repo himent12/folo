@@ -257,8 +257,9 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     `symexp` overflows), numerically stable `f64`-computed 2-class softmax `done_probs()` and `dones()`
     (rejecting non-finite logits cleanly), `frame_image(branch)`, `frame_image_checked(branch)`, and
     single-transfer `frame_images()`. On browser WebGPU (`wasm32`), blocking GPU→CPU readback is
-    unsupported: transfer `step.reward_tensor`, `step.done_logits`, or `step.frames` asynchronously to
-    CPU via `folo_gpu::download_many_async` before calling these CPU decoding helpers.
+    unsupported: transfer `step.reward_tensor`, `step.done_logits`, `step.frames`, and `step.raw_latents`
+    (both `frames` and `raw_latents` when calling `frame_image_checked()`) asynchronously to CPU via
+    `folo_gpu::download_many_async`, then call these decoding helpers on the returned CPU tensors.
 
 ## `.folo` world format (`TaskKind::World`)
 

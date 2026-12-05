@@ -377,6 +377,7 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
                 "BatchedRolloutEngine::reset_tensor: shape [{cb}, {c}, {h}, {w}] does not match [{b}, {expected_c}, H>0, W>0]"
             )));
         }
+        checked_shape_bytes(&[b, c, h, w], self.dtype, "BatchedRolloutEngine::reset_tensor")?;
         let _ng = no_grad();
         let mut ctx = ensure_tight_dense(&context)?;
         if ctx.dtype() != self.dtype {
@@ -759,6 +760,7 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
                 None
             };
 
+            let expected_mask = self.slot_masks.get(&slot_key).copied();
             let outs = self.plans.run_many::<WorldError>(&plan_key, &active_inputs, &list_ext, |ins| {
                 let z0_batch = if tile_z0 { tile_batch(ins[1], batch_size)? } else { ins[1].clone() };
                 let full_action = if let Some(hi) = hist_idx {
@@ -855,23 +857,23 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
                     }
                     (None, None) => {}
                 }
+                if let Some(prev) = expected_mask
+                    && prev != mask
+                {
+                    return Err(WorldError::Invalid(format!(
+                        "BatchedRolloutEngine::step_batch: model changed output schema (mask {mask:#x} != cached {prev:#x}) for identical plan signature"
+                    )));
+                }
                 recorded_mask.set(Some(mask));
                 Ok(out)
             })?;
 
             let slot_mask = match recorded_mask.get() {
                 Some(m) => {
-                    if let Some(&prev) = self.slot_masks.get(&slot_key)
-                        && prev != m
-                    {
-                        return Err(WorldError::Invalid(format!(
-                            "BatchedRolloutEngine::step_batch: model changed output schema (mask {m:#x} != cached {prev:#x}) for identical plan signature"
-                        )));
-                    }
                     self.slot_masks.insert(slot_key, m);
                     m
                 }
-                None => self.slot_masks.get(&slot_key).copied().ok_or_else(|| {
+                None => expected_mask.ok_or_else(|| {
                     WorldError::Invalid(
                         "BatchedRolloutEngine: missing cached output slot mask for replayed plan".into(),
                     )
