@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 pub use super::config::WorldVaeTrainConfig;
 use super::io::{WorldVaeMeta, load_world_vae, save_world_vae};
-use super::loss::{VaeLoss, mse_to_psnr};
+use super::loss::{VaeLoss, VaeLossConfig, mse_to_psnr};
 use super::model::WorldVae;
 use crate::codec::SpatialCodec;
 use crate::error::{Result, WorldError};
@@ -412,6 +412,8 @@ impl WorldVaeTrainer {
             let mut sum_loss = 0.0f64;
             let mut sum_mse = 0.0f64;
             let mut samples = 0u64;
+            let mut epoch_loss_cfg = self.cfg.loss.clone();
+            epoch_loss_cfg.kl_weight = self.cfg.effective_kl_weight(epoch);
 
             for chunk_idx in order.chunks(self.cfg.batch_size) {
                 if self.is_stopped() {
@@ -427,7 +429,7 @@ impl WorldVaeTrainer {
                     self.cfg.image_size,
                     self.cfg.device,
                 )?;
-                let loss = self.step_batch(&frames)?;
+                let loss = self.step_batch(&frames, &epoch_loss_cfg)?;
                 sum_loss += (loss.total_value as f64) * (b as f64);
                 sum_mse += (loss.mse as f64) * (b as f64);
                 samples += b as u64;
@@ -616,13 +618,13 @@ impl WorldVaeTrainer {
         Ok((latent_scale, false))
     }
 
-    fn step_batch(&mut self, frames: &Tensor) -> Result<VaeLoss> {
+    fn step_batch(&mut self, frames: &Tensor, loss_cfg: &VaeLossConfig) -> Result<VaeLoss> {
         let loss = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
             let (mu, logvar) = self.model.encode_dist(frames)?;
             let z = self.model.reparameterize(&mu, &logvar, &mut self.rng)?;
             let recon = self.model.decode_unscaled(&z)?;
-            VaeLoss::compute(&self.cfg.loss, &recon, frames, &mu, &logvar)?
+            VaeLoss::compute(loss_cfg, &recon, frames, &mu, &logvar)?
         };
 
         let finite_loss = loss.total_value.is_finite();

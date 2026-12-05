@@ -13,6 +13,26 @@ use serde::{Deserialize, Serialize};
 use super::loss::VaeLossConfig;
 use crate::error::{Result, WorldError};
 
+/// Spatial 2× upsampling operator used by each decoder stage in [`super::WorldVae`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaeUpsample {
+    /// 2× nearest-neighbour upsampling followed by a residual block (default; byte-compatible with
+    /// existing `spec = 1` `.folo` VAE files).
+    #[default]
+    Nearest,
+    /// Learned sub-pixel convolution (`Conv3x3(in_ch -> 4 * out_ch)` followed by `pixel_shuffle(2)`)
+    /// and a residual block (`out_ch -> out_ch`) for sharper fine edges without staircasing.
+    PixelShuffle,
+}
+
+impl VaeUpsample {
+    /// Returns `true` when `self` is the legacy default [`VaeUpsample::Nearest`].
+    pub fn is_nearest(&self) -> bool {
+        matches!(self, Self::Nearest)
+    }
+}
+
 /// Serialisable architecture configuration for [`super::WorldVae`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,11 +48,22 @@ pub struct WorldVaeConfig {
     pub latent_scale: f32,
     /// Number of groups in every [`folo_nn::GroupNorm`] layer (default `8`; must divide `base_channels`).
     pub groups: usize,
+    /// Decoder 2× spatial upsampling operator (default [`VaeUpsample::Nearest`], omitted during
+    /// serialisation when `Nearest` to preserve byte-identical v1 `.folo` headers).
+    #[serde(default, skip_serializing_if = "VaeUpsample::is_nearest")]
+    pub upsample: VaeUpsample,
 }
 
 impl Default for WorldVaeConfig {
     fn default() -> Self {
-        Self { latent_channels: 8, downsample: 8, base_channels: 32, latent_scale: 1.0, groups: 8 }
+        Self {
+            latent_channels: 8,
+            downsample: 8,
+            base_channels: 32,
+            latent_scale: 1.0,
+            groups: 8,
+            upsample: VaeUpsample::Nearest,
+        }
     }
 }
 
@@ -57,6 +88,13 @@ impl WorldVaeConfig {
     /// Set the [`folo_nn::GroupNorm`] group count (must divide `base_channels`).
     pub fn with_groups(mut self, groups: usize) -> Self {
         self.groups = groups;
+        self
+    }
+
+    /// Set the decoder 2× spatial upsampling strategy ([`VaeUpsample::Nearest`] or
+    /// [`VaeUpsample::PixelShuffle`]).
+    pub fn with_upsample(mut self, upsample: VaeUpsample) -> Self {
+        self.upsample = upsample;
         self
     }
 
@@ -90,6 +128,7 @@ impl WorldVaeConfig {
             && self.downsample == other.downsample
             && self.base_channels == other.base_channels
             && self.groups == other.groups
+            && self.upsample == other.upsample
     }
 
     /// Validate every configuration invariant (including bounded, overflow-safe channel arithmetic
@@ -120,7 +159,9 @@ impl WorldVaeConfig {
                 self.base_channels
             )));
         }
-        if self.base_channels.checked_mul(4).is_none() {
+        if self.base_channels.checked_mul(4).is_none()
+            || (self.upsample == VaeUpsample::PixelShuffle && self.base_channels.checked_mul(16).is_none())
+        {
             return Err(WorldError::Invalid(
                 "WorldVaeConfig::base_channels overflows bottleneck width".into(),
             ));
@@ -179,6 +220,12 @@ pub struct WorldVaeTrainConfig {
     pub ema_power: EmaPowerConfig,
     /// Enable automatic mixed precision (`f16` autocast + [`folo_nn::amp::GradScaler`]).
     pub amp: bool,
+    /// Linear KL warmup duration in epochs (`0` disables warmup; clamped automatically to `epochs`).
+    ///
+    /// During epoch `e` (0-based), `loss.kl_weight` is scaled by
+    /// `min(1.0, (e + 1) / min(kl_warmup_epochs, epochs))` so early epochs prioritise sharp
+    /// reconstruction before smoothly tightening the Gaussian latent prior (default `2`).
+    pub kl_warmup_epochs: u32,
     /// Master deterministic RNG seed.
     pub seed: u64,
     /// Target device (`Device::Cpu` or `Device::Gpu(ordinal)`).
@@ -220,6 +267,7 @@ impl Default for WorldVaeTrainConfig {
             use_ema: true,
             ema_power: EmaPowerConfig::new(0.0),
             amp: false,
+            kl_warmup_epochs: 2,
             seed: 0,
             device: Device::Cpu,
             eval_every: 1,
@@ -234,6 +282,39 @@ impl Default for WorldVaeTrainConfig {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WorldVaeTrainConfig {
+    /// Enable or disable automatic mixed precision (`f16` autocast + [`folo_nn::amp::GradScaler`]).
+    pub fn with_amp(mut self, amp: bool) -> Self {
+        self.amp = amp;
+        self
+    }
+
+    /// Enable or disable `PC-PEMA` shadow weights for evaluation and best-weight export.
+    pub fn with_ema(mut self, use_ema: bool) -> Self {
+        self.use_ema = use_ema;
+        self
+    }
+
+    /// Set the linear KL warmup duration in epochs (`0` disables warmup).
+    pub fn with_kl_warmup_epochs(mut self, kl_warmup_epochs: u32) -> Self {
+        self.kl_warmup_epochs = kl_warmup_epochs;
+        self
+    }
+
+    /// Compute the linearly warmed-up KL weight for 0-based `epoch`.
+    ///
+    /// When `kl_warmup_epochs == 0` or `loss.kl_weight <= 0.0`, returns `loss.kl_weight` unchanged.
+    /// Otherwise clamps `kl_warmup_epochs` to `epochs.max(1)` and scales `loss.kl_weight` by
+    /// `min(1.0, (epoch + 1) / eff_warmup)`.
+    pub fn effective_kl_weight(&self, epoch: u32) -> f32 {
+        if !self.loss.kl_weight.is_finite() || self.kl_warmup_epochs == 0 || self.loss.kl_weight <= 0.0 {
+            return self.loss.kl_weight;
+        }
+        let eff_warmup = self.kl_warmup_epochs.min(self.epochs.max(1));
+        let frac = (((epoch as u64) + 1) as f64 / (eff_warmup as f64)).min(1.0);
+        let scaled = ((self.loss.kl_weight as f64) * frac) as f32;
+        scaled.clamp(self.loss.kl_weight.min(f32::MIN_POSITIVE), self.loss.kl_weight)
+    }
+
     /// Validate every VAE, loss, resolution, and optimiser hyperparameter.
     pub fn validate(&self) -> Result<()> {
         self.vae.validate()?;

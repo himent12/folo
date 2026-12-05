@@ -9,7 +9,7 @@ pub mod model;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod train;
 
-pub use config::WorldVaeConfig;
+pub use config::{VaeUpsample, WorldVaeConfig};
 pub use io::{
     WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WORLD_VAE_TASK, WorldVaeMeta, load_world_vae_from_bytes,
     world_vae_task_kind, write_world_vae_to_bytes,

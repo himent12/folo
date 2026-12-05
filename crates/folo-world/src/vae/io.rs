@@ -9,7 +9,7 @@ use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
 use serde::{Deserialize, Serialize};
 
-use super::config::WorldVaeConfig;
+use super::config::{VaeUpsample, WorldVaeConfig};
 use super::model::WorldVae;
 use crate::error::{Result, WorldError};
 
@@ -120,10 +120,19 @@ fn validate_vae_header_shapes(file: &FoloFile, cfg: &WorldVaeConfig) -> Result<(
     }
     for (i, w) in stages.windows(2).rev().enumerate() {
         let (in_c, out_c) = (w[1], w[0]);
-        expected.push((format!("dec.up.{i}.res.conv1.weight"), vec![out_c, in_c, 3, 3]));
-        expected.push((format!("dec.up.{i}.res.conv2.weight"), vec![out_c, out_c, 3, 3]));
-        if in_c != out_c {
-            expected.push((format!("dec.up.{i}.res.skip.weight"), vec![out_c, in_c, 1, 1]));
+        match cfg.upsample {
+            VaeUpsample::Nearest => {
+                expected.push((format!("dec.up.{i}.res.conv1.weight"), vec![out_c, in_c, 3, 3]));
+                expected.push((format!("dec.up.{i}.res.conv2.weight"), vec![out_c, out_c, 3, 3]));
+                if in_c != out_c {
+                    expected.push((format!("dec.up.{i}.res.skip.weight"), vec![out_c, in_c, 1, 1]));
+                }
+            }
+            VaeUpsample::PixelShuffle => {
+                expected.push((format!("dec.up.{i}.up_conv.weight"), vec![4 * out_c, in_c, 3, 3]));
+                expected.push((format!("dec.up.{i}.res.conv1.weight"), vec![out_c, out_c, 3, 3]));
+                expected.push((format!("dec.up.{i}.res.conv2.weight"), vec![out_c, out_c, 3, 3]));
+            }
         }
     }
     let use_ema = file.info("ema.enc.stem.weight").is_some();
