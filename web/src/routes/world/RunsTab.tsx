@@ -64,6 +64,7 @@ function mergeSamples(existing: ResolvedWorldSample[], incoming: ResolvedWorldSa
 function mergeRunSnapshot(cur: WorldRun | null, incoming: WorldRun): WorldRun {
   if (!cur || cur.id !== incoming.id) return incoming;
   const best = (incoming.best?.val_psnr_1step ?? -Infinity) > (cur.best?.val_psnr_1step ?? -Infinity) ? incoming.best : cur.best;
+  const authoritative = incoming.epoch >= cur.epoch;
   return {
     ...incoming,
     step: Math.max(incoming.step, cur.step),
@@ -73,8 +74,8 @@ function mergeRunSnapshot(cur: WorldRun | null, incoming: WorldRun): WorldRun {
     error: incoming.error ?? cur.error,
     model_id: incoming.model_id ?? cur.model_id,
     cloud: incoming.cloud ?? cur.cloud,
-    has_checkpoint: Boolean(incoming.has_checkpoint || cur.has_checkpoint),
-    has_best: Boolean(incoming.has_best || cur.has_best),
+    has_checkpoint: authoritative ? Boolean(incoming.has_checkpoint) : Boolean(incoming.has_checkpoint || cur.has_checkpoint),
+    has_best: authoritative ? Boolean(incoming.has_best) : Boolean(incoming.has_best || cur.has_best),
   };
 }
 
@@ -200,6 +201,7 @@ export default function RunsTab(props: RunsTabProps) {
         epochs.set((prev) => mergeEpochs([ep], prev));
         liveRun.set((cur) => {
           if (!cur) return cur;
+          const isCloud = Boolean(cur.cloud || cur.config.compute);
           const prevBest = cur.best?.val_psnr_1step ?? -Infinity;
           const improved = ep.val_psnr_1step !== null && ep.val_psnr_1step > prevBest;
           const nextBest = improved
@@ -209,8 +211,8 @@ export default function RunsTab(props: RunsTabProps) {
             ...cur,
             epoch: Math.max(cur.epoch, ep.epoch),
             best: nextBest,
-            has_checkpoint: true,
-            has_best: Boolean(cur.has_best || improved || nextBest),
+            has_checkpoint: isCloud ? Boolean(cur.has_checkpoint) : true,
+            has_best: isCloud ? Boolean(cur.has_best) : Boolean(cur.has_best || improved || nextBest),
           };
         });
       },

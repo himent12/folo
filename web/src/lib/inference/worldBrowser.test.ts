@@ -256,6 +256,15 @@ describe('BrowserWorldEngine lifecycle and concurrency', () => {
       backend: 'webgpu',
     });
     expect(loadWithVaeSpy).toHaveBeenCalledTimes(2);
+
+    // Dropping downloadVae/vaeBytes with the same modelId + vaeId MUST NOT hit the VAE-loaded cache entry
+    await engine.load({
+      modelId: 'wm_latent_1',
+      vaeId: 'vae_f8_v2',
+      download: async () => new Uint8Array([1, 2, 3, 4]),
+      backend: 'webgpu',
+    });
+    expect(loadSpy).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to FoloWorld.load with options.vaeBytes when loadWithVae is not exported', async () => {

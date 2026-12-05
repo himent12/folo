@@ -38,11 +38,25 @@ export interface PlaygroundStateSources {
   runs: () => WorldRun[];
   envs: () => WorldEnvInfo[];
   datasets: () => WorldDataset[];
+  runsReady?: () => boolean;
+  envsReady?: () => boolean;
+  datasetsReady?: () => boolean;
   initialModelId: () => string | null;
   initialRunTarget: () => RunCheckpointTarget | null;
 }
 
 const HISTORY_LIMIT = 30;
+
+function actionSpaceKey(space: WorldActionSpace | null): string | null {
+  if (!space) return null;
+  if (space.kind === 'discrete') {
+    return `discrete:${JSON.stringify(space.names)}`;
+  }
+  if (space.kind === 'continuous') {
+    return `continuous:${space.dim}:${JSON.stringify(space.names ?? [])}:${JSON.stringify(space.low)}:${JSON.stringify(space.high)}`;
+  }
+  return 'unknown';
+}
 
 function actionSpacesCompatible(a: WorldActionSpace, b: WorldActionSpace): boolean {
   if (a.kind !== b.kind) return false;
@@ -123,6 +137,9 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   let sessionApi: Api | null = null;
   let appliedInitialModelId: string | null = null;
   let appliedInitialRunKey: string | null = null;
+  let syncedTargetKey: string | null = null;
+  let syncedTargetHydrated = false;
+  let syncedSpaceKey: string | null = null;
   let lastEnvTargetKey: string | null = null;
   let envUserPicked = false;
   let epLoadSeq = 0;
@@ -255,20 +272,33 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     const r = activeRun.get();
     const m = model.get();
     const space = actionSpace.get();
+    const tKey = rt ? `run:${rt.runId}:${rt.checkpoint}` : m?.id ?? null;
+    const sKey = actionSpaceKey(space);
     untrack(() => {
-      if (rt) {
-        if (r) {
-          solver.set(r.config.solver);
-          denoiseSteps.set(r.config.denoise_steps);
+      if (tKey !== syncedTargetKey) {
+        syncedTargetKey = tKey;
+        syncedTargetHydrated = false;
+        envUserPicked = false;
+        if (rt) {
+          if (r) {
+            solver.set(r.config.solver);
+            denoiseSteps.set(r.config.denoise_steps);
+            syncedTargetHydrated = true;
+          }
+        } else if (m) {
+          solver.set(m.solver);
+          denoiseSteps.set(m.denoise_steps);
+          syncedTargetHydrated = true;
         }
-        envUserPicked = false;
-      } else if (m) {
-        solver.set(m.solver);
-        denoiseSteps.set(m.denoise_steps);
-        envUserPicked = false;
+      } else if (rt && r && !syncedTargetHydrated) {
+        solver.set(r.config.solver);
+        denoiseSteps.set(r.config.denoise_steps);
+        syncedTargetHydrated = true;
       }
-      if (space) {
-        if (!src.envs().length) envId.set(fallbackEnvForSpace(space));
+
+      if (space && sKey !== syncedSpaceKey) {
+        syncedSpaceKey = sKey;
+        if (!src.envs().length && !envUserPicked) envId.set(fallbackEnvForSpace(space));
         if (space.kind === 'continuous') {
           continuousValues.set(space.low.map((lo, i) => (lo + (space.high[i] ?? 1)) / 2));
         }
@@ -292,8 +322,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     untrack(() => {
       const curEnv = envId.get();
       const curEnvObj = envList.find((e) => e.id === curEnv);
-      const curCompat = !!curEnvObj && actionSpacesCompatible(curEnvObj.action_space, space);
-      if (tKey !== lastEnvTargetKey || !curCompat || !envUserPicked) {
+      if (tKey !== lastEnvTargetKey || !curEnvObj || !envUserPicked) {
         const dsId = rt ? r?.config.dataset_id : m?.dataset_id;
         const nextEnv = pickCompatibleEnvForSpace(space, dsId, envList, dsList);
         if (nextEnv && nextEnv !== curEnv) envId.set(nextEnv);
@@ -513,6 +542,10 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       });
       return;
     }
+    const envsReady = src.envsReady ? src.envsReady() : true;
+    const datasetsReady = src.datasetsReady ? src.datasetsReady() : true;
+    const runsReady = src.runsReady ? src.runsReady() : true;
+    if (!envsReady || !datasetsReady || (rt && !runsReady)) return;
     const nextKey = `${id}::${mode}`;
     if (nextKey === startedKey) return;
     startedKey = nextKey;

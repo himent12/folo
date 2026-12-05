@@ -659,7 +659,7 @@ export class MockWorld {
       if ((ckpt === 'best' && !wr.has_best) || !wr.has_checkpoint) {
         throw new ApiError(404, 'world_model_not_found', `World run '${runId}' has no ${ckpt} checkpoint saved yet.`);
       }
-      const runModelId = ckpt === 'last' ? `${r.modelId}_last` : r.modelId;
+      const runModelId = ckpt === 'last' ? `${r.modelId}-last` : r.modelId;
       m = this.#modelFromRun(r, now, runModelId, ckpt);
     } else {
       m = this.#findModel(modelId);

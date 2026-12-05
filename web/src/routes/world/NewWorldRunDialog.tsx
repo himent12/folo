@@ -23,7 +23,6 @@ import Meta from '$lib/ui/Meta';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
-import { formatWorldSize } from './worldCanvas';
 
 export interface NewWorldRunDialogProps {
   open: boolean;
@@ -35,7 +34,6 @@ export interface NewWorldRunDialogProps {
 }
 
 const LOCAL = 'local';
-const CUSTOM_VAE = '__custom__';
 
 const ARCH_OPTIONS: { value: WorldArch; label: string }[] = [
   { value: 'folo-world-n', label: 'folo-world-n' },
@@ -93,8 +91,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   const formTerminalOversample = signal('');
   const formCacheRam = signal(false);
   const formFlipAugment = signal(false);
-  const formVaeSelect = signal('');
-  const formVaeCustom = signal('');
+  const formVaeId = signal('');
 
   // Cloud compute target state (mirrors detector New Run pattern)
   const cloudTarget = signal<string>(LOCAL);
@@ -156,15 +153,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   });
 
   const datasetOptions = computed(() => props.datasets.map((d) => ({ value: d.id, label: d.name })));
-  const latentModels = computed(() => props.models.filter((m) => Boolean(m.latent_space)));
-  const vaeOptions = computed(() => [
-    { value: '', label: 'None (pixel space)' },
-    ...latentModels.get().map((m) => ({
-      value: m.id,
-      label: `${m.name} (${formatWorldSize(m.width, m.height, m.imgsz)})`,
-    })),
-    { value: CUSTOM_VAE, label: 'Custom VAE ID…' },
-  ]);
+  const vaeSuggestions = computed(() => props.models.filter((m) => m.id.startsWith('wvae_')));
 
   const runOnOptions = computed(() => [
     { value: LOCAL, label: 'This machine' },
@@ -212,6 +201,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
 
   async function submitCreate(e: SubmitEvent) {
     e.preventDefault();
+    if (createBusy.peek()) return;
     if (!formDatasetId.peek()) { createErr.set('Select a world dataset first.'); return; }
 
     const epochs = parseWholeInt(formEpochs.peek());
@@ -277,13 +267,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
       terminalOversample = t;
     }
 
-    const vaeChoice = formVaeSelect.peek();
-    const vaeId = vaeChoice === CUSTOM_VAE ? formVaeCustom.peek().trim() : vaeChoice.trim();
-    if (vaeChoice === CUSTOM_VAE && !vaeId) {
-      createErr.set('Enter a spatial VAE ID or choose None (pixel space).');
-      advancedOpen.set(true);
-      return;
-    }
+    const vaeId = formVaeId.peek().trim();
 
     let compute: Compute | undefined;
     if (onCloud.peek()) {
@@ -521,16 +505,24 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                 label="Spatial VAE"
                 for="wrun-vae"
                 optional
-                hint={latentModels.get().length ? `${latentModels.get().length} latent VAE available` : 'Pixel space by default'}
+                hint={vaeSuggestions.get().length ? `${vaeSuggestions.get().length} registered WorldVae available · leave empty for pixel space` : 'Leave empty for pixel space'}
               >
-                <Select id="wrun-vae" label="Spatial VAE" value={formVaeSelect.get()} options={vaeOptions.get()} onchange={(v) => formVaeSelect.set(v)} />
+                <Input
+                  id="wrun-vae"
+                  list={vaeSuggestions.get().length ? 'wrun-vae-options' : undefined}
+                  placeholder="Optional registered WorldVae ID (leave empty for pixel space)"
+                  value={formVaeId.get()}
+                  oninput={(e) => formVaeId.set((e.currentTarget as HTMLInputElement).value)}
+                />
+                {vaeSuggestions.get().length ? (
+                  <datalist id="wrun-vae-options">
+                    <For each={vaeSuggestions.get()} key={(m) => m.id}>
+                      {(m) => <option value={m().id}>{m().name}</option>}
+                    </For>
+                  </datalist>
+                ) : null}
               </Field>
             </div>
-            {formVaeSelect.get() === CUSTOM_VAE ? (
-              <Field label="Custom VAE ID" for="wrun-vae-custom">
-                <Input id="wrun-vae-custom" placeholder="e.g. wm_vae_f8" value={formVaeCustom.get()} oninput={(e) => formVaeCustom.set((e.currentTarget as HTMLInputElement).value)} />
-              </Field>
-            ) : null}
             <div class="switches">
               <Switch
                 label="RAM frame cache"

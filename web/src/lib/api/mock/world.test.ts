@@ -195,7 +195,7 @@ describe('MockApi world models', () => {
     expect(runSess.height).toBe(72);
     expect(runSess.frame.width).toBe(128);
     expect(runSess.frame.height).toBe(72);
-    expect(runSess.model_id).toContain('_last');
+    expect(runSess.model_id).toContain('-last');
 
     const stepped = await api.stepWorldSession(runSess.id, { action: [0.1, 0.5] });
     expect(stepped.frame.width).toBe(128);

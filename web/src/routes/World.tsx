@@ -205,6 +205,9 @@ export default function World() {
                 runs={runs.data ?? []}
                 envs={envs.data ?? []}
                 datasets={datasets.data ?? []}
+                runsReady={runs.data !== undefined || runs.error !== undefined}
+                envsReady={envs.data !== undefined || envs.error !== undefined}
+                datasetsReady={datasets.data !== undefined || datasets.error !== undefined}
                 loading={!models.data && !models.error}
                 error={models.error}
                 initialModelId={queryModelId.get()}

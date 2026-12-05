@@ -33,6 +33,9 @@ export interface PlaygroundTabProps {
   runs: WorldRun[];
   envs: WorldEnvInfo[];
   datasets: WorldDataset[];
+  runsReady?: boolean;
+  envsReady?: boolean;
+  datasetsReady?: boolean;
   loading: boolean;
   error: unknown;
   initialModelId: string | null;
@@ -76,6 +79,9 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     runs: () => props.runs,
     envs: () => props.envs,
     datasets: () => props.datasets,
+    runsReady: () => props.runsReady ?? true,
+    envsReady: () => props.envsReady ?? true,
+    datasetsReady: () => props.datasetsReady ?? true,
     initialModelId: () => props.initialModelId,
     initialRunTarget: () => props.initialRunTarget,
   });

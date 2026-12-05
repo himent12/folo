@@ -218,7 +218,7 @@ export class BrowserWorldEngine {
     const precision = req.precision ?? 'auto';
     const hasVae = Boolean(req.vaeBytes || req.downloadVae);
     const vaeCacheable = !hasVae || Boolean(req.vaeId) || Boolean(req.vaeBytes);
-    const key = `${req.modelId}|${req.vaeId ?? ''}|${req.backend}|${precision}`;
+    const key = `${req.modelId}|${hasVae ? 1 : 0}|${req.vaeId ?? ''}|${req.backend}|${precision}`;
     const vaeRef = req.vaeBytes ?? null;
     if (
       this.#handle

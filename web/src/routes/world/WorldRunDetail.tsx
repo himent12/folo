@@ -53,11 +53,17 @@ const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [
 export default function WorldRunDetail(props: WorldRunDetailProps) {
   const rolloutMetric = signal<RolloutChartMetric>('psnr');
   const checkpoint = signal<WorldCheckpointKind>('best');
+  let lastRunId: string | null = null;
 
-  // Keep checkpoint default aligned with what this run actually has on disk
+  // Keep checkpoint default aligned with the selected run and what it actually has on disk
   effect(() => {
     const r = props.run;
     untrack(() => {
+      if (r.id !== lastRunId) {
+        lastRunId = r.id;
+        checkpoint.set(r.has_best ? 'best' : 'last');
+        return;
+      }
       if (r.has_best && !r.has_checkpoint) checkpoint.set('best');
       else if (!r.has_best && r.has_checkpoint) checkpoint.set('last');
       else if (r.has_best && r.has_checkpoint && checkpoint.get() !== 'best' && checkpoint.get() !== 'last') checkpoint.set('best');
