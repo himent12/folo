@@ -336,11 +336,65 @@ pub(crate) fn validate_world_step_option_ranges(
     Ok(())
 }
 
-/// Parse and validate JS `WorldLoadOptions` (undefined / null give defaults).
-pub(crate) fn parse_world_load_options(v: Option<&JsValue>) -> Result<WorldLoadOptions, JsValue> {
-    let opts: WorldLoadOptions = parse_options_with(v, validate_world_load_option_ranges)?;
+/// Parse and validate JS `WorldLoadOptions`, optionally extracting a binary `vaeBytes` field
+/// (`Uint8Array` / `Uint8ClampedArray` / `ArrayBuffer`) in a single pass before JSON traversal so large
+/// typed arrays are never enumerated element-by-element.
+pub(crate) fn parse_world_load_options_with_vae(
+    v: Option<&JsValue>,
+    allow_vae_bytes: bool,
+) -> Result<(WorldLoadOptions, Option<Vec<u8>>), JsValue> {
+    let Some(v) = v.filter(|v| !v.is_undefined() && !v.is_null()) else {
+        return Ok((WorldLoadOptions::default(), None));
+    };
+    if !v.is_object() || is_js_array(v)? {
+        return Err(js_err("options must be an object"));
+    }
+    let owned;
+    let cur = {
+        let to_json = js_sys::Reflect::get(v, &"toJSON".into())
+            .map_err(|_| js_err("invalid options: cannot read property `toJSON`"))?;
+        if let Ok(func) = to_json.dyn_into::<js_sys::Function>() {
+            owned = js_sys::Reflect::apply(&func, v, &js_sys::Array::new())
+                .map_err(|_| js_err("invalid options: `toJSON()` threw"))?;
+            if !owned.is_object() || is_js_array(&owned)? {
+                return Err(js_err("options must be an object"));
+            }
+            &owned
+        } else {
+            v
+        }
+    };
+
+    let keys = own_enumerable_keys(cur)?;
+    let mut map = serde_json::Map::with_capacity(keys.length() as usize);
+    let mut vae_bytes = None;
+    for i in 0..keys.length() {
+        let key = keys.get(i);
+        let Some(name) = key.as_string() else {
+            continue;
+        };
+        let prop = js_sys::Reflect::get(cur, &key)
+            .map_err(|_| js_err(format!("invalid options: cannot read property `{name}`")))?;
+        if name == "vaeBytes" {
+            if !prop.is_undefined() && !prop.is_null() {
+                if !allow_vae_bytes {
+                    return Err(js_err(
+                        "loadWithVae: pass VAE bytes via the vaeBytes argument, not options.vaeBytes",
+                    ));
+                }
+                vae_bytes = Some(bytes_of(&prop, "load(options.vaeBytes)")?);
+            }
+            continue;
+        }
+        if let Some(val) = js_to_json_value(&prop, &name, 1)? {
+            map.insert(name, val);
+        }
+    }
+    validate_world_load_option_ranges(&map).map_err(js_err)?;
+    let opts: WorldLoadOptions = serde_json::from_value(serde_json::Value::Object(map))
+        .map_err(|e| js_err(format!("invalid options: {e}")))?;
     opts.validate().map_err(js_err)?;
-    Ok(opts)
+    Ok((opts, vae_bytes))
 }
 
 /// Parse and validate JS `WorldStepOptions` (undefined / null give defaults).

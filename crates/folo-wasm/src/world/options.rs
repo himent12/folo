@@ -148,6 +148,10 @@ pub struct WorldInfo {
     pub height: u32,
     /// Number of past context frames concatenated along channels.
     pub context_frames: usize,
+    /// Whether the flow backbone operates in a paired `WorldVae` latent space (`false` for pixel-space models).
+    pub latent_space: bool,
+    /// Recurrent `SpatialMemoryCell` bottleneck memory channel width (`0` for stateless Markov models).
+    pub memory_channels: usize,
     /// Active default ODE solver (`"euler"`, `"midpoint"`, or `"heun"`).
     pub default_solver: OdeSolver,
     /// Active default ODE denoising step count.
@@ -158,7 +162,7 @@ pub struct WorldInfo {
     pub predict_reward: bool,
     /// Whether the model predicts episode termination (`done`).
     pub predict_done: bool,
-    /// Total learnable parameter count.
+    /// Total learnable parameter count (including paired `WorldVae` parameters when `latent_space` is `true`).
     pub params: usize,
     /// Backend in use (`"webgpu"` or `"cpu"`).
     pub backend: Backend,

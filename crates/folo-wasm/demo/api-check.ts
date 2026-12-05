@@ -111,8 +111,12 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   };
   const world: FoloWorld = await FoloWorld.load(bytes, worldOpts);
   const world2: FoloWorld = await FoloWorld.load(buffer);
+  const world3: FoloWorld = await FoloWorld.loadWithVae(bytes, buffer, worldOpts);
+  const world4: FoloWorld = await FoloWorld.load(bytes, { ...worldOpts, vaeBytes: buffer });
   const worldBackend: FoloBackend = world.backend();
   const worldInfo: WorldInfo = world.info();
+  const isLatent: boolean = worldInfo.latentSpace;
+  const memCh: number = worldInfo.memoryChannels;
   const envInit: Uint8Array = world.resetEnv("arena", 42);
   world.resetRgba(rgba, 64, 48);
   world.resetRgba(rgba, 64, 48, 7);
@@ -127,6 +131,8 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   world.dropSnapshot(snap);
   world.free();
   world2.free();
+  world3.free();
+  world4.free();
 
   a.free();
   b.free();
@@ -135,7 +141,7 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + r6.boxes.length + r7.boxes.length + info.classes.length + backend.length
     + precision.length + (why ?? "").length + family.length + headMode.length
     + (hasO2o ? 1 : 0) + (hasIouHead ? 1 : 0) + firstTrackId + cfg.trackBuffer + tinfo.frameId
-    + worldBackend.length + worldInfo.params + envInit.length + ws1.rgba.length + ws2.step
-    + (ws3.realRgba?.length ?? 0) + (hasWebGpu() ? 1 : 0) + version().length
+    + worldBackend.length + worldInfo.params + (isLatent ? 1 : 0) + memCh + envInit.length
+    + ws1.rgba.length + ws2.step + (ws3.realRgba?.length ?? 0) + (hasWebGpu() ? 1 : 0) + version().length
     + (a.backend === "cpu" ? 0 : 1);
 }

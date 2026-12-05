@@ -19,8 +19,10 @@ use folo_wasm::{
     WorldRuntime, WorldStepOptions,
 };
 use folo_world::{
-    FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModelConfig, WorldScale,
-    WorldWeightsMeta, load_world_weights_from_bytes, write_world_weights_to_bytes,
+    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig,
+    WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldWeightsMeta,
+    load_world_vae_from_bytes, load_world_weights_from_bytes, write_world_vae_to_bytes,
+    write_world_weights_to_bytes,
 };
 
 fn build_world_bytes(
@@ -31,19 +33,52 @@ fn build_world_bytes(
     seed: u64,
 ) -> Vec<u8> {
     let model = FlowWorldModel::new(cfg.clone(), &mut Rng::seed(seed)).unwrap();
-    // Perturb zero-initialised output projection & FiLM weights so predictions depend visibly on actions and
-    // noise rather than collapsing to an identity copy of the last context frame.
+    // Perturb zero-initialised output projection, FiLM, and recurrent memory fusion weights so predictions
+    // depend visibly on actions, recurrent memory, and noise rather than collapsing to an identity copy.
     let mut rng = Rng::seed(seed.wrapping_add(101));
     {
         let _g = no_grad();
         for (name, p) in model.named_parameters() {
-            if name.starts_with("out_conv.") || name.contains("film.proj.") {
+            if name.starts_with("out_conv.") || name.contains("film.proj.") || name.contains("fuse_out.") {
                 p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.12, &mut rng)).unwrap();
             }
         }
     }
     let meta = WorldWeightsMeta::new(cfg, solver, steps, space).unwrap();
     write_world_weights_to_bytes(&model, &meta, None).unwrap()
+}
+
+fn build_vae_bytes(cfg: WorldVaeConfig, seed: u64) -> Vec<u8> {
+    let vae = WorldVae::new(cfg.clone(), &mut Rng::seed(seed)).unwrap();
+    let meta = WorldVaeMeta::new(cfg).unwrap();
+    write_world_vae_to_bytes(&vae, &meta, None).unwrap()
+}
+
+fn latent_world_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
+    static PAIR: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    PAIR.get_or_init(|| {
+        let env = create_env(
+            "arena",
+            EnvConfig { resolution: [32, 32], continuous: Some(false), ..Default::default() },
+        )
+        .unwrap();
+        let space = env.action_space();
+        // 32x32 RGB with downsample=4 -> 8x8 latent grid (minimum valid 4-level UNet latent grid).
+        let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.8);
+        let model_cfg = WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [32, 32],
+            2,
+            WorldActionConfig::Discrete { num_actions: space.size() },
+        )
+        .with_latent_channels(4)
+        .with_memory_channels(8)
+        .with_reward_done(true);
+        let model_bytes = build_world_bytes(model_cfg, OdeSolver::Euler, 1, Some(space), 31);
+        let vae_bytes = build_vae_bytes(vae_cfg, 37);
+        (model_bytes, vae_bytes)
+    })
+    .clone()
 }
 
 fn discrete_world_bytes() -> Vec<u8> {
@@ -167,6 +202,13 @@ fn cpu_discrete_reset_rgba_and_step_match_native_rollout_engine() {
             info.width,
             info.height,
             info.context_frames,
+            info.latent_space,
+            info.memory_channels,
+        ),
+        ("folo-world-tiny", 32, 32, 2, false, 0)
+    );
+    assert_eq!(
+        (
             info.default_solver,
             info.default_denoise_steps,
             info.predict_reward,
@@ -175,24 +217,16 @@ fn cpu_discrete_reset_rgba_and_step_match_native_rollout_engine() {
             info.precision,
             info.device.as_str(),
         ),
-        (
-            "folo-world-tiny",
-            32,
-            32,
-            2,
-            OdeSolver::Euler,
-            2,
-            true,
-            true,
-            Backend::Cpu,
-            WorldPrecision::F32,
-            "cpu",
-        )
+        (OdeSolver::Euler, 2, true, true, Backend::Cpu, WorldPrecision::F32, "cpu")
     );
     assert!(info.params > 0);
     assert!(info.shadow_env.is_none());
     let info_json = serde_json::to_value(&info).unwrap();
+    assert_eq!(info_json["width"], 32);
+    assert_eq!(info_json["height"], 32);
     assert_eq!(info_json["contextFrames"], 2);
+    assert_eq!(info_json["latentSpace"], false);
+    assert_eq!(info_json["memoryChannels"], 0);
     assert_eq!(info_json["defaultSolver"], "euler");
     assert_eq!(info_json["defaultDenoiseSteps"], 2);
     assert_eq!(info_json["predictReward"], true);
@@ -524,4 +558,315 @@ fn gpu_parity_with_cpu_and_f16_precision_option() {
     let sf16 = pollster::block_on(gpu_f16.step_discrete(1, WorldStepOptions::default())).unwrap();
     assert_eq!(sf16.rgba.len(), 32 * 32 * 4);
     assert!(sf16.reward.is_some_and(f32::is_finite));
+}
+
+#[test]
+fn latent_load_with_vae_step_info_and_fork_restore_determinism() {
+    let (model_bytes, vae_bytes) = latent_world_and_vae_bytes();
+
+    let rt = pollster::block_on(WorldRuntime::load_with_vae(
+        &model_bytes,
+        &vae_bytes,
+        WorldLoadOptions {
+            backend: BackendChoice::Cpu,
+            precision: WorldPrecisionChoice::Auto,
+            solver: Some(OdeSolver::Euler),
+            denoise_steps: Some(1),
+            seed: Some(71),
+        },
+    ))
+    .unwrap();
+    assert_eq!(rt.backend(), Backend::Cpu);
+
+    // Verify WorldInfo reports latent_space=true, memory_channels=8, and includes VAE parameters.
+    let info = rt.info();
+    assert_eq!(
+        (
+            info.width,
+            info.height,
+            info.latent_space,
+            info.memory_channels,
+            info.predict_reward,
+            info.predict_done
+        ),
+        (32, 32, true, 8, true, true)
+    );
+    let info_json = serde_json::to_value(&info).unwrap();
+    assert_eq!(info_json["width"], 32);
+    assert_eq!(info_json["height"], 32);
+    assert_eq!(info_json["latentSpace"], true);
+    assert_eq!(info_json["memoryChannels"], 8);
+
+    // Native LatentFlowWorldModel + RolloutEngine baseline for bit-exact parity.
+    let (native_flow, _) = load_world_weights_from_bytes(model_bytes.clone()).unwrap();
+    let (native_vae, _) = load_world_vae_from_bytes(vae_bytes.clone()).unwrap();
+    let expected_params = native_flow.num_parameters() + native_vae.num_parameters();
+    assert_eq!(info.params, expected_params);
+    let native_latent = LatentFlowWorldModel::new(native_flow, native_vae).unwrap();
+    let mut native = RolloutEngine::new(native_latent, SampleConfig::new(OdeSolver::Euler, 1), 71).unwrap();
+
+    let f0 = pattern_rgba(32, 32, 3);
+    let f1 = pattern_rgba(32, 32, 17);
+    rt.reset_rgba(&[&f0, &f1], 32, 32, Some(101)).unwrap();
+    native
+        .reset_frames(&[rgba_to_image(&f0, 32, 32).unwrap(), rgba_to_image(&f1, 32, 32).unwrap()], Some(101))
+        .unwrap();
+
+    // Advance one step so recurrent memory state is non-zero before forking.
+    let s1 = pollster::block_on(rt.step_discrete(1, WorldStepOptions::default())).unwrap();
+    let n1 = native.step(&Action::Discrete(1)).unwrap();
+    assert_eq!((s1.step, s1.width, s1.height), (1, 32, 32));
+    assert_eq!(s1.rgba, rgb_to_rgba(&n1.frame_image().unwrap().data));
+    assert_eq!(s1.reward, n1.reward().unwrap());
+    assert_eq!(s1.done, n1.done().unwrap().map(|d| d.is_done()));
+
+    // O(1) fork / restore must preserve latent context AND recurrent SpatialMemoryCell state bit-for-bit.
+    let snap = rt.fork();
+    let a1 = pollster::block_on(rt.step_discrete(2, WorldStepOptions::default())).unwrap();
+    let a2 = pollster::block_on(rt.step_discrete(4, WorldStepOptions::default())).unwrap();
+
+    rt.restore(snap).unwrap();
+    let b1 = pollster::block_on(rt.step_discrete(6, WorldStepOptions::default())).unwrap();
+    assert_eq!(b1.step, 2);
+    assert_ne!(b1.rgba, a1.rgba, "different actions from the same latent fork must diverge");
+
+    rt.restore(snap).unwrap();
+    let a1_replay = pollster::block_on(rt.step_discrete(2, WorldStepOptions::default())).unwrap();
+    let a2_replay = pollster::block_on(rt.step_discrete(4, WorldStepOptions::default())).unwrap();
+    assert_eq!(
+        (a1_replay.step, a1_replay.rgba, a1_replay.reward, a1_replay.done),
+        (a1.step, a1.rgba, a1.reward, a1.done)
+    );
+    assert_eq!(
+        (a2_replay.step, a2_replay.rgba, a2_replay.reward, a2_replay.done),
+        (a2.step, a2.rgba, a2.reward, a2.done)
+    );
+
+    // Also verify WebGPU f32 & f16 paths for LatentFlowWorldModel + WorldVae when a hardware adapter is present.
+    if !has_gpu() {
+        return;
+    }
+    let gpu_rt = pollster::block_on(WorldRuntime::load_with_vae(
+        &model_bytes,
+        &vae_bytes,
+        WorldLoadOptions {
+            backend: BackendChoice::Webgpu,
+            precision: WorldPrecisionChoice::F32,
+            solver: Some(OdeSolver::Euler),
+            denoise_steps: Some(1),
+            seed: Some(71),
+        },
+    ))
+    .unwrap();
+    assert_eq!(gpu_rt.backend(), Backend::Webgpu);
+    assert!(gpu_rt.info().latent_space);
+    assert_eq!(gpu_rt.info().memory_channels, 8);
+    gpu_rt.reset_rgba(&[&f0, &f1], 32, 32, Some(101)).unwrap();
+    let gs1 = pollster::block_on(gpu_rt.step_discrete(1, WorldStepOptions::default())).unwrap();
+    assert_eq!(gs1.rgba.len(), 32 * 32 * 4);
+    let max_diff = gs1.rgba.iter().zip(&s1.rgba).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(max_diff <= 2, "latent WebGPU vs CPU RGBA max diff {max_diff} > 2");
+
+    let gpu_f16 = pollster::block_on(WorldRuntime::load_with_vae(
+        &model_bytes,
+        &vae_bytes,
+        WorldLoadOptions {
+            backend: BackendChoice::Webgpu,
+            precision: WorldPrecisionChoice::F16,
+            solver: Some(OdeSolver::Euler),
+            denoise_steps: Some(1),
+            seed: Some(71),
+        },
+    ))
+    .unwrap();
+    gpu_f16.reset_rgba(&[&f0, &f1], 32, 32, Some(101)).unwrap();
+    let gf16 = pollster::block_on(gpu_f16.step_discrete(1, WorldStepOptions::default())).unwrap();
+    assert_eq!(gf16.rgba.len(), 32 * 32 * 4);
+    assert!(gf16.reward.is_some_and(f32::is_finite));
+}
+
+#[test]
+fn rejects_latent_model_without_vae_and_mismatched_vae_pairs() {
+    let (model_bytes, vae_bytes) = latent_world_and_vae_bytes();
+
+    // Passing a latent-space model to `WorldRuntime::load` without VAE weights must fail clearly.
+    let err = pollster::block_on(WorldRuntime::load(
+        model_bytes.clone(),
+        WorldLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .err()
+    .unwrap();
+    assert!(
+        err.contains("load_with_vae") && err.contains("latent"),
+        "expected clear latent/load_with_vae guidance, got: {err}"
+    );
+
+    // Passing a pixel-space model to `load_with_vae` must also reject cleanly.
+    let px_err = pollster::block_on(WorldRuntime::load_with_vae(
+        &discrete_world_bytes(),
+        &vae_bytes,
+        WorldLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .err()
+    .unwrap();
+    assert!(px_err.contains("pixel-space") || px_err.contains("latent_space"), "{px_err}");
+
+    // Mismatched VAE `latent_channels` (8 vs model's 4) must reject cleanly.
+    let bad_vae = build_vae_bytes(WorldVaeConfig::new(8, 4).with_base_channels(8).with_groups(4), 91);
+    let ch_err = pollster::block_on(WorldRuntime::load_with_vae(
+        &model_bytes,
+        &bad_vae,
+        WorldLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .err()
+    .unwrap();
+    assert!(ch_err.contains("latent_channels"), "{ch_err}");
+
+    // Non-VAE bytes passed as `vae_bytes` must reject cleanly.
+    let not_vae_err = pollster::block_on(WorldRuntime::load_with_vae(
+        &model_bytes,
+        &discrete_world_bytes(),
+        WorldLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .err()
+    .unwrap();
+    assert!(not_vae_err.contains("world-vae"), "{not_vae_err}");
+}
+
+#[test]
+fn pixel_recurrent_memory_steps_and_fork_restore_preserve_memory() {
+    let cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_memory_channels(8)
+    .with_reward_done(true);
+    let bytes = build_world_bytes(cfg, OdeSolver::Euler, 1, None, 53);
+
+    let rt = pollster::block_on(WorldRuntime::load(
+        bytes.clone(),
+        WorldLoadOptions {
+            backend: BackendChoice::Cpu,
+            denoise_steps: Some(1),
+            seed: Some(13),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let info = rt.info();
+    assert_eq!((info.width, info.height, info.latent_space, info.memory_channels), (16, 16, false, 8));
+    let json = serde_json::to_value(&info).unwrap();
+    assert_eq!(json["latentSpace"], false);
+    assert_eq!(json["memoryChannels"], 8);
+
+    // Native baseline check.
+    let (native_model, _) = load_world_weights_from_bytes(bytes).unwrap();
+    let mut native = RolloutEngine::new(native_model, SampleConfig::new(OdeSolver::Euler, 1), 13).unwrap();
+
+    let f0 = pattern_rgba(16, 16, 5);
+    let f1 = pattern_rgba(16, 16, 21);
+    rt.reset_rgba(&[&f0, &f1], 16, 16, Some(29)).unwrap();
+    native
+        .reset_frames(&[rgba_to_image(&f0, 16, 16).unwrap(), rgba_to_image(&f1, 16, 16).unwrap()], Some(29))
+        .unwrap();
+
+    let s1 = pollster::block_on(rt.step_discrete(1, WorldStepOptions::default())).unwrap();
+    let n1 = native.step(&Action::Discrete(1)).unwrap();
+    assert_eq!(s1.rgba, rgb_to_rgba(&n1.frame_image().unwrap().data));
+
+    // Fork with live non-zero ConvGRU memory, diverge along branch B, restore, and verify branch A is bit-exact.
+    let snap = rt.fork();
+    let a1 = pollster::block_on(rt.step_discrete(2, WorldStepOptions::default())).unwrap();
+    let a2 = pollster::block_on(rt.step_discrete(3, WorldStepOptions::default())).unwrap();
+
+    rt.restore(snap).unwrap();
+    let b1 = pollster::block_on(rt.step_discrete(0, WorldStepOptions::default())).unwrap();
+    let _b2 = pollster::block_on(rt.step_discrete(1, WorldStepOptions::default())).unwrap();
+    assert_ne!(b1.rgba, a1.rgba);
+
+    rt.restore(snap).unwrap();
+    let a1_again = pollster::block_on(rt.step_discrete(2, WorldStepOptions::default())).unwrap();
+    let a2_again = pollster::block_on(rt.step_discrete(3, WorldStepOptions::default())).unwrap();
+    assert_eq!(
+        (a1_again.step, a1_again.rgba, a1_again.reward, a1_again.done),
+        (a1.step, a1.rgba, a1.reward, a1.done)
+    );
+    assert_eq!(
+        (a2_again.step, a2_again.rgba, a2_again.reward, a2_again.done),
+        (a2.step, a2.rgba, a2.reward, a2.done)
+    );
+}
+
+#[test]
+fn non_square_rectangular_models_load_and_step_cleanly() {
+    // 1. Pixel-space 16x8 rectangular model.
+    let px_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 8],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_memory_channels(4)
+    .with_reward_done(true);
+    let px_bytes = build_world_bytes(px_cfg, OdeSolver::Euler, 1, None, 61);
+    let px_rt = pollster::block_on(WorldRuntime::load(
+        px_bytes.clone(),
+        WorldLoadOptions { backend: BackendChoice::Cpu, seed: Some(17), ..Default::default() },
+    ))
+    .unwrap();
+    let px_info = px_rt.info();
+    assert_eq!(
+        (px_info.width, px_info.height, px_info.latent_space, px_info.memory_channels),
+        (16, 8, false, 4)
+    );
+    let px_json = serde_json::to_value(&px_info).unwrap();
+    assert_eq!((px_json["width"].as_u64(), px_json["height"].as_u64()), (Some(16), Some(8)));
+
+    let (native_px, _) = load_world_weights_from_bytes(px_bytes).unwrap();
+    let mut native_px_eng =
+        RolloutEngine::new(native_px, SampleConfig::new(OdeSolver::Euler, 1), 17).unwrap();
+
+    let rect_f0 = pattern_rgba(16, 8, 2);
+    let rect_f1 = pattern_rgba(16, 8, 9);
+    px_rt.reset_rgba(&[&rect_f0, &rect_f1], 16, 8, Some(44)).unwrap();
+    native_px_eng
+        .reset_frames(
+            &[rgba_to_image(&rect_f0, 16, 8).unwrap(), rgba_to_image(&rect_f1, 16, 8).unwrap()],
+            Some(44),
+        )
+        .unwrap();
+
+    let px_step = pollster::block_on(px_rt.step_discrete(2, WorldStepOptions::default())).unwrap();
+    let native_px_step = native_px_eng.step(&Action::Discrete(2)).unwrap();
+    assert_eq!((px_step.width, px_step.height, px_step.rgba.len()), (16, 8, 16 * 8 * 4));
+    assert_eq!(px_step.rgba, rgb_to_rgba(&native_px_step.frame_image().unwrap().data));
+
+    // 2. Latent-space 64x32 rectangular model (downsample=4 -> 16x8 latent grid).
+    let lat_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [64, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_latent_channels(4)
+    .with_memory_channels(4);
+    let lat_bytes = build_world_bytes(lat_cfg, OdeSolver::Euler, 1, None, 67);
+    let vae_bytes = build_vae_bytes(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), 73);
+    let lat_rt = pollster::block_on(WorldRuntime::load_with_vae(
+        &lat_bytes,
+        &vae_bytes,
+        WorldLoadOptions { backend: BackendChoice::Cpu, seed: Some(23), ..Default::default() },
+    ))
+    .unwrap();
+    let lat_info = lat_rt.info();
+    assert_eq!(
+        (lat_info.width, lat_info.height, lat_info.latent_space, lat_info.memory_channels),
+        (64, 32, true, 4)
+    );
+    let lat_f0 = pattern_rgba(64, 32, 4);
+    lat_rt.reset_rgba(&[&lat_f0], 64, 32, Some(88)).unwrap();
+    let lat_step = pollster::block_on(lat_rt.step_discrete(1, WorldStepOptions::default())).unwrap();
+    assert_eq!((lat_step.width, lat_step.height, lat_step.rgba.len()), (64, 32, 64 * 32 * 4));
 }
