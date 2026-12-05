@@ -2,6 +2,7 @@
 //! training, delayed-cue long-horizon recall, `.folo` IO / bit-exact resume, O(1) `RolloutState`
 //! branching, and GPU `ForwardPlans::run_many` parity & replay.
 
+mod bptt_self_forcing;
 mod rollout_and_contracts;
 
 use std::sync::atomic::{AtomicBool, Ordering};

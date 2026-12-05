@@ -809,11 +809,20 @@ impl WorldTrainer {
         loss_scale_factor: f32,
         prefix_offset: usize,
     ) -> Result<(WorldLoss, bool)> {
+        let step_count = self.optimizer.step_count();
         let can_self_force = self.cfg.bptt_steps == 1
             && prefix_offset > 0
             && self.cfg.self_forcing_prob > 0.0
             && batch.shape[1] > prefix_offset + self.cfg.model.context_len
-            && self.optimizer.step_count() >= self.cfg.warmup_iters;
+            && step_count >= self.cfg.warmup_iters;
+        let bptt_self_forcing_prob = if self.cfg.bptt_steps > 1
+            && self.cfg.self_forcing_prob > 0.0
+            && step_count >= self.cfg.warmup_iters
+        {
+            self.cfg.self_forcing_prob
+        } else {
+            0.0
+        };
         let flow_rng = self
             .rng
             .streams
@@ -827,10 +836,13 @@ impl WorldTrainer {
                 &self.model,
                 batch,
                 &self.cfg.model,
-                self.cfg.bptt_steps,
-                self.train_has_rewards,
-                self.train_has_dones,
-                self.cfg.device,
+                super::memory::BpttOptions {
+                    bptt_steps: self.cfg.bptt_steps,
+                    has_rewards: self.train_has_rewards,
+                    has_dones: self.train_has_dones,
+                    self_forcing_prob: bptt_self_forcing_prob,
+                    device: self.cfg.device,
+                },
                 flow_rng,
             )?
         } else {
