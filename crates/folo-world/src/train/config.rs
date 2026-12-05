@@ -80,12 +80,15 @@ pub struct WorldTrainConfig {
     pub eval_horizon: usize,
     /// Worker threads for [`folo_data::world::SequenceLoader`] (`0` runs inline deterministically).
     pub loader_workers: usize,
-    /// Repeat factor (`>= 1`, default `4`, legacy serde default `1`) applied to terminal (`done == 1`)
+    /// Repeat factor (`1..=64`, default `4`, legacy serde default `1`) applied to terminal (`done == 1`)
     /// training transitions when `model.predict_reward_done && train_ds.has_dones()`.
     #[serde(default = "default_legacy_terminal_oversample")]
     pub terminal_oversample: usize,
     /// Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of replacing the most
     /// recent context frame with a `no_grad` 1-step `t = 0` model prediction after warmup (Self-Forcing).
+    /// Active only for single-step training (`bptt_steps == 1`; inactive during multi-step BPTT). When
+    /// `bptt_steps == 1` and `model.memory_channels > 0`, both the generated predecessor and supervised
+    /// transition start from zero recurrent state.
     #[serde(default = "default_legacy_self_forcing_prob")]
     pub self_forcing_prob: f32,
     /// Optional run directory for writing `weights/last.folo` and `weights/best.folo`.
@@ -190,8 +193,12 @@ impl WorldTrainConfig {
                 "eval_episodes and eval_horizon must be >= 1 when eval_every > 0".into(),
             ));
         }
-        if self.terminal_oversample == 0 {
-            return Err(WorldError::Invalid("terminal_oversample must be >= 1".into()));
+        const MAX_TERMINAL_OVERSAMPLE: usize = 64;
+        if self.terminal_oversample == 0 || self.terminal_oversample > MAX_TERMINAL_OVERSAMPLE {
+            return Err(WorldError::Invalid(format!(
+                "terminal_oversample must be in 1..={MAX_TERMINAL_OVERSAMPLE}, got {}",
+                self.terminal_oversample
+            )));
         }
         if !self.self_forcing_prob.is_finite() || !(0.0..=1.0).contains(&self.self_forcing_prob) {
             return Err(WorldError::Invalid(format!(

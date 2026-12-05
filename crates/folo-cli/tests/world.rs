@@ -439,6 +439,8 @@ fn world_error_paths_and_exit_codes() {
             seed: 42,
             device: folo_core::Device::Cpu,
             eval_every: 0,
+            terminal_oversample: 1,
+            self_forcing_prob: 0.0,
             ..folo_world::WorldTrainConfig::default()
         };
         let mut init_rng = folo_core::rng::Rng::seed(folo_data::mix_seed(&[42, 0x1717_0001]));

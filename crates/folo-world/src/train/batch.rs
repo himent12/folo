@@ -22,14 +22,18 @@ pub(super) struct SelfForcingChain {
     pub masks: Vec<Vec<f32>>,
 }
 
-/// Unpack the target transition `(x1, ctx, act, rew, done)` from `batch`.
+/// Unpack the target transition `(x1, ctx, act, rew, done)` starting at `prefix_offset` from `batch`.
 ///
-/// Supports standard `T = L + 1` windows (`offset = 0`) as well as 1-step (`T = L + 2`, `offset = 1`)
-/// and 2-step (`T = L + 3`, `offset = 2`) Self-Forcing windows while always keeping `rollout_len = 1`
-/// so episode-final terminal transitions (`c_last = n - 2`) remain included.
+/// Direct callers (`prefix_offset = 0`) always supervise the first target frame (`frames[L]`),
+/// preserving backwards compatibility for arbitrary `T >= L + 1` batches. When the trainer-owned
+/// loader requests `prefix_offset` preceding context frames (`1` or `2`, keeping `rollout_len = 1`
+/// so episode-final terminal transitions remain included), `want_sf = true` also extracts the
+/// preceding Self-Forcing chain.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_batch(
     batch: &SequenceBatch,
     cfg: &WorldModelConfig,
+    prefix_offset: usize,
     has_rewards: bool,
     has_dones: bool,
     want_sf: bool,
@@ -37,9 +41,9 @@ pub(super) fn unpack_batch(
 ) -> Result<(UnpackedBatch, Option<SelfForcingChain>)> {
     let [b, t, c, h, w] = batch.shape;
     let l = cfg.context_len;
-    if c != 3 || t < l + 1 {
+    if c != 3 || t < prefix_offset + l + 1 {
         return Err(WorldError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with context_len={l}",
+            "SequenceBatch shape {:?} incompatible with context_len={l}, prefix_offset={prefix_offset}",
             batch.shape
         )));
     }
@@ -47,7 +51,7 @@ pub(super) fn unpack_batch(
         return Err(WorldError::Invalid("WorldTrainer requires float frames (`u8_frames = false`)".into()));
     }
 
-    let offset = t - (l + 1);
+    let offset = prefix_offset;
     let steps = t - 1;
     let frame_elems = 3 * h * w;
     let ctx_elems = l * frame_elems;
@@ -270,7 +274,7 @@ mod tests {
             WorldActionConfig::Discrete { num_actions: 5 },
         );
         let ((_, _, act_d, _, _), prev_d) =
-            unpack_batch(&batch_disc, &cfg_d, false, false, true, Device::Cpu).unwrap();
+            unpack_batch(&batch_disc, &cfg_d, 0, false, false, true, Device::Cpu).unwrap();
         assert!(prev_d.is_none());
         assert_eq!(act_d.dims(), [1, 3]);
         assert_eq!(act_d.to_vec::<u32>().unwrap(), vec![5, 1, 3]);
@@ -291,14 +295,14 @@ mod tests {
         let cfg_c =
             WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });
         let ((_, _, act_c, _, _), _) =
-            unpack_batch(&batch_cont, &cfg_c, false, false, false, Device::Cpu).unwrap();
+            unpack_batch(&batch_cont, &cfg_c, 0, false, false, false, Device::Cpu).unwrap();
         assert_eq!(act_c.dims(), [1, 3, 3]);
         assert_eq!(act_c.to_vec::<f32>().unwrap(), vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]);
     }
 
     #[test]
     fn self_forcing_two_step_chain_preserves_terminal_and_skips_padded_steps() {
-        // L = 2, T = L + 3 = 5 frames per sample (`offset = 2`, 2-step chain), B = 2:
+        // L = 2, T = L + 3 = 5 frames per sample (`prefix_offset = 2`, 2-step chain), B = 2:
         // sample 0: all steps valid, target step terminates (dones[3] = 1) -> both steps eligible!
         // sample 1: only final step valid (step_mask = [0, 0, 0, 1]) -> both chain steps masked to 0.0!
         let plane = 3 * 8 * 8;
@@ -328,8 +332,18 @@ mod tests {
             WorldActionConfig::Discrete { num_actions: 4 },
         )
         .with_reward_done(true);
+
+        // Direct caller (`prefix_offset = 0`) on a T = 5 rollout batch supervises the first target (f2 = 0.2).
+        let ((x1_p0, _, act_p0, rew_p0, done_p0), chain_p0) =
+            unpack_batch(&batch, &cfg, 0, true, true, true, Device::Cpu).unwrap();
+        assert!(chain_p0.is_none());
+        assert!((x1_p0.to_vec::<f32>().unwrap()[0] - 0.2).abs() < 1e-6);
+        assert_eq!(act_p0.to_vec::<u32>().unwrap(), vec![0, 1, 4, 0]);
+        assert_eq!(rew_p0.unwrap().to_vec::<f32>().unwrap(), vec![0.0, 0.0]);
+        assert_eq!(done_p0.unwrap().to_vec::<u8>().unwrap(), vec![0, 0]);
+
         let ((x1, ctx, act, rew, done), chain) =
-            unpack_batch(&batch, &cfg, true, true, true, Device::Cpu).unwrap();
+            unpack_batch(&batch, &cfg, 2, true, true, true, Device::Cpu).unwrap();
         let chain = chain.expect("sample 0 is eligible for 2-step self-forcing");
         assert_eq!(chain.actions.len(), 2);
         assert_eq!(chain.masks, vec![vec![1.0, 0.0], vec![1.0, 0.0]]);

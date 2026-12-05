@@ -149,21 +149,26 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
      reward & termination predictions are accurate at `t = 0.0` and low `t`:
      - Symlog reward MSE: `reward_loss_weight` (default `0.05`).
      - Positive-weighted 2-class terminal CE: `done_loss_weight` (default `0.02`) with `done_pos_weight`
-       (default `1.0`, paired with `terminal_oversample = 4` in `WorldTrainer` for calibrated probabilities).
+       (default `1.0`, paired with `terminal_oversample = 4` in `WorldTrainer` so rare terminations receive
+       a 4× positive-class odds lift via oversampling rather than compounding a 16× shift from stacking
+       loss weighting on top; rollout evaluates the raw logit ordering).
 
 ## Training recipe (`WorldTrainer`)
 
 `WorldTrainer` (native-only, `#[cfg(not(target_arch = "wasm32"))]`) drives `folo_data::world::SequenceLoader`
 with `FrameNormalize::NegOneToOne`:
 
-- **Terminal-transition oversampling:** `terminal_oversample` (default `4` when `predict_reward_done &&
-  train_ds.has_dones()`, legacy serde default `1`) deterministically repeats `DoneFlag::Terminated` windows
-  in `SequenceLoader` without biasing validation.
-- **Autoregressive Self-Forcing:** `self_forcing_prob` (default `0.20`, legacy serde default `0.0`) requests
-  one preceding context frame (`T = L + 2`, keeping `rollout_len = 1` so 100% of episode-final terminal
-  transitions remain included) and, after `warmup_iters`, replaces the most recent context frame with a
-  `no_grad` 1-step `t = 0` model prediction (clamped to `[-1, 1]`, skipping padded/terminal predecessors) so
-  the model trains on its own autoregressive rollout distribution.
+- **Terminal-transition oversampling:** `terminal_oversample` (`1..=64`, default `4` when
+  `predict_reward_done && train_ds.has_dones()`, legacy serde default `1`) deterministically repeats
+  windows containing a `DoneFlag::Terminated` rollout transition in `SequenceLoader` without modifying
+  validation.
+- **Autoregressive Self-Forcing:** `self_forcing_prob` (default `0.20`, legacy serde default `0.0`) applies
+  to single-step training (`bptt_steps == 1`; inactive when `bptt_steps > 1`). It requests one preceding
+  context frame (`T = L + 2`, keeping `rollout_len = 1` so 100% of episode-final terminal transitions remain
+  included) and, after `warmup_iters`, replaces the most recent context frame with a `no_grad` 1-step `t = 0`
+  model prediction (clamped to `[-1, 1]`, skipping padded/terminal/truncated predecessors) so the model
+  trains on its own autoregressive rollout distribution. When `bptt_steps == 1` and `memory_channels > 0`,
+  both the generated predecessor and supervised transition start from zero recurrent state.
 
 - **Parameter groups:** `folo_nn::optim::StandardGroups::from_module` (zero weight decay on `GroupNorm`,
   `RmsNorm`, and all biases).

@@ -394,12 +394,14 @@ fn terminal_oversample_repeats_only_terminated_and_is_worker_deterministic() {
         episodes: vec![make_ep("ep_term", DoneFlag::Terminated), make_ep("ep_trunc", DoneFlag::Truncated)],
     });
 
-    // terminal_oversample = 0 must be rejected.
-    let bad = SequenceLoader::new(
-        ds.clone(),
-        SequenceLoaderConfig { terminal_oversample: 0, ..Default::default() },
-    );
-    assert!(bad.is_err());
+    // terminal_oversample = 0 and oversized (> 64) must be rejected cleanly before allocation.
+    for bad_os in [0usize, 65, usize::MAX] {
+        let bad = SequenceLoader::new(
+            ds.clone(),
+            SequenceLoaderConfig { terminal_oversample: bad_os, ..Default::default() },
+        );
+        assert!(bad.is_err(), "terminal_oversample={bad_os} should be rejected");
+    }
 
     let base = SequenceLoaderConfig {
         batch_size: 4,
@@ -415,9 +417,9 @@ fn terminal_oversample_repeats_only_terminated_and_is_worker_deterministic() {
     let l1 = SequenceLoader::new(ds.clone(), base.clone()).unwrap();
     assert_eq!(l1.windows_per_epoch(), 10);
 
-    let os_cfg = SequenceLoaderConfig { terminal_oversample: 4, ..base };
+    let os_cfg = SequenceLoaderConfig { terminal_oversample: 4, ..base.clone() };
     let l4_sync = SequenceLoader::new(ds.clone(), os_cfg.clone()).unwrap();
-    let l4_par = SequenceLoader::new(ds, SequenceLoaderConfig { workers: 4, ..os_cfg }).unwrap();
+    let l4_par = SequenceLoader::new(ds.clone(), SequenceLoaderConfig { workers: 4, ..os_cfg }).unwrap();
     // Only the 1 Terminated window is repeated 4x (+3 extra windows -> 13 total); Truncated stays 1x.
     assert_eq!(l4_sync.windows_per_epoch(), 13);
     let b_sync = collect_epoch(&l4_sync, 1);
@@ -439,4 +441,17 @@ fn terminal_oversample_repeats_only_terminated_and_is_worker_deterministic() {
     }
     assert_eq!(term_count, 4, "Terminated transition must appear exactly 4 times per epoch");
     assert_eq!(trunc_count, 1, "Truncated transition must not be oversampled");
+
+    // BPTT / multi-step rollout (`rollout_len = 2`, `frame_stride = 2`): episode-final Terminated
+    // transition falls inside rollout step 1 (`[c_last + stride, c_last + 2*stride)`) and must still
+    // be oversampled deterministically!
+    let bptt_base = SequenceLoaderConfig { rollout_len: 2, frame_stride: 2, terminal_oversample: 1, ..base };
+    let bptt_1 = SequenceLoader::new(ds.clone(), bptt_base.clone()).unwrap();
+    let bptt_4 =
+        SequenceLoader::new(ds, SequenceLoaderConfig { terminal_oversample: 4, ..bptt_base }).unwrap();
+    assert_eq!(
+        bptt_4.windows_per_epoch(),
+        bptt_1.windows_per_epoch() + 3,
+        "rollout_len=2, frame_stride=2 must still oversample the episode-final Terminated window 4x"
+    );
 }

@@ -549,8 +549,13 @@ impl SequenceLoader {
         if cfg.frame_stride == 0 {
             return Err(DataError::Config("frame_stride must be at least 1".into()));
         }
-        if cfg.terminal_oversample == 0 {
-            return Err(DataError::Config("terminal_oversample must be at least 1".into()));
+        const MAX_TERMINAL_OVERSAMPLE: usize = 64;
+        const MAX_ALL_WINDOWS: usize = 16_000_000;
+        if cfg.terminal_oversample == 0 || cfg.terminal_oversample > MAX_TERMINAL_OVERSAMPLE {
+            return Err(DataError::Config(format!(
+                "terminal_oversample must be in 1..={MAX_TERMINAL_OVERSAMPLE}, got {}",
+                cfg.terminal_oversample
+            )));
         }
         if cfg.size[0] == 0 || cfg.size[1] == 0 {
             return Err(DataError::Config(format!("invalid target size {:?}", cfg.size)));
@@ -628,13 +633,21 @@ impl SequenceLoader {
                 };
                 for c_last in c_min..=c_max {
                     let is_term = dones.as_ref().is_some_and(|d| {
-                        c_last < d.len()
-                            && d[c_last..(c_last + stride).min(d.len())]
-                                .iter()
-                                .find_map(|f| (f.as_u8() != 0).then_some(f.as_u8()))
-                                == Some(1)
+                        (0..cfg.rollout_len).any(|s| {
+                            let f_src = c_last + s * stride;
+                            f_src < d.len()
+                                && d[f_src..(f_src + stride).min(d.len())]
+                                    .iter()
+                                    .find_map(|f| (f.as_u8() != 0).then_some(f.as_u8()))
+                                    == Some(1)
+                        })
                     });
                     let repeat = if is_term { cfg.terminal_oversample } else { 1 };
+                    if all_windows.len().checked_add(repeat).is_none_or(|n| n > MAX_ALL_WINDOWS) {
+                        return Err(DataError::Config(format!(
+                            "expanded sequence window count exceeds maximum {MAX_ALL_WINDOWS}"
+                        )));
+                    }
                     for _ in 0..repeat {
                         all_windows.push(WindowSpec { ep, c_last });
                     }

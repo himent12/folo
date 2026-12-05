@@ -33,8 +33,9 @@ pub struct FlowObjectiveConfig {
     /// the `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95`.
     #[serde(default = "default_legacy_x1_loss_weighting")]
     pub x1_loss_weighting: bool,
-    /// Weight multiplying the smooth Charbonnier L1 `x1`-space loss `mean(sqrt((x1_hat - x1)^2 + 1e-6))`
-    /// (`0.0` disables; default `0.1` in [`Self::default`], `0.0` for legacy deserialised JSON).
+    /// Weight multiplying the zero-anchored smooth Charbonnier L1 `x1`-space loss
+    /// `mean(sqrt((x1_hat - x1)^2 + 1e-4) - 1e-2)` (`0.0` disables; default `0.10` in
+    /// [`Self::default`], `0.0` for legacy deserialised JSON).
     #[serde(default = "default_legacy_l1_loss_weight")]
     pub l1_loss_weight: f32,
     /// Weight multiplying the spatial-gradient edge-preserving `x1`-space MSE loss on horizontal/vertical
@@ -58,8 +59,8 @@ pub struct FlowObjectiveConfig {
     #[serde(default = "default_done_loss_weight")]
     pub done_loss_weight: f32,
     /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`> 0.0`,
-    /// default `1.0`; paired with [`crate::WorldTrainConfig::terminal_oversample`] `= 4` to lift rare
-    /// terminations without biasing calibrated probabilities).
+    /// default `1.0`; paired with `WorldTrainConfig::terminal_oversample = 4` so rare terminations are
+    /// lifted via data oversampling without stacking an additional class-weight multiplier).
     #[serde(default = "default_legacy_done_pos_weight")]
     pub done_pos_weight: f32,
     /// When `true` (default in [`Self::default`]), weight per-sample auxiliary reward & done losses by
@@ -176,7 +177,8 @@ impl FlowObjectiveConfig {
 pub struct FlowLoss {
     /// Scalar differentiable total loss (`velocity + w_r * reward + w_d * done`).
     pub total: Tensor,
-    /// Mean rectified-flow velocity MSE (scalar `f32`).
+    /// Mean rectified-flow loss (scalar `f32`, including optional weighted Charbonnier L1 and
+    /// spatial-gradient edge MSE terms when non-zero).
     pub velocity: f32,
     /// Auxiliary symlog reward MSE (`0.0` when disabled or target absent).
     pub reward: f32,

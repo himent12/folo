@@ -80,7 +80,7 @@ impl ActionEncoder {
         Self::new_with_spec(cfg, cond_dim, context_len, crate::io::WORLD_FORMAT_SPEC, rng)
     }
 
-    /// Construct an action encoder for a specific `.folo` world format `format_spec` (`1` or `2`).
+    /// Construct an action encoder for a specific `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub(crate) fn new_with_spec(
         cfg: &WorldActionConfig,
         cond_dim: usize,
@@ -324,7 +324,7 @@ impl CondEmbed {
         Self::new_with_spec(time_dim, cond_dim, context_len, action_cfg, crate::io::WORLD_FORMAT_SPEC, rng)
     }
 
-    /// Create a [`CondEmbed`] module matching `.folo` world format `format_spec` (`1` or `2`).
+    /// Create a [`CondEmbed`] module matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub(crate) fn new_with_spec(
         time_dim: usize,
         cond_dim: usize,
@@ -558,7 +558,7 @@ impl RewardDoneHead {
         let joined = match self.mode {
             RewardDoneMode::MidMeanV1 => Tensor::cat(&[mid_mean, cond_c], 1)?,
             RewardDoneMode::MidMeanMaxV2 => {
-                let mid_max = mid_feat.max([2, 3], false)?;
+                let mid_max = spatial_max_safe(mid_feat, target_dt)?;
                 Tensor::cat(&[mid_mean, mid_max, cond_c], 1)?
             }
             RewardDoneMode::MultiScaleV3 => {
@@ -567,9 +567,9 @@ impl RewardDoneHead {
                         "RewardDoneHead (spec 3): full-resolution decoder feature map is required".into(),
                     )
                 })?;
-                let mid_max = mid_feat.max([2, 3], false)?;
+                let mid_max = spatial_max_safe(mid_feat, target_dt)?;
                 let out_mean = match_dtype(&out.mean([2, 3], false)?, target_dt)?;
-                let out_max = match_dtype(&out.max([2, 3], false)?, target_dt)?;
+                let out_max = spatial_max_safe(out, target_dt)?;
                 Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c], 1)?
             }
         };
@@ -578,6 +578,18 @@ impl RewardDoneHead {
         let done_logits = self.done_out.forward(&h)?;
         Ok((reward, done_logits))
     }
+}
+
+/// Global spatial max pooling over `[H, W]`, promoting F16 training activations to F32 so large
+/// tied-maximum regions (e.g. `256×256` constant channels = 65,536 ties > F16 max 65,504) never
+/// overflow the tie-count denominator in `max` backward under AMP.
+fn spatial_max_safe(x: &Tensor, target_dt: DType) -> Result<Tensor> {
+    let raw = if x.dtype() == DType::F16 && x.requires_grad() {
+        x.to_dtype(DType::F32)?.max([2, 3], false)?
+    } else {
+        x.max([2, 3], false)?
+    };
+    match_dtype(&raw, target_dt)
 }
 
 impl Module for RewardDoneHead {

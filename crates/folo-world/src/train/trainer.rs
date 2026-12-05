@@ -62,6 +62,7 @@ pub struct WorldTrainer {
     scaler: Option<GradScaler>,
     objective: FlowObjective,
     loader: SequenceLoader,
+    loader_prefix_offset: usize,
     train_has_rewards: bool,
     train_has_dones: bool,
     val_ds: Option<Arc<dyn WorldDataset>>,
@@ -109,7 +110,7 @@ impl WorldTrainer {
         }
         let train_has_rewards = train_ds.has_rewards();
         let train_has_dones = train_ds.has_dones();
-        let loader = build_sequence_loader(train_ds.clone(), &cfg)?;
+        let (loader, loader_prefix_offset) = build_sequence_loader(train_ds.clone(), &cfg)?;
         let batches_per_epoch = loader.batches_per_epoch();
         let steps_per_epoch = batches_per_epoch.div_ceil(cfg.grad_accum_steps) as u64;
 
@@ -158,6 +159,7 @@ impl WorldTrainer {
             scaler,
             objective,
             loader,
+            loader_prefix_offset,
             train_has_rewards,
             train_has_dones,
             val_ds,
@@ -374,7 +376,7 @@ impl WorldTrainer {
     /// Run one full training micro-batch + optimizer step directly (useful for tests & custom loops).
     pub fn step_batch(&mut self, batch: &SequenceBatch) -> Result<WorldLoss> {
         let n = batch.len().max(1);
-        let (loss, finite) = self.forward_backward_microbatch(batch, n as f32)?;
+        let (loss, finite) = self.forward_backward_microbatch(batch, n as f32, 0)?;
         self.apply_optimizer_step(n, finite)?;
         Ok(loss)
     }
@@ -432,7 +434,8 @@ impl WorldTrainer {
                     window_t0 = Instant::now();
                 }
                 // Weight each microbatch by its sample count so short tail batches never overweight the window.
-                let (bl, mb_finite) = self.forward_backward_microbatch(&batch, b_n as f32)?;
+                let (bl, mb_finite) =
+                    self.forward_backward_microbatch(&batch, b_n as f32, self.loader_prefix_offset)?;
                 let w = b_n as f64;
                 sum_flow += bl.flow as f64 * w;
                 sum_rew += bl.reward as f64 * w;
@@ -577,10 +580,12 @@ impl WorldTrainer {
         &mut self,
         batch: &SequenceBatch,
         loss_scale_factor: f32,
+        prefix_offset: usize,
     ) -> Result<(WorldLoss, bool)> {
         let can_self_force = self.cfg.bptt_steps == 1
+            && prefix_offset > 0
             && self.cfg.self_forcing_prob > 0.0
-            && batch.shape[1] >= self.cfg.model.context_len + 2
+            && batch.shape[1] > prefix_offset + self.cfg.model.context_len
             && self.optimizer.step_count() >= self.cfg.warmup_iters;
         let flow_rng = self
             .rng
@@ -606,6 +611,7 @@ impl WorldTrainer {
             let ((x1, mut ctx, act, rew, done), sf_prev) = unpack_batch(
                 batch,
                 &self.cfg.model,
+                prefix_offset,
                 self.train_has_rewards,
                 self.train_has_dones,
                 do_self_force,
@@ -710,17 +716,17 @@ impl WorldTrainer {
     }
 }
 
-fn build_sequence_loader(ds: Arc<dyn WorldDataset>, cfg: &WorldTrainConfig) -> Result<SequenceLoader> {
+fn build_sequence_loader(
+    ds: Arc<dyn WorldDataset>,
+    cfg: &WorldTrainConfig,
+) -> Result<(SequenceLoader, usize)> {
     let effective_oversample =
         if cfg.model.predict_reward_done && ds.has_dones() { cfg.terminal_oversample } else { 1 };
     // Request one extra preceding context frame when single-step Self-Forcing is enabled (`T = L + 2`)
     // while keeping `rollout_len = 1` so 100% of episode-final terminal transitions (`c_last = n - 2`)
     // remain included. Multi-step BPTT (`bptt_steps > 1`) uses `rollout_len = bptt_steps`.
-    let loader_context_len = if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 {
-        cfg.model.context_len + 1
-    } else {
-        cfg.model.context_len
-    };
+    let prefix_offset = usize::from(cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0);
+    let loader_context_len = cfg.model.context_len + prefix_offset;
     let lcfg = SequenceLoaderConfig {
         batch_size: cfg.batch_size,
         context_len: loader_context_len,
@@ -738,7 +744,7 @@ fn build_sequence_loader(ds: Arc<dyn WorldDataset>, cfg: &WorldTrainConfig) -> R
         terminal_oversample: effective_oversample,
         ..SequenceLoaderConfig::default()
     };
-    Ok(SequenceLoader::new(ds, lcfg)?)
+    Ok((SequenceLoader::new(ds, lcfg)?, prefix_offset))
 }
 
 fn validate_dataset_action_compat(
