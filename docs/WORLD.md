@@ -196,12 +196,14 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   - *Multi-step BPTT (`bptt_steps > 1`):* on each unroll step `k = 1..bptt_steps`, samples a deterministic
     per-lane Bernoulli subset over eligible non-boundary, unpadded lanes (`step_mask != 0 && dones == 0` at step
     `k - 1`), compacts only the selected lanes via `index_select` for the detached `t = 0` prediction from step
-    `k - 1`'s context, action, and detached incoming recurrent state, and merges the predicted frames back into
-    slot `L - 1` while preserving differentiable BPTT memory threading `h_0 -> ... -> h_{K-1}`. Interior episode
-    boundaries (`dones != 0`) reset `h`, pad pre-boundary context slots with `RepeatFirst` and null action tokens,
-    and skip substitution so predictions never leak across episodes; setting `self_forcing_prob == 0.0` (or
-    staying within `warmup_iters`) incurs zero extra forward passes. Legacy BPTT checkpoints omitting the
-    `"bptt_self_forcing"` marker resume in their original teacher-forced mode for bit-exact continuity.
+    `k - 1`'s context, action, and detached incoming recurrent state, and merges the predicted frames into
+    slot `L - 1` (keeping older context slots `0..L-2` at ground truth while letting consecutive selected steps
+    chain through step `k - 1`'s self-forced newest slot) and preserving differentiable BPTT memory threading
+    `h_0 -> ... -> h_{K-1}`. Interior episode boundaries (`dones != 0`) reset `h`, pad pre-boundary context slots
+    with `RepeatFirst` and null action tokens, and skip substitution so predictions never leak across episodes;
+    setting `self_forcing_prob == 0.0` (or staying within `warmup_iters`) incurs zero extra forward passes.
+    Legacy BPTT checkpoints omitting the `"bptt_self_forcing"` marker resume in their original teacher-forced
+    mode for bit-exact continuity.
 
 - **Parameter groups:** `folo_nn::optim::StandardGroups::from_module` (zero weight decay on `GroupNorm`,
   `RmsNorm`, and all biases).
