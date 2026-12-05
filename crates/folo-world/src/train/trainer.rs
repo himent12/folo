@@ -19,11 +19,13 @@ use folo_nn::{EmaState, LrSchedule, ModelEma, Module};
 use super::batch::{apply_self_forcing, unpack_batch};
 use super::config::{WorldTrainConfig, validate_dataset_action_compat, validate_resume_config_compat};
 use super::latent::{
-    DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache, validate_latent_cache_compat, validate_latent_vae_compat,
+    LatentEpisodeCache, auto_latent_encode_batch, vae_fingerprint, validate_latent_cache_compat,
+    validate_latent_vae_compat,
 };
 use super::source::{
     TrainBatchSource, build_latent_loader, build_sequence_loader, prepare_frozen_vae, validate_val_dataset,
 };
+use crate::codec::SpatialCodec;
 use crate::error::{Result, WorldError};
 use crate::eval::{WorldEvalConfig, WorldEvaluator};
 use crate::flow::FlowObjective;
@@ -170,11 +172,12 @@ impl WorldTrainer {
 
         let vae = prepare_frozen_vae(vae, cfg.device)?;
         let include_flipped = cfg.augment.flip_lr > 0.0;
+        let encode_batch = auto_latent_encode_batch(&vae, cfg.model.image_size);
         let cache = Arc::new(LatentEpisodeCache::build_with_flip(
             train_ds.as_ref(),
             &vae,
             cfg.model.image_size,
-            DEFAULT_LATENT_ENCODE_BATCH,
+            encode_batch,
             include_flipped,
         )?);
         Self::new_latent_from_cache_with_spec(cfg, format_spec, vae, cache, val_ds)
@@ -335,7 +338,19 @@ impl WorldTrainer {
                     .into(),
             ));
         }
+        if !ckpt_meta.model.same_architecture(&cfg.model) {
+            return Err(WorldError::Invalid(
+                "cannot resume: model architecture/config does not match checkpoint".into(),
+            ));
+        }
         let train_space = train_ds.action_space().clone();
+        if let Some(ref saved_space) = ckpt_meta.action_space
+            && saved_space != &train_space
+        {
+            return Err(WorldError::Invalid(format!(
+                "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
+            )));
+        }
         let mut trainer = Self::new_latent_with_spec(cfg, ckpt_meta.spec, vae, train_ds, val_ds)?;
         trainer.restore_from_checkpoint(&ckpt_path, &train_space)?;
         Ok(trainer)
@@ -355,6 +370,19 @@ impl WorldTrainer {
         let saved_cfg: WorldTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
             .map_err(|e| WorldError::Invalid(format!("checkpoint folo.train config is invalid: {e}")))?;
         validate_resume_config_compat(&saved_cfg, &self.cfg)?;
+
+        if let Some(ref vae) = self.vae
+            && let Some(saved_fp) =
+                resumed.resumed.train_config.get("vae_fingerprint").and_then(|v| v.as_u64())
+        {
+            let cur_fp = vae_fingerprint(vae)?;
+            if saved_fp != cur_fp {
+                return Err(WorldError::Invalid(
+                    "cannot resume: WorldVae config (including latent_scale) or weights do not match checkpoint"
+                        .into(),
+                ));
+            }
+        }
 
         if let Some(ref saved_space) = resumed.meta.action_space
             && saved_space != train_space
@@ -520,8 +548,14 @@ impl WorldTrainer {
 
     /// Save a resumable `.folo` world checkpoint at `epoch` completed epochs.
     pub fn save_checkpoint(&self, path: impl AsRef<Path>, epoch: u64) -> Result<()> {
-        let train_json = serde_json::to_value(&self.cfg)
+        let mut train_json = serde_json::to_value(&self.cfg)
             .map_err(|e| WorldError::Invalid(format!("serialising train config: {e}")))?;
+        if let Some(ref vae) = self.vae {
+            let fp = vae_fingerprint(vae)?;
+            if let Some(obj) = train_json.as_object_mut() {
+                obj.insert("vae_fingerprint".into(), serde_json::Value::from(fp));
+            }
+        }
         let ema_ref: Option<&dyn EmaState> = match self.ema.as_ref() {
             Some(e) => Some(e),
             None => None,
@@ -550,7 +584,24 @@ impl WorldTrainer {
     }
 
     /// Run one full training micro-batch + optimizer step directly (useful for tests & custom loops).
+    ///
+    /// For latent-space trainers (`self.vae().is_some()`), `batch.frames` must already be in the
+    /// paired [`WorldVae`]'s latent space with spatial dimensions `[H / downsample, W / downsample]`.
     pub fn step_batch(&mut self, batch: &SequenceBatch) -> Result<WorldLoss> {
+        if let Some(ref vae) = self.vae {
+            let ds = vae.spatial_downsample();
+            let [w, h] = self.cfg.model.image_size;
+            let (exp_h, exp_w) = ((h as usize) / ds, (w as usize) / ds);
+            if batch.shape[2] != self.cfg.model.latent_channels
+                || batch.shape[3] != exp_h
+                || batch.shape[4] != exp_w
+            {
+                return Err(WorldError::Invalid(format!(
+                    "step_batch: latent trainer expects [B, T, {}, {exp_h}, {exp_w}], got {:?}",
+                    self.cfg.model.latent_channels, batch.shape
+                )));
+            }
+        }
         let n = batch.len().max(1);
         let (loss, finite) = self.forward_backward_microbatch(batch, n as f32, 0)?;
         self.apply_optimizer_step(n, finite)?;

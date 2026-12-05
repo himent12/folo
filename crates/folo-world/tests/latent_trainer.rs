@@ -560,3 +560,96 @@ fn cache_ram_and_sequence_augment_with_flip_action_map_and_serde_compat() {
     assert_eq!(lf_sum.epochs_completed, 2);
     assert!(lf_sum.final_train_loss.total.is_finite());
 }
+
+#[test]
+fn latent_cache_resume_and_step_batch_reject_mismatched_vae_and_rgb_inputs() {
+    let ds = synth_arena_dataset(6, 8, [32, 32], 77, false);
+    let vae_a = tiny_vae_d4c4(10);
+    let mut vae_scaled = vae_a.clone_weights().unwrap();
+    vae_scaled.set_latent_scale(2.0).unwrap();
+    let vae_other = tiny_vae_d4c4(20);
+
+    let cache = Arc::new(LatentEpisodeCache::build(&*ds, &vae_a, [32, 32], 4).unwrap());
+    let model_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::from_action_space(ds.action_space()).unwrap(),
+    )
+    .with_latent_channels(4);
+    let base_cfg = WorldTrainConfig {
+        model: model_cfg.clone(),
+        epochs: 1,
+        batch_size: 2,
+        lr0: 1e-3,
+        warmup_iters: 1,
+        use_ema: false,
+        seed: 5,
+        device: Device::Cpu,
+        eval_every: 0,
+        ..WorldTrainConfig::default()
+    };
+
+    // Swapping latent_scale or VAE weights on an existing cache must fail immediately.
+    assert!(
+        WorldTrainer::new_latent_from_cache(
+            base_cfg.clone(),
+            vae_scaled.clone_weights().unwrap(),
+            cache.clone(),
+            None
+        )
+        .is_err(),
+        "new_latent_from_cache must reject VAE with different latent_scale"
+    );
+    assert!(
+        WorldTrainer::new_latent_from_cache(
+            base_cfg.clone(),
+            vae_other.clone_weights().unwrap(),
+            cache.clone(),
+            None
+        )
+        .is_err(),
+        "new_latent_from_cache must reject VAE with different weights"
+    );
+
+    // Save a latent checkpoint and verify resume_latent rejects changed latent_scale or swapped weights.
+    let tmp = TestDir::new("latent-vae-fp");
+    let mut tr = WorldTrainer::new_latent_from_cache(
+        WorldTrainConfig { save_dir: Some(tmp.path().to_path_buf()), ..base_cfg.clone() },
+        vae_a.clone_weights().unwrap(),
+        cache,
+        None,
+    )
+    .unwrap();
+    tr.train().unwrap();
+    let ckpt = tmp.path().join("weights/last.folo");
+
+    let resume_cfg = WorldTrainConfig { epochs: 2, ..base_cfg.clone() };
+    assert!(
+        WorldTrainer::resume_latent(&ckpt, resume_cfg.clone(), vae_scaled, ds.clone(), None).is_err(),
+        "resume_latent must reject VAE with different latent_scale"
+    );
+    assert!(
+        WorldTrainer::resume_latent(&ckpt, resume_cfg, vae_other, ds.clone(), None).is_err(),
+        "resume_latent must reject VAE with different weights"
+    );
+
+    // Passing a 32x32 RGB-sized batch into a latent trainer expecting 8x8 latents must fail cleanly.
+    let rgb_loader = folo_data::world::SequenceLoader::new(
+        ds,
+        folo_data::world::SequenceLoaderConfig {
+            batch_size: 2,
+            context_len: 2,
+            rollout_len: 1,
+            size: [32, 32],
+            seed: 5,
+            ..folo_data::world::SequenceLoaderConfig::default()
+        },
+    )
+    .unwrap();
+    let rgb_batch = rgb_loader.epoch(0).next().unwrap().unwrap();
+    assert!(
+        tr.step_batch(&rgb_batch).is_err(),
+        "step_batch on latent trainer must reject pixel-resolution [32, 32] batch"
+    );
+}

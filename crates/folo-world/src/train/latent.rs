@@ -12,16 +12,88 @@ use folo_data::world::{
     ActionSpace, EpisodeTransitions, FlipActionMap, ResizeMode, SequenceAugmentConfig, SequenceBatch,
     WindowMeta, WorldDataset, resize_frame,
 };
+use folo_nn::Module;
 
 use crate::codec::SpatialCodec;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
-/// Default minibatch size used when pre-encoding episodes through a frozen [`WorldVae`].
+/// Default maximum minibatch size used when pre-encoding episodes through a frozen [`WorldVae`].
 pub const DEFAULT_LATENT_ENCODE_BATCH: usize = 32;
 
+/// Conservative per-binding GPU buffer budget (64 MiB — half of WebGPU/Vulkan's minimum 128 MiB
+/// `max_storage_buffer_binding_size`) used by [`auto_latent_encode_batch`].
+const GPU_ENCODE_BINDING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
 const MAX_ALL_WINDOWS: usize = 16_000_000;
+
+/// Compute a deterministic 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration
+/// (including `latent_scale`, `downsample`, `latent_channels`, and `base_channels`) and all
+/// parameter values so mismatched VAEs or recalibrated scales are rejected on cache reuse and resume.
+pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    let cfg = vae.config();
+    feed(&(cfg.downsample as u64).to_le_bytes());
+    feed(&(cfg.latent_channels as u64).to_le_bytes());
+    feed(&(cfg.base_channels as u64).to_le_bytes());
+    feed(&(cfg.groups as u64).to_le_bytes());
+    feed(&cfg.latent_scale.to_bits().to_le_bytes());
+
+    let _ng = no_grad();
+    for nt in vae.named_tensors() {
+        feed(nt.name.as_bytes());
+        feed(&[0xff]);
+        let t = if nt.tensor.dtype() == DType::F32 {
+            nt.tensor.clone()
+        } else {
+            nt.tensor.to_dtype(DType::F32)?
+        };
+        let cpu = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
+        let vals = cpu.to_vec::<f32>()?;
+        feed(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            feed(&v.to_bits().to_le_bytes());
+        }
+    }
+    Ok(h)
+}
+
+/// Choose a safe automatic VAE pre-encoding batch size in `1..=DEFAULT_LATENT_ENCODE_BATCH` whose
+/// peak encoder stem buffer (`batch * base_channels * H * W * 4`) stays within `max_buffer_bytes`.
+pub(super) fn auto_latent_encode_batch_for_budget(
+    base_channels: usize,
+    image_size: [u32; 2],
+    max_buffer_bytes: usize,
+) -> usize {
+    let per_frame_bytes = base_channels
+        .max(1)
+        .saturating_mul(image_size[0].max(1) as usize)
+        .saturating_mul(image_size[1].max(1) as usize)
+        .saturating_mul(size_of::<f32>());
+    if per_frame_bytes == 0 {
+        return DEFAULT_LATENT_ENCODE_BATCH;
+    }
+    (max_buffer_bytes / per_frame_bytes).clamp(1, DEFAULT_LATENT_ENCODE_BATCH)
+}
+
+/// Choose a safe automatic VAE pre-encoding batch size for `vae` and `image_size`.
+pub(super) fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
+    auto_latent_encode_batch_for_budget(
+        vae.config().base_channels,
+        image_size,
+        GPU_ENCODE_BINDING_BUDGET_BYTES,
+    )
+}
 
 /// One training episode pre-encoded into contiguous host `f32` latents plus transitions.
 #[derive(Debug, Clone)]
@@ -48,7 +120,8 @@ impl CachedLatentEpisode {
             return None;
         }
         let off = frame_idx.checked_mul(frame_elems)?;
-        self.latents.get(off..off + frame_elems)
+        let end = off.checked_add(frame_elems)?;
+        self.latents.get(off..end)
     }
 
     /// Borrow the contiguous horizontally flipped `[C_z, H_z, W_z]` latent slice for frame `frame_idx`.
@@ -58,7 +131,8 @@ impl CachedLatentEpisode {
             return None;
         }
         let off = frame_idx.checked_mul(frame_elems)?;
-        self.latents_flipped.as_ref()?.get(off..off + frame_elems)
+        let end = off.checked_add(frame_elems)?;
+        self.latents_flipped.as_ref()?.get(off..end)
     }
 }
 
@@ -74,6 +148,8 @@ pub struct LatentEpisodeCache {
     latent_channels: usize,
     latent_hw: [usize; 2],
     downsample: usize,
+    latent_scale: f32,
+    vae_fingerprint: u64,
 }
 
 impl LatentEpisodeCache {
@@ -178,19 +254,28 @@ impl LatentEpisodeCache {
                     }
                 }
 
-                let z_vals = encode_rgb_chunk(vae, rgb_buf, chunk_len, h as usize, w as usize, device)?;
-                if z_vals.len() != chunk_len * frame_elems {
-                    return Err(WorldError::Invalid(format!(
-                        "LatentEpisodeCache: WorldVae::encode returned {} elems, expected {}",
-                        z_vals.len(),
-                        chunk_len * frame_elems
-                    )));
-                }
+                let expected_elems = chunk_len * frame_elems;
+                let z_vals = encode_rgb_chunk(
+                    vae,
+                    rgb_buf,
+                    chunk_len,
+                    h as usize,
+                    w as usize,
+                    device,
+                    expected_elems,
+                )?;
                 latents.extend_from_slice(&z_vals);
 
                 if let Some(ref mut flipped_out) = latents_flipped {
-                    let zf_vals =
-                        encode_rgb_chunk(vae, rgb_flip_buf, chunk_len, h as usize, w as usize, device)?;
+                    let zf_vals = encode_rgb_chunk(
+                        vae,
+                        rgb_flip_buf,
+                        chunk_len,
+                        h as usize,
+                        w as usize,
+                        device,
+                        expected_elems,
+                    )?;
                     flipped_out.extend_from_slice(&zf_vals);
                 }
 
@@ -207,6 +292,7 @@ impl LatentEpisodeCache {
             });
         }
 
+        let vae_fp = vae_fingerprint(vae)?;
         Ok(Self {
             episodes,
             action_space: ds.action_space().clone(),
@@ -216,6 +302,8 @@ impl LatentEpisodeCache {
             latent_channels: c_z,
             latent_hw: [hz, wz],
             downsample: down,
+            latent_scale: vae.config().latent_scale,
+            vae_fingerprint: vae_fp,
         })
     }
 
@@ -252,6 +340,16 @@ impl LatentEpisodeCache {
     /// Spatial downsampling factor of the [`WorldVae`] used to build this cache.
     pub const fn downsample(&self) -> usize {
         self.downsample
+    }
+
+    /// Latent scaling factor of the [`WorldVae`] used to build this cache.
+    pub const fn latent_scale(&self) -> f32 {
+        self.latent_scale
+    }
+
+    /// Deterministic 64-bit fingerprint of the [`WorldVae`] config and weights used to build this cache.
+    pub const fn vae_fingerprint(&self) -> u64 {
+        self.vae_fingerprint
     }
 
     /// True if horizontally flipped latent frames were also pre-encoded.
@@ -380,6 +478,20 @@ pub(super) fn validate_latent_cache_compat(
             cache.downsample(),
             vae.spatial_downsample()
         )));
+    }
+    if cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits() {
+        return Err(WorldError::Invalid(format!(
+            "LatentEpisodeCache latent_scale {} != WorldVae latent_scale {}",
+            cache.latent_scale(),
+            vae.config().latent_scale
+        )));
+    }
+    let vae_fp = vae_fingerprint(vae)?;
+    if cache.vae_fingerprint() != vae_fp {
+        return Err(WorldError::Invalid(
+            "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
+                .into(),
+        ));
     }
     if need_flipped && !cache.has_flipped() {
         return Err(WorldError::Invalid(
@@ -710,6 +822,7 @@ fn encode_rgb_chunk(
     h: usize,
     w: usize,
     device: Device,
+    expected_elems: usize,
 ) -> Result<Vec<f32>> {
     with_autocast(false, || -> Result<Vec<f32>> {
         let mut t = Tensor::from_vec(rgb_buf, [batch, 3, h, w])?;
@@ -719,6 +832,94 @@ fn encode_rgb_chunk(
         let z = vae.encode(&t)?;
         let z_f32 = if z.dtype() == DType::F32 { z } else { z.to_dtype(DType::F32)? };
         let z_cpu = if z_f32.device().is_cpu() { z_f32 } else { z_f32.to_device(Device::Cpu)? };
-        Ok(z_cpu.to_vec::<f32>()?)
+        let vals = z_cpu.to_vec::<f32>()?;
+        if vals.len() != expected_elems {
+            return Err(WorldError::Invalid(format!(
+                "LatentEpisodeCache: WorldVae::encode returned {} elems, expected {expected_elems}",
+                vals.len()
+            )));
+        }
+        Ok(vals)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_core::rng::Rng;
+    use folo_data::dataset::Split;
+    use folo_data::world::{Action, EnvConfig, InMemoryEpisode, InMemoryWorldDataset, create_env};
+
+    use crate::vae::WorldVaeConfig;
+
+    #[test]
+    fn auto_encode_batch_fits_128_mib_binding_limit_at_256px() {
+        let batch = auto_latent_encode_batch_for_budget(32, [256, 256], GPU_ENCODE_BINDING_BUDGET_BYTES);
+        assert!((1..=DEFAULT_LATENT_ENCODE_BATCH).contains(&batch));
+        let stem_bytes = batch * 32 * 256 * 256 * size_of::<f32>();
+        assert!(
+            stem_bytes <= 128 * 1024 * 1024,
+            "256px stem buffer {stem_bytes} bytes exceeded 128 MiB binding limit (batch={batch})"
+        );
+        assert_eq!(batch, 8);
+    }
+
+    #[test]
+    fn latent_loader_flip_lr_one_selects_flipped_latents_and_remaps_actions() {
+        let mut env = create_env(
+            "drive",
+            EnvConfig { resolution: [32, 32], max_steps: 6, continuous: Some(true), ..EnvConfig::default() },
+        )
+        .unwrap();
+        let mut frames = Vec::new();
+        let mut actions_continuous = Vec::new();
+        let r0 = env.reset(7);
+        frames.push(r0.frame);
+        for step in 0..5 {
+            let a = [0.6f32, 0.25f32 + step as f32 * 0.05];
+            let out = env.step(&Action::Continuous(a.to_vec()));
+            frames.push(out.frame);
+            actions_continuous.extend_from_slice(&a);
+        }
+        let ds = InMemoryWorldDataset {
+            split: Split::Train,
+            action_space: env.action_space(),
+            fps: env.fps(),
+            resolution: [32, 32],
+            has_rewards: false,
+            has_dones: false,
+            episodes: vec![InMemoryEpisode {
+                id: "ep0".into(),
+                frames,
+                transitions: EpisodeTransitions {
+                    actions_discrete: Vec::new(),
+                    actions_continuous,
+                    rewards: None,
+                    dones: None,
+                },
+                meta_json: None,
+            }],
+        };
+        let mut rng = Rng::seed(99);
+        let vae =
+            WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut rng).unwrap();
+        let cache = Arc::new(LatentEpisodeCache::build_with_flip(&ds, &vae, [32, 32], 4, true).unwrap());
+        let aug = SequenceAugmentConfig {
+            hsv: [0.0; 3],
+            flip_lr: 1.0,
+            flip_action_map: Some(FlipActionMap::ContinuousNegate { dims: vec![0] }),
+        };
+        let loader = LatentSequenceLoader::new(cache.clone(), 2, 2, 1, 1, aug, 123).unwrap();
+        let batch = loader.epoch(0).next().unwrap().unwrap();
+        // Verify selected latent slice equals pre-encoded flipped slice (and differs from unflipped),
+        // and continuous dim 0 was negated while dim 1 stayed positive.
+        let frame_elems = cache.frame_elems();
+        let m0 = &batch.meta[0];
+        let expected_flipped = cache.flipped_frame_slice(m0.episode_index, m0.start_frame).unwrap();
+        let slot_offset = m0.padded_prefix * frame_elems;
+        assert_eq!(&batch.frames[slot_offset..slot_offset + frame_elems], expected_flipped);
+        let act_base = m0.padded_prefix * 2;
+        assert!(batch.actions_continuous[act_base] < 0.0, "steer dim 0 must be negated on flip_lr=1.0");
+        assert!(batch.actions_continuous[act_base + 1] > 0.0, "throttle dim 1 must stay unchanged");
+    }
 }
