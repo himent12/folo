@@ -10,7 +10,8 @@ use folo_bench::world::{
 use folo_data::Split;
 use folo_data::world::{Action, ENV_NAMES, EnvConfig, WorldDataset, create_env};
 use folo_world::{
-    FlowWorldModel, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvaluator, WorldWeightsMeta,
+    FlowWorldModel, LatentFlowWorldModel, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvalResult,
+    WorldEvaluator, WorldModel, WorldWeightsMeta,
 };
 use serde_json::json;
 
@@ -18,6 +19,7 @@ use crate::bench::rt_err;
 use crate::cli::{SplitArg, WorldBenchArgs, WorldEvalArgs, bounds};
 use crate::output::{CliError, Out};
 
+use super::vae::load_world_vae_model;
 use super::{
     check_action_space_compat, device_label, invalid_config, load_world_model, open_world_dataset,
     resolve_world_device, solver_name, validate_env_name, world_error,
@@ -47,8 +49,6 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
     let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(args.cfg);
-    let mut engine =
-        RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world eval", e))?;
     let eval_cfg = WorldEvalConfig {
         sample,
         horizon: args.horizon,
@@ -60,42 +60,42 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
     };
 
     let t0 = Instant::now();
-    let (source_kind, split_name, res) = if let Some(ref data_path) = args.data {
-        let loaded = open_world_dataset(data_path)?;
-        let split_arg = args.split.unwrap_or(SplitArg::Val);
-        let split: Split = split_arg.into();
-        let split_ds = loaded.split(split);
-        if split_ds.is_empty() {
-            return Err(rt_err(
-                "invalid_dataset",
-                format!("split `{split}` in {} has no episodes", json::path(data_path)),
-            )
-            .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
+    let (source_kind, split_name, res) = match (meta.model.latent_space, args.vae.as_deref()) {
+        (true, None) => {
+            return Err(invalid_config(format!(
+                "{} is a latent-space world model (latent_channels={}) and requires `--vae <PATH>`",
+                json::path(&args.model),
+                meta.model.latent_channels,
+            ))
+            .hint("pass `--vae <PATH>` pointing to the matching `.folo` WorldVae weights"));
         }
-        check_action_space_compat(&meta, split_ds.action_space(), "dataset")?;
-        let r = WorldEvaluator::evaluate_dataset(&mut engine, split_ds, &eval_cfg)
-            .map_err(|e| world_error("world eval", e))?;
-        ("dataset", Some(split.to_string()), r)
-    } else {
-        let env_id = env_name.as_deref().expect("clap group requires --data or --env");
-        let env_cfg = EnvConfig {
-            resolution: meta.model.image_size,
-            fps: 15.0,
-            max_steps: u32::try_from(meta.model.context_len.saturating_add(args.horizon).saturating_add(64))
-                .unwrap_or(u32::MAX),
-            continuous: Some(meta.model.action.is_continuous()),
-        };
-        let probe = create_env(env_id, env_cfg.clone()).map_err(|e| invalid_config(e.to_string()))?;
-        check_action_space_compat(&meta, &probe.action_space(), &format!("environment `{env_id}`"))?;
-        drop(probe);
-        let r = WorldEvaluator::evaluate_env(&mut engine, env_id, env_cfg, &eval_cfg)
-            .map_err(|e| world_error("world eval", e))?;
-        ("env", None, r)
+        (false, Some(_)) => {
+            return Err(invalid_config(format!(
+                "{} is a pixel-space world model and cannot be paired with `--vae`",
+                json::path(&args.model),
+            ))
+            .hint("omit `--vae` when evaluating a pixel-space world model"));
+        }
+        (true, Some(vae_path)) => {
+            let (vae, _) = load_world_vae_model(vae_path, device)?;
+            let latent_model =
+                LatentFlowWorldModel::new(model, vae).map_err(|e| world_error("world eval", e))?;
+            let mut engine = RolloutEngine::new(latent_model, sample, args.seed)
+                .map_err(|e| world_error("world eval", e))?;
+            run_eval(&mut engine, &meta, &args, env_name.as_deref(), &eval_cfg)?
+        }
+        (false, None) => {
+            let mut engine =
+                RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world eval", e))?;
+            run_eval(&mut engine, &meta, &args, env_name.as_deref(), &eval_cfg)?
+        }
     };
     let secs = t0.elapsed().as_secs_f64();
 
     out.record(&json!({
         "model": json::path(&args.model),
+        "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space,
         "scale": meta.model.scale.as_str(),
         "source": source_kind,
         "data": args.data.as_deref().map(json::path),
@@ -153,6 +153,47 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+fn run_eval<W: WorldModel>(
+    engine: &mut RolloutEngine<W>,
+    meta: &WorldWeightsMeta,
+    args: &WorldEvalArgs,
+    env_name: Option<&str>,
+    eval_cfg: &WorldEvalConfig,
+) -> Result<(&'static str, Option<String>, WorldEvalResult), CliError> {
+    if let Some(ref data_path) = args.data {
+        let loaded = open_world_dataset(data_path)?;
+        let split_arg = args.split.unwrap_or(SplitArg::Val);
+        let split: Split = split_arg.into();
+        let split_ds = loaded.split(split);
+        if split_ds.is_empty() {
+            return Err(rt_err(
+                "invalid_dataset",
+                format!("split `{split}` in {} has no episodes", json::path(data_path)),
+            )
+            .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
+        }
+        check_action_space_compat(meta, split_ds.action_space(), "dataset")?;
+        let r = WorldEvaluator::evaluate_dataset(engine, split_ds, eval_cfg)
+            .map_err(|e| world_error("world eval", e))?;
+        Ok(("dataset", Some(split.to_string()), r))
+    } else {
+        let env_id = env_name.expect("clap group requires --data or --env");
+        let env_cfg = EnvConfig {
+            resolution: meta.model.image_size,
+            fps: 15.0,
+            max_steps: u32::try_from(meta.model.context_len.saturating_add(args.horizon).saturating_add(64))
+                .unwrap_or(u32::MAX),
+            continuous: Some(meta.model.action.is_continuous()),
+        };
+        let probe = create_env(env_id, env_cfg.clone()).map_err(|e| invalid_config(e.to_string()))?;
+        check_action_space_compat(meta, &probe.action_space(), &format!("environment `{env_id}`"))?;
+        drop(probe);
+        let r = WorldEvaluator::evaluate_env(engine, env_id, env_cfg, eval_cfg)
+            .map_err(|e| world_error("world eval", e))?;
+        Ok(("env", None, r))
+    }
 }
 
 // ---- bench -------------------------------------------------------------------------------------------------------

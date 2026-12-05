@@ -1,5 +1,5 @@
-//! `folo world` subcommands and arguments (`envs`, `synth`, `stats`, `check`, `train`, `eval`, `bench`,
-//! `rollout`, `export`, `inspect`).
+//! `folo world` subcommands and arguments (`envs`, `synth`, `stats`, `check`, `pack`, `split`, `import`,
+//! `vae`, `train`, `eval`, `bench`, `rollout`, `export`, `inspect`).
 
 use std::path::PathBuf;
 
@@ -7,7 +7,8 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use super::SplitArg;
 
-/// `folo world`: world-model environments, episode datasets, training, evaluation, benchmarks, rollouts and weights.
+/// `folo world`: world-model environments, episode datasets, VAE training, world training, evaluation,
+/// benchmarks, rollouts and weights.
 #[derive(Debug, Args)]
 pub struct WorldArgs {
     #[command(subcommand)]
@@ -27,7 +28,15 @@ pub enum WorldCommand {
     /// Validate a world dataset (`.fep` digests, frame decoding, transitions, action ranges, leakage and degeneracy).
     /// Exits 1 when errors are found.
     Check(WorldCheckArgs),
-    /// Train a `FlowWorldModel` on a world episode dataset.
+    /// Pack a loose `frames` (or existing `packed`) world dataset into `.fep` binary episode shards.
+    Pack(WorldPackArgs),
+    /// Deterministically re-split a world dataset at the episode level into train/val/test `.fep` shards.
+    Split(WorldSplitArgs),
+    /// Import custom recordings (frames + CSV/JSONL log, video + log via ffmpeg, or `episodes.jsonl`) into a world dataset.
+    Import(WorldImportArgs),
+    /// Train, export, and inspect convolutional `WorldVae` spatial codecs (`folo.task = "world-vae"`).
+    Vae(WorldVaeArgs),
+    /// Train a `FlowWorldModel` on a world episode dataset (pixel-space or latent-space with `--vae`).
     Train(WorldTrainArgs),
     /// Evaluate a `.folo` world model on a held-out dataset split or built-in environment.
     Eval(WorldEvalArgs),
@@ -159,14 +168,224 @@ impl WorldSolverArg {
     }
 }
 
-/// Target precision of `folo world export`.
+/// Target precision of `folo world export` and `folo world vae export`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum WorldExportDtypeArg {
-    /// Half-precision (`F16`) `.folo` world weights.
+    /// Half-precision (`F16`) `.folo` weights.
     #[default]
     F16,
-    /// Single-precision (`F32`) `.folo` world weights.
+    /// Single-precision (`F32`) `.folo` weights.
     F32,
+}
+
+/// Episode frame caching mode for `folo world train`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum WorldCacheArg {
+    /// Stream frames from disk shards / loose files on demand.
+    #[default]
+    None,
+    /// Cache decoded & resized training episodes in RAM (`WorldRamCache`; ignored in `--vae` latent mode).
+    Ram,
+}
+
+/// Frame encoding codec for `folo world pack` and `folo world import`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum WorldCodecArg {
+    /// Uncompressed raw RGB24 bytes (`packed` storage only; fastest training decode).
+    #[value(name = "raw", alias = "raw_rgb24")]
+    Raw,
+    /// Lossless PNG frames.
+    #[default]
+    Png,
+    /// Lossy JPEG frames.
+    #[value(name = "jpeg", alias = "jpg")]
+    Jpeg,
+}
+
+impl WorldCodecArg {
+    /// Convert to `folo_data::world::FrameCodec`.
+    pub const fn to_frame_codec(self) -> folo_data::world::FrameCodec {
+        match self {
+            Self::Raw => folo_data::world::FrameCodec::RawRgb24,
+            Self::Png => folo_data::world::FrameCodec::Png,
+            Self::Jpeg => folo_data::world::FrameCodec::Jpeg,
+        }
+    }
+}
+
+/// Input layout detection mode for `folo world import`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum WorldImportModeArg {
+    /// Detect input layout automatically from `--src` (video file, `episodes.jsonl`, or frames + log folder).
+    #[default]
+    Auto,
+    /// Single episode folder (`frames/` + CSV/JSONL log) or parent folder of episode subdirectories.
+    Frames,
+    /// Video file (`.mp4`, `.mkv`, `.webm`, `.avi`, `.mov`) extracted via `ffmpeg` paired with `--log <FILE>`.
+    Video,
+    /// Standard RL/robotics episode export (`episodes.jsonl` or flat grouped frames + action log).
+    Episodes,
+}
+
+/// `folo world vae`: train, export, and inspect convolutional `WorldVae` spatial codecs.
+#[derive(Debug, Args)]
+pub struct WorldVaeArgs {
+    #[command(subcommand)]
+    pub command: WorldVaeCommand,
+}
+
+/// Subcommands of `folo world vae`.
+#[derive(Debug, Subcommand)]
+pub enum WorldVaeCommand {
+    /// Train a convolutional `WorldVae` spatial codec on a world episode dataset.
+    Train(WorldVaeTrainArgs),
+    /// Export `.folo` (`world-vae`) weights to `f16` or `f32`.
+    Export(WorldVaeExportArgs),
+    /// Inspect `.folo` (`world-vae`) architecture, downsample, channels, latent scale, precision and parameters.
+    Inspect(WorldVaeInspectArgs),
+}
+
+/// `folo world vae train`.
+#[derive(Debug, Args)]
+pub struct WorldVaeTrainArgs {
+    /// World dataset folder or `world.yaml` path.
+    #[arg(long, value_name = "DIR")]
+    pub data: PathBuf,
+    /// Spatial downsampling factor (`4` or `8`).
+    #[arg(long, default_value_t = 8)]
+    pub downsample: usize,
+    /// Number of latent channels `C_z` [1..=512].
+    #[arg(long, default_value_t = 8)]
+    pub latent_channels: usize,
+    /// Base convolutional channel width at full resolution [1..=1024].
+    #[arg(long, default_value_t = 32)]
+    pub base_channels: usize,
+    /// Number of groups in every `GroupNorm` layer (must divide `--base-channels`) [>= 1].
+    #[arg(long, default_value_t = 8)]
+    pub groups: usize,
+    /// Frame resolution as square `N` or `WxH` (divisible by `--downsample` per side).
+    #[arg(long, value_name = "WxH", default_value = "64")]
+    pub size: String,
+    /// Total training epochs [1..=10000].
+    #[arg(long, default_value_t = 16)]
+    pub epochs: u32,
+    /// Training minibatch size [>= 1].
+    #[arg(long, default_value_t = 16)]
+    pub batch: usize,
+    /// Peak AdamW learning rate in (0, 10).
+    #[arg(long, default_value_t = 3e-4)]
+    pub lr: f64,
+    /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
+    #[arg(long, default_value = "auto")]
+    pub device: String,
+    /// Enable mixed-precision training (`f16` autocast + `GradScaler`; requires GPU tensor cores).
+    #[arg(long)]
+    pub amp: bool,
+    /// Master deterministic RNG seed.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// Optional output run directory for saving `weights/best.folo` and `weights/last.folo`.
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+}
+
+/// `folo world vae export`.
+#[derive(Debug, Args)]
+pub struct WorldVaeExportArgs {
+    /// Path to a `.folo` (`world-vae`) weights file.
+    #[arg(long, value_name = "PATH")]
+    pub model: PathBuf,
+    /// Output `.folo` file path (must not already exist).
+    #[arg(long, visible_alias = "output", value_name = "PATH")]
+    pub out: PathBuf,
+    /// Target floating-point precision (`f16` or `f32`).
+    #[arg(long, value_enum, default_value_t = WorldExportDtypeArg::F16)]
+    pub dtype: WorldExportDtypeArg,
+}
+
+/// `folo world vae inspect`.
+#[derive(Debug, Args)]
+pub struct WorldVaeInspectArgs {
+    /// Path to a `.folo` (`world-vae`) weights file.
+    pub model: PathBuf,
+}
+
+/// `folo world pack`.
+#[derive(Debug, Args)]
+pub struct WorldPackArgs {
+    /// Source world dataset folder or `world.yaml` path.
+    #[arg(long, value_name = "DIR")]
+    pub data: PathBuf,
+    /// Output dataset folder (must not exist or be empty).
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// Target frame encoding codec inside `.fep` shards (`raw`, `png`, or `jpeg`).
+    #[arg(long, value_enum, default_value_t = WorldCodecArg::Raw)]
+    pub codec: WorldCodecArg,
+    /// JPEG quality when `--codec jpeg` is selected [1..=100].
+    #[arg(long, default_value_t = 90)]
+    pub jpeg_quality: u8,
+}
+
+/// `folo world split`.
+#[derive(Debug, Args)]
+pub struct WorldSplitArgs {
+    /// Source world dataset folder or `world.yaml` path.
+    #[arg(long, value_name = "DIR")]
+    pub data: PathBuf,
+    /// Output dataset folder (must not exist or be empty).
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// Fraction of episodes assigned to the `val` split [0..=1].
+    #[arg(long, default_value_t = 0.2)]
+    pub val_fraction: f32,
+    /// Fraction of episodes assigned to the `test` split [0..=1].
+    #[arg(long, default_value_t = 0.0)]
+    pub test_fraction: f32,
+    /// Master deterministic shuffle seed.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+}
+
+/// `folo world import`.
+#[derive(Debug, Args)]
+pub struct WorldImportArgs {
+    /// Source folder (frames/episodes), `episodes.jsonl` manifest, or video file.
+    #[arg(long, value_name = "PATH")]
+    pub src: PathBuf,
+    /// Output world dataset folder (must not exist or be empty).
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// Optional action log file path (CSV/JSONL; required for `--mode video`, optional filename or path for `--mode frames`).
+    #[arg(long, value_name = "FILE")]
+    pub log: Option<PathBuf>,
+    /// Input layout detection mode (`auto`, `frames`, `video`, or `episodes`).
+    #[arg(long, value_enum, default_value_t = WorldImportModeArg::Auto)]
+    pub mode: WorldImportModeArg,
+    /// Nominal framerate written to `world.yaml` and used for timestamp alignment / video extraction (> 0).
+    #[arg(long, default_value_t = 15.0)]
+    pub fps: f32,
+    /// Optional target frame resolution (`N` or `WxH`) to resize imported frames to.
+    #[arg(long, value_name = "WxH")]
+    pub size: Option<String>,
+    /// Output storage layout (`packed` `.fep` shards or loose `frames`).
+    #[arg(long, value_enum, default_value_t = WorldFormatArg::Packed)]
+    pub format: WorldFormatArg,
+    /// Output frame codec (`png`, `jpeg`, or `raw`; `raw` requires `--format packed`).
+    #[arg(long, value_enum, default_value_t = WorldCodecArg::Png)]
+    pub codec: WorldCodecArg,
+    /// Fraction of episodes assigned to the `val` split [0..=1].
+    #[arg(long, default_value_t = 0.2)]
+    pub val_fraction: f32,
+    /// With `--mode video`: split extracted frames into fixed-length episodes of N frames [>= 2].
+    #[arg(long, value_name = "N")]
+    pub episode_len: Option<usize>,
+    /// With `--mode video` and `--episode-len`: shared boundary frames between consecutive chunks.
+    #[arg(long, value_name = "N", requires = "episode_len")]
+    pub chunk_overlap: Option<usize>,
+    /// Master deterministic split seed.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
 }
 
 /// `folo world synth`.
@@ -278,6 +497,27 @@ pub struct WorldTrainArgs {
     /// Enable activation checkpointing across UNet blocks to reduce training memory.
     #[arg(long)]
     pub grad_checkpoint: bool,
+    /// Optional path to a frozen `.folo` (`world-vae`) model for latent-space world training.
+    #[arg(long, value_name = "PATH")]
+    pub vae: Option<PathBuf>,
+    /// Recurrent spatial bottleneck ConvGRU memory channels (`0` disables memory, `4`, or a multiple of scale groups `8` in 4..=512; `tiny` accepts any multiple of `4`).
+    #[arg(long, default_value_t = 0)]
+    pub memory_channels: usize,
+    /// Consecutive rollout steps unrolled per training batch for truncated BPTT [>= 1].
+    #[arg(long, default_value_t = 1)]
+    pub bptt_steps: usize,
+    /// Optional override for Self-Forcing context-replacement probability [0..=1] [default: 0.2].
+    #[arg(long, value_name = "F32")]
+    pub self_forcing: Option<f32>,
+    /// Optional override for terminal (`done == 1`) transition oversampling factor [1..=64] [default: 4].
+    #[arg(long, value_name = "N")]
+    pub terminal_oversample: Option<usize>,
+    /// Training episode frame cache mode (`none` or `ram`).
+    #[arg(long, value_enum, default_value_t = WorldCacheArg::None)]
+    pub cache: WorldCacheArg,
+    /// Enable temporally consistent 50% horizontal-flip augmentation with automatically inferred action remapping.
+    #[arg(long)]
+    pub flip_augment: bool,
     /// Run validation every N epochs (0 disables in-loop validation).
     #[arg(long, default_value_t = 5)]
     pub eval_every: u32,
@@ -314,6 +554,9 @@ pub struct WorldEvalArgs {
     /// Path to a `.folo` (`TaskKind::World`) weights or checkpoint file.
     #[arg(long, value_name = "PATH")]
     pub model: PathBuf,
+    /// Path to the matching `.folo` (`world-vae`) codec (required for latent-space world models).
+    #[arg(long, value_name = "PATH")]
+    pub vae: Option<PathBuf>,
     /// World dataset folder or `world.yaml` path to evaluate on.
     #[arg(long, value_name = "DIR")]
     pub data: Option<PathBuf>,
@@ -386,6 +629,9 @@ pub struct WorldRolloutArgs {
     /// Path to a `.folo` (`TaskKind::World`) weights or checkpoint file.
     #[arg(long, value_name = "PATH")]
     pub model: PathBuf,
+    /// Path to the matching `.folo` (`world-vae`) codec (required for latent-space world models).
+    #[arg(long, value_name = "PATH")]
+    pub vae: Option<PathBuf>,
     /// Built-in environment name (`arena`, `breakout`, or `drive`) to seed the context window and ground truth.
     #[arg(long, value_name = "ENV")]
     pub env: Option<String>,

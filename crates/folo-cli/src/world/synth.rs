@@ -254,7 +254,7 @@ fn data_io(path: &Path, source: std::io::Error) -> DataError {
     DataError::Io { path: path.to_path_buf(), source }
 }
 
-fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
+pub(super) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
     let busy = if dir.is_dir() {
         std::fs::read_dir(dir).map(|mut rd| rd.next().is_some()).unwrap_or(true)
     } else {

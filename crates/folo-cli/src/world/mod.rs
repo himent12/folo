@@ -1,11 +1,14 @@
-//! `folo world`: built-in environments, synthetic episode datasets, stats/check, training, evaluation,
-//! 4-axis benchmarks, rollouts, export and weight inspection.
+//! `folo world`: built-in environments, synthetic episode datasets, stats/check, dataset prep
+//! (`pack`, `split`, `import`), `WorldVae` (`vae`), training, evaluation, 4-axis benchmarks, rollouts,
+//! export and weight inspection.
 
 mod eval;
 mod export;
+mod prep;
 mod rollout;
 mod synth;
 mod train;
+mod vae;
 
 use std::path::Path;
 use std::time::Instant;
@@ -33,6 +36,10 @@ pub fn run(cmd: WorldCommand, out: Out) -> Result<(), CliError> {
         WorldCommand::Synth(a) => synth::synth(a, out),
         WorldCommand::Stats(a) => stats(a, out),
         WorldCommand::Check(a) => check(a, out),
+        WorldCommand::Pack(a) => prep::pack(a, out),
+        WorldCommand::Split(a) => prep::split(a, out),
+        WorldCommand::Import(a) => prep::import(a, out),
+        WorldCommand::Vae(a) => vae::run(a.command, out),
         WorldCommand::Train(a) => train::train(a, out),
         WorldCommand::Eval(a) => eval::eval(a, out),
         WorldCommand::Bench(a) => eval::bench(a, out),

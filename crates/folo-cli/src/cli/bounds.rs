@@ -253,6 +253,21 @@ pub const BENCH_GENERATED_IMGSZ: NumericBounds = NumericBounds::int_range(
 /// `folo bench create --seed` (exact JS safe integer limit `2^53 - 1`).
 pub const BENCH_SEED: NumericBounds = NumericBounds::int_range(0, (1u64 << 53) - 1);
 
+/// `folo world vae train --downsample` (`4` or `8`).
+pub const WORLD_VAE_DOWNSAMPLE: NumericBounds = NumericBounds::int_range_multiple(4, 8, 4);
+/// `folo world vae train --latent-channels` (`1..=512`).
+pub const WORLD_VAE_LATENT_CHANNELS: NumericBounds = NumericBounds::int_range(1, 512);
+/// `folo world vae train --base-channels` (`1..=1024`).
+pub const WORLD_VAE_BASE_CHANNELS: NumericBounds = NumericBounds::int_range(1, 1024);
+/// `folo world train --memory-channels` (`0` or `4..=512`).
+pub const WORLD_MEMORY_CHANNELS: NumericBounds = NumericBounds::int_range(0, 512);
+/// `folo world train --terminal-oversample` (`1..=64`).
+pub const WORLD_TERMINAL_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 64);
+/// JPEG quality (`1..=100`).
+pub const JPEG_QUALITY: NumericBounds = NumericBounds::int_range(1, 100);
+/// `folo world import --episode-len` (`>= 2`).
+pub const WORLD_EPISODE_LEN: NumericBounds = NumericBounds::int_min(2);
+
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo serve", "port", SERVE_PORT),
@@ -337,11 +352,28 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo world synth", "episodes", POSITIVE_INT),
     ("folo world synth", "steps", POSITIVE_INT),
     ("folo world synth", "val_fraction", UNIT_INTERVAL),
+    ("folo world pack", "jpeg_quality", JPEG_QUALITY),
+    ("folo world split", "val_fraction", UNIT_INTERVAL),
+    ("folo world split", "test_fraction", UNIT_INTERVAL),
+    ("folo world import", "fps", POSITIVE_FLOAT),
+    ("folo world import", "val_fraction", UNIT_INTERVAL),
+    ("folo world import", "episode_len", WORLD_EPISODE_LEN),
+    ("folo world vae train", "downsample", WORLD_VAE_DOWNSAMPLE),
+    ("folo world vae train", "latent_channels", WORLD_VAE_LATENT_CHANNELS),
+    ("folo world vae train", "base_channels", WORLD_VAE_BASE_CHANNELS),
+    ("folo world vae train", "groups", POSITIVE_INT),
+    ("folo world vae train", "epochs", TRAIN_EPOCHS),
+    ("folo world vae train", "batch", POSITIVE_INT),
+    ("folo world vae train", "lr", TRAIN_LR0),
     ("folo world train", "epochs", TRAIN_EPOCHS),
     ("folo world train", "batch", POSITIVE_INT),
     ("folo world train", "grad_accum", POSITIVE_INT),
     ("folo world train", "context", POSITIVE_INT),
     ("folo world train", "lr", TRAIN_LR0),
+    ("folo world train", "memory_channels", WORLD_MEMORY_CHANNELS),
+    ("folo world train", "bptt_steps", POSITIVE_INT),
+    ("folo world train", "self_forcing", UNIT_INTERVAL),
+    ("folo world train", "terminal_oversample", WORLD_TERMINAL_OVERSAMPLE),
     ("folo world train", "eval_episodes", POSITIVE_INT),
     ("folo world train", "eval_horizon", POSITIVE_INT),
     ("folo world train", "denoise_steps", POSITIVE_INT),
@@ -389,6 +421,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo train", "max_hours", &["cloud"]),
     ("folo train", "disk_gb", &["cloud"]),
     ("folo train", "max_preempt_retries", &["cloud"]),
+    ("folo world import", "chunk_overlap", &["episode_len"]),
     ("folo world eval", "split", &["data"]),
     ("folo world rollout", "split", &["data"]),
     ("folo world rollout", "episode", &["data"]),
@@ -409,6 +442,8 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = &[
     ("folo train", "max_hours", "12"),
     ("folo train", "max_preempt_retries", "3"),
     ("folo bench compare", "min_delta", "0.0"),
+    ("folo world train", "self_forcing", "0.2"),
+    ("folo world train", "terminal_oversample", "4"),
     ("folo world eval", "split", "val"),
     ("folo world rollout", "split", "val"),
     ("folo world rollout", "episode", "0"),
