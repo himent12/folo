@@ -211,6 +211,14 @@ impl WorldEvaluator {
     /// with [`ResizeMode::default`] (matching `SequenceLoader`). Because a static dataset has ground truth
     /// only for the logged trajectory, dataset counterfactual probing is 1-step (`counterfactual_horizon` is
     /// used for multi-step counterfactual rollouts in [`Self::evaluate_env`]).
+    ///
+    /// Horizon visual metrics (PSNR/SSIM/MSE/motion delta), timing, and ACS are always scored from frame 0
+    /// (`0..context_len + horizon`). When `ds.has_dones()` and the model emits termination predictions, any
+    /// evaluated episode whose first natural [`DoneFlag::Terminated`] transition falls after the initial
+    /// rollout window (`term_t >= context_len - 1 + horizon`) also runs a dedicated terminal-aligned
+    /// `horizon`-step rollout ending on `term_t`; transitions beyond the initial window are scored into
+    /// `done_f1` and `reward_mae` without altering horizon visual metrics or double-counting overlapping
+    /// transitions.
     pub fn evaluate_dataset<W: WorldModel>(
         engine: &mut RolloutEngine<W>,
         ds: &dyn WorldDataset,
@@ -273,6 +281,9 @@ impl WorldEvaluator {
             let mut gt_already_terminated = trans.dones.as_ref().is_some_and(|d| {
                 d[..ctx_len.saturating_sub(1)].iter().any(|f| matches!(f, DoneFlag::Terminated))
             });
+            let has_rew = ds.has_rewards() && trans.rewards.is_some();
+            let has_done = ds.has_dones() && trans.dones.is_some();
+            let mut initial_saw_done = false;
 
             for step_i in 0..h_steps {
                 let t_idx = ctx_len - 1 + step_i;
@@ -296,16 +307,15 @@ impl WorldEvaluator {
                     acc.mark_non_finite(step_i);
                     pred_prev = pred.frame_image()?;
                 }
-                if ds.has_rewards() || ds.has_dones() {
+                if has_rew || has_done {
                     let gt_r = trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]);
                     let gt_d = trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx]);
-                    reward_acc.record(
-                        ds.has_rewards().then(|| pred.reward()).transpose()?.flatten(),
-                        gt_r,
-                        ds.has_dones().then(|| pred.done()).transpose()?.flatten(),
-                        gt_d,
-                        gt_already_terminated,
-                    );
+                    let pred_r = has_rew.then(|| pred.reward()).transpose()?.flatten();
+                    let pred_d = has_done.then(|| pred.done()).transpose()?.flatten();
+                    if pred_d.is_some() {
+                        initial_saw_done = true;
+                    }
+                    reward_acc.record(pred_r, gt_r, pred_d, gt_d, gt_already_terminated);
                     if matches!(gt_d, DoneFlag::Terminated) {
                         gt_already_terminated = true;
                     }
@@ -328,6 +338,47 @@ impl WorldEvaluator {
                     }
                 }
                 acs_pairs += 1;
+            }
+
+            // Terminal-aligned reward/done probe for episodes whose first natural termination occurs
+            // past the initial `0..ctx_len + horizon` rollout window.
+            let initial_end_t = ctx_len - 1 + h_steps;
+            if has_done
+                && (engine.model().config().predict_reward_done || initial_saw_done)
+                && let Some(term_t) = trans
+                    .dones
+                    .as_ref()
+                    .and_then(|d| d.iter().position(|f| matches!(f, DoneFlag::Terminated)))
+                && term_t >= initial_end_t
+                && term_t + 1 < n
+            {
+                let probe_first_t = term_t + 1 - h_steps;
+                let probe_ctx_start = probe_first_t - (ctx_len - 1);
+                let mut probe_ctx_frames = Vec::with_capacity(ctx_len);
+                let mut probe_ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
+                for k in 0..ctx_len {
+                    probe_ctx_frames.push(fit_frame(ds.get_frame(ep, probe_ctx_start + k)?, target_size));
+                    if k + 1 < ctx_len {
+                        probe_ctx_actions.push(extract_action(&trans, space, probe_ctx_start + k));
+                    }
+                }
+                engine.reset_frames_with_actions(
+                    &probe_ctx_frames,
+                    &probe_ctx_actions,
+                    Some(mix_seed(&[cfg.seed, 0x7E43_0001, ep as u64])),
+                )?;
+                for step_i in 0..h_steps {
+                    let t_idx = probe_first_t + step_i;
+                    let a = extract_action(&trans, space, t_idx);
+                    let pred = engine.step_with_config(&a, &cfg.sample)?;
+                    if t_idx >= initial_end_t {
+                        let gt_r = trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]);
+                        let gt_d = trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx]);
+                        let pred_r = has_rew.then(|| pred.reward()).transpose()?.flatten();
+                        let pred_d = pred.done()?;
+                        reward_acc.record(pred_r, gt_r, pred_d, gt_d, false);
+                    }
+                }
             }
 
             evaluated += 1;

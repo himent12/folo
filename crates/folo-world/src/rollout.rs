@@ -86,14 +86,45 @@ impl RolloutStep {
 
     /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
     pub fn done(&self) -> Result<Option<DoneFlag>> {
+        let Some([running, done]) = self.done_logit_pair()? else {
+            return Ok(None);
+        };
+        Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }))
+    }
+
+    /// Download and compute the numerically stable 2-class softmax termination probability
+    /// `P(terminated)` in `[0.0, 1.0]` from [`Self::done_logits`], if predicted.
+    ///
+    /// Returns `Ok(None)` when [`Self::done_logits`] is `None`, and an error if the logits do not
+    /// contain 2 values or yield an indeterminate difference (`NaN`, or matching-sign infinities).
+    pub fn done_prob(&self) -> Result<Option<f32>> {
+        let Some([running, done]) = self.done_logit_pair()? else {
+            return Ok(None);
+        };
+        let diff = f64::from(done) - f64::from(running);
+        if diff.is_nan() {
+            return Err(WorldError::Invalid(format!(
+                "done_logits produced indeterminate probability: [{running}, {done}]"
+            )));
+        }
+        let prob = if diff >= 0.0 {
+            1.0 / (1.0 + (-diff).exp())
+        } else {
+            let e = diff.exp();
+            e / (1.0 + e)
+        };
+        Ok(Some((prob as f32).clamp(0.0, 1.0)))
+    }
+
+    fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> {
         let Some(ref t) = self.done_logits else {
             return Ok(None);
         };
         let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        if v.len() < 2 {
+        if v.len() != 2 {
             return Err(WorldError::Invalid(format!("done_logits expected 2 values, got {}", v.len())));
         }
-        Ok(Some(if v[1] > v[0] { DoneFlag::Terminated } else { DoneFlag::Running }))
+        Ok(Some([v[0], v[1]]))
     }
 }
 

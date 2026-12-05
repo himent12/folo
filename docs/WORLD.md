@@ -227,9 +227,12 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   During multi-step ODE integration (`Euler`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
   reads the **same** incoming `h_{t-1}` and only the final conditioned evaluation's `memory_out` becomes
   `h_t`, so recurrent state advances exactly once per environment step.
-- **Counterfactual branching:** `RolloutState` holds immutable device-resident `context`, `action_history`,
-  and optional `memory` tensors, step count, and Philox counter; `fork_state()` and `restore_state()` are
-  O(1) with zero GPU copies (with strict shape/dtype/device validation on restore).
+- **Counterfactual branching & step helpers:** `RolloutState` holds immutable device-resident `context`,
+  `action_history`, and optional `memory` tensors, step count, and Philox counter; `fork_state()` and
+  `restore_state()` are O(1) with zero GPU copies (with strict shape/dtype/device validation on restore).
+  Each returned `RolloutStep` exposes `frame_image()` / `frame_image_checked()`, `reward()`, `done()` (hard
+  argmax `DoneFlag`), and numerically stable `done_prob()` (2-class softmax `P(terminated)` in `[0.0, 1.0]`
+  for MPC/tree-search planners).
 
 ## `.folo` world format (`TaskKind::World`)
 
@@ -255,7 +258,12 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
 `WorldEvaluator` evaluates any `RolloutEngine<W>` against built-in deterministic environments
 (`arena`, `breakout`, `drive`) or held-out `WorldDataset` splits, returning `folo_api::WorldEvalReport`
 (per-horizon PSNR/SSIM/MSE/motion delta, `copy_last_delta_psnr`, counterfactual `acs_acc` & `acs_div`,
-`step_ms`, `fps`, optional `reward_mae` & `done_f1`) plus entity tracking metrics.
+`step_ms`, `fps`, optional `reward_mae` & `done_f1`) plus entity tracking metrics. On held-out datasets
+with termination labels (`ds.has_dones()`), episodes whose first natural `DoneFlag::Terminated` transition
+occurs past the initial `0..context_len + horizon` rollout window also run a dedicated terminal-aligned
+`horizon`-step probe rollout ending on that transition so `done_f1` and `reward_mae` capture late-episode
+terminations without altering horizon visual metrics or double-counting overlapping transitions; when no
+natural terminations occur or are predicted, `done_f1` is reported as `None`.
 
 For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `folo_bench::world::WorldEntry`
 (as shown in [examples/world-arena/main.rs](../examples/world-arena/main.rs) and
