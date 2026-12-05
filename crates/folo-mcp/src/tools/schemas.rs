@@ -55,9 +55,31 @@ pub(super) fn terse_input<T: JsonSchema + 'static>() -> JsonObject {
     s.remove("description");
     s.remove("title");
     if let Some(Value::Object(defs)) = s.get_mut("$defs") {
-        for d in defs.values_mut().filter_map(Value::as_object_mut) {
-            d.remove("description");
-            const_enum(d);
+        fn strip_def_docs(v: &mut Value) {
+            match v {
+                Value::Object(o) => {
+                    o.remove("description");
+                    o.remove("title");
+                    const_enum(o);
+                    for (k, child) in o.iter_mut() {
+                        if !matches!(k.as_str(), "enum" | "const" | "examples") {
+                            strip_def_docs(child);
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(strip_def_docs),
+                _ => {}
+            }
+        }
+        for d in defs.values_mut() {
+            strip_def_docs(d);
+            if let Some(o) = d.as_object_mut()
+                && let Some(Value::Object(props)) = o.get_mut("properties")
+            {
+                for p in props.values_mut().filter_map(Value::as_object_mut) {
+                    simplify_optional_prop(p);
+                }
+            }
         }
     }
     if let Some(Value::Object(props)) = s.get_mut("properties") {
@@ -229,42 +251,15 @@ pub(super) fn world_synth_input() -> JsonObject {
 }
 
 /// `world_train`'s input: enforces exactly one operation branch (`dataset_id` start vs `stop_run_id` stop)
-/// and binds training/wait options to `dataset_id`.
+/// and forbids any other option when `stop_run_id` is used.
 pub(super) fn world_train_input() -> JsonObject {
     let mut s = terse_input::<WorldTrainArgs>();
-    s.insert("oneOf".into(), json!([{ "required": ["dataset_id"] }, { "required": ["stop_run_id"] }]));
     s.insert(
-        "dependentRequired".into(),
-        json!({
-            "name": ["dataset_id"],
-            "arch": ["dataset_id"],
-            "epochs": ["dataset_id"],
-            "batch": ["dataset_id"],
-            "imgsz": ["dataset_id"],
-            "width": ["dataset_id"],
-            "height": ["dataset_id"],
-            "context_frames": ["dataset_id"],
-            "rollout_horizon": ["dataset_id"],
-            "denoise_steps": ["dataset_id"],
-            "solver": ["dataset_id"],
-            "lr0": ["dataset_id"],
-            "optimizer": ["dataset_id"],
-            "device": ["dataset_id"],
-            "amp": ["dataset_id"],
-            "seed": ["dataset_id"],
-            "predict_reward": ["dataset_id"],
-            "predict_done": ["dataset_id"],
-            "memory_channels": ["dataset_id"],
-            "bptt_steps": ["dataset_id"],
-            "self_forcing_prob": ["dataset_id"],
-            "terminal_oversample": ["dataset_id"],
-            "cache_ram": ["dataset_id"],
-            "flip_augment": ["dataset_id"],
-            "vae_id": ["dataset_id"],
-            "compute": ["dataset_id"],
-            "wait": ["dataset_id"],
-            "wait_seconds": ["dataset_id"]
-        }),
+        "oneOf".into(),
+        json!([
+            { "required": ["dataset_id"], "not": { "required": ["stop_run_id"] } },
+            { "required": ["stop_run_id"], "maxProperties": 1 }
+        ]),
     );
     s
 }
@@ -316,22 +311,7 @@ pub(super) fn world_session_open_input() -> JsonObject {
                     ]
                 }
             },
-            {
-                "required": ["close_session_id"],
-                "not": {
-                    "anyOf": [
-                        { "required": ["model_id"] },
-                        { "required": ["run_id"] },
-                        { "required": ["checkpoint"] },
-                        { "required": ["reset_session_id"] },
-                        { "required": ["init"] },
-                        { "required": ["denoise_steps"] },
-                        { "required": ["solver"] },
-                        { "required": ["seed"] },
-                        { "required": ["include_image"] }
-                    ]
-                }
-            }
+            { "required": ["close_session_id"], "maxProperties": 1 }
         ]),
     );
     s
