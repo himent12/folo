@@ -17,10 +17,10 @@ use crate::codec::{
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, symexp_f32};
-use crate::sampler::{SampleConfig, sample_next_frame_from_noise};
+use crate::sampler::{SampleConfig, sample_next_frame_from_noise_with_memory};
 
-/// Snapshot of a [`RolloutEngine`]'s device-resident context buffer, action history ring, step count,
-/// and Philox RNG stream.
+/// Snapshot of a [`RolloutEngine`]'s device-resident context buffer, action history ring, optional
+/// recurrent spatial memory state, step count, and Philox RNG stream.
 ///
 /// Cloning a [`RolloutState`] is O(1) (shared immutable tensor storage + counters), making counterfactual
 /// action branching instantaneous and deterministic.
@@ -32,6 +32,9 @@ pub struct RolloutState {
     /// Device-resident rolling action history (`[1, L]` `U32` for discrete, `[1, L, dim + 1]` for continuous),
     /// right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately preceding the next step.
     pub action_history: Tensor,
+    /// Optional device-resident recurrent spatial memory state `[1, C_mem, H_b, W_b]` (`None` for
+    /// stateless Markov models where [`WorldModel::memory_shape`] returns `None`).
+    pub memory: Option<Tensor>,
     /// Number of transitions stepped since the last reset.
     pub step: u64,
     /// Base Philox seed for sampling noise.
@@ -104,7 +107,7 @@ pub struct RolloutEngine<W: WorldModel> {
     sample_cfg: SampleConfig,
     state: RolloutState,
     plans: ForwardPlans,
-    slot_masks: HashMap<([u64; 8], usize, usize), u8>,
+    slot_masks: HashMap<([u64; 9], usize, usize), u8>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -146,12 +149,11 @@ impl<W: WorldModel> RolloutEngine<W> {
                 "RolloutEngine::new: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
             )));
         }
-        let context = Tensor::zeros_with(
-            [1, c_z * cfg.context_len, (h as usize) / ds, (w as usize) / ds],
-            dtype,
-            device,
-        )?;
+        let latent_h = (h as usize) / ds;
+        let latent_w = (w as usize) / ds;
+        let context = Tensor::zeros_with([1, c_z * cfg.context_len, latent_h, latent_w], dtype, device)?;
         let action_history = empty_action_history(&cfg.action, cfg.context_len, dtype, device)?;
+        let memory = init_memory(&model, [latent_h, latent_w], dtype, device)?;
         let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
         let use_history = model.supports_action_history() && cfg.context_len > 1;
         let discrete_actions = build_discrete_action_cache(&cfg.action, use_history, device)?;
@@ -159,7 +161,7 @@ impl<W: WorldModel> RolloutEngine<W> {
         Ok(Self {
             model,
             sample_cfg,
-            state: RolloutState { context, action_history, step: 0, seed, rng_counter: 0 },
+            state: RolloutState { context, action_history, memory, step: 0, seed, rng_counter: 0 },
             plans: ForwardPlans::new(),
             slot_masks: HashMap::new(),
             externals,
@@ -299,9 +301,11 @@ impl<W: WorldModel> RolloutEngine<W> {
         if ctx.device() != self.device {
             ctx = ctx.to_device(self.device)?;
         }
+        let memory = init_memory(&self.model, [h, w], self.dtype, self.device)?;
         self.state = RolloutState {
             context: ctx,
             action_history,
+            memory,
             step: 0,
             seed: seed.unwrap_or(self.state.seed),
             rng_counter: 0,
@@ -317,7 +321,7 @@ impl<W: WorldModel> RolloutEngine<W> {
     /// Restore a previously snapshotted [`RolloutState`].
     pub fn restore_state(&mut self, state: RolloutState) -> Result<()> {
         let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
-        let (b, c, _, _) = state.context.dims4().map_err(|_| {
+        let (b, c, h, w) = state.context.dims4().map_err(|_| {
             WorldError::Invalid(format!(
                 "RolloutEngine::restore_state: invalid context shape {:?}",
                 state.context.dims()
@@ -359,6 +363,32 @@ impl<W: WorldModel> RolloutEngine<W> {
                 state.action_history.dtype(),
             )));
         }
+        match (self.model.memory_shape(1, [h, w]), &state.memory) {
+            (None, None) => {}
+            (Some(expected_shape), Some(mem)) => {
+                if mem.dims() != expected_shape || mem.device() != self.device || mem.dtype() != self.dtype {
+                    return Err(WorldError::Invalid(format!(
+                        "RolloutEngine::restore_state: invalid memory ({:?}, {:?}, {}), expected ({expected_shape:?}, {:?}, {})",
+                        mem.dims(),
+                        mem.device(),
+                        mem.dtype(),
+                        self.device,
+                        self.dtype,
+                    )));
+                }
+            }
+            (Some(expected_shape), None) => {
+                return Err(WorldError::Invalid(format!(
+                    "RolloutEngine::restore_state: missing recurrent memory tensor (expected {expected_shape:?})"
+                )));
+            }
+            (None, Some(mem)) => {
+                return Err(WorldError::Invalid(format!(
+                    "RolloutEngine::restore_state: unexpected recurrent memory tensor {:?} for stateless model",
+                    mem.dims()
+                )));
+            }
+        }
         self.state = state;
         Ok(())
     }
@@ -387,6 +417,16 @@ impl<W: WorldModel> RolloutEngine<W> {
             let use_history = self.model.supports_action_history() && context_len > 1;
             let action_tensor = self.prepare_action_tensor(action, use_history)?;
             let has_rd = model_cfg.predict_reward_done;
+            let expected_mem_shape = self.model.memory_shape(1, [h, w]);
+            let has_memory = expected_mem_shape.is_some();
+            if has_memory != self.state.memory.is_some() {
+                return Err(WorldError::Invalid(format!(
+                    "RolloutEngine::step: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
+                    self.state.memory.is_some()
+                )));
+            }
+            let engine_device = self.device;
+            let engine_dtype = self.dtype;
             let plan_key = [
                 cfg.solver.plan_tag(),
                 cfg.num_steps as u64,
@@ -396,6 +436,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 context_len as u64,
                 u64::from(has_rd),
                 u64::from(use_history),
+                u64::from(has_memory),
             ];
             let slot_key = (plan_key, h, w);
 
@@ -411,25 +452,49 @@ impl<W: WorldModel> RolloutEngine<W> {
             const SLOT_REWARD: u8 = 1 << 2;
             const SLOT_DONE: u8 = 1 << 3;
             const SLOT_NEXT_ACT_HIST: u8 = 1 << 4;
+            const SLOT_NEXT_MEMORY: u8 = 1 << 5;
             let recorded_mask = Cell::new(None::<u8>);
 
             let model = &self.model;
             // Omit `self.state.action_history` from plan inputs when `!use_history` (`context_len == 1`
             // or a single-action `WorldModel`), avoiding GPU buffer-aliasing rejections on repeated
             // discrete actions and preserving the `[B]` / `[B, A]` action contract for custom models.
-            let plan_inputs: [&Tensor; 4] =
-                [&self.state.context, &z0, &action_tensor, &self.state.action_history];
-            let active_inputs: &[&Tensor] = if use_history { &plan_inputs } else { &plan_inputs[..3] };
-            let outs = self.plans.run_many::<WorldError>(&plan_key, active_inputs, &list_ext, |ins| {
-                let full_action = if use_history {
-                    let tail = ins[3].narrow(1, 1, context_len - 1)?;
+            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(5);
+            active_inputs.push(&self.state.context);
+            active_inputs.push(&z0);
+            active_inputs.push(&action_tensor);
+            let hist_idx = if use_history {
+                let idx = active_inputs.len();
+                active_inputs.push(&self.state.action_history);
+                Some(idx)
+            } else {
+                None
+            };
+            let mem_idx = if let Some(ref mem) = self.state.memory {
+                let idx = active_inputs.len();
+                active_inputs.push(mem);
+                Some(idx)
+            } else {
+                None
+            };
+            let outs = self.plans.run_many::<WorldError>(&plan_key, &active_inputs, &list_ext, |ins| {
+                let full_action = if let Some(hi) = hist_idx {
+                    let tail = ins[hi].narrow(1, 1, context_len - 1)?;
                     Tensor::cat(&[tail, ins[2].clone()], 1)?
                 } else {
                     ins[2].clone()
                 };
-                let sampled = sample_next_frame_from_noise(model, ins[0], &full_action, ins[1], cfg)?;
+                let mem_in = mem_idx.map(|mi| ins[mi]);
+                let sampled = sample_next_frame_from_noise_with_memory(
+                    model,
+                    ins[0],
+                    &full_action,
+                    ins[1],
+                    mem_in,
+                    cfg,
+                )?;
                 let mut mask = 0u8;
-                let mut out = Vec::with_capacity(6);
+                let mut out = Vec::with_capacity(7);
                 let rgb_frame = if is_pixel_identity {
                     sampled.frame.clone()
                 } else {
@@ -460,6 +525,37 @@ impl<W: WorldModel> RolloutEngine<W> {
                 if use_history {
                     out.push(full_action);
                     mask |= SLOT_NEXT_ACT_HIST;
+                }
+                match (expected_mem_shape, sampled.memory) {
+                    (Some(exp_shape), Some(next_mem)) => {
+                        if next_mem.dims() != exp_shape || next_mem.device() != engine_device {
+                            return Err(WorldError::Invalid(format!(
+                                "RolloutEngine::step: model returned memory ({:?}, {:?}), expected ({exp_shape:?}, {:?})",
+                                next_mem.dims(),
+                                next_mem.device(),
+                                engine_device,
+                            )));
+                        }
+                        let next_mem = if next_mem.dtype() == engine_dtype {
+                            next_mem
+                        } else {
+                            next_mem.to_dtype(engine_dtype)?
+                        };
+                        out.push(next_mem);
+                        mask |= SLOT_NEXT_MEMORY;
+                    }
+                    (Some(exp_shape), None) => {
+                        return Err(WorldError::Invalid(format!(
+                            "RolloutEngine::step: stateful model omitted memory_out (expected {exp_shape:?})"
+                        )));
+                    }
+                    (None, Some(next_mem)) => {
+                        return Err(WorldError::Invalid(format!(
+                            "RolloutEngine::step: stateless model unexpectedly returned memory_out {:?}",
+                            next_mem.dims()
+                        )));
+                    }
+                    (None, None) => {}
                 }
                 recorded_mask.set(Some(mask));
                 Ok(out)
@@ -495,6 +591,9 @@ impl<W: WorldModel> RolloutEngine<W> {
             let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
             if (slot_mask & SLOT_NEXT_ACT_HIST) != 0 {
                 self.state.action_history = iter.next().expect("shifted action history output");
+            }
+            if (slot_mask & SLOT_NEXT_MEMORY) != 0 {
+                self.state.memory = Some(iter.next().expect("next memory output"));
             }
 
             self.state.context = next_context;
@@ -556,6 +655,23 @@ impl<W: WorldModel> RolloutEngine<W> {
             }
         }
     }
+}
+
+fn init_memory<W: WorldModel>(
+    model: &W,
+    latent_hw: [usize; 2],
+    dtype: DType,
+    device: Device,
+) -> Result<Option<Tensor>> {
+    let Some(shape) = model.memory_shape(1, latent_hw) else {
+        return Ok(None);
+    };
+    if shape.contains(&0) {
+        return Err(WorldError::Invalid(format!(
+            "RolloutEngine: invalid memory_shape {shape:?} for latent_hw {latent_hw:?}"
+        )));
+    }
+    Ok(Some(Tensor::zeros_with(shape, dtype, device)?))
 }
 
 fn build_discrete_action_cache(

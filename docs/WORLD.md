@@ -22,7 +22,9 @@ Encoder (4 levels: H, H/2, H/4, H/8)    │      CondEmbed(t, tau, action) ─�
    │                                    │                                    │
    ▼                                    │                                    │
 Bottleneck (H/8, c3)                    │                                    │
-  mid.res1 (AdaGnResBlock) ─────────────┼──► optional RewardDoneHead (GAP + GMP + cond -> symlog r, done[2])
+  mid.res1 (AdaGnResBlock)              │                                    │
+  optional mid.memory (SpatialMemoryCell│                                    │
+      ConvGRU on [mid1, h_{t-1}] -> h_t)┼──► optional RewardDoneHead (GAP + GMP + cond -> symlog r, done[2])
   M × BottleneckAttnBlock               │
       (GroupNorm + MultiHeadAttention   │
        with QK-RMSNorm & RoPE2d + skip) │
@@ -84,6 +86,15 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   (`[running, done]`) through separate linear heads (so each output is a distinct contiguous GPU buffer
   under `ForwardPlans::run_many`). Scalar and tensor `symlog` / `symexp` helpers
   (`sign(x) * ln(1 + |x|)` and `sign(y) * (exp(|y|) - 1)`) compress multi-order reward scales.
+- **Optional recurrent spatial bottleneck memory (`SpatialMemoryCell`, opt-in via `WorldModelConfig::memory_channels`):**
+  When `memory_channels > 0` (default `0` = stateless Markov, preserving 100% weight and JSON compatibility
+  with existing `.folo` files), a compact 2-D ConvGRU cell operates at `mid.res1` on the bottleneck grid
+  `[B, C_mem, H/8, W/8]` (e.g., `8×8 × 64 = 16 KB` at 64×64):
+  `feat_proj = proj_in(GroupNorm(feat))`, `[r, z] = sigmoid(gates_conv(cat([feat_proj, h_prev])))` (update
+  gate bias initialised to `-1.5` for long-horizon gradient retention),
+  `h_cand = tanh(cand_conv(cat([feat_proj, r * h_prev])))`, `h_next = (1 - z) * h_prev + z * h_cand`, and
+  residual injection `feat_out = feat + fuse_out(GroupNorm(h_next))` with a **zero-initialised** `Conv1x1`
+  `fuse_out` so step-0 behaviour matches the stateless baseline before smoothly learning persistent state.
 - **Activation checkpointing:** Setting `WorldModelConfig::grad_checkpoint = true` wraps every
   `AdaGnResBlock` and `BottleneckAttnBlock` in `folo_nn::checkpoint_module` during training.
 
@@ -139,9 +150,13 @@ with `FrameNormalize::NegOneToOne`:
 - **EMA:** `PC-PEMA` (`ModelEma::with_power`, updated via `update_with_lf` coupled to the schedule LR factor).
 - **AMP:** Optional `folo_core::autocast` + `GradScaler` + `GradAccumulator::unscale_clip`, skipping
   optimizer/EMA/schedule updates on non-finite gradients.
+- **Truncated BPTT (`WorldTrainConfig::bptt_steps`):** Default `1` (single-step Markov). Setting
+  `bptt_steps > 1` (e.g. `4`–`9`) configures `SequenceLoader` with `rollout_len = bptt_steps` and unrolls
+  `FlowObjective::compute_loss_with_memory` sequentially across consecutive steps, threading autograd
+  gradients through `h_0 -> h_1 -> ... -> h_{K-1}` and averaging the loss across the unroll window.
 - **Checkpointing & resume:** Saves `weights/last.folo` (full checkpoint including optimizer, schedule,
   EMA, RNG streams, and optional `folo.amp` scaler) and `weights/best.folo` (EMA weights). Resuming via
-  `WorldTrainer::resume` is bit-exact on CPU for both `AdamW` and `MuSgd`.
+  `WorldTrainer::resume` is bit-exact on CPU for both `AdamW` and `MuSgd` (including recurrent BPTT runs).
 - **Streaming & cancellation:** Accepts an event callback receiving `folo_api::WorldEvent` (`Step`, `Epoch`)
   and an `Arc<AtomicBool>` stop flag.
 
@@ -157,13 +172,17 @@ with `FrameNormalize::NegOneToOne`:
   on device by `RolloutEngine::new` (continuous-action rollouts upload only the small current-step action
   vector per step).
 - **Command-list replay (`ForwardPlans::run_many`):** `RolloutEngine::step` compiles the entire multi-step
-  ODE integration plus the context-window shift (`[frame_1..L-1, next_frame]`) and, when
-  `context_len > 1` and `WorldModel::supports_action_history()` is `true`, the device-resident
-  action-history ring shift (`[act_1..L-1, action]`) into one cached GPU command list keyed by
-  `(solver, num_steps, cfg_scale, tau, clamp_output, context_len, has_reward_done, use_history)`.
-- **Counterfactual branching:** `RolloutState` holds immutable device-resident `context` and
-  `action_history` tensors, step count, and Philox counter; `fork_state()` and `restore_state()` are O(1)
-  with zero GPU copies.
+  ODE integration plus the context-window shift (`[frame_1..L-1, next_frame]`), the device-resident
+  action-history ring shift (`[act_1..L-1, action]`) when `context_len > 1` and
+  `WorldModel::supports_action_history()` is `true`, and the recurrent memory update `h_{t-1} -> h_t` when
+  `WorldModel::memory_shape(...)` is `Some(...)` into one cached GPU command list keyed by
+  `(solver, num_steps, cfg_scale, tau, clamp_output, context_len, has_reward_done, use_history, has_memory)`.
+  During multi-step ODE integration (`Euler`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
+  reads the **same** incoming `h_{t-1}` and only the final conditioned evaluation's `memory_out` becomes
+  `h_t`, so recurrent state advances exactly once per environment step.
+- **Counterfactual branching:** `RolloutState` holds immutable device-resident `context`, `action_history`,
+  and optional `memory` tensors, step count, and Philox counter; `fork_state()` and `restore_state()` are
+  O(1) with zero GPU copies (with strict shape/dtype/device validation on restore).
 
 ## `.folo` world format (`TaskKind::World`)
 
@@ -245,15 +264,34 @@ Training the same `WorldVae` (`d8c8`, `base_channels = 32`) for 16 epochs on syn
 frames via `WorldVaeTrainer` on RTX 4080 SUPER completes in **16.87 s**, reducing composite loss
 `0.2491 -> 0.0294` and reaching **25.08 dB train / 24.96 dB validation reconstruction PSNR**.
 
-## CPU CI convergence gate
+### Recurrent spatial memory overhead (`memory_channels = 64`)
 
-`crates/folo-world/tests/convergence.rs` trains `folo-world-tiny` deterministically from scratch on
-synthetic 32×32 `arena` episodes in **~5 s** on CPU and evaluates it via
-`folo_bench::world::evaluate_world_entry("arena", ...)`:
+With opt-in recurrent spatial memory (`memory_channels = 64`, `6,108,547` params = `+246,720` params,
+16 KB bottleneck state `[1, 64, 8, 8]`, `ForwardPlans::run_many` including `h_{t-1} -> h_t`), paired
+back-to-back in the same `cargo bench -p folo-world --bench rollout` run against stateless (`mem=0`):
 
-- `x1`-space flow loss drops by ~36% (`0.0313 -> 0.0201`),
-- 2-step rollout PSNR reaches `19.34 dB` vs copy-last `18.64 dB` (`copy_last_delta_psnr = +0.70 dB > 0`),
-- Counterfactual action sensitivity reaches `acs_accuracy = 0.75` (`>= 0.5`) with `acs_divergence = 0.0051 > 0`.
+| precision & solver | stateless `ForwardPlans` (ms) | `mem=64` `ForwardPlans` (ms) | overhead vs stateless | `mem=64` FPS | `ForwardPlans` replays |
+|---|---:|---:|---:|---:|---:|
+| F32 1-step Euler | 1.544 | **1.639** | +0.095 ms | **610.2** | 30/30 |
+| F32 3-step Euler | 4.630 | **4.780** | +0.150 ms | **209.2** | 30/30 |
+| F16 1-step Euler | 1.578 | **1.755** | +0.177 ms | **569.6** | 30/30 |
+| F16 3-step Euler | 4.829 | **5.047** | +0.218 ms | **198.2** | 30/30 |
+
+## CPU CI convergence & memory recall gates
+
+- `crates/folo-world/tests/convergence.rs` trains `folo-world-tiny` deterministically from scratch on
+  synthetic 32×32 `arena` episodes in **~5 s** on CPU and evaluates it via
+  `folo_bench::world::evaluate_world_entry("arena", ...)`:
+  - `x1`-space flow loss drops by ~36% (`0.0313 -> 0.0201`),
+  - 2-step rollout PSNR reaches `19.34 dB` vs copy-last `18.64 dB` (`copy_last_delta_psnr = +0.70 dB > 0`),
+  - Counterfactual action sensitivity reaches `acs_accuracy = 0.75` (`>= 0.5`) with `acs_divergence = 0.0051 > 0`.
+- `crates/folo-world/tests/memory/` (`delayed_cue_memory_recall_beats_stateless_baseline`) trains
+  `folo-world-tiny` on a 10-frame delayed-cue task (`f0` = RED/BLUE cue, `f1..f6` = 6 identical neutral gray
+  frames exceeding `context_len = 2`, `f7` = cue reveal) with truncated BPTT (`bptt_steps = 9`) on CPU:
+  - Stateless (`memory_channels = 0`) hits the information-theoretic floor (`loss = 0.0457`, frame-7 MSE `0.1029`,
+    PSNR `9.88 dB`, `R-B` channel gap `+1.0 / +1.5`),
+  - Recurrent (`memory_channels = 16`) recalls the cue across all 6 neutral frames (`loss = 0.0046`, frame-7
+    MSE `0.0080`, PSNR `20.96 dB` = **+11.08 dB**, `R-B` channel gap `+191.4 / -168.7`).
 
 ## Further reading
 

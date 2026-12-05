@@ -3,6 +3,7 @@
 
 mod blocks;
 mod latent;
+mod memory;
 mod unet;
 
 use folo_core::{DType, Device, Tensor};
@@ -14,9 +15,10 @@ use crate::error::Result;
 
 pub use blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 pub use latent::LatentFlowWorldModel;
+pub use memory::SpatialMemoryCell;
 pub use unet::FlowWorldModel;
 
-/// Output of one velocity-field evaluation (`v_theta(x_t, context, t, tau, action)`).
+/// Output of one velocity-field evaluation (`v_theta(x_t, context, t, tau, action[, memory])`).
 #[derive(Debug, Clone)]
 pub struct VelocityOutput {
     /// Predicted rectified-flow velocity `[B, C_z, H_z, W_z]` (`[B, 3, H, W]` in pixel space).
@@ -25,6 +27,8 @@ pub struct VelocityOutput {
     pub reward: Option<Tensor>,
     /// Optional 2-class termination logits `[B, 2]` (`[running, done]`).
     pub done_logits: Option<Tensor>,
+    /// Optional updated recurrent spatial memory state `[B, C_mem, H_b, W_b]`.
+    pub memory_out: Option<Tensor>,
 }
 
 /// Trait implemented by action-conditioned flow-matching world models.
@@ -53,6 +57,29 @@ pub trait WorldModel: Module {
         tau: &Tensor,
         action: &Tensor,
     ) -> Result<VelocityOutput>;
+
+    /// Shape `[batch, C_mem, H_b, W_b]` of the recurrent spatial memory state for a latent frame of
+    /// spatial size `latent_hw = [H_z, W_z]`, or `None` for stateless Markov models.
+    fn memory_shape(&self, _batch: usize, _latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+        None
+    }
+
+    /// Predict velocity conditioned on an optional incoming recurrent spatial memory state `memory`.
+    ///
+    /// Stateless models ignore `memory` and delegate to [`Self::predict_velocity`]. Models with
+    /// recurrent memory return the next state in [`VelocityOutput::memory_out`]; passing `memory = None`
+    /// starts from an on-device zero memory state.
+    fn predict_velocity_with_memory(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        _memory: Option<&Tensor>,
+    ) -> Result<VelocityOutput> {
+        self.predict_velocity(x_t, context, t, tau, action)
+    }
 
     /// Whether this model accepts `context_len`-step action histories (`[B, L]` discrete or
     /// `[B, L, A]` / `[B, L, A + 1]` continuous) in [`Self::predict_velocity`].

@@ -155,6 +155,38 @@ pub struct FlowLoss {
     pub total_value: f32,
 }
 
+/// On-device scalar loss tensors produced by [`FlowObjective::compute_loss_tensors_with_memory`],
+/// allowing multi-step BPTT unrolls to defer host readback until after the full unroll completes.
+#[derive(Debug, Clone)]
+pub(crate) struct FlowLossTensors {
+    pub(crate) total: Tensor,
+    pub(crate) velocity: Tensor,
+    pub(crate) reward: Option<Tensor>,
+    pub(crate) done: Option<Tensor>,
+}
+
+impl FlowLossTensors {
+    /// Download `[velocity, reward, done, total]` in a single packed GPU->CPU transfer.
+    pub(crate) fn download_scalars(&self, device: Device) -> Result<[f32; 4]> {
+        let vals = with_autocast(false, || -> Result<Vec<f32>> {
+            let zero = || Tensor::zeros_with([1], DType::F32, device);
+            let vel = self.velocity.detach().reshape([1])?;
+            let rew = match &self.reward {
+                Some(r) => r.detach().reshape([1])?,
+                None => zero()?,
+            };
+            let done = match &self.done {
+                Some(d) => d.detach().reshape([1])?,
+                None => zero()?,
+            };
+            let tot = self.total.detach().reshape([1])?;
+            let packed = Tensor::cat(&[vel, rew, done, tot], 0)?;
+            Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
+        })?;
+        Ok([vals[0], vals[1], vals[2], vals[3]])
+    }
+}
+
 /// Linear Rectified Flow training objective.
 #[derive(Debug, Clone)]
 pub struct FlowObjective {
@@ -192,6 +224,54 @@ impl FlowObjective {
         done_target: Option<&Tensor>,
         rng: &mut Rng,
     ) -> Result<FlowLoss> {
+        self.compute_loss_with_memory(model, x1, context, action, reward_target, done_target, None, rng)
+            .map(|(loss, _)| loss)
+    }
+
+    /// Compute one Rectified Flow training loss batch conditioned on an optional incoming recurrent
+    /// spatial memory state `memory` (`h_{k-1}`), returning `(loss, memory_out)` so truncated BPTT
+    /// can thread gradients through `h_0 -> h_1 -> ... -> h_{K-1}`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_loss_with_memory<W: WorldModel + ?Sized>(
+        &self,
+        model: &W,
+        x1: &Tensor,
+        context: &Tensor,
+        action: &Tensor,
+        reward_target: Option<&Tensor>,
+        done_target: Option<&Tensor>,
+        memory: Option<&Tensor>,
+        rng: &mut Rng,
+    ) -> Result<(FlowLoss, Option<Tensor>)> {
+        let device = x1.device();
+        let (tensors, memory_out) = self.compute_loss_tensors_with_memory(
+            model,
+            x1,
+            context,
+            action,
+            reward_target,
+            done_target,
+            memory,
+            rng,
+        )?;
+        let [velocity, reward, done, total_value] = tensors.download_scalars(device)?;
+        Ok((FlowLoss { total: tensors.total, velocity, reward, done, total_value }, memory_out))
+    }
+
+    /// Compute one Rectified Flow loss step keeping all scalar component tensors on-device (zero
+    /// host readbacks) so truncated BPTT can accumulate across steps before one final download.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_loss_tensors_with_memory<W: WorldModel + ?Sized>(
+        &self,
+        model: &W,
+        x1: &Tensor,
+        context: &Tensor,
+        action: &Tensor,
+        reward_target: Option<&Tensor>,
+        done_target: Option<&Tensor>,
+        memory: Option<&Tensor>,
+        rng: &mut Rng,
+    ) -> Result<(FlowLossTensors, Option<Tensor>)> {
         let expected_c = model.config().latent_channels;
         let (b, c, h, w) = x1.dims4().map_err(|_| {
             WorldError::Invalid(format!(
@@ -266,11 +346,13 @@ impl FlowObjective {
             rng,
         )?;
 
-        // 5. Predict velocity (and optional reward/done heads).
-        let pred = model.predict_velocity(&x_t, &ctx_noisy, &t_dev, &tau_dev, &action_in)?;
+        // 5. Predict velocity (and optional reward/done heads + updated recurrent spatial memory).
+        let pred =
+            model.predict_velocity_with_memory(&x_t, &ctx_noisy, &t_dev, &tau_dev, &action_in, memory)?;
+        let memory_out = pred.memory_out;
 
-        // 6. Compute losses in F32 with autocast off for numerical stability under AMP.
-        with_autocast(false, || -> Result<FlowLoss> {
+        // 6. Compute losses in F32 with autocast off for numerical stability under AMP (staying on device).
+        let loss = with_autocast(false, || -> Result<FlowLossTensors> {
             let v_pred = if pred.velocity.dtype() == DType::F32 {
                 pred.velocity
             } else {
@@ -279,10 +361,9 @@ impl FlowObjective {
             let diff = v_pred.sub(&v_target)?;
             let weighted_diff = if cfg.x1_loss_weighting { diff.mul(&one_minus_t)? } else { diff };
             let vel_loss = weighted_diff.square()?.mean_all()?;
-            let vel_val = vel_loss.to_device(Device::Cpu)?.item::<f32>()?;
-            let mut total = vel_loss;
+            let mut total = vel_loss.clone();
 
-            let mut rew_val = 0.0f32;
+            let mut rew_loss_opt = None;
             if let (Some(r_pred), Some(r_tgt)) = (pred.reward, reward_target)
                 && cfg.reward_loss_weight > 0.0
             {
@@ -295,11 +376,11 @@ impl FlowObjective {
                 };
                 let r_tgt_sym = symlog(&r_tgt_f32)?;
                 let r_loss = r_pred_f32.sub(&r_tgt_sym)?.square()?.mean_all()?;
-                rew_val = r_loss.to_device(Device::Cpu)?.item::<f32>()?;
                 total = total.add(&r_loss.mul_scalar(cfg.reward_loss_weight)?)?;
+                rew_loss_opt = Some(r_loss);
             }
 
-            let mut done_val = 0.0f32;
+            let mut done_loss_opt = None;
             if let (Some(d_logits), Some(d_tgt)) = (pred.done_logits, done_target)
                 && cfg.done_loss_weight > 0.0
             {
@@ -308,13 +389,13 @@ impl FlowObjective {
                 let log_probs = d_logits_f32.log_softmax(-1)?;
                 let weighted_oh = build_binary_one_hot_weighted(d_tgt, b, cfg.done_pos_weight, device)?;
                 let ce = weighted_oh.mul(&log_probs)?.sum([1], false)?.neg()?.mean_all()?;
-                done_val = ce.to_device(Device::Cpu)?.item::<f32>()?;
                 total = total.add(&ce.mul_scalar(cfg.done_loss_weight)?)?;
+                done_loss_opt = Some(ce);
             }
 
-            let total_value = total.to_device(Device::Cpu)?.item::<f32>()?;
-            Ok(FlowLoss { total, velocity: vel_val, reward: rew_val, done: done_val, total_value })
-        })
+            Ok(FlowLossTensors { total, velocity: vel_loss, reward: rew_loss_opt, done: done_loss_opt })
+        })?;
+        Ok((loss, memory_out))
     }
 }
 

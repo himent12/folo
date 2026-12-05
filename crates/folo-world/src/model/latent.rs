@@ -114,6 +114,10 @@ impl WorldModel for LatentFlowWorldModel {
         self.flow.supports_action_history()
     }
 
+    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+        self.flow.memory_shape(batch, latent_hw)
+    }
+
     fn predict_velocity(
         &self,
         x_t: &Tensor,
@@ -123,5 +127,17 @@ impl WorldModel for LatentFlowWorldModel {
         action: &Tensor,
     ) -> Result<VelocityOutput> {
         self.flow.predict_velocity(x_t, context, t, tau, action)
+    }
+
+    fn predict_velocity_with_memory(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+    ) -> Result<VelocityOutput> {
+        self.flow.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
     }
 }

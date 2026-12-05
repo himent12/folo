@@ -324,6 +324,7 @@ fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot
                 velocity: Tensor::zeros_like(x_t)?,
                 reward: None,
                 done_logits: Some(done_logits),
+                memory_out: None,
             })
         }
     }
@@ -382,7 +383,12 @@ fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot
         ) -> folo_world::Result<folo_world::VelocityOutput> {
             // Exact 1-step Euler flow from `x_t` to the last context latent (`c_last - x_t`).
             let c_last = context.narrow(1, 3 * (self.cfg.context_len - 1), 3)?;
-            Ok(folo_world::VelocityOutput { velocity: c_last.sub(x_t)?, reward: None, done_logits: None })
+            Ok(folo_world::VelocityOutput {
+                velocity: c_last.sub(x_t)?,
+                reward: None,
+                done_logits: None,
+                memory_out: None,
+            })
         }
     }
     let cc_cfg = WorldModelConfig::new(
@@ -428,7 +434,7 @@ fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot
             _action: &Tensor,
         ) -> folo_world::Result<folo_world::VelocityOutput> {
             let v = Tensor::full_with(x_t.dims(), self.val as f64, x_t.dtype(), x_t.device())?;
-            Ok(folo_world::VelocityOutput { velocity: v, reward: None, done_logits: None })
+            Ok(folo_world::VelocityOutput { velocity: v, reward: None, done_logits: None, memory_out: None })
         }
     }
     for bad_val in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
@@ -615,6 +621,7 @@ fn action_history_conditioning_and_flow_objective_upgrades() {
                 velocity: Tensor::zeros(x_t.dims()),
                 reward: None,
                 done_logits: None,
+                memory_out: None,
             })
         }
     }
@@ -820,6 +827,7 @@ fn action_history_conditioning_and_flow_objective_upgrades() {
                 velocity: Tensor::zeros(x_t.dims()),
                 reward: None,
                 done_logits: None,
+                memory_out: None,
             })
         }
     }

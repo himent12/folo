@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use folo_api::{WorldEpoch, WorldEvent, WorldLoss, WorldStep};
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor};
 use folo_data::world::{
     FrameNormalize, SequenceBatch, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
     WorldDataset,
@@ -173,8 +172,8 @@ impl WorldTrainer {
     /// Resume training bit-exactly from a saved `.folo` world checkpoint.
     ///
     /// Trajectory-defining settings (`model` architecture/action/size, `flow`, `optimizer`, `batch_size`,
-    /// `grad_accum_steps`, `lr0`, `lrf`, `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`, `use_ema`,
-    /// `ema_power`, `amp`, `seed`) must match the saved checkpoint; runtime/output overrides (`epochs`,
+    /// `grad_accum_steps`, `bptt_steps`, `lr0`, `lrf`, `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`,
+    /// `use_ema`, `ema_power`, `amp`, `seed`) must match the saved checkpoint; runtime/output overrides (`epochs`,
     /// `device`, `save_dir`, `eval_every`, `eval_episodes`, `eval_horizon`, `sample`, `loader_workers`,
     /// `model.grad_checkpoint`) are permitted.
     pub fn resume(
@@ -577,42 +576,33 @@ impl WorldTrainer {
         batch: &SequenceBatch,
         loss_scale_factor: f32,
     ) -> Result<(WorldLoss, bool)> {
-        let (x1, ctx, act, rew, done) = unpack_batch(
-            batch,
-            &self.cfg.model,
-            self.train_has_rewards,
-            self.train_has_dones,
-            self.cfg.device,
-        )?;
         let flow_rng = self
             .rng
             .streams
             .get_mut("flow")
             .ok_or_else(|| WorldError::Invalid("missing `flow` RNG stream".into()))?;
 
-        let fl = {
+        let (total_opt, loss, finite) = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
-            self.objective.compute_loss(
+            super::memory::compute_bptt_microbatch(
+                &self.objective,
                 &self.model,
-                &x1,
-                &ctx,
-                &act,
-                rew.as_ref(),
-                done.as_ref(),
+                batch,
+                &self.cfg.model,
+                self.cfg.bptt_steps,
+                self.train_has_rewards,
+                self.train_has_dones,
+                self.cfg.device,
                 flow_rng,
             )?
         };
-        let loss = WorldLoss { flow: fl.velocity, reward: fl.reward, done: fl.done, total: fl.total_value };
 
-        if !fl.total_value.is_finite() {
+        let Some(total) = total_opt.filter(|_| finite) else {
             return Ok((loss, false));
-        }
-
-        let mut scaled = if (loss_scale_factor - 1.0).abs() > 1e-7 {
-            fl.total.mul_scalar(loss_scale_factor)?
-        } else {
-            fl.total
         };
+
+        let mut scaled =
+            if (loss_scale_factor - 1.0).abs() > 1e-7 { total.mul_scalar(loss_scale_factor)? } else { total };
         if let Some(ref sc) = self.scaler {
             scaled = scaled.mul_scalar(sc.scale() as f32)?;
         }
@@ -689,7 +679,7 @@ fn build_sequence_loader(ds: Arc<dyn WorldDataset>, cfg: &WorldTrainConfig) -> R
     let lcfg = SequenceLoaderConfig {
         batch_size: cfg.batch_size,
         context_len: cfg.model.context_len,
-        rollout_len: 1,
+        rollout_len: cfg.bptt_steps,
         frame_stride: 1,
         size: cfg.model.image_size,
         start_padding: StartPadding::RepeatFirst,
@@ -731,10 +721,18 @@ fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfi
             cur.seed, saved.seed
         )));
     }
-    if saved.batch_size != cur.batch_size || saved.grad_accum_steps != cur.grad_accum_steps {
+    if saved.batch_size != cur.batch_size
+        || saved.grad_accum_steps != cur.grad_accum_steps
+        || saved.bptt_steps != cur.bptt_steps
+    {
         return Err(WorldError::Invalid(format!(
-            "cannot resume: batch_size/grad_accum_steps ({}/{}) does not match saved checkpoint ({}/{})",
-            cur.batch_size, cur.grad_accum_steps, saved.batch_size, saved.grad_accum_steps
+            "cannot resume: batch_size/grad_accum_steps/bptt_steps ({}/{}/{}) does not match saved checkpoint ({}/{}/{})",
+            cur.batch_size,
+            cur.grad_accum_steps,
+            cur.bptt_steps,
+            saved.batch_size,
+            saved.grad_accum_steps,
+            saved.bptt_steps
         )));
     }
     if saved.amp != cur.amp {
@@ -767,155 +765,4 @@ fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfi
         ));
     }
     Ok(())
-}
-
-type UnpackedBatch = (Tensor, Tensor, Tensor, Option<Tensor>, Option<Tensor>);
-
-fn unpack_batch(
-    batch: &SequenceBatch,
-    cfg: &crate::config::WorldModelConfig,
-    has_rewards: bool,
-    has_dones: bool,
-    device: Device,
-) -> Result<UnpackedBatch> {
-    let [b, t, c, h, w] = batch.shape;
-    let l = cfg.context_len;
-    if c != 3 || t < l + 1 {
-        return Err(WorldError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with context_len={l}",
-            batch.shape
-        )));
-    }
-    if batch.frames.is_empty() {
-        return Err(WorldError::Invalid("WorldTrainer requires float frames (`u8_frames = false`)".into()));
-    }
-
-    let frame_elems = 3 * h * w;
-    let ctx_elems = l * frame_elems;
-    let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
-    let mut x1_buf = Vec::with_capacity(b * frame_elems);
-    let steps = t - 1;
-    let act_step = l - 1;
-
-    for bi in 0..b {
-        let base = bi * t * frame_elems;
-        ctx_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
-        let x1_off = base + ctx_elems;
-        x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
-    }
-
-    let mut ctx = Tensor::from_vec(ctx_buf, [b, 3 * l, h, w])?;
-    let mut x1 = Tensor::from_vec(x1_buf, [b, 3, h, w])?;
-    let mut act = match cfg.action {
-        WorldActionConfig::Discrete { num_actions } => {
-            let null_idx = num_actions as u32;
-            let mut a = Vec::with_capacity(b * l);
-            for bi in 0..b {
-                for slot in 0..l {
-                    let idx = bi * steps + slot;
-                    let valid = slot == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
-                    a.push(if valid { batch.actions_discrete[idx] } else { null_idx });
-                }
-            }
-            Tensor::from_vec(a, [b, l])?
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let mut a = Vec::with_capacity(b * l * (dim + 1));
-            for bi in 0..b {
-                for slot in 0..l {
-                    let idx = bi * steps + slot;
-                    let valid = slot == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
-                    if valid {
-                        let off = idx * dim;
-                        a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
-                        a.push(1.0);
-                    } else {
-                        a.extend(std::iter::repeat_n(0.0f32, dim + 1));
-                    }
-                }
-            }
-            Tensor::from_vec(a, [b, l, dim + 1])?
-        }
-    };
-
-    let mut rew = if cfg.predict_reward_done && has_rewards {
-        let mut r = Vec::with_capacity(b);
-        for bi in 0..b {
-            r.push(batch.rewards[bi * steps + act_step]);
-        }
-        Some(Tensor::from_vec(r, [b])?)
-    } else {
-        None
-    };
-    let mut done = if cfg.predict_reward_done && has_dones {
-        let mut d = Vec::with_capacity(b);
-        for bi in 0..b {
-            d.push(u8::from(batch.dones[bi * steps + act_step] == 1));
-        }
-        Some(Tensor::from_vec(d, [b])?)
-    } else {
-        None
-    };
-
-    if !device.is_cpu() {
-        ctx = ctx.to_device(device)?;
-        x1 = x1.to_device(device)?;
-        act = act.to_device(device)?;
-        rew = rew.map(|t| t.to_device(device)).transpose()?;
-        done = done.map(|t| t.to_device(device)).transpose()?;
-    }
-    Ok((x1, ctx, act, rew, done))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{WorldModelConfig, WorldScale};
-
-    #[test]
-    fn unpack_batch_masks_padded_step_mask_slots_to_null_tokens() {
-        let frames = vec![0.0f32; 4 * 3 * 8 * 8];
-        let step_mask = vec![0u8, 1, 1];
-        let batch_disc = SequenceBatch {
-            frames: frames.clone(),
-            frames_u8: Vec::new(),
-            shape: [1, 4, 3, 8, 8],
-            actions_discrete: vec![2, 1, 3],
-            actions_continuous: Vec::new(),
-            action_dim: 0,
-            rewards: vec![0.0; 3],
-            dones: vec![0u8; 3],
-            frame_mask: vec![0, 1, 1, 1],
-            step_mask: step_mask.clone(),
-            meta: Vec::new(),
-        };
-        let cfg_d = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            3,
-            WorldActionConfig::Discrete { num_actions: 5 },
-        );
-        let (_, _, act_d, _, _) = unpack_batch(&batch_disc, &cfg_d, false, false, Device::Cpu).unwrap();
-        assert_eq!(act_d.dims(), [1, 3]);
-        assert_eq!(act_d.to_vec::<u32>().unwrap(), vec![5, 1, 3]);
-
-        let batch_cont = SequenceBatch {
-            frames,
-            frames_u8: Vec::new(),
-            shape: [1, 4, 3, 8, 8],
-            actions_discrete: Vec::new(),
-            actions_continuous: vec![0.9, -0.8, 0.25, -0.5, 0.1, 0.2],
-            action_dim: 2,
-            rewards: vec![0.0; 3],
-            dones: vec![0u8; 3],
-            frame_mask: vec![0, 1, 1, 1],
-            step_mask,
-            meta: Vec::new(),
-        };
-        let cfg_c =
-            WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });
-        let (_, _, act_c, _, _) = unpack_batch(&batch_cont, &cfg_c, false, false, Device::Cpu).unwrap();
-        assert_eq!(act_c.dims(), [1, 3, 3]);
-        assert_eq!(act_c.to_vec::<f32>().unwrap(), vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]);
-    }
 }

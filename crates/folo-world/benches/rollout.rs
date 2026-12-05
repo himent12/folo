@@ -17,17 +17,20 @@ fn sync(dev: Device) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_mode(
     label: &str,
     dtype: DType,
     solver: OdeSolver,
     steps: usize,
+    memory_channels: usize,
     use_plans: bool,
     dev: Device,
     iters: usize,
 ) {
     let cfg =
-        WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 });
+        WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 })
+            .with_memory_channels(memory_channels);
     let mut model = FlowWorldModel::new(cfg, &mut Rng::seed(42)).unwrap();
     if dtype != DType::F32 {
         model.to_dtype(dtype).unwrap();
@@ -105,6 +108,7 @@ fn main() {
                 dtype,
                 solver,
                 steps,
+                0,
                 false,
                 dev,
                 iters,
@@ -114,6 +118,36 @@ fn main() {
                 dtype,
                 solver,
                 steps,
+                0,
+                true,
+                dev,
+                iters,
+            );
+        }
+    }
+
+    let mem_cfg =
+        WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 })
+            .with_memory_channels(64);
+    let mem_params = FlowWorldModel::new(mem_cfg, &mut Rng::seed(0)).unwrap().num_parameters();
+    println!(
+        "\n=== folo-world-n + SpatialMemoryCell(64ch) @ 64x64 (context=4, {mem_params} params, +{} params) ===",
+        mem_params - params
+    );
+    println!("{:-<92}", "");
+    for (dtype_name, dtype) in [("F32", DType::F32), ("F16", DType::F16)] {
+        if dtype == DType::F16 && !ctx.caps().shader_f16 {
+            continue;
+        }
+        for (solver_name, solver, steps) in
+            [("1-step Euler", OdeSolver::Euler, 1), ("3-step Euler", OdeSolver::Euler, 3)]
+        {
+            bench_mode(
+                &format!("{dtype_name} {solver_name} mem=64 (ForwardPlans)"),
+                dtype,
+                solver,
+                steps,
+                64,
                 true,
                 dev,
                 iters,

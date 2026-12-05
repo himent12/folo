@@ -143,19 +143,43 @@ pub struct SampleOutput {
     pub reward: Option<Tensor>,
     /// Optional 2-class done logits `[B, 2]` from the final conditioned evaluation.
     pub done_logits: Option<Tensor>,
+    /// Optional updated recurrent spatial memory state `[B, C_mem, H_b, W_b]` from the final
+    /// conditioned evaluation (all ODE substeps read the same incoming `h_{t-1}` so memory advances
+    /// exactly once per environment step).
+    pub memory: Option<Tensor>,
 }
 
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident
 /// Gaussian noise `z0` (`[B, C_z, H_z, W_z]`).
 ///
-/// Performs **zero host-to-device uploads**: timestep scalars `t_k`, context noise `tau`, and optional CFG
-/// null actions are filled purely via device kernels (`Tensor::full_with` / `Tensor::zeros_with`), making
-/// the entire multi-step integration directly recordable inside a single [`folo_gpu::ForwardPlans::run_many`].
+/// Delegates to [`sample_next_frame_from_noise_with_memory`] with `memory = None`.
 pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
     model: &W,
     context: &Tensor,
     action: &Tensor,
     z0: &Tensor,
+    cfg: &SampleConfig,
+) -> Result<SampleOutput> {
+    sample_next_frame_from_noise_with_memory(model, context, action, z0, None, cfg)
+}
+
+/// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident
+/// Gaussian noise `z0` (`[B, C_z, H_z, W_z]`) and optional incoming recurrent spatial memory `memory`
+/// (`h_{t-1}`).
+///
+/// Every ODE substep reads the same incoming `memory` (`h_{t-1}`), and only the final conditioned
+/// evaluation's [`VelocityOutput::memory_out`] is returned as [`SampleOutput::memory`] (`h_t`), so
+/// recurrent state advances exactly once per environment step regardless of `cfg.num_steps` or solver.
+///
+/// Performs **zero host-to-device uploads**: timestep scalars `t_k`, context noise `tau`, and optional CFG
+/// null actions are filled purely via device kernels (`Tensor::full_with` / `Tensor::zeros_with`), making
+/// the entire multi-step integration directly recordable inside a single [`folo_gpu::ForwardPlans::run_many`].
+pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
+    model: &W,
+    context: &Tensor,
+    action: &Tensor,
+    z0: &Tensor,
+    memory: Option<&Tensor>,
     cfg: &SampleConfig,
 ) -> Result<SampleOutput> {
     cfg.validate()?;
@@ -205,6 +229,7 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
     let mut x = z0.clone();
     let mut last_reward = None;
     let mut last_done = None;
+    let mut last_memory = None;
 
     for step in 0..cfg.num_steps {
         let t0 = (step as f32) * dt;
@@ -220,11 +245,13 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
                     &tau,
                     action,
                     null_action.as_ref(),
+                    memory,
                     cfg.cfg_scale,
                 )?;
                 x = x.add(&out.velocity.mul_scalar(dt)?)?;
                 last_reward = out.reward;
                 last_done = out.done_logits;
+                last_memory = out.memory_out;
             }
             OdeSolver::Midpoint => {
                 let out1 = eval_velocity(
@@ -235,6 +262,7 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
                     &tau,
                     action,
                     null_action.as_ref(),
+                    memory,
                     cfg.cfg_scale,
                 )?;
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
@@ -247,11 +275,13 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
                     &tau,
                     action,
                     null_action.as_ref(),
+                    memory,
                     cfg.cfg_scale,
                 )?;
                 x = x.add(&out2.velocity.mul_scalar(dt)?)?;
                 last_reward = out2.reward;
                 last_done = out2.done_logits;
+                last_memory = out2.memory_out;
             }
             OdeSolver::Heun => {
                 let out1 = eval_velocity(
@@ -262,6 +292,7 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
                     &tau,
                     action,
                     null_action.as_ref(),
+                    memory,
                     cfg.cfg_scale,
                 )?;
                 let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
@@ -276,17 +307,20 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
                         &tau,
                         action,
                         null_action.as_ref(),
+                        memory,
                         cfg.cfg_scale,
                     )?;
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
                     x = x.add(&v_avg)?;
                     last_reward = out2.reward;
                     last_done = out2.done_logits;
+                    last_memory = out2.memory_out;
                 } else {
                     // Final Heun step finishes at t = 1 via explicit Euler (standard EDM Alg. 1).
                     x = x_pred;
                     last_reward = out1.reward;
                     last_done = out1.done_logits;
+                    last_memory = out1.memory_out;
                 }
             }
         }
@@ -294,7 +328,7 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
 
     let should_clamp = cfg.clamp_output && model.codec().is_pixel_identity();
     let (frame, raw_frame) = if should_clamp { (x.clamp(-1.0, 1.0)?, x) } else { (x.clone(), x) };
-    Ok(SampleOutput { frame, raw_frame, reward: last_reward, done_logits: last_done })
+    Ok(SampleOutput { frame, raw_frame, reward: last_reward, done_logits: last_done, memory: last_memory })
 }
 
 /// Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`) and
@@ -303,6 +337,19 @@ pub fn sample_next_frame<W: WorldModel + ?Sized>(
     model: &W,
     context: &Tensor,
     action: &Tensor,
+    cfg: &SampleConfig,
+    rng: &mut Rng,
+) -> Result<SampleOutput> {
+    sample_next_frame_with_memory(model, context, action, None, cfg, rng)
+}
+
+/// Sample the next frame with optional incoming recurrent memory `memory` using on-device Philox
+/// Gaussian noise (`Tensor::randn_on`) and [`sample_next_frame_from_noise_with_memory`].
+pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
+    model: &W,
+    context: &Tensor,
+    action: &Tensor,
+    memory: Option<&Tensor>,
     cfg: &SampleConfig,
     rng: &mut Rng,
 ) -> Result<SampleOutput> {
@@ -315,7 +362,7 @@ pub fn sample_next_frame<W: WorldModel + ?Sized>(
         ))
     })?;
     let z0 = Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, context.dtype(), context.device(), rng)?;
-    sample_next_frame_from_noise(model, context, action, &z0, cfg)
+    sample_next_frame_from_noise_with_memory(model, context, action, &z0, memory, cfg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,21 +374,27 @@ fn eval_velocity<W: WorldModel + ?Sized>(
     tau: &Tensor,
     action: &Tensor,
     null_action: Option<&Tensor>,
+    memory: Option<&Tensor>,
     cfg_scale: f32,
 ) -> Result<VelocityOutput> {
-    let mut cond = model.predict_velocity(x, context, t, tau, action)?;
+    let mut cond = model.predict_velocity_with_memory(x, context, t, tau, action, memory)?;
     if cond.velocity.dtype() != x.dtype() {
         cond.velocity = cond.velocity.to_dtype(x.dtype())?;
     }
     let Some(null_act) = null_action else {
         return Ok(cond);
     };
-    let mut uncond = model.predict_velocity(x, context, t, tau, null_act)?;
+    let mut uncond = model.predict_velocity_with_memory(x, context, t, tau, null_act, memory)?;
     if uncond.velocity.dtype() != x.dtype() {
         uncond.velocity = uncond.velocity.to_dtype(x.dtype())?;
     }
     let guided = uncond.velocity.add(&cond.velocity.sub(&uncond.velocity)?.mul_scalar(cfg_scale)?)?;
-    Ok(VelocityOutput { velocity: guided, reward: cond.reward, done_logits: cond.done_logits })
+    Ok(VelocityOutput {
+        velocity: guided,
+        reward: cond.reward,
+        done_logits: cond.done_logits,
+        memory_out: cond.memory_out,
+    })
 }
 
 fn make_null_action(
