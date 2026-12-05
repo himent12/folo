@@ -4,6 +4,7 @@
 //! counterfactual branching rollouts via [`RolloutEngine::fork_state`] / [`RolloutEngine::restore_state`].
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -336,6 +337,10 @@ impl WorldSessions {
             };
             let predict_reward = meta.model.predict_reward_done && run.config.predict_reward;
             let predict_done = meta.model.predict_reward_done && run.config.predict_done;
+            let vae_snap = wdir.join("vae.folo");
+            let vae_path = std::fs::symlink_metadata(&vae_snap)
+                .is_ok_and(|m| m.file_type().is_file())
+                .then_some(vae_snap);
             LoadedSessionModel {
                 model_id: world_run_model_id(run_id, is_last),
                 arch: scale_to_arch(meta.model.scale),
@@ -345,6 +350,7 @@ impl WorldSessions {
                 model,
                 meta,
                 vae_id: run.config.vae_id,
+                vae_path,
             }
         } else {
             let mref = self.models.resolve(model_id_arg)?;
@@ -370,6 +376,7 @@ impl WorldSessions {
                 model,
                 meta,
                 vae_id: mref.vae_id,
+                vae_path: mref.vae_path,
             }
         };
 
@@ -398,13 +405,18 @@ impl WorldSessions {
         let device = engine::resolve(device_str)?;
         let sample_cfg = SampleConfig::new(solver, denoise_steps);
         let mut rollout_engine = if loaded.meta.model.latent_space {
-            let vae_id = loaded.vae_id.as_deref().ok_or_else(|| {
-                err_invalid_config(format!(
-                    "latent world model '{}' has no associated `vae_id`",
-                    loaded.model_id
-                ))
-            })?;
-            let vae_path = self.models.resolve_vae_path(vae_id)?;
+            let vae_path = match loaded.vae_path {
+                Some(p) if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) => p,
+                _ => {
+                    let vae_id = loaded.vae_id.as_deref().ok_or_else(|| {
+                        err_invalid_config(format!(
+                            "latent world model '{}' has no associated `vae_id`",
+                            loaded.model_id
+                        ))
+                    })?;
+                    self.models.resolve_vae_path(vae_id)?
+                }
+            };
             let (mut vae, _) = load_world_vae(&vae_path).map_err(world_error)?;
             if vae.weight_dtype() != model.weight_dtype() {
                 vae.to_dtype(model.weight_dtype()).map_err(engine::nn_error)?;
@@ -684,6 +696,7 @@ struct LoadedSessionModel {
     model: FlowWorldModel,
     meta: folo_world::WorldWeightsMeta,
     vae_id: Option<String>,
+    vae_path: Option<PathBuf>,
 }
 
 fn evict_expired_locked(pool: &mut HashMap<String, Arc<Mutex<LiveSession>>>, ttl: Duration) {

@@ -190,6 +190,8 @@ impl MockDataset {
 pub(super) struct MockModelEntry {
     pub model: WorldModel,
     pub env_name: String,
+    pub is_vae: bool,
+    pub vae_config: Option<folo_world::WorldVaeConfig>,
 }
 
 /// Deterministic mock [`WorldStore`] implementation used by [`crate::MockStore`].
@@ -312,6 +314,8 @@ impl MockWorlds {
                     latent_space: false,
                 },
                 env_name: "arena".into(),
+                is_vae: false,
+                vae_config: None,
             },
             MockModelEntry {
                 model: WorldModel {
@@ -339,6 +343,8 @@ impl MockWorlds {
                     latent_space: false,
                 },
                 env_name: "breakout".into(),
+                is_vae: false,
+                vae_config: None,
             },
             MockModelEntry {
                 model: WorldModel {
@@ -366,6 +372,8 @@ impl MockWorlds {
                     latent_space: false,
                 },
                 env_name: "drive".into(),
+                is_vae: false,
+                vae_config: None,
             },
         ];
 
@@ -601,10 +609,14 @@ impl WorldStore for MockWorlds {
         }
         if let Some(ref vae_id) = config.vae_id {
             let vae = self.find_model(vae_id)?;
-            if !vae.model.latent_space {
+            if !vae.is_vae {
                 return Err(err_invalid_config(format!(
-                    "vae_id '{vae_id}' is not a spatial VAE (`world-vae`)"
+                    "vae_id '{vae_id}' refers to a world flow model, not a `{}` spatial VAE",
+                    folo_world::WORLD_VAE_TASK
                 )));
+            }
+            if let Some(ref vae_cfg) = vae.vae_config {
+                crate::world::validate_latent_size(config.resolved_size(), vae_cfg)?;
             }
         }
         if config.name.trim().is_empty() {

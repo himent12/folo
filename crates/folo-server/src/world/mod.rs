@@ -48,6 +48,9 @@ pub struct RegisterWorldModel {
     pub name: Option<String>,
     /// Path to an existing `.folo` file on disk.
     pub path: String,
+    /// Optional spatial VAE model id to associate with a standalone latent world model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vae_id: Option<String>,
 }
 
 /// Filter and pagination of `GET /api/world/datasets/{id}/episodes`.

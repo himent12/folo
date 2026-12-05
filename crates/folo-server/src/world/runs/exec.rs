@@ -108,7 +108,19 @@ impl WorldRuns {
             SequenceAugmentConfig::default()
         };
 
-        let loaded_vae = if let Some(ref vp) = vae_path {
+        let run_vae = entry.dir.join("weights").join("vae.folo");
+        let effective_vae_path = if std::fs::symlink_metadata(&run_vae).is_ok_and(|m| m.file_type().is_file())
+        {
+            Some(run_vae)
+        } else if let Some(vp) = vae_path {
+            Some(vp)
+        } else if let Some(ref vae_id) = cfg.vae_id {
+            Some(self.resolve_vae(vae_id)?.0)
+        } else {
+            None
+        };
+
+        let loaded_vae = if let Some(ref vp) = effective_vae_path {
             let (vae, vae_meta) = load_world_vae(vp).map_err(world_error)?;
             validate_latent_size(target_size, &vae_meta.vae)?;
             model_cfg = model_cfg.with_latent_channels(vae.latent_channels());
@@ -205,7 +217,7 @@ impl WorldRuns {
 
         let entry_cb = entry.clone();
         let val_for_samples = val_split_arc.clone();
-        let vae_for_samples = vae_path.clone();
+        let vae_for_samples = effective_vae_path.clone();
         let total_epochs = cfg.epochs;
         let run_seed = cfg.seed;
         let trainer = match loaded_vae {
@@ -342,9 +354,14 @@ fn generate_epoch_sample(
     let seed = run_seed ^ epoch as u64;
 
     if meta.model.latent_space {
-        let vp = vae_path.ok_or_else(|| {
-            Error::internal(format!("latent run {} missing vae_path for epoch sample", entry.id))
-        })?;
+        let local_vae = wdir.join("vae.folo");
+        let vp = if std::fs::symlink_metadata(&local_vae).is_ok_and(|m| m.file_type().is_file()) {
+            local_vae.as_path()
+        } else {
+            vae_path.ok_or_else(|| {
+                Error::internal(format!("latent run {} missing vae_path for epoch sample", entry.id))
+            })?
+        };
         let (mut vae, _) = load_world_vae(vp).map_err(world_error)?;
         if vae.weight_dtype() != model.weight_dtype() {
             vae.to_dtype(model.weight_dtype()).map_err(engine::nn_error)?;

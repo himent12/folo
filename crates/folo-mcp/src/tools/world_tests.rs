@@ -661,3 +661,101 @@ async fn world_train_knobs_and_checkpoint_session_open_flow() {
 
     store.shutdown();
 }
+
+#[tokio::test]
+async fn world_latent_vae_train_summary_and_checkpoint_session() {
+    let home = TestDir::new("mcp-world-latent");
+    let store = Arc::new(
+        folo_server::RealStore::open(home.path().to_path_buf()).device("cpu").tiny_world_scale(true),
+    );
+    let server = real_mcp(&store, home.path(), false);
+
+    // 1. Save & register a tiny WorldVae, then check its `world_models` summary text.
+    let vae_cfg = folo_world::WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
+    let vae = folo_world::WorldVae::new(vae_cfg, &mut folo_core::rng::Rng::seed(17)).unwrap();
+    let vae_meta = folo_world::WorldVaeMeta::from_model(&vae).unwrap();
+    let vae_src = home.join("mcp-tiny-vae.folo");
+    folo_world::save_world_vae(&vae_src, &vae, &vae_meta, None).unwrap();
+    let vae_model = store
+        .worlds()
+        .unwrap()
+        .register_model(folo_server::world::RegisterWorldModel {
+            name: Some("mcp-vae".into()),
+            path: vae_src.to_string_lossy().into_owned(),
+            vae_id: None,
+        })
+        .unwrap();
+
+    let vae_inspect = call_raw(&server, "world_models", json!({ "model_id": vae_model.id })).await.unwrap();
+    assert!(
+        vae_inspect.summary.contains("world-vae (spatial codec)"),
+        "expected world-vae summary, got: {}",
+        vae_inspect.summary
+    );
+
+    // 2. Create a 32x32 synthetic dataset and train a 1-epoch latent world run via `world_train` with `vae_id`.
+    let ds = call_ok(
+        &server,
+        "world_synth",
+        json!({
+            "env": "arena",
+            "name": "mcp-latent-arena",
+            "episodes": 3,
+            "steps": 5,
+            "resolution": 32,
+            "val_fraction": 0.34,
+            "seed": 19
+        }),
+    )
+    .await;
+    let ds_id = ds["id"].as_str().unwrap().to_string();
+
+    let tr = call_ok(
+        &server,
+        "world_train",
+        json!({
+            "dataset_id": ds_id,
+            "name": "mcp-latent-run",
+            "epochs": 1,
+            "batch": 4,
+            "imgsz": 32,
+            "context_frames": 2,
+            "rollout_horizon": 2,
+            "denoise_steps": 1,
+            "device": "cpu",
+            "vae_id": vae_model.id,
+            "wait": true,
+            "wait_seconds": 50
+        }),
+    )
+    .await;
+    assert_eq!(tr["status"], "completed", "latent world_train failed: {tr}");
+    let run_id = tr["run_id"].as_str().unwrap().to_string();
+    let run_info = call_ok(&server, "world_runs", json!({ "run_id": run_id })).await;
+    assert_eq!(run_info["run"]["config"]["vae_id"], vae_model.id);
+
+    // 3. Open a latent session from `run_id` + `checkpoint: "last"` and step it.
+    let open = call_raw(
+        &server,
+        "world_session_open",
+        json!({
+            "run_id": run_id,
+            "checkpoint": "last",
+            "init": { "kind": "env_seed", "env": "arena", "seed": 21 },
+            "denoise_steps": 1,
+            "include_image": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert_png_image_blocks(&open.links, 1);
+    assert_eq!(open.value["session"]["latent_space"], true);
+    let sid = open.value["session_id"].as_str().unwrap().to_string();
+
+    let step =
+        call_ok(&server, "world_step", json!({ "session_id": sid, "action": 1, "denoise_steps": 1 })).await;
+    assert_eq!(step["step"], 1);
+    call_ok(&server, "world_session_open", json!({ "close_session_id": sid })).await;
+
+    store.shutdown();
+}

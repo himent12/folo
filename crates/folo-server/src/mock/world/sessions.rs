@@ -263,9 +263,18 @@ impl MockWorlds {
                     latent_space: run.config.vae_id.is_some(),
                 },
                 env_name: ds.env_name,
+                is_vae: false,
+                vae_config: None,
             }
         } else {
-            self.find_model(model_id_arg)?
+            let entry = self.find_model(model_id_arg)?;
+            if entry.is_vae {
+                return Err(err_invalid_config(format!(
+                    "model '{model_id_arg}' is a `{}` spatial VAE, not a runnable world model",
+                    folo_world::WORLD_VAE_TASK
+                )));
+            }
+            entry
         };
         let solver = match req.solver {
             Some(s) => {

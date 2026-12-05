@@ -14,9 +14,12 @@ use folo_data::world::{
     ActionSpace, FrameCodec, WORLD_FORMAT_VERSION, WorldManifest, WorldSplits, WorldStorage,
 };
 use folo_server::api::*;
-use folo_server::{RealStore, Store};
+use folo_server::{MockStore, RealStore, Store};
 use folo_test_support::TestDir;
-use folo_world::{WorldVae, WorldVaeConfig, WorldVaeMeta, load_world_vae_from_bytes, save_world_vae};
+use folo_world::{
+    OdeSolver, WorldActionConfig, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig, WorldVaeMeta,
+    WorldWeightsMeta, load_world_vae_from_bytes, save_world_vae,
+};
 use serde_json::json;
 
 use super::common::{Http, hdr, wait_async};
@@ -392,6 +395,316 @@ async fn world_vae_registration_latent_training_eval_and_sessions() {
         c.post_ok(&format!("/api/world/sessions/{}/reset", sess.id), json!({ "format": "none" })).await;
     assert_eq!(reset.step, 0);
     c.del(&format!("/api/world/sessions/{}", sess.id)).await;
+
+    store.shutdown();
+}
+
+/// Writes a syntactically valid safetensors `.folo` container with `meta` and zero tensors.
+fn write_empty_tensors_folo(path: &Path, meta: serde_json::Value) {
+    let header_json = serde_json::json!({ "__metadata__": meta }).to_string();
+    let mut bytes = Vec::with_capacity(8 + header_json.len());
+    bytes.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(header_json.as_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn world_model_register_negative_cases_duplicate_names_and_mock_parity() {
+    let dir = TestDir::new("world-model-register-neg");
+    let store = Arc::new(RealStore::open(dir.to_path_buf()).device("cpu").tiny_world_scale(true));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    // 1. Relative path -> 400 invalid_body.
+    c.err_post("/api/world/models", json!({ "path": "relative/model.folo" }), 400, "invalid_body").await;
+
+    // 2. Non-world `.folo` (e.g. folo.task = "detect") -> 422 invalid_weights.
+    let detect_file = dir.join("detect-only.folo");
+    write_empty_tensors_folo(
+        &detect_file,
+        json!({ "folo.format": "1", "folo.task": "detect", "folo.kind": "weights" }),
+    );
+    c.err_post("/api/world/models", json!({ "path": detect_file.to_string_lossy() }), 422, "invalid_weights")
+        .await;
+
+    // 3. Empty-tensor `world-vae` file -> 422 invalid_weights.
+    let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
+    let vae_meta = WorldVaeMeta::new(vae_cfg.clone()).unwrap();
+    let empty_vae = dir.join("empty-vae.folo");
+    write_empty_tensors_folo(
+        &empty_vae,
+        json!({
+            "folo.format": "1",
+            "folo.task": "world-vae",
+            "folo.kind": "weights",
+            "folo.arch": vae_cfg.arch_name(),
+            "folo.config": serde_json::to_string(&vae_meta).unwrap()
+        }),
+    );
+    c.err_post("/api/world/models", json!({ "path": empty_vae.to_string_lossy() }), 422, "invalid_weights")
+        .await;
+
+    // 4. Empty-tensor `world` file -> 422 invalid_weights.
+    let wcfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 5 },
+    );
+    let wmeta = WorldWeightsMeta::new(wcfg, OdeSolver::Euler, 2, None).unwrap();
+    let empty_world = dir.join("empty-world.folo");
+    write_empty_tensors_folo(
+        &empty_world,
+        json!({
+            "folo.format": "1",
+            "folo.task": "world",
+            "folo.kind": "weights",
+            "folo.arch": "tiny-test",
+            "folo.config": serde_json::to_string(&wmeta).unwrap()
+        }),
+    );
+    c.err_post("/api/world/models", json!({ "path": empty_world.to_string_lossy() }), 422, "invalid_weights")
+        .await;
+
+    // 5. Duplicate name produces `-2` suffix without overwriting the first model.
+    let vae = WorldVae::new(vae_cfg, &mut Rng::seed(29)).unwrap();
+    let vae_src = dir.join("dup-vae-src.folo");
+    save_world_vae(&vae_src, &vae, &vae_meta, None).unwrap();
+
+    let first: WorldModel =
+        c.created("/api/world/models", json!({ "name": "dup-vae", "path": vae_src.to_string_lossy() })).await;
+    let second: WorldModel =
+        c.created("/api/world/models", json!({ "name": "dup-vae", "path": vae_src.to_string_lossy() })).await;
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.name, "dup-vae");
+    assert_eq!(second.name, "dup-vae-2");
+    assert!(second.path.as_deref().unwrap().ends_with("dup-vae-2.folo"));
+
+    // 6. MockStore parity: default stem naming, invalid_weights on empty tensors, VAE rejection in eval/session,
+    // latent grid validation, and 409 world_run_active on deleting a VAE in use by an active mock run.
+    let mock_store = Arc::new(MockStore::new());
+    let mc = Http::from_store(mock_store as Arc<dyn Store>);
+    mc.err_post("/api/world/models", json!({ "path": empty_vae.to_string_lossy() }), 422, "invalid_weights")
+        .await;
+    let mock_vae: WorldModel =
+        mc.created("/api/world/models", json!({ "path": vae_src.to_string_lossy() })).await;
+    assert_eq!(mock_vae.name, "dup-vae-src");
+    assert!(mock_vae.latent_space);
+    mc.err_post(&format!("/api/world/models/{}/eval", mock_vae.id), json!({}), 400, "invalid_config").await;
+    mc.err_post(
+        "/api/world/sessions",
+        json!({ "model_id": mock_vae.id, "init": { "kind": "env_seed", "env": "arena", "seed": 1 } }),
+        400,
+        "invalid_config",
+    )
+    .await;
+    mc.err_post(
+        "/api/world/runs",
+        json!({ "dataset_id": "wds_arena", "vae_id": mock_vae.id, "imgsz": 24, "device": "cpu" }),
+        400,
+        "invalid_config",
+    )
+    .await;
+    let mock_run: WorldRun = mc
+        .created(
+            "/api/world/runs",
+            json!({
+                "dataset_id": "wds_arena",
+                "name": "mock-latent-active",
+                "epochs": 50,
+                "imgsz": 32,
+                "device": "cpu",
+                "vae_id": mock_vae.id
+            }),
+        )
+        .await;
+    mc.err_del(&format!("/api/world/models/{}", mock_vae.id), 409, "world_run_active").await;
+    let _: WorldRun = mc.post_empty(&format!("/api/world/runs/{}/stop", mock_run.id)).await;
+    wait_async("mock latent run stop", Duration::from_secs(15), || async {
+        let r: WorldRun = mc.get(&format!("/api/world/runs/{}", mock_run.id)).await;
+        (!r.status.is_active()).then_some(r)
+    })
+    .await;
+    mc.del(&format!("/api/world/models/{}", mock_vae.id)).await;
+
+    store.shutdown();
+}
+
+#[tokio::test]
+async fn world_vae_delete_protection_snapshot_and_export_lifecycle() {
+    let dir = TestDir::new("world-vae-lifecycle");
+    let store = Arc::new(RealStore::open(dir.to_path_buf()).device("cpu").tiny_world_scale(true));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    // 1. Register a tiny WorldVae and export it to F16.
+    let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
+    let vae = WorldVae::new(vae_cfg, &mut Rng::seed(41)).unwrap();
+    let vae_meta = WorldVaeMeta::from_model(&vae).unwrap();
+    let vae_src = dir.join("lifecycle-vae.folo");
+    save_world_vae(&vae_src, &vae, &vae_meta, None).unwrap();
+
+    let vae_model: WorldModel = c
+        .created("/api/world/models", json!({ "name": "life-vae", "path": vae_src.to_string_lossy() }))
+        .await;
+
+    let vae_f16: WorldExportResult = c
+        .post_ok(&format!("/api/world/models/{}/export", vae_model.id), json!({ "format": "folo-f16" }))
+        .await;
+    assert_eq!(vae_f16.format, WorldExportFormat::FoloF16);
+    assert!(vae_f16.bytes > 0);
+    let exported_vae_bytes = std::fs::read(&vae_f16.path).unwrap();
+    let (_, exported_vae_meta) = load_world_vae_from_bytes(exported_vae_bytes).unwrap();
+    assert_eq!(exported_vae_meta.vae.downsample, 4);
+    assert_eq!(exported_vae_meta.vae.latent_channels, 4);
+
+    // 2. Train a 1-epoch latent world run so we get a completed latent model + `<run_dir>/weights/vae.folo`.
+    let ds: WorldDataset = c
+        .created(
+            "/api/world/datasets/synthetic",
+            json!({
+                "name": "life-arena",
+                "env": "arena",
+                "episodes": 3,
+                "steps": 5,
+                "resolution": 32,
+                "val_fraction": 0.34,
+                "seed": 43
+            }),
+        )
+        .await;
+    let done_run: WorldRun = {
+        let r: WorldRun = c
+            .created(
+                "/api/world/runs",
+                json!({
+                    "dataset_id": ds.id,
+                    "name": "life-latent-1ep",
+                    "epochs": 1,
+                    "batch": 4,
+                    "imgsz": 32,
+                    "context_frames": 2,
+                    "rollout_horizon": 2,
+                    "denoise_steps": 1,
+                    "device": "cpu",
+                    "vae_id": vae_model.id
+                }),
+            )
+            .await;
+        wait_async("latent 1ep complete", Duration::from_secs(60), || async {
+            let cur: WorldRun = c.get(&format!("/api/world/runs/{}", r.id)).await;
+            (!cur.status.is_active()).then_some(cur)
+        })
+        .await
+    };
+    assert_eq!(done_run.status, RunStatus::Completed, "latent run failed: {:?}", done_run.error);
+    let model_id = done_run.model_id.expect("completed latent run must produce model_id");
+    assert!(
+        dir.join("world").join("runs").join(&done_run.id).join("weights").join("vae.folo").is_file(),
+        "run must snapshot weights/vae.folo"
+    );
+
+    // 3. Start an active latent run referencing `vae_model.id` -> DELETE returns 409 world_run_active.
+    let active_run: WorldRun = c
+        .created(
+            "/api/world/runs",
+            json!({
+                "dataset_id": ds.id,
+                "name": "life-latent-active",
+                "epochs": 50,
+                "batch": 2,
+                "imgsz": 32,
+                "context_frames": 2,
+                "rollout_horizon": 1,
+                "denoise_steps": 1,
+                "device": "cpu",
+                "vae_id": vae_model.id
+            }),
+        )
+        .await;
+    c.err_del(&format!("/api/world/models/{}", vae_model.id), 409, "world_run_active").await;
+    let _: WorldRun = c.post_empty(&format!("/api/world/runs/{}/stop", active_run.id)).await;
+    wait_async("active latent stop", Duration::from_secs(30), || async {
+        let cur: WorldRun = c.get(&format!("/api/world/runs/{}", active_run.id)).await;
+        (!cur.status.is_active()).then_some(cur)
+    })
+    .await;
+
+    // 4. Now DELETE original standalone VAE succeeds -> completed latent model STILL evaluates & opens a session!
+    c.del(&format!("/api/world/models/{}", vae_model.id)).await;
+    let eval_after_del: WorldEvalReport = c
+        .post_ok(
+            &format!("/api/world/models/{model_id}/eval"),
+            json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": 7 }),
+        )
+        .await;
+    assert_eq!(eval_after_del.rollout.len(), 2);
+
+    let sess_after_del: WorldSession = c
+        .created(
+            "/api/world/sessions",
+            json!({
+                "model_id": model_id,
+                "init": { "kind": "env_seed", "env": "arena", "seed": 8 },
+                "denoise_steps": 1,
+                "format": "base64"
+            }),
+        )
+        .await;
+    assert!(sess_after_del.latent_space);
+    let step_after_del: WorldStepResponse = c
+        .post_ok(
+            &format!("/api/world/sessions/{}/step", sess_after_del.id),
+            json!({ "action": 1, "denoise_steps": 1, "format": "none" }),
+        )
+        .await;
+    assert_eq!(step_after_del.step, 1);
+    c.del(&format!("/api/world/sessions/{}", sess_after_del.id)).await;
+
+    // 5. Export the completed latent world model -> exported standalone latent model evaluates & opens a session!
+    let exported: WorldExportResult =
+        c.post_ok(&format!("/api/world/models/{model_id}/export"), json!({ "format": "folo-f16" })).await;
+    assert_eq!(exported.format, WorldExportFormat::FoloF16);
+    assert!(exported.bytes > 0);
+
+    let models: WorldModelList = c.get("/api/world/models").await;
+    let exported_model = models
+        .models
+        .iter()
+        .find(|m| m.path.as_deref() == Some(exported.path.as_str()))
+        .expect("exported latent world model must appear in GET /api/world/models");
+    assert!(exported_model.latent_space);
+    assert_eq!(exported_model.precision, Some(ModelPrecision::F16));
+
+    let exp_eval: WorldEvalReport = c
+        .post_ok(
+            &format!("/api/world/models/{}/eval", exported_model.id),
+            json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": 11 }),
+        )
+        .await;
+    assert_eq!(exp_eval.rollout.len(), 2);
+
+    let exp_sess: WorldSession = c
+        .created(
+            "/api/world/sessions",
+            json!({
+                "model_id": exported_model.id,
+                "init": { "kind": "env_seed", "env": "arena", "seed": 12 },
+                "denoise_steps": 1,
+                "format": "base64"
+            }),
+        )
+        .await;
+    assert!(exp_sess.latent_space);
+    let exp_step: WorldStepResponse = c
+        .post_ok(
+            &format!("/api/world/sessions/{}/step", exp_sess.id),
+            json!({ "action": 2, "denoise_steps": 1, "format": "none" }),
+        )
+        .await;
+    assert_eq!(exp_step.step, 1);
+    c.del(&format!("/api/world/sessions/{}", exp_sess.id)).await;
+
+    // Deleting the exported standalone model removes it cleanly.
+    c.del(&format!("/api/world/models/{}", exported_model.id)).await;
 
     store.shutdown();
 }

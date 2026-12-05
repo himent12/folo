@@ -381,15 +381,19 @@ impl Inner {
         let offset = a.offset.unwrap_or(0);
         if let Some(id) = a.model_id {
             let model = self.blocking(move |s| s.worlds()?.get_model(&id)).await?;
-            let summary = format!(
-                "{} ({}): {}, {}px, ctx {}, {} steps",
-                short(&model.name, 40),
-                model.id,
-                model.arch.as_str(),
-                model.imgsz,
-                model.context_frames,
-                model.denoise_steps
-            );
+            let summary = if model.imgsz == 0 && model.latent_space {
+                format!("{} ({}): world-vae (spatial codec)", short(&model.name, 40), model.id)
+            } else {
+                format!(
+                    "{} ({}): {}, {}px, ctx {}, {} steps",
+                    short(&model.name, 40),
+                    model.id,
+                    model.arch.as_str(),
+                    model.imgsz,
+                    model.context_frames,
+                    model.denoise_steps
+                )
+            };
             return out(&WorldModelsResult { models: None, total: None, model: Some(model) }, summary);
         }
         let all = self.blocking(|s| s.worlds()?.list_models()).await?;

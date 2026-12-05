@@ -28,5 +28,7 @@ http.workspace = true
 folo-client.workspace = true
 
 [dev-dependencies]
+folo-core.workspace = true
 folo-test-support.workspace = true
+folo-world.workspace = true
 jsonschema.workspace = true
