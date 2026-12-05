@@ -9,6 +9,7 @@ mod ledger;
 mod reaper;
 mod state;
 mod worker;
+mod world;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use folo_api::{
-    CloudConnection, CloudInstance, CloudOffer, CloudOfferList, CloudProvider, Compute, ConnectCloud,
-    MAX_MAX_HOURS, MIN_MAX_HOURS, RunStatus,
+    CloudConnection, CloudInstance, CloudOffer, CloudOfferList, CloudPhase, CloudProvider, Compute,
+    ConnectCloud, MAX_MAX_HOURS, MIN_MAX_HOURS, RunCloud, RunStatus,
 };
 use folo_cloud::{Provider, Values};
 
@@ -32,6 +33,7 @@ pub(crate) use connections::{not_found as connection_not_found, redact};
 pub(crate) use executor::{Job, Mode};
 pub use ledger::KEEP_ENDED;
 pub(crate) use ledger::not_found as instance_not_found;
+pub(crate) use world::WorldJob;
 
 /// Offers cache TTL (`?refresh=true` bypasses).
 pub const OFFERS_TTL: Duration = Duration::from_secs(60);
@@ -186,7 +188,9 @@ impl Core {
             .into_iter()
             .filter(|i| i.connection_id == id && i.status.is_alive())
             .count();
-        let runs = active_runs(&self.data_dir.join("runs"), id);
+        let mut runs = active_runs(&self.data_dir.join("runs"), id);
+        runs.extend(active_runs(&self.data_dir.join("world").join("runs"), id));
+        runs.sort();
         if live == 0 && runs.is_empty() {
             return Ok(());
         }
@@ -344,6 +348,14 @@ impl Cloud {
         Ok(())
     }
 
+    pub(crate) fn start_world(&self, job: WorldJob) -> Result<()> {
+        let lock = files::try_lock_run_io(job.entry.dir(), job.entry.id())?;
+        let handle = world::spawn(self.core.clone(), job, lock)
+            .map_err(|e| Error::internal(format!("could not start the cloud world run's thread: {e}")))?;
+        self.track_thread(handle);
+        Ok(())
+    }
+
     pub(crate) fn recover_and_reap(&self, runs: &crate::runs::Runs) {
         for entry in runs.entries() {
             let run = entry.run();
@@ -438,6 +450,24 @@ pub(crate) fn find_offer(offers: Vec<CloudOffer>, compute: &Compute) -> Result<C
         );
         Error::not_found("offer", &compute.offer_id).hint(hint)
     })
+}
+
+pub(crate) fn run_cloud(compute: &Compute, connected: &Connected, offer: CloudOffer) -> RunCloud {
+    let info = connected.provider.info();
+    RunCloud {
+        connection_id: compute.connection_id.clone(),
+        provider: info.id,
+        offer,
+        instance_id: None,
+        phase: if info.provisions { CloudPhase::Provisioning } else { CloudPhase::Booting },
+        progress: None,
+        max_hours: compute.max_hours,
+        deadline: None,
+        cost_usd: None,
+        synced: None,
+        ended_in: None,
+        unanswered_since: None,
+    }
 }
 
 pub(crate) fn check_device(config: &folo_api::TrainConfig) -> Result<()> {

@@ -150,6 +150,10 @@ impl MockWorldSession {
             step: self.step,
             created: self.created.clone(),
             frame: self.frame_meta(self.step, &self.current_key, &self.current_png, format),
+            width: Some(self.resolution),
+            height: Some(self.resolution),
+            memory_channels: 0,
+            latent_space: false,
         }
     }
 }

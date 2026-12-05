@@ -3,13 +3,16 @@
 use std::path::Path;
 
 use axum::http::StatusCode;
-use folo_api::{Dataset, Model, UploadKind, Uploaded};
+use folo_api::{
+    Dataset, Model, RegisterWorldDataset, UploadKind, Uploaded, WorldDataset, WorldDatasetFormat,
+};
 
 use crate::error::{Error, Result};
 use crate::models::file_model_id;
 use crate::store::{WeightsFormat, weights_file_name};
 use crate::uploads::Finished;
-use crate::util::slug;
+use crate::util::{claim_dir, fnv1a, slug};
+use crate::world::WorldStore as _;
 
 use super::RealStore;
 use super::datasets::Naming;
@@ -27,7 +30,11 @@ impl RealStore {
                 {
                     return None;
                 }
-                Some(Uploaded { dataset: Some(Self::meta(&e.reg(), Some(&idx))), model: None })
+                Some(Uploaded {
+                    dataset: Some(Self::meta(&e.reg(), Some(&idx))),
+                    model: None,
+                    world_dataset: None,
+                })
             }
             UploadKind::Model => {
                 let m = self.model(&known.id).ok()?;
@@ -38,9 +45,37 @@ impl RealStore {
                 {
                     return None;
                 }
-                Some(Uploaded { dataset: None, model: Some(m.model) })
+                Some(Uploaded { dataset: None, model: Some(m.model), world_dataset: None })
+            }
+            UploadKind::WorldDataset => {
+                let wd = self.worlds.get_dataset(&known.id).ok()?;
+                if known
+                    .content
+                    .as_deref()
+                    .is_some_and(|exp| world_dataset_content_tag(Path::new(&wd.path)).as_deref() != Some(exp))
+                {
+                    return None;
+                }
+                Some(Uploaded { dataset: None, model: None, world_dataset: Some(wd) })
             }
         }
+    }
+
+    pub(super) fn adopt_world_dataset(&self, done: &Finished) -> Result<WorldDataset> {
+        let dir = claim_dir(&self.worlds.root().join("datasets"), &slug(done.name(), "world-dataset"))
+            .map_err(|e| Error::io(format!("creating world dataset dir: {e}")))?;
+        let path = dir.to_string_lossy().into_owned();
+        move_children(done.root(), &dir)
+            .and_then(|()| {
+                self.worlds.register_dataset(RegisterWorldDataset {
+                    path,
+                    name: Some(done.name().to_string()),
+                    format: WorldDatasetFormat::Auto,
+                })
+            })
+            .inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&dir);
+            })
     }
 
     pub(super) fn adopt_dataset(&self, done: &Finished) -> Result<Dataset> {
@@ -101,6 +136,36 @@ pub(super) fn dataset_content_tag(fp: &crate::index::Fingerprint) -> String {
 
 pub(super) fn model_content_tag(path: &Path) -> Option<String> {
     crate::label::dataset::sha256_file(path).ok()
+}
+
+pub(super) fn world_dataset_content_tag(root: &Path) -> Option<String> {
+    let mut files: Vec<(String, u64, u128)> = Vec::new();
+    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+        let md = entry.metadata().ok()?;
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        files.push((rel, md.len(), mtime));
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut total = 0u64;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for (rel, len, mtime) in &files {
+        total = total.saturating_add(*len);
+        hash ^= fnv1a(rel.as_bytes());
+        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ *len;
+        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ (*mtime as u64);
+    }
+    Some(format!("{}:{}:{hash:016x}", files.len(), total))
 }
 
 fn move_children(from: &Path, to: &Path) -> Result<()> {

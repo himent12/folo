@@ -195,6 +195,8 @@ impl Inner {
             }
             let req = CreateWorldSession {
                 model_id,
+                run_id: None,
+                checkpoint: None,
                 init,
                 denoise_steps: a.denoise_steps,
                 solver: a.solver,

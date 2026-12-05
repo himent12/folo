@@ -8,7 +8,7 @@ use super::{
     deserialize_finite_opt_f32, deserialize_finite_opt_f32_vec, serialize_finite_opt_f32,
     serialize_finite_opt_f32_vec,
 };
-use crate::{LogLine, StatusEvent};
+use crate::{LogLine, RunCloud, StatusEvent};
 
 api_structs! {
     /// World training loss components.
@@ -100,6 +100,8 @@ pub enum WorldEvent {
     Sample(WorldSample),
     /// `log`.
     Log(LogLine),
+    /// `cloud`: the world run's [`RunCloud`] after a phase, transfer progress, or cost change.
+    Cloud(Box<RunCloud>),
 }
 
 sse_event!(WorldEvent {
@@ -108,4 +110,5 @@ sse_event!(WorldEvent {
     Epoch(p) => "epoch",
     Sample(p) => "sample",
     Log(p) => "log",
+    Cloud(p) => "cloud",
 });

@@ -80,6 +80,34 @@ impl WorldModels {
     }
 
     pub(crate) fn resolve(&self, id: &str) -> Result<WorldModelRef> {
+        if let Some(rest) = id.strip_prefix("wm_") {
+            let (suffix, is_last) = match rest.strip_suffix("-last") {
+                Some(s) => (s, true),
+                None => (rest, false),
+            };
+            let run_id = format!("wrun_{suffix}");
+            if let Ok(entry) = self.runs.get_entry(&run_id)
+                && !entry.is_deleted()
+            {
+                let run = entry.run();
+                let wdir = entry.dir().join("weights");
+                let path = wdir.join(if is_last { "last.folo" } else { "best.folo" });
+                let name = if is_last { format!("{} (last)", run.name) } else { run.name.clone() };
+                if path.is_file()
+                    && let Some(r) = self.inspect_file(
+                        &path,
+                        id.to_string(),
+                        name,
+                        Some(run.id),
+                        Some(run.config.dataset_id),
+                        run.config.predict_reward,
+                        run.config.predict_done,
+                    )
+                {
+                    return Ok(r);
+                }
+            }
+        }
         self.all_refs().into_iter().find(|r| r.model.id == id).ok_or_else(|| err_model_not_found(id))
     }
 
@@ -440,6 +468,10 @@ impl WorldModels {
             eval,
             precision,
             path: Some(folo_api::json::path(path)),
+            width: Some(meta.model.image_size[0]),
+            height: Some(meta.model.image_size[1]),
+            memory_channels: meta.model.memory_channels as u32,
+            latent_space: meta.model.latent_space,
         };
         Some(WorldModelRef { model, path: path.to_path_buf(), meta })
     }
@@ -489,7 +521,7 @@ fn split_name(split: Split) -> &'static str {
     }
 }
 
-fn fallback_action_space(cfg: &WorldActionConfig) -> WorldActionSpace {
+pub(crate) fn fallback_action_space(cfg: &WorldActionConfig) -> WorldActionSpace {
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
             WorldActionSpace::Discrete { names: (0..num_actions).map(|i| format!("action_{i}")).collect() }

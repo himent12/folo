@@ -173,6 +173,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
             }
             out.record(&val);
         }
+        WorldEvent::Cloud(_) => {}
     });
 
     out.human(format!(

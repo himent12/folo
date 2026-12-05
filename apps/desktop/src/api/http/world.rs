@@ -277,6 +277,16 @@ mod tests {
             seed: 42,
             predict_reward: true,
             predict_done: true,
+            width: None,
+            height: None,
+            memory_channels: 0,
+            bptt_steps: 1,
+            self_forcing_prob: None,
+            terminal_oversample: None,
+            cache_ram: false,
+            flip_augment: false,
+            vae_id: None,
+            compute: None,
         };
         assert_eq!(api.world_create_run(&cfg).unwrap().id, "wrun_1");
         let raw_create = reqs.recv().unwrap();
@@ -342,6 +352,8 @@ mod tests {
         let created = api
             .world_create_session(&CreateWorldSession {
                 model_id: "wm_1".into(),
+                run_id: None,
+                checkpoint: None,
                 init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 42 },
                 denoise_steps: Some(4),
                 solver: Some(WorldOdeSolver::Euler),

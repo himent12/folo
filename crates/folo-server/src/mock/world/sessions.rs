@@ -86,7 +86,7 @@ impl MockSession {
     }
 
     fn format_frame(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
-        format_session_frame(&self.id, self.resolution, index, key, png, format)
+        format_session_frame(&self.id, [self.resolution, self.resolution], index, key, png, format)
     }
 
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
@@ -101,6 +101,10 @@ impl MockSession {
             step: self.step,
             created: self.created.clone(),
             frame: self.format_frame(self.step, &self.current_frame_key, &self.current_png, format),
+            width: Some(self.resolution),
+            height: Some(self.resolution),
+            memory_channels: 0,
+            latent_space: false,
         }
     }
 }
@@ -195,7 +199,78 @@ impl MockWorlds {
             MockSlotGuard { pool: &self.sessions, committed: false }
         };
 
-        let entry = self.find_model(&req.model_id)?;
+        let model_id_arg = req.model_id.trim();
+        let run_id_arg = req.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if model_id_arg.is_empty() && run_id_arg.is_none() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "specify either `model_id` or `run_id`",
+            ));
+        }
+        if !model_id_arg.is_empty() && run_id_arg.is_some() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "specify either `model_id` or `run_id`, not both",
+            ));
+        }
+        if run_id_arg.is_none() && req.checkpoint.is_some() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "`checkpoint` is only valid when `run_id` is specified",
+            ));
+        }
+        if let Some(ref ckpt) = req.checkpoint
+            && !matches!(ckpt.as_str(), "best" | "last")
+        {
+            return Err(err_invalid_config(format!("checkpoint must be `best` or `last`, got `{ckpt}`")));
+        }
+
+        let entry = if let Some(run_id) = run_id_arg {
+            let r = self.find_run(run_id)?;
+            let run = r.state.lock().unwrap_or_else(|p| p.into_inner()).run.clone();
+            if !run.has_checkpoint {
+                return Err(Error::new(
+                    StatusCode::NOT_FOUND,
+                    "world_model_not_found",
+                    format!("world run '{run_id}' has no checkpoint saved yet"),
+                ));
+            }
+            let ds = self.find_dataset(&run.config.dataset_id)?;
+            let is_last = req.checkpoint.as_deref() == Some("last");
+            let [w, h] = run.config.resolved_size();
+            super::MockModelEntry {
+                model: folo_api::WorldModel {
+                    id: crate::world::runs::world_run_model_id(run_id, is_last),
+                    name: run.name,
+                    arch: run.config.arch,
+                    imgsz: w.max(h),
+                    context_frames: run.config.context_frames,
+                    denoise_steps: run.config.denoise_steps,
+                    solver: run.config.solver,
+                    action_space: ds.meta.action_space,
+                    predict_reward: run.config.predict_reward,
+                    predict_done: run.config.predict_done,
+                    params: 3_420_000,
+                    bytes: 13_698_432,
+                    created: run.created,
+                    run_id: Some(run.id),
+                    dataset_id: Some(run.config.dataset_id),
+                    eval: None,
+                    precision: Some(folo_api::ModelPrecision::F32),
+                    path: None,
+                    width: Some(w),
+                    height: Some(h),
+                    memory_channels: run.config.memory_channels,
+                    latent_space: false,
+                },
+                env_name: ds.env_name,
+            }
+        } else {
+            self.find_model(model_id_arg)?
+        };
         let solver = match req.solver {
             Some(s) => {
                 parse_solver(s)?;
@@ -384,7 +459,7 @@ impl MockWorlds {
                 };
                 frames.push(format_session_frame(
                     &session_id,
-                    resolution,
+                    [resolution, resolution],
                     start_step + step_offset as u64 + 1,
                     &key,
                     &png,

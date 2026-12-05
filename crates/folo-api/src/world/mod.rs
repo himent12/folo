@@ -49,6 +49,18 @@ enum_str!(WorldArch [ALL, parse] {
     Unknown => "unknown",
 });
 
+pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+pub(crate) fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_one_u32(v: &u32) -> bool {
+    *v == 1
+}
+
 /// Serialize an optional metric float, collapsing any non-finite value (`±inf`, `NaN`) to `null`.
 pub(crate) fn serialize_finite_opt_f32<S: serde::Serializer>(
     value: &Option<f32>,

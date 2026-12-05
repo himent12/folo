@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{deserialize_finite_opt_f32, serialize_finite_opt_f32};
-use crate::{Optimizer, RunStatus, WorldArch};
+use super::{deserialize_finite_opt_f32, is_false, is_one_u32, is_zero_u32, serialize_finite_opt_f32};
+use crate::{Compute, Optimizer, RunCloud, RunStatus, WorldArch};
 
 defaults! {
     fn default_world_epochs() -> u32 = 50;
@@ -71,6 +71,26 @@ api_structs! {
             "Train an auxiliary reward prediction head.",
         #[serde(default)] pub predict_done: bool =>
             "Train an auxiliary terminal (`done`) prediction head.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub width: Option<u32> =>
+            "Frame width in pixels (divisible by 8, `>= 8`); absent falls back to `imgsz`.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub height: Option<u32> =>
+            "Frame height in pixels (divisible by 8, `>= 8`); absent falls back to `imgsz`.",
+        #[serde(default, skip_serializing_if = "is_zero_u32")] pub memory_channels: u32 =>
+            "Recurrent spatial bottleneck memory channels (`0` disables recurrent memory).",
+        #[serde(default = "crate::default_one_u32", skip_serializing_if = "is_one_u32")] pub bptt_steps: u32 =>
+            "Truncated BPTT rollout steps per training batch (`>= 1`, default `1`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub self_forcing_prob: Option<f32> =>
+            "Self-Forcing context substitution probability in `[0, 1]`; absent uses the trainer default.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub terminal_oversample: Option<u32> =>
+            "Oversampling repeat factor (`1..=64`) for terminal (`done`) transitions; absent uses the trainer default.",
+        #[serde(default, skip_serializing_if = "is_false")] pub cache_ram: bool =>
+            "Cache resized training episodes in RAM under the process-wide 80% memory budget.",
+        #[serde(default, skip_serializing_if = "is_false")] pub flip_augment: bool =>
+            "Enable horizontal-flip sequence augmentation when supported.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub vae_id: Option<String> =>
+            "Optional trained spatial VAE codec id for latent-space world training.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub compute: Option<Compute> =>
+            "Train on a cloud connection instead of this machine (docs/CLOUD.md); `null` or missing trains locally on `device`.",
     }
     /// The best validation epoch of a [`WorldRun`].
     [Copy]
@@ -105,5 +125,18 @@ api_structs! {
             "1-based place in the queue while waiting, else `null`.",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub dataset_name: Option<String> =>
             "Snapshot of the dataset name when the run was created.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub cloud: Option<RunCloud> =>
+            "Where a cloud world run (`config.compute`) executes and how far it is; absent for local runs.",
+        #[serde(default, skip_serializing_if = "is_false")] pub has_checkpoint: bool =>
+            "True once `weights/last.folo` or `weights/best.folo` exists on disk for mid-run session play.",
+        #[serde(default, skip_serializing_if = "is_false")] pub has_best: bool =>
+            "True once `weights/best.folo` exists on disk.",
+    }
+}
+
+impl WorldTrainConfig {
+    /// Effective `[width, height]` frame resolution, falling back to `[imgsz, imgsz]` when omitted.
+    pub fn resolved_size(&self) -> [u32; 2] {
+        [self.width.unwrap_or(self.imgsz), self.height.unwrap_or(self.imgsz)]
     }
 }

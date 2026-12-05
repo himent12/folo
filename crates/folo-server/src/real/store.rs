@@ -700,12 +700,17 @@ impl Store for RealStore {
                     .ok()
                     .and_then(|e| e.current().ok())
                     .map(|idx| super::uploads::dataset_content_tag(&idx.fingerprint));
-                (d.id.clone(), content, Uploaded { dataset: Some(d), model: None })
+                (d.id.clone(), content, Uploaded { dataset: Some(d), model: None, world_dataset: None })
             }
             UploadKind::Model => {
                 let m = self.adopt_model(&done)?;
                 let content = self.model(&m.id).ok().and_then(|r| super::uploads::model_content_tag(&r.path));
-                (m.id.clone(), content, Uploaded { dataset: None, model: Some(m) })
+                (m.id.clone(), content, Uploaded { dataset: None, model: Some(m), world_dataset: None })
+            }
+            UploadKind::WorldDataset => {
+                let wd = self.adopt_world_dataset(&done)?;
+                let content = super::uploads::world_dataset_content_tag(Path::new(&wd.path));
+                (wd.id.clone(), content, Uploaded { dataset: None, model: None, world_dataset: Some(wd) })
             }
         };
         if let Some(fingerprint) = done.fingerprint() {

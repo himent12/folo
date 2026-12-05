@@ -207,7 +207,7 @@ pub struct RealStore {
     precision: folo_vision::Precision,
     throughput: Arc<Throughput>,
     uploads: Arc<Uploads>,
-    cloud: Cloud,
+    cloud: Arc<Cloud>,
     labeler: Labeler,
     benches: Option<Benches>,
     worlds: Worlds,
@@ -307,9 +307,9 @@ impl RealStore {
         });
         spawn_idle_sweeper(Arc::downgrade(&idle), Arc::downgrade(&predictors), Arc::downgrade(&runs));
         let uploads = Uploads::open(&data_dir);
-        let cloud = Cloud::with(&data_dir, providers, tuning);
+        let cloud = Arc::new(Cloud::with(&data_dir, providers, tuning));
         cloud.recover_and_reap(&runs);
-        let worlds = Worlds::open(&data_dir);
+        let worlds = Worlds::open_with_cloud(&data_dir, Some(cloud.clone()));
         RealStore {
             labeler: Labeler::open(&data_dir),
             models: Models::new(data_dir.clone()),

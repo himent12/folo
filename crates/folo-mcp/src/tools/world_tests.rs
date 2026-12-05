@@ -426,6 +426,8 @@ async fn read_only_and_confine_enforce_world_tool_policies() {
         .unwrap()
         .create_session(folo_api::CreateWorldSession {
             model_id: "wm_arena".into(),
+            run_id: None,
+            checkpoint: None,
             init: folo_api::WorldSessionInit::EnvSeed { env: "arena".into(), seed: 3 },
             denoise_steps: None,
             solver: None,

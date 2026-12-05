@@ -212,8 +212,61 @@ fn run_types_round_trip_and_defaults() {
         (cfg.optimizer, cfg.device.as_str(), cfg.amp, cfg.seed, cfg.predict_reward, cfg.predict_done),
         (Optimizer::Auto, "auto", false, 0, false, false)
     );
+    assert_eq!(
+        (
+            cfg.width,
+            cfg.height,
+            cfg.resolved_size(),
+            cfg.memory_channels,
+            cfg.bptt_steps,
+            cfg.self_forcing_prob,
+            cfg.terminal_oversample,
+            cfg.cache_ram,
+            cfg.flip_augment,
+            cfg.vae_id.as_deref(),
+            cfg.compute.as_ref(),
+        ),
+        (None, None, [64, 64], 0, 1, None, None, false, false, None, None)
+    );
     assert!((cfg.lr0 - 3e-4).abs() < 1e-7);
+    let default_json = serde_json::to_string(&cfg).unwrap();
+    for omitted in [
+        "\"width\"",
+        "\"height\"",
+        "\"memory_channels\"",
+        "\"bptt_steps\"",
+        "\"self_forcing_prob\"",
+        "\"terminal_oversample\"",
+        "\"cache_ram\"",
+        "\"flip_augment\"",
+        "\"vae_id\"",
+        "\"compute\"",
+    ] {
+        assert!(!default_json.contains(omitted), "default config should omit {omitted}: {default_json}");
+    }
     round_trip(&cfg);
+
+    let rich_cfg: WorldTrainConfig = serde_json::from_value(json!({
+        "dataset_id": "wds_1",
+        "width": 96,
+        "height": 64,
+        "memory_channels": 16,
+        "bptt_steps": 4,
+        "self_forcing_prob": 0.25,
+        "terminal_oversample": 4,
+        "cache_ram": true,
+        "flip_augment": true,
+        "vae_id": "wvae_1",
+        "compute": { "connection_id": "cc_1", "offer_id": "gpu@runpod" }
+    }))
+    .unwrap();
+    assert_eq!(rich_cfg.resolved_size(), [96, 64]);
+    assert_eq!(rich_cfg.memory_channels, 16);
+    assert_eq!(rich_cfg.bptt_steps, 4);
+    assert!(rich_cfg.cache_ram && rich_cfg.flip_augment);
+    assert_eq!(rich_cfg.vae_id.as_deref(), Some("wvae_1"));
+    assert_eq!(rich_cfg.compute.as_ref().map(|c| c.offer_id.as_str()), Some("gpu@runpod"));
+    round_trip(&rich_cfg);
 
     let run = WorldRun {
         id: "wrun_7d1e".into(),
@@ -240,6 +293,9 @@ fn run_types_round_trip_and_defaults() {
         error_code: None,
         queue_position: None,
         dataset_name: Some("pong-100".into()),
+        cloud: None,
+        has_checkpoint: true,
+        has_best: true,
     };
     round_trip(&WorldRunList { runs: vec![run] });
 }
@@ -294,6 +350,32 @@ fn events_metrics_and_sse_round_trip() {
                 message: "epoch 1 complete".into(),
             }),
             "log",
+        ),
+        (
+            WorldEvent::Cloud(Box::new(crate::RunCloud {
+                connection_id: "cc_1".into(),
+                provider: "remote".into(),
+                offer: crate::CloudOffer {
+                    id: "gpu".into(),
+                    gpu: "RTX 4090".into(),
+                    gpu_count: 1,
+                    vram_bytes: 24 << 30,
+                    price_per_hour: Some(0.45),
+                    region: None,
+                    detail: None,
+                    availability: crate::CloudAvailability::High,
+                },
+                instance_id: None,
+                phase: crate::CloudPhase::Training,
+                progress: None,
+                max_hours: crate::DEFAULT_MAX_HOURS,
+                deadline: None,
+                cost_usd: None,
+                synced: None,
+                ended_in: None,
+                unanswered_since: None,
+            })),
+            "cloud",
         ),
     ];
     for (ev, expected_name) in events {
@@ -352,6 +434,10 @@ fn model_and_export_types_round_trip() {
         eval: Some(report),
         precision: Some(ModelPrecision::F16),
         path: Some("/data/world/models/wm_31aa.folo".into()),
+        width: Some(96),
+        height: Some(64),
+        memory_channels: 16,
+        latent_space: false,
     };
     round_trip(&WorldModelList { models: vec![model] });
 
@@ -390,7 +476,20 @@ fn session_types_round_trip_and_defaults() {
             .unwrap();
     assert_eq!(create.format, WorldStepFormat::Url);
     assert_eq!(create.seed, 0);
+    assert_eq!((create.run_id.as_deref(), create.checkpoint.as_deref()), (None, None));
     round_trip(&create);
+
+    let from_run: CreateWorldSession = serde_json::from_value(json!({
+        "run_id": "wrun_7d1e",
+        "checkpoint": "last",
+        "init": {"kind": "env_seed", "env": "pong"}
+    }))
+    .unwrap();
+    assert_eq!(
+        (from_run.model_id.as_str(), from_run.run_id.as_deref(), from_run.checkpoint.as_deref()),
+        ("", Some("wrun_7d1e"), Some("last"))
+    );
+    round_trip(&from_run);
 
     let frame = WorldStepFrame {
         index: 0,
@@ -410,6 +509,10 @@ fn session_types_round_trip_and_defaults() {
         step: 0,
         created: "2026-12-01T00:10:00Z".into(),
         frame: frame.clone(),
+        width: Some(96),
+        height: Some(64),
+        memory_channels: 16,
+        latent_space: false,
     };
     round_trip(&session);
 

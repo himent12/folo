@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{deserialize_finite_opt_f32, serialize_finite_opt_f32};
+use super::{deserialize_finite_opt_f32, is_false, is_zero_u32, serialize_finite_opt_f32};
 use crate::{ModelPrecision, Split, WorldActionSpace, WorldArch, WorldHorizonMetric, WorldOdeSolver};
 
 api_enums! {
@@ -52,6 +52,14 @@ api_structs! {
             "Stored weight dtype (`f16` or `f32`); absent when unknown (unknown strings decode as `null`).",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub path: Option<String> =>
             "Weights file path on the server's machine (`/` separators); absent in mock mode.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub width: Option<u32> =>
+            "Frame width in pixels.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub height: Option<u32> =>
+            "Frame height in pixels.",
+        #[serde(default, skip_serializing_if = "is_zero_u32")] pub memory_channels: u32 =>
+            "Recurrent spatial bottleneck memory channels (`0` for stateless models).",
+        #[serde(default, skip_serializing_if = "is_false")] pub latent_space: bool =>
+            "True when the model operates in a spatial VAE latent space.",
     }
     /// `POST /api/world/models/{id}/eval` body.
     [Default]

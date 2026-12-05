@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::{is_false, is_zero_u32};
 use crate::{WorldAction, WorldActionSpace, WorldArch, WorldOdeSolver};
 
 /// How a world session's initial context frames are seeded.
@@ -55,7 +56,11 @@ enum_str!(WorldStepFormat [ALL, parse] {
 api_structs! {
     /// `POST /api/world/sessions` body.
     CreateWorldSession {
-        pub model_id: String => "World model id to run.",
+        #[serde(default)] pub model_id: String => "World model id to run (empty when opening from `run_id`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub run_id: Option<String> =>
+            "Optional world training run id to open directly from its latest/best checkpoint.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub checkpoint: Option<String> =>
+            "Checkpoint of `run_id` to load (`best` or `last`; default `best`).",
         pub init: WorldSessionInit => "How to seed the session's initial context.",
         #[serde(default)] pub denoise_steps: Option<u32> =>
             "Override ODE denoising steps; absent uses the model's default.",
@@ -77,6 +82,14 @@ api_structs! {
         pub step: u64 => "Transitions stepped since creation or last reset (0 initially).",
         pub created: String => "RFC 3339 creation time.",
         pub frame: WorldStepFrame => "Current frame.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub width: Option<u32> =>
+            "Frame width in pixels.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub height: Option<u32> =>
+            "Frame height in pixels.",
+        #[serde(default, skip_serializing_if = "is_zero_u32")] pub memory_channels: u32 =>
+            "Recurrent spatial bottleneck memory channels (`0` for stateless models).",
+        #[serde(default, skip_serializing_if = "is_false")] pub latent_space: bool =>
+            "True when the model operates in a spatial VAE latent space.",
     }
     /// `POST /api/world/sessions/{id}/step` body.
     WorldStepRequest {

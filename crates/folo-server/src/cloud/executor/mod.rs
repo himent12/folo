@@ -105,7 +105,9 @@ struct Synced {
     model: Option<(String, bool)>,
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) use sync::worker_run_name;
+
+pub(crate) fn size(bytes: u64) -> String {
     let b = bytes as f64;
     match bytes {
         0..1_000_000 => format!("{:.1} kB", b / 1e3),
@@ -114,7 +116,7 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn disk_for(bytes: u64) -> u32 {
+pub(crate) fn disk_for(bytes: u64) -> u32 {
     ((2.0 * bytes as f64 / 1e9).ceil() as u32)
         .saturating_add(20)
         .clamp(*super::DISK_GB.start(), *super::DISK_GB.end())
@@ -126,7 +128,7 @@ fn file_fingerprint(path: &Path) -> Option<String> {
     Some(format!("file-{:x}-{nanos:x}-{:016x}", meta.len(), fnv1a(path.to_string_lossy().as_bytes())))
 }
 
-fn sum_instance_costs(core: &Core, prior_ids: &[String], current_id: Option<&str>) -> Option<f64> {
+pub(crate) fn sum_instance_costs(core: &Core, prior_ids: &[String], current_id: Option<&str>) -> Option<f64> {
     let (mut total, mut any) = (0.0f64, false);
     for id in prior_ids.iter().map(String::as_str).chain(current_id) {
         if let Some(c) = core.ledger.get(id).ok().and_then(|i| i.cost_usd) {
@@ -234,7 +236,7 @@ impl Release {
     }
 }
 
-fn ended_in(recorded: Option<CloudPhase>, phase: CloudPhase) -> Option<CloudPhase> {
+pub(crate) fn ended_in(recorded: Option<CloudPhase>, phase: CloudPhase) -> Option<CloudPhase> {
     recorded.or_else(|| (!matches!(phase, CloudPhase::Releasing | CloudPhase::Released)).then_some(phase))
 }
 
@@ -245,10 +247,10 @@ impl Drop for Release {
 }
 
 #[derive(Default)]
-struct GoneSince(Option<Instant>);
+pub(crate) struct GoneSince(Option<Instant>);
 
 impl GoneSince {
-    fn believed(&mut self, state: &InstanceState, after: Duration) -> bool {
+    pub(crate) fn believed(&mut self, state: &InstanceState, after: Duration) -> bool {
         match state {
             InstanceState::Stopped | InstanceState::Gone => {
                 self.0.get_or_insert_with(Instant::now).elapsed() >= after

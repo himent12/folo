@@ -1,11 +1,12 @@
 //! World trainer execution, trainer event handling, and validation rollout filmstrip generation.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_api::{LogLevel, Optimizer, RunStatus, WorldBestEpoch, WorldEvent, WorldRunSamples, WorldSample};
 use folo_data::world::{
-    Action, ActionSpace, LoadedWorldDataset, ResizeMode, WorldDataset as DataWorldDataset, psnr, resize_frame,
+    Action, ActionSpace, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, LoadedWorldDataset,
+    ResizeMode, WorldDataset as DataWorldDataset, WorldRamCache, psnr, resize_frame, world_ram_cache_bytes,
 };
 use folo_nn::Module;
 use folo_world::{
@@ -75,11 +76,35 @@ impl WorldRuns {
         let action_cfg =
             WorldActionConfig::from_action_space(&loaded.manifest.action_space).map_err(world_error)?;
         let ctx_len = cfg.context_frames as usize;
-        let model_cfg = WorldModelConfig::new(scale, [cfg.imgsz, cfg.imgsz], ctx_len, action_cfg)
-            .with_reward_done(cfg.predict_reward || cfg.predict_done);
+        let target_size = cfg.resolved_size();
+        let model_cfg = WorldModelConfig::new(scale, target_size, ctx_len, action_cfg)
+            .with_reward_done(cfg.predict_reward || cfg.predict_done)
+            .with_memory_channels(cfg.memory_channels as usize);
         let sample_cfg = SampleConfig::new(solver, cfg.denoise_steps as usize);
 
-        let train_ds: Arc<dyn DataWorldDataset> = Arc::new(loaded.train.clone());
+        let train_ds: Arc<dyn DataWorldDataset> = if cfg.cache_ram {
+            match RamCachedWorldDataset::build(&loaded.train, target_size, ResizeMode::default(), &entry.stop)
+            {
+                Ok(Some(cached)) => {
+                    let mb = world_ram_cache_bytes(&loaded.train, target_size) as f64 / (1024.0 * 1024.0);
+                    entry.log(
+                        LogLevel::Info,
+                        format!(
+                            "cached {} training episode(s) in RAM ({}x{}, {:.1} MiB)",
+                            loaded.train.len(),
+                            target_size[0],
+                            target_size[1],
+                            mb
+                        ),
+                    );
+                    Arc::new(cached)
+                }
+                Ok(None) => return Ok(true),
+                Err(e) => return Err(crate::index::data_error(e, &cfg.dataset_id)),
+            }
+        } else {
+            Arc::new(loaded.train.clone())
+        };
         let max_val_len = (0..loaded.val.len()).map(|i| loaded.val.episode_len(i)).max().unwrap_or(0);
         let val_horizon = (cfg.rollout_horizon as usize).min(max_val_len.saturating_sub(ctx_len));
         let val_split_arc: Option<Arc<folo_data::world::WorldSplitDataset>> =
@@ -93,13 +118,14 @@ impl WorldRuns {
         };
         let eval_every =
             if val_ds.is_some() { if cfg.epochs <= 10 { 1 } else { (cfg.epochs / 10).max(1) } } else { 0 };
-        let engine_cfg = EngineTrainConfig {
+        let mut engine_cfg = EngineTrainConfig {
             model: model_cfg,
             flow: FlowObjectiveConfig::default(),
             sample: sample_cfg,
             optimizer,
             epochs: cfg.epochs,
             batch_size: cfg.batch as usize,
+            bptt_steps: cfg.bptt_steps as usize,
             lr0: cfg.lr0 as f64,
             amp: cfg.amp,
             seed: cfg.seed,
@@ -111,16 +137,33 @@ impl WorldRuns {
             save_dir: Some(entry.dir.clone()),
             ..EngineTrainConfig::default()
         };
+        if let Some(sf) = cfg.self_forcing_prob {
+            engine_cfg.self_forcing_prob = sf;
+        }
+        if let Some(ov) = cfg.terminal_oversample {
+            engine_cfg.terminal_oversample = ov as usize;
+        }
 
+        let extras = {
+            let mut parts = Vec::new();
+            if cfg.memory_channels > 0 {
+                parts.push(format!("mem={}", cfg.memory_channels));
+            }
+            if cfg.bptt_steps > 1 {
+                parts.push(format!("bptt={}", cfg.bptt_steps));
+            }
+            if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) }
+        };
         entry.log(
             LogLevel::Info,
             format!(
-                "starting world training: {} ({}, {} epochs, batch {}, {}px, {})",
+                "starting world training: {} ({}, {} epochs, batch {}, {}x{}{extras}, {})",
                 cfg.name,
                 scale.as_str(),
                 cfg.epochs,
                 cfg.batch,
-                cfg.imgsz,
+                target_size[0],
+                target_size[1],
                 device
             ),
         );
@@ -333,4 +376,100 @@ fn generate_epoch_sample(
 
 fn fit_img(img: folo_data::Image, size: [u32; 2]) -> folo_data::Image {
     if [img.width, img.height] == size { img } else { resize_frame(&img, size, ResizeMode::default()) }
+}
+
+/// Resized in-memory training split backed by a [`WorldRamCache`] process-wide 80% RAM reservation.
+struct RamCachedWorldDataset {
+    inner: InMemoryWorldDataset,
+    _reservation: WorldRamCache,
+}
+
+impl RamCachedWorldDataset {
+    fn build(
+        src: &dyn DataWorldDataset,
+        size: [u32; 2],
+        mode: ResizeMode,
+        stop: &AtomicBool,
+    ) -> folo_data::Result<Option<Self>> {
+        let reservation = WorldRamCache::new(src, size, mode)?;
+        let mut episodes = Vec::with_capacity(src.len());
+        for ep in 0..src.len() {
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let n = src.episode_len(ep);
+            let mut frames = Vec::with_capacity(n);
+            for f in 0..n {
+                let img = src.get_frame(ep, f)?;
+                frames.push(if [img.width, img.height] == size {
+                    img
+                } else {
+                    resize_frame(&img, size, mode)
+                });
+            }
+            let transitions = src.get_transitions(ep)?;
+            let meta_json = src.get_meta_json(ep)?;
+            episodes.push(InMemoryEpisode {
+                id: src.episode_id(ep).to_string(),
+                frames,
+                transitions,
+                meta_json,
+            });
+        }
+        let inner = InMemoryWorldDataset {
+            split: src.split(),
+            action_space: src.action_space().clone(),
+            fps: src.fps(),
+            resolution: size,
+            has_rewards: src.has_rewards(),
+            has_dones: src.has_dones(),
+            episodes,
+        };
+        Ok(Some(Self { inner, _reservation: reservation }))
+    }
+}
+
+impl DataWorldDataset for RamCachedWorldDataset {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn split(&self) -> folo_data::Split {
+        self.inner.split()
+    }
+    fn action_space(&self) -> &ActionSpace {
+        self.inner.action_space()
+    }
+    fn fps(&self) -> f32 {
+        self.inner.fps()
+    }
+    fn resolution(&self) -> [u32; 2] {
+        self.inner.resolution()
+    }
+    fn has_rewards(&self) -> bool {
+        self.inner.has_rewards()
+    }
+    fn has_dones(&self) -> bool {
+        self.inner.has_dones()
+    }
+    fn episode_len(&self, ep: usize) -> usize {
+        self.inner.episode_len(ep)
+    }
+    fn episode_id(&self, ep: usize) -> &str {
+        self.inner.episode_id(ep)
+    }
+    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
+        self.inner.episode_resolution(ep)
+    }
+    fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<folo_data::Image> {
+        self.inner.get_frame(ep, frame)
+    }
+    fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
+        self.inner.get_raw_rgb24(ep, frame)
+    }
+    fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
+        self.inner.get_transitions(ep)
+    }
+    fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
+        self.inner.get_meta_json(ep)
+    }
 }

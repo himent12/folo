@@ -16,8 +16,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use axum::http::StatusCode;
 use folo_api::{
-    LogLevel, LogLine, RunStatus, StatusEvent, WorldEpoch, WorldEvent, WorldRun, WorldRunMetrics,
-    WorldRunSamples, WorldStep,
+    LogLevel, LogLine, RunCloud, RunStatus, StatusEvent, WorldBestEpoch, WorldEpoch, WorldEvent, WorldRun,
+    WorldRunMetrics, WorldRunSamples, WorldSample, WorldStep,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -80,12 +80,163 @@ impl WorldRunEntry {
         }
     }
 
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).deleted
+    }
+
     pub(crate) fn run(&self) -> WorldRun {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).file.run.clone()
+        let mut r = self.state.lock().unwrap_or_else(|p| p.into_inner()).file.run.clone();
+        refresh_checkpoint_flags(&self.dir, &mut r);
+        r
+    }
+
+    pub(crate) fn update_cloud(&self, f: impl FnOnce(&mut RunCloud)) {
+        let cloud = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(c) = st.file.run.cloud.as_mut() else { return };
+            f(c);
+            let snap = c.clone();
+            self.persist(&st);
+            snap
+        };
+        self.broadcast(&WorldEvent::Cloud(Box::new(cloud)));
+    }
+
+    pub(crate) fn mark_running(&self, device: Option<String>, steps_per_epoch: u64) {
+        let status_ev = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(dev) = device
+                && !dev.is_empty()
+            {
+                st.file.run.device = dev;
+            }
+            if steps_per_epoch > 0 {
+                st.file.run.steps_per_epoch = steps_per_epoch;
+            }
+            if st.file.run.status == RunStatus::Queued {
+                st.file.run.status = RunStatus::Running;
+                st.file.run.started.get_or_insert_with(now);
+                st.file.run.queue_position = None;
+                self.persist(&st);
+                Some(Self::status_event(&st.file.run))
+            } else {
+                self.persist(&st);
+                None
+            }
+        };
+        if let Some(ev) = status_ev {
+            self.broadcast(&WorldEvent::Status(ev));
+        }
+    }
+
+    pub(crate) fn record_step(&self, s: WorldStep) {
+        let should_broadcast = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.steps.last().is_some_and(|prev| s.step <= prev.step) {
+                false
+            } else {
+                let r = &mut st.file.run;
+                r.epoch = s.epoch;
+                r.step = s.step;
+                if s.steps_per_epoch > 0 {
+                    r.steps_per_epoch = s.steps_per_epoch;
+                }
+                r.eta_s = Some(s.eta_s);
+                st.steps.push(s);
+                if let Ok(line) = serde_json::to_string(&MetricRecord::Step(s)) {
+                    append_line(&self.dir.join("metrics.jsonl"), &line);
+                }
+                true
+            }
+        };
+        if should_broadcast {
+            self.broadcast(&WorldEvent::Step(s));
+        }
+    }
+
+    pub(crate) fn record_epoch(&self, e: WorldEpoch) {
+        let should_broadcast = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.epochs.last().is_some_and(|prev| e.epoch <= prev.epoch) {
+                false
+            } else {
+                let r = &mut st.file.run;
+                r.epoch = e.epoch;
+                let better = match (r.best, e.val_psnr_1step) {
+                    (None, _) => true,
+                    (Some(b), Some(p)) => b.val_psnr_1step.is_none_or(|bp| p > bp),
+                    (Some(_), None) => false,
+                };
+                if better {
+                    r.best = Some(WorldBestEpoch {
+                        epoch: e.epoch,
+                        val_psnr_1step: e.val_psnr_1step,
+                        val_ssim_1step: e.val_ssim_1step,
+                        acs_acc: e.acs_acc,
+                    });
+                }
+                st.epochs.push(e.clone());
+                if let Ok(line) = serde_json::to_string(&MetricRecord::Epoch(e.clone())) {
+                    append_line(&self.dir.join("metrics.jsonl"), &line);
+                }
+                self.persist(&st);
+                true
+            }
+        };
+        if should_broadcast {
+            self.broadcast(&WorldEvent::Epoch(e));
+        }
+    }
+
+    pub(crate) fn record_sample(&self, mut sample: WorldSample, png: &[u8]) -> Result<()> {
+        let samples_dir = self.dir.join("samples");
+        write_atomic(&samples_dir.join(format!("{}.png", sample.sample_id)), png)
+            .map_err(|e| Error::io(format!("writing sample png: {e}")))?;
+        sample.filmstrip_url = format!("/api/world/runs/{}/samples/{}.png", self.id, sample.sample_id);
+        let manifest_path = samples_dir.join(format!("epoch_{:03}.json", sample.epoch));
+        let mut manifest = std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<WorldRunSamples>(&b).ok())
+            .unwrap_or_else(|| WorldRunSamples { epoch: sample.epoch, samples: Vec::new() });
+        if !manifest.samples.iter().any(|s| s.sample_id == sample.sample_id) {
+            manifest.samples.push(sample.clone());
+        }
+        let json_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| Error::internal(format!("serializing world samples: {e}")))?;
+        write_atomic(&manifest_path, &json_bytes)
+            .map_err(|e| Error::io(format!("writing sample manifest: {e}")))?;
+        self.broadcast(&WorldEvent::Sample(sample));
+        Ok(())
+    }
+
+    pub(crate) fn record_log(&self, line: LogLine) {
+        if let Ok(text) = serde_json::to_string(&line) {
+            append_line(&self.dir.join("log.jsonl"), &text);
+        }
+        self.broadcast(&WorldEvent::Log(line));
+    }
+
+    pub(crate) fn finish_outcome(
+        &self,
+        status: RunStatus,
+        error: Option<String>,
+        error_code: Option<String>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.claimed = false;
+        self.finish(&mut st, status, error, error_code);
     }
 
     pub(crate) fn clear_model_id_if(&self, model_id: &str) {
@@ -115,12 +266,8 @@ impl WorldRunEntry {
         }
     }
 
-    pub(super) fn log(&self, level: LogLevel, message: impl Into<String>) {
-        let line = LogLine { t: now(), level, message: message.into() };
-        if let Ok(text) = serde_json::to_string(&line) {
-            append_line(&self.dir.join("log.jsonl"), &text);
-        }
-        self.broadcast(&WorldEvent::Log(line));
+    pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) {
+        self.record_log(LogLine { t: now(), level, message: message.into() });
     }
 
     pub(super) fn status_event(r: &WorldRun) -> StatusEvent {
@@ -148,6 +295,7 @@ impl WorldRunEntry {
         if matches!(status, RunStatus::Completed | RunStatus::Stopped) {
             r.model_id = world_run_model_id_on_disk(&self.id, &self.dir).or(r.model_id.take());
         }
+        refresh_checkpoint_flags(&self.dir, r);
         self.persist(st);
         self.broadcast(&WorldEvent::Status(Self::status_event(&st.file.run)));
     }
@@ -160,6 +308,7 @@ impl WorldRunEntry {
 pub struct WorldRuns {
     dir: PathBuf,
     datasets: Arc<WorldDatasets>,
+    cloud: Option<Arc<crate::cloud::Cloud>>,
     list: RwLock<Vec<Arc<WorldRunEntry>>>,
     queue: Mutex<Queue>,
     wake: Condvar,
@@ -173,6 +322,15 @@ impl WorldRuns {
     /// Opens `<data_dir>/world/runs`, marking stale `queued`/`running` runs as `failed` and
     /// `stopping` runs as `stopped`.
     pub fn open(dir: PathBuf, datasets: Arc<WorldDatasets>) -> Arc<Self> {
+        Self::open_with_cloud(dir, datasets, None)
+    }
+
+    /// Opens `<data_dir>/world/runs` with an optional cloud control plane for remote GPU world training.
+    pub fn open_with_cloud(
+        dir: PathBuf,
+        datasets: Arc<WorldDatasets>,
+        cloud: Option<Arc<crate::cloud::Cloud>>,
+    ) -> Arc<Self> {
         let mut list = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut files = Vec::new();
@@ -214,6 +372,7 @@ impl WorldRuns {
         Arc::new(Self {
             dir,
             datasets,
+            cloud,
             list: RwLock::new(list),
             queue: Mutex::new(Queue { runs: VecDeque::new(), shutdown: false }),
             wake: Condvar::new(),
@@ -433,6 +592,14 @@ pub(crate) fn world_run_model_id_on_disk(run_id: &str, dir: &Path) -> Option<Str
     } else {
         None
     }
+}
+
+fn refresh_checkpoint_flags(dir: &Path, run: &mut WorldRun) {
+    let wdir = dir.join("weights");
+    let has_best = wdir.join("best.folo").is_file();
+    let has_last = wdir.join("last.folo").is_file();
+    run.has_best = has_best;
+    run.has_checkpoint = has_best || has_last;
 }
 
 pub(super) fn now() -> String {

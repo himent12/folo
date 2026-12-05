@@ -254,6 +254,16 @@ impl FoloApp {
             seed: self.world.seed,
             predict_reward: true,
             predict_done: true,
+            width: None,
+            height: None,
+            memory_channels: 0,
+            bptt_steps: 1,
+            self_forcing_prob: None,
+            terminal_oversample: None,
+            cache_ram: false,
+            flip_augment: false,
+            vae_id: None,
+            compute: None,
         };
         cx.notify();
         self.fetch(

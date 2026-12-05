@@ -207,7 +207,7 @@ impl Uploads {
     /// Validates `name` and `kind`/`format` (`400 invalid_body`) before checking persisted fingerprints.
     pub fn check_target(req: &CreateUpload) -> Result<()> {
         check_field("name", req.name.trim())?;
-        if req.kind == UploadKind::Model && req.format != DatasetFormat::Auto {
+        if req.kind != UploadKind::Dataset && req.format != DatasetFormat::Auto {
             return Err(bad_body("format only applies to kind dataset"));
         }
         Ok(())
@@ -238,7 +238,7 @@ impl Uploads {
         std::fs::create_dir(&dir).map_err(|e| io_error("creating", &dir, e))?;
         let guard = DirGuard(Some(dir.clone()));
         let sink = match req.kind {
-            UploadKind::Dataset => Unpacker::start(&id, &dir).map(Sink::Archive),
+            UploadKind::Dataset | UploadKind::WorldDataset => Unpacker::start(&id, &dir).map(Sink::Archive),
             UploadKind::Model => {
                 let path = dir.join(MODEL_FILE);
                 std::fs::File::create(&path).map(Sink::File).map_err(|e| io_error("creating", &path, e))

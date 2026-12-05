@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use folo_api::{
-    BBox, CloudOffer, CloudPhase, Compute, DatasetFormat, LogLevel, Run, RunCloud, RunSamples, RunStatus,
-    Sample, ScoredBox, TrainConfig,
+    BBox, CloudOffer, Compute, DatasetFormat, LogLevel, Run, RunCloud, RunSamples, RunStatus, Sample,
+    ScoredBox, TrainConfig,
 };
 use folo_core::Device;
 use serde::Deserialize;
@@ -282,19 +282,5 @@ pub(super) fn upload_fingerprint(format: DatasetFormat, idx: &Index) -> String {
 }
 
 pub(super) fn run_cloud(compute: &Compute, connected: &cloud::Connected, offer: CloudOffer) -> RunCloud {
-    let info = connected.provider.info();
-    RunCloud {
-        connection_id: compute.connection_id.clone(),
-        provider: info.id,
-        offer,
-        instance_id: None,
-        phase: if info.provisions { CloudPhase::Provisioning } else { CloudPhase::Booting },
-        progress: None,
-        max_hours: compute.max_hours,
-        deadline: None,
-        cost_usd: None,
-        synced: None,
-        ended_in: None,
-        unanswered_since: None,
-    }
+    cloud::run_cloud(compute, connected, offer)
 }

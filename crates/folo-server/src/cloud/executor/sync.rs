@@ -197,7 +197,7 @@ impl Exec {
     }
 }
 
-fn worker_run_name(run_name: &str, run_id: &str) -> String {
+pub(crate) fn worker_run_name(run_name: &str, run_id: &str) -> String {
     let max = crate::store::MAX_RUN_NAME_CHARS;
     let suffix = format!(" ({run_id})");
     let suffix_chars = suffix.chars().count();

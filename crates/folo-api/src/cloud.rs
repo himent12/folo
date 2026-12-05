@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Dataset, DatasetFormat, Model};
+use crate::{Dataset, DatasetFormat, Model, WorldDataset};
 
 /// [`SystemResponse::features`](crate::SystemResponse::features): `/api/cloud` exists, `TrainConfig.compute` is honoured, runs carry `cloud` and streams send `cloud` events.
 pub const FEATURE_CLOUD: &str = "cloud";
@@ -73,6 +73,8 @@ api_enums! {
     UploadKind {
         Dataset => "A tar archive of a dataset folder; registered as a dataset.",
         Model => "A `.folo` file; listed as a model.",
+        #[serde(rename = "world_dataset")]
+        WorldDataset => "A tar archive of a world episode dataset folder; registered as a world dataset.",
     }
 }
 
@@ -250,11 +252,12 @@ api_structs! {
         #[serde(default)] pub upload: Option<Upload> => "The new session (`201`); `null` when `existing` is set.",
         #[serde(default)] pub existing: Option<Uploaded> => "The dataset or model already uploaded with this fingerprint (`200`).",
     }
-    /// What an upload became (`POST /api/uploads/{id}/complete`): exactly one of the two.
+    /// What an upload became (`POST /api/uploads/{id}/complete`): exactly one of the fields.
     [Default]
     Uploaded {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub dataset: Option<Dataset> => "The registered dataset (`kind: dataset`).",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<Model> => "The listed model (`kind: model`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub world_dataset: Option<WorldDataset> => "The registered world dataset (`kind: world_dataset`).",
     }
 }
 

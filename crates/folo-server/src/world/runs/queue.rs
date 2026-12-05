@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use folo_api::{LogLevel, RunStatus, WorldEvent, WorldRun, WorldTrainConfig};
 use folo_data::world::{LoadedWorldDataset, WorldDataset as DataWorldDataset};
 
+use crate::cloud::{self, WorldJob};
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::util::{fnv1a, unique_id, unix_now};
@@ -48,12 +50,91 @@ impl WorldRuns {
         if loaded.train.is_empty() {
             return Err(err_invalid_dataset(format!("world dataset '{}' has no training episodes", ds.id)));
         }
+        if config.name.trim().is_empty() {
+            config.name = default_world_run_name(&ds.name, config.arch);
+        }
+
+        if let Some(compute) = config.compute.clone() {
+            let cloud = self.cloud.clone().ok_or_else(|| {
+                Error::new(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "not_supported",
+                    "cloud compute is not configured on this server",
+                )
+            })?;
+            let (connected, offer) = cloud.target(&compute)?;
+            let dev_desc = format!("{} at {}", offer.gpu, connected.provider.info().name);
+            let run_cloud = cloud::run_cloud(&compute, &connected, offer);
+
+            let entry = {
+                let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
+                if self.queue.lock().unwrap_or_else(|p| p.into_inner()).shutdown {
+                    return Err(shutting_down());
+                }
+                let seed = fnv1a(config.name.as_bytes()) ^ unix_now().to_bits();
+                let id = unique_id("wrun", seed, |cand| {
+                    list.iter().any(|e| e.id == cand) || self.dir.join(cand).exists()
+                });
+                let dir = self.dir.join(&id);
+                std::fs::create_dir_all(&self.dir)
+                    .map_err(|e| Error::io(format!("creating {}: {e}", self.dir.display())))?;
+                std::fs::create_dir(&dir)
+                    .map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
+
+                let run = WorldRun {
+                    id: id.clone(),
+                    name: config.name.clone(),
+                    status: RunStatus::Queued,
+                    epochs: config.epochs,
+                    config,
+                    created: now(),
+                    started: None,
+                    finished: None,
+                    epoch: 0,
+                    step: 0,
+                    steps_per_epoch: 0,
+                    eta_s: None,
+                    best: None,
+                    device: dev_desc,
+                    model_id: None,
+                    error: None,
+                    error_code: None,
+                    queue_position: None,
+                    dataset_name: Some(ds.name.clone()),
+                    cloud: Some(run_cloud),
+                    has_checkpoint: false,
+                    has_best: false,
+                };
+                let file = WorldRunFile { run, dataset_path: ds.path };
+                let entry = Arc::new(WorldRunEntry::new(id, dir.clone(), file));
+                {
+                    let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.claimed = true;
+                    if let Err(err) = entry.persist_checked(&st) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(err);
+                    }
+                }
+                list.push(entry.clone());
+                entry
+            };
+
+            let job = WorldJob { entry: entry.clone(), dataset: loaded, dataset_name: ds.name, connected };
+            if let Err(err) = cloud.start_world(job) {
+                entry.log(LogLevel::Error, err.body.message.clone());
+                entry.finish_outcome(
+                    RunStatus::Failed,
+                    Some(err.body.message.clone()),
+                    Some(err.body.code.clone()),
+                );
+                return Err(err);
+            }
+            return Ok(entry.run());
+        }
+
         let device = engine::resolve(&config.device)?;
         if config.amp {
             folo_vision::train::amp_available(device).map_err(engine::engine_error)?;
-        }
-        if config.name.trim().is_empty() {
-            config.name = default_world_run_name(&ds.name, config.arch);
         }
         let dev_desc = engine::describe(device);
 
@@ -91,6 +172,9 @@ impl WorldRuns {
                 error_code: None,
                 queue_position: None,
                 dataset_name: Some(ds.name),
+                cloud: None,
+                has_checkpoint: false,
+                has_best: false,
             };
             let file = WorldRunFile { run, dataset_path: ds.path };
             let entry = Arc::new(WorldRunEntry::new(id, dir.clone(), file));
@@ -234,6 +318,11 @@ impl WorldRuns {
         let active = self.active.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(e) = active {
             e.stop.store(true, Ordering::Release);
+        }
+        for e in self.entries() {
+            if e.run().status.is_active() {
+                e.stop.store(true, Ordering::Release);
+            }
         }
         if let Some(wait) = wait {
             let t0 = Instant::now();

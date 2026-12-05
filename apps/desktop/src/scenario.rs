@@ -793,6 +793,8 @@ fn preload_world(app: &mut FoloApp) {
         app.world.denoise_steps = first.denoise_steps.clamp(1, 4);
         let req = CreateWorldSession {
             model_id: first.id.clone(),
+            run_id: None,
+            checkpoint: None,
             init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: app.world.seed },
             denoise_steps: Some(app.world.denoise_steps),
             solver: Some(app.world.solver),
