@@ -86,19 +86,16 @@ impl RolloutStep {
 
     /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
     ///
-    /// Returns `Ok(None)` when [`Self::done_logits`] is `None`, and an error if the logits do not
-    /// contain 2 values or have an indeterminate difference (`NaN`, or matching-sign infinities).
-    /// On valid logits, uses direct comparison (`done > running`) so tiny positive margins that
-    /// round to `0.5` in `f32` still classify consistently as [`DoneFlag::Terminated`].
+    /// Returns `Ok(None)` when [`Self::done_logits`] is `None`, and an error only on device/shape
+    /// failures (`done_logits` length `!= 2`). Uses direct comparison (`done > running`) so tiny
+    /// positive margins that round to `0.5` in `f32` still classify as [`DoneFlag::Terminated`],
+    /// and indeterminate logits (`NaN`, matching-sign infinities) fall back to [`DoneFlag::Running`]
+    /// without disrupting interactive rollout sessions (parallel to [`Self::frame_image`] vs
+    /// [`Self::frame_image_checked`]). Use [`Self::done_prob`] for strict probability decoding.
     pub fn done(&self) -> Result<Option<DoneFlag>> {
         let Some([running, done]) = self.done_logit_pair()? else {
             return Ok(None);
         };
-        if (f64::from(done) - f64::from(running)).is_nan() {
-            return Err(WorldError::Invalid(format!(
-                "done_logits produced indeterminate classification: [{running}, {done}]"
-            )));
-        }
         Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }))
     }
 

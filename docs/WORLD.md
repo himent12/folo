@@ -259,12 +259,13 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
 (`arena`, `breakout`, `drive`) or held-out `WorldDataset` splits, returning `folo_api::WorldEvalReport`
 (per-horizon PSNR/SSIM/MSE/motion delta, `copy_last_delta_psnr`, counterfactual `acs_acc` & `acs_div`,
 `step_ms`, `fps`, optional `reward_mae` & `done_f1`) plus entity tracking metrics. On held-out datasets
-with termination labels (`ds.has_dones()`), episodes whose first natural `DoneFlag::Terminated` transition
-occurs past the initial `0..context_len + horizon` rollout window also run a dedicated terminal-aligned
-`horizon`-step probe rollout ending on that transition (cold-starting recurrent memory at zero for stateful
-models, matching truncated BPTT windows) so `done_f1` and `reward_mae` capture late-episode terminations
-without altering horizon visual metrics or double-counting overlapping transitions; when no natural
-terminations occur or are predicted, `done_f1` is reported as `None`.
+with termination labels (`ds.has_dones()`) and a model that predicts terminations
+(`config().predict_reward_done` or emitting `done_logits` in the initial rollout), episodes whose first
+natural `DoneFlag::Terminated` transition occurs past the initial `0..context_len + horizon` rollout window
+also run a dedicated terminal-aligned `horizon`-step probe rollout ending on that transition (cold-starting
+recurrent memory at zero for stateful models, matching truncated BPTT windows) so `done_f1` and `reward_mae`
+capture late-episode terminations without altering horizon visual metrics or double-counting overlapping
+transitions; when no natural terminations occur or are predicted, `done_f1` is reported as `None`.
 
 For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `folo_bench::world::WorldEntry`
 (as shown in [examples/world-arena/main.rs](../examples/world-arena/main.rs) and

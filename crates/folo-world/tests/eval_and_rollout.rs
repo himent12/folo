@@ -224,7 +224,9 @@ fn rollout_step_done_prob_matches_stable_softmax_and_handles_extremes() {
             < 1e-6
     );
 
-    // Indeterminate logits (NaN or matching-sign infinities) fail cleanly in BOTH `done()` and `done_prob()`.
+    // Indeterminate logits (NaN or matching-sign infinities) fail cleanly in `done_prob()` /
+    // `done_prob_from_logits()`, while `done()` preserves its non-erroring fallback (`Running`)
+    // for interactive rollout sessions (matching `frame_image()` vs `frame_image_checked()`).
     for bad in [
         [f32::NAN, 0.0],
         [0.0, f32::NAN],
@@ -232,7 +234,7 @@ fn rollout_step_done_prob_matches_stable_softmax_and_handles_extremes() {
         [f32::NEG_INFINITY, f32::NEG_INFINITY],
     ] {
         let step = make_step_with_done_logits(Some(Tensor::from_slice(&bad, [1, 2]).unwrap()));
-        assert!(step.done().is_err(), "expected done() error for indeterminate logits {bad:?}");
+        assert_eq!(step.done().unwrap(), Some(DoneFlag::Running), "done() fallback for {bad:?}");
         assert!(step.done_prob().is_err(), "expected done_prob() error for indeterminate logits {bad:?}");
         assert!(RolloutStep::done_prob_from_logits(bad[0], bad[1]).is_err());
     }
@@ -546,13 +548,6 @@ fn evaluate_dataset_terminal_probe_verifies_action_history_memory_reset_boundari
     }
 
     // 2. `ctx_len == 1`, `horizon == 1`, `n == 3`, `term_t == 1 == initial_end_t`.
-    let cfg_c1 = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [16, 16],
-        1,
-        WorldActionConfig::Discrete { num_actions: 2 },
-    )
-    .with_reward_done(true);
     let ds_c1 = make_phase_dataset(3, Some(vec![DoneFlag::Running, DoneFlag::Terminated]), None);
     let mut eng_c1 = RolloutEngine::new(
         PhaseWorldModel::new(1, true, true, false, vec![1], 0.0),
@@ -560,7 +555,7 @@ fn evaluate_dataset_terminal_probe_verifies_action_history_memory_reset_boundari
         7,
     )
     .unwrap();
-    assert_eq!(eng_c1.model().config().context_len, cfg_c1.context_len);
+    assert_eq!(eng_c1.model().config().context_len, 1);
     let res_c1 = WorldEvaluator::evaluate_dataset(&mut eng_c1, &ds_c1, &eval_cfg(1)).unwrap();
     assert_eq!(res_c1.report.done_f1, Some(1.0));
 
