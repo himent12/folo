@@ -3,7 +3,7 @@
 //!
 //! 1. `folo-world-n` @ 64x64 pixel-space (with reward/done heads, F32 & F16, 1-step & 3-step Euler)
 //! 2. `LatentFlowWorldModel` (`folo-world-n` + `WorldVae d8c8`) @ 256x256 (`32x32x8` latent, with
-//!    reward/done heads, F32, 1-step Euler): sequential `B = 1`, batched `B = 16` decoded, and
+//!    reward/done heads, F32 & F16, 1-step Euler): sequential `B = 1`, batched `B = 16` decoded, and
 //!    batched `B = 16` latents-only (`step_batch_latents`, skipping VAE decode during MPC lookahead).
 
 use std::time::Instant;

@@ -251,11 +251,14 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     for stochastic ensemble rollouts.
   - `step_batch_latents(&actions)` advances all `B` trajectories in latent space **without** invoking
     `SpatialCodec::decode` (returning `frames: None` with identical `raw_latents`, `rewards()`,
-    `done_probs()`, `dones()`, and state progression), while `decode_latents(&z)` decodes selected
-    branches on demand.
-  - `BatchedRolloutStep` provides single-transfer `rewards()`, numerically stable `f64`-computed 2-class
-    softmax `done_probs()` and `dones()` (rejecting non-finite logits cleanly), `frame_image(branch)`,
-    `frame_image_checked(branch)`, and single-transfer `frame_images()`.
+    `done_probs()`, `dones()`, and state progression), while `decode_latents(&z)` (using the active
+    `SampleConfig`) and `decode_latents_with_config(&z, &cfg)` decode selected branches on demand.
+  - `BatchedRolloutStep` provides single-transfer `rewards()` (rejecting non-finite predictions and
+    `symexp` overflows), numerically stable `f64`-computed 2-class softmax `done_probs()` and `dones()`
+    (rejecting non-finite logits cleanly), `frame_image(branch)`, `frame_image_checked(branch)`, and
+    single-transfer `frame_images()`. On browser WebGPU (`wasm32`), blocking GPU→CPU readback is
+    unsupported: transfer `step.reward_tensor`, `step.done_logits`, or `step.frames` asynchronously to
+    CPU via `folo_gpu::download_many_async` before calling these CPU decoding helpers.
 
 ## `.folo` world format (`TaskKind::World`)
 

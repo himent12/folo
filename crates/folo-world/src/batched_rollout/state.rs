@@ -1,10 +1,11 @@
 //! Batched rollout state ([`BatchedRolloutState`]) and per-step output ([`BatchedRolloutStep`])
 //! types with single-transfer CPU decoding helpers.
 
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Tensor, no_grad};
 use folo_data::Image;
 use folo_data::world::DoneFlag;
 
+use super::helpers::ensure_tight_dense;
 use crate::codec::{neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite};
 use crate::error::{Result, WorldError};
 use crate::model::symexp_f32;
@@ -39,8 +40,8 @@ pub struct BatchedRolloutState {
 }
 
 impl BatchedRolloutState {
-    /// Extract a single trajectory `branch` (`0..self.batch_size`) as a contiguous single-stream
-    /// [`RolloutState`] suitable for [`crate::RolloutEngine::restore_state`] or
+    /// Extract a single trajectory `branch` (`0..self.batch_size`) as a tight, zero-offset
+    /// single-stream [`RolloutState`] suitable for [`crate::RolloutEngine::restore_state`] or
     /// [`crate::BatchedRolloutEngine::reset_from_rollout_state`].
     pub fn branch_state(&self, branch: usize) -> Result<RolloutState> {
         let ctx_b = self.context.dims().first().copied().unwrap_or(0);
@@ -51,6 +52,24 @@ impl BatchedRolloutState {
                 self.context.dims()
             )));
         }
+        let ah_b = self.action_history.dims().first().copied().unwrap_or(0);
+        if ah_b != self.batch_size {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutState::branch_state: inconsistent batch_size {} vs action_history dims {:?}",
+                self.batch_size,
+                self.action_history.dims()
+            )));
+        }
+        if let Some(ref m) = self.memory {
+            let mem_b = m.dims().first().copied().unwrap_or(0);
+            if mem_b != self.batch_size {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutState::branch_state: inconsistent batch_size {} vs memory dims {:?}",
+                    self.batch_size,
+                    m.dims()
+                )));
+            }
+        }
         if branch >= self.batch_size {
             return Err(WorldError::Invalid(format!(
                 "BatchedRolloutState::branch_state: branch {branch} out of range 0..{}",
@@ -58,10 +77,10 @@ impl BatchedRolloutState {
             )));
         }
         let _ng = no_grad();
-        let context = self.context.narrow(0, branch, 1)?.contiguous()?;
-        let action_history = self.action_history.narrow(0, branch, 1)?.contiguous()?;
+        let context = ensure_tight_dense(&self.context.narrow(0, branch, 1)?)?;
+        let action_history = ensure_tight_dense(&self.action_history.narrow(0, branch, 1)?)?;
         let memory = match &self.memory {
-            Some(m) => Some(m.narrow(0, branch, 1)?.contiguous()?),
+            Some(m) => Some(ensure_tight_dense(&m.narrow(0, branch, 1)?)?),
             None => None,
         };
         Ok(RolloutState {
@@ -101,6 +120,9 @@ impl BatchedRolloutStep {
     }
 
     /// Download and invert symlog reward scalars for all `B` branches in a single CPU transfer.
+    ///
+    /// Returns [`WorldError::Invalid`] if `reward_tensor` has an unexpected shape, contains any
+    /// non-finite prediction, or overflows `f32` under `symexp`.
     pub fn rewards(&self) -> Result<Option<Vec<f32>>> {
         let Some(ref t) = self.reward_tensor else {
             return Ok(None);
@@ -112,8 +134,23 @@ impl BatchedRolloutStep {
                 t.dims()
             )));
         }
-        let vals = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        Ok(Some(vals.into_iter().map(symexp_f32).collect()))
+        let vals = t.to_dtype(DType::F32)?.to_vec::<f32>()?;
+        let mut rewards = Vec::with_capacity(vals.len());
+        for (branch, raw) in vals.into_iter().enumerate() {
+            if !raw.is_finite() {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutStep::rewards: branch {branch} contains non-finite symlog reward ({raw})"
+                )));
+            }
+            let decoded = symexp_f32(raw);
+            if !decoded.is_finite() {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutStep::rewards: branch {branch} symexp({raw}) overflowed to non-finite ({decoded})"
+                )));
+            }
+            rewards.push(decoded);
+        }
+        Ok(Some(rewards))
     }
 
     /// Download 2-class done logits for all `B` branches in a single CPU transfer and compute
@@ -202,17 +239,12 @@ impl BatchedRolloutStep {
                 frames.dims()
             ))
         })?;
-        if c != 3 {
+        if b == 0 || c != 3 || h == 0 || w == 0 {
             return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::frame_images: expected 3 channels, got {c}"
+                "BatchedRolloutStep::frame_images: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
             )));
         }
-        let cpu = if frames.dtype() == DType::F32 {
-            frames.to_device(Device::Cpu)?
-        } else {
-            frames.to_dtype(DType::F32)?.to_device(Device::Cpu)?
-        };
-        let vals = cpu.to_vec::<f32>()?;
+        let vals = frames.to_dtype(DType::F32)?.to_vec::<f32>()?;
         let plane = h * w;
         let stride = 3 * plane;
         let mut images = Vec::with_capacity(b);
@@ -241,7 +273,7 @@ impl BatchedRolloutStep {
                 t.dims()
             )));
         }
-        let vals = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+        let vals = t.to_dtype(DType::F32)?.to_vec::<f32>()?;
         Ok(Some(vals))
     }
 

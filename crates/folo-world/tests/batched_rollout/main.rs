@@ -1,7 +1,12 @@
 //! Comprehensive CPU & GPU tests for [`BatchedRolloutEngine`], [`BatchedRolloutState`], and
 //! [`BatchedRolloutStep`]: exact parity against `B` independent [`RolloutEngine`] streams across
 //! discrete/continuous actions, stateless/recurrent memory, pixel/latent codecs, latents-only MPC
-//! lookahead, O(1) fork/restore & branch resampling, error validation, and GPU `ForwardPlans` replay.
+//! lookahead, O(1) fork/restore & branch resampling, error/schema validation, and GPU
+//! `ForwardPlans::run_many` replay.
+
+mod gpu;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -10,29 +15,14 @@ use folo_data::world::{Action, DoneFlag};
 use folo_nn::Module;
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutStep, FlowWorldModel, LatentFlowWorldModel,
-    OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig, WorldScale,
-    WorldVae, WorldVaeConfig,
+    OdeSolver, RolloutEngine, SampleConfig, VelocityOutput, WorldActionConfig, WorldModel, WorldModelConfig,
+    WorldScale, WorldVae, WorldVaeConfig,
 };
 
-fn gpu() -> Option<Device> {
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU test, no adapter: {e}");
-            return None;
-        }
-    };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-        return None;
-    }
-    folo_gpu::init().ok()
-}
-
-fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+pub(crate) fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
     assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-    let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+    let g = got.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+    let w = want.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
     for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
         assert!(
             (a - b).abs() <= atol + rtol * b.abs(),
@@ -41,7 +31,7 @@ fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) 
     }
 }
 
-fn randomize_zero_init_layers(model: &impl Module, seed: u64) {
+pub(crate) fn randomize_zero_init_layers(model: &impl Module, seed: u64) {
     let mut rng = Rng::seed(seed);
     let _g = no_grad();
     for (name, p) in model.named_parameters() {
@@ -56,7 +46,7 @@ fn randomize_zero_init_layers(model: &impl Module, seed: u64) {
     }
 }
 
-fn clone_flow_model(src: &FlowWorldModel) -> FlowWorldModel {
+pub(crate) fn clone_flow_model(src: &FlowWorldModel) -> FlowWorldModel {
     let dst = FlowWorldModel::new(src.config().clone(), &mut Rng::seed(999)).unwrap();
     let _g = no_grad();
     for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
@@ -65,13 +55,13 @@ fn clone_flow_model(src: &FlowWorldModel) -> FlowWorldModel {
     dst
 }
 
-fn clone_latent_model(src: &LatentFlowWorldModel) -> LatentFlowWorldModel {
+pub(crate) fn clone_latent_model(src: &LatentFlowWorldModel) -> LatentFlowWorldModel {
     let flow = clone_flow_model(src.flow());
     let vae = src.vae().clone_weights().unwrap();
     LatentFlowWorldModel::new(flow, vae).unwrap()
 }
 
-fn synth_image(w: u32, h: u32, salt: u8) -> Image {
+pub(crate) fn synth_image(w: u32, h: u32, salt: u8) -> Image {
     let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
     for y in 0..h as usize {
         for x in 0..w as usize {
@@ -82,6 +72,12 @@ fn synth_image(w: u32, h: u32, salt: u8) -> Image {
         }
     }
     Image { width: w, height: h, data }
+}
+
+fn assert_tight_dense(t: &Tensor, label: &str) {
+    assert!(t.is_contiguous(), "{label}: expected contiguous");
+    assert_eq!(t.layout().offset(), 0, "{label}: expected zero offset");
+    assert_eq!(t.with_view(|v| v.storage.len()), t.numel(), "{label}: expected tight storage");
 }
 
 fn run_discrete_parity_case(memory_channels: usize) {
@@ -166,9 +162,15 @@ fn run_discrete_parity_case(memory_channels: usize) {
         }
     }
 
-    // Verify `branch_state(b)` restores cleanly into a single RolloutEngine and matches on the next step.
+    // Verify `branch_state(b)` produces tight zero-offset tensors, restores cleanly into a single
+    // RolloutEngine, and matches on the next step.
     let winning = 2usize;
     let extracted = batched.state().branch_state(winning).unwrap();
+    assert_tight_dense(&extracted.context, "branch_state context");
+    assert_tight_dense(&extracted.action_history, "branch_state action_history");
+    if let Some(ref m) = extracted.memory {
+        assert_tight_dense(m, "branch_state memory");
+    }
     let mut continued_single = RolloutEngine::new(clone_flow_model(&base_model), sample_cfg, 1).unwrap();
     continued_single.restore_state(extracted).unwrap();
     let s_next = continued_single.step(&Action::Discrete(1)).unwrap();
@@ -348,7 +350,6 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
             assert!(lat_step.frames.is_none());
             assert!(lat_step.frame_image(0).is_err());
 
-            // Exact latent, reward, done, context, and memory parity between decoded & latents-only!
             assert_close(
                 &lat_step.raw_latents,
                 &dec_step.raw_latents,
@@ -374,7 +375,6 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
             assert_eq!(lat_step.done_probs().unwrap(), dec_step.done_probs().unwrap());
             assert_eq!(lat_step.dones().unwrap(), dec_step.dones().unwrap());
 
-            // On-demand decode of latents matches decoded step!
             let on_demand = batched_latents.decode_latents(&lat_step.raw_latents).unwrap();
             assert_close(
                 &on_demand,
@@ -384,7 +384,6 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
                 &format!("latent L={context_len} t={t} decode_latents"),
             );
 
-            // Parity against B independent RolloutEngine<LatentFlowWorldModel> streams.
             for b in 0..batch {
                 let s_step = singles[b].step(&actions[b]).unwrap();
                 assert_close(
@@ -442,13 +441,11 @@ fn batched_fork_restore_select_branches_and_noise_modes() {
     engine.restore_state(fork.clone()).unwrap();
     let out_b = engine.step_batch(&actions_b).unwrap();
 
-    // Branch 0 took action 0 vs action 3 -> must diverge!
     let a0 = out_a1.frames.as_ref().unwrap().narrow(0, 0, 1).unwrap().to_vec::<f32>().unwrap();
     let b0 = out_b.frames.as_ref().unwrap().narrow(0, 0, 1).unwrap().to_vec::<f32>().unwrap();
     let max_diff = a0.iter().zip(&b0).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
     assert!(max_diff > 1e-4, "expected counterfactual divergence across forked actions, got {max_diff}");
 
-    // Restore fork again and replay actions_a -> exact deterministic match!
     engine.restore_state(fork).unwrap();
     let out_a2 = engine.step_batch(&actions_a).unwrap();
     assert_close(
@@ -538,7 +535,19 @@ fn batched_step_helpers_and_error_validation() {
     assert_eq!(dones, vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Terminated, DoneFlag::Terminated]);
     assert!(step.frame_image(4).is_err());
 
-    // 2. Non-finite done logits rejected cleanly by both done_probs() and dones().
+    // 2. Non-finite symlog reward & symexp overflow rejected cleanly by rewards().
+    for bad_rew in [vec![0.0f32, f32::NAN], vec![0.0f32, f32::INFINITY], vec![0.0f32, 100.0]] {
+        let bad_step = BatchedRolloutStep {
+            frames: None,
+            raw_latents: Tensor::zeros([2, 3, 4, 4]),
+            reward_tensor: Some(Tensor::from_vec(bad_rew, [2, 1]).unwrap()),
+            done_logits: None,
+            step: 1,
+        };
+        assert!(bad_step.rewards().is_err(), "expected non-finite/overflowing reward to error");
+    }
+
+    // 3. Non-finite done logits rejected cleanly by both done_probs() and dones().
     for bad in [
         vec![f32::NAN, 0.0, 0.0, 1.0],
         vec![0.0, f32::INFINITY, 0.0, 1.0],
@@ -555,7 +564,17 @@ fn batched_step_helpers_and_error_validation() {
         assert!(bad_step.dones().is_err(), "expected non-finite dones to error");
     }
 
-    // 3. frame_image_checked catches non-finite pre-clamp raw_latents even when frames is finite.
+    // 4. Zero spatial dims in frames rejected cleanly by frame_images() (no chunks_exact(0) panic).
+    let zero_hw_step = BatchedRolloutStep {
+        frames: Some(Tensor::zeros([1, 3, 0, 4])),
+        raw_latents: Tensor::zeros([1, 3, 4, 4]),
+        reward_tensor: None,
+        done_logits: None,
+        step: 1,
+    };
+    assert!(zero_hw_step.frame_images().is_err(), "expected zero-height frame_images to error");
+
+    // 5. frame_image_checked catches non-finite pre-clamp raw_latents even when frames is finite.
     let mut raw_bad = vec![0.0f32; 2 * 3 * 4 * 4];
     raw_bad[3 * 4 * 4 + 5] = f32::NAN;
     let checked_step = BatchedRolloutStep {
@@ -568,7 +587,7 @@ fn batched_step_helpers_and_error_validation() {
     assert!(checked_step.frame_image_checked(0).unwrap().is_some());
     assert!(checked_step.frame_image_checked(1).unwrap().is_none());
 
-    // 4. Engine construction & runtime validation errors.
+    // 6. Engine construction, overflow checks, decode_latents_with_config, & runtime validation errors.
     let cfg = WorldModelConfig::new(
         WorldScale::TinyTest,
         [16, 16],
@@ -578,6 +597,10 @@ fn batched_step_helpers_and_error_validation() {
     .with_memory_channels(4);
     let model = FlowWorldModel::new(cfg.clone(), &mut Rng::seed(7)).unwrap();
     assert!(BatchedRolloutEngine::new(clone_flow_model(&model), SampleConfig::default(), 0, 1).is_err());
+    assert!(
+        BatchedRolloutEngine::new(clone_flow_model(&model), SampleConfig::default(), usize::MAX, 1).is_err(),
+        "expected overflowing batch_size to error"
+    );
 
     let mut engine = BatchedRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 2, 1).unwrap();
     assert!(engine.step_batch(&[Action::Discrete(0)]).is_err(), "wrong action count");
@@ -592,6 +615,25 @@ fn batched_step_helpers_and_error_validation() {
     assert!(engine.select_branches(&[0]).is_err(), "wrong select_branches len");
     assert!(engine.select_branches(&[0, 2]).is_err(), "out-of-range select_branches idx");
     assert!(engine.state().branch_state(2).is_err(), "out-of-range branch_state");
+
+    // decode_latents_with_config respects explicit clamp_output = false even when engine default is true.
+    let unclamped_z = Tensor::full_with([1, 3, 16, 16], 2.5, DType::F32, Device::Cpu).unwrap();
+    let clamped_out = engine.decode_latents(&unclamped_z).unwrap().to_vec::<f32>().unwrap();
+    assert!((clamped_out[0] - 1.0).abs() < 1e-6);
+    let mut cfg_unclamped = SampleConfig::new(OdeSolver::Euler, 1);
+    cfg_unclamped.clamp_output = false;
+    let unclamped_out =
+        engine.decode_latents_with_config(&unclamped_z, &cfg_unclamped).unwrap().to_vec::<f32>().unwrap();
+    assert!((unclamped_out[0] - 2.5).abs() < 1e-6);
+
+    // branch_state rejects inconsistent action_history or memory batch dims.
+    let mut bad_ah_state = engine.fork_state();
+    bad_ah_state.action_history = Tensor::zeros_with([1, 2], DType::U32, Device::Cpu).unwrap();
+    assert!(bad_ah_state.branch_state(0).is_err());
+
+    let mut bad_mem_state = engine.fork_state();
+    bad_mem_state.memory = Some(Tensor::zeros([1, 4, 2, 2]));
+    assert!(bad_mem_state.branch_state(0).is_err());
 
     let mut bad_state = engine.fork_state();
     bad_state.batch_size = 3;
@@ -619,149 +661,67 @@ fn batched_step_helpers_and_error_validation() {
     );
 }
 
-#[test]
-fn gpu_batched_rollout_parity_and_forward_plans_replay() {
-    let Some(dev) = gpu() else { return };
+/// Mock model that flips its optional `reward` output presence on demand to verify that
+/// `BatchedRolloutEngine` rejects mid-stream schema changes without corrupting cached slot masks.
+struct SchemaFlipWorldModel {
+    cfg: WorldModelConfig,
+    emit_reward: AtomicBool,
+}
 
-    // 1. Pixel-space with recurrent memory + reward/done: GPU vs CPU parity & ForwardPlans replay.
+impl Module for SchemaFlipWorldModel {
+    fn visit_children(&self, _f: &mut dyn FnMut(&str, &dyn Module)) {}
+}
+
+impl WorldModel for SchemaFlipWorldModel {
+    fn config(&self) -> &WorldModelConfig {
+        &self.cfg
+    }
+
+    fn predict_velocity(
+        &self,
+        x_t: &Tensor,
+        _context: &Tensor,
+        _t: &Tensor,
+        _tau: &Tensor,
+        _action: &Tensor,
+    ) -> folo_world::Result<VelocityOutput> {
+        let (b, _, _, _) = x_t.dims4()?;
+        let reward = if self.emit_reward.load(Ordering::Relaxed) {
+            Some(Tensor::zeros_with([b, 1], x_t.dtype(), x_t.device())?)
+        } else {
+            None
+        };
+        let done_logits = Some(Tensor::zeros_with([b, 2], x_t.dtype(), x_t.device())?);
+        Ok(VelocityOutput { velocity: Tensor::zeros_like(x_t)?, reward, done_logits, memory_out: None })
+    }
+}
+
+#[test]
+fn batched_engine_rejects_inconsistent_output_schema() {
     let cfg = WorldModelConfig::new(
         WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 5 },
+        [8, 8],
+        1,
+        WorldActionConfig::Discrete { num_actions: 2 },
     )
-    .with_memory_channels(8)
     .with_reward_done(true);
-    let cpu_model = FlowWorldModel::new(cfg, &mut Rng::seed(71)).unwrap();
-    randomize_zero_init_layers(&cpu_model, 707);
-    let mut gpu_model = clone_flow_model(&cpu_model);
-    gpu_model.to_device(dev).unwrap();
-    gpu_model.eval();
+    let model = SchemaFlipWorldModel { cfg, emit_reward: AtomicBool::new(true) };
+    let mut engine = BatchedRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 2, 1).unwrap();
+    let acts = [Action::Discrete(0), Action::Discrete(1)];
 
-    let batch = 4usize;
-    let sample_cfg = SampleConfig::new(OdeSolver::Midpoint, 2);
-    let mut cpu_eng = BatchedRolloutEngine::new(cpu_model, sample_cfg, batch, 909).unwrap();
-    let mut gpu_eng = BatchedRolloutEngine::new(gpu_model, sample_cfg, batch, 909).unwrap();
+    let s1 = engine.step_batch(&acts).unwrap();
+    assert!(s1.reward_tensor.is_some());
+    assert!(s1.done_logits.is_some());
+    assert_eq!(engine.state().step, 1);
 
-    let frames = vec![synth_image(32, 32, 12), synth_image(32, 32, 13)];
-    let init_acts = vec![Action::Discrete(2)];
-    cpu_eng.reset_broadcast(&frames, &init_acts, Some(909)).unwrap();
-    gpu_eng.reset_broadcast(&frames, &init_acts, Some(909)).unwrap();
+    // Flip reward presence mid-stream -> must error without advancing state or corrupting slot_masks.
+    engine.model().emit_reward.store(false, Ordering::Relaxed);
+    assert!(engine.step_batch(&acts).is_err(), "expected schema flip to be rejected");
+    assert_eq!(engine.state().step, 1, "failed schema flip must not mutate engine step");
 
-    let schedule = [
-        vec![Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)],
-        vec![Action::Discrete(4), Action::Discrete(3), Action::Discrete(2), Action::Discrete(1)],
-        vec![Action::Discrete(1), Action::Discrete(4), Action::Discrete(0), Action::Discrete(2)],
-        vec![Action::Discrete(2), Action::Discrete(0), Action::Discrete(3), Action::Discrete(4)],
-    ];
-    for (t, acts) in schedule.iter().enumerate() {
-        let sc = cpu_eng.step_batch(acts).unwrap();
-        let sg = gpu_eng.step_batch(acts).unwrap();
-        assert_close(
-            sg.frames.as_ref().unwrap(),
-            sc.frames.as_ref().unwrap(),
-            5e-3,
-            5e-3,
-            &format!("gpu pixel step {t} frames"),
-        );
-        let rc = sc.rewards().unwrap().unwrap();
-        let rg = sg.rewards().unwrap().unwrap();
-        for b in 0..batch {
-            assert!((rg[b] - rc[b]).abs() < 5e-3, "gpu reward mismatch t={t} b={b}: {} vs {}", rg[b], rc[b]);
-        }
-        let pc = sc.done_probs().unwrap().unwrap();
-        let pg = sg.done_probs().unwrap().unwrap();
-        for b in 0..batch {
-            assert!(
-                (pg[b] - pc[b]).abs() < 5e-3,
-                "gpu done_prob mismatch t={t} b={b}: {} vs {}",
-                pg[b],
-                pc[b]
-            );
-        }
-    }
-    assert!(
-        gpu_eng.plan_replays() >= 2,
-        "expected ForwardPlans replays on GPU pixel BatchedRolloutEngine (replays={}, refusal={:?})",
-        gpu_eng.plan_replays(),
-        gpu_eng.plan_refusal()
-    );
-    assert!(gpu_eng.plan_refusal().is_none(), "unexpected plan refusal: {:?}", gpu_eng.plan_refusal());
-
-    // GPU select_branches parity vs CPU.
-    cpu_eng.select_branches(&[3, 1, 1, 0]).unwrap();
-    gpu_eng.select_branches(&[3, 1, 1, 0]).unwrap();
-    assert_close(&gpu_eng.state().context, &cpu_eng.state().context, 5e-3, 5e-3, "gpu select_branches ctx");
-    assert_close(
-        gpu_eng.state().memory.as_ref().unwrap(),
-        cpu_eng.state().memory.as_ref().unwrap(),
-        5e-3,
-        5e-3,
-        "gpu select_branches mem",
-    );
-
-    // 2. LatentFlowWorldModel on GPU: decoded & latents-only planning both match CPU & replay via ForwardPlans!
-    let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(4);
-    let fcfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_latent_channels(4)
-    .with_memory_channels(8)
-    .with_reward_done(true);
-    let vae = WorldVae::new(vcfg, &mut Rng::seed(81)).unwrap();
-    let flow = FlowWorldModel::new(fcfg, &mut Rng::seed(82)).unwrap();
-    randomize_zero_init_layers(&flow, 808);
-    let cpu_lat_model = LatentFlowWorldModel::new(flow, vae).unwrap();
-    let mut gpu_lat_model = clone_latent_model(&cpu_lat_model);
-    gpu_lat_model.to_device(dev).unwrap();
-    gpu_lat_model.eval();
-
-    let lat_cfg = SampleConfig::new(OdeSolver::Euler, 1);
-    let mut cpu_lat = BatchedRolloutEngine::new(cpu_lat_model, lat_cfg, batch, 1234).unwrap();
-    let mut gpu_lat = BatchedRolloutEngine::new(gpu_lat_model, lat_cfg, batch, 1234).unwrap();
-    cpu_lat.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234)).unwrap();
-    gpu_lat.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234)).unwrap();
-
-    // Run 4 latents-only steps (2 warmup + 2 replays) and verify parity + ForwardPlans replay.
-    let lat_schedule = [
-        vec![Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)],
-        vec![Action::Discrete(3), Action::Discrete(2), Action::Discrete(1), Action::Discrete(0)],
-        vec![Action::Discrete(1), Action::Discrete(0), Action::Discrete(3), Action::Discrete(2)],
-        vec![Action::Discrete(2), Action::Discrete(3), Action::Discrete(0), Action::Discrete(1)],
-    ];
-    for (t, acts) in lat_schedule.iter().enumerate() {
-        let sc = cpu_lat.step_batch_latents(acts).unwrap();
-        let sg = gpu_lat.step_batch_latents(acts).unwrap();
-        assert!(sg.frames.is_none());
-        assert_close(&sg.raw_latents, &sc.raw_latents, 5e-3, 5e-3, &format!("gpu latent-only t={t}"));
-    }
-    let replays_lat_only = gpu_lat.plan_replays();
-    assert!(
-        replays_lat_only >= 2,
-        "expected ForwardPlans replays for GPU step_batch_latents (replays={replays_lat_only}, refusal={:?})",
-        gpu_lat.plan_refusal()
-    );
-
-    // Interleave decoded step_batch on the same engine and confirm both plans replay cleanly.
-    for (t, acts) in lat_schedule.iter().enumerate() {
-        let sc = cpu_lat.step_batch(acts).unwrap();
-        let sg = gpu_lat.step_batch(acts).unwrap();
-        assert_close(
-            sg.frames.as_ref().unwrap(),
-            sc.frames.as_ref().unwrap(),
-            5e-3,
-            5e-3,
-            &format!("gpu latent-decoded t={t}"),
-        );
-    }
-    assert!(
-        gpu_lat.plan_replays() >= replays_lat_only + 2,
-        "expected ForwardPlans replays for GPU latent step_batch (before={replays_lat_only}, after={}, refusal={:?})",
-        gpu_lat.plan_replays(),
-        gpu_lat.plan_refusal()
-    );
-    assert!(gpu_lat.plan_refusal().is_none(), "unexpected latent plan refusal: {:?}", gpu_lat.plan_refusal());
+    // Flipping back to the original schema continues cleanly.
+    engine.model().emit_reward.store(true, Ordering::Relaxed);
+    let s2 = engine.step_batch(&acts).unwrap();
+    assert!(s2.reward_tensor.is_some());
+    assert_eq!(s2.step, 2);
 }

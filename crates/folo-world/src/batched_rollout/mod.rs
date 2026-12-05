@@ -23,8 +23,8 @@ use folo_data::world::Action;
 use folo_gpu::ForwardPlans;
 
 use self::helpers::{
-    build_single_action_history, empty_batched_action_history, init_batched_memory,
-    prepare_action_batch_tensor, tile_batch, validate_action_history, validate_memory,
+    build_single_action_history, checked_shape_bytes, empty_batched_action_history, ensure_tight_dense,
+    init_batched_memory, prepare_action_batch_tensor, tile_batch, validate_action_history, validate_memory,
 };
 use crate::codec::images_to_context_tensor;
 use crate::error::{Result, WorldError};
@@ -79,6 +79,11 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         if batch_size == 0 {
             return Err(WorldError::Invalid("BatchedRolloutEngine::new: batch_size must be >= 1".into()));
         }
+        if batch_size > u32::MAX as usize {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutEngine::new: batch_size {batch_size} exceeds u32::MAX"
+            )));
+        }
         sample_cfg.validate()?;
         model.eval();
         let device = model.device();
@@ -111,8 +116,15 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         }
         let latent_h = (h as usize) / ds;
         let latent_w = (w as usize) / ds;
-        let context =
-            Tensor::zeros_with([batch_size, c_z * cfg.context_len, latent_h, latent_w], dtype, device)?;
+        let ctx_c = c_z.checked_mul(cfg.context_len).ok_or_else(|| {
+            WorldError::Invalid(format!(
+                "BatchedRolloutEngine::new: context channels {c_z} * {} overflows",
+                cfg.context_len
+            ))
+        })?;
+        checked_shape_bytes(&[batch_size, ctx_c, latent_h, latent_w], dtype, "BatchedRolloutEngine context")?;
+        checked_shape_bytes(&[batch_size, c_z, latent_h, latent_w], dtype, "BatchedRolloutEngine latent")?;
+        let context = Tensor::zeros_with([batch_size, ctx_c, latent_h, latent_w], dtype, device)?;
         let action_history =
             empty_batched_action_history(&cfg.action, batch_size, cfg.context_len, dtype, device)?;
         let memory = init_batched_memory(&model, batch_size, [latent_h, latent_w], dtype, device)?;
@@ -219,49 +231,57 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         let ctx_rgb =
             images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
         let _ng = no_grad();
-        let single_ctx = if codec.is_pixel_identity() {
-            ctx_rgb
-        } else {
-            let [w, h] = cfg.image_size;
-            let pixels_01 = ctx_rgb
-                .reshape([cfg.context_len, 3, h as usize, w as usize])?
-                .add_scalar(1.0)?
-                .mul_scalar(0.5)?;
-            let latents = codec.encode(&pixels_01)?;
-            let (_, lc, lh, lw) = latents.dims4()?;
-            if lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-                return Err(WorldError::Invalid(format!(
-                    "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
-                    latents.dims(),
-                    cfg.context_len,
-                    (h as usize) / ds,
-                    (w as usize) / ds
-                )));
+        with_autocast(false, || -> Result<()> {
+            let mut single_ctx = if codec.is_pixel_identity() {
+                ctx_rgb
+            } else {
+                let [w, h] = cfg.image_size;
+                let pixels_01 = ctx_rgb
+                    .reshape([cfg.context_len, 3, h as usize, w as usize])?
+                    .add_scalar(1.0)?
+                    .mul_scalar(0.5)?;
+                let latents = codec.encode(&pixels_01)?;
+                let (lb, lc, lh, lw) = latents.dims4()?;
+                if lb != cfg.context_len || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
+                    return Err(WorldError::Invalid(format!(
+                        "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
+                        latents.dims(),
+                        cfg.context_len,
+                        (h as usize) / ds,
+                        (w as usize) / ds
+                    )));
+                }
+                latents.reshape([1, c_z * cfg.context_len, lh, lw])?
+            };
+            if single_ctx.dtype() != self.dtype {
+                single_ctx = single_ctx.to_dtype(self.dtype)?;
             }
-            latents.reshape([1, c_z * cfg.context_len, lh, lw])?
-        };
-        let single_ah = build_single_action_history(
-            &cfg.action,
-            cfg.context_len,
-            context_actions,
-            self.dtype,
-            self.device,
-        )?;
-        let b = self.state.batch_size;
-        let context = tile_batch(&single_ctx, b)?;
-        let action_history = tile_batch(&single_ah, b)?;
-        let (_, _, h, w) = context.dims4()?;
-        let memory = init_batched_memory(&self.model, b, [h, w], self.dtype, self.device)?;
-        self.state = BatchedRolloutState {
-            context,
-            action_history,
-            memory,
-            batch_size: b,
-            step: 0,
-            seed: seed.unwrap_or(self.state.seed),
-            rng_counter: 0,
-        };
-        Ok(())
+            if single_ctx.device() != self.device {
+                single_ctx = single_ctx.to_device(self.device)?;
+            }
+            let single_ah = build_single_action_history(
+                &cfg.action,
+                cfg.context_len,
+                context_actions,
+                self.dtype,
+                self.device,
+            )?;
+            let b = self.state.batch_size;
+            let context = tile_batch(&single_ctx, b)?;
+            let action_history = tile_batch(&single_ah, b)?;
+            let (_, _, h, w) = context.dims4()?;
+            let memory = init_batched_memory(&self.model, b, [h, w], self.dtype, self.device)?;
+            self.state = BatchedRolloutState {
+                context,
+                action_history,
+                memory,
+                batch_size: b,
+                step: 0,
+                seed: seed.unwrap_or(self.state.seed),
+                rng_counter: 0,
+            };
+            Ok(())
+        })
     }
 
     /// Broadcast an existing single-stream [`RolloutState`] across all `B` parallel branches on
@@ -357,7 +377,8 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
                 "BatchedRolloutEngine::reset_tensor: shape [{cb}, {c}, {h}, {w}] does not match [{b}, {expected_c}, H>0, W>0]"
             )));
         }
-        let mut ctx = context.contiguous()?;
+        let _ng = no_grad();
+        let mut ctx = ensure_tight_dense(&context)?;
         if ctx.dtype() != self.dtype {
             ctx = ctx.to_dtype(self.dtype)?;
         }
@@ -396,7 +417,7 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
             )));
         }
         let _ng = no_grad();
-        let mut ctx = context.contiguous()?;
+        let mut ctx = ensure_tight_dense(&context)?;
         if ctx.dtype() != self.dtype {
             ctx = ctx.to_dtype(self.dtype)?;
         }
@@ -462,16 +483,10 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
             "BatchedRolloutEngine::restore_state",
         )?;
         let _ng = no_grad();
-        if !state.context.is_contiguous() {
-            state.context = state.context.contiguous()?;
-        }
-        if !state.action_history.is_contiguous() {
-            state.action_history = state.action_history.contiguous()?;
-        }
-        if let Some(ref mem) = state.memory
-            && !mem.is_contiguous()
-        {
-            state.memory = Some(mem.contiguous()?);
+        state.context = ensure_tight_dense(&state.context)?;
+        state.action_history = ensure_tight_dense(&state.action_history)?;
+        if let Some(ref mem) = state.memory {
+            state.memory = Some(ensure_tight_dense(mem)?);
         }
         self.state = state;
         Ok(())
@@ -482,6 +497,7 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
     ///
     /// Useful for beam search, Sequential Monte Carlo, or multi-stage MPC where top-performing
     /// trajectories are duplicated across the batch before continuing imagination lookahead.
+    /// Updates are committed atomically so a failed allocation never leaves torn state.
     pub fn select_branches(&mut self, branch_indices: &[usize]) -> Result<()> {
         let b = self.state.batch_size;
         if branch_indices.len() != b {
@@ -504,18 +520,34 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         if !self.device.is_cpu() {
             idx_tensor = idx_tensor.to_device(self.device)?;
         }
-        self.state.context = self.state.context.index_select(0, &idx_tensor)?.contiguous()?;
-        self.state.action_history = self.state.action_history.index_select(0, &idx_tensor)?.contiguous()?;
-        if let Some(ref mem) = self.state.memory {
-            self.state.memory = Some(mem.index_select(0, &idx_tensor)?.contiguous()?);
-        }
+        let next_context = ensure_tight_dense(&self.state.context.index_select(0, &idx_tensor)?)?;
+        let next_action_history =
+            ensure_tight_dense(&self.state.action_history.index_select(0, &idx_tensor)?)?;
+        let next_memory = match &self.state.memory {
+            Some(mem) => Some(ensure_tight_dense(&mem.index_select(0, &idx_tensor)?)?),
+            None => None,
+        };
+        self.state.context = next_context;
+        self.state.action_history = next_action_history;
+        self.state.memory = next_memory;
         Ok(())
     }
 
     /// Decode a latent tensor `[N, C_z, H_z, W_z]` (e.g. `step.raw_latents` or a single winning
     /// branch slice `step.raw_latents.narrow(0, best, 1)?`) into RGB frames `[N, 3, H, W]` in
-    /// `[-1.0, 1.0]` using [`WorldModel::codec`].
+    /// `[-1.0, 1.0]` using [`WorldModel::codec`] and the engine's active [`Self::sample_config`]
+    /// (`clamp_output` setting for pixel-identity codecs).
+    ///
+    /// To decode using an explicit per-step [`SampleConfig`], call [`Self::decode_latents_with_config`].
     pub fn decode_latents(&self, latents: &Tensor) -> Result<Tensor> {
+        let cfg = self.sample_cfg;
+        self.decode_latents_with_config(latents, &cfg)
+    }
+
+    /// Decode a latent tensor `[N, C_z, H_z, W_z]` into RGB frames `[N, 3, H, W]` in `[-1.0, 1.0]`
+    /// using [`WorldModel::codec`] and `cfg.clamp_output` (for pixel-identity codecs).
+    pub fn decode_latents_with_config(&self, latents: &Tensor, cfg: &SampleConfig) -> Result<Tensor> {
+        cfg.validate()?;
         let codec = self.model.codec();
         let c_z = codec.latent_channels();
         let (n, c, h, w) = latents.dims4().map_err(|_| {
@@ -538,12 +570,12 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         }
         let _ng = no_grad();
         with_autocast(false, || -> Result<Tensor> {
-            let mut z = latents.contiguous()?;
+            let mut z = ensure_tight_dense(latents)?;
             if z.dtype() != self.dtype {
                 z = z.to_dtype(self.dtype)?;
             }
             if codec.is_pixel_identity() {
-                if self.sample_cfg.clamp_output { Ok(z.clamp(-1.0, 1.0)?) } else { Ok(z) }
+                if cfg.clamp_output { Ok(z.clamp(-1.0, 1.0)?) } else { Ok(z) }
             } else {
                 Ok(codec.decode(&z)?.mul_scalar(2.0)?.sub_scalar(1.0)?)
             }
@@ -829,6 +861,13 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
 
             let slot_mask = match recorded_mask.get() {
                 Some(m) => {
+                    if let Some(&prev) = self.slot_masks.get(&slot_key)
+                        && prev != m
+                    {
+                        return Err(WorldError::Invalid(format!(
+                            "BatchedRolloutEngine::step_batch: model changed output schema (mask {m:#x} != cached {prev:#x}) for identical plan signature"
+                        )));
+                    }
                     self.slot_masks.insert(slot_key, m);
                     m
                 }
@@ -838,6 +877,13 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
                     )
                 })?,
             };
+            if outs.len() != slot_mask.count_ones() as usize {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutEngine::step_batch: output count {} does not match slot mask {slot_mask:#x} ({} slots)",
+                    outs.len(),
+                    slot_mask.count_ones()
+                )));
+            }
 
             let mut iter = outs.into_iter();
             let frames = if (slot_mask & SLOT_RGB_FRAME) != 0 {

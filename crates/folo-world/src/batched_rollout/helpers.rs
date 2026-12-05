@@ -1,22 +1,51 @@
 //! Internal tensor-tiling, action-batch encoding, and state-validation helpers for
 //! [`super::BatchedRolloutEngine`].
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
 
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 
-/// Broadcast a `[1, d1, ...]` tensor to a contiguous `[batch_size, d1, ...]` tensor on the same
-/// device without host transfers.
+/// Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches
+/// `t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or `B×` VRAM retention when a
+/// tensor originates from a `narrow()` slice).
+pub(super) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
+    let tight =
+        t.is_contiguous() && t.layout().offset() == 0 && t.with_view(|v| v.storage.len()) == t.numel();
+    if tight {
+        return Ok(t.detach());
+    }
+    let _ng = no_grad();
+    let dst = Tensor::zeros_like(t)?;
+    dst.copy_from(t)?;
+    Ok(dst)
+}
+
+/// Validate that `dims` element count and byte size for `dtype` do not overflow `usize` (crucial
+/// on `wasm32` where `usize` is 32-bit).
+pub(super) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> Result<usize> {
+    let mut numel = 1usize;
+    for &d in dims {
+        numel = numel
+            .checked_mul(d)
+            .ok_or_else(|| WorldError::Invalid(format!("{label}: shape {dims:?} overflows element count")))?;
+    }
+    numel
+        .checked_mul(dtype.size_in_bytes())
+        .ok_or_else(|| WorldError::Invalid(format!("{label}: shape {dims:?} ({dtype}) overflows byte size")))
+}
+
+/// Broadcast a `[1, d1, ...]` tensor to a tight, contiguous `[batch_size, d1, ...]` tensor on the
+/// same device without host transfers.
 pub(super) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     let dims = single.dims();
     if dims.is_empty() || dims[0] != 1 {
         return Err(WorldError::Invalid(format!("tile_batch: expected leading batch dim 1, got {dims:?}")));
     }
     if batch_size == 1 {
-        return Ok(single.contiguous()?);
+        return ensure_tight_dense(single);
     }
     let mut target = dims.to_vec();
     target[0] = batch_size;
@@ -38,6 +67,7 @@ pub(super) fn init_batched_memory<W: WorldModel>(
             "BatchedRolloutEngine: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
         )));
     }
+    checked_shape_bytes(&shape, dtype, "BatchedRolloutEngine memory")?;
     Ok(Some(Tensor::zeros_with(shape, dtype, device)?))
 }
 
@@ -50,10 +80,23 @@ pub(super) fn empty_batched_action_history(
 ) -> Result<Tensor> {
     Ok(match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
+            checked_shape_bytes(
+                &[batch_size, context_len],
+                DType::U32,
+                "BatchedRolloutEngine action_history",
+            )?;
             Tensor::full_with([batch_size, context_len], num_actions as f64, DType::U32, device)?
         }
         WorldActionConfig::Continuous { dim } => {
-            Tensor::zeros_with([batch_size, context_len, dim + 1], dtype, device)?
+            let stride = dim.checked_add(1).ok_or_else(|| {
+                WorldError::Invalid(format!("BatchedRolloutEngine: continuous action dim {dim} overflows"))
+            })?;
+            checked_shape_bytes(
+                &[batch_size, context_len, stride],
+                dtype,
+                "BatchedRolloutEngine action_history",
+            )?;
+            Tensor::zeros_with([batch_size, context_len, stride], dtype, device)?
         }
     })
 }
