@@ -18,7 +18,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `src/config.rs` | `WorldScale` (`TinyTest`, `Nano`, `Small`, `Medium`), `WorldScaleSpec`, `WorldActionConfig`, `WorldModelConfig` |
 | `src/codec.rs` | `SpatialCodec` trait, `PixelIdentityCodec` (`[0, 1] ↔ [-1, 1]`), RGB `Image` ↔ tensor helpers |
 | `src/model/` | `mod.rs` (`WorldModel`, `VelocityOutput`, `symlog` / `symexp`), `blocks.rs` (`CondEmbed`, `AdaGnResBlock`, `BottleneckAttnBlock`, `RewardDoneHead`), `memory.rs` (`SpatialMemoryCell` ConvGRU), `unet.rs` (`FlowWorldModel`), `latent.rs` (`LatentFlowWorldModel`) |
-| `src/vae/` | `config.rs` (`WorldVaeConfig`), `model.rs` (`WorldVae` implementing `Module` + `SpatialCodec`), `loss.rs` (`VaeLossConfig`, `VaeLoss`), `io.rs` (`folo.task = "world-vae"` `.folo` weights & F16 export), `train.rs` (native `WorldVaeTrainer`) |
+| `src/vae/` | `config.rs` (`WorldVaeConfig`, `WorldVaeTrainConfig`), `model.rs` (`WorldVae` implementing `Module` + `SpatialCodec`), `loss.rs` (`VaeLossConfig`, `VaeLoss`), `io.rs` (`folo.task = "world-vae"` `.folo` weights & F16 export), `train.rs` (native `WorldVaeTrainer` with `WorldVaeEpochEvent`, `WorldRamCache` support, and deterministic `latent_scale` calibration) |
 | `src/flow.rs` | `FlowObjectiveConfig`, `FlowLoss`, `FlowObjective::compute_loss` / `compute_loss_with_memory` (Rectified Flow + context noise + CFG dropout + auxiliary reward/done losses + BPTT memory state threading) |
 | `src/sampler.rs` | `OdeSolver` (`Euler`, `Midpoint`, `Heun`), `SampleConfig`, zero-upload device-resident `sample_next_frame` / `sample_next_frame_from_noise` (`*_with_memory` variants advancing recurrent memory once per environment step) |
 | `src/rollout.rs` | `RolloutState` (including optional device-resident `memory`), `RolloutStep`, `RolloutEngine<W>` with O(1) counterfactual branching and `folo_gpu::ForwardPlans::run_many` replay |
@@ -32,7 +32,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `tests/latent_trainer.rs` | `LatentEpisodeCache` parity vs direct `WorldVae::encode`, latent `WorldTrainer` convergence & `LatentFlowWorldModel` validation, bit-exact CPU latent resume (with Self-Forcing, BPTT memory, and AMP), `cache_ram` RAM frame caching, and `SequenceAugmentConfig` (`FlipActionMap`) training & serde compatibility |
 | `tests/convergence.rs` | Deterministic CPU CI convergence gate (< 5 s) on `arena` 32×32 evaluated through `folo_bench::world::evaluate_world_entry` |
 | `tests/gpu.rs` | GPU vs CPU forward/backward & rollout parity, AMP training step, and `ForwardPlans::run_many` multi-step ODE replay |
-| `tests/vae.rs` | `WorldVae` config/shapes/gradients/`.folo` IO, CPU `WorldVaeTrainer` convergence, `LatentFlowWorldModel` unclamped latent sampling & fork determinism, and GPU latent rollout parity + `ForwardPlans::run_many` at 64×64 & 256×256 |
+| `tests/vae/` | `main.rs` + `trainer.rs`: `WorldVae` config/shapes/gradients/`.folo` IO, CPU `WorldVaeTrainer` convergence, `latent_scale` calibration, epoch events, `cache_ram` parity, cancellation, `LatentFlowWorldModel` unclamped latent sampling & fork determinism, and GPU latent rollout parity + `ForwardPlans::run_many` at 64×64 & 256×256 |
 | `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (stateless & `memory_channels = 64`; 1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
 | `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE reconstruction PSNR |
 
@@ -46,7 +46,7 @@ cargo bench -p folo-world --bench latent_rollout
 cargo run --release -p folo-world --example world-arena
 ```
 
-`tests/gpu.rs` and the GPU test in `tests/vae.rs` skip cleanly with a note when no hardware GPU adapter is available
+`tests/gpu.rs` and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading

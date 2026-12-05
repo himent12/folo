@@ -241,12 +241,12 @@ impl Shared {
         let frame_elems = 3 * plane;
 
         let cached = match &self.ram {
-            Some(c) => Some(c.get_episode(spec.ep, &*self.ds)?),
+            Some(c) => Some(c.get_episode(spec.ep)?),
             None => None,
         };
         let owned_transitions;
         let (orig_size, transitions): ([u32; 2], &EpisodeTransitions) = match &cached {
-            Some(c) => (c.orig_size, &c.transitions),
+            Some(c) => (c.orig_size, c.transitions.as_ref().expect("SequenceLoader caches transitions")),
             None => {
                 owned_transitions = self.ds.get_transitions(spec.ep)?;
                 (self.ds.episode_resolution(spec.ep), &owned_transitions)
@@ -665,7 +665,7 @@ impl SequenceLoader {
             ));
         }
         let ram = match cfg.cache {
-            CacheMode::Ram => Some(WorldRamCache::new(&*ds, cfg.size, cfg.resize_mode)?),
+            CacheMode::Ram => Some(WorldRamCache::new(ds.clone(), cfg.size, cfg.resize_mode)?),
             CacheMode::None => None,
         };
         Ok(SequenceLoader {

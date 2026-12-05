@@ -63,7 +63,8 @@ pub trait WorldDataset: Send + Sync {
     /// Decodes frame `frame` (`0..episode_len(ep)`) of episode `ep`.
     fn get_frame(&self, ep: usize, frame: usize) -> Result<Image>;
 
-    /// Zero-copy contiguous RGB24 slice for frame `frame` of episode `ep`, when stored uncompressed.
+    /// Zero-copy contiguous RGB24 slice for frame `frame` of episode `ep`, when stored uncompressed
+    /// at [`Self::episode_resolution`]`(ep)`.
     fn get_raw_rgb24(&self, _ep: usize, _frame: usize) -> Option<&[u8]> {
         None
     }
@@ -686,7 +687,8 @@ impl WorldDataset for InMemoryWorldDataset {
         e.frames.get(frame).cloned().ok_or(DataError::OutOfRange { index: frame, len: e.frames.len() })
     }
     fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
-        self.episodes.get(ep)?.frames.get(frame).map(|img| img.data.as_slice())
+        let img = self.episodes.get(ep)?.frames.get(frame)?;
+        ([img.width, img.height] == self.episode_resolution(ep)).then_some(img.data.as_slice())
     }
     fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
         let e = self.episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: self.episodes.len() })?;

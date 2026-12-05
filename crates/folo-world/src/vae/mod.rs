@@ -19,4 +19,4 @@ pub use io::{export_world_vae_f16, inspect_world_vae_meta, load_world_vae, save_
 pub use loss::{VaeLoss, VaeLossConfig};
 pub use model::WorldVae;
 #[cfg(not(target_arch = "wasm32"))]
-pub use train::{WorldVaeTrainConfig, WorldVaeTrainSummary, WorldVaeTrainer};
+pub use train::{WorldVaeEpochEvent, WorldVaeTrainConfig, WorldVaeTrainSummary, WorldVaeTrainer};

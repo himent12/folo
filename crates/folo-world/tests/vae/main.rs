@@ -1,6 +1,8 @@
 //! Unit & integration tests for [`WorldVae`], [`VaeLoss`], `.folo` VAE IO, [`WorldVaeTrainer`],
 //! [`LatentFlowWorldModel`], and CPU/GPU latent [`RolloutEngine`] parity + `ForwardPlans::run_many`.
 
+mod trainer;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -40,7 +42,7 @@ fn gpu() -> Option<Device> {
     folo_gpu::init().ok()
 }
 
-fn f32s(t: &Tensor) -> Vec<f32> {
+pub(crate) fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
 }
 
@@ -48,7 +50,7 @@ fn bits(t: &Tensor) -> Vec<u32> {
     f32s(t).into_iter().map(f32::to_bits).collect()
 }
 
-fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
+pub(crate) fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     m.named_tensors()
         .into_iter()
         .map(|nt| (nt.name, nt.tensor.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()))
@@ -67,7 +69,7 @@ fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) 
     }
 }
 
-fn synth_arena_dataset(
+pub(crate) fn synth_arena_dataset(
     episodes: usize,
     steps: usize,
     resolution: [u32; 2],

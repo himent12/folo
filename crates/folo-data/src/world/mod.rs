@@ -45,7 +45,7 @@ pub use metrics::{
 };
 pub use pack::{pack_frames_to_fep, pack_world, packed_world_len};
 pub use policy::{Policy, PolicyKind, ScriptedPolicy, expert_action};
-pub use ram_cache::{WorldRamCache, world_ram_cache_bytes};
+pub use ram_cache::{WorldRamCache, world_ram_cache_bytes, world_ram_cache_frame_bytes};
 pub use shard::{
     EpisodeIndexEntry, EpisodeWrite, FEP_HEADER_SIZE, FEP_INDEX_ENTRY_SIZE, FEP_MAGIC, FEP_VERSION,
     FepHeader, FepShard, FepWriter, ParsedEpisodeBlock, decode_frame_bytes, encode_frame,

@@ -53,7 +53,10 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   `WorldVae` implements a compact ResNet-style convolutional VAE (`4×` or `8×` spatial downsampling,
   arbitrary `latent_channels`, runtime `latent_scale`, smooth `(tanh(x) + 1) / 2` `[0, 1]` RGB output)
   satisfying the same `SpatialCodec` trait with zero host uploads and full `ForwardPlans::run_many` +
-  `wasm32` support. `FlowWorldModel` accepts arbitrary `WorldModelConfig::latent_channels` (default `3`,
+  `wasm32` support. `WorldVaeTrainer` trains `WorldVae` with optional RAM episode caching (`cache_ram` via
+  `WorldRamCache`), per-epoch progress callbacks (`WorldVaeEpochEvent`), and deterministic post-training
+  `latent_scale = (1.0 / std(mu)).clamp(0.05, 20.0)` calibration (`calibrate_latent_scale`, default `true`)
+  so saved `.folo` weights produce unit-std latents matching Rectified Flow's `z0 ~ N(0, I)`. `FlowWorldModel` accepts arbitrary `WorldModelConfig::latent_channels` (default `3`,
   omitted on serialisation when `== 3` for byte-compatibility) and `WorldModelConfig::latent_space` (default
   `false`, required `true` for latent backbones), and `LatentFlowWorldModel` pairs a `FlowWorldModel` with
   an owned `WorldVae` (cloneable via `WorldVae::clone_weights`) so samplers and `RolloutEngine` execute
