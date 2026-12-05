@@ -201,18 +201,26 @@ impl WorldRunEntry {
     }
 
     pub(crate) fn record_sample(&self, mut sample: WorldSample, png: &[u8]) -> Result<()> {
+        if !is_valid_sample_id(&sample.sample_id) {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                format!("invalid sample_id '{}'", sample.sample_id),
+            ));
+        }
         let samples_dir = self.dir.join("samples");
-        write_atomic(&samples_dir.join(format!("{}.png", sample.sample_id)), png)
-            .map_err(|e| Error::io(format!("writing sample png: {e}")))?;
-        sample.filmstrip_url = format!("/api/world/runs/{}/samples/{}.png", self.id, sample.sample_id);
         let manifest_path = samples_dir.join(format!("epoch_{:03}.json", sample.epoch));
         let mut manifest = std::fs::read(&manifest_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<WorldRunSamples>(&b).ok())
             .unwrap_or_else(|| WorldRunSamples { epoch: sample.epoch, samples: Vec::new() });
-        if !manifest.samples.iter().any(|s| s.sample_id == sample.sample_id) {
-            manifest.samples.push(sample.clone());
+        if manifest.samples.iter().any(|s| s.sample_id == sample.sample_id) {
+            return Ok(());
         }
+        write_atomic(&samples_dir.join(format!("{}.png", sample.sample_id)), png)
+            .map_err(|e| Error::io(format!("writing sample png: {e}")))?;
+        sample.filmstrip_url = format!("/api/world/runs/{}/samples/{}.png", self.id, sample.sample_id);
+        manifest.samples.push(sample.clone());
         let json_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| Error::internal(format!("serializing world samples: {e}")))?;
         write_atomic(&manifest_path, &json_bytes)
@@ -239,10 +247,17 @@ impl WorldRunEntry {
         self.finish(&mut st, status, error, error_code);
     }
 
-    pub(crate) fn clear_model_id_if(&self, model_id: &str) {
+    pub(crate) fn clear_model_id(&self) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.file.run.model_id.as_deref() == Some(model_id) {
-            st.file.run.model_id = None;
+        if st.file.run.model_id.take().is_some() {
+            self.persist(&st);
+        }
+    }
+
+    pub(crate) fn replace_model_id_if(&self, from: &str, to: Option<String>) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.file.run.model_id.as_deref() == Some(from) {
+            st.file.run.model_id = to;
             self.persist(&st);
         }
     }
@@ -495,9 +510,7 @@ impl WorldRuns {
     /// Serves a rendered rollout filmstrip PNG (`samples/{sample_id}.png`).
     pub fn sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> {
         let e = self.get_entry(id)?;
-        if sample_id.is_empty()
-            || !sample_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
+        if !is_valid_sample_id(sample_id) {
             return Err(Error::new(
                 StatusCode::NOT_FOUND,
                 "epoch_not_available",
@@ -577,6 +590,13 @@ fn latest_sample_epoch(dir: &Path) -> Option<u32> {
         .max()
 }
 
+/// Returns `true` when `s` is a safe sample identifier (`1..=128` ASCII alphanumerics, `_`, or `-`).
+pub fn is_valid_sample_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Returns `wm_<suffix>` for a world run's `best.folo`, or `wm_<suffix>-last` for `last.folo`.
 pub fn world_run_model_id(run_id: &str, last: bool) -> String {
     let suffix = run_id.strip_prefix("wrun_").unwrap_or(run_id);
@@ -604,4 +624,90 @@ fn refresh_checkpoint_flags(dir: &Path, run: &mut WorldRun) {
 
 pub(super) fn now() -> String {
     rfc3339(unix_now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_api::{WorldSample, WorldTrainConfig};
+
+    fn test_entry(dir: &Path) -> WorldRunEntry {
+        let config: WorldTrainConfig =
+            serde_json::from_value(serde_json::json!({ "dataset_id": "wds_1" })).unwrap();
+        let run = WorldRun {
+            id: "wrun_test1".into(),
+            name: "test".into(),
+            status: RunStatus::Running,
+            config,
+            created: now(),
+            started: None,
+            finished: None,
+            epoch: 1,
+            epochs: 1,
+            step: 1,
+            steps_per_epoch: 1,
+            eta_s: None,
+            best: None,
+            device: "cpu".into(),
+            model_id: None,
+            error: None,
+            error_code: None,
+            queue_position: None,
+            dataset_name: None,
+            cloud: None,
+            has_checkpoint: false,
+            has_best: false,
+        };
+        WorldRunEntry::new(
+            run.id.clone(),
+            dir.to_path_buf(),
+            WorldRunFile { run, dataset_path: String::new() },
+        )
+    }
+
+    #[test]
+    fn record_sample_rejects_traversal_and_deduplicates_sse() {
+        let dir = folo_test_support::TestDir::new("world-record-sample");
+        let run_dir = dir.join("wrun_test1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let entry = test_entry(&run_dir);
+        let mut rx = entry.sse_tx.subscribe();
+
+        assert!(is_valid_sample_id("ep1_s0-ok"));
+        assert!(!is_valid_sample_id(""));
+        assert!(!is_valid_sample_id("../evil"));
+        assert!(!is_valid_sample_id("a/b"));
+        assert!(!is_valid_sample_id(&"a".repeat(129)));
+
+        let bad = WorldSample {
+            epoch: 1,
+            sample_id: "../evil".into(),
+            episode_id: "ep0".into(),
+            start_frame: 0,
+            horizon: 1,
+            psnr_per_step: vec![],
+            filmstrip_url: String::new(),
+        };
+        assert!(entry.record_sample(bad, b"not-written").is_err());
+        assert!(!run_dir.join("evil.png").exists());
+        assert!(!dir.join("evil.png").exists());
+        assert!(!run_dir.join("samples").exists());
+        assert!(rx.try_recv().is_err());
+
+        let ok = WorldSample {
+            epoch: 1,
+            sample_id: "ep1_s0".into(),
+            episode_id: "ep0".into(),
+            start_frame: 0,
+            horizon: 1,
+            psnr_per_step: vec![Some(20.0)],
+            filmstrip_url: String::new(),
+        };
+        entry.record_sample(ok.clone(), b"\x89PNG").unwrap();
+        assert!(rx.try_recv().is_ok());
+        // Recording the same sample_id again skips rewriting and does not re-broadcast SSE.
+        entry.record_sample(ok, b"ignored").unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(std::fs::read(run_dir.join("samples").join("ep1_s0.png")).unwrap(), b"\x89PNG");
+    }
 }

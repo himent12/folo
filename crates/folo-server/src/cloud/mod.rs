@@ -162,7 +162,11 @@ impl Core {
     }
 
     pub fn run_dir(&self, id: &str) -> PathBuf {
-        self.data_dir.join("runs").join(id)
+        if id.starts_with("wrun_") {
+            self.data_dir.join("world").join("runs").join(id)
+        } else {
+            self.data_dir.join("runs").join(id)
+        }
     }
 
     fn offers(&self, c: &Connected, refresh: bool) -> Result<CloudOfferList> {

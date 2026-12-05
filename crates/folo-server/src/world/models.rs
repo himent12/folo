@@ -310,21 +310,30 @@ impl WorldModels {
 
         if let Some((run_id, entry)) = owning_entry {
             let wdir = entry.dir().join("weights");
-            for name in ["best.folo", "last.folo"] {
-                let p = wdir.join(name);
+            let best_id = world_run_model_id(&run_id, false);
+            let last_id = world_run_model_id(&run_id, true);
+            if id == last_id && wdir.join("best.folo").is_file() {
+                let p = wdir.join("last.folo");
                 if let Err(e) = std::fs::remove_file(&p)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
                     return Err(Error::io(format!("removing {}: {e}", p.display())));
                 }
+                let _ = std::fs::remove_file(self.eval_dir.join(format!("{last_id}.json")));
+                entry.replace_model_id_if(&last_id, Some(best_id));
+            } else {
+                for name in ["best.folo", "last.folo"] {
+                    let p = wdir.join(name);
+                    if let Err(e) = std::fs::remove_file(&p)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(Error::io(format!("removing {}: {e}", p.display())));
+                    }
+                }
+                entry.clear_model_id();
+                let _ = std::fs::remove_file(self.eval_dir.join(format!("{best_id}.json")));
+                let _ = std::fs::remove_file(self.eval_dir.join(format!("{last_id}.json")));
             }
-            entry.clear_model_id_if(id);
-            let _ = std::fs::remove_file(
-                self.eval_dir.join(format!("{}.json", world_run_model_id(&run_id, false))),
-            );
-            let _ = std::fs::remove_file(
-                self.eval_dir.join(format!("{}.json", world_run_model_id(&run_id, true))),
-            );
         } else {
             if let Err(e) = std::fs::remove_file(&mref.path)
                 && e.kind() != std::io::ErrorKind::NotFound

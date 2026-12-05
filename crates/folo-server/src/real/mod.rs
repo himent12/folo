@@ -435,6 +435,7 @@ impl RealStore {
 
 impl Drop for RealStore {
     fn drop(&mut self) {
+        self.cloud.shutdown();
         if let Some(benches) = &self.benches {
             benches.shutdown();
         }

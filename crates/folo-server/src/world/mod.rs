@@ -607,6 +607,11 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
             "vae_id: latent VAE world training execution is not yet enabled on the server (lands in the follow-up latent server PR)",
         ));
     }
+    if c.flip_augment {
+        return Err(err_invalid_config(
+            "flip_augment: horizontal flip sequence augmentation is not yet enabled on the server",
+        ));
+    }
     if let Some(ref compute) = c.compute {
         crate::cloud::check_limits(compute)?;
         if !matches!(c.device.trim().to_ascii_lowercase().as_str(), "" | "auto") {

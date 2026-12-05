@@ -53,6 +53,10 @@ pub(super) struct MockSession {
     pub model_id: String,
     pub arch: WorldArch,
     pub resolution: u32,
+    pub width: u32,
+    pub height: u32,
+    pub memory_channels: u32,
+    pub latent_space: bool,
     pub action_space: WorldActionSpace,
     pub data_action_space: ActionSpace,
     pub denoise_steps: u32,
@@ -86,7 +90,7 @@ impl MockSession {
     }
 
     fn format_frame(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
-        format_session_frame(&self.id, [self.resolution, self.resolution], index, key, png, format)
+        format_session_frame(&self.id, [self.width, self.height], index, key, png, format)
     }
 
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
@@ -101,10 +105,10 @@ impl MockSession {
             step: self.step,
             created: self.created.clone(),
             frame: self.format_frame(self.step, &self.current_frame_key, &self.current_png, format),
-            width: Some(self.resolution),
-            height: Some(self.resolution),
-            memory_channels: 0,
-            latent_space: false,
+            width: Some(self.width),
+            height: Some(self.height),
+            memory_channels: self.memory_channels,
+            latent_space: self.latent_space,
         }
     }
 }
@@ -120,14 +124,14 @@ impl MockWorlds {
         &self,
         model_env_name: &str,
         model_action_space: &ActionSpace,
-        resolution: u32,
+        size: [u32; 2],
         init: &WorldSessionInit,
         session_seed: u64,
     ) -> Result<(Box<dyn Environment>, Vec<u8>)> {
         let make_model_env = |seed: u64| -> Result<Box<dyn Environment>> {
             let mut sim = create_env(
                 model_env_name,
-                EnvConfig { resolution: [resolution, resolution], max_steps: 4096, ..EnvConfig::default() },
+                EnvConfig { resolution: size, max_steps: 4096, ..EnvConfig::default() },
             )
             .map_err(|e| Error::internal(e.to_string()))?;
             sim.reset(seed);
@@ -138,11 +142,7 @@ impl MockWorlds {
                 let env_id = canonical_env(env)?;
                 let mut sim = create_env(
                     env_id,
-                    EnvConfig {
-                        resolution: [resolution, resolution],
-                        max_steps: 4096,
-                        ..EnvConfig::default()
-                    },
+                    EnvConfig { resolution: size, max_steps: 4096, ..EnvConfig::default() },
                 )
                 .map_err(|e| Error::internal(e.to_string()))?;
                 let first = sim.reset(*seed);
@@ -164,11 +164,7 @@ impl MockWorlds {
                 let sim_seed = folo_data::mix_seed(&[ds.seed, ep_idx, *frame as u64]);
                 let mut sim = create_env(
                     &ds.env_name,
-                    EnvConfig {
-                        resolution: [resolution, resolution],
-                        max_steps: 4096,
-                        ..EnvConfig::default()
-                    },
+                    EnvConfig { resolution: size, max_steps: 4096, ..EnvConfig::default() },
                 )
                 .map_err(|e| Error::internal(e.to_string()))?;
                 let stepper = if &sim.action_space() == model_action_space {
@@ -180,7 +176,7 @@ impl MockWorlds {
                 Ok((stepper, encode_png(img)?))
             }
             WorldSessionInit::FrameBase64 { png_base64 } => {
-                let img = decode_init_base64(png_base64, [resolution, resolution])?;
+                let img = decode_init_base64(png_base64, size)?;
                 let sim = make_model_env(session_seed)?;
                 Ok((sim, encode_png(&img)?))
             }
@@ -286,16 +282,14 @@ impl MockWorlds {
 
         let data_action_space = action_space_to_data(&entry.model.action_space)?;
         let action_space = entry.model.action_space.clone();
-        let (env, initial_png) = self.init_mock_env(
-            &entry.env_name,
-            &data_action_space,
-            entry.model.imgsz.max(32),
-            &req.init,
-            req.seed,
-        )?;
+        let width = entry.model.width.unwrap_or(entry.model.imgsz).max(32);
+        let height = entry.model.height.unwrap_or(entry.model.imgsz).max(32);
+        let resolution = width.max(height);
+        let (env, initial_png) =
+            self.init_mock_env(&entry.env_name, &data_action_space, [width, height], &req.init, req.seed)?;
 
         let mut pool = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let id = unique_id("ws", fnv1a(req.model_id.as_bytes()) ^ unix_now().to_bits(), |c| {
+        let id = unique_id("ws", fnv1a(entry.model.id.as_bytes()) ^ unix_now().to_bits(), |c| {
             pool.sessions.contains_key(c)
         });
         let mut frames = VecDeque::with_capacity(16);
@@ -304,7 +298,11 @@ impl MockWorlds {
             id: id.clone(),
             model_id: entry.model.id,
             arch: entry.model.arch,
-            resolution: entry.model.imgsz.max(32),
+            resolution,
+            width,
+            height,
+            memory_channels: entry.model.memory_channels,
+            latent_space: entry.model.latent_space,
             action_space,
             data_action_space,
             denoise_steps,
@@ -392,7 +390,7 @@ impl MockWorlds {
         let init = req.init.unwrap_or_else(|| s.original_init.clone());
         let seed = req.seed.unwrap_or(s.original_seed);
         let (env, png) =
-            self.init_mock_env(&s.model_env_name, &s.data_action_space, s.resolution, &init, seed)?;
+            self.init_mock_env(&s.model_env_name, &s.data_action_space, [s.width, s.height], &init, seed)?;
         s.env = env;
         s.step = 0;
         let key = s.next_key();
@@ -431,7 +429,7 @@ impl MockWorlds {
 
         let start_step = s.step;
         let session_id = s.id.clone();
-        let resolution = s.resolution;
+        let size = [s.width, s.height];
         let predict_reward = s.predict_reward;
         let predict_done = s.predict_done;
         let mut next_seq = s.frame_seq;
@@ -459,7 +457,7 @@ impl MockWorlds {
                 };
                 frames.push(format_session_frame(
                     &session_id,
-                    [resolution, resolution],
+                    size,
                     start_step + step_offset as u64 + 1,
                     &key,
                     &png,

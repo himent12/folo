@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use folo_api::{
     CloudInstanceStatus, CloudOffer, CloudPhase, FEATURE_WORLD_MODELS, Health, LogLevel, RunStatus,
-    SystemResponse, TransferProgress, WorldEvent, WorldRun, WorldRunMetrics,
+    StatusEvent, SystemResponse, TransferProgress, WorldEvent, WorldRun, WorldRunMetrics,
 };
 use folo_client::Client;
 use folo_client::sse::SseEnd;
@@ -24,7 +24,7 @@ use super::files::{self, RunLock};
 use super::state::Outcome;
 use super::{Connected, Core, worker};
 use crate::util::{fnv1a, rfc3339, unix_now};
-use crate::world::runs::{WorldRunEntry, world_run_model_id};
+use crate::world::runs::{WorldRunEntry, is_valid_sample_id, world_run_model_id};
 
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const COST_EVERY: Duration = Duration::from_secs(60);
@@ -65,6 +65,12 @@ fn failed(code: &str, message: impl Into<String>) -> WorldHalt {
 enum Endpoint {
     Fixed(folo_cloud::Endpoint),
     Instance(String),
+}
+
+struct MirrorEnd {
+    remote: Option<WorldRun>,
+    terminal_status: Option<StatusEvent>,
+    time_up: bool,
 }
 
 struct WorldRelease {
@@ -286,8 +292,8 @@ impl WorldExec {
         let client = self.boot(endpoint)?;
         let remote_dataset_id = self.sync(&client)?;
         let remote_run_id = self.start_worker_run(&client, remote_dataset_id)?;
-        let (end_run, time_up) = self.mirror_until_done(&client, &remote_run_id)?;
-        self.collect(&client, &remote_run_id, end_run, time_up)
+        let end = self.mirror_until_done(&client, &remote_run_id)?;
+        self.collect(&client, &remote_run_id, end)
     }
 
     fn provision(&mut self, release: &mut WorldRelease) -> std::result::Result<Endpoint, WorldHalt> {
@@ -574,11 +580,18 @@ impl WorldExec {
         }
     }
 
+    fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {
+        if self.instance_id.is_none() {
+            let quick = client.until(Instant::now() + Duration::from_secs(2));
+            let _ = quick.stop_world_run(remote_id);
+        }
+    }
+
     fn mirror_until_done(
         &self,
         client: &Client,
         remote_id: &str,
-    ) -> std::result::Result<(Option<WorldRun>, bool), WorldHalt> {
+    ) -> std::result::Result<MirrorEnd, WorldHalt> {
         let t = self.core.tuning.clone();
         let sse_window = (t.poll * 20).clamp(Duration::from_millis(250), Duration::from_secs(3));
         let (mut stop_requested_at, mut stop_acked, mut time_up) = (None, false, false);
@@ -587,6 +600,9 @@ impl WorldExec {
 
         loop {
             if self.core.halt.is_on() {
+                if !stop_acked {
+                    self.stop_remote_on_halt(client, remote_id);
+                }
                 return Err(WorldHalt::Stopped("stopped because the server is shutting down".into()));
             }
             if self.instance_ended() {
@@ -609,7 +625,11 @@ impl WorldExec {
             if let Some(req_at) = stop_requested_at {
                 if Instant::now() >= req_at + t.lost_grace {
                     self.warn("the worker's world run did not stop in time; collecting what it has");
-                    return Ok((client.get_world_run(remote_id).ok(), time_up));
+                    return Ok(MirrorEnd {
+                        remote: client.get_world_run(remote_id).ok(),
+                        terminal_status: None,
+                        time_up,
+                    });
                 }
                 if !stop_acked {
                     match client.stop_world_run(remote_id) {
@@ -620,16 +640,29 @@ impl WorldExec {
                 }
             }
 
-            let mut terminal_seen = false;
-            let mut got_any_sse = false;
-            let sse_res = client.stream_world_events(remote_id, Some(sse_window), |ev| {
-                got_any_sse = true;
+            let window = match stop_requested_at {
+                Some(req_at) => sse_window
+                    .min((req_at + t.lost_grace).saturating_duration_since(Instant::now()))
+                    .max(Duration::from_millis(1)),
+                None => sse_window,
+            };
+
+            let mut terminal_status: Option<StatusEvent> = None;
+            let sse_res = client.stream_world_events(remote_id, Some(window), |ev| {
                 match ev {
                     WorldEvent::Step(s) => self.entry.record_step(s),
                     WorldEvent::Epoch(e) => self.entry.record_epoch(e),
                     WorldEvent::Sample(sample) => {
-                        if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
-                            let _ = self.entry.record_sample(sample, &png);
+                        if is_valid_sample_id(&sample.sample_id) {
+                            if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
+                                let _ = self.entry.record_sample(sample, &png);
+                            }
+                        } else {
+                            tracing::warn!(
+                                run = %self.entry.id(),
+                                sample_id = %sample.sample_id,
+                                "ignoring remote world sample with invalid sample_id"
+                            );
                         }
                     }
                     WorldEvent::Log(line) => self.entry.record_log(line),
@@ -638,7 +671,7 @@ impl WorldExec {
                             self.entry.mark_running(None, st.steps_per_epoch);
                         }
                         if !st.status.is_active() {
-                            terminal_seen = true;
+                            terminal_status = Some(st);
                             return ControlFlow::Break(());
                         }
                     }
@@ -654,60 +687,74 @@ impl WorldExec {
                 }
             });
 
-            match sse_res {
-                Ok(SseEnd::Stopped | SseEnd::Eof | SseEnd::TimedOut) => {
-                    if got_any_sse {
-                        self.clear_unanswered();
-                        (wait, unreachable, gone) = (t.poll, None, None);
-                    }
-                    if let Ok(remote) = client.get_world_run(remote_id) {
+            if self.core.halt.is_on() && terminal_status.is_none() {
+                if !stop_acked {
+                    self.stop_remote_on_halt(client, remote_id);
+                }
+                return Err(WorldHalt::Stopped("stopped because the server is shutting down".into()));
+            }
+
+            let worker_err = match sse_res {
+                Ok(SseEnd::Stopped | SseEnd::Eof | SseEnd::TimedOut) => match client.get_world_run(remote_id)
+                {
+                    Ok(remote) => {
                         self.clear_unanswered();
                         (wait, unreachable, gone) = (t.poll, None, None);
                         self.entry.mark_running(Some(remote.device.clone()), remote.steps_per_epoch);
                         let _ = self.sync_metrics(client, remote_id);
-                        if terminal_seen || !remote.status.is_active() {
-                            return Ok((Some(remote), time_up));
+                        if terminal_status.is_some() || !remote.status.is_active() {
+                            return Ok(MirrorEnd { remote: Some(remote), terminal_status, time_up });
                         }
-                    } else if terminal_seen {
-                        return Ok((None, time_up));
+                        None
                     }
-                }
-                Err(e) if e.code() == "world_run_not_found" => {
+                    Err(_) if terminal_status.is_some() => {
+                        return Ok(MirrorEnd { remote: None, terminal_status, time_up });
+                    }
+                    Err(e) => Some(e),
+                },
+                Err(e) => Some(e),
+            };
+
+            if let Some(e) = worker_err {
+                if e.code() == "world_run_not_found" {
                     return Err(failed(
                         "cloud_instance_lost",
                         "the worker no longer has the world run (its server restarted or was replaced)",
                     ));
                 }
-                Err(e) => {
-                    if unreachable.is_none() {
-                        let now_ts = rfc3339(unix_now());
-                        self.entry.update_cloud(|c| {
-                            c.unanswered_since.get_or_insert(now_ts);
-                        });
-                        self.warn(format!(
-                            "the worker did not answer ({e}); the world run goes on there, retrying"
-                        ));
-                    }
-                    let since = *unreachable.get_or_insert_with(Instant::now);
-                    wait = (wait * 2).min(t.poll_max);
-                    let lost = match self.instance_state() {
-                        Some(state) => {
-                            if state.is_lost() {
-                                gone.get_or_insert_with(Instant::now);
-                            } else {
-                                gone = None;
-                            }
-                            gone.is_some_and(|g| g.elapsed() >= t.lost_grace)
+                if unreachable.is_none() {
+                    let now_ts = rfc3339(unix_now());
+                    self.entry.update_cloud(|c| {
+                        c.unanswered_since.get_or_insert(now_ts);
+                    });
+                    self.warn(format!(
+                        "the worker did not answer ({e}); the world run goes on there, retrying"
+                    ));
+                }
+                let since = *unreachable.get_or_insert_with(Instant::now);
+                wait = (wait * 2).min(t.poll_max);
+                let lost = match self.instance_state() {
+                    Some(state) => {
+                        if state.is_lost() {
+                            gone.get_or_insert_with(Instant::now);
+                        } else {
+                            gone = None;
                         }
-                        None => self.instance_id.is_none() && since.elapsed() >= t.lost_grace,
-                    };
-                    if lost {
-                        return Err(failed(
-                            "cloud_instance_lost",
-                            format!("the worker stopped answering ({e}) and its instance is gone"),
-                        ));
+                        gone.is_some_and(|g| g.elapsed() >= t.lost_grace)
                     }
-                    self.wait(wait)?;
+                    None => self.instance_id.is_none() && since.elapsed() >= t.lost_grace,
+                };
+                if lost {
+                    return Err(failed(
+                        "cloud_instance_lost",
+                        format!("the worker stopped answering ({e}) and its instance is gone"),
+                    ));
+                }
+                if let Err(halt) = self.wait(wait) {
+                    if self.core.halt.is_on() && !stop_acked {
+                        self.stop_remote_on_halt(client, remote_id);
+                    }
+                    return Err(halt);
                 }
             }
 
@@ -740,6 +787,14 @@ impl WorldExec {
     fn sync_latest_samples(&self, client: &Client, remote_id: &str) {
         if let Ok(samples) = client.world_run_samples(remote_id, None) {
             for sample in samples.samples {
+                if !is_valid_sample_id(&sample.sample_id) {
+                    tracing::warn!(
+                        run = %self.entry.id(),
+                        sample_id = %sample.sample_id,
+                        "ignoring remote world sample with invalid sample_id"
+                    );
+                    continue;
+                }
                 if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
                     let _ = self.entry.record_sample(sample, &png);
                 }
@@ -751,8 +806,7 @@ impl WorldExec {
         &self,
         client: &Client,
         remote_id: &str,
-        end: Option<WorldRun>,
-        time_up: bool,
+        end: MirrorEnd,
     ) -> std::result::Result<Outcome, WorldHalt> {
         let _ = self.sync_metrics(client, remote_id);
         self.sync_latest_samples(client, remote_id);
@@ -762,51 +816,66 @@ impl WorldExec {
             .map_err(|e| failed("cloud_sync_failed", format!("creating {}: {e}", weights_dir.display())))?;
 
         let mut copied_any = false;
-        for last in [true, false] {
-            let file = if last { "last.folo" } else { "best.folo" };
-            let remote_mid = world_run_model_id(remote_id, last);
-            let staged = weights_dir.join(format!(".{file}.final.download"));
-            let dest = weights_dir.join(file);
-            let mut shown = None::<Instant>;
-            let mut progress = |p: TransferProgress| self.emit_progress(&mut shown, p, p.total_bytes);
-            let stop = || self.core.halt.is_on();
-            let mut ctl = Control { progress: &mut progress, stop: &stop, backoff: transfer::FIRST_BACKOFF };
-            match client.download_world_model_weights(&remote_mid, &staged, &mut ctl) {
-                Ok(_) => {
-                    let placed = folo_nn::io::rename_over_observed(
-                        &staged,
-                        &dest,
-                        folo_nn::io::RenameRetry::DEFAULT,
-                        &mut || {},
-                    );
-                    if let Err(e) = placed {
-                        let _ = std::fs::remove_file(&staged);
-                        return Err(failed("cloud_sync_failed", format!("placing weights/{file}: {e}")));
+        if end.remote.is_some() || end.terminal_status.is_some() {
+            for last in [true, false] {
+                let file = if last { "last.folo" } else { "best.folo" };
+                let remote_mid = world_run_model_id(remote_id, last);
+                let staged = weights_dir.join(format!(".{file}.final.download"));
+                let dest = weights_dir.join(file);
+                let mut shown = None::<Instant>;
+                let mut progress = |p: TransferProgress| self.emit_progress(&mut shown, p, p.total_bytes);
+                let stop = || self.core.halt.is_on();
+                let mut ctl =
+                    Control { progress: &mut progress, stop: &stop, backoff: transfer::FIRST_BACKOFF };
+                match client.download_world_model_weights(&remote_mid, &staged, &mut ctl) {
+                    Ok(_) => {
+                        let placed = folo_nn::io::rename_over_observed(
+                            &staged,
+                            &dest,
+                            folo_nn::io::RenameRetry::DEFAULT,
+                            &mut || {},
+                        );
+                        if let Err(e) = placed {
+                            let _ = std::fs::remove_file(&staged);
+                            return Err(failed("cloud_sync_failed", format!("placing weights/{file}: {e}")));
+                        }
+                        copied_any = true;
+                        self.info(format!("copied weights/{file}"));
                     }
-                    copied_any = true;
-                    self.info(format!("copied weights/{file}"));
-                }
-                Err(TransferError::Failed(e)) if e.code() == "world_model_not_found" => {
-                    let _ = std::fs::remove_file(&staged);
-                }
-                Err(TransferError::Stopped) => {
-                    let _ = std::fs::remove_file(&staged);
-                    return Err(WorldHalt::Stopped("stopped while copying weights".into()));
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&staged);
-                    return Err(failed("cloud_sync_failed", format!("copying weights/{file}: {e}")));
+                    Err(TransferError::Failed(e)) if e.code() == "world_model_not_found" => {
+                        let _ = std::fs::remove_file(&staged);
+                    }
+                    Err(TransferError::Stopped) => {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err(WorldHalt::Stopped("stopped while copying weights".into()));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err(failed("cloud_sync_failed", format!("copying weights/{file}: {e}")));
+                    }
                 }
             }
         }
         if copied_any {
             self.entry.update_cloud(|c| c.synced = Some(rfc3339(unix_now())));
         }
-        let outcome = match end {
-            Some(r) => Outcome { status: r.status, error: r.error, error_code: r.error_code },
-            None => Outcome::plain(RunStatus::Stopped),
+        let outcome = match (end.remote, end.terminal_status) {
+            (Some(r), _) if !r.status.is_active() => {
+                Outcome { status: r.status, error: r.error, error_code: r.error_code }
+            }
+            (_, Some(st)) if !st.status.is_active() => {
+                Outcome { status: st.status, error: st.error, error_code: st.error_code }
+            }
+            (Some(r), _) => Outcome::failed(
+                "cloud_instance_lost",
+                format!("the worker's world run did not stop in time (still {:?})", r.status),
+            ),
+            (None, _) => Outcome::failed(
+                "cloud_instance_lost",
+                "the worker's world run did not reach a terminal state in time",
+            ),
         };
-        if time_up && outcome.status == RunStatus::Stopped {
+        if end.time_up && outcome.status == RunStatus::Stopped {
             self.info(format!("the time limit of {} ended the world run", self.hours()));
         }
         Ok(outcome)

@@ -50,6 +50,7 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
         json!({ "dataset_id": ds.id, "terminal_oversample": 0, "device": "cpu" }),
         json!({ "dataset_id": ds.id, "terminal_oversample": 65, "device": "cpu" }),
         json!({ "dataset_id": ds.id, "vae_id": "wvae_1", "device": "cpu" }),
+        json!({ "dataset_id": ds.id, "flip_augment": true, "device": "cpu" }),
         json!({
             "dataset_id": ds.id,
             "device": "cpu",
@@ -120,7 +121,6 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
                 "self_forcing_prob": 0.0,
                 "terminal_oversample": 2,
                 "cache_ram": true,
-                "flip_augment": true,
                 "predict_reward": true,
                 "predict_done": true
             }),
@@ -129,7 +129,7 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
     assert_eq!(run.config.resolved_size(), [40, 24]);
     assert_eq!(run.config.memory_channels, 8);
     assert_eq!(run.config.bptt_steps, 2);
-    assert!(run.config.cache_ram && run.config.flip_augment);
+    assert!(run.config.cache_ram && !run.config.flip_augment);
 
     // Wait until a mid-run checkpoint exists (or run finishes), then open a live checkpoint session.
     let mid_or_done = wait_async("first checkpoint", Duration::from_secs(60), || async {
@@ -399,4 +399,599 @@ async fn cloud_world_training_uploads_dataset_mirrors_sse_and_collects_weights()
     drop(control_store);
     worker_task.abort();
     drop(worker_store);
+}
+
+#[derive(Clone, Copy)]
+enum FakeWorkerMode {
+    HoldUntilNotified,
+    EmitTraversalSample,
+    IgnoreStop,
+}
+
+struct FakeWorkerState {
+    mode: FakeWorkerMode,
+    status: std::sync::Mutex<RunStatus>,
+    release: tokio::sync::Notify,
+    bad_sample_png_hits: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeWorkerState {
+    fn new(mode: FakeWorkerMode) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            status: std::sync::Mutex::new(RunStatus::Running),
+            release: tokio::sync::Notify::new(),
+            bad_sample_png_hits: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn world_run(&self) -> WorldRun {
+        let status = *self.status.lock().unwrap();
+        let config: WorldTrainConfig =
+            serde_json::from_value(json!({ "dataset_id": "wds_remote1" })).unwrap();
+        WorldRun {
+            id: "wrun_remote1".into(),
+            name: "remote".into(),
+            status,
+            config,
+            created: "2026-11-01T00:00:00Z".into(),
+            started: Some("2026-11-01T00:00:01Z".into()),
+            finished: (!status.is_active()).then(|| "2026-11-01T00:00:02Z".into()),
+            epoch: 1,
+            epochs: 1,
+            step: 1,
+            steps_per_epoch: 1,
+            eta_s: None,
+            best: None,
+            device: "cpu".into(),
+            model_id: None,
+            error: None,
+            error_code: None,
+            queue_position: None,
+            dataset_name: Some("ds".into()),
+            cloud: None,
+            has_checkpoint: false,
+            has_best: false,
+        }
+    }
+}
+
+async fn start_fake_worker(
+    mode: FakeWorkerMode,
+) -> (String, Arc<FakeWorkerState>, tokio::task::JoinHandle<()>) {
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::response::sse::Sse;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::Ordering;
+
+    let st = FakeWorkerState::new(mode);
+    let app =
+        Router::new()
+            .route(
+                "/api/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "mock": false,
+                        "features": ["uploads", "run_cursors", "run_checkpoint", "world_models"]
+                    }))
+                }),
+            )
+            .route(
+                "/api/system",
+                get(|| async {
+                    Json(json!({
+                        "cpu": { "name": "fake", "threads": 2, "util": 0.0 },
+                        "memory": { "used_bytes": 0, "total_bytes": 1024 },
+                        "gpus": [],
+                        "features": ["uploads", "run_cursors", "run_checkpoint", "world_models"],
+                        "capabilities": {
+                            "device": "cpu",
+                            "shader_f16": false,
+                            "tensor_cores": { "available": false, "enabled": false },
+                            "amp": { "available": false, "reason": "cpu" }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/uploads",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "existing": {
+                                "world_dataset": {
+                                    "id": "wds_remote1",
+                                    "name": "remote-ds",
+                                    "path": "/tmp/remote-ds",
+                                    "format": "packed",
+                                    "env": "arena",
+                                    "resolution": 32,
+                                    "fps": 10.0,
+                                    "action_space": { "kind": "discrete", "names": ["noop"] },
+                                    "episodes": 3,
+                                    "frames": 18,
+                                    "splits": { "train": 2, "val": 1, "test": 0 },
+                                    "has_rewards": true,
+                                    "has_dones": true,
+                                    "created": "2026-11-01T00:00:00Z"
+                                }
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/world/runs",
+                get(|| async { Json(json!({ "runs": [] })) }).post(
+                    |State(s): State<Arc<FakeWorkerState>>| async move {
+                        (StatusCode::CREATED, Json(s.world_run()))
+                    },
+                ),
+            )
+            .route(
+                "/api/world/runs/{id}",
+                get(|State(s): State<Arc<FakeWorkerState>>| async move { Json(s.world_run()) }),
+            )
+            .route(
+                "/api/world/runs/{id}/stop",
+                post(|State(s): State<Arc<FakeWorkerState>>| async move {
+                    if matches!(s.mode, FakeWorkerMode::IgnoreStop) {
+                        *s.status.lock().unwrap() = RunStatus::Stopping;
+                    }
+                    Json(s.world_run())
+                }),
+            )
+            .route(
+                "/api/world/runs/{id}/metrics",
+                get(|| async { Json(json!({ "steps": [], "epochs": [] })) }),
+            )
+            .route(
+                "/api/world/runs/{id}/samples",
+                get(|State(s): State<Arc<FakeWorkerState>>| async move {
+                    if matches!(s.mode, FakeWorkerMode::EmitTraversalSample) {
+                        Json(json!({
+                            "epoch": 1,
+                            "samples": [{
+                                "epoch": 1,
+                                "sample_id": "../evil",
+                                "episode_id": "ep0",
+                                "start_frame": 0,
+                                "horizon": 1,
+                                "psnr_per_step": [],
+                                "filmstrip_url": "/api/world/runs/wrun_remote1/samples/..%2Fevil.png"
+                            }]
+                        }))
+                        .into_response()
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "error": { "code": "epoch_not_available", "message": "none" } })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/world/runs/{id}/samples/{sample_png}",
+                get(
+                    |State(s): State<Arc<FakeWorkerState>>, Path((_, _)): Path<(String, String)>| async move {
+                        s.bad_sample_png_hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, b"\x89PNG".to_vec())
+                    },
+                ),
+            )
+            .route(
+                "/api/world/runs/{id}/events",
+                get(|State(s): State<Arc<FakeWorkerState>>| async move {
+                    let stream = async_stream_events(s);
+                    Sse::new(stream)
+                }),
+            )
+            .route(
+                "/api/world/models/{id}/weights",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": { "code": "world_model_not_found", "message": "none" } })),
+                    )
+                }),
+            )
+            .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, st, task)
+}
+
+fn async_stream_events(
+    s: Arc<FakeWorkerState>,
+) -> impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> {
+    use axum::response::sse::Event;
+    futures_util::stream::unfold((s, 0u8), |(s, stage)| async move {
+        match (s.mode, stage) {
+            (FakeWorkerMode::HoldUntilNotified, 0) => {
+                let ev = Event::default().event("status").data(r#"{"status":"running","error":null}"#);
+                Some((Ok(ev), (s, 1)))
+            }
+            (FakeWorkerMode::HoldUntilNotified, 1) => {
+                if s.status.lock().unwrap().is_active() {
+                    s.release.notified().await;
+                }
+                let ev = Event::default().event("status").data(r#"{"status":"completed","error":null}"#);
+                Some((Ok(ev), (s, 2)))
+            }
+            (FakeWorkerMode::EmitTraversalSample, 0) => {
+                let ev = Event::default().event("sample").data(
+                    r#"{"epoch":1,"sample_id":"../evil","episode_id":"ep0","start_frame":0,"horizon":1,"psnr_per_step":[],"filmstrip_url":""}"#,
+                );
+                Some((Ok(ev), (s, 1)))
+            }
+            (FakeWorkerMode::EmitTraversalSample, 1) => {
+                *s.status.lock().unwrap() = RunStatus::Completed;
+                let ev = Event::default().event("status").data(r#"{"status":"completed","error":null}"#);
+                Some((Ok(ev), (s, 2)))
+            }
+            (FakeWorkerMode::IgnoreStop, 0) => {
+                let ev = Event::default().event("status").data(r#"{"status":"running","error":null}"#);
+                Some((Ok(ev), (s, 1)))
+            }
+            (FakeWorkerMode::IgnoreStop, 1) => {
+                // Keep stream open until client window times out; never emit a terminal status.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                None
+            }
+            _ => None,
+        }
+    })
+}
+
+struct FakeProvisioningProvider {
+    worker_url: String,
+    terminations: Arc<std::sync::atomic::AtomicUsize>,
+    live_terminations: Arc<std::sync::atomic::AtomicUsize>,
+    live_flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl folo_cloud::Provider for FakeProvisioningProvider {
+    fn info(&self) -> CloudProvider {
+        CloudProvider {
+            id: "fakeprov".into(),
+            name: "FakeProv".into(),
+            about: "test provisioning provider".into(),
+            docs_url: None,
+            fields: vec![CloudField {
+                key: "api_key".into(),
+                label: "API key".into(),
+                secret: true,
+                required: true,
+                placeholder: None,
+                help: None,
+            }],
+            provisions: true,
+            self_terminates: false,
+        }
+    }
+    fn check(&self, _: &folo_cloud::Values) -> folo_cloud::Result<folo_cloud::Account> {
+        Ok(folo_cloud::Account::default())
+    }
+    fn offers(&self, _: &folo_cloud::Values) -> folo_cloud::Result<Vec<CloudOffer>> {
+        Ok(vec![CloudOffer {
+            id: "fake-gpu".into(),
+            gpu: "Fake GPU".into(),
+            gpu_count: 1,
+            vram_bytes: 0,
+            price_per_hour: Some(0.5),
+            region: None,
+            detail: None,
+            availability: CloudAvailability::High,
+        }])
+    }
+    fn launch(&self, _: &folo_cloud::Values, _: &folo_cloud::LaunchSpec) -> folo_cloud::Result<String> {
+        Ok("pod-world-1".into())
+    }
+    fn state(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<folo_cloud::InstanceState> {
+        Ok(folo_cloud::InstanceState::Running { url: self.worker_url.clone() })
+    }
+    fn find(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<Vec<String>> {
+        Ok(vec!["pod-world-1".into()])
+    }
+    fn terminate(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.terminations.fetch_add(1, Ordering::SeqCst);
+        if self.live_flag.load(Ordering::SeqCst) {
+            self.live_terminations.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+async fn make_tiny_world_dataset(c: &Http, name: &str) -> WorldDataset {
+    c.created(
+        "/api/world/datasets/synthetic",
+        json!({
+            "name": name,
+            "env": "arena",
+            "episodes": 3,
+            "steps": 5,
+            "resolution": 32,
+            "val_fraction": 0.34,
+            "seed": 19
+        }),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_reaper_preserves_locked_live_provisioned_world_run() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = TestDir::new("world-cloud-reaper-lock");
+    let (worker_url, worker, worker_task) = start_fake_worker(FakeWorkerMode::HoldUntilNotified).await;
+    let terminations = Arc::new(AtomicUsize::new(0));
+    let live_terminations = Arc::new(AtomicUsize::new(0));
+    let live_flag = Arc::new(AtomicBool::new(true));
+    let prov = Arc::new(FakeProvisioningProvider {
+        worker_url,
+        terminations: terminations.clone(),
+        live_terminations: live_terminations.clone(),
+        live_flag: live_flag.clone(),
+    });
+    let tuning = Tuning {
+        poll: Duration::from_millis(20),
+        poll_max: Duration::from_millis(80),
+        reaper_every: Duration::from_millis(20),
+        boot_timeout: Duration::from_secs(10),
+        lost_grace: Duration::from_millis(300),
+        release_wait: Duration::from_millis(300),
+        require_gpu: false,
+        ..Tuning::default()
+    };
+    let store = Arc::new(RealStore::open_with_cloud(dir.to_path_buf(), vec![prov], tuning).device("cpu"));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    let conn: CloudConnection = c
+        .created(
+            "/api/cloud/connections",
+            json!({ "provider": "fakeprov", "name": "fp", "values": { "api_key": "key-0123456789" } }),
+        )
+        .await;
+    let ds = make_tiny_world_dataset(&c, "reaper-ds").await;
+    let run: WorldRun = c
+        .created(
+            "/api/world/runs",
+            json!({
+                "dataset_id": ds.id,
+                "name": "reaper-world-run",
+                "epochs": 1,
+                "batch": 2,
+                "imgsz": 32,
+                "context_frames": 2,
+                "rollout_horizon": 2,
+                "denoise_steps": 1,
+                "compute": { "connection_id": conn.id, "offer_id": "fake-gpu" }
+            }),
+        )
+        .await;
+
+    // Wait until the worker run is active, then let several fast reaper sweeps run.
+    let _ = wait_async("world run training phase", Duration::from_secs(10), || async {
+        let cur: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+        (cur.cloud.as_ref().is_some_and(|cl| cl.phase == CloudPhase::Training)).then_some(cur)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(
+        live_terminations.load(Ordering::SeqCst),
+        0,
+        "reaper must NOT terminate a locked live provisioned world run"
+    );
+
+    // Release the worker to finish cleanly and verify normal instance release occurs once.
+    live_flag.store(false, Ordering::SeqCst);
+    *worker.status.lock().unwrap() = RunStatus::Completed;
+    worker.release.notify_waiters();
+
+    let done = wait_async("reaper world run done", Duration::from_secs(10), || async {
+        let cur: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+        (!cur.status.is_active()).then_some(cur)
+    })
+    .await;
+    assert_eq!(done.status, RunStatus::Completed, "error: {:?}", done.error);
+    assert_eq!(live_terminations.load(Ordering::SeqCst), 0);
+    assert_eq!(terminations.load(Ordering::SeqCst), 1);
+
+    drop(store);
+    worker_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_world_rejects_path_traversal_sample_id() {
+    use std::sync::atomic::Ordering;
+
+    let dir = TestDir::new("world-cloud-bad-sample-id");
+    let (worker_url, worker, worker_task) = start_fake_worker(FakeWorkerMode::EmitTraversalSample).await;
+    let tuning = Tuning {
+        poll: Duration::from_millis(20),
+        poll_max: Duration::from_millis(80),
+        remote_boot_timeout: Duration::from_secs(10),
+        lost_grace: Duration::from_millis(300),
+        require_gpu: false,
+        ..Tuning::default()
+    };
+    let store = Arc::new(
+        RealStore::open_with_cloud(dir.to_path_buf(), folo_cloud::providers(), tuning).device("cpu"),
+    );
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    let conn: CloudConnection = c
+        .created(
+            "/api/cloud/connections",
+            json!({ "provider": "remote", "name": "bad-sample-worker", "values": { "url": worker_url } }),
+        )
+        .await;
+    let offers: CloudOfferList = c.get(&format!("/api/cloud/connections/{}/offers", conn.id)).await;
+    let ds = make_tiny_world_dataset(&c, "sample-trav-ds").await;
+    let run: WorldRun = c
+        .created(
+            "/api/world/runs",
+            json!({
+                "dataset_id": ds.id,
+                "name": "sample-trav-run",
+                "epochs": 1,
+                "batch": 2,
+                "imgsz": 32,
+                "context_frames": 2,
+                "rollout_horizon": 2,
+                "denoise_steps": 1,
+                "compute": { "connection_id": conn.id, "offer_id": offers.offers[0].id }
+            }),
+        )
+        .await;
+
+    let done = wait_async("sample traversal run done", Duration::from_secs(10), || async {
+        let cur: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+        (!cur.status.is_active()).then_some(cur)
+    })
+    .await;
+    assert_eq!(done.status, RunStatus::Completed, "error: {:?}", done.error);
+    assert_eq!(
+        worker.bad_sample_png_hits.load(Ordering::SeqCst),
+        0,
+        "controller must never fetch PNG for invalid sample_id"
+    );
+    let run_dir = dir.join("world").join("runs").join(&run.id);
+    assert!(!run_dir.join("evil.png").exists(), "path traversal wrote outside samples/");
+    assert!(!dir.join("world").join("runs").join("evil.png").exists());
+    assert!(!run_dir.join("samples").exists());
+
+    drop(store);
+    worker_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_world_stop_timeout_with_non_terminal_worker_ends_failed() {
+    let dir = TestDir::new("world-cloud-stop-timeout");
+    let (worker_url, _worker, worker_task) = start_fake_worker(FakeWorkerMode::IgnoreStop).await;
+    let tuning = Tuning {
+        poll: Duration::from_millis(20),
+        poll_max: Duration::from_millis(60),
+        remote_boot_timeout: Duration::from_secs(10),
+        lost_grace: Duration::from_millis(180),
+        require_gpu: false,
+        ..Tuning::default()
+    };
+    let store = Arc::new(
+        RealStore::open_with_cloud(dir.to_path_buf(), folo_cloud::providers(), tuning).device("cpu"),
+    );
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    let conn: CloudConnection = c
+        .created(
+            "/api/cloud/connections",
+            json!({ "provider": "remote", "name": "stuck-stop-worker", "values": { "url": worker_url } }),
+        )
+        .await;
+    let offers: CloudOfferList = c.get(&format!("/api/cloud/connections/{}/offers", conn.id)).await;
+    let ds = make_tiny_world_dataset(&c, "stop-timeout-ds").await;
+    let run: WorldRun = c
+        .created(
+            "/api/world/runs",
+            json!({
+                "dataset_id": ds.id,
+                "name": "stop-timeout-run",
+                "epochs": 1,
+                "batch": 2,
+                "imgsz": 32,
+                "context_frames": 2,
+                "rollout_horizon": 2,
+                "denoise_steps": 1,
+                "compute": { "connection_id": conn.id, "offer_id": offers.offers[0].id }
+            }),
+        )
+        .await;
+
+    let _ = wait_async("stuck worker training phase", Duration::from_secs(10), || async {
+        let cur: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+        (cur.cloud.as_ref().is_some_and(|cl| cl.phase == CloudPhase::Training)).then_some(cur)
+    })
+    .await;
+
+    let _: WorldRun = c.post_empty(&format!("/api/world/runs/{}/stop", run.id)).await;
+    let done = wait_async("stop timeout terminal outcome", Duration::from_secs(10), || async {
+        let cur: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+        (!cur.status.is_active()).then_some(cur)
+    })
+    .await;
+    assert_eq!(done.status, RunStatus::Failed, "run must not remain wedged active: {done:?}");
+    assert_eq!(done.error_code.as_deref(), Some("cloud_instance_lost"));
+    assert!(done.error.as_deref().is_some_and(|m| m.contains("did not stop in time")));
+
+    drop(store);
+    worker_task.abort();
+}
+
+#[tokio::test]
+async fn deleting_world_model_last_preserves_best_and_run_model_id() {
+    let dir = TestDir::new("world-delete-last-keeps-best");
+    let store = Arc::new(RealStore::open(dir.to_path_buf()).device("cpu").tiny_world_scale(true));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    let ds = make_tiny_world_dataset(&c, "del-last-ds").await;
+    let run: WorldRun = c
+        .created(
+            "/api/world/runs",
+            json!({
+                "dataset_id": ds.id,
+                "name": "del-last-run",
+                "epochs": 1,
+                "batch": 4,
+                "imgsz": 32,
+                "context_frames": 2,
+                "rollout_horizon": 2,
+                "denoise_steps": 1,
+                "device": "cpu",
+                "seed": 7
+            }),
+        )
+        .await;
+    let done = wait_async("del-last run done", Duration::from_secs(60), || async {
+        let cur: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+        (!cur.status.is_active()).then_some(cur)
+    })
+    .await;
+    assert_eq!(done.status, RunStatus::Completed, "error: {:?}", done.error);
+    let best_id = done.model_id.expect("completed run must have model_id");
+    let last_id = format!("{best_id}-last");
+    let wdir = dir.join("world").join("runs").join(&run.id).join("weights");
+    assert!(wdir.join("best.folo").is_file() && wdir.join("last.folo").is_file());
+
+    // Deleting `-last` while `best.folo` exists removes ONLY `last.folo` and preserves `best.folo` & `run.model_id`.
+    let _: WorldModel = c.get(&format!("/api/world/models/{last_id}")).await;
+    c.del(&format!("/api/world/models/{last_id}")).await;
+    assert!(!wdir.join("last.folo").exists());
+    assert!(wdir.join("best.folo").is_file());
+    c.err_get(&format!("/api/world/models/{last_id}"), 404, "world_model_not_found").await;
+    let _: WorldModel = c.get(&format!("/api/world/models/{best_id}")).await;
+    let after_last_del: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    assert_eq!(after_last_del.model_id.as_deref(), Some(best_id.as_str()));
+    assert!(after_last_del.has_best && after_last_del.has_checkpoint);
+
+    // Deleting the primary model removes `best.folo` and clears `run.model_id`.
+    c.del(&format!("/api/world/models/{best_id}")).await;
+    assert!(!wdir.join("best.folo").exists());
+    c.err_get(&format!("/api/world/models/{best_id}"), 404, "world_model_not_found").await;
+    let after_best_del: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    assert_eq!(after_best_del.model_id, None);
+    assert!(!after_best_del.has_best && !after_best_del.has_checkpoint);
+
+    drop(store);
 }

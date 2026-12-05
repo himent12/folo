@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::ops::ControlFlow;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::header::ACCEPT;
 
@@ -88,15 +88,23 @@ impl Client {
         mut on_msg: impl FnMut(SseMessage) -> ControlFlow<()>,
     ) -> Result<SseEnd> {
         self.check_deadline()?;
-        let mut req = self.auth(self.agent.get(self.url(path))).header(ACCEPT, "text/event-stream");
-        if self.deadline.is_none() {
-            req = req.config().timeout_global(window).build();
-        }
-        let res = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Timeout(_)) => return Ok(SseEnd::TimedOut),
-            Err(e) => return Err(self.transport_error(e)),
+        let timeout = match (self.deadline, window) {
+            (Some(d), Some(w)) => {
+                let left = d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+                Some(left.min(w))
+            }
+            (Some(d), None) => {
+                Some(d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
+            }
+            (None, w) => w,
         };
+        let req = self
+            .auth(self.agent.get(self.url(path)))
+            .header(ACCEPT, "text/event-stream")
+            .config()
+            .timeout_global(timeout)
+            .build();
+        let res = req.call().map_err(|e| self.transport_error(e))?;
         let status = res.status();
         if !status.is_success() {
             return Err(self.failure(status, &crate::read_error_body(res.into_body())));
@@ -176,5 +184,52 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].event, "status");
         assert_eq!(got[1].event, "log");
+    }
+
+    #[test]
+    fn stream_sse_errors_on_header_timeout_and_times_out_after_headers() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        // 1. Timeout before any HTTP response headers must be a transport error, not SseEnd::TimedOut.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let err = Client::new(&base)
+            .stream_sse("/world/runs/wrun_1/events", Some(Duration::from_millis(100)), |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap_err();
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+        assert!(err.is_unreachable(), "expected transport timeout error, got {err:?}");
+
+        // 2. Read timeout after 200 OK headers returns SseEnd::TimedOut and honors the shorter of deadline/window.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            let _ = stream.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let t0 = Instant::now();
+        let end = Client::new(&base)
+            .until(Instant::now() + Duration::from_millis(120))
+            .stream_sse("/world/runs/wrun_1/events", Some(Duration::from_secs(5)), |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+        assert_eq!(end, SseEnd::TimedOut);
+        assert!(elapsed < Duration::from_secs(2), "deadline did not bound SSE window: {elapsed:?}");
     }
 }
