@@ -188,6 +188,15 @@ pub struct WorldVaeTrainConfig {
     pub eval_every: u32,
     /// Maximum validation batches per evaluation pass (`0` = all validation batches).
     pub eval_max_batches: usize,
+    /// Calibrate `latent_scale = 1.0 / std(mu)` over training frames before finalizing weights so
+    /// encoded latents have unit standard deviation for Rectified Flow (default `true`).
+    pub calibrate_latent_scale: bool,
+    /// Maximum training batches sampled during `latent_scale` calibration (`0` = all training
+    /// batches; default `16`).
+    pub calibrate_max_batches: usize,
+    /// Cache decoded & resized training episodes in RAM (`folo_data::world::WorldRamCache`) to avoid
+    /// repeated disk PNG/JPEG decoding across epochs (default `false`).
+    pub cache_ram: bool,
     /// Optional run directory for saving `weights/vae_last.folo` and `weights/vae_best.folo`.
     pub save_dir: Option<PathBuf>,
 }
@@ -215,6 +224,9 @@ impl Default for WorldVaeTrainConfig {
             device: Device::Cpu,
             eval_every: 1,
             eval_max_batches: 16,
+            calibrate_latent_scale: true,
+            calibrate_max_batches: 16,
+            cache_ram: false,
             save_dir: None,
         }
     }

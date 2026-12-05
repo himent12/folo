@@ -71,6 +71,6 @@ pub use vae::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use vae::{
-    WorldVaeTrainConfig, WorldVaeTrainSummary, WorldVaeTrainer, export_world_vae_f16, inspect_world_vae_meta,
-    load_world_vae, save_world_vae,
+    WorldVaeEpochEvent, WorldVaeTrainConfig, WorldVaeTrainSummary, WorldVaeTrainer, export_world_vae_f16,
+    inspect_world_vae_meta, load_world_vae, save_world_vae,
 };

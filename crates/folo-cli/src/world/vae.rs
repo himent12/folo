@@ -18,7 +18,8 @@ use serde_json::json;
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::{
-    WorldExportDtypeArg, WorldVaeCommand, WorldVaeExportArgs, WorldVaeInspectArgs, WorldVaeTrainArgs, bounds,
+    WorldCacheArg, WorldExportDtypeArg, WorldVaeCommand, WorldVaeExportArgs, WorldVaeInspectArgs,
+    WorldVaeTrainArgs, bounds,
 };
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
@@ -113,6 +114,7 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         batch_size: args.batch,
         lr0: args.lr,
         amp: args.amp,
+        cache_ram: matches!(args.cache, WorldCacheArg::Ram),
         seed: args.seed,
         device,
         save_dir: args.out.clone(),
@@ -137,10 +139,27 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
 
     let mut trainer = WorldVaeTrainer::new(cfg.clone(), train_ds, val_ds)
         .map_err(|e| world_error("world vae train", e))?
-        .with_stop_flag(stop);
+        .with_stop_flag(stop)
+        .with_event_callback(move |ev| {
+            out.record(&json!({
+                "event": "epoch",
+                "epoch": ev.epoch,
+                "epochs": ev.epochs,
+                "train_loss": ev.train_loss,
+                "train_psnr": ev.train_psnr,
+                "val_psnr": ev.val_psnr,
+                "duration_s": ev.duration_s,
+            }));
+            let val_str = ev.val_psnr.map_or_else(String::new, |p| format!("  val_psnr={p:.2} dB"));
+            out.human(format!(
+                "epoch {}/{}  loss={:.4}  psnr={:.2} dB{val_str}  {:.2}s",
+                ev.epoch, ev.epochs, ev.train_loss, ev.train_psnr, ev.duration_s,
+            ));
+        });
 
+    let cache_tag = if cfg.cache_ram { ", cache=ram" } else { "" };
     out.human(format!(
-        "training {} ({}x{}, downsample={}, latent_ch={}, base_ch={}, groups={}, device={}, epochs={}, batch={}, lr={})",
+        "training {} ({}x{}, downsample={}, latent_ch={}, base_ch={}, groups={}, device={}, epochs={}, batch={}, lr={}{cache_tag})",
         vae_cfg.arch_name(),
         image_size[0],
         image_size[1],
@@ -182,7 +201,8 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         "latent_channels": vae_cfg.latent_channels,
         "base_channels": vae_cfg.base_channels,
         "groups": vae_cfg.groups,
-        "latent_scale": vae_cfg.latent_scale,
+        "latent_scale": summary.latent_scale,
+        "cache_ram": cfg.cache_ram,
         "image_size": image_size,
         "device": device_label(device),
         "epochs_completed": summary.epochs_completed,
@@ -201,12 +221,13 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
     }));
     let val_str = summary.best_val_psnr.map_or_else(String::new, |p| format!(", best val PSNR {p:.2} dB"));
     out.human(format!(
-        "world VAE training {status}: {}/{} epochs, {} steps, final loss {:.4}, train PSNR {:.2} dB{val_str} in {secs:.2}s",
+        "world VAE training {status}: {}/{} epochs, {} steps, final loss {:.4}, train PSNR {:.2} dB{val_str}, latent_scale {:.4} in {secs:.2}s",
         summary.epochs_completed,
         cfg.epochs,
         summary.steps_completed,
         summary.final_train_loss,
         summary.final_train_psnr,
+        summary.latent_scale,
     ));
     Ok(())
 }

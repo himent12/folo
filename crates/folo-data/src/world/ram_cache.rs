@@ -5,6 +5,7 @@ use crate::error::{DataError, Result};
 use crate::ram_cache::{RAM_CACHE_SHARE, RESERVED, Reservation, available_memory, gib};
 use crate::world::augment::{ResizeMode, resize_frame};
 use crate::world::dataset::{EpisodeTransitions, WorldDataset};
+use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
 /// One episode cached as a single contiguous resized RGB24 buffer (`N * target_w * target_h * 3` bytes).
@@ -92,6 +93,83 @@ impl WorldRamCache {
         })
     }
 
+    /// Target `[width, height]` of cached frames.
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Runs `f` on the cached, resized RGB24 bytes (`width * height * 3`) of `(ep, frame_idx)`,
+    /// decoding and resizing episode `ep` once on first access.
+    pub fn with_frame_rgb24<R>(
+        &self,
+        ep: usize,
+        frame_idx: usize,
+        ds: &dyn WorldDataset,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
+        let episode = self.get_episode(ep, ds)?;
+        let n = episode.rgb24.len().checked_div(episode.frame_bytes).unwrap_or(0);
+        if frame_idx >= n {
+            return Err(DataError::OutOfRange { index: frame_idx, len: n });
+        }
+        Ok(f(episode.frame_slice(frame_idx)))
+    }
+
+    /// Decodes (once per episode, cached in RAM) and unpacks `coords` (`(episode_idx, frame_idx)`)
+    /// into a contiguous NCHW `f32` buffer normalized to `[0, 1]` of length `coords.len() * 3 * w * h`.
+    ///
+    /// Uses `rayon` across batch elements when `coords.len() > 1` so uncached episodes decode in
+    /// parallel while per-episode single-flight locks avoid duplicate decoding.
+    pub fn fill_chw_01_batch(
+        &self,
+        ds: &dyn WorldDataset,
+        coords: &[(usize, usize)],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let hw = (self.size[0] as usize)
+            .checked_mul(self.size[1] as usize)
+            .ok_or_else(|| DataError::Config("world RAM cache batch pixel count overflow".into()))?;
+        let frame_floats = hw
+            .checked_mul(3)
+            .ok_or_else(|| DataError::Config("world RAM cache batch float count overflow".into()))?;
+        let expected = coords
+            .len()
+            .checked_mul(frame_floats)
+            .ok_or_else(|| DataError::Config("world RAM cache batch buffer size overflow".into()))?;
+        if out.len() != expected {
+            return Err(DataError::Config(format!(
+                "WorldRamCache::fill_chw_01_batch output buffer length {} != expected {expected}",
+                out.len()
+            )));
+        }
+        if coords.is_empty() || frame_floats == 0 {
+            return Ok(());
+        }
+
+        let fill_one = |(ep, fi): (usize, usize), dst: &mut [f32]| -> Result<()> {
+            self.with_frame_rgb24(ep, fi, ds, |rgb| {
+                let (r, gb) = dst.split_at_mut(hw);
+                let (g, b) = gb.split_at_mut(hw);
+                for p in 0..hw {
+                    r[p] = (rgb[p * 3] as f32) * (1.0 / 255.0);
+                    g[p] = (rgb[p * 3 + 1] as f32) * (1.0 / 255.0);
+                    b[p] = (rgb[p * 3 + 2] as f32) * (1.0 / 255.0);
+                }
+            })
+        };
+
+        if coords.len() > 1 && !crate::par::is_serial() {
+            out.par_chunks_mut(frame_floats)
+                .zip(coords.par_iter())
+                .try_for_each(|(dst, &coord)| crate::par::serial(|| fill_one(coord, dst)))
+        } else {
+            for (dst, &coord) in out.chunks_mut(frame_floats).zip(coords.iter()) {
+                fill_one(coord, dst)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Returns episode `ep` from the cache, decoding and resizing all frames once on first access.
     ///
     /// Uses per-episode single-flight locking so concurrent workers requesting the same uncached
@@ -134,6 +212,12 @@ fn build_cached_episode(
         }
         let img = ds.get_frame(ep, f)?;
         let resized = resize_frame(&img, size, mode);
+        if resized.data.len() != frame_bytes {
+            return Err(DataError::Format(format!(
+                "world RAM cache frame ({ep}, {f}) RGB buffer length {} != expected {frame_bytes}",
+                resized.data.len()
+            )));
+        }
         rgb24.extend_from_slice(&resized.data);
     }
     rgb24.shrink_to_fit();

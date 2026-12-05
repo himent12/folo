@@ -178,13 +178,13 @@ pub enum WorldExportDtypeArg {
     F32,
 }
 
-/// Episode frame caching mode for `folo world train`.
+/// Episode frame caching mode for `folo world train` and `folo world vae train`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum WorldCacheArg {
     /// Stream frames from disk shards / loose files on demand.
     #[default]
     None,
-    /// Cache decoded & resized training episodes in RAM (`WorldRamCache`; ignored in `--vae` latent mode).
+    /// Cache decoded & resized training episodes in RAM (`WorldRamCache`; ignored in `--vae` latent mode of `world train`).
     Ram,
 }
 
@@ -281,6 +281,9 @@ pub struct WorldVaeTrainArgs {
     /// Enable mixed-precision training (`f16` autocast + `GradScaler`; requires GPU tensor cores).
     #[arg(long)]
     pub amp: bool,
+    /// Training episode frame cache mode (`none` or `ram`).
+    #[arg(long, value_enum, default_value_t = WorldCacheArg::None)]
+    pub cache: WorldCacheArg,
     /// Master deterministic RNG seed.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,

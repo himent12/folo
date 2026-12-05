@@ -314,6 +314,16 @@ impl<M: Module> ModelEma<M> {
         &self.module
     }
 
+    /// Mutate the inner EMA module (for example to update non-tensor runtime metadata such as
+    /// `latent_scale`) while preserving eval mode, `requires_grad = false`, and cached tensor state.
+    pub fn with_module_mut<R>(&mut self, f: impl FnOnce(&mut M) -> R) -> R {
+        let out = f(&mut self.module);
+        self.module.eval();
+        self.refresh_cached();
+        self.cached.iter().for_each(|c| c.tensor.set_requires_grad(false));
+        out
+    }
+
     /// Updates so far (`ema.__updates`).
     pub fn updates(&self) -> u64 {
         self.updates
@@ -759,5 +769,16 @@ mod tests {
         let before = ema.module().weight.to_vec::<f32>().unwrap();
         assert!(ema.update_with_lf(&src, f64::NAN).is_err());
         assert_eq!((ema.module().weight.to_vec::<f32>().unwrap(), ema.updates()), (before, 0));
+
+        let bn_src = crate::BatchNorm2d::new(4);
+        let mut bn_ema = ModelEma::new(crate::BatchNorm2d::new(4), &bn_src).unwrap();
+        let ch = bn_ema.with_module_mut(|m| {
+            m.train();
+            m.weight.set_requires_grad(true);
+            m.weight.dims()[0]
+        });
+        assert_eq!(ch, 4);
+        assert!(!bn_ema.module().is_training());
+        assert!(!bn_ema.module().weight.requires_grad());
     }
 }

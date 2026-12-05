@@ -542,3 +542,85 @@ fn world_import_grouped_csv_cwd_isolation_and_validation() {
     let hint = vs(&nf["hint"]);
     assert!(!hint.contains("world.yaml"), "import error should not suggest world.yaml: {nf}");
 }
+
+#[test]
+fn world_vae_train_progress_events_calibrated_scale_and_cache_ram() {
+    let dir = TestDir::new("cli-world-vae-scale-progress-cache");
+    let ds = dir.join("arena_ds");
+    let run_json = dir.join("vae_json");
+    let run_human = dir.join("vae_human");
+
+    cmd_ok(
+        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+        "--episodes 4 --steps 4 --size 32 --format packed --policy random --val-fraction 0.25 --seed 19",
+    );
+
+    // 1. `--json` emits one `epoch` NDJSON event per epoch before `done`, reports calibrated `latent_scale`
+    //    matching `weights/best.folo`, and accepts `--cache ram`.
+    let (rc, lines, stderr) = cmd_json(
+        &["world", "vae", "train", "--data", s(&ds), "--out", s(&run_json)],
+        "--downsample 4 --latent-channels 4 --base-channels 8 --groups 4 --size 32 --epochs 2 --batch 8 --lr 1e-3 --cache ram --device cpu --seed 5",
+    );
+    assert_eq!(rc, 0, "world vae train --cache ram failed: {stderr}");
+
+    let epoch_events: Vec<&Value> = lines.iter().filter(|v| v["event"] == "epoch").collect();
+    assert_eq!(epoch_events.len(), 2, "expected 2 epoch events, got {lines:?}");
+    for (idx, ev) in epoch_events.iter().enumerate() {
+        assert_eq!(ev["epoch"], (idx + 1) as u64);
+        assert_eq!(ev["epochs"], 2);
+        assert!(ev["train_loss"].as_f64().is_some_and(f64::is_finite));
+        assert!(ev["train_psnr"].as_f64().is_some_and(f64::is_finite));
+        assert!(ev["val_psnr"].as_f64().is_some_and(f64::is_finite));
+        assert!(ev["duration_s"].as_f64().is_some_and(|d| d.is_finite() && d >= 0.0));
+    }
+
+    let done = lines.last().unwrap();
+    assert_eq!(done["event"], "done");
+    assert_eq!(done["cache_ram"], true);
+    let done_scale = done["latent_scale"].as_f64().unwrap();
+    assert!((0.05..=20.0).contains(&done_scale), "calibrated latent_scale out of range: {done_scale}");
+    assert!((done_scale - 1.0).abs() > 1e-3, "expected calibrated latent_scale != 1.0, got {done_scale}");
+
+    let best_path = run_json.join("weights").join("best.folo");
+    let insp = cmd_ok(&["world", "vae", "inspect", s(&best_path)], "");
+    let insp_scale = insp["latent_scale"].as_f64().unwrap();
+    assert!(
+        (insp_scale - done_scale).abs() < 1e-6,
+        "done latent_scale ({done_scale}) != inspect best.folo ({insp_scale})"
+    );
+
+    // 2. Human output logs concise per-epoch progress lines and final latent_scale.
+    let (hrc, hstdout, hstderr) = common::run_cmd(folo_cmd().args([
+        "world",
+        "vae",
+        "train",
+        "--data",
+        s(&ds),
+        "--out",
+        s(&run_human),
+        "--downsample",
+        "4",
+        "--latent-channels",
+        "4",
+        "--base-channels",
+        "8",
+        "--groups",
+        "4",
+        "--size",
+        "32",
+        "--epochs",
+        "1",
+        "--batch",
+        "8",
+        "--cache",
+        "ram",
+        "--device",
+        "cpu",
+        "--seed",
+        "5",
+    ]));
+    assert_eq!(hrc, 0, "human vae train failed: {hstderr}");
+    assert!(hstdout.contains("epoch 1/1"), "missing human epoch line in:\n{hstdout}");
+    assert!(hstdout.contains("val_psnr="), "missing human val_psnr in:\n{hstdout}");
+    assert!(hstdout.contains("latent_scale "), "missing human latent_scale in:\n{hstdout}");
+}
