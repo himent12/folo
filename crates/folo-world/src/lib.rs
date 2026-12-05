@@ -6,7 +6,8 @@
 //! - [`FlowWorldModel`]: 4-level AdaGN UNet with 2-D RoPE QK-RMSNorm bottleneck attention,
 //!   sinusoidal flow-time and context-noise conditioning, discrete/continuous action encoding,
 //!   optional symlog reward & terminal (`done`) heads, and optional activation checkpointing.
-//! - [`SpatialCodec`] & [`PixelIdentityCodec`]: pluggable pixel/latent spatial encoding boundary.
+//! - [`SpatialCodec`], [`PixelIdentityCodec`], [`WorldVae`], and [`LatentFlowWorldModel`]: pluggable
+//!   pixel/latent spatial codecs enabling 256×256+ real-time latent flow rollouts.
 //! - [`FlowObjective`]: Linear Rectified Flow training loss with logit-normal time sampling,
 //!   context noise augmentation, and CFG action dropout.
 //! - [`OdeSolver`], [`SampleConfig`], [`sample_next_frame`]: device-resident Euler/Midpoint/Heun ODE
@@ -29,6 +30,7 @@ pub mod rollout;
 pub mod sampler;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod train;
+pub mod vae;
 
 pub use codec::{
     PIXEL_IDENTITY_CODEC, PixelIdentityCodec, SpatialCodec, image_to_neg_one_tensor,
@@ -48,10 +50,19 @@ pub use io::{
     new_model_from_checkpoint_meta, resume_world_checkpoint, save_world_checkpoint, save_world_weights,
 };
 pub use model::{
-    AdaGnResBlock, BottleneckAttnBlock, CondEmbed, FlowWorldModel, RewardDoneHead, VelocityOutput,
-    WorldModel, symexp, symexp_f32, symlog, symlog_f32,
+    AdaGnResBlock, BottleneckAttnBlock, CondEmbed, FlowWorldModel, LatentFlowWorldModel, RewardDoneHead,
+    VelocityOutput, WorldModel, symexp, symexp_f32, symlog, symlog_f32,
 };
 pub use rollout::{RolloutEngine, RolloutState, RolloutStep};
 pub use sampler::{OdeSolver, SampleConfig, SampleOutput, sample_next_frame, sample_next_frame_from_noise};
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{WorldOptimizerChoice, WorldTrainConfig, WorldTrainSummary, WorldTrainer};
+pub use vae::{
+    VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WORLD_VAE_TASK, WorldVae,
+    WorldVaeConfig, WorldVaeMeta, load_world_vae_from_bytes, world_vae_task_kind, write_world_vae_to_bytes,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use vae::{
+    WorldVaeTrainConfig, WorldVaeTrainSummary, WorldVaeTrainer, export_world_vae_f16, inspect_world_vae_meta,
+    load_world_vae, save_world_vae,
+};

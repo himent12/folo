@@ -192,11 +192,17 @@ impl FlowObjective {
         done_target: Option<&Tensor>,
         rng: &mut Rng,
     ) -> Result<FlowLoss> {
+        let expected_c = model.config().latent_channels;
         let (b, c, h, w) = x1.dims4().map_err(|_| {
-            WorldError::Invalid(format!("FlowObjective: x1 must be [B, 3, H, W], got {:?}", x1.dims()))
+            WorldError::Invalid(format!(
+                "FlowObjective: x1 must be [B, {expected_c}, H, W], got {:?}",
+                x1.dims()
+            ))
         })?;
-        if c != 3 {
-            return Err(WorldError::Invalid(format!("FlowObjective: x1 must have 3 channels, got {c}")));
+        if c != expected_c {
+            return Err(WorldError::Invalid(format!(
+                "FlowObjective: x1 must have {expected_c} channels, got {c}"
+            )));
         }
         let device = x1.device();
         let cfg = &self.config;

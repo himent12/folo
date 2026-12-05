@@ -230,6 +230,19 @@ impl WorldActionConfig {
     }
 }
 
+/// Default per-frame channel count (`3` RGB channels for pixel-space world models).
+const fn default_latent_channels() -> usize {
+    3
+}
+
+fn is_default_latent_channels(c: &usize) -> bool {
+    *c == 3
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Complete serialisable configuration of [`crate::FlowWorldModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -250,6 +263,15 @@ pub struct WorldModelConfig {
     pub max_grid_hw: usize,
     /// Enable activation checkpointing across UNet residual & bottleneck attention blocks during training.
     pub grad_checkpoint: bool,
+    /// Channels per frame in the model's operating space (`3` for pixel-space RGB models; `C_z >= 1`
+    /// for latent-space models paired with a [`crate::SpatialCodec`]).
+    #[serde(default = "default_latent_channels", skip_serializing_if = "is_default_latent_channels")]
+    pub latent_channels: usize,
+    /// Explicit marker indicating this backbone operates in a [`crate::SpatialCodec`] latent space
+    /// rather than RGB pixel space (`false` for legacy / pixel-space models; must be `true` whenever
+    /// paired with [`crate::LatentFlowWorldModel`] or when `latent_channels != 3`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub latent_space: bool,
 }
 
 impl Default for WorldModelConfig {
@@ -263,6 +285,8 @@ impl Default for WorldModelConfig {
             max_context_noise: 0.7,
             max_grid_hw: 32,
             grad_checkpoint: false,
+            latent_channels: default_latent_channels(),
+            latent_space: false,
         }
     }
 }
@@ -285,6 +309,8 @@ impl WorldModelConfig {
             max_context_noise: 0.7,
             max_grid_hw: min_grid.max(32),
             grad_checkpoint: false,
+            latent_channels: default_latent_channels(),
+            latent_space: false,
         }
     }
 
@@ -312,6 +338,21 @@ impl WorldModelConfig {
         self
     }
 
+    /// Configure this model to operate in a [`crate::SpatialCodec`] latent space with `latent_channels`
+    /// channels per frame (`sets latent_space = true` so rollout engines require a paired codec even when
+    /// `latent_channels == 3`).
+    pub fn with_latent_channels(mut self, latent_channels: usize) -> Self {
+        self.latent_channels = latent_channels;
+        self.latent_space = true;
+        self
+    }
+
+    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
+    pub fn with_latent_space(mut self, on: bool) -> Self {
+        self.latent_space = on;
+        self
+    }
+
     /// True if `self` and `other` define identical architecture, tensors, and conditioning (ignoring the
     /// runtime-only `grad_checkpoint` toggle).
     pub fn same_architecture(&self, other: &Self) -> bool {
@@ -322,12 +363,30 @@ impl WorldModelConfig {
             && self.predict_reward_done == other.predict_reward_done
             && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
             && self.max_grid_hw == other.max_grid_hw
+            && self.latent_channels == other.latent_channels
+            && self.latent_space == other.latent_space
     }
 
     /// Validate all configuration invariants.
     pub fn validate(&self) -> Result<()> {
+        const MAX_LATENT_CHANNELS: usize = 512;
         if self.context_len == 0 {
             return Err(WorldError::Invalid("context_len must be >= 1".into()));
+        }
+        if self.latent_channels == 0 || self.latent_channels > MAX_LATENT_CHANNELS {
+            return Err(WorldError::Invalid(format!(
+                "latent_channels must be in 1..={MAX_LATENT_CHANNELS}, got {}",
+                self.latent_channels
+            )));
+        }
+        if self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none() {
+            return Err(WorldError::Invalid("WorldModelConfig: in_channels overflows usize".into()));
+        }
+        if self.latent_channels != 3 && !self.latent_space {
+            return Err(WorldError::Invalid(format!(
+                "WorldModelConfig: latent_channels={} != 3 requires latent_space=true",
+                self.latent_channels
+            )));
         }
         let [w, h] = self.image_size;
         if w < 8 || h < 8 || !w.is_multiple_of(8) || !h.is_multiple_of(8) {
@@ -363,13 +422,13 @@ impl WorldModelConfig {
         Ok(())
     }
 
-    /// Total input channels fed into the UNet stem (`3 * (1 + context_len)`).
+    /// Total input channels fed into the UNet stem (`latent_channels * (1 + context_len)`).
     pub const fn in_channels(&self) -> usize {
-        3 * (1 + self.context_len)
+        self.latent_channels * (1 + self.context_len)
     }
 
-    /// Context tensor channel count (`3 * context_len`).
+    /// Context tensor channel count (`latent_channels * context_len`).
     pub const fn context_channels(&self) -> usize {
-        3 * self.context_len
+        self.latent_channels * self.context_len
     }
 }

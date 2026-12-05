@@ -29,6 +29,10 @@ folo-test-support.workspace = true
 name = "rollout"
 harness = false
 
+[[bench]]
+name = "latent_rollout"
+harness = false
+
 [[example]]
 name = "world-arena"
 path = "../../examples/world-arena/main.rs"

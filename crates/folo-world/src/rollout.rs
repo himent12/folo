@@ -26,7 +26,8 @@ use crate::sampler::{SampleConfig, sample_next_frame_from_noise};
 /// action branching instantaneous and deterministic.
 #[derive(Debug, Clone)]
 pub struct RolloutState {
-    /// Device-resident context frames `[1, 3 * L, H, W]` in `[-1.0, 1.0]`.
+    /// Device-resident context tensor `[1, C_z * L, H_z, W_z]` (`[-1.0, 1.0]` RGB for
+    /// [`crate::PixelIdentityCodec`], or scaled codec latent space for [`crate::LatentFlowWorldModel`]).
     pub context: Tensor,
     /// Device-resident rolling action history (`[1, L]` `U32` for discrete, `[1, L, dim + 1]` for continuous),
     /// right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately preceding the next step.
@@ -127,6 +128,17 @@ impl<W: WorldModel> RolloutEngine<W> {
             return Err(WorldError::Invalid(format!(
                 "RolloutEngine::new: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
             )));
+        }
+        if c_z != cfg.latent_channels {
+            return Err(WorldError::Invalid(format!(
+                "RolloutEngine::new: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with a paired SpatialCodec (e.g. LatentFlowWorldModel)",
+                cfg.latent_channels
+            )));
+        }
+        if cfg.latent_space && codec.is_pixel_identity() {
+            return Err(WorldError::Invalid(
+                "RolloutEngine::new: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel".into(),
+            ));
         }
         let [w, h] = cfg.image_size;
         if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
@@ -230,6 +242,7 @@ impl<W: WorldModel> RolloutEngine<W> {
             // Fast path exclusively for `PixelIdentityCodec` (already `[-1, 1]` matching `encode(pixels_01)`).
             ctx_rgb
         } else {
+            let _ng = no_grad();
             let [w, h] = cfg.image_size;
             let pixels_01 = ctx_rgb
                 .reshape([cfg.context_len, 3, h as usize, w as usize])?
@@ -432,7 +445,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                     out.push(sampled.frame);
                     mask |= SLOT_NEXT_CTX;
                 }
-                if cfg.clamp_output || !is_pixel_identity {
+                if (is_pixel_identity && cfg.clamp_output) || (!is_pixel_identity && context_len > 1) {
                     out.push(sampled.raw_frame);
                     mask |= SLOT_RAW_LATENT;
                 }
@@ -473,6 +486,8 @@ impl<W: WorldModel> RolloutEngine<W> {
             };
             let raw_latent = if (slot_mask & SLOT_RAW_LATENT) != 0 {
                 iter.next().expect("raw latent output")
+            } else if !is_pixel_identity {
+                next_context.clone()
             } else {
                 frame.clone()
             };

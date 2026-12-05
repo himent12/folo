@@ -1,7 +1,8 @@
 //! World-model trait ([`WorldModel`]), velocity prediction outputs ([`VelocityOutput`]), symlog helpers,
-//! and the flow-matching UNet implementation ([`FlowWorldModel`]).
+//! the flow-matching UNet ([`FlowWorldModel`]), and latent-space wrapper ([`LatentFlowWorldModel`]).
 
 mod blocks;
+mod latent;
 mod unet;
 
 use folo_core::{DType, Device, Tensor};
@@ -12,6 +13,7 @@ use crate::config::WorldModelConfig;
 use crate::error::Result;
 
 pub use blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
+pub use latent::LatentFlowWorldModel;
 pub use unet::FlowWorldModel;
 
 /// Output of one velocity-field evaluation (`v_theta(x_t, context, t, tau, action)`).
@@ -34,8 +36,8 @@ pub trait WorldModel: Module {
     /// noise level `tau`.
     ///
     /// Shapes:
-    /// - `x_t`: `[B, 3, H, W]` noisy target frame in latent/pixel space (`[-1, 1]`).
-    /// - `context`: `[B, 3 * L, H, W]` stacked context frames in `[-1, 1]`.
+    /// - `x_t`: `[B, C_z, H_z, W_z]` noisy target frame in latent or pixel space (`C_z = config().latent_channels`).
+    /// - `context`: `[B, C_z * L, H_z, W_z]` stacked context frames.
     /// - `t`: `[B]` or `[B, 1]` flow time in `[0, 1]`.
     /// - `tau`: `[B]` or `[B, 1]` context noise level in `[0, 1]`.
     /// - `action`: single-step `[B]` (`U32` or `I64`, null index `num_actions` for CFG) for discrete
