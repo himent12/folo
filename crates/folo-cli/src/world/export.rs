@@ -117,6 +117,9 @@ pub(super) fn inspect(args: WorldInspectArgs, out: Out) -> Result<(), CliError> 
         "scale": meta.model.scale.as_str(),
         "image_size": meta.model.image_size,
         "context_len": meta.model.context_len,
+        "latent_space": meta.model.latent_space,
+        "latent_channels": meta.model.latent_channels,
+        "memory_channels": meta.model.memory_channels,
         "action": meta.model.action,
         "action_space": meta.action_space,
         "default_solver": solver_name(meta.default_solver),
@@ -139,6 +142,14 @@ pub(super) fn inspect(args: WorldInspectArgs, out: Out) -> Result<(), CliError> 
         solver_name(meta.default_solver),
         meta.default_denoise_steps,
     ));
+    if meta.model.latent_space || meta.model.memory_channels > 0 {
+        out.human(format!(
+            "  arch     latent {} ({}ch)   memory {}ch",
+            if meta.model.latent_space { "yes" } else { "no" },
+            meta.model.latent_channels,
+            meta.model.memory_channels,
+        ));
+    }
     let action_desc = match &meta.action_space {
         Some(space) => describe_action_space(space),
         None => format!("{:?}", meta.model.action),

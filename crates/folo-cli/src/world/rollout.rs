@@ -10,7 +10,7 @@ use folo_data::world::{
     psnr, resize_frame,
 };
 use folo_data::{Image, Rng, Split, mix_seed};
-use folo_world::{RolloutEngine, SampleConfig, WorldActionConfig};
+use folo_world::{LatentFlowWorldModel, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel};
 use image::{ImageFormat, Rgb, RgbImage};
 use serde_json::json;
 
@@ -19,6 +19,7 @@ use crate::cli::{SplitArg, WorldPolicyArg, WorldRolloutArgs, bounds};
 use crate::output::{CliError, ExitCode, Out};
 use crate::output_file::OutputFile;
 
+use super::vae::load_world_vae_model;
 use super::{
     check_action_space_compat, device_label, invalid_config, load_world_model, open_world_dataset,
     resolve_world_device, solver_name, validate_env_name, world_error,
@@ -59,8 +60,26 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
     let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(args.cfg);
-    let mut engine =
-        RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world rollout", e))?;
+
+    let vae = match (meta.model.latent_space, args.vae.as_deref()) {
+        (true, None) => {
+            return Err(invalid_config(format!(
+                "{} is a latent-space world model (latent_channels={}) and requires `--vae <PATH>`",
+                json::path(&args.model),
+                meta.model.latent_channels,
+            ))
+            .hint("pass `--vae <PATH>` pointing to the matching `.folo` WorldVae weights"));
+        }
+        (false, Some(_)) => {
+            return Err(invalid_config(format!(
+                "{} is a pixel-space world model and cannot be paired with `--vae`",
+                json::path(&args.model),
+            ))
+            .hint("omit `--vae` when rolling out a pixel-space world model"));
+        }
+        (true, Some(vae_path)) => Some(load_world_vae_model(vae_path, device)?.0),
+        (false, None) => None,
+    };
 
     // Prepare context frames, action sequence, and optional ground-truth future frames.
     let (ctx_frames, ctx_actions, actions, gt_frames, source_kind) = if let Some(ref env_id) = env_name {
@@ -218,43 +237,36 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         (ctx_frames, ctx_actions, actions, gt_frames, "dataset")
     };
 
-    engine
-        .reset_frames_with_actions(&ctx_frames, &ctx_actions, Some(mix_seed(&[args.seed, 0x2011_0072])))
-        .map_err(|e| world_error("world rollout", e))?;
-
-    let mut pred_frames = Vec::with_capacity(actions.len());
-    let mut total_step_ms = 0.0f64;
-
-    for (i, act) in actions.iter().enumerate() {
-        let t0 = Instant::now();
-        let step = engine.step(act).map_err(|e| world_error("world rollout", e))?;
-        let frame = step.frame_image().map_err(|e| world_error("world rollout", e))?;
-        let reward = step.reward().map_err(|e| world_error("world rollout", e))?;
-        let done = step.done().map_err(|e| world_error("world rollout", e))?;
-        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        total_step_ms += step_ms;
-
-        let step_psnr = gt_frames.as_ref().and_then(|gts| {
-            psnr(&frame, &gts[i]).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
-        });
-        let done_str = done.map(done_label);
-
-        out.record(&json!({
-            "event": "step",
-            "step": step.step,
-            "action": act,
-            "reward": reward,
-            "done": done_str,
-            "psnr": step_psnr,
-            "step_ms": step_ms,
-        }));
-        let rew_s = reward.map_or_else(String::new, |r| format!("  reward={r:+.3}"));
-        let done_s = done_str.map_or_else(String::new, |d| format!("  done={d}"));
-        let psnr_s = step_psnr.map_or_else(String::new, |p| format!("  psnr={p:.2}dB"));
-        out.human(format!("  step {:>3}  action={act:?}{rew_s}{done_s}{psnr_s}  {step_ms:.2} ms", step.step));
-
-        pred_frames.push(frame);
-    }
+    let (pred_frames, total_step_ms) = match vae {
+        Some(vae) => {
+            let latent_model =
+                LatentFlowWorldModel::new(model, vae).map_err(|e| world_error("world rollout", e))?;
+            let mut engine = RolloutEngine::new(latent_model, sample, args.seed)
+                .map_err(|e| world_error("world rollout", e))?;
+            run_rollout_steps(
+                &mut engine,
+                &ctx_frames,
+                &ctx_actions,
+                &actions,
+                gt_frames.as_deref(),
+                args.seed,
+                out,
+            )?
+        }
+        None => {
+            let mut engine =
+                RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world rollout", e))?;
+            run_rollout_steps(
+                &mut engine,
+                &ctx_frames,
+                &ctx_actions,
+                &actions,
+                gt_frames.as_deref(),
+                args.seed,
+                out,
+            )?
+        }
+    };
 
     let mut filmstrip_size: Option<[u32; 2]> = None;
     let mut saved_path = None;
@@ -271,6 +283,8 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
     out.record(&json!({
         "event": "done",
         "model": json::path(&args.model),
+        "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space,
         "source": source_kind,
         "env": env_name,
         "data": args.data.as_deref().map(json::path),
@@ -297,6 +311,55 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         out.human(format!("rolled out {} steps ({mean_step_ms:.2} ms/step, {fps:.1} FPS)", actions.len()));
     }
     Ok(())
+}
+
+fn run_rollout_steps<W: WorldModel>(
+    engine: &mut RolloutEngine<W>,
+    ctx_frames: &[Image],
+    ctx_actions: &[Action],
+    actions: &[Action],
+    gt_frames: Option<&[Image]>,
+    seed: u64,
+    out: Out,
+) -> Result<(Vec<Image>, f64), CliError> {
+    engine
+        .reset_frames_with_actions(ctx_frames, ctx_actions, Some(mix_seed(&[seed, 0x2011_0072])))
+        .map_err(|e| world_error("world rollout", e))?;
+
+    let mut pred_frames = Vec::with_capacity(actions.len());
+    let mut total_step_ms = 0.0f64;
+
+    for (i, act) in actions.iter().enumerate() {
+        let t0 = Instant::now();
+        let step = engine.step(act).map_err(|e| world_error("world rollout", e))?;
+        let frame = step.frame_image().map_err(|e| world_error("world rollout", e))?;
+        let reward = step.reward().map_err(|e| world_error("world rollout", e))?;
+        let done = step.done().map_err(|e| world_error("world rollout", e))?;
+        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total_step_ms += step_ms;
+
+        let step_psnr = gt_frames.and_then(|gts| {
+            psnr(&frame, &gts[i]).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
+        });
+        let done_str = done.map(done_label);
+
+        out.record(&json!({
+            "event": "step",
+            "step": step.step,
+            "action": act,
+            "reward": reward,
+            "done": done_str,
+            "psnr": step_psnr,
+            "step_ms": step_ms,
+        }));
+        let rew_s = reward.map_or_else(String::new, |r| format!("  reward={r:+.3}"));
+        let done_s = done_str.map_or_else(String::new, |d| format!("  done={d}"));
+        let psnr_s = step_psnr.map_or_else(String::new, |p| format!("  psnr={p:.2}dB"));
+        out.human(format!("  step {:>3}  action={act:?}{rew_s}{done_s}{psnr_s}  {step_ms:.2} ms", step.step));
+
+        pred_frames.push(frame);
+    }
+    Ok((pred_frames, total_step_ms))
 }
 
 fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {

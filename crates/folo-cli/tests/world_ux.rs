@@ -1,0 +1,342 @@
+//! Fast deterministic integration tests for Tier 1+2 `folo world` UX:
+//! - `folo world vae train`, `vae inspect`, `vae export`
+//! - `folo world train --vae ... --memory-channels ... --bptt-steps ...` + `eval --vae` + `rollout --vae`
+//! - `folo world train --cache ram --flip-augment --self-forcing ... --terminal-oversample ...`
+//! - `folo world pack`, `folo world split`, and `folo world import`
+
+mod common;
+
+use folo_test_support::TestDir;
+use serde_json::Value;
+
+use common::{cmd_err, cmd_json, cmd_ok, s, save_tiny_model, varr, vs, write_rgb};
+
+#[test]
+fn world_ux_describe_lists_new_subcommands() {
+    let desc = cmd_ok(&["describe", "world"], "");
+    let subs: Vec<&str> = varr(&desc["subcommands"]).iter().map(|c| vs(&c["name"])).collect();
+    for want in ["pack", "split", "import", "vae"] {
+        assert!(subs.contains(&want), "missing `folo world {want}` in {subs:?}");
+    }
+
+    let vae_desc = cmd_ok(&["describe", "world", "vae"], "");
+    let vae_subs: Vec<&str> = varr(&vae_desc["subcommands"]).iter().map(|c| vs(&c["name"])).collect();
+    for want in ["train", "export", "inspect"] {
+        assert!(vae_subs.contains(&want), "missing `folo world vae {want}` in {vae_subs:?}");
+    }
+}
+
+#[test]
+fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
+    let dir = TestDir::new("cli-world-ux-latent");
+    let ds = dir.join("arena_ds");
+    let vae_run = dir.join("vae_run");
+    let world_run = dir.join("world_latent_run");
+
+    // 1. Generate compact 32x32 dataset (32 / downsample 4 = 8x8 latent grid, divisible by 8).
+    cmd_ok(
+        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+        "--episodes 4 --steps 6 --size 32 --format packed --policy random --val-fraction 0.25 --seed 11",
+    );
+
+    // 2. Train compact WorldVae (downsample=4, latent=4, base=8, groups=4) -> weights/best.folo & last.folo.
+    let vae_done = cmd_ok(
+        &["world", "vae", "train", "--data", s(&ds), "--out", s(&vae_run)],
+        "--downsample 4 --latent-channels 4 --base-channels 8 --groups 4 --size 32 --epochs 1 --batch 8 --lr 3e-4 --device cpu --seed 3",
+    );
+    assert_eq!(vae_done["event"], "done");
+    assert_eq!(vae_done["status"], "completed");
+    assert_eq!(vae_done["arch"], "folo-world-vae-d4c4");
+    assert_eq!(vae_done["downsample"], 4);
+    assert_eq!(vae_done["latent_channels"], 4);
+    assert_eq!(vae_done["base_channels"], 8);
+    assert_eq!(vae_done["groups"], 4);
+    assert_eq!(vae_done["epochs_completed"], 1);
+
+    let vae_best = vae_run.join("weights").join("best.folo");
+    let vae_last = vae_run.join("weights").join("last.folo");
+    assert!(vae_best.is_file(), "missing VAE weights/best.folo");
+    assert!(vae_last.is_file(), "missing VAE weights/last.folo");
+    assert_eq!(vs(&vae_done["weights"]["best_path"]), s(&vae_best).replace('\\', "/"));
+
+    // 3. Inspect VAE weights.
+    let vae_insp = cmd_ok(&["world", "vae", "inspect", s(&vae_best)], "");
+    assert_eq!(vae_insp["task"], "world-vae");
+    assert_eq!(vae_insp["arch"], "folo-world-vae-d4c4");
+    assert_eq!(vae_insp["downsample"], 4);
+    assert_eq!(vae_insp["latent_channels"], 4);
+    assert_eq!(vae_insp["base_channels"], 8);
+    assert_eq!(vae_insp["precision"], "f32");
+    assert!(vae_insp["latent_scale"].as_f64().unwrap() > 0.0);
+    assert!(vae_insp["params"].as_u64().unwrap() > 0);
+
+    // 4. Export VAE weights to f16 and f32 and inspect both.
+    let vae_f16 = dir.join("vae-f16.folo");
+    let exp16 =
+        cmd_ok(&["world", "vae", "export", "--model", s(&vae_best), "--out", s(&vae_f16)], "--dtype f16");
+    assert_eq!(exp16["format"], "folo-f16");
+    assert_eq!(exp16["dtype"], "f16");
+    assert!(vae_f16.is_file());
+    let insp16 = cmd_ok(&["world", "vae", "inspect", s(&vae_f16)], "");
+    assert_eq!(insp16["precision"], "f16");
+    assert_eq!(insp16["downsample"], 4);
+
+    let vae_f32 = dir.join("vae-f32.folo");
+    let exp32 =
+        cmd_ok(&["world", "vae", "export", "--model", s(&vae_f16), "--out", s(&vae_f32)], "--dtype f32");
+    assert_eq!(exp32["format"], "folo-f32");
+    assert_eq!(exp32["dtype"], "f32");
+    let insp32 = cmd_ok(&["world", "vae", "inspect", s(&vae_f32)], "");
+    assert_eq!(insp32["precision"], "f32");
+
+    // Refusing overwrite on existing VAE export target and rejecting non-VAE weights.
+    cmd_err(
+        &["world", "vae", "export", "--model", s(&vae_best), "--out", s(&vae_f16)],
+        "--dtype f16",
+        1,
+        "output_exists",
+    );
+    let det_model = dir.join("detect.folo");
+    save_tiny_model(&det_model, &["circle"], Some(64), 0);
+    cmd_err(&["world", "vae", "inspect", s(&det_model)], "", 1, "invalid_weights");
+    cmd_err(
+        &["world", "vae", "train", "--data", s(&ds)],
+        "--downsample 6 --size 32 --device cpu",
+        2,
+        "invalid_config",
+    );
+
+    // 5. Train latent-space FlowWorldModel with recurrent memory (4ch) and truncated BPTT (2 steps).
+    let train_done = cmd_ok(
+        &["world", "train", "--data", s(&ds), "--vae", s(&vae_best), "--out", s(&world_run)],
+        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --memory-channels 4 --bptt-steps 2 --eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 7",
+    );
+    assert_eq!(train_done["event"], "done");
+    assert_eq!(train_done["status"], "completed");
+    assert_eq!(train_done["latent_space"], true);
+    assert_eq!(train_done["latent_channels"], 4);
+    assert_eq!(train_done["memory_channels"], 4);
+    assert_eq!(train_done["bptt_steps"], 2);
+    assert_eq!(train_done["epochs_completed"], 1);
+
+    let world_best = world_run.join("weights").join("best.folo");
+    let world_last = world_run.join("weights").join("last.folo");
+    assert!(world_best.is_file(), "missing latent world weights/best.folo");
+    assert!(world_last.is_file(), "missing latent world weights/last.folo");
+
+    // Inspect reports latent_space, latent_channels, and memory_channels.
+    let w_insp = cmd_ok(&["world", "inspect", s(&world_best)], "");
+    assert_eq!(w_insp["latent_space"], true);
+    assert_eq!(w_insp["latent_channels"], 4);
+    assert_eq!(w_insp["memory_channels"], 4);
+
+    // Resuming latent checkpoint without `--vae` fails with `invalid_config`; with `--vae` succeeds.
+    cmd_err(
+        &["world", "train", "--data", s(&ds), "--resume", s(&world_last), "--out", s(&world_run)],
+        "--epochs 2 --device cpu",
+        2,
+        "invalid_config",
+    );
+    let resumed = cmd_ok(
+        &[
+            "world",
+            "train",
+            "--data",
+            s(&ds),
+            "--vae",
+            s(&vae_best),
+            "--resume",
+            s(&world_last),
+            "--out",
+            s(&world_run),
+        ],
+        "--epochs 2 --device cpu",
+    );
+    assert_eq!(resumed["epochs_completed"], 2);
+
+    // 6. Eval latent model: omitting `--vae` fails cleanly; passing `--vae` succeeds.
+    let ev_err = cmd_err(
+        &["world", "eval", "--model", s(&world_best), "--data", s(&ds)],
+        "--split val --horizon 2 --episodes 1 --denoise-steps 2 --device cpu",
+        2,
+        "invalid_config",
+    );
+    assert!(vs(&ev_err["message"]).contains("--vae"), "expected --vae hint in {ev_err}");
+
+    let ev_ok = cmd_ok(
+        &["world", "eval", "--model", s(&world_best), "--vae", s(&vae_best), "--data", s(&ds)],
+        "--split val --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",
+    );
+    assert_eq!(ev_ok["latent_space"], true);
+    assert_eq!(ev_ok["source"], "dataset");
+    assert_eq!(ev_ok["episodes"], 1);
+    assert_eq!(varr(&ev_ok["report"]["rollout"]).len(), 2);
+
+    // 7. Rollout latent model: omitting `--vae` fails cleanly; passing `--vae` succeeds and writes filmstrip.
+    let r_err = cmd_err(
+        &["world", "rollout", "--model", s(&world_best)],
+        "--env arena --actions up,right --denoise-steps 2 --device cpu",
+        2,
+        "invalid_config",
+    );
+    assert!(vs(&r_err["message"]).contains("--vae"), "expected --vae hint in {r_err}");
+
+    let strip = dir.join("latent_strip.png");
+    let (rc, rlines, rerr) = cmd_json(
+        &["world", "rollout", "--model", s(&world_best), "--vae", s(&vae_best), "--out", s(&strip)],
+        "--env arena --actions up,right --denoise-steps 2 --device cpu --seed 1",
+    );
+    assert_eq!(rc, 0, "latent rollout failed: {rerr}");
+    let step_events: Vec<&Value> = rlines.iter().filter(|v| v["event"] == "step").collect();
+    assert_eq!(step_events.len(), 2);
+    let rdone = rlines.last().unwrap();
+    assert_eq!(rdone["event"], "done");
+    assert_eq!(rdone["latent_space"], true);
+    assert_eq!(rdone["steps"], 2);
+    assert_eq!(rdone["filmstrip_size"], serde_json::json!([64, 64]));
+    let img = image::open(&strip).expect("valid latent filmstrip PNG");
+    assert_eq!((img.width(), img.height()), (64, 64));
+}
+
+#[test]
+fn world_train_cache_ram_flip_augment_and_overrides() {
+    let dir = TestDir::new("cli-world-ux-cache-flip");
+    let ds = dir.join("arena_ds");
+    let run_dir = dir.join("run");
+
+    cmd_ok(
+        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+        "--episodes 3 --steps 6 --size 32 --format packed --policy random --val-fraction 0.0 --seed 5",
+    );
+
+    let done = cmd_ok(
+        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --cache ram --flip-augment --self-forcing 0.1 --terminal-oversample 2 --denoise-steps 1 --device cpu --seed 9",
+    );
+    assert_eq!(done["event"], "done");
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["cache_ram"], true);
+    assert_eq!(done["flip_augment"], true);
+    assert!((done["self_forcing_prob"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+    assert_eq!(done["terminal_oversample"], 2);
+
+    // Dataset with asymmetric action names cannot infer horizontal flip map -> `invalid_config` (exit 2).
+    let raw_ep = dir.join("raw_asymmetric");
+    let frames_dir = raw_ep.join("frames");
+    for i in 0..5 {
+        write_rgb(&frames_dir.join(format!("{i:04}.png")), 32, 32, [20 * i as u8, 40, 80]);
+    }
+    std::fs::write(raw_ep.join("actions.csv"), "frame,action\n0,alpha\n1,beta\n2,alpha\n3,beta\n").unwrap();
+    let asym_ds = dir.join("asym_ds");
+    let imp = cmd_ok(
+        &["world", "import", "--src", s(&raw_ep), "--out", s(&asym_ds)],
+        "--mode frames --val-fraction 0.0 --format packed --codec raw",
+    );
+    assert!(imp["inferred_flip_action_map"].is_null());
+    cmd_err(
+        &["world", "train", "--data", s(&asym_ds)],
+        "--scale tiny --epochs 1 --batch 2 --size 32 --context 2 --no-val --flip-augment --device cpu",
+        2,
+        "invalid_config",
+    );
+}
+
+#[test]
+fn world_pack_split_and_import_frames_csv() {
+    let dir = TestDir::new("cli-world-ux-prep");
+
+    // 1. `folo world import` from two loose episode directories with PNG frames + CSV action log.
+    let raw_root = dir.join("raw_recordings");
+    for ep in 0..4 {
+        let ep_dir = raw_root.join(format!("ep_{ep:02}"));
+        let fdir = ep_dir.join("frames");
+        for f in 0..5 {
+            write_rgb(&fdir.join(format!("frame_{f:04}.png")), 32, 32, [(ep * 40 + f * 10) as u8, 120, 200]);
+        }
+        std::fs::write(
+            ep_dir.join("actions.csv"),
+            "frame,action,reward,done\n0,left,0.0,0\n1,right,0.5,0\n2,noop,0.0,0\n3,left,1.0,1\n",
+        )
+        .unwrap();
+    }
+
+    let imported_frames = dir.join("imported_frames_ds");
+    let imp = cmd_ok(
+        &["world", "import", "--src", s(&raw_root), "--out", s(&imported_frames)],
+        "--mode auto --fps 20 --size 32x32 --format frames --codec png --val-fraction 0.25 --seed 4",
+    );
+    assert_eq!(imp["event"], "done");
+    assert_eq!(imp["storage"], "frames");
+    assert_eq!(imp["episodes"]["total"], 4);
+    assert_eq!(imp["episodes"]["train"], 3);
+    assert_eq!(imp["episodes"]["val"], 1);
+    assert_eq!(imp["frames"]["total"], 20);
+    assert_eq!(imp["transitions"]["total"], 16);
+    assert!(imp["inferred_flip_action_map"].is_object());
+
+    let imp_chk = cmd_ok(&["world", "check", s(&imported_frames)], "");
+    assert_eq!(imp_chk["ok"], true);
+    assert_eq!(imp_chk["counts"]["error"], 0);
+
+    // 2. `folo world pack` converts the loose `frames` dataset into `.fep` binary shards (raw & jpeg).
+    let packed_raw = dir.join("packed_raw_ds");
+    let pk =
+        cmd_ok(&["world", "pack", "--data", s(&imported_frames), "--out", s(&packed_raw)], "--codec raw");
+    assert_eq!(pk["event"], "done");
+    assert_eq!(pk["storage"], "packed");
+    assert_eq!(pk["codec"], "raw_rgb24");
+    assert_eq!(pk["shards"]["train"], 1);
+    assert_eq!(pk["shards"]["val"], 1);
+
+    let pk_chk = cmd_ok(&["world", "check", s(&packed_raw)], "");
+    assert_eq!(pk_chk["ok"], true);
+    assert_eq!(pk_chk["episodes_checked"], 4);
+
+    let packed_jpg = dir.join("packed_jpg_ds");
+    let pk_j = cmd_ok(
+        &["world", "pack", "--data", s(&imported_frames), "--out", s(&packed_jpg)],
+        "--codec jpeg --jpeg-quality 85",
+    );
+    assert_eq!(pk_j["codec"], "jpeg");
+
+    // 3. `folo world split` re-splits into train / val / test deterministically.
+    let resplit = dir.join("resplit_ds");
+    let sp = cmd_ok(
+        &["world", "split", "--data", s(&packed_raw), "--out", s(&resplit)],
+        "--val-fraction 0.25 --test-fraction 0.25 --seed 13",
+    );
+    assert_eq!(sp["event"], "done");
+    assert_eq!(sp["episodes"]["total"], 4);
+    assert_eq!(sp["episodes"]["train"], 2);
+    assert_eq!(sp["episodes"]["val"], 1);
+    assert_eq!(sp["episodes"]["test"], 1);
+
+    let sp_st = cmd_ok(&["world", "stats", s(&resplit)], "");
+    assert_eq!(sp_st["splits"]["train"], 2);
+    assert_eq!(sp_st["splits"]["val"], 1);
+    assert_eq!(sp_st["splits"]["test"], 1);
+    let sp_chk = cmd_ok(&["world", "check", s(&resplit)], "");
+    assert_eq!(sp_chk["ok"], true);
+
+    // 4. Error paths: non-empty output dir, invalid fractions, video without `--log`.
+    cmd_err(
+        &["world", "pack", "--data", s(&imported_frames), "--out", s(&packed_raw)],
+        "--codec raw",
+        1,
+        "output_exists",
+    );
+    cmd_err(
+        &["world", "split", "--data", s(&packed_raw), "--out", s(&dir.join("bad_split"))],
+        "--val-fraction 0.7 --test-fraction 0.5",
+        2,
+        "invalid_config",
+    );
+    let fake_video = dir.join("clip.mp4");
+    std::fs::write(&fake_video, b"not a real mp4").unwrap();
+    cmd_err(
+        &["world", "import", "--src", s(&fake_video), "--out", s(&dir.join("vid_out"))],
+        "--mode video",
+        2,
+        "usage",
+    );
+}

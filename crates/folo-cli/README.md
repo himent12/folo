@@ -33,7 +33,7 @@ and two constants, so tests can parse commands with the real parser; every comma
 | `src/cloud.rs` | `folo cloud ...` on the data dir, through `folo_server::cloud` |
 | `src/label/` | `folo label ...`: `mod.rs` opens the data dir's `folo serve` (or `--server`, else the data dir's labeler in this process, holding its lock; the store only for `export`) and runs folo-mcp's labeling operations (`folo_mcp::label::Labels`) with CLI hints; `print.rs` is the human output |
 | `src/bench/` | `folo bench ...`: `mod.rs` opens the data dir's `folo serve` (or `--server`, else the data dir's store in this process, holding its lock), resolves `--model` by id or name, follows an entry, and runs folo-mcp's benchmark operations (`folo_mcp::bench::Benchmarks`) with CLI hints; `compare.rs` formats `folo bench compare` (`table`, `markdown`, `csv`, `--out`, `--fail-on-regression`); `print.rs` is the human output |
-| `src/world/` | `folo world ...`: `mod.rs` (`envs`, `stats`, `check`, shared helpers), `synth.rs` (atomic `packed` / `frames` synthetic episode generation), `train.rs` (`WorldTrainer` + streaming events + Ctrl+C / `folo stop`), `eval.rs` (`WorldEvaluator` + 4-axis `folo-bench::world` suite), `rollout.rs` (autoregressive rollout + atomic PNG filmstrip), `export.rs` (atomic `f16`/`f32` export + header inspection) |
+| `src/world/` | `folo world ...`: `mod.rs` (`envs`, `stats`, `check`, shared helpers), `synth.rs` (atomic `packed` / `frames` synthetic episode generation), `prep.rs` (`pack`, `split`, `import`), `vae.rs` (`vae train \| export \| inspect` on `WorldVae`), `train.rs` (`WorldTrainer` pixel/latent + memory/BPTT/RAM cache/flip-augment + streaming events + Ctrl+C / `folo stop`), `eval.rs` (`WorldEvaluator` pixel/latent + 4-axis `folo-bench::world` suite), `rollout.rs` (autoregressive pixel/latent rollout + atomic PNG filmstrip), `export.rs` (atomic `f16`/`f32` export + header inspection) |
 | `build.rs` | Bakes `FOLO_GIT_SHA` and `FOLO_BUILD_DATE` into `folo --version` |
 | `tests/` | Integration tests that run the built binary; see [Tests](#tests-and-benchmarks) |
 
@@ -55,7 +55,7 @@ From the `Command` enum in `src/cli.rs` and the `run` match in `src/main.rs`.
 | `weights list \| pull` | `src/weights/mod.rs`, `src/weights/download.rs` |
 | `cloud providers \| connect \| connections \| check \| disconnect \| offers \| instances \| terminate` | `src/cloud.rs` |
 | `label agents \| jobs \| create \| add \| start \| stop \| status \| images \| view \| set \| review \| export` | `src/label/`, on folo-mcp's `label` module |
-| `world envs \| synth \| stats \| check \| train \| eval \| bench \| rollout \| export \| inspect` | `src/world/`, on [folo-world](../folo-world/README.md), `folo_data::world` and `folo_bench::world` |
+| `world envs \| synth \| stats \| check \| pack \| split \| import \| vae \| train \| eval \| bench \| rollout \| export \| inspect` | `src/world/`, on [folo-world](../folo-world/README.md), `folo_data::world` and `folo_bench::world` |
 | `mcp` | `src/mcp.rs`, on [folo-mcp](../folo-mcp/README.md) |
 
 ### The `--json` contract (`src/output.rs`)
@@ -116,7 +116,7 @@ bash tools/test-tmp.sh cargo test -p folo-cli   # as CI runs them: fails if a te
 | `tests/cloud.rs` | `folo cloud` against a `folo serve --token` child as a `remote` connection |
 | `tests/label.rs` | `folo label`'s flags, JSON records and exit codes with a fake `claude` script, in process and through a `folo serve` child (found by its data dir, and with `--server`); every child has a deadline |
 | `tests/bench.rs` | `folo bench`'s flags, JSON records and exit codes on a synthetic dataset and an untrained folo-n on the CPU, in process and through a `folo serve` child; a file of predictions, also one that is refused |
-| `tests/world.rs` | `folo world` end to end on deterministic CPU fixtures: `envs`, `synth` (`packed` & `frames`), `stats`, `check`, `train` + `--resume`, `inspect`, `eval`, `bench`, `rollout` (PNG filmstrip), `export` (`f16` & `f32`) and error exit codes |
+| `tests/world.rs`, `tests/world_ux.rs` | `folo world` end to end on deterministic CPU fixtures: `envs`, `synth` (`packed` & `frames`), `stats`, `check`, `pack`, `split`, `import`, `vae` (`train` / `inspect` / `export`), `train` (+ `--resume`, `--vae`, `--memory-channels`, `--bptt-steps`, `--cache ram`, `--flip-augment`), `inspect`, `eval` (+ `--vae`), `bench`, `rollout` (+ `--vae`, PNG filmstrip), `export` (`f16` & `f32`) and error exit codes |
 | `tests/codes.rs` | Every error code the CLI, server and MCP sources construct is in `folo_api::codes` |
 | `tests/version.rs` | Every version in the repository matches the workspace version |
 | `tests/onnx.rs` | ONNX export parity against onnxruntime (see below) |

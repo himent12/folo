@@ -7,21 +7,23 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use folo_api::{WorldEvent, json};
-use folo_data::world::WorldDataset;
+use folo_data::world::{SequenceAugmentConfig, WorldDataset, infer_flip_action_map};
 use folo_nn::io::{FileKind, FoloFile, TaskKind};
 use folo_world::{
-    FlowObjectiveConfig, SampleConfig, WorldActionConfig, WorldModelConfig, WorldTrainConfig, WorldTrainer,
+    FlowObjectiveConfig, SampleConfig, SpatialCodec, WorldActionConfig, WorldModelConfig, WorldTrainConfig,
+    WorldTrainer, WorldVae,
 };
 use serde_json::json;
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
-use crate::cli::{WorldTrainArgs, bounds};
+use crate::cli::{WorldCacheArg, WorldTrainArgs, bounds};
 use crate::output::{CliError, Out};
 use crate::train::{RunClaim, watch_interrupt, watch_stop_file};
 
+use super::vae::load_world_vae_model;
 use super::{
-    device_label, invalid_config, open_world_dataset, parse_size, resolve_world_device, solver_name,
-    world_error, world_weights_error,
+    describe_action_space, device_label, invalid_config, open_world_dataset, parse_size,
+    resolve_world_device, solver_name, world_error, world_weights_error,
 };
 
 pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
@@ -31,6 +33,21 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         Some(ckpt) => Some(read_resume_config(ckpt)?),
         None => None,
     };
+    if let Some(ref saved) = resume_cfg {
+        if saved.model.latent_space && args.vae.is_none() {
+            return Err(invalid_config(
+                "checkpoint is a latent-space world model; pass `--vae <PATH>` with the matching WorldVae",
+            )
+            .hint(
+                "pass `--vae <PATH>` pointing to the same `.folo` WorldVae used to train this checkpoint",
+            ));
+        }
+        if !saved.model.latent_space && args.vae.is_some() {
+            return Err(invalid_config(
+                "checkpoint is a pixel-space world model; omit `--vae` when resuming it",
+            ));
+        }
+    }
     let want_amp = args.amp || resume_cfg.as_ref().is_some_and(|c| c.amp);
     if want_amp {
         folo_gpu::context::request_tensor_cores();
@@ -39,6 +56,11 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     if want_amp {
         folo_vision::train::amp_support(device).map_err(|e| crate::engine::engine_error("world train", e))?;
     }
+
+    let vae: Option<WorldVae> = match &args.vae {
+        Some(vae_path) => Some(load_world_vae_model(vae_path, device)?.0),
+        None => None,
+    };
 
     let train_loaded = open_world_dataset(&args.data)?;
     if train_loaded.train.is_empty() {
@@ -69,7 +91,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     };
     let train_ds: Arc<dyn WorldDataset> = Arc::new(train_loaded.train);
 
-    let cfg = build_train_config(&args, resume_cfg, train_ds.as_ref(), device)?;
+    let cfg = build_train_config(&args, resume_cfg, train_ds.as_ref(), vae.as_ref(), device)?;
 
     // Preflight validation split length against context_len + eval_horizon before training begins
     // so short auto-detected validation episodes do not fail after burning an epoch.
@@ -107,10 +129,14 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         watch_stop_file(dir, stop.clone());
     }
 
-    let mut trainer = match &args.resume {
-        Some(ckpt) => WorldTrainer::resume(ckpt, cfg.clone(), train_ds, val_ds)
+    let mut trainer = match (&args.resume, vae) {
+        (Some(ckpt), Some(vae)) => WorldTrainer::resume_latent(ckpt, cfg.clone(), vae, train_ds, val_ds)
             .map_err(|e| world_error("world train", e))?,
-        None => {
+        (Some(ckpt), None) => WorldTrainer::resume(ckpt, cfg.clone(), train_ds, val_ds)
+            .map_err(|e| world_error("world train", e))?,
+        (None, Some(vae)) => WorldTrainer::new_latent(cfg.clone(), vae, train_ds, val_ds)
+            .map_err(|e| world_error("world train", e))?,
+        (None, None) => {
             WorldTrainer::new(cfg.clone(), train_ds, val_ds).map_err(|e| world_error("world train", e))?
         }
     };
@@ -176,8 +202,20 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         WorldEvent::Cloud(_) => {}
     });
 
+    let mode_tag = if cfg.model.latent_space {
+        format!(", latent={}ch", cfg.model.latent_channels)
+    } else {
+        String::new()
+    };
+    let mem_tag = if cfg.model.memory_channels > 0 {
+        format!(", mem={}ch, bptt={}", cfg.model.memory_channels, cfg.bptt_steps)
+    } else if cfg.bptt_steps > 1 {
+        format!(", bptt={}", cfg.bptt_steps)
+    } else {
+        String::new()
+    };
     out.human(format!(
-        "training {} ({}x{}, ctx={}, device={}, epochs={}, batch={}, grad_accum={}, lr={})",
+        "training {} ({}x{}, ctx={}{mode_tag}{mem_tag}, device={}, epochs={}, batch={}, grad_accum={}, lr={})",
         cfg.model.scale.as_str(),
         cfg.model.image_size[0],
         cfg.model.image_size[1],
@@ -212,6 +250,15 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         "scale": cfg.model.scale.as_str(),
         "image_size": cfg.model.image_size,
         "context_len": cfg.model.context_len,
+        "latent_space": cfg.model.latent_space,
+        "latent_channels": cfg.model.latent_channels,
+        "vae": args.vae.as_deref().map(json::path),
+        "memory_channels": cfg.model.memory_channels,
+        "bptt_steps": cfg.bptt_steps,
+        "self_forcing_prob": cfg.self_forcing_prob,
+        "terminal_oversample": cfg.terminal_oversample,
+        "cache_ram": cfg.cache_ram,
+        "flip_augment": cfg.augment.flip_lr > 0.0,
         "device": device_label(device),
         "solver": solver_name(cfg.sample.solver),
         "denoise_steps": cfg.sample.num_steps,
@@ -258,6 +305,25 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
     if !bounds::POSITIVE_INT.contains_u64(args.denoise_steps as u64) {
         return Err(invalid_config("--denoise-steps must be at least 1"));
     }
+    if !bounds::WORLD_MEMORY_CHANNELS.contains_u64(args.memory_channels as u64) {
+        return Err(invalid_config(format!(
+            "--memory-channels must be 0 or in 4..=512, got {}",
+            args.memory_channels
+        )));
+    }
+    if !bounds::POSITIVE_INT.contains_u64(args.bptt_steps as u64) {
+        return Err(invalid_config("--bptt-steps must be at least 1"));
+    }
+    if let Some(p) = args.self_forcing
+        && !bounds::UNIT_INTERVAL.contains_f64(f64::from(p))
+    {
+        return Err(invalid_config(format!("--self-forcing must be finite in 0..=1, got {p}")));
+    }
+    if let Some(n) = args.terminal_oversample
+        && !bounds::WORLD_TERMINAL_OVERSAMPLE.contains_u64(n as u64)
+    {
+        return Err(invalid_config(format!("--terminal-oversample must be in 1..=64, got {n}")));
+    }
     let _ = parse_size(&args.size, 8, 1024, 8)?;
     if let Some(ref dir) = args.out
         && dir.as_os_str().is_empty()
@@ -299,10 +365,23 @@ fn read_resume_config(ckpt: &Path) -> Result<WorldTrainConfig, CliError> {
         .map_err(|e| rt_err("invalid_weights", format!("invalid checkpoint training config: {e}")))
 }
 
+fn build_flip_augment(train_ds: &dyn WorldDataset) -> Result<SequenceAugmentConfig, CliError> {
+    let space = train_ds.action_space();
+    let map = infer_flip_action_map(space).ok_or_else(|| {
+        invalid_config(format!(
+            "cannot infer horizontal flip action map for dataset action space ({})",
+            describe_action_space(space)
+        ))
+        .hint("omit `--flip-augment` for action spaces without left/right symmetry")
+    })?;
+    Ok(SequenceAugmentConfig { hsv: [0.0; 3], flip_lr: 0.5, flip_action_map: Some(map) })
+}
+
 fn build_train_config(
     args: &WorldTrainArgs,
     resume_cfg: Option<WorldTrainConfig>,
     train_ds: &dyn WorldDataset,
+    vae: Option<&WorldVae>,
     device: folo_core::Device,
 ) -> Result<WorldTrainConfig, CliError> {
     let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
@@ -343,6 +422,35 @@ fn build_train_config(
         }
         if is_explicit("grad_checkpoint") {
             saved.model.grad_checkpoint = args.grad_checkpoint;
+        }
+        if is_explicit("memory_channels") {
+            saved.model.memory_channels = args.memory_channels;
+        }
+        if is_explicit("bptt_steps") {
+            saved.bptt_steps = args.bptt_steps;
+        }
+        if is_explicit("self_forcing")
+            && let Some(p) = args.self_forcing
+        {
+            saved.self_forcing_prob = p;
+        }
+        if is_explicit("terminal_oversample")
+            && let Some(n) = args.terminal_oversample
+        {
+            saved.terminal_oversample = n;
+        }
+        if is_explicit("cache") {
+            saved.cache_ram = matches!(args.cache, WorldCacheArg::Ram);
+        }
+        if is_explicit("flip_augment") {
+            if args.flip_augment {
+                let flip = build_flip_augment(train_ds)?;
+                saved.augment.flip_lr = flip.flip_lr;
+                saved.augment.flip_action_map = flip.flip_action_map;
+            } else {
+                saved.augment.flip_lr = 0.0;
+                saved.augment.flip_action_map = None;
+            }
         }
         if is_explicit("eval_every") {
             saved.eval_every = args.eval_every;
@@ -389,9 +497,14 @@ fn build_train_config(
     let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space())
         .map_err(|e| world_error("world train", e))?;
     let predict_reward_done = args.reward && args.done;
-    let model_cfg = WorldModelConfig::new(args.scale.to_world_scale(), image_size, args.context, action_cfg)
-        .with_reward_done(predict_reward_done)
-        .with_grad_checkpoint(args.grad_checkpoint);
+    let mut model_cfg =
+        WorldModelConfig::new(args.scale.to_world_scale(), image_size, args.context, action_cfg)
+            .with_reward_done(predict_reward_done)
+            .with_grad_checkpoint(args.grad_checkpoint)
+            .with_memory_channels(args.memory_channels);
+    if let Some(v) = vae {
+        model_cfg = model_cfg.with_latent_channels(v.latent_channels());
+    }
 
     let default_flow = FlowObjectiveConfig::default();
     let flow = FlowObjectiveConfig {
@@ -399,6 +512,9 @@ fn build_train_config(
         done_loss_weight: if args.done { default_flow.done_loss_weight } else { 0.0 },
         ..default_flow
     };
+    let augment =
+        if args.flip_augment { build_flip_augment(train_ds)? } else { SequenceAugmentConfig::default() };
+    let defaults = WorldTrainConfig::default();
 
     Ok(WorldTrainConfig {
         model: model_cfg,
@@ -409,6 +525,7 @@ fn build_train_config(
         batch_size: args.batch,
         lr0: args.lr,
         grad_accum_steps: args.grad_accum,
+        bptt_steps: args.bptt_steps,
         use_ema: !args.no_ema,
         amp: args.amp,
         seed: args.seed,
@@ -416,12 +533,16 @@ fn build_train_config(
         eval_every: args.eval_every,
         eval_episodes: args.eval_episodes,
         eval_horizon: args.eval_horizon,
+        cache_ram: matches!(args.cache, WorldCacheArg::Ram),
+        augment,
+        terminal_oversample: args.terminal_oversample.unwrap_or(defaults.terminal_oversample),
+        self_forcing_prob: args.self_forcing.unwrap_or(defaults.self_forcing_prob),
         save_dir: args.out.clone(),
-        ..WorldTrainConfig::default()
+        ..defaults
     })
 }
 
-fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), CliError> {
+pub(super) fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), CliError> {
     let exists = dir.exists() || std::fs::symlink_metadata(dir).is_ok();
     if !exists {
         return Ok(());
@@ -451,7 +572,7 @@ fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), Cl
     }))
 }
 
-fn claim_run_dir(dir: &Path) -> Result<RunClaim, CliError> {
+pub(super) fn claim_run_dir(dir: &Path) -> Result<RunClaim, CliError> {
     std::fs::create_dir_all(dir).map_err(|e| io_err(format!("cannot create {}: {e}", json::path(dir))))?;
     match RunClaim::take(dir) {
         Ok(Some(claim)) => Ok(claim),
