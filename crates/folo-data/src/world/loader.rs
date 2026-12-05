@@ -109,6 +109,9 @@ pub struct SequenceLoaderConfig {
     pub seed: u64,
     /// Maximum finished batches buffered ahead of the consumer.
     pub prefetch_batches: usize,
+    /// Repeat factor (`>= 1`, default `1`) applied to windows whose target step terminates
+    /// (`DoneFlag::Terminated`, `done == 1`) under [`WindowSampling::AllWindows`].
+    pub terminal_oversample: usize,
     /// RAM caching mode ([`CacheMode::Ram`] caches resized episodes under the shared 80% budget).
     #[serde(skip)]
     pub cache: CacheMode,
@@ -137,6 +140,7 @@ impl Default for SequenceLoaderConfig {
             drop_last: false,
             seed: 0,
             prefetch_batches: 2,
+            terminal_oversample: 1,
             cache: CacheMode::None,
         }
     }
@@ -545,6 +549,14 @@ impl SequenceLoader {
         if cfg.frame_stride == 0 {
             return Err(DataError::Config("frame_stride must be at least 1".into()));
         }
+        const MAX_TERMINAL_OVERSAMPLE: usize = 64;
+        const MAX_ALL_WINDOWS: usize = 16_000_000;
+        if cfg.terminal_oversample == 0 || cfg.terminal_oversample > MAX_TERMINAL_OVERSAMPLE {
+            return Err(DataError::Config(format!(
+                "terminal_oversample must be in 1..={MAX_TERMINAL_OVERSAMPLE}, got {}",
+                cfg.terminal_oversample
+            )));
+        }
         if cfg.size[0] == 0 || cfg.size[1] == 0 {
             return Err(DataError::Config(format!("invalid target size {:?}", cfg.size)));
         }
@@ -614,8 +626,31 @@ impl SequenceLoader {
             }
             ep_ranges.push(EpisodeWindowRange { ep, c_min, c_max });
             if cfg.sampling == WindowSampling::AllWindows {
+                let dones = if cfg.terminal_oversample > 1 && ds.has_dones() {
+                    ds.get_transitions(ep)?.dones
+                } else {
+                    None
+                };
                 for c_last in c_min..=c_max {
-                    all_windows.push(WindowSpec { ep, c_last });
+                    let is_term = dones.as_ref().is_some_and(|d| {
+                        (0..cfg.rollout_len).any(|s| {
+                            let f_src = c_last + s * stride;
+                            f_src < d.len()
+                                && d[f_src..(f_src + stride).min(d.len())]
+                                    .iter()
+                                    .find_map(|f| (f.as_u8() != 0).then_some(f.as_u8()))
+                                    == Some(1)
+                        })
+                    });
+                    let repeat = if is_term { cfg.terminal_oversample } else { 1 };
+                    if all_windows.len().checked_add(repeat).is_none_or(|n| n > MAX_ALL_WINDOWS) {
+                        return Err(DataError::Config(format!(
+                            "expanded sequence window count exceeds maximum {MAX_ALL_WINDOWS}"
+                        )));
+                    }
+                    for _ in 0..repeat {
+                        all_windows.push(WindowSpec { ep, c_last });
+                    }
                 }
             }
         }

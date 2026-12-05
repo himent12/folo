@@ -145,6 +145,7 @@ fn cpu_arena_32_convergence_gate() {
         device: Device::Cpu,
         eval_every: 0,
         loader_workers: 0,
+        self_forcing_prob: 0.0,
         ..WorldTrainConfig::default()
     };
 

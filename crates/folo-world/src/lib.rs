@@ -43,8 +43,8 @@ pub use error::{Result, WorldError};
 pub use eval::{WorldEvalConfig, WorldEvalResult, WorldEvaluator};
 pub use flow::{FlowLoss, FlowObjective, FlowObjectiveConfig};
 pub use io::{
-    WORLD_FAMILY, WORLD_FORMAT_SPEC, WORLD_FORMAT_SPEC_V1, WorldWeightsMeta, load_world_weights_from_bytes,
-    write_world_weights_to_bytes,
+    WORLD_FAMILY, WORLD_FORMAT_SPEC, WORLD_FORMAT_SPEC_V1, WORLD_FORMAT_SPEC_V2, WorldWeightsMeta,
+    load_world_weights_from_bytes, write_world_weights_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{

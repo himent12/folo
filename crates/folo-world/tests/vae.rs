@@ -592,6 +592,20 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
                         tol,
                         "planned vs eager context",
                     );
+                    assert_close(
+                        out.reward_tensor.as_ref().expect("planned reward"),
+                        eref.reward_tensor.as_ref().expect("eager reward"),
+                        tol,
+                        tol,
+                        "planned vs eager reward",
+                    );
+                    assert_close(
+                        out.done_logits.as_ref().expect("planned done_logits"),
+                        eref.done_logits.as_ref().expect("eager done_logits"),
+                        tol,
+                        tol,
+                        "planned vs eager done_logits",
+                    );
                 }
                 assert!(
                     eng.plan_replays() >= 2,
@@ -608,6 +622,20 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
                 assert_close(&r1.frame, &r2.frame, 1e-5, 1e-5, "fork/restore frame");
                 assert_close(&r1.raw_latent, &r2.raw_latent, 1e-5, 1e-5, "fork/restore raw_latent");
                 assert_close(&ctx1, &eng.state().context, 1e-5, 1e-5, "fork/restore context");
+                assert_close(
+                    r1.reward_tensor.as_ref().expect("r1 reward"),
+                    r2.reward_tensor.as_ref().expect("r2 reward"),
+                    1e-5,
+                    1e-5,
+                    "fork/restore reward",
+                );
+                assert_close(
+                    r1.done_logits.as_ref().expect("r1 done_logits"),
+                    r2.done_logits.as_ref().expect("r2 done_logits"),
+                    1e-5,
+                    1e-5,
+                    "fork/restore done_logits",
+                );
             }
         }
     }

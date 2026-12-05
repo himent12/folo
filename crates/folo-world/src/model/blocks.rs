@@ -80,7 +80,7 @@ impl ActionEncoder {
         Self::new_with_spec(cfg, cond_dim, context_len, crate::io::WORLD_FORMAT_SPEC, rng)
     }
 
-    /// Construct an action encoder for a specific `.folo` world format `format_spec` (`1` or `2`).
+    /// Construct an action encoder for a specific `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub(crate) fn new_with_spec(
         cfg: &WorldActionConfig,
         cond_dim: usize,
@@ -324,7 +324,7 @@ impl CondEmbed {
         Self::new_with_spec(time_dim, cond_dim, context_len, action_cfg, crate::io::WORLD_FORMAT_SPEC, rng)
     }
 
-    /// Create a [`CondEmbed`] module matching `.folo` world format `format_spec` (`1` or `2`).
+    /// Create a [`CondEmbed`] module matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub(crate) fn new_with_spec(
         time_dim: usize,
         cond_dim: usize,
@@ -477,60 +477,119 @@ impl Module for BottleneckAttnBlock {
     }
 }
 
-/// Auxiliary symlog reward and 2-class terminal (`done`) head tapping `mid.res1` (mean + max spatial pool
-/// in spec 2, or mean-only in legacy spec 1) + `cond`.
+/// Pooling & feature-tap layout for [`RewardDoneHead`] across `.folo` world format specs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewardDoneMode {
+    /// Legacy spec 1: GAP over `mid.res1` + `cond` (`c3 + cond_dim`).
+    MidMeanV1,
+    /// Legacy spec 2: GAP + GMP over `mid.res1` + `cond` (`2 * c3 + cond_dim`).
+    MidMeanMaxV2,
+    /// Current spec 3: GAP + GMP over `mid.res1` (`H/8`) AND GAP + GMP over full-res decoder output
+    /// (`H×W`) + `cond` (`2 * c3 + 2 * c0 + cond_dim`).
+    MultiScaleV3,
+}
+
+/// Auxiliary symlog reward and 2-class terminal (`done`) head tapping bottleneck features `mid.res1`
+/// (and, in spec 3, the full-resolution decoder output feature map right before `out_conv`) + `cond`.
 pub struct RewardDoneHead {
-    /// Hidden projection `Linear(2 * c3 + cond_dim, cond_dim)` (spec 2) or `Linear(c3 + cond_dim, cond_dim)` (spec 1).
+    /// Hidden projection:
+    /// - spec 3: `Linear(2 * c3 + 2 * c0 + cond_dim, cond_dim)`
+    /// - spec 2: `Linear(2 * c3 + cond_dim, cond_dim)`
+    /// - spec 1: `Linear(c3 + cond_dim, cond_dim)`
     pub fc1: Linear,
     /// Scalar symlog reward output `Linear(cond_dim, 1)`.
     pub reward_out: Linear,
     /// 2-class done logits output `Linear(cond_dim, 2)` (`[running, done]`).
     pub done_out: Linear,
-    /// Whether global max pooling is concatenated alongside global average pooling (`true` in spec 2, `false` in spec 1).
-    use_max_pool: bool,
+    mode: RewardDoneMode,
 }
 
 impl RewardDoneHead {
-    /// Construct a [`RewardDoneHead`] consuming mean- and max-pooled bottleneck features `feat_dim` and `cond_dim`.
-    pub fn new(feat_dim: usize, cond_dim: usize, rng: &mut Rng) -> Result<Self> {
-        Self::new_with_max_pool(feat_dim, cond_dim, true, rng)
+    /// Construct a multi-scale spec-3 [`RewardDoneHead`] consuming bottleneck (`mid_dim`), full-res
+    /// decoder (`out_dim`), and conditioning (`cond_dim`) features.
+    pub fn new(mid_dim: usize, out_dim: usize, cond_dim: usize, rng: &mut Rng) -> Result<Self> {
+        Self::new_for_spec(mid_dim, out_dim, cond_dim, crate::io::WORLD_FORMAT_SPEC, rng)
     }
 
-    /// Construct a [`RewardDoneHead`] with explicit `use_max_pool` (`true` = spec 2 GAP+GMP, `false` = spec 1 GAP).
-    pub(crate) fn new_with_max_pool(
-        feat_dim: usize,
+    /// Construct a [`RewardDoneHead`] matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
+    pub(crate) fn new_for_spec(
+        mid_dim: usize,
+        out_dim: usize,
         cond_dim: usize,
-        use_max_pool: bool,
+        format_spec: u32,
         rng: &mut Rng,
     ) -> Result<Self> {
-        if feat_dim == 0 || cond_dim == 0 {
+        if mid_dim == 0 || cond_dim == 0 {
             return Err(WorldError::Invalid(format!(
-                "RewardDoneHead: feat_dim ({feat_dim}) and cond_dim ({cond_dim}) must be > 0"
+                "RewardDoneHead: mid_dim ({mid_dim}) and cond_dim ({cond_dim}) must be > 0"
             )));
         }
-        let in_dim = if use_max_pool { 2 * feat_dim + cond_dim } else { feat_dim + cond_dim };
+        let (mode, in_dim) = match format_spec {
+            crate::io::WORLD_FORMAT_SPEC_V1 => (RewardDoneMode::MidMeanV1, mid_dim + cond_dim),
+            crate::io::WORLD_FORMAT_SPEC_V2 => (RewardDoneMode::MidMeanMaxV2, 2 * mid_dim + cond_dim),
+            crate::io::WORLD_FORMAT_SPEC => {
+                if out_dim == 0 {
+                    return Err(WorldError::Invalid("RewardDoneHead (spec 3): out_dim must be > 0".into()));
+                }
+                (RewardDoneMode::MultiScaleV3, 2 * mid_dim + 2 * out_dim + cond_dim)
+            }
+            other => {
+                return Err(WorldError::Invalid(format!("unsupported RewardDoneHead format spec {other}")));
+            }
+        };
         let fc1 = Linear::new(in_dim, cond_dim, true, rng);
         let reward_out = Linear::new(cond_dim, 1, true, rng);
         let done_out = Linear::new(cond_dim, 2, true, rng);
-        Ok(Self { fc1, reward_out, done_out, use_max_pool })
+        Ok(Self { fc1, reward_out, done_out, mode })
     }
 
-    /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `mid_feat [B, C, H, W]` and `cond [B, cond_dim]`.
-    pub fn forward(&self, mid_feat: &Tensor, cond: &Tensor) -> Result<(Tensor, Tensor)> {
-        let pooled_mean = mid_feat.mean([2, 3], false)?;
-        let target_dt = pooled_mean.dtype();
+    /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `mid_feat [B, c3, H/8, W/8]`,
+    /// optional full-resolution decoder feature map `out_feat [B, c0, H, W]` (required for spec 3),
+    /// and `cond [B, cond_dim]`.
+    pub fn forward(
+        &self,
+        mid_feat: &Tensor,
+        out_feat: Option<&Tensor>,
+        cond: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let mid_mean = mid_feat.mean([2, 3], false)?;
+        let target_dt = mid_mean.dtype();
         let cond_c = match_dtype(cond, target_dt)?;
-        let joined = if self.use_max_pool {
-            let pooled_max = mid_feat.max([2, 3], false)?;
-            Tensor::cat(&[pooled_mean, pooled_max, cond_c], 1)?
-        } else {
-            Tensor::cat(&[pooled_mean, cond_c], 1)?
+        let joined = match self.mode {
+            RewardDoneMode::MidMeanV1 => Tensor::cat(&[mid_mean, cond_c], 1)?,
+            RewardDoneMode::MidMeanMaxV2 => {
+                let mid_max = spatial_max_safe(mid_feat, target_dt)?;
+                Tensor::cat(&[mid_mean, mid_max, cond_c], 1)?
+            }
+            RewardDoneMode::MultiScaleV3 => {
+                let out = out_feat.ok_or_else(|| {
+                    WorldError::Invalid(
+                        "RewardDoneHead (spec 3): full-resolution decoder feature map is required".into(),
+                    )
+                })?;
+                let mid_max = spatial_max_safe(mid_feat, target_dt)?;
+                let out_mean = match_dtype(&out.mean([2, 3], false)?, target_dt)?;
+                let out_max = spatial_max_safe(out, target_dt)?;
+                Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c], 1)?
+            }
         };
         let h = self.fc1.forward(&joined)?.gelu()?;
         let reward = self.reward_out.forward(&h)?;
         let done_logits = self.done_out.forward(&h)?;
         Ok((reward, done_logits))
     }
+}
+
+/// Global spatial max pooling over `[H, W]`, promoting F16 training activations to F32 so large
+/// tied-maximum regions (e.g. `256×256` constant channels = 65,536 ties > F16 max 65,504) never
+/// overflow the tie-count denominator in `max` backward under AMP.
+fn spatial_max_safe(x: &Tensor, target_dt: DType) -> Result<Tensor> {
+    let raw = if x.dtype() == DType::F16 && x.requires_grad() {
+        x.to_dtype(DType::F32)?.max([2, 3], false)?
+    } else {
+        x.max([2, 3], false)?
+    };
+    match_dtype(&raw, target_dt)
 }
 
 impl Module for RewardDoneHead {

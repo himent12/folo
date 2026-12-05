@@ -22,16 +22,22 @@ pub const WORLD_FAMILY: &str = "folo-world";
 /// (single-action `ActionEncoder`, GAP-only `RewardDoneHead`, `[32, 64, 128, 256]` Nano widths).
 pub const WORLD_FORMAT_SPEC_V1: u32 = 1;
 
+/// Legacy `folo.config.spec` schema revision supported for loading and resuming v2 `.folo` world files
+/// (`context_len`-step action-history `ActionEncoder`, bottleneck GAP+GMP `RewardDoneHead`,
+/// `[64, 96, 128, 192]` Nano widths).
+pub const WORLD_FORMAT_SPEC_V2: u32 = 2;
+
 /// Current `folo.config.spec` schema revision for [`FlowWorldModel`] `.folo` files
-/// (`context_len`-step action-history `ActionEncoder`, GAP+GMP `RewardDoneHead`, `[64, 96, 128, 192]` Nano).
-pub const WORLD_FORMAT_SPEC: u32 = 2;
+/// (`context_len`-step action-history `ActionEncoder`, multi-scale bottleneck + full-res decoder
+/// GAP+GMP `RewardDoneHead`, `[64, 96, 128, 192]` Nano widths).
+pub const WORLD_FORMAT_SPEC: u32 = 3;
 
 /// Metadata stored inside `folo.config` of a `folo.task = "world"` `.folo` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldWeightsMeta {
     /// Always [`WORLD_FAMILY`] (`"folo-world"`).
     pub family: String,
-    /// Schema revision ([`WORLD_FORMAT_SPEC`] = `2` for new files; [`WORLD_FORMAT_SPEC_V1`] = `1` for legacy files).
+    /// Schema revision ([`WORLD_FORMAT_SPEC`] = `3` for new files; `1` and `2` supported for legacy files).
     pub spec: u32,
     /// Complete [`FlowWorldModel`] architecture configuration.
     pub model: WorldModelConfig,
@@ -61,7 +67,7 @@ impl WorldWeightsMeta {
         Self::new_with_spec(model, WORLD_FORMAT_SPEC, default_solver, default_denoise_steps, action_space)
     }
 
-    /// Construct validated weights metadata for `model` at an explicit format `spec` (`1` or `2`).
+    /// Construct validated weights metadata for `model` at an explicit format `spec` (`1`, `2`, or `3`).
     pub fn new_with_spec(
         model: WorldModelConfig,
         spec: u32,
@@ -89,9 +95,9 @@ impl WorldWeightsMeta {
                 self.family
             )));
         }
-        if self.spec != WORLD_FORMAT_SPEC && self.spec != WORLD_FORMAT_SPEC_V1 {
+        if !matches!(self.spec, WORLD_FORMAT_SPEC_V1 | WORLD_FORMAT_SPEC_V2 | WORLD_FORMAT_SPEC) {
             return Err(WorldError::Invalid(format!(
-                "unsupported world format spec {} (this build supports spec {WORLD_FORMAT_SPEC_V1} and {WORLD_FORMAT_SPEC})",
+                "unsupported world format spec {} (this build supports spec {WORLD_FORMAT_SPEC_V1}, {WORLD_FORMAT_SPEC_V2}, and {WORLD_FORMAT_SPEC})",
                 self.spec
             )));
         }
