@@ -313,3 +313,47 @@ fn world_models_rows_fit_without_clipping_at_1120px_full_sidebar() {
     assert_eq!(h.read(|t| t.world.tab), WorldTab::Playground);
     assert_eq!(h.read(|t| t.world.session.as_ref().unwrap().model_id.clone()), "wm_arena");
 }
+
+#[test]
+fn world_runs_table_and_diagnostics_fit_without_clipping_at_1120px_full_sidebar() {
+    let mut h = AppHarness::open_keys(1120., 800., Mode::Dark);
+    h.nav(Route::World);
+    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.frame();
+
+    // At 1120px the full sidebar is visible (~840px content width).
+    assert!(!h.read(|t| t.narrow));
+    h.assert_keys(&[
+        "world-run-new-open",
+        "world-run-play-wrun_c303",
+        "world-run-stop-wrun_c303",
+        "world-run-play-wrun_b202",
+        "world-run-del-wrun_b202",
+        "world-run-test-best",
+        "world-run-test-last",
+    ]);
+    assert_sprites_unclipped(
+        sprites_in(h.scene(), |_| true),
+        Some(1120.),
+        "World Runs & Diagnostics at 1120px full sidebar",
+    );
+
+    // Also verify a cloud + memory + VAE run in the table & diagnostics header stays unclipped.
+    h.drive_settle(|t, _, cx| {
+        if let Some(list) = t.world.runs.ready_mut()
+            && let Some(first) = list.runs.first_mut()
+        {
+            first.config.width = Some(128);
+            first.config.height = Some(72);
+            first.config.memory_channels = 32;
+            first.config.vae_id = Some("vae_wide_128".into());
+        }
+        cx.notify();
+    });
+    h.frame();
+    assert_sprites_unclipped(
+        sprites_in(h.scene(), |_| true),
+        Some(1120.),
+        "World Runs & Diagnostics (W×H + Mem + VAE) at 1120px",
+    );
+}

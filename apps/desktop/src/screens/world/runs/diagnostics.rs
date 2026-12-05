@@ -32,6 +32,26 @@ fn pct_tick(v: f32) -> String {
     format!("{:.0}%", v)
 }
 
+/// True when `e` ran validation / rollout evaluation (`eval_every > 1` skips non-eval epochs).
+pub(crate) fn is_eval_world_epoch(e: &WorldEpoch) -> bool {
+    e.val_psnr_1step.is_some() || !e.rollout.is_empty()
+}
+
+/// Latest epoch that ran validation / rollout evaluation, if any.
+pub(crate) fn latest_eval_world_epoch(metrics: &WorldRunMetrics) -> Option<&WorldEpoch> {
+    metrics.epochs.iter().rev().find(|e| is_eval_world_epoch(e))
+}
+
+/// Counterfactual ACS accuracy trend points `(epoch, pct)` filtered to evaluated epochs only.
+pub(crate) fn world_acs_eval_points(metrics: &WorldRunMetrics) -> Vec<(f32, f32)> {
+    metrics
+        .epochs
+        .iter()
+        .filter(|e| is_eval_world_epoch(e) && e.acs_acc.is_finite())
+        .map(|e| (e.epoch as f32, e.acs_acc * 100.0))
+        .collect()
+}
+
 impl FoloApp {
     pub(super) fn world_run_metrics_panel(
         &mut self,
@@ -92,27 +112,24 @@ impl FoloApp {
             }
         });
 
-        let header = panel_header(t, &format!("Run Diagnostics · {}", run.name)).child(
-            hstack(space::S_2)
-                .child(sm_tnum(
-                    t.text_tertiary,
-                    format!(
-                        "{} · {size_str} · {} solver",
-                        run.config.arch.as_str(),
-                        run.config.solver.label()
-                    ),
-                ))
-                .children(meta_badges)
-                .children(cloud_badge)
-                .children(play_controls),
-        );
+        let header = panel_header(t, &format!("Run Diagnostics · {}", run.name)).children(play_controls);
+
+        let meta_strip = hwrap(space::S_2)
+            .pad_xy(space::S_4, space::S_2)
+            .rule_b(t)
+            .child(sm_tnum(
+                t.text_tertiary,
+                format!("{} · {size_str} · {} solver", run.config.arch.as_str(), run.config.solver.label()),
+            ))
+            .children(meta_badges)
+            .children(cloud_badge);
 
         let cloud_strip = run.cloud.as_ref().map(|c| {
             let provider = self.provider_name(&c.provider);
             let cost =
                 crate::cloud::panel_cost(c, self.released_instance(c), self.released_instance_unknown(c));
             let limit = fmt_hours(c.max_hours);
-            hstack(space::S_4)
+            hwrap(space::S_4)
                 .pad_xy(space::S_4, space::S_2)
                 .rule_b(t)
                 .child(badge(t, format!("{provider} · {}", c.offer.gpu), Tone::Info))
@@ -132,6 +149,7 @@ impl FoloApp {
                     .child(sm(t.text_tertiary, "Waiting for first completed epoch."))
                     .into_any_element(),
                 Some(ep) => {
+                    let eval_ep = latest_eval_world_epoch(m);
                     let kpis = hstack(space::S_6)
                         .child(div().grow().child(stat_at(
                             t,
@@ -144,7 +162,7 @@ impl FoloApp {
                         .child(div().grow().child(stat_at(
                             t,
                             "1-Step PSNR",
-                            fmt_opt_f32(ep.val_psnr_1step, 2),
+                            fmt_opt_f32(eval_ep.and_then(|e| e.val_psnr_1step), 2),
                             "dB",
                             None,
                             KPI_VALUE,
@@ -152,7 +170,7 @@ impl FoloApp {
                         .child(div().grow().child(stat_at(
                             t,
                             "1-Step SSIM",
-                            format!("{:.3}", ep.val_ssim_1step),
+                            eval_ep.map_or_else(|| "–".into(), |e| format!("{:.3}", e.val_ssim_1step)),
                             "",
                             None,
                             KPI_VALUE,
@@ -160,7 +178,7 @@ impl FoloApp {
                         .child(div().grow().child(stat_at(
                             t,
                             "ACS Accuracy",
-                            fmt_pct(ep.acs_acc),
+                            eval_ep.map_or_else(|| "–".into(), |e| fmt_pct(e.acs_acc)),
                             "",
                             None,
                             KPI_VALUE,
@@ -168,14 +186,15 @@ impl FoloApp {
                         .child(div().grow().child(stat_at(
                             t,
                             "Δ Copy-Last",
-                            fmt_opt_f32(ep.copy_last_delta_psnr, 2),
+                            fmt_opt_f32(eval_ep.and_then(|e| e.copy_last_delta_psnr), 2),
                             "dB",
                             None,
                             KPI_VALUE,
                         )));
 
-                    let charts_row = self.world_run_diagnostic_charts(t, &run.id, m, ep);
-                    let rollout_table = (!ep.rollout.is_empty()).then(|| world_rollout_table(t, &ep.rollout));
+                    let charts_row = self.world_run_diagnostic_charts(t, &run.id, m, eval_ep);
+                    let rollout_table =
+                        eval_ep.filter(|e| !e.rollout.is_empty()).map(|e| world_rollout_table(t, &e.rollout));
 
                     vstack(space::S_4)
                         .pad_xy(space::S_4, space::S_3)
@@ -187,7 +206,9 @@ impl FoloApp {
             },
         };
 
-        Some(panel_col(t).child(header).children(cloud_strip).child(body).into_any_element())
+        Some(
+            panel_col(t).child(header).child(meta_strip).children(cloud_strip).child(body).into_any_element(),
+        )
     }
 
     fn world_run_diagnostic_charts(
@@ -195,27 +216,24 @@ impl FoloApp {
         t: &Theme,
         run_id: &str,
         metrics: &WorldRunMetrics,
-        latest: &WorldEpoch,
+        eval_ep: Option<&WorldEpoch>,
     ) -> AnyElement {
+        let rollout = eval_ep.map_or(&[][..], |e| e.rollout.as_slice());
+
         // 1. Per-horizon rollout PSNR decay (dB)
-        let psnr_pts: Vec<(f32, f32)> = latest
-            .rollout
+        let psnr_pts: Vec<(f32, f32)> = rollout
             .iter()
             .filter_map(|h| h.psnr.filter(|v| v.is_finite()).map(|p| (h.horizon as f32, p)))
             .collect();
-        let ssim_pts: Vec<(f32, f32)> = latest
-            .rollout
-            .iter()
-            .filter(|h| h.ssim.is_finite())
-            .map(|h| (h.horizon as f32, h.ssim))
-            .collect();
-        let max_h = latest.rollout.iter().map(|h| h.horizon).max().unwrap_or(1).max(2) as f32;
+        let ssim_pts: Vec<(f32, f32)> =
+            rollout.iter().filter(|h| h.ssim.is_finite()).map(|h| (h.horizon as f32, h.ssim)).collect();
+        let max_h = rollout.iter().map(|h| h.horizon).max().unwrap_or(1).max(2) as f32;
 
         let psnr_card = {
-            let latest_txt = latest.rollout.last().and_then(|h| h.psnr).map_or_else(
-                || "–".into(),
-                |p| format!("{p:.1} dB @ +{}", latest.rollout.last().unwrap().horizon),
-            );
+            let latest_txt = rollout
+                .last()
+                .and_then(|h| h.psnr)
+                .map_or_else(|| "–".into(), |p| format!("{p:.1} dB @ +{}", rollout.last().unwrap().horizon));
             let chart: AnyElement = if psnr_pts.len() >= 2 {
                 let mut spec = LineChart::new(
                     format!("world-rollout-psnr-{run_id}"),
@@ -235,18 +253,16 @@ impl FoloApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(sm(t.text_tertiary, "Needs ≥ 2 rollout horizons to plot decay"))
+                    .child(sm(t.text_tertiary, "Need ≥ 2 rollout horizons"))
                     .into_any_element()
             };
-            world_chart_box(t, "Rollout PSNR Decay", &latest_txt, chart)
+            world_chart_box(t, "Rollout PSNR", &latest_txt, chart)
         };
 
         // 2. Per-horizon rollout SSIM decay (0..1)
         let ssim_card = {
-            let latest_txt = latest
-                .rollout
-                .last()
-                .map_or_else(|| "–".into(), |h| format!("{:.3} @ +{}", h.ssim, h.horizon));
+            let latest_txt =
+                rollout.last().map_or_else(|| "–".into(), |h| format!("{:.3} @ +{}", h.ssim, h.horizon));
             let chart: AnyElement = if ssim_pts.len() >= 2 {
                 let mut spec = LineChart::new(
                     format!("world-rollout-ssim-{run_id}"),
@@ -267,22 +283,18 @@ impl FoloApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(sm(t.text_tertiary, "Needs ≥ 2 rollout horizons to plot decay"))
+                    .child(sm(t.text_tertiary, "Need ≥ 2 rollout horizons"))
                     .into_any_element()
             };
-            world_chart_box(t, "Rollout SSIM Decay", &latest_txt, chart)
+            world_chart_box(t, "Rollout SSIM", &latest_txt, chart)
         };
 
-        // 3. Counterfactual ACS accuracy over epochs (%)
-        let acs_pts: Vec<(f32, f32)> = metrics
-            .epochs
-            .iter()
-            .filter(|e| e.acs_acc.is_finite())
-            .map(|e| (e.epoch as f32, e.acs_acc * 100.0))
-            .collect();
+        // 3. Counterfactual ACS accuracy over evaluated epochs (%)
+        let acs_pts = world_acs_eval_points(metrics);
         let max_ep = metrics.epochs.last().map_or(1, |e| e.epoch).max(2) as f32;
         let acs_card = {
-            let acs_txt = format!("{} (ep {})", fmt_pct(latest.acs_acc), latest.epoch);
+            let acs_txt =
+                eval_ep.map_or_else(|| "–".into(), |e| format!("{} (ep {})", fmt_pct(e.acs_acc), e.epoch));
             let chart: AnyElement = if acs_pts.len() >= 2 {
                 let mut spec = LineChart::new(
                     format!("world-acs-epochs-{run_id}"),
@@ -304,10 +316,10 @@ impl FoloApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(sm(t.text_tertiary, "Needs ≥ 2 epochs to plot ACS trend"))
+                    .child(sm(t.text_tertiary, "Need ≥ 2 eval epochs"))
                     .into_any_element()
             };
-            world_chart_box(t, "Counterfactual ACS Accuracy", &acs_txt, chart)
+            world_chart_box(t, "ACS Accuracy", &acs_txt, chart)
         };
 
         row(space::S_3).child(psnr_card).child(ssim_card).child(acs_card).into_any_element()
@@ -324,8 +336,9 @@ fn world_chart_box(t: &Theme, title: &str, value: &str, chart: AnyElement) -> An
                 .child(
                     hstack(space::S_2)
                         .justify_between()
-                        .child(text(ty::SM, t.text_primary).med().child(title.to_string()))
-                        .child(sm_tnum(t.text_secondary, value.to_string())),
+                        .min_w_0()
+                        .child(text(ty::SM, t.text_primary).med().ellipsis().child(title.to_string()))
+                        .child(sm_tnum(t.text_secondary, value.to_string()).flex_none()),
                 )
                 .child(chart),
         )

@@ -5,7 +5,11 @@
 mod diagnostics;
 mod new_run;
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+#[cfg(test)]
+pub(crate) use diagnostics::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
+
+use folo_ui::prelude::FluentBuilder;
+use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::api::Label;
 use crate::app::FoloApp;
@@ -13,10 +17,71 @@ use crate::controls::Btn;
 use crate::screens::overview::kit::*;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
-use crate::theme::{Theme, radius, space, ty};
+use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
 
-use super::{fmt_world_size, world_arch_meta_badges, world_cloud_badge, world_table_head, world_table_row};
+use super::{fmt_world_size, world_arch_meta_badges, world_cloud_badge};
+
+/// Responsive column visibility and widths for the World Training Runs table so every row badge
+/// and action button stays visible and unclipped down to narrow sidebar widths (including 1120px).
+struct WorldRunCols {
+    gap: f32,
+    arch: bool,
+    size: bool,
+    dataset: bool,
+    psnr: bool,
+    arch_w: f32,
+    size_w: f32,
+    dataset_w: f32,
+    status_w: f32,
+    epoch_w: f32,
+    psnr_w: f32,
+    actions_w: f32,
+}
+
+impl WorldRunCols {
+    fn fit(content: f32) -> Self {
+        let wide = content >= 980.;
+        let gap = if wide { space::S_3 } else { space::S_2 };
+        let arch_w = if wide { 96. } else { 88. };
+        let size_w = if wide { 80. } else { 72. };
+        let dataset_w = 96.;
+        let status_w = if wide { 96. } else { 88. };
+        let epoch_w = if wide { 64. } else { 56. };
+        let psnr_w = if wide { 64. } else { 58. };
+        let actions_w = 172.;
+        // Inner row width: subtract outer mx(4)*2 + px(12)*2 + panel border (2).
+        let inner = (content - 34.).max(0.);
+        let run_min = 168.;
+        let mut used = run_min + status_w + epoch_w + actions_w + gap * 3.;
+        let mut take = |w: f32| {
+            if used + w + gap <= inner {
+                used += w + gap;
+                true
+            } else {
+                false
+            }
+        };
+        let psnr = take(psnr_w);
+        let size = take(size_w);
+        let arch = take(arch_w);
+        let dataset = take(dataset_w);
+        Self {
+            gap,
+            arch,
+            size,
+            dataset,
+            psnr,
+            arch_w,
+            size_w,
+            dataset_w,
+            status_w,
+            epoch_w,
+            psnr_w,
+            actions_w,
+        }
+    }
+}
 
 impl FoloApp {
     pub(super) fn world_runs_tab(
@@ -64,15 +129,27 @@ impl FoloApp {
                 let runs = list.runs.clone();
                 let selected_id = self.world.selected_run_id.clone();
                 let busy = self.world.busy_runs.clone();
-                let head = world_table_head(t)
+                let cols = WorldRunCols::fit(self.content_width(window));
+                let head = hstack(cols.gap)
+                    .h(px(tsize::ROW_DENSE))
+                    .mx(px(space::S_1))
+                    .px(px(space::S_3))
+                    .rule_b(t)
                     .child(div().grow().child(th(t, "Run")))
-                    .child(w_fix(space::S_16 * 1.5).child(th(t, "Arch")))
-                    .child(w_fix(space::S_16 + space::S_4).child(th(t, "Size")))
-                    .child(w_fix(space::S_16 * 1.5).child(th(t, "Dataset")))
-                    .child(w_fix(space::S_16 * 1.5).child(th(t, "Status")))
-                    .child(r_cell(space::S_16, th(t, "Epoch")))
-                    .child(r_cell(space::S_16, th(t, "PSNR")))
-                    .child(r_cell(space::S_16 * 2.25, th(t, "Actions")));
+                    .when(cols.arch, |d| d.child(w_fix(cols.arch_w).child(th(t, "Arch"))))
+                    .when(cols.size, |d| d.child(w_fix(cols.size_w).child(th(t, "Size"))))
+                    .when(cols.dataset, |d| d.child(w_fix(cols.dataset_w).child(th(t, "Dataset"))))
+                    .child(w_fix(cols.status_w).child(th(t, "Status")))
+                    .child(r_cell(cols.epoch_w, th(t, "Epoch")))
+                    .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, th(t, "PSNR"))))
+                    .child(
+                        div()
+                            .min_w(px(cols.actions_w))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .child(th(t, "Actions")),
+                    );
 
                 let rows: Vec<AnyElement> = runs
                     .into_iter()
@@ -131,31 +208,51 @@ impl FoloApp {
                                 move |this, _, cx| this.world_delete_run(act_id.clone(), cx),
                             )
                         };
-                        let row_el = world_table_row(t, format!("world-run-row-{}", run.id), is_sel)
-                            .child(
-                                hstack(space::S_2)
-                                    .grow()
-                                    .min_w_0()
-                                    .child(text(ty::BASE, t.text_primary).med().ellipsis().child(run.name))
-                                    .children(meta_badges)
-                                    .children(cloud_tag),
+                        let base_row = hstack(cols.gap)
+                            .id(folo_ui::SharedString::from(format!("world-run-row-{}", run.id)))
+                            .h(px(tsize::ROW))
+                            .mx(px(space::S_1))
+                            .px(px(space::S_3))
+                            .rounded(px(radius::MD));
+                        let row_el = (if is_sel {
+                            base_row.bg(t.bg_selected).cursor_pointer()
+                        } else {
+                            base_row.click_bg(t)
+                        })
+                        .child(
+                            hstack(space::S_2)
+                                .grow()
+                                .min_w_0()
+                                .child(text(ty::BASE, t.text_primary).med().ellipsis().child(run.name))
+                                .children(meta_badges)
+                                .children(cloud_tag),
+                        )
+                        .when(cols.arch, |d| {
+                            d.child(
+                                w_fix(cols.arch_w)
+                                    .child(sm(t.text_secondary, run.config.arch.as_str()).ellipsis()),
                             )
-                            .child(
-                                w_fix(space::S_16 * 1.5)
-                                    .child(sm(t.text_secondary, run.config.arch.as_str())),
-                            )
-                            .child(w_fix(space::S_16 + space::S_4).child(sm_tnum(t.text_secondary, size_str)))
-                            .child(w_fix(space::S_16 * 1.5).child(sm(t.text_secondary, ds_name).ellipsis()))
-                            .child(w_fix(space::S_16 * 1.5).child(status))
-                            .child(r_cell(
-                                space::S_16,
-                                sm_tnum(t.text_secondary, format!("{} / {}", run.epoch, run.epochs)),
-                            ))
-                            .child(r_cell(space::S_16, sm_tnum(t.text_primary, psnr)))
-                            .child(r_cell(
-                                space::S_16 * 2.25,
-                                hstack(space::S_1_5).children(play_btn).child(action_btn),
-                            ));
+                        })
+                        .when(cols.size, |d| {
+                            d.child(w_fix(cols.size_w).child(sm_tnum(t.text_secondary, size_str)))
+                        })
+                        .when(cols.dataset, |d| {
+                            d.child(w_fix(cols.dataset_w).child(sm(t.text_secondary, ds_name).ellipsis()))
+                        })
+                        .child(w_fix(cols.status_w).child(status))
+                        .child(r_cell(
+                            cols.epoch_w,
+                            sm_tnum(t.text_secondary, format!("{} / {}", run.epoch, run.epochs)),
+                        ))
+                        .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, sm_tnum(t.text_primary, psnr))))
+                        .child(
+                            div()
+                                .min_w(px(cols.actions_w))
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .child(hstack(space::S_1_5).children(play_btn).child(action_btn)),
+                        );
                         ui.bind_any(
                             row_el,
                             &format!("world-run-row-{}", run.id),

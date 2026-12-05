@@ -56,13 +56,11 @@ impl FoloApp {
 
         let active_model = self.world.active_model().cloned().or_else(|| models.first().cloned());
         let active_run_source = self.world.active_run_source.clone();
+        let active_run = active_run_source.as_ref().and_then(|(rid, _)| {
+            self.world.runs.ready().and_then(|l| l.runs.iter().find(|r| r.id == *rid)).cloned()
+        });
         let active_run_label = active_run_source.as_ref().map(|(rid, ckpt)| {
-            let rname = self
-                .world
-                .runs
-                .ready()
-                .and_then(|l| l.runs.iter().find(|r| r.id == *rid))
-                .map_or_else(|| rid.clone(), |r| r.name.clone());
+            let rname = active_run.as_ref().map_or_else(|| rid.clone(), |r| r.name.clone());
             format!("{rname} ({ckpt} ckpt)")
         });
         let selected_idx =
@@ -252,16 +250,25 @@ impl FoloApp {
                 s.width.unwrap_or(s.frame.width.max(s.resolution)).max(8) as f32,
                 s.height.unwrap_or(s.frame.height.max(s.resolution)).max(8) as f32,
             ),
-            None => active_model.as_ref().map_or((64.0, 64.0), |m| {
-                (m.width.unwrap_or(m.imgsz).max(8) as f32, m.height.unwrap_or(m.imgsz).max(8) as f32)
-            }),
+            None => match &active_run {
+                Some(r) => {
+                    let [w, h] = r.config.resolved_size();
+                    (w.max(8) as f32, h.max(8) as f32)
+                }
+                None => active_model.as_ref().map_or((64.0, 64.0), |m| {
+                    (m.width.unwrap_or(m.imgsz).max(8) as f32, m.height.unwrap_or(m.imgsz).max(8) as f32)
+                }),
+            },
         };
         let stage_meta_badges = match &session_snap {
             Some(s) => world_arch_meta_badges(t, s.memory_channels, s.latent_space),
-            None => active_model
-                .as_ref()
-                .map(|m| world_arch_meta_badges(t, m.memory_channels, m.latent_space))
-                .unwrap_or_default(),
+            None => match &active_run {
+                Some(r) => world_arch_meta_badges(t, r.config.memory_channels, r.config.vae_id.is_some()),
+                None => active_model
+                    .as_ref()
+                    .map(|m| world_arch_meta_badges(t, m.memory_channels, m.latent_space))
+                    .unwrap_or_default(),
+            },
         };
         let ckpt_badge = active_run_label.map(|lbl| badge(t, format!("Checkpoint · {lbl}"), Tone::Info));
         let stage_badge = match (&session_snap, busy) {
@@ -286,9 +293,17 @@ impl FoloApp {
             .into_any_element()
         };
 
+        let active_run_action_space = active_run.as_ref().and_then(|r| {
+            self.world
+                .datasets
+                .ready()
+                .and_then(|l| l.datasets.iter().find(|d| d.id == r.config.dataset_id))
+                .map(|d| d.action_space.clone())
+        });
         let action_space = session_snap
             .as_ref()
             .map(|s| s.action_space.clone())
+            .or(active_run_action_space)
             .or_else(|| active_model.as_ref().map(|m| m.action_space.clone()))
             .unwrap_or(WorldActionSpace::Unknown);
         let continuous_vals = self.world.continuous_values.clone();

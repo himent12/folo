@@ -163,7 +163,7 @@ impl FoloApp {
 
     /// Closes any active Playground session on its originating backend, drops GPU textures, and
     /// bumps `session_seq` + `rollout_seq` so in-flight requests are discarded cleanly.
-    fn world_invalidate_session(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn world_invalidate_session(&mut self, cx: &mut Context<Self>) {
         if let Some(sess) = self.world.session.take() {
             let api = self.world.session_backend.take().unwrap_or_else(|| self.store.api.clone());
             spawn_delete_world_session(api, sess.id, cx);

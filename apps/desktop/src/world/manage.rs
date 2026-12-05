@@ -204,7 +204,7 @@ impl FoloApp {
         let name = text_input("Leave blank for auto name", "", cx);
         let width_input = text_input("64", "64", cx);
         let height_input = text_input("64", "64", cx);
-        let vae_id = text_input("None (pixel space)", "", cx);
+        let vae_id = text_input("Optional registered WorldVae ID (leave blank for pixel space)", "", cx);
         let default_hours = folo_api::DEFAULT_MAX_HOURS;
         let hours_input = text_input("12", hours_value(default_hours), cx);
         let sub_w = cx.subscribe(&width_input, |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
@@ -494,6 +494,10 @@ impl FoloApp {
                             list.runs.retain(|r| r.id != id);
                         }
                         this.world.run_metrics.remove(&id);
+                        if this.world.active_run_source.as_ref().is_some_and(|(rid, _)| rid == &id) {
+                            this.world.active_run_source = None;
+                            this.world_invalidate_session(cx);
+                        }
                         if this.world.selected_run_id.as_deref() == Some(id.as_str()) {
                             let next_id =
                                 this.world.runs.ready().and_then(|l| l.runs.first()).map(|r| r.id.clone());

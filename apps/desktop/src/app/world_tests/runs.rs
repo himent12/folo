@@ -5,10 +5,12 @@
 use std::sync::atomic::Ordering;
 
 use crate::api::{
-    Backend, CloudPhase, RunStatus, WorldAction, WorldExportFormat, WorldModel, WorldModelList,
+    Backend, CloudPhase, RunStatus, WorldAction, WorldEpoch, WorldExportFormat, WorldHorizonMetric,
+    WorldLoss, WorldModel, WorldModelList, WorldRunMetrics,
 };
 use crate::app::Route;
 use crate::app::test_helpers::AppHarness;
+use crate::screens::world::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
 use crate::theme::Mode;
 use crate::world::WorldTab;
 
@@ -180,11 +182,29 @@ fn world_new_run_wxh_sota_controls_vae_and_cloud_compute_submission() {
     assert_eq!(compute.max_hours, 6.0);
     assert_eq!(cfg.device, "auto");
 
-    // Newly created run is selected, carries cloud status, and renders diagnostics charts cleanly.
+    // Newly created cloud run is selected, has no local checkpoint until finished, tracks its
+    // cloud instance ID for billing/termination polling, and renders diagnostics cleanly.
     let created = h.read(|t| t.world.runs.ready().unwrap().runs[0].clone());
     assert_eq!(created.cloud.as_ref().map(|c| c.phase), Some(CloudPhase::Training));
     assert_eq!(created.config.resolved_size(), [128, 72]);
+    assert!(
+        !created.has_checkpoint && !created.has_best,
+        "running cloud world run must not advertise local checkpoints before completion"
+    );
+    assert!(
+        h.read(|t| t.instances_missing()),
+        "cloud world run instance ID must be tracked by FoloApp::run_instance_ids()"
+    );
     h.frame();
+
+    // Stopping the cloud world run downloads/publishes its checkpoints.
+    h.drive_settle(|t, _, cx| t.world_stop_run(created.id.clone(), cx));
+    let stopped = h.read(|t| t.world.runs.ready().unwrap().runs[0].clone());
+    assert_eq!(stopped.status, RunStatus::Stopped);
+    assert!(
+        stopped.has_checkpoint && stopped.has_best,
+        "stopped cloud world run should expose checkpoints for Playground testing"
+    );
 }
 
 #[test]
@@ -359,4 +379,146 @@ fn world_live_run_polling_updates_progress_refreshes_models_on_completion_and_st
         t.world_pump(80, cx);
     });
     assert_eq!(api.runs_poll_count.load(Ordering::SeqCst), runs_polls_after_done);
+}
+
+#[test]
+fn world_diagnostics_handles_sparse_eval_epochs_without_zero_sawtooth() {
+    let mk_loss = |flow: f32| WorldLoss { flow, reward: 0.01, done: 0.01, total: flow + 0.003 };
+    let mk_rollout = |base_psnr: f32, base_ssim: f32| {
+        vec![
+            WorldHorizonMetric {
+                horizon: 1,
+                psnr: Some(base_psnr),
+                ssim: base_ssim,
+                mse: 0.002,
+                delta_l1: 0.01,
+            },
+            WorldHorizonMetric {
+                horizon: 4,
+                psnr: Some(base_psnr - 2.1),
+                ssim: base_ssim - 0.05,
+                mse: 0.004,
+                delta_l1: 0.02,
+            },
+            WorldHorizonMetric {
+                horizon: 8,
+                psnr: Some(base_psnr - 4.4),
+                ssim: base_ssim - 0.11,
+                mse: 0.007,
+                delta_l1: 0.03,
+            },
+        ]
+    };
+
+    // Simulate `eval_every = 5` across 12 epochs: only epochs 5 and 10 ran validation & rollout.
+    let epochs: Vec<WorldEpoch> = (1..=12)
+        .map(|ep| {
+            let flow = 0.25 - ep as f32 * 0.015;
+            if ep == 5 {
+                WorldEpoch {
+                    epoch: ep,
+                    train_loss: mk_loss(flow),
+                    val_psnr_1step: Some(25.2),
+                    val_ssim_1step: 0.86,
+                    copy_last_delta_psnr: Some(2.4),
+                    acs_acc: 0.80,
+                    acs_div: 0.06,
+                    rollout: mk_rollout(25.2, 0.86),
+                    duration_s: 3.0,
+                }
+            } else if ep == 10 {
+                WorldEpoch {
+                    epoch: ep,
+                    train_loss: mk_loss(flow),
+                    val_psnr_1step: Some(28.1),
+                    val_ssim_1step: 0.91,
+                    copy_last_delta_psnr: Some(4.2),
+                    acs_acc: 0.92,
+                    acs_div: 0.08,
+                    rollout: mk_rollout(28.1, 0.91),
+                    duration_s: 3.0,
+                }
+            } else {
+                WorldEpoch {
+                    epoch: ep,
+                    train_loss: mk_loss(flow),
+                    val_psnr_1step: None,
+                    val_ssim_1step: 0.0,
+                    copy_last_delta_psnr: None,
+                    acs_acc: 0.0,
+                    acs_div: 0.0,
+                    rollout: Vec::new(),
+                    duration_s: 1.8,
+                }
+            }
+        })
+        .collect();
+
+    let metrics = WorldRunMetrics { steps: Vec::new(), epochs };
+    assert!(!is_eval_world_epoch(metrics.epochs.last().unwrap()));
+    let latest_eval = latest_eval_world_epoch(&metrics).expect("epoch 10 evaluated");
+    assert_eq!(latest_eval.epoch, 10);
+    assert_eq!(latest_eval.val_psnr_1step, Some(28.1));
+    assert_eq!(latest_eval.rollout.len(), 3);
+
+    let acs_pts = world_acs_eval_points(&metrics);
+    assert_eq!(acs_pts, vec![(5.0, 80.0), (10.0, 92.0)]);
+
+    // Before the first eval epoch (epochs 1..=3), no eval epoch or ACS points exist.
+    let pre_eval = WorldRunMetrics { steps: Vec::new(), epochs: metrics.epochs[..3].to_vec() };
+    assert!(latest_eval_world_epoch(&pre_eval).is_none());
+    assert!(world_acs_eval_points(&pre_eval).is_empty());
+
+    // Render full Runs screen with sparse metrics (last epoch 12 non-eval) and pre-eval metrics.
+    let api = WorldSpyBackend::new(true);
+    *api.metrics_override.lock().unwrap() = Some(metrics);
+    let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
+    h.nav(Route::World);
+    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.frame();
+
+    // Verify rendering when no epoch has evaluated yet does not panic or emit stale values.
+    h.drive_frame(|t, _, cx| {
+        t.world.run_metrics.insert("wrun_c303".into(), crate::store::Load::Ready(pre_eval));
+        cx.notify();
+    });
+}
+
+#[test]
+fn world_delete_run_clears_active_run_source_and_vae_input_has_no_model_dropdown() {
+    let api = WorldSpyBackend::new(true);
+    // Mark a WorldModel as latent_space = true to prove the new-run form never turns WorldModels
+    // into a VAE dropdown (`world-run-vae-sel`).
+    let mut models_with_latent = api.inner.world_models().unwrap();
+    models_with_latent.models[0].latent_space = true;
+    *api.models_override.lock().unwrap() = Some(models_with_latent);
+
+    let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
+    h.nav(Route::World);
+    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.activate_settle("world-run-new-open");
+    h.frame();
+    assert!(
+        !h.is_mounted("world-run-vae-sel"),
+        "WorldModel.latent_space must not populate a vae_id dropdown"
+    );
+    h.activate_settle("world-run-cancel");
+
+    // Launch completed run `wrun_b202` in Playground, then delete `wrun_b202`: active_run_source
+    // and its live session must both be cleared and deleted on the backend.
+    h.drive_settle(|t, _, cx| t.world_select_run("wrun_b202".into(), cx));
+    h.activate_settle("world-run-test-best");
+    let sess_id = h.read(|t| t.world.session.as_ref().unwrap().id.clone());
+    assert_eq!(h.read(|t| t.world.active_run_source.clone()), Some(("wrun_b202".into(), "best".into())));
+
+    h.drive_settle(|t, _, cx| {
+        t.world_set_tab(WorldTab::Runs, cx);
+        t.world_delete_run("wrun_b202".into(), cx);
+    });
+    assert!(h.read(|t| t.world.active_run_source.is_none()));
+    assert!(h.read(|t| t.world.session.is_none()));
+    assert!(
+        api.deleted_sessions.lock().unwrap().iter().any(|id| id == &sess_id),
+        "deleting a run backing the active Playground session must close that server session"
+    );
 }

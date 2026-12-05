@@ -34,12 +34,6 @@ impl FoloApp {
         let cloud_on = self.cloud_on();
         let f = self.world.new_run_form.as_ref()?;
         let datasets = self.world.datasets.ready().map(|l| l.datasets.clone()).unwrap_or_default();
-        let latent_models: Vec<WorldModel> = self
-            .world
-            .models
-            .ready()
-            .map(|l| l.models.iter().filter(|m| m.latent_space).cloned().collect())
-            .unwrap_or_default();
         let (
             name_input,
             ds_idx,
@@ -116,8 +110,7 @@ impl FoloApp {
             text_box(t, self, width_input, width_invalid, tsize::CONTROL_MD, window, cx).w(px(72.));
         let height_box =
             text_box(t, self, height_input, height_invalid, tsize::CONTROL_MD, window, cx).w(px(72.));
-        let vae_text = vae_input.read(cx).text().trim().to_string();
-        let vae_box = text_box(t, self, vae_input, false, tsize::CONTROL_MD, window, cx).w(px(196.));
+        let vae_box = text_box(t, self, vae_input, false, tsize::CONTROL_MD, window, cx).w(px(300.));
 
         let amp_switch: AnyElement = if amp_available {
             self.switch(
@@ -184,42 +177,6 @@ impl FoloApp {
             .iter()
             .position(|&(pw, ph)| !width_invalid && !height_invalid && pw == width && ph == height)
             .unwrap_or(WORLD_SIZE_PRESETS.len());
-
-        let vae_picker = if latent_models.is_empty() {
-            vae_box.into_any_element()
-        } else {
-            let mut vae_opts: SelOpts = vec![("Pixel space (none)".into(), None)];
-            let mut vae_ids: Vec<String> = vec![String::new()];
-            for m in &latent_models {
-                vae_opts.push((SharedString::from(m.name.clone()), Some(SharedString::from(m.id.clone()))));
-                vae_ids.push(m.id.clone());
-            }
-            let picked = if vae_text.is_empty() {
-                0
-            } else {
-                vae_ids.iter().position(|id| id == &vae_text).unwrap_or(vae_ids.len())
-            };
-            let shown: SharedString =
-                if vae_text.is_empty() { "Pixel space (none)".into() } else { vae_text.clone().into() };
-            let vae_sel = self.select(
-                "world-run-vae-sel",
-                shown,
-                vae_opts,
-                picked,
-                window,
-                cx,
-                Rc::new(move |this, i, _, cx| {
-                    if let Some(id) = vae_ids.get(i).cloned()
-                        && let Some(f) = this.world.new_run_form.as_ref()
-                    {
-                        let inp = f.vae_id.clone();
-                        inp.update(cx, |ti, cx| ti.set_text(id, cx));
-                    }
-                    cx.notify();
-                }),
-            );
-            hstack(space::S_2).child(div().w(px(180.)).child(vae_sel)).child(vae_box).into_any_element()
-        };
 
         let compute_section = cloud_on.then(|| {
             self.world_compute_section(t, run_on, offer_id, max_hours, hours_input, hours_invalid, window, cx)
@@ -355,7 +312,7 @@ impl FoloApp {
                         .child(world_field(t, "RAM Cache", cache_ram_ctl))
                         .child(world_field(t, "Flip Augment", flip_aug_ctl))
                         .child(world_field(t, "Mixed Precision", amp_control))
-                        .child(world_field(t, "Spatial VAE (vae_id)", vae_picker)),
+                        .child(world_field(t, "Spatial VAE (vae_id)", vae_box)),
                 )
                 .children(compute_section)
                 .into_any_element(),

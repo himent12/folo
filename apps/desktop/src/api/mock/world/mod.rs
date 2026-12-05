@@ -635,6 +635,7 @@ impl MockWorlds {
             }
             _ => ("NVIDIA GeForce RTX 4080 SUPER (vulkan)".into(), None),
         };
+        let has_ckpt = cloud.is_none();
         let run = WorldRun {
             id,
             name: cfg.name.clone(),
@@ -661,8 +662,8 @@ impl MockWorlds {
             queue_position: None,
             dataset_name: Some(ds.meta.name),
             cloud,
-            has_checkpoint: true,
-            has_best: true,
+            has_checkpoint: has_ckpt,
+            has_best: has_ckpt,
         };
         let metrics = build_run_metrics(1, spe, 23.8);
         g.runs.insert(0, MockWorldRun { run: run.clone(), metrics });
@@ -685,6 +686,8 @@ impl MockWorlds {
         if let Some(c) = entry.run.cloud.as_mut() {
             c.ended_in = Some(c.phase);
             c.phase = CloudPhase::Released;
+            entry.run.has_checkpoint = true;
+            entry.run.has_best = true;
         }
         Ok(entry.run.clone())
     }

@@ -6,6 +6,9 @@ mod models;
 mod playground;
 mod runs;
 
+#[cfg(test)]
+pub(crate) use runs::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
+
 use std::rc::Rc;
 
 use folo_ui::{

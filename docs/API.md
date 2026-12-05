@@ -1523,11 +1523,11 @@ Sending a dataset, world dataset, or weights file to a server that cannot read t
 worker, a server on another machine. An upload is a byte stream cut into parts, so every request is small,
 retryable and independent of proxy limits; the control plane of a cloud run uses exactly this (docs/CLOUD.md).
 
-- `POST /api/uploads` body `{ "kind": "dataset|model|world_dataset", "name", "format"?: "auto|yolo|coco", "fingerprint"?,
+- `POST /api/uploads` body `{ "kind": "dataset|model|world_dataset", "name", "format"?: "auto|yolo|coco|packed|frames", "fingerprint"?,
   "bytes"? }` → `201 { "upload": Upload, "existing": null }`. `fingerprint` (at most 128 characters) names the
-  content: when this server already holds a finished upload of that kind with it (and the dataset is still
-  registered, the model still listed), the answer is `200 { "upload": null, "existing": { "dataset": Dataset } }`
-  (or `{ "model": Model }`) and there is nothing to send. `bytes` is an optional stream length accepted on creation
+  content: when this server already holds a finished upload of that kind with it (and the dataset/world dataset is still
+  registered, or the model is still listed), the answer is `200 { "upload": null, "existing": { "dataset": Dataset } }`
+  (or `{ "model": Model }` or `{ "world_dataset": WorldDataset }`) and there is nothing to send. `bytes` is an optional stream length accepted on creation
   (ignored by the server and not returned in `Upload`). `400 invalid_body`: a blank `name`, a `format` with
   `kind: model`, a longer fingerprint.
 - `PUT /api/uploads/{id}/parts/{n}` body: the next bytes of the stream (`Content-Type:
@@ -1536,7 +1536,7 @@ retryable and independent of proxy limits; the control plane of a cloud run uses
   part received and changes nothing; any other `n` is `409 upload_conflict`, and the hint names the part to send.
   One part at a time per upload.
 - `GET /api/uploads/{id}` → `Upload` (where to continue after a failure).
-- `POST /api/uploads/{id}/complete` → `201 { "dataset": Dataset }` (with `stats`) or `201 { "model": Model }`.
+- `POST /api/uploads/{id}/complete` → `201 { "dataset": Dataset }` (with `stats`), `201 { "model": Model }`, or `201 { "world_dataset": WorldDataset }` (with `stats`).
   A dataset's archive is whole once its end-of-archive marker has arrived: completing it earlier (inside a file,
   or between files) is `409 upload_conflict`, and the session stays open for the rest. Content that is not usable
   drops the session with its files: `422 invalid_upload` / `invalid_weights`, or what registering the dataset
