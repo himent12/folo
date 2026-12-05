@@ -70,6 +70,7 @@ pub struct WorldTrainer {
     objective: FlowObjective,
     source: TrainBatchSource,
     loader_prefix_offset: usize,
+    bptt_self_forcing: bool,
     train_has_rewards: bool,
     train_has_dones: bool,
     val_ds: Option<Arc<dyn WorldDataset>>,
@@ -283,6 +284,7 @@ impl WorldTrainer {
             objective,
             source,
             loader_prefix_offset,
+            bptt_self_forcing: true,
             train_has_rewards,
             train_has_dones,
             val_ds,
@@ -441,6 +443,10 @@ impl WorldTrainer {
         self.meta.model.grad_checkpoint = self.cfg.model.grad_checkpoint;
         self.meta.default_solver = self.cfg.sample.solver;
         self.meta.default_denoise_steps = self.cfg.sample.num_steps;
+        // Pre-BPTT-Self-Forcing checkpoints omit `"bptt_self_forcing"` and were trained purely
+        // teacher-forced; default missing markers to `false` so resume stays bit-exact.
+        self.bptt_self_forcing =
+            resumed.resumed.train_config.get("bptt_self_forcing").and_then(|v| v.as_bool()).unwrap_or(false);
         self.rng = resumed.resumed.rng;
         self.start_epoch = resumed.resumed.epoch as u32;
         self.best = resumed.resumed.best;
@@ -550,9 +556,10 @@ impl WorldTrainer {
     pub fn save_checkpoint(&self, path: impl AsRef<Path>, epoch: u64) -> Result<()> {
         let mut train_json = serde_json::to_value(&self.cfg)
             .map_err(|e| WorldError::Invalid(format!("serialising train config: {e}")))?;
-        if let Some(ref vae) = self.vae {
-            let fp = vae_fingerprint(vae)?;
-            if let Some(obj) = train_json.as_object_mut() {
+        if let Some(obj) = train_json.as_object_mut() {
+            obj.insert("bptt_self_forcing".into(), serde_json::Value::from(self.bptt_self_forcing));
+            if let Some(ref vae) = self.vae {
+                let fp = vae_fingerprint(vae)?;
                 obj.insert("vae_fingerprint".into(), serde_json::Value::from(fp));
             }
         }
@@ -816,6 +823,7 @@ impl WorldTrainer {
             && batch.shape[1] > prefix_offset + self.cfg.model.context_len
             && step_count >= self.cfg.warmup_iters;
         let bptt_self_forcing_prob = if self.cfg.bptt_steps > 1
+            && self.bptt_self_forcing
             && self.cfg.self_forcing_prob > 0.0
             && step_count >= self.cfg.warmup_iters
         {
