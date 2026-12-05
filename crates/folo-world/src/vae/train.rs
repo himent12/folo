@@ -38,14 +38,21 @@ pub struct WorldVaeEpochEvent {
     pub epoch: u32,
     /// Total configured epochs for this run.
     pub epochs: u32,
-    /// Mean total training loss across the epoch.
-    pub train_loss: f32,
-    /// Mean training reconstruction PSNR (dB) across the epoch.
-    pub train_psnr: f32,
+    /// Mean total training loss across the epoch, or `None` when non-finite.
+    pub train_loss: Option<f32>,
+    /// Mean training reconstruction PSNR (dB) across the epoch, or `None` when non-finite.
+    pub train_psnr: Option<f32>,
     /// Finite validation reconstruction PSNR (dB), if validation ran on this epoch.
     pub val_psnr: Option<f32>,
     /// Wall-clock duration of the epoch (including validation and checkpointing) in seconds.
     pub duration_s: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScaleEstimate {
+    Calibrated(f32),
+    Unchanged,
+    Stopped,
 }
 
 /// Summary returned when [`WorldVaeTrainer::train`] completes or stops cleanly.
@@ -111,7 +118,7 @@ impl WorldVaeTrainer {
         cfg.validate()?;
         let train_frames = collect_frame_indices(train_ds.as_ref())?;
         let train_cache = if cfg.cache_ram {
-            Some(WorldRamCache::new(train_ds.as_ref(), cfg.image_size, ResizeMode::default())?)
+            Some(WorldRamCache::new_frames(train_ds.clone(), cfg.image_size, ResizeMode::default())?)
         } else {
             None
         };
@@ -236,24 +243,31 @@ impl WorldVaeTrainer {
     /// live). If unscaled `mu` contains non-finite values or has near-zero variance (`<= 1e-12`),
     /// leaves the existing `latent_scale` unchanged and returns it.
     pub fn calibrate_latent_scale(&mut self) -> Result<f32> {
-        let live_was_training = self.model.is_training();
+        let live_est = self.estimate_live_latent_scale(false)?;
+        let ema_est = match self.ema.as_ref() {
+            Some(ema) => self.estimate_latent_scale(ema.module(), false)?,
+            None => ScaleEstimate::Unchanged,
+        };
+        self.apply_calibrated_scales(live_est, ema_est)
+    }
+
+    fn estimate_live_latent_scale(&mut self, check_stop: bool) -> Result<ScaleEstimate> {
+        let was_training = self.model.is_training();
         self.model.eval();
-        let live_res = self.estimate_latent_scale(&self.model);
-        if live_was_training {
+        let res = self.estimate_latent_scale(&self.model, check_stop);
+        if was_training {
             self.model.train();
         }
-        if let Some(scale) = live_res? {
+        res
+    }
+
+    fn apply_calibrated_scales(&mut self, live_est: ScaleEstimate, ema_est: ScaleEstimate) -> Result<f32> {
+        if let ScaleEstimate::Calibrated(scale) = live_est {
             self.model.set_latent_scale(scale)?;
         }
-
-        let ema_scale = match self.ema.as_ref() {
-            Some(ema) => self.estimate_latent_scale(ema.module())?,
-            None => None,
-        };
-        if let (Some(scale), Some(ema)) = (ema_scale, self.ema.as_mut()) {
+        if let (ScaleEstimate::Calibrated(scale), Some(ema)) = (ema_est, self.ema.as_mut()) {
             ema.with_module_mut(|m| m.set_latent_scale(scale))?;
         }
-
         let meta = WorldVaeMeta::from_model(self.ema_model().unwrap_or(&self.model))?;
         let scale = meta.vae.latent_scale;
         self.meta = meta;
@@ -262,18 +276,21 @@ impl WorldVaeTrainer {
 
     /// Estimate `(1.0 / global_std(mu)).clamp(0.05, 20.0)` over a deterministic shuffled sample of
     /// `self.train_frames` (capped to `cfg.calibrate_max_batches` when `> 0`) in `no_grad`, `F32`.
-    fn estimate_latent_scale(&self, model: &WorldVae) -> Result<Option<f32>> {
+    fn estimate_latent_scale(&self, model: &WorldVae, check_stop: bool) -> Result<ScaleEstimate> {
         let mut order: Vec<usize> = (0..self.train_frames.len()).collect();
         shuffle_indices(&mut order, folo_data::mix_seed(&[self.cfg.seed, 0x5641_4504]));
 
         let _g = no_grad();
-        with_autocast(false, || -> Result<Option<f32>> {
+        with_autocast(false, || -> Result<ScaleEstimate> {
             let mut n = 0.0f64;
             let mut mean = 0.0f64;
             let mut m2 = 0.0f64;
             for (idx, chunk_idx) in order.chunks(self.cfg.batch_size).enumerate() {
                 if self.cfg.calibrate_max_batches > 0 && idx >= self.cfg.calibrate_max_batches {
                     break;
+                }
+                if check_stop && self.is_stopped() {
+                    return Ok(ScaleEstimate::Stopped);
                 }
                 let coords: Vec<(usize, usize)> = chunk_idx.iter().map(|&i| self.train_frames[i]).collect();
                 let frames = load_frame_batch(
@@ -284,7 +301,7 @@ impl WorldVaeTrainer {
                     self.cfg.device,
                 )?;
                 let (mu, _logvar) = model.encode_dist(&frames)?;
-                let vals = mu.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+                let vals = mu.to_dtype(DType::F32)?.to_vec::<f32>()?;
                 if vals.is_empty() {
                     continue;
                 }
@@ -292,7 +309,7 @@ impl WorldVaeTrainer {
                 let mut batch_sum = 0.0f64;
                 for &v in &vals {
                     if !v.is_finite() {
-                        return Ok(None);
+                        return Ok(ScaleEstimate::Unchanged);
                     }
                     batch_sum += v as f64;
                 }
@@ -315,14 +332,14 @@ impl WorldVaeTrainer {
                 }
             }
             if n == 0.0 {
-                return Ok(None);
+                return Ok(ScaleEstimate::Unchanged);
             }
             let std = (m2 / n).sqrt();
             if !std.is_finite() || std <= LATENT_SCALE_MIN_STD {
-                return Ok(None);
+                return Ok(ScaleEstimate::Unchanged);
             }
             let scale = (1.0 / std).clamp(LATENT_SCALE_MIN, LATENT_SCALE_MAX) as f32;
-            Ok(Some(scale))
+            Ok(ScaleEstimate::Calibrated(scale))
         })
     }
 
@@ -381,7 +398,6 @@ impl WorldVaeTrainer {
         let mut best_metrics: Option<serde_json::Value> = None;
         let mut epochs_done = 0u32;
         let mut stopped = false;
-        let mut aborted_mid_epoch = false;
 
         let mut order: Vec<usize> = (0..self.train_frames.len()).collect();
 
@@ -418,7 +434,6 @@ impl WorldVaeTrainer {
             }
             if stopped {
                 self.acc.zero();
-                aborted_mid_epoch = samples > 0;
                 break;
             }
 
@@ -488,8 +503,8 @@ impl WorldVaeTrainer {
                 cb(WorldVaeEpochEvent {
                     epoch: epochs_done,
                     epochs: self.cfg.epochs,
-                    train_loss: final_loss,
-                    train_psnr: final_psnr,
+                    train_loss: final_loss.is_finite().then_some(final_loss),
+                    train_psnr: final_psnr.is_finite().then_some(final_psnr),
                     val_psnr,
                     duration_s,
                 });
@@ -497,31 +512,16 @@ impl WorldVaeTrainer {
         }
 
         let mut latent_scale = self.ema_model().unwrap_or(&self.model).config().latent_scale;
-        if epochs_done > 0 && self.cfg.calibrate_latent_scale {
-            latent_scale = self.calibrate_latent_scale()?;
-            if let Some(ref dir) = self.cfg.save_dir {
-                let wdir = dir.join("weights");
-                let last_path = wdir.join("vae_last.folo");
-                let best_path = wdir.join("vae_best.folo");
-                if aborted_mid_epoch {
-                    // Never overwrite completed-epoch checkpoints with partial-epoch weights.
-                    if last_path.is_file() {
-                        self.calibrate_saved_vae(&last_path, last_metrics)?;
-                    }
-                    if best_epoch.is_some() && best_path.is_file() {
-                        latent_scale = self.calibrate_saved_vae(&best_path, best_metrics)?;
-                    }
+        if !stopped && epochs_done > 0 && self.cfg.calibrate_latent_scale {
+            if self.is_stopped() {
+                stopped = true;
+            } else {
+                let (cal_scale, cal_stopped) =
+                    self.finalize_calibrated_weights(epochs_done, best_epoch, last_metrics, best_metrics)?;
+                if cal_stopped {
+                    stopped = true;
                 } else {
-                    let live_scale = self.model.config().latent_scale;
-                    let last_m = with_latent_scale_metric(last_metrics, live_scale);
-                    self.save_weights(&last_path, false, last_m)?;
-
-                    if best_epoch == Some(epochs_done) {
-                        let best_m = with_latent_scale_metric(best_metrics, latent_scale);
-                        self.save_weights(&best_path, true, best_m)?;
-                    } else if best_epoch.is_some() && best_path.is_file() {
-                        latent_scale = self.calibrate_saved_vae(&best_path, best_metrics)?;
-                    }
+                    latent_scale = cal_scale;
                 }
             }
         }
@@ -540,22 +540,80 @@ impl WorldVaeTrainer {
         })
     }
 
-    fn calibrate_saved_vae(&self, path: &Path, metrics: Option<serde_json::Value>) -> Result<f32> {
-        let (mut vae, _) = load_world_vae(path)?;
-        if !self.cfg.device.is_cpu() {
-            vae.to_device(self.cfg.device)?;
+    /// Run stop-aware final calibration across the live model, EMA shadow, and any earlier saved
+    /// `vae_best.folo`. Returns `(primary_scale, false)` once all calibrated models and checkpoints
+    /// are atomically updated, or `(existing_scale, true)` if cancelled before writing anything.
+    fn finalize_calibrated_weights(
+        &mut self,
+        epochs_done: u32,
+        best_epoch: Option<u32>,
+        last_metrics: Option<serde_json::Value>,
+        best_metrics: Option<serde_json::Value>,
+    ) -> Result<(f32, bool)> {
+        let existing_scale = self.ema_model().unwrap_or(&self.model).config().latent_scale;
+        let live_est = self.estimate_live_latent_scale(true)?;
+        if matches!(live_est, ScaleEstimate::Stopped) {
+            return Ok((existing_scale, true));
         }
-        vae.eval();
-        let scale = if let Some(s) = self.estimate_latent_scale(&vae)? {
-            vae.set_latent_scale(s)?;
-            let meta = WorldVaeMeta::from_model(&vae)?;
-            let m = with_latent_scale_metric(metrics, s);
-            save_world_vae(path, &vae, &meta, m)?;
-            s
-        } else {
-            vae.config().latent_scale
+        let ema_est = match self.ema.as_ref() {
+            Some(ema) => self.estimate_latent_scale(ema.module(), true)?,
+            None => ScaleEstimate::Unchanged,
         };
-        Ok(scale)
+        if matches!(ema_est, ScaleEstimate::Stopped) {
+            return Ok((existing_scale, true));
+        }
+
+        let earlier_best = if let Some(ref dir) = self.cfg.save_dir
+            && best_epoch.is_some()
+            && best_epoch != Some(epochs_done)
+        {
+            let best_path = dir.join("weights").join("vae_best.folo");
+            if best_path.is_file() {
+                let (mut best_vae, _) = load_world_vae(&best_path)?;
+                if !self.cfg.device.is_cpu() {
+                    best_vae.to_device(self.cfg.device)?;
+                }
+                best_vae.eval();
+                let est = self.estimate_latent_scale(&best_vae, true)?;
+                if matches!(est, ScaleEstimate::Stopped) {
+                    return Ok((existing_scale, true));
+                }
+                Some((best_path, best_vae, est))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if self.is_stopped() {
+            return Ok((existing_scale, true));
+        }
+
+        let mut latent_scale = self.apply_calibrated_scales(live_est, ema_est)?;
+        if let Some(ref dir) = self.cfg.save_dir {
+            let wdir = dir.join("weights");
+            let live_scale = self.model.config().latent_scale;
+            let last_m = with_latent_scale_metric(last_metrics, live_scale);
+            self.save_weights(wdir.join("vae_last.folo"), false, last_m)?;
+
+            if best_epoch == Some(epochs_done) {
+                let best_m = with_latent_scale_metric(best_metrics, latent_scale);
+                self.save_weights(wdir.join("vae_best.folo"), true, best_m)?;
+            } else if let Some((best_path, mut best_vae, best_est)) = earlier_best {
+                latent_scale = match best_est {
+                    ScaleEstimate::Calibrated(s) => {
+                        best_vae.set_latent_scale(s)?;
+                        let best_meta = WorldVaeMeta::from_model(&best_vae)?;
+                        let best_m = with_latent_scale_metric(best_metrics, s);
+                        save_world_vae(&best_path, &best_vae, &best_meta, best_m)?;
+                        s
+                    }
+                    ScaleEstimate::Unchanged | ScaleEstimate::Stopped => best_vae.config().latent_scale,
+                };
+            }
+        }
+        Ok((latent_scale, false))
     }
 
     fn step_batch(&mut self, frames: &Tensor) -> Result<VaeLoss> {
@@ -662,7 +720,7 @@ fn load_frame_batch(
     let hw = (tw as usize) * (th as usize);
     let mut buf = vec![0.0f32; b * 3 * hw];
     if let Some(ram) = cache {
-        ram.fill_chw_01_batch(ds, coords, &mut buf)?;
+        ram.fill_chw_01_batch(coords, &mut buf)?;
     } else {
         for (bi, &(ep, fi)) in coords.iter().enumerate() {
             let base = bi * 3 * hw;

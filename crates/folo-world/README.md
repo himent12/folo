@@ -31,7 +31,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `tests/latent_trainer.rs` | `LatentEpisodeCache` parity vs direct `WorldVae::encode`, latent `WorldTrainer` convergence & `LatentFlowWorldModel` validation, bit-exact CPU latent resume (with Self-Forcing, BPTT memory, and AMP), `cache_ram` RAM frame caching, and `SequenceAugmentConfig` (`FlipActionMap`) training & serde compatibility |
 | `tests/convergence.rs` | Deterministic CPU CI convergence gate (< 5 s) on `arena` 32×32 evaluated through `folo_bench::world::evaluate_world_entry` |
 | `tests/gpu.rs` | GPU vs CPU forward/backward & rollout parity, AMP training step, and `ForwardPlans::run_many` multi-step ODE replay |
-| `tests/vae.rs` | `WorldVae` config/shapes/gradients/`.folo` IO, CPU `WorldVaeTrainer` convergence, `LatentFlowWorldModel` unclamped latent sampling & fork determinism, and GPU latent rollout parity + `ForwardPlans::run_many` at 64×64 & 256×256 |
+| `tests/vae/` | `main.rs` + `trainer.rs`: `WorldVae` config/shapes/gradients/`.folo` IO, CPU `WorldVaeTrainer` convergence, `latent_scale` calibration, epoch events, `cache_ram` parity, cancellation, `LatentFlowWorldModel` unclamped latent sampling & fork determinism, and GPU latent rollout parity + `ForwardPlans::run_many` at 64×64 & 256×256 |
 | `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (stateless & `memory_channels = 64`; 1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
 | `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE reconstruction PSNR |
 
@@ -45,7 +45,7 @@ cargo bench -p folo-world --bench latent_rollout
 cargo run --release -p folo-world --example world-arena
 ```
 
-`tests/gpu.rs` and the GPU test in `tests/vae.rs` skip cleanly with a note when no hardware GPU adapter is available
+`tests/gpu.rs` and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading

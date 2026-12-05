@@ -150,10 +150,12 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
                 "val_psnr": ev.val_psnr,
                 "duration_s": ev.duration_s,
             }));
+            let loss_str = ev.train_loss.map_or_else(|| "nan".to_string(), |v| format!("{v:.4}"));
+            let psnr_str = ev.train_psnr.map_or_else(|| "nan".to_string(), |v| format!("{v:.2} dB"));
             let val_str = ev.val_psnr.map_or_else(String::new, |p| format!("  val_psnr={p:.2} dB"));
             out.human(format!(
-                "epoch {}/{}  loss={:.4}  psnr={:.2} dB{val_str}  {:.2}s",
-                ev.epoch, ev.epochs, ev.train_loss, ev.train_psnr, ev.duration_s,
+                "epoch {}/{}  loss={loss_str}  psnr={psnr_str}{val_str}  {:.2}s",
+                ev.epoch, ev.epochs, ev.duration_s,
             ));
         });
 
