@@ -85,15 +85,80 @@ impl RolloutStep {
     }
 
     /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
+    ///
+    /// Returns `Ok(None)` when [`Self::done_logits`] is `None`, and an error only on device/shape
+    /// failures (`done_logits` length `!= 2`). Uses direct comparison (`done > running`) so tiny
+    /// positive margins that round to `0.5` in `f32` still classify as [`DoneFlag::Terminated`],
+    /// and indeterminate logits (`NaN`, matching-sign infinities) fall back to [`DoneFlag::Running`]
+    /// without disrupting interactive rollout sessions (parallel to [`Self::frame_image`] vs
+    /// [`Self::frame_image_checked`]). Use [`Self::done_prob`] for strict probability decoding.
     pub fn done(&self) -> Result<Option<DoneFlag>> {
+        let Some([running, done]) = self.done_logit_pair()? else {
+            return Ok(None);
+        };
+        Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }))
+    }
+
+    /// Download and decode [`Self::done_logits`] for evaluators that treat diverged/indeterminate
+    /// logits (`NaN` or matching-sign infinities) as an unavailable metric (`Ok(Some(None))`)
+    /// rather than aborting evaluation, while still failing on invalid tensor shapes.
+    pub(crate) fn done_checked(&self) -> Result<Option<Option<DoneFlag>>> {
+        let Some([running, done]) = self.done_logit_pair()? else {
+            return Ok(None);
+        };
+        if (f64::from(done) - f64::from(running)).is_nan() {
+            return Ok(Some(None));
+        }
+        Ok(Some(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running })))
+    }
+
+    /// Download and compute the numerically stable 2-class softmax termination probability
+    /// `P(terminated)` in `[0.0, 1.0]` from [`Self::done_logits`], if predicted.
+    ///
+    /// Returns `Ok(None)` when [`Self::done_logits`] is `None`, and an error if the logits do not
+    /// contain 2 values or yield an indeterminate difference (`NaN`, or matching-sign infinities).
+    ///
+    /// Note: this helper performs a synchronous host readback (`to_device(Device::Cpu)`), which works
+    /// on native CPU/GPU and `wasm32` CPU tensors; browser WebGPU callers should read the logits
+    /// asynchronously and pass them to [`Self::done_prob_from_logits`].
+    pub fn done_prob(&self) -> Result<Option<f32>> {
+        let Some([running, done]) = self.done_logit_pair()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::done_prob_from_logits(running, done)?))
+    }
+
+    /// Numerically stable 2-class softmax termination probability `P(terminated)` in `[0.0, 1.0]`
+    /// from raw `[running, done]` logits without device readback.
+    ///
+    /// Useful for `wasm32` / WebGPU callers that read [`Self::done_logits`] asynchronously before
+    /// computing probabilities. Returns an error on indeterminate differences (`NaN`, or
+    /// matching-sign infinities).
+    pub fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
+        let diff = f64::from(done) - f64::from(running);
+        if diff.is_nan() {
+            return Err(WorldError::Invalid(format!(
+                "done_logits produced indeterminate probability: [{running}, {done}]"
+            )));
+        }
+        let prob = if diff >= 0.0 {
+            1.0 / (1.0 + (-diff).exp())
+        } else {
+            let e = diff.exp();
+            e / (1.0 + e)
+        };
+        Ok((prob as f32).clamp(0.0, 1.0))
+    }
+
+    fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> {
         let Some(ref t) = self.done_logits else {
             return Ok(None);
         };
         let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        if v.len() < 2 {
+        if v.len() != 2 {
             return Err(WorldError::Invalid(format!("done_logits expected 2 values, got {}", v.len())));
         }
-        Ok(Some(if v[1] > v[0] { DoneFlag::Terminated } else { DoneFlag::Running }))
+        Ok(Some([v[0], v[1]]))
     }
 }
 
