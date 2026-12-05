@@ -107,6 +107,7 @@ fn deterministic_bit_exact_across_worker_counts() {
             drop_last: false,
             seed: 12345,
             prefetch_batches: 2,
+            terminal_oversample: 1,
             cache: CacheMode::None,
         };
         let ref_loader = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
@@ -189,6 +190,7 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
         drop_last: true,
         seed: 7,
         prefetch_batches: 2,
+        terminal_oversample: 1,
         cache: CacheMode::None,
     };
     let loader0 = SequenceLoader::new(ds.clone(), cfg.clone()).unwrap();
@@ -360,4 +362,81 @@ fn ram_cache_parity_and_early_drop_cleanup() {
         assert_eq!(first.len(), 1);
         drop(it);
     }
+}
+
+#[test]
+fn terminal_oversample_repeats_only_terminated_and_is_worker_deterministic() {
+    // Episode 0 (len 6 -> 5 transitions): terminates on last transition (`done[4] = Terminated`).
+    // Episode 1 (len 6 -> 5 transitions): truncated on last transition (`done[4] = Truncated`) — must NOT be oversampled.
+    let make_ep = |id: &str, last_done: DoneFlag| {
+        let frames: Vec<Image> = (0..6).map(|t| Image::new(16, 16, [(t * 30) as u8, 50, 100])).collect();
+        let mut dones = vec![DoneFlag::Running; 5];
+        dones[4] = last_done;
+        InMemoryEpisode {
+            id: id.into(),
+            frames,
+            transitions: EpisodeTransitions {
+                actions_discrete: vec![0, 1, 2, 1, 0],
+                actions_continuous: Vec::new(),
+                rewards: Some(vec![0.0, 0.0, 0.0, 0.0, -1.0]),
+                dones: Some(dones),
+            },
+            meta_json: None,
+        }
+    };
+    let ds = Arc::new(InMemoryWorldDataset {
+        split: Split::Train,
+        action_space: ActionSpace::Discrete { names: vec!["stay".into(), "left".into(), "right".into()] },
+        fps: 15.0,
+        resolution: [16, 16],
+        has_rewards: true,
+        has_dones: true,
+        episodes: vec![make_ep("ep_term", DoneFlag::Terminated), make_ep("ep_trunc", DoneFlag::Truncated)],
+    });
+
+    // terminal_oversample = 0 must be rejected.
+    let bad = SequenceLoader::new(
+        ds.clone(),
+        SequenceLoaderConfig { terminal_oversample: 0, ..Default::default() },
+    );
+    assert!(bad.is_err());
+
+    let base = SequenceLoaderConfig {
+        batch_size: 4,
+        context_len: 3,
+        rollout_len: 1,
+        size: [16, 16],
+        workers: 0,
+        shuffle: true,
+        seed: 77,
+        terminal_oversample: 1,
+        ..Default::default()
+    };
+    let l1 = SequenceLoader::new(ds.clone(), base.clone()).unwrap();
+    assert_eq!(l1.windows_per_epoch(), 10);
+
+    let os_cfg = SequenceLoaderConfig { terminal_oversample: 4, ..base };
+    let l4_sync = SequenceLoader::new(ds.clone(), os_cfg.clone()).unwrap();
+    let l4_par = SequenceLoader::new(ds, SequenceLoaderConfig { workers: 4, ..os_cfg }).unwrap();
+    // Only the 1 Terminated window is repeated 4x (+3 extra windows -> 13 total); Truncated stays 1x.
+    assert_eq!(l4_sync.windows_per_epoch(), 13);
+    let b_sync = collect_epoch(&l4_sync, 1);
+    let b_par = collect_epoch(&l4_par, 1);
+    assert_batches_bit_exact(&b_sync, &b_par, "terminal_oversample=4 workers 0 vs 4");
+
+    let mut term_count = 0usize;
+    let mut trunc_count = 0usize;
+    for batch in &b_sync {
+        let [bs, t, _, _, _] = batch.shape;
+        let steps = t - 1;
+        for bi in 0..bs {
+            match batch.dones[bi * steps + (steps - 1)] {
+                1 => term_count += 1,
+                2 => trunc_count += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(term_count, 4, "Terminated transition must appear exactly 4 times per epoch");
+    assert_eq!(trunc_count, 1, "Truncated transition must not be oversampled");
 }

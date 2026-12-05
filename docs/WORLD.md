@@ -24,20 +24,23 @@ Encoder (4 levels: H, H/2, H/4, H/8)    │      CondEmbed(t, tau, action) ─�
 Bottleneck (H/8, c3)                    │                                    │
   mid.res1 (AdaGnResBlock)              │                                    │
   optional mid.memory (SpatialMemoryCell│                                    │
-      ConvGRU on [mid1, h_{t-1}] -> h_t)┼──► optional RewardDoneHead (GAP + GMP + cond -> symlog r, done[2])
-  M × BottleneckAttnBlock               │
-      (GroupNorm + MultiHeadAttention   │
-       with QK-RMSNorm & RoPE2d + skip) │
-  mid.res2 (AdaGnResBlock)              │
-   │                                    │
-   ▼                                    │
-Decoder (4 levels: H/8 -> H/4 -> H/2 -> H)
-  per level: cat([feat, skip], dim=1)
-             B × AdaGnResBlock (first: 2*c -> c)
-             Upsample(2) + Conv3x3 (lvl 3..1)
-   │
-   ▼
-GroupNorm -> FiLM(AdaGN, zero-init) -> GELU -> Conv3x3(c0 -> 3, zero-init) = delta
+      ConvGRU on [mid1, h_{t-1}] -> h_t)┼──┐                                 │
+  M × BottleneckAttnBlock               │  │                                 │
+      (GroupNorm + MultiHeadAttention   │  │                                 │
+       with QK-RMSNorm & RoPE2d + skip) │  │                                 │
+  mid.res2 (AdaGnResBlock)              │  │                                 │
+   │                                    │  │                                 │
+   ▼                                    │  │                                 │
+Decoder (4 levels: H/8 -> H/4 -> H/2 -> H) │                                 │
+  per level: cat([feat, skip], dim=1)   │  │                                 │
+             B × AdaGnResBlock (2*c->c) │  │                                 │
+             Upsample(2) + Conv3x3 (3..1)  │                                 │
+   │                                    │  │                                 │
+   ▼                                    │  │                                 │
+GroupNorm -> FiLM(AdaGN) -> GELU ───────┼──┼──► optional RewardDoneHead      │
+   │                                    │       (multi-scale GAP+GMP of      │
+   ▼                                    │        mid.res1 + out_feat + cond  │
+Conv3x3(c0 -> 3, zero-init) = delta     │        -> symlog r, done[2])       │
    │
    ▼
 x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.05)
@@ -80,12 +83,16 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   flow directly to the last context frame `c_last` rather than white noise, and the UNet only models the
   noise-free physical transition `x1 - c_last` instead of pushing raw i.i.d. Gaussian noise through
   `GroupNorm -> GELU`.
-- **Optional symlog reward & done head (`RewardDoneHead`):** Taps `mid.res1`, concatenates **both** global
-  average pooling and global max pooling over `(H/8, W/8)` (preserving localized small-object events such as
-  collisions or pickups) with `cond`, and predicts `reward_symlog [B, 1]` and `done_logits [B, 2]`
-  (`[running, done]`) through separate linear heads (so each output is a distinct contiguous GPU buffer
-  under `ForwardPlans::run_many`). Scalar and tensor `symlog` / `symexp` helpers
-  (`sign(x) * ln(1 + |x|)` and `sign(y) * (exp(|y|) - 1)`) compress multi-order reward scales.
+- **Optional multi-scale symlog reward & done head (`RewardDoneHead`):** In `spec = 3`, taps **both**
+  `mid.res1` (`H/8`, `GAP + GMP`, `2 * c3`) **and** the full-resolution decoder output feature map `feat`
+  right after `out_film.modulate_4d(&feat, &cond).gelu()` before `out_conv` (`H×W`, `GAP + GMP`, `2 * c0`)
+  concatenated with `cond` (`2 * c3 + 2 * c0 + cond_dim -> cond_dim`), preserving both global context and
+  fine 2-px object-boundary contact events with zero extra convolutions, and predicts `reward_symlog [B, 1]`
+  and `done_logits [B, 2]` (`[running, done]`) through separate linear heads (so each output is a distinct
+  contiguous GPU buffer under `ForwardPlans::run_many`). Legacy `spec = 2` (bottleneck GAP+GMP) and
+  `spec = 1` (bottleneck GAP-only) heads remain supported for loading, rollout, and resume. Scalar and
+  tensor `symlog` / `symexp` helpers (`sign(x) * ln(1 + |x|)` and `sign(y) * (exp(|y|) - 1)`) compress
+  multi-order reward scales.
 - **Optional recurrent spatial bottleneck memory (`SpatialMemoryCell`, opt-in via `WorldModelConfig::memory_channels`):**
   When `memory_channels > 0` (default `0` = stateless Markov, preserving 100% weight and JSON compatibility
   with existing `.folo` files), a compact 2-D ConvGRU cell operates at `mid.res1` on the bottleneck grid
@@ -115,9 +122,9 @@ Parameter counts measured with `context_len = 4`, `image_size = [64, 64]`, `Disc
 Given clean target `x1 [B, C_z, H_z, W_z]` and stacked context `c [B, C_z * L, H_z, W_z]` (`C_z = 3` RGB
 in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec latent space):
 
-1. **Shifted logit-normal + boundary flow time:** With probability `t_zero_prob` (default `0.15`), set
+1. **Shifted logit-normal + boundary flow time:** With probability `t_zero_prob` (default `0.20`), set
    `t = 0.0` so step-0 of 1-step and few-step Euler rollouts is densely supervised; otherwise sample
-   `u ~ N(mu, sigma^2)` (default `mu = -0.4, sigma = 1.0`) and map `t = clamp(sigmoid(u), 1e-4, 0.95)`.
+   `u ~ N(mu, sigma^2)` (default `mu = -0.55, sigma = 1.0`) and map `t = clamp(sigmoid(u), 1e-4, 0.95)`.
 2. **Linear interpolant & velocity target:** Sample `z0 ~ N(0, I)` on device via Philox
    (`Tensor::randn_on`), form `x_t = (1 - t) * z0 + t * x1`, and target `v* = x1 - z0`.
 3. **Context noise augmentation:** With probability `context_noise_prob` (default `0.15`), sample
@@ -130,17 +137,33 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
    also receive null tokens via `SequenceBatch::step_mask`.
 5. **Losses (computed in `F32` with autocast disabled):**
    - Balanced `x1`-space flow MSE (`x1_loss_weighting = true`, default):
-     `mean(((v_pred - v*) * (1 - t))^2)` (`== mean((x1_hat - x1)^2)`), eliminating the `1 / (1 - t)^2`
-     (up to 400×) gradient skew near `t = 0.95` while keeping unweighted velocity MSE selectable via
-     `x1_loss_weighting = false`.
-   - Optional symlog reward MSE: `reward_loss_weight * mean((r_pred - symlog(r_target))^2)` (default `0.05`).
-   - Optional positive-weighted 2-class terminal CE: `done_loss_weight` (default `0.02`) with
-     `done_pos_weight` (default `4.0`) on the rare `Terminated` class.
+     `x1_err = (v_pred - v*) * (1 - t) == x1_hat - x1`, minimising `mean(x1_err^2)` to eliminate the
+     `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95` while keeping unweighted velocity MSE
+     selectable via `x1_loss_weighting = false`.
+   - Smooth zero-anchored Charbonnier L1 (`l1_loss_weight = 0.10`, default; `0.0` legacy serde):
+     `mean(sqrt(x1_err^2 + 1e-4) - 1e-2)` for crisp sprite boundaries without static-background chatter.
+   - Edge-preserving spatial-gradient MSE (`edge_loss_weight = 0.20`, default; `0.0` legacy serde):
+     `0.5 * (mean(dx(x1_err)^2) + mean(dy(x1_err)^2))` using linear finite differences on `x1_err`.
+   - Optional low-`t`-weighted (`aux_low_t_weighting = true`, default; `false` legacy serde) auxiliary heads:
+     per-sample `(1 - t)` weighting suppresses high-`t` ground-truth `x1` leakage into `RewardDoneHead` so
+     reward & termination predictions are accurate at `t = 0.0` and low `t`:
+     - Symlog reward MSE: `reward_loss_weight` (default `0.05`).
+     - Positive-weighted 2-class terminal CE: `done_loss_weight` (default `0.02`) with `done_pos_weight`
+       (default `1.0`, paired with `terminal_oversample = 4` in `WorldTrainer` for calibrated probabilities).
 
 ## Training recipe (`WorldTrainer`)
 
 `WorldTrainer` (native-only, `#[cfg(not(target_arch = "wasm32"))]`) drives `folo_data::world::SequenceLoader`
 with `FrameNormalize::NegOneToOne`:
+
+- **Terminal-transition oversampling:** `terminal_oversample` (default `4` when `predict_reward_done &&
+  train_ds.has_dones()`, legacy serde default `1`) deterministically repeats `DoneFlag::Terminated` windows
+  in `SequenceLoader` without biasing validation.
+- **Autoregressive Self-Forcing:** `self_forcing_prob` (default `0.20`, legacy serde default `0.0`) requests
+  one preceding context frame (`T = L + 2`, keeping `rollout_len = 1` so 100% of episode-final terminal
+  transitions remain included) and, after `warmup_iters`, replaces the most recent context frame with a
+  `no_grad` 1-step `t = 0` model prediction (clamped to `[-1, 1]`, skipping padded/terminal predecessors) so
+  the model trains on its own autoregressive rollout distribution.
 
 - **Parameter groups:** `folo_nn::optim::StandardGroups::from_module` (zero weight decay on `GroupNorm`,
   `RmsNorm`, and all biases).
@@ -190,10 +213,10 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
 
 - `folo.task = "world"` (rejected cleanly by detection `ModelFile::open` with `Error::Metadata`).
 - `folo.arch`: `"folo-world-tiny"`, `"folo-world-n"`, `"folo-world-s"`, or `"folo-world-m"`.
-- `folo.config`: JSON object of `WorldWeightsMeta` containing `"family": "folo-world"`, `"spec": 2`
-  (legacy `"spec": 1` single-action / GAP-only / `[32, 64, 128, 256]` Nano files remain supported for
-  loading and resuming), `model` (`WorldModelConfig`), `default_solver`, `default_denoise_steps`, and
-  optional `action_space`.
+- `folo.config`: JSON object of `WorldWeightsMeta` containing `"family": "folo-world"`, `"spec": 3`
+  (legacy `"spec": 2` bottleneck-only GAP+GMP `RewardDoneHead` and `"spec": 1` single-action / GAP-only /
+  `[32, 64, 128, 256]` Nano files remain fully supported for loading, rollout, and resuming), `model`
+  (`WorldModelConfig`), `default_solver`, `default_denoise_steps`, and optional `action_space`.
 - `export_world_f16` writes unfused `F16` weights (`fuse = false`, leaving `folo.fused` unset since
   `FlowWorldModel` uses `GroupNorm`, not `BatchNorm`).
 - `load_world_weights_from_bytes` and `write_world_weights_to_bytes` are `wasm32`-clean for in-browser
@@ -282,9 +305,9 @@ back-to-back in the same `cargo bench -p folo-world --bench rollout` run against
 - `crates/folo-world/tests/convergence.rs` trains `folo-world-tiny` deterministically from scratch on
   synthetic 32×32 `arena` episodes in **~5 s** on CPU and evaluates it via
   `folo_bench::world::evaluate_world_entry("arena", ...)`:
-  - `x1`-space flow loss drops by ~36% (`0.0313 -> 0.0201`),
-  - 2-step rollout PSNR reaches `19.34 dB` vs copy-last `18.64 dB` (`copy_last_delta_psnr = +0.70 dB > 0`),
-  - Counterfactual action sensitivity reaches `acs_accuracy = 0.75` (`>= 0.5`) with `acs_divergence = 0.0051 > 0`.
+  - `x1`-space + Charbonnier L1 + spatial-gradient flow loss drops by ~35% (`0.0415 -> 0.0270`),
+  - 2-step rollout PSNR reaches `19.42 dB` vs copy-last `18.64 dB` (`copy_last_delta_psnr = +0.78 dB > 0`),
+  - Counterfactual action sensitivity reaches `acs_accuracy = 0.75` (`>= 0.5`) with `acs_divergence = 0.0046 > 0`.
 - `crates/folo-world/tests/memory/` (`delayed_cue_memory_recall_beats_stateless_baseline`) trains
   `folo-world-tiny` on a 10-frame delayed-cue task (`f0` = RED/BLUE cue, `f1..f6` = 6 identical neutral gray
   frames exceeding `context_len = 2`, `f7` = cue reveal) with truncated BPTT (`bptt_steps = 9`) on CPU:

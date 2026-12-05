@@ -385,6 +385,8 @@ fn delayed_cue_memory_recall_beats_stateless_baseline() {
         let flow_cfg = FlowObjectiveConfig {
             t_zero_prob: 1.0,
             x1_loss_weighting: true,
+            l1_loss_weight: 0.0,
+            edge_loss_weight: 0.0,
             context_noise_prob: 0.0,
             cfg_drop_prob: 0.0,
             ..FlowObjectiveConfig::default()

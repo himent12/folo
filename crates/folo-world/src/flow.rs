@@ -11,9 +11,10 @@ use crate::model::{WorldModel, symlog};
 
 /// Hyperparameters for [`FlowObjective`].
 ///
-/// Deserializing a legacy JSON config that omits the newer fields (`t_zero_prob`, `x1_loss_weighting`,
-/// `done_pos_weight`) preserves pre-v2 objective semantics (`0.0`, `false`, `1.0`) so resumed checkpoints
-/// keep their exact loss and RNG sequence, while [`FlowObjectiveConfig::default`] provides the recommended
+/// Deserializing a legacy JSON config that omits newer fields (`t_zero_prob`, `x1_loss_weighting`,
+/// `done_pos_weight`, `aux_low_t_weighting`, `l1_loss_weight`, `edge_loss_weight`) preserves prior
+/// objective semantics (`0.0`, `false`, `1.0`, `false`, `0.0`, `0.0`) so resumed checkpoints keep
+/// their exact loss and RNG sequence, while [`FlowObjectiveConfig::default`] provides the recommended
 /// defaults for fresh runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowObjectiveConfig {
@@ -32,6 +33,15 @@ pub struct FlowObjectiveConfig {
     /// the `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95`.
     #[serde(default = "default_legacy_x1_loss_weighting")]
     pub x1_loss_weighting: bool,
+    /// Weight multiplying the smooth Charbonnier L1 `x1`-space loss `mean(sqrt((x1_hat - x1)^2 + 1e-6))`
+    /// (`0.0` disables; default `0.1` in [`Self::default`], `0.0` for legacy deserialised JSON).
+    #[serde(default = "default_legacy_l1_loss_weight")]
+    pub l1_loss_weight: f32,
+    /// Weight multiplying the spatial-gradient edge-preserving `x1`-space MSE loss on horizontal/vertical
+    /// finite differences `dx(x1_hat - x1)` and `dy(x1_hat - x1)` (`0.0` disables; default `0.20` in
+    /// [`Self::default`], `0.0` for legacy deserialised JSON).
+    #[serde(default = "default_legacy_edge_loss_weight")]
+    pub edge_loss_weight: f32,
     /// Probability of applying context noise augmentation (`tau ~ U(0, max_context_noise)`) to a sample.
     #[serde(default = "default_context_noise_prob")]
     pub context_noise_prob: f32,
@@ -48,9 +58,15 @@ pub struct FlowObjectiveConfig {
     #[serde(default = "default_done_loss_weight")]
     pub done_loss_weight: f32,
     /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`> 0.0`,
-    /// default `4.0`), preventing rare terminal transitions from collapsing to all-`Running`.
+    /// default `1.0`; paired with [`crate::WorldTrainConfig::terminal_oversample`] `= 4` to lift rare
+    /// terminations without biasing calibrated probabilities).
     #[serde(default = "default_legacy_done_pos_weight")]
     pub done_pos_weight: f32,
+    /// When `true` (default in [`Self::default`]), weight per-sample auxiliary reward & done losses by
+    /// `(1 - t)` so high-`t` samples where `x_t` leaks ground-truth `x_1` do not dominate auxiliary head
+    /// gradients (forcing accurate predictions at `t = 0.0` and low `t`).
+    #[serde(default = "default_legacy_aux_low_t_weighting")]
+    pub aux_low_t_weighting: bool,
 }
 
 fn default_logit_normal_mean() -> f32 {
@@ -64,6 +80,12 @@ fn default_legacy_t_zero_prob() -> f32 {
 }
 fn default_legacy_x1_loss_weighting() -> bool {
     false
+}
+fn default_legacy_l1_loss_weight() -> f32 {
+    0.0
+}
+fn default_legacy_edge_loss_weight() -> f32 {
+    0.0
 }
 fn default_context_noise_prob() -> f32 {
     0.5
@@ -83,20 +105,26 @@ fn default_done_loss_weight() -> f32 {
 fn default_legacy_done_pos_weight() -> f32 {
     1.0
 }
+fn default_legacy_aux_low_t_weighting() -> bool {
+    false
+}
 
 impl Default for FlowObjectiveConfig {
     fn default() -> Self {
         Self {
-            logit_normal_mean: -0.4,
+            logit_normal_mean: -0.55,
             logit_normal_std: 1.0,
-            t_zero_prob: 0.15,
+            t_zero_prob: 0.20,
             x1_loss_weighting: true,
+            l1_loss_weight: 0.10,
+            edge_loss_weight: 0.20,
             context_noise_prob: 0.15,
             max_context_noise: 0.10,
             cfg_drop_prob: 0.1,
             reward_loss_weight: 0.05,
             done_loss_weight: 0.02,
-            done_pos_weight: 4.0,
+            done_pos_weight: 1.0,
+            aux_low_t_weighting: true,
         }
     }
 }
@@ -123,9 +151,12 @@ impl FlowObjectiveConfig {
                 return Err(WorldError::Invalid(format!("{name} must be finite and in [0.0, 1.0], got {p}")));
             }
         }
-        for (name, w) in
-            [("reward_loss_weight", self.reward_loss_weight), ("done_loss_weight", self.done_loss_weight)]
-        {
+        for (name, w) in [
+            ("l1_loss_weight", self.l1_loss_weight),
+            ("edge_loss_weight", self.edge_loss_weight),
+            ("reward_loss_weight", self.reward_loss_weight),
+            ("done_loss_weight", self.done_loss_weight),
+        ] {
             if !w.is_finite() || w < 0.0 {
                 return Err(WorldError::Invalid(format!("{name} must be finite and >= 0, got {w}")));
             }
@@ -359,8 +390,21 @@ impl FlowObjective {
                 pred.velocity.to_dtype(DType::F32)?
             };
             let diff = v_pred.sub(&v_target)?;
-            let weighted_diff = if cfg.x1_loss_weighting { diff.mul(&one_minus_t)? } else { diff };
-            let vel_loss = weighted_diff.square()?.mean_all()?;
+            let need_x1_err = cfg.x1_loss_weighting || cfg.l1_loss_weight > 0.0 || cfg.edge_loss_weight > 0.0;
+            let x1_err = if need_x1_err { Some(diff.mul(&one_minus_t)?) } else { None };
+            let mut vel_loss = if cfg.x1_loss_weighting {
+                x1_err.as_ref().expect("computed").square()?.mean_all()?
+            } else {
+                diff.square()?.mean_all()?
+            };
+            if cfg.l1_loss_weight > 0.0 {
+                let charb_l1 = charbonnier_mean(x1_err.as_ref().expect("computed"))?;
+                vel_loss = vel_loss.add(&charb_l1.mul_scalar(cfg.l1_loss_weight)?)?;
+            }
+            if cfg.edge_loss_weight > 0.0 && (h > 1 || w > 1) {
+                let edge_loss = spatial_gradient_mse(x1_err.as_ref().expect("computed"), h, w)?;
+                vel_loss = vel_loss.add(&edge_loss.mul_scalar(cfg.edge_loss_weight)?)?;
+            }
             let mut total = vel_loss.clone();
 
             let mut rew_loss_opt = None;
@@ -375,7 +419,12 @@ impl FlowObjective {
                     r_tgt.to_dtype(DType::F32)?.reshape([b, 1])?
                 };
                 let r_tgt_sym = symlog(&r_tgt_f32)?;
-                let r_loss = r_pred_f32.sub(&r_tgt_sym)?.square()?.mean_all()?;
+                let r_sq = r_pred_f32.sub(&r_tgt_sym)?.square()?;
+                let r_loss = if cfg.aux_low_t_weighting {
+                    r_sq.mul(&one_minus_t.reshape([b, 1])?)?.mean_all()?
+                } else {
+                    r_sq.mean_all()?
+                };
                 total = total.add(&r_loss.mul_scalar(cfg.reward_loss_weight)?)?;
                 rew_loss_opt = Some(r_loss);
             }
@@ -388,7 +437,12 @@ impl FlowObjective {
                     if d_logits.dtype() == DType::F32 { d_logits } else { d_logits.to_dtype(DType::F32)? };
                 let log_probs = d_logits_f32.log_softmax(-1)?;
                 let weighted_oh = build_binary_one_hot_weighted(d_tgt, b, cfg.done_pos_weight, device)?;
-                let ce = weighted_oh.mul(&log_probs)?.sum([1], false)?.neg()?.mean_all()?;
+                let per_sample_ce = weighted_oh.mul(&log_probs)?.sum([1], false)?.neg()?;
+                let ce = if cfg.aux_low_t_weighting {
+                    per_sample_ce.mul(&one_minus_t.reshape([b])?)?.mean_all()?
+                } else {
+                    per_sample_ce.mean_all()?
+                };
                 total = total.add(&ce.mul_scalar(cfg.done_loss_weight)?)?;
                 done_loss_opt = Some(ce);
             }
@@ -397,6 +451,38 @@ impl FlowObjective {
         })?;
         Ok((loss, memory_out))
     }
+}
+
+/// Zero-anchored smooth Charbonnier / Pseudo-Huber L1 loss `mean(sqrt(err^2 + 1e-4) - 1e-2)`.
+///
+/// Quadratic below `|err| ~ 0.01` (~1.27 RGB levels, preventing background chatter) and linear above,
+/// with exact `0.0` value at `err == 0`.
+fn charbonnier_mean(err: &Tensor) -> Result<Tensor> {
+    Ok(err.square()?.add_scalar(1e-4)?.sqrt()?.sub_scalar(1e-2)?.mean_all()?)
+}
+
+/// Edge-preserving spatial-gradient MSE loss on linear finite differences
+/// `dx(x1_hat) - dx(x1) == dx(x1_err)` and `dy(x1_hat) - dy(x1) == dy(x1_err)`.
+fn spatial_gradient_mse(x1_err: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+    let mut sum: Option<Tensor> = None;
+    let mut count = 0.0f32;
+    if w > 1 {
+        let dx = x1_err.narrow(3, 1, w - 1)?.sub(&x1_err.narrow(3, 0, w - 1)?)?;
+        let lx = dx.square()?.mean_all()?;
+        sum = Some(lx);
+        count += 1.0;
+    }
+    if h > 1 {
+        let dy = x1_err.narrow(2, 1, h - 1)?.sub(&x1_err.narrow(2, 0, h - 1)?)?;
+        let ly = dy.square()?.mean_all()?;
+        sum = Some(match sum {
+            Some(prev) => prev.add(&ly)?,
+            None => ly,
+        });
+        count += 1.0;
+    }
+    let total = sum.expect("checked h > 1 || w > 1");
+    Ok(if count > 1.0 { total.mul_scalar(1.0 / count)? } else { total })
 }
 
 fn to_device_f32(vals: &[f32], shape: impl Into<folo_core::Shape>, device: Device) -> Result<Tensor> {

@@ -849,3 +849,125 @@ fn action_history_conditioning_and_flow_objective_upgrades() {
         }
     }
 }
+
+#[test]
+fn multiscale_reward_done_aux_low_t_and_charbonnier_edge_loss() {
+    // 1. Validate new FlowObjectiveConfig bounds.
+    assert!(FlowObjectiveConfig { l1_loss_weight: -0.1, ..Default::default() }.validate().is_err());
+    assert!(FlowObjectiveConfig { edge_loss_weight: f32::NAN, ..Default::default() }.validate().is_err());
+
+    // 2. Spec 3 multi-scale RewardDoneHead taps both mid.res1 (2*c3) and full-res out_feat (2*c0) + cond.
+    let mut rng = Rng::seed(303);
+    let cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_reward_done(true);
+    let spec = WorldScale::TinyTest.spec();
+    let model = FlowWorldModel::new(cfg, &mut Rng::seed(13)).unwrap();
+    let shapes: std::collections::HashMap<String, Vec<usize>> =
+        model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor.dims().to_vec())).collect();
+    assert_eq!(
+        shapes.get("reward_done_head.fc1.weight").map(Vec::as_slice),
+        Some(&[spec.cond_dim, 2 * spec.channels[3] + 2 * spec.channels[0] + spec.cond_dim][..]),
+        "spec-3 RewardDoneHead must concatenate GAP+GMP(mid.res1) + GAP+GMP(out_feat) + cond"
+    );
+
+    // Perturb out_conv slightly so velocity + L1 + edge losses all backpropagate cleanly.
+    {
+        let _g = no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.starts_with("out_conv.") {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.05, &mut rng)).unwrap();
+            }
+        }
+    }
+
+    let x1 = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng);
+    let ctx = Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng);
+    let act = Tensor::from_slice(&[1u32, 2, 0, 3], [2, 2]).unwrap();
+    let rew = Tensor::from_slice(&[1.0f32, -1.0], [2]).unwrap();
+    let done = Tensor::from_slice(&[0u8, 1], [2]).unwrap();
+
+    // 3. aux_low_t_weighting damps reward & done losses by (1 - t) at high t while matching at t = 0.0.
+    let base_hi_t = FlowObjectiveConfig {
+        logit_normal_mean: 2.2,
+        logit_normal_std: 0.1,
+        t_zero_prob: 0.0,
+        l1_loss_weight: 0.0,
+        edge_loss_weight: 0.0,
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        reward_loss_weight: 1.0,
+        done_loss_weight: 1.0,
+        done_pos_weight: 1.0,
+        aux_low_t_weighting: false,
+        ..Default::default()
+    };
+    let obj_unweighted = FlowObjective::new(base_hi_t.clone()).unwrap();
+    let obj_low_t =
+        FlowObjective::new(FlowObjectiveConfig { aux_low_t_weighting: true, ..base_hi_t.clone() }).unwrap();
+    let l_unw = obj_unweighted
+        .compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(71))
+        .unwrap();
+    let l_lt =
+        obj_low_t.compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(71)).unwrap();
+    assert!(
+        l_lt.reward < l_unw.reward * 0.25 && l_lt.done < l_unw.done * 0.25,
+        "aux_low_t_weighting must strongly damp high-t (~0.9) aux losses (rew: {} vs {}, done: {} vs {})",
+        l_lt.reward,
+        l_unw.reward,
+        l_lt.done,
+        l_unw.done
+    );
+
+    let obj_t0_unw =
+        FlowObjective::new(FlowObjectiveConfig { t_zero_prob: 1.0, ..base_hi_t.clone() }).unwrap();
+    let obj_t0_lt = FlowObjective::new(FlowObjectiveConfig {
+        t_zero_prob: 1.0,
+        aux_low_t_weighting: true,
+        ..base_hi_t.clone()
+    })
+    .unwrap();
+    let lt0_unw = obj_t0_unw
+        .compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(72))
+        .unwrap();
+    let lt0_lt =
+        obj_t0_lt.compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(72)).unwrap();
+    assert!((lt0_lt.reward - lt0_unw.reward).abs() < 1e-6);
+    assert!((lt0_lt.done - lt0_unw.done).abs() < 1e-6);
+
+    // 4. Charbonnier L1 + spatial-gradient edge MSE strictly increase flow loss on non-zero x1_err
+    //    and produce finite gradients through every parameter.
+    let obj_mse_only = FlowObjective::new(FlowObjectiveConfig {
+        t_zero_prob: 1.0,
+        l1_loss_weight: 0.0,
+        edge_loss_weight: 0.0,
+        ..base_hi_t.clone()
+    })
+    .unwrap();
+    let obj_l1_edge = FlowObjective::new(FlowObjectiveConfig {
+        t_zero_prob: 1.0,
+        l1_loss_weight: 0.1,
+        edge_loss_weight: 0.2,
+        ..base_hi_t
+    })
+    .unwrap();
+    let l_mse = obj_mse_only.compute_loss(&model, &x1, &ctx, &act, None, None, &mut Rng::seed(73)).unwrap();
+    let l_full = obj_l1_edge
+        .compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(73))
+        .unwrap();
+    assert!(
+        l_full.velocity > l_mse.velocity,
+        "Charbonnier L1 + edge MSE must add positive loss on non-zero error ({} vs {})",
+        l_full.velocity,
+        l_mse.velocity
+    );
+    let grads = l_full.total.backward().unwrap();
+    for (name, p) in model.named_parameters() {
+        let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
+        assert!(f32s(g).iter().all(|v| v.is_finite()), "non-finite grad in {name}");
+    }
+}

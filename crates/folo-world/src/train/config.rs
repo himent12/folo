@@ -80,6 +80,14 @@ pub struct WorldTrainConfig {
     pub eval_horizon: usize,
     /// Worker threads for [`folo_data::world::SequenceLoader`] (`0` runs inline deterministically).
     pub loader_workers: usize,
+    /// Repeat factor (`>= 1`, default `4`, legacy serde default `1`) applied to terminal (`done == 1`)
+    /// training transitions when `model.predict_reward_done && train_ds.has_dones()`.
+    #[serde(default = "default_legacy_terminal_oversample")]
+    pub terminal_oversample: usize,
+    /// Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of replacing the most
+    /// recent context frame with a `no_grad` 1-step `t = 0` model prediction after warmup (Self-Forcing).
+    #[serde(default = "default_legacy_self_forcing_prob")]
+    pub self_forcing_prob: f32,
     /// Optional run directory for writing `weights/last.folo` and `weights/best.folo`.
     pub save_dir: Option<PathBuf>,
 }
@@ -88,6 +96,13 @@ fn default_bptt_steps() -> usize {
     1
 }
 
+fn default_legacy_terminal_oversample() -> usize {
+    1
+}
+
+fn default_legacy_self_forcing_prob() -> f32 {
+    0.0
+}
 impl Default for WorldTrainConfig {
     fn default() -> Self {
         Self {
@@ -115,6 +130,8 @@ impl Default for WorldTrainConfig {
             eval_episodes: 2,
             eval_horizon: 4,
             loader_workers: 0,
+            terminal_oversample: 4,
+            self_forcing_prob: 0.2,
             save_dir: None,
         }
     }
@@ -172,6 +189,15 @@ impl WorldTrainConfig {
             return Err(WorldError::Invalid(
                 "eval_episodes and eval_horizon must be >= 1 when eval_every > 0".into(),
             ));
+        }
+        if self.terminal_oversample == 0 {
+            return Err(WorldError::Invalid("terminal_oversample must be >= 1".into()));
+        }
+        if !self.self_forcing_prob.is_finite() || !(0.0..=1.0).contains(&self.self_forcing_prob) {
+            return Err(WorldError::Invalid(format!(
+                "self_forcing_prob must be finite and in [0.0, 1.0], got {}",
+                self.self_forcing_prob
+            )));
         }
         Ok(())
     }

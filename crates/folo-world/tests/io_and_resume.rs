@@ -17,9 +17,9 @@ use folo_nn::io::{FoloFile, ModelFile, TaskKind};
 use folo_test_support::TestDir;
 use folo_world::{
     FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WORLD_FORMAT_SPEC,
-    WORLD_FORMAT_SPEC_V1, WorldActionConfig, WorldModel, WorldModelConfig, WorldOptimizerChoice, WorldScale,
-    WorldTrainConfig, WorldTrainer, WorldWeightsMeta, export_world_f16, load_world_weights,
-    load_world_weights_from_bytes, save_world_weights, write_world_weights_to_bytes,
+    WORLD_FORMAT_SPEC_V1, WORLD_FORMAT_SPEC_V2, WorldActionConfig, WorldModel, WorldModelConfig,
+    WorldOptimizerChoice, WorldScale, WorldTrainConfig, WorldTrainer, WorldWeightsMeta, export_world_f16,
+    load_world_weights, load_world_weights_from_bytes, save_world_weights, write_world_weights_to_bytes,
 };
 
 fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
@@ -555,7 +555,10 @@ fn spec1_legacy_weights_load_and_legacy_flow_objective_serde() {
     let decoded: FlowObjectiveConfig = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(decoded.t_zero_prob, 0.0);
     assert!(!decoded.x1_loss_weighting);
+    assert_eq!(decoded.l1_loss_weight, 0.0);
+    assert_eq!(decoded.edge_loss_weight, 0.0);
     assert_eq!(decoded.done_pos_weight, 1.0);
+    assert!(!decoded.aux_low_t_weighting);
     assert_eq!(decoded.logit_normal_mean, 0.0);
     assert_eq!(decoded.context_noise_prob, 0.5);
 
@@ -564,18 +567,35 @@ fn spec1_legacy_weights_load_and_legacy_flow_objective_serde() {
     assert_eq!(partial_legacy.logit_normal_mean, 0.0);
     assert_eq!(partial_legacy.t_zero_prob, 0.0);
     assert!(!partial_legacy.x1_loss_weighting);
+    assert_eq!(partial_legacy.l1_loss_weight, 0.0);
+    assert_eq!(partial_legacy.edge_loss_weight, 0.0);
     assert_eq!(partial_legacy.context_noise_prob, 0.5);
     assert_eq!(partial_legacy.max_context_noise, 0.7);
     assert_eq!(partial_legacy.reward_loss_weight, 0.5);
     assert_eq!(partial_legacy.done_loss_weight, 0.5);
     assert_eq!(partial_legacy.done_pos_weight, 1.0);
+    assert!(!partial_legacy.aux_low_t_weighting);
+
+    // Legacy WorldTrainConfig JSON omitting `terminal_oversample` & `self_forcing_prob` decodes to (1, 0.0).
+    let legacy_train: WorldTrainConfig = serde_json::from_str(r#"{"epochs": 5}"#).unwrap();
+    assert_eq!(legacy_train.terminal_oversample, 1);
+    assert_eq!(legacy_train.self_forcing_prob, 0.0);
 
     let fresh = FlowObjectiveConfig::default();
-    assert_eq!(fresh.t_zero_prob, 0.15);
+    assert_eq!(fresh.t_zero_prob, 0.20);
     assert!(fresh.x1_loss_weighting);
-    assert_eq!(fresh.done_pos_weight, 4.0);
+    assert_eq!(fresh.l1_loss_weight, 0.10);
+    assert_eq!(fresh.edge_loss_weight, 0.20);
+    assert_eq!(fresh.done_pos_weight, 1.0);
+    assert!(fresh.aux_low_t_weighting);
 
-    // 5. End-to-end WorldTrainer::resume on a spec-1 checkpoint with legacy 0.5/0.5 reward/done weights.
+    let fresh_train = WorldTrainConfig::default();
+    assert_eq!(fresh_train.terminal_oversample, 4);
+    assert_eq!(fresh_train.self_forcing_prob, 0.20);
+    assert!(WorldTrainConfig { terminal_oversample: 0, ..fresh_train.clone() }.validate().is_err());
+    assert!(WorldTrainConfig { self_forcing_prob: 1.5, ..fresh_train }.validate().is_err());
+
+    // 5. End-to-end WorldTrainer::resume on BOTH spec-1 and spec-2 legacy checkpoints.
     let ds = synth_arena_dataset(2, 6, 71);
     let v1_train_cfg = WorldTrainConfig {
         model: WorldModelConfig::new(
@@ -594,6 +614,8 @@ fn spec1_legacy_weights_load_and_legacy_flow_objective_serde() {
         seed: 71,
         device: Device::Cpu,
         eval_every: 0,
+        terminal_oversample: 1,
+        self_forcing_prob: 0.0,
         ..WorldTrainConfig::default()
     };
     let v1_ckpt_path = dir.join("v1-ckpt.folo");
@@ -655,9 +677,119 @@ fn spec1_legacy_weights_load_and_legacy_flow_objective_serde() {
         )
         .unwrap();
     }
-    let mut resumed_v1 = WorldTrainer::resume(&v1_ckpt_path, v1_train_cfg, ds, None).unwrap();
+    let mut resumed_v1 = WorldTrainer::resume(&v1_ckpt_path, v1_train_cfg.clone(), ds.clone(), None).unwrap();
     assert_eq!(resumed_v1.model().format_spec(), WORLD_FORMAT_SPEC_V1);
     let summary = resumed_v1.train().unwrap();
     assert_eq!(summary.epochs_completed, 2);
     assert!(summary.final_train_loss.total.is_finite());
+
+    // 6. Spec-2 legacy model (action history + bottleneck-only GAP+GMP RewardDoneHead):
+    //    verify exact shapes, weights round-trip, RolloutEngine with action history, and WorldTrainer::resume.
+    let v2_nano_cfg =
+        WorldModelConfig::new(WorldScale::Nano, [32, 32], 4, WorldActionConfig::Discrete { num_actions: 9 })
+            .with_reward_done(true);
+    let v2_nano =
+        FlowWorldModel::new_for_spec(v2_nano_cfg.clone(), WORLD_FORMAT_SPEC_V2, &mut Rng::seed(21)).unwrap();
+    assert_eq!(v2_nano.format_spec(), WORLD_FORMAT_SPEC_V2);
+    assert!(v2_nano.supports_action_history(), "spec-2 models must keep action-history support");
+    let v2_shapes: std::collections::HashMap<String, Vec<usize>> =
+        v2_nano.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor.dims().to_vec())).collect();
+    assert_eq!(v2_shapes.get("in_conv.weight").map(Vec::as_slice), Some(&[64, 15, 3, 3][..]));
+    assert!(v2_shapes.contains_key("cond_embed.action.proj.weight"));
+    assert_eq!(
+        v2_shapes.get("reward_done_head.fc1.weight").map(Vec::as_slice),
+        Some(&[128, 2 * 192 + 128][..]),
+        "spec-2 RewardDoneHead must keep bottleneck-only GAP+GMP shape [cond_dim, 2*c3 + cond_dim]"
+    );
+
+    let v2_meta =
+        WorldWeightsMeta::new_with_spec(v2_nano_cfg, WORLD_FORMAT_SPEC_V2, OdeSolver::Euler, 2, None)
+            .unwrap();
+    let v2_bytes = write_world_weights_to_bytes(&v2_nano, &v2_meta, None).unwrap();
+    let (v2_loaded, v2_loaded_meta) = load_world_weights_from_bytes(v2_bytes).unwrap();
+    assert_eq!(v2_loaded_meta.spec, WORLD_FORMAT_SPEC_V2);
+    assert_eq!(v2_loaded.format_spec(), WORLD_FORMAT_SPEC_V2);
+    assert!(v2_loaded.supports_action_history());
+    assert_eq!(state_bits(&v2_loaded), state_bits(&v2_nano));
+    let mut v2_eng = RolloutEngine::new(v2_loaded, SampleConfig::new(OdeSolver::Euler, 1), 17).unwrap();
+    let f0 = folo_data::Image::new(32, 32, [30, 60, 90]);
+    let f1 = folo_data::Image::new(32, 32, [40, 70, 100]);
+    v2_eng.reset_frames_with_actions(&[f0, f1], &[Action::Discrete(1)], Some(17)).unwrap();
+    let v2_step = v2_eng.step(&Action::Discrete(2)).unwrap();
+    assert!(v2_step.frame_image().is_ok());
+    assert!(v2_step.reward().unwrap().is_some());
+    assert!(v2_step.done().unwrap().is_some());
+
+    // Spec-2 checkpoint resume (and rejection when terminal_oversample or self_forcing_prob mismatches).
+    let v2_ckpt_path = dir.join("v2-ckpt.folo");
+    {
+        let mut init_rng = Rng::seed(folo_data::mix_seed(&[v1_train_cfg.seed, 0x1717_0001]));
+        let v2_model =
+            FlowWorldModel::new_for_spec(v1_train_cfg.model.clone(), WORLD_FORMAT_SPEC_V2, &mut init_rng)
+                .unwrap();
+        let ema_shadow = v2_model.clone_structure(v1_train_cfg.seed.wrapping_add(1)).unwrap();
+        let ema = folo_nn::ModelEma::with_power(ema_shadow, &v2_model, v1_train_cfg.ema_power).unwrap();
+        let opt = v1_train_cfg.build_optimizer(&v2_model).unwrap();
+        let loader = folo_data::world::SequenceLoader::new(
+            ds.clone(),
+            folo_data::world::SequenceLoaderConfig {
+                batch_size: v1_train_cfg.batch_size,
+                context_len: v1_train_cfg.model.context_len,
+                rollout_len: 1,
+                size: v1_train_cfg.model.image_size,
+                u8_frames: false,
+                normalize: folo_data::world::FrameNormalize::NegOneToOne,
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sched = v1_train_cfg.build_schedule(loader.batches_per_epoch() as u64).unwrap();
+        let meta = WorldWeightsMeta::new_with_spec(
+            v1_train_cfg.model.clone(),
+            WORLD_FORMAT_SPEC_V2,
+            v1_train_cfg.sample.solver,
+            v1_train_cfg.sample.num_steps,
+            Some(ds.action_space.clone()),
+        )
+        .unwrap();
+        let rng_state = folo_nn::io::RngState {
+            seed: v1_train_cfg.seed,
+            streams: std::collections::BTreeMap::from([(
+                "flow".to_string(),
+                Rng::seed(folo_data::mix_seed(&[v1_train_cfg.seed, 0xF100_0001])),
+            )]),
+        };
+        let train_json = serde_json::to_value(&v1_train_cfg).unwrap();
+        folo_world::save_world_checkpoint(
+            &v2_ckpt_path,
+            &folo_world::WorldCheckpointParts {
+                model: &v2_model,
+                meta: &meta,
+                ema: Some(&ema),
+                optimizer: opt.as_ref(),
+                schedule: &sched,
+                scaler: None,
+                rng: &rng_state,
+                epoch: 1,
+                best: folo_nn::io::BestState::default(),
+                best_from_val: false,
+                train_config: &train_json,
+                metrics: None,
+            },
+        )
+        .unwrap();
+    }
+    let mut bad_os = v1_train_cfg.clone();
+    bad_os.terminal_oversample = 4;
+    assert!(WorldTrainer::resume(&v2_ckpt_path, bad_os, ds.clone(), None).is_err());
+    let mut bad_sf = v1_train_cfg.clone();
+    bad_sf.self_forcing_prob = 0.2;
+    assert!(WorldTrainer::resume(&v2_ckpt_path, bad_sf, ds.clone(), None).is_err());
+
+    let mut resumed_v2 = WorldTrainer::resume(&v2_ckpt_path, v1_train_cfg, ds, None).unwrap();
+    assert_eq!(resumed_v2.model().format_spec(), WORLD_FORMAT_SPEC_V2);
+    let summary_v2 = resumed_v2.train().unwrap();
+    assert_eq!(summary_v2.epochs_completed, 2);
+    assert!(summary_v2.final_train_loss.total.is_finite());
 }

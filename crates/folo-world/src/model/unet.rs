@@ -147,12 +147,15 @@ impl FlowWorldModel {
         Self::new_for_spec(config, crate::io::WORLD_FORMAT_SPEC, rng)
     }
 
-    /// Construct and validate a [`FlowWorldModel`] matching `.folo` world format `format_spec` (`1` or `2`).
+    /// Construct and validate a [`FlowWorldModel`] matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub fn new_for_spec(config: WorldModelConfig, format_spec: u32, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
-        if format_spec != crate::io::WORLD_FORMAT_SPEC_V1 && format_spec != crate::io::WORLD_FORMAT_SPEC {
+        if !matches!(
+            format_spec,
+            crate::io::WORLD_FORMAT_SPEC_V1 | crate::io::WORLD_FORMAT_SPEC_V2 | crate::io::WORLD_FORMAT_SPEC
+        ) {
             return Err(WorldError::Invalid(format!(
-                "unsupported FlowWorldModel format spec {format_spec} (supported: 1, {})",
+                "unsupported FlowWorldModel format spec {format_spec} (supported: 1, 2, {})",
                 crate::io::WORLD_FORMAT_SPEC
             )));
         }
@@ -225,12 +228,7 @@ impl FlowWorldModel {
         )?;
 
         let reward_done_head = if config.predict_reward_done {
-            Some(RewardDoneHead::new_with_max_pool(
-                mid_c,
-                cond_dim,
-                format_spec != crate::io::WORLD_FORMAT_SPEC_V1,
-                rng,
-            )?)
+            Some(RewardDoneHead::new_for_spec(mid_c, ch[0], cond_dim, format_spec, rng)?)
         } else {
             None
         };
@@ -254,7 +252,7 @@ impl FlowWorldModel {
         })
     }
 
-    /// `.folo` world format spec revision this model instance was constructed for (`1` or `2`).
+    /// `.folo` world format spec revision this model instance was constructed for (`1`, `2`, or `3`).
     pub const fn format_spec(&self) -> u32 {
         self.format_spec
     }
@@ -314,7 +312,7 @@ impl WorldModel for FlowWorldModel {
     }
 
     fn supports_action_history(&self) -> bool {
-        self.format_spec >= crate::io::WORLD_FORMAT_SPEC
+        self.format_spec >= crate::io::WORLD_FORMAT_SPEC_V2
     }
 
     fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
@@ -423,15 +421,8 @@ impl WorldModel for FlowWorldModel {
             }
             None => (mid1, None),
         };
-        let (reward, done_logits) = match &self.reward_done_head {
-            Some(head) => {
-                let (r, d) = head.forward(&mid1, &cond)?;
-                (Some(r), Some(d))
-            }
-            None => (None, None),
-        };
 
-        feat = mid1;
+        feat = mid1.clone();
         for attn in &self.mid_attn {
             feat = run_attn_block(attn, &self.rope2d, &feat, ckpt)?;
         }
@@ -451,6 +442,14 @@ impl WorldModel for FlowWorldModel {
 
         let feat = self.out_norm.forward(&feat)?;
         let feat = self.out_film.modulate_4d(&feat, &cond)?.gelu()?;
+        let (reward, done_logits) = match &self.reward_done_head {
+            Some(head) => {
+                let out_tap = (self.format_spec >= crate::io::WORLD_FORMAT_SPEC).then_some(&feat);
+                let (r, d) = head.forward(&mid1, out_tap, &cond)?;
+                (Some(r), Some(d))
+            }
+            None => (None, None),
+        };
         let delta = self.out_conv.forward(&feat)?;
 
         // Rectified-Flow x1-residual parameterization (JiT / DIAMOND-style pixel skip):

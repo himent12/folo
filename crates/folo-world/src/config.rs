@@ -96,7 +96,7 @@ impl WorldScale {
     }
 
     /// Exact architectural hyperparameters for this scale at a given `.folo` world format `spec`
-    /// (`1` = legacy `[32, 64, 128, 256]` Nano channels; `2` = current `[64, 96, 128, 192]` Nano channels).
+    /// (`1` = legacy `[32, 64, 128, 256]` Nano channels; `2`/`3` = `[64, 96, 128, 192]` Nano channels).
     pub const fn spec_for_format(self, format_spec: u32) -> WorldScaleSpec {
         match self {
             Self::TinyTest => WorldScaleSpec {

@@ -18,6 +18,7 @@ use folo_nn::io::{BestState, RngState};
 use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{EmaState, LrSchedule, ModelEma, Module};
 
+use super::batch::{apply_self_forcing, unpack_batch};
 use super::config::WorldTrainConfig;
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
@@ -172,8 +173,9 @@ impl WorldTrainer {
     /// Resume training bit-exactly from a saved `.folo` world checkpoint.
     ///
     /// Trajectory-defining settings (`model` architecture/action/size, `flow`, `optimizer`, `batch_size`,
-    /// `grad_accum_steps`, `bptt_steps`, `lr0`, `lrf`, `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`,
-    /// `use_ema`, `ema_power`, `amp`, `seed`) must match the saved checkpoint; runtime/output overrides (`epochs`,
+    /// `grad_accum_steps`, `bptt_steps`, `terminal_oversample`, `self_forcing_prob`, `lr0`, `lrf`,
+    /// `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`, `use_ema`, `ema_power`, `amp`, `seed`) must
+    /// match the saved checkpoint; runtime/output overrides (`epochs`,
     /// `device`, `save_dir`, `eval_every`, `eval_episodes`, `eval_horizon`, `sample`, `loader_workers`,
     /// `model.grad_checkpoint`) are permitted.
     pub fn resume(
@@ -576,13 +578,17 @@ impl WorldTrainer {
         batch: &SequenceBatch,
         loss_scale_factor: f32,
     ) -> Result<(WorldLoss, bool)> {
+        let can_self_force = self.cfg.bptt_steps == 1
+            && self.cfg.self_forcing_prob > 0.0
+            && batch.shape[1] >= self.cfg.model.context_len + 2
+            && self.optimizer.step_count() >= self.cfg.warmup_iters;
         let flow_rng = self
             .rng
             .streams
             .get_mut("flow")
             .ok_or_else(|| WorldError::Invalid("missing `flow` RNG stream".into()))?;
 
-        let (total_opt, loss, finite) = {
+        let (total_opt, loss, finite) = if self.cfg.bptt_steps > 1 {
             let _amp = self.cfg.amp.then(folo_core::autocast);
             super::memory::compute_bptt_microbatch(
                 &self.objective,
@@ -595,6 +601,35 @@ impl WorldTrainer {
                 self.cfg.device,
                 flow_rng,
             )?
+        } else {
+            let do_self_force = can_self_force && flow_rng.next_f32() < self.cfg.self_forcing_prob;
+            let ((x1, mut ctx, act, rew, done), sf_prev) = unpack_batch(
+                batch,
+                &self.cfg.model,
+                self.train_has_rewards,
+                self.train_has_dones,
+                do_self_force,
+                self.cfg.device,
+            )?;
+            if let Some(ref prev) = sf_prev {
+                ctx = apply_self_forcing(&self.model, &ctx, prev, self.cfg.amp, flow_rng)?;
+            }
+            let fl = {
+                let _amp = self.cfg.amp.then(folo_core::autocast);
+                self.objective.compute_loss(
+                    &self.model,
+                    &x1,
+                    &ctx,
+                    &act,
+                    rew.as_ref(),
+                    done.as_ref(),
+                    flow_rng,
+                )?
+            };
+            let loss =
+                WorldLoss { flow: fl.velocity, reward: fl.reward, done: fl.done, total: fl.total_value };
+            let ok = fl.total_value.is_finite();
+            (ok.then_some(fl.total), loss, ok)
         };
 
         let Some(total) = total_opt.filter(|_| finite) else {
@@ -676,9 +711,19 @@ impl WorldTrainer {
 }
 
 fn build_sequence_loader(ds: Arc<dyn WorldDataset>, cfg: &WorldTrainConfig) -> Result<SequenceLoader> {
+    let effective_oversample =
+        if cfg.model.predict_reward_done && ds.has_dones() { cfg.terminal_oversample } else { 1 };
+    // Request one extra preceding context frame when single-step Self-Forcing is enabled (`T = L + 2`)
+    // while keeping `rollout_len = 1` so 100% of episode-final terminal transitions (`c_last = n - 2`)
+    // remain included. Multi-step BPTT (`bptt_steps > 1`) uses `rollout_len = bptt_steps`.
+    let loader_context_len = if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 {
+        cfg.model.context_len + 1
+    } else {
+        cfg.model.context_len
+    };
     let lcfg = SequenceLoaderConfig {
         batch_size: cfg.batch_size,
-        context_len: cfg.model.context_len,
+        context_len: loader_context_len,
         rollout_len: cfg.bptt_steps,
         frame_stride: 1,
         size: cfg.model.image_size,
@@ -690,6 +735,7 @@ fn build_sequence_loader(ds: Arc<dyn WorldDataset>, cfg: &WorldTrainConfig) -> R
         shuffle: true,
         drop_last: false,
         seed: cfg.seed,
+        terminal_oversample: effective_oversample,
         ..SequenceLoaderConfig::default()
     };
     Ok(SequenceLoader::new(ds, lcfg)?)
@@ -763,6 +809,17 @@ fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfi
         return Err(WorldError::Invalid(
             "cannot resume: FlowObjectiveConfig does not match saved checkpoint".into(),
         ));
+    }
+    if saved.terminal_oversample != cur.terminal_oversample
+        || saved.self_forcing_prob.to_bits() != cur.self_forcing_prob.to_bits()
+    {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: terminal_oversample/self_forcing_prob ({}/{}) does not match saved checkpoint ({}/{})",
+            cur.terminal_oversample,
+            cur.self_forcing_prob,
+            saved.terminal_oversample,
+            saved.self_forcing_prob
+        )));
     }
     Ok(())
 }
