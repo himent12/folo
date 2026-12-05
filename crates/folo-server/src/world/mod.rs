@@ -27,7 +27,8 @@ use folo_api::{
 };
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::{OdeSolver, WorldError, WorldScale};
+use folo_world::{OdeSolver, WorldError, WorldScale, WorldVaeConfig};
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
@@ -37,6 +38,20 @@ use datasets::WorldDatasets;
 use models::WorldModels;
 use runs::WorldRuns;
 use sessions::WorldSessions;
+
+/// Request body for `POST /api/world/models`: registers/imports a standalone `.folo` world model
+/// (`folo.task = "world"`) or spatial VAE codec (`folo.task = "world-vae"`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterWorldModel {
+    /// Optional display name; defaults to the source `.folo` file stem.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Path to an existing `.folo` file on disk.
+    pub path: String,
+    /// Optional spatial VAE model id to associate with a standalone latent world model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vae_id: Option<String>,
+}
 
 /// Filter and pagination of `GET /api/world/datasets/{id}/episodes`.
 #[derive(Clone, Debug, Default)]
@@ -107,6 +122,8 @@ pub trait WorldStore: Send + Sync {
 
     /// Lists trained world models, newest first (`GET /api/world/models`).
     fn list_models(&self) -> Result<Vec<WorldModel>>;
+    /// Registers/imports a standalone world model or `world-vae` `.folo` file (`POST /api/world/models`).
+    fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel>;
     /// Returns one world model (`GET /api/world/models/{id}`).
     fn get_model(&self, id: &str) -> Result<WorldModel>;
     /// Evaluates a world model and caches the report (`POST /api/world/models/{id}/eval`).
@@ -156,6 +173,7 @@ impl Worlds {
         let datasets = Arc::new(WorldDatasets::open(root.clone()));
         let runs = WorldRuns::open_with_cloud(root.join("runs"), datasets.clone(), cloud);
         let models = Arc::new(WorldModels::open(root.join("models"), datasets.clone(), runs.clone()));
+        runs.attach_models(Arc::downgrade(&models));
         let sessions = Arc::new(WorldSessions::new(datasets.clone(), models.clone(), runs.clone()));
         Self { root, device: std::sync::RwLock::new("auto".into()), datasets, runs, models, sessions }
     }
@@ -246,6 +264,9 @@ impl WorldStore for Worlds {
 
     fn list_models(&self) -> Result<Vec<WorldModel>> {
         Ok(self.models.list())
+    }
+    fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> {
+        self.models.register(req)
     }
     fn get_model(&self, id: &str) -> Result<WorldModel> {
         self.models.get(id)
@@ -603,14 +624,12 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
         if vae_id.trim().is_empty() {
             return Err(err_invalid_config("vae_id: must not be empty when specified"));
         }
-        return Err(err_invalid_config(
-            "vae_id: latent VAE world training execution is not yet enabled on the server (lands in the follow-up latent server PR)",
-        ));
-    }
-    if c.flip_augment {
-        return Err(err_invalid_config(
-            "flip_augment: horizontal flip sequence augmentation is not yet enabled on the server",
-        ));
+        if c.compute.is_some() {
+            return Err(err_invalid_config(
+                "vae_id: cloud world training does not yet support uploading a local spatial VAE",
+            )
+            .hint("omit `compute` to train with a local `vae_id`, or omit `vae_id` for cloud runs"));
+        }
     }
     if let Some(ref compute) = c.compute {
         crate::cloud::check_limits(compute)?;
@@ -626,6 +645,25 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
         if c.device != "auto" && c.device != "cpu" && gpu_ord.is_none() {
             return Err(err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`"));
         }
+    }
+    Ok(())
+}
+
+/// Validates that pixel frame size `[w, h]` is divisible by `vae.downsample` and yields a latent grid
+/// `(w/ds, h/ds)` with both sides `>= 8` and divisible by `8` (`400 invalid_config`).
+pub fn validate_latent_size(size: [u32; 2], vae: &WorldVaeConfig) -> Result<()> {
+    let [w, h] = size;
+    let ds = vae.downsample as u32;
+    if ds == 0 || !w.is_multiple_of(ds) || !h.is_multiple_of(ds) {
+        return Err(err_invalid_config(format!(
+            "frame size {w}x{h} must be divisible by WorldVae downsample factor {ds}"
+        )));
+    }
+    let (lw, lh) = (w / ds, h / ds);
+    if lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8) {
+        return Err(err_invalid_config(format!(
+            "latent grid {lw}x{lh} (from {w}x{h} / {ds}) must be >= 8 and divisible by 8 in both dimensions"
+        )));
     }
     Ok(())
 }

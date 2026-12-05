@@ -383,9 +383,11 @@ pub(super) fn simulate_mock_run(
                 width: Some(cfg.resolved_size()[0]),
                 height: Some(cfg.resolved_size()[1]),
                 memory_channels: cfg.memory_channels,
-                latent_space: false,
+                latent_space: cfg.vae_id.is_some(),
             },
             env_name: ds.env_name,
+            is_vae: false,
+            vae_config: None,
         });
     }
     entry.broadcast(&WorldEvent::Status(MockRun::status_event(&st.run)));

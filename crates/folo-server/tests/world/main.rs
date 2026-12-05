@@ -4,6 +4,7 @@
 mod cloud_and_knobs;
 #[path = "../common/mod.rs"]
 mod common;
+mod latent_and_augment;
 mod regressions;
 
 use std::sync::Arc;

@@ -222,8 +222,9 @@ static TOOL_TABLE: [ToolDef; 54] = tool_table! {
     "world_models" [ro] terse_input::<WorldModelsArgs> => terse_output::<WorldModelsResult> =>
         "Lists trained world models or inspects one (`model_id`).";
     "world_session_open" [rw] world_session_open_input => terse_output::<WorldSessionOpenResult> =>
-        "Opens an interactive world rollout session (`model_id` + `init`), resets one \
-         (`reset_session_id`), or closes one (`close_session_id`); optional `include_image: true`.";
+        "Opens an interactive world rollout session (`model_id` or `run_id` + optional `checkpoint`: \
+         `best`/`last`, with `init`), resets one (`reset_session_id`), or closes one \
+         (`close_session_id`); optional `include_image: true`.";
     "world_step" [rw] terse_input::<WorldStepArgs> => terse_output::<WorldStepToolResult> =>
         "Advances an interactive world session by one or more steps of `action`, returning step, \
          reward, done, latency_ms, frame URI, and optional inline PNG (`include_image: true`).";

@@ -2,10 +2,12 @@
 //! simulated runs with live SSE streams, trained mock models, and live interactive sessions backed
 //! directly by the real built-in `arena` / `breakout` / `drive` environments.
 //!
-//! Files: `mod.rs` (`MockWorlds`, datasets, models, `WorldStore` impl), `runs.rs` (simulated runs,
-//! SSE broadcast, eval curves), and `sessions.rs` (live interactive `Environment` sessions and
-//! non-mutating counterfactual branching rollouts via `clone_box()`).
+//! Files: `mod.rs` (`MockWorlds`, datasets, `WorldStore` impl), `models.rs` (model catalog,
+//! registration, eval, export, weights, deletion), `runs.rs` (simulated runs, SSE broadcast, eval
+//! curves), and `sessions.rs` (live interactive `Environment` sessions and non-mutating
+//! counterfactual branching rollouts via `clone_box()`).
 
+mod models;
 mod runs;
 mod sessions;
 
@@ -13,38 +15,31 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime};
 
 use axum::http::StatusCode;
 use folo_api::{
     CreateWorldSession, ModelPrecision, RegisterWorldDataset, RunStatus, Split, SyntheticWorldDataset,
     WorldAction, WorldArch, WorldDataset, WorldDatasetFormat, WorldDatasetStats, WorldEnvInfo,
     WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary, WorldEvalReport, WorldEvalRequest, WorldEvent,
-    WorldExportFormat, WorldExportResult, WorldExportSpec, WorldModel, WorldOdeSolver, WorldResetRequest,
-    WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples, WorldSession,
-    WorldSplits, WorldStepRequest, WorldStepResponse, WorldTrainConfig,
+    WorldExportResult, WorldExportSpec, WorldModel, WorldOdeSolver, WorldResetRequest, WorldRolloutRequest,
+    WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples, WorldSession, WorldSplits,
+    WorldStepRequest, WorldStepResponse, WorldTrainConfig,
 };
-use folo_core::rng::Rng as CoreRng;
 use folo_data::world::{ActionSpace, EnvConfig, Policy, PolicyKind, ScriptedPolicy, create_env};
-use folo_world::{
-    FlowWorldModel, OdeSolver, WorldActionConfig, WorldModelConfig, WorldScale, WorldWeightsMeta,
-    write_world_weights_to_bytes,
-};
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
 use crate::index::requested_path;
-use crate::store::{ImageData, SseFrame, Weights, WeightsBody, WeightsFormat, weights_file_name};
-use crate::util::{fnv1a, mix64, rfc3339, slug, unique_id, unix_now};
+use crate::store::{ImageData, SseFrame, Weights};
+use crate::util::{fnv1a, mix64, rfc3339, unique_id, unix_now};
 use crate::world::datasets::open_world_checked;
 use crate::world::envs::{canonical_env, catalog};
-use crate::world::runs::world_run_model_id;
 use crate::world::{
-    WorldEpisodeQuery, WorldRunSseResync, WorldRunSseSubscription, WorldStore, action_space_to_api,
-    action_space_to_data, action_to_api, default_world_run_name, encode_png, err_dataset_not_found,
-    err_episode_not_found, err_invalid_config, err_invalid_dataset, err_model_not_found, err_run_active,
-    err_run_not_active, err_run_not_found, err_unknown_format, parse_solver, validate_synthetic_world_req,
-    validate_world_train_config, world_error,
+    RegisterWorldModel, WorldEpisodeQuery, WorldRunSseResync, WorldRunSseSubscription, WorldStore,
+    action_space_to_api, action_space_to_data, action_to_api, default_world_run_name, encode_png,
+    err_dataset_not_found, err_episode_not_found, err_invalid_config, err_invalid_dataset,
+    err_model_not_found, err_run_active, err_run_not_active, err_run_not_found, err_unknown_format,
+    validate_synthetic_world_req, validate_world_train_config,
 };
 
 use runs::{
@@ -195,6 +190,8 @@ impl MockDataset {
 pub(super) struct MockModelEntry {
     pub model: WorldModel,
     pub env_name: String,
+    pub is_vae: bool,
+    pub vae_config: Option<folo_world::WorldVaeConfig>,
 }
 
 /// Deterministic mock [`WorldStore`] implementation used by [`crate::MockStore`].
@@ -317,6 +314,8 @@ impl MockWorlds {
                     latent_space: false,
                 },
                 env_name: "arena".into(),
+                is_vae: false,
+                vae_config: None,
             },
             MockModelEntry {
                 model: WorldModel {
@@ -344,6 +343,8 @@ impl MockWorlds {
                     latent_space: false,
                 },
                 env_name: "breakout".into(),
+                is_vae: false,
+                vae_config: None,
             },
             MockModelEntry {
                 model: WorldModel {
@@ -371,6 +372,8 @@ impl MockWorlds {
                     latent_space: false,
                 },
                 env_name: "drive".into(),
+                is_vae: false,
+                vae_config: None,
             },
         ];
 
@@ -596,6 +599,26 @@ impl WorldStore for MockWorlds {
                 ds.meta.id
             )));
         }
+        if config.flip_augment {
+            let space = action_space_to_data(&ds.meta.action_space)?;
+            if folo_data::world::infer_flip_action_map(&space).is_none() {
+                return Err(err_invalid_config(
+                    "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
+                ));
+            }
+        }
+        if let Some(ref vae_id) = config.vae_id {
+            let vae = self.find_model(vae_id)?;
+            if !vae.is_vae {
+                return Err(err_invalid_config(format!(
+                    "vae_id '{vae_id}' refers to a world flow model, not a `{}` spatial VAE",
+                    folo_world::WORLD_VAE_TASK
+                )));
+            }
+            if let Some(ref vae_cfg) = vae.vae_config {
+                crate::world::validate_latent_size(config.resolved_size(), vae_cfg)?;
+            }
+        }
         if config.name.trim().is_empty() {
             config.name = default_world_run_name(&ds.meta.name, config.arch);
         }
@@ -756,10 +779,11 @@ impl WorldStore for MockWorlds {
     }
 
     fn list_models(&self) -> Result<Vec<WorldModel>> {
-        let mut out: Vec<WorldModel> =
-            self.models.read().unwrap_or_else(|p| p.into_inner()).iter().map(|m| m.model.clone()).collect();
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
-        Ok(out)
+        self.list_models_impl()
+    }
+
+    fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> {
+        self.register_model_impl(req)
     }
 
     fn get_model(&self, id: &str) -> Result<WorldModel> {
@@ -767,155 +791,19 @@ impl WorldStore for MockWorlds {
     }
 
     fn eval_model(&self, id: &str, req: WorldEvalRequest) -> Result<WorldEvalReport> {
-        if let Some(s) = req.solver {
-            parse_solver(s)?;
-        }
-        if let Some(n) = req.denoise_steps
-            && !(1..=128).contains(&n)
-        {
-            return Err(err_invalid_config("denoise_steps must be in 1..=128"));
-        }
-        if let Some(h) = req.rollout_horizon
-            && !(1..=64).contains(&h)
-        {
-            return Err(err_invalid_config("rollout_horizon must be in 1..=64"));
-        }
-        if let Some(ep) = req.episodes
-            && !(1..=1000).contains(&ep)
-        {
-            return Err(err_invalid_config("episodes must be in 1..=1000"));
-        }
-        let entry = self.find_model(id)?;
-        let ds_opt = if let Some(ref ds_id) = req.dataset_id {
-            Some(self.find_dataset(ds_id)?)
-        } else if let Some(ref ds_id) = entry.model.dataset_id {
-            self.find_dataset(ds_id).ok()
-        } else {
-            None
-        };
-        if let Some(ref ds) = ds_opt {
-            let target_split = req.split.unwrap_or(Split::Val);
-            if ds.episode_count(Some(target_split)) == 0 {
-                let err = err_invalid_dataset(format!(
-                    "split '{}' has no episodes to evaluate",
-                    match target_split {
-                        Split::Train => "train",
-                        Split::Val => "val",
-                        Split::Test => "test",
-                    }
-                ));
-                return Err(if target_split == Split::Val && ds.meta.splits.train > 0 {
-                    err.hint("pass `\"split\": \"train\"` to evaluate on the training split")
-                } else {
-                    err
-                });
-            }
-        }
-        let horizon = req.rollout_horizon.unwrap_or(4) as usize;
-        let report = mock_eval_report(MockEvalCurve {
-            psnr_1: 27.8,
-            ssim_1: 0.90,
-            delta_psnr: 4.2,
-            acs_acc: 0.92,
-            acs_div: 0.078,
-            has_reward: entry.model.predict_reward,
-            has_done: entry.model.predict_done,
-            horizon,
-        });
-        let mut models = self.models.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(m) = models.iter_mut().find(|m| m.model.id == id) {
-            m.model.eval = Some(report.clone());
-        }
-        Ok(report)
+        self.eval_model_impl(id, req)
     }
 
     fn export_model(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult> {
-        if spec.format == WorldExportFormat::Onnx {
-            return Err(Error::not_implemented("ONNX export for world models")
-                .hint("export `folo-f16` or `folo-f32` instead"));
-        }
-        let entry = self.find_model(id)?;
-        let (suffix, precision, factor) = match spec.format {
-            WorldExportFormat::FoloF16 => ("f16", ModelPrecision::F16, 2u64),
-            WorldExportFormat::FoloF32 => ("f32", ModelPrecision::F32, 4u64),
-            WorldExportFormat::Onnx => unreachable!(),
-        };
-        let bytes = entry.model.params * factor + 18_432;
-        let stem = slug(&entry.model.name, "world-model");
-        let id_slug = slug(&entry.model.id, "model");
-        let path = format!("mock://world/models/{stem}-{id_slug}-{suffix}.folo");
-        let mut models = self.models.write().unwrap_or_else(|p| p.into_inner());
-        let new_id = unique_id("wm", fnv1a(path.as_bytes()) ^ unix_now().to_bits(), |c| {
-            models.iter().any(|m| m.model.id == c)
-        });
-        let mut exported = entry.model.clone();
-        exported.id = new_id;
-        exported.name = format!("{}-{suffix}", entry.model.name);
-        exported.bytes = bytes;
-        exported.precision = Some(precision);
-        exported.run_id = None;
-        exported.created = rfc3339(unix_now());
-        models.push(MockModelEntry { model: exported, env_name: entry.env_name });
-        Ok(WorldExportResult { path, bytes, format: spec.format })
+        self.export_model_impl(id, spec)
     }
 
     fn model_weights(&self, id: &str) -> Result<Weights> {
-        let entry = self.find_model(id)?;
-        let bytes = {
-            let mut cache = self.weights_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(b) = cache.get(id) {
-                b.clone()
-            } else {
-                let action_space = action_space_to_data(&entry.model.action_space)?;
-                let action_cfg = WorldActionConfig::from_action_space(&action_space).map_err(world_error)?;
-                let cfg = WorldModelConfig::new(WorldScale::TinyTest, [32, 32], 2, action_cfg)
-                    .with_reward_done(entry.model.predict_reward || entry.model.predict_done);
-                let model = FlowWorldModel::new(cfg.clone(), &mut CoreRng::seed(0)).map_err(world_error)?;
-                let meta = WorldWeightsMeta::new(cfg, OdeSolver::Euler, 2, Some(action_space))
-                    .map_err(world_error)?;
-                let raw = write_world_weights_to_bytes(&model, &meta, None).map_err(world_error)?;
-                let b = axum::body::Bytes::from(raw);
-                cache.insert(id.to_string(), b.clone());
-                b
-            }
-        };
-        let len = bytes.len() as u64;
-        let etag = format!("\"{:016x}-{len:x}\"", fnv1a(&bytes));
-        Ok(Weights {
-            body: WeightsBody::Bytes(bytes),
-            len,
-            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_762_416_000),
-            etag,
-            file_name: weights_file_name(&entry.model.name, WeightsFormat::Stored),
-        })
+        self.model_weights_impl(id)
     }
 
     fn delete_model(&self, id: &str) -> Result<()> {
-        for r in self.runs.read().unwrap_or_else(|p| p.into_inner()).iter() {
-            let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.run.status.is_active()
-                && (world_run_model_id(&st.run.id, false) == id
-                    || world_run_model_id(&st.run.id, true) == id
-                    || st.run.model_id.as_deref() == Some(id))
-            {
-                return Err(err_run_active(&st.run.id));
-            }
-        }
-        let entry = self.find_model(id)?;
-        if let Some(ref run_id) = entry.model.run_id
-            && let Ok(r) = self.find_run(run_id)
-        {
-            let mut st = r.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.run.status.is_active() {
-                return Err(err_run_active(run_id));
-            }
-            if st.run.model_id.as_deref() == Some(id) {
-                st.run.model_id = None;
-            }
-        }
-        self.models.write().unwrap_or_else(|p| p.into_inner()).retain(|m| m.model.id != id);
-        self.weights_cache.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
-        Ok(())
+        self.delete_model_impl(id)
     }
 
     fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession> {

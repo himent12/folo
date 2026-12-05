@@ -1,28 +1,31 @@
 //! FIFO world training queue, worker thread, stop handling, and clean shutdown.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use folo_api::{LogLevel, RunStatus, WorldEvent, WorldRun, WorldTrainConfig};
-use folo_data::world::{LoadedWorldDataset, WorldDataset as DataWorldDataset};
+use folo_data::world::{LoadedWorldDataset, WorldDataset as DataWorldDataset, infer_flip_action_map};
 
 use crate::cloud::{self, WorldJob};
 use crate::engine;
 use crate::error::{Error, Result};
+use crate::index::write_atomic;
 use crate::util::{fnv1a, unique_id, unix_now};
 
 use super::super::{
-    default_world_run_name, err_invalid_dataset, err_run_not_active, err_run_not_found,
-    validate_world_train_config,
+    default_world_run_name, err_invalid_config, err_invalid_dataset, err_model_not_found, err_run_not_active,
+    err_run_not_found, validate_latent_size, validate_world_train_config,
 };
 use super::{INTERRUPTED, WorldRunEntry, WorldRunFile, WorldRuns, now, shutting_down};
 
 pub(super) struct QueuedWorldRun {
     pub(super) entry: Arc<WorldRunEntry>,
     pub(super) dataset: Arc<LoadedWorldDataset>,
+    pub(super) vae_path: Option<PathBuf>,
 }
 
 pub(super) struct Queue {
@@ -50,6 +53,25 @@ impl WorldRuns {
         if loaded.train.is_empty() {
             return Err(err_invalid_dataset(format!("world dataset '{}' has no training episodes", ds.id)));
         }
+        if config.flip_augment && infer_flip_action_map(&loaded.manifest.action_space).is_none() {
+            return Err(err_invalid_config(
+                "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
+            ));
+        }
+        let vae_snapshot_bytes = if let Some(ref vae_id) = config.vae_id {
+            let (path, vae_meta) = self.resolve_vae(vae_id)?;
+            validate_latent_size(config.resolved_size(), &vae_meta.vae)?;
+            let bytes = std::fs::read(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    err_model_not_found(vae_id)
+                } else {
+                    Error::io(format!("reading {}: {e}", path.display()))
+                }
+            })?;
+            Some(bytes)
+        } else {
+            None
+        };
         if config.name.trim().is_empty() {
             config.name = default_world_run_name(&ds.name, config.arch);
         }
@@ -182,18 +204,35 @@ impl WorldRuns {
             // Canonical lock order: list -> entry.state -> queue.
             let enqueue = {
                 let st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(err) = entry.persist_checked(&st) {
-                    Err(err)
+                let vae_path = if let Some(ref bytes) = vae_snapshot_bytes {
+                    let vae_dest = dir.join("weights").join("vae.folo");
+                    write_atomic(&vae_dest, bytes)
+                        .map_err(|e| Error::io(format!("snapshotting VAE to {}: {e}", vae_dest.display())))
+                        .map(|()| Some(vae_dest))
                 } else {
-                    let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-                    if q.shutdown {
-                        Err(shutting_down())
-                    } else {
-                        q.runs.push_back(QueuedWorldRun { entry: entry.clone(), dataset: loaded });
-                        let pos = q.runs.len() as u32;
-                        let mut out = st.file.run.clone();
-                        out.queue_position = Some(pos);
-                        Ok((pos, out))
+                    Ok(None)
+                };
+                match vae_path {
+                    Err(err) => Err(err),
+                    Ok(vae_path) => {
+                        if let Err(err) = entry.persist_checked(&st) {
+                            Err(err)
+                        } else {
+                            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+                            if q.shutdown {
+                                Err(shutting_down())
+                            } else {
+                                q.runs.push_back(QueuedWorldRun {
+                                    entry: entry.clone(),
+                                    dataset: loaded,
+                                    vae_path,
+                                });
+                                let pos = q.runs.len() as u32;
+                                let mut out = st.file.run.clone();
+                                out.queue_position = Some(pos);
+                                Ok((pos, out))
+                            }
+                        }
                     }
                 }
             };
@@ -255,7 +294,7 @@ impl WorldRuns {
                 }
             };
             if claimed {
-                self.execute_run(&item.entry, item.dataset);
+                self.execute_run(&item.entry, item.dataset, item.vae_path);
             }
             *self.active.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.idle.notify_all();

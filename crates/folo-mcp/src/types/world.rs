@@ -2,9 +2,9 @@
 //! Output schemas are rendered with `terse_output` (descriptions stripped), so only input `*Args` carry field docs.
 
 use folo_api::{
-    Optimizer, RunStatus, Split, WorldAction, WorldActionSpace, WorldArch, WorldBestEpoch, WorldDataset,
-    WorldDatasetFormat, WorldDatasetStats, WorldEnvInfo, WorldEpisodeSummary, WorldEpoch, WorldEvalReport,
-    WorldHorizonMetric, WorldModel, WorldOdeSolver, WorldRun, WorldRunSamples, WorldSession,
+    Compute, Optimizer, RunStatus, Split, WorldAction, WorldActionSpace, WorldArch, WorldBestEpoch,
+    WorldDataset, WorldDatasetFormat, WorldDatasetStats, WorldEnvInfo, WorldEpisodeSummary, WorldEpoch,
+    WorldEvalReport, WorldHorizonMetric, WorldModel, WorldOdeSolver, WorldRun, WorldRunSamples, WorldSession,
     WorldSessionInit, WorldSplits, WorldStep, WorldStepFrame,
 };
 use schemars::JsonSchema;
@@ -50,25 +50,29 @@ args_structs! {
     }
     /// `world_train`: start a world training run (`dataset_id`), or stop an active one (`stop_run_id`).
     WorldTrainArgs {
-        /// World dataset id to train on (required unless `stop_run_id` is set).
+        /// World dataset id (required unless `stop_run_id` is set).
         #[serde(default)] pub dataset_id: Option<String>,
-        /// Stop this active world training run instead of starting a new one.
+        /// Active run id to stop instead of starting a new run.
         #[serde(default)] pub stop_run_id: Option<String>,
-        /// Run name (defaults to `<dataset>-<arch>`).
+        /// Run name (default `<dataset>-<arch>`).
         #[serde(default)] pub name: Option<String>,
-        /// World model architecture (`folo-world-n`, `folo-world-s`, `folo-world-m`).
+        /// World arch (`folo-world-n`, `folo-world-s`, `folo-world-m`).
         #[serde(default)] pub arch: Option<WorldArch>,
-        /// Training epochs (1..=10000, default 50).
+        /// Epochs (1..=10000, default 50).
         #[serde(default)] #[schemars(range(min = 1, max = 10_000))] pub epochs: Option<u32>,
         /// Batch size (1..=1024, default 16).
         #[serde(default)] #[schemars(range(min = 1, max = 1024))] pub batch: Option<u32>,
-        /// Square frame size in pixels, multiple of 8 in 16..=512 (default 64).
-        #[serde(default)] #[schemars(range(min = 16, max = 512))] pub imgsz: Option<u32>,
-        /// Past context frames per transition (1..=16, default 4).
+        /// Square frame size, multiple of 8 in 8..=512 (default 64).
+        #[serde(default)] #[schemars(range(min = 8, max = 512))] pub imgsz: Option<u32>,
+        /// Frame width, multiple of 8 in 8..=512 (default `imgsz`).
+        #[serde(default)] #[schemars(range(min = 8, max = 512))] pub width: Option<u32>,
+        /// Frame height, multiple of 8 in 8..=512 (default `imgsz`).
+        #[serde(default)] #[schemars(range(min = 8, max = 512))] pub height: Option<u32>,
+        /// Context frames (1..=16, default 4).
         #[serde(default)] #[schemars(range(min = 1, max = 16))] pub context_frames: Option<u32>,
-        /// Validation rollout horizon (1..=64, default 8).
+        /// Val rollout horizon (1..=64, default 8).
         #[serde(default)] #[schemars(range(min = 1, max = 64))] pub rollout_horizon: Option<u32>,
-        /// Flow-matching ODE denoising steps (1..=128, default 4).
+        /// ODE denoising steps (1..=128, default 4).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
         /// ODE solver (`euler`, `midpoint`, `heun`).
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
@@ -76,17 +80,33 @@ args_structs! {
         #[serde(default)] pub lr0: Option<f32>,
         /// Optimizer (`auto`, `adamw`, `musgd`).
         #[serde(default)] pub optimizer: Option<Optimizer>,
-        /// Compute device (`auto`, `cpu`, `gpu:<n>`).
+        /// Device (`auto`, `cpu`, `gpu:<n>`).
         #[serde(default)] pub device: Option<String>,
-        /// Mixed-precision f16 training on GPU tensor cores (default false).
+        /// GPU f16 AMP training (default false).
         #[serde(default)] pub amp: Option<bool>,
         /// RNG seed (default 0).
         #[serde(default)] pub seed: Option<u64>,
-        /// Train an auxiliary scalar reward head (default false).
+        /// Train reward head (default false).
         #[serde(default)] pub predict_reward: Option<bool>,
-        /// Train an auxiliary terminal (`done`) head (default false).
+        /// Train done head (default false).
         #[serde(default)] pub predict_done: Option<bool>,
-        /// Wait for the run to reach a terminal state (up to `wait_seconds`, default 50 s).
+        /// Recurrent memory channels (0 off; 4 or multiple of groups in 4..=512).
+        #[serde(default)] #[schemars(range(min = 0, max = 512))] pub memory_channels: Option<u32>,
+        /// Truncated BPTT steps (1..=64, default 1).
+        #[serde(default)] #[schemars(range(min = 1, max = 64))] pub bptt_steps: Option<u32>,
+        /// Self-Forcing prob in 0..=1.
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub self_forcing_prob: Option<f32>,
+        /// Terminal transition oversample factor (1..=64).
+        #[serde(default)] #[schemars(range(min = 1, max = 64))] pub terminal_oversample: Option<u32>,
+        /// Cache episodes in RAM (default false).
+        #[serde(default)] pub cache_ram: Option<bool>,
+        /// Horizontal-flip augmentation when inferable (default false).
+        #[serde(default)] pub flip_augment: Option<bool>,
+        /// Registered `world-vae` id for latent training.
+        #[serde(default)] pub vae_id: Option<String>,
+        /// Cloud compute target; omit to train locally.
+        #[serde(default)] pub compute: Option<Compute>,
+        /// Wait until terminal state (up to `wait_seconds`, default 50 s).
         #[serde(default)] pub wait: Option<bool>,
         /// Seconds to wait when `wait: true` (1..=50, default 50).
         #[serde(default)] #[schemars(range(min = 1, max = 50))] pub wait_seconds: Option<u32>,
@@ -136,53 +156,57 @@ args_structs! {
         /// Page size when listing (1..=200, default 50).
         #[serde(default)] #[schemars(range(min = 1, max = 200))] pub limit: Option<u32>,
     }
-    /// `world_session_open`: open a new interactive world session, reset one (`reset_session_id`), or close one (`close_session_id`).
+    /// `world_session_open`: open (`model_id` or `run_id`), reset (`reset_session_id`), or close (`close_session_id`) a world session.
     WorldSessionOpenArgs {
-        /// World model id (required when opening a new session).
+        /// World model id (exclusive with `run_id`).
         #[serde(default)] pub model_id: Option<String>,
-        /// Initial context seed (`env_seed`, `dataset_frame`, or `frame_base64`). Required when opening; optional when resetting.
+        /// World run id to open from a live/completed checkpoint (exclusive with `model_id`).
+        #[serde(default)] pub run_id: Option<String>,
+        /// Run checkpoint (`best` or `last`, default `best`; `run_id` only).
+        #[serde(default)] pub checkpoint: Option<String>,
+        /// Initial context seed (`env_seed`, `dataset_frame`, `frame_base64`).
         #[serde(default)] pub init: Option<WorldSessionInit>,
-        /// Override ODE denoising steps (1..=128; open only).
+        /// Override ODE steps (1..=128; open only).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
         /// Override ODE solver (`euler`, `midpoint`, `heun`; open only).
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
-        /// RNG seed for sampling noise.
+        /// Sampling RNG seed.
         #[serde(default)] pub seed: Option<u64>,
-        /// Attach the current PNG frame as an MCP `image` content block.
+        /// Attach PNG frame as MCP image block.
         #[serde(default)] pub include_image: Option<bool>,
-        /// Reset this existing session instead of opening a new one.
+        /// Existing session id to reset.
         #[serde(default)] pub reset_session_id: Option<String>,
-        /// Close this existing session instead of opening a new one.
+        /// Existing session id to close.
         #[serde(default)] pub close_session_id: Option<String>,
     }
     /// `world_step`: advance an interactive world session with an action.
     WorldStepArgs {
-        /// Active world session id.
+        /// Active session id.
         pub session_id: String,
-        /// Action: 0-based discrete index or continuous float array.
+        /// Action: discrete index or continuous float array.
         pub action: WorldAction,
-        /// Consecutive steps to apply `action` (1..=64, default 1).
+        /// Consecutive steps (1..=64, default 1).
         #[serde(default)] #[schemars(range(min = 1, max = 64))] pub steps: Option<u32>,
-        /// Override ODE denoising steps (1..=128).
+        /// Override ODE steps (1..=128).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
         /// Override ODE solver (`euler`, `midpoint`, `heun`).
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
-        /// Attach the predicted PNG frame as an MCP `image` content block.
+        /// Attach PNG frame as MCP image block.
         #[serde(default)] pub include_image: bool,
     }
-    /// `world_rollout`: non-mutating counterfactual MPC lookahead branching multiple action sequences from a session's current state.
+    /// `world_rollout`: counterfactual MPC lookahead branching multiple action sequences from a session.
     WorldRolloutArgs {
-        /// Active world session id.
+        /// Active session id.
         pub session_id: String,
-        /// 1 to 16 candidate action sequences (each up to 64 steps, at most 256 total steps).
+        /// 1..16 candidate action sequences (<=64 steps each, <=256 total).
         pub branches: Vec<Vec<WorldAction>>,
-        /// Override ODE denoising steps (1..=128).
+        /// Override ODE steps (1..=128).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
         /// Override ODE solver (`euler`, `midpoint`, `heun`).
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
-        /// Optional shared RNG seed across branches for paired counterfactual comparisons.
+        /// Shared RNG seed across branches.
         #[serde(default)] pub seed: Option<u64>,
-        /// Attach the final predicted PNG frame of each non-empty branch as MCP `image` content blocks.
+        /// Attach final PNG frame per branch as MCP image blocks.
         #[serde(default)] pub include_images: bool,
     }
 }

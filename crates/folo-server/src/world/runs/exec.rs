@@ -1,18 +1,19 @@
 //! World trainer execution, trainer event handling, and validation rollout filmstrip generation.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use folo_api::{LogLevel, Optimizer, RunStatus, WorldBestEpoch, WorldEvent, WorldRunSamples, WorldSample};
 use folo_data::world::{
-    Action, ActionSpace, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, LoadedWorldDataset,
-    ResizeMode, WorldDataset as DataWorldDataset, WorldRamCache, psnr, resize_frame, world_ram_cache_bytes,
+    Action, ActionSpace, LoadedWorldDataset, ResizeMode, SequenceAugmentConfig,
+    WorldDataset as DataWorldDataset, infer_flip_action_map, psnr, resize_frame, world_ram_cache_bytes,
 };
 use folo_nn::Module;
 use folo_world::{
-    FlowObjectiveConfig, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig,
-    WorldOptimizerChoice, WorldScale, WorldTrainConfig as EngineTrainConfig, WorldTrainer,
-    load_world_weights_from_bytes,
+    FlowObjectiveConfig, LatentFlowWorldModel, RolloutEngine, SampleConfig, SpatialCodec, WorldActionConfig,
+    WorldModel, WorldModelConfig, WorldOptimizerChoice, WorldScale, WorldTrainConfig as EngineTrainConfig,
+    WorldTrainer, load_world_vae, load_world_weights_from_bytes,
 };
 
 use crate::engine;
@@ -20,12 +21,21 @@ use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::runs::append_line;
 
-use super::super::{parse_solver, render_filmstrip_png, world_error};
+use super::super::{
+    err_invalid_config, parse_solver, render_filmstrip_png, validate_latent_size, world_error,
+};
 use super::{MetricRecord, WorldRunEntry, WorldRuns, now};
 
 impl WorldRuns {
-    pub(super) fn execute_run(&self, entry: &Arc<WorldRunEntry>, loaded: Arc<LoadedWorldDataset>) {
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.train_inner(entry, loaded)));
+    pub(super) fn execute_run(
+        &self,
+        entry: &Arc<WorldRunEntry>,
+        loaded: Arc<LoadedWorldDataset>,
+        vae_path: Option<PathBuf>,
+    ) {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.train_inner(entry, loaded, vae_path)
+        }));
         let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
         st.claimed = false;
         match ran {
@@ -49,7 +59,12 @@ impl WorldRuns {
         }
     }
 
-    fn train_inner(&self, entry: &Arc<WorldRunEntry>, loaded: Arc<LoadedWorldDataset>) -> Result<bool> {
+    fn train_inner(
+        &self,
+        entry: &Arc<WorldRunEntry>,
+        loaded: Arc<LoadedWorldDataset>,
+        vae_path: Option<PathBuf>,
+    ) -> Result<bool> {
         let cfg = {
             let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
             if entry.stop.load(Ordering::Acquire) {
@@ -77,34 +92,58 @@ impl WorldRuns {
             WorldActionConfig::from_action_space(&loaded.manifest.action_space).map_err(world_error)?;
         let ctx_len = cfg.context_frames as usize;
         let target_size = cfg.resolved_size();
-        let model_cfg = WorldModelConfig::new(scale, target_size, ctx_len, action_cfg)
+        let mut model_cfg = WorldModelConfig::new(scale, target_size, ctx_len, action_cfg)
             .with_reward_done(cfg.predict_reward || cfg.predict_done)
             .with_memory_channels(cfg.memory_channels as usize);
         let sample_cfg = SampleConfig::new(solver, cfg.denoise_steps as usize);
 
-        let train_ds: Arc<dyn DataWorldDataset> = if cfg.cache_ram {
-            match RamCachedWorldDataset::build(&loaded.train, target_size, ResizeMode::default(), &entry.stop)
-            {
-                Ok(Some(cached)) => {
-                    let mb = world_ram_cache_bytes(&loaded.train, target_size) as f64 / (1024.0 * 1024.0);
-                    entry.log(
-                        LogLevel::Info,
-                        format!(
-                            "cached {} training episode(s) in RAM ({}x{}, {:.1} MiB)",
-                            loaded.train.len(),
-                            target_size[0],
-                            target_size[1],
-                            mb
-                        ),
-                    );
-                    Arc::new(cached)
-                }
-                Ok(None) => return Ok(true),
-                Err(e) => return Err(crate::index::data_error(e, &cfg.dataset_id)),
-            }
+        let augment = if cfg.flip_augment {
+            let map = infer_flip_action_map(&loaded.manifest.action_space).ok_or_else(|| {
+                err_invalid_config(
+                    "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
+                )
+            })?;
+            SequenceAugmentConfig { hsv: [0.0; 3], flip_lr: 0.5, flip_action_map: Some(map) }
         } else {
-            Arc::new(loaded.train.clone())
+            SequenceAugmentConfig::default()
         };
+
+        let run_vae = entry.dir.join("weights").join("vae.folo");
+        let effective_vae_path = if std::fs::symlink_metadata(&run_vae).is_ok_and(|m| m.file_type().is_file())
+        {
+            Some(run_vae)
+        } else if let Some(vp) = vae_path {
+            Some(vp)
+        } else if let Some(ref vae_id) = cfg.vae_id {
+            Some(self.resolve_vae(vae_id)?.0)
+        } else {
+            None
+        };
+
+        let loaded_vae = if let Some(ref vp) = effective_vae_path {
+            let (vae, vae_meta) = load_world_vae(vp).map_err(world_error)?;
+            validate_latent_size(target_size, &vae_meta.vae)?;
+            model_cfg = model_cfg.with_latent_channels(vae.latent_channels());
+            Some((vae, vae_meta))
+        } else {
+            None
+        };
+
+        let train_ds: Arc<dyn DataWorldDataset> = Arc::new(loaded.train.clone());
+        if cfg.cache_ram && loaded_vae.is_none() {
+            let mb = world_ram_cache_bytes(&loaded.train, target_size) as f64 / (1024.0 * 1024.0);
+            entry.log(
+                LogLevel::Info,
+                format!(
+                    "caching {} training episode(s) in RAM ({}x{}, {:.1} MiB)",
+                    loaded.train.len(),
+                    target_size[0],
+                    target_size[1],
+                    mb
+                ),
+            );
+        }
+
         let max_val_len = (0..loaded.val.len()).map(|i| loaded.val.episode_len(i)).max().unwrap_or(0);
         let val_horizon = (cfg.rollout_horizon as usize).min(max_val_len.saturating_sub(ctx_len));
         let val_split_arc: Option<Arc<folo_data::world::WorldSplitDataset>> =
@@ -134,6 +173,8 @@ impl WorldRuns {
             eval_episodes: loaded.val.len().clamp(1, 2),
             eval_horizon: val_horizon.max(1),
             loader_workers: 0,
+            cache_ram: cfg.cache_ram,
+            augment,
             save_dir: Some(entry.dir.clone()),
             ..EngineTrainConfig::default()
         };
@@ -146,11 +187,17 @@ impl WorldRuns {
 
         let extras = {
             let mut parts = Vec::new();
+            if let Some((_, ref vmeta)) = loaded_vae {
+                parts.push(format!("latent=d{}c{}", vmeta.vae.downsample, vmeta.vae.latent_channels));
+            }
             if cfg.memory_channels > 0 {
                 parts.push(format!("mem={}", cfg.memory_channels));
             }
             if cfg.bptt_steps > 1 {
                 parts.push(format!("bptt={}", cfg.bptt_steps));
+            }
+            if cfg.flip_augment {
+                parts.push("flip_augment".to_string());
             }
             if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) }
         };
@@ -170,24 +217,30 @@ impl WorldRuns {
 
         let entry_cb = entry.clone();
         let val_for_samples = val_split_arc.clone();
+        let vae_for_samples = effective_vae_path.clone();
         let total_epochs = cfg.epochs;
         let run_seed = cfg.seed;
-        let mut trainer = WorldTrainer::new(engine_cfg, train_ds, val_ds)
-            .map_err(world_error)?
-            .with_stop_flag(entry.stop.clone())
-            .with_event_callback(move |ev| {
-                handle_trainer_event(
-                    &entry_cb,
-                    ev,
-                    val_for_samples.as_deref(),
-                    sample_cfg,
-                    val_horizon,
-                    total_epochs,
-                    run_seed,
-                    device,
-                );
-            });
+        let trainer = match loaded_vae {
+            Some((vae, _)) => WorldTrainer::new_latent(engine_cfg, vae, train_ds, val_ds),
+            None => WorldTrainer::new(engine_cfg, train_ds, val_ds),
+        }
+        .map_err(world_error)?
+        .with_stop_flag(entry.stop.clone())
+        .with_event_callback(move |ev| {
+            handle_trainer_event(
+                &entry_cb,
+                ev,
+                val_for_samples.as_deref(),
+                vae_for_samples.as_deref(),
+                sample_cfg,
+                val_horizon,
+                total_epochs,
+                run_seed,
+                device,
+            );
+        });
 
+        let mut trainer = trainer;
         let summary = trainer.train().map_err(world_error)?;
         if !device.is_cpu() {
             engine::release_gpu_memory(device);
@@ -212,6 +265,7 @@ fn handle_trainer_event(
     entry: &Arc<WorldRunEntry>,
     ev: WorldEvent,
     val_ds: Option<&folo_data::world::WorldSplitDataset>,
+    vae_path: Option<&Path>,
     sample_cfg: SampleConfig,
     val_horizon: usize,
     total_epochs: u32,
@@ -267,15 +321,18 @@ fn handle_trainer_event(
 
     if let Some(ep) = epoch_for_sample
         && let Some(vds) = val_ds
-        && let Err(err) = generate_epoch_sample(entry, vds, ep, sample_cfg, val_horizon, run_seed, device)
+        && let Err(err) =
+            generate_epoch_sample(entry, vds, vae_path, ep, sample_cfg, val_horizon, run_seed, device)
     {
         tracing::warn!("generating world sample for {} epoch {ep}: {err}", entry.id);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_epoch_sample(
     entry: &Arc<WorldRunEntry>,
     val_ds: &folo_data::world::WorldSplitDataset,
+    vae_path: Option<&Path>,
     epoch: u32,
     sample_cfg: SampleConfig,
     val_horizon: usize,
@@ -293,12 +350,48 @@ fn generate_epoch_sample(
     };
     let bytes = std::fs::read(&weights_path)
         .map_err(|e| Error::io(format!("reading {}: {e}", weights_path.display())))?;
-    let (mut model, _meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
-    if !device.is_cpu() {
-        model.to_device(device).map_err(engine::nn_error)?;
+    let (mut model, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
+    let seed = run_seed ^ epoch as u64;
+
+    if meta.model.latent_space {
+        let local_vae = wdir.join("vae.folo");
+        let vp = if std::fs::symlink_metadata(&local_vae).is_ok_and(|m| m.file_type().is_file()) {
+            local_vae.as_path()
+        } else {
+            vae_path.ok_or_else(|| {
+                Error::internal(format!("latent run {} missing vae_path for epoch sample", entry.id))
+            })?
+        };
+        let (mut vae, _) = load_world_vae(vp).map_err(world_error)?;
+        if vae.weight_dtype() != model.weight_dtype() {
+            vae.to_dtype(model.weight_dtype()).map_err(engine::nn_error)?;
+        }
+        if !device.is_cpu() {
+            model.to_device(device).map_err(engine::nn_error)?;
+            vae.to_device(device).map_err(engine::nn_error)?;
+        }
+        let latent = LatentFlowWorldModel::new(model, vae).map_err(world_error)?;
+        let mut rollout = RolloutEngine::new(latent, sample_cfg, seed).map_err(world_error)?;
+        write_epoch_sample(entry, val_ds, epoch, val_horizon, seed, &mut rollout)
+    } else {
+        if !device.is_cpu() {
+            model.to_device(device).map_err(engine::nn_error)?;
+        }
+        let mut rollout = RolloutEngine::new(model, sample_cfg, seed).map_err(world_error)?;
+        write_epoch_sample(entry, val_ds, epoch, val_horizon, seed, &mut rollout)
     }
-    let ctx_len = model.config().context_len;
-    let target_size = model.config().image_size;
+}
+
+fn write_epoch_sample<W: WorldModel>(
+    entry: &Arc<WorldRunEntry>,
+    val_ds: &folo_data::world::WorldSplitDataset,
+    epoch: u32,
+    val_horizon: usize,
+    seed: u64,
+    engine: &mut RolloutEngine<W>,
+) -> Result<()> {
+    let ctx_len = engine.model().config().context_len;
+    let target_size = engine.model().config().image_size;
     let horizon = val_horizon.clamp(1, 4);
 
     let Some(ep_idx) = (0..val_ds.len()).find(|&i| val_ds.episode_len(i) >= ctx_len + horizon) else {
@@ -322,10 +415,7 @@ fn generate_epoch_sample(
         ctx_actions.push(act);
     }
 
-    let mut engine = RolloutEngine::new(model, sample_cfg, run_seed ^ epoch as u64).map_err(world_error)?;
-    engine
-        .reset_frames_with_actions(&ctx_frames, &ctx_actions, Some(run_seed ^ epoch as u64))
-        .map_err(world_error)?;
+    engine.reset_frames_with_actions(&ctx_frames, &ctx_actions, Some(seed)).map_err(world_error)?;
 
     let mut gt_frames = Vec::with_capacity(horizon);
     let mut pred_frames = Vec::with_capacity(horizon);
@@ -376,100 +466,4 @@ fn generate_epoch_sample(
 
 fn fit_img(img: folo_data::Image, size: [u32; 2]) -> folo_data::Image {
     if [img.width, img.height] == size { img } else { resize_frame(&img, size, ResizeMode::default()) }
-}
-
-/// Resized in-memory training split backed by a [`WorldRamCache`] process-wide 80% RAM reservation.
-struct RamCachedWorldDataset {
-    inner: InMemoryWorldDataset,
-    _reservation: WorldRamCache,
-}
-
-impl RamCachedWorldDataset {
-    fn build(
-        src: &dyn DataWorldDataset,
-        size: [u32; 2],
-        mode: ResizeMode,
-        stop: &AtomicBool,
-    ) -> folo_data::Result<Option<Self>> {
-        let reservation = WorldRamCache::new(src, size, mode)?;
-        let mut episodes = Vec::with_capacity(src.len());
-        for ep in 0..src.len() {
-            if stop.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            let n = src.episode_len(ep);
-            let mut frames = Vec::with_capacity(n);
-            for f in 0..n {
-                let img = src.get_frame(ep, f)?;
-                frames.push(if [img.width, img.height] == size {
-                    img
-                } else {
-                    resize_frame(&img, size, mode)
-                });
-            }
-            let transitions = src.get_transitions(ep)?;
-            let meta_json = src.get_meta_json(ep)?;
-            episodes.push(InMemoryEpisode {
-                id: src.episode_id(ep).to_string(),
-                frames,
-                transitions,
-                meta_json,
-            });
-        }
-        let inner = InMemoryWorldDataset {
-            split: src.split(),
-            action_space: src.action_space().clone(),
-            fps: src.fps(),
-            resolution: size,
-            has_rewards: src.has_rewards(),
-            has_dones: src.has_dones(),
-            episodes,
-        };
-        Ok(Some(Self { inner, _reservation: reservation }))
-    }
-}
-
-impl DataWorldDataset for RamCachedWorldDataset {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn split(&self) -> folo_data::Split {
-        self.inner.split()
-    }
-    fn action_space(&self) -> &ActionSpace {
-        self.inner.action_space()
-    }
-    fn fps(&self) -> f32 {
-        self.inner.fps()
-    }
-    fn resolution(&self) -> [u32; 2] {
-        self.inner.resolution()
-    }
-    fn has_rewards(&self) -> bool {
-        self.inner.has_rewards()
-    }
-    fn has_dones(&self) -> bool {
-        self.inner.has_dones()
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        self.inner.episode_len(ep)
-    }
-    fn episode_id(&self, ep: usize) -> &str {
-        self.inner.episode_id(ep)
-    }
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        self.inner.episode_resolution(ep)
-    }
-    fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<folo_data::Image> {
-        self.inner.get_frame(ep, frame)
-    }
-    fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
-        self.inner.get_raw_rgb24(ep, frame)
-    }
-    fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
-        self.inner.get_transitions(ep)
-    }
-    fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
-        self.inner.get_meta_json(ep)
-    }
 }

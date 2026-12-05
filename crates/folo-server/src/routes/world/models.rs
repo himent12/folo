@@ -10,13 +10,18 @@ use folo_api::{WorldEvalReport, WorldEvalRequest, WorldExportResult, WorldExport
 
 use crate::AppState;
 use crate::error::{ApiPath, Result};
-use crate::routes::{Path1, St, blocking, json, serve_weights};
+use crate::routes::{Path1, St, blocking, created, json, serve_weights};
+use crate::world::RegisterWorldModel;
 
 use super::WorldJson;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/models", get(handler!(json | s | Ok(WorldModelList { models: s.worlds()?.list_models()? }))))
+        .route(
+            "/models",
+            get(handler!(json | s | Ok(WorldModelList { models: s.worlds()?.list_models()? })))
+                .post(register_model),
+        )
         .route(
             "/models/{id}",
             get(handler!(json | s, id | s.worlds()?.get_model(id)))
@@ -25,6 +30,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/models/{id}/eval", post(eval_model))
         .route("/models/{id}/export", post(export_model))
         .route("/models/{id}/weights", get(model_weights))
+}
+
+async fn register_model(State(st): St, WorldJson(r): WorldJson<RegisterWorldModel>) -> Result<Response> {
+    created(&st, move |s| s.worlds()?.register_model(r)).await
 }
 
 async fn eval_model(
