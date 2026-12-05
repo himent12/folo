@@ -325,12 +325,19 @@ impl WorldState {
         }
     }
 
-    /// Returns the currently selected model, falling back to the first available model.
+    /// Returns the currently selected runnable world model (excluding registered VAE codecs),
+    /// falling back to the first runnable model.
     pub fn active_model(&self) -> Option<&WorldModel> {
         let models = &self.models.ready()?.models;
         self.selected_model_id
             .as_deref()
-            .and_then(|id| models.iter().find(|m| m.id == id))
-            .or_else(|| models.first())
+            .and_then(|id| models.iter().find(|m| m.id == id && !is_world_vae(m)))
+            .or_else(|| models.iter().find(|m| !is_world_vae(m)))
     }
+}
+
+/// True when a catalog entry is a registered `world-vae` spatial codec rather than a runnable
+/// world flow model (`folo-server` marks VAE entries with `imgsz == 0`).
+pub fn is_world_vae(m: &WorldModel) -> bool {
+    m.imgsz == 0
 }

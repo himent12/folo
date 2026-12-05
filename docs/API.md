@@ -1505,7 +1505,7 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 **Interactive sessions**
 - `POST /api/world/sessions` body `CreateWorldSession` (`{ "model_id"?, "run_id"?, "checkpoint"?: "best|last", "init": WorldSessionInit, "denoise_steps"?, "solver"?, "seed"?: 0, "format"?: "url|base64|none" }`)
   → `201 WorldSession` (`409 world_session_limit` when the server's concurrent session cap is reached).
-  Specify either `model_id` (a trained model) **or** `run_id` (with optional `checkpoint`: `"best"` or `"last"`, default `"best"`, for mid-run or completed checkpoint testing — returns `404 world_model_not_found` before a checkpoint exists on disk). `WorldSession` reports rectangular `width` / `height`, `memory_channels`, and `latent_space`.
+  Specify either `model_id` (a trained model) **or** `run_id` (with optional `checkpoint`: `"best"` or `"last"` — omitting `checkpoint` tries `"best"` and falls back to `"last"` — for mid-run or completed checkpoint testing; returns `404 world_model_not_found` before a checkpoint exists on disk). `WorldSession` reports rectangular `width` / `height`, `memory_channels`, and `latent_space`.
   `WorldSessionInit` is `{ "kind": "env_seed", "env", "seed"?: 0 }`, `{ "kind": "dataset_frame", "dataset_id", "episode_id", "frame"?: 0 }`,
   or `{ "kind": "frame_base64", "png_base64" }`.
 - `GET /api/world/sessions/{id}` → `WorldSession`; `404 world_session_not_found`.

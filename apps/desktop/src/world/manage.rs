@@ -363,7 +363,7 @@ impl FoloApp {
         };
 
         let vae_text = f.vae_id.read(cx).text().trim().to_string();
-        let vae_id = (!vae_text.is_empty()).then_some(vae_text);
+        let vae_id = (!is_cloud && !vae_text.is_empty()).then_some(vae_text);
         f.submitting = true;
         f.error = None;
         let seq = f.seq;

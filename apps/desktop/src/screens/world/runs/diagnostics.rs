@@ -264,12 +264,13 @@ impl FoloApp {
             let latest_txt =
                 rollout.last().map_or_else(|| "–".into(), |h| format!("{:.3} @ +{}", h.ssim, h.horizon));
             let chart: AnyElement = if ssim_pts.len() >= 2 {
+                let min_ssim = ssim_pts.iter().map(|&(_, y)| y).fold(0.0f32, f32::min).max(-1.0);
                 let mut spec = LineChart::new(
                     format!("world-rollout-ssim-{run_id}"),
                     vec![Series::new("SSIM", t.chart_series[1], Arc::new(ssim_pts)).area().width(1.75)],
                 );
                 spec.x_range = Some((1.0, max_h));
-                spec.y_range = Some((0.0, 1.0));
+                spec.y_range = Some((min_ssim, 1.0));
                 spec.x_int = true;
                 spec.x_fmt = horizon_tick;
                 spec.x_name = "horizon";

@@ -110,7 +110,32 @@ impl FoloApp {
             text_box(t, self, width_input, width_invalid, tsize::CONTROL_MD, window, cx).w(px(72.));
         let height_box =
             text_box(t, self, height_input, height_invalid, tsize::CONTROL_MD, window, cx).w(px(72.));
-        let vae_box = text_box(t, self, vae_input, false, tsize::CONTROL_MD, window, cx).w(px(300.));
+        let vae_control: AnyElement = if is_cloud {
+            div()
+                .h(px(tsize::CONTROL_MD))
+                .flex()
+                .items_center()
+                .child(sm(t.text_tertiary, "Local only (cloud runs train in pixel space)"))
+                .into_any_element()
+        } else {
+            let vae_ids: Vec<String> = self
+                .world
+                .models
+                .ready()
+                .map(|l| {
+                    l.models.iter().filter(|m| crate::world::is_world_vae(m)).map(|m| m.id.clone()).collect()
+                })
+                .unwrap_or_default();
+            let box_el = text_box(t, self, vae_input, false, tsize::CONTROL_MD, window, cx).w(px(300.));
+            if vae_ids.is_empty() {
+                box_el.into_any_element()
+            } else {
+                vstack(space::S_1)
+                    .child(box_el)
+                    .child(sm(t.text_tertiary, format!("Registered VAEs: {}", vae_ids.join(", "))))
+                    .into_any_element()
+            }
+        };
 
         let amp_switch: AnyElement = if amp_available {
             self.switch(
@@ -312,7 +337,7 @@ impl FoloApp {
                         .child(world_field(t, "RAM Cache", cache_ram_ctl))
                         .child(world_field(t, "Flip Augment", flip_aug_ctl))
                         .child(world_field(t, "Mixed Precision", amp_control))
-                        .child(world_field(t, "Spatial VAE (vae_id)", vae_box)),
+                        .child(world_field(t, "Spatial VAE (vae_id)", vae_control)),
                 )
                 .children(compute_section)
                 .into_any_element(),

@@ -141,7 +141,8 @@ fn world_new_run_wxh_sota_controls_vae_and_cloud_compute_submission() {
     assert!(api.created_runs.lock().unwrap().is_empty(), "invalid width must not submit");
     assert!(h.read(|t| t.world.new_run_form.as_ref().unwrap().width_invalid));
 
-    // Apply rectangular 128×72 preset + SOTA knobs + VAE + cloud compute target.
+    // Apply rectangular 128×72 preset + SOTA knobs + cloud compute target (VAE is local-only,
+    // so any stale VAE text must be omitted when submitting a cloud run).
     h.drive_settle(|t, _, cx| {
         t.world_apply_size_preset(128, 72, cx);
         let f = t.world.new_run_form.as_mut().unwrap();
@@ -177,7 +178,7 @@ fn world_new_run_wxh_sota_controls_vae_and_cloud_compute_submission() {
     assert_eq!(cfg.terminal_oversample, Some(4));
     assert!(cfg.cache_ram);
     assert!(cfg.flip_augment);
-    assert_eq!(cfg.vae_id.as_deref(), Some("vae_wide_128"));
+    assert_eq!(cfg.vae_id, None, "cloud world runs must omit local-only vae_id");
     let compute = cfg.compute.as_ref().expect("cloud compute attached");
     assert_eq!(compute.max_hours, 6.0);
     assert_eq!(cfg.device, "auto");
@@ -205,6 +206,18 @@ fn world_new_run_wxh_sota_controls_vae_and_cloud_compute_submission() {
         stopped.has_checkpoint && stopped.has_best,
         "stopped cloud world run should expose checkpoints for Playground testing"
     );
+
+    // Local run with Spatial VAE submits vae_id without cloud compute.
+    h.activate_settle("world-run-new-open");
+    h.drive_settle(|t, _, cx| {
+        let f = t.world.new_run_form.as_mut().unwrap();
+        let vae = f.vae_id.clone();
+        t.set_text(&vae, "vae_wide_128", cx);
+    });
+    h.activate_settle("world-run-submit");
+    let local_cfg = api.created_runs.lock().unwrap().pop().expect("submitted local VAE run config");
+    assert_eq!(local_cfg.vae_id.as_deref(), Some("vae_wide_128"));
+    assert!(local_cfg.compute.is_none());
 }
 
 #[test]

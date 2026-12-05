@@ -12,6 +12,7 @@ use crate::screens::{loading_rows, th};
 use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
+use crate::world::is_world_vae;
 
 use super::{
     action_space_summary, fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_table_head,
@@ -124,6 +125,7 @@ impl FoloApp {
                 let rows: Vec<AnyElement> = models
                     .into_iter()
                     .map(|m| {
+                        let is_vae = is_world_vae(&m);
                         let is_sel = selected_id.as_deref() == Some(m.id.as_str());
                         let evaluating = eval_loading.iter().any(|id| id == &m.id);
                         let exp_f16 = exporting.contains(&format!("{}:folo-f16", m.id));
@@ -145,7 +147,13 @@ impl FoloApp {
                             if evaluating { "Evaluating…" } else { "Evaluate" },
                             Btn::Secondary,
                             Some("icons/gauge.svg"),
-                            evaluating.then_some("Evaluation running"),
+                            if is_vae {
+                                Some("Spatial VAE codec — use in New World Run")
+                            } else if evaluating {
+                                Some("Evaluation running")
+                            } else {
+                                None
+                            },
                             move |this, _, cx| this.world_eval_model(eval_id.clone(), cx),
                         );
                         let f16_btn = ui.opt(
@@ -153,7 +161,13 @@ impl FoloApp {
                             "f16",
                             Btn::Secondary,
                             Some("icons/download.svg"),
-                            exp_f16.then_some("Exporting f16"),
+                            if is_vae {
+                                Some("Spatial VAE codec")
+                            } else if exp_f16 {
+                                Some("Exporting f16")
+                            } else {
+                                None
+                            },
                             move |this, _, cx| {
                                 this.world_export_model(f16_id.clone(), WorldExportFormat::FoloF16, cx);
                             },
@@ -163,16 +177,23 @@ impl FoloApp {
                             "f32",
                             Btn::Secondary,
                             Some("icons/download.svg"),
-                            exp_f32.then_some("Exporting f32"),
+                            if is_vae {
+                                Some("Spatial VAE codec")
+                            } else if exp_f32 {
+                                Some("Exporting f32")
+                            } else {
+                                None
+                            },
                             move |this, _, cx| {
                                 this.world_export_model(f32_id.clone(), WorldExportFormat::FoloF32, cx);
                             },
                         );
-                        let play_btn = ui.btn(
+                        let play_btn = ui.opt(
                             &format!("world-model-play-{}", m.id),
                             "Playground",
-                            if is_sel { Btn::Primary } else { Btn::Secondary },
+                            if is_sel && !is_vae { Btn::Primary } else { Btn::Secondary },
                             Some("icons/play.svg"),
+                            is_vae.then_some("Spatial VAE codec — select as Spatial VAE in New World Run"),
                             move |this, _, cx| this.world_open_model_in_playground(play_id.clone(), cx),
                         );
 
@@ -249,7 +270,10 @@ impl FoloApp {
             .selected_model_detail_id
             .as_deref()
             .and_then(|id| models.iter().find(|m| m.id == id))
-            .or_else(|| models.first())?;
+            .or_else(|| models.iter().find(|m| !is_world_vae(m)))?;
+        if is_world_vae(model) {
+            return None;
+        }
 
         let report = match self.world.eval_reports.get(&model.id) {
             Some(Load::Loading) => {

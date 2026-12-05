@@ -11,7 +11,7 @@ use crate::app::{FoloApp, Route};
 use crate::store::{Load, to_render_image};
 use crate::ui::Tone;
 
-use super::state::{WorldBranchPreview, WorldRolloutView, WorldTab};
+use super::state::{WorldBranchPreview, WorldRolloutView, WorldTab, is_world_vae};
 
 /// Extracts the frame cache key `{key}` from a session frame URL `/api/world/sessions/{id}/frames/{key}`.
 pub fn frame_key_from_url(url: &str) -> Option<String> {
@@ -307,13 +307,15 @@ impl FoloApp {
                     }
                     if let Ok(list) = &r
                         && this.world.selected_model_id.is_none()
-                        && let Some(first) = list.models.first()
+                        && let Some(first) = list.models.iter().find(|m| !is_world_vae(m))
                     {
                         this.world.selected_model_id = Some(first.id.clone());
-                        this.world.selected_env = infer_env_for_model(first).into();
-                        this.world.solver = sanitize_solver(first.solver);
-                        this.world.denoise_steps = snap_denoise_steps(first.denoise_steps);
-                        this.world.reset_continuous_for(&first.action_space);
+                        if this.world.active_run_source.is_none() {
+                            this.world.selected_env = infer_env_for_model(first).into();
+                            this.world.solver = sanitize_solver(first.solver);
+                            this.world.denoise_steps = snap_denoise_steps(first.denoise_steps);
+                            this.world.reset_continuous_for(&first.action_space);
+                        }
                         if this.world.selected_model_detail_id.is_none() {
                             this.world.selected_model_detail_id = Some(first.id.clone());
                         }
@@ -436,13 +438,15 @@ impl FoloApp {
                 this.world.models_polling = false;
                 if let Ok(list) = r {
                     if this.world.selected_model_id.is_none()
-                        && let Some(first) = list.models.first()
+                        && let Some(first) = list.models.iter().find(|m| !is_world_vae(m))
                     {
                         this.world.selected_model_id = Some(first.id.clone());
-                        this.world.selected_env = infer_env_for_model(first).into();
-                        this.world.solver = sanitize_solver(first.solver);
-                        this.world.denoise_steps = snap_denoise_steps(first.denoise_steps);
-                        this.world.reset_continuous_for(&first.action_space);
+                        if this.world.active_run_source.is_none() {
+                            this.world.selected_env = infer_env_for_model(first).into();
+                            this.world.solver = sanitize_solver(first.solver);
+                            this.world.denoise_steps = snap_denoise_steps(first.denoise_steps);
+                            this.world.reset_continuous_for(&first.action_space);
+                        }
                         if this.world.selected_model_detail_id.is_none() {
                             this.world.selected_model_detail_id = Some(first.id.clone());
                         }

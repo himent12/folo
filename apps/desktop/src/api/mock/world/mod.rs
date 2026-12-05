@@ -100,10 +100,13 @@ fn validate_run_config(c: &WorldTrainConfig) -> ApiResult<()> {
     {
         return Err(err("invalid_config", "terminal_oversample: must be in 1..=64"));
     }
-    if let Some(ref vae) = c.vae_id
-        && vae.trim().is_empty()
-    {
-        return Err(err("invalid_config", "vae_id: must not be empty when specified"));
+    if let Some(ref vae) = c.vae_id {
+        if vae.trim().is_empty() {
+            return Err(err("invalid_config", "vae_id: must not be empty when specified"));
+        }
+        if c.compute.is_some() {
+            return Err(err("invalid_config", "vae_id is only supported for local world runs"));
+        }
     }
     Ok(())
 }

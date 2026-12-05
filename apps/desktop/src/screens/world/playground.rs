@@ -17,7 +17,7 @@ use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
 use crate::viz::Fit;
-use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS};
+use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS, is_world_vae};
 
 use super::{fmt_world_size, world_arch_meta_badges, world_field};
 
@@ -40,17 +40,21 @@ impl FoloApp {
                 let err = err.clone();
                 return self.error_panel(&err, "world-models-retry", window, cx);
             }
-            Load::Ready(list) if list.models.is_empty() && !has_run_or_session => {
-                return empty_panel(
-                    t,
-                    "icons/layers.svg",
-                    "No world models available",
-                    "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
-                    Tone::Neutral,
-                    None,
-                );
+            Load::Ready(list) => {
+                let runnable: Vec<WorldModel> =
+                    list.models.iter().filter(|m| !is_world_vae(m)).cloned().collect();
+                if runnable.is_empty() && !has_run_or_session {
+                    return empty_panel(
+                        t,
+                        "icons/layers.svg",
+                        "No world models available",
+                        "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
+                        Tone::Neutral,
+                        None,
+                    );
+                }
+                runnable
             }
-            Load::Ready(list) => list.models.clone(),
             _ => Vec::new(),
         };
 
