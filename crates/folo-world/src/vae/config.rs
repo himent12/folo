@@ -188,8 +188,6 @@ pub struct WorldVaeTrainConfig {
     pub eval_every: u32,
     /// Maximum validation batches per evaluation pass (`0` = all validation batches).
     pub eval_max_batches: usize,
-    /// Worker threads for [`folo_data::world::SequenceLoader`] (`0` runs inline deterministically).
-    pub loader_workers: usize,
     /// Optional run directory for saving `weights/vae_last.folo` and `weights/vae_best.folo`.
     pub save_dir: Option<PathBuf>,
 }
@@ -217,7 +215,6 @@ impl Default for WorldVaeTrainConfig {
             device: Device::Cpu,
             eval_every: 1,
             eval_max_batches: 16,
-            loader_workers: 0,
             save_dir: None,
         }
     }

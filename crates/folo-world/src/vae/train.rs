@@ -415,6 +415,13 @@ fn load_frame_batch(
         } else {
             resize_frame(&raw, target_size, ResizeMode::default())
         };
+        if img.data.len() != hw * 3 {
+            return Err(WorldError::Invalid(format!(
+                "WorldVaeTrainer: frame ({ep}, {fi}) RGB buffer length {} != expected {}",
+                img.data.len(),
+                hw * 3
+            )));
+        }
         let base = bi * 3 * hw;
         for p in 0..hw {
             buf[base + p] = (img.data[p * 3] as f32) * (1.0 / 255.0);

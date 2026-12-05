@@ -299,7 +299,6 @@ fn cpu_vae_trainer_converges_fast() {
         device: Device::Cpu,
         eval_every: 4,
         eval_max_batches: 4,
-        loader_workers: 0,
         save_dir: Some(dir.path().to_path_buf()),
         ..WorldVaeTrainConfig::default()
     };
@@ -611,6 +610,29 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
                 assert_close(&ctx1, &eng.state().context, 1e-5, 1e-5, "fork/restore context");
             }
         }
+    }
+
+    // 4. GPU AMP WorldVaeTrainer step on an F16-capable adapter verifies real mixed-precision forward/backward.
+    if f16_ok {
+        let amp_ds = synth_arena_dataset(1, 3, [32, 32], 51);
+        let amp_cfg = WorldVaeTrainConfig {
+            vae: WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4),
+            image_size: [32, 32],
+            epochs: 1,
+            batch_size: 2,
+            lr0: 1e-3,
+            amp: true,
+            use_ema: true,
+            seed: 51,
+            device: dev,
+            eval_every: 1,
+            ..WorldVaeTrainConfig::default()
+        };
+        let mut amp_tr = WorldVaeTrainer::new(amp_cfg, amp_ds.clone(), Some(amp_ds)).unwrap();
+        let sum = amp_tr.train().unwrap();
+        assert!(sum.steps_completed >= 1, "GPU AMP VAE trainer must advance optimizer");
+        assert!(sum.final_train_loss.is_finite());
+        assert!(sum.best_val_psnr.is_some_and(f32::is_finite));
     }
 }
 

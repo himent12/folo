@@ -155,7 +155,6 @@ fn bench_vae_recon_psnr(dev: Device) {
         device: dev,
         eval_every: 4,
         eval_max_batches: 8,
-        loader_workers: 0,
         save_dir: None,
         ..WorldVaeTrainConfig::default()
     };

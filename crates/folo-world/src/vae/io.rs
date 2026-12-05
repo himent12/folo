@@ -102,20 +102,39 @@ fn validate_vae_header_shapes(file: &FoloFile, cfg: &WorldVaeConfig) -> Result<(
     let last_ch = *stages
         .last()
         .ok_or_else(|| WorldError::Invalid("WorldVaeConfig produced empty stage schedule".into()))?;
-    let expected: [(&str, [usize; 4]); 4] = [
-        ("enc.stem.weight", [cfg.base_channels, 3, 3, 3]),
-        ("enc.out.weight", [2 * cfg.latent_channels, last_ch, 3, 3]),
-        ("dec.stem.weight", [last_ch, cfg.latent_channels, 3, 3]),
-        ("dec.out.weight", [3, cfg.base_channels, 3, 3]),
+    let mut expected: Vec<(String, Vec<usize>)> = vec![
+        ("enc.stem.weight".into(), vec![cfg.base_channels, 3, 3, 3]),
+        ("enc.mid.conv1.weight".into(), vec![last_ch, last_ch, 3, 3]),
+        ("enc.mid.conv2.weight".into(), vec![last_ch, last_ch, 3, 3]),
+        ("enc.out.weight".into(), vec![2 * cfg.latent_channels, last_ch, 3, 3]),
+        ("dec.stem.weight".into(), vec![last_ch, cfg.latent_channels, 3, 3]),
+        ("dec.mid.conv1.weight".into(), vec![last_ch, last_ch, 3, 3]),
+        ("dec.mid.conv2.weight".into(), vec![last_ch, last_ch, 3, 3]),
+        ("dec.out.weight".into(), vec![3, cfg.base_channels, 3, 3]),
     ];
+    for i in 0..stages.len().saturating_sub(1) {
+        let (in_c, out_c) = (stages[i], stages[i + 1]);
+        expected.push((format!("enc.down.{i}.conv1.weight"), vec![out_c, in_c, 3, 3]));
+        expected.push((format!("enc.down.{i}.conv2.weight"), vec![out_c, out_c, 3, 3]));
+        expected.push((format!("enc.down.{i}.skip.weight"), vec![out_c, in_c, 3, 3]));
+    }
+    for (i, w) in stages.windows(2).rev().enumerate() {
+        let (in_c, out_c) = (w[1], w[0]);
+        expected.push((format!("dec.up.{i}.res.conv1.weight"), vec![out_c, in_c, 3, 3]));
+        expected.push((format!("dec.up.{i}.res.conv2.weight"), vec![out_c, out_c, 3, 3]));
+        if in_c != out_c {
+            expected.push((format!("dec.up.{i}.res.skip.weight"), vec![out_c, in_c, 1, 1]));
+        }
+    }
+    let use_ema = file.info("ema.enc.stem.weight").is_some();
     for (name, want_shape) in expected {
-        let ema_name = format!("ema.{name}");
-        let info = file.info(&ema_name).or_else(|| file.info(name)).ok_or_else(|| {
-            WorldError::Invalid(format!("world-vae .folo file is missing required tensor `{name}`"))
+        let key = if use_ema { format!("ema.{name}") } else { name.clone() };
+        let info = file.info(&key).ok_or_else(|| {
+            WorldError::Invalid(format!("world-vae .folo file is missing required tensor `{key}`"))
         })?;
-        if info.shape.as_slice() != want_shape {
+        if info.shape != want_shape {
             return Err(WorldError::Invalid(format!(
-                "world-vae tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
+                "world-vae tensor `{key}` has shape {:?}, expected {want_shape:?} for {:?}",
                 info.shape, cfg
             )));
         }

@@ -176,6 +176,21 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeight
         .ok_or_else(|| WorldError::Invalid("world .folo file is missing CustomMetadata".into()))?;
     let meta: WorldWeightsMeta = cm.parse_config()?;
     meta.validate()?;
+    let c0 = meta.model.scale.spec_for_format(meta.spec).channels[0];
+    for (name, want_shape) in [
+        ("in_conv.weight", [c0, meta.model.in_channels(), 3, 3]),
+        ("out_conv.weight", [meta.model.latent_channels, c0, 3, 3]),
+    ] {
+        let ema_name = format!("ema.{name}");
+        if let Some(info) = file.info(&ema_name).or_else(|| file.info(name))
+            && info.shape.as_slice() != want_shape
+        {
+            return Err(WorldError::Invalid(format!(
+                "world tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
+                info.shape, meta.model
+            )));
+        }
+    }
 
     let model = FlowWorldModel::new_for_spec(meta.model.clone(), meta.spec, &mut Rng::seed(0))?;
     file.load_for_inference(&model)?;

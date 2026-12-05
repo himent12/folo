@@ -49,9 +49,10 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   arbitrary `latent_channels`, runtime `latent_scale`, smooth `(tanh(x) + 1) / 2` `[0, 1]` RGB output)
   satisfying the same `SpatialCodec` trait with zero host uploads and full `ForwardPlans::run_many` +
   `wasm32` support. `FlowWorldModel` accepts arbitrary `WorldModelConfig::latent_channels` (default `3`,
-  omitted on serialisation when `== 3` for byte-compatibility), and `LatentFlowWorldModel` pairs a
-  `FlowWorldModel` with an `Arc<WorldVae>` so samplers and `RolloutEngine` execute high-resolution
-  256×256+ latent rollouts directly without clipping Gaussian latents to `[-1, 1]`.
+  omitted on serialisation when `== 3` for byte-compatibility) and `WorldModelConfig::latent_space` (default
+  `false`, required `true` for latent backbones), and `LatentFlowWorldModel` pairs a `FlowWorldModel` with
+  an owned `WorldVae` (cloneable via `WorldVae::clone_weights`) so samplers and `RolloutEngine` execute
+  high-resolution 256×256+ latent rollouts directly without clipping Gaussian latents to `[-1, 1]`.
 - **Joint conditioning (`CondEmbed`):** Encodes flow time `t` and context noise level `tau` (each scaled
   by `1000.0`) via `folo_nn::SinusoidalTimeEmbedding` (precomputed `"freqs"` buffers — zero GPU uploads
   during forward) plus two-layer GELU MLPs, summed with the `context_len`-step action-history encoder

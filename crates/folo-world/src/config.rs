@@ -369,11 +369,18 @@ impl WorldModelConfig {
 
     /// Validate all configuration invariants.
     pub fn validate(&self) -> Result<()> {
+        const MAX_LATENT_CHANNELS: usize = 512;
         if self.context_len == 0 {
             return Err(WorldError::Invalid("context_len must be >= 1".into()));
         }
-        if self.latent_channels == 0 {
-            return Err(WorldError::Invalid("latent_channels must be >= 1".into()));
+        if self.latent_channels == 0 || self.latent_channels > MAX_LATENT_CHANNELS {
+            return Err(WorldError::Invalid(format!(
+                "latent_channels must be in 1..={MAX_LATENT_CHANNELS}, got {}",
+                self.latent_channels
+            )));
+        }
+        if self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none() {
+            return Err(WorldError::Invalid("WorldModelConfig: in_channels overflows usize".into()));
         }
         if self.latent_channels != 3 && !self.latent_space {
             return Err(WorldError::Invalid(format!(
