@@ -11,8 +11,9 @@
 //!   pixel/latent spatial codecs enabling 256×256+ real-time latent flow rollouts.
 //! - [`FlowObjective`]: Linear Rectified Flow training loss with logit-normal time sampling,
 //!   context noise augmentation, and CFG action dropout.
-//! - [`OdeSolver`], [`SampleConfig`], [`sample_next_frame`]: device-resident Euler/Midpoint/Heun ODE
-//!   integrators with zero per-step host-to-device uploads.
+//! - [`OdeSolver`], [`TimeSchedule`], [`SampleConfig`], [`sample_next_frame`]: device-resident
+//!   Euler/Midpoint/Heun ODE integrators with uniform/shifted/cosine schedules, optional CFG variance
+//!   rescaling and deterministic zero-noise initialization, and zero per-step host-to-device uploads.
 //! - [`RolloutEngine`] & [`RolloutState`]: interactive autoregressive rollouts with O(1) state branching
 //!   and [`folo_gpu::ForwardPlans::run_many`] command-list replay.
 //! - [`BatchedRolloutEngine`] & [`BatchedRolloutState`]: parallel batched autoregressive rollouts across
@@ -62,7 +63,7 @@ pub use model::{
 };
 pub use rollout::{RolloutEngine, RolloutState, RolloutStep};
 pub use sampler::{
-    OdeSolver, SampleConfig, SampleOutput, sample_next_frame, sample_next_frame_from_noise,
+    OdeSolver, SampleConfig, SampleOutput, TimeSchedule, sample_next_frame, sample_next_frame_from_noise,
     sample_next_frame_from_noise_with_memory, sample_next_frame_with_memory,
 };
 #[cfg(not(target_arch = "wasm32"))]

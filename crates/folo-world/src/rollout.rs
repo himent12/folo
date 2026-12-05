@@ -17,7 +17,7 @@ use crate::codec::{
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, symexp_f32};
-use crate::sampler::{SampleConfig, sample_next_frame_from_noise_with_memory};
+use crate::sampler::{SampleConfig, canonical_f32_bits, sample_next_frame_from_noise_with_memory};
 
 /// Snapshot of a [`RolloutEngine`]'s device-resident context buffer, action history ring, optional
 /// recurrent spatial memory state, step count, and Philox RNG stream.
@@ -172,7 +172,7 @@ pub struct RolloutEngine<W: WorldModel> {
     sample_cfg: SampleConfig,
     state: RolloutState,
     plans: ForwardPlans,
-    slot_masks: HashMap<([u64; 9], usize, usize), u8>,
+    slot_masks: HashMap<([u64; 13], usize, usize), u8>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -474,9 +474,13 @@ impl<W: WorldModel> RolloutEngine<W> {
             let c_z = codec.latent_channels();
             let is_pixel_identity = codec.is_pixel_identity();
 
-            let mut step_rng =
-                Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.rng_counter, 0x574F_524C]));
-            let z0 = Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?;
+            let z0 = if cfg.deterministic_init {
+                Tensor::zeros_with([1, c_z, h, w], self.dtype, self.device)?
+            } else {
+                let mut step_rng =
+                    Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.rng_counter, 0x574F_524C]));
+                Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?
+            };
             let model_cfg = self.model.config();
             let context_len = model_cfg.context_len;
             let use_history = self.model.supports_action_history() && context_len > 1;
@@ -492,12 +496,17 @@ impl<W: WorldModel> RolloutEngine<W> {
             }
             let engine_device = self.device;
             let engine_dtype = self.dtype;
+            let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
             let plan_key = [
                 cfg.solver.plan_tag(),
                 cfg.num_steps as u64,
-                cfg.cfg_scale.to_bits() as u64,
-                cfg.context_noise_level.to_bits() as u64,
+                canonical_f32_bits(cfg.cfg_scale) as u64,
+                canonical_f32_bits(cfg.context_noise_level) as u64,
                 u64::from(cfg.clamp_output),
+                sched_tag,
+                sched_param_bits,
+                canonical_f32_bits(cfg.cfg_rescale) as u64,
+                u64::from(cfg.deterministic_init),
                 context_len as u64,
                 u64::from(has_rd),
                 u64::from(use_history),

@@ -54,6 +54,73 @@ impl OdeSolver {
     }
 }
 
+/// Flow-time discretization schedule from `t = 0.0` to `t = 1.0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimeSchedule {
+    /// Uniform linear steps `t_k = k / N`.
+    #[default]
+    Uniform,
+    /// SD3/Flux-style shifted time schedule `t(u) = s * u / ((1 - u) + s * u)` with finite `s > 0`.
+    ///
+    /// Values `s > 1` allocate finer steps near `t = 1` (high-frequency detail); values
+    /// `0 < s < 1` allocate finer steps near `t = 0` (early structure); `s = 1` matches
+    /// [`Self::Uniform`].
+    Shifted(f32),
+    /// Half-cosine schedule `t(u) = 0.5 * (1 - cos(pi * u))`, concentrating finer steps near both
+    /// `t = 0` and `t = 1`.
+    Cosine,
+}
+
+impl TimeSchedule {
+    /// Validate schedule parameters (`Shifted(s)` requires finite `s > 0.0`).
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Shifted(shift) = *self
+            && (!shift.is_finite() || shift <= 0.0)
+        {
+            return Err(WorldError::Invalid(format!(
+                "TimeSchedule::Shifted shift must be finite and > 0.0, got {shift}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Evaluate the schedule at grid index `step` out of `num_steps` (`t_at(0, N) == 0.0`,
+    /// `t_at(N, N) == 1.0`).
+    pub fn t_at(self, step: usize, num_steps: usize) -> f32 {
+        if step == 0 {
+            return 0.0;
+        }
+        if step >= num_steps {
+            return 1.0;
+        }
+        let u = (step as f64) / (num_steps as f64);
+        match self {
+            Self::Uniform => (step as f32) / (num_steps as f32),
+            Self::Shifted(shift) => {
+                let s = f64::from(shift);
+                ((s * u) / ((1.0 - u) + s * u)) as f32
+            }
+            Self::Cosine => (0.5 * (1.0 - (std::f64::consts::PI * u).cos())) as f32,
+        }
+    }
+
+    /// Numeric `(tag, param_bits)` pair suitable for [`folo_gpu::ForwardPlans`] keys.
+    pub fn plan_key_parts(self) -> (u64, u64) {
+        match self {
+            Self::Uniform => (0, 0),
+            Self::Shifted(shift) => (1, u64::from(canonical_f32_bits(shift))),
+            Self::Cosine => (2, 0),
+        }
+    }
+}
+
+/// Canonical bit pattern for finite `f32` plan keys (normalizes `-0.0` to `+0.0`).
+#[inline]
+pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
 /// Configuration for [`sample_next_frame`] and [`sample_next_frame_from_noise`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,6 +138,14 @@ pub struct SampleConfig {
     /// Applied only when `model.codec().is_pixel_identity()` is `true`; skipped for non-pixel latent
     /// codecs (such as [`crate::WorldVae`]) whose Gaussian latent codes naturally exceed `[-1.0, 1.0]`.
     pub clamp_output: bool,
+    /// Flow-time discretization schedule from `t = 0.0` to `t = 1.0` (default [`TimeSchedule::Uniform`]).
+    pub schedule: TimeSchedule,
+    /// CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (Lin et al., 2024; `0.0` disables
+    /// rescaling). Active only when [`Self::uses_cfg`] is `true`.
+    pub cfg_rescale: f32,
+    /// When `true`, initialize the ODE at `z0 = 0` instead of Gaussian noise (`N(0, I)`), yielding
+    /// deterministic conditional-mean rollouts with zero stochastic grain (default `false`).
+    pub deterministic_init: bool,
 }
 
 impl Default for SampleConfig {
@@ -81,6 +156,9 @@ impl Default for SampleConfig {
             cfg_scale: 1.0,
             context_noise_level: 0.0,
             clamp_output: true,
+            schedule: TimeSchedule::Uniform,
+            cfg_rescale: 0.0,
+            deterministic_init: false,
         }
     }
 }
@@ -103,6 +181,24 @@ impl SampleConfig {
         self
     }
 
+    /// Set the flow-time discretization [`TimeSchedule`].
+    pub fn with_schedule(mut self, schedule: TimeSchedule) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    /// Set the CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (`0.0` disables rescaling).
+    pub fn with_cfg_rescale(mut self, cfg_rescale: f32) -> Self {
+        self.cfg_rescale = cfg_rescale;
+        self
+    }
+
+    /// Enable or disable deterministic zero-noise initialization (`z0 = 0` at `t = 0`).
+    pub fn with_deterministic_init(mut self, deterministic_init: bool) -> Self {
+        self.deterministic_init = deterministic_init;
+        self
+    }
+
     /// Validate all fields.
     pub fn validate(&self) -> Result<()> {
         if self.num_steps == 0 {
@@ -118,6 +214,13 @@ impl SampleConfig {
             return Err(WorldError::Invalid(format!(
                 "SampleConfig::context_noise_level must be finite and in [0.0, 1.0], got {}",
                 self.context_noise_level
+            )));
+        }
+        self.schedule.validate()?;
+        if !self.cfg_rescale.is_finite() || !(0.0..=1.0).contains(&self.cfg_rescale) {
+            return Err(WorldError::Invalid(format!(
+                "SampleConfig::cfg_rescale must be finite and in [0.0, 1.0], got {}",
+                self.cfg_rescale
             )));
         }
         Ok(())
@@ -218,7 +321,6 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
 
     let device = z0.device();
     let dtype = z0.dtype();
-    let dt = 1.0f32 / (cfg.num_steps as f32);
     let tau = Tensor::full_with([b], cfg.context_noise_level as f64, dtype, device)?;
     let null_action = if cfg.uses_cfg() {
         Some(make_null_action(&model.config().action, b, action, dtype, device)?)
@@ -232,7 +334,9 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     let mut last_memory = None;
 
     for step in 0..cfg.num_steps {
-        let t0 = (step as f32) * dt;
+        let t0 = cfg.schedule.t_at(step, cfg.num_steps);
+        let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
+        let dt = t1 - t0;
         let t0_tensor = Tensor::full_with([b], t0 as f64, dtype, device)?;
 
         match cfg.solver {
@@ -247,6 +351,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                     null_action.as_ref(),
                     memory,
                     cfg.cfg_scale,
+                    cfg.cfg_rescale,
                 )?;
                 x = x.add(&out.velocity.mul_scalar(dt)?)?;
                 last_reward = out.reward;
@@ -264,9 +369,10 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                     null_action.as_ref(),
                     memory,
                     cfg.cfg_scale,
+                    cfg.cfg_rescale,
                 )?;
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
-                let t_mid = Tensor::full_with([b], (t0 + 0.5 * dt) as f64, dtype, device)?;
+                let t_mid = Tensor::full_with([b], (0.5 * (t0 + t1)) as f64, dtype, device)?;
                 let out2 = eval_velocity(
                     model,
                     &x_mid,
@@ -277,6 +383,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                     null_action.as_ref(),
                     memory,
                     cfg.cfg_scale,
+                    cfg.cfg_rescale,
                 )?;
                 x = x.add(&out2.velocity.mul_scalar(dt)?)?;
                 last_reward = out2.reward;
@@ -294,10 +401,10 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                     null_action.as_ref(),
                     memory,
                     cfg.cfg_scale,
+                    cfg.cfg_rescale,
                 )?;
                 let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
                 if step + 1 < cfg.num_steps {
-                    let t1 = ((step + 1) as f32) * dt;
                     let t1_tensor = Tensor::full_with([b], t1 as f64, dtype, device)?;
                     let out2 = eval_velocity(
                         model,
@@ -309,6 +416,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                         null_action.as_ref(),
                         memory,
                         cfg.cfg_scale,
+                        cfg.cfg_rescale,
                     )?;
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
                     x = x.add(&v_avg)?;
@@ -331,8 +439,8 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     Ok(SampleOutput { frame, raw_frame, reward: last_reward, done_logits: last_done, memory: last_memory })
 }
 
-/// Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`) and
-/// [`sample_next_frame_from_noise`].
+/// Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`, or `z0 = 0` when
+/// `cfg.deterministic_init` is `true`, leaving `rng` untouched) and [`sample_next_frame_from_noise`].
 pub fn sample_next_frame<W: WorldModel + ?Sized>(
     model: &W,
     context: &Tensor,
@@ -344,7 +452,8 @@ pub fn sample_next_frame<W: WorldModel + ?Sized>(
 }
 
 /// Sample the next frame with optional incoming recurrent memory `memory` using on-device Philox
-/// Gaussian noise (`Tensor::randn_on`) and [`sample_next_frame_from_noise_with_memory`].
+/// Gaussian noise (`Tensor::randn_on`, or `z0 = 0` when `cfg.deterministic_init` is `true`, leaving
+/// `rng` untouched) and [`sample_next_frame_from_noise_with_memory`].
 pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
     model: &W,
     context: &Tensor,
@@ -353,6 +462,7 @@ pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
     cfg: &SampleConfig,
     rng: &mut Rng,
 ) -> Result<SampleOutput> {
+    cfg.validate()?;
     let c_z = model.codec().latent_channels();
     let (b, _, h, w) = context.dims4().map_err(|_| {
         WorldError::Invalid(format!(
@@ -361,7 +471,11 @@ pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
             context.dims()
         ))
     })?;
-    let z0 = Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, context.dtype(), context.device(), rng)?;
+    let z0 = if cfg.deterministic_init {
+        Tensor::zeros_with([b, c_z, h, w], context.dtype(), context.device())?
+    } else {
+        Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, context.dtype(), context.device(), rng)?
+    };
     sample_next_frame_from_noise_with_memory(model, context, action, &z0, memory, cfg)
 }
 
@@ -376,6 +490,7 @@ fn eval_velocity<W: WorldModel + ?Sized>(
     null_action: Option<&Tensor>,
     memory: Option<&Tensor>,
     cfg_scale: f32,
+    cfg_rescale: f32,
 ) -> Result<VelocityOutput> {
     let mut cond = model.predict_velocity_with_memory(x, context, t, tau, action, memory)?;
     if cond.velocity.dtype() != x.dtype() {
@@ -389,8 +504,32 @@ fn eval_velocity<W: WorldModel + ?Sized>(
         uncond.velocity = uncond.velocity.to_dtype(x.dtype())?;
     }
     let guided = uncond.velocity.add(&cond.velocity.sub(&uncond.velocity)?.mul_scalar(cfg_scale)?)?;
+    let velocity = if cfg_rescale > 0.0 {
+        // Lin et al. (2024) per-sample CFG variance rescaling in F32 with zero host sync.
+        let cond_f32 = if cond.velocity.dtype() == DType::F32 {
+            cond.velocity
+        } else {
+            cond.velocity.to_dtype(DType::F32)?
+        };
+        let guided_f32 = if guided.dtype() == DType::F32 { guided } else { guided.to_dtype(DType::F32)? };
+        let std_cond = cond_f32.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
+        let std_cfg = guided_f32.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
+        let eps = Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, x.device())?;
+        let has_var = std_cfg.gt(&eps)?;
+        let raw_factor = std_cond.div(&std_cfg.maximum_scalar(1e-6)?)?;
+        let factor = has_var.mul(&raw_factor)?.add(&has_var.rsub_scalar(1.0)?)?;
+        let rescaled = guided_f32.mul(&factor)?;
+        let blended = if cfg_rescale == 1.0 {
+            rescaled
+        } else {
+            rescaled.mul_scalar(cfg_rescale)?.add(&guided_f32.mul_scalar(1.0 - cfg_rescale)?)?
+        };
+        if blended.dtype() == x.dtype() { blended } else { blended.to_dtype(x.dtype())? }
+    } else {
+        guided
+    };
     Ok(VelocityOutput {
-        velocity: guided,
+        velocity,
         reward: cond.reward,
         done_logits: cond.done_logits,
         memory_out: cond.memory_out,

@@ -134,10 +134,11 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
    `tau ~ U(0, min(cfg.max_context_noise, model.max_context_noise))` (default `max_context_noise = 0.10`)
    and corrupt the context `c_tilde = (1 - tau) * c + tau * eps_c`; otherwise `tau = 0`. Conditioning on
    `tau` prevents autoregressive rollout drift without degrading clean-context sprite detail.
-4. **CFG action dropout:** With probability `cfg_drop_prob` (default `0.1`), replace all `L` action history
-   slots with the discrete null token `num_actions` (or zero out continuous action coordinates and set the
-   trailing conditioning flags to `0.0`, keeping real zero actions distinct). Padded start-of-episode slots
-   also receive null tokens via `SequenceBatch::step_mask`.
+4. **Zero-sync CFG action dropout:** With probability `cfg_drop_prob` (default `0.1`), replace all `L` action
+   history slots on device (no GPU→CPU download) via `Tensor::stack` + `gather` with the discrete null token
+   `num_actions` (or zero out continuous action coordinates and set the trailing conditioning flags to `0.0`,
+   keeping real zero actions distinct). Padded start-of-episode slots also receive null tokens via
+   `SequenceBatch::step_mask`.
 5. **Losses (computed in `F32` with autocast disabled):**
    - Balanced `x1`-space flow MSE (`x1_loss_weighting = true`, default):
      `x1_err = (v_pred - v*) * (1 - t) == x1_hat - x1`, minimising `mean(x1_err^2)` to eliminate the
@@ -154,7 +155,8 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
      - Positive-weighted 2-class terminal CE: `done_loss_weight` (default `0.02`) with `done_pos_weight`
        (default `1.0`, paired with `terminal_oversample = 4` in `WorldTrainer` so rare terminations receive
        a 4× positive-class odds lift via oversampling rather than compounding a 16× shift from stacking
-       loss weighting on top; rollout evaluates the raw logit ordering).
+       loss weighting on top; binary one-hot targets are built purely on device via `ne(0.0)` with zero
+       GPU→CPU readbacks, and rollout evaluates the raw logit ordering).
 
 ## Training recipe (`WorldTrainer`)
 
@@ -227,21 +229,32 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
 
 ## ODE sampler & rollout engine (`sampler`, `rollout`)
 
-- **Solvers (`OdeSolver`):** `Euler` (1 NFE/step), `Midpoint` (2 NFE/step), and `Heun` (2 NFE/step on
-  interior steps, explicit Euler on the final step at `t = 1`).
-- **Classifier-free guidance:** When `cfg_scale != 1.0`, evaluates conditioned and null-action passes and
-  combines `v = v_uncond + cfg_scale * (v_cond - v_uncond)`.
+- **Solvers (`OdeSolver`) & schedules (`TimeSchedule`):** `Euler` (1 NFE/step), `Midpoint` (2 NFE/step),
+  and `Heun` (2 NFE/step on interior steps, explicit Euler on the final step at `t = 1`), evaluated along
+  `TimeSchedule::Uniform` (`t_k = k / N`, default), `TimeSchedule::Shifted(s)`
+  (`t(u) = s * u / ((1 - u) + s * u)` for finite `s > 0`, allocating finer steps near `t = 1` when `s > 1`),
+  or `TimeSchedule::Cosine` (`0.5 * (1 - cos(pi * u))`).
+- **Classifier-free guidance & variance rescaling:** When `cfg_scale != 1.0`, evaluates conditioned and
+  null-action passes and combines `v_cfg = v_uncond + cfg_scale * (v_cond - v_uncond)`. Optional
+  `cfg_rescale` (`phi` in `[0.0, 1.0]`, default `0.0`; Lin et al., 2024) rescales each sample's guided
+  velocity in `F32` on device to match `std(v_cond)` (`v_rescaled = v_cfg * (std_cond / std_cfg)` when
+  `std_cfg > 1e-6`, falling back to `v_cfg` on degenerate zero-variance fields, blended as
+  `phi * v_rescaled + (1 - phi) * v_cfg`) to prevent over-saturation at high CFG scales.
+- **Deterministic zero-noise init:** Setting `SampleConfig::deterministic_init = true` (default `false`)
+  starts the ODE at `z0 = 0` instead of Gaussian noise `N(0, I)` (leaving the RNG stream untouched in
+  `sample_next_frame*` and yielding seed-invariant conditional-mean rollouts).
 - **Zero-upload GPU execution (discrete actions):** Timesteps `t_k`, context noise `tau`, and CFG null
   actions are created with on-device `Tensor::full_with` / `Tensor::zeros_with`, initial noise `z0` is
-  generated on-device via Philox `Tensor::randn_on`, and discrete actions (`0..num_actions`) are pre-cached
-  on device by `RolloutEngine::new` (continuous-action rollouts upload only the small current-step action
-  vector per step).
+  generated on-device via Philox `Tensor::randn_on` (or `Tensor::zeros_with` when `deterministic_init = true`),
+  and discrete actions (`0..num_actions`) are pre-cached on device by `RolloutEngine::new`
+  (continuous-action rollouts upload only the small current-step action vector per step).
 - **Command-list replay (`ForwardPlans::run_many`):** `RolloutEngine::step` compiles the entire multi-step
   ODE integration plus the context-window shift (`[frame_1..L-1, next_frame]`), the device-resident
   action-history ring shift (`[act_1..L-1, action]`) when `context_len > 1` and
   `WorldModel::supports_action_history()` is `true`, and the recurrent memory update `h_{t-1} -> h_t` when
   `WorldModel::memory_shape(...)` is `Some(...)` into one cached GPU command list keyed by
-  `(solver, num_steps, cfg_scale, tau, clamp_output, context_len, has_reward_done, use_history, has_memory)`.
+  `(solver, num_steps, cfg_scale, tau, clamp_output, schedule, cfg_rescale, deterministic_init, context_len,
+  has_reward_done, use_history, has_memory)`.
   During multi-step ODE integration (`Euler`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
   reads the **same** incoming `h_{t-1}` and only the final conditioned evaluation's `memory_out` becomes
   `h_t`, so recurrent state advances exactly once per environment step.
