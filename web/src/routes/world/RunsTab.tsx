@@ -425,4 +425,5 @@ css`
   .row-badges { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
   .arch-size { display: inline-flex; align-items: center; gap: var(--space-2); }
   .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; }
+  @media (max-width: 767px) { .row-badges { display: none; } }
 `;
