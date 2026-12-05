@@ -29,6 +29,33 @@ pub(super) fn action_space_summary(space: &WorldActionSpace) -> String {
     }
 }
 
+pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32) -> String {
+    let w = width.unwrap_or(imgsz);
+    let h = height.unwrap_or(imgsz);
+    format!("{w}×{h}")
+}
+
+pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    if memory_channels > 0 {
+        out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).into_any_element());
+    }
+    if latent_space {
+        out.push(badge(t, "Latent VAE", Tone::Accent).into_any_element());
+    }
+    out
+}
+
+pub(super) fn world_cloud_badge(t: &Theme, cloud: &RunCloud) -> AnyElement {
+    let tone = match cloud.phase {
+        CloudPhase::Training => Tone::Accent,
+        CloudPhase::Released => Tone::Neutral,
+        CloudPhase::Unknown => Tone::Warning,
+        _ => Tone::Info,
+    };
+    badge(t, format!("Cloud · {}", cloud.phase.label()), tone).into_any_element()
+}
+
 pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String {
     match v {
         Some(x) if x.is_finite() => format!("{x:.digits$}"),

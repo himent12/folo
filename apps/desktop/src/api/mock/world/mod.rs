@@ -1,27 +1,25 @@
 //! Deterministic mock world-model store for `MockBackend`, backed by `folo_data::world::create_env`
 //! (`arena`, `breakout`, `drive`).
 //!
-//! Files: `mod.rs` (envs, datasets, runs, models) and `sessions.rs` (live interactive `Environment`
-//! sessions and non-mutating counterfactual branching rollouts via `clone_box()`).
+//! Files: `mod.rs` (store, runs, models), `datasets.rs` (env catalog & episode datasets), and
+//! `sessions.rs` (live interactive `Environment` sessions and non-mutating counterfactual branching
+//! rollouts via `clone_box()`).
 
+mod datasets;
 mod sessions;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use folo_data::world::{
-    Action, ActionSpace, ENV_NAMES, EnvConfig, Policy, PolicyKind, ScriptedPolicy, create_env,
-};
+use folo_data::world::{Action, ActionSpace};
 
 use crate::api::time;
 use crate::api::*;
 use crate::synth::hash;
 
 use super::{MOCK_NOW, err};
+use datasets::{MockWorldDataset, canonical_env, env_catalog, make_eval_report, make_synth_id};
 use sessions::MockWorldSession;
-
-const DEFAULT_ENV_RES: u32 = 64;
-const DEFAULT_ENV_STEPS: u32 = 64;
 
 pub(super) type EpisodeRollout = (Vec<folo_data::Image>, Vec<WorldAction>, Vec<f32>, Vec<bool>);
 
@@ -73,219 +71,47 @@ pub(super) fn encode_png(frame: &folo_data::Image) -> ApiResult<Vec<u8>> {
         .map_err(|e| err("internal", format!("Could not encode world frame PNG: {e}")))
 }
 
-pub(super) fn canonical_env(id: &str) -> ApiResult<&'static str> {
-    let lower = id.trim().to_ascii_lowercase();
-    ENV_NAMES
-        .iter()
-        .copied()
-        .find(|&n| n == lower)
-        .ok_or_else(|| err("world_env_not_found", format!("Unknown world environment '{id}'")))
-}
-
-fn env_catalog() -> Vec<WorldEnvInfo> {
-    let entries: &[(&str, &str, &str)] = &[
-        (
-            "arena",
-            "Arena",
-            "2D physics arena with a controllable player disc, elastic bouncing shapes, static obstacles, and collectible stars.",
-        ),
-        (
-            "breakout",
-            "Breakout",
-            "Arcade brick-breaker with a controllable paddle, swept ball-brick collisions, and a persistent 4x6 brick grid.",
-        ),
-        (
-            "drive",
-            "Drive",
-            "Top-down driving on a winding closed track with continuous steering and throttle, checkpoint gates, and a patrolling hazard.",
-        ),
-    ];
-    entries
-        .iter()
-        .map(|&(id, name, description)| {
-            let env = create_env(
-                id,
-                EnvConfig {
-                    resolution: [DEFAULT_ENV_RES, DEFAULT_ENV_RES],
-                    max_steps: DEFAULT_ENV_STEPS,
-                    ..EnvConfig::default()
-                },
-            )
-            .expect("built-in world env");
-            WorldEnvInfo {
-                id: id.into(),
-                name: name.into(),
-                description: description.into(),
-                default_resolution: DEFAULT_ENV_RES,
-                fps: env.fps(),
-                action_space: action_space_to_api(&env.action_space()),
-                default_steps: DEFAULT_ENV_STEPS,
-            }
-        })
-        .collect()
-}
-
-fn make_eval_report(
-    psnr_1: f32,
-    ssim_1: f32,
-    delta_psnr: f32,
-    acs_acc: f32,
-    acs_div: f32,
-    horizon: u32,
-    step_ms: f64,
-) -> WorldEvalReport {
-    let rollout = [1u32, 2, 4, 8]
-        .into_iter()
-        .filter(|&h| h <= horizon.max(1))
-        .map(|h| {
-            let decay = (h - 1) as f32;
-            let psnr = (psnr_1 - decay * 1.15).max(16.0);
-            let ssim = (ssim_1 - decay * 0.028).clamp(0.45, 0.99);
-            let mse = 10.0f32.powf(-psnr / 10.0);
-            let delta_l1 = (0.018 + decay * 0.008).min(0.25);
-            WorldHorizonMetric { horizon: h, psnr: Some(psnr), ssim, mse, delta_l1 }
-        })
-        .collect();
-    WorldEvalReport {
-        psnr_1step: Some(psnr_1),
-        ssim_1step: ssim_1,
-        copy_last_delta_psnr: Some(delta_psnr),
-        acs_acc,
-        acs_div,
-        rollout,
-        step_ms,
-        fps: 1000.0 / step_ms.max(0.1),
-        reward_mae: Some(0.042),
-        done_f1: Some(0.96),
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct MockWorldDataset {
-    pub(super) meta: WorldDataset,
-    pub(super) stats: WorldDatasetStats,
-    pub(super) env_name: String,
-    pub(super) steps_per_ep: u32,
-    pub(super) seed: u64,
-}
-
-impl MockWorldDataset {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        id: String,
-        name: String,
-        env_name: &str,
-        episodes: u32,
-        steps: u32,
-        resolution: u32,
-        val_fraction: f32,
-        seed: u64,
-        created: String,
-    ) -> Self {
-        let env = create_env(
-            env_name,
-            EnvConfig { resolution: [resolution, resolution], max_steps: steps, ..EnvConfig::default() },
-        )
-        .expect("built-in world env");
-        let space = env.action_space();
-        let val = (((episodes as f64) * (val_fraction as f64)).round() as u32).min(episodes);
-        let train = episodes - val;
-        let frames_per_ep = steps as u64 + 1;
-        let total_frames = episodes as u64 * frames_per_ep;
-        let bytes = total_frames * resolution as u64 * resolution as u64 * 3;
-        let action_counts = match &space {
-            ActionSpace::Discrete { names } => {
-                let per = (episodes as u64 * steps as u64) / names.len().max(1) as u64;
-                vec![per; names.len()]
-            }
-            ActionSpace::Continuous { .. } => Vec::new(),
-        };
-        let stats = WorldDatasetStats {
-            episodes: episodes as u64,
-            frames: total_frames,
-            min_episode_len: frames_per_ep,
-            max_episode_len: frames_per_ep,
-            mean_episode_len: frames_per_ep as f64,
-            action_counts,
-            bytes,
-        };
-        let meta = WorldDataset {
-            id,
-            name: name.clone(),
-            path: format!("mock://{name}"),
-            format: WorldDatasetFormat::Packed,
-            env: Some(env_name.into()),
-            resolution,
-            fps: env.fps(),
-            action_space: action_space_to_api(&space),
-            episodes: episodes as u64,
-            frames: total_frames,
-            splits: WorldSplits { train: train as u64, val: val as u64, test: 0 },
-            has_rewards: true,
-            has_dones: true,
-            created,
-            stats: None,
-        };
-        Self { meta, stats, env_name: env_name.into(), steps_per_ep: steps, seed }
-    }
-
-    pub(super) fn episode_id(&self, idx: u64) -> String {
-        format!("{}-ep{idx:04}", self.env_name)
-    }
-
-    pub(super) fn split_of(&self, idx: u64) -> Split {
-        if idx < self.meta.splits.train { Split::Train } else { Split::Val }
-    }
-
-    pub(super) fn parse_episode_idx(&self, episode_id: &str) -> Option<u64> {
-        let prefix = format!("{}-ep", self.env_name);
-        let idx: u64 = episode_id.strip_prefix(&prefix)?.parse().ok()?;
-        (idx < self.meta.episodes).then_some(idx)
-    }
-
-    pub(super) fn rollout_episode(&self, ep_idx: u64) -> ApiResult<EpisodeRollout> {
-        let ep_seed = folo_data::mix_seed(&[self.seed, ep_idx, 0xE915_0DE5]);
-        let mut env = create_env(
-            &self.env_name,
-            EnvConfig {
-                resolution: [self.meta.resolution, self.meta.resolution],
-                max_steps: self.steps_per_ep,
-                ..EnvConfig::default()
-            },
-        )
-        .map_err(|e| err("internal", e.to_string()))?;
-        let space = env.action_space();
-        let mut policy = ScriptedPolicy::new(PolicyKind::default());
-        policy.reset();
-        let mut rng = folo_data::Rng::derive(&[ep_seed, 0xA1C7_1045]);
-
-        let first = env.reset(ep_seed);
-        let mut frames = Vec::with_capacity(self.steps_per_ep as usize + 1);
-        let mut actions = Vec::with_capacity(self.steps_per_ep as usize);
-        let mut rewards = Vec::with_capacity(self.steps_per_ep as usize);
-        let mut dones = Vec::with_capacity(self.steps_per_ep as usize);
-        frames.push(first.frame);
-        let mut info = first.info;
-        for _ in 0..self.steps_per_ep {
-            let act = policy.act(env.name(), &space, &info, &mut rng);
-            let out = env.step(&act);
-            actions.push(action_to_api(&act));
-            rewards.push(out.reward);
-            dones.push(out.done.is_done());
-            frames.push(out.frame);
-            info = out.info;
-            if out.done.is_done() {
-                break;
-            }
+fn validate_run_config(c: &WorldTrainConfig) -> ApiResult<()> {
+    for (name, dim) in [("width", c.width), ("height", c.height)] {
+        if let Some(v) = dim
+            && (!(8..=512).contains(&v) || !v.is_multiple_of(8))
+        {
+            return Err(err("invalid_config", format!("{name}: must be a multiple of 8 in 8..=512")));
         }
-        Ok((frames, actions, rewards, dones))
     }
+    if !(8..=512).contains(&c.imgsz) || !c.imgsz.is_multiple_of(8) {
+        return Err(err("invalid_config", "imgsz: must be a multiple of 8 in 8..=512"));
+    }
+    if c.memory_channels > 0
+        && (!(4..=512).contains(&c.memory_channels) || !c.memory_channels.is_multiple_of(4))
+    {
+        return Err(err("invalid_config", "memory_channels: must be 0 or a multiple of 4 in 4..=512"));
+    }
+    if !(1..=64).contains(&c.bptt_steps) {
+        return Err(err("invalid_config", "bptt_steps: must be in 1..=64"));
+    }
+    if let Some(p) = c.self_forcing_prob
+        && (!p.is_finite() || !(0.0..=1.0).contains(&p))
+    {
+        return Err(err("invalid_config", "self_forcing_prob: must be finite and in [0, 1]"));
+    }
+    if let Some(t) = c.terminal_oversample
+        && !(1..=64).contains(&t)
+    {
+        return Err(err("invalid_config", "terminal_oversample: must be in 1..=64"));
+    }
+    if let Some(ref vae) = c.vae_id
+        && vae.trim().is_empty()
+    {
+        return Err(err("invalid_config", "vae_id: must not be empty when specified"));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
-struct MockWorldRun {
-    run: WorldRun,
-    metrics: WorldRunMetrics,
+pub(super) struct MockWorldRun {
+    pub(super) run: WorldRun,
+    pub(super) metrics: WorldRunMetrics,
 }
 
 #[derive(Clone)]
@@ -634,7 +460,7 @@ impl MockWorlds {
         }
         let mut g = self.inner.lock().unwrap();
         g.seq += 1;
-        let id = format!("wds_{:04x}", (hash(name) ^ g.seq) & 0xFFFF);
+        let id = make_synth_id(name, g.seq);
         let ds = MockWorldDataset::new(
             id,
             name.into(),
@@ -765,7 +591,13 @@ impl MockWorlds {
             .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))
     }
 
-    pub(super) fn create_run(&self, req: &WorldTrainConfig, now: i64) -> ApiResult<WorldRun> {
+    pub(super) fn create_run(
+        &self,
+        req: &WorldTrainConfig,
+        cloud_target: Option<(CloudConnection, CloudOffer)>,
+        now: i64,
+    ) -> ApiResult<WorldRun> {
+        validate_run_config(req)?;
         let mut g = self.inner.lock().unwrap();
         let ds = g
             .datasets
@@ -781,6 +613,28 @@ impl MockWorlds {
         }
         let spe = ds.meta.splits.train.clamp(1, 4);
         let created = time::format(now);
+        let (device, cloud) = match (cloud_target, cfg.compute.as_ref()) {
+            (Some((conn, offer)), Some(compute)) => {
+                let dev = format!("{} at {}", offer.gpu, conn.name);
+                let deadline = time::format(now + (compute.max_hours * 3600.0) as i64);
+                let run_cloud = RunCloud {
+                    connection_id: conn.id,
+                    provider: conn.provider,
+                    instance_id: Some(format!("inst_{}", id.trim_start_matches("wrun_"))),
+                    phase: CloudPhase::Training,
+                    ended_in: None,
+                    progress: None,
+                    synced: None,
+                    cost_usd: offer.price_per_hour.map(|p| p * 0.05),
+                    max_hours: compute.max_hours,
+                    deadline: Some(deadline),
+                    unanswered_since: None,
+                    offer,
+                };
+                (dev, Some(run_cloud))
+            }
+            _ => ("NVIDIA GeForce RTX 4080 SUPER (vulkan)".into(), None),
+        };
         let run = WorldRun {
             id,
             name: cfg.name.clone(),
@@ -800,13 +654,13 @@ impl MockWorlds {
                 val_ssim_1step: 0.812,
                 acs_acc: 0.78,
             }),
-            device: "NVIDIA GeForce RTX 4080 SUPER (vulkan)".into(),
+            device,
             model_id: None,
             error: None,
             error_code: None,
             queue_position: None,
             dataset_name: Some(ds.meta.name),
-            cloud: None,
+            cloud,
             has_checkpoint: true,
             has_best: true,
         };
@@ -828,6 +682,10 @@ impl MockWorlds {
         entry.run.status = RunStatus::Stopped;
         entry.run.eta_s = None;
         entry.run.finished = Some(time::format(now));
+        if let Some(c) = entry.run.cloud.as_mut() {
+            c.ended_in = Some(c.phase);
+            c.phase = CloudPhase::Released;
+        }
         Ok(entry.run.clone())
     }
 

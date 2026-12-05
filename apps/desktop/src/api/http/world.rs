@@ -420,4 +420,94 @@ mod tests {
         api.world_delete_session("ws_1").unwrap();
         assert_req_line(&reqs, "DELETE /api/world/sessions/ws_1 HTTP/1.1");
     }
+
+    #[test]
+    fn world_wxh_sota_config_cloud_and_mid_run_session_wire_roundtrip() {
+        let cfg_json = r#"{"name":"wide-s","dataset_id":"wds_1","arch":"folo-world-s","epochs":25,"batch":16,"imgsz":128,"context_frames":4,"rollout_horizon":8,"denoise_steps":4,"solver":"midpoint","lr0":0.0003,"optimizer":"adamw","device":"auto","amp":true,"seed":42,"predict_reward":true,"predict_done":true,"width":128,"height":72,"memory_channels":32,"bptt_steps":4,"self_forcing_prob":0.5,"terminal_oversample":4,"cache_ram":true,"flip_augment":true,"vae_id":"vae_128","compute":{"connection_id":"cc_4d2a","offer_id":"o_4090","max_hours":6.0}}"#;
+        let run_json = format!(
+            r#"{{"id":"wrun_wide","name":"wide-s","status":"running","config":{cfg_json},"created":"2026-11-08T06:00:00Z","started":"2026-11-08T06:00:01Z","finished":null,"epoch":5,"epochs":25,"step":20,"steps_per_epoch":4,"eta_s":40.0,"best":null,"device":"RTX 4090 at RunPod","model_id":null,"error":null,"error_code":null,"queue_position":null,"dataset_name":"arena-64","has_checkpoint":true,"has_best":true,"cloud":{{"connection_id":"cc_4d2a","provider":"runpod","offer":{{"id":"o_4090","gpu":"RTX 4090","gpu_count":1,"vram_bytes":25769803776,"price_per_hour":0.69,"availability":"high"}},"instance_id":"inst_1","phase":"training","max_hours":6.0}}}}"#
+        );
+        let frame0 = r#"{"index":0,"width":128,"height":72,"url":"/api/world/sessions/ws_wide/frames/0","png_base64":null}"#;
+        let sess_json = format!(
+            r#"{{"id":"ws_wide","model_id":"wm_wide","arch":"folo-world-s","resolution":128,"width":128,"height":72,"memory_channels":32,"latent_space":true,"action_space":{{"kind":"discrete","names":["Stay","Up"]}},"denoise_steps":4,"solver":"midpoint","step":0,"created":"2026-11-08T07:00:00Z","frame":{frame0}}}"#
+        );
+        let (url, reqs) =
+            canned_server(vec![json("201 Created", &run_json), json("201 Created", &sess_json)]);
+        let api = HttpBackend::new(&url);
+
+        let cfg = WorldTrainConfig {
+            name: "wide-s".into(),
+            dataset_id: "wds_1".into(),
+            arch: WorldArch::FoloWorldS,
+            epochs: 25,
+            batch: 16,
+            imgsz: 128,
+            context_frames: 4,
+            rollout_horizon: 8,
+            denoise_steps: 4,
+            solver: WorldOdeSolver::Midpoint,
+            lr0: 3e-4,
+            optimizer: Optimizer::Adamw,
+            device: "auto".into(),
+            amp: true,
+            seed: 42,
+            predict_reward: true,
+            predict_done: true,
+            width: Some(128),
+            height: Some(72),
+            memory_channels: 32,
+            bptt_steps: 4,
+            self_forcing_prob: Some(0.5),
+            terminal_oversample: Some(4),
+            cache_ram: true,
+            flip_augment: true,
+            vae_id: Some("vae_128".into()),
+            compute: Some(Compute {
+                connection_id: "cc_4d2a".into(),
+                offer_id: "o_4090".into(),
+                max_hours: 6.0,
+                disk_gb: None,
+            }),
+        };
+        let run = api.world_create_run(&cfg).unwrap();
+        assert_eq!(run.config.resolved_size(), [128, 72]);
+        assert!(run.has_best && run.has_checkpoint);
+        assert_eq!(run.cloud.as_ref().unwrap().phase, CloudPhase::Training);
+
+        let raw_run = reqs.recv().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(raw_run.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["width"], 128);
+        assert_eq!(body["height"], 72);
+        assert_eq!(body["memory_channels"], 32);
+        assert_eq!(body["bptt_steps"], 4);
+        assert_eq!(body["self_forcing_prob"], 0.5);
+        assert_eq!(body["terminal_oversample"], 4);
+        assert_eq!(body["cache_ram"], true);
+        assert_eq!(body["flip_augment"], true);
+        assert_eq!(body["vae_id"], "vae_128");
+        assert_eq!(body["compute"]["connection_id"], "cc_4d2a");
+
+        let sess = api
+            .world_create_session(&CreateWorldSession {
+                model_id: String::new(),
+                run_id: Some("wrun_wide".into()),
+                checkpoint: Some("best".into()),
+                init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 7 },
+                denoise_steps: Some(4),
+                solver: Some(WorldOdeSolver::Midpoint),
+                seed: 7,
+                format: WorldStepFormat::Url,
+            })
+            .unwrap();
+        assert_eq!(
+            (sess.width, sess.height, sess.memory_channels, sess.latent_space),
+            (Some(128), Some(72), 32, true)
+        );
+        let raw_sess = reqs.recv().unwrap();
+        let sbody: serde_json::Value =
+            serde_json::from_str(raw_sess.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(sbody["run_id"], "wrun_wide");
+        assert_eq!(sbody["checkpoint"], "best");
+    }
 }

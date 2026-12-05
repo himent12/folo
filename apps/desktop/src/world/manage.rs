@@ -5,13 +5,15 @@ use folo_ui::{Context, Focusable, Window};
 
 use crate::api::*;
 use crate::app::{FoloApp, Route, text_input};
+use crate::input::InputEvent;
 use crate::store::Load;
 use crate::ui::*;
 
 use super::actions::{sanitize_solver, snap_denoise_steps};
 use super::state::{
-    WORLD_ARCHS, WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_EPOCHS_OPTIONS, WORLD_RES_OPTIONS,
-    WORLD_SOLVERS, WORLD_STEPS_OPTIONS, WorldNewRunForm, WorldSynthForm, WorldTab,
+    WORLD_ARCHS, WORLD_BPTT_OPTIONS, WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_EPOCHS_OPTIONS,
+    WORLD_MEMORY_OPTIONS, WORLD_RES_OPTIONS, WORLD_SELF_FORCING_OPTIONS, WORLD_SOLVERS, WORLD_STEPS_OPTIONS,
+    WORLD_TERMINAL_OVERSAMPLE_OPTIONS, WorldNewRunForm, WorldSynthForm, WorldTab, parse_world_dim,
 };
 
 impl FoloApp {
@@ -197,8 +199,41 @@ impl FoloApp {
     }
 
     pub fn world_open_new_run_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_cloud(cx);
         self.world.form_seq += 1;
         let name = text_input("Leave blank for auto name", "", cx);
+        let width_input = text_input("64", "64", cx);
+        let height_input = text_input("64", "64", cx);
+        let vae_id = text_input("None (pixel space)", "", cx);
+        let default_hours = folo_api::DEFAULT_MAX_HOURS;
+        let hours_input = text_input("12", hours_value(default_hours), cx);
+        let sub_w = cx.subscribe(&width_input, |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
+            if let Some(f) = this.world.new_run_form.as_mut() {
+                match parse_world_dim(s) {
+                    Some(v) => (f.width, f.width_invalid) = (v, false),
+                    None => f.width_invalid = true,
+                }
+                cx.notify();
+            }
+        });
+        let sub_h = cx.subscribe(&height_input, |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
+            if let Some(f) = this.world.new_run_form.as_mut() {
+                match parse_world_dim(s) {
+                    Some(v) => (f.height, f.height_invalid) = (v, false),
+                    None => f.height_invalid = true,
+                }
+                cx.notify();
+            }
+        });
+        let sub_hrs = cx.subscribe(&hours_input, |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
+            if let Some(f) = this.world.new_run_form.as_mut() {
+                match crate::cloud::parse_hours(s) {
+                    Some(h) => (f.max_hours, f.hours_invalid) = (h, false),
+                    None => f.hours_invalid = true,
+                }
+                cx.notify();
+            }
+        });
         window.focus(&name.read(cx).focus_handle(cx));
         self.world.new_run_form = Some(WorldNewRunForm {
             seq: self.world.form_seq,
@@ -206,13 +241,77 @@ impl FoloApp {
             dataset_idx: 0,
             arch_idx: 0,
             epochs_idx: 1,
-            imgsz_idx: 0,
+            width: 64,
+            height: 64,
+            width_input,
+            height_input,
+            width_invalid: false,
+            height_invalid: false,
             solver_idx: 0,
             amp: false,
+            memory_idx: 0,
+            bptt_idx: 0,
+            self_forcing_idx: 0,
+            terminal_oversample_idx: 0,
+            cache_ram: false,
+            flip_augment: false,
+            vae_id,
+            run_on: None,
+            offer: None,
+            max_hours: default_hours,
+            hours_input,
+            hours_invalid: false,
             submitting: false,
             error: None,
+            _subs: vec![sub_w, sub_h, sub_hrs],
         });
         cx.notify();
+    }
+
+    /// Applies a `(width, height)` resolution preset to the open New World Run form.
+    pub fn world_apply_size_preset(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+        let Some(f) = self.world.new_run_form.as_mut() else {
+            return;
+        };
+        f.width = w;
+        f.height = h;
+        f.width_invalid = false;
+        f.height_invalid = false;
+        let (wi, hi) = (f.width_input.clone(), f.height_input.clone());
+        wi.update(cx, |i, cx| i.set_text(w.to_string(), cx));
+        hi.update(cx, |i, cx| i.set_text(h.to_string(), cx));
+        cx.notify();
+    }
+
+    /// Ensures cloud offers are fetched and a valid GPU offer is preselected for the open World
+    /// New Run form when a cloud connection is selected.
+    pub fn world_sync_compute(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) =
+            self.world.new_run_form.as_ref().and_then(|f| f.run_on.clone()).filter(|_| self.cloud_on())
+        else {
+            return;
+        };
+        if self
+            .cloud
+            .connections
+            .ready()
+            .is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok))
+        {
+            if let Some(f) = self.world.new_run_form.as_mut() {
+                (f.run_on, f.offer) = (None, None);
+            }
+            return;
+        }
+        self.ensure_offers(&conn, false, cx);
+        let offers = self.cloud.offers.get(&conn).and_then(|l| l.ready()).map(|l| l.offers.clone());
+        let Some(f) = self.world.new_run_form.as_mut() else {
+            return;
+        };
+        if let Some(offers) = &offers
+            && f.offer.as_deref().is_none_or(|id| !offers.iter().any(|o| o.id == id))
+        {
+            f.offer = crate::cloud::pick_offer(offers, None).map(|o| o.id.clone());
+        }
     }
 
     pub fn world_close_new_run_form(&mut self, cx: &mut Context<Self>) {
@@ -224,6 +323,7 @@ impl FoloApp {
         let Some(datasets) = self.world.datasets.ready().map(|l| l.datasets.clone()) else {
             return;
         };
+        let cloud_on = self.cloud_on();
         let amp_available = self.world_amp_available();
         let Some(f) = self.world.new_run_form.as_mut().filter(|f| !f.submitting) else {
             return;
@@ -232,6 +332,38 @@ impl FoloApp {
             f.error = Some(ApiError::new("invalid_body", "Create a world dataset first"));
             return cx.notify();
         };
+        let w_text = f.width_input.read(cx).text().to_string();
+        let h_text = f.height_input.read(cx).text().to_string();
+        let (Some(w), Some(h)) = (parse_world_dim(&w_text), parse_world_dim(&h_text)) else {
+            f.width_invalid = parse_world_dim(&w_text).is_none();
+            f.height_invalid = parse_world_dim(&h_text).is_none();
+            f.error =
+                Some(ApiError::new("invalid_config", "Width and height must be multiples of 8 in 8..=512"));
+            return cx.notify();
+        };
+        (f.width, f.height, f.width_invalid, f.height_invalid) = (w, h, false, false);
+
+        let is_cloud = cloud_on && f.run_on.is_some();
+        let compute = if is_cloud {
+            let hrs_text = f.hours_input.read(cx).text().to_string();
+            let Some(hrs) = crate::cloud::parse_hours(&hrs_text) else {
+                f.hours_invalid = true;
+                f.error = Some(ApiError::new("invalid_config", "Stop after must be from 0.25 to 720 hours"));
+                return cx.notify();
+            };
+            (f.max_hours, f.hours_invalid) = (hrs, false);
+            let Some(c) = crate::cloud::form_compute(true, f.run_on.as_deref(), f.offer.as_deref(), hrs)
+            else {
+                f.error = Some(ApiError::new("invalid_config", "Choose an available cloud GPU offer first"));
+                return cx.notify();
+            };
+            Some(c)
+        } else {
+            None
+        };
+
+        let vae_text = f.vae_id.read(cx).text().trim().to_string();
+        let vae_id = (!vae_text.is_empty()).then_some(vae_text);
         f.submitting = true;
         f.error = None;
         let seq = f.seq;
@@ -242,7 +374,7 @@ impl FoloApp {
             arch: WORLD_ARCHS[f.arch_idx % WORLD_ARCHS.len()],
             epochs: WORLD_EPOCHS_OPTIONS[f.epochs_idx % WORLD_EPOCHS_OPTIONS.len()],
             batch: 16,
-            imgsz: WORLD_RES_OPTIONS[f.imgsz_idx % WORLD_RES_OPTIONS.len()],
+            imgsz: w.max(h),
             context_frames: 4,
             rollout_horizon: 8,
             denoise_steps: 4,
@@ -250,20 +382,22 @@ impl FoloApp {
             lr0: 3e-4,
             optimizer: Optimizer::Adamw,
             device: "auto".into(),
-            amp: f.amp && amp_available,
+            amp: f.amp && (amp_available || is_cloud),
             seed: self.world.seed,
             predict_reward: true,
             predict_done: true,
-            width: None,
-            height: None,
-            memory_channels: 0,
-            bptt_steps: 1,
-            self_forcing_prob: None,
-            terminal_oversample: None,
-            cache_ram: false,
-            flip_augment: false,
-            vae_id: None,
-            compute: None,
+            width: Some(w),
+            height: Some(h),
+            memory_channels: WORLD_MEMORY_OPTIONS[f.memory_idx % WORLD_MEMORY_OPTIONS.len()],
+            bptt_steps: WORLD_BPTT_OPTIONS[f.bptt_idx % WORLD_BPTT_OPTIONS.len()],
+            self_forcing_prob: WORLD_SELF_FORCING_OPTIONS
+                [f.self_forcing_idx % WORLD_SELF_FORCING_OPTIONS.len()],
+            terminal_oversample: WORLD_TERMINAL_OVERSAMPLE_OPTIONS
+                [f.terminal_oversample_idx % WORLD_TERMINAL_OVERSAMPLE_OPTIONS.len()],
+            cache_ram: f.cache_ram,
+            flip_augment: f.flip_augment,
+            vae_id,
+            compute,
         };
         cx.notify();
         self.fetch(

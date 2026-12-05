@@ -236,6 +236,9 @@ impl FoloApp {
         if !self.world_on() || self.hold_loading {
             return;
         }
+        if self.cloud_on() {
+            self.ensure_cloud(cx);
+        }
         let epoch = self.world.epoch;
         if self.world.envs.needs_fetch() {
             self.world.envs = Load::Loading;
@@ -469,9 +472,11 @@ impl FoloApp {
     }
 
     pub fn world_select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        let was_run_source = self.world.active_run_source.take().is_some();
         let prev_id =
             self.world.active_model().map(|m| m.id.clone()).or_else(|| self.world.selected_model_id.clone());
-        let switched = prev_id.as_deref() != Some(model_id.as_str())
+        let switched = was_run_source
+            || prev_id.as_deref() != Some(model_id.as_str())
             || self.world.session.as_ref().is_some_and(|s| s.model_id != model_id);
         if switched {
             self.world_invalidate_session(cx);
@@ -494,12 +499,69 @@ impl FoloApp {
         self.world_start_session(cx);
     }
 
+    /// Opens a running or completed world training run's checkpoint (`best` or `last`) directly in
+    /// the World Playground, falling back to `run.model_id` when no run-local checkpoint is flagged.
+    pub fn world_open_run_in_playground(
+        &mut self,
+        run_id: String,
+        checkpoint: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let run = self.world.runs.ready().and_then(|l| l.runs.iter().find(|r| r.id == run_id)).cloned();
+        let Some(run) = run else {
+            return;
+        };
+        if !run.has_best && !run.has_checkpoint {
+            if let Some(model_id) = run.model_id {
+                self.world_open_model_in_playground(model_id, cx);
+            } else {
+                self.toast(Tone::Warning, "No checkpoint saved for this run yet", None, cx);
+            }
+            return;
+        }
+        let ckpt = match checkpoint {
+            Some("best") if run.has_best => "best",
+            Some("last") => "last",
+            _ if run.has_best => "best",
+            _ => "last",
+        };
+        let ds_env = self
+            .world
+            .datasets
+            .ready()
+            .and_then(|l| l.datasets.iter().find(|d| d.id == run.config.dataset_id))
+            .and_then(|d| d.env.clone());
+        let env = match ds_env.as_deref() {
+            Some(e @ ("arena" | "breakout" | "drive")) => e,
+            _ => {
+                let lower = run.name.to_ascii_lowercase();
+                if lower.contains("breakout") {
+                    "breakout"
+                } else if lower.contains("drive") {
+                    "drive"
+                } else {
+                    "arena"
+                }
+            }
+        };
+        self.world.selected_env = env.into();
+        self.world.solver = sanitize_solver(run.config.solver);
+        self.world.denoise_steps = snap_denoise_steps(run.config.denoise_steps);
+        self.world.active_run_source = Some((run_id, ckpt.into()));
+        self.world.tab = WorldTab::Playground;
+        self.world_start_session(cx);
+    }
+
     /// Starts (or replaces) the active interactive World Playground session.
     pub fn world_start_session(&mut self, cx: &mut Context<Self>) {
         if self.hold_loading {
             return;
         }
-        let Some(model) = self.world.active_model().cloned() else {
+        let (model_id, run_id, checkpoint) = if let Some((rid, ckpt)) = self.world.active_run_source.clone() {
+            (String::new(), Some(rid), Some(ckpt))
+        } else if let Some(model) = self.world.active_model().cloned() {
+            (model.id, None, None)
+        } else {
             self.toast(Tone::Warning, "No world model available", None, cx);
             return;
         };
@@ -530,9 +592,9 @@ impl FoloApp {
         self.world.solver = solver;
         self.world.denoise_steps = denoise_steps;
         let req = CreateWorldSession {
-            model_id: model.id.clone(),
-            run_id: None,
-            checkpoint: None,
+            model_id,
+            run_id,
+            checkpoint,
             init: WorldSessionInit::EnvSeed { env: self.world.selected_env.clone(), seed: self.world.seed },
             denoise_steps: Some(denoise_steps),
             solver: Some(solver),

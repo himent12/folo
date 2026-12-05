@@ -176,7 +176,9 @@ Methods on `FoloTracker`:
 ### `FoloWorld` (interactive world models)
 
 Runs action-conditioned flow-matching world models (`folo-world-*`, `folo.task = "world"`) directly in the browser on
-WebGPU (with optional `f16` weights and `ForwardPlans::run_many` command-list replay) or WASM SIMD128 CPU.
+WebGPU (with optional `f16` weights and `ForwardPlans::run_many` command-list replay) or WASM SIMD128 CPU — supporting
+pixel-space `FlowWorldModel`, paired `WorldVae` + `LatentFlowWorldModel` (`folo.task = "world-vae"`), opt-in recurrent
+`SpatialMemoryCell` (`memory_channels > 0`), and rectangular `width × height` frames.
 
 ```js
 import init, { FoloWorld } from "/folo-wasm/folo_wasm.js";
@@ -185,15 +187,20 @@ await init();
 const bytes = new Uint8Array(await (await fetch("./world-arena-f16.folo")).arrayBuffer());
 const world = await FoloWorld.load(bytes, { backend: "auto", precision: "auto", solver: "midpoint", denoiseSteps: 2, seed: 42 });
 
+// Or load a latent-space world model paired with a WorldVae (.folo with folo.task = "world-vae"):
+// const vaeBytes = new Uint8Array(await (await fetch("./world-vae-d8c8-f16.folo")).arrayBuffer());
+// const latentWorld = await FoloWorld.loadWithVae(modelBytes, vaeBytes, { backend: "auto", solver: "euler", denoiseSteps: 1 });
+// (Equivalently: FoloWorld.load(modelBytes, { vaeBytes, backend: "auto" }))
+
 world.backend();                                       // "webgpu" | "cpu"
-world.info();                                          // arch, width, height, contextFrames, actionSpace, params, ...
+world.info();                                          // arch, width, height, latentSpace, memoryChannels, contextFrames, actionSpace, params, ...
 
 // Seed from a built-in pure-Rust environment ("arena" | "breakout" | "drive") — also enables Real vs Model shadow stepping:
 const initRgba = world.resetEnv("arena", 42);          // Uint8Array (width * height * 4)
 // Or seed from custom canvas RGBA pixels (single frame or oldest-to-newest array):
 // world.resetRgba(imageData.data, imageData.width, imageData.height, 42);
 
-// O(1) counterfactual branching + async step:
+// O(1) counterfactual branching (preserving context, action history, and recurrent SpatialMemoryCell state) + async step:
 const forkId = world.fork();
 const out = await world.step(1, { solver: "euler", denoiseSteps: 3, cfgScale: 1.0 });
 // Draw directly onto a 2D canvas:
@@ -201,15 +208,21 @@ ctx.putImageData(new ImageData(new Uint8ClampedArray(out.rgba.buffer, out.rgba.b
 // Optional Real vs Model shadow frame when seeded with resetEnv:
 if (out.realRgba) { /* draw out.realRgba side by side */ }
 
-world.restore(forkId);                                 // branch again from the exact same state & RNG counter
+world.restore(forkId);                                 // branch again from the exact same state, memory & RNG counter
 const alt = await world.step(2);
 world.dropSnapshot(forkId);
 world.free();
 ```
 
-#### `FoloWorld.load(bytes, options?) → Promise<FoloWorld>`
-`bytes` is a `Uint8Array` or `ArrayBuffer` containing a `folo.task = "world"` `.folo` weights or checkpoint file (EMA
-weights are loaded automatically when present; non-world detection `.folo` files reject cleanly). Options (`WorldLoadOptions`, all optional):
+#### `FoloWorld.load(bytes, options?)` & `FoloWorld.loadWithVae(modelBytes, vaeBytes, options?) → Promise<FoloWorld>`
+`bytes` (`modelBytes`) is a `Uint8Array` or `ArrayBuffer` containing a `folo.task = "world"` `.folo` weights or
+checkpoint file (EMA weights are loaded automatically when present; non-world detection `.folo` files reject cleanly).
+For latent-space models (`latent_space = true`), pass the companion `folo.task = "world-vae"` `.folo` bytes either via
+`FoloWorld.loadWithVae(modelBytes, vaeBytes, options?)` or `FoloWorld.load(modelBytes, { ...options, vaeBytes })` —
+`FoloWorld` validates matching `latent_channels`, `spatial_downsample`, and rectangular `width × height` divisibility
+up front and runs the full latent ODE integration + VAE decode inside `LatentFlowWorldModel` (`ForwardPlans::run_many`
+on WebGPU). Pixel-space models loaded with a VAE or latent models loaded without one reject cleanly with an `Error`.
+Options (`WorldLoadOptions`, all optional):
 
 | option | default | meaning |
 |---|---|---|
@@ -218,27 +231,31 @@ weights are loaded automatically when present; non-world detection `.folo` files
 | `solver` | file's `default_solver` | default ODE integrator: `"euler"`, `"midpoint"`, or `"heun"` |
 | `denoiseSteps` | file's `default_denoise_steps` | default ODE denoising steps per frame (`>= 1`) |
 | `seed` | `0` | initial Philox RNG seed (non-negative integer) |
+| `vaeBytes` | omitted | (`FoloWorld.load` only) optional `Uint8Array` / `ArrayBuffer` holding companion `folo.task = "world-vae"` weights for latent-space models |
 
 #### Methods on `FoloWorld`
-- `world.resetRgba(rgba, width, height, seed?) → void`: resets the context buffer from a single RGBA `Uint8Array` /
-  `Uint8ClampedArray` (or an oldest-to-newest array of frames) of size `width × height × 4`, resizing to the model's
-  `width × height` if needed, and clears any active shadow environment.
-- `world.resetEnv(envId, seed?) → Uint8Array`: resets the context buffer from a built-in pure-Rust environment
-  (`"arena"`, `"breakout"`, or `"drive"`), retains a shadow environment for zero-server Real vs Model stepping, and
-  returns the initial frame as a tight RGBA `Uint8Array` (`width × height × 4`).
+- `world.resetRgba(rgba, width, height, seed?) → void`: resets the context buffer (and clears any recurrent
+  `SpatialMemoryCell` hidden state) from a single RGBA `Uint8Array` / `Uint8ClampedArray` (or an oldest-to-newest array
+  of frames) of size `width × height × 4`, resizing to the model's rectangular `width × height` if needed, and clears
+  any active shadow environment.
+- `world.resetEnv(envId, seed?) → Uint8Array`: resets the context buffer (and clears any recurrent memory state) from a
+  built-in pure-Rust environment (`"arena"`, `"breakout"`, or `"drive"`), retains a shadow environment rendered at the
+  model's rectangular `width × height` for zero-server Real vs Model stepping, and returns the initial frame as a tight
+  RGBA `Uint8Array` (`width × height × 4`).
 - `world.step(action, options?) → Promise<WorldStepJsResult>`: advances one rollout step with a discrete index
   (`number`) or continuous vector (`number[]` or `Float32Array`) and optional per-step overrides
   (`WorldStepOptions`: `{ solver?, denoiseSteps?, cfgScale? }`). On WebGPU, frame, reward, and done tensors are
   downloaded asynchronously (`download_async` / `download_many_async`, never blocking the page thread). Resolves to
   `{ step, width, height, rgba, reward, done, latencyMs, realRgba, realReward, realDone }`, where `rgba` (and optional
   `realRgba`) is a `Uint8Array` of length `width × height × 4` with alpha `255`.
-- `world.fork() → number`: takes an O(1) snapshot of the device-resident context tensor, step/RNG counters, and shadow
-  environment (bounded to 64 live handles, evicting the oldest when full).
+- `world.fork() → number`: takes an O(1) snapshot of the device-resident context tensor, action history, recurrent
+  `SpatialMemoryCell` hidden state (when `memoryChannels > 0`), step/RNG counters, and shadow environment (bounded to
+  64 live handles, evicting the oldest when full).
 - `world.restore(handle) → void`: restores a previously forked snapshot without consuming it so multiple counterfactual
   actions can branch from the same handle.
 - `world.dropSnapshot(handle) → void`: releases a snapshot handle.
 - `world.setSampleConfig(options) → void`: updates the default `solver`, `denoiseSteps`, and/or `cfgScale`.
-- `world.info() → WorldInfo`: returns `{ arch, width, height, contextFrames, defaultSolver, defaultDenoiseSteps, actionSpace, predictReward, predictDone, params, backend, precision, device, adapter, fallback, precisionFallback, simd128, threads, shadowEnv }`.
+- `world.info() → WorldInfo`: returns `{ arch, width, height, contextFrames, latentSpace, memoryChannels, defaultSolver, defaultDenoiseSteps, actionSpace, predictReward, predictDone, params, backend, precision, device, adapter, fallback, precisionFallback, simd128, threads, shadowEnv }`.
 - `world.backend() → "webgpu" | "cpu"`: returns the active backend.
 - `world.free()`: releases wasm and GPU buffers.
 

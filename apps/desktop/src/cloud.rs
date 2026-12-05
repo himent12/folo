@@ -297,6 +297,7 @@ impl FoloApp {
             move |this, r, cx| {
                 this.cloud.offers.insert(b, r.into());
                 this.sync_compute(cx);
+                this.world_sync_compute(cx);
             },
         );
     }

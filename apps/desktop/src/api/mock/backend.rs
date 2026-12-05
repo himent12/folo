@@ -889,9 +889,17 @@ impl Backend for MockBackend {
         fn world_runs(&self) -> ApiResult<WorldRunList> => runs;
         fn world_models(&self) -> ApiResult<WorldModelList> => models;
     }
+    fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> {
+        self.check()?;
+        let cloud_target = match req.compute.as_ref() {
+            Some(c) => Some(self.compute_offer_for_device(c, &req.device)?),
+            None => None,
+        };
+        self.worlds.create_run(req, cloud_target, self.sim_now())
+    }
+
     delegate_worlds! { now
         fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> ApiResult<WorldDataset> => create_synthetic_dataset;
-        fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> => create_run;
         fn world_stop_run(&self, id: &str) -> ApiResult<WorldRun> => stop_run;
         fn world_create_session(&self, req: &CreateWorldSession) -> ApiResult<WorldSession> => create_session;
     }

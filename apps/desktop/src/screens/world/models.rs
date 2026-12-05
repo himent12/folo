@@ -13,7 +13,9 @@ use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
 
-use super::{action_space_summary, fmt_opt_f32, fmt_pct, world_table_head};
+use super::{
+    action_space_summary, fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_table_head,
+};
 
 /// Responsive column visibility and widths for the Trained World Models table so all model
 /// operations stay visible and unclipped down to narrow sidebar widths (including 1120px).
@@ -180,13 +182,18 @@ impl FoloApp {
                             .mx(px(space::S_1))
                             .px(px(space::S_3))
                             .rounded(px(radius::MD));
+                        let meta_badges = world_arch_meta_badges(t, m.memory_channels, m.latent_space);
                         let row_el = (if is_sel {
                             base_row.bg(t.bg_selected).cursor_pointer()
                         } else {
                             base_row.click_bg(t)
                         })
                         .child(
-                            div().grow().child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name)),
+                            hstack(space::S_2)
+                                .grow()
+                                .min_w_0()
+                                .child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name))
+                                .children(meta_badges),
                         )
                         .when(cols.arch, |d| {
                             d.child(
@@ -322,19 +329,20 @@ impl FoloApp {
                 .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.4}", h.delta_l1))))
         });
 
+        let size_str = fmt_world_size(model.width, model.height, model.imgsz);
+        let eval_meta_badges = world_arch_meta_badges(t, model.memory_channels, model.latent_space);
         Some(
             panel_col(t)
-                .child(panel_header(t, &format!("Evaluation & Horizon Decay · {}", model.name)).child(
-                    sm_tnum(
-                        t.text_tertiary,
-                        format!(
-                            "{} · {}×{} · {size_val} {size_unit}",
-                            model.arch.as_str(),
-                            model.imgsz,
-                            model.imgsz
-                        ),
+                .child(
+                    panel_header(t, &format!("Evaluation & Horizon Decay · {}", model.name)).child(
+                        hstack(space::S_2)
+                            .child(sm_tnum(
+                                t.text_tertiary,
+                                format!("{} · {size_str} · {size_val} {size_unit}", model.arch.as_str()),
+                            ))
+                            .children(eval_meta_badges),
                     ),
-                ))
+                )
                 .child(div().pad_xy(space::S_4, space::S_3).rule_b(t).child(kpis))
                 .child(horizon_head)
                 .children(horizon_rows)

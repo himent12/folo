@@ -105,6 +105,8 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   PSNR and 1-step SSIM on both environments (DIAMOND leads mean 16-step `breakout64` SSIM `0.9825` vs `0.9750`) and
   leading the `NM512/dreamerv3-torch` PyTorch reproduction on PSNR, SSIM, and `breakout64` reward MAE (`dreamerv3-torch`
   edges `arena64` reward MAE `0.0473` vs `0.0476`; docs/WORLD.md)
+- [x] world models Tier 1 & Tier 2 training & UX wave (`folo-wasm`, `folo-world`, `folo-data`, `folo-server`, `folo-cli`, `web/`, `apps/desktop/`, #953–#956 + Wave 2):
+  `folo-wasm` `FoloWorld.loadWithVae` / `options.vaeBytes` for `WorldVae` + `LatentFlowWorldModel`, recurrent `SpatialMemoryCell` (`memoryChannels`), and rectangular `width × height` (#953); latent `WorldTrainer` + pre-encoded `LatentEpisodeCache` with 64-bit VAE fingerprint validation, `WorldRamCache`, and temporally consistent `SequenceAugmentConfig` (#954); custom world dataset importers (`import_frames_with_log`, `import_video_with_log` via `ffmpeg`, `import_episodes_jsonl`) and automatic horizontal-flip action remapping (`infer_flip_action_map`; #955); rectangular `W×H`, memory/BPTT/Self-Forcing/terminal/RAM controls, mid-run checkpoint Playground sessions (`run_id` + `checkpoint: "best" | "last"`), and cloud GPU world runs (`WorldTrainConfig.compute`, `world_dataset` chunked uploads, live SSE mirroring; #956); plus Studio & FOLO Desktop World Models upgrades (rectangular W×H presets, SOTA controls, VAE picker, cloud compute selector, rollout PSNR/SSIM decay & counterfactual ACS charts, and one-click mid-run checkpoint Playground launch) and CLI `vae`/`pack`/`split`/`import` & SOTA training flags
 
 ## M5 — polish
 - [x] README showcase, QUICKSTART, screenshots, llms.txt (#71)

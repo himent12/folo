@@ -1,5 +1,6 @@
 //! Live interactive mock world sessions backed by `folo_data::world::Environment` (`arena`,
-//! `breakout`, `drive`), supporting real PNG rendering, rewards/dones, and non-mutating
+//! `breakout`, `drive`), supporting real PNG rendering at rectangular `W×H`, mid-run checkpoint
+//! loading (`run_id` + `checkpoint: "best" | "last"`), rewards/dones, and non-mutating
 //! counterfactual branching rollouts via `clone_box()`.
 
 use std::collections::VecDeque;
@@ -10,9 +11,8 @@ use crate::api::time;
 use crate::api::*;
 use crate::synth::hash;
 
-use super::{
-    MockWorldDataset, MockWorlds, action_space_to_data, canonical_env, encode_png, err, validate_action,
-};
+use super::datasets::{MockWorldDataset, canonical_env};
+use super::{MockWorldModel, MockWorlds, action_space_to_data, encode_png, err, validate_action};
 
 const MAX_SESSIONS: usize = 32;
 /// Aligned with `folo-server`'s `SESSION_FRAME_CACHE` so a max-size rollout never evicts its own URLs.
@@ -40,7 +40,7 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 fn format_session_frame(
     session_id: &str,
-    resolution: u32,
+    size: [u32; 2],
     index: u64,
     key: &str,
     png: &[u8],
@@ -51,7 +51,7 @@ fn format_session_frame(
         WorldStepFormat::Base64 => (None, Some(encode_base64(png))),
         WorldStepFormat::None => (None, None),
     };
-    WorldStepFrame { index, width: resolution, height: resolution, url, png_base64 }
+    WorldStepFrame { index, width: size[0], height: size[1], url, png_base64 }
 }
 
 fn resolve_sample_overrides(
@@ -102,7 +102,9 @@ pub(super) struct MockWorldSession {
     id: String,
     model_id: String,
     arch: WorldArch,
-    resolution: u32,
+    size: [u32; 2],
+    memory_channels: u32,
+    latent_space: bool,
     action_space: WorldActionSpace,
     data_action_space: ActionSpace,
     denoise_steps: u32,
@@ -135,7 +137,7 @@ impl MockWorldSession {
     }
 
     fn frame_meta(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
-        format_session_frame(&self.id, self.resolution, index, key, png, format)
+        format_session_frame(&self.id, self.size, index, key, png, format)
     }
 
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
@@ -143,17 +145,17 @@ impl MockWorldSession {
             id: self.id.clone(),
             model_id: self.model_id.clone(),
             arch: self.arch,
-            resolution: self.resolution,
+            resolution: self.size[0].max(self.size[1]),
             action_space: self.action_space.clone(),
             denoise_steps: self.denoise_steps,
             solver: self.solver,
             step: self.step,
             created: self.created.clone(),
             frame: self.frame_meta(self.step, &self.current_key, &self.current_png, format),
-            width: Some(self.resolution),
-            height: Some(self.resolution),
-            memory_channels: 0,
-            latent_space: false,
+            width: Some(self.size[0]),
+            height: Some(self.size[1]),
+            memory_channels: self.memory_channels,
+            latent_space: self.latent_space,
         }
     }
 }
@@ -163,14 +165,14 @@ impl MockWorlds {
         datasets: &[MockWorldDataset],
         model_env_name: &str,
         model_space: &ActionSpace,
-        resolution: u32,
+        size: [u32; 2],
         init: &WorldSessionInit,
         seed: u64,
     ) -> ApiResult<(Box<dyn Environment>, Vec<u8>)> {
         let make_model_env = |s: u64| -> ApiResult<Box<dyn Environment>> {
             let mut sim = create_env(
                 model_env_name,
-                EnvConfig { resolution: [resolution, resolution], max_steps: 4096, ..EnvConfig::default() },
+                EnvConfig { resolution: size, max_steps: 4096, ..EnvConfig::default() },
             )
             .map_err(|e| err("internal", e.to_string()))?;
             sim.reset(s);
@@ -181,11 +183,7 @@ impl MockWorlds {
                 let env_id = canonical_env(env)?;
                 let mut sim = create_env(
                     env_id,
-                    EnvConfig {
-                        resolution: [resolution, resolution],
-                        max_steps: 4096,
-                        ..EnvConfig::default()
-                    },
+                    EnvConfig { resolution: size, max_steps: 4096, ..EnvConfig::default() },
                 )
                 .map_err(|e| err("internal", e.to_string()))?;
                 let first = sim.reset(*env_seed);
@@ -222,13 +220,86 @@ impl MockWorlds {
         req: &CreateWorldSession,
         now: i64,
     ) -> ApiResult<WorldSession> {
+        let model_id_arg = req.model_id.trim();
+        let run_id_arg = req.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if model_id_arg.is_empty() && run_id_arg.is_none() {
+            return Err(err("invalid_body", "specify either `model_id` or `run_id`"));
+        }
+        if !model_id_arg.is_empty() && run_id_arg.is_some() {
+            return Err(err("invalid_body", "specify either `model_id` or `run_id`, not both"));
+        }
+        if run_id_arg.is_none() && req.checkpoint.is_some() {
+            return Err(err("invalid_body", "`checkpoint` is only valid when `run_id` is specified"));
+        }
+        if let Some(ref ckpt) = req.checkpoint
+            && !matches!(ckpt.as_str(), "best" | "last")
+        {
+            return Err(err("invalid_config", format!("checkpoint must be `best` or `last`, got `{ckpt}`")));
+        }
+
         let mut g = self.inner.lock().unwrap();
-        let entry = g
-            .models
-            .iter()
-            .find(|m| m.model.id == req.model_id)
-            .cloned()
-            .ok_or_else(|| err("model_not_found", format!("No world model '{}'", req.model_id)))?;
+        let entry = if let Some(run_id) = run_id_arg {
+            let r = g
+                .runs
+                .iter()
+                .find(|r| r.run.id == run_id)
+                .map(|r| r.run.clone())
+                .ok_or_else(|| err("world_run_not_found", format!("No world run '{run_id}'")))?;
+            let want_best = req.checkpoint.as_deref() == Some("best");
+            if want_best && !r.has_best {
+                return Err(err(
+                    "world_model_not_found",
+                    format!("World run '{run_id}' has no best checkpoint saved yet"),
+                ));
+            }
+            if !r.has_checkpoint && !r.has_best {
+                return Err(err(
+                    "world_model_not_found",
+                    format!("World run '{run_id}' has no checkpoint saved yet"),
+                ));
+            }
+            let ds =
+                g.datasets.iter().find(|d| d.meta.id == r.config.dataset_id).cloned().ok_or_else(|| {
+                    err("dataset_not_found", format!("No world dataset '{}'", r.config.dataset_id))
+                })?;
+            let is_last = req.checkpoint.as_deref() == Some("last");
+            let [w, h] = r.config.resolved_size();
+            let suffix = run_id.strip_prefix("wrun_").unwrap_or(run_id);
+            let synth_model_id = if is_last { format!("wm_{suffix}-last") } else { format!("wm_{suffix}") };
+            MockWorldModel {
+                model: WorldModel {
+                    id: synth_model_id,
+                    name: r.name,
+                    arch: r.config.arch,
+                    imgsz: w.max(h),
+                    context_frames: r.config.context_frames,
+                    denoise_steps: r.config.denoise_steps,
+                    solver: r.config.solver,
+                    action_space: ds.meta.action_space,
+                    predict_reward: r.config.predict_reward,
+                    predict_done: r.config.predict_done,
+                    params: 3_420_000,
+                    bytes: 13_698_432,
+                    created: r.created,
+                    run_id: Some(run_id.into()),
+                    dataset_id: Some(r.config.dataset_id),
+                    eval: None,
+                    precision: Some(ModelPrecision::F32),
+                    path: None,
+                    width: Some(w),
+                    height: Some(h),
+                    memory_channels: r.config.memory_channels,
+                    latent_space: r.config.vae_id.is_some(),
+                },
+                env_name: ds.env_name,
+            }
+        } else {
+            g.models
+                .iter()
+                .find(|m| m.model.id == model_id_arg)
+                .cloned()
+                .ok_or_else(|| err("model_not_found", format!("No world model '{model_id_arg}'")))?
+        };
         if g.sessions.len() >= MAX_SESSIONS
             && let Some(oldest) = g.sessions.keys().next().cloned()
         {
@@ -241,18 +312,22 @@ impl MockWorlds {
             req.denoise_steps,
         )?;
         let data_space = action_space_to_data(&entry.model.action_space)?;
-        let resolution = entry.model.imgsz.max(32);
+        let w = entry.model.width.unwrap_or(entry.model.imgsz).max(8);
+        let h = entry.model.height.unwrap_or(entry.model.imgsz).max(8);
+        let size = [w, h];
         let (env, initial_png) =
-            Self::init_env(&g.datasets, &entry.env_name, &data_space, resolution, &req.init, req.seed)?;
+            Self::init_env(&g.datasets, &entry.env_name, &data_space, size, &req.init, req.seed)?;
         g.seq += 1;
-        let id = format!("ws_{:04x}", (hash(&req.model_id) ^ g.seq) & 0xFFFF);
+        let id = format!("ws_{:04x}", (hash(&entry.model.id) ^ g.seq) & 0xFFFF);
         let mut frames = VecDeque::with_capacity(16);
         frames.push_back(("0".into(), initial_png.clone()));
         let sess = MockWorldSession {
             id: id.clone(),
             model_id: entry.model.id,
             arch: entry.model.arch,
-            resolution,
+            size,
+            memory_channels: entry.model.memory_channels,
+            latent_space: entry.model.latent_space,
             action_space: entry.model.action_space,
             data_action_space: data_space,
             denoise_steps,
@@ -333,14 +408,8 @@ impl MockWorlds {
             .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))?;
         let init = req.init.clone().unwrap_or_else(|| sess.original_init.clone());
         let seed = req.seed.unwrap_or(sess.original_seed);
-        let (env, png) = Self::init_env(
-            &datasets,
-            &sess.model_env_name,
-            &sess.data_action_space,
-            sess.resolution,
-            &init,
-            seed,
-        )?;
+        let (env, png) =
+            Self::init_env(&datasets, &sess.model_env_name, &sess.data_action_space, sess.size, &init, seed)?;
         sess.env = env;
         sess.step = 0;
         let key = sess.next_key();
@@ -371,8 +440,8 @@ impl MockWorlds {
             }
             validated.push(acts);
         }
-        let (start_step, session_id, resolution, predict_reward, predict_done) =
-            (sess.step, sess.id.clone(), sess.resolution, sess.predict_reward, sess.predict_done);
+        let (start_step, session_id, size, predict_reward, predict_done) =
+            (sess.step, sess.id.clone(), sess.size, sess.predict_reward, sess.predict_done);
         let mut staged: Vec<(String, Vec<u8>)> = Vec::new();
         let mut out_branches = Vec::with_capacity(validated.len());
         let mut total_steps = 0usize;
@@ -388,7 +457,7 @@ impl MockWorlds {
                 let key = sess.next_key();
                 frames.push(format_session_frame(
                     &session_id,
-                    resolution,
+                    size,
                     start_step + offset as u64 + 1,
                     &key,
                     &png,
