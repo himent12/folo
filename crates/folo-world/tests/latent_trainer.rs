@@ -277,10 +277,12 @@ fn latent_world_trainer_bit_exact_resume_with_self_forcing_and_bptt_memory() {
     let ds = synth_arena_dataset(2, 7, [32, 32], 505, true);
     let vae = tiny_vae_d4c4(88);
 
-    // Run both: (a) single-step + Self-Forcing, and (b) recurrent SpatialMemoryCell + BPTT + AMP.
-    for (tag, mem_ch, bptt, sf_prob, amp) in
-        [("sf", 0usize, 1usize, 0.5f32, false), ("bptt_amp", 8, 2, 0.0, true)]
-    {
+    // Run: (a) single-step + Self-Forcing, (b) recurrent BPTT + AMP, and (c) recurrent BPTT + Self-Forcing + AMP.
+    for (tag, mem_ch, bptt, sf_prob, amp) in [
+        ("sf", 0usize, 1usize, 0.5f32, false),
+        ("bptt_amp", 8, 2, 0.0, true),
+        ("bptt_sf_amp", 8, 2, 0.5, true),
+    ] {
         let model_cfg = WorldModelConfig::new(
             WorldScale::TinyTest,
             [32, 32],

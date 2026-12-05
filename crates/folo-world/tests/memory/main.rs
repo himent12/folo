@@ -2,6 +2,7 @@
 //! training, delayed-cue long-horizon recall, `.folo` IO / bit-exact resume, O(1) `RolloutState`
 //! branching, and GPU `ForwardPlans::run_many` parity & replay.
 
+mod bptt_self_forcing;
 mod rollout_and_contracts;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -403,6 +404,7 @@ fn delayed_cue_memory_recall_beats_stateless_baseline() {
             weight_decay: 0.0,
             warmup_iters: 2,
             bptt_steps: 9,
+            self_forcing_prob: 0.0,
             use_ema: false,
             seed: 42,
             device: Device::Cpu,

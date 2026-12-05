@@ -97,10 +97,16 @@ pub struct WorldTrainConfig {
     #[serde(default = "default_legacy_terminal_oversample")]
     pub terminal_oversample: usize,
     /// Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of replacing the most
-    /// recent context frame with a `no_grad` 1-step `t = 0` model prediction after warmup (Self-Forcing).
-    /// Active only for single-step training (`bptt_steps == 1`; inactive during multi-step BPTT). When
-    /// `bptt_steps == 1` and `model.memory_channels > 0`, both the generated predecessor and supervised
-    /// transition start from zero recurrent state.
+    /// recent context frame slot (`L - 1`) with a detached (`no_grad`) 1-step `t = 0` model prediction
+    /// after warmup (Self-Forcing; clamped to `[-1, 1]` in pixel space, unclamped when
+    /// `model.latent_space == true`).
+    ///
+    /// - When `bptt_steps == 1`, samples per microbatch using an extra preceding context frame (`T = L + 2`);
+    ///   if `model.memory_channels > 0`, both the generated predecessor and supervised transition start from
+    ///   zero recurrent state.
+    /// - When `bptt_steps > 1`, samples per eligible non-boundary, unpadded batch lane on each unroll step
+    ///   `k = 1..bptt_steps`, generating `x1_hat` from step `k - 1`'s context, action, and detached incoming
+    ///   recurrent state while preserving differentiable BPTT memory threading `h_0 -> ... -> h_{K-1}`.
     #[serde(default = "default_legacy_self_forcing_prob")]
     pub self_forcing_prob: f32,
     /// Optional run directory for writing `weights/last.folo` and `weights/best.folo`.

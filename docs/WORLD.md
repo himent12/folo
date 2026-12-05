@@ -184,13 +184,26 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   `predict_reward_done && train_ds.has_dones()`, legacy serde default `1`) deterministically repeats
   windows containing a `DoneFlag::Terminated` rollout transition in `SequenceLoader` without modifying
   validation.
-- **Autoregressive Self-Forcing:** `self_forcing_prob` (default `0.20`, legacy serde default `0.0`) applies
-  to single-step training (`bptt_steps == 1`; inactive when `bptt_steps > 1`). It requests one preceding
-  context frame (`T = L + 2`, keeping `rollout_len = 1` so 100% of episode-final terminal transitions remain
-  included) and, after `warmup_iters`, replaces the most recent context frame with a `no_grad` 1-step `t = 0`
-  model prediction (clamped to `[-1, 1]` in pixel space, skipping padded/terminal/truncated predecessors) so the model
-  trains on its own autoregressive rollout distribution. When `bptt_steps == 1` and `memory_channels > 0`,
-  both the generated predecessor and supervised transition start from zero recurrent state.
+- **Autoregressive Self-Forcing:** `self_forcing_prob` (default `0.20`, legacy serde default `0.0`) activates
+  after `warmup_iters` for both single-step (`bptt_steps == 1`) and multi-step truncated BPTT (`bptt_steps > 1`)
+  training, replacing the most recent context frame slot (`L - 1`) with a detached (`no_grad`) 1-step `t = 0`
+  model prediction (clamped to `[-1, 1]` in pixel space, unclamped when `latent_space = true`, skipping
+  left-padded/terminal/truncated predecessors) so both the UNet, `SpatialMemoryCell`, and `RewardDoneHead` train
+  on the model's own autoregressive rollout distribution:
+  - *Single-step (`bptt_steps == 1`):* requests one preceding context frame (`T = L + 2`, keeping
+    `rollout_len = 1` so 100% of episode-final terminal transitions remain included); when `memory_channels > 0`,
+    both the generated predecessor and supervised transition start from zero recurrent state.
+  - *Multi-step BPTT (`bptt_steps > 1`):* on each unroll step `k = 1..bptt_steps`, samples a deterministic
+    per-lane Bernoulli subset over eligible non-boundary, unpadded lanes (`step_mask != 0 && dones == 0` at step
+    `k - 1`), compacts only the selected lanes via `index_select` for the detached `t = 0` prediction from step
+    `k - 1`'s context, action, and detached incoming recurrent state, and merges the predicted frames into
+    slot `L - 1` (keeping older context slots `0..L-2` at ground truth while letting consecutive selected steps
+    chain through step `k - 1`'s self-forced newest slot) and preserving differentiable BPTT memory threading
+    `h_0 -> ... -> h_{K-1}`. Interior episode boundaries (`dones != 0`) reset `h`, pad pre-boundary context slots
+    with `RepeatFirst` and null action tokens, and skip substitution so predictions never leak across episodes;
+    setting `self_forcing_prob == 0.0` (or staying within `warmup_iters`) incurs zero extra forward passes.
+    Legacy BPTT checkpoints omitting the `"bptt_self_forcing"` marker resume in their original teacher-forced
+    mode for bit-exact continuity.
 
 - **Parameter groups:** `folo_nn::optim::StandardGroups::from_module` (zero weight decay on `GroupNorm`,
   `RmsNorm`, and all biases).
@@ -203,7 +216,9 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
 - **Truncated BPTT (`WorldTrainConfig::bptt_steps`):** Default `1` (single-step Markov). Setting
   `bptt_steps > 1` (e.g. `4`–`9`) configures `SequenceLoader` with `rollout_len = bptt_steps` and unrolls
   `FlowObjective::compute_loss_with_memory` sequentially across consecutive steps, threading autograd
-  gradients through `h_0 -> h_1 -> ... -> h_{K-1}` and averaging the loss across the unroll window.
+  gradients through `h_0 -> h_1 -> ... -> h_{K-1}`, resetting hidden states and severing BPTT gradients at
+  episode boundaries (`dones != 0`), applying per-lane BPTT Self-Forcing on unroll steps `k > 0` when
+  `self_forcing_prob > 0.0` after warmup, and averaging the loss across the unroll window.
 - **Checkpointing & resume:** Saves `weights/last.folo` (full checkpoint including optimizer, schedule,
   EMA, RNG streams, and optional `folo.amp` scaler) and `weights/best.folo` (EMA weights). Resuming via
   `WorldTrainer::resume` is bit-exact on CPU for both `AdamW` and `MuSgd` (including recurrent BPTT runs).
