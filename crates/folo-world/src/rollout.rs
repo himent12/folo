@@ -230,6 +230,7 @@ impl<W: WorldModel> RolloutEngine<W> {
             // Fast path exclusively for `PixelIdentityCodec` (already `[-1, 1]` matching `encode(pixels_01)`).
             ctx_rgb
         } else {
+            let _ng = no_grad();
             let [w, h] = cfg.image_size;
             let pixels_01 = ctx_rgb
                 .reshape([cfg.context_len, 3, h as usize, w as usize])?
@@ -432,7 +433,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                     out.push(sampled.frame);
                     mask |= SLOT_NEXT_CTX;
                 }
-                if cfg.clamp_output || !is_pixel_identity {
+                if (is_pixel_identity && cfg.clamp_output) || (!is_pixel_identity && context_len > 1) {
                     out.push(sampled.raw_frame);
                     mask |= SLOT_RAW_LATENT;
                 }
@@ -473,6 +474,8 @@ impl<W: WorldModel> RolloutEngine<W> {
             };
             let raw_latent = if (slot_mask & SLOT_RAW_LATENT) != 0 {
                 iter.next().expect("raw latent output")
+            } else if !is_pixel_identity {
+                next_context.clone()
             } else {
                 frame.clone()
             };

@@ -66,7 +66,10 @@ pub struct SampleConfig {
     pub cfg_scale: f32,
     /// Context noise conditioning scalar `tau` passed during inference (typically `0.0`).
     pub context_noise_level: f32,
-    /// Clamp the integrated frame to `[-1.0, 1.0]` after the final ODE step.
+    /// Clamp the integrated pixel-space frame to `[-1.0, 1.0]` after the final ODE step.
+    ///
+    /// Applied only when `model.codec().is_pixel_identity()` is `true`; skipped for non-pixel latent
+    /// codecs (such as [`crate::WorldVae`]) whose Gaussian latent codes naturally exceed `[-1.0, 1.0]`.
     pub clamp_output: bool,
 }
 
@@ -130,7 +133,8 @@ impl SampleConfig {
 /// Device-resident output of one ODE sampling pass.
 #[derive(Debug, Clone)]
 pub struct SampleOutput {
-    /// Sampled next frame/latent `[B, C_z, H, W]` (clamped to `[-1.0, 1.0]` when `clamp_output` is set).
+    /// Sampled next frame/latent `[B, C_z, H, W]` (clamped to `[-1.0, 1.0]` when `clamp_output` is set
+    /// and the model uses the pixel identity codec).
     pub frame: Tensor,
     /// Pre-clamp ODE output `[B, C_z, H, W]` preserved so evaluators can detect non-finite rollouts
     /// before clamping maps `±inf` or `NaN` into finite bounds.
@@ -277,7 +281,8 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
         }
     }
 
-    let (frame, raw_frame) = if cfg.clamp_output { (x.clamp(-1.0, 1.0)?, x) } else { (x.clone(), x) };
+    let should_clamp = cfg.clamp_output && model.codec().is_pixel_identity();
+    let (frame, raw_frame) = if should_clamp { (x.clamp(-1.0, 1.0)?, x) } else { (x.clone(), x) };
     Ok(SampleOutput { frame, raw_frame, reward: last_reward, done_logits: last_done })
 }
 

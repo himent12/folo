@@ -207,13 +207,14 @@ impl FlowWorldModel {
             up_levels.push(UpLevel { blocks, upsample });
         }
 
+        let c_z = config.latent_channels;
         let out_norm = GroupNorm::new(groups.min(ch[0]), ch[0])?;
         let out_film = FiLM::new(cond_dim, ch[0])?;
         // Zero-initialise output projection so initial residual `delta = 0` (`x1_hat = (1 - tau) * c_last`).
         let out_conv = Conv2d::from_tensors(
-            Conv2dConfig::new(ch[0], 3, 3).padding(1),
-            Tensor::zeros([3, ch[0], 3, 3]).requires_grad_(),
-            Some(Tensor::zeros([3]).requires_grad_()),
+            Conv2dConfig::new(ch[0], c_z, 3).padding(1),
+            Tensor::zeros([c_z, ch[0], 3, 3]).requires_grad_(),
+            Some(Tensor::zeros([c_z]).requires_grad_()),
         )?;
 
         let reward_done_head = if config.predict_reward_done {
@@ -313,24 +314,27 @@ impl WorldModel for FlowWorldModel {
         tau: &Tensor,
         action: &Tensor,
     ) -> Result<VelocityOutput> {
+        let c_z = self.config.latent_channels;
         let (b, cx, h, w) = x_t.dims4().map_err(|_| {
-            WorldError::Invalid(format!("FlowWorldModel: x_t must be [B, 3, H, W], got {:?}", x_t.dims()))
+            WorldError::Invalid(format!("FlowWorldModel: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
         })?;
-        if cx != 3 {
-            return Err(WorldError::Invalid(format!("FlowWorldModel: x_t must have 3 channels, got {cx}")));
+        if cx != c_z {
+            return Err(WorldError::Invalid(format!(
+                "FlowWorldModel: x_t must have {c_z} channels, got {cx}"
+            )));
         }
         if h < 8 || w < 8 || !h.is_multiple_of(8) || !w.is_multiple_of(8) {
             return Err(WorldError::Invalid(format!(
                 "FlowWorldModel: spatial size {h}x{w} must be >= 8 and divisible by 8"
             )));
         }
+        let expected_cc = self.config.context_channels();
         let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
             WorldError::Invalid(format!(
-                "FlowWorldModel: context must be [B, 3*L, H, W], got {:?}",
+                "FlowWorldModel: context must be [B, {expected_cc}, H, W], got {:?}",
                 context.dims()
             ))
         })?;
-        let expected_cc = self.config.context_channels();
         if (bc, cc, hc, wc) != (b, expected_cc, h, w) {
             return Err(WorldError::Invalid(format!(
                 "FlowWorldModel: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
@@ -391,7 +395,7 @@ impl WorldModel for FlowWorldModel {
         // With zero-init `out_conv`, initial trajectories flow directly to `c_last`, and `delta`
         // only has to model the noise-free physical frame change `x1 - c_last`.
         let out_dt = delta.dtype();
-        let c_last = context.narrow(1, 3 * (self.config.context_len - 1), 3)?;
+        let c_last = context.narrow(1, c_z * (self.config.context_len - 1), c_z)?;
         let c_last = match_dtype(&c_last, out_dt)?;
         let x_t_c = match_dtype(x_t, out_dt)?;
         let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;

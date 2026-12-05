@@ -43,9 +43,15 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
 
 ### Key building blocks
 
-- **Spatial codec boundary (`SpatialCodec`):** `PixelIdentityCodec` maps RGB pixels `[0, 1]` ↔ `[-1, 1]`
-  (`latent_channels = 3`, `spatial_downsample = 1`). Samplers and `RolloutEngine` program against the
-  `SpatialCodec` trait so latent-space VAEs or tokenizers drop in without rewriting the ODE loop.
+- **Spatial codec boundary (`SpatialCodec`, `WorldVae`, `LatentFlowWorldModel`):** `PixelIdentityCodec`
+  maps RGB pixels `[0, 1]` ↔ `[-1, 1]` (`latent_channels = 3`, `spatial_downsample = 1`), while
+  `WorldVae` implements a compact ResNet-style convolutional VAE (`4×` or `8×` spatial downsampling,
+  arbitrary `latent_channels`, runtime `latent_scale`, smooth `(tanh(x) + 1) / 2` `[0, 1]` RGB output)
+  satisfying the same `SpatialCodec` trait with zero host uploads and full `ForwardPlans::run_many` +
+  `wasm32` support. `FlowWorldModel` accepts arbitrary `WorldModelConfig::latent_channels` (default `3`,
+  omitted on serialisation when `== 3` for byte-compatibility), and `LatentFlowWorldModel` pairs a
+  `FlowWorldModel` with an `Arc<WorldVae>` so samplers and `RolloutEngine` execute high-resolution
+  256×256+ latent rollouts directly without clipping Gaussian latents to `[-1, 1]`.
 - **Joint conditioning (`CondEmbed`):** Encodes flow time `t` and context noise level `tau` (each scaled
   by `1000.0`) via `folo_nn::SinusoidalTimeEmbedding` (precomputed `"freqs"` buffers — zero GPU uploads
   during forward) plus two-layer GELU MLPs, summed with the `context_len`-step action-history encoder
@@ -171,6 +177,10 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
   `FlowWorldModel` uses `GroupNorm`, not `BatchNorm`).
 - `load_world_weights_from_bytes` and `write_world_weights_to_bytes` are `wasm32`-clean for in-browser
   WebGPU/CPU execution.
+- Standalone `WorldVae` weights use `folo.task = "world-vae"`, `folo.arch = "folo-world-vae-d<ds>c<cz>"`,
+  and `folo.config` (`WorldVaeMeta`) carrying `"family": "folo-world-vae"`, `"spec": 1`, and `vae`
+  (`WorldVaeConfig`), with `wasm32`-clean `write_world_vae_to_bytes` / `load_world_vae_from_bytes` plus
+  native `save_world_vae`, `load_world_vae`, `inspect_world_vae_meta`, and `export_world_vae_f16`.
 
 ## Evaluation (`WorldEvaluator` & `folo-bench`)
 
@@ -204,6 +214,34 @@ achieving 30/30 plan replays including the device-resident action-history ring s
 | F16 3-step Euler | `ForwardPlans` | **4.684** | **213.5** | 30/30 |
 | F16 2-step Midpoint | eager | 6.350 | 157.5 | 0/30 |
 | F16 2-step Midpoint | `ForwardPlans` | **6.233** | **160.4** | 30/30 |
+
+### Latent 256×256 rollout (`LatentFlowWorldModel` + `WorldVae`)
+
+Measured with `cargo bench -p folo-world --bench latent_rollout` on **NVIDIA GeForce RTX 4080 SUPER**
+(Vulkan, `shader_f16 = true`), `folo-world-n` (`latent_channels = 8`, 5,879,112 params) + `WorldVae`
+(`downsample = 8`, `latent_channels = 8`, `base_channels = 32`, 1,879,315 params; 7,758,427 total params)
+at **256×256 → 32×32×8 latent**, `context_len = 4`, `batch = 1`, 30 timed steps after 4 warmup steps
+(compiling the full latent ODE integration, context/action-history ring shift, and 256×256 VAE decode
+into one `ForwardPlans::run_many` command list):
+
+| precision & solver | mode | ms / step | interactive FPS | `ForwardPlans` replays |
+|---|---|---:|---:|---:|
+| F32 1-step Euler | eager | 8.203 | 121.9 | 0/30 |
+| F32 1-step Euler | `ForwardPlans` | **3.396** | **294.4** | 30/30 |
+| F32 3-step Euler | eager | 5.555 | 180.0 | 0/30 |
+| F32 3-step Euler | `ForwardPlans` | **5.475** | **182.7** | 30/30 |
+| F32 2-step Midpoint | eager | 6.683 | 149.6 | 0/30 |
+| F32 2-step Midpoint | `ForwardPlans` | **6.560** | **152.4** | 30/30 |
+| F16 1-step Euler | eager | 7.433 | 134.5 | 0/30 |
+| F16 1-step Euler | `ForwardPlans` | **4.076** | **245.4** | 30/30 |
+| F16 3-step Euler | eager | 6.194 | 161.5 | 0/30 |
+| F16 3-step Euler | `ForwardPlans` | **6.204** | **161.2** | 30/30 |
+| F16 2-step Midpoint | eager | 8.847 | 113.0 | 0/30 |
+| F16 2-step Midpoint | `ForwardPlans` | **7.404** | **135.1** | 30/30 |
+
+Training the same `WorldVae` (`d8c8`, `base_channels = 32`) for 16 epochs on synthetic 256×256 `arena`
+frames via `WorldVaeTrainer` on RTX 4080 SUPER completes in **16.87 s**, reducing composite loss
+`0.2491 -> 0.0294` and reaching **25.08 dB train / 24.96 dB validation reconstruction PSNR**.
 
 ## CPU CI convergence gate
 
