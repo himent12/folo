@@ -253,6 +253,8 @@ pub const BENCH_GENERATED_IMGSZ: NumericBounds = NumericBounds::int_range(
 /// `folo bench create --seed` (exact JS safe integer limit `2^53 - 1`).
 pub const BENCH_SEED: NumericBounds = NumericBounds::int_range(0, (1u64 << 53) - 1);
 
+/// `folo world vae train --downsample` (`4` or `8`).
+pub const WORLD_VAE_DOWNSAMPLE: NumericBounds = NumericBounds::int_range_multiple(4, 8, 4);
 /// `folo world vae train --latent-channels` (`1..=512`).
 pub const WORLD_VAE_LATENT_CHANNELS: NumericBounds = NumericBounds::int_range(1, 512);
 /// `folo world vae train --base-channels` (`1..=1024`).
@@ -356,6 +358,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo world import", "fps", POSITIVE_FLOAT),
     ("folo world import", "val_fraction", UNIT_INTERVAL),
     ("folo world import", "episode_len", WORLD_EPISODE_LEN),
+    ("folo world vae train", "downsample", WORLD_VAE_DOWNSAMPLE),
     ("folo world vae train", "latent_channels", WORLD_VAE_LATENT_CHANNELS),
     ("folo world vae train", "base_channels", WORLD_VAE_BASE_CHANNELS),
     ("folo world vae train", "groups", POSITIVE_INT),
@@ -418,6 +421,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo train", "max_hours", &["cloud"]),
     ("folo train", "disk_gb", &["cloud"]),
     ("folo train", "max_preempt_retries", &["cloud"]),
+    ("folo world import", "chunk_overlap", &["episode_len"]),
     ("folo world eval", "split", &["data"]),
     ("folo world rollout", "split", &["data"]),
     ("folo world rollout", "episode", &["data"]),

@@ -1,9 +1,11 @@
 //! `folo world pack`, `folo world split`, and `folo world import`: dataset preparation subcommands.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use folo_api::json;
+use folo_data::DataError;
 use folo_data::world::{
     VideoImportConfig, WORLD_MANIFEST_FILE, WorldDataset, WorldImportConfig, WorldSplitConfig, WorldStorage,
     import_episodes_jsonl, import_frames_with_log, import_video_with_log, pack_frames_to_fep,
@@ -209,9 +211,30 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
     }
 
     let (mode, auto_dir_episodes_fallback) = resolve_import_mode(&args)?;
-    if mode != ResolvedImportMode::Video
-        && (args.episode_len.is_some() || args.chunk_overlap.is_some_and(|v| v > 0))
-    {
+    match mode {
+        ResolvedImportMode::Video if !args.src.is_file() => {
+            return Err(invalid_config(format!(
+                "`--mode video` requires `--src` to be a video file, got {}",
+                json::path(&args.src)
+            ))
+            .hint("pass a video file (e.g. `.mp4`, `.mkv`, `.webm`) with `--log <FILE>`, or omit `--mode video` for a folder"));
+        }
+        ResolvedImportMode::Frames if !args.src.is_dir() => {
+            return Err(invalid_config(format!(
+                "`--mode frames` requires `--src` to be a directory, got {}",
+                json::path(&args.src)
+            ))
+            .hint("pass a frames/episodes directory, or use `--mode video` / `--mode episodes` for a file"));
+        }
+        ResolvedImportMode::Episodes if !args.src.is_file() && !args.src.is_dir() => {
+            return Err(invalid_config(format!(
+                "`--mode episodes` requires `--src` to be a file or directory, got {}",
+                json::path(&args.src)
+            )));
+        }
+        _ => {}
+    }
+    if mode != ResolvedImportMode::Video && (args.episode_len.is_some() || args.chunk_overlap.is_some()) {
         return Err(invalid_config(
             "--episode-len and --chunk-overlap are only supported with `--mode video`",
         ));
@@ -222,7 +245,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
         WorldFormatArg::Frames => WorldStorage::Frames,
     };
     let codec = args.codec.to_frame_codec();
-    let resolved_log = args.log.as_deref().map(resolve_log_path);
+    let resolved_log = args.log.as_deref().map(|log| resolve_log_path(log, &args.src, mode));
 
     let cfg = WorldImportConfig {
         storage,
@@ -234,7 +257,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
         log_file: if mode == ResolvedImportMode::Video { None } else { resolved_log.clone() },
         ..WorldImportConfig::default()
     };
-    cfg.validate().map_err(|e| world_data_error(e, &args.out))?;
+    cfg.validate().map_err(|e| import_data_error(e, &args.out))?;
 
     let video_cfg = if mode == ResolvedImportMode::Video {
         let Some(ref log_path) = resolved_log else {
@@ -253,7 +276,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
             chunk_overlap: args.chunk_overlap.unwrap_or(0),
             ..VideoImportConfig::default()
         };
-        vcfg.validate().map_err(|e| world_data_error(e, &args.out))?;
+        vcfg.validate().map_err(|e| import_data_error(e, &args.out))?;
         Some((log_path.clone(), vcfg))
     } else {
         None
@@ -261,21 +284,28 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
 
     ensure_empty_output(&args.out)?;
 
+    let reported_mode =
+        if auto_dir_episodes_fallback && dir_has_grouped_flat_log(&args.src, resolved_log.as_deref()) {
+            ResolvedImportMode::Episodes
+        } else {
+            mode
+        };
+
     let t0 = Instant::now();
     let report = match mode {
         ResolvedImportMode::Video => {
             let (log_path, vcfg) = video_cfg.expect("validated");
             import_video_with_log(&args.src, &log_path, &args.out, &vcfg)
-                .map_err(|e| world_data_error(e, &args.out))?
+                .map_err(|e| import_data_error(e, &args.out))?
         }
         ResolvedImportMode::Frames if auto_dir_episodes_fallback => {
-            import_episodes_jsonl(&args.src, &args.out, &cfg).map_err(|e| world_data_error(e, &args.out))?
+            import_episodes_jsonl(&args.src, &args.out, &cfg).map_err(|e| import_data_error(e, &args.out))?
         }
         ResolvedImportMode::Frames => {
-            import_frames_with_log(&args.src, &args.out, &cfg).map_err(|e| world_data_error(e, &args.out))?
+            import_frames_with_log(&args.src, &args.out, &cfg).map_err(|e| import_data_error(e, &args.out))?
         }
         ResolvedImportMode::Episodes => {
-            import_episodes_jsonl(&args.src, &args.out, &cfg).map_err(|e| world_data_error(e, &args.out))?
+            import_episodes_jsonl(&args.src, &args.out, &cfg).map_err(|e| import_data_error(e, &args.out))?
         }
     };
     let secs = t0.elapsed().as_secs_f64();
@@ -290,7 +320,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
 
     out.record(&json!({
         "event": "done",
-        "mode": mode.as_str(),
+        "mode": reported_mode.as_str(),
         "src": json::path(&args.src),
         "path": json::path(&report.root),
         "manifest_path": json::path(&report.manifest_path),
@@ -353,28 +383,167 @@ fn resolve_import_mode(args: &WorldImportArgs) -> Result<(ResolvedImportMode, bo
                     ))
                     .hint("pass `--mode video --log <FILE>` for video files or `--mode episodes` for JSONL manifests")),
                 }
-            } else if args.src.join("episodes.jsonl").is_file()
-                || args.src.join("meta").join("episodes.jsonl").is_file()
-            {
-                Ok((ResolvedImportMode::Episodes, false))
-            } else if args.log.is_some() {
-                Ok((ResolvedImportMode::Frames, false))
+            } else if args.src.is_dir() {
+                if args.src.join("episodes.jsonl").is_file()
+                    || args.src.join("meta").join("episodes.jsonl").is_file()
+                {
+                    Ok((ResolvedImportMode::Episodes, false))
+                } else {
+                    // Directory without `episodes.jsonl`: route through `import_episodes_jsonl`
+                    // regardless of `--log` so grouped flat CSV/JSONL logs (`episode_id`) and
+                    // standard frames + log folders are both handled cleanly.
+                    Ok((ResolvedImportMode::Frames, true))
+                }
             } else {
-                // Directory without `episodes.jsonl` or explicit `--log`: let `import_episodes_jsonl`
-                // handle both grouped flat logs (`episode_id` column) and standard frames + log folders.
-                Ok((ResolvedImportMode::Frames, true))
+                Err(invalid_config(format!(
+                    "`--src` must be a file or directory, got {}",
+                    json::path(&args.src)
+                )))
             }
         }
     }
 }
 
-/// If `log` exists relative to the current working directory, absolutize it so `import_frames_with_log`
-/// finds it when resolving against an episode subdirectory; otherwise keep it relative so per-episode
-/// filenames like `--log custom.csv` resolve inside each episode directory.
-fn resolve_log_path(log: &Path) -> PathBuf {
+/// Resolves `--log` cleanly without letting an unrelated file in CWD hijack per-episode logs.
+///
+/// For `Video`, resolves relative to CWD unconditionally. For `Frames`/`Episodes`, prefers resolving a
+/// bare filename relative to `src` or its episode subdirectories first, only absolutizing against CWD
+/// when `--log` includes a directory component or does not exist inside `src` / its episode subdirs.
+fn resolve_log_path(log: &Path, src: &Path, mode: ResolvedImportMode) -> PathBuf {
     if log.is_absolute() || !log.is_file() {
-        log.to_path_buf()
-    } else {
+        return log.to_path_buf();
+    }
+    if mode == ResolvedImportMode::Video {
+        return std::path::absolute(log).unwrap_or_else(|_| log.to_path_buf());
+    }
+    let has_dir_component = log.components().count() > 1;
+    if has_dir_component || !log_exists_in_src(src, log) {
         std::path::absolute(log).unwrap_or_else(|_| log.to_path_buf())
+    } else {
+        log.to_path_buf()
+    }
+}
+
+fn log_exists_in_src(src: &Path, log: &Path) -> bool {
+    if !src.is_dir() {
+        return false;
+    }
+    if src.join(log).is_file() {
+        return true;
+    }
+    let in_subdirs = |parent: &Path| -> bool {
+        let Ok(rd) = std::fs::read_dir(parent) else {
+            return false;
+        };
+        rd.filter_map(Result::ok).map(|e| e.path()).any(|p| {
+            p.is_dir()
+                && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with('.'))
+                && p.join(log).is_file()
+        })
+    };
+    if in_subdirs(src) {
+        return true;
+    }
+    let episodes_sub = src.join("episodes");
+    episodes_sub.is_dir() && in_subdirs(&episodes_sub)
+}
+
+const DEFAULT_LOG_NAMES: &[&str] = &[
+    "steps.jsonl",
+    "actions.jsonl",
+    "actions.csv",
+    "log.jsonl",
+    "log.csv",
+    "steps.csv",
+    "transitions.jsonl",
+    "transitions.csv",
+];
+const EPISODE_COL_ALIASES: &[&str] = &["episode_id", "episode", "episode_index", "ep_id", "ep"];
+
+/// Detects whether `src` has a top-level grouped flat log (carrying an episode ID column/key),
+/// so `--mode auto` reports `"episodes"` rather than `"frames"` in the JSON `done` record.
+fn dir_has_grouped_flat_log(src: &Path, explicit_log: Option<&Path>) -> bool {
+    let candidate = if let Some(p) = explicit_log {
+        let cand = if p.is_absolute() { p.to_path_buf() } else { src.join(p) };
+        if cand.is_file() { Some(cand) } else { None }
+    } else {
+        DEFAULT_LOG_NAMES.iter().map(|name| src.join(name)).find(|p| p.is_file()).or_else(|| {
+            let rd = std::fs::read_dir(src).ok()?;
+            let mut logs: Vec<PathBuf> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    if !p.is_file() {
+                        return false;
+                    }
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname.eq_ignore_ascii_case("episodes.jsonl") {
+                        return false;
+                    }
+                    p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                        matches!(e.to_ascii_lowercase().as_str(), "csv" | "tsv" | "jsonl" | "ndjson")
+                    })
+                })
+                .collect();
+            if logs.len() == 1 { Some(logs.remove(0)) } else { None }
+        })
+    };
+    let Some(log_path) = candidate else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(&log_path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let first = loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                let trimmed = line.strip_prefix('\u{feff}').unwrap_or(&line).trim();
+                if !trimmed.is_empty() {
+                    break trimmed.to_string();
+                }
+            }
+        }
+    };
+    if first.starts_with('{') {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&first) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        return obj.iter().any(|(k, v)| {
+            EPISODE_COL_ALIASES.iter().any(|alias| k.eq_ignore_ascii_case(alias))
+                && !v.is_null()
+                && !v.as_str().is_some_and(|s| s.trim().is_empty())
+        });
+    }
+    let is_tsv = log_path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+        || (first.contains('\t') && !first.contains(','));
+    let delim = if is_tsv { '\t' } else { ',' };
+    first.split(delim).any(|col| {
+        let cleaned = col.trim().trim_matches('"').trim();
+        EPISODE_COL_ALIASES.iter().any(|alias| cleaned.eq_ignore_ascii_case(alias))
+    })
+}
+
+fn import_data_error(e: DataError, fallback_path: &Path) -> CliError {
+    use std::io::ErrorKind;
+    match e {
+        DataError::Io { path: err_path, source } if source.kind() == ErrorKind::NotFound => {
+            let shown = if !err_path.as_os_str().is_empty() {
+                json::path(&err_path)
+            } else if !fallback_path.as_os_str().is_empty() {
+                json::path(fallback_path)
+            } else {
+                "<unknown path>".to_string()
+            };
+            not_found_err("path_not_found", format!("{shown} does not exist"))
+                .hint("check `--src`, `--log`, and frame paths referenced by the recording or manifest")
+        }
+        other => world_data_error(other, fallback_path),
     }
 }

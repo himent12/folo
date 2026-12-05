@@ -9,10 +9,10 @@ use folo_api::json;
 use folo_core::Device;
 use folo_data::world::WorldDataset;
 use folo_nn::Module;
-use folo_nn::io::{FileKind, FoloFile, Namespace};
+use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, Namespace, rename_over, write_export_any};
 use folo_world::{
     WORLD_VAE_TASK, WorldError, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer,
-    export_world_vae_f16, inspect_world_vae_meta, load_world_vae, save_world_vae, world_vae_task_kind,
+    inspect_world_vae_meta, load_world_vae, world_vae_task_kind,
 };
 use serde_json::json;
 
@@ -21,6 +21,7 @@ use crate::cli::{
     WorldExportDtypeArg, WorldVaeCommand, WorldVaeExportArgs, WorldVaeInspectArgs, WorldVaeTrainArgs, bounds,
 };
 use crate::output::{CliError, Out};
+use crate::output_file::OutputFile;
 use crate::train::{watch_interrupt, watch_stop_file};
 
 use super::train::{check_out_dir_safety, claim_run_dir};
@@ -40,7 +41,7 @@ pub(super) fn run(cmd: WorldVaeCommand, out: Out) -> Result<(), CliError> {
 // ---- vae train ---------------------------------------------------------------------------------------------------
 
 fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
-    if !matches!(args.downsample, 4 | 8) {
+    if !bounds::WORLD_VAE_DOWNSAMPLE.contains_u64(args.downsample as u64) {
         return Err(invalid_config(format!("--downsample must be 4 or 8, got {}", args.downsample)));
     }
     if !bounds::WORLD_VAE_LATENT_CHANNELS.contains_u64(args.latent_channels as u64) {
@@ -218,7 +219,7 @@ fn publish_canonical_vae_weights(run_dir: &Path) -> Result<(), CliError> {
         let src = wdir.join(src_name);
         let dst = wdir.join(dst_name);
         if src.is_file() {
-            std::fs::rename(&src, &dst).map_err(|e| {
+            rename_over(&src, &dst).map_err(|e| {
                 io_err(format!("failed to publish {} -> {}: {e}", json::path(&src), json::path(&dst)))
             })?;
         }
@@ -232,9 +233,8 @@ fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
     if args.out.as_os_str().is_empty() {
         return Err(usage_err("--out path must not be empty"));
     }
-    if std::fs::symlink_metadata(&args.out).is_ok() {
-        return Err(rt_err("output_exists", format!("{} already exists", json::path(&args.out)))
-            .hint("pick a new --out path, or delete the existing file first"));
+    if crate::serve_lock::same_dir(&args.out, &args.model) {
+        return Err(usage_err("--out must differ from --model"));
     }
     if !args.model.exists() {
         return Err(not_found_err(
@@ -261,28 +261,31 @@ fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
     drop(opened);
 
     let (model, meta) = load_world_vae(&args.model).map_err(|e| world_vae_weights_error(&args.model, e))?;
+    let (dtype, format_name, dtype_str) = match args.dtype {
+        WorldExportDtypeArg::F16 => (FloatDType::F16, "folo-f16", "f16"),
+        WorldExportDtypeArg::F32 => (FloatDType::F32, "folo-f32", "f32"),
+    };
+    let cm = meta
+        .to_custom_metadata(FileKind::Weights, metrics)
+        .map_err(|e| world_error("world vae export", e))?;
+    let fm = FileMetadata::from(cm);
+    let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
+
     if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
     }
-
-    let (format_name, dtype_str) = match args.dtype {
-        WorldExportDtypeArg::F16 => {
-            export_world_vae_f16(&args.out, &model, &meta, metrics)
-                .map_err(|e| world_error("world vae export", e))?;
-            ("folo-f16", "f16")
-        }
-        WorldExportDtypeArg::F32 => {
-            save_world_vae(&args.out, &model, &meta, metrics)
-                .map_err(|e| world_error("world vae export", e))?;
-            ("folo-f32", "f32")
-        }
-    };
-    let bytes = std::fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0);
+    let mut output = OutputFile::new_explicit("world vae export", args.out.clone())?;
+    output.write_with(|w| {
+        write_export_any(w, &fm, tensors, dtype, false)
+            .map_err(|e| crate::engine::engine_error("world vae export", e.into()))
+    })?;
+    let out_path = output.publish()?;
+    let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let secs = t0.elapsed().as_secs_f64();
 
     out.record(&json!({
-        "path": json::path(&args.out),
+        "path": json::path(&out_path),
         "bytes": bytes,
         "format": format_name,
         "dtype": dtype_str,
@@ -297,7 +300,7 @@ fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
         "exported world VAE {} ({}, {dtype_str}) to {} ({}) in {secs:.2}s",
         json::path(&args.model),
         meta.vae.arch_name(),
-        json::path(&args.out),
+        json::path(&out_path),
         format_bytes(bytes),
     ));
     Ok(())

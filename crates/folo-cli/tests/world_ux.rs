@@ -9,7 +9,7 @@ mod common;
 use folo_test_support::TestDir;
 use serde_json::Value;
 
-use common::{cmd_err, cmd_json, cmd_ok, s, save_tiny_model, varr, vs, write_rgb};
+use common::{cmd_err, cmd_json, cmd_ok, folo_cmd, run_cmd_json, s, save_tiny_model, varr, vs, write_rgb};
 
 #[test]
 fn world_ux_describe_lists_new_subcommands() {
@@ -89,7 +89,13 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
     let insp32 = cmd_ok(&["world", "vae", "inspect", s(&vae_f32)], "");
     assert_eq!(insp32["precision"], "f32");
 
-    // Refusing overwrite on existing VAE export target and rejecting non-VAE weights.
+    // Refusing overwrite on existing VAE export target, rejecting `--out == --model`, and non-VAE weights.
+    cmd_err(
+        &["world", "vae", "export", "--model", s(&vae_best), "--out", s(&vae_best)],
+        "--dtype f16",
+        2,
+        "usage",
+    );
     cmd_err(
         &["world", "vae", "export", "--model", s(&vae_best), "--out", s(&vae_f16)],
         "--dtype f16",
@@ -339,4 +345,200 @@ fn world_pack_split_and_import_frames_csv() {
         2,
         "usage",
     );
+}
+
+#[test]
+fn world_pixel_vae_mismatch_and_resume_flag_checks() {
+    let dir = TestDir::new("cli-world-ux-resume-checks");
+    let ds = dir.join("arena_ds");
+    let run_dir = dir.join("pixel_run");
+
+    cmd_ok(
+        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+        "--episodes 3 --steps 6 --size 32 --format packed --policy random --val-fraction 0.0 --seed 17",
+    );
+
+    // Invalid `--memory-channels 12` for `folo-world-n` (groups=8) fails before creating `--out`.
+    let bad_out = dir.join("should_not_exist");
+    cmd_err(
+        &["world", "train", "--data", s(&ds), "--out", s(&bad_out)],
+        "--scale folo-world-n --epochs 1 --batch 2 --size 32 --context 2 --memory-channels 12 --no-val --device cpu",
+        2,
+        "invalid_config",
+    );
+    assert!(!bad_out.exists(), "invalid config must not create --out directory");
+
+    // Train a minimal 1-epoch pixel-space model (memory_channels=0, bptt_steps=1, flip_augment=false).
+    let done = cmd_ok(
+        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu --seed 19",
+    );
+    assert_eq!(done["latent_space"], false);
+    assert_eq!(done["cache_ram"], false);
+
+    let best = run_dir.join("weights").join("best.folo");
+    let last = run_dir.join("weights").join("last.folo");
+    assert!(best.is_file() && last.is_file());
+
+    // Passing `--vae` with a pixel-space model is rejected on `eval`, `rollout`, and `train --resume`.
+    let dummy_vae = dir.join("unused_vae.folo");
+    std::fs::write(&dummy_vae, b"not-opened-for-pixel-model").unwrap();
+    cmd_err(
+        &["world", "eval", "--model", s(&best), "--vae", s(&dummy_vae)],
+        "--env arena --horizon 2 --episodes 1 --denoise-steps 1 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["world", "rollout", "--model", s(&best), "--vae", s(&dummy_vae)],
+        "--env arena --actions up --denoise-steps 1 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["world", "train", "--data", s(&ds), "--resume", s(&last), "--vae", s(&dummy_vae)],
+        "--epochs 2 --no-val --device cpu",
+        2,
+        "invalid_config",
+    );
+
+    // Resuming rejects changed `--memory-channels`, `--bptt-steps`, and `--flip-augment`...
+    for bad_flags in [
+        "--epochs 2 --no-val --memory-channels 4 --device cpu",
+        "--epochs 2 --no-val --bptt-steps 2 --device cpu",
+        "--epochs 2 --no-val --flip-augment --device cpu",
+    ] {
+        cmd_err(
+            &["world", "train", "--data", s(&ds), "--resume", s(&last), "--out", s(&run_dir)],
+            bad_flags,
+            2,
+            "invalid_config",
+        );
+    }
+
+    // ...while allowing runtime-only `--cache ram`.
+    let resumed = cmd_ok(
+        &["world", "train", "--data", s(&ds), "--resume", s(&last), "--out", s(&run_dir)],
+        "--epochs 2 --no-val --cache ram --device cpu",
+    );
+    assert_eq!(resumed["epochs_completed"], 2);
+    assert_eq!(resumed["cache_ram"], true);
+}
+
+#[test]
+fn world_import_grouped_csv_cwd_isolation_and_validation() {
+    let dir = TestDir::new("cli-world-ux-import-edge");
+
+    // 1. `--mode auto --log <file>` on a grouped flat CSV with `episode_id` routes to `episodes`.
+    let grouped_src = dir.join("grouped_flat");
+    for ep in ["ep_a", "ep_b"] {
+        for f in 0..3 {
+            write_rgb(&grouped_src.join("frames").join(format!("{ep}_{f:02}.png")), 32, 32, [60, 90, 140]);
+        }
+    }
+    std::fs::write(
+        grouped_src.join("grouped.csv"),
+        concat!(
+            "episode_id,frame,action\n",
+            "ep_a,ep_a_00.png,left\n",
+            "ep_a,ep_a_01.png,right\n",
+            "ep_a,ep_a_02.png,noop\n",
+            "ep_b,ep_b_00.png,right\n",
+            "ep_b,ep_b_01.png,left\n",
+            "ep_b,ep_b_02.png,noop\n",
+        ),
+    )
+    .unwrap();
+
+    let grouped_out = dir.join("grouped_ds");
+    let imp = cmd_ok(
+        &["world", "import", "--src", s(&grouped_src), "--out", s(&grouped_out), "--log", "grouped.csv"],
+        "--mode auto --val-fraction 0.0 --format packed --codec raw",
+    );
+    assert_eq!(imp["event"], "done");
+    assert_eq!(imp["mode"], "episodes");
+    assert_eq!(imp["episodes"]["total"], 2);
+    assert_eq!(imp["frames"]["total"], 6);
+    assert_eq!(imp["transitions"]["total"], 4);
+    let chk = cmd_ok(&["world", "check", s(&grouped_out)], "");
+    assert_eq!(chk["ok"], true);
+
+    // 2. Unrelated file with the same name in CWD must NOT hijack per-episode `--log custom.csv`.
+    let poison_cwd = dir.join("poison_cwd");
+    std::fs::create_dir_all(&poison_cwd).unwrap();
+    std::fs::write(poison_cwd.join("custom.csv"), "not,valid,action,log\n@@@\n").unwrap();
+
+    let rec_src = dir.join("rec_with_custom_log");
+    let ep0 = rec_src.join("ep_00");
+    for f in 0..3 {
+        write_rgb(&ep0.join("frames").join(format!("{f:04}.png")), 32, 32, [30, 120, 40]);
+    }
+    std::fs::write(ep0.join("custom.csv"), "frame,action\n0,left\n1,right\n").unwrap();
+
+    let rec_out = dir.join("rec_ds");
+    let (rc, lines, stderr) = run_cmd_json(folo_cmd().current_dir(&poison_cwd).args([
+        "world",
+        "import",
+        "--json",
+        "--src",
+        s(&rec_src),
+        "--out",
+        s(&rec_out),
+        "--mode",
+        "auto",
+        "--log",
+        "custom.csv",
+        "--val-fraction",
+        "0.0",
+    ]));
+    assert_eq!(rc, 0, "CWD poison hijacked --log: {stderr}");
+    let rec_done = lines.last().unwrap();
+    assert_eq!(rec_done["mode"], "frames");
+    assert_eq!(rec_done["episodes"]["total"], 1);
+
+    // 3. Reject `--chunk-overlap 0` without `--episode-len` (usage) and on non-video mode (invalid_config).
+    cmd_err(
+        &["world", "import", "--src", s(&rec_src), "--out", s(&dir.join("ov_usage"))],
+        "--mode frames --chunk-overlap 0",
+        2,
+        "usage",
+    );
+    cmd_err(
+        &["world", "import", "--src", s(&rec_src), "--out", s(&dir.join("ov_nonvid"))],
+        "--mode frames --episode-len 4 --chunk-overlap 0",
+        2,
+        "invalid_config",
+    );
+
+    // 4. Upfront file/dir checks and import-specific `path_not_found` error mapping.
+    cmd_err(
+        &["world", "import", "--src", s(&rec_src), "--out", s(&dir.join("vid_on_dir"))],
+        "--mode video",
+        2,
+        "invalid_config",
+    );
+    let fake_file = dir.join("not_a_dir.mp4");
+    std::fs::write(&fake_file, b"bytes").unwrap();
+    cmd_err(
+        &["world", "import", "--src", s(&fake_file), "--out", s(&dir.join("frames_on_file"))],
+        "--mode frames",
+        2,
+        "invalid_config",
+    );
+
+    let broken_ep_dir = dir.join("broken_episodes");
+    std::fs::create_dir_all(&broken_ep_dir).unwrap();
+    std::fs::write(
+        broken_ep_dir.join("episodes.jsonl"),
+        r#"{"episode_id":"ep0","frames":["missing_0.png","missing_1.png"],"actions":[0]}"#,
+    )
+    .unwrap();
+    let nf = cmd_err(
+        &["world", "import", "--src", s(&broken_ep_dir), "--out", s(&dir.join("broken_out"))],
+        "--mode episodes",
+        3,
+        "path_not_found",
+    );
+    let hint = vs(&nf["hint"]);
+    assert!(!hint.contains("world.yaml"), "import error should not suggest world.yaml: {nf}");
 }

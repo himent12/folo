@@ -92,6 +92,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     let train_ds: Arc<dyn WorldDataset> = Arc::new(train_loaded.train);
 
     let cfg = build_train_config(&args, resume_cfg, train_ds.as_ref(), vae.as_ref(), device)?;
+    cfg.validate().map_err(|e| world_error("world train", e))?;
 
     // Preflight validation split length against context_len + eval_horizon before training begins
     // so short auto-detected validation episodes do not fail after burning an epoch.
@@ -307,7 +308,7 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
     }
     if !bounds::WORLD_MEMORY_CHANNELS.contains_u64(args.memory_channels as u64) {
         return Err(invalid_config(format!(
-            "--memory-channels must be 0 or in 4..=512, got {}",
+            "--memory-channels must be 0, 4, or a multiple of scale groups (8; 4 for tiny) in 4..=512, got {}",
             args.memory_channels
         )));
     }
@@ -443,14 +444,9 @@ fn build_train_config(
             saved.cache_ram = matches!(args.cache, WorldCacheArg::Ram);
         }
         if is_explicit("flip_augment") {
-            if args.flip_augment {
-                let flip = build_flip_augment(train_ds)?;
-                saved.augment.flip_lr = flip.flip_lr;
-                saved.augment.flip_action_map = flip.flip_action_map;
-            } else {
-                saved.augment.flip_lr = 0.0;
-                saved.augment.flip_action_map = None;
-            }
+            let flip = build_flip_augment(train_ds)?;
+            saved.augment.flip_lr = flip.flip_lr;
+            saved.augment.flip_action_map = flip.flip_action_map;
         }
         if is_explicit("eval_every") {
             saved.eval_every = args.eval_every;

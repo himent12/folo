@@ -381,7 +381,7 @@ pub struct WorldImportArgs {
     #[arg(long, value_name = "N")]
     pub episode_len: Option<usize>,
     /// With `--mode video` and `--episode-len`: shared boundary frames between consecutive chunks.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", requires = "episode_len")]
     pub chunk_overlap: Option<usize>,
     /// Master deterministic split seed.
     #[arg(long, default_value_t = 0)]
@@ -500,7 +500,7 @@ pub struct WorldTrainArgs {
     /// Optional path to a frozen `.folo` (`world-vae`) model for latent-space world training.
     #[arg(long, value_name = "PATH")]
     pub vae: Option<PathBuf>,
-    /// Recurrent spatial bottleneck ConvGRU memory channels (`0` disables recurrent memory, or multiple of 4 in 4..=512).
+    /// Recurrent spatial bottleneck ConvGRU memory channels (`0` disables memory, `4`, or a multiple of scale groups `8` in 4..=512; `tiny` accepts any multiple of `4`).
     #[arg(long, default_value_t = 0)]
     pub memory_channels: usize,
     /// Consecutive rollout steps unrolled per training batch for truncated BPTT [>= 1].
