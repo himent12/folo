@@ -236,6 +236,30 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   Each returned `RolloutStep` exposes `frame_image()` / `frame_image_checked()`, `reward()`, `done()` (hard
   argmax `DoneFlag`), and numerically stable `done_prob()` / `RolloutStep::done_prob_from_logits()` (2-class
   softmax `P(terminated)` in `[0.0, 1.0]` for MPC/tree-search planners and async WebGPU readback).
+- **Batched parallel MPC rollout (`batched_rollout`):** `BatchedRolloutEngine<W>` evaluates `B` parallel
+  counterfactual action trajectories in one batched ODE/UNet GPU pass (`wasm32`-clean, zero changes to
+  `RolloutEngine`):
+  - `reset_broadcast(frames, context_actions, seed)` encodes the shared visual context once and tiles it
+    across `B` branches on device; `reset_from_rollout_state(&state)` broadcasts an existing single-stream
+    `RolloutState` (including action history, recurrent memory, and Philox counters) across `B` branches
+    with zero pixel re-encoding; `BatchedRolloutState::branch_state(b)` extracts a winning branch back to
+    `RolloutState`, and `select_branches(&indices)` resamples/prunes branches on device for beam search or
+    SMC.
+  - `BatchedNoiseMode::Shared` (default, Common Random Numbers) tiles one `[1, C_z, H_z, W_z]` Philox
+    draw across all `B` branches for exact parity against `B` independent `RolloutEngine` streams and
+    zero inter-branch Monte Carlo variance; `BatchedNoiseMode::Independent` draws `[B, C_z, H_z, W_z]`
+    for stochastic ensemble rollouts.
+  - `step_batch_latents(&actions)` advances all `B` trajectories in latent space **without** invoking
+    `SpatialCodec::decode` (returning `frames: None` with identical `raw_latents`, `rewards()`,
+    `done_probs()`, `dones()`, and state progression), while `decode_latents(&z)` (using the active
+    `SampleConfig`) and `decode_latents_with_config(&z, &cfg)` decode selected branches on demand.
+  - `BatchedRolloutStep` provides single-transfer `rewards()` (rejecting non-finite predictions and
+    `symexp` overflows), numerically stable `f64`-computed 2-class softmax `done_probs()` and `dones()`
+    (rejecting non-finite logits cleanly), `frame_image(branch)`, `frame_image_checked(branch)`, and
+    single-transfer `frame_images()`. On browser WebGPU (`wasm32`), blocking GPU→CPU readback is
+    unsupported: transfer `step.reward_tensor`, `step.done_logits`, `step.frames`, and `step.raw_latents`
+    (both `frames` and `raw_latents` when calling `frame_image_checked()`) asynchronously to CPU via
+    `folo_gpu::download_many_async`, then call these decoding helpers on the returned CPU tensors.
 
 ## `.folo` world format (`TaskKind::World`)
 
@@ -357,6 +381,28 @@ back-to-back in the same `cargo bench -p folo-world --bench rollout` run against
 | F32 3-step Euler | 4.630 | **4.780** | +0.150 ms | **209.2** | 30/30 |
 | F16 1-step Euler | 1.578 | **1.755** | +0.177 ms | **569.6** | 30/30 |
 | F16 3-step Euler | 4.829 | **5.047** | +0.218 ms | **198.2** | 30/30 |
+
+### Batched parallel MPC rollout (`BatchedRolloutEngine`, `B = 16` vs `16× B = 1`)
+
+Measured with `cargo bench -p folo-world --bench batched_rollout` on **NVIDIA GeForce RTX 4080 SUPER**
+(Vulkan, `shader_f16 = true`), `folo-world-n` (`context_len = 4`, `predict_reward_done = true`) at `B = 16`
+parallel counterfactual trajectories vs `16×` sequential `RolloutEngine` (`B = 1`) steps (15 timed batch
+steps after 4 warmup steps):
+
+| workload & mode | `16×` sequential `B = 1` (ms) | `BatchedRolloutEngine` `B = 16` (ms) | aggregate branches/sec | speedup | `ForwardPlans` replays |
+|---|---:|---:|---:|---:|---:|
+| F32 64×64 1-step Euler | 50.71 | **13.04** | **1,227** | **3.89×** | 0/15 *(446 MiB > 256 MiB plan cap)* |
+| F32 64×64 3-step Euler | 146.85 | **39.69** | **403** | **3.70×** | 0/15 *(447 MiB > 256 MiB plan cap)* |
+| F16 64×64 1-step Euler | 54.50 | **13.38** | **1,196** | **4.07×** | 0/15 *(464 MiB > 256 MiB plan cap)* |
+| F16 64×64 3-step Euler | 162.32 | **41.35** | **387** | **3.93×** | 0/15 *(465 MiB > 256 MiB plan cap)* |
+| F32 256×256 latent (`step_batch`, decoded) | 109.52 | **58.87** | **272** | **1.86×** | 0/15 *(2.47 GiB > 256 MiB plan cap)* |
+| **F32 256×256 latent (`step_batch_latents`)** | **109.52** | **5.43** | **2,948** | **20.18×** | **15/15** |
+| F16 256×256 latent (`step_batch_latents`) | 116.72 | **28.74** | **557** | **4.06×** | **15/15** |
+
+Skipping 256×256 `WorldVae::decode` during MPC lookahead via `step_batch_latents` keeps the `32×32×8`
+latent batch inside the 256 MiB `ForwardPlans` budget (achieving 15/15 GPU plan replays) and accelerates
+16-branch 256×256 imagination planning by **20.18×** (`5.43 ms` per 16-branch step, or `~43 ms` for an
+8-step 16-branch lookahead).
 
 ## CPU CI convergence & memory recall gates
 

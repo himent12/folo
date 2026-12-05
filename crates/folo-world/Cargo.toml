@@ -33,6 +33,10 @@ harness = false
 name = "latent_rollout"
 harness = false
 
+[[bench]]
+name = "batched_rollout"
+harness = false
+
 [[example]]
 name = "world-arena"
 path = "../../examples/world-arena/main.rs"
