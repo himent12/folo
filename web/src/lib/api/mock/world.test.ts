@@ -141,6 +141,71 @@ describe('MockApi world models', () => {
     expect(published?.run_id).toBe(created.id);
     expect(published?.name).toBe('finish-fast-best');
   });
+
+  it('supports rectangular WxH, SOTA recipe fields, cloud compute, and mid-run checkpoint sessions via run_id', async () => {
+    const api = new MockApi('normal', 0);
+    const conns = await api.cloudConnections();
+    expect(conns.length).toBeGreaterThan(0);
+    const offers = await api.cloudOffers(conns[0]!.id);
+    const offer = offers.offers.find((o) => o.availability !== 'none')!;
+
+    const created = await api.createWorldRun({
+      dataset_id: 'wds_arena',
+      name: 'sota-rect-cloud',
+      arch: 'folo-world-s',
+      epochs: 20,
+      width: 128,
+      height: 72,
+      memory_channels: 32,
+      bptt_steps: 4,
+      self_forcing_prob: 0.25,
+      terminal_oversample: 4,
+      cache_ram: true,
+      flip_augment: true,
+      vae_id: 'vae_arena_f8',
+      compute: { connection_id: conns[0]!.id, offer_id: offer.id, max_hours: 6 },
+    });
+
+    expect(created.config.width).toBe(128);
+    expect(created.config.height).toBe(72);
+    expect(created.config.imgsz).toBe(128);
+    expect(created.config.memory_channels).toBe(32);
+    expect(created.config.bptt_steps).toBe(4);
+    expect(created.config.self_forcing_prob).toBe(0.25);
+    expect(created.config.terminal_oversample).toBe(4);
+    expect(created.config.cache_ram).toBe(true);
+    expect(created.config.flip_augment).toBe(true);
+    expect(created.config.vae_id).toBe('vae_arena_f8');
+    expect(created.cloud?.connection_id).toBe(conns[0]!.id);
+    expect(created.cloud?.offer.id).toBe(offer.id);
+
+    // Seeded running run exposes has_best & has_checkpoint and can open sessions via run_id + checkpoint
+    const runs = await api.worldRuns();
+    const live = runs.find((r) => r.id === 'wrun_arena_live')!;
+    expect(live.has_best).toBe(true);
+    expect(live.has_checkpoint).toBe(true);
+
+    // Open rectangular completed run checkpoint (`wrun_drive_done` is 128x72) via run_id + checkpoint='last'
+    const runSess = await api.createWorldSession({
+      run_id: 'wrun_drive_done',
+      checkpoint: 'last',
+      init: { kind: 'env_seed', env: 'drive', seed: 3 },
+    });
+    expect(runSess.width).toBe(128);
+    expect(runSess.height).toBe(72);
+    expect(runSess.frame.width).toBe(128);
+    expect(runSess.frame.height).toBe(72);
+    expect(runSess.model_id).toContain('-last');
+
+    const stepped = await api.stepWorldSession(runSess.id, { action: [0.1, 0.5] });
+    expect(stepped.frame.width).toBe(128);
+    expect(stepped.frame.height).toBe(72);
+
+    // Validation matches server contract for model_id / run_id / checkpoint
+    await expect(api.createWorldSession({ init: { kind: 'env_seed', env: 'arena' } })).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
+    await expect(api.createWorldSession({ model_id: 'wm_arena_s', run_id: 'wrun_arena_live', init: { kind: 'env_seed', env: 'arena' } })).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
+    await expect(api.createWorldSession({ model_id: 'wm_arena_s', checkpoint: 'best', init: { kind: 'env_seed', env: 'arena' } })).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
+  });
 });
 
 describe('BrowserWorldEngine', () => {

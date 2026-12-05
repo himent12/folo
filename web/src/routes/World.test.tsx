@@ -105,7 +105,8 @@ describe('World Models route (#/world)', () => {
     await until(() => textOf(target).includes('arena-ci-run'), 'created world run');
 
     // Stop the newly launched active run
-    click(q<HTMLButtonElement>('button[aria-label="Stop arena-ci-run"]', target)!);
+    const stopBtn = await until(() => q<HTMLButtonElement>('button[aria-label="Stop arena-ci-run"]', target), 'stop button for created run');
+    click(stopBtn);
     await until(() => q('button[aria-label="Delete arena-ci-run"]', target), 'stopped run shows delete');
   });
 
@@ -382,5 +383,377 @@ describe('World Models route (#/world)', () => {
     const { target: noWorldTarget } = openRoute('/playground', () => <Playground />, { api: 'no-world', features: [] });
     await new Promise((r) => setTimeout(r, 30));
     expect(q('nav[aria-label="Playground and world models"]', noWorldTarget)).toBeNull();
+  });
+
+  it('New World Run dialog: submits rectangular WxH preset, SOTA recipe fields, VAE ID input (excluding latent world models), and cloud compute', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    const origModels = api.worldModels.bind(api);
+    api.worldModels = async () => {
+      const list = await origModels();
+      return [
+        ...list,
+        {
+          ...list[0]!,
+          id: 'wm_latent_world',
+          name: 'arena-latent-world',
+          width: 128,
+          height: 72,
+          imgsz: 128,
+          latent_space: true,
+        },
+        {
+          ...list[0]!,
+          id: 'wvae_f8',
+          name: 'arena-vae-f8',
+          width: 128,
+          height: 72,
+          imgsz: 128,
+          latent_space: false,
+        },
+      ];
+    };
+    const createSpy = vi.spyOn(api, 'createWorldRun');
+
+    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    await until(() => q('[data-world-run-detail]', target), 'run detail loaded');
+
+    click(btn(target, 'New World Run'));
+    await until(() => q('dialog[open]', target), 'new world run dialog');
+    const dlg = q('dialog[open]', target)!;
+
+    // Pick rectangular 128×72 preset
+    click(btn(dlg, '128×72'));
+    expect(q<HTMLInputElement>('#wrun-width', dlg)?.value).toBe('128');
+    expect(q<HTMLInputElement>('#wrun-height', dlg)?.value).toBe('72');
+
+    // Invalid custom width (not multiple of 8) is refused client-side
+    typeIn(q<HTMLInputElement>('#wrun-width', dlg)!, '70');
+    await submitForm(dlg);
+    expect(textOf(dlg)).toContain('multiple of 8');
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Restore 128×72 preset and name the run
+    click(btn(dlg, '128×72'));
+    typeIn(q<HTMLInputElement>('#wrun-name', dlg)!, 'sota-cloud-run');
+
+    // Spatial VAE datalist MUST offer explicit wvae_* codecs and MUST NOT mislabel wm_* latent world models as VAEs
+    const vaeOptValues = qa<HTMLOptionElement>('#wrun-vae-options option', dlg).map((o) => o.value);
+    expect(vaeOptValues).toContain('wvae_f8');
+    expect(vaeOptValues).not.toContain('wm_latent_world');
+
+    // Configure Advanced / SOTA recipe controls + local Spatial VAE
+    const memGroup = q('[aria-label="Recurrent spatial memory channels"]', dlg)!;
+    click(btn(memGroup, '32 ch'));
+    typeIn(q<HTMLInputElement>('#wrun-bptt', dlg)!, '4');
+    typeIn(q<HTMLInputElement>('#wrun-sf', dlg)!, '0.25');
+    typeIn(q<HTMLInputElement>('#wrun-term', dlg)!, '4');
+    typeIn(q<HTMLInputElement>('#wrun-vae', dlg)!, 'wvae_f8');
+    const advSwitches = qa<HTMLInputElement>('details.advanced input[role="switch"]', dlg);
+    click(advSwitches[0]!); // cache_ram
+    click(advSwitches[1]!); // flip_augment
+
+    // Selecting a cloud GPU disables Spatial VAE (server enforces local-only VAE) and omits vae_id on submit
+    await until(() => (q<HTMLSelectElement>('#wrun-runon', dlg)?.options.length ?? 0) >= 2, 'cloud connections loaded');
+    const runOnSel = q<HTMLSelectElement>('#wrun-runon', dlg)!;
+    const cloudConnId = runOnSel.options[1]!.value;
+    chooseOpt(runOnSel, cloudConnId);
+    await until(() => {
+      const offerSel = q<HTMLSelectElement>('#wrun-offer', dlg);
+      return !!offerSel && !offerSel.disabled && offerSel.value !== '';
+    }, 'cloud GPU offers loaded');
+    expect(q<HTMLInputElement>('#wrun-vae', dlg)?.disabled).toBe(true);
+
+    await submitForm(dlg);
+    await until(() => createSpy.mock.calls.length === 1, 'createWorldRun called');
+    const sent = createSpy.mock.calls[0]![0];
+    expect(sent.width).toBe(128);
+    expect(sent.height).toBe(72);
+    expect(sent.memory_channels).toBe(32);
+    expect(sent.bptt_steps).toBe(4);
+    expect(sent.self_forcing_prob).toBe(0.25);
+    expect(sent.terminal_oversample).toBe(4);
+    expect(sent.cache_ram).toBe(true);
+    expect(sent.flip_augment).toBe(true);
+    expect(sent.vae_id).toBeUndefined();
+    expect(sent.compute?.connection_id).toBe(cloudConnId);
+    expect(sent.compute?.offer_id).toBeTruthy();
+
+    // Created cloud run detail renders rectangular W×H, memory, and cloud badges
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('sota-cloud-run'), 'new run selected');
+    const detailText = textOf(q('[data-world-run-detail]', target));
+    expect(detailText).toContain('128×72');
+    expect(detailText).toContain('mem 32ch');
+    expect(detailText).toContain('Cloud');
+
+    // Re-open dialog on This machine -> Spatial VAE is enabled again and submits vae_id without compute
+    click(btn(target, 'New World Run'));
+    await until(() => q('dialog[open]', target), 'reopen new world run dialog');
+    const dlg2 = q('dialog[open]', target)!;
+    chooseOpt(q<HTMLSelectElement>('#wrun-runon', dlg2)!, 'local');
+    typeIn(q<HTMLInputElement>('#wrun-name', dlg2)!, 'sota-local-vae');
+    expect(q<HTMLInputElement>('#wrun-vae', dlg2)?.disabled).toBe(false);
+    typeIn(q<HTMLInputElement>('#wrun-vae', dlg2)!, 'wvae_f8');
+    await submitForm(dlg2);
+    await until(() => createSpy.mock.calls.length === 2, 'second createWorldRun called');
+    const sentLocal = createSpy.mock.calls[1]![0];
+    expect(sentLocal.vae_id).toBe('wvae_f8');
+    expect(sentLocal.compute).toBeUndefined();
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('sota-local-vae'), 'local vae run selected');
+    expect(textOf(q('[data-world-run-detail]', target))).toContain('Latent');
+  });
+
+  it('Runs detail: renders per-horizon rollout PSNR/SSIM decay chart, ACS chart, and opens mid-run Playground via run_id + checkpoint', async () => {
+    const api = new MockApi('normal', 0);
+    const createSessSpy = vi.spyOn(api, 'createWorldSession');
+
+    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    await until(() => q('[data-world-run-detail]', target), 'run detail');
+
+    // Verify Rollout Horizon Decay (PSNR/SSIM toggle) and Action Sensitivity (ACS) charts render
+    const detail = q('[data-world-run-detail]', target)!;
+    await until(() => textOf(detail).includes('Per-horizon rollout PSNR decay by epoch'), 'rollout PSNR chart');
+    expect(textOf(detail)).toContain('Rollout Horizon Decay');
+    expect(textOf(detail)).toContain('Action Sensitivity (ACS)');
+    expect(textOf(detail)).toContain('Action-conditioning sensitivity accuracy over epochs');
+    expect(textOf(detail)).toContain('16-step');
+
+    // Toggle Rollout Horizon Decay chart from PSNR to SSIM
+    const metricToggle = q('[aria-label="Rollout decay metric"]', detail)!;
+    click(btn(metricToggle, 'SSIM'));
+    await until(() => textOf(detail).includes('Per-horizon rollout SSIM decay by epoch'), 'rollout SSIM chart');
+
+    // Select 'last' checkpoint on running run (`wrun_arena_live`) and click Test in Playground
+    const playArea = q('[data-world-run-playground]', detail)!;
+    click(btn(playArea, 'last'));
+    click(btn(playArea, 'Test in Playground'));
+
+    // Playground opens directly via run_id + checkpoint='last' and steps interactively
+    await until(() => q('[data-playground-run-target]', target), 'playground run checkpoint banner');
+    await until(() => q('[aria-label="Discrete actions"] button:not([disabled])', target), 'playground actions ready');
+    expect(textOf(q('[data-playground-run-target]', target))).toContain('last checkpoint');
+    expect(createSessSpy).toHaveBeenCalledWith(expect.objectContaining({
+      run_id: 'wrun_arena_live',
+      checkpoint: 'last',
+    }));
+
+    const stepVal = () => textOf(qa('[aria-label="Live rollout telemetry"] .stat .value', target)[0]);
+    click(qa<HTMLButtonElement>('[aria-label="Discrete actions"] button', target)[1]!);
+    await until(() => stepVal() === '1', 'mid-run playground step 1');
+  });
+
+  it('Models tab: displays rectangular WxH, memory channels, and latent badges', async () => {
+    const api = new MockApi('normal', 0);
+    const origModels = api.worldModels.bind(api);
+    api.worldModels = async () => {
+      const list = await origModels();
+      list[0] = { ...list[0]!, latent_space: true };
+      return list;
+    };
+
+    const { target } = openRoute('/world?tab=models', () => <World />, { api });
+    await until(() => q('[data-world-eval-report]', target), 'models tab ready');
+    const txt = textOf(target);
+    expect(txt).toContain('128×72');
+    expect(txt).toContain('mem 32ch');
+    expect(txt).toContain('Latent');
+  });
+
+  it('Playground tab: refreshing runs and clicking Reset in a mid-run session preserves solver, denoiseSteps, envId, and cfBranches', async () => {
+    const api = new MockApi('normal', 0);
+    const origRuns = api.worldRuns.bind(api);
+    let runsPollCount = 0;
+    api.worldRuns = async () => {
+      runsPollCount++;
+      const list = await origRuns();
+      return list.map((r) => (r.id === 'wrun_arena_live' ? { ...r, step: r.step + runsPollCount * 10 } : r));
+    };
+    const resetSpy = vi.spyOn(api, 'resetWorldSession');
+
+    const pollCallbacks: (() => void)[] = [];
+    const origSetInterval = globalThis.setInterval;
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+      if (ms === 10_000 && typeof fn === 'function') pollCallbacks.push(fn as () => void);
+      return origSetInterval(fn, ms, ...args);
+    }) as typeof setInterval);
+
+    try {
+      const { target } = openRoute('/world?tab=playground&run=wrun_arena_live&checkpoint=last', () => <World />, { api });
+      await until(() => q('[aria-label="Discrete actions"] button:not([disabled])', target), 'mid-run playground ready');
+      expect(pollCallbacks.length).toBeGreaterThan(0);
+
+      // Change solver (euler -> heun), denoiseSteps (4 -> 8), envId (arena -> breakout), and CF chip selection
+      const solverGroup = q('[aria-label="ODE integrator"]', target)!;
+      click(btn(solverGroup, 'Heun'));
+      const denoiseGroup = q('[aria-label="Denoising steps per frame"]', target)!;
+      click(btn(denoiseGroup, '8'));
+      const envSel = q<HTMLSelectElement>('#world-env-select', target)!;
+      chooseOpt(envSel, 'breakout');
+      const chips = qa<HTMLButtonElement>('.cf-chip', target);
+      click(chips[0]!); // toggle first chip off so selection differs from default
+
+      // Run counterfactuals so cfBranches is populated
+      click(btn(target, /Compare Counterfactuals/));
+      await until(() => qa('[data-counterfactual-branches] .cf-branch', target).length >= 2, 'cf branches populated');
+      const branchCountBefore = qa('[data-counterfactual-branches] .cf-branch', target).length;
+
+      // Trigger the 10s runs poll (returns new WorldRun objects with advanced step)
+      const callsBefore = runsPollCount;
+      for (const cb of pollCallbacks) cb();
+      await until(() => runsPollCount > callsBefore, 'runs poll completed');
+      await new Promise((r) => setTimeout(r, 20));
+
+      // All user-selected controls and counterfactual branches MUST survive runs polling
+      expect(btn(solverGroup, 'Heun').getAttribute('aria-checked')).toBe('true');
+      expect(btn(denoiseGroup, '8').getAttribute('aria-checked')).toBe('true');
+      expect(envSel.value).toBe('breakout');
+      expect(chips[0]!.getAttribute('aria-pressed')).toBe('false');
+      expect(qa('[data-counterfactual-branches] .cf-branch', target).length).toBe(branchCountBefore);
+
+      // Clicking Reset calls resetWorldSession -> session.set(next) and MUST preserve user-selected solver, denoiseSteps, envId, and cfSelected
+      click(btn(target, 'Reset'));
+      await until(() => resetSpy.mock.calls.length === 1 && !btn(target, 'Reset').disabled, 'reset completed');
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(resetSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ init: expect.objectContaining({ kind: 'env_seed', env: 'breakout' }) }),
+      );
+      expect(btn(solverGroup, 'Heun').getAttribute('aria-checked')).toBe('true');
+      expect(btn(denoiseGroup, '8').getAttribute('aria-checked')).toBe('true');
+      expect(envSel.value).toBe('breakout');
+      expect(chips[0]!.getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      intervalSpy.mockRestore();
+    }
+  });
+
+  it('Playground tab: direct URL load #/world?tab=playground&run=...&checkpoint=last defers startSession until runs/envs/datasets load and seeds with the run env', async () => {
+    const api = new MockApi('normal', 0);
+    const origRuns = api.worldRuns.bind(api);
+    const origEnvs = api.worldEnvs.bind(api);
+    const origDatasets = api.worldDatasets.bind(api);
+    const runsGate = deferred<void>();
+    const envsGate = deferred<void>();
+    const datasetsGate = deferred<void>();
+
+    api.worldRuns = async () => { await runsGate.promise; return origRuns(); };
+    api.worldEnvs = async () => { await envsGate.promise; return origEnvs(); };
+    api.worldDatasets = async () => { await datasetsGate.promise; return origDatasets(); };
+    const createSessSpy = vi.spyOn(api, 'createWorldSession');
+
+    const { target } = openRoute('/world?tab=playground&run=wrun_drive_done&checkpoint=last', () => <World />, { api });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Must NOT fire POST /api/world/sessions with hardcoded 'arena' before runs/envs/datasets resolve
+    expect(createSessSpy).not.toHaveBeenCalled();
+
+    // Resolve runs and datasets first, then envs
+    runsGate.resolve();
+    datasetsGate.resolve();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(createSessSpy).not.toHaveBeenCalled();
+
+    envsGate.resolve();
+    await until(() => createSessSpy.mock.calls.length === 1, 'session created after runs/envs/datasets ready');
+    await until(() => qa('input[type="range"]', target).length >= 2, 'continuous drive sliders rendered');
+
+    expect(createSessSpy).toHaveBeenCalledTimes(1);
+    expect(createSessSpy).toHaveBeenCalledWith(expect.objectContaining({
+      run_id: 'wrun_drive_done',
+      checkpoint: 'last',
+      init: expect.objectContaining({ kind: 'env_seed', env: 'drive' }),
+      solver: 'heun',
+      denoise_steps: 4,
+    }));
+    expect(q<HTMLSelectElement>('#world-env-select', target)?.value).toBe('drive');
+  });
+
+  it('Runs tab: SSE epoch on a cloud run does not falsely enable Test in Playground before local checkpoints exist, and switching runs resets checkpoint selection', async () => {
+    const api = new MockApi('normal', 0);
+    const origRuns = api.worldRuns.bind(api);
+    const origEvents = api.worldRunEvents.bind(api);
+    const origMetrics = api.worldRunMetrics.bind(api);
+    const origSamples = api.worldRunSamples.bind(api);
+    const handlersByRun = new Map<string, WorldEventHandlers>();
+
+    api.worldRuns = async () => {
+      const list = await origRuns();
+      const base = list.find((r) => r.id === 'wrun_arena_live')!;
+      return [
+        base,
+        {
+          ...base,
+          id: 'wrun_cloud_live',
+          name: 'cloud-world-n-live',
+          status: 'running',
+          epoch: 1,
+          step: 24,
+          best: null,
+          model_id: null,
+          has_checkpoint: false,
+          has_best: false,
+          config: {
+            ...base.config,
+            name: 'cloud-world-n-live',
+            compute: { connection_id: 'conn_runpod', offer_id: 'rtx4090', max_hours: 4 },
+          },
+          cloud: {
+            connection_id: 'conn_runpod',
+            provider: 'runpod',
+            instance_id: 'pod_123',
+            phase: 'training',
+            offer: { id: 'rtx4090', gpu: 'RTX 4090', gpu_count: 1, vram_bytes: 24 * 1024 ** 3, price_per_hour: 0.44, region: null, detail: null, availability: 'high' },
+            progress: null,
+            max_hours: 4,
+            deadline: null,
+            cost_usd: 0.02,
+            synced: null,
+          },
+        },
+        ...list.filter((r) => r.id !== 'wrun_arena_live'),
+      ];
+    };
+    api.worldRunEvents = (id, h) => {
+      handlersByRun.set(id, h);
+      if (id === 'wrun_cloud_live') return () => {};
+      return origEvents(id, h);
+    };
+    api.worldRunMetrics = async (id) => (id === 'wrun_cloud_live' ? { steps: [], epochs: [] } : origMetrics(id));
+    api.worldRunSamples = async (id) => (id === 'wrun_cloud_live' ? { epoch: 0, samples: [] } : origSamples(id));
+
+    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    await until(() => q('[data-world-run-playground]', target), 'initial run playground controls');
+
+    // Select 'last' on wrun_arena_live, then switch to wrun_arena_done -> checkpoint resets back to 'best'
+    const playArea = () => q('[data-world-run-playground]', target)!;
+    click(btn(playArea(), 'last'));
+    expect(btn(playArea(), 'last').getAttribute('aria-checked')).toBe('true');
+
+    const doneRow = qa('tbody tr', target).find((tr) => textOf(tr).includes('arena-world-s'))!;
+    click(doneRow);
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('arena-world-s'), 'switched to arena-world-s');
+    expect(btn(playArea(), 'best').getAttribute('aria-checked')).toBe('true');
+
+    // Switch to cloud run with no local checkpoints yet -> Test in Playground MUST NOT appear
+    const cloudRow = qa('tbody tr', target).find((tr) => textOf(tr).includes('cloud-world-n-live'))!;
+    click(cloudRow);
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('cloud-world-n-live'), 'switched to cloud run');
+    expect(q('[data-world-run-playground]', target)).toBeNull();
+
+    // Emit SSE epoch on the cloud run: metrics update, but Test in Playground MUST stay hidden until server reports local weights
+    handlersByRun.get('wrun_cloud_live')?.epoch?.({
+      epoch: 2,
+      train_loss: { flow: 0.14, reward: 0.02, done: 0, total: 0.16 },
+      val_psnr_1step: 25.4,
+      val_ssim_1step: 0.88,
+      copy_last_delta_psnr: 2.1,
+      acs_acc: 0.81,
+      acs_div: 0.04,
+      rollout: [{ horizon: 1, psnr: 25.4, ssim: 0.88, mse: 0.0029, delta_l1: 0.036 }],
+      duration_s: 15.1,
+    });
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('2 / 40'), 'cloud run epoch updated via SSE');
+    expect(q('[data-world-run-playground]', target)).toBeNull();
   });
 });

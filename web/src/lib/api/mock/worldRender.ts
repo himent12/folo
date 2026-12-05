@@ -193,11 +193,11 @@ function renderSvgFallback(s: SimState, w: number, h: number): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${body}</svg>`)}`;
 }
 
-export function renderSimFrameDataUrl(s: SimState, size = 64): string {
-  const c = try2dCanvas(size, size);
-  if (!c) return renderSvgFallback(s, size, size);
-  drawSim2d(c.ctx, s, size, size);
-  try { return c.canvas.toDataURL('image/png'); } catch { return renderSvgFallback(s, size, size); }
+export function renderSimFrameDataUrl(s: SimState, width = 64, height = width): string {
+  const c = try2dCanvas(width, height);
+  if (!c) return renderSvgFallback(s, width, height);
+  drawSim2d(c.ctx, s, width, height);
+  try { return c.canvas.toDataURL('image/png'); } catch { return renderSvgFallback(s, width, height); }
 }
 
 export function renderFilmstripDataUrl(env: string, seed: number, horizon = 6): string {

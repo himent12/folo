@@ -574,7 +574,36 @@ export class MockApi extends MockServer implements Api {
   async worldFrameUrl(url: string): Promise<string> { return this.state.world.frameUrl(url); }
   worldRuns(): Promise<WorldRun[]> { return this.#worldCall('GET /api/world/runs', () => this.state.world.runs(Date.now())); }
   worldRun(id: string): Promise<WorldRun> { return this.#worldCall(`GET /api/world/runs/${id}`, () => this.state.world.run(id, Date.now())); }
-  createWorldRun(body: CreateWorldRun): Promise<WorldRun> { return this.#worldCall('POST /api/world/runs', () => this.state.world.createRun(body, Date.now()), 260); }
+  createWorldRun(body: CreateWorldRun): Promise<WorldRun> {
+    return this.#worldCall('POST /api/world/runs', () => {
+      const now = Date.now();
+      let cloud: RunCloud | null = null;
+      if (body.compute && this.state.cloudOn) {
+        const conn = this.cloudConnection(body.compute.connection_id);
+        if (conn.status === 'error') throw new ApiError(422, 'cloud_auth_failed', conn.error ?? `${conn.name} rejected the credentials`, 'Check the connection in Settings › Cloud.');
+        const offer = this.cloudOffersOf(conn).find((o) => o.id === body.compute!.offer_id);
+        if (!offer) throw new ApiError(404, 'offer_not_found', `${conn.name} has no offer '${body.compute.offer_id}'.`);
+        const hours = body.compute.max_hours ?? 12;
+        if (!(hours >= 0.25 && hours <= 720)) throw new ApiError(400, 'invalid_config', `\`compute.max_hours\` must be from 0.25 to 720 hours, not ${hours}`);
+        if (body.device && body.device !== 'auto') throw new ApiError(400, 'invalid_config', `\`device\` must be \`auto\` for a cloud world run, not \`${body.device}\``);
+        if (offer.availability === 'none') throw new ApiError(409, 'cloud_refused', `${conn.name} has no ${offer.gpu} available right now.`);
+        const provisions = PROVIDERS.find((x) => x.id === conn.provider)?.provisions ?? false;
+        cloud = {
+          connection_id: conn.id,
+          provider: conn.provider,
+          offer: structuredClone(offer),
+          instance_id: provisions ? shortId('ci', `${conn.id}:${offer.id}:${now}`) : null,
+          phase: 'training',
+          progress: null,
+          max_hours: hours,
+          deadline: iso(now + hours * 3_600_000),
+          cost_usd: offer.price_per_hour === null ? null : 0,
+          synced: iso(now),
+        };
+      }
+      return this.state.world.createRun(body, now, cloud);
+    }, 260);
+  }
   stopWorldRun(id: string): Promise<WorldRun> { return this.#worldCall(`POST /api/world/runs/${id}/stop`, () => this.state.world.stopRun(id, Date.now())); }
   deleteWorldRun(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/runs/${id}`, () => this.state.world.deleteRun(id, Date.now())); }
   worldRunMetrics(id: string): Promise<WorldRunMetrics> { return this.#worldCall(`GET /api/world/runs/${id}/metrics`, () => this.state.world.runMetrics(id, Date.now()), 120); }

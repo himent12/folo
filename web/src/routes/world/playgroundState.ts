@@ -2,14 +2,19 @@
 import { computed, effect, onCleanup, signal, untrack } from 'fw';
 import { hub, type Api } from '$lib/api/index';
 import type {
-  WorldAction, WorldActionSpace, WorldDataset, WorldEnvInfo, WorldEpisodeSummary, WorldModel, WorldOdeSolver,
-  WorldSession, WorldSessionInit,
+  WorldAction, WorldActionSpace, WorldArch, WorldCheckpointKind, WorldDataset, WorldEnvInfo, WorldEpisodeSummary,
+  WorldModel, WorldOdeSolver, WorldRun, WorldSession, WorldSessionInit,
 } from '$lib/api/types';
 import { BrowserWorldEngine, hasBrowserWorld, hasWebGpu, type WorldInfo } from '$lib/inference/worldBrowser';
-import { defaultCounterfactualActions, formatAction, rgbaToDataUrl } from './worldCanvas';
+import { defaultCounterfactualActions, formatAction, resolveWorldSize, rgbaToDataUrl } from './worldCanvas';
 
 export type WorldRunOn = 'server' | 'webgpu' | 'cpu';
 export type InitSourceMode = 'env' | 'dataset';
+
+export interface RunCheckpointTarget {
+  runId: string;
+  checkpoint: WorldCheckpointKind;
+}
 
 export interface CounterfactualBranchView {
   index: number;
@@ -30,12 +35,28 @@ export interface PlaygroundFrameState {
 
 export interface PlaygroundStateSources {
   models: () => WorldModel[];
+  runs: () => WorldRun[];
   envs: () => WorldEnvInfo[];
   datasets: () => WorldDataset[];
+  runsReady?: () => boolean;
+  envsReady?: () => boolean;
+  datasetsReady?: () => boolean;
   initialModelId: () => string | null;
+  initialRunTarget: () => RunCheckpointTarget | null;
 }
 
 const HISTORY_LIMIT = 30;
+
+function actionSpaceKey(space: WorldActionSpace | null): string | null {
+  if (!space) return null;
+  if (space.kind === 'discrete') {
+    return `discrete:${JSON.stringify(space.names)}`;
+  }
+  if (space.kind === 'continuous') {
+    return `continuous:${space.dim}:${JSON.stringify(space.names ?? [])}:${JSON.stringify(space.low)}:${JSON.stringify(space.high)}`;
+  }
+  return 'unknown';
+}
 
 function actionSpacesCompatible(a: WorldActionSpace, b: WorldActionSpace): boolean {
   if (a.kind !== b.kind) return false;
@@ -44,29 +65,35 @@ function actionSpacesCompatible(a: WorldActionSpace, b: WorldActionSpace): boole
   return true;
 }
 
-function fallbackEnvForModel(m: WorldModel): string {
-  if (m.action_space.kind === 'continuous') return 'drive';
-  if (m.action_space.kind === 'discrete' && m.action_space.names.length === 3) return 'breakout';
+function fallbackEnvForSpace(space: WorldActionSpace): string {
+  if (space.kind === 'continuous') return 'drive';
+  if (space.kind === 'discrete' && space.names.length === 3) return 'breakout';
   return 'arena';
 }
 
-function pickCompatibleEnv(m: WorldModel, envList: readonly WorldEnvInfo[], dsList: readonly WorldDataset[]): string | null {
+function pickCompatibleEnvForSpace(
+  space: WorldActionSpace,
+  datasetId: string | null | undefined,
+  envList: readonly WorldEnvInfo[],
+  dsList: readonly WorldDataset[],
+): string | null {
   if (!envList.length) return null;
-  const matchedDs = dsList.find((d) => d.id === m.dataset_id);
+  const matchedDs = datasetId ? dsList.find((d) => d.id === datasetId) : undefined;
   if (matchedDs?.env) {
-    const dsEnv = envList.find((e) => e.id === matchedDs.env && actionSpacesCompatible(e.action_space, m.action_space));
+    const dsEnv = envList.find((e) => e.id === matchedDs.env && actionSpacesCompatible(e.action_space, space));
     if (dsEnv) return dsEnv.id;
   }
-  const preferredId = fallbackEnvForModel(m);
-  const preferred = envList.find((e) => e.id === preferredId && actionSpacesCompatible(e.action_space, m.action_space));
+  const preferredId = fallbackEnvForSpace(space);
+  const preferred = envList.find((e) => e.id === preferredId && actionSpacesCompatible(e.action_space, space));
   if (preferred) return preferred.id;
-  const anyCompat = envList.find((e) => actionSpacesCompatible(e.action_space, m.action_space));
+  const anyCompat = envList.find((e) => actionSpacesCompatible(e.action_space, space));
   return anyCompat?.id ?? envList[0]!.id;
 }
 
 export function createPlaygroundState(src: PlaygroundStateSources) {
   const browser = new BrowserWorldEngine();
   const modelId = signal<string>('');
+  const runTarget = signal<RunCheckpointTarget | null>(untrack(() => src.initialRunTarget()));
   const runOn = signal<WorldRunOn>('server');
   const initMode = signal<InitSourceMode>('env');
   const envId = signal<string>('arena');
@@ -109,7 +136,11 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   let sessionSeq = 0;
   let sessionApi: Api | null = null;
   let appliedInitialModelId: string | null = null;
-  let lastEnvModelId: string | null = null;
+  let appliedInitialRunKey: string | null = null;
+  let syncedTargetKey: string | null = null;
+  let syncedTargetHydrated = false;
+  let syncedSpaceKey: string | null = null;
+  let lastEnvTargetKey: string | null = null;
   let envUserPicked = false;
   let epLoadSeq = 0;
 
@@ -120,9 +151,56 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   }
 
   const model = computed(() => src.models().find((m) => m.id === modelId.get()) ?? src.models()[0] ?? null);
-  const actionSpace = computed(() => model.get()?.action_space ?? null);
+  const activeRun = computed(() => {
+    const rt = runTarget.get();
+    return rt ? src.runs().find((r) => r.id === rt.runId) ?? null : null;
+  });
+  const activeRunDataset = computed(() => {
+    const r = activeRun.get();
+    return r ? src.datasets().find((d) => d.id === r.config.dataset_id) ?? null : null;
+  });
+  const actionSpace = computed<WorldActionSpace | null>(() => {
+    if (runTarget.get()) {
+      return session.get()?.action_space ?? activeRunDataset.get()?.action_space ?? null;
+    }
+    return model.get()?.action_space ?? null;
+  });
+  const activeArch = computed<WorldArch | null>(() => {
+    if (runTarget.get()) return session.get()?.arch ?? activeRun.get()?.config.arch ?? null;
+    return model.get()?.arch ?? null;
+  });
+  const activeSize = computed<[number, number] | null>(() => {
+    const bi = browserInfo.get();
+    if (bi) return [bi.width, bi.height];
+    const s = session.get();
+    if (s) return resolveWorldSize(s.width, s.height, s.resolution);
+    const r = activeRun.get();
+    if (runTarget.get() && r) return resolveWorldSize(r.config.width, r.config.height, r.config.imgsz);
+    const m = model.get();
+    return m ? resolveWorldSize(m.width, m.height, m.imgsz) : null;
+  });
+  const activeMemoryChannels = computed<number>(() => {
+    const bi = browserInfo.get();
+    if (bi && typeof bi.memoryChannels === 'number') return bi.memoryChannels;
+    const s = session.get();
+    if (s && typeof s.memory_channels === 'number') return s.memory_channels;
+    const r = activeRun.get();
+    if (runTarget.get() && r) return r.config.memory_channels ?? 0;
+    return model.get()?.memory_channels ?? 0;
+  });
+  const activeLatentSpace = computed<boolean>(() => {
+    const bi = browserInfo.get();
+    if (bi && typeof bi.latentSpace === 'boolean') return bi.latentSpace;
+    const s = session.get();
+    if (s && typeof s.latent_space === 'boolean') return s.latent_space;
+    const r = activeRun.get();
+    if (runTarget.get() && r) return Boolean(r.config.vae_id);
+    return Boolean(model.get()?.latent_space);
+  });
 
   const browserDisabledReason = computed<string | null>(() => {
+    if (runTarget.get()) return 'Mid-run checkpoint sessions run on the server.';
+    if (model.get()?.latent_space) return 'Latent-space models run on the server.';
     if (hub.mode === 'mock') return 'In-browser FoloWorld needs a live server with .folo weights.';
     if (wasmWorldReady.get() === false) return 'folo-wasm is not built in public/folo-wasm/. Run scripts/build-wasm.sh (or build-wasm.ps1).';
     return null;
@@ -151,6 +229,36 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     envId.set(id);
   }
 
+  function selectModel(id: string) {
+    runTarget.set(null);
+    modelId.set(id);
+  }
+
+  function selectRunCheckpoint(checkpoint: WorldCheckpointKind) {
+    const cur = runTarget.peek();
+    if (!cur || cur.checkpoint === checkpoint) return;
+    runTarget.set({ runId: cur.runId, checkpoint });
+  }
+
+  // Apply URL `?run=&checkpoint=` once per distinct requested value
+  effect(() => {
+    const req = src.initialRunTarget();
+    const key = req ? `${req.runId}:${req.checkpoint}` : null;
+    if (key === appliedInitialRunKey) return;
+    appliedInitialRunKey = key;
+    untrack(() => {
+      runTarget.set(req ? { ...req } : null);
+      if (req && runOn.peek() !== 'server') runOn.set('server');
+    });
+  });
+
+  // Latent-space models currently execute on the server; revert browser backend when switching to one
+  effect(() => {
+    if (model.get()?.latent_space && untrack(() => runOn.get()) !== 'server') {
+      runOn.set('server');
+    }
+  });
+
   // Apply URL `?model=` once per distinct requested value, and fall back to first model if current disappears
   effect(() => {
     const list = src.models();
@@ -159,45 +267,74 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     const cur = untrack(() => modelId.get());
     if (requested && requested !== appliedInitialModelId && list.some((m) => m.id === requested)) {
       appliedInitialModelId = requested;
+      if (!src.initialRunTarget()) runTarget.set(null);
       if (cur !== requested) modelId.set(requested);
     } else if (!cur || !list.some((m) => m.id === cur)) {
       modelId.set(list[0]!.id);
     }
   });
 
-  // Keep solver, denoiseSteps, continuous sliders, and counterfactual choices synced to selected model
+  // Keep solver, denoiseSteps, continuous sliders, and counterfactual choices synced to selected model or run
   effect(() => {
+    const rt = runTarget.get();
+    const r = activeRun.get();
     const m = model.get();
-    if (!m) return;
+    const space = actionSpace.get();
+    const tKey = rt ? `run:${rt.runId}:${rt.checkpoint}` : m?.id ?? null;
+    const sKey = actionSpaceKey(space);
     untrack(() => {
-      solver.set(m.solver);
-      denoiseSteps.set(m.denoise_steps);
-      envUserPicked = false;
-      if (!src.envs().length) envId.set(fallbackEnvForModel(m));
-      if (m.action_space.kind === 'continuous') {
-        const sp = m.action_space;
-        continuousValues.set(sp.low.map((lo, i) => (lo + (sp.high[i] ?? 1)) / 2));
+      if (tKey !== syncedTargetKey) {
+        syncedTargetKey = tKey;
+        syncedTargetHydrated = false;
+        envUserPicked = false;
+        if (rt) {
+          if (r) {
+            solver.set(r.config.solver);
+            denoiseSteps.set(r.config.denoise_steps);
+            syncedTargetHydrated = true;
+          }
+        } else if (m) {
+          solver.set(m.solver);
+          denoiseSteps.set(m.denoise_steps);
+          syncedTargetHydrated = true;
+        }
+      } else if (rt && r && !syncedTargetHydrated) {
+        solver.set(r.config.solver);
+        denoiseSteps.set(r.config.denoise_steps);
+        syncedTargetHydrated = true;
       }
-      const choices = defaultCounterfactualActions(m.action_space);
-      cfSelected.set(choices.slice(0, 3).map((c) => c.id));
-      cfBranches.set([]);
+
+      if (space && sKey !== syncedSpaceKey) {
+        syncedSpaceKey = sKey;
+        if (!src.envs().length && !envUserPicked) envId.set(fallbackEnvForSpace(space));
+        if (space.kind === 'continuous') {
+          continuousValues.set(space.low.map((lo, i) => (lo + (space.high[i] ?? 1)) / 2));
+        }
+        const choices = defaultCounterfactualActions(space);
+        cfSelected.set(choices.slice(0, 3).map((c) => c.id));
+        cfBranches.set([]);
+      }
     });
   });
 
-  // Reactively keep envId compatible with the selected model's action_space as envs/datasets load or model changes
+  // Reactively keep envId compatible with the active action_space as envs/datasets load or target changes
   effect(() => {
+    const rt = runTarget.get();
+    const r = activeRun.get();
     const m = model.get();
+    const space = actionSpace.get();
     const envList = src.envs();
     const dsList = src.datasets();
-    if (!m || !envList.length) return;
+    const tKey = rt ? `run:${rt.runId}` : m?.id ?? null;
+    if (!tKey || !space || !envList.length) return;
     untrack(() => {
       const curEnv = envId.get();
       const curEnvObj = envList.find((e) => e.id === curEnv);
-      const curCompat = !!curEnvObj && actionSpacesCompatible(curEnvObj.action_space, m.action_space);
-      if (m.id !== lastEnvModelId || !curCompat || !envUserPicked) {
-        const nextEnv = pickCompatibleEnv(m, envList, dsList);
+      if (tKey !== lastEnvTargetKey || !curEnvObj || !envUserPicked) {
+        const dsId = rt ? r?.config.dataset_id : m?.dataset_id;
+        const nextEnv = pickCompatibleEnvForSpace(space, dsId, envList, dsList);
         if (nextEnv && nextEnv !== curEnv) envId.set(nextEnv);
-        lastEnvModelId = m.id;
+        lastEnvTargetKey = tKey;
       }
     });
   });
@@ -291,8 +428,9 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   }
 
   async function startSession(): Promise<void> {
+    const rt = runTarget.peek();
     const m = model.peek();
-    if (!m) return;
+    if (!rt && !m) return;
     const init = currentInit(true);
     if (!init) return;
     const seq = ++sessionSeq;
@@ -303,20 +441,32 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     cfBranches.set([]);
     cfError.set(null);
     try {
-      const mode = runOn.peek();
+      const mode = rt ? 'server' : runOn.peek();
       if (mode === 'server') {
         browser.dispose();
         browserInfo.set(null);
         await closeServerSession();
         if (!alive || seq !== sessionSeq) return;
-        const created = await api.createWorldSession({
-          model_id: m.id,
-          init,
-          denoise_steps: denoiseSteps.peek(),
-          solver: solver.peek(),
-          seed: seed.peek(),
-          format: 'url',
-        });
+        const created = await api.createWorldSession(
+          rt
+            ? {
+              run_id: rt.runId,
+              checkpoint: rt.checkpoint,
+              init,
+              denoise_steps: denoiseSteps.peek(),
+              solver: solver.peek(),
+              seed: seed.peek(),
+              format: 'url',
+            }
+            : {
+              model_id: m!.id,
+              init,
+              denoise_steps: denoiseSteps.peek(),
+              solver: solver.peek(),
+              seed: seed.peek(),
+              format: 'url',
+            },
+        );
         if (!alive || seq !== sessionSeq) {
           void api.deleteWorldSession(created.id).catch(() => {});
           return;
@@ -347,8 +497,8 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         if (!alive || seq !== sessionSeq) return;
         browserInfo.set(null);
         await browser.load({
-          modelId: m.id,
-          download: (sig) => api.worldModelWeights(m.id, sig),
+          modelId: m!.id,
+          download: (sig) => api.worldModelWeights(m!.id, sig),
           backend: mode,
           solver: solver.peek(),
           denoiseSteps: denoiseSteps.peek(),
@@ -359,12 +509,13 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         const rgba = browser.resetEnv(env, seed.peek());
         const info = browser.info;
         browserInfo.set(info);
+        const [fallbackW, fallbackH] = resolveWorldSize(m!.width, m!.height, m!.imgsz);
         frame.set({
           url: null,
           rgba,
           realRgba: rgba,
-          width: info?.width ?? m.imgsz,
-          height: info?.height ?? m.imgsz,
+          width: browser.width ?? fallbackW,
+          height: browser.height ?? fallbackH,
         });
         stepCount.set(0);
         lastReward.set(null);
@@ -380,11 +531,12 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     }
   }
 
-  // Auto-start session whenever the selected model ID or execution backend changes; release session if catalog empties
+  // Auto-start session whenever the active target (model or run+checkpoint) or execution backend changes
   let startedKey: string | null = null;
   effect(() => {
-    const id = model.get()?.id ?? null;
-    const mode = runOn.get();
+    const rt = runTarget.get();
+    const id = rt ? `run:${rt.runId}:${rt.checkpoint}` : (model.get()?.id ? `model:${model.get()!.id}` : null);
+    const mode = rt ? 'server' : runOn.get();
     if (!id) {
       startedKey = null;
       untrack(() => {
@@ -398,6 +550,10 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       });
       return;
     }
+    const envsReady = src.envsReady ? src.envsReady() : true;
+    const datasetsReady = src.datasetsReady ? src.datasetsReady() : true;
+    const runsReady = src.runsReady ? src.runsReady() : true;
+    if (!envsReady || !datasetsReady || (rt && !runsReady)) return;
     const nextKey = `${id}::${mode}`;
     if (nextKey === startedKey) return;
     startedKey = nextKey;
@@ -576,8 +732,9 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   });
 
   return {
-    modelId, model, actionSpace, runOn, initMode, envId, selectEnv, seed, datasetId, episodeId, episodeFrame, episodes,
-    episodesLoading, canSeedDataset,
+    modelId, model, selectModel, runTarget, activeRun, selectRunCheckpoint, activeArch, activeSize,
+    activeMemoryChannels, activeLatentSpace, actionSpace, runOn, initMode, envId, selectEnv, seed, datasetId,
+    episodeId, episodeFrame, episodes, episodesLoading, canSeedDataset,
     solver, denoiseSteps, keyboardActive, session, browserInfo, browserPhase: () => browser.phase,
     frame, stepCount, lastReward, lastDone, lastLatencyMs, fps, latencyHistory, rewardHistory,
     continuousValues, busy, error,

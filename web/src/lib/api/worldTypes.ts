@@ -1,5 +1,5 @@
 // Types for FOLO World Models HTTP API under `/api/world/*` (mirrors `folo_api::world` and `docs/API.md`).
-import type { LogLine, Optimizer, RunStatus, Split, Time } from './types';
+import type { Compute, LogLine, Optimizer, RunCloud, RunStatus, Split, Time } from './types';
 
 /** `/api/system` feature flag indicating `/api/world/*` endpoints are enabled. */
 export const FEATURE_WORLD_MODELS = 'world_models';
@@ -140,6 +140,16 @@ export interface WorldTrainConfig {
   seed: number;
   predict_reward: boolean;
   predict_done: boolean;
+  width?: number;
+  height?: number;
+  memory_channels?: number;
+  bptt_steps?: number;
+  self_forcing_prob?: number | null;
+  terminal_oversample?: number | null;
+  cache_ram?: boolean;
+  flip_augment?: boolean;
+  vae_id?: string | null;
+  compute?: Compute | null;
 }
 
 export type CreateWorldRun = Partial<Omit<WorldTrainConfig, 'dataset_id'>> & { dataset_id: string };
@@ -171,6 +181,9 @@ export interface WorldRun {
   error_code?: string | null;
   queue_position?: number | null;
   dataset_name?: string | null;
+  cloud?: RunCloud | null;
+  has_checkpoint?: boolean;
+  has_best?: boolean;
 }
 
 export interface WorldRunList {
@@ -249,6 +262,7 @@ export interface WorldEventMap {
   epoch: WorldEpoch;
   sample: WorldSample;
   log: LogLine;
+  cloud: RunCloud;
 }
 
 export type WorldEvent =
@@ -256,7 +270,8 @@ export type WorldEvent =
   | { event: 'step'; data: WorldStep }
   | { event: 'epoch'; data: WorldEpoch }
   | { event: 'sample'; data: WorldSample }
-  | { event: 'log'; data: LogLine };
+  | { event: 'log'; data: LogLine }
+  | { event: 'cloud'; data: RunCloud };
 
 // ---------- Models ----------
 
@@ -302,6 +317,10 @@ export interface WorldModel {
   eval?: WorldEvalReport | null;
   precision?: 'f32' | 'f16' | null;
   path?: string | null;
+  width?: number | null;
+  height?: number | null;
+  memory_channels?: number;
+  latent_space?: boolean;
 }
 
 export interface WorldModelList {
@@ -326,8 +345,12 @@ export type WorldSessionInit =
   | { kind: 'dataset_frame'; dataset_id: string; episode_id: string; frame?: number }
   | { kind: 'frame_base64'; png_base64: string };
 
+export type WorldCheckpointKind = 'best' | 'last';
+
 export interface CreateWorldSession {
-  model_id: string;
+  model_id?: string;
+  run_id?: string | null;
+  checkpoint?: WorldCheckpointKind | null;
   init: WorldSessionInit;
   denoise_steps?: number | null;
   solver?: WorldOdeSolver | null;
@@ -354,6 +377,10 @@ export interface WorldSession {
   step: number;
   created: Time;
   frame: WorldStepFrame;
+  width?: number | null;
+  height?: number | null;
+  memory_channels?: number;
+  latent_space?: boolean;
 }
 
 export interface WorldStepRequest {

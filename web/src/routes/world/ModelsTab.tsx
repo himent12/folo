@@ -23,7 +23,7 @@ import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
-import { formatPsnr } from './worldCanvas';
+import { formatPsnr, formatWorldSize } from './worldCanvas';
 
 export interface ModelsTabProps {
   models: WorldModel[];
@@ -192,6 +192,7 @@ export default function ModelsTab(props: ModelsTabProps) {
                 <For each={props.models} key={(m) => m.id}>
                   {(m) => {
                     const ev = () => reportOf(m());
+                    const isVae = () => m().imgsz === 0;
                     return (
                       <tr
                         class="link"
@@ -204,10 +205,16 @@ export default function ModelsTab(props: ModelsTabProps) {
                           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedId.set(m().id); }
                         }}
                       >
-                        <td><span class="name">{m().name}</span></td>
+                        <td>
+                          <div class="name-cell">
+                            <span class="name">{m().name}</span>
+                            {(m().memory_channels ?? 0) > 0 ? <Badge mono>{`mem ${m().memory_channels}ch`}</Badge> : null}
+                            {isVae() ? <Badge tone="accent">VAE</Badge> : m().latent_space ? <Badge tone="accent">Latent</Badge> : null}
+                          </div>
+                        </td>
                         <td class="hide-sm"><Ident value={m().arch} /></td>
-                        <td class="hide-md num muted">{`${m().imgsz}px · ${m().context_frames}f`}</td>
-                        <td class="hide-lg muted">{`${m().solver} · ${m().denoise_steps}s`}</td>
+                        <td class="hide-md num muted">{isVae() ? '—' : `${formatWorldSize(m().width, m().height, m().imgsz)} · ${m().context_frames}f`}</td>
+                        <td class="hide-lg muted">{isVae() ? '—' : `${m().solver} · ${m().denoise_steps}s`}</td>
                         <td class="hide-lg">{m().precision ? <Badge mono>{m().precision}</Badge> : <span class="faint">—</span>}</td>
                         <td class="r hide-md num muted">{`${compact(m().params)} · ${bytes(m().bytes, prefs.units)}`}</td>
                         <td class="r num hide-sm">
@@ -215,19 +222,35 @@ export default function ModelsTab(props: ModelsTabProps) {
                         </td>
                         <td class="r" onclick={(e) => e.stopPropagation()}>
                           <div class="row-acts">
-                            <Button size="sm" variant="primary" icon={Play} onclick={() => props.onOpenPlayground(m().id)}>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              icon={Play}
+                              disabled={isVae()}
+                              title={isVae() ? 'Spatial VAE codec — select as Spatial VAE in New World Run.' : undefined}
+                              onclick={() => props.onOpenPlayground(m().id)}
+                            >
                               Playground
                             </Button>
                             <span class="row-extra">
                               <Button
                                 size="sm"
                                 icon={Gauge}
+                                disabled={isVae()}
+                                title={isVae() ? 'Spatial VAE codecs cannot be evaluated as world rollouts.' : undefined}
                                 loading={evalBusyId.get() === m().id}
                                 onclick={() => void runEval(m())}
                               >
                                 Evaluate
                               </Button>
-                              <Button size="sm" variant="ghost" icon={Upload} aria-label={`Export ${m().name}`} onclick={() => openExport(m())} />
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={Upload}
+                                disabled={isVae()}
+                                aria-label={`Export ${m().name}`}
+                                onclick={() => openExport(m())}
+                              />
                               <Button
                                 size="sm"
                                 variant="ghost"
@@ -252,10 +275,17 @@ export default function ModelsTab(props: ModelsTabProps) {
       </Panel>
 
       {/* Selected Model Evaluation & Horizon Decay Report */}
-      {selectedModel.get() ? (
+      {selectedModel.get() && selectedModel.get()!.imgsz > 0 ? (
         <Panel
           title={`Evaluation · ${selectedModel.get()!.name}`}
-          meta={selectedReport.get() ? `${ms(selectedReport.get()!.step_ms)} / frame` : 'not evaluated yet'}
+          meta={
+            [
+              formatWorldSize(selectedModel.get()!.width, selectedModel.get()!.height, selectedModel.get()!.imgsz),
+              (selectedModel.get()!.memory_channels ?? 0) > 0 ? `mem ${selectedModel.get()!.memory_channels}ch` : null,
+              selectedModel.get()!.latent_space ? 'Latent' : null,
+              selectedReport.get() ? `${ms(selectedReport.get()!.step_ms)} / frame` : 'not evaluated yet',
+            ].filter(Boolean).join(' · ')
+          }
           actions={() => {
             const m = selectedModel.get()!;
             return (
@@ -362,6 +392,7 @@ export default function ModelsTab(props: ModelsTabProps) {
 css`
   .world-models { display: flex; flex-direction: column; gap: var(--space-4); }
   .scroll { overflow-x: auto; }
+  .name-cell { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
   .col-acts { width: 296px; }
   .row-acts, .row-extra { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; flex-shrink: 0; }

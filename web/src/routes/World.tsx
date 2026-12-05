@@ -6,7 +6,9 @@ import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import { FEATURE_WORLD_MODELS, type WorldDataset, type WorldEnvInfo, type WorldModel, type WorldRun } from '$lib/api/types';
+import {
+  FEATURE_WORLD_MODELS, type WorldCheckpointKind, type WorldDataset, type WorldEnvInfo, type WorldModel, type WorldRun,
+} from '$lib/api/types';
 import { num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
@@ -20,12 +22,21 @@ import DatasetsTab from './world/DatasetsTab';
 import ModelsTab from './world/ModelsTab';
 import PlaygroundTab from './world/PlaygroundTab';
 import RunsTab from './world/RunsTab';
+import type { WorldPlaygroundTarget } from './world/WorldRunDetail';
+import type { RunCheckpointTarget } from './world/playgroundState';
 
 export type WorldTab = 'playground' | 'datasets' | 'runs' | 'models';
 
 const VALID_TABS: readonly WorldTab[] = ['playground', 'datasets', 'runs', 'models'];
 const TERMINAL_RUN_STATUS = new Set(['completed', 'failed', 'stopped']);
 const parseTab = (raw: string | null): WorldTab => (raw && VALID_TABS.includes(raw as WorldTab) ? (raw as WorldTab) : 'playground');
+const parseCheckpoint = (raw: string | null): WorldCheckpointKind => (raw === 'last' ? 'last' : 'best');
+function parseRunTarget(q: URLSearchParams): RunCheckpointTarget | null {
+  const runId = q.get('run')?.trim();
+  return runId ? { runId, checkpoint: parseCheckpoint(q.get('checkpoint')) } : null;
+}
+const sameRunTarget = (a: RunCheckpointTarget | null, b: RunCheckpointTarget | null) =>
+  a?.runId === b?.runId && a?.checkpoint === b?.checkpoint;
 
 function isWorldUnsupported(error: unknown): boolean {
   return error instanceof ApiError && ((error.status === 501 && error.code === 'not_implemented') || error.status === 404);
@@ -36,25 +47,49 @@ export default function World() {
 
   const tab = signal<WorldTab>(parseTab(untrack(() => router.route.query.get('tab'))));
   const queryModelId = signal<string | null>(untrack(() => router.route.query.get('model')));
+  const queryRunTarget = signal<RunCheckpointTarget | null>(untrack(() => parseRunTarget(router.route.query)));
 
-  // Sync URL query params <-> active tab and playground model selection
+  // Sync URL query params <-> active tab and playground model/run selection
   effect(() => {
     if (router.route.name !== 'world') return;
     const nextTab = parseTab(router.route.query.get('tab'));
     const nextModel = router.route.query.get('model');
+    const nextRun = parseRunTarget(router.route.query);
     untrack(() => {
       if (tab.get() !== nextTab) tab.set(nextTab);
       if (queryModelId.get() !== nextModel) queryModelId.set(nextModel);
+      if (!sameRunTarget(queryRunTarget.get(), nextRun)) queryRunTarget.set(nextRun);
     });
   });
 
-  function selectTab(next: WorldTab, model?: string | null) {
+  function selectTab(next: WorldTab, target?: WorldPlaygroundTarget | null) {
     tab.set(next);
-    if (model !== undefined) queryModelId.set(model);
+    let nextModel = queryModelId.peek();
+    let nextRun = queryRunTarget.peek();
+    if (target !== undefined) {
+      if (target === null) {
+        nextModel = null;
+        nextRun = null;
+      } else if (target.kind === 'model') {
+        nextModel = target.modelId;
+        nextRun = null;
+      } else {
+        nextModel = null;
+        nextRun = { runId: target.runId, checkpoint: target.checkpoint };
+      }
+      queryModelId.set(nextModel);
+      queryRunTarget.set(nextRun);
+    }
     const q = new URLSearchParams();
-    if (next !== 'playground' || (model ?? queryModelId.peek())) q.set('tab', next);
-    const m = model !== undefined ? model : queryModelId.peek();
-    if (next === 'playground' && m) q.set('model', m);
+    if (next !== 'playground' || nextModel || nextRun) q.set('tab', next);
+    if (next === 'playground') {
+      if (nextRun) {
+        q.set('run', nextRun.runId);
+        q.set('checkpoint', nextRun.checkpoint);
+      } else if (nextModel) {
+        q.set('model', nextModel);
+      }
+    }
     const qs = q.toString();
     router.go(`/world${qs ? `?${qs}` : ''}`, { replace: true });
   }
@@ -90,8 +125,15 @@ export default function World() {
   });
 
   function onPlaygroundModelSelect(id: string) {
-    if (queryModelId.peek() !== null && queryModelId.peek() !== id) {
-      selectTab('playground', id);
+    if (queryRunTarget.peek() !== null || (queryModelId.peek() !== null && queryModelId.peek() !== id)) {
+      selectTab('playground', { kind: 'model', modelId: id });
+    }
+  }
+
+  function onPlaygroundRunCheckpointSelect(checkpoint: WorldCheckpointKind) {
+    const cur = queryRunTarget.peek();
+    if (cur && cur.checkpoint !== checkpoint) {
+      selectTab('playground', { kind: 'run', runId: cur.runId, checkpoint });
     }
   }
 
@@ -159,14 +201,20 @@ export default function World() {
           <div id="world-panel" role="tabpanel" aria-labelledby={`world-${tab.get()}`}>
             {tab.get() === 'playground' ? (
               <PlaygroundTab
-                models={models.data ?? []}
+                models={(models.data ?? []).filter((m) => m.imgsz > 0)}
+                runs={runs.data ?? []}
                 envs={envs.data ?? []}
                 datasets={datasets.data ?? []}
+                runsReady={runs.data !== undefined || runs.error !== undefined}
+                envsReady={envs.data !== undefined || envs.error !== undefined}
+                datasetsReady={datasets.data !== undefined || datasets.error !== undefined}
                 loading={!models.data && !models.error}
                 error={models.error}
                 initialModelId={queryModelId.get()}
-                onRefresh={() => { models.refresh(); envs.refresh(); datasets.refresh(); }}
+                initialRunTarget={queryRunTarget.get()}
+                onRefresh={() => { models.refresh(); runs.refresh(); envs.refresh(); datasets.refresh(); }}
                 onSelectModel={onPlaygroundModelSelect}
+                onSelectRunCheckpoint={onPlaygroundRunCheckpointSelect}
                 onGoModels={() => selectTab('models')}
               />
             ) : tab.get() === 'datasets' ? (
@@ -181,9 +229,12 @@ export default function World() {
               <RunsTab
                 runs={runs.data ?? []}
                 datasets={datasets.data ?? []}
+                models={models.data ?? []}
+                system={system.data}
                 loading={!runs.data && !runs.error}
                 error={runs.error}
                 onRefresh={() => { runs.refresh(); models.refresh(); }}
+                onOpenPlayground={(target) => selectTab('playground', target)}
               />
             ) : (
               <ModelsTab
@@ -191,7 +242,7 @@ export default function World() {
                 loading={!models.data && !models.error}
                 error={models.error}
                 onRefresh={() => models.refresh()}
-                onOpenPlayground={(id) => selectTab('playground', id)}
+                onOpenPlayground={(id) => selectTab('playground', { kind: 'model', modelId: id })}
               />
             )}
           </div>
