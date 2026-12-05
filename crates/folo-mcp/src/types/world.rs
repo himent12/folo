@@ -2,9 +2,9 @@
 //! Output schemas are rendered with `terse_output` (descriptions stripped), so only input `*Args` carry field docs.
 
 use folo_api::{
-    Optimizer, RunStatus, Split, WorldAction, WorldActionSpace, WorldArch, WorldBestEpoch, WorldDataset,
-    WorldDatasetFormat, WorldDatasetStats, WorldEnvInfo, WorldEpisodeSummary, WorldEpoch, WorldEvalReport,
-    WorldHorizonMetric, WorldModel, WorldOdeSolver, WorldRun, WorldRunSamples, WorldSession,
+    Compute, Optimizer, RunStatus, Split, WorldAction, WorldActionSpace, WorldArch, WorldBestEpoch,
+    WorldDataset, WorldDatasetFormat, WorldDatasetStats, WorldEnvInfo, WorldEpisodeSummary, WorldEpoch,
+    WorldEvalReport, WorldHorizonMetric, WorldModel, WorldOdeSolver, WorldRun, WorldRunSamples, WorldSession,
     WorldSessionInit, WorldSplits, WorldStep, WorldStepFrame,
 };
 use schemars::JsonSchema;
@@ -62,8 +62,12 @@ args_structs! {
         #[serde(default)] #[schemars(range(min = 1, max = 10_000))] pub epochs: Option<u32>,
         /// Batch size (1..=1024, default 16).
         #[serde(default)] #[schemars(range(min = 1, max = 1024))] pub batch: Option<u32>,
-        /// Square frame size in pixels, multiple of 8 in 16..=512 (default 64).
-        #[serde(default)] #[schemars(range(min = 16, max = 512))] pub imgsz: Option<u32>,
+        /// Square frame size in pixels, multiple of 8 in 8..=512 (default 64).
+        #[serde(default)] #[schemars(range(min = 8, max = 512))] pub imgsz: Option<u32>,
+        /// Frame width in pixels, multiple of 8 in 8..=512 (defaults to `imgsz`).
+        #[serde(default)] #[schemars(range(min = 8, max = 512))] pub width: Option<u32>,
+        /// Frame height in pixels, multiple of 8 in 8..=512 (defaults to `imgsz`).
+        #[serde(default)] #[schemars(range(min = 8, max = 512))] pub height: Option<u32>,
         /// Past context frames per transition (1..=16, default 4).
         #[serde(default)] #[schemars(range(min = 1, max = 16))] pub context_frames: Option<u32>,
         /// Validation rollout horizon (1..=64, default 8).
@@ -86,6 +90,22 @@ args_structs! {
         #[serde(default)] pub predict_reward: Option<bool>,
         /// Train an auxiliary terminal (`done`) head (default false).
         #[serde(default)] pub predict_done: Option<bool>,
+        /// Recurrent spatial bottleneck memory channels (0 disables; 4 or multiple of scale groups in 4..=512).
+        #[serde(default)] #[schemars(range(min = 0, max = 512))] pub memory_channels: Option<u32>,
+        /// Truncated BPTT rollout steps per training batch (1..=64, default 1).
+        #[serde(default)] #[schemars(range(min = 1, max = 64))] pub bptt_steps: Option<u32>,
+        /// Self-Forcing context substitution probability in 0..=1.
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub self_forcing_prob: Option<f32>,
+        /// Oversampling repeat factor for terminal (`done`) transitions (1..=64).
+        #[serde(default)] #[schemars(range(min = 1, max = 64))] pub terminal_oversample: Option<u32>,
+        /// Cache resized training episodes in RAM under the 80% memory budget (default false).
+        #[serde(default)] pub cache_ram: Option<bool>,
+        /// Enable horizontal-flip sequence augmentation when inferable from the action space (default false).
+        #[serde(default)] pub flip_augment: Option<bool>,
+        /// Optional registered spatial VAE (`world-vae`) model id for latent-space training.
+        #[serde(default)] pub vae_id: Option<String>,
+        /// Train on a cloud connection instead of this machine; omit to train locally on `device`.
+        #[serde(default)] pub compute: Option<Compute>,
         /// Wait for the run to reach a terminal state (up to `wait_seconds`, default 50 s).
         #[serde(default)] pub wait: Option<bool>,
         /// Seconds to wait when `wait: true` (1..=50, default 50).
@@ -136,10 +156,14 @@ args_structs! {
         /// Page size when listing (1..=200, default 50).
         #[serde(default)] #[schemars(range(min = 1, max = 200))] pub limit: Option<u32>,
     }
-    /// `world_session_open`: open a new interactive world session, reset one (`reset_session_id`), or close one (`close_session_id`).
+    /// `world_session_open`: open a new interactive world session (`model_id` or `run_id`), reset one (`reset_session_id`), or close one (`close_session_id`).
     WorldSessionOpenArgs {
-        /// World model id (required when opening a new session).
+        /// World model id (required when opening from a model; mutually exclusive with `run_id`).
         #[serde(default)] pub model_id: Option<String>,
+        /// World training run id to open directly from a live or completed checkpoint (mutually exclusive with `model_id`).
+        #[serde(default)] pub run_id: Option<String>,
+        /// Checkpoint of `run_id` to load (`best` or `last`; default `best`; only valid with `run_id`).
+        #[serde(default)] pub checkpoint: Option<String>,
         /// Initial context seed (`env_seed`, `dataset_frame`, or `frame_base64`). Required when opening; optional when resetting.
         #[serde(default)] pub init: Option<WorldSessionInit>,
         /// Override ODE denoising steps (1..=128; open only).

@@ -601,6 +601,19 @@ async fn world_input_schemas_enforce_one_of_and_match_dispatch() {
     for ok in [
         json!({ "dataset_id": "wds_arena" }),
         json!({ "dataset_id": "wds_arena", "epochs": 2, "wait": true, "wait_seconds": 10 }),
+        json!({
+            "dataset_id": "wds_arena",
+            "width": 64,
+            "height": 48,
+            "memory_channels": 16,
+            "bptt_steps": 2,
+            "self_forcing_prob": 0.2,
+            "terminal_oversample": 4,
+            "cache_ram": true,
+            "flip_augment": true,
+            "vae_id": "wm_vae",
+            "compute": { "connection_id": "cc_1", "offer_id": "gpu" }
+        }),
         json!({ "stop_run_id": "wrun_a101" }),
     ] {
         assert!(train_v.is_valid(&ok), "world_train schema must accept {ok}");
@@ -610,6 +623,8 @@ async fn world_input_schemas_enforce_one_of_and_match_dispatch() {
         json!({ "dataset_id": "wds_arena", "stop_run_id": "wrun_a101" }),
         json!({ "stop_run_id": "wrun_a101", "epochs": 2 }),
         json!({ "stop_run_id": "wrun_a101", "wait": true }),
+        json!({ "stop_run_id": "wrun_a101", "flip_augment": true }),
+        json!({ "stop_run_id": "wrun_a101", "vae_id": "wm_vae" }),
         json!({ "epochs": 2 }),
     ] {
         assert!(!train_v.is_valid(&bad), "world_train schema must reject {bad}");
@@ -626,6 +641,9 @@ async fn world_input_schemas_enforce_one_of_and_match_dispatch() {
     for ok in [
         json!({ "model_id": "wm_arena", "init": env_init }),
         json!({ "model_id": "wm_arena", "init": env_init, "denoise_steps": 4, "solver": "euler", "include_image": true }),
+        json!({ "run_id": "wrun_a101", "init": env_init }),
+        json!({ "run_id": "wrun_a101", "checkpoint": "best", "init": env_init }),
+        json!({ "run_id": "wrun_a101", "checkpoint": "last", "init": env_init, "denoise_steps": 2 }),
         json!({ "reset_session_id": "ws_1" }),
         json!({ "reset_session_id": "ws_1", "init": env_init, "seed": 2, "include_image": true }),
         json!({ "close_session_id": "ws_1" }),
@@ -635,11 +653,17 @@ async fn world_input_schemas_enforce_one_of_and_match_dispatch() {
     for bad in [
         json!({}),
         json!({ "model_id": "wm_arena" }),
+        json!({ "run_id": "wrun_a101" }),
+        json!({ "model_id": "wm_arena", "run_id": "wrun_a101", "init": env_init }),
+        json!({ "model_id": "wm_arena", "checkpoint": "best", "init": env_init }),
+        json!({ "run_id": "wrun_a101", "checkpoint": "epoch1", "init": env_init }),
         json!({ "model_id": "wm_arena", "init": env_init, "close_session_id": "ws_1" }),
         json!({ "model_id": "wm_arena", "init": env_init, "reset_session_id": "ws_1" }),
         json!({ "reset_session_id": "ws_1", "close_session_id": "ws_1" }),
+        json!({ "reset_session_id": "ws_1", "checkpoint": "last" }),
         json!({ "reset_session_id": "ws_1", "denoise_steps": 4 }),
         json!({ "reset_session_id": "ws_1", "solver": "heun" }),
+        json!({ "close_session_id": "ws_1", "checkpoint": "best" }),
         json!({ "close_session_id": "ws_1", "include_image": true }),
         json!({ "close_session_id": "ws_1", "include_image": false }),
         json!({ "close_session_id": "ws_1", "seed": 1 }),

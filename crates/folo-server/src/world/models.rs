@@ -9,30 +9,32 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use folo_api::{
-    ModelPrecision, Split, WorldActionSpace, WorldEvalReport, WorldEvalRequest, WorldExportFormat,
-    WorldExportResult, WorldExportSpec, WorldModel,
+    ModelPrecision, Split, WorldActionSpace, WorldArch, WorldEvalReport, WorldEvalRequest, WorldExportFormat,
+    WorldExportResult, WorldExportSpec, WorldModel, WorldOdeSolver,
 };
 use folo_data::world::{ENV_NAMES, EnvConfig, WorldDataset as DataWorldDataset, create_env};
 use folo_nn::Module;
 use folo_nn::io::Namespace;
 use folo_nn::io::safetensors::Container;
 use folo_world::{
-    RolloutEngine, SampleConfig, WorldActionConfig, WorldEvalConfig, WorldEvaluator, WorldWeightsMeta,
-    export_world_f16, load_world_weights_from_bytes, save_world_weights,
+    LatentFlowWorldModel, RolloutEngine, SampleConfig, WORLD_VAE_TASK, WorldActionConfig, WorldEvalConfig,
+    WorldEvaluator, WorldModel as _, WorldVaeMeta, WorldWeightsMeta, export_world_f16, export_world_vae_f16,
+    inspect_world_meta, inspect_world_vae_meta, load_world_vae, load_world_weights_from_bytes,
+    save_world_vae, save_world_weights,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::engine;
 use crate::error::{Error, Result};
-use crate::index::write_atomic;
-use crate::store::{Weights, WeightsFormat, weights_file_name};
+use crate::index::{requested_path, write_atomic};
+use crate::store::{Weights, WeightsFormat, check_run_name, weights_file_name};
 use crate::util::{fnv1a, rfc3339, short_id, slug};
 
 use super::datasets::WorldDatasets;
 use super::runs::{WorldRuns, world_run_model_id};
 use super::{
-    action_space_to_api, err_invalid_config, err_invalid_dataset, err_model_not_found, err_run_active,
-    parse_solver, scale_to_arch, to_data_split, world_error,
+    RegisterWorldModel, action_space_to_api, err_invalid_config, err_invalid_dataset, err_model_not_found,
+    err_run_active, parse_solver, scale_to_arch, to_data_split, world_error,
 };
 
 const MAX_EVAL_EPISODES: u32 = 1000;
@@ -44,12 +46,20 @@ struct CachedEval {
     report: WorldEvalReport,
 }
 
+/// Kind of `.folo` weights stored in a [`WorldModelRef`].
+#[derive(Clone, Debug)]
+pub(crate) enum WorldWeightsKind {
+    Flow(WorldWeightsMeta),
+    Vae,
+}
+
 /// Resolved world model descriptor with its backing `.folo` file on disk.
 #[derive(Clone, Debug)]
 pub(crate) struct WorldModelRef {
     pub(crate) model: WorldModel,
     pub(crate) path: PathBuf,
-    pub(crate) meta: WorldWeightsMeta,
+    pub(crate) kind: WorldWeightsKind,
+    pub(crate) vae_id: Option<String>,
 }
 
 /// Manages world model discovery, evaluation caching, export, weights streaming, and deletion.
@@ -79,6 +89,103 @@ impl WorldModels {
         Ok(self.resolve(id)?.model)
     }
 
+    /// Registers/imports an existing `.folo` world model (`world`) or spatial VAE (`world-vae`)
+    /// file into `<data_dir>/world/models/` atomically without mutating the source file.
+    pub fn register(&self, req: RegisterWorldModel) -> Result<WorldModel> {
+        let path_str = requested_path(&req.path)?;
+        let src = PathBuf::from(&path_str);
+        if !src.is_file() {
+            return Err(Error::new(
+                StatusCode::NOT_FOUND,
+                "path_not_found",
+                format!("weights file '{}' does not exist", src.display()),
+            ));
+        }
+        let header = Container::read_header(&src).map_err(|e| {
+            Error::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_weights",
+                format!("not a readable .folo weights file: {e}"),
+            )
+        })?;
+        let task = header.metadata.as_ref().and_then(|m| m.get("folo.task")).map(String::as_str);
+        match task {
+            Some(WORLD_VAE_TASK) => {
+                inspect_world_vae_meta(&src).map_err(|e| {
+                    Error::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_weights",
+                        format!("invalid world-vae weights: {e}"),
+                    )
+                })?;
+            }
+            Some("world") => {
+                inspect_world_meta(&src).map_err(|e| {
+                    Error::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_weights",
+                        format!("invalid world weights: {e}"),
+                    )
+                })?;
+            }
+            other => {
+                return Err(Error::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_weights",
+                    format!(
+                        "expected a `world` or `{WORLD_VAE_TASK}` .folo file, got folo.task = {}",
+                        other.unwrap_or("<missing>")
+                    ),
+                ));
+            }
+        }
+        let stem = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => {
+                check_run_name(n)?;
+                slug(n, "world-model")
+            }
+            None => {
+                let raw = src.file_stem().and_then(|s| s.to_str()).unwrap_or("world-model");
+                slug(raw, "world-model")
+            }
+        };
+        std::fs::create_dir_all(&self.models_dir)
+            .map_err(|e| Error::io(format!("creating {}: {e}", self.models_dir.display())))?;
+        let name = |n: u32| {
+            let tag = if n == 1 { String::new() } else { format!("-{n}") };
+            self.models_dir.join(format!("{stem}{tag}.folo"))
+        };
+        let creating = |e: std::io::Error| Error::io(format!("creating {}: {e}", name(1).display()));
+        let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
+        let out_path = std::fs::copy(&src, &tmp)
+            .map_err(|e| Error::io(format!("copying {} to {}: {e}", src.display(), tmp.display())))
+            .and_then(|_| folo_nn::io::publish_free(&tmp, name).map_err(creating))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+        self.all_refs().into_iter().find(|r| r.path == out_path).map(|r| r.model).ok_or_else(|| {
+            Error::internal(format!("registered model '{}' could not be inspected", out_path.display()))
+        })
+    }
+
+    /// Resolves `id` to a registered `.folo` file path and verifies it is a valid `world-vae` codec.
+    pub fn resolve_vae_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.resolve_vae(id)?.0)
+    }
+
+    pub(crate) fn resolve_vae(&self, id: &str) -> Result<(PathBuf, WorldVaeMeta)> {
+        let mref = self.resolve(id)?;
+        match mref.kind {
+            WorldWeightsKind::Vae => {
+                let meta = inspect_world_vae_meta(&mref.path).map_err(world_error)?;
+                Ok((mref.path, meta))
+            }
+            WorldWeightsKind::Flow(_) => Err(err_invalid_config(format!(
+                "vae_id '{id}' refers to a world flow model, not a `{WORLD_VAE_TASK}` spatial VAE"
+            ))),
+        }
+    }
+
     pub(crate) fn resolve(&self, id: &str) -> Result<WorldModelRef> {
         if let Some(rest) = id.strip_prefix("wm_") {
             let (suffix, is_last) = match rest.strip_suffix("-last") {
@@ -102,6 +209,7 @@ impl WorldModels {
                         Some(run.config.dataset_id),
                         run.config.predict_reward,
                         run.config.predict_done,
+                        run.config.vae_id,
                     )
                 {
                     return Ok(r);
@@ -115,14 +223,19 @@ impl WorldModels {
     /// or matching built-in environment and caches the report keyed to `(bytes, mtime)`.
     pub fn eval(&self, id: &str, req: WorldEvalRequest, device_str: &str) -> Result<WorldEvalReport> {
         let mref = self.resolve(id)?;
+        let WorldWeightsKind::Flow(meta) = &mref.kind else {
+            return Err(err_invalid_config(format!(
+                "model '{id}' is a `{WORLD_VAE_TASK}` spatial VAE, not an interactive world model"
+            )));
+        };
         let solver = match req.solver {
             Some(s) => parse_solver(s)?,
-            None => mref.meta.default_solver,
+            None => meta.default_solver,
         };
         let denoise_steps = match req.denoise_steps {
             Some(n) if (1..=128).contains(&n) => n as usize,
             Some(_) => return Err(err_invalid_config("denoise_steps must be in 1..=128")),
-            None => mref.meta.default_denoise_steps,
+            None => meta.default_denoise_steps,
         };
         if let Some(h) = req.rollout_horizon
             && !(1..=64).contains(&h)
@@ -138,79 +251,40 @@ impl WorldModels {
         let (bytes, stamp) = read_weights_with_stamp(&mref.path, id)?;
         let (mut model, _meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
         let device = engine::resolve(device_str)?;
-        if !device.is_cpu() {
-            model.to_device(device).map_err(engine::nn_error)?;
-        }
         let sample_cfg = SampleConfig::new(solver, denoise_steps);
-        let mut engine = RolloutEngine::new(model, sample_cfg, req.seed).map_err(world_error)?;
 
         let ds_pair = if let Some(ref ds_id) = req.dataset_id {
             Some(self.datasets.open_dataset(ds_id)?)
         } else if let Some(ref ds_id) = mref.model.dataset_id {
             self.datasets.open_dataset(ds_id).ok()
         } else {
-            self.datasets.find_matching_action_space(&mref.meta.model.action)?
+            self.datasets.find_matching_action_space(&meta.model.action)?
         };
 
-        let ctx_len = mref.meta.model.context_len;
-        let result = if let Some((_, loaded)) = ds_pair {
-            let target_split = req.split.unwrap_or(Split::Val);
-            let split_ds = loaded.split(to_data_split(target_split));
-            if split_ds.is_empty() {
-                let err = err_invalid_dataset(format!(
-                    "split '{}' has no episodes to evaluate",
-                    split_name(target_split)
-                ));
-                return Err(if target_split == Split::Val && !loaded.train.is_empty() {
-                    err.hint("pass `\"split\": \"train\"` to evaluate on the training split")
-                } else {
-                    err
-                });
+        let result = if meta.model.latent_space {
+            let vae_id = mref.vae_id.as_deref().ok_or_else(|| {
+                err_invalid_config(format!(
+                    "latent world model '{id}' has no associated `vae_id` for evaluation"
+                ))
+            })?;
+            let vae_path = self.resolve_vae_path(vae_id)?;
+            let (mut vae, _) = load_world_vae(&vae_path).map_err(world_error)?;
+            if vae.weight_dtype() != model.weight_dtype() {
+                vae.to_dtype(model.weight_dtype()).map_err(engine::nn_error)?;
             }
-            let max_ep_len = (0..split_ds.len()).map(|i| split_ds.episode_len(i)).max().unwrap_or(0);
-            let horizon = match req.rollout_horizon {
-                Some(h) => h as usize,
-                None => max_ep_len.saturating_sub(ctx_len).clamp(1, 8),
-            };
-            let max_episodes = req
-                .episodes
-                .map(|e| e as usize)
-                .unwrap_or_else(|| split_ds.len().min(MAX_EVAL_EPISODES as usize));
-            let eval_cfg = WorldEvalConfig {
-                sample: sample_cfg,
-                horizon,
-                max_episodes: max_episodes.max(1),
-                counterfactual_pairs: max_episodes.clamp(1, 4),
-                counterfactual_horizon: horizon.min(4),
-                entity_color_tol: 36,
-                seed: req.seed,
-            };
-            WorldEvaluator::evaluate_dataset(&mut engine, split_ds, &eval_cfg).map_err(world_error)?
-        } else if let Some(env_name) = matching_builtin_env(&mref.meta.model.action) {
-            let horizon = req.rollout_horizon.unwrap_or(4) as usize;
-            let max_episodes = req.episodes.unwrap_or(2) as usize;
-            let eval_cfg = WorldEvalConfig {
-                sample: sample_cfg,
-                horizon,
-                max_episodes,
-                counterfactual_pairs: max_episodes.min(4),
-                counterfactual_horizon: horizon.min(4),
-                entity_color_tol: 36,
-                seed: req.seed,
-            };
-            let env_cfg = EnvConfig {
-                resolution: mref.meta.model.image_size,
-                max_steps: (ctx_len + horizon + 4) as u32,
-                ..EnvConfig::default()
-            };
-            WorldEvaluator::evaluate_env(&mut engine, env_name, env_cfg, &eval_cfg).map_err(world_error)?
+            if !device.is_cpu() {
+                model.to_device(device).map_err(engine::nn_error)?;
+                vae.to_device(device).map_err(engine::nn_error)?;
+            }
+            let latent = LatentFlowWorldModel::new(model, vae).map_err(world_error)?;
+            let mut rollout = RolloutEngine::new(latent, sample_cfg, req.seed).map_err(world_error)?;
+            eval_with_engine(id, meta, &req, sample_cfg, ds_pair, &mut rollout)?
         } else {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "no_matching_dataset",
-                format!("no registered world dataset matches model '{id}' action space"),
-            )
-            .hint("pass `dataset_id` in the eval request body or register a compatible dataset"));
+            if !device.is_cpu() {
+                model.to_device(device).map_err(engine::nn_error)?;
+            }
+            let mut rollout = RolloutEngine::new(model, sample_cfg, req.seed).map_err(world_error)?;
+            eval_with_engine(id, meta, &req, sample_cfg, ds_pair, &mut rollout)?
         };
 
         if !device.is_cpu() {
@@ -228,14 +302,6 @@ impl WorldModels {
                 .hint("export `folo-f16` or `folo-f32` instead"));
         }
         let mref = self.resolve(id)?;
-        let bytes = std::fs::read(&mref.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                err_model_not_found(id)
-            } else {
-                Error::io(format!("reading {}: {e}", mref.path.display()))
-            }
-        })?;
-        let (model, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
         std::fs::create_dir_all(&self.models_dir)
             .map_err(|e| Error::io(format!("creating {}: {e}", self.models_dir.display())))?;
         let suffix = match spec.format {
@@ -251,10 +317,38 @@ impl WorldModels {
         };
         let creating = |e: std::io::Error| Error::io(format!("creating {}: {e}", name(1).display()));
         let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
-        let write_res = match spec.format {
-            WorldExportFormat::FoloF16 => export_world_f16(&tmp, &model, &meta, None).map_err(world_error),
-            WorldExportFormat::FoloF32 => save_world_weights(&tmp, &model, &meta, None).map_err(world_error),
-            WorldExportFormat::Onnx => unreachable!(),
+        let write_res = match &mref.kind {
+            WorldWeightsKind::Flow(_) => {
+                let bytes = std::fs::read(&mref.path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        err_model_not_found(id)
+                    } else {
+                        Error::io(format!("reading {}: {e}", mref.path.display()))
+                    }
+                })?;
+                let (model, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
+                match spec.format {
+                    WorldExportFormat::FoloF16 => {
+                        export_world_f16(&tmp, &model, &meta, None).map_err(world_error)
+                    }
+                    WorldExportFormat::FoloF32 => {
+                        save_world_weights(&tmp, &model, &meta, None).map_err(world_error)
+                    }
+                    WorldExportFormat::Onnx => unreachable!(),
+                }
+            }
+            WorldWeightsKind::Vae => {
+                let (vae, meta) = load_world_vae(&mref.path).map_err(world_error)?;
+                match spec.format {
+                    WorldExportFormat::FoloF16 => {
+                        export_world_vae_f16(&tmp, &vae, &meta, None).map_err(world_error)
+                    }
+                    WorldExportFormat::FoloF32 => {
+                        save_world_vae(&tmp, &vae, &meta, None).map_err(world_error)
+                    }
+                    WorldExportFormat::Onnx => unreachable!(),
+                }
+            }
         }
         .and_then(|()| folo_nn::io::publish_free(&tmp, name).map_err(creating));
         let out_path = write_res.inspect_err(|_| {
@@ -374,6 +468,7 @@ impl WorldModels {
                     Some(run.config.dataset_id.clone()),
                     run.config.predict_reward,
                     run.config.predict_done,
+                    run.config.vae_id.clone(),
                 )
             {
                 used_ids.insert(id);
@@ -401,7 +496,7 @@ impl WorldModels {
                     h = crate::util::mix64(h);
                 };
                 if let Some(r) =
-                    self.inspect_file(&path, id.clone(), stem.to_string(), None, None, false, false)
+                    self.inspect_file(&path, id.clone(), stem.to_string(), None, None, false, false, None)
                 {
                     used_ids.insert(id);
                     out.push(r);
@@ -421,15 +516,15 @@ impl WorldModels {
         dataset_id: Option<String>,
         run_predict_reward: bool,
         run_predict_done: bool,
+        vae_id: Option<String>,
     ) -> Option<WorldModelRef> {
         let header = Container::read_header(path).ok()?;
         let map = header.metadata.as_ref()?;
-        if map.get("folo.task").map(String::as_str) != Some("world") {
+        let task = map.get("folo.task").map(String::as_str)?;
+        if task != "world" && task != WORLD_VAE_TASK {
             return None;
         }
         let cfg_str = map.get("folo.config")?;
-        let meta: WorldWeightsMeta = serde_json::from_str(cfg_str).ok()?;
-        meta.validate().ok()?;
 
         let params: u64 = header
             .tensors
@@ -450,6 +545,43 @@ impl WorldModels {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0.0, |d| d.as_secs_f64());
 
+        if task == WORLD_VAE_TASK {
+            let vae_meta: WorldVaeMeta = serde_json::from_str(cfg_str).ok()?;
+            vae_meta.validate().ok()?;
+            let model = WorldModel {
+                id,
+                name,
+                arch: WorldArch::FoloWorldN,
+                imgsz: 0,
+                context_frames: 0,
+                denoise_steps: 0,
+                solver: WorldOdeSolver::Euler,
+                action_space: WorldActionSpace::Discrete { names: Vec::new() },
+                predict_reward: false,
+                predict_done: false,
+                params,
+                bytes: fs.len(),
+                created: rfc3339(mtime),
+                run_id: None,
+                dataset_id: None,
+                eval: None,
+                precision,
+                path: Some(folo_api::json::path(path)),
+                width: None,
+                height: None,
+                memory_channels: 0,
+                latent_space: true,
+            };
+            return Some(WorldModelRef {
+                model,
+                path: path.to_path_buf(),
+                kind: WorldWeightsKind::Vae,
+                vae_id: None,
+            });
+        }
+
+        let meta: WorldWeightsMeta = serde_json::from_str(cfg_str).ok()?;
+        meta.validate().ok()?;
         let action_space = match &meta.action_space {
             Some(sp) => action_space_to_api(sp),
             None => fallback_action_space(&meta.model.action),
@@ -482,7 +614,7 @@ impl WorldModels {
             memory_channels: meta.model.memory_channels as u32,
             latent_space: meta.model.latent_space,
         };
-        Some(WorldModelRef { model, path: path.to_path_buf(), meta })
+        Some(WorldModelRef { model, path: path.to_path_buf(), kind: WorldWeightsKind::Flow(meta), vae_id })
     }
 
     fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> {
@@ -496,6 +628,76 @@ impl WorldModels {
         if let Ok(bytes) = serde_json::to_vec_pretty(&cached) {
             let _ = write_atomic(&self.eval_dir.join(format!("{id}.json")), &bytes);
         }
+    }
+}
+
+fn eval_with_engine<W: folo_world::WorldModel>(
+    id: &str,
+    meta: &WorldWeightsMeta,
+    req: &WorldEvalRequest,
+    sample_cfg: SampleConfig,
+    ds_pair: Option<(folo_api::WorldDataset, Arc<folo_data::world::LoadedWorldDataset>)>,
+    engine: &mut RolloutEngine<W>,
+) -> Result<folo_world::WorldEvalResult> {
+    let ctx_len = meta.model.context_len;
+    if let Some((_, loaded)) = ds_pair {
+        let target_split = req.split.unwrap_or(Split::Val);
+        let split_ds = loaded.split(to_data_split(target_split));
+        if split_ds.is_empty() {
+            let err = err_invalid_dataset(format!(
+                "split '{}' has no episodes to evaluate",
+                split_name(target_split)
+            ));
+            return Err(if target_split == Split::Val && !loaded.train.is_empty() {
+                err.hint("pass `\"split\": \"train\"` to evaluate on the training split")
+            } else {
+                err
+            });
+        }
+        let max_ep_len = (0..split_ds.len()).map(|i| split_ds.episode_len(i)).max().unwrap_or(0);
+        let horizon = match req.rollout_horizon {
+            Some(h) => h as usize,
+            None => max_ep_len.saturating_sub(ctx_len).clamp(1, 8),
+        };
+        let max_episodes = req
+            .episodes
+            .map(|e| e as usize)
+            .unwrap_or_else(|| split_ds.len().min(MAX_EVAL_EPISODES as usize));
+        let eval_cfg = WorldEvalConfig {
+            sample: sample_cfg,
+            horizon,
+            max_episodes: max_episodes.max(1),
+            counterfactual_pairs: max_episodes.clamp(1, 4),
+            counterfactual_horizon: horizon.min(4),
+            entity_color_tol: 36,
+            seed: req.seed,
+        };
+        WorldEvaluator::evaluate_dataset(engine, split_ds, &eval_cfg).map_err(world_error)
+    } else if let Some(env_name) = matching_builtin_env(&meta.model.action) {
+        let horizon = req.rollout_horizon.unwrap_or(4) as usize;
+        let max_episodes = req.episodes.unwrap_or(2) as usize;
+        let eval_cfg = WorldEvalConfig {
+            sample: sample_cfg,
+            horizon,
+            max_episodes,
+            counterfactual_pairs: max_episodes.min(4),
+            counterfactual_horizon: horizon.min(4),
+            entity_color_tol: 36,
+            seed: req.seed,
+        };
+        let env_cfg = EnvConfig {
+            resolution: meta.model.image_size,
+            max_steps: (ctx_len + horizon + 4) as u32,
+            ..EnvConfig::default()
+        };
+        WorldEvaluator::evaluate_env(engine, env_name, env_cfg, &eval_cfg).map_err(world_error)
+    } else {
+        Err(Error::new(
+            StatusCode::NOT_FOUND,
+            "no_matching_dataset",
+            format!("no registered world dataset matches model '{id}' action space"),
+        )
+        .hint("pass `dataset_id` in the eval request body or register a compatible dataset"))
     }
 }
 

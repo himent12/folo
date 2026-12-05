@@ -132,12 +132,21 @@ pub(crate) fn sum_finite_rewards(rewards: Option<&[f32]>) -> Option<f32> {
 impl Inner {
     pub(crate) async fn world_session_open(&self, a: WorldSessionOpenArgs) -> Result<Output, Error> {
         let mode_count = usize::from(a.model_id.is_some())
+            + usize::from(a.run_id.is_some())
             + usize::from(a.reset_session_id.is_some())
             + usize::from(a.close_session_id.is_some());
         if mode_count != 1 {
             return Err(invalid_arguments(
-                "give exactly one of `model_id` (open), `reset_session_id` (reset), or `close_session_id` (close)",
+                "give exactly one of `model_id` (open), `run_id` (open from checkpoint), `reset_session_id` (reset), or `close_session_id` (close)",
             ));
+        }
+        if a.checkpoint.is_some() && a.run_id.is_none() {
+            return Err(invalid_arguments("`checkpoint` is only valid with `run_id`"));
+        }
+        if let Some(ref ckpt) = a.checkpoint
+            && !matches!(ckpt.as_str(), "best" | "last")
+        {
+            return Err(invalid_arguments(format!("`checkpoint` must be `best` or `last`, got `{ckpt}`")));
         }
 
         if let Some(sid) = a.close_session_id {
@@ -186,7 +195,7 @@ impl Inner {
                 .await?;
             (sess, attach, "reset")
         } else {
-            let model_id = a.model_id.unwrap();
+            let model_id = a.model_id.unwrap_or_default();
             let Some(init) = a.init else {
                 return Err(invalid_arguments("`init` is required when opening a new world session"));
             };
@@ -195,8 +204,8 @@ impl Inner {
             }
             let req = CreateWorldSession {
                 model_id,
-                run_id: None,
-                checkpoint: None,
+                run_id: a.run_id,
+                checkpoint: a.checkpoint,
                 init,
                 denoise_steps: a.denoise_steps,
                 solver: a.solver,

@@ -47,7 +47,9 @@ impl CallIds {
             .unwrap_or_default();
         Self {
             dataset_id: take("dataset_id"),
-            model_id: take("model_id").or_else(|| (tool == "train").then(|| take("weights")).flatten()),
+            model_id: take("model_id")
+                .or_else(|| (tool == "train").then(|| take("weights")).flatten())
+                .or_else(|| (tool == "world_train").then(|| take("vae_id")).flatten()),
             run_id: take("run_id")
                 .or_else(|| (tool == "train").then(|| take("resume_run_id")).flatten())
                 .or_else(|| (tool == "world_train").then(|| take("stop_run_id")).flatten()),

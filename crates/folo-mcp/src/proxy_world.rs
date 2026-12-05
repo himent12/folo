@@ -11,7 +11,7 @@ use folo_api::{
 };
 use folo_client::encode;
 use folo_server::store::{ImageData, Weights};
-use folo_server::world::{WorldEpisodeQuery, WorldRunSseSubscription, WorldStore};
+use folo_server::world::{RegisterWorldModel, WorldEpisodeQuery, WorldRunSseSubscription, WorldStore};
 
 use crate::errors::{Error, not_implemented};
 use crate::proxy::{HttpStore, check_segment, header_str, push_opt, seg, store_error, wire};
@@ -134,6 +134,10 @@ impl WorldStore for HttpStore {
 
     fn list_models(&self) -> Result<Vec<WorldModel>, Error> {
         Ok(self.get::<WorldModelList>("/world/models")?.models)
+    }
+
+    fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel, Error> {
+        self.post("/world/models", &req)
     }
 
     fn get_model(&self, id: &str) -> Result<WorldModel, Error> {

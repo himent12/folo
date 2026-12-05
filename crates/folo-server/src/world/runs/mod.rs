@@ -12,7 +12,7 @@ mod queue;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
 use axum::http::StatusCode;
 use folo_api::{
@@ -29,6 +29,7 @@ use crate::store::{ImageData, SseFrame};
 use crate::util::{one_per_id, rfc3339, unix_now};
 
 use super::datasets::WorldDatasets;
+use super::models::WorldModels;
 use super::{WorldRunSseResync, WorldRunSseSubscription, err_run_active, err_run_not_found};
 
 use queue::Queue;
@@ -323,6 +324,7 @@ impl WorldRunEntry {
 pub struct WorldRuns {
     dir: PathBuf,
     datasets: Arc<WorldDatasets>,
+    models: OnceLock<Weak<WorldModels>>,
     cloud: Option<Arc<crate::cloud::Cloud>>,
     list: RwLock<Vec<Arc<WorldRunEntry>>>,
     queue: Mutex<Queue>,
@@ -387,6 +389,7 @@ impl WorldRuns {
         Arc::new(Self {
             dir,
             datasets,
+            models: OnceLock::new(),
             cloud,
             list: RwLock::new(list),
             queue: Mutex::new(Queue { runs: VecDeque::new(), shutdown: false }),
@@ -396,6 +399,19 @@ impl WorldRuns {
             worker: Mutex::new(false),
             tiny_scale: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn attach_models(&self, models: Weak<WorldModels>) {
+        let _ = self.models.set(models);
+    }
+
+    pub(super) fn resolve_vae(&self, id: &str) -> Result<(PathBuf, folo_world::WorldVaeMeta)> {
+        let models = self
+            .models
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| Error::internal("world model registry is not attached to world runs"))?;
+        models.resolve_vae(id)
     }
 
     pub(crate) fn set_tiny_scale(&self, on: bool) {

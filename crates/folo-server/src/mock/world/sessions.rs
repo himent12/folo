@@ -260,7 +260,7 @@ impl MockWorlds {
                     width: Some(w),
                     height: Some(h),
                     memory_channels: run.config.memory_channels,
-                    latent_space: false,
+                    latent_space: run.config.vae_id.is_some(),
                 },
                 env_name: ds.env_name,
             }

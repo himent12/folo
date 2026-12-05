@@ -84,6 +84,8 @@ impl Inner {
                     || a.epochs.is_some()
                     || a.batch.is_some()
                     || a.imgsz.is_some()
+                    || a.width.is_some()
+                    || a.height.is_some()
                     || a.context_frames.is_some()
                     || a.rollout_horizon.is_some()
                     || a.denoise_steps.is_some()
@@ -95,6 +97,14 @@ impl Inner {
                     || a.seed.is_some()
                     || a.predict_reward.is_some()
                     || a.predict_done.is_some()
+                    || a.memory_channels.is_some()
+                    || a.bptt_steps.is_some()
+                    || a.self_forcing_prob.is_some()
+                    || a.terminal_oversample.is_some()
+                    || a.cache_ram.is_some()
+                    || a.flip_augment.is_some()
+                    || a.vae_id.is_some()
+                    || a.compute.is_some()
                     || a.wait.is_some()
                     || a.wait_seconds.is_some()
                 {
@@ -138,6 +148,12 @@ impl Inner {
                 if let Some(v) = a.imgsz {
                     cfg.imgsz = v;
                 }
+                if let Some(v) = a.width {
+                    cfg.width = Some(v);
+                }
+                if let Some(v) = a.height {
+                    cfg.height = Some(v);
+                }
                 if let Some(v) = a.context_frames {
                     cfg.context_frames = v;
                 }
@@ -171,8 +187,35 @@ impl Inner {
                 if let Some(v) = a.predict_done {
                     cfg.predict_done = v;
                 }
+                if let Some(v) = a.memory_channels {
+                    cfg.memory_channels = v;
+                }
+                if let Some(v) = a.bptt_steps {
+                    cfg.bptt_steps = v;
+                }
+                if let Some(v) = a.self_forcing_prob {
+                    cfg.self_forcing_prob = Some(v);
+                }
+                if let Some(v) = a.terminal_oversample {
+                    cfg.terminal_oversample = Some(v);
+                }
+                if let Some(v) = a.cache_ram {
+                    cfg.cache_ram = v;
+                }
+                if let Some(v) = a.flip_augment {
+                    cfg.flip_augment = v;
+                }
+                if let Some(v) = a.vae_id {
+                    cfg.vae_id = Some(v);
+                }
+                let is_cloud = a.compute.is_some();
+                if let Some(v) = a.compute {
+                    cfg.compute = Some(v);
+                }
                 let mut run = self.blocking(move |s| s.worlds()?.create_run(cfg)).await?;
-                self.track_world_run(&run.id);
+                if !is_cloud {
+                    self.track_world_run(&run.id);
+                }
 
                 let should_wait = a.wait.unwrap_or(false) || a.wait_seconds.is_some();
                 if should_wait && run.status.is_active() {

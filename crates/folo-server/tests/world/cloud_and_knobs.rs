@@ -49,8 +49,7 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
         json!({ "dataset_id": ds.id, "self_forcing_prob": 1.5, "device": "cpu" }),
         json!({ "dataset_id": ds.id, "terminal_oversample": 0, "device": "cpu" }),
         json!({ "dataset_id": ds.id, "terminal_oversample": 65, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "vae_id": "wvae_1", "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "flip_augment": true, "device": "cpu" }),
+        json!({ "dataset_id": ds.id, "vae_id": "", "device": "cpu" }),
         json!({
             "dataset_id": ds.id,
             "device": "cpu",

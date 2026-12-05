@@ -241,6 +241,8 @@ pub(super) fn world_train_input() -> JsonObject {
             "epochs": ["dataset_id"],
             "batch": ["dataset_id"],
             "imgsz": ["dataset_id"],
+            "width": ["dataset_id"],
+            "height": ["dataset_id"],
             "context_frames": ["dataset_id"],
             "rollout_horizon": ["dataset_id"],
             "denoise_steps": ["dataset_id"],
@@ -252,6 +254,14 @@ pub(super) fn world_train_input() -> JsonObject {
             "seed": ["dataset_id"],
             "predict_reward": ["dataset_id"],
             "predict_done": ["dataset_id"],
+            "memory_channels": ["dataset_id"],
+            "bptt_steps": ["dataset_id"],
+            "self_forcing_prob": ["dataset_id"],
+            "terminal_oversample": ["dataset_id"],
+            "cache_ram": ["dataset_id"],
+            "flip_augment": ["dataset_id"],
+            "vae_id": ["dataset_id"],
+            "compute": ["dataset_id"],
             "wait": ["dataset_id"],
             "wait_seconds": ["dataset_id"]
         }),
@@ -260,21 +270,46 @@ pub(super) fn world_train_input() -> JsonObject {
 }
 
 /// `world_session_open`'s input: enforces exactly one operation branch (`model_id` + `init` open vs
-/// `reset_session_id` reset vs `close_session_id` close) and rejects branch-incompatible fields.
+/// `run_id` + `init` checkpoint open vs `reset_session_id` reset vs `close_session_id` close) and
+/// rejects branch-incompatible fields.
 pub(super) fn world_session_open_input() -> JsonObject {
     let mut s = terse_input::<WorldSessionOpenArgs>();
+    if let Some(ckpt) =
+        s.get_mut("properties").and_then(|p| p.get_mut("checkpoint")).and_then(Value::as_object_mut)
+    {
+        ckpt.insert("enum".into(), json!(["best", "last"]));
+    }
     s.insert(
         "oneOf".into(),
         json!([
             {
                 "required": ["model_id", "init"],
-                "not": { "anyOf": [{ "required": ["reset_session_id"] }, { "required": ["close_session_id"] }] }
+                "not": {
+                    "anyOf": [
+                        { "required": ["run_id"] },
+                        { "required": ["checkpoint"] },
+                        { "required": ["reset_session_id"] },
+                        { "required": ["close_session_id"] }
+                    ]
+                }
+            },
+            {
+                "required": ["run_id", "init"],
+                "not": {
+                    "anyOf": [
+                        { "required": ["model_id"] },
+                        { "required": ["reset_session_id"] },
+                        { "required": ["close_session_id"] }
+                    ]
+                }
             },
             {
                 "required": ["reset_session_id"],
                 "not": {
                     "anyOf": [
                         { "required": ["model_id"] },
+                        { "required": ["run_id"] },
+                        { "required": ["checkpoint"] },
                         { "required": ["close_session_id"] },
                         { "required": ["denoise_steps"] },
                         { "required": ["solver"] }
@@ -286,6 +321,8 @@ pub(super) fn world_session_open_input() -> JsonObject {
                 "not": {
                     "anyOf": [
                         { "required": ["model_id"] },
+                        { "required": ["run_id"] },
+                        { "required": ["checkpoint"] },
                         { "required": ["reset_session_id"] },
                         { "required": ["init"] },
                         { "required": ["denoise_steps"] },

@@ -21,7 +21,10 @@ use folo_data::world::{
     resize_frame,
 };
 use folo_nn::Module;
-use folo_world::{FlowWorldModel, RolloutEngine, SampleConfig, WorldModel, load_world_weights_from_bytes};
+use folo_world::{
+    FlowWorldModel, LatentFlowWorldModel, RolloutEngine, RolloutState, RolloutStep, SampleConfig,
+    WORLD_VAE_TASK, WorldModel, WorldModelConfig, load_world_vae, load_world_weights_from_bytes,
+};
 use image::ImageDecoder as _;
 
 use crate::engine;
@@ -31,7 +34,7 @@ use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 
 use super::datasets::WorldDatasets;
 use super::envs::canonical_env;
-use super::models::{WorldModels, fallback_action_space};
+use super::models::{WorldModels, WorldWeightsKind, fallback_action_space};
 use super::runs::{WorldRuns, world_run_model_id};
 use super::{
     action_space_to_api, action_space_to_data, encode_png, err_episode_not_found, err_invalid_config,
@@ -61,6 +64,67 @@ pub const MAX_ROLLOUT_STEPS_PER_BRANCH: usize = 64;
 /// Maximum total actions across all branches in a single rollout request.
 pub const MAX_ROLLOUT_TOTAL_STEPS: usize = 256;
 
+enum SessionEngine {
+    Pixel(Box<RolloutEngine<FlowWorldModel>>),
+    Latent(Box<RolloutEngine<LatentFlowWorldModel>>),
+}
+
+impl SessionEngine {
+    fn sample_config(&self) -> &SampleConfig {
+        match self {
+            Self::Pixel(e) => e.sample_config(),
+            Self::Latent(e) => e.sample_config(),
+        }
+    }
+
+    fn state(&self) -> &RolloutState {
+        match self {
+            Self::Pixel(e) => e.state(),
+            Self::Latent(e) => e.state(),
+        }
+    }
+
+    fn model_config(&self) -> &WorldModelConfig {
+        match self {
+            Self::Pixel(e) => e.model().config(),
+            Self::Latent(e) => e.model().config(),
+        }
+    }
+
+    fn reset_frames_with_actions(
+        &mut self,
+        frames: &[Image],
+        actions: &[Action],
+        seed: Option<u64>,
+    ) -> folo_world::Result<()> {
+        match self {
+            Self::Pixel(e) => e.reset_frames_with_actions(frames, actions, seed),
+            Self::Latent(e) => e.reset_frames_with_actions(frames, actions, seed),
+        }
+    }
+
+    fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> folo_world::Result<RolloutStep> {
+        match self {
+            Self::Pixel(e) => e.step_with_config(action, cfg),
+            Self::Latent(e) => e.step_with_config(action, cfg),
+        }
+    }
+
+    fn fork_state(&self) -> RolloutState {
+        match self {
+            Self::Pixel(e) => e.fork_state(),
+            Self::Latent(e) => e.fork_state(),
+        }
+    }
+
+    fn restore_state(&mut self, state: RolloutState) -> folo_world::Result<()> {
+        match self {
+            Self::Pixel(e) => e.restore_state(state),
+            Self::Latent(e) => e.restore_state(state),
+        }
+    }
+}
+
 struct LiveSession {
     id: String,
     model_id: String,
@@ -76,7 +140,7 @@ struct LiveSession {
     created: String,
     original_init: WorldSessionInit,
     original_seed: u64,
-    engine: RolloutEngine<FlowWorldModel>,
+    engine: SessionEngine,
     frame_seq: u64,
     current_frame_key: String,
     current_png: Vec<u8>,
@@ -280,9 +344,15 @@ impl WorldSessions {
                 predict_done,
                 model,
                 meta,
+                vae_id: run.config.vae_id,
             }
         } else {
             let mref = self.models.resolve(model_id_arg)?;
+            if matches!(mref.kind, WorldWeightsKind::Vae) {
+                return Err(err_invalid_config(format!(
+                    "model '{model_id_arg}' is a `{WORLD_VAE_TASK}` spatial VAE, not a runnable world model"
+                )));
+            }
             let bytes = std::fs::read(&mref.path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     err_model_not_found(model_id_arg)
@@ -299,6 +369,7 @@ impl WorldSessions {
                 predict_done: mref.model.predict_done,
                 model,
                 meta,
+                vae_id: mref.vae_id,
             }
         };
 
@@ -325,12 +396,35 @@ impl WorldSessions {
 
         let mut model = loaded.model;
         let device = engine::resolve(device_str)?;
-        if !device.is_cpu() {
-            model.to_device(device).map_err(engine::nn_error)?;
-        }
-
         let sample_cfg = SampleConfig::new(solver, denoise_steps);
-        let mut rollout_engine = RolloutEngine::new(model, sample_cfg, req.seed).map_err(world_error)?;
+        let mut rollout_engine = if loaded.meta.model.latent_space {
+            let vae_id = loaded.vae_id.as_deref().ok_or_else(|| {
+                err_invalid_config(format!(
+                    "latent world model '{}' has no associated `vae_id`",
+                    loaded.model_id
+                ))
+            })?;
+            let vae_path = self.models.resolve_vae_path(vae_id)?;
+            let (mut vae, _) = load_world_vae(&vae_path).map_err(world_error)?;
+            if vae.weight_dtype() != model.weight_dtype() {
+                vae.to_dtype(model.weight_dtype()).map_err(engine::nn_error)?;
+            }
+            if !device.is_cpu() {
+                model.to_device(device).map_err(engine::nn_error)?;
+                vae.to_device(device).map_err(engine::nn_error)?;
+            }
+            let latent = LatentFlowWorldModel::new(model, vae).map_err(world_error)?;
+            SessionEngine::Latent(Box::new(
+                RolloutEngine::new(latent, sample_cfg, req.seed).map_err(world_error)?,
+            ))
+        } else {
+            if !device.is_cpu() {
+                model.to_device(device).map_err(engine::nn_error)?;
+            }
+            SessionEngine::Pixel(Box::new(
+                RolloutEngine::new(model, sample_cfg, req.seed).map_err(world_error)?,
+            ))
+        };
         rollout_engine
             .reset_frames_with_actions(&init_frames, &init_actions, Some(req.seed))
             .map_err(world_error)?;
@@ -431,8 +525,8 @@ impl WorldSessions {
 
         let init = req.init.unwrap_or_else(|| s.original_init.clone());
         let seed = req.seed.unwrap_or(s.original_seed);
-        let target_size = s.engine.model().config().image_size;
-        let ctx_len = s.engine.model().config().context_len;
+        let target_size = s.engine.model_config().image_size;
+        let ctx_len = s.engine.model_config().context_len;
         let (frames, init_actions) =
             resolve_init_frames(&self.datasets, &init, target_size, ctx_len, s.meta_action_space.as_ref())?;
         let png = encode_png(frames.last().expect("non-empty init frames"))?;
@@ -589,6 +683,7 @@ struct LoadedSessionModel {
     predict_done: bool,
     model: FlowWorldModel,
     meta: folo_world::WorldWeightsMeta,
+    vae_id: Option<String>,
 }
 
 fn evict_expired_locked(pool: &mut HashMap<String, Arc<Mutex<LiveSession>>>, ttl: Duration) {
