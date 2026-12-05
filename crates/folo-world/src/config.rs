@@ -90,8 +90,14 @@ impl WorldScale {
         }
     }
 
-    /// Exact architectural hyperparameters for this scale.
+    /// Exact architectural hyperparameters for this scale (current [`crate::WORLD_FORMAT_SPEC`]).
     pub const fn spec(self) -> WorldScaleSpec {
+        self.spec_for_format(crate::io::WORLD_FORMAT_SPEC)
+    }
+
+    /// Exact architectural hyperparameters for this scale at a given `.folo` world format `spec`
+    /// (`1` = legacy `[32, 64, 128, 256]` Nano channels; `2` = current `[64, 96, 128, 192]` Nano channels).
+    pub const fn spec_for_format(self, format_spec: u32) -> WorldScaleSpec {
         match self {
             Self::TinyTest => WorldScaleSpec {
                 channels: [16, 32, 64, 64],
@@ -103,7 +109,11 @@ impl WorldScale {
                 groups: 4,
             },
             Self::Nano => WorldScaleSpec {
-                channels: [32, 64, 128, 256],
+                channels: if format_spec == crate::io::WORLD_FORMAT_SPEC_V1 {
+                    [32, 64, 128, 256]
+                } else {
+                    [64, 96, 128, 192]
+                },
                 blocks_per_level: 1,
                 attn_layers: 1,
                 attn_heads: 4,

@@ -18,15 +18,20 @@ use crate::sampler::OdeSolver;
 /// Canonical `folo.config.family` string for FOLO world models.
 pub const WORLD_FAMILY: &str = "folo-world";
 
-/// Current `folo.config.spec` schema revision for [`FlowWorldModel`] `.folo` files.
-pub const WORLD_FORMAT_SPEC: u32 = 1;
+/// Legacy `folo.config.spec` schema revision supported for loading and resuming pre-v2 `.folo` world files
+/// (single-action `ActionEncoder`, GAP-only `RewardDoneHead`, `[32, 64, 128, 256]` Nano widths).
+pub const WORLD_FORMAT_SPEC_V1: u32 = 1;
+
+/// Current `folo.config.spec` schema revision for [`FlowWorldModel`] `.folo` files
+/// (`context_len`-step action-history `ActionEncoder`, GAP+GMP `RewardDoneHead`, `[64, 96, 128, 192]` Nano).
+pub const WORLD_FORMAT_SPEC: u32 = 2;
 
 /// Metadata stored inside `folo.config` of a `folo.task = "world"` `.folo` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldWeightsMeta {
     /// Always [`WORLD_FAMILY`] (`"folo-world"`).
     pub family: String,
-    /// Schema revision (currently [`WORLD_FORMAT_SPEC`] = `1`).
+    /// Schema revision ([`WORLD_FORMAT_SPEC`] = `2` for new files; [`WORLD_FORMAT_SPEC_V1`] = `1` for legacy files).
     pub spec: u32,
     /// Complete [`FlowWorldModel`] architecture configuration.
     pub model: WorldModelConfig,
@@ -46,16 +51,27 @@ fn default_denoise_steps() -> usize {
 }
 
 impl WorldWeightsMeta {
-    /// Construct validated weights metadata for `model`.
+    /// Construct validated weights metadata for `model` using the current [`WORLD_FORMAT_SPEC`].
     pub fn new(
         model: WorldModelConfig,
         default_solver: OdeSolver,
         default_denoise_steps: usize,
         action_space: Option<ActionSpace>,
     ) -> Result<Self> {
+        Self::new_with_spec(model, WORLD_FORMAT_SPEC, default_solver, default_denoise_steps, action_space)
+    }
+
+    /// Construct validated weights metadata for `model` at an explicit format `spec` (`1` or `2`).
+    pub fn new_with_spec(
+        model: WorldModelConfig,
+        spec: u32,
+        default_solver: OdeSolver,
+        default_denoise_steps: usize,
+        action_space: Option<ActionSpace>,
+    ) -> Result<Self> {
         let meta = Self {
             family: WORLD_FAMILY.to_string(),
-            spec: WORLD_FORMAT_SPEC,
+            spec,
             model,
             default_solver,
             default_denoise_steps,
@@ -73,9 +89,9 @@ impl WorldWeightsMeta {
                 self.family
             )));
         }
-        if self.spec != WORLD_FORMAT_SPEC {
+        if self.spec != WORLD_FORMAT_SPEC && self.spec != WORLD_FORMAT_SPEC_V1 {
             return Err(WorldError::Invalid(format!(
-                "unsupported world format spec {} (this build supports spec {WORLD_FORMAT_SPEC})",
+                "unsupported world format spec {} (this build supports spec {WORLD_FORMAT_SPEC_V1} and {WORLD_FORMAT_SPEC})",
                 self.spec
             )));
         }
@@ -111,6 +127,13 @@ impl WorldWeightsMeta {
 
 fn check_meta_matches_model(model: &FlowWorldModel, meta: &WorldWeightsMeta) -> Result<()> {
     meta.validate()?;
+    if meta.spec != model.format_spec() {
+        return Err(WorldError::Invalid(format!(
+            "WorldWeightsMeta format spec {} does not match model format spec {}",
+            meta.spec,
+            model.format_spec()
+        )));
+    }
     if !meta.model.same_architecture(model.config()) {
         return Err(WorldError::Invalid(format!(
             "WorldWeightsMeta model config {:?} does not match actual model config {:?}",
@@ -154,7 +177,7 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeight
     let meta: WorldWeightsMeta = cm.parse_config()?;
     meta.validate()?;
 
-    let model = FlowWorldModel::new(meta.model.clone(), &mut Rng::seed(0))?;
+    let model = FlowWorldModel::new_for_spec(meta.model.clone(), meta.spec, &mut Rng::seed(0))?;
     file.load_for_inference(&model)?;
     model.eval();
     Ok((model, meta))
@@ -297,6 +320,13 @@ mod native {
             .ok_or_else(|| WorldError::Invalid("world checkpoint is missing CustomMetadata".into()))?;
         let meta: WorldWeightsMeta = cm.parse_config()?;
         meta.validate()?;
+        if meta.spec != model.format_spec() {
+            return Err(WorldError::Invalid(format!(
+                "checkpoint format spec {} does not match target model format spec {}",
+                meta.spec,
+                model.format_spec()
+            )));
+        }
         if !meta.model.same_architecture(model.config()) {
             return Err(WorldError::Invalid(format!(
                 "checkpoint model config {:?} does not match target model config {:?}",
@@ -342,7 +372,7 @@ mod native {
         path: impl AsRef<Path>,
     ) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
         let meta = inspect_world_meta(path)?;
-        let model = FlowWorldModel::new(meta.model.clone(), &mut Rng::seed(0))?;
+        let model = FlowWorldModel::new_for_spec(meta.model.clone(), meta.spec, &mut Rng::seed(0))?;
         Ok((model, meta))
     }
 }

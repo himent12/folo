@@ -10,35 +10,93 @@ use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, symlog};
 
 /// Hyperparameters for [`FlowObjective`].
+///
+/// Deserializing a legacy JSON config that omits the newer fields (`t_zero_prob`, `x1_loss_weighting`,
+/// `done_pos_weight`) preserves pre-v2 objective semantics (`0.0`, `false`, `1.0`) so resumed checkpoints
+/// keep their exact loss and RNG sequence, while [`FlowObjectiveConfig::default`] provides the recommended
+/// defaults for fresh runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct FlowObjectiveConfig {
     /// Mean `mu` of the logit-normal flow-time distribution `u ~ N(mu, sigma^2)`, `t = sigmoid(u)`.
+    #[serde(default = "default_logit_normal_mean")]
     pub logit_normal_mean: f32,
     /// Standard deviation `sigma > 0` of the logit-normal flow-time distribution.
+    #[serde(default = "default_logit_normal_std")]
     pub logit_normal_std: f32,
+    /// Probability of sampling exact `t = 0.0` so step-0 of 1-step and few-step Euler rollouts is
+    /// densely supervised (`0.0` disables boundary sampling).
+    #[serde(default = "default_legacy_t_zero_prob")]
+    pub t_zero_prob: f32,
+    /// When `true` (default in [`Self::default`]), weight the velocity residual by `(1 - t)` so the flow MSE
+    /// operates in clean `x1`-space (`mean(((v_pred - v*) * (1 - t))^2) == mean((x1_hat - x1)^2)`), eliminating
+    /// the `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95`.
+    #[serde(default = "default_legacy_x1_loss_weighting")]
+    pub x1_loss_weighting: bool,
     /// Probability of applying context noise augmentation (`tau ~ U(0, max_context_noise)`) to a sample.
+    #[serde(default = "default_context_noise_prob")]
     pub context_noise_prob: f32,
     /// Upper bound `tau_max` in `[0.0, 1.0]` for context noise augmentation.
+    #[serde(default = "default_max_context_noise")]
     pub max_context_noise: f32,
     /// Probability of replacing the action with the CFG null token during training (`0.0` disables dropout).
+    #[serde(default = "default_cfg_drop_prob")]
     pub cfg_drop_prob: f32,
     /// Weight multiplying the auxiliary symlog reward MSE loss when reward head & targets are present.
+    #[serde(default = "default_reward_loss_weight")]
     pub reward_loss_weight: f32,
     /// Weight multiplying the auxiliary 2-class done cross-entropy loss when done head & targets are present.
+    #[serde(default = "default_done_loss_weight")]
     pub done_loss_weight: f32,
+    /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`> 0.0`,
+    /// default `4.0`), preventing rare terminal transitions from collapsing to all-`Running`.
+    #[serde(default = "default_legacy_done_pos_weight")]
+    pub done_pos_weight: f32,
+}
+
+fn default_logit_normal_mean() -> f32 {
+    0.0
+}
+fn default_logit_normal_std() -> f32 {
+    1.0
+}
+fn default_legacy_t_zero_prob() -> f32 {
+    0.0
+}
+fn default_legacy_x1_loss_weighting() -> bool {
+    false
+}
+fn default_context_noise_prob() -> f32 {
+    0.5
+}
+fn default_max_context_noise() -> f32 {
+    0.7
+}
+fn default_cfg_drop_prob() -> f32 {
+    0.1
+}
+fn default_reward_loss_weight() -> f32 {
+    0.5
+}
+fn default_done_loss_weight() -> f32 {
+    0.5
+}
+fn default_legacy_done_pos_weight() -> f32 {
+    1.0
 }
 
 impl Default for FlowObjectiveConfig {
     fn default() -> Self {
         Self {
-            logit_normal_mean: 0.0,
+            logit_normal_mean: -0.4,
             logit_normal_std: 1.0,
-            context_noise_prob: 0.5,
-            max_context_noise: 0.7,
+            t_zero_prob: 0.15,
+            x1_loss_weighting: true,
+            context_noise_prob: 0.15,
+            max_context_noise: 0.10,
             cfg_drop_prob: 0.1,
-            reward_loss_weight: 0.5,
-            done_loss_weight: 0.5,
+            reward_loss_weight: 0.05,
+            done_loss_weight: 0.02,
+            done_pos_weight: 4.0,
         }
     }
 }
@@ -56,6 +114,7 @@ impl FlowObjectiveConfig {
             )));
         }
         for (name, p) in [
+            ("t_zero_prob", self.t_zero_prob),
             ("context_noise_prob", self.context_noise_prob),
             ("max_context_noise", self.max_context_noise),
             ("cfg_drop_prob", self.cfg_drop_prob),
@@ -70,6 +129,12 @@ impl FlowObjectiveConfig {
             if !w.is_finite() || w < 0.0 {
                 return Err(WorldError::Invalid(format!("{name} must be finite and >= 0, got {w}")));
             }
+        }
+        if !self.done_pos_weight.is_finite() || self.done_pos_weight <= 0.0 {
+            return Err(WorldError::Invalid(format!(
+                "done_pos_weight must be finite and > 0, got {}",
+                self.done_pos_weight
+            )));
         }
         Ok(())
     }
@@ -137,11 +202,20 @@ impl FlowObjective {
         let cfg = &self.config;
         let tau_cap = cfg.max_context_noise.min(model.config().max_context_noise);
 
-        // 1. Logit-normal flow time t = sigmoid(u), u ~ N(mu, sigma^2), bounded away from 1.0 for numerical stability.
+        // 1. Logit-normal flow time t = sigmoid(u), u ~ N(mu, sigma^2), with optional exact t = 0.0
+        //    boundary sampling so 1-step and step-0 of few-step Euler rollouts are densely supervised.
         let mut u_vals = vec![0.0f32; b];
         rng.fill_normal(&mut u_vals, cfg.logit_normal_mean, cfg.logit_normal_std);
-        let t_vals: Vec<f32> =
-            u_vals.into_iter().map(|u| (1.0 / (1.0 + (-u).exp())).clamp(1e-4, 0.95)).collect();
+        let t_vals: Vec<f32> = u_vals
+            .into_iter()
+            .map(|u| {
+                if cfg.t_zero_prob > 0.0 && rng.next_f32() < cfg.t_zero_prob {
+                    0.0
+                } else {
+                    (1.0 / (1.0 + (-u).exp())).clamp(1e-4, 0.95)
+                }
+            })
+            .collect();
         let t_dev = to_device_f32(&t_vals, [b], device)?;
         let t_4d = t_dev.reshape([b, 1, 1, 1])?;
         let one_minus_t = t_4d.rsub_scalar(1.0)?;
@@ -175,8 +249,16 @@ impl FlowObjective {
             ctx_f32
         };
 
-        // 4. Optional CFG action dropout.
-        let action_in = apply_cfg_dropout(action, &model.config().action, b, cfg.cfg_drop_prob, device, rng)?;
+        // 4. Optional CFG action dropout (handles both single-action and L-step action history tensors).
+        let action_in = apply_cfg_dropout(
+            action,
+            &model.config().action,
+            b,
+            model.config().context_len,
+            cfg.cfg_drop_prob,
+            device,
+            rng,
+        )?;
 
         // 5. Predict velocity (and optional reward/done heads).
         let pred = model.predict_velocity(&x_t, &ctx_noisy, &t_dev, &tau_dev, &action_in)?;
@@ -188,7 +270,9 @@ impl FlowObjective {
             } else {
                 pred.velocity.to_dtype(DType::F32)?
             };
-            let vel_loss = v_pred.sub(&v_target)?.square()?.mean_all()?;
+            let diff = v_pred.sub(&v_target)?;
+            let weighted_diff = if cfg.x1_loss_weighting { diff.mul(&one_minus_t)? } else { diff };
+            let vel_loss = weighted_diff.square()?.mean_all()?;
             let vel_val = vel_loss.to_device(Device::Cpu)?.item::<f32>()?;
             let mut total = vel_loss;
 
@@ -216,8 +300,8 @@ impl FlowObjective {
                 let d_logits_f32 =
                     if d_logits.dtype() == DType::F32 { d_logits } else { d_logits.to_dtype(DType::F32)? };
                 let log_probs = d_logits_f32.log_softmax(-1)?;
-                let one_hot = build_binary_one_hot(d_tgt, b, device)?;
-                let ce = one_hot.mul(&log_probs)?.sum([1], false)?.neg()?.mean_all()?;
+                let weighted_oh = build_binary_one_hot_weighted(d_tgt, b, cfg.done_pos_weight, device)?;
+                let ce = weighted_oh.mul(&log_probs)?.sum([1], false)?.neg()?.mean_all()?;
                 done_val = ce.to_device(Device::Cpu)?.item::<f32>()?;
                 total = total.add(&ce.mul_scalar(cfg.done_loss_weight)?)?;
             }
@@ -237,6 +321,7 @@ fn apply_cfg_dropout(
     action: &Tensor,
     cfg: &WorldActionConfig,
     batch: usize,
+    context_len: usize,
     drop_prob: f32,
     device: Device,
     rng: &mut Rng,
@@ -266,33 +351,79 @@ fn apply_cfg_dropout(
                 }
             };
             let null_idx = num_actions as u32;
-            for (v, &d) in vals.iter_mut().zip(&dropped) {
-                if d {
-                    *v = null_idx;
+            match action.dims() {
+                [b] if *b == batch => {
+                    for (v, &d) in vals.iter_mut().zip(&dropped) {
+                        if d {
+                            *v = null_idx;
+                        }
+                    }
+                    let out = Tensor::from_vec(vals, [batch])?;
+                    Ok(if device.is_cpu() { out } else { out.to_device(device)? })
                 }
+                [b, l] if *b == batch && (*l == context_len || *l == 1) => {
+                    for (bi, &d) in dropped.iter().enumerate() {
+                        if d {
+                            for slot in 0..*l {
+                                vals[bi * *l + slot] = null_idx;
+                            }
+                        }
+                    }
+                    let out = Tensor::from_vec(vals, [batch, *l])?;
+                    Ok(if device.is_cpu() { out } else { out.to_device(device)? })
+                }
+                dims => Err(WorldError::Invalid(format!(
+                    "discrete action shape {dims:?} incompatible with batch={batch}, context_len={context_len}"
+                ))),
             }
-            let out = Tensor::from_vec(vals, [batch])?;
-            Ok(if device.is_cpu() { out } else { out.to_device(device)? })
         }
         WorldActionConfig::Continuous { dim } => {
-            if action.dims() != [batch, dim] {
-                return Err(WorldError::Invalid(format!(
-                    "continuous action shape {:?} != [{batch}, {dim}]",
-                    action.dims()
-                )));
-            }
             let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
-            let flag = to_device_f32(&keep, [batch, 1], device)?;
-            let flag = if flag.dtype() == action.dtype() { flag } else { flag.to_dtype(action.dtype())? };
-            // Zero out dropped action coordinates AND append the explicit conditioning flag (`1.0` kept,
-            // `0.0` dropped) so a genuine zero action remains distinct from unconditional CFG.
-            let masked = action.mul(&flag)?;
-            Ok(Tensor::cat(&[masked, flag], 1)?)
+            match action.dims() {
+                [b, d] if *b == batch && *d == dim => {
+                    let flag = to_device_f32(&keep, [batch, 1], device)?;
+                    let flag =
+                        if flag.dtype() == action.dtype() { flag } else { flag.to_dtype(action.dtype())? };
+                    let masked = action.mul(&flag)?;
+                    Ok(Tensor::cat(&[masked, flag], 1)?)
+                }
+                [b, d] if *b == batch && *d == dim + 1 => {
+                    let mask = to_device_f32(&keep, [batch, 1], device)?;
+                    let mask =
+                        if mask.dtype() == action.dtype() { mask } else { mask.to_dtype(action.dtype())? };
+                    Ok(action.mul(&mask)?)
+                }
+                [b, l, d] if *b == batch && *l == context_len && *d == dim => {
+                    let flag = to_device_f32(&keep, [batch, 1, 1], device)?
+                        .broadcast_to([batch, *l, 1])?
+                        .contiguous()?;
+                    let flag =
+                        if flag.dtype() == action.dtype() { flag } else { flag.to_dtype(action.dtype())? };
+                    let masked = action.mul(&flag)?;
+                    Ok(Tensor::cat(&[masked, flag], 2)?)
+                }
+                [b, l, d] if *b == batch && *l == context_len && *d == dim + 1 => {
+                    let mask = to_device_f32(&keep, [batch, 1, 1], device)?;
+                    let mask =
+                        if mask.dtype() == action.dtype() { mask } else { mask.to_dtype(action.dtype())? };
+                    Ok(action.mul(&mask)?)
+                }
+                dims => Err(WorldError::Invalid(format!(
+                    "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",
+                    dim + 1,
+                    dim + 1
+                ))),
+            }
         }
     }
 }
 
-fn build_binary_one_hot(done_target: &Tensor, batch: usize, device: Device) -> Result<Tensor> {
+fn build_binary_one_hot_weighted(
+    done_target: &Tensor,
+    batch: usize,
+    pos_weight: f32,
+    device: Device,
+) -> Result<Tensor> {
     let cpu = done_target.to_device(Device::Cpu)?;
     let flags: Vec<u8> = match cpu.dtype() {
         DType::U8 => cpu.to_vec::<u8>()?,
@@ -309,7 +440,7 @@ fn build_binary_one_hot(done_target: &Tensor, batch: usize, device: Device) -> R
     let mut oh = vec![0.0f32; batch * 2];
     for (i, &f) in flags.iter().enumerate() {
         if f != 0 {
-            oh[i * 2 + 1] = 1.0;
+            oh[i * 2 + 1] = pos_weight;
         } else {
             oh[i * 2] = 1.0;
         }

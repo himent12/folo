@@ -181,8 +181,11 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
     let dtype = z0.dtype();
     let dt = 1.0f32 / (cfg.num_steps as f32);
     let tau = Tensor::full_with([b], cfg.context_noise_level as f64, dtype, device)?;
-    let null_action =
-        if cfg.uses_cfg() { Some(make_null_action(&model.config().action, b, dtype, device)?) } else { None };
+    let null_action = if cfg.uses_cfg() {
+        Some(make_null_action(&model.config().action, b, action, dtype, device)?)
+    } else {
+        None
+    };
 
     let mut x = z0.clone();
     let mut last_reward = None;
@@ -325,12 +328,36 @@ fn eval_velocity<W: WorldModel + ?Sized>(
     Ok(VelocityOutput { velocity: guided, reward: cond.reward, done_logits: cond.done_logits })
 }
 
-fn make_null_action(cfg: &WorldActionConfig, batch: usize, dtype: DType, device: Device) -> Result<Tensor> {
-    Ok(match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            Tensor::full_with([batch], num_actions as f64, DType::U32, device)?
-        }
+fn make_null_action(
+    cfg: &WorldActionConfig,
+    batch: usize,
+    action: &Tensor,
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
+    match *cfg {
+        WorldActionConfig::Discrete { num_actions } => match action.dims() {
+            [b] if *b == batch => Ok(Tensor::full_with([batch], num_actions as f64, DType::U32, device)?),
+            [b, l] if *b == batch => {
+                Ok(Tensor::full_with([batch, *l], num_actions as f64, DType::U32, device)?)
+            }
+            dims => Err(WorldError::Invalid(format!(
+                "sample_next_frame: discrete action must have shape [{batch}] or [{batch}, L], got {dims:?}"
+            ))),
+        },
         // Trailing column is `cond_flag = 0.0`, keeping dropped CFG distinct from real zero actions.
-        WorldActionConfig::Continuous { dim } => Tensor::zeros_with([batch, dim + 1], dtype, device)?,
-    })
+        WorldActionConfig::Continuous { dim } => match action.dims() {
+            [b, d] if *b == batch && (*d == dim || *d == dim + 1) => {
+                Ok(Tensor::zeros_with([batch, dim + 1], dtype, device)?)
+            }
+            [b, l, d] if *b == batch && (*d == dim || *d == dim + 1) => {
+                Ok(Tensor::zeros_with([batch, *l, dim + 1], dtype, device)?)
+            }
+            dims => Err(WorldError::Invalid(format!(
+                "sample_next_frame: continuous action must have shape [{batch}, {dim}|{}] or [{batch}, L, {dim}|{}], got {dims:?}",
+                dim + 1,
+                dim + 1
+            ))),
+        },
+    }
 }

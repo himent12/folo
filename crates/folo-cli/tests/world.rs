@@ -411,4 +411,99 @@ fn world_error_paths_and_exit_codes() {
         2,
         "invalid_action",
     );
+
+    // Repeating `--reward --done` when resuming a spec-1 checkpoint trained with legacy 0.5/0.5
+    // reward/done weights must preserve the saved weights and succeed.
+    let v1_ckpt = dir.join("v1_reward_done_last.folo");
+    let v1_out = dir.join("v1_resume_out");
+    {
+        let loaded = folo_data::world::open_world(&ds).unwrap();
+        let train_ds: std::sync::Arc<dyn folo_data::world::WorldDataset> = std::sync::Arc::new(loaded.train);
+        let model_cfg = folo_world::WorldModelConfig::new(
+            folo_world::WorldScale::TinyTest,
+            [32, 32],
+            2,
+            folo_world::WorldActionConfig::Discrete { num_actions: 9 },
+        )
+        .with_reward_done(true);
+        let legacy_flow: folo_world::FlowObjectiveConfig =
+            serde_json::from_str(r#"{"reward_loss_weight":0.5,"done_loss_weight":0.5}"#).unwrap();
+        let train_cfg = folo_world::WorldTrainConfig {
+            model: model_cfg.clone(),
+            flow: legacy_flow,
+            epochs: 1,
+            batch_size: 4,
+            lr0: 1e-3,
+            use_ema: true,
+            amp: false,
+            seed: 42,
+            device: folo_core::Device::Cpu,
+            eval_every: 0,
+            ..folo_world::WorldTrainConfig::default()
+        };
+        let mut init_rng = folo_core::rng::Rng::seed(folo_data::mix_seed(&[42, 0x1717_0001]));
+        let v1_model = folo_world::FlowWorldModel::new_for_spec(
+            model_cfg.clone(),
+            folo_world::WORLD_FORMAT_SPEC_V1,
+            &mut init_rng,
+        )
+        .unwrap();
+        let ema_shadow = v1_model.clone_structure(43).unwrap();
+        let ema = folo_nn::ModelEma::with_power(ema_shadow, &v1_model, train_cfg.ema_power).unwrap();
+        let opt = train_cfg.build_optimizer(&v1_model).unwrap();
+        let loader = folo_data::world::SequenceLoader::new(
+            train_ds.clone(),
+            folo_data::world::SequenceLoaderConfig {
+                batch_size: train_cfg.batch_size,
+                context_len: model_cfg.context_len,
+                rollout_len: 1,
+                size: model_cfg.image_size,
+                u8_frames: false,
+                normalize: folo_data::world::FrameNormalize::NegOneToOne,
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sched = train_cfg.build_schedule(loader.batches_per_epoch() as u64).unwrap();
+        let meta = folo_world::WorldWeightsMeta::new_with_spec(
+            model_cfg,
+            folo_world::WORLD_FORMAT_SPEC_V1,
+            train_cfg.sample.solver,
+            train_cfg.sample.num_steps,
+            Some(train_ds.action_space().clone()),
+        )
+        .unwrap();
+        let rng_state = folo_nn::io::RngState {
+            seed: 42,
+            streams: std::collections::BTreeMap::from([(
+                "flow".to_string(),
+                folo_core::rng::Rng::seed(folo_data::mix_seed(&[42, 0xF100_0001])),
+            )]),
+        };
+        let train_json = serde_json::to_value(&train_cfg).unwrap();
+        folo_world::save_world_checkpoint(
+            &v1_ckpt,
+            &folo_world::WorldCheckpointParts {
+                model: &v1_model,
+                meta: &meta,
+                ema: Some(&ema),
+                optimizer: opt.as_ref(),
+                schedule: &sched,
+                scaler: None,
+                rng: &rng_state,
+                epoch: 1,
+                best: folo_nn::io::BestState::default(),
+                best_from_val: false,
+                train_config: &train_json,
+                metrics: None,
+            },
+        )
+        .unwrap();
+    }
+    let resumed_cli = cmd_ok(
+        &["world", "train", "--data", s(&ds), "--resume", s(&v1_ckpt), "--out", s(&v1_out)],
+        "--epochs 2 --reward --done --no-val --denoise-steps 1 --device cpu",
+    );
+    assert_eq!(resumed_cli["epochs_completed"], 2);
 }

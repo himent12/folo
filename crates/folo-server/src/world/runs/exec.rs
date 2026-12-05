@@ -268,9 +268,21 @@ fn generate_epoch_sample(
     }
     let trans = val_ds.get_transitions(ep_idx).map_err(|e| Error::internal(e.to_string()))?;
     let space = val_ds.action_space();
+    let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
+    for t_idx in 0..ctx_len.saturating_sub(1) {
+        let act = match space {
+            ActionSpace::Discrete { .. } => Action::Discrete(trans.actions_discrete[t_idx]),
+            ActionSpace::Continuous { dim, .. } => {
+                Action::Continuous(trans.actions_continuous[t_idx * dim..(t_idx + 1) * dim].to_vec())
+            }
+        };
+        ctx_actions.push(act);
+    }
 
     let mut engine = RolloutEngine::new(model, sample_cfg, run_seed ^ epoch as u64).map_err(world_error)?;
-    engine.reset_frames(&ctx_frames, Some(run_seed ^ epoch as u64)).map_err(world_error)?;
+    engine
+        .reset_frames_with_actions(&ctx_frames, &ctx_actions, Some(run_seed ^ epoch as u64))
+        .map_err(world_error)?;
 
     let mut gt_frames = Vec::with_capacity(horizon);
     let mut pred_frames = Vec::with_capacity(horizon);

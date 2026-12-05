@@ -37,7 +37,11 @@ impl WorldEntry for FlowWorldBenchEntry {
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
         self.engine
-            .reset_frames(&ctx.context_frames, Some(self.seed ^ ctx.episode_seed))
+            .reset_frames_with_actions(
+                &ctx.context_frames,
+                &ctx.context_actions,
+                Some(self.seed ^ ctx.episode_seed),
+            )
             .map_err(|e| WorldBenchError::Entry(e.to_string()))
     }
 

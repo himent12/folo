@@ -25,8 +25,8 @@ use crate::error::{Result, WorldError};
 use crate::eval::{WorldEvalConfig, WorldEvaluator};
 use crate::flow::FlowObjective;
 use crate::io::{
-    WorldCheckpointParts, WorldWeightsMeta, resume_world_checkpoint, save_world_checkpoint,
-    save_world_weights,
+    WORLD_FORMAT_SPEC, WorldCheckpointParts, WorldWeightsMeta, inspect_world_meta, resume_world_checkpoint,
+    save_world_checkpoint, save_world_weights,
 };
 use crate::model::FlowWorldModel;
 use crate::rollout::RolloutEngine;
@@ -80,6 +80,15 @@ impl WorldTrainer {
         train_ds: Arc<dyn WorldDataset>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
+        Self::new_with_spec(cfg, WORLD_FORMAT_SPEC, train_ds, val_ds)
+    }
+
+    fn new_with_spec(
+        cfg: WorldTrainConfig,
+        format_spec: u32,
+        train_ds: Arc<dyn WorldDataset>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+    ) -> Result<Self> {
         cfg.validate()?;
         validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
         if let Some(ref vds) = val_ds {
@@ -99,7 +108,7 @@ impl WorldTrainer {
         let steps_per_epoch = batches_per_epoch.div_ceil(cfg.grad_accum_steps) as u64;
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x1717_0001]));
-        let mut model = FlowWorldModel::new(cfg.model.clone(), &mut init_rng)?;
+        let mut model = FlowWorldModel::new_for_spec(cfg.model.clone(), format_spec, &mut init_rng)?;
         if !cfg.device.is_cpu() {
             model.to_device(cfg.device)?;
         }
@@ -117,8 +126,9 @@ impl WorldTrainer {
         let acc = GradAccumulator::new(&model.parameters());
         let scaler = cfg.amp.then(GradScaler::new);
         let objective = FlowObjective::new(cfg.flow.clone())?;
-        let meta = WorldWeightsMeta::new(
+        let meta = WorldWeightsMeta::new_with_spec(
             cfg.model.clone(),
+            format_spec,
             cfg.sample.solver,
             cfg.sample.num_steps,
             Some(train_ds.action_space().clone()),
@@ -167,8 +177,9 @@ impl WorldTrainer {
         train_ds: Arc<dyn WorldDataset>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
+        let ckpt_meta = inspect_world_meta(&ckpt_path)?;
         let train_space = train_ds.action_space().clone();
-        let mut trainer = Self::new(cfg, train_ds, val_ds)?;
+        let mut trainer = Self::new_with_spec(cfg, ckpt_meta.spec, train_ds, val_ds)?;
         let ema_ref: Option<&mut dyn EmaState> = match trainer.ema.as_mut() {
             Some(e) => Some(e),
             None => None,
@@ -790,20 +801,34 @@ fn unpack_batch(
     let mut ctx = Tensor::from_vec(ctx_buf, [b, 3 * l, h, w])?;
     let mut x1 = Tensor::from_vec(x1_buf, [b, 3, h, w])?;
     let mut act = match cfg.action {
-        WorldActionConfig::Discrete { .. } => {
-            let mut a = Vec::with_capacity(b);
+        WorldActionConfig::Discrete { num_actions } => {
+            let null_idx = num_actions as u32;
+            let mut a = Vec::with_capacity(b * l);
             for bi in 0..b {
-                a.push(batch.actions_discrete[bi * steps + act_step]);
+                for slot in 0..l {
+                    let idx = bi * steps + slot;
+                    let valid = slot == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    a.push(if valid { batch.actions_discrete[idx] } else { null_idx });
+                }
             }
-            Tensor::from_vec(a, [b])?
+            Tensor::from_vec(a, [b, l])?
         }
         WorldActionConfig::Continuous { dim } => {
-            let mut a = Vec::with_capacity(b * dim);
+            let mut a = Vec::with_capacity(b * l * (dim + 1));
             for bi in 0..b {
-                let off = (bi * steps + act_step) * dim;
-                a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
+                for slot in 0..l {
+                    let idx = bi * steps + slot;
+                    let valid = slot == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    if valid {
+                        let off = idx * dim;
+                        a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
+                        a.push(1.0);
+                    } else {
+                        a.extend(std::iter::repeat_n(0.0f32, dim + 1));
+                    }
+                }
             }
-            Tensor::from_vec(a, [b, dim])?
+            Tensor::from_vec(a, [b, l, dim + 1])?
         }
     };
 
@@ -834,4 +859,57 @@ fn unpack_batch(
         done = done.map(|t| t.to_device(device)).transpose()?;
     }
     Ok((x1, ctx, act, rew, done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{WorldModelConfig, WorldScale};
+
+    #[test]
+    fn unpack_batch_masks_padded_step_mask_slots_to_null_tokens() {
+        let frames = vec![0.0f32; 4 * 3 * 8 * 8];
+        let step_mask = vec![0u8, 1, 1];
+        let batch_disc = SequenceBatch {
+            frames: frames.clone(),
+            frames_u8: Vec::new(),
+            shape: [1, 4, 3, 8, 8],
+            actions_discrete: vec![2, 1, 3],
+            actions_continuous: Vec::new(),
+            action_dim: 0,
+            rewards: vec![0.0; 3],
+            dones: vec![0u8; 3],
+            frame_mask: vec![0, 1, 1, 1],
+            step_mask: step_mask.clone(),
+            meta: Vec::new(),
+        };
+        let cfg_d = WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [8, 8],
+            3,
+            WorldActionConfig::Discrete { num_actions: 5 },
+        );
+        let (_, _, act_d, _, _) = unpack_batch(&batch_disc, &cfg_d, false, false, Device::Cpu).unwrap();
+        assert_eq!(act_d.dims(), [1, 3]);
+        assert_eq!(act_d.to_vec::<u32>().unwrap(), vec![5, 1, 3]);
+
+        let batch_cont = SequenceBatch {
+            frames,
+            frames_u8: Vec::new(),
+            shape: [1, 4, 3, 8, 8],
+            actions_discrete: Vec::new(),
+            actions_continuous: vec![0.9, -0.8, 0.25, -0.5, 0.1, 0.2],
+            action_dim: 2,
+            rewards: vec![0.0; 3],
+            dones: vec![0u8; 3],
+            frame_mask: vec![0, 1, 1, 1],
+            step_mask,
+            meta: Vec::new(),
+        };
+        let cfg_c =
+            WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });
+        let (_, _, act_c, _, _) = unpack_batch(&batch_cont, &cfg_c, false, false, Device::Cpu).unwrap();
+        assert_eq!(act_c.dims(), [1, 3, 3]);
+        assert_eq!(act_c.to_vec::<f32>().unwrap(), vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]);
+    }
 }

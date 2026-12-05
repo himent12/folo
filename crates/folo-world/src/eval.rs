@@ -131,6 +131,7 @@ impl WorldEvaluator {
 
             let init = env.reset(ep_seed);
             let mut ctx_frames = Vec::with_capacity(ctx_len);
+            let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
             ctx_frames.push(init.frame);
             let mut cur_info = init.info;
             let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
@@ -140,11 +141,16 @@ impl WorldEvaluator {
                 if matches!(out.done, DoneFlag::Terminated) {
                     prefix_terminated = true;
                 }
+                ctx_actions.push(a);
                 ctx_frames.push(out.frame);
                 cur_info = out.info;
             }
             let ctx_last = ctx_frames.last().expect("non-empty").clone();
-            engine.reset_frames(&ctx_frames, Some(mix_seed(&[cfg.seed, ep_idx as u64])))?;
+            engine.reset_frames_with_actions(
+                &ctx_frames,
+                &ctx_actions,
+                Some(mix_seed(&[cfg.seed, ep_idx as u64])),
+            )?;
 
             let mut pred_prev = ctx_last.clone();
             let mut gt_prev = ctx_last.clone();
@@ -244,11 +250,19 @@ impl WorldEvaluator {
             }
             let trans = ds.get_transitions(ep)?;
             let mut ctx_frames = Vec::with_capacity(ctx_len);
+            let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
             for k in 0..ctx_len {
                 ctx_frames.push(fit_frame(ds.get_frame(ep, k)?, target_size));
+                if k + 1 < ctx_len {
+                    ctx_actions.push(extract_action(&trans, space, k));
+                }
             }
             let ctx_last = ctx_frames.last().expect("non-empty").clone();
-            engine.reset_frames(&ctx_frames, Some(mix_seed(&[cfg.seed, ep as u64])))?;
+            engine.reset_frames_with_actions(
+                &ctx_frames,
+                &ctx_actions,
+                Some(mix_seed(&[cfg.seed, ep as u64])),
+            )?;
 
             let branch_state = engine.fork_state();
             let mut pred_prev = ctx_last.clone();
@@ -365,11 +379,13 @@ fn evaluate_env_counterfactuals<W: WorldModel>(
 
         let init = env.reset(ep_seed);
         let mut ctx_frames = Vec::with_capacity(ctx_len);
+        let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
         ctx_frames.push(init.frame);
         let mut cur_info = init.info;
         for _ in 0..ctx_len.saturating_sub(1) {
             let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
             let out = env.step(&a);
+            ctx_actions.push(a);
             ctx_frames.push(out.frame);
             cur_info = out.info;
         }
@@ -384,7 +400,11 @@ fn evaluate_env_counterfactuals<W: WorldModel>(
             gt2.push(gt_env2.step(&a2).frame);
         }
 
-        engine.reset_frames(&ctx_frames, Some(mix_seed(&[cfg.seed, 0xCF02, pair_idx as u64])))?;
+        engine.reset_frames_with_actions(
+            &ctx_frames,
+            &ctx_actions,
+            Some(mix_seed(&[cfg.seed, 0xCF02, pair_idx as u64])),
+        )?;
         let branch = engine.fork_state();
         let mut p1 = Vec::with_capacity(cf_h);
         let mut pair_finite = true;

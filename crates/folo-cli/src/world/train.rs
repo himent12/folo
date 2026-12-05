@@ -364,10 +364,14 @@ fn build_train_config(
                     "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither",
                 ));
             }
-            let default_flow = FlowObjectiveConfig::default();
-            saved.model.predict_reward_done = true;
-            saved.flow.reward_loss_weight = default_flow.reward_loss_weight;
-            saved.flow.done_loss_weight = default_flow.done_loss_weight;
+            if args.reward != saved.model.predict_reward_done {
+                return Err(invalid_config(format!(
+                    "cannot change `--reward`/`--done` ({}) when resuming a checkpoint trained with predict_reward_done={}",
+                    args.reward, saved.model.predict_reward_done
+                )));
+            }
+            // Keep the checkpoint's saved `reward_loss_weight` / `done_loss_weight` untouched so
+            // repeating `--reward --done` on spec-1 (0.5/0.5) or custom-weighted checkpoints resumes cleanly.
         }
         saved.device = device;
         saved.save_dir = args.out.clone();

@@ -63,7 +63,7 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world rollout", e))?;
 
     // Prepare context frames, action sequence, and optional ground-truth future frames.
-    let (ctx_frames, actions, gt_frames, source_kind) = if let Some(ref env_id) = env_name {
+    let (ctx_frames, ctx_actions, actions, gt_frames, source_kind) = if let Some(ref env_id) = env_name {
         let probe_cfg = EnvConfig {
             resolution: target_size,
             fps: 15.0,
@@ -101,11 +101,13 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
 
         let init = env.reset(args.seed);
         let mut ctx_frames = Vec::with_capacity(ctx_len);
+        let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
         ctx_frames.push(init.frame);
         let mut info = init.info;
         for _ in 0..ctx_len.saturating_sub(1) {
             let a = policy.act(env_id, &space, &info, &mut pol_rng);
             let st = env.step(&a);
+            ctx_actions.push(a);
             ctx_frames.push(st.frame);
             info = st.info;
         }
@@ -122,7 +124,7 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
             gt_frames.push(st.frame);
             info = st.info;
         }
-        (ctx_frames, actions, Some(gt_frames), "env")
+        (ctx_frames, ctx_actions, actions, Some(gt_frames), "env")
     } else {
         let data_path = args.data.as_deref().expect("clap group requires --env or --data");
         let loaded = open_world_dataset(data_path)?;
@@ -162,6 +164,16 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
             ctx_frames.push(fit_frame(f, target_size));
         }
         let trans = split_ds.get_transitions(ep_idx).map_err(|e| super::world_data_error(e, data_path))?;
+        let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
+        for k in 0..ctx_len.saturating_sub(1) {
+            let a = match &space {
+                ActionSpace::Discrete { .. } => Action::Discrete(trans.actions_discrete[k]),
+                ActionSpace::Continuous { dim, .. } => {
+                    Action::Continuous(trans.actions_continuous[k * dim..(k + 1) * dim].to_vec())
+                }
+            };
+            ctx_actions.push(a);
+        }
         let explicit_actions = args
             .actions
             .as_deref()
@@ -203,11 +215,11 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
                 (acts, Some(gts))
             }
         };
-        (ctx_frames, actions, gt_frames, "dataset")
+        (ctx_frames, ctx_actions, actions, gt_frames, "dataset")
     };
 
     engine
-        .reset_frames(&ctx_frames, Some(mix_seed(&[args.seed, 0x2011_0072])))
+        .reset_frames_with_actions(&ctx_frames, &ctx_actions, Some(mix_seed(&[args.seed, 0x2011_0072])))
         .map_err(|e| world_error("world rollout", e))?;
 
     let mut pred_frames = Vec::with_capacity(actions.len());

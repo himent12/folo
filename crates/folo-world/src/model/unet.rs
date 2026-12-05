@@ -123,6 +123,7 @@ fn world_to_nn_err(e: WorldError) -> folo_nn::Error {
 /// during forward passes and compiles cleanly under [`folo_gpu::ForwardPlans::run_many`].
 pub struct FlowWorldModel {
     config: WorldModelConfig,
+    format_spec: u32,
     in_conv: Conv2d,
     cond_embed: CondEmbed,
     down_levels: Vec<DownLevel>,
@@ -138,16 +139,35 @@ pub struct FlowWorldModel {
 }
 
 impl FlowWorldModel {
-    /// Construct and validate a new [`FlowWorldModel`] initialised deterministically from `rng`.
+    /// Construct and validate a new [`FlowWorldModel`] (current [`crate::WORLD_FORMAT_SPEC`]) initialised
+    /// deterministically from `rng`.
     pub fn new(config: WorldModelConfig, rng: &mut Rng) -> Result<Self> {
+        Self::new_for_spec(config, crate::io::WORLD_FORMAT_SPEC, rng)
+    }
+
+    /// Construct and validate a [`FlowWorldModel`] matching `.folo` world format `format_spec` (`1` or `2`).
+    pub fn new_for_spec(config: WorldModelConfig, format_spec: u32, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
-        let spec = config.scale.spec();
+        if format_spec != crate::io::WORLD_FORMAT_SPEC_V1 && format_spec != crate::io::WORLD_FORMAT_SPEC {
+            return Err(WorldError::Invalid(format!(
+                "unsupported FlowWorldModel format spec {format_spec} (supported: 1, {})",
+                crate::io::WORLD_FORMAT_SPEC
+            )));
+        }
+        let spec = config.scale.spec_for_format(format_spec);
         let ch = spec.channels;
         let groups = spec.groups;
         let cond_dim = spec.cond_dim;
 
         let in_conv = Conv2d::try_new(Conv2dConfig::new(config.in_channels(), ch[0], 3).padding(1), rng)?;
-        let cond_embed = CondEmbed::new(spec.time_dim, cond_dim, &config.action, rng)?;
+        let cond_embed = CondEmbed::new_with_spec(
+            spec.time_dim,
+            cond_dim,
+            config.context_len,
+            &config.action,
+            format_spec,
+            rng,
+        )?;
 
         let mut down_levels = Vec::with_capacity(4);
         for level in 0..4 {
@@ -196,11 +216,20 @@ impl FlowWorldModel {
             Some(Tensor::zeros([3]).requires_grad_()),
         )?;
 
-        let reward_done_head =
-            if config.predict_reward_done { Some(RewardDoneHead::new(mid_c, cond_dim, rng)?) } else { None };
+        let reward_done_head = if config.predict_reward_done {
+            Some(RewardDoneHead::new_with_max_pool(
+                mid_c,
+                cond_dim,
+                format_spec != crate::io::WORLD_FORMAT_SPEC_V1,
+                rng,
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             config,
+            format_spec,
             in_conv,
             cond_embed,
             down_levels,
@@ -216,6 +245,11 @@ impl FlowWorldModel {
         })
     }
 
+    /// `.folo` world format spec revision this model instance was constructed for (`1` or `2`).
+    pub const fn format_spec(&self) -> u32 {
+        self.format_spec
+    }
+
     /// Enable or disable activation checkpointing for subsequent training forwards.
     pub fn set_grad_checkpoint(&mut self, on: bool) {
         self.config.grad_checkpoint = on;
@@ -224,7 +258,7 @@ impl FlowWorldModel {
     /// Create a new independent [`FlowWorldModel`] with the same config, device, and dtype as `self`,
     /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
+        let mut copy = Self::new_for_spec(self.config.clone(), self.format_spec, &mut Rng::seed(seed))?;
         let dev = self.device();
         let dt = self.weight_dtype();
         if dt != DType::F32 {
@@ -265,6 +299,10 @@ impl Module for FlowWorldModel {
 impl WorldModel for FlowWorldModel {
     fn config(&self) -> &WorldModelConfig {
         &self.config
+    }
+
+    fn supports_action_history(&self) -> bool {
+        self.format_spec >= crate::io::WORLD_FORMAT_SPEC
     }
 
     fn predict_velocity(
