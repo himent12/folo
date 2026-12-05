@@ -167,7 +167,7 @@ fn jsonl_and_csv_continuous_vectors_with_resize() {
     std::fs::write(
         src_csv.join("actions.csv"),
         "step,steer,throttle,reward,terminated,truncated\n\
-         0,-0.4,1.0,0.0,false,false\n\
+         0,-0.8,1.0,0.0,false,false\n\
          1,0.2,0.5,0.5,false,false\n\
          2,0.8,0.0,1.0,true,false\n",
     )
@@ -185,7 +185,7 @@ fn jsonl_and_csv_continuous_vectors_with_resize() {
         ActionSpace::Continuous {
             dim: 2,
             names: vec!["steer".into(), "throttle".into()],
-            low: vec![-0.4, 0.0],
+            low: vec![-0.8, 0.0],
             high: vec![0.8, 1.0],
         }
     );
@@ -379,7 +379,7 @@ fn import_episodes_jsonl_inline_and_flat_lerobot_exports() {
         "episode_index,frame_path,steer_cmd,gas_cmd,rew,is_done\n\
          0,frames/000000.png,-0.5,0.8,0.1,0\n\
          0,frames/000001.png,0.0,0.9,0.2,0\n\
-         0,frames/000002.png,0.5,0.7,0.3,1\n\
+         0,frames/000002.png,0.6,0.7,0.3,1\n\
          0,frames/000003.png,0.0,0.0,0.0,1\n\
          1,frames/000004.png,0.4,0.6,0.0,0\n\
          1,frames/000005.png,-0.2,0.5,0.5,0\n\
@@ -413,7 +413,7 @@ fn import_episodes_jsonl_inline_and_flat_lerobot_exports() {
             dim: 2,
             names: vec!["steer_cmd".into(), "gas_cmd".into()],
             low: vec![-0.6, 0.4],
-            high: vec![0.5, 0.9],
+            high: vec![0.6, 0.9],
         }
     );
     assert_eq!(rep_lr.inferred_flip_action_map, Some(FlipActionMap::ContinuousNegate { dims: vec![0] }));
@@ -439,10 +439,11 @@ fn video_import_missing_ffmpeg_and_chunking_logic() {
     let log_path = tmp.join("actions.csv");
     std::fs::write(&log_path, "action\n0\n1\n0\n").unwrap();
 
+    let out_missing = tmp.join("out_missing");
     let err = import_video_with_log(
         &fake_video,
         &log_path,
-        &tmp.join("out_missing"),
+        &out_missing,
         &VideoImportConfig {
             ffmpeg_bin: Some("nonexistent-folo-ffmpeg-binary-xyz".into()),
             ..Default::default()
@@ -455,6 +456,7 @@ fn video_import_missing_ffmpeg_and_chunking_logic() {
         msg.contains("ffmpeg") && msg.contains("PATH"),
         "expected actionable missing-ffmpeg message, got: {msg}"
     );
+    assert!(!out_missing.exists(), "missing ffmpeg must not create or poison out_dir");
 }
 
 #[test]
@@ -520,11 +522,17 @@ fn video_import_end_to_end_with_stub_ffmpeg_and_chunking() {
 #[cfg(windows)]
 fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> std::path::PathBuf {
     let stub = tmp.join("fake_ffmpeg.cmd");
-    // The last argument passed to ffmpeg is `<scratch_dir>\frame_%06d.png`.
+    // Handles `-version` probe and extracts frames to the parent dir of the final pattern arg.
     let script = format!(
         "@echo off\r\n\
          setlocal enabledelayedexpansion\r\n\
-         for %%A in (%*) do set \"LAST=%%~A\"\r\n\
+         for %%A in (%*) do (\r\n\
+             if \"%%~A\"==\"-version\" (\r\n\
+                 echo ffmpeg version stub\r\n\
+                 exit /b 0\r\n\
+             )\r\n\
+             set \"LAST=%%~A\"\r\n\
+         )\r\n\
          for %%I in (\"!LAST!\") do set \"OUTDIR=%%~dpI\"\r\n\
          copy /Y \"{}\\*.png\" \"!OUTDIR!\" >nul\r\n",
         pre_frames.display()
@@ -539,10 +547,15 @@ fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> std::path::PathBuf {
     let stub = tmp.join("fake_ffmpeg.sh");
     let script = format!(
         "#!/bin/sh\n\
-         for last; do :; done\n\
+         for arg in \"$@\"; do\n\
+             if [ \"$arg\" = \"-version\" ]; then\n\
+                 echo \"ffmpeg version stub\"\n\
+                 exit 0\n\
+             fi\n\
+             last=\"$arg\"\n\
+         done\n\
          outdir=$(dirname \"$last\")\n\
-         cp \"{}\"/\"*.png\" \"$outdir/\" 2>/dev/null || cp \"{}\"/*.png \"$outdir/\"\n",
-        pre_frames.display(),
+         cp \"{}\"/*.png \"$outdir/\"\n",
         pre_frames.display()
     );
     std::fs::write(&stub, script).unwrap();
@@ -710,4 +723,244 @@ fn inline_steps_next_frame_and_validation_errors() {
     assert_eq!(ok_rep.manifest.resolution, [16, 16]);
     let chk_ok = check_world(&tmp.join("out_mixed_ok"), &WorldCheckOptions::default()).unwrap();
     assert!(chk_ok.is_clean(), "issues: {:?}", chk_ok.issues);
+}
+
+#[test]
+fn review_regressions_path_traversal_and_grouped_frame_bindings() {
+    let tmp = TestDir::new("world-import-reg-paths");
+    write_frames(&tmp.join("outside"), 2, 16, 16, 50);
+
+    // 1. Path traversal via `../` in episodes.jsonl is rejected.
+    let trav_dir = tmp.join("trav_jsonl");
+    std::fs::create_dir_all(&trav_dir).unwrap();
+    std::fs::write(
+        trav_dir.join("episodes.jsonl"),
+        "{\"episode_id\":\"e0\",\"frames\":[\"../outside/000000.png\",\"../outside/000001.png\"],\"actions\":[0]}\n",
+    )
+    .unwrap();
+    let err = import_episodes_jsonl(
+        &trav_dir,
+        &tmp.join("out_trav_jsonl"),
+        &WorldImportConfig { val_fraction: 0.0, ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("escapes"), "expected traversal error, got: {err}");
+
+    // 2. Path traversal via `episode_id` in grouped flat CSV is rejected.
+    let trav_flat = tmp.join("trav_flat");
+    std::fs::create_dir_all(&trav_flat).unwrap();
+    std::fs::write(trav_flat.join("actions.csv"), "episode_id,action\n../outside,0\n../outside,1\n").unwrap();
+    let err = import_episodes_jsonl(
+        &trav_flat,
+        &tmp.join("out_trav_flat"),
+        &WorldImportConfig { val_fraction: 0.0, ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid episode id"), "expected invalid ep_key error, got: {err}");
+
+    // 3. Grouped flat CSV with 1:1 `frame_path` + out-of-order non-uniform timestamps sorts pairs together
+    //    without synthetic `t0 + k / fps` resampling.
+    let bound = tmp.join("bound_ts");
+    write_frames(&bound.join("frames"), 3, 16, 16, 20);
+    std::fs::write(
+        bound.join("actions.csv"),
+        "episode_id,timestamp,frame_path,action\n\
+         ep0,2.5,frames/000002.png,stay\n\
+         ep0,0.0,frames/000000.png,left\n\
+         ep0,1.0,frames/000001.png,right\n",
+    )
+    .unwrap();
+    let out_bound = tmp.join("out_bound");
+    import_episodes_jsonl(
+        &bound,
+        &out_bound,
+        &WorldImportConfig {
+            fps: 15.0,
+            val_fraction: 0.0,
+            action_space: Some(ActionSpace::Discrete {
+                names: vec!["left".into(), "right".into(), "stay".into()],
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ds = open_world(&out_bound).unwrap();
+    // Sorted timestamps: (0.0, left), (1.0, right), (2.5, stay) => transitions [left=0, right=1].
+    assert_eq!(ds.train.get_transitions(0).unwrap().actions_discrete, vec![0, 1]);
+}
+
+#[test]
+fn review_regressions_continuous_reorder_and_log_validation() {
+    let tmp = TestDir::new("world-import-reg-cont");
+
+    // 1. Multi-episode CSV with swapped continuous columns (`steer,throttle` vs `throttle,steer`).
+    let swap_root = tmp.join("swapped_cols");
+    write_frames(&swap_root.join("ep_1/frames"), 3, 16, 16, 10);
+    std::fs::write(swap_root.join("ep_1/actions.csv"), "steer,throttle\n-0.5,0.8\n0.5,0.4\n").unwrap();
+    write_frames(&swap_root.join("ep_2/frames"), 3, 16, 16, 60);
+    std::fs::write(swap_root.join("ep_2/actions.csv"), "throttle,steer\n0.9,-0.25\n0.2,0.5\n").unwrap();
+
+    let out_inferred = tmp.join("out_swap_inferred");
+    let rep = import_frames_with_log(
+        &swap_root,
+        &out_inferred,
+        &WorldImportConfig { val_fraction: 0.0, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(
+        rep.manifest.action_space,
+        ActionSpace::Continuous {
+            dim: 2,
+            names: vec!["steer".into(), "throttle".into()],
+            low: vec![-0.5, 0.2],
+            high: vec![0.5, 0.9],
+        }
+    );
+    let ds = open_world(&out_inferred).unwrap();
+    let i2 = (0..ds.train.len()).find(|&i| ds.train.episode_id(i) == "ep_2").unwrap();
+    assert_eq!(ds.train.get_transitions(i2).unwrap().actions_continuous, vec![-0.25, 0.9, 0.5, 0.2]);
+
+    // Explicit ActionSpace order (`throttle, steer`) reorders both episodes into explicit order.
+    let out_explicit = tmp.join("out_swap_explicit");
+    import_frames_with_log(
+        &swap_root,
+        &out_explicit,
+        &WorldImportConfig {
+            val_fraction: 0.0,
+            action_space: Some(ActionSpace::Continuous {
+                dim: 2,
+                names: vec!["throttle".into(), "steer".into()],
+                low: vec![0.0, -1.0],
+                high: vec![1.0, 1.0],
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ds_exp = open_world(&out_explicit).unwrap();
+    let i1 = (0..ds_exp.train.len()).find(|&i| ds_exp.train.episode_id(i) == "ep_1").unwrap();
+    assert_eq!(ds_exp.train.get_transitions(i1).unwrap().actions_continuous, vec![0.8, -0.5, 0.4, 0.5]);
+
+    // 2. Mismatched continuous column names (`steer,brake` vs `steer,throttle`) fail.
+    let mismatch_root = tmp.join("mismatch_cols");
+    write_frames(&mismatch_root.join("ep_1/frames"), 3, 16, 16, 10);
+    std::fs::write(mismatch_root.join("ep_1/actions.csv"), "steer,throttle\n-0.5,0.8\n0.5,0.4\n").unwrap();
+    write_frames(&mismatch_root.join("ep_2/frames"), 3, 16, 16, 40);
+    std::fs::write(mismatch_root.join("ep_2/actions.csv"), "steer,brake\n-0.2,0.1\n0.2,0.3\n").unwrap();
+    let cfg0 = WorldImportConfig { val_fraction: 0.0, ..Default::default() };
+    assert!(import_frames_with_log(&mismatch_root, &tmp.join("out_mismatch"), &cfg0).is_err());
+
+    // 3. `nan`/`inf` in single CSV action column, JSON object key mismatch, and missing explicit column rejected.
+    let nan_ep = tmp.join("nan_ep");
+    write_frames(&nan_ep.join("frames"), 3, 16, 16, 10);
+    std::fs::write(nan_ep.join("actions.csv"), "action\nnan\n0.5\n").unwrap();
+    assert!(import_frames_with_log(&nan_ep, &tmp.join("out_nan"), &cfg0).is_err());
+    std::fs::write(nan_ep.join("actions.csv"), "action\n-inf\n0.5\n").unwrap();
+    assert!(import_frames_with_log(&nan_ep, &tmp.join("out_inf"), &cfg0).is_err());
+
+    let obj_ep = tmp.join("obj_mismatch");
+    write_frames(&obj_ep.join("frames"), 3, 16, 16, 10);
+    std::fs::write(
+        obj_ep.join("steps.jsonl"),
+        "{\"action\":{\"steer\":0.1,\"throttle\":0.5}}\n{\"action\":{\"steer\":0.2,\"brake\":0.5}}\n",
+    )
+    .unwrap();
+    assert!(import_frames_with_log(&obj_ep, &tmp.join("out_obj_mismatch"), &cfg0).is_err());
+
+    let miss_col = tmp.join("miss_col");
+    write_frames(&miss_col.join("frames"), 3, 16, 16, 10);
+    std::fs::write(miss_col.join("actions.csv"), "action,reward\n0,1.0\n1,2.0\n").unwrap();
+    let miss_cfg = WorldImportConfig {
+        val_fraction: 0.0,
+        mapping: ActionLogMapping { reward_column: Some("custom_rew".into()), ..Default::default() },
+        ..Default::default()
+    };
+    assert!(import_frames_with_log(&miss_col, &tmp.join("out_miss_col"), &miss_cfg).is_err());
+}
+
+#[test]
+fn review_regressions_guards_inline_dones_flip_and_multi_log_file() {
+    let tmp = TestDir::new("world-import-reg-guards");
+    let cfg0 = WorldImportConfig { val_fraction: 0.0, ..Default::default() };
+
+    // 1. Inline numeric `0`/`1` terminated/truncated accepted; length mismatch rejected as Label.
+    let num_done = tmp.join("num_done");
+    write_frames(&num_done.join("frames"), 3, 16, 16, 5);
+    std::fs::write(
+        num_done.join("episodes.jsonl"),
+        "{\"id\":\"ep0\",\"frames_dir\":\"frames\",\"actions\":[0,1],\"terminated\":[0,1],\"truncated\":[0,0]}\n",
+    )
+    .unwrap();
+    let out_nd = tmp.join("out_nd");
+    import_episodes_jsonl(&num_done, &out_nd, &cfg0).unwrap();
+    let ds_nd = open_world(&out_nd).unwrap();
+    assert_eq!(
+        ds_nd.train.get_transitions(0).unwrap().dones,
+        Some(vec![DoneFlag::Running, DoneFlag::Terminated])
+    );
+
+    let bad_len = tmp.join("bad_len");
+    write_frames(&bad_len.join("frames"), 3, 16, 16, 5);
+    std::fs::write(
+        bad_len.join("episodes.jsonl"),
+        "{\"id\":\"ep0\",\"frames_dir\":\"frames\",\"actions\":[0,1],\"terminated\":[0]}\n",
+    )
+    .unwrap();
+    let err = import_episodes_jsonl(&bad_len, &tmp.join("out_bad_len"), &cfg0).unwrap_err();
+    assert!(matches!(err, DataError::Label { .. }), "expected DataError::Label, got {err}");
+
+    // 2. Malformed episodes.jsonl line with `frames` and no actions is rejected instead of dropped.
+    let no_act = tmp.join("no_act");
+    write_frames(&no_act.join("frames"), 3, 16, 16, 5);
+    std::fs::write(no_act.join("episodes.jsonl"), "{\"id\":\"ep0\",\"frames_dir\":\"frames\"}\n").unwrap();
+    let err = import_episodes_jsonl(&no_act, &tmp.join("out_no_act"), &cfg0).unwrap_err();
+    assert!(matches!(err, DataError::Label { .. }), "expected DataError::Label, got {err}");
+
+    // 3. Large discrete action ID triggers MAX_INFERRED_DISCRETE_ACTIONS OOM guard.
+    let big_id = tmp.join("big_id");
+    write_frames(&big_id.join("frames"), 3, 16, 16, 5);
+    std::fs::write(big_id.join("actions.csv"), "action\n0\n100000\n").unwrap();
+    assert!(import_frames_with_log(&big_id, &tmp.join("out_big_id"), &cfg0).is_err());
+
+    // 4. Case-colliding episode IDs (`Ep1` vs `ep1`) are rejected.
+    let case_col = tmp.join("case_col");
+    write_frames(&case_col.join("frames"), 3, 16, 16, 5);
+    std::fs::write(
+        case_col.join("episodes.jsonl"),
+        "{\"id\":\"Ep1\",\"frames_dir\":\"frames\",\"actions\":[0,1]}\n\
+         {\"id\":\"ep1\",\"frames_dir\":\"frames\",\"actions\":[1,0]}\n",
+    )
+    .unwrap();
+    let err = import_episodes_jsonl(&case_col, &tmp.join("out_case_col"), &cfg0).unwrap_err();
+    assert!(err.to_string().contains("case-colliding"), "expected case-collision error, got: {err}");
+
+    // 5. Overlapping video chunks cannot be combined with val_fraction > 0.
+    let bad_video_cfg = VideoImportConfig {
+        import: WorldImportConfig { val_fraction: 0.2, ..Default::default() },
+        episode_len: Some(8),
+        chunk_overlap: 2,
+        ..Default::default()
+    };
+    assert!(bad_video_cfg.validate().is_err());
+
+    // 6. One-sided `[0, 1]` and asymmetric `[-0.4, 0.8]` steer bounds are not auto-negated.
+    for (low, high) in [(0.0, 1.0), (-0.4, 0.8)] {
+        let space =
+            ActionSpace::Continuous { dim: 1, names: vec!["steer".into()], low: vec![low], high: vec![high] };
+        assert_eq!(infer_flip_action_map(&space), None);
+    }
+
+    // 7. `import_episodes_jsonl` with relative `cfg.log_file` falls through to multi-episode subdirs.
+    let multi_log = tmp.join("multi_log");
+    for ep in ["ep_a", "ep_b"] {
+        write_frames(&multi_log.join(ep).join("frames"), 3, 16, 16, 15);
+        std::fs::write(multi_log.join(ep).join("custom.csv"), "action\n0\n1\n").unwrap();
+    }
+    let rep_ml = import_episodes_jsonl(
+        &multi_log,
+        &tmp.join("out_ml"),
+        &WorldImportConfig { val_fraction: 0.0, log_file: Some("custom.csv".into()), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(rep_ml.episodes, [2, 0, 0]);
 }

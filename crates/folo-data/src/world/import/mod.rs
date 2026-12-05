@@ -200,7 +200,7 @@ pub(crate) fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| DataError::io(dir, e))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && is_image_path(p))
+        .filter(|p| crate::guard::check(p).is_ok() && p.is_file() && is_image_path(p))
         .collect();
     paths.sort_by(|a, b| {
         let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -213,7 +213,7 @@ pub(crate) fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>> {
 fn find_frames_dir_or_self(ep_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
     for sub in ["frames", "images"] {
         let cand = ep_dir.join(sub);
-        if cand.is_dir() {
+        if crate::guard::check(&cand).is_ok() && cand.is_dir() {
             let imgs = collect_image_files(&cand)?;
             if !imgs.is_empty() {
                 return Ok(Some(imgs));
@@ -238,6 +238,7 @@ const DEFAULT_LOG_NAMES: &[&str] = &[
 pub(crate) fn find_log_file(ep_dir: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     if let Some(p) = explicit {
         let resolved = if p.is_absolute() { p.to_path_buf() } else { ep_dir.join(p) };
+        crate::guard::check(&resolved).map_err(|e| DataError::io(&resolved, e))?;
         if resolved.is_file() {
             return Ok(Some(resolved));
         }
@@ -248,16 +249,17 @@ pub(crate) fn find_log_file(ep_dir: &Path, explicit: Option<&Path>) -> Result<Op
     }
     for &name in DEFAULT_LOG_NAMES {
         let cand = ep_dir.join(name);
-        if cand.is_file() {
+        if crate::guard::check(&cand).is_ok() && cand.is_file() {
             return Ok(Some(cand));
         }
     }
     // Fallback: a unique .csv / .jsonl / .ndjson / .tsv file in ep_dir (excluding episodes.jsonl).
+    crate::guard::check(ep_dir).map_err(|e| DataError::io(ep_dir, e))?;
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(ep_dir)
         .map_err(|e| DataError::io(ep_dir, e))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            if !p.is_file() {
+            if crate::guard::check(p).is_err() || !p.is_file() {
                 return false;
             }
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -312,8 +314,7 @@ pub(crate) fn load_single_episode_dir(
     let raw_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let id = sanitize_episode_id(raw_id, fallback_idx);
     let meta_path = ep_dir.join("meta.json");
-    let meta_json = if meta_path.is_file() {
-        crate::guard::check(&meta_path).map_err(|e| DataError::io(&meta_path, e))?;
+    let meta_json = if crate::guard::check(&meta_path).is_ok() && meta_path.is_file() {
         Some(std::fs::read_to_string(&meta_path).map_err(|e| DataError::io(&meta_path, e))?)
     } else {
         None
@@ -334,7 +335,11 @@ fn list_sorted_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| DataError::io(dir, e))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir() && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with('.')))
+        .filter(|p| {
+            crate::guard::check(p).is_ok()
+                && p.is_dir()
+                && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with('.'))
+        })
         .collect();
     subdirs.sort_by(|a, b| {
         let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -345,13 +350,16 @@ fn list_sorted_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn looks_like_episode_dir(dir: &Path, explicit_log: Option<&Path>) -> Result<bool> {
+    if crate::guard::check(dir).is_err() {
+        return Ok(false);
+    }
     let has_frames = find_frames_dir_or_self(dir)?.is_some();
     if !has_frames {
         return Ok(false);
     }
     if let Some(p) = explicit_log {
         let resolved = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
-        return Ok(resolved.is_file());
+        return Ok(crate::guard::check(&resolved).is_ok() && resolved.is_file());
     }
     Ok(find_log_file(dir, None)?.is_some())
 }
@@ -366,12 +374,12 @@ pub(crate) fn finalize_raw_episodes(
     }
     let has_rewards = raws.iter().any(|r| r.has_rewards);
     let has_dones = raws.iter().any(|r| r.has_dones);
-    let dim_names = raws.iter().find_map(|r| r.dim_names.clone());
+    let ep_dim_names: Vec<Option<Vec<String>>> = raws.iter().map(|r| r.dim_names.clone()).collect();
     let logs: Vec<Vec<LogRecord>> = raws.iter().map(|r| r.aligned_records.clone()).collect();
 
     let (space, transitions) = resolve_action_space_and_transitions(
         &logs,
-        dim_names.as_deref(),
+        &ep_dim_names,
         cfg.action_space.as_ref(),
         has_rewards,
         has_dones,
@@ -427,8 +435,9 @@ pub fn import_frames_with_log(
             ep_dirs.push(d.clone());
         }
     }
-    if ep_dirs.is_empty() && src_dir.join("episodes").is_dir() {
-        subdirs = list_sorted_subdirs(&src_dir.join("episodes"))?;
+    let episodes_sub = src_dir.join("episodes");
+    if ep_dirs.is_empty() && crate::guard::check(&episodes_sub).is_ok() && episodes_sub.is_dir() {
+        subdirs = list_sorted_subdirs(&episodes_sub)?;
         for d in &subdirs {
             if looks_like_episode_dir(d, cfg.log_file.as_deref())? {
                 ep_dirs.push(d.clone());

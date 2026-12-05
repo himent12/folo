@@ -1,6 +1,7 @@
 //! CSV and JSONL action-log parsing.
 
 use crate::error::{DataError, Result};
+use crate::world::import::align::{align_row_dim_names, compute_dim_permutation};
 use crate::world::types::DoneFlag;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -180,7 +181,7 @@ pub(crate) fn parse_done_json(val: &Value) -> std::result::Result<DoneFlag, Stri
     }
 }
 
-fn parse_bool_json(val: &Value) -> std::result::Result<bool, String> {
+pub(crate) fn parse_bool_json(val: &Value) -> std::result::Result<bool, String> {
     match val {
         Value::Bool(b) => Ok(*b),
         Value::Number(n) => match n.as_i64() {
@@ -194,7 +195,7 @@ fn parse_bool_json(val: &Value) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_f32_json(val: &Value, field: &str) -> std::result::Result<f32, String> {
+pub(crate) fn parse_f32_json(val: &Value, field: &str) -> std::result::Result<f32, String> {
     let f = match val {
         Value::Number(n) => n.as_f64().ok_or_else(|| format!("{field} is not a finite number"))?,
         Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("invalid {field} {s:?}"))?,
@@ -207,7 +208,7 @@ fn parse_f32_json(val: &Value, field: &str) -> std::result::Result<f32, String> 
     Ok(v)
 }
 
-fn parse_f64_json(val: &Value, field: &str) -> std::result::Result<f64, String> {
+pub(crate) fn parse_f64_json(val: &Value, field: &str) -> std::result::Result<f64, String> {
     let f = match val {
         Value::Number(n) => n.as_f64().ok_or_else(|| format!("{field} is not a finite number"))?,
         Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("invalid {field} {s:?}"))?,
@@ -288,7 +289,7 @@ pub(crate) fn parse_action_log(path: &Path, mapping: &ActionLogMapping) -> Resul
     }
 }
 
-fn find_key<'a>(
+pub(crate) fn find_key<'a>(
     obj: &'a serde_json::Map<String, Value>,
     explicit: Option<&str>,
     defaults: &[&str],
@@ -304,11 +305,48 @@ fn find_key<'a>(
     None
 }
 
+fn check_explicit_json_cols_seen(
+    path: &Path,
+    mapping: &ActionLogMapping,
+    seen: [bool; 7],
+    check_episode: bool,
+) -> Result<()> {
+    let cols = [
+        ("reward", mapping.reward_column.as_deref(), seen[0]),
+        ("done", mapping.done_column.as_deref(), seen[1]),
+        ("terminated", mapping.terminated_column.as_deref(), seen[2]),
+        ("truncated", mapping.truncated_column.as_deref(), seen[3]),
+        ("timestamp", mapping.timestamp_column.as_deref(), seen[4]),
+        ("episode", check_episode.then_some(mapping.episode_column.as_deref()).flatten(), seen[5]),
+        ("frame", mapping.frame_column.as_deref(), seen[6]),
+    ];
+    for (kind, explicit, was_seen) in cols {
+        if let Some(col) = explicit
+            && !was_seen
+        {
+            return Err(DataError::Format(format!(
+                "{}: configured {kind} field {col:?} was not found in any record",
+                crate::paths::shown(path)
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_explicit_step_cols_seen(
+    path: &Path,
+    mapping: &ActionLogMapping,
+    seen: [bool; 7],
+) -> Result<()> {
+    check_explicit_json_cols_seen(path, mapping, seen, false)
+}
+
 fn parse_jsonl_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<ParsedLog> {
     let mut records = Vec::new();
     let mut dim_names: Option<Vec<String>> = None;
     let mut has_rewards = false;
     let mut has_dones = false;
+    let mut seen_explicit = [false; 7];
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
@@ -327,7 +365,7 @@ fn parse_jsonl_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Resul
             message: "expected a JSON object per line".into(),
         })?;
 
-        let (action, row_dim_names) = if mapping.action_columns.len() > 1 {
+        let (mut action, row_dim_names) = if mapping.action_columns.len() > 1 {
             let mut vals = Vec::with_capacity(mapping.action_columns.len());
             for key in &mapping.action_columns {
                 let cell = obj.get(key).ok_or_else(|| DataError::Label {
@@ -377,13 +415,26 @@ fn parse_jsonl_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Resul
             (act, names)
         };
 
-        if dim_names.is_none() {
-            dim_names = row_dim_names;
+        align_row_dim_names(&mut dim_names, &mut action, row_dim_names).map_err(|m| DataError::Label {
+            path: path.to_path_buf(),
+            line: line_no,
+            message: m,
+        })?;
+
+        if mapping.done_column.as_deref().is_some_and(|k| obj.contains_key(k)) {
+            seen_explicit[1] = true;
+        }
+        if mapping.terminated_column.as_deref().is_some_and(|k| obj.contains_key(k)) {
+            seen_explicit[2] = true;
+        }
+        if mapping.truncated_column.as_deref().is_some_and(|k| obj.contains_key(k)) {
+            seen_explicit[3] = true;
         }
 
         let reward = if let Some((key, rval)) =
             find_key(obj, mapping.reward_column.as_deref(), &["reward", "rew", "r"])
         {
+            seen_explicit[0] = true;
             if rval.is_null() {
                 None
             } else {
@@ -422,6 +473,7 @@ fn parse_jsonl_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Resul
                 "timestamp_us",
             ],
         ) {
+            seen_explicit[4] = true;
             if tval.is_null() {
                 None
             } else {
@@ -436,19 +488,25 @@ fn parse_jsonl_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Resul
             None
         };
 
-        let episode_id = find_key(
+        let ep_found = find_key(
             obj,
             mapping.episode_column.as_deref(),
             &["episode_id", "episode", "episode_index", "ep_id", "ep"],
-        )
-        .and_then(|(_, v)| json_id_to_string(v));
+        );
+        if ep_found.is_some() {
+            seen_explicit[5] = true;
+        }
+        let episode_id = ep_found.and_then(|(_, v)| json_id_to_string(v));
 
-        let frame_path = find_key(
+        let frame_found = find_key(
             obj,
             mapping.frame_column.as_deref(),
             &["frame", "frame_path", "image", "image_path", "frame_file"],
-        )
-        .and_then(|(_, v)| v.as_str().map(|s| s.to_string()));
+        );
+        if frame_found.is_some() {
+            seen_explicit[6] = true;
+        }
+        let frame_path = frame_found.and_then(|(_, v)| v.as_str().map(|s| s.to_string()));
 
         records.push(LogRecord { action, reward, done, timestamp_s, episode_id, frame_path });
     }
@@ -459,6 +517,7 @@ fn parse_jsonl_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Resul
             crate::paths::shown(path)
         )));
     }
+    check_explicit_json_cols_seen(path, mapping, seen_explicit, true)?;
     Ok(ParsedLog { records, dim_names, has_rewards, has_dones })
 }
 
@@ -592,6 +651,24 @@ fn is_known_meta_column(name: &str) -> bool {
     )
 }
 
+fn resolve_csv_col(
+    path: &Path,
+    headers: &[String],
+    kind: &str,
+    explicit: Option<&str>,
+    defaults: &[&str],
+) -> Result<Option<usize>> {
+    if let Some(target) = explicit {
+        return find_csv_col(headers, Some(target), &[]).map(Some).ok_or_else(|| {
+            DataError::Format(format!(
+                "{}: configured {kind} column {target:?} not found in CSV header {headers:?}",
+                crate::paths::shown(path)
+            ))
+        });
+    }
+    Ok(find_csv_col(headers, None, defaults))
+}
+
 fn parse_single_csv_action(raw: &str) -> std::result::Result<RawAction, String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -613,11 +690,13 @@ fn parse_single_csv_action(raw: &str) -> std::result::Result<RawAction, String> 
     {
         return Ok(RawAction::Int(u));
     }
-    if let Ok(f) = s.parse::<f32>()
-        && f.is_finite()
-        && (s.contains('.') || s.contains('e') || s.contains('E') || s.starts_with('-') || s.starts_with('+'))
-    {
-        return Ok(RawAction::Float(f));
+    if let Ok(f) = s.parse::<f32>() {
+        if !f.is_finite() {
+            return Err(format!("non-finite action value {s:?}"));
+        }
+        if s.contains('.') || s.contains('e') || s.contains('E') || s.starts_with('-') || s.starts_with('+') {
+            return Ok(RawAction::Float(f));
+        }
     }
     Ok(RawAction::Name(s.to_string()))
 }
@@ -640,25 +719,40 @@ fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<
         .map(|h| h.trim().to_string())
         .collect();
 
-    let reward_col = find_csv_col(&headers, mapping.reward_column.as_deref(), &["reward", "rew", "r"]);
-    let done_col = find_csv_col(&headers, mapping.done_column.as_deref(), &["done", "is_done", "terminal"]);
-    let term_col = find_csv_col(&headers, mapping.terminated_column.as_deref(), &["terminated"]);
-    let trunc_col = find_csv_col(&headers, mapping.truncated_column.as_deref(), &["truncated"]);
-    let ts_col = find_csv_col(
+    let reward_col =
+        resolve_csv_col(path, &headers, "reward", mapping.reward_column.as_deref(), &["reward", "rew", "r"])?;
+    let done_col = resolve_csv_col(
+        path,
         &headers,
+        "done",
+        mapping.done_column.as_deref(),
+        &["done", "is_done", "terminal"],
+    )?;
+    let term_col =
+        resolve_csv_col(path, &headers, "terminated", mapping.terminated_column.as_deref(), &["terminated"])?;
+    let trunc_col =
+        resolve_csv_col(path, &headers, "truncated", mapping.truncated_column.as_deref(), &["truncated"])?;
+    let ts_col = resolve_csv_col(
+        path,
+        &headers,
+        "timestamp",
         mapping.timestamp_column.as_deref(),
         &["timestamp", "time", "ts", "t", "timestamp_s", "time_s", "timestamp_ms", "time_ms", "timestamp_us"],
-    );
-    let ep_col = find_csv_col(
+    )?;
+    let ep_col = resolve_csv_col(
+        path,
         &headers,
+        "episode",
         mapping.episode_column.as_deref(),
         &["episode_id", "episode", "episode_index", "ep_id", "ep"],
-    );
-    let frame_col = find_csv_col(
+    )?;
+    let frame_col = resolve_csv_col(
+        path,
         &headers,
+        "frame",
         mapping.frame_column.as_deref(),
         &["frame", "frame_path", "image", "image_path", "frame_file"],
-    );
+    )?;
 
     let action_cols: Vec<usize> = if !mapping.action_columns.is_empty() {
         let mut idxs = Vec::with_capacity(mapping.action_columns.len());
@@ -720,11 +814,6 @@ fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<
         )));
     }
 
-    let dim_names = if action_cols.len() > 1 {
-        Some(action_cols.iter().map(|&i| headers[i].clone()).collect())
-    } else {
-        Some(vec![headers[action_cols[0]].clone()])
-    };
     let ts_scale = ts_col.map(|i| mapping.timestamp_unit.scale_for(Some(&headers[i]))).unwrap_or(1.0);
     let has_rewards = reward_col.is_some();
     let has_dones = done_col.is_some() || term_col.is_some() || trunc_col.is_some();
@@ -869,5 +958,15 @@ fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<
             crate::paths::shown(path)
         )));
     }
+    let dim_names = if action_cols.len() > 1 {
+        let names: Vec<String> = action_cols.iter().map(|&i| headers[i].clone()).collect();
+        compute_dim_permutation(&names, &names)
+            .map_err(|m| DataError::Format(format!("{}: {m}", crate::paths::shown(path))))?;
+        Some(names)
+    } else if records.iter().any(|r| matches!(r.action, RawAction::Vec(_))) {
+        None
+    } else {
+        Some(vec![headers[action_cols[0]].clone()])
+    };
     Ok(ParsedLog { records, dim_names, has_rewards, has_dones })
 }

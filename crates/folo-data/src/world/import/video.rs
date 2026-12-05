@@ -47,6 +47,14 @@ impl VideoImportConfig {
         } else if self.chunk_overlap > 0 {
             return Err(DataError::Config("chunk_overlap requires episode_len to be set".into()));
         }
+        if self.chunk_overlap > 0 && (self.import.val_fraction > 0.0 || self.import.test_fraction > 0.0) {
+            return Err(DataError::Config(format!(
+                "chunk_overlap ({}) cannot be combined with val_fraction ({}) or test_fraction ({}) \
+                 because overlapping chunks would leak shared frames across splits (set val_fraction = 0.0 \
+                 and test_fraction = 0.0, or chunk_overlap = 0)",
+                self.chunk_overlap, self.import.val_fraction, self.import.test_fraction
+            )));
+        }
         Ok(())
     }
 }
@@ -92,41 +100,106 @@ pub fn chunk_episode_ranges(
 }
 
 /// RAII cleanup guard for the temporary frame-extraction subfolder inside a claimed output directory.
-struct ScratchDirGuard(PathBuf);
+struct ScratchDirGuard {
+    path: PathBuf,
+    cleaned: bool,
+}
 
 impl ScratchDirGuard {
     fn create(path: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&path).map_err(|e| DataError::io(&path, e))?;
-        Ok(ScratchDirGuard(path))
+        Ok(ScratchDirGuard { path, cleaned: false })
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    /// Removes the scratch directory, retrying briefly on Windows if another process transiently holds a handle.
+    fn finish(mut self) -> Result<()> {
+        let mut tries = 0;
+        let removed = loop {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => break Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => break Ok(()),
+                Err(e)
+                    if tries < 10
+                        && (e.kind() == ErrorKind::PermissionDenied
+                            || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 145)))) =>
+                {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        if removed.is_ok() {
+            self.cleaned = true;
+        }
+        removed.map_err(|e| DataError::io(&self.path, e))
     }
 }
 
 impl Drop for ScratchDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.cleaned {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
+fn missing_ffmpeg_error(ffmpeg_bin: &Path) -> DataError {
+    DataError::Config(format!(
+        "ffmpeg binary `{}` was not found: install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, \
+         or set `VideoImportConfig::ffmpeg_bin` to its full path",
+        ffmpeg_bin.display()
+    ))
+}
+
+fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<()> {
+    let output = Command::new(ffmpeg_bin)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-version"])
+        .output()
+        .map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                missing_ffmpeg_error(ffmpeg_bin)
+            } else {
+                DataError::io(ffmpeg_bin, e)
+            }
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+        return Err(DataError::Config(format!(
+            "ffmpeg binary `{}` failed `-version` check with {}{suffix}",
+            ffmpeg_bin.display(),
+            output.status
+        )));
+    }
+    Ok(())
+}
+
 fn run_ffmpeg_extract(ffmpeg_bin: &Path, video_path: &Path, scratch_dir: &Path, fps: f32) -> Result<()> {
-    let out_pattern = scratch_dir.join("frame_%06d.png");
+    let norm_video = crate::paths::normalize(video_path);
+    let norm_scratch = crate::paths::normalize(scratch_dir);
+    let out_pattern = if let Some(s) = norm_scratch.to_str()
+        && s.contains('%')
+    {
+        PathBuf::from(s.replace('%', "%%")).join("frame_%06d.png")
+    } else {
+        norm_scratch.join("frame_%06d.png")
+    };
     let vf = format!("fps={fps}");
     let output = Command::new(ffmpeg_bin)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
-        .arg(video_path)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i"])
+        .arg(&norm_video)
         .args(["-vf", &vf])
         .arg(&out_pattern)
         .output()
         .map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
-                DataError::Config(format!(
-                    "ffmpeg binary `{}` was not found: install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, \
-                     or set `VideoImportConfig::ffmpeg_bin` to its full path",
-                    ffmpeg_bin.display()
-                ))
+                missing_ffmpeg_error(ffmpeg_bin)
             } else {
                 DataError::io(ffmpeg_bin, e)
             }
@@ -187,11 +260,12 @@ pub fn import_video_with_log(
         ));
     }
     let parsed_log = parse_action_log(log_path, &cfg.import.mapping)?;
+    let ffmpeg_bin = cfg.ffmpeg_bin.as_deref().unwrap_or_else(|| Path::new("ffmpeg"));
+    probe_ffmpeg(ffmpeg_bin)?;
 
     let claim = crate::unfinished::claim(out_dir)?;
     let scratch = ScratchDirGuard::create(claim.dir().join(".folo-ffmpeg-frames"))?;
 
-    let ffmpeg_bin = cfg.ffmpeg_bin.as_deref().unwrap_or_else(|| Path::new("ffmpeg"));
     run_ffmpeg_extract(ffmpeg_bin, video_path, scratch.path(), cfg.import.fps)?;
 
     let frame_paths = collect_image_files(scratch.path())?;
@@ -213,7 +287,7 @@ pub fn import_video_with_log(
 
     let (space, mut all_transitions) = resolve_action_space_and_transitions(
         &[aligned],
-        parsed_log.dim_names.as_deref(),
+        std::slice::from_ref(&parsed_log.dim_names),
         cfg.import.action_space.as_ref(),
         parsed_log.has_rewards,
         parsed_log.has_dones,
@@ -264,7 +338,7 @@ pub fn import_video_with_log(
         claim.dir(),
     )?;
     // Remove extracted scratch frames before removing `.folo-unfinished`.
-    drop(scratch);
+    scratch.finish()?;
     claim.finish()?;
     Ok(report)
 }

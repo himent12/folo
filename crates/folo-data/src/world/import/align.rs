@@ -4,7 +4,96 @@ use crate::error::{DataError, Result};
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::log::{ActionLogMapping, LogRecord, RawAction, TimestampAlignMode};
 use crate::world::types::{ActionSpace, DoneFlag};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Upper bound on inferred discrete action space size when no explicit [`ActionSpace`] is given.
+const MAX_INFERRED_DISCRETE_ACTIONS: u32 = 65_536;
+
+/// Validates that `src_names` and `target_names` contain the exact same set of unique dimension names
+/// and returns `perm` where `perm[dst]` is the source index for `target_names[dst]`.
+pub(crate) fn compute_dim_permutation(
+    src_names: &[String],
+    target_names: &[String],
+) -> std::result::Result<Vec<usize>, String> {
+    if src_names.len() != target_names.len() {
+        return Err(format!(
+            "continuous action dimension names mismatch: got {src_names:?}, expected {target_names:?}"
+        ));
+    }
+    let mut src_pos = HashMap::with_capacity(src_names.len());
+    for (i, name) in src_names.iter().enumerate() {
+        if src_pos.insert(name.as_str(), i).is_some() {
+            return Err(format!("duplicate continuous action dimension name {name:?} in {src_names:?}"));
+        }
+    }
+    let mut perm = Vec::with_capacity(target_names.len());
+    let mut seen_target = HashSet::with_capacity(target_names.len());
+    for name in target_names {
+        if !seen_target.insert(name.as_str()) {
+            return Err(format!("duplicate continuous action dimension name {name:?} in {target_names:?}"));
+        }
+        let Some(&idx) = src_pos.get(name.as_str()) else {
+            return Err(format!(
+                "continuous action dimension names mismatch: got {src_names:?}, expected {target_names:?}"
+            ));
+        };
+        perm.push(idx);
+    }
+    Ok(perm)
+}
+
+/// Validates and reorders a single row's named continuous action into `canonical` dimension order.
+pub(crate) fn align_row_dim_names(
+    canonical: &mut Option<Vec<String>>,
+    action: &mut RawAction,
+    row_names: Option<Vec<String>>,
+) -> std::result::Result<(), String> {
+    let Some(rnames) = row_names else {
+        return Ok(());
+    };
+    if let Some(canon) = canonical.as_deref() {
+        let perm = compute_dim_permutation(&rnames, canon)?;
+        if let RawAction::Vec(vals) = action
+            && perm.iter().enumerate().any(|(dst, &src)| dst != src)
+        {
+            *vals = perm.iter().map(|&src| vals[src]).collect();
+        }
+    } else {
+        let _ = compute_dim_permutation(&rnames, &rnames)?;
+        *canonical = Some(rnames);
+    }
+    Ok(())
+}
+
+fn is_generic_single_action_col(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "action" | "act" | "actions" | "cmd" | "command" | "label")
+}
+
+fn compute_episode_permutations(
+    episode_dim_names: &[Option<Vec<String>>],
+    canonical: Option<&[String]>,
+    dim: usize,
+    allow_generic_1d: bool,
+) -> Result<Vec<Option<Vec<usize>>>> {
+    let Some(canon) = canonical else {
+        return Ok(vec![None; episode_dim_names.len()]);
+    };
+    let mut perms = Vec::with_capacity(episode_dim_names.len());
+    for (ep_idx, ep_names_opt) in episode_dim_names.iter().enumerate() {
+        let Some(ep_names) = ep_names_opt.as_deref() else {
+            perms.push(None);
+            continue;
+        };
+        if allow_generic_1d && dim == 1 && ep_names.len() == 1 && is_generic_single_action_col(&ep_names[0]) {
+            perms.push(None);
+            continue;
+        }
+        let perm = compute_dim_permutation(ep_names, canon)
+            .map_err(|m| DataError::Format(format!("episode #{ep_idx}: {m}")))?;
+        perms.push(Some(perm));
+    }
+    Ok(perms)
+}
 
 /// Aligns log records to `num_frames - 1` transitions using either timestamps (when present and enabled)
 /// or 1:1 transition index alignment.
@@ -74,7 +163,7 @@ pub(crate) fn align_records_to_frames(
 /// Resolves a unified dataset-wide [`ActionSpace`] and builds [`EpisodeTransitions`] for every episode.
 pub(crate) fn resolve_action_space_and_transitions(
     episode_logs: &[Vec<LogRecord>],
-    dim_names: Option<&[String]>,
+    episode_dim_names: &[Option<Vec<String>>],
     explicit_space: Option<&ActionSpace>,
     has_rewards: bool,
     has_dones: bool,
@@ -83,11 +172,17 @@ pub(crate) fn resolve_action_space_and_transitions(
         return Err(DataError::Format("no episodes to import".into()));
     }
 
-    let space = if let Some(s) = explicit_space {
+    let (space, perms) = if let Some(s) = explicit_space {
         s.validate()?;
-        s.clone()
+        let perms = match s {
+            ActionSpace::Continuous { dim, names, .. } if names.len() == *dim => {
+                compute_episode_permutations(episode_dim_names, Some(names.as_slice()), *dim, true)?
+            }
+            _ => vec![None; episode_logs.len()],
+        };
+        (s.clone(), perms)
     } else {
-        infer_action_space(episode_logs, dim_names)?
+        infer_action_space(episode_logs, episode_dim_names)?
     };
 
     let name_to_idx: HashMap<String, u32> = match &space {
@@ -99,6 +194,7 @@ pub(crate) fn resolve_action_space_and_transitions(
 
     let mut all_transitions = Vec::with_capacity(episode_logs.len());
     for (ep_idx, recs) in episode_logs.iter().enumerate() {
+        let ep_perm = perms.get(ep_idx).and_then(|p| p.as_deref());
         let mut actions_discrete =
             if space.is_discrete() { Vec::with_capacity(recs.len()) } else { Vec::new() };
         let mut actions_continuous =
@@ -145,7 +241,7 @@ pub(crate) fn resolve_action_space_and_transitions(
                     actions_discrete.push(idx);
                 }
                 ActionSpace::Continuous { dim, low, high, .. } => {
-                    let vals: Vec<f32> = match &rec.action {
+                    let mut vals: Vec<f32> = match &rec.action {
                         RawAction::Vec(v) => v.clone(),
                         RawAction::Float(v) => vec![*v],
                         RawAction::Int(v) => vec![*v as f32],
@@ -160,6 +256,11 @@ pub(crate) fn resolve_action_space_and_transitions(
                             "episode #{ep_idx} step {step_idx}: continuous action dim {} != expected {dim}",
                             vals.len()
                         )));
+                    }
+                    if let Some(perm) = ep_perm
+                        && perm.iter().enumerate().any(|(dst, &src)| dst != src)
+                    {
+                        vals = perm.iter().map(|&src| vals[src]).collect();
                     }
                     for (d, &v) in vals.iter().enumerate() {
                         if !v.is_finite() {
@@ -189,7 +290,10 @@ pub(crate) fn resolve_action_space_and_transitions(
     Ok((space, all_transitions))
 }
 
-fn infer_action_space(episode_logs: &[Vec<LogRecord>], dim_names: Option<&[String]>) -> Result<ActionSpace> {
+fn infer_action_space(
+    episode_logs: &[Vec<LogRecord>],
+    episode_dim_names: &[Option<Vec<String>>],
+) -> Result<(ActionSpace, Vec<Option<Vec<usize>>>)> {
     let mut has_int = false;
     let mut has_name = false;
     let mut has_float = false;
@@ -247,37 +351,51 @@ fn infer_action_space(episode_logs: &[Vec<LogRecord>], dim_names: Option<&[Strin
                 "cannot mix scalar actions with vector actions across episodes".into(),
             ));
         }
-        return infer_continuous_space(episode_logs, dim, dim_names);
+        let canonical = episode_dim_names.iter().find_map(|d| d.as_deref());
+        let perms = compute_episode_permutations(episode_dim_names, canonical, dim, false)?;
+        let space = infer_continuous_space(episode_logs, &perms, dim, canonical)?;
+        return Ok((space, perms));
     }
     if has_float {
-        return infer_continuous_space(episode_logs, 1, dim_names);
+        let canonical = episode_dim_names.iter().find_map(|d| d.as_deref());
+        let perms = compute_episode_permutations(episode_dim_names, canonical, 1, false)?;
+        let space = infer_continuous_space(episode_logs, &perms, 1, canonical)?;
+        return Ok((space, perms));
     }
     if has_name {
         let names: Vec<String> = seen_names.into_iter().collect();
-        return Ok(ActionSpace::Discrete { names });
+        return Ok((ActionSpace::Discrete { names }, vec![None; episode_logs.len()]));
     }
     if has_int {
-        let count = (max_int as usize)
-            .checked_add(1)
-            .ok_or_else(|| DataError::Format("discrete action count overflow".into()))?;
-        let names = (0..count).map(|i| format!("action_{i}")).collect();
-        return Ok(ActionSpace::Discrete { names });
+        let count = (max_int as u64) + 1;
+        if count > MAX_INFERRED_DISCRETE_ACTIONS as u64 {
+            return Err(DataError::Format(format!(
+                "inferred discrete action count {count} (from max action ID {max_int}) exceeds maximum \
+                 {MAX_INFERRED_DISCRETE_ACTIONS} (provide an explicit ActionSpace if intentional)"
+            )));
+        }
+        let names = (0..count as usize).map(|i| format!("action_{i}")).collect();
+        return Ok((ActionSpace::Discrete { names }, vec![None; episode_logs.len()]));
     }
     Err(DataError::Format("no actions found in imported logs".into()))
 }
 
 fn infer_continuous_space(
     episode_logs: &[Vec<LogRecord>],
+    perms: &[Option<Vec<usize>>],
     dim: usize,
     dim_names: Option<&[String]>,
 ) -> Result<ActionSpace> {
     let mut low = vec![f32::INFINITY; dim];
     let mut high = vec![f32::NEG_INFINITY; dim];
-    for recs in episode_logs {
+    for (ep_idx, recs) in episode_logs.iter().enumerate() {
+        let ep_perm = perms.get(ep_idx).and_then(|p| p.as_deref());
         for rec in recs {
             match &rec.action {
                 RawAction::Vec(v) => {
-                    for (d, &x) in v.iter().enumerate() {
+                    for d in 0..dim {
+                        let src = ep_perm.map_or(d, |p| p[d]);
+                        let x = v[src];
                         if !x.is_finite() {
                             return Err(DataError::Format(format!("non-finite action value {x}")));
                         }

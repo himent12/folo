@@ -13,7 +13,7 @@ use crate::world::manifest::{
 use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
 use crate::world::split::{WorldSplitConfig, split_episode_indices};
 use crate::world::types::ActionSpace;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -26,9 +26,9 @@ pub(crate) struct StagedEpisode {
     pub(crate) meta_json: Option<String>,
 }
 
-/// Validates that all episode IDs are safe path segments and unique across the dataset.
+/// Validates that all episode IDs are safe path segments and unique (case-insensitively) across the dataset.
 pub(crate) fn validate_episode_ids(episodes: &[StagedEpisode]) -> Result<()> {
-    let mut seen = HashSet::with_capacity(episodes.len());
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(episodes.len());
     for ep in episodes {
         if ep.id.is_empty()
             || ep.id == "."
@@ -39,8 +39,18 @@ pub(crate) fn validate_episode_ids(episodes: &[StagedEpisode]) -> Result<()> {
         {
             return Err(DataError::Format(format!("invalid episode id {:?}", ep.id)));
         }
-        if !seen.insert(ep.id.as_str()) {
-            return Err(DataError::Format(format!("duplicate episode id {:?} in imported dataset", ep.id)));
+        let key = ep.id.to_ascii_lowercase();
+        if let Some(prev) = seen.insert(key, ep.id.as_str()) {
+            if prev == ep.id {
+                return Err(DataError::Format(format!(
+                    "duplicate episode id {:?} in imported dataset",
+                    ep.id
+                )));
+            }
+            return Err(DataError::Format(format!(
+                "case-colliding episode ids {:?} and {:?} in imported dataset",
+                prev, ep.id
+            )));
         }
     }
     Ok(())

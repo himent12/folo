@@ -170,8 +170,9 @@ fn is_horizontal_continuous_dim(raw: &str) -> bool {
 ///   `turn_left` <-> `turn_right`, camelCase, kebab-case, and concatenated forms such as `upleft`/`upright`).
 ///   Returns `None` if no directional pairs exist or if a directional action is missing its mirror partner.
 /// - For [`ActionSpace::Continuous`], negates dimensions whose names indicate horizontal/lateral/yaw control
-///   (such as `steer`, `steering`, `dx`, `vx`, `ax`, `yaw`, `turn`, `pan`, `x`, `paddle_vel`).
-///   Returns `None` if no horizontal dimension is recognised.
+///   (such as `steer`, `steering`, `dx`, `vx`, `ax`, `yaw`, `turn`, `pan`, `x`, `paddle_vel`) and whose
+///   declared bounds span zero symmetrically so negation stays in range.
+///   Returns `None` if no eligible horizontal dimension is recognised.
 pub fn infer_flip_action_map(space: &ActionSpace) -> Option<FlipActionMap> {
     match space {
         ActionSpace::Discrete { names } => {
@@ -220,9 +221,17 @@ pub fn infer_flip_action_map(space: &ActionSpace) -> Option<FlipActionMap> {
             }
             Some(FlipActionMap::Discrete { perm })
         }
-        ActionSpace::Continuous { dim, names, .. } => {
-            let count = (*dim).min(names.len());
-            let dims: Vec<usize> = (0..count).filter(|&i| is_horizontal_continuous_dim(&names[i])).collect();
+        ActionSpace::Continuous { dim, names, low, high } => {
+            let count = (*dim).min(names.len()).min(low.len()).min(high.len());
+            let dims: Vec<usize> = (0..count)
+                .filter(|&i| {
+                    is_horizontal_continuous_dim(&names[i])
+                        && low[i] <= 0.0
+                        && high[i] >= 0.0
+                        && -high[i] >= low[i] - 1e-6
+                        && -low[i] <= high[i] + 1e-6
+                })
+                .collect();
             if dims.is_empty() { None } else { Some(FlipActionMap::ContinuousNegate { dims }) }
         }
     }
