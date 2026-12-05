@@ -1523,13 +1523,13 @@ Sending a dataset, world dataset, or weights file to a server that cannot read t
 worker, a server on another machine. An upload is a byte stream cut into parts, so every request is small,
 retryable and independent of proxy limits; the control plane of a cloud run uses exactly this (docs/CLOUD.md).
 
-- `POST /api/uploads` body `{ "kind": "dataset|model|world_dataset", "name", "format"?: "auto|yolo|coco|packed|frames", "fingerprint"?,
+- `POST /api/uploads` body `{ "kind": "dataset|model|world_dataset", "name", "format"?: "auto|yolo|coco", "fingerprint"?,
   "bytes"? }` → `201 { "upload": Upload, "existing": null }`. `fingerprint` (at most 128 characters) names the
   content: when this server already holds a finished upload of that kind with it (and the dataset/world dataset is still
   registered, or the model is still listed), the answer is `200 { "upload": null, "existing": { "dataset": Dataset } }`
   (or `{ "model": Model }` or `{ "world_dataset": WorldDataset }`) and there is nothing to send. `bytes` is an optional stream length accepted on creation
-  (ignored by the server and not returned in `Upload`). `400 invalid_body`: a blank `name`, a `format` with
-  `kind: model`, a longer fingerprint.
+  (ignored by the server and not returned in `Upload`). `400 invalid_body`: a blank `name`, a non-`auto` `format` with
+  `kind: model` or `kind: world_dataset`, a longer fingerprint.
 - `PUT /api/uploads/{id}/parts/{n}` body: the next bytes of the stream (`Content-Type:
   application/octet-stream`, at most `max_part_bytes`, else `413 payload_too_large`) → `Upload`. `n` must be
   `Upload.part`. Sending part `n - 1` again (a retry after a lost answer) is accepted when it has the length of the
