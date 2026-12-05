@@ -1,6 +1,7 @@
 //! Integration tests for [`RolloutStep::done_prob`] and terminal-aligned evaluation probes in
 //! [`WorldEvaluator::evaluate_dataset`].
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use folo_core::{DType, Tensor};
@@ -211,7 +212,19 @@ fn rollout_step_done_prob_matches_stable_softmax_and_handles_extremes() {
     let expected_f16 = (1.0 / (1.0 + (-2.0f64).exp())) as f32;
     assert!((f16_p - expected_f16).abs() < 1e-3, "f16 prob {f16_p} vs {expected_f16}");
 
-    // Indeterminate logits (NaN or matching-sign infinities) return an error rather than NaN.
+    // Tiny positive margin rounds to 0.5 in f32 `done_prob()`, while `done()` still preserves
+    // direct comparison (`done > running` -> `Terminated`).
+    let tiny_step = make_step_with_done_logits(Some(Tensor::from_slice(&[0.0f32, 1e-10], [1, 2]).unwrap()));
+    assert_eq!(tiny_step.done().unwrap(), Some(DoneFlag::Terminated));
+    assert!((tiny_step.done_prob().unwrap().unwrap() - 0.5).abs() < 1e-6);
+    assert!(
+        (RolloutStep::done_prob_from_logits(1000.0, 1002.0).unwrap()
+            - (1.0 / (1.0 + (-2.0f64).exp())) as f32)
+            .abs()
+            < 1e-6
+    );
+
+    // Indeterminate logits (NaN or matching-sign infinities) fail cleanly in BOTH `done()` and `done_prob()`.
     for bad in [
         [f32::NAN, 0.0],
         [0.0, f32::NAN],
@@ -219,7 +232,9 @@ fn rollout_step_done_prob_matches_stable_softmax_and_handles_extremes() {
         [f32::NEG_INFINITY, f32::NEG_INFINITY],
     ] {
         let step = make_step_with_done_logits(Some(Tensor::from_slice(&bad, [1, 2]).unwrap()));
-        assert!(step.done_prob().is_err(), "expected error for indeterminate logits {bad:?}");
+        assert!(step.done().is_err(), "expected done() error for indeterminate logits {bad:?}");
+        assert!(step.done_prob().is_err(), "expected done_prob() error for indeterminate logits {bad:?}");
+        assert!(RolloutStep::done_prob_from_logits(bad[0], bad[1]).is_err());
     }
 
     // Wrong tensor lengths fail cleanly.
@@ -385,4 +400,216 @@ fn evaluate_dataset_terminal_probe_dedups_overlap_and_respects_done_f1_semantics
     let res_early = WorldEvaluator::evaluate_dataset(&mut eng_early, &ds_early, &cfg).unwrap();
     assert_eq!(res_early.report.done_f1, Some(1.0));
     assert_eq!(eng_early.model().calls.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn evaluate_dataset_terminal_probe_verifies_action_history_memory_reset_boundaries_and_validation() {
+    // 1. Action-history + recurrent memory verification across both `term_t == initial_end_t`
+    //    (exact boundary `probe_ctx_start == 1`) and `ctx_len == 1`.
+    struct ActionMemoryModel {
+        cfg: WorldModelConfig,
+        /// Recorded `(k, action_history_vec, incoming_memory_val)` per step.
+        seen: Mutex<Vec<(usize, Vec<u32>, f32)>>,
+        pred_done_at: Vec<usize>,
+        nan_done_at: Option<usize>,
+    }
+    impl Module for ActionMemoryModel {}
+    impl WorldModel for ActionMemoryModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn supports_action_history(&self) -> bool {
+            true
+        }
+        fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+            (self.cfg.memory_channels > 0).then_some([
+                batch,
+                self.cfg.memory_channels,
+                latent_hw[0] / 8,
+                latent_hw[1] / 8,
+            ])
+        }
+        fn predict_velocity(
+            &self,
+            _x: &Tensor,
+            _c: &Tensor,
+            _t: &Tensor,
+            _tau: &Tensor,
+            _a: &Tensor,
+        ) -> folo_world::Result<VelocityOutput> {
+            unreachable!("RolloutEngine uses predict_velocity_with_memory")
+        }
+        fn predict_velocity_with_memory(
+            &self,
+            x_t: &Tensor,
+            context: &Tensor,
+            _t: &Tensor,
+            _tau: &Tensor,
+            action: &Tensor,
+            memory: Option<&Tensor>,
+        ) -> folo_world::Result<VelocityOutput> {
+            let c_last = context.narrow(1, 3 * (self.cfg.context_len - 1), 3)?;
+            let k = ((c_last.to_vec::<f32>()?[0] + 1.0) * 127.5).round().clamp(0.0, 255.0) as usize;
+            let act_vals = action.to_vec::<u32>()?;
+            let mem_val = match memory {
+                Some(m) => m.to_vec::<f32>()?[0],
+                None => 0.0,
+            };
+            self.seen.lock().unwrap().push((k, act_vals, mem_val));
+
+            let hw = 16 * 16;
+            let next_r = (k + 1).min(255) as f32 / 127.5 - 1.0;
+            let mut target = vec![-1.0f32; 3 * hw];
+            for px in &mut target[..hw] {
+                *px = next_r;
+            }
+            let velocity = Tensor::from_vec(target, [1, 3, 16, 16])?.sub(x_t)?;
+            let logits = if self.nan_done_at == Some(k) {
+                [0.0f32, f32::NAN]
+            } else if self.pred_done_at.contains(&k) {
+                [-4.0f32, 4.0]
+            } else {
+                [4.0f32, -4.0]
+            };
+            let memory_out = memory
+                .map(|m| Tensor::full_with(m.dims(), f64::from(mem_val + 1.0), m.dtype(), m.device()))
+                .transpose()?;
+            Ok(VelocityOutput {
+                velocity,
+                reward: Some(Tensor::from_slice(&[0.0f32], [1, 1])?),
+                done_logits: Some(Tensor::from_slice(&logits, [1, 2])?),
+                memory_out,
+            })
+        }
+    }
+
+    // Episode with n=8 frames (transitions 0..7), ctx_len=2, horizon=4 -> initial scores `1..=4`
+    // (`initial_end_t = 5`). Set `term_t = 5 == initial_end_t` so `probe_ctx_start = 1`, `probe_first_t = 2`.
+    // Use distinct actions `[0, 1, 2, 3, 1, 2, 3]` so any action-index off-by-one is caught.
+    let actions = vec![0u32, 1, 2, 3, 1, 2, 3];
+    let mut dones = vec![DoneFlag::Running; 7];
+    dones[5] = DoneFlag::Terminated;
+    let ds_boundary = InMemoryWorldDataset {
+        split: Split::Val,
+        action_space: ActionSpace::Discrete {
+            names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()],
+        },
+        fps: 15.0,
+        resolution: [16, 16],
+        has_rewards: false,
+        has_dones: true,
+        episodes: vec![InMemoryEpisode {
+            id: "ep_boundary".into(),
+            frames: (0..8).map(|k| solid_red_frame(k as u8)).collect(),
+            transitions: EpisodeTransitions {
+                actions_discrete: actions.clone(),
+                actions_continuous: Vec::new(),
+                // Intentionally empty `Some(vec![])` while `has_rewards == false` to verify safe gating.
+                rewards: Some(Vec::new()),
+                dones: Some(dones),
+            },
+            meta_json: None,
+        }],
+    };
+    let mut cfg_mem = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_reward_done(true);
+    cfg_mem.memory_channels = 4;
+    let model = ActionMemoryModel {
+        cfg: cfg_mem,
+        seen: Mutex::new(Vec::new()),
+        pred_done_at: vec![5],
+        nan_done_at: None,
+    };
+    let mut eval_no_acs = eval_cfg(4);
+    eval_no_acs.counterfactual_pairs = 0;
+    let mut eng = RolloutEngine::new(model, eval_no_acs.sample, 7).unwrap();
+    let res = WorldEvaluator::evaluate_dataset(&mut eng, &ds_boundary, &eval_no_acs).unwrap();
+    assert_eq!(res.report.done_f1, Some(1.0));
+
+    let seen = eng.model().seen.lock().unwrap();
+    // 4 initial steps (`t=1..=4`) + 4 probe steps (`t=2..=5`).
+    assert_eq!(seen.len(), 8);
+    // Probe steps (`4..8`) must start with zeroed recurrent memory (`mem_val == 0.0`) and exact action histories:
+    // probe ctx_start=1 -> ctx_actions=[actions[1]]=[1], then rollout t=2,3,4,5 with actions [2,3,1,2].
+    let expected_probe: &[(usize, &[u32], f32)] =
+        &[(2, &[1, 2], 0.0), (3, &[2, 3], 1.0), (4, &[3, 1], 2.0), (5, &[1, 2], 3.0)];
+    for (idx, &(exp_k, exp_hist, exp_mem)) in expected_probe.iter().enumerate() {
+        let (k, ref hist, mem) = seen[4 + idx];
+        assert_eq!(k, exp_k, "probe step {idx} frame index");
+        assert_eq!(hist.as_slice(), exp_hist, "probe step {idx} action history");
+        assert_eq!(mem, exp_mem, "probe step {idx} recurrent memory state");
+    }
+
+    // 2. `ctx_len == 1`, `horizon == 1`, `n == 3`, `term_t == 1 == initial_end_t`.
+    let cfg_c1 = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        1,
+        WorldActionConfig::Discrete { num_actions: 2 },
+    )
+    .with_reward_done(true);
+    let ds_c1 = make_phase_dataset(3, Some(vec![DoneFlag::Running, DoneFlag::Terminated]), None);
+    let mut eng_c1 = RolloutEngine::new(
+        PhaseWorldModel::new(1, true, true, false, vec![1], 0.0),
+        SampleConfig::new(OdeSolver::Euler, 1),
+        7,
+    )
+    .unwrap();
+    assert_eq!(eng_c1.model().config().context_len, cfg_c1.context_len);
+    let res_c1 = WorldEvaluator::evaluate_dataset(&mut eng_c1, &ds_c1, &eval_cfg(1)).unwrap();
+    assert_eq!(res_c1.report.done_f1, Some(1.0));
+
+    // 3. Non-finite ground-truth reward at late terminal invalidates `reward_mae` to `None`.
+    let mut nan_dones = vec![DoneFlag::Running; 9];
+    nan_dones[7] = DoneFlag::Terminated;
+    let mut nan_rewards = vec![0.0f32; 9];
+    nan_rewards[7] = f32::NAN;
+    let ds_nan_rew = make_phase_dataset(10, Some(nan_dones), Some(nan_rewards));
+    let mut eng_nan_rew =
+        RolloutEngine::new(PhaseWorldModel::new(2, true, true, true, vec![7], 0.0), eval_no_acs.sample, 7)
+            .unwrap();
+    let res_nan_rew = WorldEvaluator::evaluate_dataset(&mut eng_nan_rew, &ds_nan_rew, &eval_no_acs).unwrap();
+    assert_eq!(res_nan_rew.report.done_f1, Some(1.0));
+    assert_eq!(res_nan_rew.report.reward_mae, None);
+
+    // 4. Indeterminate `done_logits` (`[0.0, NaN]`) during eval invalidates `done_f1` to `None`
+    //    instead of silently classifying as `Running` and scoring `done_f1 = 1.0`.
+    let mut cfg_nan_done = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_reward_done(true);
+    cfg_nan_done.memory_channels = 0;
+    let model_nan_done = ActionMemoryModel {
+        cfg: cfg_nan_done,
+        seen: Mutex::new(Vec::new()),
+        pred_done_at: vec![5],
+        nan_done_at: Some(2),
+    };
+    let mut eng_nan_done = RolloutEngine::new(model_nan_done, eval_no_acs.sample, 7).unwrap();
+    let res_nan_done =
+        WorldEvaluator::evaluate_dataset(&mut eng_nan_done, &ds_boundary, &eval_no_acs).unwrap();
+    assert_eq!(res_nan_done.report.done_f1, None);
+
+    // 5. Partial transition buffers return `WorldError::Invalid` naming the episode instead of panicking.
+    let mut ds_short_rew = make_phase_dataset(10, Some(vec![DoneFlag::Running; 9]), Some(vec![0.0; 5]));
+    ds_short_rew.episodes[0].id = "short_rew_ep".into();
+    let mut eng_short =
+        RolloutEngine::new(PhaseWorldModel::new(2, true, true, true, vec![], 0.0), eval_no_acs.sample, 7)
+            .unwrap();
+    let err = WorldEvaluator::evaluate_dataset(&mut eng_short, &ds_short_rew, &eval_no_acs).unwrap_err();
+    assert!(err.to_string().contains("short_rew_ep"), "unexpected error: {err}");
+
+    let mut ds_short_act = make_phase_dataset(10, None, None);
+    ds_short_act.episodes[0].id = "short_act_ep".into();
+    ds_short_act.episodes[0].transitions.actions_discrete.truncate(4);
+    let err_act = WorldEvaluator::evaluate_dataset(&mut eng_short, &ds_short_act, &eval_no_acs).unwrap_err();
+    assert!(err_act.to_string().contains("short_act_ep"), "unexpected error: {err_act}");
 }

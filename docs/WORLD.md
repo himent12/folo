@@ -231,8 +231,8 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   `action_history`, and optional `memory` tensors, step count, and Philox counter; `fork_state()` and
   `restore_state()` are O(1) with zero GPU copies (with strict shape/dtype/device validation on restore).
   Each returned `RolloutStep` exposes `frame_image()` / `frame_image_checked()`, `reward()`, `done()` (hard
-  argmax `DoneFlag`), and numerically stable `done_prob()` (2-class softmax `P(terminated)` in `[0.0, 1.0]`
-  for MPC/tree-search planners).
+  argmax `DoneFlag`), and numerically stable `done_prob()` / `RolloutStep::done_prob_from_logits()` (2-class
+  softmax `P(terminated)` in `[0.0, 1.0]` for MPC/tree-search planners and async WebGPU readback).
 
 ## `.folo` world format (`TaskKind::World`)
 
@@ -261,9 +261,10 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
 `step_ms`, `fps`, optional `reward_mae` & `done_f1`) plus entity tracking metrics. On held-out datasets
 with termination labels (`ds.has_dones()`), episodes whose first natural `DoneFlag::Terminated` transition
 occurs past the initial `0..context_len + horizon` rollout window also run a dedicated terminal-aligned
-`horizon`-step probe rollout ending on that transition so `done_f1` and `reward_mae` capture late-episode
-terminations without altering horizon visual metrics or double-counting overlapping transitions; when no
-natural terminations occur or are predicted, `done_f1` is reported as `None`.
+`horizon`-step probe rollout ending on that transition (cold-starting recurrent memory at zero for stateful
+models, matching truncated BPTT windows) so `done_f1` and `reward_mae` capture late-episode terminations
+without altering horizon visual metrics or double-counting overlapping transitions; when no natural
+terminations occur or are predicted, `done_f1` is reported as `None`.
 
 For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `folo_bench::world::WorldEntry`
 (as shown in [examples/world-arena/main.rs](../examples/world-arena/main.rs) and
