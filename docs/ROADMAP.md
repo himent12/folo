@@ -95,12 +95,16 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   `SpatialCodec` (`4×`/`8×` downsample) and `LatentFlowWorldModel` for 256×256 real-time latent rollouts at **294.4 FPS**
   F32 1-step Euler / **245.4 FPS** F16 with `30/30` `ForwardPlans` replays (#949); opt-in ConvGRU `SpatialMemoryCell`,
   truncated BPTT (`bptt_steps`), and O(1) `RolloutState` memory (+11.08 dB delayed-cue recall across 6 neutral frames,
-  +0.095 ms overhead at `mem=64`; #950); and `WORLD_FORMAT_SPEC = 3` multi-scale `RewardDoneHead`, zero-anchored
-  Charbonnier L1 + spatial-gradient edge flow loss, `terminal_oversample`, and single-step Self-Forcing (#951). On RTX
-  4080 SUPER (64×64, `ctx = 4`, 16 held-out val episodes), `folo-world-n` 1-step Euler reaches **40.08 dB** 1-step /
-  **25.38 dB** mean 16-step PSNR (`0.9944` / `0.8816` SSIM) on `arena64` and **50.46 dB** 1-step / **35.79 dB** mean
-  16-step PSNR (`0.9986` / `0.9750` SSIM, **0.0245** val reward MAE, **0.800** 40-step env `done_f1`) on `breakout64`
-  at **672.1 FPS** F16 (`ForwardPlans`), surpassing official DIAMOND-Atari and DreamerV3 baselines (docs/WORLD.md)
+  +0.095 ms F32 1-step Euler overhead at `mem=64`; #950); and `WORLD_FORMAT_SPEC = 3` multi-scale `RewardDoneHead`,
+  zero-anchored Charbonnier L1 + spatial-gradient edge flow loss, `terminal_oversample`, and single-step Self-Forcing
+  (#951). On RTX 4080 SUPER (64×64, `ctx = 4`, 16 held-out val episodes), `folo-world-n` 1-step Euler reaches
+  **40.08 dB** 1-step / **25.38 dB** mean 16-step PSNR (`0.9944` / `0.8816` SSIM, `0.0476` val reward MAE) on `arena64`
+  and **50.46 dB** 1-step / **35.79 dB** mean 16-step PSNR (`0.9986` / `0.9750` SSIM, **0.0245** val reward MAE,
+  **0.800** 40-step env `done_f1`) on `breakout64` (separate `cargo bench --bench rollout` F16 `ForwardPlans`
+  microbenchmark without reward/done heads: 648.6–672.1 FPS), leading official DIAMOND-Atari on 1-step & mean 16-step
+  PSNR and 1-step SSIM on both environments (DIAMOND leads mean 16-step `breakout64` SSIM `0.9825` vs `0.9750`) and
+  leading the `NM512/dreamerv3-torch` PyTorch reproduction on PSNR, SSIM, and `breakout64` reward MAE (`dreamerv3-torch`
+  edges `arena64` reward MAE `0.0473` vs `0.0476`; docs/WORLD.md)
 
 ## M5 — polish
 - [x] README showcase, QUICKSTART, screenshots, llms.txt (#71)

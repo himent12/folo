@@ -268,17 +268,19 @@ achieving 30/30 plan replays including the device-resident action-history ring s
 
 Measured on the same 16 held-out 64×64 validation episodes (`context_len = 4`, 16-step autoregressive
 rollout) on **NVIDIA GeForce RTX 4080 SUPER**, comparing `folo-world-n` (`spec = 3`, 5.9M params, trained
-with `--amp --reward --done`; `1.488 ms/step` = **672.1 FPS** F16 1-step Euler with `ForwardPlans`)
-against official **DIAMOND-Atari** (`eloialonso/diamond`, 4.4M params, 3-step EDM) and **DreamerV3**
-(`NM512/dreamerv3-torch`, 15.7M params, RSSM) trained on the exact same `.fep` splits:
+with `--amp --reward --done`; evaluated at ~438–442 FPS F32 with reward/done heads, while the separate
+`cargo bench -p folo-world --bench rollout` F16 `ForwardPlans` microbenchmark on `predict_reward_done = false`
+measured `1.542 ms/step` = 648.6 FPS in #948 and `1.488 ms/step` = 672.1 FPS in #951) against official
+**DIAMOND-Atari** (`eloialonso/diamond`, 4.4M params, 3-step EDM) and the third-party PyTorch **DreamerV3**
+reproduction (`NM512/dreamerv3-torch`, 15.7M params, RSSM) trained on the exact same `.fep` splits:
 
 | benchmark & model | solver / steps | 1-step PSNR | mean 16-step PSNR | 1-step SSIM | mean 16-step SSIM | val reward MAE | 40-step env `done_f1` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `arena64` — DreamerV3 (15.7M) | RSSM | 18.84 dB | 18.72 dB | 0.6909 | 0.6961 | 0.0473 | — |
+| `arena64` — `dreamerv3-torch` (15.7M) | RSSM | 18.84 dB | 18.72 dB | 0.6909 | 0.6961 | **0.0473** | — |
 | `arena64` — DIAMOND-Atari (4.4M) | 3-step EDM | 39.00 dB | 23.42 dB | 0.9915 | 0.8650 | — | — |
 | `arena64` — **`folo-world-n` (5.9M)** | 3-step Euler | 38.74 dB | 23.51 dB | 0.9935 | 0.8654 | 0.0510 | — |
-| `arena64` — **`folo-world-n` (5.9M)** | **1-step Euler** | **40.08 dB** | **25.38 dB** | **0.9944** | **0.8816** | **0.0476** | — |
-| `breakout64` — DreamerV3 (15.7M) | RSSM | 27.03 dB | 25.08 dB | 0.9293 | 0.9194 | 0.0634 | — |
+| `arena64` — **`folo-world-n` (5.9M)** | **1-step Euler** | **40.08 dB** | **25.38 dB** | **0.9944** | **0.8816** | 0.0476 | — |
+| `breakout64` — `dreamerv3-torch` (15.7M) | RSSM | 27.03 dB | 25.08 dB | 0.9293 | 0.9194 | 0.0634 | — |
 | `breakout64` — DIAMOND-Atari (4.4M) | 3-step EDM | 47.78 dB | 34.94 dB | 0.9964 | **0.9825** | — | — |
 | `breakout64` — **`folo-world-n` (5.9M)** | 3-step Euler | 49.13 dB | 33.59 dB | **0.9986** | 0.9719 | 0.0308 | 0.737 |
 | `breakout64` — **`folo-world-n` (5.9M)** | **1-step Euler** | **50.46 dB** | **35.79 dB** | **0.9986** | 0.9750 | **0.0245** | **0.800** |
