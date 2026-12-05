@@ -1,15 +1,18 @@
 //! Pure-Rust in-browser world-model runtime behind `FoloWorld`, free of `wasm-bindgen` types so native tests
 //! can verify CPU and GPU parity directly.
 //!
-//! [`WorldRuntime::load`] parses a `.folo` (`TaskKind::World`) file via
-//! [`folo_world::load_world_weights_from_bytes`], selects WebGPU or CPU (`auto` probes WebGPU with a 1-step
-//! Euler pass and falls back to CPU on failure), optionally casts to `f16` on WebGPU when `shader-f16` is
-//! available, and wraps the model in [`RolloutEngine<FlowWorldModel>`].
+//! [`WorldRuntime::load`] parses a pixel-space `.folo` (`TaskKind::World`) file via
+//! [`folo_world::load_world_weights_from_bytes`], while [`WorldRuntime::load_with_vae`] pairs a latent-space
+//! `.folo` world model with a `.folo` (`folo.task = "world-vae"`) [`folo_world::WorldVae`] via
+//! [`folo_world::load_world_vae_from_bytes`] and [`folo_world::LatentFlowWorldModel`]. Both paths select
+//! WebGPU or CPU (`auto` probes WebGPU with a 1-step Euler pass and falls back to CPU on failure) and
+//! optionally cast to `f16` on WebGPU when `shader-f16` is available.
 //!
 //! On WebGPU, frame / reward / done tensors are downloaded asynchronously through [`folo_gpu::download_async`]
 //! and [`folo_gpu::download_many_async`] (never blocking the browser thread), and planar `[-1, 1]` `f32`
 //! frames are packed into tight RGBA `[R, G, B, 255]` bytes ready for HTML5 `<canvas>` `ImageData`.
 
+mod engine;
 mod options;
 
 use std::cell::RefCell;
@@ -19,12 +22,13 @@ use folo_core::{DType, Tensor, no_grad};
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace, EnvConfig, Environment, ResizeMode, create_env, resize_frame};
 use folo_gpu::GpuContext;
-use folo_nn::Module;
 use folo_world::{
-    FlowWorldModel, OdeSolver, RolloutEngine, RolloutState, RolloutStep, SampleConfig, WorldActionConfig,
-    WorldModel, WorldWeightsMeta, load_world_weights_from_bytes, symexp_f32,
+    LatentFlowWorldModel, OdeSolver, RolloutEngine, RolloutState, RolloutStep, SampleConfig,
+    WorldActionConfig, WorldModel, WorldWeightsMeta, load_world_vae_from_bytes,
+    load_world_weights_from_bytes, symexp_f32,
 };
 
+use self::engine::WorldEngine;
 use crate::detector::{Backend, BackendChoice, Instant, err, ms, rgba_to_image};
 
 pub use options::{
@@ -44,7 +48,7 @@ struct WorldSnapshot {
 }
 
 struct WorldInner {
-    engine: RolloutEngine<FlowWorldModel>,
+    engine: WorldEngine,
     shadow_env: Option<Box<dyn Environment>>,
     shadow_env_id: Option<String>,
     snapshots: BTreeMap<u32, WorldSnapshot>,
@@ -68,7 +72,8 @@ impl Drop for StepTxnGuard<'_> {
     }
 }
 
-/// Stateful autoregressive world-model runtime over [`RolloutEngine<FlowWorldModel>`].
+/// Stateful autoregressive world-model runtime over pixel-space (`RolloutEngine<FlowWorldModel>`) or
+/// VAE latent-space (`RolloutEngine<LatentFlowWorldModel>`) models.
 ///
 /// Uses internal `RefCell` mutability and drops all borrows before `.await`ing GPU readbacks, matching
 /// [`crate::Detector`] so JS async methods never panic on overlapping or re-entrant calls.
@@ -86,33 +91,68 @@ pub struct WorldRuntime {
 }
 
 impl WorldRuntime {
-    /// Parse `.folo` (`TaskKind::World`) bytes, place [`FlowWorldModel`] on WebGPU or CPU, and construct a
-    /// ready-to-step [`WorldRuntime`].
+    /// Parse a pixel-space `.folo` (`TaskKind::World`) file, place [`folo_world::FlowWorldModel`] on WebGPU
+    /// or CPU, and construct a ready-to-step [`WorldRuntime`].
+    ///
+    /// Rejects latent-space world models (`latent_space = true`) with a clear error instructing the caller
+    /// to supply paired [`folo_world::WorldVae`] weights via [`Self::load_with_vae`].
     pub async fn load(bytes: Vec<u8>, opts: WorldLoadOptions) -> Result<Self, String> {
         opts.validate()?;
         let fallback_bytes = (opts.backend == BackendChoice::Auto).then(|| bytes.clone());
         let (model, meta) = load_world_weights_from_bytes(bytes).map_err(err)?;
+        if model.config().latent_space {
+            return Err(
+                "this world model operates in latent space (latent_space=true) and requires paired WorldVae weights; call load_with_vae (JS: FoloWorld.loadWithVae) with both model and VAE .folo bytes"
+                    .into(),
+            );
+        }
 
         let mut fallback = None;
         if opts.backend != BackendChoice::Cpu {
-            match Self::load_gpu(model, meta, &opts).await {
+            match Self::load_gpu_model(model, meta, &opts, WorldEngine::pixel).await {
                 Ok(rt) => return Ok(rt),
                 Err(e) if opts.backend == BackendChoice::Auto => fallback = Some(e),
                 Err(e) => return Err(format!("WebGPU backend unavailable: {e}")),
             }
             let raw = fallback_bytes.expect("fallback bytes preserved for Auto backend");
             let (cpu_model, cpu_meta) = load_world_weights_from_bytes(raw).map_err(err)?;
-            return Self::build_cpu(cpu_model, cpu_meta, &opts, fallback);
+            return Self::build_cpu_model(cpu_model, cpu_meta, &opts, fallback, WorldEngine::pixel);
         }
 
-        Self::build_cpu(model, meta, &opts, fallback)
+        Self::build_cpu_model(model, meta, &opts, fallback, WorldEngine::pixel)
     }
 
-    fn build_cpu(
-        model: FlowWorldModel,
+    /// Parse a latent-space `.folo` (`TaskKind::World`) model paired with a `.folo` (`folo.task = "world-vae"`)
+    /// [`folo_world::WorldVae`], move both flow backbone and VAE together onto WebGPU or CPU, and construct
+    /// a ready-to-step [`WorldRuntime`].
+    pub async fn load_with_vae(
+        model_bytes: &[u8],
+        vae_bytes: &[u8],
+        opts: WorldLoadOptions,
+    ) -> Result<Self, String> {
+        opts.validate()?;
+        let (model, meta) = load_latent_pair(model_bytes, vae_bytes)?;
+
+        let mut fallback = None;
+        if opts.backend != BackendChoice::Cpu {
+            match Self::load_gpu_model(model, meta, &opts, WorldEngine::latent).await {
+                Ok(rt) => return Ok(rt),
+                Err(e) if opts.backend == BackendChoice::Auto => fallback = Some(e),
+                Err(e) => return Err(format!("WebGPU backend unavailable: {e}")),
+            }
+            let (cpu_model, cpu_meta) = load_latent_pair(model_bytes, vae_bytes)?;
+            return Self::build_cpu_model(cpu_model, cpu_meta, &opts, fallback, WorldEngine::latent);
+        }
+
+        Self::build_cpu_model(model, meta, &opts, fallback, WorldEngine::latent)
+    }
+
+    fn build_cpu_model<W: WorldModel>(
+        model: W,
         meta: WorldWeightsMeta,
         opts: &WorldLoadOptions,
         fallback: Option<String>,
+        wrap: fn(RolloutEngine<W>) -> WorldEngine,
     ) -> Result<Self, String> {
         let precision_fallback = (opts.precision == WorldPrecisionChoice::F16)
             .then(|| "f16 inference requires GPU with shader-f16; running in f32".to_string());
@@ -123,7 +163,7 @@ impl WorldRuntime {
         let params = model.num_parameters();
         let engine = RolloutEngine::new(model, sample_cfg, seed).map_err(err)?;
         Ok(Self::from_parts(
-            engine,
+            wrap(engine),
             Backend::Cpu,
             WorldPrecision::F32,
             None,
@@ -136,10 +176,11 @@ impl WorldRuntime {
         ))
     }
 
-    async fn load_gpu(
-        mut model: FlowWorldModel,
+    async fn load_gpu_model<W: WorldModel>(
+        mut model: W,
         meta: WorldWeightsMeta,
         opts: &WorldLoadOptions,
+        wrap: fn(RolloutEngine<W>) -> WorldEngine,
     ) -> Result<Self, String> {
         let device = folo_gpu::init_async().await.map_err(err)?;
         let ctx = GpuContext::shared().map_err(err)?;
@@ -176,7 +217,7 @@ impl WorldRuntime {
         engine.restore_state(saved).map_err(err)?;
 
         Ok(Self::from_parts(
-            engine,
+            wrap(engine),
             Backend::Webgpu,
             precision,
             Some(ctx),
@@ -191,7 +232,7 @@ impl WorldRuntime {
 
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
-        engine: RolloutEngine<FlowWorldModel>,
+        engine: WorldEngine,
         backend: Backend,
         precision: WorldPrecision,
         gpu: Option<GpuContext>,
@@ -242,13 +283,15 @@ impl WorldRuntime {
     /// Model architecture, action space, backend, precision, and runtime diagnostics.
     pub fn info(&self) -> WorldInfo {
         let inner = self.inner.borrow();
-        let cfg = inner.engine.model().config();
+        let cfg = inner.engine.config();
         let sc = inner.engine.sample_config();
         WorldInfo {
             arch: cfg.scale.as_str().to_string(),
             width: cfg.image_size[0],
             height: cfg.image_size[1],
             context_frames: cfg.context_len,
+            latent_space: cfg.latent_space,
+            memory_channels: cfg.memory_channels,
             default_solver: sc.solver,
             default_denoise_steps: sc.num_steps as u32,
             action_space: self.action_space.clone(),
@@ -257,7 +300,7 @@ impl WorldRuntime {
             params: self.params,
             backend: self.backend,
             precision: self.precision,
-            device: inner.engine.model().device().to_string(),
+            device: inner.engine.device().to_string(),
             adapter: self.gpu.as_ref().map(|g| g.summary().name.clone()).filter(|n| !n.is_empty()),
             fallback: self.fallback.clone(),
             precision_fallback: self.precision_fallback.clone(),
@@ -298,7 +341,7 @@ impl WorldRuntime {
         if frames_rgba.is_empty() {
             return Err("reset_rgba: frames cannot be empty".into());
         }
-        let target_size = self.inner.borrow().engine.model().config().image_size;
+        let target_size = self.inner.borrow().engine.config().image_size;
         let mut images = Vec::with_capacity(frames_rgba.len());
         for frame in frames_rgba {
             let rgb = rgba_to_image(frame, width, height)?;
@@ -326,7 +369,7 @@ impl WorldRuntime {
     pub fn reset_env(&self, env_id: &str, seed: u64) -> Result<Vec<u8>, String> {
         let (target_size, model_action) = {
             let inner = self.inner.borrow();
-            let cfg = inner.engine.model().config();
+            let cfg = inner.engine.config();
             (cfg.image_size, cfg.action.clone())
         };
         let env_res = [target_size[0].max(32), target_size[1].max(32)];
@@ -414,12 +457,8 @@ impl WorldRuntime {
                 );
             }
             let sample_cfg = opts.apply_to(inner.engine.sample_config())?;
-            validate_step_action(
-                &action,
-                &inner.engine.model().config().action,
-                inner.shadow_env.as_deref(),
-            )?;
-            let [w, h] = inner.engine.model().config().image_size;
+            validate_step_action(&action, &inner.engine.config().action, inner.shadow_env.as_deref())?;
+            let [w, h] = inner.engine.config().image_size;
             let prev_state = inner.engine.fork_state();
             let step_out = inner.engine.step_with_config(&action, &sample_cfg).map_err(err)?;
             // Stage the next model state and immediately restore `prev_state` before any fallible prep
@@ -548,6 +587,22 @@ impl WorldRuntime {
     pub fn drop_snapshot(&self, handle: u32) {
         self.inner.borrow_mut().snapshots.remove(&handle);
     }
+}
+
+fn load_latent_pair(
+    model_bytes: &[u8],
+    vae_bytes: &[u8],
+) -> Result<(LatentFlowWorldModel, WorldWeightsMeta), String> {
+    let (flow, meta) = load_world_weights_from_bytes(model_bytes.to_vec()).map_err(err)?;
+    if !flow.config().latent_space {
+        return Err(
+            "load_with_vae: world model is pixel-space (latent_space=false); load it with load() instead of load_with_vae()"
+                .into(),
+        );
+    }
+    let (vae, _vae_meta) = load_world_vae_from_bytes(vae_bytes.to_vec()).map_err(err)?;
+    let latent = LatentFlowWorldModel::new(flow, vae).map_err(err)?;
+    Ok((latent, meta))
 }
 
 fn validate_step_action(
@@ -715,6 +770,8 @@ pub(crate) fn rgb_image_to_rgba(img: &Image) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use folo_world::FlowWorldModel;
+
     use super::*;
 
     #[test]

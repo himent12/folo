@@ -8,14 +8,16 @@ use wasm_bindgen::prelude::*;
 
 use crate::js_util::{
     byte_view, bytes_of, is_js_array, js_err, parse_dim, parse_optional_seed,
-    parse_required_world_step_options, parse_u32_handle, parse_world_load_options, parse_world_step_options,
-    to_js,
+    parse_required_world_step_options, parse_u32_handle, parse_world_load_options_with_vae,
+    parse_world_step_options, to_js,
 };
 use crate::world::{WorldRuntime, WorldStepOutput};
 
 /// An interactive action-conditioned FOLO world model (`folo-world-*`) loaded from `.folo` bytes.
 ///
-/// Create with `FoloWorld.load(bytes, options?)`; call `free()` to release wasm and WebGPU buffers.
+/// Create with `FoloWorld.load(bytes, options?)` for pixel-space models (or with `options.vaeBytes`), or
+/// `FoloWorld.loadWithVae(modelBytes, vaeBytes, options?)` for VAE latent-space models; call `free()` to
+/// release wasm and WebGPU buffers.
 #[wasm_bindgen]
 pub struct FoloWorld {
     inner: Rc<WorldRuntime>,
@@ -24,12 +26,32 @@ pub struct FoloWorld {
 #[wasm_bindgen]
 impl FoloWorld {
     /// Load a `.folo` (`folo.task = "world"`) file (`Uint8Array` or `ArrayBuffer`) onto WebGPU or the CPU.
+    /// When `options.vaeBytes` is provided, loads a latent-space model paired with that `world-vae` `.folo`.
     /// (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub async fn load(bytes: JsValue, options_: Option<JsValue>) -> Result<FoloWorld, JsValue> {
         let bytes = bytes_of(&bytes, "load")?;
-        let opts = parse_world_load_options(options_.as_ref())?;
-        let rt = WorldRuntime::load(bytes, opts).await.map_err(js_err)?;
+        let (opts, vae_bytes) = parse_world_load_options_with_vae(options_.as_ref(), true)?;
+        let rt = match vae_bytes {
+            Some(vae) => WorldRuntime::load_with_vae(&bytes, &vae, opts).await.map_err(js_err)?,
+            None => WorldRuntime::load(bytes, opts).await.map_err(js_err)?,
+        };
+        Ok(FoloWorld { inner: Rc::new(rt) })
+    }
+
+    /// Load a latent-space `.folo` (`folo.task = "world"`) file paired with a `.folo`
+    /// (`folo.task = "world-vae"`) VAE (`Uint8Array` or `ArrayBuffer`) onto WebGPU or the CPU.
+    /// (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(js_name = loadWithVae, skip_typescript)]
+    pub async fn load_with_vae(
+        model_bytes: JsValue,
+        vae_bytes: JsValue,
+        options_: Option<JsValue>,
+    ) -> Result<FoloWorld, JsValue> {
+        let model_bytes = bytes_of(&model_bytes, "loadWithVae(modelBytes)")?;
+        let vae_bytes = bytes_of(&vae_bytes, "loadWithVae(vaeBytes)")?;
+        let (opts, _) = parse_world_load_options_with_vae(options_.as_ref(), false)?;
+        let rt = WorldRuntime::load_with_vae(&model_bytes, &vae_bytes, opts).await.map_err(js_err)?;
         Ok(FoloWorld { inner: Rc::new(rt) })
     }
 

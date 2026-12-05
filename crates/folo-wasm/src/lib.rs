@@ -222,13 +222,15 @@ export type WorldActionSpace =
   | { kind: "discrete"; names: string[] }
   | { kind: "continuous"; dim: number; names: string[]; low: number[]; high: number[] };
 
-/** Options of `FoloWorld.load`. */
+/** Options of `FoloWorld.load` and `FoloWorld.loadWithVae`. */
 export interface WorldLoadOptions {
   backend?: "auto" | "webgpu" | "cpu";
   precision?: WorldPrecisionChoice;
   solver?: WorldOdeSolver;
   denoiseSteps?: number;
   seed?: number;
+  /** Optional paired `world-vae` `.folo` bytes for latent-space models (accepted by `FoloWorld.load`). */
+  vaeBytes?: Uint8Array | ArrayBuffer;
 }
 
 /** Per-step or configuration override options of `FoloWorld.step` and `FoloWorld.setSampleConfig`. */
@@ -244,6 +246,8 @@ export interface WorldInfo {
   width: number;
   height: number;
   contextFrames: number;
+  latentSpace: boolean;
+  memoryChannels: number;
   defaultSolver: WorldOdeSolver;
   defaultDenoiseSteps: number;
   actionSpace: WorldActionSpace;
@@ -290,6 +294,11 @@ export interface FoloWorld {
 }
 export declare namespace FoloWorld {
   function load(bytes: Uint8Array | ArrayBuffer, options?: WorldLoadOptions): Promise<FoloWorld>;
+  function loadWithVae(
+    modelBytes: Uint8Array | ArrayBuffer,
+    vaeBytes: Uint8Array | ArrayBuffer,
+    options?: WorldLoadOptions,
+  ): Promise<FoloWorld>;
 }
 "#;
 
