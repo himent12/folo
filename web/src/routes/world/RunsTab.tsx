@@ -297,14 +297,14 @@ export default function RunsTab(props: RunsTabProps) {
               <thead>
                 <tr>
                   <th>Name</th>
-                  <th style:width="104px">Status</th>
+                  <th style:width="92px">Status</th>
                   <th class="hide-md" style:width="180px">Arch · Size</th>
                   <th class="hide-md" style:width="124px">Dataset</th>
                   <th class="r hide-sm" style:width="88px">Epoch</th>
                   <th class="r hide-sm" style:width="98px">Best PSNR</th>
                   <th class="r hide-lg" style:width="84px">ACS Acc</th>
                   <th class="hide-lg" style:width="156px">Device</th>
-                  <th class="r" style:width="96px">Actions</th>
+                  <th class="r" style:width="76px">Actions</th>
                 </tr>
               </thead>
             ) : null}
@@ -341,7 +341,7 @@ export default function RunsTab(props: RunsTabProps) {
                         <td>
                           <div class="name-cell">
                             <span class="name">{r().name}</span>
-                            <div class="row-badges">
+                            <div class="row-badges hide-sm">
                               {mem() > 0 ? <Badge mono>{`mem ${mem()}ch`}</Badge> : null}
                               {r().config.vae_id ? <Badge tone="accent">Latent</Badge> : null}
                               {isCloud() ? <Badge tone="info"><Cloud size={11} strokeWidth={1.75} aria-hidden="true" /><span>Cloud</span></Badge> : null}
@@ -420,8 +420,8 @@ export default function RunsTab(props: RunsTabProps) {
 css`
   .world-runs { display: flex; flex-direction: column; gap: var(--space-4); }
   .scroll { overflow-x: auto; }
-  .name-cell { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-  .name { font-weight: var(--weight-medium); color: var(--text-primary); }
+  .name-cell { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+  .name { font-weight: var(--weight-medium); color: var(--text-primary); min-width: 0; overflow-wrap: anywhere; }
   .row-badges { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
   .arch-size { display: inline-flex; align-items: center; gap: var(--space-2); }
   .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; }
