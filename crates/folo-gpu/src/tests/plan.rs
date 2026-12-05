@@ -1,7 +1,10 @@
 //! [`crate::ForwardPlans`] on small calls: replay isolation, nested recordings, unplannable calls, panics,
-//! lost devices, dynamic bind reuse, head-start flush jump, and weight mutation invalidation.
+//! lost devices, dynamic bind reuse, head-start flush jump, weight mutation invalidation, and static liveness
+//! aliasing of non-overlapping internal buffers.
 
-use folo_core::{Device, Result, Tensor, no_grad};
+use std::cell::RefCell;
+
+use folo_core::{DType, Device, Result, Tensor, no_grad};
 
 use super::{gpu, on_dev, register_private_dev};
 use crate::ForwardPlans;
@@ -297,4 +300,218 @@ fn run_many_records_replays_and_distinguishes_multi_input_signatures() {
     let out_mut = plans.run_many(&[7], &[&a, &b, &c], &|f| f(&w), call3).unwrap();
     assert_eq!(plans.replays(), before);
     assert_eq!(vals(&out_mut), want(&a, &b, &c));
+}
+
+fn bits(ts: &[Tensor]) -> Vec<Vec<u32>> {
+    ts.iter().map(|t| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()).collect()
+}
+
+#[test]
+fn liveness_aliasing_reuses_non_overlapping_internal_buffers_bit_identically() {
+    let Some((ctx, d)) = register_private_dev(16) else { return };
+    let _g = no_grad();
+    let mk = |v: Vec<f32>, shape: &[usize]| on_dev(Tensor::from_slice(&v, shape).unwrap(), d);
+
+    // 1. Deep sequential chain: 20 stages x 3 ops = 60 dispatches over 64 KiB intermediates.
+    // Static liveness aliasing should collapse ~59 internal buffers into <= 2 physical slots.
+    {
+        let n = 16_384usize;
+        let x1 = mk((0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect(), &[n]);
+        let x2 = mk((0..n).map(|i| ((i % 31) as f32 - 15.0) * 0.04).collect(), &[n]);
+        let w = mk((0..n).map(|i| 0.25 + (i % 7) as f32 * 0.05).collect(), &[n]);
+        let chain = |x: &Tensor| -> Result<Vec<Tensor>> {
+            let mut t = x.add(&w)?;
+            for _ in 0..20 {
+                t = t.mul_scalar(0.97)?.add(&w)?.relu()?;
+            }
+            Ok(vec![t])
+        };
+        let want1 = bits(&chain(&x1).unwrap());
+        let want2 = bits(&chain(&x2).unwrap());
+        let plans = ForwardPlans::new();
+        let held: Vec<_> = (0..4).map(|_| plans.run(&[1], &x1, &|f| f(&w), chain).unwrap()).collect();
+        assert_eq!(plans.replays(), 2);
+        assert!(held.iter().all(|o| bits(o) == want1));
+        assert!(
+            ctx.plan_internal_buffers() <= 2,
+            "expected <= 2 aliased internal slots for sequential chain, got {}",
+            ctx.plan_internal_buffers()
+        );
+        let buf_bytes = (n * 4) as u64;
+        assert!(
+            ctx.memory_usage().plan_bytes < 4 * buf_bytes,
+            "aliased plan_bytes ({}) should stay well below un-aliased chain ({})",
+            ctx.memory_usage().plan_bytes,
+            60 * buf_bytes
+        );
+
+        let out2 = plans.run(&[1], &x2, &|f| f(&w), chain).unwrap();
+        assert_eq!(plans.replays(), 3);
+        assert_eq!(bits(&out2), want2);
+        assert!(held.iter().all(|o| bits(o) == want1));
+    }
+    assert_eq!(ctx.plan_internal_buffers(), 0);
+
+    // 2. Skip / residual connection + overlapping branches + multi-output where out1 feeds out2.
+    {
+        let n = 1024usize;
+        let x1 = mk((0..n).map(|i| (i as f32 * 0.013).sin()).collect(), &[n]);
+        let x2 = mk((0..n).map(|i| (i as f32 * 0.019).cos()).collect(), &[n]);
+        let w1 = mk((0..n).map(|i| 0.5 + (i % 11) as f32 * 0.07).collect(), &[n]);
+        let w2 = mk((0..n).map(|i| -0.4 + (i % 13) as f32 * 0.06).collect(), &[n]);
+        let b1 = mk((0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.1).collect(), &[n]);
+        let dag = |x: &Tensor| -> Result<Vec<Tensor>> {
+            let s0 = x.mul(&w1)?; // long-lived residual across 8 same-sized ops
+            let mut h = s0.add(&b1)?;
+            for step in 0..8 {
+                h = h.mul_scalar(0.95)?.add_scalar(0.05 * step as f32)?;
+            }
+            let branch_a = h.add(&s0)?.relu()?;
+            let branch_b = h.mul(&w2)?.add(&b1)?;
+            let out1 = branch_a.add(&branch_b)?;
+            let out2 = out1.mul(&s0)?.add(&branch_b)?;
+            Ok(vec![out1, out2])
+        };
+        let list = |f: &mut dyn FnMut(&Tensor)| {
+            f(&w1);
+            f(&w2);
+            f(&b1);
+        };
+        let want1 = bits(&dag(&x1).unwrap());
+        let want2 = bits(&dag(&x2).unwrap());
+        let plans = ForwardPlans::new();
+        let held1 = (0..4).map(|_| plans.run(&[2], &x1, &list, dag).unwrap()).collect::<Vec<_>>();
+        assert_eq!(plans.replays(), 2);
+        assert!(held1.iter().all(|o| bits(o) == want1));
+        let out2 = plans.run(&[2], &x2, &list, dag).unwrap();
+        assert_eq!(plans.replays(), 3);
+        assert_eq!(bits(&out2), want2);
+        assert!(held1.iter().all(|o| bits(o) == want1));
+    }
+
+    // 3. Clear (zeros) + Copy (cat) + mixed buffer sizes (1024 B, 2048 B, 256 B).
+    {
+        let n = 256usize; // 1024 bytes
+        let x1 = mk((0..n).map(|i| 1.0 + i as f32 * 0.01).collect(), &[n]);
+        let x2 = mk((0..n).map(|i| -2.0 + i as f32 * 0.02).collect(), &[n]);
+        let mixed = |x: &Tensor| -> Result<Vec<Tensor>> {
+            // Dirty a 1024 B internal buffer with large non-zero values, then let it die before `zeros`.
+            let scaled = {
+                let dirty = x.mul_scalar(1000.0)?.add_scalar(777.0)?;
+                dirty.mul_scalar(0.001)?
+            };
+            // `zeros_with` encodes `Step::Clear` on a 1024 B internal buffer that can alias the dead dirty slot.
+            let z = Tensor::zeros_with([n], DType::F32, d)?;
+            let a = z.add(&scaled)?;
+            let b = a.add_scalar(1.5)?;
+            // `cat` encodes `Step::Copy` into a 2048 B internal buffer (distinct size bucket from 1024 B).
+            let cat = Tensor::cat(&[&a, &b], 0)?;
+            let cat2 = cat.mul_scalar(0.5)?.add_scalar(0.25)?;
+            // Reduction into a 256 B size-class buffer (distinct size bucket again).
+            let s = cat2.sum_all()?;
+            Ok(vec![cat2, s])
+        };
+        let want1 = bits(&mixed(&x1).unwrap());
+        let want2 = bits(&mixed(&x2).unwrap());
+        let plans = ForwardPlans::new();
+        let held: Vec<_> = (0..4).map(|_| plans.run(&[3], &x1, &|_| {}, mixed).unwrap()).collect();
+        assert_eq!(plans.replays(), 2);
+        assert!(held.iter().all(|o| bits(o) == want1));
+        let out2 = plans.run(&[3], &x2, &|_| {}, mixed).unwrap();
+        assert_eq!(plans.replays(), 3);
+        assert_eq!(bits(&out2), want2);
+        assert!(held.iter().all(|o| bits(o) == want1));
+    }
+}
+
+#[test]
+fn liveness_aliasing_handles_pool_recycled_spans_and_protects_externals() {
+    let Some((ctx, d)) = register_private_dev(17) else { return };
+    let _g = no_grad();
+    let mk = |v: Vec<f32>| on_dev(Tensor::from_slice(&v, [512]).unwrap(), d);
+
+    let x1 = mk((0..512).map(|i| (i as f32 - 256.0) * 0.01).collect());
+    let x2 = mk((0..512).map(|i| (256.0 - i as f32) * 0.02).collect());
+    let w = mk((0..512).map(|i| 0.5 + (i % 9) as f32 * 0.1).collect());
+    let x1_bits = bits(std::slice::from_ref(&x1));
+    let x2_bits = bits(std::slice::from_ref(&x2));
+    let w_bits = bits(std::slice::from_ref(&w));
+
+    // Force pool reuse across non-adjacent spans AND into the returned output buffer during recording.
+    // Dropping each predecessor immediately after its consumer runs makes BufferPool recycle the same
+    // two 2 KiB buffers across 5 allocations (including the final returned output).
+    let recycled = |x: &Tensor| -> Result<Vec<Tensor>> {
+        let t1 = {
+            let t0 = x.add(&w)?; // alloc 1 -> B0
+            t0.mul_scalar(2.0)? // alloc 2 -> B1; t0 drops -> B0 returns to pool
+        };
+        let t2 = {
+            let tmp = t1.add_scalar(3.0)?; // alloc 3 -> reuses B0; t1 drops -> B1 returns to pool
+            drop(t1);
+            tmp
+        };
+        let t3 = {
+            let tmp = t2.mul(&w)?; // alloc 4 -> reuses B1; t2 drops -> B0 returns to pool
+            drop(t2);
+            tmp
+        };
+        let out = t3.add_scalar(5.0)?; // alloc 5 -> reuses B0 as outputs[0]
+        Ok(vec![out])
+    };
+    let want1 = bits(&recycled(&x1).unwrap());
+    let want2 = bits(&recycled(&x2).unwrap());
+
+    let plans = ForwardPlans::new();
+    // Sighting 1 (warms second_sighting without recording).
+    assert_eq!(bits(&plans.run(&[10], &x1, &|f| f(&w), recycled).unwrap()), want1);
+    // Trim the pool right before sighting 2 (the recording pass) so pool misses prove B0/B1 reuse.
+    ctx.trim_pool();
+    let misses_before = ctx.pool_stats().misses;
+    let rec_out = plans.run(&[10], &x1, &|f| f(&w), recycled).unwrap();
+    let misses_during = ctx.pool_stats().misses - misses_before;
+    assert_eq!(bits(&rec_out), want1);
+    assert!(
+        misses_during <= 2,
+        "expected <= 2 pool misses across 5 sequential allocations (proving pool reuse into output), got {misses_during}"
+    );
+    assert_eq!(plans.refusal(), None);
+    assert!(
+        ctx.plan_internal_buffers() <= 2,
+        "expected <= 2 aliased internal slots, got {}",
+        ctx.plan_internal_buffers()
+    );
+
+    // Replay on x1, hold the result, then replay on x2: earlier internal generations of B0 must NOT
+    // alias onto Buf::Output(0) or clobber held results.
+    let rep1 = plans.run(&[10], &x1, &|f| f(&w), recycled).unwrap();
+    assert_eq!(plans.replays(), 1);
+    assert_eq!(bits(&rep1), want1);
+    for _ in 0..4 {
+        let rep2 = plans.run(&[10], &x2, &|f| f(&w), recycled).unwrap();
+        assert_eq!(bits(&rep2), want2);
+    }
+    assert_eq!(plans.replays(), 5);
+    assert_eq!(bits(&rep1), want1);
+    assert_eq!(bits(&rec_out), want1);
+
+    // Inputs and external weights (same size and usage as intermediates) are never corrupted.
+    assert_eq!(bits(std::slice::from_ref(&x1)), x1_bits);
+    assert_eq!(bits(std::slice::from_ref(&x2)), x2_bits);
+    assert_eq!(bits(std::slice::from_ref(&w)), w_bits);
+
+    // Refusal check: a closure that allocates a listed external tensor during recording must be refused.
+    let state = RefCell::new(w.clone());
+    let impure_plans = ForwardPlans::new();
+    for _ in 0..3 {
+        let out = impure_plans
+            .run(&[11], &x1, &|f| f(&state.borrow()), |x| -> Result<Vec<Tensor>> {
+                let fresh = x.add_scalar(1.0)?;
+                *state.borrow_mut() = fresh.clone();
+                Ok(vec![fresh.mul_scalar(2.0)?])
+            })
+            .unwrap();
+        assert_eq!(bits(&out), bits(&[x1.add_scalar(1.0).unwrap().mul_scalar(2.0).unwrap()]));
+    }
+    assert_eq!(impure_plans.replays(), 0);
+    assert!(impure_plans.refusal().is_some_and(|r| r.contains("external")), "{:?}", impure_plans.refusal());
 }
