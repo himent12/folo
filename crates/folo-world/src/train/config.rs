@@ -3,11 +3,12 @@
 use std::path::PathBuf;
 
 use folo_core::Device;
+use folo_data::world::{ActionSpace, FlipActionMap, SequenceAugmentConfig};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, StandardGroups};
 use folo_nn::{DecayKind, EmaPowerConfig, LrSchedule, WsdTail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::WorldModelConfig;
+use crate::config::{WorldActionConfig, WorldModelConfig};
 use crate::error::{Result, WorldError};
 use crate::flow::FlowObjectiveConfig;
 use crate::model::FlowWorldModel;
@@ -80,6 +81,17 @@ pub struct WorldTrainConfig {
     pub eval_horizon: usize,
     /// Worker threads for [`folo_data::world::SequenceLoader`] (`0` runs inline deterministically).
     pub loader_workers: usize,
+    /// Cache decoded & resized training episodes in RAM (`folo_data::world::WorldRamCache`) during
+    /// pixel-space training so repeated epochs avoid PNG/JPEG disk decoding overhead (default `false`;
+    /// ignored in latent mode where [`super::LatentEpisodeCache`] pre-encodes all episodes).
+    #[serde(default)]
+    pub cache_ram: bool,
+    /// Temporally consistent per-window training augmentation (HSV jitter + action-mapped horizontal
+    /// flip), passed to [`folo_data::world::SequenceLoaderConfig`] during training only (never
+    /// validation). Latent-space pre-encoded training supports `flip_lr` with `flip_action_map` but
+    /// rejects pixel-only HSV jitter.
+    #[serde(default)]
+    pub augment: SequenceAugmentConfig,
     /// Repeat factor (`1..=64`, default `4`, legacy serde default `1`) applied to terminal (`done == 1`)
     /// training transitions when `model.predict_reward_done && train_ds.has_dones()`.
     #[serde(default = "default_legacy_terminal_oversample")]
@@ -133,6 +145,8 @@ impl Default for WorldTrainConfig {
             eval_episodes: 2,
             eval_horizon: 4,
             loader_workers: 0,
+            cache_ram: false,
+            augment: SequenceAugmentConfig::default(),
             terminal_oversample: 4,
             self_forcing_prob: 0.2,
             save_dir: None,
@@ -206,6 +220,7 @@ impl WorldTrainConfig {
                 self.self_forcing_prob
             )));
         }
+        validate_augment_for_action(&self.augment, &self.model.action)?;
         Ok(())
     }
 
@@ -235,4 +250,150 @@ impl WorldTrainConfig {
         };
         Ok(opt)
     }
+}
+
+/// True if `aug` enables any HSV jitter or horizontal flip augmentation.
+pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool {
+    aug.hsv.iter().any(|&g| g > 0.0) || aug.flip_lr > 0.0
+}
+
+fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldActionConfig) -> Result<()> {
+    for (name, g) in [("hsv[0]", aug.hsv[0]), ("hsv[1]", aug.hsv[1]), ("hsv[2]", aug.hsv[2])] {
+        if !g.is_finite() || g < 0.0 {
+            return Err(WorldError::Invalid(format!("augment {name} must be finite and >= 0, got {g}")));
+        }
+    }
+    if !aug.flip_lr.is_finite() || !(0.0..=1.0).contains(&aug.flip_lr) {
+        return Err(WorldError::Invalid(format!(
+            "augment flip_lr must be finite and in [0.0, 1.0], got {}",
+            aug.flip_lr
+        )));
+    }
+    if aug.flip_lr > 0.0 && aug.flip_action_map.is_none() {
+        return Err(WorldError::Invalid("augment flip_lr > 0 requires an explicit flip_action_map".into()));
+    }
+    if let Some(map) = &aug.flip_action_map {
+        match (action, map) {
+            (WorldActionConfig::Discrete { num_actions }, FlipActionMap::Discrete { perm }) => {
+                if perm.len() != *num_actions {
+                    return Err(WorldError::Invalid(format!(
+                        "flip_action_map perm length {} != {} discrete actions",
+                        perm.len(),
+                        num_actions
+                    )));
+                }
+                for (i, &target) in perm.iter().enumerate() {
+                    if (target as usize) >= *num_actions {
+                        return Err(WorldError::Invalid(format!(
+                            "flip_action_map perm[{i}] = {target} out of range (num_actions={num_actions})"
+                        )));
+                    }
+                }
+            }
+            (WorldActionConfig::Continuous { dim }, FlipActionMap::ContinuousNegate { dims }) => {
+                for &d in dims {
+                    if d >= *dim {
+                        return Err(WorldError::Invalid(format!(
+                            "flip_action_map dim {d} out of range (dim={dim})"
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Err(WorldError::Invalid(
+                    "flip_action_map kind does not match model action config".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_dataset_action_compat(
+    model_act: &WorldActionConfig,
+    ds_space: &ActionSpace,
+) -> Result<()> {
+    let ds_act = WorldActionConfig::from_action_space(ds_space)?;
+    if model_act != &ds_act {
+        return Err(WorldError::Invalid(format!(
+            "model action config {model_act:?} does not match dataset action space {ds_act:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfig) -> Result<()> {
+    if !saved.model.same_architecture(&cur.model) {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: model config {:?} does not match saved checkpoint {:?}",
+            cur.model, saved.model
+        )));
+    }
+    if saved.seed != cur.seed {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: seed {} does not match saved checkpoint seed {}",
+            cur.seed, saved.seed
+        )));
+    }
+    if saved.batch_size != cur.batch_size
+        || saved.grad_accum_steps != cur.grad_accum_steps
+        || saved.bptt_steps != cur.bptt_steps
+    {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: batch_size/grad_accum_steps/bptt_steps ({}/{}/{}) does not match saved checkpoint ({}/{}/{})",
+            cur.batch_size,
+            cur.grad_accum_steps,
+            cur.bptt_steps,
+            saved.batch_size,
+            saved.grad_accum_steps,
+            saved.bptt_steps
+        )));
+    }
+    if saved.amp != cur.amp {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: amp={} does not match saved checkpoint amp={}",
+            cur.amp, saved.amp
+        )));
+    }
+    if saved.optimizer != cur.optimizer
+        || saved.lr0 != cur.lr0
+        || saved.lrf != cur.lrf
+        || saved.weight_decay != cur.weight_decay
+        || saved.warmup_iters != cur.warmup_iters
+        || saved.wsd_decay_fraction != cur.wsd_decay_fraction
+        || saved.wsd_tail != cur.wsd_tail
+        || saved.grad_clip != cur.grad_clip
+    {
+        return Err(WorldError::Invalid(
+            "cannot resume: optimizer, LR schedule, or grad_clip does not match saved checkpoint".into(),
+        ));
+    }
+    if saved.use_ema != cur.use_ema || (saved.use_ema && saved.ema_power != cur.ema_power) {
+        return Err(WorldError::Invalid(
+            "cannot resume: EMA configuration does not match saved checkpoint".into(),
+        ));
+    }
+    if saved.flow != cur.flow {
+        return Err(WorldError::Invalid(
+            "cannot resume: FlowObjectiveConfig does not match saved checkpoint".into(),
+        ));
+    }
+    if saved.augment != cur.augment {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: augment config {:?} does not match saved checkpoint {:?}",
+            cur.augment, saved.augment
+        )));
+    }
+    if saved.terminal_oversample != cur.terminal_oversample
+        || saved.self_forcing_prob.to_bits() != cur.self_forcing_prob.to_bits()
+    {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: terminal_oversample/self_forcing_prob ({}/{}) does not match saved checkpoint ({}/{})",
+            cur.terminal_oversample,
+            cur.self_forcing_prob,
+            saved.terminal_oversample,
+            saved.self_forcing_prob
+        )));
+    }
+    Ok(())
 }

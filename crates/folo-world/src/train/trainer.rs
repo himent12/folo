@@ -1,4 +1,5 @@
 //! Rectified Flow world-model trainer with WSD schedule, `PC-PEMA`, AMP + `GradScaler`,
+//! latent-space pre-encoded episode training, RAM frame caching, sequence augmentation,
 //! `WorldEvent` streaming, cancellation, and bit-exact `.folo` checkpoint resume.
 
 use std::collections::BTreeMap;
@@ -9,18 +10,22 @@ use std::time::Instant;
 
 use folo_api::{WorldEpoch, WorldEvent, WorldLoss, WorldStep};
 use folo_core::rng::Rng;
-use folo_data::world::{
-    FrameNormalize, SequenceBatch, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
-    WorldDataset,
-};
+use folo_data::world::{ActionSpace, SequenceBatch, WorldDataset};
 use folo_nn::amp::GradScaler;
 use folo_nn::io::{BestState, RngState};
 use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{EmaState, LrSchedule, ModelEma, Module};
 
 use super::batch::{apply_self_forcing, unpack_batch};
-use super::config::WorldTrainConfig;
-use crate::config::WorldActionConfig;
+use super::config::{WorldTrainConfig, validate_dataset_action_compat, validate_resume_config_compat};
+use super::latent::{
+    LatentEpisodeCache, auto_latent_encode_batch, vae_fingerprint, validate_latent_cache_compat,
+    validate_latent_vae_compat,
+};
+use super::source::{
+    TrainBatchSource, build_latent_loader, build_sequence_loader, prepare_frozen_vae, validate_val_dataset,
+};
+use crate::codec::SpatialCodec;
 use crate::error::{Result, WorldError};
 use crate::eval::{WorldEvalConfig, WorldEvaluator};
 use crate::flow::FlowObjective;
@@ -28,8 +33,9 @@ use crate::io::{
     WORLD_FORMAT_SPEC, WorldCheckpointParts, WorldWeightsMeta, inspect_world_meta, resume_world_checkpoint,
     save_world_checkpoint, save_world_weights,
 };
-use crate::model::FlowWorldModel;
+use crate::model::{FlowWorldModel, LatentFlowWorldModel};
 use crate::rollout::RolloutEngine;
+use crate::vae::WorldVae;
 
 /// Summary returned when [`WorldTrainer::train`] finishes or is stopped cleanly.
 #[derive(Debug, Clone)]
@@ -50,18 +56,19 @@ pub struct WorldTrainSummary {
 
 type EventCallback = Box<dyn FnMut(WorldEvent) + Send>;
 
-/// Deterministic Rectified Flow trainer for [`FlowWorldModel`].
+/// Deterministic Rectified Flow trainer for pixel-space and latent-space [`FlowWorldModel`]s.
 pub struct WorldTrainer {
     cfg: WorldTrainConfig,
     meta: WorldWeightsMeta,
     model: FlowWorldModel,
     ema: Option<ModelEma<FlowWorldModel>>,
+    vae: Option<WorldVae>,
     optimizer: Box<dyn Optimizer>,
     schedule: LrSchedule,
     acc: GradAccumulator,
     scaler: Option<GradScaler>,
     objective: FlowObjective,
-    loader: SequenceLoader,
+    source: TrainBatchSource,
     loader_prefix_offset: usize,
     train_has_rewards: bool,
     train_has_dones: bool,
@@ -75,13 +82,39 @@ pub struct WorldTrainer {
 }
 
 impl WorldTrainer {
-    /// Create a fresh [`WorldTrainer`] over `train_ds` (and optional `val_ds`).
+    /// Create a fresh pixel-space [`WorldTrainer`] over `train_ds` (and optional `val_ds`).
     pub fn new(
         cfg: WorldTrainConfig,
         train_ds: Arc<dyn WorldDataset>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         Self::new_with_spec(cfg, WORLD_FORMAT_SPEC, train_ds, val_ds)
+    }
+
+    /// Create a fresh latent-space [`WorldTrainer`] pairing a latent [`FlowWorldModel`]
+    /// (`cfg.model.latent_space == true`) with a frozen [`WorldVae`].
+    ///
+    /// Pre-encodes all training episodes once up front into a [`LatentEpisodeCache`] via batched
+    /// `no_grad` passes on `cfg.device`, so training epochs run directly on cached latents without
+    /// re-running `WorldVae::encode`. During in-loop validation (`eval_every > 0`), wraps the eval
+    /// model with a cloned `WorldVae` inside [`LatentFlowWorldModel`] to compute pixel-space PSNR/SSIM/ACS.
+    pub fn new_latent(
+        cfg: WorldTrainConfig,
+        vae: WorldVae,
+        train_ds: Arc<dyn WorldDataset>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+    ) -> Result<Self> {
+        Self::new_latent_with_spec(cfg, WORLD_FORMAT_SPEC, vae, train_ds, val_ds)
+    }
+
+    /// Create a fresh latent-space [`WorldTrainer`] reusing an already-built [`LatentEpisodeCache`].
+    pub fn new_latent_from_cache(
+        cfg: WorldTrainConfig,
+        vae: WorldVae,
+        cache: Arc<LatentEpisodeCache>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+    ) -> Result<Self> {
+        Self::new_latent_from_cache_with_spec(cfg, WORLD_FORMAT_SPEC, vae, cache, val_ds)
     }
 
     fn new_with_spec(
@@ -93,25 +126,114 @@ impl WorldTrainer {
         cfg.validate()?;
         if cfg.model.latent_space || cfg.model.latent_channels != 3 {
             return Err(WorldError::Invalid(format!(
-                "WorldTrainer trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
+                "WorldTrainer::new trains pixel-space RGB models only (got latent_space={}, latent_channels={}); use WorldTrainer::new_latent with a WorldVae",
                 cfg.model.latent_space, cfg.model.latent_channels
             )));
         }
         validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
-        if let Some(ref vds) = val_ds {
-            validate_dataset_action_compat(&cfg.model.action, vds.action_space())?;
-            if vds.action_space() != train_ds.action_space() {
-                return Err(WorldError::Invalid(format!(
-                    "validation dataset action space {:?} does not match training dataset action space {:?}",
-                    vds.action_space(),
-                    train_ds.action_space()
-                )));
-            }
-        }
+        cfg.augment.validate(train_ds.action_space())?;
+        validate_val_dataset(&cfg, train_ds.action_space(), val_ds.as_deref())?;
+
         let train_has_rewards = train_ds.has_rewards();
         let train_has_dones = train_ds.has_dones();
-        let (loader, loader_prefix_offset) = build_sequence_loader(train_ds.clone(), &cfg)?;
-        let batches_per_epoch = loader.batches_per_epoch();
+        let action_space = train_ds.action_space().clone();
+        let (loader, loader_prefix_offset) = build_sequence_loader(train_ds, &cfg)?;
+        Self::finish_construct(
+            cfg,
+            format_spec,
+            None,
+            TrainBatchSource::Pixel(loader),
+            loader_prefix_offset,
+            action_space,
+            train_has_rewards,
+            train_has_dones,
+            val_ds,
+        )
+    }
+
+    fn new_latent_with_spec(
+        cfg: WorldTrainConfig,
+        format_spec: u32,
+        vae: WorldVae,
+        train_ds: Arc<dyn WorldDataset>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        validate_latent_vae_compat(&cfg.model, &vae)?;
+        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
+            return Err(WorldError::Invalid(
+                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
+                    .into(),
+            ));
+        }
+        validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
+        cfg.augment.validate(train_ds.action_space())?;
+        validate_val_dataset(&cfg, train_ds.action_space(), val_ds.as_deref())?;
+
+        let vae = prepare_frozen_vae(vae, cfg.device)?;
+        let include_flipped = cfg.augment.flip_lr > 0.0;
+        let encode_batch = auto_latent_encode_batch(&vae, cfg.model.image_size);
+        let cache = Arc::new(LatentEpisodeCache::build_with_flip(
+            train_ds.as_ref(),
+            &vae,
+            cfg.model.image_size,
+            encode_batch,
+            include_flipped,
+        )?);
+        Self::new_latent_from_cache_with_spec(cfg, format_spec, vae, cache, val_ds)
+    }
+
+    fn new_latent_from_cache_with_spec(
+        cfg: WorldTrainConfig,
+        format_spec: u32,
+        vae: WorldVae,
+        cache: Arc<LatentEpisodeCache>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        validate_latent_vae_compat(&cfg.model, &vae)?;
+        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
+            return Err(WorldError::Invalid(
+                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
+                    .into(),
+            ));
+        }
+        validate_dataset_action_compat(&cfg.model.action, cache.action_space())?;
+        cfg.augment.validate(cache.action_space())?;
+        validate_val_dataset(&cfg, cache.action_space(), val_ds.as_deref())?;
+        validate_latent_cache_compat(&cfg.model, &vae, &cache, cfg.augment.flip_lr > 0.0)?;
+
+        let vae = prepare_frozen_vae(vae, cfg.device)?;
+        let train_has_rewards = cache.has_rewards();
+        let train_has_dones = cache.has_dones();
+        let action_space = cache.action_space().clone();
+        let (loader, loader_prefix_offset) = build_latent_loader(cache, &cfg)?;
+        Self::finish_construct(
+            cfg,
+            format_spec,
+            Some(vae),
+            TrainBatchSource::Latent(loader),
+            loader_prefix_offset,
+            action_space,
+            train_has_rewards,
+            train_has_dones,
+            val_ds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_construct(
+        cfg: WorldTrainConfig,
+        format_spec: u32,
+        vae: Option<WorldVae>,
+        source: TrainBatchSource,
+        loader_prefix_offset: usize,
+        action_space: ActionSpace,
+        train_has_rewards: bool,
+        train_has_dones: bool,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+    ) -> Result<Self> {
+        let batches_per_epoch = source.batches_per_epoch();
         let steps_per_epoch = batches_per_epoch.div_ceil(cfg.grad_accum_steps) as u64;
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x1717_0001]));
@@ -138,7 +260,7 @@ impl WorldTrainer {
             format_spec,
             cfg.sample.solver,
             cfg.sample.num_steps,
-            Some(train_ds.action_space().clone()),
+            Some(action_space),
         )?;
         let rng = RngState {
             seed: cfg.seed,
@@ -153,12 +275,13 @@ impl WorldTrainer {
             meta,
             model,
             ema,
+            vae,
             optimizer,
             schedule,
             acc,
             scaler,
             objective,
-            loader,
+            source,
             loader_prefix_offset,
             train_has_rewards,
             train_has_dones,
@@ -172,14 +295,14 @@ impl WorldTrainer {
         })
     }
 
-    /// Resume training bit-exactly from a saved `.folo` world checkpoint.
+    /// Resume pixel-space training bit-exactly from a saved `.folo` world checkpoint.
     ///
-    /// Trajectory-defining settings (`model` architecture/action/size, `flow`, `optimizer`, `batch_size`,
-    /// `grad_accum_steps`, `bptt_steps`, `terminal_oversample`, `self_forcing_prob`, `lr0`, `lrf`,
-    /// `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`, `use_ema`, `ema_power`, `amp`, `seed`) must
-    /// match the saved checkpoint; runtime/output overrides (`epochs`,
-    /// `device`, `save_dir`, `eval_every`, `eval_episodes`, `eval_horizon`, `sample`, `loader_workers`,
-    /// `model.grad_checkpoint`) are permitted.
+    /// Trajectory-defining settings (`model` architecture/action/size, `flow`, `augment`, `optimizer`,
+    /// `batch_size`, `grad_accum_steps`, `bptt_steps`, `terminal_oversample`, `self_forcing_prob`,
+    /// `lr0`, `lrf`, `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`, `use_ema`, `ema_power`,
+    /// `amp`, `seed`) must match the saved checkpoint; runtime/output overrides (`epochs`, `device`,
+    /// `save_dir`, `eval_every`, `eval_episodes`, `eval_horizon`, `sample`, `loader_workers`,
+    /// `cache_ram`, `model.grad_checkpoint`) are permitted.
     pub fn resume(
         ckpt_path: impl AsRef<Path>,
         cfg: WorldTrainConfig,
@@ -187,28 +310,89 @@ impl WorldTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         let ckpt_meta = inspect_world_meta(&ckpt_path)?;
+        if ckpt_meta.model.latent_space {
+            return Err(WorldError::Invalid(
+                "checkpoint is a latent-space world model; use WorldTrainer::resume_latent with a WorldVae"
+                    .into(),
+            ));
+        }
         let train_space = train_ds.action_space().clone();
         let mut trainer = Self::new_with_spec(cfg, ckpt_meta.spec, train_ds, val_ds)?;
-        let ema_ref: Option<&mut dyn EmaState> = match trainer.ema.as_mut() {
-            Some(e) => Some(e),
-            None => None,
-        };
-        let resumed =
-            resume_world_checkpoint(&ckpt_path, &trainer.model, trainer.optimizer.as_mut(), ema_ref)?;
+        trainer.restore_from_checkpoint(&ckpt_path, &train_space)?;
+        Ok(trainer)
+    }
 
-        let saved_cfg: WorldTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
-            .map_err(|e| WorldError::Invalid(format!("checkpoint folo.train config is invalid: {e}")))?;
-        validate_resume_config_compat(&saved_cfg, &trainer.cfg)?;
-
-        if let Some(ref saved_space) = resumed.meta.action_space
+    /// Resume latent-space training bit-exactly from a saved latent `.folo` world checkpoint paired
+    /// with the same frozen [`WorldVae`].
+    pub fn resume_latent(
+        ckpt_path: impl AsRef<Path>,
+        cfg: WorldTrainConfig,
+        vae: WorldVae,
+        train_ds: Arc<dyn WorldDataset>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+    ) -> Result<Self> {
+        let ckpt_meta = inspect_world_meta(&ckpt_path)?;
+        if !ckpt_meta.model.latent_space {
+            return Err(WorldError::Invalid(
+                "checkpoint is a pixel-space world model; use WorldTrainer::resume instead of resume_latent"
+                    .into(),
+            ));
+        }
+        if !ckpt_meta.model.same_architecture(&cfg.model) {
+            return Err(WorldError::Invalid(
+                "cannot resume: model architecture/config does not match checkpoint".into(),
+            ));
+        }
+        let train_space = train_ds.action_space().clone();
+        if let Some(ref saved_space) = ckpt_meta.action_space
             && saved_space != &train_space
         {
             return Err(WorldError::Invalid(format!(
                 "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
             )));
         }
+        let mut trainer = Self::new_latent_with_spec(cfg, ckpt_meta.spec, vae, train_ds, val_ds)?;
+        trainer.restore_from_checkpoint(&ckpt_path, &train_space)?;
+        Ok(trainer)
+    }
 
-        let want_sched = trainer.schedule.contract();
+    fn restore_from_checkpoint(
+        &mut self,
+        ckpt_path: impl AsRef<Path>,
+        train_space: &ActionSpace,
+    ) -> Result<()> {
+        let ema_ref: Option<&mut dyn EmaState> = match self.ema.as_mut() {
+            Some(e) => Some(e),
+            None => None,
+        };
+        let resumed = resume_world_checkpoint(&ckpt_path, &self.model, self.optimizer.as_mut(), ema_ref)?;
+
+        let saved_cfg: WorldTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
+            .map_err(|e| WorldError::Invalid(format!("checkpoint folo.train config is invalid: {e}")))?;
+        validate_resume_config_compat(&saved_cfg, &self.cfg)?;
+
+        if let Some(ref vae) = self.vae
+            && let Some(saved_fp) =
+                resumed.resumed.train_config.get("vae_fingerprint").and_then(|v| v.as_u64())
+        {
+            let cur_fp = vae_fingerprint(vae)?;
+            if saved_fp != cur_fp {
+                return Err(WorldError::Invalid(
+                    "cannot resume: WorldVae config (including latent_scale) or weights do not match checkpoint"
+                        .into(),
+                ));
+            }
+        }
+
+        if let Some(ref saved_space) = resumed.meta.action_space
+            && saved_space != train_space
+        {
+            return Err(WorldError::Invalid(format!(
+                "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
+            )));
+        }
+
+        let want_sched = self.schedule.contract();
         let got_sched = resumed.resumed.schedule.contract();
         if want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind {
             return Err(WorldError::Invalid(format!(
@@ -228,8 +412,8 @@ impl WorldTrainer {
             )));
         }
 
-        match (trainer.cfg.amp, resumed.scaler) {
-            (true, Some(sc)) => trainer.scaler = Some(sc),
+        match (self.cfg.amp, resumed.scaler) {
+            (true, Some(sc)) => self.scaler = Some(sc),
             (true, None) => {
                 return Err(WorldError::Invalid(
                     "checkpoint was saved with amp=true but is missing folo.amp scaler state".into(),
@@ -240,36 +424,36 @@ impl WorldTrainer {
                     "checkpoint contains folo.amp scaler state and cannot be resumed with amp=false".into(),
                 ));
             }
-            (false, None) => trainer.scaler = None,
+            (false, None) => self.scaler = None,
         }
         if !resumed.resumed.rng.streams.contains_key("flow") {
             return Err(WorldError::Invalid("checkpoint folo.rng is missing required `flow` stream".into()));
         }
 
-        trainer.schedule = if want_sched.epochs > got_sched.epochs {
+        self.schedule = if want_sched.epochs > got_sched.epochs {
             let mut extended = got_sched.clone();
             extended.epochs = want_sched.epochs;
             LrSchedule::from_contract(extended)?
         } else {
             resumed.resumed.schedule
         };
-        trainer.meta = resumed.meta;
-        trainer.meta.model.grad_checkpoint = trainer.cfg.model.grad_checkpoint;
-        trainer.meta.default_solver = trainer.cfg.sample.solver;
-        trainer.meta.default_denoise_steps = trainer.cfg.sample.num_steps;
-        trainer.rng = resumed.resumed.rng;
-        trainer.start_epoch = resumed.resumed.epoch as u32;
-        trainer.best = resumed.resumed.best;
-        trainer.best_from_val = resumed.best_from_val.unwrap_or_else(|| match trainer.best.fitness {
+        self.meta = resumed.meta;
+        self.meta.model.grad_checkpoint = self.cfg.model.grad_checkpoint;
+        self.meta.default_solver = self.cfg.sample.solver;
+        self.meta.default_denoise_steps = self.cfg.sample.num_steps;
+        self.rng = resumed.resumed.rng;
+        self.start_epoch = resumed.resumed.epoch as u32;
+        self.best = resumed.resumed.best;
+        self.best_from_val = resumed.best_from_val.unwrap_or_else(|| match self.best.fitness {
             Some(v) if v > 0.0 => true,
             Some(v) if v < 0.0 => false,
-            _ => trainer.val_ds.is_some() && trainer.cfg.eval_every > 0,
+            _ => self.val_ds.is_some() && self.cfg.eval_every > 0,
         });
 
         // If resuming into a different save directory, carry over the matching `best.folo` artifact
         // when present so the new directory is not left without a best checkpoint if later epochs do
         // not surpass the restored best metric.
-        if let Some(ref save_dir) = trainer.cfg.save_dir {
+        if let Some(ref save_dir) = self.cfg.save_dir {
             let dst_best = save_dir.join("weights").join("best.folo");
             if !dst_best.exists()
                 && let Some(src_best) = ckpt_path.as_ref().parent().map(|p| p.join("best.folo"))
@@ -282,8 +466,8 @@ impl WorldTrainer {
             }
         }
 
-        trainer.model.train();
-        Ok(trainer)
+        self.model.train();
+        Ok(())
     }
 
     /// Attach an event listener receiving [`WorldEvent::Step`] and [`WorldEvent::Epoch`].
@@ -306,6 +490,16 @@ impl WorldTrainer {
     /// Borrow the EMA shadow model, if enabled.
     pub fn ema_model(&self) -> Option<&FlowWorldModel> {
         self.ema.as_ref().map(ModelEma::module)
+    }
+
+    /// Borrow the frozen [`WorldVae`] paired with this trainer, if training in latent space.
+    pub fn vae(&self) -> Option<&WorldVae> {
+        self.vae.as_ref()
+    }
+
+    /// Borrow the pre-encoded [`LatentEpisodeCache`], if training in latent space.
+    pub fn latent_cache(&self) -> Option<&Arc<LatentEpisodeCache>> {
+        self.source.latent_cache()
     }
 
     /// Optimizer steps completed so far.
@@ -342,10 +536,26 @@ impl WorldTrainer {
         }
     }
 
+    /// Consume a latent-space trainer and pair its best (EMA or live) [`FlowWorldModel`] with its
+    /// owned frozen [`WorldVae`] in a ready-to-rollout [`LatentFlowWorldModel`].
+    pub fn into_latent_model(mut self) -> Result<LatentFlowWorldModel> {
+        let vae = self.vae.take().ok_or_else(|| {
+            WorldError::Invalid("into_latent_model called on a pixel-space WorldTrainer".into())
+        })?;
+        let flow = self.into_best_model();
+        LatentFlowWorldModel::new(flow, vae)
+    }
+
     /// Save a resumable `.folo` world checkpoint at `epoch` completed epochs.
     pub fn save_checkpoint(&self, path: impl AsRef<Path>, epoch: u64) -> Result<()> {
-        let train_json = serde_json::to_value(&self.cfg)
+        let mut train_json = serde_json::to_value(&self.cfg)
             .map_err(|e| WorldError::Invalid(format!("serialising train config: {e}")))?;
+        if let Some(ref vae) = self.vae {
+            let fp = vae_fingerprint(vae)?;
+            if let Some(obj) = train_json.as_object_mut() {
+                obj.insert("vae_fingerprint".into(), serde_json::Value::from(fp));
+            }
+        }
         let ema_ref: Option<&dyn EmaState> = match self.ema.as_ref() {
             Some(e) => Some(e),
             None => None,
@@ -374,7 +584,24 @@ impl WorldTrainer {
     }
 
     /// Run one full training micro-batch + optimizer step directly (useful for tests & custom loops).
+    ///
+    /// For latent-space trainers (`self.vae().is_some()`), `batch.frames` must already be in the
+    /// paired [`WorldVae`]'s latent space with spatial dimensions `[H / downsample, W / downsample]`.
     pub fn step_batch(&mut self, batch: &SequenceBatch) -> Result<WorldLoss> {
+        if let Some(ref vae) = self.vae {
+            let ds = vae.spatial_downsample();
+            let [w, h] = self.cfg.model.image_size;
+            let (exp_h, exp_w) = ((h as usize) / ds, (w as usize) / ds);
+            if batch.shape[2] != self.cfg.model.latent_channels
+                || batch.shape[3] != exp_h
+                || batch.shape[4] != exp_w
+            {
+                return Err(WorldError::Invalid(format!(
+                    "step_batch: latent trainer expects [B, T, {}, {exp_h}, {exp_w}], got {:?}",
+                    self.cfg.model.latent_channels, batch.shape
+                )));
+            }
+        }
         let n = batch.len().max(1);
         let (loss, finite) = self.forward_backward_microbatch(batch, n as f32, 0)?;
         self.apply_optimizer_step(n, finite)?;
@@ -384,7 +611,7 @@ impl WorldTrainer {
     /// Run all remaining epochs (`start_epoch..cfg.epochs`).
     pub fn train(&mut self) -> Result<WorldTrainSummary> {
         let total_epochs = self.cfg.epochs;
-        let batches_per_epoch = self.loader.batches_per_epoch();
+        let batches_per_epoch = self.source.batches_per_epoch();
         let steps_per_epoch = batches_per_epoch.div_ceil(self.cfg.grad_accum_steps) as u64;
         let total_steps = (total_epochs as u64).saturating_mul(steps_per_epoch);
 
@@ -419,7 +646,7 @@ impl WorldTrainer {
             let mut window_finite = true;
             let mut window_t0 = Instant::now();
 
-            let iter = self.loader.epoch(epoch);
+            let iter = self.source.epoch(epoch);
             for (batch_idx, batch_res) in iter.enumerate() {
                 if self.is_stopped() {
                     stopped = true;
@@ -506,7 +733,7 @@ impl WorldTrainer {
             };
             epochs_done = epoch + 1;
 
-            // Optional validation pass.
+            // Optional validation pass (always on raw un-augmented RGB `val_ds`).
             let should_eval = self.val_ds.is_some()
                 && self.cfg.eval_every > 0
                 && (epochs_done.is_multiple_of(self.cfg.eval_every) || epochs_done == total_epochs);
@@ -681,7 +908,6 @@ impl WorldTrainer {
     fn run_validation(&self) -> Result<crate::eval::WorldEvalResult> {
         let val_ds = self.val_ds.as_ref().expect("checked");
         let eval_model = self.clone_eval_model()?;
-        let mut engine = RolloutEngine::new(eval_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
         let eval_cfg = WorldEvalConfig {
             sample: self.cfg.sample,
             horizon: self.cfg.eval_horizon,
@@ -691,7 +917,16 @@ impl WorldTrainer {
             entity_color_tol: 36,
             seed: self.cfg.seed ^ 0xE7A2,
         };
-        WorldEvaluator::evaluate_dataset(&mut engine, val_ds.as_ref(), &eval_cfg)
+        if let Some(ref vae) = self.vae {
+            let eval_vae = vae.clone_weights()?;
+            eval_vae.eval();
+            let latent_model = LatentFlowWorldModel::new(eval_model, eval_vae)?;
+            let mut engine = RolloutEngine::new(latent_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
+            WorldEvaluator::evaluate_dataset(&mut engine, val_ds.as_ref(), &eval_cfg)
+        } else {
+            let mut engine = RolloutEngine::new(eval_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
+            WorldEvaluator::evaluate_dataset(&mut engine, val_ds.as_ref(), &eval_cfg)
+        }
     }
 
     fn clone_eval_model(&self) -> Result<FlowWorldModel> {
@@ -714,118 +949,4 @@ impl WorldTrainer {
             cb(event);
         }
     }
-}
-
-fn build_sequence_loader(
-    ds: Arc<dyn WorldDataset>,
-    cfg: &WorldTrainConfig,
-) -> Result<(SequenceLoader, usize)> {
-    let effective_oversample =
-        if cfg.model.predict_reward_done && ds.has_dones() { cfg.terminal_oversample } else { 1 };
-    // Request one extra preceding context frame when single-step Self-Forcing is enabled (`T = L + 2`)
-    // while keeping `rollout_len = 1` so 100% of episode-final terminal transitions (`c_last = n - 2`)
-    // remain included. Multi-step BPTT (`bptt_steps > 1`) uses `rollout_len = bptt_steps`.
-    let prefix_offset = usize::from(cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0);
-    let loader_context_len = cfg.model.context_len + prefix_offset;
-    let lcfg = SequenceLoaderConfig {
-        batch_size: cfg.batch_size,
-        context_len: loader_context_len,
-        rollout_len: cfg.bptt_steps,
-        frame_stride: 1,
-        size: cfg.model.image_size,
-        start_padding: StartPadding::RepeatFirst,
-        sampling: WindowSampling::AllWindows,
-        u8_frames: false,
-        normalize: FrameNormalize::NegOneToOne,
-        workers: cfg.loader_workers,
-        shuffle: true,
-        drop_last: false,
-        seed: cfg.seed,
-        terminal_oversample: effective_oversample,
-        ..SequenceLoaderConfig::default()
-    };
-    Ok((SequenceLoader::new(ds, lcfg)?, prefix_offset))
-}
-
-fn validate_dataset_action_compat(
-    model_act: &WorldActionConfig,
-    ds_space: &folo_data::world::ActionSpace,
-) -> Result<()> {
-    let ds_act = WorldActionConfig::from_action_space(ds_space)?;
-    if model_act != &ds_act {
-        return Err(WorldError::Invalid(format!(
-            "model action config {model_act:?} does not match dataset action space {ds_act:?}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfig) -> Result<()> {
-    if !saved.model.same_architecture(&cur.model) {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: model config {:?} does not match saved checkpoint {:?}",
-            cur.model, saved.model
-        )));
-    }
-    if saved.seed != cur.seed {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: seed {} does not match saved checkpoint seed {}",
-            cur.seed, saved.seed
-        )));
-    }
-    if saved.batch_size != cur.batch_size
-        || saved.grad_accum_steps != cur.grad_accum_steps
-        || saved.bptt_steps != cur.bptt_steps
-    {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: batch_size/grad_accum_steps/bptt_steps ({}/{}/{}) does not match saved checkpoint ({}/{}/{})",
-            cur.batch_size,
-            cur.grad_accum_steps,
-            cur.bptt_steps,
-            saved.batch_size,
-            saved.grad_accum_steps,
-            saved.bptt_steps
-        )));
-    }
-    if saved.amp != cur.amp {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: amp={} does not match saved checkpoint amp={}",
-            cur.amp, saved.amp
-        )));
-    }
-    if saved.optimizer != cur.optimizer
-        || saved.lr0 != cur.lr0
-        || saved.lrf != cur.lrf
-        || saved.weight_decay != cur.weight_decay
-        || saved.warmup_iters != cur.warmup_iters
-        || saved.wsd_decay_fraction != cur.wsd_decay_fraction
-        || saved.wsd_tail != cur.wsd_tail
-        || saved.grad_clip != cur.grad_clip
-    {
-        return Err(WorldError::Invalid(
-            "cannot resume: optimizer, LR schedule, or grad_clip does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.use_ema != cur.use_ema || (saved.use_ema && saved.ema_power != cur.ema_power) {
-        return Err(WorldError::Invalid(
-            "cannot resume: EMA configuration does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.flow != cur.flow {
-        return Err(WorldError::Invalid(
-            "cannot resume: FlowObjectiveConfig does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.terminal_oversample != cur.terminal_oversample
-        || saved.self_forcing_prob.to_bits() != cur.self_forcing_prob.to_bits()
-    {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: terminal_oversample/self_forcing_prob ({}/{}) does not match saved checkpoint ({}/{})",
-            cur.terminal_oversample,
-            cur.self_forcing_prob,
-            saved.terminal_oversample,
-            saved.self_forcing_prob
-        )));
-    }
-    Ok(())
 }

@@ -14,7 +14,7 @@ pub(super) type UnpackedBatch = (Tensor, Tensor, Tensor, Option<Tensor>, Option<
 
 /// Preceding-step context/action inputs and per-sample eligibility masks for 1- or 2-step Self-Forcing.
 pub(super) struct SelfForcingChain {
-    /// Initial context `[B, 3 * L, H, W]` at the start of the `K`-step chain (`K = actions.len()`, 1 or 2).
+    /// Initial context `[B, C_z * L, H, W]` at the start of the `K`-step chain (`K = actions.len()`, 1 or 2).
     pub init_ctx: Tensor,
     /// Action history tensor `[B, L]` / `[B, L, dim + 1]` for each autoregressive step `0..K`.
     pub actions: Vec<Tensor>,
@@ -24,6 +24,7 @@ pub(super) struct SelfForcingChain {
 
 /// Unpack the target transition `(x1, ctx, act, rew, done)` starting at `prefix_offset` from `batch`.
 ///
+/// Supports both pixel-space batches (`C == 3`) and pre-encoded latent batches (`C == cfg.latent_channels`).
 /// Direct callers (`prefix_offset = 0`) always supervise the first target frame (`frames[L]`),
 /// preserving backwards compatibility for arbitrary `T >= L + 1` batches. When the trainer-owned
 /// loader requests `prefix_offset` preceding context frames (`1` or `2`, keeping `rollout_len = 1`
@@ -41,9 +42,10 @@ pub(super) fn unpack_batch(
 ) -> Result<(UnpackedBatch, Option<SelfForcingChain>)> {
     let [b, t, c, h, w] = batch.shape;
     let l = cfg.context_len;
-    if c != 3 || t < prefix_offset + l + 1 {
+    let c_z = cfg.latent_channels;
+    if c != c_z || t < prefix_offset + l + 1 {
         return Err(WorldError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with context_len={l}, prefix_offset={prefix_offset}",
+            "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, prefix_offset={prefix_offset}",
             batch.shape
         )));
     }
@@ -53,7 +55,7 @@ pub(super) fn unpack_batch(
 
     let offset = prefix_offset;
     let steps = t - 1;
-    let frame_elems = 3 * h * w;
+    let frame_elems = c_z * h * w;
     let ctx_elems = l * frame_elems;
     let act_step = offset + l - 1;
 
@@ -66,8 +68,8 @@ pub(super) fn unpack_batch(
         x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
     }
 
-    let mut ctx = Tensor::from_vec(ctx_buf, [b, 3 * l, h, w])?;
-    let mut x1 = Tensor::from_vec(x1_buf, [b, 3, h, w])?;
+    let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
+    let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
     let mut act = pack_action_window(batch, &cfg.action, b, l, steps, offset, true)?;
 
     let mut rew = if cfg.predict_reward_done && has_rewards {
@@ -116,7 +118,7 @@ pub(super) fn unpack_batch(
                 let base = bi * t * frame_elems + start_off * frame_elems;
                 init_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
             }
-            let mut init_ctx = Tensor::from_vec(init_buf, [b, 3 * l, h, w])?;
+            let mut init_ctx = Tensor::from_vec(init_buf, [b, c_z * l, h, w])?;
             if !device.is_cpu() {
                 init_ctx = init_ctx.to_device(device)?;
             }
@@ -146,8 +148,11 @@ pub(super) fn unpack_batch(
     Ok(((x1, ctx, act, rew, done), sf_chain))
 }
 
-/// Roll out `chain` (`1` or `2` `no_grad` 1-step `t = 0` predictions, clamped to `[-1, 1]`) and
-/// substitute the final `K` context slots of `gt_ctx` for every eligible sample (`mask[bi] == 1.0`).
+/// Roll out `chain` (`1` or `2` `no_grad` 1-step `t = 0` predictions) and substitute the final `K`
+/// context slots of `gt_ctx` for every eligible sample (`mask[bi] == 1.0`).
+///
+/// Pixel-space predictions (`!model.config().latent_space`) are clamped to `[-1, 1]`; latent-space
+/// Gaussian latents (`model.config().latent_space == true`) remain unclamped.
 pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
     model: &W,
     gt_ctx: &Tensor,
@@ -156,9 +161,11 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
     rng: &mut Rng,
 ) -> Result<Tensor> {
     let (b, cc, h, w) = gt_ctx.dims4()?;
-    let l = model.config().context_len;
+    let cfg = model.config();
+    let l = cfg.context_len;
+    let c_z = cfg.latent_channels;
     let k_steps = chain.actions.len();
-    debug_assert_eq!(cc, 3 * l);
+    debug_assert_eq!(cc, c_z * l);
     debug_assert!(k_steps >= 1 && k_steps <= l);
     let device = gt_ctx.device();
 
@@ -168,7 +175,7 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
     let mut cur_ctx = chain.init_ctx.clone();
 
     for step in 0..k_steps {
-        let z0 = Tensor::randn_on([b, 3, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+        let z0 = Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
         let pred = {
             let _amp = amp.then(folo_core::autocast);
             model.predict_velocity(&z0, &cur_ctx, &t_zero, &tau_zero, &chain.actions[step])?
@@ -179,11 +186,12 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             pred.velocity.to_dtype(DType::F32)?
         };
         // At t = 0, 1-step Euler integrates x1_hat = z0 + 1.0 * v_theta(z0, cur_ctx, 0, 0, act).
-        let x_self = z0.add(&v_f32)?.clamp(-1.0, 1.0)?;
+        // Latent-space Gaussian latents must remain unclamped; only pixel-space frames live in [-1, 1].
+        let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
 
         // Ground-truth frame corresponding to this step lives at slot `l - k_steps + step` of `gt_ctx`.
         let gt_slot = l - k_steps + step;
-        let gt_frame = gt_ctx.narrow(1, 3 * gt_slot, 3)?;
+        let gt_frame = gt_ctx.narrow(1, c_z * gt_slot, c_z)?;
         let mask_cpu = Tensor::from_slice(&chain.masks[step], [b, 1, 1, 1])?;
         let mask_4d = if device.is_cpu() { mask_cpu } else { mask_cpu.to_device(device)? };
         let keep_gt = mask_4d.rsub_scalar(1.0)?;
@@ -192,7 +200,7 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
         cur_ctx = if l == 1 {
             next_frame
         } else {
-            let tail = cur_ctx.narrow(1, 3, 3 * (l - 1))?;
+            let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
             Tensor::cat(&[tail, next_frame], 1)?
         };
     }
@@ -365,6 +373,49 @@ mod tests {
             (got[2 * plane] - orig[2 * plane]).abs() < 1e-6
                 && (got[3 * plane] - orig[3 * plane]).abs() < 1e-6,
             "sample 1 (masked out) must remain exact ground truth"
+        );
+    }
+
+    #[test]
+    fn self_forcing_latent_space_stays_unclamped() {
+        // Zero-init latent FlowWorldModel copies its last context frame (`2.75 > 1.0`).
+        // Latent Self-Forcing must preserve values outside [-1, 1] rather than clamping to [-1, 1].
+        let c_z = 4usize;
+        let plane = c_z * 8 * 8;
+        let mut frames = Vec::with_capacity(4 * plane);
+        for v in [2.75f32, 2.75, 2.75, 2.75] {
+            frames.extend(std::iter::repeat_n(v, plane));
+        }
+        let batch = SequenceBatch {
+            frames,
+            frames_u8: Vec::new(),
+            shape: [1, 4, c_z, 8, 8],
+            actions_discrete: vec![0, 1, 2],
+            actions_continuous: Vec::new(),
+            action_dim: 0,
+            rewards: vec![0.0; 3],
+            dones: vec![0; 3],
+            frame_mask: vec![1; 4],
+            step_mask: vec![1; 3],
+            meta: Vec::new(),
+        };
+        let cfg = WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [32, 32],
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_latent_channels(c_z);
+        let ((_, ctx, _, _, _), chain) =
+            unpack_batch(&batch, &cfg, 1, false, false, true, Device::Cpu).unwrap();
+        let chain = chain.expect("latent self-forcing chain present");
+        let model = FlowWorldModel::new(cfg, &mut Rng::seed(13)).unwrap();
+        let sf_ctx = apply_self_forcing(&model, &ctx, &chain, false, &mut Rng::seed(14)).unwrap();
+        let got = sf_ctx.to_vec::<f32>().unwrap();
+        let last_slot_val = got[plane];
+        assert!(
+            (last_slot_val - 2.75).abs() < 1e-4,
+            "latent Self-Forcing must not clamp to [-1, 1], got {last_slot_val}"
         );
     }
 }
