@@ -4,7 +4,7 @@
 [`folo-vision`](../folo-vision/README.md) on top of `folo-core`, `folo-nn`, `folo-gpu`, `folo-data`, and `folo-api`.
 It has zero dependencies on `folo-vision`, `folo-bench`, `folo-server`, `tokio`, or any external ML framework, and its
 inference stack (`SpatialCodec`, `WorldVae`, `WorldModel`, `FlowWorldModel`, `LatentFlowWorldModel`, `OdeSolver`,
-`RolloutEngine`, and byte-based `.folo` loading) compiles cleanly to `wasm32-unknown-unknown`.
+`RolloutEngine`, `BatchedRolloutEngine`, and byte-based `.folo` loading) compiles cleanly to `wasm32-unknown-unknown`.
 
 See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectified Flow math, training recipe, `.folo`
 `TaskKind::World` schema, and measured RTX 4080 SUPER rollout speeds.
@@ -22,6 +22,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `src/flow.rs` | `FlowObjectiveConfig`, `FlowLoss`, `FlowObjective::compute_loss` / `compute_loss_with_memory` (Rectified Flow + context noise + CFG dropout + auxiliary reward/done losses + BPTT memory state threading) |
 | `src/sampler.rs` | `OdeSolver` (`Euler`, `Midpoint`, `Heun`), `SampleConfig`, zero-upload device-resident `sample_next_frame` / `sample_next_frame_from_noise` (`*_with_memory` variants advancing recurrent memory once per environment step) |
 | `src/rollout.rs` | `RolloutState` (including optional device-resident `memory`), `RolloutStep`, `RolloutEngine<W>` with O(1) counterfactual branching and `folo_gpu::ForwardPlans::run_many` replay |
+| `src/batched_rollout/` | `wasm32`-clean `mod.rs` (`BatchedRolloutEngine<W>`, `BatchedNoiseMode`), `state.rs` (`BatchedRolloutState`, `BatchedRolloutStep`), and `helpers.rs` for parallel `B`-branch MPC & counterfactual planning (`reset_broadcast`, `reset_from_rollout_state`, `select_branches`, `step_batch`, and VAE-skipping `step_batch_latents` + `decode_latents`) |
 | `src/io.rs` | `WORLD_FORMAT_SPEC`, `WorldWeightsMeta`, `wasm32`-safe `load_world_weights_from_bytes`, plus native save/load/F16 export and resumable checkpoints |
 | `src/train/` | Native-only (`#[cfg(not(target_arch = "wasm32"))]`) `config.rs` (`WorldTrainConfig` with `bptt_steps`, `terminal_oversample`, `self_forcing_prob`, `cache_ram`, `augment`, `WorldOptimizerChoice`), `batch.rs` (pixel/latent batch unpacking & Self-Forcing context substitution), `latent.rs` (`LatentEpisodeCache`, `CachedLatentEpisode`, and deterministic latent sequence batching), `source.rs` (pixel `SequenceLoader` + `WorldRamCache` and latent batch source dispatch), `memory.rs` (truncated BPTT multi-step unroll), `trainer.rs` (`WorldTrainer` for pixel-space & pre-encoded latent-space training with WSD + `PC-PEMA` + AMP/`GradScaler` + RAM frame caching + sequence augmentation + terminal oversampling + Self-Forcing + BPTT + `WorldEvent` + stop flag) |
 | `src/eval.rs` | `WorldEvalConfig`, `WorldEvalResult`, `WorldEvaluator` (built-in environments and held-out `WorldDataset`s) |
@@ -33,8 +34,10 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `tests/convergence.rs` | Deterministic CPU CI convergence gate (< 5 s) on `arena` 32×32 evaluated through `folo_bench::world::evaluate_world_entry` |
 | `tests/gpu.rs` | GPU vs CPU forward/backward & rollout parity, AMP training step, and `ForwardPlans::run_many` multi-step ODE replay |
 | `tests/vae/` | `main.rs` + `trainer.rs`: `WorldVae` config/shapes/gradients/`.folo` IO, CPU `WorldVaeTrainer` convergence, `latent_scale` calibration, epoch events, `cache_ram` parity, cancellation, `LatentFlowWorldModel` unclamped latent sampling & fork determinism, and GPU latent rollout parity + `ForwardPlans::run_many` at 64×64 & 256×256 |
+| `tests/batched_rollout.rs` | CPU & GPU parity of `BatchedRolloutEngine` vs `B` independent `RolloutEngine` streams (discrete/continuous, stateless/recurrent memory, pixel/`LatentFlowWorldModel`), `step_batch_latents` + `decode_latents`, O(1) fork/restore & `select_branches`, `done_probs` stability & error validation, and GPU `ForwardPlans::run_many` replay |
 | `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (stateless & `memory_channels = 64`; 1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
 | `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE reconstruction PSNR |
+| `benches/batched_rollout.rs` | GPU batched MPC rollout benchmark comparing `BatchedRolloutEngine` (`B = 16`) vs `16×` sequential `RolloutEngine` (`B = 1`) at 64×64 pixel-space and 256×256 latent-space (decoded & latents-only) |
 
 ## Tests and benchmarks
 
@@ -43,10 +46,11 @@ cargo test -p folo-world
 cargo check --target wasm32-unknown-unknown -p folo-world
 cargo bench -p folo-world --bench rollout
 cargo bench -p folo-world --bench latent_rollout
+cargo bench -p folo-world --bench batched_rollout
 cargo run --release -p folo-world --example world-arena
 ```
 
-`tests/gpu.rs` and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
+`tests/gpu.rs`, `tests/batched_rollout.rs`'s GPU test, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading

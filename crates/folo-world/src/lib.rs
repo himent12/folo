@@ -15,12 +15,16 @@
 //!   integrators with zero per-step host-to-device uploads.
 //! - [`RolloutEngine`] & [`RolloutState`]: interactive autoregressive rollouts with O(1) state branching
 //!   and [`folo_gpu::ForwardPlans::run_many`] command-list replay.
+//! - [`BatchedRolloutEngine`] & [`BatchedRolloutState`]: parallel batched autoregressive rollouts across
+//!   `B` counterfactual trajectories in one GPU pass (with optional latent-only planning steps skipping
+//!   VAE decode) for real-time MPC and tree search.
 //! - [`io`]: `.folo` (`TaskKind::World`) weights, F16 export, `wasm32`-safe byte loading, and bit-exact
 //!   resumable checkpoints.
 //! - [`WorldTrainer`] (native): WSD + `PC-PEMA` + AMP/`GradScaler` + truncated BPTT (`bptt_steps`)
 //!   trainer streaming `folo_api::WorldEvent`.
 //! - [`WorldEvaluator`]: horizon, counterfactual ACS, entity-tracking, and reward/done evaluation.
 
+pub mod batched_rollout;
 pub mod codec;
 pub mod config;
 pub mod error;
@@ -34,6 +38,7 @@ pub mod sampler;
 pub mod train;
 pub mod vae;
 
+pub use batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState, BatchedRolloutStep};
 pub use codec::{
     PIXEL_IDENTITY_CODEC, PixelIdentityCodec, SpatialCodec, image_to_neg_one_tensor,
     images_to_context_tensor, neg_one_tensor_to_image,

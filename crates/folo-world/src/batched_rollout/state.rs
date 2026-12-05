@@ -1,0 +1,281 @@
+//! Batched rollout state ([`BatchedRolloutState`]) and per-step output ([`BatchedRolloutStep`])
+//! types with single-transfer CPU decoding helpers.
+
+use folo_core::{DType, Device, Tensor, no_grad};
+use folo_data::Image;
+use folo_data::world::DoneFlag;
+
+use crate::codec::{neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite};
+use crate::error::{Result, WorldError};
+use crate::model::symexp_f32;
+use crate::rollout::RolloutState;
+
+/// Snapshot of a [`crate::BatchedRolloutEngine`]'s device-resident batched context buffer, action
+/// history ring, optional recurrent spatial memory state, batch size, step count, and Philox RNG
+/// stream.
+///
+/// Cloning a [`BatchedRolloutState`] is O(1) (shared immutable tensor storage + counters), making
+/// counterfactual tree branching instantaneous and deterministic.
+#[derive(Debug, Clone)]
+pub struct BatchedRolloutState {
+    /// Device-resident context tensor `[B, C_z * L, H_z, W_z]` (`[-1.0, 1.0]` RGB for
+    /// [`crate::PixelIdentityCodec`], or scaled codec latent space for [`crate::LatentFlowWorldModel`]).
+    pub context: Tensor,
+    /// Device-resident rolling action history (`[B, L]` `U32` for discrete, `[B, L, dim + 1]` for
+    /// continuous), right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately
+    /// preceding the next step.
+    pub action_history: Tensor,
+    /// Optional device-resident recurrent spatial memory state `[B, C_mem, H_b, W_b]` (`None` for
+    /// stateless Markov models where [`crate::WorldModel::memory_shape`] returns `None`).
+    pub memory: Option<Tensor>,
+    /// Number of parallel trajectories (`B >= 1`).
+    pub batch_size: usize,
+    /// Number of transitions stepped since the last reset.
+    pub step: u64,
+    /// Base Philox seed for sampling noise.
+    pub seed: u64,
+    /// Monotonic counter deriving each step's Philox noise stream.
+    pub rng_counter: u64,
+}
+
+impl BatchedRolloutState {
+    /// Extract a single trajectory `branch` (`0..self.batch_size`) as a contiguous single-stream
+    /// [`RolloutState`] suitable for [`crate::RolloutEngine::restore_state`] or
+    /// [`crate::BatchedRolloutEngine::reset_from_rollout_state`].
+    pub fn branch_state(&self, branch: usize) -> Result<RolloutState> {
+        let ctx_b = self.context.dims().first().copied().unwrap_or(0);
+        if self.batch_size == 0 || ctx_b != self.batch_size {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutState::branch_state: inconsistent batch_size {} vs context dims {:?}",
+                self.batch_size,
+                self.context.dims()
+            )));
+        }
+        if branch >= self.batch_size {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutState::branch_state: branch {branch} out of range 0..{}",
+                self.batch_size
+            )));
+        }
+        let _ng = no_grad();
+        let context = self.context.narrow(0, branch, 1)?.contiguous()?;
+        let action_history = self.action_history.narrow(0, branch, 1)?.contiguous()?;
+        let memory = match &self.memory {
+            Some(m) => Some(m.narrow(0, branch, 1)?.contiguous()?),
+            None => None,
+        };
+        Ok(RolloutState {
+            context,
+            action_history,
+            memory,
+            step: self.step,
+            seed: self.seed,
+            rng_counter: self.rng_counter,
+        })
+    }
+}
+
+/// Output of one batched autoregressive transition ([`crate::BatchedRolloutEngine::step_batch`] or
+/// [`crate::BatchedRolloutEngine::step_batch_latents`]).
+#[derive(Debug, Clone)]
+pub struct BatchedRolloutStep {
+    /// Device-resident predicted RGB frames `[B, 3, H, W]` in `[-1.0, 1.0]`, or `None` when pixel
+    /// decoding was skipped via [`crate::BatchedRolloutEngine::step_batch_latents`].
+    pub frames: Option<Tensor>,
+    /// Pre-clamp sampled latents `[B, C_z, H_z, W_z]` directly from the ODE integrator so planners
+    /// and evaluators can detect `NaN`/`±inf` before clamping or RGB decoding, or decode selected
+    /// branches lazily with [`crate::BatchedRolloutEngine::decode_latents`].
+    pub raw_latents: Tensor,
+    /// Optional device-resident symlog rewards `[B, 1]`.
+    pub reward_tensor: Option<Tensor>,
+    /// Optional device-resident 2-class done logits `[B, 2]` (`[running, terminated]`).
+    pub done_logits: Option<Tensor>,
+    /// 1-based step index after applying the action batch.
+    pub step: u64,
+}
+
+impl BatchedRolloutStep {
+    /// Number of parallel trajectories `B` in this step output.
+    pub fn batch_size(&self) -> usize {
+        self.raw_latents.dims().first().copied().unwrap_or(0)
+    }
+
+    /// Download and invert symlog reward scalars for all `B` branches in a single CPU transfer.
+    pub fn rewards(&self) -> Result<Option<Vec<f32>>> {
+        let Some(ref t) = self.reward_tensor else {
+            return Ok(None);
+        };
+        let b = self.batch_size();
+        if b == 0 || (t.dims() != [b, 1] && t.dims() != [b]) {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::rewards: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
+                t.dims()
+            )));
+        }
+        let vals = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+        Ok(Some(vals.into_iter().map(symexp_f32).collect()))
+    }
+
+    /// Download 2-class done logits for all `B` branches in a single CPU transfer and compute
+    /// numerically stable `P(terminated) = softmax(done_logits)[..., 1]`.
+    ///
+    /// Returns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any
+    /// non-finite (`NaN`/`±inf`) logit.
+    pub fn done_probs(&self) -> Result<Option<Vec<f32>>> {
+        let Some(vals) = self.download_done_logits("done_probs")? else {
+            return Ok(None);
+        };
+        let mut probs = Vec::with_capacity(vals.len() / 2);
+        for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
+            if !l0.is_finite() || !l1.is_finite() {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutStep::done_probs: branch {branch} contains non-finite logits ({l0}, {l1})"
+                )));
+            }
+            // Compute in f64 so `l0 - l1` cannot overflow even at extreme finite f32 magnitudes.
+            let diff = f64::from(l0) - f64::from(l1);
+            let p = if diff >= 0.0 {
+                let e = (-diff).exp();
+                e / (1.0 + e)
+            } else {
+                1.0 / (1.0 + diff.exp())
+            };
+            probs.push(p as f32);
+        }
+        Ok(Some(probs))
+    }
+
+    /// Download 2-class done logits for all `B` branches in a single CPU transfer and decode each
+    /// branch into a [`DoneFlag`] (`Terminated` iff `logit_terminated > logit_running`).
+    ///
+    /// Returns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any
+    /// non-finite (`NaN`/`±inf`) logit.
+    pub fn dones(&self) -> Result<Option<Vec<DoneFlag>>> {
+        let Some(vals) = self.download_done_logits("dones")? else {
+            return Ok(None);
+        };
+        let mut flags = Vec::with_capacity(vals.len() / 2);
+        for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
+            if !l0.is_finite() || !l1.is_finite() {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutStep::dones: branch {branch} contains non-finite logits ({l0}, {l1})"
+                )));
+            }
+            flags.push(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running });
+        }
+        Ok(Some(flags))
+    }
+
+    /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].
+    ///
+    /// Returns [`WorldError::Invalid`] if `branch >= B` or if [`Self::frames`] is `None` (produced
+    /// by [`crate::BatchedRolloutEngine::step_batch_latents`]).
+    pub fn frame_image(&self, branch: usize) -> Result<Image> {
+        let frames = self.require_frames("frame_image", branch)?;
+        let single = frames.narrow(0, branch, 1)?;
+        neg_one_tensor_to_image(&single)
+    }
+
+    /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`],
+    /// returning `Ok(None)` if either that branch's [`Self::raw_latents`] (pre-clamp) or
+    /// [`Self::frames`] contains any non-finite value (`NaN`/`±inf`).
+    pub fn frame_image_checked(&self, branch: usize) -> Result<Option<Image>> {
+        let frames = self.require_frames("frame_image_checked", branch)?;
+        let raw_single = self.raw_latents.narrow(0, branch, 1)?;
+        if !tensor_all_finite(&raw_single)? {
+            return Ok(None);
+        }
+        let single = frames.narrow(0, branch, 1)?;
+        neg_one_tensor_to_image_checked(&single)
+    }
+
+    /// Download and convert all `B` decoded RGB frames in a single CPU transfer.
+    pub fn frame_images(&self) -> Result<Vec<Image>> {
+        let Some(ref frames) = self.frames else {
+            return Err(WorldError::Invalid(
+                "BatchedRolloutStep::frame_images: frames were not decoded for this step (use step_batch or BatchedRolloutEngine::decode_latents)".into(),
+            ));
+        };
+        let (b, c, h, w) = frames.dims4().map_err(|_| {
+            WorldError::Invalid(format!(
+                "BatchedRolloutStep::frame_images: expected [B, 3, H, W], got {:?}",
+                frames.dims()
+            ))
+        })?;
+        if c != 3 {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::frame_images: expected 3 channels, got {c}"
+            )));
+        }
+        let cpu = if frames.dtype() == DType::F32 {
+            frames.to_device(Device::Cpu)?
+        } else {
+            frames.to_dtype(DType::F32)?.to_device(Device::Cpu)?
+        };
+        let vals = cpu.to_vec::<f32>()?;
+        let plane = h * w;
+        let stride = 3 * plane;
+        let mut images = Vec::with_capacity(b);
+        for chunk in vals.chunks_exact(stride) {
+            let (r, rest) = chunk.split_at(plane);
+            let (g, bl) = rest.split_at(plane);
+            let mut rgb = vec![0u8; stride];
+            for i in 0..plane {
+                rgb[i * 3] = neg_one_to_u8(r[i]);
+                rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
+                rgb[i * 3 + 2] = neg_one_to_u8(bl[i]);
+            }
+            images.push(Image { width: w as u32, height: h as u32, data: rgb });
+        }
+        Ok(images)
+    }
+
+    fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> {
+        let Some(ref t) = self.done_logits else {
+            return Ok(None);
+        };
+        let b = self.batch_size();
+        if b == 0 || t.dims() != [b, 2] {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::{caller}: expected done_logits shape [{b}, 2], got {:?}",
+                t.dims()
+            )));
+        }
+        let vals = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+        Ok(Some(vals))
+    }
+
+    fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
+        let Some(ref frames) = self.frames else {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::{caller}: frames were not decoded for this step (use step_batch or BatchedRolloutEngine::decode_latents)"
+            )));
+        };
+        let (b, c, _, _) = frames.dims4().map_err(|_| {
+            WorldError::Invalid(format!(
+                "BatchedRolloutStep::{caller}: expected frames shape [B, 3, H, W], got {:?}",
+                frames.dims()
+            ))
+        })?;
+        if c != 3 {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::{caller}: expected 3 channels, got {c}"
+            )));
+        }
+        if branch >= b {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::{caller}: branch {branch} out of range 0..{b}"
+            )));
+        }
+        Ok(frames)
+    }
+}
+
+#[inline]
+fn neg_one_to_u8(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let u = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor();
+    u.clamp(0.0, 255.0) as u8
+}
