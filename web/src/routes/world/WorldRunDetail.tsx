@@ -70,7 +70,14 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
     });
   });
 
-  const latestEpoch = computed(() => (props.epochs.length ? props.epochs[props.epochs.length - 1]! : null));
+  const evalEpochs = computed(() => {
+    const measured = props.epochs.filter((e) => e.rollout.length > 0);
+    return measured.length ? measured : props.epochs;
+  });
+  const latestEpoch = computed(() => {
+    const list = evalEpochs.get();
+    return list.length ? list[list.length - 1]! : null;
+  });
   const sizeLabel = computed(() => formatWorldSize(props.run.config.width, props.run.config.height, props.run.config.imgsz));
   const memChannels = computed(() => props.run.config.memory_channels ?? 0);
   const bpttSteps = computed(() => props.run.config.bptt_steps ?? 1);
@@ -118,10 +125,20 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
     }));
   });
 
+  const ssimDomain = computed<[number, number]>(() => {
+    let min = 0;
+    for (const s of rolloutSeries.get()) {
+      for (const p of s.points) {
+        if (p.y < min) min = p.y;
+      }
+    }
+    return min < 0 ? [Math.max(-1, Math.floor(min * 10) / 10), 1] : [0, 1];
+  });
+
   const acsSeries = computed<Series[]>(() => [
     {
       id: 'acs_acc', label: 'ACS Acc (%)', color: 'var(--chart-3)', fill: true,
-      points: props.epochs.map((e) => ({ x: e.epoch, y: e.acs_acc * 100 })),
+      points: evalEpochs.get().map((e) => ({ x: e.epoch, y: e.acs_acc * 100 })),
     },
   ]);
 
@@ -212,7 +229,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
             series={rolloutSeries.get()}
             height={200}
             xInteger
-            yDomain={rolloutMetric.get() === 'ssim' ? [0, 1] : undefined}
+            yDomain={rolloutMetric.get() === 'ssim' ? ssimDomain.get() : undefined}
             yFormat={rolloutMetric.get() === 'psnr' ? (v) => `${v.toFixed(1)} dB` : (v) => v.toFixed(2)}
           />
         </Panel>

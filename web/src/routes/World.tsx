@@ -201,7 +201,7 @@ export default function World() {
           <div id="world-panel" role="tabpanel" aria-labelledby={`world-${tab.get()}`}>
             {tab.get() === 'playground' ? (
               <PlaygroundTab
-                models={models.data ?? []}
+                models={(models.data ?? []).filter((m) => m.imgsz > 0)}
                 runs={runs.data ?? []}
                 envs={envs.data ?? []}
                 datasets={datasets.data ?? []}

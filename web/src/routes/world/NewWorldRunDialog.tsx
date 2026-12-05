@@ -153,7 +153,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   });
 
   const datasetOptions = computed(() => props.datasets.map((d) => ({ value: d.id, label: d.name })));
-  const vaeSuggestions = computed(() => props.models.filter((m) => m.id.startsWith('wvae_')));
+  const vaeSuggestions = computed(() => props.models.filter((m) => m.imgsz === 0 || m.id.startsWith('wvae_')));
 
   const runOnOptions = computed(() => [
     { value: LOCAL, label: 'This machine' },
@@ -267,7 +267,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
       terminalOversample = t;
     }
 
-    const vaeId = formVaeId.peek().trim();
+    const vaeId = onCloud.peek() ? '' : formVaeId.peek().trim();
 
     let compute: Compute | undefined;
     if (onCloud.peek()) {
@@ -494,7 +494,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                 <Input id="wrun-bptt" type="number" min={1} max={64} value={formBptt.get()} oninput={(e) => formBptt.set((e.currentTarget as HTMLInputElement).value)} />
               </Field>
               <Field label="Self-forcing prob" for="wrun-sf" optional hint="0–1 (blank = trainer default)">
-                <Input id="wrun-sf" type="number" min={0} max={1} step={0.05} placeholder="Default" value={formSelfForcing.get()} oninput={(e) => formSelfForcing.set((e.currentTarget as HTMLInputElement).value)} />
+                <Input id="wrun-sf" type="number" min={0} max={1} step="any" placeholder="Default" value={formSelfForcing.get()} oninput={(e) => formSelfForcing.set((e.currentTarget as HTMLInputElement).value)} />
               </Field>
             </div>
             <div class="two-col">
@@ -505,13 +505,20 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                 label="Spatial VAE"
                 for="wrun-vae"
                 optional
-                hint={vaeSuggestions.get().length ? `${vaeSuggestions.get().length} registered WorldVae available · leave empty for pixel space` : 'Leave empty for pixel space'}
+                hint={
+                  onCloud.get()
+                    ? 'Local only — cloud world runs train in pixel space'
+                    : vaeSuggestions.get().length
+                      ? `${vaeSuggestions.get().length} registered WorldVae available · leave empty for pixel space`
+                      : 'Leave empty for pixel space'
+                }
               >
                 <Input
                   id="wrun-vae"
-                  list={vaeSuggestions.get().length ? 'wrun-vae-options' : undefined}
-                  placeholder="Optional registered WorldVae ID (leave empty for pixel space)"
-                  value={formVaeId.get()}
+                  disabled={onCloud.get()}
+                  list={!onCloud.get() && vaeSuggestions.get().length ? 'wrun-vae-options' : undefined}
+                  placeholder={onCloud.get() ? 'Local only' : 'Optional registered WorldVae ID (leave empty for pixel space)'}
+                  value={onCloud.get() ? '' : formVaeId.get()}
                   oninput={(e) => formVaeId.set((e.currentTarget as HTMLInputElement).value)}
                 />
                 {vaeSuggestions.get().length ? (

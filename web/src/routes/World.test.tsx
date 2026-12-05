@@ -437,22 +437,12 @@ describe('World Models route (#/world)', () => {
     click(btn(dlg, '128×72'));
     typeIn(q<HTMLInputElement>('#wrun-name', dlg)!, 'sota-cloud-run');
 
-    // Select configured cloud connection and wait for GPU offers
-    await until(() => (q<HTMLSelectElement>('#wrun-runon', dlg)?.options.length ?? 0) >= 2, 'cloud connections loaded');
-    const runOnSel = q<HTMLSelectElement>('#wrun-runon', dlg)!;
-    const cloudConnId = runOnSel.options[1]!.value;
-    chooseOpt(runOnSel, cloudConnId);
-    await until(() => {
-      const offerSel = q<HTMLSelectElement>('#wrun-offer', dlg);
-      return !!offerSel && !offerSel.disabled && offerSel.value !== '';
-    }, 'cloud GPU offers loaded');
-
     // Spatial VAE datalist MUST offer explicit wvae_* codecs and MUST NOT mislabel wm_* latent world models as VAEs
     const vaeOptValues = qa<HTMLOptionElement>('#wrun-vae-options option', dlg).map((o) => o.value);
     expect(vaeOptValues).toContain('wvae_f8');
     expect(vaeOptValues).not.toContain('wm_latent_world');
 
-    // Configure Advanced / SOTA recipe controls
+    // Configure Advanced / SOTA recipe controls + local Spatial VAE
     const memGroup = q('[aria-label="Recurrent spatial memory channels"]', dlg)!;
     click(btn(memGroup, '32 ch'));
     typeIn(q<HTMLInputElement>('#wrun-bptt', dlg)!, '4');
@@ -462,6 +452,17 @@ describe('World Models route (#/world)', () => {
     const advSwitches = qa<HTMLInputElement>('details.advanced input[role="switch"]', dlg);
     click(advSwitches[0]!); // cache_ram
     click(advSwitches[1]!); // flip_augment
+
+    // Selecting a cloud GPU disables Spatial VAE (server enforces local-only VAE) and omits vae_id on submit
+    await until(() => (q<HTMLSelectElement>('#wrun-runon', dlg)?.options.length ?? 0) >= 2, 'cloud connections loaded');
+    const runOnSel = q<HTMLSelectElement>('#wrun-runon', dlg)!;
+    const cloudConnId = runOnSel.options[1]!.value;
+    chooseOpt(runOnSel, cloudConnId);
+    await until(() => {
+      const offerSel = q<HTMLSelectElement>('#wrun-offer', dlg);
+      return !!offerSel && !offerSel.disabled && offerSel.value !== '';
+    }, 'cloud GPU offers loaded');
+    expect(q<HTMLInputElement>('#wrun-vae', dlg)?.disabled).toBe(true);
 
     await submitForm(dlg);
     await until(() => createSpy.mock.calls.length === 1, 'createWorldRun called');
@@ -474,17 +475,32 @@ describe('World Models route (#/world)', () => {
     expect(sent.terminal_oversample).toBe(4);
     expect(sent.cache_ram).toBe(true);
     expect(sent.flip_augment).toBe(true);
-    expect(sent.vae_id).toBe('wvae_f8');
+    expect(sent.vae_id).toBeUndefined();
     expect(sent.compute?.connection_id).toBe(cloudConnId);
     expect(sent.compute?.offer_id).toBeTruthy();
 
-    // Created run detail renders rectangular W×H, memory, latent, and cloud badges
+    // Created cloud run detail renders rectangular W×H, memory, and cloud badges
     await until(() => textOf(q('[data-world-run-detail]', target)).includes('sota-cloud-run'), 'new run selected');
     const detailText = textOf(q('[data-world-run-detail]', target));
     expect(detailText).toContain('128×72');
     expect(detailText).toContain('mem 32ch');
-    expect(detailText).toContain('Latent');
     expect(detailText).toContain('Cloud');
+
+    // Re-open dialog on This machine -> Spatial VAE is enabled again and submits vae_id without compute
+    click(btn(target, 'New World Run'));
+    await until(() => q('dialog[open]', target), 'reopen new world run dialog');
+    const dlg2 = q('dialog[open]', target)!;
+    chooseOpt(q<HTMLSelectElement>('#wrun-runon', dlg2)!, 'local');
+    typeIn(q<HTMLInputElement>('#wrun-name', dlg2)!, 'sota-local-vae');
+    expect(q<HTMLInputElement>('#wrun-vae', dlg2)?.disabled).toBe(false);
+    typeIn(q<HTMLInputElement>('#wrun-vae', dlg2)!, 'wvae_f8');
+    await submitForm(dlg2);
+    await until(() => createSpy.mock.calls.length === 2, 'second createWorldRun called');
+    const sentLocal = createSpy.mock.calls[1]![0];
+    expect(sentLocal.vae_id).toBe('wvae_f8');
+    expect(sentLocal.compute).toBeUndefined();
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('sota-local-vae'), 'local vae run selected');
+    expect(textOf(q('[data-world-run-detail]', target))).toContain('Latent');
   });
 
   it('Runs detail: renders per-horizon rollout PSNR/SSIM decay chart, ACS chart, and opens mid-run Playground via run_id + checkpoint', async () => {

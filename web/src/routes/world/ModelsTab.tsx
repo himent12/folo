@@ -192,6 +192,7 @@ export default function ModelsTab(props: ModelsTabProps) {
                 <For each={props.models} key={(m) => m.id}>
                   {(m) => {
                     const ev = () => reportOf(m());
+                    const isVae = () => m().imgsz === 0;
                     return (
                       <tr
                         class="link"
@@ -208,12 +209,12 @@ export default function ModelsTab(props: ModelsTabProps) {
                           <div class="name-cell">
                             <span class="name">{m().name}</span>
                             {(m().memory_channels ?? 0) > 0 ? <Badge mono>{`mem ${m().memory_channels}ch`}</Badge> : null}
-                            {m().latent_space ? <Badge tone="accent">Latent</Badge> : null}
+                            {isVae() ? <Badge tone="accent">VAE</Badge> : m().latent_space ? <Badge tone="accent">Latent</Badge> : null}
                           </div>
                         </td>
                         <td class="hide-sm"><Ident value={m().arch} /></td>
-                        <td class="hide-md num muted">{`${formatWorldSize(m().width, m().height, m().imgsz)} · ${m().context_frames}f`}</td>
-                        <td class="hide-lg muted">{`${m().solver} · ${m().denoise_steps}s`}</td>
+                        <td class="hide-md num muted">{isVae() ? '—' : `${formatWorldSize(m().width, m().height, m().imgsz)} · ${m().context_frames}f`}</td>
+                        <td class="hide-lg muted">{isVae() ? '—' : `${m().solver} · ${m().denoise_steps}s`}</td>
                         <td class="hide-lg">{m().precision ? <Badge mono>{m().precision}</Badge> : <span class="faint">—</span>}</td>
                         <td class="r hide-md num muted">{`${compact(m().params)} · ${bytes(m().bytes, prefs.units)}`}</td>
                         <td class="r num hide-sm">
@@ -221,19 +222,35 @@ export default function ModelsTab(props: ModelsTabProps) {
                         </td>
                         <td class="r" onclick={(e) => e.stopPropagation()}>
                           <div class="row-acts">
-                            <Button size="sm" variant="primary" icon={Play} onclick={() => props.onOpenPlayground(m().id)}>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              icon={Play}
+                              disabled={isVae()}
+                              title={isVae() ? 'Spatial VAE codec — select as Spatial VAE in New World Run.' : undefined}
+                              onclick={() => props.onOpenPlayground(m().id)}
+                            >
                               Playground
                             </Button>
                             <span class="row-extra">
                               <Button
                                 size="sm"
                                 icon={Gauge}
+                                disabled={isVae()}
+                                title={isVae() ? 'Spatial VAE codecs cannot be evaluated as world rollouts.' : undefined}
                                 loading={evalBusyId.get() === m().id}
                                 onclick={() => void runEval(m())}
                               >
                                 Evaluate
                               </Button>
-                              <Button size="sm" variant="ghost" icon={Upload} aria-label={`Export ${m().name}`} onclick={() => openExport(m())} />
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={Upload}
+                                disabled={isVae()}
+                                aria-label={`Export ${m().name}`}
+                                onclick={() => openExport(m())}
+                              />
                               <Button
                                 size="sm"
                                 variant="ghost"
@@ -258,7 +275,7 @@ export default function ModelsTab(props: ModelsTabProps) {
       </Panel>
 
       {/* Selected Model Evaluation & Horizon Decay Report */}
-      {selectedModel.get() ? (
+      {selectedModel.get() && selectedModel.get()!.imgsz > 0 ? (
         <Panel
           title={`Evaluation · ${selectedModel.get()!.name}`}
           meta={

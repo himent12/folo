@@ -200,6 +200,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
 
   const browserDisabledReason = computed<string | null>(() => {
     if (runTarget.get()) return 'Mid-run checkpoint sessions run on the server.';
+    if (model.get()?.latent_space) return 'Latent-space models run on the server.';
     if (hub.mode === 'mock') return 'In-browser FoloWorld needs a live server with .folo weights.';
     if (wasmWorldReady.get() === false) return 'folo-wasm is not built in public/folo-wasm/. Run scripts/build-wasm.sh (or build-wasm.ps1).';
     return null;
@@ -249,6 +250,13 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       runTarget.set(req ? { ...req } : null);
       if (req && runOn.peek() !== 'server') runOn.set('server');
     });
+  });
+
+  // Latent-space models currently execute on the server; revert browser backend when switching to one
+  effect(() => {
+    if (model.get()?.latent_space && untrack(() => runOn.get()) !== 'server') {
+      runOn.set('server');
+    }
   });
 
   // Apply URL `?model=` once per distinct requested value, and fall back to first model if current disappears
