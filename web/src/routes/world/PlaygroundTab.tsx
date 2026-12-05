@@ -5,7 +5,7 @@ import Play from '$icons/play';
 import RotateCcw from '$icons/rotate-ccw';
 import Sparkles from '$icons/sparkles';
 import { computed, css, effect, For, Index, onCleanup } from 'fw';
-import type { WorldDataset, WorldEnvInfo, WorldModel, WorldOdeSolver } from '$lib/api/types';
+import type { WorldCheckpointKind, WorldDataset, WorldEnvInfo, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
 import Sparkline from '$lib/charts/Sparkline';
 import { ms, num } from '$lib/format';
 import { PHASE_TEXT } from '$lib/inference/browser';
@@ -25,18 +25,21 @@ import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
 import Stat from '$lib/ui/Stat';
 import Switch from '$lib/ui/Switch';
-import { createPlaygroundState, type InitSourceMode, type WorldRunOn } from './playgroundState';
+import { createPlaygroundState, type InitSourceMode, type RunCheckpointTarget, type WorldRunOn } from './playgroundState';
 import { drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyHintForAction, keyToDiscreteAction } from './worldCanvas';
 
 export interface PlaygroundTabProps {
   models: WorldModel[];
+  runs: WorldRun[];
   envs: WorldEnvInfo[];
   datasets: WorldDataset[];
   loading: boolean;
   error: unknown;
   initialModelId: string | null;
+  initialRunTarget: RunCheckpointTarget | null;
   onRefresh: () => void;
   onSelectModel?: (id: string) => void;
+  onSelectRunCheckpoint?: (checkpoint: WorldCheckpointKind) => void;
   onGoModels?: () => void;
 }
 
@@ -62,12 +65,19 @@ const HORIZON_OPTIONS = [
   { value: '6', label: '6 steps' },
 ];
 
+const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [
+  { value: 'best', label: 'best' },
+  { value: 'last', label: 'last' },
+];
+
 export default function PlaygroundTab(props: PlaygroundTabProps) {
   const st = createPlaygroundState({
     models: () => props.models,
+    runs: () => props.runs,
     envs: () => props.envs,
     datasets: () => props.datasets,
     initialModelId: () => props.initialModelId,
+    initialRunTarget: () => props.initialRunTarget,
   });
 
   let predCanvas: HTMLCanvasElement | undefined;
@@ -122,9 +132,15 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     return st.runOn.get() !== 'server' && ph !== 'idle' && ph !== 'ready' ? PHASE_TEXT[ph] : null;
   });
   const stageMeta = computed(() => {
-    const m = st.model.get();
-    if (!m) return undefined;
-    return `${m.imgsz}×${m.imgsz} · ${st.solver.get()} · ${st.denoiseSteps.get()} ${st.denoiseSteps.get() === 1 ? 'step' : 'steps'}`;
+    const sz = st.activeSize.get();
+    if (!sz) return undefined;
+    return `${sz[0]}×${sz[1]} · ${st.solver.get()} · ${st.denoiseSteps.get()} ${st.denoiseSteps.get() === 1 ? 'step' : 'steps'}`;
+  });
+  const frameAspect = computed(() => `${st.frame.get().width} / ${st.frame.get().height}`);
+  const hasTarget = computed(() => props.models.length > 0 || st.runTarget.get() !== null);
+  const runHasBothCkpts = computed(() => {
+    const r = st.activeRun.get();
+    return Boolean(r?.has_best && r?.has_checkpoint);
   });
   const runOnNote = computed(() => {
     const w = st.webgpuDisabledReason.get();
@@ -136,15 +152,15 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
 
   return (
     <div class="world-pg" data-world-tab="playground">
-      {props.error && !props.models.length ? (
+      {props.error && !hasTarget.get() ? (
         <Panel pad="none">
           <ErrorState error={props.error} title="Could not load world models" retry={props.onRefresh} />
         </Panel>
-      ) : props.loading && !props.models.length ? (
+      ) : props.loading && !hasTarget.get() ? (
         <Panel>
           <p class="muted-note">Loading world models…</p>
         </Panel>
-      ) : !props.models.length ? (
+      ) : !hasTarget.get() ? (
         <Panel pad="none">
           <EmptyState
             icon={Sparkles}
@@ -163,7 +179,9 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                 meta={stageMeta.get()}
                 actions={() => (
                   <div class="stage-acts">
-                    {st.model.get() ? <Ident value={st.model.get()!.arch} /> : null}
+                    {st.activeArch.get() ? <Ident value={st.activeArch.get()!} /> : null}
+                    {st.activeMemoryChannels.get() > 0 ? <Badge mono>{`mem ${st.activeMemoryChannels.get()}ch`}</Badge> : null}
+                    {st.activeLatentSpace.get() ? <Badge tone="accent">Latent</Badge> : null}
                     <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>
                   </div>
                 )}
@@ -175,17 +193,17 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                   {hasRealSplit.get() ? (
                     <>
                       <figure class="frame-box">
-                        <canvas class="pixel-canvas" ref={(el) => (realCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Real environment frame" />
+                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (realCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Real environment frame" />
                         <figcaption>Real environment</figcaption>
                       </figure>
                       <figure class="frame-box">
-                        <canvas class="pixel-canvas" ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
+                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
                         <figcaption>World model</figcaption>
                       </figure>
                     </>
                   ) : (
                     <figure class="frame-box single">
-                      <canvas class="pixel-canvas" ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
+                      <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
                       {st.frame.get().url ? (
                         <img class="sr-frame" src={st.frame.get().url!} alt={`World frame at step ${st.stepCount.get()}`} />
                       ) : null}
@@ -227,15 +245,35 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
             <div class="rail-col">
               <Panel title="Session & Sampler">
                 <div class="rail-stack">
-                  <Field label="World model" for="world-model-select">
-                    <Select
-                      id="world-model-select"
-                      label="World model"
-                      value={st.modelId.get()}
-                      options={modelOptions.get()}
-                      onchange={(v) => { st.modelId.set(v); props.onSelectModel?.(v); }}
-                    />
-                  </Field>
+                  {st.runTarget.get() ? (
+                    <div class="run-ckpt-banner" data-playground-run-target>
+                      <div class="run-ckpt-head">
+                        <Badge tone="accent">{`${st.runTarget.get()!.checkpoint} checkpoint`}</Badge>
+                        <span class="run-ckpt-name">{st.activeRun.get()?.name ?? st.runTarget.get()!.runId}</span>
+                      </div>
+                      {runHasBothCkpts.get() ? (
+                        <Segmented<WorldCheckpointKind>
+                          label="Active run checkpoint"
+                          size="sm"
+                          value={st.runTarget.get()!.checkpoint}
+                          onchange={(v) => { st.selectRunCheckpoint(v); props.onSelectRunCheckpoint?.(v); }}
+                          options={CHECKPOINT_OPTIONS}
+                        />
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {props.models.length > 0 ? (
+                    <Field label="World model" for="world-model-select">
+                      <Select
+                        id="world-model-select"
+                        label="World model"
+                        value={st.runTarget.get() ? '' : st.modelId.get()}
+                        options={st.runTarget.get() ? [{ value: '', label: `Run: ${st.activeRun.get()?.name ?? st.runTarget.get()!.runId} (${st.runTarget.get()!.checkpoint})` }, ...modelOptions.get()] : modelOptions.get()}
+                        onchange={(v) => { if (!v) return; st.selectModel(v); props.onSelectModel?.(v); }}
+                      />
+                    </Field>
+                  ) : null}
 
                   <Field label="Run on" hint={runOnNote.get() ?? undefined}>
                     <Segmented<WorldRunOn>
@@ -460,7 +498,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                           <Index each={b().frames}>
                             {(url, idx) => (
                               <figure class="cf-frame">
-                                {url() ? <img src={url()} alt={`${b().label} step ${idx + 1}`} /> : <div class="cf-blank" />}
+                                {url() ? <img style:aspect-ratio={frameAspect.get()} src={url()} alt={`${b().label} step ${idx + 1}`} /> : <div class="cf-blank" style:aspect-ratio={frameAspect.get()} />}
                                 <figcaption class="num">{`t+${idx + 1}`}</figcaption>
                               </figure>
                             )}
@@ -493,8 +531,11 @@ css`
   .canvas-well { display: grid; place-items: center; padding: var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
   .canvas-well.split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
   .frame-box { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); width: 100%; }
-  .frame-box.single { max-width: 320px; }
-  .pixel-canvas { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-app); }
+  .frame-box.single { max-width: 360px; }
+  .pixel-canvas { width: 100%; image-rendering: pixelated; border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-app); }
+  .run-ckpt-banner { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
+  .run-ckpt-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+  .run-ckpt-name { font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-primary); }
   .sr-frame { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   figcaption { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .telemetry { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-4); }

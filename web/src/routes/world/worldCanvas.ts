@@ -134,3 +134,24 @@ export function defaultCounterfactualActions(space: WorldActionSpace): { id: str
 export function formatPsnr(psnr: number | null | undefined): string {
   return typeof psnr === 'number' && Number.isFinite(psnr) ? `${psnr.toFixed(2)} dB` : '—';
 }
+
+/** Resolves effective `[width, height]` from optional rectangular fields and square fallback `imgsz`. */
+export function resolveWorldSize(
+  width: number | null | undefined,
+  height: number | null | undefined,
+  fallback: number,
+): [number, number] {
+  const w = typeof width === 'number' && width > 0 ? width : fallback;
+  const h = typeof height === 'number' && height > 0 ? height : fallback;
+  return [w, h];
+}
+
+/** Formats rectangular or square world frame dimensions as `W×H`. */
+export function formatWorldSize(
+  width: number | null | undefined,
+  height: number | null | undefined,
+  fallback: number,
+): string {
+  const [w, h] = resolveWorldSize(width, height, fallback);
+  return `${w}×${h}`;
+}

@@ -105,7 +105,8 @@ describe('World Models route (#/world)', () => {
     await until(() => textOf(target).includes('arena-ci-run'), 'created world run');
 
     // Stop the newly launched active run
-    click(q<HTMLButtonElement>('button[aria-label="Stop arena-ci-run"]', target)!);
+    const stopBtn = await until(() => q<HTMLButtonElement>('button[aria-label="Stop arena-ci-run"]', target), 'stop button for created run');
+    click(stopBtn);
     await until(() => q('button[aria-label="Delete arena-ci-run"]', target), 'stopped run shows delete');
   });
 
@@ -382,5 +383,149 @@ describe('World Models route (#/world)', () => {
     const { target: noWorldTarget } = openRoute('/playground', () => <Playground />, { api: 'no-world', features: [] });
     await new Promise((r) => setTimeout(r, 30));
     expect(q('nav[aria-label="Playground and world models"]', noWorldTarget)).toBeNull();
+  });
+
+  it('New World Run dialog: submits rectangular WxH preset, SOTA recipe fields, VAE picker, and cloud compute', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    const origModels = api.worldModels.bind(api);
+    api.worldModels = async () => {
+      const list = await origModels();
+      return [
+        ...list,
+        {
+          ...list[0]!,
+          id: 'wm_vae_f8',
+          name: 'arena-vae-f8',
+          width: 128,
+          height: 72,
+          imgsz: 128,
+          latent_space: true,
+        },
+      ];
+    };
+    const createSpy = vi.spyOn(api, 'createWorldRun');
+
+    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    await until(() => q('[data-world-run-detail]', target), 'run detail loaded');
+
+    click(btn(target, 'New World Run'));
+    await until(() => q('dialog[open]', target), 'new world run dialog');
+    const dlg = q('dialog[open]', target)!;
+
+    // Pick rectangular 128×72 preset
+    click(btn(dlg, '128×72'));
+    expect(q<HTMLInputElement>('#wrun-width', dlg)?.value).toBe('128');
+    expect(q<HTMLInputElement>('#wrun-height', dlg)?.value).toBe('72');
+
+    // Invalid custom width (not multiple of 8) is refused client-side
+    typeIn(q<HTMLInputElement>('#wrun-width', dlg)!, '70');
+    await submitForm(dlg);
+    expect(textOf(dlg)).toContain('multiple of 8');
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Restore 128×72 preset and name the run
+    click(btn(dlg, '128×72'));
+    typeIn(q<HTMLInputElement>('#wrun-name', dlg)!, 'sota-cloud-run');
+
+    // Select configured cloud connection and wait for GPU offers
+    await until(() => (q<HTMLSelectElement>('#wrun-runon', dlg)?.options.length ?? 0) >= 2, 'cloud connections loaded');
+    const runOnSel = q<HTMLSelectElement>('#wrun-runon', dlg)!;
+    const cloudConnId = runOnSel.options[1]!.value;
+    chooseOpt(runOnSel, cloudConnId);
+    await until(() => {
+      const offerSel = q<HTMLSelectElement>('#wrun-offer', dlg);
+      return !!offerSel && !offerSel.disabled && offerSel.value !== '';
+    }, 'cloud GPU offers loaded');
+
+    // Configure Advanced / SOTA recipe controls
+    const memGroup = q('[aria-label="Recurrent spatial memory channels"]', dlg)!;
+    click(btn(memGroup, '32 ch'));
+    typeIn(q<HTMLInputElement>('#wrun-bptt', dlg)!, '4');
+    typeIn(q<HTMLInputElement>('#wrun-sf', dlg)!, '0.25');
+    typeIn(q<HTMLInputElement>('#wrun-term', dlg)!, '4');
+    chooseOpt(q<HTMLSelectElement>('#wrun-vae', dlg)!, 'wm_vae_f8');
+    const advSwitches = qa<HTMLInputElement>('details.advanced input[role="switch"]', dlg);
+    click(advSwitches[0]!); // cache_ram
+    click(advSwitches[1]!); // flip_augment
+
+    await submitForm(dlg);
+    await until(() => createSpy.mock.calls.length === 1, 'createWorldRun called');
+    const sent = createSpy.mock.calls[0]![0];
+    expect(sent.width).toBe(128);
+    expect(sent.height).toBe(72);
+    expect(sent.memory_channels).toBe(32);
+    expect(sent.bptt_steps).toBe(4);
+    expect(sent.self_forcing_prob).toBe(0.25);
+    expect(sent.terminal_oversample).toBe(4);
+    expect(sent.cache_ram).toBe(true);
+    expect(sent.flip_augment).toBe(true);
+    expect(sent.vae_id).toBe('wm_vae_f8');
+    expect(sent.compute?.connection_id).toBe(cloudConnId);
+    expect(sent.compute?.offer_id).toBeTruthy();
+
+    // Created run detail renders rectangular W×H, memory, latent, and cloud badges
+    await until(() => textOf(q('[data-world-run-detail]', target)).includes('sota-cloud-run'), 'new run selected');
+    const detailText = textOf(q('[data-world-run-detail]', target));
+    expect(detailText).toContain('128×72');
+    expect(detailText).toContain('mem 32ch');
+    expect(detailText).toContain('Latent');
+    expect(detailText).toContain('Cloud');
+  });
+
+  it('Runs detail: renders per-horizon rollout PSNR/SSIM decay chart, ACS chart, and opens mid-run Playground via run_id + checkpoint', async () => {
+    const api = new MockApi('normal', 0);
+    const createSessSpy = vi.spyOn(api, 'createWorldSession');
+
+    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    await until(() => q('[data-world-run-detail]', target), 'run detail');
+
+    // Verify Rollout Horizon Decay (PSNR/SSIM toggle) and Action Sensitivity (ACS) charts render
+    const detail = q('[data-world-run-detail]', target)!;
+    await until(() => textOf(detail).includes('Per-horizon rollout PSNR decay by epoch'), 'rollout PSNR chart');
+    expect(textOf(detail)).toContain('Rollout Horizon Decay');
+    expect(textOf(detail)).toContain('Action Sensitivity (ACS)');
+    expect(textOf(detail)).toContain('Action-conditioning sensitivity accuracy over epochs');
+    expect(textOf(detail)).toContain('16-step');
+
+    // Toggle Rollout Horizon Decay chart from PSNR to SSIM
+    const metricToggle = q('[aria-label="Rollout decay metric"]', detail)!;
+    click(btn(metricToggle, 'SSIM'));
+    await until(() => textOf(detail).includes('Per-horizon rollout SSIM decay by epoch'), 'rollout SSIM chart');
+
+    // Select 'last' checkpoint on running run (`wrun_arena_live`) and click Test in Playground
+    const playArea = q('[data-world-run-playground]', detail)!;
+    click(btn(playArea, 'last'));
+    click(btn(playArea, 'Test in Playground'));
+
+    // Playground opens directly via run_id + checkpoint='last' and steps interactively
+    await until(() => q('[data-playground-run-target]', target), 'playground run checkpoint banner');
+    await until(() => q('[aria-label="Discrete actions"] button:not([disabled])', target), 'playground actions ready');
+    expect(textOf(q('[data-playground-run-target]', target))).toContain('last checkpoint');
+    expect(createSessSpy).toHaveBeenCalledWith(expect.objectContaining({
+      run_id: 'wrun_arena_live',
+      checkpoint: 'last',
+    }));
+
+    const stepVal = () => textOf(qa('[aria-label="Live rollout telemetry"] .stat .value', target)[0]);
+    click(qa<HTMLButtonElement>('[aria-label="Discrete actions"] button', target)[1]!);
+    await until(() => stepVal() === '1', 'mid-run playground step 1');
+  });
+
+  it('Models tab: displays rectangular WxH, memory channels, and latent badges', async () => {
+    const api = new MockApi('normal', 0);
+    const origModels = api.worldModels.bind(api);
+    api.worldModels = async () => {
+      const list = await origModels();
+      list[0] = { ...list[0]!, latent_space: true };
+      return list;
+    };
+
+    const { target } = openRoute('/world?tab=models', () => <World />, { api });
+    await until(() => q('[data-world-eval-report]', target), 'models tab ready');
+    const txt = textOf(target);
+    expect(txt).toContain('128×72');
+    expect(txt).toContain('mem 32ch');
+    expect(txt).toContain('Latent');
   });
 });

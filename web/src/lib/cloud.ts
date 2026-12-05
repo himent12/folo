@@ -25,7 +25,7 @@ export const validPreemptRetries = (n: number | null | undefined): n is number =
 export const phaseLabel = (phase: string): string => (known(phase) ? PHASE_LABEL[phase] : phase);
 export const phaseIndex = (phase: string): number => (known(phase) ? PHASES.indexOf(phase) : -1);
 export const beforeTraining = (phase: string): boolean => { const i = phaseIndex(phase); return i >= 0 && i < PHASES.indexOf('training'); };
-export const inHandover = <R extends Pick<Run, 'status' | 'cloud'>>(run: R): run is R & { cloud: RunCloud } =>
+export const inHandover = <R extends { status: Run['status']; cloud?: RunCloud | null }>(run: R): run is R & { cloud: RunCloud } =>
   run.status === 'queued' && !!run.cloud && beforeTraining(run.cloud.phase);
 export const transferShare = (p: TransferProgress | null | undefined): number | null =>
   p && p.total_bytes > 0 ? Math.min(1, p.done_bytes / p.total_bytes) : null;

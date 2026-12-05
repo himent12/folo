@@ -1,12 +1,12 @@
 /** Run or job status badge (pill or plain table form) with shape-coded marks and cloud handover phases. */
 import { computed, css } from 'fw';
 import { hub } from '$lib/api/index';
-import type { Run, RunStatus } from '$lib/api/types';
+import type { RunCloud, RunStatus } from '$lib/api/types';
 import { inHandover, phaseLabel } from '$lib/cloud';
 
 const STATUS_LABEL: Record<RunStatus, string> = { queued: 'Queued', running: 'Running', stopping: 'Stopping', stopped: 'Stopped', completed: 'Completed', failed: 'Failed' };
-/** Subset of `Run` needed to derive status display and cloud handover phase. */
-export type RunState = Pick<Run, 'status' | 'cloud'>;
+/** Subset of `Run` or `WorldRun` needed to derive status display and cloud handover phase. */
+export type RunState = { status: RunStatus; cloud?: RunCloud | null };
 /** Single-word status label for a run, returning its cloud phase during handover. */
 export const statusWord = (run: RunState): string => (inHandover(run) ? phaseLabel(run.cloud.phase) : STATUS_LABEL[run.status]);
 /** Non-run entity status pairing a run status mark with a custom label. */

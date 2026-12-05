@@ -13,6 +13,8 @@ export interface WorldLoadOptions {
   solver?: WorldOdeSolver;
   denoiseSteps?: number;
   seed?: number;
+  /** Optional paired `world-vae` `.folo` bytes for latent-space models. */
+  vaeBytes?: Uint8Array | ArrayBuffer;
 }
 
 export interface WorldStepOptions {
@@ -39,6 +41,8 @@ export interface WorldInfo {
   width: number;
   height: number;
   contextFrames: number;
+  latentSpace?: boolean;
+  memoryChannels?: number;
   defaultSolver: WorldOdeSolver;
   defaultDenoiseSteps: number;
   actionSpace: WorldActionSpace;
@@ -78,6 +82,11 @@ export interface WorldWasmModule {
   default(): Promise<unknown>;
   FoloWorld?: {
     load(bytes: Uint8Array | ArrayBuffer, options?: WorldLoadOptions): Promise<FoloWorldHandle>;
+    loadWithVae?(
+      modelBytes: Uint8Array | ArrayBuffer,
+      vaeBytes: Uint8Array | ArrayBuffer,
+      options?: WorldLoadOptions,
+    ): Promise<FoloWorldHandle>;
   };
 }
 
@@ -139,12 +148,19 @@ export { hasWebGpu };
 
 export interface LoadWorldRequest {
   modelId: string;
-  download: (signal?: AbortSignal) => Promise<ArrayBuffer>;
+  download: (signal?: AbortSignal) => Promise<ArrayBuffer | Uint8Array>;
+  vaeId?: string | null;
+  vaeBytes?: Uint8Array | ArrayBuffer | null;
+  downloadVae?: (signal?: AbortSignal) => Promise<ArrayBuffer | Uint8Array>;
   backend: Backend;
   precision?: WorldPrecisionChoice;
   solver?: WorldOdeSolver;
   denoiseSteps?: number;
   seed?: number;
+}
+
+function toUint8(data: ArrayBuffer | Uint8Array): Uint8Array {
+  return data instanceof Uint8Array ? data : new Uint8Array(data);
 }
 
 /** Manages one active in-browser `FoloWorld` instance, lifecycle phase, stepping, and O(1) fork/restore rollouts. */
@@ -153,6 +169,7 @@ export class BrowserWorldEngine {
   #info = signal<WorldInfo | null>(null);
   #handle: FoloWorldHandle | null = null;
   #key: string | null = null;
+  #vaeBytesRef: Uint8Array | ArrayBuffer | null = null;
   #loadSeq = 0;
   #loadCtrl: AbortController | null = null;
   #activeOps = new Set<FoloWorldHandle>();
@@ -163,6 +180,10 @@ export class BrowserWorldEngine {
   get phase(): Phase { return this.#phase.get(); }
   get info(): WorldInfo | null { return this.#info.get(); }
   get active(): FoloWorldHandle | null { return this.#handle; }
+  get width(): number | null { return this.#info.get()?.width ?? null; }
+  get height(): number | null { return this.#info.get()?.height ?? null; }
+  get latentSpace(): boolean { return this.#info.get()?.latentSpace ?? false; }
+  get memoryChannels(): number { return this.#info.get()?.memoryChannels ?? 0; }
 
   #isHandleLive(handle: FoloWorldHandle): boolean {
     return this.#handle === handle && !this.#pendingFree.has(handle);
@@ -195,8 +216,17 @@ export class BrowserWorldEngine {
     this.#loadCtrl?.abort();
     this.#loadCtrl = null;
     const precision = req.precision ?? 'auto';
-    const key = `${req.modelId}|${req.backend}|${precision}`;
-    if (this.#handle && this.#key === key && !this.#activeOps.has(this.#handle)) {
+    const hasVae = Boolean(req.vaeBytes || req.downloadVae);
+    const vaeCacheable = !hasVae || Boolean(req.vaeId) || Boolean(req.vaeBytes);
+    const key = `${req.modelId}|${req.vaeId ?? ''}|${req.backend}|${precision}`;
+    const vaeRef = req.vaeBytes ?? null;
+    if (
+      this.#handle
+      && vaeCacheable
+      && this.#key === key
+      && this.#vaeBytesRef === vaeRef
+      && !this.#activeOps.has(this.#handle)
+    ) {
       if (req.solver || req.denoiseSteps !== undefined) {
         this.#handle.setSampleConfig({ solver: req.solver, denoiseSteps: req.denoiseSteps });
         this.#info.set(this.#handle.info());
@@ -214,23 +244,34 @@ export class BrowserWorldEngine {
         throw new ApiError(501, 'world_wasm_unsupported', NO_WORLD_WASM, `Rebuild folo-wasm with ${BUILD_WASM_HINT}.`);
       }
       this.#phase.set('weights');
-      const buf = await req.download(ctrl.signal);
+      const [buf, vaeBuf] = await Promise.all([
+        req.download(ctrl.signal),
+        req.vaeBytes ? Promise.resolve(req.vaeBytes) : req.downloadVae ? req.downloadVae(ctrl.signal) : Promise.resolve(null),
+      ]);
       if (seq !== this.#loadSeq) throw new DOMException('Superseded', 'AbortError');
       this.#phase.set('compile');
-      const world = await mod.FoloWorld.load(new Uint8Array(buf), {
+      const loadOpts: WorldLoadOptions = {
         backend: req.backend,
         precision,
         solver: req.solver,
         denoiseSteps: req.denoiseSteps,
         seed: req.seed ?? 0,
-      });
+      };
+      const modelBytes = toUint8(buf);
+      const vaeBytes = vaeBuf ? toUint8(vaeBuf) : null;
+      const world = vaeBytes
+        ? (typeof mod.FoloWorld.loadWithVae === 'function'
+          ? await mod.FoloWorld.loadWithVae(modelBytes, vaeBytes, loadOpts)
+          : await mod.FoloWorld.load(modelBytes, { ...loadOpts, vaeBytes }))
+        : await mod.FoloWorld.load(modelBytes, loadOpts);
       if (seq !== this.#loadSeq) {
         world.free();
         throw new DOMException('Superseded', 'AbortError');
       }
       this.#freeCurrent();
       this.#handle = world;
-      this.#key = key;
+      this.#key = vaeCacheable ? key : null;
+      this.#vaeBytesRef = vaeCacheable ? vaeRef : null;
       this.#info.set(world.info());
       this.#phase.set('ready');
       return world;
@@ -347,6 +388,7 @@ export class BrowserWorldEngine {
     if (handle) {
       this.#handle = null;
       this.#key = null;
+      this.#vaeBytesRef = null;
       this.#releaseHandle(handle);
     }
   }
@@ -360,3 +402,5 @@ export class BrowserWorldEngine {
     this.#phase.set('idle');
   }
 }
+
+export { BrowserWorldEngine as WorldBrowserEngine };

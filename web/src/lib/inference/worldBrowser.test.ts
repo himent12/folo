@@ -1,6 +1,6 @@
 // Unit tests for BrowserWorldEngine: cache-hit load invalidation, AbortSignal cancellation, error phase reset, and deferred free during rollout/step.
 import { describe, expect, it, vi } from 'vitest';
-import { BrowserWorldEngine, type FoloWorldHandle, type WorldInfo, type WorldWasmModule } from './worldBrowser';
+import { BrowserWorldEngine, WorldBrowserEngine, type FoloWorldHandle, type WorldInfo, type WorldWasmModule } from './worldBrowser';
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -9,12 +9,14 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function makeInfo(arch = 'folo-world-n'): WorldInfo {
+function makeInfo(arch = 'folo-world-n', overrides: Partial<WorldInfo> = {}): WorldInfo {
   return {
-    arch, width: 4, height: 4, contextFrames: 4, defaultSolver: 'euler', defaultDenoiseSteps: 2,
+    arch, width: 4, height: 4, contextFrames: 4, latentSpace: false, memoryChannels: 0,
+    defaultSolver: 'euler', defaultDenoiseSteps: 2,
     actionSpace: { kind: 'discrete', names: ['noop', 'up', 'down'] }, predictReward: true, predictDone: false,
     params: 1_000_000, backend: 'cpu', precision: 'f32', device: 'cpu', adapter: null, fallback: null,
     precisionFallback: null, simd128: true, threads: 1, shadowEnv: 'arena',
+    ...overrides,
   };
 }
 
@@ -22,11 +24,12 @@ function makeHandle(
   label: string,
   calls: string[],
   stepImpl?: (action: number | number[], curStep: number) => Promise<{ step: number; width: number; height: number; rgba: Uint8Array; reward: number | null; done: boolean | null; latencyMs: number; realRgba: Uint8Array | null; realReward: number | null; realDone: boolean | null }>,
+  infoOverrides: Partial<WorldInfo> = {},
 ): FoloWorldHandle {
   let step = 0;
   const snaps = new Map<number, number>();
   let nextSnap = 1;
-  const info = makeInfo(label);
+  const info = makeInfo(label, infoOverrides);
   return {
     backend: () => 'cpu',
     info: () => info,
@@ -193,5 +196,94 @@ describe('BrowserWorldEngine lifecycle and concurrency', () => {
     expect(engine.info).toBeNull();
     expect(calls).toContain('A:free');
     await expect(engine.step(0)).rejects.toThrow('No browser world model loaded.');
+  });
+
+  it('loads latent models via FoloWorld.loadWithVae and exposes width, height, latentSpace, and memoryChannels', async () => {
+    const calls: string[] = [];
+    const latentHandle = makeHandle('latent', calls, undefined, {
+      width: 128, height: 72, latentSpace: true, memoryChannels: 32,
+    });
+    const loadSpy = vi.fn(async () => makeHandle('pixel', calls));
+    const loadWithVaeSpy = vi.fn(async () => latentHandle);
+    const mod: WorldWasmModule = {
+      default: vi.fn(async () => {}),
+      FoloWorld: { load: loadSpy, loadWithVae: loadWithVaeSpy },
+    };
+
+    const engine = new WorldBrowserEngine(async () => mod);
+    expect(engine.width).toBeNull();
+    expect(engine.height).toBeNull();
+    expect(engine.latentSpace).toBe(false);
+    expect(engine.memoryChannels).toBe(0);
+
+    const vaeBytes = new Uint8Array([9, 8, 7, 6]);
+    await engine.load({
+      modelId: 'wm_latent_1',
+      vaeId: 'vae_f8',
+      download: async () => new Uint8Array([1, 2, 3, 4]),
+      downloadVae: async () => vaeBytes,
+      backend: 'webgpu',
+      solver: 'midpoint',
+      denoiseSteps: 4,
+    });
+
+    expect(loadWithVaeSpy).toHaveBeenCalledTimes(1);
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(engine.width).toBe(128);
+    expect(engine.height).toBe(72);
+    expect(engine.latentSpace).toBe(true);
+    expect(engine.memoryChannels).toBe(32);
+
+    // Cache hit with identical modelId + vaeId reuses handle without calling loadWithVae again
+    await engine.load({
+      modelId: 'wm_latent_1',
+      vaeId: 'vae_f8',
+      download: async () => new Uint8Array([1, 2, 3, 4]),
+      downloadVae: async () => vaeBytes,
+      backend: 'webgpu',
+      solver: 'heun',
+      denoiseSteps: 2,
+    });
+    expect(loadWithVaeSpy).toHaveBeenCalledTimes(1);
+    expect(calls).toContain('latent:cfg:heun:2');
+
+    // Switching vaeId invalidates cache and reloads with the new VAE
+    await engine.load({
+      modelId: 'wm_latent_1',
+      vaeId: 'vae_f8_v2',
+      download: async () => new Uint8Array([1, 2, 3, 4]),
+      vaeBytes: new Uint8Array([5, 5, 5, 5]),
+      backend: 'webgpu',
+    });
+    expect(loadWithVaeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to FoloWorld.load with options.vaeBytes when loadWithVae is not exported', async () => {
+    const calls: string[] = [];
+    const latentHandle = makeHandle('fallback', calls, undefined, {
+      width: 256, height: 144, latentSpace: true, memoryChannels: 16,
+    });
+    const loadSpy = vi.fn(async () => latentHandle);
+    const mod: WorldWasmModule = {
+      default: vi.fn(async () => {}),
+      FoloWorld: { load: loadSpy },
+    };
+
+    const engine = new WorldBrowserEngine(async () => mod);
+    const vae = new Uint8Array([10, 20, 30]);
+    await engine.load({
+      modelId: 'wm_latent_fb',
+      download: async () => new Uint8Array([1, 2]),
+      vaeBytes: vae,
+      backend: 'cpu',
+    });
+
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    const [, passedOpts] = loadSpy.mock.calls[0] as unknown as [Uint8Array, { vaeBytes?: Uint8Array }];
+    expect(passedOpts.vaeBytes).toEqual(vae);
+    expect(engine.width).toBe(256);
+    expect(engine.height).toBe(144);
+    expect(engine.latentSpace).toBe(true);
+    expect(engine.memoryChannels).toBe(16);
   });
 });

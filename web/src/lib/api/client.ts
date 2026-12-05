@@ -34,7 +34,7 @@ export type WorldEventHandlers = EventHandlers<WorldEventMap>;
 export const RUN_EVENTS: readonly (keyof RunEventMap)[] = ['status', 'step', 'epoch', 'log', 'queue', 'cloud'];
 export const LABEL_EVENTS: readonly (keyof LabelEventMap)[] = ['job', 'image', 'removed', 'reload', 'log'];
 export const BENCH_EVENTS: readonly (keyof BenchEventMap)[] = ['bench', 'entry', 'loop', 'removed'];
-export const WORLD_EVENTS: readonly (keyof WorldEventMap)[] = ['status', 'step', 'epoch', 'sample', 'log'];
+export const WORLD_EVENTS: readonly (keyof WorldEventMap)[] = ['status', 'step', 'epoch', 'sample', 'log', 'cloud'];
 /** Silence timeout (ms) before an unresponsive stream is aborted and reopened (3 × 15 s keep-alive). */
 export const STREAM_SILENCE_MS = 45_000;
 

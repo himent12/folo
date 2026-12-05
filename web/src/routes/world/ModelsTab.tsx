@@ -23,7 +23,7 @@ import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
-import { formatPsnr } from './worldCanvas';
+import { formatPsnr, formatWorldSize } from './worldCanvas';
 
 export interface ModelsTabProps {
   models: WorldModel[];
@@ -204,9 +204,15 @@ export default function ModelsTab(props: ModelsTabProps) {
                           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedId.set(m().id); }
                         }}
                       >
-                        <td><span class="name">{m().name}</span></td>
+                        <td>
+                          <div class="name-cell">
+                            <span class="name">{m().name}</span>
+                            {(m().memory_channels ?? 0) > 0 ? <Badge mono>{`mem ${m().memory_channels}ch`}</Badge> : null}
+                            {m().latent_space ? <Badge tone="accent">Latent</Badge> : null}
+                          </div>
+                        </td>
                         <td class="hide-sm"><Ident value={m().arch} /></td>
-                        <td class="hide-md num muted">{`${m().imgsz}px · ${m().context_frames}f`}</td>
+                        <td class="hide-md num muted">{`${formatWorldSize(m().width, m().height, m().imgsz)} · ${m().context_frames}f`}</td>
                         <td class="hide-lg muted">{`${m().solver} · ${m().denoise_steps}s`}</td>
                         <td class="hide-lg">{m().precision ? <Badge mono>{m().precision}</Badge> : <span class="faint">—</span>}</td>
                         <td class="r hide-md num muted">{`${compact(m().params)} · ${bytes(m().bytes, prefs.units)}`}</td>
@@ -255,7 +261,14 @@ export default function ModelsTab(props: ModelsTabProps) {
       {selectedModel.get() ? (
         <Panel
           title={`Evaluation · ${selectedModel.get()!.name}`}
-          meta={selectedReport.get() ? `${ms(selectedReport.get()!.step_ms)} / frame` : 'not evaluated yet'}
+          meta={
+            [
+              formatWorldSize(selectedModel.get()!.width, selectedModel.get()!.height, selectedModel.get()!.imgsz),
+              (selectedModel.get()!.memory_channels ?? 0) > 0 ? `mem ${selectedModel.get()!.memory_channels}ch` : null,
+              selectedModel.get()!.latent_space ? 'Latent' : null,
+              selectedReport.get() ? `${ms(selectedReport.get()!.step_ms)} / frame` : 'not evaluated yet',
+            ].filter(Boolean).join(' · ')
+          }
           actions={() => {
             const m = selectedModel.get()!;
             return (
@@ -362,6 +375,7 @@ export default function ModelsTab(props: ModelsTabProps) {
 css`
   .world-models { display: flex; flex-direction: column; gap: var(--space-4); }
   .scroll { overflow-x: auto; }
+  .name-cell { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
   .col-acts { width: 296px; }
   .row-acts, .row-extra { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; flex-shrink: 0; }
