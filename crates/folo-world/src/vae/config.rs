@@ -70,10 +70,15 @@ impl WorldVaeConfig {
     /// - `downsample == 4`: `[base, 2 * base, 4 * base]` (2 stride-2 stages).
     /// - `downsample == 8`: `[base, 2 * base, 4 * base, 4 * base]` (3 stride-2 stages).
     pub fn stage_channels(&self) -> Vec<usize> {
-        let b = self.base_channels;
+        let Some(c2) = self.base_channels.checked_mul(2) else {
+            return Vec::new();
+        };
+        let Some(c4) = self.base_channels.checked_mul(4) else {
+            return Vec::new();
+        };
         match self.downsample {
-            4 => vec![b, 2 * b, 4 * b],
-            8 => vec![b, 2 * b, 4 * b, 4 * b],
+            4 => vec![self.base_channels, c2, c4],
+            8 => vec![self.base_channels, c2, c4, c4],
             _ => Vec::new(),
         }
     }
@@ -87,10 +92,21 @@ impl WorldVaeConfig {
             && self.groups == other.groups
     }
 
-    /// Validate every configuration invariant.
+    /// Validate every configuration invariant (including bounded, overflow-safe channel arithmetic
+    /// and invertible `latent_scale`).
     pub fn validate(&self) -> Result<()> {
-        if self.latent_channels == 0 {
-            return Err(WorldError::Invalid("WorldVaeConfig::latent_channels must be >= 1".into()));
+        const MAX_LATENT_CHANNELS: usize = 512;
+        const MAX_BASE_CHANNELS: usize = 1024;
+        if self.latent_channels == 0 || self.latent_channels > MAX_LATENT_CHANNELS {
+            return Err(WorldError::Invalid(format!(
+                "WorldVaeConfig::latent_channels must be in 1..={MAX_LATENT_CHANNELS}, got {}",
+                self.latent_channels
+            )));
+        }
+        if self.latent_channels.checked_mul(2).is_none() {
+            return Err(WorldError::Invalid(
+                "WorldVaeConfig::latent_channels overflows posterior width".into(),
+            ));
         }
         if !matches!(self.downsample, 4 | 8) {
             return Err(WorldError::Invalid(format!(
@@ -98,8 +114,16 @@ impl WorldVaeConfig {
                 self.downsample
             )));
         }
-        if self.base_channels == 0 {
-            return Err(WorldError::Invalid("WorldVaeConfig::base_channels must be >= 1".into()));
+        if self.base_channels == 0 || self.base_channels > MAX_BASE_CHANNELS {
+            return Err(WorldError::Invalid(format!(
+                "WorldVaeConfig::base_channels must be in 1..={MAX_BASE_CHANNELS}, got {}",
+                self.base_channels
+            )));
+        }
+        if self.base_channels.checked_mul(4).is_none() {
+            return Err(WorldError::Invalid(
+                "WorldVaeConfig::base_channels overflows bottleneck width".into(),
+            ));
         }
         if self.groups == 0 || !self.base_channels.is_multiple_of(self.groups) {
             return Err(WorldError::Invalid(format!(
@@ -107,9 +131,12 @@ impl WorldVaeConfig {
                 self.base_channels, self.groups
             )));
         }
-        if !self.latent_scale.is_finite() || self.latent_scale <= 0.0 {
+        if !self.latent_scale.is_finite()
+            || self.latent_scale <= 0.0
+            || !(1.0f32 / self.latent_scale).is_finite()
+        {
             return Err(WorldError::Invalid(format!(
-                "WorldVaeConfig::latent_scale must be finite and > 0.0, got {}",
+                "WorldVaeConfig::latent_scale must be finite, > 0.0, and invertible, got {}",
                 self.latent_scale
             )));
         }

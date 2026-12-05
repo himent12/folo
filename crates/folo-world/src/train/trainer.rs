@@ -90,6 +90,12 @@ impl WorldTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         cfg.validate()?;
+        if cfg.model.latent_space || cfg.model.latent_channels != 3 {
+            return Err(WorldError::Invalid(format!(
+                "WorldTrainer trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
+                cfg.model.latent_space, cfg.model.latent_channels
+            )));
+        }
         validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
         if let Some(ref vds) = val_ds {
             validate_dataset_action_compat(&cfg.model.action, vds.action_space())?;

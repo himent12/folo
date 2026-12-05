@@ -6,11 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{
-    FrameNormalize, SequenceBatch, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
-    WorldDataset,
-};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_data::world::{ResizeMode, WorldDataset, resize_frame};
 use folo_nn::amp::GradScaler;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_nn::{DecayKind, LrSchedule, ModelEma, Module};
@@ -37,9 +34,10 @@ pub struct WorldVaeTrainSummary {
     pub initial_train_psnr: f32,
     /// Mean training reconstruction PSNR (dB) of the final epoch.
     pub final_train_psnr: f32,
-    /// Best validation reconstruction PSNR (dB) observed, if validation ran.
+    /// Best finite validation reconstruction PSNR (dB) observed, if validation ran.
     pub best_val_psnr: Option<f32>,
-    /// 1-based epoch achieving `best_val_psnr`.
+    /// 1-based epoch achieving the best checkpoint (by finite validation PSNR once validation has run,
+    /// or by lowest training loss before the first validation epoch).
     pub best_epoch: Option<u32>,
     /// True if training terminated early via the stop flag.
     pub stopped: bool,
@@ -55,7 +53,8 @@ pub struct WorldVaeTrainer {
     schedule: LrSchedule,
     acc: GradAccumulator,
     scaler: Option<GradScaler>,
-    loader: SequenceLoader,
+    train_ds: Arc<dyn WorldDataset>,
+    train_frames: Vec<(usize, usize)>,
     val_ds: Option<Arc<dyn WorldDataset>>,
     rng: Rng,
     stop: Option<Arc<AtomicBool>>,
@@ -63,14 +62,17 @@ pub struct WorldVaeTrainer {
 
 impl WorldVaeTrainer {
     /// Construct a fresh [`WorldVaeTrainer`] over `train_ds` and optional `val_ds`.
+    ///
+    /// Indexes every individual frame `0..episode_len` across every episode (including final/terminal
+    /// frames) without dropping tail frames or decoding duplicate pairs.
     pub fn new(
         cfg: WorldVaeTrainConfig,
         train_ds: Arc<dyn WorldDataset>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         cfg.validate()?;
-        let loader = build_frame_loader(train_ds, &cfg, true)?;
-        let steps_per_epoch = (loader.batches_per_epoch().max(1)) as u64;
+        let train_frames = collect_frame_indices(train_ds.as_ref())?;
+        let steps_per_epoch = train_frames.len().div_ceil(cfg.batch_size).max(1) as u64;
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4501]));
         let mut model = WorldVae::new(cfg.vae.clone(), &mut init_rng)?;
@@ -103,10 +105,24 @@ impl WorldVaeTrainer {
 
         let acc = GradAccumulator::new(&model.parameters());
         let scaler = cfg.amp.then(GradScaler::new);
-        let meta = WorldVaeMeta::new(cfg.vae.clone())?;
+        let meta = WorldVaeMeta::from_model(&model)?;
         let rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4502]));
 
-        Ok(Self { cfg, meta, model, ema, optimizer, schedule, acc, scaler, loader, val_ds, rng, stop: None })
+        Ok(Self {
+            cfg,
+            meta,
+            model,
+            ema,
+            optimizer,
+            schedule,
+            acc,
+            scaler,
+            train_ds,
+            train_frames,
+            val_ds,
+            rng,
+            stop: None,
+        })
     }
 
     /// Attach a cooperative cancellation flag checked before each batch and epoch.
@@ -156,33 +172,39 @@ impl WorldVaeTrainer {
     }
 
     /// Compute deterministic reconstruction PSNR (dB) of the current EMA (or live) VAE on `ds`.
+    ///
+    /// Evaluates every individual frame across every episode (up to `eval_max_batches` when > 0) with
+    /// autocast disabled; returns `f32::NAN` if any reconstructed value is non-finite.
     pub fn evaluate(&self, ds: &Arc<dyn WorldDataset>) -> Result<f32> {
         let eval_model = self.ema_model().unwrap_or(&self.model);
         eval_model.eval();
-        let val_loader = build_frame_loader(ds.clone(), &self.cfg, false)?;
+        let val_frames = collect_frame_indices(ds.as_ref())?;
         let _g = no_grad();
 
-        let mut total_sq_err = 0.0f64;
-        let mut total_elems = 0u64;
-        for (idx, batch_res) in val_loader.epoch(0).enumerate() {
-            if self.cfg.eval_max_batches > 0 && idx >= self.cfg.eval_max_batches {
-                break;
+        with_autocast(false, || -> Result<f32> {
+            let mut total_sq_err = 0.0f64;
+            let mut total_elems = 0u64;
+            for (idx, chunk) in val_frames.chunks(self.cfg.batch_size).enumerate() {
+                if self.cfg.eval_max_batches > 0 && idx >= self.cfg.eval_max_batches {
+                    break;
+                }
+                let frames = load_frame_batch(ds.as_ref(), chunk, self.cfg.image_size, self.cfg.device)?;
+                let z = eval_model.encode(&frames)?;
+                let recon = eval_model.decode(&z)?;
+                let diff = recon.to_dtype(DType::F32)?.sub(&frames.to_dtype(DType::F32)?)?;
+                let mse = diff.square()?.mean_all()?.to_device(Device::Cpu)?.item::<f32>()?;
+                let n = frames.numel() as u64;
+                total_sq_err += (mse as f64) * (n as f64);
+                total_elems += n;
             }
-            let batch = batch_res?;
-            if batch.is_empty() {
-                continue;
+            if total_elems == 0 {
+                return Err(WorldError::Invalid(
+                    "WorldVaeTrainer::evaluate: dataset contains no frames".into(),
+                ));
             }
-            let frames = unpack_first_frames(&batch, self.cfg.device)?;
-            let z = eval_model.encode(&frames)?;
-            let recon = eval_model.decode(&z)?;
-            let diff = recon.to_dtype(DType::F32)?.sub(&frames.to_dtype(DType::F32)?)?;
-            let mse = diff.square()?.mean_all()?.to_device(Device::Cpu)?.item::<f32>()?;
-            let n = frames.numel() as u64;
-            total_sq_err += (mse as f64) * (n as f64);
-            total_elems += n;
-        }
-        let mean_mse = if total_elems > 0 { (total_sq_err / (total_elems as f64)) as f32 } else { 0.0 };
-        Ok(mse_to_psnr(mean_mse))
+            let mean_mse = (total_sq_err / (total_elems as f64)) as f32;
+            Ok(mse_to_psnr(mean_mse))
+        })
     }
 
     /// Run `cfg.epochs` epochs of VAE training and return [`WorldVaeTrainSummary`].
@@ -197,9 +219,12 @@ impl WorldVaeTrainer {
         let mut final_psnr = 0.0f32;
         let mut best_val_psnr: Option<f32> = None;
         let mut best_fitness: Option<f64> = None;
+        let mut best_from_val = false;
         let mut best_epoch: Option<u32> = None;
         let mut epochs_done = 0u32;
         let mut stopped = false;
+
+        let mut order: Vec<usize> = (0..self.train_frames.len()).collect();
 
         for epoch in 0..self.cfg.epochs {
             if self.is_stopped() {
@@ -207,21 +232,21 @@ impl WorldVaeTrainer {
                 break;
             }
             self.model.train();
+            shuffle_indices(&mut order, folo_data::mix_seed(&[self.cfg.seed, epoch as u64, 0x5641_4503]));
             let mut sum_loss = 0.0f64;
             let mut sum_mse = 0.0f64;
             let mut samples = 0u64;
 
-            for batch_res in self.loader.epoch(epoch) {
+            for chunk_idx in order.chunks(self.cfg.batch_size) {
                 if self.is_stopped() {
                     stopped = true;
                     break;
                 }
-                let batch = batch_res?;
-                let b = batch.len();
-                if b == 0 {
-                    continue;
-                }
-                let loss = self.step_batch(&batch)?;
+                let coords: Vec<(usize, usize)> = chunk_idx.iter().map(|&i| self.train_frames[i]).collect();
+                let b = coords.len();
+                let frames =
+                    load_frame_batch(self.train_ds.as_ref(), &coords, self.cfg.image_size, self.cfg.device)?;
+                let loss = self.step_batch(&frames)?;
                 sum_loss += (loss.total_value as f64) * (b as f64);
                 sum_mse += (loss.mse as f64) * (b as f64);
                 samples += b as u64;
@@ -245,19 +270,28 @@ impl WorldVaeTrainer {
                 && (epochs_done.is_multiple_of(self.cfg.eval_every) || epochs_done == self.cfg.epochs);
             let val_psnr = if should_eval {
                 let vds = self.val_ds.as_ref().expect("checked").clone();
-                Some(self.evaluate(&vds)?)
+                let p = self.evaluate(&vds)?;
+                p.is_finite().then_some(p)
             } else {
                 None
             };
 
-            let fitness = match val_psnr {
-                Some(p) if p.is_finite() => p as f64,
-                _ => -(final_loss as f64),
+            let (fitness, from_val) = match val_psnr {
+                Some(p) => (p as f64, true),
+                None if !should_eval && final_loss.is_finite() => (-(final_loss as f64), false),
+                // Validation ran and produced non-finite PSNR (diverged): never overwrite a healthy best.
+                None => (f64::NAN, false),
             };
-            let is_best =
-                fitness.is_finite() && best_fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev);
+            let is_best = fitness.is_finite()
+                && match (best_from_val, from_val, best_fitness) {
+                    (_, _, None) => true,
+                    (false, true, _) => true,
+                    (true, false, _) => false,
+                    (_, _, Some(prev)) => !prev.is_finite() || fitness > prev,
+                };
             if is_best {
                 best_fitness = Some(fitness);
+                best_from_val = from_val;
                 best_epoch = Some(epochs_done);
                 if let Some(p) = val_psnr {
                     best_val_psnr = Some(p);
@@ -292,45 +326,48 @@ impl WorldVaeTrainer {
         })
     }
 
-    fn step_batch(&mut self, batch: &SequenceBatch) -> Result<VaeLoss> {
-        let frames = unpack_first_frames(batch, self.cfg.device)?;
+    fn step_batch(&mut self, frames: &Tensor) -> Result<VaeLoss> {
         let loss = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
-            let (mu, logvar) = self.model.encode_dist(&frames)?;
+            let (mu, logvar) = self.model.encode_dist(frames)?;
             let z = self.model.reparameterize(&mu, &logvar, &mut self.rng)?;
             let recon = self.model.decode_unscaled(&z)?;
-            VaeLoss::compute(&self.cfg.loss, &recon, &frames, &mu, &logvar)?
+            VaeLoss::compute(&self.cfg.loss, &recon, frames, &mu, &logvar)?
         };
 
         let finite_loss = loss.total_value.is_finite();
-        if finite_loss {
-            let scaled = match &self.scaler {
-                Some(sc) => loss.total.mul_scalar(sc.scale() as f32)?,
-                None => loss.total.clone(),
-            };
-            let grads = scaled.backward()?;
-            self.acc.add(&grads)?;
-        }
-
-        let clip = self.cfg.grad_clip as f64;
-        let finite = if let Some(ref mut sc) = self.scaler {
-            let ok = finite_loss && self.acc.unscale_clip(sc.inv_scale(), clip)?;
-            sc.update(!ok);
-            ok
-        } else {
-            finite_loss && self.acc.unscale_clip(1.0, clip)?
-        };
-
-        if finite {
-            self.schedule.apply(&mut self.optimizer);
-            self.optimizer.step(&self.acc)?;
-            let lf = self.schedule.effective_lf(self.schedule.step());
-            if let Some(ref mut ema) = self.ema {
-                ema.update_with_lf(&self.model, lf)?;
+        let step_res = (|| -> Result<()> {
+            if finite_loss {
+                let scaled = match &self.scaler {
+                    Some(sc) => loss.total.mul_scalar(sc.scale() as f32)?,
+                    None => loss.total.clone(),
+                };
+                let grads = scaled.backward()?;
+                self.acc.add(&grads)?;
             }
-            self.schedule.advance();
-        }
+
+            let clip = self.cfg.grad_clip as f64;
+            let finite = if let Some(ref mut sc) = self.scaler {
+                let ok = finite_loss && self.acc.unscale_clip(sc.inv_scale(), clip)?;
+                sc.update(!ok);
+                ok
+            } else {
+                finite_loss && self.acc.unscale_clip(1.0, clip)?
+            };
+
+            if finite {
+                self.schedule.apply(&mut self.optimizer);
+                self.optimizer.step(&self.acc)?;
+                let lf = self.schedule.effective_lf(self.schedule.step());
+                if let Some(ref mut ema) = self.ema {
+                    ema.update_with_lf(&self.model, lf)?;
+                }
+                self.schedule.advance();
+            }
+            Ok(())
+        })();
         self.acc.zero();
+        step_res?;
         Ok(loss)
     }
 
@@ -339,44 +376,52 @@ impl WorldVaeTrainer {
     }
 }
 
-fn build_frame_loader(
-    ds: Arc<dyn WorldDataset>,
-    cfg: &WorldVaeTrainConfig,
-    shuffle: bool,
-) -> Result<SequenceLoader> {
-    let lcfg = SequenceLoaderConfig {
-        batch_size: cfg.batch_size,
-        context_len: 1,
-        rollout_len: 1,
-        frame_stride: 1,
-        size: cfg.image_size,
-        start_padding: StartPadding::None,
-        sampling: WindowSampling::AllWindows,
-        u8_frames: false,
-        normalize: FrameNormalize::ZeroToOne,
-        workers: cfg.loader_workers,
-        shuffle,
-        drop_last: false,
-        seed: cfg.seed,
-        ..SequenceLoaderConfig::default()
-    };
-    Ok(SequenceLoader::new(ds, lcfg)?)
+fn collect_frame_indices(ds: &dyn WorldDataset) -> Result<Vec<(usize, usize)>> {
+    let mut coords = Vec::new();
+    for ep in 0..ds.len() {
+        let len = ds.episode_len(ep);
+        for f in 0..len {
+            coords.push((ep, f));
+        }
+    }
+    if coords.is_empty() {
+        return Err(WorldError::Invalid("WorldVaeTrainer: dataset contains no frames".into()));
+    }
+    Ok(coords)
 }
 
-fn unpack_first_frames(batch: &SequenceBatch, device: Device) -> Result<Tensor> {
-    let [b, t, c, h, w] = batch.shape;
-    if c != 3 || t == 0 {
-        return Err(WorldError::Invalid(format!(
-            "WorldVaeTrainer: expected [B, T>=1, 3, H, W], got {:?}",
-            batch.shape
-        )));
+fn shuffle_indices(indices: &mut [usize], seed: u64) {
+    let mut rng = Rng::seed(seed);
+    for i in (1..indices.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        indices.swap(i, j);
     }
-    let frame_elems = 3 * h * w;
-    let mut buf = Vec::with_capacity(b * frame_elems);
-    for bi in 0..b {
-        let off = bi * t * frame_elems;
-        buf.extend_from_slice(&batch.frames[off..off + frame_elems]);
+}
+
+fn load_frame_batch(
+    ds: &dyn WorldDataset,
+    coords: &[(usize, usize)],
+    target_size: [u32; 2],
+    device: Device,
+) -> Result<Tensor> {
+    let b = coords.len();
+    let [tw, th] = target_size;
+    let hw = (tw as usize) * (th as usize);
+    let mut buf = vec![0.0f32; b * 3 * hw];
+    for (bi, &(ep, fi)) in coords.iter().enumerate() {
+        let raw = ds.get_frame(ep, fi)?;
+        let img = if [raw.width, raw.height] == target_size {
+            raw
+        } else {
+            resize_frame(&raw, target_size, ResizeMode::default())
+        };
+        let base = bi * 3 * hw;
+        for p in 0..hw {
+            buf[base + p] = (img.data[p * 3] as f32) * (1.0 / 255.0);
+            buf[base + hw + p] = (img.data[p * 3 + 1] as f32) * (1.0 / 255.0);
+            buf[base + 2 * hw + p] = (img.data[p * 3 + 2] as f32) * (1.0 / 255.0);
+        }
     }
-    let tensor = Tensor::from_vec(buf, [b, 3, h, w])?;
+    let tensor = Tensor::from_vec(buf, [b, 3, th as usize, tw as usize])?;
     Ok(if device.is_cpu() { tensor } else { tensor.to_device(device)? })
 }

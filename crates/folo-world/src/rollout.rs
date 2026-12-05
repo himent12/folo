@@ -26,7 +26,8 @@ use crate::sampler::{SampleConfig, sample_next_frame_from_noise};
 /// action branching instantaneous and deterministic.
 #[derive(Debug, Clone)]
 pub struct RolloutState {
-    /// Device-resident context frames `[1, 3 * L, H, W]` in `[-1.0, 1.0]`.
+    /// Device-resident context tensor `[1, C_z * L, H_z, W_z]` (`[-1.0, 1.0]` RGB for
+    /// [`crate::PixelIdentityCodec`], or scaled codec latent space for [`crate::LatentFlowWorldModel`]).
     pub context: Tensor,
     /// Device-resident rolling action history (`[1, L]` `U32` for discrete, `[1, L, dim + 1]` for continuous),
     /// right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately preceding the next step.
@@ -127,6 +128,17 @@ impl<W: WorldModel> RolloutEngine<W> {
             return Err(WorldError::Invalid(format!(
                 "RolloutEngine::new: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
             )));
+        }
+        if c_z != cfg.latent_channels {
+            return Err(WorldError::Invalid(format!(
+                "RolloutEngine::new: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with a paired SpatialCodec (e.g. LatentFlowWorldModel)",
+                cfg.latent_channels
+            )));
+        }
+        if cfg.latent_space && codec.is_pixel_identity() {
+            return Err(WorldError::Invalid(
+                "RolloutEngine::new: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel".into(),
+            ));
         }
         let [w, h] = cfg.image_size;
         if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {

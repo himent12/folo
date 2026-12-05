@@ -161,11 +161,11 @@ impl WorldVae {
         &self.config
     }
 
-    /// Update the runtime latent normalization scale factor (`> 0.0`).
+    /// Update the runtime latent normalization scale factor (`> 0.0`, invertible).
     pub fn set_latent_scale(&mut self, latent_scale: f32) -> Result<()> {
-        if !latent_scale.is_finite() || latent_scale <= 0.0 {
+        if !latent_scale.is_finite() || latent_scale <= 0.0 || !(1.0f32 / latent_scale).is_finite() {
             return Err(WorldError::Invalid(format!(
-                "WorldVae::set_latent_scale: scale must be finite and > 0.0, got {latent_scale}"
+                "WorldVae::set_latent_scale: scale must be finite, > 0.0, and invertible, got {latent_scale}"
             )));
         }
         self.config.latent_scale = latent_scale;
@@ -192,6 +192,16 @@ impl WorldVae {
         }
         if !dev.is_cpu() {
             copy.to_device(dev)?;
+        }
+        Ok(copy)
+    }
+
+    /// Create an independent [`WorldVae`] with identical weights, config, device, and dtype.
+    pub fn clone_weights(&self) -> Result<Self> {
+        let copy = self.clone_structure(0)?;
+        let _g = folo_core::no_grad();
+        for (dst, src) in copy.named_tensors().iter().zip(self.named_tensors()) {
+            dst.tensor.copy_from(&src.tensor)?;
         }
         Ok(copy)
     }

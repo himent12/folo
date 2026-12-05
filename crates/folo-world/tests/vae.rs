@@ -2,6 +2,7 @@
 //! [`LatentFlowWorldModel`], and CPU/GPU latent [`RolloutEngine`] parity + `ForwardPlans::run_many`.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use folo_core::rng::Rng;
@@ -15,12 +16,13 @@ use folo_nn::Module;
 use folo_nn::io::{FoloFile, ModelFile};
 use folo_test_support::TestDir;
 use folo_world::{
-    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec, VaeLoss,
-    VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WorldActionConfig, WorldModelConfig, WorldScale,
-    WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer, WorldWeightsMeta,
+    FlowObjective, FlowObjectiveConfig, FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine,
+    SampleConfig, SpatialCodec, VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC,
+    WorldActionConfig, WorldModel, WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer, WorldVae,
+    WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer, WorldWeightsMeta,
     export_world_vae_f16, inspect_world_vae_meta, load_world_vae, load_world_vae_from_bytes,
-    load_world_weights, sample_next_frame_from_noise, save_world_vae, save_world_weights,
-    world_vae_task_kind, write_world_vae_to_bytes,
+    load_world_weights, load_world_weights_from_bytes, sample_next_frame_from_noise, save_world_vae,
+    save_world_weights, world_vae_task_kind, write_world_vae_to_bytes, write_world_weights_to_bytes,
 };
 
 fn gpu() -> Option<Device> {
@@ -343,9 +345,8 @@ fn latent_flow_world_model_validation_unclamped_latents_and_fork_determinism() {
     let mut rng = Rng::seed(314);
 
     // Mismatched latent channels rejected.
-    let vae_c8 = Arc::new(
-        WorldVae::new(WorldVaeConfig::new(8, 8).with_base_channels(8).with_groups(4), &mut rng).unwrap(),
-    );
+    let vae_c8 =
+        WorldVae::new(WorldVaeConfig::new(8, 8).with_base_channels(8).with_groups(4), &mut rng).unwrap();
     let flow_c3 = FlowWorldModel::new(
         WorldModelConfig::new(
             WorldScale::TinyTest,
@@ -356,7 +357,7 @@ fn latent_flow_world_model_validation_unclamped_latents_and_fork_determinism() {
         &mut rng,
     )
     .unwrap();
-    assert!(LatentFlowWorldModel::new(flow_c3, vae_c8.clone()).is_err());
+    assert!(LatentFlowWorldModel::new(flow_c3, vae_c8.clone_weights().unwrap()).is_err());
 
     // Image size whose latent grid is < 8 (32 / 8 = 4) rejected.
     let flow_small = FlowWorldModel::new(
@@ -370,14 +371,12 @@ fn latent_flow_world_model_validation_unclamped_latents_and_fork_determinism() {
         &mut rng,
     )
     .unwrap();
-    assert!(LatentFlowWorldModel::new(flow_small, vae_c8.clone()).is_err());
+    assert!(LatentFlowWorldModel::new(flow_small, vae_c8).is_err());
 
     // Valid 64x64 (downsample=8 -> 8x8x8) and 64x64 (downsample=4 -> 16x16x4) rollouts + unclamped latents.
     for (img_size, ds, c_z) in [([64u32, 64], 4usize, 4usize), ([64, 64], 8, 8)] {
-        let vae = Arc::new(
-            WorldVae::new(WorldVaeConfig::new(c_z, ds).with_base_channels(8).with_groups(4), &mut rng)
-                .unwrap(),
-        );
+        let vae = WorldVae::new(WorldVaeConfig::new(c_z, ds).with_base_channels(8).with_groups(4), &mut rng)
+            .unwrap();
         let flow = FlowWorldModel::new(
             WorldModelConfig::new(
                 WorldScale::TinyTest,
@@ -502,8 +501,8 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
     }
     gpu_flow.to_device(dev).unwrap();
 
-    let cpu_latent = LatentFlowWorldModel::new(cpu_flow, Arc::new(cpu_vae)).unwrap();
-    let gpu_latent = LatentFlowWorldModel::new(gpu_flow, Arc::new(gpu_vae)).unwrap();
+    let cpu_latent = LatentFlowWorldModel::new(cpu_flow, cpu_vae).unwrap();
+    let gpu_latent = LatentFlowWorldModel::new(gpu_flow, gpu_vae).unwrap();
 
     let init_ctx = Tensor::randn([1, 16, 8, 8], 0.0, 0.5, &mut rng);
     let mut cpu_eng = RolloutEngine::new(cpu_latent, SampleConfig::new(OdeSolver::Euler, 2), 900).unwrap();
@@ -528,55 +527,205 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
     );
 
     // 3. 256x256 GPU latent rollout (downsample=8, latent_channels=8 -> 32x32x8, context_len=4 AND context_len=1)
-    //    verifying ForwardPlans::run_many achieves >= 2 replays and fork/restore determinism.
-    for context_len in [4usize, 1usize] {
-        let vae_256 = Arc::new(
-            WorldVae::new(
-                WorldVaeConfig::new(8, 8).with_base_channels(16).with_groups(8),
-                &mut Rng::seed(12),
-            )
-            .unwrap(),
-        );
-        let flow_256 = FlowWorldModel::new(
-            WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [256, 256],
-                context_len,
-                WorldActionConfig::Discrete { num_actions: 9 },
-            )
-            .with_latent_channels(8),
-            &mut Rng::seed(13),
-        )
-        .unwrap();
-        let mut latent_256 = LatentFlowWorldModel::new(flow_256, vae_256).unwrap();
-        latent_256.to_device(dev).unwrap();
-        latent_256.eval();
+    //    verifying ForwardPlans::run_many replays, both clamp settings, and retained latent/context/frame parity
+    //    against eager execution in F32 and (when supported) F16.
+    let f16_ok = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
+    let dtypes: &[DType] = if f16_ok { &[DType::F32, DType::F16] } else { &[DType::F32] };
 
-        let mut eng = RolloutEngine::new(latent_256, SampleConfig::new(OdeSolver::Euler, 1), 1234).unwrap();
-        let init_256 = Tensor::randn([1, 8 * context_len, 32, 32], 0.0, 0.5, &mut rng);
-        eng.reset_tensor(init_256, Some(1234)).unwrap();
+    for &dt in dtypes {
+        for context_len in [4usize, 1usize] {
+            for clamp_output in [true, false] {
+                let vae_256 = WorldVae::new(
+                    WorldVaeConfig::new(8, 8).with_base_channels(16).with_groups(8),
+                    &mut Rng::seed(12),
+                )
+                .unwrap();
+                let flow_256 = FlowWorldModel::new(
+                    WorldModelConfig::new(
+                        WorldScale::TinyTest,
+                        [256, 256],
+                        context_len,
+                        WorldActionConfig::Discrete { num_actions: 9 },
+                    )
+                    .with_latent_channels(8)
+                    .with_reward_done(true),
+                    &mut Rng::seed(13),
+                )
+                .unwrap();
+                let mut latent_planned = LatentFlowWorldModel::new(flow_256, vae_256).unwrap();
+                let mut latent_eager = LatentFlowWorldModel::new(
+                    FlowWorldModel::new(latent_planned.config().clone(), &mut Rng::seed(13)).unwrap(),
+                    latent_planned.vae().clone_weights().unwrap(),
+                )
+                .unwrap();
+                if dt != DType::F32 {
+                    latent_planned.to_dtype(dt).unwrap();
+                    latent_eager.to_dtype(dt).unwrap();
+                }
+                latent_planned.to_device(dev).unwrap();
+                latent_eager.to_device(dev).unwrap();
+                latent_planned.eval();
+                latent_eager.eval();
 
-        for i in 0..4 {
-            let out = eng.step(&Action::Discrete((i % 9) as u32)).unwrap();
-            assert_eq!(out.frame.dims(), &[1, 3, 256, 256]);
-            assert_eq!(out.raw_latent.dims(), &[1, 8, 32, 32]);
+                let mut scfg = SampleConfig::new(OdeSolver::Euler, 1);
+                scfg.clamp_output = clamp_output;
+                let mut eng = RolloutEngine::new(latent_planned, scfg, 1234).unwrap();
+                let mut eager = RolloutEngine::new(latent_eager, scfg, 1234).unwrap();
+                eager.set_plans_enabled(false);
+
+                let init_256 = Tensor::randn([1, 8 * context_len, 32, 32], 0.0, 0.5, &mut rng);
+                eng.reset_tensor(init_256.clone(), Some(1234)).unwrap();
+                eager.reset_tensor(init_256, Some(1234)).unwrap();
+
+                let tol = if dt == DType::F16 { 1e-2 } else { 1e-4 };
+                for i in 0..4 {
+                    let act = Action::Discrete((i % 9) as u32);
+                    let out = eng.step(&act).unwrap();
+                    let eref = eager.step(&act).unwrap();
+                    assert_eq!(out.frame.dims(), &[1, 3, 256, 256]);
+                    assert_eq!(out.raw_latent.dims(), &[1, 8, 32, 32]);
+                    assert_close(&out.frame, &eref.frame, tol, tol, "planned vs eager frame");
+                    assert_close(&out.raw_latent, &eref.raw_latent, tol, tol, "planned vs eager raw_latent");
+                    assert_close(
+                        &eng.state().context,
+                        &eager.state().context,
+                        tol,
+                        tol,
+                        "planned vs eager context",
+                    );
+                }
+                assert!(
+                    eng.plan_replays() >= 2,
+                    "expected ForwardPlans replays >= 2 ({dt}, L={context_len}, clamp={clamp_output}; replays={}, refusal={:?})",
+                    eng.plan_replays(),
+                    eng.plan_refusal()
+                );
+
+                let snap = eng.fork_state();
+                let r1 = eng.step(&Action::Discrete(5)).unwrap();
+                let ctx1 = eng.state().context.clone();
+                eng.restore_state(snap).unwrap();
+                let r2 = eng.step(&Action::Discrete(5)).unwrap();
+                assert_close(&r1.frame, &r2.frame, 1e-5, 1e-5, "fork/restore frame");
+                assert_close(&r1.raw_latent, &r2.raw_latent, 1e-5, 1e-5, "fork/restore raw_latent");
+                assert_close(&ctx1, &eng.state().context, 1e-5, 1e-5, "fork/restore context");
+            }
         }
-        assert!(
-            eng.plan_replays() >= 2,
-            "expected ForwardPlans replays >= 2 on 256x256 (L={context_len}) latent rollout (replays={}, refusal={:?})",
-            eng.plan_replays(),
-            eng.plan_refusal()
-        );
-        assert!(
-            eng.plan_refusal().is_none(),
-            "unexpected plan refusal at L={context_len}: {:?}",
-            eng.plan_refusal()
-        );
-
-        let snap = eng.fork_state();
-        let r1 = eng.step(&Action::Discrete(5)).unwrap();
-        eng.restore_state(snap).unwrap();
-        let r2 = eng.step(&Action::Discrete(5)).unwrap();
-        assert_close(&r1.frame, &r2.frame, 1e-5, 1e-5, "gpu 256x256 fork/restore determinism");
     }
+}
+
+#[test]
+fn pr949_r1_review_regressions_scale_guard_latent_loss_header_frames_and_amp() {
+    let dir = TestDir::new("world-vae-r1-reg");
+    let mut rng = Rng::seed(2026);
+
+    // 1. Stale latent_scale rejected on save; updated latent_scale round-trips identically on both fixed
+    //    latent decode and RGB encode. Subnormal uninvertible latent_scale rejected.
+    let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
+    let mut vae = WorldVae::new(vcfg.clone(), &mut rng).unwrap();
+    assert!(vae.set_latent_scale(1e-40).is_err());
+    let stale_meta = WorldVaeMeta::new(vcfg).unwrap();
+    vae.set_latent_scale(0.5).unwrap();
+    assert!(write_world_vae_to_bytes(&vae, &stale_meta, None).is_err());
+
+    let fresh_meta = WorldVaeMeta::from_model(&vae).unwrap();
+    let bytes = write_world_vae_to_bytes(&vae, &fresh_meta, None).unwrap();
+    let (loaded, loaded_meta) = load_world_vae_from_bytes(bytes.clone()).unwrap();
+    assert_eq!(loaded_meta.vae.latent_scale, 0.5);
+    assert_eq!(loaded.config().latent_scale, 0.5);
+    let fixed_z = Tensor::randn([1, 4, 8, 8], 0.0, 1.0, &mut rng);
+    let fixed_rgb = Tensor::full([1, 3, 32, 32], 0.4);
+    {
+        let _g = no_grad();
+        assert_close(
+            &loaded.decode(&fixed_z).unwrap(),
+            &vae.decode(&fixed_z).unwrap(),
+            1e-6,
+            1e-6,
+            "fixed z",
+        );
+        assert_close(
+            &loaded.encode(&fixed_rgb).unwrap(),
+            &vae.encode(&fixed_rgb).unwrap(),
+            1e-6,
+            1e-6,
+            "rgb",
+        );
+    }
+
+    // 2. Oversized config rejected by validation (no overflow / huge allocation).
+    assert!(WorldVaeConfig::new(usize::MAX / 2 + 1, 8).validate().is_err());
+    assert!(WorldVaeConfig::new(8, 8).with_base_channels(2048).with_groups(8).validate().is_err());
+
+    // 3. Latent FlowWorldModel (both 8-ch and 3-ch with latent_space=true) cannot enter RolloutEngine
+    //    unwrapped, and cannot enter pixel-only WorldTrainer; FlowObjective trains on latent_channels=8;
+    //    latent FlowWorldModel round-trips via .folo bytes preserving latent_space=true.
+    let fcfg_8 = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [64, 64],
+        2,
+        WorldActionConfig::Discrete { num_actions: 5 },
+    )
+    .with_latent_channels(8);
+    let fcfg_3_lat = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [64, 64],
+        2,
+        WorldActionConfig::Discrete { num_actions: 5 },
+    )
+    .with_latent_channels(3);
+    let bare_8 = FlowWorldModel::new(fcfg_8.clone(), &mut rng).unwrap();
+    let bare_3_lat = FlowWorldModel::new(fcfg_3_lat.clone(), &mut rng).unwrap();
+    assert!(RolloutEngine::new(bare_8, SampleConfig::new(OdeSolver::Euler, 1), 1).is_err());
+    assert!(RolloutEngine::new(bare_3_lat, SampleConfig::new(OdeSolver::Euler, 1), 1).is_err());
+
+    let flow_8 = FlowWorldModel::new(fcfg_8.clone(), &mut rng).unwrap();
+    let obj = FlowObjective::new(FlowObjectiveConfig::default()).unwrap();
+    let x1_lat = Tensor::randn([2, 8, 8, 8], 0.0, 1.0, &mut rng);
+    let ctx_lat = Tensor::randn([2, 16, 8, 8], 0.0, 1.0, &mut rng);
+    let act = Tensor::from_slice(&[1u32, 2, 3, 4], [2, 2]).unwrap();
+    let fl = obj.compute_loss(&flow_8, &x1_lat, &ctx_lat, &act, None, None, &mut rng).unwrap();
+    assert!(fl.total_value.is_finite());
+    let grads = fl.total.backward().unwrap();
+    assert!(!grads.is_empty());
+
+    let meta_8 = WorldWeightsMeta::new(fcfg_8.clone(), OdeSolver::Euler, 1, None).unwrap();
+    let wbytes = write_world_weights_to_bytes(&flow_8, &meta_8, None).unwrap();
+    let (loaded_flow_8, loaded_meta_8) = load_world_weights_from_bytes(wbytes).unwrap();
+    assert_eq!(loaded_meta_8.model.latent_channels, 8);
+    assert!(loaded_meta_8.model.latent_space);
+    assert!(RolloutEngine::new(loaded_flow_8, SampleConfig::new(OdeSolver::Euler, 1), 1).is_err());
+
+    let ds2 = synth_arena_dataset(1, 1, [32, 32], 33);
+    assert_eq!(ds2.episodes[0].frames.len(), 2);
+    let bad_wt = WorldTrainConfig { model: fcfg_8, ..WorldTrainConfig::default() };
+    assert!(WorldTrainer::new(bad_wt, ds2.clone(), None).is_err());
+
+    // 4. WorldVaeTrainer covers BOTH frames of a 2-frame episode (batch_size=1 => 2 steps per epoch),
+    //    supports AMP + stop flag cleanly, and saves valid weights.
+    let vae_tcfg = WorldVaeTrainConfig {
+        vae: WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4),
+        image_size: [32, 32],
+        epochs: 1,
+        batch_size: 1,
+        lr0: 1e-3,
+        amp: true,
+        use_ema: true,
+        seed: 5,
+        device: Device::Cpu,
+        eval_every: 1,
+        save_dir: Some(dir.join("vae_amp_run")),
+        ..WorldVaeTrainConfig::default()
+    };
+    let mut trainer = WorldVaeTrainer::new(vae_tcfg.clone(), ds2.clone(), Some(ds2.clone())).unwrap();
+    let sum = trainer.train().unwrap();
+    assert_eq!(sum.steps_completed, 2, "both frames of a 2-frame episode must contribute");
+    assert!(sum.best_val_psnr.is_some_and(f32::is_finite));
+    assert!(dir.join("vae_amp_run/weights/vae_best.folo").is_file());
+
+    let stop = Arc::new(AtomicBool::new(true));
+    let mut stopped_tr = WorldVaeTrainer::new(vae_tcfg, ds2, None).unwrap().with_stop_flag(stop);
+    let stop_sum = stopped_tr.train().unwrap();
+    assert!(stop_sum.stopped);
+    assert_eq!(stop_sum.epochs_completed, 0);
 }

@@ -100,7 +100,8 @@ Parameter counts measured with `context_len = 4`, `image_size = [64, 64]`, `Disc
 
 ## Rectified Flow objective (`FlowObjective`)
 
-Given clean target frame `x1 [B, 3, H, W]` and stacked context `c [B, 3 * L, H, W]` in `[-1, 1]`:
+Given clean target `x1 [B, C_z, H_z, W_z]` and stacked context `c [B, C_z * L, H_z, W_z]` (`C_z = 3` RGB
+in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec latent space):
 
 1. **Shifted logit-normal + boundary flow time:** With probability `t_zero_prob` (default `0.15`), set
    `t = 0.0` so step-0 of 1-step and few-step Euler rollouts is densely supervised; otherwise sample

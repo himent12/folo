@@ -43,7 +43,7 @@ fn bench_mode(
     )
     .with_latent_channels(8);
 
-    let vae = Arc::new(WorldVae::new(vcfg, &mut Rng::seed(11)).unwrap());
+    let vae = WorldVae::new(vcfg, &mut Rng::seed(11)).unwrap();
     let flow = FlowWorldModel::new(fcfg, &mut Rng::seed(42)).unwrap();
     let mut model = LatentFlowWorldModel::new(flow, vae).unwrap();
     if dtype != DType::F32 {

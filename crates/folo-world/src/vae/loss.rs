@@ -120,13 +120,9 @@ impl VaeLoss {
             let diff = recon_f32.sub(&target_f32)?;
             let sq = diff.square()?;
             let mse_t = sq.mean_all()?;
-            let mse = scalar_f32(&mse_t)?;
-            let psnr = mse_to_psnr(mse);
-
             let l1_t = sq.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?;
-            let l1 = scalar_f32(&l1_t)?;
 
-            let (grad_t, grad) = if cfg.grad_weight > 0.0 && h >= 2 && w >= 2 {
+            let grad_t = if cfg.grad_weight > 0.0 && h >= 2 && w >= 2 {
                 let pred_dx = recon_f32.narrow(3, 1, w - 1)?.sub(&recon_f32.narrow(3, 0, w - 1)?)?;
                 let tgt_dx = target_f32.narrow(3, 1, w - 1)?.sub(&target_f32.narrow(3, 0, w - 1)?)?;
                 let pred_dy = recon_f32.narrow(2, 1, h - 1)?.sub(&recon_f32.narrow(2, 0, h - 1)?)?;
@@ -146,11 +142,9 @@ impl VaeLoss {
                     .sqrt()?
                     .sub_scalar(eps)?
                     .mean_all()?;
-                let g = dx_l.add(&dy_l)?.mul_scalar(0.5)?;
-                let gv = scalar_f32(&g)?;
-                (Some(g), gv)
+                Some(dx_l.add(&dy_l)?.mul_scalar(0.5)?)
             } else {
-                (None, 0.0)
+                None
             };
 
             // KL(q(z|x) || N(0, I)) = 0.5 * mean(mu^2 + exp(logvar) - 1 - logvar).
@@ -161,48 +155,59 @@ impl VaeLoss {
                 .sub(&logvar_f32)?
                 .mul_scalar(0.5)?
                 .mean_all()?;
-            let kl = scalar_f32(&kl_t)?;
 
             let mut total: Option<Tensor> = None;
-            let mut add_term = |term: Tensor, weight: f32| -> Result<()> {
+            let mut add_term = |term: &Tensor, weight: f32| -> Result<()> {
                 if weight <= 0.0 {
                     return Ok(());
                 }
-                let scaled = if (weight - 1.0).abs() > 1e-7 { term.mul_scalar(weight)? } else { term };
+                let scaled =
+                    if (weight - 1.0).abs() > 1e-7 { term.mul_scalar(weight)? } else { term.clone() };
                 total = Some(match total.take() {
                     Some(acc) => acc.add(&scaled)?,
                     None => scaled,
                 });
                 Ok(())
             };
-            add_term(l1_t, cfg.l1_weight)?;
-            add_term(mse_t, cfg.mse_weight)?;
-            if let Some(gt) = grad_t {
+            add_term(&l1_t, cfg.l1_weight)?;
+            add_term(&mse_t, cfg.mse_weight)?;
+            if let Some(ref gt) = grad_t {
                 add_term(gt, cfg.grad_weight)?;
             }
-            add_term(kl_t, cfg.kl_weight)?;
+            add_term(&kl_t, cfg.kl_weight)?;
 
             let total =
                 total.ok_or_else(|| WorldError::Invalid("VaeLoss produced no active terms".into()))?;
-            let total_value = scalar_f32(&total)?;
+
+            // Single packed GPU->CPU readback for all scalar breakdown values (avoids 5 separate syncs).
+            let mut packed = Vec::with_capacity(5);
+            packed.push(l1_t.detach().reshape([1])?);
+            packed.push(mse_t.detach().reshape([1])?);
+            packed.push(kl_t.detach().reshape([1])?);
+            packed.push(total.detach().reshape([1])?);
+            if let Some(ref gt) = grad_t {
+                packed.push(gt.detach().reshape([1])?);
+            }
+            let vals = Tensor::cat(&packed, 0)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+            let (l1, mse, kl, total_value) = (vals[0], vals[1], vals[2], vals[3]);
+            let grad = if grad_t.is_some() { vals[4] } else { 0.0 };
+            let psnr = mse_to_psnr(mse);
             Ok(Self { total, l1, mse, grad, kl, total_value, psnr })
         })
     }
 }
 
 /// Convert pixel MSE in `[0, 1]` to PSNR in dB, capped at `100.0` dB.
+///
+/// Propagates `f32::NAN` for non-finite MSE so callers never mistake a diverged run for `0.0 dB`.
 #[inline]
 pub(crate) fn mse_to_psnr(mse: f32) -> f32 {
     if !mse.is_finite() {
-        return 0.0;
+        return f32::NAN;
     }
     if mse <= 1e-10 { MAX_VAE_PSNR_DB } else { (-10.0 * mse.log10()).min(MAX_VAE_PSNR_DB) }
 }
 
 fn to_f32(t: &Tensor) -> Result<Tensor> {
     if t.dtype() == DType::F32 { Ok(t.clone()) } else { Ok(t.to_dtype(DType::F32)?) }
-}
-
-fn scalar_f32(t: &Tensor) -> Result<f32> {
-    Ok(t.to_device(Device::Cpu)?.item::<f32>()?)
 }

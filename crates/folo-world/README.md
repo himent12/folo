@@ -43,8 +43,8 @@ cargo bench -p folo-world --bench latent_rollout
 cargo run --release -p folo-world --example world-arena
 ```
 
-`tests/gpu.rs` skips cleanly with a note when no hardware GPU adapter is available (`FOLO_GPU_TEST_SOFTWARE=1` runs it
-on a software adapter). No test in this crate is `#[ignore]`d.
+`tests/gpu.rs` and the GPU test in `tests/vae.rs` skip cleanly with a note when no hardware GPU adapter is available
+(`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading
 

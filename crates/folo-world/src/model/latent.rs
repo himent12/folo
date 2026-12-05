@@ -1,7 +1,5 @@
 //! Latent-space Rectified Flow world model ([`LatentFlowWorldModel`]) pairing a
-//! [`FlowWorldModel`] with a [`WorldVae`] [`SpatialCodec`].
-
-use std::sync::Arc;
+//! [`FlowWorldModel`] with an owned [`WorldVae`] [`SpatialCodec`].
 
 use folo_core::Tensor;
 use folo_nn::Module;
@@ -13,25 +11,37 @@ use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
 /// Action-conditioned latent-space flow-matching world model pairing a [`FlowWorldModel`] operating
-/// on `[B, C_z, H / s, W / s]` latents with a [`WorldVae`] [`SpatialCodec`] decoding predicted latents
-/// back to `[B, 3, H, W]` RGB frames.
+/// on `[B, C_z, H / s, W / s]` latents with an owned [`WorldVae`] [`SpatialCodec`] decoding predicted
+/// latents back to `[B, 3, H, W]` RGB frames.
+///
+/// Owning the [`WorldVae`] directly (rather than sharing an `Arc`) guarantees that calling
+/// `Module::to_device` or `Module::to_dtype` on one wrapper never mutates another wrapper's VAE
+/// tensors in place. Callers who want multiple independent wrappers from one trained VAE can pass
+/// `vae.clone_weights()?`.
 ///
 /// Registering both `flow` and `vae` as [`Module`] children ensures `to_device`, `to_dtype`, `eval`,
 /// and [`crate::RolloutEngine`]'s [`folo_gpu::ForwardPlans::run_many`] external-tensor tracking cover
 /// the full end-to-end latent ODE + VAE decode pipeline with zero host uploads.
 pub struct LatentFlowWorldModel {
     flow: FlowWorldModel,
-    vae: Arc<WorldVae>,
+    vae: WorldVae,
 }
 
 impl LatentFlowWorldModel {
-    /// Pair a validated [`FlowWorldModel`] with a compatible [`WorldVae`].
+    /// Pair a validated latent-space [`FlowWorldModel`] (`config.latent_space == true`) with an owned
+    /// compatible [`WorldVae`].
     ///
-    /// Rejects mismatches in `latent_channels`, RGB `image_size` divisibility by `vae.spatial_downsample()`
-    /// (and latent-grid divisibility by `8` required by the 4-level UNet), device, or floating dtype.
-    pub fn new(flow: FlowWorldModel, vae: Arc<WorldVae>) -> Result<Self> {
+    /// Rejects non-latent backbones (`!flow.config().latent_space`), mismatches in `latent_channels`,
+    /// RGB `image_size` divisibility by `vae.spatial_downsample()` (and latent-grid divisibility by `8`
+    /// required by the 4-level UNet), device, or floating dtype.
+    pub fn new(flow: FlowWorldModel, vae: WorldVae) -> Result<Self> {
         let fcfg = flow.config();
         let vcfg = vae.config();
+        if !fcfg.latent_space {
+            return Err(WorldError::Invalid(
+                "LatentFlowWorldModel: FlowWorldModel config must have latent_space = true (use with_latent_channels or with_latent_space(true))".into(),
+            ));
+        }
         if fcfg.latent_channels != vcfg.latent_channels {
             return Err(WorldError::Invalid(format!(
                 "LatentFlowWorldModel: FlowWorldModel latent_channels ({}) != WorldVae latent_channels ({})",
@@ -74,12 +84,12 @@ impl LatentFlowWorldModel {
     }
 
     /// Borrow the underlying [`WorldVae`] spatial codec.
-    pub fn vae(&self) -> &Arc<WorldVae> {
+    pub fn vae(&self) -> &WorldVae {
         &self.vae
     }
 
     /// Consume `self` and return `(flow, vae)`.
-    pub fn into_parts(self) -> (FlowWorldModel, Arc<WorldVae>) {
+    pub fn into_parts(self) -> (FlowWorldModel, WorldVae) {
         (self.flow, self.vae)
     }
 }
@@ -87,7 +97,7 @@ impl LatentFlowWorldModel {
 impl Module for LatentFlowWorldModel {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("flow", &self.flow);
-        f("vae", self.vae.as_ref());
+        f("vae", &self.vae);
     }
 }
 
@@ -97,7 +107,7 @@ impl WorldModel for LatentFlowWorldModel {
     }
 
     fn codec(&self) -> &dyn SpatialCodec {
-        self.vae.as_ref()
+        &self.vae
     }
 
     fn supports_action_history(&self) -> bool {

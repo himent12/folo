@@ -160,6 +160,17 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
 ) -> Result<SampleOutput> {
     cfg.validate()?;
     let c_z = model.codec().latent_channels();
+    if c_z != model.config().latent_channels {
+        return Err(WorldError::Invalid(format!(
+            "sample_next_frame: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
+            model.config().latent_channels
+        )));
+    }
+    if model.config().latent_space && model.codec().is_pixel_identity() {
+        return Err(WorldError::Invalid(
+            "sample_next_frame: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel".into(),
+        ));
+    }
     let expected_ctx_c = c_z * model.config().context_len;
     let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
         WorldError::Invalid(format!("sample_next_frame: z0 must be [B, {c_z}, H, W], got {:?}", z0.dims()))

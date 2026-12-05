@@ -46,6 +46,12 @@ impl WorldVaeMeta {
         Ok(meta)
     }
 
+    /// Construct validated metadata directly from a live [`WorldVae`] instance (preserving its current
+    /// runtime `latent_scale`).
+    pub fn from_model(model: &WorldVae) -> Result<Self> {
+        Self::new(model.config().clone())
+    }
+
     /// Validate family, spec version, and VAE configuration.
     pub fn validate(&self) -> Result<()> {
         if self.family != WORLD_VAE_FAMILY {
@@ -79,12 +85,40 @@ impl WorldVaeMeta {
 
 fn check_meta_matches_vae(model: &WorldVae, meta: &WorldVaeMeta) -> Result<()> {
     meta.validate()?;
-    if !meta.vae.same_architecture(model.config()) {
+    if !meta.vae.same_architecture(model.config())
+        || meta.vae.latent_scale.to_bits() != model.config().latent_scale.to_bits()
+    {
         return Err(WorldError::Invalid(format!(
-            "WorldVaeMeta config {:?} does not match actual WorldVae config {:?}",
+            "WorldVaeMeta config {:?} does not match actual WorldVae config {:?} (check latent_scale as well as architecture)",
             meta.vae,
             model.config()
         )));
+    }
+    Ok(())
+}
+
+fn validate_vae_header_shapes(file: &FoloFile, cfg: &WorldVaeConfig) -> Result<()> {
+    let stages = cfg.stage_channels();
+    let last_ch = *stages
+        .last()
+        .ok_or_else(|| WorldError::Invalid("WorldVaeConfig produced empty stage schedule".into()))?;
+    let expected: [(&str, [usize; 4]); 4] = [
+        ("enc.stem.weight", [cfg.base_channels, 3, 3, 3]),
+        ("enc.out.weight", [2 * cfg.latent_channels, last_ch, 3, 3]),
+        ("dec.stem.weight", [last_ch, cfg.latent_channels, 3, 3]),
+        ("dec.out.weight", [3, cfg.base_channels, 3, 3]),
+    ];
+    for (name, want_shape) in expected {
+        let ema_name = format!("ema.{name}");
+        let info = file.info(&ema_name).or_else(|| file.info(name)).ok_or_else(|| {
+            WorldError::Invalid(format!("world-vae .folo file is missing required tensor `{name}`"))
+        })?;
+        if info.shape.as_slice() != want_shape {
+            return Err(WorldError::Invalid(format!(
+                "world-vae tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
+                info.shape, cfg
+            )));
+        }
     }
     Ok(())
 }
@@ -122,6 +156,7 @@ fn load_vae_from_opened_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)
         .ok_or_else(|| WorldError::Invalid("world-vae .folo file is missing CustomMetadata".into()))?;
     let meta: WorldVaeMeta = cm.parse_config()?;
     meta.validate()?;
+    validate_vae_header_shapes(file, &meta.vae)?;
 
     let model = WorldVae::new(meta.vae.clone(), &mut Rng::seed(0))?;
     file.load_for_inference(&model)?;

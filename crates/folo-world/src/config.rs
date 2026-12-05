@@ -239,6 +239,10 @@ fn is_default_latent_channels(c: &usize) -> bool {
     *c == 3
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Complete serialisable configuration of [`crate::FlowWorldModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -263,6 +267,11 @@ pub struct WorldModelConfig {
     /// for latent-space models paired with a [`crate::SpatialCodec`]).
     #[serde(default = "default_latent_channels", skip_serializing_if = "is_default_latent_channels")]
     pub latent_channels: usize,
+    /// Explicit marker indicating this backbone operates in a [`crate::SpatialCodec`] latent space
+    /// rather than RGB pixel space (`false` for legacy / pixel-space models; must be `true` whenever
+    /// paired with [`crate::LatentFlowWorldModel`] or when `latent_channels != 3`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub latent_space: bool,
 }
 
 impl Default for WorldModelConfig {
@@ -277,6 +286,7 @@ impl Default for WorldModelConfig {
             max_grid_hw: 32,
             grad_checkpoint: false,
             latent_channels: default_latent_channels(),
+            latent_space: false,
         }
     }
 }
@@ -300,6 +310,7 @@ impl WorldModelConfig {
             max_grid_hw: min_grid.max(32),
             grad_checkpoint: false,
             latent_channels: default_latent_channels(),
+            latent_space: false,
         }
     }
 
@@ -327,9 +338,18 @@ impl WorldModelConfig {
         self
     }
 
-    /// Set the per-frame channel count (`3` for pixel space; `C_z >= 1` for latent-space models).
+    /// Configure this model to operate in a [`crate::SpatialCodec`] latent space with `latent_channels`
+    /// channels per frame (`sets latent_space = true` so rollout engines require a paired codec even when
+    /// `latent_channels == 3`).
     pub fn with_latent_channels(mut self, latent_channels: usize) -> Self {
         self.latent_channels = latent_channels;
+        self.latent_space = true;
+        self
+    }
+
+    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
+    pub fn with_latent_space(mut self, on: bool) -> Self {
+        self.latent_space = on;
         self
     }
 
@@ -344,6 +364,7 @@ impl WorldModelConfig {
             && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
             && self.max_grid_hw == other.max_grid_hw
             && self.latent_channels == other.latent_channels
+            && self.latent_space == other.latent_space
     }
 
     /// Validate all configuration invariants.
@@ -353,6 +374,12 @@ impl WorldModelConfig {
         }
         if self.latent_channels == 0 {
             return Err(WorldError::Invalid("latent_channels must be >= 1".into()));
+        }
+        if self.latent_channels != 3 && !self.latent_space {
+            return Err(WorldError::Invalid(format!(
+                "WorldModelConfig: latent_channels={} != 3 requires latent_space=true",
+                self.latent_channels
+            )));
         }
         let [w, h] = self.image_size;
         if w < 8 || h < 8 || !w.is_multiple_of(8) || !h.is_multiple_of(8) {
