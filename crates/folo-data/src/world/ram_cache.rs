@@ -114,9 +114,14 @@ impl WorldRamCache {
             } else {
                 String::new()
             };
+            let hint = if cache_transitions {
+                "run without CacheMode::Ram or at a smaller size"
+            } else {
+                "disable RAM caching (`--cache none`) or train at a smaller size"
+            };
             DataError::Config(format!(
                 "world RAM cache needs {} for {} episodes at {}x{}, more than {:.0}% of the {} available to \
-                 this process{held}; run without CacheMode::Ram or at a smaller size",
+                 this process{held}; {hint}",
                 gib(need),
                 ds.len(),
                 size[0],
@@ -409,5 +414,53 @@ mod tests {
         });
         let bad_cache = WorldRamCache::new_frames(bad_ds, [4, 4], ResizeMode::Stretch).unwrap();
         assert!(matches!(bad_cache.with_frame_rgb24(0, 0, |_| ()), Err(DataError::Format(_))));
+
+        // Mixed-aspect InMemoryWorldDataset frame (same byte count as episode_resolution) must resize,
+        // never silently reshape via get_raw_rgb24.
+        let mut wide_data = vec![0u8; 8 * 2 * 3];
+        for y in 0..2 {
+            for x in 0..8 {
+                let off = (y * 8 + x) * 3;
+                // Left half red, right half blue.
+                if x < 4 {
+                    wide_data[off] = 255;
+                } else {
+                    wide_data[off + 2] = 255;
+                }
+            }
+        }
+        let mixed_ds = Arc::new(crate::world::dataset::InMemoryWorldDataset {
+            split: Split::Train,
+            action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
+            fps: 15.0,
+            resolution: [4, 4],
+            has_rewards: false,
+            has_dones: false,
+            episodes: vec![crate::world::dataset::InMemoryEpisode {
+                id: "ep0".into(),
+                frames: vec![solid_img(4, 4, [10, 20, 30]), Image { width: 8, height: 2, data: wide_data }],
+                transitions: EpisodeTransitions {
+                    actions_discrete: vec![0],
+                    actions_continuous: Vec::new(),
+                    rewards: None,
+                    dones: None,
+                },
+                meta_json: None,
+            }],
+        });
+        assert!(mixed_ds.get_raw_rgb24(0, 0).is_some());
+        assert!(mixed_ds.get_raw_rgb24(0, 1).is_none(), "mismatched aspect frame must not use raw fast path");
+        let mixed_cache = WorldRamCache::new_frames(mixed_ds, [4, 4], ResizeMode::Stretch).unwrap();
+        mixed_cache
+            .with_frame_rgb24(0, 1, |rgb| {
+                // Resized 8x2 -> 4x4 keeps red on left (x=0) and blue on right (x=3) across every row.
+                for y in 0..4 {
+                    let left = (y * 4) * 3;
+                    let right = (y * 4 + 3) * 3;
+                    assert!(rgb[left] > 200 && rgb[left + 2] < 50, "row {y} left pixel must be red");
+                    assert!(rgb[right + 2] > 200 && rgb[right] < 50, "row {y} right pixel must be blue");
+                }
+            })
+            .unwrap();
     }
 }

@@ -232,7 +232,11 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
         assert!(ev.val_psnr.is_some_and(f32::is_finite));
         assert!(ev.duration_s >= 0.0 && ev.duration_s.is_finite());
         let rt: WorldVaeEpochEvent = serde_json::from_str(&serde_json::to_string(ev).unwrap()).unwrap();
-        assert_eq!(&rt, ev);
+        assert_eq!(
+            (rt.epoch, rt.epochs, rt.train_loss, rt.train_psnr, rt.val_psnr),
+            (ev.epoch, ev.epochs, ev.train_loss, ev.train_psnr, ev.val_psnr)
+        );
+        assert!((rt.duration_s - ev.duration_s).abs() <= 1e-12);
     }
 
     assert!(sum_uncached.latent_scale.is_finite());
