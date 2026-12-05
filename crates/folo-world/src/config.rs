@@ -243,6 +243,16 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Upper bound on opt-in recurrent spatial memory width (`WorldModelConfig::memory_channels`).
+///
+/// Caps the ConvGRU `3×3` gate/candidate parameter budget so malformed `.folo` metadata cannot
+/// overflow allocation arithmetic or exhaust memory before weight validation.
+pub(crate) const MAX_MEMORY_CHANNELS: usize = 512;
+
 /// Complete serialisable configuration of [`crate::FlowWorldModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -272,6 +282,10 @@ pub struct WorldModelConfig {
     /// paired with [`crate::LatentFlowWorldModel`] or when `latent_channels != 3`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub latent_space: bool,
+    /// Recurrent spatial bottleneck memory channels (`0` = stateless Markov; e.g. `16`, `32`, or `64`
+    /// enables a ConvGRU [`crate::SpatialMemoryCell`] at `mid.res1`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub memory_channels: usize,
 }
 
 impl Default for WorldModelConfig {
@@ -287,6 +301,7 @@ impl Default for WorldModelConfig {
             grad_checkpoint: false,
             latent_channels: default_latent_channels(),
             latent_space: false,
+            memory_channels: 0,
         }
     }
 }
@@ -311,6 +326,7 @@ impl WorldModelConfig {
             grad_checkpoint: false,
             latent_channels: default_latent_channels(),
             latent_space: false,
+            memory_channels: 0,
         }
     }
 
@@ -323,6 +339,12 @@ impl WorldModelConfig {
     /// Enable or disable activation checkpointing during training.
     pub fn with_grad_checkpoint(mut self, on: bool) -> Self {
         self.grad_checkpoint = on;
+        self
+    }
+
+    /// Set the recurrent spatial bottleneck memory channel count (`0` disables recurrent memory).
+    pub fn with_memory_channels(mut self, channels: usize) -> Self {
+        self.memory_channels = channels;
         self
     }
 
@@ -365,6 +387,7 @@ impl WorldModelConfig {
             && self.max_grid_hw == other.max_grid_hw
             && self.latent_channels == other.latent_channels
             && self.latent_space == other.latent_space
+            && self.memory_channels == other.memory_channels
     }
 
     /// Validate all configuration invariants.
@@ -418,6 +441,27 @@ impl WorldModelConfig {
                 "scale {:?} bottleneck head_dim must be divisible by 4 for RoPE2d",
                 self.scale
             )));
+        }
+        if self.memory_channels > 0 {
+            let group_align = spec.groups.min(self.memory_channels);
+            if self.memory_channels < 4
+                || self.memory_channels > MAX_MEMORY_CHANNELS
+                || !self.memory_channels.is_multiple_of(4)
+                || !self.memory_channels.is_multiple_of(group_align)
+            {
+                let msg = if spec.groups <= 4 {
+                    format!(
+                        "memory_channels must be 0 or a multiple of 4 in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
+                        self.scale, self.memory_channels
+                    )
+                } else {
+                    format!(
+                        "memory_channels must be 0, 4, or a multiple of {} in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
+                        spec.groups, self.scale, self.memory_channels
+                    )
+                };
+                return Err(WorldError::Invalid(msg));
+            }
         }
         Ok(())
     }

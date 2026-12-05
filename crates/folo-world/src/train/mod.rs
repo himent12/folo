@@ -4,6 +4,7 @@
 //! [`folo_data::world::SequenceLoader`], filesystem checkpoints, and wall-clock timing.
 
 mod config;
+mod memory;
 mod trainer;
 
 pub use config::{WorldOptimizerChoice, WorldTrainConfig};

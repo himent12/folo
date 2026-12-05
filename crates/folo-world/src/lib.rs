@@ -5,7 +5,8 @@
 //!
 //! - [`FlowWorldModel`]: 4-level AdaGN UNet with 2-D RoPE QK-RMSNorm bottleneck attention,
 //!   sinusoidal flow-time and context-noise conditioning, discrete/continuous action encoding,
-//!   optional symlog reward & terminal (`done`) heads, and optional activation checkpointing.
+//!   optional [`SpatialMemoryCell`] (ConvGRU recurrent bottleneck memory), optional symlog reward &
+//!   terminal (`done`) heads, and optional activation checkpointing.
 //! - [`SpatialCodec`], [`PixelIdentityCodec`], [`WorldVae`], and [`LatentFlowWorldModel`]: pluggable
 //!   pixel/latent spatial codecs enabling 256×256+ real-time latent flow rollouts.
 //! - [`FlowObjective`]: Linear Rectified Flow training loss with logit-normal time sampling,
@@ -16,7 +17,8 @@
 //!   and [`folo_gpu::ForwardPlans::run_many`] command-list replay.
 //! - [`io`]: `.folo` (`TaskKind::World`) weights, F16 export, `wasm32`-safe byte loading, and bit-exact
 //!   resumable checkpoints.
-//! - [`WorldTrainer`] (native): WSD + `PC-PEMA` + AMP/`GradScaler` trainer streaming `folo_api::WorldEvent`.
+//! - [`WorldTrainer`] (native): WSD + `PC-PEMA` + AMP/`GradScaler` + truncated BPTT (`bptt_steps`)
+//!   trainer streaming `folo_api::WorldEvent`.
 //! - [`WorldEvaluator`]: horizon, counterfactual ACS, entity-tracking, and reward/done evaluation.
 
 pub mod codec;
@@ -51,10 +53,13 @@ pub use io::{
 };
 pub use model::{
     AdaGnResBlock, BottleneckAttnBlock, CondEmbed, FlowWorldModel, LatentFlowWorldModel, RewardDoneHead,
-    VelocityOutput, WorldModel, symexp, symexp_f32, symlog, symlog_f32,
+    SpatialMemoryCell, VelocityOutput, WorldModel, symexp, symexp_f32, symlog, symlog_f32,
 };
 pub use rollout::{RolloutEngine, RolloutState, RolloutStep};
-pub use sampler::{OdeSolver, SampleConfig, SampleOutput, sample_next_frame, sample_next_frame_from_noise};
+pub use sampler::{
+    OdeSolver, SampleConfig, SampleOutput, sample_next_frame, sample_next_frame_from_noise,
+    sample_next_frame_from_noise_with_memory, sample_next_frame_with_memory,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{WorldOptimizerChoice, WorldTrainConfig, WorldTrainSummary, WorldTrainer};
 pub use vae::{

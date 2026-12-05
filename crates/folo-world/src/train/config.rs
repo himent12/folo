@@ -56,6 +56,11 @@ pub struct WorldTrainConfig {
     pub grad_clip: f32,
     /// Gradient accumulation micro-batches per optimizer step (`>= 1`).
     pub grad_accum_steps: usize,
+    /// Number of consecutive rollout steps unrolled per training batch for truncated BPTT through
+    /// recurrent spatial memory (`>= 1`, default `1`). When `bptt_steps > 1`, [`folo_data::world::SequenceLoader`]
+    /// loads `rollout_len = bptt_steps` consecutive targets and averages the flow loss across all steps.
+    #[serde(default = "default_bptt_steps")]
+    pub bptt_steps: usize,
     /// Maintain a `PC-PEMA` shadow copy of the model for evaluation and best-weights export.
     pub use_ema: bool,
     /// `PC-PEMA` power-law EMA configuration (`t_0 = 0.0` for from-scratch training).
@@ -79,6 +84,10 @@ pub struct WorldTrainConfig {
     pub save_dir: Option<PathBuf>,
 }
 
+fn default_bptt_steps() -> usize {
+    1
+}
+
 impl Default for WorldTrainConfig {
     fn default() -> Self {
         Self {
@@ -96,6 +105,7 @@ impl Default for WorldTrainConfig {
             wsd_tail: WsdTail::Cosine,
             grad_clip: 1.0,
             grad_accum_steps: 1,
+            bptt_steps: 1,
             use_ema: true,
             ema_power: EmaPowerConfig::new(0.0),
             amp: false,
@@ -151,6 +161,9 @@ impl WorldTrainConfig {
         }
         if self.grad_accum_steps == 0 {
             return Err(WorldError::Invalid("grad_accum_steps must be >= 1".into()));
+        }
+        if self.bptt_steps == 0 {
+            return Err(WorldError::Invalid("bptt_steps must be >= 1".into()));
         }
         if self.use_ema {
             self.ema_power.validate()?;

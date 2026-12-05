@@ -7,6 +7,7 @@ use folo_core::{DType, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, Upsample, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
+use super::memory::SpatialMemoryCell;
 use super::{VelocityOutput, WorldModel, match_dtype};
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
@@ -128,6 +129,7 @@ pub struct FlowWorldModel {
     cond_embed: CondEmbed,
     down_levels: Vec<DownLevel>,
     mid_res1: Arc<AdaGnResBlock>,
+    spatial_memory: Option<SpatialMemoryCell>,
     rope2d: Arc<RoPE2d>,
     mid_attn: Vec<Arc<BottleneckAttnBlock>>,
     mid_res2: Arc<AdaGnResBlock>,
@@ -186,6 +188,11 @@ impl FlowWorldModel {
 
         let mid_c = ch[3];
         let mid_res1 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
+        let spatial_memory = if config.memory_channels > 0 {
+            Some(SpatialMemoryCell::new(mid_c, config.memory_channels, rng)?)
+        } else {
+            None
+        };
         let head_dim = mid_c / spec.attn_heads;
         let rope2d = Arc::new(RoPE2d::new(head_dim, config.max_grid_hw, config.max_grid_hw)?);
         let mut mid_attn = Vec::with_capacity(spec.attn_layers);
@@ -235,6 +242,7 @@ impl FlowWorldModel {
             cond_embed,
             down_levels,
             mid_res1,
+            spatial_memory,
             rope2d,
             mid_attn,
             mid_res2,
@@ -280,6 +288,9 @@ impl Module for FlowWorldModel {
             f(&format!("down.{i}"), lvl);
         }
         f("mid.res1", self.mid_res1.as_ref());
+        if let Some(mem) = &self.spatial_memory {
+            f("mid.memory", mem);
+        }
         f("mid.rope2d", self.rope2d.as_ref());
         for (i, attn) in self.mid_attn.iter().enumerate() {
             f(&format!("mid.attn.{i}"), attn.as_ref());
@@ -306,6 +317,14 @@ impl WorldModel for FlowWorldModel {
         self.format_spec >= crate::io::WORLD_FORMAT_SPEC
     }
 
+    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+        if self.config.memory_channels == 0 {
+            None
+        } else {
+            Some([batch, self.config.memory_channels, latent_hw[0] / 8, latent_hw[1] / 8])
+        }
+    }
+
     fn predict_velocity(
         &self,
         x_t: &Tensor,
@@ -313,6 +332,18 @@ impl WorldModel for FlowWorldModel {
         t: &Tensor,
         tau: &Tensor,
         action: &Tensor,
+    ) -> Result<VelocityOutput> {
+        self.predict_velocity_with_memory(x_t, context, t, tau, action, None)
+    }
+
+    fn predict_velocity_with_memory(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
     ) -> Result<VelocityOutput> {
         let c_z = self.config.latent_channels;
         let (b, cx, h, w) = x_t.dims4().map_err(|_| {
@@ -340,6 +371,11 @@ impl WorldModel for FlowWorldModel {
                 "FlowWorldModel: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
             )));
         }
+        if self.spatial_memory.is_none() && memory.is_some() {
+            return Err(WorldError::Invalid(
+                "FlowWorldModel: received memory tensor for stateless model (memory_channels = 0)".into(),
+            ));
+        }
 
         let ckpt = self.config.grad_checkpoint;
         let cond = self.cond_embed.forward(t, tau, action, b)?;
@@ -360,6 +396,33 @@ impl WorldModel for FlowWorldModel {
         }
 
         let mid1 = run_res_block(&self.mid_res1, &feat, &cond, ckpt)?;
+        let (mid1, memory_out) = match &self.spatial_memory {
+            Some(cell) => {
+                let expected = [b, self.config.memory_channels, h / 8, w / 8];
+                let h_in = match memory {
+                    Some(h_prev) => {
+                        if h_prev.dims() != expected {
+                            return Err(WorldError::Invalid(format!(
+                                "FlowWorldModel: memory shape {:?} does not match expected {expected:?}",
+                                h_prev.dims()
+                            )));
+                        }
+                        if h_prev.device() != mid1.device() {
+                            return Err(WorldError::Invalid(format!(
+                                "FlowWorldModel: memory device {:?} does not match model device {:?}",
+                                h_prev.device(),
+                                mid1.device()
+                            )));
+                        }
+                        h_prev.clone()
+                    }
+                    None => Tensor::zeros_with(expected, mid1.dtype(), mid1.device())?,
+                };
+                let (fused, h_next) = cell.forward(&mid1, &h_in)?;
+                (fused, Some(h_next))
+            }
+            None => (mid1, None),
+        };
         let (reward, done_logits) = match &self.reward_done_head {
             Some(head) => {
                 let (r, d) = head.forward(&mid1, &cond)?;
@@ -402,6 +465,6 @@ impl WorldModel for FlowWorldModel {
         let x1_hat = c_last.mul(&keep_ctx)?.add(&delta)?;
         let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
         let velocity = x1_hat.sub(&x_t_c)?.div(&denom)?;
-        Ok(VelocityOutput { velocity, reward, done_logits })
+        Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }
 }
