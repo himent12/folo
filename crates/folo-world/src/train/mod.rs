@@ -5,8 +5,11 @@
 
 mod batch;
 mod config;
+mod latent;
 mod memory;
+mod source;
 mod trainer;
 
 pub use config::{WorldOptimizerChoice, WorldTrainConfig};
+pub use latent::{CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache};
 pub use trainer::{WorldTrainSummary, WorldTrainer};

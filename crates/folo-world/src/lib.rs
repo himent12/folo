@@ -61,7 +61,10 @@ pub use sampler::{
     sample_next_frame_from_noise_with_memory, sample_next_frame_with_memory,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use train::{WorldOptimizerChoice, WorldTrainConfig, WorldTrainSummary, WorldTrainer};
+pub use train::{
+    CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache, WorldOptimizerChoice,
+    WorldTrainConfig, WorldTrainSummary, WorldTrainer,
+};
 pub use vae::{
     VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WORLD_VAE_TASK, WorldVae,
     WorldVaeConfig, WorldVaeMeta, load_world_vae_from_bytes, world_vae_task_kind, write_world_vae_to_bytes,

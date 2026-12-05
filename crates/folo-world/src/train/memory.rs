@@ -24,9 +24,10 @@ pub(super) fn unpack_batch_step(
 ) -> Result<UnpackedStep> {
     let [b, t, c, h, w] = batch.shape;
     let l = cfg.context_len;
-    if c != 3 || t < l + step_offset + 1 {
+    let c_z = cfg.latent_channels;
+    if c != c_z || t < l + step_offset + 1 {
         return Err(WorldError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with context_len={l}, step_offset={step_offset}",
+            "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, step_offset={step_offset}",
             batch.shape
         )));
     }
@@ -34,7 +35,7 @@ pub(super) fn unpack_batch_step(
         return Err(WorldError::Invalid("WorldTrainer requires float frames (`u8_frames = false`)".into()));
     }
 
-    let frame_elems = 3 * h * w;
+    let frame_elems = c_z * h * w;
     let ctx_elems = l * frame_elems;
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
     let mut x1_buf = Vec::with_capacity(b * frame_elems);
@@ -48,8 +49,8 @@ pub(super) fn unpack_batch_step(
         x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
     }
 
-    let mut ctx = Tensor::from_vec(ctx_buf, [b, 3 * l, h, w])?;
-    let mut x1 = Tensor::from_vec(x1_buf, [b, 3, h, w])?;
+    let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
+    let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
     let mut act = match cfg.action {
         WorldActionConfig::Discrete { num_actions } => {
             let null_idx = num_actions as u32;
