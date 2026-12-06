@@ -24,7 +24,7 @@ pub(crate) use letterbox::{letterbox_uploaded_on_device, upload_images_on_device
 use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
 use crate::eval::{ThresholdCalibration, validate_per_class_conf};
-use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model};
+use crate::model::v2::FoloV2Model;
 use crate::model::{Detector, DetectorOutput, FoloModel, HeadOutput};
 use crate::nms::{Detection, NmsConfig, postprocess};
 
@@ -447,7 +447,7 @@ impl Predictor {
                 self.wait_for_device()?;
                 let inf = ms(t1);
                 let t2 = Instant::now();
-                let dets = self.finish_detections(&batch, out.detections(&nms, DEFAULT_IOU_FUSION_ALPHA)?);
+                let dets = self.finish_detections(&batch, out.detections(&nms, self.cfg.iou_alpha)?);
                 (dets, inf, ms(t2))
             }
         };
@@ -495,7 +495,7 @@ impl Predictor {
         let (dets, inf, post) = match &self.model {
             Detector::V1(m) => run_rgb0!(m, |o: HeadOutput| o.detections(&nms)),
             Detector::V2(m) => {
-                run_rgb0!(m, |o: crate::model::v2::HeadOutputV2| o.detections(&nms, DEFAULT_IOU_FUSION_ALPHA))
+                run_rgb0!(m, |o: crate::model::v2::HeadOutputV2| o.detections(&nms, self.cfg.iou_alpha))
             }
         };
         folo_core::cpu::q8::recycle(rgb0);
@@ -658,5 +658,91 @@ mod tests {
         let pred2 = pred.with_detailed_timing(false);
         assert!(!pred2.detailed_timing() && p0.detections == p1.detections);
         assert!(p0.timing.total_ms >= 0.0 && p1.timing.total_ms >= 0.0);
+    }
+
+    #[test]
+    fn predict_config_validates_iou_alpha_and_nms_kind_and_runs_v2_iou_head() {
+        use crate::fusion::{BoxFusion, ScoreRule};
+        use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Config};
+        use crate::nms::NmsKind;
+
+        let def = PredictConfig::default();
+        assert_eq!((def.iou_alpha, def.nms_kind), (DEFAULT_IOU_FUSION_ALPHA, NmsKind::Standard));
+        let back: PredictConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(back, def);
+
+        for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            let cfg = PredictConfig { iou_alpha: bad_alpha, ..def.clone() };
+            assert!(matches!(cfg.validate(), Err(Error::Config(_))), "alpha={bad_alpha}");
+        }
+        for bad_sigma in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+            for nms_kind in
+                [NmsKind::SoftGaussian { sigma: bad_sigma }, NmsKind::MatrixGaussian { sigma: bad_sigma }]
+            {
+                let cfg = PredictConfig { nms_kind, ..def.clone() };
+                assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+            }
+        }
+        for nms_kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
+            assert!(matches!(
+                (PredictConfig { nms_kind, score: ScoreRule::DflCgr, ..def.clone() }).validate(),
+                Err(Error::Config(_))
+            ));
+            assert!(matches!(
+                (PredictConfig { nms_kind, fusion: BoxFusion::Sebf, ..def.clone() }).validate(),
+                Err(Error::Config(_))
+            ));
+        }
+
+        // FOLO v2 with `iou_head = true`: `iou_alpha` controls fusion between class and IoU logits.
+        let mut v2_cfg = FoloV2Config::new("n", 2).unwrap();
+        v2_cfg.iou_head = true;
+        let model = FoloV2Model::new(v2_cfg).unwrap();
+        // Bias `iou_out` strongly positive so `sigmoid(iou_raw) ~= 0.98`, cleanly separating alpha 0 / 0.5 / 1.0.
+        {
+            let _g = no_grad();
+            for lv in &model.head.levels {
+                if let Some(iou_out) = &lv.box_branch.iou_out
+                    && let Some(bias) = &iou_out.bias
+                {
+                    bias.copy_from(&Tensor::from_vec(vec![4.0f32], [1]).unwrap()).unwrap();
+                }
+            }
+        }
+        let img = Image::new(64, 64, [110, 90, 70]);
+        let mut pred = Predictor::new_v2(
+            model,
+            PredictConfig { imgsz: 64, conf: 0.0, max_det: 5, iou_alpha: 0.0, ..def.clone() },
+        )
+        .unwrap();
+        let d0 = pred.predict(&img).unwrap().detections;
+        pred.set_config(PredictConfig {
+            imgsz: 64,
+            conf: 0.0,
+            max_det: 5,
+            iou_alpha: 0.5,
+            nms_kind: NmsKind::Diou,
+            ..def.clone()
+        })
+        .unwrap();
+        let d5 = pred.predict(&img).unwrap().detections;
+        pred.set_config(PredictConfig {
+            imgsz: 64,
+            conf: 0.0,
+            max_det: 5,
+            iou_alpha: 1.0,
+            nms_kind: NmsKind::SoftLinear,
+            ..def
+        })
+        .unwrap();
+        let d1 = pred.predict(&img).unwrap().detections;
+        assert!(!d0.is_empty() && !d5.is_empty() && !d1.is_empty());
+        assert!(
+            d0[0].score < d5[0].score && d5[0].score < d1[0].score,
+            "expected monotonic score increase with positive iou bias: a0={} a0.5={} a1.0={}",
+            d0[0].score,
+            d5[0].score,
+            d1[0].score
+        );
     }
 }

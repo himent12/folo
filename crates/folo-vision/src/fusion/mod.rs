@@ -76,10 +76,13 @@ pub enum ScoreRule {
     /// Confidence-Gated DFL Repulsion ([`dfl_cgr_scores`]).
     #[serde(rename = "dfl-cgr")]
     DflCgr,
+    /// Center-distance-aware Confidence-Gated DFL Repulsion using `max(0, DIoU)` ([`dfl_cgr_diou_scores`]).
+    #[serde(rename = "dfl-cgr-diou")]
+    DflCgrDiou,
 }
 
 impl ScoreRule {
-    /// CLI/JSON name (`none`, `consensus`, `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr`).
+    /// CLI/JSON name (`none`, `consensus`, `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr`, `dfl-cgr-diou`).
     pub fn as_str(self) -> &'static str {
         match self {
             ScoreRule::None => "none",
@@ -88,13 +91,21 @@ impl ScoreRule {
             ScoreRule::DflConsensus => "dfl-consensus",
             ScoreRule::DflRepulse => "dfl-repulse",
             ScoreRule::DflCgr => "dfl-cgr",
+            ScoreRule::DflCgrDiou => "dfl-cgr-diou",
         }
     }
 
     /// Whether this rule uses exclusive NMS suppressor ownership and centered logit-space calibration.
     #[inline]
     pub fn is_calibrated(self) -> bool {
-        matches!(self, ScoreRule::Elc | ScoreRule::DflConsensus | ScoreRule::DflRepulse | ScoreRule::DflCgr)
+        matches!(
+            self,
+            ScoreRule::Elc
+                | ScoreRule::DflConsensus
+                | ScoreRule::DflRepulse
+                | ScoreRule::DflCgr
+                | ScoreRule::DflCgrDiou
+        )
     }
 
     /// Whether this rule uses per-anchor scale-free DFL bin precisions.
@@ -106,13 +117,13 @@ impl ScoreRule {
     /// Whether this rule uses per-anchor mean 4-side DFL Shannon entropy.
     #[inline]
     pub fn wants_dfl_entropy(self) -> bool {
-        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr)
+        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou)
     }
 
     /// Whether this rule uses per-anchor stride for cross-scale consensus.
     #[inline]
     pub fn wants_strides(self) -> bool {
-        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr)
+        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou)
     }
 }
 
@@ -149,6 +160,23 @@ fn overlap(b: &Xyxy, ba: f32, c: &Xyxy) -> f32 {
     let inter = (b.x2.min(c.x2) - b.x1.max(c.x1)).max(0.0) * (b.y2.min(c.y2) - b.y1.max(c.y1)).max(0.0);
     let union = ba + c.area() - inter;
     if union > 0.0 { inter / union } else { 0.0 }
+}
+
+/// Positive DIoU `max(0, IoU - rho^2 / c^2)` in `f64`: equals `IoU` for concentric boxes and decays for offset
+/// centers so crowded same-class objects receive less false repulsion than same-object duplicates.
+#[inline]
+fn diou_pos(b: &Xyxy, ba: f32, c: &Xyxy) -> f64 {
+    let o = overlap(b, ba, c) as f64;
+    if o <= 0.0 {
+        return 0.0;
+    }
+    let dx = 0.5 * ((b.x1 as f64 + b.x2 as f64) - (c.x1 as f64 + c.x2 as f64));
+    let dy = 0.5 * ((b.y1 as f64 + b.y2 as f64) - (c.y1 as f64 + c.y2 as f64));
+    let cw = b.x2.max(c.x2) as f64 - b.x1.min(c.x1) as f64;
+    let ch = b.y2.max(c.y2) as f64 - b.y1.min(c.y1) as f64;
+    let c2 = cw * cw + ch * ch;
+    let penalty = if c2 > 0.0 { (dx * dx + dy * dy) / c2 } else { 0.0 };
+    (o - penalty).max(0.0)
 }
 
 #[inline]
@@ -337,7 +365,7 @@ pub fn dfl_repulse_scores(
     stride: Option<&dyn Fn(usize) -> f32>,
 ) -> Vec<f32> {
     let args = (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride);
-    dfl_repulse_scores_impl(args, DFL_REPULSE_GAMMA, 0.0)
+    dfl_repulse_scores_impl(args, DFL_REPULSE_GAMMA, 0.0, false)
 }
 
 /// Confidence-Gated DFL Repulsion (`ScoreRule::DflCgr`, docs/MODEL.md §9.4).
@@ -354,7 +382,26 @@ pub fn dfl_cgr_scores(
     stride: Option<&dyn Fn(usize) -> f32>,
 ) -> Vec<f32> {
     let args = (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride);
-    dfl_repulse_scores_impl(args, DFL_CGR_GAMMA, DFL_CGR_PSI)
+    dfl_repulse_scores_impl(args, DFL_CGR_GAMMA, DFL_CGR_PSI, false)
+}
+
+/// Center-distance-aware Confidence-Gated DFL Repulsion (`ScoreRule::DflCgrDiou`): identical to
+/// [`dfl_cgr_scores`] for concentric duplicate boxes, while replacing raw `IoU` with `max(0, DIoU)` in the
+/// sequential repulsion term to preserve adjacent overlapping objects in dense same-class clusters.
+#[allow(clippy::too_many_arguments)]
+pub fn dfl_cgr_diou_scores(
+    kept: &[usize],
+    boxes: &[Xyxy],
+    repulse_boxes: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    owner: Option<&[u32]>,
+    nms_iou: f32,
+    entropy: Option<&dyn Fn(usize) -> f32>,
+    stride: Option<&dyn Fn(usize) -> f32>,
+) -> Vec<f32> {
+    let args = (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride);
+    dfl_repulse_scores_impl(args, DFL_CGR_GAMMA, DFL_CGR_PSI, true)
 }
 
 type RepulseArgs<'a> = (
@@ -373,6 +420,7 @@ fn dfl_repulse_scores_impl(
     (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride): RepulseArgs<'_>,
     gamma: f64,
     psi: f64,
+    use_diou: bool,
 ) -> Vec<f32> {
     assert_eq!(repulse_boxes.len(), kept.len(), "dfl_repulse_scores: repulse_boxes length mismatch");
     assert_eq!(scores.len(), boxes.len(), "dfl_repulse_scores: boxes/scores length mismatch");
@@ -450,7 +498,7 @@ fn dfl_repulse_scores_impl(
                     if bb.x2 <= cb.x1 || cb.x2 <= bb.x1 || bb.y2 <= cb.y1 || cb.y2 <= bb.y1 {
                         continue;
                     }
-                    let o = overlap(&bb, ba, cb) as f64;
+                    let o = if use_diou { diou_pos(&bb, ba, cb) } else { overlap(&bb, ba, cb) as f64 };
                     if o > 0.0 {
                         let o2 = o * o;
                         z[grp[u]] += gamma * (1.0 - gate * (o2 * o2)).max(DFL_REPULSE_FLOOR).ln();

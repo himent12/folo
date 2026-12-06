@@ -270,6 +270,7 @@ impl Exec {
             &health.version,
             provisioned && self.core.tuning.require_gpu,
             self.entry.run().config.amp,
+            self.entry.arch_override().is_some(),
         )
         .map_err(boot_failed)?;
         if let Some(id) = &self.private.instance_id {

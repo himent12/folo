@@ -144,6 +144,12 @@ fn clipping_pair_capacity_and_config_validation() {
         (vc.nms.score, vc.nms.fusion) = (crate::fusion::ScoreRule::None, BoxFusion::Sebf);
         assert!(matches!(check_config(&model, 2, &vc), Err(Error::Config(_))));
     }
+    for bad_alpha in [-0.1f32, 1.1, f32::NAN, f32::INFINITY] {
+        let vc = ValConfig::new(64, 2).with_iou_alpha(bad_alpha);
+        assert!(matches!(check_config(&model, 2, &vc), Err(Error::Config(_))));
+    }
+    let vc_builders = ValConfig::new(64, 2).with_iou_alpha(0.25).with_nms_kind(crate::nms::NmsKind::Diou);
+    assert_eq!((vc_builders.iou_alpha, vc_builders.nms.nms_kind), (0.25, crate::nms::NmsKind::Diou));
 
     assert_eq!(pair_capacity(0, 8400, 80), Some(MIN_PAIRS));
     assert_eq!(pair_capacity(20_000, 8400, 80), Some(25 * 1024));
@@ -268,4 +274,51 @@ fn device_pairs_match_full_rows_nms() {
         );
     }
     assert_eq!(most.load(Ordering::Relaxed), *counts.iter().max().unwrap());
+}
+
+#[test]
+fn validate_v2_respects_iou_alpha_and_nms_kind() {
+    use crate::model::v2::FoloV2Config;
+    let cfg = SyntheticConfig {
+        images: 4,
+        classes: vec!["circle".into(), "square".into()],
+        imgsz: 64,
+        seed: 9,
+        val_fraction: 0.0,
+        ..SyntheticConfig::default()
+    };
+    let ds: Arc<dyn Dataset> = Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
+    let mut v2_cfg = FoloV2Config::new("n", 2).unwrap();
+    v2_cfg.iou_head = true;
+    let model = FoloV2Model::new(v2_cfg).unwrap();
+    model.eval();
+    {
+        let _g = folo_core::no_grad();
+        for lv in &model.head.levels {
+            if let Some(iou_out) = &lv.box_branch.iou_out
+                && let Some(bias) = &iou_out.bias
+            {
+                bias.copy_from(&Tensor::from_vec(vec![4.0f32], [1]).unwrap()).unwrap();
+            }
+        }
+    }
+    let run = |alpha: f32, kind: crate::nms::NmsKind| {
+        let mut vc = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 2) }
+            .with_iou_alpha(alpha)
+            .with_nms_kind(kind);
+        vc.nms.conf = 0.0;
+        vc.nms.max_det = 5;
+        validate_v2(&model, ds.clone(), &vc).unwrap()
+    };
+    let r0 = run(0.0, crate::nms::NmsKind::Standard);
+    let r5 = run(0.5, crate::nms::NmsKind::Diou);
+    let r1 = run(1.0, crate::nms::NmsKind::SoftLinear);
+    let top = |r: &ValResult| r.detections[0].1[0].score;
+    assert!(
+        top(&r0) < top(&r5) && top(&r5) < top(&r1),
+        "expected iou_alpha ordering: a0={} a0.5={} a1.0={}",
+        top(&r0),
+        top(&r5),
+        top(&r1)
+    );
 }

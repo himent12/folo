@@ -2,8 +2,8 @@
 
 use crate::boxes::Xyxy;
 use crate::fusion::{
-    BoxFusion, ScoreRule, consensus_scores, dfl_cgr_scores, dfl_consensus_scores, dfl_repulse_scores,
-    elc_scores, fuse_boxes, fuse_boxes_sebf,
+    BoxFusion, ScoreRule, consensus_scores, dfl_cgr_diou_scores, dfl_cgr_scores, dfl_consensus_scores,
+    dfl_repulse_scores, elc_scores, fuse_boxes, fuse_boxes_sebf,
 };
 use crate::model::HeadMode;
 use rayon::prelude::*;
@@ -240,11 +240,15 @@ fn finish(
                 let bp = bp.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
                 Some(dfl_consensus_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou, bp))
             }
-            ScoreRule::DflRepulse | ScoreRule::DflCgr => {
+            ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou => {
                 let repulse: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
                 let ent = dfl.entropy.map(|e| move |k: usize| e[cs[k].idx as usize]);
                 let st = dfl.strides.map(|s| move |k: usize| s[cs[k].idx as usize]);
-                let scorer = if cfg.score == ScoreRule::DflCgr { dfl_cgr_scores } else { dfl_repulse_scores };
+                let scorer = match cfg.score {
+                    ScoreRule::DflCgrDiou => dfl_cgr_diou_scores,
+                    ScoreRule::DflCgr => dfl_cgr_scores,
+                    _ => dfl_repulse_scores,
+                };
                 Some(scorer(
                     &kept,
                     &boxes,

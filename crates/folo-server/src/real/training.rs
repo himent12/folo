@@ -91,7 +91,7 @@ impl RealStore {
                     val_offset,
                     device,
                     run_cloud(&compute, &connected, offer),
-                    options.max_preempt_retries,
+                    options,
                 )?;
                 self.start_cloud(entry, connected, Some(fingerprint))
             }
@@ -131,19 +131,11 @@ impl RealStore {
                 None
             }
         };
-        let mut check = folo_vision::TrainConfig::from_api_with_arch(config, arch_override.as_deref())
-            .map_err(engine_error)?;
+        let mut check =
+            crate::engine::train_config_from_api(config, arch_override.as_deref()).map_err(engine_error)?;
         check.device = "cpu".into();
         check.validate().map_err(engine_error)?;
         if let Some(compute) = config.compute.clone() {
-            if arch_override.is_some() {
-                return Err(Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    "folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)",
-                )
-                .hint("omit `compute` to train folo2 locally, or select a folo-n..folo-x architecture for cloud runs"));
-            }
             cloud::check_device(config)?;
             let (connected, offer) = self.cloud.target(&compute)?;
             return Ok((weights, RunTarget::Cloud(Box::new((compute, connected, offer)))));

@@ -96,8 +96,27 @@ pub fn train_command(
     if a.close_mosaic != da.close_mosaic {
         arg("close-mosaic", a.close_mosaic.to_string());
     }
+    let tv = folo_vision::TrainConfig::default();
+    if let Some(lrf) = config.lrf
+        && (folo_vision::train::f32_decimal(lrf) - tv.lrf).abs() > 1e-12
+    {
+        arg("lrf", lrf.to_string());
+    }
+    if let Some(w) = config.warmup_epochs
+        && (folo_vision::train::f32_decimal(w) - tv.warmup_epochs).abs() > 1e-12
+    {
+        arg("warmup-epochs", w.to_string());
+    }
+    if let Some(p) = config.patience
+        && p != tv.patience
+    {
+        arg("patience", p.to_string());
+    }
     if config.amp {
         argv.push("--amp".into());
+    }
+    if config.cos_lr == Some(true) {
+        argv.push("--cos-lr".into());
     }
     CliCommand { cli: shell_join(&argv), argv }
 }
@@ -482,6 +501,23 @@ mod tests {
         c.name = "--amp".into();
         let cmd = train_command(&c, "d", DatasetFormat::Auto, None);
         assert!(cmd.argv.contains(&"--name=--amp".to_string()), "{:?}", cmd.argv);
+
+        // Optional schedule / patience overrides emit CLI flags only when differing from defaults.
+        let mut sched: TrainConfig =
+            serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
+        sched.cos_lr = Some(false);
+        sched.lrf = Some(0.01);
+        sched.warmup_epochs = Some(3.0);
+        sched.patience = Some(100);
+        assert_eq!(train_command(&sched, "D:/d", DatasetFormat::Auto, None).cli, "folo train --data D:/d");
+        sched.cos_lr = Some(true);
+        sched.lrf = Some(0.05);
+        sched.warmup_epochs = Some(1.5);
+        sched.patience = Some(25);
+        assert_eq!(
+            train_command(&sched, "D:/d", DatasetFormat::Auto, None).cli,
+            "folo train --data D:/d --lrf 0.05 --warmup-epochs 1.5 --patience 25 --cos-lr"
+        );
     }
 
     /// A run made before `auto` rule 3 repeats with its own rule (rule 1 when its config.json predates the key), so

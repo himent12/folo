@@ -260,7 +260,7 @@ impl SimRun {
     ) -> Self {
         let spe = steps_per_epoch(meta.splits.train, config.batch);
         let curve = Curve::new(seed, quality, meta.classes.len(), &config, spe);
-        let mut cfg = folo_vision::TrainConfig::from_api_with_arch(&config, options.arch.as_deref())
+        let mut cfg = crate::engine::train_config_from_api(&config, options.arch.as_deref())
             .expect("mock configs are known");
         cfg.transfer = config.weights.is_some();
         let resolved = Some(cfg.resolved_train(meta.splits.train as usize, meta.classes.len()));

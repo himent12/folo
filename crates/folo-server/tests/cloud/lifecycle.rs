@@ -510,3 +510,29 @@ fn a_modified_worker_dataset_is_reuploaded_instead_of_reused() {
         r.worker.list_runs().unwrap().into_iter().map(|x| x.config.dataset_id).collect();
     assert_eq!(ds_ids.len(), 2);
 }
+
+#[test]
+fn folo2_and_schedule_overrides_forward_to_cloud_worker() {
+    let r = RemoteEnv::new("cloud-remote-folo2");
+    let mut cfg = r.config(1, 2, None);
+    cfg.cos_lr = Some(true);
+    cfg.patience = Some(25);
+    cfg.lrf = Some(0.05);
+    cfg.warmup_epochs = Some(1.0);
+    let opts = folo_server::store::RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
+    let run = r.store.create_run_with_options(cfg, opts).unwrap();
+    let done = finished(&r.store, &run.id);
+    assert_eq!(done.status, RunStatus::Completed, "{done:?}");
+    let mid = done.model_id.expect("cloud folo2 model_id");
+    assert_eq!(r.store.model_arch(&mid).unwrap(), "folo2-n");
+    let res = done.resolved.as_ref().expect("resolved mirrored from worker");
+    assert!(res.cos_lr && (res.lrf - 0.05).abs() < 1e-9 && (res.warmup_epochs - 1.0).abs() < 1e-9);
+    let wr = r.worker.list_runs().unwrap();
+    assert_eq!(wr.len(), 1);
+    let wmid = wr[0].model_id.as_ref().expect("worker model_id");
+    assert_eq!(r.worker.model_arch(wmid).unwrap(), "folo2-n");
+    assert_eq!(
+        (wr[0].config.cos_lr, wr[0].config.patience, wr[0].config.lrf, wr[0].config.warmup_epochs),
+        (Some(true), Some(25), Some(0.05), Some(1.0))
+    );
+}

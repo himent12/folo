@@ -224,6 +224,12 @@ impl MockStore {
                 "must be a multiple of 32 in 32..=4096",
             ),
             (c.lr0.is_finite() && c.lr0 > 0.0 && c.lr0 < 10.0, "lr0", "must be in (0, 10)"),
+            (c.lrf.is_none_or(|v| v.is_finite() && v > 0.0 && v <= 1.0), "lrf", "must be in (0, 1]"),
+            (
+                c.warmup_epochs.is_none_or(|v| v.is_finite() && v >= 0.0),
+                "warmup_epochs",
+                "must be a finite number >= 0",
+            ),
             (
                 c.optimizer != Optimizer::Unknown,
                 "optimizer",
@@ -303,11 +309,6 @@ impl MockStore {
             let (m, w_arch) = self.model_with_arch(w)?;
             config.arch = m.arch;
             options.arch = w_arch.starts_with("folo2-").then_some(w_arch);
-        }
-        if options.arch.is_some() && config.compute.is_some() {
-            return Err(invalid_config(
-                "folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)",
-            ));
         }
         let check_nonempty = || {
             let m = ds.meta();
@@ -599,6 +600,14 @@ impl Store for MockStore {
         Ok(self.run(id)?.0.subscribe_sse())
     }
     fn predict(&self, input: PredictInput) -> Result<PredictResponse> {
+        self.predict_impl(input)
+    }
+    fn predict_with_postproc(
+        &self,
+        input: PredictInput,
+        postproc: st::PredictPostproc,
+    ) -> Result<PredictResponse> {
+        st::check_predict_postproc(&postproc)?;
         self.predict_impl(input)
     }
     fn cloud_providers(&self) -> Result<Vec<CloudProvider>> {

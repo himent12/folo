@@ -97,8 +97,8 @@ impl Store for RealStore {
         let idx = self.fresh_index(&e)?;
         check_trainable(&idx)?;
         let (weights, target) = self.run_settings(&mut config, &mut options.arch)?;
-        let check = folo_vision::TrainConfig::from_api_with_arch(&config, options.arch.as_deref())
-            .map_err(engine_error)?;
+        let check =
+            crate::engine::train_config_from_api(&config, options.arch.as_deref()).map_err(engine_error)?;
         let (device, cloud) = match target {
             RunTarget::Cloud(c) => (cloud::estimate_device(&c.2), Some((c.2, c.0.max_hours))),
             RunTarget::Local(device) => (engine::device_id(device), None),
@@ -446,13 +446,6 @@ impl Store for RealStore {
                 "auto_batch is not supported for cloud runs yet (resume this run locally, or start a new cloud run with an explicit integer `batch`)",
             ));
         }
-        if entry.arch_override().is_some() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
-                "folo2 architectures are not supported for cloud runs yet (resume this run locally)",
-            ));
-        }
         cloud::check_device(&wanted)?;
         let (connected, offer) = self.cloud.target(&compute)?;
         let ds = entry.dataset();
@@ -515,7 +508,16 @@ impl Store for RealStore {
     }
 
     fn predict(&self, input: PredictInput) -> Result<PredictResponse> {
+        self.predict_with_postproc(input, crate::store::PredictPostproc::default())
+    }
+
+    fn predict_with_postproc(
+        &self,
+        input: PredictInput,
+        postproc: crate::store::PredictPostproc,
+    ) -> Result<PredictResponse> {
         crate::store::check_predict_options(&input.options)?;
+        crate::store::check_predict_postproc(&postproc)?;
         if let Some(map) = &input.per_class_conf {
             crate::store::check_per_class_conf(map, None)?;
         }
@@ -574,7 +576,11 @@ impl Store for RealStore {
             max_det: input.max_det as usize,
             rect: true,
             head: None,
-            ..PredictConfig::default()
+            fusion: postproc.fusion,
+            fusion_iou: postproc.fusion_iou,
+            score: postproc.score,
+            nms_kind: postproc.nms_kind,
+            iou_alpha: postproc.iou_alpha,
         })
         .map_err(engine_error)?;
         p.set_per_class_conf(input.per_class_conf).map_err(engine_error)?;

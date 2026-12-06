@@ -50,8 +50,15 @@ fn client_with_ca_var(
     Ok(client.token(token))
 }
 
-/// Verifies required worker features, GPU availability (when `gpu`), and AMP support (when `amp`).
-pub(crate) fn check(system: &SystemResponse, version: &str, gpu: bool, amp: bool) -> Result<(), String> {
+/// Verifies required worker features, optional `folo2_arch` support (when `folo2`), GPU availability (when
+/// `gpu`), and AMP support (when `amp`).
+pub(crate) fn check(
+    system: &SystemResponse,
+    version: &str,
+    gpu: bool,
+    amp: bool,
+    folo2: bool,
+) -> Result<(), String> {
     let missing: Vec<&str> = folo_cloud::remote::REQUIRED_FEATURES
         .into_iter()
         .filter(|f| !system.features.iter().any(|g| g == f))
@@ -60,6 +67,14 @@ pub(crate) fn check(system: &SystemResponse, version: &str, gpu: bool, amp: bool
         return Err(format!(
             "the worker runs FOLO {version}, which cannot train cloud runs (it lacks {}); it needs FOLO {} or later",
             missing.join(", "),
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    if folo2 && !system.features.iter().any(|f| f == crate::store::FEATURE_FOLO2_ARCH) {
+        return Err(format!(
+            "the worker runs FOLO {version}, which does not support folo2 architectures (it lacks {}); \
+             it needs FOLO {} or later, or select a folo-n..folo-x architecture",
+            crate::store::FEATURE_FOLO2_ARCH,
             env!("CARGO_PKG_VERSION")
         ));
     }
@@ -143,13 +158,17 @@ mod tests {
     #[test]
     fn the_worker_check_names_what_failed() {
         let all = ["uploads", "run_cursors", "run_checkpoint"];
-        assert_eq!(check(&system(&all, "gpu:0", true), "0.1.0", true, true), Ok(()));
-        let old = check(&system(&["uploads"], "gpu:0", true), "0.0.9", true, false).unwrap_err();
+        let with_v2 = ["uploads", "run_cursors", "run_checkpoint", crate::store::FEATURE_FOLO2_ARCH];
+        assert_eq!(check(&system(&all, "gpu:0", true), "0.1.0", true, true, false), Ok(()));
+        assert_eq!(check(&system(&with_v2, "gpu:0", true), "0.1.0", true, true, true), Ok(()));
+        let no_v2 = check(&system(&all, "gpu:0", true), "0.1.0", true, false, true).unwrap_err();
+        assert!(no_v2.contains("folo2") && no_v2.contains(crate::store::FEATURE_FOLO2_ARCH), "{no_v2}");
+        let old = check(&system(&["uploads"], "gpu:0", true), "0.0.9", true, false, false).unwrap_err();
         assert!(old.contains("FOLO 0.0.9") && old.contains("run_cursors, run_checkpoint"));
-        let cpu = check(&system(&all, "cpu", false), "0.1.0", true, false).unwrap_err();
+        let cpu = check(&system(&all, "cpu", false), "0.1.0", true, false, false).unwrap_err();
         assert!(cpu.contains("no GPU") && cpu.contains("llvmpipe (vulkan)"));
-        assert_eq!(check(&system(&all, "cpu", false), "0.1.0", false, false), Ok(()));
-        let amp = check(&system(&all, "gpu:0", false), "0.1.0", true, true).unwrap_err();
+        assert_eq!(check(&system(&all, "cpu", false), "0.1.0", false, false, false), Ok(()));
+        let amp = check(&system(&all, "gpu:0", false), "0.1.0", true, true, false).unwrap_err();
         assert!(amp.contains("mixed precision") && amp.contains("no tensor cores"));
     }
 

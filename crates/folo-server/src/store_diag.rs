@@ -12,6 +12,9 @@ pub use folo_vision::eval::{
     ClassThreshold, ImageDiagnostics, OperatingPoint, ThresholdCalibration, validate_per_class_conf,
 };
 pub use folo_vision::export::onnx::DynamicAxes;
+pub use folo_vision::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
+pub use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+pub use folo_vision::nms::NmsKind;
 pub use folo_vision::tta::DEFAULT_TTA_SCALES;
 pub use folo_vision::{PredictOptions, TileConfig, TileMergeMetric, TtaConfig};
 
@@ -56,6 +59,69 @@ pub const MAX_PREDICT_TILE_BATCH: usize = 32;
 pub const MAX_PREDICT_CROP_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum TTA views permitted in a single server/MCP `predict` call (`unique_scales * (hflip ? 2 : 1)`).
 pub const MAX_PREDICT_TTA_VIEWS: usize = 16;
+
+/// Optional post-processing overrides for `POST /api/predict` (`fusion`, `fusion_iou`, `score`, `nms_kind`,
+/// `iou_alpha`), all defaulting to the standard inference behavior (`none` / `0.75` / `none` / `standard` / `0.5`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PredictPostproc {
+    /// Box fusion rule ([`BoxFusion::None`] by default).
+    pub fusion: BoxFusion,
+    /// Cluster IoU threshold for box fusion (default [`FUSION_IOU`] = `0.75`).
+    pub fusion_iou: f32,
+    /// Score recalibration rule ([`ScoreRule::None`] by default).
+    pub score: ScoreRule,
+    /// NMS suppression rule ([`NmsKind::Standard`] by default).
+    pub nms_kind: NmsKind,
+    /// FOLO v2 localization-quality fusion exponent `alpha` in `0..=1` (default [`DEFAULT_IOU_FUSION_ALPHA`] = `0.5`).
+    pub iou_alpha: f32,
+}
+
+impl Default for PredictPostproc {
+    fn default() -> Self {
+        Self {
+            fusion: BoxFusion::None,
+            fusion_iou: FUSION_IOU,
+            score: ScoreRule::None,
+            nms_kind: NmsKind::Standard,
+            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
+        }
+    }
+}
+
+impl PredictPostproc {
+    /// True when every post-processing setting matches the default (`none`, `0.75`, `none`, `standard`, `0.5`).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Validates [`PredictPostproc`] (`400 invalid_body` on out-of-range thresholds, non-positive Gaussian sigma, or
+/// combining Soft-NMS/Matrix-NMS with score rescoring or `sebf` fusion).
+pub fn check_predict_postproc(p: &PredictPostproc) -> Result<()> {
+    let bad = |field: &str, msg: String| {
+        Error::new(StatusCode::BAD_REQUEST, "invalid_body", format!("field `{field}`: {msg}"))
+    };
+    if !(0.0..=1.0).contains(&p.fusion_iou) {
+        return Err(bad("fusion_iou", format!("must be in 0..=1, got {}", p.fusion_iou)));
+    }
+    if !(0.0..=1.0).contains(&p.iou_alpha) {
+        return Err(bad("iou_alpha", format!("must be in 0..=1, got {}", p.iou_alpha)));
+    }
+    if let Some(sigma) = match p.nms_kind {
+        NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } => Some(sigma),
+        _ => None,
+    } && (!sigma.is_finite() || sigma <= 0.0)
+    {
+        return Err(bad("nms_kind", format!("Gaussian NMS sigma must be finite and > 0, got {sigma}")));
+    }
+    if p.nms_kind.is_soft() && (p.score != ScoreRule::None || p.fusion == BoxFusion::Sebf) {
+        return Err(bad(
+            "nms_kind",
+            "cannot combine Soft-NMS or Matrix-NMS with score rescoring or `sebf` box fusion".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Validates `options` independent of a specific model `imgsz` or image dimensions (`400 invalid_body` on invalid
 /// ranges, exceeding per-request batch/scale caps, or combining `tile` with `tta`).
