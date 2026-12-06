@@ -21,8 +21,9 @@ use crate::output::{CliError, Out};
 
 use super::vae::load_world_vae_model;
 use super::{
-    check_action_space_compat, device_label, invalid_config, load_world_model, open_world_dataset,
-    resolve_world_device, solver_name, validate_env_name, world_error,
+    check_action_space_compat, device_label, format_schedule, invalid_config, load_world_model,
+    normalize_zero, open_world_dataset, parse_schedule, resolve_world_device, solver_name,
+    validate_bench_env_name, validate_env_name, world_error,
 };
 
 // ---- eval --------------------------------------------------------------------------------------------------------
@@ -34,13 +35,23 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
     if !bounds::POSITIVE_INT.contains_u64(args.episodes as u64) {
         return Err(invalid_config("--episodes must be at least 1"));
     }
+    if !bounds::POSITIVE_INT.contains_u64(args.eval_batch_size as u64) {
+        return Err(invalid_config("--eval-batch-size must be at least 1"));
+    }
     if let Some(steps) = args.denoise_steps
         && !bounds::POSITIVE_INT.contains_u64(steps as u64)
     {
         return Err(invalid_config("--denoise-steps must be at least 1"));
     }
+    let schedule = parse_schedule(&args.schedule)?;
     if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.cfg)) {
         return Err(invalid_config(format!("--cfg must be finite and >= 0, got {}", args.cfg)));
+    }
+    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.cfg_rescale)) {
+        return Err(invalid_config(format!(
+            "--cfg-rescale must be finite in 0..=1, got {}",
+            args.cfg_rescale
+        )));
     }
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
 
@@ -48,7 +59,10 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
     let (model, meta) = load_world_model(&args.model, device)?;
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(args.cfg);
+    let sample = SampleConfig::new(solver, denoise_steps)
+        .with_cfg_scale(normalize_zero(args.cfg))
+        .with_schedule(schedule)
+        .with_cfg_rescale(normalize_zero(args.cfg_rescale));
     let eval_cfg = WorldEvalConfig {
         sample,
         horizon: args.horizon,
@@ -57,7 +71,7 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         counterfactual_horizon: args.horizon.min(4),
         entity_color_tol: 36,
         seed: args.seed,
-        ..WorldEvalConfig::default()
+        eval_batch_size: args.eval_batch_size,
     };
 
     let t0 = Instant::now();
@@ -105,7 +119,10 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         "device": device_label(device),
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
-        "cfg": args.cfg,
+        "schedule": format_schedule(sample.schedule),
+        "cfg": sample.cfg_scale,
+        "cfg_rescale": sample.cfg_rescale,
+        "eval_batch_size": eval_cfg.eval_batch_size,
         "horizon": args.horizon,
         "episodes": res.episodes_evaluated,
         "seed": args.seed,
@@ -262,7 +279,7 @@ pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
     }
 
     let explicit_envs: Vec<String> =
-        args.envs.iter().map(|e| validate_env_name(e)).collect::<Result<_, _>>()?;
+        args.envs.iter().map(|e| validate_bench_env_name(e)).collect::<Result<_, _>>()?;
     let device = resolve_world_device("world bench", &args.device)?;
     let (model, meta) = load_world_model(&args.model, device)?;
 
@@ -387,7 +404,7 @@ fn infer_compatible_envs(meta: &WorldWeightsMeta) -> Result<Vec<String>, CliErro
             "no built-in environment matches model action space {:?}",
             meta.action_space.as_ref().map(super::describe_action_space).unwrap_or_else(|| format!("{:?}", meta.model.action))
         ))
-        .hint("built-in envs support discrete(9)=arena, discrete(3)=breakout, discrete(5)=drive, continuous(2)=arena/drive, continuous(1)=breakout"));
+        .hint("4-axis benchmark envs support discrete(9)=arena, discrete(3)=breakout, discrete(5)=drive, continuous(2)=arena/drive, continuous(1)=breakout; use `folo world eval --env <ENV>` for arcade/3D environments"));
     }
     Ok(matched)
 }

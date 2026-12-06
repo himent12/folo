@@ -39,6 +39,21 @@ pub(super) fn synth(args: WorldSynthArgs, out: Out) -> Result<(), CliError> {
         )));
     }
     let resolution = parse_size(&args.size, 32, 1024, 1)?;
+    if args.continuous {
+        let probe = create_env(
+            &env_name,
+            EnvConfig { resolution: [32, 32], max_steps: 1, continuous: Some(true), ..EnvConfig::default() },
+        )
+        .map_err(|e| invalid_config(e.to_string()))?;
+        if !probe.action_space().is_continuous() {
+            return Err(invalid_config(format!(
+                "environment `{env_name}` only supports discrete actions and does not support `--continuous`"
+            ))
+            .hint(
+                "omit `--continuous`, or use a continuous-capable environment (`arena`, `breakout`, `drive`, `pong`, `fps3d`, `flight3d`, `racer3d`)",
+            ));
+        }
+    }
     ensure_empty_output(&args.out)?;
 
     let codec = match args.format {

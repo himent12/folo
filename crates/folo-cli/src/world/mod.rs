@@ -19,11 +19,11 @@ use folo_core::Device;
 use folo_data::DataError;
 use folo_data::check::Severity;
 use folo_data::world::{
-    ActionSpace, ActionStats, ENV_NAMES, EnvConfig, LoadedWorldDataset, WorldCheckOptions, WorldDataset,
-    WorldSplitStats, WorldStorage, check_world, compute_world_stats, create_env, open_world,
+    ALL_ENV_NAMES, ActionSpace, ActionStats, ENV_NAMES, EnvConfig, LoadedWorldDataset, WorldCheckOptions,
+    WorldDataset, WorldSplitStats, WorldStorage, check_world, compute_world_stats, create_env, open_world,
 };
 use folo_nn::Module;
-use folo_world::{FlowWorldModel, OdeSolver, WorldError, WorldWeightsMeta, load_world_weights};
+use folo_world::{FlowWorldModel, OdeSolver, TimeSchedule, WorldError, WorldWeightsMeta, load_world_weights};
 use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
@@ -53,27 +53,56 @@ pub fn run(cmd: WorldCommand, out: Out) -> Result<(), CliError> {
 
 // ---- envs --------------------------------------------------------------------------------------------------------
 
-const ENV_META: [(&str, &str, &str); 3] = [
-    (
-        "arena",
-        "Arena",
-        "2D physics arena with controllable player disc, elastic bouncing shapes, collectible golden stars and static obstacles.",
-    ),
-    (
-        "breakout",
-        "Breakout",
-        "Arcade brick-breaker with cyan paddle, swept circle-vs-AABB ball physics and a persistent 4x6 brick grid.",
-    ),
-    (
-        "drive",
-        "Drive",
-        "Top-down closed-track driving with steering, throttle, sequential checkpoint gates and a patrolling hazard.",
-    ),
-];
+fn env_meta(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "arena" => (
+            "Arena",
+            "2D physics arena with controllable player disc, elastic bouncing shapes, collectible golden stars and static obstacles.",
+        ),
+        "breakout" => (
+            "Breakout",
+            "Arcade brick-breaker with cyan paddle, swept circle-vs-AABB ball physics and a persistent 4x6 brick grid.",
+        ),
+        "drive" => (
+            "Drive",
+            "Top-down closed-track driving with steering, throttle, sequential checkpoint gates and a patrolling hazard.",
+        ),
+        "pong" => (
+            "Pong",
+            "2D arcade paddle rally against an AI opponent with spin/angle ball physics and score HUD.",
+        ),
+        "snake" => (
+            "Snake",
+            "Grid-based Snake with growing body segments, deterministic apple respawns and wall/self collision termination.",
+        ),
+        "shooter" => (
+            "Shooter",
+            "Top-down Space Shooter with a player starship, descending invader waves, laser bolts and lives/score HUD.",
+        ),
+        "pacman" => (
+            "Pac-Man",
+            "11x11 symmetric arcade maze with pellets, power pellets and two deterministic chasing/frightened ghosts.",
+        ),
+        "fps3d" => (
+            "FPS 3D",
+            "First-person DDA raycaster corridor arena with depth-fogged walls, 3D billboard enemies, projectiles and pickups.",
+        ),
+        "flight3d" => (
+            "Flight 3D",
+            "First-person 3D canyon trench-run flight game with banking horizon roll/pitch, glowing rings, pillars and blaster fire.",
+        ),
+        "racer3d" => (
+            "Racer 3D",
+            "Perspective 3D highway circuit racer with rolling elevation hills, rival cars, boost pads and high-speed crash termination.",
+        ),
+        _ => ("World", "Built-in deterministic world environment."),
+    }
+}
 
 fn envs(out: Out) -> Result<(), CliError> {
-    let mut infos = Vec::with_capacity(ENV_META.len());
-    for &(id, name, description) in &ENV_META {
+    let mut infos = Vec::with_capacity(ALL_ENV_NAMES.len());
+    for &id in &ALL_ENV_NAMES {
+        let (name, description) = env_meta(id);
         let env = create_env(id, EnvConfig { resolution: [64, 64], max_steps: 32, ..EnvConfig::default() })
             .map_err(|e| rt_err("internal", format!("failed to construct built-in env `{id}`: {e}")))?;
         infos.push(WorldEnvInfo {
@@ -273,12 +302,66 @@ fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
 
 pub(super) fn validate_env_name(name: &str) -> Result<String, CliError> {
     let canonical = name.trim().to_ascii_lowercase();
-    if ENV_NAMES.contains(&canonical.as_str()) {
+    if ALL_ENV_NAMES.contains(&canonical.as_str()) {
         Ok(canonical)
     } else {
         Err(not_found_err("world_env_not_found", format!("unknown built-in world environment `{name}`"))
-            .hint(format!("available environments: {} (`folo world envs`)", ENV_NAMES.join(", "))))
+            .hint(format!("available environments: {} (`folo world envs`)", ALL_ENV_NAMES.join(", "))))
     }
+}
+
+pub(super) fn validate_bench_env_name(name: &str) -> Result<String, CliError> {
+    let canonical = validate_env_name(name)?;
+    if ENV_NAMES.contains(&canonical.as_str()) {
+        Ok(canonical)
+    } else {
+        Err(invalid_config(format!(
+            "environment `{canonical}` is not part of the 4-axis benchmark suite (supported: {})",
+            ENV_NAMES.join(", ")
+        ))
+        .hint(format!(
+            "use one of {} with `folo world bench`, or run `folo world eval --env {canonical}`",
+            ENV_NAMES.join(", ")
+        )))
+    }
+}
+
+pub(super) fn parse_schedule(spec: &str) -> Result<TimeSchedule, CliError> {
+    let trimmed = spec.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let schedule = if lower == "uniform" {
+        TimeSchedule::Uniform
+    } else if lower == "cosine" {
+        TimeSchedule::Cosine
+    } else if let Some(rest) = lower.strip_prefix("shifted:") {
+        let shift: f32 = rest.trim().parse().map_err(|_| {
+            invalid_config(format!("--schedule `{spec}` has invalid shift `{rest}`"))
+                .hint("expected `uniform`, `cosine`, or `shifted:<S>` with finite S > 0 (e.g. `shifted:3.0`)")
+        })?;
+        let sched = TimeSchedule::Shifted(shift);
+        sched.validate().map_err(|_| {
+            invalid_config(format!("--schedule `{spec}` requires a finite shift > 0, got {shift}"))
+                .hint("pass a positive finite shift such as `--schedule shifted:3.0`")
+        })?;
+        sched
+    } else {
+        return Err(invalid_config(format!("unknown --schedule `{spec}`"))
+            .hint("expected `uniform`, `cosine`, or `shifted:<S>` with finite S > 0 (e.g. `shifted:3.0`)"));
+    };
+    Ok(schedule)
+}
+
+pub(super) fn format_schedule(schedule: TimeSchedule) -> String {
+    match schedule {
+        TimeSchedule::Uniform => "uniform".to_string(),
+        TimeSchedule::Cosine => "cosine".to_string(),
+        TimeSchedule::Shifted(s) => format!("shifted:{s}"),
+    }
+}
+
+#[inline]
+pub(super) fn normalize_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
 }
 
 pub(super) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Result<[u32; 2], CliError> {
@@ -513,5 +596,75 @@ pub(super) fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_meta_and_validation_cover_all_built_in_envs() {
+        assert_eq!(ALL_ENV_NAMES.len(), 10);
+        for &id in &ALL_ENV_NAMES {
+            let (name, desc) = env_meta(id);
+            assert_ne!(name, "World", "missing display name for built-in env `{id}`");
+            assert_ne!(
+                desc, "Built-in deterministic world environment.",
+                "missing description for built-in env `{id}`"
+            );
+            assert_eq!(validate_env_name(id).unwrap(), id);
+            assert_eq!(validate_env_name(&id.to_ascii_uppercase()).unwrap(), id);
+        }
+
+        let err = validate_env_name("does-not-exist").unwrap_err();
+        assert_eq!(err.code, "world_env_not_found");
+        assert_eq!(err.exit, ExitCode::NotFound);
+    }
+
+    #[test]
+    fn validate_bench_env_name_separates_suite_other_and_unknown() {
+        for &id in &ENV_NAMES {
+            assert_eq!(validate_bench_env_name(id).unwrap(), id);
+        }
+        for id in ["pong", "snake", "fps3d", "racer3d"] {
+            let err = validate_bench_env_name(id).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "expected invalid_config for non-bench env `{id}`");
+            assert_eq!(err.exit, ExitCode::Usage);
+        }
+        let err = validate_bench_env_name("bogus").unwrap_err();
+        assert_eq!(err.code, "world_env_not_found");
+        assert_eq!(err.exit, ExitCode::NotFound);
+    }
+
+    #[test]
+    fn parse_and_format_schedule_handles_valid_and_invalid_specs() {
+        assert_eq!(parse_schedule("uniform").unwrap(), TimeSchedule::Uniform);
+        assert_eq!(parse_schedule("  COSINE ").unwrap(), TimeSchedule::Cosine);
+        assert_eq!(parse_schedule("shifted:3.0").unwrap(), TimeSchedule::Shifted(3.0));
+        assert_eq!(parse_schedule("Shifted: 0.5").unwrap(), TimeSchedule::Shifted(0.5));
+
+        assert_eq!(format_schedule(TimeSchedule::Uniform), "uniform");
+        assert_eq!(format_schedule(TimeSchedule::Cosine), "cosine");
+        assert_eq!(format_schedule(TimeSchedule::Shifted(2.5)), "shifted:2.5");
+        assert_eq!(
+            parse_schedule(&format_schedule(TimeSchedule::Shifted(2.5))).unwrap(),
+            TimeSchedule::Shifted(2.5)
+        );
+
+        for bad in [
+            "",
+            "shifted",
+            "shifted:",
+            "shifted:0",
+            "shifted:-1.5",
+            "shifted:nan",
+            "shifted:inf",
+            "logit-normal",
+        ] {
+            let err = parse_schedule(bad).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "expected invalid_config for `{bad}`");
+            assert_eq!(err.exit, ExitCode::Usage);
+        }
     }
 }

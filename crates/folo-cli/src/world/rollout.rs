@@ -21,8 +21,9 @@ use crate::output_file::OutputFile;
 
 use super::vae::load_world_vae_model;
 use super::{
-    check_action_space_compat, device_label, invalid_config, load_world_model, open_world_dataset,
-    resolve_world_device, solver_name, validate_env_name, world_error,
+    check_action_space_compat, device_label, format_schedule, invalid_config, load_world_model,
+    normalize_zero, open_world_dataset, parse_schedule, resolve_world_device, solver_name, validate_env_name,
+    world_error,
 };
 
 const DEFAULT_ROLLOUT_STEPS: usize = 8;
@@ -38,8 +39,15 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
     {
         return Err(invalid_config("--denoise-steps must be at least 1"));
     }
+    let schedule = parse_schedule(&args.schedule)?;
     if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.cfg)) {
         return Err(invalid_config(format!("--cfg must be finite and >= 0, got {}", args.cfg)));
+    }
+    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.cfg_rescale)) {
+        return Err(invalid_config(format!(
+            "--cfg-rescale must be finite in 0..=1, got {}",
+            args.cfg_rescale
+        )));
     }
     if let Some(ref out_path) = args.out {
         if out_path.as_os_str().is_empty() {
@@ -59,7 +67,10 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
 
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(args.cfg);
+    let sample = SampleConfig::new(solver, denoise_steps)
+        .with_cfg_scale(normalize_zero(args.cfg))
+        .with_schedule(schedule)
+        .with_cfg_rescale(normalize_zero(args.cfg_rescale));
 
     let vae = match (meta.model.latent_space, args.vae.as_deref()) {
         (true, None) => {
@@ -291,6 +302,9 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         "device": device_label(device),
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
+        "schedule": format_schedule(sample.schedule),
+        "cfg": sample.cfg_scale,
+        "cfg_rescale": sample.cfg_rescale,
         "steps": actions.len(),
         "mean_step_ms": mean_step_ms,
         "fps": fps,

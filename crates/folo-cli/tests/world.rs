@@ -13,7 +13,7 @@ fn world_envs_and_describe() {
     let envs = cmd_ok(&["world", "envs"], "");
     let list = varr(&envs["envs"]);
     let ids: Vec<&str> = list.iter().map(|e| vs(&e["id"])).collect();
-    assert_eq!(ids, ["arena", "breakout", "drive"]);
+    assert_eq!(ids, folo_data::world::ALL_ENV_NAMES);
     for e in list {
         assert!(!vs(&e["description"]).is_empty());
         assert_eq!(e["default_resolution"], 64);
@@ -27,6 +27,35 @@ fn world_envs_and_describe() {
     for want in ["envs", "synth", "stats", "check", "train", "eval", "bench", "rollout", "export", "inspect"]
     {
         assert!(subs.contains(&want), "missing `folo world {want}` in {subs:?}");
+    }
+
+    let train_desc = cmd_ok(&["describe", "world", "train"], "");
+    let train_args: Vec<&str> = varr(&train_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
+    for want in [
+        "self_forcing_steps",
+        "self_forcing_ramp_epochs",
+        "shortcut_weight",
+        "shortcut_dt",
+        "shortcut_fraction",
+        "context_noise",
+        "context_noise_prob",
+        "schedule",
+        "cfg",
+        "cfg_rescale",
+    ] {
+        assert!(train_args.contains(&want), "missing `folo world train` arg `{want}` in {train_args:?}");
+    }
+
+    let eval_desc = cmd_ok(&["describe", "world", "eval"], "");
+    let eval_args: Vec<&str> = varr(&eval_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
+    for want in ["eval_batch_size", "schedule", "cfg_rescale"] {
+        assert!(eval_args.contains(&want), "missing `folo world eval` arg `{want}` in {eval_args:?}");
+    }
+
+    let roll_desc = cmd_ok(&["describe", "world", "rollout"], "");
+    let roll_args: Vec<&str> = varr(&roll_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
+    for want in ["schedule", "cfg_rescale"] {
+        assert!(roll_args.contains(&want), "missing `folo world rollout` arg `{want}` in {roll_args:?}");
     }
 }
 

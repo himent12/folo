@@ -22,8 +22,8 @@ use crate::train::{RunClaim, watch_interrupt, watch_stop_file};
 
 use super::vae::load_world_vae_model;
 use super::{
-    describe_action_space, device_label, invalid_config, open_world_dataset, parse_size,
-    resolve_world_device, solver_name, world_error, world_weights_error,
+    describe_action_space, device_label, format_schedule, invalid_config, normalize_zero, open_world_dataset,
+    parse_schedule, parse_size, resolve_world_device, solver_name, world_error, world_weights_error,
 };
 
 pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
@@ -257,12 +257,22 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         "memory_channels": cfg.model.memory_channels,
         "bptt_steps": cfg.bptt_steps,
         "self_forcing_prob": cfg.self_forcing_prob,
+        "self_forcing_steps": cfg.self_forcing_steps,
+        "self_forcing_ramp_epochs": cfg.self_forcing_ramp_epochs,
+        "shortcut_weight": cfg.flow.shortcut_consistency_weight,
+        "shortcut_dt": cfg.flow.shortcut_dt,
+        "shortcut_fraction": cfg.flow.shortcut_batch_fraction,
+        "context_noise_std": cfg.context_noise_std,
+        "context_noise_prob": cfg.flow.context_noise_prob,
         "terminal_oversample": cfg.terminal_oversample,
         "cache_ram": cfg.cache_ram,
         "flip_augment": cfg.augment.flip_lr > 0.0,
         "device": device_label(device),
         "solver": solver_name(cfg.sample.solver),
         "denoise_steps": cfg.sample.num_steps,
+        "schedule": format_schedule(cfg.sample.schedule),
+        "cfg": cfg.sample.cfg_scale,
+        "cfg_rescale": cfg.sample.cfg_rescale,
         "epochs_completed": summary.epochs_completed,
         "epochs": cfg.epochs,
         "steps_completed": summary.steps_completed,
@@ -320,10 +330,53 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
     {
         return Err(invalid_config(format!("--self-forcing must be finite in 0..=1, got {p}")));
     }
+    if !bounds::POSITIVE_INT.contains_u64(args.self_forcing_steps as u64) {
+        return Err(invalid_config("--self-forcing-steps must be at least 1"));
+    }
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.shortcut_weight)) {
+        return Err(invalid_config(format!(
+            "--shortcut-weight must be finite and >= 0, got {}",
+            args.shortcut_weight
+        )));
+    }
+    if !bounds::WORLD_SHORTCUT_DT.contains_f64(f64::from(args.shortcut_dt)) {
+        return Err(invalid_config(format!(
+            "--shortcut-dt must be finite in (0, 0.5], got {}",
+            args.shortcut_dt
+        )));
+    }
+    if !bounds::WORLD_SHORTCUT_FRACTION.contains_f64(f64::from(args.shortcut_fraction)) {
+        return Err(invalid_config(format!(
+            "--shortcut-fraction must be finite in (0, 1], got {}",
+            args.shortcut_fraction
+        )));
+    }
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.context_noise)) {
+        return Err(invalid_config(format!(
+            "--context-noise must be finite and >= 0, got {}",
+            args.context_noise
+        )));
+    }
+    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.context_noise_prob)) {
+        return Err(invalid_config(format!(
+            "--context-noise-prob must be finite in 0..=1, got {}",
+            args.context_noise_prob
+        )));
+    }
     if let Some(n) = args.terminal_oversample
         && !bounds::WORLD_TERMINAL_OVERSAMPLE.contains_u64(n as u64)
     {
         return Err(invalid_config(format!("--terminal-oversample must be in 1..=64, got {n}")));
+    }
+    let _ = parse_schedule(&args.schedule)?;
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.cfg)) {
+        return Err(invalid_config(format!("--cfg must be finite and >= 0, got {}", args.cfg)));
+    }
+    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.cfg_rescale)) {
+        return Err(invalid_config(format!(
+            "--cfg-rescale must be finite in 0..=1, got {}",
+            args.cfg_rescale
+        )));
     }
     let _ = parse_size(&args.size, 8, 1024, 8)?;
     if let Some(ref dir) = args.out
@@ -364,6 +417,13 @@ fn read_resume_config(ckpt: &Path) -> Result<WorldTrainConfig, CliError> {
         .ok_or_else(|| rt_err("invalid_weights", "checkpoint is missing checkpoint metadata"))?;
     serde_json::from_value::<WorldTrainConfig>(cp.train.clone())
         .map_err(|e| rt_err("invalid_weights", format!("invalid checkpoint training config: {e}")))
+}
+
+fn apply_resume_self_forcing(saved: &mut f32, requested: f32) {
+    // Keep legacy `-0.0` bit patterns compatible when both probabilities are numerically zero.
+    if !(*saved == 0.0 && requested == 0.0) {
+        *saved = normalize_zero(requested);
+    }
 }
 
 fn build_flip_augment(train_ds: &dyn WorldDataset) -> Result<SequenceAugmentConfig, CliError> {
@@ -433,7 +493,28 @@ fn build_train_config(
         if is_explicit("self_forcing")
             && let Some(p) = args.self_forcing
         {
-            saved.self_forcing_prob = p;
+            apply_resume_self_forcing(&mut saved.self_forcing_prob, p);
+        }
+        if is_explicit("self_forcing_steps") {
+            saved.self_forcing_steps = args.self_forcing_steps;
+        }
+        if is_explicit("self_forcing_ramp_epochs") {
+            saved.self_forcing_ramp_epochs = args.self_forcing_ramp_epochs;
+        }
+        if is_explicit("shortcut_weight") {
+            saved.flow.shortcut_consistency_weight = normalize_zero(args.shortcut_weight);
+        }
+        if is_explicit("shortcut_dt") {
+            saved.flow.shortcut_dt = args.shortcut_dt;
+        }
+        if is_explicit("shortcut_fraction") {
+            saved.flow.shortcut_batch_fraction = args.shortcut_fraction;
+        }
+        if is_explicit("context_noise") {
+            saved.context_noise_std = normalize_zero(args.context_noise);
+        }
+        if is_explicit("context_noise_prob") {
+            saved.flow.context_noise_prob = normalize_zero(args.context_noise_prob);
         }
         if is_explicit("terminal_oversample")
             && let Some(n) = args.terminal_oversample
@@ -462,6 +543,15 @@ fn build_train_config(
         }
         if is_explicit("denoise_steps") {
             saved.sample.num_steps = args.denoise_steps;
+        }
+        if is_explicit("schedule") {
+            saved.sample.schedule = parse_schedule(&args.schedule)?;
+        }
+        if is_explicit("cfg") {
+            saved.sample.cfg_scale = normalize_zero(args.cfg);
+        }
+        if is_explicit("cfg_rescale") {
+            saved.sample.cfg_rescale = normalize_zero(args.cfg_rescale);
         }
         if is_explicit("reward") || is_explicit("done") {
             if args.reward != args.done {
@@ -504,10 +594,19 @@ fn build_train_config(
 
     let default_flow = FlowObjectiveConfig::default();
     let flow = FlowObjectiveConfig {
+        context_noise_prob: normalize_zero(args.context_noise_prob),
         reward_loss_weight: if args.reward { default_flow.reward_loss_weight } else { 0.0 },
         done_loss_weight: if args.done { default_flow.done_loss_weight } else { 0.0 },
+        shortcut_consistency_weight: normalize_zero(args.shortcut_weight),
+        shortcut_dt: args.shortcut_dt,
+        shortcut_batch_fraction: args.shortcut_fraction,
         ..default_flow
     };
+    let schedule = parse_schedule(&args.schedule)?;
+    let sample = SampleConfig::new(args.solver.to_solver(), args.denoise_steps)
+        .with_cfg_scale(normalize_zero(args.cfg))
+        .with_schedule(schedule)
+        .with_cfg_rescale(normalize_zero(args.cfg_rescale));
     let augment =
         if args.flip_augment { build_flip_augment(train_ds)? } else { SequenceAugmentConfig::default() };
     let defaults = WorldTrainConfig::default();
@@ -515,7 +614,7 @@ fn build_train_config(
     Ok(WorldTrainConfig {
         model: model_cfg,
         flow,
-        sample: SampleConfig::new(args.solver.to_solver(), args.denoise_steps),
+        sample,
         optimizer: args.optimizer.to_optimizer(),
         epochs: args.epochs,
         batch_size: args.batch,
@@ -532,7 +631,10 @@ fn build_train_config(
         cache_ram: matches!(args.cache, WorldCacheArg::Ram),
         augment,
         terminal_oversample: args.terminal_oversample.unwrap_or(defaults.terminal_oversample),
-        self_forcing_prob: args.self_forcing.unwrap_or(defaults.self_forcing_prob),
+        self_forcing_prob: normalize_zero(args.self_forcing.unwrap_or(defaults.self_forcing_prob)),
+        self_forcing_ramp_epochs: args.self_forcing_ramp_epochs,
+        self_forcing_steps: args.self_forcing_steps,
+        context_noise_std: normalize_zero(args.context_noise),
         save_dir: args.out.clone(),
         ..defaults
     })
@@ -582,5 +684,134 @@ pub(super) fn claim_run_dir(dir: &Path) -> Result<RunClaim, CliError> {
                 .hint("pick another --out directory or move that file aside"))
         }
         Err(e) => Err(io_err(format!("cannot lock {}: {e}", json::path(dir)))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use folo_world::{FlowObjectiveConfig, SampleConfig, WorldEvalConfig, WorldTrainConfig};
+
+    use super::{apply_resume_self_forcing, validate_train_args};
+    use crate::cli::{Cli, Command, WorldArgs, WorldCommand};
+
+    fn parse_world_train(extra: &[&str]) -> crate::cli::WorldTrainArgs {
+        let mut argv = vec!["folo", "world", "train", "--data", "ds"];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).expect("world train args parse");
+        match cli.command {
+            Command::World(WorldArgs { command: WorldCommand::Train(args) }) => args,
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn world_sota_cli_defaults_match_folo_world_configs() {
+        let train = parse_world_train(&[]);
+        let train_def = WorldTrainConfig::default();
+        let flow_def = FlowObjectiveConfig::default();
+        let sample_def = SampleConfig::default();
+
+        assert_eq!(train.self_forcing_steps, train_def.self_forcing_steps);
+        assert_eq!(train.self_forcing_ramp_epochs, train_def.self_forcing_ramp_epochs);
+        assert_eq!(train.shortcut_weight, flow_def.shortcut_consistency_weight);
+        assert_eq!(train.shortcut_dt, flow_def.shortcut_dt);
+        assert_eq!(train.shortcut_fraction, flow_def.shortcut_batch_fraction);
+        assert_eq!(train.context_noise, train_def.context_noise_std);
+        assert_eq!(train.context_noise_prob, flow_def.context_noise_prob);
+        assert_eq!(train.schedule, "uniform");
+        assert_eq!(train.cfg, sample_def.cfg_scale);
+        assert_eq!(train.cfg_rescale, sample_def.cfg_rescale);
+        validate_train_args(&train).expect("default train args are valid");
+
+        let eval_cli = Cli::try_parse_from(["folo", "world", "eval", "--model", "m.folo", "--env", "arena"])
+            .expect("world eval args parse");
+        let Command::World(WorldArgs { command: WorldCommand::Eval(ev) }) = eval_cli.command else {
+            panic!("expected eval");
+        };
+        let eval_def = WorldEvalConfig::default();
+        assert_eq!(ev.eval_batch_size, eval_def.eval_batch_size);
+        assert_eq!(ev.schedule, "uniform");
+        assert_eq!(ev.cfg_rescale, sample_def.cfg_rescale);
+
+        let roll_cli =
+            Cli::try_parse_from(["folo", "world", "rollout", "--model", "m.folo", "--env", "arena"])
+                .expect("world rollout args parse");
+        let Command::World(WorldArgs { command: WorldCommand::Rollout(ro) }) = roll_cli.command else {
+            panic!("expected rollout");
+        };
+        assert_eq!(ro.schedule, "uniform");
+        assert_eq!(ro.cfg_rescale, sample_def.cfg_rescale);
+    }
+
+    #[test]
+    fn world_train_parses_aliases_and_rejects_invalid_sota_bounds() {
+        let via_aliases = parse_world_train(&[
+            "--self-forcing-steps",
+            "3",
+            "--self-forcing-warmup-epochs",
+            "4",
+            "--shortcut-weight",
+            "0.25",
+            "--shortcut-dt",
+            "0.5",
+            "--shortcut-fraction",
+            "0.5",
+            "--context-noise-std",
+            "0.1",
+            "--context-noise-prob",
+            "0.4",
+            "--schedule",
+            "shifted:2.0",
+            "--cfg",
+            "1.5",
+            "--cfg-rescale",
+            "0.7",
+        ]);
+        assert_eq!(via_aliases.self_forcing_steps, 3);
+        assert_eq!(via_aliases.self_forcing_ramp_epochs, 4);
+        assert_eq!(via_aliases.shortcut_weight, 0.25);
+        assert_eq!(via_aliases.shortcut_dt, 0.5);
+        assert_eq!(via_aliases.shortcut_fraction, 0.5);
+        assert_eq!(via_aliases.context_noise, 0.1);
+        assert_eq!(via_aliases.context_noise_prob, 0.4);
+        assert_eq!(via_aliases.schedule, "shifted:2.0");
+        assert_eq!(via_aliases.cfg, 1.5);
+        assert_eq!(via_aliases.cfg_rescale, 0.7);
+        validate_train_args(&via_aliases).expect("valid SOTA flags pass");
+
+        let bad_cases: &[&[&str]] = &[
+            &["--self-forcing-steps", "0"],
+            &["--shortcut-weight=-0.1"],
+            &["--shortcut-dt", "0.0"],
+            &["--shortcut-dt", "0.51"],
+            &["--shortcut-fraction", "0.0"],
+            &["--shortcut-fraction", "1.1"],
+            &["--context-noise=-0.05"],
+            &["--context-noise-prob", "1.5"],
+            &["--schedule", "shifted:0"],
+            &["--schedule", "bogus"],
+            &["--cfg=-0.1"],
+            &["--cfg-rescale", "1.2"],
+            &["--cfg-rescale=-0.1"],
+        ];
+        for extra in bad_cases {
+            let args = parse_world_train(extra);
+            let err = validate_train_args(&args).expect_err(&format!("expected error for {extra:?}"));
+            assert_eq!(err.code, "invalid_config", "{extra:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn resume_self_forcing_preserves_legacy_negative_zero_bits() {
+        let mut neg_zero = -0.0f32;
+        apply_resume_self_forcing(&mut neg_zero, -0.0);
+        assert_eq!(neg_zero.to_bits(), (-0.0f32).to_bits());
+        apply_resume_self_forcing(&mut neg_zero, 0.0);
+        assert_eq!(neg_zero.to_bits(), (-0.0f32).to_bits());
+        apply_resume_self_forcing(&mut neg_zero, 0.25);
+        assert_eq!(neg_zero, 0.25);
+        apply_resume_self_forcing(&mut neg_zero, -0.0);
+        assert_eq!(neg_zero.to_bits(), 0.0f32.to_bits());
     }
 }
