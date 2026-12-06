@@ -517,40 +517,34 @@ fn apply_cfg_dropout(
     }
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
-            let cpu = action.to_device(Device::Cpu)?;
-            let mut vals: Vec<u32> = match cpu.dtype() {
-                DType::U32 => cpu.to_vec::<u32>()?,
-                DType::I64 => cpu.to_vec::<i64>()?.into_iter().map(|v| v as u32).collect(),
-                dt => {
-                    return Err(WorldError::Invalid(format!("discrete action must be U32 or I64, got {dt}")));
-                }
-            };
-            let null_idx = num_actions as u32;
-            match action.dims() {
+            if !matches!(action.dtype(), DType::U32 | DType::I64) {
+                return Err(WorldError::Invalid(format!(
+                    "discrete action must be U32 or I64, got {}",
+                    action.dtype()
+                )));
+            }
+            let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
+            let drop_idx = match action.dims() {
                 [b] if *b == batch => {
-                    for (v, &d) in vals.iter_mut().zip(&dropped) {
-                        if d {
-                            *v = null_idx;
-                        }
-                    }
-                    let out = Tensor::from_vec(vals, [batch])?;
-                    Ok(if device.is_cpu() { out } else { out.to_device(device)? })
+                    let t = Tensor::from_vec(drop_u32, [1, batch])?;
+                    if device.is_cpu() { t } else { t.to_device(device)? }
                 }
                 [b, l] if *b == batch && (*l == context_len || *l == 1) => {
-                    for (bi, &d) in dropped.iter().enumerate() {
-                        if d {
-                            for slot in 0..*l {
-                                vals[bi * *l + slot] = null_idx;
-                            }
-                        }
-                    }
-                    let out = Tensor::from_vec(vals, [batch, *l])?;
-                    Ok(if device.is_cpu() { out } else { out.to_device(device)? })
+                    let t = Tensor::from_vec(drop_u32, [1, batch, 1])?;
+                    let t = if device.is_cpu() { t } else { t.to_device(device)? };
+                    t.broadcast_to([1, batch, *l])?
                 }
-                dims => Err(WorldError::Invalid(format!(
-                    "discrete action shape {dims:?} incompatible with batch={batch}, context_len={context_len}"
-                ))),
-            }
+                dims => {
+                    return Err(WorldError::Invalid(format!(
+                        "discrete action shape {dims:?} incompatible with batch={batch}, context_len={context_len}"
+                    )));
+                }
+            };
+            let action_dev =
+                if action.device() == device { action.clone() } else { action.to_device(device)? };
+            let null_act = Tensor::full_with(action.dims(), num_actions as f64, action.dtype(), device)?;
+            let stacked = Tensor::stack(&[action_dev, null_act], 0)?;
+            Ok(stacked.gather(0, &drop_idx)?.squeeze(0)?)
         }
         WorldActionConfig::Continuous { dim } => {
             let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
@@ -599,26 +593,24 @@ fn build_binary_one_hot_weighted(
     pos_weight: f32,
     device: Device,
 ) -> Result<Tensor> {
-    let cpu = done_target.to_device(Device::Cpu)?;
-    let flags: Vec<u8> = match cpu.dtype() {
-        DType::U8 => cpu.to_vec::<u8>()?,
-        DType::U32 => cpu.to_vec::<u32>()?.into_iter().map(|v| u8::from(v != 0)).collect(),
-        DType::I64 => cpu.to_vec::<i64>()?.into_iter().map(|v| u8::from(v != 0)).collect(),
-        dt => return Err(WorldError::Invalid(format!("done_target must be U8/U32/I64, got {dt}"))),
-    };
-    if flags.len() != batch {
+    if !matches!(done_target.dtype(), DType::U8 | DType::U32 | DType::I64) {
         return Err(WorldError::Invalid(format!(
-            "done_target length {} does not match batch size {batch}",
-            flags.len()
+            "done_target must be U8/U32/I64, got {}",
+            done_target.dtype()
         )));
     }
-    let mut oh = vec![0.0f32; batch * 2];
-    for (i, &f) in flags.iter().enumerate() {
-        if f != 0 {
-            oh[i * 2 + 1] = pos_weight;
-        } else {
-            oh[i * 2] = 1.0;
-        }
+    if done_target.numel() != batch {
+        return Err(WorldError::Invalid(format!(
+            "done_target length {} does not match batch size {batch}",
+            done_target.numel()
+        )));
     }
-    to_device_f32(&oh, [batch, 2], device)
+    let on_dev =
+        if done_target.device() == device { done_target.clone() } else { done_target.to_device(device)? };
+    let flat = on_dev.contiguous()?.reshape([batch, 1])?.to_dtype(DType::F32)?;
+    let zero = Tensor::zeros_with([1, 1], DType::F32, device)?;
+    let is_done = flat.ne(&zero)?;
+    let col0 = is_done.rsub_scalar(1.0)?;
+    let col1 = if pos_weight == 1.0 { is_done } else { is_done.mul_scalar(pos_weight)? };
+    Ok(Tensor::cat(&[col0, col1], 1)?)
 }
