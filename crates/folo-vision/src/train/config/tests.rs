@@ -243,3 +243,68 @@ fn resolved_train_and_run_config() {
         assert_eq!(ResolvedOptim::from_run_config(&broken), None);
     }
 }
+
+#[test]
+fn lr_schedule_v2_overrides_and_transfer_caps_validate_and_round_trip() {
+    let def = TrainConfig::default();
+    assert_eq!(
+        (
+            def.lr_schedule,
+            def.effective_lr_schedule(),
+            def.wsd_decay_fraction,
+            def.wsd_tail,
+            def.restarts_cycles,
+            def.iou_loss_gain,
+            def.transfer_load_ema,
+            def.transfer_bias_lr_cap,
+            def.ema_bn_recalibrate_batches,
+        ),
+        (LrScheduleKind::Linear, LrScheduleKind::Linear, 0.2, WsdTailKind::Cosine, 2, 1.0, false, None, 0)
+    );
+    let raw = serde_json::to_value(&def).unwrap();
+    for opt_k in ["v2_plus", "v2_iou_head", "v2_spd_stem", "v2_fullpad", "transfer_bias_lr_cap"] {
+        assert!(raw.get(opt_k).is_none(), "default JSON should omit None key {opt_k}");
+    }
+
+    // Legacy `cos_lr = true` with omitted `lr_schedule` preserves Cosine.
+    let legacy_cos = without_keys(&TrainConfig { cos_lr: true, ..def.clone() }, &["lr_schedule"]);
+    assert_eq!(legacy_cos.effective_lr_schedule(), LrScheduleKind::Cosine);
+    assert!(legacy_cos.resolved_train(100, 4).cos_lr);
+
+    // Explicit `lr_schedule` overrides `cos_lr = true`, and OneCycle forces warmup_iters == 0.
+    let wsd = TrainConfig { cos_lr: true, lr_schedule: LrScheduleKind::Wsd, ..def.clone() };
+    assert_eq!(wsd.effective_lr_schedule(), LrScheduleKind::Wsd);
+    assert!(!wsd.resolved_train(100, 4).cos_lr);
+    let oc = TrainConfig { lr_schedule: LrScheduleKind::OneCycle, warmup_epochs: 3.0, ..def.clone() };
+    assert_eq!(oc.warmup_iters(10), 0);
+
+    // Validation bounds for WSD, CosineRestarts, v2 overrides, iou_loss_gain, and transfer_bias_lr_cap.
+    for bad_df in [0.0, 0.005, 0.96, -0.2, f32::NAN, f32::INFINITY] {
+        assert!(TrainConfig { wsd_decay_fraction: bad_df, ..def.clone() }.validate().is_err());
+    }
+    assert!(TrainConfig { restarts_cycles: 0, ..def.clone() }.validate().is_err());
+    for bad_g in [-0.1, f32::NAN, f32::INFINITY] {
+        assert!(TrainConfig { iou_loss_gain: bad_g, ..def.clone() }.validate().is_err());
+        assert!(TrainConfig { transfer_bias_lr_cap: Some(bad_g), ..def.clone() }.validate().is_err());
+    }
+    assert!(TrainConfig { v2_plus: Some(true), ..def.clone() }.validate().is_err());
+    assert!(TrainConfig { v2_iou_head: Some(true), ..def.clone() }.validate().is_err());
+    let mut v2 = TrainConfig::for_arch("folo2-n");
+    (v2.v2_plus, v2.v2_iou_head, v2.v2_spd_stem, v2.v2_fullpad) =
+        (Some(true), Some(true), Some(false), Some(false));
+    v2.validate().unwrap();
+
+    // `transfer_bias_lr_cap` clamps only transfer runs.
+    let scratch_capped = TrainConfig { transfer: false, transfer_bias_lr_cap: Some(0.01), ..def.clone() };
+    assert!((scratch_capped.resolve_optimizer(2000, 80).warmup_bias_lr - 0.1).abs() < 1e-12);
+    let xfer_capped = TrainConfig { transfer: true, transfer_bias_lr_cap: Some(0.01), ..def.clone() };
+    assert!((xfer_capped.resolve_optimizer(2000, 80).warmup_bias_lr - 0.01).abs() < 1e-12);
+    let xfer_explicit = TrainConfig {
+        transfer: true,
+        optimizer: OptimizerChoice::Musgd,
+        warmup_bias_lr: 0.1,
+        transfer_bias_lr_cap: Some(0.005),
+        ..def
+    };
+    assert!((xfer_explicit.resolve_optimizer(2000, 80).warmup_bias_lr - 0.005).abs() < 1e-12);
+}

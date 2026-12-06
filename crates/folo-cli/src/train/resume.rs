@@ -175,6 +175,10 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
             "lr0" => (have["lr0"].clone(), json!(folo_vision::train::f32_decimal(args.lr0))),
             "lrf" => (have["lrf"].clone(), json!(args.lrf)),
             "cos_lr" => (have["cos_lr"].clone(), json!(args.cos_lr)),
+            "lr_schedule" => (
+                json!(stored.effective_lr_schedule()),
+                json!(args.lr_schedule.map(folo_vision::train::LrScheduleKind::from)),
+            ),
             "amp" => (have["amp"].clone(), json!(args.amp)),
             "head" => (have["head"].clone(), json!(args.head.map(folo_vision::model::HeadMode::from))),
             "warmup_epochs" => (have["warmup_epochs"].clone(), json!(args.warmup_epochs)),

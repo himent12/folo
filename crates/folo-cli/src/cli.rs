@@ -259,6 +259,31 @@ pub enum OptimizerArg {
     Musgd,
 }
 
+/// Learning-rate decay schedule (`folo train --lr-schedule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum LrScheduleArg {
+    /// Linear decay from lr0 to lr0 * lrf after warmup.
+    Linear,
+    /// Cosine decay from lr0 to lr0 * lrf after warmup.
+    Cosine,
+    /// Warmup-Stable-Decay: holds lr0 on a plateau, then decays over the last wsd_decay_fraction.
+    Wsd,
+    /// OneCycleLR: cosine rise then cosine anneal with inverse momentum cycling.
+    #[value(name = "one_cycle", alias = "one-cycle")]
+    OneCycle,
+    /// Cosine annealing with warm restarts (SGDR).
+    #[value(name = "cosine_restarts", alias = "cosine-restarts")]
+    CosineRestarts,
+}
+
+impl_enum_from!(LrScheduleArg => folo_vision::train::LrScheduleKind {
+    Linear,
+    Cosine,
+    Wsd,
+    OneCycle,
+    CosineRestarts,
+});
+
 /// `folo train`. Mirrors `TrainConfig` in docs/API.md (plus the docs/MODEL.md §8.1 recipe keys).
 #[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("input").required(true).multiple(true).args(["data", "resume"])))]
@@ -319,6 +344,10 @@ pub struct TrainArgs {
     /// Cosine instead of linear learning-rate decay.
     #[arg(long, conflicts_with = "cloud")]
     pub cos_lr: bool,
+    /// Learning-rate decay schedule: linear, cosine, wsd (Warmup-Stable-Decay), one_cycle, or cosine_restarts
+    /// [default: cosine when --cos-lr is set, else linear].
+    #[arg(long, value_enum, conflicts_with = "cloud", conflicts_with = "cos_lr")]
+    pub lr_schedule: Option<LrScheduleArg>,
     /// Mixed-precision training: f16 activations, convolutions and matrix products on the GPU's tensor cores, f32
     /// master weights, loss and BatchNorm statistics, dynamic loss scaling. Needs a GPU with tensor cores
     /// (cooperative matrices; asked for automatically); anything else is `not_supported`.

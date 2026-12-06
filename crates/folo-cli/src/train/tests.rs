@@ -577,3 +577,78 @@ fn check_run_name_blocks_traversal_and_blank_names() {
         assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{bad:?}");
     }
 }
+
+#[test]
+fn lr_schedule_flag_and_train_recipe_set_keys() {
+    use folo_vision::model::HeadMode;
+    use folo_vision::train::{LrScheduleKind, WsdTailKind};
+
+    let to_cfg = |cmd: &str| {
+        let args = parse_train_cmd(cmd);
+        apply_sets(config_of(&args, "r".into(), "d".into(), args.model.clone(), HeadMode::O2m), &args.set)
+            .unwrap()
+    };
+
+    for (flag, want) in [
+        ("linear", LrScheduleKind::Linear),
+        ("cosine", LrScheduleKind::Cosine),
+        ("wsd", LrScheduleKind::Wsd),
+        ("one_cycle", LrScheduleKind::OneCycle),
+        ("one-cycle", LrScheduleKind::OneCycle),
+        ("cosine_restarts", LrScheduleKind::CosineRestarts),
+        ("cosine-restarts", LrScheduleKind::CosineRestarts),
+    ] {
+        let c = to_cfg(&format!("folo train --data d --lr-schedule {flag}"));
+        assert_eq!(c.effective_lr_schedule(), want, "{flag}");
+    }
+
+    // `--lr-schedule` conflicts with `--cos-lr`.
+    assert!(
+        Cli::try_parse_from(["folo", "train", "--data", "d", "--cos-lr", "--lr-schedule", "wsd"]).is_err()
+    );
+
+    // `--cos-lr --set lr_schedule=linear` clears `cos_lr` so linear takes effect.
+    let reset = to_cfg("folo train --data d --cos-lr --set lr_schedule=linear");
+    assert_eq!((reset.cos_lr, reset.effective_lr_schedule()), (false, LrScheduleKind::Linear));
+
+    // All new recipe keys work via `--set`.
+    let c = to_cfg(
+        "folo train --data d --model folo2-n \
+         --set lr_schedule=wsd --set wsd_decay_fraction=0.25 --set wsd_tail=sqrt \
+         --set restarts_cycles=3 --set v2_plus=true --set v2_iou_head=true \
+         --set v2_spd_stem=false --set v2_fullpad=false --set iou_loss_gain=1.25 \
+         --set transfer_load_ema=true --set transfer_bias_lr_cap=0.01 \
+         --set ema_bn_recalibrate_batches=32",
+    );
+    assert_eq!(c.lr_schedule, LrScheduleKind::Wsd);
+    assert!((c.wsd_decay_fraction - 0.25).abs() < 1e-6);
+    assert_eq!((c.wsd_tail, c.restarts_cycles), (WsdTailKind::Sqrt, 3));
+    assert_eq!(
+        (c.v2_plus, c.v2_iou_head, c.v2_spd_stem, c.v2_fullpad),
+        (Some(true), Some(true), Some(false), Some(false))
+    );
+    assert!((c.iou_loss_gain - 1.25).abs() < 1e-6);
+    assert!(c.transfer_load_ema);
+    assert_eq!(c.transfer_bias_lr_cap, Some(0.01));
+    assert_eq!(c.ema_bn_recalibrate_batches, 32);
+    c.validate().unwrap();
+
+    // Resume flag checking validates `--lr-schedule`.
+    let stored_wsd = TrainConfig { lr_schedule: LrScheduleKind::Wsd, ..TrainConfig::default() };
+    assert!(
+        check_resume_flags(
+            &parse_train_cmd("folo train --resume r/weights/last.folo --lr-schedule wsd"),
+            &stored_wsd,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        check_resume_flags(
+            &parse_train_cmd("folo train --resume r/weights/last.folo --lr-schedule cosine"),
+            &stored_wsd,
+        )
+        .unwrap_err()
+        .code,
+        "invalid_config"
+    );
+}

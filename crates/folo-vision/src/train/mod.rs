@@ -4,6 +4,7 @@
 //! distillation, validation, and atomic epoch-boundary checkpoints.
 
 pub mod auto_batch;
+pub mod bn_recal;
 mod checkpoint;
 mod config;
 mod device;
@@ -23,9 +24,10 @@ pub use auto_batch::{
     MAX_AUTO_BATCH, MAX_AUTO_BATCH_CLASSES, MAX_AUTO_BATCH_UTILIZATION, MIN_AUTO_BATCH_UTILIZATION,
     MemoryFootprint, auto_batch_plan, estimate_training_footprint, probe_batch_size,
 };
+pub use bn_recal::{BnRecalReport, recalibrate_bn_stats};
 pub use config::{
-    FOLO2_CAUTIOUS_WEIGHT_DECAY, FOLO2_RPIOU_BOX_GAIN, MuSgdConfig, OptimizerChoice, ResolvedOptim,
-    TrainConfig, default_workers, f32_decimal, resolve_device,
+    FOLO2_CAUTIOUS_WEIGHT_DECAY, FOLO2_RPIOU_BOX_GAIN, LrScheduleKind, MuSgdConfig, OptimizerChoice,
+    ResolvedOptim, TrainConfig, WsdTailKind, default_workers, f32_decimal, resolve_device,
 };
 pub use device::{amp_available, amp_not_supported, amp_support, can_place, place_model};
 pub use events::{EventSink, channel_sink, event_record, rfc3339_now};

@@ -2,6 +2,7 @@
 
 mod freeze_and_lr;
 mod optim_and_loss;
+mod recipe;
 
 use std::path::Path;
 

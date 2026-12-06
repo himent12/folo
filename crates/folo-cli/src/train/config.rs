@@ -2,7 +2,7 @@
 
 use folo_data::AugmentConfig;
 use folo_vision::TrainConfig;
-use folo_vision::train::OptimizerChoice;
+use folo_vision::train::{LrScheduleKind, OptimizerChoice};
 use serde_json::json;
 
 use crate::cli::{OptimizerArg, TrainArgs};
@@ -39,6 +39,7 @@ pub(super) fn config_of(
         lr0: folo_vision::train::f32_decimal(args.lr0),
         lrf: args.lrf,
         cos_lr: args.cos_lr,
+        lr_schedule: args.lr_schedule.map_or(LrScheduleKind::Linear, Into::into),
         amp: args.amp,
         head: args.head.map_or(default_head, Into::into),
         warmup_epochs: args.warmup_epochs,
@@ -81,9 +82,11 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     let prev_optimizer = cfg.optimizer;
     let mut explicit_keys = std::collections::HashSet::new();
     let mut v = serde_json::to_value(&cfg).expect("configs serialize");
-    // Seed skip-if-default Wave-7 keys so `--set` can address them while keeping default checkpoint JSON clean.
+    // Seed skip-if-none keys so `--set` can address them while keeping default checkpoint JSON clean.
     if let Some(root) = v.as_object_mut() {
-        root.entry("wd_eff").or_insert(serde_json::Value::Null);
+        for key in ["wd_eff", "v2_plus", "v2_iou_head", "v2_spd_stem", "v2_fullpad", "transfer_bias_lr_cap"] {
+            root.entry(key).or_insert(serde_json::Value::Null);
+        }
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
             distill.entry("bckd_gamma").or_insert_with(|| json!(0.0));
             distill.entry("gt_verify").or_insert_with(|| json!(false));
@@ -115,6 +118,12 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         merge(slot, value).map_err(|path| bad(format!("--set {key}: no training key `{path}`")))?;
     }
     let mut out: TrainConfig = serde_json::from_value(v).map_err(|e| bad(format!("--set: {e}")))?;
+    if explicit_keys.contains("lr_schedule")
+        && !explicit_keys.contains("cos_lr")
+        && out.lr_schedule == LrScheduleKind::Linear
+    {
+        out.cos_lr = false;
+    }
     // Align untouched optimizer-dependent weight-decay defaults on `folo2-*` when `--set optimizer=...` switches it.
     if out.is_v2() && out.optimizer != prev_optimizer {
         let target = TrainConfig::for_arch_and_optimizer(out.arch.clone(), out.optimizer);

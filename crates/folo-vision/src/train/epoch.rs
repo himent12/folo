@@ -398,7 +398,7 @@ impl Trainer {
                 &inp.out.anchors,
                 &host_asg,
                 inp.out.reg_max,
-                1.0,
+                self.cfg.iou_loss_gain,
             )?;
             drop((inp.box_raw, iou_t, o2m_asg));
             total = total.add(&l_iou)?;
@@ -485,7 +485,7 @@ impl Trainer {
                 &inp.out.anchors,
                 host.as_ref(),
                 inp.out.reg_max,
-                1.0,
+                self.cfg.iou_loss_gain,
             )?)
         } else {
             None
