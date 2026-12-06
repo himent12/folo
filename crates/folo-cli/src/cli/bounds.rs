@@ -263,6 +263,10 @@ pub const WORLD_VAE_BASE_CHANNELS: NumericBounds = NumericBounds::int_range(1, 1
 pub const WORLD_MEMORY_CHANNELS: NumericBounds = NumericBounds::int_range(0, 512);
 /// `folo world train --terminal-oversample` (`1..=64`).
 pub const WORLD_TERMINAL_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 64);
+/// `folo world train --shortcut-dt` (`(0, 0.5]`).
+pub const WORLD_SHORTCUT_DT: NumericBounds = NumericBounds::float_range(0.0, false, 0.5, true);
+/// `folo world train --shortcut-fraction` (`(0, 1]`).
+pub const WORLD_SHORTCUT_FRACTION: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
 /// JPEG quality (`1..=100`).
 pub const JPEG_QUALITY: NumericBounds = NumericBounds::int_range(1, 100);
 /// `folo world import --episode-len` (`>= 2`).
@@ -375,14 +379,23 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo world train", "memory_channels", WORLD_MEMORY_CHANNELS),
     ("folo world train", "bptt_steps", POSITIVE_INT),
     ("folo world train", "self_forcing", UNIT_INTERVAL),
+    ("folo world train", "self_forcing_steps", POSITIVE_INT),
+    ("folo world train", "shortcut_weight", NON_NEGATIVE_FLOAT),
+    ("folo world train", "shortcut_dt", WORLD_SHORTCUT_DT),
+    ("folo world train", "shortcut_fraction", WORLD_SHORTCUT_FRACTION),
+    ("folo world train", "context_noise", NON_NEGATIVE_FLOAT),
+    ("folo world train", "context_noise_prob", UNIT_INTERVAL),
     ("folo world train", "terminal_oversample", WORLD_TERMINAL_OVERSAMPLE),
     ("folo world train", "eval_episodes", POSITIVE_INT),
     ("folo world train", "eval_horizon", POSITIVE_INT),
     ("folo world train", "denoise_steps", POSITIVE_INT),
+    ("folo world train", "cfg_rescale", UNIT_INTERVAL),
     ("folo world eval", "horizon", POSITIVE_INT),
     ("folo world eval", "episodes", POSITIVE_INT),
+    ("folo world eval", "eval_batch_size", POSITIVE_INT),
     ("folo world eval", "denoise_steps", POSITIVE_INT),
     ("folo world eval", "cfg", NON_NEGATIVE_FLOAT),
+    ("folo world eval", "cfg_rescale", UNIT_INTERVAL),
     ("folo world bench", "horizon", POSITIVE_INT),
     ("folo world bench", "episodes", POSITIVE_INT),
     ("folo world bench", "denoise_steps", POSITIVE_INT),
@@ -390,6 +403,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo world rollout", "steps", POSITIVE_INT),
     ("folo world rollout", "denoise_steps", POSITIVE_INT),
     ("folo world rollout", "cfg", NON_NEGATIVE_FLOAT),
+    ("folo world rollout", "cfg_rescale", UNIT_INTERVAL),
     ("folo world plan", "horizon", POSITIVE_INT),
     ("folo world plan", "branches", POSITIVE_INT),
     ("folo world plan", "beam_width", POSITIVE_INT),

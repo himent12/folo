@@ -9,9 +9,7 @@ use std::time::Instant;
 use folo_api::json;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use folo_data::world::{
-    ALL_ENV_NAMES, Action, ActionSpace, DoneFlag, EnvConfig, ResizeMode, create_env, resize_frame,
-};
+use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, ResizeMode, create_env, resize_frame};
 use folo_data::{Image, mix_seed};
 use folo_nn::Module;
 use folo_world::{
@@ -27,7 +25,7 @@ use crate::output::{CliError, Out};
 use super::vae::load_world_vae_model;
 use super::{
     check_action_space_compat, device_label, invalid_config, load_world_model, resolve_world_device,
-    solver_name, world_error,
+    solver_name, validate_env_name, world_error,
 };
 
 struct SharedWorldModel<W>(Arc<W>);
@@ -115,7 +113,7 @@ struct PlanSummary {
 pub(super) fn plan(args: WorldPlanArgs, out: Out) -> Result<(), CliError> {
     validate_plan_args(&args)?;
 
-    let env_name = args.env.as_deref().map(validate_plan_env_name).transpose()?;
+    let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
     let frame_files = args.frames.as_deref().map(list_initial_frames).transpose()?;
 
     let device = resolve_world_device("world plan", &args.device)?;
@@ -271,16 +269,6 @@ fn validate_plan_args(args: &WorldPlanArgs) -> Result<(), CliError> {
         return Err(invalid_config(format!("--cfg must be finite and >= 0 in f32, got {}", args.cfg)));
     }
     Ok(())
-}
-
-fn validate_plan_env_name(name: &str) -> Result<String, CliError> {
-    let canonical = name.trim().to_ascii_lowercase();
-    if ALL_ENV_NAMES.contains(&canonical.as_str()) {
-        Ok(canonical)
-    } else {
-        Err(not_found_err("world_env_not_found", format!("unknown built-in world environment `{name}`"))
-            .hint(format!("available environments: {}", ALL_ENV_NAMES.join(", "))))
-    }
 }
 
 fn list_initial_frames(dir: &Path) -> Result<Vec<PathBuf>, CliError> {

@@ -624,3 +624,153 @@ fn world_vae_train_progress_events_calibrated_scale_and_cache_ram() {
     assert!(hstdout.contains("val_psnr="), "missing human val_psnr in:\n{hstdout}");
     assert!(hstdout.contains("latent_scale "), "missing human latent_scale in:\n{hstdout}");
 }
+
+#[test]
+fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
+    let dir = TestDir::new("cli-world-sota-flags");
+
+    // 1. Built-in 2D arcade (`pong`) and 3D game (`fps3d`) environments work in `world synth`.
+    let pong_ds = dir.join("pong_ds");
+    let pong_done = cmd_ok(
+        &["world", "synth", "--env", "pong", "--out", s(&pong_ds)],
+        "--episodes 4 --steps 8 --size 32 --format packed --policy random --val-fraction 0.25 --seed 3",
+    );
+    assert_eq!(pong_done["environment"], "pong");
+    assert_eq!(pong_done["episodes"]["train"], 3);
+    assert_eq!(pong_done["episodes"]["val"], 1);
+
+    let fps_ds = dir.join("fps3d_ds");
+    let fps_done = cmd_ok(
+        &["world", "synth", "--env", "fps3d", "--out", s(&fps_ds)],
+        "--episodes 2 --steps 4 --size 32 --format packed --policy random --val-fraction 0.0 --seed 5",
+    );
+    assert_eq!(fps_done["environment"], "fps3d");
+
+    // 2. Train with all SOTA training + ODE sampling flags enabled on CPU.
+    let run_dir = dir.join("sota_run");
+    let train_done = cmd_ok(
+        &["world", "train", "--data", s(&pong_ds), "--out", s(&run_dir)],
+        concat!(
+            "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 ",
+            "--self-forcing 0.25 --self-forcing-steps 2 --self-forcing-ramp-epochs 2 ",
+            "--shortcut-weight 0.2 --shortcut-dt 0.5 --shortcut-fraction 0.5 ",
+            "--context-noise 0.05 --context-noise-prob 0.3 ",
+            "--schedule shifted:2.5 --cfg-rescale 0.5 ",
+            "--eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 7"
+        ),
+    );
+    assert_eq!(train_done["event"], "done");
+    assert_eq!(train_done["epochs_completed"], 1);
+    assert!((train_done["self_forcing_prob"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert_eq!(train_done["self_forcing_steps"], 2);
+    assert_eq!(train_done["self_forcing_ramp_epochs"], 2);
+    assert!((train_done["shortcut_weight"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+    assert!((train_done["shortcut_dt"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert!((train_done["shortcut_fraction"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert!((train_done["context_noise_std"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+    assert!((train_done["context_noise_prob"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+    assert_eq!(train_done["schedule"], "shifted:2.5");
+    assert!((train_done["cfg_rescale"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    let last_ckpt = run_dir.join("weights").join("last.folo");
+    let best_wt = run_dir.join("weights").join("best.folo");
+    assert!(last_ckpt.is_file() && best_wt.is_file());
+
+    // 3. Resume WITHOUT repeating SOTA flags preserves saved values; runtime schedule/cfg-rescale overrides work.
+    let resumed = cmd_ok(
+        &["world", "train", "--data", s(&pong_ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)],
+        "--epochs 2 --no-val --device cpu",
+    );
+    assert_eq!(resumed["epochs_completed"], 2);
+    assert_eq!(resumed["self_forcing_steps"], 2);
+    assert_eq!(resumed["self_forcing_ramp_epochs"], 2);
+    assert!((resumed["shortcut_weight"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+    assert!((resumed["shortcut_dt"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert!((resumed["shortcut_fraction"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert!((resumed["context_noise_std"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+    assert!((resumed["context_noise_prob"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+    assert_eq!(resumed["schedule"], "shifted:2.5");
+    assert!((resumed["cfg_rescale"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    let resumed_sample_override = cmd_ok(
+        &["world", "train", "--data", s(&pong_ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)],
+        "--epochs 3 --no-val --schedule cosine --cfg-rescale 0.75 --device cpu",
+    );
+    assert_eq!(resumed_sample_override["epochs_completed"], 3);
+    assert_eq!(resumed_sample_override["schedule"], "cosine");
+    assert!((resumed_sample_override["cfg_rescale"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+    // 4. Resume rejects mutated trajectory SOTA flags (including via visible aliases).
+    for bad_resume in [
+        "--epochs 4 --no-val --self-forcing-steps 1 --device cpu",
+        "--epochs 4 --no-val --self-forcing-warmup-epochs 5 --device cpu",
+        "--epochs 4 --no-val --shortcut-weight 0.0 --device cpu",
+        "--epochs 4 --no-val --shortcut-dt 0.25 --device cpu",
+        "--epochs 4 --no-val --shortcut-fraction 0.25 --device cpu",
+        "--epochs 4 --no-val --context-noise 0.1 --device cpu",
+        "--epochs 4 --no-val --context-noise-prob 0.1 --device cpu",
+    ] {
+        cmd_err(
+            &["world", "train", "--data", s(&pong_ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)],
+            bad_resume,
+            2,
+            "invalid_config",
+        );
+    }
+
+    // 5. `folo world eval` with `--eval-batch-size`, `--schedule`, `--cfg-rescale` on dataset and arcade `--env pong`.
+    let ev_ds = cmd_ok(
+        &["world", "eval", "--model", s(&best_wt), "--data", s(&pong_ds)],
+        "--split val --horizon 2 --episodes 2 --eval-batch-size 2 --denoise-steps 2 --schedule cosine --cfg 1.5 --cfg-rescale 0.5 --device cpu --seed 42",
+    );
+    assert_eq!(ev_ds["eval_batch_size"], 2);
+    assert_eq!(ev_ds["schedule"], "cosine");
+    assert!((ev_ds["cfg_rescale"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    let ev_pong = cmd_ok(
+        &["world", "eval", "--model", s(&best_wt)],
+        "--env pong --horizon 2 --episodes 2 --eval-batch-size 2 --denoise-steps 2 --schedule shifted:2.0 --cfg 1.5 --cfg-rescale 0.4 --device cpu --seed 42",
+    );
+    assert_eq!(ev_pong["source"], "env");
+    assert_eq!(ev_pong["env"], "pong");
+    assert_eq!(ev_pong["eval_batch_size"], 2);
+    assert_eq!(ev_pong["schedule"], "shifted:2");
+    assert!((ev_pong["cfg_rescale"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+
+    // 6. `folo world rollout` with `--schedule` and `--cfg-rescale` on arcade `--env pong`.
+    let roll = cmd_ok(
+        &["world", "rollout", "--model", s(&best_wt)],
+        "--env pong --steps 2 --denoise-steps 2 --schedule cosine --cfg 1.5 --cfg-rescale 0.6 --device cpu --seed 1",
+    );
+    assert_eq!(roll["event"], "done");
+    assert_eq!(roll["env"], "pong");
+    assert_eq!(roll["schedule"], "cosine");
+    assert!((roll["cfg_rescale"].as_f64().unwrap() - 0.6).abs() < 1e-6);
+
+    // 7. Invalid bounds & non-benchmark env rejection.
+    cmd_err(
+        &["world", "train", "--data", s(&pong_ds)],
+        "--scale tiny --context 2 --self-forcing-steps 3 --no-val --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["world", "eval", "--model", s(&best_wt), "--env", "pong"],
+        "--eval-batch-size 0 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["world", "eval", "--model", s(&best_wt), "--env", "pong"],
+        "--schedule shifted:0 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["world", "rollout", "--model", s(&best_wt), "--env", "pong"],
+        "--cfg-rescale 1.5 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(&["world", "bench", "--model", s(&best_wt)], "--envs pong --device cpu", 2, "invalid_config");
+}
