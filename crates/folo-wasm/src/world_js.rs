@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::*;
 use crate::js_util::{
     byte_view, bytes_of, is_js_array, js_err, parse_dim, parse_optional_seed,
     parse_required_world_step_options, parse_u32_handle, parse_world_load_options_with_vae,
-    parse_world_step_options, to_js,
+    parse_world_plan_options, parse_world_step_options, to_js,
 };
 use crate::world::{WorldRuntime, WorldStepOutput};
 
@@ -124,6 +124,47 @@ impl FoloWorld {
             let out = inner.step_action_at(act, opts, Some(entry_gen)).await.map_err(js_err)?;
             step_output_to_js(out)
         })
+    }
+
+    /// Run GPU/CPU Model Predictive Control planning (`exhaustive`, `beam`, `cem`, or `mppi`) from the
+    /// current rollout state without mutating the rollout state, resolving to `WorldPlanResult`.
+    /// (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(skip_typescript)]
+    pub fn plan(&self, options_: Option<JsValue>) -> Promise {
+        let entry_gen = self.inner.generation();
+        let inner = self.inner.clone();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let opts = parse_world_plan_options(options_.as_ref())?;
+            let out = inner.plan_at(opts, Some(entry_gen)).await.map_err(js_err)?;
+            to_js(&out)
+        })
+    }
+
+    /// Plan from the current rollout state and immediately execute the recommended action, resolving to
+    /// `{ plan: WorldPlanResult, step: WorldStepJsResult }`. (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(js_name = planAndStep, skip_typescript)]
+    pub fn plan_and_step(&self, plan_options: Option<JsValue>, step_options: Option<JsValue>) -> Promise {
+        let entry_gen = self.inner.generation();
+        let inner = self.inner.clone();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let p_opts = parse_world_plan_options(plan_options.as_ref())?;
+            let s_opts = parse_world_step_options(step_options.as_ref())?;
+            let out = inner.plan_and_step_at(p_opts, s_opts, Some(entry_gen)).await.map_err(js_err)?;
+            let obj = Object::new();
+            let plan_js = to_js(&out.plan)?;
+            let step_js = step_output_to_js(out.step)?;
+            Reflect::set(&obj, &"plan".into(), &plan_js)
+                .map_err(|_| js_err("planAndStep: failed to set result field `plan`"))?;
+            Reflect::set(&obj, &"step".into(), &step_js)
+                .map_err(|_| js_err("planAndStep: failed to set result field `step`"))?;
+            Ok(obj.into())
+        })
+    }
+
+    /// Clear any cached MPC warm-start distribution and reset the planner step counter.
+    #[wasm_bindgen(js_name = resetPlanner)]
+    pub fn reset_planner(&self) {
+        self.inner.reset_planner();
     }
 
     /// Snapshot the current rollout state in O(1), returning a handle for `restore` / `dropSnapshot`.

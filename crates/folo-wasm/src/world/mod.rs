@@ -15,6 +15,7 @@
 mod engine;
 mod load;
 mod options;
+mod planner;
 mod step;
 #[cfg(test)]
 mod tests;
@@ -27,11 +28,16 @@ use folo_gpu::GpuContext;
 use folo_world::{OdeSolver, RolloutState, WorldActionConfig};
 
 use self::engine::WorldEngine;
+use self::planner::CachedPlanner;
 use self::step::rgb_image_to_rgba;
 use crate::detector::{Backend, err, rgba_to_image};
 
 pub use options::{
-    WorldInfo, WorldLoadOptions, WorldPrecision, WorldPrecisionChoice, WorldStepOptions, WorldStepOutput,
+    MAX_WORLD_PLAN_ACTION_REPEAT, MAX_WORLD_PLAN_BRANCHES, MAX_WORLD_PLAN_DENOISE_STEPS,
+    MAX_WORLD_PLAN_HORIZON, MAX_WORLD_PLAN_IMAGINED_STEPS, MAX_WORLD_PLAN_ITERATIONS,
+    MAX_WORLD_PLAN_NFE_WORK, WorldActionValue, WorldInfo, WorldLoadOptions, WorldNoiseMode,
+    WorldPlanAndStepOutput, WorldPlanOptions, WorldPlanResult, WorldPlanStrategy, WorldPrecision,
+    WorldPrecisionChoice, WorldStepOptions, WorldStepOutput,
 };
 
 /// Maximum number of live counterfactual snapshots retained by a [`WorldRuntime`].
@@ -48,6 +54,8 @@ struct WorldSnapshot {
 
 struct WorldInner {
     engine: WorldEngine,
+    planner: Option<CachedPlanner>,
+    planner_reset_epoch: u64,
     shadow_env: Option<Box<dyn Environment>>,
     shadow_env_id: Option<String>,
     snapshots: BTreeMap<u32, WorldSnapshot>,
@@ -91,6 +99,8 @@ impl WorldRuntime {
         Self {
             inner: RefCell::new(WorldInner {
                 engine,
+                planner: None,
+                planner_reset_epoch: 0,
                 shadow_env: None,
                 shadow_env_id: None,
                 snapshots: BTreeMap::new(),
@@ -199,6 +209,10 @@ impl WorldRuntime {
         }
         let mut inner = self.inner.borrow_mut();
         inner.engine.reset_frames(&images, seed).map_err(err)?;
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
+        if let Some(p) = inner.planner.as_mut() {
+            p.reset_warm_start();
+        }
         inner.shadow_env = None;
         inner.shadow_env_id = None;
         inner.generation = inner.generation.wrapping_add(1);
@@ -250,6 +264,10 @@ impl WorldRuntime {
 
         let mut inner = self.inner.borrow_mut();
         inner.engine.reset_frames(std::slice::from_ref(&fitted), Some(seed)).map_err(err)?;
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
+        if let Some(p) = inner.planner.as_mut() {
+            p.reset_warm_start();
+        }
         inner.shadow_env = Some(env);
         inner.shadow_env_id = Some(env_id.to_ascii_lowercase());
         inner.generation = inner.generation.wrapping_add(1);
@@ -298,6 +316,10 @@ impl WorldRuntime {
             (snap.state.clone(), snap.shadow_env.as_ref().map(|e| e.clone_box()), snap.shadow_env_id.clone())
         };
         inner.engine.restore_state(state).map_err(err)?;
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
+        if let Some(p) = inner.planner.as_mut() {
+            p.reset_warm_start();
+        }
         inner.shadow_env = shadow_env;
         inner.shadow_env_id = shadow_env_id;
         inner.generation = inner.generation.wrapping_add(1);

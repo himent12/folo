@@ -267,6 +267,8 @@ pub const WORLD_TERMINAL_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1,
 pub const JPEG_QUALITY: NumericBounds = NumericBounds::int_range(1, 100);
 /// `folo world import --episode-len` (`>= 2`).
 pub const WORLD_EPISODE_LEN: NumericBounds = NumericBounds::int_min(2);
+/// `folo world plan --discount` (`(0, 1]`).
+pub const WORLD_DISCOUNT: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
 
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
@@ -388,6 +390,19 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo world rollout", "steps", POSITIVE_INT),
     ("folo world rollout", "denoise_steps", POSITIVE_INT),
     ("folo world rollout", "cfg", NON_NEGATIVE_FLOAT),
+    ("folo world plan", "horizon", POSITIVE_INT),
+    ("folo world plan", "branches", POSITIVE_INT),
+    ("folo world plan", "beam_width", POSITIVE_INT),
+    ("folo world plan", "iterations", POSITIVE_INT),
+    ("folo world plan", "elites", POSITIVE_INT),
+    ("folo world plan", "temperature", POSITIVE_FLOAT),
+    ("folo world plan", "discount", WORLD_DISCOUNT),
+    ("folo world plan", "terminal_penalty", NON_NEGATIVE_FLOAT),
+    ("folo world plan", "action_repeat", POSITIVE_INT),
+    ("folo world plan", "steps", POSITIVE_INT),
+    ("folo world plan", "episodes", POSITIVE_INT),
+    ("folo world plan", "denoise_steps", POSITIVE_INT),
+    ("folo world plan", "cfg", NON_NEGATIVE_FLOAT),
 ];
 
 /// Looks up the validated numeric bounds for `(cmd_path, arg_id)`, if any.

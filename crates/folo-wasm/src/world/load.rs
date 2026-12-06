@@ -8,7 +8,7 @@ use folo_world::{
     WorldWeightsMeta, load_world_vae_from_bytes, load_world_weights_from_bytes,
 };
 
-use super::engine::WorldEngine;
+use super::engine::{SharedWorldModel, WorldEngine};
 use super::step::{download_tensors_gpu, prepare_download_tensors};
 use super::{WorldLoadOptions, WorldPrecision, WorldPrecisionChoice, WorldRuntime};
 use crate::detector::{Backend, BackendChoice, err};
@@ -70,12 +70,12 @@ impl WorldRuntime {
         Self::build_cpu_model(model, meta, &opts, fallback, WorldEngine::latent)
     }
 
-    fn build_cpu_model<W: WorldModel>(
+    fn build_cpu_model<W: WorldModel + 'static>(
         model: W,
         meta: WorldWeightsMeta,
         opts: &WorldLoadOptions,
         fallback: Option<String>,
-        wrap: fn(RolloutEngine<W>) -> WorldEngine,
+        wrap: fn(RolloutEngine<SharedWorldModel<W>>) -> WorldEngine,
     ) -> Result<Self, String> {
         let precision_fallback = (opts.precision == WorldPrecisionChoice::F16)
             .then(|| "f16 inference requires GPU with shader-f16; running in f32".to_string());
@@ -84,7 +84,7 @@ impl WorldRuntime {
         let has_named_action_space = meta.action_space.is_some();
         let action_space = resolve_action_space(&meta);
         let params = model.num_parameters();
-        let engine = RolloutEngine::new(model, sample_cfg, seed).map_err(err)?;
+        let engine = RolloutEngine::new(SharedWorldModel::new(model), sample_cfg, seed).map_err(err)?;
         Ok(Self::from_parts(
             wrap(engine),
             Backend::Cpu,
@@ -99,11 +99,11 @@ impl WorldRuntime {
         ))
     }
 
-    async fn load_gpu_model<W: WorldModel>(
+    async fn load_gpu_model<W: WorldModel + 'static>(
         mut model: W,
         meta: WorldWeightsMeta,
         opts: &WorldLoadOptions,
-        wrap: fn(RolloutEngine<W>) -> WorldEngine,
+        wrap: fn(RolloutEngine<SharedWorldModel<W>>) -> WorldEngine,
     ) -> Result<Self, String> {
         let device = folo_gpu::init_async().await.map_err(err)?;
         let ctx = GpuContext::shared().map_err(err)?;
@@ -125,7 +125,7 @@ impl WorldRuntime {
         let has_named_action_space = meta.action_space.is_some();
         let action_space = resolve_action_space(&meta);
         let params = model.num_parameters();
-        let mut engine = RolloutEngine::new(model, sample_cfg, seed).map_err(err)?;
+        let mut engine = RolloutEngine::new(SharedWorldModel::new(model), sample_cfg, seed).map_err(err)?;
 
         // Probe WebGPU with a single 1-step Euler pass and async readback to compile shaders and catch
         // adapter/driver errors while `backend: "auto"` can still fall back cleanly to the CPU.
