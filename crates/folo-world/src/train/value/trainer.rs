@@ -367,9 +367,19 @@ impl ValueHeadTrainer {
             if l == 1 {
                 buf.extend_from_slice(ep.frame_slice(t));
             } else {
+                // Clamp the context window at the most recent episode reset boundary
+                // (`DoneFlag::Terminated` or `DoneFlag::Truncated`) and repeat its first frame so
+                // multi-frame critic inputs never leak across episode resets.
+                let mut ep_start = 0usize;
+                for k in (0..t).rev() {
+                    if ep.dones[k] != DoneFlag::Running {
+                        ep_start = k + 1;
+                        break;
+                    }
+                }
                 for slot in 0..l {
                     let back = (l - 1) - slot;
-                    let fi = t.saturating_sub(back);
+                    let fi = t.saturating_sub(back).max(ep_start);
                     buf.extend_from_slice(ep.frame_slice(fi));
                 }
             }
@@ -450,5 +460,51 @@ fn shuffle_slice<T>(slice: &mut [T], rng: &mut Rng) {
     for i in (1..slice.len()).rev() {
         let j = (rng.next_u64() as usize) % (i + 1);
         slice.swap(i, j);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::WorldValueHeadConfig;
+
+    #[test]
+    fn pack_state_batch_clamps_context_at_terminated_and_truncated_resets() {
+        for boundary in [DoneFlag::Terminated, DoneFlag::Truncated] {
+            let make_trainer = |f0_val: f32| {
+                let mut frames = Vec::with_capacity(3 * 3 * 4 * 4);
+                frames.extend(vec![f0_val; 3 * 4 * 4]);
+                frames.extend(vec![0.25f32; 3 * 4 * 4]);
+                frames.extend(vec![0.75f32; 3 * 4 * 4]);
+                let ep = ValueEpisode {
+                    num_frames: 3,
+                    frame_shape: [3, 4, 4],
+                    frames,
+                    rewards: vec![0.0, 1.0],
+                    dones: vec![boundary, DoneFlag::Running],
+                };
+                let cfg = ValueHeadTrainConfig::new(
+                    WorldValueHeadConfig::new(6).with_channels(vec![4]).with_hidden_dim(8).with_groups(4),
+                    [4, 4],
+                )
+                .with_context_len(2);
+                ValueHeadTrainer::from_episodes(cfg, vec![ep]).unwrap()
+            };
+            let t_a = make_trainer(-9.0);
+            let t_b = make_trainer(9.0);
+            // State 1 immediately follows the reset boundary on transition 0: changing `f0` must not
+            // alter the packed `[f1, f1]` input!
+            let s1_a = t_a.pack_state_batch(&[(0, 1)]).unwrap().to_vec::<f32>().unwrap();
+            let s1_b = t_b.pack_state_batch(&[(0, 1)]).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(s1_a, s1_b, "post-reset state 1 leaked pre-reset frame across {boundary:?}");
+            assert!(s1_a.iter().all(|&v| v == 0.25), "post-reset state 1 must repeat f1");
+
+            // State 2 follows Running transition 1: packs `[f1, f2]`, unaffected by `f0`.
+            let s2_a = t_a.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
+            let s2_b = t_b.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(s2_a, s2_b);
+            assert!(s2_a[..3 * 16].iter().all(|&v| v == 0.25));
+            assert!(s2_a[3 * 16..].iter().all(|&v| v == 0.75));
+        }
     }
 }

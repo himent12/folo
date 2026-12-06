@@ -77,7 +77,14 @@ impl SymlogTwoHot {
                 self.max_symlog
             )));
         }
-        // Ensure `symexp(max_symlog)` stays finite in `f32` with headroom for 1-ULP rounding.
+        // Ensure `symexp(max_symlog)` stays finite in `f32` with headroom for 1-ULP rounding, and
+        // `max_symlog >= 1e-4` so F32 `1 + |x|` and `exp(|y|) - 1` resolve bin centers cleanly.
+        if self.max_symlog < 1e-4 {
+            return Err(WorldError::Invalid(format!(
+                "SymlogTwoHot: max_symlog ({}) is too small for f32 symlog/symexp resolution (must be >= 1e-4)",
+                self.max_symlog
+            )));
+        }
         if !symexp_f32(self.max_symlog).is_finite() || self.max_symlog > 88.0 {
             return Err(WorldError::Invalid(format!(
                 "SymlogTwoHot: max_symlog ({}) overflows f32 symexp (must be <= 88.0)",
@@ -271,10 +278,12 @@ impl SymlogTwoHot {
             let logits_f32 = match_dtype(logits, DType::F32)?;
             let twohot = self.encode_twohot_with_indices(targets, idx_grid)?;
             let log_probs = logits_f32.log_softmax(1)?;
-            // Mask zero-weight entries so `-inf` logits on zero-weight bins do not produce `0 * -inf = NaN`
-            // (NaN targets still yield `NaN * 0 = NaN`, and NaN/+inf logits poison all `log_probs`).
+            // Mask zero-weight entries (`0.0 == 0.0`) so `-inf` logits on zero-weight bins do not
+            // produce `0 * -inf = NaN`, while positive weights AND `NaN` targets (`NaN == 0.0` is
+            // false) route through `log_probs` so `NaN` targets propagate `NaN` in both forward
+            // and backward passes.
             let zero = Tensor::zeros_with(log_probs.shape().clone(), DType::F32, log_probs.device())?;
-            let safe_log_probs = twohot.gt_scalar(0.0)?.where_cond(&log_probs, &zero)?;
+            let safe_log_probs = twohot.eq_scalar(0.0)?.where_cond(&zero, &log_probs)?;
             let per_sample = twohot.mul(&safe_log_probs)?.sum(1, false)?.neg()?;
             Ok(per_sample.mean_all()?)
         })

@@ -683,7 +683,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         if let Some(ref s) = scorer {
             let model = self.engine.model();
             let mcfg = model.config();
-            s.validate_for_rollout(mcfg.latent_channels, mcfg.context_len, model.device())?;
+            s.validate_for_rollout(mcfg.latent_channels, mcfg.context_len, model.device(), &self.config)?;
         }
         let will_shift = self.config.warm_start && self.warm_start_pending_shift;
         let effective_step = self.effective_plan_step();

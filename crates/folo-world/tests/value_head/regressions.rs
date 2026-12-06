@@ -3,14 +3,18 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, TaskKind, write_weights_any};
-use folo_nn::{Module, NamedTensor, Result as NnResult};
+use folo_data::world::{Action, ActionSpace, DoneFlag};
+use folo_nn::io::{
+    BestState, CheckpointParts, CustomMetadata, FileKind, FileMetadata, RngState, TaskKind,
+    checkpoint_contents_any, safetensors, write_weights_any,
+};
+use folo_nn::optim::{AdamW, StandardGroups};
+use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, NamedTensor, Result as NnResult};
 use folo_world::{
     BranchScoreContext, BranchScorer, LatentEpisodeCache, OdeSolver, PlannerConfig, Result, SampleConfig,
-    SymlogTwoHot, ValueBootstrappedScorer, ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainer,
-    VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WorldActionConfig, WorldModel,
-    WorldModelConfig, WorldPlanner, WorldScale, WorldVae, WorldVaeConfig, WorldValueHead,
+    SymlogTwoHot, ValueBootstrappedScorer, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
+    ValueHeadTrainer, VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WorldActionConfig,
+    WorldModel, WorldModelConfig, WorldPlanner, WorldScale, WorldVae, WorldVaeConfig, WorldValueHead,
     WorldValueHeadConfig, WorldValueHeadMeta, symlog_f32, world_value_task_kind,
 };
 
@@ -18,8 +22,9 @@ use super::{assert_close_f32, build_synthetic_value_dataset, gpu, solid_image};
 
 #[test]
 fn symlog_twohot_nan_inf_scale_and_antisymmetry_cpu_and_gpu() {
-    // Subnormal max_symlog where `half_k / max_symlog` overflows f32 must be rejected.
+    // Subnormal or too-small max_symlog where F32 symlog/symexp collapses or bin scale overflows must be rejected.
     assert!(SymlogTwoHot::new(255, 1e-38).is_err());
+    assert!(SymlogTwoHot::new(3, 1e-8).is_err());
 
     // Unvalidated struct literals must never panic in `bin_step()` or `bin_centers()`.
     let degenerate = SymlogTwoHot { num_bins: 0, max_symlog: 1.0 };
@@ -89,11 +94,19 @@ fn symlog_twohot_nan_inf_scale_and_antisymmetry_cpu_and_gpu() {
             "{label}: non-finite grad with -Inf zero-weight logit: {g:?}"
         );
 
-        // 4. loss with NaN target must propagate NaN.
-        let ok_l = to_dev(Tensor::zeros([1, 11]));
-        let nan_tgt = to_dev(Tensor::from_vec(vec![f32::NAN], [1]).unwrap());
-        let nan_ce = to_cpu(codec.loss(&ok_l, &nan_tgt).unwrap()).item::<f32>().unwrap();
-        assert!(nan_ce.is_nan(), "{label}: NaN target produced finite loss {nan_ce}");
+        // 4. loss with NaN target must propagate NaN in BOTH forward AND backward passes!
+        let ok_l = to_dev(Tensor::zeros([2, 11])).requires_grad_();
+        let nan_tgt = to_dev(Tensor::from_vec(vec![f32::NAN, 0.0], [2]).unwrap());
+        let nan_ce = codec.loss(&ok_l, &nan_tgt).unwrap();
+        let nan_ce_val = to_cpu(nan_ce.clone()).item::<f32>().unwrap();
+        assert!(nan_ce_val.is_nan(), "{label}: NaN target produced finite loss {nan_ce_val}");
+        let nan_grads = nan_ce.backward().unwrap();
+        let ng = to_cpu(nan_grads.get(&ok_l).unwrap().clone()).to_vec::<f32>().unwrap();
+        assert!(
+            ng[0..11].iter().all(|v| v.is_nan()),
+            "{label}: NaN target backward must propagate NaN: {:?}",
+            &ng[0..11]
+        );
     };
 
     check_on_device(Device::Cpu, "cpu");
@@ -160,21 +173,54 @@ fn world_value_head_rejects_malformed_folo_headers_and_overflow_channels() {
     write_weights_any(&mut buf, &FileMetadata::from(mismatch_cm), &dummy).unwrap();
     assert!(WorldValueHead::from_bytes(buf, Device::Cpu).is_err());
 
-    // 4. Stray `ema.*` tensor in an untrusted raw safetensors `.folo` header triggers `file.has_ema()`
-    //    validation and rejects incomplete EMA set before loading weights.
+    // 4. Valid checkpoint container with EMA namespace: complete EMA checkpoint loads cleanly via
+    //    `WorldValueHead::from_bytes`, and dropping one `ema.*` tensor reaches
+    //    `validate_value_head_header_shapes` (`file.has_ema() == true`) with the exact error.
     let good_head = WorldValueHead::new(valid_cfg, &mut Rng::seed(5)).unwrap();
-    let valid_bytes = good_head.to_bytes().unwrap();
-    let hdr_len = u64::from_le_bytes(valid_bytes[..8].try_into().unwrap()) as usize;
-    let mut hdr_json: serde_json::Value = serde_json::from_slice(&valid_bytes[8..8 + hdr_len]).unwrap();
-    let obj = hdr_json.as_object_mut().unwrap();
-    let first_entry = obj.get("stages.0.conv.weight").unwrap().clone();
-    obj.insert("ema.stray".into(), first_entry);
-    let patched_hdr = serde_json::to_vec(&hdr_json).unwrap();
-    let mut patched_bytes = Vec::with_capacity(8 + patched_hdr.len() + (valid_bytes.len() - 8 - hdr_len));
-    patched_bytes.extend_from_slice(&(patched_hdr.len() as u64).to_le_bytes());
-    patched_bytes.extend_from_slice(&patched_hdr);
-    patched_bytes.extend_from_slice(&valid_bytes[8 + hdr_len..]);
-    assert!(WorldValueHead::from_bytes(patched_bytes, Device::Cpu).is_err());
+    let shadow = good_head.clone_structure(6).unwrap();
+    let ema = ModelEma::new(shadow, &good_head).unwrap();
+    let groups = StandardGroups::from_module(&good_head).into_groups(1e-3, 0.9, 0.0);
+    let optim = AdamW::new(groups).unwrap();
+    let sched = LrSchedule::with_warmup_iters(DecayKind::Linear, 1, 1, 1.0, 0, 0.0, 0.9).unwrap();
+    let ckpt_cm = valid_meta.to_custom_metadata(FileKind::Checkpoint, None).unwrap();
+    let ckpt_fm = FileMetadata::from(ckpt_cm);
+    let rng_state = RngState::default();
+    let empty_cfg = serde_json::json!({});
+    let parts = CheckpointParts {
+        model: &good_head,
+        ema: Some(&ema),
+        optimizer: &optim,
+        schedule: &sched,
+        epoch: 0,
+        best: BestState::default(),
+        rng: &rng_state,
+        train_config: &empty_cfg,
+    };
+    let (ckpt_meta, ckpt_tensors) = checkpoint_contents_any(&ckpt_fm, &parts).unwrap();
+    let mut full_ckpt = Vec::new();
+    safetensors::write(&mut full_ckpt, Some(&ckpt_meta), &ckpt_tensors).unwrap();
+    assert!(WorldValueHead::from_bytes(full_ckpt, Device::Cpu).is_ok());
+
+    // Replacing BOTH `stages.0.conv.weight` and `ema.stages.0.conv.weight` to `[1]` keeps the checkpoint
+    // internally consistent so `FoloFile::from_bytes` accepts it, then reaches
+    // `validate_value_head_header_shapes`'s `file.has_ema()` branch directly.
+    let bad_ema_tensors: Vec<(String, Tensor)> = ckpt_tensors
+        .into_iter()
+        .map(|(name, t)| {
+            if name == "stages.0.conv.weight" || name == "ema.stages.0.conv.weight" {
+                (name, Tensor::zeros([1]))
+            } else {
+                (name, t)
+            }
+        })
+        .collect();
+    let mut bad_ema_ckpt = Vec::new();
+    safetensors::write(&mut bad_ema_ckpt, Some(&ckpt_meta), &bad_ema_tensors).unwrap();
+    let err = WorldValueHead::from_bytes(bad_ema_ckpt, Device::Cpu).err().unwrap().to_string();
+    assert!(
+        err.contains("world-value tensor `ema.stages.0.conv.weight` has shape [1]"),
+        "expected value-head EMA shape validation error, got: {err}"
+    );
 }
 
 /// Deterministic mock world supporting configurable `context_len`, exact `done_logits`, and
@@ -447,12 +493,12 @@ fn value_bootstrapped_scorer_f64_precision_survival_disabled_and_multiframe_cont
     let mut p_ctx2 = WorldPlanner::new(
         PrecisionMockWorld::new(2, 0.0, vec![[20.0, 0.0]], true),
         sample_cfg,
-        space,
+        space.clone(),
         cfg_ctx2,
     )
     .unwrap();
     let res_ctx2 =
-        p_ctx2.plan_from_context_frames_with_scorer(&[init.clone(), init], &[], &mut sc_6ch).unwrap();
+        p_ctx2.plan_from_context_frames_with_scorer(&[init.clone(), init.clone()], &[], &mut sc_6ch).unwrap();
     assert_close_f32(res_ctx2.expected_return, 0.95 * v_const, 1e-3, 1e-4, "6-ch context_len=2 critic");
 
     // 5. Direct `score_step` with mismatched `model_rewards` length returns Err instead of panicking.
@@ -475,6 +521,131 @@ fn value_bootstrapped_scorer_f64_precision_survival_disabled_and_multiframe_cont
     };
     let mut sc_direct = ValueBootstrappedScorer::new(&const_v_head, 1, 0.99).unwrap();
     assert!(sc_direct.score_step(&bad_ctx).is_err());
+
+    // 6. Nested scorers with opposite `survival_weighting` flags accumulate weighted and unweighted
+    //    terminal bonuses independently (unweighted inner = 2.0, weighted outer = 10.0 at S_H = 0.5 => 7.0).
+    let cfg_nest = PlannerConfig::exhaustive(1).with_discount(1.0).with_survival_weighting(true);
+    let mut p_nest = WorldPlanner::new(
+        PrecisionMockWorld::new(1, 0.0, vec![[0.0, 0.0]], false), // done_logits=[0,0] => S_1 = 0.5 exact
+        sample_cfg,
+        space.clone(),
+        cfg_nest.clone(),
+    )
+    .unwrap();
+    let inner_unweighted = ValueBootstrappedScorer::new(&const_v_head, 1, 1.0)
+        .unwrap()
+        .with_value_weight(2.0 / v_const)
+        .unwrap()
+        .with_survival_weighting(false);
+    let mut outer_weighted = ValueBootstrappedScorer::new(&const_v_head, 1, 1.0)
+        .unwrap()
+        .with_value_weight(10.0 / v_const)
+        .unwrap()
+        .with_survival_weighting(true)
+        .with_inner(inner_unweighted);
+    let res_nest = p_nest
+        .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut outer_weighted)
+        .unwrap();
+    assert_close_f32(res_nest.expected_return, 7.0, 1e-3, 1e-4, "mixed nested weighted+unweighted bonus");
+
+    // Reverse nesting: weighted inner = 10.0 + unweighted outer = 2.0 at S_H = 0.5 => 7.0.
+    let inner_weighted = ValueBootstrappedScorer::new(&const_v_head, 1, 1.0)
+        .unwrap()
+        .with_value_weight(10.0 / v_const)
+        .unwrap()
+        .with_survival_weighting(true);
+    let mut outer_unweighted = ValueBootstrappedScorer::new(&const_v_head, 1, 1.0)
+        .unwrap()
+        .with_value_weight(2.0 / v_const)
+        .unwrap()
+        .with_survival_weighting(false)
+        .with_inner(inner_weighted);
+    let res_nest_rev = p_nest
+        .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut outer_unweighted)
+        .unwrap();
+    assert_close_f32(
+        res_nest_rev.expected_return,
+        7.0,
+        1e-3,
+        1e-4,
+        "reverse nested weighted+unweighted bonus",
+    );
+
+    // 7. Stale scorer after `planner.set_config` changes horizon or discount fails fast before search.
+    let mut stale_scorer = ValueBootstrappedScorer::from_planner_config(&const_v_head, &cfg_nest).unwrap();
+    p_nest.set_config(PlannerConfig::exhaustive(2).with_discount(1.0)).unwrap();
+    assert!(
+        p_nest
+            .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut stale_scorer)
+            .is_err()
+    );
+    p_nest.set_config(PlannerConfig::exhaustive(1).with_discount(0.85)).unwrap();
+    assert!(
+        p_nest
+            .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut stale_scorer)
+            .is_err()
+    );
+}
+
+#[test]
+fn value_head_trainer_multiframe_context_clamps_at_episode_reset_boundary() {
+    // Episode with `DoneFlag::Terminated` on transition 0 (`f0 -> f1`) so state 1 starts a new
+    // episode. With `context_len = 2`, state 1 must pack `[f1, f1]`, never `[f0, f1]`.
+    // Use distinct channel-dominant spatial patterns so GroupNorm preserves strong class signal.
+    let make_pattern = |hot_ch: usize| -> Vec<f32> {
+        let mut f = vec![-0.8f32; 3 * 64];
+        for px in 0..64 {
+            f[hot_ch * 64 + px] = if px % 2 == 0 { 1.0 } else { 0.4 };
+        }
+        f
+    };
+    let f0 = make_pattern(0); // pre-reset (target -5)
+    let f1 = make_pattern(1); // post-reset start (target +5)
+    let f2 = make_pattern(2);
+    let mut frames = Vec::with_capacity(3 * 3 * 64);
+    frames.extend_from_slice(&f0);
+    frames.extend_from_slice(&f1);
+    frames.extend_from_slice(&f2);
+    let ep = ValueEpisode {
+        num_frames: 3,
+        frame_shape: [3, 8, 8],
+        frames,
+        rewards: vec![-5.0, 5.0],
+        dones: vec![DoneFlag::Terminated, DoneFlag::Terminated],
+    };
+    let cfg = ValueHeadTrainConfig::new(
+        WorldValueHeadConfig::new(6)
+            .with_channels(vec![8])
+            .with_hidden_dim(16)
+            .with_groups(4)
+            .with_num_bins(11)
+            .with_max_symlog(5.0),
+        [8, 8],
+    )
+    .with_context_len(2)
+    .with_epochs(40)
+    .with_batch_size(2)
+    .with_td_lambda(0.9, 0.95)
+    .with_lr(1e-2, ValueHeadLrSchedule::Cosine)
+    .with_seed(42);
+
+    let mut trainer = ValueHeadTrainer::from_episodes(cfg, vec![ep]).unwrap();
+    trainer.train().unwrap();
+    let head = trainer.into_model();
+    let mut post_buf = Vec::with_capacity(6 * 64);
+    post_buf.extend_from_slice(&f1);
+    post_buf.extend_from_slice(&f1);
+    let mut pre_buf = Vec::with_capacity(6 * 64);
+    pre_buf.extend_from_slice(&f0);
+    pre_buf.extend_from_slice(&f0);
+    let post_reset_ctx = Tensor::from_vec(post_buf, [1, 6, 8, 8]).unwrap();
+    let pre_reset_ctx = Tensor::from_vec(pre_buf, [1, 6, 8, 8]).unwrap();
+    let v_post = head.predict_value(&post_reset_ctx).unwrap().to_vec::<f32>().unwrap()[0];
+    let v_pre = head.predict_value(&pre_reset_ctx).unwrap().to_vec::<f32>().unwrap()[0];
+    assert!(
+        v_post > 2.5 && v_pre < -2.5,
+        "post-reset state 1 must pack [f1, f1] (target +5) and pre-reset [f0, f0] (target -5); got v_post={v_post}, v_pre={v_pre}"
+    );
 }
 
 #[test]

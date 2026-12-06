@@ -51,12 +51,12 @@ pub struct StepScore {
     pub done_probs: Vec<f64>,
     /// Per-branch continuation probabilities `1 - done_prob` in `[0.0, 1.0]` (`len == active_branches`).
     pub alive_probs: Vec<f64>,
-    /// Optional per-branch terminal bootstrap contribution (`discount * value_weight * V(s_H)`) in
-    /// `f64`, accumulated at `gamma^rollout_step` (weighted by cumulative survival `S_{rollout_step + 1}`
-    /// when `terminal_survival_weighting` is `true`, or `1.0` when `false`).
-    pub terminal_bonus: Option<Vec<f64>>,
-    /// Whether `terminal_bonus` is multiplied by full cumulative survival `S_{rollout_step + 1}`.
-    pub terminal_survival_weighting: bool,
+    /// Optional per-branch terminal contribution (`discount * value_weight * V(s_H)`) in `f64`,
+    /// accumulated at `gamma^rollout_step * S_{rollout_step + 1}`.
+    pub terminal_bonus_survival_weighted: Option<Vec<f64>>,
+    /// Optional per-branch unweighted terminal contribution (`discount * value_weight * V(s_H)`) in
+    /// `f64`, accumulated at `gamma^rollout_step`.
+    pub terminal_bonus_unweighted: Option<Vec<f64>>,
 }
 
 /// Optional custom per-step scoring hook for [`super::WorldPlanner`].
@@ -72,12 +72,14 @@ pub trait BranchScorer {
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)>;
 
     /// Optional pre-flight check invoked by [`super::WorldPlanner`] before starting a rollout
-    /// search so channel or device mismatches fail fast without wasting ODE steps.
+    /// search so channel, device, horizon, or discount mismatches fail fast without wasting ODE
+    /// steps.
     fn validate_for_rollout(
         &self,
         _latent_channels: usize,
         _context_len: usize,
         _device: Device,
+        _config: &PlannerConfig,
     ) -> Result<()> {
         Ok(())
     }
@@ -111,8 +113,8 @@ pub trait BranchScorer {
             rewards,
             done_probs,
             alive_probs,
-            terminal_bonus: None,
-            terminal_survival_weighting: true,
+            terminal_bonus_survival_weighted: None,
+            terminal_bonus_unweighted: None,
         })
     }
 }
@@ -214,7 +216,7 @@ impl TrajectoryAccumulator {
         let done_f64: Vec<f64> = done_probs.iter().map(|&d| f64::from(d)).collect();
         let alive_f64: Vec<f64> =
             done_f64.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
-        self.accumulate_f64_full(rollout_step, &rew_f64, &done_f64, &alive_f64, None, self.survival_weighting)
+        self.accumulate_f64_full(rollout_step, &rew_f64, &done_f64, &alive_f64, None, None)
     }
 
     fn accumulate_f64_full(
@@ -223,14 +225,15 @@ impl TrajectoryAccumulator {
         rewards: &[f64],
         done_probs: &[f64],
         alive_probs: &[f64],
-        terminal_bonus: Option<&[f64]>,
-        terminal_survival_weighting: bool,
+        terminal_bonus_survival_weighted: Option<&[f64]>,
+        terminal_bonus_unweighted: Option<&[f64]>,
     ) -> Result<()> {
         let n = self.returns.len();
         if rewards.len() != n
             || done_probs.len() != n
             || alive_probs.len() != n
-            || terminal_bonus.is_some_and(|tb| tb.len() != n)
+            || terminal_bonus_survival_weighted.is_some_and(|tb| tb.len() != n)
+            || terminal_bonus_unweighted.is_some_and(|tb| tb.len() != n)
         {
             return Err(WorldError::Invalid(format!(
                 "TrajectoryAccumulator: expected {n} rewards, done_probs, and alive_probs, got {}, {}, and {}",
@@ -260,19 +263,25 @@ impl TrajectoryAccumulator {
             } else {
                 r - self.terminal_penalty * d
             };
-            let term_val = match terminal_bonus {
-                Some(tb) => {
-                    let bonus = tb[b];
-                    if !bonus.is_finite() {
-                        return Err(WorldError::Invalid(format!(
-                            "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite terminal bonus ({bonus})"
-                        )));
-                    }
-                    let tw = if terminal_survival_weighting { next_surv } else { 1.0 };
-                    tw * bonus
+            let mut term_val = 0.0f64;
+            if let Some(tb) = terminal_bonus_survival_weighted {
+                let bonus = tb[b];
+                if !bonus.is_finite() {
+                    return Err(WorldError::Invalid(format!(
+                        "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite survival-weighted terminal bonus ({bonus})"
+                    )));
                 }
-                None => 0.0,
-            };
+                term_val += next_surv * bonus;
+            }
+            if let Some(tb) = terminal_bonus_unweighted {
+                let bonus = tb[b];
+                if !bonus.is_finite() {
+                    return Err(WorldError::Invalid(format!(
+                        "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite unweighted terminal bonus ({bonus})"
+                    )));
+                }
+                term_val += bonus;
+            }
             let next_ret = self.returns[b] + gamma_t * step_val + gamma_t * term_val;
             if !next_ret.is_finite() {
                 return Err(WorldError::Invalid(format!(
@@ -362,8 +371,8 @@ impl TrajectoryAccumulator {
                 &scored.rewards,
                 &scored.done_probs,
                 &scored.alive_probs,
-                scored.terminal_bonus.as_deref(),
-                scored.terminal_survival_weighting,
+                scored.terminal_bonus_survival_weighted.as_deref(),
+                scored.terminal_bonus_unweighted.as_deref(),
             )
         } else {
             let rew_f64: Vec<f64> = scores.rewards.iter().map(|&r| f64::from(r)).collect();
@@ -373,7 +382,7 @@ impl TrajectoryAccumulator {
                 &scores.done_probs_f64,
                 &scores.alive_probs_f64,
                 None,
-                self.survival_weighting,
+                None,
             )
         }
     }

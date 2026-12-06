@@ -15,10 +15,16 @@ enum InnerScorer<'a> {
 }
 
 impl InnerScorer<'_> {
-    fn validate_for_rollout(&self, latent_channels: usize, context_len: usize, device: Device) -> Result<()> {
+    fn validate_for_rollout(
+        &self,
+        latent_channels: usize,
+        context_len: usize,
+        device: Device,
+        config: &PlannerConfig,
+    ) -> Result<()> {
         match self {
-            Self::Owned(s) => s.validate_for_rollout(latent_channels, context_len, device),
-            Self::Borrowed(s) => s.validate_for_rollout(latent_channels, context_len, device),
+            Self::Owned(s) => s.validate_for_rollout(latent_channels, context_len, device, config),
+            Self::Borrowed(s) => s.validate_for_rollout(latent_channels, context_len, device, config),
         }
     }
 
@@ -185,8 +191,9 @@ impl<'a> ValueBootstrappedScorer<'a> {
         }
         let need_c = self.value_head.config().in_channels;
         if let Some(post_ctx) = post_context {
+            let (_, frame_c, _, _) = ctx.step.raw_latents.dims4()?;
             let (ctx_b, ctx_c, _, _) = post_ctx.dims4()?;
-            if ctx_b >= active && need_c <= ctx_c {
+            if ctx_b >= active && frame_c > 0 && need_c.is_multiple_of(frame_c) && need_c <= ctx_c {
                 let active_ctx =
                     if active == ctx_b { post_ctx.clone() } else { post_ctx.narrow(0, 0, active)? };
                 return Ok(if need_c == ctx_c {
@@ -234,9 +241,33 @@ impl<'a> ValueBootstrappedScorer<'a> {
 }
 
 impl BranchScorer for ValueBootstrappedScorer<'_> {
-    fn validate_for_rollout(&self, latent_channels: usize, context_len: usize, device: Device) -> Result<()> {
+    fn validate_for_rollout(
+        &self,
+        latent_channels: usize,
+        context_len: usize,
+        device: Device,
+        config: &PlannerConfig,
+    ) -> Result<()> {
         if let Some(ref inner) = self.inner {
-            inner.validate_for_rollout(latent_channels, context_len, device)?;
+            inner.validate_for_rollout(latent_channels, context_len, device, config)?;
+        }
+        let expected_steps = config.horizon.checked_mul(config.action_repeat).ok_or_else(|| {
+            WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: planner horizon ({}) * action_repeat ({}) overflows usize",
+                config.horizon, config.action_repeat
+            ))
+        })?;
+        if self.terminal_horizon_steps != expected_steps {
+            return Err(WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: terminal_horizon_steps ({}) != active planner horizon * action_repeat ({expected_steps})",
+                self.terminal_horizon_steps
+            )));
+        }
+        if (self.discount - config.discount).abs() > 1e-6 {
+            return Err(WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: discount ({}) != active planner discount ({})",
+                self.discount, config.discount
+            )));
         }
         let need_c = self.value_head.config().in_channels;
         let max_c = latent_channels.saturating_mul(context_len);
@@ -352,8 +383,8 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
                     rewards: ctx.model_rewards.iter().map(|&r| f64::from(r)).collect(),
                     done_probs: model_done_probs_f64.to_vec(),
                     alive_probs: model_alive_probs_f64.to_vec(),
-                    terminal_bonus: None,
-                    terminal_survival_weighting: self.survival_weighting,
+                    terminal_bonus_survival_weighted: None,
+                    terminal_bonus_unweighted: None,
                 }
             }
         };
@@ -368,8 +399,13 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         let vals = self.evaluate_terminal_values(ctx, post_context)?;
         let scale = f64::from(self.discount) * f64::from(self.value_weight);
         let bonus: Vec<f64> = vals.iter().map(|&v| scale * f64::from(v)).collect();
-        match base.terminal_bonus {
-            Some(ref mut prev) => {
+        let target_slot = if self.survival_weighting {
+            &mut base.terminal_bonus_survival_weighted
+        } else {
+            &mut base.terminal_bonus_unweighted
+        };
+        match target_slot {
+            Some(prev) => {
                 if prev.len() != active {
                     return Err(WorldError::Invalid(format!(
                         "ValueBootstrappedScorer: inner terminal_bonus len ({}) != active_branches ({active})",
@@ -381,8 +417,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
                 }
             }
             None => {
-                base.terminal_bonus = Some(bonus);
-                base.terminal_survival_weighting = self.survival_weighting;
+                *target_slot = Some(bonus);
             }
         }
         Ok(base)

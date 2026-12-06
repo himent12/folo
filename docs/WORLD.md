@@ -364,12 +364,14 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     penalty) using a slow EMA target critic (`target_ema_decay = 0.98`), AdamW, cosine/constant LR,
     and optional `F16` AMP over any `WorldDataset` (with optional `SpatialCodec`) or `LatentEpisodeCache`.
   - `ValueBootstrappedScorer` (`wasm32`-clean `BranchScorer`) wraps model heads or an inner scorer
-    and, on the final rollout step `H - 1` (`rollout_step + 1 == horizon * action_repeat`), evaluates
-    `value_head.predict_value` on active `raw_latents` under `no_grad()` and adds
-    `gamma * (1 - done_prob) * value_weight * V(s_H)` to that step's reward so `TrajectoryAccumulator`
-    ranks every branch by the exact survival-discounted bootstrapped return
-    `sum_{t=0}^{H-1} gamma^t * (S_t * r_t - terminal_penalty * S_t * d_t) + gamma^H * S_H * value_weight * V(s_H)`
-    across `Exhaustive`, `BeamSearch`, `Cem`, and `Mppi`.
+    and, on the final rollout step `H - 1` (`rollout_step + 1 == horizon * action_repeat`), slices
+    the trailing `in_channels` from the post-step clamped rollout context (supporting both
+    single-frame and multi-frame `context_len <= world_context_len` critics), evaluates
+    `value_head.predict_value` under `no_grad()`, and accumulates the terminal contribution
+    separately in `f64` (`gamma^H * S_H * value_weight * V(s_H)` when `survival_weighting = true`,
+    or unweighted `gamma^H * value_weight * V(s_H)` when `survival_weighting = false`, preserving
+    full `f64` survival probabilities without `f32` cancellation) across `Exhaustive`, `BeamSearch`,
+    `Cem`, and `Mppi`.
 
 ## `.folo` world format (`TaskKind::World`)
 
