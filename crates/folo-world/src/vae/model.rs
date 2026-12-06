@@ -2,7 +2,7 @@
 //! [`crate::SpatialCodec`].
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Upsample};
 
 use super::config::{VaeUpsample, WorldVaeConfig};
@@ -42,9 +42,9 @@ impl VaeResBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.norm1.forward(x)?.gelu()?;
+        let h = self.norm1.forward_act(x, NormAct::Gelu)?;
         let h = self.conv1.forward(&h)?;
-        let h = self.norm2.forward(&h)?.gelu()?;
+        let h = self.norm2.forward_act(&h, NormAct::Gelu)?;
         let h = self.conv2.forward(&h)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,
@@ -258,7 +258,7 @@ impl WorldVae {
             h = blk.forward(&h)?;
         }
         h = self.enc_mid.forward(&h)?;
-        h = self.enc_norm.forward(&h)?.gelu()?;
+        h = self.enc_norm.forward_act(&h, NormAct::Gelu)?;
         let stats = self.enc_out.forward(&h)?;
 
         let c_z = self.config.latent_channels;
@@ -303,7 +303,7 @@ impl WorldVae {
         for up in &self.dec_up {
             h = up.forward(&h)?;
         }
-        h = self.dec_norm.forward(&h)?.gelu()?;
+        h = self.dec_norm.forward_act(&h, NormAct::Gelu)?;
         let rgb_neg1_1 = self.dec_out.forward(&h)?.tanh()?;
         Ok(rgb_neg1_1.add_scalar(1.0)?.mul_scalar(0.5)?)
     }

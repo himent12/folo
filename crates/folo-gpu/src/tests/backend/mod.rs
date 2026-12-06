@@ -11,6 +11,7 @@ mod conv_cat;
 mod elementwise;
 mod fixtures;
 mod group_norm;
+mod group_norm_film_act;
 mod index;
 mod matmul;
 mod norm;

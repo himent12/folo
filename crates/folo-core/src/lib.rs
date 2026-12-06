@@ -63,7 +63,8 @@ pub mod testing;
 pub use autocast::{AutocastGuard, autocast, autocast_dtype, with_autocast};
 pub use autograd::{Grads, NoGradGuard, enable_grad, is_grad_enabled, no_grad, with_grad, with_no_grad};
 pub use backend::{
-    BinaryOp, ClassSites, Conv2dParams, DetectDecode, LetterboxImage, Pool2dParams, ReduceOp, UnaryOp,
+    BinaryOp, ClassSites, Conv2dParams, DetectDecode, LetterboxImage, NormAct, Pool2dParams, ReduceOp,
+    UnaryOp,
 };
 pub use checkpoint::checkpoint;
 pub use device::Device;

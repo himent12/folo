@@ -117,6 +117,19 @@ pub enum ReduceOp {
     ArgMin,
 }
 
+/// Fused post-normalisation activation for [`crate::Tensor::group_norm_act`] and
+/// [`crate::Tensor::group_norm_film_act`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NormAct {
+    /// Identity (no activation).
+    #[default]
+    None,
+    /// Gaussian error linear unit (tanh approximation, matching [`crate::Tensor::gelu`]).
+    Gelu,
+    /// Sigmoid linear unit `x * sigmoid(x)` (matching [`crate::Tensor::silu`]).
+    Silu,
+}
+
 fn out_axis(i: usize, k: usize, s: usize, p: usize, d: usize) -> Option<usize> {
     let eff = d.checked_mul(k.checked_sub(1)?)?.checked_add(1)?;
     i.checked_add(p.checked_mul(2)?)?.checked_sub(eff).map(|v| v / s + 1)

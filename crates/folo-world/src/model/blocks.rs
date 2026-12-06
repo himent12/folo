@@ -3,7 +3,7 @@
 //! symlog reward & done head ([`RewardDoneHead`]).
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
+use folo_core::{DType, NormAct, Tensor};
 use folo_nn::{
     Conv2d, Conv2dConfig, Embedding, FiLM, Forward, GroupNorm, Linear, Module, MultiHeadAttention,
     MultiHeadAttentionConfig, RoPE2d, SinusoidalTimeEmbedding,
@@ -415,11 +415,11 @@ impl AdaGnResBlock {
 
     /// Run forward pass on `x` (`[B, in_ch, H, W]`) conditioned on `cond` (`[B, cond_dim]`).
     pub fn forward(&self, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
-        let h = self.norm1.forward(x)?.gelu()?;
+        let h = self.norm1.forward_act(x, NormAct::Gelu)?;
         let h = self.conv1.forward(&h)?;
-        let h = self.norm2.forward(&h)?;
-        let h = self.film.modulate_4d(&h, cond)?;
-        let h = self.conv2.forward(&h.gelu()?)?;
+        let (scale, shift) = self.film.project(cond)?;
+        let h = self.norm2.forward_film_act(&h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+        let h = self.conv2.forward(&h)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,
             None => x.clone(),

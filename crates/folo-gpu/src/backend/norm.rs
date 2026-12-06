@@ -1,7 +1,7 @@
 //! Fused `LayerNorm`, `RMSNorm`, `GroupNorm`, `softmax_backward`, `reduce_var`, `BatchNorm`, and
 //! `upsample_nearest2d_backward` hooks for [`GpuBackend`].
 
-use folo_core::backend::{Backend, RunningUpdate, UnaryOp, View};
+use folo_core::backend::{Backend, NormAct, RunningUpdate, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Result, Storage};
 
 use super::GpuBackend;
@@ -156,6 +156,50 @@ fn dense_param<'a>(
     view: &Option<View<'_>>,
 ) -> Option<(&'a wgpu::Buffer, crate::DType)> {
     dense.as_ref().zip(view.as_ref()).map(|(d, v)| (d.raw(), kdt(v.storage.dtype())))
+}
+
+fn gn_act(act: NormAct) -> group_norm::GroupNormAct {
+    match act {
+        NormAct::None => group_norm::GroupNormAct::None,
+        NormAct::Gelu => group_norm::GroupNormAct::Gelu,
+        NormAct::Silu => group_norm::GroupNormAct::Silu,
+    }
+}
+
+fn check_film_param(
+    backend: &GpuBackend,
+    p: &View<'_>,
+    x_dtype: CoreDType,
+    n: usize,
+    c: usize,
+    op: &'static str,
+) -> Result<()> {
+    backend.buf(p)?;
+    let pdt = p.storage.dtype();
+    match pdt {
+        CoreDType::F32 => {}
+        CoreDType::F16 if x_dtype == CoreDType::F16 && backend.computes_f16() => {}
+        CoreDType::F16 => return Err(Error::DTypeMismatch { op, expected: CoreDType::F32, got: pdt }),
+        _ => return Err(Error::UnsupportedDType { op, dtype: pdt }),
+    }
+    backend.check_fits(p, op)?;
+    let dims = p.shape().dims();
+    if dims != [n, c] && dims != [n, c, 1, 1] {
+        return Err(Error::ShapeMismatch { op, lhs: folo_core::Shape::new(&[n, c]), rhs: p.shape().clone() });
+    }
+    Ok(())
+}
+
+fn film_buf<'a>(
+    prepared: &'a Option<(Dense<'a>, usize, usize)>,
+    view: &Option<View<'_>>,
+) -> Option<group_norm::FilmBuf<'a>> {
+    prepared.as_ref().zip(view.as_ref()).map(|((d, offset, row_stride), v)| group_norm::FilmBuf {
+        buf: d.raw(),
+        dtype: kdt(v.storage.dtype()),
+        offset: *offset,
+        row_stride: *row_stride,
+    })
 }
 
 impl GpuBackend {
@@ -408,6 +452,193 @@ impl GpuBackend {
             dw.map(|b| self.wrap(CoreDType::F32, c, b)),
             db.map(|b| self.wrap(CoreDType::F32, c, b)),
         ))
+    }
+
+    fn film_view<'a>(&self, v: &'a View<'a>, n: usize, c: usize) -> Result<(Dense<'a>, usize, usize)> {
+        if n == 0 {
+            return Ok((Dense::Borrowed(self.buf(v)?), 0, c));
+        }
+        let st = v.layout.strides();
+        let (s_n, s_c) = (st[0], st[1]);
+        let off = v.layout.offset();
+        let row_stride = if n > 1 { s_n } else { 0 };
+        let span =
+            (n - 1).checked_mul(row_stride).and_then(|s| s.checked_add(c)).and_then(|s| s.checked_add(off));
+        if (c == 1 || s_c == 1) && span.is_some_and(|s| s < (1usize << 31)) {
+            return Ok((Dense::Borrowed(self.buf(v)?), off, row_stride));
+        }
+        Ok((self.dense(v)?, 0, c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_group_norm_film_act_fwd(
+        &self,
+        x: View<'_>,
+        num_groups: usize,
+        weight: Option<View<'_>>,
+        bias: Option<View<'_>>,
+        film_scale: Option<View<'_>>,
+        film_shift: Option<View<'_>>,
+        eps: f32,
+        act: NormAct,
+    ) -> Result<(Storage, Storage)> {
+        let op = "group_norm_film_act";
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(Error::InvalidArgument {
+                op,
+                msg: format!("eps must be finite and >= 0 (got {eps})"),
+            });
+        }
+        let (n, c, hw, dtype) =
+            check_group_norm_views(self, &x, num_groups, &[weight.as_ref(), bias.as_ref()], op)?;
+        for fp in [film_scale.as_ref(), film_shift.as_ref()].into_iter().flatten() {
+            check_film_param(self, fp, dtype, n, c, op)?;
+        }
+        let has_film = film_scale.is_some() || film_shift.is_some();
+        let need_slots = if has_film { 7 } else { 5 };
+        if self.ctx.caps().max_storage_buffers < need_slots {
+            return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
+        }
+        let _p = profile::scope(|| {
+            format!("gn_film_act_fwd {n}x{c}x{hw} g={num_groups} {act:?} film={has_film} {dtype:?}")
+        });
+        let len = x.layout.numel();
+        let stats_len = n.checked_mul(num_groups).and_then(|ng| ng.checked_mul(3)).ok_or_else(|| {
+            Error::InvalidShape { op, shape: x.shape().clone(), msg: "stats size overflow".into() }
+        })?;
+        let (y, stats) = (self.alloc(dtype, len)?, self.alloc(CoreDType::F32, stats_len)?);
+        if len > 0 {
+            let (xd, wd, bd) = (self.dense(&x)?, self.dense_opt(&weight)?, self.dense_opt(&bias)?);
+            let fsd = film_scale.as_ref().map(|v| self.film_view(v, n, c)).transpose()?;
+            let fbd = film_shift.as_ref().map(|v| self.film_view(v, n, c)).transpose()?;
+            group_norm::group_norm_film_act_forward(
+                &self.ctx,
+                xd.raw(),
+                dense_param(&wd, &weight),
+                dense_param(&bd, &bias),
+                film_buf(&fsd, &film_scale),
+                film_buf(&fbd, &film_shift),
+                y.raw(),
+                stats.raw(),
+                n,
+                c,
+                hw,
+                num_groups,
+                eps,
+                gn_act(act),
+                kdt(dtype),
+            )
+            .core()?;
+        }
+        Ok((self.wrap(dtype, len, y), self.wrap(CoreDType::F32, stats_len, stats)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_group_norm_film_act_bwd(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        num_groups: usize,
+        weight: Option<View<'_>>,
+        bias: Option<View<'_>>,
+        film_scale: Option<View<'_>>,
+        film_shift: Option<View<'_>>,
+        stats: View<'_>,
+        act: NormAct,
+        need: [bool; 5],
+    ) -> Result<[Option<Storage>; 5]> {
+        let op = "group_norm_film_act_backward";
+        let (n, c, hw, dtype) =
+            check_group_norm_views(self, &x, num_groups, &[weight.as_ref(), bias.as_ref()], op)?;
+        for fp in [film_scale.as_ref(), film_shift.as_ref()].into_iter().flatten() {
+            check_film_param(self, fp, dtype, n, c, op)?;
+        }
+        self.buf(&grad)?;
+        if grad.storage.dtype() != dtype {
+            return Err(Error::DTypeMismatch { op, expected: dtype, got: grad.storage.dtype() });
+        }
+        self.check_fits(&grad, op)?;
+        if grad.shape() != x.shape() {
+            return Err(Error::ShapeMismatch { op, lhs: x.shape().clone(), rhs: grad.shape().clone() });
+        }
+        let ng = n * num_groups;
+        let stats_len = ng.checked_mul(3).ok_or_else(|| Error::InvalidShape {
+            op,
+            shape: stats.shape().clone(),
+            msg: "stats size overflow".into(),
+        })?;
+        self.buf(&stats)?;
+        require_f32(&stats, op)?;
+        self.check_fits(&stats, op)?;
+        if stats.layout.numel() != stats_len {
+            return Err(Error::InvalidShape {
+                op,
+                shape: stats.shape().clone(),
+                msg: "stats length mismatch".into(),
+            });
+        }
+        let [need_x, need_w, need_b, need_fs, need_fb] = need;
+        let has_film = film_scale.is_some() || film_shift.is_some() || need_fs || need_fb;
+        let need_slots = if has_film {
+            8
+        } else if act != NormAct::None {
+            7
+        } else {
+            5
+        };
+        if self.ctx.caps().max_storage_buffers < need_slots {
+            return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
+        }
+        let _p = profile::scope(|| {
+            format!("gn_film_act_bwd {n}x{c}x{hw} g={num_groups} {act:?} film={has_film} {dtype:?}")
+        });
+        let len = x.layout.numel();
+        let nc = n * c;
+        let dx = need_x.then(|| self.alloc(dtype, len)).transpose()?;
+        let dw = need_w.then(|| self.alloc(CoreDType::F32, c)).transpose()?;
+        let db = need_b.then(|| self.alloc(CoreDType::F32, c)).transpose()?;
+        let dfs = need_fs.then(|| self.alloc(CoreDType::F32, nc)).transpose()?;
+        let dfb = need_fb.then(|| self.alloc(CoreDType::F32, nc)).transpose()?;
+        if need.iter().any(|&v| v) {
+            let (xd, gd, sd, wd, bd) = (
+                self.dense(&x)?,
+                self.dense(&grad)?,
+                self.dense(&stats)?,
+                self.dense_opt(&weight)?,
+                self.dense_opt(&bias)?,
+            );
+            let fsd = film_scale.as_ref().map(|v| self.film_view(v, n, c)).transpose()?;
+            let fbd = film_shift.as_ref().map(|v| self.film_view(v, n, c)).transpose()?;
+            group_norm::group_norm_film_act_backward(
+                &self.ctx,
+                xd.raw(),
+                gd.raw(),
+                dense_param(&wd, &weight),
+                dense_param(&bd, &bias),
+                film_buf(&fsd, &film_scale),
+                film_buf(&fbd, &film_shift),
+                sd.raw(),
+                dx.as_ref().map(|b| b.raw()),
+                dw.as_ref().map(|b| b.raw()),
+                db.as_ref().map(|b| b.raw()),
+                dfs.as_ref().map(|b| b.raw()),
+                dfb.as_ref().map(|b| b.raw()),
+                n,
+                c,
+                hw,
+                num_groups,
+                gn_act(act),
+                kdt(dtype),
+            )
+            .core()?;
+        }
+        Ok([
+            dx.map(|b| self.wrap(dtype, len, b)),
+            dw.map(|b| self.wrap(CoreDType::F32, c, b)),
+            db.map(|b| self.wrap(CoreDType::F32, c, b)),
+            dfs.map(|b| self.wrap(CoreDType::F32, nc, b)),
+            dfb.map(|b| self.wrap(CoreDType::F32, nc, b)),
+        ])
     }
 
     pub(super) fn run_softmax_backward(

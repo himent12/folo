@@ -1,6 +1,6 @@
 //! Group, layer, and RMS normalisation modules ([`GroupNorm`], [`LayerNorm`], [`RmsNorm`]).
 
-use folo_core::Tensor;
+use folo_core::{DType, NormAct, Tensor};
 
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
@@ -135,6 +135,50 @@ impl GroupNorm {
     /// True if learnable affine parameters are present.
     pub fn is_affine(&self) -> bool {
         self.weight.is_some() || self.bias.is_some()
+    }
+
+    /// Run GroupNorm followed by fused activation (`None`, `Gelu`, or `Silu`).
+    pub fn forward_act(&self, x: &Tensor, act: NormAct) -> Result<Tensor> {
+        self.forward_film_act(x, None, None, act)
+    }
+
+    /// Run GroupNorm followed by fused FiLM modulation `(1 + scale) * y + shift` and activation
+    /// (`None`, `Gelu`, or `Silu`) in a single GPU dispatch.
+    pub fn forward_film_act(
+        &self,
+        x: &Tensor,
+        film_scale: Option<&Tensor>,
+        film_shift: Option<&Tensor>,
+        act: NormAct,
+    ) -> Result<Tensor> {
+        let (_, c, _, _) = x
+            .dims4()
+            .map_err(|_| Error::Invalid(format!("GroupNorm: expected NCHW input, got {:?}", x.dims())))?;
+        if c != self.num_channels {
+            return Err(Error::Invalid(format!(
+                "GroupNorm: input has {c} channels, expected {}",
+                self.num_channels
+            )));
+        }
+        let align_film = |p: Option<&Tensor>| -> Result<Option<Tensor>> {
+            let Some(t) = p else { return Ok(None) };
+            if x.dtype() == DType::F32 && t.dtype() == DType::F16 {
+                Ok(Some(t.to_dtype(DType::F32)?))
+            } else {
+                Ok(Some(t.clone()))
+            }
+        };
+        let fs = align_film(film_scale)?;
+        let fb = align_film(film_shift)?;
+        Ok(x.group_norm_film_act(
+            self.num_groups,
+            self.weight.as_ref(),
+            self.bias.as_ref(),
+            fs.as_ref(),
+            fb.as_ref(),
+            self.eps as f32,
+            act,
+        )?)
     }
 }
 

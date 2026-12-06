@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, is_grad_enabled};
+use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, Upsample, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
@@ -440,8 +440,8 @@ impl WorldModel for FlowWorldModel {
             }
         }
 
-        let feat = self.out_norm.forward(&feat)?;
-        let feat = self.out_film.modulate_4d(&feat, &cond)?.gelu()?;
+        let (scale, shift) = self.out_film.project(&cond)?;
+        let feat = self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?;
         let (reward, done_logits) = match &self.reward_done_head {
             Some(head) => {
                 let out_tap = (self.format_spec >= crate::io::WORLD_FORMAT_SPEC).then_some(&feat);

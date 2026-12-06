@@ -3,17 +3,17 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Split;
 use folo_data::world::{
     Action, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind,
     ScriptedPolicy, create_env,
 };
-use folo_nn::Module;
+use folo_nn::{Forward, Module};
 use folo_world::{
-    FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig,
-    WorldActionConfig, WorldModel, WorldModelConfig, WorldOptimizerChoice, WorldScale, WorldTrainConfig,
-    WorldTrainer,
+    AdaGnResBlock, FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine,
+    SampleConfig, SpatialCodec, WorldActionConfig, WorldModel, WorldModelConfig, WorldOptimizerChoice,
+    WorldScale, WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
 };
 
 fn gpu() -> Option<Device> {
@@ -276,4 +276,151 @@ fn gpu_amp_training_step() {
     assert_eq!(sum.epochs_completed, 1);
     assert!(sum.final_train_loss.total.is_finite(), "AMP loss non-finite: {:?}", sum.final_train_loss);
     assert!(sum.steps_completed >= 1);
+}
+
+#[test]
+fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
+    let Some(dev) = gpu() else { return };
+    let mut rng = Rng::seed(2027);
+    let dtypes: &[DType] =
+        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
+
+    // 1. AdaGnResBlock fused GPU forward + backward matches explicit unfused GroupNorm -> FiLM -> GELU.
+    for &dt in dtypes {
+        let mut blk = AdaGnResBlock::new(16, 24, 32, 8, &mut Rng::seed(71)).unwrap();
+        {
+            let _g = no_grad();
+            for (name, p) in blk.named_parameters() {
+                if name.contains("film.proj.") {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
+                }
+            }
+        }
+        let blk_ref = AdaGnResBlock::new(16, 24, 32, 8, &mut Rng::seed(72)).unwrap();
+        {
+            let _g = no_grad();
+            for (d, s) in blk_ref.named_tensors().iter().zip(blk.named_tensors()) {
+                d.tensor.copy_from(&s.tensor).unwrap();
+            }
+        }
+        if dt != DType::F32 {
+            blk.to_dtype(dt).unwrap();
+        }
+        blk.to_device(dev).unwrap();
+
+        let x_cpu = Tensor::randn([2, 16, 8, 8], 0.0, 0.7, &mut rng).requires_grad_();
+        let c_cpu = Tensor::randn([2, 32], 0.0, 0.7, &mut rng).requires_grad_();
+        let go_cpu = Tensor::randn([2, 24, 8, 8], 0.0, 0.5, &mut rng);
+
+        // Explicit unfused reference on CPU (F32).
+        let h = blk_ref.norm1.forward(&x_cpu).unwrap().gelu().unwrap();
+        let h = blk_ref.conv1.forward(&h).unwrap();
+        let h = blk_ref.norm2.forward(&h).unwrap();
+        let h = blk_ref.film.modulate_4d(&h, &c_cpu).unwrap().gelu().unwrap();
+        let h = blk_ref.conv2.forward(&h).unwrap();
+        let skip = blk_ref.skip.as_ref().unwrap().forward(&x_cpu).unwrap();
+        let y_ref = h.add(&skip).unwrap();
+        let g_ref = y_ref.backward_with(&go_cpu).unwrap();
+
+        let x_gpu = x_cpu.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let c_gpu = c_cpu.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let go_gpu = go_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let y_gpu = blk.forward(&x_gpu, &c_gpu).unwrap();
+        assert_eq!(y_gpu.dtype(), dt);
+        let (atol, rtol) = if dt == DType::F16 { (3e-2, 3e-2) } else { (2e-3, 2e-3) };
+        assert_close(&y_gpu.to_dtype(DType::F32).unwrap(), &y_ref, atol, rtol, &format!("adagn fwd {dt}"));
+
+        let g_gpu = y_gpu.backward_with(&go_gpu).unwrap();
+        let (gatol, grtol) = if dt == DType::F16 { (6e-2, 5e-2) } else { (3e-3, 3e-3) };
+        assert_close(
+            &g_gpu.get(&x_gpu).unwrap().to_dtype(DType::F32).unwrap(),
+            g_ref.get(&x_cpu).unwrap(),
+            gatol,
+            grtol,
+            &format!("adagn dx {dt}"),
+        );
+        assert_close(
+            &g_gpu.get(&c_gpu).unwrap().to_dtype(DType::F32).unwrap(),
+            g_ref.get(&c_cpu).unwrap(),
+            gatol,
+            grtol,
+            &format!("adagn dcond {dt}"),
+        );
+        for ((name, pr), (_, pg)) in blk_ref.named_parameters().into_iter().zip(blk.named_parameters()) {
+            assert_close(
+                &g_gpu.get(&pg).unwrap().to_dtype(DType::F32).unwrap(),
+                g_ref.get(&pr).unwrap(),
+                gatol,
+                grtol,
+                &format!("adagn grad {name} {dt}"),
+            );
+        }
+    }
+
+    // 2. WorldVae GPU fused encode + decode forward & backward parity against CPU reference (F32 & F16).
+    let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
+    let cpu_vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(81)).unwrap();
+    for &dt in dtypes {
+        let mut gpu_vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(82)).unwrap();
+        {
+            let _g = no_grad();
+            for (d, s) in gpu_vae.named_tensors().iter().zip(cpu_vae.named_tensors()) {
+                d.tensor.copy_from(&s.tensor).unwrap();
+            }
+        }
+        if dt != DType::F32 {
+            gpu_vae.to_dtype(dt).unwrap();
+        }
+        gpu_vae.to_device(dev).unwrap();
+
+        let img_cpu = Tensor::rand_uniform([2, 3, 16, 16], 0.0, 1.0, &mut rng).requires_grad_();
+        let (mu_c, lv_c) = cpu_vae.encode_dist(&img_cpu).unwrap();
+        let dec_c = cpu_vae.decode_unscaled(&mu_c).unwrap();
+        let loss_c = dec_c
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&lv_c.square().unwrap().mean_all().unwrap())
+            .unwrap();
+        let g_c = loss_c.backward().unwrap();
+
+        let img_gpu =
+            img_cpu.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let (mu_g, lv_g) = gpu_vae.encode_dist(&img_gpu).unwrap();
+        let dec_g = gpu_vae.decode_unscaled(&mu_g).unwrap();
+        let (atol, rtol) = if dt == DType::F16 { (3e-2, 3e-2) } else { (2e-3, 2e-3) };
+        assert_close(&mu_g.to_dtype(DType::F32).unwrap(), &mu_c, atol, rtol, &format!("vae mu {dt}"));
+        assert_close(&dec_g.to_dtype(DType::F32).unwrap(), &dec_c, atol, rtol, &format!("vae dec {dt}"));
+
+        let loss_g = dec_g
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&lv_g.square().unwrap().mean_all().unwrap())
+            .unwrap();
+        let g_g = loss_g.backward().unwrap();
+        let (gatol, grtol) = if dt == DType::F16 { (6e-2, 5e-2) } else { (4e-3, 4e-3) };
+        assert_close(
+            &g_g.get(&img_gpu).unwrap().to_dtype(DType::F32).unwrap(),
+            g_c.get(&img_cpu).unwrap(),
+            gatol,
+            grtol,
+            &format!("vae dimg {dt}"),
+        );
+        for ((name, pc), (_, pg)) in cpu_vae.named_parameters().into_iter().zip(gpu_vae.named_parameters()) {
+            assert_close(
+                &g_g.get(&pg).unwrap().to_dtype(DType::F32).unwrap(),
+                g_c.get(&pc).unwrap(),
+                gatol,
+                grtol,
+                &format!("vae grad {name} {dt}"),
+            );
+        }
+        // SpatialCodec::encode / decode roundtrip stays finite.
+        let z = gpu_vae.encode(&img_gpu.detach()).unwrap();
+        let rec = gpu_vae.decode(&z).unwrap();
+        assert_eq!(rec.dims(), &[2, 3, 16, 16]);
+    }
 }
