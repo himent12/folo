@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use folo_api::{WorldEpoch, WorldEvent, WorldLoss, WorldStep};
 use folo_data::world::SequenceBatch;
-use folo_nn::Module;
 use folo_nn::io::BestState;
+use folo_nn::{ModelEma, Module};
 
 use super::{WorldTrainSummary, WorldTrainer};
 use crate::codec::SpatialCodec;
 use crate::error::{Result, WorldError};
 use crate::eval::{WorldEvalConfig, WorldEvaluator};
+use crate::flow::apply_context_noise;
 use crate::model::LatentFlowWorldModel;
 use crate::rollout::RolloutEngine;
 use crate::train::batch::{apply_self_forcing, unpack_batch};
@@ -298,12 +299,14 @@ impl WorldTrainer {
             .streams
             .get_mut("flow")
             .ok_or_else(|| WorldError::Invalid("missing `flow` RNG stream".into()))?;
+        let teacher = self.ema.as_ref().map(ModelEma::module);
 
         let (total_opt, loss, finite) = if self.cfg.bptt_steps > 1 {
             let _amp = self.cfg.amp.then(folo_core::autocast);
             compute_bptt_microbatch(
                 &self.objective,
                 &self.model,
+                teacher,
                 batch,
                 &self.cfg.model,
                 BpttOptions {
@@ -311,6 +314,7 @@ impl WorldTrainer {
                     has_rewards: self.train_has_rewards,
                     has_dones: self.train_has_dones,
                     self_forcing_prob: bptt_self_forcing_prob,
+                    context_noise_std: self.cfg.context_noise_std,
                     device: self.cfg.device,
                 },
                 flow_rng,
@@ -329,10 +333,21 @@ impl WorldTrainer {
             if let Some(ref prev) = sf_prev {
                 ctx = apply_self_forcing(&self.model, &ctx, prev, self.cfg.amp, flow_rng)?;
             }
+            if self.cfg.context_noise_std > 0.0 {
+                ctx = apply_context_noise(
+                    &ctx,
+                    self.cfg.model.context_len,
+                    self.cfg.model.latent_channels,
+                    self.cfg.context_noise_std,
+                    self.cfg.model.latent_space,
+                    flow_rng,
+                )?;
+            }
             let fl = {
                 let _amp = self.cfg.amp.then(folo_core::autocast);
-                self.objective.compute_loss(
+                self.objective.compute_loss_with_teacher(
                     &self.model,
+                    teacher,
                     &x1,
                     &ctx,
                     &act,

@@ -299,6 +299,7 @@ mod tests {
         let (tot_off, _, fin_off) = compute_bptt_microbatch(
             &obj,
             &spy_off,
+            None,
             &batch,
             &pixel_cfg,
             BpttOptions {
@@ -306,6 +307,7 @@ mod tests {
                 has_rewards: false,
                 has_dones: false,
                 self_forcing_prob: 0.0,
+                context_noise_std: 0.0,
                 device: Device::Cpu,
             },
             &mut Rng::seed(10),
@@ -320,6 +322,7 @@ mod tests {
         let (tot_px, _, fin_px) = compute_bptt_microbatch(
             &obj,
             &spy_px,
+            None,
             &batch,
             &pixel_cfg,
             BpttOptions {
@@ -327,6 +330,7 @@ mod tests {
                 has_rewards: false,
                 has_dones: false,
                 self_forcing_prob: 1.0,
+                context_noise_std: 0.0,
                 device: Device::Cpu,
             },
             &mut Rng::seed(10),
@@ -387,6 +391,7 @@ mod tests {
             let (_, _, fin_lat) = compute_bptt_microbatch(
                 &obj,
                 &spy_lat,
+                None,
                 &lat_batch,
                 &lat_cfg,
                 BpttOptions {
@@ -394,6 +399,7 @@ mod tests {
                     has_rewards: false,
                     has_dones: false,
                     self_forcing_prob: 1.0,
+                    context_noise_std: 0.0,
                     device: Device::Cpu,
                 },
                 &mut Rng::seed(12),
@@ -411,6 +417,7 @@ mod tests {
         let (_, _, fin_skip) = compute_bptt_microbatch(
             &obj,
             &spy_skip,
+            None,
             &all_done_batch,
             &pixel_cfg,
             BpttOptions {
@@ -418,6 +425,7 @@ mod tests {
                 has_rewards: false,
                 has_dones: false,
                 self_forcing_prob: 1.0,
+                context_noise_std: 0.0,
                 device: Device::Cpu,
             },
             &mut Rng::seed(15),
@@ -451,6 +459,7 @@ mod tests {
             compute_bptt_microbatch(
                 &obj,
                 &s,
+                None,
                 b,
                 &iso_cfg,
                 BpttOptions {
@@ -458,6 +467,7 @@ mod tests {
                     has_rewards: false,
                     has_dones: false,
                     self_forcing_prob: 1.0,
+                    context_noise_std: 0.0,
                     device: Device::Cpu,
                 },
                 &mut Rng::seed(99),

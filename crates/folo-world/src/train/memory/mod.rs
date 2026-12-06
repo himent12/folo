@@ -13,7 +13,7 @@ use unpack::unpack_batch_step;
 
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
-use crate::flow::{FlowLossTensors, FlowObjective};
+use crate::flow::{FlowLossTensors, FlowObjective, apply_context_noise};
 use crate::model::WorldModel;
 
 /// Per-microbatch options for [`compute_bptt_microbatch`].
@@ -27,6 +27,8 @@ pub(super) struct BpttOptions {
     pub has_dones: bool,
     /// Effective per-lane Self-Forcing probability (`0.0` disables Self-Forcing with zero extra forwards).
     pub self_forcing_prob: f32,
+    /// Diffusion Forcing per-frame context noise standard deviation (`0.0` disables).
+    pub context_noise_std: f32,
     /// Target compute device.
     pub device: Device,
 }
@@ -47,6 +49,7 @@ pub(super) struct BpttOptions {
 pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
     objective: &FlowObjective,
     model: &W,
+    teacher: Option<&W>,
     batch: &SequenceBatch,
     model_cfg: &WorldModelConfig,
     opts: BpttOptions,
@@ -95,10 +98,23 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
 
         let h_in_detached =
             if sf_active && k + 1 < bptt_steps { h.as_ref().map(Tensor::detach) } else { None };
-        let (fl, h_next) = objective.compute_loss_tensors_with_memory(
+        let ctx_in = if opts.context_noise_std > 0.0 {
+            apply_context_noise(
+                &ctx,
+                model_cfg.context_len,
+                model_cfg.latent_channels,
+                opts.context_noise_std,
+                model_cfg.latent_space,
+                flow_rng,
+            )?
+        } else {
+            ctx.clone()
+        };
+        let (fl, h_next) = objective.compute_loss_tensors_with_memory_and_teacher(
             model,
+            teacher,
             &x1,
-            &ctx,
+            &ctx_in,
             &act,
             rew.as_ref(),
             done.as_ref(),
@@ -165,12 +181,17 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
             Some(d) if bptt_steps > 1 => Some(d.mul_scalar(inv_k)?),
             other => other,
         };
-        let packed =
-            FlowLossTensors { total: avg_tot.clone(), velocity: avg_vel, reward: avg_rew, done: avg_done };
+        let packed = FlowLossTensors {
+            total: avg_tot.clone(),
+            velocity: avg_vel,
+            reward: avg_rew,
+            done: avg_done,
+            shortcut: None,
+        };
         Ok((avg_tot, packed))
     })?;
 
-    let [flow, reward, done, total] = packed.download_scalars(device)?;
+    let [flow, reward, done, _shortcut, total] = packed.download_scalars(device)?;
     let loss = WorldLoss { flow, reward, done, total };
     if !total.is_finite() {
         return Ok((None, loss, false));
@@ -278,6 +299,7 @@ mod tests {
         let (tot_opt, loss, finite) = compute_bptt_microbatch(
             &obj,
             &model,
+            None,
             &batch,
             &cfg,
             BpttOptions {
@@ -285,6 +307,7 @@ mod tests {
                 has_rewards: false,
                 has_dones: false,
                 self_forcing_prob: 0.0,
+                context_noise_std: 0.0,
                 device: Device::Cpu,
             },
             &mut Rng::seed(7),
@@ -304,8 +327,9 @@ mod tests {
         let (x1_1, ctx_1, act_1, _, _) =
             unpack_batch_step(&batch, 1, &cfg, false, false, Device::Cpu).unwrap();
         let (fl1, _) = obj
-            .compute_loss_tensors_with_memory(
+            .compute_loss_tensors_with_memory_and_teacher(
                 &model,
+                None,
                 &x1_1,
                 &ctx_1,
                 &act_1,

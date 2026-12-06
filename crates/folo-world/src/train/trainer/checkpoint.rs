@@ -24,9 +24,9 @@ impl WorldTrainer {
     ///
     /// Trajectory-defining settings (`model` architecture/action/size, `flow`, `augment`, `optimizer`,
     /// `batch_size`, `grad_accum_steps`, `bptt_steps`, `terminal_oversample`, `self_forcing_prob`,
-    /// `self_forcing_ramp_epochs`, `self_forcing_steps`, `lr0`, `lrf`, `weight_decay`,
-    /// `warmup_iters`, `wsd_*`, `grad_clip`, `use_ema`, `ema_power`, `amp`, `seed`) must match the
-    /// saved checkpoint; runtime/output overrides (`epochs`, `device`, `save_dir`, `eval_every`,
+    /// `self_forcing_ramp_epochs`, `self_forcing_steps`, `context_noise_std`, `lr0`, `lrf`,
+    /// `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`, `use_ema`, `ema_power`, `amp`, `seed`)
+    /// must match the saved checkpoint; runtime/output overrides (`epochs`, `device`, `save_dir`, `eval_every`,
     /// `eval_episodes`, `eval_horizon`, `sample`, `loader_workers`, `cache_ram`,
     /// `model.grad_checkpoint`) are permitted.
     pub fn resume(
