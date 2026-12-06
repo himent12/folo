@@ -101,14 +101,28 @@ pub struct WorldTrainConfig {
     /// after warmup (Self-Forcing; clamped to `[-1, 1]` in pixel space, unclamped when
     /// `model.latent_space == true`).
     ///
-    /// - When `bptt_steps == 1`, samples per microbatch using an extra preceding context frame (`T = L + 2`);
-    ///   if `model.memory_channels > 0`, both the generated predecessor and supervised transition start from
-    ///   zero recurrent state.
+    /// - When `bptt_steps == 1`, samples per microbatch using `self_forcing_steps` extra preceding
+    ///   context frames (`T = L + self_forcing_steps + 1`); if `model.memory_channels > 0`, both the
+    ///   generated predecessors and supervised transition start from zero recurrent state.
     /// - When `bptt_steps > 1`, samples per eligible non-boundary, unpadded batch lane on each unroll step
     ///   `k = 1..bptt_steps`, generating `x1_hat` from step `k - 1`'s context, action, and detached incoming
     ///   recurrent state while preserving differentiable BPTT memory threading `h_0 -> ... -> h_{K-1}`.
     #[serde(default = "default_legacy_self_forcing_prob")]
     pub self_forcing_prob: f32,
+    /// Linear ramp duration in epochs (default `0`) over which effective Self-Forcing probability
+    /// ramps from `0.0` at `warmup_iters` to `self_forcing_prob` across `self_forcing_ramp_epochs *
+    /// steps_per_epoch` optimizer steps (applies to both `bptt_steps == 1` and `bptt_steps > 1`).
+    /// `0` switches immediately to `self_forcing_prob` once `step_count >= warmup_iters`.
+    #[serde(default)]
+    pub self_forcing_ramp_epochs: u32,
+    /// Number of consecutive detached (`no_grad`) 1-step `t = 0` self-generated context rollouts
+    /// chained during single-step (`bptt_steps == 1`) Self-Forcing (default `1`, valid
+    /// `1..=model.context_len`). When `> 1` and `self_forcing_prob > 0.0`, loads
+    /// `self_forcing_steps` extra preceding transitions (`T = L + self_forcing_steps + 1`, keeping
+    /// `rollout_len = 1` so episode-final terminal transitions remain included) and substitutes the
+    /// final `self_forcing_steps` context slots `[L - K .. L]` on eligible non-boundary lanes.
+    #[serde(default = "default_self_forcing_steps")]
+    pub self_forcing_steps: usize,
     /// Optional run directory for writing `weights/last.folo` and `weights/best.folo`.
     pub save_dir: Option<PathBuf>,
 }
@@ -123,6 +137,10 @@ fn default_legacy_terminal_oversample() -> usize {
 
 fn default_legacy_self_forcing_prob() -> f32 {
     0.0
+}
+
+fn default_self_forcing_steps() -> usize {
+    1
 }
 impl Default for WorldTrainConfig {
     fn default() -> Self {
@@ -155,12 +173,25 @@ impl Default for WorldTrainConfig {
             augment: SequenceAugmentConfig::default(),
             terminal_oversample: 4,
             self_forcing_prob: 0.2,
+            self_forcing_ramp_epochs: 0,
+            self_forcing_steps: 1,
             save_dir: None,
         }
     }
 }
 
 impl WorldTrainConfig {
+    /// Set the linear Self-Forcing probability ramp duration in epochs after `warmup_iters`.
+    pub fn with_self_forcing_ramp_epochs(mut self, epochs: u32) -> Self {
+        self.self_forcing_ramp_epochs = epochs;
+        self
+    }
+
+    /// Set the number of chained single-step Self-Forcing rollout steps (`1..=model.context_len`).
+    pub fn with_self_forcing_steps(mut self, steps: usize) -> Self {
+        self.self_forcing_steps = steps;
+        self
+    }
     /// Validate every training, model, objective, and sampling hyperparameter.
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
@@ -224,6 +255,12 @@ impl WorldTrainConfig {
             return Err(WorldError::Invalid(format!(
                 "self_forcing_prob must be finite and in [0.0, 1.0], got {}",
                 self.self_forcing_prob
+            )));
+        }
+        if self.self_forcing_steps == 0 || self.self_forcing_steps > self.model.context_len {
+            return Err(WorldError::Invalid(format!(
+                "self_forcing_steps must be in 1..={} (model.context_len), got {}",
+                self.model.context_len, self.self_forcing_steps
             )));
         }
         validate_augment_for_action(&self.augment, &self.model.action)?;
@@ -392,13 +429,19 @@ pub(super) fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &Worl
     }
     if saved.terminal_oversample != cur.terminal_oversample
         || saved.self_forcing_prob.to_bits() != cur.self_forcing_prob.to_bits()
+        || saved.self_forcing_ramp_epochs != cur.self_forcing_ramp_epochs
+        || saved.self_forcing_steps != cur.self_forcing_steps
     {
         return Err(WorldError::Invalid(format!(
-            "cannot resume: terminal_oversample/self_forcing_prob ({}/{}) does not match saved checkpoint ({}/{})",
+            "cannot resume: terminal_oversample/self_forcing (prob/ramp/steps) ({}/{}/{}/{}) does not match saved checkpoint ({}/{}/{}/{})",
             cur.terminal_oversample,
             cur.self_forcing_prob,
+            cur.self_forcing_ramp_epochs,
+            cur.self_forcing_steps,
             saved.terminal_oversample,
-            saved.self_forcing_prob
+            saved.self_forcing_prob,
+            saved.self_forcing_ramp_epochs,
+            saved.self_forcing_steps
         )));
     }
     Ok(())
