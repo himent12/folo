@@ -1,9 +1,10 @@
 //! Fused WGSL LayerNorm and RMSNorm forward and backward kernels over the last dimension (`[outer, d]`).
 //!
-//! Forward (`norm_fwd`): one 256-thread workgroup per row, `vec4<f32>` loads/stores when `d % 4 == 0`,
-//! per-thread register caching up to 4 units (`d <= 4096` with `VEC4`, `d <= 1024` scalar), 1-barrier
-//! 32-wide subgroup reductions with a portable 8-barrier shared-memory tree fallback, and scale-normalized
-//! variance/RMS fallback for extreme finite magnitudes (`1e20`, `1e-23`, `eps = 0`).
+//! Forward (`norm_fwd`): one 256-thread workgroup per row, native `F32` or `F16` activations and params
+//! (`F32` stats/accumulation), `vec4` loads/stores when `d % 4 == 0`, per-thread register caching up to 4
+//! units (`d <= 4096` with `VEC4`, `d <= 1024` scalar), 1-barrier 32-wide subgroup reductions with a portable
+//! 8-barrier shared-memory tree fallback, and scale-normalized variance/RMS fallback for extreme finite
+//! magnitudes (`1e20`, `1e-23`, `eps = 0`).
 //!
 //! Backward:
 //! 1. `norm_bwd_dx`: one 256-thread workgroup per row computes `dx` (tracking `sum(x_hat)` in LayerNorm to
@@ -16,7 +17,7 @@ use super::{
 };
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::Result;
+use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
@@ -28,6 +29,25 @@ fn param_f32_prelude(vec: bool) -> &'static str {
     }
 }
 
+fn param_read_prelude(ty: &str, load_fn: &str, vec: bool, f16: bool) -> String {
+    match (vec, f16) {
+        (true, false) => {
+            format!("alias {ty} = vec4<f32>;\nfn {load_fn}(x: {ty}) -> vec4<f32> {{ return x; }}\n")
+        }
+        (false, false) => {
+            format!("alias {ty} = f32;\nfn {load_fn}(x: {ty}) -> vec4<f32> {{ return vec4<f32>(x); }}\n")
+        }
+        (true, true) => {
+            format!(
+                "alias {ty} = vec4<f16>;\nfn {load_fn}(x: {ty}) -> vec4<f32> {{ return vec4<f32>(x); }}\n"
+            )
+        }
+        (false, true) => {
+            format!("alias {ty} = f16;\nfn {load_fn}(x: {ty}) -> vec4<f32> {{ return vec4<f32>(f32(x)); }}\n")
+        }
+    }
+}
+
 /// Max per-row units (`d / 4` when `VEC4`, else `d`) cached in per-thread registers (4 units × 256 threads).
 const NORM_ROW_CACHE_MAX: usize = 1024;
 /// Minimum `outer` rows before splitting `dweight` / `dbias` column reduction along `outer`.
@@ -35,7 +55,7 @@ const DWB_SPLIT_MIN_OUTER: usize = 256;
 /// Minimum rows per split chunk for `dweight` / `dbias`.
 const DWB_MIN_CHUNK: usize = 32;
 
-const REDUCE_EXTRA_SG: &str = r#"
+pub(super) const REDUCE_EXTRA_SG: &str = r#"
 fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {
     let rs = subgroupAdd(s); let rm = subgroupMax(mx);
     let sg = min(sgid, 7u);
@@ -61,7 +81,7 @@ fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f
 }
 "#;
 
-const REDUCE_EXTRA_PORTABLE: &str = r#"
+pub(super) const REDUCE_EXTRA_PORTABLE: &str = r#"
 fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {
     sh_a[lid] = s; sh_b[lid] = mx;
     workgroupBarrier();
@@ -85,7 +105,7 @@ fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f
 }
 "#;
 
-const LANE_HELPERS: &str = r#"
+pub(super) const LANE_HELPERS: &str = r#"
 fn lane_amax(v: vec4<f32>) -> f32 {
     let a = abs(v);
     if (VEC) { return max(max(a.x, a.y), max(a.z, a.w)); }
@@ -178,19 +198,24 @@ fn gen_bwd_dwb(spec: &Spec, two_out: bool) -> String {
     )
 }
 
-fn gen_row_norm(s: &Spec, body: &str, entry_fn: &str) -> String {
+fn gen_row_norm(s: &Spec, body: &str, entry_fn: &str, has_bias_binding: bool) -> String {
     let sg = s.is_subgroups();
+    let vec = s.get_bool("VEC4");
+    let w_f16 = s.is_f16() && s.get_bool("W_F16");
+    let b_f16 = s.is_f16() && s.get_bool("B_F16");
     let n = if sg { 8 } else { 256 };
     let extra = if sg { REDUCE_EXTRA_SG } else { REDUCE_EXTRA_PORTABLE };
+    let pb = if has_bias_binding { param_read_prelude("PB", "PB4", vec, b_f16) } else { String::new() };
     format!(
-        "{}{}const CACHE_ROW: bool = {};\n{WGSL_LANE_SUM}{LANE_HELPERS}\
+        "{}{}{}const CACHE_ROW: bool = {};\n{WGSL_LANE_SUM}{LANE_HELPERS}\
          var<workgroup> sh_a: array<f32, {n}>;\n\
          var<workgroup> sh_b: array<f32, {n}>;\n\
          var<workgroup> sh_c: array<f32, {n}>;\n\
          var<workgroup> sh_u: vec2<f32>;\n\
          {}{extra}{body}{}",
         vec_prelude_for(s),
-        param_f32_prelude(s.get_bool("VEC4")),
+        param_read_prelude("PW", "PW4", vec, w_f16),
+        pb,
         s.get_bool("CACHE"),
         wg256_reduce_sum_fn("reduce_sum1", "sh_a", sg, true),
         wg256_entry(entry_fn, sg),
@@ -203,14 +228,14 @@ static NORM_FWD: KernelDef = KernelDef {
     name: "norm_fwd",
     storage: &[R, R, R, RW, RW, RW],
     source: Source::Generated(|s| {
-        gen_row_norm(s, include_str!("../shaders/layer_norm_fwd.wgsl"), "norm_fwd_run")
+        gen_row_norm(s, include_str!("../shaders/layer_norm_fwd.wgsl"), "norm_fwd_run", true)
     }),
 };
 static NORM_BWD_DX: KernelDef = KernelDef {
     name: "norm_bwd_dx",
     storage: &[R, R, R, R, R, RW],
     source: Source::Generated(|s| {
-        gen_row_norm(s, include_str!("../shaders/layer_norm_bwd_dx.wgsl"), "norm_bwd_dx_run")
+        gen_row_norm(s, include_str!("../shaders/layer_norm_bwd_dx.wgsl"), "norm_bwd_dx_run", false)
     }),
 };
 static NORM_BWD_DWB: KernelDef = KernelDef {
@@ -241,13 +266,32 @@ fn dwb_split_plan(outer: usize, units_d: usize) -> (usize, usize) {
     (outer.div_ceil(chunk), chunk)
 }
 
+pub(super) fn check_param_buf(
+    ctx: &GpuContext,
+    param: Option<(&wgpu::Buffer, DType)>,
+    len: usize,
+    x_dtype: DType,
+    op: &'static str,
+) -> Result<()> {
+    let Some((buf, pdt)) = param else { return Ok(()) };
+    if pdt == DType::F16 && x_dtype != DType::F16 {
+        return Err(GpuError::DType { op, dtype: pdt });
+    }
+    check_dtype(ctx, pdt, op)?;
+    check_buf(buf, len, pdt, op)
+}
+
+pub(super) fn check_u32_span(n: usize, op: &'static str) -> Result<()> {
+    u32::try_from(n).map(drop).map_err(|_| GpuError::Limit(format!("{op}: {n} units exceed u32 indexing")))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn norm_forward_impl(
     ctx: &GpuContext,
     rms: bool,
     x: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    bias: Option<&wgpu::Buffer>,
+    weight: Option<(&wgpu::Buffer, DType)>,
+    bias: Option<(&wgpu::Buffer, DType)>,
     y: &wgpu::Buffer,
     mean: Option<&wgpu::Buffer>,
     rstd: &wgpu::Buffer,
@@ -257,7 +301,8 @@ fn norm_forward_impl(
     dtype: DType,
 ) -> Result<()> {
     let op = if rms { "rms_norm" } else { "layer_norm" };
-    check_dtype(ctx, dtype, if rms { "rms_norm_forward" } else { "layer_norm_forward" })?;
+    let fn_op = if rms { "rms_norm_forward" } else { "layer_norm_forward" };
+    check_dtype(ctx, dtype, fn_op)?;
     let total = prod(&[outer, d])?;
     check_buf(x, total, dtype, op)?;
     check_buf(y, total, dtype, op)?;
@@ -265,38 +310,58 @@ fn norm_forward_impl(
     if let Some(m) = mean {
         check_buf(m, outer, DType::F32, op)?;
     }
-    if let Some(w) = weight {
-        check_buf(w, d, DType::F32, op)?;
-    }
-    if let Some(b) = bias {
-        check_buf(b, d, DType::F32, op)?;
-    }
+    check_param_buf(ctx, weight, d, dtype, fn_op)?;
+    check_param_buf(ctx, bias, d, dtype, fn_op)?;
     if total == 0 {
         return Ok(());
     }
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
-    let k = ctx.kernel(
-        &NORM_FWD,
-        Spec::new()
-            .bool("RMS", rms)
-            .bool("HAS_W", weight.is_some())
-            .bool("HAS_B", bias.is_some())
-            .bool("VEC4", vec4)
-            .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-            .f16(dtype == DType::F16)
-            .subgroups(use_subgroups(ctx)),
-    )?;
+    check_u32_span(prod(&[outer, units])?, op)?;
+    let mut spec = Spec::new()
+        .bool("RMS", rms)
+        .bool("HAS_W", weight.is_some())
+        .bool("HAS_B", bias.is_some())
+        .bool("VEC4", vec4)
+        .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
+        .f16(dtype == DType::F16)
+        .subgroups(use_subgroups(ctx));
+    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
+        spec = spec.bool("W_F16", true);
+    }
+    if bias.is_some_and(|(_, dt)| dt == DType::F16) {
+        spec = spec.bool("B_F16", true);
+    }
+    let k = ctx.kernel(&NORM_FWD, spec)?;
     let p = Params::new().uz(outer)?.uz(units)?.f((1.0 / d as f64) as f32).f(eps).f(eps.sqrt());
     // MEAN binding is never written when `RMS == true`; allocate a tiny scratch dummy so it never aliases `rstd`.
     let dummy_mean = if mean.is_none() { Some(ctx.alloc(4)?) } else { None };
     let mean_buf = mean.unwrap_or_else(|| dummy_mean.as_ref().unwrap().raw());
     ctx.dispatch(
         &k,
-        &[x, weight.unwrap_or(ctx.dummy()), bias.unwrap_or(ctx.dummy()), y, mean_buf, rstd],
+        &[x, weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b), y, mean_buf, rstd],
         &p,
         ctx.grid_1d(outer as u64 * 256, 256)?,
     )
+}
+
+/// Fused LayerNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` params, `F32` stats),
+/// writing `y [outer, d]`, `mean [outer]`, `rstd [outer]`.
+#[allow(clippy::too_many_arguments)]
+pub fn layer_norm_forward_typed(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    weight: Option<(&wgpu::Buffer, DType)>,
+    bias: Option<(&wgpu::Buffer, DType)>,
+    y: &wgpu::Buffer,
+    mean: &wgpu::Buffer,
+    rstd: &wgpu::Buffer,
+    outer: usize,
+    d: usize,
+    eps: f32,
+    dtype: DType,
+) -> Result<()> {
+    norm_forward_impl(ctx, false, x, weight, bias, y, Some(mean), rstd, outer, d, eps, dtype)
 }
 
 /// Fused LayerNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats),
@@ -315,7 +380,19 @@ pub fn layer_norm_forward_dtype(
     eps: f32,
     dtype: DType,
 ) -> Result<()> {
-    norm_forward_impl(ctx, false, x, weight, bias, y, Some(mean), rstd, outer, d, eps, dtype)
+    layer_norm_forward_typed(
+        ctx,
+        x,
+        weight.map(|b| (b, DType::F32)),
+        bias.map(|b| (b, DType::F32)),
+        y,
+        mean,
+        rstd,
+        outer,
+        d,
+        eps,
+        dtype,
+    )
 }
 
 /// Fused LayerNorm forward over dense f32 `[outer, d]`, writing `y [outer, d]`, `mean [outer]`, `rstd [outer]`.
@@ -335,6 +412,23 @@ pub fn layer_norm_forward(
     layer_norm_forward_dtype(ctx, x, weight, bias, y, mean, rstd, outer, d, eps, DType::F32)
 }
 
+/// Fused RMSNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight, `F32` stats),
+/// writing `y [outer, d]` and `rstd [outer]`.
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_forward_typed(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    weight: Option<(&wgpu::Buffer, DType)>,
+    y: &wgpu::Buffer,
+    rstd: &wgpu::Buffer,
+    outer: usize,
+    d: usize,
+    eps: f32,
+    dtype: DType,
+) -> Result<()> {
+    norm_forward_impl(ctx, true, x, weight, None, y, None, rstd, outer, d, eps, dtype)
+}
+
 /// Fused RMSNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats),
 /// writing `y [outer, d]` and `rstd [outer]`.
 #[allow(clippy::too_many_arguments)]
@@ -349,7 +443,7 @@ pub fn rms_norm_forward_dtype(
     eps: f32,
     dtype: DType,
 ) -> Result<()> {
-    norm_forward_impl(ctx, true, x, weight, None, y, None, rstd, outer, d, eps, dtype)
+    rms_norm_forward_typed(ctx, x, weight.map(|b| (b, DType::F32)), y, rstd, outer, d, eps, dtype)
 }
 
 /// Fused RMSNorm forward over dense f32 `[outer, d]`, writing `y [outer, d]` and `rstd [outer]`.
@@ -368,14 +462,14 @@ pub fn rms_norm_forward(
 }
 
 /// Shared implementation for LayerNorm (`!rms`) and RMSNorm (`rms`) backward (`F32` or `F16` activations,
-/// `F32` parameters, statistics, and parameter gradients).
+/// `F32` or `F16` weight, `F32` statistics and parameter gradients).
 #[allow(clippy::too_many_arguments)]
 fn norm_backward_impl(
     ctx: &GpuContext,
     rms: bool,
     x: &wgpu::Buffer,
     grad: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
+    weight: Option<(&wgpu::Buffer, DType)>,
     mean: Option<&wgpu::Buffer>,
     rstd: &wgpu::Buffer,
     dx: &wgpu::Buffer,
@@ -395,7 +489,8 @@ fn norm_backward_impl(
     if let Some(m) = mean {
         check_buf(m, outer, DType::F32, op)?;
     }
-    for opt in [weight, dweight, dbias].into_iter().flatten() {
+    check_param_buf(ctx, weight, d, dtype, op)?;
+    for opt in [dweight, dbias].into_iter().flatten() {
         check_buf(opt, d, DType::F32, op)?;
     }
     if outer == 0 || d == 0 {
@@ -406,22 +501,24 @@ fn norm_backward_impl(
     }
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
+    check_u32_span(prod(&[outer, units])?, op)?;
     let half = dtype == DType::F16;
     let mean_buf = mean.unwrap_or(ctx.dummy());
-    let k_dx = ctx.kernel(
-        &NORM_BWD_DX,
-        Spec::new()
-            .bool("RMS", rms)
-            .bool("HAS_W", weight.is_some())
-            .bool("VEC4", vec4)
-            .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-            .f16(half)
-            .subgroups(use_subgroups(ctx)),
-    )?;
+    let mut dx_spec = Spec::new()
+        .bool("RMS", rms)
+        .bool("HAS_W", weight.is_some())
+        .bool("VEC4", vec4)
+        .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
+        .f16(half)
+        .subgroups(use_subgroups(ctx));
+    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
+        dx_spec = dx_spec.bool("W_F16", true);
+    }
+    let k_dx = ctx.kernel(&NORM_BWD_DX, dx_spec)?;
     let p_dx = Params::new().uz(outer)?.uz(units)?.f((1.0 / d as f64) as f32);
     ctx.dispatch(
         &k_dx,
-        &[x, grad, weight.unwrap_or(ctx.dummy()), mean_buf, rstd, dx],
+        &[x, grad, weight.map_or(ctx.dummy(), |(b, _)| b), mean_buf, rstd, dx],
         &p_dx,
         ctx.grid_1d(outer as u64 * 256, 256)?,
     )?;
@@ -432,6 +529,9 @@ fn norm_backward_impl(
     let col_groups = units.div_ceil(32);
     let (splits, chunk) = dwb_split_plan(outer, units);
     let groups = prod(&[splits, col_groups])?;
+    check_u32_span(groups, op)?;
+    check_u32_span(prod(&[splits, units])?, op)?;
+    check_u32_span(prod(&[splits, chunk])?, op)?;
     let p_dwb = Params::new().uz(outer)?.uz(units)?.uz(col_groups)?.uz(splits)?.uz(chunk)?;
     let grid = ctx.grid_1d(groups as u64 * 256, 256)?;
     let finish = |part: &wgpu::Buffer, dst: &wgpu::Buffer| {
@@ -467,6 +567,26 @@ fn norm_backward_impl(
     Ok(())
 }
 
+/// Fused LayerNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight,
+/// `F32` stats and parameter gradients).
+#[allow(clippy::too_many_arguments)]
+pub fn layer_norm_backward_typed(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    grad: &wgpu::Buffer,
+    weight: Option<(&wgpu::Buffer, DType)>,
+    mean: &wgpu::Buffer,
+    rstd: &wgpu::Buffer,
+    dx: &wgpu::Buffer,
+    dweight: Option<&wgpu::Buffer>,
+    dbias: Option<&wgpu::Buffer>,
+    outer: usize,
+    d: usize,
+    dtype: DType,
+) -> Result<()> {
+    norm_backward_impl(ctx, false, x, grad, weight, Some(mean), rstd, dx, dweight, dbias, outer, d, dtype)
+}
+
 /// Fused LayerNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats/grads).
 #[allow(clippy::too_many_arguments)]
 pub fn layer_norm_backward_dtype(
@@ -483,7 +603,20 @@ pub fn layer_norm_backward_dtype(
     d: usize,
     dtype: DType,
 ) -> Result<()> {
-    norm_backward_impl(ctx, false, x, grad, weight, Some(mean), rstd, dx, dweight, dbias, outer, d, dtype)
+    layer_norm_backward_typed(
+        ctx,
+        x,
+        grad,
+        weight.map(|b| (b, DType::F32)),
+        mean,
+        rstd,
+        dx,
+        dweight,
+        dbias,
+        outer,
+        d,
+        dtype,
+    )
 }
 
 /// Fused LayerNorm backward over dense f32 `[outer, d]`, writing `dx` and optional `dweight` / `dbias`.
@@ -504,6 +637,24 @@ pub fn layer_norm_backward(
     layer_norm_backward_dtype(ctx, x, grad, weight, mean, rstd, dx, dweight, dbias, outer, d, DType::F32)
 }
 
+/// Fused RMSNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight,
+/// `F32` stats and parameter gradients).
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_backward_typed(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    grad: &wgpu::Buffer,
+    weight: Option<(&wgpu::Buffer, DType)>,
+    rstd: &wgpu::Buffer,
+    dx: &wgpu::Buffer,
+    dweight: Option<&wgpu::Buffer>,
+    outer: usize,
+    d: usize,
+    dtype: DType,
+) -> Result<()> {
+    norm_backward_impl(ctx, true, x, grad, weight, None, rstd, dx, dweight, None, outer, d, dtype)
+}
+
 /// Fused RMSNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats/grads).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_backward_dtype(
@@ -518,7 +669,7 @@ pub fn rms_norm_backward_dtype(
     d: usize,
     dtype: DType,
 ) -> Result<()> {
-    norm_backward_impl(ctx, true, x, grad, weight, None, rstd, dx, dweight, None, outer, d, dtype)
+    rms_norm_backward_typed(ctx, x, grad, weight.map(|b| (b, DType::F32)), rstd, dx, dweight, outer, d, dtype)
 }
 
 /// Fused RMSNorm backward over dense f32 `[outer, d]`, writing `dx` and optional `dweight`.

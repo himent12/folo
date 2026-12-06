@@ -383,6 +383,8 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | bias + activation | `kernels::elementwise::bias_act` | f32 | `act(x + bias[(i / inner) % C])`, or the activation alone |
 | reduce | `kernels::reduce::reduce`, `reduce_as` | f32, f16 (f32 accumulation) | sum, mean, max, min over the middle axis of `[outer, R, inner]`, i.e. any dim. `inner == 1`: one workgroup per row with 1-barrier 32-wide subgroup reductions (`subgroupAdd` / `subgroupMax` / `subgroupMin` + `subgroupBallot`/`subgroupShuffle` NaN propagation, portable shared-memory tree fallback); otherwise `reduce_cols` assigns four lanes per column with coalesced loads |
 | softmax / log_softmax | `kernels::reduce::softmax`, `softmax_rows` | f32, f16 (f32 max, sum and exponentials) | last dim, one workgroup per row, single-pass online softmax (Milakov–Gimelshein) caching up to 4 elements per thread in registers when `n ≤ 1024` (1 global read of `X`, 2-pass online for longer rows), using 1-barrier 32-wide `subgroupShuffleDown` + `subgroupShuffleXor` butterfly reductions with a portable shared-memory fallback |
+| LayerNorm / RMSNorm | `kernels::layer_norm::*` | f32, f16 activations; f32 or f16 params; f32 stats & param grads | last dim (`[outer, d]`), one 256-thread workgroup per row, `vec4` loads/stores when `d % 4 == 0`, per-thread register caching up to 4 units (`d ≤ 4096` with `VEC4`, `d ≤ 1024` scalar), 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` normalization guard, and coalesced split-K `(32, 8)` column reduction for `dweight` / `dbias` |
+| GroupNorm | `kernels::group_norm::*` | f32, f16 activations; f32 or f16 per-channel params; f32 stats & param grads | NCHW `[N, C, H, W]`, one 256-thread workgroup per `(n, group)`, `HW_VEC4` (`hw % 4 == 0`, single scalar param per `vec4`) and cross-channel `VEC4` (`(c/g · hw) % 4 == 0`) loads/stores, per-thread register caching up to 4 units (`M ≤ 4096` with `VEC4`, `M ≤ 1024` scalar), 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` guard, and coalesced split-K per-channel `(N, H, W)` reduction for `dweight` / `dbias` |
 | GEMM | `kernels::gemm::gemm` | f32, f16 | `alpha·op(A)·op(B) (+ row/col bias) → act`; A, Aᵀ, B, Bᵀ; two-level batch with arbitrary offsets and strides (stride 0 broadcasts); f16 storage with f32 accumulation |
 | conv2d | `kernels::conv::conv2d` | f32, f16 | NCHW; stride, padding, dilation, groups; fused bias + activation. Implicit GEMM, a pointwise GEMM fast path for 1×1, and a direct depthwise kernel (4 adjacent outputs of a row per invocation, the window unrolled by the generator, so the input columns they share load once) |
 | tensor-core GEMM / conv2d | `kernels::coop::{gemm, conv2d}` | f16 in; f16 or f32 out | cooperative matrices (16×16×16, f32 accumulation), the same GEMM / implicit-GEMM conv contract and fused `alpha` + bias + activation; `gemm::gemm` and `conv::conv2d` route f16 problems here when the context has [tensor cores](#tensor-cores-cooperative-matrices) on, and so do the f16 conv gradients (`CONV_MODE` 2 / 3, split-K, below) |
@@ -785,7 +787,11 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   batch stride instead of gathering it first (depthwise convs still take dense inputs); `conv2d_act_cat` (see
   Concatenations read in place, above) is the 1×1 conv over a concatenation without writing it;
   `batch_norm_act` / `batch_norm_act_backward` are the BatchNorm kernels above (`Tensor::batch_norm_act_train`,
-  recorded by folo-nn's `BatchNorm2d` as one custom op); `optimizer_step` is the update kernel
+  recorded by folo-nn's `BatchNorm2d` as one custom op); `layer_norm` / `layer_norm_backward`, `rms_norm` /
+  `rms_norm_backward`, and `group_norm` / `group_norm_backward` are the fused native F32/F16 normalisation kernels
+  above (`Tensor::layer_norm`, `Tensor::rms_norm`, `Tensor::group_norm`, accepting F16 activations with either F32 AMP
+  master parameters or F16 parameters while accumulating statistics and parameter gradients in F32 with zero host or
+  cast round trips); `optimizer_step` is the update kernel
   (`Tensor::optimizer_step_`) and `optimizer_step_many` / `unscale_check_many` its multi-tensor form
   (`Tensor::optimizer_step_many_`, `Tensor::unscale_check_many_`), which folo-nn's SGD, AdamW, EMA, gradient
   accumulation and loss scaler use on the GPU: a folo-n step's 255 parameters take 16 dispatches per pass instead
@@ -802,8 +808,9 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   `folo predict --half` build on it. With [tensor cores](#tensor-cores-cooperative-matrices) on, the matmuls and
   convs among them run on the tensor-core kernels. **Mixed-precision training** (folo-core's `autocast`, docs/MODEL.md §8.8)
   adds the f16 gradients it needs: conv2d input and weight gradients (tensor cores when on; the weight gradient
-  written as f32 through `Backend::conv2d_backward_weight_as`), the fused BatchNorm on f16 data with f32
-  parameters and statistics, the max-pooling, average-pooling, and nearest-upsampling gradients, and the elementwise
+  written as f32 through `Backend::conv2d_backward_weight_as`), the fused BatchNorm, LayerNorm, RMSNorm, and
+  GroupNorm kernels on f16 data with f32 (or f16) parameters and f32 statistics/parameter gradients, the max-pooling,
+  average-pooling, and nearest-upsampling gradients, and the elementwise
   gradients (the strided kernel was f16 already). The other gradient kernels (adaptive average pooling, the index-op
   scatters) refuse f16 (`UnsupportedDType`); the detector does not use them. `src/tests/amp.rs` checks the BatchNorm,
   pooling and upsampling gradients and the autocast conv / matmul against f32 on the same f16-rounded operands. Without

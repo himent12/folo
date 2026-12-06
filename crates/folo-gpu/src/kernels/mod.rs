@@ -24,7 +24,8 @@
 //! - `coop/`: tensor-core (cooperative-matrix) f16 GEMM and conv.
 //! - `pool_grad/`: pooling with folo-core's semantics and the pooling and upsampling gradients.
 //! - `layout.rs`: permute, concat, nearest upsampling and f32 / f16 casts (upsampling for the backend too).
-//! - `norm/`: train-mode BatchNorm + activation; `optim.rs`: fused optimizer updates, clipping and
+//! - `norm/`: train-mode BatchNorm + activation; `layer_norm.rs`: fused F32/F16 LayerNorm & RMSNorm;
+//!   `group_norm.rs`: fused F32/F16 GroupNorm; `optim.rs`: fused optimizer updates, clipping and
 //!   unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing and detection-head candidates; `detect.rs`: the assigner and detection loss;
 //!   `detect_sites.rs`: candidate-first detection.
@@ -44,6 +45,7 @@ pub mod elementwise;
 pub mod ew;
 pub mod gemm;
 pub mod gemm_cat;
+pub mod group_norm;
 pub mod layer_norm;
 pub mod layout;
 pub mod muon;
@@ -89,6 +91,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         elementwise::DEFS,
         ew::DEFS,
         gemm::DEFS,
+        group_norm::DEFS,
         layer_norm::DEFS,
         layout::DEFS,
         muon::DEFS,

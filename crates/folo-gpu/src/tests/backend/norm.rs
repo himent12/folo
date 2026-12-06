@@ -513,21 +513,55 @@ fn layer_norm_and_rms_norm_f16_amp_mixed_and_uniform() {
     assert_close_t(dwr16, gr32.get(&wpr32_ref).unwrap(), 1e-1, 1e-4, "rms mixed f16 dw");
     assert_close_t(&f32_t(dxr16), gr32.get(&xpr32).unwrap(), 10.0, 2e-3, "rms mixed f16 dx");
 
-    // 2. All-F16 LayerNorm and RMSNorm forward + backward.
-    let g_small = f16_round(&randn(&[16, 12], 813)).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
-    let (xa, wa, ba) = (lift(&x_q, DType::F16), lift(&w_f32, DType::F16), lift(&b_f32, DType::F16));
-    let ga_ln = xa.layer_norm(Some(&wa), Some(&ba), 1e-5).unwrap().backward_with(&g_small).unwrap();
-    assert_eq!(
-        (ga_ln.get(&xa).unwrap().dtype(), ga_ln.get(&wa).unwrap().dtype(), ga_ln.get(&ba).unwrap().dtype()),
-        (DType::F16, DType::F16, DType::F16)
-    );
-    let ga_rms = xa.rms_norm(Some(&wa), 1e-5).unwrap().backward_with(&g_small).unwrap();
-    assert_eq!(
-        (ga_rms.get(&xa).unwrap().dtype(), ga_rms.get(&wa).unwrap().dtype()),
-        (DType::F16, DType::F16)
-    );
+    // 2. All-F16 and mixed-param LayerNorm and RMSNorm forward + backward (vec4, scalar, and uncached).
+    for &(rows, d) in &[(16usize, 12usize), (5, 17), (2, 4100)] {
+        let xq = f16_round(&randn(&[rows, d], 820 + d as u64));
+        let (wq, bq) = (
+            f16_round(&randn(&[d], 821 + d as u64).add_scalar(1.0).unwrap()),
+            f16_round(&randn(&[d], 822 + d as u64)),
+        );
+        let gs = f16_round(&randn(&[rows, d], 823 + d as u64))
+            .to_device(dev)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let (xr, wr, br) = (lift(&xq, DType::F32), lift(&wq, DType::F32), lift(&bq, DType::F32));
+        let y_ln_ref = xr.layer_norm(Some(&wr), Some(&br), 1e-5).unwrap();
+        let y_rms_ref = xr.rms_norm(Some(&wr), 1e-5).unwrap();
+        for (w_dt, b_dt) in [(DType::F16, DType::F16), (DType::F16, DType::F32), (DType::F32, DType::F16)] {
+            let (xa, wa, ba) = (lift(&xq, DType::F16), lift(&wq, w_dt), lift(&bq, b_dt));
+            let ya_ln = xa.layer_norm(Some(&wa), Some(&ba), 1e-5).unwrap();
+            assert_eq!(ya_ln.dtype(), DType::F16);
+            assert_close_t(
+                &f32_t(&ya_ln),
+                &y_ln_ref,
+                4e-3,
+                4e-3,
+                &format!("ln f16 {rows}x{d} {w_dt:?}/{b_dt:?}"),
+            );
+            let ga_ln = ya_ln.backward_with(&gs).unwrap();
+            assert_eq!(
+                (
+                    ga_ln.get(&xa).unwrap().dtype(),
+                    ga_ln.get(&wa).unwrap().dtype(),
+                    ga_ln.get(&ba).unwrap().dtype()
+                ),
+                (DType::F16, w_dt, b_dt)
+            );
+        }
+        let (xa, wa) = (lift(&xq, DType::F16), lift(&wq, DType::F16));
+        let ya_rms = xa.rms_norm(Some(&wa), 1e-5).unwrap();
+        assert_eq!(ya_rms.dtype(), DType::F16);
+        assert_close_t(&f32_t(&ya_rms), &y_rms_ref, 4e-3, 4e-3, &format!("rms all-f16 {rows}x{d}"));
+        let ga_rms = ya_rms.backward_with(&gs).unwrap();
+        assert_eq!(
+            (ga_rms.get(&xa).unwrap().dtype(), ga_rms.get(&wa).unwrap().dtype()),
+            (DType::F16, DType::F16)
+        );
+    }
 
     // 3. F32 input still rejects F16 parameters.
+    let wa = lift(&w_f32, DType::F16);
     assert!(matches!(x32.layer_norm(Some(&wa), None, 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
     assert!(matches!(x32.rms_norm(Some(&wa), 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
 }

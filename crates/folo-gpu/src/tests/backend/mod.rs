@@ -10,6 +10,7 @@ mod conv;
 mod conv_cat;
 mod elementwise;
 mod fixtures;
+mod group_norm;
 mod index;
 mod matmul;
 mod norm;

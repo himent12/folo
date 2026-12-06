@@ -302,6 +302,29 @@ impl Backend for GpuBackend {
         let (dx, dw, _) = self.run_norm_bwd("rms_norm_backward", x, grad, w, None, rstd, need_w, false)?;
         Ok((dx, dw))
     }
+    fn group_norm(
+        &self,
+        x: View<'_>,
+        num_groups: usize,
+        w: Option<View<'_>>,
+        b: Option<View<'_>>,
+        eps: f32,
+    ) -> Result<(Storage, Storage, Storage)> {
+        self.run_group_norm_fwd(x, num_groups, w, b, eps)
+    }
+    fn group_norm_backward(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        num_groups: usize,
+        w: Option<View<'_>>,
+        mean: View<'_>,
+        rstd: View<'_>,
+        need_w: bool,
+        need_b: bool,
+    ) -> Result<(Storage, Option<Storage>, Option<Storage>)> {
+        self.run_group_norm_bwd(x, grad, num_groups, w, mean, rstd, need_w, need_b)
+    }
 
     fn matmul(&self, a: View<'_>, b: View<'_>) -> Result<Storage> {
         let r = a.layout.rank();
