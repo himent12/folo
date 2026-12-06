@@ -821,6 +821,9 @@ impl WorldExec {
                     );
                     continue;
                 }
+                if self.entry.has_sample(sample.epoch, &sample.sample_id) {
+                    continue;
+                }
                 if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
                     let _ = self.entry.record_sample(sample, &png);
                 }

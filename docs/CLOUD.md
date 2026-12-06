@@ -294,12 +294,11 @@ when the run ends.
     --client-id-file=client_secret.json \
     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
   ```
-  (or a short-lived OAuth2 access token with the `colaboratory` scope; FOLO warns in the connection's `note` when a
-  static access token is used because it expires after ~1 hour and cannot auto-refresh). Consumer Colab compute units
-  belong to a personal Google account, so service account JSON keys are rejected with an actionable hint. Optional
-  `quota_project` sets the `x-goog-user-project` header (auto-detected from `quota_project_id` in ADC JSON when
-  omitted), and optional `worker_base_url` overrides where the runtime downloads `install.sh` and the Linux release
-  archive.
+  Refreshable user credentials (`authorized_user` ADC JSON) are required so FOLO can always refresh its token and
+  delete the runtime (`DeleteRuntime`) when a long run finishes; service account keys and short-lived (~1 hour) static
+  access tokens are rejected with an actionable hint. Optional `quota_project` sets the `x-goog-user-project` header
+  (auto-detected from `quota_project_id` in ADC JSON when omitted), and optional `worker_base_url` overrides where the
+  runtime downloads `install.sh` and the Linux release archive.
 - **Offers**: queries `GET /v1beta/runtimespecs` and exposes every eligible NVIDIA GPU runtime spec (`T4`, `L4`,
   `A100`, `H100`, `G4` / `RTX PRO 6000`, etc.) with `price_per_hour: null` and `detail: "Colab Compute Units"` (since
   Colab debits compute units from your subscription rather than USD/hour).
@@ -332,24 +331,29 @@ Cloud credits from Google AI Ultra / Google Developer Program), and deletes the 
   token — and optional `worker_base_url`.
 - **Offers**: queries `GET /projects/{project}/zones/{zone}/acceleratorTypes` and offers `@spot` and `@standard`
   variants of every supported NVIDIA GPU available in that zone (`nvidia-tesla-t4`, `nvidia-l4`, `nvidia-tesla-v100`,
-  `nvidia-tesla-a100`, `nvidia-a100-80gb`, `nvidia-h100-80gb`), paired with the matching GCE machine type
-  (`n1-standard-4/8`, `g2-standard-4`, `a2-highgpu-1g`, `a2-ultragpu-1g`, `a3-highgpu-1g`). Spot offers pair naturally
-  with FOLO's automatic preemption checkpoint recovery (*Preemption and automatic resume*).
+  `nvidia-tesla-a100`, `nvidia-a100-80gb`), plus `@spot` for `nvidia-h100-80gb` (`a3-highgpu-1g`, which Google Cloud
+  restricts to Spot / Flex-start), paired with the matching GCE machine type (`n1-standard-4/8`, `g2-standard-4`,
+  `a2-highgpu-1g`, `a2-ultragpu-1g`, `a3-highgpu-1g`). Spot offers pair naturally with FOLO's automatic preemption
+  checkpoint recovery (*Preemption and automatic resume*).
 - **Networking & native per-instance TLS**: before launch, FOLO ensures the `folo-worker-allow-7878` ingress firewall
-  rule exists on `global/networks/default` for tag `folo-worker` and polls the GCE operation to completion (if the
-  account lacks firewall IAM permissions, create that rule manually). Each VM boots Google's Deep Learning VM image
-  (overridable via `FOLO_CLOUD_GCP_IMAGE`) with a boot disk (`autoDelete: true`, minimum 50 GB), generates an ephemeral
-  per-instance CA (`CA:TRUE`) and leaf server certificate (`CA:FALSE`, `SAN=IP:<ext-ip>`) compatible with
-  `rustls-webpki`, publishes only the CA certificate PEM to GCE Guest Attributes (`folo/tls-cert`), reads its 256-bit
-  `FOLO_TOKEN` from instance metadata (`folo-token`), and serves HTTPS directly with `folo serve --tls-cert --tls-key
-  --tensor-cores`. The control plane polls GCE insert/delete operations to completion, fetches the per-instance CA from
-  GCE Guest Attributes, verifies TLS strictly against it (persisted in `runs/<id>/cloud.json` across restarts), and
-  transfers datasets and weights over a direct encrypted connection with no intermediate proxy.
+  rule exists on `global/networks/default` for tag `folo-worker` and polls the GCE operation to completion (propagating
+  firewall creation failures unless a concurrent caller installed the rule; if the account lacks firewall IAM
+  permissions, create that rule manually). N1/A2/A3 VMs boot Google's Deep Learning VM image and G2 (L4) VMs boot
+  Google's Accelerator-Optimized Ubuntu image (`ubuntu-os-accelerator-images`, overridable via `FOLO_CLOUD_GCP_IMAGE`)
+  with a boot disk (`autoDelete: true`, minimum 50 GB), generate an ephemeral per-instance CA (`CA:TRUE`) and leaf
+  server certificate (`CA:FALSE`, `SAN=IP:<ext-ip>`, valid for at least 35 days) compatible with `rustls-webpki`,
+  publish only the CA certificate PEM to GCE Guest Attributes (`folo/tls-cert`), read their 256-bit `FOLO_TOKEN` from
+  instance metadata (`folo-token`), and serve HTTPS directly with `folo serve --tls-cert --tls-key --tensor-cores`. The
+  control plane polls GCE insert/delete operations to completion, fetches the per-instance CA from GCE Guest Attributes,
+  verifies TLS strictly against it (persisted in `runs/<id>/cloud.json` across restarts), and transfers datasets and
+  weights over a direct encrypted connection with no intermediate proxy.
 - **Self-termination (`self_terminates: true`)**: every VM is launched with Compute Engine's native
   `scheduling.maxRunDuration` (`max_hours + 10 min`) and `instanceTerminationAction: "DELETE"` (for both Standard and
-  Spot VMs) with **no default service account attached** (least privilege). Compute Engine itself deletes the VM and
-  its `autoDelete: true` boot disk at the deadline even if this machine is offline, and orphan discovery (`find`)
-  includes stopped (`TERMINATED`) VMs so a powered-off worker never leaves an unattached disk behind.
+  Spot VMs) with **no default service account attached** (least privilege). On worker exit or failure, the startup
+  script publishes `folo/worker-failed` in Guest Attributes (causing `state()` to report `Stopped` immediately so the
+  control plane deletes the VM right away) without calling `poweroff`, preserving Compute Engine's scheduled deletion
+  timestamp so both the VM and its `autoDelete: true` boot disk are guaranteed to be deleted even if this machine is
+  offline; orphan discovery (`find`) also includes stopped (`TERMINATED`) VMs.
 
 ### `remote`
 A FOLO server you run yourself: `folo serve --host 0.0.0.0 --token <secret> --tensor-cores` on the machine with the

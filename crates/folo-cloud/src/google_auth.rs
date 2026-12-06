@@ -266,8 +266,13 @@ fn check_token_uri(uri: &str, default_token_uri: &str) -> Result<()> {
     };
     let parsed: http::Uri = uri.parse().map_err(|_| bad())?;
     let https = parsed.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https"));
+    let no_userinfo = parsed.authority().is_some_and(|a| !a.as_str().contains('@'));
+    let default_port = parsed.port_u16().is_none_or(|p| p == 443);
     let host = parsed.host().unwrap_or_default().to_ascii_lowercase();
-    let allowed = https && (host == "oauth2.googleapis.com" || host == "www.googleapis.com");
+    let allowed = https
+        && no_userinfo
+        && default_port
+        && matches!(host.as_str(), "oauth2.googleapis.com" | "www.googleapis.com" | "accounts.google.com");
     if allowed { Ok(()) } else { Err(bad()) }
 }
 

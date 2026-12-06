@@ -62,6 +62,7 @@ fn offers_filters_supported_gpus_and_sorts_cheapest_first() {
                 {"name":"nvidia-tesla-t4"},
                 {"name":"nvidia-l4"},
                 {"name":"nvidia-a100-80gb"},
+                {"name":"nvidia-h100-80gb"},
                 {"name":"nvidia-unknown-gpu"},
                 {"name":"nvidia-tesla-v100","deprecated":{"state":"DEPRECATED"}}
             ]}"#,
@@ -78,10 +79,26 @@ fn offers_filters_supported_gpus_and_sorts_cheapest_first() {
             "nvidia-tesla-t4@standard",
             "nvidia-l4@standard",
             "nvidia-a100-80gb@spot",
+            "nvidia-h100-80gb@spot",
             "nvidia-a100-80gb@standard",
         ]
     );
     assert!(offers.iter().all(|o| o.region.as_deref() == Some("us-central1-a")));
+    // H100 Standard (a3-highgpu-1g) is suppressed in both offers and launch validation.
+    let err = gcp
+        .launch(
+            &adc_values("my-proj", None),
+            &LaunchSpec {
+                name: "folo-h100".into(),
+                offer_id: "nvidia-h100-80gb@standard".into(),
+                disk_gb: 50,
+                token: WORKER_TOKEN.into(),
+                lifetime_s: 3600,
+                worker_base_url: "https://example.com/folo".into(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NoOffer);
 }
 
 #[test]
@@ -142,12 +159,69 @@ fn launch_polls_ops_uses_max_run_duration_without_sa_and_finds_stopped_vms() {
     let create_req = reqs.iter().find(|r| r.method == "POST" && r.path.ends_with("/instances")).unwrap();
     let body = create_req.json();
     assert_eq!(body["machineType"], "zones/us-central1-a/machineTypes/g2-standard-4");
+    assert_eq!(body["disks"][0]["initializeParams"]["sourceImage"], IMAGE_G2);
     assert!(body.get("guestAccelerators").is_none(), "G2 embeds L4 natively");
     assert!(body.get("serviceAccounts").is_none(), "no default service account attached");
     assert_eq!(body["scheduling"]["provisioningModel"], "SPOT");
     assert_eq!(body["scheduling"]["instanceTerminationAction"], "DELETE");
     assert_eq!(body["scheduling"]["maxRunDuration"]["seconds"], "4200");
     assert_eq!(body["disks"][0]["initializeParams"]["diskSizeGb"], "50");
+}
+
+#[test]
+fn guest_failed_attribute_reports_stopped_and_op_poll_429_stays_unavailable() {
+    let cert_pem = "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n";
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(
+            200,
+            r#"{"name":"folo-run-3-ef","status":"RUNNING","networkInterfaces":[{"accessConfigs":[{"natIP":"34.1.2.3"}]}]}"#,
+        ),
+        Answer::json(
+            200,
+            serde_json::json!({
+                "queryValue": {
+                    "items": [
+                        {"key": GUEST_ATTR_CERT_KEY, "value": cert_pem},
+                        {"key": GUEST_ATTR_FAILED_KEY, "value": "1"}
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+        // Firewall creation failure propagates when firewall does not exist afterwards.
+        Answer::empty(404), // GET firewall -> missing
+        Answer::json(200, r#"{"name":"op-fw-bad","status":"RUNNING"}"#),
+        Answer::json(
+            200,
+            r#"{"name":"op-fw-bad","status":"DONE","error":{"errors":[{"code":"CONDITION_NOT_MET","message":"fw denied"}]}}"#,
+        ),
+        Answer::empty(404), // re-check GET firewall -> still missing
+        // Accepted VM create whose operation poll hits sustained 429 stays Unavailable so reaper stays armed.
+        Answer::json(200, r#"{"name":"folo-worker-allow-7878"}"#), // GET firewall -> exists
+        Answer::json(200, r#"{"name":"op-vm-429","status":"RUNNING"}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+    ]);
+    let gcp = Gcp::with_urls(f.base(), f.url("/token"));
+    let v = adc_values("my-proj", None);
+    assert_eq!(gcp.state(&v, "folo-run-3-ef").unwrap(), InstanceState::Stopped);
+
+    let spec = LaunchSpec {
+        name: "folo-run_3-ef".into(),
+        offer_id: "nvidia-tesla-t4@spot".into(),
+        disk_gb: 50,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let fw_err = gcp.launch(&v, &spec).unwrap_err();
+    assert_error(&fw_err, ErrorKind::Refused, "fw denied", &[REFRESH, WORKER_TOKEN]);
+
+    let poll_err = gcp.launch(&v, &spec).unwrap_err();
+    assert_eq!(poll_err.kind, ErrorKind::Unavailable);
 }
 
 #[test]
@@ -200,8 +274,14 @@ fn failure_scrubs_secrets_and_startup_script_parses_with_bash() {
     let script = bootstrap_script("https://example.com/it's", 7878, 3600).unwrap();
     assert!(script.contains("basicConstraints=critical,CA:TRUE"));
     assert!(script.contains("basicConstraints=critical,CA:FALSE"));
+    assert!(script.contains("-days 35"));
     assert!(script.contains("--tls-cert /etc/folo/cert.pem --tls-key /etc/folo/key.pem"));
     assert!(script.contains("guest-attributes/folo/tls-cert"));
+    assert!(script.contains("guest-attributes/folo/worker-failed"));
+    assert!(
+        script.lines().filter(|l| !l.trim_start().starts_with('#')).all(|l| !l.contains("poweroff")),
+        "must not invoke poweroff (clears GCE maxRunDuration deletion)"
+    );
     assert!(!script.contains(WORKER_TOKEN));
     if let Some(res) = bash_syntax(&script) {
         assert_eq!(res, Ok(()), "{script}");

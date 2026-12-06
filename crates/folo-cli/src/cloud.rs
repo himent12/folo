@@ -1,8 +1,10 @@
 //! `folo cloud`: cloud providers, connections, offers and instances (`docs/CLI.md`, `docs/CLOUD.md`) on the data
-//! dir through `folo_server::cloud`. Secrets come from env or stdin, never from the command line.
+//! dir through `folo_server::cloud`. Secrets come from env, file (`file:PATH`), or stdin (`-`), never from the command line.
 
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
+
+const MAX_SECRET_BYTES: u64 = 1024 * 1024;
 
 use folo_api::{CloudConnection, CloudInstance, CloudOffer, CloudProvider, ConnectCloud};
 use folo_server::cloud::Cloud;
@@ -85,8 +87,22 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
         if path.trim().is_empty() {
             return Err(usage(format!("--secret {key}: file:PATH requires a file path")));
         }
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+        let file = std::fs::File::open(path).map_err(|e| {
             CliError::new(ExitCode::Runtime, "io_error", format!("reading --secret {key} file '{path}': {e}"))
+        })?;
+        let mut buf = Vec::new();
+        file.take(MAX_SECRET_BYTES + 1).read_to_end(&mut buf).map_err(|e| {
+            CliError::new(ExitCode::Runtime, "io_error", format!("reading --secret {key} file '{path}': {e}"))
+        })?;
+        if buf.len() as u64 > MAX_SECRET_BYTES {
+            return Err(usage(format!("--secret {key}: file '{path}' exceeds the 1 MiB secret size limit")));
+        }
+        let raw = String::from_utf8(buf).map_err(|e| {
+            CliError::new(
+                ExitCode::Runtime,
+                "io_error",
+                format!("--secret {key} file '{path}' is not UTF-8: {e}"),
+            )
         })?;
         let val = raw.trim_end_matches(['\r', '\n']).to_string();
         if val.trim().is_empty() {
@@ -99,10 +115,14 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
             return Err(usage("only one --secret can be read from stdin"));
         }
         let mut line = String::new();
-        std::io::stdin()
-            .lock()
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock().take(MAX_SECRET_BYTES + 1);
+        locked
             .read_line(&mut line)
             .map_err(|e| CliError::new(ExitCode::Runtime, "io_error", format!("reading stdin: {e}")))?;
+        if line.len() as u64 > MAX_SECRET_BYTES {
+            return Err(usage(format!("--secret {key}: stdin exceeded the 1 MiB secret size limit")));
+        }
         let val = line.trim_end_matches(['\r', '\n']).to_string();
         if val.trim().is_empty() {
             return Err(usage(format!("--secret {key}: stdin was empty")));

@@ -227,7 +227,7 @@ pub(crate) fn random_uuid_v4() -> crate::Result<String> {
 /// Bootstrap script uploaded to `/content/folo-worker.sh` inside a Colab runtime: configures NVIDIA Vulkan ICD
 /// (including `/usr/lib64-nvidia` and EGL fallback), installs `folo` via `install.sh`, establishes a `cloudflared`
 /// HTTPS quick tunnel to `127.0.0.1:$PORT`, starts `folo serve --allow-host <tunnel-host> --tensor-cores` with
-/// `FOLO_TOKEN`, and publishes the tunnel URL to `/content/.folo-worker-url`.
+/// `FOLO_TOKEN`, and publishes the tunnel URL to `/content/folo-worker-url`.
 pub(crate) fn bootstrap_script(base_url: &str, port: u16, lifetime_s: u64) -> crate::Result<String> {
     bootstrap::check_base_url(base_url)?;
     let base = bootstrap::quote(base_url.trim_end_matches('/'));
@@ -247,6 +247,7 @@ FAILED_FILE="$CONTENT/{WORKER_FAILED_FILE}"
 TUNNEL_LOG="/tmp/folo-tunnel.log"
 FOLO_PID=""
 TUNNEL_PID=""
+WATCHDOG_PID=""
 
 log() {{ printf '[folo-colab-worker] %s %s\n' "$(date -u +%H:%M:%S)" "$*"; }}
 
@@ -257,10 +258,16 @@ cleanup() {{
   set +e
   rm -f "$TOKEN_FILE" "$URL_FILE"
   printf 'exit %s\n' "$status" > "$FAILED_FILE"
+  [ -n "$WATCHDOG_PID" ] && kill "$WATCHDOG_PID" 2>/dev/null || true
   [ -n "$FOLO_PID" ] && kill "$FOLO_PID" 2>/dev/null || true
   [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
 }}
 trap cleanup EXIT
+trap 'exit 143' TERM INT
+
+# Arm local deadline watchdog early so setup stalls or disconnects still stop worker processes.
+( sleep {watchdog_s}; log "deadline reached"; kill -TERM $$ 2>/dev/null || true ) &
+WATCHDOG_PID=$!
 
 # 1. Read FOLO_TOKEN and remove it from disk immediately.
 if [ ! -s "$TOKEN_FILE" ]; then
@@ -348,9 +355,6 @@ log "tunnel ready at $TUNNEL_URL"
 folo doctor --tensor-cores || log "warning: folo doctor failed"
 folo serve --host 127.0.0.1 --port "$PORT" --allow-host "$TUNNEL_HOST" --tensor-cores &
 FOLO_PID=$!
-
-# Arm local deadline watchdog so processes stop even if the control plane disconnects.
-( sleep {watchdog_s}; log "deadline reached"; kill "$FOLO_PID" "$TUNNEL_PID" 2>/dev/null || true ) &
 
 HEALTH_OK=0
 for _ in $(seq 1 30); do

@@ -351,8 +351,46 @@ fn operation_error_scrubs_access_token_and_script_parses_with_bash() {
     assert!(script.contains("--allow-host \"$TUNNEL_HOST\" --tensor-cores"));
     assert!(script.contains("/usr/lib64-nvidia"));
     assert!(script.contains("HEALTH_OK"));
+    assert!(script.contains("WATCHDOG_PID"));
     assert!(!script.contains(WORKER_TOKEN));
     if let Some(res) = bash_syntax(&script) {
         assert_eq!(res, Ok(()), "{script}");
     }
+}
+
+#[test]
+fn rejects_static_tokens_and_service_accounts_and_keeps_op_poll_429_unavailable() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(200, r#"{"name":"operations/op-429","done":false}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+        Answer::json(429, r#"{"error":{"message":"rate limited"}}"#),
+        Answer::empty(404), // best-effort cleanup DELETE after poll failure
+    ]);
+    let colab = Colab::with_urls(f.base(), f.url("/token"));
+
+    // Static ~1h OAuth2 access tokens are rejected because Colab cannot auto-delete on its own.
+    let static_err = colab.check(&kv(&[("credentials_key", "ya29.short_lived_static_token")])).unwrap_err();
+    assert_eq!(static_err.kind, ErrorKind::Invalid);
+    assert!(static_err.message.contains("refreshable user OAuth credentials"));
+
+    // Service accounts are likewise rejected for Colab.
+    let sa = r#"{"type":"service_account","client_email":"sa@proj.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"}"#;
+    let sa_err = colab.check(&kv(&[("credentials_key", sa)])).unwrap_err();
+    assert_eq!(sa_err.kind, ErrorKind::Invalid);
+
+    // Accepted CreateRuntime whose operation GET hits sustained 429 must stay Unavailable (not Refused)
+    // so the control plane keeps its ledger entry armed for the reaper.
+    let spec = LaunchSpec {
+        name: "folo-run_4-gh".into(),
+        offer_id: "T4".into(),
+        disk_gb: 20,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let poll_err = colab.launch(&adc_values(), &spec).unwrap_err();
+    assert_eq!(poll_err.kind, ErrorKind::Unavailable);
 }

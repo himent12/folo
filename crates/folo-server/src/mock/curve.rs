@@ -297,7 +297,7 @@ mod tests {
         clock.set_stop_at(stop);
         clock.set_lost_at(lost);
         let t0 = clock.origin();
-        let sc = SimCloud::new("run_x", "cc_x", offers().remove(0), 1.0);
+        let sc = SimCloud::new("run_x", "cc_x", "runpod", offers().remove(0), 1.0);
         let run = SimRun::for_dataset(
             "run_x".into(),
             config(3),

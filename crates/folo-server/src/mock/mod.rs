@@ -353,9 +353,13 @@ impl MockStore {
             Some(_) => LiveClock::new(6.0, 3.0 * PHASE_S, 0.0, false, 0.0).with_tail(2.0 * PHASE_S),
             None => LiveClock::new(6.0, 2.0, 0.0, false, 0.0),
         };
-        let cloud = offer
-            .zip(config.compute.clone())
-            .map(|(o, c)| SimCloud::new(&id, &c.connection_id, o, c.max_hours));
+        let cloud = offer.zip(config.compute.clone()).map(|(o, c)| {
+            let provider = self
+                .connection(&c.connection_id)
+                .map(|conn| conn.provider)
+                .unwrap_or_else(|_| "runpod".into());
+            SimCloud::new(&id, &c.connection_id, &provider, o, c.max_hours)
+        });
         let local = cloud.is_none();
         let seed = fnv1a(id.as_bytes());
         let run = Arc::new(SimRun::for_dataset(

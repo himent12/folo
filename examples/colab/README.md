@@ -18,7 +18,8 @@ providers instead ([docs/CLOUD.md](../../docs/CLOUD.md)).
      mirror), **or**
    - Pick `INSTALL_MODE = "source"` and set `GIT_REF` to build any branch directly on the Colab VM before training.
 4. *(Recommended)* Add a Colab Secret named `FOLO_TOKEN` (key icon in the left sidebar) so your bearer token is never
-   printed into notebook output; otherwise Cell 1 generates an ephemeral 256-bit token for the session.
+   printed into notebook output; otherwise Cell 1 generates an ephemeral 256-bit token in `/tmp/folo-worker.token`
+   (mode `0600`, hidden from cell output unless you explicitly set `SHOW_TOKEN = True`).
 5. Run Cell 1. It configures the NVIDIA Vulkan loader (`/usr/lib64-nvidia` + headless EGL fallback), verifies the GPU
    with `folo doctor --tensor-cores`, opens an encrypted `cloudflared` HTTPS tunnel, and prints the Server URL.
 6. Connect the worker from your local machine:

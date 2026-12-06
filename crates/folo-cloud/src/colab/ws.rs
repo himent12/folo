@@ -28,6 +28,9 @@ pub(crate) fn send_terminal_command(
     command: &str,
     allow_insecure_loopback: bool,
 ) -> Result<()> {
+    if proxy_token.is_empty() || !proxy_token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(Error::new(ErrorKind::Unavailable, "Colab returned a malformed runtime proxy token"));
+    }
     let parsed = parse_ws_target(base_url, terminal_name, allow_insecure_loopback)?;
     let tcp = connect_tcp(&parsed.host, parsed.port, proxy_token)?;
     let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
@@ -84,7 +87,8 @@ fn parse_ws_target(base_url: &str, terminal_name: &str, allow_insecure_loopback:
     };
     let default_port = if tls { 443 } else { 80 };
     let port = uri.port_u16().unwrap_or(default_port);
-    let host_header = if port == default_port { host.clone() } else { format!("{host}:{port}") };
+    let host_for_hdr = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let host_header = if port == default_port { host_for_hdr } else { format!("{host_for_hdr}:{port}") };
     let prefix = uri.path().trim_end_matches('/');
     let encoded_term = folo_client::encode(terminal_name);
     let path = format!("{prefix}/terminals/websocket/{encoded_term}");

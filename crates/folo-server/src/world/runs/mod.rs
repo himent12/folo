@@ -201,6 +201,17 @@ impl WorldRunEntry {
         }
     }
 
+    pub(crate) fn has_sample(&self, epoch: u32, sample_id: &str) -> bool {
+        if !is_valid_sample_id(sample_id) {
+            return false;
+        }
+        let manifest_path = self.dir.join("samples").join(format!("epoch_{:03}.json", epoch));
+        std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<WorldRunSamples>(&b).ok())
+            .is_some_and(|m| m.samples.iter().any(|s| s.sample_id == sample_id))
+    }
+
     pub(crate) fn record_sample(&self, mut sample: WorldSample, png: &[u8]) -> Result<()> {
         if !is_valid_sample_id(&sample.sample_id) {
             return Err(Error::new(

@@ -191,8 +191,9 @@ impl MockStore {
             };
             let created = parse_rfc3339(&format!("2026-10-{day}:00Z")).expect("valid date");
             let device = run_device(compute.is_some().then_some(&seeded_offer), &config.device);
-            let sc =
-                compute.as_ref().map(|c| SimCloud::new(id, CONNECTION, seeded_offer.clone(), c.max_hours));
+            let sc = compute
+                .as_ref()
+                .map(|c| SimCloud::new(id, CONNECTION, "runpod", seeded_offer.clone(), c.max_hours));
             let tl = Timeline::Static { created, status, last_step, error };
             let run = SimRun::for_dataset(
                 id.into(),

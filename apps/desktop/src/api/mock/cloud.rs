@@ -324,7 +324,7 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
             fields: vec![
                 field(
                     "credentials_key",
-                    "Google OAuth JSON or token",
+                    "Google OAuth ADC JSON",
                     true,
                     true,
                     Some("{\"type\":\"authorized_user\",…}"),
@@ -332,8 +332,9 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
                      (`gcloud auth application-default login --client-id-file=client_secret.json \
                      --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
                      https://www.googleapis.com/auth/userinfo.email,\
-                     https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com, \
-                     or an OAuth2 access token with the colaboratory scope.",
+                     https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com \
+                     (refreshable user credentials are required so FOLO can always delete the runtime when a \
+                     run ends).",
                 ),
                 field(
                     "quota_project",

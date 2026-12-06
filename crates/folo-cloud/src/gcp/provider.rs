@@ -8,10 +8,10 @@ use serde_json::json;
 use super::offers::parse_offer;
 use super::{
     AccessConfig, COMPUTE_SCOPE, CreateInstance, DEFAULT_ZONE, Disk, DiskInit, FIREWALL_NAME,
-    GUEST_ATTR_CERT_KEY, GUEST_ATTR_NAMESPACE, GceDuration, GceOperation, Gcp, GuestAccelerator,
-    GuestAttributes, IMAGE, IMAGE_ENV, Instance, InstanceList, LABEL_NAME, MAX_OP_POLLS, METADATA_TOKEN_KEY,
-    Metadata, MetadataItem, NetworkInterface, PROJECT_FIELD, Scheduling, Tags, WORKER_TAG, ZONE_FIELD,
-    bootstrap_script, gce_name,
+    GUEST_ATTR_CERT_KEY, GUEST_ATTR_FAILED_KEY, GUEST_ATTR_NAMESPACE, GceDuration, GceOperation, Gcp,
+    GuestAccelerator, GuestAttributes, IMAGE_ENV, Instance, InstanceList, LABEL_NAME, MAX_OP_POLLS,
+    METADATA_TOKEN_KEY, Metadata, MetadataItem, NetworkInterface, PROJECT_FIELD, Scheduling, Tags,
+    WORKER_TAG, ZONE_FIELD, bootstrap_script, gce_name,
 };
 use crate::bootstrap;
 use crate::google_auth::{CREDENTIALS_FIELD, Credentials, STATIC_TOKEN_NOTE};
@@ -137,7 +137,7 @@ impl Provider for Gcp {
             .ok()
             .filter(|i| !i.trim().is_empty())
             .map(|i| i.trim().to_string())
-            .unwrap_or_else(|| IMAGE.to_string());
+            .unwrap_or_else(|| profile.default_image.to_string());
         let guest_accelerators = if profile.attach_accelerator {
             vec![GuestAccelerator {
                 accelerator_type: format!("zones/{zone}/acceleratorTypes/{}", profile.accelerator),
@@ -193,7 +193,7 @@ impl Provider for Gcp {
         }
         let op: GceOperation = reply.json()?;
         let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
-        self.wait_operation(&token, &creds, &op_prefix, op, false)?;
+        self.wait_operation(&creds, &op_prefix, op, false)?;
         Ok(vm_name)
     }
 
@@ -216,12 +216,13 @@ impl Provider for Gcp {
                 let Some(ip) = inst.external_ip() else {
                     return Ok(InstanceState::Starting);
                 };
-                match self.tls_cert(&token, &creds, &project, &zone, provider_ref)? {
-                    Some(cert_pem) => Ok(InstanceState::Running {
+                match self.guest_state(&token, &creds, &project, &zone, provider_ref)? {
+                    GuestState::Failed => Ok(InstanceState::Stopped),
+                    GuestState::Ready(cert_pem) => Ok(InstanceState::Running {
                         url: format!("https://{ip}:{WORKER_PORT}"),
                         tls_ca_pem: Some(cert_pem),
                     }),
-                    None => Ok(InstanceState::Starting),
+                    GuestState::Starting => Ok(InstanceState::Starting),
                 }
             }
             "STOPPING" | "STOPPED" | "SUSPENDING" | "SUSPENDED" | "TERMINATED" => Ok(InstanceState::Stopped),
@@ -272,10 +273,16 @@ impl Provider for Gcp {
             && !op.name.is_empty()
         {
             let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
-            self.wait_operation(&token, &creds, &op_prefix, op, true)?;
+            self.wait_operation(&creds, &op_prefix, op, true)?;
         }
         Ok(())
     }
+}
+
+enum GuestState {
+    Starting,
+    Ready(String),
+    Failed,
 }
 
 impl Gcp {
@@ -297,14 +304,11 @@ impl Gcp {
 
     fn wait_operation(
         &self,
-        token: &str,
         creds: &Credentials,
         op_prefix: &str,
         mut op: GceOperation,
         ignore_not_found: bool,
     ) -> Result<()> {
-        let mut all_secrets = creds.secrets();
-        all_secrets.push(token);
         for _ in 0..MAX_OP_POLLS {
             if op.status == "DONE" {
                 if let Some(err) = op.error
@@ -324,7 +328,8 @@ impl Gcp {
                         })
                         .collect::<Vec<_>>()
                         .join("; ");
-                    let scrubbed = crate::scrub(&summary, all_secrets.iter().copied());
+                    let secrets = creds.secrets();
+                    let scrubbed = crate::scrub(&summary, secrets.iter().copied());
                     let is_refused = err.errors.iter().any(|e| {
                         matches!(
                             e.code.as_str(),
@@ -353,10 +358,14 @@ impl Gcp {
                 ));
             }
             std::thread::sleep(self.op_poll_interval);
+            // Refresh the OAuth token inside the poll loop and always map poll failures to `Unavailable`
+            // so the control plane keeps its ledger entry armed when an accepted create's outcome is unknown.
+            let token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
             let url = format!("{op_prefix}/{}", folo_client::encode(&op.name));
-            let reply = self.api.get_with_headers(&url, token, &[], &creds.secrets())?;
+            let reply = self.api.get_with_headers(&url, &token, &[], &creds.secrets())?;
             if !reply.is_success() {
-                return Err(self.failure(&reply, creds));
+                let err = self.failure(&reply, creds);
+                return Err(Error::new(ErrorKind::Unavailable, err.message));
             }
             op = reply.json()?;
         }
@@ -394,7 +403,18 @@ impl Gcp {
                     && !op.name.is_empty()
                 {
                     let op_prefix = format!("{}/projects/{project}/global/operations", self.compute_base);
-                    let _ = self.wait_operation(token, creds, &op_prefix, op, false);
+                    if let Err(err) = self.wait_operation(creds, &op_prefix, op, false) {
+                        // Tolerate a concurrent create race if the firewall rule now exists.
+                        let fresh_token = self.token(creds).unwrap_or_else(|_| token.to_string());
+                        if self
+                            .api
+                            .get_with_headers(&get_url, &fresh_token, &[], &creds.secrets())
+                            .is_ok_and(|r| r.is_success())
+                        {
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
                 }
                 Ok(())
             }
@@ -403,34 +423,39 @@ impl Gcp {
         }
     }
 
-    fn tls_cert(
+    fn guest_state(
         &self,
         token: &str,
         creds: &Credentials,
         project: &str,
         zone: &str,
         name: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<GuestState> {
         let url = format!(
             "{}/projects/{project}/zones/{zone}/instances/{name}/getGuestAttributes?queryPath={GUEST_ATTR_NAMESPACE}/",
             self.compute_base
         );
         let reply = self.api.get_with_headers(&url, token, &[], &creds.secrets())?;
         if reply.status == 404 {
-            return Ok(None);
+            return Ok(GuestState::Starting);
         }
         if !reply.is_success() {
             return Err(self.failure(&reply, creds));
         }
         let attrs: GuestAttributes = reply.json()?;
-        let cert = attrs
-            .query_value
+        let items: Vec<_> = attrs.query_value.into_iter().flat_map(|q| q.items).collect();
+        if items.iter().any(|i| i.key == GUEST_ATTR_FAILED_KEY && !i.value.trim().is_empty()) {
+            return Ok(GuestState::Failed);
+        }
+        let cert = items
             .into_iter()
-            .flat_map(|q| q.items)
             .find(|i| i.key == GUEST_ATTR_CERT_KEY)
             .map(|i| i.value)
             .filter(|pem| pem.contains("BEGIN CERTIFICATE"));
-        Ok(cert)
+        Ok(match cert {
+            Some(pem) => GuestState::Ready(pem),
+            None => GuestState::Starting,
+        })
     }
 }
 

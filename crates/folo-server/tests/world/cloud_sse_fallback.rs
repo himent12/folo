@@ -1,7 +1,8 @@
 //! Regression test: cloud world training over proxies that do not support SSE (such as Cloudflare Quick Tunnels
 //! used by Google Colab) falls back to REST polling and still finishes and downloads weights cleanly.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -19,16 +20,24 @@ use super::common::{Http, wait_async};
 /// (mimicking proxies like Cloudflare Quick Tunnels that do not support SSE) while all REST routes work normally.
 async fn start_no_sse_worker(
     store: Arc<dyn Store>,
-) -> (String, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    async fn reject_sse(req: axum::extract::Request, next: Next) -> axum::response::Response {
-        let p = req.uri().path();
-        if p.starts_with("/api/world/runs/") && p.ends_with("/events") {
-            return (StatusCode::BAD_GATEWAY, "sse unsupported").into_response();
-        }
-        next.run(req).await
-    }
+) -> (String, Arc<Mutex<HashMap<String, usize>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)
+{
+    let png_hits = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let hits_for_mw = Arc::clone(&png_hits);
     let srv = folo_server::Server::new(store.clone(), folo_server::Options::default());
-    let app = srv.router().layer(middleware::from_fn(reject_sse));
+    let app = srv.router().layer(middleware::from_fn(move |req: axum::extract::Request, next: Next| {
+        let hits = Arc::clone(&hits_for_mw);
+        async move {
+            let p = req.uri().path().to_string();
+            if p.starts_with("/api/world/runs/") && p.ends_with("/events") {
+                return (StatusCode::BAD_GATEWAY, "sse unsupported").into_response();
+            }
+            if p.starts_with("/api/world/runs/") && p.ends_with(".png") {
+                *hits.lock().unwrap().entry(p).or_insert(0) += 1;
+            }
+            next.run(req).await
+        }
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -41,7 +50,7 @@ async fn start_no_sse_worker(
             .await;
         let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     });
-    (format!("http://{addr}"), stop_tx, handle)
+    (format!("http://{addr}"), png_hits, stop_tx, handle)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -49,7 +58,7 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
     let worker_dir = TestDir::new("world-cloud-nosse-worker");
     let worker_store: Arc<dyn Store> =
         Arc::new(RealStore::open(worker_dir.to_path_buf()).device("cpu").tiny_world_scale(true));
-    let (worker_url, worker_stop, worker_task) = start_no_sse_worker(worker_store).await;
+    let (worker_url, png_hits, worker_stop, worker_task) = start_no_sse_worker(worker_store).await;
 
     let ctrl_dir = TestDir::new("world-cloud-nosse-ctrl");
     let tuning = Tuning {
@@ -119,6 +128,9 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
     assert!(ctrl_dir.join("world/runs").join(&run.id).join("weights/best.folo").is_file());
     let metrics: WorldRunMetrics = c.get(&format!("/api/world/runs/{}/metrics", run.id)).await;
     assert!(!metrics.epochs.is_empty(), "REST fallback must mirror epoch metrics");
+    for (path, count) in png_hits.lock().unwrap().iter() {
+        assert_eq!(*count, 1, "sample filmstrip {path} was re-downloaded {count} times");
+    }
 
     let _ = worker_stop.send(());
     let _ = worker_task.await;

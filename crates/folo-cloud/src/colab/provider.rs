@@ -13,7 +13,7 @@ use super::{
     WORKER_URL_FILE, bootstrap_script, quota_headers, random_uuid_v4, runtime_id_of,
 };
 use crate::bootstrap;
-use crate::google_auth::{CREDENTIALS_FIELD, Credentials, STATIC_TOKEN_NOTE};
+use crate::google_auth::{CREDENTIALS_FIELD, Credentials};
 use crate::{
     Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_BASE_URL_FIELD,
     WORKER_PORT, cloud_field,
@@ -31,7 +31,7 @@ impl Provider for Colab {
             fields: vec![
                 cloud_field(
                     CREDENTIALS_FIELD,
-                    "Google OAuth JSON or token",
+                    "Google OAuth ADC JSON",
                     true,
                     true,
                     Some("{\"type\":\"authorized_user\",…}"),
@@ -39,8 +39,9 @@ impl Provider for Colab {
                      (`gcloud auth application-default login --client-id-file=client_secret.json \
                      --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
                      https://www.googleapis.com/auth/userinfo.email,\
-                     https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com, \
-                     or an OAuth2 access token with the colaboratory scope.",
+                     https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com \
+                     (refreshable user credentials are required so FOLO can always delete the runtime when a \
+                     run ends).",
                 ),
                 cloud_field(
                     QUOTA_PROJECT_FIELD,
@@ -94,9 +95,6 @@ impl Provider for Colab {
             other => reply.scrub(other),
         };
         let mut notes = Vec::new();
-        if creds.is_static_token() {
-            notes.push(STATIC_TOKEN_NOTE.to_string());
-        }
         if let Some(problem) = self.download_problem(&base_url) {
             notes.push(sentence(&problem));
         }
@@ -150,14 +148,34 @@ impl Provider for Colab {
             return Err(self.failure(&reply, &creds));
         }
         let op: Operation = reply.json()?;
-        let runtime = self.wait_operation(&token, &creds, quota_project.as_deref(), op)?;
+        let runtime = match self.wait_operation(&token, &creds, quota_project.as_deref(), op) {
+            Ok(rt) => rt,
+            Err(err) => {
+                // If the operation outcome is unknown (poll error / timeout), best-effort delete the runtime
+                // id we requested and keep returning `Unavailable` so the control-plane reaper stays armed.
+                if err.kind == ErrorKind::Unavailable
+                    && let Ok(fresh) = self.token(&creds)
+                {
+                    let _ = self.delete_runtime(&fresh, &creds, quota_project.as_deref(), &runtime_id);
+                }
+                return Err(err);
+            }
+        };
         let created_id = runtime.name.strip_prefix("runtimes/").unwrap_or(&runtime_id).to_string();
-        check_runtime_id(&created_id)?;
+        if let Err(err) = check_runtime_id(&created_id) {
+            return Err(self.cleanup_after_bootstrap_failure(
+                &creds,
+                quota_project.as_deref(),
+                &runtime_id,
+                err,
+            ));
+        }
 
+        let fresh_token = self.token(&creds).unwrap_or(token);
         let conn = match runtime.connection_info {
             Some(c) if !c.url.is_empty() && !c.token.is_empty() => c,
             _ => match self
-                .get_runtime(&token, &creds, quota_project.as_deref(), &created_id)
+                .get_runtime(&fresh_token, &creds, quota_project.as_deref(), &created_id)
                 .ok()
                 .flatten()
                 .and_then(|r| r.connection_info)
@@ -166,7 +184,6 @@ impl Provider for Colab {
                 Some(c) => c,
                 None => {
                     return Err(self.cleanup_after_bootstrap_failure(
-                        &token,
                         &creds,
                         quota_project.as_deref(),
                         &created_id,
@@ -180,7 +197,6 @@ impl Provider for Colab {
         };
         if let Err(err) = self.bootstrap_runtime(&conn, &spec.token, &script) {
             return Err(self.cleanup_after_bootstrap_failure(
-                &token,
                 &creds,
                 quota_project.as_deref(),
                 &created_id,
@@ -252,15 +268,16 @@ impl Provider for Colab {
 impl Colab {
     fn parse_connection(&self, values: &Values) -> Result<(Credentials, Option<String>)> {
         let creds = Credentials::from_values(values, self.default_token_uri())?;
-        if creds.is_service_account() {
+        if creds.is_service_account() || creds.is_static_token() {
             return Err(Error::new(
                 ErrorKind::Invalid,
-                "Google Colab compute units belong to a Google user account, not a service account; enable \
-                 colaboratory.googleapis.com, create a Desktop OAuth client, run `gcloud auth \
-                 application-default login --client-id-file=client_secret.json \
+                "Google Colab requires refreshable user OAuth credentials (application_default_credentials.json, \
+                 not a service account or short-lived static access token) so FOLO can always delete the runtime \
+                 when a run ends; enable colaboratory.googleapis.com, create a Desktop OAuth client, run `gcloud \
+                 auth application-default login --client-id-file=client_secret.json \
                  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
-                 https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory` \
-                 and connect with application_default_credentials.json",
+                 https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory`, \
+                 or use examples/colab/folo_worker.ipynb with the `remote` provider",
             ));
         }
         let quota_project =
@@ -285,13 +302,14 @@ impl Colab {
     /// forgetting a live Colab runtime.
     fn cleanup_after_bootstrap_failure(
         &self,
-        token: &str,
         creds: &Credentials,
         quota_project: Option<&str>,
         runtime_id: &str,
         err: Error,
     ) -> Error {
-        match self.delete_runtime(token, creds, quota_project, runtime_id) {
+        let deleted =
+            self.token(creds).and_then(|token| self.delete_runtime(&token, creds, quota_project, runtime_id));
+        match deleted {
             Ok(()) => err,
             Err(del_err) => Error::new(
                 ErrorKind::Unavailable,
@@ -306,16 +324,17 @@ impl Colab {
 
     fn wait_operation(
         &self,
-        token: &str,
+        initial_token: &str,
         creds: &Credentials,
         quota_project: Option<&str>,
         mut op: Operation,
     ) -> Result<Runtime> {
         let headers = quota_headers(quota_project);
-        let mut all_secrets = creds.secrets();
-        all_secrets.push(token);
+        let mut last_token = initial_token.to_string();
         for _ in 0..MAX_OP_POLLS {
             if op.done {
+                let mut all_secrets = creds.secrets();
+                all_secrets.push(last_token.as_str());
                 if let Some(err) = op.error {
                     let kind = match err.code {
                         7 | 16 => ErrorKind::Auth,
@@ -355,11 +374,15 @@ impl Colab {
                 ));
             }
             std::thread::sleep(self.op_poll_interval);
+            // Refresh OAuth token inside the poll loop and always return `Unavailable` on poll failures
+            // so the control plane keeps its ledger entry armed when CreateRuntime's outcome is unknown.
+            last_token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
             let op_path = op.name.trim_start_matches('/');
             let url = format!("{}/v1/{op_path}", self.api_base);
-            let reply = self.api.get_with_headers(&url, token, &headers, &creds.secrets())?;
+            let reply = self.api.get_with_headers(&url, &last_token, &headers, &creds.secrets())?;
             if !reply.is_success() {
-                return Err(self.failure(&reply, creds));
+                let err = self.failure(&reply, creds);
+                return Err(Error::new(ErrorKind::Unavailable, err.message));
             }
             op = reply.json()?;
         }

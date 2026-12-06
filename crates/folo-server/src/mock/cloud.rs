@@ -209,6 +209,7 @@ fn connect(
 #[derive(Clone, Debug)]
 pub struct SimCloud {
     pub connection_id: String,
+    pub provider: String,
     pub offer: CloudOffer,
     pub max_hours: f32,
     pub instance_id: String,
@@ -217,11 +218,12 @@ pub struct SimCloud {
 }
 
 impl SimCloud {
-    pub fn new(run_id: &str, connection_id: &str, offer: CloudOffer, max_hours: f32) -> Self {
+    pub fn new(run_id: &str, connection_id: &str, provider: &str, offer: CloudOffer, max_hours: f32) -> Self {
         let suffix = run_id.strip_prefix("run_").unwrap_or(run_id);
         let h = fnv1a(run_id.as_bytes());
         Self {
             connection_id: connection_id.into(),
+            provider: provider.into(),
             offer,
             max_hours,
             instance_id: format!("ci_{suffix}"),
@@ -264,7 +266,7 @@ impl SimCloud {
         });
         RunCloud {
             connection_id: self.connection_id.clone(),
-            provider: "runpod".into(),
+            provider: self.provider.clone(),
             offer: self.offer.clone(),
             instance_id: Some(self.instance_id.clone()),
             phase,
@@ -289,7 +291,7 @@ impl SimCloud {
         CloudInstance {
             id: self.instance_id.clone(),
             connection_id: self.connection_id.clone(),
-            provider: "runpod".into(),
+            provider: self.provider.clone(),
             provider_ref: (status != CloudInstanceStatus::Launching).then(|| self.provider_ref.clone()),
             name: self.name.clone(),
             run_id: Some(run_id.into()),
@@ -304,8 +306,15 @@ impl SimCloud {
     }
 
     pub fn phase_line(&self, phase: CloudPhase, cost: Option<f64>) -> Option<String> {
+        let provider_name = match self.provider.as_str() {
+            "runpod" => "RunPod",
+            "colab" => "Google Colab",
+            "gcp" => "Google Cloud",
+            "remote" => "Remote FOLO server",
+            other => other,
+        };
         Some(match phase {
-            CloudPhase::Provisioning => format!("launching {} at RunPod", self.offer.gpu),
+            CloudPhase::Provisioning => format!("launching {} at {provider_name}", self.offer.gpu),
             CloudPhase::Booting => "waiting for the instance to start".into(),
             CloudPhase::Syncing => "uploading the dataset".into(),
             CloudPhase::Training => "the worker took the run".into(),
