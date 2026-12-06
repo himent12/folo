@@ -112,10 +112,20 @@ pub fn collate_latent_batch(
 pub type UnpackedDitStep = (Tensor, Tensor, Tensor, Option<Tensor>, Option<Tensor>);
 
 /// Preceding-step context, action, and per-sample eligibility mask for 1-step Self-Forcing when `bptt == 1`.
+#[cfg(test)]
 pub struct SelfForcePrefix {
     pub prev_ctx: Tensor,
     pub prev_act: Tensor,
     pub mask: Vec<f32>,
+}
+
+/// Preceding-step context, action history, and per-sample eligibility masks for `K`-step
+/// autoregressive Self-Forcing (`1 <= K <= context_len`) when `bptt == 1`.
+pub struct SelfForceChain {
+    pub init_ctx: Tensor,
+    pub actions: Vec<Tensor>,
+    pub masks: Vec<Vec<f32>>,
+    pub reset_lanes: Vec<Vec<u32>>,
 }
 
 /// Unpack one step at `step_offset` into device-resident `(x1, context, action, reward, done)`.
@@ -175,49 +185,139 @@ pub fn unpack_step(
 
 /// Extract the preceding transition (`step_offset = 0`) and eligibility mask for 1-step Self-Forcing
 /// on batches collated with `prefix_offset = 1`.
+#[cfg(test)]
 pub fn unpack_self_force_prefix(
     batch: &SequenceBatch,
     cfg: &WorldModelConfig,
     device: Device,
 ) -> Result<Option<SelfForcePrefix>> {
+    let Some(mut chain) = unpack_self_force_chain(batch, cfg, 1, device)? else {
+        return Ok(None);
+    };
+    Ok(Some(SelfForcePrefix {
+        prev_ctx: chain.init_ctx,
+        prev_act: chain.actions.remove(0),
+        mask: chain.masks.remove(0),
+    }))
+}
+
+/// Extract a `1..=context_len`-step preceding Self-Forcing chain on batches collated with
+/// `prefix_offset >= 1` (`rollout_len == 1`).
+pub fn unpack_self_force_chain(
+    batch: &SequenceBatch,
+    cfg: &WorldModelConfig,
+    prefix_offset: usize,
+    device: Device,
+) -> Result<Option<SelfForceChain>> {
     let [b, t, c, h, w] = batch.shape;
     let l = cfg.context_len;
     let c_z = cfg.latent_channels;
-    if c != c_z || t < l + 2 {
+    let k_steps = prefix_offset.min(l);
+    if k_steps == 0 || c != c_z || t < prefix_offset + l + 1 {
         return Ok(None);
     }
     let steps = t - 1;
-    let prev_act_step = l - 1;
-    let mut mask = Vec::with_capacity(b);
+    let start_off = prefix_offset - k_steps;
+    let isolate_boundaries = k_steps > 1;
+    let mut masks = vec![vec![0.0f32; b]; k_steps];
+    let mut reset_lanes = vec![Vec::new(); k_steps];
     let mut any_valid = false;
-    for bi in 0..b {
-        let idx = bi * steps + prev_act_step;
-        let step_ok = batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
-        let not_done = batch.dones.get(idx).copied().unwrap_or(0) == 0;
-        if step_ok && not_done {
-            mask.push(1.0f32);
-            any_valid = true;
-        } else {
-            mask.push(0.0f32);
+    let mut lane_valid = vec![true; b];
+
+    for k in (0..k_steps).rev() {
+        let step_idx = start_off + k + l - 1;
+        for bi in 0..b {
+            let idx = bi * steps + step_idx;
+            let step_ok = batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+            let not_done = batch.dones.get(idx).copied().unwrap_or(0) == 0;
+            if isolate_boundaries && !not_done {
+                reset_lanes[k].push(bi as u32);
+            }
+            if !(step_ok && not_done) {
+                lane_valid[bi] = false;
+            }
+            if lane_valid[bi] {
+                masks[k][bi] = 1.0f32;
+                any_valid = true;
+            }
         }
     }
     if !any_valid {
         return Ok(None);
     }
+
     let frame_elems = c_z * h * w;
     let ctx_elems = l * frame_elems;
+    let init_ep_starts = if isolate_boundaries {
+        interior_ep_start_slots(batch, b, l, steps, start_off)
+    } else {
+        vec![0usize; b]
+    };
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
-    for bi in 0..b {
-        let base = bi * t * frame_elems;
-        ctx_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
+    for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
+        let base = bi * t * frame_elems + start_off * frame_elems;
+        if ep_start == 0 {
+            ctx_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
+        } else {
+            let first_off = base + ep_start * frame_elems;
+            let first_frame = &batch.frames[first_off..first_off + frame_elems];
+            for _ in 0..ep_start {
+                ctx_buf.extend_from_slice(first_frame);
+            }
+            ctx_buf.extend_from_slice(&batch.frames[first_off..base + ctx_elems]);
+        }
     }
-    let mut prev_ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
-    let mut prev_act = pack_action_slice(batch, &cfg.action, b, l, steps, 0, false)?;
+    let mut init_ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
     if !device.is_cpu() {
-        prev_ctx = prev_ctx.to_device(device)?;
-        prev_act = prev_act.to_device(device)?;
+        init_ctx = init_ctx.to_device(device)?;
     }
-    Ok(Some(SelfForcePrefix { prev_ctx, prev_act, mask }))
+
+    let mut actions = Vec::with_capacity(k_steps);
+    for k in 0..k_steps {
+        let step_ep_starts = if isolate_boundaries {
+            interior_ep_start_slots(batch, b, l, steps, start_off + k)
+        } else {
+            vec![0usize; b]
+        };
+        let mut a_k = pack_action_slice_with_starts(
+            batch,
+            &cfg.action,
+            b,
+            l,
+            steps,
+            start_off + k,
+            &step_ep_starts,
+            false,
+        )?;
+        if !device.is_cpu() {
+            a_k = a_k.to_device(device)?;
+        }
+        actions.push(a_k);
+    }
+
+    Ok(Some(SelfForceChain { init_ctx, actions, masks, reset_lanes }))
+}
+
+fn interior_ep_start_slots(
+    batch: &SequenceBatch,
+    b: usize,
+    l: usize,
+    steps: usize,
+    offset: usize,
+) -> Vec<usize> {
+    let mut ep_starts = vec![0usize; b];
+    if l > 1 && batch.dones.len() >= b * steps {
+        for (bi, start_slot) in ep_starts.iter_mut().enumerate() {
+            let mut s0 = 0usize;
+            for slot in 0..(l - 1) {
+                if batch.dones[bi * steps + offset + slot] != 0 {
+                    s0 = slot + 1;
+                }
+            }
+            *start_slot = s0;
+        }
+    }
+    ep_starts
 }
 
 fn pack_action_slice(
@@ -229,15 +329,31 @@ fn pack_action_slice(
     offset: usize,
     force_last_valid: bool,
 ) -> Result<Tensor> {
+    let ep_starts = vec![0usize; b];
+    pack_action_slice_with_starts(batch, action_cfg, b, l, steps, offset, &ep_starts, force_last_valid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_action_slice_with_starts(
+    batch: &SequenceBatch,
+    action_cfg: &WorldActionConfig,
+    b: usize,
+    l: usize,
+    steps: usize,
+    offset: usize,
+    ep_start_slots: &[usize],
+    force_last_valid: bool,
+) -> Result<Tensor> {
     match *action_cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let null_idx = num_actions as u32;
             let mut a = Vec::with_capacity(b * l);
-            for bi in 0..b {
+            for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
                 for slot in 0..l {
                     let idx = bi * steps + offset + slot;
-                    let valid = (force_last_valid && slot + 1 == l)
-                        || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    let valid = slot >= ep_start
+                        && ((force_last_valid && slot + 1 == l)
+                            || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
                     a.push(if valid { batch.actions_discrete[idx] } else { null_idx });
                 }
             }
@@ -245,11 +361,12 @@ fn pack_action_slice(
         }
         WorldActionConfig::Continuous { dim } => {
             let mut a = Vec::with_capacity(b * l * (dim + 1));
-            for bi in 0..b {
+            for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
                 for slot in 0..l {
                     let idx = bi * steps + offset + slot;
-                    let valid = (force_last_valid && slot + 1 == l)
-                        || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    let valid = slot >= ep_start
+                        && ((force_last_valid && slot + 1 == l)
+                            || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
                     if valid {
                         let off = idx * dim;
                         a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
