@@ -266,6 +266,24 @@ fn dwb_split_plan(outer: usize, units_d: usize) -> (usize, usize) {
     (outer.div_ceil(chunk), chunk)
 }
 
+pub(super) fn check_storage_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &str) -> Result<()> {
+    check_buf(buf, elems, dtype, what)?;
+    if !buf.size().is_multiple_of(4) {
+        return Err(GpuError::Shape(format!(
+            "{what}: storage buffer size {} must be a multiple of 4 bytes",
+            buf.size()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(GpuError::Shape(format!("{op}: eps must be finite and >= 0 (got {eps})")));
+    }
+    Ok(())
+}
+
 pub(super) fn check_param_buf(
     ctx: &GpuContext,
     param: Option<(&wgpu::Buffer, DType)>,
@@ -278,7 +296,7 @@ pub(super) fn check_param_buf(
         return Err(GpuError::DType { op, dtype: pdt });
     }
     check_dtype(ctx, pdt, op)?;
-    check_buf(buf, len, pdt, op)
+    check_storage_buf(buf, len, pdt, op)
 }
 
 pub(super) fn check_u32_span(n: usize, op: &'static str) -> Result<()> {
@@ -303,12 +321,13 @@ fn norm_forward_impl(
     let op = if rms { "rms_norm" } else { "layer_norm" };
     let fn_op = if rms { "rms_norm_forward" } else { "layer_norm_forward" };
     check_dtype(ctx, dtype, fn_op)?;
+    check_eps(eps, fn_op)?;
     let total = prod(&[outer, d])?;
-    check_buf(x, total, dtype, op)?;
-    check_buf(y, total, dtype, op)?;
-    check_buf(rstd, outer, DType::F32, op)?;
+    check_storage_buf(x, total, dtype, op)?;
+    check_storage_buf(y, total, dtype, op)?;
+    check_storage_buf(rstd, outer, DType::F32, op)?;
     if let Some(m) = mean {
-        check_buf(m, outer, DType::F32, op)?;
+        check_storage_buf(m, outer, DType::F32, op)?;
     }
     check_param_buf(ctx, weight, d, dtype, fn_op)?;
     check_param_buf(ctx, bias, d, dtype, fn_op)?;
@@ -347,6 +366,9 @@ fn norm_forward_impl(
 
 /// Fused LayerNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` params, `F32` stats),
 /// writing `y [outer, d]`, `mean [outer]`, `rstd [outer]`.
+///
+/// All bound storage buffers (including odd-length `F16` activation and parameter buffers) must have byte sizes
+/// that are multiples of 4 (as [`GpuContext::alloc`] guarantees).
 #[allow(clippy::too_many_arguments)]
 pub fn layer_norm_forward_typed(
     ctx: &GpuContext,
@@ -414,6 +436,9 @@ pub fn layer_norm_forward(
 
 /// Fused RMSNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight, `F32` stats),
 /// writing `y [outer, d]` and `rstd [outer]`.
+///
+/// All bound storage buffers (including odd-length `F16` activation and parameter buffers) must have byte sizes
+/// that are multiples of 4 (as [`GpuContext::alloc`] guarantees).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_forward_typed(
     ctx: &GpuContext,
@@ -483,15 +508,15 @@ fn norm_backward_impl(
     check_dtype(ctx, dtype, op)?;
     let total = prod(&[outer, d])?;
     for buf in [x, grad, dx] {
-        check_buf(buf, total, dtype, op)?;
+        check_storage_buf(buf, total, dtype, op)?;
     }
-    check_buf(rstd, outer, DType::F32, op)?;
+    check_storage_buf(rstd, outer, DType::F32, op)?;
     if let Some(m) = mean {
-        check_buf(m, outer, DType::F32, op)?;
+        check_storage_buf(m, outer, DType::F32, op)?;
     }
     check_param_buf(ctx, weight, d, dtype, op)?;
     for opt in [dweight, dbias].into_iter().flatten() {
-        check_buf(opt, d, DType::F32, op)?;
+        check_storage_buf(opt, d, DType::F32, op)?;
     }
     if outer == 0 || d == 0 {
         for opt in [dweight, dbias].into_iter().flatten() {
@@ -569,6 +594,9 @@ fn norm_backward_impl(
 
 /// Fused LayerNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight,
 /// `F32` stats and parameter gradients).
+///
+/// All bound storage buffers (including odd-length `F16` activation and parameter buffers) must have byte sizes
+/// that are multiples of 4 (as [`GpuContext::alloc`] guarantees).
 #[allow(clippy::too_many_arguments)]
 pub fn layer_norm_backward_typed(
     ctx: &GpuContext,
@@ -639,6 +667,9 @@ pub fn layer_norm_backward(
 
 /// Fused RMSNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight,
 /// `F32` stats and parameter gradients).
+///
+/// All bound storage buffers (including odd-length `F16` activation and parameter buffers) must have byte sizes
+/// that are multiples of 4 (as [`GpuContext::alloc`] guarantees).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_backward_typed(
     ctx: &GpuContext,

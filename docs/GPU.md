@@ -790,8 +790,8 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   recorded by folo-nn's `BatchNorm2d` as one custom op); `layer_norm` / `layer_norm_backward`, `rms_norm` /
   `rms_norm_backward`, and `group_norm` / `group_norm_backward` are the fused native F32/F16 normalisation kernels
   above (`Tensor::layer_norm`, `Tensor::rms_norm`, `Tensor::group_norm`, accepting F16 activations with either F32 AMP
-  master parameters or F16 parameters while accumulating statistics and parameter gradients in F32 with zero host or
-  cast round trips); `optimizer_step` is the update kernel
+  master parameters — zero host or cast round trips — or F16 parameters, accumulating statistics and parameter
+  gradients in F32 and casting trainable F16 parameter gradients back to F16); `optimizer_step` is the update kernel
   (`Tensor::optimizer_step_`) and `optimizer_step_many` / `unscale_check_many` its multi-tensor form
   (`Tensor::optimizer_step_many_`, `Tensor::unscale_check_many_`), which folo-nn's SGD, AdamW, EMA, gradient
   accumulation and loss scaler use on the GPU: a folo-n step's 255 parameters take 16 dispatches per pass instead

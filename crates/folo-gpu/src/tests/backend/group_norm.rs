@@ -150,6 +150,11 @@ fn group_norm_edge_cases_and_validation() {
 
     // 3. Extreme finite magnitudes stay finite and match CPU on subgroup + portable paths.
     let uncached: Vec<f32> = (0..4100).map(|i| if i < 2050 { 1e37 } else { -1e37 }).collect();
+    let mut min_pos_vals = vec![0.0f32; 64];
+    min_pos_vals[0] = f32::MIN_POSITIVE;
+    min_pos_vals[1] = -f32::MIN_POSITIVE;
+    let mut g_first = vec![0.0f32; 64];
+    g_first[0] = 1.0;
     for portable in [false, true] {
         let _fg = force_no_subgroups(portable);
         for (vals, shape, g) in [
@@ -163,6 +168,60 @@ fn group_norm_edge_cases_and_validation() {
             let got = cpu.to_device(dev).unwrap().group_norm(g, None, None, 0.0).unwrap();
             assert_close_t(&got, &cpu.group_norm(g, None, None, 0.0).unwrap(), 1e-5, 1e-5, "gn extreme fwd");
         }
+        // Huge asymmetric inputs where `x - mean` would overflow F32 (`3e38 - 1.5e38` vs `-3e38 - 1.5e38`).
+        let asym = Tensor::from_slice(&[3e38f32, 3e38, -3e38, 3e38], [1, 1, 1, 4])
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
+            .detach()
+            .requires_grad_();
+        let w_asym = Tensor::ones([1]).to_device(dev).unwrap().detach().requires_grad_();
+        let g_asym =
+            Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [1, 1, 1, 4]).unwrap().to_device(dev).unwrap();
+        let y_asym = asym.group_norm(1, Some(&w_asym), None, 0.0).unwrap();
+        let y_asym_v = y_asym.to_vec::<f32>().unwrap();
+        let inv_s3 = 1.0f32 / 3.0f32.sqrt();
+        for (got, want) in y_asym_v.iter().zip([inv_s3, inv_s3, -3.0 * inv_s3, inv_s3]) {
+            assert!((got - want).abs() < 1e-5, "gn asym fwd p={portable}: {y_asym_v:?}");
+        }
+        let gr_asym = y_asym.backward_with(&g_asym).unwrap();
+        let dw_asym = gr_asym.get(&w_asym).unwrap().to_vec::<f32>().unwrap()[0];
+        assert!((dw_asym - inv_s3).abs() < 1e-5, "gn asym dw p={portable}: {dw_asym}");
+        assert!(gr_asym.get(&asym).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+
+        // LayerNorm forward also avoids premature `x - mean` overflow on `[3e38, 3e38, -3e38, 3e38]`.
+        let ln_asym = Tensor::from_slice(&[3e38f32, 3e38, -3e38, 3e38], [1, 4])
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
+            .layer_norm(None, None, 0.0)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        for (got, want) in ln_asym.iter().zip([inv_s3, inv_s3, -3.0 * inv_s3, inv_s3]) {
+            assert!((got - want).abs() < 1e-5, "ln asym fwd p={portable}: {ln_asym:?}");
+        }
+
+        // Tiny sub-rstd input (`[+MIN_POSITIVE, -MIN_POSITIVE, 0*62]`, `eps = 0`) where `1/std` overflows F32:
+        // forward `y` and backward `dweight` (~sqrt(32)) and `dx` must remain finite and accurate.
+        let x_min = Tensor::from_vec(min_pos_vals.clone(), [1, 1, 1, 64])
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
+            .detach()
+            .requires_grad_();
+        let w_min = Tensor::ones([1]).to_device(dev).unwrap().detach().requires_grad_();
+        let g_min = Tensor::from_vec(g_first.clone(), [1, 1, 1, 64]).unwrap().to_device(dev).unwrap();
+        let y_min = x_min.group_norm(1, Some(&w_min), None, 0.0).unwrap();
+        let y_min_v = y_min.to_vec::<f32>().unwrap();
+        let s32 = 32.0f32.sqrt();
+        assert!((y_min_v[0] - s32).abs() < 1e-4 && (y_min_v[1] + s32).abs() < 1e-4, "{:?}", &y_min_v[..4]);
+        assert!(y_min_v[2..].iter().all(|&v| v == 0.0));
+        let gr_min = y_min.backward_with(&g_min).unwrap();
+        let dw_min = gr_min.get(&w_min).unwrap().to_vec::<f32>().unwrap()[0];
+        assert!((dw_min - s32).abs() < 1e-4, "gn min_pos dw p={portable}: {dw_min}");
+        assert!(gr_min.get(&x_min).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+
         // Extreme backward (`rstd < 1e-30`) stays finite.
         let x_ext = Tensor::from_slice(&[1e35f32, -1e35, 1e35, -1e35], [1, 1, 2, 2])
             .unwrap()
@@ -190,18 +249,21 @@ fn group_norm_edge_cases_and_validation() {
         "gn NaN/Inf",
     );
 
-    // 5. Direct GpuBackend validation.
+    // 5. Direct GpuBackend and raw kernel validation (including empty-batch device checks, invalid eps, and unaligned F16 buffers).
     let Some(ctx) = crate::tests::ctx() else { return };
     let backend = crate::GpuBackend::new(ctx.clone(), Device::Gpu(0));
     let (f32_s, u32_s) = (
         backend.full(Device::Gpu(0), DType::F32, 16, 1.0).unwrap(),
         backend.full(Device::Gpu(0), DType::U32, 16, 1.0).unwrap(),
     );
+    let cpu_empty = folo_core::Storage::Cpu(folo_core::CpuStorage::F32(Vec::new()));
     let l4d = Layout::contiguous(Shape::from([1, 4, 2, 2]));
+    let l4d_empty = Layout::contiguous(Shape::from([0, 4, 2, 2]));
+    let l2d_empty = Layout::contiguous(Shape::from([0, 4]));
     let l3d = Layout::contiguous(Shape::from([1, 4, 4]));
     let l_oob = Layout::new(Shape::from([1, 4, 2, 2]), vec![16, 4, 2, 1].into(), 4);
-    let l_stat = Layout::contiguous(Shape::from([2]));
-    let l_bad_stat = Layout::contiguous(Shape::from([3]));
+    let l_stat = Layout::contiguous(Shape::from([2, 3]));
+    let l_bad_stat = Layout::contiguous(Shape::from([2, 2]));
     let l_w = Layout::contiguous(Shape::from([4]));
     let l_bad_w = Layout::contiguous(Shape::from([3]));
     let (x, x_u32, x_3d, x_oob) = (
@@ -223,18 +285,177 @@ fn group_norm_edge_cases_and_validation() {
         backend.group_norm(x_u32, 2, None, None, 1e-5).is_err(),
         backend.group_norm(x_oob, 2, None, None, 1e-5).is_err(),
         backend.group_norm(x, 2, Some(bad_w), None, 1e-5).is_err(),
-        backend.group_norm_backward(x, x_u32, 2, Some(w_ok), st, st, true, true).is_err(),
-        backend.group_norm_backward(x, x_3d, 2, Some(w_ok), st, st, true, true).is_err(),
-        backend.group_norm_backward(x, x, 2, Some(w_ok), bad_st, st, true, true).is_err(),
-        backend.group_norm_backward(x, x, 2, Some(w_ok), st, bad_st, true, true).is_err(),
+        backend.group_norm(View::new(&cpu_empty, &l4d_empty), 2, None, None, 1e-5).is_err(),
+        backend.layer_norm(View::new(&cpu_empty, &l2d_empty), None, None, 1e-5).is_err(),
+        backend.rms_norm(View::new(&cpu_empty, &l2d_empty), None, 1e-5).is_err(),
+        backend.group_norm_backward(x, x_u32, 2, Some(w_ok), st, true, true, true).is_err(),
+        backend.group_norm_backward(x, x_3d, 2, Some(w_ok), st, true, true, true).is_err(),
+        backend.group_norm_backward(x, x, 2, Some(w_ok), bad_st, true, true, true).is_err(),
     ] {
         assert!(err);
+    }
+
+    // Raw kernel validation: invalid eps and unaligned 6-byte F16 storage buffers fail cleanly before dispatch.
+    let ok_f32 = ctx.alloc(64).unwrap();
+    for bad_eps in [-1.0f32, f32::NAN, f32::INFINITY] {
+        assert!(
+            crate::kernels::group_norm::group_norm_forward_typed(
+                &ctx,
+                ok_f32.raw(),
+                None,
+                None,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                1,
+                4,
+                4,
+                2,
+                bad_eps,
+                crate::DType::F32,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::kernels::layer_norm::layer_norm_forward_typed(
+                &ctx,
+                ok_f32.raw(),
+                None,
+                None,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                ok_f32.raw(),
+                2,
+                4,
+                bad_eps,
+                crate::DType::F32,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::kernels::layer_norm::rms_norm_forward_typed(
+                &ctx,
+                ok_f32.raw(),
+                None,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                2,
+                4,
+                bad_eps,
+                crate::DType::F32,
+            )
+            .is_err()
+        );
+    }
+    if ctx.caps().shader_f16 {
+        let odd6 = ctx.device().unwrap().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("odd6_f16"),
+            size: 6,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        assert!(
+            crate::kernels::group_norm::group_norm_forward_typed(
+                &ctx,
+                ok_f32.raw(),
+                Some((&odd6, crate::DType::F16)),
+                None,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                1,
+                3,
+                1,
+                1,
+                1e-5,
+                crate::DType::F16,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::kernels::group_norm::group_norm_backward_typed(
+                &ctx,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                Some((&odd6, crate::DType::F16)),
+                ok_f32.raw(),
+                Some(ok_f32.raw()),
+                None,
+                None,
+                1,
+                3,
+                1,
+                1,
+                crate::DType::F16,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::kernels::layer_norm::layer_norm_forward_typed(
+                &ctx,
+                &odd6,
+                None,
+                None,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                ok_f32.raw(),
+                1,
+                3,
+                1e-5,
+                crate::DType::F16,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::kernels::layer_norm::rms_norm_forward_typed(
+                &ctx,
+                ok_f32.raw(),
+                Some((&odd6, crate::DType::F16)),
+                ok_f32.raw(),
+                ok_f32.raw(),
+                1,
+                3,
+                1e-5,
+                crate::DType::F16,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::kernels::layer_norm::layer_norm_backward_typed(
+                &ctx,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                Some((&odd6, crate::DType::F16)),
+                ok_f32.raw(),
+                ok_f32.raw(),
+                ok_f32.raw(),
+                None,
+                None,
+                1,
+                3,
+                crate::DType::F16,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::kernels::layer_norm::rms_norm_backward_typed(
+                &ctx,
+                ok_f32.raw(),
+                ok_f32.raw(),
+                Some((&odd6, crate::DType::F16)),
+                ok_f32.raw(),
+                ok_f32.raw(),
+                None,
+                1,
+                3,
+                crate::DType::F16,
+            )
+            .is_err()
+        );
     }
 }
 
 #[test]
 fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
-    let Some((ctx, dev)) = register_private_dev(12) else { return };
+    let Some((ctx, dev)) = register_private_dev(16) else { return };
     if !ctx.caps().shader_f16 {
         eprintln!("note: skipping f16 group_norm AMP test, adapter has no shader-f16");
         return;
@@ -309,26 +530,173 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
     assert!(db16.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite() && (v - 131_072.0).abs() < 1e-1));
     assert_close_t(dw16, g32.get(&wr).unwrap(), 2e-1, 5e-4, "gn f16 large-grad dw");
 
-    // 3. Mixed param dtypes (F16 weight + F32 bias, and F32 weight + F16 bias) and all-F16 across all 3 vec tiers.
+    // 3. Mixed param dtypes (F16 weight + F32 bias, F32 weight + F16 bias, and all-F16) numerical parity across all 3 vec tiers.
     for &(shape, g) in &[([2usize, 8, 4, 4], 4usize), ([2, 8, 1, 3], 2), ([2, 6, 3, 5], 3)] {
         let c = shape[1];
         let x_q = f16_round(&randn(&shape, 1260 + c as u64));
         let (w_q, b_q) =
             (f16_round(&randn(&[c], 1261).add_scalar(1.0).unwrap()), f16_round(&randn(&[c], 1262)));
-        let gu = f16_round(&randn(&shape, 1263)).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+        let gu_q = f16_round(&randn(&shape, 1263));
+        let (x32, wr, br) = (lift(&x_q, DType::F32), lift(&w_q, DType::F32), lift(&b_q, DType::F32));
+        let y32 = x32.group_norm(g, Some(&wr), Some(&br), 1e-5).unwrap();
+        let g32 = y32.backward_with(&gu_q.to_device(dev).unwrap()).unwrap();
+        let gu = gu_q.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
         for (w_dt, b_dt) in [(DType::F16, DType::F16), (DType::F16, DType::F32), (DType::F32, DType::F16)] {
             let (xa, wa, ba) = (lift(&x_q, DType::F16), lift(&w_q, w_dt), lift(&b_q, b_dt));
             let ya = xa.group_norm(g, Some(&wa), Some(&ba), 1e-5).unwrap();
             assert_eq!(ya.dtype(), DType::F16);
-            let ga = ya.backward_with(&gu).unwrap();
-            assert_eq!(
-                (ga.get(&xa).unwrap().dtype(), ga.get(&wa).unwrap().dtype(), ga.get(&ba).unwrap().dtype()),
-                (DType::F16, w_dt, b_dt)
+            assert_close_t(
+                &f32_t(&ya),
+                &y32,
+                4e-3,
+                4e-3,
+                &format!("gn mixed-p {shape:?} {w_dt:?}/{b_dt:?} y"),
             );
+            let ga = ya.backward_with(&gu).unwrap();
+            let (dx, dw, db) = (ga.get(&xa).unwrap(), ga.get(&wa).unwrap(), ga.get(&ba).unwrap());
+            assert_eq!((dx.dtype(), dw.dtype(), db.dtype()), (DType::F16, w_dt, b_dt));
+            assert_close_t(&f32_t(dx), g32.get(&x32).unwrap(), 8e-3, 6e-3, "gn mixed-p dx");
+            let dw_ref = if w_dt == DType::F16 {
+                f16_round(g32.get(&wr).unwrap())
+            } else {
+                g32.get(&wr).unwrap().clone()
+            };
+            let db_ref = if b_dt == DType::F16 {
+                f16_round(g32.get(&br).unwrap())
+            } else {
+                g32.get(&br).unwrap().clone()
+            };
+            assert_close_t(&f32_t(dw), &dw_ref, 2e-2, 6e-3, "gn mixed-p dw");
+            assert_close_t(&f32_t(db), &db_ref, 2e-2, 6e-3, "gn mixed-p db");
         }
     }
 
-    // 4. Dispatch trace: mixed-AMP F16 GroupNorm, LayerNorm, and RMSNorm emit zero `cast` dispatches.
+    // 4. F32 upstream gradient seed (70_000.0 > f16::MAX) on F16 norm output is preserved without narrowing.
+    {
+        let (x_ln, w_ln, b_ln) = (
+            lift(&f16_round(&randn(&[2, 4], 1280)), DType::F16),
+            lift(&randn(&[4], 1281).add_scalar(1.0).unwrap(), DType::F32),
+            lift(&randn(&[4], 1282), DType::F32),
+        );
+        let seed_2d = Tensor::full([2, 4], 70_000.0f32).to_device(dev).unwrap();
+        let gr_ln = x_ln.layer_norm(Some(&w_ln), Some(&b_ln), 1e-5).unwrap().backward_with(&seed_2d).unwrap();
+        assert!(
+            gr_ln.get(&b_ln).unwrap().to_vec::<f32>().unwrap().iter().all(|v| (v - 140_000.0).abs() < 1e-1)
+        );
+
+        let x_rms =
+            lift(&f16_round(&randn(&[2, 4], 1283).abs().unwrap().add_scalar(0.5).unwrap()), DType::F16);
+        let w_rms = lift(&randn(&[4], 1284).add_scalar(1.0).unwrap(), DType::F32);
+        let gr_rms = x_rms.rms_norm(Some(&w_rms), 1e-5).unwrap().backward_with(&seed_2d).unwrap();
+        assert!(
+            gr_rms
+                .get(&w_rms)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite() && *v > 70_000.0)
+        );
+
+        let (x_gn, w_gn, b_gn) = (
+            lift(&f16_round(&randn(&[2, 4, 2, 2], 1285)), DType::F16),
+            lift(&randn(&[4], 1286).add_scalar(1.0).unwrap(), DType::F32),
+            lift(&randn(&[4], 1287), DType::F32),
+        );
+        let seed_4d = Tensor::full([2, 4, 2, 2], 70_000.0f32).to_device(dev).unwrap();
+        let gr_gn =
+            x_gn.group_norm(2, Some(&w_gn), Some(&b_gn), 1e-5).unwrap().backward_with(&seed_4d).unwrap();
+        // 2 * 2 * 2 = 8 elements per channel -> db = 560_000.0.
+        assert!(
+            gr_gn.get(&b_gn).unwrap().to_vec::<f32>().unwrap().iter().all(|v| (v - 560_000.0).abs() < 1.0)
+        );
+    }
+
+    // 5. IEEE-754 RNE F16 overflow threshold (|v| >= 65520 -> ±Inf, 65519 -> finite 65504) on scalar & vec4
+    //    for both forward `y` and backward `dx` so AMP non-finite checks never miss overflow.
+    {
+        // Exact AMP dx overflow regression: x=[0,0], w=[65524,65524], eps=1, g=[1,-1] -> dx=[+Inf,-Inf] (scalar & vec4).
+        for d in [2usize, 4usize] {
+            let x0 = lift(&Tensor::zeros([1, d]), DType::F16);
+            let w_ov = Tensor::full([d], 65_524.0f32).to_device(dev).unwrap();
+            let g_vals: Vec<f32> = (0..d).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+            let g_ov = Tensor::from_vec(g_vals, [1, d])
+                .unwrap()
+                .to_device(dev)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap();
+            let dx = x0
+                .layer_norm(Some(&w_ov), None, 1.0)
+                .unwrap()
+                .backward_with(&g_ov)
+                .unwrap()
+                .get(&x0)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            for (i, &v) in dx.iter().enumerate() {
+                let want_pos = i % 2 == 0;
+                assert!(v.is_infinite() && v.is_sign_positive() == want_pos, "ln dx overflow d={d}: {dx:?}");
+            }
+            // Below threshold (65519.0) rounds to finite ±65504.0.
+            let w_fin = Tensor::full([d], 65_519.0f32).to_device(dev).unwrap();
+            let dx_fin = x0
+                .layer_norm(Some(&w_fin), None, 1.0)
+                .unwrap()
+                .backward_with(&g_ov)
+                .unwrap()
+                .get(&x0)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(dx_fin.iter().all(|v| v.is_finite() && (v.abs() - 65_504.0).abs() < 1.0), "{dx_fin:?}");
+        }
+        // Forward y overflow at 65520.0 vs finite at 65519.0 on GroupNorm (scalar hw=3 & HW_VEC4 hw=4) and RMSNorm.
+        for hw in [3usize, 4usize] {
+            let x_gn = Tensor::ones([1, 2, 1, hw]).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+            let b_ov = Tensor::from_slice(&[65_520.0f32, -65_520.0], [2]).unwrap().to_device(dev).unwrap();
+            let y_ov = x_gn
+                .group_norm(1, None, Some(&b_ov), 1.0)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(y_ov[..hw].iter().all(|v| v.is_infinite() && v.is_sign_positive()), "{y_ov:?}");
+            assert!(y_ov[hw..].iter().all(|v| v.is_infinite() && v.is_sign_negative()), "{y_ov:?}");
+            let b_fin = Tensor::from_slice(&[65_519.0f32, -65_519.0], [2]).unwrap().to_device(dev).unwrap();
+            let y_fin = x_gn
+                .group_norm(1, None, Some(&b_fin), 1.0)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(y_fin.iter().all(|v| v.is_finite() && (v.abs() - 65_504.0).abs() < 1.0), "{y_fin:?}");
+        }
+        let x_rms = Tensor::ones([1, 4]).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+        let w_rms_ov = Tensor::from_slice(&[65_520.0f32, -65_520.0, 65_519.0, -65_519.0], [4])
+            .unwrap()
+            .to_device(dev)
+            .unwrap();
+        let y_rms = x_rms
+            .rms_norm(Some(&w_rms_ov), 0.0)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(y_rms[0] == f32::INFINITY && y_rms[1] == f32::NEG_INFINITY, "{y_rms:?}");
+        assert!((y_rms[2] - 65_504.0).abs() < 1.0 && (y_rms[3] + 65_504.0).abs() < 1.0, "{y_rms:?}");
+    }
+
+    // 6. Dispatch trace: mixed-AMP F16 GroupNorm, LayerNorm, and RMSNorm emit zero `cast` dispatches,
+    //    and frozen-`x` affine-only GroupNorm skips `gn_bwd_dx`.
     let (gn_x, gn_w, gn_b) = (
         lift(&randn(&[2, 16, 8, 8], 1270), DType::F16),
         lift(&randn(&[16], 1271), DType::F32),
@@ -339,6 +707,16 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
         gn_x.group_norm(4, Some(&gn_w), Some(&gn_b), 1e-5).unwrap().backward_with(&gn_g).unwrap()
     });
     assert_eq!(gn_ops, vec!["gn_fwd", "gn_bwd_dx", "gn_bwd_dwb"]);
+
+    let gn_x_frozen = gn_x.detach();
+    let gn_b_only = lift(&randn(&[16], 1276), DType::F32);
+    let (gr_b_only, b_only_ops) = trace_with(&ctx, || {
+        gn_x_frozen.group_norm(4, None, Some(&gn_b_only), 1e-5).unwrap().backward_with(&gn_g).unwrap()
+    });
+    assert_eq!(b_only_ops, vec!["gn_fwd", "gn_bwd_param"]);
+    assert!(gr_b_only.get(&gn_x_frozen).is_none());
+    let db_ref = gn_g.to_dtype(DType::F32).unwrap().sum([0, 2, 3], false).unwrap();
+    assert_close_t(gr_b_only.get(&gn_b_only).unwrap(), &db_ref, 5e-3, 1e-3, "gn frozen-x db");
 
     let (ln_x, ln_w, ln_b) = (
         lift(&randn(&[8, 32], 1273), DType::F16),

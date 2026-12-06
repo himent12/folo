@@ -243,30 +243,7 @@ pub(super) fn index_at_fn(idx64: bool) -> &'static str {
     }
 }
 
-/// Exact integer IEEE-754 RNE f32-bits -> binary16 bits (`half` crate NaN encoding), shared by `cast_any` and `cast_f16_vec4`.
-pub(super) const FN_F16_ENCODE: &str = r#"
-fn f16bits_u32(b: u32) -> u32 {
-  let sgn = (b >> 16u) & 0x8000u;
-  let a = b & 0x7fffffffu;
-  if (a > 0x7f800000u) { return sgn | 0x7e00u | ((a >> 13u) & 0x3ffu); }
-  if (a >= 0x477ff000u) { return sgn | 0x7c00u; }
-  let e = i32(a >> 23u) - 127;
-  if (e >= -14) {
-    var out = (u32(e + 15) << 10u) | ((a >> 13u) & 0x3ffu);
-    let rem = a & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (out & 1u) == 1u)) { out += 1u; }
-    return sgn | out;
-  }
-  if (e < -25) { return sgn; }
-  let m = (a & 0x7fffffu) | 0x800000u;
-  let s = u32(-e - 1);
-  var out = m >> s;
-  let rem = m & ((1u << s) - 1u);
-  let half = 1u << (s - 1u);
-  if (rem > half || (rem == half && (out & 1u) == 1u)) { out += 1u; }
-  return sgn | out;
-}
-"#;
+pub(super) use super::FN_F16_ENCODE;
 
 /// Exact integer binary16 bits -> f32 bits (matches `half::f16::to_f32`), shared by `cast_any` and `cast_f16_vec4`.
 pub(super) const FN_F16_DECODE: &str = r#"

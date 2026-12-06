@@ -14,11 +14,10 @@
 //!    tree fallback), and split-K finishing via `reduce::reduce_as` when `N * hw_u` is large and `C` is small.
 
 use super::layer_norm::{
-    LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, check_param_buf, check_u32_span,
+    LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, check_eps, check_param_buf, check_storage_buf,
+    check_u32_span,
 };
-use super::{
-    WGSL_LANE_SUM, check_buf, prod, reduce, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
-};
+use super::{WGSL_LANE_SUM, prod, reduce, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -31,6 +30,15 @@ const GN_CACHE_MAX: usize = 1024;
 const GN_DWB_SPLIT_MIN_M: usize = 2048;
 /// Minimum units per split chunk for `dweight` / `dbias`.
 const GN_DWB_MIN_CHUNK: usize = 512;
+
+const GN_XH_HELPER: &str = "
+fn gn_xh(x: vec4<f32>, mean: f32, rstd_s: f32, scale: f32) -> vec4<f32> {
+    if (scale != 1.0) {
+        return (x * scale - vec4<f32>(mean * scale)) * rstd_s;
+    }
+    return (x - vec4<f32>(mean)) * rstd_s;
+}
+";
 
 fn scalar_param_prelude(ty: &str, load_fn: &str, f16: bool) -> String {
     if f16 {
@@ -48,7 +56,7 @@ fn gen_gn_row(s: &Spec, body: &str, entry_fn: &str, has_bias_binding: bool) -> S
     let extra = if sg { REDUCE_EXTRA_SG } else { REDUCE_EXTRA_PORTABLE };
     let pb = if has_bias_binding { scalar_param_prelude("PB_S", "PBS", b_f16) } else { String::new() };
     format!(
-        "{}{}{}const CACHE_ROW: bool = {};\nconst RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}\
+        "{}{}{}const CACHE_ROW: bool = {};\nconst RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\
          var<workgroup> sh_a: array<f32, {n}>;\n\
          var<workgroup> sh_b: array<f32, {n}>;\n\
          var<workgroup> sh_c: array<f32, {n}>;\n\
@@ -93,12 +101,12 @@ fn gen_gn_bwd_dwb(spec: &Spec, two_out: bool) -> String {
              }"
         };
         (
-            "@group(0) @binding(5) var<storage, read_write> DW: array<f32>;\n\
-             @group(0) @binding(6) var<storage, read_write> DB: array<f32>;",
+            "@group(0) @binding(4) var<storage, read_write> DW: array<f32>;\n\
+             @group(0) @binding(5) var<storage, read_write> DB: array<f32>;",
             format!("var<workgroup> sh_a: array<f32, {sh_n}>;\nvar<workgroup> sh_b: array<f32, {sh_n}>;"),
             "var aw = 0.0; var ab = 0.0;",
-            "let ng = n * num_groups + g;\n\
-             aw += lane_sum(gv * norm_xh(V4(X[idx]), MEAN[ng], RSTD[ng]));\n\
+            "let sb = (n * num_groups + g) * 3u;\n\
+             aw += lane_sum(gv * gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u]));\n\
              ab += lane_sum(gv);",
             reduce,
         )
@@ -121,12 +129,12 @@ fn gen_gn_bwd_dwb(spec: &Spec, two_out: bool) -> String {
              if (lid == 0u && valid) { OUTB[sidx * channels + c] = sh_a[0]; }"
         };
         (
-            "@group(0) @binding(5) var<storage, read_write> OUTB: array<f32>;",
+            "@group(0) @binding(4) var<storage, read_write> OUTB: array<f32>;",
             format!("var<workgroup> sh_a: array<f32, {sh_n}>;"),
             "var acc = 0.0;",
             "if (MODE == 0u) {\n\
-                 let ng = n * num_groups + g;\n\
-                 acc += lane_sum(gv * norm_xh(V4(X[idx]), MEAN[ng], RSTD[ng]));\n\
+                 let sb = (n * num_groups + g) * 3u;\n\
+                 acc += lane_sum(gv * gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u]));\n\
              } else {\n\
                  acc += lane_sum(gv);\n\
              }",
@@ -135,11 +143,10 @@ fn gen_gn_bwd_dwb(spec: &Spec, two_out: bool) -> String {
     };
     let entry = wg256_entry("gn_bwd_dwb_run", sg);
     format!(
-        "{pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}\n\
+        "{pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\n\
          @group(0) @binding(1) var<storage, read> X: array<E>;\n\
          @group(0) @binding(2) var<storage, read> G: array<E>;\n\
-         @group(0) @binding(3) var<storage, read> MEAN: array<f32>;\n\
-         @group(0) @binding(4) var<storage, read> RSTD: array<f32>;\n\
+         @group(0) @binding(3) var<storage, read> STATS: array<f32>;\n\
          {out_binds}\n{sh_decls}\n\
          fn gn_bwd_dwb_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
              let gid = wid.y * nwg.x + wid.x;\n\
@@ -170,26 +177,26 @@ use Access::{Read as R, ReadWrite as RW};
 
 static GN_FWD: KernelDef = KernelDef {
     name: "gn_fwd",
-    storage: &[R, R, R, RW, RW, RW],
+    storage: &[R, R, R, RW, RW],
     source: Source::Generated(|s| {
         gen_gn_row(s, include_str!("../shaders/group_norm_fwd.wgsl"), "gn_fwd_run", true)
     }),
 };
 static GN_BWD_DX: KernelDef = KernelDef {
     name: "gn_bwd_dx",
-    storage: &[R, R, R, R, R, RW],
+    storage: &[R, R, R, R, RW],
     source: Source::Generated(|s| {
         gen_gn_row(s, include_str!("../shaders/group_norm_bwd_dx.wgsl"), "gn_bwd_dx_run", false)
     }),
 };
 static GN_BWD_DWB: KernelDef = KernelDef {
     name: "gn_bwd_dwb",
-    storage: &[R, R, R, R, RW, RW],
+    storage: &[R, R, R, RW, RW],
     source: Source::Generated(|s| gen_gn_bwd_dwb(s, true)),
 };
 static GN_BWD_PARAM: KernelDef = KernelDef {
     name: "gn_bwd_param",
-    storage: &[R, R, R, R, RW],
+    storage: &[R, R, R, RW],
     source: Source::Generated(|s| gen_gn_bwd_dwb(s, false)),
 };
 
@@ -229,7 +236,11 @@ fn check_gn_dims(
 }
 
 /// Fused GroupNorm forward over dense NCHW `[n, c, hw]` (`F32` or `F16` activations and params, `F32` stats),
-/// writing `y [n, c, hw]`, `mean [n * num_groups]`, `rstd [n * num_groups]`.
+/// writing `y [n, c, hw]` and `stats [n * num_groups, 3]` where each row holds `(mean, rstd_scaled, scale)`
+/// with `rstd = rstd_scaled * scale`.
+///
+/// All bound storage buffers (including odd-length `F16` activation and parameter buffers) must have byte sizes
+/// that are multiples of 4 (as [`GpuContext::alloc`] guarantees).
 #[allow(clippy::too_many_arguments)]
 pub fn group_norm_forward_typed(
     ctx: &GpuContext,
@@ -237,8 +248,7 @@ pub fn group_norm_forward_typed(
     weight: Option<(&wgpu::Buffer, DType)>,
     bias: Option<(&wgpu::Buffer, DType)>,
     y: &wgpu::Buffer,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
+    stats: &wgpu::Buffer,
     n: usize,
     c: usize,
     hw: usize,
@@ -248,17 +258,19 @@ pub fn group_norm_forward_typed(
 ) -> Result<()> {
     let op = "group_norm_forward";
     check_dtype(ctx, dtype, op)?;
+    check_eps(eps, op)?;
     let (cpg, m, ng, total) = check_gn_dims(n, c, hw, num_groups, op)?;
-    check_buf(x, total, dtype, op)?;
-    check_buf(y, total, dtype, op)?;
-    check_buf(mean, ng, DType::F32, op)?;
-    check_buf(rstd, ng, DType::F32, op)?;
+    let stats_len = prod(&[ng, 3])?;
+    check_storage_buf(x, total, dtype, op)?;
+    check_storage_buf(y, total, dtype, op)?;
+    check_storage_buf(stats, stats_len, DType::F32, op)?;
     check_param_buf(ctx, weight, c, dtype, op)?;
     check_param_buf(ctx, bias, c, dtype, op)?;
     if total == 0 {
         return Ok(());
     }
     check_u32_span(total, op)?;
+    check_u32_span(stats_len, op)?;
     let vec4 = m.is_multiple_of(4);
     let hw_vec4 = vec4 && hw.is_multiple_of(4);
     let units = if vec4 { m / 4 } else { m };
@@ -289,23 +301,26 @@ pub fn group_norm_forward_typed(
         .f(eps.sqrt());
     ctx.dispatch(
         &k,
-        &[x, weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b), y, mean, rstd],
+        &[x, weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b), y, stats],
         &p,
         ctx.grid_1d(ng as u64 * 256, 256)?,
     )
 }
 
-/// Fused GroupNorm backward over dense NCHW `[n, c, hw]` (`F32` or `F16` activations and weight, `F32` stats
-/// and parameter gradients), writing `dx [n, c, hw]` and optional `F32` `dweight [c]` / `dbias [c]`.
+/// Fused GroupNorm backward over dense NCHW `[n, c, hw]` (`F32` or `F16` activations and weight, `F32`
+/// `stats [n * num_groups, 3]` and parameter gradients), writing optional `dx [n, c, hw]` and optional `F32`
+/// `dweight [c]` / `dbias [c]`.
+///
+/// All bound storage buffers (including odd-length `F16` activation and parameter buffers) must have byte sizes
+/// that are multiples of 4 (as [`GpuContext::alloc`] guarantees).
 #[allow(clippy::too_many_arguments)]
 pub fn group_norm_backward_typed(
     ctx: &GpuContext,
     x: &wgpu::Buffer,
     grad: &wgpu::Buffer,
     weight: Option<(&wgpu::Buffer, DType)>,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    dx: &wgpu::Buffer,
+    stats: &wgpu::Buffer,
+    dx: Option<&wgpu::Buffer>,
     dweight: Option<&wgpu::Buffer>,
     dbias: Option<&wgpu::Buffer>,
     n: usize,
@@ -317,14 +332,17 @@ pub fn group_norm_backward_typed(
     let op = "group_norm_backward";
     check_dtype(ctx, dtype, op)?;
     let (cpg, m, ng, total) = check_gn_dims(n, c, hw, num_groups, op)?;
-    for buf in [x, grad, dx] {
-        check_buf(buf, total, dtype, op)?;
+    let stats_len = prod(&[ng, 3])?;
+    for buf in [x, grad] {
+        check_storage_buf(buf, total, dtype, op)?;
     }
-    check_buf(mean, ng, DType::F32, op)?;
-    check_buf(rstd, ng, DType::F32, op)?;
+    if let Some(dx_buf) = dx {
+        check_storage_buf(dx_buf, total, dtype, op)?;
+    }
+    check_storage_buf(stats, stats_len, DType::F32, op)?;
     check_param_buf(ctx, weight, c, dtype, op)?;
     for opt in [dweight, dbias].into_iter().flatten() {
-        check_buf(opt, c, DType::F32, op)?;
+        check_storage_buf(opt, c, DType::F32, op)?;
     }
     if total == 0 {
         for opt in [dweight, dbias].into_iter().flatten() {
@@ -332,7 +350,11 @@ pub fn group_norm_backward_typed(
         }
         return Ok(());
     }
+    if dx.is_none() && dweight.is_none() && dbias.is_none() {
+        return Ok(());
+    }
     check_u32_span(total, op)?;
+    check_u32_span(stats_len, op)?;
     let vec4 = m.is_multiple_of(4);
     let hw_vec4 = vec4 && hw.is_multiple_of(4);
     let units = if vec4 { m / 4 } else { m };
@@ -340,25 +362,32 @@ pub fn group_norm_backward_typed(
     let half = dtype == DType::F16;
     let sg = use_subgroups(ctx);
 
-    let mut dx_spec = Spec::new()
-        .bool("HAS_W", weight.is_some())
-        .bool("VEC4", vec4)
-        .bool("HW_VEC4", hw_vec4)
-        .bool("CACHE", units <= GN_CACHE_MAX)
-        .f16(half)
-        .subgroups(sg);
-    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
-        dx_spec = dx_spec.bool("W_F16", true);
+    if let Some(dx_buf) = dx {
+        let mut dx_spec = Spec::new()
+            .bool("HAS_W", weight.is_some())
+            .bool("VEC4", vec4)
+            .bool("HW_VEC4", hw_vec4)
+            .bool("CACHE", units <= GN_CACHE_MAX)
+            .f16(half)
+            .subgroups(sg);
+        if weight.is_some_and(|(_, dt)| dt == DType::F16) {
+            dx_spec = dx_spec.bool("W_F16", true);
+        }
+        let k_dx = ctx.kernel(&GN_BWD_DX, dx_spec)?;
+        let p_dx = Params::new()
+            .uz(ng)?
+            .uz(units)?
+            .uz(cpg)?
+            .uz(hw_or_hwu)?
+            .uz(num_groups)?
+            .f((1.0 / m as f64) as f32);
+        ctx.dispatch(
+            &k_dx,
+            &[x, grad, weight.map_or(ctx.dummy(), |(b, _)| b), stats, dx_buf],
+            &p_dx,
+            ctx.grid_1d(ng as u64 * 256, 256)?,
+        )?;
     }
-    let k_dx = ctx.kernel(&GN_BWD_DX, dx_spec)?;
-    let p_dx =
-        Params::new().uz(ng)?.uz(units)?.uz(cpg)?.uz(hw_or_hwu)?.uz(num_groups)?.f((1.0 / m as f64) as f32);
-    ctx.dispatch(
-        &k_dx,
-        &[x, grad, weight.map_or(ctx.dummy(), |(b, _)| b), mean, rstd, dx],
-        &p_dx,
-        ctx.grid_1d(ng as u64 * 256, 256)?,
-    )?;
 
     if dweight.is_none() && dbias.is_none() {
         return Ok(());
@@ -380,11 +409,11 @@ pub fn group_norm_backward_typed(
         (Some(dw), Some(db)) => {
             let k = ctx.kernel(&GN_BWD_DWB, base_spec)?;
             if splits == 1 {
-                ctx.dispatch(&k, &[x, grad, mean, rstd, dw, db], &p_dwb, grid)?;
+                ctx.dispatch(&k, &[x, grad, stats, dw, db], &p_dwb, grid)?;
             } else {
                 let bytes = DType::F32.bytes(prod(&[splits, c])?);
                 let (pw, pb) = (ctx.alloc(bytes)?, ctx.alloc(bytes)?);
-                ctx.dispatch(&k, &[x, grad, mean, rstd, pw.raw(), pb.raw()], &p_dwb, grid)?;
+                ctx.dispatch(&k, &[x, grad, stats, pw.raw(), pb.raw()], &p_dwb, grid)?;
                 finish(pw.raw(), dw)?;
                 finish(pb.raw(), db)?;
             }
@@ -393,10 +422,10 @@ pub fn group_norm_backward_typed(
             let mode = u32::from(dweight.is_none());
             let k = ctx.kernel(&GN_BWD_PARAM, base_spec.u32("MODE", mode))?;
             if splits == 1 {
-                ctx.dispatch(&k, &[x, grad, mean, rstd, out], &p_dwb, grid)?;
+                ctx.dispatch(&k, &[x, grad, stats, out], &p_dwb, grid)?;
             } else {
                 let part = ctx.alloc(DType::F32.bytes(prod(&[splits, c])?))?;
-                ctx.dispatch(&k, &[x, grad, mean, rstd, part.raw()], &p_dwb, grid)?;
+                ctx.dispatch(&k, &[x, grad, stats, part.raw()], &p_dwb, grid)?;
                 finish(part.raw(), out)?;
             }
         }

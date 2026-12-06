@@ -26,6 +26,7 @@ fn check_norm_param(
     expected_len: usize,
     op: &'static str,
 ) -> Result<()> {
+    backend.buf(p)?;
     let pdt = p.storage.dtype();
     match pdt {
         CoreDType::F32 => {}
@@ -50,6 +51,7 @@ fn check_norm_views(
     params: &[Option<&View<'_>>],
     op: &'static str,
 ) -> Result<(usize, usize, CoreDType)> {
+    backend.buf(x)?;
     let dtype = check_norm_float(backend, x, op)?;
     backend.check_fits(x, op)?;
     let Some(&d) = x.shape().dims().last() else {
@@ -78,6 +80,7 @@ fn check_norm_bwd_views(
     stats_msg: &str,
 ) -> Result<(usize, usize, CoreDType)> {
     let (outer, d, dtype) = check_norm_views(backend, x, &[weight], op)?;
+    backend.buf(grad)?;
     if grad.storage.dtype() != dtype {
         return Err(Error::DTypeMismatch { op, expected: dtype, got: grad.storage.dtype() });
     }
@@ -86,6 +89,7 @@ fn check_norm_bwd_views(
         return Err(Error::ShapeMismatch { op, lhs: x.shape().clone(), rhs: grad.shape().clone() });
     }
     for s in stats {
+        backend.buf(s)?;
         require_f32(s, op)?;
         backend.check_fits(s, op)?;
         if s.layout.numel() != outer {
@@ -102,6 +106,7 @@ fn check_group_norm_views(
     params: &[Option<&View<'_>>],
     op: &'static str,
 ) -> Result<(usize, usize, usize, CoreDType)> {
+    backend.buf(x)?;
     let dtype = check_norm_float(backend, x, op)?;
     backend.check_fits(x, op)?;
     if x.shape().rank() != 4 {
@@ -298,7 +303,7 @@ impl GpuBackend {
         weight: Option<View<'_>>,
         bias: Option<View<'_>>,
         eps: f32,
-    ) -> Result<(Storage, Storage, Storage)> {
+    ) -> Result<(Storage, Storage)> {
         let op = "group_norm";
         if !eps.is_finite() || eps < 0.0 {
             return Err(Error::InvalidArgument {
@@ -310,9 +315,10 @@ impl GpuBackend {
             check_group_norm_views(self, &x, num_groups, &[weight.as_ref(), bias.as_ref()], op)?;
         let _p = profile::scope(|| format!("gn_fwd {n}x{c}x{hw} g={num_groups} {dtype:?}"));
         let len = x.layout.numel();
-        let ng = n * num_groups;
-        let (y, mean, rstd) =
-            (self.alloc(dtype, len)?, self.alloc(CoreDType::F32, ng)?, self.alloc(CoreDType::F32, ng)?);
+        let stats_len = n.checked_mul(num_groups).and_then(|ng| ng.checked_mul(3)).ok_or_else(|| {
+            Error::InvalidShape { op, shape: x.shape().clone(), msg: "stats size overflow".into() }
+        })?;
+        let (y, stats) = (self.alloc(dtype, len)?, self.alloc(CoreDType::F32, stats_len)?);
         if len > 0 {
             let (xd, wd, bd) = (self.dense(&x)?, self.dense_opt(&weight)?, self.dense_opt(&bias)?);
             group_norm::group_norm_forward_typed(
@@ -321,8 +327,7 @@ impl GpuBackend {
                 dense_param(&wd, &weight),
                 dense_param(&bd, &bias),
                 y.raw(),
-                mean.raw(),
-                rstd.raw(),
+                stats.raw(),
                 n,
                 c,
                 hw,
@@ -332,11 +337,7 @@ impl GpuBackend {
             )
             .core()?;
         }
-        Ok((
-            self.wrap(dtype, len, y),
-            self.wrap(CoreDType::F32, ng, mean),
-            self.wrap(CoreDType::F32, ng, rstd),
-        ))
+        Ok((self.wrap(dtype, len, y), self.wrap(CoreDType::F32, stats_len, stats)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -346,13 +347,14 @@ impl GpuBackend {
         grad: View<'_>,
         num_groups: usize,
         weight: Option<View<'_>>,
-        mean: View<'_>,
-        rstd: View<'_>,
+        stats: View<'_>,
+        need_x: bool,
         need_weight: bool,
         need_bias: bool,
-    ) -> Result<(Storage, Option<Storage>, Option<Storage>)> {
+    ) -> Result<(Option<Storage>, Option<Storage>, Option<Storage>)> {
         let op = "group_norm_backward";
         let (n, c, hw, dtype) = check_group_norm_views(self, &x, num_groups, &[weight.as_ref()], op)?;
+        self.buf(&grad)?;
         if grad.storage.dtype() != dtype {
             return Err(Error::DTypeMismatch { op, expected: dtype, got: grad.storage.dtype() });
         }
@@ -361,48 +363,48 @@ impl GpuBackend {
             return Err(Error::ShapeMismatch { op, lhs: x.shape().clone(), rhs: grad.shape().clone() });
         }
         let ng = n * num_groups;
-        for s in [&mean, &rstd] {
-            require_f32(s, op)?;
-            self.check_fits(s, op)?;
-            if s.layout.numel() != ng {
-                return Err(Error::InvalidShape {
-                    op,
-                    shape: s.shape().clone(),
-                    msg: "stats length mismatch".into(),
-                });
-            }
+        let stats_len = ng.checked_mul(3).ok_or_else(|| Error::InvalidShape {
+            op,
+            shape: stats.shape().clone(),
+            msg: "stats size overflow".into(),
+        })?;
+        self.buf(&stats)?;
+        require_f32(&stats, op)?;
+        self.check_fits(&stats, op)?;
+        if stats.layout.numel() != stats_len {
+            return Err(Error::InvalidShape {
+                op,
+                shape: stats.shape().clone(),
+                msg: "stats length mismatch".into(),
+            });
         }
         let _p = profile::scope(|| format!("gn_bwd {n}x{c}x{hw} g={num_groups} {dtype:?}"));
         let len = x.layout.numel();
-        let dx = self.alloc(dtype, len)?;
+        let dx = need_x.then(|| self.alloc(dtype, len)).transpose()?;
         let dw = need_weight.then(|| self.alloc(CoreDType::F32, c)).transpose()?;
         let db = need_bias.then(|| self.alloc(CoreDType::F32, c)).transpose()?;
-        let (xd, gd, md, rd, wd) = (
-            self.dense(&x)?,
-            self.dense(&grad)?,
-            self.dense(&mean)?,
-            self.dense(&rstd)?,
-            self.dense_opt(&weight)?,
-        );
-        group_norm::group_norm_backward_typed(
-            &self.ctx,
-            xd.raw(),
-            gd.raw(),
-            dense_param(&wd, &weight),
-            md.raw(),
-            rd.raw(),
-            dx.raw(),
-            dw.as_ref().map(|b| b.raw()),
-            db.as_ref().map(|b| b.raw()),
-            n,
-            c,
-            hw,
-            num_groups,
-            kdt(dtype),
-        )
-        .core()?;
+        if need_x || need_weight || need_bias {
+            let (xd, gd, sd, wd) =
+                (self.dense(&x)?, self.dense(&grad)?, self.dense(&stats)?, self.dense_opt(&weight)?);
+            group_norm::group_norm_backward_typed(
+                &self.ctx,
+                xd.raw(),
+                gd.raw(),
+                dense_param(&wd, &weight),
+                sd.raw(),
+                dx.as_ref().map(|b| b.raw()),
+                dw.as_ref().map(|b| b.raw()),
+                db.as_ref().map(|b| b.raw()),
+                n,
+                c,
+                hw,
+                num_groups,
+                kdt(dtype),
+            )
+            .core()?;
+        }
         Ok((
-            self.wrap(dtype, len, dx),
+            dx.map(|b| self.wrap(dtype, len, b)),
             dw.map(|b| self.wrap(CoreDType::F32, c, b)),
             db.map(|b| self.wrap(CoreDType::F32, c, b)),
         ))
