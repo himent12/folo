@@ -164,8 +164,8 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
         )?),
         None => None,
     };
-    let value_bootstrapped_mpc = value_head.is_some();
-    let mut value_scorer = match value_head.as_ref() {
+    let value_bootstrapped_mpc = value_head.is_some() && args.value_weight > 0.0;
+    let mut value_scorer = match value_head.as_ref().filter(|_| value_bootstrapped_mpc) {
         Some(vh) => Some(
             ValueBootstrappedScorer::from_planner_config(vh, &planner_cfg)?
                 .with_value_weight(args.value_weight)?,

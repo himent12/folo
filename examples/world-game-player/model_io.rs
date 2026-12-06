@@ -373,16 +373,16 @@ fn load_and_verify_vae(
     expected_fp: Option<&str>,
     device: Device,
     dtype: DType,
-) -> Result<WorldVae> {
+) -> Result<(WorldVae, String)> {
     let (mut vae, _) = load_world_vae(vae_path)?;
-    if let Some(want) = expected_fp {
-        let actual = compute_vae_fingerprint(&vae)?;
-        if actual != want {
-            return Err(WorldError::Invalid(format!(
-                "WorldVae `{}` fingerprint `{actual}` does not match model's paired VAE fingerprint `{want}`",
-                vae_path.display()
-            )));
-        }
+    let actual_fp = compute_vae_fingerprint(&vae)?;
+    if let Some(want) = expected_fp
+        && actual_fp != want
+    {
+        return Err(WorldError::Invalid(format!(
+            "WorldVae `{}` fingerprint `{actual_fp}` does not match model's paired VAE fingerprint `{want}`",
+            vae_path.display()
+        )));
     }
     if vae.weight_dtype() != dtype {
         vae.to_dtype(dtype)?;
@@ -391,7 +391,7 @@ fn load_and_verify_vae(
         vae.to_device(device)?;
     }
     vae.eval();
-    Ok(vae)
+    Ok((vae, actual_fp))
 }
 
 #[derive(Deserialize)]
@@ -436,12 +436,13 @@ pub fn load_any_world_model(
             unet.eval();
             let cfg = unet.config().clone();
             let mode = if cfg.latent_space { ModelMode::Latent } else { ModelMode::Pixel };
-            let loaded = if cfg.latent_space {
+            let (loaded, loaded_vae_fp) = if cfg.latent_space {
                 let vp = discover_vae_path(model_path, vae_path, hinted_vae_file.as_deref())?;
-                let vae = load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, unet.weight_dtype())?;
-                LoadedWorldModel::LatentUnet(LatentFlowWorldModel::new(unet, vae)?)
+                let (vae, actual_fp) =
+                    load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, unet.weight_dtype())?;
+                (LoadedWorldModel::LatentUnet(LatentFlowWorldModel::new(unet, vae)?), Some(actual_fp))
             } else {
-                LoadedWorldModel::PixelUnet(unet)
+                (LoadedWorldModel::PixelUnet(unet), None)
             };
             let info = LoadedModelInfo {
                 backbone: Backbone::Unet,
@@ -454,7 +455,7 @@ pub fn load_any_world_model(
                 num_parameters: loaded.num_parameters(),
                 action_space: meta.action_space,
                 trained_game,
-                vae_fingerprint: expected_vae_fp,
+                vae_fingerprint: loaded_vae_fp,
             };
             Ok((loaded, info))
         }
@@ -466,12 +467,13 @@ pub fn load_any_world_model(
             dit.eval();
             let cfg = dit.config().clone();
             let mode = if cfg.latent_space { ModelMode::Latent } else { ModelMode::Pixel };
-            let loaded = if cfg.latent_space {
+            let (loaded, loaded_vae_fp) = if cfg.latent_space {
                 let vp = discover_vae_path(model_path, vae_path, hinted_vae_file.as_deref())?;
-                let vae = load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, dit.weight_dtype())?;
-                LoadedWorldModel::LatentDit(LatentDiTWorldModel::new(dit, vae)?)
+                let (vae, actual_fp) =
+                    load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, dit.weight_dtype())?;
+                (LoadedWorldModel::LatentDit(LatentDiTWorldModel::new(dit, vae)?), Some(actual_fp))
             } else {
-                LoadedWorldModel::PixelDit(dit)
+                (LoadedWorldModel::PixelDit(dit), None)
             };
             let info = LoadedModelInfo {
                 backbone: Backbone::Dit,
@@ -484,7 +486,7 @@ pub fn load_any_world_model(
                 num_parameters: loaded.num_parameters(),
                 action_space: meta.action_space,
                 trained_game,
-                vae_fingerprint: expected_vae_fp,
+                vae_fingerprint: loaded_vae_fp,
             };
             Ok((loaded, info))
         }

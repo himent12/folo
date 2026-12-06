@@ -159,7 +159,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
     } else {
         None
     };
-    let value_bootstrapped_mpc = mpc_planner_and_value.as_ref().is_some_and(|(_, vh)| vh.is_some());
+    let value_bootstrapped_mpc =
+        args.value_weight > 0.0 && mpc_planner_and_value.as_ref().is_some_and(|(_, vh)| vh.is_some());
     let value_label =
         if value_bootstrapped_mpc { format!("ON (w={:.2})", args.value_weight) } else { "OFF".into() };
 
@@ -185,7 +186,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
         DreamControl::Mpc => {
             let (planner_cfg, value_head) =
                 mpc_planner_and_value.expect("pre-validated MPC config and optional value head");
-            let mut value_scorer = match value_head.as_ref() {
+            let mut value_scorer = match value_head.as_ref().filter(|_| value_bootstrapped_mpc) {
                 Some(vh) => Some(
                     ValueBootstrappedScorer::from_planner_config(vh, &planner_cfg)?
                         .with_value_weight(args.value_weight)?,
@@ -295,7 +296,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
         model_info: info,
         control: args.control,
         value_bootstrapped_mpc,
-        value_head_path: if value_bootstrapped_mpc { args.value_head.clone() } else { None },
+        value_head_path: if args.control == DreamControl::Mpc { args.value_head.clone() } else { None },
         value_weight: args.value_weight,
         seed_frames: seed_frames.len(),
         dream_steps: args.steps,

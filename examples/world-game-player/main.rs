@@ -21,6 +21,8 @@ mod play;
 mod rollout_util;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_sota;
 mod train;
 mod value_io;
 mod viewer;
@@ -65,6 +67,16 @@ pub(crate) fn run_demo(args: &DemoArgs) -> Result<()> {
     }
     args.sampling.to_sample_config()?;
     value_io::validate_value_weight(args.value_weight)?;
+    if args.train.value_head
+        && (!args.train.value_gamma.is_finite()
+            || !args.planner.discount.is_finite()
+            || (args.train.value_gamma - args.planner.discount).abs() > 1e-6)
+    {
+        return Err(folo_world::WorldError::Invalid(format!(
+            "demo with --value-head requires --value-gamma ({}) to match planner --discount ({})",
+            args.train.value_gamma, args.planner.discount
+        )));
+    }
     let spec = games::find_game(&args.train.game)?;
     let probe_res = [
         args.train.width.unwrap_or(spec.default_resolution[0]),

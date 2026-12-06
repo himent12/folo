@@ -128,7 +128,9 @@ pub struct SelfForceChain {
     pub reset_lanes: Vec<Vec<u32>>,
 }
 
-/// Unpack one step at `step_offset` into device-resident `(x1, context, action, reward, done)`.
+/// Unpack one step at `step_offset` into device-resident `(x1, context, action, reward, done)`,
+/// isolating any interior episode boundaries (`Terminated` or `Truncated`) with `RepeatFirst`
+/// context padding and null pre-reset action tokens.
 pub fn unpack_step(
     batch: &SequenceBatch,
     step_offset: usize,
@@ -148,17 +150,19 @@ pub fn unpack_step(
     let ctx_elems = l * frame_elems;
     let steps = t - 1;
     let act_step = step_offset + l - 1;
+    let ep_starts = interior_ep_start_slots(batch, b, l, steps, step_offset);
 
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
     let mut x1_buf = Vec::with_capacity(b * frame_elems);
-    for bi in 0..b {
+    for (bi, &ep_start) in ep_starts.iter().enumerate() {
         let base = bi * t * frame_elems + step_offset * frame_elems;
-        ctx_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
+        push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
         x1_buf.extend_from_slice(&batch.frames[base + ctx_elems..base + ctx_elems + frame_elems]);
     }
     let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
     let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
-    let mut act = pack_action_slice(batch, &cfg.action, b, l, steps, step_offset, true)?;
+    let mut act =
+        pack_action_slice_with_starts(batch, &cfg.action, b, l, steps, step_offset, &ep_starts, true)?;
 
     let mut rew = if cfg.predict_reward_done && !batch.rewards.is_empty() {
         let r: Vec<f32> = (0..b).map(|bi| batch.rewards[bi * steps + act_step]).collect();
@@ -256,16 +260,7 @@ pub fn unpack_self_force_chain(
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
     for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
         let base = bi * t * frame_elems + start_off * frame_elems;
-        if ep_start == 0 {
-            ctx_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
-        } else {
-            let first_off = base + ep_start * frame_elems;
-            let first_frame = &batch.frames[first_off..first_off + frame_elems];
-            for _ in 0..ep_start {
-                ctx_buf.extend_from_slice(first_frame);
-            }
-            ctx_buf.extend_from_slice(&batch.frames[first_off..base + ctx_elems]);
-        }
+        push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
     }
     let mut init_ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
     if !device.is_cpu() {
@@ -320,17 +315,24 @@ fn interior_ep_start_slots(
     ep_starts
 }
 
-fn pack_action_slice(
-    batch: &SequenceBatch,
-    action_cfg: &WorldActionConfig,
-    b: usize,
-    l: usize,
-    steps: usize,
-    offset: usize,
-    force_last_valid: bool,
-) -> Result<Tensor> {
-    let ep_starts = vec![0usize; b];
-    pack_action_slice_with_starts(batch, action_cfg, b, l, steps, offset, &ep_starts, force_last_valid)
+fn push_context_frames(
+    frames: &[f32],
+    base: usize,
+    ep_start: usize,
+    frame_elems: usize,
+    ctx_elems: usize,
+    dst: &mut Vec<f32>,
+) {
+    if ep_start == 0 {
+        dst.extend_from_slice(&frames[base..base + ctx_elems]);
+    } else {
+        let first_off = base + ep_start * frame_elems;
+        let first_frame = &frames[first_off..first_off + frame_elems];
+        for _ in 0..ep_start {
+            dst.extend_from_slice(first_frame);
+        }
+        dst.extend_from_slice(&frames[first_off..base + ctx_elems]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

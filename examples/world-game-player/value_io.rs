@@ -164,8 +164,9 @@ pub fn save_trained_value_head(
     })
 }
 
-/// Load a [`WorldValueHead`] onto `device` from a single atomic snapshot and verify compatibility
-/// with the game, world model, optional paired VAE fingerprint, and active [`PlannerConfig`].
+/// Load a [`WorldValueHead`] onto `device` from a single atomic snapshot and verify provenance
+/// (`game`, `mode`, `gamma`, and latent `vae_fingerprint` against the actual loaded rollout VAE)
+/// plus channel/device/discount compatibility with `model` and `planner_cfg`.
 pub fn load_and_validate_value_head(
     path: &Path,
     device: Device,
@@ -178,34 +179,92 @@ pub fn load_and_validate_value_head(
     validate_value_weight(value_weight)?;
     let bytes = std::fs::read(path)?;
     let file = FoloFile::from_bytes(bytes.clone())?;
-    if let Some(cm) = file.as_custom_metadata()
-        && let Some(ref metrics) = cm.metrics
-    {
-        if let Some(trained_game) = metrics.get("game").and_then(|v| v.as_str())
-            && !trained_game.eq_ignore_ascii_case(game_name)
-        {
-            return Err(WorldError::Invalid(format!(
-                "value head `{}` was trained on game `{trained_game}`, not `{game_name}`",
+    let cm = file.as_custom_metadata().ok_or_else(|| {
+        WorldError::Invalid(format!(
+            "value head `{}` is missing CustomMetadata provenance (retrain with `world-game-player train --value-head`)",
+            path.display()
+        ))
+    })?;
+    let metrics = cm.metrics.as_ref().ok_or_else(|| {
+        WorldError::Invalid(format!(
+            "value head `{}` is missing provenance metrics (`game`, `mode`, `gamma`, and latent `vae_fingerprint`)",
+            path.display()
+        ))
+    })?;
+
+    let trained_game =
+        metrics.get("game").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            WorldError::Invalid(format!(
+                "value head `{}` is missing valid `game` provenance metadata",
                 path.display()
-            )));
+            ))
+        })?;
+    if !trained_game.eq_ignore_ascii_case(game_name) {
+        return Err(WorldError::Invalid(format!(
+            "value head `{}` was trained on game `{trained_game}`, not `{game_name}`",
+            path.display()
+        )));
+    }
+
+    let trained_mode =
+        metrics.get("mode").and_then(|v| v.as_str()).and_then(|s| ModelMode::parse(s).ok()).ok_or_else(
+            || {
+                WorldError::Invalid(format!(
+                    "value head `{}` is missing valid `mode` provenance metadata (expected pixel or latent)",
+                    path.display()
+                ))
+            },
+        )?;
+    if trained_mode != model_info.mode {
+        return Err(WorldError::Invalid(format!(
+            "value head `{}` was trained in `{}` mode, incompatible with `{}` world model",
+            path.display(),
+            trained_mode.as_str(),
+            model_info.mode.as_str()
+        )));
+    }
+
+    let saved_gamma_f64 = metrics.get("gamma").and_then(|v| v.as_f64()).ok_or_else(|| {
+        WorldError::Invalid(format!(
+            "value head `{}` is missing valid numeric `gamma` provenance metadata",
+            path.display()
+        ))
+    })?;
+    let saved_gamma = saved_gamma_f64 as f32;
+    if !saved_gamma.is_finite() || (saved_gamma - planner_cfg.discount).abs() > 1e-6 {
+        return Err(WorldError::Invalid(format!(
+            "value head `{}` was trained with gamma={saved_gamma}, which does not match planner --discount {} (pass --discount {saved_gamma} or retrain with matching --value-gamma)",
+            path.display(),
+            planner_cfg.discount
+        )));
+    }
+
+    let vh_fp = metrics.get("vae_fingerprint").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    match model_info.mode {
+        ModelMode::Latent => {
+            let model_fp = model_info.vae_fingerprint.as_deref().ok_or_else(|| {
+                WorldError::Invalid("latent world model is missing loaded WorldVae fingerprint".into())
+            })?;
+            let vh_fp = vh_fp.ok_or_else(|| {
+                WorldError::Invalid(format!(
+                    "latent value head `{}` is missing required `vae_fingerprint` provenance metadata",
+                    path.display()
+                ))
+            })?;
+            if vh_fp != model_fp {
+                return Err(WorldError::Invalid(format!(
+                    "value head `{}` VAE fingerprint `{vh_fp}` does not match loaded rollout WorldVae fingerprint `{model_fp}`",
+                    path.display()
+                )));
+            }
         }
-        if let Some(trained_mode) = metrics.get("mode").and_then(|v| v.as_str())
-            && !trained_mode.eq_ignore_ascii_case(model_info.mode.as_str())
-        {
-            return Err(WorldError::Invalid(format!(
-                "value head `{}` was trained in `{trained_mode}` mode, incompatible with `{}` world model",
-                path.display(),
-                model_info.mode.as_str()
-            )));
-        }
-        if let (Some(vh_fp), Some(model_fp)) =
-            (metrics.get("vae_fingerprint").and_then(|v| v.as_str()), model_info.vae_fingerprint.as_deref())
-            && vh_fp != model_fp
-        {
-            return Err(WorldError::Invalid(format!(
-                "value head `{}` VAE fingerprint `{vh_fp}` does not match world model VAE fingerprint `{model_fp}`",
-                path.display()
-            )));
+        ModelMode::Pixel => {
+            if let Some(unexpected_fp) = vh_fp {
+                return Err(WorldError::Invalid(format!(
+                    "pixel value head `{}` carries unexpected `vae_fingerprint` `{unexpected_fp}`",
+                    path.display()
+                )));
+            }
         }
     }
 
