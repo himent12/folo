@@ -306,6 +306,14 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     unsupported: transfer `step.reward_tensor`, `step.done_logits`, `step.frames`, and `step.raw_latents`
     (both `frames` and `raw_latents` when calling `frame_image_checked()`) asynchronously to CPU via
     `folo_gpu::download_many_async`, then call these decoding helpers on the returned CPU tensors.
+- **GPU MPC planner suite (`planner`):** `WorldPlanner<W>` layers four `wasm32`-clean real-time
+  planners (`PlannerKind::{Exhaustive, BeamSearch, Cem, Mppi}`) directly over `BatchedRolloutEngine<W>`
+  using VAE-skipping `step_batch_latents`, Common Random Numbers (`BatchedNoiseMode::Shared` by default),
+  discounted survival-weighted return scoring (`return_b += gamma^t * (surv_b * r - terminal_penalty *
+  surv_b * done_prob)`, `surv_b *= 1 - done_prob`), `action_repeat >= 1`, optional custom `BranchScorer`
+  callbacks/closures (supporting models without reward/done heads or latent-distance shaping), on-device
+  `select_branches` pruning in `BeamSearch`, and receding-horizon warm-start shifting (`step t <- step t+1`)
+  across consecutive `plan_from_state` / `plan_from_context_frames` calls.
 
 ## `.folo` world format (`TaskKind::World`)
 
@@ -465,6 +473,27 @@ Skipping 256×256 `WorldVae::decode` during MPC lookahead via `step_batch_latent
 latent batch inside the 256 MiB `ForwardPlans` budget (achieving 15/15 GPU plan replays) and accelerates
 16-branch 256×256 imagination planning by **20.18×** (`5.43 ms` per 16-branch step, or `~43 ms` for an
 8-step 16-branch lookahead).
+
+### GPU MPC planner decision latency (`WorldPlanner`, `folo-world-n`, 1-step Euler)
+
+Measured with `cargo bench -p folo-world --bench planner` on **NVIDIA GeForce RTX 4080 SUPER**
+(Vulkan, `shader_f16 = true`), `folo-world-n` (`context_len = 4`, `predict_reward_done = true`, 4 discrete
+actions, horizon `H = 4`, batch `B = 16`, 10 timed decisions after 2 warmup decisions):
+
+| workload & planner | ms / decision | control rate (Hz) | branches / steps | `ForwardPlans` replays |
+|---|---:|---:|---:|---:|
+| F32 64×64 pixel — `BeamSearch` (`W=4, B=16`) | 30.62 | 32.7 | 52 / 52 | 0 *(275 MiB > 256 MiB plan cap)* |
+| F32 64×64 pixel — `CEM` (`N=16, E=4, it=2`) | 59.28 | 16.9 | 32 / 128 | 0 *(275 MiB > 256 MiB plan cap)* |
+| F32 64×64 pixel — `MPPI` (`N=16, it=1`) | 30.17 | 33.1 | 16 / 64 | 0 *(275 MiB > 256 MiB plan cap)* |
+| F16 64×64 pixel — `BeamSearch` (`W=4, B=16`) | 38.72 | 25.8 | 52 / 52 | **40 / 40** |
+| F16 64×64 pixel — `CEM` (`N=16, E=4, it=2`) | 60.40 | 16.6 | 32 / 128 | **80 / 80** |
+| F16 64×64 pixel — `MPPI` (`N=16, it=1`) | 31.11 | 32.1 | 16 / 64 | **40 / 40** |
+| **F32 256×256 latent (`32×32×8`) — `BeamSearch`** | **13.04** | **76.7** | 52 / 52 | **40 / 40** |
+| **F32 256×256 latent (`32×32×8`) — `CEM`** | **27.19** | **36.8** | 32 / 128 | **80 / 80** |
+| **F32 256×256 latent (`32×32×8`) — `MPPI`** | **13.41** | **74.6** | 16 / 64 | **40 / 40** |
+| F16 256×256 latent (`32×32×8`) — `BeamSearch` | 15.13 | 66.1 | 52 / 52 | **40 / 40** |
+| F16 256×256 latent (`32×32×8`) — `CEM` | 28.15 | 35.5 | 32 / 128 | **80 / 80** |
+| F16 256×256 latent (`32×32×8`) — `MPPI` | 13.80 | 72.5 | 16 / 64 | **40 / 40** |
 
 ## CPU CI convergence & memory recall gates
 
