@@ -72,6 +72,20 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "philox_rng" | "norm_bwd_param" | "gn_bwd_param" => {
             matches!(spec.get("MODE"), Some(SpecVal::U32(0 | 1)))
         }
+        "gn_fwd" => matches!(spec.get("ACT"), None | Some(SpecVal::U32(0..=2))),
+        "gn_film_fwd" | "gn_film_bwd_dx" => matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2))),
+        "gn_act_bwd_dx" | "gn_act_bwd_dwb" => matches!(spec.get("ACT"), Some(SpecVal::U32(1 | 2))),
+        "gn_act_bwd_param" => {
+            matches!(spec.get("ACT"), Some(SpecVal::U32(1 | 2)))
+                && matches!(spec.get("MODE"), Some(SpecVal::U32(0 | 1)))
+        }
+        "gn_film_bwd_nc" => {
+            matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2)))
+                && matches!(spec.get("MASK"), Some(SpecVal::U32(1..=15)))
+        }
+        "gn_film_bwd_reduce_c" | "gn_film_bwd_reduce_nc" => {
+            matches!(spec.get("MODE"), Some(SpecVal::U32(1..=3)))
+        }
         _ => true,
     }
 }
@@ -147,6 +161,62 @@ mod tests {
             ("gn_bwd_dx", sp!(HAS_W = true, VEC4 = true, HW_VEC4 = false, CACHE = false, f16, sg)),
             ("gn_bwd_dwb", sp!(VEC4 = true, f16, sg)),
             ("gn_bwd_param", sp!(VEC4 = false, MODE = 1, nosg)),
+            (
+                "gn_fwd",
+                sp!(ACT = 1, HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, CACHE = true, sg),
+            ),
+            (
+                "gn_film_fwd",
+                sp!(
+                    ACT = 2,
+                    HAS_W = true,
+                    HAS_B = true,
+                    HAS_FS = true,
+                    HAS_FB = true,
+                    VEC4 = true,
+                    HW_VEC4 = true,
+                    CACHE = true,
+                    f16,
+                    sg
+                ),
+            ),
+            (
+                "gn_act_bwd_dx",
+                sp!(ACT = 1, HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, CACHE = true, sg),
+            ),
+            (
+                "gn_film_bwd_dx",
+                sp!(
+                    ACT = 1,
+                    HAS_W = true,
+                    HAS_B = true,
+                    HAS_FS = true,
+                    HAS_FB = true,
+                    VEC4 = true,
+                    HW_VEC4 = true,
+                    CACHE = false,
+                    f16,
+                    sg
+                ),
+            ),
+            ("gn_act_bwd_dwb", sp!(ACT = 2, HAS_W = true, HAS_B = true, VEC4 = true, sg)),
+            ("gn_act_bwd_param", sp!(ACT = 1, MODE = 0, HAS_W = true, HAS_B = true, VEC4 = false, nosg)),
+            (
+                "gn_film_bwd_nc",
+                sp!(
+                    ACT = 1,
+                    MASK = 15,
+                    HAS_W = true,
+                    HAS_B = true,
+                    HAS_FS = true,
+                    HAS_FB = true,
+                    VEC4 = true,
+                    f16,
+                    sg
+                ),
+            ),
+            ("gn_film_bwd_reduce_c", sp!(MODE = 3, sg)),
+            ("gn_film_bwd_reduce_nc", sp!(MODE = 1)),
             ("softmax_bwd_rows", sp!(LOG = false, VEC4 = true, CACHE = true)),
             ("softmax_bwd_cols", sp!(LOG = true, VEC4 = true, f16)),
             ("bn_fused_fwd", sp!(REGS = 0, WG = 512, VEC4 = true, sg)),
@@ -304,6 +374,16 @@ mod tests {
             ("gn_bwd_param", sp!()),
             ("gn_bwd_param", sp!(MODE = true)),
             ("gn_bwd_param", sp!(MODE = 2)),
+            ("gn_fwd", sp!(ACT = 3)),
+            ("gn_film_fwd", sp!()),
+            ("gn_film_fwd", sp!(ACT = 3)),
+            ("gn_act_bwd_dx", sp!(ACT = 0)),
+            ("gn_act_bwd_dwb", sp!(ACT = 3)),
+            ("gn_act_bwd_param", sp!(ACT = 1, MODE = 2)),
+            ("gn_film_bwd_nc", sp!(ACT = 1, MASK = 0)),
+            ("gn_film_bwd_nc", sp!(ACT = 1, MASK = 16)),
+            ("gn_film_bwd_reduce_c", sp!(MODE = 0)),
+            ("gn_film_bwd_reduce_nc", sp!(MODE = 4)),
         ];
         for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {
             for (n, s) in cases {

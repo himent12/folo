@@ -1,31 +1,11 @@
-// Backward `dx` kernel for fused GroupNorm over dense NCHW `[N, C, H, W]` (`F32` or `F16` activations, `F32` or `F16` weight, `F32` stats).
-// `group_norm.rs` prepends `vec_prelude` / `vec_prelude_f16`, `PW_S` scalar param prelude, `CACHE_ROW`, `RMS = false`, `LANE_HELPERS`, reduction helpers, and `@compute fn main`.
+// Backward `dx` kernel for fused GroupNorm (+ optional FiLM + optional activation) over dense NCHW `[N, C, H, W]`
+// (`F32` or `F16` activations and params, `F32` stats).
+// `group_norm/shader.rs` prepends `vec_prelude` / `vec_prelude_f16`, scalar param preludes, bindings
+// (`X`, `G`, `W`, optional `B`/`FS`/`FB`, `STATS`, `DX`), `eval_gw`, `CACHE_ROW`, `RMS = false`,
+// `LANE_HELPERS`, reduction helpers, and `@compute fn main`.
 // Params: 0 = ng (`N * G`), 1 = units (`M / 4` when `VEC4` else `M`), 2 = cpg (`C / G`),
 //         3 = hw_or_hwu (`hw / 4` when `HW_VEC4` else `hw`), 4 = num_groups (`G`), 5 = `inv_m` (`1 / M`).
-// Bindings: 1 = X, 2 = G, 3 = W (`[C]`), 4 = STATS (`[N * G, 3]` = `(mean, rstd_scaled, scale)`), 5 = DX.
-@group(0) @binding(1) var<storage, read> X: array<E>;
-@group(0) @binding(2) var<storage, read> G: array<E>;
-@group(0) @binding(3) var<storage, read> W: array<PW_S>;
-@group(0) @binding(4) var<storage, read> STATS: array<f32>;
-@group(0) @binding(5) var<storage, read_write> DX: array<E>;
-
-fn load_w(g_base_c: u32, unit: u32, hw_or_hwu: u32) -> vec4<f32> {
-    if (!VEC || HW_VEC4) {
-        return vec4<f32>(PWS(W[g_base_c + unit / hw_or_hwu]));
-    }
-    let e0 = unit * 4u;
-    let cg0 = e0 / hw_or_hwu;
-    let s0 = e0 - cg0 * hw_or_hwu;
-    if (s0 + 3u < hw_or_hwu) {
-        return vec4<f32>(PWS(W[g_base_c + cg0]));
-    }
-    return vec4<f32>(
-        PWS(W[g_base_c + cg0]),
-        PWS(W[g_base_c + (e0 + 1u) / hw_or_hwu]),
-        PWS(W[g_base_c + (e0 + 2u) / hw_or_hwu]),
-        PWS(W[g_base_c + (e0 + 3u) / hw_or_hwu]),
-    );
-}
+//         When `HAS_FILM`: 6 = `fs_off`, 7 = `fs_stride`, 8 = `fb_off`, 9 = `fb_stride`.
 
 fn gn_dx(d: vec4<f32>, rstd_s: f32, scale: f32) -> E {
     if (scale == 1.0) { return OUT(rstd_s * d); }
@@ -50,7 +30,14 @@ fn gn_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
     let inv_m = pf(5u);
     let valid = row < ng;
     let base = row * units;
-    let g_base_c = (row % num_groups) * cpg;
+    let n_idx = row / num_groups;
+    let g_base_c = (row - n_idx * num_groups) * cpg;
+    var fs_base = 0u;
+    var fb_base = 0u;
+    if (HAS_FILM) {
+        fs_base = pu(6u) + n_idx * pu(7u);
+        fb_base = pu(8u) + n_idx * pu(9u);
+    }
     var mean = 0.0;
     var rstd_s = 0.0;
     var scale = 1.0;
@@ -78,26 +65,22 @@ fn gn_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
         var s3 = 0.0;
         if (h0) {
             xh0 = gn_xh(V4(X[base + i0]), mean, rstd_s, scale);
-            gw0 = V4(G[base + i0]);
-            if (HAS_W) { gw0 *= load_w(g_base_c, i0, hw_or_hwu); }
+            gw0 = eval_gw(xh0, V4(G[base + i0]), g_base_c, fs_base, fb_base, i0, hw_or_hwu);
             s1 += lane_sum(gw0); s2 += lane_sum(gw0 * xh0); s3 += lane_sum(xh0);
         }
         if (h1) {
             xh1 = gn_xh(V4(X[base + i1]), mean, rstd_s, scale);
-            gw1 = V4(G[base + i1]);
-            if (HAS_W) { gw1 *= load_w(g_base_c, i1, hw_or_hwu); }
+            gw1 = eval_gw(xh1, V4(G[base + i1]), g_base_c, fs_base, fb_base, i1, hw_or_hwu);
             s1 += lane_sum(gw1); s2 += lane_sum(gw1 * xh1); s3 += lane_sum(xh1);
         }
         if (h2) {
             xh2 = gn_xh(V4(X[base + i2]), mean, rstd_s, scale);
-            gw2 = V4(G[base + i2]);
-            if (HAS_W) { gw2 *= load_w(g_base_c, i2, hw_or_hwu); }
+            gw2 = eval_gw(xh2, V4(G[base + i2]), g_base_c, fs_base, fb_base, i2, hw_or_hwu);
             s1 += lane_sum(gw2); s2 += lane_sum(gw2 * xh2); s3 += lane_sum(xh2);
         }
         if (h3) {
             xh3 = gn_xh(V4(X[base + i3]), mean, rstd_s, scale);
-            gw3 = V4(G[base + i3]);
-            if (HAS_W) { gw3 *= load_w(g_base_c, i3, hw_or_hwu); }
+            gw3 = eval_gw(xh3, V4(G[base + i3]), g_base_c, fs_base, fb_base, i3, hw_or_hwu);
             s1 += lane_sum(gw3); s2 += lane_sum(gw3 * xh3); s3 += lane_sum(xh3);
         }
         let sums = reduce_sum3(lid, sgid, lane, s1, s2, s3);
@@ -117,8 +100,7 @@ fn gn_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
     if (valid) {
         for (var i = lid; i < units; i += 256u) {
             let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale);
-            var gw = V4(G[base + i]);
-            if (HAS_W) { gw *= load_w(g_base_c, i, hw_or_hwu); }
+            let gw = eval_gw(xh, V4(G[base + i]), g_base_c, fs_base, fb_base, i, hw_or_hwu);
             s1 += lane_sum(gw); s2 += lane_sum(gw * xh); s3 += lane_sum(xh);
         }
     }
@@ -128,8 +110,7 @@ fn gn_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
     let c1_adj = sums.x * inv_m - (sums.z * inv_m) * c2_d;
     for (var i = lid; i < units; i += 256u) {
         let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale);
-        var gw = V4(G[base + i]);
-        if (HAS_W) { gw *= load_w(g_base_c, i, hw_or_hwu); }
+        let gw = eval_gw(xh, V4(G[base + i]), g_base_c, fs_base, fb_base, i, hw_or_hwu);
         DX[base + i] = gn_dx(gw - (vec4<f32>(c1_adj) + xh * c2_d), rstd_s, scale);
     }
 }

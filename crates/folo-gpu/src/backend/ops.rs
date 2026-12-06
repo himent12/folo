@@ -2,7 +2,8 @@
 
 use folo_core::backend::{
     Backend, BinaryOp, ClassSites, Conv2dParams, DetectDecode, LetterboxImage, MuonItem, MuonSettings,
-    NormReduce, OptimItem, OptimStep, Pool2dParams, ReduceOp, RunningUpdate, SiteLevel, UnaryOp, View,
+    NormAct, NormReduce, OptimItem, OptimStep, Pool2dParams, ReduceOp, RunningUpdate, SiteLevel, UnaryOp,
+    View,
 };
 use folo_core::{CpuStorage, DType as CoreDType, Device, Error, Layout, Result, Shape, Storage};
 
@@ -324,6 +325,34 @@ impl Backend for GpuBackend {
         need_b: bool,
     ) -> Result<(Option<Storage>, Option<Storage>, Option<Storage>)> {
         self.run_group_norm_bwd(x, grad, num_groups, w, stats, need_x, need_w, need_b)
+    }
+    fn group_norm_film_act(
+        &self,
+        x: View<'_>,
+        num_groups: usize,
+        w: Option<View<'_>>,
+        b: Option<View<'_>>,
+        fs: Option<View<'_>>,
+        fb: Option<View<'_>>,
+        eps: f32,
+        act: NormAct,
+    ) -> Result<(Storage, Storage)> {
+        self.run_group_norm_film_act_fwd(x, num_groups, w, b, fs, fb, eps, act)
+    }
+    fn group_norm_film_act_backward(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        num_groups: usize,
+        w: Option<View<'_>>,
+        b: Option<View<'_>>,
+        fs: Option<View<'_>>,
+        fb: Option<View<'_>>,
+        stats: View<'_>,
+        act: NormAct,
+        need: [bool; 5],
+    ) -> Result<[Option<Storage>; 5]> {
+        self.run_group_norm_film_act_bwd(x, grad, num_groups, w, b, fs, fb, stats, act, need)
     }
 
     fn matmul(&self, a: View<'_>, b: View<'_>) -> Result<Storage> {
