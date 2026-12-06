@@ -20,7 +20,8 @@ second implementation). folo-server depends on it: `src/bench/` stores and sched
 | `src/score.rs` | `evaluate`, `map`, `robustness`, `score`, `outcome`, `labels`: docs/BENCH.md's *Definitions* |
 | `src/score/bootstrap.rs` | Pre-matched, bit-exact bootstrap CI resampling for `mAP@0.5:0.95` |
 | `src/score/tests.rs` | Hand-worked cases and numerical parity tests for every number of the definitions |
-| `src/world/` | `mod.rs` (`WORLD_BENCH_ENGINE_VERSION`, `WorldEntry`, `WorldStepPrediction`, `OracleEnvEntry`, `CopyLastEntry`, `ConstantActionEntry`, `NoisyOracleEntry`, `NoForkEntry`), `config.rs` (`WorldBenchConfig` + validation), `eval.rs` (4-axis evaluation engine), `report.rs` (`WorldEnvReport`, `WorldBenchReport`, `WorldBenchSummary`, deterministic `fingerprint()`) |
+| `src/world/` | `mod.rs` (`WORLD_BENCH_ENGINE_VERSION`, `WorldEntry`, `WorldStepPrediction`, `OracleEnvEntry`, `CopyLastEntry`, `ConstantActionEntry`, `NoisyOracleEntry`, `NoForkEntry`), `config.rs` (`WorldBenchConfig` + validation), `report.rs` (`WorldEnvReport`, `WorldBenchReport`, `WorldBenchSummary`, deterministic `fingerprint()`) |
+| `src/world/eval/` | 4-axis evaluation engine: `mod.rs` (`evaluate_world_suite`, `evaluate_world_entry`, validation), `horizon.rs` (ground-truth episode generation & horizon/reward/done scoring), `counterfactual.rs` (Axis 2 case generation, rollout & scoring), `tracking.rs` (Axis 3 entity colour probes, HUD cropping & tracking metrics) |
 | `tests/golden.rs` | Golden digests of every condition's pixels, the canonical JPEG, and one score |
 | `tests/determinism.rs` | Variants and scores are identical for 1, 2, 3 and 8 rayon threads |
 | `tests/world_bench.rs` | Oracle vs copy-last separation, golden fingerprints across rayon thread counts, config validation & JSON safety, counterfactual fork-vs-reset parity |
@@ -53,7 +54,7 @@ is not intended, the change has a bug.
 | Add a condition | A variant of `Condition` and its parameter table (`src/conditions/mod.rs`); `ALL`, `id`, `name`, `group`, `description` and the parameters in `catalog.rs`; its arm in `apply` (`transform.rs`); `src/conditions/tests.rs`; a `PIXELS` entry in `tests/golden.rs` (in `Condition::ALL` order) with an `ENGINE_VERSION` bump; the count in the `src/lib.rs` docs; BENCH.md (the table, as above) |
 | Change a definition of the score | `src/score.rs`; `src/score/tests.rs`; bump `ENGINE_VERSION` and re-bless `tests/golden.rs`; BENCH.md (*Definitions*) |
 | Change what a plan may contain | `check_plan` and its unit tests in `src/plan.rs`; API.md (*Vision benchmarks*) |
-| Change world-model benchmark metrics or probes | `src/world/{config,eval,report,mod}.rs`; bump `WORLD_BENCH_ENGINE_VERSION` and re-bless `tests/world_bench.rs`; BENCH.md (*World model benchmarks*) |
+| Change world-model benchmark metrics or probes | `src/world/{config,report,mod}.rs` and `src/world/eval/`; bump `WORLD_BENCH_ENGINE_VERSION` and re-bless `tests/world_bench.rs`; BENCH.md (*World model benchmarks*) |
 
 ## Tests and benchmarks
 
