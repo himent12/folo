@@ -1,8 +1,8 @@
 use folo_data::Rng;
 use folo_data::world::{
-    ALL_ENV_NAMES, ARCADE_ENV_NAMES, Action, ActionSpace, DoneFlag, ENV_NAMES, EnvConfig, FrameCodec,
-    GAME_3D_ENV_NAMES, Policy, PolicyKind, ScriptedPolicy, WorldDataset, WorldSynthConfig, check_world,
-    create_env, l1, open_world, write_world_synth,
+    ALL_ENV_NAMES, ARCADE_ENV_NAMES, Action, ActionSpace, DoneFlag, ENV_NAMES, EnvConfig, FlipActionMap,
+    FrameCodec, GAME_3D_ENV_NAMES, Policy, PolicyKind, ScriptedPolicy, WorldDataset, WorldSynthConfig,
+    check_world, create_env, infer_flip_action_map, l1, open_world, write_world_synth,
 };
 use folo_test_support::TestDir;
 use std::collections::HashSet;
@@ -130,7 +130,8 @@ fn game_3d_envs_support_exact_clone_box_counterfactual_branching() {
 
 #[test]
 fn game_3d_envs_support_resolutions_and_render_rich_responsive_frames() {
-    let resolutions = [[32, 32], [64, 64], [128, 128], [256, 256], [160, 96], [96, 160]];
+    let resolutions =
+        [[32, 32], [33, 33], [64, 64], [128, 128], [256, 256], [160, 96], [96, 160], [32, 256], [256, 32]];
     for &name in &GAME_3D_ENV_NAMES {
         for &res in &resolutions {
             let mut env =
@@ -459,4 +460,164 @@ fn game_3d_mechanics_events_and_objectives() {
     assert!(saw_collect, "racer3d expert should overtake rivals or hit boost pads (+COLLECT)");
     assert!(saw_lap, "racer3d expert should complete a lap (+GOAL)");
     assert!(r_out.info.score >= 5.0, "racer3d expert should accumulate high score, got {}", r_out.info.score);
+}
+
+#[test]
+fn review_r1_regressions_occlusion_velocities_swept_crossings_and_flip_maps() {
+    use folo_data::world::event;
+
+    // 1. Oversized / overflow resolutions must be rejected by EnvConfig::validate without panicking.
+    for bad in [[u32::MAX, u32::MAX], [8192, 8192], [31, 64]] {
+        for &name in &GAME_3D_ENV_NAMES {
+            assert!(
+                create_env(name, EnvConfig { resolution: bad, ..Default::default() }).is_err(),
+                "{name} must reject invalid resolution {bad:?}"
+            );
+        }
+    }
+
+    // 2. fps3d wall occlusion: seed 16 at 32x32, turn right twice, fire twice -> enemy 12 behind wall (3, 3) stays alive.
+    {
+        let mut fps = create_env("fps3d", EnvConfig { resolution: [32, 32], ..Default::default() }).unwrap();
+        let _ = fps.reset(16);
+        let _ = fps.step(&Action::Discrete(4));
+        let _ = fps.step(&Action::Discrete(4));
+        let s1 = fps.step(&Action::Discrete(7));
+        let _ = fps.step(&Action::Discrete(0)); // pass 1-step fire cooldown
+        let s2 = fps.step(&Action::Discrete(7));
+        let e12 = s2.info.entities.iter().find(|e| e.id == 12).expect("enemy 12 present");
+        assert!(e12.active, "fps3d must not kill occluded enemy 12 through wall cell (3,3)");
+        assert_eq!(s1.reward, 0.0, "fps3d must not award hit reward through solid wall");
+        assert_eq!(s2.reward, 0.0, "fps3d must not award kill reward through solid wall");
+
+        // Player velocity on a no-op step must be strictly zero.
+        let s0 = fps.reset(0);
+        let sn = fps.step(&Action::Discrete(0));
+        let p0 = s0.info.entities.iter().find(|e| e.kind == "player").unwrap();
+        let pn = sn.info.entities.iter().find(|e| e.kind == "player").unwrap();
+        assert_eq!((pn.x, pn.y), (p0.x, p0.y));
+        assert_eq!((pn.vx, pn.vy), (0.0, 0.0), "fps3d stationary player must report zero velocity");
+    }
+
+    // 3. flight3d: swept ring crossing interpolation + bolt velocity + zero behind-camera ghost hazard hits.
+    {
+        // Sol #3 repro: 32x32, seed 4, 11 no-ops, then [-1, 1, 0] misses ring at crossing plane.
+        let mut flt = create_env(
+            "flight3d",
+            EnvConfig { resolution: [32, 32], continuous: Some(true), ..Default::default() },
+        )
+        .unwrap();
+        let _ = flt.reset(4);
+        let noop = Action::Continuous(vec![0.0, 0.0, -1.0]);
+        for _ in 0..11 {
+            let _ = flt.step(&noop);
+        }
+        let cross = flt.step(&Action::Continuous(vec![-1.0, 1.0, -1.0]));
+        assert_eq!(
+            cross.info.events & event::GOAL,
+            0,
+            "flight3d must not award ring pass when crossing point is outside ring radius"
+        );
+
+        // Sol #2 repro: bolt velocity matches frame-to-frame projected screen motion.
+        let _ = flt.reset(0);
+        let b1 = flt.step(&Action::Continuous(vec![1.0, 0.0, 1.0]));
+        let b2 = flt.step(&Action::Continuous(vec![1.0, 0.0, -1.0]));
+        let bolt1 = b1.info.entities.iter().find(|e| e.kind == "bolt").expect("bolt spawned");
+        let bolt2 = b2.info.entities.iter().find(|e| e.id == bolt1.id).expect("bolt still visible");
+        assert!((bolt2.vx - (bolt2.x - bolt1.x)).abs() < 1e-4, "bolt vx must match dx");
+        assert!((bolt2.vy - (bolt2.y - bolt1.y)).abs() < 1e-4, "bolt vy must match dy");
+
+        // Neon #1 repro: dodge first hazard at z=11.5 (crossed on step 8), steer back on step 9 -> zero ghost hit.
+        let _ = flt.reset(0);
+        for _ in 0..8 {
+            let _ = flt.step(&Action::Continuous(vec![1.0, 0.0, -1.0]));
+        }
+        let step9 = flt.step(&Action::Continuous(vec![-1.0, 0.0, -1.0]));
+        assert_eq!(
+            step9.info.events & event::COLLISION,
+            0,
+            "flight3d must never collide with a dodged hazard behind the camera"
+        );
+    }
+
+    // 4. racer3d: parked boost pad must not pay out twice, and velocities match screen motion without entry spikes.
+    {
+        let mut rcr = create_env(
+            "racer3d",
+            EnvConfig { resolution: [64, 64], max_steps: 90, continuous: Some(true), ..Default::default() },
+        )
+        .unwrap();
+        let _ = rcr.reset(5);
+        // Drive right toward boost pad lane (0.62) for 20 steps, then brake to a halt for 35 steps.
+        let mut boost_events_while_braking = 0u32;
+        for step_i in 0..55 {
+            let act = if step_i < 20 {
+                Action::Continuous(vec![0.42, 1.0])
+            } else {
+                Action::Continuous(vec![0.0, -1.0])
+            };
+            let out = rcr.step(&act);
+            if step_i >= 28 && (out.info.events & event::COLLECT) != 0 {
+                boost_events_while_braking += 1;
+            }
+        }
+        assert_eq!(
+            boost_events_while_braking, 0,
+            "racer3d parked car must not repeatedly harvest the same boost pad"
+        );
+
+        // Verify StepInfo velocity matches actual screen displacement across consecutive steps.
+        let mut prev = rcr.reset(0).info;
+        for _ in 0..60 {
+            let cur = rcr.step(&Action::Continuous(vec![0.15, 0.9])).info;
+            for e in &cur.entities {
+                if let Some(pe) = prev.entities.iter().find(|p| p.id == e.id) {
+                    assert!(
+                        (e.vx - (e.x - pe.x)).abs() < 1e-3 && (e.vy - (e.y - pe.y)).abs() < 1e-3,
+                        "racer3d entity {} ({}) vel ({:.3},{:.3}) must match delta ({:.3},{:.3})",
+                        e.id,
+                        e.kind,
+                        e.vx,
+                        e.vy,
+                        e.x - pe.x,
+                        e.y - pe.y
+                    );
+                } else {
+                    assert_eq!(
+                        (e.vx, e.vy),
+                        (0.0, 0.0),
+                        "racer3d newly entering entity {} ({}) must not emit stale velocity spike",
+                        e.id,
+                        e.kind
+                    );
+                }
+            }
+            prev = cur;
+        }
+    }
+
+    // 5. Flip action map inference across all 3D envs (discrete & continuous) — flight3d pitch must NOT negate!
+    let fps_c = create_env("fps3d", EnvConfig { continuous: Some(true), ..Default::default() }).unwrap();
+    assert_eq!(
+        infer_flip_action_map(&fps_c.action_space()),
+        Some(FlipActionMap::ContinuousNegate { dims: vec![1, 2] })
+    );
+    let flt_c = create_env("flight3d", EnvConfig { continuous: Some(true), ..Default::default() }).unwrap();
+    assert_eq!(
+        infer_flip_action_map(&flt_c.action_space()),
+        Some(FlipActionMap::ContinuousNegate { dims: vec![0] })
+    );
+    let rcr_c = create_env("racer3d", EnvConfig { continuous: Some(true), ..Default::default() }).unwrap();
+    assert_eq!(
+        infer_flip_action_map(&rcr_c.action_space()),
+        Some(FlipActionMap::ContinuousNegate { dims: vec![0] })
+    );
+    for &name in &GAME_3D_ENV_NAMES {
+        let env_d = create_env(name, EnvConfig { continuous: Some(false), ..Default::default() }).unwrap();
+        assert!(
+            matches!(infer_flip_action_map(&env_d.action_space()), Some(FlipActionMap::Discrete { .. })),
+            "{name} discrete action space must infer a valid horizontal FlipActionMap"
+        );
+    }
 }

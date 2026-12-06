@@ -133,7 +133,11 @@ pub struct Fps3dEnv {
     done: DoneFlag,
     px: f32,
     py: f32,
+    pvx: f32,
+    pvy: f32,
     yaw: f32,
+    prev_aim_x: f32,
+    prev_aim_y: f32,
     hp: i32,
     ammo: u32,
     ammo_regen_tick: u32,
@@ -160,7 +164,11 @@ impl Fps3dEnv {
             done: DoneFlag::Running,
             px: 2.5,
             py: 5.5,
+            pvx: 0.0,
+            pvy: 0.0,
             yaw: 0.0,
+            prev_aim_x: 3.0,
+            prev_aim_y: 5.5,
             hp: MAX_HP,
             ammo: 16,
             ammo_regen_tick: 0,
@@ -252,7 +260,7 @@ impl Fps3dEnv {
     pub(crate) fn has_line_of_sight(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
         let (dx, dy) = (bx - ax, by - ay);
         let dist = (dx * dx + dy * dy).sqrt();
-        dist < 1e-4 || Self::cast_ray(ax, ay, dx / dist, dy / dist).0 + 0.08 >= dist
+        dist < 1e-4 || Self::cast_ray(ax, ay, dx / dist, dy / dist).0 + 0.02 >= dist
     }
 
     fn parse_action(&self, action: &Action) -> (f32, f32, f32, bool) {
@@ -311,7 +319,10 @@ impl Fps3dEnv {
             let lat = (-dx * sy + dy * cy).abs();
             // Aim cone strictly exceeds half a discrete turn step (`0.09` rad) at every distance.
             let hit_half = ENEMY_RADIUS + 0.12 + fwd * 0.105;
-            if lat <= hit_half && best.is_none_or(|(_, bd)| fwd < bd) {
+            if lat <= hit_half
+                && Self::has_line_of_sight(self.px, self.py, e.x, e.y)
+                && best.is_none_or(|(_, bd)| fwd < bd)
+            {
                 best = Some((i, fwd));
             }
         }
@@ -444,7 +455,12 @@ impl Environment for Fps3dEnv {
         let sp = SPAWNS[self.rng.below(SPAWNS.len())];
         self.px = sp.0 + self.rng.uniform(-0.18, 0.18);
         self.py = sp.1 + self.rng.uniform(-0.18, 0.18);
+        self.pvx = 0.0;
+        self.pvy = 0.0;
         self.yaw = (sp.2 + self.rng.uniform(-0.22, 0.22)).rem_euclid(TAU);
+        let (sy0, cy0) = math::sin_cos(self.yaw);
+        self.prev_aim_x = self.px + cy0 * 0.5;
+        self.prev_aim_y = self.py + sy0 * 0.5;
 
         // Spawn 4 enemies: the first in the player's opening sightline so frame 0 is vivid & action-ready.
         self.enemies.clear();
@@ -491,7 +507,11 @@ impl Environment for Fps3dEnv {
         let (fwd, strafe, turn, want_fire) = self.parse_action(action);
         let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
 
-        // Rotate and move player with wall sliding.
+        // Rotate and move player with wall sliding, recording true per-step displacement.
+        let (prev_px, prev_py) = (self.px, self.py);
+        let (prev_sy, prev_cy) = math::sin_cos(self.yaw);
+        self.prev_aim_x = prev_px + prev_cy * 0.5;
+        self.prev_aim_y = prev_py + prev_sy * 0.5;
         self.yaw = (self.yaw + turn * TURN_STEP).rem_euclid(TAU);
         let (sy, cy) = math::sin_cos(self.yaw);
         let (nx, ny, bumped) = Self::try_move(
@@ -503,6 +523,8 @@ impl Environment for Fps3dEnv {
         );
         self.px = nx;
         self.py = ny;
+        self.pvx = self.px - prev_px;
+        self.pvy = self.py - prev_py;
         if bumped {
             events |= event::WALL_BOUNCE;
         }
@@ -519,10 +541,10 @@ impl Environment for Fps3dEnv {
             }
         }
 
-        // Player hitscan blaster fire.
+        // Player hitscan blaster fire (1-step cooldown between shots).
         if want_fire && self.fire_cd == 0 && self.ammo > 0 {
             self.ammo -= 1;
-            self.fire_cd = 1;
+            self.fire_cd = 2;
             self.muzzle_timer = 2;
             if let Some(ei) = self.target_in_crosshair() {
                 self.enemies[ei].hp -= 1;
@@ -666,7 +688,8 @@ impl Environment for Fps3dEnv {
 
     fn render(&self) -> Image {
         let (w, h) = (self.cfg.resolution[0] as usize, self.cfg.resolution[1] as usize);
-        let mut data = buffers::scratch(w * h * 3);
+        let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).expect("fps3d image size overflow");
+        let mut data = buffers::scratch(len);
         let (sy, cy) = math::sin_cos(self.yaw);
         let (dir_x, dir_y) = (cy, sy);
         let (plane_x, plane_y) = (-dir_y * FOV_PLANE, dir_x * FOV_PLANE);
@@ -860,8 +883,9 @@ impl Environment for Fps3dEnv {
     fn state_info(&self) -> StepInfo {
         let scale = self.cfg.resolution[0].min(self.cfg.resolution[1]) as f32 / MAP_W as f32;
         let (sin_y, cos_y) = math::sin_cos(self.yaw);
+        let (aim_x, aim_y) = (self.px + cos_y * 0.5, self.py + sin_y * 0.5);
         let mut entities =
-            Vec::with_capacity(1 + self.enemies.len() + self.projectiles.len() + self.pickups.len());
+            Vec::with_capacity(2 + self.enemies.len() + self.projectiles.len() + self.pickups.len());
         let mk = |id, kind: &str, x, y, vx, vy, r, color_rgb, active| EntityState {
             id,
             kind: kind.into(),
@@ -878,9 +902,20 @@ impl Environment for Fps3dEnv {
             "player",
             self.px * scale,
             self.py * scale,
-            cos_y,
-            sin_y,
+            self.pvx * scale,
+            self.pvy * scale,
             PLAYER_RADIUS * scale,
+            PLAYER_RGB,
+            self.hp > 0,
+        ));
+        entities.push(mk(
+            1,
+            "aim",
+            aim_x * scale,
+            aim_y * scale,
+            (aim_x - self.prev_aim_x) * scale,
+            (aim_y - self.prev_aim_y) * scale,
+            1.0,
             PLAYER_RGB,
             self.hp > 0,
         ));

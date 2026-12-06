@@ -50,8 +50,12 @@ pub(super) fn fps3d_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     let scale = (player.radius / FPS_PR).max(1e-3);
     let px = player.x / scale;
     let py = player.y / scale;
-    let f_len = (player.vx * player.vx + player.vy * player.vy).sqrt().max(1e-4);
-    let (fx, fy) = (player.vx / f_len, player.vy / f_len);
+    let (raw_fx, raw_fy) = match info.entities.iter().find(|e| e.kind == "aim" && e.active) {
+        Some(aim) => (aim.x - player.x, aim.y - player.y),
+        None => (1.0, 0.0),
+    };
+    let f_len = (raw_fx * raw_fx + raw_fy * raw_fy).sqrt().max(1e-4);
+    let (fx, fy) = (raw_fx / f_len, raw_fy / f_len);
     let (rx, ry) = (-fy, fx); // camera right vector
 
     // 1. Evade incoming plasma projectiles heading straight toward the player.

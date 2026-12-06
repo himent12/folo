@@ -51,6 +51,9 @@ impl Default for EnvConfig {
     }
 }
 
+/// Maximum frame width or height accepted by [`EnvConfig::validate`] (`4096x4096` RGB24 = 48 MiB).
+pub const MAX_ENV_DIM: u32 = 4096;
+
 impl EnvConfig {
     /// Validates the environment config.
     pub fn validate(&self) -> Result<()> {
@@ -60,6 +63,21 @@ impl EnvConfig {
                 self.resolution
             )));
         }
+        if self.resolution[0] > MAX_ENV_DIM || self.resolution[1] > MAX_ENV_DIM {
+            return Err(DataError::Config(format!(
+                "environment resolution must be at most {MAX_ENV_DIM}x{MAX_ENV_DIM}, got {:?}",
+                self.resolution
+            )));
+        }
+        let Some(_) = (self.resolution[0] as usize)
+            .checked_mul(self.resolution[1] as usize)
+            .and_then(|px| px.checked_mul(3))
+        else {
+            return Err(DataError::Config(format!(
+                "environment resolution {:?} overflows RGB buffer size",
+                self.resolution
+            )));
+        };
         if !self.fps.is_finite() || self.fps <= 0.0 {
             return Err(DataError::Config(format!("environment fps must be positive, got {}", self.fps)));
         }
