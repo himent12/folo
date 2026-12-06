@@ -159,6 +159,7 @@ fn evaluate_val_psnr<W: WorldModel>(
             counterfactual_horizon: 1,
             entity_color_tol: 36,
             seed: seed ^ 0xE7A2,
+            ..WorldEvalConfig::default()
         },
     )?;
     Ok(res.report.psnr_1step)
