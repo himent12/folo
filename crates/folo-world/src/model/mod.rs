@@ -1,7 +1,9 @@
 //! World-model trait ([`WorldModel`]), velocity prediction outputs ([`VelocityOutput`]), symlog helpers,
-//! the flow-matching UNet ([`FlowWorldModel`]), and latent-space wrapper ([`LatentFlowWorldModel`]).
+//! the flow-matching UNet ([`FlowWorldModel`]), the native Diffusion Transformer ([`DiTWorldModel`]),
+//! and latent-space wrappers ([`LatentFlowWorldModel`], [`LatentDiTWorldModel`]).
 
 mod blocks;
+pub mod dit;
 mod latent;
 mod memory;
 mod unet;
@@ -14,6 +16,10 @@ use crate::config::WorldModelConfig;
 use crate::error::Result;
 
 pub use blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
+pub use dit::{
+    DEFAULT_DIT_MLP_RATIO, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig, DiTWorldModel,
+    LatentDiTWorldModel, SwiGluFfn,
+};
 pub use latent::LatentFlowWorldModel;
 pub use memory::SpatialMemoryCell;
 pub use unet::FlowWorldModel;

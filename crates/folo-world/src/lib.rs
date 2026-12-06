@@ -7,6 +7,9 @@
 //!   sinusoidal flow-time and context-noise conditioning, discrete/continuous action encoding,
 //!   optional [`SpatialMemoryCell`] (ConvGRU recurrent bottleneck memory), optional symlog reward &
 //!   terminal (`done`) heads, and optional activation checkpointing.
+//! - [`DiTWorldModel`] & [`LatentDiTWorldModel`]: native Diffusion Transformer (DiT) world model
+//!   backbone built on `AdaLNZero`, 2-D RoPE QK-RMSNorm self-attention, SwiGLU FFN, optional midpoint
+//!   [`SpatialMemoryCell`], and optional token-pooled symlog reward & terminal (`done`) heads.
 //! - [`SpatialCodec`], [`PixelIdentityCodec`], [`WorldVae`], and [`LatentFlowWorldModel`]: pluggable
 //!   pixel/latent spatial codecs enabling 256×256+ real-time latent flow rollouts.
 //! - [`FlowObjective`]: Linear Rectified Flow training loss with logit-normal time sampling,
@@ -58,8 +61,10 @@ pub use io::{
     new_model_from_checkpoint_meta, resume_world_checkpoint, save_world_checkpoint, save_world_weights,
 };
 pub use model::{
-    AdaGnResBlock, BottleneckAttnBlock, CondEmbed, FlowWorldModel, LatentFlowWorldModel, RewardDoneHead,
-    SpatialMemoryCell, VelocityOutput, WorldModel, symexp, symexp_f32, symlog, symlog_f32,
+    AdaGnResBlock, BottleneckAttnBlock, CondEmbed, DEFAULT_DIT_MLP_RATIO, DiTBlock, DiTRewardDoneHead,
+    DiTScale, DiTWorldConfig, DiTWorldModel, FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel,
+    RewardDoneHead, SpatialMemoryCell, SwiGluFfn, VelocityOutput, WorldModel, symexp, symexp_f32, symlog,
+    symlog_f32,
 };
 pub use rollout::{RolloutEngine, RolloutState, RolloutStep};
 pub use sampler::{
