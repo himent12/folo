@@ -48,6 +48,15 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
 
 ### Key building blocks
 
+- **Native Diffusion Transformer backbone (`DiTWorldModel`, `LatentDiTWorldModel`):** Alongside the 4-level
+  UNet (`FlowWorldModel`), `crates/folo-world/src/model/dit/` provides a Diffusion Transformer backbone
+  (`DiTScale::{TinyTest, Nano, Small, Medium}`) implementing the exact same `WorldModel` and `Module` traits.
+  It uses a `Conv2d` patchify stem (`kernel = stride = patch_size`), `CondEmbed`, `depth × DiTBlock`
+  (zero-initialised `AdaLNZero`, non-affine `LayerNorm`, QK-RMSNorm `MultiHeadAttention` with precomputed
+  `RoPE2d`, and bias-free `SwiGluFfn`), optional midpoint `SpatialMemoryCell` on the patch grid, optional
+  token-pooled `DiTRewardDoneHead`, and a zero-initialised `FiLM` + unpatchify head using the same
+  Rectified-Flow `x1`-residual parameterization — compiling cleanly to `wasm32-unknown-unknown` and replaying
+  under `ForwardPlans::run_many`.
 - **Spatial codec boundary (`SpatialCodec`, `WorldVae`, `LatentFlowWorldModel`):** `PixelIdentityCodec`
   maps RGB pixels `[0, 1]` ↔ `[-1, 1]` (`latent_channels = 3`, `spatial_downsample = 1`), while
   `WorldVae` implements a compact ResNet-style convolutional VAE (`4×` or `8×` spatial downsampling,

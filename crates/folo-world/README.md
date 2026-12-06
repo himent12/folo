@@ -3,8 +3,9 @@
 `folo-world` is FOLO's action-conditioned flow-matching world model crate, built as a sibling to
 [`folo-vision`](../folo-vision/README.md) on top of `folo-core`, `folo-nn`, `folo-gpu`, `folo-data`, and `folo-api`.
 It has zero dependencies on `folo-vision`, `folo-bench`, `folo-server`, `tokio`, or any external ML framework, and its
-inference stack (`SpatialCodec`, `WorldVae`, `WorldModel`, `FlowWorldModel`, `LatentFlowWorldModel`, `OdeSolver`,
-`RolloutEngine`, `BatchedRolloutEngine`, and byte-based `.folo` loading) compiles cleanly to `wasm32-unknown-unknown`.
+inference stack (`SpatialCodec`, `WorldVae`, `WorldModel`, `FlowWorldModel`, `LatentFlowWorldModel`, `DiTWorldModel`,
+`LatentDiTWorldModel`, `OdeSolver`, `RolloutEngine`, `BatchedRolloutEngine`, and byte-based `.folo` loading) compiles
+cleanly to `wasm32-unknown-unknown`.
 
 See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectified Flow math, training recipe, `.folo`
 `TaskKind::World` schema, and measured RTX 4080 SUPER rollout speeds.
@@ -17,7 +18,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `src/error.rs` | `WorldError` (`Core`, `Nn`, `Data`, `Invalid`, `Io`, `Stopped`) and `Result<T>` |
 | `src/config.rs` | `WorldScale` (`TinyTest`, `Nano`, `Small`, `Medium`), `WorldScaleSpec`, `WorldActionConfig`, `WorldModelConfig` |
 | `src/codec.rs` | `SpatialCodec` trait, `PixelIdentityCodec` (`[0, 1] ↔ [-1, 1]`), RGB `Image` ↔ tensor helpers |
-| `src/model/` | `mod.rs` (`WorldModel`, `VelocityOutput`, `symlog` / `symexp`), `blocks.rs` (`CondEmbed`, `AdaGnResBlock`, `BottleneckAttnBlock`, `RewardDoneHead`), `memory.rs` (`SpatialMemoryCell` ConvGRU), `unet.rs` (`FlowWorldModel`), `latent.rs` (`LatentFlowWorldModel`) |
+| `src/model/` | `mod.rs` (`WorldModel`, `VelocityOutput`, `symlog` / `symexp`), `blocks.rs` (`CondEmbed`, `AdaGnResBlock`, `BottleneckAttnBlock`, `RewardDoneHead`), `memory.rs` (`SpatialMemoryCell` ConvGRU), `unet.rs` (`FlowWorldModel`), `latent.rs` (`LatentFlowWorldModel`), `dit/` (`DiTScale`, `DiTWorldConfig`, `DiTWorldModel`, `LatentDiTWorldModel`, `DiTBlock`, `SwiGluFfn`, `DiTRewardDoneHead`) |
 | `src/vae/` | `config.rs` (`VaeUpsample`, `WorldVaeConfig`, `WorldVaeTrainConfig` with `kl_warmup_epochs` and `with_amp`/`with_ema`/`with_kl_warmup_epochs`), `model.rs` (`WorldVae` implementing `Module` + `SpatialCodec` with `Nearest` or `PixelShuffle` decoder upsampling), `loss.rs` (`VaeLossConfig`, `VaeLoss` with Charbonnier L1 + MSE + spatial-gradient + patch SSIM + 2nd-order Laplacian + KL), `io.rs` (`folo.task = "world-vae"` `.folo` weights & F16 export), `train.rs` (native `WorldVaeTrainer` with `PC-PEMA`, `f16` AMP + `GradScaler`, KL linear warmup, fixed-KL fallback ranking, `WorldVaeEpochEvent`, `WorldRamCache` support, and deterministic `latent_scale` calibration) |
 | `src/flow.rs` | `FlowObjectiveConfig`, `FlowLoss`, `FlowObjective::compute_loss` / `compute_loss_with_memory` (Rectified Flow + context noise + zero-sync on-device CFG dropout & binary `done` one-hot targets + auxiliary reward/done losses + BPTT memory state threading) |
 | `src/sampler.rs` | `OdeSolver` (`Euler`, `Midpoint`, `Heun`), `TimeSchedule` (`Uniform`, `Shifted(f32)`, `Cosine`), `SampleConfig` (`cfg_rescale`, `deterministic_init`), zero-upload device-resident `sample_next_frame` / `sample_next_frame_from_noise` (`*_with_memory` variants advancing recurrent memory once per environment step) |
@@ -26,6 +27,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `src/io.rs` | `WORLD_FORMAT_SPEC`, `WorldWeightsMeta`, `wasm32`-safe `load_world_weights_from_bytes`, plus native save/load/F16 export and resumable checkpoints |
 | `src/train/` | Native-only (`#[cfg(not(target_arch = "wasm32"))]`) `config.rs` (`WorldTrainConfig` with `bptt_steps`, `terminal_oversample`, `self_forcing_prob`, `cache_ram`, `augment`, `WorldOptimizerChoice`), `batch.rs` (pixel/latent batch unpacking & single-step Self-Forcing context substitution), `latent.rs` (`LatentEpisodeCache`, `CachedLatentEpisode`, and deterministic latent sequence batching), `source.rs` (pixel `SequenceLoader` + `WorldRamCache` and latent batch source dispatch), `memory.rs` (truncated BPTT multi-step unroll & per-lane BPTT Self-Forcing), `trainer.rs` (`WorldTrainer` for pixel-space & pre-encoded latent-space training with WSD + `PC-PEMA` + AMP/`GradScaler` + RAM frame caching + sequence augmentation + terminal oversampling + Self-Forcing + BPTT + `WorldEvent` + stop flag) |
 | `src/eval/` | `mod.rs` (`MAX_EVAL_PSNR_DB`, `WorldEvalConfig`, `WorldEvalResult`, `WorldEvaluator` facade), `env.rs` (built-in environment rollouts & counterfactual probes), `dataset.rs` (held-out `WorldDataset` rollouts, transition validation & terminal-aligned probe windows), `accum.rs` (`HorizonAccum`, `RewardDoneAccum`, `StepTimer` & metric helpers) |
+| `tests/dit/` | `main.rs` & `gpu.rs`: `DiTWorldModel` & `LatentDiTWorldModel` config validation, all 4 scale shapes & param counts, rectangular `W×H` & patch sizes, exact zero-init residual & unpatchify ordering, full gradient flow & `grad_checkpoint` parity, CPU `FlowObjective` convergence, `RolloutEngine` / `BatchedRolloutEngine` CRN parity, recurrent memory, and GPU parity + F16/AMP + `ForwardPlans::run_many` replay |
 | `tests/model_and_sampler/` | `main.rs` & `schedules_and_sync.rs`: config validation, all 4 scale shapes & param counts, zero-init residual output, gradient flow, `grad_checkpoint` parity, codec, symlog, ODE solvers, `TimeSchedule` (`Uniform`/`Shifted`/`Cosine`), CFG & `cfg_rescale`, `deterministic_init`, zero-sync discrete CFG dropout & `done` one-hot CPU/GPU parity, rollout fork/slot determinism, and GPU `ForwardPlans` plan-key isolation |
 | `tests/eval_and_rollout.rs` | `RolloutStep::done_prob` numerical stability & error handling, plus `WorldEvaluator::evaluate_dataset` terminal-aligned probe windows, overlap deduplication, and `done_f1` semantics |
 | `tests/memory/` | `SpatialMemoryCell` zero-init & finite-difference BPTT gradient checks, ODE substep single-advance memory contract, delayed-cue long-horizon recall (> `context_len` gap vs stateless baseline), `.folo` IO / F16 / bit-exact BPTT resume, BPTT Self-Forcing warmup gating / legacy checkpoint compat / pixel+latent+GPU-F16-AMP tests, O(1) fork/restore validation, `grad_checkpoint`/AMP BPTT, and GPU `ForwardPlans::run_many` parity & replay |
@@ -50,7 +52,7 @@ cargo bench -p folo-world --bench batched_rollout
 cargo run --release -p folo-world --example world-arena
 ```
 
-`tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
+`tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading
