@@ -164,6 +164,7 @@ fn eval_cfg(horizon: usize) -> WorldEvalConfig {
         counterfactual_horizon: 1,
         entity_color_tol: 36,
         seed: 19,
+        ..WorldEvalConfig::default()
     }
 }
 

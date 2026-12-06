@@ -185,6 +185,76 @@ pub fn images_to_context_tensor(
     Ok(t)
 }
 
+/// Stack `B` episodes' `context_len` RGB [`Image`]s into a `[B, 3 * context_len, H, W]` tensor in
+/// `[-1.0, 1.0]` with a single host-to-device upload.
+pub(crate) fn images_batch_to_context_tensor(
+    episodes: &[&[Image]],
+    context_len: usize,
+    expected_size: [u32; 2],
+    device: Device,
+    dtype: DType,
+) -> Result<Tensor> {
+    if episodes.is_empty() {
+        return Err(WorldError::Invalid("context episode batch cannot be empty".into()));
+    }
+    if context_len == 0 {
+        return Err(WorldError::Invalid("context_len must be >= 1".into()));
+    }
+    let b = episodes.len();
+    let [ew, eh] = expected_size;
+    let (w, h) = (ew as usize, eh as usize);
+    let plane = w * h;
+    let frame_elems = 3 * plane;
+    let ep_elems = context_len * frame_elems;
+    let total_elems = b.checked_mul(ep_elems).ok_or_else(|| {
+        WorldError::Invalid(format!("context batch tensor [{b}, {}, {h}, {w}] overflows", 3 * context_len))
+    })?;
+    let mut buf = vec![0.0f32; total_elems];
+
+    for (ep_idx, frames) in episodes.iter().enumerate() {
+        if frames.is_empty() {
+            return Err(WorldError::Invalid(format!("context frames for branch {ep_idx} cannot be empty")));
+        }
+        let pad = context_len.saturating_sub(frames.len());
+        let src_start = frames.len().saturating_sub(context_len);
+        let ep_dst = &mut buf[ep_idx * ep_elems..(ep_idx + 1) * ep_elems];
+        for slot in 0..context_len {
+            let img = if slot < pad { &frames[0] } else { &frames[src_start + (slot - pad)] };
+            if img.width != ew || img.height != eh {
+                return Err(WorldError::Invalid(format!(
+                    "context frame {} of branch {ep_idx} has resolution {}x{}, expected {}x{}",
+                    slot, img.width, img.height, ew, eh
+                )));
+            }
+            if img.data.len() != frame_elems {
+                return Err(WorldError::Invalid(format!(
+                    "context frame {} of branch {ep_idx} buffer length {} does not match {}x{}x3",
+                    slot,
+                    img.data.len(),
+                    w,
+                    h
+                )));
+            }
+            let dst = &mut ep_dst[slot * frame_elems..(slot + 1) * frame_elems];
+            let (r, rest) = dst.split_at_mut(plane);
+            let (g, bl) = rest.split_at_mut(plane);
+            for (idx, px) in img.data.as_chunks::<3>().0.iter().enumerate() {
+                r[idx] = U8_TO_NEG_ONE_ONE[px[0] as usize];
+                g[idx] = U8_TO_NEG_ONE_ONE[px[1] as usize];
+                bl[idx] = U8_TO_NEG_ONE_ONE[px[2] as usize];
+            }
+        }
+    }
+    let mut t = Tensor::from_vec(buf, [b, 3 * context_len, h, w])?;
+    if dtype != DType::F32 {
+        t = t.to_dtype(dtype)?;
+    }
+    if !device.is_cpu() {
+        t = t.to_device(device)?;
+    }
+    Ok(t)
+}
+
 /// Convert a `[1, 3, H, W]` (or `[3, H, W]`) tensor in `[-1.0, 1.0]` back to an RGB [`Image`].
 pub fn neg_one_tensor_to_image(frame: &Tensor) -> Result<Image> {
     let (h, w) = match frame.dims() {

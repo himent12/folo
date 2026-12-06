@@ -41,6 +41,10 @@ harness = false
 name = "planner"
 harness = false
 
+[[bench]]
+name = "eval_batched"
+harness = false
+
 [[example]]
 name = "world-arena"
 path = "../../examples/world-arena/main.rs"

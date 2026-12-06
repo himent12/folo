@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
@@ -172,6 +173,7 @@ pub struct RolloutEngine<W: WorldModel> {
     sample_cfg: SampleConfig,
     state: RolloutState,
     plans: ForwardPlans,
+    plans_enabled: AtomicBool,
     slot_masks: HashMap<([u64; 13], usize, usize), u8>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
@@ -228,6 +230,7 @@ impl<W: WorldModel> RolloutEngine<W> {
             sample_cfg,
             state: RolloutState { context, action_history, memory, step: 0, seed, rng_counter: 0 },
             plans: ForwardPlans::new(),
+            plans_enabled: AtomicBool::new(true),
             slot_masks: HashMap::new(),
             externals,
             discrete_actions,
@@ -260,7 +263,12 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
     pub fn set_plans_enabled(&self, on: bool) {
+        self.plans_enabled.store(on, Ordering::Relaxed);
         self.plans.set_enabled(on);
+    }
+
+    pub(crate) fn plans_enabled(&self) -> bool {
+        self.plans_enabled.load(Ordering::Relaxed)
     }
 
     /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
@@ -310,23 +318,25 @@ impl<W: WorldModel> RolloutEngine<W> {
             ctx_rgb
         } else {
             let _ng = no_grad();
-            let [w, h] = cfg.image_size;
-            let pixels_01 = ctx_rgb
-                .reshape([cfg.context_len, 3, h as usize, w as usize])?
-                .add_scalar(1.0)?
-                .mul_scalar(0.5)?;
-            let latents = codec.encode(&pixels_01)?;
-            let (_, lc, lh, lw) = latents.dims4()?;
-            if lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-                return Err(WorldError::Invalid(format!(
-                    "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
-                    latents.dims(),
-                    cfg.context_len,
-                    (h as usize) / ds,
-                    (w as usize) / ds
-                )));
-            }
-            latents.reshape([1, c_z * cfg.context_len, lh, lw])?
+            with_autocast(false, || -> Result<Tensor> {
+                let [w, h] = cfg.image_size;
+                let pixels_01 = ctx_rgb
+                    .reshape([cfg.context_len, 3, h as usize, w as usize])?
+                    .add_scalar(1.0)?
+                    .mul_scalar(0.5)?;
+                let latents = codec.encode(&pixels_01)?;
+                let (_, lc, lh, lw) = latents.dims4()?;
+                if lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
+                    return Err(WorldError::Invalid(format!(
+                        "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
+                        latents.dims(),
+                        cfg.context_len,
+                        (h as usize) / ds,
+                        (w as usize) / ds
+                    )));
+                }
+                Ok(latents.reshape([1, c_z * cfg.context_len, lh, lw])?)
+            })?
         };
         let action_history =
             build_action_history(&cfg.action, cfg.context_len, context_actions, self.dtype, self.device)?;

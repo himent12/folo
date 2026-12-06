@@ -247,6 +247,7 @@ fn main() {
             counterfactual_horizon: 2,
             entity_color_tol: 36,
             seed: 42,
+            ..WorldEvalConfig::default()
         },
     )
     .expect("evaluate_env");

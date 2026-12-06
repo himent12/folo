@@ -366,6 +366,11 @@ recurrent memory at zero for stateful models, matching truncated BPTT windows) s
 capture late-episode terminations without altering horizon visual metrics or double-counting overlapping
 transitions; when no natural terminations occur or are predicted, `done_f1` is reported as `None`.
 
+`WorldEvalConfig::eval_batch_size` (default `4`, serde-backwards-compatible) batches multi-episode rollouts,
+counterfactual ACS pairs (with exact per-pair Common Random Numbers), 1-step dataset ACS probes, and
+latent-only (`decode_frames = false`) terminal-aligned probes over `BatchedRolloutEngine`'s shared GPU core
+while preserving exact per-episode Philox noise parity with `eval_batch_size = 1`.
+
 For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `folo_bench::world::WorldEntry`
 (as shown in [examples/world-arena/main.rs](../examples/world-arena/main.rs) and
 `crates/folo-world/tests/convergence.rs`).
@@ -510,6 +515,22 @@ actions, horizon `H = 4`, batch `B = 16`, 10 timed decisions after 2 warmup deci
 | F16 256×256 latent (`32×32×8`) — `BeamSearch` | 15.13 | 66.1 | 52 / 52 | **40 / 40** |
 | F16 256×256 latent (`32×32×8`) — `CEM` | 28.15 | 35.5 | 32 / 128 | **80 / 80** |
 | F16 256×256 latent (`32×32×8`) — `MPPI` | 13.80 | 72.5 | 16 / 64 | **40 / 40** |
+
+### Batched GPU evaluation (`WorldEvaluator`, `eval_batch_size = 1` vs `4` vs `8`)
+
+Measured with `cargo bench -p folo-world --bench eval_batched` on **NVIDIA GeForce RTX 4080 SUPER**
+(Vulkan, `shader_f16 = true`), `folo-world-n` (`context_len = 4`, `predict_reward_done = true`, 3-step
+Euler, 8 episodes, horizon 8, 4 counterfactual pairs; dataset includes late-terminating terminal-aligned
+probes):
+
+| workload & precision | `B = 1` wall (ms) | `B = 4` wall (ms) | `B = 8` wall (ms) | `B = 8` speedup | `B = 1 → B = 8` step FPS |
+|---|---:|---:|---:|---:|---:|
+| F32 64×64 `evaluate_env` | 524.4 | 224.2 | **173.1** | **3.03×** | 190.9 → **630.2** |
+| F32 64×64 `evaluate_dataset` | 532.8 | 216.1 | **191.9** | **2.78×** | 195.0 → **633.2** |
+| F16 64×64 `evaluate_env` | 572.7 | 250.2 | **193.0** | **2.97×** | 179.9 → **563.9** |
+| F16 64×64 `evaluate_dataset` | 592.8 | 246.9 | **214.6** | **2.76×** | 176.2 → **580.9** |
+| F32 256×256 latent `evaluate_dataset` | 860.9 | 447.8 | **445.8** | **1.93×** | 135.9 → **267.9** |
+| F16 256×256 latent `evaluate_dataset` | 954.6 | 512.3 | **450.7** | **2.12×** | 122.9 → **265.6** |
 
 ## CPU CI convergence & memory recall gates
 

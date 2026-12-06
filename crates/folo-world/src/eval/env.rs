@@ -7,6 +7,9 @@ use folo_data::world::{
 use folo_data::{Rng, mix_seed};
 
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer, pair_actions};
+use super::batched::{
+    BatchedCorePool, EnvBatchAccum, evaluate_env_counterfactuals_batched, evaluate_env_episodes_batched,
+};
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
@@ -41,83 +44,106 @@ pub(super) fn evaluate_env<W: WorldModel>(
     let mut ent_vis_n = 0u64;
     let mut timer = StepTimer::new();
 
-    for ep_idx in 0..cfg.max_episodes {
-        let mut env = create_env(env_name, env_cfg.clone())?;
-        let space = env.action_space();
-        let ep_seed = mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]);
-        let mut pol_rng = Rng::derive(&[cfg.seed, 0xE7A1_0002, ep_idx as u64]);
-        let mut policy = ScriptedPolicy::new(PolicyKind::default());
-        policy.reset();
+    let mut pool =
+        (cfg.eval_batch_size > 1).then(|| BatchedCorePool::new(cfg.sample, engine.plans_enabled()));
 
-        let init = env.reset(ep_seed);
-        let mut ctx_frames = Vec::with_capacity(ctx_len);
-        let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-        ctx_frames.push(init.frame);
-        let mut cur_info = init.info;
-        let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
-        for _ in 0..ctx_len.saturating_sub(1) {
-            let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
-            let out = env.step(&a);
-            if matches!(out.done, DoneFlag::Terminated) {
-                prefix_terminated = true;
-            }
-            ctx_actions.push(a);
-            ctx_frames.push(out.frame);
-            cur_info = out.info;
-        }
-        let ctx_last = ctx_frames.last().expect("non-empty").clone();
-        engine.reset_frames_with_actions(
-            &ctx_frames,
-            &ctx_actions,
-            Some(mix_seed(&[cfg.seed, ep_idx as u64])),
-        )?;
+    if let Some(ref mut batch_pool) = pool
+        && cfg.max_episodes > 1
+    {
+        let mut batch_accum = EnvBatchAccum {
+            acc: &mut acc,
+            reward_acc: &mut reward_acc,
+            timer: &mut timer,
+            ent_err_sum: &mut ent_err_sum,
+            ent_err_n: &mut ent_err_n,
+            ent_vis_sum: &mut ent_vis_sum,
+            ent_vis_n: &mut ent_vis_n,
+        };
+        evaluate_env_episodes_batched(engine.model(), batch_pool, env_name, &env_cfg, cfg, &mut batch_accum)?;
+    } else {
+        for ep_idx in 0..cfg.max_episodes {
+            let mut env = create_env(env_name, env_cfg.clone())?;
+            let space = env.action_space();
+            let ep_seed = mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]);
+            let mut pol_rng = Rng::derive(&[cfg.seed, 0xE7A1_0002, ep_idx as u64]);
+            let mut policy = ScriptedPolicy::new(PolicyKind::default());
+            policy.reset();
 
-        let mut pred_prev = ctx_last.clone();
-        let mut gt_prev = ctx_last.clone();
-        let mut gt_already_terminated = prefix_terminated;
-        for step_i in 0..h_steps {
-            let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
-            let gt = env.step(&a);
-            cur_info = gt.info.clone();
-
-            let t0 = timer.mark();
-            let pred = engine.step_with_config(&a, &cfg.sample)?;
-            let pred_checked = pred.frame_image_checked()?;
-            timer.record(t0);
-
-            if let Some(pred_img) = pred_checked {
-                acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt.frame)?;
-                if !gt.info.entities.is_empty() {
-                    let tracks = track_entities_by_color(&pred_img, &gt.info.entities, cfg.entity_color_tol);
-                    if let Some(err) = mean_tracking_error(&tracks) {
-                        ent_err_sum += err as f64;
-                        ent_err_n += 1;
-                    }
-                    ent_vis_sum += visibility_recall(&tracks) as f64;
-                    ent_vis_n += 1;
+            let init = env.reset(ep_seed);
+            let mut ctx_frames = Vec::with_capacity(ctx_len);
+            let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
+            ctx_frames.push(init.frame);
+            let mut cur_info = init.info;
+            let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
+            for _ in 0..ctx_len.saturating_sub(1) {
+                let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
+                let out = env.step(&a);
+                if matches!(out.done, DoneFlag::Terminated) {
+                    prefix_terminated = true;
                 }
-                pred_prev = pred_img;
-            } else {
-                acc.mark_non_finite(step_i);
-                pred_prev = pred.frame_image()?;
+                ctx_actions.push(a);
+                ctx_frames.push(out.frame);
+                cur_info = out.info;
             }
-            reward_acc.record(
-                pred.reward()?,
-                gt.reward,
-                pred.done_checked()?,
-                gt.done,
-                gt_already_terminated,
-            );
-            if matches!(gt.done, DoneFlag::Terminated) {
-                gt_already_terminated = true;
-            }
+            let ctx_last = ctx_frames.last().expect("non-empty").clone();
+            engine.reset_frames_with_actions(
+                &ctx_frames,
+                &ctx_actions,
+                Some(mix_seed(&[cfg.seed, ep_idx as u64])),
+            )?;
 
-            gt_prev = gt.frame;
+            let mut pred_prev = ctx_last.clone();
+            let mut gt_prev = ctx_last.clone();
+            let mut gt_already_terminated = prefix_terminated;
+            for step_i in 0..h_steps {
+                let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
+                let gt = env.step(&a);
+                cur_info = gt.info.clone();
+
+                let t0 = timer.mark();
+                let pred = engine.step_with_config(&a, &cfg.sample)?;
+                let pred_checked = pred.frame_image_checked()?;
+                timer.record(t0);
+
+                if let Some(pred_img) = pred_checked {
+                    acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt.frame)?;
+                    if !gt.info.entities.is_empty() {
+                        let tracks =
+                            track_entities_by_color(&pred_img, &gt.info.entities, cfg.entity_color_tol);
+                        if let Some(err) = mean_tracking_error(&tracks) {
+                            ent_err_sum += err as f64;
+                            ent_err_n += 1;
+                        }
+                        ent_vis_sum += visibility_recall(&tracks) as f64;
+                        ent_vis_n += 1;
+                    }
+                    pred_prev = pred_img;
+                } else {
+                    acc.mark_non_finite(step_i);
+                    pred_prev = pred.frame_image()?;
+                }
+                reward_acc.record(
+                    pred.reward()?,
+                    gt.reward,
+                    pred.done_checked()?,
+                    gt.done,
+                    gt_already_terminated,
+                );
+                if matches!(gt.done, DoneFlag::Terminated) {
+                    gt_already_terminated = true;
+                }
+
+                gt_prev = gt.frame;
+            }
         }
     }
 
-    // Counterfactual ACS probes using exact environment `clone_box()` + engine `fork_state()`.
-    let (acs_acc, acs_div) = evaluate_env_counterfactuals(engine, env_name, &env_cfg, cfg)?;
+    // Counterfactual ACS probes using exact environment `clone_box()` + Common Random Numbers.
+    let (acs_acc, acs_div) = if let Some(ref mut batch_pool) = pool {
+        evaluate_env_counterfactuals_batched(engine.model(), batch_pool, env_name, &env_cfg, cfg)?
+    } else {
+        evaluate_env_counterfactuals(engine, env_name, &env_cfg, cfg)?
+    };
 
     let (step_ms, fps) = timer.summary();
     let report = acc.finish_report(acs_acc, acs_div, step_ms, fps, &reward_acc);

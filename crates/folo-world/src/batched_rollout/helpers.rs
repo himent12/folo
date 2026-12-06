@@ -116,50 +116,90 @@ pub(super) fn build_single_action_history(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    let keep = context_actions.len().min(context_len.saturating_sub(1));
-    if keep == 0 {
-        return empty_batched_action_history(cfg, 1, context_len, dtype, device);
+    build_batched_action_history(cfg, context_len, &[context_actions], dtype, device)
+}
+
+pub(super) fn build_batched_action_history(
+    cfg: &WorldActionConfig,
+    context_len: usize,
+    episode_actions: &[&[Action]],
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
+    let b = episode_actions.len();
+    if b == 0 {
+        return Err(WorldError::Invalid(
+            "build_batched_action_history: episode_actions cannot be empty".into(),
+        ));
     }
-    let tail_start = context_actions.len() - keep;
-    let tail = &context_actions[tail_start..];
-    let start_slot = context_len - keep;
+    let max_keep = context_len.saturating_sub(1);
+    if max_keep == 0 || episode_actions.iter().all(|a| a.is_empty()) {
+        return empty_batched_action_history(cfg, b, context_len, dtype, device);
+    }
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
-            let mut buf = vec![num_actions as u32; context_len];
-            for (offset, act) in tail.iter().enumerate() {
-                match act {
-                    Action::Discrete(idx) if (*idx as usize) < num_actions => {
-                        buf[start_slot + offset] = *idx;
-                    }
-                    other => {
-                        return Err(WorldError::Invalid(format!(
-                            "context_actions[{}] {other:?} invalid for Discrete({num_actions})",
-                            tail_start + offset
-                        )));
+            checked_shape_bytes(&[b, context_len], DType::U32, "BatchedRolloutEngine action_history")?;
+            let mut buf = vec![num_actions as u32; b * context_len];
+            for (branch, context_actions) in episode_actions.iter().enumerate() {
+                let keep = context_actions.len().min(max_keep);
+                if keep == 0 {
+                    continue;
+                }
+                let tail_start = context_actions.len() - keep;
+                let tail = &context_actions[tail_start..];
+                let row_base = branch * context_len;
+                let start_slot = context_len - keep;
+                for (offset, act) in tail.iter().enumerate() {
+                    match act {
+                        Action::Discrete(idx) if (*idx as usize) < num_actions => {
+                            buf[row_base + start_slot + offset] = *idx;
+                        }
+                        other => {
+                            return Err(WorldError::Invalid(format!(
+                                "branch {branch} context_actions[{}] {other:?} invalid for Discrete({num_actions})",
+                                tail_start + offset
+                            )));
+                        }
                     }
                 }
             }
-            let t = Tensor::from_vec(buf, [1, context_len])?;
+            let t = Tensor::from_vec(buf, [b, context_len])?;
             Ok(if device.is_cpu() { t } else { t.to_device(device)? })
         }
         WorldActionConfig::Continuous { dim } => {
-            let mut buf = vec![0.0f32; context_len * (dim + 1)];
-            for (offset, act) in tail.iter().enumerate() {
-                match act {
-                    Action::Continuous(vals) if vals.len() == dim && vals.iter().all(|v| v.is_finite()) => {
-                        let base = (start_slot + offset) * (dim + 1);
-                        buf[base..base + dim].copy_from_slice(vals);
-                        buf[base + dim] = 1.0;
-                    }
-                    other => {
-                        return Err(WorldError::Invalid(format!(
-                            "context_actions[{}] {other:?} invalid for Continuous({dim})",
-                            tail_start + offset
-                        )));
+            let stride = dim.checked_add(1).ok_or_else(|| {
+                WorldError::Invalid(format!("BatchedRolloutEngine: continuous action dim {dim} overflows"))
+            })?;
+            checked_shape_bytes(&[b, context_len, stride], dtype, "BatchedRolloutEngine action_history")?;
+            let mut buf = vec![0.0f32; b * context_len * stride];
+            for (branch, context_actions) in episode_actions.iter().enumerate() {
+                let keep = context_actions.len().min(max_keep);
+                if keep == 0 {
+                    continue;
+                }
+                let tail_start = context_actions.len() - keep;
+                let tail = &context_actions[tail_start..];
+                let row_base = branch * context_len * stride;
+                let start_slot = context_len - keep;
+                for (offset, act) in tail.iter().enumerate() {
+                    match act {
+                        Action::Continuous(vals)
+                            if vals.len() == dim && vals.iter().all(|v| v.is_finite()) =>
+                        {
+                            let base = row_base + (start_slot + offset) * stride;
+                            buf[base..base + dim].copy_from_slice(vals);
+                            buf[base + dim] = 1.0;
+                        }
+                        other => {
+                            return Err(WorldError::Invalid(format!(
+                                "branch {branch} context_actions[{}] {other:?} invalid for Continuous({dim})",
+                                tail_start + offset
+                            )));
+                        }
                     }
                 }
             }
-            let mut t = Tensor::from_vec(buf, [1, context_len, dim + 1])?;
+            let mut t = Tensor::from_vec(buf, [b, context_len, stride])?;
             if dtype != DType::F32 {
                 t = t.to_dtype(dtype)?;
             }
