@@ -63,7 +63,17 @@ pub(super) fn unpack_batch(
     let ctx_elems = l * frame_elems;
     let act_step = offset + l - 1;
 
-    let target_ep_starts = interior_ep_start_slots(batch, b, l, steps, offset);
+    // Isolate interior episode boundaries (`RepeatFirst` frames + null pre-reset actions) when
+    // running an active multi-step Self-Forcing chain (`sf_steps > 1`), while preserving exact
+    // pre-PR behavior during warmup (`!want_sf`), single-step Self-Forcing (`sf_steps == 1`),
+    // teacher-forced batches, and direct `step_batch` calls for bit-exact legacy checkpoint resume.
+    let sf_steps = if want_sf { offset.min(l) } else { 0 };
+    let isolate_boundaries = sf_steps > 1;
+    let target_ep_starts = if isolate_boundaries {
+        interior_ep_start_slots(batch, b, l, steps, offset)
+    } else {
+        vec![0usize; b]
+    };
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
     let mut x1_buf = Vec::with_capacity(b * frame_elems);
     for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
@@ -96,7 +106,6 @@ pub(super) fn unpack_batch(
         None
     };
 
-    let sf_steps = if want_sf { offset.min(l) } else { 0 };
     let sf_chain = if sf_steps >= 1 {
         let start_off = offset - sf_steps;
         let mut masks = vec![vec![0.0f32; b]; sf_steps];
@@ -112,8 +121,9 @@ pub(super) fn unpack_batch(
             for bi in 0..b {
                 let idx = bi * steps + step_idx;
                 let step_ok = batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
-                let not_done = batch.dones.get(idx).copied().unwrap_or(0) == 0;
-                if !not_done {
+                let not_done =
+                    (!has_dones && !isolate_boundaries) || batch.dones.get(idx).copied().unwrap_or(0) == 0;
+                if isolate_boundaries && !not_done {
                     reset_lanes[k].push(bi as u32);
                 }
                 if !(step_ok && not_done) {
@@ -126,7 +136,11 @@ pub(super) fn unpack_batch(
             }
         }
         if any_valid {
-            let init_ep_starts = interior_ep_start_slots(batch, b, l, steps, start_off);
+            let init_ep_starts = if isolate_boundaries {
+                interior_ep_start_slots(batch, b, l, steps, start_off)
+            } else {
+                vec![0usize; b]
+            };
             let mut init_buf = Vec::with_capacity(b * ctx_elems);
             for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
                 let base = bi * t * frame_elems + start_off * frame_elems;
@@ -138,7 +152,11 @@ pub(super) fn unpack_batch(
             }
             let mut actions = Vec::with_capacity(sf_steps);
             for k in 0..sf_steps {
-                let step_ep_starts = interior_ep_start_slots(batch, b, l, steps, start_off + k);
+                let step_ep_starts = if isolate_boundaries {
+                    interior_ep_start_slots(batch, b, l, steps, start_off + k)
+                } else {
+                    vec![0usize; b]
+                };
                 let mut a_k = pack_action_window(
                     batch,
                     &cfg.action,
@@ -226,12 +244,12 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
         return if l == 1 {
             Ok(next_frame)
         } else {
-            // `gt_ctx[0..L-1]` equals `cur_ctx[1..L]` bit-for-bit on non-boundary lanes and
-            // preserves `RepeatFirst` episode-boundary isolation on boundary lanes.
-            let tail = gt_ctx.narrow(1, 0, c_z * (l - 1))?;
+            let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
             Ok(Tensor::cat(&[tail, next_frame], 1)?)
         };
     }
+
+    debug_assert!(l > 1);
 
     for step in 0..k_steps {
         // Ground-truth frame corresponding to this step lives at slot `l - k_steps + step` of `gt_ctx`.
@@ -285,32 +303,28 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             }
         };
 
-        cur_ctx = if l == 1 {
-            next_frame
+        let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
+        let shifted = Tensor::cat(&[tail, next_frame.clone()], 1)?;
+        let rst = &chain.reset_lanes[step];
+        cur_ctx = if rst.is_empty() {
+            shifted
+        } else if rst.len() == b {
+            Tensor::cat(&vec![next_frame; l], 1)?
         } else {
-            let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
-            let shifted = Tensor::cat(&[tail, next_frame.clone()], 1)?;
-            let rst = &chain.reset_lanes[step];
-            if rst.is_empty() {
-                shifted
-            } else if rst.len() == b {
-                Tensor::cat(&vec![next_frame; l], 1)?
-            } else {
-                // On lanes that crossed an interior episode boundary (`dones != 0`), reset the
-                // entire sliding context to `RepeatFirst(next_frame)` so later chain steps never
-                // read pre-reset frames from the ended episode.
-                let rst_cpu = Tensor::from_slice(rst, [rst.len()])?;
-                let rst_idx = if device.is_cpu() { rst_cpu } else { rst_cpu.to_device(device)? };
-                let rst_frame = next_frame.index_select(0, &rst_idx)?;
-                let rst_rows = Tensor::cat(&vec![rst_frame; l], 1)?;
-                let mut merge: Vec<u32> = (0..b as u32).collect();
-                for (pos, &lane) in rst.iter().enumerate() {
-                    merge[lane as usize] = (b + pos) as u32;
-                }
-                let merge_cpu = Tensor::from_slice(&merge, [b])?;
-                let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
-                Tensor::cat(&[shifted, rst_rows], 0)?.index_select(0, &merge_idx)?
+            // On lanes that crossed an interior episode boundary (`dones != 0`), reset the
+            // entire sliding context to `RepeatFirst(next_frame)` so later chain steps never
+            // read pre-reset frames from the ended episode.
+            let rst_cpu = Tensor::from_slice(rst, [rst.len()])?;
+            let rst_idx = if device.is_cpu() { rst_cpu } else { rst_cpu.to_device(device)? };
+            let rst_frame = next_frame.index_select(0, &rst_idx)?;
+            let rst_rows = Tensor::cat(&vec![rst_frame; l], 1)?;
+            let mut merge: Vec<u32> = (0..b as u32).collect();
+            for (pos, &lane) in rst.iter().enumerate() {
+                merge[lane as usize] = (b + pos) as u32;
             }
+            let merge_cpu = Tensor::from_slice(&merge, [b])?;
+            let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
+            Tensor::cat(&[shifted, rst_rows], 0)?.index_select(0, &merge_idx)?
         };
     }
 

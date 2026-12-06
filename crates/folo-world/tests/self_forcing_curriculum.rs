@@ -22,7 +22,14 @@ use folo_world::{
 fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     m.named_tensors()
         .into_iter()
-        .map(|nt| (nt.name, nt.tensor.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()))
+        .map(|nt| {
+            let t = if nt.tensor.device().is_cpu() {
+                nt.tensor
+            } else {
+                nt.tensor.to_device(Device::Cpu).unwrap()
+            };
+            (nt.name, t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect())
+        })
         .collect()
 }
 
@@ -618,4 +625,81 @@ fn extended_epochs_resume_and_amp_multistep_chaining_work_cleanly() {
     assert_eq!(amp_res_sum.final_train_loss.total.to_bits(), amp_sum.final_train_loss.total.to_bits());
     assert_eq!(state_bits(amp_res.model()), amp_live);
     assert_eq!(state_bits(amp_res.ema_model().unwrap()), amp_ema);
+}
+
+fn gpu_f16_device() -> Option<Device> {
+    let ctx = folo_gpu::GpuContext::shared().ok()?;
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return None;
+    }
+    if !ctx.caps().shader_f16 {
+        return None;
+    }
+    folo_gpu::init().ok()
+}
+
+#[test]
+fn gpu_f16_amp_multistep_self_forcing_pixel_and_latent_smoke() {
+    let Some(dev) = gpu_f16_device() else {
+        eprintln!("note: skipping GPU F16 AMP multi-step Self-Forcing smoke test (no F16 GPU adapter)");
+        return;
+    };
+
+    // `synthetic_discrete_dataset` mixes a 3-frame episode with 7- and 8-frame interior-done
+    // episodes so `self_forcing_steps = 2` exercises device-side F16->F32 velocity conversion,
+    // compacted lane gathers, lane merges, and `RepeatFirst` boundary resets on GPU.
+    let ds_px = synthetic_discrete_dataset(16);
+    let px_cfg = WorldTrainConfig {
+        epochs: 1,
+        warmup_iters: 0,
+        self_forcing_prob: 1.0,
+        amp: true,
+        use_ema: false,
+        device: dev,
+        seed: 131,
+        ..base_pixel_cfg(3, WorldActionConfig::Discrete { num_actions: 3 })
+    }
+    .with_self_forcing_steps(2);
+    let mut px_tr = WorldTrainer::new(px_cfg, ds_px, None).unwrap();
+    let px_before = state_bits(px_tr.model());
+    let px_sum = px_tr.train().unwrap();
+    assert!(px_sum.final_train_loss.total.is_finite(), "GPU F16 pixel 2-step SF loss must be finite");
+    assert_ne!(state_bits(px_tr.model()), px_before, "GPU F16 pixel 2-step SF must update weights");
+
+    let ds_lat = synthetic_discrete_dataset(32);
+    let vae = WorldVae::new(
+        WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
+        &mut Rng::seed(137),
+    )
+    .unwrap();
+    vae.eval();
+    let lat_cfg = WorldTrainConfig {
+        model: WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [32, 32],
+            3,
+            WorldActionConfig::Discrete { num_actions: 3 },
+        )
+        .with_latent_channels(4)
+        .with_reward_done(true),
+        epochs: 1,
+        batch_size: 4,
+        lr0: 2e-3,
+        warmup_iters: 0,
+        bptt_steps: 1,
+        self_forcing_prob: 1.0,
+        amp: true,
+        use_ema: false,
+        seed: 139,
+        device: dev,
+        eval_every: 0,
+        loader_workers: 0,
+        ..WorldTrainConfig::default()
+    }
+    .with_self_forcing_steps(2);
+    let mut lat_tr = WorldTrainer::new_latent(lat_cfg, vae, ds_lat, None).unwrap();
+    let lat_before = state_bits(lat_tr.model());
+    let lat_sum = lat_tr.train().unwrap();
+    assert!(lat_sum.final_train_loss.total.is_finite(), "GPU F16 latent 2-step SF loss must be finite");
+    assert_ne!(state_bits(lat_tr.model()), lat_before, "GPU F16 latent 2-step SF must update weights");
 }

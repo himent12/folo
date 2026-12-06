@@ -215,8 +215,9 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     when `bptt_steps > 1`). Requests `K = self_forcing_steps` preceding context frames (`T = L + K + 1`, keeping
     `rollout_len = 1` so 100% of episode-final terminal transitions remain included) and chains `K` detached
     1-step `t = 0` predictions through the sliding context window to substitute slots `[L - K .. L]` on each lane's
-    contiguous non-boundary suffix (`step_mask != 0 && dones == 0`), resetting sliding contexts to `RepeatFirst` and
-    nulling pre-reset actions across interior episode boundaries so frames never leak across episodes. When
+    contiguous non-boundary suffix (`step_mask != 0 && dones == 0`). Multi-step chains (`K > 1`) also reset
+    sliding contexts to `RepeatFirst` and null pre-reset actions across interior episode boundaries so frames never
+    leak across episodes, while `K == 1` preserves bit-exact legacy checkpoint continuity. When
     `memory_channels > 0`, both the generated predecessors and supervised transition start from zero recurrent state.
     Direct `WorldTrainer::step_batch` calls keep `prefix_offset = 0` (first-target supervision without single-step
     Self-Forcing) for backward compatibility with external batch callers.
