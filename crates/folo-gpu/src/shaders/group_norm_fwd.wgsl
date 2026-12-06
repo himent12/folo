@@ -97,7 +97,7 @@ fn gn_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
         if (h3) { let d3 = v3 - mv; sq += lane_sum(d3 * d3); dam = max(dam, lane_amax(d3)); }
         let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
         let ms = sq_m.x * inv_m;
-        let sq_nan = sq_m.x != sq_m.x;
+        let sq_nan = !is_finite1(sq_m.x) && !is_inf1(sq_m.x);
         let finite_scale = select(sm.y, sq_m.y, is_finite1(sq_m.y));
         let need_scale = !sq_nan && (is_inf1(sq_m.x) || (ms < 1e-30 && eps < 1e-30))
             && finite_scale > 0.0 && is_finite1(finite_scale);
@@ -178,7 +178,7 @@ fn gn_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
     }
     let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
     let ms = sq_m.x * inv_m;
-    let sq_nan = sq_m.x != sq_m.x;
+    let sq_nan = !is_finite1(sq_m.x) && !is_inf1(sq_m.x);
     let finite_scale = select(sm.y, sq_m.y, is_finite1(sq_m.y));
     let need_scale = !sq_nan && (is_inf1(sq_m.x) || (ms < 1e-30 && eps < 1e-30))
         && finite_scale > 0.0 && is_finite1(finite_scale);

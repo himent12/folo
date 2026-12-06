@@ -149,26 +149,30 @@ pub(crate) fn vec_prelude(vec: bool) -> &'static str {
 }
 
 /// [`vec_prelude`] for elements stored as f16 (`E` is `f16` or `vec4<f16>`; `V4` widens to f32 via native
-/// hardware conversion, and `OUT` clamps in-range `[65504, 65520)` to `±65504` while mapping `|v| >= 65520`
-/// explicitly to `±Inf` before the native `f16` store so AMP overflow checks never miss overflow on Vulkan or
-/// DX12 and bandwidth-bound kernels keep full native F16 throughput).
+/// hardware conversion, and `OUT` uses bitcast integer comparisons (fast-math safe on Metal/DX12/Vulkan) to
+/// clamp in-range `[65504, 65520)` to `±65504`, map `|v| >= 65520` (`>= 0x477ff000u`) explicitly to `±Inf`,
+/// and preserve `NaN` (`> 0x7f800000u`) before the native `f16` store.
 pub(crate) fn vec_prelude_f16(vec: bool) -> &'static str {
     if vec {
         "alias E = vec4<f16>;\nconst VEC: bool = true;\n\
          fn V4(x: E) -> vec4<f32> { return vec4<f32>(x); }\n\
          fn OUT(v: vec4<f32>) -> E {\n\
-           let inf = bitcast<vec4<f32>>((bitcast<vec4<u32>>(v) & vec4<u32>(0x80000000u)) | vec4<u32>(0x7f800000u));\n\
+           let b = bitcast<vec4<u32>>(v);\n\
+           let a = b & vec4<u32>(0x7fffffffu);\n\
+           let inf = bitcast<vec4<f32>>((b & vec4<u32>(0x80000000u)) | vec4<u32>(0x7f800000u));\n\
            let fin = clamp(v, vec4<f32>(-65504.0), vec4<f32>(65504.0));\n\
-           return vec4<f16>(select(select(fin, inf, abs(v) >= vec4<f32>(65520.0)), v, v != v));\n\
+           return vec4<f16>(select(select(fin, inf, a >= vec4<u32>(0x477ff000u)), v, a > vec4<u32>(0x7f800000u)));\n\
          }\n"
     } else {
         "alias E = f16;\nconst VEC: bool = false;\n\
          fn V4(x: E) -> vec4<f32> { return vec4<f32>(f32(x)); }\n\
          fn OUT(v: vec4<f32>) -> E {\n\
            let x = v.x;\n\
-           let inf = bitcast<f32>((bitcast<u32>(x) & 0x80000000u) | 0x7f800000u);\n\
+           let b = bitcast<u32>(x);\n\
+           let a = b & 0x7fffffffu;\n\
+           let inf = bitcast<f32>((b & 0x80000000u) | 0x7f800000u);\n\
            let fin = clamp(x, -65504.0, 65504.0);\n\
-           return f16(select(select(fin, inf, abs(x) >= 65520.0), x, x != x));\n\
+           return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
          }\n"
     }
 }

@@ -763,6 +763,36 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
             .unwrap();
         assert!(y_rms[0] == f32::INFINITY && y_rms[1] == f32::NEG_INFINITY, "{y_rms:?}");
         assert!((y_rms[2] - 65_504.0).abs() < 1.0 && (y_rms[3] + 65_504.0).abs() < 1.0, "{y_rms:?}");
+
+        // F16 NaN preservation on both scalar (`d = 3`, `hw = 3`) and vec4 (`d = 4`, `hw = 4`) stores.
+        for d in [3usize, 4usize] {
+            let x_nan = Tensor::ones([1, d]).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+            let mut w_nan_v = vec![1.0f32; d];
+            w_nan_v[0] = f32::NAN;
+            let w_nan = Tensor::from_vec(w_nan_v, [d]).unwrap().to_device(dev).unwrap();
+            let y_nan = x_nan
+                .rms_norm(Some(&w_nan), 0.0)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(y_nan[0].is_nan(), "rms f16 nan d={d}: {y_nan:?}");
+            assert!(y_nan[1..].iter().all(|v| (v - 1.0).abs() < 1e-2), "rms f16 nan d={d}: {y_nan:?}");
+        }
+        for hw in [3usize, 4usize] {
+            let x_gn = Tensor::ones([1, 2, 1, hw]).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+            let b_nan = Tensor::from_slice(&[f32::NAN, 1.0], [2]).unwrap().to_device(dev).unwrap();
+            let y_nan = x_gn
+                .group_norm(1, None, Some(&b_nan), 1.0)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(y_nan[..hw].iter().all(|v| v.is_nan()), "gn f16 nan hw={hw}: {y_nan:?}");
+            assert!(y_nan[hw..].iter().all(|v| (v - 1.0).abs() < 1e-2), "gn f16 nan hw={hw}: {y_nan:?}");
+        }
     }
 
     // 6. Dispatch trace: mixed-AMP F16 GroupNorm, LayerNorm, and RMSNorm emit zero `cast` dispatches,
