@@ -63,7 +63,8 @@ impl Exec {
             None => (self.private.token.clone().unwrap_or_default(), false),
         };
         self.info("this server restarted: following the run on its worker again and fetching what it missed");
-        let client = worker::client(&url, &token, use_tls_ca).map_err(|e| failed("cloud_boot_failed", e))?;
+        let client = worker::client(&url, &token, use_tls_ca, self.private.tls_ca_pem.as_deref())
+            .map_err(|e| failed("cloud_boot_failed", e))?;
         self.train(&client)
     }
 
@@ -176,13 +177,13 @@ impl Exec {
         gone: &mut GoneSince,
         believe_after: Duration,
         on_gone: impl FnOnce() -> String,
-    ) -> std::result::Result<Option<String>, Halt> {
+    ) -> std::result::Result<Option<(String, Option<String>)>, Halt> {
         match self.c.provider.state(values, r) {
             Ok(state) if gone.believed(&state, believe_after) => {
                 self.interrupted()?;
                 Err(failed("cloud_boot_failed", on_gone()))
             }
-            Ok(InstanceState::Running { url }) => Ok(Some(url)),
+            Ok(InstanceState::Running { url, tls_ca_pem }) => Ok(Some((url, tls_ca_pem))),
             Ok(_) => Ok(None),
             Err(e) => {
                 tracing::debug!(run = %self.entry.id(), "instance state: {e}");
@@ -206,20 +207,20 @@ impl Exec {
         let (t0, values, believe_after) =
             (Instant::now(), self.c.connection.values(), self.core.tuning.poll * GONE_POLLS);
         let mut gone = GoneSince::default();
-        let (url, token, instance) = match endpoint {
+        let (url, tls_ca_pem, token, instance) = match endpoint {
             Endpoint::Fixed(e) => {
                 self.phase(CloudPhase::Booting, format!("connecting to the FOLO server at {}", e.url));
                 self.arm_deadline();
-                (e.url, e.token, None)
+                (e.url, None, e.token, None)
             }
             Endpoint::Instance(r) => {
                 self.phase(CloudPhase::Booting, "waiting for the instance to start");
-                let url = loop {
+                let (url, tls_ca_pem) = loop {
                     self.interrupted()?;
-                    if let Some(url) = self.poll_state(&values, &r, &mut gone, believe_after, || {
+                    if let Some(found) = self.poll_state(&values, &r, &mut gone, believe_after, || {
                         "the instance stopped before it started".into()
                     })? {
-                        break url;
+                        break found;
                     }
                     if t0.elapsed() >= timeout {
                         return Err(boot_failed(format!(
@@ -232,10 +233,11 @@ impl Exec {
                 self.info(format!(
                     "the instance runs; it installs FOLO (a few minutes), then its worker answers at {url}"
                 ));
-                (url, self.private.token.clone().unwrap_or_default(), Some(r))
+                (url, tls_ca_pem, self.private.token.clone().unwrap_or_default(), Some(r))
             }
         };
-        let client = worker::client(&url, &token, !provisioned).map_err(boot_failed)?;
+        let client =
+            worker::client(&url, &token, !provisioned, tls_ca_pem.as_deref()).map_err(boot_failed)?;
         let mut asked = Instant::now();
         let (health, system) = loop {
             self.interrupted()?;
@@ -281,6 +283,7 @@ impl Exec {
         let device = system.capabilities.map_or_else(|| "its default device".into(), |c| c.device);
         self.info(format!("the worker answers: FOLO {} training on {device}", health.version));
         self.private.worker_url = Some(url);
+        self.private.tls_ca_pem = tls_ca_pem;
         self.save();
         Ok(client)
     }

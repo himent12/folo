@@ -988,12 +988,18 @@ dependencies = [
 name = "folo-cloud"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "folo-api",
  "folo-client",
+ "getrandom 0.3.4",
  "http",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "ureq",
+ "webpki-roots",
 ]
 
 [[package]]

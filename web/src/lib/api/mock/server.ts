@@ -15,7 +15,7 @@ import { LABEL_FEATURE } from '../../label';
 import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
-import { instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
+import { COLAB_OFFERS, GCP_OFFERS, instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
 import { image, imageIndex, indices, issues, specs, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
@@ -650,7 +650,8 @@ export class MockServer {
     return c;
   }
 
-  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] => (c.provider === 'runpod' ? RUNPOD_OFFERS : [REMOTE_OFFER]);
+  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] =>
+    c.provider === 'runpod' ? RUNPOD_OFFERS : c.provider === 'colab' ? COLAB_OFFERS : c.provider === 'gcp' ? GCP_OFFERS : [REMOTE_OFFER];
 
   #instances(now: number): { instance: CloudInstance; run: RunProfile }[] {
     const out: { instance: CloudInstance; run: RunProfile }[] = [];

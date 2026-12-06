@@ -545,8 +545,13 @@ impl Exec {
         }
         self.private.preemptions += 1;
         let attempt = self.private.preemptions;
-        (self.private.instance_id, self.private.worker_url, self.private.token, self.private.run_id) =
-            (None, None, None, None);
+        (
+            self.private.instance_id,
+            self.private.worker_url,
+            self.private.tls_ca_pem,
+            self.private.token,
+            self.private.run_id,
+        ) = (None, None, None, None, None);
         (
             self.private.recovering_preemption,
             self.private.after_step,
@@ -629,7 +634,7 @@ mod tests {
 
     #[test]
     fn gone_is_believed_only_while_it_is_the_only_answer() {
-        let (after, run) = (Duration::from_millis(60), InstanceState::Running { url: "http://w".into() });
+        let (after, run) = (Duration::from_millis(60), InstanceState::running("http://w"));
         let mut g = GoneSince::default();
         assert!(!g.believed(&InstanceState::Gone, after));
         std::thread::sleep(after);

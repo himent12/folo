@@ -59,7 +59,7 @@ impl FoloApp {
                     &t,
                     "icons/cloud.svg",
                     "No cloud connected",
-                    "Connect RunPod to train on a rented GPU, or another FOLO server of yours.",
+                    "Connect RunPod, Google Colab, Google Cloud, or another FOLO server of yours.",
                     Tone::Neutral,
                 )
                 .py(px(28.))

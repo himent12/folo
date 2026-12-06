@@ -370,7 +370,7 @@ and `connection_in_use` exit 1, `invalid_body` exit 2).
 | command | what it does |
 |---|---|
 | `cloud providers` | The providers and the fields a connection to each takes (`[key]` optional, `key (secret)` a credential). |
-| `cloud connect PROVIDER [--name NAME] [--set KEY=VALUE]... [--secret KEY=env:VAR \| KEY=-]...` | Checks the values with the provider, then stores the connection (`POST /api/cloud/connections`). Values that are not secret go in `--set`; secrets come from an environment variable (`--secret api_key=env:RUNPOD_API_KEY`) or from one line of stdin (`--secret token=-`, once per command), never from the command line itself, which other processes and the shell history can read: a literal, or a secret field in `--set`, is a `usage` error (exit 2) that says so. The record shows each secret as `••••` and its last 4 characters (just `••••` below 8 characters); a `note` (an unencrypted `http://` URL) is printed too. |
+| `cloud connect PROVIDER [--name NAME] [--set KEY=VALUE]... [--secret KEY=env:VAR \| KEY=file:PATH \| KEY=-]...` | Checks the values with the provider, then stores the connection (`POST /api/cloud/connections`). Values that are not secret go in `--set`; secrets come from an environment variable (`--secret api_key=env:RUNPOD_API_KEY`), a local file (`--secret credentials_key=file:~/.config/gcloud/application_default_credentials.json`, ideal for multi-line Google ADC or Service Account JSON), or stdin (`--secret token=-`, once per command), never from the command line itself, which other processes and the shell history can read: a literal, or a secret field in `--set`, is a `usage` error (exit 2) that says so. The record shows each secret as `••••` and its last 4 characters (just `••••` below 8 characters); a `note` (an unencrypted `http://` URL, static OAuth token warning, or missing worker release) is printed too. |
 | `cloud connections` | Every connection with what its last check found. |
 | `cloud check ID` | Checks a connection's stored credentials again; a failed check is the record's `status: error` (exit 0). |
 | `cloud disconnect ID` | Forgets a connection (`{"event":"disconnected","id"}`); `connection_in_use` while it has live instances or active runs. |
@@ -380,6 +380,9 @@ and `connection_in_use` exit 1, `invalid_body` exit 2).
 
 ```sh
 RUNPOD_API_KEY=rpa_... folo cloud connect runpod --secret api_key=env:RUNPOD_API_KEY
+folo cloud connect colab --secret credentials_key=file:"$HOME/.config/gcloud/application_default_credentials.json"
+folo cloud connect gcp --set project=my-folo-project --set zone=us-central1-a \
+  --secret credentials_key=file:"$HOME/.config/gcloud/application_default_credentials.json"
 folo cloud connect remote --set url=https://gpu-box.example.com:7878 --secret token=- < token.txt
 folo cloud offers cc_4d2a --json
 folo cloud instances

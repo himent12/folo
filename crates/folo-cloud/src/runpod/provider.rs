@@ -159,9 +159,9 @@ impl Provider for RunPod {
         let pod: Pod = reply.json()?;
         match pod.status.as_str() {
             "PROVISIONING" | "STARTING" => Ok(InstanceState::Starting),
-            "RUNNING" => Ok(InstanceState::Running {
-                url: self.proxy.replace("{id}", provider_ref).replace("{port}", &WORKER_PORT.to_string()),
-            }),
+            "RUNNING" => Ok(InstanceState::running(
+                self.proxy.replace("{id}", provider_ref).replace("{port}", &WORKER_PORT.to_string()),
+            )),
             "EXITED" | "ERROR" => Ok(InstanceState::Stopped),
             "TERMINATED" => Ok(InstanceState::Gone),
             other => Err(Error::new(

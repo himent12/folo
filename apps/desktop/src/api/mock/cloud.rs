@@ -315,6 +315,92 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
             self_terminates: true,
         },
         CloudProvider {
+            id: "colab".into(),
+            name: "Google Colab".into(),
+            about: "Provisions a GPU runtime through the Google Colab API using your Colab Pro / Pro+ / Google AI \
+                    Ultra compute units and deletes it when the run ends."
+                .into(),
+            docs_url: Some("https://colab.research.google.com/".into()),
+            fields: vec![
+                field(
+                    "credentials_key",
+                    "Google OAuth JSON or token",
+                    true,
+                    true,
+                    Some("{\"type\":\"authorized_user\",…}"),
+                    "Contents of application_default_credentials.json from `gcloud auth application-default login \
+                     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory` \
+                     (or an OAuth2 access token with the colaboratory scope).",
+                ),
+                field(
+                    "quota_project",
+                    "Quota project ID",
+                    false,
+                    false,
+                    Some("my-gcp-project"),
+                    "Optional Google Cloud project ID for the `x-goog-user-project` header (auto-detected from \
+                     application_default_credentials.json when omitted).",
+                ),
+                field(
+                    "worker_base_url",
+                    "Worker download URL",
+                    false,
+                    false,
+                    Some("https://example.com/folo"),
+                    "Where runtimes download FOLO from (install.sh and the release archive) when not the public \
+                     release of this version: a mirror, or your own build.",
+                ),
+            ],
+            provisions: true,
+            self_terminates: false,
+        },
+        CloudProvider {
+            id: "gcp".into(),
+            name: "Google Cloud".into(),
+            about: "Launches an on-demand or Spot GPU VM on Google Compute Engine (uses your GCP project and \
+                    credits) with native HTTPS and terminates it when the run ends."
+                .into(),
+            docs_url: Some("https://console.cloud.google.com/compute/instances".into()),
+            fields: vec![
+                field(
+                    "project",
+                    "Project ID",
+                    false,
+                    true,
+                    Some("my-folo-project"),
+                    "Google Cloud project ID with Compute Engine API enabled and GPU quota.",
+                ),
+                field(
+                    "zone",
+                    "Zone",
+                    false,
+                    false,
+                    Some("us-central1-a"),
+                    "Compute Engine zone where GPU VMs launch (defaults to us-central1-a).",
+                ),
+                field(
+                    "credentials_key",
+                    "Credentials JSON or token",
+                    true,
+                    true,
+                    Some("{\"type\":\"authorized_user\",…}"),
+                    "Contents of application_default_credentials.json (`gcloud auth application-default login`), \
+                     a Service Account JSON key, or an OAuth2 access token.",
+                ),
+                field(
+                    "worker_base_url",
+                    "Worker download URL",
+                    false,
+                    false,
+                    Some("https://example.com/folo"),
+                    "Where instances download FOLO from (install.sh and the release archive) when not the public \
+                     release of this version: a mirror, or your own build.",
+                ),
+            ],
+            provisions: true,
+            self_terminates: true,
+        },
+        CloudProvider {
             id: "remote".into(),
             name: "Remote FOLO server".into(),
             about: "A FOLO server you run yourself (`folo serve --host 0.0.0.0 --token …`), on a workstation or a \
@@ -358,6 +444,50 @@ pub(super) fn runpod_offers() -> Vec<CloudOffer> {
     .collect()
 }
 
+pub(super) fn colab_offers() -> Vec<CloudOffer> {
+    [
+        ("T4@SHAPE_STANDARD", "Tesla T4", 16, "Colab Compute Units · Standard RAM"),
+        ("L4@SHAPE_STANDARD", "L4", 24, "Colab Compute Units · Standard RAM"),
+        ("A100@SHAPE_HIGHMEM", "A100", 40, "Colab Compute Units · High-RAM"),
+        ("H100@SHAPE_HIGHMEM", "H100", 80, "Colab Compute Units · High-RAM"),
+    ]
+    .into_iter()
+    .map(|(id, gpu, vram, detail)| CloudOffer {
+        id: id.into(),
+        gpu: gpu.into(),
+        gpu_count: 1,
+        vram_bytes: vram << 30,
+        price_per_hour: None,
+        region: None,
+        detail: Some(detail.into()),
+        availability: CloudAvailability::High,
+    })
+    .collect()
+}
+
+pub(super) fn gcp_offers() -> Vec<CloudOffer> {
+    [
+        ("nvidia-tesla-t4@spot", "Tesla T4", 16, 0.16, "Spot (preemptible) · n1-standard-4"),
+        ("nvidia-l4@spot", "L4", 24, 0.28, "Spot (preemptible) · g2-standard-4"),
+        ("nvidia-tesla-t4@standard", "Tesla T4", 16, 0.54, "Standard · n1-standard-4"),
+        ("nvidia-l4@standard", "L4", 24, 0.71, "Standard · g2-standard-4"),
+        ("nvidia-a100-80gb@spot", "A100 80GB", 80, 1.51, "Spot (preemptible) · a2-ultragpu-1g"),
+        ("nvidia-h100-80gb@spot", "H100 80GB", 80, 3.32, "Spot (preemptible) · a3-highgpu-1g"),
+    ]
+    .into_iter()
+    .map(|(id, gpu, vram, price, detail)| CloudOffer {
+        id: id.into(),
+        gpu: gpu.into(),
+        gpu_count: 1,
+        vram_bytes: vram << 30,
+        price_per_hour: Some(price),
+        region: Some("us-central1-a".into()),
+        detail: Some(detail.into()),
+        availability: CloudAvailability::High,
+    })
+    .collect()
+}
+
 pub(super) fn runpod_connection() -> CloudConnection {
     CloudConnection {
         id: RUNPOD_CONNECTION.into(),
@@ -395,19 +525,21 @@ pub(super) fn offers_of(conn: &CloudConnection) -> ApiResult<Vec<CloudOffer>> {
         err("cloud_auth_failed", conn.error.clone().unwrap_or_default())
             .with_hint("Check the connection again in Settings › Cloud.")
     );
-    if conn.provider == "runpod" {
-        return Ok(runpod_offers());
+    match conn.provider.as_str() {
+        "runpod" => Ok(runpod_offers()),
+        "colab" => Ok(colab_offers()),
+        "gcp" => Ok(gcp_offers()),
+        _ => Ok(vec![CloudOffer {
+            id: "gpu:0".into(),
+            gpu: "RTX 4080 SUPER".into(),
+            gpu_count: 1,
+            vram_bytes: 16 << 30,
+            price_per_hour: None,
+            region: None,
+            detail: conn.account.clone(),
+            availability: CloudAvailability::Unknown,
+        }]),
     }
-    Ok(vec![CloudOffer {
-        id: "gpu:0".into(),
-        gpu: "RTX 4080 SUPER".into(),
-        gpu_count: 1,
-        vram_bytes: 16 << 30,
-        price_per_hour: None,
-        region: None,
-        detail: conn.account.clone(),
-        availability: CloudAvailability::Unknown,
-    }])
 }
 
 pub(super) fn no_connection(id: &str) -> ApiError {

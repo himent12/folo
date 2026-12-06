@@ -47,7 +47,7 @@ fn connections_offers_and_instances_from_the_command_line() {
     let home = root.join("home");
     let (code, providers, _) = cloud(&home, &["providers"], &[], "");
     let ids: Vec<&str> = providers.iter().map(|p| vs(&p["id"])).collect();
-    assert_eq!((code, ids), (0, vec!["runpod", "remote"]));
+    assert_eq!((code, ids), (0, vec!["runpod", "colab", "gcp", "remote"]));
 
     for (args, exit, want) in [
         (&["connect", "runpod", "--secret", "api_key=rpa_LITERAL"][..], 2, "usage"),

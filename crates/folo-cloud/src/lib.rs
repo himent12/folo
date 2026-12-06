@@ -8,8 +8,10 @@
 //!
 //! This crate has no engine and no server dependencies: a provider is HTTP calls and a little mapping.
 //!
-//! Providers: [`runpod::RunPod`] (GPU pods rented per run) and [`remote::Remote`] (a FOLO server that already
-//! runs). [`providers`] lists them; adding one is a type implementing [`Provider`] and a line there.
+//! Providers: [`runpod::RunPod`] (GPU pods rented per run), [`colab::Colab`] (Google Colab API GPU runtimes
+//! using your Colab / Google AI Ultra compute units), [`gcp::Gcp`] (Google Compute Engine GPU VMs with native
+//! HTTPS), and [`remote::Remote`] (a FOLO server that already runs). [`providers`] lists them; adding one is a
+//! type implementing [`Provider`] and a line there.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,8 +19,11 @@ use std::sync::Arc;
 use folo_api::{CloudField, CloudOffer, CloudProvider};
 
 pub mod bootstrap;
+pub mod colab;
 #[cfg(test)]
 mod fixture;
+pub mod gcp;
+mod google_auth;
 mod http;
 pub mod remote;
 pub mod runpod;
@@ -330,6 +335,8 @@ pub enum InstanceState {
     Running {
         /// Base URL of the worker's API.
         url: String,
+        /// Optional PEM-encoded TLS CA / self-signed server certificate for this instance (e.g. GCE native TLS).
+        tls_ca_pem: Option<String>,
     },
     /// The provider still has it, but it no longer runs and will not come back by itself (its container exited or failed). It may still be billed for its disk: terminate it.
     Stopped,
@@ -338,6 +345,11 @@ pub enum InstanceState {
 }
 
 impl InstanceState {
+    /// A running worker reachable at `url` with the default public TLS roots.
+    pub fn running(url: impl Into<String>) -> InstanceState {
+        InstanceState::Running { url: url.into(), tls_ca_pem: None }
+    }
+
     /// True when the provider reports the instance is no longer running (`Stopped` or `Gone`): terminated, failed, or preempted.
     pub fn is_lost(&self) -> bool {
         matches!(self, InstanceState::Stopped | InstanceState::Gone)
@@ -402,7 +414,12 @@ pub(crate) fn cloud_field(
 
 /// Every provider FOLO ships, in display order.
 pub fn providers() -> Vec<Arc<dyn Provider>> {
-    vec![Arc::new(runpod::RunPod::new()), Arc::new(remote::Remote::new())]
+    vec![
+        Arc::new(runpod::RunPod::new()),
+        Arc::new(colab::Colab::new()),
+        Arc::new(gcp::Gcp::new()),
+        Arc::new(remote::Remote::new()),
+    ]
 }
 
 #[cfg(test)]
@@ -479,7 +496,7 @@ mod tests {
     #[test]
     fn providers_have_unique_ids_and_secret_fields_are_marked() {
         let all = providers();
-        assert_eq!(all.iter().map(|p| p.info().id).collect::<Vec<_>>(), ["runpod", "remote"]);
+        assert_eq!(all.iter().map(|p| p.info().id).collect::<Vec<_>>(), ["runpod", "colab", "gcp", "remote"]);
         for p in &all {
             let info = p.info();
             assert!(!info.fields.is_empty(), "{}", info.id);
@@ -545,10 +562,7 @@ mod tests {
 
     #[test]
     fn instance_state_is_lost_flags_stopped_and_gone() {
-        assert!(
-            !InstanceState::Starting.is_lost()
-                && !InstanceState::Running { url: "https://w".into() }.is_lost()
-        );
+        assert!(!InstanceState::Starting.is_lost() && !InstanceState::running("https://w").is_lost());
         assert!(InstanceState::Stopped.is_lost() && InstanceState::Gone.is_lost());
     }
 }

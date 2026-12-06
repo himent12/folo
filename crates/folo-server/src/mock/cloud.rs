@@ -84,6 +84,50 @@ pub fn offers() -> Vec<CloudOffer> {
     .collect()
 }
 
+pub fn colab_offers() -> Vec<CloudOffer> {
+    [
+        ("T4@SHAPE_STANDARD", "Tesla T4", 16, "Colab Compute Units · Standard RAM"),
+        ("L4@SHAPE_STANDARD", "L4", 24, "Colab Compute Units · Standard RAM"),
+        ("A100@SHAPE_HIGHMEM", "A100", 40, "Colab Compute Units · High-RAM"),
+        ("H100@SHAPE_HIGHMEM", "H100", 80, "Colab Compute Units · High-RAM"),
+    ]
+    .into_iter()
+    .map(|(id, gpu, vram, detail)| CloudOffer {
+        id: id.into(),
+        gpu: gpu.into(),
+        gpu_count: 1,
+        vram_bytes: vram << 30,
+        price_per_hour: None,
+        region: None,
+        detail: Some(detail.into()),
+        availability: CloudAvailability::High,
+    })
+    .collect()
+}
+
+pub fn gcp_offers() -> Vec<CloudOffer> {
+    [
+        ("nvidia-tesla-t4@spot", "Tesla T4", 16, 0.16, "Spot (preemptible) · n1-standard-4"),
+        ("nvidia-l4@spot", "L4", 24, 0.28, "Spot (preemptible) · g2-standard-4"),
+        ("nvidia-tesla-t4@standard", "Tesla T4", 16, 0.54, "Standard · n1-standard-4"),
+        ("nvidia-l4@standard", "L4", 24, 0.71, "Standard · g2-standard-4"),
+        ("nvidia-a100-80gb@spot", "A100 80GB", 80, 1.51, "Spot (preemptible) · a2-ultragpu-1g"),
+        ("nvidia-h100-80gb@spot", "H100 80GB", 80, 3.32, "Spot (preemptible) · a3-highgpu-1g"),
+    ]
+    .into_iter()
+    .map(|(id, gpu, vram, price, detail)| CloudOffer {
+        id: id.into(),
+        gpu: gpu.into(),
+        gpu_count: 1,
+        vram_bytes: vram << 30,
+        price_per_hour: Some(price),
+        region: Some("us-central1-a".into()),
+        detail: Some(detail.into()),
+        availability: CloudAvailability::High,
+    })
+    .collect()
+}
+
 pub fn seeded(now: f64) -> CloudConnection {
     CloudConnection {
         id: CONNECTION.into(),
@@ -134,15 +178,20 @@ fn connect(
             .expect("some suffix is free"),
         n => n.to_string(),
     };
-    let remote = provider.id == "remote";
+    let (account, balance_usd) = match provider.id.as_str() {
+        "remote" => ("gpu-box.example.com", None),
+        "colab" => ("Colab Pro+ / AI Ultra", None),
+        "gcp" => ("my-folo-project (us-central1-a)", None),
+        _ => ("you@example.com", Some(42.17)),
+    };
     Ok(CloudConnection {
         id,
         provider: provider.id.clone(),
         name,
         created: rfc3339(now),
         status: CloudConnectionStatus::Ok,
-        account: Some(if remote { "gpu-box.example.com" } else { "you@example.com" }.into()),
-        balance_usd: (!remote).then_some(42.17),
+        account: Some(account.into()),
+        balance_usd,
         error: None,
         note: None,
         checked: Some(rfc3339(now)),
@@ -284,8 +333,8 @@ impl MockStore {
     }
 
     pub(super) fn offers_of(c: &CloudConnection) -> Vec<CloudOffer> {
-        if c.provider == "remote" {
-            return vec![CloudOffer {
+        match c.provider.as_str() {
+            "remote" => vec![CloudOffer {
                 id: "gpu".into(),
                 gpu: "NVIDIA GeForce RTX 3090".into(),
                 gpu_count: 1,
@@ -294,9 +343,11 @@ impl MockStore {
                 region: None,
                 detail: None,
                 availability: CloudAvailability::High,
-            }];
+            }],
+            "colab" => colab_offers(),
+            "gcp" => gcp_offers(),
+            _ => offers(),
         }
-        offers()
     }
 
     pub(super) fn cloud_offer(&self, config: &TrainConfig, compute: &Compute) -> Result<CloudOffer> {

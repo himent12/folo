@@ -17,6 +17,29 @@ export const PROVIDERS: CloudProvider[] = [
     provisions: true, self_terminates: true,
   },
   {
+    id: 'colab', name: 'Google Colab',
+    about: 'Provisions a GPU runtime through the Google Colab API using your Colab Pro / Pro+ / Google AI Ultra compute units and deletes it when the run ends.',
+    docs_url: 'https://colab.research.google.com/',
+    fields: [
+      { key: 'credentials_key', label: 'Google OAuth JSON or token', secret: true, required: true, placeholder: '{"type":"authorized_user",…}', help: 'Contents of application_default_credentials.json from `gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory` (or an OAuth2 access token with the colaboratory scope).' },
+      { key: 'quota_project', label: 'Quota project ID', secret: false, required: false, placeholder: 'my-gcp-project', help: 'Optional Google Cloud project ID for the `x-goog-user-project` header (auto-detected from application_default_credentials.json when omitted).' },
+      { key: 'worker_base_url', label: 'Worker download URL', secret: false, required: false, placeholder: 'https://example.com/folo', help: 'Where runtimes download FOLO from (install.sh and the release archive) when not the public release of this version: a mirror, or your own build.' },
+    ],
+    provisions: true, self_terminates: false,
+  },
+  {
+    id: 'gcp', name: 'Google Cloud',
+    about: 'Launches an on-demand or Spot GPU VM on Google Compute Engine (uses your GCP project and credits) with native HTTPS and terminates it when the run ends.',
+    docs_url: 'https://console.cloud.google.com/compute/instances',
+    fields: [
+      { key: 'project', label: 'Project ID', secret: false, required: true, placeholder: 'my-folo-project', help: 'Google Cloud project ID with Compute Engine API enabled and GPU quota.' },
+      { key: 'zone', label: 'Zone', secret: false, required: false, placeholder: 'us-central1-a', help: 'Compute Engine zone where GPU VMs launch (defaults to us-central1-a).' },
+      { key: 'credentials_key', label: 'Credentials JSON or token', secret: true, required: true, placeholder: '{"type":"authorized_user",…}', help: 'Contents of application_default_credentials.json (`gcloud auth application-default login`), a Service Account JSON key, or an OAuth2 access token.' },
+      { key: 'worker_base_url', label: 'Worker download URL', secret: false, required: false, placeholder: 'https://example.com/folo', help: 'Where instances download FOLO from (install.sh and the release archive) when not the public release of this version: a mirror, or your own build.' },
+    ],
+    provisions: true, self_terminates: true,
+  },
+  {
     id: 'remote', name: 'Remote FOLO server',
     about: 'A FOLO server you run yourself (`folo serve --host 0.0.0.0 --token …`), on a workstation or a VM at any cloud.',
     docs_url: null,
@@ -39,6 +62,22 @@ export const RUNPOD_OFFERS: CloudOffer[] = [
   offer('NVIDIA L40S@secure', 'L40S', 48, 0.86, 'Secure Cloud', 'medium'),
   offer('NVIDIA A100 80GB PCIe@secure', 'A100 PCIe', 80, 1.64, 'Secure Cloud', 'none'),
   offer('NVIDIA H100 80GB HBM3@secure', 'H100 SXM', 80, 2.99, 'Secure Cloud', 'high'),
+];
+
+export const COLAB_OFFERS: CloudOffer[] = [
+  offer('T4@SHAPE_STANDARD', 'Tesla T4', 16, null, 'Colab Compute Units · Standard RAM', 'high'),
+  offer('L4@SHAPE_STANDARD', 'L4', 24, null, 'Colab Compute Units · Standard RAM', 'high'),
+  offer('A100@SHAPE_HIGHMEM', 'A100', 40, null, 'Colab Compute Units · High-RAM', 'high'),
+  offer('H100@SHAPE_HIGHMEM', 'H100', 80, null, 'Colab Compute Units · High-RAM', 'high'),
+];
+
+export const GCP_OFFERS: CloudOffer[] = [
+  { ...offer('nvidia-tesla-t4@spot', 'Tesla T4', 16, 0.16, 'Spot (preemptible) · n1-standard-4', 'high'), region: 'us-central1-a' },
+  { ...offer('nvidia-l4@spot', 'L4', 24, 0.28, 'Spot (preemptible) · g2-standard-4', 'high'), region: 'us-central1-a' },
+  { ...offer('nvidia-tesla-t4@standard', 'Tesla T4', 16, 0.54, 'Standard · n1-standard-4', 'high'), region: 'us-central1-a' },
+  { ...offer('nvidia-l4@standard', 'L4', 24, 0.71, 'Standard · g2-standard-4', 'high'), region: 'us-central1-a' },
+  { ...offer('nvidia-a100-80gb@spot', 'A100 80GB', 80, 1.51, 'Spot (preemptible) · a2-ultragpu-1g', 'high'), region: 'us-central1-a' },
+  { ...offer('nvidia-h100-80gb@spot', 'H100 80GB', 80, 3.32, 'Spot (preemptible) · a3-highgpu-1g', 'high'), region: 'us-central1-a' },
 ];
 
 export const REMOTE_OFFER: CloudOffer = offer('gpu:0', 'RTX 3090', 24, null, null, 'unknown');

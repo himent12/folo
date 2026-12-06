@@ -9,18 +9,35 @@ use serde_json::{Value, json};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Builds a [`Client`] for a worker at `url` with `token`, applying `FOLO_TLS_CA` only for `https://` remote workers.
-pub(crate) fn client(url: &str, token: &str, use_tls_ca: bool) -> Result<Client, String> {
-    client_with_ca_var(url, token, use_tls_ca, std::env::var_os(folo_cloud::TLS_CA_ENV).as_deref())
+/// Builds a [`Client`] for a worker at `url` with `token`, preferring a per-instance `tls_ca_pem` (e.g. GCE
+/// native TLS) and otherwise applying `FOLO_TLS_CA` only for `https://` remote workers.
+pub(crate) fn client(
+    url: &str,
+    token: &str,
+    use_tls_ca: bool,
+    tls_ca_pem: Option<&str>,
+) -> Result<Client, String> {
+    client_with_ca_var(
+        url,
+        token,
+        use_tls_ca,
+        tls_ca_pem,
+        std::env::var_os(folo_cloud::TLS_CA_ENV).as_deref(),
+    )
 }
 
 fn client_with_ca_var(
     url: &str,
     token: &str,
     use_tls_ca: bool,
+    tls_ca_pem: Option<&str>,
     raw_ca: Option<&std::ffi::OsStr>,
 ) -> Result<Client, String> {
     let is_https = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    if is_https && let Some(pem) = tls_ca_pem.filter(|p| !p.trim().is_empty()) {
+        return Client::with_tls_ca_pem(url, CONNECT_TIMEOUT, REQUEST_TIMEOUT, pem.as_bytes())
+            .map(|c| c.token(token));
+    }
     let tls_ca = if use_tls_ca && is_https {
         folo_cloud::tls_ca_from_os(raw_ca).map_err(|e| e.message)?
     } else {
@@ -149,14 +166,17 @@ mod tests {
             ("https://127.0.0.1:7878", true, None),
             ("https://127.0.0.1:7878", true, Some(OsStr::new(""))),
         ] {
-            assert!(client_with_ca_var(url, "tok", tls, ca).is_ok(), "{url}");
+            assert!(client_with_ca_var(url, "tok", tls, None, ca).is_ok(), "{url}");
         }
         for (url, ca) in
             [("HTTPS://127.0.0.1:7878", missing.as_os_str()), ("https://127.0.0.1:7878", bad.as_os_str())]
         {
             assert!(
-                client_with_ca_var(url, "tok", true, Some(ca)).unwrap_err().contains(folo_cloud::TLS_CA_ENV)
+                client_with_ca_var(url, "tok", true, None, Some(ca))
+                    .unwrap_err()
+                    .contains(folo_cloud::TLS_CA_ENV)
             );
         }
+        assert!(client_with_ca_var("https://127.0.0.1:7878", "tok", false, Some("not pem"), None).is_err());
     }
 }

@@ -92,7 +92,17 @@ impl Api {
     }
 
     pub fn get(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::GET, url, key, None, &[])
+        self.call(Method::GET, url, key, &[], None, None, &[])
+    }
+
+    pub fn get_with_headers(
+        &self,
+        url: &str,
+        key: &str,
+        headers: &[(&str, &str)],
+        extra_secrets: &[&str],
+    ) -> Result<Reply> {
+        self.call(Method::GET, url, key, headers, None, None, extra_secrets)
     }
 
     pub fn post<B: Serialize + ?Sized>(&self, url: &str, key: &str, body: &B) -> Result<Reply> {
@@ -108,25 +118,76 @@ impl Api {
         extra_secrets: &[&str],
     ) -> Result<Reply> {
         let json = serde_json::to_vec(body).expect("request bodies serialize");
-        self.call(Method::POST, url, key, Some(&json), extra_secrets)
+        self.call(Method::POST, url, key, &[], Some("application/json"), Some(&json), extra_secrets)
+    }
+
+    pub fn post_with_headers<B: Serialize + ?Sized>(
+        &self,
+        url: &str,
+        key: &str,
+        headers: &[(&str, &str)],
+        body: &B,
+        extra_secrets: &[&str],
+    ) -> Result<Reply> {
+        let json = serde_json::to_vec(body).expect("request bodies serialize");
+        self.call(Method::POST, url, key, headers, Some("application/json"), Some(&json), extra_secrets)
+    }
+
+    pub fn put_with_headers<B: Serialize + ?Sized>(
+        &self,
+        url: &str,
+        key: &str,
+        headers: &[(&str, &str)],
+        body: &B,
+        extra_secrets: &[&str],
+    ) -> Result<Reply> {
+        let json = serde_json::to_vec(body).expect("request bodies serialize");
+        self.call(Method::PUT, url, key, headers, Some("application/json"), Some(&json), extra_secrets)
+    }
+
+    /// `POST url` with an `application/x-www-form-urlencoded` body and no bearer header (OAuth2 token exchange).
+    pub fn post_form(&self, url: &str, form_body: &str, extra_secrets: &[&str]) -> Result<Reply> {
+        self.call(
+            Method::POST,
+            url,
+            "",
+            &[],
+            Some("application/x-www-form-urlencoded"),
+            Some(form_body.as_bytes()),
+            extra_secrets,
+        )
     }
 
     pub fn delete(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::DELETE, url, key, None, &[])
+        self.call(Method::DELETE, url, key, &[], None, None, &[])
     }
 
+    pub fn delete_with_headers(
+        &self,
+        url: &str,
+        key: &str,
+        headers: &[(&str, &str)],
+        extra_secrets: &[&str],
+    ) -> Result<Reply> {
+        self.call(Method::DELETE, url, key, headers, None, None, extra_secrets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn call(
         &self,
         method: Method,
         url: &str,
         key: &str,
+        headers: &[(&str, &str)],
+        content_type: Option<&str>,
         body: Option<&[u8]>,
         extra_secrets: &[&str],
     ) -> Result<Reply> {
         let (mut waited, mut attempt) = (Duration::ZERO, 1);
         loop {
-            let res =
-                self.send(&method, url, key, body).map_err(|e| self.unavailable(e, key, extra_secrets))?;
+            let res = self
+                .send(&method, url, key, headers, content_type, body)
+                .map_err(|e| self.unavailable(e, key, extra_secrets))?;
             let status = res.status().as_u16();
             if should_retry(&method, status)
                 && attempt < MAX_ATTEMPTS
@@ -163,15 +224,22 @@ impl Api {
         method: &Method,
         url: &str,
         key: &str,
+        headers: &[(&str, &str)],
+        content_type: Option<&str>,
         body: Option<&[u8]>,
     ) -> std::result::Result<http::Response<ureq::Body>, ureq::Error> {
-        let request = http::Request::builder()
-            .method(method)
-            .uri(url)
-            .header(AUTHORIZATION, format!("Bearer {key}"))
-            .header(ACCEPT, "application/json");
+        let mut request = http::Request::builder().method(method).uri(url).header(ACCEPT, "application/json");
+        if !key.is_empty() {
+            request = request.header(AUTHORIZATION, format!("Bearer {key}"));
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
         match body {
-            Some(body) => self.agent.run(request.header(CONTENT_TYPE, "application/json").body(body)?),
+            Some(body) => {
+                let ct = content_type.unwrap_or("application/json");
+                self.agent.run(request.header(CONTENT_TYPE, ct).body(body)?)
+            }
             None => self.agent.run(request.body(())?),
         }
     }

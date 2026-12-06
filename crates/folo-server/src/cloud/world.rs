@@ -394,22 +394,22 @@ impl WorldExec {
         let (t0, values, believe_after) =
             (Instant::now(), self.c.connection.values(), self.core.tuning.poll * GONE_POLLS);
         let mut gone = GoneSince::default();
-        let (url, token, instance) = match endpoint {
+        let (url, tls_ca_pem, token, instance) = match endpoint {
             Endpoint::Fixed(e) => {
                 self.phase(CloudPhase::Booting, format!("connecting to the FOLO server at {}", e.url));
                 self.arm_deadline();
-                (e.url, e.token, None)
+                (e.url, None, e.token, None)
             }
             Endpoint::Instance(r) => {
                 self.phase(CloudPhase::Booting, "waiting for the instance to start");
-                let url = loop {
+                let (url, tls_ca_pem) = loop {
                     self.interrupted()?;
                     match self.c.provider.state(&values, &r) {
                         Ok(state) if gone.believed(&state, believe_after) => {
                             self.interrupted()?;
                             return Err(boot_failed("the instance stopped before it started".into()));
                         }
-                        Ok(InstanceState::Running { url }) => break url,
+                        Ok(InstanceState::Running { url, tls_ca_pem }) => break (url, tls_ca_pem),
                         _ => {}
                     }
                     if t0.elapsed() >= timeout {
@@ -418,10 +418,11 @@ impl WorldExec {
                     self.wait(self.core.tuning.poll)?;
                 };
                 self.info(format!("the instance runs; waiting for its worker at {url}"));
-                (url, self.token.clone().unwrap_or_default(), Some(r))
+                (url, tls_ca_pem, self.token.clone().unwrap_or_default(), Some(r))
             }
         };
-        let client = worker::client(&url, &token, !provisioned).map_err(boot_failed)?;
+        let client =
+            worker::client(&url, &token, !provisioned, tls_ca_pem.as_deref()).map_err(boot_failed)?;
         let mut asked = Instant::now();
         let (health, system) = loop {
             self.interrupted()?;

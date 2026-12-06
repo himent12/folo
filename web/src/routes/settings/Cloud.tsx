@@ -234,7 +234,7 @@ export default function Cloud() {
               : !connections.data ? (
                 <ul class="cx" aria-hidden="true"><For each={TWO} key={(i) => i}>{() => <li class="cx-row"><span class="cx-main"><Skeleton w="96px" h="14px" /><Skeleton w="220px" h="12px" /></span><span class="cx-end"><Skeleton w="72px" h="12px" /><Skeleton w="128px" h="24px" r="var(--radius-md)" /></span></li>}</For></ul>
               ) : !connections.data.length ? (
-                <EmptyState icon={CloudIcon} title="No cloud connected" description="Connect RunPod to train on a rented GPU, or another FOLO server of yours." actions={() => <Button icon={Plus} disabled={!providers.data || reconnecting.get()} onclick={() => connecting.set(true)}>Connect</Button>} />
+                <EmptyState icon={CloudIcon} title="No cloud connected" description="Connect RunPod, Google Colab, Google Cloud, or another FOLO server of yours." actions={() => <Button icon={Plus} disabled={!providers.data || reconnecting.get()} onclick={() => connecting.set(true)}>Connect</Button>} />
               ) : (
                 <ul class="cx" aria-label="Cloud connections">
                   <For each={connections.data ?? []} key={(c) => c.id}>

@@ -1,0 +1,169 @@
+use super::*;
+use crate::fixture::{Answer, Fixture, assert_error, bash_syntax, values as kv};
+use crate::{ErrorKind, InstanceState, LaunchSpec, Provider};
+
+const REFRESH: &str = "1//0g_GCP_REFRESH_SECRET_1234";
+const CLIENT_SECRET: &str = "GOCSPX-GCP_CLIENT_SECRET_5678";
+const WORKER_TOKEN: &str = "wrk_gcp_secret_token_99999999";
+
+fn adc_values(project: &str, zone: Option<&str>) -> crate::Values {
+    let creds = format!(
+        r#"{{"type":"authorized_user","client_id":"cid","client_secret":"{CLIENT_SECRET}","refresh_token":"{REFRESH}"}}"#
+    );
+    let mut pairs = vec![(PROJECT_FIELD, project), ("credentials_key", &creds)];
+    if let Some(z) = zone {
+        pairs.push((ZONE_FIELD, z));
+    }
+    kv(&pairs)
+}
+
+fn oauth_ok() -> Answer {
+    Answer::json(200, r#"{"access_token":"ya29.gcp_access_token_1","expires_in":3600}"#)
+}
+
+#[test]
+fn info_and_name_sanitization() {
+    let info = Gcp::new().info();
+    assert_eq!((info.id.as_str(), info.provisions, info.self_terminates), ("gcp", true, true));
+    assert_eq!(gce_name("folo-run_Ab12-dead"), "folo-run-ab12-dead");
+    assert_eq!(gce_name("123_abc_"), "f123-abc");
+}
+
+#[test]
+fn check_verifies_zone_and_notes_static_token() {
+    let f = Fixture::serve(vec![oauth_ok(), Answer::json(200, r#"{"name":"us-central1-a"}"#)]);
+    let gcp = Gcp::with_urls(f.base(), f.url("/token"));
+    let acc = gcp.check(&adc_values("my-proj", None)).unwrap();
+    assert_eq!(acc.label.as_deref(), Some("my-proj (us-central1-a)"));
+    assert_eq!(acc.note, None);
+    let reqs = f.requests();
+    assert_eq!(reqs[1].path, "/projects/my-proj/zones/us-central1-a");
+    assert_eq!(reqs[1].header("authorization"), Some("Bearer ya29.gcp_access_token_1"));
+
+    let f2 = Fixture::serve(vec![Answer::json(200, r#"{"name":"europe-west4-a"}"#)]);
+    let gcp2 = Gcp::with_urls(f2.base(), f2.url("/token"));
+    let acc2 = gcp2
+        .check(&kv(&[
+            (PROJECT_FIELD, "my-proj"),
+            (ZONE_FIELD, "europe-west4-a"),
+            ("credentials_key", "ya29.direct_token_123456"),
+        ]))
+        .unwrap();
+    assert!(acc2.note.as_deref().is_some_and(|n| n.contains("static OAuth2 access token")));
+}
+
+#[test]
+fn offers_filters_supported_gpus_and_sorts_cheapest_first() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(
+            200,
+            r#"{"items":[
+                {"name":"nvidia-tesla-t4"},
+                {"name":"nvidia-l4"},
+                {"name":"nvidia-a100-80gb"},
+                {"name":"nvidia-unknown-gpu"},
+                {"name":"nvidia-tesla-v100","deprecated":{"state":"DEPRECATED"}}
+            ]}"#,
+        ),
+    ]);
+    let gcp = Gcp::with_urls(f.base(), f.url("/token"));
+    let offers = gcp.offers(&adc_values("my-proj", Some("us-central1-a"))).unwrap();
+    let ids: Vec<&str> = offers.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "nvidia-tesla-t4@spot",
+            "nvidia-l4@spot",
+            "nvidia-tesla-t4@standard",
+            "nvidia-l4@standard",
+            "nvidia-a100-80gb@spot",
+            "nvidia-a100-80gb@standard",
+        ]
+    );
+    assert!(offers.iter().all(|o| o.region.as_deref() == Some("us-central1-a")));
+}
+
+#[test]
+fn launch_ensures_firewall_creates_spot_vm_and_polls_guest_attr_cert() {
+    let cert_pem = "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n";
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::empty(404),                       // GET firewall -> missing
+        Answer::json(200, r#"{"name":"op-fw"}"#), // POST firewall
+        Answer::json(200, r#"{"name":"op-vm"}"#), // POST instances
+        Answer::json(200, r#"{"name":"folo-run-1-ab","status":"STAGING"}"#), // state 1: starting
+        Answer::json(
+            200,
+            r#"{"name":"folo-run-1-ab","status":"RUNNING","networkInterfaces":[{"accessConfigs":[{"natIP":"34.1.2.3"}]}]}"#,
+        ),
+        Answer::empty(404), // guest attrs not yet published
+        Answer::json(
+            200,
+            r#"{"name":"folo-run-1-ab","status":"RUNNING","networkInterfaces":[{"accessConfigs":[{"natIP":"34.1.2.3"}]}]}"#,
+        ),
+        Answer::json(
+            200,
+            serde_json::json!({"queryValue":{"items":[{"key": GUEST_ATTR_CERT_KEY, "value": cert_pem}]}})
+                .to_string(),
+        ),
+        Answer::json(
+            200,
+            r#"{"items":[{"name":"folo-run-1-ab","status":"RUNNING"},{"name":"folo-old","status":"TERMINATED"}]}"#,
+        ),
+        Answer::json(200, r#"{}"#), // DELETE
+    ]);
+    let gcp = Gcp::with_urls(f.base(), f.url("/token"));
+    let v = adc_values("my-proj", None);
+    let spec = LaunchSpec {
+        name: "folo-run_1-ab".into(),
+        offer_id: "nvidia-l4@spot".into(),
+        disk_gb: 30,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let vm = gcp.launch(&v, &spec).unwrap();
+    assert_eq!(vm, "folo-run-1-ab");
+    assert_eq!(gcp.state(&v, &vm).unwrap(), InstanceState::Starting);
+    assert_eq!(gcp.state(&v, &vm).unwrap(), InstanceState::Starting);
+    assert_eq!(
+        gcp.state(&v, &vm).unwrap(),
+        InstanceState::Running { url: "https://34.1.2.3:7878".into(), tls_ca_pem: Some(cert_pem.into()) }
+    );
+    assert_eq!(gcp.find(&v, "folo-run_1-ab").unwrap(), vec!["folo-run-1-ab"]);
+    gcp.terminate(&v, &vm).unwrap();
+
+    let reqs = f.requests();
+    let create_req = reqs.iter().find(|r| r.method == "POST" && r.path.ends_with("/instances")).unwrap();
+    let body = create_req.json();
+    assert_eq!(body["machineType"], "zones/us-central1-a/machineTypes/g2-standard-4");
+    assert!(body.get("guestAccelerators").is_none(), "G2 embeds L4 natively");
+    assert_eq!(body["scheduling"]["provisioningModel"], "SPOT");
+    assert_eq!(body["scheduling"]["instanceTerminationAction"], "DELETE");
+    assert_eq!(body["disks"][0]["initializeParams"]["diskSizeGb"], "50");
+}
+
+#[test]
+fn failure_scrubs_secrets_and_startup_script_parses_with_bash() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(
+            403,
+            format!(
+                r#"{{"error":{{"status":"PERMISSION_DENIED","message":"quota exceeded for {REFRESH}"}}}}"#
+            ),
+        ),
+    ]);
+    let gcp = Gcp::with_urls(f.base(), f.url("/token"));
+    let err = gcp.check(&adc_values("my-proj", None)).unwrap_err();
+    assert_error(&err, ErrorKind::Refused, "quota exceeded", &[REFRESH, CLIENT_SECRET]);
+
+    let script = bootstrap_script("https://example.com/it's", 7878, 3600).unwrap();
+    assert!(script.contains("--tls-cert /etc/folo/cert.pem --tls-key /etc/folo/key.pem"));
+    assert!(script.contains("guest-attributes/folo/tls-cert"));
+    assert!(!script.contains(WORKER_TOKEN));
+    if let Some(res) = bash_syntax(&script) {
+        assert_eq!(res, Ok(()), "{script}");
+    }
+}

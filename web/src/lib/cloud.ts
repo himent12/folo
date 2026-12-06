@@ -16,7 +16,12 @@ export type PhaseState = 'done' | 'now' | 'next' | 'failed' | 'skipped';
 export type PhaseRun = Pick<Run, 'status' | 'error_code'>;
 
 const COLLECT_FAILURES: readonly string[] = ['cloud_sync_failed', 'cloud_instance_lost'];
-const KNOWN_PROVIDERS: Record<string, string> = { runpod: 'RunPod', remote: 'Remote FOLO server' };
+const KNOWN_PROVIDERS: Record<string, string> = {
+  runpod: 'RunPod',
+  colab: 'Google Colab',
+  gcp: 'Google Cloud',
+  remote: 'Remote FOLO server',
+};
 const known = (phase: string): phase is CloudPhase => (PHASES as readonly string[]).includes(phase);
 
 export const hasCloud = (sys: SystemInfo | null | undefined): boolean => !!sys?.features?.includes('cloud');

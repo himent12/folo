@@ -486,7 +486,7 @@ pub struct CloudOffersArgs {
 /// `folo cloud connect`.
 #[derive(Debug, Args)]
 pub struct CloudConnectArgs {
-    /// The provider's id (`folo cloud providers`), e.g. runpod or remote.
+    /// The provider's id (`folo cloud providers`), e.g. runpod, colab, gcp, or remote.
     pub provider: String,
     /// The connection's name [default: the provider's name, with 2, 3, ... when taken].
     #[arg(long, default_value = "", hide_default_value = true)]
@@ -494,10 +494,10 @@ pub struct CloudConnectArgs {
     /// A value that is not secret, as KEY=VALUE (repeatable), e.g. --set url=https://gpu-box.example.com:7878.
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
-    /// A secret, from the environment (KEY=env:VAR) or from one line of stdin (KEY=-), repeatable, e.g. --secret
-    /// api_key=env:RUNPOD_API_KEY. Never as a value on the command line, which other processes and the shell
-    /// history can read.
-    #[arg(long = "secret", value_name = "KEY=env:VAR|KEY=-")]
+    /// A secret, from the environment (KEY=env:VAR), a local file (KEY=file:PATH, e.g. Google ADC/service-account
+    /// JSON), or stdin (KEY=-), repeatable, e.g. --secret api_key=env:RUNPOD_API_KEY. Never as a value on the
+    /// command line, which other processes and the shell history can read.
+    #[arg(long = "secret", value_name = "KEY=env:VAR|KEY=file:PATH|KEY=-")]
     pub secret: Vec<String>,
     #[command(flatten)]
     pub dir: CloudDirArgs,

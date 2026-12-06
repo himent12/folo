@@ -11,13 +11,14 @@ code's own map is [crates/README.md](../crates/README.md) and the README in each
 | [QUICKSTART](QUICKSTART.md) | How do I install FOLO, train on my own YOLO or COCO folder, fine-tune, evaluate, export and run in the browser? |
 | [CLI](CLI.md) | What does each `folo` command do, with which flags, `--json` records and exit codes? |
 | [LABELING](LABELING.md) | How do I turn unlabeled images into a dataset with Claude Code, Codex or Antigravity, and what does it cost? |
-| [CLOUD](CLOUD.md) | How do I train on a rented GPU (RunPod) or another FOLO server, and how are instances never left behind? |
+| [CLOUD](CLOUD.md) | How do I train on RunPod, Google Colab (compute units), Google Cloud (Compute Engine GPU VMs), or another FOLO server, and how are instances never left behind? |
 | [BENCH](BENCH.md) | How do I build a vision benchmark from my own images and score any model on it? |
 
 The examples are worked runs: [shapes](../examples/shapes/README.md) (the convergence test),
 [world-arena](../examples/world-arena/README.md) (the world-model walkthrough),
 [world-game-player](../examples/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers), and
-[coco](../examples/coco/README.md) (pretraining on COCO 2017).
+[coco](../examples/coco/README.md) (pretraining on COCO 2017), and
+[colab](../examples/colab/README.md) (one-click Google Colab GPU worker notebook).
 
 ## Drive FOLO from an agent or a program
 
