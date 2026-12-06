@@ -229,17 +229,28 @@ impl TrajectoryAccumulator {
         terminal_bonus_unweighted: Option<&[f64]>,
     ) -> Result<()> {
         let n = self.returns.len();
-        if rewards.len() != n
-            || done_probs.len() != n
-            || alive_probs.len() != n
-            || terminal_bonus_survival_weighted.is_some_and(|tb| tb.len() != n)
-            || terminal_bonus_unweighted.is_some_and(|tb| tb.len() != n)
-        {
+        if rewards.len() != n || done_probs.len() != n || alive_probs.len() != n {
             return Err(WorldError::Invalid(format!(
                 "TrajectoryAccumulator: expected {n} rewards, done_probs, and alive_probs, got {}, {}, and {}",
                 rewards.len(),
                 done_probs.len(),
                 alive_probs.len()
+            )));
+        }
+        if let Some(tb) = terminal_bonus_survival_weighted
+            && tb.len() != n
+        {
+            return Err(WorldError::Invalid(format!(
+                "TrajectoryAccumulator: expected {n} survival-weighted terminal_bonus entries, got {}",
+                tb.len()
+            )));
+        }
+        if let Some(tb) = terminal_bonus_unweighted
+            && tb.len() != n
+        {
+            return Err(WorldError::Invalid(format!(
+                "TrajectoryAccumulator: expected {n} unweighted terminal_bonus entries, got {}",
+                tb.len()
             )));
         }
         let gamma_t = self.discount.powf(rollout_step as f64);

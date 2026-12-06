@@ -367,11 +367,16 @@ impl ValueHeadTrainer {
             if l == 1 {
                 buf.extend_from_slice(ep.frame_slice(t));
             } else {
-                // Clamp the context window at the most recent episode reset boundary
-                // (`DoneFlag::Terminated` or `DoneFlag::Truncated`) and repeat its first frame so
-                // multi-frame critic inputs never leak across episode resets.
-                let mut ep_start = 0usize;
-                for k in (0..t).rev() {
+                // Clamp the context window at the most recent interior episode reset boundary
+                // (`DoneFlag::Terminated` or `DoneFlag::Truncated`) within the preceding `L - 1`
+                // transitions and repeat its first frame so multi-frame critic inputs never leak
+                // across episode resets. For the final frame `t == num_frames - 1` (evaluated only
+                // as the bootstrap target `V(s_T)` of transition `t - 1`), skip `k = t - 1` so a
+                // terminal/truncated final observation retains its ending episode's real history.
+                let window_start = t.saturating_sub(l - 1);
+                let scan_end = if t + 1 == ep.num_frames { t.saturating_sub(1) } else { t };
+                let mut ep_start = window_start;
+                for k in (window_start..scan_end).rev() {
                     if ep.dones[k] != DoneFlag::Running {
                         ep_start = k + 1;
                         break;
@@ -506,5 +511,48 @@ mod tests {
             assert!(s2_a[..3 * 16].iter().all(|&v| v == 0.25));
             assert!(s2_a[3 * 16..].iter().all(|&v| v == 0.75));
         }
+
+        // Final time-limit observation (`dones = [Running, Truncated]`, `t = 2 = num_frames - 1`)
+        // must retain its real ending-episode history `[f1, f2]` (never `[f2, f2]`) for V(s_T).
+        let mut frames = Vec::with_capacity(3 * 3 * 4 * 4);
+        frames.extend(vec![0.1f32; 3 * 4 * 4]); // f0
+        frames.extend(vec![0.25f32; 3 * 4 * 4]); // f1
+        frames.extend(vec![0.75f32; 3 * 4 * 4]); // f2 (final truncated obs)
+        let trunc_ep = ValueEpisode {
+            num_frames: 3,
+            frame_shape: [3, 4, 4],
+            frames: frames.clone(),
+            rewards: vec![1.0, 2.0],
+            dones: vec![DoneFlag::Running, DoneFlag::Truncated],
+        };
+        let cfg2 = ValueHeadTrainConfig::new(
+            WorldValueHeadConfig::new(6).with_channels(vec![4]).with_hidden_dim(8).with_groups(4),
+            [4, 4],
+        )
+        .with_context_len(2);
+        let t_trunc = ValueHeadTrainer::from_episodes(cfg2, vec![trunc_ep]).unwrap();
+        let s_final = t_trunc.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
+        assert!(s_final[..3 * 16].iter().all(|&v| v == 0.25), "final truncated frame must retain f1 history");
+        assert!(s_final[3 * 16..].iter().all(|&v| v == 0.75), "final truncated frame must end with f2");
+
+        // Final truncated frame preceded by an earlier interior reset (`[Terminated, Truncated]`, L=3)
+        // clamps at `ep_start = 1`, packing `[f1, f1, f2]` without leaking `f0`.
+        let reset_trunc_ep = ValueEpisode {
+            num_frames: 3,
+            frame_shape: [3, 4, 4],
+            frames,
+            rewards: vec![1.0, 2.0],
+            dones: vec![DoneFlag::Terminated, DoneFlag::Truncated],
+        };
+        let cfg3 = ValueHeadTrainConfig::new(
+            WorldValueHeadConfig::new(9).with_channels(vec![4]).with_hidden_dim(8).with_groups(4),
+            [4, 4],
+        )
+        .with_context_len(3);
+        let t_reset_trunc = ValueHeadTrainer::from_episodes(cfg3, vec![reset_trunc_ep]).unwrap();
+        let s_rt = t_reset_trunc.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
+        assert!(s_rt[..3 * 16].iter().all(|&v| v == 0.25), "slot 0 must clamp to f1");
+        assert!(s_rt[3 * 16..6 * 16].iter().all(|&v| v == 0.25), "slot 1 must be f1");
+        assert!(s_rt[6 * 16..].iter().all(|&v| v == 0.75), "slot 2 must be f2");
     }
 }

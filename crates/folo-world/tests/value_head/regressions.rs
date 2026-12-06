@@ -471,9 +471,26 @@ fn value_bootstrapped_scorer_f64_precision_survival_disabled_and_multiframe_cont
         .unwrap();
     assert_close_f32(res_zw.expected_return, 0.5 + 0.9, 1e-4, 0.0, "value_weight=0 skips bootstrap");
 
-    // 4. Multi-frame `context_len = 2` (6-channel) critic works with `context_len = 2` world model,
-    //    and fails fast before search when paired with a `context_len = 1` world model!
-    let head_6ch = make_peaked_bias_value_head(6, 8, 11, 5.0);
+    // 4. Multi-frame `context_len = 2` (6-channel) non-constant critic works with `context_len = 2`
+    //    world model (matching manually packed clamped `[prev_frame, next_clamped_frame]` — sensitive
+    //    to both frame ordering and pixel clamping!), and fails fast on `context_len = 1` world model!
+    let head_6ch_cfg = WorldValueHeadConfig::new(6)
+        .with_channels(vec![8])
+        .with_hidden_dim(16)
+        .with_groups(4)
+        .with_num_bins(21)
+        .with_max_symlog(6.0);
+    let head_6ch = WorldValueHead::new(head_6ch_cfg, &mut Rng::seed(13)).unwrap();
+    {
+        let _ng = no_grad();
+        let mut prng = Rng::seed(29);
+        for (name, p) in head_6ch.named_parameters() {
+            if name.starts_with("out.") {
+                p.copy_from(&Tensor::randn(p.shape(), 0.0, 0.5, &mut prng)).unwrap();
+            }
+        }
+    }
+    head_6ch.eval();
     let cfg_ctx2 = PlannerConfig::exhaustive(1).with_discount(0.95);
     let mut sc_6ch = ValueBootstrappedScorer::from_planner_config(&head_6ch, &cfg_ctx2).unwrap();
 
@@ -489,7 +506,9 @@ fn value_bootstrapped_scorer_f64_precision_survival_disabled_and_multiframe_cont
         p_ctx1.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc_6ch).is_err()
     );
 
-    // Compatible context_len = 2 world model slices trailing 6 post-step context channels cleanly!
+    // Compatible context_len = 2 world model (with `unclamped_overshoot = true` emitting +3.0 for
+    // action 1, clamped to +1.0 in post-step context!) must match manually packed clamped context.
+    let prev_frame = solid_image(8, 8, [64, 192, 32]);
     let mut p_ctx2 = WorldPlanner::new(
         PrecisionMockWorld::new(2, 0.0, vec![[20.0, 0.0]], true),
         sample_cfg,
@@ -497,9 +516,45 @@ fn value_bootstrapped_scorer_f64_precision_survival_disabled_and_multiframe_cont
         cfg_ctx2,
     )
     .unwrap();
-    let res_ctx2 =
-        p_ctx2.plan_from_context_frames_with_scorer(&[init.clone(), init.clone()], &[], &mut sc_6ch).unwrap();
-    assert_close_f32(res_ctx2.expected_return, 0.95 * v_const, 1e-3, 1e-4, "6-ch context_len=2 critic");
+    let res_ctx2 = p_ctx2
+        .plan_from_context_frames_with_scorer(&[init.clone(), prev_frame.clone()], &[], &mut sc_6ch)
+        .unwrap();
+
+    // Manually compute exact expected return for both candidate actions on clamped post-step context.
+    let prev_t = folo_world::image_to_neg_one_tensor(&prev_frame, Device::Cpu, DType::F32).unwrap();
+    let step_idx_prev = (prev_t.to_vec::<f32>().unwrap()[0] * 10.0).round().max(0.0) as usize;
+    let next_step_enc = ((step_idx_prev + 1).min(9) as f32) * 0.1;
+    let make_next_frame = |val: f32| {
+        let mut buf = vec![0.0f32; 3 * 64];
+        buf[..64].fill(next_step_enc);
+        buf[64..128].fill(val);
+        buf[128..192].fill(val);
+        Tensor::from_vec(buf, [1, 3, 8, 8]).unwrap()
+    };
+    let ctx_a0 = Tensor::cat(&[prev_t.clone(), make_next_frame(-0.9)], 1).unwrap();
+    let ctx_a1_clamped = Tensor::cat(&[prev_t.clone(), make_next_frame(1.0)], 1).unwrap();
+    let ctx_a1_unclamped = Tensor::cat(&[prev_t, make_next_frame(3.0)], 1).unwrap();
+    let (v_a0, v_a1_clamped, v_a1_unclamped) = {
+        let _ng = no_grad();
+        (
+            head_6ch.predict_value(&ctx_a0).unwrap().to_vec::<f32>().unwrap()[0],
+            head_6ch.predict_value(&ctx_a1_clamped).unwrap().to_vec::<f32>().unwrap()[0],
+            head_6ch.predict_value(&ctx_a1_unclamped).unwrap().to_vec::<f32>().unwrap()[0],
+        )
+    };
+    assert!(
+        (v_a0 - v_a1_clamped).abs() > 1e-4 && (v_a1_clamped - v_a1_unclamped).abs() > 1e-4,
+        "non-constant 6-ch critic should distinguish actions and clamped vs unclamped pixels: a0={v_a0}, clamped={v_a1_clamped}, unclamped={v_a1_unclamped}"
+    );
+    let p_alive_20 = 1.0 / (1.0 + (-20.0f64).exp());
+    let best_expected = 0.95 * p_alive_20 * f64::from(v_a0.max(v_a1_clamped));
+    assert_close_f32(
+        res_ctx2.expected_return,
+        best_expected as f32,
+        1e-3,
+        1e-4,
+        "6-ch context_len=2 clamped post-step context critic",
+    );
 
     // 5. Direct `score_step` with mismatched `model_rewards` length returns Err instead of panicking.
     let step = folo_world::BatchedRolloutStep {
@@ -571,7 +626,8 @@ fn value_bootstrapped_scorer_f64_precision_survival_disabled_and_multiframe_cont
         "reverse nested weighted+unweighted bonus",
     );
 
-    // 7. Stale scorer after `planner.set_config` changes horizon or discount fails fast before search.
+    // 7. Stale scorer after `planner.set_config` changes horizon or discount (including small
+    //    discount changes like `9e-7 -> 1e-8`) fails fast before search.
     let mut stale_scorer = ValueBootstrappedScorer::from_planner_config(&const_v_head, &cfg_nest).unwrap();
     p_nest.set_config(PlannerConfig::exhaustive(2).with_discount(1.0)).unwrap();
     assert!(
@@ -583,6 +639,13 @@ fn value_bootstrapped_scorer_f64_precision_survival_disabled_and_multiframe_cont
     assert!(
         p_nest
             .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut stale_scorer)
+            .is_err()
+    );
+    let mut small_disc_scorer = ValueBootstrappedScorer::new(&const_v_head, 1, 9e-7).unwrap();
+    p_nest.set_config(PlannerConfig::exhaustive(1).with_discount(1e-8)).unwrap();
+    assert!(
+        p_nest
+            .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut small_disc_scorer)
             .is_err()
     );
 }

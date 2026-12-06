@@ -263,7 +263,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
                 self.terminal_horizon_steps
             )));
         }
-        if (self.discount - config.discount).abs() > 1e-6 {
+        if self.discount != config.discount {
             return Err(WorldError::Invalid(format!(
                 "ValueBootstrappedScorer: discount ({}) != active planner discount ({})",
                 self.discount, config.discount
