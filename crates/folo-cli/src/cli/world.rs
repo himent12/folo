@@ -1,5 +1,5 @@
 //! `folo world` subcommands and arguments (`envs`, `synth`, `stats`, `check`, `pack`, `split`, `import`,
-//! `vae`, `train`, `eval`, `bench`, `rollout`, `export`, `inspect`).
+//! `vae`, `train`, `eval`, `bench`, `rollout`, `plan`, `export`, `inspect`).
 
 use std::path::PathBuf;
 
@@ -44,6 +44,8 @@ pub enum WorldCommand {
     Bench(WorldBenchArgs),
     /// Run an autoregressive world-model rollout from a built-in environment or dataset episode, with optional PNG filmstrip output.
     Rollout(WorldRolloutArgs),
+    /// Run GPU/CPU Model Predictive Control planning (`beam`, `cem`, `mppi`, or `exhaustive`) with a `.folo` world model.
+    Plan(WorldPlanArgs),
     /// Export `.folo` world weights to `f16` or `f32`.
     Export(WorldExportArgs),
     /// Inspect `.folo` (`TaskKind::World`) header metadata, architecture, action space, precision and parameter count.
@@ -696,4 +698,116 @@ pub struct WorldExportArgs {
 pub struct WorldInspectArgs {
     /// Path to a `.folo` (`TaskKind::World`) weights or checkpoint file.
     pub model: PathBuf,
+}
+
+/// MPC planning algorithm of `folo world plan`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum WorldPlannerArg {
+    /// Batched beam search with on-device branch pruning (`beam` or `beam-search`).
+    #[value(name = "beam", alias = "beam-search", alias = "beam_search")]
+    Beam,
+    /// Cross-Entropy Method over discrete categorical or continuous diagonal Gaussian trajectories.
+    Cem,
+    /// Model Predictive Path Integral with softmax importance-weighted trajectory updates.
+    Mppi,
+    /// Exact exhaustive tree search over all `A^H` discrete action sequences (bounded by `--branches`).
+    Exhaustive,
+}
+
+impl WorldPlannerArg {
+    /// Convert to `folo_world::PlannerKind`.
+    pub const fn to_planner_kind(self) -> folo_world::PlannerKind {
+        match self {
+            Self::Beam => folo_world::PlannerKind::BeamSearch,
+            Self::Cem => folo_world::PlannerKind::Cem,
+            Self::Mppi => folo_world::PlannerKind::Mppi,
+            Self::Exhaustive => folo_world::PlannerKind::Exhaustive,
+        }
+    }
+
+    /// Canonical lowercase CLI name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Beam => "beam",
+            Self::Cem => "cem",
+            Self::Mppi => "mppi",
+            Self::Exhaustive => "exhaustive",
+        }
+    }
+}
+
+/// `folo world plan`.
+#[derive(Debug, Args)]
+pub struct WorldPlanArgs {
+    /// Path to a `.folo` (`TaskKind::World`) weights or checkpoint file.
+    #[arg(long, value_name = "PATH")]
+    pub model: PathBuf,
+    /// Path to the matching `.folo` (`world-vae`) codec (required for latent-space world models).
+    #[arg(long, value_name = "PATH")]
+    pub vae: Option<PathBuf>,
+    /// Built-in environment name (`arena`, `breakout`, `drive`, `pong`, `snake`, `shooter`, `pacman`) for closed-loop MPC.
+    #[arg(long, value_name = "ENV", conflicts_with = "frames")]
+    pub env: Option<String>,
+    /// Directory of initial image frames (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`) to seed imagined MPC rollouts
+    /// [default: synthetic initial frame when neither `--env` nor `--frames` is set].
+    #[arg(long, value_name = "DIR", conflicts_with = "env")]
+    pub frames: Option<PathBuf>,
+    /// MPC planning strategy (`beam`, `cem`, `mppi`, or `exhaustive`) [default: `beam` for discrete, `cem` for continuous].
+    #[arg(long, value_enum)]
+    pub planner: Option<WorldPlannerArg>,
+    /// Planning lookahead horizon in macro-steps [>= 1].
+    #[arg(long, default_value_t = 6)]
+    pub horizon: usize,
+    /// Candidate trajectory / branch budget (`num_samples` for `cem`/`mppi`, `max_branches` for `exhaustive`,
+    /// `continuous_branch_factor` for continuous `beam`, or discrete `beam` budget when `--beam-width` is omitted) [>= 1].
+    #[arg(long)]
+    pub branches: Option<usize>,
+    /// Surviving beams kept per step for `--planner beam` [>= 1] [default: 8].
+    #[arg(long)]
+    pub beam_width: Option<usize>,
+    /// Optimization rounds for `cem` [default: 3] and `mppi` [default: 1] [>= 1].
+    #[arg(long)]
+    pub iterations: Option<usize>,
+    /// Top elite trajectories refitted per round for `cem` [>= 1] [default: min(8, max(1, branches / 4))].
+    #[arg(long)]
+    pub elites: Option<usize>,
+    /// Softmax inverse-temperature for `--planner mppi` (> 0).
+    #[arg(long, default_value_t = 1.0)]
+    pub temperature: f32,
+    /// Per-step reward discount factor in (0, 1].
+    #[arg(long, default_value_t = 0.99)]
+    pub discount: f32,
+    /// Non-negative penalty subtracted proportionally to predicted termination probability [>= 0].
+    #[arg(long, default_value_t = 0.0)]
+    pub terminal_penalty: f32,
+    /// Consecutive world-model transitions per planned macro-action [>= 1].
+    #[arg(long, default_value_t = 1)]
+    pub action_repeat: usize,
+    /// Disable receding-horizon warm-start shifting between consecutive decisions.
+    #[arg(long)]
+    pub no_warm_start: bool,
+    /// Maximum control steps per episode [>= 1].
+    #[arg(long, default_value_t = 16)]
+    pub steps: usize,
+    /// Number of episodes to run [>= 1].
+    #[arg(long, default_value_t = 1)]
+    pub episodes: usize,
+    /// Run a matched-seed uniform random baseline alongside MPC and report both returns and `return_gain`.
+    #[arg(long)]
+    pub compare_random: bool,
+    /// ODE solver override [default: the model's stored default solver].
+    #[arg(long, value_enum)]
+    pub solver: Option<WorldSolverArg>,
+    /// ODE denoising steps per frame override [>= 1] [default: the model's stored default].
+    #[arg(long)]
+    pub denoise_steps: Option<usize>,
+    /// Classifier-free guidance scale [>= 0] (`1.0` disables CFG).
+    #[arg(long, default_value_t = 1.0)]
+    pub cfg: f32,
+    /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
+    #[arg(long, default_value = "auto")]
+    pub device: String,
+    /// Deterministic master RNG seed.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
 }

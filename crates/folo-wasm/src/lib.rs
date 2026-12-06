@@ -47,8 +47,9 @@ pub use tracker::{
     TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig, TrackerInfo, TrackerOptions,
 };
 pub use world::{
-    MAX_WORLD_SNAPSHOTS, WorldInfo, WorldLoadOptions, WorldPrecision, WorldPrecisionChoice, WorldRuntime,
-    WorldStepOptions, WorldStepOutput,
+    MAX_WORLD_SNAPSHOTS, WorldActionValue, WorldInfo, WorldLoadOptions, WorldNoiseMode,
+    WorldPlanAndStepOutput, WorldPlanOptions, WorldPlanResult, WorldPlanStrategy, WorldPrecision,
+    WorldPrecisionChoice, WorldRuntime, WorldStepOptions, WorldStepOutput,
 };
 pub use world_js::FoloWorld;
 
@@ -279,6 +280,59 @@ export interface WorldStepJsResult {
   realDone: boolean | null;
 }
 
+/** MPC planning strategy for `FoloWorld.plan` and `FoloWorld.planAndStep`. */
+export type WorldPlanStrategy = "exhaustive" | "beam" | "cem" | "mppi";
+
+/** Parallel noise sharing mode for `FoloWorld.plan` (`"shared"` CRN or `"independent"`). */
+export type WorldNoiseMode = "shared" | "independent";
+
+/** Action value returned by `FoloWorld.plan` (discrete index or continuous vector). */
+export type WorldActionValue = number | number[];
+
+/** Options of `FoloWorld.plan` and `FoloWorld.planAndStep`. */
+export interface WorldPlanOptions {
+  strategy?: WorldPlanStrategy;
+  horizon?: number;
+  branches?: number;
+  beamWidth?: number;
+  iterations?: number;
+  elites?: number;
+  temperature?: number;
+  discount?: number;
+  terminalPenalty?: number;
+  survivalWeighting?: boolean;
+  warmStart?: boolean;
+  actionRepeat?: number;
+  initStd?: number;
+  minStd?: number;
+  momentum?: number;
+  noiseMode?: WorldNoiseMode;
+  seed?: number;
+  solver?: WorldOdeSolver;
+  denoiseSteps?: number;
+  cfgScale?: number;
+}
+
+/** Resolved output of `FoloWorld.plan`. */
+export interface WorldPlanResult {
+  strategy: WorldPlanStrategy;
+  action: WorldActionValue;
+  actionIndex: number | null;
+  actionName: string | null;
+  actionSequence: WorldActionValue[];
+  expectedReturn: number;
+  survivalProb: number;
+  branchesEvaluated: number;
+  imaginedSteps: number;
+  planningMs: number;
+}
+
+/** Resolved output of `FoloWorld.planAndStep`. */
+export interface WorldPlanAndStepJsResult {
+  plan: WorldPlanResult;
+  step: WorldStepJsResult;
+}
+
 export interface FoloWorld {
   resetRgba(
     rgba: Uint8Array | Uint8ClampedArray | (Uint8Array | Uint8ClampedArray)[],
@@ -288,6 +342,8 @@ export interface FoloWorld {
   ): void;
   resetEnv(envId: string, seed?: number): Uint8Array;
   step(action: number | number[] | Float32Array, options?: WorldStepOptions): Promise<WorldStepJsResult>;
+  plan(options?: WorldPlanOptions): Promise<WorldPlanResult>;
+  planAndStep(planOptions?: WorldPlanOptions, stepOptions?: WorldStepOptions): Promise<WorldPlanAndStepJsResult>;
   restore(handle: number): void;
   dropSnapshot(handle: number): void;
   setSampleConfig(options: WorldStepOptions): void;

@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use folo_data::world::ActionSpace;
-use folo_world::{OdeSolver, SampleConfig};
+use folo_data::world::{Action, ActionSpace};
+use folo_world::{BatchedNoiseMode, OdeSolver, PlanResult, PlannerConfig, PlannerKind, SampleConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::detector::{Backend, BackendChoice};
@@ -212,4 +212,349 @@ pub struct WorldStepOutput {
     /// Optional ground-truth episode termination flag from the shadow built-in environment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub real_done: Option<bool>,
+}
+
+/// MPC planning strategy exposed by `FoloWorld.plan` (`"exhaustive"`, `"beam"`, `"cem"`, or `"mppi"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorldPlanStrategy {
+    /// Exact tree search over all `A^H` discrete action sequences (bounded by `branches`).
+    Exhaustive,
+    /// Batched beam search with on-device pruning (`"beam"` or alias `"beam_search"`).
+    #[serde(alias = "beam_search", alias = "beamSearch")]
+    Beam,
+    /// Cross-Entropy Method over discrete categorical or continuous diagonal Gaussian trajectories.
+    Cem,
+    /// Model Predictive Path Integral with softmax importance-weighted trajectory updates.
+    Mppi,
+}
+
+impl WorldPlanStrategy {
+    /// Default strategy for `action_space` (`Beam` for discrete, `Cem` for continuous).
+    pub const fn default_for(action_space: &ActionSpace) -> Self {
+        match action_space {
+            ActionSpace::Discrete { .. } => Self::Beam,
+            ActionSpace::Continuous { .. } => Self::Cem,
+        }
+    }
+
+    /// Canonical lowercase JS name (`"exhaustive"`, `"beam"`, `"cem"`, `"mppi"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exhaustive => "exhaustive",
+            Self::Beam => "beam",
+            Self::Cem => "cem",
+            Self::Mppi => "mppi",
+        }
+    }
+
+    /// Convert to [`PlannerKind`].
+    pub const fn to_planner_kind(self) -> PlannerKind {
+        match self {
+            Self::Exhaustive => PlannerKind::Exhaustive,
+            Self::Beam => PlannerKind::BeamSearch,
+            Self::Cem => PlannerKind::Cem,
+            Self::Mppi => PlannerKind::Mppi,
+        }
+    }
+
+    /// Convert from [`PlannerKind`].
+    pub const fn from_planner_kind(kind: PlannerKind) -> Self {
+        match kind {
+            PlannerKind::Exhaustive => Self::Exhaustive,
+            PlannerKind::BeamSearch => Self::Beam,
+            PlannerKind::Cem => Self::Cem,
+            PlannerKind::Mppi => Self::Mppi,
+        }
+    }
+}
+
+impl fmt::Display for WorldPlanStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Parallel noise sharing mode for `FoloWorld.plan` (`"shared"` CRN or `"independent"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorldNoiseMode {
+    /// Common Random Numbers (CRN): identical noise broadcast across branches.
+    #[default]
+    Shared,
+    /// Independent per-branch Gaussian draws.
+    Independent,
+}
+
+impl WorldNoiseMode {
+    /// Convert to [`BatchedNoiseMode`].
+    pub const fn to_batched_noise_mode(self) -> BatchedNoiseMode {
+        match self {
+            Self::Shared => BatchedNoiseMode::Shared,
+            Self::Independent => BatchedNoiseMode::Independent,
+        }
+    }
+}
+
+/// Options of [`super::WorldRuntime::plan`] and [`super::WorldRuntime::plan_and_step`]
+/// (JS: `WorldPlanOptions`; camelCase, unknown fields ignored).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorldPlanOptions {
+    /// Planning strategy (`"exhaustive"`, `"beam"`, `"cem"`, or `"mppi"`). Defaults to `"beam"` for
+    /// discrete action spaces and `"cem"` for continuous action spaces.
+    pub strategy: Option<WorldPlanStrategy>,
+    /// Number of planned macro-actions (`>= 1`, default `6`).
+    pub horizon: Option<usize>,
+    /// Candidate trajectory / branch budget (`>= 1`): sets `num_samples` for `cem`/`mppi` (default `32`),
+    /// `max_branches` for `exhaustive` (default `1024`), `continuous_branch_factor` for continuous `beam`
+    /// (default `8`), or derives `beam_width = max(1, branches / num_actions)` for discrete `beam` when
+    /// `beamWidth` is omitted.
+    #[serde(alias = "numSamples", alias = "budget")]
+    pub branches: Option<usize>,
+    /// Surviving beams kept per step of `"beam"` (`>= 1`, default `8`).
+    pub beam_width: Option<usize>,
+    /// Optimization rounds for `"cem"` (default `3`) or `"mppi"` (default `1`).
+    pub iterations: Option<usize>,
+    /// Top elite trajectories refitted per round of `"cem"` (`1..=branches`).
+    #[serde(alias = "numElites")]
+    pub elites: Option<usize>,
+    /// Softmax inverse-temperature (`> 0`, default `1.0`) for `"mppi"`.
+    pub temperature: Option<f32>,
+    /// Per-step reward discount factor in `(0, 1]` (default `0.99`).
+    pub discount: Option<f32>,
+    /// Non-negative terminal penalty subtracted proportionally to `P(done)` (default `0.0`).
+    pub terminal_penalty: Option<f32>,
+    /// Weight future rewards/penalties by cumulative survival probability (default `true`).
+    pub survival_weighting: Option<bool>,
+    /// Carry and shift the optimized plan across consecutive calls (default `true`).
+    pub warm_start: Option<bool>,
+    /// Consecutive world-model transitions per planned macro-action (`>= 1`, default `1`).
+    pub action_repeat: Option<usize>,
+    /// Initial Gaussian exploration std for continuous planners (`> 0`, default `0.5`).
+    pub init_std: Option<f32>,
+    /// Minimum Gaussian exploration std for continuous planners (`(0, initStd]`, default `0.05`).
+    pub min_std: Option<f32>,
+    /// CEM momentum retention factor in `[0, 1)` (default `0.25`).
+    pub momentum: Option<f32>,
+    /// Batched noise sharing mode (`"shared"` CRN default, or `"independent"`).
+    pub noise_mode: Option<WorldNoiseMode>,
+    /// Deterministic RNG seed (defaults to the runtime's load-time `default_seed`).
+    pub seed: Option<u64>,
+    /// Optional ODE solver override for imagined planning rollouts.
+    pub solver: Option<OdeSolver>,
+    /// Optional ODE denoising step count override (`>= 1`) for imagined planning rollouts.
+    pub denoise_steps: Option<u32>,
+    /// Optional classifier-free guidance scale override (`>= 0`) for imagined planning rollouts.
+    pub cfg_scale: Option<f32>,
+}
+
+impl WorldPlanOptions {
+    /// Resolve and strictly validate [`WorldPlanOptions`] against `action_space` and `base_sample`.
+    pub fn resolve(
+        &self,
+        action_space: &ActionSpace,
+        base_sample: &SampleConfig,
+        default_seed: u64,
+    ) -> Result<(PlannerConfig, SampleConfig), String> {
+        let strategy = self.strategy.unwrap_or_else(|| WorldPlanStrategy::default_for(action_space));
+        let kind = strategy.to_planner_kind();
+        let defaults = PlannerConfig::default();
+
+        let horizon = self.horizon.unwrap_or(defaults.horizon);
+        let discount = self.discount.unwrap_or(defaults.discount);
+        let terminal_penalty = self.terminal_penalty.unwrap_or(defaults.terminal_penalty);
+        let survival_weighting = self.survival_weighting.unwrap_or(defaults.survival_weighting);
+        let warm_start = self.warm_start.unwrap_or(defaults.warm_start);
+        let action_repeat = self.action_repeat.unwrap_or(defaults.action_repeat);
+        let noise_mode = self.noise_mode.map_or(defaults.noise_mode, WorldNoiseMode::to_batched_noise_mode);
+        let seed = self.seed.unwrap_or(default_seed);
+        let init_std = self.init_std.unwrap_or(defaults.init_std);
+        let min_std = match self.min_std {
+            Some(v) => v,
+            None => defaults.min_std.min(init_std),
+        };
+        let momentum = self.momentum.unwrap_or(defaults.momentum);
+        let temperature = self.temperature.unwrap_or(defaults.temperature);
+
+        if let Some(0) = self.branches {
+            return Err("plan: branches must be >= 1, got 0".into());
+        }
+        if let Some(0) = self.beam_width {
+            return Err("plan: beamWidth must be >= 1, got 0".into());
+        }
+        if let Some(0) = self.iterations {
+            return Err("plan: iterations must be >= 1, got 0".into());
+        }
+        if let Some(0) = self.elites {
+            return Err("plan: elites must be >= 1, got 0".into());
+        }
+
+        let max_branches = match (kind, self.branches) {
+            (PlannerKind::Exhaustive, Some(b)) => b,
+            _ => defaults.max_branches,
+        };
+        let num_samples = match (kind, self.branches) {
+            (PlannerKind::Cem | PlannerKind::Mppi, Some(b)) => b,
+            _ => defaults.num_samples,
+        };
+        let num_elites = match self.elites {
+            Some(e) => e,
+            None => (num_samples / 4).clamp(1, 8).min(num_samples),
+        };
+        let iterations = match self.iterations {
+            Some(i) => i,
+            None => match kind {
+                PlannerKind::Mppi => 1,
+                PlannerKind::Cem => defaults.iterations,
+                PlannerKind::Exhaustive | PlannerKind::BeamSearch => 1,
+            },
+        };
+        let continuous_branch_factor = match (kind, self.branches) {
+            (PlannerKind::BeamSearch, Some(b)) if matches!(action_space, ActionSpace::Continuous { .. }) => b,
+            _ => defaults.continuous_branch_factor,
+        };
+        let beam_width = match self.beam_width {
+            Some(w) => w,
+            None => match (kind, self.branches, action_space) {
+                (PlannerKind::BeamSearch, Some(b), ActionSpace::Discrete { names }) => {
+                    (b / names.len().max(1)).max(1)
+                }
+                _ => defaults.beam_width,
+            },
+        };
+
+        let cfg = PlannerConfig {
+            kind,
+            horizon,
+            discount,
+            terminal_penalty,
+            survival_weighting,
+            warm_start,
+            seed,
+            action_repeat,
+            noise_mode,
+            max_branches,
+            beam_width,
+            continuous_branch_factor,
+            num_samples,
+            num_elites,
+            iterations,
+            init_std,
+            min_std,
+            momentum,
+            temperature,
+        };
+        cfg.validate(action_space).map_err(|e| e.to_string())?;
+
+        let sample_opts = WorldStepOptions {
+            solver: self.solver,
+            denoise_steps: self.denoise_steps,
+            cfg_scale: self.cfg_scale,
+        };
+        let sample_cfg = sample_opts.apply_to(base_sample)?;
+        Ok((cfg, sample_cfg))
+    }
+}
+
+/// JS-friendly untagged action value (`number` for discrete, `number[]` for continuous).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorldActionValue {
+    /// Discrete action index (`0..num_actions`).
+    Discrete(u32),
+    /// Continuous action vector (`len == dim`).
+    Continuous(Vec<f32>),
+}
+
+impl From<&Action> for WorldActionValue {
+    fn from(action: &Action) -> Self {
+        match action {
+            Action::Discrete(i) => Self::Discrete(*i),
+            Action::Continuous(v) => Self::Continuous(v.clone()),
+        }
+    }
+}
+
+impl WorldActionValue {
+    /// Convert back to [`Action`].
+    pub fn to_action(&self) -> Action {
+        match self {
+            Self::Discrete(i) => Action::Discrete(*i),
+            Self::Continuous(v) => Action::Continuous(v.clone()),
+        }
+    }
+}
+
+/// Output of one MPC planning call ([`super::WorldRuntime::plan`]; JS: `WorldPlanResult`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldPlanResult {
+    /// Strategy executed (`"exhaustive"`, `"beam"`, `"cem"`, or `"mppi"`).
+    pub strategy: WorldPlanStrategy,
+    /// Immediate macro-action recommended for execution (passable directly to `step(plan.action)`).
+    pub action: WorldActionValue,
+    /// Discrete action index when the model uses a discrete action space, else `None` (`null` in JS).
+    pub action_index: Option<u32>,
+    /// Human-readable discrete action label (e.g. `"right"`) when available, else `None` (`null` in JS).
+    pub action_name: Option<String>,
+    /// Full planned macro-action sequence of length `horizon`.
+    pub action_sequence: Vec<WorldActionValue>,
+    /// Expected discounted (and optionally survival-weighted) cumulative return.
+    pub expected_return: f32,
+    /// Predicted cumulative survival probability in `[0, 1]` over the planned horizon.
+    pub survival_prob: f32,
+    /// Total candidate branches / trajectories evaluated during this call.
+    pub branches_evaluated: usize,
+    /// Total single-branch imagined rollout transitions executed during this call.
+    pub imagined_steps: usize,
+    /// End-to-end planning wall time in milliseconds.
+    pub planning_ms: f64,
+}
+
+impl WorldPlanResult {
+    /// Construct a [`WorldPlanResult`] from a core [`PlanResult`] and model [`ActionSpace`].
+    pub(crate) fn from_plan_result(
+        kind: PlannerKind,
+        res: PlanResult,
+        action_space: &ActionSpace,
+        planning_ms: f64,
+    ) -> Self {
+        let action = WorldActionValue::from(&res.best_action);
+        let (action_index, action_name) = match (&res.best_action, action_space) {
+            (Action::Discrete(idx), ActionSpace::Discrete { names }) => {
+                (Some(*idx), names.get(*idx as usize).cloned())
+            }
+            (Action::Discrete(idx), _) => (Some(*idx), None),
+            (Action::Continuous(_), _) => (None, None),
+        };
+        let action_sequence = res.action_sequence.iter().map(WorldActionValue::from).collect();
+        Self {
+            strategy: WorldPlanStrategy::from_planner_kind(kind),
+            action,
+            action_index,
+            action_name,
+            action_sequence,
+            expected_return: res.expected_return,
+            survival_prob: res.survival_prob,
+            branches_evaluated: res.branches_evaluated,
+            imagined_steps: res.imagined_steps,
+            planning_ms,
+        }
+    }
+
+    /// Return the recommended immediate action as a [`folo_data::world::Action`].
+    pub fn best_action(&self) -> Action {
+        self.action.to_action()
+    }
+}
+
+/// Output of [`super::WorldRuntime::plan_and_step`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldPlanAndStepOutput {
+    /// MPC plan selected from the pre-step world state.
+    pub plan: WorldPlanResult,
+    /// Rollout step produced by executing `plan.action`.
+    pub step: WorldStepOutput,
 }

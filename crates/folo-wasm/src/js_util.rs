@@ -8,7 +8,7 @@ use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 
 use crate::tracker::{TrackInputBox, TrackerOptions};
-use crate::world::{WorldLoadOptions, WorldStepOptions};
+use crate::world::{WorldLoadOptions, WorldPlanOptions, WorldStepOptions};
 
 pub(crate) fn js_err(msg: impl std::fmt::Display) -> JsValue {
     js_sys::Error::new(&msg.to_string()).into()
@@ -404,6 +404,83 @@ pub(crate) fn parse_world_step_options(v: Option<&JsValue>) -> Result<WorldStepO
     Ok(opts)
 }
 
+/// Validate `f64` world-model MPC planner option ranges BEFORE `serde` narrows floats to `f32` or
+/// integers to `usize`/`u32`/`u64`.
+pub(crate) fn validate_world_plan_option_ranges(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let check_pos_int = |key: &str| -> Result<(), String> {
+        if let Some(v) = map.get(key).filter(|v| !v.is_null())
+            && let Some(f) = v.as_f64()
+            && (!f.is_finite() || f < 1.0 || f > u32::MAX as f64 || f.fract() != 0.0)
+        {
+            return Err(format!("invalid options: {key} must be a positive integer, got {f}"));
+        }
+        Ok(())
+    };
+    for key in [
+        "horizon",
+        "branches",
+        "numSamples",
+        "budget",
+        "beamWidth",
+        "iterations",
+        "elites",
+        "numElites",
+        "actionRepeat",
+        "denoiseSteps",
+    ] {
+        check_pos_int(key)?;
+    }
+    if let Some(v) = map.get("seed").filter(|v| !v.is_null())
+        && let Some(f) = v.as_f64()
+        && (!f.is_finite() || f < 0.0 || f >= 18446744073709551616.0 || f.fract() != 0.0)
+    {
+        return Err(format!("invalid options: seed must be a non-negative integer, got {f}"));
+    }
+    if let Some(v) = map.get("discount").filter(|v| !v.is_null())
+        && let Some(f) = v.as_f64()
+        && (!f.is_finite() || f <= 0.0 || f > 1.0 || (f as f32) <= 0.0 || (f as f32) > 1.0)
+    {
+        return Err(format!("invalid options: discount must be finite and in (0, 1], got {f}"));
+    }
+    if let Some(v) = map.get("momentum").filter(|v| !v.is_null())
+        && let Some(f) = v.as_f64()
+        && (!f.is_finite() || !(0.0..1.0).contains(&f) || (f as f32) >= 1.0)
+    {
+        return Err(format!("invalid options: momentum must be finite and in [0, 1), got {f}"));
+    }
+    for key in ["temperature", "initStd", "minStd"] {
+        if let Some(v) = map.get(key).filter(|v| !v.is_null())
+            && let Some(f) = v.as_f64()
+            && (!f.is_finite() || f <= 0.0 || (f as f32) <= 0.0 || !(f as f32).is_finite())
+        {
+            return Err(format!("invalid options: {key} must be finite and > 0, got {f}"));
+        }
+    }
+    for key in ["terminalPenalty", "cfgScale"] {
+        if let Some(v) = map.get(key).filter(|v| !v.is_null())
+            && let Some(f) = v.as_f64()
+            && (!f.is_finite() || f < 0.0 || !(f as f32).is_finite())
+        {
+            return Err(format!("invalid options: {key} must be finite and >= 0, got {f}"));
+        }
+    }
+    if let (Some(init), Some(min)) = (
+        map.get("initStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64()),
+        map.get("minStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64()),
+    ) && min > init
+    {
+        return Err(format!("invalid options: minStd ({min}) must not exceed initStd ({init})"));
+    }
+    Ok(())
+}
+
+/// Parse and validate JS `WorldPlanOptions` (undefined / null give defaults).
+pub(crate) fn parse_world_plan_options(v: Option<&JsValue>) -> Result<WorldPlanOptions, JsValue> {
+    parse_options_with(v, validate_world_plan_option_ranges)
+}
+
 /// Parse a required JS `WorldStepOptions` object (rejects `undefined`, `null`, arrays, and primitives).
 pub(crate) fn parse_required_world_step_options(v: &JsValue, op: &str) -> Result<WorldStepOptions, JsValue> {
     if v.is_undefined() || v.is_null() || !v.is_object() || is_js_array(v)? {
@@ -540,7 +617,7 @@ mod tests {
     use super::{
         parse_track_boxes_json, reject_omitted_js_field, validate_option_f64_ranges,
         validate_track_option_f64_ranges, validate_world_load_option_ranges,
-        validate_world_step_option_ranges,
+        validate_world_plan_option_ranges, validate_world_step_option_ranges,
     };
     use crate::tracker::Tracker;
 
@@ -675,6 +752,36 @@ mod tests {
             r#"{"cfgScale":1e39}"#,
         ] {
             assert!(validate_world_step_option_ranges(&parse_map(bad)).is_err(), "{bad}");
+        }
+
+        for ok in [
+            r#"{"strategy":"beam","horizon":4,"branches":16,"beamWidth":4,"discount":0.99,"seed":42}"#,
+            r#"{"strategy":"cem","iterations":2,"elites":4,"momentum":0.25,"initStd":0.5,"minStd":0.05}"#,
+            r#"{"strategy":"mppi","temperature":0.5,"terminalPenalty":0.0,"actionRepeat":2,"discount":1.0}"#,
+            r#"{"horizon":null,"discount":null,"temperature":null}"#,
+        ] {
+            assert!(validate_world_plan_option_ranges(&parse_map(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            r#"{"horizon":0}"#,
+            r#"{"branches":0}"#,
+            r#"{"beamWidth":1.5}"#,
+            r#"{"iterations":-1}"#,
+            r#"{"elites":0}"#,
+            r#"{"actionRepeat":0}"#,
+            r#"{"seed":-1}"#,
+            r#"{"discount":0.0}"#,
+            r#"{"discount":1.00000001}"#,
+            r#"{"discount":1e-50}"#,
+            r#"{"momentum":-1e-12}"#,
+            r#"{"momentum":0.99999999}"#,
+            r#"{"temperature":0.0}"#,
+            r#"{"temperature":1e39}"#,
+            r#"{"initStd":0.1,"minStd":0.2}"#,
+            r#"{"terminalPenalty":-0.001}"#,
+            r#"{"cfgScale":-1e-12}"#,
+        ] {
+            assert!(validate_world_plan_option_ranges(&parse_map(bad)).is_err(), "{bad}");
         }
     }
 }

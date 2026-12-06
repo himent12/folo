@@ -4,6 +4,7 @@
 
 mod eval;
 mod export;
+mod plan;
 mod prep;
 mod rollout;
 mod synth;
@@ -44,6 +45,7 @@ pub fn run(cmd: WorldCommand, out: Out) -> Result<(), CliError> {
         WorldCommand::Eval(a) => eval::eval(a, out),
         WorldCommand::Bench(a) => eval::bench(a, out),
         WorldCommand::Rollout(a) => rollout::rollout(a, out),
+        WorldCommand::Plan(a) => plan::plan(a, out),
         WorldCommand::Export(a) => export::export(a, out),
         WorldCommand::Inspect(a) => export::inspect(a, out),
     }

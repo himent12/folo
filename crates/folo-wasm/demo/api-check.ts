@@ -15,8 +15,14 @@ import init, {
   type FoloTrackedBox,
   type FoloTrackerInfo,
   type FoloTtaDetectOptions,
+  type WorldActionValue,
   type WorldInfo,
   type WorldLoadOptions,
+  type WorldNoiseMode,
+  type WorldPlanAndStepJsResult,
+  type WorldPlanOptions,
+  type WorldPlanResult,
+  type WorldPlanStrategy,
   type WorldStepJsResult,
   type WorldStepOptions,
 } from "../../../web/public/folo-wasm/folo_wasm.js";
@@ -127,6 +133,34 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const ws1: WorldStepJsResult = await world.step(1, stepOpts);
   const ws2: WorldStepJsResult = await world.step([0.25, -0.5]);
   const ws3: WorldStepJsResult = await world.step(new Float32Array([0.1, 0.2]));
+  const planStrategy: WorldPlanStrategy = "beam";
+  const noiseMode: WorldNoiseMode = "shared";
+  const planOpts: WorldPlanOptions = {
+    strategy: planStrategy,
+    horizon: 3,
+    branches: 8,
+    beamWidth: 2,
+    iterations: 2,
+    elites: 2,
+    temperature: 1.0,
+    discount: 0.99,
+    terminalPenalty: 0.5,
+    survivalWeighting: true,
+    warmStart: true,
+    actionRepeat: 1,
+    initStd: 0.5,
+    minStd: 0.05,
+    momentum: 0.25,
+    noiseMode,
+    seed: 7,
+    solver: "euler",
+    denoiseSteps: 1,
+    cfgScale: 1.0,
+  };
+  const planRes: WorldPlanResult = await world.plan(planOpts);
+  const planAct: WorldActionValue = planRes.action;
+  const planStep: WorldPlanAndStepJsResult = await world.planAndStep({ strategy: "cem", horizon: 2 }, stepOpts);
+  world.resetPlanner();
   world.restore(snap);
   world.dropSnapshot(snap);
   world.free();
@@ -142,6 +176,8 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + precision.length + (why ?? "").length + family.length + headMode.length
     + (hasO2o ? 1 : 0) + (hasIouHead ? 1 : 0) + firstTrackId + cfg.trackBuffer + tinfo.frameId
     + worldBackend.length + worldInfo.params + (isLatent ? 1 : 0) + memCh + envInit.length
-    + ws1.rgba.length + ws2.step + (ws3.realRgba?.length ?? 0) + (hasWebGpu() ? 1 : 0) + version().length
+    + ws1.rgba.length + ws2.step + (ws3.realRgba?.length ?? 0) + planRes.branchesEvaluated
+    + (typeof planAct === "number" ? planAct : planAct.length) + planStep.plan.planningMs
+    + planStep.step.rgba.length + (hasWebGpu() ? 1 : 0) + version().length
     + (a.backend === "cpu" ? 0 : 1);
 }
