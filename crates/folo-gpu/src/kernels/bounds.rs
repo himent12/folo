@@ -69,8 +69,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "arg_reduce_rows" => spec.get_u32("MODE", 0) <= 2,
         "reduce_var_rows" => super::reduce::var_rows_fits(spec),
         "muon_gemm" => super::muon::gemm_fits(spec),
-        "philox_rng" | "norm_bwd_param" | "gn_bwd_param" => {
+        "philox_rng" | "norm_bwd_param" | "norm_adaln_bwd_ac1" | "gn_bwd_param" => {
             matches!(spec.get("MODE"), Some(SpecVal::U32(0 | 1)))
+        }
+        "norm_adaln_bwd_mod" | "norm_adaln_bwd_wb" | "swiglu_bwd" => {
+            matches!(spec.get("MODE"), Some(SpecVal::U32(1..=3)))
         }
         "gn_fwd" => matches!(spec.get("ACT"), None | Some(SpecVal::U32(0..=2))),
         "gn_film_fwd" | "gn_film_bwd_dx" => matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2))),
@@ -144,6 +147,34 @@ mod tests {
             ("norm_bwd_dx", sp!(RMS = true, HAS_W = true, VEC4 = true, CACHE = true)),
             ("norm_bwd_dwb", sp!(RMS = false, VEC4 = true)),
             ("norm_bwd_param", sp!(RMS = true, VEC4 = false, MODE = 0)),
+            (
+                "norm_adaln_fwd",
+                sp!(
+                    HAS_W = false,
+                    HAS_B = false,
+                    HAS_SC = true,
+                    HAS_SH = true,
+                    VEC4 = true,
+                    CACHE = true,
+                    SC_F16 = true,
+                    SH_F16 = true,
+                    f16,
+                    sg
+                ),
+            ),
+            (
+                "norm_adaln_bwd_dx",
+                sp!(HAS_W = false, HAS_SC = true, VEC4 = true, CACHE = true, SC_F16 = true, f16, sg),
+            ),
+            ("norm_adaln_bwd_ac", sp!(VEC4 = true, f16)),
+            ("norm_adaln_bwd_ac1", sp!(VEC4 = false, MODE = 1)),
+            ("norm_adaln_bwd_mod", sp!(MODE = 3, HAS_W = true, HAS_B = true, VEC4 = true)),
+            ("norm_adaln_bwd_wb", sp!(MODE = 3, HAS_SC = true, VEC4 = true, SC_F16 = true, f16)),
+            ("swiglu_fwd", sp!(STRIDED = false, VEC4 = true, f16)),
+            ("swiglu_fwd", sp!(STRIDED = true, VEC4 = false)),
+            ("swiglu_bwd", sp!(MODE = 3, STRIDED = true, VEC4 = true, f16)),
+            ("swiglu_split_fwd", sp!(VEC4 = true, f16)),
+            ("swiglu_split_bwd", sp!(VEC4 = false)),
             (
                 "gn_fwd",
                 sp!(
@@ -371,6 +402,14 @@ mod tests {
             ("norm_bwd_param", sp!()),
             ("norm_bwd_param", sp!(MODE = true)),
             ("norm_bwd_param", sp!(MODE = 2)),
+            ("norm_adaln_bwd_ac1", sp!()),
+            ("norm_adaln_bwd_ac1", sp!(MODE = 2)),
+            ("norm_adaln_bwd_mod", sp!(MODE = 0)),
+            ("norm_adaln_bwd_mod", sp!(MODE = 4)),
+            ("norm_adaln_bwd_wb", sp!(MODE = 0)),
+            ("norm_adaln_bwd_wb", sp!(MODE = 4)),
+            ("swiglu_bwd", sp!(MODE = 0)),
+            ("swiglu_bwd", sp!(MODE = 4)),
             ("gn_bwd_param", sp!()),
             ("gn_bwd_param", sp!(MODE = true)),
             ("gn_bwd_param", sp!(MODE = 2)),

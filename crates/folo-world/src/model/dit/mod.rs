@@ -377,8 +377,8 @@ impl WorldModel for DiTWorldModel {
         }
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
-        let h_final = self.final_norm.forward(&tokens)?;
-        let h_final = self.final_film.modulate_3d(&h_final, &cond)?;
+        let (final_scale, final_shift) = self.final_film.project(&cond)?;
+        let h_final = self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?;
         let (reward, done_logits) = match &self.reward_done_head {
             Some(head) => {
                 let (r, d_out) = head.forward(&h_final, &cond)?;

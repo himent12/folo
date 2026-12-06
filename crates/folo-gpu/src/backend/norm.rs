@@ -11,7 +11,7 @@ use super::storage::Dense;
 use crate::kernels::{group_norm, layer_norm, norm, pool_grad, reduce, softmax_bwd};
 use crate::profile;
 
-fn check_norm_float(backend: &GpuBackend, v: &View<'_>, op: &'static str) -> Result<CoreDType> {
+pub(super) fn check_norm_float(backend: &GpuBackend, v: &View<'_>, op: &'static str) -> Result<CoreDType> {
     let dtype = v.storage.dtype();
     if dtype != CoreDType::F32 && !(dtype == CoreDType::F16 && backend.computes_f16()) {
         return Err(Error::UnsupportedDType { op, dtype });
@@ -45,7 +45,7 @@ fn check_norm_param(
     Ok(())
 }
 
-fn check_norm_views(
+pub(super) fn check_norm_views(
     backend: &GpuBackend,
     x: &View<'_>,
     params: &[Option<&View<'_>>],
@@ -151,7 +151,7 @@ fn check_group_norm_views(
     Ok((n, c, hw, dtype))
 }
 
-fn dense_param<'a>(
+pub(super) fn dense_param<'a>(
     dense: &'a Option<Dense<'a>>,
     view: &Option<View<'_>>,
 ) -> Option<(&'a wgpu::Buffer, crate::DType)> {
