@@ -325,4 +325,44 @@ fn async_gpu_driver_matches_cpu_world_planner_and_enforces_txn_guards() {
     .unwrap_err();
     assert!(bad_step.contains("denoiseSteps"), "{bad_step}");
     assert_eq!(rt.inner.borrow().engine.state().step, 0);
+
+    // Oversized browser options reject cleanly before allocating trajectory workspaces.
+    for huge in [
+        WorldPlanOptions { horizon: Some(1_000_000_000), ..Default::default() },
+        WorldPlanOptions { branches: Some(1_000_000_000), ..Default::default() },
+        WorldPlanOptions { beam_width: Some(1_000_000_000), ..Default::default() },
+        WorldPlanOptions {
+            strategy: Some(WorldPlanStrategy::Beam),
+            beam_width: Some(2000),
+            ..Default::default()
+        },
+    ] {
+        assert!(pollster::block_on(rt.plan(huge.clone())).is_err(), "expected cap error for {huge:?}");
+    }
+
+    // `reset_planner()` bumps `planner_reset_epoch` even when `inner.planner` is currently checked out.
+    let ep_before = rt.inner.borrow().planner_reset_epoch;
+    let saved_planner = rt.inner.borrow_mut().planner.take();
+    rt.reset_planner();
+    assert_eq!(rt.inner.borrow().planner_reset_epoch, ep_before.wrapping_add(1));
+    rt.inner.borrow_mut().planner = saved_planner;
+}
+
+#[test]
+fn async_accumulator_preserves_f64_survival_on_saturated_done_logits() {
+    // Logits [0.0, 20.0] produce P(done) ≈ 1 - 2.0611536e-9 (which rounds to 1.0 in f32),
+    // yet native folo_world retains P(alive) = e^-20 / (1 + e^-20) ≈ 2.0611536e-9 in f64.
+    let (d0, a0) = super::planner::decode_done_alive_probs_f64(0.0, 20.0).unwrap();
+    let (d1, a1) = super::planner::decode_done_alive_probs_f64(0.0, 25.0).unwrap();
+    assert!(a0 > 2.0e-9 && a0 < 2.1e-9, "unexpected p_alive for [0, 20]: {a0}");
+    assert!(a1 > 1.3e-11 && a1 < 1.5e-11, "unexpected p_alive for [0, 25]: {a1}");
+
+    let mut acc = super::planner::AsyncTrajectoryAccumulator::new(2, 1.0, 0.0, true);
+    // Step 0: both branches get 0 reward and saturated done logits.
+    acc.accumulate_f64_probs(0, &[0.0, 0.0], &[d0, d1], &[a0, a1]).unwrap();
+    // Step 1: both branches get a huge reward; branch 0 has higher survival so must strictly win.
+    acc.accumulate_f64_probs(1, &[1e10, 1e10], &[0.0, 0.0], &[1.0, 1.0]).unwrap();
+    let rets = acc.returns_f64();
+    assert!(rets[0] > 20.0 && rets[0] < 21.0, "expected ~20.61 return, got {}", rets[0]);
+    assert!(rets[0] > rets[1], "branch 0 ({}) must beat branch 1 ({})", rets[0], rets[1]);
 }

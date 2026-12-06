@@ -1,9 +1,9 @@
 //! Non-blocking WebGPU-safe async MPC planner driver over [`BatchedWorldEngine`] using
-//! [`folo_gpu::download_many_async`] and [`folo_world::TrajectoryAccumulator::accumulate_values`].
+//! [`folo_gpu::download_many_async`] and full-precision `f64` survival-weighted trajectory accumulation.
 //!
 //! Dispatches `Exhaustive` locally and delegates `BeamSearch` to [`super::beam_async`] and
-//! `Cem`/`Mppi` to [`super::sampling_async`], mirroring [`folo_world::WorldPlanner`] across all
-//! four strategies without ever issuing a blocking GPU→CPU readback on `wasm32`.
+//! `Cem`/`Mppi` to [`super::sampling_async`], mirroring [`folo_world::WorldPlanner`] bit-for-bit across
+//! all four strategies without ever issuing a blocking GPU→CPU readback on `wasm32`.
 
 use std::cmp::Ordering;
 
@@ -14,7 +14,7 @@ use folo_data::world::{Action, ActionSpace};
 use folo_gpu::GpuContext;
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutState, BatchedRolloutStep, PlanResult, PlannerConfig, PlannerKind,
-    RolloutState, SampleConfig, TrajectoryAccumulator, symexp_f32,
+    RolloutState, SampleConfig, symexp_f32,
 };
 
 use super::super::engine::BatchedWorldEngine;
@@ -65,6 +65,136 @@ impl AsyncWarmStart {
     }
 }
 
+/// Full-precision `f64` survival-weighted trajectory accumulator matching
+/// `folo_world::planner::scoring::TrajectoryAccumulator::accumulate_f64_probs` bit-for-bit,
+/// preserving exact small survival probabilities (e.g. logits `[0, 20]` -> `p_alive ≈ 2.06e-9`)
+/// without `f32` cancellation.
+pub(crate) struct AsyncTrajectoryAccumulator {
+    returns: Vec<f64>,
+    survivals: Vec<f64>,
+    discount: f64,
+    terminal_penalty: f64,
+    survival_weighting: bool,
+}
+
+impl AsyncTrajectoryAccumulator {
+    pub(crate) fn new(count: usize, discount: f32, terminal_penalty: f32, survival_weighting: bool) -> Self {
+        Self {
+            returns: vec![0.0; count],
+            survivals: vec![1.0; count],
+            discount: f64::from(discount),
+            terminal_penalty: f64::from(terminal_penalty),
+            survival_weighting,
+        }
+    }
+
+    pub(crate) fn from_initial(
+        returns: Vec<f64>,
+        survivals: Vec<f64>,
+        discount: f32,
+        terminal_penalty: f32,
+        survival_weighting: bool,
+    ) -> Result<Self, String> {
+        if returns.len() != survivals.len() {
+            return Err(format!(
+                "AsyncTrajectoryAccumulator::from_initial: returns len {} != survivals len {}",
+                returns.len(),
+                survivals.len()
+            ));
+        }
+        Ok(Self {
+            returns,
+            survivals,
+            discount: f64::from(discount),
+            terminal_penalty: f64::from(terminal_penalty),
+            survival_weighting,
+        })
+    }
+
+    pub(crate) fn accumulate_f64_probs(
+        &mut self,
+        rollout_step: usize,
+        rewards: &[f32],
+        done_probs: &[f64],
+        alive_probs: &[f64],
+    ) -> Result<(), String> {
+        let n = self.returns.len();
+        if rewards.len() != n || done_probs.len() != n || alive_probs.len() != n {
+            return Err(format!(
+                "plan: expected {n} rewards/done_probs/alive_probs, got {}, {}, {}",
+                rewards.len(),
+                done_probs.len(),
+                alive_probs.len()
+            ));
+        }
+        let gamma_t = self.discount.powf(rollout_step as f64);
+        let mut next_returns = Vec::with_capacity(n);
+        let mut next_survivals = Vec::with_capacity(n);
+        for b in 0..n {
+            let r = rewards[b];
+            let d_raw = done_probs[b];
+            let a_raw = alive_probs[b];
+            if !r.is_finite() || !d_raw.is_finite() || !a_raw.is_finite() {
+                return Err(format!(
+                    "plan: branch {b} step {rollout_step} produced non-finite reward ({r}) or done_prob ({d_raw})"
+                ));
+            }
+            let d = d_raw.clamp(0.0, 1.0);
+            let a = a_raw.clamp(0.0, 1.0);
+            let s = self.survivals[b];
+            let step_val = if self.survival_weighting {
+                s * f64::from(r) - self.terminal_penalty * s * d
+            } else {
+                f64::from(r) - self.terminal_penalty * d
+            };
+            let next_ret = self.returns[b] + gamma_t * step_val;
+            if !next_ret.is_finite() {
+                return Err(format!("plan: branch {b} step {rollout_step} return overflowed to non-finite"));
+            }
+            next_returns.push(next_ret);
+            next_survivals.push((s * a).clamp(0.0, 1.0));
+        }
+        self.returns = next_returns;
+        self.survivals = next_survivals;
+        Ok(())
+    }
+
+    pub(crate) fn returns_f64(&self) -> &[f64] {
+        &self.returns
+    }
+
+    pub(crate) fn survivals_f64(&self) -> &[f64] {
+        &self.survivals
+    }
+}
+
+/// Decode 2-class `[running, done]` logits directly to full-precision `f64` `(P(done), P(alive))`.
+#[inline]
+pub(crate) fn decode_done_alive_probs_f64(l0: f32, l1: f32) -> Result<(f64, f64), String> {
+    if !l0.is_finite() || !l1.is_finite() {
+        return Err(format!("plan: produced non-finite done logits ({l0}, {l1})"));
+    }
+    let diff = f64::from(l0) - f64::from(l1);
+    let (p_done, p_alive) = if diff >= 0.0 {
+        let e = (-diff).exp();
+        let denom = 1.0 + e;
+        (e / denom, 1.0 / denom)
+    } else {
+        let e = diff.exp();
+        let denom = 1.0 + e;
+        (1.0 / denom, e / denom)
+    };
+    Ok((p_done.clamp(0.0, 1.0), p_alive.clamp(0.0, 1.0)))
+}
+
+/// Snapshot of [`GpuAsyncPlanner`]'s warm-start state for transactional rollback in `plan_and_step`.
+#[derive(Debug, Clone)]
+pub(crate) struct GpuWarmSnapshot {
+    warm_start: Option<AsyncWarmStart>,
+    warm_start_pending_shift: bool,
+    plan_step: u64,
+}
+
 /// Async WebGPU-safe counterpart of [`folo_world::WorldPlanner`] backed by [`BatchedWorldEngine`].
 pub(crate) struct GpuAsyncPlanner {
     engine: BatchedWorldEngine,
@@ -112,6 +242,20 @@ impl GpuAsyncPlanner {
         self.warm_start = None;
         self.warm_start_pending_shift = false;
         self.plan_step = 0;
+    }
+
+    pub(crate) fn snapshot_warm_start(&self) -> GpuWarmSnapshot {
+        GpuWarmSnapshot {
+            warm_start: self.warm_start.clone(),
+            warm_start_pending_shift: self.warm_start_pending_shift,
+            plan_step: self.plan_step,
+        }
+    }
+
+    pub(crate) fn restore_warm_start(&mut self, snap: GpuWarmSnapshot) {
+        self.warm_start = snap.warm_start;
+        self.warm_start_pending_shift = snap.warm_start_pending_shift;
+        self.plan_step = snap.plan_step;
     }
 
     /// Execute one transactional async MPC planning call from `state`.
@@ -271,7 +415,7 @@ pub(super) fn prepare_step_score_tensors(
 }
 
 pub(super) async fn download_and_accumulate_steps(
-    acc: &mut TrajectoryAccumulator,
+    acc: &mut AsyncTrajectoryAccumulator,
     specs: &[StepScoreDownloadSpec],
     tensors: Vec<Tensor>,
     gpu: Option<&GpuContext>,
@@ -307,30 +451,23 @@ pub(super) async fn download_and_accumulate_steps(
             }
             None => vec![0.0; n],
         };
-        let done_probs = match spec.done_idx {
+        let (done_probs_f64, alive_probs_f64) = match spec.done_idx {
             Some(idx) => {
                 let vals = downloaded[idx].to_vec::<f32>().map_err(err)?;
-                let mut out = Vec::with_capacity(n);
+                let mut dones = Vec::with_capacity(n);
+                let mut alives = Vec::with_capacity(n);
                 for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-                    if !l0.is_finite() || !l1.is_finite() {
-                        return Err(format!(
-                            "plan: branch {branch} produced non-finite done logits ({l0}, {l1})"
-                        ));
-                    }
-                    let diff = f64::from(l0) - f64::from(l1);
-                    let p_done = if diff >= 0.0 {
-                        let e = (-diff).exp();
-                        e / (1.0 + e)
-                    } else {
-                        1.0 / (1.0 + diff.exp())
-                    };
-                    out.push((p_done as f32).clamp(0.0, 1.0));
+                    let (p_done, p_alive) = decode_done_alive_probs_f64(l0, l1).map_err(|_| {
+                        format!("plan: branch {branch} produced non-finite done logits ({l0}, {l1})")
+                    })?;
+                    dones.push(p_done);
+                    alives.push(p_alive);
                 }
-                out
+                (dones, alives)
             }
-            None => vec![0.0; n],
+            None => (vec![0.0; n], vec![1.0; n]),
         };
-        acc.accumulate_values(spec.rollout_step, &rewards, &done_probs).map_err(err)?;
+        acc.accumulate_f64_probs(spec.rollout_step, &rewards, &done_probs_f64, &alive_probs_f64)?;
     }
     Ok(())
 }
@@ -387,7 +524,7 @@ pub(super) async fn evaluate_trajectories_async(
             }
         }
 
-        let mut acc = TrajectoryAccumulator::new(
+        let mut acc = AsyncTrajectoryAccumulator::new(
             chunk_len,
             config.discount,
             config.terminal_penalty,

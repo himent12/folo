@@ -349,6 +349,16 @@ pub struct WorldPlanOptions {
     pub cfg_scale: Option<f32>,
 }
 
+/// Maximum browser MPC planning horizon (`H <= 256`) so malicious/mistyped options reject cleanly
+/// before allocating trajectory buffers on `wasm32`.
+pub const MAX_WORLD_PLAN_HORIZON: usize = 256;
+/// Maximum browser MPC candidate/branch count (`<= 4096`) to bound GPU/WASM workspace allocations.
+pub const MAX_WORLD_PLAN_BRANCHES: usize = 4096;
+/// Maximum browser MPC optimization iterations (`<= 256`).
+pub const MAX_WORLD_PLAN_ITERATIONS: usize = 256;
+/// Maximum browser MPC action repeat (`<= 64`).
+pub const MAX_WORLD_PLAN_ACTION_REPEAT: usize = 64;
+
 impl WorldPlanOptions {
     /// Resolve and strictly validate [`WorldPlanOptions`] against `action_space` and `base_sample`.
     pub fn resolve(
@@ -362,11 +372,19 @@ impl WorldPlanOptions {
         let defaults = PlannerConfig::default();
 
         let horizon = self.horizon.unwrap_or(defaults.horizon);
+        if horizon == 0 || horizon > MAX_WORLD_PLAN_HORIZON {
+            return Err(format!("plan: horizon must be in 1..={MAX_WORLD_PLAN_HORIZON}, got {horizon}"));
+        }
         let discount = self.discount.unwrap_or(defaults.discount);
         let terminal_penalty = self.terminal_penalty.unwrap_or(defaults.terminal_penalty);
         let survival_weighting = self.survival_weighting.unwrap_or(defaults.survival_weighting);
         let warm_start = self.warm_start.unwrap_or(defaults.warm_start);
         let action_repeat = self.action_repeat.unwrap_or(defaults.action_repeat);
+        if action_repeat == 0 || action_repeat > MAX_WORLD_PLAN_ACTION_REPEAT {
+            return Err(format!(
+                "plan: actionRepeat must be in 1..={MAX_WORLD_PLAN_ACTION_REPEAT}, got {action_repeat}"
+            ));
+        }
         let noise_mode = self.noise_mode.map_or(defaults.noise_mode, WorldNoiseMode::to_batched_noise_mode);
         let seed = self.seed.unwrap_or(default_seed);
         let init_std = self.init_std.unwrap_or(defaults.init_std);
@@ -377,17 +395,25 @@ impl WorldPlanOptions {
         let momentum = self.momentum.unwrap_or(defaults.momentum);
         let temperature = self.temperature.unwrap_or(defaults.temperature);
 
-        if let Some(0) = self.branches {
-            return Err("plan: branches must be >= 1, got 0".into());
+        if let Some(b) = self.branches
+            && (b == 0 || b > MAX_WORLD_PLAN_BRANCHES)
+        {
+            return Err(format!("plan: branches must be in 1..={MAX_WORLD_PLAN_BRANCHES}, got {b}"));
         }
-        if let Some(0) = self.beam_width {
-            return Err("plan: beamWidth must be >= 1, got 0".into());
+        if let Some(w) = self.beam_width
+            && (w == 0 || w > MAX_WORLD_PLAN_BRANCHES)
+        {
+            return Err(format!("plan: beamWidth must be in 1..={MAX_WORLD_PLAN_BRANCHES}, got {w}"));
         }
-        if let Some(0) = self.iterations {
-            return Err("plan: iterations must be >= 1, got 0".into());
+        if let Some(i) = self.iterations
+            && (i == 0 || i > MAX_WORLD_PLAN_ITERATIONS)
+        {
+            return Err(format!("plan: iterations must be in 1..={MAX_WORLD_PLAN_ITERATIONS}, got {i}"));
         }
-        if let Some(0) = self.elites {
-            return Err("plan: elites must be >= 1, got 0".into());
+        if let Some(e) = self.elites
+            && (e == 0 || e > MAX_WORLD_PLAN_BRANCHES)
+        {
+            return Err(format!("plan: elites must be in 1..={MAX_WORLD_PLAN_BRANCHES}, got {e}"));
         }
 
         let max_branches = match (kind, self.branches) {
@@ -446,6 +472,19 @@ impl WorldPlanOptions {
             temperature,
         };
         cfg.validate(action_space).map_err(|e| e.to_string())?;
+        if kind == PlannerKind::BeamSearch {
+            let k = match action_space {
+                ActionSpace::Discrete { names } => names.len(),
+                ActionSpace::Continuous { .. } => cfg.continuous_branch_factor,
+            };
+            let expanded = cfg.beam_width.saturating_mul(k);
+            if expanded > MAX_WORLD_PLAN_BRANCHES {
+                return Err(format!(
+                    "plan: beamWidth ({}) * branchFactor ({k}) = {expanded} exceeds browser cap ({MAX_WORLD_PLAN_BRANCHES})",
+                    cfg.beam_width
+                ));
+            }
+        }
 
         let sample_opts = WorldStepOptions {
             solver: self.solver,

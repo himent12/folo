@@ -124,7 +124,7 @@ pub(super) fn plan(args: WorldPlanArgs, out: Out) -> Result<(), CliError> {
 
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(args.cfg);
+    let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(args.cfg as f32);
 
     let vae = match (meta.model.latent_space, args.vae.as_deref()) {
         (true, None) => {
@@ -202,6 +202,7 @@ pub(super) fn plan(args: WorldPlanArgs, out: Out) -> Result<(), CliError> {
     emit_summary(
         &args,
         &meta,
+        &action_space,
         device,
         solver,
         denoise_steps,
@@ -240,26 +241,34 @@ fn validate_plan_args(args: &WorldPlanArgs) -> Result<(), CliError> {
     if let Some(d) = args.denoise_steps {
         check_pos("--denoise-steps", d)?;
     }
-    if !bounds::POSITIVE_FLOAT.contains_f64(f64::from(args.temperature)) {
+    if !bounds::POSITIVE_FLOAT.contains_f64(args.temperature)
+        || (args.temperature as f32) <= 0.0
+        || !(args.temperature as f32).is_finite()
+    {
         return Err(invalid_config(format!(
-            "--temperature must be finite and > 0, got {}",
+            "--temperature must be finite and > 0 in f32, got {}",
             args.temperature
         )));
     }
-    if !bounds::WORLD_DISCOUNT.contains_f64(f64::from(args.discount)) {
+    if !bounds::WORLD_DISCOUNT.contains_f64(args.discount)
+        || (args.discount as f32) <= 0.0
+        || (args.discount as f32) > 1.0
+    {
         return Err(invalid_config(format!(
             "--discount must be finite and in (0, 1], got {}",
             args.discount
         )));
     }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.terminal_penalty)) {
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(args.terminal_penalty)
+        || !(args.terminal_penalty as f32).is_finite()
+    {
         return Err(invalid_config(format!(
-            "--terminal-penalty must be finite and >= 0, got {}",
+            "--terminal-penalty must be finite and >= 0 in f32, got {}",
             args.terminal_penalty
         )));
     }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.cfg)) {
-        return Err(invalid_config(format!("--cfg must be finite and >= 0, got {}", args.cfg)));
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(args.cfg) || !(args.cfg as f32).is_finite() {
+        return Err(invalid_config(format!("--cfg must be finite and >= 0 in f32, got {}", args.cfg)));
     }
     Ok(())
 }
@@ -407,8 +416,8 @@ pub(crate) fn build_planner_config(
     let cfg = PlannerConfig {
         kind,
         horizon: args.horizon,
-        discount: args.discount,
-        terminal_penalty: args.terminal_penalty,
+        discount: args.discount as f32,
+        terminal_penalty: args.terminal_penalty as f32,
         warm_start: !args.no_warm_start,
         seed: args.seed,
         action_repeat: args.action_repeat,
@@ -418,7 +427,7 @@ pub(crate) fn build_planner_config(
         num_samples,
         num_elites,
         iterations,
-        temperature: args.temperature,
+        temperature: args.temperature as f32,
         ..defaults
     };
     cfg.validate(action_space).map_err(|e| world_error("world plan", e))?;
@@ -474,8 +483,9 @@ fn run_plan_workload<W: WorldModel + 'static>(
             let mut ep_ret = 0.0f64;
             let mut ep_plan_ms = 0.0f64;
             let mut ep_steps = 0usize;
+            let mut ep_decisions = 0usize;
 
-            for _ in 0..args.steps {
+            while ep_steps < args.steps {
                 let t0 = Instant::now();
                 let res = planner
                     .plan_from_context_frames_with_actions(&ctx_frames, &ctx_actions)
@@ -483,6 +493,7 @@ fn run_plan_workload<W: WorldModel + 'static>(
                 let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
                 total_decisions += 1;
+                ep_decisions += 1;
                 total_planning_ms += plan_ms;
                 ep_plan_ms += plan_ms;
                 total_expected_return += f64::from(res.expected_return);
@@ -490,19 +501,27 @@ fn run_plan_workload<W: WorldModel + 'static>(
                 total_branches = total_branches.saturating_add(res.branches_evaluated);
                 total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
 
-                let st = env.step(&res.best_action);
-                ep_ret += f64::from(st.reward);
-                ep_steps += 1;
+                let mut terminated = false;
+                let repeat_budget = args.action_repeat.min(args.steps - ep_steps);
+                for _ in 0..repeat_budget {
+                    let st = env.step(&res.best_action);
+                    ep_ret += f64::from(st.reward);
+                    ep_steps += 1;
 
-                ctx_frames.push(fit_frame(st.frame, target_size));
-                ctx_actions.push(res.best_action);
-                while ctx_frames.len() > ctx_len {
-                    ctx_frames.remove(0);
+                    ctx_frames.push(fit_frame(st.frame, target_size));
+                    ctx_actions.push(res.best_action.clone());
+                    while ctx_frames.len() > ctx_len {
+                        ctx_frames.remove(0);
+                    }
+                    while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
+                        ctx_actions.remove(0);
+                    }
+                    if st.done.is_done() {
+                        terminated = true;
+                        break;
+                    }
                 }
-                while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
-                    ctx_actions.remove(0);
-                }
-                if st.done.is_done() {
+                if terminated {
                     break;
                 }
             }
@@ -513,11 +532,21 @@ fn run_plan_workload<W: WorldModel + 'static>(
                 let _ = rand_env.reset(ep_seed);
                 let mut r_rng = Rng::seed(mix_seed(&[args.seed, ep as u64, 0x5241_4E44]));
                 let mut r_ret = 0.0f64;
-                for _ in 0..args.steps {
+                let mut r_steps = 0usize;
+                while r_steps < args.steps {
                     let act = sample_uniform_action(action_space, &mut r_rng);
-                    let st = rand_env.step(&act);
-                    r_ret += f64::from(st.reward);
-                    if st.done.is_done() {
+                    let mut terminated = false;
+                    let repeat_budget = args.action_repeat.min(args.steps - r_steps);
+                    for _ in 0..repeat_budget {
+                        let st = rand_env.step(&act);
+                        r_ret += f64::from(st.reward);
+                        r_steps += 1;
+                        if st.done.is_done() {
+                            terminated = true;
+                            break;
+                        }
+                    }
+                    if terminated {
                         break;
                     }
                 }
@@ -529,16 +558,19 @@ fn run_plan_workload<W: WorldModel + 'static>(
 
             episode_returns.push(ep_ret);
             episode_steps.push(ep_steps);
-            out.record(&json!({
+            let mut ep_rec = json!({
                 "event": "episode",
                 "episode": ep,
                 "seed": ep_seed,
                 "steps": ep_steps,
+                "decisions": ep_decisions,
                 "return": ep_ret,
-                "mean_planning_ms": if ep_steps > 0 { ep_plan_ms / ep_steps as f64 } else { 0.0 },
+                "mean_planning_ms": if ep_decisions > 0 { ep_plan_ms / ep_decisions as f64 } else { 0.0 },
                 "random_return": rand_ret,
                 "return_gain": rand_ret.map(|r| ep_ret - r),
-            }));
+            });
+            folo_api::json::clean_floats(&mut ep_rec);
+            out.record(&ep_rec);
         }
     } else {
         let mut rollout_engine =
@@ -563,8 +595,9 @@ fn run_plan_workload<W: WorldModel + 'static>(
             let mut ep_ret = 0.0f64;
             let mut ep_plan_ms = 0.0f64;
             let mut ep_steps = 0usize;
+            let mut ep_decisions = 0usize;
 
-            for _ in 0..args.steps {
+            while ep_steps < args.steps {
                 let t0 = Instant::now();
                 let res = planner
                     .plan_from_state(rollout_engine.state())
@@ -572,6 +605,7 @@ fn run_plan_workload<W: WorldModel + 'static>(
                 let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
                 total_decisions += 1;
+                ep_decisions += 1;
                 total_planning_ms += plan_ms;
                 ep_plan_ms += plan_ms;
                 total_expected_return += f64::from(res.expected_return);
@@ -579,12 +613,21 @@ fn run_plan_workload<W: WorldModel + 'static>(
                 total_branches = total_branches.saturating_add(res.branches_evaluated);
                 total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
 
-                let st = rollout_engine.step(&res.best_action).map_err(|e| world_error("world plan", e))?;
-                let rew = st.reward().map_err(|e| world_error("world plan", e))?.unwrap_or(0.0);
-                let done = st.done().map_err(|e| world_error("world plan", e))?;
-                ep_ret += f64::from(rew);
-                ep_steps += 1;
-                if matches!(done, Some(DoneFlag::Terminated | DoneFlag::Truncated)) {
+                let mut terminated = false;
+                let repeat_budget = args.action_repeat.min(args.steps - ep_steps);
+                for _ in 0..repeat_budget {
+                    let st =
+                        rollout_engine.step(&res.best_action).map_err(|e| world_error("world plan", e))?;
+                    let rew = st.reward().map_err(|e| world_error("world plan", e))?.unwrap_or(0.0);
+                    let done = st.done().map_err(|e| world_error("world plan", e))?;
+                    ep_ret += f64::from(rew);
+                    ep_steps += 1;
+                    if matches!(done, Some(DoneFlag::Terminated | DoneFlag::Truncated)) {
+                        terminated = true;
+                        break;
+                    }
+                }
+                if terminated {
                     break;
                 }
             }
@@ -593,13 +636,23 @@ fn run_plan_workload<W: WorldModel + 'static>(
                 rollout_engine.restore_state(init_state).map_err(|e| world_error("world plan", e))?;
                 let mut r_rng = Rng::seed(mix_seed(&[args.seed, ep as u64, 0x5241_4E44]));
                 let mut r_ret = 0.0f64;
-                for _ in 0..args.steps {
+                let mut r_steps = 0usize;
+                while r_steps < args.steps {
                     let act = sample_uniform_action(action_space, &mut r_rng);
-                    let st = rollout_engine.step(&act).map_err(|e| world_error("world plan", e))?;
-                    let rew = st.reward().map_err(|e| world_error("world plan", e))?.unwrap_or(0.0);
-                    let done = st.done().map_err(|e| world_error("world plan", e))?;
-                    r_ret += f64::from(rew);
-                    if matches!(done, Some(DoneFlag::Terminated | DoneFlag::Truncated)) {
+                    let mut terminated = false;
+                    let repeat_budget = args.action_repeat.min(args.steps - r_steps);
+                    for _ in 0..repeat_budget {
+                        let st = rollout_engine.step(&act).map_err(|e| world_error("world plan", e))?;
+                        let rew = st.reward().map_err(|e| world_error("world plan", e))?.unwrap_or(0.0);
+                        let done = st.done().map_err(|e| world_error("world plan", e))?;
+                        r_ret += f64::from(rew);
+                        r_steps += 1;
+                        if matches!(done, Some(DoneFlag::Terminated | DoneFlag::Truncated)) {
+                            terminated = true;
+                            break;
+                        }
+                    }
+                    if terminated {
                         break;
                     }
                 }
@@ -611,16 +664,19 @@ fn run_plan_workload<W: WorldModel + 'static>(
 
             episode_returns.push(ep_ret);
             episode_steps.push(ep_steps);
-            out.record(&json!({
+            let mut ep_rec = json!({
                 "event": "episode",
                 "episode": ep,
                 "seed": ep_seed,
                 "steps": ep_steps,
+                "decisions": ep_decisions,
                 "return": ep_ret,
-                "mean_planning_ms": if ep_steps > 0 { ep_plan_ms / ep_steps as f64 } else { 0.0 },
+                "mean_planning_ms": if ep_decisions > 0 { ep_plan_ms / ep_decisions as f64 } else { 0.0 },
                 "random_return": rand_ret,
                 "return_gain": rand_ret.map(|r| ep_ret - r),
-            }));
+            });
+            folo_api::json::clean_floats(&mut ep_rec);
+            out.record(&ep_rec);
         }
     }
 
@@ -642,6 +698,7 @@ fn run_plan_workload<W: WorldModel + 'static>(
 fn emit_summary(
     args: &WorldPlanArgs,
     meta: &WorldWeightsMeta,
+    action_space: &ActionSpace,
     device: Device,
     solver: folo_world::OdeSolver,
     denoise_steps: usize,
@@ -681,10 +738,18 @@ fn emit_summary(
         "denoise_steps": denoise_steps,
         "planner": s.planner_name,
         "horizon": planner_cfg.horizon,
+        "action_repeat": planner_cfg.action_repeat,
         "branches": match planner_cfg.kind {
             PlannerKind::Exhaustive => planner_cfg.max_branches,
-            PlannerKind::BeamSearch => planner_cfg.beam_width,
+            PlannerKind::BeamSearch => match action_space {
+                ActionSpace::Discrete { names } => planner_cfg.beam_width.saturating_mul(names.len()),
+                ActionSpace::Continuous { .. } => planner_cfg.continuous_branch_factor,
+            },
             PlannerKind::Cem | PlannerKind::Mppi => planner_cfg.num_samples,
+        },
+        "branch_factor": match action_space {
+            ActionSpace::Discrete { names } => names.len(),
+            ActionSpace::Continuous { .. } => planner_cfg.continuous_branch_factor,
         },
         "beam_width": planner_cfg.beam_width,
         "iterations": planner_cfg.iterations,
@@ -873,10 +938,14 @@ mod tests {
             &["folo", "world", "plan", "--model", "w.folo", "--beam-width", "0"],
             &["folo", "world", "plan", "--model", "w.folo", "--iterations", "0"],
             &["folo", "world", "plan", "--model", "w.folo", "--discount", "0.0"],
+            &["folo", "world", "plan", "--model", "w.folo", "--discount", "1.00000001"],
             &["folo", "world", "plan", "--model", "w.folo", "--discount", "1.5"],
             &["folo", "world", "plan", "--model", "w.folo", "--temperature", "0.0"],
+            &["folo", "world", "plan", "--model", "w.folo", "--temperature", "1e-50"],
+            &["folo", "world", "plan", "--model", "w.folo", "--terminal-penalty=-1e-50"],
             &["folo", "world", "plan", "--model", "w.folo", "--terminal-penalty=-0.1"],
             &["folo", "world", "plan", "--model", "w.folo", "--cfg=-1.0"],
+            &["folo", "world", "plan", "--model", "w.folo", "--cfg", "1e39"],
         ] {
             let a = parse_plan(bad);
             assert!(validate_plan_args(&a).is_err(), "expected error for {bad:?}");

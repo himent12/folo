@@ -168,14 +168,17 @@ fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
     assert_eq!(frames_done["planner"], "cem");
     assert!(frames_done["random_mean_return"].is_f64());
 
-    // 5. Synthetic initial state (neither `--env` nor `--frames`) with `--planner mppi`.
+    // 5. Synthetic initial state (neither `--env` nor `--frames`) with `--planner mppi` and `--action-repeat 2`.
     let synth_done = cmd_ok(
         &["world", "plan", "--model", s(&model_path)],
-        "--planner mppi --horizon 2 --branches 4 --temperature 0.8 --steps 2 --episodes 1 --device cpu --seed 4",
+        "--planner mppi --horizon 2 --branches 4 --temperature 0.8 --action-repeat 2 --steps 4 --episodes 1 --compare-random --device cpu --seed 4",
     );
     assert_eq!(synth_done["event"], "done");
     assert_eq!(synth_done["source"], "synthetic");
     assert_eq!(synth_done["planner"], "mppi");
+    assert_eq!(synth_done["action_repeat"], 2);
+    assert!(synth_done["total_decisions"].as_u64().unwrap() <= 2);
+    assert!(synth_done["random_mean_return"].is_f64());
 }
 
 #[test]
@@ -284,6 +287,18 @@ fn world_plan_continuous_latent_and_error_paths() {
     cmd_err(
         &["world", "plan", "--model", s(&drive_model)],
         "--discount 0.0 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["world", "plan", "--model", s(&missing_model)],
+        "--discount 1.00000001 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["world", "plan", "--model", s(&missing_model)],
+        "--terminal-penalty=-1e-50 --device cpu",
         2,
         "invalid_config",
     );

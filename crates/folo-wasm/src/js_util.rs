@@ -145,7 +145,8 @@ fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serd
 }
 
 /// Reject JS `undefined` / function / symbol (or `toJSON() -> undefined`) values where silently dropping them
-/// would hide an invalid `perClassConf` entry or non-object `perClassConf` value.
+/// would hide an invalid `perClassConf` entry, a non-object `perClassConf` value, or a function/symbol
+/// passed to any top-level option.
 pub(crate) fn reject_omitted_js_field(
     parent_path: &str,
     name: &str,
@@ -156,6 +157,10 @@ pub(crate) fn reject_omitted_js_field(
     }
     if parent_path.is_empty() && name == "perClassConf" && !prop_is_undefined {
         return Err("invalid options: perClassConf must be an object mapping class IDs to thresholds".into());
+    }
+    if !prop_is_undefined {
+        let full = if parent_path.is_empty() { name.to_string() } else { format!("{parent_path}.{name}") };
+        return Err(format!("invalid options: {full} cannot be a function, symbol, or undefined toJSON()"));
     }
     Ok(())
 }
@@ -409,29 +414,22 @@ pub(crate) fn parse_world_step_options(v: Option<&JsValue>) -> Result<WorldStepO
 pub(crate) fn validate_world_plan_option_ranges(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    let check_pos_int = |key: &str| -> Result<(), String> {
+    let check_bounded_int = |key: &str, max: usize| -> Result<(), String> {
         if let Some(v) = map.get(key).filter(|v| !v.is_null())
             && let Some(f) = v.as_f64()
-            && (!f.is_finite() || f < 1.0 || f > u32::MAX as f64 || f.fract() != 0.0)
+            && (!f.is_finite() || f < 1.0 || f > max as f64 || f.fract() != 0.0)
         {
-            return Err(format!("invalid options: {key} must be a positive integer, got {f}"));
+            return Err(format!("invalid options: {key} must be an integer in 1..={max}, got {f}"));
         }
         Ok(())
     };
-    for key in [
-        "horizon",
-        "branches",
-        "numSamples",
-        "budget",
-        "beamWidth",
-        "iterations",
-        "elites",
-        "numElites",
-        "actionRepeat",
-        "denoiseSteps",
-    ] {
-        check_pos_int(key)?;
+    check_bounded_int("horizon", crate::world::MAX_WORLD_PLAN_HORIZON)?;
+    check_bounded_int("actionRepeat", crate::world::MAX_WORLD_PLAN_ACTION_REPEAT)?;
+    check_bounded_int("iterations", crate::world::MAX_WORLD_PLAN_ITERATIONS)?;
+    for key in ["branches", "numSamples", "budget", "beamWidth", "elites", "numElites"] {
+        check_bounded_int(key, crate::world::MAX_WORLD_PLAN_BRANCHES)?;
     }
+    check_bounded_int("denoiseSteps", u32::MAX as usize)?;
     if let Some(v) = map.get("seed").filter(|v| !v.is_null())
         && let Some(f) = v.as_f64()
         && (!f.is_finite() || f < 0.0 || f >= 18446744073709551616.0 || f.fract() != 0.0)
@@ -466,12 +464,11 @@ pub(crate) fn validate_world_plan_option_ranges(
             return Err(format!("invalid options: {key} must be finite and >= 0, got {f}"));
         }
     }
-    if let (Some(init), Some(min)) = (
-        map.get("initStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64()),
-        map.get("minStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64()),
-    ) && min > init
+    let eff_init = map.get("initStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64()).unwrap_or(0.5);
+    if let Some(min) = map.get("minStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64())
+        && min > eff_init
     {
-        return Err(format!("invalid options: minStd ({min}) must not exceed initStd ({init})"));
+        return Err(format!("invalid options: minStd ({min}) must not exceed initStd ({eff_init})"));
     }
     Ok(())
 }
@@ -667,6 +664,8 @@ mod tests {
         assert!(reject_omitted_js_field("perClassConf", "0", true).is_err());
         assert!(reject_omitted_js_field("perClassConf", "0", false).is_err());
         assert!(reject_omitted_js_field("", "conf", true).is_ok());
+        assert!(reject_omitted_js_field("", "horizon", true).is_ok());
+        assert!(reject_omitted_js_field("", "horizon", false).is_err());
     }
 
     #[test]
@@ -764,11 +763,16 @@ mod tests {
         }
         for bad in [
             r#"{"horizon":0}"#,
+            r#"{"horizon":1000000000}"#,
             r#"{"branches":0}"#,
+            r#"{"branches":1000000000}"#,
             r#"{"beamWidth":1.5}"#,
+            r#"{"beamWidth":100000}"#,
             r#"{"iterations":-1}"#,
+            r#"{"iterations":10000}"#,
             r#"{"elites":0}"#,
             r#"{"actionRepeat":0}"#,
+            r#"{"actionRepeat":100}"#,
             r#"{"seed":-1}"#,
             r#"{"discount":0.0}"#,
             r#"{"discount":1.00000001}"#,
@@ -778,6 +782,7 @@ mod tests {
             r#"{"temperature":0.0}"#,
             r#"{"temperature":1e39}"#,
             r#"{"initStd":0.1,"minStd":0.2}"#,
+            r#"{"minStd":0.50000001}"#,
             r#"{"terminalPenalty":-0.001}"#,
             r#"{"cfgScale":-1e-12}"#,
         ] {

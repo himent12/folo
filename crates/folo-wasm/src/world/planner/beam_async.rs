@@ -7,13 +7,12 @@ use folo_core::rng::Rng;
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_gpu::GpuContext;
-use folo_world::{
-    BatchedNoiseMode, BatchedRolloutState, PlanResult, PlannerConfig, RolloutState, TrajectoryAccumulator,
-};
+use folo_world::{BatchedNoiseMode, BatchedRolloutState, PlanResult, PlannerConfig, RolloutState};
 
 use super::super::engine::BatchedWorldEngine;
 use super::async_gpu::{
-    build_plan_result, cmp_desc_f64, download_and_accumulate_steps, midpoint_f32, prepare_step_score_tensors,
+    AsyncTrajectoryAccumulator, build_plan_result, cmp_desc_f64, download_and_accumulate_steps, midpoint_f32,
+    prepare_step_score_tensors,
 };
 use crate::detector::err;
 
@@ -125,14 +124,13 @@ async fn plan_beam_in_place_async(
             specs.push(prepare_step_score_tensors(&step, num_candidates, rollout_step, &mut tensors)?);
         }
 
-        let mut acc = TrajectoryAccumulator::from_initial(
+        let mut acc = AsyncTrajectoryAccumulator::from_initial(
             cand_returns,
             cand_survivals,
             config.discount,
             config.terminal_penalty,
             config.survival_weighting,
-        )
-        .map_err(err)?;
+        )?;
         download_and_accumulate_steps(&mut acc, &specs, tensors, gpu).await?;
 
         let rets = acc.returns_f64();
@@ -226,14 +224,13 @@ async fn plan_beam_chunked_async(
                     specs.push(prepare_step_score_tensors(&step, chunk_len, rollout_step, &mut tensors)?);
                 }
 
-                let mut acc = TrajectoryAccumulator::from_initial(
+                let mut acc = AsyncTrajectoryAccumulator::from_initial(
                     vec![beam.ret; chunk_len],
                     vec![beam.surv; chunk_len],
                     config.discount,
                     config.terminal_penalty,
                     config.survival_weighting,
-                )
-                .map_err(err)?;
+                )?;
                 download_and_accumulate_steps(&mut acc, &specs, tensors, gpu).await?;
 
                 let rets = acc.returns_f64();

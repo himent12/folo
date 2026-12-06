@@ -773,13 +773,13 @@ pub struct WorldPlanArgs {
     pub elites: Option<usize>,
     /// Softmax inverse-temperature for `--planner mppi` (> 0).
     #[arg(long, default_value_t = 1.0)]
-    pub temperature: f32,
+    pub temperature: f64,
     /// Per-step reward discount factor in (0, 1].
     #[arg(long, default_value_t = 0.99)]
-    pub discount: f32,
+    pub discount: f64,
     /// Non-negative penalty subtracted proportionally to predicted termination probability [>= 0].
     #[arg(long, default_value_t = 0.0)]
-    pub terminal_penalty: f32,
+    pub terminal_penalty: f64,
     /// Consecutive world-model transitions per planned macro-action [>= 1].
     #[arg(long, default_value_t = 1)]
     pub action_repeat: usize,
@@ -803,7 +803,7 @@ pub struct WorldPlanArgs {
     pub denoise_steps: Option<usize>,
     /// Classifier-free guidance scale [>= 0] (`1.0` disables CFG).
     #[arg(long, default_value_t = 1.0)]
-    pub cfg: f32,
+    pub cfg: f64,
     /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
     #[arg(long, default_value = "auto")]
     pub device: String,

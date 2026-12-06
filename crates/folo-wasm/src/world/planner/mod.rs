@@ -11,7 +11,9 @@ mod sampling_async;
 
 use folo_world::{FlowWorldModel, WorldPlanner};
 
-use self::async_gpu::GpuAsyncPlanner;
+#[cfg(test)]
+pub(super) use self::async_gpu::{AsyncTrajectoryAccumulator, decode_done_alive_probs_f64};
+use self::async_gpu::{GpuAsyncPlanner, GpuWarmSnapshot};
 use super::WorldRuntime;
 use super::engine::{CpuWorldPlanner, SharedWorldModel};
 use super::options::{WorldPlanAndStepOutput, WorldPlanOptions, WorldPlanResult, WorldStepOptions};
@@ -30,12 +32,32 @@ impl CachedPlanner {
             Self::Gpu(p) => p.reset_warm_start(),
         }
     }
+
+    fn snapshot_warm_start(&self) -> Option<GpuWarmSnapshot> {
+        match self {
+            Self::Cpu(_) => None,
+            Self::Gpu(p) => Some(p.snapshot_warm_start()),
+        }
+    }
+
+    fn restore_warm_start(&mut self, snap: Option<GpuWarmSnapshot>) {
+        match (self, snap) {
+            (Self::Gpu(p), Some(s)) => p.restore_warm_start(s),
+            (Self::Cpu(p), _) => p.reset_warm_start(),
+            (Self::Gpu(p), None) => p.reset_warm_start(),
+        }
+    }
 }
 
 impl WorldRuntime {
     /// Clear any cached MPC warm-start distribution and reset the planner step counter.
+    ///
+    /// Increments `planner_reset_epoch` so an in-flight WebGPU `plan()` call also clears its
+    /// warm-start upon completion rather than overwriting the reset.
     pub fn reset_planner(&self) {
-        if let Some(p) = self.inner.borrow_mut().planner.as_mut() {
+        let mut inner = self.inner.borrow_mut();
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
+        if let Some(p) = inner.planner.as_mut() {
             p.reset_warm_start();
         }
     }
@@ -63,8 +85,16 @@ impl WorldRuntime {
         opts: WorldPlanOptions,
         expected_gen: Option<u64>,
     ) -> Result<WorldPlanResult, String> {
+        self.plan_internal(opts, expected_gen).await.map(|(res, _, _)| res)
+    }
+
+    async fn plan_internal(
+        &self,
+        opts: WorldPlanOptions,
+        expected_gen: Option<u64>,
+    ) -> Result<(WorldPlanResult, Option<GpuWarmSnapshot>, u64), String> {
         let t0 = Instant::now();
-        let (plan_gen, state, plan_cfg, mut planner) = {
+        let (plan_gen, reset_epoch, state, plan_cfg, pre_snap, mut planner) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(eg) = expected_gen
                 && inner.generation != eg
@@ -127,10 +157,12 @@ impl WorldRuntime {
                 }
             };
 
+            let pre_snap = planner.snapshot_warm_start();
             let state = inner.engine.fork_state();
             let plan_gen = inner.generation;
+            let reset_epoch = inner.planner_reset_epoch;
             inner.in_flight_gen = Some(plan_gen);
-            (plan_gen, state, plan_cfg, planner)
+            (plan_gen, reset_epoch, state, plan_cfg, pre_snap, planner)
         };
         let txn = StepTxnGuard { inner: &self.inner, generation: plan_gen };
 
@@ -142,7 +174,8 @@ impl WorldRuntime {
         let result = {
             let mut inner = self.inner.borrow_mut();
             let stale = inner.generation != plan_gen;
-            if stale {
+            let reset_during_plan = inner.planner_reset_epoch != reset_epoch;
+            if stale || reset_during_plan {
                 planner.reset_warm_start();
             }
             if inner.planner.is_none() {
@@ -158,11 +191,15 @@ impl WorldRuntime {
         };
         drop(txn);
 
-        Ok(WorldPlanResult::from_plan_result(plan_cfg.kind, result, &self.action_space, ms(t0)))
+        Ok((
+            WorldPlanResult::from_plan_result(plan_cfg.kind, result, &self.action_space, ms(t0)),
+            pre_snap,
+            reset_epoch,
+        ))
     }
 
-    /// Same as [`Self::plan_and_step`], validating `step_opts` upfront before planning and preserving
-    /// generation cancellation checks across both phases.
+    /// Same as [`Self::plan_and_step`], validating `step_opts` upfront before planning and rolling
+    /// back planner warm-start state if the subsequent step fails.
     pub(crate) async fn plan_and_step_at(
         &self,
         plan_opts: WorldPlanOptions,
@@ -179,10 +216,21 @@ impl WorldRuntime {
             step_opts.apply_to(inner.engine.sample_config())?;
             inner.generation
         };
-        let plan = self.plan_at(plan_opts, Some(entry_gen)).await?;
+        let (plan, pre_snap, reset_epoch) = self.plan_internal(plan_opts, Some(entry_gen)).await?;
         let action = plan.best_action();
-        let step = self.step_action_at(action, step_opts, Some(entry_gen)).await?;
-        Ok(WorldPlanAndStepOutput { plan, step })
+        match self.step_action_at(action, step_opts, Some(entry_gen)).await {
+            Ok(step) => Ok(WorldPlanAndStepOutput { plan, step }),
+            Err(e) => {
+                let mut inner = self.inner.borrow_mut();
+                if inner.generation == entry_gen
+                    && inner.planner_reset_epoch == reset_epoch
+                    && let Some(p) = inner.planner.as_mut()
+                {
+                    p.restore_warm_start(pre_snap);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Test helper: run the WebGPU async planner code path (`GpuAsyncPlanner`) directly on the
