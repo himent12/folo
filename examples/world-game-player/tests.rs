@@ -12,11 +12,12 @@ use folo_world::{
 };
 
 use crate::args::{
-    Backbone, Command, DemoArgs, DeviceChoice, DreamControl, ModelMode, ModelSize, PlannerArgs,
+    Backbone, Command, DemoArgs, DeviceChoice, DreamArgs, DreamControl, ModelMode, ModelSize, PlannerArgs,
     PlannerChoice, PlayArgs, SamplingArgs, TrainArgs, parse_args,
 };
 use crate::dit_batch::{collate_latent_batch, unpack_self_force_prefix, unpack_step};
 use crate::dit_train::apply_step1_self_forcing;
+use crate::dream::run_dream;
 use crate::games::{GAME_NAMES, GAME_SPECS, find_game};
 use crate::model_io::{DiTWeightsMeta, load_any_world_model, load_dit_weights, save_dit_weights};
 use crate::play::run_play;
@@ -89,6 +90,29 @@ fn cli_parses_train_play_dream_and_demo() {
         "2",
         "--self-forcing",
         "0.2",
+        "--self-forcing-steps",
+        "2",
+        "--self-forcing-warmup-epochs",
+        "3",
+        "--shortcut-weight",
+        "0.25",
+        "--shortcut-dt",
+        "0.25",
+        "--shortcut-fraction",
+        "0.5",
+        "--context-noise",
+        "0.1",
+        "--context-noise-prob",
+        "0.4",
+        "--value-head",
+        "--value-epochs",
+        "6",
+        "--value-gamma",
+        "0.98",
+        "--value-lambda",
+        "0.92",
+        "--value-lr",
+        "0.0005",
         "--amp",
         "--device",
         "cpu",
@@ -105,6 +129,18 @@ fn cli_parses_train_play_dream_and_demo() {
             assert_eq!(t.width, Some(64));
             assert_eq!(t.height, Some(64));
             assert_eq!(t.bptt, 2);
+            assert_eq!(t.self_forcing_steps, 2);
+            assert_eq!(t.self_forcing_warmup_epochs, 3);
+            assert!((t.shortcut_weight - 0.25).abs() < 1e-6);
+            assert!((t.shortcut_dt - 0.25).abs() < 1e-6);
+            assert!((t.shortcut_fraction - 0.5).abs() < 1e-6);
+            assert!((t.context_noise - 0.1).abs() < 1e-6);
+            assert!((t.context_noise_prob - 0.4).abs() < 1e-6);
+            assert!(t.value_head);
+            assert_eq!(t.value_epochs, 6);
+            assert!((t.value_gamma - 0.98).abs() < 1e-6);
+            assert!((t.value_lambda - 0.92).abs() < 1e-6);
+            assert!((t.value_lr - 5e-4).abs() < 1e-12);
             assert!(t.amp);
             assert_eq!(t.device, DeviceChoice::Cpu);
         }
@@ -117,6 +153,10 @@ fn cli_parses_train_play_dream_and_demo() {
         "pong",
         "--model",
         "m.folo",
+        "--value-head",
+        "vh.folo",
+        "--value-weight",
+        "0.75",
         "--planner",
         "beam",
         "--horizon",
@@ -134,6 +174,8 @@ fn cli_parses_train_play_dream_and_demo() {
     {
         Command::Play(p) => {
             assert_eq!(p.game, "pong");
+            assert_eq!(p.value_head.as_deref(), Some(std::path::Path::new("vh.folo")));
+            assert!((p.value_weight - 0.75).abs() < 1e-6);
             assert_eq!(p.planner.planner, PlannerChoice::BeamSearch);
             assert_eq!(p.planner.horizon, Some(3));
             assert_eq!(p.planner.beam_width, Some(4));
@@ -150,6 +192,10 @@ fn cli_parses_train_play_dream_and_demo() {
         "fps3d",
         "--model",
         "m.folo",
+        "--value-head",
+        "vh.folo",
+        "--value-weight",
+        "1.25",
         "--control",
         "scripted",
         "--steps",
@@ -164,6 +210,8 @@ fn cli_parses_train_play_dream_and_demo() {
     {
         Command::Dream(d) => {
             assert_eq!(d.game, "fps3d");
+            assert_eq!(d.value_head.as_deref(), Some(std::path::Path::new("vh.folo")));
+            assert!((d.value_weight - 1.25).abs() < 1e-6);
             assert_eq!(d.control, DreamControl::Scripted);
             assert_eq!(d.steps, 10);
             assert!(d.sampling.deterministic_init);
@@ -175,6 +223,17 @@ fn cli_parses_train_play_dream_and_demo() {
         "all-in-one",
         "--game",
         "snake",
+        "--value-head",
+        "--value-weight",
+        "0.8",
+        "--shortcut-weight",
+        "0.2",
+        "--context-noise",
+        "0.05",
+        "--self-forcing-steps",
+        "2",
+        "--self-forcing-warmup-epochs",
+        "2",
         "--planner",
         "mppi",
         "--play-steps",
@@ -186,6 +245,12 @@ fn cli_parses_train_play_dream_and_demo() {
     {
         Command::Demo(demo) => {
             assert_eq!(demo.train.game, "snake");
+            assert!(demo.train.value_head);
+            assert!((demo.value_weight - 0.8).abs() < 1e-6);
+            assert!((demo.train.shortcut_weight - 0.2).abs() < 1e-6);
+            assert!((demo.train.context_noise - 0.05).abs() < 1e-6);
+            assert_eq!(demo.train.self_forcing_steps, 2);
+            assert_eq!(demo.train.self_forcing_warmup_epochs, 2);
             assert_eq!(demo.planner.planner, PlannerChoice::Mppi);
             assert_eq!(demo.play_steps, 8);
             assert_eq!(demo.dream_steps, 6);
@@ -349,6 +414,7 @@ fn smoke_2d_pong_pixel_unet_train_play_dream_and_game_mismatch_rejection() {
             device: DeviceChoice::Cpu,
             out: dir.path().to_path_buf(),
             seed: 7,
+            ..TrainArgs::default()
         },
         planner: PlannerArgs {
             planner: PlannerChoice::Exhaustive,
@@ -359,6 +425,7 @@ fn smoke_2d_pong_pixel_unet_train_play_dream_and_game_mismatch_rejection() {
             discount: 0.99,
             terminal_penalty: Some(1.0),
         },
+        value_weight: 1.0,
         play_steps: 4,
         play_episodes: 1,
         dream_steps: 4,
@@ -412,10 +479,17 @@ fn smoke_3d_racer3d_latent_dit_failed_retrain_safety_and_vae_fingerprint() {
         lr: 1e-3,
         bptt: 1,
         self_forcing: 0.5,
+        self_forcing_steps: 2,
+        self_forcing_warmup_epochs: 1,
+        shortcut_weight: 0.25,
+        context_noise: 0.05,
+        value_head: true,
+        value_epochs: 1,
         amp: false,
         device: DeviceChoice::Cpu,
         out: dir.path().to_path_buf(),
         seed: 13,
+        ..TrainArgs::default()
     };
     let demo = DemoArgs {
         train: base_train.clone(),
@@ -428,6 +502,7 @@ fn smoke_3d_racer3d_latent_dit_failed_retrain_safety_and_vae_fingerprint() {
             discount: 0.99,
             terminal_penalty: Some(1.0),
         },
+        value_weight: 0.5,
         play_steps: 3,
         play_episodes: 1,
         dream_steps: 3,
@@ -487,4 +562,179 @@ fn smoke_3d_racer3d_latent_dit_failed_retrain_safety_and_vae_fingerprint() {
     let short_sum = run_train(&short_train).expect("short episode train with val skips val_psnr cleanly");
     assert!(short_sum.val_psnr_1step.is_none());
     assert!(short_dir.path().join("summary.json").exists());
+}
+
+#[test]
+fn validation_rejects_invalid_sota_and_value_head_flags() {
+    let dir = TestDir::new("wgp-sota-val");
+    let base = TrainArgs {
+        game: "pong".into(),
+        mode: ModelMode::Pixel,
+        backbone: Backbone::Unet,
+        size: ModelSize::Tiny,
+        width: Some(32),
+        height: Some(32),
+        episodes: 1,
+        val_episodes: 0,
+        episode_len: Some(4),
+        context_len: 2,
+        epochs: 1,
+        batch_size: 2,
+        device: DeviceChoice::Cpu,
+        out: dir.path().to_path_buf(),
+        ..TrainArgs::default()
+    };
+
+    // Self-forcing steps must be in 1..=context_len (for both UNet and DiT).
+    assert!(run_train(&TrainArgs { self_forcing_steps: 0, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { self_forcing_steps: 3, ..base.clone() }).is_err());
+    assert!(
+        run_train(&TrainArgs { backbone: Backbone::Dit, self_forcing_steps: 3, ..base.clone() }).is_err()
+    );
+
+    // Shortcut parameters validation.
+    assert!(run_train(&TrainArgs { shortcut_weight: -0.1, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { shortcut_dt: 0.0, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { shortcut_dt: 0.6, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { shortcut_fraction: 0.0, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { shortcut_fraction: 1.5, ..base.clone() }).is_err());
+
+    // Diffusion Forcing context noise validation.
+    assert!(run_train(&TrainArgs { context_noise: -0.05, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { backbone: Backbone::Dit, context_noise: -0.05, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { context_noise_prob: 1.2, ..base.clone() }).is_err());
+
+    // Value head training flag validation.
+    assert!(run_train(&TrainArgs { value_epochs: 0, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { value_gamma: 0.0, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { value_gamma: 1.5, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { value_lambda: -0.1, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { value_lr: 0.0, ..base.clone() }).is_err());
+
+    // Negative / NaN `--value-weight` rejected in play, dream, and demo.
+    assert!(run_play(&PlayArgs { value_weight: -0.5, ..PlayArgs::default() }).is_err());
+    assert!(run_dream(&DreamArgs { value_weight: f32::NAN, ..DreamArgs::default() }).is_err());
+    assert!(run_demo(&DemoArgs { train: base, value_weight: -1.0, ..DemoArgs::default() }).is_err());
+}
+
+#[test]
+fn smoke_pixel_sota_train_value_head_and_bootstrapped_mpc_play_dream() {
+    let dir = TestDir::new("wgp-sota-value-e2e");
+    let train_args = TrainArgs {
+        game: "pong".into(),
+        mode: ModelMode::Pixel,
+        backbone: Backbone::Unet,
+        size: ModelSize::Tiny,
+        width: Some(32),
+        height: Some(32),
+        episodes: 2,
+        val_episodes: 0,
+        episode_len: Some(6),
+        context_len: 2,
+        memory_channels: 8,
+        continuous: Some(false),
+        epochs: 1,
+        batch_size: 4,
+        lr: 1e-3,
+        bptt: 1,
+        self_forcing: 0.5,
+        self_forcing_steps: 2,
+        self_forcing_warmup_epochs: 1,
+        shortcut_weight: 0.25,
+        shortcut_dt: 0.25,
+        shortcut_fraction: 0.5,
+        context_noise: 0.1,
+        context_noise_prob: 0.5,
+        value_head: true,
+        value_epochs: 2,
+        value_gamma: 0.99,
+        value_lambda: 0.95,
+        value_lr: 3e-4,
+        amp: false,
+        device: DeviceChoice::Cpu,
+        out: dir.path().to_path_buf(),
+        seed: 21,
+        ..TrainArgs::default()
+    };
+
+    let train_rep = run_train(&train_args).expect("SOTA pixel train + WorldValueHead succeeds");
+    let vh_path = train_rep.value_head_path.as_ref().expect("value_head_path recorded").clone();
+    assert!(vh_path.exists(), "value_head.folo written to --out");
+    assert!(train_rep.value_final_loss.is_some_and(f32::is_finite));
+    assert_eq!(train_rep.self_forcing_steps, 2);
+    assert_eq!(train_rep.self_forcing_warmup_epochs, 1);
+    assert!((train_rep.shortcut_weight - 0.25).abs() < 1e-6);
+    assert!((train_rep.context_noise_std - 0.1).abs() < 1e-6);
+
+    let summary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("summary.json")).unwrap()).unwrap();
+    assert!(summary["value_head_path"].is_string());
+    assert!(summary["value_final_loss"].is_number());
+
+    // Run 1-episode play with ValueBootstrappedScorer and inspect JSON + HTML5 header badge.
+    let play_html_path = dir.path().join("play_value.html");
+    let play_args = PlayArgs {
+        model: train_rep.model_path.clone(),
+        vae: None,
+        value_head: Some(vh_path.clone()),
+        value_weight: 0.75,
+        game: "pong".into(),
+        continuous: Some(false),
+        planner: PlannerArgs {
+            planner: PlannerChoice::Exhaustive,
+            horizon: Some(2),
+            branches: Some(16),
+            beam_width: None,
+            iterations: None,
+            discount: 0.99,
+            terminal_penalty: Some(1.0),
+        },
+        steps: 4,
+        episodes: 1,
+        seed: 21,
+        device: DeviceChoice::Cpu,
+        sampling: SamplingArgs { ode_steps: 1, deterministic_init: true, ..Default::default() },
+        out: dir.path().to_path_buf(),
+        html_out: Some(play_html_path.clone()),
+    };
+    let play_rep = run_play(&play_args).expect("value-bootstrapped MPC play succeeds");
+    assert!(play_rep.value_bootstrapped_mpc);
+    assert!((play_rep.value_weight - 0.75).abs() < 1e-6);
+    assert_eq!(play_rep.value_head_path.as_deref(), Some(vh_path.as_path()));
+
+    let play_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("play_report.json")).unwrap()).unwrap();
+    assert_eq!(play_json["value_bootstrapped_mpc"], true);
+    let play_html = std::fs::read_to_string(&play_html_path).unwrap();
+    assert!(
+        play_html.contains("DreamerV3 Value-Bootstrapped MPC (w=0.75)"),
+        "HTML5 replay viewer must surface active DreamerV3 Value-Bootstrapped MPC header badge"
+    );
+
+    // Run MPC neural dream with the same value head and inspect JSON + HTML5 header badge.
+    let dream_html_path = dir.path().join("dream_value.html");
+    let dream_args = DreamArgs {
+        model: train_rep.model_path,
+        vae: None,
+        value_head: Some(vh_path),
+        value_weight: 0.75,
+        game: "pong".into(),
+        continuous: Some(false),
+        control: DreamControl::Mpc,
+        planner: play_args.planner,
+        steps: 2,
+        seed: 21,
+        device: DeviceChoice::Cpu,
+        sampling: play_args.sampling,
+        out: dir.path().to_path_buf(),
+        html_out: Some(dream_html_path.clone()),
+        sheet_out: Some(dir.path().join("dream_value_sheet.png")),
+    };
+    let dream_rep = run_dream(&dream_args).expect("value-bootstrapped MPC dream succeeds");
+    assert!(dream_rep.value_bootstrapped_mpc);
+    let dream_html = std::fs::read_to_string(&dream_html_path).unwrap();
+    assert!(
+        dream_html.contains("DreamerV3 Value-Bootstrapped MPC (w=0.75)"),
+        "HTML5 dream viewer must surface active DreamerV3 Value-Bootstrapped MPC header badge"
+    );
 }

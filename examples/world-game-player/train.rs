@@ -26,6 +26,9 @@ use crate::args::{Backbone, ModelMode, TrainArgs};
 use crate::dit_train::{DitTrainParams, train_dit_world_model};
 use crate::games::{collect_dataset, find_game};
 use crate::model_io::{DiTWeightsMeta, compute_vae_fingerprint, resolve_device, save_dit_weights};
+use crate::value_io::{
+    build_value_head_train_config, save_trained_value_head, train_value_head, validate_value_train_flags,
+};
 
 /// Structured JSON summary written to `<out>/summary.json` after `train`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +47,13 @@ pub struct TrainSummaryReport {
     pub memory_channels: usize,
     pub bptt_steps: usize,
     pub self_forcing_prob: f32,
+    pub self_forcing_steps: usize,
+    pub self_forcing_warmup_epochs: u32,
+    pub shortcut_weight: f32,
+    pub shortcut_dt: f32,
+    pub shortcut_fraction: f32,
+    pub context_noise_std: f32,
+    pub context_noise_prob: f32,
     pub amp: bool,
     pub device: String,
     pub model_path: PathBuf,
@@ -51,6 +61,11 @@ pub struct TrainSummaryReport {
     pub vae_fingerprint: Option<String>,
     pub vae_final_psnr: Option<f32>,
     pub vae_latent_scale: Option<f32>,
+    pub value_head_path: Option<PathBuf>,
+    pub value_head_parameters: Option<usize>,
+    pub value_final_loss: Option<f32>,
+    pub value_final_mse: Option<f32>,
+    pub value_final_mae: Option<f32>,
     pub val_psnr_1step: Option<f32>,
     pub model_parameters: usize,
     pub epochs_completed: u32,
@@ -214,12 +229,21 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
     let flow_cfg = FlowObjectiveConfig {
         logit_normal_mean: -0.55,
         logit_normal_std: 0.9,
-        context_noise_prob: 0.15,
+        context_noise_prob: args.context_noise_prob,
         max_context_noise: 0.10,
         cfg_drop_prob: 0.10,
         reward_loss_weight: 0.25,
         done_loss_weight: 0.15,
         ..FlowObjectiveConfig::default()
+    }
+    .with_shortcut_consistency(args.shortcut_weight, args.shortcut_dt, args.shortcut_fraction);
+    flow_cfg.validate()?;
+    validate_value_train_flags(args)?;
+    let value_latent_channels = vae_cfg_opt.as_ref().map_or(3, |vc| vc.latent_channels);
+    let prebuilt_value_cfg = if args.value_head {
+        Some(build_value_head_train_config(args, resolution, value_latent_channels, device)?)
+    } else {
+        None
     };
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 2);
 
@@ -248,6 +272,9 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
             warmup_iters: 16,
             bptt_steps: args.bptt,
             self_forcing_prob: args.self_forcing,
+            self_forcing_steps: args.self_forcing_steps,
+            self_forcing_ramp_epochs: args.self_forcing_warmup_epochs,
+            context_noise_std: args.context_noise,
             use_ema: true,
             amp: args.amp,
             seed: args.seed,
@@ -289,6 +316,9 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
             grad_clip: 1.0,
             bptt_steps: args.bptt,
             self_forcing_prob: args.self_forcing,
+            self_forcing_steps: args.self_forcing_steps,
+            self_forcing_ramp_epochs: args.self_forcing_warmup_epochs,
+            context_noise_std: args.context_noise,
             amp: args.amp,
             use_ema: true,
             seed: args.seed,
@@ -421,6 +451,7 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
         final_done,
         final_tot,
         val_psnr_1step,
+        saved_value,
     ) = match args.backbone {
         Backbone::Unet => {
             let train_cfg = prebuilt_unet_cfg.expect("validated UNet config");
@@ -457,11 +488,24 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
             });
             let n_params = trainer.model().num_parameters();
             println!(
-                "3. Training FlowWorldModel ({}, {} params, mem={}, bptt={}, sf={:.2}, amp={})...",
-                train_cfg.model.scale, n_params, args.memory_channels, args.bptt, args.self_forcing, args.amp
+                "3. Training FlowWorldModel ({}, {} params, mem={}, bptt={}, sf={:.2}x{}[ramp={}], sc={:.2}, df_noise={:.2}, amp={})...",
+                train_cfg.model.scale,
+                n_params,
+                args.memory_channels,
+                args.bptt,
+                args.self_forcing,
+                args.self_forcing_steps,
+                args.self_forcing_warmup_epochs,
+                args.shortcut_weight,
+                args.context_noise,
+                args.amp
             );
             let summary = trainer.train()?;
             let best_model = trainer.into_best_model();
+            let trained_value = match prebuilt_value_cfg {
+                Some(vcfg) => Some(train_value_head(vcfg, train_ds.as_ref(), trained_vae.as_ref())?),
+                None => None,
+            };
 
             std::fs::create_dir_all(&args.out)?;
             if let (Some(v), Some(vp)) = (&trained_vae, &vae_versioned_path) {
@@ -477,6 +521,16 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
             if let (Some(v), Some(vp)) = (&trained_vae, &vae_alias_path) {
                 save_world_vae(vp, v, &WorldVaeMeta::from_model(v)?, None)?;
             }
+            let saved_value = match trained_value.as_ref() {
+                Some(tv) => Some(save_trained_value_head(
+                    tv,
+                    &args.out,
+                    spec.name,
+                    args.mode,
+                    vae_fingerprint.as_deref(),
+                )?),
+                None => None,
+            };
 
             let val_psnr = if let Some(ref vds) = val_ds {
                 if let Some(ref v) = trained_vae {
@@ -498,21 +552,30 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
                 summary.final_train_loss.done,
                 summary.final_train_loss.total,
                 val_psnr,
+                saved_value,
             )
         }
         Backbone::Dit => {
             let params = prebuilt_dit_params.expect("validated DiT params");
             println!(
-                "3. Training DiTWorldModel ({}, patch={}, mem={}, bptt={}, sf={:.2}, amp={})...",
+                "3. Training DiTWorldModel ({}, patch={}, mem={}, bptt={}, sf={:.2}x{}[ramp={}], sc={:.2}, df_noise={:.2}, amp={})...",
                 params.config.scale,
                 params.config.patch_size,
                 args.memory_channels,
                 args.bptt,
                 args.self_forcing,
+                args.self_forcing_steps,
+                args.self_forcing_warmup_epochs,
+                args.shortcut_weight,
+                args.context_noise,
                 args.amp
             );
             let res = train_dit_world_model(&params, train_ds.clone(), trained_vae.as_ref())?;
             let n_params = res.model.num_parameters();
+            let trained_value = match prebuilt_value_cfg {
+                Some(vcfg) => Some(train_value_head(vcfg, train_ds.as_ref(), trained_vae.as_ref())?),
+                None => None,
+            };
 
             std::fs::create_dir_all(&args.out)?;
             if let (Some(v), Some(vp)) = (&trained_vae, &vae_versioned_path) {
@@ -528,6 +591,16 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
             if let (Some(v), Some(vp)) = (&trained_vae, &vae_alias_path) {
                 save_world_vae(vp, v, &WorldVaeMeta::from_model(v)?, None)?;
             }
+            let saved_value = match trained_value.as_ref() {
+                Some(tv) => Some(save_trained_value_head(
+                    tv,
+                    &args.out,
+                    spec.name,
+                    args.mode,
+                    vae_fingerprint.as_deref(),
+                )?),
+                None => None,
+            };
 
             let val_psnr = if let Some(ref vds) = val_ds {
                 if let Some(ref v) = trained_vae {
@@ -549,6 +622,7 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
                 res.final_done_loss,
                 res.final_total_loss,
                 val_psnr,
+                saved_value,
             )
         }
     };
@@ -568,6 +642,13 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
         memory_channels: args.memory_channels,
         bptt_steps: args.bptt,
         self_forcing_prob: args.self_forcing,
+        self_forcing_steps: args.self_forcing_steps,
+        self_forcing_warmup_epochs: args.self_forcing_warmup_epochs,
+        shortcut_weight: args.shortcut_weight,
+        shortcut_dt: args.shortcut_dt,
+        shortcut_fraction: args.shortcut_fraction,
+        context_noise_std: args.context_noise,
+        context_noise_prob: args.context_noise_prob,
         amp: args.amp,
         device: format!("{device:?}"),
         model_path: model_path.clone(),
@@ -575,6 +656,11 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
         vae_fingerprint,
         vae_final_psnr,
         vae_latent_scale,
+        value_head_path: saved_value.as_ref().map(|v| v.path.clone()),
+        value_head_parameters: saved_value.as_ref().map(|v| v.parameters),
+        value_final_loss: saved_value.as_ref().map(|v| v.final_loss),
+        value_final_mse: saved_value.as_ref().map(|v| v.final_mse),
+        value_final_mae: saved_value.as_ref().map(|v| v.final_mae),
         val_psnr_1step,
         model_parameters: model_params,
         epochs_completed,
@@ -590,9 +676,14 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
     let summary_json =
         serde_json::to_string_pretty(&report).map_err(|e| WorldError::Invalid(e.to_string()))?;
     std::fs::write(&summary_path, summary_json)?;
+    let vh_note = match &report.value_head_path {
+        Some(p) => format!(" | value_head -> {}", p.display()),
+        None => String::new(),
+    };
     println!(
-        "   Saved model -> {} | val_psnr_1step={:?} | summary -> {} ({:.2}s)",
+        "   Saved model -> {}{} | val_psnr_1step={:?} | summary -> {} ({:.2}s)",
         model_path.display(),
+        vh_note,
         val_psnr_1step,
         summary_path.display(),
         report.duration_s

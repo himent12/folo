@@ -11,13 +11,14 @@ use folo_data::{
     Image, Rng, mix_seed,
     world::{Action, ActionSpace, Policy, PolicyKind, ScriptedPolicy},
 };
-use folo_world::{Result, RolloutEngine, WorldError, WorldModel, WorldPlanner};
+use folo_world::{Result, RolloutEngine, ValueBootstrappedScorer, WorldError, WorldModel, WorldPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::args::{DreamArgs, DreamControl};
 use crate::games::{find_game, format_action};
 use crate::model_io::{LoadedModelInfo, load_any_world_model, resolve_device, validate_model_matches_game};
 use crate::rollout_util::{init_rollout_state, step_rollout_state};
+use crate::value_io::{load_and_validate_value_head, validate_value_weight};
 use crate::viewer::{DreamViewerFrame, write_contact_sheet, write_dream_html};
 
 /// Structured JSON summary written to `<out>/dream_report.json`.
@@ -27,6 +28,9 @@ pub struct DreamReport {
     pub category: String,
     pub model_info: LoadedModelInfo,
     pub control: DreamControl,
+    pub value_bootstrapped_mpc: bool,
+    pub value_head_path: Option<PathBuf>,
+    pub value_weight: f32,
     pub seed_frames: usize,
     pub dream_steps: usize,
     pub predicted_cumulative_reward: f32,
@@ -65,6 +69,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
     if args.steps == 0 {
         return Err(WorldError::Invalid("dream requires --steps >= 1".into()));
     }
+    validate_value_weight(args.value_weight)?;
     let spec = find_game(&args.game)?;
     let device = resolve_device(args.device)?;
     let sample_cfg = args.sampling.to_sample_config()?;
@@ -126,14 +131,48 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
         }
     }
 
+    let mpc_planner_and_value = if args.control == DreamControl::Mpc {
+        let planner_cfg = spec.planner_config(
+            &action_space,
+            args.planner.planner,
+            args.planner.horizon,
+            args.planner.branches,
+            args.planner.beam_width,
+            args.planner.iterations,
+            args.planner.discount,
+            args.planner.terminal_penalty,
+            args.seed,
+        )?;
+        let value_head = match args.value_head.as_deref() {
+            Some(path) => Some(load_and_validate_value_head(
+                path,
+                device,
+                spec.name,
+                &model,
+                &info,
+                &planner_cfg,
+                args.value_weight,
+            )?),
+            None => None,
+        };
+        Some((planner_cfg, value_head))
+    } else {
+        None
+    };
+    let value_bootstrapped_mpc =
+        args.value_weight > 0.0 && mpc_planner_and_value.as_ref().is_some_and(|(_, vh)| vh.is_some());
+    let value_label =
+        if value_bootstrapped_mpc { format!("ON (w={:.2})", args.value_weight) } else { "OFF".into() };
+
     println!(
-        "=== FOLO World Game Player: DREAM (Pure Neural Imagination) ===\n  game={} ({}) | model={} ({}/{}) | control={} | seed_frames={} | dream_steps={} | device={:?}",
+        "=== FOLO World Game Player: DREAM (Pure Neural Imagination) ===\n  game={} ({}) | model={} ({}/{}) | control={} | value_mpc={} | seed_frames={} | dream_steps={} | device={:?}",
         spec.name,
         spec.category.label(),
         info.arch,
         info.backbone.as_str(),
         info.mode.as_str(),
         args.control.as_str(),
+        value_label,
         seed_frames.len(),
         args.steps,
         device
@@ -145,22 +184,23 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
 
     match args.control {
         DreamControl::Mpc => {
-            let planner_cfg = spec.planner_config(
-                &action_space,
-                args.planner.planner,
-                args.planner.horizon,
-                args.planner.branches,
-                args.planner.beam_width,
-                args.planner.iterations,
-                args.planner.discount,
-                args.planner.terminal_penalty,
-                args.seed,
-            )?;
+            let (planner_cfg, value_head) =
+                mpc_planner_and_value.expect("pre-validated MPC config and optional value head");
+            let mut value_scorer = match value_head.as_ref().filter(|_| value_bootstrapped_mpc) {
+                Some(vh) => Some(
+                    ValueBootstrappedScorer::from_planner_config(vh, &planner_cfg)?
+                        .with_value_weight(args.value_weight)?,
+                ),
+                None => None,
+            };
             let mut planner = WorldPlanner::new(model, sample_cfg, action_space.clone(), planner_cfg)?;
             let mut state =
                 init_rollout_state(planner.engine().model(), &seed_frames, &seed_actions, args.seed)?;
             for step_i in 0..args.steps {
-                let plan = planner.plan_from_state(&state)?;
+                let plan = match value_scorer.as_mut() {
+                    Some(scorer) => planner.plan_from_state_with_scorer(&state, scorer)?,
+                    None => planner.plan_from_state(&state)?,
+                };
                 let decoded =
                     step_rollout_state(planner.engine().model(), &mut state, &plan.best_action, &sample_cfg)?;
                 if let Some(r) = decoded.reward {
@@ -227,17 +267,26 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
     if let Some(ref html_path) = args.html_out {
         let title = format!("FOLO Neural Dream — {}", spec.title);
         let subtitle = format!(
-            "{} ({}) | {} ({}/{}) | control={} | {:.1} FPS | pred return {:+.2}",
+            "{} ({}) | {} ({}/{}) | control={} | value_mpc={} | {:.1} FPS | pred return {:+.2}",
             spec.name,
             spec.category.label(),
             info.arch,
             info.backbone.as_str(),
             info.mode.as_str(),
             args.control.as_str(),
+            value_label,
             fps,
             cum_pred_reward
         );
-        write_dream_html(html_path, &title, &subtitle, spec.default_fps, &viewer_frames)?;
+        write_dream_html(
+            html_path,
+            &title,
+            &subtitle,
+            spec.default_fps,
+            &viewer_frames,
+            value_bootstrapped_mpc,
+            args.value_weight,
+        )?;
         println!("   Saved interactive HTML5 dream viewer -> {}", html_path.display());
     }
 
@@ -246,6 +295,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
         category: spec.category.label().into(),
         model_info: info,
         control: args.control,
+        value_bootstrapped_mpc,
+        value_head_path: if args.control == DreamControl::Mpc { args.value_head.clone() } else { None },
+        value_weight: args.value_weight,
         seed_frames: seed_frames.len(),
         dream_steps: args.steps,
         predicted_cumulative_reward: cum_pred_reward,

@@ -11,7 +11,7 @@ use folo_data::{
     Rng, mix_seed,
     world::{Policy, PolicyKind, ScriptedPolicy},
 };
-use folo_world::{PlannerKind, Result, WorldError, WorldModel, WorldPlanner};
+use folo_world::{PlannerKind, Result, ValueBootstrappedScorer, WorldError, WorldModel, WorldPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::args::PlayArgs;
@@ -20,6 +20,7 @@ use crate::model_io::{LoadedModelInfo, load_any_world_model, resolve_device, val
 use crate::rollout_util::{
     advance_state_memory_only, init_rollout_state, step_rollout_state, sync_state_with_real_observation,
 };
+use crate::value_io::{load_and_validate_value_head, validate_value_weight};
 use crate::viewer::{PlayReplayFrame, PolicyComparisonChart, write_play_html};
 
 /// Aggregate return & survival statistics for one policy over `episodes` matched seeds.
@@ -61,6 +62,9 @@ pub struct PlayBenchmarkReport {
     pub model_info: LoadedModelInfo,
     pub planner: PlannerKind,
     pub horizon: usize,
+    pub value_bootstrapped_mpc: bool,
+    pub value_head_path: Option<PathBuf>,
+    pub value_weight: f32,
     pub steps_limit: usize,
     pub mpc: PolicySummary,
     pub random: PolicySummary,
@@ -121,6 +125,7 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
     if args.episodes == 0 || args.steps == 0 {
         return Err(WorldError::Invalid("play requires --episodes >= 1 and --steps >= 1".into()));
     }
+    validate_value_weight(args.value_weight)?;
     let spec = find_game(&args.game)?;
     let device = resolve_device(args.device)?;
     let sample_cfg = args.sampling.to_sample_config()?;
@@ -147,8 +152,31 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
         args.seed,
     )?;
 
+    let value_head = match args.value_head.as_deref() {
+        Some(path) => Some(load_and_validate_value_head(
+            path,
+            device,
+            spec.name,
+            &model,
+            &info,
+            &planner_cfg,
+            args.value_weight,
+        )?),
+        None => None,
+    };
+    let value_bootstrapped_mpc = value_head.is_some() && args.value_weight > 0.0;
+    let mut value_scorer = match value_head.as_ref().filter(|_| value_bootstrapped_mpc) {
+        Some(vh) => Some(
+            ValueBootstrappedScorer::from_planner_config(vh, &planner_cfg)?
+                .with_value_weight(args.value_weight)?,
+        ),
+        None => None,
+    };
+    let value_label =
+        if value_bootstrapped_mpc { format!("ON (w={:.2})", args.value_weight) } else { "OFF".into() };
+
     println!(
-        "=== FOLO World Game Player: PLAY (Closed-Loop MPC) ===\n  game={} ({}) | model={} ({}/{}) | planner={:?} (H={}) | episodes={} | steps={} | device={:?}",
+        "=== FOLO World Game Player: PLAY (Closed-Loop MPC) ===\n  game={} ({}) | model={} ({}/{}) | planner={:?} (H={}) | value_mpc={} | episodes={} | steps={} | device={:?}",
         spec.name,
         spec.category.label(),
         info.arch,
@@ -156,6 +184,7 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
         info.mode.as_str(),
         planner_cfg.kind,
         planner_cfg.horizon,
+        value_label,
         args.episodes,
         args.steps,
         device
@@ -184,7 +213,10 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
 
         for step_idx in 0..args.steps {
             let t_plan = Instant::now();
-            let plan = planner.plan_from_state(&state)?;
+            let plan = match value_scorer.as_mut() {
+                Some(scorer) => planner.plan_from_state_with_scorer(&state, scorer)?,
+                None => planner.plan_from_state(&state)?,
+            };
             total_plan_secs += t_plan.elapsed().as_secs_f64();
             total_decisions += 1;
             total_branches += plan.branches_evaluated;
@@ -292,7 +324,7 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
         };
         let title = format!("FOLO World Model MPC Play — {}", spec.title);
         let subtitle = format!(
-            "{} ({}) | {} ({}/{}) | {:?} H={} | {:.1} ms/step ({:.1} Hz)",
+            "{} ({}) | {} ({}/{}) | {:?} H={} | value_mpc={} | {:.1} ms/step ({:.1} Hz)",
             spec.name,
             spec.category.label(),
             info.arch,
@@ -300,10 +332,20 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
             info.mode.as_str(),
             planner_cfg.kind,
             planner_cfg.horizon,
+            value_label,
             mpc_decision_ms,
             mpc_decision_hz,
         );
-        write_play_html(html_path, &title, &subtitle, spec.default_fps, &frames, &chart)?;
+        write_play_html(
+            html_path,
+            &title,
+            &subtitle,
+            spec.default_fps,
+            &frames,
+            &chart,
+            value_bootstrapped_mpc,
+            args.value_weight,
+        )?;
         println!("   Saved interactive HTML5 replay -> {}", html_path.display());
     }
 
@@ -313,6 +355,9 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
         model_info: info,
         planner: planner_cfg.kind,
         horizon: planner_cfg.horizon,
+        value_bootstrapped_mpc,
+        value_head_path: args.value_head.clone(),
+        value_weight: args.value_weight,
         steps_limit: args.steps,
         mpc,
         random,

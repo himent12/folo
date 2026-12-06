@@ -19,11 +19,13 @@ use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_nn::{DecayKind, EmaPowerConfig, LrSchedule, ModelEma, Module, WsdTail};
 use folo_world::{
     DEFAULT_LATENT_ENCODE_BATCH, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig,
-    LatentEpisodeCache, Result, SpatialCodec, WorldError, WorldModel, WorldVae,
+    LatentEpisodeCache, Result, SpatialCodec, WorldError, WorldModel, WorldVae, apply_context_noise,
 };
 
+#[cfg(test)]
+use crate::dit_batch::SelfForcePrefix;
 use crate::dit_batch::{
-    SelfForcePrefix, build_latent_windows, collate_latent_batch, unpack_self_force_prefix, unpack_step,
+    SelfForceChain, build_latent_windows, collate_latent_batch, unpack_self_force_chain, unpack_step,
 };
 
 /// Hyperparameters for [`train_dit_world_model`].
@@ -39,6 +41,9 @@ pub struct DitTrainParams {
     pub grad_clip: f32,
     pub bptt_steps: usize,
     pub self_forcing_prob: f32,
+    pub self_forcing_steps: usize,
+    pub self_forcing_ramp_epochs: u32,
+    pub context_noise_std: f32,
     pub amp: bool,
     pub use_ema: bool,
     pub seed: u64,
@@ -81,6 +86,18 @@ impl DitTrainParams {
             return Err(WorldError::Invalid(format!(
                 "DiT self_forcing_prob must be in [0.0, 1.0], got {}",
                 self.self_forcing_prob
+            )));
+        }
+        if self.self_forcing_steps == 0 || self.self_forcing_steps > self.config.base.context_len {
+            return Err(WorldError::Invalid(format!(
+                "DiT self_forcing_steps must be in 1..={} (context_len), got {}",
+                self.config.base.context_len, self.self_forcing_steps
+            )));
+        }
+        if !self.context_noise_std.is_finite() || self.context_noise_std < 0.0 {
+            return Err(WorldError::Invalid(format!(
+                "DiT context_noise_std must be finite and >= 0.0, got {}",
+                self.context_noise_std
             )));
         }
         Ok(())
@@ -140,8 +157,32 @@ pub(crate) fn self_force_step(
     Ok(if model.config().latent_space { x_hat } else { x_hat.clamp(-1.0, 1.0)? })
 }
 
+/// Compute effective Self-Forcing probability at `step` (mirroring `WorldTrainer`'s curriculum).
+fn effective_self_forcing_prob(
+    step: u64,
+    warmup_iters: u64,
+    target_prob: f32,
+    ramp_epochs: u32,
+    steps_per_epoch: u64,
+) -> f32 {
+    if target_prob <= 0.0 || step < warmup_iters {
+        return 0.0;
+    }
+    if ramp_epochs == 0 {
+        return target_prob;
+    }
+    let ramp_steps = (ramp_epochs as u64).saturating_mul(steps_per_epoch.max(1));
+    let post_warmup = step.saturating_sub(warmup_iters);
+    if post_warmup >= ramp_steps {
+        return target_prob;
+    }
+    let frac = (post_warmup as f64) / (ramp_steps as f64);
+    ((target_prob as f64) * frac) as f32
+}
+
 /// Apply 1-step preceding Self-Forcing to `gt_ctx`, replacing the newest context slot for eligible
 /// samples (`prefix.mask[i] == 1.0`) with a detached `t = 0` prediction.
+#[cfg(test)]
 pub(crate) fn apply_step1_self_forcing(
     model: &DiTWorldModel,
     gt_ctx: &Tensor,
@@ -149,18 +190,71 @@ pub(crate) fn apply_step1_self_forcing(
     amp: bool,
     rng: &mut Rng,
 ) -> Result<Tensor> {
+    let chain = SelfForceChain {
+        init_ctx: prefix.prev_ctx.clone(),
+        actions: vec![prefix.prev_act.clone()],
+        masks: vec![prefix.mask.clone()],
+        reset_lanes: vec![Vec::new()],
+    };
+    apply_multistep_self_forcing(model, gt_ctx, &chain, amp, rng)
+}
+
+/// Roll out `1..=context_len` detached `t = 0` self-forcing predictions and replace the trailing
+/// context slots of `gt_ctx` on eligible lanes.
+pub(crate) fn apply_multistep_self_forcing(
+    model: &DiTWorldModel,
+    gt_ctx: &Tensor,
+    chain: &SelfForceChain,
+    amp: bool,
+    rng: &mut Rng,
+) -> Result<Tensor> {
     let (b, _, _, _) = gt_ctx.dims4()?;
     let l = model.config().context_len;
     let c_z = model.config().latent_channels;
+    let k_steps = chain.actions.len();
     let device = gt_ctx.device();
-    let x_sf = self_force_step(model, &prefix.prev_ctx, &prefix.prev_act, None, amp, rng)?;
-    let gt_last = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
-    let mask_cpu = Tensor::from_slice(&prefix.mask, [b, 1, 1, 1])?;
-    let mask_4d = if device.is_cpu() { mask_cpu } else { mask_cpu.to_device(device)? };
-    let zero = Tensor::zeros_with([1, 1, 1, 1], DType::F32, device)?;
-    let take_sf = mask_4d.gt(&zero)?.broadcast_to(gt_last.dims())?;
-    let blended = take_sf.where_cond(&x_sf, &gt_last)?;
-    if l == 1 { Ok(blended) } else { Ok(Tensor::cat(&[gt_ctx.narrow(1, 0, c_z * (l - 1))?, blended], 1)?) }
+    let mut cur_ctx = chain.init_ctx.clone();
+
+    for step in 0..k_steps {
+        let gt_slot = l - k_steps + step;
+        let gt_frame = gt_ctx.narrow(1, c_z * gt_slot, c_z)?;
+        let next_frame = if chain.masks[step].iter().any(|&m| m > 0.0) {
+            let x_sf = self_force_step(model, &cur_ctx, &chain.actions[step], None, amp, rng)?;
+            let mask_cpu = Tensor::from_slice(&chain.masks[step], [b, 1, 1, 1])?;
+            let mask_4d = if device.is_cpu() { mask_cpu } else { mask_cpu.to_device(device)? };
+            let zero = Tensor::zeros_with([1, 1, 1, 1], DType::F32, device)?;
+            let take_sf = mask_4d.gt(&zero)?.broadcast_to(gt_frame.dims())?;
+            take_sf.where_cond(&x_sf, &gt_frame)?
+        } else {
+            gt_frame
+        };
+
+        if l == 1 {
+            cur_ctx = next_frame;
+        } else {
+            let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
+            let shifted = Tensor::cat(&[tail, next_frame.clone()], 1)?;
+            let rst = &chain.reset_lanes[step];
+            cur_ctx = if rst.is_empty() {
+                shifted
+            } else if rst.len() == b {
+                Tensor::cat(&vec![next_frame; l], 1)?
+            } else {
+                let rst_cpu = Tensor::from_slice(rst, [rst.len()])?;
+                let rst_idx = if device.is_cpu() { rst_cpu } else { rst_cpu.to_device(device)? };
+                let rst_frame = next_frame.index_select(0, &rst_idx)?;
+                let rst_rows = Tensor::cat(&vec![rst_frame; l], 1)?;
+                let mut merge: Vec<u32> = (0..b as u32).collect();
+                for (pos, &lane) in rst.iter().enumerate() {
+                    merge[lane as usize] = (b + pos) as u32;
+                }
+                let merge_cpu = Tensor::from_slice(&merge, [b])?;
+                let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
+                Tensor::cat(&[shifted, rst_rows], 0)?.index_select(0, &merge_idx)?
+            };
+        }
+    }
+    Ok(cur_ctx)
 }
 
 fn shuffle_indices(indices: &mut [usize], seed: u64) {
@@ -183,6 +277,8 @@ struct EpochAccum {
 fn train_one_batch(
     batch: &SequenceBatch,
     prefix_offset: usize,
+    warmup_iters: u64,
+    steps_per_epoch: u64,
     params: &DitTrainParams,
     model: &DiTWorldModel,
     objective: &FlowObjective,
@@ -196,6 +292,14 @@ fn train_one_batch(
     ep_acc: &mut EpochAccum,
 ) -> Result<()> {
     let bptt = params.bptt_steps;
+    let eff_sf_prob = effective_self_forcing_prob(
+        *steps_completed,
+        warmup_iters,
+        params.self_forcing_prob,
+        params.self_forcing_ramp_epochs,
+        steps_per_epoch,
+    );
+    let teacher = ema.as_ref().map(ModelEma::module);
     let mut mem: Option<Tensor> = None;
     let (mut prev_ctx_opt, mut prev_act_opt, mut prev_mem_opt) = (None, None, None);
     let mut total_loss: Option<Tensor> = None;
@@ -206,15 +310,15 @@ fn train_one_batch(
         let (x1, mut ctx, act, rew, done) =
             unpack_step(batch, prefix_offset + k, model.config(), params.device)?;
         if bptt == 1
-            && prefix_offset == 1
-            && params.self_forcing_prob > 0.0
-            && flow_rng.next_f32() < params.self_forcing_prob
-            && let Some(prefix) = unpack_self_force_prefix(batch, model.config(), params.device)?
+            && prefix_offset > 0
+            && eff_sf_prob > 0.0
+            && flow_rng.next_f32() < eff_sf_prob
+            && let Some(chain) = unpack_self_force_chain(batch, model.config(), prefix_offset, params.device)?
         {
-            ctx = apply_step1_self_forcing(model, &ctx, &prefix, params.amp, flow_rng)?;
+            ctx = apply_multistep_self_forcing(model, &ctx, &chain, params.amp, flow_rng)?;
         } else if k > 0
-            && params.self_forcing_prob > 0.0
-            && flow_rng.next_f32() < params.self_forcing_prob
+            && eff_sf_prob > 0.0
+            && flow_rng.next_f32() < eff_sf_prob
             && let (Some(p_ctx), Some(p_act)) = (&prev_ctx_opt, &prev_act_opt)
         {
             let x_sf = self_force_step(model, p_ctx, p_act, prev_mem_opt.as_ref(), params.amp, flow_rng)?;
@@ -224,12 +328,25 @@ fn train_one_batch(
         }
 
         let mem_before = mem.as_ref().map(Tensor::detach);
+        let ctx_in = if params.context_noise_std > 0.0 {
+            apply_context_noise(
+                &ctx,
+                model.config().context_len,
+                model.config().latent_channels,
+                params.context_noise_std,
+                model.config().latent_space,
+                flow_rng,
+            )?
+        } else {
+            ctx.clone()
+        };
         let (fl, mem_out) = {
             let _amp = params.amp.then(folo_core::autocast);
-            objective.compute_loss_with_memory(
+            objective.compute_loss_with_memory_and_teacher(
                 model,
+                teacher,
                 &x1,
-                &ctx,
+                &ctx_in,
                 &act,
                 rew.as_ref(),
                 done.as_ref(),
@@ -304,7 +421,8 @@ pub fn train_dit_world_model(
 ) -> Result<DitTrainResult> {
     params.validate()?;
     let bptt = params.bptt_steps;
-    let prefix_offset = usize::from(bptt == 1 && params.self_forcing_prob > 0.0);
+    let prefix_offset =
+        if bptt == 1 && params.self_forcing_prob > 0.0 { params.self_forcing_steps } else { 0 };
 
     let source = match vae {
         Some(v) => {
@@ -400,6 +518,8 @@ pub fn train_dit_world_model(
                     train_one_batch(
                         &batch,
                         prefix_offset,
+                        warmup,
+                        steps_per_epoch,
                         params,
                         &model,
                         &objective,
@@ -432,6 +552,8 @@ pub fn train_dit_world_model(
                     train_one_batch(
                         &batch,
                         prefix_offset,
+                        warmup,
+                        steps_per_epoch,
                         params,
                         &model,
                         &objective,

@@ -31,6 +31,18 @@ pub struct TrainArgs {
     pub lr: f64,
     pub bptt: usize,
     pub self_forcing: f32,
+    pub self_forcing_steps: usize,
+    pub self_forcing_warmup_epochs: u32,
+    pub shortcut_weight: f32,
+    pub shortcut_dt: f32,
+    pub shortcut_fraction: f32,
+    pub context_noise: f32,
+    pub context_noise_prob: f32,
+    pub value_head: bool,
+    pub value_epochs: usize,
+    pub value_gamma: f32,
+    pub value_lambda: f32,
+    pub value_lr: f64,
     pub amp: bool,
     pub device: DeviceChoice,
     pub out: PathBuf,
@@ -59,6 +71,18 @@ impl Default for TrainArgs {
             lr: 1e-3,
             bptt: 1,
             self_forcing: 0.15,
+            self_forcing_steps: 1,
+            self_forcing_warmup_epochs: 0,
+            shortcut_weight: 0.0,
+            shortcut_dt: 0.25,
+            shortcut_fraction: 0.25,
+            context_noise: 0.0,
+            context_noise_prob: 0.5,
+            value_head: false,
+            value_epochs: 12,
+            value_gamma: 0.99,
+            value_lambda: 0.95,
+            value_lr: 3e-4,
             amp: false,
             device: DeviceChoice::Auto,
             out: PathBuf::from("runs/world-game-player"),
@@ -72,6 +96,8 @@ impl Default for TrainArgs {
 pub struct PlayArgs {
     pub model: PathBuf,
     pub vae: Option<PathBuf>,
+    pub value_head: Option<PathBuf>,
+    pub value_weight: f32,
     pub game: String,
     pub continuous: Option<bool>,
     pub planner: PlannerArgs,
@@ -89,6 +115,8 @@ impl Default for PlayArgs {
         Self {
             model: PathBuf::from("runs/world-game-player/model.folo"),
             vae: None,
+            value_head: None,
+            value_weight: 1.0,
             game: "pong".into(),
             continuous: None,
             planner: PlannerArgs::default(),
@@ -108,6 +136,8 @@ impl Default for PlayArgs {
 pub struct DreamArgs {
     pub model: PathBuf,
     pub vae: Option<PathBuf>,
+    pub value_head: Option<PathBuf>,
+    pub value_weight: f32,
     pub game: String,
     pub continuous: Option<bool>,
     pub control: DreamControl,
@@ -126,6 +156,8 @@ impl Default for DreamArgs {
         Self {
             model: PathBuf::from("runs/world-game-player/model.folo"),
             vae: None,
+            value_head: None,
+            value_weight: 1.0,
             game: "pong".into(),
             continuous: None,
             control: DreamControl::Mpc,
@@ -146,6 +178,7 @@ impl Default for DreamArgs {
 pub struct DemoArgs {
     pub train: TrainArgs,
     pub planner: PlannerArgs,
+    pub value_weight: f32,
     pub play_steps: usize,
     pub play_episodes: usize,
     pub dream_steps: usize,
@@ -158,6 +191,7 @@ impl Default for DemoArgs {
         Self {
             train: TrainArgs::default(),
             planner: PlannerArgs::default(),
+            value_weight: 1.0,
             play_steps: 48,
             play_episodes: 2,
             dream_steps: 24,
@@ -300,6 +334,40 @@ fn try_parse_train(args: &[String], i: &mut usize, cfg: &mut TrainArgs) -> Resul
         "--self-forcing" => {
             cfg.self_forcing = parse_num(next_val(args, i, "--self-forcing")?, "--self-forcing")?
         }
+        "--self-forcing-steps" => {
+            cfg.self_forcing_steps =
+                parse_num(next_val(args, i, "--self-forcing-steps")?, "--self-forcing-steps")?
+        }
+        "--self-forcing-warmup-epochs" => {
+            cfg.self_forcing_warmup_epochs = parse_num(
+                next_val(args, i, "--self-forcing-warmup-epochs")?,
+                "--self-forcing-warmup-epochs",
+            )?;
+        }
+        "--shortcut-weight" => {
+            cfg.shortcut_weight = parse_num(next_val(args, i, "--shortcut-weight")?, "--shortcut-weight")?
+        }
+        "--shortcut-dt" => cfg.shortcut_dt = parse_num(next_val(args, i, "--shortcut-dt")?, "--shortcut-dt")?,
+        "--shortcut-fraction" => {
+            cfg.shortcut_fraction =
+                parse_num(next_val(args, i, "--shortcut-fraction")?, "--shortcut-fraction")?
+        }
+        "--context-noise" => {
+            cfg.context_noise = parse_num(next_val(args, i, "--context-noise")?, "--context-noise")?
+        }
+        "--context-noise-prob" => {
+            cfg.context_noise_prob =
+                parse_num(next_val(args, i, "--context-noise-prob")?, "--context-noise-prob")?
+        }
+        "--value-head" => cfg.value_head = true,
+        "--value-epochs" => {
+            cfg.value_epochs = parse_num(next_val(args, i, "--value-epochs")?, "--value-epochs")?
+        }
+        "--value-gamma" => cfg.value_gamma = parse_num(next_val(args, i, "--value-gamma")?, "--value-gamma")?,
+        "--value-lambda" => {
+            cfg.value_lambda = parse_num(next_val(args, i, "--value-lambda")?, "--value-lambda")?
+        }
+        "--value-lr" => cfg.value_lr = parse_num(next_val(args, i, "--value-lr")?, "--value-lr")?,
         "--amp" => cfg.amp = true,
         "--device" => cfg.device = DeviceChoice::parse(next_val(args, i, "--device")?)?,
         "--out" => cfg.out = PathBuf::from(next_val(args, i, "--out")?),
@@ -334,6 +402,10 @@ fn parse_play(args: &[String]) -> Result<PlayArgs> {
         match args[i].as_str() {
             "--model" => cfg.model = PathBuf::from(next_val(args, &mut i, "--model")?),
             "--vae" => cfg.vae = Some(PathBuf::from(next_val(args, &mut i, "--vae")?)),
+            "--value-head" => cfg.value_head = Some(PathBuf::from(next_val(args, &mut i, "--value-head")?)),
+            "--value-weight" => {
+                cfg.value_weight = parse_num(next_val(args, &mut i, "--value-weight")?, "--value-weight")?
+            }
             "--game" => cfg.game = next_val(args, &mut i, "--game")?.into(),
             "--continuous" => {
                 cfg.continuous = parse_opt_bool(next_val(args, &mut i, "--continuous")?, "--continuous")?
@@ -364,6 +436,10 @@ fn parse_dream(args: &[String]) -> Result<DreamArgs> {
         match args[i].as_str() {
             "--model" => cfg.model = PathBuf::from(next_val(args, &mut i, "--model")?),
             "--vae" => cfg.vae = Some(PathBuf::from(next_val(args, &mut i, "--vae")?)),
+            "--value-head" => cfg.value_head = Some(PathBuf::from(next_val(args, &mut i, "--value-head")?)),
+            "--value-weight" => {
+                cfg.value_weight = parse_num(next_val(args, &mut i, "--value-weight")?, "--value-weight")?
+            }
             "--game" => cfg.game = next_val(args, &mut i, "--game")?.into(),
             "--continuous" => {
                 cfg.continuous = parse_opt_bool(next_val(args, &mut i, "--continuous")?, "--continuous")?
@@ -394,6 +470,9 @@ fn parse_demo(args: &[String]) -> Result<DemoArgs> {
             continue;
         }
         match args[i].as_str() {
+            "--value-weight" => {
+                cfg.value_weight = parse_num(next_val(args, &mut i, "--value-weight")?, "--value-weight")?
+            }
             "--play-steps" => {
                 cfg.play_steps = parse_num(next_val(args, &mut i, "--play-steps")?, "--play-steps")?
             }
@@ -419,8 +498,10 @@ pub fn usage_text() -> String {
         "FOLO 2D & 3D Game-Playing World Model Runner (world-game-player)\n\n\
          SUBCOMMANDS:\n\
          \x20 train       Synthesize trajectories, optionally train WorldVae, train UNet/DiT world model\n\
-         \x20 play        Closed-loop GPU MPC gameplay benchmark vs Random & Scripted Oracle + HTML5 replay\n\
-         \x20 dream       Pure neural imagination rollout + PNG contact sheet + HTML5 dream viewer\n\
+         \x20             (ramped multi-step Self-Forcing, Shortcut distillation, Diffusion Forcing noise)\n\
+         \x20             and optional DreamerV3 WorldValueHead (--value-head)\n\
+         \x20 play        Closed-loop GPU MPC (with optional --value-head bootstrapping) vs Random & Oracle\n\
+         \x20 dream       Pure neural imagination rollout (with optional --value-head MPC) + PNG & HTML5\n\
          \x20 demo        All-in-one pipeline: train -> play -> dream (alias: all-in-one)\n\
          \x20 games       List all 9 supported 2D & 3D games and their defaults\n\n\
          GAMES ({count}): {games}\n",

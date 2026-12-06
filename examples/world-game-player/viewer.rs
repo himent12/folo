@@ -170,6 +170,7 @@ struct JsDreamFrame {
 }
 
 /// Write a self-contained HTML5 side-by-side Real vs World-Model Play Replay viewer.
+#[allow(clippy::too_many_arguments)]
 pub fn write_play_html(
     path: &Path,
     title: &str,
@@ -177,6 +178,8 @@ pub fn write_play_html(
     fps: f32,
     frames: &[PlayReplayFrame],
     chart: &PolicyComparisonChart,
+    value_bootstrapped_mpc: bool,
+    value_weight: f32,
 ) -> Result<()> {
     let mut js_frames = Vec::with_capacity(frames.len());
     for f in frames {
@@ -196,13 +199,22 @@ pub fn write_play_html(
         .map_err(|e| WorldError::Invalid(e.to_string()))?
         .replace("</", "<\\/");
     let svg_chart = build_comparison_svg(chart);
+    let mpc_badge = if value_bootstrapped_mpc {
+        format!(r#"<span class="vbadge on">DreamerV3 Value-Bootstrapped MPC (w={value_weight:.2})</span>"#)
+    } else {
+        r#"<span class="vbadge off">Standard Horizon MPC</span>"#.to_string()
+    };
     let html = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title>
 <style>
   *{{box-sizing:border-box}} body{{margin:0;padding:24px;background:#020617;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}}
-  .wrap{{max-width:980px;margin:0 auto}} h1{{margin:0 0 4px;font-size:22px}} .sub{{color:#94a3b8;font-size:13px;margin-bottom:18px}}
+  .wrap{{max-width:980px;margin:0 auto}} .hdr{{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:4px}}
+  h1{{margin:0;font-size:22px}} .sub{{color:#94a3b8;font-size:13px;margin-bottom:18px}}
+  .vbadge{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.04em}}
+  .vbadge.on{{background:#064e3b;color:#6ee7b7;border:1px solid #059669}}
+  .vbadge.off{{background:#1e293b;color:#94a3b8;border:1px solid #334155}}
   .stage{{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:14px}}
   .card{{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:12px;text-align:center}}
   .card h2{{margin:0 0 8px;font-size:13px;color:#94a3b8;text-transform:uppercase;letter-spacing:.06em}}
@@ -215,7 +227,7 @@ pub fn write_play_html(
   button:hover{{background:#334155}} input[type=range]{{accent-color:#38bdf8}} .scrub{{flex:1;min-width:180px}}
   .chart{{margin-top:8px}}
 </style></head><body><div class="wrap">
-  <h1>{title}</h1><div class="sub">{subtitle}</div>
+  <div class="hdr"><h1>{title}</h1>{mpc_badge}</div><div class="sub">{subtitle}</div>
   <div class="stage">
     <div class="card"><h2>Real Game</h2><img id="imgReal" class="frame" alt="Real Game"></div>
     <div class="card"><h2>World Model 1-Step Prediction</h2><img id="imgPred" class="frame" alt="World Model Prediction"></div>
@@ -294,6 +306,8 @@ pub fn write_dream_html(
     subtitle: &str,
     fps: f32,
     frames: &[DreamViewerFrame],
+    value_bootstrapped_mpc: bool,
+    value_weight: f32,
 ) -> Result<()> {
     let mut js_frames = Vec::with_capacity(frames.len());
     for f in frames {
@@ -310,13 +324,22 @@ pub fn write_dream_html(
     let data_json = serde_json::to_string(&js_frames)
         .map_err(|e| WorldError::Invalid(e.to_string()))?
         .replace("</", "<\\/");
+    let mpc_badge = if value_bootstrapped_mpc {
+        format!(r#"<span class="vbadge on">DreamerV3 Value-Bootstrapped MPC (w={value_weight:.2})</span>"#)
+    } else {
+        r#"<span class="vbadge off">Standard Horizon</span>"#.to_string()
+    };
     let html = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title>
 <style>
   *{{box-sizing:border-box}} body{{margin:0;padding:24px;background:#020617;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}}
-  .wrap{{max-width:760px;margin:0 auto}} h1{{margin:0 0 4px;font-size:22px}} .sub{{color:#94a3b8;font-size:13px;margin-bottom:18px}}
+  .wrap{{max-width:760px;margin:0 auto}} .hdr{{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:4px}}
+  h1{{margin:0;font-size:22px}} .sub{{color:#94a3b8;font-size:13px;margin-bottom:18px}}
+  .vbadge{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.04em}}
+  .vbadge.on{{background:#064e3b;color:#6ee7b7;border:1px solid #059669}}
+  .vbadge.off{{background:#1e293b;color:#94a3b8;border:1px solid #334155}}
   .card{{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:16px;text-align:center;margin-bottom:14px}}
   .badge{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;margin-bottom:10px}}
   .seed{{background:#1e3a8a;color:#bfdbfe}} .dream{{background:#581c87;color:#e9d5ff}}
@@ -328,7 +351,7 @@ pub fn write_dream_html(
   button{{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;padding:7px 14px;cursor:pointer;font-weight:600}}
   button:hover{{background:#334155}} input[type=range]{{accent-color:#a855f7}} .scrub{{flex:1;min-width:160px}}
 </style></head><body><div class="wrap">
-  <h1>{title}</h1><div class="sub">{subtitle}</div>
+  <div class="hdr"><h1>{title}</h1>{mpc_badge}</div><div class="sub">{subtitle}</div>
   <div class="card">
     <div id="badge" class="badge seed">SEED</div><br>
     <img id="imgDream" class="frame" alt="Neural Dream Frame">
