@@ -15,7 +15,8 @@ code's own map is [crates/README.md](../crates/README.md) and the README in each
 | [BENCH](BENCH.md) | How do I build a vision benchmark from my own images and score any model on it? |
 
 The examples are worked runs: [shapes](../examples/shapes/README.md) (the convergence test),
-[world-arena](../examples/world-arena/README.md) (the world-model walkthrough), and
+[world-arena](../examples/world-arena/README.md) (the world-model walkthrough),
+[world-game-player](../examples/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers), and
 [coco](../examples/coco/README.md) (pretraining on COCO 2017).
 
 ## Drive FOLO from an agent or a program

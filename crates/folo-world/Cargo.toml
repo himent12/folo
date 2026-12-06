@@ -44,3 +44,7 @@ harness = false
 [[example]]
 name = "world-arena"
 path = "../../examples/world-arena/main.rs"
+
+[[example]]
+name = "world-game-player"
+path = "../../examples/world-game-player/main.rs"
