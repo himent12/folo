@@ -536,3 +536,86 @@ fn bptt_ramped_self_forcing_ramps_smoothly_and_resumes_bit_exact() {
     assert_eq!(state_bits(resumed.model()), full_live);
     assert_eq!(state_bits(resumed.ema_model().unwrap()), full_ema);
 }
+
+#[test]
+fn extended_epochs_resume_and_amp_multistep_chaining_work_cleanly() {
+    let dir = TestDir::new("world-sf-curriculum-ext-amp");
+    let ds = synthetic_discrete_dataset(16);
+
+    // 1. Extended `epochs` on resume: save a 2-epoch run with `ramp = 2, steps = 2` at epoch 2,
+    //    then extend to `epochs = 3` and verify deterministic continuation (same resumed checkpoint
+    //    replayed twice produces bit-exact weights and completes all 3 epochs' steps).
+    let base_cfg = WorldTrainConfig {
+        epochs: 2,
+        warmup_iters: 1,
+        self_forcing_prob: 0.8,
+        ..base_pixel_cfg(3, WorldActionConfig::Discrete { num_actions: 3 })
+    }
+    .with_self_forcing_ramp_epochs(2)
+    .with_self_forcing_steps(2);
+    let ep2_dir = dir.join("ep2");
+    let mut part1 = WorldTrainer::new(
+        WorldTrainConfig { save_dir: Some(ep2_dir.clone()), ..base_cfg.clone() },
+        ds.clone(),
+        None,
+    )
+    .unwrap();
+    let s1 = part1.train().unwrap();
+    assert_eq!(s1.epochs_completed, 2);
+
+    let ckpt = ep2_dir.join("weights/last.folo");
+    let ext_cfg = WorldTrainConfig { epochs: 3, ..base_cfg };
+    let mut ext_a = WorldTrainer::resume(&ckpt, ext_cfg.clone(), ds.clone(), None).unwrap();
+    let sum_a = ext_a.train().unwrap();
+    assert_eq!(sum_a.epochs_completed, 3);
+    assert!(sum_a.steps_completed > s1.steps_completed);
+    assert!(sum_a.final_train_loss.total.is_finite());
+
+    let mut ext_b = WorldTrainer::resume(&ckpt, ext_cfg, ds.clone(), None).unwrap();
+    let sum_b = ext_b.train().unwrap();
+    assert_eq!(sum_a.steps_completed, sum_b.steps_completed);
+    assert_eq!(sum_a.final_train_loss.total.to_bits(), sum_b.final_train_loss.total.to_bits());
+    assert_eq!(state_bits(ext_a.model()), state_bits(ext_b.model()));
+
+    // 2. CPU AMP (`amp: true`) with 2-step chained ramped Self-Forcing + bit-exact checkpoint resume.
+    let amp_cfg = WorldTrainConfig {
+        epochs: 2,
+        amp: true,
+        warmup_iters: 1,
+        self_forcing_prob: 0.8,
+        ..base_pixel_cfg(3, WorldActionConfig::Discrete { num_actions: 3 })
+    }
+    .with_self_forcing_ramp_epochs(1)
+    .with_self_forcing_steps(2);
+    let mut amp_full = WorldTrainer::new(amp_cfg.clone(), ds.clone(), None).unwrap();
+    let amp_sum = amp_full.train().unwrap();
+    assert!(amp_sum.final_train_loss.total.is_finite());
+    let amp_live = state_bits(amp_full.model());
+    let amp_ema = state_bits(amp_full.ema_model().unwrap());
+
+    let amp_dir = dir.join("amp-s2");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_cb = stop.clone();
+    let mut amp_p1 = WorldTrainer::new(
+        WorldTrainConfig { save_dir: Some(amp_dir.clone()), ..amp_cfg.clone() },
+        ds.clone(),
+        None,
+    )
+    .unwrap()
+    .with_stop_flag(stop)
+    .with_event_callback(move |ev| {
+        if let WorldEvent::Epoch(ep) = ev
+            && ep.epoch == 1
+        {
+            stop_cb.store(true, Ordering::Release);
+        }
+    });
+    assert_eq!(amp_p1.train().unwrap().epochs_completed, 1);
+
+    let mut amp_res = WorldTrainer::resume(amp_dir.join("weights/last.folo"), amp_cfg, ds, None).unwrap();
+    let amp_res_sum = amp_res.train().unwrap();
+    assert_eq!(amp_res_sum.steps_completed, amp_sum.steps_completed);
+    assert_eq!(amp_res_sum.final_train_loss.total.to_bits(), amp_sum.final_train_loss.total.to_bits());
+    assert_eq!(state_bits(amp_res.model()), amp_live);
+    assert_eq!(state_bits(amp_res.ema_model().unwrap()), amp_ema);
+}

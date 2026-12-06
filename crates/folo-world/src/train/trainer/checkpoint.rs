@@ -17,7 +17,10 @@ use crate::train::latent::vae_fingerprint;
 use crate::vae::WorldVae;
 
 impl WorldTrainer {
-    /// Resume pixel-space training bit-exactly from a saved `.folo` world checkpoint.
+    /// Resume pixel-space training from a saved `.folo` world checkpoint (bit-exact on CPU when
+    /// resuming with the same `epochs` budget; extending `epochs` preserves the restored optimizer,
+    /// EMA, RNG, and step-based Self-Forcing ramp schedule while extending the WSD decay horizon to
+    /// the larger epoch budget).
     ///
     /// Trajectory-defining settings (`model` architecture/action/size, `flow`, `augment`, `optimizer`,
     /// `batch_size`, `grad_accum_steps`, `bptt_steps`, `terminal_oversample`, `self_forcing_prob`,

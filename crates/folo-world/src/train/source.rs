@@ -103,7 +103,12 @@ pub(super) fn build_sequence_loader(
     // (`bptt_steps > 1`) uses `rollout_len = bptt_steps`.
     let prefix_offset =
         if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
-    let loader_context_len = cfg.model.context_len + prefix_offset;
+    let loader_context_len = cfg.model.context_len.checked_add(prefix_offset).ok_or_else(|| {
+        WorldError::Invalid(format!(
+            "context_len ({}) + self_forcing_steps ({prefix_offset}) overflows usize",
+            cfg.model.context_len
+        ))
+    })?;
     let augment = is_augment_active(&cfg.augment).then(|| cfg.augment.clone());
     let cache = if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
     let lcfg = SequenceLoaderConfig {
@@ -136,7 +141,12 @@ pub(super) fn build_latent_loader(
         if cfg.model.predict_reward_done && cache.has_dones() { cfg.terminal_oversample } else { 1 };
     let prefix_offset =
         if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
-    let loader_context_len = cfg.model.context_len + prefix_offset;
+    let loader_context_len = cfg.model.context_len.checked_add(prefix_offset).ok_or_else(|| {
+        WorldError::Invalid(format!(
+            "context_len ({}) + self_forcing_steps ({prefix_offset}) overflows usize",
+            cfg.model.context_len
+        ))
+    })?;
     let loader = LatentSequenceLoader::new(
         cache,
         cfg.batch_size,

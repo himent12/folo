@@ -21,6 +21,9 @@ pub(super) struct SelfForcingChain {
     pub actions: Vec<Tensor>,
     /// Per-sample eligibility weights `[B]` for each step `0..K` (`1.0` = valid non-boundary step).
     pub masks: Vec<Vec<f32>>,
+    /// Per-step lane indices (`0..B`) where transition `start_off + k + L - 1` ended an episode
+    /// (`dones != 0`), so the sliding context resets to `RepeatFirst(gt_frame)` for subsequent steps.
+    pub reset_lanes: Vec<Vec<u32>>,
 }
 
 /// Unpack the target transition `(x1, ctx, act, rew, done)` starting at `prefix_offset` from `batch`.
@@ -60,18 +63,19 @@ pub(super) fn unpack_batch(
     let ctx_elems = l * frame_elems;
     let act_step = offset + l - 1;
 
+    let target_ep_starts = interior_ep_start_slots(batch, b, l, steps, offset);
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
     let mut x1_buf = Vec::with_capacity(b * frame_elems);
-    for bi in 0..b {
+    for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
         let base = bi * t * frame_elems + offset * frame_elems;
-        ctx_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
+        push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
         let x1_off = base + ctx_elems;
         x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
     }
 
     let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
     let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
-    let mut act = pack_action_window(batch, &cfg.action, b, l, steps, offset, true)?;
+    let mut act = pack_action_window(batch, &cfg.action, b, l, steps, offset, &target_ep_starts, true)?;
 
     let mut rew = if cfg.predict_reward_done && has_rewards {
         let mut r = Vec::with_capacity(b);
@@ -96,6 +100,7 @@ pub(super) fn unpack_batch(
     let sf_chain = if sf_steps >= 1 {
         let start_off = offset - sf_steps;
         let mut masks = vec![vec![0.0f32; b]; sf_steps];
+        let mut reset_lanes = vec![Vec::new(); sf_steps];
         let mut any_valid = false;
         // Propagate validity backward from the most recent chain step (`sf_steps - 1`) down to `0`
         // so any left-padded (`step_mask == 0`) or episode-boundary (`dones != 0`) transition masks
@@ -108,6 +113,9 @@ pub(super) fn unpack_batch(
                 let idx = bi * steps + step_idx;
                 let step_ok = batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
                 let not_done = batch.dones.get(idx).copied().unwrap_or(0) == 0;
+                if !not_done {
+                    reset_lanes[k].push(bi as u32);
+                }
                 if !(step_ok && not_done) {
                     lane_valid[bi] = false;
                 }
@@ -118,10 +126,11 @@ pub(super) fn unpack_batch(
             }
         }
         if any_valid {
+            let init_ep_starts = interior_ep_start_slots(batch, b, l, steps, start_off);
             let mut init_buf = Vec::with_capacity(b * ctx_elems);
-            for bi in 0..b {
+            for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
                 let base = bi * t * frame_elems + start_off * frame_elems;
-                init_buf.extend_from_slice(&batch.frames[base..base + ctx_elems]);
+                push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut init_buf);
             }
             let mut init_ctx = Tensor::from_vec(init_buf, [b, c_z * l, h, w])?;
             if !device.is_cpu() {
@@ -129,13 +138,23 @@ pub(super) fn unpack_batch(
             }
             let mut actions = Vec::with_capacity(sf_steps);
             for k in 0..sf_steps {
-                let mut a_k = pack_action_window(batch, &cfg.action, b, l, steps, start_off + k, false)?;
+                let step_ep_starts = interior_ep_start_slots(batch, b, l, steps, start_off + k);
+                let mut a_k = pack_action_window(
+                    batch,
+                    &cfg.action,
+                    b,
+                    l,
+                    steps,
+                    start_off + k,
+                    &step_ep_starts,
+                    false,
+                )?;
                 if !device.is_cpu() {
                     a_k = a_k.to_device(device)?;
                 }
                 actions.push(a_k);
             }
-            Some(SelfForcingChain { init_ctx, actions, masks })
+            Some(SelfForcingChain { init_ctx, actions, masks, reset_lanes })
         } else {
             None
         }
@@ -207,7 +226,9 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
         return if l == 1 {
             Ok(next_frame)
         } else {
-            let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
+            // `gt_ctx[0..L-1]` equals `cur_ctx[1..L]` bit-for-bit on non-boundary lanes and
+            // preserves `RepeatFirst` episode-boundary isolation on boundary lanes.
+            let tail = gt_ctx.narrow(1, 0, c_z * (l - 1))?;
             Ok(Tensor::cat(&[tail, next_frame], 1)?)
         };
     }
@@ -216,6 +237,7 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
         // Ground-truth frame corresponding to this step lives at slot `l - k_steps + step` of `gt_ctx`.
         let gt_slot = l - k_steps + step;
         let gt_frame = gt_ctx.narrow(1, c_z * gt_slot, c_z)?;
+        let gt_f32 = if gt_frame.dtype() == DType::F32 { gt_frame } else { gt_frame.to_dtype(DType::F32)? };
         let selected_lanes: Vec<u32> = chain.masks[step]
             .iter()
             .enumerate()
@@ -223,7 +245,7 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             .collect();
 
         let next_frame = if selected_lanes.is_empty() {
-            gt_frame
+            gt_f32
         } else {
             let k_sel = selected_lanes.len();
             let all_selected = k_sel == b;
@@ -253,8 +275,6 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             if all_selected {
                 x_self
             } else {
-                let gt_f32 =
-                    if gt_frame.dtype() == DType::F32 { gt_frame } else { gt_frame.to_dtype(DType::F32)? };
                 let mut merge: Vec<u32> = (0..b as u32).collect();
                 for (pos, &lane) in selected_lanes.iter().enumerate() {
                     merge[lane as usize] = (b + pos) as u32;
@@ -269,13 +289,81 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             next_frame
         } else {
             let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
-            Tensor::cat(&[tail, next_frame], 1)?
+            let shifted = Tensor::cat(&[tail, next_frame.clone()], 1)?;
+            let rst = &chain.reset_lanes[step];
+            if rst.is_empty() {
+                shifted
+            } else if rst.len() == b {
+                Tensor::cat(&vec![next_frame; l], 1)?
+            } else {
+                // On lanes that crossed an interior episode boundary (`dones != 0`), reset the
+                // entire sliding context to `RepeatFirst(next_frame)` so later chain steps never
+                // read pre-reset frames from the ended episode.
+                let rst_cpu = Tensor::from_slice(rst, [rst.len()])?;
+                let rst_idx = if device.is_cpu() { rst_cpu } else { rst_cpu.to_device(device)? };
+                let rst_frame = next_frame.index_select(0, &rst_idx)?;
+                let rst_rows = Tensor::cat(&vec![rst_frame; l], 1)?;
+                let mut merge: Vec<u32> = (0..b as u32).collect();
+                for (pos, &lane) in rst.iter().enumerate() {
+                    merge[lane as usize] = (b + pos) as u32;
+                }
+                let merge_cpu = Tensor::from_slice(&merge, [b])?;
+                let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
+                Tensor::cat(&[shifted, rst_rows], 0)?.index_select(0, &merge_idx)?
+            }
         };
     }
 
     Ok(cur_ctx)
 }
 
+/// For each batch lane, find the first post-boundary slot (`0..l`) within context window `offset`
+/// when an interior `dones != 0` occurs before the window's final action slot (`l - 1`).
+fn interior_ep_start_slots(
+    batch: &SequenceBatch,
+    b: usize,
+    l: usize,
+    steps: usize,
+    offset: usize,
+) -> Vec<usize> {
+    let mut ep_starts = vec![0usize; b];
+    if l > 1 && batch.dones.len() >= b * steps {
+        for (bi, start_slot) in ep_starts.iter_mut().enumerate() {
+            let mut s0 = 0usize;
+            for slot in 0..(l - 1) {
+                if batch.dones[bi * steps + offset + slot] != 0 {
+                    s0 = slot + 1;
+                }
+            }
+            *start_slot = s0;
+        }
+    }
+    ep_starts
+}
+
+/// Append one sample's `[L, C_z, H, W]` context frames starting at `base`, applying `RepeatFirst`
+/// padding over pre-boundary slots `0..ep_start`.
+fn push_context_frames(
+    frames: &[f32],
+    base: usize,
+    ep_start: usize,
+    frame_elems: usize,
+    ctx_elems: usize,
+    dst: &mut Vec<f32>,
+) {
+    if ep_start == 0 {
+        dst.extend_from_slice(&frames[base..base + ctx_elems]);
+    } else {
+        let first_off = base + ep_start * frame_elems;
+        let first_frame = &frames[first_off..first_off + frame_elems];
+        for _ in 0..ep_start {
+            dst.extend_from_slice(first_frame);
+        }
+        dst.extend_from_slice(&frames[first_off..base + ctx_elems]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pack_action_window(
     batch: &SequenceBatch,
     action_cfg: &WorldActionConfig,
@@ -283,17 +371,19 @@ fn pack_action_window(
     l: usize,
     steps: usize,
     offset: usize,
+    ep_start_slots: &[usize],
     force_last_valid: bool,
 ) -> Result<Tensor> {
     match *action_cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let null_idx = num_actions as u32;
             let mut a = Vec::with_capacity(b * l);
-            for bi in 0..b {
+            for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
                 for slot in 0..l {
                     let idx = bi * steps + offset + slot;
-                    let valid = (force_last_valid && slot + 1 == l)
-                        || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    let valid = slot >= ep_start
+                        && ((force_last_valid && slot + 1 == l)
+                            || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
                     a.push(if valid { batch.actions_discrete[idx] } else { null_idx });
                 }
             }
@@ -301,11 +391,12 @@ fn pack_action_window(
         }
         WorldActionConfig::Continuous { dim } => {
             let mut a = Vec::with_capacity(b * l * (dim + 1));
-            for bi in 0..b {
+            for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
                 for slot in 0..l {
                     let idx = bi * steps + offset + slot;
-                    let valid = (force_last_valid && slot + 1 == l)
-                        || batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
+                    let valid = slot >= ep_start
+                        && ((force_last_valid && slot + 1 == l)
+                            || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
                     if valid {
                         let off = idx * dim;
                         a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
@@ -495,10 +586,18 @@ mod tests {
         use folo_core::is_grad_enabled;
         use folo_nn::Module;
 
+        #[derive(Clone)]
+        struct SpyCall {
+            batch: usize,
+            grad_enabled: bool,
+            ctx_slots: Vec<Vec<f32>>,
+            act_slots: Vec<Vec<f32>>,
+        }
+
         struct ShiftAddSpy {
             cfg: WorldModelConfig,
             delta: f32,
-            calls: Mutex<Vec<(usize, bool, Vec<f32>)>>,
+            calls: Mutex<Vec<SpyCall>>,
         }
 
         impl Module for ShiftAddSpy {}
@@ -513,15 +612,25 @@ mod tests {
                 context: &Tensor,
                 _t: &Tensor,
                 _tau: &Tensor,
-                _action: &Tensor,
+                action: &Tensor,
             ) -> Result<VelocityOutput> {
                 let (b, c_z, h, w) = x_t.dims4()?;
                 let l = self.cfg.context_len;
-                let last_slot = context.narrow(1, c_z * (l - 1), c_z)?;
-                let vals = last_slot.to_vec::<f32>()?;
                 let plane = c_z * h * w;
-                let last_per_lane: Vec<f32> = (0..b).map(|bi| vals[bi * plane]).collect();
-                self.calls.lock().unwrap().push((b, is_grad_enabled(), last_per_lane));
+                let ctx_vals = context.to_vec::<f32>()?;
+                let ctx_slots: Vec<Vec<f32>> =
+                    (0..b).map(|bi| (0..l).map(|s| ctx_vals[(bi * l + s) * plane]).collect()).collect();
+                let act_vals = action.to_vec::<f32>()?;
+                let act_stride = act_vals.len() / b;
+                let act_slots: Vec<Vec<f32>> =
+                    (0..b).map(|bi| act_vals[bi * act_stride..(bi + 1) * act_stride].to_vec()).collect();
+                self.calls.lock().unwrap().push(SpyCall {
+                    batch: b,
+                    grad_enabled: is_grad_enabled(),
+                    ctx_slots,
+                    act_slots,
+                });
+                let last_slot = context.narrow(1, c_z * (l - 1), c_z)?;
                 // At t = 0: x1_hat = z0 + v = last_slot + delta (proves step k reads step k-1's output!).
                 let target = last_slot.add_scalar(self.delta)?;
                 let velocity = target.sub(x_t)?;
@@ -533,8 +642,10 @@ mod tests {
         // lane 0: all steps valid -> masks = [1, 1, 1] -> slots [1, 2, 3] become [f3+0.1, f3+0.2, f3+0.3].
         // lane 1: left-padded (`step_mask[0..5] = 0`, `step_mask[5..7] = 1`) -> masks = [0, 0, 1]
         //         (only k = 2 runs, reading GT slot at k = 2 and producing gt + 0.1 in slot 3).
-        // lane 2: interior done at k = 1 (`dones[4] = 1`) -> backward propagation masks k = 0 and k = 1
-        //         to 0.0 while k = 2 stays 1.0!
+        // lane 2: interior done at k = 1 (`dones[4] = 1`, so frame 5 is the first post-reset frame) ->
+        //         backward propagation masks k = 0 and k = 1 to 0.0, step k = 1 resets lane 2's sliding
+        //         context to `RepeatFirst(f5)`, and k = 2 sees ONLY `[f5, f5, f5, f5]` and `[null, null,
+        //         null, a5]` with zero pre-reset frame or action leakage!
         let l = 4usize;
         let k = 3usize;
         let t = l + k + 1;
@@ -571,21 +682,44 @@ mod tests {
         };
         let cfg =
             WorldModelConfig::new(WorldScale::TinyTest, [8, 8], l, WorldActionConfig::Continuous { dim: 2 });
-        let ((_, ctx, _, _, _), chain) =
+        let ((_, ctx, act, _, _), chain) =
             unpack_batch(&batch, &cfg, k, false, false, true, Device::Cpu).unwrap();
         let chain = chain.expect("3-step chain present");
         assert_eq!(chain.actions.len(), 3);
         assert_eq!(chain.masks, vec![vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0], vec![1.0, 1.0, 1.0]]);
+        assert_eq!(chain.reset_lanes, vec![vec![], vec![2], vec![]]);
 
-        let spy = ShiftAddSpy { cfg, delta: 0.1, calls: Mutex::new(Vec::new()) };
+        let spy = ShiftAddSpy { cfg: cfg.clone(), delta: 0.1, calls: Mutex::new(Vec::new()) };
         let sf_ctx = apply_self_forcing(&spy, &ctx, &chain, false, &mut Rng::seed(21)).unwrap();
         let calls = spy.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 3);
         // Compacted batches: k=0 -> B=1, k=1 -> B=1, k=2 -> B=3; all strictly no_grad.
-        assert_eq!(calls[0].0, 1);
-        assert_eq!(calls[1].0, 1);
-        assert_eq!(calls[2].0, 3);
-        assert!(calls.iter().all(|c| !c.1), "all SF chain forwards must run under no_grad");
+        assert_eq!(calls[0].batch, 1);
+        assert_eq!(calls[1].batch, 1);
+        assert_eq!(calls[2].batch, 3);
+        assert!(calls.iter().all(|c| !c.grad_enabled), "all SF chain forwards must run under no_grad");
+
+        // Verify full context & action windows at k = 2 for lane 2 (interior done at transition 4):
+        // all 4 context slots must equal post-reset frame 5 (`f2_5`), and pre-reset action slots 0..3
+        // must be zeroed null tokens `[0, 0, 0]` while slot 3 is `[0.25, 0.25, 1.0]`.
+        let f2_5 = -0.5 + 2.0 * 0.2 + 5.0 * 0.05;
+        for (s, &val) in calls[2].ctx_slots[2].iter().enumerate() {
+            assert!(
+                (val - f2_5).abs() < 1e-6,
+                "lane 2 k=2 slot {s} must be RepeatFirst(f5={f2_5}), got {val}"
+            );
+        }
+        assert_eq!(
+            calls[2].act_slots[2],
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 1.0],
+            "lane 2 k=2 pre-reset actions must be masked to null tokens"
+        );
+        // Target action window for lane 2 (offset=3, done at step 4 -> ep_start=2) masks slots 0..2.
+        let target_acts = act.to_vec::<f32>().unwrap();
+        assert_eq!(
+            &target_acts[2 * 12..3 * 12],
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 1.0, 0.25, 0.25, 1.0]
+        );
 
         let orig = ctx.to_vec::<f32>().unwrap();
         let got = sf_ctx.to_vec::<f32>().unwrap();
@@ -596,7 +730,7 @@ mod tests {
         assert!((got[2 * plane] - (f0_3 + 0.2)).abs() < 1e-5);
         assert!((got[3 * plane] - (f0_3 + 0.3)).abs() < 1e-5);
 
-        // Lane 1 & Lane 2: slots 0..3 exact GT, slot 3 = GT(slot 2) + 0.1!
+        // Lane 1 & Lane 2: slots 0..3 exact GT (RepeatFirst(f5) on lane 2), slot 3 = GT(slot 2) + 0.1!
         for bi in [1usize, 2usize] {
             let base = bi * l * plane;
             for s in 0..3 {
@@ -611,5 +745,31 @@ mod tests {
                 "lane {bi} slot 3 must be self-forced from GT slot 2"
             );
         }
+
+        // Strict pre-reset isolation: mutating all pre-reset frames (0..5) & actions (0..5) on lane 2
+        // must leave lane 2's k=2 call inputs and final `sf_ctx` bit-identical!
+        let mut perturbed = batch;
+        for fi in 0..5 {
+            let off = (2 * t + fi) * plane;
+            for v in &mut perturbed.frames[off..off + plane] {
+                *v = -0.99;
+            }
+        }
+        for si in 0..5 {
+            let off = (2 * steps + si) * 2;
+            perturbed.actions_continuous[off] = -0.77;
+            perturbed.actions_continuous[off + 1] = 0.88;
+        }
+        let ((_, ctx_p, act_p, _, _), chain_p) =
+            unpack_batch(&perturbed, &cfg, k, false, false, true, Device::Cpu).unwrap();
+        let spy_p = ShiftAddSpy { cfg, delta: 0.1, calls: Mutex::new(Vec::new()) };
+        let sf_ctx_p =
+            apply_self_forcing(&spy_p, &ctx_p, chain_p.as_ref().unwrap(), false, &mut Rng::seed(21)).unwrap();
+        let calls_p = spy_p.calls.lock().unwrap().clone();
+        assert_eq!(calls_p[2].ctx_slots[2], calls[2].ctx_slots[2]);
+        assert_eq!(calls_p[2].act_slots[2], calls[2].act_slots[2]);
+        assert_eq!(act_p.to_vec::<f32>().unwrap(), target_acts);
+        let got_p = sf_ctx_p.to_vec::<f32>().unwrap();
+        assert_eq!(&got_p[2 * l * plane..3 * l * plane], &got[2 * l * plane..3 * l * plane]);
     }
 }

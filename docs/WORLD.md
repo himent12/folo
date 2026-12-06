@@ -205,15 +205,24 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   validation.
 - **Autoregressive Self-Forcing:** `self_forcing_prob` (default `0.20`, legacy serde default `0.0`) activates
   after `warmup_iters` for both single-step (`bptt_steps == 1`) and multi-step truncated BPTT (`bptt_steps > 1`)
-  training, replacing the most recent context frame slot (`L - 1`) with a detached (`no_grad`) 1-step `t = 0`
-  model prediction (clamped to `[-1, 1]` in pixel space, unclamped when `latent_space = true`, skipping
-  left-padded/terminal/truncated predecessors) so both the UNet, `SpatialMemoryCell`, and `RewardDoneHead` train
-  on the model's own autoregressive rollout distribution:
-  - *Single-step (`bptt_steps == 1`):* requests one preceding context frame (`T = L + 2`, keeping
-    `rollout_len = 1` so 100% of episode-final terminal transitions remain included); when `memory_channels > 0`,
-    both the generated predecessor and supervised transition start from zero recurrent state.
+  training, with an optional linear curriculum ramp `self_forcing_ramp_epochs` (default `0` = immediate post-warmup
+  switch; when `> 0`, linearly ramps effective Self-Forcing probability from `0.0` at `step == warmup_iters` to
+  `self_forcing_prob` over `self_forcing_ramp_epochs * steps_per_epoch` optimizer steps). Detached (`no_grad`)
+  1-step `t = 0` model predictions (clamped to `[-1, 1]` in pixel space, unclamped when `latent_space = true`,
+  skipping left-padded/terminal/truncated predecessors) replace the trailing context slot(s) so the UNet,
+  `SpatialMemoryCell`, and `RewardDoneHead` train directly on the model's own autoregressive rollout distribution:
+  - *Single-step (`bptt_steps == 1`):* controlled by `self_forcing_steps` (`1..=context_len`, default `1`, ignored
+    when `bptt_steps > 1`). Requests `K = self_forcing_steps` preceding context frames (`T = L + K + 1`, keeping
+    `rollout_len = 1` so 100% of episode-final terminal transitions remain included) and chains `K` detached
+    1-step `t = 0` predictions through the sliding context window to substitute slots `[L - K .. L]` on each lane's
+    contiguous non-boundary suffix (`step_mask != 0 && dones == 0`), resetting sliding contexts to `RepeatFirst` and
+    nulling pre-reset actions across interior episode boundaries so frames never leak across episodes. When
+    `memory_channels > 0`, both the generated predecessors and supervised transition start from zero recurrent state.
+    Direct `WorldTrainer::step_batch` calls keep `prefix_offset = 0` (first-target supervision without single-step
+    Self-Forcing) for backward compatibility with external batch callers.
   - *Multi-step BPTT (`bptt_steps > 1`):* on each unroll step `k = 1..bptt_steps`, samples a deterministic
-    per-lane Bernoulli subset over eligible non-boundary, unpadded lanes (`step_mask != 0 && dones == 0` at step
+    per-lane Bernoulli subset using the effective (ramped) Self-Forcing probability over eligible non-boundary,
+    unpadded lanes (`step_mask != 0 && dones == 0` at step
     `k - 1`), compacts only the selected lanes via `index_select` for the detached `t = 0` prediction from step
     `k - 1`'s context, action, and detached incoming recurrent state, and merges the predicted frames into
     slot `L - 1` (keeping older context slots `0..L-2` at ground truth while letting consecutive selected steps

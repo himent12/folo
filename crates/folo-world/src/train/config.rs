@@ -96,8 +96,9 @@ pub struct WorldTrainConfig {
     /// training transitions when `model.predict_reward_done && train_ds.has_dones()`.
     #[serde(default = "default_legacy_terminal_oversample")]
     pub terminal_oversample: usize,
-    /// Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of replacing the most
-    /// recent context frame slot (`L - 1`) with a detached (`no_grad`) 1-step `t = 0` model prediction
+    /// Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of replacing the
+    /// final context frame slot(s) (`[L - self_forcing_steps .. L]` for `bptt_steps == 1`, or slot
+    /// `L - 1` for `bptt_steps > 1`) with detached (`no_grad`) 1-step `t = 0` model predictions
     /// after warmup (Self-Forcing; clamped to `[-1, 1]` in pixel space, unclamped when
     /// `model.latent_space == true`).
     ///
@@ -117,10 +118,11 @@ pub struct WorldTrainConfig {
     pub self_forcing_ramp_epochs: u32,
     /// Number of consecutive detached (`no_grad`) 1-step `t = 0` self-generated context rollouts
     /// chained during single-step (`bptt_steps == 1`) Self-Forcing (default `1`, valid
-    /// `1..=model.context_len`). When `> 1` and `self_forcing_prob > 0.0`, loads
-    /// `self_forcing_steps` extra preceding transitions (`T = L + self_forcing_steps + 1`, keeping
-    /// `rollout_len = 1` so episode-final terminal transitions remain included) and substitutes the
-    /// final `self_forcing_steps` context slots `[L - K .. L]` on eligible non-boundary lanes.
+    /// `1..=model.context_len`; ignored when `bptt_steps > 1`, where BPTT unrolling already chains
+    /// across steps). When `> 1` and `self_forcing_prob > 0.0`, loads `self_forcing_steps` extra
+    /// preceding transitions (`T = L + self_forcing_steps + 1`, keeping `rollout_len = 1` so
+    /// episode-final terminal transitions remain included) and substitutes the final
+    /// `self_forcing_steps` context slots `[L - K .. L]` on eligible non-boundary lanes.
     #[serde(default = "default_self_forcing_steps")]
     pub self_forcing_steps: usize,
     /// Optional run directory for writing `weights/last.folo` and `weights/best.folo`.
