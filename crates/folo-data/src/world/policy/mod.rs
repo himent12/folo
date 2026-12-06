@@ -1,0 +1,200 @@
+//! Deterministic scripted policies (`Random`, `Expert`, `Mixed`) for synthetic world environments.
+//!
+//! Zero `libm` calls: uses only IEEE basic ops (`+ - * / sqrt`) and [`Rng`].
+
+mod arcade;
+mod core;
+mod game3d;
+
+use crate::rng::Rng;
+use crate::world::types::{Action, ActionSpace, StepInfo};
+use serde::{Deserialize, Serialize};
+
+/// Behaviour profile for [`ScriptedPolicy`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicyKind {
+    /// Sticky random exploration: repeats the previous action with probability `sticky_prob`.
+    Random {
+        /// Probability in `[0, 1]` of repeating the previous action.
+        sticky_prob: f32,
+    },
+    /// Deterministic closed-loop expert tailored to each built-in environment (`arena`, `breakout`, `drive`,
+    /// `pong`, `snake`, `shooter`, `pacman`, `fps3d`, `flight3d`, `racer3d`).
+    Expert,
+    /// Blend of expert control, sticky random exploration, and adversarial boundary/extreme-action probes.
+    Mixed {
+        /// Probability of choosing the expert action on non-sticky, non-probe steps.
+        expert_prob: f32,
+        /// Probability of sticking with the previous action.
+        sticky_prob: f32,
+        /// Probability of launching a short extreme-action edge-probe burst.
+        edge_probe_prob: f32,
+    },
+}
+
+impl Default for PolicyKind {
+    fn default() -> Self {
+        PolicyKind::Mixed { expert_prob: 0.55, sticky_prob: 0.65, edge_probe_prob: 0.12 }
+    }
+}
+
+/// Trait implemented by policies that pick an [`Action`] given the current [`StepInfo`] and [`Rng`].
+pub trait Policy: Send {
+    /// Resets any internal sticky/burst state at the start of an episode.
+    fn reset(&mut self) {}
+
+    /// Picks the next action for `env_name` within `space`.
+    fn act(&mut self, env_name: &str, space: &ActionSpace, info: &StepInfo, rng: &mut Rng) -> Action;
+}
+
+/// Stateful deterministic scripted policy driven by [`PolicyKind`].
+#[derive(Clone, Debug)]
+pub struct ScriptedPolicy {
+    kind: PolicyKind,
+    last_action: Option<Action>,
+    probe_remaining: u8,
+    probe_action: Option<Action>,
+    snake_step_hint: [Option<f32>; 2],
+}
+
+impl ScriptedPolicy {
+    /// Creates a new scripted policy of `kind`.
+    pub fn new(kind: PolicyKind) -> Self {
+        ScriptedPolicy {
+            kind,
+            last_action: None,
+            probe_remaining: 0,
+            probe_action: None,
+            snake_step_hint: [None, None],
+        }
+    }
+
+    /// The policy's configuration.
+    pub fn kind(&self) -> &PolicyKind {
+        &self.kind
+    }
+
+    fn update_snake_step_hint(&mut self, info: &StepInfo) {
+        if let Some(head) = info.entities.iter().find(|e| e.kind == "head" && e.active) {
+            if head.vx.abs() > 0.25 {
+                self.snake_step_hint[0] = Some(head.vx.abs());
+            }
+            if head.vy.abs() > 0.25 {
+                self.snake_step_hint[1] = Some(head.vy.abs());
+            }
+            let mut prev = (head.x, head.y);
+            for b in info.entities.iter().filter(|e| e.kind == "body" && e.active) {
+                let dx = (b.x - prev.0).abs();
+                let dy = (b.y - prev.1).abs();
+                if dx > 0.5 && dy < 0.25 {
+                    self.snake_step_hint[0] = Some(dx);
+                }
+                if dy > 0.5 && dx < 0.25 {
+                    self.snake_step_hint[1] = Some(dy);
+                }
+                prev = (b.x, b.y);
+            }
+        }
+    }
+}
+
+impl Policy for ScriptedPolicy {
+    fn reset(&mut self) {
+        self.last_action = None;
+        self.probe_remaining = 0;
+        self.probe_action = None;
+        self.snake_step_hint = [None, None];
+    }
+
+    fn act(&mut self, env_name: &str, space: &ActionSpace, info: &StepInfo, rng: &mut Rng) -> Action {
+        if env_name == "snake" {
+            if info.step == 0 {
+                self.snake_step_hint = [None, None];
+            }
+            self.update_snake_step_hint(info);
+        }
+        let pick_expert = |hint: [Option<f32>; 2]| {
+            if env_name == "snake" {
+                arcade::snake_expert_with_hint(space, info, hint)
+            } else {
+                expert_action(env_name, space, info)
+            }
+        };
+        let action = match &self.kind {
+            PolicyKind::Random { sticky_prob } => {
+                if let Some(prev) = &self.last_action
+                    && rng.chance(*sticky_prob)
+                {
+                    prev.clone()
+                } else {
+                    sample_random_action(space, rng)
+                }
+            }
+            PolicyKind::Expert => pick_expert(self.snake_step_hint),
+            PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
+                if self.probe_remaining > 0 {
+                    self.probe_remaining -= 1;
+                    self.probe_action.clone().unwrap_or_else(|| sample_edge_action(space, rng))
+                } else if rng.chance(*edge_probe_prob) {
+                    let act = sample_edge_action(space, rng);
+                    self.probe_remaining = (2 + rng.below(4)) as u8;
+                    self.probe_action = Some(act.clone());
+                    act
+                } else if let Some(prev) = &self.last_action
+                    && rng.chance(*sticky_prob)
+                {
+                    prev.clone()
+                } else if rng.chance(*expert_prob) {
+                    pick_expert(self.snake_step_hint)
+                } else {
+                    sample_random_action(space, rng)
+                }
+            }
+        };
+        self.last_action = Some(action.clone());
+        action
+    }
+}
+
+fn sample_random_action(space: &ActionSpace, rng: &mut Rng) -> Action {
+    match space {
+        ActionSpace::Discrete { names } => Action::Discrete(rng.below(names.len()) as u32),
+        ActionSpace::Continuous { dim, low, high, .. } => {
+            Action::Continuous((0..*dim).map(|i| rng.uniform(low[i], high[i])).collect())
+        }
+    }
+}
+
+fn sample_edge_action(space: &ActionSpace, rng: &mut Rng) -> Action {
+    match space {
+        ActionSpace::Discrete { names } => {
+            // Bias toward non-noop directional actions when available.
+            if names.len() > 1 {
+                Action::Discrete((1 + rng.below(names.len() - 1)) as u32)
+            } else {
+                Action::Discrete(0)
+            }
+        }
+        ActionSpace::Continuous { dim, low, high, .. } => {
+            Action::Continuous((0..*dim).map(|i| if rng.chance(0.5) { high[i] } else { low[i] }).collect())
+        }
+    }
+}
+
+/// Stateless closed-loop expert policy for built-in environments.
+pub fn expert_action(env_name: &str, space: &ActionSpace, info: &StepInfo) -> Action {
+    match env_name {
+        "arena" => core::arena_expert(space, info),
+        "breakout" => core::breakout_expert(space, info),
+        "drive" => core::drive_expert(space, info),
+        "pong" => arcade::pong_expert(space, info),
+        "snake" => arcade::snake_expert(space, info),
+        "shooter" => arcade::shooter_expert(space, info),
+        "pacman" => arcade::pacman_expert(space, info),
+        "fps3d" => game3d::fps3d_expert(space, info),
+        "flight3d" => game3d::flight3d_expert(space, info),
+        "racer3d" => game3d::racer3d_expert(space, info),
+        _ => space.default_action(),
+    }
+}

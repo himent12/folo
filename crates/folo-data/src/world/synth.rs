@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorldSynthConfig {
-    /// Built-in environment name (`"arena"`, `"breakout"`, or `"drive"`).
+    /// Built-in environment name (any entry in [`crate::world::ALL_ENV_NAMES`]).
     pub environment: String,
     /// Total episodes to generate across `train` and `val`.
     pub episodes: usize,
