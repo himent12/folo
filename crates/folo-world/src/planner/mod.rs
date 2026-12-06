@@ -46,7 +46,7 @@ use self::cem::{CemWarmStart, plan_cem};
 use self::exhaustive::plan_exhaustive;
 use self::mppi::{MppiWarmStart, plan_mppi};
 
-pub use self::scoring::{BranchScoreContext, BranchScorer, TrajectoryAccumulator};
+pub use self::scoring::{BranchScoreContext, BranchScorer, TrajectoryAccumulator, ValueBootstrappedScorer};
 
 /// Planning algorithm executed by [`WorldPlanner`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

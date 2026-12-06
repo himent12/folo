@@ -8,7 +8,7 @@
 //! asynchronously via `folo_gpu::download_many_async` and pass the decoded slices to
 //! [`TrajectoryAccumulator::accumulate_values`].
 
-use folo_core::DType;
+use folo_core::{DType, Device, no_grad};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 
@@ -16,7 +16,7 @@ use crate::batched_rollout::{
     BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState, BatchedRolloutStep,
 };
 use crate::error::{Result, WorldError};
-use crate::model::WorldModel;
+use crate::model::{WorldModel, WorldValueHead};
 
 use super::PlannerConfig;
 
@@ -61,6 +61,193 @@ where
 {
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
         self(ctx)
+    }
+}
+
+enum InnerScorer<'a> {
+    Owned(Box<dyn BranchScorer + 'a>),
+    Borrowed(&'a mut (dyn BranchScorer + 'a)),
+}
+
+impl InnerScorer<'_> {
+    fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
+        match self {
+            Self::Owned(s) => s.score_step(ctx),
+            Self::Borrowed(s) => s.score_step(ctx),
+        }
+    }
+}
+
+/// `wasm32`-clean [`BranchScorer`] that bootstraps imagined rollout returns at the terminal
+/// horizon step (`ctx.rollout_step + 1 == terminal_horizon_steps`) using a [`WorldValueHead`].
+///
+/// On every non-final rollout step, passes through `(rewards, done_probs)` from the optional inner
+/// [`BranchScorer`] (or directly from the world model's reward/done heads when no inner scorer is
+/// attached). On the final rollout step `H - 1`, slices `ctx.step.raw_latents` to
+/// `0..ctx.active_branches`, runs `value_head.predict_value` under [`folo_core::no_grad`], and
+/// adds `discount * (1.0 - done_prob) * value_weight * V(s_H)` to that step's reward.
+///
+/// Combined with [`TrajectoryAccumulator`] (`survival_weighting = true`), which weights step
+/// `H - 1` by `discount^(H - 1) * S_{H - 1}`, this yields the exact survival-discounted
+/// bootstrapped return:
+///
+/// `R_total = sum_{t=0}^{H-1} gamma^t * (S_t * r_t - terminal_penalty * S_t * d_t)
+///            + gamma^H * S_H * value_weight * V(s_H)`
+///
+/// where `S_H = S_{H - 1} * (1 - d_{H - 1})`.
+pub struct ValueBootstrappedScorer<'a> {
+    value_head: &'a WorldValueHead,
+    inner: Option<InnerScorer<'a>>,
+    terminal_horizon_steps: usize,
+    discount: f32,
+    value_weight: f32,
+}
+
+impl<'a> ValueBootstrappedScorer<'a> {
+    /// Construct a [`ValueBootstrappedScorer`] using model reward/done heads for intermediate steps
+    /// and `value_head` for terminal bootstrapping at `terminal_horizon_steps` (`config.horizon *
+    /// config.action_repeat`), with default `value_weight = 1.0`.
+    pub fn new(value_head: &'a WorldValueHead, terminal_horizon_steps: usize, discount: f32) -> Result<Self> {
+        if terminal_horizon_steps == 0 {
+            return Err(WorldError::Invalid(
+                "ValueBootstrappedScorer: terminal_horizon_steps must be >= 1".into(),
+            ));
+        }
+        if !discount.is_finite() || discount <= 0.0 || discount > 1.0 {
+            return Err(WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: discount must be finite and in (0.0, 1.0], got {discount}"
+            )));
+        }
+        Ok(Self { value_head, inner: None, terminal_horizon_steps, discount, value_weight: 1.0 })
+    }
+
+    /// Construct a [`ValueBootstrappedScorer`] matching `config.horizon * config.action_repeat`
+    /// and `config.discount`.
+    pub fn from_planner_config(value_head: &'a WorldValueHead, config: &PlannerConfig) -> Result<Self> {
+        let terminal_steps = config.horizon.checked_mul(config.action_repeat).ok_or_else(|| {
+            WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: horizon ({}) * action_repeat ({}) overflows usize",
+                config.horizon, config.action_repeat
+            ))
+        })?;
+        Self::new(value_head, terminal_steps, config.discount)
+    }
+
+    /// Attach an owned inner [`BranchScorer`] (or closure) producing per-step `(rewards, done_probs)`.
+    pub fn with_inner<S: BranchScorer + 'a>(mut self, scorer: S) -> Self {
+        self.inner = Some(InnerScorer::Owned(Box::new(scorer)));
+        self
+    }
+
+    /// Attach a mutably borrowed inner [`BranchScorer`] producing per-step `(rewards, done_probs)`.
+    pub fn with_inner_ref(mut self, scorer: &'a mut (dyn BranchScorer + 'a)) -> Self {
+        self.inner = Some(InnerScorer::Borrowed(scorer));
+        self
+    }
+
+    /// Set the scalar multiplier applied to the terminal value estimate `V(s_H)` (default `1.0`,
+    /// must be finite and `>= 0.0`).
+    pub fn with_value_weight(mut self, value_weight: f32) -> Result<Self> {
+        if !value_weight.is_finite() || value_weight < 0.0 {
+            return Err(WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: value_weight must be finite and >= 0.0, got {value_weight}"
+            )));
+        }
+        self.value_weight = value_weight;
+        Ok(self)
+    }
+
+    /// Borrow the underlying [`WorldValueHead`].
+    pub fn value_head(&self) -> &'a WorldValueHead {
+        self.value_head
+    }
+
+    /// Total rollout transitions (`horizon * action_repeat`) at which terminal bootstrapping triggers.
+    pub fn terminal_horizon_steps(&self) -> usize {
+        self.terminal_horizon_steps
+    }
+
+    /// Discount factor `gamma` used for the terminal bootstrap term `gamma * (1 - d_{H-1}) * V(s_H)`.
+    pub fn discount(&self) -> f32 {
+        self.discount
+    }
+
+    /// Scalar multiplier applied to `V(s_H)`.
+    pub fn value_weight(&self) -> f32 {
+        self.value_weight
+    }
+}
+
+impl BranchScorer for ValueBootstrappedScorer<'_> {
+    fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
+        let active = ctx.active_branches;
+        let (mut rewards, done_probs) = match self.inner.as_mut() {
+            Some(inner) => {
+                let (r, d) = inner.score_step(ctx)?;
+                if r.len() != active || d.len() != active {
+                    return Err(WorldError::Invalid(format!(
+                        "ValueBootstrappedScorer: inner scorer returned ({}, {}) entries, expected ({active}, {active})",
+                        r.len(),
+                        d.len()
+                    )));
+                }
+                (r, d)
+            }
+            None => (ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()),
+        };
+
+        if active == 0
+            || ctx.rollout_step.saturating_add(1) != self.terminal_horizon_steps
+            || self.value_weight == 0.0
+        {
+            return Ok((rewards, done_probs));
+        }
+
+        let batch = ctx.step.batch_size();
+        if active > batch {
+            return Err(WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: active_branches ({active}) exceeds step batch_size ({batch})"
+            )));
+        }
+        let active_latents = if active == batch {
+            ctx.step.raw_latents.clone()
+        } else {
+            ctx.step.raw_latents.narrow(0, 0, active)?
+        };
+
+        let vals = {
+            let _ng = no_grad();
+            let v = self.value_head.predict_value(&active_latents)?;
+            let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
+            v_cpu.to_vec::<f32>()?
+        };
+        if vals.len() != active {
+            return Err(WorldError::Invalid(format!(
+                "ValueBootstrappedScorer: value_head returned {} values, expected {active}",
+                vals.len()
+            )));
+        }
+
+        let gamma = f64::from(self.discount);
+        let weight = f64::from(self.value_weight);
+        for b in 0..active {
+            let r = rewards[b];
+            let d = done_probs[b];
+            let v = vals[b];
+            if !r.is_finite() || !d.is_finite() || !v.is_finite() {
+                return Err(WorldError::Invalid(format!(
+                    "ValueBootstrappedScorer: branch {b} has non-finite reward ({r}), done_prob ({d}), or value ({v})"
+                )));
+            }
+            let cont = (1.0 - f64::from(d).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let total = f64::from(r) + gamma * cont * weight * f64::from(v);
+            rewards[b] = checked_f64_to_f32(
+                total,
+                &format!("ValueBootstrappedScorer branch {b} bootstrapped reward"),
+            )?;
+        }
+
+        Ok((rewards, done_probs))
     }
 }
 

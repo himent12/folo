@@ -347,6 +347,29 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   of `reward_tensor`/`done_logits` are unsupported, so browser WebGPU callers should drive
   `BatchedRolloutEngine::step_batch_latents` asynchronously with `folo_gpu::download_many_async` and pass
   decoded slices into `TrajectoryAccumulator::accumulate_values`.
+- **DreamerV3 symlog two-hot value estimation & terminal MPC bootstrapping (`WorldValueHead`,
+  `ValueHeadTrainer`, `ValueBootstrappedScorer`):**
+  - `SymlogTwoHot` encodes arbitrary scalar returns across many orders of magnitude into sparse
+    two-hot weights over `num_bins` (default `255`, odd so `0.0` is an exact center) uniformly spaced
+    bins in `[-max_symlog, +max_symlog]` (default `20.0`), decodes expectations in `F32` via
+    `symexp(sum_k softmax(logits)_k * bin_k)`, and computes AMP-safe `F32` two-hot cross-entropy loss.
+  - `WorldValueHead` (`wasm32`-clean) maps `[B, in_channels, H, W]` latent or pixel frames through
+    strided `Conv3x3 + GroupNorm + SiLU` blocks, global average + max pooling, and an MLP with a
+    zero-initialised output layer (initial predicted value `0.0` for stable early TD bootstrapping),
+    persisted in standalone `folo.task = "world-value"` `.folo` files (`save_folo`/`load_folo` and
+    `wasm32`-safe `to_bytes`/`from_bytes`) with zero breaking changes to world-model `.folo` files.
+  - `ValueHeadTrainer` (native) computes exact episode-aware DreamerV3 TD(λ) targets via
+    `compute_lambda_returns` (distinguishing `DoneFlag::Running`, `DoneFlag::Terminated` with
+    `cont = 0.0`, and `DoneFlag::Truncated` bootstrapping directly from `V(s_{t+1})` without a death
+    penalty) using a slow EMA target critic (`target_ema_decay = 0.98`), AdamW, cosine/constant LR,
+    and optional `F16` AMP over any `WorldDataset` (with optional `SpatialCodec`) or `LatentEpisodeCache`.
+  - `ValueBootstrappedScorer` (`wasm32`-clean `BranchScorer`) wraps model heads or an inner scorer
+    and, on the final rollout step `H - 1` (`rollout_step + 1 == horizon * action_repeat`), evaluates
+    `value_head.predict_value` on active `raw_latents` under `no_grad()` and adds
+    `gamma * (1 - done_prob) * value_weight * V(s_H)` to that step's reward so `TrajectoryAccumulator`
+    ranks every branch by the exact survival-discounted bootstrapped return
+    `sum_{t=0}^{H-1} gamma^t * (S_t * r_t - terminal_penalty * S_t * d_t) + gamma^H * S_H * value_weight * V(s_H)`
+    across `Exhaustive`, `BeamSearch`, `Cem`, and `Mppi`.
 
 ## `.folo` world format (`TaskKind::World`)
 
