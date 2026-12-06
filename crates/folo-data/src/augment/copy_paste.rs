@@ -1,0 +1,246 @@
+//! Box-level Copy-Paste augmentation.
+//!
+//! Draws ground-truth object crops from a donor image, scales them lightly, and pastes up to half of them into the
+//! destination canvas while guarding existing boxes against heavy occlusion (IoA > [`MAX_IOA`]).
+
+use super::BoxFilter;
+use crate::bbox::BBox;
+use crate::buffers::scratch_u32;
+use crate::image::{Image, Sample};
+use crate::rng::Rng;
+
+/// Maximum allowed Intersection-over-existing-Area (IoA) between a pasted box and any existing target box.
+/// Candidates exceeding this threshold are skipped so existing objects are not obliterated.
+pub const MAX_IOA: f32 = 0.5;
+
+const SCALE_MIN: f32 = 0.75;
+const SCALE_MAX: f32 = 1.25;
+const BILINEAR_BITS: u32 = 11;
+const BILINEAR_ONE: u32 = 1 << BILINEAR_BITS;
+const BILINEAR_ROUND: u32 = 1 << (2 * BILINEAR_BITS - 1);
+
+/// Intersection area of `pasted` and `existing` divided by the area of `existing` (class is ignored).
+/// Returns `0.0` when either box has non-finite or non-positive dimensions.
+pub fn box_ioa(pasted: &BBox, existing: &BBox) -> f32 {
+    if !(pasted.cx.is_finite()
+        && pasted.cy.is_finite()
+        && pasted.w.is_finite()
+        && pasted.h.is_finite()
+        && existing.cx.is_finite()
+        && existing.cy.is_finite()
+        && existing.w.is_finite()
+        && existing.h.is_finite()
+        && pasted.w > 0.0
+        && pasted.h > 0.0
+        && existing.w > 0.0
+        && existing.h > 0.0)
+    {
+        return 0.0;
+    }
+    let [a1, b1, a2, b2] = pasted.xyxy();
+    let [c1, d1, c2, d2] = existing.xyxy();
+    let iw = (a2.min(c2) - a1.max(c1)).max(0.0);
+    let ih = (b2.min(d2) - b1.max(d1)).max(0.0);
+    let existing_area = existing.area();
+    if existing_area > 0.0 { (iw * ih) / existing_area } else { 0.0 }
+}
+
+/// Extracts a valid clamped pixel crop `[x0, y0, x1, y1]` for `b` inside a `w x h` image, or `None` if empty.
+#[inline]
+fn donor_crop_rect(b: &BBox, w: u32, h: u32) -> Option<[u32; 4]> {
+    if !(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite() && b.w > 0.0 && b.h > 0.0)
+    {
+        return None;
+    }
+    let [x1f, y1f, x2f, y2f] = b.pixel_xyxy(w, h);
+    let (wi, hi) = (w as i64, h as i64);
+    let x0 = (x1f.floor() as i64).clamp(0, wi) as u32;
+    let y0 = (y1f.floor() as i64).clamp(0, hi) as u32;
+    let x1 = (x2f.ceil() as i64).clamp(0, wi) as u32;
+    let y1 = (y2f.ceil() as i64).clamp(0, hi) as u32;
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+/// Blits crop `[sx0..sx1, sy0..sy1]` from `src` into `dst` at `[dx0..dx0+tw, dy0..dy0+th]`.
+/// Uses direct row copies when unscaled and fixed-point 11-bit bilinear sampling when scaled (no per-pixel allocs).
+fn blit_crop(
+    src: &Image,
+    [sx0, sy0, sx1, sy1]: [u32; 4],
+    dst: &mut Image,
+    dx0: u32,
+    dy0: u32,
+    tw: u32,
+    th: u32,
+) {
+    let (cw, ch) = (sx1 - sx0, sy1 - sy0);
+    let (src_stride, dst_stride) = (src.stride(), dst.stride());
+    if tw == cw && th == ch {
+        let row_bytes = tw as usize * 3;
+        let sx_b = sx0 as usize * 3;
+        let dx_b = dx0 as usize * 3;
+        for y in 0..th as usize {
+            let s_off = (sy0 as usize + y) * src_stride + sx_b;
+            let d_off = (dy0 as usize + y) * dst_stride + dx_b;
+            dst.data[d_off..d_off + row_bytes].copy_from_slice(&src.data[s_off..s_off + row_bytes]);
+        }
+        return;
+    }
+
+    // Precompute per-column `(ix0, ix1, wx)` into reusable TLS scratch: 3 `u32`s per output column.
+    let mut x_plan = scratch_u32(tw as usize * 3);
+    let (cw_f, ch_f) = (cw as f64, ch as f64);
+    let (tw_f, th_f) = (tw as f64, th as f64);
+    let (cw_max, ch_max) = ((cw - 1) as f64, (ch - 1) as f64);
+    for dx in 0..tw as usize {
+        let fx = (((dx as f64 + 0.5) * cw_f / tw_f) - 0.5).clamp(0.0, cw_max);
+        let ix0 = fx.floor() as u32;
+        let ix1 = (ix0 + 1).min(cw - 1);
+        let wx = ((fx - ix0 as f64) * BILINEAR_ONE as f64).round() as u32;
+        x_plan[dx * 3] = (sx0 + ix0) * 3;
+        x_plan[dx * 3 + 1] = (sx0 + ix1) * 3;
+        x_plan[dx * 3 + 2] = wx;
+    }
+
+    let dx_b = dx0 as usize * 3;
+    for dy in 0..th as usize {
+        let fy = (((dy as f64 + 0.5) * ch_f / th_f) - 0.5).clamp(0.0, ch_max);
+        let iy0 = fy.floor() as u32;
+        let iy1 = (iy0 + 1).min(ch - 1);
+        let wy = ((fy - iy0 as f64) * BILINEAR_ONE as f64).round() as u32;
+        let wy0 = BILINEAR_ONE - wy;
+        let srow0 = &src.data[(sy0 + iy0) as usize * src_stride..][..src_stride];
+        let srow1 = &src.data[(sy0 + iy1) as usize * src_stride..][..src_stride];
+        let drow = &mut dst.data[(dy0 as usize + dy) * dst_stride + dx_b..][..tw as usize * 3];
+        for dx in 0..tw as usize {
+            let (i0, i1, wx) = (x_plan[dx * 3] as usize, x_plan[dx * 3 + 1] as usize, x_plan[dx * 3 + 2]);
+            let wx0 = BILINEAR_ONE - wx;
+            let (w00, w01, w10, w11) = (wy0 * wx0, wy0 * wx, wy * wx0, wy * wx);
+            let out = &mut drow[dx * 3..dx * 3 + 3];
+            for c in 0..3 {
+                let sum = w00 * srow0[i0 + c] as u32
+                    + w01 * srow0[i1 + c] as u32
+                    + w10 * srow1[i0 + c] as u32
+                    + w11 * srow1[i1 + c] as u32;
+                out[c] = ((sum + BILINEAR_ROUND) >> (2 * BILINEAR_BITS)) as u8;
+            }
+        }
+    }
+}
+
+/// Pastes up to half of `donor`'s valid ground-truth box crops into `dst` (at least one candidate when `donor` has
+/// any valid box), applying mild random scaling, enforcing `filter`, and skipping any candidate whose [`box_ioa`]
+/// with an existing box in `dst` exceeds [`MAX_IOA`] (`0.5`).
+pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mut Rng) {
+    let (dw, dh) = (dst.image.width, dst.image.height);
+    let (sw, sh) = (donor.image.width, donor.image.height);
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 || donor.boxes.is_empty() {
+        return;
+    }
+    crate::simd::assert_image_data(&dst.image);
+    crate::simd::assert_image_data(&donor.image);
+
+    // Avoid heap allocation for typical images (<= 64 donor boxes).
+    let mut stack_buf = [0usize; 64];
+    let mut heap_buf: Vec<usize> = Vec::new();
+    let valid: &mut [usize] = if donor.boxes.len() <= stack_buf.len() {
+        let mut n = 0usize;
+        for (i, b) in donor.boxes.iter().enumerate() {
+            if donor_crop_rect(b, sw, sh).is_some() {
+                stack_buf[n] = i;
+                n += 1;
+            }
+        }
+        &mut stack_buf[..n]
+    } else {
+        heap_buf.reserve(donor.boxes.len());
+        for (i, b) in donor.boxes.iter().enumerate() {
+            if donor_crop_rect(b, sw, sh).is_some() {
+                heap_buf.push(i);
+            }
+        }
+        &mut heap_buf[..]
+    };
+    if valid.is_empty() {
+        return;
+    }
+
+    rng.shuffle(valid);
+    let take_n = valid.len().div_ceil(2);
+    for &idx in &valid[..take_n] {
+        let b = &donor.boxes[idx];
+        let Some(crop) = donor_crop_rect(b, sw, sh) else { continue };
+        let (cw, ch) = (crop[2] - crop[0], crop[3] - crop[1]);
+
+        let s_draw = rng.uniform(SCALE_MIN, SCALE_MAX);
+        let max_scale = (dw as f32 / cw as f32).min(dh as f32 / ch as f32);
+        let scale = (s_draw * max_scale.min(1.0)).min(max_scale);
+        let tw = ((cw as f32 * scale).round() as u32).clamp(1, dw);
+        let th = ((ch as f32 * scale).round() as u32).clamp(1, dh);
+        let (tw_f, th_f) = (tw as f32, th as f32);
+        if !filter.keep(tw_f, th_f, tw_f * th_f) {
+            continue;
+        }
+
+        let dx0 = if dw == tw { 0 } else { rng.below((dw - tw) as usize + 1) as u32 };
+        let dy0 = if dh == th { 0 } else { rng.below((dh - th) as usize + 1) as u32 };
+        let cand = BBox::from_pixel_xyxy(
+            b.class,
+            [dx0 as f32, dy0 as f32, (dx0 + tw) as f32, (dy0 + th) as f32],
+            dw,
+            dh,
+        );
+        if dst.boxes.iter().any(|eb| box_ioa(&cand, eb) > MAX_IOA) {
+            continue;
+        }
+
+        blit_crop(&donor.image, crop, &mut dst.image, dx0, dy0, tw, th);
+        dst.boxes.push(cand);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioa_guards_existing_boxes() {
+        let existing = BBox::from_pixel_xyxy(0, [20.0, 20.0, 60.0, 60.0], 100, 100);
+        let full_cover = BBox::from_pixel_xyxy(1, [10.0, 10.0, 70.0, 70.0], 100, 100);
+        let half_cover = BBox::from_pixel_xyxy(1, [20.0, 20.0, 40.0, 60.0], 100, 100);
+        let minor_cover = BBox::from_pixel_xyxy(1, [20.0, 20.0, 30.0, 60.0], 100, 100);
+        assert!((box_ioa(&full_cover, &existing) - 1.0).abs() < 1e-6);
+        assert!((box_ioa(&half_cover, &existing) - 0.5).abs() < 1e-6);
+        assert!((box_ioa(&minor_cover, &existing) - 0.25).abs() < 1e-6);
+        assert_eq!(box_ioa(&BBox::new(0, f32::NAN, 0.5, 0.2, 0.2), &existing), 0.0);
+    }
+
+    #[test]
+    fn skips_obliterating_paste_and_clips_inside_canvas() {
+        let mut dst = Sample {
+            image: Image::new(64, 64, [10, 10, 10]),
+            boxes: vec![BBox::from_pixel_xyxy(0, [0.0, 0.0, 64.0, 64.0], 64, 64)],
+        };
+        // Donor has a huge box covering 100% of the canvas -> every placement has IoA > 0.5 and must be skipped.
+        let donor = Sample {
+            image: Image::new(64, 64, [240, 20, 20]),
+            boxes: vec![BBox::from_pixel_xyxy(1, [0.0, 0.0, 64.0, 64.0], 64, 64)],
+        };
+        let mut rng = Rng::new(7);
+        copy_paste(&mut dst, &donor, &BoxFilter::default(), &mut rng);
+        assert_eq!(dst.boxes.len(), 1);
+        assert_eq!(dst.image.pixel(32, 32), [10, 10, 10]);
+
+        // Small donor box onto an empty canvas pastes cleanly inside bounds with exact pixels.
+        let mut empty_dst = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![] };
+        let mut small_donor = Sample { image: Image::new(100, 100, [0, 0, 0]), boxes: vec![] };
+        small_donor.image.fill_rect(10, 10, 30, 30, [200, 50, 10]);
+        small_donor.boxes.push(BBox::from_pixel_xyxy(3, [10.0, 10.0, 30.0, 30.0], 100, 100));
+        copy_paste(&mut empty_dst, &small_donor, &BoxFilter::default(), &mut Rng::new(19));
+        assert_eq!(empty_dst.boxes.len(), 1);
+        let pb = empty_dst.boxes[0];
+        let [x1, y1, x2, y2] = pb.pixel_xyxy(100, 100);
+        assert!(x1 >= 0.0 && y1 >= 0.0 && x2 <= 100.0 && y2 <= 100.0 && pb.class == 3);
+        let (cx, cy) = (((x1 + x2) * 0.5) as u32, ((y1 + y2) * 0.5) as u32);
+        assert_eq!(empty_dst.image.pixel(cx, cy), [200, 50, 10]);
+    }
+}

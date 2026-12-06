@@ -362,31 +362,41 @@ pub(crate) fn random_affine_plane(
     }
 }
 
-/// Mirrors a sample left to right in place.
-pub fn flip_lr(s: &mut Sample) {
-    let (stride, h) = (s.image.stride(), s.image.height as usize);
+/// Mirrors an image left to right in place.
+pub(crate) fn flip_lr_image(img: &mut crate::image::Image) {
+    let (stride, h) = (img.stride(), img.height as usize);
     if stride > 0 && h > 0 {
-        crate::simd::assert_image_data(&s.image);
-        crate::par::for_rows(&mut s.image.data[..h * stride], stride, |_, row| {
+        crate::simd::assert_image_data(img);
+        crate::par::for_rows(&mut img.data[..h * stride], stride, |_, row| {
             crate::simd::planar::flip_lr_row(row);
         });
     }
+}
+
+/// Mirrors a sample left to right in place.
+pub fn flip_lr(s: &mut Sample) {
+    flip_lr_image(&mut s.image);
     for b in &mut s.boxes {
         b.cx = 1.0 - b.cx;
     }
 }
 
-/// Mirrors a sample top to bottom in place.
-pub fn flip_ud(s: &mut Sample) {
-    let (stride, h) = (s.image.stride(), s.image.height as usize);
+/// Mirrors an image top to bottom in place.
+pub(crate) fn flip_ud_image(img: &mut crate::image::Image) {
+    let (stride, h) = (img.stride(), img.height as usize);
     let half = h / 2;
     if stride > 0 && half > 0 {
         let total = h.checked_mul(stride).expect("flip_ud image size overflow");
-        let (top, bot) = s.image.data[..total].split_at_mut((h - half) * stride);
+        let (top, bot) = img.data[..total].split_at_mut((h - half) * stride);
         for (t, b) in top[..half * stride].chunks_exact_mut(stride).zip(bot.chunks_exact_mut(stride).rev()) {
             t.swap_with_slice(b);
         }
     }
+}
+
+/// Mirrors a sample top to bottom in place.
+pub fn flip_ud(s: &mut Sample) {
+    flip_ud_image(&mut s.image);
     for b in &mut s.boxes {
         b.cy = 1.0 - b.cy;
     }

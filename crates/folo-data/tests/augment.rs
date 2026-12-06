@@ -5,13 +5,13 @@ mod common;
 
 use common::*;
 use folo_data::augment::{
-    BoxFilter, affine_sample, flip_lr, flip_ud, mixup, mosaic4, random_affine, random_hsv, resize_long_side,
-    transform_boxes,
+    BoxFilter, MAX_IOA, affine_sample, box_blur_3x3, box_ioa, copy_paste, flip_lr, flip_ud, mixup, mosaic4,
+    random_affine, random_erasing, random_hsv, resize_long_side, to_grayscale, transform_boxes,
 };
 use folo_data::warp::Affine;
 use folo_data::{
-    AugmentConfig, BBox, DataLoader, Image, InMemoryDataset, LetterboxOptions, LoaderConfig, Rng, Sample,
-    Split, TrainTransform, decode, letterbox_sample,
+    AugmentConfig, BBox, CacheMode, DataLoader, Image, InMemoryDataset, LetterboxOptions, LoaderConfig,
+    PAD_VALUE, Rng, Sample, Split, TrainTransform, decode, letterbox_sample,
 };
 use std::sync::Arc;
 
@@ -368,4 +368,239 @@ fn loader_mixup_fused_matches_apply_bit_exact() {
             }
         }
     }
+}
+
+#[test]
+fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
+    // 1. Direct copy_paste: pastes at most ceil(n/2) valid boxes, enforces IoA <= 0.5, stays inside canvas,
+    //    respects BoxFilter, keeps pasted pixels on their boxes, and is RNG-deterministic.
+    let donor = rect_sample(
+        120,
+        120,
+        &[
+            (0, [5, 5, 25, 25]),
+            (1, [40, 5, 60, 25]),
+            (2, [75, 5, 95, 25]),
+            (3, [5, 50, 25, 70]),
+            (0, [50, 50, 51, 51]), // 1x1 tiny box -> fails default min_box_px = 2.0
+        ],
+    );
+    let base = rect_sample(120, 120, &[(1, [45, 45, 75, 75])]);
+    let mut a = base.clone();
+    let mut b = base.clone();
+    copy_paste(&mut a, &donor, &BoxFilter::default(), &mut Rng::new(77));
+    copy_paste(&mut b, &donor, &BoxFilter::default(), &mut Rng::new(77));
+    assert_eq!(a, b, "copy_paste must be RNG-deterministic");
+    // Up to ceil(5/2) = 3 candidates pasted on top of the 1 existing box.
+    assert!(a.boxes.len() <= 1 + 3 && a.boxes.len() >= 2, "got {} boxes", a.boxes.len());
+    // Every pasted box is strictly inside [0, 1] and never obliterates any prior box (IoA <= MAX_IOA).
+    for (i, pb) in a.boxes.iter().enumerate() {
+        let [x1, y1, x2, y2] = pb.xyxy();
+        assert!(x1 >= -1e-6 && y1 >= -1e-6 && x2 <= 1.0 + 1e-6 && y2 <= 1.0 + 1e-6, "oob {pb:?}");
+        for prev in &a.boxes[..i] {
+            assert!(box_ioa(pb, prev) <= MAX_IOA + 1e-5, "IoA exceeded MAX_IOA");
+        }
+    }
+    assert_consistent(&a, 1.5, 0.85, "copy_paste boxes stay on their pixels");
+
+    // 2. Close-mosaic epochs cleanly disable copy_paste (identical output & RNG stream to copy_paste = 0.0).
+    let ds = Arc::new(InMemoryDataset {
+        samples: (0..6).map(|k| random_rect_sample(300 + k, 140 + 13 * k as u32, 100, 4)).collect(),
+        classes: vec!["a".into(); 4],
+        split: Split::Train,
+    });
+    let cp_cfg = AugmentConfig { copy_paste: 1.0, close_mosaic: 2, ..Default::default() };
+    let no_cp_cfg = AugmentConfig { copy_paste: 0.0, close_mosaic: 2, ..Default::default() };
+    let t_closed_cp = TrainTransform::train(96, cp_cfg, 8, 10);
+    let t_closed_none = TrainTransform::train(96, no_cp_cfg, 8, 10);
+    assert!(!t_closed_cp.mosaic);
+    let (mut r1, mut r2) = (Rng::new(9), Rng::new(9));
+    let o1 = t_closed_cp.apply_dataset(ds.as_ref(), 0, &mut r1).unwrap();
+    let o2 = t_closed_none.apply_dataset(ds.as_ref(), 0, &mut r2).unwrap();
+    assert_eq!(o1.sample, o2.sample);
+    assert_eq!(r1.next_u64(), r2.next_u64(), "closed mosaic must consume zero copy_paste RNG");
+
+    // 3. RAM cache parity with copy_paste active.
+    let base_loader = LoaderConfig {
+        batch_size: 3,
+        imgsz: 96,
+        workers: 2,
+        seed: 51,
+        augment: Some(AugmentConfig { copy_paste: 1.0, ..Default::default() }),
+        u8_images: true,
+        ..Default::default()
+    };
+    let uncached: Vec<_> =
+        DataLoader::new(ds.clone(), base_loader.clone()).unwrap().epoch(0).map(Result::unwrap).collect();
+    let cached: Vec<_> = DataLoader::new(ds, LoaderConfig { cache: CacheMode::Ram, ..base_loader })
+        .unwrap()
+        .epoch(0)
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(uncached, cached, "CacheMode::Ram must match uncached with copy_paste");
+}
+
+#[test]
+fn copy_paste_and_photometric_fused_planar_match_apply_bit_exact() {
+    let ds = Arc::new(InMemoryDataset {
+        samples: (0..6).map(|k| random_rect_sample(400 + k, 130 + 19 * k as u32, 96, 4)).collect(),
+        classes: vec!["a".into(); 4],
+        split: Split::Train,
+    });
+    let configs = [
+        AugmentConfig { copy_paste: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
+        AugmentConfig { copy_paste: 1.0, mixup: 1.0, degrees: 7.0, ..Default::default() },
+        AugmentConfig { blur_prob: 1.0, fliplr: 0.5, ..Default::default() },
+        AugmentConfig { gray_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
+        AugmentConfig { erasing_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
+        AugmentConfig { mixup: 1.0, erasing_prob: 1.0, ..Default::default() },
+        AugmentConfig { mixup: 1.0, blur_prob: 1.0, gray_prob: 1.0, erasing_prob: 1.0, ..Default::default() },
+        AugmentConfig {
+            copy_paste: 1.0,
+            mixup: 0.5,
+            blur_prob: 0.5,
+            gray_prob: 0.5,
+            erasing_prob: 0.5,
+            degrees: 8.0,
+            shear: 2.0,
+            fliplr: 0.5,
+            flipud: 0.5,
+            ..Default::default()
+        },
+        AugmentConfig {
+            mosaic: 0.0,
+            blur_prob: 1.0,
+            gray_prob: 1.0,
+            erasing_prob: 1.0,
+            ..Default::default()
+        },
+    ];
+    for aug in configs {
+        let t = TrainTransform::train(96, aug, 0, 0);
+        for u8_images in [true, false] {
+            let loader = DataLoader::new(
+                ds.clone(),
+                LoaderConfig {
+                    batch_size: 3,
+                    imgsz: 96,
+                    workers: 2,
+                    seed: 101,
+                    augment: Some(aug),
+                    u8_images,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let order = loader.order(0);
+            let (plane, mut pos) = (96 * 96, 0usize);
+            for batch in loader.epoch(0) {
+                let batch = batch.unwrap();
+                for k in 0..batch.len() {
+                    let want = t
+                        .apply_dataset(ds.as_ref(), order[pos], &mut Rng::derive(&[101, 0, pos as u64]))
+                        .unwrap();
+                    // Targets match bit-for-bit.
+                    let got_boxes: Vec<[f32; 5]> = batch
+                        .targets
+                        .iter()
+                        .filter(|row| row[0] as usize == k)
+                        .map(|row| [row[1], row[2], row[3], row[4], row[5]])
+                        .collect();
+                    let want_boxes: Vec<[f32; 5]> =
+                        want.sample.boxes.iter().map(|b| [b.class as f32, b.cx, b.cy, b.w, b.h]).collect();
+                    assert_eq!(got_boxes.len(), want_boxes.len(), "boxes len mismatch for {aug:?}");
+                    for (gb, wb) in got_boxes.iter().zip(&want_boxes) {
+                        assert!(
+                            gb.iter().zip(wb).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "box bits mismatch for {aug:?}"
+                        );
+                    }
+                    // Pixels match bit-for-bit.
+                    let off = k * 3 * plane;
+                    let pxs = want.sample.image.data.as_chunks::<3>().0;
+                    if u8_images {
+                        let mut ref_u8 = vec![0u8; 3 * plane];
+                        for (i, px) in pxs.iter().enumerate() {
+                            (ref_u8[i], ref_u8[plane + i], ref_u8[2 * plane + i]) = (px[0], px[1], px[2]);
+                        }
+                        assert_eq!(&batch.images_u8[off..off + 3 * plane], &ref_u8[..], "u8 {aug:?}");
+                    } else {
+                        let mut ref_f32 = vec![0f32; 3 * plane];
+                        for (i, px) in pxs.iter().enumerate() {
+                            (ref_f32[i], ref_f32[plane + i], ref_f32[2 * plane + i]) =
+                                (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                        }
+                        let got = &batch.images[off..off + 3 * plane];
+                        assert!(
+                            got.iter().zip(&ref_f32).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "f32 {aug:?}"
+                        );
+                    }
+                    pos += 1;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn photometric_ops_properties_and_zero_prob_noop() {
+    // 1. Grayscale produces identical R, G, B equal to (77*R + 150*G + 29*B + 128) >> 8.
+    let mut s = random_rect_sample(5, 80, 60, 4);
+    let orig = s.clone();
+    to_grayscale(&mut s.image);
+    assert_eq!(s.boxes, orig.boxes);
+    for y in 0..60 {
+        for x in 0..80 {
+            let [r, g, b] = orig.image.pixel(x, y);
+            let luma = ((77 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as u8;
+            assert_eq!(s.image.pixel(x, y), [luma, luma, luma]);
+        }
+    }
+
+    // 2. Box blur smooths a sharp impulse and leaves uniform regions unchanged.
+    let mut uniform = Image::new(32, 32, [42, 128, 210]);
+    box_blur_3x3(&mut uniform);
+    assert!(uniform.data.as_chunks::<3>().0.iter().all(|&p| p == [42, 128, 210]));
+    let mut impulse = Image::new(9, 9, [0, 0, 0]);
+    impulse.set_pixel(4, 4, [255, 180, 90]);
+    box_blur_3x3(&mut impulse);
+    assert_eq!(impulse.pixel(4, 4), [28, 20, 10]); // round(255/9)=28, 180/9=20, 90/9=10
+    assert_eq!(impulse.pixel(3, 4), [28, 20, 10]);
+
+    // 3. Random erasing paints gray-114 over ~2-10% of pixels and keeps boxes cleanly.
+    let total_px = 100 * 100;
+    for seed in 0..10u64 {
+        let mut erased = Sample {
+            image: Image::new(100, 100, [10, 20, 30]),
+            boxes: vec![BBox::new(0, 0.5, 0.5, 0.8, 0.8)],
+        };
+        random_erasing(&mut erased, &mut Rng::new(seed));
+        let painted = erased.image.data.as_chunks::<3>().0.iter().filter(|&&p| p == [PAD_VALUE; 3]).count();
+        let frac = painted as f32 / total_px as f32;
+        assert!(frac > 0.005 && frac <= 0.12, "seed {seed} painted fraction {frac}");
+        // Huge box (64% of image) can lose at most 10% of image (< 16% of box), so always kept.
+        assert_eq!(erased.boxes.len(), 1);
+    }
+
+    // 4. Zero probabilities for copy_paste/blur/gray/erasing consume zero RNG and match AugmentConfig::none().
+    let ds = InMemoryDataset {
+        samples: vec![random_rect_sample(1, 64, 64, 3)],
+        classes: vec!["a".into(); 4],
+        split: Split::Train,
+    };
+    let mut r_none = Rng::new(12345);
+    let out_none =
+        TrainTransform::train(64, AugmentConfig::none(), 0, 0).apply_dataset(&ds, 0, &mut r_none).unwrap();
+    let explicit_zero = AugmentConfig {
+        copy_paste: 0.0,
+        blur_prob: 0.0,
+        gray_prob: 0.0,
+        erasing_prob: 0.0,
+        ..AugmentConfig::none()
+    };
+    let mut r_zero = Rng::new(12345);
+    let out_zero = TrainTransform::train(64, explicit_zero, 0, 0).apply_dataset(&ds, 0, &mut r_zero).unwrap();
+    assert_eq!(out_none.sample, out_zero.sample);
+    assert_eq!(r_none.next_u64(), r_zero.next_u64());
 }

@@ -1,8 +1,16 @@
-//! The training transform: mosaic → affine → mixup → HSV → flips, ending at `imgsz x imgsz`.
+//! The training transform: mosaic → affine → copy-paste → mixup → HSV → flips → photometric jitter, ending at
+//! `imgsz x imgsz`.
 
-use super::geometry::{long_side_dims, random_affine_matrix, transform_boxes_in_place};
-use super::hsv::{HsvTables, random_hsv_tables};
+use super::copy_paste::copy_paste;
+use super::geometry::{
+    flip_lr_image, flip_ud_image, long_side_dims, random_affine_matrix, transform_boxes_in_place,
+};
+use super::hsv::{HsvTables, apply_hsv_tables, random_hsv_tables};
 use super::mosaic::{mixup_weight, mosaic_plane};
+use super::photometric::{
+    apply_erasing_image, apply_erasing_planar, box_blur_3x3, filter_erased_boxes, plan_erasing,
+    random_erasing, to_grayscale,
+};
 use super::{AugmentConfig, flip_lr, flip_ud, mixup, mosaic_affine, random_hsv};
 use crate::bbox::BBox;
 use crate::buffers::{self, scratch_u8};
@@ -110,8 +118,20 @@ fn map_letterbox_boxes(
         lb_img
     } else {
         let orig = Letterbox::compute(orig_size[0], orig_size[1], s, s, opts);
-        debug_assert_eq!((orig.resized, orig.out, orig.pad), (lb_img.resized, lb_img.out, lb_img.pad));
-        orig
+        if (orig.resized, orig.out, orig.pad) == (lb_img.resized, lb_img.out, lb_img.pad) {
+            orig
+        } else {
+            // RAM-cached image letterboxed to a different multi-scale `s`: keep `lb_img`'s pixel geometry so
+            // boxes stay aligned with the rendered pixels, while reporting the overall ratio from `orig_size`.
+            Letterbox {
+                orig: orig_size,
+                ratio: [
+                    lb_img.resized[0] as f32 / orig_size[0].max(1) as f32,
+                    lb_img.resized[1] as f32 / orig_size[1].max(1) as f32,
+                ],
+                ..lb_img
+            }
+        }
     };
     (src.boxes.iter().map(|b| lb.map_box(b)).collect(), lb)
 }
@@ -227,6 +247,74 @@ fn mixup_to_planar_fused(
     });
 }
 
+fn image_to_planar_fused(
+    img: &Image,
+    hsv: Option<&HsvTables>,
+    flip_ud: bool,
+    flip_lr: bool,
+    dst: &mut PlanarDst<'_>,
+) {
+    let (w, h, stride) = (img.width as usize, img.height as usize, img.stride());
+    for_planar_bands(dst, w, h, |dy0, band| {
+        for bi in 0..band.rows(w) {
+            let off = if flip_ud { h - 1 - (dy0 + bi) } else { dy0 + bi } * stride;
+            rgb_row_to_planar_fused(&img.data[off..off + stride], hsv, flip_lr, &mut band.row_slices(bi, w));
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_image_post_flip(
+    img: &mut Image,
+    boxes: &mut Vec<BBox>,
+    hsv: Option<&HsvTables>,
+    do_ud: bool,
+    do_lr: bool,
+    do_blur: bool,
+    do_gray: bool,
+    do_erase: bool,
+    rng: &mut Rng,
+    dst: &mut PlanarDst<'_>,
+) {
+    let (w, h) = (img.width, img.height);
+    if !do_blur && !do_gray {
+        image_to_planar_fused(img, hsv, do_ud, do_lr, dst);
+        if do_erase {
+            let plan = plan_erasing(w, h, rng);
+            apply_erasing_planar(dst, w, &plan);
+            filter_erased_boxes(boxes, w, h, &plan);
+        }
+        return;
+    }
+    if let Some(t) = hsv {
+        apply_hsv_tables(img, t);
+    }
+    if do_ud {
+        flip_ud_image(img);
+    }
+    if do_lr {
+        flip_lr_image(img);
+    }
+    if do_blur {
+        box_blur_3x3(img);
+    }
+    if do_gray {
+        to_grayscale(img);
+    }
+    if do_erase {
+        let plan = plan_erasing(w, h, rng);
+        apply_erasing_image(img, &plan);
+        filter_erased_boxes(boxes, w, h, &plan);
+    }
+    image_to_planar_fused(img, None, false, false, dst);
+}
+
+enum PlaneOutcome {
+    Fused,
+    NeedsCopyPaste(Image),
+    NeedsMixup(Image),
+}
+
 fn flip_boxes(boxes: &mut [BBox], do_ud: bool, do_lr: bool) {
     for b in boxes.iter_mut() {
         if do_ud {
@@ -303,6 +391,11 @@ impl TrainTransform {
             });
         };
         let mut out = self.one(cfg, index, len, &fetch_owned, rng)?;
+        if self.mosaic && rng.chance(cfg.copy_paste) {
+            let donor = fetch_owned(rng.below(len))?.into_resized_long_side(self.imgsz);
+            copy_paste(&mut out.sample, donor.sample(), &cfg.box_filter(), rng);
+            donor.recycle();
+        }
         if self.mosaic && rng.chance(cfg.mixup) {
             let other = self.one(cfg, rng.below(len), len, &fetch_owned, rng)?;
             mixup(&mut out.sample, &other.sample, rng);
@@ -315,6 +408,15 @@ impl TrainTransform {
         if rng.chance(cfg.fliplr) {
             flip_lr(&mut out.sample);
         }
+        if rng.chance(cfg.blur_prob) {
+            box_blur_3x3(&mut out.sample.image);
+        }
+        if rng.chance(cfg.gray_prob) {
+            to_grayscale(&mut out.sample.image);
+        }
+        if rng.chance(cfg.erasing_prob) {
+            random_erasing(&mut out.sample, rng);
+        }
         Ok(out)
     }
 
@@ -326,7 +428,7 @@ impl TrainTransform {
         cfg: &AugmentConfig,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
-    ) -> Option<Image> {
+    ) -> PlaneOutcome {
         let s = self.imgsz;
         let m = random_affine_matrix(plane.width, plane.height, s, s, cfg, rng);
         let is_id = m.is_identity() && (plane.width, plane.height) == (s, s);
@@ -342,14 +444,49 @@ impl TrainTransform {
                 &cfg.box_filter(),
             );
         }
+        if self.mosaic && rng.chance(cfg.copy_paste) {
+            return PlaneOutcome::NeedsCopyPaste(if is_id {
+                plane.render()
+            } else {
+                warp_plane(plane, &m, s, s)
+            });
+        }
         if self.mosaic && rng.chance(cfg.mixup) {
-            return Some(if is_id { plane.render() } else { warp_plane(plane, &m, s, s) });
+            return PlaneOutcome::NeedsMixup(if is_id {
+                plane.render()
+            } else {
+                warp_plane(plane, &m, s, s)
+            });
         }
         let hsv = random_hsv_tables(cfg.hsv, rng);
         let (do_ud, do_lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
+        let (do_blur, do_gray, do_erase) =
+            (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
         flip_boxes(boxes, do_ud, do_lr);
+        if do_blur || do_gray {
+            let mut img = if is_id { plane.render() } else { warp_plane(plane, &m, s, s) };
+            finish_image_post_flip(
+                &mut img,
+                boxes,
+                hsv.as_ref(),
+                do_ud,
+                do_lr,
+                do_blur,
+                do_gray,
+                do_erase,
+                rng,
+                dst,
+            );
+            buffers::recycle(img.data);
+            return PlaneOutcome::Fused;
+        }
         warp_plane_fused(plane, &m, s, s, hsv.as_ref(), do_ud, do_lr, dst);
-        None
+        if do_erase {
+            let plan = plan_erasing(s, s, rng);
+            apply_erasing_planar(dst, s, &plan);
+            filter_erased_boxes(boxes, s, s, &plan);
+        }
+        PlaneOutcome::Fused
     }
 
     /// Produces the transformed sample straight into planar `dst` (`u8` or `f32 / 255.0`), bit-exact with [`Self::apply`].
@@ -373,28 +510,80 @@ impl TrainTransform {
             return Ok(ProducedMeta { index: out_index, orig_size, letterbox, boxes });
         };
 
-        let (meta, boxes, mixup_img) = if self.mosaic && rng.chance(cfg.mosaic) {
+        let (meta, boxes, outcome) = if self.mosaic && rng.chance(cfg.mosaic) {
             let (parts, meta) = fetch_mosaic_parts(index, len, s, fetch, rng)?;
             let (plane, mut boxes, orig_areas) = mosaic_plane(
                 [parts[0].sample(), parts[1].sample(), parts[2].sample(), parts[3].sample()],
                 s,
                 rng,
             );
-            let mixup_img = self.warp_or_fuse_plane(&plane, &mut boxes, Some(&orig_areas), cfg, rng, dst);
+            let outcome = self.warp_or_fuse_plane(&plane, &mut boxes, Some(&orig_areas), cfg, rng, dst);
             parts.into_iter().for_each(FetchedSample::recycle);
-            (meta, boxes, mixup_img)
+            (meta, boxes, outcome)
         } else {
             let mut tile = LetterboxTile::prepare(fetch(index)?, s);
             let (meta, mut boxes) = (tile.meta, std::mem::take(&mut tile.boxes));
-            let mixup_img = self.warp_or_fuse_plane(&tile.plane(s), &mut boxes, None, cfg, rng, dst);
+            let outcome = self.warp_or_fuse_plane(&tile.plane(s), &mut boxes, None, cfg, rng, dst);
             tile.recycle();
-            (meta, boxes, mixup_img)
+            (meta, boxes, outcome)
         };
 
-        match mixup_img {
-            Some(img) => self.finish_mixup_into_planar(cfg, meta, img, boxes, len, fetch, rng, dst),
-            None => Ok(meta.into_produced(boxes)),
+        match outcome {
+            PlaneOutcome::Fused => Ok(meta.into_produced(boxes)),
+            PlaneOutcome::NeedsCopyPaste(img) => {
+                self.finish_copy_paste_into_planar(cfg, meta, img, boxes, len, fetch, rng, dst)
+            }
+            PlaneOutcome::NeedsMixup(img) => {
+                self.finish_mixup_into_planar(cfg, meta, img, boxes, len, fetch, rng, dst)
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_copy_paste_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
+        &self,
+        cfg: &AugmentConfig,
+        meta: PrimaryMeta,
+        img: Image,
+        boxes: Vec<BBox>,
+        len: usize,
+        fetch: &F,
+        rng: &mut Rng,
+        dst: &mut PlanarDst<'_>,
+    ) -> Result<ProducedMeta> {
+        let donor = match fetch(rng.below(len)) {
+            Ok(d) => d.into_resized_long_side(self.imgsz),
+            Err(e) => {
+                buffers::recycle(img.data);
+                return Err(e);
+            }
+        };
+        let mut sample = Sample { image: img, boxes };
+        copy_paste(&mut sample, donor.sample(), &cfg.box_filter(), rng);
+        donor.recycle();
+        let Sample { mut image, mut boxes } = sample;
+        if self.mosaic && rng.chance(cfg.mixup) {
+            return self.finish_mixup_into_planar(cfg, meta, image, boxes, len, fetch, rng, dst);
+        }
+        let hsv = random_hsv_tables(cfg.hsv, rng);
+        let (do_ud, do_lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
+        let (do_blur, do_gray, do_erase) =
+            (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
+        flip_boxes(&mut boxes, do_ud, do_lr);
+        finish_image_post_flip(
+            &mut image,
+            &mut boxes,
+            hsv.as_ref(),
+            do_ud,
+            do_lr,
+            do_blur,
+            do_gray,
+            do_erase,
+            rng,
+            dst,
+        );
+        buffers::recycle(image.data);
+        Ok(meta.into_produced(boxes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,7 +591,7 @@ impl TrainTransform {
         &self,
         cfg: &AugmentConfig,
         meta: PrimaryMeta,
-        img: Image,
+        mut img: Image,
         mut boxes: Vec<BBox>,
         len: usize,
         fetch: &F,
@@ -420,10 +609,36 @@ impl TrainTransform {
         boxes.extend_from_slice(&other.sample.boxes);
         let hsv = random_hsv_tables(cfg.hsv, rng);
         let (do_ud, do_lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
+        let (do_blur, do_gray, do_erase) =
+            (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
         flip_boxes(&mut boxes, do_ud, do_lr);
-        mixup_to_planar_fused(&img, &other.sample.image, wa, hsv.as_ref(), do_ud, do_lr, dst);
-        buffers::recycle(other.sample.image.data);
-        buffers::recycle(img.data);
+        if do_blur || do_gray {
+            let n = img.data.len().min(other.sample.image.data.len());
+            crate::simd::planar::mixup_blend_u8(&mut img.data[..n], &other.sample.image.data[..n], wa);
+            buffers::recycle(other.sample.image.data);
+            finish_image_post_flip(
+                &mut img,
+                &mut boxes,
+                hsv.as_ref(),
+                do_ud,
+                do_lr,
+                do_blur,
+                do_gray,
+                do_erase,
+                rng,
+                dst,
+            );
+            buffers::recycle(img.data);
+        } else {
+            mixup_to_planar_fused(&img, &other.sample.image, wa, hsv.as_ref(), do_ud, do_lr, dst);
+            buffers::recycle(other.sample.image.data);
+            buffers::recycle(img.data);
+            if do_erase {
+                let plan = plan_erasing(self.imgsz, self.imgsz, rng);
+                apply_erasing_planar(dst, self.imgsz, &plan);
+                filter_erased_boxes(&mut boxes, self.imgsz, self.imgsz, &plan);
+            }
+        }
         Ok(meta.into_produced(boxes))
     }
 
@@ -543,19 +758,39 @@ mod tests {
             AugmentConfig { degrees: 12.0, shear: 4.0, fliplr: 0.5, flipud: 0.5, ..cfg },
             AugmentConfig { mixup: 1.0, degrees: 8.0, fliplr: 0.5, ..cfg },
             AugmentConfig { mosaic: 0.0, degrees: 10.0, shear: 3.0, ..cfg },
+            AugmentConfig { copy_paste: 1.0, degrees: 8.0, fliplr: 0.5, flipud: 0.5, ..cfg },
+            AugmentConfig { copy_paste: 1.0, mixup: 1.0, fliplr: 0.5, ..cfg },
+            AugmentConfig { blur_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..cfg },
+            AugmentConfig { gray_prob: 1.0, hsv: [0.015, 0.7, 0.4], fliplr: 0.5, ..cfg },
+            AugmentConfig { erasing_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..cfg },
+            AugmentConfig {
+                copy_paste: 1.0,
+                mixup: 1.0,
+                blur_prob: 1.0,
+                gray_prob: 1.0,
+                erasing_prob: 1.0,
+                hsv: [0.015, 0.7, 0.4],
+                degrees: 6.0,
+                fliplr: 0.5,
+                flipud: 0.5,
+                ..cfg
+            },
         ] {
             let tf = TrainTransform::train(s, aug, 0, 0);
-            let want = tf.apply_dataset(&ds, 0, &mut Rng::new(42)).unwrap();
+            let mut rng_apply = Rng::new(42);
+            let want = tf.apply_dataset(&ds, 0, &mut rng_apply).unwrap();
             let (mut r, mut g, mut b) = (vec![0u8; plane], vec![0u8; plane], vec![0u8; plane]);
+            let mut rng_planar = Rng::new(42);
             let meta = tf
                 .apply_into_planar(
                     0,
                     ds.len(),
                     &|i| ds.get(i).map(|sm| FetchedSample::decoded(i, sm)),
-                    &mut Rng::new(42),
+                    &mut rng_planar,
                     &mut PlanarDst::U8 { r: &mut r, g: &mut g, b: &mut b },
                 )
                 .unwrap();
+            assert_eq!(rng_apply.next_u64(), rng_planar.next_u64(), "rng stream diverged for {aug:?}");
             assert_eq!(meta.boxes.len(), want.sample.boxes.len());
             for (gb, wb) in meta.boxes.iter().zip(&want.sample.boxes) {
                 assert_eq!(gb.class, wb.class);

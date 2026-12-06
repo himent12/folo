@@ -6,6 +6,10 @@
 //! identical for any number of workers. In-flight work is bounded by a window of positions plus a bounded batch
 //! channel; dropping the epoch iterator stops and joins all threads.
 
+mod pool;
+
+pub use pool::BatchRecycler;
+
 use crate::augment::{AugmentConfig, FetchedSample, ProducedMeta, TrainTransform};
 use crate::buffers;
 use crate::dataset::{Dataset, Issue, IssueKind};
@@ -15,8 +19,8 @@ use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
 use crossbeam_channel::{Receiver, bounded, unbounded};
+use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
-use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -50,6 +54,10 @@ pub struct LoaderConfig {
     /// Keep images between epochs ([`CacheMode::Ram`]: decoded and resized, `--cache ram`). Batches are the same
     /// either way.
     pub cache: CacheMode,
+    /// Multi-scale training jitter in `[0.0, 0.5]` (default `0.0`, disabled). When `> 0.0`, each batch
+    /// deterministically samples a square multiple-of-32 resolution in
+    /// `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`).
+    pub multi_scale: f32,
 }
 
 impl Default for LoaderConfig {
@@ -66,6 +74,7 @@ impl Default for LoaderConfig {
             prefetch_batches: 2,
             u8_images: false,
             cache: CacheMode::None,
+            multi_scale: 0.0,
         }
     }
 }
@@ -77,6 +86,40 @@ impl LoaderConfig {
     }
 }
 
+#[inline]
+fn round_to_32(v: f64) -> u32 {
+    let steps = (v / 32.0).round().clamp(2.0, (u32::MAX / 32) as f64) as u32;
+    steps * 32
+}
+
+/// Inclusive `[lo, hi]` multiple-of-32 resolution bounds (each `>= 64`) for `imgsz` and `multi_scale`.
+/// Returns `(imgsz, imgsz)` when `multi_scale <= 0.0`.
+pub fn multi_scale_bounds(imgsz: u32, multi_scale: f32) -> (u32, u32) {
+    if multi_scale <= 0.0 {
+        return (imgsz, imgsz);
+    }
+    let (s, ms) = (imgsz as f64, multi_scale as f64);
+    let lo = round_to_32(s * (1.0 - ms));
+    let hi = round_to_32(s * (1.0 + ms)).max(lo);
+    (lo, hi)
+}
+
+/// Deterministic square multiple-of-32 resolution sampled for `(seed, epoch, batch_idx)` when `multi_scale > 0.0`.
+/// Returns `imgsz` unchanged when `multi_scale <= 0.0`.
+pub fn multi_scale_imgsz(imgsz: u32, multi_scale: f32, seed: u64, epoch: u32, batch_idx: usize) -> u32 {
+    if multi_scale <= 0.0 {
+        return imgsz;
+    }
+    let (lo, hi) = multi_scale_bounds(imgsz, multi_scale);
+    if lo == hi {
+        return lo;
+    }
+    const MULTI_SCALE_TAG: u64 = 0x4D53_4341_4C45_0001;
+    let steps = ((hi - lo) / 32) as usize + 1;
+    let mut rng = Rng::derive(&[seed, epoch as u64, batch_idx as u64, MULTI_SCALE_TAG]);
+    lo + (rng.below(steps) as u32) * 32
+}
+
 /// Where an image in a batch came from and how it was letterboxed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageMeta {
@@ -84,7 +127,7 @@ pub struct ImageMeta {
     pub index: usize,
     /// Original `[width, height]` as decoded (after EXIF orientation).
     pub orig_size: [u32; 2],
-    /// Letterbox scale `[x, y]` from original to network pixels (validation only; see [`Transformed`]).
+    /// Letterbox scale `[x, y]` from original to network pixels (validation only; see [`crate::Transformed`]).
     pub ratio: [f32; 2],
     /// Letterbox padding `[left, top]` in network pixels.
     pub pad: [f32; 2],
@@ -101,96 +144,6 @@ impl ImageMeta {
             ((x2 - px) / rx).clamp(0.0, w),
             ((y2 - py) / ry).clamp(0.0, h),
         ]
-    }
-}
-
-/// Maximum number of recycled batch pixel buffers retained per [`DataLoader`] (matches typical in-flight
-/// prefetch + staging depth without holding unbounded RAM).
-const BATCH_POOL_CAP: usize = 4;
-
-/// Bounded recycle pool for `DataLoader` batch pixel buffers (`Vec<u8>` and `Vec<f32>`), avoiding repeated
-/// multi-megabyte heap allocations and OS page zero-faults across batches and epochs.
-#[derive(Default)]
-struct BatchBufPool {
-    u8s: Mutex<Vec<Vec<u8>>>,
-    f32s: Mutex<Vec<Vec<f32>>>,
-}
-
-impl BatchBufPool {
-    fn take_vec<T: Clone + Default>(mutex: &Mutex<Vec<Vec<T>>>, total_elems: usize) -> Vec<T> {
-        let found = {
-            let mut pool = mutex.lock().unwrap_or_else(|p| p.into_inner());
-            pool.iter()
-                .position(|v| v.len() == total_elems)
-                .or_else(|| {
-                    pool.iter().position(|v| {
-                        v.capacity() >= total_elems && v.capacity() <= total_elems.saturating_mul(2)
-                    })
-                })
-                .map(|pos| pool.swap_remove(pos))
-        };
-        match found {
-            Some(mut v) => {
-                v.truncate(total_elems);
-                if v.len() < total_elems {
-                    v.resize(total_elems, T::default());
-                }
-                v
-            }
-            None => vec![T::default(); total_elems],
-        }
-    }
-
-    fn put_vec<T>(mutex: &Mutex<Vec<Vec<T>>>, v: Vec<T>) {
-        if v.capacity() == 0 {
-            return;
-        }
-        let mut pool = mutex.lock().unwrap_or_else(|p| p.into_inner());
-        if pool.len() < BATCH_POOL_CAP {
-            pool.push(v);
-        } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity())
-            && smallest.capacity() < v.capacity()
-        {
-            pool[idx] = v;
-        }
-    }
-
-    fn put_vecs(&self, f32s: Vec<f32>, u8s: Vec<u8>) {
-        if !u8s.is_empty() {
-            Self::put_vec(&self.u8s, u8s);
-        }
-        if !f32s.is_empty() {
-            Self::put_vec(&self.f32s, f32s);
-        }
-    }
-}
-
-/// Handle for returning consumed [`Batch`] image buffers (`images` / `images_u8`) back to a [`DataLoader`]'s
-/// bounded buffer pool so subsequent batches reuse their backing allocations without OS zero-faulting.
-#[derive(Clone)]
-pub struct BatchRecycler {
-    pool: Arc<BatchBufPool>,
-}
-
-impl BatchRecycler {
-    /// Returns a consumed `u8` batch image buffer to the loader's pool.
-    pub fn recycle_u8(&self, v: Vec<u8>) {
-        if !v.is_empty() {
-            BatchBufPool::put_vec(&self.pool.u8s, v);
-        }
-    }
-
-    /// Returns a consumed `f32` batch image buffer to the loader's pool.
-    pub fn recycle_f32(&self, v: Vec<f32>) {
-        if !v.is_empty() {
-            BatchBufPool::put_vec(&self.pool.f32s, v);
-        }
-    }
-
-    /// Releases `batch.images` and `batch.images_u8` into the loader's pool while keeping `shape`, `targets`,
-    /// and `meta`.
-    pub fn recycle_batch(&self, batch: &mut Batch) {
-        self.pool.put_vecs(std::mem::take(&mut batch.images), std::mem::take(&mut batch.images_u8));
     }
 }
 
@@ -311,15 +264,26 @@ impl DataLoader {
         if cfg.imgsz < 8 {
             return Err(DataError::Config(format!("imgsz must be at least 8, got {}", cfg.imgsz)));
         }
+        if !(cfg.multi_scale.is_finite() && (0.0..=0.5).contains(&cfg.multi_scale)) {
+            return Err(DataError::Config(format!(
+                "multi_scale must be finite and in [0, 0.5], got {}",
+                cfg.multi_scale
+            )));
+        }
         if let Some(a) = &cfg.augment {
             a.validate().map_err(DataError::Config)?;
         }
         if ds.is_empty() {
             return Err(DataError::Config("dataset is empty".into()));
         }
+        let max_imgsz = if cfg.multi_scale > 0.0 {
+            multi_scale_bounds(cfg.imgsz, cfg.multi_scale).1.max(cfg.imgsz)
+        } else {
+            cfg.imgsz
+        };
         let elem_bytes = if cfg.u8_images { size_of::<u8>() } else { size_of::<f32>() };
-        let batch_bytes = (cfg.imgsz as usize)
-            .checked_mul(cfg.imgsz as usize)
+        let batch_bytes = (max_imgsz as usize)
+            .checked_mul(max_imgsz as usize)
             .and_then(|p| p.checked_mul(3))
             .and_then(|slot| slot.checked_mul(cfg.batch_size))
             .and_then(|elems| elems.checked_mul(elem_bytes))
@@ -327,11 +291,16 @@ impl DataLoader {
         if batch_bytes.is_none() {
             return Err(DataError::Config(format!(
                 "batch_size {} at imgsz {} overflows batch buffer size",
-                cfg.batch_size, cfg.imgsz
+                cfg.batch_size, max_imgsz
             )));
         }
+        let reserve_cap = if cfg.multi_scale > 0.0 {
+            cfg.batch_size.min(ds.len()) * 3 * (max_imgsz as usize) * (max_imgsz as usize)
+        } else {
+            0
+        };
         let ram = match cfg.cache {
-            CacheMode::Ram => Some(RamCache::new(&*ds, cfg.imgsz)?),
+            CacheMode::Ram => Some(RamCache::new(&*ds, max_imgsz)?),
             CacheMode::None => None,
         };
         Ok(DataLoader {
@@ -340,7 +309,7 @@ impl DataLoader {
                 cfg,
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
-                batch_pool: Arc::new(BatchBufPool::default()),
+                batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
             }),
         })
     }
@@ -392,7 +361,7 @@ impl DataLoader {
 
     /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to this loader's buffer pool.
     pub fn recycler(&self) -> BatchRecycler {
-        BatchRecycler { pool: self.shared.batch_pool.clone() }
+        BatchRecycler::new(self.shared.batch_pool.clone())
     }
 
     /// Starts `epoch` (0-based) and returns an iterator over its batches.
@@ -419,145 +388,18 @@ impl DataLoader {
     }
 }
 
-struct RawVecParts<T> {
-    ptr: *mut T,
-    len: usize,
-    cap: usize,
-}
-
-impl<T> Clone for RawVecParts<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for RawVecParts<T> {}
-
-impl<T> RawVecParts<T> {
-    fn from_vec(v: Vec<T>) -> Self {
-        let mut v = ManuallyDrop::new(v);
-        Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
-    }
-
-    /// SAFETY: `self` must come from a live `Vec<T>` and not be used or dropped again.
-    unsafe fn into_vec(self) -> Vec<T> {
-        unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) }
-    }
-
-    /// SAFETY: caller guarantees exclusive access to `start..start + len`.
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn slot_mut(&self, start: usize, len: usize) -> &mut [T] {
-        let end = start.checked_add(len).expect("slot end overflow");
-        assert!(end <= self.len, "batch slot {start}..{end} exceeds {}", self.len);
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
-    }
-}
-
-/// Owning raw allocation for a batch's planar image buffer (`Vec<u8>` or `Vec<f32>`), split by raw pointer
-/// provenance so worker threads write strictly disjoint image slots with zero collator copy.
-enum RawBatchBuf {
-    U8(RawVecParts<u8>),
-    F32(RawVecParts<f32>),
-}
-
-impl RawBatchBuf {
-    fn new(total_elems: usize, u8_images: bool, pool: &BatchBufPool) -> Self {
-        if u8_images {
-            RawBatchBuf::U8(RawVecParts::from_vec(BatchBufPool::take_vec(&pool.u8s, total_elems)))
-        } else {
-            RawBatchBuf::F32(RawVecParts::from_vec(BatchBufPool::take_vec(&pool.f32s, total_elems)))
-        }
-    }
-
-    fn empty() -> Self {
-        RawBatchBuf::U8(RawVecParts { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: 0 })
-    }
-
-    fn into_vecs(self) -> (Vec<f32>, Vec<u8>) {
-        let this = ManuallyDrop::new(self);
-        match *this {
-            // SAFETY: `p` came from a live `Vec` of the matching type and `this` will not run `Drop`.
-            RawBatchBuf::U8(p) => (Vec::new(), unsafe { p.into_vec() }),
-            RawBatchBuf::F32(p) => (unsafe { p.into_vec() }, Vec::new()),
-        }
-    }
-}
-
-impl Drop for RawBatchBuf {
-    fn drop(&mut self) {
-        drop(std::mem::replace(self, Self::empty()).into_vecs());
-    }
-}
-
-struct BatchAlloc {
-    buf: RawBatchBuf,
-    pool: Arc<BatchBufPool>,
-    slot_elems: usize,
-    plane: usize,
-}
-
-impl BatchAlloc {
-    fn into_vecs(mut self) -> (Vec<f32>, Vec<u8>) {
-        std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs()
-    }
-}
-
-impl Drop for BatchAlloc {
-    fn drop(&mut self) {
-        let (f32s, u8s) = std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs();
-        self.pool.put_vecs(f32s, u8s);
-    }
-}
-
-// SAFETY: `BatchAlloc` never reallocates; every `Slot` receives a unique `slot_idx` from `BatchEntry::take_slot`
-// and creates `&mut [T]` strictly over `[slot_idx * slot_elems .. (slot_idx + 1) * slot_elems)`. `into_vecs` and
-// `Drop` run only when the `Arc<BatchAlloc>` refcount drops to 1 / 0 (zero remaining `Slot`s).
-unsafe impl Send for BatchAlloc {}
-unsafe impl Sync for BatchAlloc {}
-
-/// Exclusive write handle to one image's planar `[3, s, s]` slice inside a shared [`BatchAlloc`].
-struct Slot {
-    alloc: Arc<BatchAlloc>,
-    slot_idx: usize,
-}
-
-impl Slot {
-    fn planar_dst(&mut self) -> PlanarDst<'_> {
-        let start = self.slot_idx.checked_mul(self.alloc.slot_elems).expect("slot offset overflow");
-        let (len, plane) = (self.alloc.slot_elems, self.alloc.plane);
-        match &self.alloc.buf {
-            // SAFETY: `slot_idx` is unique to this `Slot` and `&mut self` prevents self-aliasing.
-            RawBatchBuf::U8(p) => PlanarDst::from_u8(unsafe { p.slot_mut(start, len) }, plane),
-            RawBatchBuf::F32(p) => PlanarDst::from_f32_div255(unsafe { p.slot_mut(start, len) }, plane),
-        }
-    }
-}
-
-impl BatchAlloc {
-    fn new(len: usize, imgsz: usize, u8_images: bool, pool: Arc<BatchBufPool>) -> Self {
-        let plane = imgsz.checked_mul(imgsz).expect("imgsz overflow");
-        let slot_elems = plane.checked_mul(3).expect("slot size overflow");
-        let total_elems = len.checked_mul(slot_elems).expect("batch size overflow");
-        let elem_bytes = if u8_images { size_of::<u8>() } else { size_of::<f32>() };
-        assert!(
-            total_elems.checked_mul(elem_bytes).is_some_and(|b| b <= isize::MAX as usize),
-            "batch buffer exceeds isize::MAX bytes"
-        );
-        let buf = RawBatchBuf::new(total_elems, u8_images, &pool);
-        BatchAlloc { buf, pool, slot_elems, plane }
-    }
-}
-
 struct BatchEntry {
     /// Lazily initialized outside the [`Gate`] mutex so allocating/zero-faulting a multi-megabyte batch buffer
     /// never blocks other batches, workers, or the collator's [`Gate::advance`].
     alloc: Arc<OnceLock<Arc<BatchAlloc>>>,
     next_slot: usize,
     len: usize,
+    imgsz: u32,
 }
 
 impl BatchEntry {
-    fn new(len: usize) -> Self {
-        BatchEntry { alloc: Arc::new(OnceLock::new()), next_slot: 0, len }
+    fn new(len: usize, imgsz: u32) -> Self {
+        BatchEntry { alloc: Arc::new(OnceLock::new()), next_slot: 0, len, imgsz }
     }
 
     fn take_slot(&mut self) -> (Arc<OnceLock<Arc<BatchAlloc>>>, usize, bool) {
@@ -575,7 +417,10 @@ struct Gate {
     cv: Condvar,
     stop: AtomicBool,
     batch_size: usize,
-    imgsz: usize,
+    imgsz: u32,
+    multi_scale: f32,
+    seed: u64,
+    epoch: u32,
     u8_images: bool,
     pool: Arc<BatchBufPool>,
 }
@@ -590,7 +435,7 @@ struct GateState {
 
 impl Gate {
     fn claim(&self, total: usize, window: usize) -> Option<(usize, Slot)> {
-        let (pos, batch_len, cell, slot_idx) = {
+        let (pos, batch_len, batch_imgsz, cell, slot_idx) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 if self.stop.load(Ordering::Acquire) || st.next >= total {
@@ -602,12 +447,16 @@ impl Gate {
                     let b = pos / self.batch_size;
                     let lo = b * self.batch_size;
                     let batch_len = (lo + self.batch_size).min(total) - lo;
-                    let entry = st.current_batch.get_or_insert_with(|| BatchEntry::new(batch_len));
+                    let entry = st.current_batch.get_or_insert_with(|| {
+                        let s_b = multi_scale_imgsz(self.imgsz, self.multi_scale, self.seed, self.epoch, b);
+                        BatchEntry::new(batch_len, s_b)
+                    });
+                    let batch_imgsz = entry.imgsz;
                     let (cell, slot_idx, last) = entry.take_slot();
                     if last {
                         st.current_batch = None;
                     }
-                    break (pos, batch_len, cell, slot_idx);
+                    break (pos, batch_len, batch_imgsz, cell, slot_idx);
                 }
                 st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
             }
@@ -620,11 +469,11 @@ impl Gate {
         // once all slots of the batch have been returned and finished.
         let alloc = cell
             .get_or_init(|| {
-                Arc::new(BatchAlloc::new(batch_len, self.imgsz, self.u8_images, self.pool.clone()))
+                Arc::new(BatchAlloc::new(batch_len, batch_imgsz, self.u8_images, self.pool.clone()))
             })
             .clone();
         drop(cell);
-        Some((pos, Slot { alloc, slot_idx }))
+        Some((pos, Slot::new(alloc, slot_idx)))
     }
 
     fn advance(&self, done: usize) {
@@ -672,7 +521,10 @@ fn spawn(
         cv: Condvar::new(),
         stop: false.into(),
         batch_size: cfg.batch_size,
-        imgsz: cfg.imgsz as usize,
+        imgsz: cfg.imgsz,
+        multi_scale: cfg.multi_scale,
+        seed: cfg.seed,
+        epoch,
         u8_images: cfg.u8_images,
         pool: shared.batch_pool.clone(),
     });
@@ -687,8 +539,10 @@ fn spawn(
                 buffers::pooled(|| {
                     par::serial(|| {
                         while let Some((pos, mut slot)) = gate.claim(total, window) {
+                            let mut tf = transform;
+                            tf.imgsz = slot.imgsz();
                             let out = shared
-                                .produce_into(&transform, epoch, pos, order[pos], &mut slot.planar_dst())
+                                .produce_into(&tf, epoch, pos, order[pos], &mut slot.planar_dst())
                                 .map(|meta| DoneSample { meta, slot });
                             if tx.send((pos, out)).is_err() {
                                 break;
@@ -708,7 +562,6 @@ fn spawn(
             .spawn(move || {
                 buffers::pooled(|| {
                     let bs = shared.cfg.batch_size;
-                    let s = shared.cfg.imgsz as usize;
                     // Every in-flight sample satisfies `lo <= p < lo + window` and `ring_cap >= window`, so
                     // `p & ring_mask` gives each active position a unique O(1) slot with zero hashing.
                     let mut pending: Vec<Option<Result<DoneSample>>> =
@@ -745,7 +598,7 @@ fn spawn(
                                 batch_buf.clear();
                                 Err(e)
                             }
-                            None => Ok(finish_batch(&mut batch_buf, s)),
+                            None => Ok(finish_batch(&mut batch_buf)),
                         };
                         gate.advance(hi);
                         if batch_tx.send(batch).is_err() {
@@ -778,7 +631,7 @@ fn push_sample_meta(
 }
 
 /// Assembles a [`Batch`] from completed [`DoneSample`]s without copying pixel data.
-fn finish_batch(items: &mut Vec<DoneSample>, s: usize) -> Batch {
+fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let n = items.len();
     let total_boxes: usize = items.iter().map(|item| item.meta.boxes.len()).sum();
     let mut targets = Vec::with_capacity(total_boxes);
@@ -786,10 +639,11 @@ fn finish_batch(items: &mut Vec<DoneSample>, s: usize) -> Batch {
     let mut last_alloc: Option<Arc<BatchAlloc>> = None;
     for (k, item) in items.drain(..).enumerate() {
         push_sample_meta(&mut targets, &mut meta, k, &item.meta);
-        last_alloc = Some(item.slot.alloc);
+        last_alloc = Some(item.slot.into_alloc());
     }
     let alloc = Arc::into_inner(last_alloc.expect("non-empty batch"))
         .expect("all batch slots finished before finish_batch");
+    let s = alloc.imgsz() as usize;
     let (images, images_u8) = alloc.into_vecs();
     debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * s * s);
     Batch { images, images_u8, shape: [n, 3, s, s], targets, meta }
@@ -808,7 +662,7 @@ pub struct EpochIter {
 impl EpochIter {
     /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to the producing loader's pool.
     pub fn recycler(&self) -> BatchRecycler {
-        BatchRecycler { pool: self.pool.clone() }
+        BatchRecycler::new(self.pool.clone())
     }
     /// Images per second delivered so far.
     pub fn throughput(&self) -> Throughput {
@@ -837,14 +691,23 @@ impl Iterator for EpochIter {
         let batch = match &mut self.inner {
             Inner::Sync { shared, transform, order, epoch } => {
                 let bs = shared.cfg.batch_size;
-                let s = shared.cfg.imgsz as usize;
+                let s_u32 = multi_scale_imgsz(
+                    shared.cfg.imgsz,
+                    shared.cfg.multi_scale,
+                    shared.cfg.seed,
+                    *epoch,
+                    self.batches,
+                );
+                let s = s_u32 as usize;
                 let plane = s * s;
+                let mut tf = *transform;
+                tf.imgsz = s_u32;
                 let (lo, hi) = (self.batches * bs, ((self.batches + 1) * bs).min(order.len()));
                 let n = hi - lo;
                 let (mut images, mut images_u8) = if shared.cfg.u8_images {
-                    (Vec::new(), BatchBufPool::take_vec(&shared.batch_pool.u8s, n * 3 * plane))
+                    (Vec::new(), shared.batch_pool.take_u8(n * 3 * plane))
                 } else {
-                    (BatchBufPool::take_vec(&shared.batch_pool.f32s, n * 3 * plane), Vec::new())
+                    (shared.batch_pool.take_f32(n * 3 * plane), Vec::new())
                 };
                 let mut targets = Vec::new();
                 let mut meta = Vec::with_capacity(n);
@@ -855,7 +718,7 @@ impl Iterator for EpochIter {
                     } else {
                         PlanarDst::from_f32_div255(&mut images[k * 3 * plane..(k + 1) * 3 * plane], plane)
                     };
-                    match shared.produce_into(transform, *epoch, p, order[p], &mut dst) {
+                    match shared.produce_into(&tf, *epoch, p, order[p], &mut dst) {
                         Ok(m) => push_sample_meta(&mut targets, &mut meta, k, &m),
                         Err(e) if err.is_none() => err = Some(e),
                         Err(_) => {}

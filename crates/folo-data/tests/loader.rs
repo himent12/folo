@@ -6,7 +6,7 @@ use common::*;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
     AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, InMemoryDataset, LoaderConfig,
-    Result, Sample, Split,
+    Result, Sample, Split, multi_scale_bounds, multi_scale_imgsz,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -205,6 +205,14 @@ fn invalid_configs_are_rejected() {
         LoaderConfig { batch_size: usize::MAX, ..cfg(1) },
         LoaderConfig { imgsz: u32::MAX, batch_size: 4, ..cfg(1) },
         LoaderConfig { augment: Some(AugmentConfig { fliplr: 1.5, ..Default::default() }), ..cfg(1) },
+        LoaderConfig { augment: Some(AugmentConfig { copy_paste: 1.2, ..Default::default() }), ..cfg(1) },
+        LoaderConfig { augment: Some(AugmentConfig { blur_prob: -0.1, ..Default::default() }), ..cfg(1) },
+        LoaderConfig { augment: Some(AugmentConfig { gray_prob: f32::NAN, ..Default::default() }), ..cfg(1) },
+        LoaderConfig { augment: Some(AugmentConfig { erasing_prob: 1.01, ..Default::default() }), ..cfg(1) },
+        LoaderConfig { multi_scale: -0.05, ..cfg(1) },
+        LoaderConfig { multi_scale: 0.51, ..cfg(1) },
+        LoaderConfig { multi_scale: f32::NAN, ..cfg(1) },
+        LoaderConfig { multi_scale: f32::INFINITY, ..cfg(1) },
     ] {
         assert!(DataLoader::new(ds.clone(), c).is_err());
     }
@@ -364,4 +372,150 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
         assert_eq!(first_epoch, second_epoch, "workers={workers} u8={u8_images}");
         assert!(reuses >= 4, "reuses={reuses}");
     }
+}
+
+#[test]
+fn multi_scale_bounds_and_determinism() {
+    assert_eq!(multi_scale_bounds(640, 0.0), (640, 640));
+    assert_eq!(multi_scale_bounds(640, 0.5), (320, 960));
+    assert_eq!(multi_scale_bounds(640, 0.25), (480, 800));
+    assert_eq!(multi_scale_bounds(64, 0.5), (64, 96));
+    assert_eq!(multi_scale_bounds(32, 0.5), (64, 64));
+    assert_eq!(multi_scale_bounds(48, 0.0), (48, 48));
+
+    // Zero multi_scale always returns imgsz untouched (even non-multiple of 32).
+    for b in 0..10 {
+        assert_eq!(multi_scale_imgsz(50, 0.0, 9, 2, b), 50);
+    }
+
+    // Positive multi_scale returns deterministic multiples of 32 within [lo, hi], >= 64, varying across batches/epochs.
+    let mut seen_e0 = std::collections::BTreeSet::new();
+    let mut seq_e0 = Vec::new();
+    let mut seq_e1 = Vec::new();
+    for b in 0..32 {
+        let s0 = multi_scale_imgsz(640, 0.5, 42, 0, b);
+        let s0_again = multi_scale_imgsz(640, 0.5, 42, 0, b);
+        let s1 = multi_scale_imgsz(640, 0.5, 42, 1, b);
+        assert_eq!(s0, s0_again);
+        for s in [s0, s1] {
+            assert!(s >= 64 && s.is_multiple_of(32) && (320..=960).contains(&s), "bad scale {s}");
+        }
+        seen_e0.insert(s0);
+        seq_e0.push(s0);
+        seq_e1.push(s1);
+    }
+    assert!(seen_e0.len() >= 6, "expected diverse scales, got {seen_e0:?}");
+    assert_ne!(seq_e0, seq_e1);
+}
+
+#[test]
+fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
+    let ds = rect_dataset(28);
+    for u8_images in [true, false] {
+        let base = LoaderConfig {
+            batch_size: 4,
+            imgsz: 128,
+            workers: 0,
+            seed: 17,
+            multi_scale: 0.5,
+            u8_images,
+            augment: Some(AugmentConfig {
+                copy_paste: 0.3,
+                blur_prob: 0.2,
+                gray_prob: 0.2,
+                erasing_prob: 0.2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sync_loader = DataLoader::new(ds.clone(), base.clone()).unwrap();
+        let ref_e0 = collect(&sync_loader, 0);
+        assert_eq!(ref_e0.len(), 7);
+
+        // Verify per-batch scales match multi_scale_imgsz, buffer lengths match, boxes are valid normalised [0, 1],
+        // and multiple distinct scales are produced.
+        let mut distinct_scales = std::collections::BTreeSet::new();
+        for (b_idx, batch) in ref_e0.iter().enumerate() {
+            let want_s = multi_scale_imgsz(128, 0.5, 17, 0, b_idx) as usize;
+            assert!(want_s >= 64 && want_s.is_multiple_of(32) && (64..=192).contains(&want_s));
+            assert_eq!(batch.shape, [4, 3, want_s, want_s]);
+            let expected_elems = 4 * 3 * want_s * want_s;
+            if u8_images {
+                assert_eq!((batch.images_u8.len(), batch.images.len()), (expected_elems, 0));
+            } else {
+                assert_eq!((batch.images.len(), batch.images_u8.len()), (expected_elems, 0));
+            }
+            for t in &batch.targets {
+                assert!((0.0..4.0).contains(&t[0]));
+                assert!(t[2..].iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "bad box {t:?}");
+            }
+            distinct_scales.insert(want_s);
+        }
+        assert!(distinct_scales.len() >= 2, "expected varying batch scales, got {distinct_scales:?}");
+
+        // Bit-exact across worker counts (0, 1, 2, 4).
+        for workers in [1, 2, 4] {
+            let l = DataLoader::new(ds.clone(), LoaderConfig { workers, ..base.clone() }).unwrap();
+            assert_eq!(collect(&l, 0), ref_e0, "workers={workers} u8={u8_images}");
+        }
+
+        // BatchRecycler reuses buffers across varying multi-scale resolutions cleanly without reallocation.
+        let pooled_loader =
+            DataLoader::new(ds.clone(), LoaderConfig { workers: 2, prefetch_batches: 1, ..base.clone() })
+                .unwrap();
+        let recycler = pooled_loader.recycler();
+        let mut seen_ptrs = std::collections::HashSet::new();
+        let mut reuses = 0usize;
+        for epoch in 0..2u32 {
+            for batch in pooled_loader.epoch(epoch) {
+                let mut b = batch.unwrap();
+                let ptr = if u8_images { b.images_u8.as_ptr() as usize } else { b.images.as_ptr() as usize };
+                reuses += usize::from(!seen_ptrs.insert(ptr));
+                recycler.recycle_batch(&mut b);
+            }
+        }
+        assert!(reuses >= 6, "expected multi-scale buffer reuse, got {reuses}");
+    }
+
+    // Multi-scale with validation / letterbox-only keeps unmap_xyxy accurate AND works cleanly with CacheMode::Ram.
+    for cache in [CacheMode::None, CacheMode::Ram] {
+        let loader = DataLoader::new(
+            ds.clone(),
+            LoaderConfig {
+                batch_size: 4,
+                imgsz: 128,
+                workers: 2,
+                shuffle: false,
+                seed: 23,
+                augment: None,
+                multi_scale: 0.5,
+                cache,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (b_idx, batch) in loader.epoch(0).enumerate() {
+            let b = batch.unwrap();
+            let s = multi_scale_imgsz(128, 0.5, 23, 0, b_idx);
+            assert_eq!(b.shape[2..], [s as usize, s as usize]);
+            for (k, m) in b.meta.iter().enumerate() {
+                let src = ds.get(m.index).unwrap();
+                let rows: Vec<_> = b.targets.iter().filter(|t| t[0] as usize == k).collect();
+                assert_eq!(rows.len(), src.boxes.len());
+                for (t, sb) in rows.iter().zip(&src.boxes) {
+                    let back = m.unmap_xyxy(BBox::new(t[1] as u32, t[2], t[3], t[4], t[5]).pixel_xyxy(s, s));
+                    let want = sb.pixel_xyxy(src.image.width, src.image.height);
+                    assert!(
+                        back.iter().zip(want).all(|(a, w)| (a - w).abs() < 1.5),
+                        "cache={cache:?} s={s} {back:?} vs {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // multi_scale == 0.0 matches default fixed-size loader bit-for-bit.
+    let fixed_a = DataLoader::new(ds.clone(), cfg(2)).unwrap();
+    let fixed_b = DataLoader::new(ds, LoaderConfig { multi_scale: 0.0, ..cfg(2) }).unwrap();
+    assert_eq!(collect(&fixed_a, 0), collect(&fixed_b, 0));
 }

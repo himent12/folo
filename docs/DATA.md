@@ -284,17 +284,22 @@ keeps one, as the YOLO reader drops duplicate label lines.
 |---|---|---|
 | `mosaic` | 1.0 | probability of a 4-image mosaic (random centre in `[s/2, 3s/2)` of a `2s` canvas) |
 | `mixup` | 0.0 | probability of blending in a second augmented sample (weight ≈ Beta(32, 32)) |
+| `copy_paste` | 0.0 | probability of pasting up to half of a donor sample's box crops with IoA ≤ 0.5 guard (disabled during `close_mosaic` epochs) |
+| `blur_prob` | 0.0 | probability of applying a separable 3×3 box blur |
+| `gray_prob` | 0.0 | probability of luminance grayscale conversion (`(77*R + 150*G + 29*B + 128) >> 8`) |
+| `erasing_prob` | 0.0 | probability of mild random erasing (1–2 grey-114 rectangles covering 2–10% of image area, dropping boxes with < 20% visible area) |
 | `hsv` | `[0.015, 0.7, 0.4]` | hue shift (fraction of a turn), saturation and value gains: `1 ± U(-1, 1) * g` |
 | `fliplr` / `flipud` | 0.5 / 0.0 | flip probabilities |
 | `scale` | 0.5 | random scale `1 ± scale` |
 | `translate` | 0.1 | random translation, fraction of the output size |
 | `degrees` / `shear` | 0.0 / 0.0 | rotation and shear ranges in degrees |
-| `close_mosaic` | 10 | mosaic and mixup are off for the last N epochs, at most half of the run (`min(N, floor(epochs / 2))`; needs `LoaderConfig::epochs`) |
+| `close_mosaic` | 10 | mosaic, copy-paste and mixup are off for the last N epochs, at most half of the run (`min(N, floor(epochs / 2))`; needs `LoaderConfig::epochs`) |
 | `min_box_px`, `min_area_ratio`, `max_aspect` | 2, 0.1, 100 | boxes narrower than 2 px, keeping < 10 % of their area, or thinner than 1:100 after a geometric op are dropped |
 
 `TrainTransform` runs, per sample: mosaic (4 images resized to long side `s`, with each image's boxes clipped to its
 visible tile on the `2s x 2s` canvas) or letterbox to `s x s` → random affine (centre, rotate + scale, shear,
-translate) to `s x s` → mixup → HSV (integer hexcone HSV) → flips. The mosaic and its affine run as one step
+translate) to `s x s` → copy-paste → mixup → HSV (integer hexcone HSV) → flips → photometric jitter (box blur,
+luminance grayscale, random erasing). The mosaic and its affine run as one step
 (`mosaic_affine`, matching `random_affine` of `mosaic4` pixel for pixel while carrying pre-clip box areas into
 `min_area_ratio` filtering): the warp reads the four tiles where they lie on the
 `2s x 2s` canvas instead of painting the canvas first (with rotation or shear the canvas is painted and warped as
@@ -310,7 +315,11 @@ the geometry.
 
 ## DataLoader and determinism
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache }`. `workers` defaults to the logical CPU count, at most 16.
+  u8_images, cache, multi_scale }`. `workers` defaults to the logical CPU count, at most 16. When `multi_scale` is in
+  `(0.0, 0.5]`, each batch deterministically samples a square multiple-of-32 resolution in
+  `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
+  `(seed, epoch, batch_idx)`, and the batch buffer pool pre-reserves up to the maximum scale so variable-resolution
+  batches reuse buffers without reallocations (`multi_scale == 0.0` is bit-identical to fixed `imgsz`).
 - `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
   (what `resize_long_side` makes of it) in memory, filled the first time a worker loads it, so later epochs skip
   the decode and the resize (for 1080p JPEGs about 89% of a mosaic sample). The transform gets the decoded size
