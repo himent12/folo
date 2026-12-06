@@ -254,7 +254,8 @@ fn folo2_candidate_first_matches_dense_bit_for_bit_o2m_and_o2o() {
         }
     }
     let m_iou = fused_v2(FoloV2Config::new("n", 4).unwrap().with_iou_head(true), 64, Some(&x_cal));
-    assert!(!m_iou.candidates_first_applies(Device::Cpu, &NmsConfig::default()));
+    assert!(m_iou.candidates_first_applies(Device::Cpu, &NmsConfig::default()));
+    assert_dense_eq_lazy_v2(&m_iou, &x_test, &NmsConfig { conf: 0.25, ..NmsConfig::default() }, "iou_head");
 }
 
 #[test]

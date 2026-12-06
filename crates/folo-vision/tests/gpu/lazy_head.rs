@@ -497,7 +497,7 @@ fn v2_gpu_forward_plans_dense_iou_head_and_predictor_parity() {
     let m_gpu = v2_model(4, HeadMode::O2o, true, dev, DType::F32, -0.2);
     let mut m_cpu = m_gpu.fused_eval_clone().unwrap();
     m_cpu.to_device(Device::Cpu).unwrap();
-    assert!(!m_gpu.candidates_first_applies(dev, &NmsConfig::default()));
+    assert!(m_gpu.candidates_first_applies(dev, &NmsConfig::default()));
 
     let x_cpu = Tensor::rand_uniform([1, 3, 128, 128], 0.0, 1.0, &mut Rng::seed(91));
     let x_gpu = on_dev(&x_cpu, dev);

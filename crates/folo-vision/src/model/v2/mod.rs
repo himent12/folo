@@ -37,7 +37,9 @@ pub use blocks::{
     FoloBlock, FullPadGate, HyperContext, QARepBranches, StemV2, WsQARepConv3x3, space_to_depth_2x2,
 };
 pub use config::{FoloV2Config, MAL_CLS_BIAS_PRIOR, ScalingV2};
-pub use head::{BoxBranchV2, ClsBranchV2, HeadLevelV2, LazyAlignHead, O2oClsLevel, PeakSuppress};
+pub use head::{
+    BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, LazyAlignHead, O2oClsLevel, PeakSuppress,
+};
 pub use iou::{DEFAULT_IOU_FUSION_ALPHA, fuse_cls_iou_scores, iou_quality_loss};
 pub use stage2::Stage2V2;
 
@@ -194,7 +196,7 @@ impl HeadOutputV2 {
         }
     }
 
-    fn download_decoded_with_iou(
+    pub(super) fn download_decoded_with_iou(
         head: &HeadOutput,
         iou_raw: &Tensor,
         extra: Option<&Tensor>,
@@ -541,6 +543,71 @@ impl FoloV2Model {
     /// Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
     pub fn forward(&self, x: &Tensor) -> Result<HeadOutputV2> {
         self.forward_head(x, self.head_mode)
+    }
+
+    /// Run the detector forward pass and also return the intermediate `o2m` [`CrossKdFeatures`]
+    /// (`box.conv0` and `cls.align` outputs at `[P3, P4, P5]`) for zero-adapter CrossKD.
+    pub fn forward_with_cross_features(&self, x: &Tensor) -> Result<(HeadOutputV2, CrossKdFeatures)> {
+        let run = || -> Result<(HeadOutputV2, CrossKdFeatures)> {
+            let (h, w) = self.check_input(x)?;
+            let [p3, p4, p5] = self.forward_features(x)?;
+            let feats = [&p3, &p4, &p5];
+            let (b_raw, c_raw, i_raw, cross) = self.head.forward_with_cross_features(feats)?;
+            let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
+                let o2o = self.head.forward_o2o(feats, Some(&b_raw))?.map(|(b, c, _)| (b, c));
+                (HeadMode::O2m, b_raw, c_raw, i_raw, o2o)
+            } else if self.head_mode == HeadMode::O2o
+                && let Some((ob, oc, oi)) = self.head.forward_o2o(feats, Some(&b_raw))?
+            {
+                (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
+            } else {
+                (HeadMode::O2m, b_raw, c_raw, i_raw, None)
+            };
+            Ok((
+                HeadOutputV2 {
+                    box_raw,
+                    cls_raw,
+                    iou_raw,
+                    mode: active_mode,
+                    o2o,
+                    anchors: self.anchors(h, w),
+                    reg_max: self.head.reg_max,
+                    num_classes: self.head.num_classes,
+                },
+                cross,
+            ))
+        };
+        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+    }
+
+    /// Run this frozen teacher model's `o2m` head tail (`box.conv1 -> box.out` and `cls.conv0 -> cls.out`)
+    /// on a student's [`CrossKdFeatures`].
+    ///
+    /// Teacher weights are strictly detached (zero parameter gradients, no BN stat updates) while autograd
+    /// gradients flow back into `feats` so the student backbone, neck, `box.conv0`, and `cls.align` receive
+    /// CrossKD gradients.
+    pub fn forward_cross_tail(&self, feats: &CrossKdFeatures, anchors: Anchors) -> Result<HeadOutputV2> {
+        let run = || -> Result<HeadOutputV2> {
+            let (box_raw, cls_raw) = self.head.forward_cross_tail(feats)?;
+            let a = box_raw.dims()[2];
+            if anchors.len() != a {
+                return Err(Error::Invalid(format!(
+                    "FoloV2Model::forward_cross_tail: anchors len {} != feature anchors {a}",
+                    anchors.len()
+                )));
+            }
+            Ok(HeadOutputV2 {
+                box_raw,
+                cls_raw,
+                iou_raw: None,
+                mode: HeadMode::O2m,
+                o2o: None,
+                anchors,
+                reg_max: self.head.reg_max,
+                num_classes: self.head.num_classes,
+            })
+        };
+        if feats.box_feats[0].device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
     /// Run the detector forward pass selecting `mode` in eval mode (in training mode, `o2m` and optional
