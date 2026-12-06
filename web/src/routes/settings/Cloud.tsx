@@ -99,7 +99,7 @@ export function ConnectDialog(props: ConnectDialogProps) {
       {provider.get() ? (
         <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate autocomplete="off">
           {props.providers.length > 1
-            ? <Field label="Provider" hint={provider.get()?.about}><Segmented label="Provider" bind:value={providerId} onchange={reset} options={props.providers.map((p) => ({ value: p.id, label: p.name }))} /></Field>
+            ? <Field label="Provider" hint={provider.get()?.about}><Segmented wrap label="Provider" bind:value={providerId} onchange={reset} options={props.providers.map((p) => ({ value: p.id, label: p.name }))} /></Field>
             : <p class="about"><CodeText text={provider.get()?.about ?? ''} /></p>}
           <For each={provider.get()?.fields ?? []} key={(f) => `${provider.peek()?.id}/${f.key}`}>
             {(f) => (

@@ -265,8 +265,16 @@ cleanup() {{
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
-# Arm local deadline watchdog early so setup stalls or disconnects still stop worker processes.
-( sleep {watchdog_s}; log "deadline reached"; kill -TERM $$ 2>/dev/null || true ) &
+# Arm local deadline watchdog early so setup stalls or disconnects interrupt foreground commands and run cleanup.
+(
+  sleep {watchdog_s}
+  log "deadline reached"
+  pkill -TERM -P $$ 2>/dev/null || true
+  kill -TERM $$ 2>/dev/null || true
+  sleep 5
+  pkill -KILL -P $$ 2>/dev/null || true
+  kill -KILL $$ 2>/dev/null || true
+) &
 WATCHDOG_PID=$!
 
 # 1. Read FOLO_TOKEN and remove it from disk immediately.
@@ -283,7 +291,7 @@ export DEBIAN_FRONTEND=noninteractive
 export HOME="${{HOME:-/root}}"
 export LD_LIBRARY_PATH="/usr/lib64-nvidia:/usr/lib/x86_64-linux-gnu:${{LD_LIBRARY_PATH:-}}"
 if ! ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then
-  apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates curl libvulkan1
+  timeout 600 sh -c 'apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates curl libvulkan1'
 fi
 
 if [ ! -e /etc/vulkan/icd.d/nvidia_icd.json ] && [ ! -e /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
@@ -298,8 +306,8 @@ fi
 # 3. Install folo via install.sh (SHA-256 verified).
 log "installing folo from $BASE"
 TMPDIR_INSTALL="$(mktemp -d)"
-curl -fsSL --retry 3 --proto '=https,http' -o "$TMPDIR_INSTALL/install.sh" "$BASE/install.sh"
-sh "$TMPDIR_INSTALL/install.sh" --base-url "$BASE" --dir /usr/local/bin
+curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --proto '=https,http' -o "$TMPDIR_INSTALL/install.sh" "$BASE/install.sh"
+timeout 600 sh "$TMPDIR_INSTALL/install.sh" --base-url "$BASE" --dir /usr/local/bin
 rm -rf "$TMPDIR_INSTALL"
 
 # 4. Verify GPU visibility, falling back to NVIDIA EGL ICD when headless GLX yields no device.
@@ -324,7 +332,7 @@ fi
 # 5. Install cloudflared and open an HTTPS quick tunnel to localhost:$PORT.
 if ! command -v cloudflared >/dev/null 2>&1; then
   log "downloading cloudflared"
-  curl -fsSL --retry 3 -o /usr/local/bin/cloudflared \
+  curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 -o /usr/local/bin/cloudflared \
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
   chmod +x /usr/local/bin/cloudflared
 fi

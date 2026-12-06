@@ -704,6 +704,7 @@ impl WorldExec {
                         (wait, unreachable, gone) = (t.poll, None, None);
                         self.entry.mark_running(Some(remote.device.clone()), remote.steps_per_epoch);
                         let _ = self.sync_metrics(client, remote_id);
+                        self.sync_latest_samples(client, remote_id);
                         if terminal_status.is_some() || !remote.status.is_active() {
                             return Ok(MirrorEnd { remote: Some(remote), terminal_status, time_up });
                         }

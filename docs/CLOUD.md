@@ -339,8 +339,8 @@ Cloud credits from Google AI Ultra / Google Developer Program), and deletes the 
   rule exists on `global/networks/default` for tag `folo-worker` and polls the GCE operation to completion (propagating
   firewall creation failures unless a concurrent caller installed the rule; if the account lacks firewall IAM
   permissions, create that rule manually). N1/A2/A3 VMs boot Google's Deep Learning VM image and G2 (L4) VMs boot
-  Google's Accelerator-Optimized Ubuntu image (`ubuntu-os-accelerator-images`, overridable via `FOLO_CLOUD_GCP_IMAGE`)
-  with a boot disk (`autoDelete: true`, minimum 50 GB), generate an ephemeral per-instance CA (`CA:TRUE`) and leaf
+  Google's public Ubuntu 22.04 LTS image (`ubuntu-os-cloud`, where the startup script installs prebuilt `-gcp` NVIDIA
+  kernel modules and Vulkan/EGL driver packages automatically; overridable via `FOLO_CLOUD_GCP_IMAGE`) with a boot disk (`autoDelete: true`, minimum 50 GB), generate an ephemeral per-instance CA (`CA:TRUE`) and leaf
   server certificate (`CA:FALSE`, `SAN=IP:<ext-ip>`, valid for at least 35 days) compatible with `rustls-webpki`,
   publish only the CA certificate PEM to GCE Guest Attributes (`folo/tls-cert`), read their 256-bit `FOLO_TOKEN` from
   instance metadata (`folo-token`), and serve HTTPS directly with `folo serve --tls-cert --tls-key --tensor-cores`. The

@@ -193,7 +193,7 @@ impl Provider for Gcp {
         }
         let op: GceOperation = reply.json()?;
         let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
-        self.wait_operation(&creds, &op_prefix, op, false)?;
+        self.wait_operation(&token, &creds, &op_prefix, op, false)?;
         Ok(vm_name)
     }
 
@@ -273,7 +273,7 @@ impl Provider for Gcp {
             && !op.name.is_empty()
         {
             let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
-            self.wait_operation(&creds, &op_prefix, op, true)?;
+            self.wait_operation(&token, &creds, &op_prefix, op, true)?;
         }
         Ok(())
     }
@@ -304,11 +304,13 @@ impl Gcp {
 
     fn wait_operation(
         &self,
+        initial_token: &str,
         creds: &Credentials,
         op_prefix: &str,
         mut op: GceOperation,
         ignore_not_found: bool,
     ) -> Result<()> {
+        let mut last_token = initial_token.to_string();
         for _ in 0..MAX_OP_POLLS {
             if op.status == "DONE" {
                 if let Some(err) = op.error
@@ -328,7 +330,8 @@ impl Gcp {
                         })
                         .collect::<Vec<_>>()
                         .join("; ");
-                    let secrets = creds.secrets();
+                    let mut secrets = creds.secrets();
+                    secrets.push(last_token.as_str());
                     let scrubbed = crate::scrub(&summary, secrets.iter().copied());
                     let is_refused = err.errors.iter().any(|e| {
                         matches!(
@@ -360,9 +363,9 @@ impl Gcp {
             std::thread::sleep(self.op_poll_interval);
             // Refresh the OAuth token inside the poll loop and always map poll failures to `Unavailable`
             // so the control plane keeps its ledger entry armed when an accepted create's outcome is unknown.
-            let token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
+            last_token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
             let url = format!("{op_prefix}/{}", folo_client::encode(&op.name));
-            let reply = self.api.get_with_headers(&url, &token, &[], &creds.secrets())?;
+            let reply = self.api.get_with_headers(&url, &last_token, &[], &creds.secrets())?;
             if !reply.is_success() {
                 let err = self.failure(&reply, creds);
                 return Err(Error::new(ErrorKind::Unavailable, err.message));
@@ -403,7 +406,7 @@ impl Gcp {
                     && !op.name.is_empty()
                 {
                     let op_prefix = format!("{}/projects/{project}/global/operations", self.compute_base);
-                    if let Err(err) = self.wait_operation(creds, &op_prefix, op, false) {
+                    if let Err(err) = self.wait_operation(token, creds, &op_prefix, op, false) {
                         // Tolerate a concurrent create race if the firewall rule now exists.
                         let fresh_token = self.token(creds).unwrap_or_else(|_| token.to_string());
                         if self

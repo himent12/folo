@@ -232,7 +232,7 @@ fn async_operation_failures_map_capacity_and_keep_failed_deletes_retryable() {
         Answer::json(200, r#"{"name":"op-ins","status":"RUNNING"}"#),
         Answer::json(
             200,
-            r#"{"name":"op-ins","status":"DONE","error":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED","message":"no L4 in zone"}]}}"#,
+            r#"{"name":"op-ins","status":"DONE","error":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED","message":"no L4 in zone for ya29.gcp_access_token_1"}]}}"#,
         ),
         Answer::json(200, r#"{"name":"op-del","status":"RUNNING"}"#),
         Answer::json(
@@ -251,7 +251,12 @@ fn async_operation_failures_map_capacity_and_keep_failed_deletes_retryable() {
         worker_base_url: "https://example.com/folo".into(),
     };
     let ins_err = gcp.launch(&v, &spec).unwrap_err();
-    assert_error(&ins_err, ErrorKind::Refused, "ZONE_RESOURCE_POOL_EXHAUSTED", &[REFRESH, WORKER_TOKEN]);
+    assert_error(
+        &ins_err,
+        ErrorKind::Refused,
+        "ZONE_RESOURCE_POOL_EXHAUSTED",
+        &["ya29.gcp_access_token_1", REFRESH, WORKER_TOKEN],
+    );
     let del_err = gcp.terminate(&v, "folo-run-2-cd").unwrap_err();
     assert_error(&del_err, ErrorKind::Unavailable, "delete failed", &[REFRESH]);
 }
@@ -276,6 +281,7 @@ fn failure_scrubs_secrets_and_startup_script_parses_with_bash() {
     assert!(script.contains("basicConstraints=critical,CA:FALSE"));
     assert!(script.contains("-days 35"));
     assert!(script.contains("--tls-cert /etc/folo/cert.pem --tls-key /etc/folo/key.pem"));
+    assert!(script.contains("linux-modules-nvidia-"));
     assert!(script.contains("guest-attributes/folo/tls-cert"));
     assert!(script.contains("guest-attributes/folo/worker-failed"));
     assert!(

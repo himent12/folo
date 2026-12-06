@@ -378,6 +378,17 @@ impl Colab {
             // so the control plane keeps its ledger entry armed when CreateRuntime's outcome is unknown.
             last_token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
             let op_path = op.name.trim_start_matches('/');
+            if op_path.is_empty()
+                || op_path.contains("..")
+                || op_path.contains('?')
+                || op_path.contains('#')
+                || !op_path.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(Error::new(
+                    ErrorKind::Unavailable,
+                    "Google Colab returned an invalid operation path",
+                ));
+            }
             let url = format!("{}/v1/{op_path}", self.api_base);
             let reply = self.api.get_with_headers(&url, &last_token, &headers, &creds.secrets())?;
             if !reply.is_success() {
@@ -476,16 +487,16 @@ impl Colab {
         ws::send_terminal_command(base, &term.name, &conn.token, &cmd, self.allow_insecure_loopback)?;
         // 4. Confirm the bootstrap script actually started executing before returning success.
         for _ in 0..MAX_START_CONFIRM_POLLS {
-            if self.read_content(conn, WORKER_STARTED_FILE)?.is_some()
-                || self.read_content(conn, WORKER_URL_FILE)?.is_some()
-            {
-                return Ok(());
-            }
             if self.read_content(conn, WORKER_FAILED_FILE)?.is_some() {
                 return Err(Error::new(
                     ErrorKind::Unavailable,
                     "Colab bootstrap script exited immediately after launch",
                 ));
+            }
+            if self.read_content(conn, WORKER_STARTED_FILE)?.is_some()
+                || self.read_content(conn, WORKER_URL_FILE)?.is_some()
+            {
+                return Ok(());
             }
             std::thread::sleep(self.op_poll_interval.min(std::time::Duration::from_millis(500)));
         }

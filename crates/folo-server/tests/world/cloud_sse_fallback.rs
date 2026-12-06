@@ -2,6 +2,7 @@
 //! used by Google Colab) falls back to REST polling and still finishes and downloads weights cleanly.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,21 +17,29 @@ use serde_json::json;
 
 use super::common::{Http, wait_async};
 
-/// Serves a real FOLO worker whose `/api/world/runs/*/events` SSE route always fails with `502 Bad Gateway`
-/// (mimicking proxies like Cloudflare Quick Tunnels that do not support SSE) while all REST routes work normally.
+/// Serves a real FOLO worker whose `/api/world/runs/*/events` SSE route alternates `502 Bad Gateway` and
+/// buffered empty `200 OK` responses (mimicking proxies like Cloudflare Quick Tunnels that reject or buffer
+/// SSE) while all REST routes work normally.
 async fn start_no_sse_worker(
     store: Arc<dyn Store>,
 ) -> (String, Arc<Mutex<HashMap<String, usize>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)
 {
     let png_hits = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let sse_calls = Arc::new(AtomicUsize::new(0));
     let hits_for_mw = Arc::clone(&png_hits);
+    let sse_for_mw = Arc::clone(&sse_calls);
     let srv = folo_server::Server::new(store.clone(), folo_server::Options::default());
     let app = srv.router().layer(middleware::from_fn(move |req: axum::extract::Request, next: Next| {
         let hits = Arc::clone(&hits_for_mw);
+        let calls = Arc::clone(&sse_for_mw);
         async move {
             let p = req.uri().path().to_string();
             if p.starts_with("/api/world/runs/") && p.ends_with("/events") {
-                return (StatusCode::BAD_GATEWAY, "sse unsupported").into_response();
+                if calls.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                    return (StatusCode::BAD_GATEWAY, "sse unsupported").into_response();
+                }
+                return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/event-stream")], "")
+                    .into_response();
             }
             if p.starts_with("/api/world/runs/") && p.ends_with(".png") {
                 *hits.lock().unwrap().entry(p).or_insert(0) += 1;
@@ -128,8 +137,12 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
     assert!(ctrl_dir.join("world/runs").join(&run.id).join("weights/best.folo").is_file());
     let metrics: WorldRunMetrics = c.get(&format!("/api/world/runs/{}/metrics", run.id)).await;
     assert!(!metrics.epochs.is_empty(), "REST fallback must mirror epoch metrics");
-    for (path, count) in png_hits.lock().unwrap().iter() {
-        assert_eq!(*count, 1, "sample filmstrip {path} was re-downloaded {count} times");
+    {
+        let hits = png_hits.lock().unwrap();
+        assert!(!hits.is_empty(), "expected at least one world sample filmstrip PNG to be fetched");
+        for (path, count) in hits.iter() {
+            assert_eq!(*count, 1, "sample filmstrip {path} was re-downloaded {count} times");
+        }
     }
 
     let _ = worker_stop.send(());

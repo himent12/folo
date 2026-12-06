@@ -26,8 +26,10 @@ pub const DEFAULT_ZONE: &str = "us-central1-a";
 /// Default GCP Deep Learning VM image with NVIDIA drivers preinstalled (N1/A2/A3).
 pub const IMAGE: &str =
     "projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580";
-/// Default GCP Accelerator-Optimized Ubuntu image for G2 (L4) VMs (Google excludes DLVM images on G2).
-pub const IMAGE_G2: &str = "projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580";
+/// Default GCP public Ubuntu 22.04 LTS image for G2 (L4) VMs (Google excludes both Deep Learning VM images
+/// and `ubuntu-os-accelerator-images` on G2); the startup script installs prebuilt `-gcp` NVIDIA kernel modules
+/// and Vulkan/EGL driver libraries directly from Ubuntu's archive.
+pub const IMAGE_G2: &str = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts";
 /// Overrides [`IMAGE`] / [`IMAGE_G2`] for testing or custom GPU images.
 pub const IMAGE_ENV: &str = "FOLO_CLOUD_GCP_IMAGE";
 /// Network tag + firewall rule allowing inbound HTTPS to FOLO workers on port 7878.
@@ -395,13 +397,34 @@ if ! apt_install; then
   apt_install
 fi
 
-# 3. Wait briefly if Deep Learning / Accelerator VM is still finishing NVIDIA driver initialization.
-for _ in $(seq 1 30); do
-  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-    break
+# 3. Ensure NVIDIA kernel driver + Vulkan/EGL userland are present.
+#    - Deep Learning VM images (N1/A2/A3) preinstall or auto-install drivers; wait briefly if initializing.
+#    - Public Ubuntu LTS images (G2/L4) install matching prebuilt `linux-modules-nvidia-*-gcp` packages
+#      plus `nvidia-utils-*` and `libnvidia-gl-*` and load `nvidia` + `nvidia_uvm` without rebooting.
+if command -v nvidia-smi >/dev/null 2>&1 || [ -d /opt/deeplearning ]; then
+  for _ in $(seq 1 30); do
+    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+      break
+    fi
+    sleep 5
+  done
+else
+  KVER="$(uname -r)"
+  MOD_PKG="$(apt-cache search "^linux-modules-nvidia-[0-9]+-open-${{KVER}}$" | awk '{{print $1}}' | sort -V | tail -n 1 || true)"
+  if [ -z "$MOD_PKG" ]; then
+    MOD_PKG="$(apt-cache search "^linux-modules-nvidia-[0-9]+-${{KVER}}$" | awk '{{print $1}}' | sort -V | tail -n 1 || true)"
   fi
-  sleep 5
-done
+  if [ -n "$MOD_PKG" ]; then
+    DRV_VER="$(printf '%s' "$MOD_PKG" | sed -E 's/^linux-modules-nvidia-([0-9]+)-.*/\1/')"
+    log "installing prebuilt GCP NVIDIA driver $DRV_VER ($MOD_PKG)"
+    apt-get install -y -q --no-install-recommends "$MOD_PKG" "nvidia-utils-${{DRV_VER}}" "libnvidia-gl-${{DRV_VER}}"
+    modprobe nvidia || true
+    modprobe nvidia_uvm || true
+    nvidia-smi || log "warning: nvidia-smi failed after driver install"
+  else
+    log "warning: no prebuilt linux-modules-nvidia package found for kernel $KVER"
+  fi
+fi
 
 # 4. Ensure NVIDIA Vulkan ICD manifest exists.
 if [ -e /etc/vulkan/icd.d/nvidia_icd.json ] || [ -e /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
