@@ -165,6 +165,15 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
      `mean(sqrt(x1_err^2 + 1e-4) - 1e-2)` for crisp sprite boundaries without static-background chatter.
    - Edge-preserving spatial-gradient MSE (`edge_loss_weight = 0.20`, default; `0.0` legacy serde):
      `0.5 * (mean(dx(x1_err)^2) + mean(dy(x1_err)^2))` using linear finite differences on `x1_err`.
+   - Optional Rectified-Flow Self-Consistency / Shortcut distillation (`shortcut_consistency_weight`,
+     default `0.0` disabled; `shortcut_dt` in `(0.0, 0.5]`, default `0.25`; `shortcut_batch_fraction`
+     in `(0.0, 1.0]`, default `0.25`): on a deterministic leading sub-batch slice (`ceil(B * fraction)`),
+     samples `t_sc ~ U[0, 1 - 2 * dt)` (or exact `0.0` when `dt == 0.5`) on device, runs two detached
+     `no_grad()` half-steps of size `dt` through the teacher (EMA shadow model when available, else the
+     current model detached) to form the straight-line chord target `v_target = 0.5 * (v_1 + v_2)`, and
+     minimises `mean((v_pred - v_target)^2)` on the differentiable student pass — straightening ODE
+     trajectories for 1–2 step real-time rollouts on both `FlowWorldModel` and `DiTWorldModel` with
+     zero GPU sync stalls and zero `.folo` format changes.
    - Optional low-`t`-weighted (`aux_low_t_weighting = true`, default; `false` legacy serde) auxiliary heads:
      per-sample `(1 - t)` weighting suppresses high-`t` ground-truth `x1` leakage into `RewardDoneHead` so
      reward & termination predictions are accurate at `t = 0.0` and low `t`:
@@ -233,6 +242,14 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     setting `self_forcing_prob == 0.0` (or staying within `warmup_iters`) incurs zero extra forward passes.
     Legacy BPTT checkpoints omitting the `"bptt_self_forcing"` marker resume in their original teacher-forced
     mode for bit-exact continuity.
+- **Diffusion Forcing per-frame context noise (`WorldTrainConfig::context_noise_std`, `apply_context_noise`):**
+  Opt-in per-context-frame zero-mean Gaussian noise augmentation (`default 0.0` disabled). When `> 0.0`,
+  draws an independent on-device Philox noise level `u_{b, k} ~ U[0, 1)` for every sample `b` and context
+  slot `k in 0..context_len` and adds `(u_{b, k} * context_noise_std) * eps` (`eps ~ N(0, I)`) to the
+  conditioned context frames across single-step, BPTT memory, and latent training (clamping to `[-1, 1]` in
+  pixel space while keeping latent Gaussian scales unclamped). Targets (`x1`), reward/done labels, and
+  Self-Forcing ground truth remain clean, reducing long-horizon autoregressive rollout drift with zero host-GPU
+  syncs and zero checkpoint format changes.
 
 - **Parameter groups:** `folo_nn::optim::StandardGroups::from_module` (zero weight decay on `GroupNorm`,
   `RmsNorm`, and all biases).

@@ -1,181 +1,26 @@
 //! Linear Rectified Flow training objective with logit-normal time sampling, context noise augmentation,
-//! optional classifier-free guidance (CFG) action dropout, and auxiliary symlog reward & done losses.
+//! optional Rectified-Flow Self-Consistency / Shortcut distillation, optional classifier-free guidance
+//! (CFG) action dropout, and auxiliary symlog reward & done losses.
+
+mod config;
+mod shortcut;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_autocast};
-use serde::{Deserialize, Serialize};
+
+pub use config::FlowObjectiveConfig;
+pub use shortcut::apply_context_noise;
+
+use shortcut::compute_shortcut_predictions;
 
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, symlog};
 
-/// Hyperparameters for [`FlowObjective`].
-///
-/// Deserializing a legacy JSON config that omits newer fields (`t_zero_prob`, `x1_loss_weighting`,
-/// `done_pos_weight`, `aux_low_t_weighting`, `l1_loss_weight`, `edge_loss_weight`) preserves prior
-/// objective semantics (`0.0`, `false`, `1.0`, `false`, `0.0`, `0.0`) so resumed checkpoints keep
-/// their exact loss and RNG sequence, while [`FlowObjectiveConfig::default`] provides the recommended
-/// defaults for fresh runs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FlowObjectiveConfig {
-    /// Mean `mu` of the logit-normal flow-time distribution `u ~ N(mu, sigma^2)`, `t = sigmoid(u)`.
-    #[serde(default = "default_logit_normal_mean")]
-    pub logit_normal_mean: f32,
-    /// Standard deviation `sigma > 0` of the logit-normal flow-time distribution.
-    #[serde(default = "default_logit_normal_std")]
-    pub logit_normal_std: f32,
-    /// Probability of sampling exact `t = 0.0` so step-0 of 1-step and few-step Euler rollouts is
-    /// densely supervised (`0.0` disables boundary sampling).
-    #[serde(default = "default_legacy_t_zero_prob")]
-    pub t_zero_prob: f32,
-    /// When `true` (default in [`Self::default`]), weight the velocity residual by `(1 - t)` so the flow MSE
-    /// operates in clean `x1`-space (`mean(((v_pred - v*) * (1 - t))^2) == mean((x1_hat - x1)^2)`), eliminating
-    /// the `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95`.
-    #[serde(default = "default_legacy_x1_loss_weighting")]
-    pub x1_loss_weighting: bool,
-    /// Weight multiplying the zero-anchored smooth Charbonnier L1 `x1`-space loss
-    /// `mean(sqrt((x1_hat - x1)^2 + 1e-4) - 1e-2)` (`0.0` disables; default `0.10` in
-    /// [`Self::default`], `0.0` for legacy deserialised JSON).
-    #[serde(default = "default_legacy_l1_loss_weight")]
-    pub l1_loss_weight: f32,
-    /// Weight multiplying the spatial-gradient edge-preserving `x1`-space MSE loss on horizontal/vertical
-    /// finite differences `dx(x1_hat - x1)` and `dy(x1_hat - x1)` (`0.0` disables; default `0.20` in
-    /// [`Self::default`], `0.0` for legacy deserialised JSON).
-    #[serde(default = "default_legacy_edge_loss_weight")]
-    pub edge_loss_weight: f32,
-    /// Probability of applying context noise augmentation (`tau ~ U(0, max_context_noise)`) to a sample.
-    #[serde(default = "default_context_noise_prob")]
-    pub context_noise_prob: f32,
-    /// Upper bound `tau_max` in `[0.0, 1.0]` for context noise augmentation.
-    #[serde(default = "default_max_context_noise")]
-    pub max_context_noise: f32,
-    /// Probability of replacing the action with the CFG null token during training (`0.0` disables dropout).
-    #[serde(default = "default_cfg_drop_prob")]
-    pub cfg_drop_prob: f32,
-    /// Weight multiplying the auxiliary symlog reward MSE loss when reward head & targets are present.
-    #[serde(default = "default_reward_loss_weight")]
-    pub reward_loss_weight: f32,
-    /// Weight multiplying the auxiliary 2-class done cross-entropy loss when done head & targets are present.
-    #[serde(default = "default_done_loss_weight")]
-    pub done_loss_weight: f32,
-    /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`> 0.0`,
-    /// default `1.0`; paired with `WorldTrainConfig::terminal_oversample = 4` so rare terminations are
-    /// lifted via data oversampling without stacking an additional class-weight multiplier).
-    #[serde(default = "default_legacy_done_pos_weight")]
-    pub done_pos_weight: f32,
-    /// When `true` (default in [`Self::default`]), weight per-sample auxiliary reward & done losses by
-    /// `(1 - t)` so high-`t` samples where `x_t` leaks ground-truth `x_1` do not dominate auxiliary head
-    /// gradients (forcing accurate predictions at `t = 0.0` and low `t`).
-    #[serde(default = "default_legacy_aux_low_t_weighting")]
-    pub aux_low_t_weighting: bool,
-}
-
-fn default_logit_normal_mean() -> f32 {
-    0.0
-}
-fn default_logit_normal_std() -> f32 {
-    1.0
-}
-fn default_legacy_t_zero_prob() -> f32 {
-    0.0
-}
-fn default_legacy_x1_loss_weighting() -> bool {
-    false
-}
-fn default_legacy_l1_loss_weight() -> f32 {
-    0.0
-}
-fn default_legacy_edge_loss_weight() -> f32 {
-    0.0
-}
-fn default_context_noise_prob() -> f32 {
-    0.5
-}
-fn default_max_context_noise() -> f32 {
-    0.7
-}
-fn default_cfg_drop_prob() -> f32 {
-    0.1
-}
-fn default_reward_loss_weight() -> f32 {
-    0.5
-}
-fn default_done_loss_weight() -> f32 {
-    0.5
-}
-fn default_legacy_done_pos_weight() -> f32 {
-    1.0
-}
-fn default_legacy_aux_low_t_weighting() -> bool {
-    false
-}
-
-impl Default for FlowObjectiveConfig {
-    fn default() -> Self {
-        Self {
-            logit_normal_mean: -0.55,
-            logit_normal_std: 1.0,
-            t_zero_prob: 0.20,
-            x1_loss_weighting: true,
-            l1_loss_weight: 0.10,
-            edge_loss_weight: 0.20,
-            context_noise_prob: 0.15,
-            max_context_noise: 0.10,
-            cfg_drop_prob: 0.1,
-            reward_loss_weight: 0.05,
-            done_loss_weight: 0.02,
-            done_pos_weight: 1.0,
-            aux_low_t_weighting: true,
-        }
-    }
-}
-
-impl FlowObjectiveConfig {
-    /// Validate every probability, scale, and weight.
-    pub fn validate(&self) -> Result<()> {
-        if !self.logit_normal_mean.is_finite()
-            || !self.logit_normal_std.is_finite()
-            || self.logit_normal_std <= 0.0
-        {
-            return Err(WorldError::Invalid(format!(
-                "invalid logit-normal params mean={}, std={}",
-                self.logit_normal_mean, self.logit_normal_std
-            )));
-        }
-        for (name, p) in [
-            ("t_zero_prob", self.t_zero_prob),
-            ("context_noise_prob", self.context_noise_prob),
-            ("max_context_noise", self.max_context_noise),
-            ("cfg_drop_prob", self.cfg_drop_prob),
-        ] {
-            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-                return Err(WorldError::Invalid(format!("{name} must be finite and in [0.0, 1.0], got {p}")));
-            }
-        }
-        for (name, w) in [
-            ("l1_loss_weight", self.l1_loss_weight),
-            ("edge_loss_weight", self.edge_loss_weight),
-            ("reward_loss_weight", self.reward_loss_weight),
-            ("done_loss_weight", self.done_loss_weight),
-        ] {
-            if !w.is_finite() || w < 0.0 {
-                return Err(WorldError::Invalid(format!("{name} must be finite and >= 0, got {w}")));
-            }
-        }
-        if !self.done_pos_weight.is_finite() || self.done_pos_weight <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "done_pos_weight must be finite and > 0, got {}",
-                self.done_pos_weight
-            )));
-        }
-        Ok(())
-    }
-}
-
 /// Differentiable total loss plus scalar component breakdowns returned by [`FlowObjective::compute_loss`].
 #[derive(Debug, Clone)]
 pub struct FlowLoss {
-    /// Scalar differentiable total loss (`velocity + w_r * reward + w_d * done`).
+    /// Scalar differentiable total loss (`velocity + w_sc * shortcut + w_r * reward + w_d * done`).
     pub total: Tensor,
     /// Mean rectified-flow loss (scalar `f32`, including optional weighted Charbonnier L1 and
     /// spatial-gradient edge MSE terms when non-zero).
@@ -184,6 +29,8 @@ pub struct FlowLoss {
     pub reward: f32,
     /// Auxiliary 2-class done cross-entropy (`0.0` when disabled or target absent).
     pub done: f32,
+    /// Rectified-Flow Self-Consistency / Shortcut velocity MSE (`0.0` when disabled).
+    pub shortcut: f32,
     /// Total weighted scalar loss value.
     pub total_value: f32,
 }
@@ -196,11 +43,12 @@ pub(crate) struct FlowLossTensors {
     pub(crate) velocity: Tensor,
     pub(crate) reward: Option<Tensor>,
     pub(crate) done: Option<Tensor>,
+    pub(crate) shortcut: Option<Tensor>,
 }
 
 impl FlowLossTensors {
-    /// Download `[velocity, reward, done, total]` in a single packed GPU->CPU transfer.
-    pub(crate) fn download_scalars(&self, device: Device) -> Result<[f32; 4]> {
+    /// Download `[velocity, reward, done, shortcut, total]` in a single packed GPU->CPU transfer.
+    pub(crate) fn download_scalars(&self, device: Device) -> Result<[f32; 5]> {
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
             let zero = || Tensor::zeros_with([1], DType::F32, device);
             let vel = self.velocity.detach().reshape([1])?;
@@ -212,11 +60,15 @@ impl FlowLossTensors {
                 Some(d) => d.detach().reshape([1])?,
                 None => zero()?,
             };
+            let sc = match &self.shortcut {
+                Some(s) => s.detach().reshape([1])?,
+                None => zero()?,
+            };
             let tot = self.total.detach().reshape([1])?;
-            let packed = Tensor::cat(&[vel, rew, done, tot], 0)?;
+            let packed = Tensor::cat(&[vel, rew, done, sc, tot], 0)?;
             Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
-        Ok([vals[0], vals[1], vals[2], vals[3]])
+        Ok([vals[0], vals[1], vals[2], vals[3], vals[4]])
     }
 }
 
@@ -245,7 +97,8 @@ impl FlowObjective {
     /// - Context noise augmentation: with prob `context_noise_prob`, `tau ~ U(0, tau_max)` and
     ///   `c_tilde = (1 - tau) * c + tau * eps_c`, else `tau = 0`
     /// - Optional CFG action dropout (`cfg_drop_prob`)
-    /// - Velocity MSE + optional symlog reward MSE + optional 2-class done cross-entropy (`log_softmax`)
+    /// - Velocity MSE + optional shortcut self-consistency MSE + optional symlog reward MSE +
+    ///   optional 2-class done cross-entropy (`log_softmax`)
     #[allow(clippy::too_many_arguments)]
     pub fn compute_loss<W: WorldModel + ?Sized>(
         &self,
@@ -257,8 +110,47 @@ impl FlowObjective {
         done_target: Option<&Tensor>,
         rng: &mut Rng,
     ) -> Result<FlowLoss> {
-        self.compute_loss_with_memory(model, x1, context, action, reward_target, done_target, None, rng)
-            .map(|(loss, _)| loss)
+        self.compute_loss_with_memory_and_teacher(
+            model,
+            None,
+            x1,
+            context,
+            action,
+            reward_target,
+            done_target,
+            None,
+            rng,
+        )
+        .map(|(loss, _)| loss)
+    }
+
+    /// Compute one Rectified Flow training loss batch using an optional detached `teacher` (typically
+    /// the EMA shadow model) when `shortcut_consistency_weight > 0.0`; falls back to `model` under
+    /// `no_grad()` when `teacher` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_loss_with_teacher<W: WorldModel + ?Sized>(
+        &self,
+        model: &W,
+        teacher: Option<&W>,
+        x1: &Tensor,
+        context: &Tensor,
+        action: &Tensor,
+        reward_target: Option<&Tensor>,
+        done_target: Option<&Tensor>,
+        rng: &mut Rng,
+    ) -> Result<FlowLoss> {
+        self.compute_loss_with_memory_and_teacher(
+            model,
+            teacher,
+            x1,
+            context,
+            action,
+            reward_target,
+            done_target,
+            None,
+            rng,
+        )
+        .map(|(loss, _)| loss)
     }
 
     /// Compute one Rectified Flow training loss batch conditioned on an optional incoming recurrent
@@ -276,9 +168,38 @@ impl FlowObjective {
         memory: Option<&Tensor>,
         rng: &mut Rng,
     ) -> Result<(FlowLoss, Option<Tensor>)> {
-        let device = x1.device();
-        let (tensors, memory_out) = self.compute_loss_tensors_with_memory(
+        self.compute_loss_with_memory_and_teacher(
             model,
+            None,
+            x1,
+            context,
+            action,
+            reward_target,
+            done_target,
+            memory,
+            rng,
+        )
+    }
+
+    /// Compute one Rectified Flow training loss batch with both optional recurrent spatial memory
+    /// state `memory` and optional detached shortcut `teacher` (typically the EMA model).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_loss_with_memory_and_teacher<W: WorldModel + ?Sized>(
+        &self,
+        model: &W,
+        teacher: Option<&W>,
+        x1: &Tensor,
+        context: &Tensor,
+        action: &Tensor,
+        reward_target: Option<&Tensor>,
+        done_target: Option<&Tensor>,
+        memory: Option<&Tensor>,
+        rng: &mut Rng,
+    ) -> Result<(FlowLoss, Option<Tensor>)> {
+        let device = x1.device();
+        let (tensors, memory_out) = self.compute_loss_tensors_with_memory_and_teacher(
+            model,
+            teacher,
             x1,
             context,
             action,
@@ -287,16 +208,17 @@ impl FlowObjective {
             memory,
             rng,
         )?;
-        let [velocity, reward, done, total_value] = tensors.download_scalars(device)?;
-        Ok((FlowLoss { total: tensors.total, velocity, reward, done, total_value }, memory_out))
+        let [velocity, reward, done, shortcut, total_value] = tensors.download_scalars(device)?;
+        Ok((FlowLoss { total: tensors.total, velocity, reward, done, shortcut, total_value }, memory_out))
     }
 
-    /// Compute one Rectified Flow loss step keeping all scalar component tensors on-device (zero
-    /// host readbacks) so truncated BPTT can accumulate across steps before one final download.
+    /// Compute one Rectified Flow loss step on-device (zero host readbacks) with an optional
+    /// detached shortcut `teacher` so truncated BPTT can accumulate across steps before one final download.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn compute_loss_tensors_with_memory<W: WorldModel + ?Sized>(
+    pub(crate) fn compute_loss_tensors_with_memory_and_teacher<W: WorldModel + ?Sized>(
         &self,
         model: &W,
+        teacher: Option<&W>,
         x1: &Tensor,
         context: &Tensor,
         action: &Tensor,
@@ -384,6 +306,28 @@ impl FlowObjective {
             model.predict_velocity_with_memory(&x_t, &ctx_noisy, &t_dev, &tau_dev, &action_in, memory)?;
         let memory_out = pred.memory_out;
 
+        // 5b. Optional Rectified-Flow Self-Consistency / Shortcut distillation (all ops on-device,
+        //     teacher 2-step target under `no_grad()`, student forward under caller's autocast).
+        let shortcut_pair = if cfg.shortcut_consistency_weight > 0.0 {
+            Some(compute_shortcut_predictions(
+                model,
+                teacher.unwrap_or(model),
+                &x1_f32,
+                &z0,
+                &ctx_noisy,
+                &tau_dev,
+                &action_in,
+                memory,
+                b,
+                cfg.shortcut_dt,
+                cfg.shortcut_batch_fraction,
+                device,
+                rng,
+            )?)
+        } else {
+            None
+        };
+
         // 6. Compute losses in F32 with autocast off for numerical stability under AMP (staying on device).
         let loss = with_autocast(false, || -> Result<FlowLossTensors> {
             let v_pred = if pred.velocity.dtype() == DType::F32 {
@@ -408,6 +352,19 @@ impl FlowObjective {
                 vel_loss = vel_loss.add(&edge_loss.mul_scalar(cfg.edge_loss_weight)?)?;
             }
             let mut total = vel_loss.clone();
+
+            let shortcut_opt = if let Some((v_pred_sc, v_target_sc)) = shortcut_pair {
+                let v_pred_f32 = if v_pred_sc.dtype() == DType::F32 {
+                    v_pred_sc
+                } else {
+                    v_pred_sc.to_dtype(DType::F32)?
+                };
+                let sc_loss = v_pred_f32.sub(&v_target_sc)?.square()?.mean_all()?;
+                total = total.add(&sc_loss.mul_scalar(cfg.shortcut_consistency_weight)?)?;
+                Some(sc_loss)
+            } else {
+                None
+            };
 
             let mut rew_loss_opt = None;
             if let (Some(r_pred), Some(r_tgt)) = (pred.reward, reward_target)
@@ -449,7 +406,13 @@ impl FlowObjective {
                 done_loss_opt = Some(ce);
             }
 
-            Ok(FlowLossTensors { total, velocity: vel_loss, reward: rew_loss_opt, done: done_loss_opt })
+            Ok(FlowLossTensors {
+                total,
+                velocity: vel_loss,
+                reward: rew_loss_opt,
+                done: done_loss_opt,
+                shortcut: shortcut_opt,
+            })
         })?;
         Ok((loss, memory_out))
     }

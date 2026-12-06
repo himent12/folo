@@ -125,6 +125,13 @@ pub struct WorldTrainConfig {
     /// `self_forcing_steps` context slots `[L - K .. L]` on eligible non-boundary lanes.
     #[serde(default = "default_self_forcing_steps")]
     pub self_forcing_steps: usize,
+    /// Diffusion Forcing independent per-context-frame zero-mean Gaussian noise standard deviation
+    /// (`>= 0.0`, default `0.0` disabled). When `> 0.0`, each conditioned context frame `k` in
+    /// `0..context_len` receives an independent noise level `u_k ~ U[0, 1)` on device (`eps * u_k *
+    /// context_noise_std`), clamped to `[-1, 1]` in pixel space and unclamped in latent space, while
+    /// keeping targets (`x1`), reward/done labels, and Self-Forcing ground truth clean.
+    #[serde(default)]
+    pub context_noise_std: f32,
     /// Optional run directory for writing `weights/last.folo` and `weights/best.folo`.
     pub save_dir: Option<PathBuf>,
 }
@@ -177,6 +184,7 @@ impl Default for WorldTrainConfig {
             self_forcing_prob: 0.2,
             self_forcing_ramp_epochs: 0,
             self_forcing_steps: 1,
+            context_noise_std: 0.0,
             save_dir: None,
         }
     }
@@ -192,6 +200,12 @@ impl WorldTrainConfig {
     /// Set the number of chained single-step Self-Forcing rollout steps (`1..=model.context_len`).
     pub fn with_self_forcing_steps(mut self, steps: usize) -> Self {
         self.self_forcing_steps = steps;
+        self
+    }
+
+    /// Set the Diffusion Forcing per-context-frame Gaussian noise standard deviation (`0.0` disables).
+    pub fn with_context_noise_std(mut self, std: f32) -> Self {
+        self.context_noise_std = std;
         self
     }
     /// Validate every training, model, objective, and sampling hyperparameter.
@@ -263,6 +277,12 @@ impl WorldTrainConfig {
             return Err(WorldError::Invalid(format!(
                 "self_forcing_steps must be in 1..={} (model.context_len), got {}",
                 self.model.context_len, self.self_forcing_steps
+            )));
+        }
+        if !self.context_noise_std.is_finite() || self.context_noise_std < 0.0 {
+            return Err(WorldError::Invalid(format!(
+                "context_noise_std must be finite and >= 0.0, got {}",
+                self.context_noise_std
             )));
         }
         validate_augment_for_action(&self.augment, &self.model.action)?;
@@ -444,6 +464,12 @@ pub(super) fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &Worl
             saved.self_forcing_prob,
             saved.self_forcing_ramp_epochs,
             saved.self_forcing_steps
+        )));
+    }
+    if saved.context_noise_std != cur.context_noise_std {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: context_noise_std {} does not match saved checkpoint {}",
+            cur.context_noise_std, saved.context_noise_std
         )));
     }
     Ok(())

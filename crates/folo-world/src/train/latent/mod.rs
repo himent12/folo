@@ -1,0 +1,194 @@
+//! Pre-encoded latent episode cache ([`LatentEpisodeCache`]) and deterministic latent sequence
+//! loader for training latent-space [`crate::FlowWorldModel`]s against a frozen [`WorldVae`].
+//!
+//! All training episodes are encoded once up front in batched `no_grad` passes on the VAE's device
+//! (optionally also pre-encoding horizontally flipped frames when `augment.flip_lr > 0`), so epochs
+//! slice compact host `f32` latent tensors directly without re-running `WorldVae::encode`.
+
+mod cache;
+mod loader;
+
+use folo_core::{DType, Device, no_grad};
+use folo_nn::Module;
+
+use crate::codec::SpatialCodec;
+use crate::config::WorldModelConfig;
+use crate::error::{Result, WorldError};
+use crate::vae::WorldVae;
+
+pub use cache::{CachedLatentEpisode, LatentEpisodeCache};
+pub(super) use loader::{LatentEpochIter, LatentSequenceLoader};
+
+/// Default maximum minibatch size used when pre-encoding episodes through a frozen [`WorldVae`].
+pub const DEFAULT_LATENT_ENCODE_BATCH: usize = 32;
+
+/// Conservative per-binding GPU buffer budget (64 MiB — half of WebGPU/Vulkan's minimum 128 MiB
+/// `max_storage_buffer_binding_size`) used by [`auto_latent_encode_batch`].
+const GPU_ENCODE_BINDING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Compute a deterministic 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration
+/// (including `latent_scale`, `downsample`, `latent_channels`, and `base_channels`) and all
+/// parameter values so mismatched VAEs or recalibrated scales are rejected on cache reuse and resume.
+pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    let cfg = vae.config();
+    feed(&(cfg.downsample as u64).to_le_bytes());
+    feed(&(cfg.latent_channels as u64).to_le_bytes());
+    feed(&(cfg.base_channels as u64).to_le_bytes());
+    feed(&(cfg.groups as u64).to_le_bytes());
+    feed(&cfg.latent_scale.to_bits().to_le_bytes());
+
+    let _ng = no_grad();
+    for nt in vae.named_tensors() {
+        feed(nt.name.as_bytes());
+        feed(&[0xff]);
+        let t = if nt.tensor.dtype() == DType::F32 {
+            nt.tensor.clone()
+        } else {
+            nt.tensor.to_dtype(DType::F32)?
+        };
+        let cpu = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
+        let vals = cpu.to_vec::<f32>()?;
+        feed(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            feed(&v.to_bits().to_le_bytes());
+        }
+    }
+    Ok(h)
+}
+
+/// Choose a safe automatic VAE pre-encoding batch size in `1..=DEFAULT_LATENT_ENCODE_BATCH` whose
+/// peak encoder stem buffer (`batch * base_channels * H * W * 4`) stays within `max_buffer_bytes`.
+pub(super) fn auto_latent_encode_batch_for_budget(
+    base_channels: usize,
+    image_size: [u32; 2],
+    max_buffer_bytes: usize,
+) -> usize {
+    let per_frame_bytes = base_channels
+        .max(1)
+        .saturating_mul(image_size[0].max(1) as usize)
+        .saturating_mul(image_size[1].max(1) as usize)
+        .saturating_mul(size_of::<f32>());
+    if per_frame_bytes == 0 {
+        return DEFAULT_LATENT_ENCODE_BATCH;
+    }
+    (max_buffer_bytes / per_frame_bytes).clamp(1, DEFAULT_LATENT_ENCODE_BATCH)
+}
+
+/// Choose a safe automatic VAE pre-encoding batch size for `vae` and `image_size`.
+pub(super) fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
+    auto_latent_encode_batch_for_budget(
+        vae.config().base_channels,
+        image_size,
+        GPU_ENCODE_BINDING_BUDGET_BYTES,
+    )
+}
+
+/// Validate that a latent-space [`WorldModelConfig`] and [`WorldVae`] are shape-compatible.
+pub(super) fn validate_latent_vae_compat(model_cfg: &WorldModelConfig, vae: &WorldVae) -> Result<()> {
+    if !model_cfg.latent_space {
+        return Err(WorldError::Invalid(
+            "WorldTrainer::new_latent requires model.latent_space = true (use with_latent_channels or with_latent_space(true))".into(),
+        ));
+    }
+    if model_cfg.latent_channels != vae.latent_channels() {
+        return Err(WorldError::Invalid(format!(
+            "WorldTrainer::new_latent: model.latent_channels ({}) != WorldVae latent_channels ({})",
+            model_cfg.latent_channels,
+            vae.latent_channels()
+        )));
+    }
+    let ds = vae.spatial_downsample();
+    let [w, h] = model_cfg.image_size;
+    if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
+        return Err(WorldError::Invalid(format!(
+            "WorldTrainer::new_latent: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
+        )));
+    }
+    let (lw, lh) = ((w as usize) / ds, (h as usize) / ds);
+    if lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8) {
+        return Err(WorldError::Invalid(format!(
+            "WorldTrainer::new_latent: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 8 and divisible by 8"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that a pre-built [`LatentEpisodeCache`] matches `model_cfg`, `vae`, and flip requirements.
+pub(super) fn validate_latent_cache_compat(
+    model_cfg: &WorldModelConfig,
+    vae: &WorldVae,
+    cache: &LatentEpisodeCache,
+    need_flipped: bool,
+) -> Result<()> {
+    if cache.is_empty() {
+        return Err(WorldError::Invalid("LatentEpisodeCache has zero episodes".into()));
+    }
+    if cache.image_size() != model_cfg.image_size {
+        return Err(WorldError::Invalid(format!(
+            "LatentEpisodeCache image_size {:?} != model.image_size {:?}",
+            cache.image_size(),
+            model_cfg.image_size
+        )));
+    }
+    if cache.latent_channels() != vae.latent_channels() {
+        return Err(WorldError::Invalid(format!(
+            "LatentEpisodeCache latent_channels {} != WorldVae latent_channels {}",
+            cache.latent_channels(),
+            vae.latent_channels()
+        )));
+    }
+    if cache.downsample() != vae.spatial_downsample() {
+        return Err(WorldError::Invalid(format!(
+            "LatentEpisodeCache downsample {} != WorldVae downsample {}",
+            cache.downsample(),
+            vae.spatial_downsample()
+        )));
+    }
+    if cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits() {
+        return Err(WorldError::Invalid(format!(
+            "LatentEpisodeCache latent_scale {} != WorldVae latent_scale {}",
+            cache.latent_scale(),
+            vae.config().latent_scale
+        )));
+    }
+    let vae_fp = vae_fingerprint(vae)?;
+    if cache.vae_fingerprint() != vae_fp {
+        return Err(WorldError::Invalid(
+            "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
+                .into(),
+        ));
+    }
+    if need_flipped && !cache.has_flipped() {
+        return Err(WorldError::Invalid(
+            "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_encode_batch_fits_128_mib_binding_limit_at_256px() {
+        let batch = auto_latent_encode_batch_for_budget(32, [256, 256], GPU_ENCODE_BINDING_BUDGET_BYTES);
+        assert!((1..=DEFAULT_LATENT_ENCODE_BATCH).contains(&batch));
+        let stem_bytes = batch * 32 * 256 * 256 * size_of::<f32>();
+        assert!(
+            stem_bytes <= 128 * 1024 * 1024,
+            "256px stem buffer {stem_bytes} bytes exceeded 128 MiB binding limit (batch={batch})"
+        );
+        assert_eq!(batch, 8);
+    }
+}

@@ -54,7 +54,7 @@ pub use codec::{
 pub use config::{WorldActionConfig, WorldModelConfig, WorldScale, WorldScaleSpec};
 pub use error::{Result, WorldError};
 pub use eval::{DEFAULT_EVAL_BATCH_SIZE, WorldEvalConfig, WorldEvalResult, WorldEvaluator};
-pub use flow::{FlowLoss, FlowObjective, FlowObjectiveConfig};
+pub use flow::{FlowLoss, FlowObjective, FlowObjectiveConfig, apply_context_noise};
 pub use io::{
     WORLD_FAMILY, WORLD_FORMAT_SPEC, WORLD_FORMAT_SPEC_V1, WORLD_FORMAT_SPEC_V2, WorldWeightsMeta,
     load_world_weights_from_bytes, write_world_weights_to_bytes,
