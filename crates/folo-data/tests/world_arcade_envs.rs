@@ -437,3 +437,200 @@ fn arcade_game_mechanics_rewards_and_events() {
         );
     }
 }
+
+#[test]
+fn arcade_envs_sanitize_malformed_actions_and_freeze_when_done() {
+    let malformed = [
+        Action::Continuous(vec![f32::NAN, f32::NAN]),
+        Action::Continuous(vec![f32::INFINITY, f32::NEG_INFINITY]),
+        Action::Continuous(vec![]),
+        Action::Discrete(999),
+    ];
+
+    for &(name, cont) in
+        &[("pong", Some(false)), ("pong", Some(true)), ("snake", None), ("shooter", None), ("pacman", None)]
+    {
+        let mut env =
+            create_env(name, EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: 20, continuous: cont })
+                .unwrap();
+        let _ = env.reset(13);
+        for act in &malformed {
+            let out = env.step(act);
+            assert!(out.reward.is_finite(), "{name} non-finite reward on {act:?}");
+            for e in &out.info.entities {
+                assert!(
+                    e.x.is_finite() && e.y.is_finite() && e.vx.is_finite() && e.vy.is_finite(),
+                    "{name} non-finite entity {e:?} after {act:?}"
+                );
+            }
+        }
+
+        // Freeze check after Truncated.
+        let mut env_t =
+            create_env(name, EnvConfig { resolution: [48, 48], fps: 15.0, max_steps: 3, continuous: cont })
+                .unwrap();
+        let _ = env_t.reset(4);
+        let noop = env_t.action_space().default_action();
+        let mut last = env_t.step(&noop);
+        while !last.done.is_done() {
+            last = env_t.step(&noop);
+        }
+        assert_eq!(last.done, DoneFlag::Truncated);
+        for _ in 0..3 {
+            let after = env_t.step(&noop);
+            assert_eq!(after.reward, 0.0, "{name} post-truncated reward must be 0");
+            assert_eq!(after.done, DoneFlag::Truncated);
+            assert_eq!(after.info, last.info, "{name} post-truncated info must stay frozen");
+            assert_eq!(after.frame.data, last.frame.data, "{name} post-truncated frame must stay frozen");
+        }
+
+        // Freeze check after Terminated.
+        let mut env_d =
+            create_env(name, EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: 240, continuous: cont })
+                .unwrap();
+        let mut term_out = None;
+        'find_term: for seed in 0u64..12 {
+            let _ = env_d.reset(seed);
+            for _ in 0..240 {
+                let out = env_d.step(&noop);
+                if out.done == DoneFlag::Terminated {
+                    term_out = Some(out);
+                    break 'find_term;
+                }
+                if out.done.is_done() {
+                    break;
+                }
+            }
+        }
+        let term = term_out.expect("arcade env must reach Terminated");
+        for _ in 0..3 {
+            let after = env_d.step(&noop);
+            assert_eq!(after.reward, 0.0, "{name} post-terminated reward must be 0");
+            assert_eq!(after.done, DoneFlag::Terminated);
+            assert_eq!(after.info, term.info, "{name} post-terminated info must stay frozen");
+            assert_eq!(after.frame.data, term.frame.data, "{name} post-terminated frame must stay frozen");
+        }
+    }
+}
+
+#[test]
+fn shooter_swept_bullets_tall_res_and_entity_metadata_regressions() {
+    // Regression: tall [96, 256], seed 6, fire + 5 noops must hit alien without tunneling.
+    let mut env = create_env(
+        "shooter",
+        EnvConfig { resolution: [96, 256], fps: 15.0, max_steps: 40, continuous: None },
+    )
+    .unwrap();
+    let _ = env.reset(6);
+    let mut total_reward = env.step(&Action::Discrete(3)).reward;
+    for _ in 0..6 {
+        total_reward += env.step(&Action::Discrete(0)).reward;
+    }
+    assert!(
+        total_reward >= 1.0,
+        "shooter player bolt must hit alien without tunneling at [96, 256] seed 6, got reward {total_reward}"
+    );
+
+    // Verify descent frames report vx == 0 and vy > 0, and IDs never collide across waves.
+    let mut env2 = create_env(
+        "shooter",
+        EnvConfig { resolution: [64, 160], fps: 15.0, max_steps: 260, continuous: None },
+    )
+    .unwrap();
+    let space = env2.action_space();
+    let mut pol = ScriptedPolicy::new(PolicyKind::Expert);
+    let mut rng = Rng::new(33);
+    let mut out = env2.reset(2);
+    let mut seen_kind_by_id = std::collections::HashMap::<u32, String>::new();
+    let mut saw_descent_vel = false;
+    for e in &out.info.entities {
+        seen_kind_by_id.insert(e.id, e.kind.clone());
+    }
+    for _ in 0..200 {
+        let act = pol.act("shooter", &space, &out.info, &mut rng);
+        out = env2.step(&act);
+        for e in &out.info.entities {
+            if let Some(prev_kind) = seen_kind_by_id.get(&e.id) {
+                assert_eq!(prev_kind, &e.kind, "entity id {} reused across kinds", e.id);
+            } else {
+                seen_kind_by_id.insert(e.id, e.kind.clone());
+            }
+            if e.kind == "enemy" && e.active && e.vy > 0.0 {
+                assert_eq!(e.vx, 0.0, "alien descent frame must report vx == 0.0");
+                saw_descent_vel = true;
+            }
+        }
+        if out.done.is_done() {
+            break;
+        }
+    }
+    assert!(saw_descent_vel, "should observe at least one alien descent frame");
+}
+
+#[test]
+fn snake_and_pacman_experts_avoid_wall_traps_and_match_ghost_velocity() {
+    // Regression: Snake [96, 96] seed 90 must not drive into right wall on step 5.
+    let mut snake =
+        create_env("snake", EnvConfig { resolution: [96, 96], fps: 15.0, max_steps: 80, continuous: None })
+            .unwrap();
+    let s_space = snake.action_space();
+    let mut pol = ScriptedPolicy::new(PolicyKind::Expert);
+    let mut rng = Rng::new(90);
+    let mut s_out = snake.reset(90);
+    let mut steps = 0u32;
+    for _ in 0..80 {
+        let act = pol.act("snake", &s_space, &s_out.info, &mut rng);
+        s_out = snake.step(&act);
+        steps += 1;
+        if s_out.done.is_done() {
+            break;
+        }
+    }
+    assert!(steps > 15, "snake expert on [96, 96] seed 90 should not die at wall early, survived {steps}");
+    assert!(s_out.info.score >= 1.0, "snake expert on seed 90 should eat apples, got {}", s_out.info.score);
+
+    // Regression: Pac-Man [32, 256] seed 0 must route around walls cleanly (zero WALL_BOUNCE).
+    let mut pm =
+        create_env("pacman", EnvConfig { resolution: [32, 256], fps: 15.0, max_steps: 60, continuous: None })
+            .unwrap();
+    let p_space = pm.action_space();
+    let mut p_out = pm.reset(0);
+    for step_idx in 1..=60 {
+        let act = pol.act("pacman", &p_space, &p_out.info, &mut rng);
+        p_out = pm.step(&act);
+        assert_eq!(
+            p_out.info.events & folo_data::world::event::WALL_BOUNCE,
+            0,
+            "pacman expert at [32, 256] seed 0 hit a wall on step {step_idx}"
+        );
+        if p_out.done.is_done() {
+            break;
+        }
+    }
+    assert!(
+        p_out.info.score >= 2.0,
+        "pacman expert at [32, 256] seed 0 should collect pellets cleanly, got {}",
+        p_out.info.score
+    );
+
+    // Verify frightened ghosts report zero velocity on odd steps when stationary.
+    let mut pm2 =
+        create_env("pacman", EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: 20, continuous: None })
+            .unwrap();
+    let _ = pm2.reset(0);
+    // 4 steps left reaches power pellet at (1, 9) on step 4; step 5 is odd -> frightened ghosts do not move.
+    for _ in 0..4 {
+        pm2.step(&Action::Discrete(3));
+    }
+    let step5 = pm2.step(&Action::Discrete(1));
+    let fright: Vec<_> =
+        step5.info.entities.iter().filter(|e| e.kind == "frightened_ghost" && e.active).collect();
+    assert_eq!(fright.len(), 2);
+    for g in fright {
+        assert_eq!(
+            (g.vx, g.vy),
+            (0.0, 0.0),
+            "frightened ghost must report zero velocity on odd stationary step"
+        );
+    }
+}

@@ -10,8 +10,8 @@
 
 use crate::image::Image;
 use crate::rng::Rng;
-use crate::synthetic::raster::{Canvas, Paint, Prim};
-use crate::world::env::{EnvConfig, Environment, fill_canvas_rect, rgb_f32};
+use crate::synthetic::raster::{Canvas, Prim};
+use crate::world::env::{EnvConfig, Environment, entity_paint, fill_canvas_rect, flat_paint, rect_prim};
 use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
 use std::collections::VecDeque;
 
@@ -41,7 +41,7 @@ pub struct SnakeEnv {
 }
 
 impl SnakeEnv {
-    /// Creates a new `snake` environment (5-way discrete action space).
+    /// Creates a new `snake` environment (discrete-only 5-way action space; `cfg.continuous` is ignored).
     pub fn new(cfg: EnvConfig) -> Self {
         let [w, h] = cfg.resolution;
         let mut env = SnakeEnv {
@@ -159,8 +159,8 @@ impl SnakeEnv {
                 _ => None,          // noop
             },
             Action::Continuous(v) => {
-                let dx = v.first().copied().unwrap_or(0.0);
-                let dy = v.get(1).copied().unwrap_or(0.0);
+                let dx = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+                let dy = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
                 if dx.abs() < 0.25 && dy.abs() < 0.25 {
                     None
                 } else if dx.abs() >= dy.abs() {
@@ -171,10 +171,6 @@ impl SnakeEnv {
             }
         }
     }
-}
-
-fn rect_prim(x0: f32, y0: f32, x1: f32, y1: f32) -> Prim {
-    Prim::Poly(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
 }
 
 impl Environment for SnakeEnv {
@@ -319,23 +315,18 @@ impl Environment for SnakeEnv {
             let phase = (self.step_count % 8) as f32;
             let pulse = if phase < 4.0 { phase / 4.0 } else { (8.0 - phase) / 4.0 };
             let r = (cmin * (0.37 + 0.06 * pulse)).max(1.4);
-            canvas.draw(
-                &[Prim::Disc { c: [cx, cy], r }],
-                &Paint { color: rgb_f32(APPLE_RGB), shade: 0.06, shadow: ([0.5, 0.6], 0.16), rim: 0.06 },
-            );
+            canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &entity_paint(APPLE_RGB, 0.06));
         }
 
         // Emerald body segments (tail -> neck).
         let body_inset_x = (cw * 0.14).max(0.4);
         let body_inset_y = (ch * 0.14).max(0.4);
+        let body_paint = entity_paint(BODY_RGB, 0.05);
         for &(gx, gy) in self.segments.iter().skip(1) {
             let (cx, cy) = self.cell_center(gx, gy);
             let hw = (cw * 0.5 - body_inset_x).max(0.8);
             let hh = (ch * 0.5 - body_inset_y).max(0.8);
-            canvas.draw(
-                &[rect_prim(cx - hw, cy - hh, cx + hw, cy + hh)],
-                &Paint { color: rgb_f32(BODY_RGB), shade: 0.05, shadow: ([0.4, 0.5], 0.14), rim: 0.04 },
-            );
+            canvas.draw(&[rect_prim(cx - hw, cy - hh, cx + hw, cy + hh)], &body_paint);
         }
 
         // Bright green head + subtle eyes when resolution allows.
@@ -343,24 +334,19 @@ impl Environment for SnakeEnv {
             let (cx, cy) = self.cell_center(hx, hy);
             let hw = (cw * 0.44).max(1.0);
             let hh = (ch * 0.44).max(1.0);
-            canvas.draw(
-                &[rect_prim(cx - hw, cy - hh, cx + hw, cy + hh)],
-                &Paint { color: rgb_f32(HEAD_RGB), shade: 0.04, shadow: ([0.5, 0.6], 0.16), rim: 0.05 },
-            );
+            canvas.draw(&[rect_prim(cx - hw, cy - hh, cx + hw, cy + hh)], &entity_paint(HEAD_RGB, 0.04));
             if cmin >= 6.0 {
                 let (dx, dy) = (self.dir.0 as f32, self.dir.1 as f32);
                 let (px, py) = (-dy, dx);
                 let eye_r = (cmin * 0.09).max(0.6);
                 let fwd = cmin * 0.18;
                 let sep = cmin * 0.18;
-                let eye_paint =
-                    Paint { color: [0.05, 0.08, 0.06], shade: 0.0, shadow: ([0.0, 0.0], 0.0), rim: 0.0 };
                 canvas.draw(
                     &[
                         Prim::Disc { c: [cx + dx * fwd + px * sep, cy + dy * fwd + py * sep], r: eye_r },
                         Prim::Disc { c: [cx + dx * fwd - px * sep, cy + dy * fwd - py * sep], r: eye_r },
                     ],
-                    &eye_paint,
+                    &flat_paint([0.05, 0.08, 0.06]),
                 );
             }
         }

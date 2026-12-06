@@ -12,8 +12,8 @@ use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{EnvConfig, Environment, entity_paint, fill_canvas_rect, flat_paint, rgb_f32};
 use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
 
-const MAZE_COLS: usize = 11;
-const MAZE_ROWS: usize = 11;
+pub(crate) const MAZE_COLS: usize = 11;
+pub(crate) const MAZE_ROWS: usize = 11;
 
 /// Symmetric 11×11 maze (`#` = wall, `.` = pellet, `O` = power pellet, ` ` = empty corridor).
 /// Every open cell has degree >= 2 (no dead ends).
@@ -30,6 +30,16 @@ const MAZE_LAYOUT: [&str; MAZE_ROWS] = [
     "#O... ...O#",
     "###########",
 ];
+
+/// Returns true if `(gx, gy)` is an open corridor tile in the canonical `pacman` maze.
+#[inline]
+pub(crate) fn is_maze_open(gx: i32, gy: i32) -> bool {
+    gx >= 0
+        && gy >= 0
+        && (gx as usize) < MAZE_COLS
+        && (gy as usize) < MAZE_ROWS
+        && MAZE_LAYOUT[gy as usize].as_bytes()[gx as usize] != b'#'
+}
 
 const PACMAN_RGB: [u8; 3] = [250, 225, 30];
 const GHOST_CHASER_RGB: [u8; 3] = [240, 55, 65];
@@ -61,6 +71,7 @@ struct Ghost {
     y: i32,
     home: (i32, i32),
     dir: (i32, i32),
+    moved_dir: (i32, i32),
     frightened: bool,
     color: [u8; 3],
 }
@@ -88,7 +99,7 @@ pub struct PacmanEnv {
 }
 
 impl PacmanEnv {
-    /// Creates a new `pacman` environment (5-way discrete action space).
+    /// Creates a new `pacman` environment (discrete-only 5-way action space; `cfg.continuous` is ignored).
     pub fn new(cfg: EnvConfig) -> Self {
         let [w, h] = cfg.resolution;
         let mut env = PacmanEnv {
@@ -183,7 +194,8 @@ impl PacmanEnv {
             Action::Discrete(4) => Some((1, 0)),
             Action::Discrete(_) => None,
             Action::Continuous(v) => {
-                let (dx, dy) = (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0));
+                let dx = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+                let dy = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
                 if dx.abs() < 0.25 && dy.abs() < 0.25 {
                     None
                 } else if dx.abs() >= dy.abs() {
@@ -202,7 +214,15 @@ impl PacmanEnv {
                     *reward += 1.0;
                     self.score += 1.0;
                     *events |= event::COLLECT;
-                    (g.x, g.y) = g.home;
+                    let respawn = if (self.pac_x, self.pac_y) != g.home {
+                        g.home
+                    } else if (self.pac_x, self.pac_y) != (5, 4) {
+                        (5, 4)
+                    } else {
+                        (10 - g.home.0, g.home.1)
+                    };
+                    (g.x, g.y) = respawn;
+                    g.moved_dir = (0, 0);
                     g.frightened = false;
                 } else {
                     *reward -= 2.0;
@@ -221,11 +241,13 @@ impl PacmanEnv {
         for idx in 0..self.ghosts.len() {
             let g = self.ghosts[idx].clone();
             if g.frightened && self.fright_steps > 0 && !step.is_multiple_of(2) {
+                self.ghosts[idx].moved_dir = (0, 0);
                 continue;
             }
             let choices: Vec<(i32, i32)> =
                 DIRS.iter().copied().filter(|&d| self.is_open(g.x + d.0, g.y + d.1)).collect();
             if choices.is_empty() {
+                self.ghosts[idx].moved_dir = (0, 0);
                 continue;
             }
             let non_rev: Vec<(i32, i32)> =
@@ -258,6 +280,7 @@ impl PacmanEnv {
             self.ghosts[idx].x += chosen.0;
             self.ghosts[idx].y += chosen.1;
             self.ghosts[idx].dir = chosen;
+            self.ghosts[idx].moved_dir = chosen;
         }
     }
 }
@@ -321,6 +344,7 @@ impl Environment for PacmanEnv {
                 y: c_home.1,
                 home: c_home,
                 dir: (0, -1),
+                moved_dir: (0, 0),
                 frightened: false,
                 color: GHOST_CHASER_RGB,
             },
@@ -331,6 +355,7 @@ impl Environment for PacmanEnv {
                 y: a_home.1,
                 home: a_home,
                 dir: (0, 1),
+                moved_dir: (0, 0),
                 frightened: false,
                 color: GHOST_AMBUSHER_RGB,
             },
@@ -465,18 +490,20 @@ impl Environment for PacmanEnv {
             }
         }
 
-        let (px, py) = self.cell_center(self.pac_x, self.pac_y);
-        let pac_r = (cmin * 0.43).max(1.8);
-        canvas.draw(&[Prim::Disc { c: [px, py], r: pac_r }], &entity_paint(PACMAN_RGB, 0.04));
-        if self.step_count.is_multiple_of(2) && cmin >= 5.0 {
-            let (dx, dy) = (self.pac_dir.0 as f32, self.pac_dir.1 as f32);
-            let (nx, ny, m, s) = (-dy, dx, pac_r * 1.15, pac_r * 0.52);
-            let mouth = Prim::Poly(vec![
-                [px, py],
-                [px + dx * m + nx * s, py + dy * m + ny * s],
-                [px + dx * m - nx * s, py + dy * m - ny * s],
-            ]);
-            canvas.draw(&[mouth], &flat_paint([0.03, 0.04, 0.08]));
+        if self.done != DoneFlag::Terminated || self.pellets_remaining == 0 {
+            let (px, py) = self.cell_center(self.pac_x, self.pac_y);
+            let pac_r = (cmin * 0.43).max(1.8);
+            canvas.draw(&[Prim::Disc { c: [px, py], r: pac_r }], &entity_paint(PACMAN_RGB, 0.04));
+            if self.step_count.is_multiple_of(2) && cmin >= 5.0 {
+                let (dx, dy) = (self.pac_dir.0 as f32, self.pac_dir.1 as f32);
+                let (nx, ny, m, s) = (-dy, dx, pac_r * 1.15, pac_r * 0.52);
+                let mouth = Prim::Poly(vec![
+                    [px, py],
+                    [px + dx * m + nx * s, py + dy * m + ny * s],
+                    [px + dx * m - nx * s, py + dy * m - ny * s],
+                ]);
+                canvas.draw(&[mouth], &flat_paint([0.03, 0.04, 0.08]));
+            }
         }
 
         let gr = (cmin * 0.42).max(1.8);
@@ -528,8 +555,8 @@ impl Environment for PacmanEnv {
                 kind: if fright { "frightened_ghost".into() } else { "ghost".into() },
                 x: gx,
                 y: gy,
-                vx: g.dir.0 as f32 * cw,
-                vy: g.dir.1 as f32 * ch,
+                vx: g.moved_dir.0 as f32 * cw,
+                vy: g.moved_dir.1 as f32 * ch,
                 radius: (cmin * 0.42).max(1.8),
                 color_rgb: if fright { GHOST_FRIGHT_RGB } else { g.color },
                 active: true,

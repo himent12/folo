@@ -63,8 +63,10 @@ pub struct ShooterEnv {
     fire_cooldown: u32,
     enemy_dir: f32,
     enemy_speed: f32,
+    last_enemy_vx: f32,
+    last_enemy_vy: f32,
     enemy_fire_timer: u32,
-    next_bullet_id: u32,
+    next_entity_id: u32,
     aliens: Vec<Alien>,
     player_bullets: Vec<Bullet>,
     enemy_bullets: Vec<Bullet>,
@@ -72,7 +74,7 @@ pub struct ShooterEnv {
 }
 
 impl ShooterEnv {
-    /// Creates a new `shooter` environment (6-way discrete action space).
+    /// Creates a new `shooter` environment (discrete-only 6-way action space; `cfg.continuous` is ignored).
     pub fn new(cfg: EnvConfig) -> Self {
         let [w, h] = cfg.resolution;
         let mut env = ShooterEnv {
@@ -91,8 +93,10 @@ impl ShooterEnv {
             fire_cooldown: 0,
             enemy_dir: 1.0,
             enemy_speed: 1.0,
+            last_enemy_vx: 0.0,
+            last_enemy_vy: 0.0,
             enemy_fire_timer: 5,
-            next_bullet_id: 100,
+            next_entity_id: 10,
             aliens: Vec::new(),
             player_bullets: Vec::new(),
             enemy_bullets: Vec::new(),
@@ -135,11 +139,10 @@ impl ShooterEnv {
         let col_step = (right - left) / (WAVE_COLS as f32 - 1.0);
 
         self.aliens.clear();
-        let base_id = 10 + (self.wave.saturating_sub(1) * 16);
         for row in 0..WAVE_ROWS {
             let color = if row == 0 { ENEMY_TOP_RGB } else { ENEMY_BOT_RGB };
             for col in 0..WAVE_COLS {
-                let id = base_id + (row * WAVE_COLS + col) as u32;
+                let id = self.alloc_entity_id();
                 let (x, y) = (left + col as f32 * col_step, top + row as f32 * row_step);
                 self.aliens.push(Alien { id, x, y, r: alien_r, color, active: true });
             }
@@ -147,11 +150,13 @@ impl ShooterEnv {
         self.enemy_dir = if self.rng.chance(0.5) { 1.0 } else { -1.0 };
         let boost = 1.0 + 0.14 * (self.wave.saturating_sub(1) as f32).min(4.0);
         self.enemy_speed = (w * 0.020 * boost).max(0.8);
+        self.last_enemy_vx = 0.0;
+        self.last_enemy_vy = 0.0;
     }
 
-    fn alloc_bullet_id(&mut self) -> u32 {
-        let id = self.next_bullet_id;
-        self.next_bullet_id = self.next_bullet_id.wrapping_add(1).max(100);
+    fn alloc_entity_id(&mut self) -> u32 {
+        let id = self.next_entity_id;
+        self.next_entity_id = self.next_entity_id.checked_add(1).unwrap_or(10);
         id
     }
 
@@ -164,7 +169,9 @@ impl ShooterEnv {
             Action::Discrete(5) => (1.0, true),
             Action::Discrete(_) => (0.0, false),
             Action::Continuous(v) => {
-                (v.first().copied().unwrap_or(0.0).clamp(-1.0, 1.0), v.get(1).copied().unwrap_or(0.0) > 0.25)
+                let mv = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0);
+                let fire = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0) > 0.25;
+                (mv, fire)
             }
         }
     }
@@ -227,7 +234,7 @@ impl Environment for ShooterEnv {
         self.player_vx = 0.0;
         self.fire_cooldown = 0;
         self.enemy_fire_timer = 4 + self.rng.below(4) as u32;
-        self.next_bullet_id = 100;
+        self.next_entity_id = 10;
         self.player_bullets.clear();
         self.enemy_bullets.clear();
 
@@ -254,7 +261,7 @@ impl Environment for ShooterEnv {
         self.fire_cooldown = self.fire_cooldown.saturating_sub(1);
         if want_fire && self.fire_cooldown == 0 && self.player_bullets.len() < 4 {
             let r = (w.min(h) * 0.022).max(1.5);
-            let id = self.alloc_bullet_id();
+            let id = self.alloc_entity_id();
             let vy = -(h * 0.088).max(2.5);
             self.player_bullets.push(Bullet {
                 id,
@@ -268,26 +275,36 @@ impl Environment for ShooterEnv {
 
         let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
 
-        // Move player bullets and check hits against aliens.
+        // Move player bullets upward with swept vertical segment hit detection (first hit along flight).
         let mut kept_pb = Vec::with_capacity(self.player_bullets.len());
         for mut b in self.player_bullets.drain(..) {
+            let prev_y = b.y;
             b.y += b.vy;
-            if b.y + b.r < hud {
-                continue;
-            }
-            let mut hit = false;
-            for a in self.aliens.iter_mut().filter(|a| a.active) {
+            let mut best_hit: Option<(usize, f32)> = None;
+            for (i, a) in self.aliens.iter().enumerate() {
+                if !a.active {
+                    continue;
+                }
                 let hr = a.r + b.r * 1.15;
-                if dist2(b.x, b.y, a.x, a.y) <= hr * hr {
-                    a.active = false;
-                    hit = true;
-                    reward += 1.0;
-                    self.score += 1.0;
-                    events |= event::BRICK_BREAK | event::COLLECT;
-                    break;
+                let dx = b.x - a.x;
+                let rem = hr * hr - dx * dx;
+                if rem < 0.0 {
+                    continue;
+                }
+                let dy_span = rem.sqrt();
+                if a.y + dy_span >= b.y && a.y - dy_span <= prev_y {
+                    let hit_y = (a.y + dy_span).min(prev_y);
+                    if best_hit.is_none_or(|(_, best_y)| hit_y > best_y) {
+                        best_hit = Some((i, hit_y));
+                    }
                 }
             }
-            if !hit {
+            if let Some((idx, _)) = best_hit {
+                self.aliens[idx].active = false;
+                reward += 1.0;
+                self.score += 1.0;
+                events |= event::BRICK_BREAK | event::COLLECT;
+            } else if b.y + b.r >= hud {
                 kept_pb.push(b);
             }
         }
@@ -304,11 +321,16 @@ impl Environment for ShooterEnv {
             for a in self.aliens.iter_mut().filter(|a| a.active) {
                 a.y += descent;
             }
+            self.last_enemy_vx = 0.0;
+            self.last_enemy_vy = descent;
             events |= event::WALL_BOUNCE;
         } else {
+            let dx = self.enemy_dir * self.enemy_speed;
             for a in self.aliens.iter_mut().filter(|a| a.active) {
-                a.x += self.enemy_dir * self.enemy_speed;
+                a.x += dx;
             }
+            self.last_enemy_vx = dx;
+            self.last_enemy_vy = 0.0;
         }
 
         // Periodic enemy firing from active aliens.
@@ -332,21 +354,20 @@ impl Environment for ShooterEnv {
                 };
                 let (sx, sy, sr) = (self.aliens[si].x, self.aliens[si].y, self.aliens[si].r);
                 let r = (w.min(h) * 0.024).max(1.5);
-                let id = self.alloc_bullet_id();
+                let id = self.alloc_entity_id();
                 self.enemy_bullets.push(Bullet { id, x: sx, y: sy + sr + r, vy: (h * 0.052).max(1.8), r });
                 self.enemy_fire_timer = 7u32.saturating_sub(self.wave.min(3)) + self.rng.below(4) as u32;
             }
         }
 
-        // Move enemy bullets and test ship hits.
+        // Move enemy bullets downward with swept vertical segment hit detection.
         let mut kept_eb = Vec::with_capacity(self.enemy_bullets.len());
         for mut b in self.enemy_bullets.drain(..) {
+            let prev_y = b.y;
             b.y += b.vy;
-            if b.y - b.r > h {
-                continue;
-            }
             let hr = self.player_r + b.r;
-            if dist2(b.x, b.y, self.player_x, self.player_y) <= hr * hr {
+            let cy = self.player_y.clamp(prev_y, b.y);
+            if done == DoneFlag::Running && dist2(b.x, cy, self.player_x, self.player_y) <= hr * hr {
                 self.lives = self.lives.saturating_sub(1);
                 events |= event::COLLISION;
                 let pen = if self.lives == 0 {
@@ -358,7 +379,7 @@ impl Environment for ShooterEnv {
                 };
                 reward -= pen;
                 self.score -= pen;
-            } else {
+            } else if b.y - b.r <= h {
                 kept_eb.push(b);
             }
         }
@@ -425,14 +446,16 @@ impl Environment for ShooterEnv {
             canvas.draw(&[Prim::Disc { c: [b.x, b.y], r: b.r }], &e_bolt_paint);
         }
 
-        let r = self.player_r;
-        let ship = Prim::Poly(vec![
-            [self.player_x, self.player_y - r * 1.15],
-            [self.player_x + r * 1.10, self.player_y + r * 0.85],
-            [self.player_x, self.player_y + r * 0.45],
-            [self.player_x - r * 1.10, self.player_y + r * 0.85],
-        ]);
-        canvas.draw(&[ship], &entity_paint(PLAYER_RGB, 0.05));
+        if self.lives > 0 {
+            let r = self.player_r;
+            let ship = Prim::Poly(vec![
+                [self.player_x, self.player_y - r * 1.15],
+                [self.player_x + r * 1.10, self.player_y + r * 0.85],
+                [self.player_x, self.player_y + r * 0.45],
+                [self.player_x - r * 1.10, self.player_y + r * 0.85],
+            ]);
+            canvas.draw(&[ship], &entity_paint(PLAYER_RGB, 0.05));
+        }
         canvas.to_image_clean()
     }
 
@@ -450,15 +473,14 @@ impl Environment for ShooterEnv {
             color_rgb: PLAYER_RGB,
             active: self.lives > 0,
         });
-        let evx = self.enemy_dir * self.enemy_speed;
         for a in &self.aliens {
             entities.push(EntityState {
                 id: a.id,
                 kind: "enemy".into(),
                 x: a.x,
                 y: a.y,
-                vx: evx,
-                vy: 0.0,
+                vx: self.last_enemy_vx,
+                vy: self.last_enemy_vy,
                 radius: a.r,
                 color_rgb: a.color,
                 active: a.active,

@@ -24,7 +24,6 @@ pub struct PongEnv {
     rng: Rng,
     step_count: u32,
     score: f32,
-    player_points: u32,
     ai_points: u32,
     last_events: u32,
     done: DoneFlag,
@@ -57,7 +56,6 @@ impl PongEnv {
             rng: Rng::new(0),
             step_count: 0,
             score: 0.0,
-            player_points: 0,
             ai_points: 0,
             last_events: event::NONE,
             done: DoneFlag::Running,
@@ -138,7 +136,9 @@ impl PongEnv {
             Action::Discrete(1) => -1.0,
             Action::Discrete(2) => 1.0,
             Action::Discrete(_) => 0.0,
-            Action::Continuous(v) => v.first().copied().unwrap_or(0.0).clamp(-1.0, 1.0),
+            Action::Continuous(v) => {
+                v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0)
+            }
         }
     }
 }
@@ -179,7 +179,6 @@ impl Environment for PongEnv {
         self.rng = Rng::derive(&[seed, 0x90A6_0001]);
         self.step_count = 0;
         self.score = 0.0;
-        self.player_points = 0;
         self.ai_points = 0;
         self.last_events = event::NONE;
         self.done = DoneFlag::Running;
@@ -311,7 +310,6 @@ impl Environment for PongEnv {
             if self.ball_x - self.ball_r > w {
                 reward += 2.0;
                 self.score += 2.0;
-                self.player_points += 1;
                 events |= event::GOAL;
                 self.serve_ball();
                 break;

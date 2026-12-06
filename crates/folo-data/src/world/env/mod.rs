@@ -65,7 +65,7 @@ impl EnvConfig {
 
 /// Interactive deterministic synthetic world environment supporting exact counterfactual branching via [`clone_box`].
 pub trait Environment: Send {
-    /// Canonical environment name (`"arena"`, `"breakout"`, `"drive"`).
+    /// Canonical environment name (any entry in [`ALL_ENV_NAMES`]).
     fn name(&self) -> &'static str;
 
     /// Frame `[width, height]` in pixels.
