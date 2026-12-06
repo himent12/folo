@@ -404,7 +404,7 @@ fn state_maps_every_status() {
         problem(404, "resource not found"),
     ]);
     let p = runpod(&f);
-    let running = InstanceState::Running { url: format!("{}/proxy/abc123xyz-7878", f.base()) };
+    let running = InstanceState::running(format!("{}/proxy/abc123xyz-7878", f.base()));
     for want in [
         InstanceState::Starting,
         InstanceState::Starting,
@@ -426,7 +426,7 @@ fn the_real_proxy_url_names_the_pod_and_port() {
     let p = RunPod::with_urls(&f.url("/v2"), &f.url("/graphql"), PROXY_URL);
     assert_eq!(
         p.state(&values(), "abc123xyz").unwrap(),
-        InstanceState::Running { url: "https://abc123xyz-7878.proxy.runpod.net".into() }
+        InstanceState::running("https://abc123xyz-7878.proxy.runpod.net")
     );
 }
 

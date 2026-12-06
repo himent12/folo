@@ -201,7 +201,7 @@ folo serve --host 0.0.0.0 --port "$PORT" --tensor-cores
 }
 
 /// `s` as one bash word that expands to exactly `s`.
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 

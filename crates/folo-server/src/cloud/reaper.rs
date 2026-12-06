@@ -220,7 +220,7 @@ mod tests {
             Ok(vec![])
         }
         fn state(&self, _: &Values, _: &str) -> folo_cloud::Result<InstanceState> {
-            Ok(InstanceState::Running { url: "http://w".into() })
+            Ok(InstanceState::running("http://w"))
         }
         fn find(&self, _: &Values, _: &str) -> folo_cloud::Result<Vec<String>> {
             Ok(vec![])

@@ -698,7 +698,7 @@ impl folo_cloud::Provider for FakeProvisioningProvider {
         Ok("pod-world-1".into())
     }
     fn state(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<folo_cloud::InstanceState> {
-        Ok(folo_cloud::InstanceState::Running { url: self.worker_url.clone() })
+        Ok(folo_cloud::InstanceState::running(self.worker_url.clone()))
     }
     fn find(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<Vec<String>> {
         Ok(vec!["pod-world-1".into()])

@@ -625,7 +625,7 @@ async fn the_mock_cloud_has_a_connection_offers_and_a_finished_cloud_run() {
     let p: Value = app.get("/api/cloud/providers").await;
     assert_eq!(
         p["providers"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["runpod", "remote"]
+        ["runpod", "colab", "gcp", "remote"]
     );
 
     let c = &app.get::<Value>("/api/cloud/connections").await["connections"][0];

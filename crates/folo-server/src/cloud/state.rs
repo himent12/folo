@@ -33,6 +33,7 @@ impl Outcome {
 pub(crate) struct Private {
     pub instance_id: Option<String>,
     pub worker_url: Option<String>,
+    pub tls_ca_pem: Option<String>,
     pub token: Option<String>,
     pub deadline: Option<f64>,
     pub classes: Vec<String>,

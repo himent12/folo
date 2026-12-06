@@ -119,7 +119,7 @@ fn launch_wait_and_terminate() {
     let start = Instant::now();
     let url = loop {
         match provider.state(&values, &pod).unwrap() {
-            InstanceState::Running { url } => break url,
+            InstanceState::Running { url, .. } => break url,
             InstanceState::Starting => {}
             other => panic!("pod {pod} is {other:?} before it ran"),
         }

@@ -394,22 +394,22 @@ impl WorldExec {
         let (t0, values, believe_after) =
             (Instant::now(), self.c.connection.values(), self.core.tuning.poll * GONE_POLLS);
         let mut gone = GoneSince::default();
-        let (url, token, instance) = match endpoint {
+        let (url, tls_ca_pem, token, instance) = match endpoint {
             Endpoint::Fixed(e) => {
                 self.phase(CloudPhase::Booting, format!("connecting to the FOLO server at {}", e.url));
                 self.arm_deadline();
-                (e.url, e.token, None)
+                (e.url, None, e.token, None)
             }
             Endpoint::Instance(r) => {
                 self.phase(CloudPhase::Booting, "waiting for the instance to start");
-                let url = loop {
+                let (url, tls_ca_pem) = loop {
                     self.interrupted()?;
                     match self.c.provider.state(&values, &r) {
                         Ok(state) if gone.believed(&state, believe_after) => {
                             self.interrupted()?;
                             return Err(boot_failed("the instance stopped before it started".into()));
                         }
-                        Ok(InstanceState::Running { url }) => break url,
+                        Ok(InstanceState::Running { url, tls_ca_pem }) => break (url, tls_ca_pem),
                         _ => {}
                     }
                     if t0.elapsed() >= timeout {
@@ -418,10 +418,11 @@ impl WorldExec {
                     self.wait(self.core.tuning.poll)?;
                 };
                 self.info(format!("the instance runs; waiting for its worker at {url}"));
-                (url, self.token.clone().unwrap_or_default(), Some(r))
+                (url, tls_ca_pem, self.token.clone().unwrap_or_default(), Some(r))
             }
         };
-        let client = worker::client(&url, &token, !provisioned).map_err(boot_failed)?;
+        let client =
+            worker::client(&url, &token, !provisioned, tls_ca_pem.as_deref()).map_err(boot_failed)?;
         let mut asked = Instant::now();
         let (health, system) = loop {
             self.interrupted()?;
@@ -694,26 +695,56 @@ impl WorldExec {
                 return Err(WorldHalt::Stopped("stopped because the server is shutting down".into()));
             }
 
+            let mut need_poll_wait = false;
             let worker_err = match sse_res {
-                Ok(SseEnd::Stopped | SseEnd::Eof | SseEnd::TimedOut) => match client.get_world_run(remote_id)
-                {
+                Ok(end @ (SseEnd::Stopped | SseEnd::Eof | SseEnd::TimedOut)) => {
+                    match client.get_world_run(remote_id) {
+                        Ok(remote) => {
+                            self.clear_unanswered();
+                            (wait, unreachable, gone) = (t.poll, None, None);
+                            self.entry.mark_running(Some(remote.device.clone()), remote.steps_per_epoch);
+                            let _ = self.sync_metrics(client, remote_id);
+                            self.sync_latest_samples(client, remote_id);
+                            if terminal_status.is_some() || !remote.status.is_active() {
+                                return Ok(MirrorEnd { remote: Some(remote), terminal_status, time_up });
+                            }
+                            if matches!(end, SseEnd::Eof) {
+                                need_poll_wait = true;
+                            }
+                            None
+                        }
+                        Err(_) if terminal_status.is_some() => {
+                            return Ok(MirrorEnd { remote: None, terminal_status, time_up });
+                        }
+                        Err(e) => Some(e),
+                    }
+                }
+                Err(sse_err) if sse_err.code() == "world_run_not_found" => Some(sse_err),
+                // Proxies such as Cloudflare Quick Tunnels do not support SSE: fall back to REST polling before
+                // treating the worker as unreachable so training progress and completion still mirror cleanly.
+                Err(sse_err) => match client.get_world_run(remote_id) {
                     Ok(remote) => {
                         self.clear_unanswered();
                         (wait, unreachable, gone) = (t.poll, None, None);
                         self.entry.mark_running(Some(remote.device.clone()), remote.steps_per_epoch);
                         let _ = self.sync_metrics(client, remote_id);
-                        if terminal_status.is_some() || !remote.status.is_active() {
+                        self.sync_latest_samples(client, remote_id);
+                        if !remote.status.is_active() {
                             return Ok(MirrorEnd { remote: Some(remote), terminal_status, time_up });
                         }
+                        need_poll_wait = true;
                         None
                     }
-                    Err(_) if terminal_status.is_some() => {
-                        return Ok(MirrorEnd { remote: None, terminal_status, time_up });
-                    }
-                    Err(e) => Some(e),
+                    Err(_) => Some(sse_err),
                 },
-                Err(e) => Some(e),
             };
+
+            if need_poll_wait && let Err(halt) = self.wait(t.poll) {
+                if self.core.halt.is_on() && !stop_acked {
+                    self.stop_remote_on_halt(client, remote_id);
+                }
+                return Err(halt);
+            }
 
             if let Some(e) = worker_err {
                 if e.code() == "world_run_not_found" {
@@ -793,6 +824,9 @@ impl WorldExec {
                         sample_id = %sample.sample_id,
                         "ignoring remote world sample with invalid sample_id"
                     );
+                    continue;
+                }
+                if self.entry.has_sample(sample.epoch, &sample.sample_id) {
                     continue;
                 }
                 if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {

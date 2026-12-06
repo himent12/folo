@@ -574,7 +574,7 @@ impl MockBackend {
         f.run.resolved = target.is_none().then_some(resolved);
         if let Some((compute, conn, offer)) = target {
             let base =
-                super::cloud::launch_state(&id, &compute, &conn.provider, offer, conn.provider == "runpod");
+                super::cloud::launch_state(&id, &compute, &conn.provider, offer, conn.provider != "remote");
             let mut sim = CloudSim::new(base, self.clock, self.clock.now(), f.run.epochs as u64 * spe);
             sim.upload_bytes = ds.ds.splits.total() * 180_000;
             f.cloud = Some(sim);

@@ -1,8 +1,10 @@
 //! `folo cloud`: cloud providers, connections, offers and instances (`docs/CLI.md`, `docs/CLOUD.md`) on the data
-//! dir through `folo_server::cloud`. Secrets come from env or stdin, never from the command line.
+//! dir through `folo_server::cloud`. Secrets come from env, file (`file:PATH`), or stdin (`-`), never from the command line.
 
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
+
+const MAX_SECRET_BYTES: u64 = 1024 * 1024;
 
 use folo_api::{CloudConnection, CloudInstance, CloudOffer, CloudProvider, ConnectCloud};
 use folo_server::cloud::Cloud;
@@ -68,7 +70,7 @@ fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
     s.split_once('=').filter(|(k, _)| !k.trim().is_empty()).map(|(k, v)| (k.trim(), v)).ok_or_else(|| {
         match flag {
             // Never echo `--secret` input: it may be the secret itself.
-            "--secret" => usage("--secret takes KEY=env:VAR or KEY=-"),
+            "--secret" => usage("--secret takes KEY=env:VAR, KEY=file:PATH, or KEY=-"),
             _ => usage(format!("{flag} takes KEY=VALUE, got `{s}`")),
         }
     })
@@ -81,15 +83,46 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
             _ => Err(usage(format!("--secret {key}: the environment variable {var} is not set"))),
         };
     }
+    if let Some(path) = source.strip_prefix("file:") {
+        if path.trim().is_empty() {
+            return Err(usage(format!("--secret {key}: file:PATH requires a file path")));
+        }
+        let file = std::fs::File::open(path).map_err(|e| {
+            CliError::new(ExitCode::Runtime, "io_error", format!("reading --secret {key} file '{path}': {e}"))
+        })?;
+        let mut buf = Vec::new();
+        file.take(MAX_SECRET_BYTES + 1).read_to_end(&mut buf).map_err(|e| {
+            CliError::new(ExitCode::Runtime, "io_error", format!("reading --secret {key} file '{path}': {e}"))
+        })?;
+        if buf.len() as u64 > MAX_SECRET_BYTES {
+            return Err(usage(format!("--secret {key}: file '{path}' exceeds the 1 MiB secret size limit")));
+        }
+        let raw = String::from_utf8(buf).map_err(|e| {
+            CliError::new(
+                ExitCode::Runtime,
+                "io_error",
+                format!("--secret {key} file '{path}' is not UTF-8: {e}"),
+            )
+        })?;
+        let val = raw.trim_end_matches(['\r', '\n']).to_string();
+        if val.trim().is_empty() {
+            return Err(usage(format!("--secret {key}: file '{path}' was empty")));
+        }
+        return Ok(val);
+    }
     if source == "-" {
         if std::mem::replace(stdin_used, true) {
             return Err(usage("only one --secret can be read from stdin"));
         }
         let mut line = String::new();
-        std::io::stdin()
-            .lock()
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock().take(MAX_SECRET_BYTES + 1);
+        locked
             .read_line(&mut line)
             .map_err(|e| CliError::new(ExitCode::Runtime, "io_error", format!("reading stdin: {e}")))?;
+        if line.len() as u64 > MAX_SECRET_BYTES {
+            return Err(usage(format!("--secret {key}: stdin exceeded the 1 MiB secret size limit")));
+        }
         let val = line.trim_end_matches(['\r', '\n']).to_string();
         if val.trim().is_empty() {
             return Err(usage(format!("--secret {key}: stdin was empty")));
@@ -97,8 +130,8 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
         return Ok(val);
     }
     Err(usage(format!(
-        "--secret {key} takes env:VAR or - (stdin), not the secret itself: a command line is visible to other \
-         processes and kept in shell history"
+        "--secret {key} takes env:VAR, file:PATH, or - (stdin), not the secret itself: a command line is visible \
+         to other processes and kept in shell history"
     )))
 }
 
@@ -110,7 +143,7 @@ fn connect(args: CloudConnectArgs, out: Out) -> Result<(), CliError> {
         let (key, value) = pair("--set", s)?;
         if provider.as_ref().and_then(|p| p.fields.iter().find(|f| f.key == key)).is_some_and(|f| f.secret) {
             return Err(usage(format!(
-                "`{key}` is a secret: pass it with --secret {key}=env:VAR or --secret {key}=-"
+                "`{key}` is a secret: pass it with --secret {key}=env:VAR, --secret {key}=file:PATH, or --secret {key}=-"
             )));
         }
         if values.insert(key.to_string(), value.to_string()).is_some() {
@@ -339,6 +372,20 @@ mod tests {
             let e = pair("--secret", given).unwrap_err();
             assert!(!e.message.contains("rpa_SECRET") && e.message.contains("KEY="), "{}", e.message);
         }
+        let dir = folo_test_support::TestDir::new("cli-cloud-secret-file");
+        let cred_file = dir.join("adc.json");
+        std::fs::write(&cred_file, "{\n  \"type\": \"authorized_user\"\n}\n").unwrap();
+        let loaded =
+            secret("credentials_key", &format!("file:{}", cred_file.display()), &mut stdin_used).unwrap();
+        assert_eq!(loaded, "{\n  \"type\": \"authorized_user\"\n}");
+        let empty_file = dir.join("empty.json");
+        std::fs::write(&empty_file, "  \n").unwrap();
+        assert_eq!(
+            secret("credentials_key", &format!("file:{}", empty_file.display()), &mut stdin_used)
+                .unwrap_err()
+                .exit,
+            ExitCode::Usage
+        );
     }
 
     #[test]

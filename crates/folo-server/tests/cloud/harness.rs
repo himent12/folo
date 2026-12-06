@@ -332,7 +332,7 @@ impl Provider for TestCloud {
                 i.starting -= 1;
                 InstanceState::Starting
             }
-            Some(i) if i.live.is_some() => InstanceState::Running { url: i.url.clone() },
+            Some(i) if i.live.is_some() => InstanceState::running(i.url.clone()),
             _ => InstanceState::Gone,
         })
     }

@@ -15,7 +15,7 @@ import { LABEL_FEATURE } from '../../label';
 import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
-import { instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
+import { COLAB_OFFERS, GCP_OFFERS, instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
 import { image, imageIndex, indices, issues, specs, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
@@ -650,7 +650,8 @@ export class MockServer {
     return c;
   }
 
-  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] => (c.provider === 'runpod' ? RUNPOD_OFFERS : [REMOTE_OFFER]);
+  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] =>
+    c.provider === 'runpod' ? RUNPOD_OFFERS : c.provider === 'colab' ? COLAB_OFFERS : c.provider === 'gcp' ? GCP_OFFERS : [REMOTE_OFFER];
 
   #instances(now: number): { instance: CloudInstance; run: RunProfile }[] {
     const out: { instance: CloudInstance; run: RunProfile }[] = [];
@@ -683,9 +684,14 @@ export class MockServer {
       let name = body.name?.trim() || provider.name;
       for (let k = 2; !body.name?.trim() && taken.has(name); k++) name = `${provider.name} ${k}`;
       const now = Date.now();
+      const account =
+        provider.id === 'remote' ? host
+        : provider.id === 'colab' ? 'Colab Pro+ / AI Ultra'
+        : provider.id === 'gcp' ? `${value('project') || 'my-folo-project'} (${value('zone') || 'us-central1-a'})`
+        : 'you@example.com';
       const conn: CloudConnection = {
         id: shortId('cc', `${name}:${now}:${this.state.nextId++}`), provider: provider.id, name, created: iso(now), status: 'ok',
-        account: provider.id === 'remote' ? host : 'you@example.com', balance_usd: provider.id === 'remote' ? null : 42.17,
+        account, balance_usd: provider.id === 'runpod' ? 42.17 : null,
         error: null,
         note: remote && !remote.https && !remote.local ? 'Reached over http://: the token and the data travel unencrypted. Use https:// across networks you do not control.' : null,
         checked: iso(now),

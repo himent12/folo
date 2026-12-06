@@ -441,8 +441,14 @@ describe('mock cloud: connections, remote URL validation, lifecycle, termination
     expect(c2).toMatchObject({ name: 'RunPod 2', status: 'ok', values: { api_key: '••••xyz9' } });
     expect(JSON.stringify(await api.cloudConnections())).not.toContain('SECRET');
     const remote = await api.connectCloud({ provider: 'remote', name: 'Lab', values: { url: 'http://gpu-box.example.com:7878', token: 'tok_1234' } });
-    expect(remote).toMatchObject({ name: 'Lab', account: 'gpu-box.example.com:7878', note: expect.stringContaining('unencrypted') });
+    expect(remote).toMatchObject({ name: 'Lab', account: 'gpu-box.example.com:7878', balance_usd: null, note: expect.stringContaining('unencrypted') });
     expect((await api.cloudOffers(remote.id)).offers).toHaveLength(1);
+    const colab = await api.connectCloud({ provider: 'colab', name: 'Ultra', values: { credentials_key: 'ya29.valid_token_9876' } });
+    expect(colab).toMatchObject({ provider: 'colab', account: 'Colab Pro+ / AI Ultra', balance_usd: null });
+    expect((await api.cloudOffers(colab.id)).offers.every((o) => o.price_per_hour === null)).toBe(true);
+    const gcp = await api.connectCloud({ provider: 'gcp', name: 'GCP', values: { project: 'folo-dev', zone: 'us-east1-b', credentials_key: 'ya29.valid_token_9876' } });
+    expect(gcp).toMatchObject({ provider: 'gcp', account: 'folo-dev (us-east1-b)', balance_usd: null });
+    expect((await api.cloudOffers(gcp.id)).offers.length).toBeGreaterThan(0);
 
     const trouble = mk('cloud-trouble');
     vi.setSystemTime(NOW + 60_000);

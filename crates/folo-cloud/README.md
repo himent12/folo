@@ -14,10 +14,13 @@ dev-dependency to check that its demo lists the real providers.
 | path | what it holds |
 |---|---|
 | `src/lib.rs` | The `Provider` trait and its types (`Values`, `Account`, `Endpoint`, `LaunchSpec`, `InstanceState`, `Error`, `ErrorKind`), `providers()`, `WORKER_PORT`, where workers download FOLO from (`worker_base_url`, `worker_download`) |
+| `src/google_auth.rs` | Shared Google OAuth2 authentication (`authorized_user` ADC refresh-token exchange, `service_account` RS256 JWT via `ring`, direct access tokens, in-memory token cache, secret scrubbing) |
+| `src/colab/` | Google Colab: `mod.rs` (`Colab`, bootstrap script with Vulkan `/usr/lib64-nvidia` + `cloudflared` HTTPS tunnel), `provider.rs` (`Provider` impl over `colaboratory.googleapis.com/v1beta`), `offers.rs` (`ListRuntimeSpecs` GPU offers), `ws.rs` (minimal RFC 6455 WebSocket client for Jupyter terminal launch), `tests.rs` |
+| `src/gcp/` | Google Cloud Compute Engine: `mod.rs` (`Gcp`, startup script with ephemeral per-instance CA + IP-SAN leaf TLS cert and `worker-failed` Guest Attribute, prebuilt `-gcp` NVIDIA driver setup for G2/L4), `provider.rs` (`Provider` impl, firewall check, LRO polling, `maxRunDuration` + `DELETE` lifecycle with no default service account), `offers.rs` (`acceleratorTypes` Standard + Spot offers), `tests.rs` |
 | `src/runpod/` | RunPod: `mod.rs` (`RunPod`, REST v2 and GraphQL calls, answer types, `IMAGE`, `SELF_TERMINATE`), `provider.rs` (the `Provider` impl), `offers.rs` (secure and community clouds, GPU types as offers), `tests.rs` |
 | `src/remote.rs` | `Remote`: a FOLO server that already runs (URL and token). It launches nothing; its one offer is the device the server trains on |
-| `src/bootstrap.rs` | `script`: the bash script a provisioned instance runs to become a worker (watchdog, Vulkan setup, `install.sh`, `folo serve`) |
-| `src/http.rs` | `Api` and `Reply`: JSON over HTTPS with a bearer key, timeouts, `429` waited out, secrets scrubbed from messages |
+| `src/bootstrap.rs` | `script`: the bash script a provisioned RunPod instance runs to become a worker (watchdog, Vulkan setup, `install.sh`, `folo serve`) |
+| `src/http.rs` | `Api` and `Reply`: JSON and form-encoded requests over HTTPS with bearer/custom headers, timeouts, `429` waited out, secrets scrubbed from messages |
 | `src/fixture.rs` | Test only (`#[cfg(test)]`): a scripted HTTP server on loopback and a bash syntax check |
 | `tests/runpod_live.rs` | The RunPod provider against the real service, `#[ignore]`d |
 

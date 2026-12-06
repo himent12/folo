@@ -5,10 +5,10 @@ import { tooltip } from './tooltip';
 import type { IconType } from './types';
 
 export interface SegmentedOption<T extends string> { value: T; label: string; icon?: IconType; meta?: string; disabled?: boolean; tip?: string; }
-export interface SegmentedProps<T extends string> { options: SegmentedOption<T>[]; value: T; label: string; size?: 'sm' | 'md'; iconOnly?: boolean; onchange?: (v: T) => void; id?: string; invalid?: boolean; describedby?: string; disabled?: boolean; }
+export interface SegmentedProps<T extends string> { options: SegmentedOption<T>[]; value: T; label: string; size?: 'sm' | 'md'; iconOnly?: boolean; wrap?: boolean; onchange?: (v: T) => void; id?: string; invalid?: boolean; describedby?: string; disabled?: boolean; }
 
 export default function Segmented<T extends string>(props: SegmentedProps<T>) {
-  const p = defaults(props, { size: 'md', iconOnly: false, invalid: false, disabled: false });
+  const p = defaults(props, { size: 'md', iconOnly: false, wrap: false, invalid: false, disabled: false });
   const value = bindable(props, 'value'), field = getField(), uid = createUniqueId();
   let root!: HTMLDivElement;
   const tabTarget = computed(() => rovingTarget(p.options, value.get(), p.disabled));
@@ -24,7 +24,7 @@ export default function Segmented<T extends string>(props: SegmentedProps<T>) {
   );
 
   return (
-    <div class={`seg ${p.size}`} id={p.id} role="radiogroup" aria-label={p.label} aria-invalid={p.invalid || field?.invalid || undefined} aria-describedby={describedBy(p.describedby, field?.describedby)} aria-disabled={p.disabled || undefined} ref={(el) => (root = el)} onkeydown={onkeydown} tabindex={-1}>
+    <div class={`seg ${p.size}`} class:wrap={p.wrap} id={p.id} role="radiogroup" aria-label={p.label} aria-invalid={p.invalid || field?.invalid || undefined} aria-describedby={describedBy(p.describedby, field?.describedby)} aria-disabled={p.disabled || undefined} ref={(el) => (root = el)} onkeydown={onkeydown} tabindex={-1}>
       <For each={p.options} key={(o) => o.value}>
         {(o, idx) => {
           const on = () => o().value === value.get();
@@ -46,6 +46,7 @@ export default function Segmented<T extends string>(props: SegmentedProps<T>) {
 
 css`
   .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--seg-edge, var(--line-control)); max-width: 100%; justify-self: start; overflow-x: auto; scrollbar-width: none; }
+  .seg.wrap { flex-wrap: wrap; overflow-x: visible; }
   .seg:focus { outline: none; }
   button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: calc(var(--control-md) - 6px); padding: 0 var(--space-3); border-radius: var(--radius-sm); border: 1px solid transparent; color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-regular); white-space: nowrap; transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   .sm button { height: calc(var(--control-sm) - 6px); padding: 0 8px; }
