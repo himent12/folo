@@ -286,6 +286,47 @@ impl LayerNorm {
     pub fn is_affine(&self) -> bool {
         self.weight.is_some() || self.bias.is_some()
     }
+
+    /// Run LayerNorm followed by fused per-batch AdaLN modulation `(1 + scale) * y + shift` over
+    /// `[B, ..., dim]` in a single GPU dispatch.
+    pub fn forward_adaln(
+        &self,
+        x: &Tensor,
+        scale: Option<&Tensor>,
+        shift: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        if x.rank() < 2 {
+            return Err(Error::Invalid(format!(
+                "LayerNorm::forward_adaln: expected rank >= 2 input, got {:?}",
+                x.dims()
+            )));
+        }
+        let last = *x.dims().last().expect("rank >= 2");
+        if last != self.dim {
+            return Err(Error::Invalid(format!(
+                "LayerNorm::forward_adaln: input {:?} has last dim {last}, expected {}",
+                x.dims(),
+                self.dim
+            )));
+        }
+        let align_mod = |p: Option<&Tensor>| -> Result<Option<Tensor>> {
+            let Some(t) = p else { return Ok(None) };
+            if x.dtype() == DType::F32 && t.dtype() == DType::F16 {
+                Ok(Some(t.to_dtype(DType::F32)?))
+            } else {
+                Ok(Some(t.clone()))
+            }
+        };
+        let sc = align_mod(scale)?;
+        let sh = align_mod(shift)?;
+        Ok(x.layer_norm_adaln(
+            self.weight.as_ref(),
+            self.bias.as_ref(),
+            sc.as_ref(),
+            sh.as_ref(),
+            self.eps as f32,
+        )?)
+    }
 }
 
 impl Module for LayerNorm {

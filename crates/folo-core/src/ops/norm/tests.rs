@@ -1,3 +1,4 @@
+use super::adaln::layer_norm_adaln_backward_composite;
 use super::group_film::group_norm_film_act_backward_composite;
 use crate::backend::{Backend, NormAct, View};
 use crate::cpu::CpuBackend;
@@ -545,6 +546,20 @@ fn f16_backend_with_f32_only_norm_hooks_falls_back_cleanly() -> Result<()> {
             }
             Err(Error::NotSupported { op: "group_norm_film_act", backend: self.name() })
         }
+        fn layer_norm_adaln(
+            &self,
+            x: View<'_>,
+            _w: Option<View<'_>>,
+            _b: Option<View<'_>>,
+            _sc: Option<View<'_>>,
+            _sh: Option<View<'_>>,
+            _eps: f32,
+        ) -> Result<(Storage, Storage)> {
+            if x.storage.dtype() != DType::F32 {
+                return Err(Error::UnsupportedDType { op: "layer_norm_adaln", dtype: x.storage.dtype() });
+            }
+            Err(Error::NotSupported { op: "layer_norm_adaln", backend: self.name() })
+        }
     }
 
     let dev = Device::Gpu(47);
@@ -620,5 +635,147 @@ fn f16_backend_with_f32_only_norm_hooks_falls_back_cleanly() -> Result<()> {
         ),
         (DType::F16, DType::F32, DType::F32, DType::F32, DType::F32)
     );
+
+    let x3 = Tensor::randn([2, 3, 6], 0.0, 1.0, &mut rng).to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+    let g3 = Tensor::randn([2, 3, 6], 0.0, 1.0, &mut rng);
+    let (x_a, w_a, b_a, sc_a, sh_a) = (
+        lift(&x3, DType::F16)?,
+        lift(&w2, DType::F32)?,
+        lift(&b2, DType::F32)?,
+        lift(&fs2, DType::F32)?,
+        lift(&fb2, DType::F32)?,
+    );
+    let y_a = x_a.layer_norm_adaln(Some(&w_a), Some(&b_a), Some(&sc_a), Some(&sh_a), 1e-5)?;
+    assert_eq!(y_a.dtype(), DType::F16);
+    let ref_a = x3.layer_norm_adaln(Some(&w2), Some(&b2), Some(&fs2), Some(&fb2), 1e-5)?;
+    assert!(v1(&y_a.to_dtype(DType::F32)?).iter().zip(v1(&ref_a)).all(|(a, b)| (a - b).abs() < 3e-3));
+    let gr_a = y_a.backward_with(&g3.to_device(dev)?.to_dtype(DType::F16)?)?;
+    assert_eq!(
+        (
+            gr_a.get(&x_a).unwrap().dtype(),
+            gr_a.get(&w_a).unwrap().dtype(),
+            gr_a.get(&b_a).unwrap().dtype(),
+            gr_a.get(&sc_a).unwrap().dtype(),
+            gr_a.get(&sh_a).unwrap().dtype(),
+        ),
+        (DType::F16, DType::F32, DType::F32, DType::F32, DType::F32)
+    );
+    Ok(())
+}
+
+#[test]
+fn layer_norm_adaln_validation_empty_strided_and_grad_check() -> Result<()> {
+    let mut rng = Rng::seed(209);
+    let x = Tensor::randn([2, 3, 6], 0.1, 1.0, &mut rng);
+    assert!(Tensor::randn([6], 0.0, 1.0, &mut rng).layer_norm_adaln(None, None, None, None, 1e-5).is_err());
+    assert!(x.layer_norm_adaln(None, None, Some(&Tensor::zeros([3, 6])), None, 1e-5).is_err());
+    assert!(x.layer_norm_adaln(None, None, None, Some(&Tensor::zeros([2, 2, 6])), 1e-5).is_err());
+    assert!(x.layer_norm_adaln(None, None, Some(&Tensor::zeros([2, 5])), None, 1e-5).is_err());
+    assert!(x.layer_norm_adaln(None, None, None, None, -1e-5).is_err());
+    assert!(matches!(
+        x.layer_norm_adaln(None, None, Some(&Tensor::zeros([2, 6]).to_dtype(DType::F16)?), None, 1e-5),
+        Err(Error::DTypeMismatch { .. })
+    ));
+
+    // Empty batch B=0 and empty seq S=0 forward + backward.
+    for (x_shape, m_shape) in [([0, 3, 6], [0, 6]), ([2, 0, 6], [2, 6])] {
+        let (ex, ew, eb, esc, esh) = (
+            Tensor::zeros(x_shape).requires_grad_(),
+            Tensor::ones([6]).requires_grad_(),
+            Tensor::zeros([6]).requires_grad_(),
+            Tensor::zeros(m_shape).requires_grad_(),
+            Tensor::zeros(m_shape).requires_grad_(),
+        );
+        let ey = ex.layer_norm_adaln(Some(&ew), Some(&eb), Some(&esc), Some(&esh), 1e-5)?;
+        let egr = ey.backward_with(&Tensor::zeros(x_shape))?;
+        assert_eq!(ey.dims(), x_shape);
+        assert_eq!(v1(egr.get(&ew).unwrap()), vec![0.0; 6]);
+        assert_eq!(v1(egr.get(&eb).unwrap()), vec![0.0; 6]);
+        assert_eq!(v1(egr.get(&esc).unwrap()), vec![0.0; m_shape[0] * 6]);
+        assert_eq!(v1(egr.get(&esh).unwrap()), vec![0.0; m_shape[0] * 6]);
+    }
+
+    // Finite-difference grad_check: non-affine + strided narrow AdaLNZero [B, 6*D] -> [B, 1, D],
+    // affine + [B, D] FiLM slices, rank-2 [B, D], and non-contiguous transposed input.
+    let w = Tensor::randn([6], 1.0, 0.25, &mut rng);
+    let b = Tensor::randn([6], 0.0, 0.25, &mut rng);
+    let proj6 = Tensor::randn([2, 36], 0.0, 0.25, &mut rng);
+    let coeff = Tensor::randn([2, 3, 6], 0.0, 1.0, &mut rng);
+    grad_check(
+        |xs| {
+            let sh = xs[1].narrow(1, 0, 6)?.reshape([2, 1, 6])?;
+            let sc = xs[1].narrow(1, 6, 6)?.reshape([2, 1, 6])?;
+            xs[0].layer_norm_adaln(None, None, Some(&sc), Some(&sh), 1e-5)?.mul(&coeff)?.sum_all()
+        },
+        &[x.clone(), proj6.clone()],
+    )?;
+    grad_check(
+        |xs| {
+            let sc = xs[3].narrow(1, 0, 6)?;
+            let sh = xs[3].narrow(1, 6, 6)?;
+            xs[0]
+                .layer_norm_adaln(Some(&xs[1]), Some(&xs[2]), Some(&sc), Some(&sh), 1e-5)?
+                .mul(&coeff)?
+                .sum_all()
+        },
+        &[x.clone(), w.clone(), b.clone(), proj6.clone()],
+    )?;
+
+    // Non-contiguous transposed [3, 2, 6].transpose(0, 1) -> [2, 3, 6].
+    let xt = Tensor::randn([3, 2, 6], 0.0, 1.0, &mut rng);
+    let sc = Tensor::randn([2, 6], 0.0, 0.25, &mut rng);
+    let sh = Tensor::randn([2, 6], 0.0, 0.25, &mut rng);
+    grad_check(
+        |xs| {
+            xs[0]
+                .transpose(0, 1)?
+                .layer_norm_adaln(None, None, Some(&xs[1]), Some(&xs[2]), 1e-5)?
+                .mul(&coeff)?
+                .sum_all()
+        },
+        &[xt, sc.clone(), sh.clone()],
+    )?;
+
+    // Rank-2 [B, D] with [B, D] scale/shift.
+    let x2 = Tensor::randn([2, 6], 0.0, 1.0, &mut rng);
+    let c2 = Tensor::randn([2, 6], 0.0, 1.0, &mut rng);
+    grad_check(
+        |xs| xs[0].layer_norm_adaln(None, None, Some(&xs[1]), Some(&xs[2]), 1e-5)?.mul(&c2)?.sum_all(),
+        &[x2, sc.clone(), sh.clone()],
+    )?;
+
+    // Composite backward matches forward autograd directly.
+    let (xr, wr, br, scr, shr) = (
+        x.detach().requires_grad_(),
+        w.detach().requires_grad_(),
+        b.detach().requires_grad_(),
+        sc.detach().requires_grad_(),
+        sh.detach().requires_grad_(),
+    );
+    let yr = xr.layer_norm_adaln(Some(&wr), Some(&br), Some(&scr), Some(&shr), 1e-5)?;
+    let gr = yr.backward_with(&coeff)?;
+    let mean = x.mean(-1, true)?;
+    let diff = x.sub(&mean)?;
+    let rstd = diff.square()?.mean(-1, true)?.add_scalar(1e-5)?.rsqrt()?;
+    let stats = Tensor::cat(&[mean.reshape([6, 1])?, rstd.reshape([6, 1])?], 1)?;
+    let comp = layer_norm_adaln_backward_composite(
+        &x,
+        &coeff,
+        Some(&w),
+        Some(&b),
+        Some(&sc),
+        Some(&sh),
+        &stats,
+        [true; 5],
+    )?;
+    for (got, want) in [
+        (comp[0].as_ref().unwrap(), gr.get(&xr).unwrap()),
+        (comp[1].as_ref().unwrap(), gr.get(&wr).unwrap()),
+        (comp[2].as_ref().unwrap(), gr.get(&br).unwrap()),
+        (comp[3].as_ref().unwrap(), gr.get(&scr).unwrap()),
+        (comp[4].as_ref().unwrap(), gr.get(&shr).unwrap()),
+    ] {
+        assert!(v1(got).iter().zip(v1(want)).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
     Ok(())
 }

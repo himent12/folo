@@ -9,11 +9,12 @@ use folo_data::world::{
     Action, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind,
     ScriptedPolicy, create_env,
 };
-use folo_nn::{Forward, Module};
+use folo_nn::{AdaLNZero, Forward, Module, RoPE2d};
 use folo_world::{
-    AdaGnResBlock, FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine,
-    SampleConfig, SpatialCodec, WorldActionConfig, WorldModel, WorldModelConfig, WorldOptimizerChoice,
-    WorldScale, WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
+    AdaGnResBlock, DiTBlock, DiTScale, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig,
+    FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec, WorldActionConfig, WorldModel,
+    WorldModelConfig, WorldOptimizerChoice, WorldScale, WorldTrainConfig, WorldTrainer, WorldVae,
+    WorldVaeConfig,
 };
 
 fn gpu() -> Option<Device> {
@@ -423,4 +424,324 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
         let rec = gpu_vae.decode(&z).unwrap();
         assert_eq!(rec.dims(), &[2, 3, 16, 16]);
     }
+}
+
+#[test]
+fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
+    let Some(dev) = gpu() else { return };
+    let mut rng = Rng::seed(2028);
+    let dtypes: &[DType] =
+        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
+
+    // 1. DiTBlock fused GPU forward + backward matches explicit unfused CPU composite (F32 & F16).
+    for &dt in dtypes {
+        let mut blk = DiTBlock::new(32, 32, 4, 64, &mut Rng::seed(91)).unwrap();
+        {
+            let _g = no_grad();
+            for (name, p) in blk.named_parameters() {
+                if name.starts_with("adaln.proj.") {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
+                }
+            }
+        }
+        let blk_ref = DiTBlock::new(32, 32, 4, 64, &mut Rng::seed(92)).unwrap();
+        {
+            let _g = no_grad();
+            for (d, s) in blk_ref.named_tensors().iter().zip(blk.named_tensors()) {
+                d.tensor.copy_from(&s.tensor).unwrap();
+            }
+        }
+        let rope_cpu = RoPE2d::new(8, 8, 8).unwrap();
+        let mut rope_gpu = RoPE2d::new(8, 8, 8).unwrap();
+        if dt != DType::F32 {
+            blk.to_dtype(dt).unwrap();
+            rope_gpu.to_dtype(dt).unwrap();
+        }
+        blk.to_device(dev).unwrap();
+        rope_gpu.to_device(dev).unwrap();
+
+        let x_cpu = Tensor::randn([2, 16, 32], 0.0, 0.7, &mut rng).requires_grad_();
+        let c_cpu = Tensor::randn([2, 32], 0.0, 0.7, &mut rng).requires_grad_();
+        let go_cpu = Tensor::randn([2, 16, 32], 0.0, 0.5, &mut rng);
+
+        // Explicit unfused reference on CPU (F32).
+        let m = blk_ref.adaln.forward(&c_cpu).unwrap();
+        let h_msa =
+            AdaLNZero::modulate(&blk_ref.norm1.forward(&x_cpu).unwrap(), &m.shift_msa, &m.scale_msa).unwrap();
+        let attn_out = blk_ref.attn.forward_with(&h_msa, None, Some((&rope_cpu, 4, 4)), None, None).unwrap();
+        let x1 = x_cpu.add(&AdaLNZero::gate(&attn_out, &m.gate_msa).unwrap()).unwrap();
+        let h_mlp =
+            AdaLNZero::modulate(&blk_ref.norm2.forward(&x1).unwrap(), &m.shift_mlp, &m.scale_mlp).unwrap();
+        let proj = blk_ref.ffn.w_gate_up.forward(&h_mlp).unwrap();
+        let gate = proj.narrow(2, 0, 64).unwrap();
+        let up = proj.narrow(2, 64, 64).unwrap();
+        let ffn_out = blk_ref.ffn.w_down.forward(&gate.silu().unwrap().mul(&up).unwrap()).unwrap();
+        let y_ref = x1.add(&AdaLNZero::gate(&ffn_out, &m.gate_mlp).unwrap()).unwrap();
+        let g_ref = y_ref.backward_with(&go_cpu).unwrap();
+
+        let x_gpu = x_cpu.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let c_gpu = c_cpu.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let go_gpu = go_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let y_gpu = blk.forward(&x_gpu, &c_gpu, &rope_gpu, 4, 4).unwrap();
+        assert_eq!(y_gpu.dtype(), dt);
+        let (atol, rtol) = if dt == DType::F16 { (3e-2, 3e-2) } else { (2e-3, 2e-3) };
+        assert_close(&y_gpu.to_dtype(DType::F32).unwrap(), &y_ref, atol, rtol, &format!("dit_blk fwd {dt}"));
+
+        let g_gpu = y_gpu.backward_with(&go_gpu).unwrap();
+        let (gatol, grtol) = if dt == DType::F16 { (6e-2, 5e-2) } else { (3e-3, 3e-3) };
+        assert_close(
+            &g_gpu.get(&x_gpu).unwrap().to_dtype(DType::F32).unwrap(),
+            g_ref.get(&x_cpu).unwrap(),
+            gatol,
+            grtol,
+            &format!("dit_blk dx {dt}"),
+        );
+        assert_close(
+            &g_gpu.get(&c_gpu).unwrap().to_dtype(DType::F32).unwrap(),
+            g_ref.get(&c_cpu).unwrap(),
+            gatol,
+            grtol,
+            &format!("dit_blk dcond {dt}"),
+        );
+        for ((name, pr), (_, pg)) in blk_ref.named_parameters().into_iter().zip(blk.named_parameters()) {
+            assert_close(
+                &g_gpu.get(&pg).unwrap().to_dtype(DType::F32).unwrap(),
+                g_ref.get(&pr).unwrap(),
+                gatol,
+                grtol,
+                &format!("dit_blk grad {name} {dt}"),
+            );
+        }
+    }
+
+    // 2. DiTWorldModel fused GPU forward & backward parity (F32 & F16), dispatch-count trace, and ForwardPlans.
+    let dcfg = DiTWorldConfig::from_scale(
+        DiTScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 5 },
+    )
+    .with_reward_done(true);
+    let depth = dcfg.depth;
+
+    let cpu_dit = DiTWorldModel::new(dcfg.clone(), &mut Rng::seed(95)).unwrap();
+    {
+        let _g = no_grad();
+        for (name, p) in cpu_dit.named_parameters() {
+            if name.contains("adaln.proj.")
+                || name.contains("final_film.proj.")
+                || name.starts_with("final_proj.")
+            {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
+            }
+        }
+    }
+
+    let x_cpu = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).requires_grad_();
+    let ctx_cpu = Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng);
+    let t_cpu = Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap();
+    let tau_cpu = Tensor::from_slice(&[0.0f32, 0.3], [2]).unwrap();
+    let act_cpu = Tensor::from_slice(&[1u32, 4], [2]).unwrap();
+
+    let y_cpu = cpu_dit.predict_velocity(&x_cpu, &ctx_cpu, &t_cpu, &tau_cpu, &act_cpu).unwrap();
+    let loss_cpu = y_cpu
+        .velocity
+        .square()
+        .unwrap()
+        .mean_all()
+        .unwrap()
+        .add(&y_cpu.reward.as_ref().unwrap().square().unwrap().mean_all().unwrap())
+        .unwrap();
+    let g_cpu = loss_cpu.backward().unwrap();
+
+    for &dt in dtypes {
+        let mut gpu_dit = DiTWorldModel::new(dcfg.clone(), &mut Rng::seed(96)).unwrap();
+        {
+            let _g = no_grad();
+            for (d, s) in gpu_dit.named_tensors().iter().zip(cpu_dit.named_tensors()) {
+                d.tensor.copy_from(&s.tensor).unwrap();
+            }
+        }
+        if dt != DType::F32 {
+            gpu_dit.to_dtype(dt).unwrap();
+        }
+        gpu_dit.to_device(dev).unwrap();
+
+        let x_g = x_cpu.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let ctx_g = ctx_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let t_g = t_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let tau_g = tau_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let act_g = act_cpu.to_device(dev).unwrap();
+
+        let y_g = gpu_dit.predict_velocity(&x_g, &ctx_g, &t_g, &tau_g, &act_g).unwrap();
+        assert_eq!(y_g.velocity.dtype(), dt);
+        let (atol, rtol) = if dt == DType::F16 { (5e-2, 4e-2) } else { (3e-3, 3e-3) };
+        assert_close(
+            &y_g.velocity.to_dtype(DType::F32).unwrap(),
+            &y_cpu.velocity,
+            atol,
+            rtol,
+            &format!("dit vel {dt}"),
+        );
+        assert_close(
+            &y_g.reward.as_ref().unwrap().to_dtype(DType::F32).unwrap(),
+            y_cpu.reward.as_ref().unwrap(),
+            atol,
+            rtol,
+            &format!("dit rew {dt}"),
+        );
+
+        let loss_g = y_g
+            .velocity
+            .to_dtype(DType::F32)
+            .unwrap()
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(
+                &y_g.reward
+                    .as_ref()
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .square()
+                    .unwrap()
+                    .mean_all()
+                    .unwrap(),
+            )
+            .unwrap();
+        let g_g = loss_g.backward().unwrap();
+        let (gatol, grtol) = if dt == DType::F16 { (8e-2, 6e-2) } else { (4e-3, 4e-3) };
+        assert_close(
+            &g_g.get(&x_g).unwrap().to_dtype(DType::F32).unwrap(),
+            g_cpu.get(&x_cpu).unwrap(),
+            gatol,
+            grtol,
+            &format!("dit dx {dt}"),
+        );
+        for ((name, pc), (_, pg)) in cpu_dit.named_parameters().into_iter().zip(gpu_dit.named_parameters()) {
+            let (Some(gc), Some(gg)) = (g_cpu.get(&pc), g_g.get(&pg)) else { continue };
+            assert_close(
+                &gg.to_dtype(DType::F32).unwrap(),
+                gc,
+                gatol,
+                grtol,
+                &format!("dit grad {name} {dt}"),
+            );
+        }
+    }
+
+    // 2b. Mixed-precision AMP (F32 master weights + with_autocast(F16)) forward & backward parity.
+    if folo_core::backend::computes_f16(dev) {
+        let mut amp_dit = DiTWorldModel::new(dcfg.clone(), &mut Rng::seed(98)).unwrap();
+        {
+            let _g = no_grad();
+            for (d, s) in amp_dit.named_tensors().iter().zip(cpu_dit.named_tensors()) {
+                d.tensor.copy_from(&s.tensor).unwrap();
+            }
+        }
+        amp_dit.to_device(dev).unwrap();
+        let x_a = x_cpu.detach().to_device(dev).unwrap().requires_grad_();
+        let ctx_a = ctx_cpu.to_device(dev).unwrap();
+        let t_a = t_cpu.to_device(dev).unwrap();
+        let tau_a = tau_cpu.to_device(dev).unwrap();
+        let act_a = act_cpu.to_device(dev).unwrap();
+        let y_a =
+            folo_core::with_autocast(true, || amp_dit.predict_velocity(&x_a, &ctx_a, &t_a, &tau_a, &act_a))
+                .unwrap();
+        assert_close(&y_a.velocity.to_dtype(DType::F32).unwrap(), &y_cpu.velocity, 5e-2, 4e-2, "dit amp vel");
+        let loss_a = y_a
+            .velocity
+            .to_dtype(DType::F32)
+            .unwrap()
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(
+                &y_a.reward
+                    .as_ref()
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .square()
+                    .unwrap()
+                    .mean_all()
+                    .unwrap(),
+            )
+            .unwrap();
+        let g_a = loss_a.backward().unwrap();
+        assert_close(
+            &g_a.get(&x_a).unwrap().to_dtype(DType::F32).unwrap(),
+            g_cpu.get(&x_cpu).unwrap(),
+            8e-2,
+            6e-2,
+            "dit amp dx",
+        );
+        for ((name, pc), (_, pg)) in cpu_dit.named_parameters().into_iter().zip(amp_dit.named_parameters()) {
+            let (Some(gc), Some(gg)) = (g_cpu.get(&pc), g_a.get(&pg)) else { continue };
+            assert_close(&gg.to_dtype(DType::F32).unwrap(), gc, 8e-2, 6e-2, &format!("dit amp grad {name}"));
+        }
+    }
+
+    // 3. Isolated dispatch-count trace & ForwardPlans::run_many replay on a private GPU context.
+    let pctx = folo_gpu::GpuContext::new().unwrap();
+    let pdev = Device::Gpu(7);
+    folo_gpu::register(pctx.clone(), pdev).unwrap();
+    let mut trace_dit = DiTWorldModel::new(dcfg, &mut Rng::seed(97)).unwrap();
+    trace_dit.to_device(pdev).unwrap();
+    trace_dit.eval();
+
+    let _ng = no_grad();
+    let x_p = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng).to_device(pdev).unwrap();
+    let ctx_p = Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng).to_device(pdev).unwrap();
+    let t_p = Tensor::from_slice(&[0.5f32], [1]).unwrap().to_device(pdev).unwrap();
+    let tau_p = Tensor::from_slice(&[0.0f32], [1]).unwrap().to_device(pdev).unwrap();
+    let act_p = Tensor::from_slice(&[2u32], [1]).unwrap().to_device(pdev).unwrap();
+
+    pctx.trace_begin();
+    let _ = trace_dit.predict_velocity(&x_p, &ctx_p, &t_p, &tau_p, &act_p).unwrap();
+    let ops = pctx.trace_end();
+    let adaln_count = ops.iter().filter(|o| o.name == "norm_adaln_fwd").count();
+    let swiglu_count = ops.iter().filter(|o| o.name == "swiglu_split_fwd").count();
+    assert_eq!(
+        adaln_count,
+        2 * depth + 1,
+        "expected 2*depth+1 ({}) fused norm_adaln_fwd dispatches, got {adaln_count}",
+        2 * depth + 1
+    );
+    assert_eq!(
+        swiglu_count, depth,
+        "expected depth ({depth}) fused swiglu_split_fwd dispatches, got {swiglu_count}"
+    );
+    assert!(pctx.kernels_without_registry().is_empty(), "{:?}", pctx.kernels_without_registry());
+
+    // ForwardPlans::run_many replay on DiTWorldModel (zero refusals, bit-identical velocity).
+    let plans = folo_gpu::ForwardPlans::new();
+    plans.set_enabled(true);
+    let mut vels = Vec::new();
+    for _ in 0..4 {
+        let out = plans
+            .run_many(
+                &[1],
+                &[&x_p, &ctx_p, &t_p, &tau_p, &act_p],
+                &|visit: &mut dyn FnMut(&Tensor)| {
+                    for nt in trace_dit.named_tensors() {
+                        visit(&nt.tensor);
+                    }
+                },
+                |ins| -> folo_core::Result<Vec<Tensor>> {
+                    let y =
+                        trace_dit.predict_velocity(ins[0], ins[1], ins[2], ins[3], ins[4]).map_err(|e| {
+                            folo_core::Error::InvalidArgument { op: "dit_plan", msg: e.to_string() }
+                        })?;
+                    Ok(vec![y.velocity])
+                },
+            )
+            .unwrap();
+        vels.push(out[0].to_vec::<f32>().unwrap());
+    }
+    assert!(plans.replays() >= 2, "expected DiT ForwardPlans replays, refusal={:?}", plans.refusal());
+    assert_eq!(vels[0], vels[3], "DiT ForwardPlans replay must be bit-identical");
 }

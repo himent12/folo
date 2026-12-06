@@ -1,7 +1,9 @@
-//! Layer normalisation ([`Tensor::layer_norm`]), RMS normalisation ([`Tensor::rms_norm`]),
+//! Layer normalisation ([`Tensor::layer_norm`]), fused LayerNorm + AdaLN modulation
+//! ([`Tensor::layer_norm_adaln`]), RMS normalisation ([`Tensor::rms_norm`]),
 //! group normalisation ([`Tensor::group_norm`]), and fused GroupNorm + FiLM + activation
 //! ([`Tensor::group_norm_act`], [`Tensor::group_norm_film_act`]).
 
+mod adaln;
 mod group_film;
 #[cfg(test)]
 mod tests;

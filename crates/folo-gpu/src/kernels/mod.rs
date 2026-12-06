@@ -24,9 +24,9 @@
 //! - `coop/`: tensor-core (cooperative-matrix) f16 GEMM and conv.
 //! - `pool_grad/`: pooling with folo-core's semantics and the pooling and upsampling gradients.
 //! - `layout.rs`: permute, concat, nearest upsampling and f32 / f16 casts (upsampling for the backend too).
-//! - `norm/`: train-mode BatchNorm + activation; `layer_norm.rs`: fused F32/F16 LayerNorm & RMSNorm;
-//!   `group_norm/`: fused F32/F16 GroupNorm (+ optional FiLM + GELU/SiLU); `optim.rs`: fused optimizer updates, clipping and
-//!   unscaling; `muon.rs`: MuSGD's Muon step.
+//! - `norm/`: train-mode BatchNorm + activation; `layer_norm/`: fused F32/F16 LayerNorm (+ AdaLN) & RMSNorm;
+//!   `group_norm/`: fused F32/F16 GroupNorm (+ optional FiLM + GELU/SiLU); `swiglu.rs`: fused F32/F16 SwiGLU;
+//!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing and detection-head candidates; `detect.rs`: the assigner and detection loss;
 //!   `detect_sites.rs`: candidate-first detection.
 //!
@@ -57,6 +57,7 @@ pub mod reduce;
 pub mod rng;
 pub mod softmax_bwd;
 pub mod strided;
+pub mod swiglu;
 pub mod vision;
 
 use std::collections::HashMap;
@@ -103,6 +104,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         rng::DEFS,
         softmax_bwd::DEFS,
         strided::DEFS,
+        swiglu::DEFS,
         vision::DEFS,
     ]
     .into_iter()

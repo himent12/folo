@@ -354,6 +354,49 @@ impl Backend for GpuBackend {
     ) -> Result<[Option<Storage>; 5]> {
         self.run_group_norm_film_act_bwd(x, grad, num_groups, w, b, fs, fb, stats, act, need)
     }
+    fn layer_norm_adaln(
+        &self,
+        x: View<'_>,
+        w: Option<View<'_>>,
+        b: Option<View<'_>>,
+        sc: Option<View<'_>>,
+        sh: Option<View<'_>>,
+        eps: f32,
+    ) -> Result<(Storage, Storage)> {
+        self.run_layer_norm_adaln_fwd(x, w, b, sc, sh, eps)
+    }
+    fn layer_norm_adaln_backward(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        w: Option<View<'_>>,
+        b: Option<View<'_>>,
+        sc: Option<View<'_>>,
+        sh: Option<View<'_>>,
+        stats: View<'_>,
+        need: [bool; 5],
+    ) -> Result<[Option<Storage>; 5]> {
+        self.run_layer_norm_adaln_bwd(x, grad, w, b, sc, sh, stats, need)
+    }
+    fn swiglu(&self, gate: View<'_>, up: View<'_>) -> Result<Storage> {
+        self.run_swiglu_fwd(gate, up)
+    }
+    fn swiglu_backward(
+        &self,
+        gate: View<'_>,
+        up: View<'_>,
+        grad: View<'_>,
+        need_gate: bool,
+        need_up: bool,
+    ) -> Result<(Option<Storage>, Option<Storage>)> {
+        self.run_swiglu_bwd(gate, up, grad, need_gate, need_up)
+    }
+    fn swiglu_split(&self, gate_up: View<'_>) -> Result<Storage> {
+        self.run_swiglu_split_fwd(gate_up)
+    }
+    fn swiglu_split_backward(&self, gate_up: View<'_>, grad: View<'_>) -> Result<Storage> {
+        self.run_swiglu_split_bwd(gate_up, grad)
+    }
 
     fn matmul(&self, a: View<'_>, b: View<'_>) -> Result<Storage> {
         let r = a.layout.rank();

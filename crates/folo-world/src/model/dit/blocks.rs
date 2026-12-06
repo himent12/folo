@@ -58,10 +58,7 @@ impl SwiGluFfn {
             )));
         }
         let proj = self.w_gate_up.forward(x)?;
-        let last = proj.rank() - 1;
-        let gate = proj.narrow(last, 0, self.hidden_dim)?;
-        let up = proj.narrow(last, self.hidden_dim, self.hidden_dim)?;
-        let h = gate.silu()?.mul(&up)?;
+        let h = proj.swiglu_split()?;
         Ok(self.w_down.forward(&h)?)
     }
 }
@@ -137,14 +134,12 @@ impl DiTBlock {
         }
         let m = self.adaln.forward(cond)?;
 
-        let h_msa = self.norm1.forward(x)?;
-        let h_msa = AdaLNZero::modulate(&h_msa, &m.shift_msa, &m.scale_msa)?;
+        let h_msa = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
         let attn_out = self.attn.forward_with(&h_msa, None, Some((rope2d, grid_h, grid_w)), None, None)?;
         let attn_gated = AdaLNZero::gate(&attn_out, &m.gate_msa)?;
         let x = match_dtype(x, attn_gated.dtype())?.add(&attn_gated)?;
 
-        let h_mlp = self.norm2.forward(&x)?;
-        let h_mlp = AdaLNZero::modulate(&h_mlp, &m.shift_mlp, &m.scale_mlp)?;
+        let h_mlp = self.norm2.forward_adaln(&x, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
         let ffn_out = self.ffn.forward(&h_mlp)?;
         let ffn_gated = AdaLNZero::gate(&ffn_out, &m.gate_mlp)?;
         let x = match_dtype(&x, ffn_gated.dtype())?.add(&ffn_gated)?;

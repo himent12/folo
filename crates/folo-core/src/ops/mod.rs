@@ -9,6 +9,7 @@ mod nn;
 mod norm;
 mod overload;
 mod reduce;
+mod swiglu;
 mod view;
 mod vision;
 
