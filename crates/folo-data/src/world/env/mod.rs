@@ -1,8 +1,13 @@
-//! Deterministic, IEEE-exact (zero-`libm`) synthetic world environments: `arena`, `breakout`, and `drive`.
+//! Deterministic, IEEE-exact (zero-`libm`) synthetic world environments: core suite (`arena`, `breakout`, `drive`)
+//! and 2D arcade game suite (`pong`, `snake`, `shooter`, `pacman`).
 
 pub mod arena;
 pub mod breakout;
 pub mod drive;
+pub mod pacman;
+pub mod pong;
+pub mod shooter;
+pub mod snake;
 
 use crate::error::{DataError, Result};
 use crate::image::Image;
@@ -10,8 +15,14 @@ use crate::synthetic::raster::Canvas;
 use crate::world::types::{Action, ActionSpace, StepInfo, StepOut};
 use serde::{Deserialize, Serialize};
 
-/// Supported built-in synthetic world environment names.
+/// Core benchmark built-in synthetic world environment names.
 pub const ENV_NAMES: [&str; 3] = ["arena", "breakout", "drive"];
+
+/// Built-in 2D arcade game world environment names.
+pub const ARCADE_ENV_NAMES: [&str; 4] = ["pong", "snake", "shooter", "pacman"];
+
+/// All built-in synthetic world environment names (core + 2D arcade suite).
+pub const ALL_ENV_NAMES: [&str; 7] = ["arena", "breakout", "drive", "pong", "snake", "shooter", "pacman"];
 
 /// Shared configuration for built-in synthetic world environments.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,16 +93,20 @@ pub trait Environment: Send {
     fn clone_box(&self) -> Box<dyn Environment>;
 }
 
-/// Instantiates a built-in synthetic environment by name (`"arena"`, `"breakout"`, or `"drive"`).
+/// Instantiates a built-in synthetic environment by name (any entry in [`ALL_ENV_NAMES`]).
 pub fn create_env(name: &str, cfg: EnvConfig) -> Result<Box<dyn Environment>> {
     cfg.validate()?;
     match name.to_ascii_lowercase().as_str() {
         "arena" => Ok(Box::new(arena::ArenaEnv::new(cfg))),
         "breakout" => Ok(Box::new(breakout::BreakoutEnv::new(cfg))),
         "drive" => Ok(Box::new(drive::DriveEnv::new(cfg))),
+        "pong" => Ok(Box::new(pong::PongEnv::new(cfg))),
+        "snake" => Ok(Box::new(snake::SnakeEnv::new(cfg))),
+        "shooter" => Ok(Box::new(shooter::ShooterEnv::new(cfg))),
+        "pacman" => Ok(Box::new(pacman::PacmanEnv::new(cfg))),
         _ => Err(DataError::Config(format!(
             "unknown world environment {name:?}; available: {}",
-            ENV_NAMES.join(", ")
+            ALL_ENV_NAMES.join(", ")
         ))),
     }
 }
@@ -121,4 +136,22 @@ pub(crate) fn fill_canvas_rect(
 #[inline]
 pub(crate) fn rgb_f32(c: [u8; 3]) -> [f32; 3] {
     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+}
+
+/// Axis-aligned rectangle primitive `[x0, x1] x [y0, y1]`.
+#[inline]
+pub(crate) fn rect_prim(x0: f32, y0: f32, x1: f32, y1: f32) -> crate::synthetic::raster::Prim {
+    crate::synthetic::raster::Prim::Poly(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+}
+
+/// Standard shaded paint for arcade entities.
+#[inline]
+pub(crate) fn entity_paint(c: [u8; 3], shade: f32) -> crate::synthetic::raster::Paint {
+    crate::synthetic::raster::Paint { color: rgb_f32(c), shade, shadow: ([0.6, 0.6], 0.15), rim: shade }
+}
+
+/// Flat unshaded paint for HUD accents, bullets, pellets, and eyes.
+#[inline]
+pub(crate) fn flat_paint(color: [f32; 3]) -> crate::synthetic::raster::Paint {
+    crate::synthetic::raster::Paint { color, shade: 0.0, shadow: ([0.0, 0.0], 0.0), rim: 0.0 }
 }
