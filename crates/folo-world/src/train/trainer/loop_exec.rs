@@ -398,6 +398,7 @@ impl WorldTrainer {
             counterfactual_horizon: self.cfg.eval_horizon.min(4),
             entity_color_tol: 36,
             seed: self.cfg.seed ^ 0xE7A2,
+            ..WorldEvalConfig::default()
         };
         if let Some(ref vae) = self.vae {
             let eval_vae = vae.clone_weights()?;

@@ -7,11 +7,18 @@ use folo_data::world::{
 use folo_data::{Image, mix_seed};
 
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer, contrasting_action};
+use super::batched::evaluate_dataset_batched;
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
+
+pub(super) struct QualifiedEpisode {
+    pub ep: usize,
+    pub expected_trans: usize,
+    pub trans: EpisodeTransitions,
+}
 
 pub(super) fn evaluate_dataset<W: WorldModel>(
     engine: &mut RolloutEngine<W>,
@@ -32,6 +39,52 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
             "evaluate_dataset: dataset action config {ds_act:?} does not match model {:?}",
             engine.model().config().action
         )));
+    }
+
+    if cfg.eval_batch_size > 1 {
+        let mut qualifying = Vec::with_capacity(cfg.max_episodes.min(ds.len()));
+        for ep in 0..ds.len() {
+            if qualifying.len() >= cfg.max_episodes {
+                break;
+            }
+            let n = ds.episode_len(ep);
+            if n < ctx_len + h_steps {
+                continue;
+            }
+            let trans = ds.get_transitions(ep)?;
+            let expected_trans = n - 1;
+            validate_episode_transitions(
+                ep,
+                ds.episode_id(ep),
+                expected_trans,
+                space,
+                &trans,
+                ds.has_rewards(),
+                ds.has_dones(),
+            )?;
+            qualifying.push(QualifiedEpisode { ep, expected_trans, trans });
+        }
+        if qualifying.is_empty() {
+            return Err(WorldError::Invalid(format!(
+                "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
+            )));
+        }
+        if qualifying.len() > 1 {
+            let out = evaluate_dataset_batched(engine.model(), engine.plans_enabled(), ds, &qualifying, cfg)?;
+            let acs_acc =
+                if out.acs_pairs > 0 { (out.acs_acc_hits as f64 / out.acs_pairs as f64) as f32 } else { 0.0 };
+            let acs_div =
+                if out.acs_pairs > 0 { (out.acs_div_sum / out.acs_pairs as f64) as f32 } else { 0.0 };
+            let (step_ms, fps) = out.timer.summary();
+            let report = out.acc.finish_report(acs_acc, acs_div, step_ms, fps, &out.reward_acc);
+            return Ok(WorldEvalResult {
+                report,
+                episodes_evaluated: qualifying.len(),
+                mean_centroid_err_px: None,
+                entity_presence_recall: None,
+                mean_motion_delta_error: out.acc.mean_motion_delta_error() as f32,
+            });
+        }
     }
 
     let mut acc = HorizonAccum::new(h_steps);
@@ -260,7 +313,7 @@ fn validate_episode_transitions(
     Ok(())
 }
 
-fn extract_action(trans: &EpisodeTransitions, space: &ActionSpace, idx: usize) -> Action {
+pub(super) fn extract_action(trans: &EpisodeTransitions, space: &ActionSpace, idx: usize) -> Action {
     match space {
         ActionSpace::Discrete { .. } => Action::Discrete(trans.actions_discrete[idx]),
         ActionSpace::Continuous { dim, .. } => {
@@ -269,7 +322,7 @@ fn extract_action(trans: &EpisodeTransitions, space: &ActionSpace, idx: usize) -
     }
 }
 
-fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+pub(super) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     if [img.width, img.height] == target_size {
         img
     } else {

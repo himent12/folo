@@ -897,6 +897,7 @@ fn eval_with_engine<W: folo_world::WorldModel>(
             counterfactual_horizon: horizon.min(4),
             entity_color_tol: 36,
             seed: req.seed,
+            ..WorldEvalConfig::default()
         };
         WorldEvaluator::evaluate_dataset(engine, split_ds, &eval_cfg).map_err(world_error)
     } else if let Some(env_name) = matching_builtin_env(&meta.model.action) {
@@ -910,6 +911,7 @@ fn eval_with_engine<W: folo_world::WorldModel>(
             counterfactual_horizon: horizon.min(4),
             entity_color_tol: 36,
             seed: req.seed,
+            ..WorldEvalConfig::default()
         };
         let env_cfg = EnvConfig {
             resolution: meta.model.image_size,

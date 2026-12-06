@@ -2,6 +2,7 @@
 //! held-out [`folo_data::world::WorldDataset`] splits.
 
 mod accum;
+mod batched;
 mod dataset;
 mod env;
 
@@ -16,6 +17,13 @@ use crate::sampler::SampleConfig;
 
 /// Finite upper cap (dB) applied to exact-match PSNR (matching `folo_bench::world::MAX_PSNR_DB`).
 pub const MAX_EVAL_PSNR_DB: f64 = 100.0;
+
+/// Default number of episodes/windows evaluated in parallel via [`crate::BatchedRolloutEngine`].
+pub const DEFAULT_EVAL_BATCH_SIZE: usize = 4;
+
+fn default_eval_batch_size() -> usize {
+    DEFAULT_EVAL_BATCH_SIZE
+}
 
 /// Configuration for [`WorldEvaluator`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +43,13 @@ pub struct WorldEvalConfig {
     pub entity_color_tol: u8,
     /// Deterministic evaluation seed.
     pub seed: u64,
+    /// Number of episodes/windows evaluated in parallel via [`crate::BatchedRolloutEngine`] (`>= 1`).
+    ///
+    /// `1` runs the single-stream [`RolloutEngine`] reference path; values `> 1` batch multi-episode
+    /// rollouts, terminal-aligned probes, and counterfactual ACS pairs while preserving exact
+    /// per-episode and per-pair Philox noise parity.
+    #[serde(default = "default_eval_batch_size")]
+    pub eval_batch_size: usize,
 }
 
 impl Default for WorldEvalConfig {
@@ -47,11 +62,18 @@ impl Default for WorldEvalConfig {
             counterfactual_horizon: 4,
             entity_color_tol: 36,
             seed: 42,
+            eval_batch_size: DEFAULT_EVAL_BATCH_SIZE,
         }
     }
 }
 
 impl WorldEvalConfig {
+    /// Set [`Self::eval_batch_size`] (`>= 1`) for batched GPU rollout evaluation.
+    pub fn with_eval_batch_size(mut self, eval_batch_size: usize) -> Self {
+        self.eval_batch_size = eval_batch_size;
+        self
+    }
+
     /// Validate evaluation settings.
     pub fn validate(&self) -> Result<()> {
         self.sample.validate()?;
@@ -65,6 +87,9 @@ impl WorldEvalConfig {
             return Err(WorldError::Invalid(
                 "WorldEvalConfig::counterfactual_horizon must be >= 1 when counterfactual_pairs > 0".into(),
             ));
+        }
+        if self.eval_batch_size == 0 {
+            return Err(WorldError::Invalid("WorldEvalConfig::eval_batch_size must be >= 1".into()));
         }
         Ok(())
     }

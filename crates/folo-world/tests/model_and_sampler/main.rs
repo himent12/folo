@@ -480,6 +480,7 @@ fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot
             counterfactual_horizon: 1,
             entity_color_tol: 36,
             seed: 7,
+            ..folo_world::WorldEvalConfig::default()
         };
         let res = folo_world::WorldEvaluator::evaluate_dataset(&mut nf_engine, &black_ds, &eval_cfg).unwrap();
         assert!(

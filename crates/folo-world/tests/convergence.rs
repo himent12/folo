@@ -179,6 +179,7 @@ fn cpu_arena_32_convergence_gate() {
         counterfactual_horizon: 2,
         entity_color_tol: 36,
         seed: 42,
+        ..WorldEvalConfig::default()
     };
     let env_cfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 32, continuous: Some(false) };
     let eval_res = WorldEvaluator::evaluate_env(&mut trained_engine, "arena", env_cfg, &ev_cfg).unwrap();

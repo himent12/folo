@@ -57,6 +57,7 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         counterfactual_horizon: args.horizon.min(4),
         entity_color_tol: 36,
         seed: args.seed,
+        ..WorldEvalConfig::default()
     };
 
     let t0 = Instant::now();

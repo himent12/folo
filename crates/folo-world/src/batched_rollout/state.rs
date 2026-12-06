@@ -262,6 +262,118 @@ impl BatchedRolloutStep {
         Ok(images)
     }
 
+    /// Download and convert all `B` decoded RGB frames in a single CPU transfer (plus one transfer
+    /// for `raw_latents` to catch pre-clamp non-finites), returning `(all_finite, image)` per
+    /// branch.
+    ///
+    /// When `all_finite == false`, `image` still holds the `neg_one_to_u8`-clamped fallback frame
+    /// (matching [`crate::RolloutStep::frame_image_checked`] + [`crate::RolloutStep::frame_image`]).
+    pub(crate) fn frame_images_checked(&self) -> Result<Vec<(bool, Image)>> {
+        let Some(ref frames) = self.frames else {
+            return Err(WorldError::Invalid(
+                "BatchedRolloutStep::frame_images_checked: frames were not decoded for this step".into(),
+            ));
+        };
+        let (b, c, h, w) = frames.dims4().map_err(|_| {
+            WorldError::Invalid(format!(
+                "BatchedRolloutStep::frame_images_checked: expected [B, 3, H, W], got {:?}",
+                frames.dims()
+            ))
+        })?;
+        if b == 0 || c != 3 || h == 0 || w == 0 {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::frame_images_checked: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
+            )));
+        }
+        let raw_b = self.raw_latents.dims().first().copied().unwrap_or(0);
+        if raw_b != b || self.raw_latents.numel() == 0 || !self.raw_latents.numel().is_multiple_of(b) {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::frame_images_checked: raw_latents shape {:?} incompatible with batch {b}",
+                self.raw_latents.dims()
+            )));
+        }
+        let frame_vals = if frames.dtype() == DType::F32 {
+            frames.to_vec::<f32>()?
+        } else {
+            frames.to_dtype(DType::F32)?.to_vec::<f32>()?
+        };
+        let aliased = self.raw_latents.id() == frames.id();
+        let raw_finite: Vec<bool> = if aliased {
+            vec![true; b]
+        } else {
+            let raw_vals = if self.raw_latents.dtype() == DType::F32 {
+                self.raw_latents.to_vec::<f32>()?
+            } else {
+                self.raw_latents.to_dtype(DType::F32)?.to_vec::<f32>()?
+            };
+            let raw_stride = raw_vals.len() / b;
+            raw_vals
+                .chunks_exact(raw_stride)
+                .map(|raw_chunk| raw_chunk.iter().all(|v| v.is_finite()))
+                .collect()
+        };
+        let plane = h * w;
+        let stride = 3 * plane;
+        let mut out = Vec::with_capacity(b);
+        for (raw_ok, chunk) in raw_finite.into_iter().zip(frame_vals.chunks_exact(stride)) {
+            let mut finite = raw_ok;
+            let (r, rest) = chunk.split_at(plane);
+            let (g, bl) = rest.split_at(plane);
+            let mut rgb = vec![0u8; stride];
+            for i in 0..plane {
+                let (rv, gv, bv) = (r[i], g[i], bl[i]);
+                if finite && (!rv.is_finite() || !gv.is_finite() || !bv.is_finite()) {
+                    finite = false;
+                }
+                rgb[i * 3] = neg_one_to_u8(rv);
+                rgb[i * 3 + 1] = neg_one_to_u8(gv);
+                rgb[i * 3 + 2] = neg_one_to_u8(bv);
+            }
+            out.push((finite, Image { width: w as u32, height: h as u32, data: rgb }));
+        }
+        Ok(out)
+    }
+
+    /// Download and invert symlog reward scalars for all `B` branches in a single CPU transfer,
+    /// preserving non-finite values so evaluators can invalidate `reward_mae` per active branch
+    /// (matching [`crate::RolloutStep::reward`]) instead of aborting on an inactive/diverged slot.
+    pub(crate) fn rewards_raw(&self) -> Result<Option<Vec<f32>>> {
+        let Some(ref t) = self.reward_tensor else {
+            return Ok(None);
+        };
+        let b = self.batch_size();
+        if b == 0 || (t.dims() != [b, 1] && t.dims() != [b]) {
+            return Err(WorldError::Invalid(format!(
+                "BatchedRolloutStep::rewards_raw: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
+                t.dims()
+            )));
+        }
+        let vals = if t.dtype() == DType::F32 {
+            t.to_vec::<f32>()?
+        } else {
+            t.to_dtype(DType::F32)?.to_vec::<f32>()?
+        };
+        Ok(Some(vals.into_iter().map(symexp_f32).collect()))
+    }
+
+    /// Download 2-class done logits for all `B` branches in a single CPU transfer and decode each
+    /// branch with evaluator semantics (`None` on indeterminate `NaN` / matching-sign infinities,
+    /// `Some(DoneFlag)` otherwise, matching [`crate::RolloutStep::done_checked`]).
+    pub(crate) fn dones_checked(&self) -> Result<Option<Vec<Option<DoneFlag>>>> {
+        let Some(vals) = self.download_done_logits("dones_checked")? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(vals.len() / 2);
+        for &[running, done] in vals.as_chunks::<2>().0 {
+            if (f64::from(done) - f64::from(running)).is_nan() {
+                out.push(None);
+            } else {
+                out.push(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }));
+            }
+        }
+        Ok(Some(out))
+    }
+
     fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> {
         let Some(ref t) = self.done_logits else {
             return Ok(None);
