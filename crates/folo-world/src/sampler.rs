@@ -144,7 +144,12 @@ pub struct SampleConfig {
     /// rescaling). Active only when [`Self::uses_cfg`] is `true`.
     pub cfg_rescale: f32,
     /// When `true`, initialize the ODE at `z0 = 0` instead of Gaussian noise (`N(0, I)`), yielding
-    /// deterministic conditional-mean rollouts with zero stochastic grain (default `false`).
+    /// a seed-independent deterministic ODE trajectory (default `false`).
+    ///
+    /// Honored by [`sample_next_frame`], [`sample_next_frame_with_memory`] (which leave `rng`
+    /// untouched), [`crate::RolloutEngine`], and [`crate::BatchedRolloutEngine`] (whose per-step
+    /// `rng_counter` still advances monotonically). Caller-supplied-noise APIs
+    /// ([`sample_next_frame_from_noise*`]) always integrate from the caller's `z0`.
     pub deterministic_init: bool,
 }
 
@@ -321,7 +326,9 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
 
     let device = z0.device();
     let dtype = z0.dtype();
-    let tau = Tensor::full_with([b], cfg.context_noise_level as f64, dtype, device)?;
+    // Normalize signed `-0.0` to `+0.0` so eager execution matches canonical `ForwardPlans` keys.
+    let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
+    let tau = Tensor::full_with([b], tau_val as f64, dtype, device)?;
     let null_action = if cfg.uses_cfg() {
         Some(make_null_action(&model.config().action, b, action, dtype, device)?)
     } else {
@@ -493,31 +500,41 @@ fn eval_velocity<W: WorldModel + ?Sized>(
     cfg_rescale: f32,
 ) -> Result<VelocityOutput> {
     let mut cond = model.predict_velocity_with_memory(x, context, t, tau, action, memory)?;
-    if cond.velocity.dtype() != x.dtype() {
-        cond.velocity = cond.velocity.to_dtype(x.dtype())?;
-    }
     let Some(null_act) = null_action else {
+        if cond.velocity.dtype() != x.dtype() {
+            cond.velocity = cond.velocity.to_dtype(x.dtype())?;
+        }
         return Ok(cond);
     };
-    let mut uncond = model.predict_velocity_with_memory(x, context, t, tau, null_act, memory)?;
-    if uncond.velocity.dtype() != x.dtype() {
-        uncond.velocity = uncond.velocity.to_dtype(x.dtype())?;
-    }
-    let guided = uncond.velocity.add(&cond.velocity.sub(&uncond.velocity)?.mul_scalar(cfg_scale)?)?;
+    let uncond = model.predict_velocity_with_memory(x, context, t, tau, null_act, memory)?;
     let velocity = if cfg_rescale > 0.0 {
         // Lin et al. (2024) per-sample CFG variance rescaling in F32 with zero host sync.
+        // Promote before forming the guided velocity so F16 guidance cannot overflow before
+        // rescaling brings the magnitude back into range.
         let cond_f32 = if cond.velocity.dtype() == DType::F32 {
             cond.velocity
         } else {
             cond.velocity.to_dtype(DType::F32)?
         };
-        let guided_f32 = if guided.dtype() == DType::F32 { guided } else { guided.to_dtype(DType::F32)? };
-        let std_cond = cond_f32.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
-        let std_cfg = guided_f32.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
+        let uncond_f32 = if uncond.velocity.dtype() == DType::F32 {
+            uncond.velocity
+        } else {
+            uncond.velocity.to_dtype(DType::F32)?
+        };
+        let guided_f32 = uncond_f32.add(&cond_f32.sub(&uncond_f32)?.mul_scalar(cfg_scale)?)?;
+        // Anchor each sample to its first element before variance reduction so exactly constant
+        // fields reduce to 0.0 without F32 summation roundoff crossing the epsilon threshold.
+        let anchor_cond = cond_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
+        let anchor_cfg = guided_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
+        let std_cond =
+            cond_f32.sub(&anchor_cond)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
+        let std_cfg =
+            guided_f32.sub(&anchor_cfg)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
         let eps = Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, x.device())?;
+        let one = Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, x.device())?;
         let has_var = std_cfg.gt(&eps)?;
         let raw_factor = std_cond.div(&std_cfg.maximum_scalar(1e-6)?)?;
-        let factor = has_var.mul(&raw_factor)?.add(&has_var.rsub_scalar(1.0)?)?;
+        let factor = has_var.where_cond(&raw_factor, &one)?;
         let rescaled = guided_f32.mul(&factor)?;
         let blended = if cfg_rescale == 1.0 {
             rescaled
@@ -526,7 +543,17 @@ fn eval_velocity<W: WorldModel + ?Sized>(
         };
         if blended.dtype() == x.dtype() { blended } else { blended.to_dtype(x.dtype())? }
     } else {
-        guided
+        let cond_v = if cond.velocity.dtype() == x.dtype() {
+            cond.velocity
+        } else {
+            cond.velocity.to_dtype(x.dtype())?
+        };
+        let uncond_v = if uncond.velocity.dtype() == x.dtype() {
+            uncond.velocity
+        } else {
+            uncond.velocity.to_dtype(x.dtype())?
+        };
+        uncond_v.add(&cond_v.sub(&uncond_v)?.mul_scalar(cfg_scale)?)?
     };
     Ok(VelocityOutput {
         velocity,

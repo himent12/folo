@@ -242,7 +242,8 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   `phi * v_rescaled + (1 - phi) * v_cfg`) to prevent over-saturation at high CFG scales.
 - **Deterministic zero-noise init:** Setting `SampleConfig::deterministic_init = true` (default `false`)
   starts the ODE at `z0 = 0` instead of Gaussian noise `N(0, I)` (leaving the RNG stream untouched in
-  `sample_next_frame*` and yielding seed-invariant conditional-mean rollouts).
+  `sample_next_frame*` and yielding seed-independent deterministic ODE trajectories in `RolloutEngine` and
+  `BatchedRolloutEngine`, while caller-supplied `sample_next_frame_from_noise*` always honors `z0`).
 - **Zero-upload GPU execution (discrete actions):** Timesteps `t_k`, context noise `tau`, and CFG null
   actions are created with on-device `Tensor::full_with` / `Tensor::zeros_with`, initial noise `z0` is
   generated on-device via Philox `Tensor::randn_on` (or `Tensor::zeros_with` when `deterministic_init = true`),

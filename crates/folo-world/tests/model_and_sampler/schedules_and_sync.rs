@@ -339,6 +339,103 @@ fn cfg_rescale_numerical_accuracy_validation_and_zero_variance_safety() {
     no_cfg_sc.clamp_output = false;
     let out_nocfg = sample_next_frame_from_noise(&model, &ctx, &act, &z0, &no_cfg_sc).unwrap();
     assert_eq!(cpu_bits(&out_nocfg.frame), cpu_bits(&v_cond));
+
+    // 6. R1 regression: F16 guidance on GPU must widen to F32 before forming
+    //    `v_uncond + s*(v_cond - v_uncond)` so large cfg_scale cannot overflow F16 (max 65504)
+    //    before cfg_rescale scales it back down.
+    let f16_act_cpu = Tensor::from_slice(&[1u32], [1]).unwrap();
+    if let Some(dev) = gpu() {
+        let mut alt_vals = vec![0.0f32; 3 * 4 * 4];
+        for (i, v) in alt_vals.iter_mut().enumerate() {
+            *v = if i % 2 == 0 { 1000.0 } else { -1000.0 };
+        }
+        let f16_v_cond = Tensor::from_slice(&alt_vals, [1, 3, 4, 4])
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let f16_v_uncond = Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap();
+        let f16_model = AnalyticCfgModel { cfg: m_cfg.clone(), v_cond: f16_v_cond, v_uncond: f16_v_uncond };
+        let f16_ctx = Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap();
+        let f16_z0 = Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap();
+        let f16_act = f16_act_cpu.to_device(dev).unwrap();
+        let mut f16_sc = SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(100.0).with_cfg_rescale(1.0);
+        f16_sc.clamp_output = false;
+        let out_f16 = sample_next_frame_from_noise(&f16_model, &f16_ctx, &f16_act, &f16_z0, &f16_sc).unwrap();
+        assert_eq!(out_f16.frame.dtype(), DType::F16);
+        let f16_got = out_f16
+            .frame
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(f16_got.iter().all(|v| v.is_finite()), "F16 rescaled CFG must not overflow: {f16_got:?}");
+        assert_close(&f16_got, &alt_vals, 1.0, "F16 high-CFG rescaled velocity");
+    }
+
+    // 7. R1 regression: exactly constant [1, 3, 32, 32] field filled with 0.882f32 must reduce to
+    //    exact zero std after anchoring rather than triggering F32 reduction roundoff (~2.44e-6).
+    let const32_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        1,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    );
+    let const32_model = AnalyticCfgModel {
+        cfg: const32_cfg,
+        v_cond: Tensor::zeros([1, 3, 32, 32]),
+        v_uncond: Tensor::full([1, 3, 32, 32], -0.882),
+    };
+    let mut c32_sc = SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(2.0).with_cfg_rescale(1.0);
+    c32_sc.clamp_output = false;
+    let out_c32 = sample_next_frame_from_noise(
+        &const32_model,
+        &Tensor::zeros([1, 3, 32, 32]),
+        &f16_act_cpu,
+        &Tensor::zeros([1, 3, 32, 32]),
+        &c32_sc,
+    )
+    .unwrap();
+    assert_close(&cpu_f32s(&out_c32.frame), &vec![0.882; 3 * 32 * 32], 1e-6, "0.882 constant 32x32 field");
+
+    // 8. R1 regression: signed `-0.0` context_noise_level is normalized to `+0.0` in `tau`.
+    struct TauCaptureModel {
+        cfg: WorldModelConfig,
+        tau_bits: Mutex<Option<u32>>,
+    }
+    impl Module for TauCaptureModel {}
+    impl WorldModel for TauCaptureModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            _context: &Tensor,
+            _t: &Tensor,
+            tau: &Tensor,
+            _action: &Tensor,
+        ) -> folo_world::Result<VelocityOutput> {
+            *self.tau_bits.lock().unwrap() = Some(tau.to_vec::<f32>()?[0].to_bits());
+            Ok(VelocityOutput {
+                velocity: Tensor::zeros_like(x_t)?,
+                reward: None,
+                done_logits: None,
+                memory_out: None,
+            })
+        }
+    }
+    let tau_cap = TauCaptureModel { cfg: m_cfg, tau_bits: Default::default() };
+    let neg_zero_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(-0.0);
+    sample_next_frame_from_noise(&tau_cap, &ctx, &act, &z0, &neg_zero_cfg).unwrap();
+    assert_eq!(
+        *tau_cap.tau_bits.lock().unwrap(),
+        Some(0.0f32.to_bits()),
+        "context_noise_level=-0.0 must normalize tau tensor to +0.0"
+    );
 }
 
 #[test]
@@ -633,6 +730,52 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
         } else {
             assert_eq!(Some(got_2d_i64), cpu_ref_2d_i64, "GPU vs CPU [B, L] I64 CFG dropout mismatch");
         }
+
+        // (e) Genuinely strided (transposed) discrete action [B, L] & strided done_target, plus [B, 1]
+        //     discrete action when context_len > 1, and positive cfg_drop_prob that selects zero rows.
+        let act_col_major = Tensor::from_slice(&[0u32, 3, 1, 4, 1, 4, 2, 0, 2, 0, 3, 1], [ctx_len, batch])
+            .unwrap()
+            .to_device(dev)
+            .unwrap();
+        let act_strided = act_col_major.transpose(0, 1).unwrap();
+        let done_mat =
+            Tensor::from_slice(&[9u8, 0, 7, 1, 8, 2, 6, 0], [batch, 2]).unwrap().to_device(dev).unwrap();
+        let done_strided = done_mat.narrow(1, 1, 1).unwrap();
+        let loss_strided = obj_partial
+            .compute_loss(&cap_model, &x1, &ctx, &act_strided, None, Some(&done_strided), &mut Rng::seed(777))
+            .unwrap();
+        assert_eq!(
+            Some(cap_model.captured_u32.lock().unwrap().clone()),
+            cpu_ref_2d_u32,
+            "{dev:?} strided [B, L] U32 CFG dropout mismatch"
+        );
+        assert!(
+            (loss_strided.done - expected_done_ce).abs() < 1e-5,
+            "{dev:?} strided U8 done CE mismatch: {}",
+            loss_strided.done
+        );
+
+        let act_b1 = Tensor::from_slice(&[0u32, 1, 2, 3], [batch, 1]).unwrap().to_device(dev).unwrap();
+        obj_partial.compute_loss(&cap_model, &x1, &ctx, &act_b1, None, None, &mut Rng::seed(777)).unwrap();
+        assert_eq!(
+            Some(cap_model.captured_u32.lock().unwrap().clone()),
+            cpu_ref_1d_u32,
+            "{dev:?} [B, 1] U32 CFG dropout mismatch"
+        );
+
+        let obj_nodrop = FlowObjective::new(FlowObjectiveConfig {
+            t_zero_prob: 1.0,
+            cfg_drop_prob: 1e-6,
+            context_noise_prob: 0.0,
+            ..FlowObjectiveConfig::default()
+        })
+        .unwrap();
+        obj_nodrop.compute_loss(&cap_model, &x1, &ctx, &act_1d_u32, None, None, &mut Rng::seed(777)).unwrap();
+        assert_eq!(
+            cap_model.captured_u32.lock().unwrap().as_slice(),
+            &[0u32, 1, 2, 3],
+            "{dev:?} positive cfg_drop_prob with zero rows dropped must preserve actions"
+        );
     }
 }
 
@@ -744,5 +887,41 @@ fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
         "expected BatchedRolloutEngine ForwardPlans replay (replays={}, refusal={:?})",
         gpu_beng.plan_replays(),
         gpu_beng.plan_refusal()
+    );
+
+    // Switching shift parameter, cfg_rescale, and deterministic_init (which flips `tile_z0` under
+    // BatchedNoiseMode::Shared) on the same BatchedRolloutEngine must not collide with cached plans.
+    gpu_beng.set_noise_mode(BatchedNoiseMode::Shared);
+    let bsnap = gpu_beng.fork_state();
+    let bpair = [Action::Discrete(1), Action::Discrete(2)];
+    let b_base = gpu_beng.step_batch_with_config(&bpair, &cfg_shifted_rescaled).unwrap();
+
+    gpu_beng.restore_state(bsnap.clone()).unwrap();
+    let b_shift15 = gpu_beng
+        .step_batch_with_config(&bpair, &cfg_shifted_rescaled.with_schedule(TimeSchedule::Shifted(1.5)))
+        .unwrap();
+    assert_ne!(
+        cpu_bits(b_base.frames.as_ref().unwrap()),
+        cpu_bits(b_shift15.frames.as_ref().unwrap()),
+        "BatchedRolloutEngine Shifted(1.5) must not collide with Shifted(3.0)"
+    );
+
+    gpu_beng.restore_state(bsnap.clone()).unwrap();
+    let b_no_rescale =
+        gpu_beng.step_batch_with_config(&bpair, &cfg_shifted_rescaled.with_cfg_rescale(0.0)).unwrap();
+    assert_ne!(
+        cpu_bits(b_base.frames.as_ref().unwrap()),
+        cpu_bits(b_no_rescale.frames.as_ref().unwrap()),
+        "BatchedRolloutEngine cfg_rescale=0.0 must not collide with cfg_rescale=0.7"
+    );
+
+    gpu_beng.restore_state(bsnap).unwrap();
+    let b_stoch = gpu_beng
+        .step_batch_with_config(&bpair, &cfg_shifted_rescaled.with_deterministic_init(false))
+        .unwrap();
+    assert_ne!(
+        cpu_bits(b_base.frames.as_ref().unwrap()),
+        cpu_bits(b_stoch.frames.as_ref().unwrap()),
+        "BatchedRolloutEngine deterministic_init=false (tile_z0=true) must not collide with true"
     );
 }
