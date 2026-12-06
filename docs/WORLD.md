@@ -313,7 +313,13 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   surv_b * done_prob)`, `surv_b *= 1 - done_prob`), `action_repeat >= 1`, optional custom `BranchScorer`
   callbacks/closures (supporting models without reward/done heads or latent-distance shaping), on-device
   `select_branches` pruning in `BeamSearch`, and receding-horizon warm-start shifting (`step t <- step t+1`)
-  across consecutive `plan_from_state` / `plan_from_context_frames` calls.
+  across consecutive `plan_from_state` / `plan_from_context_frames` calls (`plan_from_state` carries
+  recurrent spatial memory forward, while `plan_from_context_frames` initializes memory to zero).
+  `WorldPlanner` compiles cleanly to `wasm32-unknown-unknown` and executes synchronously on native
+  CPU/GPU and `wasm32` CPU tensors; on browser WebGPU (`wasm32` + GPU tensors), blocking GPU→CPU readbacks
+  of `reward_tensor`/`done_logits` are unsupported, so browser WebGPU callers should drive
+  `BatchedRolloutEngine::step_batch_latents` asynchronously with `folo_gpu::download_many_async` and pass
+  decoded slices into `TrajectoryAccumulator::accumulate_values`.
 
 ## `.folo` world format (`TaskKind::World`)
 

@@ -1,6 +1,8 @@
 //! Deterministic unit & integration tests for the `wasm32`-clean GPU MPC Planner Suite
 //! (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`).
 
+mod edge_cases;
+
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_data::Image;

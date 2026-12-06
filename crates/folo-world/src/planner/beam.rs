@@ -14,7 +14,7 @@ use crate::error::Result;
 use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 
-use super::scoring::{BranchScorer, TrajectoryAccumulator};
+use super::scoring::{BranchScorer, TrajectoryAccumulator, checked_f64_to_f32};
 use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32, sample_continuous_perturbation};
 
 /// Persisted warm-start nominal action sequence for continuous beam search.
@@ -191,16 +191,7 @@ fn plan_beam_in_place<'a, W: WorldModel>(
     }
 
     let best = &beams[0];
-    let best_seq = best.actions.clone();
-    let result = PlanResult {
-        best_action: best_seq[0].clone(),
-        action_sequence: best_seq.clone(),
-        expected_return: best.ret as f32,
-        survival_prob: (best.surv as f32).clamp(0.0, 1.0),
-        branches_evaluated,
-        imagined_steps,
-    };
-    Ok((result, BeamWarmStart { nominal: best_seq }))
+    finalize_beam_result(&best.actions, best.ret, best.surv, branches_evaluated, imagined_steps)
 }
 
 /// Chunked Beam Search fallback when `engine.batch_size() < beam_width * branch_factor`.
@@ -311,12 +302,24 @@ fn plan_beam_chunked<'a, W: WorldModel>(
     }
 
     let best = &beams[0];
-    let best_seq = best.actions.clone();
+    finalize_beam_result(&best.actions, best.ret, best.surv, branches_evaluated, imagined_steps)
+}
+
+fn finalize_beam_result(
+    actions: &[Action],
+    ret: f64,
+    surv: f64,
+    branches_evaluated: usize,
+    imagined_steps: usize,
+) -> Result<(PlanResult, BeamWarmStart)> {
+    let expected_return = checked_f64_to_f32(ret, "BeamSearch expected_return")?;
+    let survival_prob = checked_f64_to_f32(surv.clamp(0.0, 1.0), "BeamSearch survival_prob")?;
+    let best_seq = actions.to_vec();
     let result = PlanResult {
         best_action: best_seq[0].clone(),
         action_sequence: best_seq.clone(),
-        expected_return: best.ret as f32,
-        survival_prob: (best.surv as f32).clamp(0.0, 1.0),
+        expected_return,
+        survival_prob,
         branches_evaluated,
         imagined_steps,
     };

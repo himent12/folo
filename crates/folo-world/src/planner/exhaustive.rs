@@ -9,11 +9,11 @@ use crate::batched_rollout::{BatchedRolloutEngine, BatchedRolloutState};
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 
-use super::scoring::{BranchScorer, evaluate_trajectories};
+use super::scoring::{BranchScorer, checked_f64_to_f32, evaluate_trajectories};
 use super::{PlanResult, PlannerConfig, checked_pow_usize};
 
 /// Evaluate all `A^H` discrete action sequences in parallel GPU batches and return the exact
-/// highest-return trajectory (deterministic lexicographic tie-breaking).
+/// highest-return trajectory (full `f64` ranking with deterministic lexicographic tie-breaking).
 pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
     engine: &mut BatchedRolloutEngine<W>,
     root_state: &BatchedRolloutState,
@@ -60,13 +60,16 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
         }
     }
 
+    let expected_return = checked_f64_to_f32(best_return, "Exhaustive expected_return")?;
+    let survival_prob =
+        checked_f64_to_f32(eval.survivals[best_idx].clamp(0.0, 1.0), "Exhaustive survival_prob")?;
     let best_seq = sequences[best_idx].clone();
     let best_action = best_seq[0].clone();
     Ok(PlanResult {
         best_action,
         action_sequence: best_seq,
-        expected_return: eval.returns[best_idx],
-        survival_prob: eval.survivals[best_idx],
+        expected_return,
+        survival_prob,
         branches_evaluated: total_branches,
         imagined_steps: eval.imagined_steps,
     })

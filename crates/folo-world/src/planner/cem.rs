@@ -13,7 +13,7 @@ use crate::batched_rollout::{BatchedRolloutEngine, BatchedRolloutState};
 use crate::error::Result;
 use crate::model::WorldModel;
 
-use super::scoring::{BranchScorer, evaluate_trajectories};
+use super::scoring::{BranchScorer, checked_f64_to_f32, evaluate_trajectories};
 use super::{PlanResult, PlannerConfig, midpoint_f32, sample_categorical};
 
 /// Warm-start distribution state persisted between consecutive CEM planning calls.
@@ -118,8 +118,8 @@ fn plan_cem_discrete<'a, W: WorldModel>(
         _ => vec![vec![uniform; num_actions]; horizon],
     };
 
-    let mut best_return = f32::NEG_INFINITY;
-    let mut best_survival = 1.0f32;
+    let mut best_return = f64::NEG_INFINITY;
+    let mut best_survival = 1.0f64;
     let mut best_seq: Vec<Action> = Vec::new();
     let mut imagined_steps = 0usize;
     let mut branches_evaluated = 0usize;
@@ -150,7 +150,7 @@ fn plan_cem_discrete<'a, W: WorldModel>(
         branches_evaluated = branches_evaluated.saturating_add(num_samples);
 
         let mut order: Vec<usize> = (0..num_samples).collect();
-        order.sort_by(|&a, &b| cmp_desc_f32(eval.returns[a], eval.returns[b]).then_with(|| a.cmp(&b)));
+        order.sort_by(|&a, &b| cmp_desc_f64(eval.returns[a], eval.returns[b]).then_with(|| a.cmp(&b)));
 
         let iter_best = order[0];
         if best_seq.is_empty() || eval.returns[iter_best] > best_return {
@@ -165,11 +165,7 @@ fn plan_cem_discrete<'a, W: WorldModel>(
         // converge.
         let alpha = 1.0 - config.momentum;
         let inv_elites = 1.0 / num_elites as f32;
-        let floor = if iter + 1 < config.iterations {
-            (0.15 / num_actions as f32).min(0.25 * uniform)
-        } else {
-            1e-4 / num_actions as f32
-        };
+        let floor = if iter + 1 < config.iterations { 0.15 * uniform } else { 1e-4 * uniform };
         for t in 0..horizon {
             let mut counts = vec![0.0f32; num_actions];
             for &idx in &order[..num_elites] {
@@ -184,11 +180,13 @@ fn plan_cem_discrete<'a, W: WorldModel>(
         }
     }
 
+    let expected_return = checked_f64_to_f32(best_return, "Cem expected_return")?;
+    let survival_prob = checked_f64_to_f32(best_survival.clamp(0.0, 1.0), "Cem survival_prob")?;
     let result = PlanResult {
         best_action: best_seq[0].clone(),
         action_sequence: best_seq,
-        expected_return: best_return,
-        survival_prob: best_survival,
+        expected_return,
+        survival_prob,
         branches_evaluated,
         imagined_steps,
     };
@@ -221,8 +219,8 @@ fn plan_cem_continuous<'a, W: WorldModel>(
     };
     let mut stds: Vec<Vec<f32>> = vec![vec![config.init_std; dim]; horizon];
 
-    let mut best_return = f32::NEG_INFINITY;
-    let mut best_survival = 1.0f32;
+    let mut best_return = f64::NEG_INFINITY;
+    let mut best_survival = 1.0f64;
     let mut best_seq: Vec<Action> = Vec::new();
     let mut imagined_steps = 0usize;
     let mut branches_evaluated = 0usize;
@@ -237,8 +235,8 @@ fn plan_cem_continuous<'a, W: WorldModel>(
             for t in 0..horizon {
                 let mut vals = Vec::with_capacity(dim);
                 for d in 0..dim {
-                    let v = means[t][d] + stds[t][d] * rng.normal();
-                    vals.push(v.clamp(low[d], high[d]));
+                    let v = f64::from(means[t][d]) + f64::from(stds[t][d]) * f64::from(rng.normal());
+                    vals.push((v as f32).clamp(low[d], high[d]));
                 }
                 seq.push(Action::Continuous(vals));
             }
@@ -257,7 +255,7 @@ fn plan_cem_continuous<'a, W: WorldModel>(
         branches_evaluated = branches_evaluated.saturating_add(num_samples);
 
         let mut order: Vec<usize> = (0..num_samples).collect();
-        order.sort_by(|&a, &b| cmp_desc_f32(eval.returns[a], eval.returns[b]).then_with(|| a.cmp(&b)));
+        order.sort_by(|&a, &b| cmp_desc_f64(eval.returns[a], eval.returns[b]).then_with(|| a.cmp(&b)));
 
         let iter_best = order[0];
         if best_seq.is_empty() || eval.returns[iter_best] > best_return {
@@ -266,8 +264,10 @@ fn plan_cem_continuous<'a, W: WorldModel>(
             best_seq = sequences[iter_best].clone();
         }
 
-        // Refit diagonal Gaussian (mean, std) from top `num_elites` with momentum & bounds clamping.
-        let alpha = 1.0 - config.momentum;
+        // Refit diagonal Gaussian (mean, std) from top `num_elites` in `f64` with momentum, bounds
+        // clamping, and `f32::MAX` cap so extreme bounds never overflow `stds` to `+inf`.
+        let mom = f64::from(config.momentum);
+        let alpha = 1.0 - mom;
         let inv_elites = 1.0 / num_elites as f64;
         for t in 0..horizon {
             let mut e_mean = vec![0.0f64; dim];
@@ -288,19 +288,21 @@ fn plan_cem_continuous<'a, W: WorldModel>(
                 }
             }
             for d in 0..dim {
-                let updated_mean = config.momentum * means[t][d] + alpha * (e_mean[d] as f32);
-                let updated_std = config.momentum * stds[t][d] + alpha * (e_var[d].sqrt() as f32);
-                means[t][d] = updated_mean.clamp(low[d], high[d]);
-                stds[t][d] = updated_std.max(config.min_std);
+                let updated_mean = mom * f64::from(means[t][d]) + alpha * e_mean[d];
+                let updated_std = mom * f64::from(stds[t][d]) + alpha * e_var[d].sqrt();
+                means[t][d] = (updated_mean as f32).clamp(low[d], high[d]);
+                stds[t][d] = updated_std.clamp(f64::from(config.min_std), f64::from(f32::MAX)) as f32;
             }
         }
     }
 
+    let expected_return = checked_f64_to_f32(best_return, "Cem expected_return")?;
+    let survival_prob = checked_f64_to_f32(best_survival.clamp(0.0, 1.0), "Cem survival_prob")?;
     let result = PlanResult {
         best_action: best_seq[0].clone(),
         action_sequence: best_seq,
-        expected_return: best_return,
-        survival_prob: best_survival,
+        expected_return,
+        survival_prob,
         branches_evaluated,
         imagined_steps,
     };
@@ -332,6 +334,6 @@ pub(crate) fn normalize_probs(probs: &mut [f32]) {
 }
 
 #[inline]
-fn cmp_desc_f32(a: f32, b: f32) -> Ordering {
+fn cmp_desc_f64(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }

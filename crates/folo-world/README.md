@@ -38,7 +38,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `tests/gpu.rs` | GPU vs CPU forward/backward & rollout parity, AMP training step, and `ForwardPlans::run_many` multi-step ODE replay |
 | `tests/vae/` | `main.rs`, `trainer.rs`, `sota.rs`: `WorldVae` config/shapes/gradients/`.folo` IO, `VaeUpsample::PixelShuffle` & header validation, SSIM + Laplacian loss finite-diff/flat/NaN checks, CPU `WorldVaeTrainer` convergence, KL warmup + fixed-KL ranking, `latent_scale` calibration, epoch events, `cache_ram` parity, cancellation, `LatentFlowWorldModel` unclamped latent sampling & fork determinism, and GPU latent rollout parity + AMP + `ForwardPlans::run_many` at 64×64 & 256×256 |
 | `tests/batched_rollout/` | `main.rs` & `gpu.rs`: CPU & GPU parity of `BatchedRolloutEngine` vs `B` independent `RolloutEngine` streams (discrete/continuous, stateless/recurrent memory, pixel/`LatentFlowWorldModel`), `step_batch_latents` + `decode_latents_with_config`, O(1) fork/restore & `select_branches`, `rewards`/`done_probs` stability & schema/overflow validation, autocast-safe `reset_broadcast`, tight `branch_state` replays, and `B=1, L=1` / `F16` GPU `ForwardPlans::run_many` replay |
-| `tests/planner.rs` | Config validation, exact survival-weighted return math, discrete & continuous convergence vs random baseline for all 4 planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), chunked vs in-place `select_branches` CRN parity, determinism & warm-start shifting, custom `BranchScorer` + `action_repeat`, and real `FlowWorldModel`/`LatentFlowWorldModel` CPU + GPU `ForwardPlans` end-to-end tests |
+| `tests/planner/` | `main.rs` & `edge_cases.rs`: config validation, exact survival-weighted return math, discrete & continuous convergence vs random baseline for all 4 planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), chunked vs in-place `select_branches` CRN parity, determinism & warm-start shifting, custom `BranchScorer` + `action_repeat`, MPPI multimodal honesty, transactional error recovery, `f64` ranking & overflow guards, padding-lane isolation, noise-sensitive CRN invariance, and real `FlowWorldModel`/`LatentFlowWorldModel` CPU + GPU `ForwardPlans` end-to-end tests |
 | `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (stateless & `memory_channels = 64`; 1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
 | `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE reconstruction PSNR |
 | `benches/batched_rollout.rs` | GPU batched MPC rollout benchmark comparing `BatchedRolloutEngine` (`B = 16`) vs `16×` sequential `RolloutEngine` (`B = 1`) at 64×64 pixel-space and 256×256 latent-space (decoded & latents-only) |
@@ -56,7 +56,7 @@ cargo bench -p folo-world --bench planner
 cargo run --release -p folo-world --example world-arena
 ```
 
-`tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
+`tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/planner/`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading

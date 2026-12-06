@@ -1,7 +1,12 @@
 //! Discounted survival-weighted trajectory scoring, extensible [`BranchScorer`] hook, and shared
 //! chunked batched trajectory evaluation over [`BatchedRolloutEngine`].
 //!
-//! Compiles cleanly to `wasm32-unknown-unknown`.
+//! Compiles cleanly to `wasm32-unknown-unknown`. Note that [`TrajectoryAccumulator::accumulate_step`]
+//! performs synchronous readbacks of `step.reward_tensor` and `step.done_logits` (matching
+//! [`BatchedRolloutStep::rewards`] / [`BatchedRolloutStep::done_probs`]), which work on native
+//! CPU/GPU and `wasm32` CPU tensors; browser WebGPU callers should transfer those tensors
+//! asynchronously via `folo_gpu::download_many_async` and pass the decoded slices to
+//! [`TrajectoryAccumulator::accumulate_values`].
 
 use folo_data::mix_seed;
 use folo_data::world::Action;
@@ -27,7 +32,7 @@ pub struct BranchScoreContext<'a> {
     pub repeat_step: usize,
     /// 0-based global rollout transition index (`horizon_step * action_repeat + repeat_step`).
     pub rollout_step: usize,
-    /// Actions applied on this transition (`actions.len() >= active_branches`).
+    /// Actions applied to the active branches on this transition (`actions.len() == active_branches`).
     pub actions: &'a [Action],
     /// Model-predicted rewards for `0..active_branches` (`0.0` when the model has no reward head).
     pub model_rewards: &'a [f32],
@@ -56,6 +61,17 @@ where
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
         self(ctx)
     }
+}
+
+/// Narrow a finite `f64` scalar to `f32`, returning [`WorldError::Invalid`] if the narrowed value
+/// overflows to `±inf` or is `NaN`.
+#[inline]
+pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> {
+    let f = val as f32;
+    if !f.is_finite() {
+        return Err(WorldError::Invalid(format!("{label} ({val}) is non-finite in f32")));
+    }
+    Ok(f)
 }
 
 /// Accumulates discounted, optionally survival-weighted returns across parallel candidate branches.
@@ -113,7 +129,10 @@ impl TrajectoryAccumulator {
     }
 
     /// Accumulate one rollout step at 0-based `rollout_step` using per-branch `rewards` and
-    /// `done_probs` (each of length `self.len()`).
+    /// `done_probs` (each of length `self.returns.len()`).
+    ///
+    /// Updates are atomic: if any branch has a non-finite input or overflows `f64`, no branch state
+    /// is mutated.
     pub fn accumulate_values(
         &mut self,
         rollout_step: usize,
@@ -129,6 +148,8 @@ impl TrajectoryAccumulator {
             )));
         }
         let gamma_t = self.discount.powf(rollout_step as f64);
+        let mut next_returns = Vec::with_capacity(n);
+        let mut next_survivals = Vec::with_capacity(n);
         for b in 0..n {
             let r = rewards[b];
             let d_raw = done_probs[b];
@@ -150,14 +171,21 @@ impl TrajectoryAccumulator {
                     "TrajectoryAccumulator: branch {b} step {rollout_step} return overflowed to non-finite"
                 )));
             }
-            self.returns[b] = next_ret;
-            self.survivals[b] = (s * (1.0 - d)).clamp(0.0, 1.0);
+            next_returns.push(next_ret);
+            next_survivals.push((s * (1.0 - d)).clamp(0.0, 1.0));
         }
+        self.returns = next_returns;
+        self.survivals = next_survivals;
         Ok(())
     }
 
-    /// Extract rewards & done probabilities from `step` (falling back to `0.0` when heads are
-    /// absent), invoke the optional [`BranchScorer`], and accumulate into `self`.
+    /// Extract rewards & done probabilities for slots `0..active_branches` from `step` (ignoring
+    /// inactive padding lanes and falling back to `0.0` when heads are absent), invoke the optional
+    /// [`BranchScorer`], and accumulate into `self`.
+    ///
+    /// Performs synchronous readbacks of `step.reward_tensor` and `step.done_logits` when present
+    /// (native CPU/GPU and `wasm32` CPU; browser WebGPU callers should read those tensors
+    /// asynchronously and call [`Self::accumulate_values`]).
     #[allow(clippy::too_many_arguments)]
     pub fn accumulate_step<'a>(
         &mut self,
@@ -175,6 +203,12 @@ impl TrajectoryAccumulator {
                 self.returns.len()
             )));
         }
+        if actions.len() < active_branches {
+            return Err(WorldError::Invalid(format!(
+                "TrajectoryAccumulator::accumulate_step: actions len ({}) < active_branches ({active_branches})",
+                actions.len()
+            )));
+        }
         let (model_rewards, model_dones) = extract_step_scores(step, active_branches)?;
         if let Some(scorer) = scorer {
             let ctx = BranchScoreContext {
@@ -183,7 +217,7 @@ impl TrajectoryAccumulator {
                 horizon_step,
                 repeat_step,
                 rollout_step,
-                actions,
+                actions: &actions[..active_branches],
                 model_rewards: &model_rewards,
                 model_done_probs: &model_dones,
             };
@@ -211,18 +245,29 @@ impl TrajectoryAccumulator {
         &self.survivals
     }
 
+    /// Consume this accumulator and return full-precision `(returns, survivals)` in `f64`,
+    /// validating that every entry is finite.
+    pub(crate) fn finish_f64(self) -> Result<(Vec<f64>, Vec<f64>)> {
+        for (b, (&r, &s)) in self.returns.iter().zip(&self.survivals).enumerate() {
+            if !r.is_finite() || !s.is_finite() {
+                return Err(WorldError::Invalid(format!(
+                    "TrajectoryAccumulator::finish_f64: branch {b} return ({r}) or survival ({s}) is non-finite"
+                )));
+            }
+        }
+        Ok((self.returns, self.survivals))
+    }
+
     /// Convert accumulated `(returns, survivals)` to `f32`, validating finiteness.
     pub fn finish(self) -> Result<(Vec<f32>, Vec<f32>)> {
         let mut out_r = Vec::with_capacity(self.returns.len());
         let mut out_s = Vec::with_capacity(self.survivals.len());
         for (b, (&r, &s)) in self.returns.iter().zip(&self.survivals).enumerate() {
-            let rf = r as f32;
-            let sf = (s as f32).clamp(0.0, 1.0);
-            if !rf.is_finite() || !sf.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "TrajectoryAccumulator::finish: branch {b} return ({rf}) or survival ({sf}) is non-finite"
-                )));
-            }
+            let rf = checked_f64_to_f32(r, &format!("TrajectoryAccumulator::finish branch {b} return"))?;
+            let sf = checked_f64_to_f32(
+                s.clamp(0.0, 1.0),
+                &format!("TrajectoryAccumulator::finish branch {b} survival"),
+            )?;
             out_r.push(rf);
             out_s.push(sf);
         }
@@ -231,7 +276,8 @@ impl TrajectoryAccumulator {
 }
 
 /// Extract per-branch model rewards and termination probabilities for slots `0..active_branches`,
-/// defaulting to `0.0` when the model omits reward or done heads.
+/// slicing head tensors to active lanes **before** decoding/validating so inactive padding lanes
+/// (e.g. under `BatchedNoiseMode::Independent`) cannot abort a valid search.
 pub(crate) fn extract_step_scores(
     step: &BatchedRolloutStep,
     active_branches: usize,
@@ -242,16 +288,55 @@ pub(crate) fn extract_step_scores(
             "extract_step_scores: active_branches ({active_branches}) exceeds step batch_size ({b})"
         )));
     }
-    let rewards = match step.rewards()? {
-        Some(mut v) => {
-            v.truncate(active_branches);
-            v
-        }
+    if active_branches == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // Validate full-batch leading dimensions, then slice head tensors to `0..active_branches`
+    // before decoding/validating values so padding lanes are never inspected.
+    let active_step = if active_branches == b {
+        None
+    } else {
+        let reward_tensor = match &step.reward_tensor {
+            Some(t) => {
+                if t.dims() != [b, 1] && t.dims() != [b] {
+                    return Err(WorldError::Invalid(format!(
+                        "BatchedRolloutStep::rewards: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
+                        t.dims()
+                    )));
+                }
+                Some(t.narrow(0, 0, active_branches)?)
+            }
+            None => None,
+        };
+        let done_logits = match &step.done_logits {
+            Some(t) => {
+                if t.dims() != [b, 2] {
+                    return Err(WorldError::Invalid(format!(
+                        "BatchedRolloutStep::done_probs: expected done_logits shape [{b}, 2], got {:?}",
+                        t.dims()
+                    )));
+                }
+                Some(t.narrow(0, 0, active_branches)?)
+            }
+            None => None,
+        };
+        Some(BatchedRolloutStep {
+            frames: None,
+            raw_latents: step.raw_latents.narrow(0, 0, active_branches)?,
+            reward_tensor,
+            done_logits,
+            step: step.step,
+        })
+    };
+    let view = active_step.as_ref().unwrap_or(step);
+
+    let rewards = match view.rewards()? {
+        Some(v) => v,
         None => vec![0.0; active_branches],
     };
-    let done_probs = match step.done_probs()? {
+    let done_probs = match view.done_probs()? {
         Some(mut v) => {
-            v.truncate(active_branches);
             for p in &mut v {
                 *p = p.clamp(0.0, 1.0);
             }
@@ -262,10 +347,10 @@ pub(crate) fn extract_step_scores(
     Ok((rewards, done_probs))
 }
 
-/// Scored full-horizon trajectory evaluation outputs.
+/// Full-precision `f64` scored trajectory evaluation outputs.
 pub(crate) struct BatchEvalOutput {
-    pub returns: Vec<f32>,
-    pub survivals: Vec<f32>,
+    pub returns: Vec<f64>,
+    pub survivals: Vec<f64>,
     pub imagined_steps: usize,
 }
 
@@ -333,7 +418,7 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
             }
         }
 
-        let (chunk_r, chunk_s) = acc.finish()?;
+        let (chunk_r, chunk_s) = acc.finish_f64()?;
         returns.extend(chunk_r);
         survivals.extend(chunk_s);
     }

@@ -15,7 +15,11 @@
 //! - [`PlannerKind::Mppi`]: Model Predictive Path Integral with numerically stable softmax
 //!   importance weighting.
 //!
-//! Compiles cleanly to `wasm32-unknown-unknown`.
+//! Compiles cleanly to `wasm32-unknown-unknown`. Synchronous planning methods
+//! (`WorldPlanner::plan_from_*`) execute on native CPU/GPU and `wasm32` CPU tensors; on browser
+//! WebGPU (`wasm32` + GPU tensors), blocking GPU→CPU readbacks of `reward_tensor` / `done_logits`
+//! are unsupported (browser WebGPU planners should drive `BatchedRolloutEngine::step_batch_latents`
+//! with `folo_gpu::download_many_async` and [`TrajectoryAccumulator::accumulate_values`]).
 
 mod beam;
 mod cem;
@@ -422,6 +426,12 @@ impl WarmStartState {
 }
 
 /// Unified GPU Model Predictive Control planner over any [`WorldModel`] via [`BatchedRolloutEngine`].
+///
+/// Compiles cleanly to `wasm32-unknown-unknown` and runs synchronously on native CPU/GPU and
+/// `wasm32` CPU backends. On browser WebGPU (`wasm32` + GPU tensors), blocking readbacks of
+/// `reward_tensor` / `done_logits` are rejected by the browser backend; drive
+/// [`BatchedRolloutEngine::step_batch_latents`] asynchronously via `folo_gpu::download_many_async`
+/// and score decoded slices with [`TrajectoryAccumulator::accumulate_values`].
 pub struct WorldPlanner<W: WorldModel> {
     engine: BatchedRolloutEngine<W>,
     action_space: ActionSpace,
@@ -518,11 +528,13 @@ impl<W: WorldModel> WorldPlanner<W> {
     }
 
     /// Replace the active [`PlannerConfig`], updating the engine's noise mode and clearing any
-    /// incompatible warm-start state if `kind`, `horizon`, or `warm_start` changed.
+    /// incompatible warm-start state if `kind`, `horizon`, `action_repeat`, or `warm_start` changed.
     pub fn set_config(&mut self, config: PlannerConfig) -> Result<()> {
         config.validate(&self.action_space)?;
-        let reset_ws =
-            config.kind != self.config.kind || config.horizon != self.config.horizon || !config.warm_start;
+        let reset_ws = config.kind != self.config.kind
+            || config.horizon != self.config.horizon
+            || config.action_repeat != self.config.action_repeat
+            || !config.warm_start;
         self.engine.set_noise_mode(config.noise_mode);
         self.config = config;
         if reset_ws {
@@ -561,56 +573,96 @@ impl<W: WorldModel> WorldPlanner<W> {
         self.warm_start.as_ref().map(WarmStartState::nominal_sequence)
     }
 
-    /// Plan from a single-stream [`RolloutState`] (preserving context frames, action history,
-    /// optional recurrent spatial memory, and Philox RNG stream with zero pixel re-encoding).
+    /// Plan from a single-stream [`RolloutState`] (carrying forward its context frames, action
+    /// history, optional recurrent spatial memory, and Philox RNG stream with zero pixel
+    /// re-encoding).
+    ///
+    /// Transactional on error: if reset or planning fails, the underlying engine state, warm-start
+    /// cache, and step counter are restored to their pre-call values.
     pub fn plan_from_state(&mut self, state: &RolloutState) -> Result<PlanResult> {
-        self.engine.reset_from_rollout_state(state)?;
-        let root_state = self.engine.fork_state();
-        self.plan_from_batched_root(&root_state, None)
+        let prev_engine = self.engine.fork_state();
+        let res = (|| -> Result<PlanResult> {
+            self.engine.reset_from_rollout_state(state)?;
+            let root_state = self.engine.fork_state();
+            self.plan_from_batched_root(&root_state, None)
+        })();
+        if res.is_err() {
+            let _ = self.engine.restore_state(prev_engine);
+        }
+        res
     }
 
     /// Plan from a single-stream [`RolloutState`] using a custom [`BranchScorer`] callback/closure.
+    ///
+    /// Transactional on error: if reset or planning fails, the underlying engine state, warm-start
+    /// cache, and step counter are restored to their pre-call values.
     pub fn plan_from_state_with_scorer<S: BranchScorer>(
         &mut self,
         state: &RolloutState,
         scorer: &mut S,
     ) -> Result<PlanResult> {
-        self.engine.reset_from_rollout_state(state)?;
-        let root_state = self.engine.fork_state();
-        self.plan_from_batched_root(&root_state, Some(scorer))
+        let prev_engine = self.engine.fork_state();
+        let res = (|| -> Result<PlanResult> {
+            self.engine.reset_from_rollout_state(state)?;
+            let root_state = self.engine.fork_state();
+            self.plan_from_batched_root(&root_state, Some(scorer))
+        })();
+        if res.is_err() {
+            let _ = self.engine.restore_state(prev_engine);
+        }
+        res
     }
 
     /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history).
+    ///
+    /// Unlike [`Self::plan_from_state`], frame-based planning initializes recurrent spatial memory
+    /// to zero for stateful models. Transactional on error.
     pub fn plan_from_context_frames(&mut self, frames: &[Image]) -> Result<PlanResult> {
         self.plan_from_context_frames_with_actions(frames, &[])
     }
 
     /// Plan directly from recent RGB context [`Image`]s and chronological `context_actions`
-    /// transitioning between consecutive context frames.
+    /// transitioning between consecutive context frames (initializing recurrent spatial memory to
+    /// zero for stateful models). Transactional on error.
     pub fn plan_from_context_frames_with_actions(
         &mut self,
         frames: &[Image],
         context_actions: &[Action],
     ) -> Result<PlanResult> {
-        let step_idx = self.effective_plan_step();
-        let rollout_seed = mix_seed(&[self.config.seed, step_idx, 0x504C_414E]);
-        self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
-        let root_state = self.engine.fork_state();
-        self.plan_from_batched_root(&root_state, None)
+        let prev_engine = self.engine.fork_state();
+        let res = (|| -> Result<PlanResult> {
+            let step_idx = self.effective_plan_step();
+            let rollout_seed = mix_seed(&[self.config.seed, step_idx, 0x504C_414E]);
+            self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
+            let root_state = self.engine.fork_state();
+            self.plan_from_batched_root(&root_state, None)
+        })();
+        if res.is_err() {
+            let _ = self.engine.restore_state(prev_engine);
+        }
+        res
     }
 
-    /// Plan from recent RGB context [`Image`]s and `context_actions` with a custom [`BranchScorer`].
+    /// Plan from recent RGB context [`Image`]s and `context_actions` with a custom [`BranchScorer`]
+    /// (initializing recurrent spatial memory to zero for stateful models). Transactional on error.
     pub fn plan_from_context_frames_with_scorer<S: BranchScorer>(
         &mut self,
         frames: &[Image],
         context_actions: &[Action],
         scorer: &mut S,
     ) -> Result<PlanResult> {
-        let step_idx = self.effective_plan_step();
-        let rollout_seed = mix_seed(&[self.config.seed, step_idx, 0x504C_414E]);
-        self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
-        let root_state = self.engine.fork_state();
-        self.plan_from_batched_root(&root_state, Some(scorer))
+        let prev_engine = self.engine.fork_state();
+        let res = (|| -> Result<PlanResult> {
+            let step_idx = self.effective_plan_step();
+            let rollout_seed = mix_seed(&[self.config.seed, step_idx, 0x504C_414E]);
+            self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
+            let root_state = self.engine.fork_state();
+            self.plan_from_batched_root(&root_state, Some(scorer))
+        })();
+        if res.is_err() {
+            let _ = self.engine.restore_state(prev_engine);
+        }
+        res
     }
 
     fn effective_plan_step(&self) -> u64 {
@@ -763,13 +815,28 @@ pub(crate) fn sample_continuous_perturbation(
 }
 
 pub(crate) fn sample_categorical(probs: &[f32], rng: &mut Rng) -> usize {
-    let u = rng.next_f32();
-    let mut cdf = 0.0f32;
+    let mut total = 0.0f64;
+    let mut last_positive = 0usize;
     for (i, &p) in probs.iter().enumerate() {
-        cdf += p.max(0.0);
-        if u < cdf {
-            return i;
+        let v = f64::from(p.max(0.0));
+        if v > 0.0 {
+            total += v;
+            last_positive = i;
         }
     }
-    probs.len().saturating_sub(1)
+    if total <= 0.0 || !total.is_finite() {
+        return probs.len().saturating_sub(1);
+    }
+    let target = rng.next_f64() * total;
+    let mut cdf = 0.0f64;
+    for (i, &p) in probs.iter().enumerate() {
+        let v = f64::from(p.max(0.0));
+        if v > 0.0 {
+            cdf += v;
+            if target < cdf {
+                return i;
+            }
+        }
+    }
+    last_positive
 }
