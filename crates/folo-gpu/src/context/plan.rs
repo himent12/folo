@@ -1,6 +1,8 @@
 //! Frozen dispatch lists and forward plans ([`Frozen`], [`Plan`]).
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -28,10 +30,11 @@ thread_local! {
 pub(crate) struct Recorder {
     ctx: usize,
     ops: Vec<TracedOp>,
-    /// Pooled buffers taken during recording, keyed by `id_of(buf)`: `(buffer, sorted op indices where taken)`.
-    /// Tracking each take's `ops.len()` splits pool-recycled uses of one `wgpu::Buffer` into distinct logical
-    /// lifetimes for static liveness aliasing.
-    taken: FxMap<(wgpu::Buffer, Vec<usize>)>,
+    /// Pooled buffers taken during recording, keyed by `id_of(buf)`: sorted op indices where taken.
+    /// Stores only IDs (never `wgpu::Buffer` handles) so unused buffers evicted from the pool are freed
+    /// immediately; tracking each take's `ops.len()` splits pool-recycled uses of one buffer into distinct
+    /// logical lifetimes for static liveness aliasing.
+    taken: FxMap<Vec<usize>>,
     tainted: Option<&'static str>,
     epoch: u64,
 }
@@ -182,6 +185,9 @@ struct BufferSlot {
     members: Vec<usize>,
 }
 
+type BucketKey = (u64, wgpu::BufferUsages);
+type SlotHeap = BinaryHeap<Reverse<(usize, usize)>>;
+
 /// Assigns each internal buffer lifetime to a physical slot so two lifetimes share a slot only when they have the
 /// exact same `(size, usage)` and strictly disjoint `[first_use, last_use]` op-index intervals (`a.last_use < b.first_use`).
 ///
@@ -193,25 +199,23 @@ fn alias_internal_intervals(intervals: &[LiveInterval]) -> (Vec<usize>, Vec<Buff
 
     let mut slot_of = vec![0usize; intervals.len()];
     let mut slots: Vec<BufferSlot> = Vec::new();
-    let mut buckets: FxHashMap<(u64, wgpu::BufferUsages), Vec<(usize, usize)>> = FxHashMap::default();
+    let mut buckets: FxHashMap<BucketKey, SlotHeap> = FxHashMap::default();
 
     for idx in order {
         let iv = intervals[idx];
         debug_assert!(iv.first_use <= iv.last_use);
         let bucket = buckets.entry((iv.size, iv.usage)).or_default();
-        if let Some(best) = bucket
-            .iter_mut()
-            .filter(|(_, last_use)| *last_use < iv.first_use)
-            .min_by_key(|(slot_id, last_use)| (*last_use, *slot_id))
+        if let Some(&Reverse((last_use, slot_id))) = bucket.peek()
+            && last_use < iv.first_use
         {
-            let slot_id = best.0;
-            best.1 = iv.last_use;
+            bucket.pop();
+            bucket.push(Reverse((iv.last_use, slot_id)));
             slot_of[idx] = slot_id;
             slots[slot_id].members.push(idx);
         } else {
             let slot_id = slots.len();
             slots.push(BufferSlot { size: iv.size, usage: iv.usage, members: vec![idx] });
-            bucket.push((slot_id, iv.last_use));
+            bucket.push(Reverse((iv.last_use, slot_id)));
             slot_of[idx] = slot_id;
         }
     }
@@ -346,19 +350,9 @@ impl GpuContext {
         with_recorder(self, |rec| {
             let id = id_of(buf);
             let op_idx = rec.ops.len();
-            match rec.taken.get_mut(&id) {
-                Some((known, takes)) => {
-                    if known != buf {
-                        rec.tainted.get_or_insert("a buffer id collision");
-                        return;
-                    }
-                    if takes.last().copied() != Some(op_idx) {
-                        takes.push(op_idx);
-                    }
-                }
-                None => {
-                    rec.taken.insert(id, (buf.clone(), vec![op_idx]));
-                }
+            let takes = rec.taken.entry(id).or_default();
+            if takes.last().copied() != Some(op_idx) {
+                takes.push(op_idx);
             }
         });
     }
@@ -572,7 +566,7 @@ impl GpuContext {
             }
         }
         for b in externals {
-            if rec.taken.get(&id_of(b)).is_some_and(|(known, _)| known == b) {
+            if rec.taken.contains_key(&id_of(b)) {
                 return Err("a listed external tensor was allocated during the call".into());
             }
         }
@@ -597,15 +591,12 @@ impl GpuContext {
                 {
                     return Ok(());
                 }
-                let Some((known, takes)) = rec.taken.get(&id) else {
+                let Some(takes) = rec.taken.get(&id) else {
                     return Err(format!(
                         "{} reads a buffer from outside the call that is not listed",
                         op.name
                     ));
                 };
-                if known != buf {
-                    return Err("two buffers share an id".into());
-                }
                 let gen_count = takes.partition_point(|&t| t <= op_idx);
                 if gen_count == 0 {
                     return Err(format!(
@@ -659,15 +650,33 @@ impl GpuContext {
         if pinned > MAX_PLAN_BYTES_EACH {
             return Err(format!("the plan would hold {pinned} bytes, more than {MAX_PLAN_BYTES_EACH}"));
         }
+        let mut bucket_cands: FxHashMap<BucketKey, Vec<usize>> = FxHashMap::default();
+        let mut seen_cand = FxSet::default();
+        for (idx, buf) in internal_bufs.iter().enumerate() {
+            if seen_cand.insert(id_of(buf)) {
+                bucket_cands.entry((buf.size(), buf.usage())).or_default().push(idx);
+            }
+        }
         let internal: Vec<wgpu::Buffer> = {
             let mut pool = self.inner.pool.lock().expect("pool lock");
+            let mut tried = FxSet::default();
+            let mut try_adopt = |member: usize| -> Option<wgpu::Buffer> {
+                let cand = &internal_bufs[member];
+                if tried.insert(id_of(cand)) && pool.adopt(cand) { Some(cand.clone()) } else { None }
+            };
             slots
                 .iter()
                 .map(|slot| {
                     for &member in &slot.members {
-                        let cand = &internal_bufs[member];
-                        if pool.adopt(cand) {
-                            return cand.clone();
+                        if let Some(buf) = try_adopt(member) {
+                            return buf;
+                        }
+                    }
+                    if let Some(cands) = bucket_cands.get_mut(&(slot.size, slot.usage)) {
+                        while let Some(member) = cands.pop() {
+                            if let Some(buf) = try_adopt(member) {
+                                return buf;
+                            }
                         }
                     }
                     self.create_buf("folo-gpu plan intermediate", slot.size, slot.usage, false)
@@ -681,7 +690,7 @@ impl GpuContext {
             } else if b == self.dummy() || ext.get(&id).is_some_and(|e| *e == b) {
                 Buf::Fixed(b.clone())
             } else {
-                let (_, takes) = &rec.taken[&id];
+                let takes = &rec.taken[&id];
                 let gen_idx = takes.partition_point(|&t| t <= op_idx) - 1;
                 if gen_idx + 1 == takes.len()
                     && let Some(k) = outputs.iter().position(|o| o == b)

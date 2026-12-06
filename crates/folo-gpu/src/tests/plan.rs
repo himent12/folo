@@ -312,29 +312,50 @@ fn liveness_aliasing_reuses_non_overlapping_internal_buffers_bit_identically() {
     let _g = no_grad();
     let mk = |v: Vec<f32>, shape: &[usize]| on_dev(Tensor::from_slice(&v, shape).unwrap(), d);
 
-    // 1. Deep sequential chain: 20 stages x 3 ops = 60 dispatches over 64 KiB intermediates.
-    // Static liveness aliasing should collapse ~59 internal buffers into <= 2 physical slots.
+    // 1. Deep sequential chain: 20 stages x 3 ops = 61 dispatches over 64 KiB intermediates.
+    // Keep every intermediate alive until the closure returns so the pool cannot recycle them during
+    // recording; static liveness aliasing must still collapse ~60 distinct buffers into exactly 2 slots.
     {
         let n = 16_384usize;
         let x1 = mk((0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect(), &[n]);
         let x2 = mk((0..n).map(|i| ((i % 31) as f32 - 15.0) * 0.04).collect(), &[n]);
         let w = mk((0..n).map(|i| 0.25 + (i % 7) as f32 * 0.05).collect(), &[n]);
         let chain = |x: &Tensor| -> Result<Vec<Tensor>> {
+            let mut kept = Vec::with_capacity(61);
             let mut t = x.add(&w)?;
+            kept.push(t.clone());
             for _ in 0..20 {
-                t = t.mul_scalar(0.97)?.add(&w)?.relu()?;
+                t = t.mul_scalar(0.97)?;
+                kept.push(t.clone());
+                t = t.add(&w)?;
+                kept.push(t.clone());
+                t = t.relu()?;
+                kept.push(t.clone());
             }
             Ok(vec![t])
         };
         let want1 = bits(&chain(&x1).unwrap());
         let want2 = bits(&chain(&x2).unwrap());
         let plans = ForwardPlans::new();
-        let held: Vec<_> = (0..4).map(|_| plans.run(&[1], &x1, &|f| f(&w), chain).unwrap()).collect();
+        // Sighting 1 warms second_sighting; trim before sighting 2 so misses prove distinct buffers.
+        let out0 = plans.run(&[1], &x1, &|f| f(&w), chain).unwrap();
+        assert_eq!(bits(&out0), want1);
+        ctx.trim_pool();
+        let misses_before = ctx.pool_stats().misses;
+        let rec_out = plans.run(&[1], &x1, &|f| f(&w), chain).unwrap();
+        let misses_during = ctx.pool_stats().misses - misses_before;
+        assert!(
+            misses_during >= 50,
+            "expected recording to allocate >= 50 distinct buffers while intermediates stayed live, got {misses_during}"
+        );
+        assert_eq!(bits(&rec_out), want1);
+        let held: Vec<_> = (0..2).map(|_| plans.run(&[1], &x1, &|f| f(&w), chain).unwrap()).collect();
         assert_eq!(plans.replays(), 2);
         assert!(held.iter().all(|o| bits(o) == want1));
-        assert!(
-            ctx.plan_internal_buffers() <= 2,
-            "expected <= 2 aliased internal slots for sequential chain, got {}",
+        assert_eq!(
+            ctx.plan_internal_buffers(),
+            2,
+            "expected exactly 2 aliased internal slots for sequential chain, got {}",
             ctx.plan_internal_buffers()
         );
         let buf_bytes = (n * 4) as u64;
@@ -349,6 +370,7 @@ fn liveness_aliasing_reuses_non_overlapping_internal_buffers_bit_identically() {
         assert_eq!(plans.replays(), 3);
         assert_eq!(bits(&out2), want2);
         assert!(held.iter().all(|o| bits(o) == want1));
+        assert_eq!(bits(&rec_out), want1);
     }
     assert_eq!(ctx.plan_internal_buffers(), 0);
 
@@ -475,9 +497,13 @@ fn liveness_aliasing_handles_pool_recycled_spans_and_protects_externals() {
         "expected <= 2 pool misses across 5 sequential allocations (proving pool reuse into output), got {misses_during}"
     );
     assert_eq!(plans.refusal(), None);
-    assert!(
-        ctx.plan_internal_buffers() <= 2,
-        "expected <= 2 aliased internal slots, got {}",
+    // Earlier generations of B0 (t0=[0,1], t2=[2,3]) must stay internal alongside B1 (t1=[1,2], t3=[3,4]),
+    // yielding exactly 2 internal slots. If generation splitting failed and mapped all B0 uses to
+    // Buf::Output(0), only the disjoint B1 spans would remain internal (1 slot instead of 2).
+    assert_eq!(
+        ctx.plan_internal_buffers(),
+        2,
+        "expected exactly 2 internal slots (proving earlier B0 generations stayed distinct from Output(0)), got {}",
         ctx.plan_internal_buffers()
     );
 
@@ -499,6 +525,55 @@ fn liveness_aliasing_handles_pool_recycled_spans_and_protects_externals() {
     assert_eq!(bits(std::slice::from_ref(&x2)), x2_bits);
     assert_eq!(bits(std::slice::from_ref(&w)), w_bits);
 
+    // Same-op-index retake: returning and retaking the same buffer twice at one op_idx before using it
+    // must still record cleanly and replay bit-identically.
+    {
+        let same_op_retake = |x: &Tensor| -> Result<Vec<Tensor>> {
+            let t0 = x.add(&w)?;
+            drop(ctx.alloc(512 * 4).unwrap());
+            drop(ctx.alloc(512 * 4).unwrap());
+            let out = t0.mul_scalar(2.0)?;
+            Ok(vec![out])
+        };
+        let want_s1 = bits(&same_op_retake(&x1).unwrap());
+        let want_s2 = bits(&same_op_retake(&x2).unwrap());
+        let p_same = ForwardPlans::new();
+        for _ in 0..3 {
+            assert_eq!(bits(&p_same.run(&[12], &x1, &|f| f(&w), same_op_retake).unwrap()), want_s1);
+        }
+        assert_eq!(p_same.refusal(), None);
+        assert_eq!(p_same.replays(), 1);
+        assert_eq!(bits(&p_same.run(&[12], &x2, &|f| f(&w), same_op_retake).unwrap()), want_s2);
+        assert_eq!(p_same.replays(), 2);
+    }
+
+    // Pre-recording use before first recorded take (gen_count == 0): read an unlisted pre-recording tensor
+    // at op 0, drop it so it returns to the pool, then recycle that exact buffer handle at op 1.
+    // The plan must be refused as reading an unlisted external rather than attributing op 0 to op 1's take.
+    {
+        let pre = RefCell::new(Some(mk((0..512).map(|i| 0.25 + i as f32 * 0.001).collect())));
+        let p_pre = ForwardPlans::new();
+        let run_pre = |x: &Tensor| -> Result<Vec<Tensor>> {
+            let t0 = x.add(pre.borrow().as_ref().unwrap())?;
+            *pre.borrow_mut() = None; // returns pre's buffer to the pool
+            let out = t0.mul_scalar(2.0)?; // recycles pre's exact buffer handle at op 1
+            Ok(vec![out])
+        };
+        // Sighting 1 (warms second_sighting).
+        let _ = p_pre.run(&[13], &x1, &|_| {}, run_pre).unwrap();
+        // Sighting 2 (recording): recreate pre, trim pool so op 1 must hit pre's just-dropped buffer.
+        *pre.borrow_mut() = Some(mk((0..512).map(|i| 0.25 + i as f32 * 0.001).collect()));
+        ctx.trim_pool();
+        let hits_before = ctx.pool_stats().hits;
+        let _ = p_pre.run(&[13], &x1, &|_| {}, run_pre).unwrap();
+        assert!(
+            ctx.pool_stats().hits > hits_before,
+            "expected op 1 to recycle pre-recording buffer from the pool"
+        );
+        assert_eq!(p_pre.replays(), 0);
+        assert!(p_pre.refusal().is_some_and(|r| r.contains("not listed")), "{:?}", p_pre.refusal());
+    }
+
     // Refusal check: a closure that allocates a listed external tensor during recording must be refused.
     let state = RefCell::new(w.clone());
     let impure_plans = ForwardPlans::new();
@@ -514,4 +589,89 @@ fn liveness_aliasing_handles_pool_recycled_spans_and_protects_externals() {
     }
     assert_eq!(impure_plans.replays(), 0);
     assert!(impure_plans.refusal().is_some_and(|r| r.contains("external")), "{:?}", impure_plans.refusal());
+}
+
+#[test]
+fn liveness_aliasing_bucket_adoption_and_unused_eviction() {
+    let Some((ctx, d)) = register_private_dev(18) else { return };
+    let _g = no_grad();
+    let mk = |v: Vec<f32>| on_dev(Tensor::from_slice(&v, [512]).unwrap(), d);
+
+    let x1 = mk((0..512).map(|i| (i as f32 - 256.0) * 0.01).collect());
+    let x2 = mk((0..512).map(|i| (256.0 - i as f32) * 0.02).collect());
+    let w = mk((0..512).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect());
+
+    // 1. Cross-slot bucket adoption: A0=[0,1], C0=[1,3], B=[2,4], A1=[4,5], with C held as outputs[1].
+    // Slots are {A0, B} and {C0, A1}. Slot 0 adopts A; Slot 1 skips held C and adopted A, then falls
+    // back to the bucket and adopts free B instead of allocating a new buffer.
+    {
+        let cross_adopt = |x: &Tensor| -> Result<Vec<Tensor>> {
+            let a0 = x.add(&w)?; // alloc A (#0), [0,1]
+            let c0 = a0.mul_scalar(2.0)?; // alloc C (#1), [1,3]
+            let b = x.mul(&w)?; // alloc B (#2), [2,4]
+            let out0 = c0.add(&b)?; // alloc D (#3), outputs[0]
+            drop(a0);
+            drop(c0);
+            let a1 = b.add_scalar(1.0)?; // pops A (#0), [4,5]
+            drop(b);
+            let out1 = a1.add_scalar(2.0)?; // pops C (#1), outputs[1]
+            Ok(vec![out0, out1])
+        };
+        let want1 = bits(&cross_adopt(&x1).unwrap());
+        let want2 = bits(&cross_adopt(&x2).unwrap());
+        let plans = ForwardPlans::new();
+        assert_eq!(bits(&plans.run(&[20], &x1, &|f| f(&w), cross_adopt).unwrap()), want1);
+        ctx.trim_pool();
+        let misses_before = ctx.pool_stats().misses;
+        let rec_out = plans.run(&[20], &x1, &|f| f(&w), cross_adopt).unwrap();
+        let misses_during = ctx.pool_stats().misses - misses_before;
+        let cached_after = ctx.pool_stats().cached_bytes;
+        assert_eq!(misses_during, 4);
+        assert_eq!(plans.refusal(), None);
+        assert_eq!(ctx.plan_internal_buffers(), 2);
+        // Both free buffers (A and B) were adopted into the 2 slots; none left idle in the pool.
+        assert_eq!(cached_after, 0);
+        assert_eq!(bits(&rec_out), want1);
+        let rep1 = plans.run(&[20], &x1, &|f| f(&w), cross_adopt).unwrap();
+        let rep2 = plans.run(&[20], &x2, &|f| f(&w), cross_adopt).unwrap();
+        assert_eq!(plans.replays(), 2);
+        assert_eq!(bits(&rep1), want1);
+        assert_eq!(bits(&rep2), want2);
+        assert_eq!(bits(&rec_out), want1);
+    }
+
+    // 2. Unused allocations evicted via trim_pool() during recording must not stay pinned by Recorder::taken.
+    {
+        let chunk_bytes = 4u64 << 20;
+        let delta_bytes = RefCell::new(None::<u64>);
+        let trim_unused = |x: &Tensor| -> Result<Vec<Tensor>> {
+            ctx.trim_pool();
+            let before = ctx.device_memory().map(|(alloc, _)| alloc);
+            for _ in 0..8 {
+                drop(ctx.alloc(chunk_bytes).unwrap());
+                ctx.trim_pool();
+            }
+            let after = ctx.device_memory().map(|(alloc, _)| alloc);
+            if let (Some(b), Some(a)) = (before, after) {
+                *delta_bytes.borrow_mut() = Some(a.saturating_sub(b));
+            }
+            assert_eq!(ctx.pool_stats().cached_bytes, 0);
+            Ok(vec![x.add(&w)?.relu()?])
+        };
+        let want1 = bits(&[x1.add(&w).unwrap().relu().unwrap()]);
+        let want2 = bits(&[x2.add(&w).unwrap().relu().unwrap()]);
+        let plans = ForwardPlans::new();
+        assert_eq!(bits(&plans.run(&[21], &x1, &|f| f(&w), trim_unused).unwrap()), want1);
+        *delta_bytes.borrow_mut() = None;
+        assert_eq!(bits(&plans.run(&[21], &x1, &|f| f(&w), trim_unused).unwrap()), want1);
+        assert_eq!(plans.refusal(), None);
+        if let Some(delta) = *delta_bytes.borrow() {
+            assert!(
+                delta < 2 * chunk_bytes,
+                "unused trimmed buffers stayed pinned during recording (device delta = {delta} bytes)"
+            );
+        }
+        assert_eq!(bits(&plans.run(&[21], &x2, &|f| f(&w), trim_unused).unwrap()), want2);
+        assert_eq!(plans.replays(), 1);
+    }
 }

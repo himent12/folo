@@ -185,11 +185,14 @@ process.
 multi-input call via `ForwardPlans::run_many`, with `ForwardPlans::run` delegating to it)
 encodes the same dispatches on the same buffers every call, so `ForwardPlans::run` / `run_many` records the call once and
 replays it as a flat list: no tensor-op layer, no pool or bind-group lookups, no parameter packing. A recording
-notes every dispatch, copy and clear the context encodes and every buffer the pool hands out; it is refused if the
-call uploads or reads back. Each buffer then gets a role: the caller's inputs (`Buf::Input(i)`) and the results (bound per replay,
-the results to fresh pool buffers, so a replay never writes a buffer a caller still holds), intermediates (taken
-out of the pool and owned by the plan), the caller's listed tensors and the dummy buffer (kept); any other buffer
-refuses the plan. Bind groups that bind neither input nor results are made once, the others per replay (and kept
+notes every dispatch, copy and clear the context encodes and the op index of each buffer take from the pool; it is
+refused if the call uploads or reads back. Each buffer lease then gets a role: the caller's inputs (`Buf::Input(i)`)
+and the final takes backing the returned results (`Buf::Output(i)`, bound per replay to fresh pool buffers so a replay
+never writes a buffer a caller still holds), internal intermediates, and the caller's listed tensors and the dummy
+buffer (kept); any unlisted buffer or buffer used before its first recorded take refuses the plan. Non-overlapping
+internal lifetimes (`last_use < first_use`) with identical `(size, usage)` are statically aliased onto shared physical
+slots (exact interval-graph coloring, reusing the oldest-dead slot first); each slot adopts a free compatible buffer
+from the pool when available or allocates a dedicated plan buffer. Bind groups that bind neither input nor results are made once, the others per replay (and kept
 while the same buffers come back), and every parameter block has its own slot in one uniform buffer written once.
 A replay is encoded under one hold of the batch lock and keeps the batch's submission schedule. Replays are
 bit-identical to the normal call.
@@ -203,8 +206,8 @@ own settings pick, such as its activation or stride) is not checked: the caller 
 off while it can change. A plan recorded across a `release_memory()` is dropped, and a call made while the thread
 records another runs as it is (its work becomes part of the outer plan). A context keeps at most `MAX_PLANS` (8)
 plans and `MAX_PLAN_BYTES` (1 GiB), least recently used first out, and a call whose plan would pin more than
-`MAX_PLAN_BYTES_EACH` (256 MiB, counting its intermediates, its uniform buffer and the input and result sizes,
-which its kept bind groups hold on to) is not planned (folo-n and folo-s at batch 1 pin 23–102 MiB; at batch 16 a
+`MAX_PLAN_BYTES_EACH` (256 MiB, counting its aliased intermediate slots, its uniform buffer and the input and result
+sizes, which its kept bind groups hold on to) is not planned (folo-n and folo-s at batch 1 pin 23–102 MiB; at batch 16 a
 plan tied the normal call while pinning 316–617 MiB); `release_memory()` drops them all, a dropped owner drops its
 own, and `ctx.plan_stats()` reports how many and how many bytes. A `FoloModel` on its own has plans off (its
 layers' settings are public fields); `Predictor` turns them on for its model, which it never lends out mutably, so
