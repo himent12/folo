@@ -44,8 +44,9 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `tests/planner/` | `main.rs` & `edge_cases.rs`: config validation, exact survival-weighted return math, discrete & continuous convergence vs random baseline for all 4 planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), chunked vs in-place `select_branches` CRN parity, determinism & warm-start shifting, custom `BranchScorer` + `action_repeat`, MPPI multimodal honesty, transactional error recovery, `f64` ranking & overflow guards, padding-lane isolation, noise-sensitive CRN invariance, and real `FlowWorldModel`/`LatentFlowWorldModel` CPU + GPU `ForwardPlans` end-to-end tests |
 | `tests/value_head/` | `main.rs` & `regressions.rs`: `SymlogTwoHot` 8-order round-trip, boundary clamping, antisymmetry, `NaN`/`±Inf` CPU+GPU safety, & finite-difference `grad_check`; `compute_lambda_returns` exact analytical verification (`Running`, `Terminated`, `Truncated`, `λ = 0 / 0.95 / 1`); `WorldValueHead` zero-init, standalone `.folo`/bytes/F16 IO, malformed header rejection, & GPU F32/F16 parity; `ValueHeadTrainer` convergence, determinism, `LatentEpisodeCache`, `context_len > 1`, AMP, & cross-device codec fallback; `ValueBootstrappedScorer` exact `f64` `gamma^H * S_H * V(s_H)` math, `survival_weighting = false`, multi-frame context slicing, & action-flip verification across `Exhaustive`, `BeamSearch`, `Cem`, and `Mppi` |
 | `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (stateless & `memory_channels = 64`; 1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
-| `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE reconstruction PSNR |
+| `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`, `Nearest` & `PixelShuffle`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE decode, train-step, and 16-epoch recon PSNR (F32 & AMP) |
 | `benches/batched_rollout.rs` | GPU batched MPC rollout benchmark comparing `BatchedRolloutEngine` (`B = 16`) vs `16×` sequential `RolloutEngine` (`B = 1`) at 64×64 pixel-space and 256×256 latent-space (decoded & latents-only) |
+| `benches/dit_rollout.rs` | GPU interactive (`B = 1`) and batched MPC (`B = 16`) rollout benchmark for native `DiTWorldModel` & `LatentDiTWorldModel` (`Nano` & `Small`, 64×64 pixel `p = 4` & 256×256 → 32×32×8 latent `p = 2`, F32 & F16, eager vs `ForwardPlans::run_many`) |
 | `benches/planner.rs` | GPU MPC decision-latency benchmark (`ms/decision`, `Hz`, `ForwardPlans` replays) for `BeamSearch`, `CEM`, and `MPPI` over `folo-world-n` at 64×64 pixel-space and 256×256 latent-space (latents-only) |
 | `benches/eval_batched.rs` | GPU `WorldEvaluator` benchmark comparing `eval_batch_size = 1` vs `4` vs `8` on `evaluate_env` and `evaluate_dataset` at 64×64 pixel-space and 256×256 latent-space (F32 & F16) |
 
@@ -57,6 +58,7 @@ cargo check --target wasm32-unknown-unknown -p folo-world
 cargo bench -p folo-world --bench rollout
 cargo bench -p folo-world --bench latent_rollout
 cargo bench -p folo-world --bench batched_rollout
+cargo bench -p folo-world --bench dit_rollout
 cargo bench -p folo-world --bench planner
 cargo bench -p folo-world --bench eval_batched
 cargo run --release -p folo-world --example world-arena
