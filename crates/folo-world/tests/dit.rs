@@ -2,7 +2,7 @@
 //! [`LatentDiTWorldModel`], [`DiTWorldConfig`], and [`DiTScale`].
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
@@ -139,6 +139,26 @@ fn dit_config_validation_serde_and_scales() {
     assert!(cfg.clone().with_mlp_ratio(f32::NAN).validate().is_err());
     assert!(cfg.clone().with_mlp_ratio(f32::INFINITY).validate().is_err());
     assert!(cfg.clone().with_max_grid_hw(8).validate().is_err()); // 64 / 2 = 32 > 8
+    // Extreme overflow / OOM configs must be rejected by validate() without panicking.
+    assert!(cfg.clone().with_dims(128, usize::MAX, 4).validate().is_err());
+    assert!(cfg.clone().with_dims(128, 129, 4).validate().is_err());
+    let mut bad_act = cfg.clone();
+    bad_act.base.action = WorldActionConfig::Discrete { num_actions: usize::MAX };
+    assert!(bad_act.validate().is_err());
+    let mut bad_ctx = cfg.clone();
+    bad_ctx.base.context_len = 1024;
+    assert!(bad_ctx.validate().is_err());
+    // 256×256 pixel-space with patch_size=2 requires a 4 GiB attention score matrix -> rejected cleanly.
+    let huge_attn = DiTWorldConfig::from_scale(
+        DiTScale::TinyTest,
+        [256, 256],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_patch_size(2);
+    assert!(huge_attn.validate().is_err());
+    // Same 256×256 pixel resolution with patch_size=8 (32×32 = 1024 tokens, 16 MiB) is valid.
+    assert!(huge_attn.with_patch_size(8).validate().is_ok());
 }
 
 #[test]
@@ -709,4 +729,187 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         batched_eng.plan_replays(),
         batched_eng.plan_refusal()
     );
+
+    // 4. Depth-1 recurrent F16 rollout replay on GPU (`ForwardPlans::run_many` + F16 weights).
+    let cfg_d1 = DiTWorldConfig::from_scale(
+        DiTScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_patch_size(2)
+    .with_dims(64, 1, 4)
+    .with_memory_channels(8)
+    .with_reward_done(true);
+    let mut gpu_f16 = DiTWorldModel::new(cfg_d1, &mut Rng::seed(81)).unwrap();
+    perturb_zero_init_layers(&gpu_f16, 82, 0.08);
+    gpu_f16.to_dtype(DType::F16).unwrap();
+    gpu_f16.to_device(dev).unwrap();
+    let mut eng_f16 = RolloutEngine::new(gpu_f16, SampleConfig::new(OdeSolver::Euler, 2), 83).unwrap();
+    eng_f16.reset_frames(&[synth_image(16, 16, 1), synth_image(16, 16, 2)], Some(83)).unwrap();
+    for a in [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2)] {
+        let step = eng_f16.step(&a).unwrap();
+        assert!(f32s(&step.frame).iter().all(|v| v.is_finite()));
+    }
+    assert!(
+        eng_f16.plan_replays() >= 1,
+        "expected ForwardPlans::run_many replay on depth-1 F16 DiT (replays={}, refusal={:?})",
+        eng_f16.plan_replays(),
+        eng_f16.plan_refusal()
+    );
+}
+
+#[test]
+fn dit_rectangular_unpatchify_ordering_and_depth1_amp_checkpoint() {
+    // 1. Exact inter-patch `(iy, ix)` AND intra-patch `(c, py, px)` ordering check on a rectangular
+    //    grid (H = 12, W = 20, patch_size = 4 => 3×5 patches):
+    //    With zero-init AdaLN-Zero blocks, tokens pass straight from `patch_embed` to `final_norm` -> `final_proj`.
+    let (h, w, p, c_z, d) = (12usize, 20usize, 4usize, 3usize, 16usize);
+    let (h_p, w_p) = (h / p, w / p);
+    let cfg = DiTWorldConfig::from_scale(
+        DiTScale::TinyTest,
+        [24, 16],
+        1,
+        WorldActionConfig::Discrete { num_actions: 2 },
+    )
+    .with_patch_size(p)
+    .with_dims(d, 1, 2);
+    let model = DiTWorldModel::new(cfg, &mut Rng::seed(10)).unwrap();
+    {
+        let _g = no_grad();
+        let in_ch = 2 * c_z;
+        let mut pe_w = vec![0.0f32; d * in_ch * p * p];
+        // Channel 0 of patch_embed reads input ch 0 at (0, 0); channel 1 reads input ch 1 at (0, 0).
+        pe_w[0] = 1.0;
+        pe_w[(d_idx(1, in_ch) + 1) * p * p] = 1.0;
+        let mut fp_w = vec![0.0f32; c_z * p * p * d];
+        let mut fp_b = vec![0.0f32; c_z * p * p];
+        for c in 0..c_z {
+            for py in 0..p {
+                for px in 0..p {
+                    let row = (c * p + py) * p + px;
+                    fp_w[row * d + 1] = 1.0;
+                    fp_b[row] = (c * 100 + py * 10 + px) as f32;
+                }
+            }
+        }
+        for (name, param) in model.named_parameters() {
+            match name.as_str() {
+                "patch_embed.weight" => {
+                    param.copy_from(&Tensor::from_vec(pe_w.clone(), [d, in_ch, p, p]).unwrap()).unwrap();
+                }
+                "patch_embed.bias" => {
+                    param.copy_from(&Tensor::zeros([d])).unwrap();
+                }
+                "final_proj.weight" => {
+                    param.copy_from(&Tensor::from_vec(fp_w.clone(), [c_z * p * p, d]).unwrap()).unwrap();
+                }
+                "final_proj.bias" => {
+                    param.copy_from(&Tensor::from_vec(fp_b.clone(), [c_z * p * p]).unwrap()).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+    fn d_idx(out_c: usize, in_ch: usize) -> usize {
+        out_c * in_ch
+    }
+    let _g = no_grad();
+    // Encode unique patch index `idx = iy * w_p + ix` in x_t channel 1 at each patch's (0, 0) pixel,
+    // with a fixed 10.0 anchor in channel 0 so LayerNorm(token)[1] is strictly unique per `(iy, ix)`.
+    let mut x_data = vec![0.0f32; c_z * h * w];
+    for iy in 0..h_p {
+        for ix in 0..w_p {
+            let idx = (iy * w_p + ix) as f32;
+            let y0 = iy * p;
+            let x0 = ix * p;
+            x_data[y0 * w + x0] = 10.0;
+            x_data[(h + y0) * w + x0] = idx;
+        }
+    }
+    let x_t = Tensor::from_vec(x_data, [1, c_z, h, w]).unwrap();
+    let ctx = Tensor::zeros([1, c_z, h, w]);
+    let t = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+    let tau = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+    let act = Tensor::from_slice(&[0u32], [1]).unwrap();
+    let out = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
+    // With ctx = 0, t = 0, tau = 0: velocity = delta - x_t => delta = velocity + x_t.
+    let delta = f32s(&out.velocity.add(&x_t).unwrap());
+    for c in 0..c_z {
+        for iy in 0..h_p {
+            for ix in 0..w_p {
+                let idx = (iy * w_p + ix) as f32;
+                let mu = (10.0 + idx) / (d as f32);
+                let var =
+                    ((10.0 - mu).powi(2) + (idx - mu).powi(2) + ((d - 2) as f32) * mu.powi(2)) / (d as f32);
+                let norm1 = (idx - mu) / (var + 1e-5f32).sqrt();
+                for py in 0..p {
+                    for px in 0..p {
+                        let y = iy * p + py;
+                        let x = ix * p + px;
+                        let got = delta[(c * h + y) * w + x];
+                        let want = (c * 100 + py * 10 + px) as f32 + norm1;
+                        assert!(
+                            (got - want).abs() < 1e-3,
+                            "unpatchify mismatch at (c={c}, iy={iy}, ix={ix}, py={py}, px={px}): got {got}, want {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Depth-1 recurrent DiT with AMP autocast + grad_checkpoint backward parity.
+    drop(_g);
+    let mut rng = Rng::seed(22);
+    let cfg_d1 = DiTWorldConfig::from_scale(
+        DiTScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_patch_size(2)
+    .with_dims(64, 1, 4)
+    .with_memory_channels(8)
+    .with_reward_done(true);
+    let mut d1 = DiTWorldModel::new(cfg_d1, &mut Rng::seed(23)).unwrap();
+    perturb_zero_init_layers(&d1, 24, 0.08);
+    let x1 = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng);
+    let ctx16 = Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng);
+    let act2 = Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap();
+    let rew = Tensor::from_slice(&[0.5f32, -0.5], [2]).unwrap();
+    let done = Tensor::from_slice(&[0u8, 1], [2]).unwrap();
+    let obj = FlowObjective::new(FlowObjectiveConfig {
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let (loss_plain, grads_plain) = with_autocast(true, || {
+        let l =
+            obj.compute_loss(&d1, &x1, &ctx16, &act2, Some(&rew), Some(&done), &mut Rng::seed(77)).unwrap();
+        let g = l.total.backward().unwrap();
+        (l.total_value, g)
+    });
+    d1.set_grad_checkpoint(true);
+    let (loss_ckpt, grads_ckpt) = with_autocast(true, || {
+        let l =
+            obj.compute_loss(&d1, &x1, &ctx16, &act2, Some(&rew), Some(&done), &mut Rng::seed(77)).unwrap();
+        let g = l.total.backward().unwrap();
+        (l.total_value, g)
+    });
+    assert!(
+        (loss_ckpt - loss_plain).abs() < 1e-5,
+        "depth-1 AMP ckpt loss mismatch: {loss_ckpt} vs {loss_plain}"
+    );
+    for (name, param) in d1.named_parameters() {
+        assert_close(
+            grads_ckpt.get(&param).unwrap(),
+            grads_plain.get(&param).unwrap(),
+            1e-4,
+            1e-4,
+            &format!("depth-1 AMP ckpt grad {name}"),
+        );
+    }
 }

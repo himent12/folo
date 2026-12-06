@@ -23,6 +23,55 @@ const MAX_DIT_PATCH_SIZE: usize = 64;
 /// Maximum `mlp_ratio` permitted in [`DiTWorldConfig`].
 const MAX_DIT_MLP_RATIO: f32 = 32.0;
 
+/// Maximum transformer `depth` permitted in [`DiTWorldConfig`].
+const MAX_DIT_DEPTH: usize = 128;
+
+/// Maximum token `embed_dim` permitted in [`DiTWorldConfig`].
+const MAX_DIT_EMBED_DIM: usize = 8192;
+
+/// Maximum `context_len` permitted in [`DiTWorldConfig`].
+const MAX_DIT_CONTEXT_LEN: usize = 256;
+
+/// Maximum action cardinality or continuous action dimension permitted in [`DiTWorldConfig`].
+const MAX_DIT_ACTION_SIZE: usize = 65_536;
+
+/// Maximum total parameter elements permitted for a single [`super::DiTWorldModel`] instance so
+/// untrusted configs cannot trigger OOM or allocation-arithmetic panics during construction.
+#[cfg(target_arch = "wasm32")]
+const MAX_DIT_PARAM_ELEMS: usize = 256_000_000;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DIT_PARAM_ELEMS: usize = 2_000_000_000;
+
+/// Maximum F32 attention-score tensor size (`B * num_heads * N * N * 4` bytes) permitted per block.
+///
+/// Caps dense quadratic self-attention allocations well inside `wasm32`'s 4 GiB address space and
+/// prevents unchecked `B * H * N * N` multiplication overflows on oversized spatial grids.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_DIT_ATTN_SCORE_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_DIT_ATTN_SCORE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Validate that the F32 self-attention score matrix `[batch, num_heads, n_tokens, n_tokens]`
+/// does not overflow `usize` arithmetic or exceed [`MAX_DIT_ATTN_SCORE_BYTES`].
+pub(crate) fn validate_attention_score_budget(batch: usize, num_heads: usize, n_tokens: usize) -> Result<()> {
+    let bytes = batch
+        .checked_mul(num_heads)
+        .and_then(|bh| bh.checked_mul(n_tokens))
+        .and_then(|bhn| bhn.checked_mul(n_tokens))
+        .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()));
+    match bytes {
+        Some(b) if b <= MAX_DIT_ATTN_SCORE_BYTES => Ok(()),
+        Some(b) => Err(WorldError::Invalid(format!(
+            "DiTWorldModel: attention score tensor [{batch}, {num_heads}, {n_tokens}, {n_tokens}] ({} MiB) exceeds limit ({} MiB); increase patch_size or use a latent WorldVae",
+            b / (1024 * 1024),
+            MAX_DIT_ATTN_SCORE_BYTES / (1024 * 1024)
+        ))),
+        None => Err(WorldError::Invalid(format!(
+            "DiTWorldModel: attention score tensor [{batch}, {num_heads}, {n_tokens}, {n_tokens}] overflows usize"
+        ))),
+    }
+}
+
 /// Named capacity presets for [`super::DiTWorldModel`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiTScale {
@@ -231,7 +280,8 @@ impl DiTWorldConfig {
         self
     }
 
-    /// Set the precomputed 2-D RoPE maximum patch-grid side.
+    /// Set the precomputed 2-D RoPE maximum patch-grid side (must also satisfy
+    /// [`WorldModelConfig`]'s `>= max(W, H) / 8` invariant).
     pub fn with_max_grid_hw(mut self, max_grid_hw: usize) -> Self {
         self.base = self.base.with_max_grid_hw(max_grid_hw);
         self
@@ -284,20 +334,39 @@ impl DiTWorldConfig {
             && self.mlp_ratio.to_bits() == other.mlp_ratio.to_bits()
     }
 
-    /// Validate all shared and DiT-specific configuration invariants.
+    /// Validate all shared and DiT-specific configuration invariants, including checked
+    /// parameter-budget and dense self-attention allocation limits.
     pub fn validate(&self) -> Result<()> {
         self.base.validate()?;
+        if self.base.context_len > MAX_DIT_CONTEXT_LEN {
+            return Err(WorldError::Invalid(format!(
+                "DiTWorldConfig: context_len must be in 1..={MAX_DIT_CONTEXT_LEN}, got {}",
+                self.base.context_len
+            )));
+        }
+        let action_size = self.base.action.size();
+        if action_size > MAX_DIT_ACTION_SIZE || action_size.checked_add(1).is_none() {
+            return Err(WorldError::Invalid(format!(
+                "DiTWorldConfig: action size must be in 1..={MAX_DIT_ACTION_SIZE}, got {action_size}"
+            )));
+        }
         if self.patch_size == 0 || self.patch_size > MAX_DIT_PATCH_SIZE {
             return Err(WorldError::Invalid(format!(
                 "DiTWorldConfig: patch_size must be in 1..={MAX_DIT_PATCH_SIZE}, got {}",
                 self.patch_size
             )));
         }
-        if self.embed_dim == 0 {
-            return Err(WorldError::Invalid("DiTWorldConfig: embed_dim must be > 0".into()));
+        if self.embed_dim == 0 || self.embed_dim > MAX_DIT_EMBED_DIM {
+            return Err(WorldError::Invalid(format!(
+                "DiTWorldConfig: embed_dim must be in 1..={MAX_DIT_EMBED_DIM}, got {}",
+                self.embed_dim
+            )));
         }
-        if self.depth == 0 {
-            return Err(WorldError::Invalid("DiTWorldConfig: depth must be >= 1".into()));
+        if self.depth == 0 || self.depth > MAX_DIT_DEPTH {
+            return Err(WorldError::Invalid(format!(
+                "DiTWorldConfig: depth must be in 1..={MAX_DIT_DEPTH}, got {}",
+                self.depth
+            )));
         }
         if self.num_heads == 0 || !self.embed_dim.is_multiple_of(self.num_heads) {
             return Err(WorldError::Invalid(format!(
@@ -324,21 +393,68 @@ impl DiTWorldConfig {
                 self.base.max_grid_hw
             )));
         }
-        // Guard against allocation arithmetic overflows on untrusted configs.
-        if self.embed_dim.checked_mul(6).is_none() {
-            return Err(WorldError::Invalid("DiTWorldConfig: 6 * embed_dim overflows usize".into()));
-        }
-        let ffn_hidden = self.ffn_hidden_dim();
-        if ffn_hidden.checked_mul(2).and_then(|h2| h2.checked_mul(self.embed_dim)).is_none() {
-            return Err(WorldError::Invalid("DiTWorldConfig: SwiGLU weight size overflows usize".into()));
-        }
-        if self
+        // Checked total parameter element count across every submodule so construction cannot
+        // panic or OOM on validated configs.
+        let d = self.embed_dim;
+        let p2 = self
             .patch_size
             .checked_mul(self.patch_size)
-            .and_then(|p2| p2.checked_mul(self.base.latent_channels))
-            .is_none()
-        {
-            return Err(WorldError::Invalid("DiTWorldConfig: unpatchify output dim overflows usize".into()));
+            .ok_or_else(|| WorldError::Invalid("DiTWorldConfig: patch_size^2 overflows usize".into()))?;
+        let patch_out = p2.checked_mul(self.base.latent_channels).ok_or_else(|| {
+            WorldError::Invalid("DiTWorldConfig: unpatchify output dim overflows usize".into())
+        })?;
+        let patch_in_elems = self
+            .base
+            .in_channels()
+            .checked_mul(p2)
+            .and_then(|v| v.checked_mul(d))
+            .and_then(|v| v.checked_add(d));
+        let ffn_hidden = self.ffn_hidden_dim();
+        let per_block_elems = d
+            .checked_mul(6)
+            .and_then(|d6| d6.checked_mul(d))
+            .and_then(|adaln| adaln.checked_add(d.checked_mul(6)?))
+            .and_then(|acc| acc.checked_add(d.checked_mul(3)?.checked_mul(d)?))
+            .and_then(|acc| acc.checked_add(d.checked_mul(d)?))
+            .and_then(|acc| acc.checked_add(ffn_hidden.checked_mul(3)?.checked_mul(d)?));
+        let blocks_elems = per_block_elems.and_then(|per| per.checked_mul(self.depth));
+        let slot_dim = (d / self.base.context_len).max(16);
+        let action_elems = action_size
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(slot_dim))
+            .and_then(|e| e.checked_add(self.base.context_len.checked_mul(slot_dim)?.checked_mul(d)?));
+        let cond_elems = action_elems.and_then(|ae| {
+            let td = self.time_dim();
+            let mlp = td.checked_mul(d)?.checked_mul(2)?.checked_add(d.checked_mul(d)?.checked_mul(4)?)?;
+            ae.checked_add(mlp)
+        });
+        let head_elems = patch_out
+            .checked_mul(d)
+            .and_then(|fp| fp.checked_add(patch_out))
+            .and_then(|acc| acc.checked_add(d.checked_mul(2)?.checked_mul(d)?))
+            .and_then(|acc| {
+                if self.base.predict_reward_done {
+                    acc.checked_add(d.checked_mul(3)?.checked_mul(d)?)
+                } else {
+                    Some(acc)
+                }
+            });
+        let total_elems = patch_in_elems
+            .and_then(|a| a.checked_add(blocks_elems?))
+            .and_then(|a| a.checked_add(cond_elems?))
+            .and_then(|a| a.checked_add(head_elems?));
+        match total_elems {
+            Some(total) if total <= MAX_DIT_PARAM_ELEMS => {}
+            Some(total) => {
+                return Err(WorldError::Invalid(format!(
+                    "DiTWorldConfig: estimated parameter count ({total}) exceeds maximum {MAX_DIT_PARAM_ELEMS}"
+                )));
+            }
+            None => {
+                return Err(WorldError::Invalid(
+                    "DiTWorldConfig: estimated parameter count overflows usize".into(),
+                ));
+            }
         }
         let [w, h] = self.base.image_size;
         if !self.base.latent_space {
@@ -353,13 +469,18 @@ impl DiTWorldConfig {
                     self.patch_size
                 )));
             }
-            let need_grid = wu.max(hu) / self.patch_size;
+            let (w_p, h_p) = (wu / self.patch_size, hu / self.patch_size);
+            let need_grid = w_p.max(h_p);
             if self.base.max_grid_hw < need_grid {
                 return Err(WorldError::Invalid(format!(
                     "DiTWorldConfig: max_grid_hw ({}) must be >= max(W, H) / patch_size ({need_grid})",
                     self.base.max_grid_hw
                 )));
             }
+            let n_tokens = h_p
+                .checked_mul(w_p)
+                .ok_or_else(|| WorldError::Invalid("DiTWorldConfig: token count overflows usize".into()))?;
+            validate_attention_score_budget(1, self.num_heads, n_tokens)?;
         }
         Ok(())
     }

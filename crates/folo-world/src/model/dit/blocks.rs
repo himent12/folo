@@ -156,10 +156,11 @@ impl Module for DiTBlock {
 
 /// Auxiliary symlog reward and 2-class terminal (`done`) head over DiT token representations.
 ///
-/// Pools token features (`mean` + `max` over token dimension `N`, yielding `[B, 2 * D]`),
-/// concatenates conditioning `cond` (`[B, D]`), and projects through
-/// `Linear(3 * D -> D) -> GELU` into separate contiguous `reward_out` (`[B, 1]`) and `done_out`
-/// (`[B, 2]`) linear heads so [`folo_gpu::ForwardPlans::run_many`] records distinct output buffers.
+/// Pools token features (`mean` + `max` over token dimension `N`, yielding `[B, 2 * embed_dim]`),
+/// concatenates conditioning `cond` (`[B, cond_dim]`), and projects through
+/// `Linear(2 * embed_dim + cond_dim -> embed_dim) -> GELU` into separate contiguous `reward_out`
+/// (`[B, 1]`) and `done_out` (`[B, 2]`) linear heads so [`folo_gpu::ForwardPlans::run_many`]
+/// records distinct output buffers.
 pub struct DiTRewardDoneHead {
     /// Fusion hidden projection `Linear(2 * embed_dim + cond_dim, embed_dim)`.
     pub fc1: Linear,

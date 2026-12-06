@@ -30,6 +30,7 @@ use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
 pub use blocks::{DiTBlock, DiTRewardDoneHead, SwiGluFfn};
+use config::validate_attention_score_budget;
 pub use config::{DEFAULT_DIT_MLP_RATIO, DiTScale, DiTWorldConfig};
 
 /// Helper module pairing a [`DiTBlock`] and its shared [`RoPE2d`] tables for [`checkpoint_module`]
@@ -290,6 +291,10 @@ impl WorldModel for DiTWorldModel {
                 self.rope2d.max_w()
             )));
         }
+        let n_tokens = h_p
+            .checked_mul(w_p)
+            .ok_or_else(|| WorldError::Invalid("DiTWorldModel: token count overflows usize".into()))?;
+        validate_attention_score_budget(b, self.config.num_heads, n_tokens)?;
         let expected_cc = self.config.base.context_channels();
         let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
             WorldError::Invalid(format!(
@@ -317,7 +322,6 @@ impl WorldModel for DiTWorldModel {
         let ctx_cast = match_dtype(context, x_t.dtype())?;
         let inp = Tensor::cat(&[x_t.clone(), ctx_cast], 1)?;
         let grid = self.patch_embed.forward(&inp)?;
-        let n_tokens = h_p * w_p;
         let mut tokens = grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
 
         let mid_idx = self.blocks.len() / 2;
@@ -435,6 +439,10 @@ impl LatentDiTWorldModel {
                 dit.rope2d.max_w()
             )));
         }
+        let latent_tokens = (lh / p)
+            .checked_mul(lw / p)
+            .ok_or_else(|| WorldError::Invalid("LatentDiTWorldModel: token count overflows usize".into()))?;
+        validate_attention_score_budget(1, dcfg.num_heads, latent_tokens)?;
         if dit.device() != vae.device() {
             return Err(WorldError::Invalid(format!(
                 "LatentDiTWorldModel: DiTWorldModel device ({:?}) != WorldVae device ({:?})",
