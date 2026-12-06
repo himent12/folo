@@ -243,8 +243,8 @@ pub(super) fn evaluate_env_episodes_batched<W: WorldModel>(
                 step_actions.push(dummy_action.clone());
             }
 
-            let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
             let t0 = out.timer.mark();
+            let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
             let pred = core.step_batch_inner(model, &step_actions, Some(z0), &cfg.sample, true)?;
             let checked_frames = pred.frame_images_checked()?;
             out.timer.record_batch(t0, active_len as u64);
@@ -613,12 +613,11 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                 step_actions.push(dummy_action.clone());
             }
 
+            let t0 = timer.mark();
             let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
             if step_i == 0 && need_acs_budget {
                 step0_z0 = Some(z0.clone());
             }
-
-            let t0 = timer.mark();
             let pred = core.step_batch_inner(model, &step_actions, Some(z0), &cfg.sample, true)?;
             let checked_frames = pred.frame_images_checked()?;
             timer.record_batch(t0, active_len as u64);

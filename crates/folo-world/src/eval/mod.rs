@@ -116,6 +116,12 @@ pub struct WorldEvaluator;
 
 impl WorldEvaluator {
     /// Evaluate `engine` against a built-in synthetic environment (`"arena"`, `"breakout"`, or `"drive"`).
+    ///
+    /// When `cfg.eval_batch_size > 1`, multi-episode rollouts and counterfactual ACS pairs execute in
+    /// parallel via [`crate::BatchedRolloutEngine`]'s core, and `report.step_ms` / `report.fps` report
+    /// amortized per-frame wall-clock latency and aggregate evaluation throughput across active slots.
+    /// `engine`'s internal rollout state after evaluation is unspecified; call a reset method before
+    /// reusing `engine` for interactive stepping.
     pub fn evaluate_env<W: WorldModel>(
         engine: &mut RolloutEngine<W>,
         env_name: &str,
@@ -142,7 +148,10 @@ impl WorldEvaluator {
     /// initial window are scored into `done_f1` and `reward_mae` without altering horizon visual metrics
     /// or double-counting overlapping transitions. For recurrent models (`memory_channels > 0`), the
     /// terminal probe cold-starts recurrent memory at zero at `probe_ctx_start` (matching truncated BPTT
-    /// training windows).
+    /// training windows). When `cfg.eval_batch_size > 1`, `report.step_ms` / `report.fps` report
+    /// amortized per-frame wall-clock latency and aggregate evaluation throughput across active slots,
+    /// and `engine`'s internal rollout state after evaluation is unspecified (reset before interactive
+    /// stepping).
     pub fn evaluate_dataset<W: WorldModel>(
         engine: &mut RolloutEngine<W>,
         ds: &dyn WorldDataset,

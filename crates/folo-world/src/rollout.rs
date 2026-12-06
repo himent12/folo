@@ -318,23 +318,25 @@ impl<W: WorldModel> RolloutEngine<W> {
             ctx_rgb
         } else {
             let _ng = no_grad();
-            let [w, h] = cfg.image_size;
-            let pixels_01 = ctx_rgb
-                .reshape([cfg.context_len, 3, h as usize, w as usize])?
-                .add_scalar(1.0)?
-                .mul_scalar(0.5)?;
-            let latents = codec.encode(&pixels_01)?;
-            let (_, lc, lh, lw) = latents.dims4()?;
-            if lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-                return Err(WorldError::Invalid(format!(
-                    "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
-                    latents.dims(),
-                    cfg.context_len,
-                    (h as usize) / ds,
-                    (w as usize) / ds
-                )));
-            }
-            latents.reshape([1, c_z * cfg.context_len, lh, lw])?
+            with_autocast(false, || -> Result<Tensor> {
+                let [w, h] = cfg.image_size;
+                let pixels_01 = ctx_rgb
+                    .reshape([cfg.context_len, 3, h as usize, w as usize])?
+                    .add_scalar(1.0)?
+                    .mul_scalar(0.5)?;
+                let latents = codec.encode(&pixels_01)?;
+                let (_, lc, lh, lw) = latents.dims4()?;
+                if lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
+                    return Err(WorldError::Invalid(format!(
+                        "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
+                        latents.dims(),
+                        cfg.context_len,
+                        (h as usize) / ds,
+                        (w as usize) / ds
+                    )));
+                }
+                Ok(latents.reshape([1, c_z * cfg.context_len, lh, lw])?)
+            })?
         };
         let action_history =
             build_action_history(&cfg.action, cfg.context_len, context_actions, self.dtype, self.device)?;

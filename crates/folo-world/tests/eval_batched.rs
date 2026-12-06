@@ -4,7 +4,7 @@
 //! [`folo_world::SpatialMemoryCell`], [`LatentFlowWorldModel`], and GPU `ForwardPlans` execution.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::{
     ActionSpace, DoneFlag, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset,
 };
@@ -664,6 +664,167 @@ fn evaluate_gpu_batched_parity_pixel_latent_and_memory() {
     assert_eval_close("gpu_latent_env", &lg_env_1, &lg_env_4, 1e-2);
 
     let lg_ds_1 = WorldEvaluator::evaluate_dataset(&mut lengine, &ds, &lev).unwrap();
-    let lg_ds_4 = WorldEvaluator::evaluate_dataset(&mut lengine, &ds, &lev.with_eval_batch_size(4)).unwrap();
+    let lg_ds_4 =
+        WorldEvaluator::evaluate_dataset(&mut lengine, &ds, &lev.clone().with_eval_batch_size(4)).unwrap();
     assert_eval_close("gpu_latent_dataset", &lg_ds_1, &lg_ds_4, 1e-2);
+
+    // 3. Ambient `with_autocast(true, ...)` parity + same-batch-size (`B = 4`) decode-mode switching
+    //    between decoded initial rollouts (`decode_frames = true`) and latent-only terminal probes
+    //    (`decode_frames = false`) on GPU.
+    let all_late_ds = InMemoryWorldDataset {
+        split: Split::Val,
+        action_space: ActionSpace::Discrete { names: (0..9).map(|i| format!("a{i}")).collect() },
+        fps: 15.0,
+        resolution: [32, 32],
+        has_rewards: true,
+        has_dones: true,
+        episodes: (0..4)
+            .map(|ep| {
+                let n_frames = 10;
+                let n_trans = n_frames - 1;
+                let mut dones = vec![DoneFlag::Running; n_trans];
+                dones[n_trans - 1] = DoneFlag::Terminated;
+                InMemoryEpisode {
+                    id: format!("late_{ep}"),
+                    frames: (0..n_frames).map(|k| synth_frame(32, ep + 10, k)).collect(),
+                    transitions: EpisodeTransitions {
+                        actions_discrete: (0..n_trans).map(|t| ((ep + t) % 9) as u32).collect(),
+                        actions_continuous: Vec::new(),
+                        rewards: Some(vec![0.5; n_trans]),
+                        dones: Some(dones),
+                    },
+                    meta_json: None,
+                }
+            })
+            .collect(),
+    };
+    let late_ev = WorldEvalConfig { max_episodes: 4, counterfactual_pairs: 2, ..lev };
+    let (ac_1, ac_4) = with_autocast(true, || {
+        let r1 = WorldEvaluator::evaluate_dataset(&mut lengine, &all_late_ds, &late_ev).unwrap();
+        let r4 = WorldEvaluator::evaluate_dataset(
+            &mut lengine,
+            &all_late_ds,
+            &late_ev.clone().with_eval_batch_size(4),
+        )
+        .unwrap();
+        (r1, r4)
+    });
+    assert_eval_close("gpu_latent_autocast_same_batch_decode_switch", &ac_1, &ac_4, 1e-2);
+
+    // 4. GPU padded tail chunk (`5` episodes with `eval_batch_size = 4` -> chunk 2 has 1 active slot
+    //    and 3 GPU padding slots feeding dummy `Discrete(0)`): verify `NaN` frame/reward/done outputs
+    //    on inactive GPU padding slots neither abort evaluation nor poison metrics.
+    struct DummySlotNanGpuModel {
+        cfg: WorldModelConfig,
+        anchor: Tensor,
+    }
+    impl Module for DummySlotNanGpuModel {
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, folo_nn::TensorKind)) {
+            f("anchor", &self.anchor, folo_nn::TensorKind::Buffer);
+        }
+    }
+    impl WorldModel for DummySlotNanGpuModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            _context: &Tensor,
+            _t: &Tensor,
+            _tau: &Tensor,
+            action: &Tensor,
+        ) -> folo_world::Result<VelocityOutput> {
+            let (b, _, h, w) = x_t.dims4()?;
+            let dev = x_t.device();
+            let act_vals = action.to_vec::<u32>()?;
+            let stride = 3 * h * w;
+            let mut vel = vec![0.0f32; b * stride];
+            let mut rew = vec![0.0f32; b];
+            let mut done = vec![0.0f32; b * 2];
+            for slot in 0..b {
+                if act_vals[slot] == 0 {
+                    // Inactive GPU dummy padding slot -> inject NaN everywhere.
+                    for v in &mut vel[slot * stride..(slot + 1) * stride] {
+                        *v = f32::NAN;
+                    }
+                    rew[slot] = f32::NAN;
+                    done[slot * 2] = f32::NAN;
+                    done[slot * 2 + 1] = f32::NAN;
+                } else {
+                    for v in &mut vel[slot * stride..(slot + 1) * stride] {
+                        *v = 0.25;
+                    }
+                    rew[slot] = symlog_f32(1.0);
+                    done[slot * 2] = -2.0;
+                    done[slot * 2 + 1] = 2.0;
+                }
+            }
+            let x1 = Tensor::from_vec(vel, [b, 3, h, w])?.to_device(dev)?;
+            let velocity = x1.sub(x_t)?;
+            let reward = Some(Tensor::from_vec(rew, [b, 1])?.to_device(dev)?);
+            let done_logits = Some(Tensor::from_vec(done, [b, 2])?.to_device(dev)?);
+            Ok(VelocityOutput { velocity, reward, done_logits, memory_out: None })
+        }
+    }
+
+    let pad_ds = InMemoryWorldDataset {
+        split: Split::Val,
+        action_space: ActionSpace::Discrete { names: vec!["dummy".into(), "active".into()] },
+        fps: 15.0,
+        resolution: [16, 16],
+        has_rewards: true,
+        has_dones: true,
+        episodes: (0..5)
+            .map(|ep| InMemoryEpisode {
+                id: format!("pad_{ep}"),
+                frames: (0..6).map(|k| synth_frame(16, ep, k)).collect(),
+                transitions: EpisodeTransitions {
+                    // Active episodes always take action 1; GPU padding slots take dummy action 0.
+                    actions_discrete: vec![1; 5],
+                    actions_continuous: Vec::new(),
+                    rewards: Some(vec![1.0; 5]),
+                    dones: Some(vec![
+                        DoneFlag::Running,
+                        DoneFlag::Running,
+                        DoneFlag::Running,
+                        DoneFlag::Running,
+                        DoneFlag::Terminated,
+                    ]),
+                },
+                meta_json: None,
+            })
+            .collect(),
+    };
+    let pad_mcfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 2 },
+    )
+    .with_reward_done(true);
+    let pad_sample = SampleConfig::new(OdeSolver::Euler, 1);
+    let mut pad_eng = RolloutEngine::new(
+        DummySlotNanGpuModel { cfg: pad_mcfg, anchor: Tensor::zeros_with([1], DType::F32, dev).unwrap() },
+        pad_sample,
+        17,
+    )
+    .unwrap();
+    let pad_ev = WorldEvalConfig {
+        sample: pad_sample,
+        horizon: 2,
+        max_episodes: 5,
+        counterfactual_pairs: 0,
+        counterfactual_horizon: 1,
+        entity_color_tol: 36,
+        seed: 29,
+        eval_batch_size: 1,
+    };
+    let pad_1 = WorldEvaluator::evaluate_dataset(&mut pad_eng, &pad_ds, &pad_ev).unwrap();
+    let pad_4 =
+        WorldEvaluator::evaluate_dataset(&mut pad_eng, &pad_ds, &pad_ev.with_eval_batch_size(4)).unwrap();
+    assert!(pad_4.report.psnr_1step.is_some(), "GPU dummy NaN slots must not invalidate psnr_1step");
+    assert!(pad_4.report.reward_mae.is_some(), "GPU dummy NaN slots must not invalidate reward_mae");
+    assert!(pad_4.report.done_f1.is_some(), "GPU dummy NaN slots must not invalidate done_f1");
+    assert_eval_close("gpu_padded_dummy_nan_isolation", &pad_1, &pad_4, 1e-4);
 }
