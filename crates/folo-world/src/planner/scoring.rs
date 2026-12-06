@@ -8,7 +8,7 @@
 //! asynchronously via `folo_gpu::download_many_async` and pass the decoded slices to
 //! [`TrajectoryAccumulator::accumulate_values`].
 
-use folo_core::{DType, Device, no_grad};
+use folo_core::{DType, Device, Tensor};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 
@@ -16,7 +16,7 @@ use crate::batched_rollout::{
     BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState, BatchedRolloutStep,
 };
 use crate::error::{Result, WorldError};
-use crate::model::{WorldModel, WorldValueHead};
+use crate::model::WorldModel;
 
 use super::PlannerConfig;
 
@@ -42,6 +42,23 @@ pub struct BranchScoreContext<'a> {
     pub model_done_probs: &'a [f32],
 }
 
+/// Full-precision per-step scoring output returned by [`BranchScorer::score_step_f64`].
+#[derive(Debug, Clone)]
+pub struct StepScore {
+    /// Per-branch immediate step rewards in `f64` (`len == active_branches`).
+    pub rewards: Vec<f64>,
+    /// Per-branch termination probabilities in `[0.0, 1.0]` (`len == active_branches`).
+    pub done_probs: Vec<f64>,
+    /// Per-branch continuation probabilities `1 - done_prob` in `[0.0, 1.0]` (`len == active_branches`).
+    pub alive_probs: Vec<f64>,
+    /// Optional per-branch terminal bootstrap contribution (`discount * value_weight * V(s_H)`) in
+    /// `f64`, accumulated at `gamma^rollout_step` (weighted by cumulative survival `S_{rollout_step + 1}`
+    /// when `terminal_survival_weighting` is `true`, or `1.0` when `false`).
+    pub terminal_bonus: Option<Vec<f64>>,
+    /// Whether `terminal_bonus` is multiplied by full cumulative survival `S_{rollout_step + 1}`.
+    pub terminal_survival_weighting: bool,
+}
+
 /// Optional custom per-step scoring hook for [`super::WorldPlanner`].
 ///
 /// Enables heuristic rewards, latent goal-distance shaping, or custom terminal detection even on
@@ -53,6 +70,51 @@ pub trait BranchScorer {
     /// Both returned vectors must have length `ctx.active_branches` and contain only finite values
     /// (`done_probs` are clamped to `[0.0, 1.0]` by the accumulator).
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)>;
+
+    /// Optional pre-flight check invoked by [`super::WorldPlanner`] before starting a rollout
+    /// search so channel or device mismatches fail fast without wasting ODE steps.
+    fn validate_for_rollout(
+        &self,
+        _latent_channels: usize,
+        _context_len: usize,
+        _device: Device,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional full-precision `f64` scoring hook used by [`TrajectoryAccumulator::accumulate_step`].
+    ///
+    /// Receives the model's full-precision `f64` `(done_probs, alive_probs)` and optional post-step
+    /// rollout `context` (`[B, C_z * L, H_z, W_z]`, already clamped when pixel `clamp_output` is
+    /// enabled). Default implementation delegates to [`Self::score_step`].
+    fn score_step_f64(
+        &mut self,
+        ctx: &BranchScoreContext<'_>,
+        _model_done_probs_f64: &[f64],
+        _model_alive_probs_f64: &[f64],
+        _post_context: Option<&Tensor>,
+    ) -> Result<StepScore> {
+        let active = ctx.active_branches;
+        let (custom_rewards, custom_dones) = self.score_step(ctx)?;
+        if custom_rewards.len() != active || custom_dones.len() != active {
+            return Err(WorldError::Invalid(format!(
+                "BranchScorer::score_step returned ({}, {}) entries, expected ({active}, {active})",
+                custom_rewards.len(),
+                custom_dones.len()
+            )));
+        }
+        let rewards: Vec<f64> = custom_rewards.into_iter().map(f64::from).collect();
+        let done_probs: Vec<f64> = custom_dones.into_iter().map(f64::from).collect();
+        let alive_probs: Vec<f64> =
+            done_probs.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
+        Ok(StepScore {
+            rewards,
+            done_probs,
+            alive_probs,
+            terminal_bonus: None,
+            terminal_survival_weighting: true,
+        })
+    }
 }
 
 impl<F> BranchScorer for F
@@ -61,193 +123,6 @@ where
 {
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
         self(ctx)
-    }
-}
-
-enum InnerScorer<'a> {
-    Owned(Box<dyn BranchScorer + 'a>),
-    Borrowed(&'a mut (dyn BranchScorer + 'a)),
-}
-
-impl InnerScorer<'_> {
-    fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
-        match self {
-            Self::Owned(s) => s.score_step(ctx),
-            Self::Borrowed(s) => s.score_step(ctx),
-        }
-    }
-}
-
-/// `wasm32`-clean [`BranchScorer`] that bootstraps imagined rollout returns at the terminal
-/// horizon step (`ctx.rollout_step + 1 == terminal_horizon_steps`) using a [`WorldValueHead`].
-///
-/// On every non-final rollout step, passes through `(rewards, done_probs)` from the optional inner
-/// [`BranchScorer`] (or directly from the world model's reward/done heads when no inner scorer is
-/// attached). On the final rollout step `H - 1`, slices `ctx.step.raw_latents` to
-/// `0..ctx.active_branches`, runs `value_head.predict_value` under [`folo_core::no_grad`], and
-/// adds `discount * (1.0 - done_prob) * value_weight * V(s_H)` to that step's reward.
-///
-/// Combined with [`TrajectoryAccumulator`] (`survival_weighting = true`), which weights step
-/// `H - 1` by `discount^(H - 1) * S_{H - 1}`, this yields the exact survival-discounted
-/// bootstrapped return:
-///
-/// `R_total = sum_{t=0}^{H-1} gamma^t * (S_t * r_t - terminal_penalty * S_t * d_t)
-///            + gamma^H * S_H * value_weight * V(s_H)`
-///
-/// where `S_H = S_{H - 1} * (1 - d_{H - 1})`.
-pub struct ValueBootstrappedScorer<'a> {
-    value_head: &'a WorldValueHead,
-    inner: Option<InnerScorer<'a>>,
-    terminal_horizon_steps: usize,
-    discount: f32,
-    value_weight: f32,
-}
-
-impl<'a> ValueBootstrappedScorer<'a> {
-    /// Construct a [`ValueBootstrappedScorer`] using model reward/done heads for intermediate steps
-    /// and `value_head` for terminal bootstrapping at `terminal_horizon_steps` (`config.horizon *
-    /// config.action_repeat`), with default `value_weight = 1.0`.
-    pub fn new(value_head: &'a WorldValueHead, terminal_horizon_steps: usize, discount: f32) -> Result<Self> {
-        if terminal_horizon_steps == 0 {
-            return Err(WorldError::Invalid(
-                "ValueBootstrappedScorer: terminal_horizon_steps must be >= 1".into(),
-            ));
-        }
-        if !discount.is_finite() || discount <= 0.0 || discount > 1.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: discount must be finite and in (0.0, 1.0], got {discount}"
-            )));
-        }
-        Ok(Self { value_head, inner: None, terminal_horizon_steps, discount, value_weight: 1.0 })
-    }
-
-    /// Construct a [`ValueBootstrappedScorer`] matching `config.horizon * config.action_repeat`
-    /// and `config.discount`.
-    pub fn from_planner_config(value_head: &'a WorldValueHead, config: &PlannerConfig) -> Result<Self> {
-        let terminal_steps = config.horizon.checked_mul(config.action_repeat).ok_or_else(|| {
-            WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: horizon ({}) * action_repeat ({}) overflows usize",
-                config.horizon, config.action_repeat
-            ))
-        })?;
-        Self::new(value_head, terminal_steps, config.discount)
-    }
-
-    /// Attach an owned inner [`BranchScorer`] (or closure) producing per-step `(rewards, done_probs)`.
-    pub fn with_inner<S: BranchScorer + 'a>(mut self, scorer: S) -> Self {
-        self.inner = Some(InnerScorer::Owned(Box::new(scorer)));
-        self
-    }
-
-    /// Attach a mutably borrowed inner [`BranchScorer`] producing per-step `(rewards, done_probs)`.
-    pub fn with_inner_ref(mut self, scorer: &'a mut (dyn BranchScorer + 'a)) -> Self {
-        self.inner = Some(InnerScorer::Borrowed(scorer));
-        self
-    }
-
-    /// Set the scalar multiplier applied to the terminal value estimate `V(s_H)` (default `1.0`,
-    /// must be finite and `>= 0.0`).
-    pub fn with_value_weight(mut self, value_weight: f32) -> Result<Self> {
-        if !value_weight.is_finite() || value_weight < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: value_weight must be finite and >= 0.0, got {value_weight}"
-            )));
-        }
-        self.value_weight = value_weight;
-        Ok(self)
-    }
-
-    /// Borrow the underlying [`WorldValueHead`].
-    pub fn value_head(&self) -> &'a WorldValueHead {
-        self.value_head
-    }
-
-    /// Total rollout transitions (`horizon * action_repeat`) at which terminal bootstrapping triggers.
-    pub fn terminal_horizon_steps(&self) -> usize {
-        self.terminal_horizon_steps
-    }
-
-    /// Discount factor `gamma` used for the terminal bootstrap term `gamma * (1 - d_{H-1}) * V(s_H)`.
-    pub fn discount(&self) -> f32 {
-        self.discount
-    }
-
-    /// Scalar multiplier applied to `V(s_H)`.
-    pub fn value_weight(&self) -> f32 {
-        self.value_weight
-    }
-}
-
-impl BranchScorer for ValueBootstrappedScorer<'_> {
-    fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
-        let active = ctx.active_branches;
-        let (mut rewards, done_probs) = match self.inner.as_mut() {
-            Some(inner) => {
-                let (r, d) = inner.score_step(ctx)?;
-                if r.len() != active || d.len() != active {
-                    return Err(WorldError::Invalid(format!(
-                        "ValueBootstrappedScorer: inner scorer returned ({}, {}) entries, expected ({active}, {active})",
-                        r.len(),
-                        d.len()
-                    )));
-                }
-                (r, d)
-            }
-            None => (ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()),
-        };
-
-        if active == 0
-            || ctx.rollout_step.saturating_add(1) != self.terminal_horizon_steps
-            || self.value_weight == 0.0
-        {
-            return Ok((rewards, done_probs));
-        }
-
-        let batch = ctx.step.batch_size();
-        if active > batch {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: active_branches ({active}) exceeds step batch_size ({batch})"
-            )));
-        }
-        let active_latents = if active == batch {
-            ctx.step.raw_latents.clone()
-        } else {
-            ctx.step.raw_latents.narrow(0, 0, active)?
-        };
-
-        let vals = {
-            let _ng = no_grad();
-            let v = self.value_head.predict_value(&active_latents)?;
-            let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
-            v_cpu.to_vec::<f32>()?
-        };
-        if vals.len() != active {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: value_head returned {} values, expected {active}",
-                vals.len()
-            )));
-        }
-
-        let gamma = f64::from(self.discount);
-        let weight = f64::from(self.value_weight);
-        for b in 0..active {
-            let r = rewards[b];
-            let d = done_probs[b];
-            let v = vals[b];
-            if !r.is_finite() || !d.is_finite() || !v.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "ValueBootstrappedScorer: branch {b} has non-finite reward ({r}), done_prob ({d}), or value ({v})"
-                )));
-            }
-            let cont = (1.0 - f64::from(d).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let total = f64::from(r) + gamma * cont * weight * f64::from(v);
-            rewards[b] = checked_f64_to_f32(
-                total,
-                &format!("ValueBootstrappedScorer branch {b} bootstrapped reward"),
-            )?;
-        }
-
-        Ok((rewards, done_probs))
     }
 }
 
@@ -335,21 +210,28 @@ impl TrajectoryAccumulator {
                 done_probs.len()
             )));
         }
+        let rew_f64: Vec<f64> = rewards.iter().map(|&r| f64::from(r)).collect();
         let done_f64: Vec<f64> = done_probs.iter().map(|&d| f64::from(d)).collect();
         let alive_f64: Vec<f64> =
             done_f64.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
-        self.accumulate_f64_probs(rollout_step, rewards, &done_f64, &alive_f64)
+        self.accumulate_f64_full(rollout_step, &rew_f64, &done_f64, &alive_f64, None, self.survival_weighting)
     }
 
-    fn accumulate_f64_probs(
+    fn accumulate_f64_full(
         &mut self,
         rollout_step: usize,
-        rewards: &[f32],
+        rewards: &[f64],
         done_probs: &[f64],
         alive_probs: &[f64],
+        terminal_bonus: Option<&[f64]>,
+        terminal_survival_weighting: bool,
     ) -> Result<()> {
         let n = self.returns.len();
-        if rewards.len() != n || done_probs.len() != n || alive_probs.len() != n {
+        if rewards.len() != n
+            || done_probs.len() != n
+            || alive_probs.len() != n
+            || terminal_bonus.is_some_and(|tb| tb.len() != n)
+        {
             return Err(WorldError::Invalid(format!(
                 "TrajectoryAccumulator: expected {n} rewards, done_probs, and alive_probs, got {}, {}, and {}",
                 rewards.len(),
@@ -372,19 +254,33 @@ impl TrajectoryAccumulator {
             let d = d_raw.clamp(0.0, 1.0);
             let a = a_raw.clamp(0.0, 1.0);
             let s = self.survivals[b];
+            let next_surv = (s * a).clamp(0.0, 1.0);
             let step_val = if self.survival_weighting {
-                s * f64::from(r) - self.terminal_penalty * s * d
+                s * r - self.terminal_penalty * s * d
             } else {
-                f64::from(r) - self.terminal_penalty * d
+                r - self.terminal_penalty * d
             };
-            let next_ret = self.returns[b] + gamma_t * step_val;
+            let term_val = match terminal_bonus {
+                Some(tb) => {
+                    let bonus = tb[b];
+                    if !bonus.is_finite() {
+                        return Err(WorldError::Invalid(format!(
+                            "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite terminal bonus ({bonus})"
+                        )));
+                    }
+                    let tw = if terminal_survival_weighting { next_surv } else { 1.0 };
+                    tw * bonus
+                }
+                None => 0.0,
+            };
+            let next_ret = self.returns[b] + gamma_t * step_val + gamma_t * term_val;
             if !next_ret.is_finite() {
                 return Err(WorldError::Invalid(format!(
                     "TrajectoryAccumulator: branch {b} step {rollout_step} return overflowed to non-finite"
                 )));
             }
             next_returns.push(next_ret);
-            next_survivals.push((s * a).clamp(0.0, 1.0));
+            next_survivals.push(next_surv);
         }
         self.returns = next_returns;
         self.survivals = next_survivals;
@@ -402,6 +298,30 @@ impl TrajectoryAccumulator {
     pub fn accumulate_step<'a>(
         &mut self,
         step: &BatchedRolloutStep,
+        active_branches: usize,
+        horizon_step: usize,
+        repeat_step: usize,
+        rollout_step: usize,
+        actions: &[Action],
+        scorer: Option<&mut (dyn BranchScorer + 'a)>,
+    ) -> Result<()> {
+        self.accumulate_step_with_context(
+            step,
+            None,
+            active_branches,
+            horizon_step,
+            repeat_step,
+            rollout_step,
+            actions,
+            scorer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_step_with_context<'a>(
+        &mut self,
+        step: &BatchedRolloutStep,
+        post_context: Option<&Tensor>,
         active_branches: usize,
         horizon_step: usize,
         repeat_step: usize,
@@ -435,21 +355,25 @@ impl TrajectoryAccumulator {
                 model_rewards: &scores.rewards,
                 model_done_probs: &model_dones_f32,
             };
-            let (custom_rewards, custom_dones) = scorer.score_step(&ctx)?;
-            if custom_rewards.len() != active_branches || custom_dones.len() != active_branches {
-                return Err(WorldError::Invalid(format!(
-                    "BranchScorer::score_step returned ({}, {}) entries, expected ({active_branches}, {active_branches})",
-                    custom_rewards.len(),
-                    custom_dones.len()
-                )));
-            }
-            self.accumulate_values(rollout_step, &custom_rewards, &custom_dones)
-        } else {
-            self.accumulate_f64_probs(
+            let scored =
+                scorer.score_step_f64(&ctx, &scores.done_probs_f64, &scores.alive_probs_f64, post_context)?;
+            self.accumulate_f64_full(
                 rollout_step,
-                &scores.rewards,
+                &scored.rewards,
+                &scored.done_probs,
+                &scored.alive_probs,
+                scored.terminal_bonus.as_deref(),
+                scored.terminal_survival_weighting,
+            )
+        } else {
+            let rew_f64: Vec<f64> = scores.rewards.iter().map(|&r| f64::from(r)).collect();
+            self.accumulate_f64_full(
+                rollout_step,
+                &rew_f64,
                 &scores.done_probs_f64,
                 &scores.alive_probs_f64,
+                None,
+                self.survival_weighting,
             )
         }
     }
@@ -651,8 +575,9 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
                 let rollout_step = h * repeat + r;
                 let step = engine.step_batch_latents(&step_actions)?;
                 imagined_steps = imagined_steps.saturating_add(chunk_len);
-                acc.accumulate_step(
+                acc.accumulate_step_with_context(
                     &step,
+                    Some(&engine.state().context),
                     chunk_len,
                     h,
                     r,

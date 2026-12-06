@@ -158,8 +158,9 @@ fn plan_beam_in_place<'a, W: WorldModel>(
             let rollout_step = h * repeat + r;
             let step = engine.step_batch_latents(&step_actions)?;
             imagined_steps = imagined_steps.saturating_add(num_candidates);
-            acc.accumulate_step(
+            acc.accumulate_step_with_context(
                 &step,
+                Some(&engine.state().context),
                 num_candidates,
                 h,
                 r,
@@ -264,8 +265,9 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                     let rollout_step = h * repeat + r;
                     let step = engine.step_batch_latents(&step_actions)?;
                     imagined_steps = imagined_steps.saturating_add(chunk_len);
-                    acc.accumulate_step(
+                    acc.accumulate_step_with_context(
                         &step,
+                        Some(&engine.state().context),
                         chunk_len,
                         h,
                         r,

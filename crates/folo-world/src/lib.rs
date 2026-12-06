@@ -79,8 +79,8 @@ pub use model::{
     world_value_task_kind,
 };
 pub use planner::{
-    BranchScoreContext, BranchScorer, PlanResult, PlannerConfig, PlannerKind, TrajectoryAccumulator,
-    ValueBootstrappedScorer, WorldPlanner,
+    BranchScoreContext, BranchScorer, PlanResult, PlannerConfig, PlannerKind, StepScore,
+    TrajectoryAccumulator, ValueBootstrappedScorer, WorldPlanner,
 };
 pub use rollout::{RolloutEngine, RolloutState, RolloutStep};
 pub use sampler::{

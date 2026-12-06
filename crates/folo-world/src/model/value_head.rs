@@ -62,7 +62,8 @@ impl SymlogTwoHot {
         Ok(codec)
     }
 
-    /// Validate `num_bins` (`>= 3` and odd) and `max_symlog` (finite, `> 0.0`, and safe under `symexp`).
+    /// Validate `num_bins` (`>= 3` and odd) and `max_symlog` (finite, `> 0.0`, safe under `symexp`,
+    /// and producing finite non-zero bin spacing and reciprocal scale).
     pub fn validate(&self) -> Result<()> {
         if self.num_bins < 3 || self.num_bins.is_multiple_of(2) {
             return Err(WorldError::Invalid(format!(
@@ -83,31 +84,53 @@ impl SymlogTwoHot {
                 self.max_symlog
             )));
         }
+        let half_k = ((self.num_bins - 1) / 2) as f32;
+        let step = self.bin_step();
+        if !(half_k / self.max_symlog).is_finite() || !step.is_finite() || step <= 0.0 {
+            return Err(WorldError::Invalid(format!(
+                "SymlogTwoHot: max_symlog ({}) is too small for {} bins (derived bin scale overflows f32)",
+                self.max_symlog, self.num_bins
+            )));
+        }
         Ok(())
     }
 
     /// Uniform spacing between adjacent bin centers in symlog space (`2 * max_symlog / (num_bins - 1)`).
+    ///
+    /// Returns `0.0` if called on an unvalidated struct with `num_bins < 2`.
     #[inline]
     pub fn bin_step(&self) -> f32 {
+        if self.num_bins < 2 {
+            return 0.0;
+        }
         (2.0 * f64::from(self.max_symlog) / ((self.num_bins - 1) as f64)) as f32
     }
 
-    /// Uniformly spaced bin centers in `[-max_symlog, +max_symlog]` with exact `0.0` at the middle bin.
+    /// Uniformly spaced, bit-for-bit antisymmetric bin centers in `[-max_symlog, +max_symlog]` with
+    /// exact `0.0` at the middle bin.
+    ///
+    /// Returns an empty vector if called on an unvalidated struct with `num_bins < 2`.
     pub fn bin_centers(&self) -> Vec<f32> {
         let k = self.num_bins;
+        if k < 2 {
+            return Vec::new();
+        }
         let mid = k / 2;
         let max = f64::from(self.max_symlog);
-        let denom = (k - 1) as f64;
+        let half_span = mid as f64;
         let mut centers = Vec::with_capacity(k);
         for i in 0..k {
-            if i == mid {
-                centers.push(0.0);
-            } else if i == 0 {
+            if i == 0 {
                 centers.push(-self.max_symlog);
             } else if i + 1 == k {
                 centers.push(self.max_symlog);
+            } else if k % 2 == 1 && i == mid {
+                centers.push(0.0);
+            } else if k % 2 == 1 {
+                let offset = (i as isize) - (mid as isize);
+                centers.push(((offset as f64) * max / half_span) as f32);
             } else {
-                let frac = (i as f64) / denom;
+                let frac = (i as f64) / ((k - 1) as f64);
                 centers.push((-max + 2.0 * max * frac) as f32);
             }
         }
@@ -119,8 +142,18 @@ impl SymlogTwoHot {
     ///
     /// Targets are mapped via `symlog(x)` and clamped to `[-max_symlog, +max_symlog]`, then linearly
     /// interpolated onto their two adjacent bins (`w_hi = frac`, `w_lo = 1 - frac`, exact `1.0` at
-    /// bin centers and endpoints). Output tensors are detached from autograd.
+    /// bin centers and endpoints). `±Inf` saturates cleanly to endpoint bins `0` / `num_bins - 1`,
+    /// while `NaN` targets propagate `NaN` rather than silently clamping to `-max_symlog`. Output
+    /// tensors are detached from autograd.
     pub fn encode_twohot(&self, targets: &Tensor) -> Result<Tensor> {
+        self.validate()?;
+        let idx_grid = self.bin_index_tensor(targets.device())?;
+        self.encode_twohot_with_indices(targets, &idx_grid)
+    }
+
+    /// Encode scalar targets `[B]` or `[B, 1]` using a pre-uploaded `[1, num_bins]` `F32` index grid
+    /// on `targets.device()` (zero host-to-device uploads).
+    pub(crate) fn encode_twohot_with_indices(&self, targets: &Tensor, idx_grid: &Tensor) -> Result<Tensor> {
         self.validate()?;
         if !targets.dtype().is_float() {
             return Err(WorldError::Invalid(format!(
@@ -137,24 +170,27 @@ impl SymlogTwoHot {
                 )));
             }
         };
-        let dev = targets.device();
         let k = self.num_bins;
         let half_k = ((k - 1) / 2) as f32;
-        let idx_grid = self.bin_index_tensor(dev)?;
 
         with_autocast(false, || -> Result<Tensor> {
             let t_f32 = match_dtype(&targets.detach(), DType::F32)?.reshape([b])?;
             let y_sym = symlog(&t_f32)?.clamp(-self.max_symlog, self.max_symlog)?;
-            // Exact center mapping: `y_sym == 0.0` maps directly to `half_k` with zero drift.
+            // Divide by `max_symlog` before multiplying by `half_k` so `y_sym == ±max_symlog` hits
+            // exact `0.0` / `(k - 1)` for every `max_symlog` and `y_sym == 0.0` hits exact `half_k`.
             let pos = y_sym
-                .mul_scalar(half_k / self.max_symlog)?
+                .div_scalar(self.max_symlog)?
+                .mul_scalar(half_k)?
                 .add_scalar(half_k)?
                 .clamp(0.0, (k - 1) as f32)?
                 .reshape([b, 1])?;
-            // Linear hat kernel `max(0, 1 - |pos - bin_idx|)` places exact `1 - frac` on `floor(pos)`,
-            // `frac` on `floor(pos) + 1`, exact `1.0` at bin centers/endpoints, and preserves `NaN`
-            // cleanly without silent integer cast corruption.
-            let weights = pos.sub(&idx_grid)?.abs()?.rsub_scalar(1.0)?.clamp(0.0, 1.0)?;
+            // Linear hat kernel `max(0, 1 - |pos - bin_idx|)` places exact `1 - frac` on `floor(pos)`
+            // and `frac` on `floor(pos) + 1` (exact `1.0` at bin centers and saturated endpoints).
+            let raw_weights = pos.sub(idx_grid)?.abs()?.rsub_scalar(1.0)?.clamp(0.0, 1.0)?;
+            // `Tensor::clamp` replaces `NaN` with `lo` (`min_num`/`max_num`), so explicitly propagate
+            // `NaN` targets while preserving saturated `±Inf` endpoints (`Inf == Inf` is true).
+            let t_col = t_f32.reshape([b, 1])?;
+            let weights = t_col.eq(&t_col)?.where_cond(&raw_weights, &t_col)?;
             Ok(weights)
         })
     }
@@ -163,7 +199,8 @@ impl SymlogTwoHot {
     /// `symexp(sum_k softmax(logits)_k * bin_k)`.
     ///
     /// Always promotes logits to `F32` with autocast disabled so `F16` inference remains numerically
-    /// accurate across wide value ranges.
+    /// accurate across wide value ranges, and preserves `NaN` on invalid logits (`NaN`, `+Inf`, or
+    /// all-`-Inf`) rather than silently clamping them to `-symexp(max_symlog)`.
     pub fn decode_expectation(&self, logits: &Tensor) -> Result<Tensor> {
         self.validate()?;
         let bins = self.bin_centers_tensor(logits.device())?;
@@ -178,14 +215,34 @@ impl SymlogTwoHot {
         with_autocast(false, || -> Result<Tensor> {
             let logits_f32 = match_dtype(logits, DType::F32)?;
             let probs = logits_f32.softmax(1)?;
-            let symlog_val = probs.mul(bins_f32)?.sum(1, false)?.clamp(-self.max_symlog, self.max_symlog)?;
+            let raw = probs.mul(bins_f32)?.sum(1, false)?;
+            let clamped = raw.clamp(-self.max_symlog, self.max_symlog)?;
+            // Preserve `NaN` from invalid logits (`NaN`, `+Inf`, all-`-Inf`) through `clamp`.
+            let symlog_val = raw.eq(&raw)?.where_cond(&clamped, &raw)?;
             symexp(&symlog_val)
         })
     }
 
     /// Compute the batch-averaged two-hot cross-entropy loss in `F32` (AMP-safe):
     /// `mean_b(-sum_k twohot(targets_b)_k * log_softmax(logits_b)_k)`.
+    ///
+    /// Zero-weight bins are masked out before multiplying by `log_softmax(logits)` so `-inf` logits
+    /// in zero-weight bins do not introduce `0 * -inf = NaN`, while `NaN` targets or `NaN`/`+inf`
+    /// logits still propagate `NaN` cleanly.
     pub fn loss(&self, logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
+        self.validate()?;
+        let idx_grid = self.bin_index_tensor(logits.device())?;
+        self.loss_with_indices(logits, targets, &idx_grid)
+    }
+
+    /// Compute the batch-averaged two-hot cross-entropy loss using a pre-uploaded `[1, num_bins]`
+    /// `F32` index grid on `logits.device()` (zero host-to-device uploads).
+    pub(crate) fn loss_with_indices(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        idx_grid: &Tensor,
+    ) -> Result<Tensor> {
         self.validate()?;
         let (b, _) = validate_logits(logits, self.num_bins, "SymlogTwoHot::loss")?;
         if logits.device() != targets.device() {
@@ -212,9 +269,13 @@ impl SymlogTwoHot {
 
         with_autocast(false, || -> Result<Tensor> {
             let logits_f32 = match_dtype(logits, DType::F32)?;
-            let twohot = self.encode_twohot(targets)?;
+            let twohot = self.encode_twohot_with_indices(targets, idx_grid)?;
             let log_probs = logits_f32.log_softmax(1)?;
-            let per_sample = twohot.mul(&log_probs)?.sum(1, false)?.neg()?;
+            // Mask zero-weight entries so `-inf` logits on zero-weight bins do not produce `0 * -inf = NaN`
+            // (NaN targets still yield `NaN * 0 = NaN`, and NaN/+inf logits poison all `log_probs`).
+            let zero = Tensor::zeros_with(log_probs.shape().clone(), DType::F32, log_probs.device())?;
+            let safe_log_probs = twohot.gt_scalar(0.0)?.where_cond(&log_probs, &zero)?;
+            let per_sample = twohot.mul(&safe_log_probs)?.sum(1, false)?.neg()?;
             Ok(per_sample.mean_all()?)
         })
     }
@@ -333,7 +394,8 @@ impl WorldValueHeadConfig {
         format!("folo-world-value-c{}b{}", self.in_channels, self.dist.num_bins)
     }
 
-    /// Validate all architecture and distributional hyperparameters.
+    /// Validate all architecture and distributional hyperparameters (including overflow checks on
+    /// derived layer dimensions and tensor element counts).
     pub fn validate(&self) -> Result<()> {
         if self.in_channels == 0 {
             return Err(WorldError::Invalid("WorldValueHeadConfig: in_channels must be >= 1".into()));
@@ -344,11 +406,6 @@ impl WorldValueHeadConfig {
                 self.channels.len()
             )));
         }
-        for (i, &c) in self.channels.iter().enumerate() {
-            if c == 0 {
-                return Err(WorldError::Invalid(format!("WorldValueHeadConfig: channels[{i}] must be >= 1")));
-            }
-        }
         if self.hidden_dim == 0 {
             return Err(WorldError::Invalid("WorldValueHeadConfig: hidden_dim must be >= 1".into()));
         }
@@ -356,6 +413,34 @@ impl WorldValueHeadConfig {
             return Err(WorldError::Invalid("WorldValueHeadConfig: groups must be >= 1".into()));
         }
         self.dist.validate()?;
+
+        let mut cur_ch = self.in_channels;
+        for (i, &out_ch) in self.channels.iter().enumerate() {
+            if out_ch == 0 {
+                return Err(WorldError::Invalid(format!("WorldValueHeadConfig: channels[{i}] must be >= 1")));
+            }
+            if out_ch.checked_mul(cur_ch).and_then(|v| v.checked_mul(9)).is_none() {
+                return Err(WorldError::Invalid(format!(
+                    "WorldValueHeadConfig: stage {i} conv weight [{out_ch}, {cur_ch}, 3, 3] overflows usize"
+                )));
+            }
+            cur_ch = out_ch;
+        }
+        let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
+            WorldError::Invalid(format!("WorldValueHeadConfig: 2 * last_channels ({cur_ch}) overflows usize"))
+        })?;
+        if self.hidden_dim.checked_mul(pooled_dim).is_none() {
+            return Err(WorldError::Invalid(format!(
+                "WorldValueHeadConfig: fc1 weight [{}, {pooled_dim}] overflows usize",
+                self.hidden_dim
+            )));
+        }
+        if self.dist.num_bins.checked_mul(self.hidden_dim).is_none() {
+            return Err(WorldError::Invalid(format!(
+                "WorldValueHeadConfig: out weight [{}, {}] overflows usize",
+                self.dist.num_bins, self.hidden_dim
+            )));
+        }
         Ok(())
     }
 }
@@ -406,6 +491,9 @@ pub struct WorldValueHead {
     /// Pre-computed `[1, num_bins]` `F32` bin centers kept on the model's device (never quantized to
     /// `F16` and excluded from `.folo` weights since it is deterministically derived from `config`).
     bins_f32: Tensor,
+    /// Pre-computed `[1, num_bins]` `F32` bin indices `0..num_bins` kept on the model's device so
+    /// training loss calls incur zero per-minibatch host-to-device uploads.
+    idx_grid_f32: Tensor,
 }
 
 impl WorldValueHead {
@@ -418,13 +506,17 @@ impl WorldValueHead {
             stages.push(ValueConvStage::new(cur_ch, out_ch, config.groups, rng)?);
             cur_ch = out_ch;
         }
-        let fc1 = Linear::new(2 * cur_ch, config.hidden_dim, true, rng);
+        let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
+            WorldError::Invalid(format!("WorldValueHead: 2 * last_channels ({cur_ch}) overflows usize"))
+        })?;
+        let fc1 = Linear::new(pooled_dim, config.hidden_dim, true, rng);
         // Zero-initialise the final projection layer (DreamerV3 trick) so initial V(s) == 0.0.
         let out_w = Tensor::zeros([config.dist.num_bins, config.hidden_dim]).requires_grad_();
         let out_b = Tensor::zeros([config.dist.num_bins]).requires_grad_();
         let out = Linear::from_tensors(out_w, Some(out_b))?;
         let bins_f32 = config.dist.bin_centers_tensor(Device::Cpu)?;
-        Ok(Self { config, stages, fc1, out, bins_f32 })
+        let idx_grid_f32 = config.dist.bin_index_tensor(Device::Cpu)?;
+        Ok(Self { config, stages, fc1, out, bins_f32, idx_grid_f32 })
     }
 
     /// Model configuration (architecture & [`SymlogTwoHot`] codec).
@@ -519,15 +611,33 @@ impl WorldValueHead {
         Ok(self.out.forward(&hidden)?)
     }
 
-    /// Predict scalar state values `[B]` in `F32` via `symexp(E[bins | x])`.
-    pub fn predict_value(&self, x: &Tensor) -> Result<Tensor> {
-        let logits = self.forward_logits(x)?;
+    /// Decode pre-computed two-hot logits `[B, num_bins]` into scalar values `[B]` in `F32` using
+    /// the cached device-resident bin centers (zero host-to-device uploads).
+    pub fn decode_logits(&self, logits: &Tensor) -> Result<Tensor> {
         let bins = if self.bins_f32.device() == logits.device() {
             self.bins_f32.clone()
         } else {
             self.bins_f32.to_device(logits.device())?
         };
-        self.config.dist.decode_expectation_with_bins(&logits, &bins)
+        self.config.dist.decode_expectation_with_bins(logits, &bins)
+    }
+
+    /// Compute the two-hot cross-entropy loss from pre-computed `logits` (`[B, num_bins]`) and
+    /// `targets` (`[B]` or `[B, 1]`) using the cached device-resident bin index grid (zero
+    /// host-to-device uploads).
+    pub fn loss_from_logits(&self, logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
+        let idx_grid = if self.idx_grid_f32.device() == logits.device() {
+            self.idx_grid_f32.clone()
+        } else {
+            self.idx_grid_f32.to_device(logits.device())?
+        };
+        self.config.dist.loss_with_indices(logits, targets, &idx_grid)
+    }
+
+    /// Predict scalar state values `[B]` in `F32` via `symexp(E[bins | x])`.
+    pub fn predict_value(&self, x: &Tensor) -> Result<Tensor> {
+        let logits = self.forward_logits(x)?;
+        self.decode_logits(&logits)
     }
 
     /// Serialise this [`WorldValueHead`] into an in-memory `.folo` (`folo.task = "world-value"`)
@@ -581,6 +691,7 @@ impl Module for WorldValueHead {
             t.tensor.to_device_(device)?;
         }
         self.bins_f32.to_device_(device)?;
+        self.idx_grid_f32.to_device_(device)?;
         Ok(())
     }
 }
@@ -641,6 +752,7 @@ impl WorldValueHeadMeta {
 }
 
 fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig) -> Result<()> {
+    cfg.validate()?;
     let mut expected: Vec<(String, Vec<usize>)> = Vec::new();
     let mut cur_ch = cfg.in_channels;
     for (i, &out_ch) in cfg.channels.iter().enumerate() {
@@ -649,12 +761,16 @@ fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig
         expected.push((format!("stages.{i}.norm.bias"), vec![out_ch]));
         cur_ch = out_ch;
     }
-    expected.push(("fc1.weight".into(), vec![cfg.hidden_dim, 2 * cur_ch]));
+    let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
+        WorldError::Invalid(format!("world-value header: 2 * last_channels ({cur_ch}) overflows usize"))
+    })?;
+    expected.push(("fc1.weight".into(), vec![cfg.hidden_dim, pooled_dim]));
     expected.push(("fc1.bias".into(), vec![cfg.hidden_dim]));
     expected.push(("out.weight".into(), vec![cfg.dist.num_bins, cfg.hidden_dim]));
     expected.push(("out.bias".into(), vec![cfg.dist.num_bins]));
 
-    let use_ema = file.info("ema.stages.0.conv.weight").is_some();
+    // Match `FoloFile::load_for_inference`'s exact EMA namespace selection (`file.has_ema()`).
+    let use_ema = file.has_ema();
     for (name, want_shape) in expected {
         let key = if use_ema { format!("ema.{name}") } else { name };
         let info = file.info(&key).ok_or_else(|| {

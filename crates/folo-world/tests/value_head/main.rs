@@ -3,6 +3,8 @@
 //! native value training (`ValueHeadTrainer`), and terminal MPC bootstrapping
 //! (`ValueBootstrappedScorer` across `Exhaustive`, `BeamSearch`, `Cem`, and `Mppi`).
 
+mod regressions;
+
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Device, Tensor, no_grad};
