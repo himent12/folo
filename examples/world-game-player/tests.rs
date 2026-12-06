@@ -438,7 +438,7 @@ fn smoke_3d_racer3d_latent_dit_failed_retrain_safety_and_vae_fingerprint() {
 
     // Failed retrain into the same `--out` (invalid patch_size=3) must NOT corrupt existing vae.folo.
     let vae_bytes_before = std::fs::read(dir.path().join("vae.folo")).unwrap();
-    let bad_retrain = TrainArgs { patch_size: Some(3), seed: 999, ..base_train };
+    let bad_retrain = TrainArgs { patch_size: Some(3), seed: 999, ..base_train.clone() };
     assert!(run_train(&bad_retrain).is_err());
     assert_eq!(std::fs::read(dir.path().join("vae.folo")).unwrap(), vae_bytes_before);
     assert!(load_any_world_model(&dir.path().join("model.folo"), None, Device::Cpu).is_ok());
@@ -459,4 +459,32 @@ fn smoke_3d_racer3d_latent_dit_failed_retrain_safety_and_vae_fingerprint() {
         load_any_world_model(&dir.path().join("model.folo"), Some(&wrong_vae_path), Device::Cpu).is_err(),
         "mismatched VAE fingerprint must be rejected on load"
     );
+
+    // `--bptt > --episode-len` must be rejected up front; `--episode-len 1` with `--context-len 2`
+    // and `--val-episodes 1` must skip held-out PSNR cleanly and still write `summary.json`.
+    let bptt_too_long = TrainArgs {
+        mode: ModelMode::Pixel,
+        backbone: Backbone::Unet,
+        episode_len: Some(2),
+        bptt: 3,
+        ..base_train.clone()
+    };
+    assert!(run_train(&bptt_too_long).is_err());
+
+    let short_dir = TestDir::new("wgp-short-val");
+    let short_train = TrainArgs {
+        game: "pong".into(),
+        mode: ModelMode::Pixel,
+        backbone: Backbone::Unet,
+        episode_len: Some(1),
+        context_len: 2,
+        bptt: 1,
+        val_episodes: 1,
+        continuous: Some(false),
+        out: short_dir.path().to_path_buf(),
+        ..base_train
+    };
+    let short_sum = run_train(&short_train).expect("short episode train with val skips val_psnr cleanly");
+    assert!(short_sum.val_psnr_1step.is_none());
+    assert!(short_dir.path().join("summary.json").exists());
 }

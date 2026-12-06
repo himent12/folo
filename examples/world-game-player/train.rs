@@ -142,6 +142,11 @@ fn evaluate_val_psnr<W: WorldModel>(
     max_episodes: usize,
     seed: u64,
 ) -> Result<Option<f32>> {
+    let min_frames = model.config().context_len + 1;
+    let has_eligible = (0..val_ds.len()).any(|i| val_ds.episode_len(i) >= min_frames);
+    if !has_eligible {
+        return Ok(None);
+    }
     let mut engine = RolloutEngine::new(model, sample_cfg, seed ^ 0xE7A1)?;
     let res = WorldEvaluator::evaluate_dataset(
         &mut engine,
@@ -174,6 +179,12 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
         return Err(WorldError::Invalid(
             "train requires episodes, episode_len, epochs, batch_size, and bptt all >= 1".into(),
         ));
+    }
+    if args.bptt > episode_len {
+        return Err(WorldError::Invalid(format!(
+            "train requires --bptt ({}) <= --episode-len ({episode_len})",
+            args.bptt
+        )));
     }
     if args.mode == ModelMode::Latent && args.vae_epochs == 0 {
         return Err(WorldError::Invalid("latent mode requires --vae-epochs >= 1".into()));
@@ -312,6 +323,12 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
         episode_len,
         args.seed,
     )?;
+    if !train_ds.episodes.iter().any(|ep| ep.frames.len() > args.bptt) {
+        return Err(WorldError::Invalid(format!(
+            "no collected training episode exceeded --bptt {} steps (increase --episode-len or reduce --bptt)",
+            args.bptt
+        )));
+    }
     let val_ds = if args.val_episodes > 0 {
         Some(collect_dataset(
             spec,
@@ -384,12 +401,15 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
         trained_vae = Some(best_vae);
     }
 
+    let vae_filename = vae_fingerprint.as_ref().map(|fp| format!("vae-{fp}.folo"));
     let model_metrics = serde_json::json!({
         "game": spec.name,
         "vae_fingerprint": vae_fingerprint,
+        "vae_file": vae_filename,
     });
     let model_path = args.out.join("model.folo");
-    let vae_path = trained_vae.as_ref().map(|_| args.out.join("vae.folo"));
+    let vae_versioned_path = vae_filename.as_ref().map(|name| args.out.join(name));
+    let vae_alias_path = trained_vae.as_ref().map(|_| args.out.join("vae.folo"));
 
     let (
         model_params,
@@ -443,7 +463,7 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
             let best_model = trainer.into_best_model();
 
             std::fs::create_dir_all(&args.out)?;
-            if let (Some(v), Some(vp)) = (&trained_vae, &vae_path) {
+            if let (Some(v), Some(vp)) = (&trained_vae, &vae_versioned_path) {
                 save_world_vae(vp, v, &WorldVaeMeta::from_model(v)?, None)?;
             }
             let meta = WorldWeightsMeta::new(
@@ -453,6 +473,9 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
                 Some(action_space.clone()),
             )?;
             save_world_weights(&model_path, &best_model, &meta, Some(model_metrics))?;
+            if let (Some(v), Some(vp)) = (&trained_vae, &vae_alias_path) {
+                save_world_vae(vp, v, &WorldVaeMeta::from_model(v)?, None)?;
+            }
 
             let val_psnr = if let Some(ref vds) = val_ds {
                 if let Some(ref v) = trained_vae {
@@ -491,7 +514,7 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
             let n_params = res.model.num_parameters();
 
             std::fs::create_dir_all(&args.out)?;
-            if let (Some(v), Some(vp)) = (&trained_vae, &vae_path) {
+            if let (Some(v), Some(vp)) = (&trained_vae, &vae_versioned_path) {
                 save_world_vae(vp, v, &WorldVaeMeta::from_model(v)?, None)?;
             }
             let meta = DiTWeightsMeta::new(
@@ -501,6 +524,9 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
                 Some(action_space.clone()),
             )?;
             save_dit_weights(&model_path, &res.model, &meta, Some(model_metrics))?;
+            if let (Some(v), Some(vp)) = (&trained_vae, &vae_alias_path) {
+                save_world_vae(vp, v, &WorldVaeMeta::from_model(v)?, None)?;
+            }
 
             let val_psnr = if let Some(ref vds) = val_ds {
                 if let Some(ref v) = trained_vae {
@@ -544,7 +570,7 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummaryReport> {
         amp: args.amp,
         device: format!("{device:?}"),
         model_path: model_path.clone(),
-        vae_path,
+        vae_path: vae_versioned_path,
         vae_fingerprint,
         vae_final_psnr,
         vae_latent_scale,

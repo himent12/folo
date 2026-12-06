@@ -157,8 +157,9 @@ pub(crate) fn apply_step1_self_forcing(
     let gt_last = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
     let mask_cpu = Tensor::from_slice(&prefix.mask, [b, 1, 1, 1])?;
     let mask_4d = if device.is_cpu() { mask_cpu } else { mask_cpu.to_device(device)? };
-    let keep_gt = mask_4d.rsub_scalar(1.0)?;
-    let blended = x_sf.mul(&mask_4d)?.add(&gt_last.mul(&keep_gt)?)?;
+    let zero = Tensor::zeros_with([1, 1, 1, 1], DType::F32, device)?;
+    let take_sf = mask_4d.gt(&zero)?.broadcast_to(gt_last.dims())?;
+    let blended = take_sf.where_cond(&x_sf, &gt_last)?;
     if l == 1 { Ok(blended) } else { Ok(Tensor::cat(&[gt_ctx.narrow(1, 0, c_z * (l - 1))?, blended], 1)?) }
 }
 

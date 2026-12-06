@@ -56,6 +56,31 @@ fn print_games() {
 }
 
 pub(crate) fn run_demo(args: &DemoArgs) -> Result<()> {
+    // Pre-validate play/dream parameters before spending compute on training.
+    if args.play_steps == 0 || args.play_episodes == 0 || args.dream_steps == 0 {
+        return Err(folo_world::WorldError::Invalid(
+            "demo requires --play-steps, --play-episodes, and --dream-steps all >= 1".into(),
+        ));
+    }
+    args.sampling.to_sample_config()?;
+    let spec = games::find_game(&args.train.game)?;
+    let probe_res = [
+        args.train.width.unwrap_or(spec.default_resolution[0]),
+        args.train.height.unwrap_or(spec.default_resolution[1]),
+    ];
+    let probe_env = spec.make_env(Some(probe_res), args.play_steps, args.train.continuous)?;
+    spec.planner_config(
+        &probe_env.action_space(),
+        args.planner.planner,
+        args.planner.horizon,
+        args.planner.branches,
+        args.planner.beam_width,
+        args.planner.iterations,
+        args.planner.discount,
+        args.planner.terminal_penalty,
+        args.train.seed,
+    )?;
+
     let train_report = run_train(&args.train)?;
     let play_args = PlayArgs {
         model: train_report.model_path.clone(),

@@ -11,7 +11,7 @@ use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, sa
 use folo_world::{
     DiTWorldConfig, DiTWorldModel, FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, OdeSolver,
     Result, SpatialCodec, VelocityOutput, WORLD_FAMILY, WorldActionConfig, WorldError, WorldModel,
-    WorldModelConfig, WorldVae, load_world_vae, load_world_weights,
+    WorldModelConfig, WorldVae, load_world_vae, load_world_weights_from_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -152,9 +152,8 @@ pub fn save_dit_weights(
     Ok(())
 }
 
-/// Load a [`DiTWorldModel`] from a `.folo` weights file into eval mode with strict metadata validation.
-pub fn load_dit_weights(path: impl AsRef<Path>) -> Result<(DiTWorldModel, DiTWeightsMeta)> {
-    let file = FoloFile::open(path)?;
+/// Load a [`DiTWorldModel`] from an already-opened [`FoloFile`] into eval mode.
+fn load_dit_weights_from_file(file: &FoloFile) -> Result<(DiTWorldModel, DiTWeightsMeta)> {
     if file.task() != TaskKind::World {
         return Err(WorldError::Invalid(format!("expected folo.task = `world`, found `{}`", file.task())));
     }
@@ -167,6 +166,13 @@ pub fn load_dit_weights(path: impl AsRef<Path>) -> Result<(DiTWorldModel, DiTWei
     file.load_for_inference(&model)?;
     model.eval();
     Ok((model, meta))
+}
+
+/// Load a [`DiTWorldModel`] from a `.folo` weights file into eval mode with strict metadata validation.
+#[cfg(test)]
+pub fn load_dit_weights(path: impl AsRef<Path>) -> Result<(DiTWorldModel, DiTWeightsMeta)> {
+    let file = FoloFile::open(path)?;
+    load_dit_weights_from_file(&file)
 }
 
 /// Unified [`WorldModel`] enum enabling one shared `RolloutEngine` / `WorldPlanner` path across
@@ -318,11 +324,26 @@ pub fn validate_model_matches_game(
     Ok(())
 }
 
-fn discover_vae_path(model_path: &Path, explicit_vae: Option<&Path>) -> Result<PathBuf> {
+fn discover_vae_path(
+    model_path: &Path,
+    explicit_vae: Option<&Path>,
+    hinted_filename: Option<&str>,
+) -> Result<PathBuf> {
     if let Some(p) = explicit_vae {
         return Ok(p.to_path_buf());
     }
     let parent = model_path.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(name) = hinted_filename
+        && !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+    {
+        let hinted = parent.join(name);
+        if hinted.exists() {
+            return Ok(hinted);
+        }
+    }
     let candidates = [
         parent.join("vae.folo"),
         parent.join("vae_best.folo"),
@@ -385,7 +406,9 @@ pub fn load_any_world_model(
     vae_path: Option<&Path>,
     device: Device,
 ) -> Result<(LoadedWorldModel, LoadedModelInfo)> {
-    let file = FoloFile::open(model_path)?;
+    // Read the `.folo` file once so metadata and tensor weights always come from the same snapshot.
+    let bytes = std::fs::read(model_path)?;
+    let file = FoloFile::from_bytes(bytes.clone())?;
     if file.task() != TaskKind::World {
         return Err(WorldError::Invalid(format!(
             "expected folo.task = `world` in `{}`, found `{}`",
@@ -400,11 +423,13 @@ pub fn load_any_world_model(
         cm.metrics.as_ref().and_then(|m| m.get("game")).and_then(|v| v.as_str()).map(String::from);
     let expected_vae_fp =
         cm.metrics.as_ref().and_then(|m| m.get("vae_fingerprint")).and_then(|v| v.as_str()).map(String::from);
+    let hinted_vae_file =
+        cm.metrics.as_ref().and_then(|m| m.get("vae_file")).and_then(|v| v.as_str()).map(String::from);
     let probe: FamilyProbe = cm.parse_config()?;
 
     match probe.family.as_str() {
         WORLD_FAMILY => {
-            let (mut unet, meta) = load_world_weights(model_path)?;
+            let (mut unet, meta) = load_world_weights_from_bytes(bytes)?;
             if unet.device() != device {
                 unet.to_device(device)?;
             }
@@ -412,7 +437,7 @@ pub fn load_any_world_model(
             let cfg = unet.config().clone();
             let mode = if cfg.latent_space { ModelMode::Latent } else { ModelMode::Pixel };
             let loaded = if cfg.latent_space {
-                let vp = discover_vae_path(model_path, vae_path)?;
+                let vp = discover_vae_path(model_path, vae_path, hinted_vae_file.as_deref())?;
                 let vae = load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, unet.weight_dtype())?;
                 LoadedWorldModel::LatentUnet(LatentFlowWorldModel::new(unet, vae)?)
             } else {
@@ -434,7 +459,7 @@ pub fn load_any_world_model(
             Ok((loaded, info))
         }
         DIT_WORLD_FAMILY => {
-            let (mut dit, meta) = load_dit_weights(model_path)?;
+            let (mut dit, meta) = load_dit_weights_from_file(&file)?;
             if dit.device() != device {
                 dit.to_device(device)?;
             }
@@ -442,7 +467,7 @@ pub fn load_any_world_model(
             let cfg = dit.config().clone();
             let mode = if cfg.latent_space { ModelMode::Latent } else { ModelMode::Pixel };
             let loaded = if cfg.latent_space {
-                let vp = discover_vae_path(model_path, vae_path)?;
+                let vp = discover_vae_path(model_path, vae_path, hinted_vae_file.as_deref())?;
                 let vae = load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, dit.weight_dtype())?;
                 LoadedWorldModel::LatentDit(LatentDiTWorldModel::new(dit, vae)?)
             } else {
