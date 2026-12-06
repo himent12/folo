@@ -503,9 +503,16 @@ pub(super) async fn evaluate_trajectories_async(
         }
         engine.restore_state(chunk_root).map_err(err)?;
 
-        let total_substeps = horizon * repeat;
-        let mut specs = Vec::with_capacity(total_substeps);
-        let mut tensors = Vec::with_capacity(total_substeps * 2);
+        const SCORE_FLUSH_SUBSTEPS: usize = 16;
+        let flush_cap = (horizon * repeat).min(SCORE_FLUSH_SUBSTEPS);
+        let mut specs = Vec::with_capacity(flush_cap);
+        let mut tensors = Vec::with_capacity(flush_cap * 2);
+        let mut acc = AsyncTrajectoryAccumulator::new(
+            chunk_len,
+            config.discount,
+            config.terminal_penalty,
+            config.survival_weighting,
+        );
 
         for h in 0..horizon {
             step_actions.clear();
@@ -521,16 +528,17 @@ pub(super) async fn evaluate_trajectories_async(
                 let step = engine.step_batch_latents(&step_actions).map_err(err)?;
                 imagined_steps = imagined_steps.saturating_add(chunk_len);
                 specs.push(prepare_step_score_tensors(&step, chunk_len, rollout_step, &mut tensors)?);
+                if specs.len() >= SCORE_FLUSH_SUBSTEPS {
+                    let batch_tensors = std::mem::take(&mut tensors);
+                    download_and_accumulate_steps(&mut acc, &specs, batch_tensors, gpu).await?;
+                    specs.clear();
+                }
             }
         }
 
-        let mut acc = AsyncTrajectoryAccumulator::new(
-            chunk_len,
-            config.discount,
-            config.terminal_penalty,
-            config.survival_weighting,
-        );
-        download_and_accumulate_steps(&mut acc, &specs, tensors, gpu).await?;
+        if !specs.is_empty() {
+            download_and_accumulate_steps(&mut acc, &specs, tensors, gpu).await?;
+        }
         returns.extend_from_slice(acc.returns_f64());
         survivals.extend_from_slice(acc.survivals_f64());
     }

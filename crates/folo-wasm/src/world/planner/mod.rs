@@ -2,8 +2,8 @@
 //!
 //! Lazily caches a [`CpuWorldPlanner`] (backed directly by [`folo_world::WorldPlanner`]) on CPU or a
 //! [`GpuAsyncPlanner`] (backed by [`BatchedWorldEngine`] + [`folo_gpu::download_many_async`] +
-//! [`folo_world::TrajectoryAccumulator`]) on WebGPU, sharing model weights via `Arc` with zero tensor
-//! duplication and dropping all `RefCell` borrows before `.await`ing GPU readbacks.
+//! full-precision `f64` [`AsyncTrajectoryAccumulator`]) on WebGPU, sharing model weights via `Arc`
+//! with zero tensor duplication and dropping all `RefCell` borrows before `.await`ing GPU readbacks.
 
 mod async_gpu;
 mod beam_async;
@@ -178,11 +178,11 @@ impl WorldRuntime {
             if stale || reset_during_plan {
                 planner.reset_warm_start();
             }
-            if inner.planner.is_none() {
-                inner.planner = Some(planner);
-            }
             if !stale {
+                inner.planner = Some(planner);
                 inner.in_flight_gen = None;
+            } else if inner.planner.is_none() && inner.in_flight_gen.is_none() {
+                inner.planner = Some(planner);
             }
             if stale {
                 return Err("plan cancelled by concurrent reset or restore".into());

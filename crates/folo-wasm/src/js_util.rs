@@ -57,6 +57,15 @@ fn try_js_primitive(v: &JsValue, path: &str) -> Result<Option<serde_json::Value>
 /// unwrapping boxed primitives, and strictly rejecting `NaN` / `±Infinity` (unlike `JSON.stringify`, which turns
 /// them into `null`).
 fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serde_json::Value>, JsValue> {
+    js_to_json_value_with(v, path, depth, reject_omitted_js_field)
+}
+
+fn js_to_json_value_with(
+    v: &JsValue,
+    path: &str,
+    depth: usize,
+    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
+) -> Result<Option<serde_json::Value>, JsValue> {
     if depth > 8 {
         return Err(js_err("invalid options: object nesting too deep"));
     }
@@ -119,7 +128,7 @@ fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serd
         for i in 0..len {
             let item = js_sys::Reflect::get_u32(cur, i)
                 .map_err(|_| js_err(format!("invalid options: cannot read {path}[{i}]")))?;
-            let val = js_to_json_value(&item, &format!("{path}[{i}]"), depth + 1)?
+            let val = js_to_json_value_with(&item, &format!("{path}[{i}]"), depth + 1, reject_omitted)?
                 .unwrap_or(serde_json::Value::Null);
             items.push(val);
         }
@@ -135,18 +144,46 @@ fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serd
         let prop = js_sys::Reflect::get(cur, &key)
             .map_err(|_| js_err(format!("invalid options: cannot read property `{name}`")))?;
         let child = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-        if let Some(val) = js_to_json_value(&prop, &child, depth + 1)? {
+        if let Some(val) = js_to_json_value_with(&prop, &child, depth + 1, reject_omitted)? {
             map.insert(name, val);
         } else {
-            reject_omitted_js_field(path, &name, prop.is_undefined()).map_err(js_err)?;
+            reject_omitted(path, &name, prop.is_undefined()).map_err(js_err)?;
         }
     }
     Ok(Some(serde_json::Value::Object(map)))
 }
 
+/// Recognized `WorldPlanOptions` keys where a supplied function, symbol, or `toJSON() -> undefined`
+/// must be rejected rather than silently falling back to defaults.
+const WORLD_PLAN_OPTION_KEYS: &[&str] = &[
+    "strategy",
+    "horizon",
+    "branches",
+    "numSamples",
+    "budget",
+    "beamWidth",
+    "iterations",
+    "elites",
+    "numElites",
+    "temperature",
+    "discount",
+    "terminalPenalty",
+    "survivalWeighting",
+    "warmStart",
+    "actionRepeat",
+    "initStd",
+    "minStd",
+    "momentum",
+    "noiseMode",
+    "seed",
+    "solver",
+    "denoiseSteps",
+    "cfgScale",
+];
+
 /// Reject JS `undefined` / function / symbol (or `toJSON() -> undefined`) values where silently dropping them
-/// would hide an invalid `perClassConf` entry, a non-object `perClassConf` value, or a function/symbol
-/// passed to any top-level option.
+/// would hide an invalid `perClassConf` entry or non-object `perClassConf` value. Unknown extra fields on
+/// detector/tracker options (such as user callbacks) remain ignored as documented.
 pub(crate) fn reject_omitted_js_field(
     parent_path: &str,
     name: &str,
@@ -158,9 +195,19 @@ pub(crate) fn reject_omitted_js_field(
     if parent_path.is_empty() && name == "perClassConf" && !prop_is_undefined {
         return Err("invalid options: perClassConf must be an object mapping class IDs to thresholds".into());
     }
-    if !prop_is_undefined {
-        let full = if parent_path.is_empty() { name.to_string() } else { format!("{parent_path}.{name}") };
-        return Err(format!("invalid options: {full} cannot be a function, symbol, or undefined toJSON()"));
+    Ok(())
+}
+
+/// Stricter variant of [`reject_omitted_js_field`] for `WorldPlanOptions`: rejects functions, symbols,
+/// or `toJSON() -> undefined` on any recognized planner option key while still ignoring unknown extra
+/// keys and treating explicit `undefined` as omitted.
+pub(crate) fn reject_omitted_world_plan_field(
+    parent_path: &str,
+    name: &str,
+    prop_is_undefined: bool,
+) -> Result<(), String> {
+    if parent_path.is_empty() && !prop_is_undefined && WORLD_PLAN_OPTION_KEYS.contains(&name) {
+        return Err(format!("invalid options: {name} cannot be a function, symbol, or undefined toJSON()"));
     }
     Ok(())
 }
@@ -275,20 +322,28 @@ pub(crate) fn validate_track_option_f64_ranges(
     Ok(())
 }
 
-fn parse_options_with<T: serde::de::DeserializeOwned + Default>(
+fn parse_options_with_policy<T: serde::de::DeserializeOwned + Default>(
     v: Option<&JsValue>,
     validate: fn(&serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
 ) -> Result<T, JsValue> {
     let Some(v) = v.filter(|v| !v.is_undefined() && !v.is_null()) else { return Ok(T::default()) };
     if !v.is_object() || is_js_array(v)? {
         return Err(js_err("options must be an object"));
     }
-    let Some(serde_json::Value::Object(map)) = js_to_json_value(v, "", 0)? else {
+    let Some(serde_json::Value::Object(map)) = js_to_json_value_with(v, "", 0, reject_omitted)? else {
         return Err(js_err("options must be an object"));
     };
     validate(&map).map_err(js_err)?;
     serde_json::from_value(serde_json::Value::Object(map))
         .map_err(|e| js_err(format!("invalid options: {e}")))
+}
+
+fn parse_options_with<T: serde::de::DeserializeOwned + Default>(
+    v: Option<&JsValue>,
+    validate: fn(&serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<T, JsValue> {
+    parse_options_with_policy(v, validate, reject_omitted_js_field)
 }
 
 /// Parse a JS options object cleanly via single-pass catching `Reflect` traversal (undefined / null give defaults).
@@ -429,7 +484,7 @@ pub(crate) fn validate_world_plan_option_ranges(
     for key in ["branches", "numSamples", "budget", "beamWidth", "elites", "numElites"] {
         check_bounded_int(key, crate::world::MAX_WORLD_PLAN_BRANCHES)?;
     }
-    check_bounded_int("denoiseSteps", u32::MAX as usize)?;
+    check_bounded_int("denoiseSteps", crate::world::MAX_WORLD_PLAN_DENOISE_STEPS as usize)?;
     if let Some(v) = map.get("seed").filter(|v| !v.is_null())
         && let Some(f) = v.as_f64()
         && (!f.is_finite() || f < 0.0 || f >= 18446744073709551616.0 || f.fract() != 0.0)
@@ -475,7 +530,7 @@ pub(crate) fn validate_world_plan_option_ranges(
 
 /// Parse and validate JS `WorldPlanOptions` (undefined / null give defaults).
 pub(crate) fn parse_world_plan_options(v: Option<&JsValue>) -> Result<WorldPlanOptions, JsValue> {
-    parse_options_with(v, validate_world_plan_option_ranges)
+    parse_options_with_policy(v, validate_world_plan_option_ranges, reject_omitted_world_plan_field)
 }
 
 /// Parse a required JS `WorldStepOptions` object (rejects `undefined`, `null`, arrays, and primitives).
@@ -612,8 +667,8 @@ pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_track_boxes_json, reject_omitted_js_field, validate_option_f64_ranges,
-        validate_track_option_f64_ranges, validate_world_load_option_ranges,
+        parse_track_boxes_json, reject_omitted_js_field, reject_omitted_world_plan_field,
+        validate_option_f64_ranges, validate_track_option_f64_ranges, validate_world_load_option_ranges,
         validate_world_plan_option_ranges, validate_world_step_option_ranges,
     };
     use crate::tracker::Tracker;
@@ -664,8 +719,11 @@ mod tests {
         assert!(reject_omitted_js_field("perClassConf", "0", true).is_err());
         assert!(reject_omitted_js_field("perClassConf", "0", false).is_err());
         assert!(reject_omitted_js_field("", "conf", true).is_ok());
-        assert!(reject_omitted_js_field("", "horizon", true).is_ok());
-        assert!(reject_omitted_js_field("", "horizon", false).is_err());
+        // Unknown callbacks on detector/tracker options remain ignored; recognized planner keys reject.
+        assert!(reject_omitted_js_field("", "onTrack", false).is_ok());
+        assert!(reject_omitted_world_plan_field("", "onPlan", false).is_ok());
+        assert!(reject_omitted_world_plan_field("", "horizon", true).is_ok());
+        assert!(reject_omitted_world_plan_field("", "horizon", false).is_err());
     }
 
     #[test]

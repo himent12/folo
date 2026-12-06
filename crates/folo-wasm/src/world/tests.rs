@@ -326,7 +326,7 @@ fn async_gpu_driver_matches_cpu_world_planner_and_enforces_txn_guards() {
     assert!(bad_step.contains("denoiseSteps"), "{bad_step}");
     assert_eq!(rt.inner.borrow().engine.state().step, 0);
 
-    // Oversized browser options reject cleanly before allocating trajectory workspaces.
+    // Oversized browser options (individual and combined work caps) reject cleanly before allocating.
     for huge in [
         WorldPlanOptions { horizon: Some(1_000_000_000), ..Default::default() },
         WorldPlanOptions { branches: Some(1_000_000_000), ..Default::default() },
@@ -336,6 +336,14 @@ fn async_gpu_driver_matches_cpu_world_planner_and_enforces_txn_guards() {
             beam_width: Some(2000),
             ..Default::default()
         },
+        WorldPlanOptions {
+            strategy: Some(WorldPlanStrategy::Cem),
+            branches: Some(4096),
+            horizon: Some(256),
+            action_repeat: Some(64),
+            ..Default::default()
+        },
+        WorldPlanOptions { denoise_steps: Some(128), ..Default::default() },
     ] {
         assert!(pollster::block_on(rt.plan(huge.clone())).is_err(), "expected cap error for {huge:?}");
     }

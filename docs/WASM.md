@@ -258,8 +258,9 @@ Options (`WorldLoadOptions`, all optional):
   (`{ strategy?, horizon?, branches?, beamWidth?, iterations?, elites?, temperature?, discount?, terminalPenalty?, survivalWeighting?, warmStart?, actionRepeat?, initStd?, minStd?, momentum?, noiseMode?, seed?, solver?, denoiseSteps?, cfgScale? }`;
   `strategy` defaults to `"beam"` on discrete spaces and `"cem"` on continuous spaces). On CPU it runs
   `folo_world::WorldPlanner` directly; on WebGPU it drives `BatchedRolloutEngine::step_batch_latents` (skipping VAE
-  decode during lookahead) with batched `folo_gpu::download_many_async` readbacks and `TrajectoryAccumulator` so the
-  browser thread never blocks. Resolves to `{ strategy, action, actionIndex, actionName, actionSequence, expectedReturn, survivalProb, branchesEvaluated, imaginedSteps, planningMs }`.
+  decode during lookahead) with chunked `folo_gpu::download_many_async` readbacks and full-precision `f64`
+  survival-weighted accumulation (`AsyncTrajectoryAccumulator`) so the browser thread never blocks and combined
+  work stays within safe browser caps. Resolves to `{ strategy, action, actionIndex, actionName, actionSequence, expectedReturn, survivalProb, branchesEvaluated, imaginedSteps, planningMs }`.
 - `world.planAndStep(planOptions?, stepOptions?) → Promise<WorldPlanAndStepJsResult>`: runs `plan(planOptions)` and
   immediately executes `plan.action` via `step(plan.action, stepOptions)`, resolving to `{ plan, step }`.
 - `world.resetPlanner() → void`: clears any cached receding-horizon warm-start distribution (also cleared automatically

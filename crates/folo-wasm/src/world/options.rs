@@ -358,6 +358,13 @@ pub const MAX_WORLD_PLAN_BRANCHES: usize = 4096;
 pub const MAX_WORLD_PLAN_ITERATIONS: usize = 256;
 /// Maximum browser MPC action repeat (`<= 64`).
 pub const MAX_WORLD_PLAN_ACTION_REPEAT: usize = 64;
+/// Maximum ODE denoising steps per imagined transition during browser MPC planning (`<= 64`).
+pub const MAX_WORLD_PLAN_DENOISE_STEPS: u32 = 64;
+/// Maximum total imagined single-branch transitions per browser `plan()` call (`<= 65_536`).
+pub const MAX_WORLD_PLAN_IMAGINED_STEPS: usize = 65_536;
+/// Maximum total ODE velocity evaluations (`imagined_steps * denoise_steps * nfe_per_step`) per
+/// browser `plan()` call (`<= 262_144`) so combined options cannot freeze the tab or OOM WebGPU.
+pub const MAX_WORLD_PLAN_NFE_WORK: usize = 262_144;
 
 impl WorldPlanOptions {
     /// Resolve and strictly validate [`WorldPlanOptions`] against `action_space` and `base_sample`.
@@ -492,6 +499,48 @@ impl WorldPlanOptions {
             cfg_scale: self.cfg_scale,
         };
         let sample_cfg = sample_opts.apply_to(base_sample)?;
+        if sample_cfg.num_steps > MAX_WORLD_PLAN_DENOISE_STEPS as usize {
+            return Err(format!(
+                "plan: denoiseSteps ({}) exceeds browser planning cap ({MAX_WORLD_PLAN_DENOISE_STEPS})",
+                sample_cfg.num_steps
+            ));
+        }
+        let rollout_substeps = cfg.horizon.saturating_mul(cfg.action_repeat);
+        let branch_work = match kind {
+            PlannerKind::Exhaustive => {
+                let mut total = 1usize;
+                let a = action_space.size();
+                for _ in 0..cfg.horizon {
+                    total = total.saturating_mul(a);
+                }
+                total.saturating_mul(rollout_substeps)
+            }
+            PlannerKind::BeamSearch => {
+                let k = match action_space {
+                    ActionSpace::Discrete { names } => names.len(),
+                    ActionSpace::Continuous { .. } => cfg.continuous_branch_factor,
+                };
+                cfg.beam_width.saturating_mul(k).saturating_mul(rollout_substeps)
+            }
+            PlannerKind::Cem | PlannerKind::Mppi => {
+                cfg.num_samples.saturating_mul(cfg.iterations).saturating_mul(rollout_substeps)
+            }
+        };
+        if branch_work > MAX_WORLD_PLAN_IMAGINED_STEPS {
+            return Err(format!(
+                "plan: combined imagined transitions ({branch_work}) exceeds browser cap ({MAX_WORLD_PLAN_IMAGINED_STEPS}); reduce horizon, branches, iterations, or actionRepeat"
+            ));
+        }
+        let nfe_per_step = match sample_cfg.solver {
+            OdeSolver::Euler => 1usize,
+            OdeSolver::Midpoint | OdeSolver::Heun => 2usize,
+        };
+        let total_nfe = branch_work.saturating_mul(sample_cfg.num_steps).saturating_mul(nfe_per_step);
+        if total_nfe > MAX_WORLD_PLAN_NFE_WORK {
+            return Err(format!(
+                "plan: combined ODE work ({total_nfe} evaluations) exceeds browser cap ({MAX_WORLD_PLAN_NFE_WORK}); reduce horizon, branches, iterations, actionRepeat, or denoiseSteps"
+            ));
+        }
         Ok((cfg, sample_cfg))
     }
 }

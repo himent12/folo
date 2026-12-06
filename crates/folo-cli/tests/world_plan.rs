@@ -168,16 +168,37 @@ fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
     assert_eq!(frames_done["planner"], "cem");
     assert!(frames_done["random_mean_return"].is_f64());
 
-    // 5. Synthetic initial state (neither `--env` nor `--frames`) with `--planner mppi` and `--action-repeat 2`.
+    // 5. Synthetic initial state (neither `--env` nor `--frames`) with `--planner mppi` and non-terminating
+    //    model verifying exact `--action-repeat 2` cadence on an odd transition budget (`steps=5 -> 3 decisions`).
+    let nonterm_model = dir.join("breakout_nonterm.folo");
+    let nonterm_space = create_env(
+        "breakout",
+        EnvConfig { resolution: [32, 32], continuous: Some(false), ..Default::default() },
+    )
+    .unwrap()
+    .action_space();
+    save_tiny_world(
+        &nonterm_model,
+        WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [32, 32],
+            2,
+            WorldActionConfig::Discrete { num_actions: nonterm_space.size() },
+        )
+        .with_reward_done(false),
+        Some(nonterm_space),
+        17,
+    );
     let synth_done = cmd_ok(
-        &["world", "plan", "--model", s(&model_path)],
-        "--planner mppi --horizon 2 --branches 4 --temperature 0.8 --action-repeat 2 --steps 4 --episodes 1 --compare-random --device cpu --seed 4",
+        &["world", "plan", "--model", s(&nonterm_model)],
+        "--planner mppi --horizon 2 --branches 4 --temperature 0.8 --action-repeat 2 --steps 5 --episodes 1 --compare-random --device cpu --seed 4",
     );
     assert_eq!(synth_done["event"], "done");
     assert_eq!(synth_done["source"], "synthetic");
     assert_eq!(synth_done["planner"], "mppi");
     assert_eq!(synth_done["action_repeat"], 2);
-    assert!(synth_done["total_decisions"].as_u64().unwrap() <= 2);
+    assert_eq!(synth_done["total_decisions"], 3);
+    assert_eq!(synth_done["mean_steps"], 5.0);
     assert!(synth_done["random_mean_return"].is_f64());
 }
 

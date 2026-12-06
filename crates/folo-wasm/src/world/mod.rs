@@ -33,10 +33,11 @@ use self::step::rgb_image_to_rgba;
 use crate::detector::{Backend, err, rgba_to_image};
 
 pub use options::{
-    MAX_WORLD_PLAN_ACTION_REPEAT, MAX_WORLD_PLAN_BRANCHES, MAX_WORLD_PLAN_HORIZON, MAX_WORLD_PLAN_ITERATIONS,
-    WorldActionValue, WorldInfo, WorldLoadOptions, WorldNoiseMode, WorldPlanAndStepOutput, WorldPlanOptions,
-    WorldPlanResult, WorldPlanStrategy, WorldPrecision, WorldPrecisionChoice, WorldStepOptions,
-    WorldStepOutput,
+    MAX_WORLD_PLAN_ACTION_REPEAT, MAX_WORLD_PLAN_BRANCHES, MAX_WORLD_PLAN_DENOISE_STEPS,
+    MAX_WORLD_PLAN_HORIZON, MAX_WORLD_PLAN_IMAGINED_STEPS, MAX_WORLD_PLAN_ITERATIONS,
+    MAX_WORLD_PLAN_NFE_WORK, WorldActionValue, WorldInfo, WorldLoadOptions, WorldNoiseMode,
+    WorldPlanAndStepOutput, WorldPlanOptions, WorldPlanResult, WorldPlanStrategy, WorldPrecision,
+    WorldPrecisionChoice, WorldStepOptions, WorldStepOutput,
 };
 
 /// Maximum number of live counterfactual snapshots retained by a [`WorldRuntime`].
