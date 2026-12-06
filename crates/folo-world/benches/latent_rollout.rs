@@ -263,11 +263,11 @@ fn bench_vae_recon_psnr(dev: Device, f16_ok: bool) {
         );
     }
 
-    let train_ds = synth_arena_256(4, 16, 100);
-    let val_ds = synth_arena_256(2, 12, 200);
+    let train_ds: Arc<dyn folo_data::world::WorldDataset> = synth_arena_256(4, 16, 100);
+    let val_ds: Arc<dyn folo_data::world::WorldDataset> = synth_arena_256(2, 12, 200);
     let cfg = WorldVaeTrainConfig {
         vae: WorldVaeConfig::new(8, 8).with_base_channels(32).with_groups(8),
-        loss: sota_loss,
+        loss: sota_loss.clone(),
         image_size: [256, 256],
         epochs: 16,
         batch_size: 8,
@@ -286,12 +286,12 @@ fn bench_vae_recon_psnr(dev: Device, f16_ok: bool) {
         ..WorldVaeTrainConfig::default()
     };
     let t0 = Instant::now();
-    let mut trainer = WorldVaeTrainer::new(cfg, train_ds, Some(val_ds)).unwrap();
+    let mut trainer = WorldVaeTrainer::new(cfg, Arc::clone(&train_ds), Some(Arc::clone(&val_ds))).unwrap();
     let sum = trainer.train().unwrap();
     sync(dev);
     let elapsed = t0.elapsed().as_secs_f64();
     println!(
-        "256x256 WorldVae (d8c8, base=32, SOTA loss) 16-epoch train ({elapsed:.2}s): \
+        "256x256 WorldVae (d8c8, base=32, Nearest + SOTA loss, F32) 16-epoch train ({elapsed:.2}s): \
          loss {:.4} -> {:.4}, train PSNR {:.2} -> {:.2} dB, best val PSNR {:.2} dB (epoch {:?})",
         sum.initial_train_loss,
         sum.final_train_loss,
@@ -299,6 +299,46 @@ fn bench_vae_recon_psnr(dev: Device, f16_ok: bool) {
         sum.final_train_psnr,
         sum.best_val_psnr.unwrap_or(0.0),
         sum.best_epoch,
+    );
+
+    let ps_cfg = WorldVaeTrainConfig {
+        vae: WorldVaeConfig::new(8, 8)
+            .with_base_channels(32)
+            .with_groups(8)
+            .with_upsample(VaeUpsample::PixelShuffle),
+        loss: sota_loss,
+        image_size: [256, 256],
+        epochs: 16,
+        batch_size: 8,
+        lr0: 2e-3,
+        lrf: 0.05,
+        weight_decay: 1e-4,
+        warmup_iters: 10,
+        kl_warmup_epochs: 2,
+        use_ema: true,
+        amp: f16_ok,
+        seed: 42,
+        device: dev,
+        eval_every: 4,
+        eval_max_batches: 8,
+        save_dir: None,
+        ..WorldVaeTrainConfig::default()
+    };
+    let t1 = Instant::now();
+    let mut ps_trainer = WorldVaeTrainer::new(ps_cfg, train_ds, Some(val_ds)).unwrap();
+    let ps_sum = ps_trainer.train().unwrap();
+    sync(dev);
+    let ps_elapsed = t1.elapsed().as_secs_f64();
+    println!(
+        "256x256 WorldVae (d8c8, base=32, PixelShuffle + SOTA loss, {}) 16-epoch train ({ps_elapsed:.2}s): \
+         loss {:.4} -> {:.4}, train PSNR {:.2} -> {:.2} dB, best val PSNR {:.2} dB (epoch {:?})",
+        if f16_ok { "AMP" } else { "F32" },
+        ps_sum.initial_train_loss,
+        ps_sum.final_train_loss,
+        ps_sum.initial_train_psnr,
+        ps_sum.final_train_psnr,
+        ps_sum.best_val_psnr.unwrap_or(0.0),
+        ps_sum.best_epoch,
     );
 }
 

@@ -38,6 +38,10 @@ name = "batched_rollout"
 harness = false
 
 [[bench]]
+name = "dit_rollout"
+harness = false
+
+[[bench]]
 name = "planner"
 harness = false
 

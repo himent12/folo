@@ -419,33 +419,43 @@ For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `f
 
 ## Benchmarks (RTX 4080 SUPER)
 
-Measured with `cargo bench -p folo-world --bench rollout` on **NVIDIA GeForce RTX 4080 SUPER**
-(Vulkan, `shader_f16 = true`), `folo-world-n` (5,861,827 params, `[64, 96, 128, 192]`) at **64×64**,
-`context_len = 4`, `batch = 1`, 30 timed steps after 4 warmup steps (with `ForwardPlans::run_many`
-achieving 30/30 plan replays including the device-resident action-history ring shift in every mode):
+Measured on **NVIDIA GeForce RTX 4080 SUPER** (Vulkan, `shader_f16 = true`, quiet desktop ~36 °C idle,
+3.4 GiB VRAM baseline, 3-run medians) comparing **Baseline** (pre-fusion `1b3a1d579`, or pre-#977 PR
+baselines for `planner` / `eval_batched`) against **Post-Fusion** (`05683d2bd`, incorporating
+`ForwardPlans` buffer aliasing #967, fused F16/F32 `GroupNorm` & native F16 `LayerNorm`/`RMSNorm` #969,
+fused `GroupNorm + FiLM + GELU/SiLU` #977, fused `LayerNorm + AdaLN` & `SwiGLU` #981, `PixelShuffle`/SSIM
+`WorldVae` #966, GPU MPC `WorldPlanner` #974, and batched `WorldEvaluator` #976).
 
-| precision & solver | mode | ms / step | interactive FPS | `ForwardPlans` replays |
-|---|---|---:|---:|---:|
-| F32 1-step Euler | eager | 1.562 | 640.3 | 0/30 |
-| F32 1-step Euler | `ForwardPlans` | **1.575** | **634.8** | 30/30 |
-| F32 3-step Euler | eager | 4.460 | 224.2 | 0/30 |
-| F32 3-step Euler | `ForwardPlans` | **4.332** | **230.8** | 30/30 |
-| F32 2-step Midpoint | eager | 5.890 | 169.8 | 0/30 |
-| F32 2-step Midpoint | `ForwardPlans` | **5.782** | **172.9** | 30/30 |
-| F16 1-step Euler | eager | 1.587 | 630.0 | 0/30 |
-| F16 1-step Euler | `ForwardPlans` | **1.542** | **648.6** | 30/30 |
-| F16 3-step Euler | eager | 4.770 | 209.6 | 0/30 |
-| F16 3-step Euler | `ForwardPlans` | **4.684** | **213.5** | 30/30 |
-| F16 2-step Midpoint | eager | 6.350 | 157.5 | 0/30 |
-| F16 2-step Midpoint | `ForwardPlans` | **6.233** | **160.4** | 30/30 |
+### Pixel-space 64×64 UNet rollout (`FlowWorldModel`)
+
+Measured with `cargo bench -p folo-world --bench rollout` on `folo-world-n` (5,861,827 params,
+`[64, 96, 128, 192]`) at **64×64**, `context_len = 4`, `batch = 1`, 30 timed steps after 4 warmup steps
+(with `ForwardPlans::run_many` achieving 30/30 plan replays including the device-resident action-history
+ring shift in every mode):
+
+| precision & solver | mode | baseline `1b3a1d579` (ms / FPS) | post-fusion (ms / FPS) | delta | `ForwardPlans` replays |
+|---|---|---:|---:|---:|---:|
+| F32 1-step Euler | eager | 1.562 / 640.3 | 1.530 / 653.6 | +2.1% | 0/30 |
+| F32 1-step Euler | `ForwardPlans` | 1.575 / 634.8 | **1.431 / 698.8** | **+10.1%** | 30/30 |
+| F32 3-step Euler | eager | 4.460 / 224.2 | 4.434 / 225.5 | +0.6% | 0/30 |
+| F32 3-step Euler | `ForwardPlans` | 4.332 / 230.8 | **4.023 / 248.6** | **+7.7%** | 30/30 |
+| F32 2-step Midpoint | eager | 5.890 / 169.8 | 5.764 / 173.5 | +2.2% | 0/30 |
+| F32 2-step Midpoint | `ForwardPlans` | 5.782 / 172.9 | **5.377 / 186.0** | **+7.6%** | 30/30 |
+| F16 1-step Euler | eager | 1.587 / 630.0 | 1.330 / 751.9 | **+19.3%** | 0/30 |
+| F16 1-step Euler | `ForwardPlans` | 1.542 / 648.6 | **1.346 / 742.9** *(best 1.228 / 814.6)* | **+14.5%** | 30/30 |
+| F16 3-step Euler | eager | 4.770 / 209.6 | 4.075 / 245.4 | **+17.1%** | 0/30 |
+| F16 3-step Euler | `ForwardPlans` | 4.684 / 213.5 | **3.945 / 253.5** | **+18.7%** | 30/30 |
+| F16 2-step Midpoint | eager | 6.350 / 157.5 | 5.380 / 185.9 | **+18.0%** | 0/30 |
+| F16 2-step Midpoint | `ForwardPlans` | 6.233 / 160.4 | **5.135 / 194.7** | **+21.4%** | 30/30 |
 
 ### Head-to-head SOTA comparison (`arena64` & `breakout64`, RTX 4080 SUPER)
 
 Measured on the same 16 held-out 64×64 validation episodes (`context_len = 4`, 16-step autoregressive
 rollout) on **NVIDIA GeForce RTX 4080 SUPER**, comparing `folo-world-n` (`spec = 3`, 5.9M params, trained
-with `--amp --reward --done`; evaluated at ~438–442 FPS F32 with reward/done heads, while the separate
-`cargo bench -p folo-world --bench rollout` F16 `ForwardPlans` microbenchmark on `predict_reward_done = false`
-measured `1.542 ms/step` = 648.6 FPS in #948 and `1.488 ms/step` = 672.1 FPS in #951) against official
+with `--amp --reward --done`; evaluated at ~438–442 FPS F32 with reward/done heads before #969/#977, while
+the separate `cargo bench -p folo-world --bench rollout` F16 `ForwardPlans` microbenchmark on
+`predict_reward_done = false` measured `1.542 ms/step` = 648.6 FPS in #948, `1.488 ms/step` = 672.1 FPS in
+#951, and `1.346 ms/step` = 742.9 FPS median / 814.6 FPS best post-fusion) against official
 **DIAMOND-Atari** (`eloialonso/diamond`, 4.4M params, 3-step EDM) and the third-party PyTorch **DreamerV3**
 reproduction (`NM512/dreamerv3-torch`, 15.7M params, RSSM) trained on the exact same `.fep` splits:
 
@@ -460,119 +470,161 @@ reproduction (`NM512/dreamerv3-torch`, 15.7M params, RSSM) trained on the exact 
 | `breakout64` — **`folo-world-n` (5.9M)** | 3-step Euler | 49.13 dB | 33.59 dB | **0.9986** | 0.9719 | 0.0308 | 0.737 |
 | `breakout64` — **`folo-world-n` (5.9M)** | **1-step Euler** | **50.46 dB** | **35.79 dB** | **0.9986** | 0.9750 | **0.0245** | **0.800** |
 
+### Diffusion Transformer rollout (`DiTWorldModel` & `LatentDiTWorldModel`)
+
+Measured with `cargo bench -p folo-world --bench dit_rollout` on **NVIDIA GeForce RTX 4080 SUPER**
+(Vulkan, `shader_f16 = true`), capturing the fused `LayerNorm + AdaLN` and `SwiGLU` GPU kernels (#981),
+`context_len = 4`, `Discrete { num_actions: 9 }`, median of 3 timed rounds (30 single-stream / 15 batched
+steps each, 4 warmup steps):
+
+- **Parameter counts (`no reward/done`):** `folo-dit-tiny` (`D=128, L=2, H=4`: 764,144 pixel `p=4` / 751,840
+  latent `p=2`), `folo-dit-n` (`D=256, L=6, H=4`: 7,682,992 / 7,658,400), `folo-dit-s` (`D=384, L=8, H=6`:
+  22,511,344 / 22,474,464), `folo-dit-m` (`D=512, L=12, H=8`: 58,855,216 / 58,806,048).
+
+| model & workload (256 tokens) | precision & solver | mode | latency | throughput | `ForwardPlans` replays |
+|---|---|---|---:|---:|---:|
+| `folo-dit-n` 64×64 pixel (`p=4`, `B=1`) | F32 1-step Euler | eager / `ForwardPlans` | 1.901 / **1.659 ms/step** | 526.0 / **602.9 FPS** | 0/90 / **90/90** |
+| `folo-dit-n` 64×64 pixel (`p=4`, `B=1`) | F32 3-step Euler | `ForwardPlans` | **4.773 ms/step** | **209.5 FPS** | **90/90** |
+| `folo-dit-n` 64×64 pixel (`p=4`, `B=1`) | F16 1-step Euler | eager / `ForwardPlans` | 2.028 / **1.685 ms/step** | 493.2 / **593.4 FPS** | 0/90 / **90/90** |
+| `folo-dit-n` 64×64 pixel (`p=4`, `B=1`) | F16 3-step Euler | `ForwardPlans` | **5.169 ms/step** | **193.5 FPS** | **90/90** |
+| `folo-dit-s` 64×64 pixel (`p=4`, `B=1`) | F32 1-step Euler | eager / `ForwardPlans` | 3.057 / **2.849 ms/step** | 327.1 / **351.0 FPS** | 0/90 / **90/90** |
+| `folo-dit-s` 64×64 pixel (`p=4`, `B=1`) | F32 3-step Euler | `ForwardPlans` | **8.507 ms/step** | **117.5 FPS** | **90/90** |
+| `folo-dit-s` 64×64 pixel (`p=4`, `B=1`) | F16 1-step Euler | eager / `ForwardPlans` | 3.083 / **2.935 ms/step** | 324.3 / **340.7 FPS** | 0/90 / **90/90** |
+| `folo-dit-s` 64×64 pixel (`p=4`, `B=1`) | F16 3-step Euler | `ForwardPlans` | **8.879 ms/step** | **112.6 FPS** | **90/90** |
+| `folo-dit-n` + `WorldVae d8c8` 256×256 (`p=2`, `B=1`) | F32 / F16 1-step Euler | `ForwardPlans` | **4.195 / 4.362 ms/step** | **238.4 / 229.3 FPS** | **90/90** |
+| `folo-dit-n` + `WorldVae d8c8` 256×256 (`p=2`, `B=1`) | F32 / F16 3-step Euler | `ForwardPlans` | **7.603 / 8.113 ms/step** | **131.5 / 123.3 FPS** | **90/90** |
+| `folo-dit-s` + `WorldVae d8c8` 256×256 (`p=2`, `B=1`) | F32 / F16 1-step Euler | `ForwardPlans` | **5.371 / 5.610 ms/step** | **186.2 / 178.2 FPS** | **90/90** |
+| `folo-dit-s` + `WorldVae d8c8` 256×256 (`p=2`, `B=1`) | F32 / F16 3-step Euler | `ForwardPlans` | **11.211 / 11.772 ms/step** | **89.2 / 84.9 FPS** | **90/90** |
+| `folo-dit-n` `BatchedRolloutEngine` (`B=16`, r/d) | F32 / F16 64×64 pixel | `ForwardPlans` | **5.141 / 5.289 ms/b16** | **3,113 / 3,025 br/s** | **45/45** |
+| `folo-dit-n` `BatchedRolloutEngine` (`B=16`, r/d) | F32 / F16 32×32×8 latents-only | `ForwardPlans` | **5.169 / 5.282 ms/b16** | **3,095 / 3,029 br/s** | **45/45** |
+| `folo-dit-s` `BatchedRolloutEngine` (`B=16`, r/d) | F32 / F16 64×64 pixel | `ForwardPlans` | **11.517 / 11.370 ms/b16** | **1,389 / 1,407 br/s** | **45/45** |
+| `folo-dit-s` `BatchedRolloutEngine` (`B=16`, r/d) | F32 / F16 32×32×8 latents-only | `ForwardPlans` | **11.364 / 11.473 ms/b16** | **1,408 / 1,395 br/s** | **45/45** |
+
 ### Latent 256×256 rollout (`LatentFlowWorldModel` + `WorldVae`)
 
 Measured with `cargo bench -p folo-world --bench latent_rollout` on **NVIDIA GeForce RTX 4080 SUPER**
 (Vulkan, `shader_f16 = true`), `folo-world-n` (`latent_channels = 8`, 5,879,112 params) + `WorldVae`
-(`downsample = 8`, `latent_channels = 8`, `base_channels = 32`, 1,879,315 params; 7,758,427 total params)
-at **256×256 → 32×32×8 latent**, `context_len = 4`, `batch = 1`, 30 timed steps after 4 warmup steps
-(compiling the full latent ODE integration, context/action-history ring shift, and 256×256 VAE decode
-into one `ForwardPlans::run_many` command list):
+(`downsample = 8`, `latent_channels = 8`, `base_channels = 32`, `Nearest` 1,879,315 params / `PixelShuffle`
+2,782,067 params) at **256×256 → 32×32×8 latent**, `context_len = 4`, `batch = 1`, 30 timed steps after
+4 warmup steps (compiling the full latent ODE integration, context/action-history ring shift, and 256×256
+VAE decode into one `ForwardPlans::run_many` command list):
 
-| precision & solver | mode | ms / step | interactive FPS | `ForwardPlans` replays |
-|---|---|---:|---:|---:|
-| F32 1-step Euler | eager | 8.203 | 121.9 | 0/30 |
-| F32 1-step Euler | `ForwardPlans` | **3.396** | **294.4** | 30/30 |
-| F32 3-step Euler | eager | 5.555 | 180.0 | 0/30 |
-| F32 3-step Euler | `ForwardPlans` | **5.475** | **182.7** | 30/30 |
-| F32 2-step Midpoint | eager | 6.683 | 149.6 | 0/30 |
-| F32 2-step Midpoint | `ForwardPlans` | **6.560** | **152.4** | 30/30 |
-| F16 1-step Euler | eager | 7.433 | 134.5 | 0/30 |
-| F16 1-step Euler | `ForwardPlans` | **4.076** | **245.4** | 30/30 |
-| F16 3-step Euler | eager | 6.194 | 161.5 | 0/30 |
-| F16 3-step Euler | `ForwardPlans` | **6.204** | **161.2** | 30/30 |
-| F16 2-step Midpoint | eager | 8.847 | 113.0 | 0/30 |
-| F16 2-step Midpoint | `ForwardPlans` | **7.404** | **135.1** | 30/30 |
+| precision & solver | mode | baseline `1b3a1d579` (ms / FPS) | post-fusion (ms / FPS) | delta | `ForwardPlans` replays |
+|---|---|---:|---:|---:|---:|
+| F32 1-step Euler | eager | 8.203 / 121.9 | **3.572 / 280.0** | **2.30×** | 0/30 |
+| F32 1-step Euler (`Nearest`) | `ForwardPlans` | 3.396 / 294.4 | 3.499 / 285.8 | −2.9% *(noise)* | 30/30 |
+| **F32 1-step Euler (`PixelShuffle`)** | `ForwardPlans` | — | **3.227 / 309.9** | *new (#966)* | **30/30** |
+| F32 3-step Euler | eager | 5.555 / 180.0 | 5.371 / 186.2 | +3.4% | 0/30 |
+| F32 3-step Euler | `ForwardPlans` | 5.475 / 182.7 | **5.307 / 188.4** | +3.1% | 30/30 |
+| F32 2-step Midpoint | eager | 6.683 / 149.6 | 6.469 / 154.6 | +3.3% | 0/30 |
+| F32 2-step Midpoint | `ForwardPlans` | 6.560 / 152.4 | **6.308 / 158.5** | +4.0% | 30/30 |
+| F16 1-step Euler | eager | 7.433 / 134.5 | **3.487 / 286.8** | **2.13×** | 0/30 |
+| F16 1-step Euler (`Nearest`) | `ForwardPlans` | 4.076 / 245.4 | **3.480 / 287.4** | **+17.1%** | 30/30 |
+| **F16 1-step Euler (`PixelShuffle`)** | `ForwardPlans` | — | **3.235 / 309.1** | *new (#966)* | **30/30** |
+| F16 3-step Euler | eager | 6.194 / 161.5 | 5.472 / 182.7 | **+13.1%** | 0/30 |
+| F16 3-step Euler | `ForwardPlans` | 6.204 / 161.2 | **5.368 / 186.3** | **+15.6%** | 30/30 |
+| F16 2-step Midpoint | eager | 8.847 / 113.0 | 6.421 / 155.7 | **+37.8%** | 0/30 |
+| F16 2-step Midpoint | `ForwardPlans` | 7.404 / 135.1 | **6.358 / 157.3** | **+16.4%** | 30/30 |
 
-Training the same `WorldVae` (`d8c8`, `base_channels = 32`) for 16 epochs on synthetic 256×256 `arena`
-frames via `WorldVaeTrainer` on RTX 4080 SUPER completes in **16.87 s** (unloaded, legacy L1+MSE+grad
-loss), reducing composite loss `0.2491 -> 0.0294` and reaching **25.08 dB train / 24.96 dB validation
-reconstruction PSNR**. With the SOTA `VaeLossConfig` defaults (`ssim_weight = 0.25`,
-`laplacian_weight = 0.25`) and `kl_warmup_epochs = 2`, the same 16-epoch `arena` 256×256 run improves
-reconstruction quality to **25.42 dB train / 25.31 dB best val PSNR** (`loss 0.3702 -> 0.0405`).
-Paired back-to-back in `cargo bench -p folo-world --bench latent_rollout` (RTX 4080 SUPER, shared-GPU
-load; `d8c8`, `base_channels = 32`):
+Standalone `WorldVae` microbenchmarks and 16-epoch 256×256 `arena` training (`d8c8`, `base_channels = 32`,
+`batch_size = 8`, `lr0 = 2e-3`, `use_ema = true`, 3-run medians on quiet RTX 4080 SUPER):
 
-- **256×256 1-step Euler `ForwardPlans::run_many` rollout (F32):** `Nearest` (`1,879,315` VAE params)
-  `6.500 ms/step` (`153.9 FPS`, `30/30` replays) vs `PixelShuffle` (`2,782,067` VAE params)
-  `6.176 ms/step` (`161.9 FPS`, `30/30` replays).
-- **256×256 standalone `WorldVae::decode` (`B = 1`):** F32 `Nearest` `31.00 ms` vs `PixelShuffle`
-  `29.60 ms`; F16 `Nearest` `26.54 ms` vs `PixelShuffle` `27.29 ms` (`+2.8%`).
-- **256×256 forward + loss + backward train step (`B = 8`, shared-GPU load):** `Nearest` + legacy loss
-  `1353.05 ms/step`, `Nearest` + SOTA SSIM/Laplacian loss `1869.22 ms/step`, `PixelShuffle` + SOTA loss
-  `1608.52 ms/step` (F32) / `1629.10 ms/step` (AMP).
+- **256×256 standalone `WorldVae::decode` (`B = 1`):** `Nearest` **2.469 ms** (`405.0 FPS`, F32) /
+  **2.456 ms** (`407.2 FPS`, F16); `PixelShuffle` **2.254 ms** (`443.7 FPS`, F32) / **2.218 ms**
+  (`450.9 FPS`, F16 — 10% faster than `Nearest`).
+- **256×256 forward + loss + backward train step (`B = 8`):** `Nearest` + legacy loss **47.20 ms/step**
+  (F32), `Nearest` + SOTA SSIM/Laplacian loss **49.53 ms/step** (F32, `+4.9%`), `PixelShuffle` + SOTA loss
+  **47.92 ms/step** (F32) / **43.35 ms/step** (AMP, `-9.5%` vs F32).
+- **16-epoch 256×256 `arena` `WorldVae` training & recon PSNR:**
+  - *Baseline (`1b3a1d579`, `Nearest` + legacy L1/MSE/grad, F32):* `16.87 s`, loss `0.2491 -> 0.0294`,
+    `25.08 dB` train / **24.96 dB** best val PSNR.
+  - *Post-fusion (`Nearest` + SOTA SSIM/Laplacian + `kl_warmup_epochs = 2`, F32):* **8.89 s** (**1.90×
+    faster** wall time), loss `0.3702 -> 0.0410`, **25.34 dB** train / **25.25 dB** best val PSNR
+    (**+0.29 dB** over baseline).
+  - *Post-fusion (`PixelShuffle` + SOTA SSIM/Laplacian + `kl_warmup_epochs = 2`, AMP):* **8.51 s**
+    (**1.98× faster** wall time), loss `0.6145 -> 0.0656`, `22.66 dB` train / `22.54 dB` best val PSNR
+    *(with 48% more parameters — 2.78M vs 1.88M — and higher initial loss, `PixelShuffle` needs longer
+    schedules than 16 short epochs to overtake `Nearest` on recon PSNR while decoding 10% faster at
+    inference)*.
 
 ### Recurrent spatial memory overhead (`memory_channels = 64`)
 
 With opt-in recurrent spatial memory (`memory_channels = 64`, `6,108,547` params = `+246,720` params,
 16 KB bottleneck state `[1, 64, 8, 8]`, `ForwardPlans::run_many` including `h_{t-1} -> h_t`), paired
-back-to-back in the same `cargo bench -p folo-world --bench rollout` run against stateless (`mem=0`):
+back-to-back in `cargo bench -p folo-world --bench rollout` (3-run medians):
 
-| precision & solver | stateless `ForwardPlans` (ms) | `mem=64` `ForwardPlans` (ms) | overhead vs stateless | `mem=64` FPS | `ForwardPlans` replays |
-|---|---:|---:|---:|---:|---:|
-| F32 1-step Euler | 1.544 | **1.639** | +0.095 ms | **610.2** | 30/30 |
-| F32 3-step Euler | 4.630 | **4.780** | +0.150 ms | **209.2** | 30/30 |
-| F16 1-step Euler | 1.578 | **1.755** | +0.177 ms | **569.6** | 30/30 |
-| F16 3-step Euler | 4.829 | **5.047** | +0.218 ms | **198.2** | 30/30 |
+| precision & solver | baseline `mem=64` (ms / FPS) | post-fusion stateless (ms) | post-fusion `mem=64` (ms / FPS) | overhead vs stateless | speedup vs baseline | `ForwardPlans` replays |
+|---|---:|---:|---:|---:|---:|---:|
+| F32 1-step Euler | 1.639 / 610.2 | 1.431 | **1.517 / 659.2** | +0.086 ms | **+8.0%** | 30/30 |
+| F32 3-step Euler | 4.780 / 209.2 | 4.023 | **4.293 / 232.9** | +0.270 ms | **+11.3%** | 30/30 |
+| F16 1-step Euler | 1.755 / 569.6 | 1.346 | **1.431 / 698.8** | +0.085 ms | **+22.7%** | 30/30 |
+| F16 3-step Euler | 5.047 / 198.2 | 3.945 | **4.092 / 244.4** | +0.147 ms | **+23.3%** | 30/30 |
 
 ### Batched parallel MPC rollout (`BatchedRolloutEngine`, `B = 16` vs `16× B = 1`)
 
 Measured with `cargo bench -p folo-world --bench batched_rollout` on **NVIDIA GeForce RTX 4080 SUPER**
 (Vulkan, `shader_f16 = true`), `folo-world-n` (`context_len = 4`, `predict_reward_done = true`) at `B = 16`
 parallel counterfactual trajectories vs `16×` sequential `RolloutEngine` (`B = 1`) steps (15 timed batch
-steps after 4 warmup steps):
+steps after 4 warmup steps, 3-run medians):
 
-| workload & mode | `16×` sequential `B = 1` (ms) | `BatchedRolloutEngine` `B = 16` (ms) | aggregate branches/sec | speedup | `ForwardPlans` replays |
-|---|---:|---:|---:|---:|---:|
-| F32 64×64 1-step Euler | 50.71 | **13.04** | **1,227** | **3.89×** | 0/15 *(446 MiB > 256 MiB plan cap)* |
-| F32 64×64 3-step Euler | 146.85 | **39.69** | **403** | **3.70×** | 0/15 *(447 MiB > 256 MiB plan cap)* |
-| F16 64×64 1-step Euler | 54.50 | **13.38** | **1,196** | **4.07×** | 0/15 *(464 MiB > 256 MiB plan cap)* |
-| F16 64×64 3-step Euler | 162.32 | **41.35** | **387** | **3.93×** | 0/15 *(465 MiB > 256 MiB plan cap)* |
-| F32 256×256 latent (`step_batch`, decoded) | 109.52 | **58.87** | **272** | **1.86×** | 0/15 *(2.47 GiB > 256 MiB plan cap)* |
-| **F32 256×256 latent (`step_batch_latents`)** | **109.52** | **5.43** | **2,948** | **20.18×** | **15/15** |
-| F16 256×256 latent (`step_batch_latents`) | 116.72 | **28.74** | **557** | **4.06×** | **15/15** |
+| workload & mode | baseline `B=16` (`1b3a1d579`) | post-fusion `16× B=1` (ms) | post-fusion `B=16` (ms / br/s) | vs baseline | vs `16× B=1` | `ForwardPlans` replays |
+|---|---:|---:|---:|---:|---:|---:|
+| F32 64×64 1-step Euler | 13.04 ms (1,227 br/s, 0/15) | 23.10 | **5.99 ms / 2,671 br/s** | **2.18×** | 3.86× | **15/15** *(was 446 MiB)* |
+| F32 64×64 3-step Euler | 39.69 ms (403 br/s, 0/15) | 68.81 | **18.08 ms / 885 br/s** | **2.20×** | 3.81× | **15/15** *(was 447 MiB)* |
+| F16 64×64 1-step Euler | 13.38 ms (1,196 br/s, 0/15) | 22.46 | **6.01 ms / 2,662 br/s** | **2.23×** | 3.74× | **15/15** *(was 464 MiB)* |
+| F16 64×64 3-step Euler | 41.35 ms (387 br/s, 0/15) | 66.63 | **17.70 ms / 904 br/s** | **2.34×** | 3.76× | **15/15** *(was 465 MiB)* |
+| F32 256×256 latent (`step_batch`, decoded) | 58.87 ms (272 br/s, 2.47 GiB) | 57.71 | **23.32 ms / 686 br/s** | **2.52×** | 2.47× | 0/15 *(1.28 GiB > 256 MiB)* |
+| F16 256×256 latent (`step_batch`, decoded) | — | 58.33 | **20.16 ms / 794 br/s** | — | 2.89× | 0/15 *(653 MiB > 256 MiB)* |
+| **F32 256×256 latent (`step_batch_latents`)** | 5.43 ms (2,948 br/s) | 57.71 | **2.66 ms / 6,015 br/s** | **2.04×** | **21.70×** | **15/15** |
+| **F16 256×256 latent (`step_batch_latents`)** | 28.74 ms (557 br/s) | 58.33 | **2.43 ms / 6,584 br/s** | **11.83×** | **24.00×** | **15/15** |
 
-Skipping 256×256 `WorldVae::decode` during MPC lookahead via `step_batch_latents` keeps the `32×32×8`
-latent batch inside the 256 MiB `ForwardPlans` budget (achieving 15/15 GPU plan replays) and accelerates
-16-branch 256×256 imagination planning by **20.18×** (`5.43 ms` per 16-branch step, or `~43 ms` for an
-8-step 16-branch lookahead).
+`ForwardPlans` buffer aliasing (#967) brought all 64×64 `B = 16` workloads inside the 256 MiB plan cap
+(`0/15 -> 15/15` replays, `2.18–2.34×` faster) and halved 256×256 decoded F32 plan footprint (`2.47 GiB ->
+1.28 GiB`). Combined with native F16 GroupNorm (#969) and fused `GroupNorm + FiLM + GELU` (#977), F16
+256×256 latent-only MPC imagination jumped **11.83×** (`28.74 ms -> 2.43 ms` per 16-branch step, or
+**6,584 branches/s** — `~19.4 ms` for an 8-step 16-branch lookahead).
 
 ### GPU MPC planner decision latency (`WorldPlanner`, `folo-world-n`, 1-step Euler)
 
 Measured with `cargo bench -p folo-world --bench planner` on **NVIDIA GeForce RTX 4080 SUPER**
 (Vulkan, `shader_f16 = true`), `folo-world-n` (`context_len = 4`, `predict_reward_done = true`, 4 discrete
-actions, horizon `H = 4`, batch `B = 16`, 10 timed decisions after 2 warmup decisions):
+actions, horizon `H = 4`, batch `B = 16`, 10 timed decisions after 2 warmup decisions, 3-run medians),
+comparing pre-#977 PR #974 numbers against post-fusion (`05683d2bd`):
 
-| workload & planner | ms / decision | control rate (Hz) | branches / steps | `ForwardPlans` replays |
-|---|---:|---:|---:|---:|
-| F32 64×64 pixel — `BeamSearch` (`W=4, B=16`) | 30.62 | 32.7 | 52 / 52 | 0 *(275 MiB > 256 MiB plan cap)* |
-| F32 64×64 pixel — `CEM` (`N=16, E=4, it=2`) | 59.28 | 16.9 | 32 / 128 | 0 *(275 MiB > 256 MiB plan cap)* |
-| F32 64×64 pixel — `MPPI` (`N=16, it=1`) | 30.17 | 33.1 | 16 / 64 | 0 *(275 MiB > 256 MiB plan cap)* |
-| F16 64×64 pixel — `BeamSearch` (`W=4, B=16`) | 38.72 | 25.8 | 52 / 52 | **40 / 40** |
-| F16 64×64 pixel — `CEM` (`N=16, E=4, it=2`) | 60.40 | 16.6 | 32 / 128 | **80 / 80** |
-| F16 64×64 pixel — `MPPI` (`N=16, it=1`) | 31.11 | 32.1 | 16 / 64 | **40 / 40** |
-| **F32 256×256 latent (`32×32×8`) — `BeamSearch`** | **13.04** | **76.7** | 52 / 52 | **40 / 40** |
-| **F32 256×256 latent (`32×32×8`) — `CEM`** | **27.19** | **36.8** | 32 / 128 | **80 / 80** |
-| **F32 256×256 latent (`32×32×8`) — `MPPI`** | **13.41** | **74.6** | 16 / 64 | **40 / 40** |
-| F16 256×256 latent (`32×32×8`) — `BeamSearch` | 15.13 | 66.1 | 52 / 52 | **40 / 40** |
-| F16 256×256 latent (`32×32×8`) — `CEM` | 28.15 | 35.5 | 32 / 128 | **80 / 80** |
-| F16 256×256 latent (`32×32×8`) — `MPPI` | 13.80 | 72.5 | 16 / 64 | **40 / 40** |
+| workload & planner | pre-#977 (ms / Hz) | post-fusion (ms / Hz) | delta | branches / steps | `ForwardPlans` replays |
+|---|---:|---:|---:|---:|---:|
+| F32 64×64 pixel — `BeamSearch` (`W=4, B=16`) | 30.62 / 32.7 *(0 rep)* | **26.20 / 38.2** | **+16.8%** | 52 / 52 | **40 / 40** |
+| F32 64×64 pixel — `CEM` (`N=16, E=4, it=2`) | 59.28 / 16.9 *(0 rep)* | **53.11 / 18.8** | **+11.2%** | 32 / 128 | **80 / 80** |
+| F32 64×64 pixel — `MPPI` (`N=16, it=1`)† | 30.17 / 33.1 *(16/64)* | **44.57 / 22.4** | *+1 check br* | 17 / 68 | **68** |
+| F16 64×64 pixel — `BeamSearch` (`W=4, B=16`) | 38.72 / 25.8 | **26.05 / 38.4** | **+48.8%** | 52 / 52 | **40 / 40** |
+| F16 64×64 pixel — `CEM` (`N=16, E=4, it=2`) | 60.40 / 16.6 | **52.50 / 19.0** | **+14.5%** | 32 / 128 | **80 / 80** |
+| F16 64×64 pixel — `MPPI` (`N=16, it=1`)† | 31.11 / 32.1 *(16/64)* | **44.79 / 22.3** | *+1 check br* | 17 / 68 | **68** |
+| **F32 256×256 latent (`32×32×8`) — `BeamSearch`** | 13.04 / 76.7 | **11.91 / 84.0** | **+9.5%** | 52 / 52 | **40 / 40** |
+| **F32 256×256 latent (`32×32×8`) — `CEM`** | 27.19 / 36.8 | **23.43 / 42.7** | **+16.0%** | 32 / 128 | **80 / 80** |
+| **F32 256×256 latent (`32×32×8`) — `MPPI`†** | 13.41 / 74.6 *(16/64)* | **18.94 / 52.8** | *+1 check br* | 17 / 68 | **64** |
+| F16 256×256 latent (`32×32×8`) — `BeamSearch` | 15.13 / 66.1 | **12.30 / 81.3** | **+23.0%** | 52 / 52 | **40 / 40** |
+| F16 256×256 latent (`32×32×8`) — `CEM` | 28.15 / 35.5 | **24.58 / 40.7** | **+14.6%** | 32 / 128 | **80 / 80** |
+| F16 256×256 latent (`32×32×8`) — `MPPI`† | 13.80 / 72.5 *(16/64)* | **19.80 / 50.5** | *+1 check br* | 17 / 68 | **64** |
+
+*† `MPPI` now evaluates `17` branches / `68` steps (16 sampled trajectories + 1 consensus-sequence verification
+pass added for multimodal honesty in #974 review), compared to `16 / 64` in the initial pre-review table.
+Fused `GroupNorm + FiLM + GELU` (#977) also reduced F32 64×64 plan footprint below the 256 MiB cap (`0 -> 40/80` replays).*
 
 ### Batched GPU evaluation (`WorldEvaluator`, `eval_batch_size = 1` vs `4` vs `8`)
 
 Measured with `cargo bench -p folo-world --bench eval_batched` on **NVIDIA GeForce RTX 4080 SUPER**
 (Vulkan, `shader_f16 = true`), `folo-world-n` (`context_len = 4`, `predict_reward_done = true`, 3-step
 Euler, 8 episodes, horizon 8, 4 counterfactual pairs; dataset includes late-terminating terminal-aligned
-probes):
+probes; 3-run medians), comparing pre-#977 PR #976 against post-fusion (`05683d2bd`):
 
-| workload & precision | `B = 1` wall (ms) | `B = 4` wall (ms) | `B = 8` wall (ms) | `B = 8` speedup | `B = 1 → B = 8` step FPS |
-|---|---:|---:|---:|---:|---:|
-| F32 64×64 `evaluate_env` | 524.4 | 224.2 | **173.1** | **3.03×** | 190.9 → **630.2** |
-| F32 64×64 `evaluate_dataset` | 532.8 | 216.1 | **191.9** | **2.78×** | 195.0 → **633.2** |
-| F16 64×64 `evaluate_env` | 572.7 | 250.2 | **193.0** | **2.97×** | 179.9 → **563.9** |
-| F16 64×64 `evaluate_dataset` | 592.8 | 246.9 | **214.6** | **2.76×** | 176.2 → **580.9** |
-| F32 256×256 latent `evaluate_dataset` | 860.9 | 447.8 | **445.8** | **1.93×** | 135.9 → **267.9** |
-| F16 256×256 latent `evaluate_dataset` | 954.6 | 512.3 | **450.7** | **2.12×** | 122.9 → **265.6** |
+| workload & precision | pre-#977 `B=8` wall (ms) | `B=1` wall (ms) | `B=4` wall (ms) | post-fusion `B=8` wall (ms) | `B=8` vs pre-#977 | `B=1 → B=8` step FPS |
+|---|---:|---:|---:|---:|---:|---:|
+| F32 64×64 `evaluate_env` | 173.1 | 475.7 | 204.4 | **162.1** (`2.93×`) | **−6.4%** | 212.5 → **699.5** |
+| F32 64×64 `evaluate_dataset` | 191.9 | 486.6 | 203.1 | **181.4** (`2.68×`) | **−5.5%** | 212.8 → **673.0** |
+| F16 64×64 `evaluate_env` | 193.0 | 482.1 | 207.0 | **159.6** (`3.02×`) | **−17.3%** | 214.0 → **680.5** |
+| F16 64×64 `evaluate_dataset` | 214.6 | 507.7 | 211.5 | **180.1** (`2.82×`) | **−16.1%** | 210.3 → **660.0** |
+| F32 256×256 latent `evaluate_dataset` | 445.8 | 805.2 | 383.0 | **355.0** (`2.27×`) | **−20.4%** | 145.0 → **351.7** |
+| F16 256×256 latent `evaluate_dataset` | 450.7 | 872.6 | 385.5 | **352.6** (`2.47×`) | **−21.8%** | 133.4 → **376.4** |
 
 ## CPU CI convergence & memory recall gates
 
