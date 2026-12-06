@@ -185,6 +185,11 @@ impl WorldVaeConfig {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn default_legacy_kl_warmup_epochs() -> u32 {
+    0
+}
+
 /// Training hyperparameters for [`super::WorldVaeTrainer`].
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,7 +197,11 @@ impl WorldVaeConfig {
 pub struct WorldVaeTrainConfig {
     /// VAE architecture configuration.
     pub vae: WorldVaeConfig,
-    /// Composite reconstruction + gradient + KL objective weights.
+    /// Composite reconstruction + gradient + SSIM + Laplacian + KL objective weights.
+    ///
+    /// [`Self::default`] enables `ssim_weight = 0.25` and `laplacian_weight = 0.25`; deserialising
+    /// a legacy config that omits `loss` preserves `0.0` for both weights.
+    #[serde(default = "VaeLossConfig::legacy_default")]
     pub loss: VaeLossConfig,
     /// Target frame `[width, height]` in pixels (divisible by `vae.downsample`).
     pub image_size: [u32; 2],
@@ -224,7 +233,11 @@ pub struct WorldVaeTrainConfig {
     ///
     /// During epoch `e` (0-based), `loss.kl_weight` is scaled by
     /// `min(1.0, (e + 1) / min(kl_warmup_epochs, epochs))` so early epochs prioritise sharp
-    /// reconstruction before smoothly tightening the Gaussian latent prior (default `2`).
+    /// reconstruction before smoothly tightening the Gaussian latent prior (default `2` in
+    /// [`Self::default`]; `0` when deserialising legacy configs that omit this field). Fallback
+    /// best-checkpoint ranking without a validation split evaluates epochs under the fixed target
+    /// `loss.kl_weight` so warmup annealing never favours an earlier under-regularised epoch.
+    #[serde(default = "default_legacy_kl_warmup_epochs")]
     pub kl_warmup_epochs: u32,
     /// Master deterministic RNG seed.
     pub seed: u64,

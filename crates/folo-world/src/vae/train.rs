@@ -410,10 +410,12 @@ impl WorldVaeTrainer {
             self.model.train();
             shuffle_indices(&mut order, folo_data::mix_seed(&[self.cfg.seed, epoch as u64, 0x5641_4503]));
             let mut sum_loss = 0.0f64;
+            let mut sum_rank_loss = 0.0f64;
             let mut sum_mse = 0.0f64;
             let mut samples = 0u64;
             let mut epoch_loss_cfg = self.cfg.loss.clone();
             epoch_loss_cfg.kl_weight = self.cfg.effective_kl_weight(epoch);
+            let delta_kl_w = (self.cfg.loss.kl_weight as f64) - (epoch_loss_cfg.kl_weight as f64);
 
             for chunk_idx in order.chunks(self.cfg.batch_size) {
                 if self.is_stopped() {
@@ -430,7 +432,13 @@ impl WorldVaeTrainer {
                     self.cfg.device,
                 )?;
                 let loss = self.step_batch(&frames, &epoch_loss_cfg)?;
+                let batch_rank_loss = if delta_kl_w != 0.0 {
+                    (loss.total_value as f64) + delta_kl_w * (loss.kl as f64)
+                } else {
+                    loss.total_value as f64
+                };
                 sum_loss += (loss.total_value as f64) * (b as f64);
+                sum_rank_loss += batch_rank_loss * (b as f64);
                 sum_mse += (loss.mse as f64) * (b as f64);
                 samples += b as u64;
             }
@@ -441,6 +449,7 @@ impl WorldVaeTrainer {
 
             let denom = samples.max(1) as f64;
             final_loss = (sum_loss / denom) as f32;
+            let rank_loss = sum_rank_loss / denom;
             final_psnr = mse_to_psnr((sum_mse / denom) as f32);
             if initial_loss.is_none() {
                 initial_loss = Some(final_loss);
@@ -461,7 +470,9 @@ impl WorldVaeTrainer {
 
             let (fitness, from_val) = match val_psnr {
                 Some(p) => (p as f64, true),
-                None if !should_eval && final_loss.is_finite() => (-(final_loss as f64), false),
+                None if !should_eval && final_loss.is_finite() && rank_loss.is_finite() => {
+                    (-rank_loss, false)
+                }
                 // Validation ran and produced non-finite PSNR (diverged): never overwrite a healthy best.
                 None => (f64::NAN, false),
             };

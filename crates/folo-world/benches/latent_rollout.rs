@@ -13,10 +13,11 @@ use folo_data::world::{
     ScriptedPolicy, create_env,
 };
 use folo_nn::Module;
+use folo_world::vae::VaeUpsample;
 use folo_world::{
-    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, VaeLossConfig,
-    WorldActionConfig, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig, WorldVaeTrainConfig,
-    WorldVaeTrainer,
+    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec,
+    VaeLossConfig, WorldActionConfig, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig,
+    WorldVaeTrainConfig, WorldVaeTrainer,
 };
 
 fn sync(dev: Device) {
@@ -27,14 +28,14 @@ fn sync(dev: Device) {
 
 fn bench_mode(
     label: &str,
+    upsample: VaeUpsample,
     dtype: DType,
-    solver: OdeSolver,
-    steps: usize,
+    sample: SampleConfig,
     use_plans: bool,
     dev: Device,
     iters: usize,
 ) {
-    let vcfg = WorldVaeConfig::new(8, 8).with_base_channels(32).with_groups(8);
+    let vcfg = WorldVaeConfig::new(8, 8).with_base_channels(32).with_groups(8).with_upsample(upsample);
     let fcfg = WorldModelConfig::new(
         WorldScale::Nano,
         [256, 256],
@@ -52,7 +53,7 @@ fn bench_mode(
     model.to_device(dev).unwrap();
     model.eval();
 
-    let mut engine = RolloutEngine::new(model, SampleConfig::new(solver, steps), 123).unwrap();
+    let mut engine = RolloutEngine::new(model, sample, 123).unwrap();
     engine.set_plans_enabled(use_plans);
 
     let init_ctx = Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7));
@@ -130,18 +131,143 @@ fn synth_arena_256(episodes: usize, steps: usize, seed: u64) -> Arc<InMemoryWorl
     })
 }
 
-fn bench_vae_recon_psnr(dev: Device) {
+fn bench_vae_decode(upsample: VaeUpsample, dtype: DType, dev: Device, iters: usize) {
+    let vcfg = WorldVaeConfig::new(8, 8).with_base_channels(32).with_groups(8).with_upsample(upsample);
+    let mut vae = WorldVae::new(vcfg, &mut Rng::seed(11)).unwrap();
+    let params = vae.num_parameters();
+    if dtype != DType::F32 {
+        vae.to_dtype(dtype).unwrap();
+    }
+    vae.to_device(dev).unwrap();
+    vae.eval();
+
+    let mut z = Tensor::randn([1, 8, 32, 32], 0.0, 0.5, &mut Rng::seed(19));
+    if dtype != DType::F32 {
+        z = z.to_dtype(dtype).unwrap();
+    }
+    z = z.to_device(dev).unwrap();
+
+    let _g = folo_core::no_grad();
+    for _ in 0..4 {
+        let _ = vae.decode(&z).unwrap();
+    }
+    sync(dev);
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = vae.decode(&z).unwrap();
+    }
+    sync(dev);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+    println!(
+        "WorldVae decode 256x256 ({upsample:?}, {dtype}, {params} params) | {ms:7.3} ms/decode | {:7.1} FPS",
+        1000.0 / ms
+    );
+}
+
+fn bench_vae_train_step(
+    label: &str,
+    upsample: VaeUpsample,
+    loss: VaeLossConfig,
+    amp: bool,
+    dev: Device,
+    iters: usize,
+) {
+    let vcfg = WorldVaeConfig::new(8, 8).with_base_channels(32).with_groups(8).with_upsample(upsample);
+    let mut vae = WorldVae::new(vcfg, &mut Rng::seed(42)).unwrap();
+    vae.to_device(dev).unwrap();
+    vae.train();
+
+    let mut rng = Rng::seed(99);
+    let frames =
+        Tensor::randn([8, 3, 256, 256], 0.5, 0.2, &mut rng).clamp(0.0, 1.0).unwrap().to_device(dev).unwrap();
+
+    let run_one = |vae: &WorldVae, rng: &mut Rng| {
+        let l = {
+            let _amp = amp.then(folo_core::autocast);
+            let (mu, logvar) = vae.encode_dist(&frames).unwrap();
+            let z = vae.reparameterize(&mu, &logvar, rng).unwrap();
+            let recon = vae.decode_unscaled(&z).unwrap();
+            folo_world::VaeLoss::compute(&loss, &recon, &frames, &mu, &logvar).unwrap()
+        };
+        let _grads = l.total.backward().unwrap();
+    };
+
+    for _ in 0..2 {
+        run_one(&vae, &mut rng);
+    }
+    sync(dev);
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        run_one(&vae, &mut rng);
+    }
+    sync(dev);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+    println!("{label:<46} | {ms:7.2} ms/step (batch=8, 256x256)");
+}
+
+fn bench_vae_recon_psnr(dev: Device, f16_ok: bool) {
+    let legacy_loss = VaeLossConfig {
+        l1_weight: 1.0,
+        mse_weight: 2.0,
+        grad_weight: 0.5,
+        ssim_weight: 0.0,
+        laplacian_weight: 0.0,
+        kl_weight: 1e-5,
+        ..Default::default()
+    };
+    let sota_loss = VaeLossConfig {
+        l1_weight: 1.0,
+        mse_weight: 2.0,
+        grad_weight: 0.5,
+        ssim_weight: 0.25,
+        laplacian_weight: 0.25,
+        kl_weight: 1e-5,
+        ..Default::default()
+    };
+
+    let step_iters = 8usize;
+    bench_vae_train_step(
+        "Nearest + legacy loss (F32)",
+        VaeUpsample::Nearest,
+        legacy_loss,
+        false,
+        dev,
+        step_iters,
+    );
+    bench_vae_train_step(
+        "Nearest + SOTA SSIM/Lap loss (F32)",
+        VaeUpsample::Nearest,
+        sota_loss.clone(),
+        false,
+        dev,
+        step_iters,
+    );
+    bench_vae_train_step(
+        "PixelShuffle + SOTA SSIM/Lap loss (F32)",
+        VaeUpsample::PixelShuffle,
+        sota_loss.clone(),
+        false,
+        dev,
+        step_iters,
+    );
+    if f16_ok {
+        bench_vae_train_step(
+            "PixelShuffle + SOTA SSIM/Lap loss (AMP)",
+            VaeUpsample::PixelShuffle,
+            sota_loss.clone(),
+            true,
+            dev,
+            step_iters,
+        );
+    }
+
     let train_ds = synth_arena_256(4, 16, 100);
     let val_ds = synth_arena_256(2, 12, 200);
     let cfg = WorldVaeTrainConfig {
         vae: WorldVaeConfig::new(8, 8).with_base_channels(32).with_groups(8),
-        loss: VaeLossConfig {
-            l1_weight: 1.0,
-            mse_weight: 2.0,
-            grad_weight: 0.5,
-            kl_weight: 1e-5,
-            ..Default::default()
-        },
+        loss: sota_loss,
         image_size: [256, 256],
         epochs: 16,
         batch_size: 8,
@@ -149,6 +275,7 @@ fn bench_vae_recon_psnr(dev: Device) {
         lrf: 0.05,
         weight_decay: 1e-4,
         warmup_iters: 10,
+        kl_warmup_epochs: 2,
         use_ema: true,
         amp: false,
         seed: 42,
@@ -164,7 +291,7 @@ fn bench_vae_recon_psnr(dev: Device) {
     sync(dev);
     let elapsed = t0.elapsed().as_secs_f64();
     println!(
-        "256x256 WorldVae (d8c8, base=32) 16-epoch train ({elapsed:.2}s): \
+        "256x256 WorldVae (d8c8, base=32, SOTA loss) 16-epoch train ({elapsed:.2}s): \
          loss {:.4} -> {:.4}, train PSNR {:.2} -> {:.2} dB, best val PSNR {:.2} dB (epoch {:?})",
         sum.initial_train_loss,
         sum.final_train_loss,
@@ -214,27 +341,46 @@ fn main() {
             ("3-step Euler", OdeSolver::Euler, 3),
             ("2-step Midpoint", OdeSolver::Midpoint, 2),
         ] {
+            let sample = SampleConfig::new(solver, steps);
             bench_mode(
                 &format!("{dtype_name} {solver_name} (eager)"),
+                VaeUpsample::Nearest,
                 dtype,
-                solver,
-                steps,
+                sample,
                 false,
                 dev,
                 iters,
             );
             bench_mode(
                 &format!("{dtype_name} {solver_name} (ForwardPlans)"),
+                VaeUpsample::Nearest,
                 dtype,
-                solver,
-                steps,
+                sample,
                 true,
                 dev,
                 iters,
             );
         }
+        bench_mode(
+            &format!("{dtype_name} 1-step Euler PixelShuffle (ForwardPlans)"),
+            VaeUpsample::PixelShuffle,
+            dtype,
+            SampleConfig::new(OdeSolver::Euler, 1),
+            true,
+            dev,
+            iters,
+        );
     }
 
     println!("{:-<96}", "");
-    bench_vae_recon_psnr(dev);
+    for &dt in &[DType::F32, DType::F16] {
+        if dt == DType::F16 && !ctx.caps().shader_f16 {
+            continue;
+        }
+        bench_vae_decode(VaeUpsample::Nearest, dt, dev, iters);
+        bench_vae_decode(VaeUpsample::PixelShuffle, dt, dev, iters);
+    }
+
+    println!("{:-<96}", "");
+    bench_vae_recon_psnr(dev, ctx.caps().shader_f16);
 }
