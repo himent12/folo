@@ -211,6 +211,50 @@ pub fn step_rollout_state<W: WorldModel>(
     })
 }
 
+/// Advance recurrent spatial memory for one action without running VAE pixel decoding or host RGB
+/// readbacks (used by closed-loop `play` when `--html-out` is unset on stateful ConvGRU models).
+pub fn advance_state_memory_only<W: WorldModel>(
+    model: &W,
+    state: &RolloutState,
+    action: &Action,
+    sample_cfg: &SampleConfig,
+) -> Result<Option<Tensor>> {
+    if state.memory.is_none() {
+        return Ok(None);
+    }
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Option<Tensor>> {
+        let device = model.device();
+        let dtype = model.weight_dtype();
+        let cfg = model.config();
+        let c_z = model.codec().latent_channels();
+        let (_, _, h, w) = state.context.dims4()?;
+        let z0 = if sample_cfg.deterministic_init {
+            Tensor::zeros_with([1, c_z, h, w], dtype, device)?
+        } else {
+            let mut rng = Rng::seed(mix_seed(&[state.seed, state.rng_counter, 0x574F_524C]));
+            Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, dtype, device, &mut rng)?
+        };
+        let use_history = model.supports_action_history() && cfg.context_len > 1;
+        let act_slot = build_action_slot(&cfg.action, action, use_history, dtype, device)?;
+        let full_action = if use_history {
+            let tail = state.action_history.narrow(1, 1, cfg.context_len - 1)?;
+            Tensor::cat(&[tail, act_slot], 1)?
+        } else {
+            act_slot
+        };
+        let sampled = sample_next_frame_from_noise_with_memory(
+            model,
+            &state.context,
+            &full_action,
+            &z0,
+            state.memory.as_ref(),
+            sample_cfg,
+        )?;
+        Ok(sampled.memory)
+    })
+}
+
 /// Ground `state` with a real observation `real_frame`, the `taken_action`, and an optional updated
 /// recurrent spatial `next_memory` for closed-loop MPC play.
 pub fn sync_state_with_real_observation<W: WorldModel>(

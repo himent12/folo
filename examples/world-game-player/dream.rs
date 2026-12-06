@@ -11,12 +11,12 @@ use folo_data::{
     Image, Rng, mix_seed,
     world::{Action, ActionSpace, Policy, PolicyKind, ScriptedPolicy},
 };
-use folo_world::{Result, RolloutEngine, WorldActionConfig, WorldError, WorldModel, WorldPlanner};
+use folo_world::{Result, RolloutEngine, WorldError, WorldModel, WorldPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::args::{DreamArgs, DreamControl};
 use crate::games::{find_game, format_action};
-use crate::model_io::{LoadedModelInfo, load_any_world_model, resolve_device};
+use crate::model_io::{LoadedModelInfo, load_any_world_model, resolve_device, validate_model_matches_game};
 use crate::rollout_util::{init_rollout_state, step_rollout_state};
 use crate::viewer::{DreamViewerFrame, write_contact_sheet, write_dream_html};
 
@@ -79,13 +79,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
 
     let mut env = spec.make_env(Some(resolution), seed_len + 4, inferred_continuous)?;
     let action_space = env.action_space();
-    let env_act_cfg = WorldActionConfig::from_action_space(&action_space)?;
-    if env_act_cfg != model.config().action {
-        return Err(WorldError::Invalid(format!(
-            "game action space {env_act_cfg:?} does not match loaded model action config {:?}",
-            model.config().action
-        )));
-    }
+    validate_model_matches_game(spec.name, &action_space, &model, &info)?;
 
     // Collect `seed_len` real initial frames + transitions using the game's expert policy.
     let ep_seed = mix_seed(&[args.seed, 0xD8EA_3001]);
@@ -243,7 +237,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<DreamReport> {
             fps,
             cum_pred_reward
         );
-        write_dream_html(html_path, &title, &subtitle, &viewer_frames)?;
+        write_dream_html(html_path, &title, &subtitle, spec.default_fps, &viewer_frames)?;
         println!("   Saved interactive HTML5 dream viewer -> {}", html_path.display());
     }
 

@@ -326,13 +326,13 @@ impl GameSpec {
                 let beam_w = beam_width_opt.unwrap_or(8);
                 let mut c = PlannerConfig::beam_search(horizon, beam_w);
                 if let Some(b) = branches_opt {
-                    c = c.with_continuous_branch_factor(b.max(1));
+                    c = c.with_continuous_branch_factor(b);
                 }
                 c
             }
             PlannerKind::Cem => {
                 let samples = branches_opt.unwrap_or(32);
-                let elites = (samples / 4).clamp(1, samples);
+                let elites = if samples == 0 { 1 } else { (samples / 4).max(1).min(samples) };
                 let iters = iterations_opt.unwrap_or(3);
                 PlannerConfig::cem(horizon, samples, elites, iters)
             }

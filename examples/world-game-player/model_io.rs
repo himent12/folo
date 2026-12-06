@@ -1,17 +1,17 @@
-//! Unified `.folo` world-model persistence, device selection, and runtime wrapper across all four
-//! model combinations: Pixel UNet, Latent UNet, Pixel DiT, and Latent DiT.
+//! Unified `.folo` world-model persistence, VAE fingerprinting, game/action compatibility checks,
+//! device selection, and runtime wrapper across Pixel UNet, Latent UNet, Pixel DiT, and Latent DiT.
 
 use std::path::{Path, PathBuf};
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
 use folo_world::{
     DiTWorldConfig, DiTWorldModel, FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, OdeSolver,
-    Result, SpatialCodec, VelocityOutput, WORLD_FAMILY, WorldError, WorldModel, WorldModelConfig, WorldVae,
-    load_world_vae, load_world_weights,
+    Result, SpatialCodec, VelocityOutput, WORLD_FAMILY, WorldActionConfig, WorldError, WorldModel,
+    WorldModelConfig, WorldVae, load_world_vae, load_world_weights,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,36 +48,111 @@ impl DiTWeightsMeta {
         default_denoise_steps: usize,
         action_space: Option<ActionSpace>,
     ) -> Result<Self> {
-        dit.validate()?;
-        if default_denoise_steps == 0 {
-            return Err(WorldError::Invalid("default_denoise_steps must be >= 1".into()));
-        }
-        Ok(Self {
+        let meta = Self {
             family: DIT_WORLD_FAMILY.into(),
             spec: DIT_WORLD_FORMAT_SPEC,
             dit,
             default_solver,
             default_denoise_steps,
             action_space,
-        })
+        };
+        meta.validate()?;
+        Ok(meta)
+    }
+
+    /// Strictly validate family, format spec revision, sampling defaults, DiT config, and action space.
+    pub fn validate(&self) -> Result<()> {
+        if self.family != DIT_WORLD_FAMILY {
+            return Err(WorldError::Invalid(format!(
+                "unsupported DiT family `{}` (expected `{DIT_WORLD_FAMILY}`)",
+                self.family
+            )));
+        }
+        if self.spec != DIT_WORLD_FORMAT_SPEC {
+            return Err(WorldError::Invalid(format!(
+                "unsupported DiT format spec {} (expected {DIT_WORLD_FORMAT_SPEC})",
+                self.spec
+            )));
+        }
+        if self.default_denoise_steps == 0 {
+            return Err(WorldError::Invalid("DiT default_denoise_steps must be >= 1".into()));
+        }
+        self.dit.validate()?;
+        if let Some(ref space) = self.action_space {
+            space.validate()?;
+            let space_cfg = WorldActionConfig::from_action_space(space)?;
+            if space_cfg != self.dit.base.action {
+                return Err(WorldError::Invalid(format!(
+                    "DiTWeightsMeta action_space ({space_cfg:?}) does not match dit.base.action ({:?})",
+                    self.dit.base.action
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
-/// Save a [`DiTWorldModel`] to an atomic `.folo` weights file.
+/// Deterministic 64-bit FNV-1a hex fingerprint of a [`WorldVae`] (architecture, `latent_scale`,
+/// and tensor weights) used to bind a latent world model to its exact paired VAE.
+pub fn compute_vae_fingerprint(vae: &WorldVae) -> Result<String> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    let cfg = vae.config();
+    feed(&(cfg.downsample as u64).to_le_bytes());
+    feed(&(cfg.latent_channels as u64).to_le_bytes());
+    feed(&(cfg.base_channels as u64).to_le_bytes());
+    feed(&(cfg.groups as u64).to_le_bytes());
+    feed(&cfg.latent_scale.to_bits().to_le_bytes());
+    feed(&[u8::from(!cfg.upsample.is_nearest())]);
+
+    let _ng = no_grad();
+    for nt in vae.named_tensors() {
+        feed(nt.name.as_bytes());
+        feed(&[0xff]);
+        let t = if nt.tensor.dtype() == DType::F32 {
+            nt.tensor.clone()
+        } else {
+            nt.tensor.to_dtype(DType::F32)?
+        };
+        let cpu = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
+        let vals = cpu.to_vec::<f32>()?;
+        feed(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            feed(&v.to_bits().to_le_bytes());
+        }
+    }
+    Ok(format!("{h:016x}"))
+}
+
+/// Save a [`DiTWorldModel`] to an atomic `.folo` weights file after verifying metadata compatibility.
 pub fn save_dit_weights(
     path: impl AsRef<Path>,
     model: &DiTWorldModel,
     meta: &DiTWeightsMeta,
     metrics: Option<serde_json::Value>,
 ) -> Result<()> {
-    meta.dit.validate()?;
+    meta.validate()?;
+    if !meta.dit.same_architecture(model.dit_config()) {
+        return Err(WorldError::Invalid(format!(
+            "DiTWeightsMeta config {:?} does not match model config {:?}",
+            meta.dit,
+            model.dit_config()
+        )));
+    }
     let mut cm = CustomMetadata::new(TaskKind::World, FileKind::Weights, meta.dit.scale.as_str(), meta)?;
     cm.metrics = metrics;
     save_weights_any(path, &FileMetadata::from(cm), model)?;
     Ok(())
 }
 
-/// Load a [`DiTWorldModel`] from a `.folo` weights file into eval mode.
+/// Load a [`DiTWorldModel`] from a `.folo` weights file into eval mode with strict metadata validation.
 pub fn load_dit_weights(path: impl AsRef<Path>) -> Result<(DiTWorldModel, DiTWeightsMeta)> {
     let file = FoloFile::open(path)?;
     if file.task() != TaskKind::World {
@@ -87,13 +162,7 @@ pub fn load_dit_weights(path: impl AsRef<Path>) -> Result<(DiTWorldModel, DiTWei
         .as_custom_metadata()
         .ok_or_else(|| WorldError::Invalid("DiT world .folo file is missing CustomMetadata".into()))?;
     let meta: DiTWeightsMeta = cm.parse_config()?;
-    if meta.family != DIT_WORLD_FAMILY {
-        return Err(WorldError::Invalid(format!(
-            "unexpected DiT family `{}` (expected `{DIT_WORLD_FAMILY}`)",
-            meta.family
-        )));
-    }
-    meta.dit.validate()?;
+    meta.validate()?;
     let model = DiTWorldModel::new(meta.dit.clone(), &mut Rng::seed(0))?;
     file.load_for_inference(&model)?;
     model.eval();
@@ -203,6 +272,8 @@ pub struct LoadedModelInfo {
     pub predict_reward_done: bool,
     pub num_parameters: usize,
     pub action_space: Option<ActionSpace>,
+    pub trained_game: Option<String>,
+    pub vae_fingerprint: Option<String>,
 }
 
 /// Resolve [`DeviceChoice`] to a concrete [`Device`] (`Auto` prefers GPU and falls back to CPU).
@@ -214,6 +285,37 @@ pub fn resolve_device(choice: DeviceChoice) -> Result<Device> {
         }
         DeviceChoice::Auto => Ok(folo_gpu::init().unwrap_or(Device::Cpu)),
     }
+}
+
+/// Verify that a loaded checkpoint matches the requested game name and full [`ActionSpace`].
+pub fn validate_model_matches_game(
+    game_name: &str,
+    env_space: &ActionSpace,
+    model: &impl WorldModel,
+    info: &LoadedModelInfo,
+) -> Result<()> {
+    if let Some(ref trained) = info.trained_game
+        && !trained.eq_ignore_ascii_case(game_name)
+    {
+        return Err(WorldError::Invalid(format!(
+            "loaded model was trained on game `{trained}`, not `{game_name}` (pass `--game {trained}`)"
+        )));
+    }
+    if let Some(ref saved_space) = info.action_space
+        && saved_space != env_space
+    {
+        return Err(WorldError::Invalid(format!(
+            "game `{game_name}` action space {env_space:?} does not match saved model action space {saved_space:?}"
+        )));
+    }
+    let env_cfg = WorldActionConfig::from_action_space(env_space)?;
+    if env_cfg != model.config().action {
+        return Err(WorldError::Invalid(format!(
+            "game `{game_name}` action config {env_cfg:?} does not match loaded model action config {:?}",
+            model.config().action
+        )));
+    }
+    Ok(())
 }
 
 fn discover_vae_path(model_path: &Path, explicit_vae: Option<&Path>) -> Result<PathBuf> {
@@ -245,8 +347,22 @@ fn discover_vae_path(model_path: &Path, explicit_vae: Option<&Path>) -> Result<P
     )))
 }
 
-fn load_and_align_vae(vae_path: &Path, device: Device, dtype: DType) -> Result<WorldVae> {
+fn load_and_verify_vae(
+    vae_path: &Path,
+    expected_fp: Option<&str>,
+    device: Device,
+    dtype: DType,
+) -> Result<WorldVae> {
     let (mut vae, _) = load_world_vae(vae_path)?;
+    if let Some(want) = expected_fp {
+        let actual = compute_vae_fingerprint(&vae)?;
+        if actual != want {
+            return Err(WorldError::Invalid(format!(
+                "WorldVae `{}` fingerprint `{actual}` does not match model's paired VAE fingerprint `{want}`",
+                vae_path.display()
+            )));
+        }
+    }
     if vae.weight_dtype() != dtype {
         vae.to_dtype(dtype)?;
     }
@@ -262,8 +378,8 @@ struct FamilyProbe {
     family: String,
 }
 
-/// Load any UNet or DiT world model `.folo` file (pixel or latent), auto-discovering its paired
-/// `WorldVae` when `latent_space == true`, and move it onto `device` in eval mode.
+/// Load any UNet or DiT world model `.folo` file (pixel or latent), auto-discovering and verifying
+/// its paired `WorldVae` when `latent_space == true`, and move it onto `device` in eval mode.
 pub fn load_any_world_model(
     model_path: &Path,
     vae_path: Option<&Path>,
@@ -280,6 +396,10 @@ pub fn load_any_world_model(
     let cm = file
         .as_custom_metadata()
         .ok_or_else(|| WorldError::Invalid("world .folo file is missing CustomMetadata".into()))?;
+    let trained_game =
+        cm.metrics.as_ref().and_then(|m| m.get("game")).and_then(|v| v.as_str()).map(String::from);
+    let expected_vae_fp =
+        cm.metrics.as_ref().and_then(|m| m.get("vae_fingerprint")).and_then(|v| v.as_str()).map(String::from);
     let probe: FamilyProbe = cm.parse_config()?;
 
     match probe.family.as_str() {
@@ -293,7 +413,7 @@ pub fn load_any_world_model(
             let mode = if cfg.latent_space { ModelMode::Latent } else { ModelMode::Pixel };
             let loaded = if cfg.latent_space {
                 let vp = discover_vae_path(model_path, vae_path)?;
-                let vae = load_and_align_vae(&vp, device, unet.weight_dtype())?;
+                let vae = load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, unet.weight_dtype())?;
                 LoadedWorldModel::LatentUnet(LatentFlowWorldModel::new(unet, vae)?)
             } else {
                 LoadedWorldModel::PixelUnet(unet)
@@ -308,6 +428,8 @@ pub fn load_any_world_model(
                 predict_reward_done: cfg.predict_reward_done,
                 num_parameters: loaded.num_parameters(),
                 action_space: meta.action_space,
+                trained_game,
+                vae_fingerprint: expected_vae_fp,
             };
             Ok((loaded, info))
         }
@@ -321,7 +443,7 @@ pub fn load_any_world_model(
             let mode = if cfg.latent_space { ModelMode::Latent } else { ModelMode::Pixel };
             let loaded = if cfg.latent_space {
                 let vp = discover_vae_path(model_path, vae_path)?;
-                let vae = load_and_align_vae(&vp, device, dit.weight_dtype())?;
+                let vae = load_and_verify_vae(&vp, expected_vae_fp.as_deref(), device, dit.weight_dtype())?;
                 LoadedWorldModel::LatentDit(LatentDiTWorldModel::new(dit, vae)?)
             } else {
                 LoadedWorldModel::PixelDit(dit)
@@ -336,6 +458,8 @@ pub fn load_any_world_model(
                 predict_reward_done: cfg.predict_reward_done,
                 num_parameters: loaded.num_parameters(),
                 action_space: meta.action_space,
+                trained_game,
+                vae_fingerprint: expected_vae_fp,
             };
             Ok((loaded, info))
         }

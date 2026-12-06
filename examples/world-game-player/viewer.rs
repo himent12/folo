@@ -174,6 +174,7 @@ pub fn write_play_html(
     path: &Path,
     title: &str,
     subtitle: &str,
+    fps: f32,
     frames: &[PlayReplayFrame],
     chart: &PolicyComparisonChart,
 ) -> Result<()> {
@@ -205,7 +206,7 @@ pub fn write_play_html(
   .stage{{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:14px}}
   .card{{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:12px;text-align:center}}
   .card h2{{margin:0 0 8px;font-size:13px;color:#94a3b8;text-transform:uppercase;letter-spacing:.06em}}
-  .frame{{width:100%;max-width:360px;aspect-ratio:1/1;image-rendering:pixelated;border-radius:8px;border:1px solid #334155;background:#000}}
+  .frame{{width:100%;max-width:360px;height:auto;image-rendering:pixelated;border-radius:8px;border:1px solid #334155;background:#000}}
   .hud{{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px}}
   .stat{{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px}}
   .stat .k{{font-size:11px;color:#64748b;text-transform:uppercase}} .stat .v{{font-size:16px;font-weight:600;font-family:ui-monospace,monospace;margin-top:2px}}
@@ -231,12 +232,13 @@ pub fn write_play_html(
     <button id="btnPrev">&larr; Step</button>
     <button id="btnNext">Step &rarr;</button>
     <input id="scrub" class="scrub" type="range" min="0" max="0" value="0">
-    <label style="font-size:13px;color:#cbd5e1">Speed <span id="spdVal">1</span>x <input id="speed" type="range" min="1" max="10" value="2"></label>
+    <label style="font-size:13px;color:#cbd5e1">Speed <span id="spdVal">1</span>x <input id="speed" type="range" min="1" max="10" value="1"></label>
   </div>
   <div class="chart">{svg_chart}</div>
 </div>
 <script>
 const FRAMES = {data_json};
+const BASE_FPS = {base_fps};
 let idx = 0, playing = true, timer = null;
 const el = id => document.getElementById(id);
 function fmt(v){{ return v === null || v === undefined ? 'n/a' : Number(v).toFixed(2); }}
@@ -256,7 +258,7 @@ function restart(){{
   const spd = Number(el('speed').value);
   el('spdVal').textContent = spd;
   if(playing && FRAMES.length > 1){{
-    timer = setInterval(() => {{ idx = (idx + 1) % FRAMES.length; render(); }}, Math.max(40, Math.round(500 / spd)));
+    timer = setInterval(() => {{ idx = (idx + 1) % FRAMES.length; render(); }}, Math.max(16, Math.round(1000 / (BASE_FPS * spd))));
   }}
 }}
 el('scrub').max = Math.max(0, FRAMES.length - 1);
@@ -274,6 +276,7 @@ render(); restart();
 </script></body></html>"#,
         title = escape_html(title),
         subtitle = escape_html(subtitle),
+        base_fps = fps.max(1.0),
     );
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -285,7 +288,13 @@ render(); restart();
 }
 
 /// Write a self-contained HTML5 Pure Neural Dream viewer.
-pub fn write_dream_html(path: &Path, title: &str, subtitle: &str, frames: &[DreamViewerFrame]) -> Result<()> {
+pub fn write_dream_html(
+    path: &Path,
+    title: &str,
+    subtitle: &str,
+    fps: f32,
+    frames: &[DreamViewerFrame],
+) -> Result<()> {
     let mut js_frames = Vec::with_capacity(frames.len());
     for f in frames {
         js_frames.push(JsDreamFrame {
@@ -311,7 +320,7 @@ pub fn write_dream_html(path: &Path, title: &str, subtitle: &str, frames: &[Drea
   .card{{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:16px;text-align:center;margin-bottom:14px}}
   .badge{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;margin-bottom:10px}}
   .seed{{background:#1e3a8a;color:#bfdbfe}} .dream{{background:#581c87;color:#e9d5ff}}
-  .frame{{width:100%;max-width:440px;aspect-ratio:1/1;image-rendering:pixelated;border-radius:8px;border:1px solid #334155;background:#000}}
+  .frame{{width:100%;max-width:440px;height:auto;image-rendering:pixelated;border-radius:8px;border:1px solid #334155;background:#000}}
   .hud{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}}
   .stat{{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px}}
   .stat .k{{font-size:11px;color:#64748b;text-transform:uppercase}} .stat .v{{font-size:16px;font-weight:600;font-family:ui-monospace,monospace;margin-top:2px}}
@@ -335,11 +344,12 @@ pub fn write_dream_html(path: &Path, title: &str, subtitle: &str, frames: &[Drea
     <button id="btnPrev">&larr; Step</button>
     <button id="btnNext">Step &rarr;</button>
     <input id="scrub" class="scrub" type="range" min="0" max="0" value="0">
-    <label style="font-size:13px;color:#cbd5e1">Speed <span id="spdVal">2</span>x <input id="speed" type="range" min="1" max="10" value="2"></label>
+    <label style="font-size:13px;color:#cbd5e1">Speed <span id="spdVal">1</span>x <input id="speed" type="range" min="1" max="10" value="1"></label>
   </div>
 </div>
 <script>
 const FRAMES = {data_json};
+const BASE_FPS = {base_fps};
 let idx = 0, playing = true, timer = null;
 const el = id => document.getElementById(id);
 function fmt(v){{ return v === null || v === undefined ? 'n/a' : Number(v).toFixed(2); }}
@@ -362,7 +372,7 @@ function restart(){{
   const spd = Number(el('speed').value);
   el('spdVal').textContent = spd;
   if(playing && FRAMES.length > 1){{
-    timer = setInterval(() => {{ idx = (idx + 1) % FRAMES.length; render(); }}, Math.max(40, Math.round(500 / spd)));
+    timer = setInterval(() => {{ idx = (idx + 1) % FRAMES.length; render(); }}, Math.max(16, Math.round(1000 / (BASE_FPS * spd))));
   }}
 }}
 el('scrub').max = Math.max(0, FRAMES.length - 1);
@@ -380,6 +390,7 @@ render(); restart();
 </script></body></html>"#,
         title = escape_html(title),
         subtitle = escape_html(subtitle),
+        base_fps = fps.max(1.0),
     );
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

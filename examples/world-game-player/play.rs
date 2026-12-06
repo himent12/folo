@@ -9,15 +9,17 @@ use std::time::Instant;
 
 use folo_data::{
     Rng, mix_seed,
-    world::{ActionSpace, Policy, PolicyKind, ScriptedPolicy},
+    world::{Policy, PolicyKind, ScriptedPolicy},
 };
 use folo_world::{PlannerKind, Result, WorldError, WorldModel, WorldPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::args::PlayArgs;
 use crate::games::{GameSpec, find_game, format_action};
-use crate::model_io::{LoadedModelInfo, load_any_world_model, resolve_device};
-use crate::rollout_util::{init_rollout_state, step_rollout_state, sync_state_with_real_observation};
+use crate::model_io::{LoadedModelInfo, load_any_world_model, resolve_device, validate_model_matches_game};
+use crate::rollout_util::{
+    advance_state_memory_only, init_rollout_state, step_rollout_state, sync_state_with_real_observation,
+};
 use crate::viewer::{PlayReplayFrame, PolicyComparisonChart, write_play_html};
 
 /// Aggregate return & survival statistics for one policy over `episodes` matched seeds.
@@ -114,17 +116,6 @@ fn compute_oracle_pct(mpc_mean: f32, scripted_mean: f32) -> Option<f32> {
     if scripted_mean > 0.0 { Some((mpc_mean / scripted_mean) * 100.0) } else { None }
 }
 
-fn validate_action_space_compat(env_space: &ActionSpace, model: &impl WorldModel) -> Result<()> {
-    let env_cfg = folo_world::WorldActionConfig::from_action_space(env_space)?;
-    if env_cfg != model.config().action {
-        return Err(WorldError::Invalid(format!(
-            "game action space {env_cfg:?} does not match loaded model action config {:?} (check --game / --continuous)",
-            model.config().action
-        )));
-    }
-    Ok(())
-}
-
 /// Run closed-loop MPC gameplay + matched-seed Random/Scripted benchmarks.
 pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
     if args.episodes == 0 || args.steps == 0 {
@@ -142,7 +133,7 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
     let resolution = info.image_size;
     let probe_env = spec.make_env(Some(resolution), args.steps, inferred_continuous)?;
     let action_space = probe_env.action_space();
-    validate_action_space_compat(&action_space, &model)?;
+    validate_model_matches_game(spec.name, &action_space, &model, &info)?;
 
     let planner_cfg = spec.planner_config(
         &action_space,
@@ -198,20 +189,34 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
             total_decisions += 1;
             total_branches += plan.branches_evaluated;
 
-            // Capture 1-step imagined prediction & updated ConvGRU memory for the chosen action.
-            let mut pred_state = state.clone();
-            let pred = step_rollout_state(
-                planner.engine().model(),
-                &mut pred_state,
-                &plan.best_action,
-                &sample_cfg,
-            )?;
+            // Only decode 1-step imagined pixels when exporting HTML5 replay; when only recurrent
+            // memory needs advancing, skip VAE decode and RGB readbacks completely.
+            let (pred_opt, next_mem) = if args.html_out.is_some() {
+                let mut pred_state = state.clone();
+                let pred = step_rollout_state(
+                    planner.engine().model(),
+                    &mut pred_state,
+                    &plan.best_action,
+                    &sample_cfg,
+                )?;
+                (Some(pred), pred_state.memory)
+            } else if state.memory.is_some() {
+                let mem = advance_state_memory_only(
+                    planner.engine().model(),
+                    &state,
+                    &plan.best_action,
+                    &sample_cfg,
+                )?;
+                (None, mem)
+            } else {
+                (None, None)
+            };
 
             let real = env.step(&plan.best_action);
             ep_return += real.reward;
             ep_took += 1;
 
-            if args.html_out.is_some() {
+            if let Some(pred) = pred_opt {
                 replay_frames.push(PlayReplayFrame {
                     step: step_idx + 1,
                     action_label: format_action(&plan.best_action, &action_space),
@@ -230,7 +235,7 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
                 &mut state,
                 &real.frame,
                 &plan.best_action,
-                pred_state.memory,
+                next_mem,
             )?;
 
             if real.done.is_done() {
@@ -298,7 +303,7 @@ pub fn run_play(args: &PlayArgs) -> Result<PlayBenchmarkReport> {
             mpc_decision_ms,
             mpc_decision_hz,
         );
-        write_play_html(html_path, &title, &subtitle, &frames, &chart)?;
+        write_play_html(html_path, &title, &subtitle, spec.default_fps, &frames, &chart)?;
         println!("   Saved interactive HTML5 replay -> {}", html_path.display());
     }
 
