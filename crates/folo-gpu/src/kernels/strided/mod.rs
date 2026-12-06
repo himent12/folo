@@ -638,7 +638,7 @@ pub fn fill_words(ctx: &GpuContext, dst: &wgpu::Buffer, words: usize, p0: u32, p
     if words == 0 {
         return Ok(());
     }
-    if p0 == 0 && p1 == 0 {
+    if p0 == 0 && p1 == 0 && dst.usage().contains(wgpu::BufferUsages::COPY_DST) {
         ctx.clear(dst, words as u64 * 4);
         return Ok(());
     }

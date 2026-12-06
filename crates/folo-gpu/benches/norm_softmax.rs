@@ -3,7 +3,7 @@
 mod common;
 
 use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
+use folo_core::{DType as CoreDType, Tensor, no_grad};
 use folo_gpu::kernels::conv::{self, Conv2dDesc};
 use folo_gpu::kernels::norm::{self, BnAct, BnDesc, BnRunning};
 use folo_gpu::kernels::optim::{self, ManyItem};
@@ -43,12 +43,70 @@ fn main() {
         run_dev(format!("rms_norm fwd+bwd [{rows}x{d}]"), 5.0 * bytes, &mut || {
             drop(xl.rms_norm(Some(&wl), 1e-5).unwrap().backward_with(&g).unwrap());
         });
+        if folo_core::backend::computes_f16(dev) {
+            let hbytes = (rows * d * 2) as f64;
+            let x16 = x.to_dtype(CoreDType::F16).unwrap();
+            let g16 = g.to_dtype(CoreDType::F16).unwrap();
+            let xl16 = x16.detach().requires_grad_();
+            run_dev(format!("f16 layer_norm fwd [{rows}x{d}]"), 2.0 * hbytes, &mut || {
+                let _ng = no_grad();
+                drop(x16.layer_norm(Some(&w), Some(&b), 1e-5).unwrap());
+            });
+            run_dev(format!("f16 layer_norm fwd+bwd [{rows}x{d}]"), 5.0 * hbytes, &mut || {
+                drop(xl16.layer_norm(Some(&wl), Some(&bl), 1e-5).unwrap().backward_with(&g16).unwrap());
+            });
+            run_dev(format!("f16 rms_norm fwd [{rows}x{d}]"), 2.0 * hbytes, &mut || {
+                let _ng = no_grad();
+                drop(x16.rms_norm(Some(&w), 1e-5).unwrap());
+            });
+            run_dev(format!("f16 rms_norm fwd+bwd [{rows}x{d}]"), 5.0 * hbytes, &mut || {
+                drop(xl16.rms_norm(Some(&wl), 1e-5).unwrap().backward_with(&g16).unwrap());
+            });
+        }
         run_dev(format!("softmax fwd+bwd [{rows}x{d}]"), 5.0 * bytes, &mut || {
             drop(xl.softmax(1).unwrap().backward_with(&g).unwrap());
         });
         run_dev(format!("log_softmax fwd+bwd [{rows}x{d}]"), 5.0 * bytes, &mut || {
             drop(xl.log_softmax(1).unwrap().backward_with(&g).unwrap());
         });
+    }
+    println!("\n{:<48} {:>9} {:>10}", "group_norm", "ms", "GB/s");
+    for &(n, c, h, w_dim, groups) in &[
+        (8usize, 64usize, 64usize, 64usize, 32usize),
+        (8, 128, 32, 32, 32),
+        (8, 256, 16, 16, 32),
+        (4, 512, 8, 8, 32),
+    ] {
+        let elems = n * c * h * w_dim;
+        let x = Tensor::randn([n, c, h, w_dim], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+        let g = Tensor::randn([n, c, h, w_dim], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+        let wt = Tensor::ones([c]).to_device(dev).unwrap();
+        let bi = Tensor::zeros([c]).to_device(dev).unwrap();
+        let (xl, wl, bl) =
+            (x.detach().requires_grad_(), wt.detach().requires_grad_(), bi.detach().requires_grad_());
+        let bytes = (elems * 4) as f64;
+        run_dev(format!("gn [{n},{c},{h},{w_dim}] g={groups} fwd"), 2.0 * bytes, &mut || {
+            let _ng = no_grad();
+            drop(x.group_norm(groups, Some(&wt), Some(&bi), 1e-5).unwrap());
+        });
+        run_dev(format!("gn [{n},{c},{h},{w_dim}] g={groups} fwd+bwd"), 5.0 * bytes, &mut || {
+            drop(xl.group_norm(groups, Some(&wl), Some(&bl), 1e-5).unwrap().backward_with(&g).unwrap());
+        });
+        if folo_core::backend::computes_f16(dev) {
+            let x16 = x.to_dtype(CoreDType::F16).unwrap();
+            let g16 = g.to_dtype(CoreDType::F16).unwrap();
+            let xl16 = x16.detach().requires_grad_();
+            let hbytes = (elems * 2) as f64;
+            run_dev(format!("f16 gn [{n},{c},{h},{w_dim}] g={groups} fwd"), 2.0 * hbytes, &mut || {
+                let _ng = no_grad();
+                drop(x16.group_norm(groups, Some(&wt), Some(&bi), 1e-5).unwrap());
+            });
+            run_dev(format!("f16 gn [{n},{c},{h},{w_dim}] g={groups} fwd+bwd"), 5.0 * hbytes, &mut || {
+                drop(
+                    xl16.group_norm(groups, Some(&wl), Some(&bl), 1e-5).unwrap().backward_with(&g16).unwrap(),
+                );
+            });
+        }
     }
     {
         let (o, d, inn) = (8usize, 16usize, 8400usize);

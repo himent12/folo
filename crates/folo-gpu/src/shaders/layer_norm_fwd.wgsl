@@ -1,18 +1,18 @@
-// Forward LayerNorm (`!RMS`) / RMSNorm (`RMS`) over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats).
-// `layer_norm.rs` prepends `vec_prelude` / `vec_prelude_f16`, `param_f32_prelude`, `CACHE_ROW`, `LANE_HELPERS`, reduction helpers, and `@compute fn main`.
+// Forward LayerNorm (`!RMS`) / RMSNorm (`RMS`) over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` params, `F32` stats).
+// `layer_norm.rs` prepends `vec_prelude` / `vec_prelude_f16`, `PW`/`PB` param preludes, `CACHE_ROW`, `LANE_HELPERS`, reduction helpers, and `@compute fn main`.
 // Params: 0 = rows (`outer`), 1 = units (`d / 4` when `VEC4` else `d`), 2 = `inv_d`, 3 = `eps`, 4 = `sqrt(eps)`.
 // Bindings: 1 = X, 2 = W, 3 = B, 4 = Y, 5 = MEAN (LayerNorm; scratch for RMS), 6 = RSTD.
 @group(0) @binding(1) var<storage, read> X: array<E>;
-@group(0) @binding(2) var<storage, read> W: array<PF>;
-@group(0) @binding(3) var<storage, read> B: array<PF>;
+@group(0) @binding(2) var<storage, read> W: array<PW>;
+@group(0) @binding(3) var<storage, read> B: array<PB>;
 @group(0) @binding(4) var<storage, read_write> Y: array<E>;
 @group(0) @binding(5) var<storage, read_write> MEAN: array<f32>;
 @group(0) @binding(6) var<storage, read_write> RSTD: array<f32>;
 
 fn apply_affine(xh: vec4<f32>, idx: u32) -> E {
     var v = xh;
-    if (HAS_W) { v *= PF4(W[idx]); }
-    if (HAS_B) { v += PF4(B[idx]); }
+    if (HAS_W) { v *= PW4(W[idx]); }
+    if (HAS_B) { v += PB4(B[idx]); }
     return OUT(v);
 }
 
@@ -45,6 +45,7 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
         if (h3) { v3 = V4(X[base + i3]); }
 
         var mean = 0.0;
+        var raw_amax = 0.0;
         if (!RMS) {
             var s = 0.0;
             var am = 0.0;
@@ -54,6 +55,7 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
             if (h3) { s += lane_sum(v3); am = max(am, lane_amax(v3)); }
             let sm = reduce_sum_max(lid, sgid, lane, s, am);
             mean = sm.x * inv_d;
+            raw_amax = sm.y;
             let raw_nonfinite = !is_finite1(sm.x) && sm.y > 0.0 && is_finite1(sm.y);
             if (raw_nonfinite) {
                 var ss = 0.0;
@@ -63,37 +65,36 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
                 if (h3) { ss += lane_sum(ldexp(v3, vec4<i32>(-32))); }
                 mean = ldexp(reduce_sum1(lid, sgid, lane, ss) * inv_d, 32i);
             }
-            if (h0) { v0 -= vec4<f32>(mean); }
-            if (h1) { v1 -= vec4<f32>(mean); }
-            if (h2) { v2 -= vec4<f32>(mean); }
-            if (h3) { v3 -= vec4<f32>(mean); }
         }
 
+        let mv = select(vec4<f32>(mean), vec4<f32>(0.0), RMS);
         var sq = 0.0;
         var dam = 0.0;
-        if (h0) { sq += lane_sum(v0 * v0); dam = max(dam, lane_amax(v0)); }
-        if (h1) { sq += lane_sum(v1 * v1); dam = max(dam, lane_amax(v1)); }
-        if (h2) { sq += lane_sum(v2 * v2); dam = max(dam, lane_amax(v2)); }
-        if (h3) { sq += lane_sum(v3 * v3); dam = max(dam, lane_amax(v3)); }
+        if (h0) { let d0 = v0 - mv; sq += lane_sum(d0 * d0); dam = max(dam, lane_amax(d0)); }
+        if (h1) { let d1 = v1 - mv; sq += lane_sum(d1 * d1); dam = max(dam, lane_amax(d1)); }
+        if (h2) { let d2 = v2 - mv; sq += lane_sum(d2 * d2); dam = max(dam, lane_amax(d2)); }
+        if (h3) { let d3 = v3 - mv; sq += lane_sum(d3 * d3); dam = max(dam, lane_amax(d3)); }
         let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
         let ms = sq_m.x * inv_d;
-        let sq_nan = sq_m.x != sq_m.x;
+        let sq_nan = !is_finite1(sq_m.x) && !is_inf1(sq_m.x);
+        let finite_scale = select(raw_amax, sq_m.y, RMS || is_finite1(sq_m.y));
         let need_scale = !sq_nan && (is_inf1(sq_m.x) || (ms < 1e-30 && eps < 1e-30))
-            && sq_m.y > 0.0 && is_finite1(sq_m.y);
+            && finite_scale > 0.0 && is_finite1(finite_scale);
         var rstd = inverseSqrt(ms + eps);
         var shift_s = 0i;
         var inv_adj = 1.0;
         var inv_rms_s = rstd;
         if (need_scale) {
-            let scale = max(sq_m.y, eps_sqrt);
+            let scale = max(finite_scale, eps_sqrt);
             shift_s = select(select(0i, 64i, scale < 1e-18), -64i, scale > 1e18);
             inv_adj = 1.0 / ldexp(scale, shift_s);
             let sv = vec4<i32>(shift_s);
+            let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
             var usq = 0.0;
-            if (h0) { let u = ldexp(v0, sv) * inv_adj; usq += lane_sum(u * u); }
-            if (h1) { let u = ldexp(v1, sv) * inv_adj; usq += lane_sum(u * u); }
-            if (h2) { let u = ldexp(v2, sv) * inv_adj; usq += lane_sum(u * u); }
-            if (h3) { let u = ldexp(v3, sv) * inv_adj; usq += lane_sum(u * u); }
+            if (h0) { let u = (ldexp(v0, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (h1) { let u = (ldexp(v1, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (h2) { let u = (ldexp(v2, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (h3) { let u = (ldexp(v3, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
             let usq_tot = reduce_sum1(lid, sgid, lane, usq);
             let es = ldexp(eps_sqrt, shift_s) * inv_adj;
             inv_rms_s = inverseSqrt(usq_tot * inv_d + es * es);
@@ -106,20 +107,22 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
         }
         if (need_scale) {
             let sv = vec4<i32>(shift_s);
-            if (h0) { Y[base + i0] = apply_affine((ldexp(v0, sv) * inv_adj) * inv_rms_s, i0); }
-            if (h1) { Y[base + i1] = apply_affine((ldexp(v1, sv) * inv_adj) * inv_rms_s, i1); }
-            if (h2) { Y[base + i2] = apply_affine((ldexp(v2, sv) * inv_adj) * inv_rms_s, i2); }
-            if (h3) { Y[base + i3] = apply_affine((ldexp(v3, sv) * inv_adj) * inv_rms_s, i3); }
+            let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
+            if (h0) { Y[base + i0] = apply_affine(((ldexp(v0, sv) - ms_s) * inv_adj) * inv_rms_s, i0); }
+            if (h1) { Y[base + i1] = apply_affine(((ldexp(v1, sv) - ms_s) * inv_adj) * inv_rms_s, i1); }
+            if (h2) { Y[base + i2] = apply_affine(((ldexp(v2, sv) - ms_s) * inv_adj) * inv_rms_s, i2); }
+            if (h3) { Y[base + i3] = apply_affine(((ldexp(v3, sv) - ms_s) * inv_adj) * inv_rms_s, i3); }
         } else {
-            if (h0) { Y[base + i0] = apply_affine(v0 * rstd, i0); }
-            if (h1) { Y[base + i1] = apply_affine(v1 * rstd, i1); }
-            if (h2) { Y[base + i2] = apply_affine(v2 * rstd, i2); }
-            if (h3) { Y[base + i3] = apply_affine(v3 * rstd, i3); }
+            if (h0) { Y[base + i0] = apply_affine((v0 - mv) * rstd, i0); }
+            if (h1) { Y[base + i1] = apply_affine((v1 - mv) * rstd, i1); }
+            if (h2) { Y[base + i2] = apply_affine((v2 - mv) * rstd, i2); }
+            if (h3) { Y[base + i3] = apply_affine((v3 - mv) * rstd, i3); }
         }
         return;
     }
 
     var mean = 0.0;
+    var raw_amax = 0.0;
     if (!RMS) {
         var s = 0.0;
         var am = 0.0;
@@ -132,6 +135,7 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
         }
         let sm = reduce_sum_max(lid, sgid, lane, s, am);
         mean = sm.x * inv_d;
+        raw_amax = sm.y;
         let raw_nonfinite = !is_finite1(sm.x) && sm.y > 0.0 && is_finite1(sm.y);
         if (raw_nonfinite) {
             var ss = 0.0;
@@ -156,24 +160,24 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
     }
     let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
     let ms = sq_m.x * inv_d;
-    let sq_nan = sq_m.x != sq_m.x;
+    let sq_nan = !is_finite1(sq_m.x) && !is_inf1(sq_m.x);
+    let finite_scale = select(raw_amax, sq_m.y, RMS || is_finite1(sq_m.y));
     let need_scale = !sq_nan && (is_inf1(sq_m.x) || (ms < 1e-30 && eps < 1e-30))
-        && sq_m.y > 0.0 && is_finite1(sq_m.y);
+        && finite_scale > 0.0 && is_finite1(finite_scale);
     var rstd = inverseSqrt(ms + eps);
     var shift_s = 0i;
     var inv_adj = 1.0;
     var inv_rms_s = rstd;
     if (need_scale) {
-        let scale = max(sq_m.y, eps_sqrt);
+        let scale = max(finite_scale, eps_sqrt);
         shift_s = select(select(0i, 64i, scale < 1e-18), -64i, scale > 1e18);
         inv_adj = 1.0 / ldexp(scale, shift_s);
         let sv = vec4<i32>(shift_s);
+        let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
         var usq = 0.0;
         if (valid) {
             for (var i = lid; i < units; i += 256u) {
-                var v = V4(X[base + i]);
-                if (!RMS) { v -= vec4<f32>(mean); }
-                let u = ldexp(v, sv) * inv_adj;
+                let u = (ldexp(V4(X[base + i]), sv) - ms_s) * inv_adj;
                 usq += lane_sum(u * u);
             }
         }
@@ -188,10 +192,11 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
         RSTD[row] = rstd;
     }
     let sv = vec4<i32>(shift_s);
+    let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
+    let mv = select(vec4<f32>(mean), vec4<f32>(0.0), RMS);
     for (var i = lid; i < units; i += 256u) {
-        var v = V4(X[base + i]);
-        if (!RMS) { v -= vec4<f32>(mean); }
-        let xh = select(v * rstd, (ldexp(v, sv) * inv_adj) * inv_rms_s, need_scale);
+        let vx = V4(X[base + i]);
+        let xh = select((vx - mv) * rstd, ((ldexp(vx, sv) - ms_s) * inv_adj) * inv_rms_s, need_scale);
         Y[base + i] = apply_affine(xh, i);
     }
 }

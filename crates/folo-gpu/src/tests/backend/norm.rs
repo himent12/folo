@@ -513,21 +513,62 @@ fn layer_norm_and_rms_norm_f16_amp_mixed_and_uniform() {
     assert_close_t(dwr16, gr32.get(&wpr32_ref).unwrap(), 1e-1, 1e-4, "rms mixed f16 dw");
     assert_close_t(&f32_t(dxr16), gr32.get(&xpr32).unwrap(), 10.0, 2e-3, "rms mixed f16 dx");
 
-    // 2. All-F16 LayerNorm and RMSNorm forward + backward.
-    let g_small = f16_round(&randn(&[16, 12], 813)).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
-    let (xa, wa, ba) = (lift(&x_q, DType::F16), lift(&w_f32, DType::F16), lift(&b_f32, DType::F16));
-    let ga_ln = xa.layer_norm(Some(&wa), Some(&ba), 1e-5).unwrap().backward_with(&g_small).unwrap();
-    assert_eq!(
-        (ga_ln.get(&xa).unwrap().dtype(), ga_ln.get(&wa).unwrap().dtype(), ga_ln.get(&ba).unwrap().dtype()),
-        (DType::F16, DType::F16, DType::F16)
-    );
-    let ga_rms = xa.rms_norm(Some(&wa), 1e-5).unwrap().backward_with(&g_small).unwrap();
-    assert_eq!(
-        (ga_rms.get(&xa).unwrap().dtype(), ga_rms.get(&wa).unwrap().dtype()),
-        (DType::F16, DType::F16)
-    );
+    // 2. All-F16 and mixed-param LayerNorm and RMSNorm forward + backward (vec4, scalar, and uncached).
+    for &(rows, d) in &[(16usize, 12usize), (5, 17), (2, 4100)] {
+        let xq = f16_round(&randn(&[rows, d], 820 + d as u64));
+        let (wq, bq) = (
+            f16_round(&randn(&[d], 821 + d as u64).add_scalar(1.0).unwrap()),
+            f16_round(&randn(&[d], 822 + d as u64)),
+        );
+        let gs_f32 = f16_round(&randn(&[rows, d], 823 + d as u64)).to_device(dev).unwrap();
+        let gs = gs_f32.to_dtype(DType::F16).unwrap();
+        let (xr, wr, br) = (lift(&xq, DType::F32), lift(&wq, DType::F32), lift(&bq, DType::F32));
+        let y_ln_ref = xr.layer_norm(Some(&wr), Some(&br), 1e-5).unwrap();
+        let g_ln_ref = y_ln_ref.backward_with(&gs_f32).unwrap();
+        let (xr2, wr2) = (lift(&xq, DType::F32), lift(&wq, DType::F32));
+        let y_rms_ref = xr2.rms_norm(Some(&wr2), 1e-5).unwrap();
+        let g_rms_ref = y_rms_ref.backward_with(&gs_f32).unwrap();
+        for (w_dt, b_dt) in [(DType::F16, DType::F16), (DType::F16, DType::F32), (DType::F32, DType::F16)] {
+            let (xa, wa, ba) = (lift(&xq, DType::F16), lift(&wq, w_dt), lift(&bq, b_dt));
+            let ya_ln = xa.layer_norm(Some(&wa), Some(&ba), 1e-5).unwrap();
+            assert_eq!(ya_ln.dtype(), DType::F16);
+            assert_close_t(
+                &f32_t(&ya_ln),
+                &y_ln_ref,
+                4e-3,
+                4e-3,
+                &format!("ln f16 {rows}x{d} {w_dt:?}/{b_dt:?}"),
+            );
+            let ga_ln = ya_ln.backward_with(&gs).unwrap();
+            let (dx, dw, db) = (ga_ln.get(&xa).unwrap(), ga_ln.get(&wa).unwrap(), ga_ln.get(&ba).unwrap());
+            assert_eq!((dx.dtype(), dw.dtype(), db.dtype()), (DType::F16, w_dt, b_dt));
+            assert_close_t(&f32_t(dx), g_ln_ref.get(&xr).unwrap(), 1e-2, 6e-3, "ln f16 mixed-p dx");
+            let dw_ref = if w_dt == DType::F16 {
+                f16_round(g_ln_ref.get(&wr).unwrap())
+            } else {
+                g_ln_ref.get(&wr).unwrap().clone()
+            };
+            let db_ref = if b_dt == DType::F16 {
+                f16_round(g_ln_ref.get(&br).unwrap())
+            } else {
+                g_ln_ref.get(&br).unwrap().clone()
+            };
+            assert_close_t(&f32_t(dw), &dw_ref, 2e-2, 6e-3, "ln f16 mixed-p dw");
+            assert_close_t(&f32_t(db), &db_ref, 2e-2, 6e-3, "ln f16 mixed-p db");
+        }
+        let (xa, wa) = (lift(&xq, DType::F16), lift(&wq, DType::F16));
+        let ya_rms = xa.rms_norm(Some(&wa), 1e-5).unwrap();
+        assert_eq!(ya_rms.dtype(), DType::F16);
+        assert_close_t(&f32_t(&ya_rms), &y_rms_ref, 4e-3, 4e-3, &format!("rms all-f16 {rows}x{d}"));
+        let ga_rms = ya_rms.backward_with(&gs).unwrap();
+        let (dx, dw) = (ga_rms.get(&xa).unwrap(), ga_rms.get(&wa).unwrap());
+        assert_eq!((dx.dtype(), dw.dtype()), (DType::F16, DType::F16));
+        assert_close_t(&f32_t(dx), g_rms_ref.get(&xr2).unwrap(), 1e-2, 6e-3, "rms all-f16 dx");
+        assert_close_t(&f32_t(dw), &f16_round(g_rms_ref.get(&wr2).unwrap()), 2e-2, 6e-3, "rms all-f16 dw");
+    }
 
     // 3. F32 input still rejects F16 parameters.
+    let wa = lift(&w_f32, DType::F16);
     assert!(matches!(x32.layer_norm(Some(&wa), None, 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
     assert!(matches!(x32.rms_norm(Some(&wa), 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
 }
@@ -573,14 +614,40 @@ fn group_norm_and_pixel_shuffle_match_cpu() {
         assert_close_t(g16.get(&w32).unwrap(), g32.get(&wr).unwrap(), 1e-2, 5e-3, "gn mixed f16 dw");
         assert_close_t(g16.get(&b32).unwrap(), g32.get(&br).unwrap(), 1e-2, 5e-3, "gn mixed f16 db");
 
-        // All-F16 GroupNorm forward + backward, and F32 input rejecting F16 parameters.
-        let (xa, wa, ba) = (lift(&x_q, DType::F16), lift(&w_f32, DType::F16), lift(&b_f32, DType::F16));
+        // All-F16 GroupNorm forward + backward parity, and F32 input rejecting F16 parameters.
+        let (w_q, b_q) = (f16_round(&w_f32), f16_round(&b_f32));
+        let (xr_a, wr_a, br_a) = (lift(&x_q, DType::F32), lift(&w_q, DType::F32), lift(&b_q, DType::F32));
+        let y32_a = xr_a.group_norm(4, Some(&wr_a), Some(&br_a), 1e-5).unwrap();
+        let g32_a = y32_a.backward_with(&gu).unwrap();
+        let (xa, wa, ba) = (lift(&x_q, DType::F16), lift(&w_q, DType::F16), lift(&b_q, DType::F16));
         let ya = xa.group_norm(4, Some(&wa), Some(&ba), 1e-5).unwrap();
         assert_eq!(ya.dtype(), DType::F16);
+        assert_close_t(&ya.to_dtype(DType::F32).unwrap(), &y32_a, 4e-3, 4e-3, "gn all-f16 y");
         let ga = ya.backward_with(&gu.to_dtype(DType::F16).unwrap()).unwrap();
         assert_eq!(
             (ga.get(&xa).unwrap().dtype(), ga.get(&wa).unwrap().dtype(), ga.get(&ba).unwrap().dtype()),
             (DType::F16, DType::F16, DType::F16)
+        );
+        assert_close_t(
+            &ga.get(&xa).unwrap().to_dtype(DType::F32).unwrap(),
+            g32_a.get(&xr_a).unwrap(),
+            8e-3,
+            6e-3,
+            "gn all-f16 dx",
+        );
+        assert_close_t(
+            &ga.get(&wa).unwrap().to_dtype(DType::F32).unwrap(),
+            &f16_round(g32_a.get(&wr_a).unwrap()),
+            2e-2,
+            6e-3,
+            "gn all-f16 dw",
+        );
+        assert_close_t(
+            &ga.get(&ba).unwrap().to_dtype(DType::F32).unwrap(),
+            &f16_round(g32_a.get(&br_a).unwrap()),
+            2e-2,
+            6e-3,
+            "gn all-f16 db",
         );
         assert!(matches!(
             x32.group_norm(4, Some(&wa), None, 1e-5),

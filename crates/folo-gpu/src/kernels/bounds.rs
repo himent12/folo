@@ -69,7 +69,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "arg_reduce_rows" => spec.get_u32("MODE", 0) <= 2,
         "reduce_var_rows" => super::reduce::var_rows_fits(spec),
         "muon_gemm" => super::muon::gemm_fits(spec),
-        "philox_rng" => matches!(spec.get("MODE"), Some(SpecVal::U32(0 | 1))),
+        "philox_rng" | "norm_bwd_param" | "gn_bwd_param" => {
+            matches!(spec.get("MODE"), Some(SpecVal::U32(0 | 1)))
+        }
         _ => true,
     }
 }
@@ -111,9 +113,40 @@ mod tests {
             ),
             ("conv2d_depthwise_grad", sp!(KH = 99, KW = 99, MODE = 0)),
             ("norm_fwd", sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, sg)),
+            (
+                "norm_fwd",
+                sp!(
+                    RMS = false,
+                    HAS_W = true,
+                    HAS_B = true,
+                    VEC4 = true,
+                    CACHE = true,
+                    W_F16 = true,
+                    B_F16 = true,
+                    f16,
+                    sg
+                ),
+            ),
             ("norm_bwd_dx", sp!(RMS = true, HAS_W = true, VEC4 = true, CACHE = true)),
             ("norm_bwd_dwb", sp!(RMS = false, VEC4 = true)),
             ("norm_bwd_param", sp!(RMS = true, VEC4 = false, MODE = 0)),
+            (
+                "gn_fwd",
+                sp!(
+                    HAS_W = true,
+                    HAS_B = true,
+                    VEC4 = true,
+                    HW_VEC4 = true,
+                    CACHE = true,
+                    f16,
+                    W_F16 = true,
+                    B_F16 = true,
+                    sg
+                ),
+            ),
+            ("gn_bwd_dx", sp!(HAS_W = true, VEC4 = true, HW_VEC4 = false, CACHE = false, f16, sg)),
+            ("gn_bwd_dwb", sp!(VEC4 = true, f16, sg)),
+            ("gn_bwd_param", sp!(VEC4 = false, MODE = 1, nosg)),
             ("softmax_bwd_rows", sp!(LOG = false, VEC4 = true, CACHE = true)),
             ("softmax_bwd_cols", sp!(LOG = true, VEC4 = true, f16)),
             ("bn_fused_fwd", sp!(REGS = 0, WG = 512, VEC4 = true, sg)),
@@ -265,6 +298,12 @@ mod tests {
             ("philox_rng", sp!()),
             ("philox_rng", sp!(MODE = true)),
             ("philox_rng", sp!(MODE = 2)),
+            ("norm_bwd_param", sp!()),
+            ("norm_bwd_param", sp!(MODE = true)),
+            ("norm_bwd_param", sp!(MODE = 2)),
+            ("gn_bwd_param", sp!()),
+            ("gn_bwd_param", sp!(MODE = true)),
+            ("gn_bwd_param", sp!(MODE = 2)),
         ];
         for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {
             for (n, s) in cases {

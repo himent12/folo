@@ -24,7 +24,8 @@
 //! - `coop/`: tensor-core (cooperative-matrix) f16 GEMM and conv.
 //! - `pool_grad/`: pooling with folo-core's semantics and the pooling and upsampling gradients.
 //! - `layout.rs`: permute, concat, nearest upsampling and f32 / f16 casts (upsampling for the backend too).
-//! - `norm/`: train-mode BatchNorm + activation; `optim.rs`: fused optimizer updates, clipping and
+//! - `norm/`: train-mode BatchNorm + activation; `layer_norm.rs`: fused F32/F16 LayerNorm & RMSNorm;
+//!   `group_norm.rs`: fused F32/F16 GroupNorm; `optim.rs`: fused optimizer updates, clipping and
 //!   unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing and detection-head candidates; `detect.rs`: the assigner and detection loss;
 //!   `detect_sites.rs`: candidate-first detection.
@@ -44,6 +45,7 @@ pub mod elementwise;
 pub mod ew;
 pub mod gemm;
 pub mod gemm_cat;
+pub mod group_norm;
 pub mod layer_norm;
 pub mod layout;
 pub mod muon;
@@ -89,6 +91,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         elementwise::DEFS,
         ew::DEFS,
         gemm::DEFS,
+        group_norm::DEFS,
         layer_norm::DEFS,
         layout::DEFS,
         muon::DEFS,
@@ -145,14 +148,32 @@ pub(crate) fn vec_prelude(vec: bool) -> &'static str {
     }
 }
 
-/// [`vec_prelude`] for elements stored as f16 (`E` is `f16` or `vec4<f16>`; `V4` widens to f32, `OUT` rounds).
+/// [`vec_prelude`] for elements stored as f16 (`E` is `f16` or `vec4<f16>`; `V4` widens to f32 via native
+/// hardware conversion, and `OUT` uses bitcast integer comparisons (fast-math safe on Metal/DX12/Vulkan) to
+/// clamp in-range `[65504, 65520)` to `±65504`, map `|v| >= 65520` (`>= 0x477ff000u`) explicitly to `±Inf`,
+/// and preserve `NaN` (`> 0x7f800000u`) before the native `f16` store.
 pub(crate) fn vec_prelude_f16(vec: bool) -> &'static str {
     if vec {
         "alias E = vec4<f16>;\nconst VEC: bool = true;\n\
-         fn V4(x: E) -> vec4<f32> { return vec4<f32>(x); }\nfn OUT(v: vec4<f32>) -> E { return vec4<f16>(v); }\n"
+         fn V4(x: E) -> vec4<f32> { return vec4<f32>(x); }\n\
+         fn OUT(v: vec4<f32>) -> E {\n\
+           let b = bitcast<vec4<u32>>(v);\n\
+           let a = b & vec4<u32>(0x7fffffffu);\n\
+           let inf = bitcast<vec4<f32>>((b & vec4<u32>(0x80000000u)) | vec4<u32>(0x7f800000u));\n\
+           let fin = clamp(v, vec4<f32>(-65504.0), vec4<f32>(65504.0));\n\
+           return vec4<f16>(select(select(fin, inf, a >= vec4<u32>(0x477ff000u)), v, a > vec4<u32>(0x7f800000u)));\n\
+         }\n"
     } else {
         "alias E = f16;\nconst VEC: bool = false;\n\
-         fn V4(x: E) -> vec4<f32> { return vec4<f32>(f32(x)); }\nfn OUT(v: vec4<f32>) -> E { return f16(v.x); }\n"
+         fn V4(x: E) -> vec4<f32> { return vec4<f32>(f32(x)); }\n\
+         fn OUT(v: vec4<f32>) -> E {\n\
+           let x = v.x;\n\
+           let b = bitcast<u32>(x);\n\
+           let a = b & 0x7fffffffu;\n\
+           let inf = bitcast<f32>((b & 0x80000000u) | 0x7f800000u);\n\
+           let fin = clamp(x, -65504.0, 65504.0);\n\
+           return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
+         }\n"
     }
 }
 
