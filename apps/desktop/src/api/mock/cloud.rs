@@ -328,9 +328,12 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
                     true,
                     true,
                     Some("{\"type\":\"authorized_user\",…}"),
-                    "Contents of application_default_credentials.json from `gcloud auth application-default login \
-                     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory` \
-                     (or an OAuth2 access token with the colaboratory scope).",
+                    "Contents of application_default_credentials.json created with a Desktop OAuth client \
+                     (`gcloud auth application-default login --client-id-file=client_secret.json \
+                     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
+                     https://www.googleapis.com/auth/userinfo.email,\
+                     https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com, \
+                     or an OAuth2 access token with the colaboratory scope.",
                 ),
                 field(
                     "quota_project",
@@ -338,8 +341,9 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
                     false,
                     false,
                     Some("my-gcp-project"),
-                    "Optional Google Cloud project ID for the `x-goog-user-project` header (auto-detected from \
-                     application_default_credentials.json when omitted).",
+                    "Optional Google Cloud project ID with colaboratory.googleapis.com enabled for the \
+                     `x-goog-user-project` header (auto-detected from application_default_credentials.json when \
+                     omitted).",
                 ),
                 field(
                     "worker_base_url",
@@ -796,11 +800,16 @@ impl MockBackend {
             name,
             created: now.clone(),
             status: CloudConnectionStatus::Ok,
-            account: Some(match &url {
-                Some(u) => u.split("://").nth(1).unwrap_or(u).trim_end_matches('/').into(),
-                None => "you@example.com".into(),
+            account: Some(match provider.id.as_str() {
+                "remote" => match &url {
+                    Some(u) => u.split("://").nth(1).unwrap_or(u).trim_end_matches('/').into(),
+                    None => "gpu-box.example.com".into(),
+                },
+                "colab" => "Colab Pro+ / AI Ultra".into(),
+                "gcp" => format!("{} ({})", val("project").unwrap_or("my-folo-project"), val("zone").unwrap_or("us-central1-a")),
+                _ => "you@example.com".into(),
             }),
-            balance_usd: provider.provisions.then_some(42.17),
+            balance_usd: (provider.id == "runpod").then_some(42.17),
             error: None,
             note: url.as_deref().filter(|u| unencrypted(u)).map(|_| {
                 "Unencrypted http://: the token and the data cross the network in the clear. Use https:// (a TLS proxy or a tunnel).".into()

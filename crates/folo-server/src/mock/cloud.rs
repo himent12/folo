@@ -179,10 +179,17 @@ fn connect(
         n => n.to_string(),
     };
     let (account, balance_usd) = match provider.id.as_str() {
-        "remote" => ("gpu-box.example.com", None),
-        "colab" => ("Colab Pro+ / AI Ultra", None),
-        "gcp" => ("my-folo-project (us-central1-a)", None),
-        _ => ("you@example.com", Some(42.17)),
+        "remote" => ("gpu-box.example.com".to_string(), None),
+        "colab" => ("Colab Pro+ / AI Ultra".to_string(), None),
+        "gcp" => (
+            format!(
+                "{} ({})",
+                values.get("project").map(String::as_str).unwrap_or("my-folo-project"),
+                values.get("zone").map(String::as_str).unwrap_or("us-central1-a"),
+            ),
+            None,
+        ),
+        _ => ("you@example.com".to_string(), Some(42.17)),
     };
     Ok(CloudConnection {
         id,
@@ -190,7 +197,7 @@ fn connect(
         name,
         created: rfc3339(now),
         status: CloudConnectionStatus::Ok,
-        account: Some(account.into()),
+        account: Some(account),
         balance_usd,
         error: None,
         note: None,

@@ -684,9 +684,14 @@ export class MockServer {
       let name = body.name?.trim() || provider.name;
       for (let k = 2; !body.name?.trim() && taken.has(name); k++) name = `${provider.name} ${k}`;
       const now = Date.now();
+      const account =
+        provider.id === 'remote' ? host
+        : provider.id === 'colab' ? 'Colab Pro+ / AI Ultra'
+        : provider.id === 'gcp' ? `${value('project') || 'my-folo-project'} (${value('zone') || 'us-central1-a'})`
+        : 'you@example.com';
       const conn: CloudConnection = {
         id: shortId('cc', `${name}:${now}:${this.state.nextId++}`), provider: provider.id, name, created: iso(now), status: 'ok',
-        account: provider.id === 'remote' ? host : 'you@example.com', balance_usd: provider.id === 'remote' ? null : 42.17,
+        account, balance_usd: provider.id === 'runpod' ? 42.17 : null,
         error: null,
         note: remote && !remote.https && !remote.local ? 'Reached over http://: the token and the data travel unencrypted. Use https:// across networks you do not control.' : null,
         checked: iso(now),

@@ -2,6 +2,7 @@
 //! covering both `MockStore` and `RealStore` (`TestDir`, CPU, 32x32).
 
 mod cloud_and_knobs;
+mod cloud_sse_fallback;
 #[path = "../common/mod.rs"]
 mod common;
 mod latent_and_augment;

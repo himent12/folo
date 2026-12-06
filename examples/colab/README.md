@@ -17,11 +17,13 @@ providers instead ([docs/CLOUD.md](../../docs/CLOUD.md)).
    - Leave `INSTALL_MODE = "release"` to install a published Linux release (or set `WORKER_BASE_URL` to your own build
      mirror), **or**
    - Pick `INSTALL_MODE = "source"` and set `GIT_REF` to build any branch directly on the Colab VM before training.
-4. Run Cell 1. It configures the NVIDIA Vulkan loader (`/usr/lib64-nvidia` + headless EGL fallback), verifies the GPU
-   with `folo doctor --tensor-cores`, opens an encrypted `cloudflared` HTTPS tunnel, and prints a fresh 256-bit
-   `FOLO_TOKEN` and Server URL.
-5. Connect the worker from your local machine:
-   - **CLI:** run the printed `folo cloud connect remote` command, then `folo train --cloud <connection_id> …`
+4. *(Recommended)* Add a Colab Secret named `FOLO_TOKEN` (key icon in the left sidebar) so your bearer token is never
+   printed into notebook output; otherwise Cell 1 generates an ephemeral 256-bit token for the session.
+5. Run Cell 1. It configures the NVIDIA Vulkan loader (`/usr/lib64-nvidia` + headless EGL fallback), verifies the GPU
+   with `folo doctor --tensor-cores`, opens an encrypted `cloudflared` HTTPS tunnel, and prints the Server URL.
+6. Connect the worker from your local machine:
+   - **CLI:** run `folo cloud connect remote --name colab-gpu --set url=<Server URL> --secret token=-` (reads the token
+     from stdin so it stays out of shell history), then `folo train --cloud <connection_id> …`
    - **Studio / Desktop:** **Settings → Cloud → Connect → Remote FOLO server**, paste the Server URL and Token, then
      select it under **New run → Run on**.
 

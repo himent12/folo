@@ -695,6 +695,7 @@ impl WorldExec {
                 return Err(WorldHalt::Stopped("stopped because the server is shutting down".into()));
             }
 
+            let mut rest_polled_after_sse_err = false;
             let worker_err = match sse_res {
                 Ok(SseEnd::Stopped | SseEnd::Eof | SseEnd::TimedOut) => match client.get_world_run(remote_id)
                 {
@@ -713,8 +714,32 @@ impl WorldExec {
                     }
                     Err(e) => Some(e),
                 },
-                Err(e) => Some(e),
+                Err(sse_err) if sse_err.code() == "world_run_not_found" => Some(sse_err),
+                // Proxies such as Cloudflare Quick Tunnels do not support SSE: fall back to REST polling before
+                // treating the worker as unreachable so training progress and completion still mirror cleanly.
+                Err(sse_err) => match client.get_world_run(remote_id) {
+                    Ok(remote) => {
+                        self.clear_unanswered();
+                        (wait, unreachable, gone) = (t.poll, None, None);
+                        self.entry.mark_running(Some(remote.device.clone()), remote.steps_per_epoch);
+                        let _ = self.sync_metrics(client, remote_id);
+                        self.sync_latest_samples(client, remote_id);
+                        if !remote.status.is_active() {
+                            return Ok(MirrorEnd { remote: Some(remote), terminal_status, time_up });
+                        }
+                        rest_polled_after_sse_err = true;
+                        None
+                    }
+                    Err(_) => Some(sse_err),
+                },
             };
+
+            if rest_polled_after_sse_err && let Err(halt) = self.wait(t.poll) {
+                if self.core.halt.is_on() && !stop_acked {
+                    self.stop_remote_on_halt(client, remote_id);
+                }
+                return Err(halt);
+            }
 
             if let Some(e) = worker_err {
                 if e.code() == "world_run_not_found" {

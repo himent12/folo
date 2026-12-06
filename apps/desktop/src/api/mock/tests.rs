@@ -434,6 +434,27 @@ fn cloud_requests_are_checked_as_the_server_checks_them() {
     assert!(missing.code == "invalid_body" && missing.message.contains("API key"));
     let c = m.connect_cloud(&req("rpa_SECRETa1b2")).unwrap();
     assert_eq!((c.name.as_str(), c.values["api_key"].as_str()), ("RunPod 2", "••••a1b2"));
+    let colab = m
+        .connect_cloud(&ConnectCloud {
+            provider: "colab".into(),
+            name: "Ultra".into(),
+            values: [("credentials_key".into(), "ya29.valid_token_9876".into())].into(),
+        })
+        .unwrap();
+    assert_eq!((colab.account.as_deref(), colab.balance_usd), (Some("Colab Pro+ / AI Ultra"), None));
+    let gcp = m
+        .connect_cloud(&ConnectCloud {
+            provider: "gcp".into(),
+            name: "GCP".into(),
+            values: [
+                ("project".into(), "folo-dev".into()),
+                ("zone".into(), "us-east1-b".into()),
+                ("credentials_key".into(), "ya29.valid_token_9876".into()),
+            ]
+            .into(),
+        })
+        .unwrap();
+    assert_eq!((gcp.account.as_deref(), gcp.balance_usd), (Some("folo-dev (us-east1-b)"), None));
     assert!(!format!("{c:?}").contains("SECRET"));
     assert_eq!(m.disconnect_cloud(RUNPOD_CONNECTION).unwrap_err().code, "connection_in_use");
     m.disconnect_cloud(&c.id).unwrap();

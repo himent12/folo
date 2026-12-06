@@ -287,9 +287,11 @@ again (as Cloudflare's `52x` are).
 Provisions a GPU runtime per run through the Google Colaboratory REST API (`https://colaboratory.googleapis.com/v1beta`)
 using your **Google AI Ultra / Colab Pro+** (or Colab Pro) compute units, and deletes the runtime (`DeleteRuntime`)
 when the run ends.
-- **Credentials**: `credentials_key` (required) — the contents of `application_default_credentials.json` (`type: "authorized_user"`) created with the `colaboratory` scope:
+- **Credentials**: `credentials_key` (required) — the contents of `application_default_credentials.json` (`type: "authorized_user"`) created with a Google Cloud project where the Colaboratory API (`colaboratory.googleapis.com`) is enabled and a **Desktop OAuth 2.0 client ID** (`client_secret.json` from Google Cloud Console → APIs & Services → Credentials):
   ```sh
+  gcloud services enable colaboratory.googleapis.com --project=my-gcp-project
   gcloud auth application-default login \
+    --client-id-file=client_secret.json \
     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
   ```
   (or a short-lived OAuth2 access token with the `colaboratory` scope; FOLO warns in the connection's `note` when a
@@ -302,13 +304,18 @@ when the run ends.
   `A100`, `H100`, `G4` / `RTX PRO 6000`, etc.) with `price_per_hour: null` and `detail: "Colab Compute Units"` (since
   Colab debits compute units from your subscription rather than USD/hour).
 - **Instance & worker**: `POST /v1beta/runtimes` provisions the runtime and polls its long-running operation to obtain
-  its Jupyter `connectionInfo`. FOLO uploads a 256-bit `FOLO_TOKEN` and the Colab bootstrap script via the Jupyter
-  Contents API and starts it in a Jupyter terminal over WebSocket (`X-Colab-Runtime-Proxy-Token`). Inside the runtime,
-  the script immediately removes the token file after loading `FOLO_TOKEN` into memory, exposes `/usr/lib64-nvidia`
-  and configures the NVIDIA Vulkan ICD (with EGL fallback), installs `folo` via `install.sh`, opens an HTTPS
-  `cloudflared` quick tunnel (`https://<slug>.trycloudflare.com`), starts `folo serve --host 127.0.0.1 --port 7878
-  --allow-host <tunnel-host> --tensor-cores`, and publishes the tunnel URL for the control plane. If setup fails, the
-  script writes a failure marker so boot fails fast and the runtime is deleted immediately.
+  its Jupyter `connectionInfo`. FOLO validates the HTTPS proxy URL, uploads a 256-bit `FOLO_TOKEN` and the Colab
+  bootstrap script under `/content/` (`content/folo-token`, `content/folo-worker.sh`, avoiding hidden dotfiles that
+  Jupyter rejects by default), starts it in a Jupyter terminal over an RFC 6455-validated WebSocket
+  (`X-Colab-Runtime-Proxy-Token`), and confirms execution started via `content/folo-worker-started`. Inside the
+  runtime, the script immediately removes the token file after loading `FOLO_TOKEN` into memory, exposes
+  `/usr/lib64-nvidia` and configures the NVIDIA Vulkan ICD (with EGL fallback), installs `folo` via `install.sh`,
+  opens an HTTPS `cloudflared` quick tunnel (`https://<slug>.trycloudflare.com`), starts `folo serve --host 127.0.0.1
+  --port 7878 --allow-host <tunnel-host> --tensor-cores`, verifies `/api/health`, and publishes the tunnel URL to
+  `content/folo-worker-url`. Because Cloudflare Quick Tunnels do not support SSE, cloud world-model runs automatically
+  fall back to REST status/metrics/samples polling when SSE is unavailable. If the worker fails or exits, the script
+  removes the URL marker and writes `content/folo-worker-failed` (which `state()` checks first) so FOLO fails fast and
+  deletes the runtime.
 - **Browser notebook option (zero OAuth setup)**: if you prefer launching Colab from the browser UI (including building
   unreleased dev branches from source directly on the Colab GPU), run
   [`examples/colab/folo_worker.ipynb`](../examples/colab/README.md) and connect the printed HTTPS URL and token with
@@ -329,17 +336,20 @@ Cloud credits from Google AI Ultra / Google Developer Program), and deletes the 
   (`n1-standard-4/8`, `g2-standard-4`, `a2-highgpu-1g`, `a2-ultragpu-1g`, `a3-highgpu-1g`). Spot offers pair naturally
   with FOLO's automatic preemption checkpoint recovery (*Preemption and automatic resume*).
 - **Networking & native per-instance TLS**: before launch, FOLO ensures the `folo-worker-allow-7878` ingress firewall
-  rule exists on `global/networks/default` for tag `folo-worker` (if the account lacks firewall IAM permissions, create
-  that rule manually). Each VM boots Google's Deep Learning VM image (overridable via `FOLO_CLOUD_GCP_IMAGE`) with a
-  boot disk (`autoDelete: true`, minimum 50 GB), generates an ephemeral 2048-bit self-signed TLS certificate for its
-  external IP (`SAN=IP:<ext-ip>`), publishes the certificate PEM to GCE Guest Attributes (`folo/tls-cert`), reads its
-  256-bit `FOLO_TOKEN` from instance metadata (`folo-token`), and serves HTTPS directly with `folo serve --tls-cert
-  --tls-key --tensor-cores`. The control plane fetches the certificate from GCE Guest Attributes, verifies TLS
-  strictly against it (persisted in `runs/<id>/cloud.json` across restarts), and transfers datasets and weights over a
-  direct encrypted connection with no intermediate proxy.
-- **Self-termination (`self_terminates: true`)**: the startup script arms a deadline watchdog (`max_hours + 10 min`)
-  and exit trap that delete the VM via the Compute Engine REST API using the instance's metadata service account token
-  (falling back to `gcloud compute instances delete` and `poweroff`), so a VM never idles if this machine goes offline.
+  rule exists on `global/networks/default` for tag `folo-worker` and polls the GCE operation to completion (if the
+  account lacks firewall IAM permissions, create that rule manually). Each VM boots Google's Deep Learning VM image
+  (overridable via `FOLO_CLOUD_GCP_IMAGE`) with a boot disk (`autoDelete: true`, minimum 50 GB), generates an ephemeral
+  per-instance CA (`CA:TRUE`) and leaf server certificate (`CA:FALSE`, `SAN=IP:<ext-ip>`) compatible with
+  `rustls-webpki`, publishes only the CA certificate PEM to GCE Guest Attributes (`folo/tls-cert`), reads its 256-bit
+  `FOLO_TOKEN` from instance metadata (`folo-token`), and serves HTTPS directly with `folo serve --tls-cert --tls-key
+  --tensor-cores`. The control plane polls GCE insert/delete operations to completion, fetches the per-instance CA from
+  GCE Guest Attributes, verifies TLS strictly against it (persisted in `runs/<id>/cloud.json` across restarts), and
+  transfers datasets and weights over a direct encrypted connection with no intermediate proxy.
+- **Self-termination (`self_terminates: true`)**: every VM is launched with Compute Engine's native
+  `scheduling.maxRunDuration` (`max_hours + 10 min`) and `instanceTerminationAction: "DELETE"` (for both Standard and
+  Spot VMs) with **no default service account attached** (least privilege). Compute Engine itself deletes the VM and
+  its `autoDelete: true` boot disk at the deadline even if this machine is offline, and orphan discovery (`find`)
+  includes stopped (`TERMINATED`) VMs so a powered-off worker never leaves an unattached disk behind.
 
 ### `remote`
 A FOLO server you run yourself: `folo serve --host 0.0.0.0 --token <secret> --tensor-cores` on the machine with the
@@ -404,9 +414,9 @@ API clients (Studio served by one says "Not connected" and why, instead of faili
 - **No secrets on the command line or in scripts**: `folo cloud connect` rejects literal secrets in `--secret` or
   `--set` (shell history and process listings are readable) and requires `--secret KEY=env:VAR`, `--secret
   KEY=file:PATH` (for multi-line JSON credentials such as Google ADC or Service Account keys), or `--secret KEY=-`
-  (stdin). Provisioned workers receive their token via the pod's `FOLO_TOKEN` environment variable (RunPod), GCE
-  instance metadata (`folo-token`), or a mode-`0600` file immediately deleted on read (Colab) — never embedded in the
-  bootstrap script or on `folo serve`'s argv.
+  (one line from stdin). Provisioned workers receive their token via the pod's `FOLO_TOKEN` environment variable
+  (RunPod), GCE instance metadata (`folo-token`), or a mode-`0600` file immediately deleted on read (Colab) — never
+  embedded in the bootstrap script or on `folo serve`'s argv.
 - **No credentials through MCP**: `folo mcp` exposes read/inspect/terminate tools and `train` with `compute`, but
   intentionally has no tool to create connections so API keys and tokens never enter an agent's transcript.
 
@@ -428,7 +438,9 @@ folo cloud terminate ci_8a2f           # manual kill switch if needed
 
 **Connect Google Colab (compute units via Colab API):**
 ```sh
+gcloud services enable colaboratory.googleapis.com --project=my-gcp-project
 gcloud auth application-default login \
+  --client-id-file=client_secret.json \
   --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
 folo cloud connect colab \
   --secret credentials_key=file:"$HOME/.config/gcloud/application_default_credentials.json"

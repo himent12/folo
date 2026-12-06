@@ -7,10 +7,10 @@ use serde_json::json;
 use super::offers::parse_offer;
 use super::ws;
 use super::{
-    COLAB_SCOPE, Colab, ConnectionInfo, ContentsReply, ListRuntimesResponse, MAX_OP_POLLS, Operation,
-    PROXY_TOKEN_HEADER, QUOTA_PROJECT_FIELD, Runtime, Subscription, TerminalReply, WORKER_FAILED_FILE,
-    WORKER_SCRIPT_FILE, WORKER_TOKEN_FILE, WORKER_URL_FILE, bootstrap_script, quota_headers, random_uuid_v4,
-    runtime_id_of,
+    COLAB_SCOPE, CONTENT_PREFIX, Colab, ConnectionInfo, ContentsReply, ListRuntimesResponse, MAX_OP_POLLS,
+    MAX_START_CONFIRM_POLLS, Operation, PROXY_TOKEN_HEADER, QUOTA_PROJECT_FIELD, Runtime, Subscription,
+    TerminalReply, WORKER_FAILED_FILE, WORKER_SCRIPT_FILE, WORKER_STARTED_FILE, WORKER_TOKEN_FILE,
+    WORKER_URL_FILE, bootstrap_script, quota_headers, random_uuid_v4, runtime_id_of,
 };
 use crate::bootstrap;
 use crate::google_auth::{CREDENTIALS_FIELD, Credentials, STATIC_TOKEN_NOTE};
@@ -35,9 +35,12 @@ impl Provider for Colab {
                     true,
                     true,
                     Some("{\"type\":\"authorized_user\",…}"),
-                    "Contents of application_default_credentials.json from `gcloud auth application-default login \
-                     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory` \
-                     (or an OAuth2 access token with the colaboratory scope).",
+                    "Contents of application_default_credentials.json created with a Desktop OAuth client \
+                     (`gcloud auth application-default login --client-id-file=client_secret.json \
+                     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
+                     https://www.googleapis.com/auth/userinfo.email,\
+                     https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com, \
+                     or an OAuth2 access token with the colaboratory scope.",
                 ),
                 cloud_field(
                     QUOTA_PROJECT_FIELD,
@@ -45,8 +48,9 @@ impl Provider for Colab {
                     false,
                     false,
                     Some("my-gcp-project"),
-                    "Optional Google Cloud project ID for the `x-goog-user-project` header (auto-detected from \
-                     application_default_credentials.json when omitted).",
+                    "Optional Google Cloud project ID with colaboratory.googleapis.com enabled for the \
+                     `x-goog-user-project` header (auto-detected from application_default_credentials.json when \
+                     omitted).",
                 ),
                 cloud_field(
                     WORKER_BASE_URL_FIELD,
@@ -131,13 +135,12 @@ impl Provider for Colab {
             folo_client::encode(&runtime_id),
             folo_client::encode(&request_id),
         );
+        // Google's CreateRuntime takes variant/accelerator/shape directly under `runtimeSpec` (no `key` wrapper).
         let body = json!({
             "runtimeSpec": {
-                "key": {
-                    "variant": "VARIANT_GPU",
-                    "accelerator": accelerator,
-                    "shape": shape,
-                }
+                "variant": "VARIANT_GPU",
+                "accelerator": accelerator,
+                "shape": shape,
             }
         });
         let mut extra = creds.secrets();
@@ -153,20 +156,36 @@ impl Provider for Colab {
 
         let conn = match runtime.connection_info {
             Some(c) if !c.url.is_empty() && !c.token.is_empty() => c,
-            _ => self
-                .get_runtime(&token, &creds, quota_project.as_deref(), &created_id)?
+            _ => match self
+                .get_runtime(&token, &creds, quota_project.as_deref(), &created_id)
+                .ok()
+                .flatten()
                 .and_then(|r| r.connection_info)
-                .ok_or_else(|| {
-                    let _ = self.delete_runtime(&token, &creds, quota_project.as_deref(), &created_id);
-                    Error::new(
-                        ErrorKind::Unavailable,
-                        "Google Colab created a runtime without connectionInfo",
-                    )
-                })?,
+                .filter(|c| !c.url.is_empty() && !c.token.is_empty())
+            {
+                Some(c) => c,
+                None => {
+                    return Err(self.cleanup_after_bootstrap_failure(
+                        &token,
+                        &creds,
+                        quota_project.as_deref(),
+                        &created_id,
+                        Error::new(
+                            ErrorKind::Unavailable,
+                            "Google Colab created a runtime without connectionInfo",
+                        ),
+                    ));
+                }
+            },
         };
         if let Err(err) = self.bootstrap_runtime(&conn, &spec.token, &script) {
-            let _ = self.delete_runtime(&token, &creds, quota_project.as_deref(), &created_id);
-            return Err(err);
+            return Err(self.cleanup_after_bootstrap_failure(
+                &token,
+                &creds,
+                quota_project.as_deref(),
+                &created_id,
+                err,
+            ));
         }
         Ok(created_id)
     }
@@ -181,14 +200,16 @@ impl Provider for Colab {
         let Some(conn) = runtime.connection_info.filter(|c| !c.url.is_empty() && !c.token.is_empty()) else {
             return Ok(InstanceState::Starting);
         };
-        if let Some(raw_url) = self.read_content(&conn, WORKER_URL_FILE)? {
-            let url = raw_url.trim().trim_end_matches('/');
-            if url.starts_with("https://") && folo_client::check_base_url(url).is_ok() {
-                return Ok(InstanceState::running(url));
-            }
-        }
+        validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
+        // Check failure first so a crashed worker with a stale URL file is immediately reported as Stopped.
         if self.read_content(&conn, WORKER_FAILED_FILE)?.is_some() {
             return Ok(InstanceState::Stopped);
+        }
+        if let Some(raw_url) = self.read_content(&conn, WORKER_URL_FILE)? {
+            let url = raw_url.trim().trim_end_matches('/');
+            if is_valid_tunnel_url(url) {
+                return Ok(InstanceState::running(url));
+            }
         }
         Ok(InstanceState::Starting)
     }
@@ -234,8 +255,10 @@ impl Colab {
         if creds.is_service_account() {
             return Err(Error::new(
                 ErrorKind::Invalid,
-                "Google Colab compute units belong to a Google user account, not a service account; run `gcloud \
-                 auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
+                "Google Colab compute units belong to a Google user account, not a service account; enable \
+                 colaboratory.googleapis.com, create a Desktop OAuth client, run `gcloud auth \
+                 application-default login --client-id-file=client_secret.json \
+                 --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
                  https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory` \
                  and connect with application_default_credentials.json",
             ));
@@ -257,6 +280,30 @@ impl Colab {
         self.tokens.access_token(&self.api, creds, COLAB_SCOPE, self.token_url_override.as_deref())
     }
 
+    /// Best-effort deletes a newly created runtime after a bootstrap error. If deletion fails, returns
+    /// `ErrorKind::Unavailable` so the control plane keeps its ledger entry armed for the reaper instead of
+    /// forgetting a live Colab runtime.
+    fn cleanup_after_bootstrap_failure(
+        &self,
+        token: &str,
+        creds: &Credentials,
+        quota_project: Option<&str>,
+        runtime_id: &str,
+        err: Error,
+    ) -> Error {
+        match self.delete_runtime(token, creds, quota_project, runtime_id) {
+            Ok(()) => err,
+            Err(del_err) => Error::new(
+                ErrorKind::Unavailable,
+                format!(
+                    "{}; cleanup of Colab runtime {runtime_id} also failed ({del_err}); FOLO will retry \
+                     termination in the background",
+                    err.message
+                ),
+            ),
+        }
+    }
+
     fn wait_operation(
         &self,
         token: &str,
@@ -265,6 +312,8 @@ impl Colab {
         mut op: Operation,
     ) -> Result<Runtime> {
         let headers = quota_headers(quota_project);
+        let mut all_secrets = creds.secrets();
+        all_secrets.push(token);
         for _ in 0..MAX_OP_POLLS {
             if op.done {
                 if let Some(err) = op.error {
@@ -278,7 +327,7 @@ impl Colab {
                     } else {
                         format!(
                             "Google Colab runtime creation failed: {}",
-                            crate::scrub(err.message.trim(), creds.secrets())
+                            crate::scrub(err.message.trim(), all_secrets.iter().copied())
                         )
                     };
                     return Err(Error::new(kind, msg));
@@ -292,7 +341,10 @@ impl Colab {
                 return serde_json::from_value(raw).map_err(|e| {
                     Error::new(
                         ErrorKind::Unavailable,
-                        format!("Google Colab answered an invalid runtime: {e}"),
+                        format!(
+                            "Google Colab answered an invalid runtime: {}",
+                            crate::scrub(&e.to_string(), all_secrets.iter().copied())
+                        ),
                     )
                 });
             }
@@ -350,13 +402,14 @@ impl Colab {
     }
 
     fn bootstrap_runtime(&self, conn: &ConnectionInfo, worker_token: &str, script: &str) -> Result<()> {
+        validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
         let base = conn.url.trim_end_matches('/');
         let hdrs = [(PROXY_TOKEN_HEADER, conn.token.as_str())];
         let secrets = [conn.token.as_str(), worker_token];
-        // 1. Write the worker bearer token to /content/.folo-token (deleted immediately by the script).
+        // 1. Write the worker bearer token to /content/folo-token (deleted immediately by the script).
         let tok_body = json!({ "type": "file", "format": "text", "content": worker_token });
         let r1 = self.api.put_with_headers(
-            &format!("{base}/api/contents/{WORKER_TOKEN_FILE}"),
+            &format!("{base}/api/contents/{CONTENT_PREFIX}/{WORKER_TOKEN_FILE}"),
             "",
             &hdrs,
             &tok_body,
@@ -371,7 +424,7 @@ impl Colab {
         // 2. Write the bootstrap script to /content/folo-worker.sh.
         let script_body = json!({ "type": "file", "format": "text", "content": script });
         let r2 = self.api.put_with_headers(
-            &format!("{base}/api/contents/{WORKER_SCRIPT_FILE}"),
+            &format!("{base}/api/contents/{CONTENT_PREFIX}/{WORKER_SCRIPT_FILE}"),
             "",
             &hdrs,
             &script_body,
@@ -394,26 +447,75 @@ impl Colab {
         }
         let term: TerminalReply = r3.json()?;
         let cmd = format!(
-            "chmod 600 /content/{WORKER_TOKEN_FILE} && nohup bash /content/{WORKER_SCRIPT_FILE} > \
-             /content/folo-worker.log 2>&1 &\n"
+            "chmod 600 /{CONTENT_PREFIX}/{WORKER_TOKEN_FILE} && nohup bash \
+             /{CONTENT_PREFIX}/{WORKER_SCRIPT_FILE} > /{CONTENT_PREFIX}/folo-worker.log 2>&1 &\n"
         );
-        ws::send_terminal_command(base, &term.name, &conn.token, &cmd)
+        ws::send_terminal_command(base, &term.name, &conn.token, &cmd, self.allow_insecure_loopback)?;
+        // 4. Confirm the bootstrap script actually started executing before returning success.
+        for _ in 0..MAX_START_CONFIRM_POLLS {
+            if self.read_content(conn, WORKER_STARTED_FILE)?.is_some()
+                || self.read_content(conn, WORKER_URL_FILE)?.is_some()
+            {
+                return Ok(());
+            }
+            if self.read_content(conn, WORKER_FAILED_FILE)?.is_some() {
+                return Err(Error::new(
+                    ErrorKind::Unavailable,
+                    "Colab bootstrap script exited immediately after launch",
+                ));
+            }
+            std::thread::sleep(self.op_poll_interval.min(std::time::Duration::from_millis(500)));
+        }
+        Err(Error::new(
+            ErrorKind::Unavailable,
+            "Colab bootstrap script did not start within the launch confirmation window",
+        ))
     }
 
     fn read_content(&self, conn: &ConnectionInfo, file: &str) -> Result<Option<String>> {
         let base = conn.url.trim_end_matches('/');
         let hdrs = [(PROXY_TOKEN_HEADER, conn.token.as_str())];
-        let url = format!("{base}/api/contents/{file}?content=1");
+        let url = format!("{base}/api/contents/{CONTENT_PREFIX}/{file}?content=1");
         let reply = self.api.get_with_headers(&url, "", &hdrs, &[conn.token.as_str()])?;
-        if reply.status == 404 {
-            return Ok(None);
-        }
-        if !reply.is_success() {
+        if reply.status == 404 || !reply.is_success() {
             return Ok(None);
         }
         let body: ContentsReply = reply.json()?;
         Ok(body.content)
     }
+}
+
+/// Validates `connectionInfo.url` before sending proxy credentials or worker tokens.
+fn validate_proxy_url(url: &str, allow_insecure_loopback: bool) -> Result<()> {
+    if folo_client::check_base_url(url).is_err() {
+        return Err(Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL"));
+    }
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL"))?;
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+    let allowed = match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") => true,
+        Some(s) if s.eq_ignore_ascii_case("http") && allow_insecure_loopback && ws::is_loopback(host) => true,
+        _ => false,
+    };
+    allowed
+        .then_some(())
+        .ok_or_else(|| Error::new(ErrorKind::Unavailable, "Colab runtime proxy URL must use https://"))
+}
+
+/// Constrains worker URLs read from Colab's readiness file to `https://<slug>.trycloudflare.com`.
+fn is_valid_tunnel_url(url: &str) -> bool {
+    if !url.starts_with("https://") || folo_client::check_base_url(url).is_err() {
+        return false;
+    }
+    let Ok(uri) = url.parse::<http::Uri>() else { return false };
+    let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+    let Some(slug) = host.strip_suffix(".trycloudflare.com") else { return false };
+    !slug.is_empty()
+        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && uri.port().is_none()
+        && matches!(uri.path(), "" | "/")
 }
 
 fn check_runtime_id(id: &str) -> Result<()> {

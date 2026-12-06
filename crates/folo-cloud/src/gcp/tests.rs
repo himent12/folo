@@ -85,13 +85,15 @@ fn offers_filters_supported_gpus_and_sorts_cheapest_first() {
 }
 
 #[test]
-fn launch_ensures_firewall_creates_spot_vm_and_polls_guest_attr_cert() {
+fn launch_polls_ops_uses_max_run_duration_without_sa_and_finds_stopped_vms() {
     let cert_pem = "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n";
     let f = Fixture::serve(vec![
         oauth_ok(),
-        Answer::empty(404),                       // GET firewall -> missing
-        Answer::json(200, r#"{"name":"op-fw"}"#), // POST firewall
-        Answer::json(200, r#"{"name":"op-vm"}"#), // POST instances
+        Answer::empty(404), // GET firewall -> missing
+        Answer::json(200, r#"{"name":"op-fw","status":"RUNNING"}"#), // POST firewall -> async op
+        Answer::json(200, r#"{"name":"op-fw","status":"DONE"}"#), // GET global op -> DONE
+        Answer::json(200, r#"{"name":"op-vm","status":"RUNNING"}"#), // POST instances -> async op
+        Answer::json(200, r#"{"name":"op-vm","status":"DONE"}"#), // GET zonal op -> DONE
         Answer::json(200, r#"{"name":"folo-run-1-ab","status":"STAGING"}"#), // state 1: starting
         Answer::json(
             200,
@@ -107,11 +109,13 @@ fn launch_ensures_firewall_creates_spot_vm_and_polls_guest_attr_cert() {
             serde_json::json!({"queryValue":{"items":[{"key": GUEST_ATTR_CERT_KEY, "value": cert_pem}]}})
                 .to_string(),
         ),
+        // find returns BOTH running and TERMINATED VMs so stopped VMs still get deleted.
         Answer::json(
             200,
-            r#"{"items":[{"name":"folo-run-1-ab","status":"RUNNING"},{"name":"folo-old","status":"TERMINATED"}]}"#,
+            r#"{"items":[{"name":"folo-run-1-ab","status":"RUNNING"},{"name":"folo-stopped","status":"TERMINATED"}]}"#,
         ),
-        Answer::json(200, r#"{}"#), // DELETE
+        Answer::json(200, r#"{"name":"op-del","status":"RUNNING"}"#), // DELETE -> async op
+        Answer::json(200, r#"{"name":"op-del","status":"DONE"}"#),    // GET zonal delete op -> DONE
     ]);
     let gcp = Gcp::with_urls(f.base(), f.url("/token"));
     let v = adc_values("my-proj", None);
@@ -131,7 +135,7 @@ fn launch_ensures_firewall_creates_spot_vm_and_polls_guest_attr_cert() {
         gcp.state(&v, &vm).unwrap(),
         InstanceState::Running { url: "https://34.1.2.3:7878".into(), tls_ca_pem: Some(cert_pem.into()) }
     );
-    assert_eq!(gcp.find(&v, "folo-run_1-ab").unwrap(), vec!["folo-run-1-ab"]);
+    assert_eq!(gcp.find(&v, "folo-run_1-ab").unwrap(), vec!["folo-run-1-ab", "folo-stopped"]);
     gcp.terminate(&v, &vm).unwrap();
 
     let reqs = f.requests();
@@ -139,9 +143,43 @@ fn launch_ensures_firewall_creates_spot_vm_and_polls_guest_attr_cert() {
     let body = create_req.json();
     assert_eq!(body["machineType"], "zones/us-central1-a/machineTypes/g2-standard-4");
     assert!(body.get("guestAccelerators").is_none(), "G2 embeds L4 natively");
+    assert!(body.get("serviceAccounts").is_none(), "no default service account attached");
     assert_eq!(body["scheduling"]["provisioningModel"], "SPOT");
     assert_eq!(body["scheduling"]["instanceTerminationAction"], "DELETE");
+    assert_eq!(body["scheduling"]["maxRunDuration"]["seconds"], "4200");
     assert_eq!(body["disks"][0]["initializeParams"]["diskSizeGb"], "50");
+}
+
+#[test]
+fn async_operation_failures_map_capacity_and_keep_failed_deletes_retryable() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(200, r#"{"name":"folo-worker-allow-7878"}"#), // firewall exists
+        Answer::json(200, r#"{"name":"op-ins","status":"RUNNING"}"#),
+        Answer::json(
+            200,
+            r#"{"name":"op-ins","status":"DONE","error":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED","message":"no L4 in zone"}]}}"#,
+        ),
+        Answer::json(200, r#"{"name":"op-del","status":"RUNNING"}"#),
+        Answer::json(
+            200,
+            r#"{"name":"op-del","status":"DONE","error":{"errors":[{"code":"BACKEND_ERROR","message":"delete failed"}]}}"#,
+        ),
+    ]);
+    let gcp = Gcp::with_urls(f.base(), f.url("/token"));
+    let v = adc_values("my-proj", None);
+    let spec = LaunchSpec {
+        name: "folo-run_2-cd".into(),
+        offer_id: "nvidia-l4@standard".into(),
+        disk_gb: 50,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let ins_err = gcp.launch(&v, &spec).unwrap_err();
+    assert_error(&ins_err, ErrorKind::Refused, "ZONE_RESOURCE_POOL_EXHAUSTED", &[REFRESH, WORKER_TOKEN]);
+    let del_err = gcp.terminate(&v, "folo-run-2-cd").unwrap_err();
+    assert_error(&del_err, ErrorKind::Unavailable, "delete failed", &[REFRESH]);
 }
 
 #[test]
@@ -160,6 +198,8 @@ fn failure_scrubs_secrets_and_startup_script_parses_with_bash() {
     assert_error(&err, ErrorKind::Refused, "quota exceeded", &[REFRESH, CLIENT_SECRET]);
 
     let script = bootstrap_script("https://example.com/it's", 7878, 3600).unwrap();
+    assert!(script.contains("basicConstraints=critical,CA:TRUE"));
+    assert!(script.contains("basicConstraints=critical,CA:FALSE"));
     assert!(script.contains("--tls-cert /etc/folo/cert.pem --tls-key /etc/folo/key.pem"));
     assert!(script.contains("guest-attributes/folo/tls-cert"));
     assert!(!script.contains(WORKER_TOKEN));

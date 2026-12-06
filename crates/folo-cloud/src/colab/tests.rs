@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -22,29 +23,55 @@ fn oauth_ok() -> Answer {
     Answer::json(200, r#"{"access_token":"ya29.colab_access_1","expires_in":3600}"#)
 }
 
-/// Starts a loopback HTTP + WebSocket fixture that handles both Jupyter REST calls and `/terminals/websocket/*`.
+struct JupyterState {
+    ws_cmds: Mutex<Vec<String>>,
+    put_paths: Mutex<Vec<String>>,
+    started: AtomicBool,
+    ready: AtomicBool,
+    failed: AtomicBool,
+    reject_ws_status: Option<u16>,
+    stop: AtomicBool,
+}
+
+impl JupyterState {
+    fn new(reject_ws_status: Option<u16>) -> Arc<Self> {
+        Arc::new(Self {
+            ws_cmds: Mutex::new(Vec::new()),
+            put_paths: Mutex::new(Vec::new()),
+            started: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            reject_ws_status,
+            stop: AtomicBool::new(false),
+        })
+    }
+}
+
+/// Loopback HTTP + RFC 6455 WebSocket fixture mimicking Colab's Jupyter server (including rejecting hidden dotfiles).
 fn spawn_jupyter_fixture(
-    recorded_ws: Arc<Mutex<Vec<String>>>,
-    worker_url_ready: Arc<std::sync::atomic::AtomicBool>,
-) -> (String, std::thread::JoinHandle<()>) {
+    state: Arc<JupyterState>,
+) -> (String, std::net::SocketAddr, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let base = format!("http://{addr}");
     let handle = std::thread::spawn(move || {
-        // Expect 7 connections: PUT token, PUT script, POST terminals, WS terminal, GET url (404), GET failed (404), GET url (200).
-        for _ in 0..7 {
-            let Ok((mut stream, _)) = listener.accept() else { break };
+        for stream in listener.incoming() {
+            if state.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                break;
+                continue;
             }
             let mut parts = line.split_whitespace();
             let method = parts.next().unwrap_or_default().to_string();
             let path = parts.next().unwrap_or_default().to_string();
             let mut content_len = 0usize;
             let mut is_ws = false;
+            let mut ws_key = String::new();
             let mut got_proxy_hdr = false;
             loop {
                 let mut h = String::new();
@@ -58,6 +85,8 @@ fn spawn_jupyter_fixture(
                         content_len = v.parse().unwrap_or(0);
                     } else if k == "upgrade" && v.eq_ignore_ascii_case("websocket") {
                         is_ws = true;
+                    } else if k == "sec-websocket-key" {
+                        ws_key = v.to_string();
                     } else if k == "x-colab-runtime-proxy-token" && v == PROXY_TOKEN {
                         got_proxy_hdr = true;
                     }
@@ -65,14 +94,23 @@ fn spawn_jupyter_fixture(
             }
             assert!(got_proxy_hdr, "missing proxy token header on {method} {path}");
             if is_ws {
-                let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+                if let Some(code) = state.reject_ws_status {
+                    let resp = format!(
+                        "HTTP/1.1 {code} Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    continue;
+                }
+                let accept = ws::websocket_accept(&ws_key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
                 stream.write_all(resp.as_bytes()).unwrap();
                 stream.flush().unwrap();
-                // Read one masked text frame.
                 let mut hdr = [0u8; 2];
                 reader.read_exact(&mut hdr).unwrap();
-                let len_byte = hdr[1] & 0x7f;
-                let len = match len_byte {
+                let len = match hdr[1] & 0x7f {
                     126 => {
                         let mut b = [0u8; 2];
                         reader.read_exact(&mut b).unwrap();
@@ -87,25 +125,41 @@ fn spawn_jupyter_fixture(
                 for (i, b) in payload.iter_mut().enumerate() {
                     *b ^= mask[i & 3];
                 }
-                recorded_ws.lock().unwrap().push(String::from_utf8(payload).unwrap());
+                state.ws_cmds.lock().unwrap().push(String::from_utf8(payload).unwrap());
+                state.started.store(true, Ordering::SeqCst);
                 continue;
             }
             let mut body = vec![0u8; content_len];
             if content_len > 0 {
                 reader.read_exact(&mut body).unwrap();
             }
-            let (status, resp_body) = if method == "POST" && path == "/api/terminals" {
+            // Mimic Jupyter's default `allow_hidden = False`: refuse any path segment starting with `.`.
+            let has_hidden = path.split('?').next().unwrap_or("").split('/').any(|seg| seg.starts_with('.'));
+            let (status, resp_body) = if has_hidden {
+                (404, r#"{"message":"hidden files disabled"}"#.to_string())
+            } else if method == "POST" && path == "/api/terminals" {
                 (200, r#"{"name":"1"}"#.to_string())
-            } else if method == "PUT" && path.starts_with("/api/contents/") {
+            } else if method == "PUT" && path.starts_with("/api/contents/content/") {
+                state.put_paths.lock().unwrap().push(path.clone());
                 (201, r#"{"name":"ok"}"#.to_string())
-            } else if method == "GET" && path.starts_with("/api/contents/.folo-worker-url") {
-                if worker_url_ready.load(std::sync::atomic::Ordering::SeqCst) {
+            } else if method == "GET" && path == "/api/contents/content/folo-worker-started?content=1" {
+                if state.started.load(Ordering::SeqCst) {
+                    (200, r#"{"content":"started\n"}"#.to_string())
+                } else {
+                    (404, "{}".to_string())
+                }
+            } else if method == "GET" && path == "/api/contents/content/folo-worker-failed?content=1" {
+                if state.failed.load(Ordering::SeqCst) {
+                    (200, r#"{"content":"exit 1\n"}"#.to_string())
+                } else {
+                    (404, "{}".to_string())
+                }
+            } else if method == "GET" && path == "/api/contents/content/folo-worker-url?content=1" {
+                if state.ready.load(Ordering::SeqCst) {
                     (200, r#"{"content":"https://sunny-owl.trycloudflare.com\n"}"#.to_string())
                 } else {
-                    (404, r#"{"message":"Not Found"}"#.to_string())
+                    (404, "{}".to_string())
                 }
-            } else if method == "GET" && path.starts_with("/api/contents/.folo-worker-failed") {
-                (404, r#"{"message":"Not Found"}"#.to_string())
             } else {
                 (404, "{}".to_string())
             };
@@ -113,11 +167,11 @@ fn spawn_jupyter_fixture(
                 "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                 resp_body.len()
             );
-            stream.write_all(reply.as_bytes()).unwrap();
-            stream.flush().unwrap();
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
         }
     });
-    (base, handle)
+    (base, addr, handle)
 }
 
 #[test]
@@ -160,10 +214,9 @@ fn offers_lists_only_eligible_gpus_sorted_by_tier() {
 }
 
 #[test]
-fn launch_polls_lro_bootstraps_over_ws_and_polls_ready_url() {
-    let ws_msgs = Arc::new(Mutex::new(Vec::new()));
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (jupyter_base, jupyter_thread) = spawn_jupyter_fixture(ws_msgs.clone(), ready.clone());
+fn launch_flattens_spec_bootstraps_under_content_and_prioritizes_failure_marker() {
+    let jstate = JupyterState::new(None);
+    let (jupyter_base, jaddr, jupyter_thread) = spawn_jupyter_fixture(jstate.clone());
     let rt_json = serde_json::json!({
         "name": "runtimes/folo-run-1-ab",
         "connectionInfo": { "url": jupyter_base, "token": PROXY_TOKEN, "expireTime": "2026-12-06T20:00:00Z" }
@@ -175,8 +228,9 @@ fn launch_polls_lro_bootstraps_over_ws_and_polls_ready_url() {
             200,
             serde_json::json!({"name": "operations/op-1", "done": true, "response": rt_json}).to_string(),
         ),
-        Answer::json(200, rt_json.to_string()), // state 1: Starting (404 url + 404 failed)
+        Answer::json(200, rt_json.to_string()), // state 1: Starting
         Answer::json(200, rt_json.to_string()), // state 2: Running
+        Answer::json(200, rt_json.to_string()), // state 3: Stopped (failed marker beats stale url)
         Answer::json(200, serde_json::json!({"runtimes": [rt_json]}).to_string()), // find
         Answer::json(200, "{}"),                // delete
     ]);
@@ -192,36 +246,111 @@ fn launch_polls_lro_bootstraps_over_ws_and_polls_ready_url() {
     };
     let id = colab.launch(&v, &spec).unwrap();
     assert_eq!(id, "folo-run-1-ab");
+    let create_req = f
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path.starts_with("/v1beta/runtimes?"))
+        .unwrap();
+    assert_eq!(
+        create_req.json(),
+        serde_json::json!({
+            "runtimeSpec": {
+                "variant": "VARIANT_GPU",
+                "accelerator": "A100",
+                "shape": "SHAPE_HIGHMEM"
+            }
+        })
+    );
+    assert_eq!(
+        *jstate.put_paths.lock().unwrap(),
+        vec!["/api/contents/content/folo-token", "/api/contents/content/folo-worker.sh"]
+    );
     assert_eq!(colab.state(&v, &id).unwrap(), InstanceState::Starting);
-    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    jstate.ready.store(true, Ordering::SeqCst);
     assert_eq!(colab.state(&v, &id).unwrap(), InstanceState::running("https://sunny-owl.trycloudflare.com"));
+    // Even if URL marker still exists, failure marker takes precedence.
+    jstate.failed.store(true, Ordering::SeqCst);
+    assert_eq!(colab.state(&v, &id).unwrap(), InstanceState::Stopped);
     assert_eq!(colab.find(&v, "folo-run_1-ab").unwrap(), vec!["folo-run-1-ab"]);
     colab.terminate(&v, &id).unwrap();
+
+    jstate.stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(jaddr);
     jupyter_thread.join().unwrap();
 
-    let ws = ws_msgs.lock().unwrap();
+    let ws = jstate.ws_cmds.lock().unwrap();
     assert_eq!(ws.len(), 1);
-    assert!(ws[0].contains("folo-worker.sh") && !ws[0].contains(WORKER_TOKEN));
+    assert!(ws[0].contains("/content/folo-worker.sh") && !ws[0].contains(WORKER_TOKEN));
 }
 
 #[test]
-fn failure_scrubs_secrets_and_script_parses_with_bash() {
+fn failed_ws_upgrade_followed_by_failed_delete_returns_unavailable_to_keep_reaper_armed() {
+    let jstate = JupyterState::new(Some(401));
+    let (jupyter_base, jaddr, jupyter_thread) = spawn_jupyter_fixture(jstate.clone());
+    let rt_json = serde_json::json!({
+        "name": "runtimes/folo-run-2-cd",
+        "connectionInfo": { "url": jupyter_base, "token": PROXY_TOKEN }
+    });
     let f = Fixture::serve(vec![
         oauth_ok(),
         Answer::json(
-            403,
-            format!(
-                r#"{{"error":{{"status":"PERMISSION_DENIED","message":"insufficient scopes {REFRESH}"}}}}"#
-            ),
+            200,
+            serde_json::json!({"name": "operations/op-2", "done": true, "response": rt_json}).to_string(),
+        ),
+        Answer::json(500, r#"{"error":{"message":"internal delete failure"}}"#),
+    ]);
+    let colab = Colab::with_urls(f.base(), f.url("/token"));
+    let spec = LaunchSpec {
+        name: "folo-run_2-cd".into(),
+        offer_id: "T4".into(),
+        disk_gb: 20,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let err = colab.launch(&adc_values(), &spec).unwrap_err();
+    assert_error(
+        &err,
+        ErrorKind::Unavailable,
+        "cleanup of Colab runtime folo-run-2-cd also failed",
+        &[PROXY_TOKEN, WORKER_TOKEN],
+    );
+
+    jstate.stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(jaddr);
+    jupyter_thread.join().unwrap();
+}
+
+#[test]
+fn operation_error_scrubs_access_token_and_script_parses_with_bash() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(
+            200,
+            r#"{"name":"operations/op-err","done":true,"error":{"code":8,"message":"quota exhausted ya29.colab_access_1"}}"#,
         ),
     ]);
     let colab = Colab::with_urls(f.base(), f.url("/token"));
-    let err = colab.check(&adc_values()).unwrap_err();
-    assert_error(&err, ErrorKind::Auth, "colaboratory", &[REFRESH, CLIENT_SECRET]);
+    let spec = LaunchSpec {
+        name: "folo-run_3-ef".into(),
+        offer_id: "A100".into(),
+        disk_gb: 20,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let err = colab.launch(&adc_values(), &spec).unwrap_err();
+    assert_error(
+        &err,
+        ErrorKind::Refused,
+        "quota exhausted",
+        &["ya29.colab_access_1", REFRESH, CLIENT_SECRET],
+    );
 
     let script = bootstrap_script("https://example.com/it's", 7878, 3600).unwrap();
     assert!(script.contains("--allow-host \"$TUNNEL_HOST\" --tensor-cores"));
     assert!(script.contains("/usr/lib64-nvidia"));
+    assert!(script.contains("HEALTH_OK"));
     assert!(!script.contains(WORKER_TOKEN));
     if let Some(res) = bash_syntax(&script) {
         assert_eq!(res, Ok(()), "{script}");

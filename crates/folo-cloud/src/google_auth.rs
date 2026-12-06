@@ -165,10 +165,10 @@ impl Credentials {
                     token_uri,
                 })
             }
-            Some(other) => Err(Error::new(
+            Some(_) => Err(Error::new(
                 ErrorKind::Invalid,
                 format!(
-                    "`{CREDENTIALS_FIELD}` has unsupported Google credential type `{other}` (expected \
+                    "`{CREDENTIALS_FIELD}` has an unsupported Google credential type (expected \
                      `authorized_user` or `service_account`)"
                 ),
             )),

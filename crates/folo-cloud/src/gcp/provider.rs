@@ -8,9 +8,10 @@ use serde_json::json;
 use super::offers::parse_offer;
 use super::{
     AccessConfig, COMPUTE_SCOPE, CreateInstance, DEFAULT_ZONE, Disk, DiskInit, FIREWALL_NAME,
-    GUEST_ATTR_CERT_KEY, GUEST_ATTR_NAMESPACE, Gcp, GuestAccelerator, GuestAttributes, IMAGE, IMAGE_ENV,
-    Instance, InstanceList, LABEL_NAME, METADATA_TOKEN_KEY, Metadata, MetadataItem, NetworkInterface,
-    PROJECT_FIELD, Scheduling, ServiceAccount, Tags, WORKER_TAG, ZONE_FIELD, bootstrap_script, gce_name,
+    GUEST_ATTR_CERT_KEY, GUEST_ATTR_NAMESPACE, GceDuration, GceOperation, Gcp, GuestAccelerator,
+    GuestAttributes, IMAGE, IMAGE_ENV, Instance, InstanceList, LABEL_NAME, MAX_OP_POLLS, METADATA_TOKEN_KEY,
+    Metadata, MetadataItem, NetworkInterface, PROJECT_FIELD, Scheduling, Tags, WORKER_TAG, ZONE_FIELD,
+    bootstrap_script, gce_name,
 };
 use crate::bootstrap;
 use crate::google_auth::{CREDENTIALS_FIELD, Credentials, STATIC_TOKEN_NOTE};
@@ -147,6 +148,7 @@ impl Provider for Gcp {
         };
         // Deep Learning VM images require at least 50 GB boot disk.
         let disk_gb = spec.disk_gb.max(50);
+        let max_run_s = spec.lifetime_s.saturating_add(bootstrap::GRACE_S);
         let body = CreateInstance {
             name: &vm_name,
             machine_type: format!("zones/{zone}/machineTypes/{}", profile.machine_type),
@@ -155,7 +157,8 @@ impl Provider for Gcp {
                 on_host_maintenance: "TERMINATE",
                 automatic_restart: false,
                 provisioning_model: tier.provisioning_model(),
-                instance_termination_action: (tier == super::offers::Tier::Spot).then_some("DELETE"),
+                instance_termination_action: "DELETE",
+                max_run_duration: GceDuration { seconds: max_run_s.to_string() },
             },
             disks: vec![Disk {
                 boot: true,
@@ -170,7 +173,6 @@ impl Provider for Gcp {
                 network: "global/networks/default",
                 access_configs: vec![AccessConfig { kind: "ONE_TO_ONE_NAT", name: "External NAT" }],
             }],
-            service_accounts: vec![ServiceAccount { email: "default", scopes: vec![COMPUTE_SCOPE] }],
             tags: Tags { items: vec![WORKER_TAG] },
             labels: BTreeMap::from([(LABEL_NAME, vm_name.clone())]),
             metadata: Metadata {
@@ -189,6 +191,9 @@ impl Provider for Gcp {
         if !reply.is_success() {
             return Err(self.failure(&reply, &creds));
         }
+        let op: GceOperation = reply.json()?;
+        let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
+        self.wait_operation(&token, &creds, &op_prefix, op, false)?;
         Ok(vm_name)
     }
 
@@ -241,12 +246,11 @@ impl Provider for Gcp {
             return Err(self.failure(&reply, &creds));
         }
         let list: InstanceList = reply.json()?;
+        // Include TERMINATED/stopped VMs as well: in GCE a stopped VM still exists and bills for its boot disk until deleted.
         let mut ids = Vec::new();
         for inst in list.items {
-            if inst.status != "TERMINATED" {
-                check_vm_name(&inst.name)?;
-                ids.push(inst.name);
-            }
+            check_vm_name(&inst.name)?;
+            ids.push(inst.name);
         }
         Ok(ids)
     }
@@ -257,10 +261,20 @@ impl Provider for Gcp {
         let token = self.token(&creds)?;
         let url = format!("{}/projects/{project}/zones/{zone}/instances/{provider_ref}", self.compute_base);
         let reply = self.api.delete_with_headers(&url, &token, &[], &creds.secrets())?;
-        match reply.status {
-            200..=299 | 404 => Ok(()),
-            _ => Err(self.failure(&reply, &creds)),
+        if reply.status == 404 {
+            return Ok(());
         }
+        if !reply.is_success() {
+            return Err(self.failure(&reply, &creds));
+        }
+        if !reply.body.is_empty()
+            && let Ok(op) = serde_json::from_slice::<GceOperation>(&reply.body)
+            && !op.name.is_empty()
+        {
+            let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
+            self.wait_operation(&token, &creds, &op_prefix, op, true)?;
+        }
+        Ok(())
     }
 }
 
@@ -281,6 +295,74 @@ impl Gcp {
         self.tokens.access_token(&self.api, creds, COMPUTE_SCOPE, self.token_url_override.as_deref())
     }
 
+    fn wait_operation(
+        &self,
+        token: &str,
+        creds: &Credentials,
+        op_prefix: &str,
+        mut op: GceOperation,
+        ignore_not_found: bool,
+    ) -> Result<()> {
+        let mut all_secrets = creds.secrets();
+        all_secrets.push(token);
+        for _ in 0..MAX_OP_POLLS {
+            if op.status == "DONE" {
+                if let Some(err) = op.error
+                    && !err.errors.is_empty()
+                {
+                    if ignore_not_found && err.errors.iter().all(|e| e.code == "RESOURCE_NOT_FOUND") {
+                        return Ok(());
+                    }
+                    let summary = err
+                        .errors
+                        .iter()
+                        .map(|e| match (e.code.is_empty(), e.message.is_empty()) {
+                            (false, false) => format!("{}: {}", e.code, e.message),
+                            (false, true) => e.code.clone(),
+                            (true, false) => e.message.clone(),
+                            (true, true) => "unknown error".into(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let scrubbed = crate::scrub(&summary, all_secrets.iter().copied());
+                    let is_refused = err.errors.iter().any(|e| {
+                        matches!(
+                            e.code.as_str(),
+                            "QUOTA_EXCEEDED"
+                                | "ZONE_RESOURCE_POOL_EXHAUSTED"
+                                | "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"
+                                | "RESOURCE_IN_USE_BY_ANOTHER_RESOURCE"
+                                | "CONDITION_NOT_MET"
+                                | "INVALID_FIELD_VALUE"
+                                | "RESOURCE_ALREADY_EXISTS"
+                        )
+                    });
+                    let kind = if is_refused && !ignore_not_found {
+                        ErrorKind::Refused
+                    } else {
+                        ErrorKind::Unavailable
+                    };
+                    return Err(Error::new(kind, format!("Google Cloud operation failed: {scrubbed}")));
+                }
+                return Ok(());
+            }
+            if op.name.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::Unavailable,
+                    "Google Cloud returned an incomplete operation without a name",
+                ));
+            }
+            std::thread::sleep(self.op_poll_interval);
+            let url = format!("{op_prefix}/{}", folo_client::encode(&op.name));
+            let reply = self.api.get_with_headers(&url, token, &[], &creds.secrets())?;
+            if !reply.is_success() {
+                return Err(self.failure(&reply, creds));
+            }
+            op = reply.json()?;
+        }
+        Err(Error::new(ErrorKind::Unavailable, "Google Cloud operation timed out"))
+    }
+
     fn ensure_firewall(&self, token: &str, creds: &Credentials, project: &str) -> Result<()> {
         let get_url = format!("{}/projects/{project}/global/firewalls/{FIREWALL_NAME}", self.compute_base);
         let reply = self.api.get_with_headers(&get_url, token, &[], &creds.secrets())?;
@@ -288,7 +370,6 @@ impl Gcp {
             return Ok(());
         }
         if reply.status != 404 {
-            // If the user lacks firewall read/create IAM, let instance launch proceed (they may have configured it manually).
             if reply.status == 403 {
                 return Ok(());
             }
@@ -307,7 +388,17 @@ impl Gcp {
         });
         let created = self.api.post_with_secrets(&post_url, token, &rule, &creds.secrets())?;
         match created.status {
-            200..=299 | 409 | 403 => Ok(()),
+            200..=299 => {
+                if !created.body.is_empty()
+                    && let Ok(op) = serde_json::from_slice::<GceOperation>(&created.body)
+                    && !op.name.is_empty()
+                {
+                    let op_prefix = format!("{}/projects/{project}/global/operations", self.compute_base);
+                    let _ = self.wait_operation(token, creds, &op_prefix, op, false);
+                }
+                Ok(())
+            }
+            409 | 403 => Ok(()),
             _ => Err(self.failure(&created, creds)),
         }
     }

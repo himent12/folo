@@ -1,6 +1,6 @@
 //! Google Cloud Compute Engine provider (`gcp`, docs/CLOUD.md): launches on-demand or Spot GPU VMs with
-//! native HTTPS (`folo serve --tls-cert --tls-key`, cert verified via GCE Guest Attributes) and deadline
-//! self-termination.
+//! native HTTPS (`folo serve --tls-cert --tls-key`, verified via per-instance CA published in GCE Guest
+//! Attributes) and GCE-enforced `maxRunDuration` self-deletion.
 
 mod offers;
 mod provider;
@@ -8,13 +8,14 @@ mod provider;
 mod tests;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::bootstrap;
-use crate::google_auth::{DEFAULT_TOKEN_URI, TokenCache};
+use crate::google_auth::{Credentials, DEFAULT_TOKEN_URI, TokenCache};
 use crate::http::Api;
-use crate::{Error, ErrorKind, WorkerDownload};
+use crate::{Error, ErrorKind};
 
 /// Compute Engine REST API base URL.
 pub const COMPUTE_BASE_URL: &str = "https://compute.googleapis.com/compute/v1";
@@ -38,12 +39,16 @@ pub(crate) const METADATA_TOKEN_KEY: &str = "folo-token";
 pub(crate) const GUEST_ATTR_NAMESPACE: &str = "folo";
 pub(crate) const GUEST_ATTR_CERT_KEY: &str = "tls-cert";
 
+const DEFAULT_OP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const MAX_OP_POLLS: u32 = 90;
+
 /// Google Cloud Compute Engine provider (`id: "gcp"`).
 #[derive(Clone)]
 pub struct Gcp {
     pub(crate) api: Api,
     pub(crate) compute_base: String,
     pub(crate) token_url_override: Option<String>,
+    pub(crate) op_poll_interval: Duration,
     pub(crate) check_download: bool,
     pub(crate) tokens: Arc<TokenCache>,
 }
@@ -67,18 +72,20 @@ impl Gcp {
             api: Api::new("Google Cloud"),
             compute_base: COMPUTE_BASE_URL.into(),
             token_url_override: None,
+            op_poll_interval: DEFAULT_OP_POLL_INTERVAL,
             check_download: true,
             tokens: Arc::new(TokenCache::default()),
         }
     }
 
-    /// A provider aimed at a test fixture instead of Google Cloud (`check_download: false`).
+    /// A provider aimed at a test fixture instead of Google Cloud (`check_download: false`, fast op polling).
     #[cfg(test)]
     pub(crate) fn with_urls(compute_base: impl Into<String>, token_url: impl Into<String>) -> Gcp {
         Gcp {
             api: Api::new("Google Cloud"),
             compute_base: compute_base.into().trim_end_matches('/').into(),
             token_url_override: Some(token_url.into()),
+            op_poll_interval: Duration::from_millis(5),
             check_download: false,
             tokens: Arc::new(TokenCache::default()),
         }
@@ -92,11 +99,7 @@ impl Gcp {
         self.check_download.then(|| crate::worker_download(base_url)).and_then(|d| d.problem())
     }
 
-    pub(crate) fn failure(
-        &self,
-        reply: &crate::http::Reply,
-        creds: &crate::google_auth::Credentials,
-    ) -> Error {
+    pub(crate) fn failure(&self, reply: &crate::http::Reply, creds: &Credentials) -> Error {
         let detail = parse_google_error(reply).map(|d| crate::scrub(&d, creds.secrets()));
         let with_detail = |base: &str| match &detail {
             Some(d) => format!("{base}: {d}"),
@@ -160,7 +163,6 @@ pub(crate) struct CreateInstance<'a> {
     pub scheduling: Scheduling<'a>,
     pub disks: Vec<Disk>,
     pub network_interfaces: Vec<NetworkInterface<'a>>,
-    pub service_accounts: Vec<ServiceAccount<'a>>,
     pub tags: Tags<'a>,
     pub labels: std::collections::BTreeMap<&'a str, String>,
     pub metadata: Metadata<'a>,
@@ -179,8 +181,13 @@ pub(crate) struct Scheduling<'a> {
     pub on_host_maintenance: &'a str,
     pub automatic_restart: bool,
     pub provisioning_model: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instance_termination_action: Option<&'a str>,
+    pub instance_termination_action: &'a str,
+    pub max_run_duration: GceDuration,
+}
+
+#[derive(Serialize)]
+pub(crate) struct GceDuration {
+    pub seconds: String,
 }
 
 #[derive(Serialize)]
@@ -214,12 +221,6 @@ pub(crate) struct AccessConfig<'a> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ServiceAccount<'a> {
-    pub email: &'a str,
-    pub scopes: Vec<&'a str>,
-}
-
-#[derive(Serialize)]
 pub(crate) struct Tags<'a> {
     pub items: Vec<&'a str>,
 }
@@ -233,6 +234,29 @@ pub(crate) struct Metadata<'a> {
 pub(crate) struct MetadataItem<'a> {
     pub key: &'a str,
     pub value: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GceOperation {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    pub error: Option<GceOpError>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GceOpError {
+    #[serde(default)]
+    pub errors: Vec<GceOpErrorItem>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GceOpErrorItem {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Deserialize)]
@@ -312,9 +336,10 @@ pub(crate) fn gce_name(raw: &str) -> String {
     if out.is_empty() { "folo-worker".into() } else { out }
 }
 
-/// Startup script run on a GCE GPU VM: arms self-deletion watchdog, configures Vulkan + NVIDIA ICD,
-/// installs `folo`, generates a self-signed TLS cert for its external IP, publishes the cert PEM in GCE
-/// Guest Attributes, and launches `folo serve --tls-cert --tls-key`.
+/// Startup script run on a GCE GPU VM: configures Vulkan + NVIDIA ICD, installs `folo`, generates an ephemeral
+/// per-instance CA (`CA:TRUE`) and leaf server certificate (`CA:FALSE`, `SAN=IP:<ext-ip>`) compatible with
+/// `rustls-webpki`, publishes the CA PEM in GCE Guest Attributes, and launches `folo serve --tls-cert --tls-key`.
+/// Hard VM deletion at the deadline is enforced natively by Compute Engine's `maxRunDuration` + `DELETE`.
 pub(crate) fn bootstrap_script(base_url: &str, port: u16, lifetime_s: u64) -> crate::Result<String> {
     bootstrap::check_base_url(base_url)?;
     let base = bootstrap::quote(base_url.trim_end_matches('/'));
@@ -322,6 +347,7 @@ pub(crate) fn bootstrap_script(base_url: &str, port: u16, lifetime_s: u64) -> cr
     Ok(format!(
         r#"#!/bin/bash
 # A FOLO Google Cloud worker (generated by folo-cloud; docs/CLOUD.md).
+# Compute Engine enforces hard VM deletion via scheduling.maxRunDuration + instanceTerminationAction=DELETE.
 set -euo pipefail
 
 BASE={base}
@@ -331,46 +357,15 @@ META="http://metadata.google.internal/computeMetadata/v1"
 log() {{ printf '[folo-gcp-worker] %s %s\n' "$(date -u +%H:%M:%S)" "$*"; }}
 meta() {{ curl -fsS -H "Metadata-Flavor: Google" "$META/$1"; }}
 
-self_terminate() {{
-  local inst zone proj tok
-  inst="$(meta instance/name || true)"
-  zone="$(meta instance/zone | awk -F/ '{{print $NF}}' || true)"
-  proj="$(meta project/project-id || true)"
-  tok="$(meta instance/service-accounts/default/token 2>/dev/null | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p' || true)"
-  if [ -n "$inst" ] && [ -n "$zone" ] && [ -n "$proj" ] && [ -n "$tok" ]; then
-    curl -fsS -X DELETE -H "Authorization: Bearer $tok" \
-      "https://compute.googleapis.com/compute/v1/projects/$proj/zones/$zone/instances/$inst" >/dev/null && return 0
-  fi
-  if command -v gcloud >/dev/null 2>&1 && [ -n "$inst" ] && [ -n "$zone" ]; then
-    gcloud compute instances delete "$inst" --zone="$zone" --quiet && return 0
-  fi
-  return 1
-}}
-
-terminate_instance() {{
-  local attempt
-  for attempt in 1 2 3 4 5; do
-    log "terminating this GCE instance (attempt $attempt)"
-    if self_terminate; then
-      return 0
-    fi
-    sleep 30
-  done
-  log "error: could not self-delete GCE instance; powering off"
-  poweroff || true
-  return 1
-}}
-
-# 1. Arm the deadline watchdog first so a broken boot never idles at GPU prices.
-log "deadline watchdog: terminating in {watchdog_s} s"
-( sleep {watchdog_s}; log "deadline reached"; terminate_instance ) &
+# 1. Local safety poweroff on exit or deadline so a failed boot stops billing GPU time immediately.
+( sleep {watchdog_s}; log "deadline reached; powering off"; poweroff || true ) &
 
 on_exit() {{
   local status=$?
   set +e
-  log "the worker stopped (exit status $status); terminating this instance in 60 s"
+  log "the worker stopped (exit status $status); powering off in 60 s"
   sleep 60
-  terminate_instance
+  poweroff || true
 }}
 trap on_exit EXIT
 
@@ -429,14 +424,30 @@ EOF_EGL
   fi
 fi
 
-# 7. Generate a per-instance TLS certificate for the VM external IP and publish it in Guest Attributes.
+# 7. Generate an ephemeral per-instance CA (CA:TRUE) and leaf server cert (CA:FALSE + SAN=IP:$EXT_IP) so
+#    rustls-webpki validates the handshake cleanly, and publish only the CA cert PEM in GCE Guest Attributes.
 EXT_IP="$(meta instance/network-interfaces/0/access-configs/0/external-ip)"
 mkdir -p /etc/folo
 openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout /etc/folo/key.pem -out /etc/folo/cert.pem \
-  -days 7 -subj "/CN=$EXT_IP" -addext "subjectAltName=IP:$EXT_IP" >/dev/null 2>&1
+  -keyout /etc/folo/ca-key.pem -out /etc/folo/ca.pem \
+  -days 7 -subj "/CN=folo-gcp-ca" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
+cat > /etc/folo/leaf.ext <<EOF_EXT
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:$EXT_IP
+EOF_EXT
+openssl req -new -newkey rsa:2048 -nodes \
+  -keyout /etc/folo/key.pem -out /etc/folo/leaf.csr \
+  -subj "/CN=$EXT_IP" >/dev/null 2>&1
+openssl x509 -req -in /etc/folo/leaf.csr \
+  -CA /etc/folo/ca.pem -CAkey /etc/folo/ca-key.pem -CAcreateserial \
+  -out /etc/folo/cert.pem -days 7 -extfile /etc/folo/leaf.ext >/dev/null 2>&1
+rm -f /etc/folo/ca-key.pem /etc/folo/leaf.csr /etc/folo/leaf.ext /etc/folo/ca.srl
 chmod 600 /etc/folo/key.pem
-curl -fsS -X PUT -H "Metadata-Flavor: Google" --data-binary @/etc/folo/cert.pem \
+curl -fsS -X PUT -H "Metadata-Flavor: Google" --data-binary @/etc/folo/ca.pem \
   "$META/instance/guest-attributes/{GUEST_ATTR_NAMESPACE}/{GUEST_ATTR_CERT_KEY}"
 
 # 8. Read the worker bearer token from instance metadata and start folo serve over HTTPS.
@@ -453,6 +464,3 @@ folo serve --host 0.0.0.0 --port "$PORT" --tensor-cores \
 "#
     ))
 }
-
-#[allow(dead_code)]
-fn _keep_worker_download_import(_: WorkerDownload) {}

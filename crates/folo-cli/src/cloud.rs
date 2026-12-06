@@ -2,7 +2,7 @@
 //! dir through `folo_server::cloud`. Secrets come from env or stdin, never from the command line.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::BufRead;
 
 use folo_api::{CloudConnection, CloudInstance, CloudOffer, CloudProvider, ConnectCloud};
 use folo_server::cloud::Cloud;
@@ -98,12 +98,12 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
         if std::mem::replace(stdin_used, true) {
             return Err(usage("only one --secret can be read from stdin"));
         }
-        let mut raw = String::new();
+        let mut line = String::new();
         std::io::stdin()
             .lock()
-            .read_to_string(&mut raw)
+            .read_line(&mut line)
             .map_err(|e| CliError::new(ExitCode::Runtime, "io_error", format!("reading stdin: {e}")))?;
-        let val = raw.trim_end_matches(['\r', '\n']).to_string();
+        let val = line.trim_end_matches(['\r', '\n']).to_string();
         if val.trim().is_empty() {
             return Err(usage(format!("--secret {key}: stdin was empty")));
         }

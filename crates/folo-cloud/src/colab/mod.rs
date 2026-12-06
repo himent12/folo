@@ -27,17 +27,18 @@ pub const COLAB_SCOPE: &str = "https://www.googleapis.com/auth/colaboratory";
 pub(crate) const PROXY_TOKEN_HEADER: &str = "X-Colab-Runtime-Proxy-Token";
 /// Optional connection field for Google's `x-goog-user-project` quota header.
 pub(crate) const QUOTA_PROJECT_FIELD: &str = "quota_project";
-/// Marker file written inside `/content/` once `folo serve` + `cloudflared` are ready.
-pub(crate) const WORKER_URL_FILE: &str = ".folo-worker-url";
-/// Marker file written inside `/content/` if the bootstrap script exits with an error.
-pub(crate) const WORKER_FAILED_FILE: &str = ".folo-worker-failed";
-/// Temporary file used to pass `FOLO_TOKEN` into the bootstrap script (deleted immediately on read).
-pub(crate) const WORKER_TOKEN_FILE: &str = ".folo-token";
-/// Bootstrap script uploaded to `/content/`.
+/// Non-hidden marker files under `/content/` (Jupyter Contents API path `content/<file>`; hidden dotfiles are
+/// rejected by Jupyter Server's default `allow_hidden = False`).
+pub(crate) const WORKER_STARTED_FILE: &str = "folo-worker-started";
+pub(crate) const WORKER_URL_FILE: &str = "folo-worker-url";
+pub(crate) const WORKER_FAILED_FILE: &str = "folo-worker-failed";
+pub(crate) const WORKER_TOKEN_FILE: &str = "folo-token";
 pub(crate) const WORKER_SCRIPT_FILE: &str = "folo-worker.sh";
+pub(crate) const CONTENT_PREFIX: &str = "content";
 
 const DEFAULT_OP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const MAX_OP_POLLS: u32 = 60;
+pub(crate) const MAX_START_CONFIRM_POLLS: u32 = 20;
 
 /// Google Colab provider (`id: "colab"`).
 #[derive(Clone)]
@@ -46,6 +47,7 @@ pub struct Colab {
     pub(crate) api_base: String,
     pub(crate) token_url_override: Option<String>,
     pub(crate) op_poll_interval: Duration,
+    pub(crate) allow_insecure_loopback: bool,
     pub(crate) check_download: bool,
     pub(crate) tokens: Arc<TokenCache>,
 }
@@ -70,6 +72,7 @@ impl Colab {
             api_base: COLAB_BASE_URL.into(),
             token_url_override: None,
             op_poll_interval: DEFAULT_OP_POLL_INTERVAL,
+            allow_insecure_loopback: false,
             check_download: true,
             tokens: Arc::new(TokenCache::default()),
         }
@@ -83,6 +86,7 @@ impl Colab {
             api_base: api_base.into().trim_end_matches('/').into(),
             token_url_override: Some(token_url.into()),
             op_poll_interval: Duration::from_millis(5),
+            allow_insecure_loopback: true,
             check_download: false,
             tokens: Arc::new(TokenCache::default()),
         }
@@ -237,6 +241,7 @@ BASE={base}
 PORT={port}
 CONTENT="/content"
 TOKEN_FILE="$CONTENT/{WORKER_TOKEN_FILE}"
+STARTED_FILE="$CONTENT/{WORKER_STARTED_FILE}"
 URL_FILE="$CONTENT/{WORKER_URL_FILE}"
 FAILED_FILE="$CONTENT/{WORKER_FAILED_FILE}"
 TUNNEL_LOG="/tmp/folo-tunnel.log"
@@ -245,13 +250,13 @@ TUNNEL_PID=""
 
 log() {{ printf '[folo-colab-worker] %s %s\n' "$(date -u +%H:%M:%S)" "$*"; }}
 
+printf 'started\n' > "$STARTED_FILE"
+
 cleanup() {{
   local status=$?
   set +e
-  rm -f "$TOKEN_FILE"
-  if [ "$status" -ne 0 ]; then
-    printf 'exit %s\n' "$status" > "$FAILED_FILE"
-  fi
+  rm -f "$TOKEN_FILE" "$URL_FILE"
+  printf 'exit %s\n' "$status" > "$FAILED_FILE"
   [ -n "$FOLO_PID" ] && kill "$FOLO_PID" 2>/dev/null || true
   [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
 }}
@@ -347,12 +352,22 @@ FOLO_PID=$!
 # Arm local deadline watchdog so processes stop even if the control plane disconnects.
 ( sleep {watchdog_s}; log "deadline reached"; kill "$FOLO_PID" "$TUNNEL_PID" 2>/dev/null || true ) &
 
+HEALTH_OK=0
 for _ in $(seq 1 30); do
   if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+    HEALTH_OK=1
     break
+  fi
+  if ! kill -0 "$FOLO_PID" 2>/dev/null; then
+    log "error: folo serve exited before becoming healthy"
+    exit 1
   fi
   sleep 1
 done
+if [ "$HEALTH_OK" -ne 1 ]; then
+  log "error: timed out waiting for folo serve /api/health"
+  exit 1
+fi
 printf '%s\n' "$TUNNEL_URL" > "$URL_FILE.tmp"
 mv "$URL_FILE.tmp" "$URL_FILE"
 log "worker published to $URL_FILE"

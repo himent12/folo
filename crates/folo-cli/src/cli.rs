@@ -494,9 +494,10 @@ pub struct CloudConnectArgs {
     /// A value that is not secret, as KEY=VALUE (repeatable), e.g. --set url=https://gpu-box.example.com:7878.
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
-    /// A secret, from the environment (KEY=env:VAR), a local file (KEY=file:PATH, e.g. Google ADC/service-account
-    /// JSON), or stdin (KEY=-), repeatable, e.g. --secret api_key=env:RUNPOD_API_KEY. Never as a value on the
-    /// command line, which other processes and the shell history can read.
+    /// A secret, from the environment (KEY=env:VAR), a local file (KEY=file:PATH, for multi-line Google
+    /// ADC/service-account JSON), or one line of stdin (KEY=-), repeatable, e.g. --secret
+    /// api_key=env:RUNPOD_API_KEY. Never as a value on the command line, which other processes and the shell
+    /// history can read.
     #[arg(long = "secret", value_name = "KEY=env:VAR|KEY=file:PATH|KEY=-")]
     pub secret: Vec<String>,
     #[command(flatten)]
