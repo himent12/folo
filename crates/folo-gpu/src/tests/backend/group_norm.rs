@@ -235,6 +235,31 @@ fn group_norm_edge_cases_and_validation() {
         let gr = x_ext.group_norm(1, Some(&w_ext), None, 0.0).unwrap().backward_with(&g_ext).unwrap();
         assert!(gr.get(&x_ext).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
         assert!(gr.get(&w_ext).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+
+        // Scaled forward with finite normal combined `rstd` (`x = ±2e18`, `g = ±1e38`, `eps = 0`) must not
+        // overflow intermediate `d * rstd_scaled` before applying `scale = 2^-64`.
+        let x_2e18_v: Vec<f32> = (0..128).map(|i| if i < 64 { 2e18 } else { -2e18 }).collect();
+        let mut g_1e38_v = vec![0.0f32; 128];
+        g_1e38_v[0] = 1e38;
+        g_1e38_v[1] = -1e38;
+        let x_2e18 = Tensor::from_vec(x_2e18_v, [1, 1, 1, 128])
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
+            .detach()
+            .requires_grad_();
+        let g_1e38 = Tensor::from_vec(g_1e38_v, [1, 1, 1, 128]).unwrap().to_device(dev).unwrap();
+        let dx_2e18 = x_2e18
+            .group_norm(1, None, None, 0.0)
+            .unwrap()
+            .backward_with(&g_1e38)
+            .unwrap()
+            .get(&x_2e18)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!((dx_2e18[0] - 5e19).abs() < 1e15 && (dx_2e18[1] + 5e19).abs() < 1e15, "{:?}", &dx_2e18[..4]);
+        assert!(dx_2e18[2..].iter().all(|&v| v == 0.0), "{:?}", &dx_2e18[..8]);
     }
 
     // 4. NaN and +Inf propagation match CPU.

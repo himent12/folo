@@ -28,8 +28,15 @@ fn load_w(g_base_c: u32, unit: u32, hw_or_hwu: u32) -> vec4<f32> {
 }
 
 fn gn_dx(d: vec4<f32>, rstd_s: f32, scale: f32) -> E {
-    if (scale == ldexp(1.0, 64i)) { return OUT(ldexp(d * rstd_s, vec4<i32>(64i))); }
-    if (scale == ldexp(1.0, -64i)) { return OUT(ldexp(d * rstd_s, vec4<i32>(-64i))); }
+    if (scale == 1.0) { return OUT(rstd_s * d); }
+    if (scale == ldexp(1.0, 64i)) {
+        if (abs(rstd_s) > 1.8e19) { return OUT(ldexp(d * rstd_s, vec4<i32>(64i))); }
+        return OUT(d * (rstd_s * scale));
+    }
+    if (scale == ldexp(1.0, -64i)) {
+        if (abs(rstd_s) < 2.2e-19) { return OUT(ldexp(d * rstd_s, vec4<i32>(-64i))); }
+        return OUT(d * (rstd_s * scale));
+    }
     return OUT((d * rstd_s) * scale);
 }
 

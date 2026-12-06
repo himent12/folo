@@ -452,8 +452,14 @@ fn group_norm_backward_composite(
         let gw_g = gw.reshape([n * num_groups, group_size])?;
         let c2 = gw_g.mul(xh_g)?.mean(-1, true)?;
         let c1_adj = gw_g.mean(-1, true)?.sub(&xh_g.mean(-1, true)?.mul(&c2)?)?;
-        let dx32 =
-            gw_g.sub(&c1_adj.add(&xh_g.mul(&c2)?)?)?.mul(&rstd_s)?.mul(&scale)?.reshape([n, c, h, wi])?;
+        let d_centered = gw_g.sub(&c1_adj.add(&xh_g.mul(&c2)?)?)?;
+        let combined = rstd_s.mul(&scale)?;
+        let combined_abs = combined.abs()?;
+        let use_combined =
+            combined_abs.ge_scalar(f32::MIN_POSITIVE)?.mul(&combined_abs.lt_scalar(f32::INFINITY)?)?;
+        let dx_combined = d_centered.mul(&combined)?;
+        let dx_staged = d_centered.mul(&rstd_s)?.mul(&scale)?;
+        let dx32 = use_combined.where_cond(&dx_combined, &dx_staged)?.reshape([n, c, h, wi])?;
         Some(if x_dt == DType::F32 { dx32 } else { dx32.to_dtype(x_dt)? })
     } else {
         None
