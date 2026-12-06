@@ -606,6 +606,7 @@ fn validation_rejects_invalid_sota_and_value_head_flags() {
 
     // Value head training flag validation.
     assert!(run_train(&TrainArgs { value_epochs: 0, ..base.clone() }).is_err());
+    assert!(run_train(&TrainArgs { value_gamma: 0.0, ..base.clone() }).is_err());
     assert!(run_train(&TrainArgs { value_gamma: 1.5, ..base.clone() }).is_err());
     assert!(run_train(&TrainArgs { value_lambda: -0.1, ..base.clone() }).is_err());
     assert!(run_train(&TrainArgs { value_lr: 0.0, ..base.clone() }).is_err());

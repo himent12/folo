@@ -49,9 +49,9 @@ pub fn validate_value_train_flags(args: &TrainArgs) -> Result<()> {
     if args.value_epochs == 0 {
         return Err(WorldError::Invalid("--value-epochs must be >= 1".into()));
     }
-    if !args.value_gamma.is_finite() || !(0.0..=1.0).contains(&args.value_gamma) {
+    if !args.value_gamma.is_finite() || args.value_gamma <= 0.0 || args.value_gamma > 1.0 {
         return Err(WorldError::Invalid(format!(
-            "--value-gamma must be finite and in [0.0, 1.0], got {}",
+            "--value-gamma must be finite and in (0.0, 1.0] (matching planner --discount), got {}",
             args.value_gamma
         )));
     }
@@ -231,7 +231,13 @@ pub fn load_and_validate_value_head(
         ))
     })?;
     let saved_gamma = saved_gamma_f64 as f32;
-    if !saved_gamma.is_finite() || (saved_gamma - planner_cfg.discount).abs() > 1e-6 {
+    if !saved_gamma.is_finite() || saved_gamma <= 0.0 || saved_gamma > 1.0 {
+        return Err(WorldError::Invalid(format!(
+            "value head `{}` has invalid gamma={saved_gamma} (must be finite and in (0.0, 1.0])",
+            path.display()
+        )));
+    }
+    if (saved_gamma - planner_cfg.discount).abs() > 1e-6 {
         return Err(WorldError::Invalid(format!(
             "value head `{}` was trained with gamma={saved_gamma}, which does not match planner --discount {} (pass --discount {saved_gamma} or retrain with matching --value-gamma)",
             path.display(),
@@ -239,18 +245,19 @@ pub fn load_and_validate_value_head(
         )));
     }
 
-    let vh_fp = metrics.get("vae_fingerprint").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let raw_fp = metrics.get("vae_fingerprint");
     match model_info.mode {
         ModelMode::Latent => {
             let model_fp = model_info.vae_fingerprint.as_deref().ok_or_else(|| {
                 WorldError::Invalid("latent world model is missing loaded WorldVae fingerprint".into())
             })?;
-            let vh_fp = vh_fp.ok_or_else(|| {
-                WorldError::Invalid(format!(
-                    "latent value head `{}` is missing required `vae_fingerprint` provenance metadata",
-                    path.display()
-                ))
-            })?;
+            let vh_fp =
+                raw_fp.and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                    WorldError::Invalid(format!(
+                        "latent value head `{}` is missing required `vae_fingerprint` provenance metadata",
+                        path.display()
+                    ))
+                })?;
             if vh_fp != model_fp {
                 return Err(WorldError::Invalid(format!(
                     "value head `{}` VAE fingerprint `{vh_fp}` does not match loaded rollout WorldVae fingerprint `{model_fp}`",
@@ -259,9 +266,11 @@ pub fn load_and_validate_value_head(
             }
         }
         ModelMode::Pixel => {
-            if let Some(unexpected_fp) = vh_fp {
+            if let Some(val) = raw_fp
+                && !val.is_null()
+            {
                 return Err(WorldError::Invalid(format!(
-                    "pixel value head `{}` carries unexpected `vae_fingerprint` `{unexpected_fp}`",
+                    "pixel value head `{}` carries unexpected `vae_fingerprint` value `{val}` (must be absent or null)",
                     path.display()
                 )));
             }

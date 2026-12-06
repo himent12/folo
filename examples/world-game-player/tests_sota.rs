@@ -119,6 +119,59 @@ fn dit_multistep_self_forcing_isolates_terminated_and_truncated_boundaries() {
         "lane 2 eligible final slot receives self-forced prediction"
     );
 
+    // Single-step (`K = 1`, default `--self-forcing-steps 1`) mixed-lane batch must ALSO isolate
+    // Terminated and Truncated interior boundaries without re-injecting pre-reset frames!
+    let t1 = l + 2; // L = 3, prefix_offset = 1, rollout_len = 1 => T = 5, steps = 4
+    let steps1 = t1 - 1;
+    let mut frames1 = Vec::with_capacity(3 * t1 * plane);
+    for bi in 0..3 {
+        for fi in 0..t1 {
+            let val = (bi as f32) * 1.0 + (fi as f32) * 0.1;
+            frames1.extend(std::iter::repeat_n(val, plane));
+        }
+    }
+    let batch_k1 = SequenceBatch {
+        frames: frames1,
+        frames_u8: Vec::new(),
+        shape: [3, t1, c_z, 4, 4],
+        actions_discrete: vec![
+            0, 1, 2, 3, // lane 0: running
+            3, 2, 1, 0, // lane 1: Terminated at step 2 (l - 1)
+            3, 2, 1, 0, // lane 2: Truncated at step 2 (l - 1)
+        ],
+        actions_continuous: Vec::new(),
+        action_dim: 0,
+        rewards: vec![0.0; 3 * steps1],
+        dones: vec![
+            0, 0, 0, 0, // lane 0: running
+            0, 0, 1, 0, // lane 1: Terminated right before f3
+            0, 0, 2, 0, // lane 2: Truncated right before f3
+        ],
+        frame_mask: vec![1; 3 * t1],
+        step_mask: vec![1; 3 * steps1],
+        meta: Vec::new(),
+    };
+    let (_x1_k1, gt_ctx_k1, act_k1, _, _) = unpack_step(&batch_k1, 1, &dit_cfg.base, Device::Cpu).unwrap();
+    assert_eq!(act_k1.to_vec::<u32>().unwrap(), vec![1, 2, 3, 4, 4, 0, 4, 4, 0]);
+    let chain_k1 = unpack_self_force_chain(&batch_k1, &dit_cfg.base, 1, Device::Cpu)
+        .unwrap()
+        .expect("lane 0 eligible for K=1");
+    assert_eq!(chain_k1.masks, vec![vec![1.0, 0.0, 0.0]]);
+    assert_eq!(chain_k1.reset_lanes, vec![vec![1, 2]]);
+    let sf_ctx_k1 =
+        apply_multistep_self_forcing(&model, &gt_ctx_k1, &chain_k1, false, &mut CoreRng::seed(19)).unwrap();
+    let sf_k1_vals = sf_ctx_k1.to_vec::<f32>().unwrap();
+    for bi in [1usize, 2usize] {
+        let want = (bi as f32) + 3.0 * 0.1;
+        for slot in 0..3 {
+            assert!(
+                (sf_k1_vals[(bi * l + slot) * plane] - want).abs() < 1e-6,
+                "K=1 lane {bi} slot {slot} must stay RepeatFirst(f3={want}), got {}",
+                sf_k1_vals[(bi * l + slot) * plane]
+            );
+        }
+    }
+
     // When EVERY lane hits an interior boundary on the final chain step, `unpack_self_force_chain`
     // returns `Ok(None)`, and `unpack_step` MUST still isolate both frames and actions cleanly.
     let mut all_done = batch;
@@ -265,6 +318,24 @@ fn value_head_provenance_discount_and_zero_weight_checks() {
     assert!(
         load_and_validate_value_head(&bare_path, Device::Cpu, "pong", &model, &info, &pcfg, 1.0).is_err(),
         "value head without provenance metrics must be rejected"
+    );
+
+    // Malformed non-null `vae_fingerprint` (e.g. integer or empty string) on a pixel head must fail.
+    let bad_px_fp = dir.path().join("bad_px_fp.folo");
+    bare_vh
+        .save_folo_with_metrics(
+            &bad_px_fp,
+            Some(serde_json::json!({
+                "game": "pong",
+                "mode": "pixel",
+                "gamma": 0.99,
+                "vae_fingerprint": 12345,
+            })),
+        )
+        .unwrap();
+    assert!(
+        load_and_validate_value_head(&bad_px_fp, Device::Cpu, "pong", &model, &info, &pcfg, 1.0).is_err(),
+        "pixel value head with non-null malformed vae_fingerprint must be rejected"
     );
 
     // 5. Latent model WITHOUT `vae_fingerprint` in model metadata still fingerprints the loaded

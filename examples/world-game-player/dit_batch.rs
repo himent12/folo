@@ -222,7 +222,6 @@ pub fn unpack_self_force_chain(
     }
     let steps = t - 1;
     let start_off = prefix_offset - k_steps;
-    let isolate_boundaries = k_steps > 1;
     let mut masks = vec![vec![0.0f32; b]; k_steps];
     let mut reset_lanes = vec![Vec::new(); k_steps];
     let mut any_valid = false;
@@ -234,7 +233,7 @@ pub fn unpack_self_force_chain(
             let idx = bi * steps + step_idx;
             let step_ok = batch.step_mask.get(idx).copied().unwrap_or(1) != 0;
             let not_done = batch.dones.get(idx).copied().unwrap_or(0) == 0;
-            if isolate_boundaries && !not_done {
+            if !not_done {
                 reset_lanes[k].push(bi as u32);
             }
             if !(step_ok && not_done) {
@@ -252,11 +251,7 @@ pub fn unpack_self_force_chain(
 
     let frame_elems = c_z * h * w;
     let ctx_elems = l * frame_elems;
-    let init_ep_starts = if isolate_boundaries {
-        interior_ep_start_slots(batch, b, l, steps, start_off)
-    } else {
-        vec![0usize; b]
-    };
+    let init_ep_starts = interior_ep_start_slots(batch, b, l, steps, start_off);
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
     for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
         let base = bi * t * frame_elems + start_off * frame_elems;
@@ -269,11 +264,7 @@ pub fn unpack_self_force_chain(
 
     let mut actions = Vec::with_capacity(k_steps);
     for k in 0..k_steps {
-        let step_ep_starts = if isolate_boundaries {
-            interior_ep_start_slots(batch, b, l, steps, start_off + k)
-        } else {
-            vec![0usize; b]
-        };
+        let step_ep_starts = interior_ep_start_slots(batch, b, l, steps, start_off + k);
         let mut a_k = pack_action_slice_with_starts(
             batch,
             &cfg.action,
