@@ -222,8 +222,11 @@ fn plan_beam_chunked<'a, W: WorldModel>(
     let mut step_actions = Vec::with_capacity(batch_size);
 
     for h in 0..horizon {
-        let mut candidates: Vec<(usize, Action, f64, f64, Option<RolloutState>)> =
-            Vec::with_capacity(beams.len() * k);
+        // Maintain only the top `beam_width` surviving children online as chunks finish so peak
+        // device-state memory stays O(beam_width) instead of O(beam_width * k), preserving exact
+        // candidate-order tie-breaking.
+        let mut top_beams: Vec<(usize, ChunkedBeam)> = Vec::with_capacity(config.beam_width + 1);
+        let mut cand_order_idx = 0usize;
         let need_child_states = h + 1 < horizon;
 
         for (p_idx, beam) in beams.iter().enumerate() {
@@ -275,30 +278,39 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                 let rets = acc.returns_f64();
                 let survs = acc.survivals_f64();
                 for slot in 0..chunk_len {
-                    let child_state =
-                        if need_child_states { Some(engine.state().branch_state(slot)?) } else { None };
-                    candidates.push((p_idx, act_chunk[slot].clone(), rets[slot], survs[slot], child_state));
+                    let order_idx = cand_order_idx;
+                    cand_order_idx += 1;
+                    let ret = rets[slot];
+                    let enters = top_beams.len() < config.beam_width
+                        || top_beams.last().is_some_and(|(w_idx, w_beam)| {
+                            cmp_desc_f64(ret, w_beam.ret).then_with(|| order_idx.cmp(w_idx)) == Ordering::Less
+                        });
+                    if enters {
+                        let state = if need_child_states {
+                            engine.state().branch_state(slot)?
+                        } else {
+                            beam.state.clone()
+                        };
+                        let mut seq = beam.actions.clone();
+                        seq.push(act_chunk[slot].clone());
+                        let cand = ChunkedBeam { state, actions: seq, ret, surv: survs[slot] };
+                        let pos = top_beams
+                            .iter()
+                            .position(|(b_idx, b_beam)| {
+                                cmp_desc_f64(ret, b_beam.ret).then_with(|| order_idx.cmp(b_idx))
+                                    == Ordering::Less
+                            })
+                            .unwrap_or(top_beams.len());
+                        top_beams.insert(pos, (order_idx, cand));
+                        if top_beams.len() > config.beam_width {
+                            top_beams.pop();
+                        }
+                    }
                 }
             }
         }
 
-        let mut order: Vec<usize> = (0..candidates.len()).collect();
-        order.sort_by(|&a, &b| cmp_desc_f64(candidates[a].2, candidates[b].2).then_with(|| a.cmp(&b)));
-
-        let keep = candidates.len().min(config.beam_width);
-        let mut next_beams = Vec::with_capacity(keep);
-        for &cand_idx in &order[..keep] {
-            let (parent_idx, ref act, ret, surv, ref child_state) = candidates[cand_idx];
-            let mut seq = beams[parent_idx].actions.clone();
-            seq.push(act.clone());
-            next_beams.push(ChunkedBeam {
-                state: child_state.clone().unwrap_or_else(|| beams[parent_idx].state.clone()),
-                actions: seq,
-                ret,
-                surv,
-            });
-        }
-        beams = next_beams;
+        beams = top_beams.into_iter().map(|(_, b)| b).collect();
     }
 
     let best = &beams[0];

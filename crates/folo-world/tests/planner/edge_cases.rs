@@ -344,6 +344,21 @@ fn f64_ranking_precision_beam_overflow_and_padding_lane_isolation() {
     step_eng.reset_from_rollout_state(&root).unwrap();
     let step = step_eng.step_batch_latents(&[Action::Discrete(0), Action::Discrete(1)]).unwrap();
     assert!(acc.accumulate_step(&step, 2, 0, 0, 0, &[Action::Discrete(0)], None).is_err());
+
+    // 5. Extreme done logits `[0.0, 20.0]` preserve tiny `f64` survival probability (~2.06e-9)
+    //    instead of cancelling to 0.0 via `1.0 - (p_done as f32)`.
+    let mut extreme_step = step;
+    extreme_step.reward_tensor = Some(Tensor::from_vec(vec![0.0f32, 0.0], [2, 1]).unwrap());
+    extreme_step.done_logits = Some(Tensor::from_vec(vec![0.0f32, 20.0, 0.0, 22.0], [2, 2]).unwrap());
+    let mut tiny_acc = TrajectoryAccumulator::new(2, 1.0, 0.0, true);
+    tiny_acc
+        .accumulate_step(&extreme_step, 2, 0, 0, 0, &[Action::Discrete(0), Action::Discrete(1)], None)
+        .unwrap();
+    let expected_s0 = (-20.0_f64).exp() / (1.0 + (-20.0_f64).exp());
+    let expected_s1 = (-22.0_f64).exp() / (1.0 + (-22.0_f64).exp());
+    assert!(tiny_acc.survivals_f64()[0] > 0.0 && (tiny_acc.survivals_f64()[0] - expected_s0).abs() < 1e-14);
+    assert!(tiny_acc.survivals_f64()[1] > 0.0 && (tiny_acc.survivals_f64()[1] - expected_s1).abs() < 1e-14);
+    assert!(tiny_acc.survivals_f64()[0] > tiny_acc.survivals_f64()[1]);
 }
 
 #[test]

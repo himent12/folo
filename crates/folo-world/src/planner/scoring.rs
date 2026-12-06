@@ -8,6 +8,7 @@
 //! asynchronously via `folo_gpu::download_many_async` and pass the decoded slices to
 //! [`TrajectoryAccumulator::accumulate_values`].
 
+use folo_core::DType;
 use folo_data::mix_seed;
 use folo_data::world::Action;
 
@@ -147,18 +148,42 @@ impl TrajectoryAccumulator {
                 done_probs.len()
             )));
         }
+        let done_f64: Vec<f64> = done_probs.iter().map(|&d| f64::from(d)).collect();
+        let alive_f64: Vec<f64> =
+            done_f64.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
+        self.accumulate_f64_probs(rollout_step, rewards, &done_f64, &alive_f64)
+    }
+
+    fn accumulate_f64_probs(
+        &mut self,
+        rollout_step: usize,
+        rewards: &[f32],
+        done_probs: &[f64],
+        alive_probs: &[f64],
+    ) -> Result<()> {
+        let n = self.returns.len();
+        if rewards.len() != n || done_probs.len() != n || alive_probs.len() != n {
+            return Err(WorldError::Invalid(format!(
+                "TrajectoryAccumulator: expected {n} rewards, done_probs, and alive_probs, got {}, {}, and {}",
+                rewards.len(),
+                done_probs.len(),
+                alive_probs.len()
+            )));
+        }
         let gamma_t = self.discount.powf(rollout_step as f64);
         let mut next_returns = Vec::with_capacity(n);
         let mut next_survivals = Vec::with_capacity(n);
         for b in 0..n {
             let r = rewards[b];
             let d_raw = done_probs[b];
-            if !r.is_finite() || !d_raw.is_finite() {
+            let a_raw = alive_probs[b];
+            if !r.is_finite() || !d_raw.is_finite() || !a_raw.is_finite() {
                 return Err(WorldError::Invalid(format!(
                     "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite reward ({r}) or done_prob ({d_raw})"
                 )));
             }
-            let d = f64::from(d_raw.clamp(0.0, 1.0));
+            let d = d_raw.clamp(0.0, 1.0);
+            let a = a_raw.clamp(0.0, 1.0);
             let s = self.survivals[b];
             let step_val = if self.survival_weighting {
                 s * f64::from(r) - self.terminal_penalty * s * d
@@ -172,7 +197,7 @@ impl TrajectoryAccumulator {
                 )));
             }
             next_returns.push(next_ret);
-            next_survivals.push((s * (1.0 - d)).clamp(0.0, 1.0));
+            next_survivals.push((s * a).clamp(0.0, 1.0));
         }
         self.returns = next_returns;
         self.survivals = next_survivals;
@@ -209,8 +234,10 @@ impl TrajectoryAccumulator {
                 actions.len()
             )));
         }
-        let (model_rewards, model_dones) = extract_step_scores(step, active_branches)?;
+        let scores = extract_step_scores(step, active_branches)?;
         if let Some(scorer) = scorer {
+            let model_dones_f32: Vec<f32> =
+                scores.done_probs_f64.iter().map(|&p| (p as f32).clamp(0.0, 1.0)).collect();
             let ctx = BranchScoreContext {
                 step,
                 active_branches,
@@ -218,8 +245,8 @@ impl TrajectoryAccumulator {
                 repeat_step,
                 rollout_step,
                 actions: &actions[..active_branches],
-                model_rewards: &model_rewards,
-                model_done_probs: &model_dones,
+                model_rewards: &scores.rewards,
+                model_done_probs: &model_dones_f32,
             };
             let (custom_rewards, custom_dones) = scorer.score_step(&ctx)?;
             if custom_rewards.len() != active_branches || custom_dones.len() != active_branches {
@@ -231,7 +258,12 @@ impl TrajectoryAccumulator {
             }
             self.accumulate_values(rollout_step, &custom_rewards, &custom_dones)
         } else {
-            self.accumulate_values(rollout_step, &model_rewards, &model_dones)
+            self.accumulate_f64_probs(
+                rollout_step,
+                &scores.rewards,
+                &scores.done_probs_f64,
+                &scores.alive_probs_f64,
+            )
         }
     }
 
@@ -275,13 +307,20 @@ impl TrajectoryAccumulator {
     }
 }
 
-/// Extract per-branch model rewards and termination probabilities for slots `0..active_branches`,
-/// slicing head tensors to active lanes **before** decoding/validating so inactive padding lanes
-/// (e.g. under `BatchedNoiseMode::Independent`) cannot abort a valid search.
+pub(crate) struct ExtractedStepScores {
+    pub rewards: Vec<f32>,
+    pub done_probs_f64: Vec<f64>,
+    pub alive_probs_f64: Vec<f64>,
+}
+
+/// Extract per-branch model rewards and full-precision `f64` `(P(done), P(running))` probabilities
+/// for slots `0..active_branches`, slicing head tensors to active lanes **before** decoding and
+/// validating so inactive padding lanes cannot abort a valid search and small survival probabilities
+/// (e.g. logits `[0, 20]`) are never cancelled to zero by `1.0 - (p_done as f32)`.
 pub(crate) fn extract_step_scores(
     step: &BatchedRolloutStep,
     active_branches: usize,
-) -> Result<(Vec<f32>, Vec<f32>)> {
+) -> Result<ExtractedStepScores> {
     let b = step.batch_size();
     if active_branches > b {
         return Err(WorldError::Invalid(format!(
@@ -289,62 +328,81 @@ pub(crate) fn extract_step_scores(
         )));
     }
     if active_branches == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ExtractedStepScores {
+            rewards: Vec::new(),
+            done_probs_f64: Vec::new(),
+            alive_probs_f64: Vec::new(),
+        });
     }
 
-    // Validate full-batch leading dimensions, then slice head tensors to `0..active_branches`
-    // before decoding/validating values so padding lanes are never inspected.
-    let active_step = if active_branches == b {
-        None
-    } else {
-        let reward_tensor = match &step.reward_tensor {
-            Some(t) => {
-                if t.dims() != [b, 1] && t.dims() != [b] {
-                    return Err(WorldError::Invalid(format!(
-                        "BatchedRolloutStep::rewards: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
-                        t.dims()
-                    )));
-                }
-                Some(t.narrow(0, 0, active_branches)?)
+    // Validate full-batch reward shape, then slice to `0..active_branches` before decoding.
+    let reward_view = match &step.reward_tensor {
+        Some(t) => {
+            if t.dims() != [b, 1] && t.dims() != [b] {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutStep::rewards: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
+                    t.dims()
+                )));
             }
-            None => None,
-        };
-        let done_logits = match &step.done_logits {
-            Some(t) => {
-                if t.dims() != [b, 2] {
-                    return Err(WorldError::Invalid(format!(
-                        "BatchedRolloutStep::done_probs: expected done_logits shape [{b}, 2], got {:?}",
-                        t.dims()
-                    )));
-                }
-                Some(t.narrow(0, 0, active_branches)?)
-            }
-            None => None,
-        };
-        Some(BatchedRolloutStep {
-            frames: None,
-            raw_latents: step.raw_latents.narrow(0, 0, active_branches)?,
-            reward_tensor,
-            done_logits,
-            step: step.step,
-        })
+            Some(if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? })
+        }
+        None => None,
     };
-    let view = active_step.as_ref().unwrap_or(step);
-
-    let rewards = match view.rewards()? {
+    let reward_step = BatchedRolloutStep {
+        frames: None,
+        raw_latents: if active_branches == b {
+            step.raw_latents.clone()
+        } else {
+            step.raw_latents.narrow(0, 0, active_branches)?
+        },
+        reward_tensor: reward_view,
+        done_logits: None,
+        step: step.step,
+    };
+    let rewards = match reward_step.rewards()? {
         Some(v) => v,
         None => vec![0.0; active_branches],
     };
-    let done_probs = match view.done_probs()? {
-        Some(mut v) => {
-            for p in &mut v {
-                *p = p.clamp(0.0, 1.0);
+
+    // Decode both `P(terminated)` and `P(running)` directly in `f64` from active-lane logits.
+    let (done_probs_f64, alive_probs_f64) = match &step.done_logits {
+        Some(t) => {
+            if t.dims() != [b, 2] {
+                return Err(WorldError::Invalid(format!(
+                    "BatchedRolloutStep::done_probs: expected done_logits shape [{b}, 2], got {:?}",
+                    t.dims()
+                )));
             }
-            v
+            let active_logits =
+                if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? };
+            let vals = active_logits.to_dtype(DType::F32)?.to_vec::<f32>()?;
+            let mut dones = Vec::with_capacity(active_branches);
+            let mut alives = Vec::with_capacity(active_branches);
+            for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
+                if !l0.is_finite() || !l1.is_finite() {
+                    return Err(WorldError::Invalid(format!(
+                        "BatchedRolloutStep::done_probs: branch {branch} contains non-finite logits ({l0}, {l1})"
+                    )));
+                }
+                let diff = f64::from(l0) - f64::from(l1);
+                let (p_done, p_alive) = if diff >= 0.0 {
+                    let e = (-diff).exp();
+                    let denom = 1.0 + e;
+                    (e / denom, 1.0 / denom)
+                } else {
+                    let e = diff.exp();
+                    let denom = 1.0 + e;
+                    (1.0 / denom, e / denom)
+                };
+                dones.push(p_done.clamp(0.0, 1.0));
+                alives.push(p_alive.clamp(0.0, 1.0));
+            }
+            (dones, alives)
         }
-        None => vec![0.0; active_branches],
+        None => (vec![0.0; active_branches], vec![1.0; active_branches]),
     };
-    Ok((rewards, done_probs))
+
+    Ok(ExtractedStepScores { rewards, done_probs_f64, alive_probs_f64 })
 }
 
 /// Full-precision `f64` scored trajectory evaluation outputs.

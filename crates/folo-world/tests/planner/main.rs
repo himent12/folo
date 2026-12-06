@@ -409,13 +409,11 @@ fn all_four_planners_find_optimal_discrete_sequence_and_avoid_trap() {
             "{name} return {} did not beat random baseline {random_mean}",
             res.expected_return
         );
-        if name != "Mppi" {
-            assert!(
-                (res.expected_return - expected_opt_ret).abs() < 1e-3,
-                "{name} expected_return {} != {expected_opt_ret}",
-                res.expected_return
-            );
-        }
+        assert!(
+            (res.expected_return - expected_opt_ret).abs() < 1e-3,
+            "{name} expected_return {} != {expected_opt_ret}",
+            res.expected_return
+        );
         assert!(res.branches_evaluated > 0 && res.imagined_steps > 0);
     }
 
