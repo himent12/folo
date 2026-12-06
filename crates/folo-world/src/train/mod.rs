@@ -9,7 +9,12 @@ mod latent;
 mod memory;
 mod source;
 mod trainer;
+pub mod value;
 
 pub use config::{WorldOptimizerChoice, WorldTrainConfig};
 pub use latent::{CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache};
 pub use trainer::{WorldTrainSummary, WorldTrainer};
+pub use value::{
+    DEFAULT_VALUE_TARGET_EMA_DECAY, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
+    ValueHeadTrainReport, ValueHeadTrainer, compute_lambda_returns,
+};

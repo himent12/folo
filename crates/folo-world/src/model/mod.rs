@@ -7,6 +7,7 @@ pub mod dit;
 mod latent;
 mod memory;
 mod unet;
+pub mod value_head;
 
 use folo_core::{DType, Device, Tensor};
 use folo_nn::Module;
@@ -23,6 +24,13 @@ pub use dit::{
 pub use latent::LatentFlowWorldModel;
 pub use memory::SpatialMemoryCell;
 pub use unet::FlowWorldModel;
+#[cfg(not(target_arch = "wasm32"))]
+pub use value_head::inspect_world_value_head_meta;
+pub use value_head::{
+    DEFAULT_VALUE_MAX_SYMLOG, DEFAULT_VALUE_NUM_BINS, SymlogTwoHot, WORLD_VALUE_FAMILY,
+    WORLD_VALUE_FORMAT_SPEC, WORLD_VALUE_TASK, WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta,
+    world_value_task_kind,
+};
 
 /// Output of one velocity-field evaluation (`v_theta(x_t, context, t, tau, action[, memory])`).
 #[derive(Debug, Clone)]

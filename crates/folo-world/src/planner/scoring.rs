@@ -8,7 +8,7 @@
 //! asynchronously via `folo_gpu::download_many_async` and pass the decoded slices to
 //! [`TrajectoryAccumulator::accumulate_values`].
 
-use folo_core::DType;
+use folo_core::{DType, Device, Tensor};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 
@@ -42,6 +42,23 @@ pub struct BranchScoreContext<'a> {
     pub model_done_probs: &'a [f32],
 }
 
+/// Full-precision per-step scoring output returned by [`BranchScorer::score_step_f64`].
+#[derive(Debug, Clone)]
+pub struct StepScore {
+    /// Per-branch immediate step rewards in `f64` (`len == active_branches`).
+    pub rewards: Vec<f64>,
+    /// Per-branch termination probabilities in `[0.0, 1.0]` (`len == active_branches`).
+    pub done_probs: Vec<f64>,
+    /// Per-branch continuation probabilities `1 - done_prob` in `[0.0, 1.0]` (`len == active_branches`).
+    pub alive_probs: Vec<f64>,
+    /// Optional per-branch terminal contribution (`discount * value_weight * V(s_H)`) in `f64`,
+    /// accumulated at `gamma^rollout_step * S_{rollout_step + 1}`.
+    pub terminal_bonus_survival_weighted: Option<Vec<f64>>,
+    /// Optional per-branch unweighted terminal contribution (`discount * value_weight * V(s_H)`) in
+    /// `f64`, accumulated at `gamma^rollout_step`.
+    pub terminal_bonus_unweighted: Option<Vec<f64>>,
+}
+
 /// Optional custom per-step scoring hook for [`super::WorldPlanner`].
 ///
 /// Enables heuristic rewards, latent goal-distance shaping, or custom terminal detection even on
@@ -53,6 +70,53 @@ pub trait BranchScorer {
     /// Both returned vectors must have length `ctx.active_branches` and contain only finite values
     /// (`done_probs` are clamped to `[0.0, 1.0]` by the accumulator).
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)>;
+
+    /// Optional pre-flight check invoked by [`super::WorldPlanner`] before starting a rollout
+    /// search so channel, device, horizon, or discount mismatches fail fast without wasting ODE
+    /// steps.
+    fn validate_for_rollout(
+        &self,
+        _latent_channels: usize,
+        _context_len: usize,
+        _device: Device,
+        _config: &PlannerConfig,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional full-precision `f64` scoring hook used by [`TrajectoryAccumulator::accumulate_step`].
+    ///
+    /// Receives the model's full-precision `f64` `(done_probs, alive_probs)` and optional post-step
+    /// rollout `context` (`[B, C_z * L, H_z, W_z]`, already clamped when pixel `clamp_output` is
+    /// enabled). Default implementation delegates to [`Self::score_step`].
+    fn score_step_f64(
+        &mut self,
+        ctx: &BranchScoreContext<'_>,
+        _model_done_probs_f64: &[f64],
+        _model_alive_probs_f64: &[f64],
+        _post_context: Option<&Tensor>,
+    ) -> Result<StepScore> {
+        let active = ctx.active_branches;
+        let (custom_rewards, custom_dones) = self.score_step(ctx)?;
+        if custom_rewards.len() != active || custom_dones.len() != active {
+            return Err(WorldError::Invalid(format!(
+                "BranchScorer::score_step returned ({}, {}) entries, expected ({active}, {active})",
+                custom_rewards.len(),
+                custom_dones.len()
+            )));
+        }
+        let rewards: Vec<f64> = custom_rewards.into_iter().map(f64::from).collect();
+        let done_probs: Vec<f64> = custom_dones.into_iter().map(f64::from).collect();
+        let alive_probs: Vec<f64> =
+            done_probs.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
+        Ok(StepScore {
+            rewards,
+            done_probs,
+            alive_probs,
+            terminal_bonus_survival_weighted: None,
+            terminal_bonus_unweighted: None,
+        })
+    }
 }
 
 impl<F> BranchScorer for F
@@ -148,18 +212,21 @@ impl TrajectoryAccumulator {
                 done_probs.len()
             )));
         }
+        let rew_f64: Vec<f64> = rewards.iter().map(|&r| f64::from(r)).collect();
         let done_f64: Vec<f64> = done_probs.iter().map(|&d| f64::from(d)).collect();
         let alive_f64: Vec<f64> =
             done_f64.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
-        self.accumulate_f64_probs(rollout_step, rewards, &done_f64, &alive_f64)
+        self.accumulate_f64_full(rollout_step, &rew_f64, &done_f64, &alive_f64, None, None)
     }
 
-    fn accumulate_f64_probs(
+    fn accumulate_f64_full(
         &mut self,
         rollout_step: usize,
-        rewards: &[f32],
+        rewards: &[f64],
         done_probs: &[f64],
         alive_probs: &[f64],
+        terminal_bonus_survival_weighted: Option<&[f64]>,
+        terminal_bonus_unweighted: Option<&[f64]>,
     ) -> Result<()> {
         let n = self.returns.len();
         if rewards.len() != n || done_probs.len() != n || alive_probs.len() != n {
@@ -168,6 +235,22 @@ impl TrajectoryAccumulator {
                 rewards.len(),
                 done_probs.len(),
                 alive_probs.len()
+            )));
+        }
+        if let Some(tb) = terminal_bonus_survival_weighted
+            && tb.len() != n
+        {
+            return Err(WorldError::Invalid(format!(
+                "TrajectoryAccumulator: expected {n} survival-weighted terminal_bonus entries, got {}",
+                tb.len()
+            )));
+        }
+        if let Some(tb) = terminal_bonus_unweighted
+            && tb.len() != n
+        {
+            return Err(WorldError::Invalid(format!(
+                "TrajectoryAccumulator: expected {n} unweighted terminal_bonus entries, got {}",
+                tb.len()
             )));
         }
         let gamma_t = self.discount.powf(rollout_step as f64);
@@ -185,19 +268,39 @@ impl TrajectoryAccumulator {
             let d = d_raw.clamp(0.0, 1.0);
             let a = a_raw.clamp(0.0, 1.0);
             let s = self.survivals[b];
+            let next_surv = (s * a).clamp(0.0, 1.0);
             let step_val = if self.survival_weighting {
-                s * f64::from(r) - self.terminal_penalty * s * d
+                s * r - self.terminal_penalty * s * d
             } else {
-                f64::from(r) - self.terminal_penalty * d
+                r - self.terminal_penalty * d
             };
-            let next_ret = self.returns[b] + gamma_t * step_val;
+            let mut term_val = 0.0f64;
+            if let Some(tb) = terminal_bonus_survival_weighted {
+                let bonus = tb[b];
+                if !bonus.is_finite() {
+                    return Err(WorldError::Invalid(format!(
+                        "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite survival-weighted terminal bonus ({bonus})"
+                    )));
+                }
+                term_val += next_surv * bonus;
+            }
+            if let Some(tb) = terminal_bonus_unweighted {
+                let bonus = tb[b];
+                if !bonus.is_finite() {
+                    return Err(WorldError::Invalid(format!(
+                        "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite unweighted terminal bonus ({bonus})"
+                    )));
+                }
+                term_val += bonus;
+            }
+            let next_ret = self.returns[b] + gamma_t * step_val + gamma_t * term_val;
             if !next_ret.is_finite() {
                 return Err(WorldError::Invalid(format!(
                     "TrajectoryAccumulator: branch {b} step {rollout_step} return overflowed to non-finite"
                 )));
             }
             next_returns.push(next_ret);
-            next_survivals.push((s * a).clamp(0.0, 1.0));
+            next_survivals.push(next_surv);
         }
         self.returns = next_returns;
         self.survivals = next_survivals;
@@ -215,6 +318,30 @@ impl TrajectoryAccumulator {
     pub fn accumulate_step<'a>(
         &mut self,
         step: &BatchedRolloutStep,
+        active_branches: usize,
+        horizon_step: usize,
+        repeat_step: usize,
+        rollout_step: usize,
+        actions: &[Action],
+        scorer: Option<&mut (dyn BranchScorer + 'a)>,
+    ) -> Result<()> {
+        self.accumulate_step_with_context(
+            step,
+            None,
+            active_branches,
+            horizon_step,
+            repeat_step,
+            rollout_step,
+            actions,
+            scorer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_step_with_context<'a>(
+        &mut self,
+        step: &BatchedRolloutStep,
+        post_context: Option<&Tensor>,
         active_branches: usize,
         horizon_step: usize,
         repeat_step: usize,
@@ -248,21 +375,25 @@ impl TrajectoryAccumulator {
                 model_rewards: &scores.rewards,
                 model_done_probs: &model_dones_f32,
             };
-            let (custom_rewards, custom_dones) = scorer.score_step(&ctx)?;
-            if custom_rewards.len() != active_branches || custom_dones.len() != active_branches {
-                return Err(WorldError::Invalid(format!(
-                    "BranchScorer::score_step returned ({}, {}) entries, expected ({active_branches}, {active_branches})",
-                    custom_rewards.len(),
-                    custom_dones.len()
-                )));
-            }
-            self.accumulate_values(rollout_step, &custom_rewards, &custom_dones)
-        } else {
-            self.accumulate_f64_probs(
+            let scored =
+                scorer.score_step_f64(&ctx, &scores.done_probs_f64, &scores.alive_probs_f64, post_context)?;
+            self.accumulate_f64_full(
                 rollout_step,
-                &scores.rewards,
+                &scored.rewards,
+                &scored.done_probs,
+                &scored.alive_probs,
+                scored.terminal_bonus_survival_weighted.as_deref(),
+                scored.terminal_bonus_unweighted.as_deref(),
+            )
+        } else {
+            let rew_f64: Vec<f64> = scores.rewards.iter().map(|&r| f64::from(r)).collect();
+            self.accumulate_f64_full(
+                rollout_step,
+                &rew_f64,
                 &scores.done_probs_f64,
                 &scores.alive_probs_f64,
+                None,
+                None,
             )
         }
     }
@@ -464,8 +595,9 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
                 let rollout_step = h * repeat + r;
                 let step = engine.step_batch_latents(&step_actions)?;
                 imagined_steps = imagined_steps.saturating_add(chunk_len);
-                acc.accumulate_step(
+                acc.accumulate_step_with_context(
                     &step,
+                    Some(&engine.state().context),
                     chunk_len,
                     h,
                     r,

@@ -24,7 +24,11 @@
 //!   VAE decode) for real-time MPC and tree search.
 //! - [`WorldPlanner`], [`PlannerConfig`], [`PlannerKind`], [`PlanResult`]: `wasm32`-clean GPU MPC
 //!   planner suite (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`) with discounted survival-weighted
-//!   return scoring, optional custom [`BranchScorer`] hooks, and receding-horizon warm-start shifting.
+//!   return scoring, optional custom [`BranchScorer`] / [`ValueBootstrappedScorer`] hooks, and
+//!   receding-horizon warm-start shifting.
+//! - [`SymlogTwoHot`], [`WorldValueHead`], [`WorldValueHeadConfig`], and [`ValueHeadTrainer`]
+//!   (native): DreamerV3 symlog two-hot distributional value estimation, TD(λ) value training with an
+//!   EMA target network, and terminal horizon bootstrapping for MPC planning.
 //! - [`io`]: `.folo` (`TaskKind::World`) weights, F16 export, `wasm32`-safe byte loading, and bit-exact
 //!   resumable checkpoints.
 //! - [`WorldTrainer`] (native): WSD + `PC-PEMA` + AMP/`GradScaler` + truncated BPTT (`bptt_steps`)
@@ -64,15 +68,19 @@ pub use io::{
     WorldCheckpointParts, WorldResumed, export_world_f16, inspect_world_meta, load_world_weights,
     new_model_from_checkpoint_meta, resume_world_checkpoint, save_world_checkpoint, save_world_weights,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use model::inspect_world_value_head_meta;
 pub use model::{
-    AdaGnResBlock, BottleneckAttnBlock, CondEmbed, DEFAULT_DIT_MLP_RATIO, DiTBlock, DiTRewardDoneHead,
-    DiTScale, DiTWorldConfig, DiTWorldModel, FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel,
-    RewardDoneHead, SpatialMemoryCell, SwiGluFfn, VelocityOutput, WorldModel, symexp, symexp_f32, symlog,
-    symlog_f32,
+    AdaGnResBlock, BottleneckAttnBlock, CondEmbed, DEFAULT_DIT_MLP_RATIO, DEFAULT_VALUE_MAX_SYMLOG,
+    DEFAULT_VALUE_NUM_BINS, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig, DiTWorldModel,
+    FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, RewardDoneHead, SpatialMemoryCell, SwiGluFfn,
+    SymlogTwoHot, VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WORLD_VALUE_TASK, WorldModel,
+    WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta, symexp, symexp_f32, symlog, symlog_f32,
+    world_value_task_kind,
 };
 pub use planner::{
-    BranchScoreContext, BranchScorer, PlanResult, PlannerConfig, PlannerKind, TrajectoryAccumulator,
-    WorldPlanner,
+    BranchScoreContext, BranchScorer, PlanResult, PlannerConfig, PlannerKind, StepScore,
+    TrajectoryAccumulator, ValueBootstrappedScorer, WorldPlanner,
 };
 pub use rollout::{RolloutEngine, RolloutState, RolloutStep};
 pub use sampler::{
@@ -81,8 +89,9 @@ pub use sampler::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{
-    CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache, WorldOptimizerChoice,
-    WorldTrainConfig, WorldTrainSummary, WorldTrainer,
+    CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, DEFAULT_VALUE_TARGET_EMA_DECAY, LatentEpisodeCache,
+    ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainReport, ValueHeadTrainer,
+    WorldOptimizerChoice, WorldTrainConfig, WorldTrainSummary, WorldTrainer, compute_lambda_returns,
 };
 pub use vae::{
     VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WORLD_VAE_TASK, WorldVae,

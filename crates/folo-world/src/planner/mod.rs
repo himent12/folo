@@ -26,6 +26,7 @@ mod cem;
 mod exhaustive;
 mod mppi;
 mod scoring;
+mod value_bootstrap;
 
 use folo_core::rng::Rng;
 use folo_data::{
@@ -46,7 +47,8 @@ use self::cem::{CemWarmStart, plan_cem};
 use self::exhaustive::plan_exhaustive;
 use self::mppi::{MppiWarmStart, plan_mppi};
 
-pub use self::scoring::{BranchScoreContext, BranchScorer, TrajectoryAccumulator};
+pub use self::scoring::{BranchScoreContext, BranchScorer, StepScore, TrajectoryAccumulator};
+pub use self::value_bootstrap::ValueBootstrappedScorer;
 
 /// Planning algorithm executed by [`WorldPlanner`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -678,6 +680,11 @@ impl<W: WorldModel> WorldPlanner<W> {
         root_state: &BatchedRolloutState,
         scorer: Option<&mut (dyn BranchScorer + 'a)>,
     ) -> Result<PlanResult> {
+        if let Some(ref s) = scorer {
+            let model = self.engine.model();
+            let mcfg = model.config();
+            s.validate_for_rollout(mcfg.latent_channels, mcfg.context_len, model.device(), &self.config)?;
+        }
         let will_shift = self.config.warm_start && self.warm_start_pending_shift;
         let effective_step = self.effective_plan_step();
         let shifted_ws = if self.config.warm_start {
