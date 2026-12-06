@@ -47,7 +47,10 @@ fn rollout_trace(
 fn env_name_constants_preserve_compatibility_and_expose_arcade_suite() {
     assert_eq!(ENV_NAMES, ["arena", "breakout", "drive"]);
     assert_eq!(ARCADE_ENV_NAMES, ["pong", "snake", "shooter", "pacman"]);
-    assert_eq!(ALL_ENV_NAMES, ["arena", "breakout", "drive", "pong", "snake", "shooter", "pacman"]);
+    assert_eq!(
+        ALL_ENV_NAMES,
+        ["arena", "breakout", "drive", "pong", "snake", "shooter", "pacman", "fps3d", "flight3d", "racer3d"]
+    );
 
     for &name in &ALL_ENV_NAMES {
         let env = create_env(name, EnvConfig { resolution: [64, 64], ..Default::default() }).unwrap();

@@ -1,11 +1,14 @@
-//! Deterministic, IEEE-exact (zero-`libm`) synthetic world environments: core suite (`arena`, `breakout`, `drive`)
-//! and 2D arcade game suite (`pong`, `snake`, `shooter`, `pacman`).
+//! Deterministic, IEEE-exact (zero-`libm`) synthetic world environments: core suite (`arena`, `breakout`, `drive`),
+//! 2D arcade game suite (`pong`, `snake`, `shooter`, `pacman`), and 3D game suite (`fps3d`, `flight3d`, `racer3d`).
 
 pub mod arena;
 pub mod breakout;
 pub mod drive;
+pub mod flight3d;
+pub mod fps3d;
 pub mod pacman;
 pub mod pong;
+pub mod racer3d;
 pub mod shooter;
 pub mod snake;
 
@@ -21,8 +24,12 @@ pub const ENV_NAMES: [&str; 3] = ["arena", "breakout", "drive"];
 /// Built-in 2D arcade game world environment names.
 pub const ARCADE_ENV_NAMES: [&str; 4] = ["pong", "snake", "shooter", "pacman"];
 
-/// All built-in synthetic world environment names (core + 2D arcade suite).
-pub const ALL_ENV_NAMES: [&str; 7] = ["arena", "breakout", "drive", "pong", "snake", "shooter", "pacman"];
+/// Built-in 3D game world environment names.
+pub const GAME_3D_ENV_NAMES: [&str; 3] = ["fps3d", "flight3d", "racer3d"];
+
+/// All built-in synthetic world environment names (core + 2D arcade + 3D game suite).
+pub const ALL_ENV_NAMES: [&str; 10] =
+    ["arena", "breakout", "drive", "pong", "snake", "shooter", "pacman", "fps3d", "flight3d", "racer3d"];
 
 /// Shared configuration for built-in synthetic world environments.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +111,9 @@ pub fn create_env(name: &str, cfg: EnvConfig) -> Result<Box<dyn Environment>> {
         "snake" => Ok(Box::new(snake::SnakeEnv::new(cfg))),
         "shooter" => Ok(Box::new(shooter::ShooterEnv::new(cfg))),
         "pacman" => Ok(Box::new(pacman::PacmanEnv::new(cfg))),
+        "fps3d" => Ok(Box::new(fps3d::Fps3dEnv::new(cfg))),
+        "flight3d" => Ok(Box::new(flight3d::Flight3dEnv::new(cfg))),
+        "racer3d" => Ok(Box::new(racer3d::Racer3dEnv::new(cfg))),
         _ => Err(DataError::Config(format!(
             "unknown world environment {name:?}; available: {}",
             ALL_ENV_NAMES.join(", ")
@@ -154,4 +164,34 @@ pub(crate) fn entity_paint(c: [u8; 3], shade: f32) -> crate::synthetic::raster::
 #[inline]
 pub(crate) fn flat_paint(color: [f32; 3]) -> crate::synthetic::raster::Paint {
     crate::synthetic::raster::Paint { color, shade: 0.0, shadow: ([0.0, 0.0], 0.0), rim: 0.0 }
+}
+
+/// Fills an axis-aligned rectangle `[x0, y0, x1, y1]` directly in a tightly packed RGB24 byte buffer.
+pub(crate) fn fill_rect_u8(data: &mut [u8], dims: [usize; 2], rect: [usize; 4], rgb: [u8; 3]) {
+    let [w, h] = dims;
+    let x0 = rect[0].min(w);
+    let y0 = rect[1].min(h);
+    let x1 = rect[2].min(w);
+    let y1 = rect[3].min(h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for y in y0..y1 {
+        let row = &mut data[(y * w + x0) * 3..(y * w + x1) * 3];
+        for px in row.as_chunks_mut::<3>().0 {
+            *px = rgb;
+        }
+    }
+}
+
+/// Linearly interpolates two RGB24 colours using IEEE basic ops only.
+#[inline]
+pub(crate) fn lerp_rgb_u8(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    [
+        (a[0] as f32 * inv + b[0] as f32 * t).round().clamp(0.0, 255.0) as u8,
+        (a[1] as f32 * inv + b[1] as f32 * t).round().clamp(0.0, 255.0) as u8,
+        (a[2] as f32 * inv + b[2] as f32 * t).round().clamp(0.0, 255.0) as u8,
+    ]
 }

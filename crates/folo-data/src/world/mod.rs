@@ -1,6 +1,7 @@
 //! World-model data pipeline: packed `.fep` episode format, deterministic [`SequenceLoader`], IEEE-exact synthetic
-//! world environments (`arena`, `breakout`, `drive`, `pong`, `snake`, `shooter`, `pacman`), scripted policies,
-//! integrity checker, dataset statistics, episode-level splitting, tar packing, and IEEE-exact video & tracking metrics.
+//! world environments (`arena`, `breakout`, `drive`, `pong`, `snake`, `shooter`, `pacman`, `fps3d`, `flight3d`,
+//! `racer3d`), scripted policies, integrity checker, dataset statistics, episode-level splitting, tar packing, and
+//! IEEE-exact video & tracking metrics.
 
 pub mod augment;
 pub mod check;
@@ -25,7 +26,9 @@ pub use dataset::{
     EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, LoadedWorldDataset, WorldDataset,
     WorldSplitDataset, open_world,
 };
-pub use env::{ALL_ENV_NAMES, ARCADE_ENV_NAMES, ENV_NAMES, EnvConfig, Environment, create_env};
+pub use env::{
+    ALL_ENV_NAMES, ARCADE_ENV_NAMES, ENV_NAMES, EnvConfig, Environment, GAME_3D_ENV_NAMES, create_env,
+};
 pub use import::{
     ActionLogMapping, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldImportConfig,
     WorldImportReport, chunk_episode_ranges, import_episodes_jsonl, import_frames_with_log,
