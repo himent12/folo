@@ -126,6 +126,15 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
+        let (bx, _, _) = x.dims3().map_err(|_| {
+            WorldError::Invalid(format!("DiTBlock: expected [B, N, D] tokens, got {:?}", x.dims()))
+        })?;
+        let (bc, _) = cond.dims2().map_err(|_| {
+            WorldError::Invalid(format!("DiTBlock: expected [B, cond_dim] cond, got {:?}", cond.dims()))
+        })?;
+        if bx != bc {
+            return Err(WorldError::Invalid(format!("DiTBlock: batch mismatch (tokens {bx}, cond {bc})")));
+        }
         let m = self.adaln.forward(cond)?;
 
         let h_msa = self.norm1.forward(x)?;
@@ -191,6 +200,23 @@ impl DiTRewardDoneHead {
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `tokens [B, N, D]` and `cond [B, cond_dim]`.
     pub fn forward(&self, tokens: &Tensor, cond: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (bt, _, _) = tokens.dims3().map_err(|_| {
+            WorldError::Invalid(format!(
+                "DiTRewardDoneHead: expected [B, N, D] tokens, got {:?}",
+                tokens.dims()
+            ))
+        })?;
+        let (bc, _) = cond.dims2().map_err(|_| {
+            WorldError::Invalid(format!(
+                "DiTRewardDoneHead: expected [B, cond_dim] cond, got {:?}",
+                cond.dims()
+            ))
+        })?;
+        if bt != bc {
+            return Err(WorldError::Invalid(format!(
+                "DiTRewardDoneHead: batch mismatch (tokens {bt}, cond {bc})"
+            )));
+        }
         let tok_mean = tokens.mean([1], false)?;
         let target_dt = tok_mean.dtype();
         let tok_max = token_max_safe(tokens, target_dt)?;

@@ -63,7 +63,7 @@ pub(crate) fn validate_attention_score_budget(batch: usize, num_heads: usize, n_
         Some(b) if b <= MAX_DIT_ATTN_SCORE_BYTES => Ok(()),
         Some(b) => Err(WorldError::Invalid(format!(
             "DiTWorldModel: attention score tensor [{batch}, {num_heads}, {n_tokens}, {n_tokens}] ({} MiB) exceeds limit ({} MiB); increase patch_size or use a latent WorldVae",
-            b / (1024 * 1024),
+            b.div_ceil(1024 * 1024),
             MAX_DIT_ATTN_SCORE_BYTES / (1024 * 1024)
         ))),
         None => Err(WorldError::Invalid(format!(
@@ -182,6 +182,7 @@ impl FromStr for DiTScale {
 /// `max_context_noise`, `max_grid_hw`, `grad_checkpoint`, `latent_channels`, `latent_space`,
 /// `memory_channels`) alongside the DiT-specific transformer hyperparameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiTWorldConfig {
     /// Shared world-model contract configuration returned by [`crate::WorldModel::config`].
     pub base: WorldModelConfig,
@@ -338,6 +339,14 @@ impl DiTWorldConfig {
     /// parameter-budget and dense self-attention allocation limits.
     pub fn validate(&self) -> Result<()> {
         self.base.validate()?;
+        if self.base.scale != self.scale.to_world_scale() {
+            return Err(WorldError::Invalid(format!(
+                "DiTWorldConfig: base.scale ({}) does not match DiT scale {} (expected {})",
+                self.base.scale,
+                self.scale,
+                self.scale.to_world_scale()
+            )));
+        }
         if self.base.context_len > MAX_DIT_CONTEXT_LEN {
             return Err(WorldError::Invalid(format!(
                 "DiTWorldConfig: context_len must be in 1..={MAX_DIT_CONTEXT_LEN}, got {}",
@@ -439,10 +448,24 @@ impl DiTWorldConfig {
                     Some(acc)
                 }
             });
+        let mem_elems = if self.base.memory_channels > 0 {
+            let m = self.base.memory_channels;
+            let m2 = m.checked_mul(2);
+            m2.and_then(|two_m| {
+                let io_proj = d.checked_mul(m)?.checked_mul(2)?;
+                let gates = two_m.checked_mul(two_m)?.checked_mul(9)?;
+                let cand = m.checked_mul(two_m)?.checked_mul(9)?;
+                let norms_and_biases = d.checked_mul(3)?.checked_add(m.checked_mul(6)?)?;
+                io_proj.checked_add(gates)?.checked_add(cand)?.checked_add(norms_and_biases)
+            })
+        } else {
+            Some(0)
+        };
         let total_elems = patch_in_elems
             .and_then(|a| a.checked_add(blocks_elems?))
             .and_then(|a| a.checked_add(cond_elems?))
-            .and_then(|a| a.checked_add(head_elems?));
+            .and_then(|a| a.checked_add(head_elems?))
+            .and_then(|a| a.checked_add(mem_elems?));
         match total_elems {
             Some(total) if total <= MAX_DIT_PARAM_ELEMS => {}
             Some(total) => {

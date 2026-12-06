@@ -242,7 +242,20 @@ impl WorldModel for DiTWorldModel {
             None
         } else {
             let p = self.config.patch_size;
-            Some([batch, self.config.base.memory_channels, latent_hw[0] / p, latent_hw[1] / p])
+            let [h, w] = latent_hw;
+            if h < p
+                || w < p
+                || !h.is_multiple_of(p)
+                || !w.is_multiple_of(p)
+                || (h / p) > self.rope2d.max_h()
+                || (w / p) > self.rope2d.max_w()
+            {
+                // Signal invalid operating grid with a zero spatial extent so `RolloutEngine` /
+                // `BatchedRolloutEngine` reject mismatched resets early while distinguishing stateful
+                // (`Some`) from stateless (`None`) models.
+                return Some([batch, self.config.base.memory_channels, 0, 0]);
+            }
+            Some([batch, self.config.base.memory_channels, h / p, w / p])
         }
     }
 
@@ -324,7 +337,7 @@ impl WorldModel for DiTWorldModel {
         let grid = self.patch_embed.forward(&inp)?;
         let mut tokens = grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
 
-        let mid_idx = self.blocks.len() / 2;
+        let mid_idx = self.blocks.len().div_ceil(2);
         for blk in &self.blocks[..mid_idx] {
             tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, h_p, w_p, ckpt)?;
         }

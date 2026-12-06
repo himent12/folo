@@ -1,6 +1,8 @@
 //! Unit, integration, convergence, rollout, and GPU parity tests for [`DiTWorldModel`],
 //! [`LatentDiTWorldModel`], [`DiTWorldConfig`], and [`DiTScale`].
 
+mod gpu;
+
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
@@ -14,7 +16,7 @@ use folo_world::{
     SampleConfig, WorldActionConfig, WorldModel, WorldVae, WorldVaeConfig, sample_next_frame_from_noise,
 };
 
-fn f32s(t: &Tensor) -> Vec<f32> {
+pub(crate) fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
 }
 
@@ -22,7 +24,7 @@ fn bits(t: &Tensor) -> Vec<u32> {
     f32s(t).into_iter().map(f32::to_bits).collect()
 }
 
-fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+pub(crate) fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
     assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
     let g = f32s(got);
     let w = f32s(want);
@@ -40,7 +42,7 @@ fn assert_tight_dense(t: &Tensor, label: &str) {
     assert_eq!(t.with_view(|v| v.storage.len()), t.numel(), "{label}: expected tight storage");
 }
 
-fn perturb_zero_init_layers(model: &impl Module, seed: u64, std: f32) {
+pub(crate) fn perturb_zero_init_layers(model: &impl Module, seed: u64, std: f32) {
     let mut rng = Rng::seed(seed);
     let _g = no_grad();
     for (name, p) in model.named_parameters() {
@@ -54,7 +56,7 @@ fn perturb_zero_init_layers(model: &impl Module, seed: u64, std: f32) {
     }
 }
 
-fn clone_dit_model(src: &DiTWorldModel) -> DiTWorldModel {
+pub(crate) fn clone_dit_model(src: &DiTWorldModel) -> DiTWorldModel {
     let dst = DiTWorldModel::new(src.dit_config().clone(), &mut Rng::seed(999)).unwrap();
     let _g = no_grad();
     for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
@@ -63,7 +65,7 @@ fn clone_dit_model(src: &DiTWorldModel) -> DiTWorldModel {
     dst
 }
 
-fn synth_image(w: u32, h: u32, salt: u8) -> Image {
+pub(crate) fn synth_image(w: u32, h: u32, salt: u8) -> Image {
     let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
     for y in 0..h as usize {
         for x in 0..w as usize {
@@ -74,21 +76,6 @@ fn synth_image(w: u32, h: u32, salt: u8) -> Image {
         }
     }
     Image { width: w, height: h, data }
-}
-
-fn gpu() -> Option<Device> {
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU DiT test, no adapter: {e}");
-            return None;
-        }
-    };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        eprintln!("note: skipping GPU DiT test on software adapter {}", ctx.summary().name);
-        return None;
-    }
-    folo_gpu::init().ok()
 }
 
 #[test]
@@ -159,6 +146,20 @@ fn dit_config_validation_serde_and_scales() {
     assert!(huge_attn.validate().is_err());
     // Same 256×256 pixel resolution with patch_size=8 (32×32 = 1024 tokens, 16 MiB) is valid.
     assert!(huge_attn.with_patch_size(8).validate().is_ok());
+    // Mismatched `base.scale` vs `scale` must be rejected.
+    let mut bad_scale = cfg.clone();
+    bad_scale.base.scale = folo_world::WorldScale::Small;
+    assert!(bad_scale.validate().is_err());
+    // Parameter budget accounts for recurrent memory cell weights (boundary check without allocating).
+    let mem_budget_cfg = DiTWorldConfig::from_scale(
+        DiTScale::Medium,
+        [16, 16],
+        1,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_dims(8192, 2, 16)
+    .with_memory_channels(512);
+    assert!(mem_budget_cfg.validate().is_err());
 }
 
 #[test]
@@ -245,12 +246,32 @@ fn dit_all_scales_shapes_rectangular_patches_and_zero_init() {
         let want_v = c_last.mul(&keep).unwrap().sub(&x_t).unwrap().div(&denom).unwrap();
         assert_close(&out.velocity, &want_v, 1e-5, 1e-5, &format!("patch={patch_size} zero-init"));
 
-        // Passing a previous memory state works cleanly; wrong shape or stateless memory fails.
+        // Passing a previous memory state works cleanly; wrong shape or non-divisible rollout reset fails.
         let out2 = model.predict_velocity_with_memory(&x_t, &ctx, &t, &tau, &act_hist, Some(mem)).unwrap();
         assert_ne!(bits(out2.memory_out.as_ref().unwrap()), bits(mem), "memory state should evolve");
         let bad_mem = Tensor::zeros([2, 8, 1, 1]);
         assert!(model.predict_velocity_with_memory(&x_t, &ctx, &t, &tau, &act_hist, Some(&bad_mem)).is_err());
+        if patch_size > 1 {
+            assert_eq!(model.memory_shape(1, [15, 24]), Some([1, 8, 0, 0]));
+        }
     }
+
+    // Non-divisible spatial grid must fail cleanly at RolloutEngine::reset_tensor (before first step).
+    let cfg_p4 = DiTWorldConfig::from_scale(
+        DiTScale::TinyTest,
+        [16, 16],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_patch_size(4)
+    .with_memory_channels(8);
+    let mut eng_p4 = RolloutEngine::new(
+        DiTWorldModel::new(cfg_p4, &mut Rng::seed(19)).unwrap(),
+        SampleConfig::new(OdeSolver::Euler, 1),
+        19,
+    )
+    .unwrap();
+    assert!(eng_p4.reset_tensor(Tensor::zeros([1, 6, 15, 24]), Some(19)).is_err());
 }
 
 #[test]
@@ -575,188 +596,6 @@ fn dit_rollout_batched_crn_parity_and_latent_codec() {
     assert_eq!(lat_step.raw_latents.dims(), &[2, 4, 8, 8]);
     let full_step = batched_lat.step_batch(&[Action::Discrete(1), Action::Discrete(3)]).unwrap();
     assert_eq!(full_step.frames.as_ref().unwrap().dims(), &[2, 3, 32, 32]);
-}
-
-#[test]
-fn dit_gpu_parity_and_forward_plans_run_many() {
-    let Some(dev) = gpu() else { return };
-    let mut rng = Rng::seed(2027);
-    let cfg = DiTWorldConfig::from_scale(
-        DiTScale::TinyTest,
-        [16, 16],
-        2,
-        WorldActionConfig::Discrete { num_actions: 5 },
-    )
-    .with_patch_size(2)
-    .with_reward_done(true)
-    .with_memory_channels(8);
-
-    let cpu_model = DiTWorldModel::new(cfg.clone(), &mut Rng::seed(12)).unwrap();
-    perturb_zero_init_layers(&cpu_model, 73, 0.1);
-
-    let mut gpu_model = clone_dit_model(&cpu_model);
-    gpu_model.to_device(dev).unwrap();
-
-    // 1. Forward & backward parity on GPU vs CPU (including reward, done, and recurrent memory).
-    let x_cpu = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).requires_grad_();
-    let ctx_cpu = Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng);
-    let t_cpu = Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap();
-    let tau_cpu = Tensor::from_slice(&[0.0f32, 0.25], [2]).unwrap();
-    let act_cpu = Tensor::from_slice(&[1u32, 3, 2, 4], [2, 2]).unwrap();
-    let mem_cpu = Tensor::randn([2, 8, 8, 8], 0.0, 0.3, &mut rng);
-
-    let x_gpu = x_cpu.detach().to_device(dev).unwrap().requires_grad_();
-    let ctx_gpu = ctx_cpu.to_device(dev).unwrap();
-    let t_gpu = t_cpu.to_device(dev).unwrap();
-    let tau_gpu = tau_cpu.to_device(dev).unwrap();
-    let act_gpu = act_cpu.to_device(dev).unwrap();
-    let mem_gpu = mem_cpu.to_device(dev).unwrap();
-
-    let y_cpu = cpu_model
-        .predict_velocity_with_memory(&x_cpu, &ctx_cpu, &t_cpu, &tau_cpu, &act_cpu, Some(&mem_cpu))
-        .unwrap();
-    let y_gpu = gpu_model
-        .predict_velocity_with_memory(&x_gpu, &ctx_gpu, &t_gpu, &tau_gpu, &act_gpu, Some(&mem_gpu))
-        .unwrap();
-    assert_close(&y_gpu.velocity, &y_cpu.velocity, 3e-3, 3e-3, "gpu dit velocity");
-    assert_close(
-        y_gpu.reward.as_ref().unwrap(),
-        y_cpu.reward.as_ref().unwrap(),
-        3e-3,
-        3e-3,
-        "gpu dit reward",
-    );
-    assert_close(
-        y_gpu.done_logits.as_ref().unwrap(),
-        y_cpu.done_logits.as_ref().unwrap(),
-        3e-3,
-        3e-3,
-        "gpu dit done_logits",
-    );
-    assert_close(
-        y_gpu.memory_out.as_ref().unwrap(),
-        y_cpu.memory_out.as_ref().unwrap(),
-        3e-3,
-        3e-3,
-        "gpu dit memory_out",
-    );
-
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
-    let rew_cpu = Tensor::from_slice(&[1.0f32, -0.5], [2]).unwrap();
-    let done_cpu = Tensor::from_slice(&[0u8, 1], [2]).unwrap();
-    let rew_gpu = rew_cpu.to_device(dev).unwrap();
-    let done_gpu = done_cpu.to_device(dev).unwrap();
-
-    let l_cpu = obj
-        .compute_loss(
-            &cpu_model,
-            &x_cpu.detach(),
-            &ctx_cpu,
-            &act_cpu,
-            Some(&rew_cpu),
-            Some(&done_cpu),
-            &mut Rng::seed(33),
-        )
-        .unwrap();
-    let l_gpu = obj
-        .compute_loss(
-            &gpu_model,
-            &x_gpu.detach(),
-            &ctx_gpu,
-            &act_gpu,
-            Some(&rew_gpu),
-            Some(&done_gpu),
-            &mut Rng::seed(33),
-        )
-        .unwrap();
-    assert!(
-        (l_gpu.total_value - l_cpu.total_value).abs() < 3e-3,
-        "gpu dit loss parity: gpu={}, cpu={}",
-        l_gpu.total_value,
-        l_cpu.total_value
-    );
-    let g_cpu = l_cpu.total.backward().unwrap();
-    let g_gpu = l_gpu.total.backward().unwrap();
-    for ((name, pc), (_, pg)) in cpu_model.named_parameters().into_iter().zip(gpu_model.named_parameters()) {
-        assert_close(
-            g_gpu.get(&pg).unwrap(),
-            g_cpu.get(&pc).unwrap(),
-            8e-3,
-            8e-3,
-            &format!("gpu dit grad {name}"),
-        );
-    }
-
-    // 2. RolloutEngine GPU-vs-CPU parity AND ForwardPlans::run_many replays >= 1.
-    let init_ctx = Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng);
-    let mut cpu_eng = RolloutEngine::new(cpu_model, SampleConfig::new(OdeSolver::Midpoint, 2), 555).unwrap();
-    let mut gpu_eng = RolloutEngine::new(gpu_model, SampleConfig::new(OdeSolver::Midpoint, 2), 555).unwrap();
-    cpu_eng.reset_tensor(init_ctx.clone(), Some(555)).unwrap();
-    gpu_eng.reset_tensor(init_ctx, Some(555)).unwrap();
-
-    let actions = [Action::Discrete(1), Action::Discrete(2), Action::Discrete(3), Action::Discrete(0)];
-    for (i, a) in actions.iter().enumerate() {
-        let sc = cpu_eng.step(a).unwrap();
-        let sg = gpu_eng.step(a).unwrap();
-        assert_close(&sg.frame, &sc.frame, 5e-3, 5e-3, &format!("gpu dit midpoint step {i}"));
-    }
-    assert!(
-        gpu_eng.plan_replays() >= 1,
-        "expected ForwardPlans::run_many replay on DiT RolloutEngine (replays={}, refusal={:?})",
-        gpu_eng.plan_replays(),
-        gpu_eng.plan_refusal()
-    );
-
-    // 3. BatchedRolloutEngine ForwardPlans::run_many replay on GPU.
-    let mut gpu_batched_model = DiTWorldModel::new(cfg, &mut Rng::seed(12)).unwrap();
-    perturb_zero_init_layers(&gpu_batched_model, 73, 0.1);
-    gpu_batched_model.to_device(dev).unwrap();
-    let mut batched_eng =
-        BatchedRolloutEngine::new(gpu_batched_model, SampleConfig::new(OdeSolver::Euler, 2), 2, 77).unwrap();
-    let frames = vec![synth_image(16, 16, 5), synth_image(16, 16, 6)];
-    batched_eng.reset_broadcast(&frames, &[Action::Discrete(0)], Some(77)).unwrap();
-    for _ in 0..3 {
-        let _ = batched_eng.step_batch(&[Action::Discrete(1), Action::Discrete(4)]).unwrap();
-    }
-    assert!(
-        batched_eng.plan_replays() >= 1,
-        "expected ForwardPlans::run_many replay on DiT BatchedRolloutEngine (replays={}, refusal={:?})",
-        batched_eng.plan_replays(),
-        batched_eng.plan_refusal()
-    );
-
-    // 4. Depth-1 recurrent F16 rollout replay on GPU (`ForwardPlans::run_many` + F16 weights).
-    let cfg_d1 = DiTWorldConfig::from_scale(
-        DiTScale::TinyTest,
-        [16, 16],
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_patch_size(2)
-    .with_dims(64, 1, 4)
-    .with_memory_channels(8)
-    .with_reward_done(true);
-    let mut gpu_f16 = DiTWorldModel::new(cfg_d1, &mut Rng::seed(81)).unwrap();
-    perturb_zero_init_layers(&gpu_f16, 82, 0.08);
-    gpu_f16.to_dtype(DType::F16).unwrap();
-    gpu_f16.to_device(dev).unwrap();
-    let mut eng_f16 = RolloutEngine::new(gpu_f16, SampleConfig::new(OdeSolver::Euler, 2), 83).unwrap();
-    eng_f16.reset_frames(&[synth_image(16, 16, 1), synth_image(16, 16, 2)], Some(83)).unwrap();
-    for a in [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2)] {
-        let step = eng_f16.step(&a).unwrap();
-        assert!(f32s(&step.frame).iter().all(|v| v.is_finite()));
-    }
-    assert!(
-        eng_f16.plan_replays() >= 1,
-        "expected ForwardPlans::run_many replay on depth-1 F16 DiT (replays={}, refusal={:?})",
-        eng_f16.plan_replays(),
-        eng_f16.plan_refusal()
-    );
 }
 
 #[test]
