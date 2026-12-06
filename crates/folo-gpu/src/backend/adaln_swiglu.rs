@@ -367,6 +367,9 @@ impl GpuBackend {
         self.check_fits(&gate, op)?;
         self.check_fits(&up, op)?;
         self.check_fits(&grad, op)?;
+        if self.ctx.caps().max_storage_buffers < 5 {
+            return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
+        }
         let dims = gate.shape().dims();
         let (outer, h) = if dims.is_empty() {
             (1, 1)

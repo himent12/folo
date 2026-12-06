@@ -259,6 +259,12 @@ pub fn swiglu_backward(
     for opt in [dgate, dup].into_iter().flatten() {
         check_storage_buf(opt, total, dtype, op)?;
     }
+    if ctx.caps().max_storage_buffers < 5 {
+        return Err(GpuError::Limit(format!(
+            "{op}: requires 5 storage buffers, adapter supports {}",
+            ctx.caps().max_storage_buffers
+        )));
+    }
     if total == 0 || (dgate.is_none() && dup.is_none()) {
         return Ok(());
     }
