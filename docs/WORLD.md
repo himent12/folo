@@ -51,10 +51,18 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
 - **Spatial codec boundary (`SpatialCodec`, `WorldVae`, `LatentFlowWorldModel`):** `PixelIdentityCodec`
   maps RGB pixels `[0, 1]` ↔ `[-1, 1]` (`latent_channels = 3`, `spatial_downsample = 1`), while
   `WorldVae` implements a compact ResNet-style convolutional VAE (`4×` or `8×` spatial downsampling,
-  arbitrary `latent_channels`, runtime `latent_scale`, smooth `(tanh(x) + 1) / 2` `[0, 1]` RGB output)
-  satisfying the same `SpatialCodec` trait with zero host uploads and full `ForwardPlans::run_many` +
-  `wasm32` support. `WorldVaeTrainer` trains `WorldVae` with optional RAM episode caching (`cache_ram` via
-  `WorldRamCache`), per-epoch progress callbacks (`WorldVaeEpochEvent`), and deterministic post-training
+  arbitrary `latent_channels`, runtime `latent_scale`, selectable decoder 2× upsampling via
+  `VaeUpsample::{Nearest, PixelShuffle}` with `Nearest` default and `PixelShuffle` using
+  `Conv3x3(in_ch -> 4 * out_ch) -> pixel_shuffle(2)` + `VaeResBlock`, smooth `(tanh(x) + 1) / 2` `[0, 1]`
+  RGB output) satisfying the same `SpatialCodec` trait with zero host uploads and full
+  `ForwardPlans::run_many` + `wasm32` support. `WorldVaeTrainer` trains `WorldVae` with a composite `F32`
+  objective (`VaeLossConfig`: Charbonnier L1 `1.0`, MSE `1.0`, spatial-gradient `0.5`, differentiable
+  valid-window `5×5`/`3×3` patch `1 - SSIM` `0.25`, 2nd-order `d2x`/`d2y` Charbonnier Laplacian `0.25`,
+  and KL `1e-5`; legacy configs omitting `loss` or the new weights deserialise `ssim_weight = 0.0` and
+  `laplacian_weight = 0.0`), linear KL warmup (`kl_warmup_epochs = 2`, legacy serde `0`, with fixed-KL
+  fallback checkpoint ranking when no validation split is attached), `PC-PEMA` (`use_ema`), optional `f16`
+  AMP + `GradScaler` (`amp`), optional RAM episode caching (`cache_ram` via `WorldRamCache`), per-epoch
+  progress callbacks (`WorldVaeEpochEvent`), and deterministic post-training
   `latent_scale = (1.0 / std(mu)).clamp(0.05, 20.0)` calibration (`calibrate_latent_scale`, default `true`)
   so saved `.folo` weights produce unit-std latents matching Rectified Flow's `z0 ~ N(0, I)`. `FlowWorldModel` accepts arbitrary `WorldModelConfig::latent_channels` (default `3`,
   omitted on serialisation when `== 3` for byte-compatibility) and `WorldModelConfig::latent_space` (default
@@ -306,8 +314,10 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
   WebGPU/CPU execution.
 - Standalone `WorldVae` weights use `folo.task = "world-vae"`, `folo.arch = "folo-world-vae-d<ds>c<cz>"`,
   and `folo.config` (`WorldVaeMeta`) carrying `"family": "folo-world-vae"`, `"spec": 1`, and `vae`
-  (`WorldVaeConfig`), with `wasm32`-clean `write_world_vae_to_bytes` / `load_world_vae_from_bytes` plus
-  native `save_world_vae`, `load_world_vae`, `inspect_world_vae_meta`, and `export_world_vae_f16`.
+  (`WorldVaeConfig`, including optional `"upsample": "pixel_shuffle"` omitted when `Nearest` for
+  byte-identical v1 `.folo` headers and validated against `dec.up.{i}.up_conv.weight` shapes on load),
+  with `wasm32`-clean `write_world_vae_to_bytes` / `load_world_vae_from_bytes` plus native `save_world_vae`,
+  `load_world_vae`, `inspect_world_vae_meta`, and `export_world_vae_f16`.
 
 ## Evaluation (`WorldEvaluator` & `folo-bench`)
 
@@ -395,8 +405,22 @@ into one `ForwardPlans::run_many` command list):
 | F16 2-step Midpoint | `ForwardPlans` | **7.404** | **135.1** | 30/30 |
 
 Training the same `WorldVae` (`d8c8`, `base_channels = 32`) for 16 epochs on synthetic 256×256 `arena`
-frames via `WorldVaeTrainer` on RTX 4080 SUPER completes in **16.87 s**, reducing composite loss
-`0.2491 -> 0.0294` and reaching **25.08 dB train / 24.96 dB validation reconstruction PSNR**.
+frames via `WorldVaeTrainer` on RTX 4080 SUPER completes in **16.87 s** (unloaded, legacy L1+MSE+grad
+loss), reducing composite loss `0.2491 -> 0.0294` and reaching **25.08 dB train / 24.96 dB validation
+reconstruction PSNR**. With the SOTA `VaeLossConfig` defaults (`ssim_weight = 0.25`,
+`laplacian_weight = 0.25`) and `kl_warmup_epochs = 2`, the same 16-epoch `arena` 256×256 run improves
+reconstruction quality to **25.42 dB train / 25.31 dB best val PSNR** (`loss 0.3702 -> 0.0405`).
+Paired back-to-back in `cargo bench -p folo-world --bench latent_rollout` (RTX 4080 SUPER, shared-GPU
+load; `d8c8`, `base_channels = 32`):
+
+- **256×256 1-step Euler `ForwardPlans::run_many` rollout (F32):** `Nearest` (`1,879,315` VAE params)
+  `6.500 ms/step` (`153.9 FPS`, `30/30` replays) vs `PixelShuffle` (`2,782,067` VAE params)
+  `6.176 ms/step` (`161.9 FPS`, `30/30` replays).
+- **256×256 standalone `WorldVae::decode` (`B = 1`):** F32 `Nearest` `31.00 ms` vs `PixelShuffle`
+  `29.60 ms`; F16 `Nearest` `26.54 ms` vs `PixelShuffle` `27.29 ms` (`+2.8%`).
+- **256×256 forward + loss + backward train step (`B = 8`, shared-GPU load):** `Nearest` + legacy loss
+  `1353.05 ms/step`, `Nearest` + SOTA SSIM/Laplacian loss `1869.22 ms/step`, `PixelShuffle` + SOTA loss
+  `1608.52 ms/step` (F32) / `1629.10 ms/step` (AMP).
 
 ### Recurrent spatial memory overhead (`memory_channels = 64`)
 

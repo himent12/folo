@@ -5,7 +5,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Upsample};
 
-use super::config::WorldVaeConfig;
+use super::config::{VaeUpsample, WorldVaeConfig};
 use crate::codec::SpatialCodec;
 use crate::error::{Result, WorldError};
 use crate::model::match_dtype;
@@ -67,26 +67,51 @@ impl Module for VaeResBlock {
     }
 }
 
-/// 2× nearest-neighbour upsampling followed by a [`VaeResBlock`].
+/// Internal 2× spatial upsampling operator inside [`VaeUpBlock`].
+enum VaeUpOp {
+    Nearest(Upsample),
+    PixelShuffle(Conv2d),
+}
+
+/// 2× spatial upsampling (nearest-neighbour or learned sub-pixel `PixelShuffle`) followed by a
+/// [`VaeResBlock`].
 struct VaeUpBlock {
-    up: Upsample,
+    up: VaeUpOp,
     res: VaeResBlock,
 }
 
 impl VaeUpBlock {
-    fn new(in_ch: usize, out_ch: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
-        let res = VaeResBlock::new(in_ch, out_ch, 1, groups, rng)?;
-        Ok(Self { up: Upsample::nearest(2), res })
+    fn new(in_ch: usize, out_ch: usize, groups: usize, upsample: VaeUpsample, rng: &mut Rng) -> Result<Self> {
+        match upsample {
+            VaeUpsample::Nearest => {
+                let res = VaeResBlock::new(in_ch, out_ch, 1, groups, rng)?;
+                Ok(Self { up: VaeUpOp::Nearest(Upsample::nearest(2)), res })
+            }
+            VaeUpsample::PixelShuffle => {
+                let expand_ch = out_ch.checked_mul(4).ok_or_else(|| {
+                    WorldError::Invalid("VaeUpBlock: PixelShuffle channel count overflow".into())
+                })?;
+                let conv = Conv2d::try_new(Conv2dConfig::new(in_ch, expand_ch, 3).padding(1), rng)?;
+                let res = VaeResBlock::new(out_ch, out_ch, 1, groups, rng)?;
+                Ok(Self { up: VaeUpOp::PixelShuffle(conv), res })
+            }
+        }
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let up = self.up.forward(x)?;
+        let up = match &self.up {
+            VaeUpOp::Nearest(u) => u.forward(x)?,
+            VaeUpOp::PixelShuffle(conv) => conv.forward(x)?.pixel_shuffle(2)?,
+        };
         self.res.forward(&up)
     }
 }
 
 impl Module for VaeUpBlock {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        if let VaeUpOp::PixelShuffle(conv) = &self.up {
+            f("up_conv", conv);
+        }
         f("res", &self.res);
     }
 }
@@ -94,7 +119,7 @@ impl Module for VaeUpBlock {
 /// Native compact ResNet-style convolutional VAE implementing [`Module`] and [`SpatialCodec`].
 ///
 /// - **Encoder:** `Conv3x3(3 -> base) -> N stride-2 VaeResBlocks -> mid VaeResBlock -> GroupNorm -> GELU -> Conv3x3(mid -> 2 * C_z)`.
-/// - **Decoder:** `Conv3x3(C_z -> mid) -> mid VaeResBlock -> N Upsample(2)+VaeResBlocks -> GroupNorm -> GELU -> Conv3x3(base -> 3) -> (tanh(x) + 1) / 2`.
+/// - **Decoder:** `Conv3x3(C_z -> mid) -> mid VaeResBlock -> N (Nearest or PixelShuffle 2×)+VaeResBlocks -> GroupNorm -> GELU -> Conv3x3(base -> 3) -> (tanh(x) + 1) / 2`.
 ///
 /// Both [`SpatialCodec::encode`] and [`SpatialCodec::decode`] are deterministic, perform zero host
 /// uploads, compile cleanly to `wasm32-unknown-unknown`, and record cleanly inside
@@ -136,7 +161,7 @@ impl WorldVae {
         let dec_mid = VaeResBlock::new(mid_ch, mid_ch, 1, groups, rng)?;
         let mut dec_up = Vec::with_capacity(stages.len() - 1);
         for pair in stages.windows(2).rev() {
-            dec_up.push(VaeUpBlock::new(pair[1], pair[0], groups, rng)?);
+            dec_up.push(VaeUpBlock::new(pair[1], pair[0], groups, config.upsample, rng)?);
         }
         let dec_norm = GroupNorm::new(groups.min(base_ch), base_ch)?;
         let dec_out = Conv2d::try_new(Conv2dConfig::new(base_ch, 3, 3).padding(1), rng)?;

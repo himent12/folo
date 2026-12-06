@@ -1,6 +1,7 @@
 //! Unit & integration tests for [`WorldVae`], [`VaeLoss`], `.folo` VAE IO, [`WorldVaeTrainer`],
 //! [`LatentFlowWorldModel`], and CPU/GPU latent [`RolloutEngine`] parity + `ForwardPlans::run_many`.
 
+mod sota;
 mod trainer;
 
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use folo_world::{
     save_world_weights, world_vae_task_kind, write_world_vae_to_bytes, write_world_weights_to_bytes,
 };
 
-fn gpu() -> Option<Device> {
+pub(crate) fn gpu() -> Option<Device> {
     let ctx = match folo_gpu::GpuContext::shared() {
         Ok(c) => c,
         Err(e) => {
@@ -46,7 +47,7 @@ pub(crate) fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
 }
 
-fn bits(t: &Tensor) -> Vec<u32> {
+pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
     f32s(t).into_iter().map(f32::to_bits).collect()
 }
 
@@ -57,7 +58,7 @@ pub(crate) fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
         .collect()
 }
 
-fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+pub(crate) fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
     assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
     let g = f32s(got);
     let w = f32s(want);
