@@ -266,13 +266,19 @@ trap cleanup EXIT
 trap 'exit 143' TERM INT
 
 # Arm local deadline watchdog early so setup stalls or disconnects interrupt foreground commands and run cleanup.
+# Ignore TERM inside the watchdog and skip $BASHPID so it never terminates itself before signaling $$.
 (
+  trap '' TERM
   sleep {watchdog_s}
   log "deadline reached"
-  pkill -TERM -P $$ 2>/dev/null || true
   kill -TERM $$ 2>/dev/null || true
+  for p in $(pgrep -P $$ 2>/dev/null || true); do
+    [ "$p" != "$BASHPID" ] && kill -TERM "$p" 2>/dev/null || true
+  done
   sleep 5
-  pkill -KILL -P $$ 2>/dev/null || true
+  for p in $(pgrep -P $$ 2>/dev/null || true); do
+    [ "$p" != "$BASHPID" ] && kill -KILL "$p" 2>/dev/null || true
+  done
   kill -KILL $$ 2>/dev/null || true
 ) &
 WATCHDOG_PID=$!

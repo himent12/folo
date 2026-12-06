@@ -17,13 +17,25 @@ use serde_json::json;
 
 use super::common::{Http, wait_async};
 
-/// Serves a real FOLO worker whose `/api/world/runs/*/events` SSE route alternates `502 Bad Gateway` and
-/// buffered empty `200 OK` responses (mimicking proxies like Cloudflare Quick Tunnels that reject or buffer
-/// SSE) while all REST routes work normally.
+#[derive(Clone, Copy)]
+enum SseProxyMode {
+    BadGateway,
+    EmptyStream,
+}
+
+/// Serves a real FOLO worker whose `/api/world/runs/*/events` SSE route either fails with `502 Bad Gateway`
+/// or immediately returns an empty `200 OK` `text/event-stream` (mimicking proxies like Cloudflare Quick
+/// Tunnels that reject or buffer SSE) while all REST routes work normally.
 async fn start_no_sse_worker(
     store: Arc<dyn Store>,
-) -> (String, Arc<Mutex<HashMap<String, usize>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)
-{
+    mode: SseProxyMode,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<Mutex<HashMap<String, usize>>>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let png_hits = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
     let sse_calls = Arc::new(AtomicUsize::new(0));
     let hits_for_mw = Arc::clone(&png_hits);
@@ -35,11 +47,14 @@ async fn start_no_sse_worker(
         async move {
             let p = req.uri().path().to_string();
             if p.starts_with("/api/world/runs/") && p.ends_with("/events") {
-                if calls.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
-                    return (StatusCode::BAD_GATEWAY, "sse unsupported").into_response();
-                }
-                return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/event-stream")], "")
-                    .into_response();
+                calls.fetch_add(1, Ordering::SeqCst);
+                return match mode {
+                    SseProxyMode::BadGateway => (StatusCode::BAD_GATEWAY, "sse unsupported").into_response(),
+                    SseProxyMode::EmptyStream => {
+                        (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/event-stream")], "")
+                            .into_response()
+                    }
+                };
             }
             if p.starts_with("/api/world/runs/") && p.ends_with(".png") {
                 *hits.lock().unwrap().entry(p).or_insert(0) += 1;
@@ -59,20 +74,20 @@ async fn start_no_sse_worker(
             .await;
         let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     });
-    (format!("http://{addr}"), png_hits, stop_tx, handle)
+    (format!("http://{addr}"), sse_calls, png_hits, stop_tx, handle)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
-    let worker_dir = TestDir::new("world-cloud-nosse-worker");
+async fn run_sse_fallback_case(tag: &str, mode: SseProxyMode) {
+    let worker_dir = TestDir::new(&format!("world-cloud-{tag}-worker"));
     let worker_store: Arc<dyn Store> =
         Arc::new(RealStore::open(worker_dir.to_path_buf()).device("cpu").tiny_world_scale(true));
-    let (worker_url, png_hits, worker_stop, worker_task) = start_no_sse_worker(worker_store).await;
+    let (worker_url, sse_calls, png_hits, worker_stop, worker_task) =
+        start_no_sse_worker(worker_store, mode).await;
 
-    let ctrl_dir = TestDir::new("world-cloud-nosse-ctrl");
+    let ctrl_dir = TestDir::new(&format!("world-cloud-{tag}-ctrl"));
     let tuning = Tuning {
-        poll: Duration::from_millis(50),
-        poll_max: Duration::from_millis(200),
+        poll: Duration::from_millis(120),
+        poll_max: Duration::from_millis(250),
         remote_boot_timeout: Duration::from_secs(15),
         lost_grace: Duration::from_secs(5),
         require_gpu: false,
@@ -88,7 +103,7 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
             "/api/cloud/connections",
             json!({
                 "provider": "remote",
-                "name": "colab-nosse",
+                "name": format!("colab-{tag}"),
                 "values": { "url": worker_url, "token": "" }
             }),
         )
@@ -97,7 +112,7 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
         .created(
             "/api/world/datasets/synthetic",
             json!({
-                "name": "nosse-arena",
+                "name": format!("{tag}-arena"),
                 "env": "arena",
                 "episodes": 3,
                 "steps": 5,
@@ -109,12 +124,13 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
         .await;
     let offers: serde_json::Value = c.get(&format!("/api/cloud/connections/{}/offers", conn.id)).await;
     let offer_id = offers["offers"][0]["id"].as_str().expect("remote worker offers at least one device");
+    let started = std::time::Instant::now();
     let run: WorldRun = c
         .created(
             "/api/world/runs",
             json!({
                 "dataset_id": ds.id,
-                "name": "nosse-world-run",
+                "name": format!("{tag}-world-run"),
                 "epochs": 1,
                 "batch": 4,
                 "imgsz": 32,
@@ -132,11 +148,17 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
             .then_some(cur)
     })
     .await;
+    let elapsed = started.elapsed();
     assert_eq!(done.status, RunStatus::Completed, "run failed: {:?}", done.error);
     assert!(done.model_id.is_some(), "expected downloaded model_id");
     assert!(ctrl_dir.join("world/runs").join(&run.id).join("weights/best.folo").is_file());
     let metrics: WorldRunMetrics = c.get(&format!("/api/world/runs/{}/metrics", run.id)).await;
     assert!(!metrics.epochs.is_empty(), "REST fallback must mirror epoch metrics");
+    let sse_n = sse_calls.load(Ordering::SeqCst);
+    assert!(sse_n >= 1, "expected at least one SSE attempt");
+    // Ensure immediate empty SSE EOF is paced by `t.poll` (120 ms) rather than spinning tightly.
+    let max_expected = (elapsed.as_millis() / 60).max(5) as usize + 10;
+    assert!(sse_n <= max_expected, "SSE polling spun without pacing: {sse_n} calls in {elapsed:?}");
     {
         let hits = png_hits.lock().unwrap();
         assert!(!hits.is_empty(), "expected at least one world sample filmstrip PNG to be fetched");
@@ -148,4 +170,10 @@ async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_sse() {
     let _ = worker_stop.send(());
     let _ = worker_task.await;
     tokio::task::spawn_blocking(move || ctrl_store.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_world_run_completes_via_rest_polling_when_proxy_rejects_or_buffers_sse() {
+    run_sse_fallback_case("502", SseProxyMode::BadGateway).await;
+    run_sse_fallback_case("eof", SseProxyMode::EmptyStream).await;
 }

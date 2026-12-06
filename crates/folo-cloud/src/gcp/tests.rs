@@ -225,6 +225,30 @@ fn guest_failed_attribute_reports_stopped_and_op_poll_429_stays_unavailable() {
 }
 
 #[test]
+fn guest_attributes_reads_are_paced_under_rate_limit() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(
+            200,
+            r#"{"name":"folo-run-paced","status":"RUNNING","networkInterfaces":[{"accessConfigs":[{"natIP":"34.1.2.3"}]}]}"#,
+        ),
+        Answer::empty(404), // 1st getGuestAttributes
+        Answer::json(
+            200,
+            r#"{"name":"folo-run-paced","status":"RUNNING","networkInterfaces":[{"accessConfigs":[{"natIP":"34.1.2.3"}]}]}"#,
+        ),
+        // No second getGuestAttributes answer provided: the second state() must reuse the cached Starting state.
+    ]);
+    let mut gcp = Gcp::with_urls(f.base(), f.url("/token"));
+    gcp.guest_attr_interval = Duration::from_secs(7);
+    let v = adc_values("my-proj", None);
+    assert_eq!(gcp.state(&v, "folo-run-paced").unwrap(), InstanceState::Starting);
+    assert_eq!(gcp.state(&v, "folo-run-paced").unwrap(), InstanceState::Starting);
+    let ga_reqs = f.requests().into_iter().filter(|r| r.path.contains("getGuestAttributes")).count();
+    assert_eq!(ga_reqs, 1, "expected Guest Attributes read to be paced across back-to-back state() polls");
+}
+
+#[test]
 fn async_operation_failures_map_capacity_and_keep_failed_deletes_retryable() {
     let f = Fixture::serve(vec![
         oauth_ok(),

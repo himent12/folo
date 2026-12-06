@@ -1,6 +1,7 @@
 //! [`Gcp`] as a [`Provider`]: check project/zone, list GPU offers, ensure firewall, launch/poll/find/delete GCE VMs.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use folo_api::{CloudOffer, CloudProvider};
 use serde_json::json;
@@ -9,9 +10,9 @@ use super::offers::parse_offer;
 use super::{
     AccessConfig, COMPUTE_SCOPE, CreateInstance, DEFAULT_ZONE, Disk, DiskInit, FIREWALL_NAME,
     GUEST_ATTR_CERT_KEY, GUEST_ATTR_FAILED_KEY, GUEST_ATTR_NAMESPACE, GceDuration, GceOperation, Gcp,
-    GuestAccelerator, GuestAttributes, IMAGE_ENV, Instance, InstanceList, LABEL_NAME, MAX_OP_POLLS,
-    METADATA_TOKEN_KEY, Metadata, MetadataItem, NetworkInterface, PROJECT_FIELD, Scheduling, Tags,
-    WORKER_TAG, ZONE_FIELD, bootstrap_script, gce_name,
+    GuestAccelerator, GuestAttributes, GuestState, IMAGE_ENV, Instance, InstanceList, LABEL_NAME,
+    MAX_OP_POLLS, METADATA_TOKEN_KEY, Metadata, MetadataItem, NetworkInterface, PROJECT_FIELD, Scheduling,
+    Tags, WORKER_TAG, ZONE_FIELD, bootstrap_script, gce_name,
 };
 use crate::bootstrap;
 use crate::google_auth::{CREDENTIALS_FIELD, Credentials, STATIC_TOKEN_NOTE};
@@ -259,6 +260,7 @@ impl Provider for Gcp {
     fn terminate(&self, values: &Values, provider_ref: &str) -> Result<()> {
         let (project, zone, creds) = self.parse_connection(values)?;
         check_vm_name(provider_ref)?;
+        self.guest_attr_cache.lock().unwrap().remove(&format!("{project}/{zone}/{provider_ref}"));
         let token = self.token(&creds)?;
         let url = format!("{}/projects/{project}/zones/{zone}/instances/{provider_ref}", self.compute_base);
         let reply = self.api.delete_with_headers(&url, &token, &[], &creds.secrets())?;
@@ -277,12 +279,6 @@ impl Provider for Gcp {
         }
         Ok(())
     }
-}
-
-enum GuestState {
-    Starting,
-    Ready(String),
-    Failed,
 }
 
 impl Gcp {
@@ -434,31 +430,50 @@ impl Gcp {
         zone: &str,
         name: &str,
     ) -> Result<GuestState> {
+        let cache_key = format!("{project}/{zone}/{name}");
+        if !self.guest_attr_interval.is_zero() {
+            let guard = self.guest_attr_cache.lock().unwrap();
+            if let Some((at, cached)) = guard.get(&cache_key)
+                && at.elapsed() < self.guest_attr_interval
+            {
+                return Ok(cached.clone());
+            }
+        }
         let url = format!(
             "{}/projects/{project}/zones/{zone}/instances/{name}/getGuestAttributes?queryPath={GUEST_ATTR_NAMESPACE}/",
             self.compute_base
         );
         let reply = self.api.get_with_headers(&url, token, &[], &creds.secrets())?;
-        if reply.status == 404 {
-            return Ok(GuestState::Starting);
-        }
-        if !reply.is_success() {
+        let state = if reply.status == 404 {
+            GuestState::Starting
+        } else if !reply.is_success() {
             return Err(self.failure(&reply, creds));
+        } else {
+            let attrs: GuestAttributes = reply.json()?;
+            let items: Vec<_> = attrs.query_value.into_iter().flat_map(|q| q.items).collect();
+            if items.iter().any(|i| i.key == GUEST_ATTR_FAILED_KEY && !i.value.trim().is_empty()) {
+                GuestState::Failed
+            } else {
+                let cert = items
+                    .into_iter()
+                    .find(|i| i.key == GUEST_ATTR_CERT_KEY)
+                    .map(|i| i.value)
+                    .filter(|pem| pem.contains("BEGIN CERTIFICATE"));
+                match cert {
+                    Some(pem) => GuestState::Ready(pem),
+                    None => GuestState::Starting,
+                }
+            }
+        };
+        if !self.guest_attr_interval.is_zero() {
+            let mut guard = self.guest_attr_cache.lock().unwrap();
+            if guard.len() >= 64 {
+                let min_iv = self.guest_attr_interval;
+                guard.retain(|_, (at, _)| at.elapsed() < min_iv);
+            }
+            guard.insert(cache_key, (Instant::now(), state.clone()));
         }
-        let attrs: GuestAttributes = reply.json()?;
-        let items: Vec<_> = attrs.query_value.into_iter().flat_map(|q| q.items).collect();
-        if items.iter().any(|i| i.key == GUEST_ATTR_FAILED_KEY && !i.value.trim().is_empty()) {
-            return Ok(GuestState::Failed);
-        }
-        let cert = items
-            .into_iter()
-            .find(|i| i.key == GUEST_ATTR_CERT_KEY)
-            .map(|i| i.value)
-            .filter(|pem| pem.contains("BEGIN CERTIFICATE"));
-        Ok(match cert {
-            Some(pem) => GuestState::Ready(pem),
-            None => GuestState::Starting,
-        })
+        Ok(state)
     }
 }
 

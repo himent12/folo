@@ -7,8 +7,9 @@ mod provider;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +46,16 @@ pub(crate) const GUEST_ATTR_CERT_KEY: &str = "tls-cert";
 pub(crate) const GUEST_ATTR_FAILED_KEY: &str = "worker-failed";
 
 const DEFAULT_OP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Google documents a 10 queries/minute/VM limit on `getGuestAttributes`; pacing at 7 s keeps reads <= ~8/min.
+const DEFAULT_GUEST_ATTR_INTERVAL: Duration = Duration::from_secs(7);
 pub(crate) const MAX_OP_POLLS: u32 = 90;
+
+#[derive(Clone, Debug)]
+pub(crate) enum GuestState {
+    Starting,
+    Ready(String),
+    Failed,
+}
 
 /// Google Cloud Compute Engine provider (`id: "gcp"`).
 #[derive(Clone)]
@@ -54,6 +64,8 @@ pub struct Gcp {
     pub(crate) compute_base: String,
     pub(crate) token_url_override: Option<String>,
     pub(crate) op_poll_interval: Duration,
+    pub(crate) guest_attr_interval: Duration,
+    pub(crate) guest_attr_cache: Arc<Mutex<HashMap<String, (Instant, GuestState)>>>,
     pub(crate) check_download: bool,
     pub(crate) tokens: Arc<TokenCache>,
 }
@@ -78,6 +90,8 @@ impl Gcp {
             compute_base: COMPUTE_BASE_URL.into(),
             token_url_override: None,
             op_poll_interval: DEFAULT_OP_POLL_INTERVAL,
+            guest_attr_interval: DEFAULT_GUEST_ATTR_INTERVAL,
+            guest_attr_cache: Arc::new(Mutex::new(HashMap::new())),
             check_download: true,
             tokens: Arc::new(TokenCache::default()),
         }
@@ -91,6 +105,8 @@ impl Gcp {
             compute_base: compute_base.into().trim_end_matches('/').into(),
             token_url_override: Some(token_url.into()),
             op_poll_interval: Duration::from_millis(5),
+            guest_attr_interval: Duration::ZERO,
+            guest_attr_cache: Arc::new(Mutex::new(HashMap::new())),
             check_download: false,
             tokens: Arc::new(TokenCache::default()),
         }
