@@ -17,7 +17,9 @@ use super::layer_norm::{
     LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, check_eps, check_param_buf, check_storage_buf,
     check_u32_span,
 };
-use super::{WGSL_LANE_SUM, prod, reduce, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn};
+use super::{
+    WGSL_LANE_SUM, prod, reduce, strided, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -346,7 +348,7 @@ pub fn group_norm_backward_typed(
     }
     if total == 0 {
         for opt in [dweight, dbias].into_iter().flatten() {
-            ctx.clear(opt, DType::F32.bytes(c));
+            strided::fill_words(ctx, opt, c, 0, 0)?;
         }
         return Ok(());
     }

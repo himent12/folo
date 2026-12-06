@@ -13,7 +13,8 @@
 //!    `dbias`, with split-K when `outer` is large and column tiles are few, finishing via `reduce::reduce_as`.
 
 use super::{
-    WGSL_LANE_SUM, check_buf, prod, reduce, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
+    WGSL_LANE_SUM, check_buf, prod, reduce, strided, use_subgroups, vec_prelude_for, wg256_entry,
+    wg256_reduce_sum_fn,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -519,8 +520,10 @@ fn norm_backward_impl(
         check_storage_buf(opt, d, DType::F32, op)?;
     }
     if outer == 0 || d == 0 {
-        for opt in [dweight, dbias].into_iter().flatten() {
-            ctx.clear(opt, DType::F32.bytes(d));
+        if d > 0 {
+            for opt in [dweight, dbias].into_iter().flatten() {
+                strided::fill_words(ctx, opt, d, 0, 0)?;
+            }
         }
         return Ok(());
     }

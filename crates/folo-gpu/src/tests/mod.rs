@@ -75,6 +75,13 @@ pub(crate) fn register_private_dev(ordinal: usize) -> Option<(GpuContext, folo_c
     Some((ctx, d))
 }
 
+/// Registers a fresh private GPU context on a centrally allocated ordinal (`>= 32`), avoiding collisions
+/// with hardcoded test ordinals across parallel test modules.
+pub(crate) fn alloc_private_dev() -> Option<(GpuContext, folo_core::Device)> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(32);
+    register_private_dev(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 pub(crate) fn try_register_private_dev(ordinal: usize) -> Option<(GpuContext, folo_core::Device)> {
     let (ctx, d) = (try_private_ctx()?, folo_core::Device::Gpu(ordinal));
     crate::register(ctx.clone(), d).unwrap();

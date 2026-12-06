@@ -28,11 +28,9 @@ fn load_w(g_base_c: u32, unit: u32, hw_or_hwu: u32) -> vec4<f32> {
 }
 
 fn gn_dx(d: vec4<f32>, rstd_s: f32, scale: f32) -> E {
-    if (scale != 1.0) {
-        let sh = select(-64i, 64i, scale > 1.0);
-        return OUT(ldexp(d * rstd_s, vec4<i32>(sh)));
-    }
-    return OUT(rstd_s * d);
+    if (scale == ldexp(1.0, 64i)) { return OUT(ldexp(d * rstd_s, vec4<i32>(64i))); }
+    if (scale == ldexp(1.0, -64i)) { return OUT(ldexp(d * rstd_s, vec4<i32>(-64i))); }
+    return OUT((d * rstd_s) * scale);
 }
 
 fn gn_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {

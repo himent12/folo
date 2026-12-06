@@ -3,7 +3,7 @@
 use folo_core::{DType, Tensor};
 
 use super::fixtures::{assert_close_t, check, check_one, dev, f16_round, force_no_subgroups, randn};
-use crate::tests::{register_private_dev, trace_with};
+use crate::tests::{alloc_private_dev, trace_with};
 
 #[test]
 fn group_norm_matches_cpu_all_paths() {
@@ -451,11 +451,56 @@ fn group_norm_edge_cases_and_validation() {
             .is_err()
         );
     }
+    // Raw STORAGE-only buffers (without COPY_DST) work for empty-batch backward (`n == 0`) on both GroupNorm and LayerNorm.
+    {
+        let storage_only = |size: u64| {
+            ctx.device().unwrap().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("storage_only"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let dw_ro = storage_only(16);
+        let db_ro = storage_only(16);
+        crate::kernels::group_norm::group_norm_backward_typed(
+            &ctx,
+            ok_f32.raw(),
+            ok_f32.raw(),
+            None,
+            ok_f32.raw(),
+            Some(ok_f32.raw()),
+            Some(&dw_ro),
+            Some(&db_ro),
+            0,
+            4,
+            4,
+            2,
+            crate::DType::F32,
+        )
+        .unwrap();
+        crate::kernels::layer_norm::layer_norm_backward_typed(
+            &ctx,
+            ok_f32.raw(),
+            ok_f32.raw(),
+            None,
+            ok_f32.raw(),
+            ok_f32.raw(),
+            ok_f32.raw(),
+            Some(&dw_ro),
+            Some(&db_ro),
+            0,
+            4,
+            crate::DType::F32,
+        )
+        .unwrap();
+        ctx.sync().unwrap();
+    }
 }
 
 #[test]
 fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
-    let Some((ctx, dev)) = register_private_dev(16) else { return };
+    let Some((ctx, dev)) = alloc_private_dev() else { return };
     if !ctx.caps().shader_f16 {
         eprintln!("note: skipping f16 group_norm AMP test, adapter has no shader-f16");
         return;

@@ -243,25 +243,7 @@ pub(super) fn index_at_fn(idx64: bool) -> &'static str {
     }
 }
 
-pub(super) use super::FN_F16_ENCODE;
-
-/// Exact integer binary16 bits -> f32 bits (matches `half::f16::to_f32`), shared by `cast_any` and `cast_f16_vec4`.
-pub(super) const FN_F16_DECODE: &str = r#"
-fn f16tof32_bits(h: u32) -> u32 {
-  let sgn = (h & 0x8000u) << 16u;
-  let a = h & 0x7fffu;
-  if (a == 0u) { return sgn; }
-  if (a >= 0x7c00u) {
-    if (a == 0x7c00u) { return sgn | 0x7f800000u; }
-    return sgn | 0x7fc00000u | ((a & 0x3ffu) << 13u);
-  }
-  if (a < 0x0400u) {
-    let sh = countLeadingZeros(a) - 21u;
-    return sgn | ((113u - sh) << 23u) | (((a << sh) & 0x3ffu) << 13u);
-  }
-  return sgn | ((a << 13u) + 0x38000000u);
-}
-"#;
+pub(super) use super::{FN_F16_DECODE, FN_F16_ENCODE};
 
 /// Appends the 4-byte, 8-byte, or sub-word packed `Y[t]` write body for `gen_move` (`is_move = true`)
 /// and `gen_cast` (`is_move = false`).
@@ -615,7 +597,7 @@ pub fn fill_words(ctx: &GpuContext, dst: &wgpu::Buffer, words: usize, p0: u32, p
     if words == 0 {
         return Ok(());
     }
-    if p0 == 0 && p1 == 0 {
+    if p0 == 0 && p1 == 0 && dst.usage().contains(wgpu::BufferUsages::COPY_DST) {
         ctx.clear(dst, words as u64 * 4);
         return Ok(());
     }

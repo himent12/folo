@@ -178,31 +178,66 @@ fn f16bits_u32(b: u32) -> u32 {
     };
 }
 
+/// Exact integer binary16 bits -> f32 bits (`half::f16::to_f32`), shared by `strided` and [`vec_prelude_f16`].
+macro_rules! f16_decode_wgsl {
+    () => {
+        "
+fn f16tof32_bits(h: u32) -> u32 {
+  let sgn = (h & 0x8000u) << 16u;
+  let a = h & 0x7fffu;
+  if (a == 0u) { return sgn; }
+  if (a >= 0x7c00u) {
+    if (a == 0x7c00u) { return sgn | 0x7f800000u; }
+    return sgn | 0x7fc00000u | ((a & 0x3ffu) << 13u);
+  }
+  if (a < 0x0400u) {
+    let sh = countLeadingZeros(a) - 21u;
+    return sgn | ((113u - sh) << 23u) | (((a << sh) & 0x3ffu) << 13u);
+  }
+  return sgn | ((a << 13u) + 0x38000000u);
+}
+"
+    };
+}
+
 /// Exact integer IEEE-754 RNE f32-bits -> binary16 bits (`half` crate NaN encoding).
 pub(crate) const FN_F16_ENCODE: &str = f16_encode_wgsl!();
 
-/// [`vec_prelude`] for elements stored as f16 (`E` is `f16` or `vec4<f16>`; `V4` widens to f32, `OUT` encodes
-/// with exact IEEE-754 RNE so values with `|x| >= 65520.0` always produce `±Inf` for AMP overflow detection).
+/// Exact integer binary16 bits -> f32 bits (matches `half::f16::to_f32`).
+pub(crate) const FN_F16_DECODE: &str = f16_decode_wgsl!();
+
+/// [`vec_prelude`] for elements stored as f16 (`E` is `f16` for scalar or packed `vec2<u32>` for `VEC4`;
+/// `V4` widens to f32, `OUT` encodes with exact IEEE-754 RNE bits so `|x| >= 65520.0` always stores `±Inf`
+/// on every backend including DX12 without `unpack2x16float` or finite-math clamping).
 pub(crate) fn vec_prelude_f16(vec: bool) -> &'static str {
     if vec {
         concat!(
             f16_encode_wgsl!(),
-            "alias E = vec4<f16>;\nconst VEC: bool = true;\n\
-             fn V4(x: E) -> vec4<f32> { return vec4<f32>(x); }\n\
+            f16_decode_wgsl!(),
+            "alias E = vec2<u32>;\nconst VEC: bool = true;\n\
+             fn V4(x: E) -> vec4<f32> {\n\
+               return vec4<f32>(\n\
+                 bitcast<f32>(f16tof32_bits(x.x & 0xffffu)),\n\
+                 bitcast<f32>(f16tof32_bits(x.x >> 16u)),\n\
+                 bitcast<f32>(f16tof32_bits(x.y & 0xffffu)),\n\
+                 bitcast<f32>(f16tof32_bits(x.y >> 16u))\n\
+               );\n\
+             }\n\
              fn OUT(v: vec4<f32>) -> E {\n\
                let bx = bitcast<vec4<u32>>(v);\n\
-               return vec4<f16>(vec4<f32>(\n\
-                 unpack2x16float(f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u)),\n\
-                 unpack2x16float(f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u))\n\
-               ));\n\
+               return vec2<u32>(\n\
+                 f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u),\n\
+                 f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u)\n\
+               );\n\
              }\n"
         )
     } else {
         concat!(
             f16_encode_wgsl!(),
+            f16_decode_wgsl!(),
             "alias E = f16;\nconst VEC: bool = false;\n\
              fn V4(x: E) -> vec4<f32> { return vec4<f32>(f32(x)); }\n\
-             fn OUT(v: vec4<f32>) -> E { return f16(unpack2x16float(f16bits_u32(bitcast<u32>(v.x))).x); }\n"
+             fn OUT(v: vec4<f32>) -> E { return f16(bitcast<f32>(f16tof32_bits(f16bits_u32(bitcast<u32>(v.x))))); }\n"
         )
     }
 }
