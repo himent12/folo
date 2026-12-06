@@ -4,8 +4,8 @@
 [`folo-vision`](../folo-vision/README.md) on top of `folo-core`, `folo-nn`, `folo-gpu`, `folo-data`, and `folo-api`.
 It has zero dependencies on `folo-vision`, `folo-bench`, `folo-server`, `tokio`, or any external ML framework, and its
 inference stack (`SpatialCodec`, `WorldVae`, `WorldModel`, `FlowWorldModel`, `LatentFlowWorldModel`, `DiTWorldModel`,
-`LatentDiTWorldModel`, `OdeSolver`, `RolloutEngine`, `BatchedRolloutEngine`, and byte-based `.folo` loading) compiles
-cleanly to `wasm32-unknown-unknown`.
+`LatentDiTWorldModel`, `OdeSolver`, `RolloutEngine`, `BatchedRolloutEngine`, `WorldPlanner`, and byte-based `.folo`
+loading) compiles cleanly to `wasm32-unknown-unknown`.
 
 See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectified Flow math, training recipe, `.folo`
 `TaskKind::World` schema, and measured RTX 4080 SUPER rollout speeds.
@@ -24,6 +24,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `src/sampler.rs` | `OdeSolver` (`Euler`, `Midpoint`, `Heun`), `TimeSchedule` (`Uniform`, `Shifted(f32)`, `Cosine`), `SampleConfig` (`cfg_rescale`, `deterministic_init`), zero-upload device-resident `sample_next_frame` / `sample_next_frame_from_noise` (`*_with_memory` variants advancing recurrent memory once per environment step) |
 | `src/rollout.rs` | `RolloutState` (including optional device-resident `memory`), `RolloutStep`, `RolloutEngine<W>` with O(1) counterfactual branching and `folo_gpu::ForwardPlans::run_many` replay |
 | `src/batched_rollout/` | `wasm32`-clean `mod.rs` (`BatchedRolloutEngine<W>`, `BatchedNoiseMode`), `state.rs` (`BatchedRolloutState`, `BatchedRolloutStep`), and `helpers.rs` for parallel `B`-branch MPC & counterfactual planning (`reset_broadcast`, `reset_from_rollout_state`, `select_branches`, `step_batch`, and VAE-skipping `step_batch_latents` + `decode_latents`) |
+| `src/planner/` | `wasm32`-clean GPU MPC planner suite: `mod.rs` (`WorldPlanner<W>`, `PlannerConfig`, `PlannerKind`, `PlanResult`), `scoring.rs` (`TrajectoryAccumulator`, `BranchScorer`, survival-weighted discounted return scoring & chunked latent rollout evaluation), `exhaustive.rs`, `beam.rs` (on-device `select_branches` pruning), `cem.rs`, and `mppi.rs` |
 | `src/io.rs` | `WORLD_FORMAT_SPEC`, `WorldWeightsMeta`, `wasm32`-safe `load_world_weights_from_bytes`, plus native save/load/F16 export and resumable checkpoints |
 | `src/train/` | Native-only (`#[cfg(not(target_arch = "wasm32"))]`) `config.rs` (`WorldTrainConfig` with `bptt_steps`, `terminal_oversample`, `self_forcing_prob`, `cache_ram`, `augment`, `WorldOptimizerChoice`), `batch.rs` (pixel/latent batch unpacking & single-step Self-Forcing context substitution), `latent.rs` (`LatentEpisodeCache`, `CachedLatentEpisode`, and deterministic latent sequence batching), `source.rs` (pixel `SequenceLoader` + `WorldRamCache` and latent batch source dispatch), `memory.rs` (truncated BPTT multi-step unroll & per-lane BPTT Self-Forcing), `trainer.rs` (`WorldTrainer` for pixel-space & pre-encoded latent-space training with WSD + `PC-PEMA` + AMP/`GradScaler` + RAM frame caching + sequence augmentation + terminal oversampling + Self-Forcing + BPTT + `WorldEvent` + stop flag) |
 | `src/eval/` | `mod.rs` (`MAX_EVAL_PSNR_DB`, `WorldEvalConfig`, `WorldEvalResult`, `WorldEvaluator` facade), `env.rs` (built-in environment rollouts & counterfactual probes), `dataset.rs` (held-out `WorldDataset` rollouts, transition validation & terminal-aligned probe windows), `accum.rs` (`HorizonAccum`, `RewardDoneAccum`, `StepTimer` & metric helpers) |
@@ -37,9 +38,11 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `tests/gpu.rs` | GPU vs CPU forward/backward & rollout parity, AMP training step, and `ForwardPlans::run_many` multi-step ODE replay |
 | `tests/vae/` | `main.rs`, `trainer.rs`, `sota.rs`: `WorldVae` config/shapes/gradients/`.folo` IO, `VaeUpsample::PixelShuffle` & header validation, SSIM + Laplacian loss finite-diff/flat/NaN checks, CPU `WorldVaeTrainer` convergence, KL warmup + fixed-KL ranking, `latent_scale` calibration, epoch events, `cache_ram` parity, cancellation, `LatentFlowWorldModel` unclamped latent sampling & fork determinism, and GPU latent rollout parity + AMP + `ForwardPlans::run_many` at 64×64 & 256×256 |
 | `tests/batched_rollout/` | `main.rs` & `gpu.rs`: CPU & GPU parity of `BatchedRolloutEngine` vs `B` independent `RolloutEngine` streams (discrete/continuous, stateless/recurrent memory, pixel/`LatentFlowWorldModel`), `step_batch_latents` + `decode_latents_with_config`, O(1) fork/restore & `select_branches`, `rewards`/`done_probs` stability & schema/overflow validation, autocast-safe `reset_broadcast`, tight `branch_state` replays, and `B=1, L=1` / `F16` GPU `ForwardPlans::run_many` replay |
+| `tests/planner/` | `main.rs` & `edge_cases.rs`: config validation, exact survival-weighted return math, discrete & continuous convergence vs random baseline for all 4 planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), chunked vs in-place `select_branches` CRN parity, determinism & warm-start shifting, custom `BranchScorer` + `action_repeat`, MPPI multimodal honesty, transactional error recovery, `f64` ranking & overflow guards, padding-lane isolation, noise-sensitive CRN invariance, and real `FlowWorldModel`/`LatentFlowWorldModel` CPU + GPU `ForwardPlans` end-to-end tests |
 | `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (stateless & `memory_channels = 64`; 1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
 | `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE reconstruction PSNR |
 | `benches/batched_rollout.rs` | GPU batched MPC rollout benchmark comparing `BatchedRolloutEngine` (`B = 16`) vs `16×` sequential `RolloutEngine` (`B = 1`) at 64×64 pixel-space and 256×256 latent-space (decoded & latents-only) |
+| `benches/planner.rs` | GPU MPC decision-latency benchmark (`ms/decision`, `Hz`, `ForwardPlans` replays) for `BeamSearch`, `CEM`, and `MPPI` over `folo-world-n` at 64×64 pixel-space and 256×256 latent-space (latents-only) |
 
 ## Tests and benchmarks
 
@@ -49,10 +52,11 @@ cargo check --target wasm32-unknown-unknown -p folo-world
 cargo bench -p folo-world --bench rollout
 cargo bench -p folo-world --bench latent_rollout
 cargo bench -p folo-world --bench batched_rollout
+cargo bench -p folo-world --bench planner
 cargo run --release -p folo-world --example world-arena
 ```
 
-`tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
+`tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/planner/`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading

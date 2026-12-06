@@ -22,6 +22,9 @@
 //! - [`BatchedRolloutEngine`] & [`BatchedRolloutState`]: parallel batched autoregressive rollouts across
 //!   `B` counterfactual trajectories in one GPU pass (with optional latent-only planning steps skipping
 //!   VAE decode) for real-time MPC and tree search.
+//! - [`WorldPlanner`], [`PlannerConfig`], [`PlannerKind`], [`PlanResult`]: `wasm32`-clean GPU MPC
+//!   planner suite (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`) with discounted survival-weighted
+//!   return scoring, optional custom [`BranchScorer`] hooks, and receding-horizon warm-start shifting.
 //! - [`io`]: `.folo` (`TaskKind::World`) weights, F16 export, `wasm32`-safe byte loading, and bit-exact
 //!   resumable checkpoints.
 //! - [`WorldTrainer`] (native): WSD + `PC-PEMA` + AMP/`GradScaler` + truncated BPTT (`bptt_steps`)
@@ -36,6 +39,7 @@ pub mod eval;
 pub mod flow;
 pub mod io;
 pub mod model;
+pub mod planner;
 pub mod rollout;
 pub mod sampler;
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,6 +69,10 @@ pub use model::{
     DiTScale, DiTWorldConfig, DiTWorldModel, FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel,
     RewardDoneHead, SpatialMemoryCell, SwiGluFfn, VelocityOutput, WorldModel, symexp, symexp_f32, symlog,
     symlog_f32,
+};
+pub use planner::{
+    BranchScoreContext, BranchScorer, PlanResult, PlannerConfig, PlannerKind, TrajectoryAccumulator,
+    WorldPlanner,
 };
 pub use rollout::{RolloutEngine, RolloutState, RolloutStep};
 pub use sampler::{
