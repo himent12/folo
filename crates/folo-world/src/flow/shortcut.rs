@@ -98,8 +98,10 @@ pub(super) fn compute_shortcut_predictions<W: WorldModel + ?Sized>(
     let act_sc = slice_b(action_in)?;
 
     let (t_sc, x_t_sc) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
-        let max_t = (1.0f32 - 2.0 * dt).max(0.0);
-        let t_sc = if max_t <= 1e-6 {
+        // Keep `t_mid = t_sc + dt <= 0.95` so small `dt < 0.05` never enters the models'
+        // `max(1 - t, 0.05)` denominator floor, while matching `1 - 2 * dt` for all `dt >= 0.05`.
+        let max_t = (1.0f32 - 2.0 * dt).min(0.95 - dt).max(0.0);
+        let t_sc = if max_t == 0.0 {
             Tensor::zeros_with([k], DType::F32, device)?
         } else {
             Tensor::rand_uniform_on([k], 0.0, max_t, DType::F32, device, rng)?

@@ -168,7 +168,7 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
    - Optional Rectified-Flow Self-Consistency / Shortcut distillation (`shortcut_consistency_weight`,
      default `0.0` disabled; `shortcut_dt` in `(0.0, 0.5]`, default `0.25`; `shortcut_batch_fraction`
      in `(0.0, 1.0]`, default `0.25`): on a deterministic leading sub-batch slice (`ceil(B * fraction)`),
-     samples `t_sc ~ U[0, 1 - 2 * dt)` (or exact `0.0` when `dt == 0.5`) on device, runs two detached
+     samples `t_sc ~ U[0, min(1 - 2 * dt, 0.95 - dt))` (or exact `0.0` when `dt == 0.5`) on device, runs two detached
      `no_grad()` half-steps of size `dt` through the teacher (EMA shadow model when available, else the
      current model detached) to form the straight-line chord target `v_target = 0.5 * (v_1 + v_2)`, and
      minimises `mean((v_pred - v_target)^2)` on the differentiable student pass — straightening ODE

@@ -35,8 +35,9 @@ pub struct FlowLoss {
     pub total_value: f32,
 }
 
-/// On-device scalar loss tensors produced by [`FlowObjective::compute_loss_tensors_with_memory`],
-/// allowing multi-step BPTT unrolls to defer host readback until after the full unroll completes.
+/// On-device scalar loss tensors produced by
+/// [`FlowObjective::compute_loss_tensors_with_memory_and_teacher`], allowing multi-step BPTT
+/// unrolls to defer host readback until after the full unroll completes.
 #[derive(Debug, Clone)]
 pub(crate) struct FlowLossTensors {
     pub(crate) total: Tensor,
@@ -47,7 +48,8 @@ pub(crate) struct FlowLossTensors {
 }
 
 impl FlowLossTensors {
-    /// Download `[velocity, reward, done, shortcut, total]` in a single packed GPU->CPU transfer.
+    /// Download `[velocity, reward, done, shortcut, total]` in a single packed GPU->CPU transfer,
+    /// avoiding extra GPU allocations when `shortcut` is absent.
     pub(crate) fn download_scalars(&self, device: Device) -> Result<[f32; 5]> {
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
             let zero = || Tensor::zeros_with([1], DType::F32, device);
@@ -60,15 +62,18 @@ impl FlowLossTensors {
                 Some(d) => d.detach().reshape([1])?,
                 None => zero()?,
             };
-            let sc = match &self.shortcut {
-                Some(s) => s.detach().reshape([1])?,
-                None => zero()?,
-            };
             let tot = self.total.detach().reshape([1])?;
-            let packed = Tensor::cat(&[vel, rew, done, sc, tot], 0)?;
+            let packed = match &self.shortcut {
+                Some(s) => Tensor::cat(&[vel, rew, done, s.detach().reshape([1])?, tot], 0)?,
+                None => Tensor::cat(&[vel, rew, done, tot], 0)?,
+            };
             Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
-        Ok([vals[0], vals[1], vals[2], vals[3], vals[4]])
+        if self.shortcut.is_some() {
+            Ok([vals[0], vals[1], vals[2], vals[3], vals[4]])
+        } else {
+            Ok([vals[0], vals[1], vals[2], 0.0, vals[3]])
+        }
     }
 }
 

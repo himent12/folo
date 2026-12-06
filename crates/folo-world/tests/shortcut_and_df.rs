@@ -323,17 +323,29 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
         batch: usize,
         grad_enabled: bool,
         t_vals: Vec<f32>,
+        x_vals: Vec<f32>,
     }
 
-    /// Curved velocity field: `v(x, t) = param + curve * t`.
-    /// Because `v` varies linearly with `t`, a 2-step Euler trajectory from `t` with step `dt`
-    /// has average velocity `param + curve * (t + 0.5 * dt)`, which differs from the 1-step Euler
-    /// velocity `param + curve * t` by `0.5 * curve * dt`.
+    /// Curved & optionally state-dependent velocity field: `v(x, t) = param + state_gain * x + curve * t`.
     struct CurvedFlowSpy {
         cfg: WorldModelConfig,
         param: Tensor,
+        state_gain: f32,
         curve: f32,
         calls: Mutex<Vec<CallInfo>>,
+    }
+
+    impl CurvedFlowSpy {
+        fn new(cfg: &WorldModelConfig, param: f32, state_gain: f32, curve: f32, grad: bool) -> Self {
+            let p = Tensor::from_slice(&[param], [1, 1, 1, 1]).unwrap();
+            Self {
+                cfg: cfg.clone(),
+                param: if grad { p.requires_grad_() } else { p },
+                state_gain,
+                curve,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl Module for CurvedFlowSpy {
@@ -359,11 +371,16 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
                 batch: b,
                 grad_enabled: is_grad_enabled(),
                 t_vals: t.detach().to_vec::<f32>()?,
+                x_vals: x_t.detach().to_vec::<f32>()?,
             });
-            let p = self.param.broadcast_to([b, c, h, w])?;
-            let t4 = t.reshape([b, 1, 1, 1])?.broadcast_to([b, c, h, w])?;
-            let velocity =
-                if self.curve == 0.0 { p.contiguous()? } else { p.add(&t4.mul_scalar(self.curve)?)? };
+            let mut velocity = self.param.broadcast_to([b, c, h, w])?.contiguous()?;
+            if self.state_gain != 0.0 {
+                velocity = velocity.add(&x_t.mul_scalar(self.state_gain)?)?;
+            }
+            if self.curve != 0.0 {
+                let t4 = t.reshape([b, 1, 1, 1])?.broadcast_to([b, c, h, w])?;
+                velocity = velocity.add(&t4.mul_scalar(self.curve)?)?;
+            }
             Ok(VelocityOutput { velocity, reward: None, done_logits: None, memory_out: None })
         }
     }
@@ -381,18 +398,8 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
 
     // 1. Straight-line flow (curve == 0.0, student == teacher) gives exact zero shortcut loss,
     //    teacher runs strictly under no_grad, and sub-batch fraction slices B=4 -> k=1.
-    let straight_student = CurvedFlowSpy {
-        cfg: cfg.clone(),
-        param: Tensor::from_slice(&[0.75f32], [1, 1, 1, 1]).unwrap().requires_grad_(),
-        curve: 0.0,
-        calls: Mutex::new(Vec::new()),
-    };
-    let straight_teacher = CurvedFlowSpy {
-        cfg: cfg.clone(),
-        param: Tensor::from_slice(&[0.75f32], [1, 1, 1, 1]).unwrap().requires_grad_(),
-        curve: 0.0,
-        calls: Mutex::new(Vec::new()),
-    };
+    let straight_student = CurvedFlowSpy::new(&cfg, 0.75, 0.0, 0.0, true);
+    let straight_teacher = CurvedFlowSpy::new(&cfg, 0.75, 0.0, 0.0, true);
     let obj_sub = FlowObjective::new(
         FlowObjectiveConfig {
             context_noise_prob: 0.0,
@@ -438,6 +445,51 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
     assert!(grads.get(&straight_student.param).is_some(), "student must receive gradients");
     assert!(grads.get(&straight_teacher.param).is_none(), "detached teacher must receive zero gradients");
 
+    // 1b. State-dependent teacher verifies `x_mid = x_t + dt * v_1` and exact chord target
+    //     `v_target = 0.5 * (v_1 + v_2)` (catches any broken midpoint update), and small `dt = 0.01`
+    //     respects the `t_mid <= 0.95` cap.
+    let state_spy = CurvedFlowSpy::new(&cfg, 0.4, 1.5, 0.0, true);
+    let obj_state = FlowObjective::new(
+        FlowObjectiveConfig {
+            context_noise_prob: 0.0,
+            cfg_drop_prob: 0.0,
+            x1_loss_weighting: false,
+            l1_loss_weight: 0.0,
+            edge_loss_weight: 0.0,
+            ..Default::default()
+        }
+        .with_shortcut_consistency(1.0, 0.25, 0.5),
+    )
+    .unwrap();
+    let fl_state =
+        obj_state.compute_loss(&state_spy, &x1, &ctx, &act, None, None, &mut Rng::seed(3)).unwrap();
+    let st_calls = state_spy.calls.lock().unwrap().clone();
+    // [1]=teacher1(x_t), [2]=teacher2(x_mid = x_t + 0.25 * (0.4 + 1.5 * x_t)).
+    let mut expected_sc_mse = 0.0f64;
+    for (&xt, &xm) in st_calls[1].x_vals.iter().zip(st_calls[2].x_vals.iter()) {
+        let v1 = 0.4f32 + 1.5 * xt;
+        let expected_xm = xt + 0.25 * v1;
+        assert!((xm - expected_xm).abs() < 1e-5, "teacher step 2 x_mid {xm} != x_t + dt*v_1 {expected_xm}");
+        let v2 = 0.4f32 + 1.5 * expected_xm;
+        let v_tgt = 0.5 * (v1 + v2);
+        let diff = (v1 - v_tgt) as f64;
+        expected_sc_mse += diff * diff;
+    }
+    expected_sc_mse /= st_calls[1].x_vals.len() as f64;
+    assert!(
+        (fl_state.shortcut as f64 - expected_sc_mse).abs() < 1e-4,
+        "state-dependent shortcut MSE {} != expected {expected_sc_mse}",
+        fl_state.shortcut
+    );
+    let small_dt_spy = CurvedFlowSpy::new(&cfg, 0.4, 0.0, 0.0, true);
+    let obj_small_dt =
+        FlowObjective::new(obj_state.config().clone().with_shortcut_consistency(1.0, 0.01, 1.0)).unwrap();
+    let _ = obj_small_dt.compute_loss(&small_dt_spy, &x1, &ctx, &act, None, None, &mut Rng::seed(4)).unwrap();
+    assert!(
+        small_dt_spy.calls.lock().unwrap()[2].t_vals.iter().all(|&tm| tm <= 0.95 + 1e-6),
+        "small dt = 0.01 must cap t_mid <= 0.95"
+    );
+
     // 2. Finite-difference gradient check with self-teacher (teacher = None) proving teacher path is
     //    strictly detached: d(shortcut_loss)/d(param) == 2 * (v_pred - v_target_detached) == -curve * dt
     //    for dt = 0.5 (t_sc = 0.0, t_mid = 0.5, v_1 = p, v_2 = p + 0.5*curve, v_target = p + 0.25*curve,
@@ -445,12 +497,7 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
     //    If teacher were NOT detached, `v_pred - v_target` would cancel `p` and yield gradient 0.0!
     let curve = 2.0f32;
     let p_val = 0.3f32;
-    let self_spy = CurvedFlowSpy {
-        cfg: cfg.clone(),
-        param: Tensor::from_slice(&[p_val], [1, 1, 1, 1]).unwrap().requires_grad_(),
-        curve,
-        calls: Mutex::new(Vec::new()),
-    };
+    let self_spy = CurvedFlowSpy::new(&cfg, p_val, 0.0, curve, true);
     let obj_dt05 = FlowObjective::new(
         FlowObjectiveConfig {
             context_noise_prob: 0.0,
@@ -474,19 +521,9 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
     let expected_sc = (0.25 * curve).powi(2);
     assert!((fl_det.shortcut - expected_sc).abs() < 1e-5, "got {} expected {expected_sc}", fl_det.shortcut);
 
-    // Separate pure shortcut-only gradient check (using teacher = None, comparing weight=10 vs weight=0).
-    let spy_w0 = CurvedFlowSpy {
-        cfg: cfg.clone(),
-        param: Tensor::from_slice(&[p_val], [1, 1, 1, 1]).unwrap().requires_grad_(),
-        curve,
-        calls: Mutex::new(Vec::new()),
-    };
-    let spy_w1 = CurvedFlowSpy {
-        cfg: cfg.clone(),
-        param: Tensor::from_slice(&[p_val], [1, 1, 1, 1]).unwrap().requires_grad_(),
-        curve,
-        calls: Mutex::new(Vec::new()),
-    };
+    // Separate pure shortcut-only gradient check (using teacher = None, comparing weight=1 vs weight=0).
+    let spy_w0 = CurvedFlowSpy::new(&cfg, p_val, 0.0, curve, true);
+    let spy_w1 = CurvedFlowSpy::new(&cfg, p_val, 0.0, curve, true);
     let obj_w0 = FlowObjective::new(obj_dt05.config().clone().with_shortcut_consistency_weight(0.0)).unwrap();
     let l0 = obj_w0.compute_loss(&spy_w0, &x1, &ctx, &act, None, None, &mut Rng::seed(7)).unwrap();
     let l1 = obj_dt05.compute_loss(&spy_w1, &x1, &ctx, &act, None, None, &mut Rng::seed(7)).unwrap();
@@ -502,19 +539,9 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
     // 3. Curved teacher -> straight student distillation: verify 1-step (dt=0.5) and 2-step (dt=0.25)
     //    Euler error against the multi-step curved teacher drops > 10x!
     for (dt, steps_big, steps_teacher) in [(0.5f32, 1usize, 2usize), (0.25f32, 2usize, 4usize)] {
-        let teacher = CurvedFlowSpy {
-            cfg: cfg.clone(),
-            param: Tensor::from_slice(&[0.5f32], [1, 1, 1, 1]).unwrap(),
-            curve: 2.0,
-            calls: Mutex::new(Vec::new()),
-        };
+        let teacher = CurvedFlowSpy::new(&cfg, 0.5, 0.0, 2.0, false);
         // Student starts at initial param=0.5 with curve=0 (straight) and learns the chord velocity.
-        let student = CurvedFlowSpy {
-            cfg: cfg.clone(),
-            param: Tensor::from_slice(&[0.5f32], [1, 1, 1, 1]).unwrap().requires_grad_(),
-            curve: 0.0,
-            calls: Mutex::new(Vec::new()),
-        };
+        let student = CurvedFlowSpy::new(&cfg, 0.5, 0.0, 0.0, true);
         let euler_endpoint = |m: &CurvedFlowSpy, n_steps: usize| -> f32 {
             let mut x = 0.0f32;
             let h = 1.0f32 / (n_steps as f32);
