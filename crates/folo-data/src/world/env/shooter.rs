@@ -474,13 +474,14 @@ impl Environment for ShooterEnv {
             active: self.lives > 0,
         });
         for a in &self.aliens {
+            let (vx, vy) = if a.active { (self.last_enemy_vx, self.last_enemy_vy) } else { (0.0, 0.0) };
             entities.push(EntityState {
                 id: a.id,
                 kind: "enemy".into(),
                 x: a.x,
                 y: a.y,
-                vx: self.last_enemy_vx,
-                vy: self.last_enemy_vy,
+                vx,
+                vy,
                 radius: a.r,
                 color_rgb: a.color,
                 active: a.active,

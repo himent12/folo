@@ -531,7 +531,8 @@ fn shooter_swept_bullets_tall_res_and_entity_metadata_regressions() {
         "shooter player bolt must hit alien without tunneling at [96, 256] seed 6, got reward {total_reward}"
     );
 
-    // Verify descent frames report vx == 0 and vy > 0, and IDs never collide across waves.
+    // Verify wave clears allocate strictly fresh alien IDs (never reusing prior wave or bullet IDs),
+    // descent frames report vx == 0 and vy > 0, and inactive aliens emit zero velocity.
     let mut env2 = create_env(
         "shooter",
         EnvConfig { resolution: [64, 160], fps: 15.0, max_steps: 260, continuous: None },
@@ -541,23 +542,33 @@ fn shooter_swept_bullets_tall_res_and_entity_metadata_regressions() {
     let mut pol = ScriptedPolicy::new(PolicyKind::Expert);
     let mut rng = Rng::new(33);
     let mut out = env2.reset(2);
-    let mut seen_kind_by_id = std::collections::HashMap::<u32, String>::new();
+    let mut wave1_ids: std::collections::HashSet<u32> =
+        out.info.entities.iter().filter(|e| e.kind == "enemy").map(|e| e.id).collect();
+    let mut seen_all_ids: std::collections::HashSet<u32> = out.info.entities.iter().map(|e| e.id).collect();
     let mut saw_descent_vel = false;
-    for e in &out.info.entities {
-        seen_kind_by_id.insert(e.id, e.kind.clone());
-    }
-    for _ in 0..200 {
+    let mut saw_wave_clear = false;
+    let mut saw_inactive_zero_vel = false;
+    for _ in 0..240 {
         let act = pol.act("shooter", &space, &out.info, &mut rng);
         out = env2.step(&act);
-        for e in &out.info.entities {
-            if let Some(prev_kind) = seen_kind_by_id.get(&e.id) {
-                assert_eq!(prev_kind, &e.kind, "entity id {} reused across kinds", e.id);
-            } else {
-                seen_kind_by_id.insert(e.id, e.kind.clone());
+        if (out.info.events & folo_data::world::event::GOAL) != 0 {
+            saw_wave_clear = true;
+            // New wave's alien IDs must never overlap wave 1 or any prior bullet ID.
+            for e in out.info.entities.iter().filter(|e| e.kind == "enemy" && e.active) {
+                assert!(!wave1_ids.contains(&e.id), "wave 2+ reused wave 1 enemy id {}", e.id);
+                assert!(!seen_all_ids.contains(&e.id), "wave 2+ reused earlier entity id {}", e.id);
             }
+            wave1_ids.extend(out.info.entities.iter().filter(|e| e.kind == "enemy").map(|e| e.id));
+        }
+        for e in &out.info.entities {
+            seen_all_ids.insert(e.id);
             if e.kind == "enemy" && e.active && e.vy > 0.0 {
                 assert_eq!(e.vx, 0.0, "alien descent frame must report vx == 0.0");
                 saw_descent_vel = true;
+            }
+            if e.kind == "enemy" && !e.active {
+                assert_eq!((e.vx, e.vy), (0.0, 0.0), "inactive alien must report zero velocity");
+                saw_inactive_zero_vel = true;
             }
         }
         if out.done.is_done() {
@@ -565,6 +576,8 @@ fn shooter_swept_bullets_tall_res_and_entity_metadata_regressions() {
         }
     }
     assert!(saw_descent_vel, "should observe at least one alien descent frame");
+    assert!(saw_wave_clear, "shooter expert should clear at least one wave to verify fresh wave IDs");
+    assert!(saw_inactive_zero_vel, "should observe inactive alien with zero velocity");
 }
 
 #[test]
@@ -633,4 +646,45 @@ fn snake_and_pacman_experts_avoid_wall_traps_and_match_ghost_velocity() {
             "frightened ghost must report zero velocity on odd stationary step"
         );
     }
+
+    // Regression: Pac-Man [32, 256] seed 31 stays wall-bounce-free even late in the episode (sparse pellets).
+    let mut pm_sparse = create_env(
+        "pacman",
+        EnvConfig { resolution: [32, 256], fps: 15.0, max_steps: 120, continuous: None },
+    )
+    .unwrap();
+    let mut ps_out = pm_sparse.reset(31);
+    for step_idx in 1..=120 {
+        let act = pol.act("pacman", &p_space, &ps_out.info, &mut rng);
+        ps_out = pm_sparse.step(&act);
+        assert_eq!(
+            ps_out.info.events & folo_data::world::event::WALL_BOUNCE,
+            0,
+            "pacman expert at [32, 256] seed 31 hit wall on step {step_idx}"
+        );
+        if ps_out.done.is_done() {
+            break;
+        }
+    }
+
+    // Regression: Snake [32, 256] seed 4 under ScriptedPolicy avoids top wall on rectangular board.
+    let mut snake_rect =
+        create_env("snake", EnvConfig { resolution: [32, 256], fps: 15.0, max_steps: 60, continuous: None })
+            .unwrap();
+    let sr_space = snake_rect.action_space();
+    let mut sr_pol = ScriptedPolicy::new(PolicyKind::Expert);
+    let mut sr_out = snake_rect.reset(4);
+    let manual = [1u32, 1, 1, 1, 1, 1, 1, 4, 4];
+    for &a in &manual {
+        let _ = sr_pol.act("snake", &sr_space, &sr_out.info, &mut rng);
+        sr_out = snake_rect.step(&Action::Discrete(a));
+        assert_eq!(sr_out.done, DoneFlag::Running);
+    }
+    let next_act = sr_pol.act("snake", &sr_space, &sr_out.info, &mut rng);
+    let after = snake_rect.step(&next_act);
+    assert_eq!(
+        after.done,
+        DoneFlag::Running,
+        "snake expert on [32, 256] top row must turn Down instead of hitting top wall (chose {next_act:?})"
+    );
 }

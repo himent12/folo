@@ -52,17 +52,47 @@ pub struct ScriptedPolicy {
     last_action: Option<Action>,
     probe_remaining: u8,
     probe_action: Option<Action>,
+    snake_step_hint: [Option<f32>; 2],
 }
 
 impl ScriptedPolicy {
     /// Creates a new scripted policy of `kind`.
     pub fn new(kind: PolicyKind) -> Self {
-        ScriptedPolicy { kind, last_action: None, probe_remaining: 0, probe_action: None }
+        ScriptedPolicy {
+            kind,
+            last_action: None,
+            probe_remaining: 0,
+            probe_action: None,
+            snake_step_hint: [None, None],
+        }
     }
 
     /// The policy's configuration.
     pub fn kind(&self) -> &PolicyKind {
         &self.kind
+    }
+
+    fn update_snake_step_hint(&mut self, info: &StepInfo) {
+        if let Some(head) = info.entities.iter().find(|e| e.kind == "head" && e.active) {
+            if head.vx.abs() > 0.25 {
+                self.snake_step_hint[0] = Some(head.vx.abs());
+            }
+            if head.vy.abs() > 0.25 {
+                self.snake_step_hint[1] = Some(head.vy.abs());
+            }
+            let mut prev = (head.x, head.y);
+            for b in info.entities.iter().filter(|e| e.kind == "body" && e.active) {
+                let dx = (b.x - prev.0).abs();
+                let dy = (b.y - prev.1).abs();
+                if dx > 0.5 && dy < 0.25 {
+                    self.snake_step_hint[0] = Some(dx);
+                }
+                if dy > 0.5 && dx < 0.25 {
+                    self.snake_step_hint[1] = Some(dy);
+                }
+                prev = (b.x, b.y);
+            }
+        }
     }
 }
 
@@ -71,9 +101,23 @@ impl Policy for ScriptedPolicy {
         self.last_action = None;
         self.probe_remaining = 0;
         self.probe_action = None;
+        self.snake_step_hint = [None, None];
     }
 
     fn act(&mut self, env_name: &str, space: &ActionSpace, info: &StepInfo, rng: &mut Rng) -> Action {
+        if env_name == "snake" {
+            if info.step == 0 {
+                self.snake_step_hint = [None, None];
+            }
+            self.update_snake_step_hint(info);
+        }
+        let pick_expert = |hint: [Option<f32>; 2]| {
+            if env_name == "snake" {
+                snake_expert_with_hint(space, info, hint)
+            } else {
+                expert_action(env_name, space, info)
+            }
+        };
         let action = match &self.kind {
             PolicyKind::Random { sticky_prob } => {
                 if let Some(prev) = &self.last_action
@@ -84,7 +128,7 @@ impl Policy for ScriptedPolicy {
                     sample_random_action(space, rng)
                 }
             }
-            PolicyKind::Expert => expert_action(env_name, space, info),
+            PolicyKind::Expert => pick_expert(self.snake_step_hint),
             PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
                 if self.probe_remaining > 0 {
                     self.probe_remaining -= 1;
@@ -99,7 +143,7 @@ impl Policy for ScriptedPolicy {
                 {
                     prev.clone()
                 } else if rng.chance(*expert_prob) {
-                    expert_action(env_name, space, info)
+                    pick_expert(self.snake_step_hint)
                 } else {
                     sample_random_action(space, rng)
                 }
@@ -342,6 +386,10 @@ fn pong_expert(space: &ActionSpace, info: &StepInfo) -> Action {
 }
 
 fn snake_expert(space: &ActionSpace, info: &StepInfo) -> Action {
+    snake_expert_with_hint(space, info, [None, None])
+}
+
+fn snake_expert_with_hint(space: &ActionSpace, info: &StepInfo, hint: [Option<f32>; 2]) -> Action {
     let Some(head) = info.entities.iter().find(|e| e.kind == "head" && e.active) else {
         return space.default_action();
     };
@@ -350,7 +398,7 @@ fn snake_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     };
     let bodies: Vec<_> = info.entities.iter().filter(|e| e.kind == "body" && e.active).collect();
 
-    // Infer exact grid cell steps in pixels from heading velocity or adjacent body segments.
+    // Infer exact grid cell steps in pixels from heading velocity, adjacent body segments, or episode hint.
     let mut step_x = head.vx.abs();
     let mut step_y = head.vy.abs();
     if step_x < 1e-3 || step_y < 1e-3 {
@@ -359,15 +407,25 @@ fn snake_expert(space: &ActionSpace, info: &StepInfo) -> Action {
         for b in &bodies {
             let dx = (b.x - prev_x).abs();
             let dy = (b.y - prev_y).abs();
-            if step_x < 1e-3 && dx > 0.5 {
+            if step_x < 1e-3 && dx > 0.5 && dy < 0.25 {
                 step_x = dx;
             }
-            if step_y < 1e-3 && dy > 0.5 {
+            if step_y < 1e-3 && dy > 0.5 && dx < 0.25 {
                 step_y = dy;
             }
             prev_x = b.x;
             prev_y = b.y;
         }
+    }
+    if step_x < 1e-3
+        && let Some(hx) = hint[0]
+    {
+        step_x = hx;
+    }
+    if step_y < 1e-3
+        && let Some(hy) = hint[1]
+    {
+        step_y = hy;
     }
     let step_x_known = step_x >= 1e-3;
     let step_y_known = step_y >= 1e-3;
@@ -516,20 +574,52 @@ fn shooter_expert(space: &ActionSpace, info: &StepInfo) -> Action {
 }
 
 fn pacman_infer_grid(info: &StepInfo, player_r: f32) -> (f32, f32, f32, f32) {
+    // Pellets and power pellets carry exact grid coordinates via `id = 20 + gy * MAZE_COLS + gx`.
+    let mut tagged: Vec<(i32, i32, f32, f32)> = Vec::new();
     let mut xs: Vec<f32> = Vec::with_capacity(info.entities.len());
     let mut ys: Vec<f32> = Vec::with_capacity(info.entities.len());
-    let mut min_dx = f32::INFINITY;
-    let mut min_dy = f32::INFINITY;
+    let mut vel_dx = f32::INFINITY;
+    let mut vel_dy = f32::INFINITY;
     for e in info.entities.iter().filter(|e| e.active) {
         xs.push(e.x);
         ys.push(e.y);
         if e.vx.abs() > 0.5 {
-            min_dx = min_dx.min(e.vx.abs());
+            vel_dx = vel_dx.min(e.vx.abs());
         }
         if e.vy.abs() > 0.5 {
-            min_dy = min_dy.min(e.vy.abs());
+            vel_dy = vel_dy.min(e.vy.abs());
+        }
+        if (e.kind == "pellet" || e.kind == "power_pellet") && e.id >= 20 {
+            let idx = (e.id - 20) as usize;
+            if idx < PAC_COLS * PAC_ROWS {
+                tagged.push(((idx % PAC_COLS) as i32, (idx / PAC_COLS) as i32, e.x, e.y));
+            }
         }
     }
+
+    // Recover exact (cw, mx0) and (ch, my0) from the widest-separated tagged pellet pairs.
+    let mut exact_x: Option<(f32, f32)> = None;
+    let mut exact_y: Option<(f32, f32)> = None;
+    if let (Some(lo_x), Some(hi_x)) = (tagged.iter().min_by_key(|t| t.0), tagged.iter().max_by_key(|t| t.0))
+        && hi_x.0 > lo_x.0
+    {
+        let cw = (hi_x.2 - lo_x.2) / (hi_x.0 - lo_x.0) as f32;
+        if cw > 0.5 {
+            exact_x = Some((lo_x.2 - (lo_x.0 as f32 + 0.5) * cw, cw));
+        }
+    }
+    if let (Some(lo_y), Some(hi_y)) = (tagged.iter().min_by_key(|t| t.1), tagged.iter().max_by_key(|t| t.1))
+        && hi_y.1 > lo_y.1
+    {
+        let ch = (hi_y.3 - lo_y.3) / (hi_y.1 - lo_y.1) as f32;
+        if ch > 0.5 {
+            exact_y = Some((lo_y.3 - (lo_y.1 as f32 + 0.5) * ch, ch));
+        }
+    }
+
+    let fallback = (player_r / 0.43).max(2.0);
+    let mut min_dx = vel_dx;
+    let mut min_dy = vel_dy;
     xs.sort_by(f32::total_cmp);
     ys.sort_by(f32::total_cmp);
     for w in xs.windows(2) {
@@ -544,13 +634,46 @@ fn pacman_infer_grid(info: &StepInfo, player_r: f32) -> (f32, f32, f32, f32) {
             min_dy = min_dy.min(d);
         }
     }
-    let fallback = (player_r / 0.43).max(2.0);
-    let cw = if min_dx.is_finite() { min_dx } else { fallback };
-    let ch = if min_dy.is_finite() { min_dy } else { fallback };
-    let w_est = PAC_COLS as f32 * cw / 0.96;
-    let h_est = PAC_ROWS as f32 * ch / 0.88;
-    let mx0 = (w_est.min(h_est) * 0.02).max(1.0);
-    let my0 = ((PAC_ROWS as f32 * ch + mx0) / 9.0).max(mx0 + 4.0);
+
+    let cw_est =
+        exact_x.map(|(_, c)| c).unwrap_or_else(|| if min_dx.is_finite() { min_dx } else { fallback });
+    let ch_est =
+        exact_y.map(|(_, c)| c).unwrap_or_else(|| if min_dy.is_finite() { min_dy } else { fallback });
+    let pad_est = ((PAC_COLS as f32 * cw_est / 0.96).min(PAC_ROWS as f32 * ch_est / 0.88) * 0.02).max(1.0);
+
+    let (mx0, cw) = match exact_x {
+        Some(pair) => pair,
+        None => {
+            if let Some(&(gx, _, x, _)) = tagged.first() {
+                let cw =
+                    if vel_dx.is_finite() { vel_dx } else { ((x - pad_est) / (gx as f32 + 0.5)).max(1.0) };
+                (x - (gx as f32 + 0.5) * cw, cw)
+            } else {
+                (pad_est, cw_est)
+            }
+        }
+    };
+    let (my0, ch) = match exact_y {
+        Some(pair) => pair,
+        None => {
+            if let Some(&(_, gy, _, y)) = tagged.first() {
+                let ch = if vel_dy.is_finite() {
+                    vel_dy
+                } else {
+                    let ch_prop = (y - pad_est / 9.0) / (PAC_ROWS as f32 / 9.0 + gy as f32 + 0.5);
+                    if (PAC_ROWS as f32 * ch_prop + pad_est) / 9.0 >= pad_est + 4.0 {
+                        ch_prop.max(1.0)
+                    } else {
+                        ((y - (pad_est + 4.0)) / (gy as f32 + 0.5)).max(1.0)
+                    }
+                };
+                (y - (gy as f32 + 0.5) * ch, ch)
+            } else {
+                let top = ((PAC_ROWS as f32 * ch_est + mx0) / 9.0).max(mx0 + 4.0);
+                (top, ch_est)
+            }
+        }
+    };
     (mx0, my0, cw, ch)
 }
 

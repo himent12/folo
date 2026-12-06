@@ -73,6 +73,7 @@ struct Ghost {
     dir: (i32, i32),
     moved_dir: (i32, i32),
     frightened: bool,
+    just_respawned: bool,
     color: [u8; 3],
 }
 
@@ -87,6 +88,7 @@ pub struct PacmanEnv {
     pellets_remaining: u32,
     last_events: u32,
     done: DoneFlag,
+    player_alive: bool,
     walls: [[bool; MAZE_COLS]; MAZE_ROWS],
     items: [[CellItem; MAZE_COLS]; MAZE_ROWS],
     pac_x: i32,
@@ -111,6 +113,7 @@ impl PacmanEnv {
             pellets_remaining: 0,
             last_events: event::NONE,
             done: DoneFlag::Running,
+            player_alive: true,
             walls: [[false; MAZE_COLS]; MAZE_ROWS],
             items: [[CellItem::Empty; MAZE_COLS]; MAZE_ROWS],
             pac_x: 5,
@@ -209,6 +212,9 @@ impl PacmanEnv {
 
     fn resolve_ghost_collisions(&mut self, reward: &mut f32, events: &mut u32, done: &mut DoneFlag) {
         for g in &mut self.ghosts {
+            if g.just_respawned {
+                continue;
+            }
             if g.x == self.pac_x && g.y == self.pac_y {
                 if g.frightened && self.fright_steps > 0 {
                     *reward += 1.0;
@@ -224,10 +230,12 @@ impl PacmanEnv {
                     (g.x, g.y) = respawn;
                     g.moved_dir = (0, 0);
                     g.frightened = false;
+                    g.just_respawned = true;
                 } else {
                     *reward -= 2.0;
                     self.score -= 2.0;
                     *events |= event::COLLISION | event::MISS;
+                    self.player_alive = false;
                     *done = DoneFlag::Terminated;
                     return;
                 }
@@ -240,7 +248,7 @@ impl PacmanEnv {
         let (px, py, pdir, step) = (self.pac_x, self.pac_y, self.pac_dir, self.step_count);
         for idx in 0..self.ghosts.len() {
             let g = self.ghosts[idx].clone();
-            if g.frightened && self.fright_steps > 0 && !step.is_multiple_of(2) {
+            if g.just_respawned || (g.frightened && self.fright_steps > 0 && !step.is_multiple_of(2)) {
                 self.ghosts[idx].moved_dir = (0, 0);
                 continue;
             }
@@ -310,6 +318,7 @@ impl Environment for PacmanEnv {
         self.score = 0.0;
         self.last_events = event::NONE;
         self.done = DoneFlag::Running;
+        self.player_alive = true;
         self.fright_steps = 0;
         self.pellets_total = 0;
 
@@ -346,6 +355,7 @@ impl Environment for PacmanEnv {
                 dir: (0, -1),
                 moved_dir: (0, 0),
                 frightened: false,
+                just_respawned: false,
                 color: GHOST_CHASER_RGB,
             },
             Ghost {
@@ -357,6 +367,7 @@ impl Environment for PacmanEnv {
                 dir: (0, 1),
                 moved_dir: (0, 0),
                 frightened: false,
+                just_respawned: false,
                 color: GHOST_AMBUSHER_RGB,
             },
         ];
@@ -370,6 +381,10 @@ impl Environment for PacmanEnv {
             return StepOut { frame: self.render(), reward: 0.0, done: self.done, info: self.state_info() };
         }
         self.step_count += 1;
+        for g in &mut self.ghosts {
+            g.moved_dir = (0, 0);
+            g.just_respawned = false;
+        }
         let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
 
         // Pac-Man movement with classic arcade corridor continuation.
@@ -490,7 +505,7 @@ impl Environment for PacmanEnv {
             }
         }
 
-        if self.done != DoneFlag::Terminated || self.pellets_remaining == 0 {
+        if self.player_alive {
             let (px, py) = self.cell_center(self.pac_x, self.pac_y);
             let pac_r = (cmin * 0.43).max(1.8);
             canvas.draw(&[Prim::Disc { c: [px, py], r: pac_r }], &entity_paint(PACMAN_RGB, 0.04));
@@ -545,7 +560,7 @@ impl Environment for PacmanEnv {
             vy: self.pac_moved_dir.1 as f32 * ch,
             radius: (cmin * 0.43).max(1.8),
             color_rgb: PACMAN_RGB,
-            active: self.done != DoneFlag::Terminated || self.pellets_remaining == 0,
+            active: self.player_alive,
         });
         for g in &self.ghosts {
             let (gx, gy) = self.cell_center(g.x, g.y);
@@ -590,5 +605,61 @@ impl Environment for PacmanEnv {
 
     fn clone_box(&self) -> Box<dyn Environment> {
         Box::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eating_frightened_ghost_near_home_does_not_counter_kill_same_step() {
+        let mut env = PacmanEnv::new(EnvConfig { resolution: [64, 64], max_steps: 40, ..Default::default() });
+        let _ = env.reset(0);
+        // Place Pac-Man adjacent to ghost 0's home and put frightened ghost 0 directly on home.
+        let home = env.ghosts[0].home;
+        env.pac_x = 5;
+        env.pac_y = 4;
+        env.ghosts[0].x = home.0;
+        env.ghosts[0].y = home.1;
+        env.ghosts[0].frightened = true;
+        env.ghosts[1].x = 1;
+        env.ghosts[1].y = 1;
+        env.fright_steps = 10;
+
+        // Step Pac-Man onto home to eat frightened ghost 0.
+        let act = if home.0 > 5 { Action::Discrete(4) } else { Action::Discrete(3) };
+        let out = env.step(&act);
+        assert_eq!(out.done, DoneFlag::Running, "respawned ghost must not counter-kill Pac-Man on same turn");
+        assert!(out.reward >= 1.0, "eating frightened ghost must award +1.0, got {}", out.reward);
+        assert_ne!((env.ghosts[0].x, env.ghosts[0].y), (env.pac_x, env.pac_y));
+        assert_eq!(env.ghosts[0].moved_dir, (0, 0), "respawned ghost must stay stationary for this step");
+    }
+
+    #[test]
+    fn dying_on_last_pellet_marks_player_inactive_and_zeros_ghost_vel() {
+        let mut env = PacmanEnv::new(EnvConfig { resolution: [64, 64], max_steps: 40, ..Default::default() });
+        let _ = env.reset(0);
+        // Clear all pellets except (6, 9), where an unfrightened ghost waits.
+        for row in &mut env.items {
+            row.fill(CellItem::Empty);
+        }
+        env.items[9][6] = CellItem::Pellet;
+        env.pellets_remaining = 1;
+        env.pac_x = 5;
+        env.pac_y = 9;
+        env.ghosts[0].x = 6;
+        env.ghosts[0].y = 9;
+        env.ghosts[0].frightened = false;
+        env.ghosts[0].moved_dir = (1, 0); // prior step velocity
+        env.ghosts[1].moved_dir = (-1, 0);
+
+        let out = env.step(&Action::Discrete(4)); // move right onto (6, 9)
+        assert_eq!(out.done, DoneFlag::Terminated);
+        let player = out.info.entities.iter().find(|e| e.kind == "player").unwrap();
+        assert!(!player.active, "player killed on final pellet must be marked inactive");
+        for g in out.info.entities.iter().filter(|e| e.kind == "ghost") {
+            assert_eq!((g.vx, g.vy), (0.0, 0.0), "first-pass death must report zero velocity for ghosts");
+        }
     }
 }
