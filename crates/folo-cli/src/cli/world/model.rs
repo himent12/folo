@@ -123,7 +123,10 @@ pub struct WorldTrainArgs {
     /// ODE flow-time schedule used for validation rollouts (`uniform`, `cosine`, or `shifted:<S>` with finite `S > 0`).
     #[arg(long, value_name = "SPEC", default_value = "uniform")]
     pub schedule: String,
-    /// CFG variance-rescaling strength `phi` in `[0..=1]` for validation sampling (`0` disables; active when CFG scale != 1).
+    /// Classifier-free guidance scale for validation rollouts [>= 0] (`1.0` disables CFG; pair with `--cfg-rescale` when `--cfg != 1`).
+    #[arg(long, default_value_t = 1.0)]
+    pub cfg: f32,
+    /// CFG variance-rescaling strength `phi` in `[0..=1]` for validation sampling (`0` disables; active when `--cfg != 1`).
     #[arg(long, value_name = "F32", default_value_t = 0.0)]
     pub cfg_rescale: f32,
     /// Resume bit-exactly from a saved `.folo` world training checkpoint (`weights/last.folo`).

@@ -389,6 +389,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo world train", "eval_episodes", POSITIVE_INT),
     ("folo world train", "eval_horizon", POSITIVE_INT),
     ("folo world train", "denoise_steps", POSITIVE_INT),
+    ("folo world train", "cfg", NON_NEGATIVE_FLOAT),
     ("folo world train", "cfg_rescale", UNIT_INTERVAL),
     ("folo world eval", "horizon", POSITIVE_INT),
     ("folo world eval", "episodes", POSITIVE_INT),

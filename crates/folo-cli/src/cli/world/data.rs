@@ -203,7 +203,7 @@ pub struct WorldSynthArgs {
     /// Master deterministic RNG seed.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
-    /// Force continuous action space instead of the environment's default.
+    /// Force continuous action space instead of the environment's default (supported by `arena`, `breakout`, `drive`, `pong`, `fps3d`, `flight3d`, `racer3d`; rejected on discrete-only envs `snake`, `shooter`, `pacman`).
     #[arg(long)]
     pub continuous: bool,
 }

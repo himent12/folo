@@ -646,7 +646,17 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
     );
     assert_eq!(fps_done["environment"], "fps3d");
 
-    // 2. Train with all SOTA training + ODE sampling flags enabled on CPU.
+    // Discrete-only arcade environments reject `--continuous` upfront without creating `--out`.
+    let bad_cont_dir = dir.join("snake_cont_rejected");
+    cmd_err(
+        &["world", "synth", "--env", "snake", "--out", s(&bad_cont_dir)],
+        "--episodes 2 --steps 4 --size 32 --continuous",
+        2,
+        "invalid_config",
+    );
+    assert!(!bad_cont_dir.exists(), "invalid --continuous must not create --out directory");
+
+    // 2. Train with all SOTA training + ODE sampling flags enabled on CPU (with `--cfg 1.5` so `--cfg-rescale` is active during validation).
     let run_dir = dir.join("sota_run");
     let train_done = cmd_ok(
         &["world", "train", "--data", s(&pong_ds), "--out", s(&run_dir)],
@@ -655,7 +665,7 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
             "--self-forcing 0.25 --self-forcing-steps 2 --self-forcing-ramp-epochs 2 ",
             "--shortcut-weight 0.2 --shortcut-dt 0.5 --shortcut-fraction 0.5 ",
             "--context-noise 0.05 --context-noise-prob 0.3 ",
-            "--schedule shifted:2.5 --cfg-rescale 0.5 ",
+            "--schedule shifted:2.5 --cfg 1.5 --cfg-rescale 0.5 ",
             "--eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 7"
         ),
     );
@@ -670,13 +680,14 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
     assert!((train_done["context_noise_std"].as_f64().unwrap() - 0.05).abs() < 1e-6);
     assert!((train_done["context_noise_prob"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(train_done["schedule"], "shifted:2.5");
+    assert!((train_done["cfg"].as_f64().unwrap() - 1.5).abs() < 1e-6);
     assert!((train_done["cfg_rescale"].as_f64().unwrap() - 0.5).abs() < 1e-6);
 
     let last_ckpt = run_dir.join("weights").join("last.folo");
     let best_wt = run_dir.join("weights").join("best.folo");
     assert!(last_ckpt.is_file() && best_wt.is_file());
 
-    // 3. Resume WITHOUT repeating SOTA flags preserves saved values; runtime schedule/cfg-rescale overrides work.
+    // 3. Resume WITHOUT repeating SOTA flags preserves saved values; runtime schedule/cfg/cfg-rescale overrides work.
     let resumed = cmd_ok(
         &["world", "train", "--data", s(&pong_ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)],
         "--epochs 2 --no-val --device cpu",
@@ -690,14 +701,16 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
     assert!((resumed["context_noise_std"].as_f64().unwrap() - 0.05).abs() < 1e-6);
     assert!((resumed["context_noise_prob"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(resumed["schedule"], "shifted:2.5");
+    assert!((resumed["cfg"].as_f64().unwrap() - 1.5).abs() < 1e-6);
     assert!((resumed["cfg_rescale"].as_f64().unwrap() - 0.5).abs() < 1e-6);
 
     let resumed_sample_override = cmd_ok(
         &["world", "train", "--data", s(&pong_ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)],
-        "--epochs 3 --no-val --schedule cosine --cfg-rescale 0.75 --device cpu",
+        "--epochs 3 --eval-every 1 --eval-episodes 1 --eval-horizon 2 --schedule cosine --cfg 2.0 --cfg-rescale 0.75 --device cpu",
     );
     assert_eq!(resumed_sample_override["epochs_completed"], 3);
     assert_eq!(resumed_sample_override["schedule"], "cosine");
+    assert!((resumed_sample_override["cfg"].as_f64().unwrap() - 2.0).abs() < 1e-6);
     assert!((resumed_sample_override["cfg_rescale"].as_f64().unwrap() - 0.75).abs() < 1e-6);
 
     // 4. Resume rejects mutated trajectory SOTA flags (including via visible aliases).

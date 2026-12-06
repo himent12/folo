@@ -271,6 +271,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         "solver": solver_name(cfg.sample.solver),
         "denoise_steps": cfg.sample.num_steps,
         "schedule": format_schedule(cfg.sample.schedule),
+        "cfg": cfg.sample.cfg_scale,
         "cfg_rescale": cfg.sample.cfg_rescale,
         "epochs_completed": summary.epochs_completed,
         "epochs": cfg.epochs,
@@ -368,6 +369,9 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
         return Err(invalid_config(format!("--terminal-oversample must be in 1..=64, got {n}")));
     }
     let _ = parse_schedule(&args.schedule)?;
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.cfg)) {
+        return Err(invalid_config(format!("--cfg must be finite and >= 0, got {}", args.cfg)));
+    }
     if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.cfg_rescale)) {
         return Err(invalid_config(format!(
             "--cfg-rescale must be finite in 0..=1, got {}",
@@ -413,6 +417,13 @@ fn read_resume_config(ckpt: &Path) -> Result<WorldTrainConfig, CliError> {
         .ok_or_else(|| rt_err("invalid_weights", "checkpoint is missing checkpoint metadata"))?;
     serde_json::from_value::<WorldTrainConfig>(cp.train.clone())
         .map_err(|e| rt_err("invalid_weights", format!("invalid checkpoint training config: {e}")))
+}
+
+fn apply_resume_self_forcing(saved: &mut f32, requested: f32) {
+    // Keep legacy `-0.0` bit patterns compatible when both probabilities are numerically zero.
+    if !(*saved == 0.0 && requested == 0.0) {
+        *saved = normalize_zero(requested);
+    }
 }
 
 fn build_flip_augment(train_ds: &dyn WorldDataset) -> Result<SequenceAugmentConfig, CliError> {
@@ -482,7 +493,7 @@ fn build_train_config(
         if is_explicit("self_forcing")
             && let Some(p) = args.self_forcing
         {
-            saved.self_forcing_prob = normalize_zero(p);
+            apply_resume_self_forcing(&mut saved.self_forcing_prob, p);
         }
         if is_explicit("self_forcing_steps") {
             saved.self_forcing_steps = args.self_forcing_steps;
@@ -535,6 +546,9 @@ fn build_train_config(
         }
         if is_explicit("schedule") {
             saved.sample.schedule = parse_schedule(&args.schedule)?;
+        }
+        if is_explicit("cfg") {
+            saved.sample.cfg_scale = normalize_zero(args.cfg);
         }
         if is_explicit("cfg_rescale") {
             saved.sample.cfg_rescale = normalize_zero(args.cfg_rescale);
@@ -590,6 +604,7 @@ fn build_train_config(
     };
     let schedule = parse_schedule(&args.schedule)?;
     let sample = SampleConfig::new(args.solver.to_solver(), args.denoise_steps)
+        .with_cfg_scale(normalize_zero(args.cfg))
         .with_schedule(schedule)
         .with_cfg_rescale(normalize_zero(args.cfg_rescale));
     let augment =
@@ -677,7 +692,7 @@ mod tests {
     use clap::Parser;
     use folo_world::{FlowObjectiveConfig, SampleConfig, WorldEvalConfig, WorldTrainConfig};
 
-    use super::validate_train_args;
+    use super::{apply_resume_self_forcing, validate_train_args};
     use crate::cli::{Cli, Command, WorldArgs, WorldCommand};
 
     fn parse_world_train(extra: &[&str]) -> crate::cli::WorldTrainArgs {
@@ -705,6 +720,7 @@ mod tests {
         assert_eq!(train.context_noise, train_def.context_noise_std);
         assert_eq!(train.context_noise_prob, flow_def.context_noise_prob);
         assert_eq!(train.schedule, "uniform");
+        assert_eq!(train.cfg, sample_def.cfg_scale);
         assert_eq!(train.cfg_rescale, sample_def.cfg_rescale);
         validate_train_args(&train).expect("default train args are valid");
 
@@ -747,6 +763,8 @@ mod tests {
             "0.4",
             "--schedule",
             "shifted:2.0",
+            "--cfg",
+            "1.5",
             "--cfg-rescale",
             "0.7",
         ]);
@@ -758,6 +776,7 @@ mod tests {
         assert_eq!(via_aliases.context_noise, 0.1);
         assert_eq!(via_aliases.context_noise_prob, 0.4);
         assert_eq!(via_aliases.schedule, "shifted:2.0");
+        assert_eq!(via_aliases.cfg, 1.5);
         assert_eq!(via_aliases.cfg_rescale, 0.7);
         validate_train_args(&via_aliases).expect("valid SOTA flags pass");
 
@@ -772,6 +791,7 @@ mod tests {
             &["--context-noise-prob", "1.5"],
             &["--schedule", "shifted:0"],
             &["--schedule", "bogus"],
+            &["--cfg=-0.1"],
             &["--cfg-rescale", "1.2"],
             &["--cfg-rescale=-0.1"],
         ];
@@ -780,5 +800,18 @@ mod tests {
             let err = validate_train_args(&args).expect_err(&format!("expected error for {extra:?}"));
             assert_eq!(err.code, "invalid_config", "{extra:?}: {err:?}");
         }
+    }
+
+    #[test]
+    fn resume_self_forcing_preserves_legacy_negative_zero_bits() {
+        let mut neg_zero = -0.0f32;
+        apply_resume_self_forcing(&mut neg_zero, -0.0);
+        assert_eq!(neg_zero.to_bits(), (-0.0f32).to_bits());
+        apply_resume_self_forcing(&mut neg_zero, 0.0);
+        assert_eq!(neg_zero.to_bits(), (-0.0f32).to_bits());
+        apply_resume_self_forcing(&mut neg_zero, 0.25);
+        assert_eq!(neg_zero, 0.25);
+        apply_resume_self_forcing(&mut neg_zero, -0.0);
+        assert_eq!(neg_zero.to_bits(), 0.0f32.to_bits());
     }
 }

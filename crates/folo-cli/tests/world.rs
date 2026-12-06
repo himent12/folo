@@ -40,6 +40,7 @@ fn world_envs_and_describe() {
         "context_noise",
         "context_noise_prob",
         "schedule",
+        "cfg",
         "cfg_rescale",
     ] {
         assert!(train_args.contains(&want), "missing `folo world train` arg `{want}` in {train_args:?}");
