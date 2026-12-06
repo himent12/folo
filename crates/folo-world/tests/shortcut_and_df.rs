@@ -484,10 +484,12 @@ fn shortcut_teacher_is_detached_and_improves_few_step_curved_flow_accuracy() {
     let small_dt_spy = CurvedFlowSpy::new(&cfg, 0.4, 0.0, 0.0, true);
     let obj_small_dt =
         FlowObjective::new(obj_state.config().clone().with_shortcut_consistency(1.0, 0.01, 1.0)).unwrap();
-    let _ = obj_small_dt.compute_loss(&small_dt_spy, &x1, &ctx, &act, None, None, &mut Rng::seed(4)).unwrap();
+    let _ =
+        obj_small_dt.compute_loss(&small_dt_spy, &x1, &ctx, &act, None, None, &mut Rng::seed(23)).unwrap();
+    let small_t_mids = &small_dt_spy.calls.lock().unwrap()[2].t_vals;
     assert!(
-        small_dt_spy.calls.lock().unwrap()[2].t_vals.iter().all(|&tm| tm <= 0.95 + 1e-6),
-        "small dt = 0.01 must cap t_mid <= 0.95"
+        small_t_mids.iter().all(|&tm| tm <= 0.95 + 1e-6) && small_t_mids.iter().any(|&tm| tm > 0.90),
+        "small dt = 0.01 must sample near upper bound while capping t_mid <= 0.95: {small_t_mids:?}"
     );
 
     // 2. Finite-difference gradient check with self-teacher (teacher = None) proving teacher path is
