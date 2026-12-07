@@ -142,7 +142,7 @@ impl Trainer {
         let o2o_cfg = loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
         let need_kd_asg = self.cfg.distill.as_ref().is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
         self.acc.zero();
-        let (s, nb, acc_n) = (self.cfg.imgsz, self.nb, self.accumulate);
+        let (nb, acc_n) = (self.nb, self.accumulate);
         let decay = self.opt.groups().iter().position(|g| g.name == "decay").unwrap_or(0);
         let (mut sum, mut kd_items) = ([0f64; 3], Vec::<[f32; 2]>::new());
         let (mut finite_batches, mut window_finite, mut epoch_images) = (0usize, false, 0usize);
@@ -171,7 +171,8 @@ impl Trainer {
         for item in source.by_ref() {
             let (mut batch, staged) = item?;
             let (received, n) = (Instant::now(), batch.len());
-            let targets = targets_from_normalized(&batch.targets, n, s, s)?;
+            let (bh, bw) = (batch.shape[2] as u32, batch.shape[3] as u32);
+            let targets = targets_from_normalized(&batch.targets, n, bw, bh)?;
             let x = match (&ctx, staged) {
                 (Some(c), Some(st)) => feed::staged_tensor_as(c, self.device, &st, batch.shape, in_dt)?,
                 _ => batch_tensor(&mut batch, self.device, in_dt)?,
@@ -182,9 +183,24 @@ impl Trainer {
                 snapshot_dirty = false;
             }
             let teacher_batch = self.teacher.as_ref().map(|t| t.batch(&x)).transpose()?;
-            let det_out = {
-                let _amp = self.scaler.is_some().then(folo_core::autocast);
-                self.model.forward(&x)?
+            let use_cross_kd =
+                self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cross_kd_gain > 0.0);
+            let (det_out, cross_out) = if use_cross_kd
+                && let (Some(t), Some(v2)) = (&self.teacher, self.model.as_v2())
+                && t.supports_cross_kd(v2.head.c_box, v2.head.c_cls)
+            {
+                let (v2_out, cross_feats) = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    v2.forward_with_cross_features(&x)?
+                };
+                let co = t.cross_forward(&cross_feats)?;
+                (crate::model::DetectorOutput::from_v2(v2_out), Some(co))
+            } else {
+                let out = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    self.model.forward(&x)?
+                };
+                (out, None)
             };
             drop(x);
             let (box_raw, cls_raw) =
@@ -214,7 +230,7 @@ impl Trainer {
             let step = if can_pipe {
                 self.run_pipelined_step(ctx.as_ref().expect("checked"), inp)?
             } else {
-                self.run_standard_step(ctx.as_ref(), inp, teacher_batch, need_kd_asg)?
+                self.run_standard_step(ctx.as_ref(), inp, teacher_batch, cross_out, need_kd_asg)?
             };
             if step.finite {
                 snapshot_dirty = !snapshot.is_empty();
@@ -446,6 +462,7 @@ impl Trainer {
         ctx: Option<&folo_gpu::GpuContext>,
         inp: StepInputs<'_>,
         teacher_batch: Option<TeacherBatch>,
+        cross_out: Option<super::teacher::TeacherOutput>,
         need_kd_asg: bool,
     ) -> Result<StepOutcome> {
         let (mut loss, mut kd_asg) = detection_loss_for_distill_with_wiou_mean(
@@ -495,18 +512,31 @@ impl Trainer {
                 if need_kd_asg && t.is_host_targets() {
                     to_host_asg(&mut kd_asg)?;
                 }
-                Some(t.loss(
+                let mut dl = t.loss(
                     &inp.box_raw,
                     &inp.cls_raw,
                     &inp.out.anchors,
                     loss.target_score_sum,
                     d,
                     need_kd_asg.then_some(kd_asg.as_ref()).flatten(),
-                )?)
+                )?;
+                if let Some(co) = &cross_out {
+                    let xdl = t.cross_loss(
+                        co,
+                        &inp.out.anchors,
+                        loss.target_score_sum,
+                        d,
+                        need_kd_asg.then_some(kd_asg.as_ref()).flatten(),
+                    )?;
+                    dl.total = dl.total.add(&xdl.total)?;
+                    dl.cls += xdl.cls;
+                    dl.dfl += xdl.dfl;
+                }
+                Some(dl)
             }
             _ => None,
         };
-        drop((kd_asg, teacher_batch, inp.iou_raw, inp.box_raw, inp.cls_raw));
+        drop((kd_asg, teacher_batch, cross_out, inp.iou_raw, inp.box_raw, inp.cls_raw));
         let o2o = inp
             .out
             .o2o

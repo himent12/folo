@@ -536,8 +536,22 @@ async fn old_runs_repeat_with_their_recipe() {
     write_checkpoint(&cloud.join("weights/last.folo"), &json!({ "epochs": 3, "warmup_floor": 0 }));
 
     let (app, _) = Http::real_cpu(&home);
-    assert_eq!(sets(&cli(&app, "run_legacy").await), ["auto_rule=3", "warmup_floor=100"]);
-    assert_eq!(sets(&cli(&app, "run_cloud").await), ["auto_rule=1"]);
+    let legacy_recipe = [
+        "musgd.geo=legacy",
+        "loss.tal.eps_free=false",
+        "loss.box_loss=ciou",
+        "loss.box_gain=7.5",
+        "loss.dfl_ot_weight=0",
+        "decoupled_wd=false",
+        "cautious_wd=false",
+        "weight_decay=0.0005",
+    ];
+    let mut want_legacy: Vec<&str> = legacy_recipe.to_vec();
+    want_legacy.extend(["auto_rule=3", "warmup_floor=100"]);
+    assert_eq!(sets(&cli(&app, "run_legacy").await), want_legacy);
+    let mut want_cloud: Vec<&str> = legacy_recipe.to_vec();
+    want_cloud.push("auto_rule=1");
+    assert_eq!(sets(&cli(&app, "run_cloud").await), want_cloud);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -545,18 +559,17 @@ async fn old_fine_tunes_repeat_with_the_default_ema() {
     let t = TestDir::new("runs-cli-ema");
     let (home, data) = (t.join("home"), t.join("data"));
     std::fs::create_dir_all(&data).unwrap();
+    let mut new_ft = folo_vision::TrainConfig::for_arch("folo-n");
+    (new_ft.epochs, new_ft.transfer, new_ft.ema_run_fraction) = (3, true, 0.25);
     for (id, train) in [
         ("run_old", json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 5, "warmup_floor": 0 })),
-        (
-            "run_new",
-            json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 5, "warmup_floor": 0, "transfer": true, "ema_run_fraction": 0.25 }),
-        ),
+        ("run_new", serde_json::to_value(&new_ft).unwrap()),
     ] {
         write_run(&home, id, &data, Some("folo-n-coco-v5"), Some(&train));
     }
     let (app, _) = Http::real_cpu(&home);
     let c = cli(&app, "run_old").await;
-    assert!(c.argv.iter().any(|a| a == "--weights") && sets(&c) == ["ema_run_fraction=0"]);
+    assert!(c.argv.iter().any(|a| a == "--weights") && sets(&c).iter().any(|s| s == "ema_run_fraction=0"));
     assert!(sets(&cli(&app, "run_new").await).is_empty());
 }
 
@@ -565,12 +578,17 @@ async fn transfer_runs_without_weights_keep_their_musgd_weights() {
     let t = TestDir::new("runs-cli-transfer");
     let (home, data) = (t.join("home"), t.join("data"));
     std::fs::create_dir_all(&data).unwrap();
-    let custom = json!({ "muon": 0.3, "sgd": 0.7, "cls_lr": 3.0 });
-    let default = json!({ "muon": 0.2, "sgd": 1.0, "cls_lr": 3.0 });
+    let custom = json!({ "muon": 0.3, "sgd": 0.7, "cls_lr": 3.0, "geo": "geo" });
+    let default = json!({ "muon": 0.2, "sgd": 1.0, "cls_lr": 3.0, "geo": "geo" });
     for (id, transfer, musgd) in
         [("run_tuned", true, &default), ("run_custom", true, &custom), ("run_scratch", false, &custom)]
     {
-        let train = json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 5, "warmup_floor": 0, "ema_run_fraction": 0.25, "transfer": transfer, "musgd": musgd });
+        let mut train = serde_json::to_value(folo_vision::TrainConfig::for_arch("folo-n")).unwrap();
+        let obj = train.as_object_mut().unwrap();
+        obj.insert("epochs".into(), json!(3));
+        obj.insert("auto_rule".into(), json!(5));
+        obj.insert("transfer".into(), json!(transfer));
+        obj.insert("musgd".into(), musgd.clone());
         write_run(&home, id, &data, None, Some(&train));
     }
     let (app, _) = Http::real_cpu(&home);

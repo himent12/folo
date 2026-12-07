@@ -375,6 +375,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         fusion: args.fusion.into(),
         fusion_iou: args.fusion_iou,
         score: score_rule,
+        ..PredictConfig::default()
     };
     let mut predictor = Predictor::from_detector(model, cfg).map_err(eng)?;
     if let Some((_, c)) = &cal {

@@ -90,6 +90,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
             distill.entry("bckd_gamma").or_insert_with(|| json!(0.0));
             distill.entry("gt_verify").or_insert_with(|| json!(false));
+            distill.entry("cross_kd_gain").or_insert_with(|| json!(0.0));
         }
     }
     for s in sets {

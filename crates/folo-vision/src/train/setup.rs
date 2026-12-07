@@ -347,6 +347,7 @@ impl Trainer {
                 prefetch_batches: 2,
                 u8_images: folo_gpu::context_for(device).is_some(),
                 cache: opts.cache,
+                multi_scale: cfg.multi_scale,
             },
         )?;
         let acc = GradAccumulator::new(&model.parameters());

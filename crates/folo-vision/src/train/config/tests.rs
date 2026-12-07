@@ -73,20 +73,24 @@ fn auto_rule_versions_and_musgd_weights() {
 #[test]
 fn folo2_recipe_defaults_and_auto_rule_6() {
     use folo_nn::optim::{AUTO_MUSGD_SCRATCH_WEIGHTS, AUTO_V2_SCRATCH_LR0, MuSgdWeights};
-    assert_eq!(TrainConfig::for_arch("folo-n"), TrainConfig::default());
-    let assert_v2 = |c: &TrainConfig, cautious: bool| {
-        assert!(c.is_v2() && c.loss.tal.eps_free);
+    let assert_recipe = |c: &TrainConfig, v2: bool, cautious: bool| {
+        assert_eq!(c.is_v2(), v2);
+        assert!(c.loss.tal.eps_free);
         assert_eq!(
-            (c.musgd.geo, c.loss.box_loss, c.loss.box_gain),
-            (MuonGeoMode::Geo, BoxLossKind::Rpiou, FOLO2_RPIOU_BOX_GAIN)
+            (c.musgd.geo, c.loss.box_loss, c.loss.box_gain, c.loss.dfl_ot_weight),
+            (MuonGeoMode::Geo, BoxLossKind::Rpiou, FOLO2_RPIOU_BOX_GAIN, DEFAULT_DFL_OT_WEIGHT)
         );
         assert_eq!(
             (c.decoupled_wd, c.cautious_wd, c.weight_decay),
             (cautious, cautious, if cautious { FOLO2_CAUTIOUS_WEIGHT_DECAY } else { 0.0005 })
         );
     };
+    let v1 = TrainConfig::for_arch("folo-n");
+    assert_recipe(&v1, false, true);
+    assert_recipe(&TrainConfig::for_arch_and_optimizer("folo-s", OptimizerChoice::Adamw), false, false);
+    assert_eq!(TrainConfig::default().loss.dfl_ot_weight, 0.0);
     let v2 = TrainConfig::for_arch("folo2-n");
-    assert_v2(&v2, true);
+    assert_recipe(&v2, true, true);
     assert_eq!((v2.wd_eff, v2.effective_wd(v2.accumulate())), (None, FOLO2_CAUTIOUS_WEIGHT_DECAY));
     let v2_s = v2.resolve_optimizer(20_000, 80);
     assert_eq!(
@@ -97,13 +101,15 @@ fn folo2_recipe_defaults_and_auto_rule_6() {
     assert_eq!((v2_t.lr0, v2_t.musgd), (0.01, MuSgdWeights::default()));
     let v2_r5 = TrainConfig { auto_rule: 5, ..v2 }.resolve_optimizer(20_000, 80);
     assert_eq!((v2_r5.lr0, v2_r5.musgd), (0.01, AUTO_MUSGD_SCRATCH_WEIGHTS));
-    let v1_s = TrainConfig::for_arch("folo-n").resolve_optimizer(20_000, 80);
+    let v1_s = v1.resolve_optimizer(20_000, 80);
     assert_eq!((v1_s.lr0, v1_s.musgd), (0.01, AUTO_MUSGD_SCRATCH_WEIGHTS));
-    assert_v2(&TrainConfig::for_arch_and_optimizer("folo2-s", OptimizerChoice::Adamw), false);
+    assert_recipe(&TrainConfig::for_arch_and_optimizer("folo2-s", OptimizerChoice::Adamw), true, false);
     let mut api: folo_api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"d"}"#).unwrap();
-    assert_v2(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), true);
+    assert_recipe(&TrainConfig::from_api(&api).unwrap(), false, true);
+    assert_recipe(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), true, true);
     api.optimizer = folo_api::Optimizer::Adamw;
-    assert_v2(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), false);
+    assert_recipe(&TrainConfig::from_api(&api).unwrap(), false, false);
+    assert_recipe(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), true, false);
 }
 
 #[test]

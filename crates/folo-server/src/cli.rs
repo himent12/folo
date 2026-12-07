@@ -355,17 +355,17 @@ pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
     cmd
 }
 
-/// `cmd` with `--set` pins for any FOLO v2 recipe field whose recorded value in `run_dir` differs from what a
-/// fresh run with `(config, arch)` would take (`docs/MODEL.md` §11.5). Runs recorded before the v2 recipe landed
-/// keep their exact legacy `ciou` / `box_gain=7.5` / `musgd.geo=legacy` / `weight_decay=0.0005` settings; new
-/// `folo2-*` runs and all `folo-*` v1 runs emit nothing extra.
+/// `cmd` with `--set` pins for any unified training-recipe field whose recorded value in `run_dir` differs
+/// from what a fresh run with `(config, arch)` would take (`docs/MODEL.md` §11.5). Runs recorded before the
+/// unified recipe landed keep their exact legacy `ciou` / `box_gain=7.5` / `dfl_ot_weight=0` /
+/// `musgd.geo=legacy` / `weight_decay=0.0005` settings; new runs emit nothing extra.
 pub fn with_recorded_v2_recipe(
     mut cmd: CliCommand,
     config: &TrainConfig,
     arch: Option<&str>,
     run_dir: &std::path::Path,
 ) -> CliCommand {
-    let Some(arch) = arch.filter(|a| a.starts_with("folo2-")) else { return cmd };
+    let arch = arch.unwrap_or(config.arch.as_str());
     let Some(train_val) = recorded_train(run_dir) else { return cmd };
     let Ok(recorded) = serde_json::from_value::<folo_vision::TrainConfig>(train_val) else { return cmd };
     let Ok(defaults) = folo_vision::TrainConfig::from_api_with_arch(config, Some(arch)) else { return cmd };
@@ -384,6 +384,9 @@ pub fn with_recorded_v2_recipe(
     }
     if recorded.loss.box_gain != defaults.loss.box_gain {
         set("loss.box_gain", recorded.loss.box_gain.to_string());
+    }
+    if (recorded.loss.dfl_ot_weight - defaults.loss.dfl_ot_weight).abs() > 1e-6 {
+        set("loss.dfl_ot_weight", recorded.loss.dfl_ot_weight.to_string());
     }
     if recorded.decoupled_wd != defaults.decoupled_wd {
         set("decoupled_wd", recorded.decoupled_wd.to_string());
@@ -680,7 +683,7 @@ mod tests {
         std::fs::write(dir.join("config.json"), serde_json::json!({ "train": new_cfg }).to_string()).unwrap();
         assert_eq!(with_recorded_v2_recipe(base(), &c, Some("folo2-n"), &dir).cli, base().cli);
 
-        // Legacy folo2 run recorded before the v2 recipe landed: pins every legacy field.
+        // Legacy folo2 run recorded before the unified recipe landed: pins every legacy field.
         let legacy_cfg =
             folo_vision::TrainConfig { arch: "folo2-n".into(), ..folo_vision::TrainConfig::default() };
         std::fs::write(dir.join("config.json"), serde_json::json!({ "train": legacy_cfg }).to_string())
@@ -691,6 +694,7 @@ mod tests {
             "loss.tal.eps_free=false",
             "loss.box_loss=ciou",
             "loss.box_gain=7.5",
+            "loss.dfl_ot_weight=0",
             "decoupled_wd=false",
             "cautious_wd=false",
             "weight_decay=0.0005",
@@ -698,8 +702,14 @@ mod tests {
             assert!(cmd.cli.contains(needle), "missing {needle} in: {}", cmd.cli);
         }
 
-        // v1 runs are untouched.
+        // Legacy v1 runs pin the same legacy differences; fresh v1 runs emit nothing extra.
         let v1_base = train_command(&c, "D:/coco", DatasetFormat::Coco, None);
+        let v1_legacy = with_recorded_v2_recipe(v1_base.clone(), &c, Some("folo-n"), &dir);
+        assert!(
+            v1_legacy.cli.contains("loss.box_loss=ciou") && v1_legacy.cli.contains("loss.dfl_ot_weight=0")
+        );
+        let new_v1 = folo_vision::TrainConfig::for_arch("folo-n");
+        std::fs::write(dir.join("config.json"), serde_json::json!({ "train": new_v1 }).to_string()).unwrap();
         assert_eq!(with_recorded_v2_recipe(v1_base.clone(), &c, Some("folo-n"), &dir).cli, v1_base.cli);
 
         // Rule-5 folo2 scratch gets `--set auto_rule=5`, while rule-5 folo2 transfer without `--weights`

@@ -51,9 +51,13 @@ pub enum ScoreArg {
     /// paired with `--fusion sebf --iou 0.78 --max-det 1000`.
     #[value(name = "dfl-cgr")]
     DflCgr,
+    /// Center-distance-aware `dfl-cgr`: uses `max(0, DIoU)` in sequential repulsion to cut false crowd
+    /// suppression on dense overlapping scenes while matching `dfl-cgr` on concentric duplicates.
+    #[value(name = "dfl-cgr-diou")]
+    DflCgrDiou,
 }
 
-impl_enum_from!(ScoreArg => folo_vision::fusion::ScoreRule { None, Consensus, Elc, DflConsensus, DflRepulse, DflCgr });
+impl_enum_from!(ScoreArg => folo_vision::fusion::ScoreRule { None, Consensus, Elc, DflConsensus, DflRepulse, DflCgr, DflCgrDiou });
 
 /// Dataset split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

@@ -12,11 +12,14 @@ use crate::error::{Error, Result};
 use crate::loss::{BoxLossKind, LossConfig};
 use crate::model::HeadMode;
 
-/// Default box loss gain paired with [`BoxLossKind::Rpiou`] in the FOLO v2 training recipe (docs/MODEL.md §11.5).
+/// Default box loss gain paired with [`BoxLossKind::Rpiou`] in the unified FOLO training recipe (docs/MODEL.md §11.5).
 pub const FOLO2_RPIOU_BOX_GAIN: f32 = 5.5;
 
-/// Default cautious decoupled weight decay for the FOLO v2 training recipe on SGD/MuSGD (docs/MODEL.md §11.5).
+/// Default cautious decoupled weight decay for the unified FOLO training recipe on SGD/MuSGD (docs/MODEL.md §11.5).
 pub const FOLO2_CAUTIOUS_WEIGHT_DECAY: f64 = 0.004;
+
+/// Default optimal-transport Wasserstein-1 weight paired with DFL (`loss.dfl_ot_weight`) in [`TrainConfig::for_arch`].
+pub const DEFAULT_DFL_OT_WEIGHT: f32 = 0.25;
 
 /// `optimizer`: `auto`, `sgd`, `adamw` or `musgd` (docs/MODEL.md §8.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +235,9 @@ pub struct TrainConfig {
     pub transfer_bias_lr_cap: Option<f32>,
     /// Number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats (`0` disables).
     pub ema_bn_recalibrate_batches: usize,
+    /// Multi-scale training fraction in `0.0..=0.5` (`0.0` keeps fixed `imgsz`; e.g. `0.25` samples per-batch
+    /// square sizes in multiples of 32 from `[0.75 * imgsz, 1.25 * imgsz]`).
+    pub multi_scale: f32,
 }
 
 /// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, and orthogonalisation schedule.
@@ -327,6 +333,7 @@ impl Default for TrainConfig {
             transfer_load_ema: false,
             transfer_bias_lr_cap: None,
             ema_bn_recalibrate_batches: 0,
+            multi_scale: 0.0,
         }
     }
 }
@@ -377,13 +384,15 @@ impl TrainConfig {
     /// Like [`TrainConfig::for_arch`], respecting an explicit [`OptimizerChoice`].
     pub fn for_arch_and_optimizer(arch: impl Into<String>, optimizer: OptimizerChoice) -> Self {
         let mut cfg = Self { arch: arch.into(), optimizer, ..Self::default() };
-        if cfg.is_v2() {
-            (cfg.musgd.geo, cfg.loss.tal.eps_free, cfg.loss.box_loss, cfg.loss.box_gain) =
-                (MuonGeoMode::Geo, true, BoxLossKind::Rpiou, FOLO2_RPIOU_BOX_GAIN);
-            if optimizer != OptimizerChoice::Adamw {
-                (cfg.decoupled_wd, cfg.cautious_wd, cfg.weight_decay) =
-                    (true, true, FOLO2_CAUTIOUS_WEIGHT_DECAY);
-            }
+        (
+            cfg.musgd.geo,
+            cfg.loss.tal.eps_free,
+            cfg.loss.box_loss,
+            cfg.loss.box_gain,
+            cfg.loss.dfl_ot_weight,
+        ) = (MuonGeoMode::Geo, true, BoxLossKind::Rpiou, FOLO2_RPIOU_BOX_GAIN, DEFAULT_DFL_OT_WEIGHT);
+        if optimizer != OptimizerChoice::Adamw {
+            (cfg.decoupled_wd, cfg.cautious_wd, cfg.weight_decay) = (true, true, FOLO2_CAUTIOUS_WEIGHT_DECAY);
         }
         cfg
     }
@@ -558,6 +567,9 @@ impl TrainConfig {
         if let Some(cap) = self.transfer_bias_lr_cap {
             nonneg("transfer_bias_lr_cap", cap as f64)?;
         }
+        if !(self.multi_scale.is_finite() && (0.0..=0.5).contains(&self.multi_scale)) {
+            return bad(format!("multi_scale must be in 0..=0.5, got {}", self.multi_scale));
+        }
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;
         if let Some(d) = &self.distill {
@@ -658,8 +670,7 @@ impl TrainConfig {
 
     /// Resolved `(decoupled_wd, cautious_wd, effective_wd)` for `resolved_kind`.
     pub(crate) fn resolved_wd_mode(&self, kind: OptimKind, acc: usize) -> (bool, bool, f64) {
-        if self.is_v2()
-            && self.optimizer == OptimizerChoice::Auto
+        if self.optimizer == OptimizerChoice::Auto
             && self.auto_rule <= 3
             && kind == OptimKind::AdamW
             && self.cautious_wd

@@ -163,7 +163,6 @@ impl Teacher {
 
     /// True when this teacher is a FOLO v2 model whose `LazyAlignHead` matches the student's
     /// `(c_box, c_cls)` widths for zero-adapter Box + Cls CrossKD (`docs/MODEL.md` §11.1).
-    #[allow(dead_code)] // Wired into `epoch.rs` during multi-lane integration.
     pub fn supports_cross_kd(&self, student_c_box: usize, student_c_cls: usize) -> bool {
         self.model.as_v2().is_some_and(|v2| v2.head.c_box == student_c_box && v2.head.c_cls == student_c_cls)
     }
@@ -171,7 +170,6 @@ impl Teacher {
     /// Run this frozen teacher's `o2m` head tail (`box.conv1 -> box.out`, `cls.conv0 -> cls.out`) on the
     /// student's [`CrossKdFeatures`]. Teacher weights remain strictly detached while autograd gradients
     /// flow cleanly back into `feats`.
-    #[allow(dead_code)] // Wired into `epoch.rs` during multi-lane integration.
     pub fn cross_forward(&self, feats: &CrossKdFeatures) -> Result<TeacherOutput> {
         let Some(v2) = self.model.as_v2() else {
             return Err(Error::Config(format!(
@@ -179,7 +177,19 @@ impl Teacher {
                 self.model.arch()
             )));
         };
-        let (box_raw, cls_raw) = v2.head.forward_cross_tail(feats)?;
+        let cast = CrossKdFeatures {
+            box_feats: [
+                feats.box_feats[0].to_dtype(self.dtype)?,
+                feats.box_feats[1].to_dtype(self.dtype)?,
+                feats.box_feats[2].to_dtype(self.dtype)?,
+            ],
+            cls_feats: [
+                feats.cls_feats[0].to_dtype(self.dtype)?,
+                feats.cls_feats[1].to_dtype(self.dtype)?,
+                feats.cls_feats[2].to_dtype(self.dtype)?,
+            ],
+        };
+        let (box_raw, cls_raw) = v2.head.forward_cross_tail(&cast)?;
         Ok(TeacherOutput { box_raw, cls_raw, reg_max: v2.head.reg_max, num_classes: v2.head.num_classes })
     }
 }
@@ -247,7 +257,6 @@ impl TeacherBatch {
 
     /// Compute the zero-adapter CrossKD loss for `cross_out` (produced by [`Teacher::cross_forward`])
     /// against this batch's teacher targets, automatically using fused GPU kernels when available.
-    #[allow(dead_code)] // Wired into `epoch.rs` during multi-lane integration.
     pub fn cross_loss(
         &self,
         cross_out: &TeacherOutput,

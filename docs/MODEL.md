@@ -36,16 +36,16 @@ Conventions used throughout:
 | extension | switch / default | what it changes | spec |
 |---|---|---|---|
 | **Polar-FOLO / Polar3-CS9** | `musgd.ortho = polar4` (default for new MuSGD runs; `polar5`, `polar3_cs9`, legacy `ns5`) | 4-step minimax Remez orthogonalisation + step-0 Schatten-4 rescaling (12 GEMMs vs 15 for `ns5`); opt-in `polar3_cs9` runs 3-step Completed-Square degree-9 + step-0 Schatten-8 (6 wide `r×c` GEMMs, total degree 729) | §8.2 |
-| **Conv-GeoMuon** | `musgd.geo = geo` (opt-in; default `legacy`) | flattened 2-D conv aspect scaling `sqrt(max(1, c_out / (c_in · k_h · k_w)))` + zero-GEMM per-channel Polar LMO on depthwise convs | §8.2 |
-| **R-PIoU** | `loss.box_loss = rpiou` (opt-in; default `ciou`) | purely algebraic Rational-Focal Edge-Decoupled IoU (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`) | §7.2 |
-| **S-AEIoU** | `loss.box_loss = saeiou` (opt-in; default `ciou`) | Scale-Normalized Algebraic Edge IoU: scale-normalized focal-IoU `(1 − u)(1 + β·u)` + shape-weighted per-edge inverse-sqrt penalty (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`; zero `atan`/`exp`, sharing R-PIoU's exponent-split DFL Jacobian on GPU backward) | §7.2 |
-| **Inner-CIoU / WIoU v3** | `loss.box_loss = inner_ciou \| wiou_v3` (opt-in; default `ciou`) | auxiliary-box Inner-CIoU (`inner_ratio = 0.7`) or dynamic non-monotonic Wise-IoU v3 (`wiou_alpha = 1.9`, `wiou_delta = 3.0`, `wiou_momentum = 0.01`, EMAs in `folo.wiou_iou_mean` and `folo.wiou_iou_mean_o2o`) | §7.2 |
+| **Conv-GeoMuon** | `musgd.geo = geo` (default in `for_arch`; legacy default `legacy`) | flattened 2-D conv aspect scaling `sqrt(max(1, c_out / (c_in · k_h · k_w)))` + zero-GEMM per-channel Polar LMO on depthwise convs | §8.2, §11.5 |
+| **R-PIoU** | `loss.box_loss = rpiou` (default in `for_arch` at `box_gain = 5.5`; legacy `ciou`) | purely algebraic Rational-Focal Edge-Decoupled IoU (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`) | §7.2, §11.5 |
+| **S-AEIoU** | `loss.box_loss = saeiou` (opt-in) | Scale-Normalized Algebraic Edge IoU: scale-normalized focal-IoU `(1 − u)(1 + β·u)` + shape-weighted per-edge inverse-sqrt penalty (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`; zero `atan`/`exp`, sharing R-PIoU's exponent-split DFL Jacobian on GPU backward) | §7.2 |
+| **Inner-CIoU / WIoU v3** | `loss.box_loss = inner_ciou \| wiou_v3` (opt-in) | auxiliary-box Inner-CIoU (`inner_ratio = 0.7`) or dynamic non-monotonic Wise-IoU v3 (`wiou_alpha = 1.9`, `wiou_delta = 3.0`, `wiou_momentum = 0.01`, EMAs in `folo.wiou_iou_mean` and `folo.wiou_iou_mean_o2o`) | §7.2 |
 | **VFL / QFL** | `loss.cls_loss = vfl \| qfl` (opt-in; default `bce`) | Varifocal Loss (`vfl_alpha = 0.75`, `vfl_gamma = 2.0`) or Quality Focal Loss (`qfl_beta = 2.0`); fused on CPU and GPU | §7.4 |
 | **Backbone LR / freeze** | `backbone_lr_scale` (`1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
-| **OT-DFL** | `loss.dfl_ot_weight > 0` (opt-in; default `0.0`) | exact `O(R)` log-space 1-D optimal-transport cumulative tail barrier added to DFL (active when `reg_max > 2`) | §7.4 |
+| **OT-DFL** | `loss.dfl_ot_weight = 0.25` (default in `for_arch`; legacy `0.0`) | exact `O(R)` log-space 1-D optimal-transport cumulative tail barrier added to DFL (active when `reg_max > 2`) | §7.4, §11.5 |
 | **CRPS-DFL** | `loss.dfl_crps_weight > 0` (opt-in; default `0.0`) | closed-form `O(R)` 1-D excess CRPS / squared Energy Distance over dual-ended CDF masses `F_k` and `S_k` (`reg_max >= 2`, tails never cancel) | §7.4 |
 | **PC-PEMA** | `ema_mode = power` (opt-in; default `legacy`) | Prior-Shifted LR-Phase-Coupled Power-Law EMA (`γ₀ = 6.94`, `ρ = 0.25`, `lf_min = 0.01`, prior shift `t₀`) | §8.5 |
-| **SEBF / DFL-CGR** | `--fusion sebf --score dfl-cgr` (opt-in; default `none`) | 1-step Student-t (`ν = 3`) IRLS exclusive-ownership box fusion (`IoU^4 · score · side_precision`) + confidence-gated greedy repulsion (`p_m^0.25`, `γ = 3.0`) | §9.4 |
+| **SEBF / DFL-CGR(-DIoU)** | `--fusion sebf --score dfl-cgr\|dfl-cgr-diou` (opt-in; default `none`) | 1-step Student-t (`ν = 3`) IRLS exclusive-ownership box fusion (`IoU^4 · score · side_precision`) + confidence-gated greedy repulsion (`p_m^0.25`, `γ = 3.0`, IoU or `max(0, DIoU)`) | §9.4 |
 | **DIoU-NMS / Soft-NMS** | `NmsConfig.nms_kind` (`{"kind": "diou" \| "soft_linear" \| "soft_gaussian"}`; default `standard`) | center-distance-aware DIoU-NMS (`IoU − ρ²/c² > iou`) or score-decaying Linear / Gaussian Soft-NMS (`sigma = 0.5`) | §9.3 |
 | **int8 CPU** | `folo quantize`, `--precision int8` (opt-in; default `f32`) | post-training CPU int8 backbone/neck (`version: 2` per-channel C4 grids, per-part concat decoupling, direct `u8` stem `q8::stem_u8`, P5-tail `neck.out5.*` in `f32`; head stays `f32`) | §9.6 |
 | **FOLO v2-Iso** | `FoloV2Model` / `FoloV2Config` (`folo2-n/s/m/l/x`) | clean-sheet `ceil16`-aligned detector family (`StemV2`, `WsQARepConv3x3`, `FoloBlock`, `HyperContext`, `FullPadGate`, `LazyAlignHead`, `PeakSuppress`) | §11 |
@@ -744,7 +744,9 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `warmup_floor` | 0 | warmup floor in iterations (§8.4); 100 in configs written before the key |
 | `warmup_momentum` | 0.8 | |
 | `warmup_bias_lr` | 0.1 | 0.1 under `auto` rule 4; 0.0 when an older `auto` rule chooses |
-| `cos_lr` | false | linear decay by default |
+| `cos_lr` | false | legacy cosine switch (honoured when `lr_schedule = linear`; superseded by `lr_schedule`) |
+| `lr_schedule` | `linear` | learning-rate schedule (§8.4): `linear`, `cosine`, `wsd` (Warmup–Stable–Decay with `wsd_decay_fraction` default `0.2` and `wsd_tail = cosine\|linear\|sqrt`), `one_cycle` (forces `warmup_iters = 0`), or `cosine_restarts` (`restarts_cycles` default `2`) |
+| `multi_scale` | 0.0 | per-batch multi-scale training fraction in `0.0..=0.5` (samples square multiples of 32 in `[imgsz·(1−f), imgsz·(1+f)]`, docs/DATA.md) |
 | `close_mosaic` | 10 | epochs at the end with mosaic off, at most half of the run (§8.6) |
 | `ema` | true | `false`: no EMA (§8.5) |
 | `ema_mode` | `legacy` | EMA decay schedule (§8.5): `legacy` exponential ramp (default) or opt-in `power` (`PC-PEMA`, Prior-Shifted LR-Phase-Coupled Power-Law EMA); missing in older configs reads as `legacy` |
@@ -768,10 +770,15 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `musgd.geo` | `legacy` | opt-in Conv-GeoMuon geometric conditioning (§8.2): `geo` fixes flattened 2-D conv aspect scaling (`sqrt(max(1, c_out / (c_in·k_h·k_w)))`) and uses exact zero-GEMM per-channel Polar LMO on depthwise convs; `legacy` keeps `sqrt(max(1, d_{-2} / d_{-1}))` |
 | `loss.box_loss` | `ciou` | box regression geometry loss (§7.2): `ciou` (default), `rpiou` (Rational-Focal Edge-Decoupled IoU; `loss.rpiou_beta = 0.5`, `loss.rpiou_kappa = 2.0`, `loss.rpiou_delta = 0.5`), `saeiou` (Scale-Normalized Algebraic Edge IoU, reusing `rpiou_beta` / `rpiou_kappa` / `rpiou_delta`), `inner_ciou` (`loss.inner_ratio = 0.7`, in `[0.5, 1.5]`), or `wiou_v3` (`loss.wiou_alpha = 1.9`, `loss.wiou_delta = 3.0`, `loss.wiou_momentum = 0.01`) |
 | `loss.cls_loss` | `bce` | classification loss family (§7.4): `bce` (default, or MAL when `loss.mal_gamma > 0`), `vfl` (`loss.vfl_alpha = 0.75`, `loss.vfl_gamma = 2.0`), or `qfl` (`loss.qfl_beta = 2.0`, `0` or `>= 1`); `vfl`/`qfl` require `loss.mal_gamma == 0` |
-| `loss.dfl_ot_weight` | 0.0 | opt-in weight `λ_ot >= 0` of the 1-D optimal-transport cumulative tail-barrier term added to DFL (§7.4; recommended `0.25`) |
+| `loss.dfl_ot_weight` | 0.25 (`for_arch`) / 0.0 (`default`) | weight `λ_ot >= 0` of the 1-D optimal-transport cumulative tail-barrier term added to DFL (§7.4; `0.25` by default in `TrainConfig::for_arch`, `0.0` in legacy deserialization) |
 | `loss.dfl_crps_weight` | 0.0 | opt-in weight `λ_crps >= 0` of the closed-form 1-D excess CRPS / squared Energy Distance term added to DFL (§7.4; any `reg_max >= 2`) |
 | `backbone_lr_scale` | 1.0 | opt-in differential LR multiplier (`> 0`) on `backbone.*` parameters (splits any optimizer group containing `backbone.*` parameters into `<group>.backbone` — leaving head-only `.cls` groups intact — and scales `bias.backbone`'s warmup start; default `1.0` keeps standard groups unchanged) |
 | `freeze_backbone_epochs` | 0 | opt-in count of initial epochs (`0..freeze_backbone_epochs`) during which `backbone.*` parameters have `requires_grad = false` and backbone BatchNorms stay in eval mode |
+| `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
+| `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
+| `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
+| `transfer_bias_lr_cap` | none | optional upper clamp on `warmup_bias_lr` during `--weights` transfer runs |
+| `ema_bn_recalibrate_batches` | 0 | opt-in number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats at the close-mosaic transition and final epoch |
 
 ### 8.2 Optimizer and parameter groups
 Three base groups, assigned by tensor name (when `backbone_lr_scale != 1.0`, each group that contains `backbone.*`
@@ -1181,6 +1188,7 @@ and the HTTP API do not change: the teacher exists only in the trainer.
 | `temperature` | 4.0 | `T`, 0.05 to 100 (DFL term only; 4 beat 1 on the proxy, docs/notes/hill/r4-distill.md) |
 | `bckd_gamma` | 0.0 | opt-in conflict-free Binary Classification KD exponent `γ ∈ [0, 5]` (`\|p_S − p_T\|^γ` focal weighting with positive teacher target clamping `max(p_T, t_GT)`); `0` keeps standard Bernoulli KL |
 | `gt_verify` | false | opt-in positive-only GT-verified DFL KD: distills box DFL only at supervised positive anchors where `IoU(teacher, GT) > IoU(student, GT) + 0.02` and `IoU(teacher, GT) > 0.50` |
+| `cross_kd_gain` | 0.0 | opt-in zero-adapter Box + Cls CrossKD loss weight for `folo2-*` student/teacher pairs sharing `c_box` and `c_cls` (`folo2-s → folo2-n` lock `c_box = 32, c_cls = 64`); feeds student head features through the frozen teacher head tail and aligns outputs against teacher predictions |
 
 **Teacher.** Loaded once when the trainer is built (a new run and a resume alike; a missing file fails the run with
 an error naming `distill.teacher`; a resume may also turn distillation on or change it, `ResumeOverrides::distill`,
@@ -1492,14 +1500,16 @@ Developed strictly on the 5,000-image `train2017` `train-dev` split (both `folo-
   ```
   summed in `f64` in candidate order (falling back to `b̂_k^(1)` if an edge inverts; bit-exact across CPU and GPU
   candidate-first paths).
-- **`--score dfl-cgr` (Confidence-Gated Repulsion):** keeps `dfl-repulse`'s calibrated initial logit `z_k^(0)` and
+- **`--score dfl-cgr` / `--score dfl-cgr-diou` (Confidence-Gated Repulsion):** keeps `dfl-repulse`'s calibrated initial logit `z_k^(0)` and
   greedy sequential order on output boxes `b̂_k`, but gates each suppressor `m`'s overlap survival factor by its
   current confidence `p_m = sigmoid(z_m)` raised to `ψ = 0.25` with `γ = 3.0`:
   ```
-  z_u += 3.0 · ln(max(1 − p_m^{0.25} · IoU(b̂_m, b̂_u)^4, 1e-4))
+  z_u += 3.0 · ln(max(1 − p_m^{0.25} · overlap(b̂_m, b̂_u)^4, 1e-4))
   ```
-  Uncertain boxes (`p_m` small) no longer falsely repel nearby true detections in crowds, allowing `--iou 0.78` to
-  recover additional crowded true positives while crisp confident boxes strongly suppress near-duplicates.
+  where `overlap` is `IoU(b̂_m, b̂_u)` for `dfl-cgr` and `max(0, DIoU(b̂_m, b̂_u))` for `dfl-cgr-diou` (preserving distinct
+  nearby box centers in dense scenes). Uncertain boxes (`p_m` small) no longer falsely repel nearby true detections in
+  crowds, allowing `--iou 0.78` to recover additional crowded true positives while crisp confident boxes strongly
+  suppress near-duplicates.
 
 On the single locked 5,000-image COCO `val2017` evaluation (pycocotools-exact, 1,000 paired image bootstrap resamples,
 seed 0), `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000` achieves:
@@ -1843,18 +1853,17 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   snapshotting and restoring training-mode BN running stats so BN updates only once per batch; when `o2o_detach = false`,
   under `no_grad()`, or in eval mode, `box_branch` is not run twice.
 
-### 11.5 FOLO v2 Training Recipe (`TrainConfig::for_arch`)
+### 11.5 Unified FOLO Training Recipe (`TrainConfig::for_arch`)
 
-New `folo2-*` runs built via `TrainConfig::for_arch` / `TrainConfig::for_arch_and_optimizer`, `folo train --model folo2-*`,
-or `TrainConfig::from_api_with_arch` default to a zero-inference-cost training recipe tuned specifically for
-`WsQARepConv3x3` and `LazyAlignHead` (v1 `folo-*` defaults and existing checkpoints are unchanged, and every key stays
-overridable via `--set`):
+New `folo-*` and `folo2-*` runs built via `TrainConfig::for_arch` / `TrainConfig::for_arch_and_optimizer`, `folo train`,
+or `TrainConfig::from_api` / `from_api_with_arch` default to a zero-inference-cost unified training recipe (existing
+checkpoints keep their stored config via `TrainConfig::default()`, and every key stays overridable via `--set`):
 
 1. **`musgd.geo = geo` (`Conv-GeoMuon`, §8.2):** legacy `muon_scale` reads the last two spatial dimensions
    `sqrt(max(1, k_h / k_w))`, giving `WsQARepConv3x3`'s vertical `w3x1` (`[C, C, 3, 1]`) a `sqrt(3) ≈ 1.732×` larger
    Muon step than its horizontal `w1x3` (`[C, C, 1, 3]`), which produces a 45–63% vertical-vs-horizontal RMS distortion
    across backbone and head layers. `geo` uses the true 2-D flattened aspect factor `sqrt(max(1, m / n))`, restoring
-   exact H/V symmetry and proper tall-matrix scaling on `head.cls.out`, `head.box.out`, `stem.conv`, and
+   exact H/V symmetry and proper tall-matrix scaling on convs, `head.cls.out`, `head.box.out`, `stem.conv`, and
    `hyper.out_proj`.
 2. **`loss.tal.eps_free = true` (§7.3):** uses exact `t = m · u_max / m_max` (`m_max > 0`) instead of dividing by
    `m_max + 1e-9`, eliminating early-epoch soft-target attenuation when `s^0.5 · u^6 << 1e-9`.
@@ -1862,11 +1871,13 @@ overridable via `--set`):
    focal IoU plus decoupled per-edge penalty has ~1.45× larger raw loss magnitude than `CIoU` (`2.40` vs `1.66` at
    `box_gain = 7.5`); scaling `box_gain` to `5.5` restores the intended loss balance against `cls_gain = 0.5` and
    `dfl_gain = 1.5`, sharply lowering both `cls` and `dfl` losses.
-4. **`decoupled_wd = true`, `cautious_wd = true`, `weight_decay = 0.004` (`FOLO2_CAUTIOUS_WEIGHT_DECAY`):** applied to
+4. **`loss.dfl_ot_weight = 0.25` (`DEFAULT_DFL_OT_WEIGHT`, §7.4):** adds the exact `O(R)` 1-D optimal-transport
+   cumulative tail barrier to DFL, tightening localization tails across both COCO and small-dataset fine-tuning.
+5. **`decoupled_wd = true`, `cautious_wd = true`, `weight_decay = 0.004` (`FOLO2_CAUTIOUS_WEIGHT_DECAY`):** applied to
    SGD/MuSGD runs (`Auto`, `Sgd`, `Musgd`; omitted automatically when `optimizer = adamw`, which keeps `0.0005`
    standard AdamW decay). Because `weight_decay` is set directly (`wd_eff = None`), standard §8.2 batch scaling and
    `--set weight_decay=...` overrides continue to work normally.
-5. **`auto_rule = 6` (`AUTO_V2_SCRATCH_LR0 = 0.012`):** under `optimizer = auto`, `folo2-*` runs trained from scratch
+6. **`auto_rule = 6` (`AUTO_V2_SCRATCH_LR0 = 0.012`):** under `optimizer = auto`, `folo2-*` runs trained from scratch
    (`transfer = false`) resolve to `lr0 = 0.012` (with MuSGD step weights `0.5 / 0.5`), while transfer fine-tuning
    (`transfer = true`) and v1 (`folo-*`) runs keep `lr0 = 0.01`, and `auto_rule <= 5` checkpoints keep their
    historical rule's LR (`0.01` for rules 4–5 and long runs, or the AdamW fit for short runs under rules 1–3).

@@ -438,9 +438,16 @@ impl Predictor {
                 (self.finish_detections(&batch, dets), inf, ms(t2))
             }};
         }
+        let default_iou_alpha =
+            (self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0;
         let (dets, inf, post) = match &self.model {
             Detector::V1(m) if m.candidates_first_applies(batch.input.device(), &nms) => run_cands!(m),
-            Detector::V2(m) if m.candidates_first_applies(batch.input.device(), &nms) => run_cands!(m),
+            Detector::V2(m)
+                if (!m.head.has_iou_head || default_iou_alpha)
+                    && m.candidates_first_applies(batch.input.device(), &nms) =>
+            {
+                run_cands!(m)
+            }
             _ => {
                 let t1 = Instant::now();
                 let out = self.forward_detector(&batch)?;

@@ -40,6 +40,7 @@ const LOCAL_ONLY_FLAGS: &[&str] = &[
     "device",
     "lrf",
     "cos_lr",
+    "lr_schedule",
     "warmup_epochs",
     "patience",
     "auto_batch_target",
@@ -251,6 +252,10 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
             max_hours: args.max_hours.map_or(folo_api::DEFAULT_MAX_HOURS, |h| h as f32),
             disk_gb: args.disk_gb,
         }),
+        cos_lr: args.cos_lr.then_some(true),
+        patience: None,
+        lrf: None,
+        warmup_epochs: None,
     };
     let options = RunOptions {
         auto_batch: AutoBatchOptions {
