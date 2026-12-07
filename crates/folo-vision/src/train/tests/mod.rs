@@ -172,12 +172,15 @@ fn prefetched_epoch_does_not_outlive_the_run() {
     let mut t = micro(3, 100, opts);
     let s = t.run().unwrap();
     assert_eq!((s.status, s.epochs_completed, t.prefetched.is_none()), (RunStatus::Stopped, 1, true));
-    let mut t = micro(3, 0, TrainOptions::default());
+    let mut t = micro(3, 1, TrainOptions::default());
     let s = t.run().unwrap();
-    assert!(s.early_stopped && s.epochs_completed == 1 && t.prefetched.is_none());
-    let mut t = micro(2, 100, TrainOptions::default());
+    assert!(s.early_stopped && s.epochs_completed == 2 && t.prefetched.is_none());
+    let mut t = micro(2, 0, TrainOptions::default());
     let s = t.run().unwrap();
-    assert_eq!((s.status, s.epochs_completed, t.prefetched.is_none()), (RunStatus::Completed, 2, true));
+    assert_eq!(
+        (s.status, s.epochs_completed, s.early_stopped, t.prefetched.is_none()),
+        (RunStatus::Completed, 2, false, true)
+    );
 }
 
 #[test]
