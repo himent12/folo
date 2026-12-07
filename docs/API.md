@@ -96,7 +96,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   (`path` on `GET /api/label/jobs/{id}/images`; older servers ignore it), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
-  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `world_models` (the `/api/world` endpoints, World models below), and `world_wasm` (Studio includes the in-browser world model runtime). `folo mcp --server` refuses the
+  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (the `/api/world` endpoints, World models below), and `world_wasm` (Studio includes the in-browser world model runtime). `folo mcp --server` refuses the
   export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
   (wgpu): every physical adapter once, through its preferred backend (software adapters are left out), best first,
   so ordinal 0 is the adapter `gpu:0` and `device: auto` use. `memory_bytes` is the adapter's largest device-local
@@ -587,6 +587,10 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   "optimizer": "auto",         // auto | sgd | adamw | musgd (rule 6: MuSGD at 0.012 on folo2-* from scratch, 0.01 otherwise; docs/MODEL.md §8.2 & §11.5)
   "lr0": 0.01, "weights": null, // or a model id to fine-tune from (a published name such as "folo-n-coco" too);
                                // the run then trains the weights' architecture, whatever `arch` says
+  "cos_lr"?: false,            // optional cosine decay override (omitted when null/unset)
+  "lrf"?: 0.01,                // optional final LR ratio in (0, 1] (omitted when null/unset)
+  "warmup_epochs"?: 3.0,       // optional warmup length in epochs >= 0 (omitted when null/unset)
+  "patience"?: 100,            // optional early-stop patience in epochs (omitted when null/unset)
   "augment": { "mosaic": 1.0, "mixup": 0.0, "hsv": [0.015, 0.7, 0.4], "fliplr": 0.5, "scale": 0.5, "translate": 0.1,
                "close_mosaic": 10 },
   "seed": 0,
@@ -701,9 +705,12 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 
 ## Inference
 - `POST /api/predict` — `multipart/form-data` with `image` (file), `model_id`, optional `conf` (0.25), `iou` (0.7),
-  `max_det` (300), `tile` / `tta` (JSON strings), `per_class_conf` (JSON object mapping class id to threshold in
+  `max_det` (300), `fusion` (`none` | `vote` | `dfl` | `sebf`), `fusion_iou` (0.75), `score` (`none` | `consensus` |
+  `elc` | `dfl-consensus` | `dfl-repulse` | `dfl-cgr` | `dfl-cgr-diou`), `nms_kind` (`standard` | `diou` |
+  `soft_linear` | `soft_gaussian` | `matrix_linear` | `matrix_gaussian`), `iou_alpha` (0.5, for `folo2` `iou_head`
+  models), `tile` / `tta` (JSON strings), `per_class_conf` (JSON object mapping class id to threshold in
   `0..=1`), and `conf_inclusive` (`true` / `false`) (instead of `image`, the form may name `dataset_id` + `image_id`);
-  or JSON `{ "model_id", "dataset_id", "image_id", "conf"?, "iou"?, "max_det"?, "tile"?, "tta"?, "per_class_conf"?, "conf_inclusive"? }` →
+  or JSON `{ "model_id", "dataset_id", "image_id", "conf"?, "iou"?, "max_det"?, "fusion"?, "fusion_iou"?, "score"?, "nms_kind"?, "iou_alpha"?, "tile"?, "tta"?, "per_class_conf"?, "conf_inclusive"? }` →
   ```jsonc
   { "model_id": "m_31aa", "image": { "width": 1280, "height": 720 },
     "boxes": [ScoredBox],                       // highest score first
@@ -822,9 +829,10 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   fine-tune's scaled EMA); an `auto` rule-5+ run that trained from pretrained
   weights (`transfer`) but whose command has no `--weights` (a run continued from an imported checkpoint) ends with
   `--set auto_rule=4` (and `--set musgd.muon=.. --set musgd.sgd=..` when its weights were not the defaults), which
-  resolves the same optimizer with `lr0 = 0.01` and the MuSGD step weights it used (docs/MODEL.md §8.2); and a
-  `folo2-*` run whose recorded recipe keys or explicit `wd_eff` differ from current v2 defaults pins each difference
-  with `--set` (docs/MODEL.md §11.5).
+  resolves the same optimizer with `lr0 = 0.01` and the MuSGD step weights it used (docs/MODEL.md §8.2); and any
+  `folo-*` or `folo2-*` run whose recorded unified recipe keys (`musgd.geo`, `loss.tal.eps_free`, `loss.box_loss`,
+  `loss.box_gain`, `loss.dfl_ot_weight`, `decoupled_wd`, `cautious_wd`, `weight_decay`, or explicit `wd_eff`) differ
+  from current defaults pins each difference with `--set` (docs/MODEL.md §11.5).
   A run whose optimizer this
   server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a command that would train `auto`. `cli` is quoted for PowerShell,
   as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled

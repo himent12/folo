@@ -476,9 +476,9 @@ fn nonfinite_streak_crosses_a_checkpoint() {
 fn resuming_an_early_stopped_run_trains_no_further() {
     let ds = shapes(8, 2, 64);
     let mut t =
-        Trainer::new(TrainConfig { patience: 0, ..micro_config(3) }, data(&ds), train_opts(None).0).unwrap();
+        Trainer::new(TrainConfig { patience: 1, ..micro_config(3) }, data(&ds), train_opts(None).0).unwrap();
     let s = t.run().unwrap();
-    assert_eq!((s.epochs_completed, s.early_stopped), (1, true));
+    assert_eq!((s.epochs_completed, s.early_stopped), (2, true));
     let ckpt = TestFile::new("train-patience", "last.folo");
     t.save_checkpoint(&ckpt).unwrap();
     let (opts, log) = train_opts(None);
@@ -487,7 +487,7 @@ fn resuming_an_early_stopped_run_trains_no_further() {
     let s = r.run().unwrap();
     assert_eq!(
         (s.status, s.epochs_completed, s.early_stopped, r.schedule().step()),
-        (RunStatus::Completed, 1, true, step)
+        (RunStatus::Completed, 2, true, step)
     );
     assert!(step_events(&log).is_empty());
 }

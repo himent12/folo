@@ -1,6 +1,7 @@
 //! Dense distillation (docs/MODEL.md §8.9): student raw head outputs learn a frozen teacher's class
 //! probabilities and DFL distributions, anchor by anchor.
 
+mod cross_kd;
 mod fused;
 #[cfg(test)]
 mod tests;
@@ -11,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use super::invalid;
 use super::terms::sum_fixed_order;
 
+pub use cross_kd::{
+    cross_kd_loss, cross_kd_loss_fused, cross_kd_loss_fused_with_context, cross_kd_loss_with_context,
+};
 pub use fused::{distill_loss_fused, distill_loss_fused_with_context, fused_supported};
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -38,6 +42,9 @@ pub struct DistillConfig {
     /// GT-Verified DFL KD (`false` = legacy `max_c p_T` weighting).
     #[serde(skip_serializing_if = "is_false")]
     pub gt_verify: bool,
+    /// Zero-adapter Box + Cls CrossKD gain multiplier (`0.0` = disabled; docs/MODEL.md §11.1).
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub cross_kd_gain: f32,
 }
 
 impl Default for DistillConfig {
@@ -49,6 +56,7 @@ impl Default for DistillConfig {
             temperature: 4.0,
             bckd_gamma: 0.0,
             gt_verify: false,
+            cross_kd_gain: 0.0,
         }
     }
 }
@@ -69,7 +77,11 @@ impl DistillConfig {
         if self.teacher.trim().is_empty() {
             return Err("distill.teacher must name a .folo weights file or published weights".into());
         }
-        for (name, v) in [("distill.cls_gain", self.cls_gain), ("distill.dfl_gain", self.dfl_gain)] {
+        for (name, v) in [
+            ("distill.cls_gain", self.cls_gain),
+            ("distill.dfl_gain", self.dfl_gain),
+            ("distill.cross_kd_gain", self.cross_kd_gain),
+        ] {
             if !(0.0..=MAX_GAIN).contains(&v) {
                 return Err(format!("{name} must be a number from 0 to {MAX_GAIN}, got {v}"));
             }

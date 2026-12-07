@@ -64,9 +64,9 @@ impl Drop for Reservation {
     }
 }
 
-/// Images decoded and resized once, by dataset index.
+/// Images decoded once (optionally resized to `imgsz`), by dataset index.
 pub(crate) struct RamCache {
-    imgsz: u32,
+    imgsz: Option<u32>,
     slots: Vec<OnceLock<Entry>>,
     _reserved: Reservation,
 }
@@ -86,13 +86,24 @@ const ENTRY_OVERHEAD: u64 = (size_of::<OnceLock<Entry>>()
 /// Bytes a RAM cache of `ds` at `imgsz` holds: every image resized (its size from the dataset when known, else a
 /// full `imgsz x imgsz`), 3 bytes a pixel, plus its boxes and its entry.
 pub fn ram_cache_bytes(ds: &dyn Dataset, imgsz: u32) -> u64 {
+    ram_cache_bytes_inner(ds, Some(imgsz), imgsz)
+}
+
+fn ram_cache_bytes_inner(ds: &dyn Dataset, resize_to: Option<u32>, fallback_imgsz: u32) -> u64 {
     (0..ds.len())
         .map(|i| {
-            let (w, h) = ds.image_size(i).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((imgsz, imgsz));
-            let (rw, rh) = resized(w, h, imgsz);
-            rw * rh * 3 + size_of_val(ds.boxes(i)) as u64 + ENTRY_OVERHEAD
+            let (w, h) =
+                ds.image_size(i).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((fallback_imgsz, fallback_imgsz));
+            let (rw, rh) = match resize_to {
+                Some(sz) => resized(w, h, sz),
+                None => (w as u64, h as u64),
+            };
+            rw.saturating_mul(rh)
+                .saturating_mul(3)
+                .saturating_add(size_of_val(ds.boxes(i)) as u64)
+                .saturating_add(ENTRY_OVERHEAD)
         })
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Memory this process can still take, in bytes: what the system has available, and on Linux no more than the
@@ -281,7 +292,26 @@ impl RamCache {
     /// reserved, in [`RAM_CACHE_SHARE`] of the memory available to this process (an error saying how much it
     /// needs otherwise). Its size stays reserved until it is dropped.
     pub fn new(ds: &dyn Dataset, imgsz: u32) -> Result<Self> {
-        let need = ram_cache_bytes(ds, imgsz);
+        Self::new_inner(ds, Some(imgsz), imgsz)
+    }
+
+    /// A cache for `ds` storing original decoded images without pre-resizing (used when `multi_scale > 0.0` so
+    /// every sampled resolution resizes directly from the decoded image, matching `CacheMode::None` bit for bit).
+    /// Requires every dataset entry to report its dimensions via [`Dataset::image_size`] so the memory reservation
+    /// is exact.
+    pub fn new_raw(ds: &dyn Dataset, fallback_imgsz: u32) -> Result<Self> {
+        if (0..ds.len()).any(|i| ds.image_size(i).is_none_or(|(w, h)| w == 0 || h == 0)) {
+            return Err(DataError::Config(
+                "--cache ram with multi_scale > 0 requires known image dimensions for every image so RAM usage \
+                 can be bounded safely; open the dataset with image verification enabled or disable --cache ram"
+                    .into(),
+            ));
+        }
+        Self::new_inner(ds, None, fallback_imgsz)
+    }
+
+    fn new_inner(ds: &dyn Dataset, imgsz: Option<u32>, fallback_imgsz: u32) -> Result<Self> {
+        let need = ram_cache_bytes_inner(ds, imgsz, fallback_imgsz);
         let free = available_memory();
         let reserved = Reservation::take(&RESERVED, need, free).map_err(|others| {
             let held = if others > 0 {
@@ -289,8 +319,12 @@ impl RamCache {
             } else {
                 String::new()
             };
+            let size_note = match imgsz {
+                Some(sz) => format!("at imgsz {sz}"),
+                None => "at full decoded resolution (multi-scale)".to_string(),
+            };
             DataError::Config(format!(
-                "--cache ram needs {} for {} images at imgsz {imgsz}, more than {:.0}% of the {} of memory available \
+                "--cache ram needs {} for {} images {size_note}, more than {:.0}% of the {} of memory available \
                  to this process{held}; train without --cache, with a smaller --imgsz, or on fewer images",
                 gib(need),
                 ds.len(),
@@ -317,7 +351,10 @@ impl RamCache {
                 let orig = [s.image.width, s.image.height];
                 // Kept for the whole run: exactly its size (a pooled buffer of a larger class would hold memory
                 // the cache's reservation does not count).
-                let mut kept = resize_long_side(s, self.imgsz);
+                let mut kept = match self.imgsz {
+                    Some(sz) => resize_long_side(s, sz),
+                    None => s,
+                };
                 kept.image.data.shrink_to_fit();
                 Arc::new((kept, orig))
             })

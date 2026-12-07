@@ -329,12 +329,16 @@ pub fn retry_batch(v: u32) -> Option<u32> {
     (v > BATCHES[0]).then(|| BATCHES[batch_index(v / 2)])
 }
 
-/// Carries hidden settings (`seed`, `hsv`, `translate`) from `base` into `c`.
+/// Carries hidden settings (`seed`, `hsv`, `translate`, `cos_lr`, `patience`, `lrf`, `warmup_epochs`) from `base` into `c`.
 pub fn carry_over(base: Option<&TrainConfig>, mut c: TrainConfig) -> TrainConfig {
     if let Some(b) = base {
         c.seed = b.seed;
         c.augment.hsv = b.augment.hsv;
         c.augment.translate = b.augment.translate;
+        c.cos_lr = b.cos_lr;
+        c.patience = b.patience;
+        c.lrf = b.lrf;
+        c.warmup_epochs = b.warmup_epochs;
     }
     c
 }
@@ -591,6 +595,10 @@ mod tests {
             amp: true,
             head: Default::default(),
             compute: None,
+            cos_lr: None,
+            patience: None,
+            lrf: None,
+            warmup_epochs: None,
         };
         let edited = TrainConfig {
             name: "a-2".into(),

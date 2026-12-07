@@ -290,3 +290,61 @@ fn dfl_precision_multilevel_censored_cgr_and_consensus_scores() {
     );
     assert_eq!(consensus_scores(&[2], &nb, &[0.5, 0.9, 0.0], &[0; 3]), [0.0]);
 }
+
+#[test]
+fn dfl_cgr_diou_matches_concentric_duplicates_and_relaxes_offset_crowd_repulsion() {
+    assert_eq!(ScoreRule::DflCgrDiou.as_str(), "dfl-cgr-diou");
+    assert!(
+        ScoreRule::DflCgrDiou.is_calibrated()
+            && ScoreRule::DflCgrDiou.wants_dfl_entropy()
+            && ScoreRule::DflCgrDiou.wants_strides()
+            && !ScoreRule::DflCgrDiou.wants_bin_precisions()
+    );
+    let encoded = serde_json::to_string(&ScoreRule::DflCgrDiou).unwrap();
+    assert_eq!(encoded, "\"dfl-cgr-diou\"");
+    assert_eq!(serde_json::from_str::<ScoreRule>(&encoded).unwrap(), ScoreRule::DflCgrDiou);
+
+    // Concentric duplicate (same center, rho = 0): DIoU == IoU, so scores match `dfl_cgr_scores` identically.
+    let conc = [b(0., 0., 100., 100.), b(8., 8., 92., 92.)];
+    let cgr_conc =
+        dfl_cgr_scores(&[0, 1], &conc, &conc, &[0.9, 0.5], &[0, 0], Some(&[0, 1]), 0.78, None, None);
+    let diou_conc =
+        dfl_cgr_diou_scores(&[0, 1], &conc, &conc, &[0.9, 0.5], &[0, 0], Some(&[0, 1]), 0.78, None, None);
+    assert_eq!(diou_conc, cgr_conc);
+
+    // Adjacent overlapping same-class objects (e.g. crowded RBCs/pills): offset centers reduce false repulsion.
+    let crowd = [b(0., 0., 100., 100.), b(35., 0., 135., 100.)];
+    let cgr_crowd =
+        dfl_cgr_scores(&[0, 1], &crowd, &crowd, &[0.9, 0.6], &[0, 0], Some(&[0, 1]), 0.78, None, None);
+    let diou_crowd =
+        dfl_cgr_diou_scores(&[0, 1], &crowd, &crowd, &[0.9, 0.6], &[0, 0], Some(&[0, 1]), 0.78, None, None);
+    assert_eq!(diou_crowd[0], cgr_crowd[0], "highest-scoring box receives no repulsion");
+    assert!(
+        diou_crowd[1] > cgr_crowd[1],
+        "offset crowd neighbor should be penalized less: diou={} vs cgr={}",
+        diou_crowd[1],
+        cgr_crowd[1]
+    );
+    assert!(diou_crowd.iter().all(|s| s.is_finite() && *s > 0.0 && *s < 1.0));
+
+    // Integration through `nms_detections` with SEBF + DflCgrDiou.
+    let dets = [
+        det(b(0., 0., 100., 100.), 0.90, 0),
+        det(b(2., 1., 101., 99.), 0.80, 0),
+        det(b(35., 0., 135., 100.), 0.60, 0),
+    ];
+    let cfg_cgr = NmsConfig {
+        conf: 0.0,
+        iou: 0.78,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflCgr,
+        ..NmsConfig::default()
+    };
+    let cfg_diou = NmsConfig { score: ScoreRule::DflCgrDiou, ..cfg_cgr.clone() };
+    let out_cgr = nms_detections(&dets, &cfg_cgr);
+    let out_diou = nms_detections(&dets, &cfg_diou);
+    assert_eq!(out_cgr.len(), 2);
+    assert_eq!(out_diou.len(), 2);
+    assert_eq!(out_diou[0].bbox, out_cgr[0].bbox);
+    assert!(out_diou[1].score > out_cgr[1].score);
+}

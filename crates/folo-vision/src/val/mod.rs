@@ -44,6 +44,8 @@ pub struct ValConfig {
     pub head: Option<HeadMode>,
     /// Evaluation settings forwarded to [`Evaluator::with_config`].
     pub eval: EvalConfig,
+    /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
+    pub iou_alpha: f32,
 }
 
 impl ValConfig {
@@ -59,7 +61,20 @@ impl ValConfig {
             keep_detections: false,
             head: None,
             eval: EvalConfig::default(),
+            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
         }
+    }
+
+    /// Builder setting FOLO v2 localization-quality fusion exponent `iou_alpha` in `[0, 1)`.
+    pub fn with_iou_alpha(mut self, iou_alpha: f32) -> Self {
+        self.iou_alpha = iou_alpha;
+        self
+    }
+
+    /// Builder setting the NMS suppression rule (`self.nms.nms_kind`).
+    pub fn with_nms_kind(mut self, nms_kind: crate::nms::NmsKind) -> Self {
+        self.nms.nms_kind = nms_kind;
+        self
     }
 }
 
@@ -287,7 +302,9 @@ fn validate_counted_inner(
             let (nc, mode, a) = (output.num_classes, output.mode, output.num_anchors());
             let cap = pair_capacity(most.load(Ordering::Relaxed), a, nc);
             let aux = output.dfl_aux_outputs(&cfg.nms)?;
-            let images = if let Some(iou_raw) = &det_out.iou_raw {
+            let images = if cfg.iou_alpha > 0.0
+                && let Some(iou_raw) = &det_out.iou_raw
+            {
                 if !output.box_raw.device().is_cpu()
                     && a > 0
                     && iou_raw.device() == output.box_raw.device()
@@ -300,7 +317,7 @@ fn validate_counted_inner(
                         anchors: a,
                     }
                 } else {
-                    Outputs::Host(det_out.decode_images(DEFAULT_IOU_FUSION_ALPHA)?)
+                    Outputs::Host(det_out.decode_images(cfg.iou_alpha)?)
                 }
             } else if output.box_raw.device().is_cpu() {
                 Outputs::Host(output.decode_images()?)
@@ -353,13 +370,14 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
         || !unit(n.iou)
         || !unit(n.fusion_iou)
         || !unit(cfg.sample_conf)
+        || !(0.0..1.0).contains(&cfg.iou_alpha)
         || n.max_det == 0
         || n.max_candidates == 0
     {
         return Err(Error::Config(format!(
-            "validation needs conf, iou, fusion_iou and sample_conf in 0..=1 and max_det, max_candidates >= 1; got \
-             conf {} iou {} fusion_iou {} sample_conf {} max_det {} max_candidates {}",
-            n.conf, n.iou, n.fusion_iou, cfg.sample_conf, n.max_det, n.max_candidates
+            "validation needs conf, iou, fusion_iou and sample_conf in 0..=1, iou_alpha in [0, 1) and max_det, max_candidates >= 1; got \
+             conf {} iou {} fusion_iou {} sample_conf {} iou_alpha {} max_det {} max_candidates {}",
+            n.conf, n.iou, n.fusion_iou, cfg.sample_conf, cfg.iou_alpha, n.max_det, n.max_candidates
         )));
     }
     if let Some(map) = &n.per_class_conf {
@@ -511,7 +529,7 @@ impl Post<'_> {
                     host[1].with_f32_slice(|iou_vals| {
                         let mut images = crate::model::HeadOutput::split_decoded(all, a, nc);
                         for ((_, scores), iou_img) in images.iter_mut().zip(iou_vals.chunks_exact(a)) {
-                            fuse_cls_iou_scores(scores, iou_img, nc, DEFAULT_IOU_FUSION_ALPHA);
+                            fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
                         }
                         run_images(images, &aux)
                     })

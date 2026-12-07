@@ -276,11 +276,89 @@ impl FoloModel {
     /// Transfer learning: partial loading for training (copies loaded `head.*` weights into `head.o2o.*` when
     /// initialising a dual-head `o2o` model from an `o2m` checkpoint).
     pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport> {
-        let mut report = self.load(file, LoadOptions::partial(Purpose::Training))?;
+        self.transfer_from_with_ema(file, false)
+    }
+
+    /// Transfer learning with optional EMA source selection: when `load_ema` is true and `file` carries
+    /// `ema.*` tensors (for example a full training checkpoint), loads from the `ema.*` namespace instead
+    /// of the raw live model weights; otherwise falls back to loading the model namespace.
+    pub fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
+        let opts = if load_ema && file.has_ema() {
+            ensure_unfused_for_transfer_v1(self.fused, file)?;
+            LoadOptions::partial(Purpose::Inference)
+        } else {
+            LoadOptions::partial(Purpose::Training)
+        };
+        let mut report = self.load(file, opts)?;
         if self.has_o2o() && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
             copy_o2o_transfer(self.state(), &mut report, |name| {
                 name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}"))
             })?;
+        }
+        Ok(report)
+    }
+}
+
+fn ensure_unfused_for_transfer_v1(model_fused: bool, file: &ModelFile) -> Result<()> {
+    if file.metadata().fused {
+        return Err(Error::Load(
+            "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
+             inference; load an unfused weights file or a checkpoint to train"
+                .into(),
+        ));
+    }
+    if model_fused {
+        return Err(Error::Load(
+            "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+impl crate::model::Detector {
+    /// Transfer learning with optional EMA source selection: when `load_ema` is true and `file` carries
+    /// `ema.*` tensors (for example a full training checkpoint), loads from the `ema.*` namespace instead
+    /// of the raw live model weights; otherwise falls back to [`Self::transfer_from`].
+    pub fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
+        if !load_ema || !file.has_ema() {
+            return self.transfer_from(file);
+        }
+        if file.metadata().fused {
+            return Err(Error::Load(
+                "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
+                 inference; load an unfused weights file or a checkpoint to train"
+                    .into(),
+            ));
+        }
+        if self.is_fused() {
+            return Err(Error::Load(
+                match self {
+                    Self::V1(_) => {
+                        "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train"
+                    }
+                    Self::V2(_) => {
+                        "this model is fused (WS-QARep + Conv+BN folded) and can only be loaded for inference; build an unfused model to train"
+                    }
+                }
+                .into(),
+            ));
+        }
+        let opts = LoadOptions::partial(Purpose::Inference);
+        let mut report = match self {
+            Self::V1(m) => m.load(file, opts)?,
+            Self::V2(m) => m.load(file, opts)?,
+        };
+        if self.has_o2o() && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
+            match self {
+                Self::V1(m) => copy_o2o_transfer(m.state(), &mut report, |name| {
+                    name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}"))
+                })?,
+                Self::V2(m) => copy_o2o_transfer(m.state(), &mut report, |name| {
+                    let (level, suffix) = name.strip_prefix("head.cls.")?.split_once('.')?;
+                    Some(format!("head.o2o.{level}.cls.{suffix}"))
+                })?,
+            }
         }
         Ok(report)
     }

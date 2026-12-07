@@ -18,10 +18,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::AppState;
 use crate::error::{ApiJson, ApiPath, ApiQuery, Error, Result};
 use crate::store::{
-    DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF, DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST,
-    DynamicAxes, ImageData, ImageQuery, IssueQuery, PredictInput, PredictOptions, PredictSource, Store,
+    BoxFusion, DEFAULT_IOU_FUSION_ALPHA, DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF,
+    DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST, DynamicAxes, FUSION_IOU, ImageData, ImageQuery,
+    IssueQuery, NmsKind, PredictInput, PredictOptions, PredictPostproc, PredictSource, ScoreRule, Store,
     ThresholdCalibration, TileConfig, TtaConfig, ValDiagConfig, ValDiagnostics, WeightsBody, WeightsFormat,
-    check_per_class_conf, check_predict_options,
+    check_per_class_conf, check_predict_options, check_predict_postproc,
 };
 
 use super::{
@@ -424,6 +425,60 @@ struct PredictJsonBody {
     per_class_conf: Option<BTreeMap<u32, f32>>,
     #[serde(default)]
     conf_inclusive: bool,
+    #[serde(default)]
+    fusion: Option<BoxFusion>,
+    #[serde(default)]
+    fusion_iou: Option<f32>,
+    #[serde(default)]
+    score: Option<ScoreRule>,
+    #[serde(default)]
+    nms_kind: Option<serde_json::Value>,
+    #[serde(default)]
+    iou_alpha: Option<f32>,
+}
+
+fn parse_nms_kind_str(s: &str) -> Result<NmsKind> {
+    let trimmed = s.trim();
+    if trimmed.starts_with('{') {
+        return parse_json("nms_kind", trimmed);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "standard" => Ok(NmsKind::Standard),
+        "diou" => Ok(NmsKind::Diou),
+        "soft_linear" | "soft-linear" => Ok(NmsKind::SoftLinear),
+        "soft_gaussian" | "soft-gaussian" => {
+            Ok(NmsKind::SoftGaussian { sigma: folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA })
+        }
+        "matrix_linear" | "matrix-linear" => Ok(NmsKind::MatrixLinear),
+        "matrix_gaussian" | "matrix-gaussian" => {
+            Ok(NmsKind::MatrixGaussian { sigma: folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA })
+        }
+        other => Err(field_err(
+            "nms_kind",
+            format!(
+                "expected standard, diou, soft_linear, soft_gaussian, matrix_linear, matrix_gaussian, or a \
+                 tagged JSON object, got `{other}`"
+            ),
+        )),
+    }
+}
+
+fn parse_nms_kind_value(raw: Option<serde_json::Value>) -> Result<NmsKind> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(NmsKind::Standard),
+        Some(serde_json::Value::String(s)) => parse_nms_kind_str(&s),
+        Some(v) => serde_json::from_value(v).map_err(|e| field_err("nms_kind", e)),
+    }
+}
+
+fn parse_box_fusion_str(s: &str) -> Result<BoxFusion> {
+    serde_json::from_value(serde_json::Value::String(s.trim().to_ascii_lowercase()))
+        .map_err(|e| field_err("fusion", e))
+}
+
+fn parse_score_rule_str(s: &str) -> Result<ScoreRule> {
+    serde_json::from_value(serde_json::Value::String(s.trim().to_ascii_lowercase()))
+        .map_err(|e| field_err("score", e))
 }
 
 fn parse_tile_value(raw: Option<serde_json::Value>, default_max_det: u32) -> Result<Option<TileConfig>> {
@@ -447,11 +502,12 @@ fn parse_json<T: DeserializeOwned>(name: &str, text: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|e| field_err(name, e))
 }
 
-async fn parse_multipart(mut mp: Multipart) -> Result<PredictInput> {
+async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, PredictPostproc)> {
     let (mut image, mut model_id, mut dataset_id, mut image_id) = (None, None, None, None);
     let (mut conf, mut iou, mut max_det) =
         (folo_api::default_conf(), folo_api::default_iou(), folo_api::default_max_det());
     let (mut tile_raw, mut tta, mut per_class_conf, mut conf_inclusive) = (None, None, None, false);
+    let mut postproc = PredictPostproc::default();
     while let Some(field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
         let name = field.name().unwrap_or("").to_string();
         if name == "image" {
@@ -473,6 +529,11 @@ async fn parse_multipart(mut mp: Multipart) -> Result<PredictInput> {
                 per_class_conf = Some(parse_json("per_class_conf", text)?)
             }
             "conf_inclusive" if !text.is_empty() => conf_inclusive = parse_str("conf_inclusive", text)?,
+            "fusion" if !text.is_empty() => postproc.fusion = parse_box_fusion_str(text)?,
+            "fusion_iou" if !text.is_empty() => postproc.fusion_iou = parse_str("fusion_iou", text)?,
+            "score" if !text.is_empty() => postproc.score = parse_score_rule_str(text)?,
+            "nms_kind" if !text.is_empty() => postproc.nms_kind = parse_nms_kind_str(text)?,
+            "iou_alpha" if !text.is_empty() => postproc.iou_alpha = parse_str("iou_alpha", text)?,
             _ => {}
         }
     }
@@ -480,16 +541,19 @@ async fn parse_multipart(mut mp: Multipart) -> Result<PredictInput> {
         model_id.filter(|m| !m.is_empty()).ok_or_else(|| field_err("model_id", "missing or empty"))?;
     let source = resolve_predict_source(image, dataset_id, image_id)?;
     let tile = parse_tile_value(tile_raw, max_det)?;
-    Ok(PredictInput {
-        model_id,
-        source,
-        conf,
-        iou,
-        max_det,
-        options: PredictOptions { tta, tile },
-        per_class_conf,
-        conf_inclusive,
-    })
+    Ok((
+        PredictInput {
+            model_id,
+            source,
+            conf,
+            iou,
+            max_det,
+            options: PredictOptions { tta, tile },
+            per_class_conf,
+            conf_inclusive,
+        },
+        postproc,
+    ))
 }
 
 fn resolve_predict_source(
@@ -517,7 +581,7 @@ fn resolve_predict_source(
     }
 }
 
-fn parse_json_predict(body: PredictJsonBody) -> Result<PredictInput> {
+fn parse_json_predict(body: PredictJsonBody) -> Result<(PredictInput, PredictPostproc)> {
     let r = body.base;
     if r.model_id.trim().is_empty() {
         return Err(field_err("model_id", "missing or empty"));
@@ -529,16 +593,26 @@ fn parse_json_predict(body: PredictJsonBody) -> Result<PredictInput> {
         ));
     }
     let tile = parse_tile_value(body.tile, r.max_det)?;
-    Ok(PredictInput {
-        model_id: r.model_id,
-        source: PredictSource::Dataset { dataset_id: r.dataset_id, image_id: r.image_id },
-        conf: r.conf,
-        iou: r.iou,
-        max_det: r.max_det,
-        options: PredictOptions { tta: body.tta, tile },
-        per_class_conf: body.per_class_conf,
-        conf_inclusive: body.conf_inclusive,
-    })
+    let postproc = PredictPostproc {
+        fusion: body.fusion.unwrap_or_default(),
+        fusion_iou: body.fusion_iou.unwrap_or(FUSION_IOU),
+        score: body.score.unwrap_or_default(),
+        nms_kind: parse_nms_kind_value(body.nms_kind)?,
+        iou_alpha: body.iou_alpha.unwrap_or(DEFAULT_IOU_FUSION_ALPHA),
+    };
+    Ok((
+        PredictInput {
+            model_id: r.model_id,
+            source: PredictSource::Dataset { dataset_id: r.dataset_id, image_id: r.image_id },
+            conf: r.conf,
+            iou: r.iou,
+            max_det: r.max_det,
+            options: PredictOptions { tta: body.tta, tile },
+            per_class_conf: body.per_class_conf,
+            conf_inclusive: body.conf_inclusive,
+        },
+        postproc,
+    ))
 }
 
 fn check_thresholds(p: &PredictInput) -> Result<()> {
@@ -558,13 +632,20 @@ fn check_thresholds(p: &PredictInput) -> Result<()> {
 }
 
 async fn predict(State(st): St, req: Request) -> Result<Json<PredictResponse>> {
-    let input = if is_multipart(&req) {
+    let (input, postproc) = if is_multipart(&req) {
         parse_multipart(Multipart::from_request(req, &st).await?).await?
     } else {
         parse_json_predict(ApiJson::<PredictJsonBody>::from_request(req, &st).await?.0)?
     };
     check_thresholds(&input)?;
-    json(&st, move |s| s.predict(input)).await
+    check_predict_postproc(&postproc)?;
+    json(
+        &st,
+        move |s| {
+            if postproc.is_default() { s.predict(input) } else { s.predict_with_postproc(input, postproc) }
+        },
+    )
+    .await
 }
 
 async fn predict_stream() -> Error {
@@ -619,6 +700,11 @@ mod tests {
             tta: None,
             per_class_conf: None,
             conf_inclusive: false,
+            fusion: None,
+            fusion_iou: None,
+            score: None,
+            nms_kind: None,
+            iou_alpha: None,
         };
         assert!(
             matches!(resolve_predict_source(Some(vec![1, 2, 3]), None, None).unwrap(), PredictSource::Upload(b) if b == [1, 2, 3])
@@ -657,7 +743,8 @@ mod tests {
         let mut padded_req = json_body(" m_1 ", " ds_1 ", " 0 ");
         padded_req.per_class_conf = Some(BTreeMap::from([(0, 0.35), (1, 0.6)]));
         padded_req.conf_inclusive = true;
-        let padded = parse_json_predict(padded_req).unwrap();
+        let (padded, postproc) = parse_json_predict(padded_req).unwrap();
+        assert!(postproc.is_default());
         assert_eq!(
             (padded.model_id.as_str(), &padded.per_class_conf, padded.conf_inclusive),
             (" m_1 ", &Some(BTreeMap::from([(0, 0.35), (1, 0.6)])), true)
@@ -696,5 +783,50 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_config"));
+
+        // Post-processing overrides (`fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`).
+        let pp_req: PredictJsonBody = serde_json::from_value(serde_json::json!({
+            "model_id": "m_1",
+            "dataset_id": "ds_1",
+            "image_id": "0",
+            "fusion": "sebf",
+            "fusion_iou": 0.78,
+            "score": "dfl-cgr-diou",
+            "nms_kind": "diou",
+            "iou_alpha": 0.25
+        }))
+        .unwrap();
+        let (_, pp) = parse_json_predict(pp_req).unwrap();
+        assert_eq!(
+            (pp.fusion, pp.fusion_iou, pp.score, pp.nms_kind, pp.iou_alpha),
+            (BoxFusion::Sebf, 0.78, ScoreRule::DflCgrDiou, NmsKind::Diou, 0.25)
+        );
+        check_predict_postproc(&pp).unwrap();
+
+        assert_eq!(
+            parse_nms_kind_str(r#"{"kind":"soft_gaussian","sigma":0.4}"#).unwrap(),
+            NmsKind::SoftGaussian { sigma: 0.4 }
+        );
+        assert_eq!(parse_box_fusion_str("SEBF").unwrap(), BoxFusion::Sebf);
+        assert_eq!(parse_score_rule_str("DFL-CGR").unwrap(), ScoreRule::DflCgr);
+        assert!(parse_box_fusion_str("bogus").is_err());
+        assert!(parse_score_rule_str("bogus").is_err());
+        assert!(parse_nms_kind_str("bogus").is_err());
+
+        for bad in [
+            PredictPostproc { fusion_iou: 1.5, ..Default::default() },
+            PredictPostproc { iou_alpha: -0.1, ..Default::default() },
+            PredictPostproc { iou_alpha: 1.0, ..Default::default() },
+            PredictPostproc { nms_kind: NmsKind::SoftGaussian { sigma: 0.0 }, ..Default::default() },
+            PredictPostproc { nms_kind: NmsKind::SoftLinear, score: ScoreRule::DflCgr, ..Default::default() },
+            PredictPostproc {
+                nms_kind: NmsKind::MatrixLinear,
+                fusion: BoxFusion::Sebf,
+                ..Default::default()
+            },
+        ] {
+            let err = check_predict_postproc(&bad).unwrap_err();
+            assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"));
+        }
     }
 }

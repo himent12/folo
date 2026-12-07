@@ -24,16 +24,18 @@ use crate::error::Result;
 #[path = "store_diag.rs"]
 mod diag;
 pub use diag::{
-    AutoBatchOptions, ClassThreshold, CloudPreemptionStatus, DEFAULT_MAX_PREEMPT_RETRIES, DEFAULT_TTA_SCALES,
-    DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF, DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST,
-    DynamicAxes, FEATURE_BENCH_GENERATED_SOURCE, FEATURE_BENCH_UPLOAD_SAFE, FEATURE_CLOUD_SPOT_RESUME,
-    FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH, FEATURE_PREDICT_OPTIONS, FEATURE_THRESHOLD_CALIBRATION,
-    FEATURE_TRAIN_AUTO_BATCH, FEATURE_VAL_DIAGNOSTICS, ImageDiagnostics, MAX_PREDICT_CROP_BYTES,
-    MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES, MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES,
-    MAX_VAL_DIAG_WORST, OperatingPoint, PredictOptions, RunOptions, ThresholdCalibration, TileConfig,
-    TileMergeMetric, TtaConfig, ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended,
-    check_arch_override, check_auto_batch_options, check_export_axes, check_max_preempt_retries,
-    check_per_class_conf, check_predict_options, check_predict_workload, check_val_diag_config,
+    AutoBatchOptions, BoxFusion, ClassThreshold, CloudPreemptionStatus, DEFAULT_IOU_FUSION_ALPHA,
+    DEFAULT_MAX_PREEMPT_RETRIES, DEFAULT_TTA_SCALES, DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF,
+    DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST, DynamicAxes, FEATURE_BENCH_GENERATED_SOURCE,
+    FEATURE_BENCH_UPLOAD_SAFE, FEATURE_CLOUD_SPOT_RESUME, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH,
+    FEATURE_PREDICT_OPTIONS, FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH,
+    FEATURE_TRAIN_SCHEDULE_OVERRIDES, FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics,
+    MAX_PREDICT_CROP_BYTES, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES,
+    MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES, MAX_VAL_DIAG_WORST, NmsKind, OperatingPoint, PredictOptions,
+    PredictPostproc, RunOptions, ScoreRule, ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig,
+    ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_arch_override,
+    check_auto_batch_options, check_export_axes, check_max_preempt_retries, check_per_class_conf,
+    check_predict_options, check_predict_postproc, check_predict_workload, check_val_diag_config,
     default_run_name_for_arch, effective_arch, parse_arch_override, validate_per_class_conf,
 };
 
@@ -742,6 +744,20 @@ pub trait Store: Send + Sync + 'static {
 
     /// Runs inference on one image.
     fn predict(&self, input: PredictInput) -> Result<PredictResponse>;
+
+    /// Runs inference on one image with optional post-processing overrides (`fusion`, `score`, `fusion_iou`,
+    /// `nms_kind`, `iou_alpha`). Delegates to [`Store::predict`] when `postproc` is default.
+    fn predict_with_postproc(
+        &self,
+        input: PredictInput,
+        postproc: PredictPostproc,
+    ) -> Result<PredictResponse> {
+        check_predict_postproc(&postproc)?;
+        if postproc.is_default() {
+            return self.predict(input);
+        }
+        Err(crate::error::Error::not_implemented("prediction post-processing overrides"))
+    }
 
     /// Exports a model (`POST /api/models/{id}/export`), optionally with independent ONNX dynamic axes
     /// (`dynamic_batch`, `dynamic_hw`). Uniform axes (`NONE` or `ALL`) delegate to [`Store::export_model`]; split

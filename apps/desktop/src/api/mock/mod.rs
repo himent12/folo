@@ -303,6 +303,10 @@ impl RunSpec {
             amp: false,
             head: Default::default(),
             compute: None,
+            cos_lr: None,
+            patience: None,
+            lrf: None,
+            warmup_epochs: None,
         };
         Self { id, config, status, step, spe, hrs, map_max, ips, model: None, error: None }
     }

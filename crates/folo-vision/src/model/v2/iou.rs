@@ -90,9 +90,12 @@ pub fn iou_quality_loss(
         });
     }
 
-    let mut fg_idx = Vec::with_capacity(n_fg);
-    let mut anc_xy = Vec::with_capacity(n_fg * 2);
-    let mut gt_grid = Vec::with_capacity(n_fg * 4);
+    let box_total = b.checked_mul(c_box).and_then(|v| v.checked_mul(a));
+    let flat_box_ok = box_total.is_some_and(|n| n <= u32::MAX as usize);
+    let mut idx_buf = Vec::with_capacity(if flat_box_ok { n_fg * (1 + c_box) } else { n_fg });
+    // Single packed F32 upload in contiguous SoA layout:
+    // `[px, py, gt_x1, gt_y1, gt_x2, gt_y2, area_gt, weight]` (8 * n_fg) + `bins` (reg_max).
+    let mut packed = vec![0.0f32; 8 * n_fg + reg_max];
     for k in 0..n_fg {
         let img = asg.image[k] as usize;
         let an = asg.anchor[k] as usize;
@@ -105,50 +108,84 @@ pub fn iou_quality_loss(
         if !s.is_finite() || s <= 0.0 {
             return Err(invalid(format!("anchor {an} has invalid stride {s} (must be finite and > 0)")));
         }
-        fg_idx.push((img * a + an) as u32);
+        idx_buf.push((img * a + an) as u32);
         let [px, py] = anchors.points[an];
         let gt = asg.target[k];
-        anc_xy.extend_from_slice(&[px, py]);
-        gt_grid.extend_from_slice(&[gt.x1 / s, gt.y1 / s, gt.x2 / s, gt.y2 / s]);
+        let (gx1, gy1, gx2, gy2) = (gt.x1 / s, gt.y1 / s, gt.x2 / s, gt.y2 / s);
+        packed[k] = px;
+        packed[n_fg + k] = py;
+        packed[2 * n_fg + k] = gx1;
+        packed[3 * n_fg + k] = gy1;
+        packed[4 * n_fg + k] = gx2;
+        packed[5 * n_fg + k] = gy2;
+        packed[6 * n_fg + k] = (gx2 - gx1).max(0.0) * (gy2 - gy1).max(0.0);
+        packed[7 * n_fg + k] = asg.score[k];
+    }
+    for r in 0..reg_max {
+        packed[8 * n_fg + r] = r as f32;
+    }
+    if flat_box_ok {
+        // Gather `[4, n_fg, reg_max]` directly from `[B, 4 * reg_max, A]` without transposing the full tensor.
+        for side in 0..4 {
+            for k in 0..n_fg {
+                let img = asg.image[k] as usize;
+                let an = asg.anchor[k] as usize;
+                let base = img * c_box * a + side * reg_max * a + an;
+                for r in 0..reg_max {
+                    idx_buf.push((base + r * a) as u32);
+                }
+            }
+        }
     }
 
-    let idx_t = Tensor::from_vec(fg_idx, [n_fg])?.to_device(dev)?;
-    let iou_logits = iou_f32.reshape([b * a])?.index_select(0, &idx_t)?;
+    let idx_len = idx_buf.len();
+    let all_idx = Tensor::from_vec(idx_buf, [idx_len])?.to_device(dev)?;
+    let packed_t = Tensor::from_vec(packed, [8 * n_fg + reg_max])?.to_device(dev)?;
+    let iou_idx = all_idx.narrow(0, 0, n_fg)?;
+    let iou_logits = iou_f32.reshape([b * a])?.index_select(0, &iou_idx)?;
 
     // Detached predicted-vs-GT plain IoU in grid units (device-agnostic, zero host sync).
     let target_iou = {
         let _g = no_grad();
-        let box_f32 =
-            if box_raw.dtype() == DType::F32 { box_raw.clone() } else { box_raw.to_dtype(DType::F32)? };
-        let fg_box = box_f32
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape([b * a, 4 * reg_max])?
-            .index_select(0, &idx_t)?
-            .reshape([n_fg, 4, reg_max])?;
-        let probs = fg_box.softmax(-1)?;
-        let bins =
-            Tensor::from_vec((0..reg_max).map(|i| i as f32).collect(), [1, 1, reg_max])?.to_device(dev)?;
-        let ltrb = probs.mul(&bins)?.sum(2, false)?; // [N_fg, 4]
-        let anc = Tensor::from_vec(anc_xy, [n_fg, 2])?.to_device(dev)?;
-        let gt = Tensor::from_vec(gt_grid, [n_fg, 4])?.to_device(dev)?;
-        let col = |t: &Tensor, k: usize| t.narrow(1, k, 1)?.squeeze(1);
-        let (px, py) = (col(&anc, 0)?, col(&anc, 1)?);
-        let (pd_x1, pd_y1) = (px.sub(&col(&ltrb, 0)?)?, py.sub(&col(&ltrb, 1)?)?);
-        let (pd_x2, pd_y2) = (px.add(&col(&ltrb, 2)?)?, py.add(&col(&ltrb, 3)?)?);
-        let (gt_x1, gt_y1, gt_x2, gt_y2) = (col(&gt, 0)?, col(&gt, 1)?, col(&gt, 2)?, col(&gt, 3)?);
+        let bins = packed_t.narrow(0, 8 * n_fg, reg_max)?.reshape([1, 1, reg_max])?;
+        let ltrb = if flat_box_ok {
+            let box_idx = all_idx.narrow(0, n_fg, n_fg * c_box)?;
+            let gathered = box_raw
+                .contiguous()?
+                .reshape([b * c_box * a])?
+                .index_select(0, &box_idx)?
+                .reshape([4, n_fg, reg_max])?;
+            let fg_box =
+                if gathered.dtype() == DType::F32 { gathered } else { gathered.to_dtype(DType::F32)? };
+            fg_box.softmax(-1)?.mul(&bins)?.sum(2, false)? // [4, n_fg]
+        } else {
+            let box_f32 =
+                if box_raw.dtype() == DType::F32 { box_raw.clone() } else { box_raw.to_dtype(DType::F32)? };
+            let fg_box = box_f32
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape([b * a, c_box])?
+                .index_select(0, &iou_idx)?
+                .reshape([n_fg, 4, reg_max])?;
+            fg_box.softmax(-1)?.mul(&bins)?.sum(2, false)?.transpose(0, 1)?.contiguous()?
+        };
+        let row = |r: usize| packed_t.narrow(0, r * n_fg, n_fg);
+        let side = |s: usize| ltrb.narrow(0, s, 1)?.squeeze(0);
+        let (px, py) = (row(0)?, row(1)?);
+        let (gt_x1, gt_y1, gt_x2, gt_y2, area_gt) = (row(2)?, row(3)?, row(4)?, row(5)?, row(6)?);
+        let (pd_x1, pd_y1) = (px.sub(&side(0)?)?, py.sub(&side(1)?)?);
+        let (pd_x2, pd_y2) = (px.add(&side(2)?)?, py.add(&side(3)?)?);
         let iw = pd_x2.minimum(&gt_x2)?.sub(&pd_x1.maximum(&gt_x1)?)?.relu()?;
         let ih = pd_y2.minimum(&gt_y2)?.sub(&pd_y1.maximum(&gt_y1)?)?.relu()?;
         let inter = iw.mul(&ih)?;
         let area_pd = pd_x2.sub(&pd_x1)?.relu()?.mul(&pd_y2.sub(&pd_y1)?.relu()?)?;
-        let area_gt = gt_x2.sub(&gt_x1)?.relu()?.mul(&gt_y2.sub(&gt_y1)?.relu()?)?;
         let union = area_pd.add(&area_gt)?.sub(&inter)?.relu()?.add_scalar(1e-7)?;
         inter.div(&union)?.clamp(0.0, 1.0)?
     };
 
     // Numerically stable BCEWithLogits(z, t) = softplus(z) - z * t.
     let bce = iou_logits.softplus()?.sub(&iou_logits.mul(&target_iou)?)?;
-    let weights = Tensor::from_vec(asg.score.clone(), [n_fg])?.to_device(dev)?;
+    let weights = packed_t.narrow(0, 7 * n_fg, n_fg)?;
     let tss = asg.target_score_sum().max(1.0) as f32;
     bce.mul(&weights)?.sum_all()?.mul_scalar((b as f32) * gain / tss)
 }
@@ -161,6 +198,42 @@ fn sigmoid_f32(x: f32) -> f32 {
         let e = x.exp();
         e / (1.0 + e)
     }
+}
+
+/// Fuse a single class probability `p_cls` with a raw localization-quality logit `iou_logit` using
+/// the exact formula of [`fuse_cls_iou_scores`], returning `(fused_score, p_iou)`.
+#[inline]
+pub(super) fn fuse_one_cls_iou(p_cls: f32, iou_logit: f32, alpha: f32) -> (f32, f32) {
+    let p_iou = sigmoid_f32(iou_logit);
+    if alpha == 0.0 {
+        return (p_cls, p_iou);
+    }
+    let s = if p_cls.is_nan() { f32::NAN } else { p_cls.clamp(0.0, 1.0) };
+    let fused = if alpha == 1.0 {
+        p_iou
+    } else if alpha == 0.5 {
+        (s * p_iou).sqrt()
+    } else {
+        s.powf(1.0 - alpha) * p_iou.powf(alpha)
+    };
+    (fused, p_iou)
+}
+
+/// Conservative pre-fusion class probability threshold such that every anchor whose fused score
+/// `p_cls^(1 - alpha) * sigmoid(iou_logit)^alpha` can exceed `cand_conf` satisfies `p_cls > pre_conf`.
+///
+/// Since `sigmoid(iou_logit) <= 1.0`, `p_cls^(1 - alpha) * p_iou^alpha > cand_conf` requires
+/// `p_cls > cand_conf^(1 / (1 - alpha))` (with a small downward rounding guard).
+#[inline]
+pub(super) fn iou_pre_conf(cand_conf: f32, alpha: f32) -> f32 {
+    if !cand_conf.is_finite() || cand_conf <= 0.0 || cand_conf >= 1.0 || alpha <= 0.0 {
+        return cand_conf;
+    }
+    if alpha >= 1.0 {
+        return -f32::MIN_POSITIVE;
+    }
+    let bound = (f64::from(cand_conf)).powf(1.0 / (1.0 - f64::from(alpha))) as f32;
+    (bound * (1.0 - 1e-5)).min(bound.next_down()).max(0.0)
 }
 
 /// Fuse per-anchor class probabilities `cls_scores` (`[A, num_classes]`, row-major) with `LazyAlignHead`'s
@@ -205,6 +278,137 @@ pub fn fuse_cls_iou_scores(cls_scores: &mut [f32], iou_logits: &[f32], num_class
         } else {
             let iou_fac = p_iou.powf(alpha);
             row.iter_mut().for_each(|s| *s = clamp01(*s).powf(cls_exp) * iou_fac);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boxes::Xyxy;
+    use crate::decode::make_anchors;
+    use folo_core::rng::Rng;
+    use folo_core::testing::{GradCheck, grad_check_with};
+
+    fn scalar_reference_iou_quality_loss(
+        iou_raw: &[f32],
+        box_raw: &[f32],
+        anchors: &Anchors,
+        asg: &BatchAssignment,
+        reg_max: usize,
+        gain: f32,
+    ) -> (f32, Vec<f32>) {
+        let (b, a) = (asg.batch, asg.num_anchors);
+        let tss = asg.target_score_sum().max(1.0) as f32;
+        let scale = (b as f32) * gain / tss;
+        let mut total = 0.0f32;
+        let mut grad = vec![0.0f32; b * a];
+        for k in 0..asg.num_fg() {
+            let (img, an) = (asg.image[k] as usize, asg.anchor[k] as usize);
+            let s = anchors.strides[an];
+            let [px, py] = anchors.points[an];
+            let gt = asg.target[k];
+            let (gx1, gy1, gx2, gy2) = (gt.x1 / s, gt.y1 / s, gt.x2 / s, gt.y2 / s);
+            let mut ltrb = [0.0f32; 4];
+            for side in 0..4 {
+                let mut m = f32::NEG_INFINITY;
+                for r in 0..reg_max {
+                    m = m.max(box_raw[(img * 4 * reg_max + side * reg_max + r) * a + an]);
+                }
+                let mut z = 0.0f32;
+                let mut e = 0.0f32;
+                for r in 0..reg_max {
+                    let p = (box_raw[(img * 4 * reg_max + side * reg_max + r) * a + an] - m).exp();
+                    z += p;
+                    e += p * r as f32;
+                }
+                ltrb[side] = e / z;
+            }
+            let (pd_x1, pd_y1, pd_x2, pd_y2) = (px - ltrb[0], py - ltrb[1], px + ltrb[2], py + ltrb[3]);
+            let iw = (pd_x2.min(gx2) - pd_x1.max(gx1)).max(0.0);
+            let ih = (pd_y2.min(gy2) - pd_y1.max(gy1)).max(0.0);
+            let inter = iw * ih;
+            let area_pd = (pd_x2 - pd_x1).max(0.0) * (pd_y2 - pd_y1).max(0.0);
+            let area_gt = (gx2 - gx1).max(0.0) * (gy2 - gy1).max(0.0);
+            let union = (area_pd + area_gt - inter).max(0.0) + 1e-7;
+            let target_iou = (inter / union).clamp(0.0, 1.0);
+            let z = iou_raw[img * a + an];
+            let sp = if z > 0.0 { z + (-z).exp().ln_1p() } else { z.exp().ln_1p() };
+            let w = asg.score[k];
+            total += scale * w * (sp - z * target_iou);
+            grad[img * a + an] += scale * w * (sigmoid_f32(z) - target_iou);
+        }
+        (total, grad)
+    }
+
+    #[test]
+    fn iou_quality_loss_matches_scalar_reference_grad_check_and_gpu() {
+        let anchors = make_anchors(64, 64, &[8, 16, 32], 0.5);
+        let (b, a, rm) = (2, anchors.len(), 16);
+        let mut rng = Rng::seed(505);
+        let iou_t = Tensor::randn([b, 1, a], 0.0, 1.2, &mut rng);
+        let box_t = Tensor::randn([b, 4 * rm, a], 0.0, 1.0, &mut rng);
+        let asg = BatchAssignment {
+            batch: b,
+            num_anchors: a,
+            num_classes: 3,
+            image: vec![0, 0, 1, 1, 1],
+            anchor: vec![3, 27, 10, 65, a as u32 - 1],
+            label: vec![0, 1, 2, 0, 1],
+            score: vec![0.8, 0.45, 0.9, 0.3, 0.65],
+            target: vec![
+                Xyxy::new(4.0, 4.0, 36.0, 32.0),
+                Xyxy::new(10.0, 12.0, 48.0, 50.0),
+                Xyxy::new(8.0, 6.0, 44.0, 40.0),
+                Xyxy::new(0.0, 8.0, 56.0, 60.0),
+                Xyxy::new(12.0, 16.0, 60.0, 62.0),
+            ],
+            inputs_finite: true,
+        };
+        let gain = 1.25f32;
+        let (ref_val, ref_grad) = scalar_reference_iou_quality_loss(
+            &iou_t.to_vec::<f32>().unwrap(),
+            &box_t.to_vec::<f32>().unwrap(),
+            &anchors,
+            &asg,
+            rm,
+            gain,
+        );
+
+        let iou_leaf = iou_t.detach().requires_grad_();
+        let loss = iou_quality_loss(&iou_leaf, &box_t, &anchors, &asg, rm, gain).unwrap();
+        let val = loss.item::<f32>().unwrap();
+        assert!((val - ref_val).abs() < 1e-5, "val={val} ref={ref_val}");
+        let g = loss.backward().unwrap().get(&iou_leaf).unwrap().to_vec::<f32>().unwrap();
+        let max_g = g.iter().zip(&ref_grad).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_g < 1e-6, "cpu grad diff={max_g}");
+
+        grad_check_with(
+            |v| iou_quality_loss(&v[0], &box_t, &anchors, &asg, rm, gain),
+            std::slice::from_ref(&iou_t),
+            &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 20, seed: 11 },
+        )
+        .unwrap();
+
+        if let Ok(ctx) = folo_gpu::GpuContext::shared()
+            && ctx.summary().device_type != "Cpu"
+            && let Ok(dev) = folo_gpu::init()
+        {
+            let gi = iou_t.to_device(dev).unwrap().detach().requires_grad_();
+            let gb = box_t.to_device(dev).unwrap();
+            let gl = iou_quality_loss(&gi, &gb, &anchors, &asg, rm, gain).unwrap();
+            let gval = gl.item::<f32>().unwrap();
+            assert!((gval - ref_val).abs() < 1e-4, "gpu val={gval} ref={ref_val}");
+            let gg = gl.backward().unwrap().get(&gi).unwrap().to_vec::<f32>().unwrap();
+            let max_gg = gg.iter().zip(&ref_grad).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(max_gg < 1e-5, "gpu grad diff={max_gg}");
+
+            if ctx.caps().shader_f16 {
+                let gi16 = iou_t.to_device(dev).unwrap().detach().requires_grad_();
+                let gb16 = box_t.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+                let gl16 = iou_quality_loss(&gi16, &gb16, &anchors, &asg, rm, gain).unwrap();
+                assert!((gl16.item::<f32>().unwrap() - ref_val).abs() < 2e-2);
+            }
         }
     }
 }

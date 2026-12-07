@@ -265,11 +265,18 @@ impl Exec {
             }
             self.wait(self.core.tuning.poll)?;
         };
+        let cfg = &self.entry.run().config;
+        let has_sched_overrides = cfg.cos_lr.is_some()
+            || cfg.patience.is_some()
+            || cfg.lrf.is_some()
+            || cfg.warmup_epochs.is_some();
         worker::check(
             &system,
             &health.version,
             provisioned && self.core.tuning.require_gpu,
-            self.entry.run().config.amp,
+            cfg.amp,
+            self.entry.arch_override().is_some(),
+            has_sched_overrides,
         )
         .map_err(boot_failed)?;
         if let Some(id) = &self.private.instance_id {

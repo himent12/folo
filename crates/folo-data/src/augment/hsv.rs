@@ -21,7 +21,7 @@ pub fn random_hsv(img: &mut Image, gains: [f32; 3], rng: &mut Rng) {
 }
 
 #[inline]
-fn apply_hsv_tables(img: &mut Image, t: &HsvTables) {
+pub(crate) fn apply_hsv_tables(img: &mut Image, t: &HsvTables) {
     let (stride, h) = (img.stride(), img.height as usize);
     if stride == 0 || h == 0 {
         return;

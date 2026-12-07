@@ -106,7 +106,7 @@ impl Runs {
         val_offset: u64,
         device: String,
         cloud: RunCloud,
-        max_preempt_retries: Option<u32>,
+        options: crate::store::RunOptions,
     ) -> Result<Arc<RunEntry>> {
         self.register_with_options(
             config,
@@ -116,7 +116,7 @@ impl Runs {
             val_offset,
             device,
             Some(cloud),
-            crate::store::RunOptions { max_preempt_retries, ..Default::default() },
+            options,
         )
     }
 

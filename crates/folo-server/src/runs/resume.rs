@@ -69,12 +69,7 @@ pub(crate) fn validate_checkpoint(
             "checkpoint '{checkpoint}' ({model_name}) already completed ({done}/{total} epochs)"
         )));
     }
-    if done > 0
-        && ckpt.best.fitness.is_some()
-        && ckpt_cfg
-            .as_ref()
-            .is_some_and(|c| (done as i64 - 1).saturating_sub(ckpt.best.epoch) >= c.patience as i64)
-    {
+    if ckpt_cfg.as_ref().is_some_and(|c| folo_vision::train::early_stopped_at(done, &ckpt.best, c.patience)) {
         return Err(not_resumable(format!(
             "checkpoint '{checkpoint}' ({model_name}) already stopped early after epoch {done} (best epoch {})",
             ckpt.best.epoch + 1
@@ -180,6 +175,14 @@ impl Runs {
             .filter(|(k, v)| !matches!(k.as_str(), "device" | "compute") && b.get(k.as_str()) != Some(v))
             .map(|(k, _)| k.as_str())
             .collect();
+        for (k, v) in b.as_object().unwrap() {
+            if !matches!(k.as_str(), "device" | "compute")
+                && a.get(k.as_str()) != Some(v)
+                && !differ.contains(&k.as_str())
+            {
+                differ.push(k.as_str());
+            }
+        }
         for k in extra_differ {
             if !differ.contains(&k) {
                 differ.push(k);
@@ -456,6 +459,23 @@ mod tests {
         }
         let err = runs.resume_config(id, &map(serde_json::json!({ "batch": "huge" }))).err().unwrap();
         assert_eq!((err.status, err.body.code.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"));
+
+        // Optional schedule fields (`skip_serializing_if = "Option::is_none"`) catch mismatches both ways.
+        for (bad, needle) in [
+            (serde_json::json!({ "cos_lr": true }), "cos_lr"),
+            (serde_json::json!({ "patience": 20 }), "patience"),
+            (serde_json::json!({ "lrf": 0.05 }), "lrf"),
+            (serde_json::json!({ "warmup_epochs": 1.5 }), "warmup_epochs"),
+        ] {
+            let err = runs.resume_config(id, &map(bad)).err().unwrap();
+            assert_eq!(err.body.code, "invalid_config");
+            assert!(err.body.message.contains(needle), "{}", err.body.message);
+        }
+        runs.resume_config(
+            id,
+            &map(serde_json::json!({ "cos_lr": null, "patience": null, "lrf": null, "warmup_epochs": null })),
+        )
+        .unwrap();
         runs.shutdown(None);
     }
 

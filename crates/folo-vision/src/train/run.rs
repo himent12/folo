@@ -12,13 +12,23 @@ use super::{OptimizerChoice, TrainSummary, Trainer};
 use crate::error::{Error, Result};
 use crate::val::{ValConfig, ValResult, val_metrics, validate_detector};
 
+/// Whether early stopping has triggered after `completed_epochs` finished (1-based count) given `best` and
+/// `patience`. `patience == 0` disables early stopping.
+pub fn early_stopped_at(completed_epochs: u64, best: &BestState, patience: u32) -> bool {
+    patience > 0
+        && completed_epochs > 0
+        && best.fitness.is_some()
+        && (completed_epochs.min(i64::MAX as u64) as i64 - 1).saturating_sub(best.epoch) >= patience as i64
+}
+
 /// Early stopping (§8.7): record `fitness` of 0-based epoch `e` in `best`, returning `(improved, stop)`.
+/// `patience == 0` disables early stopping.
 pub fn update_best(best: &mut BestState, e: u32, fitness: f64, patience: u32) -> (bool, bool) {
     let improved = fitness.is_finite() && best.fitness.is_none_or(|b| fitness > b);
     if improved {
         *best = BestState { epoch: e as i64, fitness: Some(fitness) };
     }
-    (improved, best.fitness.is_some() && e as i64 - best.epoch >= patience as i64)
+    (improved, early_stopped_at(u64::from(e) + 1, best, patience))
 }
 
 impl Trainer {
@@ -76,11 +86,12 @@ impl Trainer {
             None => format!(", EMA window {:.0} steps", 1.0 / (1.0 - e.contract().decay)),
         });
         let opt_tag = if self.cfg.optimizer == OptimizerChoice::Auto { "auto →" } else { "optimizer" };
+        let sched_tag = self.cfg.effective_lr_schedule().as_str();
         self.emitter.log(
             LogLevel::Info,
             format!(
                 "{} ({} params, {} classes) on {}: {} train / {} val images at {}px, batch {} × accumulate {}, \
-                 {opt_tag} {} lr0 {} momentum {}{musgd}, {} batches = {} optimizer steps per epoch, warmup {} steps{ema}",
+                 {opt_tag} {} lr0 {} momentum {}{musgd}, schedule {sched_tag}, {} batches = {} optimizer steps per epoch, warmup {} steps{ema}",
                 self.model.arch(), self.model.num_parameters(), self.data.classes.len(), self.device,
                 self.data.train.len(), self.data.val.len(), self.cfg.imgsz, self.cfg.batch, self.accumulate,
                 self.resolved.kind.as_str(), self.resolved.lr0, self.resolved.momentum,
@@ -121,11 +132,7 @@ impl Trainer {
         self.emit_startup_logs();
         let (run_start, mut clock, epochs) = (Instant::now(), Clock::default(), self.cfg.epochs);
         let (mut stopped, mut early_stopped, mut epoch_logs) = (false, false, Vec::new());
-        if self.epoch > 0
-            && self.epoch < epochs
-            && self.best.fitness.is_some()
-            && (self.epoch as i64 - 1) - self.best.epoch >= self.cfg.patience as i64
-        {
+        if self.epoch < epochs && early_stopped_at(u64::from(self.epoch), &self.best, self.cfg.patience) {
             self.emitter.log(
                 LogLevel::Info,
                 format!(
@@ -142,7 +149,9 @@ impl Trainer {
                 break;
             }
             let (e, a) = (self.epoch, &self.cfg.augment);
-            if e > 0 && a.mosaic > 0.0 && a.mosaic_active(e - 1, epochs) && !a.mosaic_active(e, epochs) {
+            let mosaic_just_closed =
+                e > 0 && a.mosaic > 0.0 && a.mosaic_active(e - 1, epochs) && !a.mosaic_active(e, epochs);
+            if mosaic_just_closed {
                 self.emitter.log(
                     LogLevel::Info,
                     format!("closing mosaic for the last {} epochs", a.close_mosaic_epochs(epochs)),
@@ -154,6 +163,12 @@ impl Trainer {
                 stopped = true;
                 break;
             };
+            if self.cfg.ema_bn_recalibrate_batches > 0
+                && self.ema.is_some()
+                && (e + 1 == epochs || mosaic_just_closed)
+            {
+                self.recalibrate_ema_bn(e)?;
+            }
             let val = self.validate_epoch()?;
             let metrics = val_metrics(&val.report);
             let (improved, stop) =
@@ -218,6 +233,42 @@ impl Trainer {
             last,
             best_weights,
         })
+    }
+
+    fn recalibrate_ema_bn(&mut self, e: u32) -> Result<()> {
+        let Some(ema) = &self.ema else { return Ok(()) };
+        let seed = self.cfg.seed.wrapping_add(0x424e_5245).wrapping_add(e as u64);
+        let report = super::bn_recal::recalibrate_bn_stats(
+            ema.module(),
+            self.data.train.clone(),
+            self.cfg.imgsz,
+            self.cfg.batch,
+            self.cfg.workers,
+            seed,
+            self.cfg.ema_bn_recalibrate_batches,
+        )?;
+        if report.restored_on_nonfinite {
+            self.emitter.log(
+                LogLevel::Warn,
+                format!(
+                    "epoch {}: EMA BatchNorm recalibration hit non-finite statistics over {} clean batches; restored previous running stats",
+                    e + 1,
+                    report.batches
+                ),
+            );
+        } else if report.batches > 0 {
+            self.emitter.log(
+                LogLevel::Info,
+                format!(
+                    "epoch {}: recalibrated {} EMA BatchNorm layers over {} clean batches ({} images)",
+                    e + 1,
+                    report.layers,
+                    report.batches,
+                    report.images
+                ),
+            );
+        }
+        Ok(())
     }
 
     fn validate_epoch(&mut self) -> Result<ValResult> {

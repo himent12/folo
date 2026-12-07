@@ -67,6 +67,15 @@ pub fn nn_error(e: folo_nn::Error) -> Error {
     engine_error(e.into())
 }
 
+/// Converts an API [`folo_api::TrainConfig`] and optional `folo2-*` architecture override into a
+/// [`folo_vision::TrainConfig`].
+pub(crate) fn train_config_from_api(
+    config: &folo_api::TrainConfig,
+    arch_override: Option<&str>,
+) -> folo_vision::Result<folo_vision::TrainConfig> {
+    folo_vision::TrainConfig::from_api_with_arch(config, arch_override)
+}
+
 fn is_auto(device: &str) -> bool {
     matches!(device.trim().to_ascii_lowercase().as_str(), "" | "auto")
 }

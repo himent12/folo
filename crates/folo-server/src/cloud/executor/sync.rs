@@ -136,6 +136,9 @@ impl Exec {
         fields.insert("device".into(), "auto".into());
         fields.insert("dataset_id".into(), synced.dataset_id.into());
         fields.insert("weights".into(), serde_json::Value::Null);
+        if let Some(arch) = self.entry.arch_override() {
+            fields.insert("arch".into(), arch.into());
+        }
         if let Some((id, ckpt)) = synced.model {
             fields.insert(if ckpt { "checkpoint" } else { "weights" }.into(), id.into());
         }

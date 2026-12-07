@@ -7,8 +7,10 @@
 //! - **`PeakSuppress` `o2o` spatial competition gate**: exact local `3×3` peak preservation with content-
 //!   adaptive lateral inhibition (`Z_o2o <= Z`), sharing `BoxBranchV2` between `o2m` and `o2o`.
 
-use folo_core::{Tensor, is_grad_enabled, with_no_grad};
-use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Module, Result, TensorKind, init};
+use folo_core::{Conv2dParams, DType, Tensor, is_grad_enabled, with_no_grad};
+use folo_nn::{
+    Activation, Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Module, Result, TensorKind, init,
+};
 use rayon::prelude::*;
 
 use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
@@ -19,6 +21,74 @@ use super::config::MAL_CLS_BIAS_PRIOR;
 
 /// `ln(e^1 - 1) = 0.54132485` so `softplus(ALPHA_INIT) == 1.0`.
 const PEAK_SUPPRESS_ALPHA_INIT: f32 = 0.541_324_85;
+
+/// Intermediate `LazyAlignHead` features extracted for zero-adapter Box + Cls CrossKD
+/// (`docs/MODEL.md` §11.1):
+/// - `box_feats[l]`: post-`box.conv0` tensor `[B, c_box, H_l, W_l]`.
+/// - `cls_feats[l]`: post-`cls.align` (or raw head input when `align` is `None`) tensor `[B, c_cls, H_l, W_l]`.
+#[derive(Clone, Debug)]
+pub struct CrossKdFeatures {
+    /// Post-`box.conv0` features for `[P3, P4, P5]`, each `[B, c_box, H_l, W_l]`.
+    pub box_feats: [Tensor; 3],
+    /// Post-`cls.align` (or raw head input) features for `[P3, P4, P5]`, each `[B, c_cls, H_l, W_l]`.
+    pub cls_feats: [Tensor; 3],
+}
+
+fn match_frozen_input_dtype(x: &Tensor, w_dtype: DType) -> Result<Tensor> {
+    if x.dtype() == w_dtype {
+        return Ok(x.clone());
+    }
+    if folo_core::autocast_dtype() == Some(DType::F16)
+        && !x.device().is_cpu()
+        && x.dtype().is_float()
+        && w_dtype.is_float()
+    {
+        return Ok(x.clone());
+    }
+    Ok(x.to_dtype(w_dtype)?)
+}
+
+fn conv2d_tensors_frozen(
+    w: &Tensor,
+    b: Option<&Tensor>,
+    p: &Conv2dParams,
+    x: &Tensor,
+    act: Activation,
+) -> Result<Tensor> {
+    let x_in = match_frozen_input_dtype(x, w.dtype())?;
+    if let Some(op) = act.unary_op() {
+        Ok(x_in.conv2d_act(w, b, p, Some(op))?)
+    } else {
+        let y = x_in.conv2d_act(w, b, p, None)?;
+        act.forward(&y)
+    }
+}
+
+fn conv2d_frozen(conv: &Conv2d, x: &Tensor, act: Activation) -> Result<Tensor> {
+    let w = conv.weight.detach();
+    let b = conv.bias.as_ref().map(Tensor::detach);
+    conv2d_tensors_frozen(&w, b.as_ref(), &conv.config().params(), x, act)
+}
+
+fn rep_conv_frozen(rep: &WsQARepConv3x3, x: &Tensor) -> Result<Tensor> {
+    if let Some(conv) = &rep.fused {
+        return conv2d_frozen(conv, x, rep.act);
+    }
+    let bn = rep
+        .bn
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("WsQARepConv3x3: missing branches and fused conv".into()))?;
+    let (w_f, shift) = with_no_grad(|| -> Result<(Tensor, Tensor)> {
+        let w_eff = rep.effective_weight()?;
+        let dt = w_eff.dtype();
+        let w_f32 = if dt == DType::F32 { w_eff } else { w_eff.to_dtype(DType::F32)? };
+        let (scale, shift) = bn.eval_scale_shift()?;
+        let w_f = w_f32.mul(&scale.reshape([rep.out_channels, 1, 1, 1])?)?;
+        if dt == DType::F32 { Ok((w_f, shift)) } else { Ok((w_f.to_dtype(dt)?, shift.to_dtype(dt)?)) }
+    })?;
+    let p = Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
+    conv2d_tensors_frozen(&w_f, Some(&shift), &p, x, rep.act)
+}
 
 /// Compact aligned box regression branch with opt-in separate `iou_out` head.
 ///
@@ -50,6 +120,24 @@ impl BoxBranchV2 {
         let box_raw = self.out.forward(&feat)?;
         let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?;
         Ok((box_raw, iou_raw))
+    }
+
+    /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, cross_feat [B, c_box, H, W])`
+    /// where `cross_feat` is the post-`conv0` tensor shared across same-`c_box` scales for zero-adapter CrossKD.
+    pub fn forward_with_cross_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> {
+        let mid = self.conv0.forward(x)?;
+        let feat = self.conv1.forward(&mid)?;
+        let box_raw = self.out.forward(&feat)?;
+        let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?;
+        Ok((box_raw, iou_raw, mid))
+    }
+
+    /// Run `conv1 -> out` on a post-`conv0` CrossKD feature map `[B, c_box, H, W]` with this branch's
+    /// weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving
+    /// autograd gradients back into `mid`.
+    pub fn forward_tail_frozen(&self, mid: &Tensor) -> Result<Tensor> {
+        let feat = rep_conv_frozen(&self.conv1, mid)?;
+        conv2d_frozen(&self.out, &feat, Activation::Identity)
     }
 
     /// Forward returning only `box_logits [B, 4·reg_max, H, W]` without computing `iou_out`.
@@ -98,6 +186,26 @@ impl ClsBranchV2 {
         let feat = self.conv0.forward(&h)?;
         let logits = self.out.forward(&feat)?;
         Ok((logits, feat))
+    }
+
+    /// Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W])` where `cross_feat` is
+    /// the post-`align` tensor (or `x` directly when `align` is `None`) for zero-adapter CrossKD.
+    pub fn forward_with_cross_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let aligned = match &self.align {
+            Some(a) => a.forward(x)?,
+            None => x.clone(),
+        };
+        let feat = self.conv0.forward(&aligned)?;
+        let logits = self.out.forward(&feat)?;
+        Ok((logits, aligned))
+    }
+
+    /// Run `conv0 -> out` on a post-`align` CrossKD feature map `[B, c_cls, H, W]` with this branch's
+    /// weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving
+    /// autograd gradients back into `aligned`.
+    pub fn forward_tail_frozen(&self, aligned: &Tensor) -> Result<Tensor> {
+        let feat = rep_conv_frozen(&self.conv0, aligned)?;
+        conv2d_frozen(&self.out, &feat, Activation::Identity)
     }
 }
 
@@ -356,6 +464,107 @@ impl LazyAlignHead {
         Ok((box_raw, Tensor::cat(&cls_outs?, 2)?, iou_raw))
     }
 
+    /// One-to-many raw outputs plus [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at all 3 levels)
+    /// with zero redundant compute.
+    pub fn forward_with_cross_features(
+        &self,
+        feats: [&Tensor; 3],
+    ) -> Result<(Tensor, Tensor, Option<Tensor>, CrossKdFeatures)> {
+        let run_box = |i: usize| -> Result<((Tensor, Option<Tensor>), Tensor)> {
+            let (b, _, h, w) = feats[i].dims4()?;
+            let (bx, iou, mid) = self.levels[i].box_branch.forward_with_cross_feat(feats[i])?;
+            let bx = bx.reshape([b, 4 * self.reg_max, h * w])?;
+            let iou = iou.map(|t| t.reshape([b, 1, h * w])).transpose()?;
+            Ok(((bx, iou), mid))
+        };
+        let run_cls = |i: usize| -> Result<(Tensor, Tensor)> {
+            let (b, _, h, w) = feats[i].dims4()?;
+            let (cls, aligned) = self.levels[i].cls_branch.forward_with_cross_feat(feats[i])?;
+            Ok((cls.reshape([b, self.num_classes, h * w])?, aligned))
+        };
+        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let (box_res, cls_res) = if cpu_eval {
+            rayon::join(|| Self::run_levels(true, run_box), || Self::run_levels(true, run_cls))
+        } else {
+            (Self::run_levels(false, run_box), Self::run_levels(false, run_cls))
+        };
+        let (box_outs, box_mids): (Vec<_>, Vec<_>) = box_res?.into_iter().unzip();
+        let (cls_outs, cls_aligned): (Vec<_>, Vec<_>) = cls_res?.into_iter().unzip();
+        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+        let cls_raw = Tensor::cat(&cls_outs, 2)?;
+        let cross = CrossKdFeatures {
+            box_feats: box_mids.try_into().expect("3 box levels"),
+            cls_feats: cls_aligned.try_into().expect("3 cls levels"),
+        };
+        Ok((box_raw, cls_raw, iou_raw, cross))
+    }
+
+    /// Run this head's frozen `o2m` tail (`box.conv1 -> box.out` and `cls.conv0 -> cls.out`) on a student's
+    /// [`CrossKdFeatures`], returning `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A])`.
+    ///
+    /// Teacher weights are strictly detached (zero gradients on teacher parameters, no BN stat updates)
+    /// while autograd gradients flow cleanly back into `feats.box_feats` and `feats.cls_feats`.
+    pub fn forward_cross_tail(&self, feats: &CrossKdFeatures) -> Result<(Tensor, Tensor)> {
+        let mut batch = None;
+        for l in 0..3 {
+            let (bb, cb, hb, wb) = feats.box_feats[l].dims4().map_err(|_| {
+                Error::Invalid(format!(
+                    "LazyAlignHead::forward_cross_tail: box_feats[{l}] {:?} must be NCHW",
+                    feats.box_feats[l].dims()
+                ))
+            })?;
+            let (bc, cc, hc, wc) = feats.cls_feats[l].dims4().map_err(|_| {
+                Error::Invalid(format!(
+                    "LazyAlignHead::forward_cross_tail: cls_feats[{l}] {:?} must be NCHW",
+                    feats.cls_feats[l].dims()
+                ))
+            })?;
+            if cb != self.c_box || cc != self.c_cls {
+                return Err(Error::Invalid(format!(
+                    "LazyAlignHead::forward_cross_tail: level {l} channels (box={cb}, cls={cc}) do not match teacher (c_box={}, c_cls={})",
+                    self.c_box, self.c_cls
+                )));
+            }
+            if (bb, hb, wb) != (bc, hc, wc) {
+                return Err(Error::Invalid(format!(
+                    "LazyAlignHead::forward_cross_tail: level {l} box_feats ({bb},{hb},{wb}) and cls_feats ({bc},{hc},{wc}) disagree"
+                )));
+            }
+            if let Some(b0) = batch
+                && b0 != bb
+            {
+                return Err(Error::Invalid(format!(
+                    "LazyAlignHead::forward_cross_tail: level {l} batch {bb} != level 0 batch {b0}"
+                )));
+            }
+            batch = Some(bb);
+        }
+        let run_box = |i: usize| -> Result<Tensor> {
+            let (b, _, h, w) = feats.box_feats[i].dims4()?;
+            Ok(self.levels[i].box_branch.forward_tail_frozen(&feats.box_feats[i])?.reshape([
+                b,
+                4 * self.reg_max,
+                h * w,
+            ])?)
+        };
+        let run_cls = |i: usize| -> Result<Tensor> {
+            let (b, _, h, w) = feats.cls_feats[i].dims4()?;
+            Ok(self.levels[i].cls_branch.forward_tail_frozen(&feats.cls_feats[i])?.reshape([
+                b,
+                self.num_classes,
+                h * w,
+            ])?)
+        };
+        let cpu_eval =
+            feats.box_feats.iter().chain(&feats.cls_feats).all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let (box_outs, cls_outs) = if cpu_eval {
+            rayon::join(|| Self::run_levels(true, run_box), || Self::run_levels(true, run_cls))
+        } else {
+            (Self::run_levels(false, run_box), Self::run_levels(false, run_cls))
+        };
+        Ok((Tensor::cat(&box_outs?, 2)?, Tensor::cat(&cls_outs?, 2)?))
+    }
+
     /// One-to-one raw outputs `(box_raw, cls_raw_o2o, iou_raw)` sharing `box_branch`.
     ///
     /// When `o2o_detach` is true and autograd is enabled, gradients stop strictly at the backbone/neck feature
@@ -474,5 +683,125 @@ mod tests {
         // Outside autocast with explicit F16 logits and F32 alpha_raw, output casts back to F16.
         let out_infer = ps.apply(&logits_f16.detach(), &feat_f32.detach()).unwrap();
         assert_eq!(out_infer.dtype(), DType::F16);
+    }
+
+    #[test]
+    fn cross_kd_forward_tail_grad_check_and_frozen_teacher() {
+        use crate::model::v2::{FoloV2Config, FoloV2Model};
+        use folo_core::testing::{GradCheck, grad_check_with};
+
+        // 1. Finite-difference gradient check on `LazyAlignHead::forward_cross_tail` (both fused & unfused).
+        for do_fuse in [false, true] {
+            let mut rng = Rng::seed(101 + u64::from(do_fuse));
+            let mut init_ctx = Init::new(&mut rng);
+            let mut head =
+                LazyAlignHead::new([8, 12, 16], [8, 16, 32], 4, 6, 3, 4, false, false, false, &mut init_ctx)
+                    .unwrap();
+            head.eval();
+            if do_fuse {
+                head.fuse_().unwrap();
+            }
+            let inputs = vec![
+                Tensor::rand_uniform([1, 4, 4, 4], -1.0, 1.0, &mut rng),
+                Tensor::rand_uniform([1, 4, 2, 2], -1.0, 1.0, &mut rng),
+                Tensor::rand_uniform([1, 4, 1, 1], -1.0, 1.0, &mut rng),
+                Tensor::rand_uniform([1, 6, 4, 4], -1.0, 1.0, &mut rng),
+                Tensor::rand_uniform([1, 6, 2, 2], -1.0, 1.0, &mut rng),
+                Tensor::rand_uniform([1, 6, 1, 1], -1.0, 1.0, &mut rng),
+            ];
+            let mut w_rng = Rng::seed(999 + u64::from(do_fuse));
+            let w_box = Tensor::randn([1, 16, 21], 0.0, 0.25, &mut w_rng);
+            let w_cls = Tensor::randn([1, 3, 21], 0.0, 0.25, &mut w_rng);
+            let opts = GradCheck { eps: 5e-3, atol: 2e-3, rtol: 2e-2, max_checks: 24, seed: 7 };
+            grad_check_with(
+                |v| {
+                    let feats = CrossKdFeatures {
+                        box_feats: [v[0].clone(), v[1].clone(), v[2].clone()],
+                        cls_feats: [v[3].clone(), v[4].clone(), v[5].clone()],
+                    };
+                    let (bx, cx) = head.forward_cross_tail(&feats).map_err(|e| {
+                        folo_core::Error::InvalidArgument { op: "forward_cross_tail", msg: e.to_string() }
+                    })?;
+                    bx.mul(&w_box)?.mean_all()?.add(&cx.mul(&w_cls)?.mean_all()?)
+                },
+                &inputs,
+                &opts,
+            )
+            .unwrap();
+
+            // Verify zero gradients on EVERY teacher parameter even when unfused.
+            let leaves: Vec<Tensor> = inputs.iter().map(|t| t.detach().requires_grad_()).collect();
+            let feats = CrossKdFeatures {
+                box_feats: [leaves[0].clone(), leaves[1].clone(), leaves[2].clone()],
+                cls_feats: [leaves[3].clone(), leaves[4].clone(), leaves[5].clone()],
+            };
+            let (bx, cx) = head.forward_cross_tail(&feats).unwrap();
+            let loss = bx
+                .square()
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .add(&cx.square().unwrap().sum_all().unwrap())
+                .unwrap();
+            let grads = loss.backward().unwrap();
+            for leaf in &leaves {
+                let g = grads.get(leaf).expect("student cross_feat gradient");
+                assert!(g.to_vec::<f32>().unwrap().iter().any(|&v| v.abs() > 1e-6));
+            }
+            for p in head.parameters() {
+                assert!(
+                    grads.get(&p).is_none(),
+                    "frozen teacher param must receive zero grad (fused={do_fuse})"
+                );
+            }
+        }
+
+        // 2. End-to-end zero-adapter `folo2-s -> folo2-n` CrossKD flow.
+        let mut rng = Rng::seed(202);
+        let teacher = FoloV2Model::with_rng(FoloV2Config::new("s", 4).unwrap(), &mut rng)
+            .unwrap()
+            .fused_eval_clone()
+            .unwrap();
+        let student = FoloV2Model::with_rng(FoloV2Config::new("n", 4).unwrap(), &mut rng).unwrap();
+        assert_eq!((teacher.head.c_box, teacher.head.c_cls), (32, 64));
+        assert_eq!((student.head.c_box, student.head.c_cls), (32, 64));
+
+        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
+        let (out, cross_feats) = student.forward_with_cross_features(&x).unwrap();
+        for l in 0..3 {
+            assert_eq!(cross_feats.box_feats[l].dims()[1], 32);
+            assert_eq!(cross_feats.cls_feats[l].dims()[1], 64);
+        }
+        let cross_out = teacher.forward_cross_tail(&cross_feats, out.anchors.clone()).unwrap();
+        assert_eq!(cross_out.box_raw.dims(), out.box_raw.dims());
+        assert_eq!(cross_out.cls_raw.dims(), out.cls_raw.dims());
+
+        let loss = cross_out
+            .box_raw
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&cross_out.cls_raw.square().unwrap().mean_all().unwrap())
+            .unwrap();
+        let grads = loss.backward().unwrap();
+        // Student backbone + neck + box.conv0 + cls.align get CrossKD gradients; student tail does not.
+        assert!(grads.get(&student.backbone.stem.conv.conv.weight).is_some());
+        assert!(
+            grads.get(&student.head.levels[0].box_branch.conv0.branches.as_ref().unwrap().w3x3).is_some()
+        );
+        assert!(grads.get(&student.head.levels[1].cls_branch.align.as_ref().unwrap().conv.weight).is_some());
+        assert!(grads.get(&student.head.levels[0].box_branch.out.weight).is_none());
+        assert!(grads.get(&student.head.levels[0].cls_branch.out.weight).is_none());
+        for p in teacher.parameters() {
+            assert!(grads.get(&p).is_none(), "teacher parameter must remain frozen");
+        }
+
+        // Mismatched `c_box`/`c_cls` (`folo2-m` has 48/96) is cleanly rejected.
+        let m_teacher = FoloV2Model::with_rng(FoloV2Config::new("m", 4).unwrap(), &mut rng)
+            .unwrap()
+            .fused_eval_clone()
+            .unwrap();
+        assert!(m_teacher.forward_cross_tail(&cross_feats, out.anchors).is_err());
     }
 }

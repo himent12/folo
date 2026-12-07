@@ -94,6 +94,14 @@ api_structs! {
             "Detection head (docs/MODEL.md §6.6): `o2m` (one-to-many, NMS at inference) or `o2o` (adds the NMS-free one-to-one branch, trained with dual assignment; the model predicts end to end without NMS).",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub compute: Option<Compute> =>
             "Train on a cloud connection instead of this machine (docs/CLOUD.md); `null` or missing trains here, on `device`.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub cos_lr: Option<bool> =>
+            "Cosine (`true`) or linear (`false`) LR decay; `null` or missing uses the trainer default (`false`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub patience: Option<u32> =>
+            "Early-stopping patience in epochs without a fitness gain (`0` disables early stopping); `null` or missing uses the trainer default (`100`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub lrf: Option<f32> =>
+            "Final LR fraction in `(0, 1]`: the last optimizer step runs at `lr0 · lrf`; `null` or missing uses the trainer default (`0.01`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub warmup_epochs: Option<f32> =>
+            "Warmup length in epochs (`>= 0`); `null` or missing uses the trainer default (`3.0`).",
     }
     /// Augmentation settings.
     #[serde(default)]

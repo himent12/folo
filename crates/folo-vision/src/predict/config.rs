@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
 use crate::model::HeadMode;
-use crate::nms::{Detection, NmsConfig};
+use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+use crate::nms::{Detection, NmsConfig, NmsKind};
 
 /// Prediction settings; defaults are MODEL.md §9.3's `predict` column at `imgsz = 640`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +31,11 @@ pub struct PredictConfig {
     pub fusion_iou: f32,
     /// How kept boxes are re-scored ([`NmsConfig::score`]).
     pub score: ScoreRule,
+    /// NMS suppression rule ([`NmsKind::Standard`] by default).
+    #[serde(default, skip_serializing_if = "NmsKind::is_standard")]
+    pub nms_kind: NmsKind,
+    /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
+    pub iou_alpha: f32,
 }
 
 impl Default for PredictConfig {
@@ -44,6 +50,8 @@ impl Default for PredictConfig {
             fusion: BoxFusion::None,
             fusion_iou: FUSION_IOU,
             score: ScoreRule::None,
+            nms_kind: NmsKind::Standard,
+            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
         }
     }
 }
@@ -65,8 +73,23 @@ impl PredictConfig {
         if !(0.0..=1.0).contains(&self.fusion_iou) {
             return Err(Error::Config(format!("fusion_iou must be in 0..=1, got {}", self.fusion_iou)));
         }
+        if !(0.0..1.0).contains(&self.iou_alpha) {
+            return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {}", self.iou_alpha)));
+        }
         if self.max_det == 0 {
             return Err(Error::Config("max_det must be at least 1".into()));
+        }
+        if let Some(sigma) = self.nms_kind.gaussian_sigma()
+            && (!sigma.is_finite() || sigma <= 0.0)
+        {
+            return Err(Error::Config(format!("Gaussian NMS sigma must be finite and > 0; got {sigma}")));
+        }
+        if self.nms_kind.is_soft() && (self.score != ScoreRule::None || self.fusion == BoxFusion::Sebf) {
+            return Err(Error::Config(
+                "cannot combine Soft-NMS or Matrix-NMS with ScoreRule rescoring or BoxFusion::Sebf \
+                 (score-decaying NMS has no hard suppression clusters)"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -79,6 +102,7 @@ impl PredictConfig {
             fusion: self.fusion,
             fusion_iou: self.fusion_iou,
             score: self.score,
+            nms_kind: self.nms_kind,
             ..NmsConfig::default()
         }
     }

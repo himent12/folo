@@ -2,26 +2,33 @@
 //!
 //! Every function here keeps boxes consistent with pixels: geometric ops transform boxes by their corners, clip
 //! them to the output and drop the ones that became too small or too thin ([`BoxFilter`]). [`TrainTransform`]
-//! chains them the way YOLO training does: mosaic → random affine → mixup → HSV → flips.
+//! chains them the way YOLO training does: mosaic → random affine → copy-paste → mixup → HSV → flips → photometric
+//! jitter (blur, grayscale, random erasing).
 //!
+//! - `copy_paste.rs`: box-level [`copy_paste`] with [`box_ioa`] occlusion guard.
 //! - `geometry.rs`: random affine, flips, [`resize_long_side`] and the box transform ([`transform_boxes`],
 //!   [`BoxFilter`]).
 //! - `hsv.rs`: HSV colour jitter ([`random_hsv`], [`apply_hsv`]).
 //! - `mosaic.rs`: [`mosaic4`], [`mosaic_affine`], and [`mixup`].
+//! - `photometric.rs`: separable 3×3 [`box_blur_3x3`], luminance [`to_grayscale`], and mild [`random_erasing`].
 //! - `pipeline.rs`: [`TrainTransform`], the training transform.
 //! - This file: [`AugmentConfig`], the parameters (`TrainConfig.augment` in docs/API.md).
 
+mod copy_paste;
 mod geometry;
 mod hsv;
 mod mosaic;
+mod photometric;
 mod pipeline;
 
+pub use copy_paste::{MAX_IOA, box_ioa, copy_paste};
 pub use geometry::{
     BoxFilter, affine_sample, flip_lr, flip_ud, random_affine, random_affine_matrix, resize_long_side,
     transform_boxes,
 };
 pub use hsv::{apply_hsv, random_hsv};
 pub use mosaic::{mixup, mosaic_affine, mosaic4};
+pub use photometric::{MIN_VISIBLE_AREA_RATIO, box_blur_3x3, random_erasing, to_grayscale};
 pub use pipeline::{Fetched, TrainTransform, Transformed};
 pub(crate) use pipeline::{FetchedSample, ProducedMeta};
 
@@ -36,6 +43,14 @@ pub struct AugmentConfig {
     pub mosaic: f32,
     /// Probability of mixing in a second (augmented) sample (default 0.0).
     pub mixup: f32,
+    /// Probability of pasting box crops from a donor sample (default 0.0; disabled during `close_mosaic` epochs).
+    pub copy_paste: f32,
+    /// Probability of applying a separable 3×3 box blur (default 0.0).
+    pub blur_prob: f32,
+    /// Probability of converting the image to luminance grayscale (default 0.0).
+    pub gray_prob: f32,
+    /// Probability of applying mild random erasing / cutout (default 0.0).
+    pub erasing_prob: f32,
     /// HSV gains `[hue, saturation, value]` (default `[0.015, 0.7, 0.4]`). Hue is a fraction of a full turn.
     pub hsv: [f32; 3],
     /// Probability of a horizontal flip (default 0.5).
@@ -50,8 +65,8 @@ pub struct AugmentConfig {
     pub degrees: f32,
     /// Random shear range in degrees, `± shear` (default 0.0).
     pub shear: f32,
-    /// Turn mosaic (and mixup) off for the last `close_mosaic` epochs (default 10), at most half of the run
-    /// ([`AugmentConfig::close_mosaic_epochs`]).
+    /// Turn mosaic (and mixup / copy-paste) off for the last `close_mosaic` epochs (default 10), at most half of
+    /// the run ([`AugmentConfig::close_mosaic_epochs`]).
     pub close_mosaic: u32,
     /// Drop boxes narrower or shorter than this many output pixels (default 2.0).
     pub min_box_px: f32,
@@ -71,6 +86,10 @@ impl Default for AugmentConfig {
         AugmentConfig {
             mosaic: 1.0,
             mixup: 0.0,
+            copy_paste: 0.0,
+            blur_prob: 0.0,
+            gray_prob: 0.0,
+            erasing_prob: 0.0,
             hsv: [0.015, 0.7, 0.4],
             fliplr: 0.5,
             flipud: 0.0,
@@ -129,9 +148,16 @@ impl AugmentConfig {
 
     /// Checks ranges; returns a message for the first bad value.
     pub fn validate(&self) -> Result<(), String> {
-        for (name, p) in
-            [("mosaic", self.mosaic), ("mixup", self.mixup), ("fliplr", self.fliplr), ("flipud", self.flipud)]
-        {
+        for (name, p) in [
+            ("mosaic", self.mosaic),
+            ("mixup", self.mixup),
+            ("copy_paste", self.copy_paste),
+            ("blur_prob", self.blur_prob),
+            ("gray_prob", self.gray_prob),
+            ("erasing_prob", self.erasing_prob),
+            ("fliplr", self.fliplr),
+            ("flipud", self.flipud),
+        ] {
             if !(0.0..=1.0).contains(&p) {
                 return Err(format!("augment.{name} must be a probability in [0, 1], got {p}"));
             }
@@ -181,5 +207,19 @@ mod tests {
         assert!(!AugmentConfig { close_mosaic_fixed: Some(8), ..cfg }.mosaic_active(0, 8));
         assert_eq!(AugmentConfig { close_mosaic_fixed: Some(99), ..cfg }.close_mosaic_epochs(8), 8);
         assert!(AugmentConfig { mosaic: 2.0, ..cfg }.validate().is_err());
+        for bad in [
+            AugmentConfig { copy_paste: -0.1, ..cfg },
+            AugmentConfig { copy_paste: 1.1, ..cfg },
+            AugmentConfig { blur_prob: f32::NAN, ..cfg },
+            AugmentConfig { gray_prob: 1.5, ..cfg },
+            AugmentConfig { erasing_prob: -0.01, ..cfg },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(
+            AugmentConfig { copy_paste: 0.5, blur_prob: 0.2, gray_prob: 0.1, erasing_prob: 0.3, ..cfg }
+                .validate()
+                .is_ok()
+        );
     }
 }

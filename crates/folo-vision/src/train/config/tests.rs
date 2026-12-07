@@ -73,20 +73,24 @@ fn auto_rule_versions_and_musgd_weights() {
 #[test]
 fn folo2_recipe_defaults_and_auto_rule_6() {
     use folo_nn::optim::{AUTO_MUSGD_SCRATCH_WEIGHTS, AUTO_V2_SCRATCH_LR0, MuSgdWeights};
-    assert_eq!(TrainConfig::for_arch("folo-n"), TrainConfig::default());
-    let assert_v2 = |c: &TrainConfig, cautious: bool| {
-        assert!(c.is_v2() && c.loss.tal.eps_free);
+    let assert_recipe = |c: &TrainConfig, v2: bool, cautious: bool| {
+        assert_eq!(c.is_v2(), v2);
+        assert!(c.loss.tal.eps_free);
         assert_eq!(
-            (c.musgd.geo, c.loss.box_loss, c.loss.box_gain),
-            (MuonGeoMode::Geo, BoxLossKind::Rpiou, FOLO2_RPIOU_BOX_GAIN)
+            (c.musgd.geo, c.loss.box_loss, c.loss.box_gain, c.loss.dfl_ot_weight),
+            (MuonGeoMode::Geo, BoxLossKind::Rpiou, FOLO2_RPIOU_BOX_GAIN, DEFAULT_DFL_OT_WEIGHT)
         );
         assert_eq!(
             (c.decoupled_wd, c.cautious_wd, c.weight_decay),
             (cautious, cautious, if cautious { FOLO2_CAUTIOUS_WEIGHT_DECAY } else { 0.0005 })
         );
     };
+    let v1 = TrainConfig::for_arch("folo-n");
+    assert_recipe(&v1, false, true);
+    assert_recipe(&TrainConfig::for_arch_and_optimizer("folo-s", OptimizerChoice::Adamw), false, false);
+    assert_eq!(TrainConfig::default().loss.dfl_ot_weight, 0.0);
     let v2 = TrainConfig::for_arch("folo2-n");
-    assert_v2(&v2, true);
+    assert_recipe(&v2, true, true);
     assert_eq!((v2.wd_eff, v2.effective_wd(v2.accumulate())), (None, FOLO2_CAUTIOUS_WEIGHT_DECAY));
     let v2_s = v2.resolve_optimizer(20_000, 80);
     assert_eq!(
@@ -97,13 +101,15 @@ fn folo2_recipe_defaults_and_auto_rule_6() {
     assert_eq!((v2_t.lr0, v2_t.musgd), (0.01, MuSgdWeights::default()));
     let v2_r5 = TrainConfig { auto_rule: 5, ..v2 }.resolve_optimizer(20_000, 80);
     assert_eq!((v2_r5.lr0, v2_r5.musgd), (0.01, AUTO_MUSGD_SCRATCH_WEIGHTS));
-    let v1_s = TrainConfig::for_arch("folo-n").resolve_optimizer(20_000, 80);
+    let v1_s = v1.resolve_optimizer(20_000, 80);
     assert_eq!((v1_s.lr0, v1_s.musgd), (0.01, AUTO_MUSGD_SCRATCH_WEIGHTS));
-    assert_v2(&TrainConfig::for_arch_and_optimizer("folo2-s", OptimizerChoice::Adamw), false);
+    assert_recipe(&TrainConfig::for_arch_and_optimizer("folo2-s", OptimizerChoice::Adamw), true, false);
     let mut api: folo_api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"d"}"#).unwrap();
-    assert_v2(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), true);
+    assert_recipe(&TrainConfig::from_api(&api).unwrap(), false, true);
+    assert_recipe(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), true, true);
     api.optimizer = folo_api::Optimizer::Adamw;
-    assert_v2(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), false);
+    assert_recipe(&TrainConfig::from_api(&api).unwrap(), false, false);
+    assert_recipe(&TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap(), true, false);
 }
 
 #[test]
@@ -242,4 +248,101 @@ fn resolved_train_and_run_config() {
     {
         assert_eq!(ResolvedOptim::from_run_config(&broken), None);
     }
+}
+
+#[test]
+fn lr_schedule_v2_overrides_and_transfer_caps_validate_and_round_trip() {
+    let def = TrainConfig::default();
+    assert_eq!(
+        (
+            def.lr_schedule,
+            def.effective_lr_schedule(),
+            def.wsd_decay_fraction,
+            def.wsd_tail,
+            def.restarts_cycles,
+            def.iou_loss_gain,
+            def.transfer_load_ema,
+            def.transfer_bias_lr_cap,
+            def.ema_bn_recalibrate_batches,
+        ),
+        (LrScheduleKind::Linear, LrScheduleKind::Linear, 0.2, WsdTailKind::Cosine, 2, 1.0, false, None, 0)
+    );
+    let raw = serde_json::to_value(&def).unwrap();
+    for opt_k in ["v2_plus", "v2_iou_head", "v2_spd_stem", "v2_fullpad", "transfer_bias_lr_cap"] {
+        assert!(raw.get(opt_k).is_none(), "default JSON should omit None key {opt_k}");
+    }
+
+    // Legacy `cos_lr = true` with omitted `lr_schedule` preserves Cosine.
+    let legacy_cos = without_keys(&TrainConfig { cos_lr: true, ..def.clone() }, &["lr_schedule"]);
+    assert_eq!(legacy_cos.effective_lr_schedule(), LrScheduleKind::Cosine);
+    assert!(legacy_cos.resolved_train(100, 4).cos_lr);
+
+    // Explicit `lr_schedule` overrides `cos_lr = true`, and OneCycle forces warmup_iters == 0.
+    let wsd = TrainConfig { cos_lr: true, lr_schedule: LrScheduleKind::Wsd, ..def.clone() };
+    assert_eq!(wsd.effective_lr_schedule(), LrScheduleKind::Wsd);
+    assert!(!wsd.resolved_train(100, 4).cos_lr);
+    let oc = TrainConfig { lr_schedule: LrScheduleKind::OneCycle, warmup_epochs: 3.0, ..def.clone() };
+    assert_eq!(oc.warmup_iters(10), 0);
+
+    // Validation bounds for WSD, CosineRestarts, v2 overrides, iou_loss_gain, and transfer_bias_lr_cap.
+    for bad_df in [0.0, 0.005, 0.96, -0.2, f32::NAN, f32::INFINITY] {
+        assert!(TrainConfig { wsd_decay_fraction: bad_df, ..def.clone() }.validate().is_err());
+    }
+    assert!(TrainConfig { restarts_cycles: 0, ..def.clone() }.validate().is_err());
+    for bad_g in [-0.1, f32::NAN, f32::INFINITY] {
+        assert!(TrainConfig { iou_loss_gain: bad_g, ..def.clone() }.validate().is_err());
+        assert!(TrainConfig { transfer_bias_lr_cap: Some(bad_g), ..def.clone() }.validate().is_err());
+    }
+    assert!(TrainConfig { v2_plus: Some(true), ..def.clone() }.validate().is_err());
+    assert!(TrainConfig { v2_iou_head: Some(true), ..def.clone() }.validate().is_err());
+    let mut v2 = TrainConfig::for_arch("folo2-n");
+    (v2.v2_plus, v2.v2_iou_head, v2.v2_spd_stem, v2.v2_fullpad) =
+        (Some(true), Some(true), Some(false), Some(false));
+    v2.validate().unwrap();
+
+    // `transfer_bias_lr_cap` clamps only transfer runs.
+    let scratch_capped = TrainConfig { transfer: false, transfer_bias_lr_cap: Some(0.01), ..def.clone() };
+    assert!((scratch_capped.resolve_optimizer(2000, 80).warmup_bias_lr - 0.1).abs() < 1e-12);
+    let xfer_capped = TrainConfig { transfer: true, transfer_bias_lr_cap: Some(0.01), ..def.clone() };
+    assert!((xfer_capped.resolve_optimizer(2000, 80).warmup_bias_lr - 0.01).abs() < 1e-12);
+    let xfer_explicit = TrainConfig {
+        transfer: true,
+        optimizer: OptimizerChoice::Musgd,
+        warmup_bias_lr: 0.1,
+        transfer_bias_lr_cap: Some(0.005),
+        ..def
+    };
+    assert!((xfer_explicit.resolve_optimizer(2000, 80).warmup_bias_lr - 0.005).abs() < 1e-12);
+}
+
+#[test]
+fn patience_zero_disables_early_stopping_and_from_api_and_auto_batch_multiscale() {
+    use crate::train::{AutoBatchRequest, early_stopped_at, update_best};
+    use folo_nn::io::BestState;
+
+    // `patience == 0` never triggers early stopping during training or on resume checks.
+    let mut best = BestState::default();
+    assert_eq!(update_best(&mut best, 0, 0.4, 0), (true, false));
+    assert_eq!(update_best(&mut best, 1, 0.3, 0), (false, false));
+    assert!(!early_stopped_at(1, &best, 0));
+    assert!(!early_stopped_at(50, &best, 0));
+    assert!(early_stopped_at(3, &best, 2));
+
+    // `from_api` / `from_api_with_arch` apply optional schedule & early-stopping overrides directly.
+    let api: folo_api::TrainConfig = serde_json::from_value(serde_json::json!({
+        "dataset_id": "ds_1",
+        "cos_lr": true,
+        "patience": 0,
+        "lrf": 0.05,
+        "warmup_epochs": 1.5
+    }))
+    .unwrap();
+    let cfg = TrainConfig::from_api(&api).unwrap();
+    assert!(cfg.cos_lr && cfg.patience == 0);
+    assert!((cfg.lrf - 0.05).abs() < 1e-12 && (cfg.warmup_epochs - 1.5).abs() < 1e-12);
+
+    // Auto-batch sizes against the maximum sampled resolution when `multi_scale > 0`.
+    let ms_cfg = TrainConfig { imgsz: 640, multi_scale: 0.5, ..TrainConfig::for_arch("folo2-n") };
+    let req = AutoBatchRequest::from_train_config(&ms_cfg, 80, 1000, None, None, None).unwrap();
+    assert_eq!(req.imgsz, 960);
 }

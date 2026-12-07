@@ -125,11 +125,30 @@ fn train_config_defaults() {
         (c.epochs, c.arch, c.device.as_str(), &c.augment),
         (100, Arch::N, "auto", &Augment::default())
     );
+    assert_eq!((c.cos_lr, c.patience, c.lrf, c.warmup_epochs), (None, None, None, None));
     let v = serde_json::to_value(&c).unwrap();
     assert_eq!(
         (&v["arch"], &v["optimizer"], &v["weights"]),
         (&json!("folo-n"), &json!("auto"), &Value::Null)
     );
+    let obj = v.as_object().unwrap();
+    for k in ["cos_lr", "patience", "lrf", "warmup_epochs"] {
+        assert!(!obj.contains_key(k), "optional `{k}` must be omitted when None: {v}");
+    }
+    let with_ov: TrainConfig = serde_json::from_value(json!({
+        "dataset_id": "ds_1",
+        "cos_lr": true,
+        "patience": 25,
+        "lrf": 0.05,
+        "warmup_epochs": 1.5,
+    }))
+    .unwrap();
+    assert_eq!(
+        (with_ov.cos_lr, with_ov.patience, with_ov.lrf, with_ov.warmup_epochs),
+        (Some(true), Some(25), Some(0.05), Some(1.5))
+    );
+    let roundtrip: TrainConfig = serde_json::from_value(serde_json::to_value(&with_ov).unwrap()).unwrap();
+    assert_eq!(roundtrip, with_ov);
 }
 
 #[test]

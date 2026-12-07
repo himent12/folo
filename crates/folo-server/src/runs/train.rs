@@ -153,7 +153,7 @@ fn build(
             },
         )
     } else {
-        let mut cfg = folo_vision::TrainConfig::from_api_with_arch(config, arch_override.as_deref())
+        let mut cfg = crate::engine::train_config_from_api(config, arch_override.as_deref())
             .map_err(|err| (err.code().to_string(), err.summary()))?;
         (cfg.device, cfg.dataset, cfg.data_format) = (device.to_string(), dataset.id.clone(), format);
         if auto_batch.enabled {

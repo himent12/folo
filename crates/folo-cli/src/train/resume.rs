@@ -38,8 +38,7 @@ pub(super) fn resume(
     };
     let stored: TrainConfig = serde_json::from_value(c.train.clone())
         .map_err(|e| rt_err("invalid_weights", format!("folo.train is not a TrainConfig: {e}")))?;
-    let early_stopped =
-        c.best.fitness.is_some() && (c.epoch as i64 - 1) - c.best.epoch >= stored.patience as i64;
+    let early_stopped = folo_vision::train::early_stopped_at(c.epoch, &c.best, stored.patience);
     if c.epoch >= stored.epochs as u64 || early_stopped {
         let best = ckpt.with_file_name("best.folo");
         let mut paths = vec![("model", if best.is_file() { best.as_path() } else { ckpt })];
@@ -175,6 +174,10 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
             "lr0" => (have["lr0"].clone(), json!(folo_vision::train::f32_decimal(args.lr0))),
             "lrf" => (have["lrf"].clone(), json!(args.lrf)),
             "cos_lr" => (have["cos_lr"].clone(), json!(args.cos_lr)),
+            "lr_schedule" => (
+                json!(stored.effective_lr_schedule()),
+                json!(args.lr_schedule.map(folo_vision::train::LrScheduleKind::from)),
+            ),
             "amp" => (have["amp"].clone(), json!(args.amp)),
             "head" => (have["head"].clone(), json!(args.head.map(folo_vision::model::HeadMode::from))),
             "warmup_epochs" => (have["warmup_epochs"].clone(), json!(args.warmup_epochs)),

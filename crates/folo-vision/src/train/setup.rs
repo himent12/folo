@@ -7,16 +7,20 @@ use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
 use folo_data::{DataLoader, LoaderConfig};
-use folo_nn::io::{BestState, ModelConfig, ModelFile};
+use folo_nn::io::{BestState, ModelConfig, ModelFile, Source};
 use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, OptimKind, Optimizer, ParamGroup, Sgd, StandardGroups};
-use folo_nn::{DecayKind, EmaMode, EmaPowerConfig, EmaState, GradScaler, LrSchedule, ModelEma, Module};
+use folo_nn::{
+    DEFAULT_ONE_CYCLE_DIV_FACTOR, DEFAULT_ONE_CYCLE_PCT_START, EmaMode, EmaPowerConfig, EmaState, GradScaler,
+    LrSchedule, ModelEma, Module,
+};
 
 use super::events::Emitter;
 use super::teacher::Teacher;
 use super::{
-    AMP_KEY, AutoBatchPlan, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, ResolvedOptim, ResumeOverrides,
-    SHORT_RUN_STEPS, TRAIN_IMAGES_KEY, TrainConfig, TrainData, TrainOptions, Trainer, WIOU_IOU_MEAN_KEY,
-    WIOU_IOU_MEAN_O2O_KEY, amp_support, can_place, place_detector, resolve_device,
+    AMP_KEY, AutoBatchPlan, CLOSE_MOSAIC_KEY, LrScheduleKind, NONFINITE_STREAK_KEY, ResolvedOptim,
+    ResumeOverrides, SHORT_RUN_STEPS, TRAIN_IMAGES_KEY, TrainConfig, TrainData, TrainOptions, Trainer,
+    WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, amp_support, can_place, f32_decimal, place_detector,
+    resolve_device,
 };
 use crate::error::{Error, Result};
 use crate::loss::LossConfig;
@@ -79,6 +83,7 @@ impl Trainer {
                 let mut mc = ModelConfig::new_v2_spec(scale, data.classes.len(), src.spec).ok()?;
                 (mc.head, mc.iou_head, mc.spd_stem, mc.plus, mc.fullpad) =
                     (cfg.head.as_str().into(), src.iou_head, src.spd_stem, src.plus, src.fullpad);
+                apply_v2_overrides(&cfg, &mut mc);
                 if cfg.loss.uses_focal_bias_prior() {
                     mc.mal_bias_prior = Some(true);
                 }
@@ -88,7 +93,7 @@ impl Trainer {
         let mut t = Self::build(cfg, data, opts, false, v2_mc.as_ref())?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.data.train.len(), weights.is_none());
         if let Some((w, file)) = opened {
-            let report = t.model.transfer_from(&file)?;
+            let report = t.model.transfer_from_with_ema(&file, t.cfg.transfer_load_ema)?;
             if t.cfg.gauge_norm {
                 let gn = super::gauge::apply_floor_gauge_norm(&t.model)?;
                 t.pending_logs.push((
@@ -104,8 +109,9 @@ impl Trainer {
             }
             let total = t.model.named_tensors().len();
             let kept = total.saturating_sub(report.loaded.len());
+            let src_note = if report.source == Source::Ema { " (EMA)" } else { "" };
             let mut line = format!(
-                "transferred {} of {total} tensors from {}",
+                "transferred {} of {total} tensors{src_note} from {}",
                 report.loaded.len(),
                 folo_api::json::path(&w)
             );
@@ -277,8 +283,11 @@ impl Trainer {
                     ModelConfig::new(cfg.scale()?, nc)?
                 };
                 mc.head = cfg.head.as_str().into();
-                if cfg.is_v2() && cfg.loss.uses_focal_bias_prior() {
-                    mc.mal_bias_prior = Some(true);
+                if cfg.is_v2() {
+                    apply_v2_overrides(&cfg, &mut mc);
+                    if cfg.loss.uses_focal_bias_prior() {
+                        mc.mal_bias_prior = Some(true);
+                    }
                 }
                 mc
             }
@@ -323,15 +332,7 @@ impl Trainer {
                 t
             });
         let opt = build_optimizer(&cfg, resolved, accumulate, &model)?;
-        let sched = LrSchedule::with_warmup_iters(
-            if cfg.cos_lr { DecayKind::Cosine } else { DecayKind::Linear },
-            cfg.epochs as u64,
-            spe,
-            cfg.lrf,
-            cfg.warmup_iters(spe),
-            resolved.warmup_bias_lr,
-            cfg.warmup_momentum,
-        )?;
+        let sched = build_schedule(&cfg, resolved, spe)?;
         let loader = DataLoader::new(
             data.train.clone(),
             LoaderConfig {
@@ -346,6 +347,7 @@ impl Trainer {
                 prefetch_batches: 2,
                 u8_images: folo_gpu::context_for(device).is_some(),
                 cache: opts.cache,
+                multi_scale: cfg.multi_scale,
             },
         )?;
         let acc = GradAccumulator::new(&model.parameters());
@@ -403,6 +405,48 @@ impl Trainer {
             auto_batch_plan,
         })
     }
+}
+
+fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
+    if let Some(v) = cfg.v2_plus {
+        mc.plus = Some(v);
+    }
+    if let Some(v) = cfg.v2_iou_head {
+        mc.iou_head = Some(v);
+    }
+    if let Some(v) = cfg.v2_spd_stem {
+        mc.spd_stem = Some(v);
+    }
+    if let Some(v) = cfg.v2_fullpad {
+        mc.fullpad = Some(v);
+    }
+}
+
+fn build_schedule(cfg: &TrainConfig, resolved: ResolvedOptim, spe: u64) -> Result<LrSchedule> {
+    let kind = cfg.effective_lr_schedule();
+    let warmup = cfg.warmup_iters(spe);
+    let sched = LrSchedule::with_warmup_iters(
+        kind.into_decay_kind(),
+        cfg.epochs as u64,
+        spe,
+        cfg.lrf,
+        warmup,
+        resolved.warmup_bias_lr,
+        cfg.warmup_momentum,
+    )?;
+    Ok(match kind {
+        LrScheduleKind::Linear | LrScheduleKind::Cosine => sched,
+        LrScheduleKind::Wsd => sched.with_wsd(f32_decimal(cfg.wsd_decay_fraction), cfg.wsd_tail.into_nn())?,
+        LrScheduleKind::OneCycle => {
+            sched.with_one_cycle(DEFAULT_ONE_CYCLE_PCT_START, DEFAULT_ONE_CYCLE_DIV_FACTOR)?
+        }
+        LrScheduleKind::CosineRestarts => {
+            let total = (cfg.epochs as u64).saturating_mul(spe);
+            let cycles = cfg.restarts_cycles.max(1) as u64;
+            let period = total.saturating_sub(warmup).max(1).div_ceil(cycles).max(1);
+            sched.with_restarts(period, 1)?
+        }
+    })
 }
 
 fn apply_auto_batch(

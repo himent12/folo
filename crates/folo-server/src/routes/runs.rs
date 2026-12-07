@@ -107,6 +107,10 @@ const TRAIN_CONFIG_FIELDS: &[&str] = &[
     "amp",
     "head",
     "compute",
+    "cos_lr",
+    "patience",
+    "lrf",
+    "warmup_epochs",
 ];
 const ESTIMATE_EXTRA_FIELDS: &[&str] = &["auto_batch", "auto_batch_target"];
 const RUN_CONTROL_FIELDS: &[&str] =
@@ -412,6 +416,10 @@ mod tests {
             max_hours: 1.0,
             disk_gb: Some(50),
         });
+        cfg.cos_lr = Some(true);
+        cfg.patience = Some(50);
+        cfg.lrf = Some(0.05);
+        cfg.warmup_epochs = Some(2.0);
         let val = serde_json::to_value(&cfg).unwrap();
         let top = val.as_object().unwrap();
         for (obj, list, label) in [
