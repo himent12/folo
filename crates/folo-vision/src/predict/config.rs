@@ -34,7 +34,7 @@ pub struct PredictConfig {
     /// NMS suppression rule ([`NmsKind::Standard`] by default).
     #[serde(default, skip_serializing_if = "NmsKind::is_standard")]
     pub nms_kind: NmsKind,
-    /// FOLO v2 localization-quality fusion exponent `alpha` in `0..=1` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
+    /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
     pub iou_alpha: f32,
 }
 

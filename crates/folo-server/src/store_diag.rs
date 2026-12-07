@@ -78,7 +78,7 @@ pub struct PredictPostproc {
     pub score: ScoreRule,
     /// NMS suppression rule ([`NmsKind::Standard`] by default).
     pub nms_kind: NmsKind,
-    /// FOLO v2 localization-quality fusion exponent `alpha` in `0..=1` (default [`DEFAULT_IOU_FUSION_ALPHA`] = `0.5`).
+    /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (default [`DEFAULT_IOU_FUSION_ALPHA`] = `0.5`).
     pub iou_alpha: f32,
 }
 

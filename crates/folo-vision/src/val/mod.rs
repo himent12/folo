@@ -44,7 +44,7 @@ pub struct ValConfig {
     pub head: Option<HeadMode>,
     /// Evaluation settings forwarded to [`Evaluator::with_config`].
     pub eval: EvalConfig,
-    /// FOLO v2 localization-quality fusion exponent `alpha` in `0..=1` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
+    /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
     pub iou_alpha: f32,
 }
 
@@ -65,7 +65,7 @@ impl ValConfig {
         }
     }
 
-    /// Builder setting FOLO v2 localization-quality fusion exponent `iou_alpha` in `0..=1`.
+    /// Builder setting FOLO v2 localization-quality fusion exponent `iou_alpha` in `[0, 1)`.
     pub fn with_iou_alpha(mut self, iou_alpha: f32) -> Self {
         self.iou_alpha = iou_alpha;
         self

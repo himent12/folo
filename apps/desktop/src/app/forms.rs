@@ -329,7 +329,7 @@ pub fn retry_batch(v: u32) -> Option<u32> {
     (v > BATCHES[0]).then(|| BATCHES[batch_index(v / 2)])
 }
 
-/// Carries hidden settings (`seed`, `hsv`, `translate`) from `base` into `c`.
+/// Carries hidden settings (`seed`, `hsv`, `translate`, `cos_lr`, `patience`, `lrf`, `warmup_epochs`) from `base` into `c`.
 pub fn carry_over(base: Option<&TrainConfig>, mut c: TrainConfig) -> TrainConfig {
     if let Some(b) = base {
         c.seed = b.seed;

@@ -816,6 +816,7 @@ mod tests {
         for bad in [
             PredictPostproc { fusion_iou: 1.5, ..Default::default() },
             PredictPostproc { iou_alpha: -0.1, ..Default::default() },
+            PredictPostproc { iou_alpha: 1.0, ..Default::default() },
             PredictPostproc { nms_kind: NmsKind::SoftGaussian { sigma: 0.0 }, ..Default::default() },
             PredictPostproc { nms_kind: NmsKind::SoftLinear, score: ScoreRule::DflCgr, ..Default::default() },
             PredictPostproc {
