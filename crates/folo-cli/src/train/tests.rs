@@ -540,6 +540,50 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
     let replayed = to_cfg(parse_train(&argv));
     assert_eq!(replayed.wd_eff, Some(0.006), "{}", cmd.cli);
     assert!((replayed.effective_wd(replayed.accumulate()) - 0.006).abs() < 1e-12, "{}", cmd.cli);
+
+    // Switching optimizer via `--set optimizer=...` aligns cautious weight-decay defaults on v1 (`folo-n`) too.
+    let v1_set_adam = to_cfg(parse_train(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo-n",
+        "--imgsz",
+        "64",
+        "--batch",
+        "2",
+        "--epochs",
+        "1",
+        "--set",
+        "optimizer=adamw",
+    ]));
+    assert!(
+        !v1_set_adam.decoupled_wd
+            && !v1_set_adam.cautious_wd
+            && (v1_set_adam.weight_decay - 0.0005).abs() < 1e-12
+    );
+    let v1_data = folo_vision::TrainData {
+        train: train_ds,
+        val: val_ds,
+        classes: vec!["circle".into(), "square".into()],
+    };
+    let v1_trainer =
+        folo_vision::Trainer::new(v1_set_adam, v1_data, folo_vision::TrainOptions::default()).unwrap();
+    assert_eq!(v1_trainer.optimizer().kind, folo_nn::optim::OptimKind::AdamW);
+    let v1_set_musgd = to_cfg(parse_train(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo-n",
+        "--optimizer",
+        "adamw",
+        "--set",
+        "optimizer=musgd",
+    ]));
+    assert!(v1_set_musgd.decoupled_wd && v1_set_musgd.cautious_wd);
 }
 
 #[test]

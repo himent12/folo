@@ -168,10 +168,18 @@ impl Trainer {
         } else {
             DType::F32
         };
+        let mut prev_hw: Option<(u32, u32)> = None;
         for item in source.by_ref() {
             let (mut batch, staged) = item?;
             let (received, n) = (Instant::now(), batch.len());
             let (bh, bw) = (batch.shape[2] as u32, batch.shape[3] as u32);
+            if self.cfg.multi_scale > 0.0
+                && prev_hw.is_some_and(|p| p != (bh, bw))
+                && let Some(c) = &ctx
+            {
+                let _ = c.release_memory();
+            }
+            prev_hw = Some((bh, bw));
             let targets = targets_from_normalized(&batch.targets, n, bw, bh)?;
             let x = match (&ctx, staged) {
                 (Some(c), Some(st)) => feed::staged_tensor_as(c, self.device, &st, batch.shape, in_dt)?,

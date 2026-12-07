@@ -54,17 +54,12 @@ fn refuse_own_checkpoint(teacher: &Path, run_dir: &Path) -> Result<()> {
 
 /// Raw head logits returned by [`Teacher::cross_forward`] when running a frozen FOLO v2 teacher's
 /// head tail on a student's [`CrossKdFeatures`].
-#[allow(dead_code)] // Wired into `epoch.rs` during multi-lane integration.
 #[derive(Clone, Debug)]
 pub struct TeacherOutput {
     /// `[B, 4 · reg_max, A]` cross-head DFL box logits (connected to student `box_feats`).
     pub box_raw: Tensor,
     /// `[B, nc, A]` cross-head class logits (connected to student `cls_feats`).
     pub cls_raw: Tensor,
-    /// DFL bins per side.
-    pub reg_max: usize,
-    /// Number of classes.
-    pub num_classes: usize,
 }
 
 pub(super) struct Teacher {
@@ -190,7 +185,7 @@ impl Teacher {
             ],
         };
         let (box_raw, cls_raw) = v2.head.forward_cross_tail(&cast)?;
-        Ok(TeacherOutput { box_raw, cls_raw, reg_max: v2.head.reg_max, num_classes: v2.head.num_classes })
+        Ok(TeacherOutput { box_raw, cls_raw })
     }
 }
 

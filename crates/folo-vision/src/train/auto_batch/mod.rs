@@ -84,9 +84,14 @@ impl AutoBatchRequest {
         teacher_head: Option<HeadMode>,
         teacher_params: Option<usize>,
     ) -> Result<Self> {
+        let probe_imgsz = if cfg.multi_scale > 0.0 {
+            folo_data::multi_scale_bounds(cfg.imgsz, cfg.multi_scale).1.max(cfg.imgsz)
+        } else {
+            cfg.imgsz
+        };
         let req = AutoBatchRequest {
             arch: cfg.arch.clone(),
-            imgsz: cfg.imgsz,
+            imgsz: probe_imgsz,
             num_classes,
             head: cfg.head,
             amp: cfg.amp,

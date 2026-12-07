@@ -287,7 +287,8 @@ The data pipeline ([DATA.md](DATA.md): formats, augmentation parameters, determi
   HSV and planar conversion kernels (`src/simd/`). Letterbox resize with exact box remapping, `.folo-unfinished`
   write markers, and an optional process-wide read guard (`guard.rs`, used by `folo mcp --confine`).
 - Augmentation (all box-aware, seeded): mosaic (4-image), random affine (scale / translate / shear / rotate), HSV
-  jitter, horizontal flip, mixup, copy-paste later. Closing-mosaic for the last N epochs.
+  jitter, horizontal flip, mixup, box-level copy-paste, photometric/occlusion jitter (blur, grayscale, random erasing),
+  and per-batch multi-scale sampling. Closing-mosaic turns off mosaic, mixup, and copy-paste for the last N epochs.
 - `DataLoader`: worker threads that decode + augment ahead, a bounded channel, batches as contiguous `NCHW f32`
   (`0..1`) plus targets `[batch_idx, class, cx, cy, w, h]` (normalised). folo-data does not depend on folo-core; the
   trainer wraps the buffers in tensors.

@@ -314,3 +314,35 @@ fn lr_schedule_v2_overrides_and_transfer_caps_validate_and_round_trip() {
     };
     assert!((xfer_explicit.resolve_optimizer(2000, 80).warmup_bias_lr - 0.005).abs() < 1e-12);
 }
+
+#[test]
+fn patience_zero_disables_early_stopping_and_from_api_and_auto_batch_multiscale() {
+    use crate::train::{AutoBatchRequest, early_stopped_at, update_best};
+    use folo_nn::io::BestState;
+
+    // `patience == 0` never triggers early stopping during training or on resume checks.
+    let mut best = BestState::default();
+    assert_eq!(update_best(&mut best, 0, 0.4, 0), (true, false));
+    assert_eq!(update_best(&mut best, 1, 0.3, 0), (false, false));
+    assert!(!early_stopped_at(1, &best, 0));
+    assert!(!early_stopped_at(50, &best, 0));
+    assert!(early_stopped_at(3, &best, 2));
+
+    // `from_api` / `from_api_with_arch` apply optional schedule & early-stopping overrides directly.
+    let api: folo_api::TrainConfig = serde_json::from_value(serde_json::json!({
+        "dataset_id": "ds_1",
+        "cos_lr": true,
+        "patience": 0,
+        "lrf": 0.05,
+        "warmup_epochs": 1.5
+    }))
+    .unwrap();
+    let cfg = TrainConfig::from_api(&api).unwrap();
+    assert!(cfg.cos_lr && cfg.patience == 0);
+    assert!((cfg.lrf - 0.05).abs() < 1e-12 && (cfg.warmup_epochs - 1.5).abs() < 1e-12);
+
+    // Auto-batch sizes against the maximum sampled resolution when `multi_scale > 0`.
+    let ms_cfg = TrainConfig { imgsz: 640, multi_scale: 0.5, ..TrainConfig::for_arch("folo2-n") };
+    let req = AutoBatchRequest::from_train_config(&ms_cfg, 80, 1000, None, None, None).unwrap();
+    assert_eq!(req.imgsz, 960);
+}

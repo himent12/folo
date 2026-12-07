@@ -415,7 +415,7 @@ impl TrainConfig {
         };
         let (base, a) =
             (Self::for_arch_and_optimizer(arch_override.unwrap_or(c.arch.as_str()), opt), &c.augment);
-        Ok(Self {
+        let mut cfg = Self {
             name: c.name.clone(),
             dataset: c.dataset_id.clone(),
             epochs: c.epochs,
@@ -440,7 +440,20 @@ impl TrainConfig {
                 ..AugmentConfig::default()
             },
             ..base
-        })
+        };
+        if let Some(cos_lr) = c.cos_lr {
+            cfg.cos_lr = cos_lr;
+        }
+        if let Some(patience) = c.patience {
+            cfg.patience = patience;
+        }
+        if let Some(lrf) = c.lrf {
+            cfg.lrf = f32_decimal(lrf);
+        }
+        if let Some(warmup_epochs) = c.warmup_epochs {
+            cfg.warmup_epochs = f32_decimal(warmup_epochs);
+        }
+        Ok(cfg)
     }
     /// Whether `arch` selects a FOLO v2-Iso model (`folo2-n` … `folo2-x`).
     pub fn is_v2(&self) -> bool {

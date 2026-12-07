@@ -167,7 +167,7 @@ fn overlap(b: &Xyxy, ba: f32, c: &Xyxy) -> f32 {
 #[inline]
 fn diou_pos(b: &Xyxy, ba: f32, c: &Xyxy) -> f64 {
     let o = overlap(b, ba, c) as f64;
-    if o <= 0.0 {
+    if !o.is_finite() || o <= 0.0 {
         return 0.0;
     }
     let dx = 0.5 * ((b.x1 as f64 + b.x2 as f64) - (c.x1 as f64 + c.x2 as f64));

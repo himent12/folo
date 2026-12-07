@@ -58,6 +58,7 @@ pub(crate) fn check(
     gpu: bool,
     amp: bool,
     folo2: bool,
+    schedule_overrides: bool,
 ) -> Result<(), String> {
     let missing: Vec<&str> = folo_cloud::remote::REQUIRED_FEATURES
         .into_iter()
@@ -75,6 +76,16 @@ pub(crate) fn check(
             "the worker runs FOLO {version}, which does not support folo2 architectures (it lacks {}); \
              it needs FOLO {} or later, or select a folo-n..folo-x architecture",
             crate::store::FEATURE_FOLO2_ARCH,
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    if schedule_overrides
+        && !system.features.iter().any(|f| f == crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES)
+    {
+        return Err(format!(
+            "the worker runs FOLO {version}, which does not support schedule overrides (`cos_lr`, `patience`, \
+             `lrf`, `warmup_epochs`; it lacks {}); upgrade the worker to FOLO {} or later, or omit those fields",
+            crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES,
             env!("CARGO_PKG_VERSION")
         ));
     }
@@ -159,16 +170,22 @@ mod tests {
     fn the_worker_check_names_what_failed() {
         let all = ["uploads", "run_cursors", "run_checkpoint"];
         let with_v2 = ["uploads", "run_cursors", "run_checkpoint", crate::store::FEATURE_FOLO2_ARCH];
-        assert_eq!(check(&system(&all, "gpu:0", true), "0.1.0", true, true, false), Ok(()));
-        assert_eq!(check(&system(&with_v2, "gpu:0", true), "0.1.0", true, true, true), Ok(()));
-        let no_v2 = check(&system(&all, "gpu:0", true), "0.1.0", true, false, true).unwrap_err();
+        let with_sched =
+            ["uploads", "run_cursors", "run_checkpoint", crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES];
+        assert_eq!(check(&system(&all, "gpu:0", true), "0.1.0", true, true, false, false), Ok(()));
+        assert_eq!(check(&system(&with_v2, "gpu:0", true), "0.1.0", true, true, true, false), Ok(()));
+        assert_eq!(check(&system(&with_sched, "gpu:0", true), "0.1.0", true, true, false, true), Ok(()));
+        let no_v2 = check(&system(&all, "gpu:0", true), "0.1.0", true, false, true, false).unwrap_err();
         assert!(no_v2.contains("folo2") && no_v2.contains(crate::store::FEATURE_FOLO2_ARCH), "{no_v2}");
-        let old = check(&system(&["uploads"], "gpu:0", true), "0.0.9", true, false, false).unwrap_err();
+        let no_sched = check(&system(&all, "gpu:0", true), "0.1.0", true, false, false, true).unwrap_err();
+        assert!(no_sched.contains(crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES), "{no_sched}");
+        let old =
+            check(&system(&["uploads"], "gpu:0", true), "0.0.9", true, false, false, false).unwrap_err();
         assert!(old.contains("FOLO 0.0.9") && old.contains("run_cursors, run_checkpoint"));
-        let cpu = check(&system(&all, "cpu", false), "0.1.0", true, false, false).unwrap_err();
+        let cpu = check(&system(&all, "cpu", false), "0.1.0", true, false, false, false).unwrap_err();
         assert!(cpu.contains("no GPU") && cpu.contains("llvmpipe (vulkan)"));
-        assert_eq!(check(&system(&all, "cpu", false), "0.1.0", false, false, false), Ok(()));
-        let amp = check(&system(&all, "gpu:0", false), "0.1.0", true, true, false).unwrap_err();
+        assert_eq!(check(&system(&all, "cpu", false), "0.1.0", false, false, false, false), Ok(()));
+        let amp = check(&system(&all, "gpu:0", false), "0.1.0", true, true, false, false).unwrap_err();
         assert!(amp.contains("mixed precision") && amp.contains("no tensor cores"));
     }
 

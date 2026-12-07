@@ -12,13 +12,23 @@ use super::{OptimizerChoice, TrainSummary, Trainer};
 use crate::error::{Error, Result};
 use crate::val::{ValConfig, ValResult, val_metrics, validate_detector};
 
+/// Whether early stopping has triggered after `completed_epochs` finished (1-based count) given `best` and
+/// `patience`. `patience == 0` disables early stopping.
+pub fn early_stopped_at(completed_epochs: u64, best: &BestState, patience: u32) -> bool {
+    patience > 0
+        && completed_epochs > 0
+        && best.fitness.is_some()
+        && (completed_epochs.min(i64::MAX as u64) as i64 - 1).saturating_sub(best.epoch) >= patience as i64
+}
+
 /// Early stopping (§8.7): record `fitness` of 0-based epoch `e` in `best`, returning `(improved, stop)`.
+/// `patience == 0` disables early stopping.
 pub fn update_best(best: &mut BestState, e: u32, fitness: f64, patience: u32) -> (bool, bool) {
     let improved = fitness.is_finite() && best.fitness.is_none_or(|b| fitness > b);
     if improved {
         *best = BestState { epoch: e as i64, fitness: Some(fitness) };
     }
-    (improved, best.fitness.is_some() && e as i64 - best.epoch >= patience as i64)
+    (improved, early_stopped_at(u64::from(e) + 1, best, patience))
 }
 
 impl Trainer {
@@ -122,11 +132,7 @@ impl Trainer {
         self.emit_startup_logs();
         let (run_start, mut clock, epochs) = (Instant::now(), Clock::default(), self.cfg.epochs);
         let (mut stopped, mut early_stopped, mut epoch_logs) = (false, false, Vec::new());
-        if self.epoch > 0
-            && self.epoch < epochs
-            && self.best.fitness.is_some()
-            && (self.epoch as i64 - 1) - self.best.epoch >= self.cfg.patience as i64
-        {
+        if self.epoch < epochs && early_stopped_at(u64::from(self.epoch), &self.best, self.cfg.patience) {
             self.emitter.log(
                 LogLevel::Info,
                 format!(

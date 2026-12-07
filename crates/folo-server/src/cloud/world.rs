@@ -458,6 +458,7 @@ impl WorldExec {
             provisioned && self.core.tuning.require_gpu,
             self.entry.run().config.amp,
             false,
+            false,
         )
         .map_err(boot_failed)?;
         if !system.features.iter().any(|f| f == FEATURE_WORLD_MODELS) {

@@ -300,7 +300,8 @@ impl DataLoader {
             0
         };
         let ram = match cfg.cache {
-            CacheMode::Ram => Some(RamCache::new(&*ds, max_imgsz)?),
+            CacheMode::Ram if cfg.multi_scale > 0.0 => Some(RamCache::new_raw(&*ds, max_imgsz)?),
+            CacheMode::Ram => Some(RamCache::new(&*ds, cfg.imgsz)?),
             CacheMode::None => None,
         };
         Ok(DataLoader {

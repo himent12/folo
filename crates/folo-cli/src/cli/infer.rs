@@ -206,8 +206,8 @@ pub struct ValArgs {
     /// Score of each kept box (docs/MODEL.md §9.4): `elc` updates log-odds from exclusive NMS suppressor mass,
     /// `dfl-consensus` adds scale-free fused DFL precision, `dfl-repulse` combines power-weighted exclusive
     /// consensus, DFL Shannon entropy, cross-stride agreement and greedy log-survival soft repulsion (best with
-    /// `--fusion dfl --iou 0.75 --max-det 1000`), `dfl-cgr` gates greedy repulsion by suppressor confidence
-    /// `p_m^{0.25}` (`γ = 3.0`, best with `--fusion sebf --iou 0.78 --max-det 1000`), and `consensus` scales
+    /// `--fusion dfl --iou 0.75 --max-det 1000`), `dfl-cgr` / `dfl-cgr-diou` gate greedy repulsion by suppressor confidence
+    /// `p_m^{0.25}` (`γ = 3.0`, using IoU or `max(0, DIoU)`, best with `--fusion sebf --iou 0.78 --max-det 1000`), and `consensus` scales
     /// probabilities by cluster mass (changes the score scale). Off by default.
     #[arg(long, value_enum, default_value_t = ScoreArg::None)]
     pub score: ScoreArg,
@@ -293,7 +293,7 @@ pub struct PredictArgs {
     /// With --fusion: a kept box's cluster is the candidates of its class whose IoU with it is at least this [0..=1].
     #[arg(long, default_value_t = folo_vision::fusion::FUSION_IOU)]
     pub fusion_iou: f32,
-    /// Score of each kept box (docs/MODEL.md §9.4): `elc`, `dfl-consensus`, `dfl-repulse` and `dfl-cgr` update
+    /// Score of each kept box (docs/MODEL.md §9.4): `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr` and `dfl-cgr-diou` update
     /// log-odds from exclusive suppressor mass (plus DFL precision / entropy and soft repulsion) while preserving
     /// the `[0, 1]` scale; when `--conf > 0.10`, supporting anchors are gathered down to 0.10 before filtering
     /// final scores by `--conf` (for `--conf <= 0.10`, calibrated scores below `--conf` are kept in full).

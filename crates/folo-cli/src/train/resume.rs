@@ -38,8 +38,7 @@ pub(super) fn resume(
     };
     let stored: TrainConfig = serde_json::from_value(c.train.clone())
         .map_err(|e| rt_err("invalid_weights", format!("folo.train is not a TrainConfig: {e}")))?;
-    let early_stopped =
-        c.best.fitness.is_some() && (c.epoch as i64 - 1) - c.best.epoch >= stored.patience as i64;
+    let early_stopped = folo_vision::train::early_stopped_at(c.epoch, &c.best, stored.patience);
     if c.epoch >= stored.epochs as u64 || early_stopped {
         let best = ckpt.with_file_name("best.folo");
         let mut paths = vec![("model", if best.is_file() { best.as_path() } else { ckpt })];

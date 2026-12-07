@@ -468,6 +468,10 @@ impl FoloApp {
                 amp: form.amp && amp_ok,
                 head: if form.e2e { Head::O2o } else { Head::O2m },
                 compute,
+                cos_lr: None,
+                patience: None,
+                lrf: None,
+                warmup_epochs: None,
             },
         ))
     }

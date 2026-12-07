@@ -45,6 +45,9 @@ pub const FEATURE_THRESHOLD_CALIBRATION: &str = "threshold_calibration";
 /// Server capability flag advertised on `/api/health` and `/api/system` when `POST /api/runs` honours per-run
 /// cloud spot preemption retry limits (`max_preempt_retries`) and `GET /api/runs/{id}` reports `cloud_preemption`.
 pub const FEATURE_CLOUD_SPOT_RESUME: &str = "cloud_spot_resume";
+/// Server capability flag advertised on `/api/health` and `/api/system` when `POST /api/runs` honours optional
+/// schedule/early-stopping overrides (`cos_lr`, `patience`, `lrf`, `warmup_epochs`) on `TrainConfig`.
+pub const FEATURE_TRAIN_SCHEDULE_OVERRIDES: &str = "train_schedule_overrides";
 
 /// Default maximum automatic spot preemption recovery attempts per cloud run.
 pub const DEFAULT_MAX_PREEMPT_RETRIES: u32 = 3;
@@ -59,6 +62,9 @@ pub const MAX_PREDICT_TILE_BATCH: usize = 32;
 pub const MAX_PREDICT_CROP_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum TTA views permitted in a single server/MCP `predict` call (`unique_scales * (hflip ? 2 : 1)`).
 pub const MAX_PREDICT_TTA_VIEWS: usize = 16;
+/// Pre-NMS candidate cap enforced on HTTP `POST /api/predict` when using O(N²) Matrix-NMS (`matrix_linear` or
+/// `matrix_gaussian`), bounding worst-case per-view pair comparisons under the predictor lock.
+pub const MAX_PREDICT_MATRIX_NMS_CANDIDATES: usize = 1024;
 
 /// Optional post-processing overrides for `POST /api/predict` (`fusion`, `fusion_iou`, `score`, `nms_kind`,
 /// `iou_alpha`), all defaulting to the standard inference behavior (`none` / `0.75` / `none` / `standard` / `0.5`).

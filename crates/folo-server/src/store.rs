@@ -29,14 +29,14 @@ pub use diag::{
     DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST, DynamicAxes, FEATURE_BENCH_GENERATED_SOURCE,
     FEATURE_BENCH_UPLOAD_SAFE, FEATURE_CLOUD_SPOT_RESUME, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH,
     FEATURE_PREDICT_OPTIONS, FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH,
-    FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics, MAX_PREDICT_CROP_BYTES, MAX_PREDICT_TILE_BATCH,
-    MAX_PREDICT_TILES, MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES, MAX_VAL_DIAG_WORST, NmsKind,
-    OperatingPoint, PredictOptions, PredictPostproc, RunOptions, ScoreRule, ThresholdCalibration, TileConfig,
-    TileMergeMetric, TtaConfig, ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended,
-    check_arch_override, check_auto_batch_options, check_export_axes, check_max_preempt_retries,
-    check_per_class_conf, check_predict_options, check_predict_postproc, check_predict_workload,
-    check_val_diag_config, default_run_name_for_arch, effective_arch, parse_arch_override,
-    validate_per_class_conf,
+    FEATURE_TRAIN_SCHEDULE_OVERRIDES, FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics,
+    MAX_PREDICT_CROP_BYTES, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES,
+    MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES, MAX_VAL_DIAG_WORST, NmsKind, OperatingPoint, PredictOptions,
+    PredictPostproc, RunOptions, ScoreRule, ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig,
+    ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_arch_override,
+    check_auto_batch_options, check_export_axes, check_max_preempt_retries, check_per_class_conf,
+    check_predict_options, check_predict_postproc, check_predict_workload, check_val_diag_config,
+    default_run_name_for_arch, effective_arch, parse_arch_override, validate_per_class_conf,
 };
 
 /// Filter and page of `GET /api/datasets/{id}/images`.

@@ -303,6 +303,7 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
         ("cls_gain", d.cls_gain, start.cls_gain),
         ("dfl_gain", d.dfl_gain, start.dfl_gain),
         ("temperature", d.temperature, start.temperature),
+        ("cross_kd_gain", d.cross_kd_gain, start.cross_kd_gain),
     ] {
         if v != s {
             set(k, v.to_string());
@@ -401,6 +402,39 @@ pub fn with_recorded_v2_recipe(
         && let Some(wd_eff) = recorded.wd_eff
     {
         set("wd_eff", wd_eff.to_string());
+    }
+    if recorded.lr_schedule != defaults.lr_schedule {
+        set("lr_schedule", recorded.lr_schedule.as_str().to_string());
+    }
+    if (recorded.wsd_decay_fraction - defaults.wsd_decay_fraction).abs() > 1e-12 {
+        set("wsd_decay_fraction", recorded.wsd_decay_fraction.to_string());
+    }
+    if recorded.wsd_tail != defaults.wsd_tail
+        && let Ok(s) = serde_json::to_value(recorded.wsd_tail)
+        && let Some(name) = s.as_str()
+    {
+        set("wsd_tail", name.to_string());
+    }
+    if recorded.restarts_cycles != defaults.restarts_cycles {
+        set("restarts_cycles", recorded.restarts_cycles.to_string());
+    }
+    if (recorded.multi_scale - defaults.multi_scale).abs() > 1e-6 {
+        set("multi_scale", recorded.multi_scale.to_string());
+    }
+    if recorded.ema_bn_recalibrate_batches != defaults.ema_bn_recalibrate_batches {
+        set("ema_bn_recalibrate_batches", recorded.ema_bn_recalibrate_batches.to_string());
+    }
+    for (k, v, d) in [
+        ("v2_plus", recorded.v2_plus, defaults.v2_plus),
+        ("v2_iou_head", recorded.v2_iou_head, defaults.v2_iou_head),
+        ("v2_spd_stem", recorded.v2_spd_stem, defaults.v2_spd_stem),
+        ("v2_fullpad", recorded.v2_fullpad, defaults.v2_fullpad),
+    ] {
+        if v != d
+            && let Some(b) = v
+        {
+            set(k, b.to_string());
+        }
     }
     cmd.cli = shell_join(&cmd.argv);
     cmd

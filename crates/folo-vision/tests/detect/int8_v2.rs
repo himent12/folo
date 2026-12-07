@@ -470,3 +470,82 @@ fn fullpad_gate_fused_dequant_and_hyper_c4_parity() {
         assert_slice_bits_eq(gg, &want_g, "concurrent HyperContext g_scene");
     }
 }
+
+#[test]
+fn int8_v2_iou_head_predictor_honours_nondefault_iou_alpha() {
+    use folo_data::Image;
+    use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+    use folo_vision::predict::{PredictConfig, Predictor};
+
+    let make = || {
+        let mut cfg = FoloV2Config::new("n", 3).unwrap();
+        cfg.iou_head = true;
+        let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(202)).unwrap();
+        m.fuse().unwrap();
+        {
+            let _g = no_grad();
+            let p5 = &mut m.head.levels[2];
+            p5.cls_branch
+                .out
+                .bias
+                .as_ref()
+                .unwrap()
+                .copy_from(&Tensor::from_vec(vec![2.0, -4.0, -4.0], [3]).unwrap())
+                .unwrap();
+            p5.box_branch
+                .iou_out
+                .as_ref()
+                .unwrap()
+                .bias
+                .as_ref()
+                .unwrap()
+                .copy_from(&Tensor::from_vec(vec![-3.0], [1]).unwrap())
+                .unwrap();
+        }
+        m
+    };
+    let mut m_dense = make();
+    let cal_img = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(203));
+    let cal = calibrate_v2(&m_dense, &cal_img, Method::MinMax);
+    m_dense.set_int8(Some(cal.clone())).unwrap();
+    let mut m_pred = make();
+    m_pred.set_int8(Some(cal)).unwrap();
+    let img = Image { width: 64, height: 64, data: vec![128u8; 64 * 64 * 3] };
+
+    let mut pred = Predictor::new_v2(
+        m_pred,
+        PredictConfig { imgsz: 64, conf: 0.01, rect: false, ..PredictConfig::default() },
+    )
+    .unwrap();
+    let batch = pred.prepare(std::slice::from_ref(&img), false).unwrap();
+    let dense_out = m_dense.forward(&batch.input).unwrap();
+    let mut scores_by_alpha = Vec::new();
+    for alpha in [0.0f32, 0.5, 1.0] {
+        pred.set_config(PredictConfig {
+            imgsz: 64,
+            conf: 0.01,
+            rect: false,
+            iou_alpha: alpha,
+            ..PredictConfig::default()
+        })
+        .unwrap();
+        let got = pred.predict(&img).unwrap();
+        let want = dense_out
+            .detections(&NmsConfig { conf: 0.01, ..NmsConfig::default() }, alpha)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(!got.detections.is_empty(), "alpha={alpha} should yield detections");
+        assert_eq!(got.detections.len(), want.len(), "int8 rgb0 iou_alpha={alpha} count");
+        for (g, w) in got.detections.iter().zip(&want) {
+            assert_eq!(g.class, w.class);
+            assert!((g.score - w.score).abs() < 1e-3, "alpha={alpha}: {} vs {}", g.score, w.score);
+        }
+        scores_by_alpha.push(got.detections[0].score);
+    }
+    assert!(
+        (scores_by_alpha[0] - scores_by_alpha[1]).abs() > 0.05
+            && (scores_by_alpha[1] - scores_by_alpha[2]).abs() > 0.05,
+        "alpha 0.0 / 0.5 / 1.0 must produce distinct fused scores, got {scores_by_alpha:?}"
+    );
+}

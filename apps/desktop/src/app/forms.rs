@@ -591,6 +591,10 @@ mod tests {
             amp: true,
             head: Default::default(),
             compute: None,
+            cos_lr: None,
+            patience: None,
+            lrf: None,
+            warmup_epochs: None,
         };
         let edited = TrainConfig {
             name: "a-2".into(),

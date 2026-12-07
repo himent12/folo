@@ -514,6 +514,53 @@ fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
         }
     }
 
+    // CacheMode::Ram with multi_scale > 0 matches CacheMode::None bit-for-bit even on tiny odd-aspect images (13x6).
+    let tiny_ds: Arc<dyn Dataset> = Arc::new(InMemoryDataset {
+        samples: (0..4)
+            .map(|k| Sample {
+                image: folo_data::Image {
+                    width: 13,
+                    height: 6,
+                    data: (0..13 * 6 * 3).map(|i| ((i * 31 + k * 17) & 0xff) as u8).collect(),
+                },
+                boxes: vec![BBox::new((k % 2) as u32, 0.5, 0.5, 0.4, 0.4)],
+            })
+            .collect(),
+        classes: ["a", "b"].map(String::from).into(),
+        split: Split::Train,
+    });
+    let ms_none = DataLoader::new(
+        tiny_ds.clone(),
+        LoaderConfig {
+            batch_size: 2,
+            imgsz: 128,
+            workers: 0,
+            shuffle: false,
+            seed: 5,
+            augment: None,
+            multi_scale: 0.5,
+            cache: CacheMode::None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ms_ram = DataLoader::new(
+        tiny_ds,
+        LoaderConfig {
+            batch_size: 2,
+            imgsz: 128,
+            workers: 0,
+            shuffle: false,
+            seed: 5,
+            augment: None,
+            multi_scale: 0.5,
+            cache: CacheMode::Ram,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(collect(&ms_none, 0), collect(&ms_ram, 0));
+
     // multi_scale == 0.0 matches default fixed-size loader bit-for-bit.
     let fixed_a = DataLoader::new(ds.clone(), cfg(2)).unwrap();
     let fixed_b = DataLoader::new(ds, LoaderConfig { multi_scale: 0.0, ..cfg(2) }).unwrap();

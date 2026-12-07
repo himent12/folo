@@ -65,8 +65,8 @@ pub struct AugmentConfig {
     pub degrees: f32,
     /// Random shear range in degrees, `± shear` (default 0.0).
     pub shear: f32,
-    /// Turn mosaic (and mixup) off for the last `close_mosaic` epochs (default 10), at most half of the run
-    /// ([`AugmentConfig::close_mosaic_epochs`]).
+    /// Turn mosaic (and mixup / copy-paste) off for the last `close_mosaic` epochs (default 10), at most half of
+    /// the run ([`AugmentConfig::close_mosaic_epochs`]).
     pub close_mosaic: u32,
     /// Drop boxes narrower or shorter than this many output pixels (default 2.0).
     pub min_box_px: f32,

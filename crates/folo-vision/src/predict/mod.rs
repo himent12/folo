@@ -46,6 +46,7 @@ pub struct Predictor {
     cfg: PredictConfig,
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
+    max_nms: Option<usize>,
     detailed_timing: bool,
     fallback: Option<String>,
 }
@@ -145,6 +146,7 @@ impl Predictor {
             cfg,
             per_class_conf: None,
             conf_inclusive: false,
+            max_nms: None,
             detailed_timing: false,
             fallback: None,
         })
@@ -261,6 +263,11 @@ impl Predictor {
         self.conf_inclusive = inclusive;
     }
 
+    /// Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).
+    pub fn set_max_nms(&mut self, max_nms: Option<usize>) {
+        self.max_nms = max_nms;
+    }
+
     /// Whether GPU stages synchronize after preprocess and forward for per-stage [`Timing`].
     pub fn detailed_timing(&self) -> bool {
         self.detailed_timing
@@ -307,6 +314,9 @@ impl Predictor {
         }
         if let Some(max_det) = nms_override.and_then(|ov| ov.max_det) {
             nms.max_det = max_det;
+        }
+        if let Some(max_nms) = self.max_nms {
+            nms.max_candidates = max_nms;
         }
         nms
     }
@@ -478,9 +488,11 @@ impl Predictor {
             return self.run_prepared(batch, ms(t0), nms_override);
         };
         let (pre, nms, b) = (ms(t0), self.nms_config(nms_override), imgs.len());
+        let default_iou_alpha =
+            (self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() < 1e-6;
         macro_rules! run_rgb0 {
-            ($m:expr, $decode:expr) => {
-                if $m.candidates_first_applies(Device::Cpu, &nms) {
+            ($m:expr, $allow_lazy:expr, $decode:expr) => {
+                if $allow_lazy && $m.candidates_first_applies(Device::Cpu, &nms) {
                     let t1 = Instant::now();
                     let cands = $m.predict_candidates_rgb0_u8_with_plan(&plan, &rgb0, b, h, w, &nms)?;
                     let inf = ms(t1);
@@ -500,9 +512,13 @@ impl Predictor {
             };
         }
         let (dets, inf, post) = match &self.model {
-            Detector::V1(m) => run_rgb0!(m, |o: HeadOutput| o.detections(&nms)),
+            Detector::V1(m) => run_rgb0!(m, true, |o: HeadOutput| o.detections(&nms)),
             Detector::V2(m) => {
-                run_rgb0!(m, |o: crate::model::v2::HeadOutputV2| o.detections(&nms, self.cfg.iou_alpha))
+                run_rgb0!(
+                    m,
+                    !m.head.has_iou_head || default_iou_alpha,
+                    |o: crate::model::v2::HeadOutputV2| o.detections(&nms, self.cfg.iou_alpha)
+                )
             }
         };
         folo_core::cpu::q8::recycle(rgb0);

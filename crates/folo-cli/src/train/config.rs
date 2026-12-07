@@ -125,8 +125,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     {
         out.cos_lr = false;
     }
-    // Align untouched optimizer-dependent weight-decay defaults on `folo2-*` when `--set optimizer=...` switches it.
-    if out.is_v2() && out.optimizer != prev_optimizer {
+    // Align untouched optimizer-dependent weight-decay defaults when `--set optimizer=...` switches it.
+    if out.optimizer != prev_optimizer {
         let target = TrainConfig::for_arch_and_optimizer(out.arch.clone(), out.optimizer);
         if !explicit_keys.contains("decoupled_wd") {
             out.decoupled_wd = target.decoupled_wd;

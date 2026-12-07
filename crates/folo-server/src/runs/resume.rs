@@ -69,12 +69,7 @@ pub(crate) fn validate_checkpoint(
             "checkpoint '{checkpoint}' ({model_name}) already completed ({done}/{total} epochs)"
         )));
     }
-    if done > 0
-        && ckpt.best.fitness.is_some()
-        && ckpt_cfg
-            .as_ref()
-            .is_some_and(|c| (done as i64 - 1).saturating_sub(ckpt.best.epoch) >= c.patience as i64)
-    {
+    if ckpt_cfg.as_ref().is_some_and(|c| folo_vision::train::early_stopped_at(done, &ckpt.best, c.patience)) {
         return Err(not_resumable(format!(
             "checkpoint '{checkpoint}' ({model_name}) already stopped early after epoch {done} (best epoch {})",
             ckpt.best.epoch + 1

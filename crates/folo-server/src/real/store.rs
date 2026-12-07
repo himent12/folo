@@ -585,6 +585,11 @@ impl Store for RealStore {
         .map_err(engine_error)?;
         p.set_per_class_conf(input.per_class_conf).map_err(engine_error)?;
         p.set_conf_inclusive(input.conf_inclusive);
+        let is_matrix = matches!(
+            postproc.nms_kind,
+            crate::store::NmsKind::MatrixLinear | crate::store::NmsKind::MatrixGaussian { .. }
+        );
+        p.set_max_nms(is_matrix.then_some(crate::store::MAX_PREDICT_MATRIX_NMS_CANDIDATES));
         crate::store::check_predict_workload(&options, p.imgsz(), Some((decoded.width, decoded.height)))?;
         let mut pred = p.predict_with_options(&decoded, &options).map_err(engine_error)?;
         guard.warm = true;

@@ -181,7 +181,7 @@ pub fn recalibrate_bn_stats(
     let (batches, images) = match run_res {
         Ok(counts) => counts,
         Err(e) => {
-            let _ = snapshot.restore();
+            snapshot.restore()?;
             return Err(e);
         }
     };
@@ -196,7 +196,14 @@ pub fn recalibrate_bn_stats(
         });
     }
 
-    if !RunningStats::all_finite(model)? {
+    let finite = match RunningStats::all_finite(model) {
+        Ok(f) => f,
+        Err(e) => {
+            snapshot.restore()?;
+            return Err(e.into());
+        }
+    };
+    if !finite {
         snapshot.restore()?;
         return Ok(BnRecalReport { layers: slots.len(), batches, images, restored_on_nonfinite: true });
     }

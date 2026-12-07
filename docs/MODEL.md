@@ -882,7 +882,7 @@ and `A₂ = A₀²`, zero-extra-GEMM Schatten-8 spectral rescaling computes `α�
 `B₀ = (η₀·inv_a²)·A₀ + c₄₀·S₀²`, and `X₁ = (ξ₀·inv_a)·X₀ + inv_a·(B₀·X₀)`. Serialized as `"muon_ortho": "polar3_cs9"`
 in `folo.optim`.
 
-**Conv-GeoMuon (`musgd.geo = geo`, opt-in).** Legacy `muon_scale` reads the last two dimensions `d₋₂ / d₋₁` of a 4-D
+**Conv-GeoMuon (`musgd.geo = geo`, default in `TrainConfig::for_arch`, §11.5).** Legacy `muon_scale` reads the last two dimensions `d₋₂ / d₋₁` of a 4-D
 conv weight `[c_out, c_in, k_h, k_w]`, which evaluates to `k_h / k_w = 1` for every square kernel — even on tall `1×1`
 expansions (`[256, 32, 1, 1]`) whose flattened matrix is `[256, 32]` — and passes depthwise convs (`[c, 1, k, k]`,
 block-diagonal across channels) through dense matrix orthogonalisation that couples independent channels. Setting

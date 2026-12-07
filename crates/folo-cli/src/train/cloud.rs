@@ -252,7 +252,7 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
             max_hours: args.max_hours.map_or(folo_api::DEFAULT_MAX_HOURS, |h| h as f32),
             disk_gb: args.disk_gb,
         }),
-        cos_lr: args.cos_lr.then_some(true),
+        cos_lr: None,
         patience: None,
         lrf: None,
         warmup_epochs: None,

@@ -68,26 +68,12 @@ pub fn nn_error(e: folo_nn::Error) -> Error {
 }
 
 /// Converts an API [`folo_api::TrainConfig`] and optional `folo2-*` architecture override into a
-/// [`folo_vision::TrainConfig`], applying optional schedule and early-stopping overrides (`cos_lr`, `patience`,
-/// `lrf`, `warmup_epochs`).
+/// [`folo_vision::TrainConfig`].
 pub(crate) fn train_config_from_api(
     config: &folo_api::TrainConfig,
     arch_override: Option<&str>,
 ) -> folo_vision::Result<folo_vision::TrainConfig> {
-    let mut cfg = folo_vision::TrainConfig::from_api_with_arch(config, arch_override)?;
-    if let Some(cos_lr) = config.cos_lr {
-        cfg.cos_lr = cos_lr;
-    }
-    if let Some(patience) = config.patience {
-        cfg.patience = patience;
-    }
-    if let Some(lrf) = config.lrf {
-        cfg.lrf = folo_vision::train::f32_decimal(lrf);
-    }
-    if let Some(warmup_epochs) = config.warmup_epochs {
-        cfg.warmup_epochs = folo_vision::train::f32_decimal(warmup_epochs);
-    }
-    Ok(cfg)
+    folo_vision::TrainConfig::from_api_with_arch(config, arch_override)
 }
 
 fn is_auto(device: &str) -> bool {
