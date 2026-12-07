@@ -73,8 +73,8 @@ impl PredictConfig {
         if !(0.0..=1.0).contains(&self.fusion_iou) {
             return Err(Error::Config(format!("fusion_iou must be in 0..=1, got {}", self.fusion_iou)));
         }
-        if !(0.0..=1.0).contains(&self.iou_alpha) {
-            return Err(Error::Config(format!("iou_alpha must be in 0..=1, got {}", self.iou_alpha)));
+        if !(0.0..1.0).contains(&self.iou_alpha) {
+            return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {}", self.iou_alpha)));
         }
         if self.max_det == 0 {
             return Err(Error::Config("max_det must be at least 1".into()));

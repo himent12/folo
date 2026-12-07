@@ -335,6 +335,10 @@ pub fn carry_over(base: Option<&TrainConfig>, mut c: TrainConfig) -> TrainConfig
         c.seed = b.seed;
         c.augment.hsv = b.augment.hsv;
         c.augment.translate = b.augment.translate;
+        c.cos_lr = b.cos_lr;
+        c.patience = b.patience;
+        c.lrf = b.lrf;
+        c.warmup_epochs = b.warmup_epochs;
     }
     c
 }

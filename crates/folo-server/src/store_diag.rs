@@ -110,8 +110,8 @@ pub fn check_predict_postproc(p: &PredictPostproc) -> Result<()> {
     if !(0.0..=1.0).contains(&p.fusion_iou) {
         return Err(bad("fusion_iou", format!("must be in 0..=1, got {}", p.fusion_iou)));
     }
-    if !(0.0..=1.0).contains(&p.iou_alpha) {
-        return Err(bad("iou_alpha", format!("must be in 0..=1, got {}", p.iou_alpha)));
+    if !(0.0..1.0).contains(&p.iou_alpha) {
+        return Err(bad("iou_alpha", format!("must be in [0, 1), got {}", p.iou_alpha)));
     }
     if let Some(sigma) = match p.nms_kind {
         NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } => Some(sigma),

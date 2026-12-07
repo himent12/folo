@@ -406,6 +406,18 @@ pub fn with_recorded_v2_recipe(
     if recorded.lr_schedule != defaults.lr_schedule {
         set("lr_schedule", recorded.lr_schedule.as_str().to_string());
     }
+    if recorded.cos_lr != defaults.cos_lr {
+        set("cos_lr", recorded.cos_lr.to_string());
+    }
+    if recorded.patience != defaults.patience {
+        set("patience", recorded.patience.to_string());
+    }
+    if (recorded.lrf - defaults.lrf).abs() > 1e-12 {
+        set("lrf", recorded.lrf.to_string());
+    }
+    if (recorded.warmup_epochs - defaults.warmup_epochs).abs() > 1e-12 {
+        set("warmup_epochs", recorded.warmup_epochs.to_string());
+    }
     if (recorded.wsd_decay_fraction - defaults.wsd_decay_fraction).abs() > 1e-12 {
         set("wsd_decay_fraction", recorded.wsd_decay_fraction.to_string());
     }

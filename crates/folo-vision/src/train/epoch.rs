@@ -177,7 +177,7 @@ impl Trainer {
                 && prev_hw.is_some_and(|p| p != (bh, bw))
                 && let Some(c) = &ctx
             {
-                let _ = c.release_memory();
+                c.trim_pool();
             }
             prev_hw = Some((bh, bw));
             let targets = targets_from_normalized(&batch.targets, n, bw, bh)?;

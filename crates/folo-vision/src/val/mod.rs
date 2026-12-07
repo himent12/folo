@@ -370,12 +370,12 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
         || !unit(n.iou)
         || !unit(n.fusion_iou)
         || !unit(cfg.sample_conf)
-        || !unit(cfg.iou_alpha)
+        || !(0.0..1.0).contains(&cfg.iou_alpha)
         || n.max_det == 0
         || n.max_candidates == 0
     {
         return Err(Error::Config(format!(
-            "validation needs conf, iou, fusion_iou, sample_conf and iou_alpha in 0..=1 and max_det, max_candidates >= 1; got \
+            "validation needs conf, iou, fusion_iou and sample_conf in 0..=1, iou_alpha in [0, 1) and max_det, max_candidates >= 1; got \
              conf {} iou {} fusion_iou {} sample_conf {} iou_alpha {} max_det {} max_candidates {}",
             n.conf, n.iou, n.fusion_iou, cfg.sample_conf, cfg.iou_alpha, n.max_det, n.max_candidates
         )));

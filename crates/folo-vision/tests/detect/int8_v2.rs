@@ -520,7 +520,7 @@ fn int8_v2_iou_head_predictor_honours_nondefault_iou_alpha() {
     let batch = pred.prepare(std::slice::from_ref(&img), false).unwrap();
     let dense_out = m_dense.forward(&batch.input).unwrap();
     let mut scores_by_alpha = Vec::new();
-    for alpha in [0.0f32, 0.5, 1.0] {
+    for alpha in [0.0f32, 0.5, 0.9] {
         pred.set_config(PredictConfig {
             imgsz: 64,
             conf: 0.01,
@@ -546,6 +546,6 @@ fn int8_v2_iou_head_predictor_honours_nondefault_iou_alpha() {
     assert!(
         (scores_by_alpha[0] - scores_by_alpha[1]).abs() > 0.05
             && (scores_by_alpha[1] - scores_by_alpha[2]).abs() > 0.05,
-        "alpha 0.0 / 0.5 / 1.0 must produce distinct fused scores, got {scores_by_alpha:?}"
+        "alpha 0.0 / 0.5 / 0.9 must produce distinct fused scores, got {scores_by_alpha:?}"
     );
 }

@@ -312,13 +312,14 @@ fn validate_v2_respects_iou_alpha_and_nms_kind() {
     };
     let r0 = run(0.0, crate::nms::NmsKind::Standard);
     let r5 = run(0.5, crate::nms::NmsKind::Diou);
-    let r1 = run(1.0, crate::nms::NmsKind::SoftLinear);
+    let r9 = run(0.9, crate::nms::NmsKind::SoftLinear);
     let top = |r: &ValResult| r.detections[0].1[0].score;
     assert!(
-        top(&r0) < top(&r5) && top(&r5) < top(&r1),
-        "expected iou_alpha ordering: a0={} a0.5={} a1.0={}",
+        top(&r0) < top(&r5) && top(&r5) < top(&r9),
+        "expected iou_alpha ordering: a0={} a0.5={} a0.9={}",
         top(&r0),
         top(&r5),
-        top(&r1)
+        top(&r9)
     );
+    assert!(validate_v2(&model, ds, &ValConfig::new(64, 2).with_iou_alpha(1.0)).is_err());
 }

@@ -489,7 +489,7 @@ impl Predictor {
         };
         let (pre, nms, b) = (ms(t0), self.nms_config(nms_override), imgs.len());
         let default_iou_alpha =
-            (self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() < 1e-6;
+            (self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0;
         macro_rules! run_rgb0 {
             ($m:expr, $allow_lazy:expr, $decode:expr) => {
                 if $allow_lazy && $m.candidates_first_applies(Device::Cpu, &nms) {
@@ -694,7 +694,7 @@ mod tests {
         let back: PredictConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(back, def);
 
-        for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+        for bad_alpha in [-0.01, 1.0, 1.01, f32::NAN, f32::INFINITY] {
             let cfg = PredictConfig { iou_alpha: bad_alpha, ..def.clone() };
             assert!(matches!(cfg.validate(), Err(Error::Config(_))), "alpha={bad_alpha}");
         }
@@ -753,19 +753,19 @@ mod tests {
             imgsz: 64,
             conf: 0.0,
             max_det: 5,
-            iou_alpha: 1.0,
+            iou_alpha: 0.9,
             nms_kind: NmsKind::SoftLinear,
             ..def
         })
         .unwrap();
-        let d1 = pred.predict(&img).unwrap().detections;
-        assert!(!d0.is_empty() && !d5.is_empty() && !d1.is_empty());
+        let d9 = pred.predict(&img).unwrap().detections;
+        assert!(!d0.is_empty() && !d5.is_empty() && !d9.is_empty());
         assert!(
-            d0[0].score < d5[0].score && d5[0].score < d1[0].score,
-            "expected monotonic score increase with positive iou bias: a0={} a0.5={} a1.0={}",
+            d0[0].score < d5[0].score && d5[0].score < d9[0].score,
+            "expected monotonic score increase with positive iou bias: a0={} a0.5={} a0.9={}",
             d0[0].score,
             d5[0].score,
-            d1[0].score
+            d9[0].score
         );
     }
 }

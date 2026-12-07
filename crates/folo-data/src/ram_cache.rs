@@ -98,9 +98,12 @@ fn ram_cache_bytes_inner(ds: &dyn Dataset, resize_to: Option<u32>, fallback_imgs
                 Some(sz) => resized(w, h, sz),
                 None => (w as u64, h as u64),
             };
-            rw * rh * 3 + size_of_val(ds.boxes(i)) as u64 + ENTRY_OVERHEAD
+            rw.saturating_mul(rh)
+                .saturating_mul(3)
+                .saturating_add(size_of_val(ds.boxes(i)) as u64)
+                .saturating_add(ENTRY_OVERHEAD)
         })
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Memory this process can still take, in bytes: what the system has available, and on Linux no more than the
