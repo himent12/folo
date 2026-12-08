@@ -24,16 +24,23 @@ its second half (epochs 33–64) distilled from the frozen `folo-s-coco` below, 
 ([v4](#v4-64-epochs-the-second-half-distilled-from-folo-s)). It is a **distilled** model; the teacher was itself
 trained from scratch on COCO train2017, so no data beyond COCO train2017 is anywhere in the chain.
 
-**v5: AP 0.370 / AP50 0.525**, the best folo-n weights: v4 continued for 64 more epochs with the same teacher (128
+**v5: AP 0.370 / AP50 0.525**: v4 continued for 64 more epochs with the same teacher (128
 in all, 96 of them distilled), published as `folo-n-coco-v5` (release `weights-v6`): `folo weights pull
-folo-n-coco-v5` ([v5](#v5-v4-continued-for-64-epochs-with-the-folo-s-teacher)). +0.014 AP over v4 (one
-training seed; no teacher-free continuation was run, so that is the epochs and the teacher together). Still COCO
-train2017 only.
+folo-n-coco-v5` ([v5](#v5-v4-continued-for-64-epochs-with-the-folo-s-teacher)).
+
+**v6: AP 0.383 / AP50 0.541** (**0.392** with opt-in `SEBF + DFL-CGR-DIoU`), the best `folo-n` weights: `folo-n-coco-v5`
+continued for 80 cosine epochs with PR #988's unified recipe (`Conv-GeoMuon`, `R-PIoU`, `OT-DFL 0.25`, Copy-Paste 0.10,
+MixUp 0.05, EMA BN recalibration) and BCKD (`γ = 1.5`) + GT-verified DFL distillation from `folo-s`, published as
+`folo-n-coco-v6` (release `weights-v7`): `folo weights pull folo-n-coco-v6` ([v6](#v6-and-folo2-s-plus-weights-v7)).
 
 **folo-s: AP 0.416 / AP50 0.580** after 56 epochs from scratch on one rented RTX PRO 4000 Blackwell (9.5 h of epochs,
-about $5.60 for the pod), published as `folo-s-coco` (release `weights-v3`): `folo weights pull folo-s-coco`. That is 0.05–0.06 AP
-behind the published YOLO11s (0.470) and YOLO26s (0.480), and the first full-scale run of `auto`'s MuSGD rule
+about $5.60 for the pod), published as `folo-s-coco` (release `weights-v3`): `folo weights pull folo-s-coco`
 ([folo-s](#folo-s-56-epochs-on-a-rented-gpu)).
+
+**folo2-s plus: AP 0.430 / AP50 0.603** (**0.438** with opt-in `SEBF + DFL-CGR-DIoU`), the best small weights: `folo2-s`
+with `v2_plus=true` (SPD-Conv stem + FullPAD neck + RepConv blocks, **8.11 M fused params** — 15% smaller than YOLO26s)
+trained for 140 epochs from scratch on COCO train2017 (no teacher, no external pretraining), published as
+`folo2-s-plus-coco` (release `weights-v7`): `folo weights pull folo2-s-plus-coco` ([folo2-s plus](#v6-and-folo2-s-plus-weights-v7)).
 
 <p align="center">
   <picture>
@@ -813,3 +820,41 @@ folo predict --model folo-s-coco-f16 --half <images>
 
 Without `folo`: `gh release download weights-v3 --repo himent12/folo --pattern 'folo-s-coco*' --pattern SHA256SUMS`,
 then `sha256sum -c --ignore-missing SHA256SUMS`.
+
+## v6 and folo2-s plus (`weights-v7`)
+
+Published on 2026-12-08 UTC (`weights-v7`, `--latest=false`) using PR #988's unified training recipe (`Conv-GeoMuon`,
+`R-PIoU` at `box_gain = 5.5`, `eps_free` TAL, `OT-DFL 0.25`, cautious decoupled weight decay `0.004`), strictly on
+COCO train2017 with no external pretraining:
+
+- **`folo-n-coco-v6`** (`folo-n`, 2.62 M params): `folo-n-coco-v5` continued for 80 cosine epochs (`lr0 = 0.004`,
+  `lrf = 0.02`, `transfer_load_ema = true`, `transfer_bias_lr_cap = 0.005`, `augment.copy_paste = 0.10`,
+  `augment.mixup = 0.05`, `ema_bn_recalibrate_batches = 32`, `close_mosaic = 15`) with BCKD (`γ = 1.5`) + GT-verified
+  DFL distillation from a continued `folo-s` teacher (0.426 AP).
+- **`folo2-s-plus-coco`** (`folo2-s` with `v2_plus=true`: SPD-Conv stem + FullPAD neck + RepConv blocks, 10.68 M train /
+  **8.11 M fused params**, 18.2 GFLOPs): trained from random weights for 140 epochs on an NVIDIA A100-SXM4-40GB (`batch 64`,
+  `AMP`, `mixup = 0.05`, `close_mosaic = 15`, no teacher).
+
+### Results (`weights-v7`, val2017, 640 px, `folo val --coco`)
+
+| model | AP | AP50 | AP75 | AP_S | AP_M | AP_L | AR100 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **folo-n-coco-v6 (f32)** | **0.3826** | **0.5413** | 0.4119 | 0.1862 | 0.4128 | 0.5551 | 0.5955 |
+| folo-n-coco-v6 (f16, `--half`) | 0.3827 | 0.5414 | 0.4122 | 0.1862 | 0.4128 | 0.5551 | 0.5958 |
+| folo-n-coco-v6 (`--fusion sebf --score dfl-cgr-diou --iou 0.78 --max-det 1000`) | **0.3917** | **0.5503** | 0.4238 | 0.1953 | 0.4223 | 0.5664 | 0.6289 |
+| **folo2-s-plus-coco (f32)** | **0.4296** | **0.6028** | 0.4662 | 0.2409 | 0.4719 | 0.5896 | 0.6290 |
+| folo2-s-plus-coco (f16, `--half`) | 0.4296 | 0.6028 | 0.4659 | 0.2410 | 0.4721 | 0.5901 | 0.6290 |
+| folo2-s-plus-coco (`--fusion sebf --score dfl-cgr-diou --iou 0.78 --max-det 1000`) | **0.4375** | **0.6085** | 0.4773 | 0.2486 | 0.4790 | 0.5988 | 0.6526 |
+
+| asset | what | bytes | SHA-256 |
+|---|---|---:|---|
+| `folo-n-coco-v6.folo` | folo-n, 80 classes, EMA weights, unfused f32: fine-tune or predict | 10,601,688 | `3c2808a427c3ea038470f4a38917307796684fa3f92f40e485c4dc7ef8651a82` |
+| `folo-n-coco-v6-f16.folo` | the same, BatchNorm fused, f16: inference only | 5,251,320 | `c8120a83c1c0c2bee0a12b23a80931f32d5cec1b830c919bd98515af37a6853a` |
+| `folo2-s-plus-coco.folo` | folo2-s plus, 80 classes, EMA weights, unfused f32: fine-tune or predict | 42,820,592 | `8a1cdd75a0fe9d8f62f422a5c0711f1069076f72f6045661eb30e750679c5ccd` |
+| `folo2-s-plus-coco-f16.folo` | the same, RepConv + BatchNorm fused (8.11 M params), f16: inference only | 16,241,768 | `0667e378c8c4df28cbe1d84e78a640220569ae90381d3d2d3ccaf04ec2e5cf85` |
+
+```sh
+folo weights pull folo-n-coco-v6
+folo weights pull folo2-s-plus-coco
+folo train --data <your dataset> --weights folo2-s-plus-coco
+```

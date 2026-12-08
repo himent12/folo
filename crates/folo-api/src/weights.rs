@@ -43,6 +43,8 @@ pub const PUBLISHED: &[Published] = published_pairs! {
     "folo-n-coco-v3" @ "weights-v4" => "folo-n from scratch on COCO train2017: folo-n-coco-v2 annealed for 16 more epochs (78 in all), val2017 AP 0.340 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
     "folo-n-coco-v4" @ "weights-v5" => "folo-n from scratch on COCO train2017, 64 epochs, the second half distilled from folo-s-coco, val2017 AP 0.356 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
     "folo-n-coco-v5" @ "weights-v6" => "folo-n-coco-v4 continued for 64 epochs on COCO train2017 with the folo-s-coco teacher, val2017 AP 0.370 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+    "folo-n-coco-v6" @ "weights-v7" => "folo-n-coco-v5 continued for 80 epochs on COCO train2017 with BCKD + GT-verified DFL distillation and PR #988 defaults, val2017 AP 0.383 (0.392 SEBF+DFL-CGR-DIoU; EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+    "folo2-s-plus-coco" @ "weights-v7" => "folo2-s plus (8.11 M fused params) trained from scratch on COCO train2017 at 640 px, 140 epochs, val2017 AP 0.430 (0.438 SEBF+DFL-CGR-DIoU; EMA weights, f32, unfused: fine-tune or predict); examples/coco";
 };
 
 /// The published weights called `name`.
@@ -96,10 +98,16 @@ mod tests {
             ("folo-n-coco-v4-f16", "weights-v5", "folo-n-coco-v4-f16.folo"),
             ("folo-n-coco-v5", "weights-v6", "folo-n-coco-v5.folo"),
             ("folo-n-coco-v5-f16", "weights-v6", "folo-n-coco-v5-f16.folo"),
+            ("folo-n-coco-v6", "weights-v7", "folo-n-coco-v6.folo"),
+            ("folo-n-coco-v6-f16", "weights-v7", "folo-n-coco-v6-f16.folo"),
+            ("folo2-s-plus-coco", "weights-v7", "folo2-s-plus-coco.folo"),
+            ("folo2-s-plus-coco-f16", "weights-v7", "folo2-s-plus-coco-f16.folo"),
         ] {
             assert_eq!(find(name).map(|p| (p.release, p.asset)), Some((release, asset)));
         }
         assert!(names().contains("folo-n-coco-f16"));
-        assert!(names().ends_with("folo-n-coco-v4, folo-n-coco-v4-f16, folo-n-coco-v5, folo-n-coco-v5-f16"));
+        assert!(
+            names().ends_with("folo-n-coco-v6, folo-n-coco-v6-f16, folo2-s-plus-coco, folo2-s-plus-coco-f16")
+        );
     }
 }

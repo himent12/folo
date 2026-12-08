@@ -26,10 +26,11 @@ CPU/WGSL GPU kernels, Studio, Desktop, browser WebGPU/Wasm, and first-class agen
   `folo-ui`), `--json` CLI commands with stable exit codes (`folo describe --json`), or `folo mcp` (54 tools covering
   detection, labeling, cloud, vision benchmarks, and interactive world sessions/rollouts).
 
-> **Status: early (v0.1).** Trains detectors (with published COCO weights: `folo weights pull folo-s-coco` /
-> `folo-n-coco-v5`) and action-conditioned flow world models on native CPU/GPU, and runs detector inference and
+> **Status: early (v0.1).** Trains detectors (with published COCO weights: `folo weights pull folo2-s-plus-coco` /
+> `folo-n-coco-v6`) and action-conditioned flow world models on native CPU/GPU, and runs detector inference and
 > interactive world rollouts natively or in the browser via WebGPU/Wasm. Faster than Ultralytics YOLO26 on every
-> measured row; COCO accuracy is not yet level, and interfaces may still change. See [Project status](#project-status).
+> measured row and matches or beats `yolo26s` on all four small-dataset fine-tuning benchmarks; COCO accuracy is closing
+> fast on COCO-only data, and interfaces may still change. See [Project status](#project-status).
 
 **[Benchmarks](#why-folo-the-numbers)** · **[World models](#world-models)** · **[Quickstart](#quickstart)** ·
 **[Studio](#folo-studio)** · **[Desktop](#folo-desktop)** · **[Agents & MCP](#use-folo-from-an-agent)** ·
@@ -73,19 +74,41 @@ warming until 1 s elapses ([method](docs/BENCHMARKS.md#method)).
 
 ### Accuracy
 
-Trained from random weights on COCO alone, `folo-n` (`folo-n-coco-v5`, 128 epochs, 96 distilled from `folo-s`) reaches
-**0.370** val2017 AP and `folo-s` reaches **0.416** (56 epochs); opt-in SEBF + DFL-CGR post-processing
-(`--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`) reaches **0.378** and **0.423**. On one 20-epoch COCO
-subset from scratch, `folo-n` matches Ultralytics **YOLO11n** per epoch with the same optimizer, and fine-tuned on four
-small datasets (`folo-n-coco-v2` vs `yolo26n`) `folo-n` is level on three of four ([examples/coco](examples/coco/README.md),
+Trained from random weights on COCO alone (no Objects365 or external pretraining), **`folo-n-coco-v6`** (`2.62M`
+params, 208 cumulative epochs with BCKD + GT-verified DFL distillation) reaches **0.383** val2017 AP (**0.392** with
+opt-in `--fusion sebf --score dfl-cgr-diou --iou 0.78 --max-det 1000`), and **`folo2-s-plus-coco`** (`8.11M` fused
+params — 15% smaller than `yolo26s`, 140 epochs from scratch) reaches **0.430** val2017 AP (**0.438** with
+`SEBF + DFL-CGR-DIoU`). Out of the box on four small-dataset fine-tuning benchmarks (3-seed pycocotools means, 640 px,
+100 epochs, AMP, against the archived A40 `yolo26s` baselines), `folo-s` averages **+0.018** AP (non-overlapping wins on
+three datasets, level at `+0.004` on medical pills) and `folo2-s-plus-coco` averages **+0.016** AP with higher mean AP
+on all four ([examples/coco](examples/coco/README.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
 [bench/finetune](bench/finetune/README.md)).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/accuracy-dark.svg">
-    <img src="docs/img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26 (AP@[.5:.95], pycocotools, 0 to 1 shared scale). COCO val2017 (not like for like): folo-n v5 0.370 vs yolo26n 0.409 (-0.039), folo-s 0.416 vs yolo26s 0.480 (-0.064). Fine-tuned on small datasets (folo-n vs yolo26n, 3-seed mean): Blood cells 0.607 vs 0.626 (-0.020), Brain tumours 0.452 vs 0.436 (level), Signatures 0.989 vs 0.982 (level), Medical pills 0.804 vs 0.803 (level)." width="840">
+    <img src="docs/img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26 (AP@[.5:.95], pycocotools, 0 to 1 shared scale). COCO val2017 (not like for like): folo-n v6 0.383 vs yolo26n 0.409 (-0.026; 0.392 with SEBF + DFL-CGR-DIoU), folo2-s plus 0.430 vs yolo26s 0.486 (-0.056; 0.438 with SEBF + DFL-CGR-DIoU, 8.1M fused). Fine-tuned on small datasets (folo-s vs archived A40 yolo26s, 3-seed mean): Blood cells 0.631 vs 0.621 (+0.010), Brain tumours 0.417 vs 0.367 (+0.051), Signatures 0.987 vs 0.980 (+0.007), Medical pills 0.809 vs 0.805 (level)." width="840">
   </picture>
 </p>
+
+<details>
+<summary>Published COCO val2017 &amp; 3-seed small-dataset fine-tuning tables</summary>
+
+| published weights (`folo weights pull ...`) | fused params | COCO val2017 AP (B0) | B0 AP50 / AP75 | `SEBF + DFL-CGR(-DIoU)` AP | training |
+|---|---:|---:|---:|---:|---|
+| **`folo-n-coco-v6`** (`weights-v7`) | 2.62 M | **0.383** | 0.541 / 0.412 | **0.392** (`dfl-cgr-diou`) | v5 + 80 ep cosine, BCKD + GT-verify |
+| **`folo2-s-plus-coco`** (`weights-v7`) | **8.11 M** | **0.430** | 0.603 / 0.466 | **0.438** (`dfl-cgr-diou`) | 140 ep from scratch (SPD + FullPAD + RepConv) |
+| `folo-n-coco-v5` (`weights-v6`) | 2.62 M | 0.370 | 0.525 / 0.400 | 0.378 (`dfl-cgr`) | 128 ep (96 distilled from `folo-s-coco`) |
+| `folo-s-coco` (`weights-v3`) | 9.44 M | 0.416 | 0.580 / 0.452 | 0.423 (`dfl-cgr`) | 56 ep from scratch |
+
+| small dataset (3-seed mean AP, pycocotools; YOLO26 = archived A40 baselines) | `yolo26s` | `folo-s` (default) | `folo2-s-plus-coco` | `yolo26n` | `folo-n` (`v5` / `v6`) |
+|---|---:|---:|---:|---:|---:|
+| Blood cells — BCCD (test) | 0.621 | **0.631** (+0.010) | **0.625** (+0.004) | 0.626 | **0.631** / 0.622 |
+| Brain tumours — MRI (val) | 0.367 | **0.417** (+0.051) | **0.421** (+0.054) | 0.436 | 0.394 / 0.419 |
+| Signatures (val) | 0.980 | **0.987** (+0.007) | 0.980 (+0.0003, level) | 0.982 | **0.986** / **0.987** |
+| Medical pills (val) | 0.805 | **0.809** (+0.004, level) | **0.811** (+0.005) | 0.803 | **0.807** / **0.806** |
+
+</details>
 
 ## World models
 
@@ -196,7 +219,7 @@ folo serve --mock   # serves FOLO Studio at http://127.0.0.1:7878 (open in your 
 ```
 
 See **[docs/QUICKSTART.md](docs/QUICKSTART.md)** for custom YOLO/COCO/VOC folders, fine-tuning from COCO weights
-(`folo weights pull folo-n-coco-v5`), ONNX/INT8 export, and in-browser inference.
+(`folo weights pull folo2-s-plus-coco` or `folo-n-coco-v6`), ONNX/INT8 export, and in-browser inference.
 
 ## FOLO Studio
 
@@ -310,8 +333,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (including **"Where do I change
 **Works today (v0.1):**
 - **Detection (`folo-vision`):** `folo-n/s/m/l/x` and `folo2-n/s/m/l/x` training on CPU or GPU (`--amp`, `--batch auto`,
   `--head o2o`, `--teacher` distillation, MuSGD, bit-exact resume), GPU f16/tensor-core and CPU INT8 (`folo quantize`)
-  inference, published COCO weights (`folo-s-coco` AP 0.416, `folo-n-coco-v5` AP 0.370; `+0.0065–0.0076` AP with
-  `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`), YOLO/COCO/VOC curation & conversion, pycocotools-exact
+  inference, published COCO weights (`folo2-s-plus-coco` AP 0.430 / 0.438 with SEBF+DFL-CGR-DIoU, `folo-n-coco-v6` AP
+  0.383 / 0.392; `folo-s` and `folo2-s-plus-coco` match or beat `yolo26s` across all four small-dataset fine-tuning
+  benchmarks), YOLO/COCO/VOC curation & conversion, pycocotools-exact
   `val` with error diagnostics & per-class threshold calibration, SAHI/TTA/ByteTrack `predict`, and `.folo` / ONNX export.
 - **World models (`folo-world`):** action-conditioned Rectified Flow models (`folo-world-n/s/m` + `tiny`) with ODE
   rollouts up to 856 FPS on RTX 4080 SUPER (`ForwardPlans::run_many`, cached discrete actions, device-resident steps),
