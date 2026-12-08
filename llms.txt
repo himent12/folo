@@ -73,7 +73,7 @@ Fastest path for an agent:
   (Compute Engine GPU VMs with native TLS), or another FOLO server (`TrainConfig.compute`, `folo cloud`, MCP `cloud_*`). It has the lifecycle of a cloud run, how instances are
   never left behind, the providers, and `folo serve --token`
 - [Architecture](docs/ARCHITECTURE.md): the map of the repository. It covers the crates (folo-core, folo-gpu,
-  folo-nn, folo-data, folo-vision, folo-world, folo-api, folo-bench, folo-client, folo-cloud, folo-server, folo-mcp,
+  folo-nn, folo-data, folo-vision, folo-world, folo-omni, folo-api, folo-bench, folo-client, folo-cloud, folo-server, folo-mcp,
   folo-cli, folo-wasm, folo-test-support), how they fit together, the main flows, and a "Where do I change ...?" table
   from a change to the files it touches
 - [Server internals](docs/SERVER.md): how folo-server is built: the router, the Store and the services behind the API
@@ -85,6 +85,11 @@ Fastest path for an agent:
 - [World models](docs/WORLD.md): `folo-world` action-conditioned flow-matching world models (`FlowWorldModel`,
   `folo-world-n/s/m`), Rectified Flow objective, ODE rollout engine (`ForwardPlans::run_many`), WSD + `PC-PEMA` trainer,
   evaluator, `.folo` (`TaskKind::World`) weights, and RTX 4080 SUPER rollout benchmarks
+- [FOLO-Omni (Unified Vision + World)](docs/OMNI.md): `folo-omni` unified Vision + World models (`FoloOmniModel`,
+  `LatentOmniModel`, `folo-omni-tiny/n/s/m`), bidirectional `ObjectPriorInjector` and `FuturePyramidAdapter` /
+  `PredictiveFusionGate` bridges, multi-task `OmniObjective` & `OmniTrainer`, `OmniRolloutEngine` /
+  `TemporalDetectEngine` / `BatchedOmniRolloutEngine` / `OmniPlanner`, `.folo` (`folo.task = "omni"`), `folo omni` CLI,
+  browser `FoloOmni`, and verified RTX 4080 SUPER benchmarks
 - [Core](docs/CORE.md): folo-core in depth: tensors, CPU kernels (BLIS GEMM, Winograd F(2×2) and F(4×4, 3×3), AVX-VNNI
   int8 and direct u8 stem) and autograd
 - [Data](docs/DATA.md): YOLO and COCO detection rules, label parsing, robustness, augmentation, the bit-exact AVX2
@@ -105,12 +110,13 @@ Fastest path for an agent:
   `tools/charts/`
 
 ## Code map
-- [Crates](crates/README.md): the 15 crates of the root workspace in dependency order, what each uses, the dependency
+- [Crates](crates/README.md): the 16 crates of the root workspace in dependency order, what each uses, the dependency
   rules and where to start reading the engine
 - Each crate's README maps its modules to what they hold: [folo-core](crates/folo-core/README.md),
   [folo-api](crates/folo-api/README.md), [folo-data](crates/folo-data/README.md),
   [folo-gpu](crates/folo-gpu/README.md), [folo-nn](crates/folo-nn/README.md),
   [folo-vision](crates/folo-vision/README.md), [folo-world](crates/folo-world/README.md),
+  [folo-omni](crates/folo-omni/README.md),
   [folo-bench](crates/folo-bench/README.md),
   [folo-wasm](crates/folo-wasm/README.md), [folo-client](crates/folo-client/README.md),
   [folo-cloud](crates/folo-cloud/README.md), [folo-server](crates/folo-server/README.md),
