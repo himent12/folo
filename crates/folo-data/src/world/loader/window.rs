@@ -97,9 +97,10 @@ impl Shared {
             }
         }
 
-        // Write pixels for each slot (reusing frame 0 buffer for RepeatFirst).
-        let mut repeat_zero_u8: Option<Vec<u8>> = None;
-        let mut repeat_zero_f32: Option<Vec<f32>> = None;
+        // Write pixels for each slot (reusing frame 0 buffer for RepeatFirst) and record exact per-slot source dims.
+        let mut repeat_zero_u8: Option<(Vec<u8>, [u32; 2])> = None;
+        let mut repeat_zero_f32: Option<(Vec<f32>, [u32; 2])> = None;
+        let mut slot_src_sizes = vec![orig_size; t_len];
         for (k, &maybe_idx) in slot_indices.iter().enumerate() {
             let dst_off = k * frame_elems;
             match maybe_idx {
@@ -111,32 +112,36 @@ impl Shared {
                         if self.cfg.u8_frames {
                             if repeat_zero_u8.is_none() {
                                 let mut b = vec![0u8; frame_elems];
-                                self.write_frame_u8(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
-                                repeat_zero_u8 = Some(b);
+                                let src_size =
+                                    self.write_frame_u8(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
+                                repeat_zero_u8 = Some((b, src_size));
                             }
-                            let buf = repeat_zero_u8.as_ref().expect("populated");
+                            let (buf, src_size) = repeat_zero_u8.as_ref().expect("populated");
                             frames_u8[dst_off..dst_off + frame_elems].copy_from_slice(buf);
+                            slot_src_sizes[k] = *src_size;
                         } else {
                             if repeat_zero_f32.is_none() {
                                 let mut b = vec![0.0f32; frame_elems];
-                                self.write_frame_f32(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
-                                repeat_zero_f32 = Some(b);
+                                let src_size =
+                                    self.write_frame_f32(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
+                                repeat_zero_f32 = Some((b, src_size));
                             }
-                            let buf = repeat_zero_f32.as_ref().expect("populated");
+                            let (buf, src_size) = repeat_zero_f32.as_ref().expect("populated");
                             frames_f32[dst_off..dst_off + frame_elems].copy_from_slice(buf);
+                            slot_src_sizes[k] = *src_size;
                         }
                     }
                     StartPadding::None => unreachable!("unpadded window has negative frame index"),
                 },
                 Some(idx) => {
-                    if self.cfg.u8_frames {
+                    let src_size = if self.cfg.u8_frames {
                         self.write_frame_u8(
                             spec.ep,
                             idx,
                             cached.as_deref(),
                             &plan,
                             &mut frames_u8[dst_off..dst_off + frame_elems],
-                        )?;
+                        )?
                     } else {
                         self.write_frame_f32(
                             spec.ep,
@@ -144,8 +149,9 @@ impl Shared {
                             cached.as_deref(),
                             &plan,
                             &mut frames_f32[dst_off..dst_off + frame_elems],
-                        )?;
-                    }
+                        )?
+                    };
+                    slot_src_sizes[k] = src_size;
                 }
             }
         }
@@ -192,27 +198,27 @@ impl Shared {
         let frame_boxes = self.episode_boxes.as_ref().map(|all_ep_boxes| {
             let ep_boxes = &all_ep_boxes[spec.ep];
             let mut win_boxes = Vec::with_capacity(t_len);
-            let transform_slot = |src: &[FrameBox]| -> Vec<FrameBox> {
+            let transform_slot = |src: &[FrameBox], src_size: [u32; 2]| -> Vec<FrameBox> {
                 src.iter()
                     .filter_map(|b| {
-                        let mapped = b.map_resize(orig_size, self.cfg.size, self.cfg.resize_mode)?;
+                        let mapped = b.map_resize(src_size, self.cfg.size, self.cfg.resize_mode)?;
                         Some(if plan.flip_lr { mapped.flip_horizontal() } else { mapped })
                     })
                     .collect()
             };
             let mut repeat_zero_boxes: Option<Vec<FrameBox>> = None;
-            for &maybe_idx in &slot_indices {
+            for (k, &maybe_idx) in slot_indices.iter().enumerate() {
                 match maybe_idx {
                     None => match self.cfg.start_padding {
                         StartPadding::Zero => win_boxes.push(Vec::new()),
                         StartPadding::RepeatFirst => {
-                            let cached_first =
-                                repeat_zero_boxes.get_or_insert_with(|| transform_slot(&ep_boxes[0]));
+                            let cached_first = repeat_zero_boxes
+                                .get_or_insert_with(|| transform_slot(&ep_boxes[0], slot_src_sizes[k]));
                             win_boxes.push(cached_first.clone());
                         }
                         StartPadding::None => unreachable!("unpadded window has negative frame index"),
                     },
-                    Some(idx) => win_boxes.push(transform_slot(&ep_boxes[idx])),
+                    Some(idx) => win_boxes.push(transform_slot(&ep_boxes[idx], slot_src_sizes[k])),
                 }
             }
             win_boxes
@@ -248,24 +254,25 @@ impl Shared {
         cached: Option<&CachedEpisode>,
         plan: &WindowAugmentPlan,
         dst: &mut [u8],
-    ) -> Result<()> {
+    ) -> Result<[u32; 2]> {
         let [w, h] = self.cfg.size;
         let (wu, hu) = (w as usize, h as usize);
         let plane = wu * hu;
         let (r, rest) = dst.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
         let rgb_slice_owned;
-        let rgb: &[u8] = if let Some(c) = cached {
-            c.frame_slice(frame_idx)
+        let (rgb, src_size): (&[u8], [u32; 2]) = if let Some(c) = cached {
+            (c.frame_slice(frame_idx), c.frame_orig_sizes[frame_idx])
         } else if self.ds.episode_resolution(ep) == self.cfg.size
             && let Some(raw) = self.ds.get_raw_rgb24(ep, frame_idx)
             && raw.len() == plane * 3
         {
-            raw
+            (raw, self.cfg.size)
         } else {
             let img = self.ds.get_frame(ep, frame_idx)?;
+            let dims = [img.width, img.height];
             rgb_slice_owned = resize_frame(&img, self.cfg.size, self.cfg.resize_mode);
-            &rgb_slice_owned.data
+            (&rgb_slice_owned.data, dims)
         };
         let stride = wu * 3;
         for y in 0..hu {
@@ -284,7 +291,7 @@ impl Shared {
                 );
             }
         }
-        Ok(())
+        Ok(src_size)
     }
 
     fn write_frame_f32(
@@ -294,24 +301,25 @@ impl Shared {
         cached: Option<&CachedEpisode>,
         plan: &WindowAugmentPlan,
         dst: &mut [f32],
-    ) -> Result<()> {
+    ) -> Result<[u32; 2]> {
         let [w, h] = self.cfg.size;
         let (wu, hu) = (w as usize, h as usize);
         let plane = wu * hu;
         let (r, rest) = dst.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
         let rgb_slice_owned;
-        let rgb: &[u8] = if let Some(c) = cached {
-            c.frame_slice(frame_idx)
+        let (rgb, src_size): (&[u8], [u32; 2]) = if let Some(c) = cached {
+            (c.frame_slice(frame_idx), c.frame_orig_sizes[frame_idx])
         } else if self.ds.episode_resolution(ep) == self.cfg.size
             && let Some(raw) = self.ds.get_raw_rgb24(ep, frame_idx)
             && raw.len() == plane * 3
         {
-            raw
+            (raw, self.cfg.size)
         } else {
             let img = self.ds.get_frame(ep, frame_idx)?;
+            let dims = [img.width, img.height];
             rgb_slice_owned = resize_frame(&img, self.cfg.size, self.cfg.resize_mode);
-            &rgb_slice_owned.data
+            (&rgb_slice_owned.data, dims)
         };
         let stride = wu * 3;
         let mut tmp_row = if self.cfg.normalize == FrameNormalize::NegOneToOne && plan.hsv.is_some() {
@@ -359,7 +367,7 @@ impl Shared {
                 }
             }
         }
-        Ok(())
+        Ok(src_size)
     }
 }
 

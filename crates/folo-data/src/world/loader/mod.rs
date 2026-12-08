@@ -22,6 +22,7 @@ use crate::world::types::WindowMeta;
 use collate::{SeqInner, collate_batch, spawn_seq};
 use index::{EpisodeWindowRange, WindowSpec, epoch_specs, validate_and_index};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// How context frames before frame `0` of an episode are handled.
@@ -212,9 +213,16 @@ impl SequenceLoader {
         };
         let (episode_boxes, box_classes) = if cfg.load_boxes {
             if let Some(sidecar) = ds.load_boxes()? {
+                sidecar.validate()?;
                 let mut by_ep = Vec::with_capacity(ds.len());
+                let mut seen_ids = HashSet::with_capacity(ds.len());
                 for ep in 0..ds.len() {
                     let ep_id = ds.episode_id(ep);
+                    if !seen_ids.insert(ep_id) {
+                        return Err(DataError::Format(format!(
+                            "world dataset contains duplicate episode id {ep_id:?}"
+                        )));
+                    }
                     let ep_len = ds.episode_len(ep);
                     let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
                         DataError::Format(format!("world box sidecar is missing episode {ep_id:?}"))

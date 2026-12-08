@@ -6,6 +6,7 @@
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Paint, Prim};
+use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
 use crate::world::env::{EnvConfig, Environment, fill_canvas_rect, rgb_f32};
 use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
 
@@ -428,6 +429,50 @@ impl Environment for BreakoutEnv {
             });
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
+    }
+
+    fn render_boxes(&self) -> Vec<FrameBox> {
+        let res = self.cfg.resolution;
+        let classes = env_entity_classes(self.name()).unwrap_or(&[]);
+        let class_id = |name: &str| classes.iter().position(|&c| c == name).map(|i| i as u32);
+        let mut boxes = Vec::with_capacity(2 + self.bricks.len());
+
+        if let Some(cid) = class_id("paddle")
+            && let Some(fb) = rect_to_frame_box(
+                cid,
+                self.paddle_x - self.paddle_hw,
+                self.paddle_y - self.paddle_hh,
+                self.paddle_x + self.paddle_hw,
+                self.paddle_y + self.paddle_hh,
+                res,
+            )
+        {
+            boxes.push(fb);
+        }
+        if let Some(cid) = class_id("ball")
+            && self.ball_y - self.ball_r <= res[1] as f32
+            && let Some(fb) = rect_to_frame_box(
+                cid,
+                self.ball_x - self.ball_r,
+                self.ball_y - self.ball_r,
+                self.ball_x + self.ball_r,
+                self.ball_y + self.ball_r,
+                res,
+            )
+        {
+            boxes.push(fb);
+        }
+        if let Some(cid) = class_id("brick") {
+            for b in &self.bricks {
+                if !b.active {
+                    continue;
+                }
+                if let Some(fb) = rect_to_frame_box(cid, b.x0, b.y0, b.x1, b.y1, res) {
+                    boxes.push(fb);
+                }
+            }
+        }
+        boxes
     }
 
     fn clone_box(&self) -> Box<dyn Environment> {

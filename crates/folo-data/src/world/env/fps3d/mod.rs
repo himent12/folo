@@ -8,11 +8,13 @@
 //! Zero `libm` calls: uses only IEEE basic ops (`+ - * / sqrt floor ceil round rem_euclid`) and
 //! `synthetic::math::sin_cos`.
 
-use crate::buffers;
+mod render;
+
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::math;
-use crate::world::env::{EnvConfig, Environment, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb};
+use crate::world::boxes::FrameBox;
+use crate::world::env::{EnvConfig, Environment};
 use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
 
@@ -54,33 +56,33 @@ fn wall_at(gx: i32, gy: i32) -> u8 {
     }
 }
 
-const FOV_PLANE: f32 = 0.66;
+pub(super) const FOV_PLANE: f32 = 0.66;
 const ENEMY_RADIUS: f32 = 0.30;
 const PROJ_RADIUS: f32 = 0.14;
 const PICKUP_RADIUS: f32 = 0.24;
-const MAX_HP: i32 = 100;
-const MAX_AMMO: u32 = 24;
+pub(super) const MAX_HP: i32 = 100;
+pub(super) const MAX_AMMO: u32 = 24;
 const TURN_STEP: f32 = 0.18;
 
 const PLAYER_RGB: [u8; 3] = [45, 220, 245];
-const ENEMY_RGB: [u8; 3] = [235, 55, 65];
-const PROJ_RGB: [u8; 3] = [245, 70, 235];
-const HEALTH_RGB: [u8; 3] = [55, 235, 110];
-const AMMO_RGB: [u8; 3] = [60, 210, 250];
-const FOG_RGB: [u8; 3] = [14, 18, 28];
+pub(super) const ENEMY_RGB: [u8; 3] = [235, 55, 65];
+pub(super) const PROJ_RGB: [u8; 3] = [245, 70, 235];
+pub(super) const HEALTH_RGB: [u8; 3] = [55, 235, 110];
+pub(super) const AMMO_RGB: [u8; 3] = [60, 210, 250];
+pub(super) const FOG_RGB: [u8; 3] = [14, 18, 28];
 
 #[derive(Clone)]
-struct Enemy {
-    id: u32,
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    hp: i32,
-    fire_cd: u32,
-    contact_cd: u32,
-    flash: u8,
-    strafe_sign: f32,
+pub(super) struct Enemy {
+    pub(super) id: u32,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) vx: f32,
+    pub(super) vy: f32,
+    pub(super) hp: i32,
+    pub(super) fire_cd: u32,
+    pub(super) contact_cd: u32,
+    pub(super) flash: u8,
+    pub(super) strafe_sign: f32,
 }
 
 impl Enemy {
@@ -90,64 +92,75 @@ impl Enemy {
 }
 
 #[derive(Clone)]
-struct Projectile {
-    id: u32,
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
+pub(super) struct Projectile {
+    pub(super) id: u32,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) vx: f32,
+    pub(super) vy: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PickupKind {
+pub(super) enum PickupKind {
     Health,
     Ammo,
 }
 
 #[derive(Clone)]
-struct Pickup {
-    id: u32,
-    kind: PickupKind,
-    x: f32,
-    y: f32,
-    active: bool,
+pub(super) struct Pickup {
+    pub(super) id: u32,
+    pub(super) kind: PickupKind,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) active: bool,
 }
 
 #[derive(Clone, Copy)]
-enum SpriteKind {
+pub(super) enum SpriteKind {
     Enemy { hp: i32, flash: bool },
     Projectile,
     Health,
     Ammo,
 }
 
+impl SpriteKind {
+    pub(super) fn class_name(self) -> &'static str {
+        match self {
+            SpriteKind::Enemy { .. } => "enemy",
+            SpriteKind::Projectile => "enemy_projectile",
+            SpriteKind::Health => "health_pickup",
+            SpriteKind::Ammo => "ammo_pickup",
+        }
+    }
+}
+
 /// Interactive first-person 3D DDA raycaster environment.
 #[derive(Clone)]
 pub struct Fps3dEnv {
-    cfg: EnvConfig,
+    pub(super) cfg: EnvConfig,
     continuous: bool,
     rng: Rng,
     step_count: u32,
     score: f32,
     last_events: u32,
     done: DoneFlag,
-    px: f32,
-    py: f32,
+    pub(super) px: f32,
+    pub(super) py: f32,
     pvx: f32,
     pvy: f32,
-    yaw: f32,
+    pub(super) yaw: f32,
     prev_aim_x: f32,
     prev_aim_y: f32,
-    hp: i32,
-    ammo: u32,
+    pub(super) hp: i32,
+    pub(super) ammo: u32,
     ammo_regen_tick: u32,
     fire_cd: u32,
-    muzzle_timer: u8,
-    damage_flash: u8,
+    pub(super) muzzle_timer: u8,
+    pub(super) damage_flash: u8,
     next_entity_id: u32,
-    enemies: Vec<Enemy>,
-    projectiles: Vec<Projectile>,
-    pickups: Vec<Pickup>,
+    pub(super) enemies: Vec<Enemy>,
+    pub(super) projectiles: Vec<Projectile>,
+    pub(super) pickups: Vec<Pickup>,
 }
 
 impl Fps3dEnv {
@@ -217,7 +230,7 @@ impl Fps3dEnv {
     }
 
     /// Casts a DDA ray from `(ox, oy)` along `(rdx, rdy)` and returns `(perp_dist, wall_id, side, wall_u)`.
-    fn cast_ray(ox: f32, oy: f32, rdx: f32, rdy: f32) -> (f32, u8, u8, f32) {
+    pub(super) fn cast_ray(ox: f32, oy: f32, rdx: f32, rdy: f32) -> (f32, u8, u8, f32) {
         let (mut map_x, mut map_y) = (ox.floor() as i32, oy.floor() as i32);
         let delta_x = if rdx.abs() < 1e-7 { 1e30 } else { (1.0 / rdx).abs() };
         let delta_y = if rdy.abs() < 1e-7 { 1e30 } else { (1.0 / rdy).abs() };
@@ -303,7 +316,7 @@ impl Fps3dEnv {
         (6.5, 5.5)
     }
 
-    fn target_in_crosshair(&self) -> Option<usize> {
+    pub(super) fn target_in_crosshair(&self) -> Option<usize> {
         let (sy, cy) = math::sin_cos(self.yaw);
         let wall_dist = Self::cast_ray_dist(self.px, self.py, cy, sy);
         let mut best: Option<(usize, f32)> = None;
@@ -327,70 +340,6 @@ impl Fps3dEnv {
             }
         }
         best.map(|(i, _)| i)
-    }
-}
-
-#[inline]
-fn shade_rgb(base: [u8; 3], factor: f32) -> [u8; 3] {
-    let k = factor.clamp(0.0, 1.35);
-    [
-        (base[0] as f32 * k).round().clamp(0.0, 255.0) as u8,
-        (base[1] as f32 * k).round().clamp(0.0, 255.0) as u8,
-        (base[2] as f32 * k).round().clamp(0.0, 255.0) as u8,
-    ]
-}
-
-#[inline]
-fn sprite_pixel(kind: SpriteKind, ax: f32, v: f32) -> Option<[u8; 3]> {
-    match kind {
-        SpriteKind::Enemy { hp, flash } => {
-            let in_body = (v < 0.28 && ax < 0.48)
-                || ((0.26..0.76).contains(&v) && ax < 0.84)
-                || (v >= 0.74 && ax > 0.14 && ax < 0.68);
-            if !in_body {
-                None
-            } else if flash {
-                Some([255, 245, 220])
-            } else if (0.10..0.20).contains(&v) && ax > 0.08 && ax < 0.36 {
-                Some([255, 232, 68])
-            } else if (0.42..0.58).contains(&v) && ax < 0.26 {
-                Some(if hp > 1 { [255, 195, 55] } else { [255, 95, 40] })
-            } else if ax > 0.72 || v > 0.72 {
-                Some([120, 28, 36])
-            } else {
-                Some(ENEMY_RGB)
-            }
-        }
-        SpriteKind::Projectile => {
-            let dy_n = (v - 0.5) * 2.0;
-            let r2 = ax * ax + dy_n * dy_n;
-            if r2 > 1.0 {
-                None
-            } else if r2 < 0.32 {
-                Some([255, 235, 255])
-            } else {
-                Some(PROJ_RGB)
-            }
-        }
-        SpriteKind::Health => {
-            let cross = (ax < 0.22 && (0.20..0.80).contains(&v)) || ((0.40..0.60).contains(&v) && ax < 0.62);
-            if cross {
-                Some(HEALTH_RGB)
-            } else if ax > 0.85 || v < 0.10 || v > 0.90 {
-                Some([28, 72, 46])
-            } else {
-                Some([225, 240, 230])
-            }
-        }
-        SpriteKind::Ammo => {
-            if ax > 0.85 || v < 0.12 || v > 0.88 {
-                Some([26, 62, 86])
-            } else if (0.30..0.46).contains(&v) || (0.60..0.74).contains(&v) {
-                Some(AMMO_RGB)
-            } else {
-                Some([44, 92, 128])
-            }
-        }
     }
 }
 
@@ -687,197 +636,11 @@ impl Environment for Fps3dEnv {
     }
 
     fn render(&self) -> Image {
-        let (w, h) = (self.cfg.resolution[0] as usize, self.cfg.resolution[1] as usize);
-        let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).expect("fps3d image size overflow");
-        let mut data = buffers::scratch(len);
-        let (sy, cy) = math::sin_cos(self.yaw);
-        let (dir_x, dir_y) = (cy, sy);
-        let (plane_x, plane_y) = (-dir_y * FOV_PLANE, dir_x * FOV_PLANE);
-        let horizon = h / 2;
+        self.render_frame()
+    }
 
-        // 1. Ceiling gradient & perspective floor casting with subtle tiled grid + depth fog.
-        for y in 0..h {
-            let row = &mut data[y * w * 3..(y + 1) * w * 3];
-            if y < horizon {
-                let col = lerp_rgb([24, 30, 50], FOG_RGB, y as f32 / horizon.max(1) as f32 * 0.85);
-                for px in row.as_chunks_mut::<3>().0 {
-                    *px = col;
-                }
-            } else {
-                let row_dist = (0.5 * h as f32) / ((y - horizon) as f32 + 0.5);
-                let fog = 1.0 / (1.0 + row_dist * row_dist * 0.055);
-                let (rlx, rly) = (dir_x - plane_x, dir_y - plane_y);
-                let step_x = row_dist * (2.0 * plane_x) / w as f32;
-                let step_y = row_dist * (2.0 * plane_y) / w as f32;
-                let (mut fx, mut fy) = (self.px + row_dist * rlx, self.py + row_dist * rly);
-                for px in row.as_chunks_mut::<3>().0 {
-                    let (tx, ty) = (fx.floor() as i32, fy.floor() as i32);
-                    let base = if (fx - tx as f32) < 0.05 || (fy - ty as f32) < 0.05 {
-                        [52, 62, 82]
-                    } else if (tx + ty) & 1 == 0 {
-                        [38, 44, 58]
-                    } else {
-                        [31, 36, 48]
-                    };
-                    *px = lerp_rgb(FOG_RGB, base, fog);
-                    fx += step_x;
-                    fy += step_y;
-                }
-            }
-        }
-
-        // 2. DDA raycast walls column-by-column and populate Z-buffer.
-        let mut z_buf = vec![1e6f32; w];
-        for (x, z_slot) in z_buf.iter_mut().enumerate() {
-            let cam_x = 2.0 * (x as f32 + 0.5) / w as f32 - 1.0;
-            let (dist, wall, side, wall_u) =
-                Self::cast_ray(self.px, self.py, dir_x + plane_x * cam_x, dir_y + plane_y * cam_x);
-            *z_slot = dist;
-            let line_h = (h as f32 / dist).max(1.0);
-            let y_top = horizon as f32 - line_h * 0.5;
-            let y0 = (y_top.floor() as isize).max(0) as usize;
-            let y1 = ((horizon as f32 + line_h * 0.5).ceil() as isize).min(h as isize).max(0) as usize;
-            let base_col = match wall {
-                2 => [178, 94, 58],
-                3 => [54, 148, 134],
-                _ => [78, 108, 158],
-            };
-            let side_shade = if side == 1 { 0.74 } else { 1.0 };
-            let fog = 1.0 / (1.0 + dist * dist * 0.055);
-            let seam_x = wall_u < 0.06 || wall_u > 0.94;
-            let mid_rib = (wall_u - 0.5).abs() < 0.035;
-            for y in y0..y1 {
-                let v = ((y as f32 - y_top) / line_h).clamp(0.0, 1.0);
-                let mut k = side_shade;
-                if seam_x || v < 0.07 || v > 0.93 {
-                    k *= 0.62;
-                } else if wall == 3 && (v - 0.5).abs() < 0.07 {
-                    k *= 1.28;
-                } else if wall == 2 && mid_rib {
-                    k *= 0.78;
-                } else if wall == 1 && ((v * 4.0).floor() as i32) & 1 == 0 {
-                    k *= 0.92;
-                }
-                let col = lerp_rgb(FOG_RGB, shade_rgb(base_col, k), fog);
-                let off = (y * w + x) * 3;
-                data[off..off + 3].copy_from_slice(&col);
-            }
-        }
-
-        // 3. Z-buffered 3D billboards sorted back-to-front.
-        let mut sprites: Vec<(f32, f32, f32, SpriteKind)> = Vec::with_capacity(16);
-        for e in self.enemies.iter().filter(|e| e.hp > 0) {
-            let (dx, dy) = (e.x - self.px, e.y - self.py);
-            sprites.push((dx * dx + dy * dy, e.x, e.y, SpriteKind::Enemy { hp: e.hp, flash: e.flash > 0 }));
-        }
-        for pr in &self.projectiles {
-            let (dx, dy) = (pr.x - self.px, pr.y - self.py);
-            sprites.push((dx * dx + dy * dy, pr.x, pr.y, SpriteKind::Projectile));
-        }
-        for pk in self.pickups.iter().filter(|p| p.active) {
-            let (dx, dy) = (pk.x - self.px, pk.y - self.py);
-            let k = if pk.kind == PickupKind::Health { SpriteKind::Health } else { SpriteKind::Ammo };
-            sprites.push((dx * dx + dy * dy, pk.x, pk.y, k));
-        }
-        sprites.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-        let inv_det = 1.0 / (plane_x * dir_y - dir_x * plane_y);
-        for &(_, sx_w, sy_w, kind) in &sprites {
-            let (dx, dy) = (sx_w - self.px, sy_w - self.py);
-            let tx = inv_det * (dir_y * dx - dir_x * dy);
-            let ty = inv_det * (-plane_y * dx + plane_x * dy);
-            if ty <= 0.14 {
-                continue;
-            }
-            let screen_x = (w as f32 * 0.5) * (1.0 + tx / ty);
-            let (sh, sw, vs) = match kind {
-                SpriteKind::Enemy { .. } => (0.86, 0.66, 0.07),
-                SpriteKind::Projectile => (0.30, 0.30, 0.0),
-                SpriteKind::Health | SpriteKind::Ammo => (0.40, 0.42, 0.30),
-            };
-            let (sp_h, sp_w) = ((h as f32 / ty * sh).max(2.0), (h as f32 / ty * sw).max(2.0));
-            let cy_s = horizon as f32 + (h as f32 / ty) * vs;
-            let y0 = ((cy_s - sp_h * 0.5).floor() as isize).max(0) as usize;
-            let y1 = ((cy_s + sp_h * 0.5).ceil() as isize).min(h as isize).max(0) as usize;
-            let x0 = ((screen_x - sp_w * 0.5).floor() as isize).max(0) as usize;
-            let x1 = ((screen_x + sp_w * 0.5).ceil() as isize).min(w as isize).max(0) as usize;
-            let fog = 1.0 / (1.0 + ty * ty * 0.045);
-            for (x, &z_wall) in z_buf.iter().enumerate().take(x1).skip(x0) {
-                if ty >= z_wall {
-                    continue;
-                }
-                let u = ((x as f32 + 0.5 - (screen_x - sp_w * 0.5)) / sp_w).clamp(0.0, 1.0);
-                let ax = (u - 0.5).abs() * 2.0;
-                for y in y0..y1 {
-                    let v = ((y as f32 + 0.5 - (cy_s - sp_h * 0.5)) / sp_h).clamp(0.0, 1.0);
-                    if let Some(col) = sprite_pixel(kind, ax, v) {
-                        let off = (y * w + x) * 3;
-                        data[off..off + 3].copy_from_slice(&lerp_rgb(FOG_RGB, col, fog));
-                    }
-                }
-            }
-        }
-
-        // 4. Blaster viewmodel, muzzle flash, crosshair, and minimal top HUD.
-        let dims = [w, h];
-        let (cx, cy_px) = (w / 2, h / 2);
-        let (gun_w, gun_h) = ((w / 7).max(6), (h / 5).max(6));
-        let recoil = if self.muzzle_timer > 0 { (h / 32).max(1) } else { 0 };
-        let (gx0, gy0) = (cx.saturating_sub(gun_w / 2), h.saturating_sub(gun_h) + recoil);
-        if self.muzzle_timer > 0 {
-            let fl = (w.min(h) / 14).max(3);
-            fill_rect(
-                &mut data,
-                dims,
-                [cx.saturating_sub(fl), gy0.saturating_sub(fl), cx + fl, gy0 + 1],
-                [255, 235, 115],
-            );
-            fill_rect(
-                &mut data,
-                dims,
-                [cx.saturating_sub(fl / 2), gy0.saturating_sub(fl / 2), cx + (fl / 2).max(1), gy0],
-                [255, 255, 235],
-            );
-            fill_rect(&mut data, dims, [cx, cy_px, (cx + 1).min(w), gy0], [145, 245, 255]);
-        }
-        fill_rect(&mut data, dims, [gx0, gy0, gx0 + gun_w, h], [42, 48, 62]);
-        let rail_w = (gun_w / 4).max(2);
-        fill_rect(
-            &mut data,
-            dims,
-            [cx.saturating_sub(rail_w / 2), gy0, cx + rail_w.div_ceil(2), h],
-            [65, 210, 235],
-        );
-
-        let aim_col = if self.target_in_crosshair().is_some() { [255, 85, 55] } else { [220, 248, 255] };
-        let arm = (w.min(h) / 28).max(2);
-        fill_rect(&mut data, dims, [cx.saturating_sub(arm), cy_px, cx + arm + 1, cy_px + 1], aim_col);
-        fill_rect(&mut data, dims, [cx, cy_px.saturating_sub(arm), cx + 1, cy_px + arm + 1], aim_col);
-
-        let (hud_h, pad, bar_w) = ((h / 16).max(3), (w / 32).max(2), (w / 3).max(8));
-        fill_rect(&mut data, dims, [0, 0, w, hud_h + 2], [12, 15, 24]);
-        let hp_frac = (self.hp as f32 / MAX_HP as f32).clamp(0.0, 1.0);
-        let hp_col = if hp_frac > 0.5 {
-            [55, 225, 115]
-        } else if hp_frac > 0.25 {
-            [245, 195, 45]
-        } else {
-            [240, 60, 60]
-        };
-        fill_rect(&mut data, dims, [pad, 1, pad + bar_w, hud_h], [36, 42, 54]);
-        fill_rect(&mut data, dims, [pad, 1, pad + (bar_w as f32 * hp_frac).round() as usize, hud_h], hp_col);
-        let ammo_x0 = w.saturating_sub(pad + bar_w);
-        let ammo_fill =
-            (bar_w as f32 * (self.ammo as f32 / MAX_AMMO as f32).clamp(0.0, 1.0)).round() as usize;
-        fill_rect(&mut data, dims, [ammo_x0, 1, ammo_x0 + bar_w, hud_h], [36, 42, 54]);
-        fill_rect(&mut data, dims, [ammo_x0, 1, ammo_x0 + ammo_fill, hud_h], AMMO_RGB);
-        if self.damage_flash > 0 {
-            let b = (w.min(h) / 24).max(1);
-            fill_rect(&mut data, dims, [0, hud_h + 2, b, h], [215, 45, 45]);
-            fill_rect(&mut data, dims, [w.saturating_sub(b), hud_h + 2, w, h], [215, 45, 45]);
-        }
-
-        Image { width: w as u32, height: h as u32, data }
+    fn render_boxes(&self) -> Vec<FrameBox> {
+        self.compute_render_boxes()
     }
 
     fn state_info(&self) -> StepInfo {

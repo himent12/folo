@@ -2,9 +2,7 @@
 
 use crate::error::{DataError, Result};
 use crate::rng::{Rng, mix_seed};
-use crate::world::boxes::{
-    FrameBox, WorldBoxSidecar, entities_to_frame_boxes, env_entity_classes, save_world_boxes,
-};
+use crate::world::boxes::{FrameBox, WorldBoxSidecar, env_entity_classes, save_world_boxes};
 use crate::world::env::{EnvConfig, create_env};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::policy::{Policy, PolicyKind, ScriptedPolicy};
@@ -136,16 +134,12 @@ struct GeneratedEpisode {
 fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpisode> {
     let ep_seed = mix_seed(&[cfg.seed, ep_idx as u64, 0xE915_0DE5]);
     let mut env = create_env(&cfg.environment, cfg.env_config())?;
-    let box_classes = if cfg.include_boxes {
-        Some(env_entity_classes(&cfg.environment).ok_or_else(|| {
-            DataError::Config(format!(
-                "no entity class list registered for environment {:?}",
-                cfg.environment
-            ))
-        })?)
-    } else {
-        None
-    };
+    if cfg.include_boxes && env_entity_classes(&cfg.environment).is_none() {
+        return Err(DataError::Config(format!(
+            "no entity class list registered for environment {:?}",
+            cfg.environment
+        )));
+    }
     let space = env.action_space();
     let mut policy = ScriptedPolicy::new(cfg.policy.clone());
     policy.reset();
@@ -157,8 +151,8 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
     frames.push(encode_frame(&first.frame, cfg.codec, cfg.jpeg_quality)?);
     let mut frame_boxes =
         if cfg.include_boxes { Vec::with_capacity(cfg.max_steps as usize + 1) } else { Vec::new() };
-    if let Some(classes) = box_classes {
-        frame_boxes.push(entities_to_frame_boxes(&first.info.entities, [w, h], classes));
+    if cfg.include_boxes {
+        frame_boxes.push(env.render_boxes());
     }
 
     let mut actions_discrete = Vec::new();
@@ -175,8 +169,8 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
         }
         let step = env.step(&act);
         frames.push(encode_frame(&step.frame, cfg.codec, cfg.jpeg_quality)?);
-        if let Some(classes) = box_classes {
-            frame_boxes.push(entities_to_frame_boxes(&step.info.entities, [w, h], classes));
+        if cfg.include_boxes {
+            frame_boxes.push(env.render_boxes());
         }
         rewards.push(step.reward);
         dones.push(step.done);

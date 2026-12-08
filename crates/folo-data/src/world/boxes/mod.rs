@@ -3,20 +3,19 @@
 //! Object-Aware Rectified Flow weighting, additive `<split>_boxes.json` sidecar storage, and a YOLO dataset
 //! export bridge for apples-to-apples detector benchmarks.
 
+mod export;
+
+pub use export::export_world_split_to_yolo;
+
 use crate::bbox::BBox;
-use crate::convert::{format_yolo_labels, format_yolo_yaml, mkdir, write_file_atomic, write_text_atomic};
+use crate::convert::{mkdir, write_file_atomic};
 use crate::dataset::Split;
-use crate::dataset::labels::BoxDedup;
 use crate::error::{DataError, Result};
-use crate::image::{ImageFormat, write_image};
 use crate::letterbox::{Letterbox, LetterboxOptions};
 use crate::world::augment::ResizeMode;
-use crate::world::dataset::{WorldDataset, open_world};
 use crate::world::types::EntityState;
-use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -172,6 +171,47 @@ impl FrameBox {
     }
 }
 
+/// Converts an axis-aligned pixel rectangle `[x0, y0, x1, y1]` into a clamped normalized [`FrameBox`].
+///
+/// Returns `None` if `resolution` has a zero dimension, any coordinate is non-finite, or the clamped box has
+/// zero area. Deterministic and zero-`libm`.
+pub(crate) fn rect_to_frame_box(
+    class_id: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    resolution: [u32; 2],
+) -> Option<FrameBox> {
+    if resolution[0] == 0
+        || resolution[1] == 0
+        || !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+    {
+        return None;
+    }
+    let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
+    let cx0 = x0.clamp(0.0, wf);
+    let cx1 = x1.clamp(0.0, wf);
+    let cy0 = y0.clamp(0.0, hf);
+    let cy1 = y1.clamp(0.0, hf);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    let nx0 = (cx0 / wf).clamp(0.0, 1.0);
+    let nx1 = (cx1 / wf).clamp(0.0, 1.0);
+    let ny0 = (cy0 / hf).clamp(0.0, 1.0);
+    let ny1 = (cy1 / hf).clamp(0.0, 1.0);
+    let w = nx1 - nx0;
+    let h = ny1 - ny0;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some(FrameBox { class_id, cx: (nx0 + nx1) * 0.5, cy: (ny0 + ny1) * 0.5, w, h })
+}
+
 /// Converts active visible [`EntityState`]s into exact clamped normalized [`FrameBox`]es.
 ///
 /// Uses `[x - radius, x + radius]` × `[y - radius, y + radius]` clamped to `[0, width]` × `[0, height]`,
@@ -185,7 +225,6 @@ pub fn entities_to_frame_boxes(
     if resolution[0] == 0 || resolution[1] == 0 || classes.is_empty() {
         return Vec::new();
     }
-    let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
     let mut out = Vec::with_capacity(entities.len());
     for e in entities {
         if !e.active || !e.x.is_finite() || !e.y.is_finite() || !e.radius.is_finite() || e.radius <= 0.0 {
@@ -194,23 +233,16 @@ pub fn entities_to_frame_boxes(
         let Some(class_idx) = classes.iter().position(|&c| c == e.kind.as_str()) else {
             continue;
         };
-        let x0 = (e.x - e.radius).clamp(0.0, wf);
-        let x1 = (e.x + e.radius).clamp(0.0, wf);
-        let y0 = (e.y - e.radius).clamp(0.0, hf);
-        let y1 = (e.y + e.radius).clamp(0.0, hf);
-        if x1 <= x0 || y1 <= y0 {
-            continue;
+        if let Some(fb) = rect_to_frame_box(
+            class_idx as u32,
+            e.x - e.radius,
+            e.y - e.radius,
+            e.x + e.radius,
+            e.y + e.radius,
+            resolution,
+        ) {
+            out.push(fb);
         }
-        let nx0 = (x0 / wf).clamp(0.0, 1.0);
-        let nx1 = (x1 / wf).clamp(0.0, 1.0);
-        let ny0 = (y0 / hf).clamp(0.0, 1.0);
-        let ny1 = (y1 / hf).clamp(0.0, 1.0);
-        let w = nx1 - nx0;
-        let h = ny1 - ny0;
-        if w <= 0.0 || h <= 0.0 {
-            continue;
-        }
-        out.push(FrameBox { class_id: class_idx as u32, cx: (nx0 + nx1) * 0.5, cy: (ny0 + ny1) * 0.5, w, h });
     }
     out
 }
@@ -303,6 +335,41 @@ pub fn render_object_mask(boxes: &[FrameBox], width: usize, height: usize, feath
     mask
 }
 
+fn deserialize_unique_episodes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Vec<Vec<FrameBox>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct UniqueEpisodesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueEpisodesVisitor {
+        type Value = BTreeMap<String, Vec<Vec<FrameBox>>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique episode IDs to per-frame box lists")
+        }
+
+        fn visit_map<M>(self, mut access: M) -> std::result::Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((k, v)) = access.next_entry::<String, Vec<Vec<FrameBox>>>()? {
+                if map.contains_key(&k) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate episode key {k:?} in world box sidecar"
+                    )));
+                }
+                map.insert(k, v);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueEpisodesVisitor)
+}
+
 /// Additive per-frame entity bounding-box sidecar for one split of a world dataset (`<split>_boxes.json`).
 ///
 /// Stored alongside existing `.fep` v1 shards without modifying any `.fep` bytes.
@@ -311,6 +378,7 @@ pub struct WorldBoxSidecar {
     /// Ordered semantic class names (`FrameBox::class_id` indexes into this vector).
     pub classes: Vec<String>,
     /// Deterministic mapping from `episode_id` to per-frame box lists (`episodes[id].len() == num_frames`).
+    #[serde(deserialize_with = "deserialize_unique_episodes")]
     pub episodes: BTreeMap<String, Vec<Vec<FrameBox>>>,
 }
 
@@ -364,7 +432,7 @@ impl WorldBoxSidecar {
     }
 }
 
-fn parse_split_name(split: &str) -> Result<Split> {
+pub(crate) fn parse_split_name(split: &str) -> Result<Split> {
     match split {
         "train" => Ok(Split::Train),
         "val" => Ok(Split::Val),
@@ -409,207 +477,35 @@ pub fn load_world_boxes(root: &Path, split: &str) -> Result<Option<WorldBoxSidec
     Ok(Some(sidecar))
 }
 
-fn sanitize_filename_component(s: &str) -> String {
-    let out: String =
-        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    if out.is_empty() { "ep".into() } else { out }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn parse_yaml_class_names(yaml_path: &Path) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(yaml_path).map_err(|e| DataError::io(yaml_path, e))?;
-    let v: serde_yaml::Value = serde_yaml::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-        .map_err(|e| DataError::Format(format!("{}: invalid YAML: {e}", crate::paths::shown(yaml_path))))?;
-    let Some(names) = v.get("names") else {
-        return Err(DataError::Format(format!(
-            "{}: existing data.yaml is missing `names`",
-            crate::paths::shown(yaml_path)
-        )));
-    };
-    match names {
-        serde_yaml::Value::Sequence(seq) => seq
-            .iter()
-            .map(|item| {
-                item.as_str().map(str::to_string).ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{}: non-string entry in `names`",
-                        crate::paths::shown(yaml_path)
-                    ))
-                })
-            })
-            .collect(),
-        serde_yaml::Value::Mapping(map) => {
-            let mut indexed = Vec::with_capacity(map.len());
-            for (k, val) in map {
-                let idx = k.as_u64().ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{}: non-integer key in `names`",
-                        crate::paths::shown(yaml_path)
-                    ))
-                })? as usize;
-                let name = val.as_str().ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{}: non-string value in `names`",
-                        crate::paths::shown(yaml_path)
-                    ))
-                })?;
-                indexed.push((idx, name.to_string()));
-            }
-            indexed.sort_by_key(|(idx, _)| *idx);
-            for (expected, (idx, _)) in indexed.iter().enumerate() {
-                if *idx != expected {
-                    return Err(DataError::Format(format!(
-                        "{}: non-contiguous `names` index {idx} (expected {expected})",
-                        crate::paths::shown(yaml_path)
-                    )));
-                }
-            }
-            Ok(indexed.into_iter().map(|(_, n)| n).collect())
-        }
-        _ => Err(DataError::Format(format!(
-            "{}: `names` must be a sequence or integer-keyed mapping",
-            crate::paths::shown(yaml_path)
-        ))),
+    #[test]
+    fn map_resize_center_crop_clips_and_drops_outside_boxes() {
+        // 128x64 -> 64x64 CenterCrop keeps central x in [32..96] -> normalized x in [0.25..0.75].
+        let centered = FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.5 };
+        let mapped_c = centered.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).unwrap();
+        assert!((mapped_c.cx - 0.5).abs() < 1e-5);
+        assert!((mapped_c.cy - 0.5).abs() < 1e-5);
+        assert!((mapped_c.w - 0.5).abs() < 1e-5);
+        assert!((mapped_c.h - 0.5).abs() < 1e-5);
+
+        // Box spanning x in [0.15..0.35] is partially clipped to [0.25..0.35] -> [0.0..0.2] in 64x64.
+        let partial = FrameBox { class_id: 1, cx: 0.25, cy: 0.5, w: 0.2, h: 0.25 };
+        let mapped_p = partial.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).unwrap();
+        assert_eq!(mapped_p.class_id, 1);
+        assert!((mapped_p.cx - 0.1).abs() < 1e-5, "got {mapped_p:?}");
+        assert!((mapped_p.w - 0.2).abs() < 1e-5, "got {mapped_p:?}");
+        assert!((mapped_p.cy - 0.5).abs() < 1e-5);
+        assert!((mapped_p.h - 0.25).abs() < 1e-5);
+
+        // Box completely inside cropped-out left strip [0.0..0.2] -> None.
+        let cropped_out_left = FrameBox { class_id: 2, cx: 0.1, cy: 0.5, w: 0.15, h: 0.2 };
+        assert!(cropped_out_left.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).is_none());
+
+        // Box completely inside cropped-out right strip [0.8..1.0] -> None.
+        let cropped_out_right = FrameBox { class_id: 2, cx: 0.9, cy: 0.5, w: 0.15, h: 0.2 };
+        assert!(cropped_out_right.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).is_none());
     }
-}
-
-fn dir_is_empty_or_missing(dir: &Path) -> Result<bool> {
-    match std::fs::read_dir(dir) {
-        Ok(mut rd) => Ok(rd.next().is_none()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(DataError::io(dir, e)),
-    }
-}
-
-fn dedup_frame_boxes_as_bboxes(boxes: &[FrameBox]) -> Vec<BBox> {
-    let mut out = Vec::with_capacity(boxes.len());
-    let mut dedup = BoxDedup::new(boxes.len());
-    for fb in boxes {
-        let b = fb.to_bbox().clipped();
-        if b.w <= 0.0 || b.h <= 0.0 {
-            continue;
-        }
-        if !dedup.is_dup(&out, &b) {
-            out.push(b);
-        }
-    }
-    out
-}
-
-/// Exports a box-annotated world dataset split into a standard FOLO/YOLO detection dataset directory
-/// (`data.yaml`, `images/<split>/`, `labels/<split>/`) and returns the number of exported frames.
-///
-/// May be called once for a fresh directory (e.g. `"train"`) or repeatedly into the same `out_dir` across
-/// distinct splits (`"train"`, `"val"`, `"test"`) sharing identical classes to build a complete multi-split
-/// YOLO dataset for apples-to-apples detector benchmarks.
-pub fn export_world_split_to_yolo(
-    world_root: &Path,
-    split: &str,
-    out_dir: &Path,
-    frame_stride: usize,
-) -> Result<usize> {
-    if frame_stride == 0 {
-        return Err(DataError::Config("frame_stride must be at least 1".into()));
-    }
-    let split_enum = parse_split_name(split)?;
-    let loaded = open_world(world_root)?;
-    let ds = loaded.split(split_enum);
-    if ds.is_empty() {
-        return Err(DataError::Config(format!(
-            "world dataset at {} has zero episodes in split {split:?}",
-            crate::paths::shown(&loaded.root)
-        )));
-    }
-    let sidecar = load_world_boxes(&loaded.root, split)?.ok_or_else(|| {
-        DataError::Format(format!(
-            "world dataset at {} is missing {split}_boxes.json sidecar",
-            crate::paths::shown(&loaded.root)
-        ))
-    })?;
-    if sidecar.classes.is_empty() {
-        return Err(DataError::Format(format!(
-            "world box sidecar for split {split:?} declares zero classes"
-        )));
-    }
-
-    // Validate episode alignment upfront before creating any output files.
-    let mut jobs: Vec<(usize, usize, String, Vec<BBox>)> = Vec::new();
-    for ep in 0..ds.len() {
-        let ep_id = ds.episode_id(ep);
-        let n_frames = ds.episode_len(ep);
-        let ep_boxes = sidecar.episodes.get(ep_id).ok_or_else(|| {
-            DataError::Format(format!("world box sidecar for split {split:?} is missing episode {ep_id:?}"))
-        })?;
-        if ep_boxes.len() != n_frames {
-            return Err(DataError::Format(format!(
-                "world box sidecar episode {ep_id:?} has {} frames, expected {n_frames}",
-                ep_boxes.len()
-            )));
-        }
-        let safe_id = sanitize_filename_component(ep_id);
-        for frame_idx in (0..n_frames).step_by(frame_stride) {
-            let stem = format!("ep{ep:06}_{safe_id}_f{frame_idx:06}");
-            let boxes = dedup_frame_boxes_as_bboxes(&ep_boxes[frame_idx]);
-            jobs.push((ep, frame_idx, stem, boxes));
-        }
-    }
-
-    let split_str = split_enum.as_str();
-    let img_dir = out_dir.join("images").join(split_str);
-    let lbl_dir = out_dir.join("labels").join(split_str);
-
-    crate::unfinished::check(out_dir)?;
-    let yaml_path = out_dir.join("data.yaml");
-    let claim = if dir_is_empty_or_missing(out_dir)? {
-        Some(crate::unfinished::claim(out_dir)?)
-    } else {
-        if !yaml_path.is_file() {
-            return Err(DataError::Config(format!(
-                "output directory {} is non-empty and has no data.yaml",
-                crate::paths::shown(out_dir)
-            )));
-        }
-        let existing_classes = parse_yaml_class_names(&yaml_path)?;
-        if existing_classes != sidecar.classes {
-            return Err(DataError::Config(format!(
-                "existing data.yaml classes {:?} do not match world box classes {:?}",
-                existing_classes, sidecar.classes
-            )));
-        }
-        if !dir_is_empty_or_missing(&img_dir)? || !dir_is_empty_or_missing(&lbl_dir)? {
-            return Err(DataError::Config(format!(
-                "YOLO split {split_str:?} already exists in {}",
-                crate::paths::shown(out_dir)
-            )));
-        }
-        None
-    };
-
-    mkdir(&img_dir)?;
-    mkdir(&lbl_dir)?;
-
-    jobs.par_iter().try_for_each(|(ep, frame_idx, stem, boxes)| -> Result<()> {
-        let img = ds.get_frame(*ep, *frame_idx)?;
-        let img_path = img_dir.join(format!("{stem}.png"));
-        let lbl_path = lbl_dir.join(format!("{stem}.txt"));
-        write_image(&img, &img_path, ImageFormat::Png)?;
-        let text = format_yolo_labels(boxes);
-        std::fs::write(&lbl_path, text).map_err(|e| DataError::io(&lbl_path, e))
-    })?;
-
-    // Enumerate every exported split directory in canonical [train, val, test] order so data.yaml stays complete.
-    let mut splits_yaml = String::new();
-    for s in Split::ALL {
-        let s_name = s.as_str();
-        if s == split_enum || out_dir.join("images").join(s_name).is_dir() {
-            let _ = writeln!(splits_yaml, "{s_name}: images/{s_name}");
-        }
-    }
-    let header = format!("# exported by FOLO world box bridge from {}", loaded.root.display());
-    let yaml = format_yolo_yaml(&header, &splits_yaml, &sidecar.classes);
-    write_text_atomic(&yaml_path, &yaml)?;
-
-    if let Some(c) = claim {
-        c.finish()?;
-    }
-    Ok(jobs.len())
 }

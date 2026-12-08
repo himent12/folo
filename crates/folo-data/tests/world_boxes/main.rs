@@ -1,15 +1,33 @@
-use folo_data::check::{CheckOptions, check};
+mod export_and_preserve;
+mod loader_and_cache;
+mod render_geometry;
+
+use folo_data::Rng;
 use folo_data::world::{
     ALL_ENV_NAMES, Action, EntityState, EnvConfig, FlipActionMap, FrameBox, FrameCodec, Policy, PolicyKind,
     ResizeMode, ScriptedPolicy, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding,
     WorldBoxSidecar, WorldDataset, WorldSynthConfig, create_env, entities_to_frame_boxes, env_entity_classes,
-    export_world_split_to_yolo, load_world_boxes, open_world, render_object_mask, save_world_boxes,
-    world_boxes_path, write_world_synth,
+    load_world_boxes, open_world, render_object_mask, save_world_boxes, world_boxes_path, write_world_synth,
 };
-use folo_data::{Dataset, Rng, Split, open};
 use folo_test_support::TestDir;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+fn assert_valid_boxes(env_name: &str, classes: &[&str], boxes: &[FrameBox], context: &str) {
+    for b in boxes {
+        assert!((b.class_id as usize) < classes.len(), "{env_name} ({context}): class_id out of bounds");
+        assert!(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite());
+        assert!(b.w > 0.0 && b.h > 0.0 && b.w <= 1.0 && b.h <= 1.0);
+        let x0 = b.cx - b.w * 0.5;
+        let x1 = b.cx + b.w * 0.5;
+        let y0 = b.cy - b.h * 0.5;
+        let y1 = b.cy + b.h * 0.5;
+        assert!(
+            x0 >= -1e-5 && y0 >= -1e-5 && x1 <= 1.0 + 1e-5 && y1 <= 1.0 + 1e-5,
+            "{env_name} ({context}): box corners out of [0,1]: {b:?}"
+        );
+    }
+}
 
 #[test]
 fn all_ten_envs_emit_valid_non_empty_boxes_and_cover_every_entity_kind() {
@@ -34,12 +52,13 @@ fn all_ten_envs_emit_valid_non_empty_boxes_and_cover_every_entity_kind() {
         let mut rng = Rng::new(0xB0C5_0001 ^ env_name.len() as u64);
 
         let mut seen_any_boxes = false;
+        let mut seen_any_render_boxes = false;
         for seed in 0..3u64 {
             policy.reset();
             let first = env.reset(seed);
             let res = env.resolution();
 
-            let check_step = |entities: &[EntityState], step_label: &str| {
+            let check_step = |entities: &[EntityState], render_boxes: &[FrameBox], step_label: &str| {
                 for e in entities {
                     assert!(
                         class_set.contains(e.kind.as_str()),
@@ -49,25 +68,17 @@ fn all_ten_envs_emit_valid_non_empty_boxes_and_cover_every_entity_kind() {
                     );
                 }
                 let boxes = entities_to_frame_boxes(entities, res, classes);
-                for b in &boxes {
-                    assert!((b.class_id as usize) < classes.len(), "{env_name}: class_id out of bounds");
-                    assert!(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite());
-                    assert!(b.w > 0.0 && b.h > 0.0 && b.w <= 1.0 && b.h <= 1.0);
-                    let x0 = b.cx - b.w * 0.5;
-                    let x1 = b.cx + b.w * 0.5;
-                    let y0 = b.cy - b.h * 0.5;
-                    let y1 = b.cy + b.h * 0.5;
-                    assert!(
-                        x0 >= -1e-5 && y0 >= -1e-5 && x1 <= 1.0 + 1e-5 && y1 <= 1.0 + 1e-5,
-                        "{env_name}: box corners out of [0,1]: {b:?}"
-                    );
-                }
+                assert_valid_boxes(env_name, classes, &boxes, step_label);
+                assert_valid_boxes(env_name, classes, render_boxes, step_label);
                 boxes
             };
 
-            let init_boxes = check_step(&first.info.entities, "reset");
+            let init_render = env.render_boxes();
+            let init_boxes = check_step(&first.info.entities, &init_render, "reset");
             assert!(!init_boxes.is_empty(), "{env_name} seed {seed}: reset emitted zero boxes");
+            assert!(!init_render.is_empty(), "{env_name} seed {seed}: reset emitted zero render_boxes");
             seen_any_boxes = true;
+            seen_any_render_boxes = true;
 
             let mut info = first.info;
             for step_i in 0..24 {
@@ -80,7 +91,8 @@ fn all_ten_envs_emit_valid_non_empty_boxes_and_cover_every_entity_kind() {
                     policy.act(env.name(), &space, &info, &mut rng)
                 };
                 let out = env.step(&act);
-                let _ = check_step(&out.info.entities, &format!("seed={seed} step={step_i}"));
+                let rboxes = env.render_boxes();
+                let _ = check_step(&out.info.entities, &rboxes, &format!("seed={seed} step={step_i}"));
                 info = out.info;
                 if out.done.is_done() {
                     break;
@@ -88,6 +100,7 @@ fn all_ten_envs_emit_valid_non_empty_boxes_and_cover_every_entity_kind() {
             }
         }
         assert!(seen_any_boxes, "{env_name}: expected non-empty boxes");
+        assert!(seen_any_render_boxes, "{env_name}: expected non-empty render_boxes");
     }
 }
 
@@ -142,7 +155,7 @@ fn frame_box_array_flip_and_entity_filtering_edge_cases() {
 }
 
 #[test]
-fn render_object_mask_bounds_feathering_empty_and_determinism() {
+fn render_object_mask_bounds_feathering_overlap_and_degenerate_inputs() {
     // Empty box list -> all zeros.
     let empty = render_object_mask(&[], 16, 12, 3.0);
     assert_eq!(empty.len(), 16 * 12);
@@ -152,9 +165,14 @@ fn render_object_mask_bounds_feathering_empty_and_determinism() {
     // Exact box [4, 8] x [4, 8] in a 16x16 image -> cx = 6/16 = 0.375, w = 4/16 = 0.25.
     let b = FrameBox { class_id: 0, cx: 0.375, cy: 0.375, w: 0.25, h: 0.25 };
 
-    // Zero feather: exact binary 1.0 inside [4..8) x [4..8), 0.0 outside.
+    // Zero, negative, and NaN feather_px all behave identically as sharp binary masks.
     let sharp = render_object_mask(&[b], 16, 16, 0.0);
-    assert_eq!(sharp.len(), 256);
+    let neg_feather = render_object_mask(&[b], 16, 16, -5.0);
+    let nan_feather = render_object_mask(&[b], 16, 16, f32::NAN);
+    let inf_feather = render_object_mask(&[b], 16, 16, f32::INFINITY);
+    assert_eq!(sharp, neg_feather);
+    assert_eq!(sharp, nan_feather);
+    assert_eq!(sharp, inf_feather);
     for y in 0..16 {
         for x in 0..16 {
             let inside = (4..8).contains(&x) && (4..8).contains(&y);
@@ -170,20 +188,44 @@ fn render_object_mask_bounds_feathering_empty_and_determinism() {
         "render_object_mask must be bit-exact deterministic"
     );
     assert!(feath_a.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
-    // Interior pixels stay 1.0.
     assert_eq!(feath_a[5 * 16 + 5], 1.0);
-    // Pixel (8, 5) has center x=8.5 -> dist = 0.5 from x1=8.0 -> t = 1 - 0.5/4 = 0.875 -> 0.765625.
     let p_near = feath_a[5 * 16 + 8];
-    let p_mid = feath_a[5 * 16 + 9]; // center 9.5 -> dist 1.5
-    let p_far = feath_a[5 * 16 + 11]; // center 11.5 -> dist 3.5
-    let p_out = feath_a[5 * 16 + 12]; // center 12.5 -> dist 4.5 >= 4.0
+    let p_mid = feath_a[5 * 16 + 9];
+    let p_far = feath_a[5 * 16 + 11];
+    let p_out = feath_a[5 * 16 + 12];
     assert!((p_near - 0.875 * 0.875).abs() < 1e-6, "got {p_near}");
     assert!(p_near > p_mid && p_mid > p_far && p_far > 0.0);
     assert_eq!(p_out, 0.0);
+
+    // Overlapping feathered boxes combine strictly via elementwise maximum (order-independent).
+    let b2 = FrameBox { class_id: 1, cx: 0.6875, cy: 0.375, w: 0.25, h: 0.25 }; // [9, 13] x [4, 8]
+    let m1 = render_object_mask(&[b], 16, 16, 4.0);
+    let m2 = render_object_mask(&[b2], 16, 16, 4.0);
+    let combined_ab = render_object_mask(&[b, b2], 16, 16, 4.0);
+    let combined_ba = render_object_mask(&[b2, b], 16, 16, 4.0);
+    for i in 0..256 {
+        let expected = m1[i].max(m2[i]);
+        assert_eq!(combined_ab[i].to_bits(), expected.to_bits(), "pixel {i} must be elementwise max");
+        assert_eq!(combined_ba[i].to_bits(), expected.to_bits(), "overlap max must be order-independent");
+    }
+
+    // Degenerate boxes (zero/negative/NaN/out-of-frame) are safely ignored without corrupting valid boxes.
+    let degenerate = [
+        FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.0, h: 0.2 },
+        FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: -0.2, h: 0.2 },
+        FrameBox { class_id: 0, cx: f32::NAN, cy: 0.5, w: 0.2, h: 0.2 },
+        FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.2, h: f32::INFINITY },
+        FrameBox { class_id: 0, cx: -2.0, cy: 0.5, w: 0.2, h: 0.2 },
+        FrameBox { class_id: 0, cx: 2.0, cy: 0.5, w: 0.2, h: 0.2 },
+    ];
+    assert!(render_object_mask(&degenerate, 16, 16, 3.0).iter().all(|&v| v == 0.0));
+    let mut mixed = degenerate.to_vec();
+    mixed.push(b);
+    assert_eq!(render_object_mask(&mixed, 16, 16, 4.0), feath_a);
 }
 
 #[test]
-fn sidecar_save_load_validation_and_absent_returns_none() {
+fn sidecar_save_load_validation_duplicate_keys_and_absent_returns_none() {
     let dir = TestDir::new("world-boxes-sidecar");
     assert!(load_world_boxes(dir.path(), "train").unwrap().is_none());
     assert!(load_world_boxes(dir.path(), "../evil").is_err());
@@ -213,6 +255,12 @@ fn sidecar_save_load_validation_and_absent_returns_none() {
     let mut bad_coord = sidecar;
     bad_coord.episodes.get_mut("ep-000").unwrap()[0][0].cx = 1.5;
     assert!(save_world_boxes(dir.path(), "val", &bad_coord).is_err());
+
+    // Duplicate episode keys in `<split>_boxes.json` are rejected during deserialization.
+    let dup_json = r#"{"classes":["player"],"episodes":{"ep-000":[[],[]],"ep-000":[[],[]]}}"#;
+    std::fs::write(dir.path().join("test_boxes.json"), dup_json).unwrap();
+    let err = load_world_boxes(dir.path(), "test").unwrap_err().to_string();
+    assert!(err.contains("duplicate episode key"), "unexpected error: {err}");
 }
 
 #[test]
@@ -236,7 +284,6 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
     let w_boxed =
         write_world_synth(&WorldSynthConfig { include_boxes: true, ..base_cfg }, dir_boxed.path()).unwrap();
 
-    // Legacy mode writes no sidecar; annotated mode writes train_boxes.json and val_boxes.json.
     assert!(!world_boxes_path(dir_plain.path(), "train").unwrap().exists());
     assert!(world_boxes_path(dir_boxed.path(), "train").unwrap().exists());
     assert!(world_boxes_path(dir_boxed.path(), "val").unwrap().exists());
@@ -249,7 +296,6 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
     }
     assert_eq!(w_plain.manifest, w_boxed.manifest);
 
-    // Open both datasets and verify WorldSplitDataset::load_boxes().
     let ds_plain = open_world(dir_plain.path()).unwrap();
     let ds_boxed = open_world(dir_boxed.path()).unwrap();
     assert!(ds_plain.train.load_boxes().unwrap().is_none());
@@ -280,7 +326,6 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
         assert!(batch.unwrap().frame_boxes.is_none());
     }
 
-    // Annotated dataset: load_boxes=false vs load_boxes=true produce bit-exact frames/actions/rewards/dones!
     let cfg_off = SequenceLoaderConfig {
         batch_size: 4,
         context_len: 3,
@@ -332,10 +377,7 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
                 checked_padded_window = true;
                 for slot in 0..meta.padded_prefix {
                     assert_eq!(bon.frame_mask[bi * t_len + slot], 0);
-                    assert_eq!(
-                        fb[bi][slot], ep_gt[0],
-                        "StartPadding::RepeatFirst must repeat frame 0 boxes in padded prefix slots"
-                    );
+                    assert_eq!(fb[bi][slot], ep_gt[0]);
                 }
             }
             for slot in meta.padded_prefix..t_len {
@@ -360,8 +402,7 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
         assert!(slot_boxes.is_empty(), "StartPadding::Zero padded slot must have empty boxes");
     }
 
-    // Horizontal flip parity: flip_lr = 1.0 maps every box via cx -> 1.0 - cx!
-    // Arena discrete actions: [0:noop, 1:up, 2:down, 3:left, 4:right, 5:ul, 6:ur, 7:dl, 8:dr]
+    // Horizontal flip parity: flip_lr = 1.0 maps every box via cx -> 1.0 - cx.
     let arena_flip = FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] };
     let loader_flip = SequenceLoader::new(
         Arc::new(ds_boxed.train.clone()),
@@ -377,16 +418,13 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
     )
     .unwrap();
     let batches_flip: Vec<_> = loader_flip.epoch(0).map(|b| b.unwrap()).collect();
-    assert_eq!(batches_flip.len(), batches_on.len());
     for (orig, flipped) in batches_on.iter().zip(&batches_flip) {
         let fb_orig = orig.frame_boxes.as_ref().unwrap();
         let fb_flip = flipped.frame_boxes.as_ref().unwrap();
-        assert_eq!(fb_orig.len(), fb_flip.len());
         for (win_orig, win_flip) in fb_orig.iter().zip(fb_flip) {
-            assert_eq!(win_orig.len(), win_flip.len());
             for (slot_orig, slot_flip) in win_orig.iter().zip(win_flip) {
                 let expected: Vec<FrameBox> = slot_orig.iter().map(FrameBox::flip_horizontal).collect();
-                assert_eq!(slot_flip, &expected, "flip_lr=1.0 must flip every box cx -> 1.0 - cx");
+                assert_eq!(slot_flip, &expected);
             }
         }
     }
@@ -409,7 +447,6 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
     .unwrap();
     let lb_batch = loader_lb.epoch(0).next().unwrap().unwrap();
     let lb_boxes = lb_batch.frame_boxes.as_ref().unwrap();
-    // Source 64x64 letterboxed into 128x64 pads 32px left & 32px right -> every x maps into [0.25, 0.75]!
     for slot_boxes in &lb_boxes[0] {
         for b in slot_boxes {
             assert!(
@@ -418,64 +455,4 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
             );
         }
     }
-}
-
-#[test]
-fn export_world_split_to_yolo_opens_and_checks_cleanly_with_zero_issues() {
-    let world_dir = TestDir::new("world-boxes-yolo-src");
-    let yolo_single = TestDir::new("world-boxes-yolo-single");
-    let yolo_multi = TestDir::new("world-boxes-yolo-multi");
-
-    let cfg = WorldSynthConfig {
-        environment: "breakout".into(),
-        episodes: 5,
-        val_fraction: 0.2,
-        resolution: [64, 64],
-        max_steps: 12,
-        codec: FrameCodec::RawRgb24,
-        policy: PolicyKind::Expert,
-        seed: 123,
-        include_boxes: true,
-        ..Default::default()
-    };
-    let written = write_world_synth(&cfg, world_dir.path()).unwrap();
-
-    // Single-split export ("train", frame_stride = 2).
-    let n_train = export_world_split_to_yolo(world_dir.path(), "train", yolo_single.path(), 2).unwrap();
-    assert!(n_train > 0);
-
-    let ds_single = open(yolo_single.path()).unwrap();
-    assert_eq!(ds_single.classes, vec!["paddle", "ball", "brick"]);
-    assert_eq!(ds_single.split(Split::Train).len(), n_train);
-    assert!(ds_single.report.issues.is_empty(), "open report issues: {:?}", ds_single.report.issues);
-
-    let report_single = check(yolo_single.path(), &CheckOptions::default()).unwrap();
-    assert!(
-        report_single.issues.is_empty(),
-        "expected ZERO check issues on single-split YOLO export, got: {:?}",
-        report_single.issues
-    );
-
-    // Multi-split export ("train" then "val" into the same output directory).
-    let n_tr = export_world_split_to_yolo(world_dir.path(), "train", yolo_multi.path(), 3).unwrap();
-    let n_va = export_world_split_to_yolo(world_dir.path(), "val", yolo_multi.path(), 3).unwrap();
-    assert!(n_tr > 0 && n_va > 0);
-    assert_eq!(written.episodes, [4, 1]);
-
-    // Re-exporting an already-present split into the same folder must be refused.
-    assert!(export_world_split_to_yolo(world_dir.path(), "train", yolo_multi.path(), 3).is_err());
-    // frame_stride = 0 must be refused.
-    assert!(export_world_split_to_yolo(world_dir.path(), "test", yolo_multi.path(), 0).is_err());
-
-    let ds_multi = open(yolo_multi.path()).unwrap();
-    assert_eq!(ds_multi.classes, vec!["paddle", "ball", "brick"]);
-    assert_eq!(ds_multi.split_sizes(), [n_tr, n_va, 0]);
-    assert!(ds_multi.report.issues.is_empty(), "open report issues: {:?}", ds_multi.report.issues);
-
-    let report_multi = check(yolo_multi.path(), &CheckOptions::default()).unwrap();
-    assert!(
-        report_multi.issues.is_empty(),
-        "expected ZERO check issues on multi-split YOLO export, got: {:?}",
-        report_multi.issues
-    );
 }

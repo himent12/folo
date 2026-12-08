@@ -17,6 +17,8 @@ pub(crate) struct CachedEpisode {
     pub(crate) frame_bytes: usize,
     /// Original episode `[width, height]` before resizing.
     pub(crate) orig_size: [u32; 2],
+    /// Exact original `[width, height]` of each frame before resizing (for loose episodes with varying sizes).
+    pub(crate) frame_orig_sizes: Vec<[u32; 2]>,
     /// Episode transitions (`N - 1` steps), populated when transition caching is enabled.
     pub(crate) transitions: Option<EpisodeTransitions>,
 }
@@ -39,6 +41,7 @@ const EPISODE_OVERHEAD: u64 = (size_of::<Mutex<Option<Arc<CachedEpisode>>>>()
 /// resized to `size`.
 pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
     let frame_bytes = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(3);
+    let dim_bytes = size_of::<[u32; 2]>() as u64;
     let action_bytes_per_step = if ds.action_space().is_continuous() {
         (ds.action_space().size() as u64).saturating_mul(4)
     } else {
@@ -50,7 +53,7 @@ pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
     (0..ds.len())
         .map(|ep| {
             let n = ds.episode_len(ep) as u64;
-            n.saturating_mul(frame_bytes)
+            n.saturating_mul(frame_bytes.saturating_add(dim_bytes))
                 .saturating_add(n.saturating_sub(1).saturating_mul(step_bytes))
                 .saturating_add(EPISODE_OVERHEAD)
         })
@@ -61,8 +64,13 @@ pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
 /// (without transition metadata).
 pub fn world_ram_cache_frame_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
     let frame_bytes = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(3);
+    let dim_bytes = size_of::<[u32; 2]>() as u64;
     (0..ds.len())
-        .map(|ep| (ds.episode_len(ep) as u64).saturating_mul(frame_bytes).saturating_add(EPISODE_OVERHEAD))
+        .map(|ep| {
+            (ds.episode_len(ep) as u64)
+                .saturating_mul(frame_bytes.saturating_add(dim_bytes))
+                .saturating_add(EPISODE_OVERHEAD)
+        })
         .fold(0u64, u64::saturating_add)
 }
 
@@ -244,15 +252,18 @@ fn build_cached_episode(
         .checked_mul(frame_bytes)
         .ok_or_else(|| DataError::Config("cached episode pixel buffer overflow".into()))?;
     let mut rgb24 = Vec::with_capacity(total);
+    let mut frame_orig_sizes = Vec::with_capacity(n);
     for f in 0..n {
         if orig_size == size
             && let Some(raw) = ds.get_raw_rgb24(ep, f)
             && raw.len() == frame_bytes
         {
             rgb24.extend_from_slice(raw);
+            frame_orig_sizes.push(orig_size);
             continue;
         }
         let img = ds.get_frame(ep, f)?;
+        frame_orig_sizes.push([img.width, img.height]);
         let resized = resize_frame(&img, size, mode);
         if resized.data.len() != frame_bytes {
             return Err(DataError::Format(format!(
@@ -264,7 +275,7 @@ fn build_cached_episode(
     }
     rgb24.shrink_to_fit();
     let transitions = if cache_transitions { Some(ds.get_transitions(ep)?) } else { None };
-    Ok(CachedEpisode { rgb24, frame_bytes, orig_size, transitions })
+    Ok(CachedEpisode { rgb24, frame_bytes, orig_size, frame_orig_sizes, transitions })
 }
 
 #[cfg(test)]

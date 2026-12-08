@@ -3,6 +3,7 @@
 
 use crate::dataset::Split;
 use crate::error::{DataError, Result};
+use crate::world::boxes::save_world_boxes;
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset, open_world};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
@@ -25,6 +26,16 @@ pub fn pack_frames_to_fep(
     let ds = open_world(src_path)?;
     if ds.train.is_empty() && ds.val.is_empty() && ds.test.is_empty() {
         return Err(DataError::Config("cannot pack an empty world dataset".into()));
+    }
+    let mut split_sidecars = Vec::new();
+    for split in Split::ALL {
+        let src = ds.split(split);
+        if src.is_empty() {
+            continue;
+        }
+        if let Some(sidecar) = src.load_boxes()? {
+            split_sidecars.push((split, sidecar));
+        }
     }
     let claim = crate::unfinished::claim(out_dir)?;
     let shards_dir = claim.dir().join("shards");
@@ -89,6 +100,9 @@ pub fn pack_frames_to_fep(
         if let Some(w) = writer {
             w.finish()?;
         }
+    }
+    for (split, sidecar) in &split_sidecars {
+        save_world_boxes(claim.dir(), split.as_str(), sidecar)?;
     }
 
     let manifest = WorldManifest {
@@ -182,6 +196,20 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
                     }
                 }
             }
+        }
+    }
+    for split in Split::ALL {
+        if ds.split(split).is_empty() {
+            continue;
+        }
+        let name = format!("{split}_boxes.json");
+        let path = ds.root.join(&name);
+        crate::guard::check(&path).map_err(|e| DataError::io(&path, e))?;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => entries.push((name, path, meta.len())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DataError::io(&path, e)),
         }
     }
     let mut out_manifest = ds.manifest.clone();
