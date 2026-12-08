@@ -21,7 +21,10 @@ use folo_omni::{
 use folo_test_support::TestDir;
 use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
-use folo_world::{OdeSolver, WorldActionConfig};
+use folo_world::{
+    FlowWorldModel, OdeSolver, WorldActionConfig, WorldModelConfig, WorldScale, WorldWeightsMeta,
+    save_world_weights,
+};
 
 use crate::{make_arena_world_ds, tiny_arena_model_cfg};
 
@@ -434,4 +437,124 @@ fn transfer_from_world_or_vision_loads_compatible_weights_and_skips_mismatched()
         .to_vec::<f32>()
         .unwrap();
     assert_eq!(src_stem, dst_stem);
+}
+
+#[test]
+fn joint_requires_box_sidecar_and_validates_ordered_class_names() {
+    // 1. Joint mode must reject a world dataset that has no box sidecar.
+    let unboxed_dir = TestDir::new("omni-joint-unboxed");
+    let unboxed_ds = make_arena_world_ds(&unboxed_dir, 2, 4, false, 61);
+    let mcfg = tiny_arena_model_cfg(2, 0);
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(1)).unwrap();
+    let cfg = OmniTrainConfig { mode: OmniTrainMode::Joint, epochs: 1, ..OmniTrainConfig::default() };
+    let err = OmniTrainer::new_world(model, unboxed_ds, None, cfg.clone(), None).err();
+    assert!(err.is_some(), "Joint mode must reject world datasets without box sidecars");
+
+    // 2. Joint mode must reject swapped class_names order.
+    let boxed_dir = TestDir::new("omni-joint-swapped");
+    let boxed_ds = make_arena_world_ds(&boxed_dir, 2, 4, true, 62);
+    let mut swapped_classes = mcfg.class_names.clone();
+    swapped_classes.swap(0, 1);
+    let bad_joint_cfg = mcfg.with_class_names(swapped_classes);
+    let bad_joint_model = FoloOmniModel::new(bad_joint_cfg, &mut Rng::seed(2)).unwrap();
+    let err_swap = OmniTrainer::new_world(bad_joint_model, boxed_ds, None, cfg, None).err();
+    assert!(err_swap.is_some(), "Joint mode must reject swapped class_names order");
+
+    // 3. VisionOnly mode must reject swapped class_names order.
+    let vis_dir = TestDir::new("omni-vis-swapped");
+    let synth_cfg = SyntheticConfig { images: 4, imgsz: 32, seed: 63, ..Default::default() };
+    write_yolo(&synth_cfg, vis_dir.path(), ImageFormat::Png).unwrap();
+    let loaded = open(vis_dir.path()).unwrap();
+    let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
+    let mut vis_swapped = loaded.classes.clone();
+    vis_swapped.swap(0, 1);
+    let bad_vis_mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        vis_swapped.len(),
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_class_names(vis_swapped);
+    let bad_vis_model = FoloOmniModel::new(bad_vis_mcfg, &mut Rng::seed(3)).unwrap();
+    let vis_cfg =
+        OmniTrainConfig { mode: OmniTrainMode::VisionOnly, epochs: 1, ..OmniTrainConfig::default() };
+    let err_vis = OmniTrainer::new_vision(bad_vis_model, train_ds, None, vis_cfg, None).err();
+    assert!(err_vis.is_some(), "VisionOnly mode must reject swapped class_names order");
+}
+
+#[test]
+fn transfer_from_standalone_flow_world_model_and_atomic_zero_match_rejection() {
+    let dir = TestDir::new("omni-transfer-world");
+
+    // 1. Standalone FlowWorldModel -> FoloOmniModel::dynamics.*
+    let wcfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    );
+    let world_model = FlowWorldModel::new(wcfg.clone(), &mut Rng::seed(70)).unwrap();
+    let wmeta = WorldWeightsMeta::new(wcfg, OdeSolver::Euler, 4, None).unwrap();
+    let world_path = dir.path().join("standalone_world.folo");
+    save_world_weights(&world_path, &world_model, &wmeta, None).unwrap();
+
+    let omni_cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        4,
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    );
+    let omni_model = FoloOmniModel::new(omni_cfg, &mut Rng::seed(71)).unwrap();
+
+    let report = transfer_from_world_or_vision(&omni_model, &world_path).unwrap();
+    assert_eq!(report.source_task, "world");
+    assert!(report.loaded > 20, "expected FlowWorldModel dynamics tensors loaded, got {}", report.loaded);
+    assert!(report.loaded_names.iter().any(|n| n == "dynamics.in_conv.weight"));
+    assert!(report.loaded_names.iter().any(|n| n == "dynamics.out_conv.weight"));
+    assert!(report.skipped_names.iter().any(|n| n == "encoder.stem_conv.conv.weight"));
+
+    let src_in = world_model
+        .named_tensors()
+        .into_iter()
+        .find(|nt| nt.name == "in_conv.weight")
+        .unwrap()
+        .tensor
+        .to_vec::<f32>()
+        .unwrap();
+    let dst_in = omni_model
+        .named_tensors()
+        .into_iter()
+        .find(|nt| nt.name == "dynamics.in_conv.weight")
+        .unwrap()
+        .tensor
+        .to_vec::<f32>()
+        .unwrap();
+    assert_eq!(src_in, dst_in, "transferred FlowWorldModel in_conv.weight must be bit-identical");
+
+    // 2. Incompatible standalone checkpoint (zero shape-compatible tensors) must return Invalid
+    //    and leave every destination model tensor completely untouched.
+    let bad_wcfg =
+        WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, WorldActionConfig::Continuous { dim: 7 })
+            .with_latent_channels(4)
+            .with_reward_done(false);
+    let bad_world = FlowWorldModel::new(bad_wcfg.clone(), &mut Rng::seed(72)).unwrap();
+    let bad_wmeta = WorldWeightsMeta::new(bad_wcfg, OdeSolver::Euler, 4, None).unwrap();
+    let bad_path = dir.path().join("incompatible_world.folo");
+    save_world_weights(&bad_path, &bad_world, &bad_wmeta, None).unwrap();
+
+    let before_bits: Vec<(String, Vec<u32>)> = omni_model
+        .named_tensors()
+        .into_iter()
+        .map(|nt| (nt.name, nt.tensor.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()))
+        .collect();
+    let err = transfer_from_world_or_vision(&omni_model, &bad_path);
+    assert!(err.is_err(), "zero-match standalone file must return Err(OmniError::Invalid)");
+    let after_bits: Vec<(String, Vec<u32>)> = omni_model
+        .named_tensors()
+        .into_iter()
+        .map(|nt| (nt.name, nt.tensor.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()))
+        .collect();
+    assert_eq!(before_bits, after_bits, "failed transfer must leave all model tensors untouched");
 }

@@ -31,6 +31,7 @@ use super::batch::{
 use super::config::{
     OmniEpochReport, OmniTrainConfig, OmniTrainSummary, is_augment_active, validate_dataset_action_compat,
 };
+use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
@@ -77,8 +78,8 @@ pub struct OmniTrainer {
     pub(super) start_epoch: u32,
     pub(super) best: BestState,
     pub(super) best_from_val: bool,
-    best_val_psnr: Option<f32>,
-    best_val_det_loss: Option<f32>,
+    pub(super) best_val_psnr: Option<f32>,
+    pub(super) best_val_det_loss: Option<f32>,
 }
 
 impl OmniTrainer {
@@ -155,6 +156,27 @@ impl OmniTrainer {
             ..SequenceLoaderConfig::default()
         };
         let loader = SequenceLoader::new(train_ds, lcfg)?;
+        if cfg.mode == OmniTrainMode::Joint {
+            let Some(train_classes) = loader.box_classes() else {
+                return Err(OmniError::Invalid(
+                    "OmniTrainer::new_world in Joint mode requires a bounding-box sidecar (`*_boxes.json`); use WorldSelfSupervised for unboxed datasets"
+                        .into(),
+                ));
+            };
+            validate_dataset_classes("training world dataset", train_classes, &mcfg)?;
+            if let Some(ref vds) = val_ds
+                && let Some(val_sidecar) = vds.load_boxes()?
+            {
+                val_sidecar.validate()?;
+                validate_dataset_classes("validation world dataset", &val_sidecar.classes, &mcfg)?;
+                if val_sidecar.classes.as_slice() != train_classes {
+                    return Err(OmniError::Invalid(format!(
+                        "validation world dataset classes {:?} do not match training world dataset classes {train_classes:?}",
+                        val_sidecar.classes
+                    )));
+                }
+            }
+        }
         let source = TrainDataSource::World {
             loader,
             loader_prefix_offset: prefix_offset,
@@ -195,6 +217,17 @@ impl OmniTrainer {
             )));
         }
         let imgsz = mcfg.image_size[0] as u32;
+        let train_classes = train_ds.class_names();
+        validate_dataset_classes("training vision dataset", train_classes, &mcfg)?;
+        if let Some(ref vds) = val_ds {
+            let val_classes = vds.class_names();
+            validate_dataset_classes("validation vision dataset", val_classes, &mcfg)?;
+            if val_classes != train_classes {
+                return Err(OmniError::Invalid(format!(
+                    "validation vision dataset classes {val_classes:?} do not match training vision dataset classes {train_classes:?}"
+                )));
+            }
+        }
         let cache = if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
         let loader = DataLoader::new(
             train_ds,
@@ -391,6 +424,7 @@ impl OmniTrainer {
 
         let mut sums = [0.0f64; 9];
         let mut epoch_samples = 0u64;
+        let mut finite_samples = 0u64;
         let mut accum_in_window = 0usize;
         let mut window_samples = 0usize;
         let mut window_finite = true;
@@ -439,7 +473,10 @@ impl OmniTrainer {
                         has_dones,
                         o2m_w,
                     )?;
-                    accumulate_loss_sums(&mut sums, &bl, b_n as f64);
+                    if mb_finite {
+                        accumulate_loss_sums(&mut sums, &bl, b_n as f64);
+                        finite_samples += b_n as u64;
+                    }
                     epoch_samples += b_n as u64;
                     window_samples += b_n;
                     window_finite &= mb_finite;
@@ -467,7 +504,10 @@ impl OmniTrainer {
                     }
                     let (bl, mb_finite) =
                         self.forward_backward_vision_microbatch(&batch, b_n as f32, o2m_w)?;
-                    accumulate_loss_sums(&mut sums, &bl, b_n as f64);
+                    if mb_finite {
+                        accumulate_loss_sums(&mut sums, &bl, b_n as f64);
+                        finite_samples += b_n as u64;
+                    }
                     epoch_samples += b_n as u64;
                     window_samples += b_n;
                     window_finite &= mb_finite;
@@ -484,17 +524,33 @@ impl OmniTrainer {
             }
         }
 
-        let denom = epoch_samples.max(1) as f64;
-        let train_loss = OmniLossValues {
-            total: (sums[0] / denom) as f32,
-            flow: (sums[1] / denom) as f32,
-            det: (sums[2] / denom) as f32,
-            future_feat: (sums[3] / denom) as f32,
-            future_det: (sums[4] / denom) as f32,
-            temporal_det: (sums[5] / denom) as f32,
-            shortcut: (sums[6] / denom) as f32,
-            reward: (sums[7] / denom) as f32,
-            done: (sums[8] / denom) as f32,
+        let train_loss = if finite_samples > 0 {
+            let denom = finite_samples as f64;
+            OmniLossValues {
+                total: (sums[0] / denom) as f32,
+                flow: (sums[1] / denom) as f32,
+                det: (sums[2] / denom) as f32,
+                future_feat: (sums[3] / denom) as f32,
+                future_det: (sums[4] / denom) as f32,
+                temporal_det: (sums[5] / denom) as f32,
+                shortcut: (sums[6] / denom) as f32,
+                reward: (sums[7] / denom) as f32,
+                done: (sums[8] / denom) as f32,
+            }
+        } else if epoch_samples > 0 {
+            OmniLossValues {
+                total: f32::NAN,
+                flow: f32::NAN,
+                det: f32::NAN,
+                future_feat: f32::NAN,
+                future_det: f32::NAN,
+                temporal_det: f32::NAN,
+                shortcut: f32::NAN,
+                reward: f32::NAN,
+                done: f32::NAN,
+            }
+        } else {
+            OmniLossValues::default()
         };
         let epochs_done = epoch + 1;
         self.start_epoch = epochs_done;
@@ -535,10 +591,12 @@ impl OmniTrainer {
         if let Some(ref dir) = self.run_dir {
             let wdir = dir.join("weights");
             std::fs::create_dir_all(&wdir)?;
-            self.save_checkpoint(wdir.join("last.folo"), epochs_done as u64)?;
+            // Persist best.folo BEFORE updating last.folo so a crash mid-save never leaves
+            // last.folo recording a newer best threshold than best.folo on disk.
             if is_best {
                 self.save_weights(wdir.join("best.folo"), true)?;
             }
+            self.save_checkpoint(wdir.join("last.folo"), epochs_done as u64)?;
         }
 
         let lr = self.optimizer.groups().first().map_or(self.cfg.lr0, |g| g.lr) as f32;
@@ -816,6 +874,23 @@ fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tenso
     let scaled: Vec<f32> = batch.images.iter().map(|&v| v * 2.0 - 1.0).collect();
     let t = Tensor::from_vec(scaled, batch.shape)?;
     Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+}
+
+fn validate_dataset_classes(label: &str, ds_classes: &[String], mcfg: &OmniModelConfig) -> Result<()> {
+    if ds_classes.len() != mcfg.num_classes {
+        return Err(OmniError::Invalid(format!(
+            "{label} has {} classes ({ds_classes:?}), but model expects num_classes={}",
+            ds_classes.len(),
+            mcfg.num_classes
+        )));
+    }
+    if !mcfg.class_names.is_empty() && ds_classes != mcfg.class_names.as_slice() {
+        return Err(OmniError::Invalid(format!(
+            "{label} class order {ds_classes:?} does not match model class_names {:?}",
+            mcfg.class_names
+        )));
+    }
+    Ok(())
 }
 
 fn accumulate_loss_sums(sums: &mut [f64; 9], v: &OmniLossValues, weight: f64) {

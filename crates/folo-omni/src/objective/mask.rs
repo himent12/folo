@@ -164,12 +164,25 @@ pub fn build_pseudo_saliency_weight_map(
 
         let sal_up = if h3 == th && w3 == tw {
             sal
+        } else if th.is_multiple_of(h3) && tw.is_multiple_of(w3) {
+            sal.upsample_nearest2d_hw([th / h3, tw / w3])?
         } else {
-            let sh = th.div_ceil(h3).max(1);
-            let sw = tw.div_ceil(w3).max(1);
-            let up = sal.upsample_nearest2d_hw([sh, sw])?;
-            let (_, _, uh, uw) = up.dims4()?;
-            if uh == th && uw == tw { up } else { up.narrow(2, 0, th)?.narrow(3, 0, tw)? }
+            // Exact nearest-neighbor mapping covering the full `[0..h3)` x `[0..w3)` domain
+            // without cropping right/bottom edges on non-divisible target sizes.
+            let mut resized = sal;
+            if h3 != th {
+                let y_map: Vec<u32> = (0..th).map(|y| ((y * h3) / th) as u32).collect();
+                let y_cpu = Tensor::from_vec(y_map, [th])?;
+                let y_idx = if device.is_cpu() { y_cpu } else { y_cpu.to_device(device)? };
+                resized = resized.index_select(2, &y_idx)?;
+            }
+            if w3 != tw {
+                let x_map: Vec<u32> = (0..tw).map(|x| ((x * w3) / tw) as u32).collect();
+                let x_cpu = Tensor::from_vec(x_map, [tw])?;
+                let x_idx = if device.is_cpu() { x_cpu } else { x_cpu.to_device(device)? };
+                resized = resized.index_select(3, &x_idx)?;
+            }
+            resized
         };
 
         let raw = sal_up.mul_scalar(obj_flow_weight)?.add_scalar(1.0)?;

@@ -4,8 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use folo_core::no_grad;
+use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad};
 use folo_data::Dataset;
 use folo_data::world::{ActionSpace, WorldDataset};
 use folo_nn::amp::GradScaler;
@@ -167,31 +168,62 @@ pub struct TransferReport {
     pub skipped_names: Vec<String>,
 }
 
-/// Transfer shape-compatible weights from a standalone `folo-world`, `folo-vision`, or `folo-omni`
-/// `.folo` weights/checkpoint file into `model`.
+/// Verified top-level child module prefixes shared identically between standalone
+/// `folo_world::FlowWorldModel` (or `LatentFlowWorldModel`'s `flow.*` child) and
+/// `FoloOmniModel::dynamics.*`.
+const FLOW_WORLD_DYNAMICS_PREFIXES: &[&str] = &[
+    "in_conv.",
+    "cond_embed.",
+    "down.",
+    "mid.",
+    "up.",
+    "out_norm.",
+    "out_film.",
+    "out_conv.",
+    "reward_done_head.",
+];
+
+/// Build prioritized source tensor key candidates in `file` for a destination `FoloOmniModel`
+/// tensor `dst_name`.
+fn transfer_source_candidates(dst_name: &str) -> Vec<String> {
+    let mut candidates = vec![format!("ema.{dst_name}"), dst_name.to_string()];
+    if let Some(stripped) = dst_name.strip_prefix("dynamics.")
+        && FLOW_WORLD_DYNAMICS_PREFIXES.iter().any(|prefix| stripped.starts_with(prefix))
+    {
+        // Standalone `FlowWorldModel` keys (and `LatentFlowWorldModel` `flow.*` keys).
+        candidates.push(format!("ema.{stripped}"));
+        candidates.push(stripped.to_string());
+        candidates.push(format!("ema.flow.{stripped}"));
+        candidates.push(format!("flow.{stripped}"));
+    }
+    candidates
+}
+
+/// Atomically transfer shape-compatible weights from a standalone `folo-world` (`FlowWorldModel` /
+/// `LatentFlowWorldModel`) or `folo-omni` `.folo` weights/checkpoint file into `model`.
 ///
-/// Prefers `ema.*` tensors when present in a checkpoint, matches exact names first (for `omni -> omni`
-/// upgrades with changed `num_classes`, `action`, or `memory_channels`), and automatically maps
-/// `folo-world` `FlowWorldModel` keys (`in_conv`, `cond_embed`, `down.*`, `mid.*`, `up.*`, `out_*`)
-/// into `model.dynamics.*`.
+/// - Prefers `ema.*` tensors when present in a checkpoint.
+/// - Matches exact `FoloOmniModel` keys first (supporting `omni -> omni` upgrades when changing
+///   `num_classes`, `action`, or `memory_channels`).
+/// - Explicitly maps verified `folo-world` `FlowWorldModel` keys (`in_conv.*`, `cond_embed.*`,
+///   `down.*`, `mid.*`, `up.*`, `out_norm.*`, `out_film.*`, `out_conv.*`, `reward_done_head.*`)
+///   and `LatentFlowWorldModel` `flow.*` keys into `model.dynamics.*`.
+/// - Stages and converts every matched tensor BEFORE mutating `model`, and returns
+///   [`OmniError::Invalid`] if zero compatible tensors match (e.g., an incompatible standalone
+///   architecture or BatchNorm `folo-vision` detector), guaranteeing zero partial updates.
 pub fn transfer_from_world_or_vision(
     model: &FoloOmniModel,
     path: impl AsRef<Path>,
 ) -> Result<TransferReport> {
     let file = FoloFile::open(path)?;
     let source_task = file.task().to_string();
-    let mut loaded_names = Vec::new();
+    let mut staged: Vec<(String, Tensor, Tensor)> = Vec::new();
     let mut skipped_names = Vec::new();
 
     let _ng = no_grad();
     for nt in model.named_tensors() {
         let dst_shape = nt.tensor.dims();
-        let mut candidates = vec![format!("ema.{}", nt.name), nt.name.clone()];
-        if let Some(stripped) = nt.name.strip_prefix("dynamics.") {
-            candidates.push(format!("ema.{stripped}"));
-            candidates.push(stripped.to_string());
-        }
-
+        let candidates = transfer_source_candidates(&nt.name);
         let matched = candidates
             .into_iter()
             .find(|cand| file.info(cand).is_some_and(|info| info.shape.as_slice() == dst_shape));
@@ -204,11 +236,22 @@ pub fn transfer_from_world_or_vision(
             if src.device() != nt.tensor.device() {
                 src = src.to_device(nt.tensor.device())?;
             }
-            nt.tensor.copy_from(&src)?;
-            loaded_names.push(nt.name);
+            staged.push((nt.name, nt.tensor, src));
         } else {
             skipped_names.push(nt.name);
         }
+    }
+
+    if staged.is_empty() {
+        return Err(OmniError::Invalid(format!(
+            "transfer_from_world_or_vision: zero compatible tensors matched from `.folo` file (source task `{source_task}`)"
+        )));
+    }
+
+    let mut loaded_names = Vec::with_capacity(staged.len());
+    for (name, dst, src) in staged {
+        dst.copy_from(&src)?;
+        loaded_names.push(name);
     }
 
     let loaded = loaded_names.len();
@@ -246,16 +289,30 @@ impl OmniTrainer {
         Ok(trainer)
     }
 
-    /// Resume a saved `VisionOnly` checkpoint bit-exactly on CPU.
+    /// Resume a saved `VisionOnly` checkpoint bit-exactly on CPU using the embedded [`OmniTrainConfig`].
     pub fn resume_vision(
         checkpoint_path: impl AsRef<Path>,
         train_ds: Arc<dyn Dataset>,
         val_ds: Option<Arc<dyn Dataset>>,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let (ckpt_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
+        let (_ckpt_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
+        Self::resume_vision_with_config(checkpoint_path, saved_cfg, train_ds, val_ds, run_dir)
+    }
+
+    /// Resume a saved `VisionOnly` checkpoint with an explicit [`OmniTrainConfig`] (allowing runtime
+    /// overrides such as extending `epochs`, switching `device`, `val_every`, `loader_workers`, or
+    /// `cache_ram` while validating all trajectory-defining settings match).
+    pub fn resume_vision_with_config(
+        checkpoint_path: impl AsRef<Path>,
+        cfg: OmniTrainConfig,
+        train_ds: Arc<dyn Dataset>,
+        val_ds: Option<Arc<dyn Dataset>>,
+        run_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let (ckpt_meta, _saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
         let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
-        let mut trainer = Self::new_vision(model, train_ds, val_ds, saved_cfg, run_dir)?;
+        let mut trainer = Self::new_vision(model, train_ds, val_ds, cfg, run_dir)?;
         trainer.restore_from_checkpoint(&checkpoint_path, None)?;
         Ok(trainer)
     }
@@ -335,6 +392,18 @@ impl OmniTrainer {
         self.start_epoch = resumed.resumed.epoch as u32;
         self.best = resumed.resumed.best;
         self.best_from_val = resumed.best_from_val.unwrap_or(false);
+        self.best_val_psnr = None;
+        self.best_val_det_loss = None;
+        if self.best_from_val
+            && let Some(fit) = self.best.fitness
+            && fit.is_finite()
+        {
+            if self.cfg.mode == OmniTrainMode::VisionOnly {
+                self.best_val_det_loss = Some((-fit) as f32);
+            } else {
+                self.best_val_psnr = Some(fit as f32);
+            }
+        }
 
         if let Some(ref run_dir) = self.run_dir {
             let dst_best = run_dir.join("weights").join("best.folo");

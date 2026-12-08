@@ -7,10 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use folo_api::OmniTrainMode;
 use folo_core::Device;
 use folo_core::rng::Rng;
+use folo_data::synthetic::{SyntheticConfig, write_yolo};
+use folo_data::{ImageFormat, Split, open};
 use folo_nn::Module;
-use folo_omni::{FoloOmniModel, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer};
+use folo_omni::{
+    FoloOmniModel, OmniModelConfig, OmniObjectiveConfig, OmniScale, OmniTrainConfig, OmniTrainer,
+};
 use folo_test_support::TestDir;
-use folo_world::WorldOptimizerChoice;
+use folo_world::{WorldActionConfig, WorldOptimizerChoice};
 
 use crate::{make_arena_world_ds, tiny_arena_model_cfg};
 
@@ -149,6 +153,83 @@ fn bit_exact_cpu_checkpoint_resume_adamw_bptt_memory_sf_df() {
 #[test]
 fn bit_exact_cpu_checkpoint_resume_musgd_bptt_memory_sf_df() {
     verify_bit_exact_resume(WorldOptimizerChoice::MuSgd);
+}
+
+#[test]
+fn vision_only_resume_with_config_preserves_best_val_det_loss() {
+    let ds_dir = TestDir::new("omni-vis-resume-ds");
+    let run_dir = TestDir::new("omni-vis-resume-run");
+    let synth_cfg = SyntheticConfig { images: 6, imgsz: 32, seed: 81, ..Default::default() };
+    write_yolo(&synth_cfg, ds_dir.path(), ImageFormat::Png).unwrap();
+    let loaded = open(ds_dir.path()).unwrap();
+    let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
+    let val_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Val).clone());
+
+    let mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        loaded.classes.len(),
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_class_names(loaded.classes.clone());
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(82)).unwrap();
+
+    let base_cfg = OmniTrainConfig {
+        mode: OmniTrainMode::VisionOnly,
+        epochs: 2,
+        batch_size: 4,
+        lr0: 2e-3,
+        weight_decay: 0.0,
+        warmup_epochs: 0.5,
+        val_every: 1,
+        seed: 83,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
+    };
+
+    let mut trainer1 = OmniTrainer::new_vision(
+        model,
+        train_ds.clone(),
+        Some(val_ds.clone()),
+        base_cfg.clone(),
+        Some(run_dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let stop_after_1 = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop_after_1.clone();
+    let mut cb = move |rep: &folo_omni::OmniEpochReport| {
+        if rep.epoch == 1 {
+            stop_clone.store(true, Ordering::Release);
+        }
+    };
+    let sum1 = trainer1.run(Some(stop_after_1), Some(&mut cb)).unwrap();
+    assert!(sum1.stopped && sum1.epochs_completed == 1);
+    let ep1_best_val = sum1.best_val_det_loss.expect("epoch 1 validation det loss");
+    drop(trainer1);
+
+    // Resume via resume_vision_with_config extending epochs to 3 and disabling further val so
+    // the restored best_val_det_loss is checked directly!
+    let mut resume_cfg = base_cfg;
+    resume_cfg.epochs = 3;
+    resume_cfg.val_every = 0;
+    let ckpt_path = run_dir.path().join("weights").join("last.folo");
+    let mut trainer2 = OmniTrainer::resume_vision_with_config(
+        &ckpt_path,
+        resume_cfg,
+        train_ds,
+        Some(val_ds),
+        Some(run_dir.path().to_path_buf()),
+    )
+    .unwrap();
+    assert_eq!(trainer2.epochs_completed(), 1);
+    let sum2 = trainer2.run(None, None).unwrap();
+    assert_eq!(sum2.epochs_completed, 3);
+    assert_eq!(
+        sum2.best_val_det_loss.map(f32::to_bits),
+        Some(ep1_best_val.to_bits()),
+        "resume_vision_with_config must repopulate best_val_det_loss from checkpoint"
+    );
 }
 
 #[test]

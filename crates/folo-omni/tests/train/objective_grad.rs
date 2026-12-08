@@ -10,7 +10,7 @@ use folo_omni::{
     FoloOmniModel, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
     build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes, corrupt_target_frames,
 };
-use folo_world::WorldActionConfig;
+use folo_world::{WorldActionConfig, WorldOptimizerChoice};
 
 use crate::tiny_arena_model_cfg;
 
@@ -385,4 +385,177 @@ fn objective_and_train_config_validation() {
     let mut bad_train = tcfg;
     bad_train.self_forcing_steps = 5; // > context_len = 2
     assert!(bad_train.validate(&mcfg).is_err());
+}
+
+#[test]
+fn temporal_occlusion_prior_is_causal_and_bit_identical_across_x1() {
+    let mcfg = tiny_arena_model_cfg(2, 8).with_reward_done(false).with_predictive_fusion(true);
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(21)).unwrap();
+    perturb_zero_inits(&model, 22);
+
+    let mut data_rng = Rng::seed(23);
+    let x1_a = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut data_rng).clamp(-1.0, 1.0).unwrap();
+    let x1_b = x1_a.mul_scalar(-2.5).unwrap().add_scalar(0.7).unwrap().clamp(-1.0, 1.0).unwrap();
+    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut data_rng).clamp(-1.0, 1.0).unwrap();
+    let act = Tensor::from_vec(vec![1u32, 3, 4, 2], [2, 2]).unwrap();
+    let mem = Tensor::randn([2, 8, 4, 4], 0.0, 0.3, &mut data_rng);
+    let boxes = vec![
+        vec![FrameBox { class_id: 0, cx: 0.4, cy: 0.4, w: 0.25, h: 0.25 }],
+        vec![FrameBox { class_id: 1, cx: 0.6, cy: 0.5, w: 0.25, h: 0.25 }],
+    ];
+
+    // Check BOTH t_zero_prob = 0.0 (all t > 0, where x_t depends strongly on x1) AND t_zero_prob = 1.0
+    // (exact causal fast-path reuse).
+    for t_zero_prob in [0.0f32, 1.0f32] {
+        let obj = OmniObjective::new(OmniObjectiveConfig {
+            t_zero_prob,
+            context_noise_prob: 0.5,
+            cfg_drop_prob: 0.25,
+            temporal_corrupt_prob: 0.5,
+            temporal_det_weight: 0.5,
+            future_feat_weight: 0.25,
+            future_det_weight: 0.25,
+            ..OmniObjectiveConfig::default()
+        })
+        .unwrap();
+
+        let (loss_a, _) = obj
+            .compute_joint_step(
+                &model,
+                None,
+                &x1_a,
+                &ctx,
+                &act,
+                None,
+                None,
+                Some(&boxes),
+                Some(&boxes),
+                Some(&mem),
+                &mut Rng::seed(777),
+            )
+            .unwrap();
+        let (loss_b, _) = obj
+            .compute_joint_step(
+                &model,
+                None,
+                &x1_b,
+                &ctx,
+                &act,
+                None,
+                None,
+                Some(&boxes),
+                Some(&boxes),
+                Some(&mem),
+                &mut Rng::seed(777),
+            )
+            .unwrap();
+
+        assert!(loss_a.is_finite() && loss_b.is_finite());
+        let pa = loss_a.temporal_prior.expect("temporal_prior emitted for A");
+        let pb = loss_b.temporal_prior.expect("temporal_prior emitted for B");
+        for (lvl, ta, tb) in [("f3", &pa.f3, &pb.f3), ("f4", &pa.f4, &pb.f4), ("f5", &pa.f5, &pb.f5)] {
+            assert!(!ta.requires_grad() && !tb.requires_grad(), "{lvl} prior must be detached");
+            let ba: Vec<u32> = ta.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+            let bb: Vec<u32> = tb.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+            assert_eq!(
+                ba, bb,
+                "t_zero_prob={t_zero_prob}: causal temporal prior {lvl} leaked x1 (not bit-identical)"
+            );
+        }
+    }
+}
+
+#[test]
+fn shortcut_distillation_with_teacher_and_sub_batch_fraction() {
+    let mcfg = tiny_arena_model_cfg(2, 0).with_reward_done(false);
+    let student = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(41)).unwrap();
+    perturb_zero_inits(&student, 42);
+    let teacher = FoloOmniModel::new(mcfg, &mut Rng::seed(43)).unwrap();
+    perturb_zero_inits(&teacher, 44);
+
+    let obj = OmniObjective::new(OmniObjectiveConfig {
+        t_zero_prob: 0.0,
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        det_loss_weight: 0.0,
+        future_feat_weight: 0.0,
+        future_det_weight: 0.0,
+        temporal_det_weight: 0.0,
+        shortcut_consistency_weight: 0.5,
+        shortcut_dt: 0.25,
+        shortcut_batch_fraction: 0.5,
+        ..OmniObjectiveConfig::default()
+    })
+    .unwrap();
+
+    let mut rng = Rng::seed(45);
+    let x1 = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let ctx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap();
+
+    let (ol, _) = obj
+        .compute_joint_step(&student, Some(&teacher), &x1, &ctx, &act, None, None, None, None, None, &mut rng)
+        .unwrap();
+    assert!(ol.is_finite(), "shortcut loss must be finite: {ol:?}");
+    assert!(ol.shortcut > 0.0, "expected positive shortcut distillation loss, got {}", ol.shortcut);
+
+    let grads = ol.total.backward().unwrap();
+    let s_out =
+        student.named_parameters().into_iter().find(|(n, _)| n == "dynamics.out_conv.weight").unwrap().1;
+    let s_grad = grads.get(&s_out).expect("student dynamics.out_conv.weight grad").to_vec::<f32>().unwrap();
+    assert!(s_grad.iter().all(|v| v.is_finite()) && s_grad.iter().any(|v| v.abs() > 1e-7));
+
+    for (name, tp) in teacher.named_parameters() {
+        assert!(grads.get(&tp).is_none(), "teacher parameter `{name}` must receive zero gradients");
+    }
+}
+
+#[test]
+fn pseudo_saliency_non_divisible_resize_zero_dim_corrupt_and_gamma_param_group() {
+    // 1. Non-divisible nearest-neighbor resize [4, 4] -> [10, 10] preserves the bottom-right corner.
+    let mut s3_data = vec![0.0f32; 4 * 4];
+    s3_data[3 * 4 + 3] = 1.0; // bottom-right cell (3, 3)
+    let s3 = Tensor::from_vec(s3_data, [1, 1, 4, 4]).unwrap();
+    let w = build_pseudo_saliency_weight_map(&s3, [10, 10], 3.0).unwrap();
+    assert_eq!(w.dims(), [1, 1, 10, 10]);
+    let vals = w.to_vec::<f32>().unwrap();
+    let mean: f64 = vals.iter().map(|&v| v as f64).sum::<f64>() / (vals.len() as f64);
+    assert!((mean - 1.0).abs() < 1e-5, "mean must be 1.0, got {mean}");
+    let bg = vals[0];
+    let br = vals[9 * 10 + 9];
+    assert!(
+        ((br / bg) - 4.0).abs() < 1e-4,
+        "bottom-right corner must not be cropped on non-divisible resize: ratio={}",
+        br / bg
+    );
+
+    // 2. Zero-dim guard in corrupt_target_frames.
+    let z_h = Tensor::zeros([2, 3, 0, 8]);
+    let (out_h, did_h) = corrupt_target_frames(&z_h, 1.0, &mut Rng::seed(1)).unwrap();
+    assert!(!did_h && out_h.dims() == [2, 3, 0, 8]);
+    let z_w = Tensor::zeros([2, 3, 8, 0]);
+    let (out_w, did_w) = corrupt_target_frames(&z_w, 1.0, &mut Rng::seed(2)).unwrap();
+    assert!(!did_w && out_w.dims() == [2, 3, 8, 0]);
+
+    // 3. predictive_gate.*.gamma must live in `bn` (weight_decay == 0.0), never in `decay`.
+    let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(5)).unwrap();
+    for choice in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
+        let tcfg = OmniTrainConfig { optimizer: choice, weight_decay: 1e-2, ..OmniTrainConfig::default() };
+        let opt = tcfg.build_optimizer(&model).unwrap();
+        let decay_grp = opt.groups().iter().find(|g| g.name == "decay").expect("decay group");
+        let bn_grp = opt.groups().iter().find(|g| g.name == "bn").expect("bn group");
+        assert_eq!(bn_grp.weight_decay, 0.0);
+        for gamma_name in ["predictive_gate.p3.gamma", "predictive_gate.p4.gamma", "predictive_gate.p5.gamma"]
+        {
+            assert!(
+                !decay_grp.params.iter().any(|(n, _)| n == gamma_name),
+                "{choice:?}: {gamma_name} must not be in decay group"
+            );
+            assert!(
+                bn_grp.params.iter().any(|(n, _)| n == gamma_name),
+                "{choice:?}: {gamma_name} must be in no-decay bn group"
+            );
+        }
+    }
 }

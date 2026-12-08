@@ -31,9 +31,9 @@ pub use mask::{build_object_weight_map, build_pseudo_saliency_weight_map, combin
 
 use loss_helpers::{
     apply_cfg_dropout, build_binary_one_hot_weighted, compute_head_detection_loss,
-    compute_omni_shortcut_predictions, extract_perception_and_optional_head, frame_boxes_to_image_targets,
-    jepa_future_feat_loss, match_dtype, select_future_pyramid, to_device_f32, weighted_charbonnier_mean,
-    weighted_spatial_gradient_mse,
+    compute_omni_shortcut_predictions, detach_perception_ctx, extract_perception_and_optional_head,
+    frame_boxes_to_image_targets, jepa_future_feat_loss, match_dtype, select_future_pyramid, to_device_f32,
+    weighted_charbonnier_mean, weighted_spatial_gradient_mse,
 };
 
 use crate::error::{OmniError, Result};
@@ -100,6 +100,9 @@ pub struct OmniLoss {
     pub reward: f32,
     /// Auxiliary 2-class done cross-entropy (`0.0` when disabled or absent).
     pub done: f32,
+    /// Detached causal `t = 0` future pyramid fed into `PredictiveFusionGate` during
+    /// `TemporalOcclusionTraining` (`None` when temporal occlusion training is inactive).
+    pub temporal_prior: Option<FuturePyramid>,
 }
 
 impl OmniLoss {
@@ -138,12 +141,25 @@ pub(crate) struct OmniLossTensors {
     pub(crate) shortcut: Option<Tensor>,
     pub(crate) reward: Option<Tensor>,
     pub(crate) done: Option<Tensor>,
+    pub(crate) temporal_prior: Option<FuturePyramid>,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result<()> {
+    if !device.is_cpu() {
+        return Err(OmniError::Invalid(format!(
+            "OmniObjective::{fn_name}: synchronous GPU scalar readback is unsupported on wasm32 WebGPU"
+        )));
+    }
+    Ok(())
 }
 
 impl OmniLossTensors {
     /// Pack and download `[total, flow, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
     /// in a single GPU→CPU transfer.
     pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(device, "download_values")?;
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
             let zero = || Tensor::zeros_with([1], DType::F32, device);
             let opt = |t: &Option<Tensor>| -> Result<Tensor> {
@@ -194,6 +210,7 @@ impl OmniLossTensors {
             shortcut: v.shortcut,
             reward: v.reward,
             done: v.done,
+            temporal_prior: self.temporal_prior,
         })
     }
 }
@@ -227,7 +244,8 @@ impl OmniObjective {
     /// 3. Computes low-`t`-weighted **JEPA future feature prediction** (`future_feat`) and `t <= 0.5`
     ///    **anticipatory future detection** (`future_det`) against clean `x1` + `next_boxes`.
     /// 4. Computes **Temporal Occlusion Training** (`temporal_det`) via `forward_vision_with_prior` on
-    ///    deterministically corrupted `x1` using the detached `FuturePyramid`.
+    ///    deterministically corrupted `x1` using a strictly causal detached `t = 0` `FuturePyramid`
+    ///    (zero `x1` leakage).
     #[allow(clippy::too_many_arguments)]
     pub fn compute_joint_step(
         &self,
@@ -244,6 +262,8 @@ impl OmniObjective {
         rng: &mut Rng,
     ) -> Result<(OmniLoss, Option<Tensor>)> {
         let device = x1.device();
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(device, "compute_joint_step")?;
         let (tensors, mem_out) = self.compute_joint_step_tensors(
             model,
             teacher,
@@ -302,6 +322,8 @@ impl OmniObjective {
         targets: &[ImageTargets],
         o2m_w: f32,
     ) -> Result<OmniLoss> {
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_targets")?;
         let (head, _, _) = model.forward_vision(images_neg1_to_1)?;
         let det_t = compute_head_detection_loss(
             &head,
@@ -324,6 +346,7 @@ impl OmniObjective {
             shortcut: 0.0,
             reward: 0.0,
             done: 0.0,
+            temporal_prior: None,
         })
     }
 
@@ -346,6 +369,8 @@ impl OmniObjective {
         rng: &mut Rng,
     ) -> Result<(OmniLoss, Option<Tensor>)> {
         let device = x1.device();
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(device, "compute_world_self_supervised_step")?;
         let (tensors, mem_out) = self.compute_joint_step_tensors(
             model,
             teacher,
@@ -418,9 +443,11 @@ impl OmniObjective {
         let one_minus_t = t_4d.rsub_scalar(1.0)?;
 
         // 2. Linear interpolant x_t = (1 - t) * z0 + t * x1, target velocity v* = x1 - z0.
+        //    When all flow times are exact t == 0.0, use z0 directly so x_t has zero dependence on x1.
+        let all_t_zero = t_vals.iter().all(|&tv| tv == 0.0);
         let x1_f32 = match_dtype(x1, DType::F32)?;
         let z0 = Tensor::randn_on([b, c, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-        let x_t = one_minus_t.mul(&z0)?.add(&t_4d.mul(&x1_f32)?)?;
+        let x_t = if all_t_zero { z0.clone() } else { one_minus_t.mul(&z0)?.add(&t_4d.mul(&x1_f32)?)? };
         let v_target = x1_f32.sub(&z0)?;
 
         // 3. Context noise augmentation: tau ~ U(0, tau_cap) with prob context_noise_prob.
@@ -486,7 +513,10 @@ impl OmniObjective {
         let need_future_det = cfg.future_det_weight > 0.0 && next_boxes.is_some();
         let need_temporal_det =
             cfg.temporal_det_weight > 0.0 && next_boxes.is_some() && mcfg.predictive_fusion;
-        let emit_future = need_future_feat || need_future_det || need_temporal_det;
+        // Only reuse `pred.future_pyramid` for TemporalOcclusionTraining when every sample is exact
+        // causal `t == 0.0` (zero `x1` leakage).
+        let reuse_causal_prior = need_temporal_det && all_t_zero;
+        let emit_future = need_future_feat || need_future_det || reuse_causal_prior;
 
         let pred = model.predict_velocity_omni(
             &x_t,
@@ -554,23 +584,44 @@ impl OmniObjective {
                 let all_next = next_targets_opt.as_ref().expect("parsed");
                 let sub_targets: Vec<ImageTargets> =
                     low_t_idx.iter().map(|&idx| all_next[idx as usize].clone()).collect();
-                let mean_low_w: f32 = low_t_idx.iter().map(|&idx| 1.0 - t_vals[idx as usize]).sum::<f32>()
-                    / (low_t_idx.len() as f32);
-                Some((head, sub_targets, mean_low_w))
+                let low_t_scale: f32 =
+                    low_t_idx.iter().map(|&idx| 1.0 - t_vals[idx as usize]).sum::<f32>() / (b as f32);
+                Some((head, sub_targets, low_t_scale))
             }
         } else {
             None
         };
 
         // 11. Optional Temporal Occlusion Training forward through PredictiveFusionGate.
-        let temporal_head_opt = if need_temporal_det {
-            let fp = future_pyramid.as_ref().expect("emit_future enabled");
-            let detached_prior = FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() };
+        //     ALWAYS uses a strictly causal detached `t = 0` future pyramid (never from `x_t` with
+        //     `t > 0`) so `x1` can never leak into the temporal prior.
+        let (temporal_head_opt, temporal_prior_opt) = if need_temporal_det {
+            let detached_prior = if reuse_causal_prior {
+                let fp = future_pyramid.as_ref().expect("emit_future enabled");
+                FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }
+            } else {
+                let _ng = no_grad();
+                let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
+                let mem_det = memory.map(Tensor::detach);
+                let pctx_det = perception_ctx.as_ref().map(detach_perception_ctx);
+                let prior_out = model.predict_velocity_omni(
+                    &z0,
+                    &ctx_noisy,
+                    &t_zero,
+                    &tau_dev,
+                    &action_in,
+                    mem_det.as_ref(),
+                    pctx_det.as_ref(),
+                    true,
+                )?;
+                let fp = prior_out.future_pyramid.expect("emit_future = true");
+                FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }
+            };
             let (x1_corrupt, _) = corrupt_target_frames(&x1_f32, cfg.temporal_corrupt_prob, rng)?;
             let (head, _, _) = model.forward_vision_with_prior(&x1_corrupt, &detached_prior)?;
-            Some(head)
+            (Some(head), Some(detached_prior))
         } else {
-            None
+            (None, None)
         };
 
         // 12. Assemble ALL loss reductions strictly in F32 with autocast disabled.
@@ -626,8 +677,8 @@ impl OmniObjective {
                 None
             };
 
-            // 12d. Low-t-weighted anticipatory future detection loss.
-            let future_det_opt = if let Some((f_head, sub_targets, mean_low_w)) = future_det_head {
+            // 12d. Low-t-weighted anticipatory future detection loss (batch-normalized by `B`).
+            let future_det_opt = if let Some((f_head, sub_targets, low_t_scale)) = future_det_head {
                 let fd_raw = compute_head_detection_loss(
                     &f_head,
                     &sub_targets,
@@ -635,7 +686,7 @@ impl OmniObjective {
                     cfg.iou_loss_weight,
                     o2m_w,
                 )?;
-                let fd = fd_raw.mul_scalar(mean_low_w)?;
+                let fd = fd_raw.mul_scalar(low_t_scale)?;
                 total = total.add(&fd.mul_scalar(cfg.future_det_weight)?)?;
                 Some(fd)
             } else {
@@ -716,6 +767,7 @@ impl OmniObjective {
                 shortcut: shortcut_opt,
                 reward: reward_opt,
                 done: done_opt,
+                temporal_prior: temporal_prior_opt,
             })
         })?;
 

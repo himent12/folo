@@ -25,7 +25,7 @@ pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(T
             "corrupt_target_frames: prob must be finite and in [0.0, 1.0], got {prob}"
         )));
     }
-    if prob == 0.0 || b == 0 {
+    if prob == 0.0 || b == 0 || h == 0 || w == 0 {
         return Ok((x1.clone(), false));
     }
 

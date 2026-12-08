@@ -336,9 +336,18 @@ impl OmniTrainConfig {
         Ok(sched)
     }
 
-    /// Build the configured optimizer (`AdamW` or `MuSgd`) over [`StandardGroups::from_module`].
+    /// Build the configured optimizer (`AdamW` or `MuSgd`) over [`StandardGroups::from_module`],
+    /// moving `[1, C, 1, 1]` `predictive_gate.*.gamma` scale parameters into the no-decay `bn` group
+    /// so neither `AdamW` nor `MuSgd` applies weight decay or Muon orthogonalization to them.
     pub fn build_optimizer(&self, model: &FoloOmniModel) -> Result<Box<dyn Optimizer>> {
-        let groups = StandardGroups::from_module(model).into_groups(self.lr0, 0.9, self.weight_decay);
+        let mut std_groups = StandardGroups::from_module(model);
+        let (gate_gammas, decay): (Vec<_>, Vec<_>) = std_groups
+            .decay
+            .into_iter()
+            .partition(|(name, _)| name.contains("predictive_gate.") && name.ends_with(".gamma"));
+        std_groups.decay = decay;
+        std_groups.bn.extend(gate_gammas);
+        let groups = std_groups.into_groups(self.lr0, 0.9, self.weight_decay);
         let opt: Box<dyn Optimizer> = match self.optimizer {
             WorldOptimizerChoice::AdamW => Box::new(AdamW::new(groups)?),
             WorldOptimizerChoice::MuSgd => Box::new(MuSgd::new(groups)?),

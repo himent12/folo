@@ -269,6 +269,20 @@ pub(super) fn select_future_pyramid(
     Ok(FuturePyramid { f3: pick(&fp.f3)?, f4: pick(&fp.f4)?, f5: pick(&fp.f5)? })
 }
 
+/// Detach every tensor in an [`OmniPerceptionContext`] for `no_grad` causal prior reuse.
+pub(super) fn detach_perception_ctx(ctx: &OmniPerceptionContext) -> OmniPerceptionContext {
+    OmniPerceptionContext {
+        n3: ctx.n3.detach(),
+        n4: ctx.n4.detach(),
+        n5: ctx.n5.detach(),
+        s3: ctx.s3.detach(),
+        s4: ctx.s4.detach(),
+        s5: ctx.s5.detach(),
+        delta_n3: ctx.delta_n3.detach(),
+        scene_vec: ctx.scene_vec.detach(),
+    }
+}
+
 /// Slice the leading `k` rows of an [`OmniPerceptionContext`] (zero-copy when `k == batch`).
 fn slice_perception_ctx(
     ctx: &OmniPerceptionContext,
@@ -400,7 +414,7 @@ pub(super) fn apply_cfg_dropout(
     rng: &mut Rng,
 ) -> Result<Tensor> {
     if drop_prob <= 0.0 {
-        return Ok(action.clone());
+        return Ok(if action.device() == device { action.clone() } else { action.to_device(device)? });
     }
     let mut dropped = vec![false; batch];
     let mut any = false;
@@ -410,19 +424,20 @@ pub(super) fn apply_cfg_dropout(
             any = true;
         }
     }
+    let action_dev = if action.device() == device { action.clone() } else { action.to_device(device)? };
     if !any {
-        return Ok(action.clone());
+        return Ok(action_dev);
     }
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
-            if !matches!(action.dtype(), DType::U32 | DType::I64) {
+            if !matches!(action_dev.dtype(), DType::U32 | DType::I64) {
                 return Err(OmniError::Invalid(format!(
                     "discrete action must be U32 or I64, got {}",
-                    action.dtype()
+                    action_dev.dtype()
                 )));
             }
             let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
-            let drop_idx = match action.dims() {
+            let drop_idx = match action_dev.dims() {
                 [b] if *b == batch => {
                     let t = Tensor::from_vec(drop_u32, [1, batch])?;
                     if device.is_cpu() { t } else { t.to_device(device)? }
@@ -438,35 +453,35 @@ pub(super) fn apply_cfg_dropout(
                     )));
                 }
             };
-            let action_dev =
-                if action.device() == device { action.clone() } else { action.to_device(device)? };
-            let null_act = Tensor::full_with(action.dims(), num_actions as f64, action.dtype(), device)?;
+            let null_act =
+                Tensor::full_with(action_dev.dims(), num_actions as f64, action_dev.dtype(), device)?;
             let stacked = Tensor::stack(&[action_dev, null_act], 0)?;
             Ok(stacked.gather(0, &drop_idx)?.squeeze(0)?)
         }
         WorldActionConfig::Continuous { dim } => {
             let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
-            match action.dims() {
+            match action_dev.dims() {
                 [b, d] if *b == batch && *d == dim => {
-                    let flag = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, action.dtype())?;
-                    let masked = action.mul(&flag)?;
+                    let flag = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, action_dev.dtype())?;
+                    let masked = action_dev.mul(&flag)?;
                     Ok(Tensor::cat(&[masked, flag], 1)?)
                 }
                 [b, d] if *b == batch && *d == dim + 1 => {
-                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, action.dtype())?;
-                    Ok(action.mul(&mask)?)
+                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, action_dev.dtype())?;
+                    Ok(action_dev.mul(&mask)?)
                 }
                 [b, l, d] if *b == batch && *l == context_len && *d == dim => {
                     let flag = to_device_f32(&keep, [batch, 1, 1], device)?
                         .broadcast_to([batch, *l, 1])?
                         .contiguous()?;
-                    let flag = match_dtype(&flag, action.dtype())?;
-                    let masked = action.mul(&flag)?;
+                    let flag = match_dtype(&flag, action_dev.dtype())?;
+                    let masked = action_dev.mul(&flag)?;
                     Ok(Tensor::cat(&[masked, flag], 2)?)
                 }
                 [b, l, d] if *b == batch && *l == context_len && *d == dim + 1 => {
-                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1, 1], device)?, action.dtype())?;
-                    Ok(action.mul(&mask)?)
+                    let mask =
+                        match_dtype(&to_device_f32(&keep, [batch, 1, 1], device)?, action_dev.dtype())?;
+                    Ok(action_dev.mul(&mask)?)
                 }
                 dims => Err(OmniError::Invalid(format!(
                     "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",

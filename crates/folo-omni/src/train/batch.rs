@@ -483,6 +483,7 @@ pub(super) fn compute_omni_bptt_microbatch(
     let sf_active = opts.self_forcing_prob > 0.0;
     let mut h: Option<Tensor> = None;
     let mut prev_step: Option<(Tensor, Tensor, Option<Tensor>)> = None;
+    let mut prev_has_sf = false;
 
     let mut total_tensor: Option<Tensor> = None;
     let mut sum_flow: Option<Tensor> = None;
@@ -500,9 +501,15 @@ pub(super) fn compute_omni_bptt_microbatch(
 
         if let Some((prev_ctx, prev_act, prev_h_in)) = prev_step.take() {
             let prev_act_step = (k - 1) + mcfg.context_len - 1;
-            let selected_lanes =
-                select_bptt_sf_lanes(batch, b, steps, prev_act_step, opts.self_forcing_prob, rng);
-            if !selected_lanes.is_empty() {
+            let (selected_lanes, boundary_lanes) = select_bptt_sf_and_boundary_lanes(
+                batch,
+                b,
+                steps,
+                prev_act_step,
+                opts.self_forcing_prob,
+                rng,
+            );
+            if !selected_lanes.is_empty() || prev_has_sf {
                 step_data.ctx = apply_bptt_self_forcing(
                     model,
                     &step_data.ctx,
@@ -510,8 +517,14 @@ pub(super) fn compute_omni_bptt_microbatch(
                     &prev_act,
                     prev_h_in.as_ref(),
                     &selected_lanes,
+                    &boundary_lanes,
                     rng,
                 )?;
+                if !selected_lanes.is_empty() {
+                    prev_has_sf = true;
+                } else if boundary_lanes.len() == b {
+                    prev_has_sf = false;
+                }
             }
         }
 
@@ -607,6 +620,7 @@ pub(super) fn compute_omni_bptt_microbatch(
             shortcut: scale(sum_sc)?,
             reward: scale(sum_rew)?,
             done: scale(sum_done)?,
+            temporal_prior: None,
         };
         Ok((avg_tot, packed))
     })?;
@@ -618,28 +632,32 @@ pub(super) fn compute_omni_bptt_microbatch(
     Ok((Some(avg_tot), values, true))
 }
 
-fn select_bptt_sf_lanes(
+fn select_bptt_sf_and_boundary_lanes(
     batch: &SequenceBatch,
     b: usize,
     steps: usize,
     prev_act_step: usize,
     self_forcing_prob: f32,
     rng: &mut Rng,
-) -> Vec<u32> {
+) -> (Vec<u32>, Vec<u32>) {
     let has_step_mask = batch.step_mask.len() >= b * steps;
     let has_dones = batch.dones.len() >= b * steps;
     let mut selected = Vec::new();
+    let mut boundaries = Vec::new();
     for bi in 0..b {
         let prev_idx = bi * steps + prev_act_step;
         let step_ok = !has_step_mask || batch.step_mask[prev_idx] != 0;
         let not_done = !has_dones || batch.dones[prev_idx] == 0;
-        if step_ok && not_done && (self_forcing_prob >= 1.0 || rng.next_f32() < self_forcing_prob) {
+        if !(step_ok && not_done) {
+            boundaries.push(bi as u32);
+        } else if self_forcing_prob >= 1.0 || rng.next_f32() < self_forcing_prob {
             selected.push(bi as u32);
         }
     }
-    selected
+    (selected, boundaries)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_bptt_self_forcing(
     model: &FoloOmniModel,
     gt_ctx: &Tensor,
@@ -647,6 +665,7 @@ fn apply_bptt_self_forcing(
     prev_act: &Tensor,
     prev_h_in: Option<&Tensor>,
     selected_lanes: &[u32],
+    boundary_lanes: &[u32],
     rng: &mut Rng,
 ) -> Result<Tensor> {
     let (b, cc, h, w) = gt_ctx.dims4()?;
@@ -658,55 +677,85 @@ fn apply_bptt_self_forcing(
     let device = gt_ctx.device();
 
     let _ng = no_grad();
-    let all_selected = k_sel == b;
-    let (in_ctx, in_act, in_h) = if all_selected {
-        (prev_ctx.clone(), prev_act.clone(), prev_h_in.cloned())
+    let next_last = if k_sel == 0 {
+        with_autocast(false, || -> Result<Tensor> {
+            let gt_last = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
+            Ok(if gt_last.dtype() == DType::F32 { gt_last } else { gt_last.to_dtype(DType::F32)? })
+        })?
     } else {
-        let sel_cpu = Tensor::from_slice(selected_lanes, [k_sel])?;
-        let sel_idx = if device.is_cpu() { sel_cpu } else { sel_cpu.to_device(device)? };
-        (
-            prev_ctx.index_select(0, &sel_idx)?,
-            prev_act.index_select(0, &sel_idx)?,
-            prev_h_in.map(|hm| hm.index_select(0, &sel_idx)).transpose()?,
-        )
+        let all_selected = k_sel == b;
+        let (in_ctx, in_act, in_h) = if all_selected {
+            (prev_ctx.clone(), prev_act.clone(), prev_h_in.cloned())
+        } else {
+            let sel_cpu = Tensor::from_slice(selected_lanes, [k_sel])?;
+            let sel_idx = if device.is_cpu() { sel_cpu } else { sel_cpu.to_device(device)? };
+            (
+                prev_ctx.index_select(0, &sel_idx)?,
+                prev_act.index_select(0, &sel_idx)?,
+                prev_h_in.map(|hm| hm.index_select(0, &sel_idx)).transpose()?,
+            )
+        };
+
+        let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
+        let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
+        let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+        let pred =
+            model.predict_velocity_with_memory(&z0, &in_ctx, &t_zero, &tau_zero, &in_act, in_h.as_ref())?;
+
+        with_autocast(false, || -> Result<Tensor> {
+            let v_f32 = if pred.velocity.dtype() == DType::F32 {
+                pred.velocity
+            } else {
+                pred.velocity.to_dtype(DType::F32)?
+            };
+            let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
+
+            if all_selected {
+                Ok(x_self)
+            } else {
+                let gt_last = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
+                let gt_last_f32 =
+                    if gt_last.dtype() == DType::F32 { gt_last } else { gt_last.to_dtype(DType::F32)? };
+                let mut merge: Vec<u32> = (0..b as u32).collect();
+                for (pos, &lane) in selected_lanes.iter().enumerate() {
+                    merge[lane as usize] = (b + pos) as u32;
+                }
+                let merge_cpu = Tensor::from_slice(&merge, [b])?;
+                let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
+                Ok(Tensor::cat(&[gt_last_f32, x_self], 0)?.index_select(0, &merge_idx)?)
+            }
+        })?
     };
 
-    let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-    let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-    let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-    let pred =
-        model.predict_velocity_with_memory(&z0, &in_ctx, &t_zero, &tau_zero, &in_act, in_h.as_ref())?;
-
     with_autocast(false, || -> Result<Tensor> {
-        let v_f32 = if pred.velocity.dtype() == DType::F32 {
-            pred.velocity
-        } else {
-            pred.velocity.to_dtype(DType::F32)?
-        };
-        let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
+        if l == 1 {
+            return Ok(next_last);
+        }
+        // Carry forward the previous step's mixed context (shifting out slot 0 and appending the
+        // new frame) so consecutive self-forced steps truly chain, while restoring clean ground-truth
+        // context on episode boundaries (`dones != 0` or `step_mask == 0`).
+        let prev_tail = prev_ctx.narrow(1, c_z, c_z * (l - 1))?;
+        let prev_tail_f32 =
+            if prev_tail.dtype() == DType::F32 { prev_tail } else { prev_tail.to_dtype(DType::F32)? };
+        let shifted = Tensor::cat(&[prev_tail_f32, next_last], 1)?;
 
-        let next_last = if all_selected {
-            x_self
+        if boundary_lanes.is_empty() {
+            Ok(shifted)
+        } else if boundary_lanes.len() == b {
+            Ok(if gt_ctx.dtype() == DType::F32 { gt_ctx.clone() } else { gt_ctx.to_dtype(DType::F32)? })
         } else {
-            let gt_last = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
-            let gt_last_f32 =
-                if gt_last.dtype() == DType::F32 { gt_last } else { gt_last.to_dtype(DType::F32)? };
+            let gt_f32 =
+                if gt_ctx.dtype() == DType::F32 { gt_ctx.clone() } else { gt_ctx.to_dtype(DType::F32)? };
+            let bnd_cpu = Tensor::from_slice(boundary_lanes, [boundary_lanes.len()])?;
+            let bnd_idx = if device.is_cpu() { bnd_cpu } else { bnd_cpu.to_device(device)? };
+            let bnd_gt = gt_f32.index_select(0, &bnd_idx)?;
             let mut merge: Vec<u32> = (0..b as u32).collect();
-            for (pos, &lane) in selected_lanes.iter().enumerate() {
+            for (pos, &lane) in boundary_lanes.iter().enumerate() {
                 merge[lane as usize] = (b + pos) as u32;
             }
             let merge_cpu = Tensor::from_slice(&merge, [b])?;
             let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
-            Tensor::cat(&[gt_last_f32, x_self], 0)?.index_select(0, &merge_idx)?
-        };
-
-        if l == 1 {
-            Ok(next_last)
-        } else {
-            let prefix = gt_ctx.narrow(1, 0, c_z * (l - 1))?;
-            let prefix_f32 =
-                if prefix.dtype() == DType::F32 { prefix } else { prefix.to_dtype(DType::F32)? };
-            Ok(Tensor::cat(&[prefix_f32, next_last], 1)?)
+            Ok(Tensor::cat(&[shifted, bnd_gt], 0)?.index_select(0, &merge_idx)?)
         }
     })
 }
@@ -834,5 +883,61 @@ fn pack_action_window(
             }
             Ok(Tensor::from_vec(a, [b, l, dim + 1])?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::OmniScale;
+
+    #[test]
+    fn bptt_self_forcing_chains_prev_ctx_and_resets_on_episode_boundary() {
+        let mcfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            2,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_reward_done(false);
+        let model = FoloOmniModel::new(mcfg, &mut Rng::seed(1)).unwrap();
+
+        // Batch B=2, L=2, C=3, 32x32:
+        // prev_ctx slot 1 has distinctive self-forced marker (+0.75) for both lanes,
+        // gt_ctx has -0.5 in slot 0 and -0.25 in slot 1.
+        let prev_slot0 = Tensor::full([2, 3, 32, 32], 0.1);
+        let prev_slot1 = Tensor::full([2, 3, 32, 32], 0.75);
+        let prev_ctx = Tensor::cat(&[prev_slot0, prev_slot1], 1).unwrap();
+        let gt_slot0 = Tensor::full([2, 3, 32, 32], -0.5);
+        let gt_slot1 = Tensor::full([2, 3, 32, 32], -0.25);
+        let gt_ctx = Tensor::cat(&[gt_slot0, gt_slot1], 1).unwrap();
+        let prev_act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
+
+        // Lane 0 is selected for self-forcing; lane 1 crosses an episode boundary (done != 0).
+        let out = apply_bptt_self_forcing(
+            &model,
+            &gt_ctx,
+            &prev_ctx,
+            &prev_act,
+            None,
+            &[0],
+            &[1],
+            &mut Rng::seed(9),
+        )
+        .unwrap();
+
+        let lane0_slot0 = out.narrow(0, 0, 1).unwrap().narrow(1, 0, 3).unwrap().to_vec::<f32>().unwrap();
+        assert!(
+            lane0_slot0.iter().all(|&v| (v - 0.75).abs() < 1e-6),
+            "non-boundary lane 0 must carry forward prev_ctx slot 1 into slot 0"
+        );
+        let lane1_slot0 = out.narrow(0, 1, 1).unwrap().narrow(1, 0, 3).unwrap().to_vec::<f32>().unwrap();
+        let lane1_slot1 = out.narrow(0, 1, 1).unwrap().narrow(1, 3, 3).unwrap().to_vec::<f32>().unwrap();
+        assert!(
+            lane1_slot0.iter().all(|&v| (v - (-0.5)).abs() < 1e-6)
+                && lane1_slot1.iter().all(|&v| (v - (-0.25)).abs() < 1e-6),
+            "episode-boundary lane 1 must restore clean gt_ctx"
+        );
     }
 }
