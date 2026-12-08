@@ -256,19 +256,25 @@ impl OmniEngine {
         use_predictive_fusion: bool,
         sample_cfg: SampleConfig,
     ) -> OmniResult<TemporalDetectOutput> {
+        fn run<M: OmniModel + 'static>(
+            p: &mut OmniEngineParts<M>,
+            frame: &Image,
+            prev_action: Option<&Action>,
+            nms: NmsConfig,
+            use_predictive_fusion: bool,
+            sample_cfg: SampleConfig,
+        ) -> OmniResult<TemporalDetectOutput> {
+            p.temporal.set_nms_config(nms);
+            p.temporal.set_use_predictive_fusion(use_predictive_fusion);
+            let prev_sc = *p.temporal.sample_config();
+            p.temporal.set_sample_config(sample_cfg)?;
+            let res = p.temporal.detect_next(frame, prev_action);
+            let _ = p.temporal.set_sample_config(prev_sc);
+            res
+        }
         match self {
-            Self::Pixel(p) => {
-                p.temporal.set_nms_config(nms);
-                p.temporal.set_use_predictive_fusion(use_predictive_fusion);
-                p.temporal.set_sample_config(sample_cfg)?;
-                p.temporal.detect_next(frame, prev_action)
-            }
-            Self::Latent(p) => {
-                p.temporal.set_nms_config(nms);
-                p.temporal.set_use_predictive_fusion(use_predictive_fusion);
-                p.temporal.set_sample_config(sample_cfg)?;
-                p.temporal.detect_next(frame, prev_action)
-            }
+            Self::Pixel(p) => run(p, frame, prev_action, nms, use_predictive_fusion, sample_cfg),
+            Self::Latent(p) => run(p, frame, prev_action, nms, use_predictive_fusion, sample_cfg),
         }
     }
 

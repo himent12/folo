@@ -191,6 +191,7 @@ fn omni_load_f32_f16_latent_and_rejects_malformed_bytes() {
     assert!(matches!(info.action_space, ActionSpace::Discrete { .. }));
     assert!(info.params > 0);
     assert_eq!(info.shadow_env, None);
+    assert!(info.supports_planning);
 
     // Requesting f16 on CPU records precision_fallback and stays in f32.
     let f16_cpu = pollster::block_on(OmniRuntime::load_from_bytes(
@@ -283,10 +284,28 @@ fn omni_load_f32_f16_latent_and_rejects_malformed_bytes() {
     assert_eq!((rt_lat.info().width, rt_lat.info().height), (128, 128));
     let lat_reset = rt_lat.reset_rgba(&pattern_rgba(128, 128, 3), 128, 128, 9).unwrap();
     assert_eq!(lat_reset.rgba.len(), 128 * 128 * 4);
+    let lat_det = pollster::block_on(rt_lat.detect_rgba(
+        &pattern_rgba(128, 128, 5),
+        128,
+        128,
+        DetectOptions { conf: 0.01, ..Default::default() },
+    ))
+    .unwrap();
+    assert_eq!((lat_det.width, lat_det.height), (128, 128));
     let lat_step =
         pollster::block_on(rt_lat.step_async(WorldActionValue::Discrete(0), OmniStepOptions::default()))
             .unwrap();
     assert_eq!(lat_step.rgba.len(), 128 * 128 * 4);
+    let lat_temp = pollster::block_on(rt_lat.detect_next_rgba(
+        &pattern_rgba(128, 128, 11),
+        128,
+        128,
+        Some(WorldActionValue::Discrete(0)),
+        OmniTemporalOptions { conf: Some(0.01), use_predictive_fusion: Some(false), ..Default::default() },
+    ))
+    .unwrap();
+    assert_eq!(lat_temp.frame_index, 1);
+    assert_eq!((lat_temp.width, lat_temp.height), (128, 128));
 }
 
 #[test]
@@ -489,6 +508,202 @@ fn omni_detect_next_rgba_predictive_fusion_and_parity() {
 }
 
 #[test]
+fn omni_reset_rgba_resized_keeps_output_coordinate_space() {
+    let bytes = arena_omni_bytes();
+    let rt = pollster::block_on(OmniRuntime::load_from_bytes(
+        &bytes,
+        OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .unwrap();
+    // 64x64 input into a 32x32 model: returned detections must be in [0..out.width, 0..out.height]
+    // matching `out.rgba` (32x32), NOT scaled up to 64x64.
+    let big = pattern_rgba(64, 64, 23);
+    let out = rt.reset_rgba(&big, 64, 64, 42).unwrap();
+    assert_eq!((out.width, out.height), (32, 32));
+    assert_eq!(out.rgba.len(), 32 * 32 * 4);
+    for b in out.detections.iter().chain(&out.anticipated_detections) {
+        assert!(
+            b.x1 >= 0.0 && b.x2 <= out.width as f32 && b.y1 >= 0.0 && b.y2 <= out.height as f32,
+            "reset_rgba box {b:?} escaped output bounds {}x{}",
+            out.width,
+            out.height
+        );
+    }
+
+    // Passing the already-fitted 32x32 RGBA back into `reset_rgba` yields identical boxes.
+    let ref_out = rt.reset_rgba(&out.rgba, 32, 32, 42).unwrap();
+    assert_eq!(out.detections, ref_out.detections);
+    assert_eq!(out.anticipated_detections, ref_out.anticipated_detections);
+}
+
+#[test]
+fn omni_detect_next_cpu_does_not_persist_sample_config_override() {
+    let bytes = arena_omni_bytes();
+    let rt = pollster::block_on(OmniRuntime::load_from_bytes(
+        &bytes,
+        OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .unwrap();
+    let ref_rt = pollster::block_on(OmniRuntime::load_from_bytes(
+        &bytes,
+        OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .unwrap();
+
+    rt.reset_env("arena", 42).unwrap();
+    ref_rt.reset_env("arena", 42).unwrap();
+    let f1 = pattern_rgba(32, 32, 13);
+    let f2 = pattern_rgba(32, 32, 29);
+
+    let heun_out = pollster::block_on(rt.detect_next_rgba(
+        &f1,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions {
+            conf: Some(0.01),
+            solver: Some(OdeSolver::Heun),
+            denoise_steps: Some(3),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let default_out = pollster::block_on(ref_rt.detect_next_rgba(
+        &f1,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions { conf: Some(0.01), ..Default::default() },
+    ))
+    .unwrap();
+    assert!(
+        heun_out.reward != default_out.reward
+            || heun_out.done_prob != default_out.done_prob
+            || heun_out.anticipated_detections != default_out.anticipated_detections,
+        "Heun/3 override should measurably change the temporal prior output"
+    );
+
+    // After resetting both runtimes, a subsequent default call on `rt` must match `ref_rt` bit-for-bit
+    // (the earlier Heun/3 override must not have leaked into `TemporalDetectEngine`).
+    rt.reset_env("arena", 42).unwrap();
+    ref_rt.reset_env("arena", 42).unwrap();
+    let rt_t1 = pollster::block_on(rt.detect_next_rgba(
+        &f1,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions { conf: Some(0.01), ..Default::default() },
+    ))
+    .unwrap();
+    let ref_t1 = pollster::block_on(ref_rt.detect_next_rgba(
+        &f1,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions { conf: Some(0.01), ..Default::default() },
+    ))
+    .unwrap();
+    assert_eq!(rt_t1.detections, ref_t1.detections);
+    assert_eq!(rt_t1.anticipated_detections, ref_t1.anticipated_detections);
+    assert_eq!(rt_t1.reward, ref_t1.reward);
+    assert_eq!(rt_t1.done_prob, ref_t1.done_prob);
+
+    // A failing call with invalid `prev_action` + Heun/3 override must ALSO restore `sample_config`
+    // before returning Err, so the next default call (without reset) still matches `ref_rt`.
+    let err = pollster::block_on(rt.detect_next_rgba(
+        &f2,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(999)),
+        OmniTemporalOptions {
+            conf: Some(0.01),
+            solver: Some(OdeSolver::Heun),
+            denoise_steps: Some(3),
+            ..Default::default()
+        },
+    ));
+    assert!(err.is_err(), "out-of-range prev_action must fail");
+
+    let rt_t2 = pollster::block_on(rt.detect_next_rgba(
+        &f2,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(0)),
+        OmniTemporalOptions { conf: Some(0.01), ..Default::default() },
+    ))
+    .unwrap();
+    let ref_t2 = pollster::block_on(ref_rt.detect_next_rgba(
+        &f2,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(0)),
+        OmniTemporalOptions { conf: Some(0.01), ..Default::default() },
+    ))
+    .unwrap();
+    assert_eq!(rt_t2.detections, ref_t2.detections);
+    assert_eq!(rt_t2.anticipated_detections, ref_t2.anticipated_detections);
+    assert_eq!(rt_t2.reward, ref_t2.reward);
+    assert_eq!(rt_t2.done_prob, ref_t2.done_prob);
+}
+
+#[test]
+fn omni_continuous_action_step_temporal_and_plan() {
+    let env =
+        create_env("drive", EnvConfig { resolution: [32, 32], continuous: Some(true), ..Default::default() })
+            .unwrap();
+    let space = env.action_space();
+    let dim = space.size();
+    let cfg =
+        OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, 2, WorldActionConfig::Continuous { dim })
+            .with_class_names(class_names())
+            .with_reward_done(true)
+            .with_predictive_fusion(true);
+    let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(71)).unwrap();
+    perturb_omni_zero_inits(&model, 73);
+    let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, Some(space)).unwrap();
+    let bytes = write_omni_weights_to_bytes(&model, &meta, None).unwrap();
+
+    let rt = pollster::block_on(OmniRuntime::load_from_bytes(
+        &bytes,
+        OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .unwrap();
+    assert!(matches!(rt.info().action_space, ActionSpace::Continuous { dim: d, .. } if d == dim));
+
+    let reset = rt.reset_env("drive", 7).unwrap();
+    assert_eq!(reset.shadow_env.as_deref(), Some("drive"));
+    let act = WorldActionValue::Continuous(vec![0.1; dim]);
+    let step = pollster::block_on(rt.step_async(act.clone(), OmniStepOptions::default())).unwrap();
+    assert_eq!(step.rgba.len(), 32 * 32 * 4);
+    assert!(step.shadow_rgba.is_some());
+
+    let temp = pollster::block_on(rt.detect_next_rgba(
+        &pattern_rgba(32, 32, 5),
+        32,
+        32,
+        Some(act),
+        OmniTemporalOptions { conf: Some(0.05), ..Default::default() },
+    ))
+    .unwrap();
+    assert_eq!(temp.frame_index, 1);
+
+    let ps = pollster::block_on(rt.plan_and_step(OmniPlanOptions {
+        strategy: Some(WorldPlanStrategy::Cem),
+        horizon: Some(2),
+        branches: Some(4),
+        iterations: Some(1),
+        elites: Some(2),
+        denoise_steps: Some(1),
+        solver: Some(OdeSolver::Euler),
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(ps.plan.strategy, WorldPlanStrategy::Cem);
+    assert!(matches!(ps.plan.action, WorldActionValue::Continuous(ref v) if v.len() == dim));
+    assert_eq!(ps.step.rgba.len(), 32 * 32 * 4);
+}
+
+#[test]
 fn omni_plan_and_step_all_objectives() {
     let bytes = arena_omni_bytes();
     let rt = pollster::block_on(OmniRuntime::load_from_bytes(
@@ -571,6 +786,11 @@ fn omni_gpu_async_detect_step_temporal_and_plan() {
         return;
     }
     let bytes = arena_omni_bytes();
+    let cpu_rt = pollster::block_on(OmniRuntime::load_from_bytes(
+        &bytes,
+        OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+    ))
+    .unwrap();
     let rt = pollster::block_on(OmniRuntime::load_from_bytes(
         &bytes,
         OmniLoadOptions { backend: BackendChoice::Webgpu, ..Default::default() },
@@ -578,27 +798,62 @@ fn omni_gpu_async_detect_step_temporal_and_plan() {
     .unwrap();
     assert_eq!(rt.backend(), Backend::Webgpu);
     assert_eq!(rt.info().backend, Backend::Webgpu);
+    assert!(rt.info().supports_planning);
 
-    // 1. Async WebGPU `detect_rgba` via `download_many_async`.
+    // 1. Async WebGPU `detect_rgba` via `download_many_async` + CPU vs GPU box parity.
     let rgba = pattern_rgba(32, 32, 17);
+    let det_cpu = pollster::block_on(cpu_rt.detect_rgba(
+        &rgba,
+        32,
+        32,
+        DetectOptions { conf: 0.01, ..Default::default() },
+    ))
+    .unwrap();
     let det =
         pollster::block_on(rt.detect_rgba(&rgba, 32, 32, DetectOptions { conf: 0.01, ..Default::default() }))
             .unwrap();
     assert_eq!(det.backend, Backend::Webgpu);
+    assert_eq!(det.boxes.len(), det_cpu.boxes.len());
+    for (g, c) in det.boxes.iter().zip(&det_cpu.boxes) {
+        assert_eq!(g.class, c.class);
+        assert!((g.score - c.score).abs() < 1e-2, "gpu={} cpu={}", g.score, c.score);
+        assert!((g.x1 - c.x1).abs() < 0.5 && (g.y1 - c.y1).abs() < 0.5);
+        assert!((g.x2 - c.x2).abs() < 0.5 && (g.y2 - c.y2).abs() < 0.5);
+    }
 
-    // 2. `reset_env` + `step_async` + O(1) snapshot determinism on WebGPU.
+    // 2. `reset_env` + `step_async` + CPU vs GPU parity + O(1) snapshot determinism on WebGPU.
+    let init_cpu = cpu_rt.reset_env("arena", 42).unwrap();
     let init = rt.reset_env("arena", 42).unwrap();
-    assert_eq!(init.rgba.len(), 32 * 32 * 4);
+    assert_eq!(init.rgba, init_cpu.rgba);
     let snap = rt.fork_snapshot().unwrap();
+    let s1_cpu = pollster::block_on(cpu_rt.step_async(
+        WorldActionValue::Discrete(1),
+        OmniStepOptions { conf: Some(0.01), ..Default::default() },
+    ))
+    .unwrap();
     let s1 = pollster::block_on(rt.step_async(
         WorldActionValue::Discrete(1),
         OmniStepOptions { conf: Some(0.01), ..Default::default() },
     ))
     .unwrap();
     assert_eq!(s1.rgba.len(), 32 * 32 * 4);
-    assert!(s1.shadow_rgba.is_some());
-    assert!(s1.reward.is_some());
-    assert!(s1.done_prob.is_some());
+    assert_eq!(s1.shadow_rgba, s1_cpu.shadow_rgba);
+    assert_eq!(s1.done, s1_cpu.done);
+    let max_px_diff = s1.rgba.iter().zip(&s1_cpu.rgba).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(max_px_diff <= 2, "step RGBA max pixel diff cpu vs gpu: {max_px_diff}");
+    assert!(
+        (s1.reward.unwrap() - s1_cpu.reward.unwrap()).abs() < 1e-2,
+        "step reward gpu={:?} cpu={:?}",
+        s1.reward,
+        s1_cpu.reward
+    );
+    assert!(
+        (s1.done_prob.unwrap() - s1_cpu.done_prob.unwrap()).abs() < 1e-2,
+        "step done_prob gpu={:?} cpu={:?}",
+        s1.done_prob,
+        s1_cpu.done_prob
+    );
+    assert_eq!(s1.anticipated_detections.len(), s1_cpu.anticipated_detections.len());
 
     rt.restore_snapshot(snap).unwrap();
     let s1_replay = pollster::block_on(rt.step_async(
@@ -609,9 +864,19 @@ fn omni_gpu_async_detect_step_temporal_and_plan() {
     assert_eq!(s1_replay.rgba, s1.rgba);
     assert_eq!(s1_replay.shadow_rgba, s1.shadow_rgba);
 
-    // 3. Async WebGPU `detect_next_rgba` with `use_predictive_fusion: true` & `false`.
+    // 3. Async WebGPU `detect_next_rgba` with `use_predictive_fusion: true` & `false` + CPU parity.
+    let f1 = pattern_rgba(32, 32, 21);
+    let f2 = pattern_rgba(32, 32, 35);
+    let t1_cpu = pollster::block_on(cpu_rt.detect_next_rgba(
+        &f1,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions { conf: Some(0.01), use_predictive_fusion: Some(true), ..Default::default() },
+    ))
+    .unwrap();
     let t1 = pollster::block_on(rt.detect_next_rgba(
-        &pattern_rgba(32, 32, 21),
+        &f1,
         32,
         32,
         Some(WorldActionValue::Discrete(1)),
@@ -620,8 +885,30 @@ fn omni_gpu_async_detect_step_temporal_and_plan() {
     .unwrap();
     assert_eq!(t1.frame_index, 1);
     assert!(t1.used_prior);
+    assert!(
+        (t1.reward.unwrap() - t1_cpu.reward.unwrap()).abs() < 1e-2,
+        "temporal reward gpu={:?} cpu={:?}",
+        t1.reward,
+        t1_cpu.reward
+    );
+    assert!(
+        (t1.done_prob.unwrap() - t1_cpu.done_prob.unwrap()).abs() < 1e-2,
+        "temporal done_prob gpu={:?} cpu={:?}",
+        t1.done_prob,
+        t1_cpu.done_prob
+    );
+    assert_eq!(t1.detections.len(), t1_cpu.detections.len());
+
+    let t2_cpu = pollster::block_on(cpu_rt.detect_next_rgba(
+        &f2,
+        32,
+        32,
+        None,
+        OmniTemporalOptions { conf: Some(0.01), use_predictive_fusion: Some(false), ..Default::default() },
+    ))
+    .unwrap();
     let t2 = pollster::block_on(rt.detect_next_rgba(
-        &pattern_rgba(32, 32, 35),
+        &f2,
         32,
         32,
         None,
@@ -630,6 +917,13 @@ fn omni_gpu_async_detect_step_temporal_and_plan() {
     .unwrap();
     assert_eq!(t2.frame_index, 2);
     assert!(!t2.used_prior);
+    assert_eq!(t2.detections.len(), t2_cpu.detections.len());
+    assert!(
+        (t2.reward.unwrap() - t2_cpu.reward.unwrap()).abs() < 1e-2,
+        "temporal t2 reward gpu={:?} cpu={:?}",
+        t2.reward,
+        t2_cpu.reward
+    );
 
     // 4. `plan_and_step` on native GPU.
     let ps = pollster::block_on(rt.plan_and_step(OmniPlanOptions {

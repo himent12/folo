@@ -219,7 +219,7 @@ export declare namespace FoloDetector {
   function load(bytes: Uint8Array | ArrayBuffer, options?: FoloLoadOptions): Promise<FoloDetector>;
 }
 
-/** Active execution backend of `FoloDetector` or `FoloWorld`. */
+/** Active execution backend of `FoloDetector`, `FoloWorld`, or `FoloOmni`. */
 export type FoloBackend = "webgpu" | "cpu";
 
 /** Rectified Flow ODE solver for `FoloWorld`. */
@@ -412,6 +412,8 @@ export interface FoloOmniInfo {
   defaultSolver: WorldOdeSolver;
   defaultDenoiseSteps: number;
   shadowEnv: string | null;
+  /** Whether `planAndStep` is supported on the active backend (`false` on `wasm32` WebGPU; load with `{ backend: "cpu" }` for browser planning). */
+  supportsPlanning: boolean;
 }
 
 /** Resolved output of `FoloOmni.detect`. */
@@ -484,13 +486,17 @@ export interface FoloOmniTemporalResult {
   timingMs: number;
 }
 
-/** Object-aware planning objective for `FoloOmni.planAndStep` (accepts snake_case or camelCase fields). */
+/** Object-aware planning objective for `FoloOmni.planAndStep` (accepts camelCase or snake_case fields). */
 export type FoloOmniPlanObjective =
   | { kind: "neural_reward" | "neuralReward"; weight?: number }
-  | { kind: "approach"; actor_class?: string; actorClass?: string; target_class?: string; targetClass?: string; weight?: number }
-  | { kind: "avoid"; actor_class?: string; actorClass?: string; hazard_class?: string; hazardClass?: string; min_dist_norm?: number; minDistNorm?: number; penalty: number }
-  | { kind: "align_axis" | "alignAxis"; actor_class?: string; actorClass?: string; target_class?: string; targetClass?: string; axis: "x" | "y"; weight?: number }
-  | { kind: "keep_visible" | "keepVisible"; class_name?: string; className?: string; bonus: number };
+  | { kind: "approach"; actorClass: string; targetClass: string; weight?: number }
+  | { kind: "approach"; actor_class: string; target_class: string; weight?: number }
+  | { kind: "avoid"; actorClass: string; hazardClass: string; minDistNorm: number; penalty: number }
+  | { kind: "avoid"; actor_class: string; hazard_class: string; min_dist_norm: number; penalty: number }
+  | { kind: "align_axis" | "alignAxis"; actorClass: string; targetClass: string; axis: "x" | "y"; weight?: number }
+  | { kind: "align_axis" | "alignAxis"; actor_class: string; target_class: string; axis: "x" | "y"; weight?: number }
+  | { kind: "keep_visible" | "keepVisible"; className: string; bonus: number }
+  | { kind: "keep_visible" | "keepVisible"; class_name: string; bonus: number };
 
 /** Options of `FoloOmni.planAndStep`. */
 export interface FoloOmniPlanOptions extends WorldPlanOptions {

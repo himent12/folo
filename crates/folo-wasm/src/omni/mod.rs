@@ -14,7 +14,9 @@
 mod engine;
 mod load;
 mod options;
-mod runtime;
+mod planner;
+mod step;
+mod temporal;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -25,9 +27,8 @@ use folo_omni::OmniRolloutState;
 use folo_world::{OdeSolver, WorldActionConfig};
 
 use self::engine::{CachedOmniPlanner, OmniEngine};
-use self::runtime::{
-    GpuTemporalState, detections_to_scored_boxes, init_gpu_temporal_state, scale_boxes_if_resized,
-};
+use self::step::detections_to_scored_boxes;
+use self::temporal::{GpuTemporalState, init_gpu_temporal_state};
 use crate::detector::{Backend, Instant, err, ms, rgba_to_image};
 use crate::world::{WorldPrecision, WorldStepOptions, rgb_image_to_rgba};
 
@@ -189,6 +190,7 @@ impl OmniRuntime {
             default_solver: sc.solver,
             default_denoise_steps: sc.num_steps as u32,
             shadow_env: inner.shadow_env_id.clone(),
+            supports_planning: !(cfg!(target_arch = "wasm32") && self.gpu.is_some()),
         }
     }
 
@@ -293,9 +295,7 @@ impl OmniRuntime {
         };
         let out_rgba = rgb_image_to_rgba(&fitted);
 
-        let mut init_data = self.commit_reset(&fitted, seed, None)?;
-        scale_boxes_if_resized(&mut init_data.detections, target_size, [width, height]);
-        scale_boxes_if_resized(&mut init_data.anticipated_detections, target_size, [width, height]);
+        let init_data = self.commit_reset(&fitted, seed, None)?;
 
         Ok(OmniResetOutput {
             width: target_size[0],

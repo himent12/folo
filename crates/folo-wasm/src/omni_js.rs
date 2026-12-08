@@ -7,10 +7,10 @@ use wasm_bindgen::prelude::*;
 
 use crate::detector::DetectOptions;
 use crate::js_util::{
-    bytes_of, is_js_array, js_err, js_to_json_value, object_dim, own_enumerable_keys, parse_dim,
-    parse_optional_seed, parse_options, parse_required_world_step_options, parse_u32_handle, to_js,
-    validate_option_f64_ranges, validate_world_load_option_ranges, validate_world_plan_option_ranges,
-    validate_world_step_option_ranges,
+    bytes_of, is_js_array, js_err, js_to_json_value, js_to_json_value_with, object_dim, own_enumerable_keys,
+    parse_dim, parse_optional_seed, parse_options, parse_required_world_step_options, parse_u32_handle,
+    reject_omitted_omni_plan_field, to_js, validate_option_f64_ranges, validate_world_load_option_ranges,
+    validate_world_plan_option_ranges, validate_world_step_option_ranges,
 };
 use crate::omni::{
     MAX_OMNI_SNAPSHOTS_CAP, OmniLoadOptions, OmniPlanOptions, OmniResetOutput, OmniRuntime, OmniStepOptions,
@@ -111,7 +111,7 @@ impl FoloOmni {
         let entry_gen = self.inner.generation();
         let inner = self.inner.clone();
         wasm_bindgen_futures::future_to_promise(async move {
-            let act = parse_world_action(&action)?;
+            let act = parse_world_action(&action, "step")?;
             let opts = parse_omni_step_options(options_.as_ref())?;
             let out = inner.step_action_at(act, opts, Some(entry_gen)).await.map_err(js_err)?;
             omni_step_output_to_js(out)
@@ -134,7 +134,7 @@ impl FoloOmni {
         let prepared = (|| -> Result<_, JsValue> {
             let (rgba, w, h) = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detectNext")?;
             let prev_act = match prev_action.as_ref().filter(|v| !v.is_undefined() && !v.is_null()) {
-                Some(v) => Some(parse_world_action(v)?),
+                Some(v) => Some(parse_world_action(v, "detectNext")?),
                 None => None,
             };
             let opts = parse_omni_temporal_options(options_.as_ref())?;
@@ -242,13 +242,28 @@ fn parse_omni_load_options(v: Option<&JsValue>) -> Result<OmniLoadOptions, JsVal
     if !v.is_object() || is_js_array(v)? {
         return Err(js_err("options must be an object"));
     }
-    let keys = own_enumerable_keys(v)?;
+    let owned;
+    let cur = {
+        let to_json = Reflect::get(v, &"toJSON".into())
+            .map_err(|_| js_err("invalid options: cannot read property `toJSON`"))?;
+        if let Ok(func) = to_json.dyn_into::<js_sys::Function>() {
+            owned = Reflect::apply(&func, v, &js_sys::Array::new())
+                .map_err(|_| js_err("invalid options: `toJSON()` threw"))?;
+            if !owned.is_object() || is_js_array(&owned)? {
+                return Err(js_err("options must be an object"));
+            }
+            &owned
+        } else {
+            v
+        }
+    };
+    let keys = own_enumerable_keys(cur)?;
     let mut map = serde_json::Map::with_capacity(keys.length() as usize);
     let mut vae_bytes = None;
     for i in 0..keys.length() {
         let key = keys.get(i);
         let Some(name) = key.as_string() else { continue };
-        let prop = Reflect::get(v, &key)
+        let prop = Reflect::get(cur, &key)
             .map_err(|_| js_err(format!("invalid options: cannot read property `{name}`")))?;
         if name == "vaeBytes" {
             if !prop.is_undefined() && !prop.is_null() {
@@ -319,7 +334,9 @@ fn parse_omni_plan_options(v: Option<&JsValue>) -> Result<OmniPlanOptions, JsVal
     if !v.is_object() || is_js_array(v)? {
         return Err(js_err("options must be an object"));
     }
-    let Some(serde_json::Value::Object(map)) = js_to_json_value(v, "", 0)? else {
+    let Some(serde_json::Value::Object(map)) =
+        js_to_json_value_with(v, "", 0, reject_omitted_omni_plan_field)?
+    else {
         return Err(js_err("options must be an object"));
     };
     validate_world_plan_option_ranges(&map).map_err(js_err)?;

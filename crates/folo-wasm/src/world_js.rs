@@ -119,7 +119,7 @@ impl FoloWorld {
         let entry_gen = self.inner.generation();
         let inner = self.inner.clone();
         wasm_bindgen_futures::future_to_promise(async move {
-            let act = parse_world_action(&action)?;
+            let act = parse_world_action(&action, "step")?;
             let opts = parse_world_step_options(options_.as_ref())?;
             let out = inner.step_action_at(act, opts, Some(entry_gen)).await.map_err(js_err)?;
             step_output_to_js(out)
@@ -240,30 +240,30 @@ pub(crate) fn copy_exact_rgba(
     Ok(out)
 }
 
-pub(crate) fn parse_world_action(v: &JsValue) -> Result<Action, JsValue> {
+pub(crate) fn parse_world_action(v: &JsValue, op: &str) -> Result<Action, JsValue> {
     if let Some(f) = v.as_f64() {
         if !f.is_finite() || f < 0.0 || f > u32::MAX as f64 || f.fract() != 0.0 {
-            return Err(js_err(format!("step: discrete action must be a non-negative integer, got {f}")));
+            return Err(js_err(format!("{op}: discrete action must be a non-negative integer, got {f}")));
         }
         return Ok(Action::Discrete(f as u32));
     }
     if v.is_instance_of::<Float32Array>() {
-        let (_, byte_len) = byte_view(v, "step")?;
+        let (_, byte_len) = byte_view(v, op)?;
         if byte_len == 0 {
             return Ok(Action::Continuous(Vec::new()));
         }
         if !byte_len.is_multiple_of(4) || byte_len / 4 > 10_000 {
             return Err(js_err(format!(
-                "step: invalid Float32Array action byte length {byte_len} (max 10000 floats)"
+                "{op}: invalid Float32Array action byte length {byte_len} (max 10000 floats)"
             )));
         }
         let mut raw = vec![0u8; byte_len];
-        let (view, post_len) = byte_view(v, "step")?;
+        let (view, post_len) = byte_view(v, op)?;
         let Some(view) = view else {
-            return Err(js_err("step: Float32Array buffer detached during copy"));
+            return Err(js_err(format!("{op}: Float32Array buffer detached during copy")));
         };
         if post_len != byte_len || view.length() as usize != byte_len {
-            return Err(js_err("step: Float32Array buffer detached or resized during copy"));
+            return Err(js_err(format!("{op}: Float32Array buffer detached or resized during copy")));
         }
         view.copy_to(&mut raw);
         let mut vals = Vec::with_capacity(byte_len / 4);
@@ -271,38 +271,38 @@ pub(crate) fn parse_world_action(v: &JsValue) -> Result<Action, JsValue> {
         for (i, chunk) in chunks.iter().enumerate() {
             let x = f32::from_le_bytes(*chunk);
             if !x.is_finite() {
-                return Err(js_err(format!("step: continuous action[{i}] contains non-finite value")));
+                return Err(js_err(format!("{op}: continuous action[{i}] contains non-finite value")));
             }
             vals.push(x);
         }
         return Ok(Action::Continuous(vals));
     }
     if is_js_array(v)? {
-        let len_val =
-            Reflect::get(v, &"length".into()).map_err(|_| js_err("step: cannot read action.length"))?;
+        let len_val = Reflect::get(v, &"length".into())
+            .map_err(|_| js_err(format!("{op}: cannot read action.length")))?;
         let Some(len_f) = len_val.as_f64() else {
-            return Err(js_err("step: action.length is not a number"));
+            return Err(js_err(format!("{op}: action.length is not a number")));
         };
         if !len_f.is_finite() || !(0.0..=10_000.0).contains(&len_f) || len_f.fract() != 0.0 {
-            return Err(js_err(format!("step: invalid continuous action length {len_f}")));
+            return Err(js_err(format!("{op}: invalid continuous action length {len_f}")));
         }
         let len = len_f as u32;
         let mut vals = Vec::with_capacity(len as usize);
         for i in 0..len {
             let item =
-                Reflect::get_u32(v, i).map_err(|_| js_err(format!("step: cannot read action[{i}]")))?;
+                Reflect::get_u32(v, i).map_err(|_| js_err(format!("{op}: cannot read action[{i}]")))?;
             let Some(f) = item.as_f64() else {
-                return Err(js_err(format!("step: action[{i}] must be a finite number")));
+                return Err(js_err(format!("{op}: action[{i}] must be a finite number")));
             };
             let f32_val = f as f32;
             if !f.is_finite() || !f32_val.is_finite() {
-                return Err(js_err(format!("step: action[{i}] must be a finite f32, got {f}")));
+                return Err(js_err(format!("{op}: action[{i}] must be a finite f32, got {f}")));
             }
             vals.push(f32_val);
         }
         return Ok(Action::Continuous(vals));
     }
-    Err(js_err("step: action must be a non-negative integer, number[], or Float32Array"))
+    Err(js_err(format!("{op}: action must be a non-negative integer, number[], or Float32Array")))
 }
 
 fn step_output_to_js(out: WorldStepOutput) -> Result<JsValue, JsValue> {

@@ -14,6 +14,7 @@ import init, {
   type FoloOmniInfo,
   type FoloOmniLoadOptions,
   type FoloOmniPlanAndStepResult,
+  type FoloOmniPlanObjective,
   type FoloOmniPlanOptions,
   type FoloOmniResetResult,
   type FoloOmniStepOptions,
@@ -191,6 +192,7 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const omniLatent: FoloOmni = await FoloOmni.load(buffer, { ...omniOpts, vaeBytes: buffer });
   const omniBackend: FoloBackend = omni.backend();
   const omniInfo: FoloOmniInfo = omni.info();
+  const omniSupportsPlanning: boolean = omniInfo.supportsPlanning;
   const omniDet: FoloOmniDetectResult = await omni.detect(img, undefined, undefined, { conf: 0.25 });
   const omniInit: FoloOmniResetResult = omni.resetEnv("arena", 42);
   const omniResetImg: FoloOmniResetResult = omni.resetRgba(rgba, 64, 48, 7);
@@ -199,15 +201,33 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const omniStep: FoloOmniStepResult = await omni.step(1, omniStepOpts);
   const omniTempOpts: FoloOmniTemporalOptions = { conf: 0.25, usePredictiveFusion: true };
   const omniTemp: FoloOmniTemporalResult = await omni.detectNext(rgba, 64, 48, 1, omniTempOpts);
+  const omniObjectives: FoloOmniPlanObjective[] = [
+    { kind: "neural_reward", weight: 1.0 },
+    { kind: "neuralReward", weight: 0.5 },
+    { kind: "approach", actor_class: "player", target_class: "goal", weight: 1.0 },
+    { kind: "approach", actorClass: "player", targetClass: "goal", weight: 1.0 },
+    { kind: "avoid", actorClass: "player", hazardClass: "hazard", minDistNorm: 0.2, penalty: 2.0 },
+    { kind: "avoid", actor_class: "player", hazard_class: "hazard", min_dist_norm: 0.2, penalty: 2.0 },
+    { kind: "align_axis", actor_class: "player", target_class: "goal", axis: "x", weight: 1.0 },
+    { kind: "alignAxis", actorClass: "player", targetClass: "goal", axis: "y", weight: 1.0 },
+    { kind: "keep_visible", class_name: "goal", bonus: 0.5 },
+    { kind: "keepVisible", className: "goal", bonus: 0.5 },
+  ];
+  // Negative type checks: required fields must not be omitted on objective variants.
+  // @ts-expect-error approach requires actorClass/targetClass (or actor_class/target_class)
+  const _badApproach: FoloOmniPlanObjective = { kind: "approach" };
+  // @ts-expect-error avoid requires hazardClass and minDistNorm
+  const _badAvoid: FoloOmniPlanObjective = { kind: "avoid", actorClass: "player", penalty: 1.0 };
+  // @ts-expect-error align_axis requires axis
+  const _badAlign: FoloOmniPlanObjective = { kind: "align_axis", actorClass: "player", targetClass: "goal" };
+  // @ts-expect-error keep_visible requires className or class_name
+  const _badKeep: FoloOmniPlanObjective = { kind: "keep_visible", bonus: 1.0 };
+  void [_badApproach, _badAvoid, _badAlign, _badKeep];
   const omniPlanOpts: FoloOmniPlanOptions = {
     strategy: "beam",
     horizon: 2,
     beamWidth: 2,
-    objectives: [
-      { kind: "neural_reward", weight: 1.0 },
-      { kind: "approach", actor_class: "player", target_class: "goal", weight: 1.0 },
-      { kind: "avoid", actorClass: "player", hazardClass: "hazard", minDistNorm: 0.2, penalty: 2.0 },
-    ],
+    objectives: omniObjectives,
   };
   const omniPlanStep: FoloOmniPlanAndStepResult = await omni.planAndStep(omniPlanOpts);
   omni.setSampleConfig(stepOpts);
@@ -227,9 +247,9 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + worldBackend.length + worldInfo.params + (isLatent ? 1 : 0) + memCh + envInit.length
     + ws1.rgba.length + ws2.step + (ws3.realRgba?.length ?? 0) + planRes.branchesEvaluated
     + (typeof planAct === "number" ? planAct : planAct.length) + planStep.plan.planningMs
-    + planStep.step.rgba.length + omniBackend.length + omniInfo.params + omniDet.boxes.length
-    + omniInit.rgba.length + omniResetImg.rgba.length + omniStep.anticipatedDetections.length
-    + omniTemp.detections.length + omniPlanStep.plan.planningMs
+    + planStep.step.rgba.length + omniBackend.length + omniInfo.params + (omniSupportsPlanning ? 1 : 0)
+    + omniDet.boxes.length + omniInit.rgba.length + omniResetImg.rgba.length
+    + omniStep.anticipatedDetections.length + omniTemp.detections.length + omniPlanStep.plan.planningMs
     + (hasWebGpu() ? 1 : 0) + version().length
     + (a.backend === "cpu" ? 0 : 1);
 }

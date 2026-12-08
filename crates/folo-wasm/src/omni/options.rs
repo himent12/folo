@@ -121,6 +121,10 @@ pub struct OmniInfo {
     pub default_denoise_steps: u32,
     /// Active built-in shadow environment name when seeded via `reset_env`, if any.
     pub shadow_env: Option<String>,
+    /// Whether `plan` / `plan_and_step` (JS: `planAndStep`) is supported on the active backend
+    /// (`true` on CPU and native GPU; `false` on `wasm32` WebGPU, where callers should load with
+    /// `{ backend: "cpu" }` to run Object-Aware MPC planning in the browser).
+    pub supports_planning: bool,
 }
 
 /// Output of single-frame detection ([`super::OmniRuntime::detect_rgba`]; JS: `FoloOmniDetectResult`).
