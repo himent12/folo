@@ -25,6 +25,7 @@ folo-gpu.workspace = true
 folo-nn.workspace = true
 folo-server.workspace = true
 folo-mcp.workspace = true
+folo-omni.workspace = true
 folo-vision.workspace = true
 folo-world.workspace = true
 image.workspace = true

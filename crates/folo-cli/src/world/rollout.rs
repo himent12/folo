@@ -376,7 +376,7 @@ fn run_rollout_steps<W: WorldModel>(
     Ok((pred_frames, total_step_ms))
 }
 
-fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     if [img.width, img.height] == target_size {
         img
     } else {
@@ -384,7 +384,7 @@ fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     }
 }
 
-fn done_label(d: DoneFlag) -> &'static str {
+pub(crate) fn done_label(d: DoneFlag) -> &'static str {
     match d {
         DoneFlag::Running => "running",
         DoneFlag::Terminated => "terminated",
@@ -399,7 +399,7 @@ fn invalid_action(msg: impl Into<String>) -> CliError {
 /// Parses `--actions` as a JSON list (`[0, 1]` or `[[0.5, -0.2], ...]`), comma-separated discrete indices
 /// (`1,2,3`), or comma-separated discrete action names (`up,right,down`), validating every entry against
 /// `model_act`.
-fn parse_actions(
+pub(crate) fn parse_actions(
     spec: &str,
     model_act: &WorldActionConfig,
     space: Option<&ActionSpace>,

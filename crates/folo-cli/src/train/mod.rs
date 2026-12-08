@@ -31,7 +31,7 @@ use resume::resume;
 use stop::watch_ctrl_c;
 
 pub use stop::request_stop;
-pub(crate) use stop::{RunClaim, watch_interrupt, watch_stop_file};
+pub(crate) use stop::{RUN_LOCK, RUN_MARKER, RunClaim, watch_interrupt, watch_stop_file};
 
 /// `folo stop <run_dir>` creates this file in the run folder; `folo train` polls for it and stops after the
 /// current batch.

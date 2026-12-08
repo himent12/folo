@@ -173,6 +173,8 @@ impl NumericBounds {
 pub const UNIT_INTERVAL: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, true);
 /// Positive integer `[>= 1]` (batch sizes, max detections, image counts, 1-based offsets).
 pub const POSITIVE_INT: NumericBounds = NumericBounds::int_min(1);
+/// Non-negative integer `[>= 0]` (optional counts, horizons, or intervals where `0` disables).
+pub const NON_NEGATIVE_INT: NumericBounds = NumericBounds::int_min(0);
 /// Non-negative finite float `[>= 0]`.
 pub const NON_NEGATIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, true);
 /// Strictly positive finite float `(> 0)` (e.g. TTA scale multipliers).
@@ -273,6 +275,8 @@ pub const JPEG_QUALITY: NumericBounds = NumericBounds::int_range(1, 100);
 pub const WORLD_EPISODE_LEN: NumericBounds = NumericBounds::int_min(2);
 /// `folo world plan --discount` (`(0, 1]`).
 pub const WORLD_DISCOUNT: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
+/// `folo omni train --context` (`1..=64`).
+pub const OMNI_CONTEXT_LEN: NumericBounds = NumericBounds::int_range(1, 64);
 
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
@@ -418,6 +422,44 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo world plan", "episodes", POSITIVE_INT),
     ("folo world plan", "denoise_steps", POSITIVE_INT),
     ("folo world plan", "cfg", NON_NEGATIVE_FLOAT),
+    ("folo omni synth", "episodes", POSITIVE_INT),
+    ("folo omni synth", "steps", POSITIVE_INT),
+    ("folo omni synth", "val_fraction", UNIT_INTERVAL),
+    ("folo omni train", "epochs", TRAIN_EPOCHS),
+    ("folo omni train", "steps", POSITIVE_INT),
+    ("folo omni train", "batch", POSITIVE_INT),
+    ("folo omni train", "lr", TRAIN_LR0),
+    ("folo omni train", "context", OMNI_CONTEXT_LEN),
+    ("folo omni train", "memory_channels", WORLD_MEMORY_CHANNELS),
+    ("folo omni train", "val_every", NON_NEGATIVE_INT),
+    ("folo omni detect", "max_frames", POSITIVE_INT),
+    ("folo omni detect", "anticipate", NON_NEGATIVE_INT),
+    ("folo omni detect", "conf", UNIT_INTERVAL),
+    ("folo omni detect", "iou", UNIT_INTERVAL),
+    ("folo omni detect", "max_det", POSITIVE_INT),
+    ("folo omni rollout", "horizon", POSITIVE_INT),
+    ("folo omni rollout", "denoise_steps", POSITIVE_INT),
+    ("folo omni rollout", "cfg", NON_NEGATIVE_FLOAT),
+    ("folo omni rollout", "conf", UNIT_INTERVAL),
+    ("folo omni rollout", "iou", UNIT_INTERVAL),
+    ("folo omni plan", "horizon", POSITIVE_INT),
+    ("folo omni plan", "samples", POSITIVE_INT),
+    ("folo omni plan", "beam_width", POSITIVE_INT),
+    ("folo omni plan", "iterations", POSITIVE_INT),
+    ("folo omni plan", "elites", POSITIVE_INT),
+    ("folo omni plan", "steps", POSITIVE_INT),
+    ("folo omni plan", "discount", WORLD_DISCOUNT),
+    ("folo omni plan", "terminal_penalty", NON_NEGATIVE_FLOAT),
+    ("folo omni plan", "denoise_steps", POSITIVE_INT),
+    ("folo omni plan", "conf", UNIT_INTERVAL),
+    ("folo omni plan", "iou", UNIT_INTERVAL),
+    ("folo omni bench", "episodes", POSITIVE_INT),
+    ("folo omni bench", "horizon", POSITIVE_INT),
+    ("folo omni bench", "counterfactual_pairs", NON_NEGATIVE_INT),
+    ("folo omni bench", "mpc_episodes", NON_NEGATIVE_INT),
+    ("folo omni bench", "denoise_steps", POSITIVE_INT),
+    ("folo omni bench", "conf", UNIT_INTERVAL),
+    ("folo omni bench", "iou", UNIT_INTERVAL),
 ];
 
 /// Looks up the validated numeric bounds for `(cmd_path, arg_id)`, if any.
@@ -456,6 +498,11 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo world rollout", "split", &["data"]),
     ("folo world rollout", "episode", &["data"]),
     ("folo world rollout", "policy", &["env"]),
+    ("folo omni detect", "split", &["dataset"]),
+    ("folo omni detect", "episode", &["dataset"]),
+    ("folo omni rollout", "split", &["dataset"]),
+    ("folo omni rollout", "episode", &["dataset"]),
+    ("folo omni rollout", "policy", &["env"]),
 ];
 
 /// Peer arguments required when an env-backed argument is passed explicitly on the command line.
@@ -478,6 +525,11 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = &[
     ("folo world rollout", "split", "val"),
     ("folo world rollout", "episode", "0"),
     ("folo world rollout", "policy", "mixed"),
+    ("folo omni detect", "split", "val"),
+    ("folo omni detect", "episode", "0"),
+    ("folo omni rollout", "split", "val"),
+    ("folo omni rollout", "episode", "0"),
+    ("folo omni rollout", "policy", "mixed"),
 ];
 
 /// Looks up the peer argument ids required whenever `(cmd_path, arg_id)` is supplied on the command line.

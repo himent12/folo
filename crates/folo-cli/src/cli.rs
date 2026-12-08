@@ -24,11 +24,13 @@ pub mod bounds;
 mod dataset;
 mod infer;
 mod label;
+mod omni;
 mod world;
 pub use bench::*;
 pub use dataset::*;
 pub use infer::*;
 pub use label::*;
+pub use omni::*;
 pub use world::*;
 
 /// FOLO: a from-scratch, very fast vision framework (YOLO-style detector, training, export, Studio).
@@ -92,6 +94,8 @@ pub enum Command {
     Label(LabelCommand),
     /// World models (docs/WORLD.md): environments, episode datasets, training, evaluation, benchmarks, rollouts and weights.
     World(WorldArgs),
+    /// Unified Vision + World models (`FoloOmniModel`): box-annotated synth, training, temporal detection, rollouts, object-aware MPC planning, 6-axis benchmarks and export.
+    Omni(OmniArgs),
     /// Run a Model Context Protocol server over stdio so agents can drive FOLO.
     Mcp(McpArgs),
 }

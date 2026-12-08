@@ -1,6 +1,6 @@
 //! Configuration, defaults, and validation for the 6-axis unified Vision-World benchmark suite.
 
-use folo_data::world::{ALL_ENV_NAMES, PolicyKind};
+use folo_data::world::{ALL_ENV_NAMES, EnvConfig, PolicyKind, create_env};
 use serde::{Deserialize, Serialize};
 
 use super::stress::validate_stress_condition;
@@ -12,6 +12,10 @@ use crate::world::{MAX_BENCH_FRAME_BYTES, MAX_WORLD_RESOLUTION, MIN_WORLD_RESOLU
 /// Included in [`folo_api::OmniEvalReport::engine_version`] and [`folo_api::OmniEvalReport::fingerprint`].
 /// Bump whenever episode generation, stress corruptions, or metric definitions change intentionally.
 pub const OMNI_BENCH_ENGINE_VERSION: u32 = 1;
+
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 /// Configuration for running [`crate::omni::evaluate_omni_entry`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,6 +43,10 @@ pub struct OmniBenchConfig {
     pub seed: u64,
     /// Optional closed-loop MPC evaluation episode count (`0` skips Axis 6; default `0`).
     pub eval_mpc_episodes: usize,
+    /// Force continuous action space for environments that support continuous controls (default
+    /// `false`, preserving each environment's default action space).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continuous: bool,
 }
 
 impl Default for OmniBenchConfig {
@@ -55,6 +63,7 @@ impl Default for OmniBenchConfig {
             policy: PolicyKind::default(),
             seed: 0,
             eval_mpc_episodes: 0,
+            continuous: false,
         }
     }
 }
@@ -62,7 +71,24 @@ impl Default for OmniBenchConfig {
 impl OmniBenchConfig {
     /// Validates every field of this configuration and returns [`OmniBenchError::Config`] on failure.
     pub fn validate(&self) -> Result<()> {
-        let _ = self.canonical_env_name()?;
+        let canonical = self.canonical_env_name()?;
+        if self.continuous {
+            let probe = create_env(
+                &canonical,
+                EnvConfig {
+                    resolution: [MIN_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION],
+                    max_steps: 1,
+                    continuous: Some(true),
+                    ..EnvConfig::default()
+                },
+            )
+            .map_err(|e| OmniBenchError::Config(e.to_string()))?;
+            if !probe.action_space().is_continuous() {
+                return Err(OmniBenchError::Config(format!(
+                    "environment `{canonical}` only supports discrete actions and does not support continuous mode"
+                )));
+            }
+        }
         validate_resolution(self.resolution)?;
         if self.episodes == 0 {
             return Err(OmniBenchError::Config("episodes must be at least 1".into()));

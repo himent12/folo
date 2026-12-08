@@ -134,7 +134,7 @@ fn generate_counterfactual_case(
         resolution: cfg.resolution,
         fps: 15.0,
         max_steps: (min_warmup + extra_warmup + cf_horizon + 32) as u32,
-        continuous: None,
+        continuous: cfg.continuous.then_some(true),
     };
     let mut env = create_env(env_name, env_cfg.clone()).map_err(env_err)?;
     let action_space = env.action_space();

@@ -640,7 +640,7 @@ fn build_train_config(
     })
 }
 
-pub(super) fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), CliError> {
+pub(crate) fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), CliError> {
     let exists = dir.exists() || std::fs::symlink_metadata(dir).is_ok();
     if !exists {
         return Ok(());
@@ -670,7 +670,7 @@ pub(super) fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Re
     }))
 }
 
-pub(super) fn claim_run_dir(dir: &Path) -> Result<RunClaim, CliError> {
+pub(crate) fn claim_run_dir(dir: &Path) -> Result<RunClaim, CliError> {
     std::fs::create_dir_all(dir).map_err(|e| io_err(format!("cannot create {}: {e}", json::path(dir))))?;
     match RunClaim::take(dir) {
         Ok(Some(claim)) => Ok(claim),

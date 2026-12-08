@@ -2,8 +2,8 @@
 
 The `folo` binary: training, evaluation, inference, export, int8 calibration (`folo quantize`), dataset tools,
 published weights, cloud compute, agent
-labeling, vision benchmarks, world models (`folo world`), the Studio server (`folo serve`) and the MCP server (`folo mcp`). It sits on top of the stack and depends on folo-api,
-folo-bench, folo-client, folo-data, folo-gpu, folo-nn, folo-server, folo-mcp, folo-vision and folo-world; no workspace crate depends on it.
+labeling, vision benchmarks, world models (`folo world`), unified Vision + World models (`folo omni`), the Studio server (`folo serve`) and the MCP server (`folo mcp`). It sits on top of the stack and depends on folo-api,
+folo-bench, folo-client, folo-data, folo-gpu, folo-nn, folo-omni, folo-server, folo-mcp, folo-vision and folo-world; no workspace crate depends on it.
 Its contract is [docs/CLI.md](../../docs/CLI.md). The library target (`src/lib.rs`) holds only the clap command tree
 and two constants, so tests can parse commands with the real parser; every command is a module of the binary
 (`src/main.rs`).
@@ -14,7 +14,7 @@ and two constants, so tests can parse commands with the real parser; every comma
 |---|---|
 | `src/main.rs` | `main`: parses the command line, dispatches each subcommand (`run`), turns on the caches, resolves `--data-dir` |
 | `src/lib.rs` | `VERSION` (`folo --version`), `WEIGHTS_REPO` (default of `weights pull --repo`), `pub mod cli` |
-| `src/cli.rs` | The clap tree: `Cli`, `Command` and every `*Args` struct (`src/cli/infer.rs`: `val` / `predict` / `export` / `quantize`; `src/cli/dataset.rs`: `folo dataset`'s; `src/cli/label.rs`: `folo label`'s; `src/cli/bench.rs`: `folo bench`'s; `src/cli/world/` (`mod.rs`, `data.rs`, `model.rs`): `folo world`'s; `src/cli/bounds.rs`: shared numeric validation bounds). Help strings, bounds and defaults here are what `folo describe` prints |
+| `src/cli.rs` | The clap tree: `Cli`, `Command` and every `*Args` struct (`src/cli/infer.rs`: `val` / `predict` / `export` / `quantize`; `src/cli/dataset.rs`: `folo dataset`'s; `src/cli/label.rs`: `folo label`'s; `src/cli/bench.rs`: `folo bench`'s; `src/cli/world/` (`mod.rs`, `data.rs`, `model.rs`): `folo world`'s; `src/cli/omni.rs`: `folo omni`'s; `src/cli/bounds.rs`: shared numeric validation bounds). Help strings, bounds and defaults here are what `folo describe` prints |
 | `src/output.rs` | `Out` (human text vs `--json` records), `CliError` and its JSON envelope, `ExitCode` |
 | `src/describe.rs` | `folo describe`: the clap tree as JSON, plus the MCP tool schemas from folo-mcp. Each argument carries `"bounds"` (`null` when unbounded, or an object with any active subset of `minimum`, `exclusive_minimum`, `maximum`, `exclusive_maximum`, and `multiple_of`) and `"requires"` (peer flags required whenever the argument is supplied), backed by `src/cli/bounds.rs` |
 | `src/engine.rs` | Opening datasets, registering the GPU backend for `--device`, engine errors as `CliError` |
@@ -34,6 +34,7 @@ and two constants, so tests can parse commands with the real parser; every comma
 | `src/label/` | `folo label ...`: `mod.rs` opens the data dir's `folo serve` (or `--server`, else the data dir's labeler in this process, holding its lock; the store only for `export`) and runs folo-mcp's labeling operations (`folo_mcp::label::Labels`) with CLI hints; `print.rs` is the human output |
 | `src/bench/` | `folo bench ...`: `mod.rs` opens the data dir's `folo serve` (or `--server`, else the data dir's store in this process, holding its lock), resolves `--model` by id or name, follows an entry, and runs folo-mcp's benchmark operations (`folo_mcp::bench::Benchmarks`) with CLI hints; `compare.rs` formats `folo bench compare` (`table`, `markdown`, `csv`, `--out`, `--fail-on-regression`); `print.rs` is the human output |
 | `src/world/` | `folo world ...`: `mod.rs` (`envs`, `stats`, `check`, ODE schedule parsing and shared helpers), `synth.rs` (atomic `packed` / `frames` synthetic episode generation across all 10 built-in 2D/3D envs), `prep.rs` (`pack`, `split`, `import`), `vae.rs` (`vae train \| export \| inspect` on `WorldVae`), `train.rs` (`WorldTrainer` pixel/latent + memory/BPTT/ramped Self-Forcing/Shortcut distillation/Diffusion Forcing context noise/ODE schedule/RAM cache/flip-augment + streaming events + Ctrl+C / `folo stop`), `eval.rs` (`WorldEvaluator` pixel/latent with batched GPU rollouts/ODE schedule/CFG rescale + 4-axis `folo-bench::world` suite), `rollout.rs` (autoregressive pixel/latent rollout with ODE schedule/CFG rescale + atomic PNG filmstrip), `plan.rs` (GPU/CPU MPC `WorldPlanner` over built-in envs, `--frames`, or synthetic seeds with `--compare-random`), `export.rs` (atomic `f16`/`f32` export + header inspection) |
+| `src/omni/` | `folo omni ...`: `mod.rs` (dispatch, `SharedOmniModel`, `.folo` loading & shared helpers), `synth.rs` (atomic box-annotated world dataset synthesis with `<split>_boxes.json` counts), `train.rs` (`OmniTrainer` in `joint`, `vision-only`, and `world-self-supervised` modes with `--steps`, `--resume`, `--transfer-from`, and `--amp`), `detect.rs` (single-image `detect_image` & streaming `TemporalDetectEngine` with `--predictive-fusion` and `--anticipate`), `rollout.rs` (`OmniRolloutEngine` with optional `--out-dir` PNGs and per-step anticipated boxes), `plan.rs` (Object-Aware MPC `OmniPlanner` over `exhaustive`/`beam`/`cem`/`mppi` and repeatable `--objective` specs), `bench_entry.rs` & `bench.rs` (`FoloOmniBenchEntry` adapter and 6-axis `folo-bench::omni` evaluation), `export.rs` (atomic `f16`/`f32` export + `--info` header inspection) |
 | `build.rs` | Bakes `FOLO_GIT_SHA` and `FOLO_BUILD_DATE` into `folo --version` |
 | `tests/` | Integration tests that run the built binary; see [Tests](#tests-and-benchmarks) |
 
@@ -56,6 +57,7 @@ From the `Command` enum in `src/cli.rs` and the `run` match in `src/main.rs`.
 | `cloud providers \| connect \| connections \| check \| disconnect \| offers \| instances \| terminate` | `src/cloud.rs` |
 | `label agents \| jobs \| create \| add \| start \| stop \| status \| images \| view \| set \| review \| export` | `src/label/`, on folo-mcp's `label` module |
 | `world envs \| synth \| stats \| check \| pack \| split \| import \| vae \| train \| eval \| bench \| rollout \| plan \| export \| inspect` | `src/world/`, on [folo-world](../folo-world/README.md), `folo_data::world` and `folo_bench::world` |
+| `omni synth \| train \| detect \| rollout \| plan \| bench \| export` | `src/omni/`, on [folo-omni](../folo-omni/README.md), `folo_data::world` and `folo_bench::omni` |
 | `mcp` | `src/mcp.rs`, on [folo-mcp](../folo-mcp/README.md) |
 
 ### The `--json` contract (`src/output.rs`)
@@ -117,6 +119,7 @@ bash tools/test-tmp.sh cargo test -p folo-cli   # as CI runs them: fails if a te
 | `tests/label.rs` | `folo label`'s flags, JSON records and exit codes with a fake `claude` script, in process and through a `folo serve` child (found by its data dir, and with `--server`); every child has a deadline |
 | `tests/bench.rs` | `folo bench`'s flags, JSON records and exit codes on a synthetic dataset and an untrained folo-n on the CPU, in process and through a `folo serve` child; a file of predictions, also one that is refused |
 | `tests/world.rs`, `tests/world_ux.rs`, `tests/world_plan.rs` | `folo world` end to end on deterministic CPU fixtures: `envs`, `synth` (`packed` & `frames`), `stats`, `check`, `pack`, `split`, `import`, `vae` (`train` / `inspect` / `export`), `train` (+ `--resume`, `--vae`, `--memory-channels`, `--bptt-steps`, `--cache ram`, `--flip-augment`), `inspect`, `eval` (+ `--vae`), `bench`, `rollout` (+ `--vae`, PNG filmstrip), `plan` (`beam` / `cem` / `mppi` / `exhaustive`, `--env`, `--frames`, synthetic, `--vae`, `--compare-random`), `export` (`f16` & `f32`) and error exit codes |
+| `tests/omni.rs` | `folo omni` end to end on deterministic CPU (`tiny-test`, `32x32`) fixtures: `describe omni`, `synth` (box-annotated datasets), `train` (`joint`, `world-self-supervised`, `vision-only`, `--resume`, `--transfer-from`), `detect` (single image, `--frames`, `--dataset`, `--predictive-fusion on\|off`, `--anticipate`), `rollout` (`--env`, `--image`, `--out-dir`, Euler/Heun), `plan` (`beam`, `exhaustive`, `cem`, `mppi`, repeatable `--objective` specs), `bench` (6-axis `OmniEvalReport` + `--out`), `export` (`--info`, `f16`, `f32`) and error exit codes |
 | `tests/codes.rs` | Every error code the CLI, server and MCP sources construct is in `folo_api::codes` |
 | `tests/version.rs` | Every version in the repository matches the workspace version |
 | `tests/onnx.rs` | ONNX export parity against onnxruntime (see below) |

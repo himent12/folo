@@ -187,7 +187,7 @@ fn generate_gt_episode(
         resolution: cfg.resolution,
         fps: 15.0,
         max_steps: (warmup + cfg.horizon + 64) as u32,
-        continuous: None,
+        continuous: cfg.continuous.then_some(true),
     };
     let mut env = create_env(env_name, env_cfg.clone()).map_err(env_err)?;
     let action_space = env.action_space();
@@ -559,7 +559,7 @@ fn evaluate_mpc<E: OmniEntry + ?Sized>(
             resolution: cfg.resolution,
             fps: 15.0,
             max_steps: (warmup + mpc_steps + 16) as u32,
-            continuous: None,
+            continuous: cfg.continuous.then_some(true),
         };
         let mut env = create_env(env_name, env_cfg.clone()).map_err(env_err)?;
         let action_space = env.action_space();

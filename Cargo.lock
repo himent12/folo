@@ -764,6 +764,7 @@ dependencies = [
  "folo-gpu",
  "folo-mcp",
  "folo-nn",
+ "folo-omni",
  "folo-server",
  "folo-test-support",
  "folo-vision",
