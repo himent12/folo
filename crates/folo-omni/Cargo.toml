@@ -24,4 +24,13 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+folo-bench.workspace = true
 folo-test-support.workspace = true
+
+[[bench]]
+name = "omni_speed"
+harness = false
+
+[[example]]
+name = "omni-arena"
+path = "../../examples/omni-arena/main.rs"

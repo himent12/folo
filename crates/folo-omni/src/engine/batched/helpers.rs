@@ -80,11 +80,16 @@ pub(super) fn broadcast_rollout_state<M: OmniModel>(
         }),
         None => None,
     };
+    let prev_n3 = match &state.prev_n3 {
+        Some(p) => Some(tile_batch(p, batch_size)?),
+        None => None,
+    };
     Ok(BatchedOmniState {
         context,
         action_history,
         memory,
         last_future,
+        prev_n3,
         batch_size,
         step: state.step,
         seed: state.seed,
@@ -153,11 +158,16 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
         }),
         None => None,
     };
+    let prev_n3 = match &state.prev_n3 {
+        Some(p) => Some(ensure_tight_dense(p)?),
+        None => None,
+    };
     Ok(BatchedOmniState {
         context,
         action_history,
         memory,
         last_future,
+        prev_n3,
         batch_size,
         step: state.step,
         seed: state.seed,

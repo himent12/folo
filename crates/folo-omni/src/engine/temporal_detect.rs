@@ -257,12 +257,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             candidate_state.philox_counter += 1;
 
             // Atomic commit after all fallible operations succeed (transactional on error).
-            let has_memory = candidate_state.memory.is_some();
             *self.rollout.state_mut() = candidate_state;
             self.pending_prior = prior_out.future_pyramid;
             self.pending_null_memory = prior_out.next_memory;
             self.prev_n3 = Some(next_prev_n3);
-            self.prev_perception_ctx = if has_memory { cached_ctx } else { None };
+            self.prev_perception_ctx = cached_ctx;
             self.frame_index = 0;
             self.initialized = true;
 
@@ -327,18 +326,65 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let pyr = omni.encoder.forward(&frame_latent)?;
             let neck_raw = omni.neck.forward(&pyr)?;
 
-            // 2. Optionally fuse `pending_prior` via `PredictiveFusionGate`.
-            let (neck_for_det, used_prior) =
-                match (self.use_predictive_fusion, &omni.predictive_gate, &self.pending_prior) {
-                    (true, Some(gate), Some(prior)) => (gate.forward(&neck_raw, prior)?, true),
-                    _ => (neck_raw.clone(), false),
+            // 2. Stage action history early so when `prev_action` is known we can condition the
+            //    causal prior (`FuturePyramid`) AND optional `SpatialMemoryCell` transition on the
+            //    exact action that produced `frame` in ONE dynamics pass!
+            let prev_state = self.rollout.state();
+            let next_action_history = if use_history {
+                let step_tok = match &prev_action_tensor {
+                    Some(t) => t.clone(),
+                    None => self.rollout.null_action_step_tensor(true)?,
                 };
+                let tail = prev_state.action_history.narrow(1, 1, context_len - 1)?;
+                ensure_tight_dense(&Tensor::cat(&[tail, step_tok], 1)?)?
+            } else {
+                prev_state.action_history.clone()
+            };
+
+            let want_fusion = self.use_predictive_fusion && omni.predictive_gate.is_some();
+            let (action_prior, next_live_memory) = if let Some(ref act_t) = prev_action_tensor {
+                let full_prev_action = if use_history { &next_action_history } else { act_t };
+                let need_mem = prev_state.memory.is_some();
+                if want_fusion || need_mem {
+                    let (fp, mem) = self.advance_action_transition(
+                        &prev_state.context,
+                        full_prev_action,
+                        prev_state.memory.as_ref(),
+                        self.prev_perception_ctx.as_ref(),
+                        want_fusion,
+                    )?;
+                    (fp, mem)
+                } else {
+                    (None, None)
+                }
+            } else {
+                let mem = if prev_state.memory.is_some() {
+                    let m = self.pending_null_memory.as_ref().ok_or_else(|| {
+                        OmniError::Invalid(
+                            "TemporalDetectEngine::detect_next: missing pending_null_memory for stateful model"
+                                .into(),
+                        )
+                    })?;
+                    Some(m.clone())
+                } else {
+                    None
+                };
+                (None, mem)
+            };
+
+            // 3. Optionally fuse the action-conditioned prior (when `prev_action` is known) or
+            //    the speculative null-action `pending_prior` via `PredictiveFusionGate`.
+            let active_prior = action_prior.as_ref().or(self.pending_prior.as_ref());
+            let (neck_for_det, used_prior) = match (want_fusion, &omni.predictive_gate, active_prior) {
+                (true, Some(gate), Some(prior)) => (gate.forward(&neck_raw, prior)?, true),
+                _ => (neck_raw.clone(), false),
+            };
 
             let (head, cls_maps_det) =
                 omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
             let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
 
-            // 3. Build cached `OmniPerceptionContext` reusing `neck_raw` and `pyr.scene_vec`
+            // 4. Build cached `OmniPerceptionContext` reusing `neck_raw` and `pyr.scene_vec`
             //    with ZERO redundant encoder or neck passes!
             let eval_o2o =
                 omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
@@ -373,52 +419,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 None
             };
 
-            // 4. Stage the causally exact next rollout state `(next_context, next_action_history,
+            // 5. Stage the causally exact next rollout state `(next_context, next_action_history,
             //    next_live_memory = h_t)` WITHOUT mutating `self.rollout` yet (transactional).
             let c_z = self.rollout.model().codec().latent_channels();
-            let prev_state = self.rollout.state();
             let next_context = if context_len > 1 {
                 let tail = prev_state.context.narrow(1, c_z, c_z * (context_len - 1))?;
                 ensure_tight_dense(&Tensor::cat(&[tail, frame_latent], 1)?)?
             } else {
                 ensure_tight_dense(&frame_latent)?
-            };
-            let next_action_history = if use_history {
-                let step_tok = match &prev_action_tensor {
-                    Some(t) => t.clone(),
-                    None => self.rollout.null_action_step_tensor(true)?,
-                };
-                let tail = prev_state.action_history.narrow(1, 1, context_len - 1)?;
-                ensure_tight_dense(&Tensor::cat(&[tail, step_tok], 1)?)?
-            } else {
-                prev_state.action_history.clone()
-            };
-
-            // Advance recurrent memory ONCE for the `(f_{t-1}, prev_action, h_{t-1}) -> h_t`
-            // transition when stateful: reuse cached `pending_null_memory` when `prev_action` is
-            // `None`, or run one lightweight `t=0, z0=0, emit_future=false` transition pass when
-            // `prev_action` is `Some(...)` so `prev_action` genuinely enters `SpatialMemoryCell`
-            // even when `context_len == 1`.
-            let next_live_memory = if let Some(ref prev_mem) = prev_state.memory {
-                if let Some(ref act_t) = prev_action_tensor {
-                    let full_prev_action = if use_history { &next_action_history } else { act_t };
-                    Some(self.advance_live_memory(
-                        &prev_state.context,
-                        full_prev_action,
-                        prev_mem,
-                        self.prev_perception_ctx.as_ref(),
-                    )?)
-                } else {
-                    let mem = self.pending_null_memory.as_ref().ok_or_else(|| {
-                        OmniError::Invalid(
-                            "TemporalDetectEngine::detect_next: missing pending_null_memory for stateful model"
-                                .into(),
-                        )
-                    })?;
-                    Some(mem.clone())
-                }
-            } else {
-                None
             };
 
             let mut candidate_state = OmniRolloutState {
@@ -426,12 +434,13 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 action_history: next_action_history,
                 memory: next_live_memory,
                 last_future: None,
+                prev_n3: self.prev_n3.clone(),
                 step: prev_state.step + 1,
                 seed: prev_state.seed,
                 philox_counter: prev_state.philox_counter,
             };
 
-            // 5. Run one fast speculative dynamics prior step (`action = NULL`, `emit_future = true`)
+            // 6. Run one fast speculative dynamics prior step (`action = NULL`, `emit_future = true`)
             //    from `(next_context, h_t)` reusing `cached_ctx`, keeping `candidate_state.memory`
             //    at `h_t` (zero double-ingestion of `f_t`).
             let prior_out = self.compute_next_prior(&candidate_state, cached_ctx.as_ref())?;
@@ -440,13 +449,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             candidate_state.last_future = prior_out.future_pyramid.clone();
             candidate_state.philox_counter += 1;
 
-            // 6. Atomic commit after all fallible operations succeed (transactional on error).
-            let has_memory = candidate_state.memory.is_some();
+            // 7. Atomic commit after all fallible operations succeed (transactional on error).
             *self.rollout.state_mut() = candidate_state;
             self.pending_prior = prior_out.future_pyramid;
             self.pending_null_memory = prior_out.next_memory;
             self.prev_n3 = Some(next_prev_n3);
-            self.prev_perception_ctx = if has_memory { cached_ctx } else { None };
+            self.prev_perception_ctx = cached_ctx;
             self.frame_index += 1;
 
             Ok(TemporalDetectOutput {
@@ -490,13 +498,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         res
     }
 
-    fn advance_live_memory(
+    fn advance_action_transition(
         &self,
         prev_context: &Tensor,
         full_prev_action: &Tensor,
-        prev_memory: &Tensor,
+        prev_memory: Option<&Tensor>,
         prev_perception_ctx: Option<&OmniPerceptionContext>,
-    ) -> Result<Tensor> {
+        emit_future: bool,
+    ) -> Result<(Option<FuturePyramid>, Option<Tensor>)> {
         let device = self.rollout.device();
         let dtype = self.rollout.dtype();
         let c_z = self.rollout.model().codec().latent_channels();
@@ -511,18 +520,24 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             &t0,
             &tau,
             full_prev_action,
-            Some(prev_memory),
+            prev_memory,
             prev_perception_ctx,
-            false,
+            emit_future,
         )?;
-        let next_mem = dyn_out.memory_out.ok_or_else(|| {
-            OmniError::Invalid(
-                "TemporalDetectEngine::detect_next: stateful model omitted memory_out during memory transition"
-                    .into(),
-            )
-        })?;
-        let next_mem = if next_mem.dtype() == dtype { next_mem } else { next_mem.to_dtype(dtype)? };
-        ensure_tight_dense(&next_mem)
+        let next_mem = match (prev_memory.is_some(), dyn_out.memory_out) {
+            (true, Some(m)) => {
+                let m = if m.dtype() == dtype { m } else { m.to_dtype(dtype)? };
+                Some(ensure_tight_dense(&m)?)
+            }
+            (true, None) => {
+                return Err(OmniError::Invalid(
+                    "TemporalDetectEngine::detect_next: stateful model omitted memory_out during memory transition"
+                        .into(),
+                ));
+            }
+            (false, _) => None,
+        };
+        Ok((dyn_out.future_pyramid, next_mem))
     }
 
     fn compute_next_prior(

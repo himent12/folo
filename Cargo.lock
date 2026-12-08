@@ -901,6 +901,7 @@ name = "folo-omni"
 version = "0.1.0"
 dependencies = [
  "folo-api",
+ "folo-bench",
  "folo-core",
  "folo-data",
  "folo-gpu",

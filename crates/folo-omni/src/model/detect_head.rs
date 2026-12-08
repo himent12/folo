@@ -22,7 +22,8 @@ pub struct OmniBoxBranch {
     pub conv0: ConvGnSilu,
     /// Second 3×3 GroupNorm + SiLU conv (`c_box -> c_box`).
     pub conv1: ConvGnSilu,
-    /// 1×1 DFL output projection (`c_box -> 4 * reg_max`), bias initialized to `BOX_BIAS_PRIOR`.
+    /// 1×1 DFL output projection (`c_box -> 4 * reg_max`), bias initialized to a localized geometric
+    /// prior (`bias[bin] = -bin`) so initial predicted boxes match each level's native stride scale.
     pub out: Conv2d,
     /// Optional 1×1 geometric IoU quality logit projection (`c_box -> 1`), bias initialized to `0.0`.
     pub iou_out: Option<Conv2d>,
@@ -205,7 +206,10 @@ impl OmniDetectHead {
         Ok(head)
     }
 
-    /// Initialize output biases to focal/MAL classification prior (`-4.59512`), `box = 2.0`, `iou = 0.0`.
+    /// Initialize output biases to focal/MAL classification prior (`-4.59512`), `iou = 0.0`, and a
+    /// localized geometric DFL box prior (`bias[bin] = -bin`, expected radius `~0.58` strides) so
+    /// small objects overlap their anchor boxes immediately at step 0 instead of starting at
+    /// `7.5`-stride (`120×120` px on P3) boxes.
     pub fn reset_priors(&self) -> Result<()> {
         let set_b = |b: Option<&Tensor>, v: f32| -> Result<()> {
             if let Some(t) = b {
@@ -213,8 +217,24 @@ impl OmniDetectHead {
             }
             Ok(())
         };
+        let mut box_prior = Vec::with_capacity(4 * self.reg_max);
+        for _ in 0..4 {
+            for bin in 0..self.reg_max {
+                box_prior.push(-(bin as f32));
+            }
+        }
+        let box_prior_cpu = Tensor::from_vec(box_prior, [4 * self.reg_max])?;
         for l in &self.levels {
-            set_b(l.box_branch.out.bias.as_ref(), init::BOX_BIAS_PRIOR)?;
+            if let Some(b) = l.box_branch.out.bias.as_ref() {
+                let _ng = folo_core::no_grad();
+                let target = if b.device().is_cpu() {
+                    box_prior_cpu.clone()
+                } else {
+                    box_prior_cpu.to_device(b.device())?
+                };
+                let target = if target.dtype() == b.dtype() { target } else { target.to_dtype(b.dtype())? };
+                b.copy_from(&target)?;
+            }
             set_b(l.box_branch.iou_out.as_ref().and_then(|iou| iou.bias.as_ref()), 0.0)?;
             set_b(l.cls_branch.out.bias.as_ref(), MAL_CLS_BIAS_PRIOR)?;
         }

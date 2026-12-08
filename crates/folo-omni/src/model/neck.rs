@@ -3,7 +3,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, is_grad_enabled};
-use folo_nn::{Conv2d, Conv2dConfig, Forward, Module, TensorKind};
+use folo_nn::{Conv2d, Conv2dConfig, Forward, Module, TensorKind, init};
 use folo_vision::model::v2::space_to_depth_2x2;
 
 use super::bridge::FuturePyramid;
@@ -162,6 +162,9 @@ impl PredictiveFusionLevel {
     /// Construct one gated fusion level for `channels` channels.
     pub fn new(channels: usize, rng: &mut Rng) -> Result<Self> {
         let gate_conv = Conv2d::try_new(Conv2dConfig::new(3 * channels, channels, 1).padding(0), rng)?;
+        if let Some(b) = gate_conv.bias.as_ref() {
+            init::constant_(b, -1.0)?;
+        }
         let gamma = Tensor::zeros([1, channels, 1, 1]).requires_grad_();
         Ok(Self { gate_conv, gamma, channels })
     }

@@ -49,6 +49,7 @@ pub use model::{
 pub use objective::{
     OmniLoss, OmniLossValues, OmniObjective, OmniObjectiveConfig, build_object_weight_map,
     build_pseudo_saliency_weight_map, combine_frame_boxes, corrupt_target_frames,
+    corrupt_target_frames_with_boxes,
 };
 pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
 #[cfg(not(target_arch = "wasm32"))]

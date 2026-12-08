@@ -26,7 +26,7 @@ use super::helpers::{
     future_pyramid_pixel_hw, init_memory, validate_action_history, validate_future_pyramid, validate_memory,
     validate_omni_model_codec,
 };
-use super::sampler::sample_next_frame_omni;
+use super::sampler::sample_next_frame_omni_cached;
 
 /// Immutable device-resident snapshot of an [`OmniRolloutEngine`]'s context ring, action history
 /// ring, optional recurrent spatial memory, latest [`FuturePyramid`], step index, and Philox RNG
@@ -46,6 +46,9 @@ pub struct OmniRolloutState {
     pub memory: Option<Tensor>,
     /// Optional device-resident [`FuturePyramid`] produced by the most recent step.
     pub last_future: Option<FuturePyramid>,
+    /// Optional cached P3 neck feature `n3(c_prev)` (`[1, neck_c3, H_op/8, W_op/8]`) avoiding
+    /// double-frame perception encoding across consecutive rollout steps.
+    pub(crate) prev_n3: Option<Tensor>,
     /// Number of transitions stepped since the last reset.
     pub step: u64,
     /// Base Philox seed for sampling noise.
@@ -175,7 +178,7 @@ pub struct OmniRolloutEngine<M: OmniModel> {
     state: OmniRolloutState,
     plans: ForwardPlans,
     plans_enabled: AtomicBool,
-    slot_masks: HashMap<([u64; 14], usize, usize), u16>,
+    slot_masks: HashMap<([u64; 15], usize, usize), u16>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -209,6 +212,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 action_history,
                 memory,
                 last_future: None,
+                prev_n3: None,
                 step: 0,
                 seed,
                 philox_counter: 0,
@@ -360,11 +364,21 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         }
         let memory =
             init_memory(&self.model, 1, [h, w], self.dtype, self.device, "OmniRolloutEngine::reset")?;
+        let omni = self.model.omni_model();
+        let prev_n3 = if omni.object_prior.is_some() && omni.config().context_len >= 2 {
+            let c_z = self.model.codec().latent_channels();
+            let l = omni.config().context_len;
+            let c_prev = ctx.narrow(1, c_z * (l - 2), c_z)?;
+            Some(ensure_tight_dense(&omni.encode_frame_n3(&c_prev)?)?)
+        } else {
+            None
+        };
         Ok(OmniRolloutState {
             context: ctx,
             action_history,
             memory,
             last_future: None,
+            prev_n3,
             step: 0,
             seed: seed.unwrap_or(self.state.seed),
             philox_counter: 0,
@@ -444,11 +458,16 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             }),
             None => None,
         };
+        let prev_n3 = match &state.prev_n3 {
+            Some(p) => Some(ensure_tight_dense(p)?),
+            None => None,
+        };
         self.state = OmniRolloutState {
             context,
             action_history,
             memory,
             last_future,
+            prev_n3,
             step: state.step,
             seed: state.seed,
             philox_counter: state.philox_counter,
@@ -500,6 +519,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             let engine_device = self.device;
             let engine_dtype = self.dtype;
             let emit_future = true;
+            let has_prev_n3 = self.state.prev_n3.is_some();
             let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
             let plan_key = [
                 cfg.solver.plan_tag(),
@@ -516,6 +536,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 u64::from(use_history),
                 u64::from(has_memory),
                 u64::from(emit_future),
+                u64::from(has_prev_n3),
             ];
             let slot_key = (plan_key, h, w);
 
@@ -533,10 +554,11 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             const SLOT_NEXT_ACT_HIST: u16 = 1 << 4;
             const SLOT_NEXT_MEMORY: u16 = 1 << 5;
             const SLOT_FUTURE_PYRAMID: u16 = 1 << 6;
+            const SLOT_NEXT_PREV_N3: u16 = 1 << 7;
             let recorded_mask = Cell::new(None::<u16>);
 
             let model = &self.model;
-            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(5);
+            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(6);
             active_inputs.push(&self.state.context);
             active_inputs.push(&z0);
             active_inputs.push(&action_tensor);
@@ -554,6 +576,13 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             } else {
                 None
             };
+            let prev_n3_idx = if let Some(ref pn3) = self.state.prev_n3 {
+                let idx = active_inputs.len();
+                active_inputs.push(pn3);
+                Some(idx)
+            } else {
+                None
+            };
 
             let outs = self.plans.run_many::<OmniError>(&plan_key, &active_inputs, &list_ext, |ins| {
                 let full_action = if let Some(hi) = hist_idx {
@@ -563,20 +592,23 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                     ins[2].clone()
                 };
                 let mem_in = mem_idx.map(|mi| ins[mi]);
-                // Extracts `OmniPerceptionContext` ONCE outside the ODE substep loop and emits
-                // `FuturePyramid` only on the final conditioned ODE evaluation.
-                let sampled = sample_next_frame_omni(
+                let prev_n3_in = prev_n3_idx.map(|pi| ins[pi]);
+                // Extracts `OmniPerceptionContext` ONCE outside the ODE substep loop (reusing
+                // cached `prev_n3` so only `c_last` is encoded) and emits `FuturePyramid` only on
+                // the final conditioned ODE evaluation.
+                let (sampled, next_prev_n3) = sample_next_frame_omni_cached(
                     model,
                     ins[0],
                     &full_action,
                     ins[1],
                     mem_in,
                     None,
+                    prev_n3_in,
                     cfg,
                     emit_future,
                 )?;
                 let mut mask = 0u16;
-                let mut out = Vec::with_capacity(10);
+                let mut out = Vec::with_capacity(11);
                 let rgb_frame = if is_pixel_identity {
                     sampled.frame.clone()
                 } else {
@@ -645,6 +677,10 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                     out.push(fp.f5);
                     mask |= SLOT_FUTURE_PYRAMID;
                 }
+                if let Some(pn3) = next_prev_n3 {
+                    out.push(pn3);
+                    mask |= SLOT_NEXT_PREV_N3;
+                }
                 recorded_mask.set(Some(mask));
                 Ok(out)
             })?;
@@ -691,6 +727,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             } else {
                 None
             };
+            self.state.prev_n3 = if (slot_mask & SLOT_NEXT_PREV_N3) != 0 { iter.next() } else { None };
 
             self.state.context = next_context;
             self.state.last_future = future_pyramid.clone();

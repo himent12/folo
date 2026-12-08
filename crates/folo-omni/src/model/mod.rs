@@ -10,9 +10,11 @@ pub mod ops;
 
 use folo_api::OmniModelSummary;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, is_grad_enabled, no_grad};
 use folo_data::Image;
+use folo_gpu::ForwardPlans;
 use folo_nn::Module;
+use folo_vision::decode::make_anchors;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
@@ -71,6 +73,13 @@ pub struct FoloOmniModel {
     pub future_adapter: FuturePyramidAdapter,
     /// 4-level AdaGN + 2-D RoPE Rectified Flow dynamics UNet + optional reward/done head.
     pub dynamics: OmniDynamicsCore,
+    /// Cached GPU [`ForwardPlans`] for single-frame eval detection (`detect_image`).
+    vision_plans: ForwardPlans,
+}
+
+fn each_module_tensor(m: &dyn Module, f: &mut dyn FnMut(&Tensor)) {
+    m.visit_tensors(&mut |_, t, _| f(t));
+    m.visit_children(&mut |_, child| each_module_tensor(child, f));
 }
 
 impl FoloOmniModel {
@@ -99,7 +108,18 @@ impl FoloOmniModel {
             object_prior,
             future_adapter,
             dynamics,
+            vision_plans: ForwardPlans::new(),
         })
+    }
+
+    /// Enable or disable GPU [`ForwardPlans`] caching for single-frame eval detection (`detect_image`).
+    pub fn set_vision_plans_enabled(&self, on: bool) {
+        self.vision_plans.set_enabled(on);
+    }
+
+    /// Number of single-frame GPU `detect_image` calls answered from a cached [`ForwardPlans`] replay.
+    pub fn vision_plan_replays(&self) -> u64 {
+        self.vision_plans.replays()
     }
 
     /// Unified model configuration.
@@ -219,6 +239,51 @@ impl FoloOmniModel {
         self.forward_vision_inner(image_neg1_to_1, Some(prior), false)
     }
 
+    fn forward_vision_eval_planned(&self, x: &Tensor, pixel_hw: [usize; 2]) -> Result<HeadOutputV2> {
+        let [px_h, px_w] = pixel_hw;
+        let o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let has_iou = self.config.iou_head;
+        let dt_tag = match x.dtype() {
+            DType::F16 => 1u64,
+            _ => 0u64,
+        };
+        let plan_key = [o2o as u64, has_iou as u64, dt_tag, px_h as u64, px_w as u64];
+        let list_ext = |f: &mut dyn FnMut(&Tensor)| {
+            each_module_tensor(&self.encoder, f);
+            each_module_tensor(&self.neck, f);
+            each_module_tensor(&self.detect_head, f);
+        };
+        let mut outs = self.vision_plans.run_many::<OmniError>(&plan_key, &[x], &list_ext, |ins| {
+            let pyr = self.encoder.forward(ins[0])?;
+            let neck = self.neck.forward(&pyr)?;
+            let (head, _) = self.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
+            let mut tensors = Vec::with_capacity(if has_iou { 3 } else { 2 });
+            tensors.push(head.box_raw);
+            tensors.push(head.cls_raw);
+            if let Some(iou) = head.iou_raw {
+                tensors.push(iou);
+            }
+            Ok(tensors)
+        })?;
+        let iou_raw = if has_iou { outs.pop() } else { None };
+        let (Some(cls_raw), Some(box_raw)) = (outs.pop(), outs.pop()) else {
+            return Err(OmniError::Invalid(
+                "FoloOmniModel::forward_vision_eval_planned: missing outputs".into(),
+            ));
+        };
+        let strides = self.config.detection_strides();
+        Ok(HeadOutputV2 {
+            box_raw,
+            cls_raw,
+            iou_raw,
+            mode: if o2o { HeadMode::O2o } else { HeadMode::O2m },
+            o2o: None,
+            anchors: make_anchors(px_h as u32, px_w as u32, &strides, 0.5),
+            reg_max: self.config.reg_max,
+            num_classes: self.config.num_classes,
+        })
+    }
+
     fn detect_image_inner(
         &self,
         image: &Image,
@@ -241,7 +306,13 @@ impl FoloOmniModel {
         }
         let _g = no_grad();
         let x = image_to_neg_one_tensor(image, self.device(), self.weight_dtype())?;
-        let (head, _, _) = self.forward_vision_inner(&x, prior, true)?;
+        let head = if prior.is_none() && !x.device().is_cpu() && !is_grad_enabled() {
+            let pixel_hw = self.check_vision_input(&x)?;
+            let x_cast = ops::match_dtype(&x, self.weight_dtype())?;
+            self.forward_vision_eval_planned(&x_cast, pixel_hw)?
+        } else {
+            self.forward_vision_inner(&x, prior, true)?.0
+        };
         let mut batch = head.detections(nms, iou_alpha)?;
         Ok(batch.pop().unwrap_or_default())
     }
@@ -280,6 +351,21 @@ impl FoloOmniModel {
     /// When `context_len >= 2`, encodes `[c_prev, c_last]` together in a single batched pass so
     /// `delta_n3 = n3_last - n3_prev` runs with zero extra GPU dispatch overhead.
     pub fn extract_perception_context(&self, context: &Tensor) -> Result<OmniPerceptionContext> {
+        self.extract_perception_context_with_prev_n3(context, None)
+    }
+
+    /// Extract [`OmniPerceptionContext`] from `context`, reusing a cached `prev_n3` (`[B, neck_c3, H/8, W/8]`)
+    /// from the immediately preceding frame when provided so `encoder + neck` runs on `B` frames
+    /// (`c_last` only) instead of `2 * B` frames (`[c_prev, c_last]`).
+    ///
+    /// Because `FoloOmniModel` uses pure GroupNorm + SiLU (zero BatchNorm), reusing `prev_n3` is
+    /// mathematically identical to encoding `[c_prev, c_last]` together while halving perception
+    /// compute during autoregressive rollouts and GPU MPC planning.
+    pub fn extract_perception_context_with_prev_n3(
+        &self,
+        context: &Tensor,
+        prev_n3: Option<&Tensor>,
+    ) -> Result<OmniPerceptionContext> {
         let c_z = self.config.latent_channels;
         let l = self.config.context_len;
         let expected_cc = c_z * l;
@@ -302,18 +388,33 @@ impl FoloOmniModel {
 
         let ctx_cast = ops::match_dtype(context, self.weight_dtype())?;
         let (neck_last, delta_n3, scene_vec) = if l >= 2 {
-            let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
             let c_last = ctx_cast.narrow(1, c_z * (l - 1), c_z)?;
-            let pair = Tensor::cat(&[c_prev, c_last], 0)?;
-            let pyr_pair = self.encoder.forward(&pair)?;
-            let neck_pair = self.neck.forward(&pyr_pair)?;
-            let n3_prev = neck_pair.n3.narrow(0, 0, b)?;
-            let n3_last = neck_pair.n3.narrow(0, b, b)?;
-            let n4_last = neck_pair.n4.narrow(0, b, b)?;
-            let n5_last = neck_pair.n5.narrow(0, b, b)?;
-            let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
-            let delta_n3 = n3_last.sub(&n3_prev)?;
-            (OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, delta_n3, scene_vec)
+            if let Some(n3_prev) = prev_n3 {
+                let pyr_last = self.encoder.forward(&c_last)?;
+                let neck_last = self.neck.forward(&pyr_last)?;
+                let n3_prev_c = ops::match_dtype(n3_prev, neck_last.n3.dtype())?;
+                if n3_prev_c.dims() != neck_last.n3.dims() {
+                    return Err(OmniError::Invalid(format!(
+                        "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
+                        n3_prev_c.dims(),
+                        neck_last.n3.dims()
+                    )));
+                }
+                let delta_n3 = neck_last.n3.sub(&n3_prev_c)?;
+                (neck_last, delta_n3, pyr_last.scene_vec)
+            } else {
+                let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
+                let pair = Tensor::cat(&[c_prev, c_last], 0)?;
+                let pyr_pair = self.encoder.forward(&pair)?;
+                let neck_pair = self.neck.forward(&pyr_pair)?;
+                let n3_prev = neck_pair.n3.narrow(0, 0, b)?;
+                let n3_last = neck_pair.n3.narrow(0, b, b)?;
+                let n4_last = neck_pair.n4.narrow(0, b, b)?;
+                let n5_last = neck_pair.n5.narrow(0, b, b)?;
+                let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
+                let delta_n3 = n3_last.sub(&n3_prev)?;
+                (OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, delta_n3, scene_vec)
+            }
         } else {
             let pyr = self.encoder.forward(&ctx_cast)?;
             let neck = self.neck.forward(&pyr)?;
@@ -336,6 +437,14 @@ impl FoloOmniModel {
             delta_n3,
             scene_vec,
         })
+    }
+
+    /// Compute the P3 neck feature map `n3` (`[B, neck_c3, H/8, W/8]`) for a single frame/latent
+    /// tensor `[B, C_z, H_op, W_op]` to seed `prev_n3` caches on engine reset.
+    pub(crate) fn encode_frame_n3(&self, frame: &Tensor) -> Result<Tensor> {
+        let x = ops::match_dtype(frame, self.weight_dtype())?;
+        let pyr = self.encoder.forward(&x)?;
+        Ok(self.neck.forward(&pyr)?.n3)
     }
 
     /// Unified velocity-field evaluation with optional cached [`OmniPerceptionContext`] (skipping

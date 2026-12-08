@@ -30,6 +30,8 @@ pub struct BatchedOmniState {
     pub memory: Option<Tensor>,
     /// Optional device-resident batched [`FuturePyramid`] `[B, ...]`.
     pub last_future: Option<FuturePyramid>,
+    /// Optional cached P3 neck feature `n3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`).
+    pub(crate) prev_n3: Option<Tensor>,
     /// Number of parallel trajectories `B >= 1`.
     pub batch_size: usize,
     /// Number of transitions stepped since the last reset.
@@ -73,11 +75,16 @@ impl BatchedOmniState {
             }),
             None => None,
         };
+        let prev_n3 = match &self.prev_n3 {
+            Some(p) => Some(ensure_tight_dense(&p.narrow(0, branch, 1)?)?),
+            None => None,
+        };
         Ok(OmniRolloutState {
             context,
             action_history,
             memory,
             last_future,
+            prev_n3,
             step: self.step,
             seed: self.seed,
             philox_counter: self.philox_counter,
