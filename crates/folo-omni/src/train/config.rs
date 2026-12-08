@@ -60,6 +60,9 @@ const fn default_self_forcing_steps() -> usize {
 const fn default_terminal_oversample() -> usize {
     4
 }
+const fn default_one() -> usize {
+    1
+}
 const fn default_val_every() -> u32 {
     5
 }
@@ -145,6 +148,10 @@ pub struct OmniTrainConfig {
     /// Repeat factor (`1..=64`, default `4`) applied to terminal (`done == 1`) transitions.
     #[serde(default = "default_terminal_oversample")]
     pub terminal_oversample: usize,
+    /// Maximum repeat factor (`1..=16`, default `1` = disabled) applied to training windows
+    /// containing minority-class entity boxes when box sidecars are present (`Joint` mode).
+    #[serde(default = "default_one")]
+    pub rare_class_oversample: usize,
     /// Cache decoded & resized world episodes in RAM (`WorldRamCache` / `CacheMode::Ram`).
     #[serde(default)]
     pub cache_ram: bool,
@@ -205,6 +212,7 @@ impl Default for OmniTrainConfig {
             self_forcing_ramp_epochs: 0,
             context_noise_std: 0.0,
             terminal_oversample: default_terminal_oversample(),
+            rare_class_oversample: default_one(),
             cache_ram: false,
             augment: SequenceAugmentConfig::default(),
             vision_augment: None,
@@ -312,6 +320,13 @@ impl OmniTrainConfig {
                 self.terminal_oversample
             )));
         }
+        const MAX_RARE_CLASS_OVERSAMPLE: usize = 16;
+        if self.rare_class_oversample == 0 || self.rare_class_oversample > MAX_RARE_CLASS_OVERSAMPLE {
+            return Err(OmniError::Invalid(format!(
+                "OmniTrainConfig: rare_class_oversample must be in 1..={MAX_RARE_CLASS_OVERSAMPLE}, got {}",
+                self.rare_class_oversample
+            )));
+        }
         if !self.self_forcing_prob.is_finite() || !(0.0..=1.0).contains(&self.self_forcing_prob) {
             return Err(OmniError::Invalid(format!(
                 "OmniTrainConfig: self_forcing_prob must be finite and in [0.0, 1.0], got {}",
@@ -417,6 +432,9 @@ pub struct OmniEpochReport {
     pub epoch: u32,
     /// Total optimizer steps completed at the end of this epoch.
     pub steps_completed: u64,
+    /// Optimizer step windows skipped during this epoch due to non-finite loss or gradient overflow.
+    #[serde(default)]
+    pub steps_skipped: u64,
     /// Mean training loss breakdown across all samples in this epoch.
     pub train_loss: OmniLossValues,
     /// Optional 1-step world validation PSNR (dB) when world validation ran on this epoch.
@@ -440,6 +458,9 @@ pub struct OmniTrainSummary {
     pub epochs_completed: u32,
     /// Total optimizer steps completed.
     pub steps_completed: u64,
+    /// Total optimizer step windows skipped across this `run` invocation due to non-finite loss or gradient overflow.
+    #[serde(default)]
+    pub steps_skipped: u64,
     /// Mean training loss breakdown of the final completed epoch.
     pub final_train_loss: OmniLossValues,
     /// Best 1-step validation PSNR observed, if world validation ran.
@@ -587,13 +608,14 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
         ));
     }
     if saved.terminal_oversample != cur.terminal_oversample
+        || saved.rare_class_oversample != cur.rare_class_oversample
         || saved.self_forcing_prob.to_bits() != cur.self_forcing_prob.to_bits()
         || saved.self_forcing_ramp_epochs != cur.self_forcing_ramp_epochs
         || saved.self_forcing_steps != cur.self_forcing_steps
         || saved.context_noise_std.to_bits() != cur.context_noise_std.to_bits()
     {
         return Err(OmniError::Invalid(
-            "cannot resume: terminal_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
+            "cannot resume: terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
                 .into(),
         ));
     }

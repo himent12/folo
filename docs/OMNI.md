@@ -204,13 +204,24 @@ Training recipe highlights:
 - **Stability & long-horizon rollouts:** optional `F16` AMP + `GradScaler`, truncated BPTT (`bptt_steps > 1`) through
   `SpatialMemoryCell`, single-step and BPTT Self-Forcing (`self_forcing_prob = 0.2`, `self_forcing_steps`,
   `self_forcing_ramp_epochs`), Diffusion Forcing per-context-frame noise (`context_noise_std`), `terminal_oversample`
-  (default `4`), and `cache_ram` (`WorldRamCache`).
+  (default `4`), `rare_class_oversample` (`1..=16`, default `1` = disabled; CLI `--rare-class-oversample`; applies only
+  to `Split::Train` splits in `Joint` mode and deterministically repeats training windows containing minority-class
+  boxes up to `rare_class_oversample`× based on supervised-frame class counts with zero validation leakage), and
+  `cache_ram` (`WorldRamCache`).
 - **Resuming & weight transfer:** writes `weights/last.folo` (bit-exact CPU resume on epoch-boundary checkpoints for
-  `AdamW` and `MuSgd`; mid-epoch CLI `--steps` stops preserve exact model/optimizer/EMA/step state and start the next
-  epoch shuffle cleanly) and `weights/best.folo` (EMA weights when `use_ema = true`, else live weights).
-  `transfer_from_world_or_vision(model, path)` atomically stages and transfers
-  shape-compatible weights from standalone `folo-world` (`FlowWorldModel` / `LatentFlowWorldModel` into `dynamics.*`)
-  or existing `folo-omni` checkpoints (preferring `ema.*`) with zero partial mutation on failure.
+  `AdamW` and `MuSgd`; mid-epoch CLI `--steps` stops run through `OmniTrainer::run_steps` with identical loader
+  geometry, Self-Forcing prefix, and gradient accumulation, preserving exact model/optimizer/EMA/step state and
+  restarting the unfinished epoch from its first batch) and `weights/best.folo` (EMA weights when `use_ema = true`, else
+  live weights).
+  `transfer_from_world_or_vision(model, path)` transactionally stages, preflight-checks, and transfers
+  shape-compatible weights (preferring `ema.*` when present, rolling back all writes on any error) from:
+  - standalone `folo-vision` detectors (`folo.task = "detect"`, `FoloModel` v1 / `FoloV2Model` v2 — both unfused
+    `Conv2d + BatchNorm2d` / `WsQARepConv3x3` and already-fused `Conv2d` files, validating expected BN and `gamma_id`
+    tensors against `folo.fused`): folds `BatchNorm2d` into effective `Conv2d` weights (`w_eff = w * gamma /
+    sqrt(var + eps)`) and maps shape-compatible backbone/neck convolutions into `encoder.*` and `neck.*` while leaving
+    `GroupNorm`, attention/RoPE, head, bridge, and dynamics layers untouched;
+  - standalone `folo-world` (`FlowWorldModel` / `LatentFlowWorldModel` into `dynamics.*`); or
+  - existing `folo-omni` checkpoints — with zero partial mutation on failure.
 
 ## Inference engines & Object-Aware GPU MPC planning
 

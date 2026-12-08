@@ -108,6 +108,7 @@ fn deterministic_bit_exact_across_worker_counts() {
             seed: 12345,
             prefetch_batches: 2,
             terminal_oversample: 1,
+            rare_class_oversample: 1,
             load_boxes: false,
             cache: CacheMode::None,
         };
@@ -192,6 +193,7 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
         seed: 7,
         prefetch_batches: 2,
         terminal_oversample: 1,
+        rare_class_oversample: 1,
         load_boxes: false,
         cache: CacheMode::None,
     };

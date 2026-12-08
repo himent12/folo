@@ -8,10 +8,11 @@ pub mod batch;
 pub mod checkpoint;
 pub mod config;
 pub mod trainer;
+mod vision_transfer;
 
 pub use checkpoint::{
     OmniCheckpointParts, OmniResumed, TransferReport, inspect_omni_checkpoint, resume_omni_checkpoint,
     save_omni_checkpoint, transfer_from_world_or_vision,
 };
 pub use config::{OmniEpochReport, OmniTrainConfig, OmniTrainSummary};
-pub use trainer::OmniTrainer;
+pub use trainer::{OmniStepBudgetOutcome, OmniTrainer};

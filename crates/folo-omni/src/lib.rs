@@ -54,7 +54,7 @@ pub use objective::{
 pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{
-    OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniTrainConfig, OmniTrainSummary, OmniTrainer,
-    TransferReport, inspect_omni_checkpoint, resume_omni_checkpoint, save_omni_checkpoint,
-    transfer_from_world_or_vision,
+    OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniStepBudgetOutcome, OmniTrainConfig,
+    OmniTrainSummary, OmniTrainer, TransferReport, inspect_omni_checkpoint, resume_omni_checkpoint,
+    save_omni_checkpoint, transfer_from_world_or_vision,
 };
