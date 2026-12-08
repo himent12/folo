@@ -21,7 +21,10 @@ pub mod engine;
 pub mod error;
 pub mod io;
 pub mod model;
+pub mod objective;
 pub mod planner;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod train;
 
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
@@ -43,4 +46,14 @@ pub use model::{
     OmniRewardDoneHead, OmniSppf, OmniVelocityOutput, PerceptionPyramid, PredictiveFusionGate,
     PredictiveFusionLevel,
 };
+pub use objective::{
+    OmniLoss, OmniLossValues, OmniObjective, OmniObjectiveConfig, build_object_weight_map,
+    build_pseudo_saliency_weight_map, combine_frame_boxes, corrupt_target_frames,
+};
 pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
+#[cfg(not(target_arch = "wasm32"))]
+pub use train::{
+    OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniTrainConfig, OmniTrainSummary, OmniTrainer,
+    TransferReport, inspect_omni_checkpoint, resume_omni_checkpoint, save_omni_checkpoint,
+    transfer_from_world_or_vision,
+};

@@ -1,0 +1,59 @@
+//! Integration tests for `folo_omni::objective` and `folo_omni::train`:
+//! - `objective_grad`: Object-Aware flow `grad_check` + object/background ratio, JEPA & temporal
+//!   occlusion gradient checks, pseudo-saliency & corruption determinism, empty-GT zero-NaN safety.
+//! - `convergence`: deterministic CPU Joint convergence, temporal occlusion recovery, `VisionOnly`
+//!   convergence on synthetic shapes, `WorldSelfSupervised` on unboxed world episodes, weight transfer.
+//! - `resume_and_gpu`: bit-exact CPU checkpoint resume (`AdamW` & `MuSgd`, BPTT + memory +
+//!   Self-Forcing + Diffusion Forcing) and GPU F16 AMP `GradScaler` smoke test.
+
+mod convergence;
+mod objective_grad;
+mod resume_and_gpu;
+
+use std::sync::Arc;
+
+use folo_data::world::{WorldDataset, WorldSynthConfig, open_world, write_world_synth};
+use folo_omni::{OmniModelConfig, OmniScale};
+use folo_test_support::TestDir;
+use folo_world::WorldActionConfig;
+
+/// Build a compact 32×32 `TinyTest` [`OmniModelConfig`] matching `arena` (4 classes, 9 actions).
+pub fn tiny_arena_model_cfg(context_len: usize, memory_channels: usize) -> OmniModelConfig {
+    let classes: Vec<String> = folo_data::world::env_entity_classes("arena")
+        .expect("arena classes")
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        classes.len(),
+        context_len,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_class_names(classes)
+    .with_memory_channels(memory_channels)
+}
+
+/// Generate a deterministic tiny `arena` 32×32 world dataset inside `dir` and open its train split.
+pub fn make_arena_world_ds(
+    dir: &TestDir,
+    episodes: usize,
+    max_steps: u32,
+    include_boxes: bool,
+    seed: u64,
+) -> Arc<dyn WorldDataset> {
+    let synth_cfg = WorldSynthConfig {
+        environment: "arena".into(),
+        episodes,
+        val_fraction: 0.0,
+        resolution: [32, 32],
+        max_steps,
+        seed,
+        include_boxes,
+        ..WorldSynthConfig::default()
+    };
+    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena dataset");
+    let loaded = open_world(dir.path()).expect("open synthetic arena dataset");
+    Arc::new(loaded.train)
+}

@@ -1,0 +1,252 @@
+//! Configuration and validation for [`super::OmniObjective`].
+
+use folo_vision::loss::LossConfig;
+use folo_world::FlowObjectiveConfig;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{OmniError, Result};
+
+const fn default_t_zero_prob() -> f32 {
+    0.20
+}
+const fn default_logit_mean() -> f32 {
+    -0.55
+}
+const fn default_logit_std() -> f32 {
+    1.0
+}
+const fn default_context_noise_prob() -> f32 {
+    0.15
+}
+const fn default_max_context_noise() -> f32 {
+    0.10
+}
+const fn default_cfg_drop_prob() -> f32 {
+    0.10
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_l1_loss_weight() -> f32 {
+    0.10
+}
+const fn default_edge_loss_weight() -> f32 {
+    0.20
+}
+const fn default_reward_loss_weight() -> f32 {
+    0.05
+}
+const fn default_done_loss_weight() -> f32 {
+    0.02
+}
+const fn default_done_pos_weight() -> f32 {
+    1.0
+}
+const fn default_shortcut_dt() -> f32 {
+    0.25
+}
+const fn default_shortcut_batch_fraction() -> f32 {
+    0.25
+}
+const fn default_det_loss_weight() -> f32 {
+    0.25
+}
+const fn default_iou_loss_weight() -> f32 {
+    0.25
+}
+const fn default_obj_flow_weight() -> f32 {
+    3.0
+}
+const fn default_obj_mask_feather_px() -> f32 {
+    2.0
+}
+const fn default_future_feat_weight() -> f32 {
+    0.15
+}
+const fn default_future_det_weight() -> f32 {
+    0.25
+}
+const fn default_temporal_corrupt_prob() -> f32 {
+    0.30
+}
+const fn default_temporal_det_weight() -> f32 {
+    0.25
+}
+
+/// Hyperparameters for [`super::OmniObjective`]: Rectified Flow world dynamics, Object-Aware spatial
+/// flow weighting, multi-scale detection (TAL/MAL/VFL/QFL + CIoU/R-PIoU + DFL + IoU quality),
+/// JEPA future feature prediction, anticipatory future detection, and temporal occlusion recovery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OmniObjectiveConfig {
+    /// Probability of sampling exact `t = 0.0` so 1-step and step-0 Euler rollouts are densely supervised.
+    #[serde(default = "default_t_zero_prob")]
+    pub t_zero_prob: f32,
+    /// Mean `mu` of the logit-normal flow-time distribution `u ~ N(mu, sigma^2)`, `t = sigmoid(u)`.
+    #[serde(default = "default_logit_mean", alias = "logit_normal_mean")]
+    pub logit_mean: f32,
+    /// Standard deviation `sigma > 0` of the logit-normal flow-time distribution.
+    #[serde(default = "default_logit_std", alias = "logit_normal_std")]
+    pub logit_std: f32,
+    /// Probability of applying context noise augmentation (`tau ~ U(0, max_context_noise)`) to a sample.
+    #[serde(default = "default_context_noise_prob")]
+    pub context_noise_prob: f32,
+    /// Upper bound `tau_max` in `[0.0, 1.0]` for context noise augmentation.
+    #[serde(default = "default_max_context_noise")]
+    pub max_context_noise: f32,
+    /// Probability of replacing the action with the CFG null token during training (`0.0` disables).
+    #[serde(default = "default_cfg_drop_prob")]
+    pub cfg_drop_prob: f32,
+    /// When `true`, weight the velocity residual by `(1 - t)` so flow MSE operates in clean `x1`-space.
+    #[serde(default = "default_true")]
+    pub x1_loss_weighting: bool,
+    /// Weight multiplying the zero-anchored smooth Charbonnier L1 `x1`-space loss (`0.0` disables).
+    #[serde(default = "default_l1_loss_weight")]
+    pub l1_loss_weight: f32,
+    /// Weight multiplying the spatial-gradient edge-preserving `x1`-space MSE loss (`0.0` disables).
+    #[serde(default = "default_edge_loss_weight")]
+    pub edge_loss_weight: f32,
+    /// When `true`, weight per-sample auxiliary reward & done losses by `(1 - t)`.
+    #[serde(default = "default_true")]
+    pub aux_low_t_weighting: bool,
+    /// Weight multiplying the auxiliary symlog reward MSE loss when reward head & targets are present.
+    #[serde(default = "default_reward_loss_weight")]
+    pub reward_loss_weight: f32,
+    /// Weight multiplying the auxiliary 2-class done cross-entropy loss when done head & targets are present.
+    #[serde(default = "default_done_loss_weight")]
+    pub done_loss_weight: f32,
+    /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`> 0.0`).
+    #[serde(default = "default_done_pos_weight")]
+    pub done_pos_weight: f32,
+    /// Weight multiplying the Rectified-Flow Self-Consistency / Shortcut distillation velocity MSE loss.
+    #[serde(default)]
+    pub shortcut_consistency_weight: f32,
+    /// Half-step size `dt` in `(0.0, 0.5]` used by the two-step detached shortcut teacher integration.
+    #[serde(default = "default_shortcut_dt")]
+    pub shortcut_dt: f32,
+    /// Fraction of each training batch in `(0.0, 1.0]` supervised by shortcut consistency loss.
+    #[serde(default = "default_shortcut_batch_fraction", alias = "shortcut_fraction")]
+    pub shortcut_batch_fraction: f32,
+
+    /// Weight applied to the current-frame object detection loss in `Joint` mode (`>= 0.0`).
+    #[serde(default = "default_det_loss_weight")]
+    pub det_loss_weight: f32,
+    /// Weight applied to the separate geometric IoU quality head loss when `model.config().iou_head` is true.
+    #[serde(default = "default_iou_loss_weight")]
+    pub iou_loss_weight: f32,
+    /// Spatial importance boost `lambda_obj >= 0.0` on object pixels in Object-Aware Rectified Flow.
+    ///
+    /// Mask `W(y, x) = (1 + lambda_obj * M(y, x)) / mean(1 + lambda_obj * M)` normalized per batch so
+    /// mean weight is `1.0` while object pixels receive up to `(1 + lambda_obj)x` gradient focus.
+    #[serde(default = "default_obj_flow_weight")]
+    pub obj_flow_weight: f32,
+    /// Smooth feathering radius in pixels passed to [`folo_data::world::render_object_mask`].
+    #[serde(default = "default_obj_mask_feather_px")]
+    pub obj_mask_feather_px: f32,
+    /// Weight multiplying the low-`t`-weighted `(1 - t)` JEPA future feature pyramid Smooth-L1 loss.
+    #[serde(default = "default_future_feat_weight")]
+    pub future_feat_weight: f32,
+    /// Weight multiplying the low-`t`-weighted `(1 - t)` direct future detection loss on `decode_future_head`.
+    #[serde(default = "default_future_det_weight")]
+    pub future_det_weight: f32,
+    /// Probability in `[0.0, 1.0]` of corrupting target frames `x1` during `TemporalOcclusionTraining`.
+    #[serde(default = "default_temporal_corrupt_prob")]
+    pub temporal_corrupt_prob: f32,
+    /// Weight multiplying the temporal occlusion/recovery detection loss through `PredictiveFusionGate`.
+    #[serde(default = "default_temporal_det_weight")]
+    pub temporal_det_weight: f32,
+    /// Detection loss configuration (TAL/MAL, BCE/VFL/QFL, CIoU/R-PIoU, DFL).
+    #[serde(default)]
+    pub loss_cfg: LossConfig,
+}
+
+impl Default for OmniObjectiveConfig {
+    fn default() -> Self {
+        Self {
+            t_zero_prob: default_t_zero_prob(),
+            logit_mean: default_logit_mean(),
+            logit_std: default_logit_std(),
+            context_noise_prob: default_context_noise_prob(),
+            max_context_noise: default_max_context_noise(),
+            cfg_drop_prob: default_cfg_drop_prob(),
+            x1_loss_weighting: true,
+            l1_loss_weight: default_l1_loss_weight(),
+            edge_loss_weight: default_edge_loss_weight(),
+            aux_low_t_weighting: true,
+            reward_loss_weight: default_reward_loss_weight(),
+            done_loss_weight: default_done_loss_weight(),
+            done_pos_weight: default_done_pos_weight(),
+            shortcut_consistency_weight: 0.0,
+            shortcut_dt: default_shortcut_dt(),
+            shortcut_batch_fraction: default_shortcut_batch_fraction(),
+            det_loss_weight: default_det_loss_weight(),
+            iou_loss_weight: default_iou_loss_weight(),
+            obj_flow_weight: default_obj_flow_weight(),
+            obj_mask_feather_px: default_obj_mask_feather_px(),
+            future_feat_weight: default_future_feat_weight(),
+            future_det_weight: default_future_det_weight(),
+            temporal_corrupt_prob: default_temporal_corrupt_prob(),
+            temporal_det_weight: default_temporal_det_weight(),
+            loss_cfg: LossConfig::default(),
+        }
+    }
+}
+
+impl OmniObjectiveConfig {
+    /// Convert the Rectified Flow subset of this config into a [`FlowObjectiveConfig`].
+    pub fn to_flow_config(&self) -> FlowObjectiveConfig {
+        FlowObjectiveConfig {
+            logit_normal_mean: self.logit_mean,
+            logit_normal_std: self.logit_std,
+            t_zero_prob: self.t_zero_prob,
+            x1_loss_weighting: self.x1_loss_weighting,
+            l1_loss_weight: self.l1_loss_weight,
+            edge_loss_weight: self.edge_loss_weight,
+            context_noise_prob: self.context_noise_prob,
+            max_context_noise: self.max_context_noise,
+            cfg_drop_prob: self.cfg_drop_prob,
+            reward_loss_weight: self.reward_loss_weight,
+            done_loss_weight: self.done_loss_weight,
+            done_pos_weight: self.done_pos_weight,
+            aux_low_t_weighting: self.aux_low_t_weighting,
+            shortcut_consistency_weight: self.shortcut_consistency_weight,
+            shortcut_dt: self.shortcut_dt,
+            shortcut_batch_fraction: self.shortcut_batch_fraction,
+        }
+    }
+
+    /// Validate every probability, scale, weight, and nested [`LossConfig`] parameter.
+    pub fn validate(&self) -> Result<()> {
+        self.to_flow_config().validate()?;
+        if !self.temporal_corrupt_prob.is_finite() || !(0.0..=1.0).contains(&self.temporal_corrupt_prob) {
+            return Err(OmniError::Invalid(format!(
+                "temporal_corrupt_prob must be finite and in [0.0, 1.0], got {}",
+                self.temporal_corrupt_prob
+            )));
+        }
+        for (name, w) in [
+            ("det_loss_weight", self.det_loss_weight),
+            ("iou_loss_weight", self.iou_loss_weight),
+            ("obj_flow_weight", self.obj_flow_weight),
+            ("obj_mask_feather_px", self.obj_mask_feather_px),
+            ("future_feat_weight", self.future_feat_weight),
+            ("future_det_weight", self.future_det_weight),
+            ("temporal_det_weight", self.temporal_det_weight),
+            ("loss_cfg.box_gain", self.loss_cfg.box_gain),
+            ("loss_cfg.cls_gain", self.loss_cfg.cls_gain),
+            ("loss_cfg.dfl_gain", self.loss_cfg.dfl_gain),
+        ] {
+            if !w.is_finite() || w < 0.0 {
+                return Err(OmniError::Invalid(format!("{name} must be finite and >= 0.0, got {w}")));
+            }
+        }
+        if self.loss_cfg.reg_max < 2 {
+            return Err(OmniError::Invalid(format!(
+                "loss_cfg.reg_max must be >= 2, got {}",
+                self.loss_cfg.reg_max
+            )));
+        }
+        self.loss_cfg.validate_params().map_err(OmniError::Invalid)?;
+        Ok(())
+    }
+}
