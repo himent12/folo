@@ -1,0 +1,17 @@
+//! Unified Vision-World training loop, configuration, checkpointing, and transfer utilities
+//! ([`OmniTrainConfig`], [`OmniTrainer`], [`transfer_from_world_or_vision`]).
+//!
+//! Native-only (`#[cfg(not(target_arch = "wasm32"))]`) because training uses multi-threaded data
+//! loaders, filesystem checkpointing, and wall-clock timing.
+
+pub mod batch;
+pub mod checkpoint;
+pub mod config;
+pub mod trainer;
+
+pub use checkpoint::{
+    OmniCheckpointParts, OmniResumed, TransferReport, inspect_omni_checkpoint, resume_omni_checkpoint,
+    save_omni_checkpoint, transfer_from_world_or_vision,
+};
+pub use config::{OmniEpochReport, OmniTrainConfig, OmniTrainSummary};
+pub use trainer::OmniTrainer;

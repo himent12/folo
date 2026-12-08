@@ -1,0 +1,388 @@
+//! Gradient checks, Object-Aware spatial gradient ratio verification, pseudo-saliency masks,
+//! temporal frame corruption determinism, empty-GT zero-NaN safety, and config validation tests.
+
+use folo_core::rng::Rng;
+use folo_core::testing::{GradCheck, grad_check_with};
+use folo_core::{Device, Tensor, no_grad};
+use folo_data::world::FrameBox;
+use folo_nn::Module;
+use folo_omni::{
+    FoloOmniModel, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
+    build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes, corrupt_target_frames,
+};
+use folo_world::WorldActionConfig;
+
+use crate::tiny_arena_model_cfg;
+
+fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
+    let mut rng = Rng::seed(seed);
+    let _ng = no_grad();
+    for (name, p) in model.named_parameters() {
+        if name.contains("out_conv.") || name.contains("spatial_proj.") || name.contains("cond_fc2.") {
+            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn object_aware_flow_loss_grad_check_and_object_vs_background_ratio() {
+    let b = 2usize;
+    let (h, w) = (32usize, 32usize);
+    let lambda_obj = 3.0f32;
+
+    // Place a centered box covering pixels [12..20, 12..20] in normalized [0, 1] coords.
+    let box_center = FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 };
+    let boxes = vec![vec![box_center], vec![box_center]];
+    let weight_map = build_object_weight_map(&boxes, h, w, 0.0, lambda_obj, Device::Cpu).unwrap();
+    assert_eq!(weight_map.dims(), [b, 1, h, w]);
+
+    // 1. Verify exact mean == 1.0 and exact (1 + lambda_obj) object/background weight ratio.
+    let w_vals = weight_map.to_vec::<f32>().unwrap();
+    let mean_w: f64 = w_vals.iter().map(|&v| v as f64).sum::<f64>() / (w_vals.len() as f64);
+    assert!((mean_w - 1.0).abs() < 1e-5, "weight map mean must be 1.0, got {mean_w}");
+    let bg_w = w_vals[0]; // pixel (0, 0) outside box
+    let obj_w = w_vals[16 * w + 16]; // pixel (16, 16) inside box
+    let ratio = obj_w / bg_w;
+    assert!(
+        (ratio - (1.0 + lambda_obj)).abs() < 1e-4,
+        "expected object/bg weight ratio {}, got {ratio}",
+        1.0 + lambda_obj
+    );
+
+    // 2. Directly verify masked object pixels receive ~(1 + lambda_obj)x gradient magnitude
+    //    compared to unmasked background pixels for identical residuals.
+    let target = Tensor::zeros([b, 3, h, w]);
+    let pred_init = Tensor::full([b, 3, h, w], 0.5);
+    let pred_leaf = pred_init.detach().requires_grad_();
+    let diff = pred_leaf.sub(&target).unwrap();
+    let mse = diff.square().unwrap().mul(&weight_map).unwrap().mean_all().unwrap();
+    let charb = diff
+        .square()
+        .unwrap()
+        .add_scalar(1e-4)
+        .unwrap()
+        .sqrt()
+        .unwrap()
+        .sub_scalar(1e-2)
+        .unwrap()
+        .mul(&weight_map)
+        .unwrap()
+        .mean_all()
+        .unwrap();
+    let loss = mse.add(&charb.mul_scalar(0.10).unwrap()).unwrap();
+    let grads = loss.backward().unwrap();
+    let g_vals = grads.get(&pred_leaf).unwrap().to_vec::<f32>().unwrap();
+    let g_bg = g_vals[0].abs();
+    let g_obj = g_vals[16 * w + 16].abs();
+    assert!(g_obj > g_bg * 3.5, "object pixel grad ({g_obj}) must be ~4x background grad ({g_bg})");
+    assert!(
+        ((g_obj / g_bg) - (1.0 + lambda_obj)).abs() < 1e-3,
+        "expected exact gradient ratio {}, got {}",
+        1.0 + lambda_obj,
+        g_obj / g_bg
+    );
+
+    // 3. Finite-difference grad_check of the full weighted flow loss (MSE + Charbonnier + edge).
+    let mut rng = Rng::seed(101);
+    let pred_rand = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng);
+    let tgt_rand = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng);
+    let w_small = build_object_weight_map(&[vec![box_center]], 16, 16, 2.0, lambda_obj, Device::Cpu).unwrap();
+    grad_check_with(
+        |xs| {
+            let err = xs[0].sub(&tgt_rand)?;
+            let l_mse = err.square()?.mul(&w_small)?.mean_all()?;
+            let l_l1 = err.square()?.add_scalar(1e-4)?.sqrt()?.sub_scalar(1e-2)?.mul(&w_small)?.mean_all()?;
+            let dx = err.narrow(3, 1, 15)?.sub(&err.narrow(3, 0, 15)?)?;
+            let wx = w_small.narrow(3, 1, 15)?.add(&w_small.narrow(3, 0, 15)?)?.mul_scalar(0.5)?;
+            let dy = err.narrow(2, 1, 15)?.sub(&err.narrow(2, 0, 15)?)?;
+            let wy = w_small.narrow(2, 1, 15)?.add(&w_small.narrow(2, 0, 15)?)?.mul_scalar(0.5)?;
+            let l_edge = dx
+                .square()?
+                .mul(&wx)?
+                .mean_all()?
+                .add(&dy.square()?.mul(&wy)?.mean_all()?)?
+                .mul_scalar(0.5)?;
+            l_mse.add(&l_l1.mul_scalar(0.10)?)?.add(&l_edge.mul_scalar(0.20)?)
+        },
+        std::slice::from_ref(&pred_rand),
+        &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 20, seed: 42 },
+    )
+    .unwrap();
+
+    // 4. End-to-end OmniObjective flow-only grad check w.r.t. model's `dynamics.out_conv.weight`.
+    let mcfg = tiny_arena_model_cfg(2, 0).with_reward_done(false);
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(7)).unwrap();
+    perturb_zero_inits(&model, 8);
+    let obj = OmniObjective::new(OmniObjectiveConfig {
+        t_zero_prob: 1.0,
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        det_loss_weight: 0.0,
+        future_feat_weight: 0.0,
+        future_det_weight: 0.0,
+        temporal_det_weight: 0.0,
+        obj_flow_weight: 3.0,
+        ..OmniObjectiveConfig::default()
+    })
+    .unwrap();
+    let x1 = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng);
+    let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng);
+    let act = Tensor::from_vec(vec![2u32, 3u32], [1, 2]).unwrap();
+    let cur_boxes = vec![vec![box_center]];
+    let next_boxes = vec![vec![box_center]];
+    let (ol, _) = obj
+        .compute_joint_step(
+            &model,
+            None,
+            &x1,
+            &ctx,
+            &act,
+            None,
+            None,
+            Some(&cur_boxes),
+            Some(&next_boxes),
+            None,
+            &mut Rng::seed(99),
+        )
+        .unwrap();
+    assert!(ol.is_finite());
+    assert!(ol.flow > 0.0);
+    let grads = ol.total.backward().unwrap();
+    let out_w =
+        model.named_parameters().into_iter().find(|(n, _)| n == "dynamics.out_conv.weight").unwrap().1;
+    let gw = grads.get(&out_w).expect("grad on dynamics.out_conv.weight").to_vec::<f32>().unwrap();
+    assert!(gw.iter().all(|v| v.is_finite()) && gw.iter().any(|v| v.abs() > 1e-6));
+}
+
+#[test]
+fn future_consistency_and_temporal_occlusion_grad_check() {
+    let mcfg = tiny_arena_model_cfg(2, 0).with_reward_done(true).with_iou_head(true);
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(11)).unwrap();
+    perturb_zero_inits(&model, 12);
+
+    let obj = OmniObjective::new(OmniObjectiveConfig {
+        t_zero_prob: 1.0,
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        det_loss_weight: 0.25,
+        iou_loss_weight: 0.25,
+        future_feat_weight: 0.5,
+        future_det_weight: 0.5,
+        temporal_corrupt_prob: 1.0,
+        temporal_det_weight: 0.5,
+        ..OmniObjectiveConfig::default()
+    })
+    .unwrap();
+
+    let mut rng = Rng::seed(13);
+    let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let act = Tensor::from_vec(vec![1u32, 2, 3, 4], [2, 2]).unwrap();
+    let rew = Tensor::from_vec(vec![0.5f32, -0.25], [2]).unwrap();
+    let done = Tensor::from_vec(vec![0u8, 1], [2]).unwrap();
+    let boxes = vec![
+        vec![FrameBox { class_id: 0, cx: 0.4, cy: 0.4, w: 0.25, h: 0.25 }],
+        vec![FrameBox { class_id: 2, cx: 0.65, cy: 0.55, w: 0.25, h: 0.25 }],
+    ];
+
+    let (loss, _) = obj
+        .compute_joint_step(
+            &model,
+            None,
+            &x1,
+            &ctx,
+            &act,
+            Some(&rew),
+            Some(&done),
+            Some(&boxes),
+            Some(&boxes),
+            None,
+            &mut Rng::seed(55),
+        )
+        .unwrap();
+    assert!(loss.is_finite(), "non-finite loss: {loss:?}");
+    assert!(loss.flow > 0.0);
+    assert!(loss.det > 0.0);
+    assert!(loss.future_feat > 0.0);
+    assert!(loss.future_det > 0.0);
+    assert!(loss.temporal_det > 0.0);
+    assert!(loss.reward > 0.0);
+    assert!(loss.done > 0.0);
+
+    let grads = loss.total.backward().unwrap();
+    let named = model.named_parameters();
+    for target_name in [
+        "future_adapter.proj3.conv.weight",
+        "future_adapter.down4.conv.weight",
+        "future_adapter.down5.conv.weight",
+        "predictive_gate.p3.gamma",
+        "predictive_gate.p4.gamma",
+        "predictive_gate.p5.gamma",
+        "detect_head.box.p3.iou_out.weight",
+    ] {
+        let p =
+            named.iter().find(|(n, _)| n == target_name).unwrap_or_else(|| panic!("missing {target_name}"));
+        let g = grads
+            .get(&p.1)
+            .unwrap_or_else(|| panic!("no gradient for {target_name}"))
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(g.iter().all(|v| v.is_finite()), "non-finite grad for {target_name}");
+        let min_grad = if target_name.contains("iou_out") { 1e-12 } else { 1e-7 };
+        assert!(
+            g.iter().any(|v| v.abs() > min_grad),
+            "expected non-zero gradient on {target_name}, got max {}",
+            g.iter().map(|v| v.abs()).fold(0.0f32, f32::max)
+        );
+    }
+
+    // Direct finite-difference gradient check on PredictiveFusionGate::p3 (with non-zero gamma)
+    // AND FuturePyramidAdapter::forward!
+    let gate = model.predictive_gate.as_ref().expect("predictive_gate");
+    {
+        let _ng = no_grad();
+        gate.p3.gamma.copy_from(&Tensor::randn(gate.p3.gamma.dims(), 0.0, 0.3, &mut rng)).unwrap();
+    }
+    let n3 = Tensor::randn([1, 48, 4, 4], 0.0, 0.5, &mut rng);
+    let f3 = Tensor::randn([1, 48, 4, 4], 0.0, 0.5, &mut rng);
+    grad_check_with(
+        |xs| {
+            let n_in = &xs[0];
+            let f_in = &xs[1];
+            let fused = gate.p3.forward(n_in, f_in).unwrap();
+            fused.square()?.mean_all()
+        },
+        &[n3.clone(), f3.clone()],
+        &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 16, seed: 77 },
+    )
+    .unwrap();
+
+    // Finite-difference check on FuturePyramidAdapter::forward.
+    let d3 = Tensor::randn([1, 64, 4, 4], 0.0, 0.4, &mut rng);
+    let cond = Tensor::randn([1, 64], 0.0, 0.4, &mut rng);
+    grad_check_with(
+        |xs| {
+            let fp = model.future_adapter.forward(&xs[0], &xs[1]).unwrap();
+            let l3 = fp.f3.square()?.mean_all()?;
+            let l4 = fp.f4.square()?.mean_all()?;
+            let l5 = fp.f5.square()?.mean_all()?;
+            l3.add(&l4)?.add(&l5)
+        },
+        &[d3, cond],
+        &GradCheck { eps: 1e-3, atol: 3e-3, rtol: 3e-2, max_checks: 16, seed: 78 },
+    )
+    .unwrap();
+}
+
+#[test]
+fn pseudo_saliency_weight_map_corrupt_determinism_and_empty_gt_safety() {
+    // 1. Pseudo-saliency weight map: mean == 1.0, peak boosted ~(1 + lambda), detached.
+    let mut s3_data = vec![0.0f32; 2 * 4 * 4];
+    s3_data[5] = 1.0; // class 0 at (1, 1)
+    let s3 = Tensor::from_vec(s3_data, [1, 2, 4, 4]).unwrap().requires_grad_();
+    let w_pseudo = build_pseudo_saliency_weight_map(&s3, [32, 32], 3.0).unwrap();
+    assert_eq!(w_pseudo.dims(), [1, 1, 32, 32]);
+    assert!(!w_pseudo.requires_grad(), "pseudo saliency weight map must be detached");
+    let vals = w_pseudo.to_vec::<f32>().unwrap();
+    let mean: f64 = vals.iter().map(|&v| v as f64).sum::<f64>() / vals.len() as f64;
+    assert!((mean - 1.0).abs() < 1e-5, "mean must be 1.0, got {mean}");
+    let bg = vals[0];
+    let peak = vals[10 * 32 + 10]; // inside upsampled (1, 1) -> [8..16, 8..16]
+    assert!(((peak / bg) - 4.0).abs() < 1e-4, "expected 4.0x saliency boost, got {}", peak / bg);
+
+    // 2. Deterministic frame corruption & non-mutation.
+    let mut rng = Rng::seed(202);
+    let x1 = Tensor::randn([6, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let orig_bits: Vec<u32> = x1.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+
+    let (same, did0) = corrupt_target_frames(&x1, 0.0, &mut Rng::seed(1)).unwrap();
+    assert!(!did0);
+    assert_eq!(same.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(), orig_bits);
+
+    let (c_a, did_a) = corrupt_target_frames(&x1, 1.0, &mut Rng::seed(42)).unwrap();
+    let (c_b, did_b) = corrupt_target_frames(&x1, 1.0, &mut Rng::seed(42)).unwrap();
+    assert!(did_a && did_b);
+    assert_eq!(
+        c_a.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        c_b.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        "corrupt_target_frames must be bit-deterministic"
+    );
+    // Original x1 must be untouched!
+    assert_eq!(x1.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(), orig_bits);
+
+    // 3. Empty GT boxes in Joint & VisionOnly must never produce NaN!
+    let mcfg = tiny_arena_model_cfg(2, 0);
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(31)).unwrap();
+    let obj = OmniObjective::new(OmniObjectiveConfig {
+        t_zero_prob: 1.0,
+        temporal_corrupt_prob: 0.5,
+        ..OmniObjectiveConfig::default()
+    })
+    .unwrap();
+    let x_small = Tensor::randn([2, 3, 32, 32], 0.0, 0.3, &mut rng);
+    let ctx_small = Tensor::randn([2, 6, 32, 32], 0.0, 0.3, &mut rng);
+    let act_small = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
+    let empty_boxes: Vec<Vec<FrameBox>> = vec![vec![], vec![]];
+
+    let (joint_empty, _) = obj
+        .compute_joint_step(
+            &model,
+            None,
+            &x_small,
+            &ctx_small,
+            &act_small,
+            None,
+            None,
+            Some(&empty_boxes),
+            Some(&empty_boxes),
+            None,
+            &mut Rng::seed(32),
+        )
+        .unwrap();
+    assert!(joint_empty.is_finite(), "empty-GT joint loss must be finite: {joint_empty:?}");
+    let _g1 = joint_empty.total.backward().unwrap();
+
+    let vis_empty = obj.compute_vision_only_step(&model, &x_small, &[]).unwrap();
+    assert!(vis_empty.is_finite(), "empty-GT vision-only loss must be finite: {vis_empty:?}");
+    let _g2 = vis_empty.total.backward().unwrap();
+
+    // 4. combine_frame_boxes validation.
+    let combined = combine_frame_boxes(Some(&empty_boxes), Some(&empty_boxes), 2).unwrap();
+    assert_eq!(combined.len(), 2);
+    assert!(combine_frame_boxes(Some(&empty_boxes), None, 3).is_err());
+}
+
+#[test]
+fn objective_and_train_config_validation() {
+    let ocfg = OmniObjectiveConfig::default();
+    ocfg.validate().unwrap();
+    let json = serde_json::to_string(&ocfg).unwrap();
+    let back: OmniObjectiveConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, ocfg);
+
+    let mut bad_obj = ocfg.clone();
+    bad_obj.obj_flow_weight = -1.0;
+    assert!(bad_obj.validate().is_err());
+
+    let mut bad_prob = ocfg;
+    bad_prob.temporal_corrupt_prob = 1.5;
+    assert!(bad_prob.validate().is_err());
+
+    let mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        4,
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    );
+    let tcfg = OmniTrainConfig::default();
+    tcfg.validate(&mcfg).unwrap();
+    let tjson = serde_json::to_string(&tcfg).unwrap();
+    let tback: OmniTrainConfig = serde_json::from_str(&tjson).unwrap();
+    assert_eq!(tback.epochs, tcfg.epochs);
+    assert_eq!(tback.mode, tcfg.mode);
+
+    let mut bad_train = tcfg;
+    bad_train.self_forcing_steps = 5; // > context_len = 2
+    assert!(bad_train.validate(&mcfg).is_err());
+}

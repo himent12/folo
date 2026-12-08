@@ -1,0 +1,387 @@
+//! Full resumable `.folo` (`folo.task = "omni"`) checkpoint IO and partial transfer/upgrade
+//! loading from standalone `folo-world` or `folo-vision` / `folo-omni` checkpoints.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use folo_core::no_grad;
+use folo_core::rng::Rng;
+use folo_data::Dataset;
+use folo_data::world::{ActionSpace, WorldDataset};
+use folo_nn::amp::GradScaler;
+use folo_nn::io::{
+    BestState, CheckpointParts, FileKind, FileMetadata, FoloFile, Resumed, RngState, save_checkpoint_any,
+};
+use folo_nn::optim::Optimizer;
+use folo_nn::{EmaState, LrSchedule, Module};
+
+use super::config::{OmniTrainConfig, validate_resume_config_compat};
+use super::trainer::OmniTrainer;
+use crate::error::{OmniError, Result};
+use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights};
+use crate::model::FoloOmniModel;
+
+/// Everything needed to write a full resumable `folo.task = "omni"` training checkpoint.
+pub struct OmniCheckpointParts<'a> {
+    /// Live training model.
+    pub model: &'a FoloOmniModel,
+    /// Model metadata stored in `folo.config`.
+    pub meta: &'a OmniWeightsMeta,
+    /// Optional EMA shadow model.
+    pub ema: Option<&'a dyn EmaState>,
+    /// Active optimizer (`AdamW` or `MuSgd`).
+    pub optimizer: &'a dyn Optimizer,
+    /// Active LR schedule.
+    pub schedule: &'a LrSchedule,
+    /// Optional AMP gradient scaler (`folo.amp`).
+    pub scaler: Option<&'a GradScaler>,
+    /// Deterministic RNG streams (`folo.rng`).
+    pub rng: &'a RngState,
+    /// Completed epochs (`folo.epoch`).
+    pub epoch: u64,
+    /// Best-epoch tracking (`folo.best`).
+    pub best: BestState,
+    /// Whether `best.fitness` came from validation (`true`) rather than negative train loss (`false`).
+    pub best_from_val: bool,
+    /// Serialised training config (`folo.train`).
+    pub train_config: &'a serde_json::Value,
+    /// Optional latest metrics (`folo.metrics`).
+    pub metrics: Option<serde_json::Value>,
+}
+
+/// Restored training state returned by [`resume_omni_checkpoint`].
+pub struct OmniResumed {
+    /// Parsed [`OmniWeightsMeta`] from `folo.config`.
+    pub meta: OmniWeightsMeta,
+    /// Core resumed state (schedule, RNG streams, epoch, best, train config, load report).
+    pub resumed: Resumed,
+    /// Optional restored [`GradScaler`] if `folo.amp` was present in the checkpoint.
+    pub scaler: Option<GradScaler>,
+    /// Saved provenance of `resumed.best.fitness`.
+    pub best_from_val: Option<bool>,
+}
+
+/// Write a full resumable `folo.task = "omni"` checkpoint (`folo.kind = "checkpoint"`) atomically.
+pub fn save_omni_checkpoint(path: impl AsRef<Path>, parts: &OmniCheckpointParts<'_>) -> Result<()> {
+    parts.meta.validate()?;
+    if !parts.meta.model.same_architecture(parts.model.config()) {
+        return Err(OmniError::Invalid(
+            "save_omni_checkpoint: OmniWeightsMeta model config does not match actual FoloOmniModel".into(),
+        ));
+    }
+    let mut cm = parts.meta.to_custom_metadata(FileKind::Checkpoint, parts.metrics.clone())?;
+    if let Some(scaler) = parts.scaler {
+        cm.extra.insert("folo.amp".into(), scaler.to_json());
+    }
+    cm.extra
+        .insert("folo.omni.best_from_val".into(), if parts.best_from_val { "true" } else { "false" }.into());
+    let nn_parts = CheckpointParts {
+        model: parts.model,
+        ema: parts.ema,
+        optimizer: parts.optimizer,
+        schedule: parts.schedule,
+        rng: parts.rng,
+        epoch: parts.epoch,
+        best: parts.best,
+        train_config: parts.train_config,
+    };
+    save_checkpoint_any(path, &FileMetadata::from(cm), &nn_parts)?;
+    Ok(())
+}
+
+/// Inspect both [`OmniWeightsMeta`] and the embedded [`OmniTrainConfig`] from a saved omni checkpoint
+/// without allocating model or optimizer tensors.
+pub fn inspect_omni_checkpoint(path: impl AsRef<Path>) -> Result<(OmniWeightsMeta, OmniTrainConfig)> {
+    let file = FoloFile::open(path)?;
+    if file.task() != omni_task_kind() {
+        return Err(OmniError::Invalid(format!(
+            "expected omni checkpoint (folo.task = `{OMNI_TASK}`), found `{}`",
+            file.task()
+        )));
+    }
+    let cm = file
+        .as_custom_metadata()
+        .ok_or_else(|| OmniError::Invalid("omni checkpoint is missing CustomMetadata".into()))?;
+    let meta: OmniWeightsMeta = cm.parse_config()?;
+    meta.validate()?;
+    let ckpt = file
+        .checkpoint()
+        .ok_or_else(|| OmniError::Invalid("omni file is weights-only (not a checkpoint)".into()))?;
+    let train_cfg: OmniTrainConfig = serde_json::from_value(ckpt.train.clone())
+        .map_err(|e| OmniError::Invalid(format!("invalid `folo.train` config in omni checkpoint: {e}")))?;
+    Ok((meta, train_cfg))
+}
+
+/// Open an omni checkpoint and restore `model`, `optimizer`, optional `ema`, `schedule`, `rng`, and
+/// optional `GradScaler` in place for bit-exact continuation.
+pub fn resume_omni_checkpoint(
+    path: impl AsRef<Path>,
+    model: &FoloOmniModel,
+    optimizer: &mut dyn Optimizer,
+    ema: Option<&mut dyn EmaState>,
+) -> Result<OmniResumed> {
+    let file = FoloFile::open(path)?;
+    if file.task() != omni_task_kind() {
+        return Err(OmniError::Invalid(format!(
+            "expected omni checkpoint (folo.task = `{OMNI_TASK}`), found `{}`",
+            file.task()
+        )));
+    }
+    let cm = file
+        .as_custom_metadata()
+        .ok_or_else(|| OmniError::Invalid("omni checkpoint is missing CustomMetadata".into()))?;
+    let meta: OmniWeightsMeta = cm.parse_config()?;
+    meta.validate()?;
+    if !meta.model.same_architecture(model.config()) {
+        return Err(OmniError::Invalid(format!(
+            "checkpoint model config {:?} does not match target model config {:?}",
+            meta.model,
+            model.config()
+        )));
+    }
+    let scaler = cm.extra.get("folo.amp").map(|s| GradScaler::from_json(s)).transpose()?;
+    let best_from_val = match cm.extra.get("folo.omni.best_from_val").map(String::as_str) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(other) => {
+            return Err(OmniError::Invalid(format!(
+                "invalid folo.omni.best_from_val metadata value {other:?}"
+            )));
+        }
+        None => None,
+    };
+    let resumed = file.resume(model, optimizer, ema)?;
+    Ok(OmniResumed { meta, resumed, scaler, best_from_val })
+}
+
+/// Summary of a partial transfer/upgrade weight load into [`FoloOmniModel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferReport {
+    /// Source `.folo` file task (`"world"`, `"detect"`, `"omni"`, ...).
+    pub source_task: String,
+    /// Number of destination tensors copied from the source checkpoint.
+    pub loaded: usize,
+    /// Destination tensor names copied from the source checkpoint.
+    pub loaded_names: Vec<String>,
+    /// Destination tensor names skipped (absent or shape mismatch).
+    pub skipped_names: Vec<String>,
+}
+
+/// Transfer shape-compatible weights from a standalone `folo-world`, `folo-vision`, or `folo-omni`
+/// `.folo` weights/checkpoint file into `model`.
+///
+/// Prefers `ema.*` tensors when present in a checkpoint, matches exact names first (for `omni -> omni`
+/// upgrades with changed `num_classes`, `action`, or `memory_channels`), and automatically maps
+/// `folo-world` `FlowWorldModel` keys (`in_conv`, `cond_embed`, `down.*`, `mid.*`, `up.*`, `out_*`)
+/// into `model.dynamics.*`.
+pub fn transfer_from_world_or_vision(
+    model: &FoloOmniModel,
+    path: impl AsRef<Path>,
+) -> Result<TransferReport> {
+    let file = FoloFile::open(path)?;
+    let source_task = file.task().to_string();
+    let mut loaded_names = Vec::new();
+    let mut skipped_names = Vec::new();
+
+    let _ng = no_grad();
+    for nt in model.named_tensors() {
+        let dst_shape = nt.tensor.dims();
+        let mut candidates = vec![format!("ema.{}", nt.name), nt.name.clone()];
+        if let Some(stripped) = nt.name.strip_prefix("dynamics.") {
+            candidates.push(format!("ema.{stripped}"));
+            candidates.push(stripped.to_string());
+        }
+
+        let matched = candidates
+            .into_iter()
+            .find(|cand| file.info(cand).is_some_and(|info| info.shape.as_slice() == dst_shape));
+
+        if let Some(src_name) = matched {
+            let mut src = file.tensor(&src_name)?;
+            if src.dtype() != nt.tensor.dtype() {
+                src = src.to_dtype(nt.tensor.dtype())?;
+            }
+            if src.device() != nt.tensor.device() {
+                src = src.to_device(nt.tensor.device())?;
+            }
+            nt.tensor.copy_from(&src)?;
+            loaded_names.push(nt.name);
+        } else {
+            skipped_names.push(nt.name);
+        }
+    }
+
+    let loaded = loaded_names.len();
+    Ok(TransferReport { source_task, loaded, loaded_names, skipped_names })
+}
+
+impl OmniTrainer {
+    /// Resume a saved `Joint` or `WorldSelfSupervised` checkpoint bit-exactly on CPU using the
+    /// [`OmniTrainConfig`] embedded inside the checkpoint.
+    pub fn resume(
+        checkpoint_path: impl AsRef<Path>,
+        train_ds: Arc<dyn WorldDataset>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+        run_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let (_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
+        Self::resume_with_config(checkpoint_path, saved_cfg, train_ds, val_ds, run_dir)
+    }
+
+    /// Resume a saved `Joint` or `WorldSelfSupervised` checkpoint with an explicit [`OmniTrainConfig`]
+    /// (allowing runtime overrides such as extending `epochs`, switching `device`, `val_every`,
+    /// `loader_workers`, or `cache_ram` while validating all trajectory-defining settings match).
+    pub fn resume_with_config(
+        checkpoint_path: impl AsRef<Path>,
+        cfg: OmniTrainConfig,
+        train_ds: Arc<dyn WorldDataset>,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+        run_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let (ckpt_meta, _saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
+        let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
+        let train_space = train_ds.action_space().clone();
+        let mut trainer = Self::new_world(model, train_ds, val_ds, cfg, run_dir)?;
+        trainer.restore_from_checkpoint(&checkpoint_path, Some(&train_space))?;
+        Ok(trainer)
+    }
+
+    /// Resume a saved `VisionOnly` checkpoint bit-exactly on CPU.
+    pub fn resume_vision(
+        checkpoint_path: impl AsRef<Path>,
+        train_ds: Arc<dyn Dataset>,
+        val_ds: Option<Arc<dyn Dataset>>,
+        run_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let (ckpt_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
+        let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
+        let mut trainer = Self::new_vision(model, train_ds, val_ds, saved_cfg, run_dir)?;
+        trainer.restore_from_checkpoint(&checkpoint_path, None)?;
+        Ok(trainer)
+    }
+
+    fn restore_from_checkpoint(
+        &mut self,
+        ckpt_path: impl AsRef<Path>,
+        train_space: Option<&ActionSpace>,
+    ) -> Result<()> {
+        let ema_ref: Option<&mut dyn EmaState> = match self.ema.as_mut() {
+            Some(e) => Some(e),
+            None => None,
+        };
+        let resumed = resume_omni_checkpoint(&ckpt_path, &self.model, self.optimizer.as_mut(), ema_ref)?;
+
+        let saved_cfg: OmniTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
+            .map_err(|e| OmniError::Invalid(format!("checkpoint folo.train config is invalid: {e}")))?;
+        validate_resume_config_compat(&saved_cfg, &self.cfg)?;
+
+        if let (Some(saved_space), Some(cur_space)) = (&resumed.meta.action_space, train_space)
+            && saved_space != cur_space
+        {
+            return Err(OmniError::Invalid(format!(
+                "cannot resume: dataset action space {cur_space:?} does not match checkpoint action space {saved_space:?}"
+            )));
+        }
+
+        let want_sched = self.schedule.contract();
+        let got_sched = resumed.resumed.schedule.contract();
+        if want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind {
+            return Err(OmniError::Invalid(format!(
+                "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
+                got_sched.epochs,
+                got_sched.steps_per_epoch,
+                got_sched.kind,
+                want_sched.epochs,
+                want_sched.steps_per_epoch,
+                want_sched.kind
+            )));
+        }
+        if want_sched.epochs < got_sched.epochs {
+            return Err(OmniError::Invalid(format!(
+                "cannot resume: requested epochs ({}) < checkpoint epochs ({})",
+                want_sched.epochs, got_sched.epochs
+            )));
+        }
+
+        match (self.cfg.amp, resumed.scaler) {
+            (true, Some(sc)) => self.scaler = Some(sc),
+            (true, None) => {
+                return Err(OmniError::Invalid(
+                    "checkpoint was saved with amp=true but is missing folo.amp scaler state".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(OmniError::Invalid(
+                    "checkpoint contains folo.amp scaler state and cannot be resumed with amp=false".into(),
+                ));
+            }
+            (false, None) => self.scaler = None,
+        }
+        if !resumed.resumed.rng.streams.contains_key("omni") {
+            return Err(OmniError::Invalid("checkpoint folo.rng is missing required `omni` stream".into()));
+        }
+
+        self.schedule = if want_sched.epochs > got_sched.epochs {
+            let mut extended = got_sched.clone();
+            extended.epochs = want_sched.epochs;
+            LrSchedule::from_contract(extended)?
+        } else {
+            resumed.resumed.schedule
+        };
+        self.meta = resumed.meta;
+        self.meta.default_solver = self.cfg.sample.solver;
+        self.meta.default_denoise_steps = self.cfg.sample.num_steps;
+        self.rng = resumed.resumed.rng;
+        self.start_epoch = resumed.resumed.epoch as u32;
+        self.best = resumed.resumed.best;
+        self.best_from_val = resumed.best_from_val.unwrap_or(false);
+
+        if let Some(ref run_dir) = self.run_dir {
+            let dst_best = run_dir.join("weights").join("best.folo");
+            if !dst_best.exists()
+                && let Some(src_best) = ckpt_path.as_ref().parent().map(|p| p.join("best.folo"))
+                && src_best.is_file()
+            {
+                if let Some(parent) = dst_best.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&src_best, &dst_best)?;
+            }
+        }
+
+        self.model.train();
+        Ok(())
+    }
+
+    /// Save a full resumable `.folo` (`folo.task = "omni"`) checkpoint at `epoch` completed epochs.
+    pub fn save_checkpoint(&self, path: impl AsRef<Path>, epoch: u64) -> Result<()> {
+        let train_json = serde_json::to_value(&self.cfg)
+            .map_err(|e| OmniError::Invalid(format!("serialising OmniTrainConfig: {e}")))?;
+        let ema_ref: Option<&dyn EmaState> = match self.ema.as_ref() {
+            Some(e) => Some(e),
+            None => None,
+        };
+        let parts = OmniCheckpointParts {
+            model: &self.model,
+            meta: &self.meta,
+            ema: ema_ref,
+            optimizer: self.optimizer.as_ref(),
+            schedule: &self.schedule,
+            scaler: self.scaler.as_ref(),
+            rng: &self.rng,
+            epoch,
+            best: self.best,
+            best_from_val: self.best_from_val,
+            train_config: &train_json,
+            metrics: None,
+        };
+        save_omni_checkpoint(path, &parts)
+    }
+
+    /// Save inference weights (`folo.kind = "weights"`, `folo.task = "omni"`) from EMA (if enabled
+    /// and requested) or the live model.
+    pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> {
+        let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
+        save_omni_weights(path, m, &self.meta, None)
+    }
+}
