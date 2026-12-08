@@ -2,6 +2,7 @@
 //   sh scripts/build-wasm.sh && web/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
 import init, {
   FoloDetector,
+  FoloOmni,
   FoloTracker,
   FoloWorld,
   hasWebGpu,
@@ -9,6 +10,16 @@ import init, {
   type FoloBackend,
   type FoloDetectResult,
   type FoloDetectorInfo,
+  type FoloOmniDetectResult,
+  type FoloOmniInfo,
+  type FoloOmniLoadOptions,
+  type FoloOmniPlanAndStepResult,
+  type FoloOmniPlanOptions,
+  type FoloOmniResetResult,
+  type FoloOmniStepOptions,
+  type FoloOmniStepResult,
+  type FoloOmniTemporalOptions,
+  type FoloOmniTemporalResult,
   type FoloTileDetectOptions,
   type FoloTrackConfig,
   type FoloTrackOptions,
@@ -168,6 +179,44 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   world3.free();
   world4.free();
 
+  const omniOpts: FoloOmniLoadOptions = {
+    backend: "auto",
+    precision: "auto",
+    solver: "euler",
+    denoiseSteps: 2,
+    seed: 42,
+    maxSnapshots: 16,
+  };
+  const omni: FoloOmni = await FoloOmni.load(bytes, omniOpts);
+  const omniLatent: FoloOmni = await FoloOmni.load(buffer, { ...omniOpts, vaeBytes: buffer });
+  const omniBackend: FoloBackend = omni.backend();
+  const omniInfo: FoloOmniInfo = omni.info();
+  const omniDet: FoloOmniDetectResult = await omni.detect(img, undefined, undefined, { conf: 0.25 });
+  const omniInit: FoloOmniResetResult = omni.resetEnv("arena", 42);
+  const omniResetImg: FoloOmniResetResult = omni.resetRgba(rgba, 64, 48, 7);
+  const omniStepOpts: FoloOmniStepOptions = { solver: "euler", denoiseSteps: 1, conf: 0.25, decodeAnticipated: true };
+  const omniSnap: number = omni.fork();
+  const omniStep: FoloOmniStepResult = await omni.step(1, omniStepOpts);
+  const omniTempOpts: FoloOmniTemporalOptions = { conf: 0.25, usePredictiveFusion: true };
+  const omniTemp: FoloOmniTemporalResult = await omni.detectNext(rgba, 64, 48, 1, omniTempOpts);
+  const omniPlanOpts: FoloOmniPlanOptions = {
+    strategy: "beam",
+    horizon: 2,
+    beamWidth: 2,
+    objectives: [
+      { kind: "neural_reward", weight: 1.0 },
+      { kind: "approach", actor_class: "player", target_class: "goal", weight: 1.0 },
+      { kind: "avoid", actorClass: "player", hazardClass: "hazard", minDistNorm: 0.2, penalty: 2.0 },
+    ],
+  };
+  const omniPlanStep: FoloOmniPlanAndStepResult = await omni.planAndStep(omniPlanOpts);
+  omni.setSampleConfig(stepOpts);
+  omni.resetPlanner();
+  omni.restore(omniSnap);
+  omni.dropSnapshot(omniSnap);
+  omni.free();
+  omniLatent.free();
+
   a.free();
   b.free();
   c.free();
@@ -178,6 +227,9 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + worldBackend.length + worldInfo.params + (isLatent ? 1 : 0) + memCh + envInit.length
     + ws1.rgba.length + ws2.step + (ws3.realRgba?.length ?? 0) + planRes.branchesEvaluated
     + (typeof planAct === "number" ? planAct : planAct.length) + planStep.plan.planningMs
-    + planStep.step.rgba.length + (hasWebGpu() ? 1 : 0) + version().length
+    + planStep.step.rgba.length + omniBackend.length + omniInfo.params + omniDet.boxes.length
+    + omniInit.rgba.length + omniResetImg.rgba.length + omniStep.anticipatedDetections.length
+    + omniTemp.detections.length + omniPlanStep.plan.planningMs
+    + (hasWebGpu() ? 1 : 0) + version().length
     + (a.backend === "cpu" ? 0 : 1);
 }

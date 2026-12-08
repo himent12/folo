@@ -988,6 +988,7 @@ dependencies = [
  "folo-data",
  "folo-gpu",
  "folo-nn",
+ "folo-omni",
  "folo-test-support",
  "folo-vision",
  "folo-world",

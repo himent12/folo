@@ -209,7 +209,13 @@ impl FoloWorld {
     }
 }
 
-fn copy_exact_rgba(v: &JsValue, expected: usize, w: u32, h: u32, op: &str) -> Result<Vec<u8>, JsValue> {
+pub(crate) fn copy_exact_rgba(
+    v: &JsValue,
+    expected: usize,
+    w: u32,
+    h: u32,
+    op: &str,
+) -> Result<Vec<u8>, JsValue> {
     let (_, byte_len) = byte_view(v, op)?;
     if byte_len != expected {
         return Err(js_err(format!(
@@ -234,7 +240,7 @@ fn copy_exact_rgba(v: &JsValue, expected: usize, w: u32, h: u32, op: &str) -> Re
     Ok(out)
 }
 
-fn parse_world_action(v: &JsValue) -> Result<Action, JsValue> {
+pub(crate) fn parse_world_action(v: &JsValue) -> Result<Action, JsValue> {
     if let Some(f) = v.as_f64() {
         if !f.is_finite() || f < 0.0 || f > u32::MAX as f64 || f.fract() != 0.0 {
             return Err(js_err(format!("step: discrete action must be a non-negative integer, got {f}")));

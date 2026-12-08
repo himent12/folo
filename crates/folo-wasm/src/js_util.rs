@@ -34,7 +34,7 @@ pub(crate) fn is_js_array(v: &JsValue) -> Result<bool, JsValue> {
 }
 
 /// Catching `Object.keys(v)` (safe on proxies whose `ownKeys` / `getOwnPropertyDescriptor` trap throws).
-fn own_enumerable_keys(v: &JsValue) -> Result<js_sys::Array, JsValue> {
+pub(crate) fn own_enumerable_keys(v: &JsValue) -> Result<js_sys::Array, JsValue> {
     call_static1("Object", "keys", v)?
         .dyn_into::<js_sys::Array>()
         .map_err(|_| js_err("options must be an object"))
@@ -56,7 +56,11 @@ fn try_js_primitive(v: &JsValue, path: &str) -> Result<Option<serde_json::Value>
 /// Read a single JS value into a [`serde_json::Value`] once via catching `Reflect` calls, honouring `toJSON()`,
 /// unwrapping boxed primitives, and strictly rejecting `NaN` / `±Infinity` (unlike `JSON.stringify`, which turns
 /// them into `null`).
-fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serde_json::Value>, JsValue> {
+pub(crate) fn js_to_json_value(
+    v: &JsValue,
+    path: &str,
+    depth: usize,
+) -> Result<Option<serde_json::Value>, JsValue> {
     js_to_json_value_with(v, path, depth, reject_omitted_js_field)
 }
 

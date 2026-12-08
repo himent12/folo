@@ -29,7 +29,7 @@ use folo_world::{OdeSolver, RolloutState, WorldActionConfig};
 
 use self::engine::WorldEngine;
 use self::planner::CachedPlanner;
-use self::step::rgb_image_to_rgba;
+pub(crate) use self::step::{neg_one_planar_to_rgba, rgb_image_to_rgba};
 use crate::detector::{Backend, err, rgba_to_image};
 
 pub use options::{

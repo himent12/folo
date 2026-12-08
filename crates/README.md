@@ -21,7 +21,7 @@ left out).
 | [folo-world](folo-world/README.md) | Flow-matching world models (`folo-world-n/s/m`), ODE sampler, rollout engine, trainer, evaluator | core, nn, gpu, data, api |
 | [folo-omni](folo-omni/README.md) | Unified Vision + World models (`folo-omni-n/s/m`), rollout & temporal detection engines, Object-Aware GPU MPC planner, `.folo` (`omni`) IO | core, nn, gpu, data, vision, world, api |
 | [folo-bench](folo-bench/README.md) | Vision benchmarks (docs/BENCH.md): stress conditions, plans, the scores of an entry | core, data, vision, api |
-| [folo-wasm](folo-wasm/README.md) | Detectors, ByteTrack, and world models in the browser (wasm-bindgen; WebGPU or the wasm CPU), docs/WASM.md | core, nn, gpu, data, vision, world, api |
+| [folo-wasm](folo-wasm/README.md) | Detectors, ByteTrack, world models, and unified FOLO-Omni models in the browser (wasm-bindgen; WebGPU or the wasm CPU), docs/WASM.md | core, nn, gpu, data, vision, world, omni, api |
 | [folo-client](folo-client/README.md) | A blocking HTTP client of docs/API.md, for `folo mcp --server` and cloud workers | api |
 | [folo-cloud](folo-cloud/README.md) | Cloud compute providers behind one trait: RunPod and remote FOLO servers (docs/CLOUD.md) | client, api |
 | [folo-server](folo-server/README.md) | `folo serve`: the axum HTTP + SSE API behind Studio and Desktop; serves the built Studio | core, nn, gpu, data, vision, bench, cloud, client, api |
