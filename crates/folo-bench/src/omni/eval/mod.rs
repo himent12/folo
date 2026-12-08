@@ -17,7 +17,7 @@ use folo_data::world::{
     env_entity_classes, mse, psnr, ssim, track_entities_by_color,
 };
 use folo_data::{Image, Rng, mix_seed};
-use folo_vision::{Detection, Evaluator};
+use folo_vision::{Detection, Evaluator, Xyxy};
 use rayon::prelude::*;
 
 use self::counterfactual::evaluate_counterfactuals;
@@ -66,6 +66,7 @@ impl EntityCounts {
 
 struct RolloutSummary {
     forecast: Vec<OmniForecastAxis>,
+    emits_frames: bool,
     psnr_1: Option<f64>,
     psnr_mean: Option<f64>,
     ssim_1: f64,
@@ -114,8 +115,12 @@ pub fn evaluate_omni_entry<E: OmniEntry + ?Sized>(
     let stress_detection =
         evaluate_stress_detection(env_tag, cfg, num_classes, &stress_specs, &gt_episodes, entry)?;
 
+    // Release episode RGB buffers before allocating counterfactual buffers so peak RAM obeys
+    // `validate_frame_budget`'s `ep_frames.max(cf_frames)` ceiling.
+    drop(gt_episodes);
+
     // 5. Axis 4 (counterfactual pixel ACS & class-0 actor Object-Level ACS).
-    let cf = evaluate_counterfactuals(&env_name, env_tag, cfg, num_classes, entry)?;
+    let cf = evaluate_counterfactuals(&env_name, env_tag, cfg, num_classes, rollout.emits_frames, entry)?;
 
     // 6. Axis 6 (optional closed-loop MPC return & planning Hz).
     let (mpc_episode_return, plan_hz) = evaluate_mpc(&env_name, env_tag, cfg, entry)?;
@@ -296,7 +301,8 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
         for (h, (pred, (gt, gt_boxes))) in preds.iter().zip(ep.steps.iter().zip(&ep.step_boxes)).enumerate() {
             let step_h = (h + 1) as u32;
             if let Ok(idx) = active_horizons.binary_search(&step_h) {
-                let clean_dets = sanitize_detections(&pred.anticipated_detections, num_classes);
+                let clean_dets =
+                    sanitize_detections(&pred.anticipated_detections, num_classes, cfg.resolution);
                 let truths = frame_boxes_to_truths(gt_boxes, cfg.resolution);
                 forecast_evals[idx].add_image(&clean_dets, &truths);
             }
@@ -412,6 +418,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
 
     Ok(RolloutSummary {
         forecast,
+        emits_frames: seen_frame_some,
         psnr_1,
         psnr_mean,
         ssim_1,
@@ -442,7 +449,7 @@ fn evaluate_clean_detection<E: OmniEntry + ?Sized>(
             validate_latency("detect_static", ms)?;
             detect_ms_sum += ms;
             detect_frames += 1;
-            let clean = sanitize_detections(&dets, num_classes);
+            let clean = sanitize_detections(&dets, num_classes, cfg.resolution);
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
             evaluator.add_image(&clean, &truths);
         }
@@ -451,7 +458,7 @@ fn evaluate_clean_detection<E: OmniEntry + ?Sized>(
             validate_latency("detect_static", ms)?;
             detect_ms_sum += ms;
             detect_frames += 1;
-            let clean = sanitize_detections(&dets, num_classes);
+            let clean = sanitize_detections(&dets, num_classes, cfg.resolution);
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
             evaluator.add_image(&clean, &truths);
         }
@@ -503,8 +510,10 @@ fn evaluate_stress_detection<E: OmniEntry + ?Sized>(
                 validate_latency("detect_static", ms)?;
 
                 let truths = frame_boxes_to_truths(boxes, cfg.resolution);
-                temporal_eval.add_image(&sanitize_detections(&temporal_dets, num_classes), &truths);
-                stateless_eval.add_image(&sanitize_detections(&stateless_dets, num_classes), &truths);
+                temporal_eval
+                    .add_image(&sanitize_detections(&temporal_dets, num_classes, cfg.resolution), &truths);
+                stateless_eval
+                    .add_image(&sanitize_detections(&stateless_dets, num_classes, cfg.resolution), &truths);
             }
         }
 
@@ -541,6 +550,7 @@ fn evaluate_mpc<E: OmniEntry + ?Sized>(
     let warmup = cfg.context_len - 1;
     let mpc_steps = (cfg.horizon * 2).max(16);
     let mut total_return = 0.0f64;
+    let mut planned_episodes = 0u64;
     let mut plan_ms_sum = 0.0f64;
     let mut plan_calls = 0u64;
 
@@ -575,6 +585,7 @@ fn evaluate_mpc<E: OmniEntry + ?Sized>(
         }
 
         let mut ep_return = 0.0f64;
+        let mut ep_planned = false;
         for _ in 0..mpc_steps {
             if cur_done.is_done() {
                 break;
@@ -599,8 +610,14 @@ fn evaluate_mpc<E: OmniEntry + ?Sized>(
                 return Ok((None, None));
             };
             validate_latency("plan_action", plan_ms)?;
+            if !action_space.contains(&action) {
+                return Err(OmniBenchError::Entry(format!(
+                    "plan_action returned invalid action {action:?} for {env_name:?} action space {action_space:?}"
+                )));
+            }
             plan_ms_sum += plan_ms;
             plan_calls += 1;
+            ep_planned = true;
 
             let out = env.step(&action);
             ep_return += out.reward as f64;
@@ -608,16 +625,18 @@ fn evaluate_mpc<E: OmniEntry + ?Sized>(
             all_frames.push(out.frame);
             cur_done = out.done;
         }
-        total_return += ep_return;
+        if ep_planned {
+            planned_episodes += 1;
+            total_return += ep_return;
+        }
     }
 
-    let mean_return = clean_f64(total_return / cfg.eval_mpc_episodes as f64);
-    let plan_hz = if plan_calls > 0 {
-        let mean_ms = plan_ms_sum / plan_calls as f64;
-        Some(if mean_ms > 0.0 { clean_f64(1000.0 / mean_ms) } else { 0.0 })
-    } else {
-        None
-    };
+    if planned_episodes == 0 {
+        return Ok((None, None));
+    }
+    let mean_return = clean_f64(total_return / planned_episodes as f64);
+    let mean_ms = plan_ms_sum / plan_calls as f64;
+    let plan_hz = Some(if mean_ms > 0.0 { clean_f64(1000.0 / mean_ms) } else { 0.0 });
     Ok((Some(mean_return), plan_hz))
 }
 
@@ -702,22 +721,40 @@ fn canonical_probe_entities(env_name: &str, entities: &[EntityState]) -> Vec<Ent
         .collect()
 }
 
-fn sanitize_detections(dets: &[Detection], num_classes: usize) -> Vec<Detection> {
-    let mut out = Vec::with_capacity(dets.len());
-    for d in dets {
-        if (d.class as usize) < num_classes
-            && d.score.is_finite()
-            && d.bbox.x1.is_finite()
-            && d.bbox.y1.is_finite()
-            && d.bbox.x2.is_finite()
-            && d.bbox.y2.is_finite()
-            && d.bbox.x2 > d.bbox.x1
-            && d.bbox.y2 > d.bbox.y1
-        {
-            out.push(Detection { bbox: d.bbox, score: d.score.clamp(0.0, 1.0), class: d.class });
+#[inline]
+pub(super) fn sanitize_detection(
+    d: &Detection,
+    num_classes: usize,
+    resolution: [u32; 2],
+) -> Option<Detection> {
+    let wf = resolution[0] as f32;
+    let hf = resolution[1] as f32;
+    if (d.class as usize) < num_classes
+        && d.score.is_finite()
+        && d.bbox.x1.is_finite()
+        && d.bbox.y1.is_finite()
+        && d.bbox.x2.is_finite()
+        && d.bbox.y2.is_finite()
+        && d.bbox.x2 > d.bbox.x1
+        && d.bbox.y2 > d.bbox.y1
+    {
+        let x1 = d.bbox.x1.clamp(0.0, wf);
+        let y1 = d.bbox.y1.clamp(0.0, hf);
+        let x2 = d.bbox.x2.clamp(0.0, wf);
+        let y2 = d.bbox.y2.clamp(0.0, hf);
+        if x2 > x1 && y2 > y1 {
+            return Some(Detection {
+                bbox: Xyxy::new(x1, y1, x2, y2),
+                score: d.score.clamp(0.0, 1.0),
+                class: d.class,
+            });
         }
     }
-    out
+    None
+}
+
+fn sanitize_detections(dets: &[Detection], num_classes: usize, resolution: [u32; 2]) -> Vec<Detection> {
+    dets.iter().filter_map(|d| sanitize_detection(d, num_classes, resolution)).collect()
 }
 
 pub(super) fn validate_step_out(step: &OmniStepOut, resolution: [u32; 2]) -> Result<()> {

@@ -113,10 +113,13 @@ pub(crate) fn visible_under_occlusion(observed: &Image, clean: &Image, dets: &[D
 /// Exact ground-truth simulator oracle implementing [`OmniEntry`].
 ///
 /// Serves as the upper-bound reference entry:
-/// - Clean detection: `map50 == 1.0`, `map50_95 == 1.0`.
+/// - Clean detection: `map50 == 1.0`, `map50_95 == 1.0`. Clean frames seen during [`Self::reset`],
+///   [`Self::step_rollout`], and [`Self::step_observe`] are indexed by 128-bit pixel digest in `clean_cache`.
 /// - Stressed detection: `step_observe` recovers occluded objects via world state (`temporal_map50 == 1.0`,
-///   `temporal_map50_95 == 1.0`) while stateless `detect_static` drops occluded boxes, yielding a positive
-///   `recovery_delta_map50` under `"occlusion"`.
+///   `temporal_map50_95 == 1.0`) while recording the exact 128-bit digest of the observed stressed frame and its
+///   occlusion-filtered detections in `last_observed`. Subsequent `detect_static` calls match `last_observed`
+///   only when the input frame's 128-bit digest equals the observed stressed frame's digest, so stale stress
+///   state never leaks to unrelated images and `"occlusion"` yields a positive `recovery_delta_map50`.
 /// - Forecast detection: `map50 == 1.0`, `map50_95 == 1.0` at every configured horizon.
 /// - World fidelity: `psnr_1 == Some(100.0)`, `ssim_1 == 1.0`, `acs_accuracy == Some(1.0)`,
 ///   `object_acs_accuracy == Some(1.0)`, `reward_mae == Some(0.0)`.
@@ -125,7 +128,8 @@ pub struct OmniOracleEntry {
     name: String,
     env: Option<Box<dyn Environment>>,
     clean_cache: HashMap<(u64, u64), Vec<Detection>>,
-    last_observed: Option<(Image, Vec<Detection>)>,
+    /// `(observed_frame_digest_128, occlusion_filtered_detections)` for the latest `step_observe` frame only.
+    last_observed: Option<((u64, u64), Vec<Detection>)>,
 }
 
 impl Default for OmniOracleEntry {
@@ -157,11 +161,14 @@ impl OmniEntry for OmniOracleEntry {
     }
 
     fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        if let Some(dets) = self.clean_cache.get(&frame_digest_128(frame)) {
+        let digest = frame_digest_128(frame);
+        if let Some(dets) = self.clean_cache.get(&digest) {
             return Ok((dets.clone(), 0.1));
         }
-        if let Some((clean, gt_dets)) = &self.last_observed {
-            return Ok((visible_under_occlusion(frame, clean, gt_dets), 0.1));
+        if let Some((obs_digest, visible_dets)) = &self.last_observed
+            && *obs_digest == digest
+        {
+            return Ok((visible_dets.clone(), 0.1));
         }
         Ok((Vec::new(), 0.1))
     }
@@ -182,7 +189,7 @@ impl OmniEntry for OmniOracleEntry {
 
     fn step_observe(
         &mut self,
-        _observed_frame: &Image,
+        observed_frame: &Image,
         prev_action: Option<&Action>,
     ) -> Result<Vec<Detection>> {
         let env = self.env.as_mut().ok_or_else(|| {
@@ -191,7 +198,8 @@ impl OmniEntry for OmniOracleEntry {
         let clean_frame = if let Some(action) = prev_action { env.step(action).frame } else { env.render() };
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
         self.clean_cache.insert(frame_digest_128(&clean_frame), dets.clone());
-        self.last_observed = Some((clean_frame, dets.clone()));
+        let visible = visible_under_occlusion(observed_frame, &clean_frame, &dets);
+        self.last_observed = Some((frame_digest_128(observed_frame), visible));
         Ok(dets)
     }
 
@@ -202,6 +210,7 @@ impl OmniEntry for OmniOracleEntry {
         let out = env.step(action);
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
         self.clean_cache.insert(frame_digest_128(&out.frame), dets.clone());
+        self.last_observed = None;
         Ok(OmniStepOut {
             frame: Some(out.frame),
             detections: dets.clone(),
@@ -317,16 +326,20 @@ impl OmniEntry for CopyLastOmniEntry {
 ///
 /// Demonstrates why Axis 2 (temporal occlusion recovery) and Axis 3 (anticipatory forecasting) separate
 /// unified Vision-World models from pure stateless object detectors:
-/// - Clean frames (Axis 1): exact detections (`map50 == 1.0`, `map50_95 == 1.0`).
+/// - Clean frames (Axis 1): exact detections (`map50 == 1.0`, `map50_95 == 1.0`), indexed by 128-bit pixel
+///   digest in `clean_cache`.
 /// - Stressed frames (Axis 2): drops boxes hidden under occlusion patches in both `detect_static` and
 ///   `step_observe` (`stateless_map50 < 1.0`, `temporal_map50 == stateless_map50`, `recovery_delta_map50 == 0.0`).
+///   `last_observed` is keyed by the exact 128-bit digest of the observed stressed frame so `detect_static`
+///   never leaks stale detections onto unrelated images.
 /// - Future rollout (Axis 3 & 4): cannot imagine future frames or forecast future boxes (`forecast map50 == 0.0`,
 ///   `psnr_1 == None`, `rollout_fps == 0.0`).
 pub struct StatelessOracleVisionEntry {
     name: String,
     shadow_env: Option<Box<dyn Environment>>,
     clean_cache: HashMap<(u64, u64), Vec<Detection>>,
-    last_observed: Option<(Image, Vec<Detection>)>,
+    /// `(observed_frame_digest_128, occlusion_filtered_detections)` for the latest `step_observe` frame only.
+    last_observed: Option<((u64, u64), Vec<Detection>)>,
 }
 
 impl Default for StatelessOracleVisionEntry {
@@ -363,11 +376,14 @@ impl OmniEntry for StatelessOracleVisionEntry {
     }
 
     fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        if let Some(dets) = self.clean_cache.get(&frame_digest_128(frame)) {
+        let digest = frame_digest_128(frame);
+        if let Some(dets) = self.clean_cache.get(&digest) {
             return Ok((dets.clone(), 0.1));
         }
-        if let Some((clean, gt_dets)) = &self.last_observed {
-            return Ok((visible_under_occlusion(frame, clean, gt_dets), 0.1));
+        if let Some((obs_digest, visible_dets)) = &self.last_observed
+            && *obs_digest == digest
+        {
+            return Ok((visible_dets.clone(), 0.1));
         }
         Ok((Vec::new(), 0.1))
     }
@@ -398,15 +414,17 @@ impl OmniEntry for StatelessOracleVisionEntry {
         let gt_dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
         self.clean_cache.insert(frame_digest_128(&clean_frame), gt_dets.clone());
         let visible = visible_under_occlusion(observed_frame, &clean_frame, &gt_dets);
-        self.last_observed = Some((clean_frame, gt_dets));
+        self.last_observed = Some((frame_digest_128(observed_frame), visible.clone()));
         Ok(visible)
     }
 
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
-        if let Some(env) = self.shadow_env.as_mut() {
-            let out = env.step(action);
-            Self::cache_current(&mut self.clean_cache, env.as_ref(), &out.frame);
-        }
+        let env = self.shadow_env.as_mut().ok_or_else(|| {
+            OmniBenchError::Entry("StatelessOracleVisionEntry::step_rollout called before reset".into())
+        })?;
+        let out = env.step(action);
+        Self::cache_current(&mut self.clean_cache, env.as_ref(), &out.frame);
+        self.last_observed = None;
         Ok(OmniStepOut {
             frame: None,
             detections: Vec::new(),

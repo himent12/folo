@@ -5,7 +5,7 @@ use folo_data::{Image, Rng, mix_seed};
 use folo_vision::Detection;
 use rayon::prelude::*;
 
-use super::{clean_f64, env_err, validate_step_out};
+use super::{clean_f64, env_err, sanitize_detection, validate_step_out};
 use crate::omni::config::OmniBenchConfig;
 use crate::omni::{OmniBenchError, OmniEntry, OmniStepOut, Result};
 use crate::world::WorldRolloutContext;
@@ -31,6 +31,7 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
     env_tag: u64,
     cfg: &OmniBenchConfig,
     num_classes: usize,
+    expected_frames: bool,
     entry: &mut E,
 ) -> Result<CounterfactualSummary> {
     if cfg.counterfactual_pairs == 0 {
@@ -75,6 +76,12 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
         if !(has_frames_1 && has_frames_2) && !(no_frames_1 && no_frames_2) {
             return Err(OmniBenchError::Entry(
                 "inconsistent frame output during counterfactual rollout".into(),
+            ));
+        }
+        if has_frames_1 != expected_frames {
+            return Err(OmniBenchError::Entry(
+                "inconsistent frame output: counterfactual step_rollout frame presence must match rollout"
+                    .into(),
             ));
         }
         if has_frames_1 {
@@ -247,14 +254,13 @@ fn score_object_cf_pair(
     resolution: [u32; 2],
     num_classes: usize,
 ) -> (bool, bool) {
-    let wf = resolution[0] as f64;
-    let hf = resolution[1] as f64;
-    let mut gt_div = 0.0f64;
+    const GT_DIV_EPS: f64 = 1e-6;
+    let mut diverging_steps = 0u64;
+    let mut missing_pred = false;
     let mut sum_d11 = 0.0f64;
     let mut sum_d22 = 0.0f64;
     let mut sum_d12 = 0.0f64;
     let mut sum_d21 = 0.0f64;
-    let mut matched_steps = 0u64;
 
     for t in 0..gt_1_boxes.len() {
         let Some((g1x, g1y)) = gt_actor_centroid(&gt_1_boxes[t]) else {
@@ -263,21 +269,30 @@ fn score_object_cf_pair(
         let Some((g2x, g2y)) = gt_actor_centroid(&gt_2_boxes[t]) else {
             continue;
         };
-        gt_div += dist2d(g1x, g1y, g2x, g2y);
+        if dist2d(g1x, g1y, g2x, g2y) <= GT_DIV_EPS {
+            continue;
+        }
+        diverging_steps += 1;
 
-        let p1 = best_pred_actor_centroid(&pred_1[t].anticipated_detections, num_classes, wf, hf);
-        let p2 = best_pred_actor_centroid(&pred_2[t].anticipated_detections, num_classes, wf, hf);
-        if let (Some((p1x, p1y)), Some((p2x, p2y))) = (p1, p2) {
-            matched_steps += 1;
-            sum_d11 += dist2d(p1x, p1y, g1x, g1y);
-            sum_d22 += dist2d(p2x, p2y, g2x, g2y);
-            sum_d12 += dist2d(p1x, p1y, g2x, g2y);
-            sum_d21 += dist2d(p2x, p2y, g1x, g1y);
+        let p1 = best_pred_actor_centroid(&pred_1[t].anticipated_detections, num_classes, resolution);
+        let p2 = best_pred_actor_centroid(&pred_2[t].anticipated_detections, num_classes, resolution);
+        match (p1, p2) {
+            (Some((p1x, p1y)), Some((p2x, p2y))) => {
+                sum_d11 += dist2d(p1x, p1y, g1x, g1y);
+                sum_d22 += dist2d(p2x, p2y, g2x, g2y);
+                sum_d12 += dist2d(p1x, p1y, g2x, g2y);
+                sum_d21 += dist2d(p2x, p2y, g1x, g1y);
+            }
+            _ => {
+                // Missing predicted actor on any diverging counterfactual step fails the pair so an entry
+                // cannot suppress detections on hard steps to let one easy step win Object ACS.
+                missing_pred = true;
+            }
         }
     }
 
-    let eligible = gt_div > 1e-6;
-    let matched = eligible && matched_steps > 0 && (sum_d11 + sum_d22) < (sum_d12 + sum_d21);
+    let eligible = diverging_steps > 0;
+    let matched = eligible && !missing_pred && (sum_d11 + sum_d22) < (sum_d12 + sum_d21);
     (eligible, matched)
 }
 
@@ -291,32 +306,39 @@ fn dist2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
 fn gt_actor_centroid(boxes: &[FrameBox]) -> Option<(f64, f64)> {
     boxes
         .iter()
-        .find(|b| b.class_id == 0 && b.cx.is_finite() && b.cy.is_finite())
+        .find(|b| {
+            b.class_id == 0
+                && b.cx.is_finite()
+                && b.cy.is_finite()
+                && b.w.is_finite()
+                && b.h.is_finite()
+                && b.w > 0.0
+                && b.h > 0.0
+        })
         .map(|b| (b.cx as f64, b.cy as f64))
 }
 
-fn best_pred_actor_centroid(dets: &[Detection], num_classes: usize, wf: f64, hf: f64) -> Option<(f64, f64)> {
+fn best_pred_actor_centroid(
+    dets: &[Detection],
+    num_classes: usize,
+    resolution: [u32; 2],
+) -> Option<(f64, f64)> {
+    let wf = resolution[0] as f64;
+    let hf = resolution[1] as f64;
     if wf <= 0.0 || hf <= 0.0 {
         return None;
     }
     let best = dets
         .iter()
-        .filter(|d| {
-            d.class == 0
-                && (d.class as usize) < num_classes
-                && d.score.is_finite()
-                && d.bbox.x1.is_finite()
-                && d.bbox.y1.is_finite()
-                && d.bbox.x2.is_finite()
-                && d.bbox.y2.is_finite()
-                && d.bbox.x2 > d.bbox.x1
-                && d.bbox.y2 > d.bbox.y1
-        })
+        .filter_map(|d| sanitize_detection(d, num_classes, resolution))
+        .filter(|d| d.class == 0)
         .max_by(|a, b| {
             a.score
                 .total_cmp(&b.score)
                 .then_with(|| b.bbox.x1.total_cmp(&a.bbox.x1))
                 .then_with(|| b.bbox.y1.total_cmp(&a.bbox.y1))
+                .then_with(|| b.bbox.x2.total_cmp(&a.bbox.x2))
+                .then_with(|| b.bbox.y2.total_cmp(&a.bbox.y2))
         })?;
     let cx = ((best.bbox.x1 as f64 + best.bbox.x2 as f64) * 0.5) / wf;
     let cy = ((best.bbox.y1 as f64 + best.bbox.y2 as f64) * 0.5) / hf;

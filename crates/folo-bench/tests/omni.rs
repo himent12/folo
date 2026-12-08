@@ -456,3 +456,347 @@ fn stress_generators_entry_errors_sanitization_and_done_f1() {
     assert_eq!(o_brk.world.done_f1, Some(1.0));
     assert_eq!(c_brk.world.done_f1, Some(0.0));
 }
+
+#[test]
+fn mpc_validates_actions_and_handles_warmup_termination() {
+    // (a) Invalid MPC actions (NaN, Inf, wrong length, wrong variant, out-of-range discrete) are rejected.
+    struct BadMpcActionEntry {
+        inner: OmniOracleEntry,
+        bad_action: Action,
+    }
+    impl OmniEntry for BadMpcActionEntry {
+        fn name(&self) -> &str {
+            "bad-mpc-action"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.inner.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.inner.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            self.inner.step_observe(observed_frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            self.inner.step_rollout(action)
+        }
+        fn plan_action(
+            &mut self,
+            _ctx: &WorldRolloutContext,
+            _env_name: &str,
+        ) -> folo_bench::omni::Result<Option<(Action, f64)>> {
+            Ok(Some((self.bad_action.clone(), 0.2)))
+        }
+    }
+
+    let drive_mpc = OmniBenchConfig {
+        env_name: "drive".into(),
+        resolution: [32, 32],
+        episodes: 1,
+        context_len: 2,
+        horizon: 2,
+        forecast_horizons: vec![1],
+        stress_conditions: vec![],
+        counterfactual_pairs: 0,
+        policy: PolicyKind::Expert,
+        seed: 3,
+        eval_mpc_episodes: 1,
+    };
+    let bad_drive_actions = [
+        Action::Continuous(vec![f32::NAN, 0.0]),
+        Action::Continuous(vec![f32::INFINITY, 0.0]),
+        Action::Continuous(vec![0.0]),
+        Action::Discrete(0),
+    ];
+    for bad_action in bad_drive_actions {
+        let mut entry = BadMpcActionEntry { inner: OmniOracleEntry::new(), bad_action: bad_action.clone() };
+        let err = evaluate_omni_entry(&drive_mpc, &mut entry).unwrap_err();
+        assert!(
+            matches!(err, OmniBenchError::Entry(_)),
+            "expected Entry error for drive action {bad_action:?}, got {err:?}"
+        );
+    }
+
+    let arena_mpc = OmniBenchConfig { env_name: "arena".into(), ..drive_mpc.clone() };
+    let mut bad_discrete =
+        BadMpcActionEntry { inner: OmniOracleEntry::new(), bad_action: Action::Discrete(999) };
+    assert!(matches!(evaluate_omni_entry(&arena_mpc, &mut bad_discrete), Err(OmniBenchError::Entry(_))));
+
+    // (b) When warmup terminates every MPC episode before planning begins, mpc_episode_return and plan_hz are None.
+    let warmup_term_cfg = OmniBenchConfig {
+        env_name: "snake".into(),
+        resolution: [32, 32],
+        episodes: 1,
+        context_len: 48,
+        horizon: 2,
+        forecast_horizons: vec![1],
+        stress_conditions: vec![],
+        counterfactual_pairs: 0,
+        policy: PolicyKind::Random { sticky_prob: 1.0 },
+        seed: 1,
+        eval_mpc_episodes: 2,
+    };
+    let rep = evaluate_omni_entry(&warmup_term_cfg, &mut OmniOracleEntry::new()).unwrap();
+    assert_eq!(rep.mpc_episode_return, None);
+    assert_eq!(rep.speed.plan_hz, None);
+}
+
+#[test]
+fn counterfactual_frame_capability_and_anti_gaming_object_acs() {
+    let cfg = OmniBenchConfig {
+        env_name: "arena".into(),
+        resolution: [32, 32],
+        episodes: 1,
+        context_len: 2,
+        horizon: 4,
+        forecast_horizons: vec![1, 4],
+        stress_conditions: vec![],
+        counterfactual_pairs: 2,
+        policy: PolicyKind::Expert,
+        seed: 11,
+        eval_mpc_episodes: 0,
+    };
+
+    // (a) Entry that emits frames on rollout + counterfactual pair 0, then drops frames on pair 1 must fail.
+    struct DropFramesOnSecondCfPair {
+        inner: OmniOracleEntry,
+        resets: usize,
+    }
+    impl OmniEntry for DropFramesOnSecondCfPair {
+        fn name(&self) -> &str {
+            "drop-frames-cf-pair-1"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.inner.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.resets += 1;
+            self.inner.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            self.inner.step_observe(observed_frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            let mut out = self.inner.step_rollout(action)?;
+            // Reset #1 = rollout episode 0; Reset #2 = cf pair 0 (forked); Reset #3 = cf pair 1.
+            if self.resets >= 3 {
+                out.frame = None;
+            }
+            Ok(out)
+        }
+        fn fork(&self) -> Option<Box<dyn OmniEntry>> {
+            self.inner.fork().map(|inner| {
+                Box::new(DropFramesOnSecondCfPairFork { inner, drop_frames: self.resets >= 3 })
+                    as Box<dyn OmniEntry>
+            })
+        }
+    }
+    struct DropFramesOnSecondCfPairFork {
+        inner: Box<dyn OmniEntry>,
+        drop_frames: bool,
+    }
+    impl OmniEntry for DropFramesOnSecondCfPairFork {
+        fn name(&self) -> &str {
+            "drop-frames-cf-pair-1-fork"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.inner.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.inner.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            self.inner.step_observe(observed_frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            let mut out = self.inner.step_rollout(action)?;
+            if self.drop_frames {
+                out.frame = None;
+            }
+            Ok(out)
+        }
+    }
+
+    let mut drop_pair_1 = DropFramesOnSecondCfPair { inner: OmniOracleEntry::new(), resets: 0 };
+    assert!(matches!(evaluate_omni_entry(&cfg, &mut drop_pair_1), Err(OmniBenchError::Entry(_))));
+
+    // Also reject an entry that emits frames on rollout (reset #1) and drops frames starting at pair 0 (reset #2).
+    let mut drop_pair_0 = DropFramesOnSecondCfPair { inner: OmniOracleEntry::new(), resets: 1 };
+    assert!(matches!(evaluate_omni_entry(&cfg, &mut drop_pair_0), Err(OmniBenchError::Entry(_))));
+
+    // (b) Entry that emits exact actor detections on step 0 and suppresses detections (or emits off-frame
+    //     boxes) on harder later counterfactual steps cannot game Object ACS to 1.0.
+    struct SuppressHardStepsEntry {
+        inner: OmniOracleEntry,
+        step_in_rollout: usize,
+        emit_off_frame: bool,
+    }
+    impl OmniEntry for SuppressHardStepsEntry {
+        fn name(&self) -> &str {
+            "suppress-hard-steps"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.inner.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.step_in_rollout = 0;
+            self.inner.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            self.inner.step_observe(observed_frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            let mut out = self.inner.step_rollout(action)?;
+            if self.step_in_rollout >= 1 {
+                out.anticipated_detections = if self.emit_off_frame {
+                    vec![Detection { bbox: Xyxy::new(100.0, 100.0, 120.0, 120.0), score: 0.99, class: 0 }]
+                } else {
+                    Vec::new()
+                };
+            }
+            self.step_in_rollout += 1;
+            Ok(out)
+        }
+        fn fork(&self) -> Option<Box<dyn OmniEntry>> {
+            None
+        }
+    }
+
+    let suppressed_rep = evaluate_omni_entry(
+        &cfg,
+        &mut SuppressHardStepsEntry {
+            inner: OmniOracleEntry::new(),
+            step_in_rollout: 0,
+            emit_off_frame: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(suppressed_rep.world.object_acs_accuracy, Some(0.0));
+
+    let off_frame_rep = evaluate_omni_entry(
+        &cfg,
+        &mut SuppressHardStepsEntry {
+            inner: OmniOracleEntry::new(),
+            step_in_rollout: 0,
+            emit_off_frame: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(off_frame_rep.world.object_acs_accuracy, Some(0.0));
+}
+
+#[test]
+fn oracle_entries_reject_uninitialized_rollout_and_isolate_detect_static() {
+    let mut stateless = StatelessOracleVisionEntry::new();
+    assert!(matches!(stateless.step_rollout(&Action::Discrete(0)), Err(OmniBenchError::Entry(_))));
+
+    // After observing a stressed frame, detect_static on an unrelated frame must NOT leak last_observed.
+    let cfg = OmniBenchConfig {
+        env_name: "arena".into(),
+        resolution: [32, 32],
+        episodes: 1,
+        context_len: 2,
+        horizon: 2,
+        forecast_horizons: vec![1],
+        stress_conditions: vec![("occlusion".into(), 3)],
+        counterfactual_pairs: 0,
+        policy: PolicyKind::Expert,
+        seed: 9,
+        eval_mpc_episodes: 0,
+    };
+    let mut oracle = OmniOracleEntry::new();
+    let _ = evaluate_omni_entry(&cfg, &mut oracle).unwrap();
+    let unrelated = Image::new(32, 32, [12, 34, 56]);
+    let (dets_o, _) = oracle.detect_static(&unrelated).unwrap();
+    assert!(dets_o.is_empty(), "OmniOracleEntry must not leak stale last_observed to unrelated images");
+
+    let _ = evaluate_omni_entry(&cfg, &mut stateless).unwrap();
+    let (dets_s, _) = stateless.detect_static(&unrelated).unwrap();
+    assert!(
+        dets_s.is_empty(),
+        "StatelessOracleVisionEntry must not leak stale last_observed to unrelated images"
+    );
+}
+
+#[test]
+fn golden_omni_fingerprint_and_stress_pixel_digests() {
+    const RE_BLESS: &str = "omni benchmark output changed: if intended, bump \
+                            folo_bench::omni::OMNI_BENCH_ENGINE_VERSION and re-bless tests/omni.rs";
+    assert_eq!(OMNI_BENCH_ENGINE_VERSION, 1, "{RE_BLESS}");
+
+    fn fnv64(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
+    }
+
+    // 1. Pin bit-identical zero-libm stress pixel digests across all 4 stress conditions on a fixed arena frame.
+    let mut env = create_env("arena", EnvConfig { resolution: [64, 64], ..EnvConfig::default() }).unwrap();
+    let frame = env.reset(123).frame;
+    let boxes = env.render_boxes();
+    let got_stress: Vec<u64> = SUPPORTED_STRESS_CONDITIONS
+        .iter()
+        .map(|name| {
+            let cond = OmniStressCondition::parse(name).unwrap();
+            let corrupted = apply_stress(&frame, &boxes, cond, 3, 0, 99).unwrap();
+            fnv64(&corrupted.data)
+        })
+        .collect();
+    const GOLDEN_STRESS_DIGESTS: [u64; 4] =
+        [0x5fda544c76746e13, 0x916a6c5ae00145de, 0x29ad2c2d20585d56, 0x48a05d072cf43e15];
+    assert_eq!(
+        got_stress,
+        GOLDEN_STRESS_DIGESTS,
+        "{RE_BLESS}: stress=[{}]",
+        got_stress.iter().map(|h| format!("0x{h:016x}")).collect::<Vec<_>>().join(", ")
+    );
+
+    // 2. Pin bit-identical 128-bit OmniEvalReport fingerprints across Linux and Windows CI.
+    let cfg = OmniBenchConfig {
+        env_name: "arena".into(),
+        resolution: [64, 64],
+        episodes: 2,
+        context_len: 4,
+        horizon: 8,
+        forecast_horizons: vec![1, 2, 4, 8],
+        stress_conditions: vec![
+            ("occlusion".into(), 3),
+            ("noise".into(), 3),
+            ("low_light".into(), 3),
+            ("motion_blur".into(), 3),
+        ],
+        counterfactual_pairs: 4,
+        policy: PolicyKind::default(),
+        seed: 7,
+        eval_mpc_episodes: 1,
+    };
+    let oracle_rep = in_pool(1, &|| evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap());
+    let copy_rep = in_pool(4, &|| evaluate_omni_entry(&cfg, &mut CopyLastOmniEntry::new()).unwrap());
+    let stateless_rep =
+        in_pool(2, &|| evaluate_omni_entry(&cfg, &mut StatelessOracleVisionEntry::new()).unwrap());
+
+    const GOLDEN_ORACLE_FP: &str = "9b671deabd362bcb51c5658b9d19ca98";
+    const GOLDEN_COPY_FP: &str = "c2e096ec2941f1e9f39c1f0e32775e6c";
+    const GOLDEN_STATELESS_FP: &str = "14700320ba0adf9efba14623f4415843";
+    assert_eq!(oracle_rep.fingerprint, GOLDEN_ORACLE_FP, "{RE_BLESS}: oracle={:?}", oracle_rep.fingerprint);
+    assert_eq!(copy_rep.fingerprint, GOLDEN_COPY_FP, "{RE_BLESS}: copy={:?}", copy_rep.fingerprint);
+    assert_eq!(
+        stateless_rep.fingerprint, GOLDEN_STATELESS_FP,
+        "{RE_BLESS}: stateless={:?}",
+        stateless_rep.fingerprint
+    );
+}
