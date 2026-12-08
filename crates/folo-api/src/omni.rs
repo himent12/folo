@@ -6,6 +6,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::ScoredBox;
 
+/// Serialize an optional `f64` metric, collapsing any non-finite value (`±inf`, `NaN`) to `null`.
+fn serialize_finite_opt_f64<S: serde::Serializer>(value: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+    match value.filter(|v| v.is_finite()) {
+        Some(v) => s.serialize_f64(v),
+        None => s.serialize_none(),
+    }
+}
+
+/// Deserialize an optional `f64` metric, turning `null` or non-finite values into `None`.
+fn deserialize_finite_opt_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let v = Option::<f64>::deserialize(d)?;
+    Ok(v.filter(|x| x.is_finite()))
+}
+
 api_enums! {
     /// Unified Vision-World (`FoloOmniModel`) architecture scale.
     #[serde(rename_all = "snake_case")]
@@ -15,6 +29,8 @@ api_enums! {
         #[default] N => "Nano unified model.",
         S => "Small unified model.",
         M => "Medium unified model.",
+        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+            "A scale this build does not know (from a newer server or client): decodes instead of failing the record. Never sent; not in the schema.",
     }
     /// Training objective mode for a unified Vision-World model.
     #[serde(rename_all = "snake_case")]
@@ -23,6 +39,15 @@ api_enums! {
         #[default] Joint => "Train detection and world-model objectives jointly.",
         VisionOnly => "Train only the vision detection pathway.",
         WorldSelfSupervised => "Train only the self-supervised world-model pathway.",
+        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+            "A training mode this build does not know (from a newer server or client): decodes instead of failing the record. Never sent; not in the schema.",
+    }
+    /// Image coordinate axis for [`OmniPlanObjective::AlignAxis`].
+    #[serde(rename_all = "lowercase")]
+    [Hash]
+    OmniAxis {
+        X => "Horizontal (`x`) image axis.",
+        Y => "Vertical (`y`) image axis.",
     }
 }
 
@@ -31,12 +56,21 @@ enum_str!(OmniScale [ALL, parse] {
     N => "n",
     S => "s",
     M => "m",
+} extra {
+    Unknown => "unknown",
 });
 
 enum_str!(OmniTrainMode [ALL, parse] {
     Joint => "joint",
     VisionOnly => "vision_only",
     WorldSelfSupervised => "world_self_supervised",
+} extra {
+    Unknown => "unknown",
+});
+
+enum_str!(OmniAxis [ALL, parse] {
+    X => "x",
+    Y => "y",
 });
 
 api_structs! {
@@ -45,10 +79,10 @@ api_structs! {
         pub arch: String => "Architecture identifier, e.g. `folo-omni-n`.",
         pub scale: OmniScale => "Model scale (`tiny`, `n`, `s`, `m`).",
         pub image_size: [u32; 2] => "Input and output frame resolution `[width, height]` in pixels.",
-        pub num_classes: usize => "Number of object detection classes.",
+        pub num_classes: u32 => "Number of object detection classes.",
         #[serde(default)] pub class_names: Vec<String> => "Class names in class index order.",
-        pub context_len: usize => "Number of past context frames conditioned on per transition.",
-        pub memory_channels: usize => "Recurrent spatial memory channels (`0` disables recurrent memory).",
+        pub context_len: u32 => "Number of past context frames conditioned on per transition.",
+        pub memory_channels: u32 => "Recurrent spatial memory channels (`0` disables recurrent memory).",
         #[serde(default)] pub has_reward_done: bool =>
             "True when auxiliary reward and terminal (`done`) prediction heads are enabled.",
         #[serde(default)] pub has_iou_head: bool =>
@@ -70,13 +104,13 @@ api_structs! {
         pub mode: OmniTrainMode => "Training mode (`joint`, `vision_only`, or `world_self_supervised`).",
         pub scale: OmniScale => "Model scale (`tiny`, `n`, `s`, `m`).",
         pub epochs: u32 => "Total training epochs.",
-        pub batch_size: usize => "Minibatch size.",
+        pub batch_size: u32 => "Minibatch size.",
         pub lr0: f64 => "Initial peak learning rate.",
         pub amp: bool => "Enable automatic mixed-precision training (f16).",
         pub use_ema: bool => "Maintain an EMA shadow copy of model weights for evaluation and export.",
-        pub bptt_steps: usize => "Truncated BPTT rollout steps per training batch (`>= 1`).",
+        pub bptt_steps: u32 => "Truncated BPTT rollout steps per training batch (`>= 1`).",
         pub self_forcing_prob: f32 => "Self-Forcing context substitution probability in `[0, 1]`.",
-        pub self_forcing_steps: usize => "Chained single-step Self-Forcing rollout steps (`>= 1`).",
+        pub self_forcing_steps: u32 => "Chained single-step Self-Forcing rollout steps (`>= 1`).",
         pub self_forcing_ramp_epochs: u32 =>
             "Linear ramp duration in epochs for Self-Forcing probability (`0` disables ramping).",
         pub context_noise_std: f32 =>
@@ -92,7 +126,7 @@ api_structs! {
     }
     /// One unified perception-and-world step report, including current and anticipated detections.
     OmniStepReport {
-        pub step: usize => "0-based step index within the episode or rollout.",
+        pub step: u64 => "0-based step index within the episode or rollout.",
         #[serde(default)] pub action_desc: String => "Human-readable description of the applied action.",
         #[serde(default)] pub detections: Vec<ScoredBox> => "Current-frame object detections, highest score first.",
         #[serde(default)] pub anticipated_detections: Vec<ScoredBox> =>
@@ -107,7 +141,7 @@ api_structs! {
     }
     /// Predicted detections and auxiliary scalars at a single future rollout horizon.
     OmniForecastStep {
-        pub horizon: usize => "1-based rollout horizon offset from the current frame.",
+        pub horizon: u32 => "1-based rollout horizon offset from the current frame.",
         #[serde(default)] pub detections: Vec<ScoredBox> => "Predicted object detections at this horizon.",
         #[serde(default)] pub reward: Option<f32> =>
             "Predicted scalar reward at this horizon, or `null` when unavailable.",
@@ -122,7 +156,7 @@ api_structs! {
         pub precision: f64 => "Detection precision.",
         pub recall: f64 => "Detection recall.",
         pub f1: f64 => "Detection F1 score.",
-        pub num_frames: usize => "Number of evaluated frames.",
+        pub num_frames: u64 => "Number of evaluated frames.",
     }
     /// Axis 2 of [`OmniEvalReport`]: detection accuracy under a degraded stress condition, comparing stateless vs temporal recovery.
     OmniStressDetectionAxis {
@@ -139,7 +173,7 @@ api_structs! {
     /// Axis 3 of [`OmniEvalReport`]: anticipatory detection accuracy on imagined future frames at a given horizon.
     [Copy, Default]
     OmniForecastAxis {
-        pub horizon: usize => "1-based future rollout horizon.",
+        pub horizon: u32 => "1-based future rollout horizon.",
         pub map50: f64 => "Forecast detection mAP@0.50 against ground-truth future boxes.",
         pub map50_95: f64 => "Forecast detection mAP@0.50:0.95 against ground-truth future boxes.",
         pub recall: f64 => "Forecast detection recall.",
@@ -147,11 +181,14 @@ api_structs! {
     /// Axis 4 of [`OmniEvalReport`]: generative world-model fidelity, action controllability, entity tracking, and auxiliary heads.
     [Copy, Default]
     OmniWorldAxis {
-        pub psnr_1: f64 => "1-step predicted frame PSNR (dB).",
-        pub psnr_mean: f64 => "Mean PSNR (dB) across the evaluated rollout horizon.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub psnr_1: Option<f64> => "1-step predicted frame PSNR (dB), or `null` when non-finite / unavailable.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub psnr_mean: Option<f64> => "Mean PSNR (dB) across the evaluated rollout horizon, or `null` when non-finite / unavailable.",
         pub ssim_1: f64 => "1-step predicted frame SSIM.",
         pub ssim_mean: f64 => "Mean SSIM across the evaluated rollout horizon.",
-        pub copy_last_delta_psnr: f64 => "PSNR gain (dB) over copying the last context frame.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub copy_last_delta_psnr: Option<f64> => "PSNR gain (dB) over copying the last context frame, or `null` when undefined / non-finite.",
         #[serde(default)] pub acs_accuracy: Option<f64> =>
             "Pixel-level action-conditioning sensitivity accuracy, when evaluated.",
         pub acs_divergence: f64 => "Action-conditioning sensitivity divergence (mean L1 pixel diff).",
@@ -259,7 +296,7 @@ pub enum OmniPlanObjective {
         /// Class name of the target object to align with.
         target_class: String,
         /// Image axis to align along (`"x"` or `"y"`).
-        axis: String,
+        axis: OmniAxis,
         /// Weight on axis alignment error reduction.
         #[serde(default = "crate::default_one_f32")]
         weight: f32,
@@ -307,7 +344,8 @@ mod tests {
             assert_eq!(serde_json::from_value::<OmniScale>(json!(wire)).unwrap(), scale);
         }
         assert_eq!(OmniScale::parse("xl"), None);
-        assert!(serde_json::from_value::<OmniScale>(json!("xl")).is_err());
+        assert_eq!(serde_json::from_value::<OmniScale>(json!("xl")).unwrap(), OmniScale::Unknown);
+        assert_eq!(OmniScale::Unknown.as_str(), "unknown");
 
         assert_eq!(
             OmniTrainMode::ALL,
@@ -325,6 +363,22 @@ mod tests {
             assert_eq!(serde_json::from_value::<OmniTrainMode>(json!(wire)).unwrap(), mode);
         }
         assert_eq!(OmniTrainMode::parse("invalid"), None);
+        assert_eq!(
+            serde_json::from_value::<OmniTrainMode>(json!("future_mode")).unwrap(),
+            OmniTrainMode::Unknown
+        );
+        assert_eq!(OmniTrainMode::Unknown.as_str(), "unknown");
+
+        assert_eq!(OmniAxis::ALL, [OmniAxis::X, OmniAxis::Y]);
+        for (axis, wire) in [(OmniAxis::X, "x"), (OmniAxis::Y, "y")] {
+            assert_eq!(axis.as_str(), wire);
+            assert_eq!(OmniAxis::parse(wire), Some(axis));
+            assert_eq!(serde_json::to_value(axis).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<OmniAxis>(json!(wire)).unwrap(), axis);
+        }
+        assert_eq!(OmniAxis::parse("z"), None);
+        assert!(serde_json::from_value::<OmniAxis>(json!("z")).is_err());
+        assert!(serde_json::from_value::<OmniAxis>(json!("X")).is_err());
     }
 
     #[test]
@@ -347,6 +401,22 @@ mod tests {
         };
         round_trip(&summary);
 
+        // Minimal OmniModelSummary omitting #[serde(default)] fields.
+        let min_summary: OmniModelSummary = serde_json::from_value(json!({
+            "arch": "folo-omni-tiny",
+            "scale": "tiny",
+            "image_size": [64, 64],
+            "num_classes": 4,
+            "context_len": 4,
+            "memory_channels": 0,
+            "params": 123456
+        }))
+        .unwrap();
+        assert!(min_summary.class_names.is_empty());
+        assert!(!min_summary.has_reward_done);
+        assert!(!min_summary.object_prior_enabled);
+        assert!(!min_summary.predictive_fusion_enabled);
+
         let from_empty: OmniTrainConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty, OmniTrainConfig::default());
         assert_eq!(from_empty.mode, OmniTrainMode::Joint);
@@ -357,6 +427,16 @@ mod tests {
         assert_eq!(from_empty.bptt_steps, 1);
         assert_eq!(from_empty.self_forcing_steps, 1);
         round_trip(&from_empty);
+
+        // Partial OmniTrainConfig inherits defaults for omitted fields.
+        let partial: OmniTrainConfig =
+            serde_json::from_value(json!({"dataset": "/data/arena", "epochs": 10})).unwrap();
+        assert_eq!(partial.dataset, "/data/arena");
+        assert_eq!(partial.epochs, 10);
+        assert_eq!(partial.batch_size, 16);
+        assert!(partial.use_ema);
+        assert_eq!(partial.bptt_steps, 1);
+        assert_eq!(partial.det_loss_weight, 1.0);
 
         let custom: OmniTrainConfig = serde_json::from_value(json!({
             "dataset": "/data/arena",
@@ -412,9 +492,10 @@ mod tests {
         };
         round_trip(&forecast);
 
-        // Minimal payloads with omitted optional fields decode cleanly.
+        // Minimal payloads with omitted optional fields and > u32::MAX step decode cleanly.
         let minimal_step: OmniStepReport =
-            serde_json::from_value(json!({"step": 0, "step_ms": 5.0})).unwrap();
+            serde_json::from_value(json!({"step": 4_294_967_296_u64, "step_ms": 5.0})).unwrap();
+        assert_eq!(minimal_step.step, 4_294_967_296_u64);
         assert!(minimal_step.detections.is_empty());
         assert!(minimal_step.anticipated_detections.is_empty());
         assert_eq!((minimal_step.reward, minimal_step.done_prob, minimal_step.done), (None, None, None));
@@ -449,7 +530,7 @@ mod tests {
                 OmniPlanObjective::AlignAxis {
                     actor_class: "paddle".into(),
                     target_class: "ball".into(),
-                    axis: "y".into(),
+                    axis: OmniAxis::Y,
                     weight: 1.25,
                 },
                 "align_axis",
@@ -467,6 +548,21 @@ mod tests {
         let nr: OmniPlanObjective = serde_json::from_value(json!({"kind": "neural_reward"})).unwrap();
         assert_eq!(nr, OmniPlanObjective::NeuralReward { weight: 1.0 });
 
+        let approach: OmniPlanObjective = serde_json::from_value(json!({
+            "kind": "approach",
+            "actor_class": "player",
+            "target_class": "star"
+        }))
+        .unwrap();
+        assert_eq!(
+            approach,
+            OmniPlanObjective::Approach {
+                actor_class: "player".into(),
+                target_class: "star".into(),
+                weight: 1.0,
+            }
+        );
+
         let align: OmniPlanObjective = serde_json::from_value(json!({
             "kind": "align_axis",
             "actor_class": "paddle",
@@ -479,9 +575,20 @@ mod tests {
             OmniPlanObjective::AlignAxis {
                 actor_class: "paddle".into(),
                 target_class: "ball".into(),
-                axis: "x".into(),
+                axis: OmniAxis::X,
                 weight: 1.0,
             }
+        );
+
+        // Invalid axis fails deserialization.
+        assert!(
+            serde_json::from_value::<OmniPlanObjective>(json!({
+                "kind": "align_axis",
+                "actor_class": "paddle",
+                "target_class": "ball",
+                "axis": "z"
+            }))
+            .is_err()
         );
     }
 
@@ -514,11 +621,11 @@ mod tests {
                 OmniForecastAxis { horizon: 4, map50: 0.76, map50_95: 0.51, recall: 0.79 },
             ],
             world: OmniWorldAxis {
-                psnr_1: 31.4,
-                psnr_mean: 27.8,
+                psnr_1: Some(31.4),
+                psnr_mean: Some(27.8),
                 ssim_1: 0.95,
                 ssim_mean: 0.89,
-                copy_last_delta_psnr: 4.3,
+                copy_last_delta_psnr: Some(4.3),
                 acs_accuracy: Some(0.97),
                 acs_divergence: 0.085,
                 object_acs_accuracy: Some(0.96),
@@ -536,6 +643,34 @@ mod tests {
             mpc_episode_return: Some(14.5),
         };
         round_trip(&report);
+
+        // Zero-MSE (+inf PSNR) and static-clip (NaN delta PSNR) normalize cleanly to null/None.
+        let mut non_finite = report.world;
+        non_finite.psnr_1 = Some(f64::INFINITY);
+        non_finite.psnr_mean = Some(f64::NEG_INFINITY);
+        non_finite.copy_last_delta_psnr = Some(f64::NAN);
+        let serialized = serde_json::to_string(&non_finite).unwrap();
+        let decoded: OmniWorldAxis = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded.psnr_1, None);
+        assert_eq!(decoded.psnr_mean, None);
+        assert_eq!(decoded.copy_last_delta_psnr, None);
+
+        // Minimal OmniEvalReport omitting optional/defaulted fields decodes cleanly.
+        let minimal: OmniEvalReport = serde_json::from_value(json!({
+            "entry_name": "test",
+            "env_name": "arena",
+            "engine_version": 1,
+            "fingerprint": "abc",
+            "detection": {"map50": 0.5, "map50_95": 0.3, "precision": 0.5, "recall": 0.5, "f1": 0.5, "num_frames": 4_294_967_296_u64},
+            "world": {"ssim_1": 0.9, "ssim_mean": 0.8, "acs_divergence": 0.01},
+            "speed": {"detect_ms": 1.0, "rollout_step_ms": 2.0, "rollout_fps": 500.0}
+        }))
+        .unwrap();
+        assert_eq!(minimal.detection.num_frames, 4_294_967_296_u64);
+        assert!(minimal.stress_detection.is_empty());
+        assert!(minimal.forecast.is_empty());
+        assert_eq!(minimal.world.psnr_1, None);
+        assert_eq!(minimal.mpc_episode_return, None);
     }
 
     #[cfg(feature = "schema")]
@@ -545,11 +680,16 @@ mod tests {
         for wire in ["\"tiny\"", "\"n\"", "\"s\"", "\"m\""] {
             assert!(scale_schema.contains(wire), "OmniScale schema missing {wire}: {scale_schema}");
         }
+        assert!(!scale_schema.contains("\"unknown\""), "OmniScale schema leaked unknown: {scale_schema}");
 
         let mode_schema = serde_json::to_value(schemars::schema_for!(OmniTrainMode)).unwrap().to_string();
         for wire in ["\"joint\"", "\"vision_only\"", "\"world_self_supervised\""] {
             assert!(mode_schema.contains(wire), "OmniTrainMode schema missing {wire}: {mode_schema}");
         }
+        assert!(!mode_schema.contains("\"unknown\""), "OmniTrainMode schema leaked unknown: {mode_schema}");
+
+        let axis_schema = serde_json::to_value(schemars::schema_for!(OmniAxis)).unwrap().to_string();
+        assert!(axis_schema.contains("\"x\"") && axis_schema.contains("\"y\""), "{axis_schema}");
 
         let obj_schema = serde_json::to_value(schemars::schema_for!(OmniPlanObjective)).unwrap().to_string();
         for wire in ["\"neural_reward\"", "\"approach\"", "\"avoid\"", "\"align_axis\"", "\"keep_visible\""] {
@@ -559,6 +699,7 @@ mod tests {
         let _ = [
             serde_json::to_value(schemars::schema_for!(OmniScale)).unwrap(),
             serde_json::to_value(schemars::schema_for!(OmniTrainMode)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(OmniAxis)).unwrap(),
             serde_json::to_value(schemars::schema_for!(OmniModelSummary)).unwrap(),
             serde_json::to_value(schemars::schema_for!(OmniTrainConfig)).unwrap(),
             serde_json::to_value(schemars::schema_for!(OmniStepReport)).unwrap(),
