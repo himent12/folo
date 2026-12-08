@@ -1,13 +1,18 @@
 //! SOTA Multi-Task Joint Vision-World Objective ([`OmniObjective`]) combining:
 //! - **Object-Aware Rectified Flow** (`x1`-MSE + Charbonnier L1 + spatial-gradient edge MSE weighted
 //!   by a batch-mean-normalized feathered entity mask or detached detector pseudo-saliency),
+//! - **Self-Perceptual Multi-Scale Feature Loss** (`perceptual_loss_weight`): matches `P3 + P4 + P5`
+//!   features of `x1_pred = x_t + (1 - t) * v_pred` against clean `x1` through a frozen independent
+//!   EMA `teacher.encoder` (Charbonnier L1 + epsilon-normalized cosine direction distance weighted
+//!   by `0.25 + 0.75 * t`), flowing gradients strictly through `x1_pred` (never differentiating
+//!   `model.encoder` or `teacher.encoder` as the perceptual feature extractor),
 //! - **Multi-scale object detection** (`TAL/MAL`, `BCE/VFL/QFL`, `CIoU/R-PIoU`, `DFL`, optional
 //!   geometric IoU quality head, and optional NMS-free `O2o` branch) with zero duplicate encoder/neck
 //!   passes,
-//! - **Low-`t`-weighted JEPA future feature prediction** aligning `FuturePyramid` with detached clean
-//!   next-frame neck features,
-//! - **Low-`t`-weighted anticipatory future detection** supervising `decode_future_head(future_pyramid)`
-//!   on the `t <= 0.5` subset against `t+1` ground-truth boxes,
+//! - **Calibrated JEPA future feature prediction & anticipatory future detection**: combines fast
+//!   low-`t` (`t <= 0.5`) supervision with strictly causal self-generated high-`t` (`t > 0.5`)
+//!   `FuturePyramid` calibration (`x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()`, zero `x1`
+//!   leakage, decoder-skipping bottleneck pass),
 //! - **Temporal Occlusion Training** supervising `forward_vision_with_prior` through
 //!   [`crate::PredictiveFusionGate`] on deterministically corrupted target frames,
 //! - **Optional Rectified-Flow Self-Consistency / Shortcut distillation** and **auxiliary symlog
@@ -21,6 +26,7 @@ pub mod mask;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
+use folo_nn::Module;
 use folo_vision::loss::{ImageTargets, targets_from_normalized};
 use folo_world::symlog;
 use serde::{Deserialize, Serialize};
@@ -32,10 +38,11 @@ pub use corrupt::{
 pub use mask::{build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes};
 
 use loss_helpers::{
-    apply_cfg_dropout, build_binary_one_hot_weighted, compute_head_detection_loss,
-    compute_omni_shortcut_predictions, detach_perception_ctx, extract_perception_and_optional_head,
-    frame_boxes_to_image_targets, jepa_future_feat_loss, match_dtype, select_future_pyramid, to_device_f32,
-    weighted_charbonnier_mean, weighted_spatial_gradient_mse,
+    apply_cfg_dropout, build_binary_one_hot_weighted, compute_causal_high_t_future_pyramid,
+    compute_head_detection_loss, compute_omni_shortcut_predictions, detach_perception_ctx,
+    extract_perception_and_optional_head, frame_boxes_to_image_targets, jepa_future_feat_loss, match_dtype,
+    merge_future_pyramids, self_perceptual_feature_loss, to_device_f32, weighted_charbonnier_mean,
+    weighted_spatial_gradient_mse,
 };
 
 use crate::error::{OmniError, Result};
@@ -48,11 +55,14 @@ pub struct OmniLossValues {
     pub total: f32,
     /// Object-weighted Rectified Flow loss (`x1`-MSE + Charbonnier L1 + edge MSE).
     pub flow: f32,
+    /// Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).
+    #[serde(default)]
+    pub perceptual: f32,
     /// Current-frame detection loss (`box + cls + dfl + iou`).
     pub det: f32,
-    /// Low-`t`-weighted JEPA future feature pyramid loss.
+    /// Calibrated JEPA future feature pyramid loss.
     pub future_feat: f32,
-    /// Low-`t`-weighted anticipatory future detection loss.
+    /// Calibrated anticipatory future detection loss.
     pub future_det: f32,
     /// Temporal occlusion/corruption recovery detection loss through `PredictiveFusionGate`.
     pub temporal_det: f32,
@@ -69,6 +79,7 @@ impl OmniLossValues {
     pub fn is_finite(&self) -> bool {
         self.total.is_finite()
             && self.flow.is_finite()
+            && self.perceptual.is_finite()
             && self.det.is_finite()
             && self.future_feat.is_finite()
             && self.future_det.is_finite()
@@ -88,11 +99,13 @@ pub struct OmniLoss {
     pub total_value: f32,
     /// Object-weighted Rectified Flow loss.
     pub flow: f32,
+    /// Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).
+    pub perceptual: f32,
     /// Current-frame detection loss.
     pub det: f32,
-    /// Low-`t`-weighted JEPA future feature pyramid loss.
+    /// Calibrated JEPA future feature pyramid loss.
     pub future_feat: f32,
-    /// Low-`t`-weighted anticipatory future detection loss.
+    /// Calibrated anticipatory future detection loss.
     pub future_det: f32,
     /// Temporal occlusion/corruption recovery detection loss.
     pub temporal_det: f32,
@@ -113,6 +126,7 @@ impl OmniLoss {
         OmniLossValues {
             total: self.total_value,
             flow: self.flow,
+            perceptual: self.perceptual,
             det: self.det,
             future_feat: self.future_feat,
             future_det: self.future_det,
@@ -136,6 +150,7 @@ impl OmniLoss {
 pub(crate) struct OmniLossTensors {
     pub(crate) total: Tensor,
     pub(crate) flow: Option<Tensor>,
+    pub(crate) perceptual: Option<Tensor>,
     pub(crate) det: Option<Tensor>,
     pub(crate) future_feat: Option<Tensor>,
     pub(crate) future_det: Option<Tensor>,
@@ -157,7 +172,7 @@ fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result<()> {
 }
 
 impl OmniLossTensors {
-    /// Pack and download `[total, flow, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
+    /// Pack and download `[total, flow, perceptual, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
     /// in a single GPU→CPU transfer.
     pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
         #[cfg(target_arch = "wasm32")]
@@ -174,6 +189,7 @@ impl OmniLossTensors {
                 &[
                     self.total.detach().reshape([1])?,
                     opt(&self.flow)?,
+                    opt(&self.perceptual)?,
                     opt(&self.det)?,
                     opt(&self.future_feat)?,
                     opt(&self.future_det)?,
@@ -189,13 +205,14 @@ impl OmniLossTensors {
         Ok(OmniLossValues {
             total: vals[0],
             flow: vals[1],
-            det: vals[2],
-            future_feat: vals[3],
-            future_det: vals[4],
-            temporal_det: vals[5],
-            shortcut: vals[6],
-            reward: vals[7],
-            done: vals[8],
+            perceptual: vals[2],
+            det: vals[3],
+            future_feat: vals[4],
+            future_det: vals[5],
+            temporal_det: vals[6],
+            shortcut: vals[7],
+            reward: vals[8],
+            done: vals[9],
         })
     }
 
@@ -205,6 +222,7 @@ impl OmniLossTensors {
             total: self.total,
             total_value: v.total,
             flow: v.flow,
+            perceptual: v.perceptual,
             det: v.det,
             future_feat: v.future_feat,
             future_det: v.future_det,
@@ -242,9 +260,18 @@ impl OmniObjective {
     ///    perception forwards.
     /// 2. Computes **Object-Aware Rectified Flow** (`x1`-MSE + Charbonnier L1 + edge MSE) weighted by
     ///    the combined current+next-frame entity mask (or detached P3 pseudo-saliency if no boxes are
-    ///    present), plus optional shortcut distillation and symlog reward / done losses.
-    /// 3. Computes low-`t`-weighted **JEPA future feature prediction** (`future_feat`) and `t <= 0.5`
-    ///    **anticipatory future detection** (`future_det`) against clean `x1` + `next_boxes`.
+    ///    present), optional **Self-Perceptual** `P3 + P4 + P5` feature matching through an independent
+    ///    frozen EMA `teacher.encoder` (requires frozen `teacher.encoder` params with
+    ///    `requires_grad = false`, as guaranteed by `ModelEma`; skipped cleanly if `teacher` is `None`
+    ///    or aliases `model` so gradients flow only through `x1_pred` and never differentiate
+    ///    `model.encoder` as the perceptual judge), plus optional shortcut distillation and symlog
+    ///    reward / done losses.
+    /// 3. Computes calibrated **JEPA future feature prediction** (`future_feat`, per-sample weighted
+    ///    by `(1 - t).max(0.5)`) and **anticipatory future detection** (`future_det`, batch-mean
+    ///    detection loss scaled by `mean((1 - t).max(0.5))`): uses the main forward pass for `t <= 0.5`
+    ///    and a strictly causal self-generated bottleneck pass
+    ///    (`x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()`) for `t > 0.5` so high-`t`
+    ///    supervision has zero `x1` leakage.
     /// 4. Computes **Temporal Occlusion Training** (`temporal_det`) via `forward_vision_with_prior` on
     ///    deterministically corrupted `x1` using a strictly causal detached `t = 0` `FuturePyramid`
     ///    (zero `x1` leakage).
@@ -341,6 +368,7 @@ impl OmniObjective {
             total: det_t,
             total_value: det_val,
             flow: 0.0,
+            perceptual: 0.0,
             det: det_val,
             future_feat: 0.0,
             future_det: 0.0,
@@ -510,12 +538,15 @@ impl OmniObjective {
             Tensor::full_with([b, 1, h, w], 1.0, DType::F32, device)?
         };
 
-        // 7. Unified velocity + optional reward/done + optional memory + optional FuturePyramid.
+        // 7. Unified velocity + optional reward/done + optional memory + optional low-t FuturePyramid.
         let need_future_feat = cfg.future_feat_weight > 0.0;
         let need_future_det = cfg.future_det_weight > 0.0 && next_boxes.is_some();
         let need_temporal_det =
             cfg.temporal_det_weight > 0.0 && next_boxes.is_some() && mcfg.predictive_fusion;
         let emit_future = need_future_feat || need_future_det;
+        let high_t_idx: Vec<u32> =
+            t_vals.iter().enumerate().filter_map(|(bi, &tv)| (tv > 0.5).then_some(bi as u32)).collect();
+        let any_low_t = high_t_idx.len() < b;
 
         let pred = model.predict_velocity_omni(
             &x_t,
@@ -525,10 +556,10 @@ impl OmniObjective {
             &action_in,
             memory,
             perception_ctx.as_ref(),
-            emit_future,
+            emit_future && any_low_t,
         )?;
         let memory_out = pred.memory_out;
-        let future_pyramid = pred.future_pyramid;
+        let main_future_pyramid = pred.future_pyramid;
 
         // 7b. Optional Rectified-Flow Shortcut Self-Consistency distillation (reusing perception_ctx).
         let shortcut_pair = if cfg.shortcut_consistency_weight > 0.0 {
@@ -552,6 +583,49 @@ impl OmniObjective {
             None
         };
 
+        // 7c. Optional Self-Perceptual multi-scale (P3 + P4 + P5) feature extraction via a frozen
+        //     independent EMA `teacher.encoder` (pixel-space models only). When `teacher` is `None`
+        //     or aliases `model`, skip cleanly so gradients flow only through `x1_pred` and never
+        //     differentiate `model.encoder` as the perceptual feature extractor.
+        let perceptual_teacher = (cfg.perceptual_loss_weight > 0.0 && !mcfg.latent_space)
+            .then(|| teacher.filter(|t| !std::ptr::eq(*t, model)))
+            .flatten();
+        let perceptual_pyrs = if let Some(p_teacher) = perceptual_teacher {
+            if p_teacher.device() != device {
+                return Err(OmniError::Invalid(format!(
+                    "OmniObjective: perceptual teacher device ({:?}) != input device ({device:?})",
+                    p_teacher.device()
+                )));
+            }
+            if p_teacher.config().latent_channels != mcfg.latent_channels {
+                return Err(OmniError::Invalid(format!(
+                    "OmniObjective: perceptual teacher latent_channels ({}) != model latent_channels ({})",
+                    p_teacher.config().latent_channels,
+                    mcfg.latent_channels
+                )));
+            }
+            if p_teacher.encoder.parameters().iter().any(Tensor::requires_grad) {
+                return Err(OmniError::Invalid(
+                    "OmniObjective: perceptual teacher encoder parameters must be frozen (`requires_grad = false`, e.g. via `ModelEma`) so backward never computes gradients for teacher weights"
+                        .into(),
+                ));
+            }
+            let x1_pred_f32 = with_autocast(false, || -> Result<Tensor> {
+                let v_pred_f32 = match_dtype(&pred.velocity, DType::F32)?;
+                Ok(x_t.add(&one_minus_t.mul(&v_pred_f32)?)?)
+            })?;
+            let x1_pred_enc = match_dtype(&x1_pred_f32, p_teacher.weight_dtype())?;
+            let pred_pyr = p_teacher.encoder.forward(&x1_pred_enc)?;
+            let tgt_pyr = {
+                let _ng = no_grad();
+                let x1_enc = match_dtype(&x1_f32, p_teacher.weight_dtype())?;
+                p_teacher.encoder.forward(&x1_enc)?
+            };
+            Some((pred_pyr, tgt_pyr))
+        } else {
+            None
+        };
+
         // 8. Optional detached clean next-frame neck features for JEPA future_feat loss.
         let target_neck_opt = if need_future_feat {
             let _ng = no_grad();
@@ -570,34 +644,15 @@ impl OmniObjective {
             None
         };
 
-        // 10. Optional anticipatory future detection forward on the low-t (t <= 0.5) subset.
-        let future_det_head = if need_future_det {
-            let low_t_idx: Vec<u32> =
-                t_vals.iter().enumerate().filter_map(|(bi, &tv)| (tv <= 0.5).then_some(bi as u32)).collect();
-            if low_t_idx.is_empty() {
-                None
-            } else {
-                let fp = future_pyramid.as_ref().expect("emit_future enabled");
-                let fp_sub = select_future_pyramid(fp, &low_t_idx, b)?;
-                let head = model.decode_future_head(&fp_sub, pixel_hw)?;
-                let all_next = next_targets_opt.as_ref().expect("parsed");
-                let sub_targets: Vec<ImageTargets> =
-                    low_t_idx.iter().map(|&idx| all_next[idx as usize].clone()).collect();
-                let low_t_scale: f32 =
-                    low_t_idx.iter().map(|&idx| 1.0 - t_vals[idx as usize]).sum::<f32>() / (b as f32);
-                Some((head, sub_targets, low_t_scale))
-            }
-        } else {
-            None
-        };
-
-        // 11. Optional Temporal Occlusion Training forward through PredictiveFusionGate.
+        // 10. Optional Temporal Occlusion Training forward through PredictiveFusionGate.
         //     ALWAYS uses a strictly causal detached `t = 0` future pyramid (never from `x_t` with
         //     `t > 0` or Gaussian `z0`) computed from deterministic `z0 = 0` (matching
         //     `TemporalDetectEngine`'s known-action causal prior policy) so `x1` can never leak
         //     into the temporal prior and training always matches inference.
-        let (temporal_head_opt, temporal_prior_opt) = if need_temporal_det {
-            let detached_prior = {
+        //     When high-t FuturePyramid calibration is also active, we reuse `prior_out.velocity`
+        //     (`x1_hat_causal` at `t = 0, z0 = 0`) for free with zero extra `no_grad` dynamics calls.
+        let (temporal_head_opt, temporal_prior_opt, x1_hat_causal_full) = if need_temporal_det {
+            let (detached_prior, causal_x1_hat) = {
                 let _ng = no_grad();
                 let z0_det = Tensor::zeros_with([b, c, h, w], DType::F32, device)?;
                 let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
@@ -614,7 +669,16 @@ impl OmniObjective {
                     true,
                 )?;
                 let fp = prior_out.future_pyramid.expect("emit_future = true");
-                FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }
+                let x1_hat = if emit_future && !high_t_idx.is_empty() {
+                    let v_f32 = with_autocast(false, || -> Result<Tensor> {
+                        let v = match_dtype(&prior_out.velocity, DType::F32)?;
+                        Ok(if mcfg.latent_space { v } else { v.clamp(-1.0, 1.0)? })
+                    })?;
+                    Some(v_f32.detach())
+                } else {
+                    None
+                };
+                (FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }, x1_hat)
             };
             let (x1_corrupt, _) = corrupt_target_frames_with_boxes_in_space(
                 &x1_f32,
@@ -624,9 +688,55 @@ impl OmniObjective {
                 rng,
             )?;
             let (head, _, _) = model.forward_vision_with_prior(&x1_corrupt, &detached_prior)?;
-            (Some(head), Some(detached_prior))
+            (Some(head), Some(detached_prior), causal_x1_hat)
         } else {
-            (None, None)
+            (None, None, None)
+        };
+
+        // 11. Build calibrated FuturePyramid across the full batch:
+        //     - `t <= 0.5` rows reuse `main_future_pyramid` (zero extra dynamics compute),
+        //     - `t > 0.5` rows replace leaky GT `x_t` with strictly causal self-generated
+        //       `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()` through the decoder-skipping
+        //       bottleneck path (`predict_future_pyramid_only`), eliminating `x1` leakage while
+        //       keeping `FuturePyramidAdapter` calibrated across the full `t in [0, 0.95]` range.
+        let future_pyramid = if emit_future {
+            if high_t_idx.is_empty() {
+                main_future_pyramid
+            } else {
+                let fp_high = compute_causal_high_t_future_pyramid(
+                    model,
+                    x1_hat_causal_full.as_ref(),
+                    &z0,
+                    &ctx_noisy,
+                    &t_vals,
+                    &tau_dev,
+                    &action_in,
+                    memory,
+                    perception_ctx.as_ref(),
+                    &high_t_idx,
+                    b,
+                    device,
+                )?;
+                if !any_low_t {
+                    Some(fp_high)
+                } else {
+                    let base = main_future_pyramid.as_ref().expect("emit_future && any_low_t");
+                    Some(merge_future_pyramids(base, &fp_high, &high_t_idx, b)?)
+                }
+            }
+        } else {
+            None
+        };
+
+        // 11b. Optional anticipatory future detection forward on the full calibrated FuturePyramid.
+        let future_det_head = if need_future_det {
+            let fp = future_pyramid.as_ref().expect("emit_future enabled");
+            let head = model.decode_future_head(fp, pixel_hw)?;
+            let next_targets = next_targets_opt.as_ref().expect("parsed");
+            let fp_scale: f32 = t_vals.iter().map(|&tv| (1.0 - tv).max(0.5)).sum::<f32>() / (b as f32);
+            Some((head, next_targets, fp_scale))
+        } else {
+            None
         };
 
         // 12. Assemble ALL loss reductions strictly in F32 with autocast disabled.
@@ -652,6 +762,19 @@ impl OmniObjective {
             }
             let mut total = flow_loss.clone();
 
+            // 12a-2. Self-Perceptual multi-scale (P3 + P4 + P5) teacher-encoder feature loss.
+            //        Weighted by `0.25 + 0.75 * t` in [0.25, 1.0] so high-noise `t ~ 0` uncertainty
+            //        never dominates clean high-`t` edge/object sharpening while still supervising
+            //        1-step `t = 0` predictions.
+            let perceptual_opt = if let Some((pred_pyr, tgt_pyr)) = &perceptual_pyrs {
+                let perc_t_weight = t_4d.mul_scalar(0.75)?.add_scalar(0.25)?;
+                let pl = self_perceptual_feature_loss(pred_pyr, tgt_pyr, &perc_t_weight)?;
+                total = total.add(&pl.mul_scalar(cfg.perceptual_loss_weight)?)?;
+                Some(pl)
+            } else {
+                None
+            };
+
             // 12b. Current-frame object detection loss.
             let det_opt = if let (Some(head), Some(cb)) = (cur_head_opt, cur_boxes) {
                 let cur_targets = frame_boxes_to_image_targets(
@@ -673,25 +796,27 @@ impl OmniObjective {
                 None
             };
 
-            // 12c. Low-t-weighted JEPA future feature pyramid loss.
+            // 12c. Calibrated JEPA future feature pyramid loss weighted per-sample by `(1 - t).max(0.5)`.
             let future_feat_opt = if let (Some(fp), Some(tgt_neck)) = (&future_pyramid, &target_neck_opt) {
-                let ff = jepa_future_feat_loss(fp, tgt_neck, &one_minus_t)?;
+                let fp_weight_4d = one_minus_t.maximum_scalar(0.5)?;
+                let ff = jepa_future_feat_loss(fp, tgt_neck, &fp_weight_4d)?;
                 total = total.add(&ff.mul_scalar(cfg.future_feat_weight)?)?;
                 Some(ff)
             } else {
                 None
             };
 
-            // 12d. Low-t-weighted anticipatory future detection loss (batch-normalized by `B`).
-            let future_det_opt = if let Some((f_head, sub_targets, low_t_scale)) = future_det_head {
+            // 12d. Calibrated anticipatory future detection loss on the full batch, scaled by the
+            //      batch mean `mean((1 - t).max(0.5))` to keep TAL batch normalization intact.
+            let future_det_opt = if let Some((f_head, next_targets, fp_scale)) = future_det_head {
                 let fd_raw = compute_head_detection_loss(
                     &f_head,
-                    &sub_targets,
+                    next_targets,
                     &cfg.loss_cfg,
                     cfg.iou_loss_weight,
                     o2m_w,
                 )?;
-                let fd = fd_raw.mul_scalar(low_t_scale)?;
+                let fd = fd_raw.mul_scalar(fp_scale)?;
                 total = total.add(&fd.mul_scalar(cfg.future_det_weight)?)?;
                 Some(fd)
             } else {
@@ -765,6 +890,7 @@ impl OmniObjective {
             Ok(OmniLossTensors {
                 total,
                 flow: Some(flow_loss),
+                perceptual: perceptual_opt,
                 det: det_opt,
                 future_feat: future_feat_opt,
                 future_det: future_det_opt,

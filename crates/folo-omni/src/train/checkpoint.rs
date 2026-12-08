@@ -22,6 +22,13 @@ use crate::error::{OmniError, Result};
 use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights};
 use crate::model::FoloOmniModel;
 
+/// Revision of [`crate::OmniObjective`] loss scaling stored in checkpoint metadata (`folo.omni.objective_rev`).
+///
+/// Bumped from implicit legacy `1` to `2` when high-`t` (`t > 0.5`) causal `FuturePyramid`
+/// calibration changed the scale of `train_loss.total` on high-`t` batches so legacy checkpoints
+/// saved with `best_from_val = false` reset their incomparable training-loss best threshold cleanly.
+const OMNI_OBJECTIVE_REV: u32 = 2;
+
 /// Everything needed to write a full resumable `folo.task = "omni"` training checkpoint.
 pub struct OmniCheckpointParts<'a> {
     /// Live training model.
@@ -60,6 +67,8 @@ pub struct OmniResumed {
     pub scaler: Option<GradScaler>,
     /// Saved provenance of `resumed.best.fitness`.
     pub best_from_val: Option<bool>,
+    /// Saved `folo.omni.objective_rev` (`1` for legacy pre-calibration checkpoints without the key).
+    pub objective_rev: u32,
 }
 
 /// Write a full resumable `folo.task = "omni"` checkpoint (`folo.kind = "checkpoint"`) atomically.
@@ -76,6 +85,7 @@ pub fn save_omni_checkpoint(path: impl AsRef<Path>, parts: &OmniCheckpointParts<
     }
     cm.extra
         .insert("folo.omni.best_from_val".into(), if parts.best_from_val { "true" } else { "false" }.into());
+    cm.extra.insert("folo.omni.objective_rev".into(), OMNI_OBJECTIVE_REV.to_string());
     let nn_parts = CheckpointParts {
         model: parts.model,
         ema: parts.ema,
@@ -151,8 +161,14 @@ pub fn resume_omni_checkpoint(
         }
         None => None,
     };
+    let objective_rev = match cm.extra.get("folo.omni.objective_rev").map(String::as_str) {
+        Some(raw) => raw.parse::<u32>().map_err(|_| {
+            OmniError::Invalid(format!("invalid folo.omni.objective_rev metadata value {raw:?}"))
+        })?,
+        None => 1,
+    };
     let resumed = file.resume(model, optimizer, ema)?;
-    Ok(OmniResumed { meta, resumed, scaler, best_from_val })
+    Ok(OmniResumed { meta, resumed, scaler, best_from_val, objective_rev })
 }
 
 /// Summary of a partial transfer/upgrade weight load into [`FoloOmniModel`].
@@ -390,8 +406,9 @@ impl OmniTrainer {
         self.meta.default_denoise_steps = self.cfg.sample.num_steps;
         self.rng = resumed.resumed.rng;
         self.start_epoch = resumed.resumed.epoch as u32;
-        self.best = resumed.resumed.best;
         self.best_from_val = resumed.best_from_val.unwrap_or(false);
+        self.best =
+            resolve_resumed_best(resumed.resumed.best, self.best_from_val, resumed.objective_rev, &self.cfg);
         self.best_val_psnr = None;
         self.best_val_det_loss = None;
         if self.best_from_val
@@ -452,5 +469,170 @@ impl OmniTrainer {
     pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> {
         let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
         save_omni_weights(path, m, &self.meta, None)
+    }
+}
+
+/// True if `cfg`'s active training objective had its loss scale changed by rev-2 high-`t` (`t > 0.5`)
+/// causal `FuturePyramid` calibration (`VisionOnly`, `t_zero_prob == 1.0`, and runs with inactive
+/// future losses are unaffected).
+fn objective_scale_changed_since_rev1(cfg: &OmniTrainConfig) -> bool {
+    if cfg.objective.t_zero_prob >= 1.0 {
+        return false;
+    }
+    match cfg.mode {
+        OmniTrainMode::VisionOnly | OmniTrainMode::Unknown => false,
+        OmniTrainMode::WorldSelfSupervised => cfg.objective.future_feat_weight > 0.0,
+        OmniTrainMode::Joint => {
+            cfg.objective.future_feat_weight > 0.0 || cfg.objective.future_det_weight > 0.0
+        }
+    }
+}
+
+/// Preserve `best` on resume except when loading a legacy (`objective_rev < OMNI_OBJECTIVE_REV`)
+/// checkpoint whose `best.fitness` tracked `-train_loss.total` (`!best_from_val`) under an objective
+/// whose loss scale changed in rev 2.
+fn resolve_resumed_best(
+    best: BestState,
+    best_from_val: bool,
+    objective_rev: u32,
+    cfg: &OmniTrainConfig,
+) -> BestState {
+    if !best_from_val && objective_rev < OMNI_OBJECTIVE_REV && objective_scale_changed_since_rev1(cfg) {
+        BestState::default()
+    } else {
+        best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use folo_api::OmniTrainMode;
+    use folo_core::Device;
+    use folo_core::rng::Rng;
+    use folo_data::synthetic::{SyntheticConfig, write_yolo};
+    use folo_data::{ImageFormat, Split, open};
+    use folo_nn::io::{BestState, CheckpointParts, FileKind, FileMetadata, save_checkpoint_any};
+    use folo_test_support::TestDir;
+    use folo_world::{OdeSolver, WorldActionConfig};
+
+    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::io::OmniWeightsMeta;
+    use crate::model::FoloOmniModel;
+    use crate::objective::OmniObjectiveConfig;
+    use crate::train::{OmniTrainConfig, OmniTrainer};
+
+    use super::{OMNI_OBJECTIVE_REV, resolve_resumed_best};
+
+    #[test]
+    fn resolve_resumed_best_scopes_legacy_reset_to_affected_objectives() {
+        let saved = BestState { epoch: 5, fitness: Some(-0.42) };
+        let val_saved = BestState { epoch: 5, fitness: Some(32.5) };
+
+        let joint = OmniTrainConfig { mode: OmniTrainMode::Joint, ..OmniTrainConfig::default() };
+        let vision = OmniTrainConfig { mode: OmniTrainMode::VisionOnly, ..OmniTrainConfig::default() };
+        let self_sup_no_ff = OmniTrainConfig {
+            mode: OmniTrainMode::WorldSelfSupervised,
+            objective: OmniObjectiveConfig { future_feat_weight: 0.0, ..OmniObjectiveConfig::default() },
+            ..OmniTrainConfig::default()
+        };
+        let joint_t0_only = OmniTrainConfig {
+            mode: OmniTrainMode::Joint,
+            objective: OmniObjectiveConfig { t_zero_prob: 1.0, ..OmniObjectiveConfig::default() },
+            ..OmniTrainConfig::default()
+        };
+
+        assert_eq!(resolve_resumed_best(saved, false, 1, &joint), BestState::default());
+        assert_eq!(resolve_resumed_best(val_saved, true, 1, &joint), val_saved);
+        assert_eq!(resolve_resumed_best(saved, false, 1, &vision), saved);
+        assert_eq!(resolve_resumed_best(saved, false, 1, &self_sup_no_ff), saved);
+        assert_eq!(resolve_resumed_best(saved, false, 1, &joint_t0_only), saved);
+        assert_eq!(resolve_resumed_best(saved, false, OMNI_OBJECTIVE_REV, &joint), saved);
+    }
+
+    #[test]
+    fn legacy_vision_only_resume_without_val_preserves_original_best_on_worse_epoch() {
+        let ds_dir = TestDir::new("omni-legacy-vis-ds");
+        let run_dir = TestDir::new("omni-legacy-vis-run");
+        let synth_cfg = SyntheticConfig { images: 4, imgsz: 32, seed: 801, ..Default::default() };
+        write_yolo(&synth_cfg, ds_dir.path(), ImageFormat::Png).unwrap();
+        let loaded = open(ds_dir.path()).unwrap();
+        let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
+
+        let mcfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            loaded.classes.len(),
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_class_names(loaded.classes.clone());
+        let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(802)).unwrap();
+
+        let cfg = OmniTrainConfig {
+            mode: OmniTrainMode::VisionOnly,
+            epochs: 2,
+            batch_size: 4,
+            lr0: 1e-3,
+            weight_decay: 0.0,
+            warmup_epochs: 0.0,
+            use_ema: false,
+            val_every: 0,
+            seed: 803,
+            device: Device::Cpu,
+            ..OmniTrainConfig::default()
+        };
+
+        // Run epoch 1 to create a valid VisionOnly trainer state, then write a legacy rev-1
+        // checkpoint (omitting `folo.omni.objective_rev`) with a very strong saved train-loss best
+        // (`fitness = -1e-6`) and sentinel bytes at `weights/best.folo`.
+        let mut trainer = OmniTrainer::new_vision(model, train_ds.clone(), None, cfg.clone(), None).unwrap();
+        let rep1 = trainer.train_epoch(0, None).unwrap().expect("epoch 1 completed");
+        assert!(rep1.train_loss.total > 1e-3, "expected positive det loss, got {}", rep1.train_loss.total);
+
+        let wdir = run_dir.path().join("weights");
+        std::fs::create_dir_all(&wdir).unwrap();
+        let best_path = wdir.join("best.folo");
+        let sentinel = b"LEGACY_BEST_SENTINEL";
+        std::fs::write(&best_path, sentinel).unwrap();
+
+        let ckpt_path = wdir.join("last.folo");
+        let meta = OmniWeightsMeta::new(mcfg, OdeSolver::Euler, 4, None).unwrap();
+        let mut cm = meta.to_custom_metadata(FileKind::Checkpoint, None).unwrap();
+        cm.extra.insert("folo.omni.best_from_val".into(), "false".into());
+        // Intentionally omit `folo.omni.objective_rev` to simulate a pre-PR rev-1 checkpoint.
+        let train_json = serde_json::to_value(&cfg).unwrap();
+        let legacy_best = BestState { epoch: 1, fitness: Some(-1e-6) };
+        let nn_parts = CheckpointParts {
+            model: &trainer.model,
+            ema: None,
+            optimizer: trainer.optimizer.as_ref(),
+            schedule: &trainer.schedule,
+            rng: &trainer.rng,
+            epoch: 1,
+            best: legacy_best,
+            train_config: &train_json,
+        };
+        save_checkpoint_any(&ckpt_path, &FileMetadata::from(cm), &nn_parts).unwrap();
+        drop(trainer);
+
+        // Resume in the same run_dir: epoch 2 has worse loss than 1e-6, so it must NOT be marked
+        // best and must NOT overwrite `weights/best.folo`!
+        let mut resumed =
+            OmniTrainer::resume_vision(&ckpt_path, train_ds, None, Some(run_dir.path().to_path_buf()))
+                .unwrap();
+        let sum = resumed.run(None, None).unwrap();
+        assert_eq!(sum.epoch_reports.len(), 1);
+        assert!(
+            !sum.epoch_reports[0].is_best,
+            "worse resumed epoch on legacy VisionOnly checkpoint must not become best"
+        );
+        assert_eq!(sum.best_epoch, Some(1));
+        assert_eq!(
+            std::fs::read(&best_path).unwrap().as_slice(),
+            sentinel,
+            "legacy VisionOnly weights/best.folo must not be overwritten by a worse epoch"
+        );
     }
 }

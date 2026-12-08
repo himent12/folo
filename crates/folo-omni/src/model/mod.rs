@@ -505,6 +505,50 @@ impl FoloOmniModel {
         })
     }
 
+    /// Decoder-skipping [`FuturePyramid`] evaluation running only the dynamics encoder + bottleneck
+    /// (`d3, cond_eff`) and [`FuturePyramidAdapter`], avoiding the UNet upsampling decoder, output
+    /// conv, and reward/done head while producing a bit-identical [`FuturePyramid`] to
+    /// [`Self::predict_velocity_omni`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn predict_future_pyramid_only(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        cached_ctx: Option<&OmniPerceptionContext>,
+    ) -> Result<FuturePyramid> {
+        let owned_ctx;
+        let (prior_spatial, prior_cond) = match &self.object_prior {
+            Some(injector) => {
+                let ctx = match cached_ctx {
+                    Some(c) => c,
+                    None => {
+                        owned_ctx = self.extract_perception_context(context)?;
+                        &owned_ctx
+                    }
+                };
+                let (sp, cd) = injector.forward(ctx)?;
+                (Some(sp), Some(cd))
+            }
+            None => (None, None),
+        };
+
+        let (d3, cond_eff) = self.dynamics.forward_bottleneck(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            prior_spatial.as_ref(),
+            prior_cond.as_ref(),
+        )?;
+        self.future_adapter.forward(&d3, &cond_eff)
+    }
+
     /// Decode a world-predicted [`FuturePyramid`] into anticipatory [`HeadOutputV2`] detections
     /// at pixel resolution `input_hw = [height_px, width_px]`.
     pub fn decode_future_head(&self, future: &FuturePyramid, input_hw: [usize; 2]) -> Result<HeadOutputV2> {
@@ -796,5 +840,67 @@ impl WorldModel for LatentOmniModel {
         memory: Option<&Tensor>,
     ) -> folo_world::Result<VelocityOutput> {
         self.omni.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_core::{Tensor, no_grad};
+    use folo_nn::Module;
+    use folo_world::WorldActionConfig;
+
+    use crate::config::{OmniModelConfig, OmniScale};
+
+    use super::FoloOmniModel;
+
+    #[test]
+    fn predict_future_pyramid_only_matches_full_velocity_pass_bit_identically() {
+        for (object_prior, memory_channels) in [(true, 8usize), (false, 0usize)] {
+            let mut rng = Rng::seed(101 + memory_channels as u64);
+            let cfg = OmniModelConfig::new(
+                OmniScale::TinyTest,
+                [32, 32],
+                3,
+                2,
+                WorldActionConfig::Discrete { num_actions: 4 },
+            )
+            .with_object_prior(object_prior)
+            .with_memory_channels(memory_channels);
+            let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+            {
+                let _ng = no_grad();
+                for (name, p) in model.named_parameters() {
+                    if name.contains("spatial_proj.") || name.contains("cond_fc2.") {
+                        p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
+                    }
+                }
+            }
+            let x_t = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
+            let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
+            let t = Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap();
+            let tau = Tensor::zeros([2]);
+            let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
+            let mem =
+                (memory_channels > 0).then(|| Tensor::randn([2, memory_channels, 4, 4], 0.0, 0.3, &mut rng));
+            let pctx = object_prior.then(|| model.extract_perception_context(&ctx).unwrap());
+
+            let full = model
+                .predict_velocity_omni(&x_t, &ctx, &t, &tau, &act, mem.as_ref(), pctx.as_ref(), true)
+                .unwrap()
+                .future_pyramid
+                .expect("future_pyramid emitted");
+            let fast = model
+                .predict_future_pyramid_only(&x_t, &ctx, &t, &tau, &act, mem.as_ref(), pctx.as_ref())
+                .unwrap();
+
+            for (lvl, a, b) in
+                [("f3", &full.f3, &fast.f3), ("f4", &full.f4, &fast.f4), ("f5", &full.f5, &fast.f5)]
+            {
+                let va: Vec<u32> = a.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+                let vb: Vec<u32> = b.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+                assert_eq!(va, vb, "object_prior={object_prior}, mem={memory_channels}, {lvl} mismatch");
+            }
+        }
     }
 }

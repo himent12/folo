@@ -5,6 +5,7 @@
 mod batched;
 mod planner;
 mod rollout_and_temporal;
+mod sampler_calibration;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
