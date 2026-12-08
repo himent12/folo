@@ -33,6 +33,16 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
     }
 
     let out_path = args.output.clone().expect("checked");
+    if crate::serve_lock::same_dir(&out_path, &args.model) {
+        return Err(usage_err("--output must differ from --model"));
+    }
+    if std::fs::symlink_metadata(&out_path).is_ok() {
+        return Err(rt_err(
+            "output_exists",
+            format!("{} exists; omni export never overwrites", json::path(&out_path)),
+        )
+        .hint("pass another --output path, or delete the existing file first"));
+    }
     let t0 = Instant::now();
     let opened = FoloFile::open(&args.model).map_err(|e| omni_weights_error(&args.model, e.into()))?;
     if opened.task() != omni_task_kind() {
@@ -60,7 +70,7 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
         std::fs::create_dir_all(parent)
             .map_err(|e| crate::bench::io_err(format!("cannot create {}: {e}", json::path(parent))))?;
     }
-    let mut output = OutputFile::new_explicit("omni export", out_path)?;
+    let mut output = OutputFile::new("omni export", &args.model, Some(out_path), "", "folo")?;
     output.write_with(|w| {
         write_export_any(w, &fm, tensors, dtype, false)
             .map_err(|e| crate::engine::engine_error("omni export", e.into()))
@@ -98,12 +108,7 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         .as_custom_metadata()
         .ok_or_else(|| rt_err("invalid_weights", "omni `.folo` file is missing custom metadata"))?;
     let bytes = std::fs::metadata(&args.model).map(|m| m.len()).unwrap_or(0);
-    let params: u64 = file
-        .tensor_infos()
-        .iter()
-        .filter(|t| Namespace::of(&t.name) == Namespace::Model)
-        .map(|t| t.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
-        .sum();
+    let params = count_learnable_params_from_header(&file);
     let kind = match cm.kind {
         FileKind::Weights => "weights",
         FileKind::Checkpoint => "checkpoint",
@@ -164,4 +169,63 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         format_bytes(bytes),
     ));
     Ok(())
+}
+
+/// Count learnable parameter elements from a `.folo` header without loading tensor payloads,
+/// excluding non-learnable [`folo_nn::TensorKind::Buffer`] tensors (2-D/1-D RoPE tables,
+/// sinusoidal time-embedding frequencies, and BatchNorm running stats) so `export --info` matches
+/// `FoloOmniModel::param_count()` emitted by `export`.
+fn count_learnable_params_from_header(file: &FoloFile) -> u64 {
+    file.tensor_infos()
+        .iter()
+        .filter(|t| Namespace::of(&t.name) == Namespace::Model && !is_non_param_buffer(&t.name))
+        .map(|t| t.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
+        .sum()
+}
+
+fn is_non_param_buffer(name: &str) -> bool {
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    matches!(
+        leaf,
+        "cos"
+            | "sin"
+            | "cos_h"
+            | "sin_h"
+            | "cos_w"
+            | "sin_w"
+            | "freqs"
+            | "running_mean"
+            | "running_var"
+            | "num_batches_tracked"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, save_omni_weights};
+    use folo_test_support::TestDir;
+    use folo_world::{OdeSolver, WorldActionConfig};
+
+    use super::*;
+
+    #[test]
+    fn header_param_count_matches_model_param_count() {
+        let dir = TestDir::new("omni-export-params");
+        let path = dir.join("tiny.folo");
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            4,
+            2,
+            WorldActionConfig::Discrete { num_actions: 5 },
+        )
+        .with_reward_done(true);
+        let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(1)).expect("construct");
+        let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, None).expect("meta");
+        save_omni_weights(&path, &model, &meta, None).expect("save");
+
+        let opened = FoloFile::open(&path).expect("open");
+        assert_eq!(count_learnable_params_from_header(&opened), model.param_count());
+    }
 }

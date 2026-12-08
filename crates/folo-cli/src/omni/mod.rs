@@ -198,27 +198,30 @@ pub(super) fn omni_error(command: &str, e: OmniError) -> CliError {
     }
 }
 
-/// Convert engine [`Detection`]s into wire [`ScoredBox`]es sorted highest score first.
+/// Convert engine [`Detection`]s from `from_size` pixel coordinates into wire [`ScoredBox`]es
+/// scaled and clamped to `to_size` pixel coordinates, sorted highest score first.
 pub(super) fn detections_to_scored_boxes(
     dets: &[Detection],
     class_names: &[String],
-    scale_xy: Option<[f32; 2]>,
+    from_size: [u32; 2],
+    to_size: [u32; 2],
 ) -> Vec<ScoredBox> {
-    let [sx, sy] = scale_xy.unwrap_or([1.0, 1.0]);
+    let sx = to_size[0] as f32 / from_size[0].max(1) as f32;
+    let sy = to_size[1] as f32 / from_size[1].max(1) as f32;
+    let (max_x, max_y) = (to_size[0] as f32, to_size[1] as f32);
     let mut out: Vec<ScoredBox> = dets
         .iter()
-        .map(|d| {
+        .filter_map(|d| {
+            let x1 = (d.bbox.x1 * sx).clamp(0.0, max_x);
+            let y1 = (d.bbox.y1 * sy).clamp(0.0, max_y);
+            let x2 = (d.bbox.x2 * sx).clamp(0.0, max_x);
+            let y2 = (d.bbox.y2 * sy).clamp(0.0, max_y);
+            if !(x2 > x1 && y2 > y1) {
+                return None;
+            }
             let name =
                 class_names.get(d.class as usize).cloned().unwrap_or_else(|| format!("class_{}", d.class));
-            ScoredBox {
-                class: d.class,
-                name,
-                score: d.score,
-                x1: d.bbox.x1 * sx,
-                y1: d.bbox.y1 * sy,
-                x2: d.bbox.x2 * sx,
-                y2: d.bbox.y2 * sy,
-            }
+            Some(ScoredBox { class: d.class, name, score: d.score, x1, y1, x2, y2 })
         })
         .collect();
     out.sort_by(|a, b| b.score.total_cmp(&a.score));

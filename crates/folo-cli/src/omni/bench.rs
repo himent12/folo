@@ -56,13 +56,14 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
     let device = resolve_world_device("omni bench", &args.device)?;
     let (model, meta) = load_omni_model(&args.model, device)?;
 
-    let (env_name, action_space) = match explicit_env {
+    let (env_name, action_space, class_remap) = match explicit_env {
         Some(env_id) => {
-            let space = verify_env_compat(&env_id, &meta)?;
-            (env_id, space)
+            let (space, remap) = verify_env_compat(&env_id, &meta)?;
+            (env_id, space, remap)
         }
         None => infer_compatible_env(&meta)?,
     };
+    let continuous = meta.model.action.is_continuous();
 
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
@@ -79,6 +80,7 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
         sample_cfg,
         nms,
         &action_space,
+        class_remap,
         args.mpc_episodes > 0,
         args.seed,
     )
@@ -94,6 +96,7 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
         counterfactual_pairs: args.counterfactual_pairs.unwrap_or_else(|| args.episodes.min(4)),
         seed: args.seed,
         eval_mpc_episodes: args.mpc_episodes,
+        continuous,
         ..OmniBenchConfig::default()
     };
 
@@ -164,52 +167,106 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
 fn verify_env_compat(
     env_name: &str,
     meta: &OmniWeightsMeta,
-) -> Result<folo_data::world::ActionSpace, CliError> {
-    let env_cfg = EnvConfig { resolution: [64, 64], max_steps: 32, continuous: None, ..EnvConfig::default() };
+) -> Result<(folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
+    let want_continuous = meta.model.action.is_continuous();
+    let env_cfg = EnvConfig {
+        resolution: [64, 64],
+        max_steps: 32,
+        continuous: want_continuous.then_some(true),
+        ..EnvConfig::default()
+    };
     let env = create_env(env_name, env_cfg).map_err(|e| invalid_config(e.to_string()))?;
     let space = env.action_space();
     check_omni_action_space_compat(meta, &space, &format!("environment `{env_name}`"))?;
-    if let Some(classes) = env_entity_classes(env_name)
-        && classes.len() != meta.model.num_classes
-    {
-        return Err(invalid_config(format!(
-            "environment `{env_name}` has {} entity classes ({:?}), but model has num_classes={}",
-            classes.len(),
-            classes,
-            meta.model.num_classes
-        )));
-    }
-    Ok(space)
+    let remap = build_class_remap(env_name, &meta.model)?;
+    Ok((space, remap))
 }
 
-fn infer_compatible_env(meta: &OmniWeightsMeta) -> Result<(String, folo_data::world::ActionSpace), CliError> {
-    let mut class_and_action_match = None;
-    let mut action_only_match = None;
+fn build_class_remap(
+    env_name: &str,
+    mcfg: &folo_omni::OmniModelConfig,
+) -> Result<Option<Vec<u32>>, CliError> {
+    let env_classes = env_entity_classes(env_name).ok_or_else(|| {
+        invalid_config(format!("environment `{env_name}` has no registered entity classes"))
+    })?;
+    if env_classes.len() != mcfg.num_classes {
+        return Err(invalid_config(format!(
+            "environment `{env_name}` has {} entity classes ({env_classes:?}), but model has num_classes={}",
+            env_classes.len(),
+            mcfg.num_classes
+        )));
+    }
+    if mcfg.class_names.is_empty() {
+        return Ok(None);
+    }
+    if mcfg.class_names.len() != env_classes.len() {
+        return Err(invalid_config(format!(
+            "checkpoint class_names ({:?}) length does not match environment `{env_name}` classes ({env_classes:?})",
+            mcfg.class_names
+        )));
+    }
+    if mcfg.class_names.iter().map(String::as_str).eq(env_classes.iter().copied()) {
+        return Ok(None);
+    }
+    let mut remap = Vec::with_capacity(env_classes.len());
+    let mut used = vec![false; env_classes.len()];
+    for ckpt_name in &mcfg.class_names {
+        let Some(pos) = env_classes.iter().position(|&c| c == ckpt_name.as_str()) else {
+            return Err(invalid_config(format!(
+                "checkpoint class_names ({:?}) do not match environment `{env_name}` classes ({env_classes:?})",
+                mcfg.class_names
+            )));
+        };
+        if used[pos] {
+            return Err(invalid_config(format!(
+                "checkpoint class_names ({:?}) contain duplicate class `{ckpt_name}` for environment `{env_name}` ({env_classes:?})",
+                mcfg.class_names
+            )));
+        }
+        used[pos] = true;
+        remap.push(pos as u32);
+    }
+    Ok(Some(remap))
+}
+
+fn infer_compatible_env(
+    meta: &OmniWeightsMeta,
+) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
+    let want_continuous = meta.model.action.is_continuous();
+    let has_names = !meta.model.class_names.is_empty();
+    let mut exact_match = None;
+    let mut perm_match = None;
+    let mut count_only_match = None;
     for &env_name in &ALL_ENV_NAMES {
-        let env_cfg =
-            EnvConfig { resolution: [64, 64], max_steps: 32, continuous: None, ..EnvConfig::default() };
+        let env_cfg = EnvConfig {
+            resolution: [64, 64],
+            max_steps: 32,
+            continuous: want_continuous.then_some(true),
+            ..EnvConfig::default()
+        };
         if let Ok(env) = create_env(env_name, env_cfg) {
             let space = env.action_space();
             if check_omni_action_space_compat(meta, &space, env_name).is_ok()
-                && let Some(classes) = env_entity_classes(env_name)
-                && classes.len() == meta.model.num_classes
+                && let Ok(remap) = build_class_remap(env_name, &meta.model)
             {
-                let names_match = !meta.model.class_names.is_empty()
-                    && meta.model.class_names.iter().map(String::as_str).eq(classes.iter().copied());
-                if names_match {
-                    class_and_action_match = Some((env_name.to_string(), space));
-                    break;
-                }
-                if action_only_match.is_none() {
-                    action_only_match = Some((env_name.to_string(), space));
+                if has_names {
+                    if remap.is_none() {
+                        exact_match = Some((env_name.to_string(), space, None));
+                        break;
+                    }
+                    if perm_match.is_none() {
+                        perm_match = Some((env_name.to_string(), space, remap));
+                    }
+                } else if count_only_match.is_none() {
+                    count_only_match = Some((env_name.to_string(), space, None));
                 }
             }
         }
     }
-    class_and_action_match.or(action_only_match).ok_or_else(|| {
+    exact_match.or(perm_match).or(count_only_match).ok_or_else(|| {
         invalid_config(format!(
-            "no built-in environment matches model num_classes={} and action {:?}",
-            meta.model.num_classes, meta.model.action
+            "no built-in environment matches model classes ({:?}, num_classes={}) and action {:?}",
+            meta.model.class_names, meta.model.num_classes, meta.model.action
         ))
         .hint("pass `--env <ENV>` explicitly with a compatible built-in environment")
     })

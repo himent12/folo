@@ -31,6 +31,8 @@ pub(super) struct FoloOmniBenchEntry {
     temporal_primed: bool,
     last_ctx: Option<WorldRolloutContext>,
     planner: Option<OmniPlanner<SharedOmniModel>>,
+    last_mpc_ep: Option<(u64, usize)>,
+    class_remap: Option<Vec<u32>>,
     sample_cfg: SampleConfig,
     nms: NmsConfig,
     iou_alpha: f32,
@@ -48,6 +50,7 @@ impl FoloOmniBenchEntry {
         sample_cfg: SampleConfig,
         nms: NmsConfig,
         action_space: &ActionSpace,
+        class_remap: Option<Vec<u32>>,
         enable_mpc: bool,
         seed: u64,
     ) -> folo_omni::Result<Self> {
@@ -86,12 +89,24 @@ impl FoloOmniBenchEntry {
             temporal_primed: false,
             last_ctx: None,
             planner,
+            last_mpc_ep: None,
+            class_remap,
             sample_cfg,
             nms,
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
             target_size,
             seed,
         })
+    }
+
+    fn remap_detections(&self, dets: &mut [Detection]) {
+        if let Some(ref map) = self.class_remap {
+            for d in dets {
+                if let Some(&canonical) = map.get(d.class as usize) {
+                    d.class = canonical;
+                }
+            }
+        }
     }
 
     fn prime_temporal_if_needed(&mut self) -> BenchResult<()> {
@@ -127,12 +142,13 @@ impl OmniEntry for FoloOmniBenchEntry {
     fn detect_static(&mut self, frame: &Image) -> BenchResult<(Vec<Detection>, f64)> {
         let fitted = fit_frame(frame.clone(), self.target_size);
         let t0 = Instant::now();
-        let dets = self
+        let mut dets = self
             .model
             .omni_model()
             .detect_image(&fitted, &self.nms, self.iou_alpha)
             .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.remap_detections(&mut dets);
         Ok((dets, ms))
     }
 
@@ -154,10 +170,11 @@ impl OmniEntry for FoloOmniBenchEntry {
     ) -> BenchResult<Vec<Detection>> {
         self.prime_temporal_if_needed()?;
         let fitted = fit_frame(observed_frame.clone(), self.target_size);
-        let out = self
+        let mut out = self
             .temporal
             .detect_next(&fitted, prev_action)
             .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+        self.remap_detections(&mut out.detections);
         Ok(out.detections)
     }
 
@@ -165,9 +182,10 @@ impl OmniEntry for FoloOmniBenchEntry {
         let t0 = Instant::now();
         let step = self.rollout.step(action).map_err(|e| OmniBenchError::Entry(e.to_string()))?;
         let frame = step.frame_image().map_err(|e| OmniBenchError::Entry(e.to_string()))?;
-        let anticipated_detections = step
+        let mut anticipated_detections = step
             .anticipated_detections(self.model.omni_model(), &self.nms, self.iou_alpha)
             .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+        self.remap_detections(&mut anticipated_detections);
         let reward = step.reward().map_err(|e| OmniBenchError::Entry(e.to_string()))?;
         let done = step.done().map_err(|e| OmniBenchError::Entry(e.to_string()))?;
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -194,6 +212,8 @@ impl OmniEntry for FoloOmniBenchEntry {
             temporal_primed: false,
             last_ctx: self.last_ctx.clone(),
             planner: None,
+            last_mpc_ep: None,
+            class_remap: self.class_remap.clone(),
             sample_cfg: self.sample_cfg,
             nms: self.nms.clone(),
             iou_alpha: self.iou_alpha,
@@ -210,6 +230,13 @@ impl OmniEntry for FoloOmniBenchEntry {
         let Some(ref mut planner) = self.planner else {
             return Ok(None);
         };
+        let cur_prefix_len = ctx.prefix_actions.len();
+        if let Some((prev_seed, prev_prefix_len)) = self.last_mpc_ep
+            && (ctx.episode_seed != prev_seed || cur_prefix_len <= prev_prefix_len)
+        {
+            planner.reset_warm_start();
+        }
+        self.last_mpc_ep = Some((ctx.episode_seed, cur_prefix_len));
         let frames: Vec<Image> =
             ctx.context_frames.iter().map(|f| fit_frame(f.clone(), self.target_size)).collect();
         let t0 = Instant::now();
@@ -218,5 +245,118 @@ impl OmniEntry for FoloOmniBenchEntry {
             .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Some((res.best_action, ms)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_data::world::{EnvConfig, create_env, env_entity_classes};
+    use folo_omni::{OmniModelConfig, OmniScale};
+    use folo_world::{OdeSolver, WorldActionConfig};
+
+    use super::*;
+
+    fn make_entry(
+        continuous: bool,
+        class_remap: Option<Vec<u32>>,
+        enable_mpc: bool,
+    ) -> (FoloOmniBenchEntry, ActionSpace) {
+        let env_cfg = EnvConfig {
+            resolution: [32, 32],
+            max_steps: 16,
+            continuous: Some(continuous),
+            ..EnvConfig::default()
+        };
+        let env = create_env("arena", env_cfg).expect("arena env");
+        let space = env.action_space();
+        let act_cfg = WorldActionConfig::from_action_space(&space).expect("action cfg");
+        let classes: Vec<String> =
+            env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect();
+        let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes.len(), 2, act_cfg)
+            .with_class_names(classes)
+            .with_reward_done(true);
+        let model = FoloOmniModel::new(cfg, &mut Rng::seed(7)).expect("model");
+        let entry = FoloOmniBenchEntry::new(
+            "test-omni".into(),
+            model,
+            SampleConfig::new(OdeSolver::Euler, 1),
+            NmsConfig { conf: 0.001, iou: 0.7, ..NmsConfig::default() },
+            &space,
+            class_remap,
+            enable_mpc,
+            11,
+        )
+        .expect("entry");
+        (entry, space)
+    }
+
+    fn make_ctx(
+        space: &ActionSpace,
+        episode_seed: u64,
+        prefix_actions: Vec<Action>,
+        color: [u8; 3],
+    ) -> WorldRolloutContext {
+        let frame = Image::new(32, 32, color);
+        WorldRolloutContext {
+            env_name: "arena".into(),
+            env_config: EnvConfig {
+                resolution: [32, 32],
+                max_steps: 16,
+                continuous: Some(space.is_continuous()),
+                ..EnvConfig::default()
+            },
+            action_space: space.clone(),
+            episode_seed,
+            prefix_actions: prefix_actions.clone(),
+            context_frames: vec![frame.clone(), frame],
+            context_actions: prefix_actions.into_iter().take(1).collect(),
+        }
+    }
+
+    #[test]
+    fn mpc_plan_action_resets_warm_start_across_independent_episodes() {
+        // Continuous CEM maintains a warm-start Gaussian distribution across calls.
+        let (mut clean_entry, space) = make_entry(true, None, true);
+        let (mut dirty_entry, _) = make_entry(true, None, true);
+
+        let ep_a_step0 = make_ctx(&space, 101, vec![Action::Continuous(vec![0.8, -0.4])], [20, 40, 60]);
+        let ep_a_step1 = make_ctx(
+            &space,
+            101,
+            vec![Action::Continuous(vec![0.8, -0.4]), Action::Continuous(vec![-0.3, 0.9])],
+            [30, 50, 70],
+        );
+        let ep_b_step0 = make_ctx(&space, 202, vec![Action::Continuous(vec![0.1, 0.2])], [90, 110, 130]);
+
+        // Warm up dirty_entry on an unrelated episode A before planning episode B.
+        let _ = dirty_entry.plan_action(&ep_a_step0, "arena").unwrap().expect("action");
+        let _ = dirty_entry.plan_action(&ep_a_step1, "arena").unwrap().expect("action");
+
+        let (clean_act, _) = clean_entry.plan_action(&ep_b_step0, "arena").unwrap().expect("action");
+        let (dirty_act, _) = dirty_entry.plan_action(&ep_b_step0, "arena").unwrap().expect("action");
+        assert_eq!(
+            clean_act, dirty_act,
+            "prior episode warm-start must not leak into an independent episode"
+        );
+
+        // Re-running an earlier prefix of the same episode seed also resets warm-start cleanly.
+        let (dirty_retry, _) = dirty_entry.plan_action(&ep_b_step0, "arena").unwrap().expect("action");
+        assert_eq!(clean_act, dirty_retry);
+    }
+
+    #[test]
+    fn class_remap_translates_detected_class_ids() {
+        let (mut id_entry, _) = make_entry(false, None, false);
+        let (mut remap_entry, _) = make_entry(false, Some(vec![3, 2, 1, 0]), false);
+        let frame = Image::new(32, 32, [120, 80, 40]);
+
+        let (id_dets, _) = id_entry.detect_static(&frame).unwrap();
+        let (remapped_dets, _) = remap_entry.detect_static(&frame).unwrap();
+        assert!(!id_dets.is_empty(), "low conf threshold should emit detections on tiny random weights");
+        assert_eq!(id_dets.len(), remapped_dets.len());
+        for (orig, mapped) in id_dets.iter().zip(&remapped_dets) {
+            assert_eq!(mapped.class, 3 - orig.class);
+        }
     }
 }

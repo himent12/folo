@@ -403,8 +403,7 @@ pub struct OmniPlanArgs {
     pub elites: Option<usize>,
     /// Planning objective spec (repeatable): `neural-reward[:weight]`, `approach:<actor>:<target>[:weight]`,
     /// `avoid:<actor>:<target>[:weight|<min_dist>:<penalty>]`, `align-axis:<actor>:<target>:<x|y>[:weight]`,
-    /// `keep-visible:<class>[:bonus]`, `reach-zone:<actor>:<x0,y0,x1,y1>[:weight]`, `survive[:weight]`
-    /// [default: `neural-reward`].
+    /// `keep-visible:<class>[:bonus]`, `survive[:weight]` [default: `neural-reward`].
     #[arg(long = "objective", value_name = "SPEC")]
     pub objectives: Vec<String>,
     /// Number of closed-loop / imagined control decisions to execute [>= 1].

@@ -2,11 +2,12 @@
 //! temporal predictive detection (`TemporalDetectEngine`) over frame sequences or world dataset
 //! episodes, with `--predictive-fusion on|off` and optional multi-step `--anticipate <H>`.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use folo_api::{OmniForecastStep, ScoredBox, json};
-use folo_data::Split;
-use folo_data::world::{Action, ActionSpace, WorldDataset};
+use folo_data::world::{Action, ActionSpace, EpisodeTransitions, LoadedWorldDataset, WorldDataset};
+use folo_data::{Image, Split};
 use folo_omni::TemporalDetectEngine;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
@@ -61,16 +62,14 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         let img = load_rgb_image(img_path)?;
         let (orig_w, orig_h) = (img.width, img.height);
         let resized = fit_frame(img, target_size);
-        let scale_xy = (orig_w != target_size[0] || orig_h != target_size[1])
-            .then_some([orig_w as f32 / target_size[0] as f32, orig_h as f32 / target_size[1] as f32]);
 
         let tf = Instant::now();
         let dets = model.detect_image(&resized, &nms, iou_alpha).map_err(|e| omni_error("omni detect", e))?;
         let step_ms = tf.elapsed().as_secs_f64() * 1000.0;
-        let boxes = detections_to_scored_boxes(&dets, &class_names, scale_xy);
+        let boxes = detections_to_scored_boxes(&dets, &class_names, target_size, [orig_w, orig_h]);
         let secs = t0.elapsed().as_secs_f64();
 
-        out.record(&json!({
+        let mut frame_rec = json!({
             "event": "frame",
             "frame_index": 0,
             "file": json::path(img_path),
@@ -78,8 +77,10 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "used_prior": false,
             "detections": boxes,
             "step_ms": step_ms,
-        }));
-        out.record(&json!({
+        });
+        folo_api::json::clean_floats(&mut frame_rec);
+        out.record(&frame_rec);
+        let mut done_rec = json!({
             "event": "done",
             "mode": "single",
             "model": json::path(&args.model),
@@ -93,7 +94,9 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "detections": boxes,
             "anticipated": Vec::<OmniForecastStep>::new(),
             "seconds": secs,
-        }));
+        });
+        folo_api::json::clean_floats(&mut done_rec);
+        out.record(&done_rec);
         out.human(format!(
             "omni detect (single)  {}  {} box(es)  {step_ms:.2} ms",
             json::path(img_path),
@@ -102,104 +105,122 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         return Ok(());
     }
 
-    // Temporal mode: single image + --anticipate, --frames DIR, or --dataset DIR.
-    let (frames, prev_actions, tail_actions, source_kind) = if let Some(ref img_path) = args.image {
-        let img = fit_frame(load_rgb_image(img_path)?, target_size);
-        (vec![img], vec![None], Vec::new(), "image")
+    // Temporal mode: stream frames one-at-a-time from `--image` (+ `--anticipate`), `--frames DIR`,
+    // or `--dataset DIR`, keeping each frame's original `[orig_w, orig_h]` for box coordinate scaling.
+    let (mut stream, tail_actions, source_kind) = if let Some(ref img_path) = args.image {
+        (FrameStream::SingleImage { path: img_path.clone(), yielded: false }, Vec::new(), "image")
     } else if let Some(ref dir) = args.frames {
         let paths = list_frame_files(dir)?;
         let limit = args.max_frames.unwrap_or(paths.len()).min(paths.len());
-        let mut imgs = Vec::with_capacity(limit);
-        for p in &paths[..limit] {
-            imgs.push(fit_frame(load_rgb_image(p)?, target_size));
-        }
-        let acts = vec![None; imgs.len()];
-        (imgs, acts, Vec::new(), "frames")
+        (FrameStream::FramesDir { paths, limit, idx: 0 }, Vec::new(), "frames")
     } else {
         let data_path = args.dataset.as_deref().expect("clap group requires input");
         let loaded = open_world_dataset(data_path)?;
         let split_arg = args.split.unwrap_or(SplitArg::Val);
         let split: Split = split_arg.into();
-        let split_ds = loaded.split(split);
-        if split_ds.is_empty() {
-            return Err(rt_err(
-                "invalid_dataset",
-                format!("split `{split}` in {} has no episodes", json::path(data_path)),
-            )
-            .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
-        }
-        let ep_idx = args.episode.unwrap_or(0);
-        if ep_idx >= split_ds.len() {
-            return Err(not_found_err(
-                "world_episode_not_found",
-                format!(
-                    "episode index {ep_idx} is out of range for split `{split}` (has {} episode(s))",
-                    split_ds.len()
-                ),
-            )
-            .hint(format!("pass `--episode` in 0..{}", split_ds.len())));
-        }
-        check_omni_action_space_compat(&meta, split_ds.action_space(), "dataset")?;
-        let ep_len = split_ds.episode_len(ep_idx);
-        if ep_len == 0 {
-            return Err(rt_err("invalid_dataset", format!("episode {ep_idx} has zero frames")));
-        }
-        let limit = args.max_frames.unwrap_or(ep_len).min(ep_len);
-        let trans = split_ds.get_transitions(ep_idx).map_err(|e| world_data_error(e, data_path))?;
-        let ds_space = split_ds.action_space();
-        let mut imgs = Vec::with_capacity(limit);
-        let mut prev_acts = Vec::with_capacity(limit);
-        for k in 0..limit {
-            let f = split_ds.get_frame(ep_idx, k).map_err(|e| world_data_error(e, data_path))?;
-            imgs.push(fit_frame(f, target_size));
-            if k == 0 {
-                prev_acts.push(None);
-            } else {
-                prev_acts.push(extract_transition_action(ds_space, &trans, k - 1));
+        let (ep_idx, ep_len, limit, trans, ds_space) = {
+            let split_ds = loaded.split(split);
+            if split_ds.is_empty() {
+                return Err(rt_err(
+                    "invalid_dataset",
+                    format!("split `{split}` in {} has no episodes", json::path(data_path)),
+                )
+                .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
             }
-        }
+            let ep_idx = args.episode.unwrap_or(0);
+            if ep_idx >= split_ds.len() {
+                return Err(not_found_err(
+                    "world_episode_not_found",
+                    format!(
+                        "episode index {ep_idx} is out of range for split `{split}` (has {} episode(s))",
+                        split_ds.len()
+                    ),
+                )
+                .hint(format!("pass `--episode` in 0..{}", split_ds.len())));
+            }
+            check_omni_action_space_compat(&meta, split_ds.action_space(), "dataset")?;
+            let ep_len = split_ds.episode_len(ep_idx);
+            if ep_len == 0 {
+                return Err(rt_err("invalid_dataset", format!("episode {ep_idx} has zero frames")));
+            }
+            let limit = args.max_frames.unwrap_or(ep_len).min(ep_len);
+            let trans = split_ds.get_transitions(ep_idx).map_err(|e| world_data_error(e, data_path))?;
+            let ds_space = split_ds.action_space().clone();
+            (ep_idx, ep_len, limit, trans, ds_space)
+        };
         let mut tail = Vec::new();
         for k in limit..ep_len {
-            if let Some(a) = extract_transition_action(ds_space, &trans, k - 1) {
+            if let Some(a) = extract_transition_action(&ds_space, &trans, k - 1) {
                 tail.push(a);
             }
         }
-        (imgs, prev_acts, tail, "dataset")
+        (
+            FrameStream::Dataset(Box::new(DatasetFrameStream {
+                data_path: data_path.to_path_buf(),
+                loaded,
+                split,
+                ep_idx,
+                limit,
+                idx: 0,
+                trans,
+                ds_space,
+            })),
+            tail,
+            "dataset",
+        )
     };
 
     let mut engine = TemporalDetectEngine::new(model, nms, iou_alpha)
         .map_err(|e| omni_error("omni detect", e))?
         .with_predictive_fusion(args.predictive_fusion.is_on());
 
+    let mut frames_processed = 0usize;
     let mut total_detections = 0usize;
     let mut total_ms = 0.0f64;
     let mut last_detections: Vec<ScoredBox> = Vec::new();
+    let mut last_orig_size = target_size;
 
-    for (idx, frame) in frames.iter().enumerate() {
+    while let Some(item) = stream.next_frame(target_size)? {
+        let idx = frames_processed;
+        let [orig_w, orig_h] = item.orig_size;
+        last_orig_size = item.orig_size;
+
         let tf = Instant::now();
         let step_out = if idx == 0 {
-            engine.reset(frame, args.seed).map_err(|e| omni_error("omni detect", e))?
+            engine.reset(&item.resized, args.seed).map_err(|e| omni_error("omni detect", e))?
         } else {
-            engine.detect_next(frame, prev_actions[idx].as_ref()).map_err(|e| omni_error("omni detect", e))?
+            engine
+                .detect_next(&item.resized, item.prev_action.as_ref())
+                .map_err(|e| omni_error("omni detect", e))?
         };
         let step_ms = tf.elapsed().as_secs_f64() * 1000.0;
         total_ms += step_ms;
+        frames_processed += 1;
 
-        let boxes = detections_to_scored_boxes(&step_out.detections, &class_names, None);
-        let anticipated = detections_to_scored_boxes(&step_out.anticipated_detections, &class_names, None);
+        let boxes =
+            detections_to_scored_boxes(&step_out.detections, &class_names, target_size, item.orig_size);
+        let anticipated = detections_to_scored_boxes(
+            &step_out.anticipated_detections,
+            &class_names,
+            target_size,
+            item.orig_size,
+        );
         total_detections += boxes.len();
         last_detections = boxes.clone();
 
-        out.record(&json!({
+        let mut frame_rec = json!({
             "event": "frame",
             "frame_index": step_out.frame_index,
+            "image": [orig_w, orig_h],
             "used_prior": step_out.used_prior,
             "detections": boxes,
             "anticipated_detections": anticipated,
             "reward": step_out.reward,
             "done_prob": step_out.done_prob,
             "step_ms": step_ms,
-        }));
+        });
+        folo_api::json::clean_floats(&mut frame_rec);
+        out.record(&frame_rec);
         out.human(format!(
             "  frame {:>4}  dets={:<3}  next_dets={:<3}  prior={}  {step_ms:.2} ms",
             step_out.frame_index,
@@ -211,6 +232,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
 
     let mut anticipated_steps: Vec<OmniForecastStep> = Vec::new();
     if args.anticipate > 0 {
+        let [last_w, last_h] = last_orig_size;
         let def_act = default_action(&meta.model.action);
         let plan_actions: Vec<Action> = (0..args.anticipate)
             .map(|i| {
@@ -225,28 +247,32 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             .collect();
         let forecast = engine.anticipate(&plan_actions).map_err(|e| omni_error("omni detect", e))?;
         for step in forecast {
-            let boxes = detections_to_scored_boxes(&step.detections, &class_names, None);
+            let boxes =
+                detections_to_scored_boxes(&step.detections, &class_names, target_size, last_orig_size);
             let wire = OmniForecastStep {
                 horizon: step.horizon as u32,
                 detections: boxes,
                 reward: step.reward,
                 done_prob: step.done_prob,
             };
-            out.record(&json!({
+            let mut ant_rec = json!({
                 "event": "anticipate",
                 "horizon": wire.horizon,
+                "image": [last_w, last_h],
                 "detections": wire.detections,
                 "reward": wire.reward,
                 "done_prob": wire.done_prob,
-            }));
-            out.human(format!("  anticipate +{:<2}  dets={:<3}", wire.horizon, wire.detections.len(),));
+            });
+            folo_api::json::clean_floats(&mut ant_rec);
+            out.record(&ant_rec);
+            out.human(format!("  anticipate +{:<2}  dets={:<3}", wire.horizon, wire.detections.len()));
             anticipated_steps.push(wire);
         }
     }
 
-    let mean_ms = total_ms / frames.len().max(1) as f64;
+    let mean_ms = total_ms / frames_processed.max(1) as f64;
     let secs = t0.elapsed().as_secs_f64();
-    out.record(&json!({
+    let mut done_rec = json!({
         "event": "done",
         "mode": "temporal",
         "source": source_kind,
@@ -254,21 +280,88 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "scale": meta.model.scale.as_str(),
         "device": device_label(device),
         "predictive_fusion": args.predictive_fusion.is_on(),
-        "frames": frames.len(),
+        "frames": frames_processed,
         "total_detections": total_detections,
         "anticipate_horizon": args.anticipate,
         "mean_ms": mean_ms,
         "detections": last_detections,
         "anticipated": anticipated_steps,
         "seconds": secs,
-    }));
+    });
+    folo_api::json::clean_floats(&mut done_rec);
+    out.record(&done_rec);
     out.human(format!(
         "omni detect (temporal, {source_kind}, fusion={})  {} frame(s), {} total box(es), {mean_ms:.2} ms/frame in {secs:.2}s",
         if args.predictive_fusion.is_on() { "on" } else { "off" },
-        frames.len(),
+        frames_processed,
         total_detections,
     ));
     Ok(())
+}
+
+struct StreamedFrame {
+    resized: Image,
+    orig_size: [u32; 2],
+    prev_action: Option<Action>,
+}
+
+struct DatasetFrameStream {
+    data_path: PathBuf,
+    loaded: LoadedWorldDataset,
+    split: Split,
+    ep_idx: usize,
+    limit: usize,
+    idx: usize,
+    trans: EpisodeTransitions,
+    ds_space: ActionSpace,
+}
+
+enum FrameStream {
+    SingleImage { path: PathBuf, yielded: bool },
+    FramesDir { paths: Vec<PathBuf>, limit: usize, idx: usize },
+    Dataset(Box<DatasetFrameStream>),
+}
+
+impl FrameStream {
+    fn next_frame(&mut self, target_size: [u32; 2]) -> Result<Option<StreamedFrame>, CliError> {
+        match self {
+            Self::SingleImage { path, yielded } => {
+                if *yielded {
+                    return Ok(None);
+                }
+                *yielded = true;
+                let img = load_rgb_image(path)?;
+                let orig_size = [img.width, img.height];
+                Ok(Some(StreamedFrame { resized: fit_frame(img, target_size), orig_size, prev_action: None }))
+            }
+            Self::FramesDir { paths, limit, idx } => {
+                if *idx >= *limit {
+                    return Ok(None);
+                }
+                let p = &paths[*idx];
+                *idx += 1;
+                let img = load_rgb_image(p)?;
+                let orig_size = [img.width, img.height];
+                Ok(Some(StreamedFrame { resized: fit_frame(img, target_size), orig_size, prev_action: None }))
+            }
+            Self::Dataset(ds) => {
+                if ds.idx >= ds.limit {
+                    return Ok(None);
+                }
+                let k = ds.idx;
+                ds.idx += 1;
+                let f = ds
+                    .loaded
+                    .split(ds.split)
+                    .get_frame(ds.ep_idx, k)
+                    .map_err(|e| world_data_error(e, &ds.data_path))?;
+                let orig_size = [f.width, f.height];
+                let prev_action =
+                    if k == 0 { None } else { extract_transition_action(&ds.ds_space, &ds.trans, k - 1) };
+                Ok(Some(StreamedFrame { resized: fit_frame(f, target_size), orig_size, prev_action }))
+            }
+        }
+    }
 }
 
 fn extract_transition_action(

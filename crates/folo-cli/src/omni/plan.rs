@@ -108,7 +108,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
             total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
 
             let action_desc = describe_action(&res.best_action, Some(&action_space));
-            let dec = json!({
+            let mut dec = json!({
                 "event": "decision",
                 "step": step_idx,
                 "best_action": res.best_action,
@@ -120,6 +120,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
                 "imagined_steps": res.imagined_steps,
                 "plan_ms": plan_ms,
             });
+            folo_api::json::clean_floats(&mut dec);
             out.record(&dec);
             out.human(format!(
                 "  step {:>3}  action={action_desc}  expected={:+.3}  env_rew={env_reward:+.3}  branches={}  {plan_ms:.2} ms",
@@ -159,22 +160,16 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
             total_branches = total_branches.saturating_add(res.branches_evaluated);
             total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
 
-            let mut imagined_reward: Option<f32> = None;
-            let mut terminated = false;
-            if step_idx + 1 < args.steps {
-                let st = rollout_engine.step(&res.best_action).map_err(|e| omni_error("omni plan", e))?;
-                imagined_reward = st.reward().map_err(|e| omni_error("omni plan", e))?;
-                total_return += f64::from(imagined_reward.unwrap_or(0.0));
-                if matches!(
-                    st.done().map_err(|e| omni_error("omni plan", e))?,
-                    Some(DoneFlag::Terminated | DoneFlag::Truncated)
-                ) {
-                    terminated = true;
-                }
-            }
+            let st = rollout_engine.step(&res.best_action).map_err(|e| omni_error("omni plan", e))?;
+            let imagined_reward = st.reward().map_err(|e| omni_error("omni plan", e))?;
+            total_return += f64::from(imagined_reward.unwrap_or(0.0));
+            let terminated = matches!(
+                st.done().map_err(|e| omni_error("omni plan", e))?,
+                Some(DoneFlag::Terminated | DoneFlag::Truncated)
+            );
 
             let action_desc = describe_action(&res.best_action, Some(&action_space));
-            let dec = json!({
+            let mut dec = json!({
                 "event": "decision",
                 "step": step_idx,
                 "best_action": res.best_action,
@@ -186,6 +181,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
                 "imagined_steps": res.imagined_steps,
                 "plan_ms": plan_ms,
             });
+            folo_api::json::clean_floats(&mut dec);
             out.record(&dec);
             out.human(format!(
                 "  step {:>3}  action={action_desc}  expected={:+.3}  branches={}  {plan_ms:.2} ms",
@@ -478,49 +474,6 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                 wire_specs.push(serde_json::to_value(&obj).expect("serializes"));
                 planner_objectives.push(obj);
             }
-            "reach-zone" => {
-                let (actor, coords_str, weight) = match parts.as_slice() {
-                    [_, a, z] => (*a, *z, 1.0f32),
-                    [_, a, z, w] => (*a, *z, parse_finite_f32(w, raw, "weight")?),
-                    _ => {
-                        return Err(bad_objective(
-                            raw,
-                            "expected `reach-zone:<actor>:<x0,y0,x1,y1>[:weight]`",
-                        ));
-                    }
-                };
-                let coords: Vec<f32> = coords_str
-                    .split(',')
-                    .map(|c| parse_finite_f32(c.trim(), raw, "zone coordinate"))
-                    .collect::<Result<_, _>>()?;
-                if coords.len() != 4 {
-                    return Err(bad_objective(
-                        raw,
-                        "reach-zone coordinates must have 4 values `x0,y0,x1,y1`",
-                    ));
-                }
-                let [x0, y0, x1, y1] = [coords[0], coords[1], coords[2], coords[3]];
-                if !(0.0..=1.0).contains(&x0)
-                    || !(0.0..=1.0).contains(&y0)
-                    || !(0.0..=1.0).contains(&x1)
-                    || !(0.0..=1.0).contains(&y1)
-                    || x0 >= x1
-                    || y0 >= y1
-                {
-                    return Err(bad_objective(
-                        raw,
-                        "reach-zone requires normalized coordinates 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1",
-                    ));
-                }
-                wire_specs.push(json!({
-                    "kind": "reach_zone",
-                    "actor_class": actor,
-                    "zone": [x0, y0, x1, y1],
-                    "weight": weight,
-                }));
-                planner_objectives
-                    .push(OmniPlanObjective::KeepVisible { class_name: actor.to_string(), bonus: weight });
-            }
             "survive" => {
                 let weight = match parts.as_slice() {
                     [_] => 1.0f32,
@@ -536,7 +489,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
             _ => {
                 return Err(bad_objective(
                     raw,
-                    "supported objectives: `neural-reward`, `approach:<actor>:<target>[:weight]`, `avoid:<actor>:<target>[:weight]`, `align-axis:<actor>:<target>:<x|y>[:weight]`, `keep-visible:<class>[:bonus]`, `reach-zone:<actor>:<x0,y0,x1,y1>[:weight]`, `survive[:weight]`",
+                    "supported objectives: `neural-reward`, `approach:<actor>:<target>[:weight]`, `avoid:<actor>:<target>[:weight]`, `align-axis:<actor>:<target>:<x|y>[:weight]`, `keep-visible:<class>[:bonus]`, `survive[:weight]`",
                 ));
             }
         }
@@ -573,12 +526,11 @@ mod tests {
             "avoid:player:obstacle:3.0".into(),
             "align-axis:paddle:ball:y:1.25".into(),
             "keep-visible:ball:0.5".into(),
-            "reach-zone:player:0.2,0.2,0.8,0.8:1.5".into(),
             "survive:4.0".into(),
         ])
         .expect("valid specs parse");
-        assert_eq!(parsed.planner_objectives.len(), 6);
-        assert_eq!(parsed.wire_specs.len(), 7);
+        assert_eq!(parsed.planner_objectives.len(), 5);
+        assert_eq!(parsed.wire_specs.len(), 6);
         assert!((parsed.extra_terminal_penalty - 4.0).abs() < 1e-6);
 
         for bad in [
@@ -586,8 +538,7 @@ mod tests {
             "bogus:a:b",
             "approach:player",
             "avoid:player:obs:0.0:1.0",
-            "reach-zone:player:0.8,0.2,0.2,0.8",
-            "reach-zone:player:0.1,0.2,0.3",
+            "reach-zone:player:0.2,0.2,0.8,0.8:1.5",
             "survive:-1.0",
             "neural-reward:nan",
         ] {

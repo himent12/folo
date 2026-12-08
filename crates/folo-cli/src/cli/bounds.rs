@@ -173,6 +173,8 @@ impl NumericBounds {
 pub const UNIT_INTERVAL: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, true);
 /// Positive integer `[>= 1]` (batch sizes, max detections, image counts, 1-based offsets).
 pub const POSITIVE_INT: NumericBounds = NumericBounds::int_min(1);
+/// Non-negative integer `[>= 0]` (optional counts, horizons, or intervals where `0` disables).
+pub const NON_NEGATIVE_INT: NumericBounds = NumericBounds::int_min(0);
 /// Non-negative finite float `[>= 0]`.
 pub const NON_NEGATIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, true);
 /// Strictly positive finite float `(> 0)` (e.g. TTA scale multipliers).
@@ -429,7 +431,9 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo omni train", "lr", TRAIN_LR0),
     ("folo omni train", "context", OMNI_CONTEXT_LEN),
     ("folo omni train", "memory_channels", WORLD_MEMORY_CHANNELS),
+    ("folo omni train", "val_every", NON_NEGATIVE_INT),
     ("folo omni detect", "max_frames", POSITIVE_INT),
+    ("folo omni detect", "anticipate", NON_NEGATIVE_INT),
     ("folo omni detect", "conf", UNIT_INTERVAL),
     ("folo omni detect", "iou", UNIT_INTERVAL),
     ("folo omni detect", "max_det", POSITIVE_INT),
@@ -451,6 +455,8 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo omni plan", "iou", UNIT_INTERVAL),
     ("folo omni bench", "episodes", POSITIVE_INT),
     ("folo omni bench", "horizon", POSITIVE_INT),
+    ("folo omni bench", "counterfactual_pairs", NON_NEGATIVE_INT),
+    ("folo omni bench", "mpc_episodes", NON_NEGATIVE_INT),
     ("folo omni bench", "denoise_steps", POSITIVE_INT),
     ("folo omni bench", "conf", UNIT_INTERVAL),
     ("folo omni bench", "iou", UNIT_INTERVAL),

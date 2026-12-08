@@ -169,6 +169,9 @@ pub(super) fn compute_omni_fingerprint(
     }
     h.write_u64(cfg.seed);
     h.write_u64(cfg.eval_mpc_episodes as u64);
+    if cfg.continuous {
+        h.write_u8(1);
+    }
     h.write_str(entry_name);
 
     // Axis 1

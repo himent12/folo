@@ -30,6 +30,7 @@ fn fast_config(env_name: &str) -> OmniBenchConfig {
         policy: PolicyKind::default(),
         seed: 7,
         eval_mpc_episodes: 0,
+        continuous: false,
     }
 }
 
@@ -421,6 +422,7 @@ fn stress_generators_entry_errors_sanitization_and_done_f1() {
         policy: PolicyKind::Expert,
         seed: 5,
         eval_mpc_episodes: 0,
+        continuous: false,
     };
     assert!(matches!(
         evaluate_omni_entry(&tiny, &mut BadOutputEntry { mode: 1 }),
@@ -450,6 +452,7 @@ fn stress_generators_entry_errors_sanitization_and_done_f1() {
         policy: PolicyKind::Random { sticky_prob: 1.0 },
         seed: 1,
         eval_mpc_episodes: 0,
+        continuous: false,
     };
     let o_brk = evaluate_omni_entry(&breakout_term, &mut OmniOracleEntry::new()).unwrap();
     let c_brk = evaluate_omni_entry(&breakout_term, &mut CopyLastOmniEntry::new()).unwrap();
@@ -505,6 +508,7 @@ fn mpc_validates_actions_and_handles_warmup_termination() {
         policy: PolicyKind::Expert,
         seed: 3,
         eval_mpc_episodes: 1,
+        continuous: false,
     };
     let bad_drive_actions = [
         Action::Continuous(vec![f32::NAN, 0.0]),
@@ -539,6 +543,7 @@ fn mpc_validates_actions_and_handles_warmup_termination() {
         policy: PolicyKind::Random { sticky_prob: 1.0 },
         seed: 1,
         eval_mpc_episodes: 2,
+        continuous: false,
     };
     let rep = evaluate_omni_entry(&warmup_term_cfg, &mut OmniOracleEntry::new()).unwrap();
     assert_eq!(rep.mpc_episode_return, None);
@@ -559,6 +564,7 @@ fn counterfactual_frame_capability_and_anti_gaming_object_acs() {
         policy: PolicyKind::Expert,
         seed: 11,
         eval_mpc_episodes: 0,
+        continuous: false,
     };
 
     // (a) Entry that emits frames on rollout + counterfactual pair 0, then drops frames on pair 1 must fail.
@@ -719,6 +725,7 @@ fn oracle_entries_reject_uninitialized_rollout_and_isolate_detect_static() {
         policy: PolicyKind::Expert,
         seed: 9,
         eval_mpc_episodes: 0,
+        continuous: false,
     };
     let mut oracle = OmniOracleEntry::new();
     let _ = evaluate_omni_entry(&cfg, &mut oracle).unwrap();
@@ -783,6 +790,7 @@ fn golden_omni_fingerprint_and_stress_pixel_digests() {
         policy: PolicyKind::default(),
         seed: 7,
         eval_mpc_episodes: 1,
+        continuous: false,
     };
     let oracle_rep = in_pool(1, &|| evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap());
     let copy_rep = in_pool(4, &|| evaluate_omni_entry(&cfg, &mut CopyLastOmniEntry::new()).unwrap());
@@ -799,4 +807,36 @@ fn golden_omni_fingerprint_and_stress_pixel_digests() {
         "{RE_BLESS}: stateless={:?}",
         stateless_rep.fingerprint
     );
+}
+
+#[test]
+fn continuous_mode_runs_supported_envs_and_rejects_discrete_only_envs() {
+    let cont_arena = OmniBenchConfig {
+        env_name: "arena".into(),
+        resolution: [32, 32],
+        episodes: 1,
+        context_len: 2,
+        horizon: 4,
+        forecast_horizons: vec![1, 4],
+        stress_conditions: vec![("occlusion".into(), 2)],
+        counterfactual_pairs: 2,
+        policy: PolicyKind::default(),
+        seed: 7,
+        eval_mpc_episodes: 1,
+        continuous: true,
+    };
+    let rep_cont = evaluate_omni_entry(&cont_arena, &mut OmniOracleEntry::new()).unwrap();
+    assert_eq!(rep_cont.detection.map50, 1.0);
+    assert_eq!(rep_cont.world.acs_accuracy, Some(1.0));
+    assert!(rep_cont.mpc_episode_return.is_some());
+
+    let disc_arena = OmniBenchConfig { continuous: false, ..cont_arena.clone() };
+    let rep_disc = evaluate_omni_entry(&disc_arena, &mut OmniOracleEntry::new()).unwrap();
+    assert_ne!(rep_cont.fingerprint, rep_disc.fingerprint);
+
+    let bad_cont = OmniBenchConfig { env_name: "snake".into(), continuous: true, ..cont_arena };
+    assert!(matches!(
+        evaluate_omni_entry(&bad_cont, &mut OmniOracleEntry::new()),
+        Err(OmniBenchError::Config(_))
+    ));
 }

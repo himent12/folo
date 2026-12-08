@@ -17,12 +17,31 @@ use common::{cmd_err, cmd_json, cmd_ok, s, synth_cli, varr, vs, write_rgb};
 
 /// Save a tiny deterministic 32x32 `FoloOmniModel` compatible with `env_name` (`arena` by default).
 fn save_tiny_omni(path: &Path, env_name: &str, context_len: usize) {
-    let env = create_env(env_name, EnvConfig { resolution: [32, 32], max_steps: 16, ..EnvConfig::default() })
-        .expect("built-in env");
+    save_tiny_omni_custom(path, env_name, context_len, false, None);
+}
+
+fn save_tiny_omni_custom(
+    path: &Path,
+    env_name: &str,
+    context_len: usize,
+    continuous: bool,
+    class_override: Option<Vec<String>>,
+) {
+    let env = create_env(
+        env_name,
+        EnvConfig {
+            resolution: [32, 32],
+            max_steps: 16,
+            continuous: continuous.then_some(true),
+            ..EnvConfig::default()
+        },
+    )
+    .expect("built-in env");
     let space: ActionSpace = env.action_space();
     let act_cfg = WorldActionConfig::from_action_space(&space).expect("action config");
-    let classes: Vec<String> =
-        env_entity_classes(env_name).expect("env classes").iter().map(|c| (*c).to_string()).collect();
+    let classes: Vec<String> = class_override.unwrap_or_else(|| {
+        env_entity_classes(env_name).expect("env classes").iter().map(|c| (*c).to_string()).collect()
+    });
     let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes.len(), context_len, act_cfg)
         .with_class_names(classes)
         .with_reward_done(true);
@@ -71,6 +90,20 @@ fn describe_omni_covers_every_subcommand_and_flag() {
     for want in ["model", "strategy", "horizon", "samples", "objectives", "env", "image", "device"] {
         assert!(plan_args.contains(&want), "missing `folo omni plan` arg `{want}` in {plan_args:?}");
     }
+
+    // Verify non-negative bounds are advertised in `folo describe`.
+    let bench_desc = cmd_ok(&["describe", "omni", "bench"], "");
+    let assert_min_zero = |desc: &serde_json::Value, arg_name: &str| {
+        let arg = varr(&desc["args"])
+            .iter()
+            .find(|a| vs(&a["name"]) == arg_name)
+            .unwrap_or_else(|| panic!("missing arg `{arg_name}`"));
+        assert_eq!(arg["bounds"]["minimum"], 0, "expected minimum: 0 for `{arg_name}`, got {arg}");
+    };
+    assert_min_zero(&train_desc, "val_every");
+    assert_min_zero(&detect_desc, "anticipate");
+    assert_min_zero(&bench_desc, "counterfactual_pairs");
+    assert_min_zero(&bench_desc, "mpc_episodes");
 }
 
 #[test]
@@ -130,14 +163,47 @@ fn omni_train_joint_resume_transfer_and_modes() {
     let best_weights = run1.join("weights").join("best.folo");
     assert!(last_ckpt.is_file());
     assert!(best_weights.is_file());
+    let best_before_resume = std::fs::read(&best_weights).unwrap();
 
-    // 2. Resume in place from weights/last.folo for 1 more step.
-    let resumed = cmd_ok(
+    // 2. Resume in place from weights/last.folo for 1 more step:
+    //    - step progress reports 1/1 (not 3/1),
+    //    - existing weights/best.folo is NOT overwritten.
+    let (res_code, res_lines, res_err) = cmd_json(
         &["omni", "train", "--dataset", s(&ds), "--output", s(&run1), "--resume", s(&last_ckpt)],
         "--device cpu --steps 1",
     );
+    assert_eq!(res_code, 0, "resume train failed: {res_err}");
+    let step_ev = res_lines.iter().find(|v| v["event"] == "step").expect("step event");
+    assert_eq!(step_ev["step"], 1);
+    assert_eq!(step_ev["target_steps"], 1);
+    assert_eq!(step_ev["total_step"], 3);
+    let resumed = res_lines.last().unwrap();
     assert_eq!(resumed["event"], "done");
     assert_eq!(resumed["steps_completed"], 3);
+    assert_eq!(
+        std::fs::read(&best_weights).unwrap(),
+        best_before_resume,
+        "resumed --steps must not overwrite existing weights/best.folo"
+    );
+
+    // 2b. Short validation split fails upfront BEFORE claiming/creating --output.
+    let short_ds = dir.join("short_arena");
+    cmd_ok(
+        &["omni", "synth", "--env", "arena", "--out", s(&short_ds)],
+        "--episodes 2 --steps 2 --size 32 --val-fraction 0.5 --seed 12",
+    );
+    let uncreated_run = dir.join("should_not_exist");
+    cmd_err(
+        &["omni", "train", "--dataset", s(&short_ds), "--output", s(&uncreated_run)],
+        "--scale tiny-test --mode joint --device cpu --epochs 1 --batch 2 --context 2 --val-every 1 --no-ema",
+        2,
+        "invalid_config",
+    );
+    assert!(
+        !uncreated_run.exists(),
+        "failed preflight must not create or leave behind {}",
+        uncreated_run.display()
+    );
 
     // 3. Transfer-from warm start in world-self-supervised mode.
     let run_ss = dir.join("run_ss");
@@ -212,6 +278,44 @@ fn omni_detect_single_temporal_and_anticipate() {
     assert_eq!(ep_det["event"], "done");
     assert_eq!(ep_det["predictive_fusion"], false);
     assert_eq!(ep_det["frames"], 3);
+
+    // 4. Non-model-sized image (64x48 on a 32x32 model): single-image and temporal+anticipate
+    //    must emit identical observed box coordinates scaled to source-image [0..64, 0..48] space.
+    let rect_img = dir.join("rect_64x48.png");
+    write_rgb(&rect_img, 64, 48, [80, 140, 200]);
+    let (sc, single_lines, serr) = cmd_json(
+        &["omni", "detect", "--model", s(&model), "--image", s(&rect_img)],
+        "--conf 0.001 --iou 0.7 --device cpu",
+    );
+    assert_eq!(sc, 0, "rect single detect failed: {serr}");
+    let (tc, temp_lines, terr) = cmd_json(
+        &["omni", "detect", "--model", s(&model), "--image", s(&rect_img)],
+        "--anticipate 1 --conf 0.001 --iou 0.7 --device cpu",
+    );
+    assert_eq!(tc, 0, "rect temporal detect failed: {terr}");
+
+    let s_frame = single_lines.iter().find(|v| v["event"] == "frame").expect("single frame");
+    let t_frame = temp_lines.iter().find(|v| v["event"] == "frame").expect("temporal frame");
+    let t_ant = temp_lines.iter().find(|v| v["event"] == "anticipate").expect("anticipate event");
+    assert_eq!(s_frame["image"], serde_json::json!([64, 48]));
+    assert_eq!(t_frame["image"], serde_json::json!([64, 48]));
+    assert_eq!(t_ant["image"], serde_json::json!([64, 48]));
+    assert_eq!(s_frame["detections"], t_frame["detections"]);
+    let dets = varr(&s_frame["detections"]);
+    assert!(!dets.is_empty(), "low conf threshold should emit detections");
+    let mut saw_scaled_beyond_32 = false;
+    for b in dets {
+        let x1 = b["x1"].as_f64().unwrap();
+        let y1 = b["y1"].as_f64().unwrap();
+        let x2 = b["x2"].as_f64().unwrap();
+        let y2 = b["y2"].as_f64().unwrap();
+        assert!((0.0..=64.0).contains(&x1) && (0.0..=64.0).contains(&x2), "x out of 0..=64: {b}");
+        assert!((0.0..=48.0).contains(&y1) && (0.0..=48.0).contains(&y2), "y out of 0..=48: {b}");
+        if x2 > 32.0 || y2 > 32.0 {
+            saw_scaled_beyond_32 = true;
+        }
+    }
+    assert!(saw_scaled_beyond_32, "expected scaled coordinates > 32 in 64x48 source image space");
 }
 
 #[test]
@@ -252,6 +356,14 @@ fn omni_rollout_env_and_image_with_saved_frames() {
     assert_eq!(varr(&done_img["saved_frames"]).len(), 2);
     assert!(out_dir.join("step_0001.png").is_file());
     assert!(out_dir.join("step_0002.png").is_file());
+
+    // Re-running into the same --out-dir fails upfront with `output_exists`.
+    cmd_err(
+        &["omni", "rollout", "--model", s(&model), "--image", s(&img), "--out-dir", s(&out_dir)],
+        "--actions 0,1 --horizon 2 --solver euler --denoise-steps 1 --device cpu",
+        1,
+        "output_exists",
+    );
 }
 
 #[test]
@@ -276,7 +388,9 @@ fn omni_plan_strategies_and_objectives() {
             "--objective",
             "avoid:paddle:brick:1.0",
             "--objective",
-            "reach-zone:paddle:0.1,0.5,0.9,1.0:0.5",
+            "align-axis:paddle:ball:x:0.5",
+            "--objective",
+            "keep-visible:ball:0.5",
             "--objective",
             "survive:2.0",
         ],
@@ -285,11 +399,11 @@ fn omni_plan_strategies_and_objectives() {
     assert_eq!(beam["event"], "done");
     assert_eq!(beam["strategy"], "beam");
     assert_eq!(beam["steps_executed"], 1);
-    assert_eq!(varr(&beam["objectives"]).len(), 5);
+    assert_eq!(varr(&beam["objectives"]).len(), 6);
     assert!(beam["best_action"].is_u64(), "expected discrete action id, got {}", beam["best_action"]);
     assert!(beam["best_action_desc"].is_string());
 
-    // 2. Exhaustive, CEM, and MPPI from an image.
+    // 2. Exhaustive, CEM, and MPPI from an image (every step executes a rollout transition).
     let img = dir.join("seed.png");
     write_rgb(&img, 32, 32, [10, 20, 30]);
     for (strategy, extra) in [
@@ -297,10 +411,14 @@ fn omni_plan_strategies_and_objectives() {
         ("cem", "--horizon 2 --samples 4 --iterations 1 --elites 2"),
         ("mppi", "--horizon 2 --samples 4 --iterations 1"),
     ] {
-        let done = cmd_ok(
+        let (code, lines, stderr) = cmd_json(
             &["omni", "plan", "--model", s(&model), "--image", s(&img), "--strategy", strategy],
             &format!("{extra} --denoise-steps 1 --steps 1 --device cpu"),
         );
+        assert_eq!(code, 0, "omni plan {strategy} failed: {stderr}");
+        let dec = lines.iter().find(|v| v["event"] == "decision").expect("decision event");
+        assert!(dec["imagined_reward"].is_number(), "expected executed step reward for {strategy}: {dec}");
+        let done = lines.last().unwrap();
         assert_eq!(done["event"], "done");
         assert_eq!(done["strategy"], strategy);
         assert!(done["mean_planning_ms"].as_f64().unwrap() >= 0.0);
@@ -344,22 +462,92 @@ fn omni_bench_and_export() {
     assert_eq!(info2["mode"], "inspect");
     assert_eq!(info2["params"], info1["params"]);
 
-    // 3. Export F16 and F32 weights and verify inspected precision.
+    // 3. Export F16 and F32 weights and verify inspected precision and consistent params count.
     let f16_path = dir.join("tiny-f16.folo");
     let exp16 = cmd_ok(&["omni", "export", "--model", s(&model), "--output", s(&f16_path)], "--dtype f16");
     assert_eq!(exp16["mode"], "export");
     assert_eq!(exp16["dtype"], "f16");
+    assert_eq!(exp16["params"], info1["params"], "export and export --info must report identical params");
     assert!(f16_path.is_file());
     let inspect16 = cmd_ok(&["omni", "export", "--model", s(&f16_path), "--info"], "");
     assert_eq!(inspect16["precision"], "f16");
+    assert_eq!(inspect16["params"], info1["params"]);
 
     let f32_path = dir.join("tiny-f32.folo");
     let exp32 = cmd_ok(&["omni", "export", "--model", s(&model), "--output", s(&f32_path)], "--dtype f32");
     assert_eq!(exp32["mode"], "export");
     assert_eq!(exp32["dtype"], "f32");
+    assert_eq!(exp32["params"], info1["params"]);
     assert!(f32_path.is_file());
     let inspect32 = cmd_ok(&["omni", "export", "--model", s(&f32_path), "--info"], "");
     assert_eq!(inspect32["precision"], "f32");
+
+    // Export refuses --output == --model (`usage`) and existing output (`output_exists`).
+    cmd_err(&["omni", "export", "--model", s(&model), "--output", s(&model)], "", 2, "usage");
+    cmd_err(&["omni", "export", "--model", s(&model), "--output", s(&f16_path)], "", 1, "output_exists");
+}
+
+#[test]
+fn omni_bench_continuous_workflow_and_class_remap_validation() {
+    let dir = TestDir::new("cli-omni-bench-cont-classes");
+
+    // 1. Continuous synth -> train -> bench end-to-end on `arena --continuous`.
+    let cont_ds = dir.join("arena_cont");
+    cmd_ok(
+        &["omni", "synth", "--env", "arena", "--out", s(&cont_ds)],
+        "--episodes 3 --steps 5 --size 32 --val-fraction 0.34 --continuous --seed 4",
+    );
+    let cont_run = dir.join("run_cont");
+    cmd_ok(
+        &["omni", "train", "--dataset", s(&cont_ds), "--output", s(&cont_run)],
+        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema",
+    );
+    let cont_model = cont_run.join("weights").join("best.folo");
+    let cont_raw = cmd_ok(
+        &["omni", "bench", "--model", s(&cont_model)],
+        "--env arena --episodes 1 --horizon 2 --stress none --counterfactual-pairs 1 --denoise-steps 1 --device cpu --seed 3",
+    );
+    let cont_rep: OmniEvalReport = serde_json::from_value(cont_raw).expect("continuous OmniEvalReport");
+    assert_eq!(cont_rep.env_name, "arena");
+    assert!(cont_rep.world.psnr_1.is_some());
+
+    // 2. Permuted class names are accepted and remapped (including when --env is inferred).
+    let permuted = dir.join("breakout_permuted.folo");
+    save_tiny_omni_custom(
+        &permuted,
+        "breakout",
+        2,
+        false,
+        Some(vec!["brick".into(), "ball".into(), "paddle".into()]),
+    );
+    let perm_raw = cmd_ok(
+        &["omni", "bench", "--model", s(&permuted)],
+        "--episodes 1 --horizon 2 --stress none --counterfactual-pairs 1 --denoise-steps 1 --device cpu --seed 5",
+    );
+    let perm_rep: OmniEvalReport = serde_json::from_value(perm_raw).expect("permuted OmniEvalReport");
+    assert_eq!(perm_rep.env_name, "breakout");
+
+    // 3. Unknown / mismatched class names are rejected with `invalid_config` (both explicit and inferred).
+    let mismatched = dir.join("breakout_bad_classes.folo");
+    save_tiny_omni_custom(
+        &mismatched,
+        "breakout",
+        2,
+        false,
+        Some(vec!["paddle".into(), "ball".into(), "alien".into()]),
+    );
+    cmd_err(
+        &["omni", "bench", "--model", s(&mismatched), "--env", "breakout"],
+        "--episodes 1 --horizon 1 --stress none --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &["omni", "bench", "--model", s(&mismatched)],
+        "--episodes 1 --horizon 1 --stress none --device cpu",
+        2,
+        "invalid_config",
+    );
 }
 
 #[test]
@@ -394,6 +582,21 @@ fn omni_error_codes_and_invalid_args() {
     );
     cmd_err(
         &["omni", "plan", "--model", s(&model), "--env", "arena", "--objective", "bogus:1"],
+        "--horizon 1 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &[
+            "omni",
+            "plan",
+            "--model",
+            s(&model),
+            "--env",
+            "arena",
+            "--objective",
+            "reach-zone:player:0.1,0.1,0.9,0.9:1.0",
+        ],
         "--horizon 1 --device cpu",
         2,
         "invalid_config",

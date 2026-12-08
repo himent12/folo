@@ -202,13 +202,7 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
         let trans = split_ds.get_transitions(ep_idx).map_err(|e| world_data_error(e, data_path))?;
         let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
         for k in 0..ctx_len.saturating_sub(1) {
-            let a = match &space {
-                ActionSpace::Discrete { .. } => Action::Discrete(trans.actions_discrete[k]),
-                ActionSpace::Continuous { dim, .. } => {
-                    Action::Continuous(trans.actions_continuous[k * dim..(k + 1) * dim].to_vec())
-                }
-            };
-            ctx_actions.push(a);
+            ctx_actions.push(get_transition_action(&space, &trans, k, ep_idx)?);
         }
         let explicit_actions = args
             .actions
@@ -234,12 +228,7 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
                 let mut gts = Vec::with_capacity(n);
                 for i in 0..n {
                     let t_idx = ctx_len - 1 + i;
-                    let a = match &space {
-                        ActionSpace::Discrete { .. } => Action::Discrete(trans.actions_discrete[t_idx]),
-                        ActionSpace::Continuous { dim, .. } => Action::Continuous(
-                            trans.actions_continuous[t_idx * dim..(t_idx + 1) * dim].to_vec(),
-                        ),
-                    };
+                    let a = get_transition_action(&space, &trans, t_idx, ep_idx)?;
                     let gt = split_ds
                         .get_frame(ep_idx, ctx_len + i)
                         .map_err(|e| world_data_error(e, data_path))?;
@@ -253,6 +242,19 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
     };
 
     if let Some(ref out_dir) = args.out_dir {
+        // Pre-check target PNG paths BEFORE creating the directory or running rollout steps.
+        if out_dir.exists() {
+            for step_num in 1..=actions.len() {
+                let p = out_dir.join(format!("step_{step_num:04}.png"));
+                if std::fs::symlink_metadata(&p).is_ok() {
+                    return Err(rt_err(
+                        "output_exists",
+                        format!("{} already exists; omni rollout never overwrites", json::path(&p)),
+                    )
+                    .hint("pick a new --out-dir or delete existing step PNGs first"));
+                }
+            }
+        }
         std::fs::create_dir_all(out_dir)
             .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(out_dir))))?;
     }
@@ -279,7 +281,8 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
         total_step_ms += step_ms;
 
-        let anticipated = detections_to_scored_boxes(&anticipated_raw, &class_names, None);
+        let anticipated =
+            detections_to_scored_boxes(&anticipated_raw, &class_names, target_size, target_size);
         let step_psnr = gt_frames.as_ref().and_then(|gts| {
             psnr(&frame, &gts[i]).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
         });
@@ -295,7 +298,7 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
             None
         };
 
-        out.record(&json!({
+        let mut step_rec = json!({
             "event": "step",
             "step": step.step,
             "action": act,
@@ -307,7 +310,9 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
             "psnr": step_psnr,
             "frame_path": frame_path.as_deref().map(json::path),
             "step_ms": step_ms,
-        }));
+        });
+        folo_api::json::clean_floats(&mut step_rec);
+        out.record(&step_rec);
         let rew_s = reward.map_or_else(String::new, |r| format!("  rew={r:+.3}"));
         let done_s = done_str.map_or_else(String::new, |d| format!("  done={d}"));
         let psnr_s = step_psnr.map_or_else(String::new, |p| format!("  psnr={p:.2}dB"));
@@ -323,7 +328,7 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
     let fps = if mean_step_ms > 0.0 { 1000.0 / mean_step_ms } else { 0.0 };
     let secs = t_all.elapsed().as_secs_f64();
 
-    out.record(&json!({
+    let mut done_rec = json!({
         "event": "done",
         "model": json::path(&args.model),
         "scale": meta.model.scale.as_str(),
@@ -342,7 +347,9 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
         "out_dir": args.out_dir.as_deref().map(json::path),
         "saved_frames": saved_frames,
         "seconds": secs,
-    }));
+    });
+    folo_api::json::clean_floats(&mut done_rec);
+    out.record(&done_rec);
     out.human(format!(
         "omni rollout ({source_kind}, {} {} steps)  {} step(s)  {mean_step_ms:.2} ms/step ({fps:.1} FPS) in {secs:.2}s",
         solver_name(solver),
@@ -350,6 +357,36 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
         actions.len(),
     ));
     Ok(())
+}
+
+fn get_transition_action(
+    space: &ActionSpace,
+    trans: &folo_data::world::EpisodeTransitions,
+    idx: usize,
+    ep_idx: usize,
+) -> Result<Action, CliError> {
+    match space {
+        ActionSpace::Discrete { .. } => {
+            trans.actions_discrete.get(idx).copied().map(Action::Discrete).ok_or_else(|| {
+                rt_err(
+                    "invalid_dataset",
+                    format!("episode {ep_idx} is missing discrete action at transition {idx}"),
+                )
+            })
+        }
+        ActionSpace::Continuous { dim, .. } => {
+            let range = idx.checked_mul(*dim).and_then(|start| start.checked_add(*dim).map(|end| start..end));
+            range
+                .and_then(|r| trans.actions_continuous.get(r))
+                .map(|s| Action::Continuous(s.to_vec()))
+                .ok_or_else(|| {
+                    rt_err(
+                        "invalid_dataset",
+                        format!("episode {ep_idx} is missing continuous action at transition {idx}"),
+                    )
+                })
+        }
+    }
 }
 
 fn write_frame_png(path: &Path, img: &Image) -> Result<(), CliError> {

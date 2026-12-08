@@ -14,7 +14,7 @@ use folo_data::world::{
     FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldDataset,
     env_entity_classes,
 };
-use folo_data::{DataLoader, Dataset, Format, LoaderConfig};
+use folo_data::{CacheMode, DataLoader, Dataset, Format, LoaderConfig};
 use folo_omni::{
     FoloOmniModel, OmniEpochReport, OmniLossValues, OmniModelConfig, OmniTrainConfig, OmniTrainer,
     OmniWeightsMeta, TransferReport, inspect_omni_checkpoint, transfer_from_world_or_vision,
@@ -25,7 +25,7 @@ use serde_json::json;
 use crate::bench::{not_found_err, rt_err, usage_err};
 use crate::cli::{OmniTrainArgs, bounds};
 use crate::output::{CliError, Out};
-use crate::train::{watch_interrupt, watch_stop_file};
+use crate::train::{RUN_LOCK, RUN_MARKER, watch_interrupt, watch_stop_file};
 use crate::world::train::{check_out_dir_safety, claim_run_dir};
 use crate::world::{device_label, invalid_config, open_world_dataset, parse_size, resolve_world_device};
 
@@ -40,6 +40,9 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         Some(ckpt) => Some(read_resume_checkpoint(ckpt)?),
         None => None,
     };
+    if let Some(ref dir) = args.output {
+        check_out_dir_safety(dir, args.resume.as_deref())?;
+    }
     let want_amp = args.amp || resume_pair.as_ref().is_some_and(|(_, c)| c.amp);
     if want_amp {
         folo_gpu::context::request_tensor_cores();
@@ -63,12 +66,20 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         None => args.mode.to_api_mode(),
     };
 
-    // Reserve/check `--output` before constructing or loading heavy state.
-    let claim = match &args.output {
-        Some(dir) => {
-            check_out_dir_safety(dir, args.resume.as_deref())?;
-            Some(claim_run_dir(dir)?)
+    let t0 = Instant::now();
+    let (mut trainer, transfer_report, step_source) = match mode {
+        OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised => {
+            build_world_trainer(&args, mode, resume_pair, device)?
         }
+        OmniTrainMode::VisionOnly => build_vision_trainer(&args, resume_pair, device)?,
+        OmniTrainMode::Unknown => return Err(invalid_config("unsupported omni training mode")),
+    };
+
+    // Claim `--output` only after dataset, checkpoint, transfer, and trainer construction succeed
+    // so preflight errors never leave an empty run dir or stale lock/marker files behind.
+    let out_dir_existed = args.output.as_ref().is_some_and(|d| d.exists());
+    let claim = match &args.output {
+        Some(dir) => Some(claim_run_dir(dir)?),
         None => None,
     };
     let stop = Arc::new(AtomicBool::new(false));
@@ -79,15 +90,6 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     if let Some(ref dir) = args.output {
         watch_stop_file(dir, stop.clone());
     }
-
-    let t0 = Instant::now();
-    let (mut trainer, transfer_report, step_source) = match mode {
-        OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised => {
-            build_world_trainer(&args, mode, resume_pair, device)?
-        }
-        OmniTrainMode::VisionOnly => build_vision_trainer(&args, resume_pair, device)?,
-        OmniTrainMode::Unknown => return Err(invalid_config("unsupported omni training mode")),
-    };
 
     if let Some(ref tr) = transfer_report {
         out.record(&json!({
@@ -124,11 +126,24 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         out.human(format!("run dir: {}", json::path(dir)));
     }
 
-    let run_out = match args.steps {
-        Some(max_steps) => run_step_budget(&mut trainer, step_source, max_steps, &args.output, &stop, out)?,
-        None => run_epochs(&mut trainer, tcfg.epochs, &stop, out)?,
+    let run_res = match args.steps {
+        Some(max_steps) => run_step_budget(&mut trainer, step_source, max_steps, &args.output, &stop, out),
+        None => run_epochs(&mut trainer, tcfg.epochs, &stop, out),
     };
     drop(claim);
+    if run_res.is_err()
+        && let Some(ref dir) = args.output
+        && args.resume.is_none()
+        && !dir.join("weights").join("last.folo").exists()
+    {
+        let _ = std::fs::remove_file(dir.join(RUN_MARKER));
+        let _ = std::fs::remove_file(dir.join(RUN_LOCK));
+        let _ = std::fs::remove_dir(dir.join("weights"));
+        if !out_dir_existed {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    let run_out = run_res?;
     let secs = t0.elapsed().as_secs_f64();
 
     let status = if run_out.stopped { "stopped" } else { "completed" };
@@ -268,6 +283,11 @@ fn build_world_trainer(
 
     if let Some((ckpt_meta, saved_cfg)) = resume_pair {
         let cfg = apply_resume_overrides(args, saved_cfg, &ckpt_meta.model, device)?;
+        if let Some(ref vds) = val_ds
+            && cfg.val_every > 0
+        {
+            check_val_episode_lengths(vds.as_ref(), ckpt_meta.model.context_len, cfg.val_horizon)?;
+        }
         let ckpt = args.resume.as_deref().expect("checked");
         let trainer =
             OmniTrainer::resume_with_config(ckpt, cfg, Arc::clone(&train_ds), val_ds, args.output.clone())
@@ -337,6 +357,19 @@ fn build_world_trainer(
     .with_reward_done(loaded.manifest.has_rewards || loaded.manifest.has_dones);
     model_cfg.validate().map_err(|e| omni_error("omni train", e))?;
 
+    let mut train_cfg = build_fresh_train_config(args, mode, device);
+    if args.epochs.is_none()
+        && let Some(max_steps) = args.steps
+    {
+        let steps_per_epoch =
+            estimate_world_steps_per_epoch(Arc::clone(&train_ds), &model_cfg, &train_cfg, &args.dataset)?;
+        train_cfg.epochs = derive_step_budget_epochs(max_steps, steps_per_epoch);
+    }
+    if let Some(ref vds) = val_ds
+        && train_cfg.val_every > 0
+    {
+        check_val_episode_lengths(vds.as_ref(), model_cfg.context_len, train_cfg.val_horizon)?;
+    }
     let model =
         FoloOmniModel::new(model_cfg, &mut Rng::seed(args.seed)).map_err(|e| omni_error("omni train", e))?;
     let transfer = match &args.transfer_from {
@@ -344,7 +377,6 @@ fn build_world_trainer(
         None => None,
     };
 
-    let train_cfg = build_fresh_train_config(args, mode, device);
     let trainer =
         OmniTrainer::new_world(model, Arc::clone(&train_ds), val_ds, train_cfg, args.output.clone())
             .map_err(|e| omni_error("omni train", e))?;
@@ -418,7 +450,14 @@ fn build_vision_trainer(
         None => None,
     };
 
-    let train_cfg = build_fresh_train_config(args, OmniTrainMode::VisionOnly, device);
+    let mut train_cfg = build_fresh_train_config(args, OmniTrainMode::VisionOnly, device);
+    if args.epochs.is_none()
+        && let Some(max_steps) = args.steps
+    {
+        let batches_per_epoch = train_ds.len().div_ceil(train_cfg.batch_size).max(1);
+        let steps_per_epoch = batches_per_epoch.div_ceil(train_cfg.grad_accum_steps).max(1) as u64;
+        train_cfg.epochs = derive_step_budget_epochs(max_steps, steps_per_epoch);
+    }
     let trainer =
         OmniTrainer::new_vision(model, Arc::clone(&train_ds), val_ds, train_cfg, args.output.clone())
             .map_err(|e| omni_error("omni train", e))?;
@@ -431,6 +470,69 @@ fn run_transfer(model: &FoloOmniModel, path: &Path) -> Result<TransferReport, Cl
             .hint("pass an existing `.folo` weights or checkpoint file for `--transfer-from`"));
     }
     transfer_from_world_or_vision(model, path).map_err(|e| omni_error("omni train", e))
+}
+
+fn check_val_episode_lengths(
+    val_ds: &dyn WorldDataset,
+    context_len: usize,
+    val_horizon: usize,
+) -> Result<(), CliError> {
+    let needed = context_len.saturating_add(val_horizon);
+    let longest = (0..val_ds.len()).map(|i| val_ds.episode_len(i)).max().unwrap_or(0);
+    if longest < needed {
+        return Err(invalid_config(format!(
+            "validation split longest episode has {longest} frames, but context ({context_len}) + val_horizon ({val_horizon}) requires at least {needed}"
+        ))
+        .hint("pass `--no-val` or `--val-every 0`, lower `--context`, or generate longer episodes"));
+    }
+    Ok(())
+}
+
+fn derive_step_budget_epochs(max_steps: u64, steps_per_epoch: u64) -> u32 {
+    max_steps.div_ceil(steps_per_epoch.max(1)).clamp(1, u64::from(u32::MAX)) as u32
+}
+
+fn estimate_world_steps_per_epoch(
+    train_ds: Arc<dyn WorldDataset>,
+    mcfg: &OmniModelConfig,
+    tcfg: &OmniTrainConfig,
+    dataset_path: &Path,
+) -> Result<u64, CliError> {
+    let effective_oversample =
+        if mcfg.predict_reward_done && train_ds.has_dones() { tcfg.terminal_oversample } else { 1 };
+    let prefix_offset =
+        if tcfg.bptt_steps == 1 && tcfg.self_forcing_prob > 0.0 { tcfg.self_forcing_steps } else { 0 };
+    let loader_context_len = mcfg.context_len.checked_add(prefix_offset).ok_or_else(|| {
+        invalid_config(format!(
+            "context_len ({}) + self_forcing_steps ({prefix_offset}) overflows usize",
+            mcfg.context_len
+        ))
+    })?;
+    let loader = SequenceLoader::new(
+        train_ds,
+        SequenceLoaderConfig {
+            batch_size: tcfg.batch_size,
+            context_len: loader_context_len,
+            rollout_len: tcfg.bptt_steps,
+            frame_stride: 1,
+            size: [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32],
+            start_padding: StartPadding::RepeatFirst,
+            sampling: WindowSampling::AllWindows,
+            augment: None,
+            u8_frames: false,
+            normalize: FrameNormalize::NegOneToOne,
+            workers: 0,
+            shuffle: true,
+            drop_last: false,
+            seed: tcfg.seed,
+            terminal_oversample: effective_oversample,
+            load_boxes: false,
+            cache: CacheMode::None,
+            ..SequenceLoaderConfig::default()
+        },
+    )
+    .map_err(|e| crate::world::world_data_error(e, dataset_path))?;
+    Ok(loader.batches_per_epoch().div_ceil(tcfg.grad_accum_steps).max(1) as u64)
 }
 
 fn build_fresh_train_config(args: &OmniTrainArgs, mode: OmniTrainMode, device: Device) -> OmniTrainConfig {
@@ -564,39 +666,48 @@ fn run_step_budget(
 ) -> Result<TrainRunOutcome, CliError> {
     let mcfg = trainer.model().config().clone();
     let tcfg = trainer.config().clone();
+    let start_epochs = trainer.epochs_completed();
+    let mut completed_full_epochs = 0u32;
     let mut steps_taken = 0u64;
     let mut final_loss = OmniLossValues::default();
     let mut stopped = false;
-    let mut epoch_cursor = trainer.epochs_completed();
+    let mut epoch_cursor = start_epochs;
+    let cache = if tcfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
 
     match source {
         StepDataSource::World(train_ds) => {
+            let effective_oversample =
+                if mcfg.predict_reward_done && train_ds.has_dones() { tcfg.terminal_oversample } else { 1 };
+            let augment = (tcfg.augment.hsv.iter().any(|&g| g > 0.0) || tcfg.augment.flip_lr > 0.0)
+                .then(|| tcfg.augment.clone());
             let loader = SequenceLoader::new(
                 train_ds,
                 SequenceLoaderConfig {
                     batch_size: tcfg.batch_size,
                     context_len: mcfg.context_len,
-                    rollout_len: 1,
+                    rollout_len: tcfg.bptt_steps,
                     frame_stride: 1,
                     size: [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32],
                     start_padding: StartPadding::RepeatFirst,
                     sampling: WindowSampling::AllWindows,
-                    augment: None,
+                    augment,
                     u8_frames: false,
                     normalize: FrameNormalize::NegOneToOne,
-                    workers: 0,
+                    workers: tcfg.loader_workers,
                     shuffle: true,
                     drop_last: false,
                     seed: tcfg.seed,
-                    terminal_oversample: 1,
+                    terminal_oversample: effective_oversample,
                     load_boxes: tcfg.mode == OmniTrainMode::Joint,
+                    cache,
                     ..SequenceLoaderConfig::default()
                 },
             )
             .map_err(|e| crate::world::world_data_error(e, Path::new("")))?;
 
+            let expected_batches = loader.batches_per_epoch();
             while steps_taken < max_steps {
-                let mut saw_batch = false;
+                let mut batches_in_epoch = 0usize;
                 for batch_res in loader.epoch(epoch_cursor) {
                     if stop.load(Ordering::Acquire) {
                         stopped = true;
@@ -606,19 +717,22 @@ fn run_step_budget(
                     if batch.is_empty() {
                         continue;
                     }
-                    saw_batch = true;
                     let loss = trainer.step_world_batch(&batch).map_err(|e| omni_error("omni train", e))?;
+                    batches_in_epoch += 1;
                     steps_taken += 1;
                     final_loss = loss;
-                    emit_step(trainer.step_count(), max_steps, &loss, out);
+                    emit_step(steps_taken, max_steps, trainer.step_count(), &loss, out);
                     if steps_taken >= max_steps {
                         break;
                     }
                 }
-                if stopped || !saw_batch {
+                if !stopped && expected_batches > 0 && batches_in_epoch >= expected_batches {
+                    completed_full_epochs = completed_full_epochs.saturating_add(1);
+                    epoch_cursor = epoch_cursor.saturating_add(1);
+                }
+                if stopped || batches_in_epoch == 0 {
                     break;
                 }
-                epoch_cursor = epoch_cursor.saturating_add(1);
             }
         }
         StepDataSource::Vision(train_ds) => {
@@ -627,20 +741,22 @@ fn run_step_budget(
                 LoaderConfig {
                     batch_size: tcfg.batch_size,
                     imgsz: mcfg.image_size[0] as u32,
-                    workers: 0,
+                    workers: tcfg.loader_workers,
                     shuffle: true,
                     drop_last: false,
                     seed: tcfg.seed,
                     augment: tcfg.vision_augment,
                     epochs: tcfg.epochs,
                     u8_images: false,
+                    cache,
                     ..LoaderConfig::default()
                 },
             )
             .map_err(|e| crate::world::world_data_error(e, Path::new("")))?;
 
+            let expected_batches = loader.batches_per_epoch();
             while steps_taken < max_steps {
-                let mut saw_batch = false;
+                let mut batches_in_epoch = 0usize;
                 for batch_res in loader.epoch(epoch_cursor) {
                     if stop.load(Ordering::Acquire) {
                         stopped = true;
@@ -650,31 +766,39 @@ fn run_step_budget(
                     if batch.is_empty() {
                         continue;
                     }
-                    saw_batch = true;
                     let loss = trainer.step_vision_batch(&batch).map_err(|e| omni_error("omni train", e))?;
+                    batches_in_epoch += 1;
                     steps_taken += 1;
                     final_loss = loss;
-                    emit_step(trainer.step_count(), max_steps, &loss, out);
+                    emit_step(steps_taken, max_steps, trainer.step_count(), &loss, out);
                     if steps_taken >= max_steps {
                         break;
                     }
                 }
-                if stopped || !saw_batch {
+                if !stopped && expected_batches > 0 && batches_in_epoch >= expected_batches {
+                    completed_full_epochs = completed_full_epochs.saturating_add(1);
+                    epoch_cursor = epoch_cursor.saturating_add(1);
+                }
+                if stopped || batches_in_epoch == 0 {
                     break;
                 }
-                epoch_cursor = epoch_cursor.saturating_add(1);
             }
         }
     }
 
-    let epochs_saved = trainer.epochs_completed().saturating_add(1);
-    if let Some(dir) = output_dir {
+    let epochs_saved = start_epochs.saturating_add(completed_full_epochs);
+    let mut wrote_best = false;
+    if steps_taken > 0
+        && let Some(dir) = output_dir
+    {
         let wdir = dir.join("weights");
         std::fs::create_dir_all(&wdir)
             .map_err(|e| crate::bench::io_err(format!("cannot create {}: {e}", json::path(&wdir))))?;
-        trainer
-            .save_weights(wdir.join("best.folo"), tcfg.use_ema)
-            .map_err(|e| omni_error("omni train", e))?;
+        let best_path = wdir.join("best.folo");
+        if !best_path.exists() {
+            trainer.save_weights(&best_path, tcfg.use_ema).map_err(|e| omni_error("omni train", e))?;
+            wrote_best = true;
+        }
         trainer
             .save_checkpoint(wdir.join("last.folo"), u64::from(epochs_saved))
             .map_err(|e| omni_error("omni train", e))?;
@@ -686,20 +810,21 @@ fn run_step_budget(
         final_train_loss: final_loss,
         best_val_psnr: None,
         best_val_det_loss: None,
-        best_epoch: Some(epochs_saved),
+        best_epoch: wrote_best.then_some(epochs_saved),
         stopped,
     })
 }
 
-fn emit_step(step: u64, target_steps: u64, loss: &OmniLossValues, out: Out) {
+fn emit_step(step_in_run: u64, target_steps: u64, total_step: u64, loss: &OmniLossValues, out: Out) {
     out.record(&json!({
         "event": "step",
-        "step": step,
+        "step": step_in_run,
         "target_steps": target_steps,
+        "total_step": total_step,
         "loss": loss,
     }));
     out.human(format!(
         "  step {:>4}/{target_steps}  loss={:.4} (flow={:.4} det={:.4} fdet={:.4})",
-        step, loss.total, loss.flow, loss.det, loss.future_det,
+        step_in_run, loss.total, loss.flow, loss.det, loss.future_det,
     ));
 }
