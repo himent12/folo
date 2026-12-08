@@ -3,26 +3,71 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_data::world::FrameBox;
 
 use crate::error::{OmniError, Result};
 
 /// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`, `[-1, 1]` pixels
 /// or latents) with probability `prob` per sample, returning `(corrupted, any_corrupted)`.
 ///
+/// Equivalent to [`corrupt_target_frames_with_boxes`] with `boxes = None`.
+pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(Tensor, bool)> {
+    corrupt_target_frames_with_boxes(x1, None, prob, rng)
+}
+
+/// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`, `[-1, 1]` pixels)
+/// with probability `prob` per sample, optionally targeting ground-truth entity `boxes` with blackout
+/// occlusion patches so [`crate::PredictiveFusionGate`] learns true object permanence.
+///
+/// Equivalent to [`corrupt_target_frames_with_boxes_in_space`] with `pixel_space = true`.
+pub fn corrupt_target_frames_with_boxes(
+    x1: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    prob: f32,
+    rng: &mut Rng,
+) -> Result<(Tensor, bool)> {
+    corrupt_target_frames_with_boxes_in_space(x1, boxes, prob, true, rng)
+}
+
+/// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`, `[-1, 1]` pixels
+/// when `pixel_space == true` or unbounded VAE latents when `pixel_space == false`) with probability
+/// `prob` per sample, optionally targeting ground-truth entity `boxes` with blackout occlusion
+/// patches so [`crate::PredictiveFusionGate`] learns true object permanence.
+///
 /// Each corrupted sample deterministically receives one of three degradations:
-/// 1. **Random blackout occlusion rectangle**: `20–45%` of width and height filled with `0.0`.
-/// 2. **Gaussian sensor noise**: additive zero-mean Gaussian noise with `sigma in [0.15, 0.35]`.
-/// 3. **Low-light contrast dimming**: brightness/contrast attenuation with `scale in [0.20, 0.45]`.
+/// 1. **Occlusion blackout**: entity-targeted blackout patches (when `boxes` is provided) plus 1–3
+///    random blackout rectangles, or occasional full-frame blackout, filled with true black (`-1.0`
+///    in `[-1, 1]` pixel space, or `0.0` in 25% of pixel-space samples for gray-blackout
+///    generalization; always `0.0` in VAE latent space).
+/// 2. **Gaussian sensor noise**: additive zero-mean Gaussian noise with `sigma in [0.15, 0.40]`.
+///    Clamping to `[-1.0, 1.0]` is applied only in `pixel_space` and only to samples that received
+///    Gaussian noise, preserving uncorrupted samples and unbounded VAE latents bit-identically.
+/// 3. **Low-light contrast dimming**: brightness/contrast attenuation with `scale in [0.15, 0.45]`
+///    (toward `-1.0` in `pixel_space`, or toward `0.0` in VAE latent space).
 ///
 /// Runs cleanly on both CPU and GPU without mutating `x1`. When `prob == 0.0`, returns
 /// `(x1.clone(), false)` with zero tensor ops or RNG draws.
-pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(Tensor, bool)> {
+pub fn corrupt_target_frames_with_boxes_in_space(
+    x1: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    prob: f32,
+    pixel_space: bool,
+    rng: &mut Rng,
+) -> Result<(Tensor, bool)> {
     let (b, c, h, w) = x1.dims4().map_err(|_| {
         OmniError::Invalid(format!("corrupt_target_frames: expected 4-D [B, C, H, W], got {:?}", x1.dims()))
     })?;
     if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
         return Err(OmniError::Invalid(format!(
             "corrupt_target_frames: prob must be finite and in [0.0, 1.0], got {prob}"
+        )));
+    }
+    if let Some(bs) = boxes
+        && bs.len() != b
+    {
+        return Err(OmniError::Invalid(format!(
+            "corrupt_target_frames_with_boxes: boxes len ({}) != batch size ({b})",
+            bs.len()
         )));
     }
     if prob == 0.0 || b == 0 || h == 0 || w == 0 {
@@ -34,7 +79,11 @@ pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(T
     let mut any_noise = false;
     let mut any_dim = false;
 
-    let mut occ_rects: Vec<Option<(usize, usize, usize, usize)>> = vec![None; b];
+    type OcclusionRect = (usize, usize, usize, usize);
+    type OcclusionPlan = (f32, Vec<OcclusionRect>);
+    // Each occluded sample stores `(fill_value, rects)` where `fill_value` is `-1.0` (true RGB
+    // black in `[-1, 1]` space) or `0.0` (gray / latent zero blackout).
+    let mut occ_plans: Vec<Option<OcclusionPlan>> = vec![None; b];
     let mut noise_stds = vec![0.0f32; b];
     let mut dim_scales = vec![1.0f32; b];
     let mut dim_shifts = vec![0.0f32; b];
@@ -44,28 +93,72 @@ pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(T
             continue;
         }
         any_corrupted = true;
-        match rng.next_u64() % 3 {
-            0 => {
-                // Random blackout occlusion rectangle covering 20–45% of frame width & height.
-                let frac_w = rng.uniform(0.20, 0.45);
-                let frac_h = rng.uniform(0.20, 0.45);
-                let rw = ((w as f32 * frac_w).round() as usize).clamp(1, w);
-                let rh = ((h as f32 * frac_h).round() as usize).clamp(1, h);
-                let x0 = if w > rw { (rng.next_u64() as usize) % (w - rw + 1) } else { 0 };
-                let y0 = if h > rh { (rng.next_u64() as usize) % (h - rh + 1) } else { 0 };
-                occ_rects[bi] = Some((x0, y0, x0 + rw, y0 + rh));
+        // Weight occlusion highest (50%) since blackout recovery requires PredictiveFusionGate most
+        // strongly, while keeping noise (25%) and low-light dimming (25%) well represented.
+        match rng.next_u64() % 4 {
+            0 | 1 => {
+                let fill_val = if pixel_space && rng.next_f32() < 0.75 { -1.0f32 } else { 0.0f32 };
+                let mut rects = Vec::new();
+
+                if rng.next_f32() < 0.15 {
+                    // Occasional full-frame blackout forces PredictiveFusionGate to rely fully on
+                    // the causal world-model FuturePyramid prior.
+                    rects.push((0, 0, w, h));
+                } else {
+                    // Targeted entity-occluding blackout patches when GT boxes are available.
+                    if let Some(sample_boxes) = boxes.map(|bs| &bs[bi])
+                        && !sample_boxes.is_empty()
+                    {
+                        let n_boxes = sample_boxes.len();
+                        let target_n = (rng.next_u64() as usize % n_boxes) + 1;
+                        let (wf, hf) = (w as f32, h as f32);
+                        let start = (rng.next_u64() as usize) % n_boxes;
+                        for k in 0..target_n {
+                            let fb = &sample_boxes[(start + k) % n_boxes];
+                            if !(fb.cx.is_finite()
+                                && fb.cy.is_finite()
+                                && fb.w.is_finite()
+                                && fb.h.is_finite())
+                            {
+                                continue;
+                            }
+                            let x0 = (((fb.cx - fb.w * 0.5) * wf).floor() - 1.0).max(0.0) as usize;
+                            let y0 = (((fb.cy - fb.h * 0.5) * hf).floor() - 1.0).max(0.0) as usize;
+                            let x1_r = (((fb.cx + fb.w * 0.5) * wf).ceil() + 1.0).clamp(0.0, wf) as usize;
+                            let y1_r = (((fb.cy + fb.h * 0.5) * hf).ceil() + 1.0).clamp(0.0, hf) as usize;
+                            if x1_r > x0 && y1_r > y0 {
+                                rects.push((x0, y0, x1_r, y1_r));
+                            }
+                        }
+                    }
+
+                    // 1–3 random blackout occlusion rectangles covering 15–42% of frame width & height.
+                    let n_bg = 1 + (rng.next_u64() as usize % 3);
+                    for _ in 0..n_bg {
+                        let frac_w = rng.uniform(0.15, 0.42);
+                        let frac_h = rng.uniform(0.15, 0.42);
+                        let rw = ((w as f32 * frac_w).round() as usize).clamp(1, w);
+                        let rh = ((h as f32 * frac_h).round() as usize).clamp(1, h);
+                        let x0 = if w > rw { (rng.next_u64() as usize) % (w - rw + 1) } else { 0 };
+                        let y0 = if h > rh { (rng.next_u64() as usize) % (h - rh + 1) } else { 0 };
+                        rects.push((x0, y0, x0 + rw, y0 + rh));
+                    }
+                }
+                occ_plans[bi] = Some((fill_val, rects));
                 any_occ = true;
             }
-            1 => {
-                // Additive Gaussian sensor noise: sigma in [0.15, 0.35].
-                noise_stds[bi] = rng.uniform(0.15, 0.35);
+            2 => {
+                // Additive Gaussian sensor noise: sigma in [0.15, 0.40].
+                noise_stds[bi] = rng.uniform(0.15, 0.40);
                 any_noise = true;
             }
             _ => {
-                // Low-light contrast dimming: (x + 1.0) * scale - 1.0 == x * scale - (1.0 - scale).
-                let scale = rng.uniform(0.20, 0.45);
+                // Low-light contrast dimming:
+                // - Pixel space `[-1, 1]`: `(x + 1.0) * scale - 1.0 == x * scale - (1.0 - scale)`.
+                // - Latent space (zero-centered, unbounded): `x * scale` with zero shift.
+                let scale = rng.uniform(0.15, 0.45);
                 dim_scales[bi] = scale;
-                dim_shifts[bi] = -(1.0 - scale);
+                dim_shifts[bi] = if pixel_space { -(1.0 - scale) } else { 0.0 };
                 any_dim = true;
             }
         }
@@ -90,23 +183,40 @@ pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(T
         if any_noise {
             let std_t = to_device_f32(&noise_stds, [b, 1, 1, 1], device)?;
             let eps = Tensor::randn_on([b, c, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-            y = y.add(&eps.mul(&std_t)?)?;
+            let y_noised = y.add(&eps.mul(&std_t)?)?;
+            y = if pixel_space {
+                let noised_mask: Vec<f32> =
+                    noise_stds.iter().map(|&s| if s > 0.0 { 1.0 } else { 0.0 }).collect();
+                let keep_mask: Vec<f32> =
+                    noise_stds.iter().map(|&s| if s > 0.0 { 0.0 } else { 1.0 }).collect();
+                let nm_t = to_device_f32(&noised_mask, [b, 1, 1, 1], device)?;
+                let km_t = to_device_f32(&keep_mask, [b, 1, 1, 1], device)?;
+                y_noised.clamp(-1.0, 1.0)?.mul(&nm_t)?.add(&y.mul(&km_t)?)?
+            } else {
+                y_noised
+            };
         }
 
         if any_occ {
             let plane = h * w;
-            let mut mask = vec![1.0f32; b * plane];
-            for (bi, rect) in occ_rects.into_iter().enumerate() {
-                if let Some((x0, y0, x1_r, y1_r)) = rect {
+            let mut keep_mask = vec![1.0f32; b * plane];
+            let mut fill_buf = vec![0.0f32; b * plane];
+            for (bi, plan) in occ_plans.into_iter().enumerate() {
+                if let Some((fill_val, rects)) = plan {
                     let base = bi * plane;
-                    for py in y0..y1_r {
-                        let row = &mut mask[base + py * w + x0..base + py * w + x1_r];
-                        row.fill(0.0);
+                    for (x0, y0, x1_r, y1_r) in rects {
+                        for py in y0..y1_r {
+                            let start = base + py * w + x0;
+                            let end = base + py * w + x1_r;
+                            keep_mask[start..end].fill(0.0);
+                            fill_buf[start..end].fill(fill_val);
+                        }
                     }
                 }
             }
-            let m_t = to_device_f32(&mask, [b, 1, h, w], device)?;
-            y = y.mul(&m_t)?;
+            let m_t = to_device_f32(&keep_mask, [b, 1, h, w], device)?;
+            let f_t = to_device_f32(&fill_buf, [b, 1, h, w], device)?;
+            y = y.mul(&m_t)?.add(&f_t)?;
         }
 
         Ok(if orig_dt == DType::F32 { y } else { y.to_dtype(orig_dt)? })

@@ -9,6 +9,7 @@ use folo_nn::Module;
 use folo_omni::{
     FoloOmniModel, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
     build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes, corrupt_target_frames,
+    corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
 };
 use folo_world::{WorldActionConfig, WorldOptimizerChoice};
 
@@ -463,6 +464,57 @@ fn temporal_occlusion_prior_is_causal_and_bit_identical_across_x1() {
             );
         }
     }
+
+    // Verify all-`t == 0` (`t_zero_prob = 1.0`) uses the same deterministic `z0 = 0` detached prior
+    // as `t_zero_prob = 0.0` (matching known-action inference, never reusing Gaussian `z0`).
+    let make_clean_obj = |t_zero_prob: f32| {
+        OmniObjective::new(OmniObjectiveConfig {
+            t_zero_prob,
+            context_noise_prob: 0.0,
+            cfg_drop_prob: 0.0,
+            temporal_corrupt_prob: 0.5,
+            temporal_det_weight: 0.5,
+            ..OmniObjectiveConfig::default()
+        })
+        .unwrap()
+    };
+    let (l0, _) = make_clean_obj(0.0)
+        .compute_joint_step(
+            &model,
+            None,
+            &x1_a,
+            &ctx,
+            &act,
+            None,
+            None,
+            Some(&boxes),
+            Some(&boxes),
+            Some(&mem),
+            &mut Rng::seed(888),
+        )
+        .unwrap();
+    let (l1, _) = make_clean_obj(1.0)
+        .compute_joint_step(
+            &model,
+            None,
+            &x1_a,
+            &ctx,
+            &act,
+            None,
+            None,
+            Some(&boxes),
+            Some(&boxes),
+            Some(&mem),
+            &mut Rng::seed(888),
+        )
+        .unwrap();
+    let p0 = l0.temporal_prior.expect("p0");
+    let p1 = l1.temporal_prior.expect("p1");
+    assert_eq!(
+        p0.f3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        p1.f3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        "t_zero_prob=1.0 must emit the same deterministic z0=0 temporal prior as t_zero_prob=0.0"
+    );
 }
 
 #[test]
@@ -558,4 +610,191 @@ fn pseudo_saliency_non_divisible_resize_zero_dim_corrupt_and_gamma_param_group()
             );
         }
     }
+
+    // 4. corrupt_target_frames_with_boxes: determinism, entity-targeted true `-1.0` blackout,
+    //    and batch-size mismatch rejection.
+    let bright = Tensor::full([8, 3, 32, 32], 0.8);
+    let centered = vec![vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 }]; 8];
+    assert!(corrupt_target_frames_with_boxes(&bright, Some(&centered[..2]), 1.0, &mut Rng::seed(1)).is_err());
+    let (ca, da) =
+        corrupt_target_frames_with_boxes(&bright, Some(&centered), 1.0, &mut Rng::seed(77)).unwrap();
+    let (cb, db) =
+        corrupt_target_frames_with_boxes(&bright, Some(&centered), 1.0, &mut Rng::seed(77)).unwrap();
+    assert!(da && db);
+    assert_eq!(
+        ca.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        cb.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    );
+    let vals = ca.to_vec::<f32>().unwrap();
+    assert!(
+        vals.iter().any(|&v| (v - (-1.0)).abs() < 1e-6),
+        "entity-targeted occlusion must emit true -1.0 black pixels in [-1, 1] space"
+    );
+}
+
+#[test]
+fn default_eps_free_rpiou_rescues_small_boxes_and_trainer_clamps_gate_gamma() {
+    use folo_vision::boxes::Xyxy;
+    use folo_vision::loss::{BoxLossKind, ImageTargets, LossConfig, assign_batch};
+
+    // 1. Default OmniObjectiveConfig enables eps_free TAL + R-PIoU + OT-DFL so small 4x4 boxes
+    //    (e.g. Breakout balls & bricks at 64x64) never underflow to target_score_sum == 0.
+    let ocfg = OmniObjectiveConfig::default();
+    assert!(ocfg.loss_cfg.tal.eps_free, "default OmniObjectiveConfig must enable tal.eps_free");
+    assert_eq!(ocfg.loss_cfg.box_loss, BoxLossKind::Rpiou);
+    assert!(ocfg.loss_cfg.dfl_ot_weight > 0.0);
+    assert!(ocfg.loss_cfg.tal.nwd_weight > 0.0 && ocfg.loss_cfg.nwd_weight > 0.0);
+
+    let mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [64, 64],
+        3,
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_predictive_fusion(true);
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(91)).unwrap();
+    let box_b = model.detect_head.levels[0].box_branch.out.bias.as_ref().unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(box_b[0], 0.0);
+    assert_eq!(box_b[15], -15.0);
+    let img = Tensor::randn([1, 3, 64, 64], 0.0, 0.3, &mut Rng::seed(92));
+    let (head, _, _) = model.forward_vision(&img).unwrap();
+
+    // A tiny 4x4 Breakout-sized box centered at (32, 32) on 64x64.
+    let tiny_target = vec![ImageTargets { boxes: vec![Xyxy::new(30.0, 30.0, 34.0, 34.0)], labels: vec![0] }];
+    let legacy_asg =
+        assign_batch(&head.box_raw, &head.cls_raw, &head.anchors, &tiny_target, &LossConfig::default())
+            .unwrap();
+    let omni_asg =
+        assign_batch(&head.box_raw, &head.cls_raw, &head.anchors, &tiny_target, &ocfg.loss_cfg).unwrap();
+    assert!(
+        legacy_asg.target_score_sum() < 1e-6,
+        "legacy eps_free=false should underflow on 4x4 boxes, got {}",
+        legacy_asg.target_score_sum()
+    );
+    assert!(
+        omni_asg.target_score_sum() > 1e-4,
+        "default eps_free=true must produce positive target scores on 4x4 boxes, got {}",
+        omni_asg.target_score_sum()
+    );
+
+    // 2. OmniTrainer projects predictive_gate.*.gamma into [0.0, 1.0] after every optimizer step,
+    //    and Joint mode scales detect_head.* LR by head_lr_scale.
+    let ds_dir = folo_test_support::TestDir::new("omni-gamma-clamp-ds");
+    let train_ds = crate::make_arena_world_ds(&ds_dir, 1, 4, true, 93);
+    let small_mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
+    let small_model = FoloOmniModel::new(small_mcfg, &mut Rng::seed(94)).unwrap();
+    {
+        let _ng = no_grad();
+        let gate = small_model.predictive_gate.as_ref().expect("gate");
+        gate.p3.gamma.copy_from(&Tensor::full(gate.p3.gamma.dims(), -0.35)).unwrap();
+        gate.p4.gamma.copy_from(&Tensor::full(gate.p4.gamma.dims(), 1.45)).unwrap();
+    }
+    let tcfg = OmniTrainConfig {
+        epochs: 1,
+        batch_size: 2,
+        lr0: 3e-4,
+        head_lr_scale: 3.0,
+        warmup_epochs: 0.0,
+        val_every: 0,
+        seed: 95,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
+    };
+    let opt = tcfg.build_optimizer(&small_model).unwrap();
+    let head_grp = opt.groups().iter().find(|g| g.name == "decay.head").expect("decay.head group");
+    assert!((head_grp.base_lr - 9e-4).abs() < 1e-12, "expected head base_lr=9e-4, got {}", head_grp.base_lr);
+
+    let mut trainer = folo_omni::OmniTrainer::new_world(small_model, train_ds, None, tcfg, None).unwrap();
+    trainer.run(None, None).unwrap();
+    let gate = trainer.model().predictive_gate.as_ref().expect("gate");
+    for (lvl, g) in [("p3", &gate.p3.gamma), ("p4", &gate.p4.gamma), ("p5", &gate.p5.gamma)] {
+        let vals = g.to_vec::<f32>().unwrap();
+        assert!(
+            vals.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)),
+            "predictive_gate.{lvl}.gamma must stay clamped in [0, 1], got min={} max={}",
+            vals.iter().copied().fold(f32::INFINITY, f32::min),
+            vals.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        );
+    }
+}
+
+#[test]
+fn corrupt_preserves_uncorrupted_and_latent_space_unbounded() {
+    // Build a batch of 16 samples containing out-of-[-1, 1] values (2.5 and -3.0).
+    let (b, c, h, w) = (16usize, 3usize, 8usize, 8usize);
+    let sample_len = c * h * w;
+    let mut raw = vec![0.0f32; b * sample_len];
+    for bi in 0..b {
+        for i in 0..sample_len {
+            raw[bi * sample_len + i] = if (bi + i).is_multiple_of(2) { 2.5 } else { -3.0 };
+        }
+    }
+    let x = Tensor::from_slice(&raw, [b, c, h, w]).unwrap();
+
+    // 1. Pixel space (`pixel_space = true`, `prob = 0.5`):
+    //    - Some samples receive Gaussian noise (clamped into `[-1, 1]`).
+    //    - Uncorrupted samples retain exact `2.5` / `-3.0` bit-identically (never batch-wide clamped!).
+    let (px_out, px_any) =
+        corrupt_target_frames_with_boxes_in_space(&x, None, 0.5, true, &mut Rng::seed(1234)).unwrap();
+    assert!(px_any);
+    let px_vals = px_out.to_vec::<f32>().unwrap();
+    let mut px_exact_uncorrupted = 0usize;
+    let mut px_clamped_noised = 0usize;
+    for bi in 0..b {
+        let orig = &raw[bi * sample_len..(bi + 1) * sample_len];
+        let got = &px_vals[bi * sample_len..(bi + 1) * sample_len];
+        let exact = orig.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits());
+        if exact {
+            px_exact_uncorrupted += 1;
+        } else if got.iter().all(|&v| (-1.0..=1.0).contains(&v))
+            && got.iter().any(|&v| (v - 1.0).abs() < 1e-6 || (v + 1.0).abs() < 1e-6)
+        {
+            px_clamped_noised += 1;
+        }
+    }
+    assert!(px_exact_uncorrupted > 0, "expected uncorrupted pixel-space samples preserved bit-identically");
+    assert!(px_clamped_noised > 0, "expected Gaussian-noised pixel-space samples in the same batch");
+
+    // 2. Latent space (`pixel_space = false`, `prob = 0.5`):
+    //    - Uncorrupted samples are preserved bit-identically.
+    //    - Noised samples remain unbounded (values outside `[-1, 1]` stay > 1.0 or < -1.0, never clamped).
+    let (lat_out, lat_any) =
+        corrupt_target_frames_with_boxes_in_space(&x, None, 0.5, false, &mut Rng::seed(1234)).unwrap();
+    assert!(lat_any);
+    let lat_vals = lat_out.to_vec::<f32>().unwrap();
+    let mut lat_exact_uncorrupted = 0usize;
+    let mut lat_unbounded_noised = 0usize;
+    for bi in 0..b {
+        let orig = &raw[bi * sample_len..(bi + 1) * sample_len];
+        let got = &lat_vals[bi * sample_len..(bi + 1) * sample_len];
+        let exact = orig.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits());
+        if exact {
+            lat_exact_uncorrupted += 1;
+        } else if got.iter().any(|&v| v > 1.5) && got.iter().any(|&v| v < -1.5) {
+            // Corrupted sample (noise or partial occlusion) retains out-of-[-1, 1] latent magnitudes.
+            let changed_everywhere = orig.iter().zip(got).all(|(a, b)| (a - b).abs() > 1e-7);
+            if changed_everywhere {
+                lat_unbounded_noised += 1;
+            }
+        }
+    }
+    assert!(lat_exact_uncorrupted > 0, "expected uncorrupted latent-space samples preserved bit-identically");
+    assert!(
+        lat_unbounded_noised > 0,
+        "expected Gaussian-noised latent-space samples to remain unbounded (not clamped to [-1, 1])"
+    );
+
+    // 3. Latent space with `prob = 1.0` on a positive tensor (`+2.0`): occlusion fills 0.0 (never -1.0)
+    //    and dimming scales toward 0.0 (positive, never shifted toward -1.0).
+    let pos = Tensor::full([16, c, h, w], 2.0);
+    let (pos_lat, did) =
+        corrupt_target_frames_with_boxes_in_space(&pos, None, 1.0, false, &mut Rng::seed(999)).unwrap();
+    assert!(did);
+    let pos_vals = pos_lat.to_vec::<f32>().unwrap();
+    assert!(pos_vals.contains(&0.0), "latent-space occlusion must fill with 0.0");
+    assert!(
+        pos_vals.iter().all(|&v| v > -0.5),
+        "latent-space occlusion/dimming on +2.0 must never emit -1.0 blackout or -1.0 dim shift"
+    );
 }

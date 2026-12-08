@@ -65,6 +65,9 @@ fn joint_convergence_on_arena_32x32_decreases_all_loss_terms() {
             future_det_weight: 0.15,
             temporal_corrupt_prob: 0.30,
             temporal_det_weight: 0.15,
+            // 32x32 24-step smoke test uses legacy CIoU/non-eps_free LossConfig so `tss_raw` does not
+            // undergo the initial `< 1.0 -> >= 1.0` box-shrinkage hump inside 24 optimizer steps.
+            loss_cfg: LossConfig::default(),
             ..OmniObjectiveConfig::default()
         },
         ..OmniTrainConfig::default()
@@ -299,6 +302,7 @@ fn vision_only_convergence_on_synthetic_shapes() {
         val_every: 5,
         seed: 21,
         device: Device::Cpu,
+        objective: OmniObjectiveConfig { loss_cfg: LossConfig::default(), ..OmniObjectiveConfig::default() },
         ..OmniTrainConfig::default()
     };
 

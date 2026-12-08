@@ -52,6 +52,26 @@ pub fn sample_next_frame_omni<M: OmniModel + ?Sized>(
     cfg: &SampleConfig,
     emit_future: bool,
 ) -> Result<OmniSampleOutput> {
+    Ok(sample_next_frame_omni_cached(model, context, action, z0, memory, cached_ctx, None, cfg, emit_future)?
+        .0)
+}
+
+/// Internal variant of [`sample_next_frame_omni`] accepting an optional cached `prev_n3`
+/// (`[B, neck_c3, H/8, W/8]`) to avoid re-encoding `c_prev` on consecutive rollout steps and
+/// returning `(OmniSampleOutput, next_prev_n3)` so engines can carry `n3(c_last)` forward inside
+/// a single [`folo_gpu::ForwardPlans::run_many`] command list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
+    model: &M,
+    context: &Tensor,
+    action: &Tensor,
+    z0: &Tensor,
+    memory: Option<&Tensor>,
+    cached_ctx: Option<&OmniPerceptionContext>,
+    prev_n3: Option<&Tensor>,
+    cfg: &SampleConfig,
+    emit_future: bool,
+) -> Result<(OmniSampleOutput, Option<Tensor>)> {
     cfg.validate()?;
     let codec = model.codec();
     let c_z = codec.latent_channels();
@@ -94,19 +114,21 @@ pub fn sample_next_frame_omni<M: OmniModel + ?Sized>(
 
     let omni = model.omni_model();
     // Extract perception context ONCE outside the ODE substep loop when `object_prior` is enabled
-    // and caller did not already provide a cached context.
+    // and caller did not already provide a cached context. When `prev_n3` is supplied, only
+    // `c_last` (`B` frames instead of `2*B`) is encoded.
     let owned_ctx;
     let step_ctx: Option<&OmniPerceptionContext> = if omni.object_prior.is_some() {
         match cached_ctx {
             Some(c) => Some(c),
             None => {
-                owned_ctx = omni.extract_perception_context(context)?;
+                owned_ctx = omni.extract_perception_context_with_prev_n3(context, prev_n3)?;
                 Some(&owned_ctx)
             }
         }
     } else {
         None
     };
+    let next_prev_n3 = if world_cfg.context_len >= 2 { step_ctx.map(|c| c.n3.clone()) } else { None };
 
     let device = z0.device();
     let dtype = z0.dtype();
@@ -242,14 +264,17 @@ pub fn sample_next_frame_omni<M: OmniModel + ?Sized>(
 
     let should_clamp = cfg.clamp_output && codec.is_pixel_identity();
     let (frame, raw_frame) = if should_clamp { (x.clamp(-1.0, 1.0)?, x) } else { (x.clone(), x) };
-    Ok(OmniSampleOutput {
-        frame,
-        raw_frame,
-        reward: last_reward,
-        done_logits: last_done,
-        memory: last_memory,
-        future_pyramid: last_future,
-    })
+    Ok((
+        OmniSampleOutput {
+            frame,
+            raw_frame,
+            reward: last_reward,
+            done_logits: last_done,
+            memory: last_memory,
+            future_pyramid: last_future,
+        },
+        next_prev_n3,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

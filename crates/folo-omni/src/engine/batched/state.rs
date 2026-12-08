@@ -11,7 +11,7 @@ use crate::error::{OmniError, Result};
 use crate::model::FuturePyramid;
 
 use super::super::helpers::{
-    check_wasm_gpu_readback, done_and_alive_probs_f64, ensure_tight_dense, neg_one_to_u8,
+    PrevN3Tag, check_wasm_gpu_readback, done_and_alive_probs_f64, ensure_tight_dense, neg_one_to_u8,
 };
 use super::super::rollout::OmniRolloutState;
 
@@ -30,6 +30,10 @@ pub struct BatchedOmniState {
     pub memory: Option<Tensor>,
     /// Optional device-resident batched [`FuturePyramid`] `[B, ...]`.
     pub last_future: Option<FuturePyramid>,
+    /// Optional cached P3 neck feature `n3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`).
+    pub(crate) prev_n3: Option<Tensor>,
+    /// Provenance tag validating that `prev_n3` matches this engine, `context`, and live weights.
+    pub(crate) prev_n3_tag: Option<PrevN3Tag>,
     /// Number of parallel trajectories `B >= 1`.
     pub batch_size: usize,
     /// Number of transitions stepped since the last reset.
@@ -73,11 +77,17 @@ impl BatchedOmniState {
             }),
             None => None,
         };
+        let prev_n3 = match &self.prev_n3 {
+            Some(p) => Some(ensure_tight_dense(&p.narrow(0, branch, 1)?)?),
+            None => None,
+        };
         Ok(OmniRolloutState {
             context,
             action_history,
             memory,
             last_future,
+            prev_n3,
+            prev_n3_tag: None,
             step: self.step,
             seed: self.seed,
             philox_counter: self.philox_counter,

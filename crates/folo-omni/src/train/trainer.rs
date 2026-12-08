@@ -809,6 +809,16 @@ impl OmniTrainer {
         if finite {
             self.schedule.apply(self.optimizer.as_mut());
             self.optimizer.step(&self.acc)?;
+            // Keep `PredictiveFusionGate` scales in `[0.0, 1.0]` so fusion is always a convex
+            // interpolation `(1 - w) * n + w * f` and never repels the prior during early noisy
+            // warmup steps.
+            if let Some(ref gate) = self.model.predictive_gate {
+                let _ng = no_grad();
+                for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
+                    let clamped = g.clamp(0.0, 1.0)?;
+                    g.copy_from(&clamped)?;
+                }
+            }
             let lf = self.schedule.effective_lf(self.schedule.step());
             if let Some(ref mut ema) = self.ema {
                 ema.update_with_lf(&self.model, lf)?;

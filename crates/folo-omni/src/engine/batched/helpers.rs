@@ -7,7 +7,8 @@ use crate::model::FuturePyramid;
 
 use super::super::OmniModel;
 use super::super::helpers::{
-    ensure_tight_dense, tile_batch, validate_action_history, validate_future_pyramid, validate_memory,
+    encode_prev_n3_from_context, ensure_tight_dense, make_prev_n3_tag, resolve_restored_prev_n3, tile_batch,
+    validate_action_history, validate_future_pyramid, validate_memory, validate_prev_n3,
 };
 use super::super::rollout::OmniRolloutState;
 use super::state::BatchedOmniState;
@@ -41,8 +42,10 @@ pub(super) fn validate_context_shape(
 }
 
 /// Validate a single-stream [`OmniRolloutState`] and broadcast it across `batch_size` lanes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn broadcast_rollout_state<M: OmniModel>(
     model: &M,
+    engine_id: u64,
     state: &OmniRolloutState,
     batch_size: usize,
     device: Device,
@@ -80,11 +83,27 @@ pub(super) fn broadcast_rollout_state<M: OmniModel>(
         }),
         None => None,
     };
+    let omni = model.omni_model();
+    let expected_tag = make_prev_n3_tag(engine_id, &state.context, omni);
+    let prev_n3 = if let Some(p) = &state.prev_n3
+        && state.prev_n3_tag == Some(expected_tag)
+        && validate_prev_n3(omni, &state.prev_n3, 1, [h, w], device, dtype, caller).is_ok()
+    {
+        Some(tile_batch(p, batch_size)?)
+    } else {
+        match encode_prev_n3_from_context(model, &state.context, dtype)? {
+            Some(single_n3) => Some(tile_batch(&single_n3, batch_size)?),
+            None => None,
+        }
+    };
+    let prev_n3_tag = prev_n3.as_ref().map(|_| make_prev_n3_tag(engine_id, &context, omni));
     Ok(BatchedOmniState {
         context,
         action_history,
         memory,
         last_future,
+        prev_n3,
+        prev_n3_tag,
         batch_size,
         step: state.step,
         seed: state.seed,
@@ -93,8 +112,10 @@ pub(super) fn broadcast_rollout_state<M: OmniModel>(
 }
 
 /// Validate a [`BatchedOmniState`] against the engine and materialize tight dense copies.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     model: &M,
+    engine_id: u64,
     state: &BatchedOmniState,
     batch_size: usize,
     device: Device,
@@ -153,11 +174,26 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
         }),
         None => None,
     };
+    let (prev_n3, prev_n3_tag) = resolve_restored_prev_n3(
+        model,
+        engine_id,
+        &state.context,
+        &context,
+        &state.prev_n3,
+        state.prev_n3_tag,
+        batch_size,
+        [h, w],
+        device,
+        dtype,
+        caller,
+    )?;
     Ok(BatchedOmniState {
         context,
         action_history,
         memory,
         last_future,
+        prev_n3,
+        prev_n3_tag,
         batch_size,
         step: state.step,
         seed: state.seed,

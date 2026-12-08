@@ -37,6 +37,9 @@ const fn default_wsd_decay_fraction() -> f64 {
     0.2
 }
 const fn default_grad_clip() -> f32 {
+    5.0
+}
+const fn default_head_lr_scale() -> f64 {
     1.0
 }
 const fn default_grad_accum_steps() -> usize {
@@ -88,6 +91,11 @@ pub struct OmniTrainConfig {
     /// Peak learning rate (default `3e-4`).
     #[serde(default = "default_lr0")]
     pub lr0: f64,
+    /// Learning-rate multiplier applied to `detect_head.*` parameters during `Joint` training
+    /// so the YOLO detection head (initialized with `MAL_CLS_BIAS_PRIOR = -4.595`) converges at
+    /// detection-scale LR (`~1e-3`) while the Rectified Flow dynamics U-Net stays at `lr0` (`~3e-4`).
+    #[serde(default = "default_head_lr_scale")]
+    pub head_lr_scale: f64,
     /// Weight decay applied to the `decay` parameter group (default `1e-2`).
     #[serde(default = "default_weight_decay")]
     pub weight_decay: f64,
@@ -180,6 +188,7 @@ impl Default for OmniTrainConfig {
             batch_size: default_batch_size(),
             optimizer: WorldOptimizerChoice::AdamW,
             lr0: default_lr0(),
+            head_lr_scale: default_head_lr_scale(),
             weight_decay: default_weight_decay(),
             warmup_epochs: default_warmup_epochs(),
             lr_min_ratio: default_lr_min_ratio(),
@@ -230,6 +239,12 @@ impl OmniTrainConfig {
             return Err(OmniError::Invalid(format!(
                 "OmniTrainConfig: lr0 must be finite and > 0, got {}",
                 self.lr0
+            )));
+        }
+        if !self.head_lr_scale.is_finite() || self.head_lr_scale <= 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniTrainConfig: head_lr_scale must be finite and > 0, got {}",
+                self.head_lr_scale
             )));
         }
         if !self.lr_min_ratio.is_finite() || self.lr_min_ratio <= 0.0 || self.lr_min_ratio > 1.0 {
@@ -347,7 +362,38 @@ impl OmniTrainConfig {
             .partition(|(name, _)| name.contains("predictive_gate.") && name.ends_with(".gamma"));
         std_groups.decay = decay;
         std_groups.bn.extend(gate_gammas);
-        let groups = std_groups.into_groups(self.lr0, 0.9, self.weight_decay);
+
+        let use_head_scale = self.mode == OmniTrainMode::Joint && (self.head_lr_scale - 1.0).abs() > 1e-9;
+        let groups = if use_head_scale {
+            let head_lr = self.lr0 * self.head_lr_scale;
+            let (head_decay, main_decay): (Vec<_>, Vec<_>) =
+                std_groups.decay.into_iter().partition(|(n, _)| n.starts_with("detect_head."));
+            let (head_bn, main_bn): (Vec<_>, Vec<_>) =
+                std_groups.bn.into_iter().partition(|(n, _)| n.starts_with("detect_head."));
+            let (head_bias, main_bias): (Vec<_>, Vec<_>) =
+                std_groups.bias.into_iter().partition(|(n, _)| n.starts_with("detect_head."));
+            std_groups.decay = main_decay;
+            std_groups.bn = main_bn;
+            std_groups.bias = main_bias;
+            let mut g = std_groups.into_groups(self.lr0, 0.9, self.weight_decay);
+            if !head_decay.is_empty() {
+                g.push(
+                    folo_nn::optim::ParamGroup::new("decay.head", head_decay)
+                        .lr(head_lr)
+                        .momentum(0.9)
+                        .weight_decay(self.weight_decay),
+                );
+            }
+            if !head_bn.is_empty() {
+                g.push(folo_nn::optim::ParamGroup::new("bn.head", head_bn).lr(head_lr).momentum(0.9));
+            }
+            if !head_bias.is_empty() {
+                g.push(folo_nn::optim::ParamGroup::new("bias.head", head_bias).lr(head_lr).momentum(0.9));
+            }
+            g
+        } else {
+            std_groups.into_groups(self.lr0, 0.9, self.weight_decay)
+        };
         let opt: Box<dyn Optimizer> = match self.optimizer {
             WorldOptimizerChoice::AdamW => Box::new(AdamW::new(groups)?),
             WorldOptimizerChoice::MuSgd => Box::new(MuSgd::new(groups)?),
@@ -505,6 +551,7 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
     }
     if saved.optimizer != cur.optimizer
         || saved.lr0 != cur.lr0
+        || saved.head_lr_scale != cur.head_lr_scale
         || saved.lr_min_ratio != cur.lr_min_ratio
         || saved.weight_decay != cur.weight_decay
         || saved.warmup_epochs.to_bits() != cur.warmup_epochs.to_bits()

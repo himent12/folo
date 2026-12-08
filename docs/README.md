@@ -16,6 +16,7 @@ code's own map is [crates/README.md](../crates/README.md) and the README in each
 
 The examples are worked runs: [shapes](../examples/shapes/README.md) (the convergence test),
 [world-arena](../examples/world-arena/README.md) (the world-model walkthrough),
+[omni-arena](../examples/omni-arena/README.md) (6-axis Vision + World head-to-head showdown),
 [world-game-player](../examples/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers), and
 [coco](../examples/coco/README.md) (pretraining on COCO 2017), and
 [colab](../examples/colab/README.md) (one-click Google Colab GPU worker notebook).

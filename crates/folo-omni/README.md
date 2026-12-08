@@ -22,10 +22,12 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `OmniRewardDoneHead`.
 - **Unified inference runtimes (`OmniModel` for both `FoloOmniModel` & `LatentOmniModel`)**:
   - **`OmniRolloutEngine`**: extracts `OmniPerceptionContext` **ONCE** per environment step outside the ODE substep
-    loop, emits `FuturePyramid` on the final conditioned evaluation, pre-caches discrete actions + null token on
-    device, and compiles the full step into one cached `folo_gpu::ForwardPlans::run_many` GPU command list.
-  - **`TemporalDetectEngine`**: real-time streaming object detector fusing world-model physics priors via
-    `PredictiveFusionGate` (with a `use_predictive_fusion` A/B toggle) plus O(1)-forked multi-step `anticipate()`.
+    loop (reusing cached `prev_n3` to halve perception compute), emits `FuturePyramid` on the final conditioned
+    evaluation, pre-caches discrete actions + null token on device, and compiles the full step into one cached
+    `folo_gpu::ForwardPlans::run_many` GPU command list (with `vision_plans` caching single-image `detect_image`).
+  - **`TemporalDetectEngine`**: real-time streaming object detector fusing action-conditioned causal world-model
+    physics priors via `PredictiveFusionGate` (with a `use_predictive_fusion` A/B toggle) plus O(1)-forked multi-step
+    `anticipate()`.
   - **`BatchedOmniRolloutEngine`**: evaluates `B` parallel counterfactual trajectories in one batched GPU pass with
     `ForwardPlans::run_many`, Common Random Numbers (`BatchedNoiseMode::Shared`), on-device `select_branches()`,
     latent-only `step_batch_latents()`, and single-pass batched `decode_branch_detections()` (zero pixel decode).
@@ -77,7 +79,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig` (Rectified Flow + object-aware + future + temporal occlusion hyperparameters & validation) |
 | [src/objective/mask.rs](src/objective/mask.rs) | `build_object_weight_map`, `combine_frame_boxes`, and on-device `build_pseudo_saliency_weight_map` |
-| [src/objective/corrupt.rs](src/objective/corrupt.rs) | Deterministic on-device `corrupt_target_frames` (`TemporalOcclusionTraining`: blackout, noise, low-light dimming) |
+| [src/objective/corrupt.rs](src/objective/corrupt.rs) | Deterministic on-device `corrupt_target_frames` & `corrupt_target_frames_with_boxes` (`TemporalOcclusionTraining`: entity-targeted `-1.0` blackout, noise, low-light dimming) |
 | [src/objective/loss_helpers.rs](src/objective/loss_helpers.rs) | Shared perception extraction, detection + IoU loss, weighted flow terms, JEPA feature loss, shortcut distillation, CFG dropout |
 | [src/objective/mod.rs](src/objective/mod.rs) | `OmniObjective`, `OmniLoss`, `OmniLossValues` (`Joint`, `VisionOnly`, `WorldSelfSupervised`) |
 | [src/train/config.rs](src/train/config.rs) | `OmniTrainConfig`, `OmniEpochReport`, `OmniTrainSummary`, optimizer/WSD builders, resume compatibility checks |
@@ -89,3 +91,4 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
 | [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `ObjectAwareBranchScorer`, and `OmniPlanner` (CPU + GPU) |
 | [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, joint/vision-only/self-supervised convergence, temporal occlusion recovery, bit-exact resume (`AdamW`/`MuSgd` + BPTT + Self-Forcing), and GPU F16 AMP smoke tests |
+| [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |

@@ -3,7 +3,7 @@
 //! and `TemporalDetectEngine` (streaming prior fusion toggle, O2O eval semantics, `anticipate`).
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -11,7 +11,8 @@ use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig, TimeSchedule, WorldActionConfig};
 
 use folo_omni::{
-    FoloOmniModel, FuturePyramid, OmniModelConfig, OmniRolloutEngine, OmniScale, TemporalDetectEngine,
+    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OmniModelConfig, OmniRolloutEngine, OmniScale,
+    TemporalDetectEngine,
 };
 
 use super::{
@@ -506,4 +507,258 @@ fn gpu_omni_rollout_parity_and_plan_replays() {
     // One more step replays immediately too (3 of 3 post-record steps).
     let _ = gpu_eng.step(&Action::Discrete(1)).unwrap();
     assert_eq!(gpu_eng.plan_replays(), 3);
+}
+
+#[test]
+fn prev_n3_perception_parity_and_gpu_vision_plan_replays() {
+    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 601);
+    let mut rng = Rng::seed(602);
+    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
+
+    let full = model.extract_perception_context(&ctx).unwrap();
+    let c_prev = ctx.narrow(1, 0, 3).unwrap();
+    let prev_pyr = model.encoder.forward(&c_prev).unwrap();
+    let prev_n3 = model.neck.forward(&prev_pyr).unwrap().n3;
+    let cached = model.extract_perception_context_with_prev_n3(&ctx, Some(&prev_n3)).unwrap();
+
+    assert_close(&cached.n3, &full.n3, 1e-5, 1e-5, "prev_n3 cached n3 parity");
+    assert_close(&cached.delta_n3, &full.delta_n3, 1e-5, 1e-5, "prev_n3 cached delta_n3 parity");
+    assert_close(&cached.s3, &full.s3, 1e-5, 1e-5, "prev_n3 cached s3 parity");
+
+    let Ok(dev) = folo_gpu::init() else {
+        return;
+    };
+    let mut gpu_model = model.clone_weights().unwrap();
+    gpu_model.to_device(dev).unwrap();
+    gpu_model.eval();
+
+    let img = make_test_image(32, 32, 9);
+    let nms = NmsConfig { conf: 0.01, ..NmsConfig::default() };
+
+    gpu_model.set_vision_plans_enabled(false);
+    let eager_dets = gpu_model.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+
+    gpu_model.set_vision_plans_enabled(true);
+    let _ = gpu_model.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap(); // warmup
+    let _ = gpu_model.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap(); // record
+    let replay_dets = gpu_model.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap(); // replay 1
+    assert_eq!(gpu_model.vision_plan_replays(), 1);
+    assert_eq!(replay_dets.len(), eager_dets.len());
+    for (a, b) in replay_dets.iter().zip(&eager_dets) {
+        assert_eq!(a.class, b.class);
+        assert!((a.score - b.score).abs() < 1e-4, "score mismatch: {} vs {}", a.score, b.score);
+    }
+}
+
+#[test]
+fn prev_n3_provenance_rejects_mutated_context_cross_engine_and_autocast_reset() {
+    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let model_a = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 710);
+    let model_b = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 711);
+
+    let mut rng = Rng::seed(712);
+    let ctx_orig = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng);
+    let ctx_alt = Tensor::randn([1, 6, 32, 32], 0.5, 0.8, &mut rng);
+
+    // 1. Fork a state, replace `state.context` with a different same-shaped tensor, restore,
+    //    and verify step output matches a fresh uncached reset_tensor step (no stale `prev_n3`).
+    let mut eng_a = OmniRolloutEngine::new(model_a.clone_weights().unwrap(), sample_cfg, 19).unwrap();
+    eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
+    let mut mutated_snap = eng_a.fork_state();
+    mutated_snap.context = ctx_alt.clone();
+    eng_a.restore_state(&mutated_snap).unwrap();
+    let step_mutated = eng_a.step(&Action::Discrete(2)).unwrap();
+
+    let mut fresh_a = OmniRolloutEngine::new(model_a.clone_weights().unwrap(), sample_cfg, 19).unwrap();
+    fresh_a.reset_tensor(ctx_alt.clone(), Some(19)).unwrap();
+    let step_fresh_a = fresh_a.step(&Action::Discrete(2)).unwrap();
+    assert_close(
+        &step_mutated.frame,
+        &step_fresh_a.frame,
+        1e-6,
+        1e-6,
+        "mutated context ignores stale prev_n3",
+    );
+
+    // Also verify in-place mutation of `state.context` via `copy_from` invalidates `prev_n3_tag`.
+    eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
+    let inplace_snap = eng_a.fork_state();
+    {
+        let _ng = no_grad();
+        inplace_snap.context.copy_from(&ctx_alt).unwrap();
+    }
+    eng_a.restore_state(&inplace_snap).unwrap();
+    let step_inplace = eng_a.step(&Action::Discrete(2)).unwrap();
+    assert_close(
+        &step_inplace.frame,
+        &step_fresh_a.frame,
+        1e-6,
+        1e-6,
+        "in-place mutated context ignores stale prev_n3",
+    );
+
+    // 2. Restore a state forked from Engine A into a second same-shaped Engine B with different
+    //    weights (both single-stream `restore_state` and batched `reset_from_rollout_state`).
+    eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
+    let snap_from_a = eng_a.fork_state();
+
+    let mut eng_b = OmniRolloutEngine::new(model_b.clone_weights().unwrap(), sample_cfg, 19).unwrap();
+    eng_b.restore_state(&snap_from_a).unwrap();
+    let step_b_restored = eng_b.step(&Action::Discrete(1)).unwrap();
+
+    let mut fresh_b = OmniRolloutEngine::new(model_b.clone_weights().unwrap(), sample_cfg, 19).unwrap();
+    fresh_b.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
+    let step_b_fresh = fresh_b.step(&Action::Discrete(1)).unwrap();
+    assert_close(
+        &step_b_restored.frame,
+        &step_b_fresh.frame,
+        1e-6,
+        1e-6,
+        "cross-engine restore ignores Engine A's prev_n3",
+    );
+
+    let mut batched_b =
+        BatchedOmniRolloutEngine::new(model_b.clone_weights().unwrap(), sample_cfg, 2, 19).unwrap();
+    batched_b.reset_from_rollout_state(&snap_from_a).unwrap();
+    let bstep = batched_b.step_batch(&[Action::Discrete(1), Action::Discrete(1)]).unwrap();
+    let b_frame0 = bstep.frames.as_ref().unwrap().narrow(0, 0, 1).unwrap();
+    assert_close(
+        &b_frame0,
+        &step_b_fresh.frame,
+        1e-6,
+        1e-6,
+        "cross-engine broadcast_rollout_state ignores Engine A's prev_n3",
+    );
+
+    // 3. Reset an F32 engine inside `with_autocast(true, ...)` and assert `prev_n3` stays F32
+    //    and matches a non-autocast reset identically.
+    let mut eng_ac = OmniRolloutEngine::new(model_a.clone_weights().unwrap(), sample_cfg, 19).unwrap();
+    with_autocast(true, || eng_ac.reset_tensor(ctx_orig.clone(), Some(19))).unwrap();
+    assert_eq!(eng_ac.dtype(), DType::F32);
+    let step_ac = eng_ac.step(&Action::Discrete(3)).unwrap();
+    assert_eq!(step_ac.frame.dtype(), DType::F32);
+
+    let mut eng_no_ac = OmniRolloutEngine::new(model_a.clone_weights().unwrap(), sample_cfg, 19).unwrap();
+    eng_no_ac.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
+    let step_no_ac = eng_no_ac.step(&Action::Discrete(3)).unwrap();
+    assert_close(&step_ac.frame, &step_no_ac.frame, 0.0, 0.0, "autocast(true) reset preserves F32 prev_n3");
+
+    let mut bat_ac =
+        BatchedOmniRolloutEngine::new(model_a.clone_weights().unwrap(), sample_cfg, 2, 19).unwrap();
+    with_autocast(true, || bat_ac.reset_tensor_broadcast(ctx_orig.clone(), Some(19))).unwrap();
+    let bat_step = bat_ac.step_batch(&[Action::Discrete(3), Action::Discrete(3)]).unwrap();
+    assert_eq!(bat_step.raw_latents.dtype(), DType::F32);
+    assert_close(
+        &bat_step.frames.as_ref().unwrap().narrow(0, 0, 1).unwrap(),
+        &step_no_ac.frame,
+        1e-5,
+        1e-5,
+        "batched autocast(true) reset preserves F32 prev_n3",
+    );
+
+    // 4. TemporalDetectEngine with `object_prior = false` never passes unused `prev_n3` into rollout.
+    let no_prior_cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        3,
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_object_prior(false);
+    let no_prior_model = FoloOmniModel::new(no_prior_cfg, &mut Rng::seed(715)).unwrap();
+    let mut td =
+        TemporalDetectEngine::new(no_prior_model, NmsConfig::default(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    let f0 = make_test_image(32, 32, 1);
+    let f1 = make_test_image(32, 32, 2);
+    let _ = td.reset(&f0, 7).unwrap();
+    let _ = td.detect_next(&f1, Some(&Action::Discrete(1))).unwrap();
+    let ant = td.anticipate(&[Action::Discrete(0), Action::Discrete(2)]).unwrap();
+    assert_eq!(ant.len(), 2);
+}
+
+#[test]
+fn detect_image_respects_live_detect_head_has_iou_head_toggle() {
+    let mut rng = Rng::seed(720);
+    let cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        3,
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_iou_head(true)
+    .with_o2o_head(false);
+    let cpu_model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+    // Push cls bias strongly positive (+3.0) and iou bias strongly negative (-12.0) so
+    // `iou_alpha = 1.0` suppresses scores near 0 when `has_iou_head == true`, whereas toggling
+    // `has_iou_head = false` drops `iou_raw` and restores high cls-only scores (> 0.8).
+    {
+        let _ng = no_grad();
+        for l in &cpu_model.detect_head.levels {
+            folo_nn::init::constant_(l.cls_branch.out.bias.as_ref().unwrap(), 3.0).unwrap();
+            folo_nn::init::constant_(l.box_branch.iou_out.as_ref().unwrap().bias.as_ref().unwrap(), -12.0)
+                .unwrap();
+        }
+    }
+    cpu_model.eval();
+
+    let img = make_test_image(32, 32, 15);
+    let nms = NmsConfig { conf: 0.25, ..NmsConfig::default() };
+
+    let cpu_with_iou = cpu_model.detect_image(&img, &nms, 1.0).unwrap();
+    assert!(
+        cpu_with_iou.is_empty(),
+        "strong negative iou bias should suppress detections when has_iou_head=true"
+    );
+
+    let mut cpu_toggled = cpu_model.clone_weights().unwrap();
+    cpu_toggled.detect_head.has_iou_head = false;
+    let cpu_no_iou = cpu_toggled.detect_image(&img, &nms, 1.0).unwrap();
+    assert!(!cpu_no_iou.is_empty(), "toggling has_iou_head=false must emit non-IoU detections");
+
+    let Some(dev) = gpu() else { return };
+
+    // Case A: Toggle `has_iou_head = false` BEFORE warming `vision_plans`.
+    let mut gpu_pre = cpu_model.clone_weights().unwrap();
+    gpu_pre.to_device(dev).unwrap();
+    gpu_pre.eval();
+    gpu_pre.detect_head.has_iou_head = false;
+
+    gpu_pre.set_vision_plans_enabled(false);
+    let eager_pre = gpu_pre.detect_image(&img, &nms, 1.0).unwrap();
+    assert!(!eager_pre.is_empty());
+
+    gpu_pre.set_vision_plans_enabled(true);
+    let _ = gpu_pre.detect_image(&img, &nms, 1.0).unwrap(); // warmup
+    let _ = gpu_pre.detect_image(&img, &nms, 1.0).unwrap(); // record
+    let replay_pre = gpu_pre.detect_image(&img, &nms, 1.0).unwrap(); // replay
+    assert_eq!(gpu_pre.vision_plan_replays(), 1);
+    assert_eq!(replay_pre.len(), eager_pre.len());
+    for (a, b) in replay_pre.iter().zip(&eager_pre) {
+        assert_eq!(a.class, b.class);
+        assert!((a.score - b.score).abs() < 1e-4);
+    }
+
+    // Case B: Warm & replay `vision_plans` WITH `has_iou_head = true`, THEN toggle `has_iou_head = false`.
+    let mut gpu_post = cpu_model.clone_weights().unwrap();
+    gpu_post.to_device(dev).unwrap();
+    gpu_post.eval();
+    gpu_post.set_vision_plans_enabled(true);
+    let _ = gpu_post.detect_image(&img, &nms, 1.0).unwrap(); // warmup (iou=true)
+    let _ = gpu_post.detect_image(&img, &nms, 1.0).unwrap(); // record (iou=true)
+    let with_iou = gpu_post.detect_image(&img, &nms, 1.0).unwrap(); // replay (iou=true)
+    assert!(with_iou.is_empty());
+    assert_eq!(gpu_post.vision_plan_replays(), 1);
+
+    gpu_post.detect_head.has_iou_head = false;
+    let _ = gpu_post.detect_image(&img, &nms, 1.0).unwrap(); // warmup (iou=false)
+    let _ = gpu_post.detect_image(&img, &nms, 1.0).unwrap(); // record (iou=false)
+    let after_toggle = gpu_post.detect_image(&img, &nms, 1.0).unwrap(); // replay (iou=false)
+    assert_eq!(gpu_post.vision_plan_replays(), 2);
+    assert!(!after_toggle.is_empty(), "after toggling has_iou_head=false must not reuse stale IoU plan");
+    assert_eq!(after_toggle.len(), eager_pre.len());
+    for (a, b) in after_toggle.iter().zip(&eager_pre) {
+        assert_eq!(a.class, b.class);
+        assert!((a.score - b.score).abs() < 1e-4);
+    }
 }

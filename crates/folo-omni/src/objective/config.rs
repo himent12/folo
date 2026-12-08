@@ -1,6 +1,7 @@
 //! Configuration and validation for [`super::OmniObjective`].
 
-use folo_vision::loss::LossConfig;
+use folo_vision::loss::{BoxLossKind, LossConfig};
+use folo_vision::train::{DEFAULT_DFL_OT_WEIGHT, FOLO2_RPIOU_BOX_GAIN};
 use folo_world::FlowObjectiveConfig;
 use serde::{Deserialize, Serialize};
 
@@ -34,10 +35,10 @@ const fn default_edge_loss_weight() -> f32 {
     0.20
 }
 const fn default_reward_loss_weight() -> f32 {
-    0.05
+    0.12
 }
 const fn default_done_loss_weight() -> f32 {
-    0.02
+    0.05
 }
 const fn default_done_pos_weight() -> f32 {
     1.0
@@ -49,28 +50,38 @@ const fn default_shortcut_batch_fraction() -> f32 {
     0.25
 }
 const fn default_det_loss_weight() -> f32 {
-    0.25
+    0.12
 }
 const fn default_iou_loss_weight() -> f32 {
     0.25
 }
 const fn default_obj_flow_weight() -> f32 {
-    3.0
+    2.0
 }
 const fn default_obj_mask_feather_px() -> f32 {
     2.0
 }
 const fn default_future_feat_weight() -> f32 {
-    0.15
+    0.05
 }
 const fn default_future_det_weight() -> f32 {
-    0.25
+    0.03
 }
 const fn default_temporal_corrupt_prob() -> f32 {
-    0.30
+    0.50
 }
 const fn default_temporal_det_weight() -> f32 {
-    0.25
+    0.05
+}
+fn default_omni_loss_cfg() -> LossConfig {
+    let mut lc = LossConfig::default();
+    lc.tal.eps_free = true;
+    lc.tal.nwd_weight = 0.5;
+    lc.nwd_weight = 0.5;
+    lc.box_loss = BoxLossKind::Rpiou;
+    lc.box_gain = FOLO2_RPIOU_BOX_GAIN;
+    lc.dfl_ot_weight = DEFAULT_DFL_OT_WEIGHT;
+    lc
 }
 
 /// Hyperparameters for [`super::OmniObjective`]: Rectified Flow world dynamics, Object-Aware spatial
@@ -156,7 +167,7 @@ pub struct OmniObjectiveConfig {
     #[serde(default = "default_temporal_det_weight")]
     pub temporal_det_weight: f32,
     /// Detection loss configuration (TAL/MAL, BCE/VFL/QFL, CIoU/R-PIoU, DFL).
-    #[serde(default)]
+    #[serde(default = "default_omni_loss_cfg")]
     pub loss_cfg: LossConfig,
 }
 
@@ -187,7 +198,7 @@ impl Default for OmniObjectiveConfig {
             future_det_weight: default_future_det_weight(),
             temporal_corrupt_prob: default_temporal_corrupt_prob(),
             temporal_det_weight: default_temporal_det_weight(),
-            loss_cfg: LossConfig::default(),
+            loss_cfg: default_omni_loss_cfg(),
         }
     }
 }

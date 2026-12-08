@@ -26,6 +26,7 @@ export const NAV: NavGroup[] = [
   group('Guides', [
     ['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks'],
     ['examples/shapes/README.md', 'Shapes: the convergence gate'], ['examples/world-arena/README.md', 'World Arena: flow world model'],
+    ['examples/omni-arena/README.md', 'Omni Arena: 6-axis Vision + World showdown'],
     ['examples/world-game-player/README.md', 'World Game Player: 2D & 3D MPC'], ['examples/coco/README.md', 'COCO: pretraining'],
     ['examples/colab/README.md', 'Google Colab worker'],
   ]),

@@ -26,7 +26,9 @@ use folo_world::symlog;
 use serde::{Deserialize, Serialize};
 
 pub use config::OmniObjectiveConfig;
-pub use corrupt::corrupt_target_frames;
+pub use corrupt::{
+    corrupt_target_frames, corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
+};
 pub use mask::{build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes};
 
 use loss_helpers::{
@@ -513,10 +515,7 @@ impl OmniObjective {
         let need_future_det = cfg.future_det_weight > 0.0 && next_boxes.is_some();
         let need_temporal_det =
             cfg.temporal_det_weight > 0.0 && next_boxes.is_some() && mcfg.predictive_fusion;
-        // Only reuse `pred.future_pyramid` for TemporalOcclusionTraining when every sample is exact
-        // causal `t == 0.0` (zero `x1` leakage).
-        let reuse_causal_prior = need_temporal_det && all_t_zero;
-        let emit_future = need_future_feat || need_future_det || reuse_causal_prior;
+        let emit_future = need_future_feat || need_future_det;
 
         let pred = model.predict_velocity_omni(
             &x_t,
@@ -594,18 +593,18 @@ impl OmniObjective {
 
         // 11. Optional Temporal Occlusion Training forward through PredictiveFusionGate.
         //     ALWAYS uses a strictly causal detached `t = 0` future pyramid (never from `x_t` with
-        //     `t > 0`) so `x1` can never leak into the temporal prior.
+        //     `t > 0` or Gaussian `z0`) computed from deterministic `z0 = 0` (matching
+        //     `TemporalDetectEngine`'s known-action causal prior policy) so `x1` can never leak
+        //     into the temporal prior and training always matches inference.
         let (temporal_head_opt, temporal_prior_opt) = if need_temporal_det {
-            let detached_prior = if reuse_causal_prior {
-                let fp = future_pyramid.as_ref().expect("emit_future enabled");
-                FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }
-            } else {
+            let detached_prior = {
                 let _ng = no_grad();
+                let z0_det = Tensor::zeros_with([b, c, h, w], DType::F32, device)?;
                 let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
                 let mem_det = memory.map(Tensor::detach);
                 let pctx_det = perception_ctx.as_ref().map(detach_perception_ctx);
                 let prior_out = model.predict_velocity_omni(
-                    &z0,
+                    &z0_det,
                     &ctx_noisy,
                     &t_zero,
                     &tau_dev,
@@ -617,7 +616,13 @@ impl OmniObjective {
                 let fp = prior_out.future_pyramid.expect("emit_future = true");
                 FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }
             };
-            let (x1_corrupt, _) = corrupt_target_frames(&x1_f32, cfg.temporal_corrupt_prob, rng)?;
+            let (x1_corrupt, _) = corrupt_target_frames_with_boxes_in_space(
+                &x1_f32,
+                next_boxes,
+                cfg.temporal_corrupt_prob,
+                !mcfg.latent_space,
+                rng,
+            )?;
             let (head, _, _) = model.forward_vision_with_prior(&x1_corrupt, &detached_prior)?;
             (Some(head), Some(detached_prior))
         } else {
