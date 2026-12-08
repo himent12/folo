@@ -400,6 +400,7 @@ impl Flight3dEnv {
         }
         let (w, h) = (res[0] as usize, res[1] as usize);
         let (wf, hf) = (res[0] as f32, res[1] as f32);
+        let hud_cutoff = ((h / 16).max(3) + 2).min(h);
         let focal = self.focal();
         let class_id = |name: &str| classes.iter().position(|&c| c == name).map(|i| i as u32);
 
@@ -413,7 +414,8 @@ impl Flight3dEnv {
             }
         }
 
-        // Rings: unclamped projection so off-screen rings are dropped cleanly by rect_to_frame_box.
+        // Rings: scan exact annulus coverage (d2 <= outer2 && d2 >= inner2) below the opaque HUD strip so
+        // rings whose empty hole covers the viewport emit zero phantom boxes and partial arcs are tightly boxed.
         if let Some(cid) = class_id("ring") {
             for r in &self.rings {
                 if r.passed {
@@ -421,8 +423,49 @@ impl Flight3dEnv {
                 }
                 if let Some((sx, sy, dz)) = self.project(r.x, r.y, r.z) {
                     let outer_r = ring_outer_radius(r.r, focal, dz, wf, hf);
-                    if let Some(fb) =
-                        rect_to_frame_box(cid, sx - outer_r, sy - outer_r, sx + outer_r, sy + outer_r, res)
+                    let inner_r = outer_r * 0.72;
+                    let x0 = ((sx - outer_r - 1.0).floor() as isize).max(0) as usize;
+                    let x1 = ((sx + outer_r + 1.0).ceil() as isize).min(w as isize).max(0) as usize;
+                    let y0 = (((sy - outer_r - 1.0).floor() as isize).max(0) as usize).max(hud_cutoff);
+                    let y1 = ((sy + outer_r + 1.0).ceil() as isize).min(h as isize).max(0) as usize;
+                    let outer2 = outer_r * outer_r;
+                    let inner2 = inner_r * inner_r;
+                    let mut min_x = w;
+                    let mut min_y = h;
+                    let mut max_x = 0usize;
+                    let mut max_y = 0usize;
+                    let mut found = false;
+                    for py in y0..y1 {
+                        let dy = py as f32 + 0.5 - sy;
+                        for px in x0..x1 {
+                            let dx = px as f32 + 0.5 - sx;
+                            let d2 = dx * dx + dy * dy;
+                            if d2 <= outer2 && d2 >= inner2 {
+                                if px < min_x {
+                                    min_x = px;
+                                }
+                                if py < min_y {
+                                    min_y = py;
+                                }
+                                if px > max_x {
+                                    max_x = px;
+                                }
+                                if py > max_y {
+                                    max_y = py;
+                                }
+                                found = true;
+                            }
+                        }
+                    }
+                    if found
+                        && let Some(fb) = rect_to_frame_box(
+                            cid,
+                            min_x as f32,
+                            min_y as f32,
+                            (max_x + 1) as f32,
+                            (max_y + 1) as f32,
+                            res,
+                        )
                     {
                         boxes.push(fb);
                     }
@@ -430,7 +473,7 @@ impl Flight3dEnv {
             }
         }
 
-        // Hazards: full floor-to-top projected pillar bounds and exact asteroid bounds.
+        // Hazards: exact visible-row pillar bounds (matching banked scanlines in render_frame) and asteroid bounds.
         let pillar_cid = class_id("pillar");
         let asteroid_cid = class_id("asteroid");
         for hz in &self.hazards {
@@ -446,8 +489,44 @@ impl Flight3dEnv {
                         let hw = pillar_half_width(hz.r, focal, dz);
                         let y_top = ty.min(by);
                         let y_bot = ty.max(by);
-                        if let Some(fb) =
-                            rect_to_frame_box(cid, tx.min(bx) - hw, y_top, tx.max(bx) + hw, y_bot, res)
+                        let y0 = ((y_top.floor() as isize).max(0) as usize).max(hud_cutoff);
+                        let y1 = (y_bot.ceil() as isize).min(h as isize).max(0) as usize;
+                        let span_y = (y_bot - y_top).max(1.0);
+                        let mut min_x = w;
+                        let mut min_y = h;
+                        let mut max_x = 0usize;
+                        let mut max_y = 0usize;
+                        let mut found = false;
+                        for py in y0..y1 {
+                            let t = ((py as f32 + 0.5 - y_top) / span_y).clamp(0.0, 1.0);
+                            let cx_row = tx + (bx - tx) * t;
+                            let rx0 = ((cx_row - hw).floor() as isize).max(0) as usize;
+                            let rx1 = ((cx_row + hw).ceil() as isize).min(w as isize).max(0) as usize;
+                            if rx0 < rx1 {
+                                if rx0 < min_x {
+                                    min_x = rx0;
+                                }
+                                if rx1 - 1 > max_x {
+                                    max_x = rx1 - 1;
+                                }
+                                if py < min_y {
+                                    min_y = py;
+                                }
+                                if py > max_y {
+                                    max_y = py;
+                                }
+                                found = true;
+                            }
+                        }
+                        if found
+                            && let Some(fb) = rect_to_frame_box(
+                                cid,
+                                min_x as f32,
+                                min_y as f32,
+                                (max_x + 1) as f32,
+                                (max_y + 1) as f32,
+                                res,
+                            )
                         {
                             boxes.push(fb);
                         }
@@ -555,6 +634,60 @@ mod tests {
             pillars[0].h > pillars[0].w * 2.5,
             "pillar box must span floor-to-top height, got {:?}",
             pillars[0]
+        );
+    }
+
+    #[test]
+    fn close_centered_ring_hole_emits_no_box_and_banked_pillar_clips_to_visible_rows() {
+        let mut env = Flight3dEnv::new(EnvConfig { resolution: [128, 128], ..Default::default() });
+        env.ship_x = 0.0;
+        env.ship_y = 2.6;
+        env.ship_z = 0.0;
+        env.roll = 0.0;
+        env.pitch = 0.0;
+        // Centered ring at dz = 0.7: inner hole covers the entire 128x128 viewport so 0 rim pixels render.
+        env.rings = vec![Ring { id: 1, x: 0.0, y: 2.6, z: 0.7, r: 1.30, passed: false, prev_screen: None }];
+        env.hazards.clear();
+        env.bolts.clear();
+
+        let classes = env_entity_classes("flight3d").unwrap();
+        let ring_cid = classes.iter().position(|&c| c == "ring").unwrap() as u32;
+        let pillar_cid = classes.iter().position(|&c| c == "pillar").unwrap() as u32;
+
+        let boxes = env.render_boxes();
+        assert!(
+            boxes.iter().all(|b| b.class_id != ring_cid),
+            "ring whose empty hole covers the viewport must emit zero boxes, got {boxes:?}"
+        );
+
+        // Banked close pillar whose base projects well below the viewport: visible box must not be stretched
+        // by off-screen base x coordinates.
+        env.rings.clear();
+        env.roll = 0.6;
+        env.hazards = vec![Hazard {
+            id: 2,
+            kind: HazardKind::Pillar,
+            x: 0.4,
+            y: 4.5,
+            z: 2.5,
+            r: 0.35,
+            active: true,
+            passed: false,
+            prev_screen: None,
+        }];
+        let banked_boxes = env.render_boxes();
+        let pillars: Vec<_> = banked_boxes.iter().filter(|b| b.class_id == pillar_cid).collect();
+        assert_eq!(pillars.len(), 1);
+        let (bx, _, dz) = env.project(0.4, 0.0, 2.5).unwrap();
+        let (tx, _, _) = env.project(0.4, 4.5, 2.5).unwrap();
+        let hw = super::pillar_half_width(0.35, env.focal(), dz);
+        let unclipped_x0 = (tx.min(bx) - hw).clamp(0.0, 128.0);
+        let unclipped_x1 = (tx.max(bx) + hw).clamp(0.0, 128.0);
+        let unclipped_w = (unclipped_x1 - unclipped_x0) / 128.0;
+        assert!(
+            pillars[0].w < unclipped_w,
+            "banked clipped pillar width ({}) should be tighter than unclipped endpoint span ({unclipped_w})",
+            pillars[0].w
         );
     }
 }

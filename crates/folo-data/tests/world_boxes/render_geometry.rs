@@ -313,10 +313,18 @@ fn flight3d_render_boxes_match_pillar_reticle_bolt_and_drop_offscreen_entities()
                 if b.class_id == pillar_cid {
                     let r = box_to_px_rect(b, 128, 128);
                     if r[1] > 1.0 && r[3] < 127.0 && r[0] > 1.0 && r[2] < 127.0 {
-                        assert!(
-                            b.h > b.w,
-                            "unclipped flight3d pillar box should remain taller than wide, got {b:?}"
-                        );
+                        let px_h = r[3] - r[1];
+                        if px_h >= 8.0 {
+                            assert!(
+                                b.h > b.w,
+                                "unclipped flight3d pillar box should remain taller than wide, got {b:?}"
+                            );
+                        } else {
+                            assert!(
+                                b.h >= b.w,
+                                "unclipped distant flight3d pillar box should be at least as tall as wide, got {b:?}"
+                            );
+                        }
                     }
                 }
                 if b.class_id == bolt_cid && step_i == 1 {

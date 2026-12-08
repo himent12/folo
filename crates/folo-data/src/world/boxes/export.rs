@@ -415,6 +415,8 @@ pub fn export_world_split_to_yolo(
         };
         (Some(claim), lock, [false; 3])
     } else {
+        // Check `.folo-unfinished` before acquiring ExportLock so we never stall a fresh claim's rollback.
+        crate::unfinished::check(out_dir)?;
         let lock = ExportLock::acquire(out_dir)?;
         // Re-check `.folo-unfinished` after acquiring the lock in case a fresh writer raced in.
         crate::unfinished::check(out_dir)?;
