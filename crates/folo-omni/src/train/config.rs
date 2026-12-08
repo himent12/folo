@@ -293,7 +293,7 @@ impl OmniTrainConfig {
             && self.objective.perceptual_loss_weight > 0.0
         {
             return Err(OmniError::Invalid(
-                "OmniTrainConfig: perceptual_loss_weight > 0 requires use_ema = true so perceptual gradients flow through the frozen EMA teacher encoder without polluting model.encoder"
+                "OmniTrainConfig: perceptual_loss_weight > 0 requires use_ema = true so perceptual gradients flow through the frozen EMA teacher encoder rather than differentiating model.encoder as the perceptual judge"
                     .into(),
             ));
         }

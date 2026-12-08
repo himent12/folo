@@ -16,8 +16,9 @@ use super::OmniModel;
 /// Maximum ODE flow time `t` at which [`sample_next_frame_omni`] emits [`FuturePyramid`].
 ///
 /// Aligns multi-step ODE inference (`num_steps = 4, 8`, etc.) with the dense low-`t` (`t <= 0.5`,
-/// ~77% of logit-normal flow samples) training regime of `OmniObjective`, staying strictly
-/// in-distribution for both newly trained and legacy checkpoints with zero extra ODE evaluations.
+/// ~77% of logit-normal flow samples) flow-time conditioning regime of `OmniObjective` instead of
+/// the sparse `t > 0.5` tail, keeping both newly trained and legacy checkpoints within the trained
+/// `t <= 0.5` timestep range with zero extra ODE evaluations.
 const FUTURE_PYRAMID_MAX_T: f32 = 0.5;
 const FUTURE_PYRAMID_T_EPS: f32 = 1e-6;
 
@@ -31,16 +32,19 @@ enum EvalStage {
 /// the last conditioned evaluation whose flow time satisfies `t <= FUTURE_PYRAMID_MAX_T`
 /// (with a tiny `1e-6` tolerance so exact `0.5` grid points are always included).
 ///
+/// For `Heun`, any interior corrector evaluation at `t1 <= 0.5` is immediately followed by
+/// `step + 1` stage 1 at `t0 == t1` using the 2nd-order corrected state, so `Heun` always selects
+/// `EvalStage::First` just like `Euler`.
+///
 /// Because `t_at(0, num_steps) == 0.0 <= 0.5`, `(0, EvalStage::First)` is always a valid fallback.
 fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
     let limit = FUTURE_PYRAMID_MAX_T + FUTURE_PYRAMID_T_EPS;
     let mut chosen = (0usize, EvalStage::First);
     for step in 0..cfg.num_steps {
-        let is_last_step = step + 1 == cfg.num_steps;
         let t0 = cfg.schedule.t_at(step, cfg.num_steps);
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         match cfg.solver {
-            OdeSolver::Euler => {
+            OdeSolver::Euler | OdeSolver::Heun => {
                 if t0 <= limit {
                     chosen = (step, EvalStage::First);
                 }
@@ -51,14 +55,6 @@ fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
                 }
                 let t_mid = 0.5 * (t0 + t1);
                 if t_mid <= limit {
-                    chosen = (step, EvalStage::Second);
-                }
-            }
-            OdeSolver::Heun => {
-                if t0 <= limit {
-                    chosen = (step, EvalStage::First);
-                }
-                if !is_last_step && t1 <= limit {
                     chosen = (step, EvalStage::Second);
                 }
             }
@@ -309,16 +305,13 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
                         step_ctx,
                         cfg.cfg_scale,
                         cfg.cfg_rescale,
-                        emit_second,
+                        false,
                     )?;
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
                     x = x.add(&v_avg)?;
                     last_reward = out2.reward;
                     last_done = out2.done_logits;
                     last_memory = out2.memory_out;
-                    if out2.future_pyramid.is_some() {
-                        last_future = out2.future_pyramid;
-                    }
                 } else {
                     // Final Heun step finishes at t = 1 via explicit Euler (EDM Alg. 1).
                     x = x_pred;

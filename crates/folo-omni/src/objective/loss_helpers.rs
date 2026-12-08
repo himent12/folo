@@ -229,11 +229,13 @@ pub(super) fn weighted_spatial_gradient_mse(
 }
 
 /// Multi-scale (`P3 + P4 + P5`) self-perceptual feature matching loss combining zero-anchored
-/// smooth Charbonnier L1 and per-location channel-wise cosine distance (`1 - cos(p, q)`),
-/// weighted by per-sample `t_weight` (`[B, 1, 1, 1]`) strictly in `F32`.
+/// smooth Charbonnier L1 and epsilon-normalized feature-direction distance
+/// `0.5 * ||p / sqrt(||p||^2 + eps) - q / sqrt(||q||^2 + eps)||^2`, weighted by per-sample
+/// `t_weight` (`[B, 1, 1, 1]`) strictly in `F32`.
 ///
-/// Uses `sqrt(||v||^2 + 1e-6)` for L2 norms so gradients stay strictly finite even at exact zero
-/// feature vectors.
+/// Matches `1 - cos(p, q)` at ordinary feature norms while guaranteeing exact `0.0` loss and
+/// `0.0` gradient for identical vectors `p == q` at any norm (including near-zero and exact zero),
+/// with strictly finite `C^infty` derivatives everywhere.
 pub(super) fn self_perceptual_feature_loss(
     pred: &PerceptionPyramid,
     target: &PerceptionPyramid,
@@ -251,10 +253,11 @@ pub(super) fn self_perceptual_feature_loss(
         let charb = diff.square()?.add_scalar(CHARB_EPS_SQ)?.sqrt()?.sub_scalar(CHARB_EPS)?;
         let l_charb = charb.mul(t_weight)?.mean_all()?;
 
-        let dot = p_f32.mul(&q_f32)?.sum([1], true)?;
         let norm_p = p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
         let norm_q = q_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
-        let cos_dist = dot.div(&norm_p.mul(&norm_q)?)?.rsub_scalar(1.0)?;
+        let p_hat = p_f32.div(&norm_p)?;
+        let q_hat = q_f32.div(&norm_q)?;
+        let cos_dist = p_hat.sub(&q_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?;
         let l_cos = cos_dist.mul(t_weight)?.mean_all()?;
 
         Ok(l_charb.add(&l_cos)?.mul_scalar(0.5)?)
@@ -746,23 +749,46 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Exact reconstruction identity: loss vanishes near 0 when pred == target.
+        // 2. Exact reconstruction identity at ordinary, near-zero (1e-3), and exact-zero norms:
+        //    identical vectors must yield exact 0.0 loss AND exact 0.0 gradient everywhere.
         let identical =
             self_perceptual_feature_loss(&target, &target, &t_weight).unwrap().item::<f32>().unwrap();
-        assert!(identical.is_finite() && (0.0..1e-5).contains(&identical), "got {identical}");
+        assert_eq!(identical, 0.0, "ordinary identical vectors must have exact 0.0 loss, got {identical}");
 
-        // 3. Zero-vector safety: exact zero features produce finite loss and finite gradients (no NaN/Inf).
+        for scale in [1e-3f32, 0.0f32] {
+            let l3 = p3.mul_scalar(scale).unwrap().detach().requires_grad_();
+            let l4 = p4.mul_scalar(scale).unwrap().detach().requires_grad_();
+            let l5 = p5.mul_scalar(scale).unwrap().detach().requires_grad_();
+            let pred_pyr = make_pyr(l3.clone(), l4.clone(), l5.clone());
+            let tgt_pyr = make_pyr(l3.detach(), l4.detach(), l5.detach());
+            let loss = self_perceptual_feature_loss(&pred_pyr, &tgt_pyr, &t_weight).unwrap();
+            let val = loss.item::<f32>().unwrap();
+            assert_eq!(val, 0.0, "scale={scale}: identical vectors must have exact 0.0 loss, got {val}");
+            let grads = loss.backward().unwrap();
+            for (name, leaf) in [("p3", &l3), ("p4", &l4), ("p5", &l5)] {
+                let g = grads.get(leaf).expect("grad present").to_vec::<f32>().unwrap();
+                assert!(
+                    g.iter().all(|&v| v.is_finite() && v == 0.0),
+                    "scale={scale}: identical {name} must have exact 0.0 finite grad"
+                );
+            }
+        }
+
+        // 3. Zero-prediction vs non-zero target: strictly finite loss and gradients (no NaN/Inf).
         let z3 = Tensor::zeros([2, 6, 4, 4]).requires_grad_();
         let z4 = Tensor::zeros([2, 8, 2, 2]).requires_grad_();
         let z5 = Tensor::zeros([2, 8, 1, 1]).requires_grad_();
         let zero_pyr = make_pyr(z3.clone(), z4.clone(), z5.clone());
-        let z_loss = self_perceptual_feature_loss(&zero_pyr, &zero_pyr, &t_weight).unwrap();
+        let z_loss = self_perceptual_feature_loss(&zero_pyr, &target, &t_weight).unwrap();
         let z_val = z_loss.item::<f32>().unwrap();
-        assert!(z_val.is_finite(), "zero-vector perceptual loss must be finite, got {z_val}");
+        assert!(
+            z_val.is_finite() && z_val > 0.0,
+            "zero-pred perceptual loss must be positive finite, got {z_val}"
+        );
         let grads = z_loss.backward().unwrap();
         for (name, leaf) in [("p3", &z3), ("p4", &z4), ("p5", &z5)] {
             let g = grads.get(leaf).expect("grad present").to_vec::<f32>().unwrap();
-            assert!(g.iter().all(|v| v.is_finite()), "non-finite zero-vector grad on {name}");
+            assert!(g.iter().all(|v| v.is_finite()), "non-finite zero-pred grad on {name}");
         }
     }
 }

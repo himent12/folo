@@ -2,9 +2,10 @@
 //! - **Object-Aware Rectified Flow** (`x1`-MSE + Charbonnier L1 + spatial-gradient edge MSE weighted
 //!   by a batch-mean-normalized feathered entity mask or detached detector pseudo-saliency),
 //! - **Self-Perceptual Multi-Scale Feature Loss** (`perceptual_loss_weight`): matches `P3 + P4 + P5`
-//!   features of `x1_pred = x_t + (1 - t) * v_pred` against clean `x1` through the frozen EMA
-//!   `teacher.encoder` (Charbonnier L1 + cosine distance weighted by `0.25 + 0.75 * t`), flowing
-//!   gradients strictly into `dynamics` and never polluting `model.encoder`,
+//!   features of `x1_pred = x_t + (1 - t) * v_pred` against clean `x1` through a frozen independent
+//!   EMA `teacher.encoder` (Charbonnier L1 + epsilon-normalized cosine direction distance weighted
+//!   by `0.25 + 0.75 * t`), flowing gradients strictly through `x1_pred` (never differentiating
+//!   `model.encoder` or `teacher.encoder` as the perceptual feature extractor),
 //! - **Multi-scale object detection** (`TAL/MAL`, `BCE/VFL/QFL`, `CIoU/R-PIoU`, `DFL`, optional
 //!   geometric IoU quality head, and optional NMS-free `O2o` branch) with zero duplicate encoder/neck
 //!   passes,
@@ -25,6 +26,7 @@ pub mod mask;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
+use folo_nn::Module;
 use folo_vision::loss::{ImageTargets, targets_from_normalized};
 use folo_world::symlog;
 use serde::{Deserialize, Serialize};
@@ -259,12 +261,17 @@ impl OmniObjective {
     /// 2. Computes **Object-Aware Rectified Flow** (`x1`-MSE + Charbonnier L1 + edge MSE) weighted by
     ///    the combined current+next-frame entity mask (or detached P3 pseudo-saliency if no boxes are
     ///    present), optional **Self-Perceptual** `P3 + P4 + P5` feature matching through an independent
-    ///    EMA `teacher.encoder` (skipped cleanly if `teacher` is `None` or aliases `model`, never
-    ///    polluting `model.encoder`), plus optional shortcut distillation and symlog reward / done losses.
-    /// 3. Computes calibrated **JEPA future feature prediction** (`future_feat`) and **anticipatory
-    ///    future detection** (`future_det`): uses the main forward pass for `t <= 0.5` and a strictly
-    ///    causal self-generated bottleneck pass (`x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()`)
-    ///    for `t > 0.5` so high-`t` supervision has zero `x1` leakage.
+    ///    frozen EMA `teacher.encoder` (requires frozen `teacher.encoder` params with
+    ///    `requires_grad = false`, as guaranteed by `ModelEma`; skipped cleanly if `teacher` is `None`
+    ///    or aliases `model` so gradients flow only through `x1_pred` and never differentiate
+    ///    `model.encoder` as the perceptual judge), plus optional shortcut distillation and symlog
+    ///    reward / done losses.
+    /// 3. Computes calibrated **JEPA future feature prediction** (`future_feat`, per-sample weighted
+    ///    by `(1 - t).max(0.5)`) and **anticipatory future detection** (`future_det`, batch-mean
+    ///    detection loss scaled by `mean((1 - t).max(0.5))`): uses the main forward pass for `t <= 0.5`
+    ///    and a strictly causal self-generated bottleneck pass
+    ///    (`x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()`) for `t > 0.5` so high-`t`
+    ///    supervision has zero `x1` leakage.
     /// 4. Computes **Temporal Occlusion Training** (`temporal_det`) via `forward_vision_with_prior` on
     ///    deterministically corrupted `x1` using a strictly causal detached `t = 0` `FuturePyramid`
     ///    (zero `x1` leakage).
@@ -576,10 +583,10 @@ impl OmniObjective {
             None
         };
 
-        // 7c. Optional Self-Perceptual multi-scale (P3 + P4 + P5) feature extraction via frozen
-        //     EMA `teacher.encoder` (pixel-space models only). When `teacher` is `None` or aliases
-        //     `model`, skip cleanly so gradients flow exclusively through `x1_pred` into `dynamics`
-        //     and never pollute `model.encoder`.
+        // 7c. Optional Self-Perceptual multi-scale (P3 + P4 + P5) feature extraction via a frozen
+        //     independent EMA `teacher.encoder` (pixel-space models only). When `teacher` is `None`
+        //     or aliases `model`, skip cleanly so gradients flow only through `x1_pred` and never
+        //     differentiate `model.encoder` as the perceptual feature extractor.
         let perceptual_teacher = (cfg.perceptual_loss_weight > 0.0 && !mcfg.latent_space)
             .then(|| teacher.filter(|t| !std::ptr::eq(*t, model)))
             .flatten();
@@ -596,6 +603,12 @@ impl OmniObjective {
                     p_teacher.config().latent_channels,
                     mcfg.latent_channels
                 )));
+            }
+            if p_teacher.encoder.parameters().iter().any(Tensor::requires_grad) {
+                return Err(OmniError::Invalid(
+                    "OmniObjective: perceptual teacher encoder parameters must be frozen (`requires_grad = false`, e.g. via `ModelEma`) so backward never computes gradients for teacher weights"
+                        .into(),
+                ));
             }
             let x1_pred_f32 = with_autocast(false, || -> Result<Tensor> {
                 let v_pred_f32 = match_dtype(&pred.velocity, DType::F32)?;
@@ -783,10 +796,9 @@ impl OmniObjective {
                 None
             };
 
-            // 12c. Calibrated JEPA future feature pyramid loss weighted by `(1 - t).max(0.5)`.
+            // 12c. Calibrated JEPA future feature pyramid loss weighted per-sample by `(1 - t).max(0.5)`.
             let future_feat_opt = if let (Some(fp), Some(tgt_neck)) = (&future_pyramid, &target_neck_opt) {
-                let fp_weights: Vec<f32> = t_vals.iter().map(|&tv| (1.0 - tv).max(0.5)).collect();
-                let fp_weight_4d = to_device_f32(&fp_weights, [b, 1, 1, 1], device)?;
+                let fp_weight_4d = one_minus_t.maximum_scalar(0.5)?;
                 let ff = jepa_future_feat_loss(fp, tgt_neck, &fp_weight_4d)?;
                 total = total.add(&ff.mul_scalar(cfg.future_feat_weight)?)?;
                 Some(ff)
@@ -794,7 +806,8 @@ impl OmniObjective {
                 None
             };
 
-            // 12d. Calibrated anticipatory future detection loss on the full batch.
+            // 12d. Calibrated anticipatory future detection loss on the full batch, scaled by the
+            //      batch mean `mean((1 - t).max(0.5))` to keep TAL batch normalization intact.
             let future_det_opt = if let Some((f_head, next_targets, fp_scale)) = future_det_head {
                 let fd_raw = compute_head_detection_loss(
                     &f_head,

@@ -160,20 +160,22 @@ zero duplicate encoder/neck passes:
    saliency (`build_pseudo_saliency_weight_map(&s3.detach(), [h, w], obj_flow_weight)`) when training self-supervised on
    unlabeled episodes. For pixel-space models, setting `perceptual_loss_weight > 0.0` (default `0.0`; requires
    `use_ema = true` in `OmniTrainer`) additionally matches multi-scale `P3 + P4 + P5` features of reconstructed
-   `x1_pred = x_t + (1 - t) * v_pred` against detached clean `x1` through the frozen EMA `teacher.encoder` (Charbonnier
-   L1 + channel cosine distance weighted by `0.25 + 0.75 * t` in strict `F32`), sharpening world rollouts while flowing
-   gradients strictly into `dynamics` and never polluting `model.encoder`.
+   `x1_pred = x_t + (1 - t) * v_pred` against detached clean `x1` through a frozen independent EMA `teacher.encoder`
+   (Charbonnier L1 + epsilon-normalized cosine direction distance `0.5 * ||p_hat - q_hat||^2` weighted by
+   `0.25 + 0.75 * t` in strict `F32`), sharpening world rollouts while flowing gradients only through `x1_pred` (never
+   differentiating `model.encoder` or `teacher.encoder` as the perceptual feature extractor).
 2. **Single-pass shared perception detection (`det_loss_weight = 0.12`, `iou_loss_weight = 0.25`):** extracts
    `OmniPerceptionContext` and `HeadOutputV2` in one encoder+neck pass and applies FOLO's detection losses configured by
    default with `eps_free` TAL (`tal.eps_free = true`, `tal.nwd_weight = 0.5`), **`R-PIoU`** box regression
    (`BoxLossKind::Rpiou`), **`OT-DFL`** (`dfl_ot_weight`), scale-adaptive **`NWD`** (`0.5`) for tiny objects, plus
    optional `iou_quality_loss` and dual `o2m`/`o2o` loss.
 3. **Calibrated JEPA `future_feat` (`0.05`) & anticipatory `future_det` (`0.03`):** aligns `FuturePyramid` with detached
-   clean next-frame neck features and supervises `decode_future_head(future_pyramid)` against `t + 1` ground-truth boxes
-   across the full `t in [0, 0.95]` range with weight `(1 - t).max(0.5)`: low-`t` (`t <= 0.5`) rows reuse the main
-   dynamics pass, while high-`t` (`t > 0.5`) rows run a strictly causal, decoder-skipping bottleneck pass on
-   self-generated `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()` (reusing `TemporalOcclusionTraining`'s `t = 0,
-   z0 = 0` prediction with zero `x1` leakage).
+   clean next-frame neck features (per-sample weighted by `(1 - t).max(0.5)`) and supervises
+   `decode_future_head(future_pyramid)` against `t + 1` ground-truth boxes across the full `t in [0, 0.95]` range
+   (batch-mean detection loss scaled by `mean((1 - t).max(0.5))`): low-`t` (`t <= 0.5`) rows reuse the main dynamics
+   pass, while high-`t` (`t > 0.5`) rows run a strictly causal, decoder-skipping bottleneck pass on self-generated
+   `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()` (reusing `TemporalOcclusionTraining`'s `t = 0, z0 = 0`
+   prediction with zero `x1` leakage).
 4. **Zero-leakage causal `TemporalOcclusionTraining` (`temporal_corrupt_prob = 0.50`, `temporal_det_weight = 0.05`):**
    computes a strictly causal detached **`t = 0, z0 = 0`** `FuturePyramid` (never using `x_t` with `t > 0`, guaranteeing
    zero `x1` leakage and sharing the deterministic known-action prior policy used by `TemporalDetectEngine`; unknown-action
@@ -190,9 +192,9 @@ zero duplicate encoder/neck passes:
 
 | mode | dataset type | active losses |
 |---|---|---|
-| `Joint` (default) | Box-annotated `.fep` world dataset (`WorldSynthConfig { include_boxes: true }`) | Object-Aware Flow + current detection + JEPA `future_feat` + `future_det` + `TemporalOcclusionTraining` + reward/done + optional shortcut |
+| `Joint` (default) | Box-annotated `.fep` world dataset (`WorldSynthConfig { include_boxes: true }`) | Object-Aware Flow + optional perceptual + current detection + calibrated JEPA `future_feat` + `future_det` + `TemporalOcclusionTraining` + reward/done + optional shortcut |
 | `VisionOnly` | Any standard YOLO / COCO / synthetic `folo_data::Dataset` | Shared encoder/neck/head detection (`R-PIoU` + `OT-DFL` + `NWD` + optional `iou_head`/`o2o_head`) |
-| `WorldSelfSupervised` | Unlabeled `.fep` world dataset (no bounding boxes) | Pseudo-saliency-weighted Object-Aware Flow + `ObjectPriorInjector` + self-supervised JEPA `future_feat` + reward/done + optional shortcut |
+| `WorldSelfSupervised` | Unlabeled `.fep` world dataset (no bounding boxes) | Pseudo-saliency-weighted Object-Aware Flow + optional perceptual + `ObjectPriorInjector` + self-supervised calibrated JEPA `future_feat` + reward/done + optional shortcut |
 
 Training recipe highlights:
 - **Optimizer & schedule:** `AdamW` (default `lr0 = 3e-4`, `weight_decay = 1e-2`, `grad_clip = 5.0`) or `MuSgd`, with
@@ -216,11 +218,11 @@ Training recipe highlights:
 Extracts `OmniPerceptionContext` **once** per environment step outside the ODE substep loop, caches `prev_n3` inside
 `OmniRolloutState` to halve perception encoding across consecutive steps, pre-caches discrete actions and the CFG null
 token on device, emits `FuturePyramid` once on the last conditioned ODE evaluation with `t <= 0.5` (aligning multi-step
-`num_steps = 4, 8` rollouts with the dense low-`t` training regime with zero extra ODE evaluations), and compiles the
-full step into one cached GPU command list via `folo_gpu::ForwardPlans::run_many` (while `FoloOmniModel::detect_image`
-uses its own `vision_plans` cache). `fork_state()` and `restore_state()` are O(1) with zero GPU copies, and
-`OmniRolloutStep::anticipated_detections()` decodes next-frame boxes directly from `FuturePyramid` with zero pixel
-re-encoding.
+`num_steps = 4, 8` flow-time conditioning with the dense low-`t` training regime with zero extra ODE evaluations), and
+compiles the full step into one cached GPU command list via `folo_gpu::ForwardPlans::run_many` (while
+`FoloOmniModel::detect_image` uses its own `vision_plans` cache). `fork_state()` and `restore_state()` are O(1) with
+zero GPU copies, and `OmniRolloutStep::anticipated_detections()` decodes next-frame boxes directly from `FuturePyramid`
+with zero pixel re-encoding.
 
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
 Streams live frames through `FoloOmniModel` or `LatentOmniModel`, maintaining a fast 1-step deterministic

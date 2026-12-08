@@ -415,6 +415,107 @@ fn self_perceptual_loss_flows_into_dynamics_never_encoder_and_handles_edge_cases
             )
             .is_err()
     );
+
+    // 6. Unfrozen raw teacher (e.g. `student.clone_weights()` without freezing encoder params)
+    //    must be rejected upfront; freezing `teacher.encoder` parameters succeeds with ZERO teacher grads.
+    let raw_teacher = student.clone_weights().unwrap();
+    assert!(
+        perc_only
+            .compute_joint_step(
+                &student,
+                Some(&raw_teacher),
+                &x1,
+                &ctx,
+                &act,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &mut Rng::seed(721),
+            )
+            .is_err(),
+        "unfrozen raw teacher must be rejected so backward never computes teacher weight gradients"
+    );
+    for p in raw_teacher.encoder.parameters() {
+        p.set_requires_grad(false);
+    }
+    let (l_frozen, _) = perc_only
+        .compute_joint_step(
+            &student,
+            Some(&raw_teacher),
+            &x1,
+            &ctx,
+            &act,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut Rng::seed(721),
+        )
+        .unwrap();
+    assert!(l_frozen.is_finite() && l_frozen.perceptual > 0.0);
+    let g_frozen = l_frozen.total.backward().unwrap();
+    for (name, tp) in raw_teacher.named_parameters() {
+        assert!(g_frozen.get(&tp).is_none(), "frozen raw teacher param `{name}` must receive zero gradients");
+    }
+
+    // 7. Activation checkpointing (`grad_checkpoint = true`) on `ModelEma` teacher works cleanly
+    //    both with `object_prior = false` and `object_prior = true`.
+    for object_prior in [false, true] {
+        let ckpt_cfg = tiny_arena_model_cfg(2, 0)
+            .with_object_prior(object_prior)
+            .with_reward_done(false)
+            .with_grad_checkpoint(true);
+        let ckpt_student =
+            FoloOmniModel::new(ckpt_cfg, &mut Rng::seed(722 + u64::from(object_prior))).unwrap();
+        perturb_zero_inits(&ckpt_student, 724 + u64::from(object_prior));
+        let ckpt_ema = ModelEma::with_power(
+            ckpt_student.clone_weights().unwrap(),
+            &ckpt_student,
+            EmaPowerConfig::new(0.0),
+        )
+        .unwrap();
+        let (l_ckpt, _) = perc_only
+            .compute_joint_step(
+                &ckpt_student,
+                Some(ckpt_ema.module()),
+                &x1,
+                &ctx,
+                &act,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &mut Rng::seed(726),
+            )
+            .unwrap();
+        assert!(l_ckpt.is_finite() && l_ckpt.perceptual > 0.0);
+        let g_ckpt = l_ckpt.total.backward().unwrap();
+        let dyn_w = ckpt_student
+            .named_parameters()
+            .into_iter()
+            .find(|(n, _)| n == "dynamics.out_conv.weight")
+            .unwrap()
+            .1;
+        let gd = g_ckpt.get(&dyn_w).expect("ckpt dynamics grad").to_vec::<f32>().unwrap();
+        assert!(gd.iter().all(|v| v.is_finite()) && gd.iter().any(|v| v.abs() > 1e-7));
+        for (name, tp) in ckpt_ema.module().named_parameters() {
+            assert!(g_ckpt.get(&tp).is_none(), "ckpt EMA teacher param `{name}` must receive zero gradients");
+        }
+        if !object_prior {
+            for (name, p) in ckpt_student.named_parameters() {
+                if name.starts_with("encoder.") {
+                    assert!(
+                        g_ckpt.get(&p).is_none(),
+                        "ckpt student encoder `{name}` must receive zero gradients"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

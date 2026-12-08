@@ -22,6 +22,13 @@ use crate::error::{OmniError, Result};
 use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights};
 use crate::model::FoloOmniModel;
 
+/// Revision of [`crate::OmniObjective`] loss scaling stored in checkpoint metadata (`folo.omni.objective_rev`).
+///
+/// Bumped from implicit legacy `1` to `2` when high-`t` (`t > 0.5`) causal `FuturePyramid`
+/// calibration changed the scale of `train_loss.total` on high-`t` batches so legacy checkpoints
+/// saved with `best_from_val = false` reset their incomparable training-loss best threshold cleanly.
+const OMNI_OBJECTIVE_REV: u32 = 2;
+
 /// Everything needed to write a full resumable `folo.task = "omni"` training checkpoint.
 pub struct OmniCheckpointParts<'a> {
     /// Live training model.
@@ -60,6 +67,8 @@ pub struct OmniResumed {
     pub scaler: Option<GradScaler>,
     /// Saved provenance of `resumed.best.fitness`.
     pub best_from_val: Option<bool>,
+    /// Saved `folo.omni.objective_rev` (`1` for legacy pre-calibration checkpoints without the key).
+    pub objective_rev: u32,
 }
 
 /// Write a full resumable `folo.task = "omni"` checkpoint (`folo.kind = "checkpoint"`) atomically.
@@ -76,6 +85,7 @@ pub fn save_omni_checkpoint(path: impl AsRef<Path>, parts: &OmniCheckpointParts<
     }
     cm.extra
         .insert("folo.omni.best_from_val".into(), if parts.best_from_val { "true" } else { "false" }.into());
+    cm.extra.insert("folo.omni.objective_rev".into(), OMNI_OBJECTIVE_REV.to_string());
     let nn_parts = CheckpointParts {
         model: parts.model,
         ema: parts.ema,
@@ -151,8 +161,14 @@ pub fn resume_omni_checkpoint(
         }
         None => None,
     };
+    let objective_rev = match cm.extra.get("folo.omni.objective_rev").map(String::as_str) {
+        Some(raw) => raw.parse::<u32>().map_err(|_| {
+            OmniError::Invalid(format!("invalid folo.omni.objective_rev metadata value {raw:?}"))
+        })?,
+        None => 1,
+    };
     let resumed = file.resume(model, optimizer, ema)?;
-    Ok(OmniResumed { meta, resumed, scaler, best_from_val })
+    Ok(OmniResumed { meta, resumed, scaler, best_from_val, objective_rev })
 }
 
 /// Summary of a partial transfer/upgrade weight load into [`FoloOmniModel`].
@@ -390,8 +406,8 @@ impl OmniTrainer {
         self.meta.default_denoise_steps = self.cfg.sample.num_steps;
         self.rng = resumed.resumed.rng;
         self.start_epoch = resumed.resumed.epoch as u32;
-        self.best = resumed.resumed.best;
         self.best_from_val = resumed.best_from_val.unwrap_or(false);
+        self.best = resolve_resumed_best(resumed.resumed.best, self.best_from_val, resumed.objective_rev);
         self.best_val_psnr = None;
         self.best_val_det_loss = None;
         if self.best_from_val
@@ -452,5 +468,30 @@ impl OmniTrainer {
     pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> {
         let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
         save_omni_weights(path, m, &self.meta, None)
+    }
+}
+
+/// Preserve `best` on resume except when loading a legacy (`objective_rev < OMNI_OBJECTIVE_REV`)
+/// checkpoint whose `best.fitness` tracked `-train_loss.total` (`!best_from_val`) under pre-calibration
+/// `future_det`/`future_feat` scaling.
+fn resolve_resumed_best(best: BestState, best_from_val: bool, objective_rev: u32) -> BestState {
+    if !best_from_val && objective_rev < OMNI_OBJECTIVE_REV { BestState::default() } else { best }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_nn::io::BestState;
+
+    use super::{OMNI_OBJECTIVE_REV, resolve_resumed_best};
+
+    #[test]
+    fn resolve_resumed_best_resets_legacy_train_loss_only() {
+        let saved = BestState { epoch: 5, fitness: Some(-0.42) };
+        let val_saved = BestState { epoch: 5, fitness: Some(32.5) };
+
+        assert_eq!(resolve_resumed_best(saved, false, 1), BestState::default());
+        assert_eq!(resolve_resumed_best(val_saved, true, 1), val_saved);
+        assert_eq!(resolve_resumed_best(saved, false, OMNI_OBJECTIVE_REV), saved);
+        assert_eq!(resolve_resumed_best(val_saved, true, OMNI_OBJECTIVE_REV), val_saved);
     }
 }
