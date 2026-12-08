@@ -98,7 +98,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
 | folo-world | flow-matching world models (`folo-world-n/s/m`, `DiTWorldModel`), ODE sampler, single & batched rollout engines, GPU MPC planner suite, trainer, evaluator | api, core, data, gpu, nn | `FlowWorldModel`, `DiTWorldModel`, `WorldModel`, `SpatialCodec`, `FlowObjective`, `RolloutEngine`, `BatchedRolloutEngine`, `WorldPlanner`, `WorldTrainer`, `WorldEvaluator` | [WORLD.md](WORLD.md), [README](../crates/folo-world/README.md) |
 | folo-omni | unified Vision + World models (`folo-omni-n/s/m`), bidirectional perception–dynamics bridges, single/batched rollout & temporal detection engines (`engine/`), Object-Aware GPU MPC planner (`planner/`), `.folo` (`omni`) IO | api, core, data, gpu, nn, vision, world | `FoloOmniModel`, `LatentOmniModel`, `OmniModelConfig`, `OmniPerceptionContext`, `FuturePyramid`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`, `ObjectAwareBranchScorer`, `OmniWeightsMeta` | [README](../crates/folo-omni/README.md) |
-| folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model benchmark suite | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
+| folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model and 6-axis unified Vision-World (`omni`) benchmark suites | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION`, `omni`, `OMNI_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors, tracker, and world models in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision, world | `FoloDetector`, `FoloTracker`, `FoloWorld` (JS), `detector::Detector`, `world::WorldRuntime` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
 | folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, vision, world | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
@@ -362,6 +362,11 @@ builds on.
   `WorldEntry`, `WorldBenchConfig`, `evaluate_world_entry`, `evaluate_world_suite`, `WorldBenchReport` with
   deterministic 128-bit `fingerprint()`) over `folo-data::world`'s deterministic synthetic environments (`arena`,
   `breakout`, `drive`).
+- `omni`: pure in-memory, zero-`libm` 6-axis unified Vision-World benchmark suite (`OMNI_BENCH_ENGINE_VERSION`,
+  `OmniEntry`, `OmniBenchConfig`, `OmniStressCondition`, `apply_stress`, `evaluate_omni_entry`, `OmniOracleEntry`,
+  `CopyLastOmniEntry`, `StatelessOracleVisionEntry`), producing fingerprinted `folo_api::OmniEvalReport`s across clean
+  detection, temporal stress/occlusion recovery, anticipatory future forecasting, world fidelity + Pixel/Object ACS +
+  entity tracking + reward/done, speed, and optional closed-loop MPC.
 
 ### folo-wasm
 FOLO in the browser ([WASM.md](WASM.md): JS API, build and limits). `crates/folo-wasm` (wasm-bindgen) loads `.folo`

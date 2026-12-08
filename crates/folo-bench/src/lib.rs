@@ -12,6 +12,8 @@
 //! - [`source`]: deterministic generated-image benchmark scenes built on `folo-data`'s procedural shapes generator.
 //! - [`world`]: deterministic 4-axis world-model benchmark suite (horizon decay & motion fidelity, counterfactual
 //!   action sensitivity, entity tracking & object permanence, reward & done calibration).
+//! - [`omni`]: deterministic 6-axis unified Vision-World benchmark suite (clean detection, temporal stress &
+//!   occlusion recovery, anticipatory future detection, world fidelity + pixel/object ACS, speed, closed-loop MPC).
 //! - `pixels.rs` (private): the pixel kernels behind the conditions (sRGB tables, seeded noise, convolution,
 //!   resampling).
 //!
@@ -20,6 +22,7 @@
 //! result is a function of its inputs alone: the same bytes and numbers on every run, machine and thread count.
 
 pub mod conditions;
+pub mod omni;
 mod pixels;
 pub mod plan;
 pub mod score;
