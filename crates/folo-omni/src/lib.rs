@@ -1,29 +1,34 @@
-//! **FOLO-Omni** (`folo-omni`): FOLO's unified Vision + World Model architecture.
+//! **FOLO-Omni** (`folo-omni`): FOLO's unified Vision + World Model architecture, inference
+//! runtimes, and Object-Aware GPU MPC planner.
 //!
-//! Built directly on `folo-core`, `folo-nn`, `folo-data`, `folo-vision`, `folo-world`, and
-//! `folo-api` with zero service/async dependencies and 100% `wasm32-unknown-unknown` support:
+//! Built directly on `folo-core`, `folo-nn`, `folo-gpu`, `folo-data`, `folo-vision`, `folo-world`,
+//! and `folo-api` with zero service/async dependencies and 100% `wasm32-unknown-unknown` support:
 //!
-//! - [`FoloOmniModel`]: unified entity coupling a pure GroupNorm + SiLU perception pyramid
-//!   ([`OmniPerceptionEncoder`]), lossless `SPD-P2 -> P3` PAN-FPN neck ([`OmniNeck`]), zero-init
-//!   World → Vision [`PredictiveFusionGate`], decoupled anchor-free [`OmniDetectHead`] (emitting
-//!   [`folo_vision::model::v2::HeadOutputV2`]), zero-init Vision → World [`ObjectPriorInjector`],
-//!   World → Vision [`FuturePyramidAdapter`], and 4-level AdaGN + 2-D RoPE Rectified Flow
-//!   [`OmniDynamicsCore`] with optional [`folo_world::SpatialMemoryCell`] and object-grounded
-//!   [`OmniRewardDoneHead`].
-//! - [`LatentOmniModel`]: latent-space wrapper pairing a latent-mode [`FoloOmniModel`] with an
-//!   owned [`folo_world::WorldVae`] [`folo_world::SpatialCodec`].
-//! - Both [`FoloOmniModel`] and [`LatentOmniModel`] implement [`folo_nn::Module`] and
-//!   [`folo_world::WorldModel`], integrating out of the box with `folo_world::RolloutEngine`,
-//!   `BatchedRolloutEngine`, `WorldPlanner`, and `WorldEvaluator`.
+//! - [`FoloOmniModel`] & [`LatentOmniModel`]: unified Vision + World model coupling perception,
+//!   bidirectional Vision ↔ World bridges, and 4-level AdaGN + 2-D RoPE Rectified Flow dynamics.
+//! - [`engine`]: unified [`OmniModel`] trait, [`OmniRolloutEngine`] (once-per-step perception
+//!   context + `ForwardPlans::run_many` replay), [`TemporalDetectEngine`] (streaming predictive
+//!   detection + multi-step box anticipation), and [`BatchedOmniRolloutEngine`] (parallel `B`-branch
+//!   counterfactual rollouts + single-pass batched [`FuturePyramid`] detection decoding).
+//! - [`planner`]: [`ObjectAwareBranchScorer`] and [`OmniPlanner`] (`Exhaustive`, `BeamSearch`,
+//!   `Cem`, `Mppi`) with zero-shot [`folo_api::OmniPlanObjective`] goal switching and optional
+//!   [`folo_world::WorldValueHead`] terminal bootstrapping.
 //! - [`io`]: unified `.folo` container persistence (`folo.task = "omni"`) with `wasm32`-clean byte
 //!   loading and native atomic save/inspect/F16 export.
 
 pub mod config;
+pub mod engine;
 pub mod error;
 pub mod io;
 pub mod model;
+pub mod planner;
 
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
+pub use engine::{
+    AnticipatedStep, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, OmniModel,
+    OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, TemporalDetectEngine,
+    TemporalDetectOutput, sample_next_frame_omni,
+};
 pub use error::{OmniError, Result};
 pub use io::{
     OMNI_FAMILY, OMNI_FORMAT_SPEC, OMNI_TASK, OmniWeightsMeta, load_omni_weights_from_bytes, omni_task_kind,
@@ -38,3 +43,4 @@ pub use model::{
     OmniRewardDoneHead, OmniSppf, OmniVelocityOutput, PerceptionPyramid, PredictiveFusionGate,
     PredictiveFusionLevel,
 };
+pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};

@@ -51,7 +51,7 @@ table in [The crates](#the-crates) lists them all).
 
  Among the edges not drawn: folo-api is a direct dependency of folo-cli, folo-mcp, folo-server, folo-cloud,
  folo-bench, folo-vision, folo-world, folo-omni, folo-wasm and folo-desktop; folo-omni also uses folo-nn,
- folo-data and folo-core (with folo-gpu as a dev-dependency); folo-wasm and folo-desktop also use folo-nn,
+ folo-gpu, folo-data and folo-core; folo-wasm and folo-desktop also use folo-nn,
  folo-gpu, folo-data and folo-core. folo-test-support is a dev-dependency only.
 ```
 
@@ -97,7 +97,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-data | image IO, YOLO / COCO datasets, augmentation, the data loader, synthetic data | none | `open`, `open_with`, `Dataset`, `DataLoader`, `AugmentConfig`, `synthetic`, `pack` | [DATA.md](DATA.md), [README](../crates/folo-data/README.md) |
 | folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
 | folo-world | flow-matching world models (`folo-world-n/s/m`, `DiTWorldModel`), ODE sampler, single & batched rollout engines, GPU MPC planner suite, trainer, evaluator | api, core, data, gpu, nn | `FlowWorldModel`, `DiTWorldModel`, `WorldModel`, `SpatialCodec`, `FlowObjective`, `RolloutEngine`, `BatchedRolloutEngine`, `WorldPlanner`, `WorldTrainer`, `WorldEvaluator` | [WORLD.md](WORLD.md), [README](../crates/folo-world/README.md) |
-| folo-omni | unified Vision + World models (`folo-omni-n/s/m`), bidirectional perception–dynamics bridges (`ObjectPriorInjector`, `FuturePyramidAdapter`, `PredictiveFusionGate`), `.folo` (`omni`) IO | api, core, data, nn, vision, world | `FoloOmniModel`, `LatentOmniModel`, `OmniModelConfig`, `OmniPerceptionContext`, `FuturePyramid`, `OmniWeightsMeta` | [README](../crates/folo-omni/README.md) |
+| folo-omni | unified Vision + World models (`folo-omni-n/s/m`), bidirectional perception–dynamics bridges, single/batched rollout & temporal detection engines (`engine/`), Object-Aware GPU MPC planner (`planner/`), `.folo` (`omni`) IO | api, core, data, gpu, nn, vision, world | `FoloOmniModel`, `LatentOmniModel`, `OmniModelConfig`, `OmniPerceptionContext`, `FuturePyramid`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`, `ObjectAwareBranchScorer`, `OmniWeightsMeta` | [README](../crates/folo-omni/README.md) |
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model benchmark suite | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors, tracker, and world models in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision, world | `FoloDetector`, `FoloTracker`, `FoloWorld` (JS), `detector::Detector`, `world::WorldRuntime` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
@@ -331,7 +331,12 @@ AdaGN + 2-D RoPE `OmniDynamicsCore` (with optional `SpatialMemoryCell` and objec
 the reverse direction, `FuturePyramidAdapter` projects the dynamics bottleneck into a 3-scale `FuturePyramid` decoded
 by `OmniDetectHead` or blended into current neck features through the zero-init `PredictiveFusionGate`. Implements
 `folo_world::WorldModel` for drop-in `RolloutEngine` interop and serialises to unified `.folo` (`folo.task = "omni"`)
-containers.
+containers. On top of the models, `engine/` provides `OmniRolloutEngine` (once-per-step perception extraction compiled
+into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine` (streaming prior-fused detection with
+O(1)-forked `anticipate`), and `BatchedOmniRolloutEngine` (`B`-branch counterfactual rollouts with on-device
+`select_branches` and single-pass batched `FuturePyramid` detection decoding), while `planner/` implements
+`OmniPlanner` and `ObjectAwareBranchScorer` for Object-Aware GPU MPC (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`,
+zero-shot goal switching, and optional `WorldValueHead` terminal bootstrapping).
 
 ### folo-bench
 Vision benchmarks ([BENCH.md](BENCH.md)): a pure library (no files, no server types) that folo-server's `/api/bench`
