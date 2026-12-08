@@ -15,6 +15,7 @@ pub mod snake;
 use crate::error::{DataError, Result};
 use crate::image::Image;
 use crate::synthetic::raster::Canvas;
+use crate::world::boxes::{FrameBox, entities_to_frame_boxes, env_entity_classes};
 use crate::world::types::{Action, ActionSpace, StepInfo, StepOut};
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +114,18 @@ pub trait Environment: Send {
 
     /// Returns the current [`StepInfo`] without re-rendering pixels.
     fn state_info(&self) -> StepInfo;
+
+    /// Returns exact screen-space normalized [`FrameBox`]es matching the currently rendered frame.
+    ///
+    /// The default implementation converts [`Self::state_info`] entities using `x ± radius` × `y ± radius`;
+    /// environments with non-square primitives or 3D camera projection override this to match [`Self::render`].
+    fn render_boxes(&self) -> Vec<FrameBox> {
+        entities_to_frame_boxes(
+            &self.state_info().entities,
+            self.resolution(),
+            env_entity_classes(self.name()).unwrap_or(&[]),
+        )
+    }
 
     /// Deep-clones the complete environment state (including internal RNG and cached background) for counterfactual branching.
     fn clone_box(&self) -> Box<dyn Environment>;

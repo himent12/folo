@@ -285,6 +285,7 @@ mod tests {
             frame_mask: vec![1; 3 * 4],
             step_mask: vec![1; 3 * 3],
             meta: Vec::new(),
+            frame_boxes: None,
         };
 
         let obj = FlowObjective::new(FlowObjectiveConfig {

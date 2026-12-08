@@ -308,6 +308,7 @@ fn arcade_envs_reach_genuine_termination_and_round_trip_fep_dataset() {
             jpeg_quality: 90,
             max_shard_bytes: 16 * 1024 * 1024,
             seed: 99,
+            ..Default::default()
         };
         let written = write_world_synth(&cfg, &out_dir).unwrap();
         assert_eq!(written.episodes, [3, 1]);

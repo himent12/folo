@@ -2,6 +2,7 @@
 
 use crate::error::{DataError, Result};
 use crate::rng::{Rng, mix_seed};
+use crate::world::boxes::{FrameBox, WorldBoxSidecar, env_entity_classes, save_world_boxes};
 use crate::world::env::{EnvConfig, create_env};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::policy::{Policy, PolicyKind, ScriptedPolicy};
@@ -9,6 +10,7 @@ use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
 use crate::world::types::{Action, DoneFlag};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Configuration for [`write_world_synth`].
@@ -39,6 +41,9 @@ pub struct WorldSynthConfig {
     pub max_shard_bytes: u64,
     /// Master deterministic seed.
     pub seed: u64,
+    /// Collect per-frame entity bounding boxes and write additive `<split>_boxes.json` sidecars.
+    #[serde(default)]
+    pub include_boxes: bool,
 }
 
 impl Default for WorldSynthConfig {
@@ -56,6 +61,7 @@ impl Default for WorldSynthConfig {
             jpeg_quality: 90,
             max_shard_bytes: 256 * 1024 * 1024,
             seed: 0,
+            include_boxes: false,
         }
     }
 }
@@ -122,11 +128,18 @@ struct GeneratedEpisode {
     rewards: Vec<f32>,
     dones: Vec<DoneFlag>,
     meta_json: String,
+    frame_boxes: Vec<Vec<FrameBox>>,
 }
 
 fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpisode> {
     let ep_seed = mix_seed(&[cfg.seed, ep_idx as u64, 0xE915_0DE5]);
     let mut env = create_env(&cfg.environment, cfg.env_config())?;
+    if cfg.include_boxes && env_entity_classes(&cfg.environment).is_none() {
+        return Err(DataError::Config(format!(
+            "no entity class list registered for environment {:?}",
+            cfg.environment
+        )));
+    }
     let space = env.action_space();
     let mut policy = ScriptedPolicy::new(cfg.policy.clone());
     policy.reset();
@@ -136,6 +149,11 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
     let [w, h] = env.resolution();
     let mut frames = Vec::with_capacity(cfg.max_steps as usize + 1);
     frames.push(encode_frame(&first.frame, cfg.codec, cfg.jpeg_quality)?);
+    let mut frame_boxes =
+        if cfg.include_boxes { Vec::with_capacity(cfg.max_steps as usize + 1) } else { Vec::new() };
+    if cfg.include_boxes {
+        frame_boxes.push(env.render_boxes());
+    }
 
     let mut actions_discrete = Vec::new();
     let mut actions_continuous = Vec::new();
@@ -151,6 +169,9 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
         }
         let step = env.step(&act);
         frames.push(encode_frame(&step.frame, cfg.codec, cfg.jpeg_quality)?);
+        if cfg.include_boxes {
+            frame_boxes.push(env.render_boxes());
+        }
         rewards.push(step.reward);
         dones.push(step.done);
         info = step.info;
@@ -176,6 +197,7 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
         rewards,
         dones,
         meta_json,
+        frame_boxes,
     })
 }
 
@@ -268,6 +290,24 @@ pub fn write_world_synth_claimed(
         }
         if let Some(w) = writer {
             w.finish()?;
+        }
+        if cfg.include_boxes {
+            let classes = env_entity_classes(&cfg.environment)
+                .ok_or_else(|| {
+                    DataError::Config(format!(
+                        "no entity class list registered for environment {:?}",
+                        cfg.environment
+                    ))
+                })?
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let mut ep_map = BTreeMap::new();
+            for ep in slice {
+                ep_map.insert(ep.id.clone(), ep.frame_boxes.clone());
+            }
+            let sidecar = WorldBoxSidecar { classes, episodes: ep_map };
+            save_world_boxes(claim.dir(), split_name, &sidecar)?;
         }
     }
 

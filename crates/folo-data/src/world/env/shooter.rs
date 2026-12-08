@@ -9,6 +9,7 @@
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Prim};
+use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
 use crate::world::env::{
     EnvConfig, Environment, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32,
 };
@@ -180,6 +181,10 @@ impl ShooterEnv {
 fn dist2(x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
     let (dx, dy) = (x0 - x1, y0 - y1);
     dx * dx + dy * dy
+}
+
+fn player_bolt_half_extents(r: f32) -> (f32, f32) {
+    ((r * 0.65).max(1.0), (r * 1.65).max(2.0))
 }
 
 fn diamond_poly(cx: f32, cy: f32, rx: f32, ry: f32) -> Prim {
@@ -438,7 +443,7 @@ impl Environment for ShooterEnv {
         }
         let p_bolt_paint = flat_paint(rgb_f32(PLAYER_BOLT_RGB));
         for b in &self.player_bullets {
-            let (hw, hh) = ((b.r * 0.65).max(1.0), (b.r * 1.65).max(2.0));
+            let (hw, hh) = player_bolt_half_extents(b.r);
             canvas.draw(&[rect_prim(b.x - hw, b.y - hh, b.x + hw, b.y + hh)], &p_bolt_paint);
         }
         let e_bolt_paint = flat_paint(rgb_f32(ENEMY_BOLT_RGB));
@@ -514,6 +519,63 @@ impl Environment for ShooterEnv {
             });
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
+    }
+
+    fn render_boxes(&self) -> Vec<FrameBox> {
+        let res = self.cfg.resolution;
+        let classes = env_entity_classes(self.name()).unwrap_or(&[]);
+        if res[0] == 0 || res[1] == 0 || classes.is_empty() {
+            return Vec::new();
+        }
+        let class_id = |name: &str| classes.iter().position(|&c| c == name).map(|i| i as u32);
+        let mut boxes =
+            Vec::with_capacity(1 + self.aliens.len() + self.player_bullets.len() + self.enemy_bullets.len());
+
+        if self.lives > 0
+            && let Some(cid) = class_id("player")
+        {
+            let r = self.player_r;
+            if let Some(fb) = rect_to_frame_box(
+                cid,
+                self.player_x - r * 1.10,
+                self.player_y - r * 1.15,
+                self.player_x + r * 1.10,
+                self.player_y + r * 0.85,
+                res,
+            ) {
+                boxes.push(fb);
+            }
+        }
+        if let Some(cid) = class_id("enemy") {
+            for a in self.aliens.iter().filter(|a| a.active) {
+                if let Some(fb) = rect_to_frame_box(
+                    cid,
+                    a.x - a.r * 1.1,
+                    a.y - a.r * 0.9,
+                    a.x + a.r * 1.1,
+                    a.y + a.r * 0.9,
+                    res,
+                ) {
+                    boxes.push(fb);
+                }
+            }
+        }
+        if let Some(cid) = class_id("player_bullet") {
+            for b in &self.player_bullets {
+                let (hw, hh) = player_bolt_half_extents(b.r);
+                if let Some(fb) = rect_to_frame_box(cid, b.x - hw, b.y - hh, b.x + hw, b.y + hh, res) {
+                    boxes.push(fb);
+                }
+            }
+        }
+        if let Some(cid) = class_id("enemy_bullet") {
+            for b in &self.enemy_bullets {
+                if let Some(fb) = rect_to_frame_box(cid, b.x - b.r, b.y - b.r, b.x + b.r, b.y + b.r, res) {
+                    boxes.push(fb);
+                }
+            }
+        }
+        boxes
     }
 
     fn clone_box(&self) -> Box<dyn Environment> {

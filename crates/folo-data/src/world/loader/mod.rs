@@ -12,15 +12,17 @@ mod collate;
 mod index;
 mod window;
 
-use crate::error::Result;
+use crate::error::{DataError, Result};
 use crate::ram_cache::CacheMode;
 use crate::world::augment::{ResizeMode, SequenceAugmentConfig};
+use crate::world::boxes::FrameBox;
 use crate::world::dataset::WorldDataset;
 use crate::world::ram_cache::WorldRamCache;
 use crate::world::types::WindowMeta;
 use collate::{SeqInner, collate_batch, spawn_seq};
 use index::{EpisodeWindowRange, WindowSpec, epoch_specs, validate_and_index};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// How context frames before frame `0` of an episode are handled.
@@ -97,6 +99,9 @@ pub struct SequenceLoaderConfig {
     /// Repeat factor (`>= 1`, default `1`) applied to windows whose target step terminates
     /// (`DoneFlag::Terminated`, `done == 1`) under [`WindowSampling::AllWindows`].
     pub terminal_oversample: usize,
+    /// Opt-in loading of additive per-frame entity bounding boxes (`<split>_boxes.json`) into
+    /// [`SequenceBatch::frame_boxes`]. Default `false`.
+    pub load_boxes: bool,
     /// RAM caching mode ([`CacheMode::Ram`] caches resized episodes under the shared 80% budget).
     #[serde(skip)]
     pub cache: CacheMode,
@@ -126,6 +131,7 @@ impl Default for SequenceLoaderConfig {
             seed: 0,
             prefetch_batches: 2,
             terminal_oversample: 1,
+            load_boxes: false,
             cache: CacheMode::None,
         }
     }
@@ -156,6 +162,9 @@ pub struct SequenceBatch {
     pub step_mask: Vec<u8>,
     /// Per-window metadata (`len == B`).
     pub meta: Vec<WindowMeta>,
+    /// Optional per-frame entity bounding boxes indexed `[batch][slot]`, populated when
+    /// [`SequenceLoaderConfig::load_boxes`] is `true` and box sidecars exist.
+    pub frame_boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
 }
 
 impl SequenceBatch {
@@ -174,6 +183,8 @@ struct Shared {
     ds: Arc<dyn WorldDataset>,
     cfg: SequenceLoaderConfig,
     ram: Option<WorldRamCache>,
+    episode_boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
+    box_classes: Option<Vec<String>>,
     all_windows: Vec<WindowSpec>,
     ep_ranges: Vec<EpisodeWindowRange>,
     continuous: bool,
@@ -200,17 +211,55 @@ impl SequenceLoader {
             CacheMode::Ram => Some(WorldRamCache::new(ds.clone(), cfg.size, cfg.resize_mode)?),
             CacheMode::None => None,
         };
+        let (episode_boxes, box_classes) = if cfg.load_boxes {
+            if let Some(sidecar) = ds.load_boxes()? {
+                sidecar.validate()?;
+                let mut by_ep = Vec::with_capacity(ds.len());
+                let mut seen_ids = HashSet::with_capacity(ds.len());
+                for ep in 0..ds.len() {
+                    let ep_id = ds.episode_id(ep);
+                    if !seen_ids.insert(ep_id) {
+                        return Err(DataError::Format(format!(
+                            "world dataset contains duplicate episode id {ep_id:?}"
+                        )));
+                    }
+                    let ep_len = ds.episode_len(ep);
+                    let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
+                        DataError::Format(format!("world box sidecar is missing episode {ep_id:?}"))
+                    })?;
+                    if frames.len() != ep_len {
+                        return Err(DataError::Format(format!(
+                            "world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                            frames.len()
+                        )));
+                    }
+                    by_ep.push(frames.clone());
+                }
+                (Some(by_ep), Some(sidecar.classes))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         Ok(SequenceLoader {
             shared: Arc::new(Shared {
                 ds,
                 cfg,
                 ram,
+                episode_boxes,
+                box_classes,
                 all_windows: idx.all_windows,
                 ep_ranges: idx.ep_ranges,
                 continuous: idx.continuous,
                 action_dim: idx.action_dim,
             }),
         })
+    }
+
+    /// Semantic class names loaded from the dataset's box sidecar when `cfg.load_boxes == true` and present.
+    pub fn box_classes(&self) -> Option<&[String]> {
+        self.shared.box_classes.as_deref()
     }
 
     /// Loader configuration.

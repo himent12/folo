@@ -3,10 +3,12 @@
 use crate::dataset::Split;
 use crate::error::{DataError, Result};
 use crate::rng::Rng;
+use crate::world::boxes::{WorldBoxSidecar, save_world_boxes};
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// Configuration for [`split_episode_indices`] and [`split_world_dataset`].
@@ -104,6 +106,67 @@ pub fn split_world_dataset(
     if pool.is_empty() {
         return Err(DataError::Config("cannot split an empty world dataset".into()));
     }
+
+    // Load and validate any existing `<split>_boxes.json` sidecars upfront before claiming `out_dir`.
+    let mut src_sidecars: [Option<WorldBoxSidecar>; 3] = [None, None, None];
+    let mut any_boxes = false;
+    let mut non_empty_splits = Vec::new();
+    for s in Split::ALL {
+        if !ds.split(s).is_empty() {
+            non_empty_splits.push(s);
+            if let Some(sc) = ds.split(s).load_boxes()? {
+                any_boxes = true;
+                src_sidecars[s as usize] = Some(sc);
+            }
+        }
+    }
+    let shared_box_classes: Option<Vec<String>> = if any_boxes {
+        let mut classes: Option<Vec<String>> = None;
+        for &s in &non_empty_splits {
+            let sc = src_sidecars[s as usize].as_ref().ok_or_else(|| {
+                DataError::Format(format!(
+                    "cannot split world dataset with partial box sidecars: split {s:?} is missing {s}_boxes.json"
+                ))
+            })?;
+            match &classes {
+                None => classes = Some(sc.classes.clone()),
+                Some(cls) if *cls != sc.classes => {
+                    return Err(DataError::Format(format!(
+                        "world box sidecar classes in split {s:?} ({:?}) do not match {:?}",
+                        sc.classes, cls
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        let mut seen_ids = HashSet::with_capacity(pool.len());
+        for &(src_split, ep) in &pool {
+            let src = ds.split(src_split);
+            let ep_id = src.episode_id(ep);
+            if !seen_ids.insert(ep_id) {
+                return Err(DataError::Format(format!(
+                    "cannot split box-annotated world dataset with duplicate episode id {ep_id:?}"
+                )));
+            }
+            let sc = src_sidecars[src_split as usize].as_ref().expect("checked");
+            let frames = sc.episodes.get(ep_id).ok_or_else(|| {
+                DataError::Format(format!(
+                    "world box sidecar for split {src_split:?} is missing episode {ep_id:?}"
+                ))
+            })?;
+            let ep_len = src.episode_len(ep);
+            if frames.len() != ep_len {
+                return Err(DataError::Format(format!(
+                    "world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                    frames.len()
+                )));
+            }
+        }
+        classes
+    } else {
+        None
+    };
+
     let indices = split_episode_indices(pool.len(), cfg)?;
     let claim = crate::unfinished::claim(out_dir)?;
     let shards_dir = claim.dir().join("shards");
@@ -120,6 +183,7 @@ pub fn split_world_dataset(
         }
         let mut shard_idx = 0usize;
         let mut writer: Option<FepWriter<_>> = None;
+        let mut out_boxes = shared_box_classes.as_ref().map(|_| BTreeMap::new());
         for &pool_i in idxs {
             let (src_split, ep) = pool[pool_i];
             let src = ds.split(src_split);
@@ -155,8 +219,9 @@ pub fn split_world_dataset(
             }
             let tr = src.get_transitions(ep)?;
             let meta = src.get_meta_json(ep)?;
+            let ep_id = src.episode_id(ep);
             let ep_write = EpisodeWrite {
-                id: src.episode_id(ep),
+                id: ep_id,
                 width: res[0],
                 height: res[1],
                 frames: &frames,
@@ -167,9 +232,17 @@ pub fn split_world_dataset(
                 meta_json: meta.as_deref(),
             };
             writer.as_mut().expect("opened").write_episode(&ep_write)?;
+            if let Some(ref mut map) = out_boxes {
+                let sc = src_sidecars[src_split as usize].as_ref().expect("validated");
+                map.insert(ep_id.to_string(), sc.episodes[ep_id].clone());
+            }
         }
         if let Some(w) = writer {
             w.finish()?;
+        }
+        if let (Some(classes), Some(episodes)) = (&shared_box_classes, out_boxes) {
+            let sidecar = WorldBoxSidecar { classes: classes.clone(), episodes };
+            save_world_boxes(claim.dir(), split.as_str(), &sidecar)?;
         }
     }
 

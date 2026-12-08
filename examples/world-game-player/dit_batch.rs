@@ -105,6 +105,7 @@ pub fn collate_latent_batch(
         frame_mask,
         step_mask,
         meta: Vec::new(),
+        frame_boxes: None,
     })
 }
 
