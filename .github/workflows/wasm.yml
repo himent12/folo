@@ -11,6 +11,7 @@ on:
       - crates/folo-data/**
       - crates/folo-gpu/**
       - crates/folo-nn/**
+      - crates/folo-omni/**
       - crates/folo-vision/**
       - crates/folo-world/**
       - Cargo.toml

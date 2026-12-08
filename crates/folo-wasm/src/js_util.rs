@@ -34,7 +34,7 @@ pub(crate) fn is_js_array(v: &JsValue) -> Result<bool, JsValue> {
 }
 
 /// Catching `Object.keys(v)` (safe on proxies whose `ownKeys` / `getOwnPropertyDescriptor` trap throws).
-fn own_enumerable_keys(v: &JsValue) -> Result<js_sys::Array, JsValue> {
+pub(crate) fn own_enumerable_keys(v: &JsValue) -> Result<js_sys::Array, JsValue> {
     call_static1("Object", "keys", v)?
         .dyn_into::<js_sys::Array>()
         .map_err(|_| js_err("options must be an object"))
@@ -56,11 +56,15 @@ fn try_js_primitive(v: &JsValue, path: &str) -> Result<Option<serde_json::Value>
 /// Read a single JS value into a [`serde_json::Value`] once via catching `Reflect` calls, honouring `toJSON()`,
 /// unwrapping boxed primitives, and strictly rejecting `NaN` / `±Infinity` (unlike `JSON.stringify`, which turns
 /// them into `null`).
-fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serde_json::Value>, JsValue> {
+pub(crate) fn js_to_json_value(
+    v: &JsValue,
+    path: &str,
+    depth: usize,
+) -> Result<Option<serde_json::Value>, JsValue> {
     js_to_json_value_with(v, path, depth, reject_omitted_js_field)
 }
 
-fn js_to_json_value_with(
+pub(crate) fn js_to_json_value_with(
     v: &JsValue,
     path: &str,
     depth: usize,
@@ -207,6 +211,25 @@ pub(crate) fn reject_omitted_world_plan_field(
     prop_is_undefined: bool,
 ) -> Result<(), String> {
     if parent_path.is_empty() && !prop_is_undefined && WORLD_PLAN_OPTION_KEYS.contains(&name) {
+        return Err(format!("invalid options: {name} cannot be a function, symbol, or undefined toJSON()"));
+    }
+    Ok(())
+}
+
+/// Extra recognized top-level keys on `OmniPlanOptions` beyond [`WORLD_PLAN_OPTION_KEYS`].
+const OMNI_PLAN_EXTRA_KEYS: &[&str] = &["objectives", "conf", "iou", "maxDet"];
+
+/// Same policy as [`reject_omitted_world_plan_field`] extended with `OmniPlanOptions` keys
+/// (`objectives`, `conf`, `iou`, `maxDet`).
+pub(crate) fn reject_omitted_omni_plan_field(
+    parent_path: &str,
+    name: &str,
+    prop_is_undefined: bool,
+) -> Result<(), String> {
+    if parent_path.is_empty()
+        && !prop_is_undefined
+        && (WORLD_PLAN_OPTION_KEYS.contains(&name) || OMNI_PLAN_EXTRA_KEYS.contains(&name))
+    {
         return Err(format!("invalid options: {name} cannot be a function, symbol, or undefined toJSON()"));
     }
     Ok(())
@@ -667,9 +690,10 @@ pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_track_boxes_json, reject_omitted_js_field, reject_omitted_world_plan_field,
-        validate_option_f64_ranges, validate_track_option_f64_ranges, validate_world_load_option_ranges,
-        validate_world_plan_option_ranges, validate_world_step_option_ranges,
+        parse_track_boxes_json, reject_omitted_js_field, reject_omitted_omni_plan_field,
+        reject_omitted_world_plan_field, validate_option_f64_ranges, validate_track_option_f64_ranges,
+        validate_world_load_option_ranges, validate_world_plan_option_ranges,
+        validate_world_step_option_ranges,
     };
     use crate::tracker::Tracker;
 
@@ -724,6 +748,11 @@ mod tests {
         assert!(reject_omitted_world_plan_field("", "onPlan", false).is_ok());
         assert!(reject_omitted_world_plan_field("", "horizon", true).is_ok());
         assert!(reject_omitted_world_plan_field("", "horizon", false).is_err());
+        assert!(reject_omitted_omni_plan_field("", "onPlan", false).is_ok());
+        assert!(reject_omitted_omni_plan_field("", "objectives", true).is_ok());
+        assert!(reject_omitted_omni_plan_field("", "objectives", false).is_err());
+        assert!(reject_omitted_omni_plan_field("", "conf", false).is_err());
+        assert!(reject_omitted_omni_plan_field("", "horizon", false).is_err());
     }
 
     #[test]

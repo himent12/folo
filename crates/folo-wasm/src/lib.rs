@@ -1,12 +1,14 @@
-//! FOLO detectors, ByteTrack multi-object tracking, and interactive world models in the browser:
-//! [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) bindings over `folo-vision`'s predictor (`folo-*`
-//! and `folo2-*`), `ByteTracker`, and `folo-world`'s [`folo_world::RolloutEngine`], running on WebGPU
-//! (`folo-gpu`) or the wasm CPU backend (`folo-core`, SIMD128).
+//! FOLO detectors, ByteTrack multi-object tracking, interactive world models, and unified FOLO-Omni
+//! Vision + World models in the browser: [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/)
+//! bindings over `folo-vision`'s predictor (`folo-*` and `folo2-*`), `ByteTracker`, `folo-world`'s
+//! [`folo_world::RolloutEngine`], and `folo-omni`'s [`folo_omni::OmniRolloutEngine`] /
+//! [`folo_omni::TemporalDetectEngine`] / [`folo_omni::OmniPlanner`], running on WebGPU (`folo-gpu`) or
+//! the wasm CPU backend (`folo-core`, SIMD128).
 //!
 //! The JS API (docs/WASM.md):
 //!
 //! ```js
-//! import init, { FoloDetector, FoloTracker, FoloWorld, hasWebGpu } from "./folo-wasm/folo_wasm.js";
+//! import init, { FoloDetector, FoloOmni, FoloTracker, FoloWorld, hasWebGpu } from "./folo-wasm/folo_wasm.js";
 //! await init();
 //! const det = await FoloDetector.load(bytes, { backend: "auto" }); // "auto" | "webgpu" | "cpu"
 //! const res = await det.detect(imageData, undefined, undefined, { conf: 0.25, iou: 0.7, maxDet: 300 });
@@ -17,14 +19,19 @@
 //! const world = await FoloWorld.load(worldBytes, { backend: "auto", precision: "auto" });
 //! const initRgba = world.resetEnv("arena", 42);
 //! const step = await world.step(1);
+//! const omni = await FoloOmni.load(omniBytes, { backend: "auto", precision: "auto" });
+//! const omniInit = omni.resetEnv("arena", 42);
+//! const omniStep = await omni.step(1);
 //! // res: docs/API.md's /api/predict response, plus `backend`
 //! ```
 //!
-//! The logic lives in [`detector`], [`tracker`], and [`world`], which have no `wasm-bindgen` types and are
-//! tested natively.
+//! The logic lives in [`detector`], [`tracker`], [`world`], and [`omni`], which have no `wasm-bindgen`
+//! types and are tested natively.
 
 pub mod detector;
 mod js_util;
+pub mod omni;
+mod omni_js;
 mod simd;
 pub mod tracker;
 pub mod world;
@@ -43,6 +50,12 @@ use js_util::{
     byte_view, bytes_of, js_err, object_dim, parse_dim, parse_options, parse_track_boxes,
     parse_track_options, to_js,
 };
+pub use omni::{
+    MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP, OmniDetectOutput, OmniInfo, OmniLoadOptions,
+    OmniPlanAndStepOutput, OmniPlanOptions, OmniResetOutput, OmniRuntime, OmniStepOptions, OmniStepOutput,
+    OmniTemporalOptions, OmniTemporalOutput,
+};
+pub use omni_js::FoloOmni;
 pub use tracker::{
     TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig, TrackerInfo, TrackerOptions,
 };
@@ -206,7 +219,7 @@ export declare namespace FoloDetector {
   function load(bytes: Uint8Array | ArrayBuffer, options?: FoloLoadOptions): Promise<FoloDetector>;
 }
 
-/** Active execution backend of `FoloDetector` or `FoloWorld`. */
+/** Active execution backend of `FoloDetector`, `FoloWorld`, or `FoloOmni`. */
 export type FoloBackend = "webgpu" | "cpu";
 
 /** Rectified Flow ODE solver for `FoloWorld`. */
@@ -355,6 +368,169 @@ export declare namespace FoloWorld {
     vaeBytes: Uint8Array | ArrayBuffer,
     options?: WorldLoadOptions,
   ): Promise<FoloWorld>;
+}
+
+/** Options of `FoloOmni.load`. */
+export interface FoloOmniLoadOptions {
+  backend?: "auto" | "webgpu" | "cpu";
+  precision?: WorldPrecisionChoice;
+  solver?: WorldOdeSolver;
+  denoiseSteps?: number;
+  seed?: number;
+  /** Optional paired `world-vae` `.folo` bytes for latent-space (`latentSpace: true`) omni models. */
+  vaeBytes?: Uint8Array | ArrayBuffer;
+  /** Maximum live counterfactual snapshots retained before evicting oldest (default 64, max 1024). */
+  maxSnapshots?: number;
+}
+
+/** `FoloOmni.info()`. */
+export interface FoloOmniInfo {
+  backend: FoloBackend;
+  device: string;
+  adapter: string | null;
+  fallback: string | null;
+  precision: WorldPrecision;
+  precisionFallback: string | null;
+  arch: string;
+  scale: string;
+  width: number;
+  height: number;
+  numClasses: number;
+  classNames: string[];
+  contextLen: number;
+  memoryChannels: number;
+  hasRewardDone: boolean;
+  hasIouHead: boolean;
+  hasO2o: boolean;
+  latentSpace: boolean;
+  objectPrior: boolean;
+  predictiveFusion: boolean;
+  actionSpace: WorldActionSpace;
+  params: number;
+  simd128: boolean;
+  threads: number;
+  defaultSolver: WorldOdeSolver;
+  defaultDenoiseSteps: number;
+  shadowEnv: string | null;
+  /** Whether `planAndStep` is supported on the active backend (`false` on `wasm32` WebGPU; load with `{ backend: "cpu" }` for browser planning). */
+  supportsPlanning: boolean;
+}
+
+/** Resolved output of `FoloOmni.detect`. */
+export interface FoloOmniDetectResult {
+  width: number;
+  height: number;
+  boxes: FoloBox[];
+  timingMs: number;
+  backend: FoloBackend;
+  device: string;
+}
+
+/** Output of `FoloOmni.resetEnv` and `FoloOmni.resetRgba`. */
+export interface FoloOmniResetResult {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  detections: FoloBox[];
+  anticipatedDetections: FoloBox[];
+  reward: number | null;
+  doneProb: number | null;
+  shadowEnv: string | null;
+  timingMs: number;
+}
+
+/** Per-step options of `FoloOmni.step`. */
+export interface FoloOmniStepOptions extends WorldStepOptions {
+  conf?: number;
+  iou?: number;
+  maxDet?: number;
+  decodeAnticipated?: boolean;
+}
+
+/** Resolved output of `FoloOmni.step`. */
+export interface FoloOmniStepResult {
+  step: number;
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  shadowRgba: Uint8Array | null;
+  shadowReward: number | null;
+  shadowDone: boolean | null;
+  anticipatedDetections: FoloBox[];
+  reward: number | null;
+  doneProb: number | null;
+  done: boolean | null;
+  stepMs: number;
+}
+
+/** Per-frame options of `FoloOmni.detectNext`. */
+export interface FoloOmniTemporalOptions {
+  conf?: number;
+  iou?: number;
+  maxDet?: number;
+  usePredictiveFusion?: boolean;
+  solver?: WorldOdeSolver;
+  denoiseSteps?: number;
+}
+
+/** Resolved output of `FoloOmni.detectNext`. */
+export interface FoloOmniTemporalResult {
+  frameIndex: number;
+  width: number;
+  height: number;
+  detections: FoloBox[];
+  anticipatedDetections: FoloBox[];
+  reward: number | null;
+  doneProb: number | null;
+  usedPrior: boolean;
+  timingMs: number;
+}
+
+/** Object-aware planning objective for `FoloOmni.planAndStep` (accepts camelCase or snake_case fields). */
+export type FoloOmniPlanObjective =
+  | { kind: "neural_reward" | "neuralReward"; weight?: number }
+  | { kind: "approach"; actorClass: string; targetClass: string; weight?: number }
+  | { kind: "approach"; actor_class: string; target_class: string; weight?: number }
+  | { kind: "avoid"; actorClass: string; hazardClass: string; minDistNorm: number; penalty: number }
+  | { kind: "avoid"; actor_class: string; hazard_class: string; min_dist_norm: number; penalty: number }
+  | { kind: "align_axis" | "alignAxis"; actorClass: string; targetClass: string; axis: "x" | "y"; weight?: number }
+  | { kind: "align_axis" | "alignAxis"; actor_class: string; target_class: string; axis: "x" | "y"; weight?: number }
+  | { kind: "keep_visible" | "keepVisible"; className: string; bonus: number }
+  | { kind: "keep_visible" | "keepVisible"; class_name: string; bonus: number };
+
+/** Options of `FoloOmni.planAndStep`. */
+export interface FoloOmniPlanOptions extends WorldPlanOptions {
+  objectives?: FoloOmniPlanObjective[];
+  conf?: number;
+  iou?: number;
+  maxDet?: number;
+}
+
+/** Resolved output of `FoloOmni.planAndStep`. */
+export interface FoloOmniPlanAndStepResult {
+  plan: WorldPlanResult;
+  step: FoloOmniStepResult;
+}
+
+export interface FoloOmni {
+  detect(image: FoloImage, width?: number, height?: number, options?: FoloDetectOptions): Promise<FoloOmniDetectResult>;
+  resetEnv(envName: string, seed?: number): FoloOmniResetResult;
+  resetRgba(image: FoloImage, width?: number, height?: number, seed?: number): FoloOmniResetResult;
+  step(action: number | number[] | Float32Array, options?: FoloOmniStepOptions): Promise<FoloOmniStepResult>;
+  detectNext(
+    image: FoloImage,
+    width?: number,
+    height?: number,
+    prevAction?: number | number[] | Float32Array | null,
+    options?: FoloOmniTemporalOptions,
+  ): Promise<FoloOmniTemporalResult>;
+  restore(id: number): void;
+  dropSnapshot(id: number): void;
+  planAndStep(options?: FoloOmniPlanOptions): Promise<FoloOmniPlanAndStepResult>;
+  setSampleConfig(options: WorldStepOptions): void;
+}
+export declare namespace FoloOmni {
+  function load(bytes: Uint8Array | ArrayBuffer, options?: FoloOmniLoadOptions): Promise<FoloOmni>;
 }
 "#;
 

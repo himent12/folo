@@ -1,11 +1,12 @@
 # FOLO in the browser (folo-wasm)
 
-`crates/folo-wasm` runs FOLO detectors, ByteTrack multi-object tracking, and interactive flow-matching world models
-entirely in the page: it loads a `.folo` file from bytes and runs inference on **WebGPU** (folo-gpu's kernels through
-wgpu's browser backend) or, without WebGPU, on the **CPU** (folo-core's kernels compiled to wasm with SIMD128).
-Detection results have the shape of `POST /api/predict` (docs/API.md), so a page can switch between the server and the
-browser without changing how it reads them; world rollouts (`FoloWorld`) emit tight RGBA `Uint8Array` frames ready for
-HTML5 `<canvas>` `ImageData` and support zero-server Real vs Model stepping against built-in environments.
+`crates/folo-wasm` runs FOLO detectors, ByteTrack multi-object tracking, interactive flow-matching world models
+(`FoloWorld`), and unified FOLO-Omni Vision + World models (`FoloOmni`) entirely in the page: it loads a `.folo` file
+from bytes and runs inference on **WebGPU** (folo-gpu's kernels through wgpu's browser backend) or, without WebGPU, on
+the **CPU** (folo-core's kernels compiled to wasm with SIMD128). Detection results have the shape of `POST /api/predict`
+(docs/API.md), so a page can switch between the server and the browser without changing how it reads them; world and
+omni rollouts emit tight RGBA `Uint8Array` frames ready for HTML5 `<canvas>` `ImageData` and support zero-server Real vs
+Model stepping against built-in environments.
 
 ## Building
 
@@ -276,6 +277,155 @@ Options (`WorldLoadOptions`, all optional):
 - `world.backend() → "webgpu" | "cpu"`: returns the active backend.
 - `world.free()`: releases wasm and GPU buffers.
 
+### `FoloOmni` (unified Vision + World models)
+
+Runs unified FOLO-Omni Vision + World models (`folo-omni-*`, `folo.task = "omni"`) directly in the browser on WebGPU
+(with optional `f16` weights and batched `folo_gpu::download_many_async` readbacks) or WASM SIMD128 CPU — combining
+single-frame object detection, autoregressive world rollouts with zero-re-encode `FuturePyramid` anticipated detections,
+streaming temporal detection (`PredictiveFusionGate`), built-in Real vs Model shadow environments, bounded O(1)
+counterfactual branching, and Object-Aware Model Predictive Control (`OmniPlanner`). Supports both pixel-space
+`FoloOmniModel` and paired `WorldVae` + `LatentOmniModel` (`options.vaeBytes`) checkpoints.
+
+```js
+import init, { FoloOmni } from "/folo-wasm/folo_wasm.js";
+
+await init();
+const bytes = new Uint8Array(await (await fetch("./omni-arena-f16.folo")).arrayBuffer());
+const omni = await FoloOmni.load(bytes, {
+  backend: "auto",
+  precision: "auto",
+  solver: "euler",
+  denoiseSteps: 2,
+  seed: 42,
+  maxSnapshots: 64,
+});
+
+// Or load a latent-space omni model paired with a WorldVae (.folo with folo.task = "world-vae"):
+// const vaeBytes = new Uint8Array(await (await fetch("./world-vae-d4c4-f16.folo")).arrayBuffer());
+// const latentOmni = await FoloOmni.load(modelBytes, { vaeBytes, backend: "auto" });
+
+omni.backend();                                        // "webgpu" | "cpu"
+const info = omni.info();                              // arch, scale, classNames, supportsPlanning, ...
+
+// 1. Single-frame object detection (ImageData, { data, width, height }, or raw RGBA + width, height):
+const det = await omni.detect(imageData, undefined, undefined, { conf: 0.25, iou: 0.7, maxDet: 300 });
+
+// 2. Seed rollout & temporal engines from a built-in environment ("arena" | "breakout" | "drive") or RGBA pixels:
+const initOut = omni.resetEnv("arena", 42);            // { width, height, rgba, detections, anticipatedDetections, ... }
+// Or: const initImg = omni.resetRgba(imageData, undefined, undefined, 42);
+
+// 3. O(1) counterfactual branching + autoregressive rollout step (RGBA + shadow RGBA + anticipated boxes + reward/done):
+const snapId = omni.fork();
+const stepOut = await omni.step(1, { solver: "euler", denoiseSteps: 1, conf: 0.25, decodeAnticipated: true });
+ctx.putImageData(
+  new ImageData(new Uint8ClampedArray(stepOut.rgba.buffer, stepOut.rgba.byteOffset, stepOut.rgba.byteLength), stepOut.width, stepOut.height),
+  0,
+  0,
+);
+omni.restore(snapId);
+omni.dropSnapshot(snapId);
+
+// 4. Streaming temporal detection with optional previous action and PredictiveFusionGate toggle:
+const tempOut = await omni.detectNext(imageData, undefined, undefined, 1, {
+  conf: 0.25,
+  usePredictiveFusion: true,
+});
+
+// 5. Object-Aware MPC planning (requires `{ backend: "cpu" }` on wasm32; inspect `omni.info().supportsPlanning`):
+if (info.supportsPlanning) {
+  const { plan, step } = await omni.planAndStep({
+    strategy: "beam",
+    horizon: 3,
+    beamWidth: 2,
+    objectives: [
+      { kind: "neural_reward", weight: 1.0 },
+      { kind: "approach", actorClass: "player", targetClass: "goal", weight: 1.5 },
+      { kind: "avoid", actorClass: "player", hazardClass: "hazard", minDistNorm: 0.2, penalty: 2.0 },
+    ],
+  });
+  omni.resetPlanner();
+}
+
+omni.free();                                           // releases wasm memory and WebGPU buffers
+```
+
+#### `FoloOmni.load(bytes, options?) → Promise<FoloOmni>`
+`bytes` is a `Uint8Array` or `ArrayBuffer` holding a `folo.task = "omni"` `.folo` weights, checkpoint, or F16 export
+file (EMA weights are loaded automatically when present; non-omni `.folo` files and checkpoints with overflowing or
+oversized frame/context buffer dimensions reject cleanly before constructing CPU or GPU engines). For latent-space
+models (`latentSpace: true`), pass companion `folo.task = "world-vae"` bytes in `options.vaeBytes`; pixel-space models
+with unexpected `vaeBytes` or latent models without `vaeBytes` reject with an `Error`.
+
+Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
+
+| option | default | meaning |
+|---|---|---|
+| `backend` | `"auto"` | `"auto"`: probes WebGPU with a 1-step Euler rollout + async readback (preserving compiled `ForwardPlans`) and falls back to the CPU (`info().fallback` records why). `"webgpu"`: WebGPU or a rejected promise. `"cpu"`: always the CPU (required on `wasm32` if `planAndStep` will be called) |
+| `precision` | `"auto"` | `"auto"` or `"f32"`: runs in `f32`. `"f16"`: casts weights and tensors to `f16` on WebGPU when `shader-f16` is available (otherwise runs in `f32` and explains why in `info().precisionFallback`) |
+| `solver` | file's `default_solver` | default ODE integrator: `"euler"`, `"midpoint"`, or `"heun"` |
+| `denoiseSteps` | file's `default_denoise_steps` | default ODE denoising steps per transition (`>= 1`) |
+| `seed` | `0` | initial Philox RNG seed (non-negative integer) |
+| `vaeBytes` | omitted | optional `Uint8Array` / `ArrayBuffer` holding companion `folo.task = "world-vae"` weights for latent-space (`latentSpace: true`) omni models |
+| `maxSnapshots` | `64` | maximum live counterfactual snapshots retained before evicting the oldest handle (`1..=1024`) |
+
+#### Methods on `FoloOmni`
+- `omni.detect(image, width?, height?, options?) → Promise<FoloOmniDetectResult>`: runs single-frame object detection on
+  an `ImageData`, `{ data, width, height }`, or raw RGBA bytes with `width` and `height` (accepting `FoloDetectOptions`:
+  `conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`). On WebGPU, decodes on device and awaits one batched
+  `folo_gpu::download_many_async` readback without blocking the page thread. Resolves to
+  `{ width, height, boxes, timingMs, backend, device }` with `boxes` scaled back to caller image coordinates.
+- `omni.resetEnv(envName, seed?) → FoloOmniResetResult`: synchronously resets both the rollout engine and the streaming
+  temporal engine from a built-in pure-Rust environment (`"arena"`, `"breakout"`, or `"drive"`), retaining a shadow
+  environment for Real vs Model split-screen. Returns
+  `{ width, height, rgba, detections, anticipatedDetections, reward, doneProb, shadowEnv, timingMs }`.
+  **Note on `wasm32` WebGPU:** because synchronous JS methods cannot block on GPU→CPU readbacks in the browser,
+  `resetEnv` and `resetRgba` on `wasm32` WebGPU initialize the GPU rollout context and temporal prior state on device
+  and return empty `detections` / `anticipatedDetections` arrays and `null` `reward` / `doneProb`. Call the async
+  `detect(...)`, `detectNext(...)`, or `step(...)` methods for WebGPU detection and reward/done readbacks.
+- `omni.resetRgba(image, width?, height?, seed?) → FoloOmniResetResult`: synchronously resets both rollout and temporal
+  engines from an `ImageData`, `{ data, width, height }`, or raw RGBA bytes with `width` and `height`, resizing to the
+  model's `width × height` if needed, and clears any active shadow environment. Returned `detections` and
+  `anticipatedDetections` are in the `[0..width, 0..height]` coordinate space of the returned `rgba` frame (consistent
+  with `resetEnv`; empty on `wasm32` WebGPU synchronous reset as noted above).
+- `omni.step(action, options?) → Promise<FoloOmniStepResult>`: advances the autoregressive world model by one step with
+  a discrete index (`number`) or continuous vector (`number[]` or `Float32Array`) and optional `FoloOmniStepOptions`
+  (`{ solver?, denoiseSteps?, cfgScale?, conf?, iou?, maxDet?, decodeAnticipated? }`). On WebGPU, downloads the
+  predicted frame, optional reward/done scalars, and optional `FuturePyramid` head together in one
+  `folo_gpu::download_many_async` roundtrip. Resolves to
+  `{ step, width, height, rgba, shadowRgba, shadowReward, shadowDone, anticipatedDetections, reward, doneProb, done, stepMs }`.
+- `omni.detectNext(image, width?, height?, prevAction?, options?) → Promise<FoloOmniTemporalResult>`: processes the next
+  observed RGBA frame in the streaming temporal detector after `resetEnv` or `resetRgba`, with an optional `prevAction`
+  (`number | number[] | Float32Array | null`) and `FoloOmniTemporalOptions`
+  (`{ conf?, iou?, maxDet?, usePredictiveFusion?, solver?, denoiseSteps? }`; per-frame `solver`/`denoiseSteps` overrides
+  never persist to subsequent frames). On WebGPU, executes the encoder, neck, `PredictiveFusionGate`, and world prior on
+  device and downloads all outputs in one `folo_gpu::download_many_async` call. Resolves to
+  `{ frameIndex, width, height, detections, anticipatedDetections, reward, doneProb, usedPrior, timingMs }`.
+- `omni.planAndStep(options?) → Promise<FoloOmniPlanAndStepResult>`: runs Object-Aware MPC planning (`OmniPlanner`, also
+  callable as `OmniRuntime::plan` / `OmniRuntime::plan_and_step` in Rust) from the current rollout state and immediately
+  executes the selected action via `step`. Accepts `FoloOmniPlanOptions` (extending `WorldPlanOptions` with `objectives`,
+  `conf`, `iou`, `maxDet`). Each objective in `objectives` (`FoloOmniPlanObjective`, accepting camelCase or snake_case
+  field spellings) is one of:
+  - `{ kind: "neural_reward" | "neuralReward", weight? }`
+  - `{ kind: "approach", actorClass, targetClass, weight? }` (or `actor_class`, `target_class`)
+  - `{ kind: "avoid", actorClass, hazardClass, minDistNorm, penalty }` (or `actor_class`, `hazard_class`, `min_dist_norm`)
+  - `{ kind: "align_axis" | "alignAxis", actorClass, targetClass, axis: "x" | "y", weight? }` (or `actor_class`, `target_class`)
+  - `{ kind: "keep_visible" | "keepVisible", className, bonus }` (or `class_name`)
+  Resolves to `{ plan: WorldPlanResult, step: FoloOmniStepResult }`.
+  **Backend note:** both CPU and native GPU support `plan` / `planAndStep`. On `wasm32`, `OmniPlanner` currently
+  requires `{ backend: "cpu" }` because browser WebGPU does not allow synchronous batched head readback inside the
+  planner loop — inspect `omni.info().supportsPlanning` at runtime (`true` on CPU and native GPU, `false` on `wasm32`
+  WebGPU) and load with `{ backend: "cpu" }` when in-browser planning is needed.
+- `omni.resetPlanner() → void`: clears any cached MPC warm-start distribution (also cleared automatically by `resetEnv`,
+  `resetRgba`, and `restore`).
+- `omni.fork() → number`: takes an O(1) snapshot of the rollout state (and active shadow environment), returning a
+  handle bounded by `maxSnapshots` (evicting the oldest handle when full).
+- `omni.restore(id) → void`: restores a previously forked snapshot without consuming it.
+- `omni.dropSnapshot(id) → void`: releases a snapshot handle.
+- `omni.setSampleConfig(options) → void`: updates the default `solver`, `denoiseSteps`, and/or `cfgScale`.
+- `omni.info() → FoloOmniInfo`: returns `{ backend, device, adapter, fallback, precision, precisionFallback, arch, scale, width, height, numClasses, classNames, contextLen, memoryChannels, hasRewardDone, hasIouHead, hasO2o, latentSpace, objectPrior, predictiveFusion, actionSpace, params, simd128, threads, defaultSolver, defaultDenoiseSteps, shadowEnv, supportsPlanning }`.
+- `omni.backend() → "webgpu" | "cpu"`: returns the active backend.
+- `omni.free()`: releases wasm memory and WebGPU buffers (also implements `Symbol.dispose` via `wasm-bindgen`).
+
 ### Functions
 - `hasWebGpu()`: whether `navigator.gpu` exists. A `true` does not guarantee a usable device; `auto` checks that.
 - `version()`: the crate version.
@@ -286,7 +436,10 @@ Options (`WorldLoadOptions`, all optional):
 `FoloTrackState`, `FoloTrackedBox`, `FoloTrackerInfo`, `FoloWorld`, `WorldOdeSolver`, `WorldPrecisionChoice`,
 `WorldPrecision`, `WorldActionSpace`, `WorldLoadOptions`, `WorldStepOptions`, `WorldInfo`, `WorldStepJsResult`,
 `WorldPlanStrategy`, `WorldNoiseMode`, `WorldActionValue`, `WorldPlanOptions`, `WorldPlanResult`,
-`WorldPlanAndStepJsResult`). wasm-bindgen's class declaration uses `Symbol.dispose`, so a strict type check of
+`WorldPlanAndStepJsResult`, `FoloOmni`, `FoloOmniLoadOptions`, `FoloOmniInfo`, `FoloOmniDetectResult`,
+`FoloOmniResetResult`, `FoloOmniStepOptions`, `FoloOmniStepResult`, `FoloOmniTemporalOptions`,
+`FoloOmniTemporalResult`, `FoloOmniPlanObjective`, `FoloOmniPlanOptions`, `FoloOmniPlanAndStepResult`).
+wasm-bindgen's class declaration uses `Symbol.dispose`, so a strict type check of
 it needs the `esnext.disposable` lib (or `skipLibCheck`, as Studio has). `crates/folo-wasm/demo/api-check.ts`
 exercises the documented calls; CI runs `tsc -p crates/folo-wasm/demo/tsconfig.json` on it.
 
@@ -296,11 +449,11 @@ the model's bytes once (from the page's own storage, an upload, or a URL the app
 and reuse it per image: loading parses and fuses the model and, on WebGPU, compiles pipelines.
 
 ## How it works
-- **Same engine.** folo-core, folo-nn, folo-vision and folo-gpu compile for `wasm32-unknown-unknown` with no forked
+- **Same engine.** folo-core, folo-nn, folo-vision, folo-world, folo-omni, and folo-gpu compile for `wasm32-unknown-unknown` with no forked
   code paths in the math. `folo-wasm` drives `folo_vision::Predictor`'s steps (`prepare` → `forward_detector` → decode →
-  `finish`) for both `folo-*` (v1) and `folo2-*` (v2-Iso, including `o2o` and `iou_head` score fusion), SAHI tiling (`folo_vision::tile`), TTA (`folo_vision::tta`), and ByteTrack multi-object tracking (`folo_vision::ByteTracker`); `crates/folo-wasm/src/detector/` and `crates/folo-wasm/src/tracker/` have
+  `finish`) for both `folo-*` (v1) and `folo2-*` (v2-Iso, including `o2o` and `iou_head` score fusion), SAHI tiling (`folo_vision::tile`), TTA (`folo_vision::tta`), ByteTrack multi-object tracking (`folo_vision::ByteTracker`), `folo_world::RolloutEngine` / `WorldPlanner`, and `folo_omni::OmniRolloutEngine` / `TemporalDetectEngine` / `OmniPlanner`; `crates/folo-wasm/src/detector/`, `crates/folo-wasm/src/tracker/`, `crates/folo-wasm/src/world/`, and `crates/folo-wasm/src/omni/` have
   no wasm-bindgen types and are tested natively (`cargo test -p folo-wasm`: identical boxes to `Predictor` on the
-  CPU for single-pass, tiled, and TTA across both `folo` and `folo2`, the GPU paths against the CPU/native GPU `Predictor`, and `Tracker` against `ByteTracker`).
+  CPU for single-pass, tiled, and TTA across both `folo` and `folo2`, the GPU paths against the CPU/native GPU `Predictor`, `Tracker` against `ByteTracker`, and `WorldRuntime` / `OmniRuntime` CPU and WebGPU parity).
 - **WebGPU.** The browser creates adapters and devices asynchronously and never lets the page's thread block, so
   folo-gpu has async entry points used on every target: `GpuContext::new_async` / `shared_async`,
   `folo_gpu::init_async()`, `folo_gpu::download_async(ctx, tensor)`, and `folo_gpu::download_many_async(ctx, tensors)` (readbacks that resolve when WebGPU has

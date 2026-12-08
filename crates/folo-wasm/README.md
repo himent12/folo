@@ -1,21 +1,23 @@
 # folo-wasm
 
-folo-wasm runs FOLO detectors, ByteTrack multi-object tracking, and interactive world models in the browser:
-wasm-bindgen bindings over folo-vision's predictor, `ByteTracker`, and folo-world's `RolloutEngine`, on WebGPU
-(folo-gpu) or on the wasm CPU backend (folo-core, SIMD128). It loads a `.folo` file from bytes (detection results have
-the shape of `POST /api/predict` in [API.md](../../docs/API.md); world rollouts return tight RGBA `Uint8Array` frames
-ready for HTML5 `<canvas>` `ImageData`). It depends on folo-api, folo-core, folo-data, folo-gpu, folo-nn,
-folo-vision, and folo-world; no crate depends on it (`publish = false`). It builds as a `cdylib` for the
-browser and as an `rlib`, so the workspace's native tests can use it. FOLO Studio loads the built module from
-`folo-wasm/folo_wasm.js` under its base URL (`web/src/lib/inference/browser.ts`). [WASM.md](../../docs/WASM.md)
-documents the JS API, how it works and its performance.
+folo-wasm runs FOLO detectors, ByteTrack multi-object tracking, interactive world models, and unified FOLO-Omni
+Vision + World models in the browser: wasm-bindgen bindings over folo-vision's predictor, `ByteTracker`,
+folo-world's `RolloutEngine`, and folo-omni's `OmniRolloutEngine` / `TemporalDetectEngine` / `OmniPlanner`, on
+WebGPU (folo-gpu) or on the wasm CPU backend (folo-core, SIMD128). It loads a `.folo` file from bytes (detection
+results have the shape of `POST /api/predict` in [API.md](../../docs/API.md); world and omni rollouts return tight
+RGBA `Uint8Array` frames ready for HTML5 `<canvas>` `ImageData`). It depends on folo-api, folo-core, folo-data,
+folo-gpu, folo-nn, folo-omni, folo-vision, and folo-world; no crate depends on it (`publish = false`). It builds as
+a `cdylib` for the browser and as an `rlib`, so the workspace's native tests can use it. FOLO Studio loads the built
+module from `folo-wasm/folo_wasm.js` under its base URL (`web/src/lib/inference/browser.ts`).
+[WASM.md](../../docs/WASM.md) documents the JS API, how it works and its performance.
 
 ## Where things are
 
 | Path | What it holds |
 |---|---|
-| `src/lib.rs` | The JS API: `FoloDetector` (`load`, `detect`, `detectTiled`, `detectTta`, `info`, `backend`), `FoloTracker` (`new`, `update`, `reset`, `config`, `info`), `FoloWorld` re-export, `hasWebGpu`, `version`, pooled RGBA input copies, the panic hook, and the hand-written TypeScript declarations (`TS_TYPES`) |
+| `src/lib.rs` | The JS API: `FoloDetector` (`load`, `detect`, `detectTiled`, `detectTta`, `info`, `backend`), `FoloTracker` (`new`, `update`, `reset`, `config`, `info`), `FoloWorld` and `FoloOmni` re-exports, `hasWebGpu`, `version`, pooled RGBA input copies, the panic hook, and the hand-written TypeScript declarations (`TS_TYPES`) |
 | `src/world_js.rs` | `FoloWorld` wasm-bindgen JS wrapper (`load`, `loadWithVae`, `resetRgba`, `resetEnv`, `step`, `plan`, `planAndStep`, `resetPlanner`, `fork`, `restore`, `dropSnapshot`, `setSampleConfig`, `info`, `backend`) with strict JS argument parsing, optional `options.vaeBytes`, and zero-JSON `Uint8Array` RGBA step result packing |
+| `src/omni_js.rs` | `FoloOmni` wasm-bindgen JS wrapper (`load`, `info`, `backend`, `detect`, `resetEnv`, `resetRgba`, `step`, `detectNext`, `fork`, `restore`, `dropSnapshot`, `planAndStep`, `resetPlanner`, `setSampleConfig`) with strict JS argument validation, optional `options.vaeBytes`, and zero-JSON `Uint8Array` RGBA packing |
 | `src/js_util.rs` | Safe catching `Reflect` traversal, strict `f64`-range option validation (for detector, tracker, and world options), box array parsing, and detached-buffer-safe typed-array copies |
 | `src/detector/mod.rs` | `Detector`: the logic behind `FoloDetector` for both `folo-*` (v1) and `folo2-*` (v2-Iso, including `o2o`, `iou_head`, and `folo.quant` CPU int8 checkpoints), free of wasm-bindgen types; batched candidate-compacted async GPU readback with typed OOM/limit chunk-splitting, async `iou_head` score fusion, reusable RGBA/RGB scratch buffers, and direct CPU path |
 | `src/detector/options.rs` | `Backend`, `BackendChoice`, `Precision`, `LoadOptions`, `DetectOptions` (`perClassConf`, `confInclusive`), `TileDetectOptions`, `TtaDetectOptions`, `DetectorInfo`, `DetectResult`, and strict option/key validators |
@@ -27,13 +29,17 @@ documents the JS API, how it works and its performance.
 | `src/world/load.rs` | Byte loading for pixel-space (`load`) and paired `WorldVae` latent-space (`load_with_vae`) `.folo` models, WebGPU/CPU selection with 1-step Euler probe, and optional `f16` WebGPU weights |
 | `src/world/step.rs` | Interactive rollout stepping (`step_discrete`, `step_continuous`), step transaction guards, async frame/reward/done readback (`download_async` / `download_many_async`), planar `[-1, 1]` → RGBA packing, and built-in `arena`/`breakout`/`drive` shadow-env sync |
 | `src/world/options.rs`, `src/world/tests.rs` | `WorldPrecisionChoice`, `WorldPrecision`, `WorldLoadOptions`, `WorldStepOptions`, `WorldInfo` (`width`, `height`, `latentSpace`, `memoryChannels`), `WorldStepOutput`, `WorldPlanStrategy`, `WorldNoiseMode`, `WorldPlanOptions`, `WorldActionValue`, `WorldPlanResult`, `WorldPlanAndStepOutput`, and pure-Rust unit tests |
+| `src/omni/mod.rs`, `src/omni/engine.rs` | `OmniRuntime` lifecycle, resets (`reset_env`, `reset_rgba`), shadow environment sync, bounded O(1) counterfactual snapshot table (`MAX_OMNI_SNAPSHOTS = 64`), `SharedOmniModel<M>` zero-copy weight sharing, and `OmniEngine` / `CachedOmniPlanner` dispatch across pixel-space (`FoloOmniModel`) and VAE latent-space (`LatentOmniModel`) models |
+| `src/omni/load.rs`, `src/omni/options.rs` | Byte loading for `folo.task = "omni"` (and optional `options.vaeBytes` `WorldVae` pairing) with checked checkpoint buffer-size guards, 1-step Euler WebGPU probe preserving `ForwardPlans`, and optional `f16` weights; `OmniLoadOptions`, `OmniInfo` (including `supportsPlanning`), `OmniDetectOutput`, `OmniResetOutput`, `OmniStepOptions`, `OmniStepOutput`, `OmniTemporalOptions`, `OmniTemporalOutput`, `OmniPlanOptions`, `OmniPlanAndStepOutput` |
+| `src/omni/step.rs`, `src/omni/temporal.rs`, `src/omni/planner.rs` | Non-blocking WebGPU `folo_gpu::download_many_async` single-frame `detect_rgba` and autoregressive `step_async` (`step.rs`: RGBA + shadow RGBA + `FuturePyramid` anticipated detections + reward/done); streaming temporal `detect_next_rgba` and GPU-resident `GpuTemporalState` (`temporal.rs`, with `use_predictive_fusion` toggle); Object-Aware MPC `plan` / `plan_and_step` (`planner.rs`: runs on CPU and native GPU; on `wasm32` requires `{ backend: "cpu" }`) |
 | `src/simd/mod.rs`, `src/simd/wasm_simd.rs` | WASM SIMD128 (and portable fallback) RGBA→RGB stripping, box-prefilter downsampling, 2×4-unrolled direct RGBA→planar-`f32` letterbox preprocessing with reusable `RgbaScratch`, RGBA tile cropping, and 4-pixel-per-op RGBA horizontal flipping |
 | `tests/detector/` | Native detector parity tests (`main.rs`, `thresholds.rs`, `int8.rs`): `folo-*` (v1) and `folo2-*` (v2-Iso, `o2m` / `o2m + iou_head` / `o2o`) single-pass, tiled, and TTA CPU & GPU paths against `folo_vision::Predictor`, per-class confidence thresholds (`perClassConf`) & inclusive threshold parity (`confInclusive`), quantized int8 `.folo` loading & CPU parity across `folo-*` and `folo2-*` (`o2m`, `iou_head`, `o2o`) with `perClassConf` / `confInclusive` across single-pass, tiled, and TTA, invalid parameter rejection, JSON shape, and options parsing |
 | `tests/tracker.rs` | Native tracker integration tests: ByteTrack parity with `folo_vision::ByteTracker`, multi-frame ID persistence, stage-2 low-confidence occlusion recovery, coasting/retirement, `min_hits`, `class_aware`, `reset()`, end-to-end `folo2` → `Tracker`, and invalid config rejection |
 | `tests/world.rs`, `tests/world_planner.rs` | Native world-model integration tests: pixel-space & VAE latent-space (`load_with_vae`) CPU & WebGPU loading from `.folo` bytes, bit-exact RGBA / reward / done parity against native `RolloutEngine` (discrete & continuous, Euler/Midpoint/Heun + CFG, recurrent `SpatialMemoryCell`, rectangular `WxH`), `reset_rgba` & `reset_env` (`arena` / `breakout` / `drive`) shadow-env parity, O(1) `fork` / `restore` / `drop_snapshot` + snapshot cap eviction, `f16` precision option, MPC `plan` / `plan_and_step` parity across CPU & WebGPU (`Exhaustive`, `Beam`, `Cem`, `Mppi`), and invalid option/file/VAE-mismatch rejection |
+| `tests/omni.rs` | Native FOLO-Omni integration tests: pixel-space & paired `WorldVae` latent-space CPU & WebGPU loading (including F16 exported weights & malformed/mismatched byte rejection), `detect_rgba` parity & resizing, `reset_env` / `reset_rgba` + `step_async` (RGBA + shadow RGBA + anticipated detections + reward/done) + O(1) `fork_snapshot` / `restore_snapshot` determinism & bounded eviction, `detect_next_rgba` streaming temporal detection (`use_predictive_fusion: true/false`), and `plan_and_step` across all `OmniPlanObjective` variants |
 | `demo/index.html` | A standalone page: pick a model and an image, pick the backend, detect, benchmark |
 | `demo/test.mjs` | End-to-end check in headless Chrome (Playwright): each backend, latency, boxes against `folo predict --json` |
-| `demo/api-check.ts`, `demo/tsconfig.json` | Type-checks the documented JS API (`FoloDetector`, `FoloTracker`, `FoloWorld`) against the generated declarations |
+| `demo/api-check.ts`, `demo/tsconfig.json` | Type-checks the documented JS API (`FoloDetector`, `FoloTracker`, `FoloWorld`, `FoloOmni`) against the generated declarations |
 
 ## Building
 
@@ -83,5 +89,6 @@ it, and a Chrome. No test is `#[ignore]`d.
 - [ARCHITECTURE.md](../../docs/ARCHITECTURE.md): how the crates fit together, and where to make a change.
 - [WASM.md](../../docs/WASM.md): building, the JS API, how it works, performance, the demo and its limits.
 - Neighbours: [folo-vision](../folo-vision/README.md) (the predictor it wraps), [folo-world](../folo-world/README.md)
-  (the world-model rollout engine it wraps), [folo-gpu](../folo-gpu/README.md)
-  (WebGPU through wgpu), [folo-core](../folo-core/README.md) (the CPU kernels).
+  (the world-model rollout engine it wraps), [folo-omni](../folo-omni/README.md) (the unified Vision + World engine it
+  wraps), [folo-gpu](../folo-gpu/README.md) (WebGPU through wgpu), [folo-core](../folo-core/README.md) (the CPU
+  kernels).
