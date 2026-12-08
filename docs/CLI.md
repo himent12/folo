@@ -326,10 +326,14 @@ while the server runs lists at once; the server reads the same cache (`$FOLO_WEI
 | `folo-n-coco-v3-f16` | `weights-v4` | the same, fused and cast to f16 (`folo export`): inference only |
 | `folo-n-coco-v4` | `weights-v5` | folo-n from scratch on COCO train2017, 64 epochs, the second half distilled from the frozen `folo-s-coco` (EMA, f32, unfused): fine-tune or predict. val2017 AP 0.356. examples/coco/README.md, v4 |
 | `folo-n-coco-v4-f16` | `weights-v5` | the same, fused and cast to f16 (`folo export`): inference only |
-| `folo-n-coco-v5` | `weights-v6` | `folo-n-coco-v4` continued for 64 epochs on COCO train2017 with the frozen `folo-s-coco` teacher, 128 in all (EMA, f32, unfused): fine-tune or predict. val2017 AP 0.370, the best folo-n weights. examples/coco/README.md, v5 |
+| `folo-n-coco-v5` | `weights-v6` | `folo-n-coco-v4` continued for 64 epochs on COCO train2017 with the frozen `folo-s-coco` teacher, 128 in all (EMA, f32, unfused): fine-tune or predict. val2017 AP 0.370. examples/coco/README.md, v5 |
 | `folo-n-coco-v5-f16` | `weights-v6` | the same, fused and cast to f16 (`folo export`): inference only |
+| `folo-n-coco-v6` | `weights-v7` | `folo-n-coco-v5` continued for 80 epochs on COCO train2017 with BCKD + GT-verified DFL distillation and PR #988 defaults (EMA, f32, unfused): fine-tune or predict. val2017 AP 0.383 (0.392 SEBF+DFL-CGR-DIoU), the best folo-n weights. examples/coco/README.md, v6 |
+| `folo-n-coco-v6-f16` | `weights-v7` | the same, fused and cast to f16 (`folo export`): inference only |
+| `folo2-s-plus-coco` | `weights-v7` | `folo2-s` plus (`v2_plus=true`, 8.11 M fused params) trained from scratch on COCO train2017 for 140 epochs (EMA, f32, unfused): fine-tune or predict. val2017 AP 0.430 (0.438 SEBF+DFL-CGR-DIoU), the best small weights. examples/coco/README.md, folo2-s plus |
+| `folo2-s-plus-coco-f16` | `weights-v7` | the same, RepConv + BatchNorm fused (8.11 M params) and cast to f16 (`folo export`): inference only |
 
-`weights-v1` to `weights-v6` are published releases. `folo weights pull` downloads their files over plain
+`weights-v1` to `weights-v7` are published releases. `folo weights pull` downloads their files over plain
 HTTPS: no `gh`, no account, nothing but the `folo` binary. Transient download failures (HTTP `408`/`429`/`5xx`,
 retryable transport/IO errors, or a cut body) retry up to 3 times (4 attempts total) with exponential backoff (starting
 at `500 ms`, capped at `10 s`, honoring numeric and RFC 9110 HTTP-date `Retry-After` headers). Only when HTTPS is

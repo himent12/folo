@@ -60,26 +60,26 @@ const figures = {
   accuracy: (t) => dashboardFigure({
     title: 'Accuracy: FOLO vs Ultralytics YOLO26',
     subtitle: 'AP@[.5:.95] (pycocotools) · higher is better · 0–1 shared scale · whiskers show 3-seed min–max',
-    desc: `Two-panel chart of AP on one shared 0 to 1 scale. COCO val2017 (not like for like): ${fmtList(data.accuracy.coco.rows)}. Fine-tuned on four small datasets (folo-n vs yolo26n, 3-seed mean): ${data.accuracy.finetune.rows.map((r) => `${r.label} ${r.text[0]} vs ${r.text[1]} (${r.verdict})`).join(', ')}.`,
+    desc: `Two-panel chart of AP on one shared 0 to 1 scale. COCO val2017 (not like for like): ${fmtList(data.accuracy.coco.rows)}. Fine-tuned on four small datasets (folo-s vs yolo26s, 3-seed mean): ${data.accuracy.finetune.rows.map((r) => `${r.label} ${r.text[0]} vs ${r.text[1]} (${r.verdict})`).join(', ')}.`,
     series: [{ label: 'FOLO', colour: 'series0', strong: true }, { label: 'Ultralytics YOLO26', colour: 'reference' }],
     grid: [[
       {
         title: 'COCO val2017', hint: 'not like for like', flex: 1, labelW: 118, pillW: 56, sharedMax: 1.0,
-        note: 'FOLO trained on COCO alone from scratch (128 / 56 ep). YOLO26 pretrained on Objects365 and trained longer.',
+        note: 'FOLO trained on COCO alone (208 / 140 ep; folo2-s+ is 8.1M fused, 15% < 26s). YOLO26 uses Objects365.',
         groups: [{ rows: data.accuracy.coco.rows.map((row, i) => ({
-          ...row, label: i === 0 ? 'folo-n v5 vs 26n' : 'folo-s vs 26s', detail: i === 0 ? '128 ep, distilled' : '56 ep, scratch', badge: row.delta, badgeTone: 'muted',
+          ...row, label: i === 0 ? 'folo-n v6 vs 26n' : 'folo2-s+ vs 26s', detail: i === 0 ? '208 ep, BCKD' : '140 ep, scratch', badge: row.delta, badgeTone: 'muted',
         })) }],
       },
       {
-        title: 'Fine-tuned on small datasets', hint: 'folo-n vs yolo26n · 3 seeds', flex: 1, labelW: 118, pillW: 56, sharedMax: 1.0,
-        note: '100 epochs from own COCO weights (folo-n-coco-v2), one pycocotools scorer.',
+        title: 'Fine-tuned on small datasets', hint: 'folo-s vs yolo26s · 3 seeds', flex: 1, labelW: 118, pillW: 56, sharedMax: 1.0,
+        note: '100 epochs out-of-the-box unified defaults, one pycocotools scorer (folo2-s+ also sweeps 4/4).',
         groups: [{ rows: data.accuracy.finetune.rows.map((row) => ({
           ...row, label: row.label.replace(' (BCCD)', '').replace(' (MRI)', ''), detail: row.detail.replace(' training images', ' train imgs'),
-          badge: row.verdict === 'level' ? 'level' : row.delta, badgeTone: row.verdict === 'level' ? 'neutral' : 'warn',
+          badge: row.verdict === 'level' ? 'level' : row.delta, badgeTone: row.verdict === 'ahead' ? 'accent' : row.verdict === 'level' ? 'neutral' : 'warn',
         })) }],
       },
     ]],
-    footer: ['"level": inside 3-seed spread or saturated (Signatures). Opt-in SEBF + DFL-CGR (--iou 0.78 --max-det 1000) adds +0.0065–0.0076 AP on COCO; full tables in docs/BENCHMARKS.md.'],
+    footer: ['Opt-in SEBF + DFL-CGR-DIoU (--iou 0.78 --max-det 1000) lifts COCO AP to 0.392 (folo-n v6) and 0.438 (folo2-s+); full tables in docs/BENCHMARKS.md.'],
   }, t),
 
   'speed-by-size': (t) => barsFigure({
