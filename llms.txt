@@ -50,7 +50,7 @@ Fastest path for an agent:
   the prompts train_on_folder, label_folder and diagnose_run, and the errors: `isError` results whose text is
   `{code, message, hint}`
 - [CLI](docs/CLI.md): every `folo` command (serve, describe, doctor, train, stop, val, predict, export, quantize,
-  bench, dataset synth|stats|check|convert|split|merge|filter, weights, cloud, label, world, mcp), its flags and its --json records, plus the
+  bench, dataset synth|stats|check|convert|split|merge|filter, weights, cloud, label, world, omni, mcp), its flags and its --json records, plus the
   error and exit-code conventions
 
 ## Reference

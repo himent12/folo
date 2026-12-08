@@ -90,7 +90,7 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
   - `"model"`: complete `OmniModelConfig` (`scale`, `image_size`, `num_classes`, optional `class_names`, `context_len`,
     `action`, optional `memory_channels`, `predict_reward_done`, `reg_max`, `iou_head`, optional `o2o_head`,
     `object_prior`, `predictive_fusion`, optional `latent_channels` / `latent_space` / `latent_downsample`,
-    `max_context_noise`, `max_grid_hw`).
+    `max_context_noise`, `max_grid_hw`, `grad_checkpoint`).
   - `"default_solver"` (`OdeSolver`), `"default_denoise_steps"` (`>= 1`, default `4`), and optional `"action_space"`
     (validated against `model.action`).
 - `folo.omni.best_from_val` *(checkpoint only)*: `"true"` or `"false"`, recording whether `folo.best.fitness` came from

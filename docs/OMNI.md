@@ -1,7 +1,8 @@
 # FOLO-Omni: Unified Vision + World Models (`folo-omni`)
 
 **FOLO-Omni** (`crates/folo-omni/`) unifies real-time object detection and action-conditioned Rectified Flow world
-modeling inside a single, pure **GroupNorm + SiLU** Rust and WGSL engine (`FoloOmniModel` & `LatentOmniModel`).
+modeling inside a single, pure-**GroupNorm** Rust and WGSL engine (`FoloOmniModel` & `LatentOmniModel`, using SiLU in
+perception and GELU in the AdaGN dynamics residual blocks).
 Instead of running a separate vision detector and world simulator with duplicate backbones and pixel-level handoffs,
 FOLO-Omni shares one perception pyramid across both tasks and couples them through two learned, zero-initialised
 bridges:
@@ -11,13 +12,16 @@ bridges:
   rollout fidelity and object persistence while preserving exact step-0 Rectified Flow identities.
 - **World → Vision (`FuturePyramidAdapter` + `PredictiveFusionGate`):** projects imagined future physics from the
   dynamics bottleneck straight into a 3-scale `FuturePyramid` (`{f3, f4, f5}`) that drives both **zero-pixel-re-encode
-  anticipatory future detection** (`h = 1..16` steps ahead) and **streaming temporal occlusion/stress recovery**, while
-  feeding an **Object-Aware GPU MPC Planner** (`OmniPlanner`) that plans over imagined detections without decoding a
-  single pixel.
+  anticipatory box decoding** (measured across `h = 1..16` steps ahead) and **streaming temporal occlusion/stress
+  recovery**, while feeding an **Object-Aware GPU MPC Planner** (`OmniPlanner`) that scores imagined detections directly
+  from `FuturePyramid` without decoding future pixels for the box head.
 
 All inference, rollout, temporal detection, batched counterfactual evaluation, Object-Aware MPC planning, and byte-level
-`.folo` container loading compile cleanly to `wasm32-unknown-unknown` for WebGPU and WASM SIMD128 execution in the
-browser ([WASM.md](WASM.md#foloomni-unified-vision--world-models)).
+`.folo` container loading compile cleanly to `wasm32-unknown-unknown`. In the browser
+([WASM.md](WASM.md#foloomni-unified-vision--world-models)), single-frame detection, autoregressive rollout, and
+streaming `detectNext` run on **WebGPU** (async readback) or **WASM SIMD128 CPU**, while `planAndStep` (and native
+synchronous batched detection decoding / `TemporalDetectEngine::anticipate`) currently require `{ backend: "cpu" }` on
+`wasm32` (both CPU and native GPU support the full planner and batched stack).
 
 ## Architecture (`FoloOmniModel` & `LatentOmniModel`)
 
@@ -29,7 +33,7 @@ flowchart LR
     Gate --> Head["OmniDetectHead (HeadOutputV2, iou_head, PeakSuppress O2O)"]
 
     Neck --> Ctx["OmniPerceptionContext (n3..n5, s3..s5, delta_n3, scene_vec)"]
-    Head --> Ctx
+    Neck -->|"Raw-Neck Saliency (cls_maps)"| Ctx
     Ctx --> Prior["ObjectPriorInjector (Vision -> World, Zero-init)"]
 
     Noisy["x_t, Context Ring, Action, t, tau"] --> Dyn["OmniDynamicsCore (4-level AdaGN + 2D-RoPE UNet + SpatialMemoryCell)"]
@@ -42,7 +46,7 @@ flowchart LR
     FPA -->|"Causal t=0, z0=0 Physics Prior"| Gate
 
     Vel --> Rollout["OmniRolloutEngine (ForwardPlans + prev_n3 Cache)"]
-    Gate --> Temporal["TemporalDetectEngine (Streaming Fusion + O(1) Anticipate)"]
+    Gate --> Temporal["TemporalDetectEngine (Streaming Fusion + O(1) Fork Anticipate)"]
     Dyn --> Batched["BatchedOmniRolloutEngine (B-Branch Parallel GPU Rollouts)"]
     Batched --> Planner["OmniPlanner (Exhaustive / Beam / CEM / MPPI)"]
     FPA --> Planner
@@ -138,7 +142,7 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
   `folo.fused` unset since `FoloOmniModel` has zero BatchNorm layers). `write_omni_weights_to_bytes` and
   `load_omni_weights_from_bytes` are 100% `wasm32`-clean; native checkpoints (`weights/last.folo`) additionally record
   `folo.omni.best_from_val` (`"true"` / `"false"`) alongside standard `folo.train`, `folo.optim`, `folo.sched`,
-  `folo.ema`, `folo.rng`, `folo.epoch`, `folo.best`, and optional `folo.amp`.
+  optional `folo.ema` (when `use_ema = true`), `folo.rng`, `folo.epoch`, `folo.best`, and optional `folo.amp`.
 
 ## Bidirectional training objective & `OmniTrainer`
 
@@ -153,7 +157,7 @@ zero duplicate encoder/neck passes:
    spatial-gradient edge MSE (`0.20`) weighted by a per-batch mean-normalized importance map
    `W(y, x) = (1 + lambda_obj * M(y, x)) / mean(1 + lambda_obj * M)` (`obj_flow_weight = 2.0`,
    `obj_mask_feather_px = 2.0`) built from combined `t` and `t + 1` ground-truth boxes — or from detached P3 class
-   saliency (`build_pseudo_saliency_weight_map(&s3.detach())`) when training self-supervised on unlabeled episodes.
+   saliency (`build_pseudo_saliency_weight_map(&s3.detach(), [h, w], obj_flow_weight)`) when training self-supervised on unlabeled episodes.
 2. **Single-pass shared perception detection (`det_loss_weight = 0.12`, `iou_loss_weight = 0.25`):** extracts
    `OmniPerceptionContext` and `HeadOutputV2` in one encoder+neck pass and applies FOLO's detection losses configured by
    default with `eps_free` TAL (`tal.eps_free = true`, `tal.nwd_weight = 0.5`), **`R-PIoU`** box regression
@@ -164,9 +168,10 @@ zero duplicate encoder/neck passes:
    `decode_future_head(future_pyramid)` on the `t <= 0.5` subset against `t + 1` ground-truth boxes.
 4. **Zero-leakage causal `TemporalOcclusionTraining` (`temporal_corrupt_prob = 0.50`, `temporal_det_weight = 0.05`):**
    computes a strictly causal detached **`t = 0, z0 = 0`** `FuturePyramid` (never using `x_t` with `t > 0`, guaranteeing
-   zero `x1` leakage and exact train/inference parity with `TemporalDetectEngine`), applies entity-targeted true `-1.0`
-   black occlusions, noise, or low-light dimming (`corrupt_target_frames_with_boxes_in_space`), and supervises
-   `forward_vision_with_prior` through `PredictiveFusionGate`.
+   zero `x1` leakage and sharing the deterministic known-action prior policy used by `TemporalDetectEngine`; unknown-action
+   calls use the active `SampleConfig`), applies entity-targeted occlusions (`-1.0` black or `0.0` gray fills in pixel
+   space; `0.0` in VAE latent space), Gaussian noise, or low-light dimming (`corrupt_target_frames_with_boxes_in_space`),
+   and supervises `forward_vision_with_prior` through `PredictiveFusionGate`.
 5. **Optional Shortcut distillation & auxiliary reward/done:** supports two-half-step detached Rectified Flow shortcut
    self-consistency distillation (`shortcut_consistency_weight`, `shortcut_dt = 0.25`, `shortcut_batch_fraction = 0.25`)
    and low-`t`-weighted (`(1 - t)`) symlog reward MSE (`0.12`) plus 2-class terminal done cross-entropy (`0.05`).
@@ -190,8 +195,10 @@ Training recipe highlights:
   `SpatialMemoryCell`, single-step and BPTT Self-Forcing (`self_forcing_prob = 0.2`, `self_forcing_steps`,
   `self_forcing_ramp_epochs`), Diffusion Forcing per-context-frame noise (`context_noise_std`), `terminal_oversample`
   (default `4`), and `cache_ram` (`WorldRamCache`).
-- **Resuming & weight transfer:** writes `weights/last.folo` (bit-exact CPU resume for `AdamW` and `MuSgd`) and
-  `weights/best.folo` (EMA weights). `transfer_from_world_or_vision(model, path)` atomically stages and transfers
+- **Resuming & weight transfer:** writes `weights/last.folo` (bit-exact CPU resume on epoch-boundary checkpoints for
+  `AdamW` and `MuSgd`; mid-epoch CLI `--steps` stops preserve exact model/optimizer/EMA/step state and start the next
+  epoch shuffle cleanly) and `weights/best.folo` (EMA weights when `use_ema = true`, else live weights).
+  `transfer_from_world_or_vision(model, path)` atomically stages and transfers
   shape-compatible weights from standalone `folo-world` (`FlowWorldModel` / `LatentFlowWorldModel` into `dynamics.*`)
   or existing `folo-omni` checkpoints (preferring `ema.*`) with zero partial mutation on failure.
 
@@ -208,9 +215,11 @@ re-encoding.
 
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
 Streams live frames through `FoloOmniModel` or `LatentOmniModel`, maintaining a fast 1-step deterministic
-(`t = 0, z0 = 0`) action-conditioned world prior fused via `PredictiveFusionGate`. Exposes `set_predictive_fusion(bool)`
-for clean A/B benchmarking on identical streams, plus O(1)-forked multi-step `anticipate(&actions)` returning
-`Vec<AnticipatedStep>` (anticipated boxes, rewards, and termination probabilities) without mutating live stream state.
+(`t = 0, z0 = 0`) action-conditioned world prior fused via `PredictiveFusionGate`. Exposes
+`set_use_predictive_fusion(bool)` (and builder `with_predictive_fusion(bool)`) for clean A/B benchmarking on identical
+streams, plus O(1)-forked multi-step `anticipate(&actions)` (one rollout step per supplied action) returning
+`Vec<AnticipatedStep>` (anticipated boxes decoded directly from `FuturePyramid`, rewards, and termination probabilities)
+without mutating live stream state.
 
 ### `BatchedOmniRolloutEngine` (parallel counterfactual branches)
 Evaluates `B` counterfactual action trajectories in a single batched GPU pass with `ForwardPlans::run_many`, Common
@@ -232,10 +241,10 @@ deterministically in `f64`:
 |---|---|---|
 | `NeuralReward { weight }` | `neural-reward[:weight]` | `weight * reward` from `OmniRewardDoneHead` (skips `decode_future_head` if no object objective is active) |
 | `Approach { actor_class, target_class, weight }` | `approach:<actor>:<target>[:weight]` | `weight * (1 - dist / sqrt(2))` between highest-score actor and nearest target in normalized `[0, 1]` centers |
-| `Avoid { actor_class, hazard_class, min_dist_norm, penalty }` | `avoid:<actor>:<target>[:weight\|<min_dist>:<penalty>]` | `-|penalty| * ((min_dist_norm - dist) / min_dist_norm)` for every hazard within `min_dist_norm` of the actor |
-| `AlignAxis { actor_class, target_class, axis, weight }` | `align-axis:<actor>:<target>:<x\|y>[:weight]` | `weight * (1 - |actor_coord - target_coord|)` along `x` or `y` |
+| `Avoid { actor_class, hazard_class, min_dist_norm, penalty }` | `avoid:<actor>:<target>[:weight\|<min_dist>:<penalty>]` | `-abs(penalty) * ((min_dist_norm - dist) / min_dist_norm)` for every hazard within `min_dist_norm` of the actor |
+| `AlignAxis { actor_class, target_class, axis, weight }` | `align-axis:<actor>:<target>:<x\|y>[:weight]` | `weight * (1 - abs(actor_coord - target_coord))` along `x` or `y` |
 | `KeepVisible { class_name, bonus }` | `keep-visible:<class>[:bonus]` | `+bonus` whenever at least one instance of `class_name` is detected |
-| *(planner survival penalty)* | `survive[:weight]` | CLI shorthand configuring `terminal_penalty` / survival weighting on predicted `done_prob` |
+| *(planner survival penalty)* | `survive[:weight]` | CLI shorthand adding `weight` (default `1.0`) to `terminal_penalty` on predicted `done_prob` |
 
 ## CLI quickstart (`folo omni`)
 
@@ -259,8 +268,8 @@ folo omni rollout --model ./runs/arena-omni/weights/best.folo --env arena --acti
 folo omni plan --model ./runs/arena-omni/weights/best.folo --env arena --strategy beam --horizon 4 \
   --objective approach:player:star:2.0 --objective avoid:player:obstacle:1.5
 
-# 6. Grade on the deterministic 6-axis folo-bench::omni suite
-folo omni bench --model ./runs/arena-omni/weights/best.folo --env arena --episodes 4 --horizon 8 --out ./omni-report.json
+# 6. Grade on the deterministic 6-axis folo-bench::omni suite (pass --mpc-episodes > 0 for Axis 6 closed-loop MPC)
+folo omni bench --model ./runs/arena-omni/weights/best.folo --env arena --episodes 4 --horizon 8 --mpc-episodes 4 --out ./omni-report.json
 
 # 7. Export unfused F16 inference weights (or pass --info to inspect metadata)
 folo omni export --model ./runs/arena-omni/weights/best.folo --dtype f16 --output ./arena-omni-f16.folo
@@ -351,7 +360,7 @@ cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both
 
 | Model | mAP@0.50 | mAP@0.50:0.95 | Precision | Recall | F1 | Latency (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`folo-omni-n` (fusion=ON)** | **0.9922** | **0.9699** | **0.9996** | **0.9862** | **0.9929** | **1.39** |
+| **`folo-omni-n`** | **0.9922** | **0.9699** | **0.9996** | **0.9862** | **0.9929** | **1.39** |
 | `folo2-n` (vision) | 0.9887 | 0.9637 | 0.9979 | 0.9833 | 0.9905 | 2.40 |
 | `folo-world-n` (world) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
@@ -397,7 +406,7 @@ cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both
 
 | Model | mAP@0.50 | mAP@0.50:0.95 | Precision | Recall | F1 | Latency (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`folo-omni-n` (fusion=ON)** | 0.9054 | **0.7139** | 0.9839 | 0.8969 | 0.9372 | 1.69 |
+| **`folo-omni-n`** | 0.9054 | **0.7139** | 0.9839 | 0.8969 | 0.9372 | 1.69 |
 | `folo2-n` (vision) | **0.9430** | 0.6022 | **0.9928** | **0.9401** | **0.9650** | **1.41** |
 | `folo-world-n` (world) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 

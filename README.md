@@ -23,10 +23,11 @@ CPU/WGSL GPU kernels, Studio, Desktop, browser WebGPU/Wasm, and first-class agen
   actions, device-resident steps; or run in-browser via WebGPU/Wasm), fork counterfactual futures in O(1), and grade on
   the 4-axis world benchmark suite.
 - **Unified Vision + World (`FOLO-Omni`).** Combine real-time object detection and action-conditioned Rectified Flow
-  dynamics in one pure GroupNorm + SiLU model (`folo-omni-n/s/m`), adding zero-pixel-re-encode anticipatory detection,
-  streaming temporal occlusion recovery (`+0.1283` mAP@0.50 on `arena`), and Object-Aware GPU MPC planning
-  (`OmniPlanner`: `+3.062` vs `+1.000` reward-only on `arena`, 100% survival on `breakout`), natively (`folo omni`) or
-  in the browser (`FoloOmni`; [docs/OMNI.md](docs/OMNI.md)).
+  dynamics in one pure-GroupNorm model (`folo-omni-n/s/m`, SiLU perception + GELU AdaGN dynamics), adding
+  zero-pixel-re-encode anticipatory box decoding, streaming temporal occlusion recovery (`+0.1283` mAP@0.50 on
+  `arena`), and Object-Aware GPU MPC planning (`OmniPlanner`: `+3.062` vs `+1.000` standalone reward-only
+  `WorldPlanner` on `arena`, 100% survival on `breakout`), natively (`folo omni`) or in the browser (`FoloOmni`;
+  [docs/OMNI.md](docs/OMNI.md)).
 - **Built for humans and agents.** Work through FOLO Studio (`folo serve`), FOLO Desktop (native CPU-rendered
   `folo-ui`), `--json` CLI commands with stable exit codes (`folo describe --json`), or `folo mcp` (54 tools covering
   detection, labeling, cloud, vision benchmarks, and interactive world sessions/rollouts).
