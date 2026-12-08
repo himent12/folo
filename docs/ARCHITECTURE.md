@@ -105,7 +105,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-client | blocking HTTP client of API.md; transfers in parts | api | `Client`, `transfer` | [SERVER.md](SERVER.md), [README](../crates/folo-client/README.md) |
 | folo-cloud | cloud compute providers behind one trait | api, client | `Provider`, `providers()`, `runpod`, `colab`, `gcp`, `remote`, `bootstrap` | [CLOUD.md](CLOUD.md), [README](../crates/folo-cloud/README.md) |
 | folo-mcp | the MCP server (rmcp, stdio) over the server's `Store`; the labeling and benchmark operations `folo label` and `folo bench` share | api, client, data, server | `build`, `serve_stdio`, `Backend`, `proxy::HttpStore`, `label::Labels`, `bench::Benchmarks` | [MCP.md](MCP.md), [README](../crates/folo-mcp/README.md) |
-| folo-cli | the `folo` binary | api, bench, client, data, gpu, mcp, nn, server, vision, world | `cli::Command`, `main.rs` (`run`) | [CLI.md](CLI.md), [README](../crates/folo-cli/README.md) |
+| folo-cli | the `folo` binary | api, bench, client, data, gpu, mcp, nn, omni, server, vision, world | `cli::Command`, `main.rs` (`run`) | [CLI.md](CLI.md), [README](../crates/folo-cli/README.md) |
 | folo-test-support | test-only helpers (a dev-dependency) | none | `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | [CI.md](CI.md#test-temp-dirs), [README](../crates/folo-test-support/README.md) |
 
 FOLO Desktop (`apps/desktop/`, crate `folo-desktop`) depends on folo-ui, folo-api, folo-bench, folo-core, folo-data,
@@ -417,13 +417,13 @@ trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or `proxy::H
 
 ### folo-cli
 The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `export`,
-`quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label`, `world` (`envs|synth|stats|check|train|eval|bench|rollout|export|inspect`) and `mcp` (Model Context Protocol server over
+`quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label`, `world` (`envs|synth|stats|check|train|eval|bench|rollout|plan|export|inspect`), `omni` (`synth|train|detect|rollout|plan|bench|export`) and `mcp` (Model Context Protocol server over
 stdio so agents can train and run models); `bench` and `label` run folo-mcp's benchmark and labeling operations. Every
 command takes
 `--json` (one JSON object per line on stdout, human text on stderr; `folo mcp` keeps stdout for the protocol, also
 with `--json`) and uses stable exit codes. `cli.rs` is the clap tree and `main.rs` dispatches. Most commands have a
-module of their own; `val`, `predict` and `export` share `infer/`, `dataset` is `dataset/`, `stop` shares `train/`, `label` and `bench` are
-folders (`src/label/`, `src/bench/`).
+module of their own; `val`, `predict` and `export` share `infer/`, `dataset` is `dataset/`, `stop` shares `train/`, `label`, `bench`, `world` and `omni` are
+folders (`src/label/`, `src/bench/`, `src/world/`, `src/omni/`).
 
 ### folo-test-support
 Test-only helpers, used as a dev-dependency: `TestDir`, `TestFile` and `ChildGuard`, which keep test scratch folders

@@ -11,6 +11,7 @@ mod engine;
 mod infer;
 mod label;
 mod mcp;
+mod omni;
 mod output;
 mod output_file;
 mod quantize;
@@ -66,6 +67,15 @@ fn parse() -> Result<Cli, clap::Error> {
         Some(("world", wm)),
     ) = (&mut cli.command, matches.subcommand())
         && let Some(("train", m)) = wm.subcommand()
+    {
+        t.explicit = m
+            .ids()
+            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
+            .map(|id| id.to_string())
+            .collect();
+    } else if let (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", om))) =
+        (&mut cli.command, matches.subcommand())
+        && let Some(("train", m)) = om.subcommand()
     {
         t.explicit = m
             .ids()
@@ -236,6 +246,7 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
         Command::Cloud(cmd) => cloud::run(cmd, out),
         Command::Label(cmd) => label::run(cmd, out),
         Command::World(args) => world::run(args.command, out),
+        Command::Omni(args) => omni::run(args.command, out),
         Command::Mcp(args) => mcp::mcp(args),
     }
 }
@@ -423,7 +434,7 @@ mod tests {
             d["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
         for want in [
             "serve", "describe", "doctor", "train", "stop", "val", "predict", "export", "quantize", "bench",
-            "dataset", "world", "mcp",
+            "dataset", "world", "omni", "mcp",
         ] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }

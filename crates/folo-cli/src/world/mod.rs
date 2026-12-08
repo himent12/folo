@@ -6,9 +6,9 @@ mod eval;
 mod export;
 mod plan;
 mod prep;
-mod rollout;
-mod synth;
-mod train;
+pub(crate) mod rollout;
+pub(crate) mod synth;
+pub(crate) mod train;
 mod vae;
 
 use std::path::Path;
@@ -300,7 +300,7 @@ fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
 
 // ---- shared helpers ----------------------------------------------------------------------------------------------
 
-pub(super) fn validate_env_name(name: &str) -> Result<String, CliError> {
+pub(crate) fn validate_env_name(name: &str) -> Result<String, CliError> {
     let canonical = name.trim().to_ascii_lowercase();
     if ALL_ENV_NAMES.contains(&canonical.as_str()) {
         Ok(canonical)
@@ -364,7 +364,7 @@ pub(super) fn normalize_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-pub(super) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Result<[u32; 2], CliError> {
+pub(crate) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Result<[u32; 2], CliError> {
     let s = spec.trim();
     let (w_str, h_str) = match s.split_once(['x', 'X']) {
         Some((w, h)) => (w.trim(), h.trim()),
@@ -391,11 +391,11 @@ pub(super) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Re
     Ok([w, h])
 }
 
-pub(super) fn invalid_config(msg: impl Into<String>) -> CliError {
+pub(crate) fn invalid_config(msg: impl Into<String>) -> CliError {
     CliError::new(ExitCode::Usage, "invalid_config", msg)
 }
 
-pub(super) fn resolve_world_device(command: &str, device_str: &str) -> Result<Device, CliError> {
+pub(crate) fn resolve_world_device(command: &str, device_str: &str) -> Result<Device, CliError> {
     crate::engine::init_device(device_str);
     let device = folo_vision::train::resolve_device(device_str)
         .map_err(|e| crate::engine::engine_error(command, e))?;
@@ -403,14 +403,14 @@ pub(super) fn resolve_world_device(command: &str, device_str: &str) -> Result<De
     Ok(device)
 }
 
-pub(super) fn device_label(device: Device) -> String {
+pub(crate) fn device_label(device: Device) -> String {
     match device {
         Device::Cpu => "cpu".to_string(),
         Device::Gpu(i) => format!("gpu:{i}"),
     }
 }
 
-pub(super) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliError> {
+pub(crate) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliError> {
     if !path.exists() {
         return Err(not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(path)))
             .hint(
@@ -420,7 +420,7 @@ pub(super) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliE
     open_world(path).map_err(|e| world_data_error(e, path))
 }
 
-pub(super) fn world_data_error(e: DataError, path: &Path) -> CliError {
+pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
     use std::io::ErrorKind;
     let display_path = |err_path: &Path| {
         if !err_path.as_os_str().is_empty() {
@@ -556,7 +556,7 @@ pub(super) fn action_space_to_api(space: &ActionSpace) -> WorldActionSpace {
     }
 }
 
-pub(super) fn describe_action_space(space: &ActionSpace) -> String {
+pub(crate) fn describe_action_space(space: &ActionSpace) -> String {
     match space {
         ActionSpace::Discrete { names } => format!("discrete({}) [{}]", names.len(), names.join(", ")),
         ActionSpace::Continuous { dim, names, .. } => {
@@ -575,7 +575,7 @@ fn describe_api_action_space(space: &WorldActionSpace) -> String {
     }
 }
 
-pub(super) fn solver_name(solver: OdeSolver) -> &'static str {
+pub(crate) fn solver_name(solver: OdeSolver) -> &'static str {
     match solver {
         OdeSolver::Euler => "euler",
         OdeSolver::Midpoint => "midpoint",
@@ -583,7 +583,7 @@ pub(super) fn solver_name(solver: OdeSolver) -> &'static str {
     }
 }
 
-pub(super) fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
     const GIB: f64 = MIB * 1024.0;
