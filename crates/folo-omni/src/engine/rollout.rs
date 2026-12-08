@@ -104,6 +104,11 @@ impl OmniRolloutStep {
         let Some([running, done]) = self.done_logit_pair()? else {
             return Ok(None);
         };
+        if !running.is_finite() || !done.is_finite() {
+            return Err(OmniError::Invalid(format!(
+                "OmniRolloutStep::done: non-finite done_logits ({running}, {done})"
+            )));
+        }
         Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }))
     }
 
@@ -307,9 +312,14 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
     /// Reset directly from a `[1, C_z * L, H_op, W_op]` context tensor, clearing action history and
     /// zeroing optional recurrent memory.
     pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
+        self.state = self.build_reset_state(context, seed)?;
+        Ok(())
+    }
+
+    pub(crate) fn build_reset_state(&self, context: Tensor, seed: Option<u64>) -> Result<OmniRolloutState> {
         let cfg = self.model.config();
         let action_history = empty_action_history(&cfg.action, 1, cfg.context_len, self.dtype, self.device)?;
-        self.reset_tensor_with_history(context, action_history, seed)
+        self.build_reset_state_with_history(context, action_history, seed)
     }
 
     fn reset_tensor_with_history(
@@ -318,6 +328,16 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         action_history: Tensor,
         seed: Option<u64>,
     ) -> Result<()> {
+        self.state = self.build_reset_state_with_history(context, action_history, seed)?;
+        Ok(())
+    }
+
+    fn build_reset_state_with_history(
+        &self,
+        context: Tensor,
+        action_history: Tensor,
+        seed: Option<u64>,
+    ) -> Result<OmniRolloutState> {
         let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
         let (b, c, h, w) = context.dims4().map_err(|_| {
             OmniError::Invalid(format!(
@@ -340,7 +360,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         }
         let memory =
             init_memory(&self.model, 1, [h, w], self.dtype, self.device, "OmniRolloutEngine::reset")?;
-        self.state = OmniRolloutState {
+        Ok(OmniRolloutState {
             context: ctx,
             action_history,
             memory,
@@ -348,8 +368,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             step: 0,
             seed: seed.unwrap_or(self.state.seed),
             philox_counter: 0,
-        };
-        Ok(())
+        })
     }
 
     /// Snapshot the current state for O(1) counterfactual branching.

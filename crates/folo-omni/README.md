@@ -57,6 +57,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + `anticipated_detections`) |
 | [src/engine/temporal_detect.rs](src/engine/temporal_detect.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep` |
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (`select_branches`, `step_batch_latents`, `decode_branch_detections`) |
+| [src/engine/batched/helpers.rs](src/engine/batched/helpers.rs) | Context shape and state validation/broadcast helpers for `BatchedOmniRolloutEngine` |
 | [src/engine/batched/state.rs](src/engine/batched/state.rs) | `BatchedOmniState` and `BatchedOmniStep` batched decoding helpers |
 | [src/planner/mod.rs](src/planner/mod.rs) | `OmniPlannerConfig` and `OmniPlanner` with zero-shot objective switching and warm-start shifting |
 | [src/planner/objectives.rs](src/planner/objectives.rs) | `ObjectAwareBranchScorer` validating and scoring `folo_api::OmniPlanObjective` in `f64` |

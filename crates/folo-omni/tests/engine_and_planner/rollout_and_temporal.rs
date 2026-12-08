@@ -45,6 +45,18 @@ fn omni_rollout_parity_vs_world_rollout_engine() {
                 .with_cfg_scale(1.5),
             vec![Action::Continuous(vec![0.4, -0.7]), Action::Continuous(vec![-0.2, 0.9])],
         ),
+        (
+            WorldActionConfig::Discrete { num_actions: 4 },
+            8,
+            SampleConfig::new(OdeSolver::Heun, 1),
+            vec![Action::Discrete(1), Action::Discrete(2)],
+        ),
+        (
+            WorldActionConfig::Discrete { num_actions: 4 },
+            8,
+            SampleConfig::new(OdeSolver::Heun, 2).with_cfg_scale(1.6),
+            vec![Action::Discrete(3), Action::Discrete(0)],
+        ),
     ];
 
     for (case_idx, (act_cfg, mem_ch, sample_cfg, actions)) in configs.into_iter().enumerate() {
@@ -244,6 +256,199 @@ fn temporal_detect_stream_fusion_toggle_o2o_and_anticipate() {
     assert_eq!(out2.anticipated_detections, out2_twin.anticipated_detections);
     assert_eq!(out2.reward, out2_twin.reward);
     assert_eq!(out2.done_prob, out2_twin.done_prob);
+}
+
+#[test]
+fn temporal_detect_causal_memory_no_double_ingest_and_action_conditioning() {
+    // Test both `context_len == 1` (where `action_history` is unused, so `prev_action` can ONLY
+    // enter via `SpatialMemoryCell`) and `context_len == 2`.
+    for context_len in [1usize, 2usize] {
+        let model = make_tiny_model(
+            WorldActionConfig::Discrete { num_actions: 4 },
+            context_len,
+            8,
+            false,
+            350 + context_len as u64,
+        );
+        // Amplify action embeddings so distinct actions produce unmistakable memory divergence.
+        {
+            let _g = no_grad();
+            let mut rng = Rng::seed(360 + context_len as u64);
+            for (name, p) in model.named_parameters() {
+                if name.contains("cond_embed.") && name.ends_with(".weight") {
+                    p.copy_from(&p.mul_scalar(3.0).unwrap()).unwrap();
+                } else if name.contains("memory.") && name.ends_with(".weight") {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
+                }
+            }
+        }
+        model.eval();
+
+        let nms = NmsConfig { conf: 0.1, ..NmsConfig::default() };
+        let mut eng_a =
+            TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+                .unwrap();
+        let mut eng_b =
+            TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+                .unwrap();
+        let mut eng_none =
+            TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+                .unwrap();
+
+        let f0 = make_test_image(32, 32, 11);
+        let f1 = make_test_image(32, 32, 22);
+        let a0 = Action::Discrete(1);
+        let a0_alt = Action::Discrete(3);
+        let a1 = Action::Discrete(2);
+
+        // 1. After `reset(f0)`, live rollout memory MUST remain `h_0 = 0` (speculative prior does
+        //    not overwrite live memory).
+        let _ = eng_a.reset(&f0, 77).unwrap();
+        let _ = eng_b.reset(&f0, 77).unwrap();
+        let _ = eng_none.reset(&f0, 77).unwrap();
+        let h0 = eng_a.rollout_state().memory.as_ref().unwrap();
+        let zeros = Tensor::zeros_like(h0).unwrap();
+        assert_close(h0, &zeros, 0.0, 0.0, &format!("ctx_len={context_len} reset keeps h_0 = 0"));
+
+        // 2. Advance to `f1` with `Some(a0)` vs `Some(a0_alt)` vs `None`.
+        let _ = eng_a.detect_next(&f1, Some(&a0)).unwrap();
+        let _ = eng_b.detect_next(&f1, Some(&a0_alt)).unwrap();
+        let _ = eng_none.detect_next(&f1, None).unwrap();
+
+        let h1_a = eng_a.rollout_state().memory.as_ref().unwrap();
+        let h1_b = eng_b.rollout_state().memory.as_ref().unwrap();
+        let h1_none = eng_none.rollout_state().memory.as_ref().unwrap();
+
+        // `prev_action` MUST enter `SpatialMemoryCell` even when `context_len == 1`!
+        let max_diff = |x: &Tensor, y: &Tensor| -> f32 {
+            let xv = x.to_vec::<f32>().unwrap();
+            let yv = y.to_vec::<f32>().unwrap();
+            xv.iter().zip(&yv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+        };
+        assert!(
+            max_diff(h1_a, h1_b) > 1e-4,
+            "ctx_len={context_len}: distinct prev_actions must produce distinct live memory h_1"
+        );
+        assert!(
+            max_diff(h1_a, h1_none) > 1e-4,
+            "ctx_len={context_len}: Some(a0) must differ from None (null action) in live memory h_1"
+        );
+
+        // 3. Exact causal parity: `h_1` on `eng_a` MUST equal ONE step of `OmniRolloutEngine` from
+        //    `(context=[f0..f0], memory=h_0)` with `a0` — proving `f1` was NOT double-ingested!
+        let det_cfg = TemporalDetectEngine::<FoloOmniModel>::default_sample_config();
+        let mut ref_rollout = OmniRolloutEngine::new(model.clone_weights().unwrap(), det_cfg, 77).unwrap();
+        ref_rollout.reset_frames(std::slice::from_ref(&f0), Some(77)).unwrap();
+        let _ = ref_rollout.step(&a0).unwrap();
+        let h1_ref = ref_rollout.state().memory.as_ref().unwrap().clone();
+        assert_close(
+            h1_a,
+            &h1_ref,
+            1e-5,
+            1e-5,
+            &format!("ctx_len={context_len}: detect_next(f1, Some(a0)) memory must equal Cell(f0, a0, h0)"),
+        );
+
+        // 4. `anticipate([a1])` from `eng_a` must match `OmniRolloutEngine::step(a1)` starting from
+        //    the exact causal state `(context=[..., f1], action_history=[..., a0], memory=h_1_ref)`.
+        let forecast = eng_a.anticipate(std::slice::from_ref(&a1)).unwrap();
+        assert_eq!(forecast.len(), 1);
+        let mut causal_state = eng_a.rollout_state().clone();
+        causal_state.memory = Some(h1_ref);
+        ref_rollout.restore_state(&causal_state).unwrap();
+        let ref_step = ref_rollout.step(&a1).unwrap();
+        let ref_dets = ref_step
+            .anticipated_detections(ref_rollout.omni_model(), &nms, DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap();
+        assert_eq!(forecast[0].detections, ref_dets);
+        assert!((forecast[0].reward.unwrap() - ref_step.reward().unwrap().unwrap()).abs() < 1e-5);
+        assert!((forecast[0].done_prob.unwrap() - ref_step.done_prob().unwrap().unwrap()).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn temporal_detect_transactional_rollback_and_rollout_done_nan_guard() {
+    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 380);
+    let nms = NmsConfig { conf: 0.1, ..NmsConfig::default() };
+
+    let mut eng =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap();
+    let mut clean_twin =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+
+    let f0 = make_test_image(32, 32, 1);
+    let f1 = make_test_image(32, 32, 2);
+    let f2 = make_test_image(32, 32, 3);
+    let bad_frame = make_test_image(16, 16, 4);
+
+    let out0 = eng.reset(&f0, 55).unwrap();
+    let twin0 = clean_twin.reset(&f0, 55).unwrap();
+    assert_eq!(out0.detections, twin0.detections);
+    let state_after_reset = eng.rollout_state().clone();
+
+    // Helper to save/overwrite `done_out.bias` in-place to force a LATE error inside `compute_next_prior`.
+    let set_done_bias = |m: &FoloOmniModel, vals: [f32; 2]| -> [f32; 2] {
+        let _g = no_grad();
+        let (_, p) = m
+            .named_parameters()
+            .into_iter()
+            .find(|(name, _)| name.ends_with("reward_done_head.done_out.bias"))
+            .expect("done_out.bias parameter");
+        let saved = p.to_vec::<f32>().unwrap();
+        p.copy_from(&Tensor::from_slice(&vals, [2]).unwrap()).unwrap();
+        [saved[0], saved[1]]
+    };
+
+    // 1. Force a late NaN done-logit error during `detect_next`: must fail and leave engine untouched!
+    let saved_bias = set_done_bias(eng.model(), [f32::NAN, 0.0]);
+    assert!(eng.detect_next(&f1, Some(&Action::Discrete(2))).is_err());
+    assert_eq!(eng.rollout_state().step, state_after_reset.step);
+    assert_eq!(eng.rollout_state().philox_counter, state_after_reset.philox_counter);
+    assert_close(&eng.rollout_state().context, &state_after_reset.context, 0.0, 0.0, "rollback context");
+    assert_close(
+        eng.rollout_state().memory.as_ref().unwrap(),
+        state_after_reset.memory.as_ref().unwrap(),
+        0.0,
+        0.0,
+        "rollback memory",
+    );
+
+    // 2. Also verify a late error during `reset` on an already-initialized engine leaves it untouched!
+    assert!(eng.reset(&f2, 999).is_err());
+    assert_eq!(eng.rollout_state().seed, 55);
+    assert_eq!(eng.rollout_state().step, state_after_reset.step);
+    assert_close(&eng.rollout_state().context, &state_after_reset.context, 0.0, 0.0, "reset rollback ctx");
+
+    // Restore clean bias and also test an invalid-resolution frame error.
+    set_done_bias(eng.model(), saved_bias);
+    assert!(eng.detect_next(&bad_frame, Some(&Action::Discrete(2))).is_err());
+
+    // 3. Retrying `f1` and continuing to `f2` MUST match `clean_twin` bit-identically!
+    let out1 = eng.detect_next(&f1, Some(&Action::Discrete(2))).unwrap();
+    let twin1 = clean_twin.detect_next(&f1, Some(&Action::Discrete(2))).unwrap();
+    assert_eq!(out1.frame_index, twin1.frame_index);
+    assert_eq!(out1.used_prior, twin1.used_prior);
+    assert_eq!(out1.detections, twin1.detections);
+    assert_eq!(out1.anticipated_detections, twin1.anticipated_detections);
+    assert_eq!(out1.reward, twin1.reward);
+    assert_eq!(out1.done_prob, twin1.done_prob);
+
+    let out2 = eng.detect_next(&f2, None).unwrap();
+    let twin2 = clean_twin.detect_next(&f2, None).unwrap();
+    assert_eq!(out2.detections, twin2.detections);
+    assert_eq!(out2.anticipated_detections, twin2.anticipated_detections);
+    assert_eq!(out2.reward, twin2.reward);
+    assert_eq!(out2.done_prob, twin2.done_prob);
+
+    // 4. `OmniRolloutStep::done()` rejects non-finite done logits cleanly.
+    let mut r_eng = OmniRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 13).unwrap();
+    r_eng.reset_frames(&[f0, f1], Some(13)).unwrap();
+    let mut step = r_eng.step(&Action::Discrete(0)).unwrap();
+    step.done_logits = Some(Tensor::from_slice(&[f32::NAN, 0.0f32], [1, 2]).unwrap());
+    assert!(step.done().is_err());
+    step.done_logits = Some(Tensor::from_slice(&[0.0f32, f32::INFINITY], [1, 2]).unwrap());
+    assert!(step.done().is_err());
 }
 
 #[test]

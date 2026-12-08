@@ -35,6 +35,7 @@ fn object_aware_branch_scorer_analytical_and_validation() {
         ObjectAwareBranchScorer::new(vec![OmniPlanObjective::NeuralReward { weight: 2.5 }], &classes, 3)
             .unwrap();
     assert!(!s_nr.needs_detections());
+    assert!(s_nr.uses_neural_reward());
     assert!((s_nr.score_branch(&[], hw, 3.0).unwrap() - 7.5).abs() < 1e-12);
 
     // 2. Approach: picks highest-score actor (0.2, 0.2) and nearest target (0.5, 0.6) -> dist = 0.5
@@ -55,6 +56,7 @@ fn object_aware_branch_scorer_analytical_and_validation() {
     )
     .unwrap();
     assert!(s_app.needs_detections());
+    assert!(!s_app.uses_neural_reward());
     let want_app = 4.0 * (1.0 - 0.5 / std::f64::consts::SQRT_2);
     assert!((s_app.score_branch(&dets, hw, 0.0).unwrap() - want_app).abs() < 1e-12);
     // Missing target -> 0.0
@@ -395,4 +397,179 @@ fn omni_planner_all_four_strategies_and_value_head_cpu_and_gpu() {
         "expected 100% GPU OmniPlanner ForwardPlans replays on replanning tick, refusal={:?}",
         gpu_beam.engine().plan_refusal()
     );
+}
+
+#[test]
+fn omni_planner_object_only_skips_unused_extreme_reward_logit() {
+    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 0, false, 840);
+    // Force the neural reward head to output `100.0` (whose `symexp_f32(100.0)` overflows to `inf`).
+    {
+        let _g = no_grad();
+        let mut set_w = false;
+        let mut set_b = false;
+        for (name, p) in model.named_parameters() {
+            if name.ends_with("reward_done_head.reward_out.weight") {
+                p.copy_from(&Tensor::zeros_like(&p).unwrap()).unwrap();
+                set_w = true;
+            } else if name.ends_with("reward_done_head.reward_out.bias") {
+                p.copy_from(&Tensor::from_slice(&[100.0f32], [1]).unwrap()).unwrap();
+                set_b = true;
+            }
+        }
+        assert!(set_w && set_b, "expected reward_done_head.reward_out weight and bias");
+    }
+    model.eval();
+
+    let frames = [make_test_image(32, 32, 31), make_test_image(32, 32, 32)];
+    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let action_space = ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] };
+    let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
+
+    let cfg = OmniPlannerConfig::new(
+        PlannerConfig::exhaustive(1).with_survival_weighting(true),
+        vec![OmniPlanObjective::Approach {
+            actor_class: "actor".into(),
+            target_class: "target".into(),
+            weight: 5.0,
+        }],
+    )
+    .with_nms(nms);
+
+    let mut planner = OmniPlanner::new(model, sample_cfg, action_space, cfg).unwrap();
+    assert!(!planner.scorer().uses_neural_reward());
+    assert!(planner.scorer().needs_detections());
+
+    // Object-only `Approach` skips neural reward decoding while still decoding `done_probs` for survival!
+    let res = planner.plan_from_context_frames(&frames).unwrap();
+    assert!(res.expected_return.is_finite());
+    assert!((0.0..=1.0).contains(&res.survival_prob));
+
+    // Enabling `NeuralReward` must now decode the extreme `100.0` reward logit and fail cleanly.
+    planner.set_objectives(vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]).unwrap();
+    assert!(planner.scorer().uses_neural_reward());
+    assert!(planner.plan_from_context_frames(&frames).is_err());
+}
+
+#[test]
+fn gpu_omni_planner_alternating_emit_future_plan_key_isolation_and_eager_parity() {
+    let Some(dev) = gpu() else { return };
+    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 8, false, 860);
+    {
+        let _g = no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.contains("detect_head.cls.p3.out.bias") && p.dims() == [3] {
+                p.copy_from(&Tensor::from_slice(&[0.8f32, 0.8, 0.2], [3]).unwrap()).unwrap();
+            }
+        }
+    }
+    model.eval();
+
+    let mut gpu_model_planned = model.clone_weights().unwrap();
+    gpu_model_planned.to_device(dev).unwrap();
+    gpu_model_planned.eval();
+
+    let mut gpu_model_eager = model.clone_weights().unwrap();
+    gpu_model_eager.to_device(dev).unwrap();
+    gpu_model_eager.eval();
+
+    let frames = [make_test_image(32, 32, 41), make_test_image(32, 32, 42)];
+    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let action_space = ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] };
+    let nms = NmsConfig { conf: 0.1, ..NmsConfig::default() };
+
+    let neural_objs = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+    let approach_objs = vec![OmniPlanObjective::Approach {
+        actor_class: "actor".into(),
+        target_class: "target".into(),
+        weight: 5.0,
+    }];
+
+    // BeamSearch(horizon=2, beam_width=2) executes 2 batched steps per planning call so warmup +
+    // record happen on the first call and every subsequent call under the same `emit_future` key
+    // replays 100% (2 of 2 steps).
+    let cfg = OmniPlannerConfig::new(
+        PlannerConfig::beam_search(2, 2).with_seed(71).with_warm_start(false),
+        neural_objs.clone(),
+    )
+    .with_nms(nms);
+
+    let mut planned =
+        OmniPlanner::new(gpu_model_planned, sample_cfg, action_space.clone(), cfg.clone()).unwrap();
+    let mut eager = OmniPlanner::new(gpu_model_eager, sample_cfg, action_space, cfg).unwrap();
+    eager.engine().set_plans_enabled(false);
+
+    // Phase 1: `NeuralReward` (`emit_future = false`) — warmup+record on tick 1, 2 replays on tick 2.
+    let p1a = planned.plan_from_context_frames(&frames).unwrap();
+    let e1a = eager.plan_from_context_frames(&frames).unwrap();
+    assert!(planned.engine().state().last_future.is_none());
+    assert_eq!(p1a.action_sequence, e1a.action_sequence);
+    assert!((p1a.expected_return - e1a.expected_return).abs() < 1e-4);
+
+    let p1b = planned.plan_from_context_frames(&frames).unwrap();
+    let e1b = eager.plan_from_context_frames(&frames).unwrap();
+    assert!(planned.engine().state().last_future.is_none());
+    assert_eq!(p1b.action_sequence, e1b.action_sequence);
+    assert!((p1b.expected_return - e1b.expected_return).abs() < 1e-4);
+    assert_eq!(
+        planned.engine().plan_replays(),
+        2,
+        "phase 1 (emit_future=false) should replay 2/2 steps, refusal={:?}",
+        planned.engine().plan_refusal()
+    );
+
+    // Phase 2: switch to `Approach` (`emit_future = true`) on the SAME GPU engine.
+    planned.set_objectives(approach_objs.clone()).unwrap();
+    eager.set_objectives(approach_objs.clone()).unwrap();
+    let p2a = planned.plan_from_context_frames(&frames).unwrap();
+    let e2a = eager.plan_from_context_frames(&frames).unwrap();
+    assert!(planned.engine().state().last_future.is_some());
+    assert_eq!(p2a.action_sequence, e2a.action_sequence);
+    assert!((p2a.expected_return - e2a.expected_return).abs() < 1e-4);
+
+    let p2b = planned.plan_from_context_frames(&frames).unwrap();
+    let e2b = eager.plan_from_context_frames(&frames).unwrap();
+    assert!(planned.engine().state().last_future.is_some());
+    assert_eq!(p2b.action_sequence, e2b.action_sequence);
+    assert!((p2b.expected_return - e2b.expected_return).abs() < 1e-4);
+    assert_eq!(
+        planned.engine().plan_replays(),
+        4,
+        "phase 2 (emit_future=true) should record under its own key and replay 2/2 steps, refusal={:?}",
+        planned.engine().plan_refusal()
+    );
+
+    // Phase 3: switch BACK to `NeuralReward` (`emit_future = false`) — immediate cached replay!
+    planned.set_objectives(neural_objs).unwrap();
+    eager.set_objectives(vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]).unwrap();
+    let p3 = planned.plan_from_context_frames(&frames).unwrap();
+    let e3 = eager.plan_from_context_frames(&frames).unwrap();
+    assert!(planned.engine().state().last_future.is_none());
+    assert_eq!(p3.action_sequence, e3.action_sequence);
+    assert!((p3.expected_return - e3.expected_return).abs() < 1e-4);
+    assert_eq!(
+        planned.engine().plan_replays(),
+        6,
+        "phase 3 switching back to emit_future=false must immediately replay cached plan"
+    );
+
+    // Phase 4: switch BACK to `Approach` (`emit_future = true`) — immediate cached replay!
+    planned.set_objectives(approach_objs).unwrap();
+    eager
+        .set_objectives(vec![OmniPlanObjective::Approach {
+            actor_class: "actor".into(),
+            target_class: "target".into(),
+            weight: 5.0,
+        }])
+        .unwrap();
+    let p4 = planned.plan_from_context_frames(&frames).unwrap();
+    let e4 = eager.plan_from_context_frames(&frames).unwrap();
+    assert!(planned.engine().state().last_future.is_some());
+    assert_eq!(p4.action_sequence, e4.action_sequence);
+    assert!((p4.expected_return - e4.expected_return).abs() < 1e-4);
+    assert_eq!(
+        planned.engine().plan_replays(),
+        8,
+        "phase 4 switching back to emit_future=true must immediately replay cached plan"
+    );
+    assert_eq!(eager.engine().plan_replays(), 0);
 }

@@ -239,9 +239,14 @@ impl BatchedOmniStep {
         Ok(images)
     }
 
-    /// Extract active-lane `0..active_branches` rewards and full-precision `f64` `(P(done), P(alive))`
-    /// ignoring any inactive padding slots so padded lanes never abort MPC search.
-    pub(crate) fn extract_active_scores(&self, active_branches: usize) -> Result<ActiveBatchScores> {
+    /// Extract active-lane `0..active_branches` rewards (only when `decode_rewards` is `true`,
+    /// otherwise filled with `0.0` without downloading or running `symexp`) and full-precision
+    /// `f64` `(P(done), P(alive))`, ignoring inactive padding slots so padded lanes never abort MPC.
+    pub(crate) fn extract_active_scores(
+        &self,
+        active_branches: usize,
+        decode_rewards: bool,
+    ) -> Result<ActiveBatchScores> {
         let b = self.batch_size();
         if active_branches > b {
             return Err(OmniError::Invalid(format!(
@@ -255,36 +260,40 @@ impl BatchedOmniStep {
                 alive_probs_f64: Vec::new(),
             });
         }
-        let rewards = match &self.reward_tensor {
-            Some(t) => {
-                check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
-                if t.dims() != [b, 1] && t.dims() != [b] {
-                    return Err(OmniError::Invalid(format!(
-                        "BatchedOmniStep: reward_tensor shape {:?} != [{b}, 1] or [{b}]",
-                        t.dims()
-                    )));
-                }
-                let active_t =
-                    if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? };
-                let vals = active_t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-                let mut out = Vec::with_capacity(active_branches);
-                for (branch, raw) in vals.into_iter().enumerate() {
-                    if !raw.is_finite() {
+        let rewards = if decode_rewards {
+            match &self.reward_tensor {
+                Some(t) => {
+                    check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
+                    if t.dims() != [b, 1] && t.dims() != [b] {
                         return Err(OmniError::Invalid(format!(
-                            "BatchedOmniStep: branch {branch} non-finite symlog reward ({raw})"
+                            "BatchedOmniStep: reward_tensor shape {:?} != [{b}, 1] or [{b}]",
+                            t.dims()
                         )));
                     }
-                    let decoded = symexp_f32(raw);
-                    if !decoded.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "BatchedOmniStep: branch {branch} symexp({raw}) overflowed"
-                        )));
+                    let active_t =
+                        if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? };
+                    let vals = active_t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+                    let mut out = Vec::with_capacity(active_branches);
+                    for (branch, raw) in vals.into_iter().enumerate() {
+                        if !raw.is_finite() {
+                            return Err(OmniError::Invalid(format!(
+                                "BatchedOmniStep: branch {branch} non-finite symlog reward ({raw})"
+                            )));
+                        }
+                        let decoded = symexp_f32(raw);
+                        if !decoded.is_finite() {
+                            return Err(OmniError::Invalid(format!(
+                                "BatchedOmniStep: branch {branch} symexp({raw}) overflowed"
+                            )));
+                        }
+                        out.push(decoded);
                     }
-                    out.push(decoded);
+                    out
                 }
-                out
+                None => vec![0.0f32; active_branches],
             }
-            None => vec![0.0f32; active_branches],
+        } else {
+            vec![0.0f32; active_branches]
         };
 
         let (done_probs_f64, alive_probs_f64) = match &self.done_logits {

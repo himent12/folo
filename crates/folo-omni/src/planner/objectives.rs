@@ -36,6 +36,7 @@ pub struct ObjectAwareBranchScorer {
     objectives: Vec<OmniPlanObjective>,
     compiled: Vec<CompiledObjective>,
     needs_detections: bool,
+    uses_neural_reward: bool,
 }
 
 impl ObjectAwareBranchScorer {
@@ -61,6 +62,7 @@ impl ObjectAwareBranchScorer {
 
         let mut compiled = Vec::with_capacity(objectives.len());
         let mut needs_detections = false;
+        let mut uses_neural_reward = false;
 
         for (idx, obj) in objectives.iter().enumerate() {
             match obj {
@@ -70,6 +72,7 @@ impl ObjectAwareBranchScorer {
                             "ObjectAwareBranchScorer: objectives[{idx}] NeuralReward weight ({weight}) must be finite"
                         )));
                     }
+                    uses_neural_reward = true;
                     compiled.push(CompiledObjective::NeuralReward { weight: f64::from(*weight) });
                 }
                 OmniPlanObjective::Approach { actor_class, target_class, weight } => {
@@ -143,7 +146,7 @@ impl ObjectAwareBranchScorer {
             }
         }
 
-        Ok(Self { objectives, compiled, needs_detections })
+        Ok(Self { objectives, compiled, needs_detections, uses_neural_reward })
     }
 
     /// Construct and validate a scorer using `model.config().class_names` and `num_classes`.
@@ -162,6 +165,14 @@ impl ObjectAwareBranchScorer {
     #[inline]
     pub fn needs_detections(&self) -> bool {
         self.needs_detections
+    }
+
+    /// `true` iff any objective consumes the model's neural reward prediction
+    /// ([`OmniPlanObjective::NeuralReward`]). When `false`, planners skip downloading and decoding
+    /// unused neural reward logits.
+    #[inline]
+    pub fn uses_neural_reward(&self) -> bool {
+        self.uses_neural_reward
     }
 
     /// Score a single branch's `(detections, image_hw = [height_px, width_px], reward)` in `f64`.

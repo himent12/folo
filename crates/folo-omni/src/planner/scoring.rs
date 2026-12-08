@@ -2,7 +2,7 @@
 //! [`WorldValueHead`] terminal bootstrapping, and chunked batched rollout evaluation for
 //! [`super::OmniPlanner`].
 
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead};
@@ -118,7 +118,7 @@ impl OmniTrajectoryAccumulator {
             )));
         }
 
-        let active_scores = step.extract_active_scores(active_branches)?;
+        let active_scores = step.extract_active_scores(active_branches, scorer.uses_neural_reward())?;
         let step_rewards: Vec<f64> = if scorer.needs_detections() {
             let fp = step.future_pyramid.as_ref().ok_or_else(|| {
                 OmniError::Invalid(
@@ -237,7 +237,7 @@ fn evaluate_terminal_values(
         post_context.narrow(0, 0, active_branches)?
     };
     let input = if need_c == ctx_c { active_ctx } else { active_ctx.narrow(1, ctx_c - need_c, need_c)? };
-    let v = value_head.predict_value(&input)?;
+    let v = with_autocast(false, || value_head.predict_value(&input))?;
     let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
     let vals = v_cpu.to_vec::<f32>()?;
     if vals.len() != active_branches {

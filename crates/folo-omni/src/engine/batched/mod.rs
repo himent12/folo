@@ -4,6 +4,7 @@
 //! on-device [`BatchedOmniRolloutEngine::select_branches`] pruning, and single-pass batched
 //! [`FuturePyramid`] detection decoding ([`BatchedOmniRolloutEngine::decode_branch_detections`]).
 
+mod helpers;
 mod state;
 
 use std::cell::Cell;
@@ -25,12 +26,12 @@ use super::OmniModel;
 use super::helpers::{
     build_action_history, canonical_f32_bits, check_wasm_gpu_readback, checked_shape_bytes,
     empty_action_history, encode_context_frames, ensure_tight_dense, future_pyramid_pixel_hw, init_memory,
-    prepare_action_batch_tensor, tile_batch, validate_action_history, validate_future_pyramid,
-    validate_memory, validate_omni_model_codec,
+    prepare_action_batch_tensor, tile_batch, validate_omni_model_codec,
 };
 use super::rollout::OmniRolloutState;
 use super::sampler::sample_next_frame_omni;
 
+use self::helpers::{broadcast_rollout_state, validate_and_clone_batched_state, validate_context_shape};
 pub use self::state::{BatchedOmniState, BatchedOmniStep};
 
 /// Parallel batched autoregressive rollout runtime over any [`OmniModel`].
@@ -228,82 +229,14 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     /// pixel re-encoding, inheriting `context`, `action_history`, `memory`, `last_future`, `step`,
     /// `seed`, and `philox_counter`.
     pub fn reset_from_rollout_state(&mut self, state: &OmniRolloutState) -> Result<()> {
-        let cfg = self.model.config();
-        let expected_c = self.model.codec().latent_channels() * cfg.context_len;
-        let (sb, c, h, w) = state.context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::reset_from_rollout_state: invalid context shape {:?}",
-                state.context.dims()
-            ))
-        })?;
-        if sb != 1 || c != expected_c || h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::reset_from_rollout_state: invalid context shape [{sb}, {c}, {h}, {w}]"
-            )));
-        }
-        if state.context.device() != self.device || state.context.dtype() != self.dtype {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::reset_from_rollout_state: state ({:?}, {}) != engine ({:?}, {})",
-                state.context.device(),
-                state.context.dtype(),
-                self.device,
-                self.dtype
-            )));
-        }
-        validate_action_history(
-            &state.action_history,
-            &cfg.action,
-            1,
-            cfg.context_len,
-            self.device,
-            self.dtype,
-            "BatchedOmniRolloutEngine::reset_from_rollout_state",
-        )?;
-        validate_memory(
+        self.state = broadcast_rollout_state(
             &self.model,
-            &state.memory,
-            1,
-            [h, w],
+            state,
+            self.state.batch_size,
             self.device,
             self.dtype,
             "BatchedOmniRolloutEngine::reset_from_rollout_state",
         )?;
-        validate_future_pyramid(
-            self.model.omni_model(),
-            &state.last_future,
-            1,
-            [h, w],
-            self.device,
-            self.dtype,
-            "BatchedOmniRolloutEngine::reset_from_rollout_state",
-        )?;
-
-        let b = self.state.batch_size;
-        let _ng = no_grad();
-        let context = tile_batch(&state.context, b)?;
-        let action_history = tile_batch(&state.action_history, b)?;
-        let memory = match &state.memory {
-            Some(m) => Some(tile_batch(m, b)?),
-            None => None,
-        };
-        let last_future = match &state.last_future {
-            Some(fp) => Some(FuturePyramid {
-                f3: tile_batch(&fp.f3, b)?,
-                f4: tile_batch(&fp.f4, b)?,
-                f5: tile_batch(&fp.f5, b)?,
-            }),
-            None => None,
-        };
-        self.state = BatchedOmniState {
-            context,
-            action_history,
-            memory,
-            last_future,
-            batch_size: b,
-            step: state.step,
-            seed: state.seed,
-            philox_counter: state.philox_counter,
-        };
         Ok(())
     }
 
@@ -312,18 +245,9 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let cfg = self.model.config();
         let b = self.state.batch_size;
         let expected_c = self.model.codec().latent_channels() * cfg.context_len;
-        let (cb, c, h, w) = context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::reset_tensor: expected [{b}, {expected_c}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
-        if cb != b || c != expected_c || h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::reset_tensor: invalid context shape [{cb}, {c}, {h}, {w}]"
-            )));
-        }
-        checked_shape_bytes(&[b, c, h, w], self.dtype, "BatchedOmniRolloutEngine::reset_tensor")?;
+        let (h, w) =
+            validate_context_shape(&context, b, expected_c, "BatchedOmniRolloutEngine::reset_tensor")?;
+        checked_shape_bytes(&[b, expected_c, h, w], self.dtype, "BatchedOmniRolloutEngine::reset_tensor")?;
         let _ng = no_grad();
         let mut ctx = ensure_tight_dense(&context)?;
         if ctx.dtype() != self.dtype {
@@ -356,6 +280,19 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
     /// Reset from a single `[1, C_z * L, H_op, W_op]` tensor by tiling across all `B` branches.
     pub fn reset_tensor_broadcast(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
+        let cfg = self.model.config();
+        let expected_c = self.model.codec().latent_channels() * cfg.context_len;
+        let (h, w) = validate_context_shape(
+            &context,
+            1,
+            expected_c,
+            "BatchedOmniRolloutEngine::reset_tensor_broadcast",
+        )?;
+        checked_shape_bytes(
+            &[self.state.batch_size, expected_c, h, w],
+            self.dtype,
+            "BatchedOmniRolloutEngine::reset_tensor_broadcast",
+        )?;
         let _ng = no_grad();
         let mut ctx = ensure_tight_dense(&context)?;
         if ctx.dtype() != self.dtype {
@@ -375,87 +312,14 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
     /// Restore a previously snapshotted [`BatchedOmniState`] with strict validation.
     pub fn restore_state(&mut self, state: &BatchedOmniState) -> Result<()> {
-        let b = self.state.batch_size;
-        if state.batch_size != b {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::restore_state: state batch_size {} != engine batch_size {b}",
-                state.batch_size
-            )));
-        }
-        let cfg = self.model.config();
-        let expected_c = self.model.codec().latent_channels() * cfg.context_len;
-        let (cb, c, h, w) = state.context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::restore_state: invalid context shape {:?}",
-                state.context.dims()
-            ))
-        })?;
-        if cb != b || c != expected_c || h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::restore_state: invalid context shape [{cb}, {c}, {h}, {w}]"
-            )));
-        }
-        if state.context.device() != self.device || state.context.dtype() != self.dtype {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::restore_state: state ({:?}, {}) != engine ({:?}, {})",
-                state.context.device(),
-                state.context.dtype(),
-                self.device,
-                self.dtype
-            )));
-        }
-        validate_action_history(
-            &state.action_history,
-            &cfg.action,
-            b,
-            cfg.context_len,
-            self.device,
-            self.dtype,
-            "BatchedOmniRolloutEngine::restore_state",
-        )?;
-        validate_memory(
+        self.state = validate_and_clone_batched_state(
             &self.model,
-            &state.memory,
-            b,
-            [h, w],
+            state,
+            self.state.batch_size,
             self.device,
             self.dtype,
             "BatchedOmniRolloutEngine::restore_state",
         )?;
-        validate_future_pyramid(
-            self.model.omni_model(),
-            &state.last_future,
-            b,
-            [h, w],
-            self.device,
-            self.dtype,
-            "BatchedOmniRolloutEngine::restore_state",
-        )?;
-        let _ng = no_grad();
-        let context = ensure_tight_dense(&state.context)?;
-        let action_history = ensure_tight_dense(&state.action_history)?;
-        let memory = match &state.memory {
-            Some(m) => Some(ensure_tight_dense(m)?),
-            None => None,
-        };
-        let last_future = match &state.last_future {
-            Some(fp) => Some(FuturePyramid {
-                f3: ensure_tight_dense(&fp.f3)?,
-                f4: ensure_tight_dense(&fp.f4)?,
-                f5: ensure_tight_dense(&fp.f5)?,
-            }),
-            None => None,
-        };
-        self.state = BatchedOmniState {
-            context,
-            action_history,
-            memory,
-            last_future,
-            batch_size: b,
-            step: state.step,
-            seed: state.seed,
-            philox_counter: state.philox_counter,
-        };
         Ok(())
     }
 
@@ -569,10 +433,6 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         nms: &NmsConfig,
         iou_alpha: f32,
     ) -> Result<Vec<Vec<Detection>>> {
-        if active_branches == 0 {
-            return Ok(Vec::new());
-        }
-        check_wasm_gpu_readback(self.device, "BatchedOmniRolloutEngine::decode_branch_detections")?;
         let (b, _, _, _) = step_future.f3.dims4().map_err(|_| {
             OmniError::Invalid(format!(
                 "BatchedOmniRolloutEngine::decode_branch_detections: expected 4-D f3, got {:?}",
@@ -584,6 +444,10 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 "BatchedOmniRolloutEngine::decode_branch_detections: active_branches ({active_branches}) > batch ({b})"
             )));
         }
+        if active_branches == 0 {
+            return Ok(Vec::new());
+        }
+        check_wasm_gpu_readback(self.device, "BatchedOmniRolloutEngine::decode_branch_detections")?;
         let omni = self.model.omni_model();
         let input_hw = future_pyramid_pixel_hw(step_future, omni)?;
         let _ng = no_grad();

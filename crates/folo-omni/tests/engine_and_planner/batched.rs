@@ -2,13 +2,14 @@
 //! `OmniRolloutEngine` streams (`Shared` CRN & `Independent` noise), `select_branches`,
 //! `step_batch_latents`, `decode_branch_detections`, `LatentOmniModel`, and GPU `ForwardPlans` replays.
 
+use folo_core::Tensor;
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::{BatchedNoiseMode, OdeSolver, SampleConfig, WorldActionConfig};
 
-use folo_omni::{BatchedOmniRolloutEngine, OmniRolloutEngine};
+use folo_omni::{BatchedOmniRolloutEngine, FuturePyramid, OmniRolloutEngine};
 
 use super::{assert_close, gpu, make_test_image, make_tiny_latent_model, make_tiny_model};
 
@@ -132,6 +133,20 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
     assert_eq!(lstep.raw_latents.dims(), [2, 4, 32, 32]);
     let decoded = lat_batched.decode_latents(&lstep.raw_latents.narrow(0, 1, 1).unwrap()).unwrap();
     assert_eq!(decoded.dims(), [1, 3, 128, 128]);
+
+    // 5. Upfront validation in `reset_tensor_broadcast` and `decode_active_branch_detections`.
+    assert!(batched.reset_tensor_broadcast(Tensor::zeros([6, 32, 32]), None).is_err());
+    assert!(batched.reset_tensor_broadcast(Tensor::zeros([2, 6, 32, 32]), None).is_err());
+    assert!(batched.reset_tensor_broadcast(Tensor::zeros([1, 3, 32, 32]), None).is_err());
+    let bad_fp = FuturePyramid {
+        f3: Tensor::zeros([4, 4, 4]),
+        f4: Tensor::zeros([1, 4, 2, 2]),
+        f5: Tensor::zeros([1, 4, 1, 1]),
+    };
+    assert!(
+        batched.decode_active_branch_detections(&bad_fp, 0, &nms, DEFAULT_IOU_FUSION_ALPHA).is_err(),
+        "malformed 3-D f3 must be rejected even when active_branches == 0"
+    );
 }
 
 #[test]
