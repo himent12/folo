@@ -1,7 +1,8 @@
 # `folo-omni`
 
 Unified **Vision + World Model** engine crate (`FoloOmniModel` & `LatentOmniModel`) combining real-time object
-detection and action-conditioned Rectified Flow world modeling inside a single pure GroupNorm + SiLU model.
+detection, action-conditioned Rectified Flow world modeling, streaming predictive temporal detection, parallel
+batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNorm + SiLU crate.
 
 ## Highlights
 
@@ -19,9 +20,20 @@ detection and action-conditioned Rectified Flow world modeling inside a single p
   - **Dynamics**: 4-level AdaGN + 2-D RoPE Rectified Flow `OmniDynamicsCore` reusing `folo-world`'s `CondEmbed`,
     `AdaGnResBlock`, `BottleneckAttnBlock`, and optional `SpatialMemoryCell`, plus an object-grounded
     `OmniRewardDoneHead`.
-- **Drop-in `folo_world::WorldModel` & `LatentOmniModel`**: works directly with `RolloutEngine`,
-  `BatchedRolloutEngine`, `WorldPlanner`, `WorldEvaluator`, and `WorldVae` (`SpatialCodec`), with full GPU
-  `ForwardPlans::run_many` replay and `wasm32-unknown-unknown` compatibility.
+- **Unified inference runtimes (`OmniModel` for both `FoloOmniModel` & `LatentOmniModel`)**:
+  - **`OmniRolloutEngine`**: extracts `OmniPerceptionContext` **ONCE** per environment step outside the ODE substep
+    loop, emits `FuturePyramid` on the final conditioned evaluation, pre-caches discrete actions + null token on
+    device, and compiles the full step into one cached `folo_gpu::ForwardPlans::run_many` GPU command list.
+  - **`TemporalDetectEngine`**: real-time streaming object detector fusing world-model physics priors via
+    `PredictiveFusionGate` (with a `use_predictive_fusion` A/B toggle) plus O(1)-forked multi-step `anticipate()`.
+  - **`BatchedOmniRolloutEngine`**: evaluates `B` parallel counterfactual trajectories in one batched GPU pass with
+    `ForwardPlans::run_many`, Common Random Numbers (`BatchedNoiseMode::Shared`), on-device `select_branches()`,
+    latent-only `step_batch_latents()`, and single-pass batched `decode_branch_detections()` (zero pixel decode).
+- **Object-Aware GPU MPC planner (`OmniPlanner` & `ObjectAwareBranchScorer`)**:
+  - Supports all four MPC strategies (`Exhaustive`, `BeamSearch` with on-device `select_branches`, `Cem`, `Mppi`),
+    deterministic `f64` scoring over all five `folo_api::OmniPlanObjective` variants (`NeuralReward`, `Approach`,
+    `Avoid`, `AlignAxis`, `KeepVisible`), zero-shot goal switching via `set_objectives()`, fast-path skipping of
+    `decode_future_head` when only `NeuralReward` is active, and optional terminal `WorldValueHead` bootstrapping.
 - **Unified `.folo` container (`folo.task = "omni"`)**: `wasm32`-clean byte serialization plus native atomic save,
   load, inspect, and F16 export.
 
@@ -39,6 +51,19 @@ detection and action-conditioned Rectified Flow world modeling inside a single p
 | [src/model/bridge.rs](src/model/bridge.rs) | `OmniPerceptionContext`, `ObjectPriorInjector`, `FuturePyramid`, `FuturePyramidAdapter` |
 | [src/model/dynamics.rs](src/model/dynamics.rs) | `OmniDynamicsCore`, `OmniRewardDoneHead` |
 | [src/model/mod.rs](src/model/mod.rs) | `FoloOmniModel`, `LatentOmniModel`, `OmniVelocityOutput`, `Module` & `WorldModel` impls |
+| [src/engine/mod.rs](src/engine/mod.rs) | `OmniModel` trait (`FoloOmniModel` & `LatentOmniModel`) and engine re-exports |
+| [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |
+| [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (once-per-step perception context + Euler/Midpoint/Heun + CFG + rescale) |
+| [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + `anticipated_detections`) |
+| [src/engine/temporal_detect.rs](src/engine/temporal_detect.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep` |
+| [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (`select_branches`, `step_batch_latents`, `decode_branch_detections`) |
+| [src/engine/batched/state.rs](src/engine/batched/state.rs) | `BatchedOmniState` and `BatchedOmniStep` batched decoding helpers |
+| [src/planner/mod.rs](src/planner/mod.rs) | `OmniPlannerConfig` and `OmniPlanner` with zero-shot objective switching and warm-start shifting |
+| [src/planner/objectives.rs](src/planner/objectives.rs) | `ObjectAwareBranchScorer` validating and scoring `folo_api::OmniPlanObjective` in `f64` |
+| [src/planner/scoring.rs](src/planner/scoring.rs) | Discounted survival-weighted accumulator, `NeuralReward` fast path, and `WorldValueHead` terminal bootstrapping |
+| [src/planner/tree.rs](src/planner/tree.rs) | `Exhaustive` and `BeamSearch` (in-place `select_branches` + chunked) tree-search planners |
+| [src/planner/sampling.rs](src/planner/sampling.rs) | `Cem` and `Mppi` sampling-based trajectory optimization planners and warm-start shifting |
 | [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
 | [tests/model.rs](tests/model.rs) | Config, scales, rectangular shapes, zero-init invariants, finite-diff `grad_check`, checkpointing, `RolloutEngine`, `LatentOmniModel`, and `.folo` IO tests |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
+| [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `ObjectAwareBranchScorer`, and `OmniPlanner` (CPU + GPU) |

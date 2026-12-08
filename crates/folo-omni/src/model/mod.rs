@@ -401,6 +401,17 @@ impl FoloOmniModel {
         self.detect_head.forward(&future.as_neck_features(), input_hw)
     }
 
+    /// Decode a world-predicted [`FuturePyramid`] into anticipatory [`HeadOutputV2`] detections
+    /// at pixel resolution `input_hw = [height_px, width_px]` using strict evaluation head semantics
+    /// (`HeadMode::O2o` + `PeakSuppress` when `o2o_head == true`, even before `.eval()`).
+    pub fn decode_future_head_eval(
+        &self,
+        future: &FuturePyramid,
+        input_hw: [usize; 2],
+    ) -> Result<HeadOutputV2> {
+        Ok(self.detect_head.forward_with_cls_maps_mode(&future.as_neck_features(), input_hw, true)?.0)
+    }
+
     /// Allocate an independent [`FoloOmniModel`] with identical config, device, dtype, head mode,
     /// and copied tensor values (useful for EMA shadows or isolated evaluation copies).
     pub fn clone_weights(&self) -> Result<Self> {
