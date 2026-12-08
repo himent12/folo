@@ -23,6 +23,7 @@ fn synth_world_passes_check_and_computes_stats_and_resplits() {
         jpeg_quality: 90,
         max_shard_bytes: 256 * 1024 * 1024,
         seed: 77,
+        ..Default::default()
     };
     let written = write_world_synth(&cfg, dir.path()).unwrap();
     assert_eq!(written.episodes, [4, 2]);

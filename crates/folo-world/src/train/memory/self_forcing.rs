@@ -259,6 +259,7 @@ mod tests {
                 frame_mask: vec![1u8; b * t],
                 step_mask,
                 meta: Vec::new(),
+                frame_boxes: None,
             }
         };
 

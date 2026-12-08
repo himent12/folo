@@ -188,6 +188,7 @@ pub(super) fn collate_batch(shared: &Shared, items: &mut Vec<BuiltWindow>) -> Se
     let mut frame_mask = Vec::with_capacity(b * t);
     let mut step_mask = Vec::with_capacity(b * steps);
     let mut meta = Vec::with_capacity(b);
+    let mut frame_boxes = shared.episode_boxes.as_ref().map(|_| Vec::with_capacity(b));
 
     for item in items.drain(..) {
         frames.extend_from_slice(&item.frames_f32);
@@ -199,6 +200,9 @@ pub(super) fn collate_batch(shared: &Shared, items: &mut Vec<BuiltWindow>) -> Se
         frame_mask.extend_from_slice(&item.frame_mask);
         step_mask.extend_from_slice(&item.step_mask);
         meta.push(item.meta);
+        if let (Some(dst), Some(win_boxes)) = (frame_boxes.as_mut(), item.frame_boxes) {
+            dst.push(win_boxes);
+        }
     }
 
     SequenceBatch {
@@ -213,5 +217,6 @@ pub(super) fn collate_batch(shared: &Shared, items: &mut Vec<BuiltWindow>) -> Se
         frame_mask,
         step_mask,
         meta,
+        frame_boxes,
     }
 }

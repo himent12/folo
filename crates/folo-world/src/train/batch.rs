@@ -447,6 +447,7 @@ mod tests {
             frame_mask: vec![0, 1, 1, 1],
             step_mask: step_mask.clone(),
             meta: Vec::new(),
+            frame_boxes: None,
         };
         let cfg_d = WorldModelConfig::new(
             WorldScale::TinyTest,
@@ -472,6 +473,7 @@ mod tests {
             frame_mask: vec![0, 1, 1, 1],
             step_mask,
             meta: Vec::new(),
+            frame_boxes: None,
         };
         let cfg_c =
             WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });
@@ -505,6 +507,7 @@ mod tests {
             frame_mask: vec![1, 1, 1, 1, 1, 0, 0, 0, 1, 1],
             step_mask: vec![1, 1, 1, 1, 0, 0, 0, 1],
             meta: Vec::new(),
+            frame_boxes: None,
         };
         let cfg = WorldModelConfig::new(
             WorldScale::TinyTest,
@@ -571,6 +574,7 @@ mod tests {
             frame_mask: vec![1; 4],
             step_mask: vec![1; 3],
             meta: Vec::new(),
+            frame_boxes: None,
         };
         let cfg = WorldModelConfig::new(
             WorldScale::TinyTest,
@@ -693,6 +697,7 @@ mod tests {
                 1, 1, 1, 1, 1, 1, 1, // lane 2
             ],
             meta: Vec::new(),
+            frame_boxes: None,
         };
         let cfg =
             WorldModelConfig::new(WorldScale::TinyTest, [8, 8], l, WorldActionConfig::Continuous { dim: 2 });

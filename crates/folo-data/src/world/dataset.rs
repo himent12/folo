@@ -3,6 +3,7 @@
 use crate::dataset::Split;
 use crate::error::{DataError, Result};
 use crate::image::{Image, is_image_path, probe_size, read_image};
+use crate::world::boxes::{WorldBoxSidecar, load_world_boxes};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage, locate_world};
 use crate::world::shard::FepShard;
 use crate::world::types::{Action, ActionSpace, DoneFlag};
@@ -74,6 +75,13 @@ pub trait WorldDataset: Send + Sync {
 
     /// Optional UTF-8 JSON metadata for episode `ep`.
     fn get_meta_json(&self, ep: usize) -> Result<Option<String>>;
+
+    /// Loads optional additive per-frame entity bounding boxes (`<split>_boxes.json`) for this split.
+    ///
+    /// Returns `Ok(None)` when no sidecar exists or the dataset does not carry boxes.
+    fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
+        Ok(None)
+    }
 }
 
 /// One episode entry backed by a `.fep` shard.
@@ -106,6 +114,7 @@ enum SplitBacking {
 /// Concrete split of a [`LoadedWorldDataset`], backed by `.fep` shards or loose frame folders.
 #[derive(Clone)]
 pub struct WorldSplitDataset {
+    root: Option<PathBuf>,
     split: Split,
     action_space: ActionSpace,
     fps: f32,
@@ -118,7 +127,7 @@ pub struct WorldSplitDataset {
 
 impl WorldSplitDataset {
     /// Creates an empty split matching `manifest`.
-    pub(crate) fn empty(split: Split, manifest: &WorldManifest) -> Self {
+    pub(crate) fn empty(root: Option<PathBuf>, split: Split, manifest: &WorldManifest) -> Self {
         let backing = match manifest.storage {
             WorldStorage::Packed => {
                 SplitBacking::Packed { shards: Vec::new(), shard_paths: Vec::new(), episodes: Vec::new() }
@@ -126,6 +135,7 @@ impl WorldSplitDataset {
             WorldStorage::Frames => SplitBacking::Frames { episodes: Vec::new() },
         };
         WorldSplitDataset {
+            root,
             split,
             action_space: manifest.action_space.clone(),
             fps: manifest.fps,
@@ -135,6 +145,14 @@ impl WorldSplitDataset {
             codec: manifest.codec,
             backing,
         }
+    }
+
+    /// Loads the optional additive entity bounding-box sidecar (`<split>_boxes.json`) for this split.
+    ///
+    /// Returns `Ok(None)` when no sidecar file is present alongside this dataset.
+    pub fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
+        let Some(root) = &self.root else { return Ok(None) };
+        load_world_boxes(root, self.split.as_str())
     }
 
     /// Frame codec configured for this split.
@@ -292,6 +310,10 @@ impl WorldDataset for WorldSplitDataset {
             }
         }
     }
+
+    fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
+        WorldSplitDataset::load_boxes(self)
+    }
 }
 
 /// An opened world dataset across `train`, `val`, and `test` splits.
@@ -344,7 +366,7 @@ pub fn open_world(path: &Path) -> Result<LoadedWorldDataset> {
     let mut load_split = |split: Split| -> Result<WorldSplitDataset> {
         let rels = manifest.splits.paths(split);
         if rels.is_empty() {
-            return Ok(WorldSplitDataset::empty(split, &manifest));
+            return Ok(WorldSplitDataset::empty(Some(loc.root.clone()), split, &manifest));
         }
         match manifest.storage {
             WorldStorage::Packed => load_packed_split(&loc.root, split, rels, &manifest, &mut sources),
@@ -429,6 +451,7 @@ fn load_packed_split(
         shard_paths.push(full);
     }
     Ok(WorldSplitDataset {
+        root: Some(root.to_path_buf()),
         split,
         action_space: manifest.action_space.clone(),
         fps: manifest.fps,
@@ -473,6 +496,7 @@ fn load_frames_split(
         }
     }
     Ok(WorldSplitDataset {
+        root: Some(root.to_path_buf()),
         split,
         action_space: manifest.action_space.clone(),
         fps: manifest.fps,

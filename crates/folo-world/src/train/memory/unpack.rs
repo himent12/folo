@@ -160,6 +160,7 @@ mod tests {
             frame_mask: vec![0, 1, 1, 1],
             step_mask: step_mask.clone(),
             meta: Vec::new(),
+            frame_boxes: None,
         };
         let cfg_d = WorldModelConfig::new(
             WorldScale::TinyTest,
@@ -184,6 +185,7 @@ mod tests {
             frame_mask: vec![0, 1, 1, 1],
             step_mask,
             meta: Vec::new(),
+            frame_boxes: None,
         };
         let cfg_c =
             WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });

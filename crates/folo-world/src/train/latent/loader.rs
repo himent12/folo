@@ -301,6 +301,7 @@ impl LatentEpochIter {
             frame_mask,
             step_mask,
             meta,
+            frame_boxes: None,
         })
     }
 }

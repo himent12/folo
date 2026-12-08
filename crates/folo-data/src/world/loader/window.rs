@@ -8,6 +8,7 @@ use crate::simd::PlanarRow;
 use crate::simd::hsv::{HsvTables, hsv_row_inplace_scalar, rgb_row_to_planar_fused};
 use crate::simd::planar::{rgb_to_planar_f32_div255, rgb_to_planar_u8};
 use crate::world::augment::{WindowAugmentPlan, resize_frame};
+use crate::world::boxes::FrameBox;
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::ram_cache::CachedEpisode;
 use crate::world::types::WindowMeta;
@@ -34,6 +35,7 @@ pub(super) struct BuiltWindow {
     pub(super) frame_mask: Vec<u8>,
     pub(super) step_mask: Vec<u8>,
     pub(super) meta: WindowMeta,
+    pub(super) frame_boxes: Option<Vec<Vec<FrameBox>>>,
 }
 
 impl Shared {
@@ -187,6 +189,35 @@ impl Shared {
             }
         }
 
+        let frame_boxes = self.episode_boxes.as_ref().map(|all_ep_boxes| {
+            let ep_boxes = &all_ep_boxes[spec.ep];
+            let mut win_boxes = Vec::with_capacity(t_len);
+            let transform_slot = |src: &[FrameBox]| -> Vec<FrameBox> {
+                src.iter()
+                    .filter_map(|b| {
+                        let mapped = b.map_resize(orig_size, self.cfg.size, self.cfg.resize_mode)?;
+                        Some(if plan.flip_lr { mapped.flip_horizontal() } else { mapped })
+                    })
+                    .collect()
+            };
+            let mut repeat_zero_boxes: Option<Vec<FrameBox>> = None;
+            for &maybe_idx in &slot_indices {
+                match maybe_idx {
+                    None => match self.cfg.start_padding {
+                        StartPadding::Zero => win_boxes.push(Vec::new()),
+                        StartPadding::RepeatFirst => {
+                            let cached_first =
+                                repeat_zero_boxes.get_or_insert_with(|| transform_slot(&ep_boxes[0]));
+                            win_boxes.push(cached_first.clone());
+                        }
+                        StartPadding::None => unreachable!("unpadded window has negative frame index"),
+                    },
+                    Some(idx) => win_boxes.push(transform_slot(&ep_boxes[idx])),
+                }
+            }
+            win_boxes
+        });
+
         let meta = WindowMeta {
             episode_index: spec.ep,
             episode_id: self.ds.episode_id(spec.ep).to_string(),
@@ -206,6 +237,7 @@ impl Shared {
             frame_mask,
             step_mask,
             meta,
+            frame_boxes,
         })
     }
 

@@ -288,7 +288,7 @@ fn should_fallback_from_link(e: &std::io::Error) -> bool {
 }
 
 /// Writes `path` atomically via a unique sibling temporary file and rename.
-pub(super) fn write_file_atomic(
+pub(crate) fn write_file_atomic(
     path: &Path,
     write_fn: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<()>,
 ) -> Result<()> {
@@ -320,7 +320,7 @@ pub(super) fn write_file_atomic(
     Ok(())
 }
 
-pub(super) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
     write_file_atomic(path, |w| w.write_all(text.as_bytes()).map_err(|e| DataError::io(path, e)))
 }
 

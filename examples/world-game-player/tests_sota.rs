@@ -65,6 +65,7 @@ fn dit_multistep_self_forcing_isolates_terminated_and_truncated_boundaries() {
         frame_mask: vec![1; 3 * t],
         step_mask: vec![1; 3 * steps],
         meta: Vec::new(),
+        frame_boxes: None,
     };
 
     let dit_cfg = DiTWorldConfig::from_scale(
@@ -150,6 +151,7 @@ fn dit_multistep_self_forcing_isolates_terminated_and_truncated_boundaries() {
         frame_mask: vec![1; 3 * t1],
         step_mask: vec![1; 3 * steps1],
         meta: Vec::new(),
+        frame_boxes: None,
     };
     let (_x1_k1, gt_ctx_k1, act_k1, _, _) = unpack_step(&batch_k1, 1, &dit_cfg.base, Device::Cpu).unwrap();
     assert_eq!(act_k1.to_vec::<u32>().unwrap(), vec![1, 2, 3, 4, 4, 0, 4, 4, 0]);

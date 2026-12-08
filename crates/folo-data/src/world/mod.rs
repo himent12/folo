@@ -4,6 +4,7 @@
 //! IEEE-exact video & tracking metrics.
 
 pub mod augment;
+pub mod boxes;
 pub mod check;
 pub mod dataset;
 pub mod env;
@@ -21,6 +22,10 @@ pub mod synth;
 pub mod types;
 
 pub use augment::{FlipActionMap, ResizeMode, SequenceAugmentConfig, resize_frame};
+pub use boxes::{
+    FrameBox, WorldBoxSidecar, entities_to_frame_boxes, env_entity_classes, export_world_split_to_yolo,
+    load_world_boxes, render_object_mask, save_world_boxes, world_boxes_path,
+};
 pub use check::{WorldCheckIssue, WorldCheckKind, WorldCheckOptions, WorldCheckReport, check_world};
 pub use dataset::{
     EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, LoadedWorldDataset, WorldDataset,
