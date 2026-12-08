@@ -1,0 +1,140 @@
+//! Deterministic, zero-`libm`, 128-bit fingerprinted 6-Axis Unified Vision-World Benchmark Suite.
+//!
+//! Evaluates any unified or single-modality contestant ([`OmniEntry`]) across FOLO's built-in IEEE-exact
+//! synthetic world environments (`folo_data::world::ALL_ENV_NAMES`) along six complementary axes returned in
+//! [`folo_api::OmniEvalReport`]:
+//!
+//! 1. **Clean Detection** ([`folo_api::OmniDetectionAxis`]): stateless single-frame `mAP@0.50`,
+//!    `mAP@0.50:0.95`, precision, recall, and F1 via [`folo_vision::Evaluator`] against exact
+//!    `Environment::render_boxes()`.
+//! 2. **Temporal Stress & Occlusion Recovery** ([`folo_api::OmniStressDetectionAxis`]): replays live streams
+//!    under deterministic zero-`libm` corruptions (`occlusion`, `noise`, `low_light`, `motion_blur`),
+//!    comparing stateless `detect_static` against temporal `step_observe` to measure `recovery_delta_map50`.
+//! 3. **Anticipatory Future Detection** ([`folo_api::OmniForecastAxis`]): scores `step_rollout` anticipated
+//!    detections at configured future horizons against true future `Environment::render_boxes()`.
+//! 4. **World Fidelity, Pixel & Object-Level ACS, Entity Tracking & Reward/Done**
+//!    ([`folo_api::OmniWorldAxis`]): finite-capped PSNR (`MAX_PSNR_DB = 100.0`), SSIM, copy-last delta PSNR,
+//!    pixel ACS accuracy & divergence, class-0 actor Object-Level ACS accuracy, colour-signature entity
+//!    tracking via [`folo_data::world::track_entities_by_color`], reward MAE, and natural termination F1.
+//! 5. **Speed** ([`folo_api::OmniSpeedAxis`]): detection latency, rollout step latency, finite rollout FPS,
+//!    and optional MPC planning rate.
+//! 6. **Closed-Loop MPC Return** (`mpc_episode_return`): optional deterministic closed-loop evaluation when
+//!    `eval_mpc_episodes > 0` and the entry implements [`OmniEntry::plan_action`].
+//!
+//! Pure in-memory library: zero file IO, zero platform `libm` calls, bit-identical deterministic metrics and
+//! 128-bit fingerprints across OS, build profiles, and rayon thread counts.
+
+pub mod config;
+pub mod entries;
+pub mod eval;
+pub mod stress;
+
+use folo_data::Image;
+use folo_data::world::{Action, DoneFlag};
+use folo_vision::Detection;
+
+use crate::world::WorldRolloutContext;
+
+pub use config::{OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig};
+pub use entries::{
+    CopyLastOmniEntry, OmniOracleEntry, StatelessOracleVisionEntry, frame_box_to_xyxy,
+    frame_boxes_to_detections, frame_boxes_to_truths,
+};
+pub use eval::evaluate_omni_entry;
+pub use stress::{OmniStressCondition, SUPPORTED_STRESS_CONDITIONS, apply_stress, validate_stress_condition};
+
+/// Errors returned by the 6-axis unified Vision-World benchmark suite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OmniBenchError {
+    /// Invalid [`OmniBenchConfig`] or stress condition parameter.
+    Config(String),
+    /// Ground-truth environment creation or metric error.
+    Env(String),
+    /// Contestant ([`OmniEntry`]) failed or returned an invalid frame, timing, or non-finite scalar.
+    Entry(String),
+}
+
+impl std::fmt::Display for OmniBenchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OmniBenchError::Config(msg) => write!(f, "invalid omni benchmark config: {msg}"),
+            OmniBenchError::Env(msg) => write!(f, "omni benchmark environment error: {msg}"),
+            OmniBenchError::Entry(msg) => write!(f, "omni benchmark entry error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for OmniBenchError {}
+
+/// Convenience result alias for `folo_bench::omni`.
+pub type Result<T> = std::result::Result<T, OmniBenchError>;
+
+/// Single autoregressive rollout step output returned by [`OmniEntry::step_rollout`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OmniStepOut {
+    /// Optional imagined next RGB frame (must match environment resolution when `Some`).
+    pub frame: Option<Image>,
+    /// Optional current-step pixel-space object detections.
+    pub detections: Vec<Detection>,
+    /// Anticipated pixel-space object detections for the imagined next frame (scored on Axis 3 & Object ACS).
+    pub anticipated_detections: Vec<Detection>,
+    /// Optional predicted scalar reward for this transition.
+    pub reward: Option<f32>,
+    /// Optional predicted termination flag for this transition.
+    pub done: Option<DoneFlag>,
+    /// Wall-clock step latency in milliseconds (`>= 0.0`, finite; excluded from deterministic fingerprint).
+    pub step_ms: f64,
+}
+
+/// Predicted detections and auxiliary scalars at a single future rollout horizon.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OmniForecastOut {
+    /// 1-based future rollout horizon offset.
+    pub horizon: u32,
+    /// Predicted pixel-space object detections at this horizon.
+    pub detections: Vec<Detection>,
+    /// Optional predicted scalar reward at this horizon.
+    pub reward: Option<f32>,
+    /// Optional predicted termination flag at this horizon.
+    pub done: Option<DoneFlag>,
+}
+
+/// Contestant trait evaluated apples-to-apples by [`evaluate_omni_entry`].
+///
+/// Detection coordinates use pixel-space [`folo_vision::Xyxy`] matching the frame `[width, height]` and
+/// class indices matching [`folo_data::world::env_entity_classes`].
+pub trait OmniEntry {
+    /// Display name recorded in [`folo_api::OmniEvalReport::entry_name`].
+    fn name(&self) -> &str;
+
+    /// Stateless single-frame object detection returning `(detections, latency_ms)`.
+    ///
+    /// Used for Axis 1 (clean detection) and Axis 2's stateless baseline on stress-corrupted frames.
+    /// Must not mutate temporal rollout memory.
+    fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)>;
+
+    /// Resets temporal and world-model state from a ground-truth rollout prefix.
+    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()>;
+
+    /// Temporal detection on a live observed (possibly stress-corrupted) frame, returning rescued detections.
+    fn step_observe(
+        &mut self,
+        observed_frame: &Image,
+        prev_action: Option<&Action>,
+    ) -> Result<Vec<Detection>>;
+
+    /// Imagines the next world step (optional frame, anticipated detections, reward, done, and `step_ms`).
+    fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut>;
+
+    /// Optional O(1) state fork for counterfactual branching from the current state.
+    ///
+    /// Returning `None` (default) causes the evaluator to fall back to [`Self::reset`] for the second branch.
+    fn fork(&self) -> Option<Box<dyn OmniEntry>> {
+        None
+    }
+
+    /// Optional closed-loop MPC action selection returning `Ok(Some((action, plan_ms)))` for Axis 6.
+    fn plan_action(&mut self, _ctx: &WorldRolloutContext, _env_name: &str) -> Result<Option<(Action, f64)>> {
+        Ok(None)
+    }
+}

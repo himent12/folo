@@ -22,9 +22,11 @@ second implementation). folo-server depends on it: `src/bench/` stores and sched
 | `src/score/tests.rs` | Hand-worked cases and numerical parity tests for every number of the definitions |
 | `src/world/` | `mod.rs` (`WORLD_BENCH_ENGINE_VERSION`, `WorldEntry`, `WorldStepPrediction`, `OracleEnvEntry`, `CopyLastEntry`, `ConstantActionEntry`, `NoisyOracleEntry`, `NoForkEntry`), `config.rs` (`WorldBenchConfig` + validation), `report.rs` (`WorldEnvReport`, `WorldBenchReport`, `WorldBenchSummary`, deterministic `fingerprint()`) |
 | `src/world/eval/` | 4-axis evaluation engine: `mod.rs` (`evaluate_world_suite`, `evaluate_world_entry`, validation), `horizon.rs` (ground-truth episode generation & horizon/reward/done scoring), `counterfactual.rs` (Axis 2 case generation, rollout & scoring), `tracking.rs` (Axis 3 entity colour probes, HUD cropping & tracking metrics) |
+| `src/omni/` | 6-axis unified Vision-World benchmark suite (`folo_api::OmniEvalReport`): `mod.rs` (`OmniEntry`, `OmniStepOut`, `OmniForecastOut`, `OmniBenchError`), `config.rs` (`OMNI_BENCH_ENGINE_VERSION`, `OmniBenchConfig`), `stress.rs` (deterministic zero-`libm` `occlusion`, `noise`, `low_light`, `motion_blur`), `eval/` (`mod.rs`, `counterfactual.rs`, `fingerprint.rs`: `evaluate_omni_entry` and 128-bit FNV-1a fingerprint), `entries.rs` (`OmniOracleEntry`, `CopyLastOmniEntry`, `StatelessOracleVisionEntry`) |
 | `tests/golden.rs` | Golden digests of every condition's pixels, the canonical JPEG, and one score |
 | `tests/determinism.rs` | Variants and scores are identical for 1, 2, 3 and 8 rayon threads |
 | `tests/world_bench.rs` | Oracle vs copy-last separation, golden fingerprints across rayon thread counts, config validation & JSON safety, counterfactual fork-vs-reset parity |
+| `tests/omni.rs` | 6-axis unified Vision-World oracle upper bounds, copy-last & stateless-vision separation, occlusion recovery, determinism & 128-bit fingerprint stability, fork parity, MPC, and JSON round-trip |
 | `benches/conditions.rs` | Every condition at severity 3 on a 1280 x 720 image (`FOLO_BENCH_IMAGE=<file>` for a real one) |
 | `benches/score.rs` | Scoring 500 images, at about 30 and at 300 detections per image |
 | `examples/contact_sheet.rs` | Contact sheets of every condition at every severity, for looking at a real photo |
@@ -55,6 +57,7 @@ is not intended, the change has a bug.
 | Change a definition of the score | `src/score.rs`; `src/score/tests.rs`; bump `ENGINE_VERSION` and re-bless `tests/golden.rs`; BENCH.md (*Definitions*) |
 | Change what a plan may contain | `check_plan` and its unit tests in `src/plan.rs`; API.md (*Vision benchmarks*) |
 | Change world-model benchmark metrics or probes | `src/world/{config,report,mod}.rs` and `src/world/eval/`; bump `WORLD_BENCH_ENGINE_VERSION` and re-bless `tests/world_bench.rs`; BENCH.md (*World model benchmarks*) |
+| Change unified Vision-World (`omni`) metrics or stress generators | `src/omni/{mod,config,stress,entries}.rs` and `src/omni/eval/`; bump `OMNI_BENCH_ENGINE_VERSION`; update `tests/omni.rs` |
 
 ## Tests and benchmarks
 
