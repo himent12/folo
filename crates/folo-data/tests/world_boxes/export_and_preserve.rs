@@ -338,3 +338,159 @@ fn sidecars_are_preserved_across_pack_frames_to_fep_pack_world_and_split_world_d
         }
     }
 }
+
+/// Creates an escaping filesystem link at `link_path` pointing outside the dataset root.
+/// Uses a file symlink when permitted, falling back on Windows to an unprivileged directory junction
+/// (which `resolve_contained_sidecar` also rejects before checking `is_file`).
+fn create_escaping_link(link_path: &Path, outside_file: &Path, outside_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = outside_dir;
+        std::os::unix::fs::symlink(outside_file, link_path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(outside_file, link_path).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link_path)
+            .arg(outside_dir)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+}
+
+#[test]
+fn pack_rejects_escaping_sidecar_symlink_outside_dataset_root() {
+    let world_dir = TestDir::new("world-boxes-symlink-world");
+    let outside_dir = TestDir::new("world-boxes-symlink-outside");
+    let fep_out = TestDir::new("world-boxes-symlink-fep-out");
+    make_loose_world_with_splits(world_dir.path(), &["train"]);
+
+    let sidecar_path = world_dir.path().join("train_boxes.json");
+    let outside_file = outside_dir.path().join("secret_boxes.json");
+    std::fs::copy(&sidecar_path, &outside_file).unwrap();
+    std::fs::remove_file(&sidecar_path).unwrap();
+
+    assert!(
+        create_escaping_link(&sidecar_path, &outside_file, outside_dir.path()),
+        "expected to create escaping symlink or Windows junction for containment regression test"
+    );
+
+    let ds = open_world(world_dir.path()).unwrap();
+
+    let err_len = packed_world_len(&ds).unwrap_err().to_string();
+    assert!(err_len.contains("outside"), "packed_world_len must reject escaping sidecar: {err_len}");
+
+    let mut tar_buf = Vec::new();
+    let err_pack = pack_world(&ds, &mut tar_buf).unwrap_err().to_string();
+    assert!(err_pack.contains("outside"), "pack_world must reject escaping sidecar: {err_pack}");
+
+    let err_fep = pack_frames_to_fep(world_dir.path(), fep_out.path(), FrameCodec::RawRgb24, 90, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err_fep.contains("outside"), "pack_frames_to_fep must reject escaping sidecar: {err_fep}");
+
+    let err_load = load_world_boxes(world_dir.path(), "train").unwrap_err().to_string();
+    assert!(err_load.contains("outside"), "load_world_boxes must reject escaping sidecar: {err_load}");
+
+    // Clean up the link explicitly before TestDir teardown.
+    let _ = std::fs::remove_file(&sidecar_path).or_else(|_| std::fs::remove_dir(&sidecar_path));
+}
+
+#[test]
+fn export_yolo_rejects_test_when_declared_train_dir_is_missing_or_empty() {
+    let world_dir = TestDir::new("world-boxes-empty-train-src");
+    make_loose_world_with_splits(world_dir.path(), &["train", "test"]);
+
+    // 1. data.yaml declares `train: images/train`, but `images/train` does not exist at all.
+    let out_dir = TestDir::new("world-boxes-empty-train-out");
+    std::fs::write(out_dir.path().join("data.yaml"), "train: images/train\nnames:\n  0: paddle\n  1: ball\n")
+        .unwrap();
+    let err_missing =
+        export_world_split_to_yolo(world_dir.path(), "test", out_dir.path(), 1).unwrap_err().to_string();
+    assert!(err_missing.contains("test"), "unexpected error: {err_missing}");
+    assert!(!out_dir.path().join("images/test").exists());
+    assert!(!out_dir.path().join(".folo-export.lock").exists());
+
+    // 2. `images/train` exists but contains zero supported image files (only a text file).
+    std::fs::create_dir_all(out_dir.path().join("images/train")).unwrap();
+    std::fs::write(out_dir.path().join("images/train/README.txt"), "not an image").unwrap();
+    let err_empty =
+        export_world_split_to_yolo(world_dir.path(), "test", out_dir.path(), 1).unwrap_err().to_string();
+    assert!(err_empty.contains("test"), "unexpected error: {err_empty}");
+    assert!(!out_dir.path().join("images/test").exists());
+    assert!(!out_dir.path().join(".folo-export.lock").exists());
+
+    // 3. Once `images/train` actually holds a supported image, exporting `test` succeeds and opens cleanly.
+    let img = Image { width: 16, height: 16, data: vec![80u8; 16 * 16 * 3] };
+    write_image(&img, &out_dir.path().join("images/train/sample.png"), ImageFormat::Png).unwrap();
+    std::fs::create_dir_all(out_dir.path().join("labels/train")).unwrap();
+    std::fs::write(out_dir.path().join("labels/train/sample.txt"), "0 0.5 0.5 0.2 0.2\n").unwrap();
+
+    let n_test = export_world_split_to_yolo(world_dir.path(), "test", out_dir.path(), 1).unwrap();
+    assert_eq!(n_test, 2);
+    assert!(!out_dir.path().join(".folo-export.lock").exists());
+    let ds = open(out_dir.path()).unwrap();
+    assert_eq!(ds.split_sizes(), [1, 0, 2]);
+}
+
+#[test]
+fn export_yolo_enforces_exclusive_lockfile_and_releases_on_success_or_failure() {
+    let world_dir = TestDir::new("world-boxes-lock-src");
+    let out_dir = TestDir::new("world-boxes-lock-out");
+    make_loose_world_with_splits(world_dir.path(), &["train", "val", "test"]);
+
+    // 1. Fresh export acquires and cleanly releases `.folo-export.lock`.
+    export_world_split_to_yolo(world_dir.path(), "train", out_dir.path(), 1).unwrap();
+    let lock_path = out_dir.path().join(".folo-export.lock");
+    assert!(!lock_path.exists(), "lockfile must be removed after successful export");
+
+    // 2. Held lockfile rejects a concurrent export cleanly and does NOT delete the holder's lockfile.
+    std::fs::write(&lock_path, "pid=999999\n").unwrap();
+    let err = export_world_split_to_yolo(world_dir.path(), "val", out_dir.path(), 1).unwrap_err();
+    let err_msg = err.to_string();
+    assert!(err_msg.contains(".folo-export.lock"), "expected lock error message, got: {err_msg}");
+    assert!(lock_path.exists(), "rejected exporter must never delete another caller's lockfile");
+    assert!(!out_dir.path().join("images/val").exists());
+
+    // 3. Releasing the lock allows subsequent export to succeed and clean up its lockfile.
+    std::fs::remove_file(&lock_path).unwrap();
+    export_world_split_to_yolo(world_dir.path(), "val", out_dir.path(), 1).unwrap();
+    assert!(!lock_path.exists(), "lockfile must be removed after incremental export");
+
+    // 4. Failed incremental export (duplicate split) also cleans up its lockfile.
+    assert!(export_world_split_to_yolo(world_dir.path(), "val", out_dir.path(), 1).is_err());
+    assert!(!lock_path.exists(), "lockfile must be removed after failed incremental export");
+
+    // 5. Concurrent multi-thread race into the same output directory never corrupts data.yaml or leaks lock.
+    let race_dir = TestDir::new("world-boxes-lock-race-out");
+    export_world_split_to_yolo(world_dir.path(), "train", race_dir.path(), 1).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let w1 = world_dir.path().to_path_buf();
+    let r1 = race_dir.path().to_path_buf();
+    let b1 = barrier.clone();
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        export_world_split_to_yolo(&w1, "val", &r1, 1)
+    });
+    let w2 = world_dir.path().to_path_buf();
+    let r2 = race_dir.path().to_path_buf();
+    let b2 = barrier;
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        export_world_split_to_yolo(&w2, "test", &r2, 1)
+    });
+    let res1 = t1.join().unwrap();
+    let res2 = t2.join().unwrap();
+    assert!(
+        res1.is_ok() || res2.is_ok(),
+        "at least one concurrent exporter must succeed: {res1:?}, {res2:?}"
+    );
+    assert!(!race_dir.path().join(".folo-export.lock").exists(), "lockfile must not leak after race");
+    let ds = open(race_dir.path()).unwrap();
+    assert_eq!(ds.split(Split::Train).len(), 2);
+    assert!(check(race_dir.path(), &CheckOptions::default()).unwrap().issues.is_empty());
+}

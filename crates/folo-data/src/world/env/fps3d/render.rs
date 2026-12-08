@@ -327,6 +327,34 @@ impl Fps3dEnv {
         Image { width: w as u32, height: h as u32, data }
     }
 
+    /// Visits every opaque overlay rectangle (HUD, viewmodel, muzzle flash, crosshair, damage borders)
+    /// drawn on top of 3D sprites in [`Self::render_frame`].
+    fn for_each_overlay_rect(&self, w: usize, h: usize, mut f: impl FnMut([usize; 4])) {
+        let (cx, cy_px) = (w / 2, h / 2);
+        let (gun_w, gun_h) = ((w / 7).max(6), (h / 5).max(6));
+        let recoil = if self.muzzle_timer > 0 { (h / 32).max(1) } else { 0 };
+        let (gx0, gy0) = (cx.saturating_sub(gun_w / 2), h.saturating_sub(gun_h) + recoil);
+        if self.muzzle_timer > 0 {
+            let fl = (w.min(h) / 14).max(3);
+            f([cx.saturating_sub(fl), gy0.saturating_sub(fl), cx + fl, gy0 + 1]);
+            f([cx.saturating_sub(fl / 2), gy0.saturating_sub(fl / 2), cx + (fl / 2).max(1), gy0]);
+            f([cx, cy_px, (cx + 1).min(w), gy0]);
+        }
+        f([gx0, gy0, gx0 + gun_w, h]);
+
+        let arm = (w.min(h) / 28).max(2);
+        f([cx.saturating_sub(arm), cy_px, cx + arm + 1, cy_px + 1]);
+        f([cx, cy_px.saturating_sub(arm), cx + 1, cy_px + arm + 1]);
+
+        let hud_h = (h / 16).max(3);
+        f([0, 0, w, hud_h + 2]);
+        if self.damage_flash > 0 {
+            let b = (w.min(h) / 24).max(1);
+            f([0, hud_h + 2, b, h]);
+            f([w.saturating_sub(b), hud_h + 2, w, h]);
+        }
+    }
+
     pub(super) fn compute_render_boxes(&self) -> Vec<FrameBox> {
         let res = self.cfg.resolution;
         let classes = env_entity_classes("fps3d").unwrap_or(&[]);
@@ -334,43 +362,94 @@ impl Fps3dEnv {
             return Vec::new();
         }
         let cam = self.camera();
+        let projected = self.collect_projected_sprites(&cam);
+        if projected.is_empty() {
+            return Vec::new();
+        }
         let mut z_buf = vec![1e6f32; cam.w];
         for (x, z_slot) in z_buf.iter_mut().enumerate() {
             *z_slot = self.cast_wall_column(&cam, x).0;
         }
-        let projected = self.collect_projected_sprites(&cam);
-        let mut boxes = Vec::with_capacity(projected.len());
+
+        // Compute the tight union screen rect of all projected sprites to bound the ownership buffer.
+        let (mut ux0, mut uy0) = (usize::MAX, usize::MAX);
+        let (mut ux1, mut uy1) = (0usize, 0usize);
         for sp in &projected {
+            ux0 = ux0.min(sp.x0);
+            uy0 = uy0.min(sp.y0);
+            ux1 = ux1.max(sp.x1);
+            uy1 = uy1.max(sp.y1);
+        }
+        if ux0 >= ux1 || uy0 >= uy1 {
+            return Vec::new();
+        }
+        let (uw, uh) = (ux1 - ux0, uy1 - uy0);
+        let mut owner = vec![u32::MAX; uw * uh];
+
+        // 1. Paint sprite pixel ownership in exact back-to-front renderer draw order (nearer overwrites farther).
+        for (idx, sp) in projected.iter().enumerate() {
+            let tag = idx as u32;
+            for_each_visible_sprite_pixel(sp, &z_buf, |x, y, _| {
+                owner[(y - uy0) * uw + (x - ux0)] = tag;
+            });
+        }
+
+        // 2. Clear opaque HUD/viewmodel/crosshair/overlay regions drawn over sprites in render_frame.
+        self.for_each_overlay_rect(cam.w, cam.h, |rect| {
+            let rx0 = rect[0].clamp(ux0, ux1);
+            let ry0 = rect[1].clamp(uy0, uy1);
+            let rx1 = rect[2].clamp(ux0, ux1);
+            let ry1 = rect[3].clamp(uy0, uy1);
+            if rx0 >= rx1 || ry0 >= ry1 {
+                return;
+            }
+            for y in ry0..ry1 {
+                let row = &mut owner[(y - uy0) * uw + (rx0 - ux0)..(y - uy0) * uw + (rx1 - ux0)];
+                row.fill(u32::MAX);
+            }
+        });
+
+        // 3. Accumulate final visible pixel bounding boxes per sprite from surviving pixel ownership.
+        let mut bounds = vec![(usize::MAX, usize::MAX, 0usize, 0usize); projected.len()];
+        for dy in 0..uh {
+            let y = uy0 + dy;
+            let row = &owner[dy * uw..(dy + 1) * uw];
+            for (dx, &own) in row.iter().enumerate() {
+                if own != u32::MAX {
+                    let x = ux0 + dx;
+                    let b = &mut bounds[own as usize];
+                    if x < b.0 {
+                        b.0 = x;
+                    }
+                    if y < b.1 {
+                        b.1 = y;
+                    }
+                    if x > b.2 {
+                        b.2 = x;
+                    }
+                    if y > b.3 {
+                        b.3 = y;
+                    }
+                }
+            }
+        }
+
+        let mut boxes = Vec::with_capacity(projected.len());
+        for (sp, &(min_x, min_y, max_x, max_y)) in projected.iter().zip(&bounds) {
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
             let Some(cid) = classes.iter().position(|&c| c == sp.kind.class_name()).map(|i| i as u32) else {
                 continue;
             };
-            let (mut min_x, mut min_y) = (usize::MAX, usize::MAX);
-            let (mut max_x, mut max_y) = (0usize, 0usize);
-            for_each_visible_sprite_pixel(sp, &z_buf, |x, y, _| {
-                if x < min_x {
-                    min_x = x;
-                }
-                if y < min_y {
-                    min_y = y;
-                }
-                if x > max_x {
-                    max_x = x;
-                }
-                if y > max_y {
-                    max_y = y;
-                }
-            });
-            if min_x <= max_x
-                && min_y <= max_y
-                && let Some(fb) = rect_to_frame_box(
-                    cid,
-                    min_x as f32,
-                    min_y as f32,
-                    (max_x + 1) as f32,
-                    (max_y + 1) as f32,
-                    res,
-                )
-            {
+            if let Some(fb) = rect_to_frame_box(
+                cid,
+                min_x as f32,
+                min_y as f32,
+                (max_x + 1) as f32,
+                (max_y + 1) as f32,
+                res,
+            ) {
                 boxes.push(fb);
             }
         }
@@ -423,5 +502,88 @@ mod tests {
         // Turn 180 degrees away (west, yaw = PI) -> enemy is behind camera, must emit 0 boxes.
         env.yaw = std::f32::consts::PI;
         assert!(env.render_boxes().is_empty(), "enemy behind camera must not appear in render_boxes");
+    }
+
+    #[test]
+    fn sprite_overlap_and_hud_exclusion_reflect_final_pixel_ownership() {
+        use super::super::{Pickup, PickupKind};
+        use crate::world::boxes::env_entity_classes;
+
+        let classes = env_entity_classes("fps3d").unwrap();
+        let enemy_cid = classes.iter().position(|&c| c == "enemy").unwrap() as u32;
+        let health_cid = classes.iter().position(|&c| c == "health_pickup").unwrap() as u32;
+
+        // Open central room around rows y=5..6 (cells x=2..9 are open in MAP_GRID).
+        let mut env = Fps3dEnv::new(EnvConfig { resolution: [96, 96], ..Default::default() });
+        env.px = 4.5;
+        env.py = 5.5;
+        env.yaw = 0.0; // looking directly east (+x)
+        env.projectiles.clear();
+        env.pickups.clear();
+
+        // 1. Place a nearer enemy at x=6.0 directly blocking a smaller health pickup behind it at x=7.2.
+        env.enemies = vec![Enemy {
+            id: 1,
+            x: 6.0,
+            y: 5.5,
+            vx: 0.0,
+            vy: 0.0,
+            hp: 2,
+            fire_cd: 99,
+            contact_cd: 0,
+            flash: 0,
+            strafe_sign: 1.0,
+        }];
+        env.pickups = vec![Pickup { id: 2, x: 7.2, y: 5.5, kind: PickupKind::Health, active: true }];
+
+        let boxes_blocked = env.render_boxes();
+        assert_eq!(
+            boxes_blocked.len(),
+            1,
+            "completely occluded pickup behind enemy must have no phantom box"
+        );
+        assert_eq!(boxes_blocked[0].class_id, enemy_cid);
+
+        // 2. Shift the health pickup slightly right (y=6.12) so its right edge peeks out beside the nearer enemy.
+        env.pickups[0].y = 6.12;
+        let boxes_partial = env.render_boxes();
+        let peek_box = boxes_partial
+            .iter()
+            .find(|b| b.class_id == health_cid)
+            .expect("partially peeking pickup must emit a box");
+        // Now remove the blocking enemy and verify the unoccluded pickup box is wider and extends further left!
+        env.enemies.clear();
+        let boxes_unblocked = env.render_boxes();
+        let full_box = boxes_unblocked
+            .iter()
+            .find(|b| b.class_id == health_cid)
+            .expect("unblocked pickup must emit a box");
+        assert!(
+            peek_box.w < full_box.w && (peek_box.cx - peek_box.w * 0.5) > (full_box.cx - full_box.w * 0.5),
+            "partially occluded pickup box {peek_box:?} must tightly shrink to its visible peeking pixels vs full {full_box:?}"
+        );
+
+        // 3. Verify HUD exclusion: a close enemy whose sprite extends up into y < hud_h + 2 has y0 >= hud_h + 2.
+        env.pickups.clear();
+        env.enemies = vec![Enemy {
+            id: 3,
+            x: 5.05,
+            y: 5.5,
+            vx: 0.0,
+            vy: 0.0,
+            hp: 2,
+            fire_cd: 99,
+            contact_cd: 0,
+            flash: 0,
+            strafe_sign: 1.0,
+        }];
+        let close_boxes = env.render_boxes();
+        assert_eq!(close_boxes.len(), 1);
+        let hud_cutoff = (96usize / 16 + 2) as f32;
+        let y0_px = (close_boxes[0].cy - close_boxes[0].h * 0.5) * 96.0;
+        assert!(
+            y0_px >= hud_cutoff - 1e-4,
+            "close sprite box top ({y0_px}) must exclude top HUD band (< {hud_cutoff})"
+        );
     }
 }

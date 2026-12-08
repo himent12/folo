@@ -8,26 +8,28 @@
 //! Zero `libm` calls: uses only IEEE basic ops (`+ - * / sqrt floor ceil round rem_euclid`) and
 //! `synthetic::math::sin_cos`.
 
-use crate::buffers;
+mod render;
+
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::math;
-use crate::world::env::{EnvConfig, Environment, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb};
+use crate::world::boxes::FrameBox;
+use crate::world::env::{EnvConfig, Environment};
 use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
 
-const ROAD_SEGS: usize = 180;
-const DRAW_DIST: usize = 44;
-const NEAR_Z: f32 = 0.6;
-const CAM_H: f32 = 1.65;
-const CAM_D: f32 = 1.15;
+pub(super) const ROAD_SEGS: usize = 180;
+pub(super) const DRAW_DIST: usize = 44;
+pub(super) const NEAR_Z: f32 = 0.6;
+pub(super) const CAM_H: f32 = 1.65;
+pub(super) const CAM_D: f32 = 1.15;
 const BASE_MAX_SPEED: f32 = 1.15;
-const BOOST_MAX_SPEED: f32 = 1.62;
+pub(super) const BOOST_MAX_SPEED: f32 = 1.62;
 const INITIAL_HP: u32 = 2;
 
-const PLAYER_RGB: [u8; 3] = [245, 75, 45];
+pub(super) const PLAYER_RGB: [u8; 3] = [245, 75, 45];
 const CHECKPOINT_RGB: [u8; 3] = [245, 245, 245];
-const BOOST_RGB: [u8; 3] = [45, 240, 250];
+pub(super) const BOOST_RGB: [u8; 3] = [45, 240, 250];
 const RIVAL_PALETTE: [[u8; 3]; 4] = [
     [245, 205, 40], // electric yellow
     [230, 60, 185], // neon magenta
@@ -36,66 +38,66 @@ const RIVAL_PALETTE: [[u8; 3]; 4] = [
 ];
 
 #[derive(Clone, Copy)]
-struct RoadSeg {
-    curve: f32,
-    elev: f32,
+pub(super) struct RoadSeg {
+    pub(super) curve: f32,
+    pub(super) elev: f32,
 }
 
 #[derive(Clone)]
-struct Rival {
-    id: u32,
-    z: f32,
-    lane_x: f32,
-    target_lane: f32,
-    speed: f32,
-    color: [u8; 3],
-    prev_screen: Option<(f32, f32)>,
+pub(super) struct Rival {
+    pub(super) id: u32,
+    pub(super) z: f32,
+    pub(super) lane_x: f32,
+    pub(super) target_lane: f32,
+    pub(super) speed: f32,
+    pub(super) color: [u8; 3],
+    pub(super) prev_screen: Option<(f32, f32)>,
 }
 
 #[derive(Clone)]
-struct BoostPad {
-    id: u32,
-    seg: usize,
-    lane_x: f32,
-    cooldown: u32,
-    occupied: bool,
-    prev_screen: Option<(f32, f32)>,
+pub(super) struct BoostPad {
+    pub(super) id: u32,
+    pub(super) seg: usize,
+    pub(super) lane_x: f32,
+    pub(super) cooldown: u32,
+    pub(super) occupied: bool,
+    pub(super) prev_screen: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy)]
-struct ProjSeg {
-    sx: f32,
-    sy: f32,
-    rw: f32,
-    seg_idx: usize,
+pub(super) struct ProjSeg {
+    pub(super) sx: f32,
+    pub(super) sy: f32,
+    pub(super) rw: f32,
+    pub(super) seg_idx: usize,
 }
 
 /// Interactive perspective 3D highway / circuit racer environment.
 #[derive(Clone)]
 pub struct Racer3dEnv {
-    cfg: EnvConfig,
+    pub(super) cfg: EnvConfig,
     continuous: bool,
     rng: Rng,
     step_count: u32,
     score: f32,
-    hp: u32,
+    pub(super) hp: u32,
     laps: u32,
     last_events: u32,
     done: DoneFlag,
-    player_x: f32,
-    player_z: f32,
+    pub(super) player_x: f32,
+    pub(super) player_z: f32,
     prev_player_sx: f32,
     prev_cp_screen: Option<(f32, f32)>,
-    speed: f32,
-    last_steer: f32,
-    last_throttle: f32,
-    sky_offset: f32,
-    boost_timer: u32,
+    pub(super) speed: f32,
+    pub(super) last_steer: f32,
+    pub(super) last_throttle: f32,
+    pub(super) sky_offset: f32,
+    pub(super) boost_timer: u32,
     invuln_cd: u32,
-    hit_flash: u8,
-    segments: Vec<RoadSeg>,
-    rivals: Vec<Rival>,
-    boost_pads: Vec<BoostPad>,
+    pub(super) hit_flash: u8,
+    pub(super) segments: Vec<RoadSeg>,
+    pub(super) rivals: Vec<Rival>,
+    pub(super) boost_pads: Vec<BoostPad>,
 }
 
 impl Racer3dEnv {
@@ -159,7 +161,7 @@ impl Racer3dEnv {
 
     /// Computes forward track distance from `from_z` to `to_z` modulo `ROAD_SEGS` in `[0, ROAD_SEGS)`.
     #[inline]
-    fn forward_dz(from_z: f32, to_z: f32) -> f32 {
+    pub(super) fn forward_dz(from_z: f32, to_z: f32) -> f32 {
         (to_z - from_z).rem_euclid(ROAD_SEGS as f32)
     }
 
@@ -174,71 +176,8 @@ impl Racer3dEnv {
         d
     }
 
-    fn project_road(&self) -> [ProjSeg; DRAW_DIST + 1] {
-        let wf = self.cfg.resolution[0] as f32;
-        let hf = self.cfg.resolution[1] as f32;
-        let horizon_y = hf * 0.44;
-        let base_seg = (self.player_z.floor() as usize) % ROAD_SEGS;
-        let seg_frac = self.player_z - self.player_z.floor();
-        let next_seg = (base_seg + 1) % ROAD_SEGS;
-        let base_elev =
-            self.segments[base_seg].elev * (1.0 - seg_frac) + self.segments[next_seg].elev * seg_frac;
-        let cam_y = base_elev + CAM_H;
-
-        let mut out = [ProjSeg { sx: wf * 0.5, sy: hf, rw: wf * 0.4, seg_idx: base_seg }; DRAW_DIST + 1];
-        let mut x_acc = 0.0f32;
-        let mut dx_curve = -self.segments[base_seg].curve * seg_frac * 0.075;
-
-        for (n, slot) in out.iter_mut().enumerate() {
-            let seg_idx = (base_seg + n) % ROAD_SEGS;
-            let dz = (n as f32 - seg_frac).max(0.22);
-            let scale = CAM_D / dz;
-            let world_x = x_acc - self.player_x;
-            let rel_y = self.segments[seg_idx].elev - cam_y;
-            let sx = wf * 0.5 + world_x * scale * wf * 0.46;
-            let sy = horizon_y - rel_y * scale * hf * 0.36;
-            let rw = scale * wf * 0.46;
-            *slot = ProjSeg { sx, sy, rw, seg_idx };
-            dx_curve += self.segments[seg_idx].curve * 0.075;
-            x_acc += dx_curve;
-        }
-        out
-    }
-
-    /// Projects `(obj_z, lane_x)` onto `(sx, sy, rw, dz, seg_n)` using pre-projected road segments.
-    fn project_on_road_at(
-        player_z: f32,
-        proj: &[ProjSeg; DRAW_DIST + 1],
-        obj_z: f32,
-        lane_x: f32,
-    ) -> Option<(f32, f32, f32, f32, usize)> {
-        let dz = Self::forward_dz(player_z, obj_z);
-        if dz < NEAR_Z || dz >= (DRAW_DIST - 1) as f32 {
-            return None;
-        }
-        let seg_frac = player_z - player_z.floor();
-        let f_idx = dz + seg_frac;
-        let i0 = (f_idx.floor() as usize).min(DRAW_DIST - 1);
-        let t = (f_idx - i0 as f32).clamp(0.0, 1.0);
-        let p0 = proj[i0];
-        let p1 = proj[i0 + 1];
-        let cx = p0.sx + (p1.sx - p0.sx) * t;
-        let sy = p0.sy + (p1.sy - p0.sy) * t;
-        let rw = p0.rw + (p1.rw - p0.rw) * t;
-        Some((cx + lane_x * rw, sy, rw, dz, i0))
-    }
-
-    fn project_on_road(
-        &self,
-        proj: &[ProjSeg; DRAW_DIST + 1],
-        obj_z: f32,
-        lane_x: f32,
-    ) -> Option<(f32, f32, f32, f32, usize)> {
-        Self::project_on_road_at(self.player_z, proj, obj_z, lane_x)
-    }
-
     #[inline]
-    fn player_screen_x(&self) -> f32 {
+    pub(super) fn player_screen_x(&self) -> f32 {
         let wf = self.cfg.resolution[0] as f32;
         wf * 0.5 + self.last_steer * wf * 0.035
     }
@@ -257,83 +196,6 @@ impl Racer3dEnv {
                 4 => (0.85, 0.7),  // right
                 _ => (0.0, 0.0),   // coast
             },
-        }
-    }
-}
-
-fn draw_car_sprite(
-    data: &mut [u8],
-    dims: [usize; 2],
-    rect: [f32; 4],
-    clip_y: f32,
-    body_col: [u8; 3],
-    (braking, boosting): (bool, bool),
-) {
-    let [w, h] = dims;
-    let [cx, bottom_y, car_w, car_h] = rect;
-    let x0 = ((cx - car_w * 0.5).floor() as isize).max(0) as usize;
-    let x1 = ((cx + car_w * 0.5).ceil() as isize).min(w as isize).max(0) as usize;
-    let y_top = bottom_y - car_h;
-    let y0 = (y_top.floor() as isize).max(0) as usize;
-    let y1 = (bottom_y.min(clip_y).ceil() as isize).min(h as isize).max(0) as usize;
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let dark_body = lerp_rgb([18, 20, 28], body_col, 0.55);
-    let glass = [32, 46, 72];
-    let tire = [22, 24, 30];
-    let tail = if braking { [255, 65, 45] } else { [225, 38, 38] };
-
-    for py in y0..y1 {
-        let v = ((py as f32 + 0.5 - y_top) / car_h.max(1.0)).clamp(0.0, 1.0);
-        for px in x0..x1 {
-            let u = ((px as f32 + 0.5 - (cx - car_w * 0.5)) / car_w.max(1.0)).clamp(0.0, 1.0);
-            let ax = (u - 0.5).abs() * 2.0; // [0, 1] from center
-            let col = if v < 0.28 {
-                // Roof / canopy tapered top.
-                if ax > 0.62 {
-                    None
-                } else if v > 0.08 && ax < 0.46 {
-                    Some(glass)
-                } else {
-                    Some(body_col)
-                }
-            } else if v < 0.42 {
-                // Rear deck & spoiler bar.
-                if ax > 0.92 {
-                    None
-                } else if v < 0.34 {
-                    Some(dark_body)
-                } else {
-                    Some(body_col)
-                }
-            } else if v < 0.78 {
-                // Main lower chassis with glowing taillights.
-                if (0.50..0.68).contains(&v) && ax > 0.52 && ax < 0.86 {
-                    Some(tail)
-                } else if ax > 0.88 {
-                    Some(dark_body)
-                } else {
-                    Some(body_col)
-                }
-            } else {
-                // Tires + rear diffuser + optional booster flames.
-                if ax > 0.54 {
-                    Some(tire)
-                } else if boosting && ax > 0.14 && ax < 0.42 {
-                    Some(if v > 0.88 { [255, 240, 115] } else { [65, 240, 255] })
-                } else if v < 0.90 {
-                    Some([38, 42, 52])
-                } else {
-                    None
-                }
-            };
-            if let Some(rgb) = col {
-                let off = (py * w + px) * 3;
-                data[off] = rgb[0];
-                data[off + 1] = rgb[1];
-                data[off + 2] = rgb[2];
-            }
         }
     }
 }
@@ -595,252 +457,11 @@ impl Environment for Racer3dEnv {
     }
 
     fn render(&self) -> Image {
-        let w = self.cfg.resolution[0] as usize;
-        let h = self.cfg.resolution[1] as usize;
-        let wf = w as f32;
-        let hf = h as f32;
-        let horizon_y = (hf * 0.44).round() as usize;
-        let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).expect("racer3d image size overflow");
-        let mut data = buffers::scratch(len);
+        self.render_frame()
+    }
 
-        // 1. Sunset sky gradient + sun + parallax mountains & skyline.
-        for y in 0..h {
-            let row = &mut data[y * w * 3..(y + 1) * w * 3];
-            if y < horizon_y {
-                let t = y as f32 / horizon_y.max(1) as f32;
-                let col = lerp_rgb([24, 58, 134], [242, 148, 88], t * t);
-                for px in row.as_chunks_mut::<3>().0 {
-                    *px = col;
-                }
-            } else {
-                // Fallback distant grass below horizon.
-                for px in row.as_chunks_mut::<3>().0 {
-                    *px = [36, 118, 54];
-                }
-            }
-        }
-
-        // Sun disc near horizon shifted by sky parallax.
-        let sun_x = ((0.68 - self.sky_offset).rem_euclid(1.0)) * wf;
-        let sun_y = hf * 0.28;
-        let sun_r = (wf.min(hf) * 0.085).max(3.0);
-        let sx0 = ((sun_x - sun_r).floor() as isize).max(0) as usize;
-        let sx1 = ((sun_x + sun_r).ceil() as isize).min(w as isize).max(0) as usize;
-        let sy0 = ((sun_y - sun_r).floor() as isize).max(0) as usize;
-        let sy1 = ((sun_y + sun_r).ceil() as isize).min(horizon_y as isize).max(0) as usize;
-        for py in sy0..sy1 {
-            let dy = py as f32 + 0.5 - sun_y;
-            for px in sx0..sx1 {
-                let dx = px as f32 + 0.5 - sun_x;
-                if dx * dx + dy * dy <= sun_r * sun_r {
-                    let off = (py * w + px) * 3;
-                    data[off] = 255;
-                    data[off + 1] = 224;
-                    data[off + 2] = 128;
-                }
-            }
-        }
-
-        // Parallax mountain ridges + distant skyline silhouette.
-        for x in 0..w {
-            let u = (x as f32 / wf + self.sky_offset).rem_euclid(1.0);
-            let (m1, _) = math::sin_cos(u * TAU * 3.0);
-            let (m2, _) = math::sin_cos(u * TAU * 7.0 + 1.1);
-            let peak_h = (hf * (0.09 + 0.045 * m1.abs() + 0.025 * m2.abs())).round() as usize;
-            let top = horizon_y.saturating_sub(peak_h);
-            for y in top..horizon_y {
-                let off = (y * w + x) * 3;
-                data[off] = 68;
-                data[off + 1] = 56;
-                data[off + 2] = 98;
-            }
-            // Nearer skyline blocks.
-            let u2 = (x as f32 / wf + self.sky_offset * 1.8).rem_euclid(1.0);
-            let blk = (u2 * 24.0).floor() as usize;
-            let spire = if blk.is_multiple_of(5) {
-                (hf * 0.055) as usize
-            } else if blk.is_multiple_of(3) {
-                (hf * 0.038) as usize
-            } else {
-                (hf * 0.022) as usize
-            };
-            let s_top = horizon_y.saturating_sub(spire);
-            for y in s_top..horizon_y {
-                let off = (y * w + x) * 3;
-                data[off] = 42;
-                data[off + 1] = 38;
-                data[off + 2] = 66;
-            }
-        }
-
-        // 2. Project 3D road segments and rasterize strips bottom-to-top with hill clipping.
-        let proj = self.project_road();
-        let mut clip_y = [hf; DRAW_DIST + 1];
-        let mut max_y = hf;
-
-        for n in 0..DRAW_DIST {
-            let p0 = proj[n];
-            let p1 = proj[n + 1];
-            clip_y[n] = max_y;
-            if p1.sy >= max_y || p0.sy <= p1.sy + 0.01 {
-                continue;
-            }
-            let y_top = (p1.sy.ceil() as isize).max(0) as usize;
-            let y_bot = (p0.sy.min(max_y).ceil() as isize).min(h as isize).max(0) as usize;
-            if y_top >= y_bot {
-                max_y = max_y.min(p1.sy);
-                continue;
-            }
-
-            let seg_idx = p0.seg_idx;
-            let band = (seg_idx / 2) & 1 == 0;
-            let is_start = seg_idx <= 1;
-            let grass_col = if band { [44, 142, 64] } else { [34, 118, 52] };
-            let curb_col = if band { [230, 48, 48] } else { [242, 244, 248] };
-            let road_col = if band { [62, 66, 76] } else { [52, 56, 66] };
-            let pad_on_seg = self.boost_pads.iter().find(|bp| bp.seg == seg_idx && bp.cooldown == 0);
-
-            let dy_span = (p0.sy - p1.sy).max(0.01);
-            for y in y_top..y_bot {
-                let t = ((p0.sy - (y as f32 + 0.5)) / dy_span).clamp(0.0, 1.0);
-                let cx = p0.sx + (p1.sx - p0.sx) * t;
-                let rw = (p0.rw + (p1.rw - p0.rw) * t).max(1.0);
-                let curb_w = (rw * 0.14).max(1.0);
-                let road_l = cx - rw;
-                let road_r = cx + rw;
-                let curb_l = road_l - curb_w;
-                let curb_r = road_r + curb_w;
-                let lane_w = (rw * 0.032).max(0.8);
-                let row = &mut data[y * w * 3..(y + 1) * w * 3];
-
-                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let fx = x as f32 + 0.5;
-                    *px = if fx < curb_l || fx > curb_r {
-                        grass_col
-                    } else if fx < road_l || fx > road_r {
-                        curb_col
-                    } else if is_start {
-                        let chk = (((fx - road_l) / (rw * 0.25)).floor() as i32 + (y as i32 / 2)) & 1 == 0;
-                        if chk { [242, 244, 248] } else { [26, 28, 34] }
-                    } else {
-                        let lane_u = (fx - cx) / rw; // [-1, 1]
-                        if let Some(bp) = pad_on_seg
-                            && (lane_u - bp.lane_x).abs() < 0.24
-                        {
-                            if ((y as i32) & 1) == 0 { BOOST_RGB } else { [252, 224, 65] }
-                        } else if band
-                            && ((lane_u + 0.333).abs() * rw < lane_w || (lane_u - 0.333).abs() * rw < lane_w)
-                        {
-                            [228, 232, 240]
-                        } else {
-                            road_col
-                        }
-                    };
-                }
-            }
-            max_y = max_y.min(p1.sy);
-        }
-        clip_y[DRAW_DIST] = max_y;
-
-        // 3. Roadside corner pylons (back-to-front) for strong 3D speed cues.
-        let dims = [w, h];
-        for n in (1..DRAW_DIST).rev() {
-            let p = proj[n];
-            if !p.seg_idx.is_multiple_of(6) || p.sy >= clip_y[n] {
-                continue;
-            }
-            let py_h = (p.rw * 0.26).clamp(2.0, hf * 0.3);
-            let py_w = (p.rw * 0.055).clamp(1.0, wf * 0.06);
-            let post_col =
-                if self.segments[p.seg_idx].curve.abs() > 0.45 { [250, 195, 45] } else { [225, 230, 238] };
-            for side in [-1.28f32, 1.28f32] {
-                let px_c = p.sx + side * p.rw;
-                let x0 = ((px_c - py_w * 0.5).floor() as isize).max(0) as usize;
-                let x1 = ((px_c + py_w * 0.5).ceil() as isize).min(w as isize).max(0) as usize;
-                let y0 = ((p.sy - py_h).floor() as isize).max(0) as usize;
-                let y1 = (p.sy.min(clip_y[n]).ceil() as isize).min(h as isize).max(0) as usize;
-                fill_rect(&mut data, dims, [x0, y0, x1, y1], post_col);
-            }
-        }
-
-        // 4. Depth-sorted rival cars (back-to-front) with exact segment hill clipping (allowing roof peek).
-        let mut visible_rivals: Vec<(f32, usize)> = self
-            .rivals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, rv)| {
-                let dz = Self::forward_dz(self.player_z, rv.z);
-                if dz >= NEAR_Z && dz < (DRAW_DIST - 1) as f32 { Some((dz, i)) } else { None }
-            })
-            .collect();
-        visible_rivals.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-        for (_, idx) in visible_rivals {
-            let rv = &self.rivals[idx];
-            let Some((sx, sy, rw, _, seg_n)) = self.project_on_road(&proj, rv.z, rv.lane_x) else {
-                continue;
-            };
-            let cy_clip = clip_y[seg_n];
-            let car_w = (rw * 0.34).clamp(4.0, wf * 0.45);
-            let car_h = (car_w * 0.68).clamp(3.0, hf * 0.35);
-            if sy - car_h >= cy_clip {
-                continue;
-            }
-            draw_car_sprite(&mut data, dims, [sx, sy, car_w, car_h], cy_clip, rv.color, (false, false));
-        }
-
-        // 5. Player chase-car sprite at foreground bottom-center.
-        let car_w = (wf * 0.24).max(10.0);
-        let car_h = (hf * 0.17).max(7.0);
-        let car_cx = self.player_screen_x();
-        let car_bot = hf * 0.94;
-        draw_car_sprite(
-            &mut data,
-            dims,
-            [car_cx, car_bot, car_w, car_h],
-            hf,
-            PLAYER_RGB,
-            (self.last_throttle < -0.2, self.boost_timer > 0),
-        );
-
-        // 6. Minimal top HUD: integrity pips, speed bar, and lap progress bar.
-        let (hud_h, pad) = ((h / 16).max(3), (w / 32).max(2));
-        fill_rect(&mut data, dims, [0, 0, w, hud_h + 2], [12, 16, 26]);
-        let pip_w = (w / 16).max(2);
-        for i in 0..self.hp as usize {
-            let x0 = pad + i * (pip_w + 2);
-            fill_rect(&mut data, dims, [x0, 1, x0 + pip_w, hud_h], PLAYER_RGB);
-        }
-
-        let (spd_x0, spd_w) = (w / 4, (w / 3).max(6));
-        fill_rect(&mut data, dims, [spd_x0, 1, spd_x0 + spd_w, hud_h], [30, 36, 48]);
-        let spd_frac = (self.speed / BOOST_MAX_SPEED).clamp(0.0, 1.0);
-        let spd_col = if self.boost_timer > 0 {
-            BOOST_RGB
-        } else if spd_frac > 0.6 {
-            [245, 205, 50]
-        } else {
-            [70, 225, 115]
-        };
-        let spd_fill = (spd_w as f32 * spd_frac).round() as usize;
-        fill_rect(&mut data, dims, [spd_x0, 1, spd_x0 + spd_fill, hud_h], spd_col);
-
-        let lap_x0 = spd_x0 + spd_w + pad;
-        let lap_w = w.saturating_sub(lap_x0 + pad);
-        if lap_w >= 4 {
-            fill_rect(&mut data, dims, [lap_x0, 1, lap_x0 + lap_w, hud_h], [30, 36, 48]);
-            let lap_fill =
-                (lap_w as f32 * (self.player_z / ROAD_SEGS as f32).clamp(0.0, 1.0)).round() as usize;
-            fill_rect(&mut data, dims, [lap_x0, 1, lap_x0 + lap_fill, hud_h], [230, 236, 245]);
-        }
-
-        if self.hit_flash > 0 {
-            let b = (w.min(h) / 24).max(1);
-            fill_rect(&mut data, dims, [0, hud_h + 2, b, h], [235, 50, 50]);
-            fill_rect(&mut data, dims, [w.saturating_sub(b), hud_h + 2, w, h], [235, 50, 50]);
-        }
-
-        Image { width: w as u32, height: h as u32, data }
+    fn render_boxes(&self) -> Vec<FrameBox> {
+        self.compute_render_boxes()
     }
 
     fn state_info(&self) -> StepInfo {

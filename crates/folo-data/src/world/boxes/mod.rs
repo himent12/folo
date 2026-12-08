@@ -461,20 +461,51 @@ pub fn save_world_boxes(root: &Path, split: &str, sidecar: &WorldBoxSidecar) -> 
     })
 }
 
+/// Verifies `sidecar_path` passes [`crate::guard::check`] and resolves strictly inside `root`
+/// (refusing symlinks or junctions escaping `root`, as well as dangling links).
+///
+/// Returns `Ok(None)` when `sidecar_path` does not exist.
+pub(crate) fn resolve_contained_sidecar(
+    root: &Path,
+    sidecar_path: &Path,
+) -> Result<Option<(PathBuf, std::fs::Metadata)>> {
+    crate::guard::check(sidecar_path).map_err(|e| DataError::io(sidecar_path, e))?;
+    match std::fs::symlink_metadata(sidecar_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(DataError::io(sidecar_path, e)),
+    }
+    let canon_root = std::fs::canonicalize(root).map_err(|e| DataError::io(root, e))?;
+    let canon_path = std::fs::canonicalize(sidecar_path).map_err(|e| DataError::io(sidecar_path, e))?;
+    if !canon_path.starts_with(&canon_root) || canon_path == canon_root {
+        return Err(DataError::Config(format!(
+            "refusing to read box sidecar outside dataset root {}: {} resolves outside root",
+            crate::paths::shown(root),
+            crate::paths::shown(sidecar_path),
+        )));
+    }
+    crate::guard::check(&canon_path).map_err(|e| DataError::io(&canon_path, e))?;
+    let meta = std::fs::metadata(&canon_path).map_err(|e| DataError::io(&canon_path, e))?;
+    Ok(Some((canon_path, meta)))
+}
+
+pub(crate) fn load_world_boxes_from_path(path: &Path) -> Result<WorldBoxSidecar> {
+    crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+    let bytes = std::fs::read(path).map_err(|e| DataError::io(path, e))?;
+    let sidecar: WorldBoxSidecar = serde_json::from_slice(&bytes).map_err(|e| {
+        DataError::Format(format!("{}: invalid world box sidecar JSON: {e}", crate::paths::shown(path)))
+    })?;
+    sidecar.validate()?;
+    Ok(sidecar)
+}
+
 /// Loads and validates `<root>/<split>_boxes.json`, returning `Ok(None)` when no sidecar file is present.
 pub fn load_world_boxes(root: &Path, split: &str) -> Result<Option<WorldBoxSidecar>> {
     let path = world_boxes_path(root, split)?;
-    crate::guard::check(&path).map_err(|e| DataError::io(&path, e))?;
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(DataError::io(&path, e)),
+    let Some((canon_path, _)) = resolve_contained_sidecar(root, &path)? else {
+        return Ok(None);
     };
-    let sidecar: WorldBoxSidecar = serde_json::from_slice(&bytes).map_err(|e| {
-        DataError::Format(format!("{}: invalid world box sidecar JSON: {e}", crate::paths::shown(&path)))
-    })?;
-    sidecar.validate()?;
-    Ok(Some(sidecar))
+    load_world_boxes_from_path(&canon_path).map(Some)
 }
 
 #[cfg(test)]
@@ -507,5 +538,40 @@ mod tests {
         // Box completely inside cropped-out right strip [0.8..1.0] -> None.
         let cropped_out_right = FrameBox { class_id: 2, cx: 0.9, cy: 0.5, w: 0.15, h: 0.2 };
         assert!(cropped_out_right.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).is_none());
+    }
+
+    #[test]
+    fn resolve_contained_sidecar_rejects_paths_outside_root() {
+        let root_dir = folo_test_support::TestDir::new("world-boxes-contain-root");
+        let outside_dir = folo_test_support::TestDir::new("world-boxes-contain-out");
+        let outside_file = outside_dir.path().join("secret_boxes.json");
+        std::fs::write(&outside_file, r#"{"classes":["a"],"episodes":{}}"#).unwrap();
+
+        // Direct outside path and parent-traversal path must both be rejected cleanly.
+        let err_abs = resolve_contained_sidecar(root_dir.path(), &outside_file).unwrap_err().to_string();
+        assert!(err_abs.contains("outside"), "unexpected error: {err_abs}");
+
+        let rel_escape = root_dir
+            .path()
+            .join("..")
+            .join(outside_dir.path().file_name().unwrap())
+            .join("secret_boxes.json");
+        let err_rel = resolve_contained_sidecar(root_dir.path(), &rel_escape).unwrap_err().to_string();
+        assert!(err_rel.contains("outside"), "unexpected error: {err_rel}");
+
+        // Nonexistent sidecar inside root returns Ok(None).
+        assert!(
+            resolve_contained_sidecar(root_dir.path(), &root_dir.path().join("train_boxes.json"))
+                .unwrap()
+                .is_none()
+        );
+
+        // Real regular sidecar strictly inside root succeeds.
+        let inside_file = root_dir.path().join("train_boxes.json");
+        std::fs::write(&inside_file, r#"{"classes":["a"],"episodes":{}}"#).unwrap();
+        let (canon, meta) =
+            resolve_contained_sidecar(root_dir.path(), &inside_file).unwrap().expect("contained file");
+        assert!(meta.is_file());
+        assert!(canon.starts_with(std::fs::canonicalize(root_dir.path()).unwrap()));
     }
 }

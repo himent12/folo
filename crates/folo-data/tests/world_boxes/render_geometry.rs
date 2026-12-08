@@ -1,4 +1,5 @@
-//! Regression tests for screen-space render-geometry boxes in `breakout`, `pong`, and `fps3d`.
+//! Regression tests for screen-space render-geometry boxes in `breakout`, `pong`, `shooter`, `fps3d`,
+//! `flight3d`, and `racer3d`.
 
 use folo_data::Image;
 use folo_data::world::{Action, EnvConfig, FrameBox, create_env, env_entity_classes};
@@ -191,6 +192,7 @@ fn fps3d_render_boxes_match_screen_space_sprites_and_hide_when_turned_away_or_oc
     // world sprites, yet some are behind the camera or occluded by corridor walls, so `render_boxes().len()`
     // is strictly less than 8 and matches only unoccluded visible sprites.
     let mut saw_occluded_reduction = false;
+    let hud_cutoff = (128usize / 16 + 2) as f32;
     for seed in 0..6u64 {
         let _ = env.reset(seed);
         let rboxes = env.render_boxes();
@@ -198,6 +200,223 @@ fn fps3d_render_boxes_match_screen_space_sprites_and_hide_when_turned_away_or_oc
             saw_occluded_reduction = true;
         }
         assert!(rboxes.len() <= 8);
+        for b in &rboxes {
+            let rect = box_to_px_rect(b, 128, 128);
+            assert!(
+                rect[1] >= hud_cutoff - 1e-4,
+                "fps3d render_boxes must exclude top HUD band (< {hud_cutoff}), got {rect:?}"
+            );
+        }
     }
     assert!(saw_occluded_reduction, "expected walls/FOV to hide off-screen or occluded fps3d sprites");
+}
+
+#[test]
+fn shooter_render_boxes_match_tall_player_bullets_ship_and_aliens() {
+    let cfg = EnvConfig { resolution: [128, 128], max_steps: 40, ..Default::default() };
+    let mut env = create_env("shooter", cfg).unwrap();
+    let _ = env.reset(5);
+    // Fire a laser bolt (Discrete(3) = "fire").
+    let out = env.step(&Action::Discrete(3));
+    let boxes = env.render_boxes();
+    let classes = env_entity_classes("shooter").unwrap();
+    let player_cid = classes.iter().position(|&c| c == "player").unwrap() as u32;
+    let enemy_cid = classes.iter().position(|&c| c == "enemy").unwrap() as u32;
+    let pbolt_cid = classes.iter().position(|&c| c == "player_bullet").unwrap() as u32;
+
+    // Tall rectangular player laser bolt matches rendered yellow-green pixels `[215, 245, 55]`.
+    let bolt = boxes.iter().find(|b| b.class_id == pbolt_cid).expect("fired player_bullet box");
+    assert!(bolt.h > bolt.w * 2.0, "shooter player_bullet must be tall rectangular (h > 2*w), got {bolt:?}");
+    let px_bolt = find_color_bbox(&out.frame, [215, 245, 55], 40, 16).expect("rendered player bolt");
+    let bx_bolt = box_to_px_rect(bolt, 128, 128);
+    assert!((bx_bolt[0] - px_bolt[0] as f32).abs() <= 2.0, "bolt {bx_bolt:?} vs {px_bolt:?}");
+    assert!((bx_bolt[1] - px_bolt[1] as f32).abs() <= 2.0, "bolt {bx_bolt:?} vs {px_bolt:?}");
+    assert!((bx_bolt[2] - px_bolt[2] as f32).abs() <= 2.0, "bolt {bx_bolt:?} vs {px_bolt:?}");
+    assert!((bx_bolt[3] - px_bolt[3] as f32).abs() <= 2.0, "bolt {bx_bolt:?} vs {px_bolt:?}");
+
+    // Player cyan starship matches rendered cyan pixels `[30, 225, 245]`.
+    let player = boxes.iter().find(|b| b.class_id == player_cid).expect("player box");
+    let px_player = find_color_bbox(&out.frame, [30, 225, 245], 70, 16).expect("rendered player ship");
+    let bx_player = box_to_px_rect(player, 128, 128);
+    assert!((bx_player[0] - px_player[0] as f32).abs() <= 2.0, "ship {bx_player:?} vs {px_player:?}");
+    assert!((bx_player[1] - px_player[1] as f32).abs() <= 2.0, "ship {bx_player:?} vs {px_player:?}");
+    assert!((bx_player[2] - px_player[2] as f32).abs() <= 2.0, "ship {bx_player:?} vs {px_player:?}");
+    assert!((bx_player[3] - px_player[3] as f32).abs() <= 2.0, "ship {bx_player:?} vs {px_player:?}");
+
+    // Aliens are wider than tall (`rx = r * 1.1`, `ry = r * 0.9`) and cover bright alien pixels.
+    let aliens: Vec<&FrameBox> = boxes.iter().filter(|b| b.class_id == enemy_cid).collect();
+    assert_eq!(aliens.len(), 8);
+    for a in aliens {
+        assert!(a.w > a.h, "shooter alien diamond box should be wider than tall, got {a:?}");
+        let cx = (a.cx * 128.0) as usize;
+        let cy = (a.cy * 128.0) as usize;
+        let rgb = pixel_rgb(&out.frame, cx, cy);
+        assert!(rgb[0] > 180, "alien centre pixel ({cx},{cy}) should hit red/orange alien, got {rgb:?}");
+    }
+}
+
+#[test]
+fn flight3d_render_boxes_match_pillar_reticle_bolt_and_drop_offscreen_entities() {
+    let cfg = EnvConfig { resolution: [128, 128], max_steps: 64, ..Default::default() };
+    let mut env = create_env("flight3d", cfg).unwrap();
+    let classes = env_entity_classes("flight3d").unwrap();
+    let player_cid = classes.iter().position(|&c| c == "player").unwrap() as u32;
+    let pillar_cid = classes.iter().position(|&c| c == "pillar").unwrap() as u32;
+    let bolt_cid = classes.iter().position(|&c| c == "bolt").unwrap() as u32;
+
+    let mut saw_pillar = false;
+    let mut saw_bolt = false;
+    let mut saw_offscreen_cull = false;
+
+    for seed in 0..4u64 {
+        let init = env.reset(seed);
+        let init_boxes = env.render_boxes();
+        let reticle = init_boxes.iter().find(|b| b.class_id == player_cid).expect("reticle player box");
+        let px_ret = find_color_bbox(&init.frame, [40, 225, 245], 20, 20).expect("rendered cyan reticle");
+        let bx_ret = box_to_px_rect(reticle, 128, 128);
+        assert!((bx_ret[0] - px_ret[0] as f32).abs() <= 1.0, "reticle {bx_ret:?} vs {px_ret:?}");
+        assert!((bx_ret[1] - px_ret[1] as f32).abs() <= 1.0, "reticle {bx_ret:?} vs {px_ret:?}");
+        assert!((bx_ret[2] - px_ret[2] as f32).abs() <= 1.0, "reticle {bx_ret:?} vs {px_ret:?}");
+        assert!((bx_ret[3] - px_ret[3] as f32).abs() <= 1.0, "reticle {bx_ret:?} vs {px_ret:?}");
+
+        // On level reset (`roll == 0`), any unclipped pillar must be clearly taller than wide (`h > 1.8 * w`).
+        for b in init_boxes.iter().filter(|b| b.class_id == pillar_cid) {
+            let r = box_to_px_rect(b, 128, 128);
+            if r[1] > 1.0 && r[3] < 127.0 && r[0] > 1.0 && r[2] < 127.0 && b.h > 0.08 {
+                assert!(
+                    b.h > b.w * 1.8,
+                    "level unclipped flight3d pillar box should span floor-to-top height, got {b:?}"
+                );
+                saw_pillar = true;
+            }
+        }
+
+        for step_i in 0..24 {
+            // Alternate firing and banking hard left so bolts appear and some objects slide off-screen.
+            let act = if step_i == 1 {
+                Action::Discrete(5) // fire
+            } else if step_i % 3 != 0 {
+                Action::Discrete(1) // left
+            } else {
+                Action::Discrete(0)
+            };
+            let out = env.step(&act);
+            let boxes = env.render_boxes();
+
+            let active_state_count = out.info.entities.iter().filter(|e| e.active).count();
+            if boxes.len() < active_state_count {
+                saw_offscreen_cull = true;
+            }
+            // No projected box should ever be a degenerate border-clamped sliver with zero width/height.
+            for b in &boxes {
+                assert!(b.w > 0.0 && b.h > 0.0);
+                if b.class_id == pillar_cid {
+                    let r = box_to_px_rect(b, 128, 128);
+                    if r[1] > 1.0 && r[3] < 127.0 && r[0] > 1.0 && r[2] < 127.0 {
+                        assert!(
+                            b.h > b.w,
+                            "unclipped flight3d pillar box should remain taller than wide, got {b:?}"
+                        );
+                    }
+                }
+                if b.class_id == bolt_cid && step_i == 1 {
+                    let r = box_to_px_rect(b, 128, 128);
+                    let mut bolt_px = 0usize;
+                    for y in (r[1].floor() as usize)..(r[3].ceil() as usize).min(128) {
+                        for x in (r[0].floor() as usize)..(r[2].ceil() as usize).min(128) {
+                            if color_dist_l1(pixel_rgb(&out.frame, x, y), [215, 250, 65]) <= 30 {
+                                bolt_px += 1;
+                            }
+                        }
+                    }
+                    assert!(
+                        bolt_px > 0,
+                        "freshly fired flight3d bolt box {r:?} must cover rendered bolt pixels"
+                    );
+                    saw_bolt = true;
+                }
+            }
+            if out.done.is_done() {
+                break;
+            }
+        }
+    }
+    assert!(saw_pillar, "expected to verify at least one unclipped flight3d pillar box");
+    assert!(saw_bolt, "expected to verify at least one rendered flight3d blaster bolt box");
+    assert!(
+        saw_offscreen_cull,
+        "expected unclamped flight3d render_boxes to drop off-screen entities instead of clamping to borders"
+    );
+}
+
+#[test]
+fn racer3d_render_boxes_omit_checkpoint_match_chase_car_and_align_boost_and_rivals() {
+    let cfg = EnvConfig { resolution: [128, 128], max_steps: 80, ..Default::default() };
+    let mut env = create_env("racer3d", cfg).unwrap();
+    let classes = env_entity_classes("racer3d").unwrap();
+    let player_cid = classes.iter().position(|&c| c == "player").unwrap() as u32;
+    let cp_cid = classes.iter().position(|&c| c == "checkpoint").unwrap() as u32;
+    let rival_cid = classes.iter().position(|&c| c == "rival").unwrap() as u32;
+    let boost_cid = classes.iter().position(|&c| c == "boost").unwrap() as u32;
+
+    let mut saw_rival = false;
+    let mut saw_boost = false;
+
+    for seed in 0..4u64 {
+        let init = env.reset(seed);
+        let init_boxes = env.render_boxes();
+
+        // State info includes `"checkpoint"`, but render_boxes must NEVER emit unrendered `"checkpoint"`.
+        assert!(init.info.entities.iter().any(|e| e.kind == "checkpoint"));
+        assert!(init_boxes.iter().all(|b| b.class_id != cp_cid), "checkpoint must be omitted");
+
+        // Player chase car is bottom-anchored and wider than tall, matching rendered red chase car pixels.
+        let player = init_boxes.iter().find(|b| b.class_id == player_cid).expect("racer3d player box");
+        assert!(player.w > player.h, "racer3d player chase car must be rectangular (w > h), got {player:?}");
+        let px_car = find_color_bbox(&init.frame, [245, 75, 45], 40, 80).expect("rendered red chase car");
+        let bx_car = box_to_px_rect(player, 128, 128);
+        assert!((bx_car[0] - px_car[0] as f32).abs() <= 3.0, "car {bx_car:?} vs {px_car:?}");
+        assert!((bx_car[1] - px_car[1] as f32).abs() <= 3.0, "car {bx_car:?} vs {px_car:?}");
+        assert!((bx_car[2] - px_car[2] as f32).abs() <= 3.0, "car {bx_car:?} vs {px_car:?}");
+        // Bottom of car sprite includes tires below red body; allow a few pixels for tires.
+        assert!((bx_car[3] - px_car[3] as f32).abs() <= 8.0, "car {bx_car:?} vs {px_car:?}");
+
+        for _ in 0..30 {
+            let out = env.step(&Action::Continuous(vec![0.0, 0.8]));
+            let boxes = env.render_boxes();
+            assert!(boxes.iter().all(|b| b.class_id != cp_cid), "checkpoint must never be emitted");
+
+            for b in &boxes {
+                if b.class_id == rival_cid {
+                    saw_rival = true;
+                    let r = box_to_px_rect(b, 128, 128);
+                    // Rivals are bottom-anchored; their box must sit below the sky horizon band.
+                    assert!(r[3] > 20.0, "rival box should lie below top HUD, got {r:?}");
+                }
+                if b.class_id == boost_cid {
+                    let r = box_to_px_rect(b, 128, 128);
+                    let mut pad_hits = 0usize;
+                    for y in (r[1].floor() as usize)..(r[3].ceil() as usize).min(128) {
+                        for x in (r[0].floor() as usize)..(r[2].ceil() as usize).min(128) {
+                            let rgb = pixel_rgb(&out.frame, x, y);
+                            if color_dist_l1(rgb, [45, 240, 250]) <= 30
+                                || color_dist_l1(rgb, [252, 224, 65]) <= 30
+                            {
+                                pad_hits += 1;
+                            }
+                        }
+                    }
+                    // If the pad isn't occluded by a foreground car sprite, it contains boost pixels.
+                    if pad_hits > 0 {
+                        saw_boost = true;
+                    }
+                }
+            }
+            if out.done.is_done() {
+                break;
+            }
+        }
+    }
+    assert!(saw_rival, "expected to observe at least one visible racer3d rival box");
+    assert!(saw_boost, "expected to observe at least one rendered racer3d boost pad matching its pixels");
 }

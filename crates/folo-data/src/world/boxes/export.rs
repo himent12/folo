@@ -7,7 +7,7 @@ use crate::convert::{format_yolo_labels, format_yolo_yaml, mkdir, write_text_ato
 use crate::dataset::Split;
 use crate::dataset::labels::BoxDedup;
 use crate::error::{DataError, Result};
-use crate::image::{ImageFormat, write_image};
+use crate::image::{ImageFormat, is_image_path, write_image};
 use crate::world::dataset::{WorldDataset, open_world};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -17,6 +17,56 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const EXPORT_LOCK_FILE: &str = ".folo-export.lock";
+
+struct ExportLock {
+    path: PathBuf,
+}
+
+impl ExportLock {
+    fn acquire(out_dir: &Path) -> Result<Self> {
+        let path = out_dir.join(EXPORT_LOCK_FILE);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = opts.open(&path).map_err(|e| {
+            if e.kind() == ErrorKind::AlreadyExists {
+                DataError::io(
+                    &path,
+                    std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!(
+                            "another export is already committing to {} ({EXPORT_LOCK_FILE} is held)",
+                            crate::paths::shown(out_dir),
+                        ),
+                    ),
+                )
+            } else {
+                DataError::io(&path, e)
+            }
+        })?;
+        let _ = std::io::Write::write_all(&mut file, format!("pid={}\n", std::process::id()).as_bytes());
+        Ok(ExportLock { path })
+    }
+}
+
+impl Drop for ExportLock {
+    fn drop(&mut self) {
+        let mut tries = 0;
+        while let Err(e) = std::fs::remove_file(&self.path) {
+            if e.kind() == ErrorKind::NotFound || tries >= 10 {
+                break;
+            }
+            let held =
+                e.kind() == ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32));
+            if !held {
+                break;
+            }
+            tries += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
 
 struct ExistingYoloYaml {
     classes: Vec<String>,
@@ -147,7 +197,11 @@ fn parse_yaml_class_names(v: &serde_yaml::Value, yaml_path: &Path) -> Result<Vec
 
 fn dir_is_empty_or_missing(dir: &Path) -> Result<bool> {
     match std::fs::read_dir(dir) {
-        Ok(mut rd) => Ok(rd.next().is_none()),
+        Ok(mut rd) => match rd.next() {
+            None => Ok(true),
+            Some(Ok(_)) => Ok(false),
+            Some(Err(e)) => Err(DataError::io(dir, e)),
+        },
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
         Err(e) => Err(DataError::io(dir, e)),
     }
@@ -155,9 +209,32 @@ fn dir_is_empty_or_missing(dir: &Path) -> Result<bool> {
 
 fn dir_has_only_marker(dir: &Path) -> bool {
     match std::fs::read_dir(dir) {
-        Ok(rd) => rd.flatten().all(|e| e.file_name() == crate::unfinished::MARKER),
+        Ok(mut rd) => rd.all(|e| matches!(e, Ok(entry) if entry.file_name() == crate::unfinished::MARKER)),
         Err(_) => false,
     }
+}
+
+/// Returns `true` when `dir` exists as a directory and contains at least one supported readable image file
+/// (matching `folo_data::open`'s requirement for a non-empty `train` or `val` split).
+fn split_dir_has_supported_image(dir: &Path) -> Result<bool> {
+    crate::guard::check(dir).map_err(|e| DataError::io(dir, e))?;
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for entry in walkdir::WalkDir::new(dir)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| !e.file_type().is_dir() || crate::guard::check(e.path()).is_ok())
+        .flatten()
+    {
+        if entry.file_type().is_file()
+            && is_image_path(entry.path())
+            && crate::guard::check(entry.path()).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Ensures `out_dir/<name>` (if it already exists) is a directory whose canonical path stays strictly
@@ -319,15 +396,28 @@ pub fn export_world_split_to_yolo(
     crate::unfinished::check(out_dir)?;
     let yaml_path = out_dir.join("data.yaml");
 
-    let (claim, existing_splits) = if dir_is_empty_or_missing(out_dir)? {
+    let (claim, lock, existing_splits) = if dir_is_empty_or_missing(out_dir)? {
         if split_enum == Split::Test {
             return Err(DataError::Config(
                 "cannot export \"test\" split into a fresh YOLO directory without an existing \"train\" or \"val\" split"
                     .into(),
             ));
         }
-        (Some(crate::unfinished::claim(out_dir)?), [false; 3])
+        let claim = crate::unfinished::claim(out_dir)?;
+        let lock = match ExportLock::acquire(out_dir) {
+            Ok(lock) => lock,
+            Err(err) => {
+                if dir_has_only_marker(claim.dir()) {
+                    let _ = claim.finish();
+                }
+                return Err(err);
+            }
+        };
+        (Some(claim), lock, [false; 3])
     } else {
+        let lock = ExportLock::acquire(out_dir)?;
+        // Re-check `.folo-unfinished` after acquiring the lock in case a fresh writer raced in.
+        crate::unfinished::check(out_dir)?;
         crate::guard::check(&yaml_path).map_err(|e| DataError::io(&yaml_path, e))?;
         if !yaml_path.is_file() {
             return Err(DataError::Config(format!(
@@ -348,16 +438,25 @@ pub fn export_world_split_to_yolo(
                 crate::paths::shown(out_dir)
             )));
         }
-        if split_enum == Split::Test
-            && !existing.splits[Split::Train as usize]
-            && !existing.splits[Split::Val as usize]
-        {
-            return Err(DataError::Config(
-                "cannot export \"test\" split into a YOLO directory without a committed \"train\" or \"val\" split"
-                    .into(),
-            ));
+        if split_enum == Split::Test {
+            let mut has_train_or_val_images = false;
+            for req in [Split::Train, Split::Val] {
+                if existing.splits[req as usize] {
+                    let req_dir = out_dir.join("images").join(req.as_str());
+                    if split_dir_has_supported_image(&req_dir)? {
+                        has_train_or_val_images = true;
+                        break;
+                    }
+                }
+            }
+            if !has_train_or_val_images {
+                return Err(DataError::Config(
+                    "cannot export \"test\" split into a YOLO directory without a committed \"train\" or \"val\" split containing at least one supported image"
+                        .into(),
+                ));
+            }
         }
-        (None, existing.splits)
+        (None, lock, existing.splits)
     };
 
     let stage_result = (|| -> Result<usize> {
@@ -443,6 +542,10 @@ pub fn export_world_split_to_yolo(
         guard.disarm();
         Ok(jobs.len())
     })();
+
+    // Release the per-destination lockfile before checking `dir_has_only_marker` or finishing the
+    // `.folo-unfinished` claim so `.folo-export.lock` never interferes with marker cleanup.
+    drop(lock);
 
     match stage_result {
         Ok(n) => {

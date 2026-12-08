@@ -3,7 +3,9 @@
 
 use crate::dataset::Split;
 use crate::error::{DataError, Result};
-use crate::world::boxes::save_world_boxes;
+use crate::world::boxes::{
+    load_world_boxes_from_path, resolve_contained_sidecar, save_world_boxes, world_boxes_path,
+};
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset, open_world};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
@@ -33,8 +35,15 @@ pub fn pack_frames_to_fep(
         if src.is_empty() {
             continue;
         }
-        if let Some(sidecar) = src.load_boxes()? {
-            split_sidecars.push((split, sidecar));
+        let sidecar_path = world_boxes_path(&ds.root, split.as_str())?;
+        if let Some((canon_path, meta)) = resolve_contained_sidecar(&ds.root, &sidecar_path)? {
+            if !meta.is_file() {
+                return Err(DataError::Config(format!(
+                    "expected box sidecar {} to be a regular file",
+                    crate::paths::shown(&sidecar_path)
+                )));
+            }
+            split_sidecars.push((split, load_world_boxes_from_path(&canon_path)?));
         }
     }
     let claim = crate::unfinished::claim(out_dir)?;
@@ -125,13 +134,14 @@ pub fn pack_frames_to_fep(
 
 enum TarContent<'a> {
     File(&'a Path, u64),
+    SidecarFile(&'a Path, u64),
     Bytes(&'a [u8]),
 }
 
 impl TarContent<'_> {
     fn len(&self) -> u64 {
         match self {
-            TarContent::File(_, len) => *len,
+            TarContent::File(_, len) | TarContent::SidecarFile(_, len) => *len,
             TarContent::Bytes(b) => b.len() as u64,
         }
     }
@@ -150,7 +160,7 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
         )));
     }
     let mut canonical_splits = WorldSplits::default();
-    let mut entries: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    let mut entries: Vec<(String, std::path::PathBuf, u64, bool)> = Vec::new();
     match ds.manifest.storage {
         WorldStorage::Packed => {
             for split in Split::ALL {
@@ -160,7 +170,7 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
                     let rel = format!("shards/{split}-{i:04}.fep");
                     let len = std::fs::metadata(shard_path).map_err(|e| DataError::io(shard_path, e))?.len();
                     canonical_splits.paths_mut(split).push(rel.clone());
-                    entries.push((rel, shard_path.clone(), len));
+                    entries.push((rel, shard_path.clone(), len, false));
                 }
             }
         }
@@ -181,18 +191,18 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
                             .ok_or_else(|| DataError::Format("non-UTF-8 frame filename".into()))?;
                         let len =
                             std::fs::metadata(frame_path).map_err(|e| DataError::io(frame_path, e))?.len();
-                        entries.push((format!("{base}/frames/{fname}"), frame_path.clone(), len));
+                        entries.push((format!("{base}/frames/{fname}"), frame_path.clone(), len, false));
                     }
                     crate::guard::check(&ep.steps_path).map_err(|e| DataError::io(&ep.steps_path, e))?;
                     let slen = std::fs::metadata(&ep.steps_path)
                         .map_err(|e| DataError::io(&ep.steps_path, e))?
                         .len();
-                    entries.push((format!("{base}/steps.jsonl"), ep.steps_path.clone(), slen));
+                    entries.push((format!("{base}/steps.jsonl"), ep.steps_path.clone(), slen, false));
                     if let Some(meta_path) = &ep.meta_path {
                         crate::guard::check(meta_path).map_err(|e| DataError::io(meta_path, e))?;
                         let mlen =
                             std::fs::metadata(meta_path).map_err(|e| DataError::io(meta_path, e))?.len();
-                        entries.push((format!("{base}/meta.json"), meta_path.clone(), mlen));
+                        entries.push((format!("{base}/meta.json"), meta_path.clone(), mlen, false));
                     }
                 }
             }
@@ -204,20 +214,20 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
         }
         let name = format!("{split}_boxes.json");
         let path = ds.root.join(&name);
-        crate::guard::check(&path).map_err(|e| DataError::io(&path, e))?;
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => entries.push((name, path, meta.len())),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(DataError::io(&path, e)),
+        if let Some((_, meta)) = resolve_contained_sidecar(&ds.root, &path)?
+            && meta.is_file()
+        {
+            entries.push((name, path, meta.len(), true));
         }
     }
     let mut out_manifest = ds.manifest.clone();
     out_manifest.splits = canonical_splits;
     let yaml = out_manifest.to_yaml_string()?;
     f(WORLD_MANIFEST_FILE, TarContent::Bytes(yaml.as_bytes()))?;
-    for (name, path, len) in &entries {
-        f(name, TarContent::File(path, *len))?;
+    for (name, path, len, is_sidecar) in &entries {
+        let content =
+            if *is_sidecar { TarContent::SidecarFile(path, *len) } else { TarContent::File(path, *len) };
+        f(name, content)?;
     }
     Ok(())
 }
@@ -248,6 +258,33 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
                         format!("file shrank from {len} to {copied} bytes while packing"),
                     );
                     return Err(DataError::io(file, e));
+                }
+            }
+            TarContent::SidecarFile(file, len) => {
+                let (canon_file, meta) = resolve_contained_sidecar(&ds.root, file)?.ok_or_else(|| {
+                    DataError::io(
+                        file,
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "box sidecar disappeared while packing",
+                        ),
+                    )
+                })?;
+                if !meta.is_file() {
+                    return Err(DataError::Config(format!(
+                        "expected box sidecar {} to be a regular file",
+                        crate::paths::shown(file)
+                    )));
+                }
+                let f = std::fs::File::open(&canon_file).map_err(|e| DataError::io(&canon_file, e))?;
+                let copied =
+                    std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(&canon_file, e))?;
+                if copied != len {
+                    let e = std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("file shrank from {len} to {copied} bytes while packing"),
+                    );
+                    return Err(DataError::io(&canon_file, e));
                 }
             }
             TarContent::Bytes(bytes) => out.write_all(bytes).map_err(|e| DataError::io(name, e))?,
