@@ -18,6 +18,7 @@ folo-nn = { path = "crates/folo-nn" }
 folo-data = { path = "crates/folo-data" }
 folo-vision = { path = "crates/folo-vision" }
 folo-world = { path = "crates/folo-world" }
+folo-omni = { path = "crates/folo-omni" }
 folo-server = { path = "crates/folo-server" }
 folo-mcp = { path = "crates/folo-mcp" }
 folo-client = { path = "crates/folo-client" }
@@ -121,6 +122,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.folo-world]
+opt-level = 3
+
+[profile.dev.package.folo-omni]
 opt-level = 3
 
 [profile.release]

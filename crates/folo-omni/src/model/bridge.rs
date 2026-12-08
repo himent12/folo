@@ -1,0 +1,258 @@
+//! Bidirectional Vision ↔ World bridges:
+//! - [`OmniPerceptionContext`]: once-per-step perception summary extracted outside the ODE substep loop.
+//! - [`ObjectPriorInjector`]: zero-initialised Vision → World bottleneck + conditioning injector.
+//! - [`FuturePyramid`] & [`FuturePyramidAdapter`]: World → Vision future multi-scale feature pyramid.
+
+use folo_core::NormAct;
+use folo_core::Tensor;
+use folo_core::rng::Rng;
+use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
+
+use super::neck::OmniNeckFeatures;
+use super::ops::{ConvGnSilu, match_dtype, safe_groups};
+use crate::config::OmniModelConfig;
+use crate::error::{OmniError, Result};
+
+/// Perception summary extracted ONCE per environment step outside the ODE substep loop.
+///
+/// Consumed by [`ObjectPriorInjector`] (Vision → World conditioning) and [`super::dynamics::OmniRewardDoneHead`]
+/// (object-grounded reward/done estimation).
+#[derive(Debug, Clone)]
+pub struct OmniPerceptionContext {
+    /// Latest frame P3 neck features `[B, neck_c3, H/8, W/8]`.
+    pub n3: Tensor,
+    /// Latest frame P4 neck features `[B, neck_c4, H/16, W/16]`.
+    pub n4: Tensor,
+    /// Latest frame P5 neck features `[B, neck_c5, H/32, W/32]`.
+    pub n5: Tensor,
+    /// Latest frame P3 class saliency map `sigmoid(cls_logits_3)` `[B, num_classes, H/8, W/8]`.
+    pub s3: Tensor,
+    /// Latest frame P4 class saliency map `sigmoid(cls_logits_4)` `[B, num_classes, H/16, W/16]`.
+    pub s4: Tensor,
+    /// Latest frame P5 class saliency map `sigmoid(cls_logits_5)` `[B, num_classes, H/32, W/32]`.
+    pub s5: Tensor,
+    /// Temporal P3 feature motion `n3_last - n3_prev` (or zeros when `context_len == 1`) `[B, neck_c3, H/8, W/8]`.
+    pub delta_n3: Tensor,
+    /// Global P5 scene descriptor `cat[GAP(p5), GMP(p5)]` `[B, 2 * enc_c5]`.
+    pub scene_vec: Tensor,
+}
+
+/// Vision → World bridge injecting spatial object/motion priors into `OmniDynamicsCore`'s `H/8`
+/// bottleneck and global scene/saliency modulation into the AdaGN conditioning vector `cond`.
+///
+/// Both output projections (`spatial_proj` and `cond_fc2`) are **zero-initialised** so at init
+/// both residuals are identically `0.0`, preserving `x1_hat == (1 - tau) * c_last` exact.
+pub struct ObjectPriorInjector {
+    /// Spatial pre-norm over `cat[n3, s3, delta_n3]` (`2 * neck_c3 + num_classes`).
+    pub spatial_norm: GroupNorm,
+    /// Zero-initialised `Conv1x1(2 * neck_c3 + num_classes -> c_mid)` residual into bottleneck `H/8`.
+    pub spatial_proj: Conv2d,
+    /// Global scene/saliency MLP hidden layer (`neck_c4 + nc + neck_c5 + nc + 2 * enc_c5 -> cond_dim`).
+    pub cond_fc1: Linear,
+    /// Zero-initialised global conditioning modulation (`cond_dim -> cond_dim`).
+    pub cond_fc2: Linear,
+    neck_c3: usize,
+    neck_c4: usize,
+    neck_c5: usize,
+    num_classes: usize,
+    scene_dim: usize,
+}
+
+impl ObjectPriorInjector {
+    /// Construct a zero-initialised [`ObjectPriorInjector`] matching `config`.
+    pub fn new(config: &OmniModelConfig, rng: &mut Rng) -> Result<Self> {
+        let spec = config.scale.spec();
+        let [neck_c3, neck_c4, neck_c5] = spec.neck;
+        let enc_c5 = spec.encoder[5];
+        let c_mid = spec.dynamics[3];
+        let nc = config.num_classes;
+        let scene_dim = 2 * enc_c5;
+
+        let spatial_in_ch = 2 * neck_c3 + nc;
+        let spatial_norm = GroupNorm::new(safe_groups(spec.groups, spatial_in_ch), spatial_in_ch)?;
+        let spatial_proj = Conv2d::from_tensors(
+            Conv2dConfig::new(spatial_in_ch, c_mid, 1).padding(0),
+            Tensor::zeros([c_mid, spatial_in_ch, 1, 1]).requires_grad_(),
+            Some(Tensor::zeros([c_mid]).requires_grad_()),
+        )?;
+
+        let global_in_dim = neck_c4 + nc + neck_c5 + nc + scene_dim;
+        let cond_fc1 = Linear::new(global_in_dim, spec.cond_dim, true, rng);
+        let cond_fc2 = Linear::from_tensors(
+            Tensor::zeros([spec.cond_dim, spec.cond_dim]).requires_grad_(),
+            Some(Tensor::zeros([spec.cond_dim]).requires_grad_()),
+        )?;
+
+        Ok(Self {
+            spatial_norm,
+            spatial_proj,
+            cond_fc1,
+            cond_fc2,
+            neck_c3,
+            neck_c4,
+            neck_c5,
+            num_classes: nc,
+            scene_dim,
+        })
+    }
+
+    /// Compute `(spatial_delta [B, c_mid, H/8, W/8], cond_delta [B, cond_dim])` from `ctx`.
+    pub fn forward(&self, ctx: &OmniPerceptionContext) -> Result<(Tensor, Tensor)> {
+        let (b, cn3, h3, w3) = ctx.n3.dims4()?;
+        let (bs3, cs3, hs3, ws3) = ctx.s3.dims4()?;
+        let (bd3, cd3, hd3, wd3) = ctx.delta_n3.dims4()?;
+        if cn3 != self.neck_c3
+            || cs3 != self.num_classes
+            || cd3 != self.neck_c3
+            || (bs3, hs3, ws3) != (b, h3, w3)
+            || (bd3, hd3, wd3) != (b, h3, w3)
+        {
+            return Err(OmniError::Invalid(format!(
+                "ObjectPriorInjector: spatial context mismatch (n3={:?}, s3={:?}, delta_n3={:?}; expected nc={}, neck_c3={})",
+                ctx.n3.dims(),
+                ctx.s3.dims(),
+                ctx.delta_n3.dims(),
+                self.num_classes,
+                self.neck_c3
+            )));
+        }
+        let (_, cn4, _, _) = ctx.n4.dims4()?;
+        let (_, cs4, _, _) = ctx.s4.dims4()?;
+        let (_, cn5, _, _) = ctx.n5.dims4()?;
+        let (_, cs5, _, _) = ctx.s5.dims4()?;
+        let (bsv, dsv) = ctx.scene_vec.dims2()?;
+        if cn4 != self.neck_c4
+            || cs4 != self.num_classes
+            || cn5 != self.neck_c5
+            || cs5 != self.num_classes
+            || bsv != b
+            || dsv != self.scene_dim
+        {
+            return Err(OmniError::Invalid(format!(
+                "ObjectPriorInjector: global context mismatch (n4={:?}, s4={:?}, n5={:?}, s5={:?}, scene_vec={:?})",
+                ctx.n4.dims(),
+                ctx.s4.dims(),
+                ctx.n5.dims(),
+                ctx.s5.dims(),
+                ctx.scene_vec.dims()
+            )));
+        }
+
+        let sp_dt = self.spatial_proj.weight.dtype();
+        let sp_cat = Tensor::cat(
+            &[match_dtype(&ctx.n3, sp_dt)?, match_dtype(&ctx.s3, sp_dt)?, match_dtype(&ctx.delta_n3, sp_dt)?],
+            1,
+        )?;
+        let sp_act = self.spatial_norm.forward_act(&sp_cat, NormAct::Silu)?;
+        let spatial_delta = self.spatial_proj.forward(&sp_act)?;
+
+        let fc_dt = self.cond_fc1.weight.dtype();
+        let gap_n4 = match_dtype(&ctx.n4.mean([2, 3], false)?, fc_dt)?;
+        let gap_s4 = match_dtype(&ctx.s4.mean([2, 3], false)?, fc_dt)?;
+        let gap_n5 = match_dtype(&ctx.n5.mean([2, 3], false)?, fc_dt)?;
+        let gap_s5 = match_dtype(&ctx.s5.mean([2, 3], false)?, fc_dt)?;
+        let sv = match_dtype(&ctx.scene_vec, fc_dt)?;
+        let g_cat = Tensor::cat(&[gap_n4, gap_s4, gap_n5, gap_s5, sv], 1)?;
+        let g_hid = self.cond_fc1.forward(&g_cat)?.silu()?;
+        let cond_delta = self.cond_fc2.forward(&g_hid)?;
+
+        Ok((spatial_delta, cond_delta))
+    }
+}
+
+impl Module for ObjectPriorInjector {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("spatial_norm", &self.spatial_norm);
+        f("spatial_proj", &self.spatial_proj);
+        f("cond_fc1", &self.cond_fc1);
+        f("cond_fc2", &self.cond_fc2);
+    }
+}
+
+/// World → Vision future feature pyramid emitted by [`FuturePyramidAdapter`].
+///
+/// Matches the exact shapes of [`OmniNeckFeatures`] `{ n3, n4, n5 }`, plugging straight into both
+/// [`super::detect_head::OmniDetectHead`] (anticipatory future detection) and
+/// [`super::neck::PredictiveFusionGate`] (temporal occlusion/stress recovery).
+#[derive(Debug, Clone)]
+pub struct FuturePyramid {
+    /// Stride-8 future features `[B, neck_c3, H/8, W/8]`.
+    pub f3: Tensor,
+    /// Stride-16 future features `[B, neck_c4, H/16, W/16]`.
+    pub f4: Tensor,
+    /// Stride-32 future features `[B, neck_c5, H/32, W/32]`.
+    pub f5: Tensor,
+}
+
+impl FuturePyramid {
+    /// View this [`FuturePyramid`] as [`OmniNeckFeatures`] for direct decoding via [`super::detect_head::OmniDetectHead`].
+    pub fn as_neck_features(&self) -> OmniNeckFeatures {
+        OmniNeckFeatures { n3: self.f3.clone(), n4: self.f4.clone(), n5: self.f5.clone() }
+    }
+}
+
+/// World → Vision adapter projecting `OmniDynamicsCore`'s post-`mid_res2` feature `d3` (`H/8`)
+/// modulated by `cond` into a 3-scale [`FuturePyramid`] `{ f3, f4, f5 }`.
+pub struct FuturePyramidAdapter {
+    /// Pre-FiLM GroupNorm on `d3` (`c_mid`).
+    pub norm: GroupNorm,
+    /// Action/time conditioning FiLM modulation on `d3`.
+    pub film: FiLM,
+    /// 1×1 projection `c_mid -> neck_c3` at `H/8`.
+    pub proj3: ConvGnSilu,
+    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c3 -> neck_c4`) producing `f4` at `H/16`.
+    pub down4: ConvGnSilu,
+    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c5`) producing `f5` at `H/32`.
+    pub down5: ConvGnSilu,
+    c_mid: usize,
+}
+
+impl FuturePyramidAdapter {
+    /// Construct a [`FuturePyramidAdapter`] matching `config`.
+    pub fn new(config: &OmniModelConfig, rng: &mut Rng) -> Result<Self> {
+        let spec = config.scale.spec();
+        let c_mid = spec.dynamics[3];
+        let [nc3, nc4, nc5] = spec.neck;
+        let groups = spec.groups;
+
+        let norm = GroupNorm::new(safe_groups(groups, c_mid), c_mid)?;
+        let film = FiLM::new(spec.cond_dim, c_mid)?;
+        let proj3 = ConvGnSilu::new(c_mid, nc3, 1, 1, 0, groups, rng)?;
+        let down4 = ConvGnSilu::new(nc3, nc4, 3, 2, 1, groups, rng)?;
+        let down5 = ConvGnSilu::new(nc4, nc5, 3, 2, 1, groups, rng)?;
+        Ok(Self { norm, film, proj3, down4, down5, c_mid })
+    }
+
+    /// Project dynamics bottleneck `d3 [B, c_mid, H/8, W/8]` and `cond [B, cond_dim]` into [`FuturePyramid`].
+    pub fn forward(&self, d3: &Tensor, cond: &Tensor) -> Result<FuturePyramid> {
+        let (_, c, _, _) = d3.dims4().map_err(|_| {
+            OmniError::Invalid(format!(
+                "FuturePyramidAdapter: expected [B, {}, H/8, W/8], got {:?}",
+                self.c_mid,
+                d3.dims()
+            ))
+        })?;
+        if c != self.c_mid {
+            return Err(OmniError::Invalid(format!(
+                "FuturePyramidAdapter: d3 channels {c} != expected {}",
+                self.c_mid
+            )));
+        }
+        let (scale, shift) = self.film.project(cond)?;
+        let h = self.norm.forward_film_act(d3, Some(&scale), Some(&shift), NormAct::Silu)?;
+        let f3 = self.proj3.forward(&h)?;
+        let f4 = self.down4.forward(&f3)?;
+        let f5 = self.down5.forward(&f4)?;
+        Ok(FuturePyramid { f3, f4, f5 })
+    }
+}
+
+impl Module for FuturePyramidAdapter {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("norm", &self.norm);
+        f("film", &self.film);
+        f("proj3", &self.proj3);
+        f("down4", &self.down4);
+        f("down5", &self.down5);
+    }
+}
