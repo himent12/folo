@@ -33,7 +33,7 @@ export const NAV: NavGroup[] = [
   group('Reference', [
     ['docs/API.md', 'HTTP API'], ['docs/MCP.md', 'MCP server'], ['docs/SERVER.md', 'Server internals'],
     ['docs/FORMAT.md', '.folo file format'], ['docs/MODEL.md', 'Detector spec'], ['docs/VISION.md', 'Vision: the implementation'],
-    ['docs/WORLD.md', 'World models'],
+    ['docs/WORLD.md', 'World models'], ['docs/OMNI.md', 'FOLO-Omni: Unified Vision + World'],
     ['docs/NN.md', 'NN: layers and optimizers'], ['docs/DATA.md', 'Data'], ['docs/METRICS.md', 'Metrics'],
     ['docs/CORE.md', 'Core: tensors and autograd'], ['docs/GPU.md', 'GPU'], ['docs/WASM.md', 'In the browser'],
   ]),

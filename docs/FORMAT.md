@@ -56,9 +56,9 @@ All values are strings; structured values are JSON encoded into a string.
 | key | required | value |
 |---|---|---|
 | `folo.format` | yes | `"1"`. Readers refuse any other major version with a clear message |
-| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"world"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
+| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"world"`, `"world-vae"`, `"world-value"`, `"omni"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
 | `folo.kind` | yes | `"weights"` (inference / transfer) or `"checkpoint"` (resumable training state) |
-| `folo.arch` | yes | family and scale, e.g. `"folo-n"`, `"folo2-n"`, or a custom task architecture such as `"folo-world-n"`. Informational; `folo.config` is authoritative |
+| `folo.arch` | yes | family and scale, e.g. `"folo-n"`, `"folo2-n"`, or a custom task architecture such as `"folo-world-n"` or `"folo-omni-n"`. Informational; `folo.config` is authoritative |
 | `folo.config` | yes | JSON: for detection (`folo.task` absent or `"detect"`), the full model config as specified in docs/MODEL.md (`family` `"folo"` with `spec: 1` or `"folo2"` with `spec: 3` — legacy pre-compaction `"folo2"` files with `spec: 2` remain supported for loading and resuming — `scale`, multipliers, `num_classes`, `reg_max`, head type `"o2m"` or `"o2o"` — the latter adds the `head.o2o.*` tensors of the NMS-free branch, MODEL.md §6.6; every earlier file is `"o2m"` and loads unchanged — plus optional `folo2`-only flags `iou_head`, `spd_stem`, `plus`, `fullpad`, `mal_bias_prior` omitted on `folo` files so v1 JSON stays byte-identical). Readers validate it against the schema of that version, and `num_classes` must equal `len(folo.classes)`. For non-detection tasks (`folo.task != "detect"`), a JSON object with a non-empty `"family"` without surrounding whitespace (never `"folo"` or `"folo2"`) and an integer `"spec"` in `1..=u32::MAX`, plus any task-specific configuration fields |
 | `folo.classes` | detect | JSON array of class names, where the index is the class id. Omitted and forbidden on non-detection files |
 | `folo.imgsz` | detect | training image size, e.g. `"640"`. Omitted and forbidden on non-detection files |
@@ -78,6 +78,27 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.version` | no | FOLO version that wrote the file |
 
 Unknown `folo.*` keys must be preserved by tools that rewrite a file. Keys outside the `folo.` namespace are ignored.
+
+### Unified Vision-World metadata (`folo.task = "omni"`)
+
+Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints use the custom-task `.folo` contract:
+
+- `folo.task`: `"omni"` (`TaskKind::Other("omni")`, `folo_omni::omni_task_kind()`).
+- `folo.arch`: `"folo-omni-tiny"`, `"folo-omni-n"`, `"folo-omni-s"`, or `"folo-omni-m"`.
+- `folo.config`: JSON object of `OmniWeightsMeta` (`crates/folo-omni/src/io.rs`):
+  - `"family": "folo-omni"` (`OMNI_FAMILY`) and `"spec": 1` (`OMNI_FORMAT_SPEC`).
+  - `"model"`: complete `OmniModelConfig` (`scale`, `image_size`, `num_classes`, optional `class_names`, `context_len`,
+    `action`, optional `memory_channels`, `predict_reward_done`, `reg_max`, `iou_head`, optional `o2o_head`,
+    `object_prior`, `predictive_fusion`, optional `latent_channels` / `latent_space` / `latent_downsample`,
+    `max_context_noise`, `max_grid_hw`, `grad_checkpoint`).
+  - `"default_solver"` (`OdeSolver`), `"default_denoise_steps"` (`>= 1`, default `4`), and optional `"action_space"`
+    (validated against `model.action`).
+- `folo.omni.best_from_val` *(checkpoint only)*: `"true"` or `"false"`, recording whether `folo.best.fitness` came from
+  validation (`val_psnr_1step` / `-val_det_loss`) rather than negative training loss (`crates/folo-omni/src/train/checkpoint.rs`).
+- Loading validates six sentinel tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`,
+  `detect_head.cls.p3.out.weight`, `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`,
+  preferring `ema.*` when present) before allocating model weights. Because `FoloOmniModel` uses `GroupNorm` throughout
+  (zero `BatchNorm`), F16 exports (`export_omni_f16`) are always unfused (`fuse = false`, `folo.fused` omitted).
 
 ## Tensor namespaces
 Every tensor name falls into exactly one namespace, decided by its first dotted segment:

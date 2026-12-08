@@ -51,6 +51,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [DATA](DATA.md) | How are YOLO and COCO datasets read, checked, converted, augmented and loaded? |
 | [VISION](VISION.md) | Where in folo-vision do the model, loss, assigner, trainer and predictor live, and how do they fit? |
 | [WORLD](WORLD.md) | How do FOLO's flow-matching world models (`folo-world`), ODE rollout engine, trainer and evaluator work? |
+| [OMNI](OMNI.md) | How does FOLO-Omni (`folo-omni`) unify object detection, Rectified Flow world modeling, temporal occlusion recovery, and Object-Aware GPU MPC? |
 | [MODEL](MODEL.md) | What exactly is the detector: blocks, head, loss, assigner, training recipe, inference path (the normative spec)? |
 | [METRICS](METRICS.md) | How are mAP, precision, recall and the confusion matrix computed, and how do they match pycocotools? |
 | [FORMAT](FORMAT.md) | What is in a `.folo` weights or checkpoint file? |
@@ -90,4 +91,4 @@ numbers, negative results and the dogfooding reports. They are not needed to use
 3. [ARCHITECTURE](ARCHITECTURE.md): the map, the flows and the "Where do I change ...?" table.
 4. [crates/README.md](../crates/README.md), then the README of the crate or folder you will change.
 5. The doc for that part: [CORE](CORE.md), [GPU](GPU.md), [NN](NN.md), [DATA](DATA.md), [VISION](VISION.md) with
-   [MODEL](MODEL.md), [SERVER](SERVER.md) with [API](API.md), or [WASM](WASM.md).
+   [MODEL](MODEL.md), [WORLD](WORLD.md), [OMNI](OMNI.md), [SERVER](SERVER.md) with [API](API.md), or [WASM](WASM.md).

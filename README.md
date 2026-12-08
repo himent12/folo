@@ -22,6 +22,12 @@ CPU/WGSL GPU kernels, Studio, Desktop, browser WebGPU/Wasm, and first-class agen
   reward/done heads, roll out at up to 856 FPS on an RTX 4080 SUPER via recorded GPU `ForwardPlans` (cached discrete
   actions, device-resident steps; or run in-browser via WebGPU/Wasm), fork counterfactual futures in O(1), and grade on
   the 4-axis world benchmark suite.
+- **Unified Vision + World (`FOLO-Omni`).** Combine real-time object detection and action-conditioned Rectified Flow
+  dynamics in one pure-GroupNorm model (`folo-omni-n/s/m`, SiLU perception + GELU AdaGN dynamics), adding
+  zero-pixel-re-encode anticipatory box decoding, streaming temporal occlusion recovery (`+0.1283` mAP@0.50 on
+  `arena`), and Object-Aware GPU MPC planning (`OmniPlanner`: `+3.062` vs `+1.000` standalone reward-only
+  `WorldPlanner` on `arena`, 100% survival on `breakout`), natively (`folo omni`) or in the browser (`FoloOmni`;
+  [docs/OMNI.md](docs/OMNI.md)).
 - **Built for humans and agents.** Work through FOLO Studio (`folo serve`), FOLO Desktop (native CPU-rendered
   `folo-ui`), `--json` CLI commands with stable exit codes (`folo describe --json`), or `folo mcp` (54 tools covering
   detection, labeling, cloud, vision benchmarks, and interactive world sessions/rollouts).
@@ -295,11 +301,12 @@ NMS, metrics, and augmentation — is written from scratch in Rust; commodity cr
 ```text
  FOLO Studio (web/)   FOLO Desktop (apps/desktop/)     the apps: HTTP + SSE to folo-server (docs/API.md)
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
- folo-cli      the `folo` binary: train, val, predict, export, quantize, bench, label, world, serve, mcp, cloud
+ folo-cli      the `folo` binary: train, val, predict, export, quantize, bench, label, world, omni, serve, mcp, cloud
  folo-mcp      `folo mcp`: 54-tool MCP server over stdio (embedded or proxying `folo serve`)
  folo-server   axum HTTP + SSE: datasets, runs queue, models, labeling, cloud, benchmarks, /api/world; Studio
- folo-bench    vision & world benchmarks   folo-cloud    RunPod, remote servers   folo-wasm    WebGPU / Wasm
+ folo-bench    vision, world & omni benchmarks   folo-cloud  RunPod, remote servers   folo-wasm  WebGPU / Wasm
  folo-client   blocking HTTP client with chunked resumable transfers
+ folo-omni     unified Vision + World models (folo-omni-n/s/m), temporal fusion, Object-Aware GPU MPC
  folo-vision   detectors (folo / folo2), loss, assigner, NMS/fusion, tracking, mAP, trainer, predictor, ONNX
  folo-world    action-conditioned flow world models (folo-world-n/s/m), ODE rollout engine, trainer, evaluator
  folo-nn       layers, optimizers      folo-data     datasets, episodes, augment   folo-gpu    wgpu, WGSL
@@ -381,6 +388,7 @@ Browse by task in [docs/README.md](docs/README.md), try the examples ([shapes](e
 | [MODEL](docs/MODEL.md) | Detector architecture, losses, and training recipe (normative spec) |
 | [VISION](docs/VISION.md) | Tour of `folo-vision`: models, loss, assigner, trainer, predictor |
 | [WORLD](docs/WORLD.md) | Flow-matching world models (`folo-world`), ODE rollout engine, trainer, benchmarks |
+| [OMNI](docs/OMNI.md) | Unified Vision + World models (`folo-omni`), bidirectional bridges, Object-Aware MPC, benchmarks |
 | [DATA](docs/DATA.md) | Dataset formats, augmentation, curation, and the data loader |
 | [WASM](docs/WASM.md) | FOLO in the browser: build, JS API, WebGPU & SIMD128 performance |
 | [CORE](docs/CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |
