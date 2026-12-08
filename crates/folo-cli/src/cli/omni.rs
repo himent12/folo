@@ -215,7 +215,7 @@ pub struct OmniTrainArgs {
     /// Total training epochs [1..=10000] [default: 50 when `--steps` is omitted].
     #[arg(long, value_name = "N")]
     pub epochs: Option<u32>,
-    /// Maximum optimizer steps to execute [>= 1] (overrides full-epoch budget for step-limited runs).
+    /// Maximum attempted optimizer step windows to execute [>= 1] (overrides full-epoch budget for step-limited runs).
     #[arg(long, value_name = "N")]
     pub steps: Option<u64>,
     /// Training minibatch size [>= 1].
@@ -233,6 +233,9 @@ pub struct OmniTrainArgs {
     /// Recurrent spatial bottleneck memory channels (`0` disables memory, or multiple of scale groups in `4..=512`).
     #[arg(long, default_value_t = 0)]
     pub memory_channels: usize,
+    /// Maximum repeat factor for windows containing minority-class entity boxes in `joint` mode [1..=16] (`1` disables).
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub rare_class_oversample: usize,
     /// Disable `PC-PEMA` exponential moving average shadow weights.
     #[arg(long)]
     pub no_ema: bool,
@@ -245,7 +248,7 @@ pub struct OmniTrainArgs {
     /// Resume bit-exactly from a saved `.folo` (`folo.task = "omni"`) training checkpoint (`weights/last.folo`).
     #[arg(long, value_name = "CKPT", conflicts_with = "transfer_from")]
     pub resume: Option<PathBuf>,
-    /// Warm-start shape-compatible weights from a standalone `folo-world` or `folo-omni` `.folo` file.
+    /// Warm-start shape-compatible weights from a standalone `folo-vision`, `folo-world`, or `folo-omni` `.folo` file.
     #[arg(long, value_name = "PATH", conflicts_with = "resume")]
     pub transfer_from: Option<PathBuf>,
     /// Master deterministic RNG seed.

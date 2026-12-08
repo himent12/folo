@@ -5,11 +5,17 @@
 //!   convergence on synthetic shapes, `WorldSelfSupervised` on unboxed world episodes, weight transfer.
 //! - `resume_and_gpu`: bit-exact CPU checkpoint resume (`AdamW` & `MuSgd`, BPTT + memory +
 //!   Self-Forcing + Diffusion Forcing) and GPU F16 AMP `GradScaler` smoke test.
+//! - `vision_transfer`: pretrained `folo-vision` v1/v2 warm-start transfer (BN & WS-QARep folding,
+//!   EMA preference, GroupNorm preservation, incomplete/corrupt rejection, broadcast-view rollback).
+//! - `rare_class_oversample`: `rare_class_oversample` config validation, strided gap-frame exclusion,
+//!   `Split::Train` scoping, `run_steps` + `grad_accum_steps` parity, and bit-exact resume.
 
 mod convergence;
 mod objective_grad;
 mod perceptual_and_fp_cal;
+mod rare_class_oversample;
 mod resume_and_gpu;
+mod vision_transfer;
 
 use std::sync::Arc;
 

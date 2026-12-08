@@ -3,6 +3,8 @@
 //! through `SpatialMemoryCell`, Self-Forcing, Diffusion Forcing, RAM caching, and bit-exact `.folo`
 //! checkpoint resume.
 
+mod step;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,33 +13,27 @@ use std::time::Instant;
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
 use folo_data::world::{
-    ActionSpace, FrameNormalize, SequenceBatch, SequenceLoader, SequenceLoaderConfig, StartPadding,
-    WindowSampling, WorldDataset,
+    ActionSpace, FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
+    WorldDataset,
 };
-use folo_data::{Batch, CacheMode, DataLoader, Dataset, LoaderConfig};
+use folo_data::{CacheMode, DataLoader, Dataset, LoaderConfig};
 use folo_nn::amp::GradScaler;
 use folo_nn::io::{BestState, RngState};
 use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
 use folo_vision::loss::o2m_weight;
-use folo_world::{RolloutEngine, WorldEvalConfig, WorldEvaluator, apply_context_noise};
 
-use super::batch::{
-    OmniBpttOptions, apply_self_forcing, compute_omni_bptt_microbatch, effective_self_forcing_prob,
-    unpack_omni_batch,
-};
 use super::config::{
     OmniEpochReport, OmniTrainConfig, OmniTrainSummary, is_augment_active, validate_dataset_action_compat,
 };
-use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjective};
+use step::{accumulate_loss_sums, average_loss_sums, validate_dataset_classes};
 
-enum TrainDataSource {
+pub(super) enum TrainDataSource {
     World {
         loader: SequenceLoader,
         loader_prefix_offset: usize,
@@ -52,12 +48,40 @@ enum TrainDataSource {
 }
 
 impl TrainDataSource {
-    fn batches_per_epoch(&self) -> usize {
+    pub(super) fn batches_per_epoch(&self) -> usize {
         match self {
             Self::World { loader, .. } => loader.batches_per_epoch(),
             Self::Vision { loader, .. } => loader.batches_per_epoch(),
         }
     }
+}
+
+/// Outcome of executing a step-capped training budget via [`OmniTrainer::run_steps`].
+#[derive(Debug, Clone)]
+pub struct OmniStepBudgetOutcome {
+    /// Completed full epochs (`start_epoch` plus any full epochs finished during this call).
+    pub epochs_completed: u32,
+    /// Attempted optimizer step windows executed during this call (`<= max_steps`).
+    pub steps_taken: u64,
+    /// Number of attempted step windows skipped due to non-finite loss or gradient overflow (e.g. AMP).
+    pub steps_skipped: u64,
+    /// Cumulative applied optimizer steps completed across the trainer's lifetime (`step_count()`).
+    pub steps_completed: u64,
+    /// Sample-weighted loss values of the most recently completed optimizer step window.
+    pub final_train_loss: OmniLossValues,
+    /// `true` if `stop_flag` interrupted execution before `max_steps` was reached.
+    pub stopped: bool,
+}
+
+type StepCallback<'a> = dyn FnMut(u64, u64, bool, &OmniLossValues) + Send + 'a;
+
+struct EpochBatchStats {
+    train_loss: OmniLossValues,
+    last_step_loss: OmniLossValues,
+    steps_taken: u64,
+    steps_skipped: u64,
+    finished_epoch: bool,
+    stopped: bool,
 }
 
 /// Deterministic multi-task trainer for [`FoloOmniModel`] supporting `Joint`, `VisionOnly`, and
@@ -69,10 +93,10 @@ pub struct OmniTrainer {
     pub(super) ema: Option<ModelEma<FoloOmniModel>>,
     pub(super) optimizer: Box<dyn Optimizer>,
     pub(super) schedule: LrSchedule,
-    acc: GradAccumulator,
+    pub(self) acc: GradAccumulator,
     pub(super) scaler: Option<GradScaler>,
-    objective: OmniObjective,
-    source: TrainDataSource,
+    pub(self) objective: OmniObjective,
+    pub(self) source: TrainDataSource,
     pub(super) run_dir: Option<PathBuf>,
     pub(super) rng: RngState,
     pub(super) start_epoch: u32,
@@ -125,6 +149,8 @@ impl OmniTrainer {
 
         let effective_oversample =
             if mcfg.predict_reward_done && has_dones { cfg.terminal_oversample } else { 1 };
+        let effective_rare_oversample =
+            if cfg.mode == OmniTrainMode::Joint { cfg.rare_class_oversample } else { 1 };
         let prefix_offset =
             if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
         let loader_context_len = mcfg.context_len.checked_add(prefix_offset).ok_or_else(|| {
@@ -151,6 +177,7 @@ impl OmniTrainer {
             drop_last: false,
             seed: cfg.seed,
             terminal_oversample: effective_oversample,
+            rare_class_oversample: effective_rare_oversample,
             load_boxes: cfg.mode == OmniTrainMode::Joint,
             cache,
             ..SequenceLoaderConfig::default()
@@ -350,6 +377,11 @@ impl OmniTrainer {
         self.start_epoch
     }
 
+    /// Number of training minibatches yielded per epoch.
+    pub fn batches_per_epoch(&self) -> usize {
+        self.source.batches_per_epoch()
+    }
+
     /// Consume the trainer and return the live training model.
     pub fn into_model(self) -> FoloOmniModel {
         self.model
@@ -370,52 +402,24 @@ impl OmniTrainer {
         }
     }
 
-    /// Run one standalone world microbatch + optimizer step directly (useful for tests/custom loops).
-    pub fn step_world_batch(&mut self, batch: &SequenceBatch) -> Result<OmniLossValues> {
-        let n = batch.len().max(1);
-        let steps_per_epoch =
-            self.source.batches_per_epoch().div_ceil(self.cfg.grad_accum_steps).max(1) as u64;
-        let (has_rewards, has_dones) = match &self.source {
-            TrainDataSource::World { has_rewards, has_dones, .. } => (*has_rewards, *has_dones),
-            TrainDataSource::Vision { .. } => {
-                return Err(OmniError::Invalid("step_world_batch called on a VisionOnly OmniTrainer".into()));
-            }
-        };
-        let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
-        let (vals, finite) = self.forward_backward_world_microbatch(
-            batch,
-            n as f32,
-            0,
-            steps_per_epoch,
-            has_rewards,
-            has_dones,
-            o2m_w,
-        )?;
-        self.apply_optimizer_step(n, finite)?;
-        Ok(vals)
-    }
-
-    /// Run one standalone static-image vision microbatch + optimizer step directly.
-    pub fn step_vision_batch(&mut self, batch: &Batch) -> Result<OmniLossValues> {
-        let n = batch.len().max(1);
-        let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
-        let (vals, finite) = self.forward_backward_vision_microbatch(batch, n as f32, o2m_w)?;
-        self.apply_optimizer_step(n, finite)?;
-        Ok(vals)
-    }
-
-    /// Execute one full training epoch `epoch` (`0`-based), optional validation, and checkpoint writes.
-    ///
-    /// Returns `Ok(None)` if `stop_flag` was triggered before the epoch completed.
-    pub fn train_epoch(
+    /// Shared batch/accumulation loop powering both [`Self::train_epoch`] and [`Self::run_steps`].
+    fn run_epoch_batches(
         &mut self,
         epoch: u32,
+        step_limit: Option<u64>,
         stop_flag: Option<&AtomicBool>,
-    ) -> Result<Option<OmniEpochReport>> {
+        mut on_step: Option<&mut StepCallback<'_>>,
+    ) -> Result<EpochBatchStats> {
         if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-            return Ok(None);
+            return Ok(EpochBatchStats {
+                train_loss: OmniLossValues::default(),
+                last_step_loss: OmniLossValues::default(),
+                steps_taken: 0,
+                steps_skipped: 0,
+                finished_epoch: false,
+                stopped: true,
+            });
         }
-        let epoch_start = Instant::now();
         self.model.train();
 
         let batches_per_epoch = self.source.batches_per_epoch();
@@ -425,9 +429,16 @@ impl OmniTrainer {
         let mut sums = [0.0f64; 10];
         let mut epoch_samples = 0u64;
         let mut finite_samples = 0u64;
+        let mut win_sums = [0.0f64; 10];
+        let mut win_finite_samples = 0u64;
         let mut accum_in_window = 0usize;
         let mut window_samples = 0usize;
         let mut window_finite = true;
+        let mut steps_taken = 0u64;
+        let mut steps_skipped = 0u64;
+        let mut last_step_loss = OmniLossValues::default();
+        let mut finished_epoch = true;
+        let mut stopped = false;
 
         enum ActiveEpochIter {
             World {
@@ -457,7 +468,9 @@ impl OmniTrainer {
                 for (batch_idx, batch_res) in iter.enumerate() {
                     if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                         self.acc.zero();
-                        return Ok(None);
+                        stopped = true;
+                        finished_epoch = false;
+                        break;
                     }
                     let batch = batch_res?;
                     let b_n = batch.len();
@@ -476,6 +489,8 @@ impl OmniTrainer {
                     if mb_finite {
                         accumulate_loss_sums(&mut sums, &bl, b_n as f64);
                         finite_samples += b_n as u64;
+                        accumulate_loss_sums(&mut win_sums, &bl, b_n as f64);
+                        win_finite_samples += b_n as u64;
                     }
                     epoch_samples += b_n as u64;
                     window_samples += b_n;
@@ -484,10 +499,28 @@ impl OmniTrainer {
 
                     let is_last = batch_idx + 1 == batches_per_epoch;
                     if accum_in_window >= self.cfg.grad_accum_steps || is_last {
-                        self.apply_optimizer_step(window_samples, window_finite)?;
+                        let applied = self.apply_optimizer_step(window_samples, window_finite)?;
+                        let step_loss =
+                            average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                        last_step_loss = step_loss;
+                        steps_taken += 1;
+                        if !applied {
+                            steps_skipped += 1;
+                        }
                         accum_in_window = 0;
                         window_samples = 0;
                         window_finite = true;
+                        win_sums = [0.0f64; 10];
+                        win_finite_samples = 0;
+                        if let Some(ref mut cb) = on_step {
+                            cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
+                        }
+                        if step_limit.is_some_and(|limit| steps_taken >= limit) {
+                            if !is_last {
+                                finished_epoch = false;
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -495,7 +528,9 @@ impl OmniTrainer {
                 for (batch_idx, batch_res) in iter.enumerate() {
                     if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                         self.acc.zero();
-                        return Ok(None);
+                        stopped = true;
+                        finished_epoch = false;
+                        break;
                     }
                     let batch = batch_res?;
                     let b_n = batch.len();
@@ -507,6 +542,8 @@ impl OmniTrainer {
                     if mb_finite {
                         accumulate_loss_sums(&mut sums, &bl, b_n as f64);
                         finite_samples += b_n as u64;
+                        accumulate_loss_sums(&mut win_sums, &bl, b_n as f64);
+                        win_finite_samples += b_n as u64;
                     }
                     epoch_samples += b_n as u64;
                     window_samples += b_n;
@@ -515,45 +552,70 @@ impl OmniTrainer {
 
                     let is_last = batch_idx + 1 == batches_per_epoch;
                     if accum_in_window >= self.cfg.grad_accum_steps || is_last {
-                        self.apply_optimizer_step(window_samples, window_finite)?;
+                        let applied = self.apply_optimizer_step(window_samples, window_finite)?;
+                        let step_loss =
+                            average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                        last_step_loss = step_loss;
+                        steps_taken += 1;
+                        if !applied {
+                            steps_skipped += 1;
+                        }
                         accum_in_window = 0;
                         window_samples = 0;
                         window_finite = true;
+                        win_sums = [0.0f64; 10];
+                        win_finite_samples = 0;
+                        if let Some(ref mut cb) = on_step {
+                            cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
+                        }
+                        if step_limit.is_some_and(|limit| steps_taken >= limit) {
+                            if !is_last {
+                                finished_epoch = false;
+                            }
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        let train_loss = if finite_samples > 0 {
-            let denom = finite_samples as f64;
-            OmniLossValues {
-                total: (sums[0] / denom) as f32,
-                flow: (sums[1] / denom) as f32,
-                perceptual: (sums[2] / denom) as f32,
-                det: (sums[3] / denom) as f32,
-                future_feat: (sums[4] / denom) as f32,
-                future_det: (sums[5] / denom) as f32,
-                temporal_det: (sums[6] / denom) as f32,
-                shortcut: (sums[7] / denom) as f32,
-                reward: (sums[8] / denom) as f32,
-                done: (sums[9] / denom) as f32,
+        if !stopped && accum_in_window > 0 {
+            let applied = self.apply_optimizer_step(window_samples, window_finite)?;
+            let step_loss = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+            last_step_loss = step_loss;
+            steps_taken += 1;
+            if !applied {
+                steps_skipped += 1;
             }
-        } else if epoch_samples > 0 {
-            OmniLossValues {
-                total: f32::NAN,
-                flow: f32::NAN,
-                perceptual: f32::NAN,
-                det: f32::NAN,
-                future_feat: f32::NAN,
-                future_det: f32::NAN,
-                temporal_det: f32::NAN,
-                shortcut: f32::NAN,
-                reward: f32::NAN,
-                done: f32::NAN,
+            if let Some(ref mut cb) = on_step {
+                cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
             }
-        } else {
-            OmniLossValues::default()
-        };
+        }
+
+        Ok(EpochBatchStats {
+            train_loss: average_loss_sums(&sums, finite_samples, epoch_samples),
+            last_step_loss,
+            steps_taken,
+            steps_skipped,
+            finished_epoch,
+            stopped,
+        })
+    }
+
+    /// Execute one full training epoch `epoch` (`0`-based), optional validation, and checkpoint writes.
+    ///
+    /// Returns `Ok(None)` if `stop_flag` was triggered before the epoch completed.
+    pub fn train_epoch(
+        &mut self,
+        epoch: u32,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Result<Option<OmniEpochReport>> {
+        let epoch_start = Instant::now();
+        let stats = self.run_epoch_batches(epoch, None, stop_flag, None)?;
+        if stats.stopped {
+            return Ok(None);
+        }
+        let train_loss = stats.train_loss;
         let epochs_done = epoch + 1;
         self.start_epoch = epochs_done;
 
@@ -605,6 +667,7 @@ impl OmniTrainer {
         Ok(Some(OmniEpochReport {
             epoch: epochs_done,
             steps_completed: self.optimizer.step_count(),
+            steps_skipped: stats.steps_skipped,
             train_loss,
             val_psnr_1step,
             val_det_loss,
@@ -612,6 +675,65 @@ impl OmniTrainer {
             duration_s: epoch_start.elapsed().as_secs_f64(),
             is_best,
         }))
+    }
+
+    /// Execute up to `max_steps` attempted optimizer step windows across epochs using this trainer's
+    /// exact loader geometry (Self-Forcing prefix, terminal & rare-class oversampling),
+    /// `grad_accum_steps`, AMP scaler, and optimizer accounting.
+    ///
+    /// Invokes `on_step(step_in_run, total_optimizer_steps, applied, &step_loss)` after each
+    /// attempted optimizer step window (`applied == false` indicates an AMP/non-finite skipped
+    /// update). Does not run validation or write checkpoints (callers persist `best.folo`/`last.folo`
+    /// according to their budget policy).
+    pub fn run_steps(
+        &mut self,
+        max_steps: u64,
+        stop_flag: Option<&AtomicBool>,
+        mut on_step: Option<&mut StepCallback<'_>>,
+    ) -> Result<OmniStepBudgetOutcome> {
+        let mut total_steps_taken = 0u64;
+        let mut total_steps_skipped = 0u64;
+        let mut final_loss = OmniLossValues::default();
+        let mut stopped = false;
+        let mut epoch_cursor = self.start_epoch;
+
+        while total_steps_taken < max_steps {
+            let rem = max_steps - total_steps_taken;
+            let base_steps = total_steps_taken;
+            let mut forward_step =
+                |local_step: u64, total_opt_step: u64, applied: bool, loss: &OmniLossValues| {
+                    if let Some(ref mut cb) = on_step {
+                        cb(base_steps + local_step, total_opt_step, applied, loss);
+                    }
+                };
+            let stats =
+                self.run_epoch_batches(epoch_cursor, Some(rem), stop_flag, Some(&mut forward_step))?;
+            total_steps_taken += stats.steps_taken;
+            total_steps_skipped += stats.steps_skipped;
+            if stats.steps_taken > 0 {
+                final_loss = stats.last_step_loss;
+            }
+            if stats.finished_epoch && !stats.stopped && stats.steps_taken > 0 {
+                epoch_cursor = epoch_cursor.saturating_add(1);
+                self.start_epoch = epoch_cursor;
+            }
+            if stats.stopped {
+                stopped = true;
+                break;
+            }
+            if stats.steps_taken == 0 {
+                break;
+            }
+        }
+
+        Ok(OmniStepBudgetOutcome {
+            epochs_completed: self.start_epoch,
+            steps_taken: total_steps_taken,
+            steps_skipped: total_steps_skipped,
+            steps_completed: self.optimizer.step_count(),
+            final_train_loss: final_loss,
+            stopped,
+        })
     }
 
     /// Run all remaining epochs (`start_epoch..cfg.epochs`), invoking optional `on_epoch` callback
@@ -623,6 +745,7 @@ impl OmniTrainer {
     ) -> Result<OmniTrainSummary> {
         let mut reports = Vec::new();
         let mut final_loss = OmniLossValues::default();
+        let mut total_steps_skipped = 0u64;
         let mut stopped = false;
 
         if let Some(ref dir) = self.run_dir {
@@ -633,6 +756,7 @@ impl OmniTrainer {
             match self.train_epoch(epoch, stop_flag.as_deref())? {
                 Some(report) => {
                     final_loss = report.train_loss;
+                    total_steps_skipped += report.steps_skipped;
                     if let Some(ref mut cb) = on_epoch {
                         cb(&report);
                     }
@@ -650,6 +774,7 @@ impl OmniTrainer {
             mode: self.cfg.mode,
             epochs_completed: self.start_epoch,
             steps_completed: self.optimizer.step_count(),
+            steps_skipped: total_steps_skipped,
             final_train_loss: final_loss,
             best_val_psnr: self.best_val_psnr,
             best_val_det_loss: self.best_val_det_loss,
@@ -658,262 +783,4 @@ impl OmniTrainer {
             epoch_reports: reports,
         })
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn forward_backward_world_microbatch(
-        &mut self,
-        batch: &SequenceBatch,
-        loss_scale_factor: f32,
-        prefix_offset: usize,
-        steps_per_epoch: u64,
-        has_rewards: bool,
-        has_dones: bool,
-        o2m_w: f32,
-    ) -> Result<(OmniLossValues, bool)> {
-        let step_count = self.optimizer.step_count();
-        let warmup_iters = self.cfg.warmup_iters(steps_per_epoch);
-        let eff_sf_prob = effective_self_forcing_prob(
-            step_count,
-            warmup_iters,
-            self.cfg.self_forcing_prob,
-            self.cfg.self_forcing_ramp_epochs,
-            steps_per_epoch,
-        );
-        let use_boxes = self.cfg.mode == OmniTrainMode::Joint;
-        let can_self_force = self.cfg.bptt_steps == 1
-            && prefix_offset > 0
-            && eff_sf_prob > 0.0
-            && batch.shape[1] > prefix_offset + self.model.config().context_len;
-        let bptt_sf_prob = if self.cfg.bptt_steps > 1 { eff_sf_prob } else { 0.0 };
-
-        let rng = self
-            .rng
-            .streams
-            .get_mut("omni")
-            .ok_or_else(|| OmniError::Invalid("missing `omni` RNG stream".into()))?;
-        let teacher = self.ema.as_ref().map(ModelEma::module);
-
-        let (total_opt, vals, finite) = if self.cfg.bptt_steps > 1 {
-            let _amp = self.cfg.amp.then(folo_core::autocast);
-            compute_omni_bptt_microbatch(
-                &self.objective,
-                &self.model,
-                teacher,
-                batch,
-                OmniBpttOptions {
-                    bptt_steps: self.cfg.bptt_steps,
-                    has_rewards,
-                    has_dones,
-                    use_boxes,
-                    self_forcing_prob: bptt_sf_prob,
-                    context_noise_std: self.cfg.context_noise_std,
-                    o2m_w,
-                    device: self.cfg.device,
-                },
-                rng,
-            )?
-        } else {
-            let do_sf = can_self_force && rng.next_f32() < eff_sf_prob;
-            let (mut unpacked, sf_chain) = unpack_omni_batch(
-                batch,
-                self.model.config(),
-                prefix_offset,
-                has_rewards,
-                has_dones,
-                use_boxes,
-                do_sf,
-                self.cfg.device,
-            )?;
-            if let Some(ref chain) = sf_chain {
-                unpacked.ctx = apply_self_forcing(&self.model, &unpacked.ctx, chain, self.cfg.amp, rng)?;
-            }
-            if self.cfg.context_noise_std > 0.0 {
-                unpacked.ctx = apply_context_noise(
-                    &unpacked.ctx,
-                    self.model.config().context_len,
-                    self.model.config().latent_channels,
-                    self.cfg.context_noise_std,
-                    self.model.config().latent_space,
-                    rng,
-                )?;
-            }
-            let (tensors, _mem) = {
-                let _amp = self.cfg.amp.then(folo_core::autocast);
-                self.objective.compute_joint_step_tensors(
-                    &self.model,
-                    teacher,
-                    &unpacked.x1,
-                    &unpacked.ctx,
-                    &unpacked.act,
-                    unpacked.rew.as_ref(),
-                    unpacked.done.as_ref(),
-                    unpacked.cur_boxes.as_deref(),
-                    unpacked.next_boxes.as_deref(),
-                    None,
-                    o2m_w,
-                    rng,
-                )?
-            };
-            let vals = tensors.download_values(self.cfg.device)?;
-            let ok = vals.is_finite();
-            (ok.then_some(tensors.total), vals, ok)
-        };
-
-        let Some(total) = total_opt.filter(|_| finite) else {
-            return Ok((vals, false));
-        };
-        self.backward_and_accumulate(total, loss_scale_factor)?;
-        Ok((vals, true))
-    }
-
-    fn forward_backward_vision_microbatch(
-        &mut self,
-        batch: &Batch,
-        loss_scale_factor: f32,
-        o2m_w: f32,
-    ) -> Result<(OmniLossValues, bool)> {
-        let images = vision_batch_to_neg_one_tensor(batch, self.cfg.device)?;
-        let loss = {
-            let _amp = self.cfg.amp.then(folo_core::autocast);
-            self.objective.compute_vision_only_step_with_o2m(&self.model, &images, &batch.targets, o2m_w)?
-        };
-        let vals = loss.values();
-        let ok = vals.is_finite();
-        if !ok {
-            return Ok((vals, false));
-        }
-        self.backward_and_accumulate(loss.total, loss_scale_factor)?;
-        Ok((vals, true))
-    }
-
-    fn backward_and_accumulate(&mut self, total: Tensor, loss_scale_factor: f32) -> Result<()> {
-        let mut scaled =
-            if (loss_scale_factor - 1.0).abs() > 1e-7 { total.mul_scalar(loss_scale_factor)? } else { total };
-        if let Some(ref sc) = self.scaler {
-            scaled = scaled.mul_scalar(sc.scale() as f32)?;
-        }
-        let grads = scaled.backward()?;
-        self.acc.add(&grads)?;
-        Ok(())
-    }
-
-    fn apply_optimizer_step(&mut self, window_samples: usize, window_finite: bool) -> Result<bool> {
-        let clip = self.cfg.grad_clip as f64;
-        let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
-        let finite = if let Some(ref mut sc) = self.scaler {
-            let ok = window_finite && self.acc.unscale_clip(sc.inv_scale() * inv_samples, clip)?;
-            sc.update(!ok);
-            ok
-        } else {
-            window_finite && self.acc.unscale_clip(inv_samples, clip)?
-        };
-
-        if finite {
-            self.schedule.apply(self.optimizer.as_mut());
-            self.optimizer.step(&self.acc)?;
-            // Keep `PredictiveFusionGate` scales in `[0.0, 1.0]` so fusion is always a convex
-            // interpolation `(1 - w) * n + w * f` and never repels the prior during early noisy
-            // warmup steps.
-            if let Some(ref gate) = self.model.predictive_gate {
-                let _ng = no_grad();
-                for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
-                    let clamped = g.clamp(0.0, 1.0)?;
-                    g.copy_from(&clamped)?;
-                }
-            }
-            let lf = self.schedule.effective_lf(self.schedule.step());
-            if let Some(ref mut ema) = self.ema {
-                ema.update_with_lf(&self.model, lf)?;
-            }
-            self.schedule.advance();
-        }
-        self.acc.zero();
-        Ok(finite)
-    }
-
-    fn run_validation(&self) -> Result<(Option<f32>, Option<f32>)> {
-        match &self.source {
-            TrainDataSource::World { val_ds: Some(vds), .. } => {
-                let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
-                eval_model.eval();
-                let eval_cfg = WorldEvalConfig {
-                    sample: self.cfg.sample,
-                    horizon: self.cfg.val_horizon,
-                    max_episodes: self.cfg.val_episodes,
-                    counterfactual_pairs: self.cfg.val_episodes.min(4),
-                    counterfactual_horizon: self.cfg.val_horizon.min(4),
-                    entity_color_tol: 36,
-                    seed: self.cfg.seed ^ 0xE7A2,
-                    ..WorldEvalConfig::default()
-                };
-                let mut engine = RolloutEngine::new(eval_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
-                let res = WorldEvaluator::evaluate_dataset(&mut engine, vds.as_ref(), &eval_cfg)?;
-                Ok((res.report.psnr_1step, None))
-            }
-            TrainDataSource::Vision { val_loader: Some(vloader), .. } => {
-                let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
-                eval_model.eval();
-                let _ng = no_grad();
-                let mut sum_det = 0.0f64;
-                let mut total_n = 0u64;
-                for batch_res in vloader.epoch(0) {
-                    let batch = batch_res?;
-                    let b_n = batch.len();
-                    if b_n == 0 {
-                        continue;
-                    }
-                    let imgs = vision_batch_to_neg_one_tensor(&batch, self.cfg.device)?;
-                    let loss = self.objective.compute_vision_only_step(&eval_model, &imgs, &batch.targets)?;
-                    if loss.det.is_finite() {
-                        sum_det += loss.det as f64 * b_n as f64;
-                        total_n += b_n as u64;
-                    }
-                }
-                let mean_det = (total_n > 0).then_some((sum_det / total_n as f64) as f32);
-                Ok((None, mean_det))
-            }
-            _ => Ok((None, None)),
-        }
-    }
-}
-
-fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
-    if batch.images.is_empty() {
-        return Err(OmniError::Invalid(
-            "OmniTrainer VisionOnly requires float images (`u8_images = false`)".into(),
-        ));
-    }
-    let scaled: Vec<f32> = batch.images.iter().map(|&v| v * 2.0 - 1.0).collect();
-    let t = Tensor::from_vec(scaled, batch.shape)?;
-    Ok(if device.is_cpu() { t } else { t.to_device(device)? })
-}
-
-fn validate_dataset_classes(label: &str, ds_classes: &[String], mcfg: &OmniModelConfig) -> Result<()> {
-    if ds_classes.len() != mcfg.num_classes {
-        return Err(OmniError::Invalid(format!(
-            "{label} has {} classes ({ds_classes:?}), but model expects num_classes={}",
-            ds_classes.len(),
-            mcfg.num_classes
-        )));
-    }
-    if !mcfg.class_names.is_empty() && ds_classes != mcfg.class_names.as_slice() {
-        return Err(OmniError::Invalid(format!(
-            "{label} class order {ds_classes:?} does not match model class_names {:?}",
-            mcfg.class_names
-        )));
-    }
-    Ok(())
-}
-
-fn accumulate_loss_sums(sums: &mut [f64; 10], v: &OmniLossValues, weight: f64) {
-    sums[0] += v.total as f64 * weight;
-    sums[1] += v.flow as f64 * weight;
-    sums[2] += v.perceptual as f64 * weight;
-    sums[3] += v.det as f64 * weight;
-    sums[4] += v.future_feat as f64 * weight;
-    sums[5] += v.future_det as f64 * weight;
-    sums[6] += v.temporal_det as f64 * weight;
-    sums[7] += v.shortcut as f64 * weight;
-    sums[8] += v.reward as f64 * weight;
-    sums[9] += v.done as f64 * weight;
 }

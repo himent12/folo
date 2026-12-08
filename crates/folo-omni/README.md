@@ -49,8 +49,9 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     **auxiliary symlog reward & done** losses.
   - **`OmniTrainer`** supporting `Joint`, `VisionOnly` (any standard YOLO/COCO/synthetic `folo_data::Dataset`), and
     `WorldSelfSupervised` (unboxed `.fep` datasets) with WSD schedule, `PC-PEMA`, AMP + `GradScaler`, truncated BPTT
-    through `SpatialMemoryCell`, Self-Forcing, Diffusion Forcing, RAM caching, bit-exact CPU resume (`AdamW` &
-    `MuSgd`), and `transfer_from_world_or_vision`.
+    through `SpatialMemoryCell`, Self-Forcing, Diffusion Forcing, `terminal_oversample`, `rare_class_oversample`, RAM
+    caching, bit-exact CPU resume (`AdamW` & `MuSgd`), and `transfer_from_world_or_vision` (including BN-folding
+    warm-start from `folo-vision` detectors).
 
 ## Module map
 
@@ -88,10 +89,12 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/train/config.rs](src/train/config.rs) | `OmniTrainConfig`, `OmniEpochReport`, `OmniTrainSummary`, optimizer/WSD builders, resume compatibility checks |
 | [src/train/batch.rs](src/train/batch.rs) | Sequence/box batch unpacking, single/multi-step Self-Forcing, and truncated BPTT microbatch unrolling |
 | [src/train/checkpoint.rs](src/train/checkpoint.rs) | Full resumable `folo.task = "omni"` checkpoint save/inspect/resume and `transfer_from_world_or_vision` |
-| [src/train/trainer.rs](src/train/trainer.rs) | `OmniTrainer` (`new_world`, `new_vision`, `resume`, `train_epoch`, `run`, AMP + `PC-PEMA`, validation) |
+| [src/train/vision_transfer.rs](src/train/vision_transfer.rs) | Pretrained `folo-vision` (`FoloModel`/`FoloV2Model`) BN-folding, `Conv2d` warm-start transfer into `encoder.*`/`neck.*`, and transactional commit helpers |
+| [src/train/trainer/mod.rs](src/train/trainer/mod.rs) | `OmniTrainer` (`new_world`, `new_vision`, `resume`, `train_epoch`, `run_steps`, `run`, shared accumulation loop) |
+| [src/train/trainer/step.rs](src/train/trainer/step.rs) | Microbatch forward/backward steps, AMP/optimizer update, validation, and loss aggregation helpers |
 | [src/train/mod.rs](src/train/mod.rs) | Native-only training module exports |
 | [tests/model.rs](tests/model.rs) | Config, scales, rectangular shapes, zero-init invariants, finite-diff `grad_check`, checkpointing, `RolloutEngine`, `LatentOmniModel`, and `.folo` IO tests |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
 | [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, calibrated multi-step ODE `FuturePyramid` emission (`sampler_calibration.rs`), `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `ObjectAwareBranchScorer`, and `OmniPlanner` (CPU + GPU) |
-| [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, causal high-`t` calibration & self-perceptual loss (`perceptual_and_fp_cal.rs`), joint/vision-only/self-supervised convergence, temporal occlusion recovery, bit-exact resume (`AdamW`/`MuSgd` + BPTT + Self-Forcing), and GPU F16 AMP smoke tests |
+| [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, causal high-`t` calibration & self-perceptual loss (`perceptual_and_fp_cal.rs`), joint/vision-only/self-supervised convergence, temporal occlusion recovery, `vision_transfer`, `rare_class_oversample`, bit-exact resume (`AdamW`/`MuSgd` + BPTT + Self-Forcing), and GPU F16 AMP smoke tests |
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |

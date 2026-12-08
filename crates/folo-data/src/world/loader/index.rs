@@ -1,9 +1,14 @@
-//! Window indexing, config validation, terminal oversampling, and deterministic epoch shuffling.
+//! Window indexing, config validation, terminal/rare-class oversampling, and deterministic epoch shuffling.
 
 use super::{SequenceLoaderConfig, StartPadding, WindowSampling};
+use crate::dataset::Split;
 use crate::error::{DataError, Result};
 use crate::rng::Rng;
+use crate::world::boxes::FrameBox;
 use crate::world::dataset::WorldDataset;
+
+/// Maximum supported rare-class window repeat factor (`1..=16`).
+const MAX_RARE_CLASS_OVERSAMPLE: usize = 16;
 
 /// Describes one valid window position `(ep, c_last)` within an episode.
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +25,16 @@ pub(super) struct EpisodeWindowRange {
     pub(super) c_max: usize, // inclusive
 }
 
+/// Validated loader geometry and action-space metadata checked before reading sidecars or indexing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ValidatedLayout {
+    stride: usize,
+    min_c_unpadded: usize,
+    rollout_span: usize,
+    continuous: bool,
+    action_dim: usize,
+}
+
 /// Validated window index and action-space metadata built once in [`super::SequenceLoader::new`].
 pub(super) struct WindowIndex {
     pub(super) all_windows: Vec<WindowSpec>,
@@ -28,8 +43,8 @@ pub(super) struct WindowIndex {
     pub(super) action_dim: usize,
 }
 
-/// Validates `cfg` against `ds` and pre-indexes valid windows and per-episode ranges.
-pub(super) fn validate_and_index(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig) -> Result<WindowIndex> {
+/// Validates `cfg` against `ds` before loading sidecars or allocating buffers.
+pub(super) fn validate_config(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig) -> Result<ValidatedLayout> {
     if cfg.batch_size == 0 {
         return Err(DataError::Config("batch_size must be at least 1".into()));
     }
@@ -40,11 +55,16 @@ pub(super) fn validate_and_index(ds: &dyn WorldDataset, cfg: &SequenceLoaderConf
         return Err(DataError::Config("frame_stride must be at least 1".into()));
     }
     const MAX_TERMINAL_OVERSAMPLE: usize = 64;
-    const MAX_ALL_WINDOWS: usize = 16_000_000;
     if cfg.terminal_oversample == 0 || cfg.terminal_oversample > MAX_TERMINAL_OVERSAMPLE {
         return Err(DataError::Config(format!(
             "terminal_oversample must be in 1..={MAX_TERMINAL_OVERSAMPLE}, got {}",
             cfg.terminal_oversample
+        )));
+    }
+    if cfg.rare_class_oversample == 0 || cfg.rare_class_oversample > MAX_RARE_CLASS_OVERSAMPLE {
+        return Err(DataError::Config(format!(
+            "rare_class_oversample must be in 1..={MAX_RARE_CLASS_OVERSAMPLE}, got {}",
+            cfg.rare_class_oversample
         )));
     }
     if cfg.size[0] == 0 || cfg.size[1] == 0 {
@@ -56,8 +76,6 @@ pub(super) fn validate_and_index(ds: &dyn WorldDataset, cfg: &SequenceLoaderConf
     if ds.is_empty() {
         return Err(DataError::Config("world dataset split has zero episodes".into()));
     }
-    let mut all_windows = Vec::new();
-    let mut ep_ranges = Vec::new();
     let stride = cfg.frame_stride;
     let t_len = cfg
         .context_len
@@ -99,27 +117,124 @@ pub(super) fn validate_and_index(ds: &dyn WorldDataset, cfg: &SequenceLoaderConf
             return Err(DataError::Config("sequence batch action allocation exceeds isize::MAX".into()));
         }
     }
-    for ep in 0..ds.len() {
-        let n = ds.episode_len(ep);
-        if n <= rollout_span {
+    Ok(ValidatedLayout { stride, min_c_unpadded, rollout_span, continuous, action_dim })
+}
+
+fn count_frame_boxes(frames: &[Vec<FrameBox>], counts: &mut [u64]) {
+    for frame in frames {
+        for b in frame {
+            if let Some(slot) = counts.get_mut(b.class_id as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Compute per-class deterministic repeat factors in `1..=max_oversample` from per-class box counts
+/// across the union of actually supervised frames (`c_last + s * stride` for `c_last in c_min..=c_max`,
+/// `s in 0..=rollout_len`) in valid episodes (`ep_ranges`) of the training split.
+///
+/// Each supervised frame is counted exactly once (unreachable strided gap frames are never counted).
+/// Only minority classes with `0 < count <= max_count / 2` receive an integer repeat factor
+/// `(max_count / count).min(max_oversample)`; balanced classes (`count > max_count / 2`) and
+/// absent classes (`count == 0`) remain at `1`.
+fn compute_rare_class_repeats(
+    episode_boxes: &[Vec<Vec<FrameBox>>],
+    num_classes: usize,
+    ep_ranges: &[EpisodeWindowRange],
+    rollout_len: usize,
+    stride: usize,
+    max_oversample: usize,
+) -> Option<Vec<usize>> {
+    if max_oversample <= 1 || num_classes <= 1 || ep_ranges.is_empty() {
+        return None;
+    }
+    let mut counts = vec![0u64; num_classes];
+    for r in ep_ranges {
+        let ep_frames = &episode_boxes[r.ep];
+        if ep_frames.is_empty() || r.c_min >= ep_frames.len() {
             continue;
         }
-        let c_max = n - 1 - rollout_span;
+        let span = r.c_max - r.c_min + 1;
+        if stride == 1 || span >= stride {
+            let last = (r.c_max + rollout_len * stride).min(ep_frames.len() - 1);
+            count_frame_boxes(&ep_frames[r.c_min..=last], &mut counts);
+        } else {
+            for s in 0..=rollout_len {
+                let lo = r.c_min + s * stride;
+                if lo >= ep_frames.len() {
+                    break;
+                }
+                let hi = (r.c_max + s * stride).min(ep_frames.len() - 1);
+                count_frame_boxes(&ep_frames[lo..=hi], &mut counts);
+            }
+        }
+    }
+    let max_count = counts.iter().copied().max().unwrap_or(0);
+    if max_count == 0 {
+        return None;
+    }
+    let cap = max_oversample as u64;
+    let repeats: Vec<usize> = counts
+        .into_iter()
+        .map(|c| max_count.checked_div(c).map_or(1, |q| q.clamp(1, cap) as usize))
+        .collect();
+    repeats.iter().any(|&r| r > 1).then_some(repeats)
+}
+
+/// Pre-indexes valid windows and per-episode ranges, applying deterministic terminal and
+/// rare-class entity window oversampling under [`WindowSampling::AllWindows`].
+pub(super) fn build_window_index(
+    ds: &dyn WorldDataset,
+    cfg: &SequenceLoaderConfig,
+    layout: ValidatedLayout,
+    episode_boxes: Option<&[Vec<Vec<FrameBox>>]>,
+    num_box_classes: usize,
+) -> Result<WindowIndex> {
+    const MAX_ALL_WINDOWS: usize = 16_000_000;
+    let stride = layout.stride;
+    let mut ep_ranges = Vec::new();
+    for ep in 0..ds.len() {
+        let n = ds.episode_len(ep);
+        if n <= layout.rollout_span {
+            continue;
+        }
+        let c_max = n - 1 - layout.rollout_span;
         let c_min = match cfg.start_padding {
-            StartPadding::None => min_c_unpadded,
+            StartPadding::None => layout.min_c_unpadded,
             StartPadding::RepeatFirst | StartPadding::Zero => 0,
         };
         if c_min > c_max {
             continue;
         }
         ep_ranges.push(EpisodeWindowRange { ep, c_min, c_max });
-        if cfg.sampling == WindowSampling::AllWindows {
+    }
+
+    let mut all_windows = Vec::new();
+    if cfg.sampling == WindowSampling::AllWindows {
+        let class_repeats = if cfg.rare_class_oversample > 1 && ds.split() == Split::Train {
+            episode_boxes.and_then(|by_ep| {
+                compute_rare_class_repeats(
+                    by_ep,
+                    num_box_classes,
+                    &ep_ranges,
+                    cfg.rollout_len,
+                    stride,
+                    cfg.rare_class_oversample,
+                )
+            })
+        } else {
+            None
+        };
+
+        for r in &ep_ranges {
             let dones = if cfg.terminal_oversample > 1 && ds.has_dones() {
-                ds.get_transitions(ep)?.dones
+                ds.get_transitions(r.ep)?.dones
             } else {
                 None
             };
-            for c_last in c_min..=c_max {
+            let ep_boxes = episode_boxes.map(|by_ep| &by_ep[r.ep]);
+            for c_last in r.c_min..=r.c_max {
                 let is_term = dones.as_ref().is_some_and(|d| {
                     (0..cfg.rollout_len).any(|s| {
                         let f_src = c_last + s * stride;
@@ -130,14 +245,32 @@ pub(super) fn validate_and_index(ds: &dyn WorldDataset, cfg: &SequenceLoaderConf
                                 == Some(1)
                     })
                 });
-                let repeat = if is_term { cfg.terminal_oversample } else { 1 };
+                let term_repeat = if is_term { cfg.terminal_oversample } else { 1 };
+                let rare_repeat = if let (Some(frames), Some(repeats)) = (ep_boxes, class_repeats.as_deref())
+                {
+                    let mut boost = 1usize;
+                    for s in 0..=cfg.rollout_len {
+                        let fi = c_last + s * stride;
+                        if let Some(boxes) = frames.get(fi) {
+                            for b in boxes {
+                                if let Some(&cr) = repeats.get(b.class_id as usize) {
+                                    boost = boost.max(cr);
+                                }
+                            }
+                        }
+                    }
+                    boost
+                } else {
+                    1
+                };
+                let repeat = term_repeat.max(rare_repeat);
                 if all_windows.len().checked_add(repeat).is_none_or(|n| n > MAX_ALL_WINDOWS) {
                     return Err(DataError::Config(format!(
                         "expanded sequence window count exceeds maximum {MAX_ALL_WINDOWS}"
                     )));
                 }
                 for _ in 0..repeat {
-                    all_windows.push(WindowSpec { ep, c_last });
+                    all_windows.push(WindowSpec { ep: r.ep, c_last });
                 }
             }
         }
@@ -152,7 +285,7 @@ pub(super) fn validate_and_index(ds: &dyn WorldDataset, cfg: &SequenceLoaderConf
                 .into(),
         ));
     }
-    Ok(WindowIndex { all_windows, ep_ranges, continuous, action_dim })
+    Ok(WindowIndex { all_windows, ep_ranges, continuous: layout.continuous, action_dim: layout.action_dim })
 }
 
 /// Deterministic sequence of window specs for `epoch`, truncated to `keep` windows.

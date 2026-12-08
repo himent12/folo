@@ -18,6 +18,7 @@ use folo_nn::{EmaState, LrSchedule, Module};
 
 use super::config::{OmniTrainConfig, validate_resume_config_compat};
 use super::trainer::OmniTrainer;
+use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
 use crate::error::{OmniError, Result};
 use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights};
 use crate::model::FoloOmniModel;
@@ -216,22 +217,31 @@ fn transfer_source_candidates(dst_name: &str) -> Vec<String> {
 }
 
 /// Atomically transfer shape-compatible weights from a standalone `folo-world` (`FlowWorldModel` /
-/// `LatentFlowWorldModel`) or `folo-omni` `.folo` weights/checkpoint file into `model`.
+/// `LatentFlowWorldModel`), standalone `folo-vision` detector (`FoloModel` / `FoloV2Model`, unfused
+/// `Conv2d + BatchNorm2d` or already-fused `Conv2d`), or `folo-omni` `.folo` weights/checkpoint
+/// file into `model`.
 ///
 /// - Prefers `ema.*` tensors when present in a checkpoint.
-/// - Matches exact `FoloOmniModel` keys first (supporting `omni -> omni` upgrades when changing
-///   `num_classes`, `action`, or `memory_channels`).
-/// - Explicitly maps verified `folo-world` `FlowWorldModel` keys (`in_conv.*`, `cond_embed.*`,
-///   `down.*`, `mid.*`, `up.*`, `out_norm.*`, `out_film.*`, `out_conv.*`, `reward_done_head.*`)
-///   and `LatentFlowWorldModel` `flow.*` keys into `model.dynamics.*`.
+/// - For `folo-omni` files, matches exact `FoloOmniModel` keys (supporting `omni -> omni` upgrades
+///   when changing `num_classes`, `action`, or `memory_channels`).
+/// - For `folo-world` files, explicitly maps verified `FlowWorldModel` keys (`in_conv.*`,
+///   `cond_embed.*`, `down.*`, `mid.*`, `up.*`, `out_norm.*`, `out_film.*`, `out_conv.*`,
+///   `reward_done_head.*`) and `LatentFlowWorldModel` `flow.*` keys into `model.dynamics.*`.
+/// - For `folo-vision` (`folo.task = "detect"`) files, folds any `BatchNorm2d` (and unfused v2
+///   `WsQARepConv3x3` multi-branch kernels) into effective `Conv2d` weights (`w_eff = w * gamma /
+///   sqrt(var + eps)`) and maps shape-compatible backbone/neck convolutions into `model.encoder.*`
+///   and `model.neck.*` while leaving `GroupNorm`, attention/RoPE, head, bridge, and dynamics
+///   layers untouched.
 /// - Stages and converts every matched tensor BEFORE mutating `model`, and returns
-///   [`OmniError::Invalid`] if zero compatible tensors match (e.g., an incompatible standalone
-///   architecture or BatchNorm `folo-vision` detector), guaranteeing zero partial updates.
+///   [`OmniError::Invalid`] if zero compatible tensors match, guaranteeing zero partial updates.
 pub fn transfer_from_world_or_vision(
     model: &FoloOmniModel,
     path: impl AsRef<Path>,
 ) -> Result<TransferReport> {
     let file = FoloFile::open(path)?;
+    if file.task().is_detect() {
+        return transfer_from_vision_detector(model, &file);
+    }
     let source_task = file.task().to_string();
     let mut staged: Vec<(String, Tensor, Tensor)> = Vec::new();
     let mut skipped_names = Vec::new();
@@ -264,12 +274,7 @@ pub fn transfer_from_world_or_vision(
         )));
     }
 
-    let mut loaded_names = Vec::with_capacity(staged.len());
-    for (name, dst, src) in staged {
-        dst.copy_from(&src)?;
-        loaded_names.push(name);
-    }
-
+    let loaded_names = commit_staged_tensors(staged)?;
     let loaded = loaded_names.len();
     Ok(TransferReport { source_task, loaded, loaded_names, skipped_names })
 }

@@ -277,6 +277,8 @@ pub const WORLD_EPISODE_LEN: NumericBounds = NumericBounds::int_min(2);
 pub const WORLD_DISCOUNT: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
 /// `folo omni train --context` (`1..=64`).
 pub const OMNI_CONTEXT_LEN: NumericBounds = NumericBounds::int_range(1, 64);
+/// `folo omni train --rare-class-oversample` (`1..=16`).
+pub const OMNI_RARE_CLASS_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 16);
 
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
@@ -431,6 +433,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo omni train", "lr", TRAIN_LR0),
     ("folo omni train", "context", OMNI_CONTEXT_LEN),
     ("folo omni train", "memory_channels", WORLD_MEMORY_CHANNELS),
+    ("folo omni train", "rare_class_oversample", OMNI_RARE_CLASS_OVERSAMPLE),
     ("folo omni train", "val_every", NON_NEGATIVE_INT),
     ("folo omni detect", "max_frames", POSITIVE_INT),
     ("folo omni detect", "anticipate", NON_NEGATIVE_INT),

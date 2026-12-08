@@ -8,8 +8,11 @@ use std::path::Path;
 
 use folo_api::OmniEvalReport;
 use folo_core::rng::Rng;
-use folo_data::world::{ActionSpace, EnvConfig, create_env, env_entity_classes};
-use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, save_omni_weights};
+use folo_data::world::{ActionSpace, EnvConfig, WorldBoxSidecar, create_env, env_entity_classes, open_world};
+use folo_omni::{
+    FoloOmniModel, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer, OmniWeightsMeta,
+    save_omni_weights,
+};
 use folo_test_support::TestDir;
 use folo_world::{OdeSolver, WorldActionConfig};
 
@@ -71,11 +74,18 @@ fn describe_omni_covers_every_subcommand_and_flag() {
         "lr",
         "resume",
         "transfer_from",
+        "rare_class_oversample",
         "seed",
         "amp",
     ] {
         assert!(train_args.contains(&want), "missing `folo omni train` arg `{want}` in {train_args:?}");
     }
+    let rare_arg = varr(&train_desc["args"])
+        .iter()
+        .find(|a| vs(&a["name"]) == "rare_class_oversample")
+        .expect("rare_class_oversample arg");
+    assert_eq!(rare_arg["bounds"]["minimum"], 1);
+    assert_eq!(rare_arg["bounds"]["maximum"], 16);
 
     let detect_desc = cmd_ok(&["describe", "omni", "detect"], "");
     let detect_args: Vec<&str> = varr(&detect_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
@@ -226,6 +236,161 @@ fn omni_train_joint_resume_transfer_and_modes() {
     assert_eq!(vis["event"], "done");
     assert_eq!(vis["mode"], "vision_only");
     assert_eq!(vis["steps_completed"], 1);
+}
+
+#[test]
+fn omni_train_rare_class_oversample_epochs_steps_and_resume() {
+    let dir = TestDir::new("cli-omni-rare-os");
+    let ds = dir.join("imbalanced_ds");
+    cmd_ok(
+        &["omni", "synth", "--env", "arena", "--out", s(&ds)],
+        "--episodes 3 --steps 5 --size 32 --val-fraction 0.0 --seed 21",
+    );
+
+    // Rewrite `train_boxes.json` with a strong class imbalance: class 0 on every frame,
+    // class 1 only on frame 2 of the first episode -> 2 rare windows repeated 4x (+6 windows).
+    let sidecar_path = ds.join("train_boxes.json");
+    let mut sidecar: WorldBoxSidecar =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    let first_ep = sidecar.episodes.keys().next().unwrap().clone();
+    for (ep_id, frames) in &mut sidecar.episodes {
+        for (fi, boxes) in frames.iter_mut().enumerate() {
+            boxes.clear();
+            boxes.push(folo_data::world::FrameBox { class_id: 0, cx: 0.3, cy: 0.3, w: 0.2, h: 0.2 });
+            if ep_id == &first_ep && fi == 2 {
+                boxes.push(folo_data::world::FrameBox { class_id: 1, cx: 0.7, cy: 0.7, w: 0.2, h: 0.2 });
+            }
+        }
+    }
+    std::fs::write(&sidecar_path, serde_json::to_string(&sidecar).unwrap()).unwrap();
+
+    // 1. Out-of-range values rejected upfront with exit 2 (`invalid_config`).
+    for bad in ["0", "17"] {
+        cmd_err(
+            &["omni", "train", "--dataset", s(&ds)],
+            &format!("--scale tiny-test --device cpu --steps 1 --rare-class-oversample {bad}"),
+            2,
+            "invalid_config",
+        );
+    }
+
+    // 2. `--epochs 1` with `--rare-class-oversample 4` runs more steps than `1`.
+    let run_ep1 = dir.join("run_ep_1");
+    let done_ep1 = cmd_ok(
+        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_ep1)],
+        "--scale tiny-test --mode joint --device cpu --epochs 1 --batch 4 --context 2 --rare-class-oversample 1 --no-ema --no-val --seed 3",
+    );
+    let run_ep4 = dir.join("run_ep_4");
+    let done_ep4 = cmd_ok(
+        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_ep4)],
+        "--scale tiny-test --mode joint --device cpu --epochs 1 --batch 4 --context 2 --rare-class-oversample 4 --no-ema --no-val --seed 3",
+    );
+    assert_eq!(done_ep1["rare_class_oversample"], 1);
+    assert_eq!(done_ep4["rare_class_oversample"], 4);
+    assert!(
+        done_ep4["steps_completed"].as_u64().unwrap() > done_ep1["steps_completed"].as_u64().unwrap(),
+        "rare_class_oversample=4 must increase steps per epoch ({} vs {})",
+        done_ep4["steps_completed"],
+        done_ep1["steps_completed"]
+    );
+
+    // 3. `--steps 2` persists rare_class_oversample=4; resuming rejects conflicting flag and honors matching/omitted.
+    let run_st = dir.join("run_steps");
+    let done_st = cmd_ok(
+        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_st)],
+        "--scale tiny-test --mode joint --device cpu --steps 2 --batch 4 --context 2 --rare-class-oversample 4 --no-ema --seed 3",
+    );
+    assert_eq!(done_st["rare_class_oversample"], 4);
+    assert_eq!(done_st["steps_completed"], 2);
+    let st_ckpt = run_st.join("weights").join("last.folo");
+
+    cmd_err(
+        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_st), "--resume", s(&st_ckpt)],
+        "--device cpu --steps 1 --rare-class-oversample 2",
+        2,
+        "invalid_config",
+    );
+    let res_same = cmd_ok(
+        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_st), "--resume", s(&st_ckpt)],
+        "--device cpu --steps 1 --rare-class-oversample 4",
+    );
+    assert_eq!(res_same["rare_class_oversample"], 4);
+    assert_eq!(res_same["steps_completed"], 3);
+
+    let res_omitted = cmd_ok(
+        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_st), "--resume", s(&st_ckpt)],
+        "--device cpu --steps 1",
+    );
+    assert_eq!(res_omitted["rare_class_oversample"], 4);
+    assert_eq!(res_omitted["steps_completed"], 4);
+
+    // 4. Resuming a checkpoint with `grad_accum_steps = 2` via `--steps 1` performs 1 accumulated
+    //    optimizer update (consuming 2 minibatches, bit-identical to `OmniTrainer::run_steps(1)`).
+    let loaded = open_world(&ds).unwrap();
+    let train_ds: std::sync::Arc<dyn folo_data::world::WorldDataset> = std::sync::Arc::new(loaded.train);
+    let act_cfg = WorldActionConfig::from_action_space(train_ds.action_space()).unwrap();
+    let mcfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], sidecar.classes.len(), 2, act_cfg)
+        .with_class_names(sidecar.classes)
+        .with_reward_done(true);
+    let run_ga = dir.join("run_grad_accum");
+    let ga_cfg = OmniTrainConfig {
+        mode: folo_api::OmniTrainMode::Joint,
+        epochs: 2,
+        batch_size: 4,
+        grad_accum_steps: 2,
+        rare_class_oversample: 4,
+        use_ema: false,
+        val_every: 0,
+        seed: 5,
+        device: folo_core::Device::Cpu,
+        ..OmniTrainConfig::default()
+    };
+    let mut ga_trainer = OmniTrainer::new_world(
+        FoloOmniModel::new(mcfg, &mut Rng::seed(5)).unwrap(),
+        std::sync::Arc::clone(&train_ds),
+        None,
+        ga_cfg,
+        Some(run_ga.clone()),
+    )
+    .unwrap();
+    let ep0 = ga_trainer.train_epoch(0, None).unwrap().unwrap();
+    let steps_before = ep0.steps_completed;
+    drop(ga_trainer);
+    let ga_ckpt = run_ga.join("weights").join("last.folo");
+
+    // Compute exact reference weights from `OmniTrainer::resume` + `run_steps(1)` (2 accumulated batches).
+    let mut ref_trainer = OmniTrainer::resume(&ga_ckpt, train_ds, None, None).unwrap();
+    let ref_out = ref_trainer.run_steps(1, None, None).unwrap();
+    assert_eq!(ref_out.steps_completed, steps_before + 1);
+    assert_eq!(ref_out.steps_skipped, 0);
+
+    let (ga_code, ga_lines, ga_err) = cmd_json(
+        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_ga), "--resume", s(&ga_ckpt)],
+        "--device cpu --steps 1",
+    );
+    assert_eq!(ga_code, 0, "grad_accum resume failed: {ga_err}");
+    let step_events: Vec<_> = ga_lines.iter().filter(|v| v["event"] == "step").collect();
+    assert_eq!(step_events.len(), 1, "expected 1 optimizer step event");
+    assert_eq!(step_events[0]["total_step"], steps_before + 1);
+    assert_eq!(step_events[0]["skipped"], false);
+    let ga_done = ga_lines.last().unwrap();
+    assert_eq!(ga_done["steps_completed"], steps_before + 1);
+    assert_eq!(ga_done["steps_skipped"], 0);
+
+    // Every saved model weight in the CLI's resumed checkpoint must match `OmniTrainer::run_steps(1)` bit-for-bit.
+    let cli_file = folo_nn::io::FoloFile::open(&ga_ckpt).unwrap();
+    for nt in folo_nn::Module::named_tensors(ref_trainer.model()) {
+        let want: Vec<u32> = nt.tensor.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        let got: Vec<u32> = cli_file
+            .tensor(&nt.name)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(got, want, "CLI --steps 1 weight `{}` diverged from OmniTrainer::run_steps(1)", nt.name);
+    }
 }
 
 #[test]

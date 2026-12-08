@@ -20,7 +20,7 @@ use crate::world::dataset::WorldDataset;
 use crate::world::ram_cache::WorldRamCache;
 use crate::world::types::WindowMeta;
 use collate::{SeqInner, collate_batch, spawn_seq};
-use index::{EpisodeWindowRange, WindowSpec, epoch_specs, validate_and_index};
+use index::{EpisodeWindowRange, WindowSpec, build_window_index, epoch_specs, validate_config};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -99,6 +99,11 @@ pub struct SequenceLoaderConfig {
     /// Repeat factor (`>= 1`, default `1`) applied to windows whose target step terminates
     /// (`DoneFlag::Terminated`, `done == 1`) under [`WindowSampling::AllWindows`].
     pub terminal_oversample: usize,
+    /// Maximum repeat factor (`1..=16`, default `1` = disabled) applied to windows containing
+    /// minority-class entity boxes under [`WindowSampling::AllWindows`] on [`crate::Split::Train`]
+    /// splits when `load_boxes` is `true` and box sidecars are present (always `1` on validation
+    /// and test splits).
+    pub rare_class_oversample: usize,
     /// Opt-in loading of additive per-frame entity bounding boxes (`<split>_boxes.json`) into
     /// [`SequenceBatch::frame_boxes`]. Default `false`.
     pub load_boxes: bool,
@@ -131,6 +136,7 @@ impl Default for SequenceLoaderConfig {
             seed: 0,
             prefetch_batches: 2,
             terminal_oversample: 1,
+            rare_class_oversample: 1,
             load_boxes: false,
             cache: CacheMode::None,
         }
@@ -206,11 +212,7 @@ impl SequenceLoader {
     /// Creates a new [`SequenceLoader`], validating settings, pre-indexing valid windows, and reserving RAM cache
     /// when `cfg.cache == CacheMode::Ram`.
     pub fn new(ds: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig) -> Result<Self> {
-        let idx = validate_and_index(ds.as_ref(), &cfg)?;
-        let ram = match cfg.cache {
-            CacheMode::Ram => Some(WorldRamCache::new(ds.clone(), cfg.size, cfg.resize_mode)?),
-            CacheMode::None => None,
-        };
+        let layout = validate_config(ds.as_ref(), &cfg)?;
         let (episode_boxes, box_classes) = if cfg.load_boxes {
             if let Some(sidecar) = ds.load_boxes()? {
                 sidecar.validate()?;
@@ -241,6 +243,12 @@ impl SequenceLoader {
             }
         } else {
             (None, None)
+        };
+        let num_box_classes = box_classes.as_deref().map_or(0, <[String]>::len);
+        let idx = build_window_index(ds.as_ref(), &cfg, layout, episode_boxes.as_deref(), num_box_classes)?;
+        let ram = match cfg.cache {
+            CacheMode::Ram => Some(WorldRamCache::new(ds.clone(), cfg.size, cfg.resize_mode)?),
+            CacheMode::None => None,
         };
         Ok(SequenceLoader {
             shared: Arc::new(Shared {
