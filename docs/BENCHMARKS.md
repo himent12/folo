@@ -36,15 +36,16 @@ been measured again with that longer warm-up. The CPU rows warm up with 5 calls 
 
 Accuracy is the other half. Trained on COCO alone from random weights for 140 (`folo2-s-plus-coco`, AP **0.430**,
 **0.438** with opt-in `SEBF + DFL-CGR-DIoU`, 8.11M fused params — 15% fewer than `yolo26s`) and 208 cumulative epochs
-(`folo-n-coco-v6`, AP **0.383**, **0.392** with `SEBF + DFL-CGR-DIoU`), FOLO's COCO-only models are 0.026 to 0.050 AP
-behind the incumbent's published ones (which were pretrained on Objects365 and trained longer). On a COCO subset at an
-equal budget FOLO's trainer matches Ultralytics per epoch, and fine-tuned on four small datasets with PR #988's unified
-defaults, both `folo-s` and `folo2-s-plus-coco` beat `yolo26s` on all four datasets ([Accuracy](#accuracy)).
+(`folo-n-coco-v6`, AP **0.383**, **0.392** with `SEBF + DFL-CGR-DIoU`), FOLO's COCO-only models are 0.026 to 0.056 AP
+behind the incumbent's published ones (`0.409` / `0.486` with NMS, pretrained on Objects365 and trained longer). On a
+COCO subset at an equal budget FOLO's trainer matches Ultralytics per epoch, and fine-tuned on four small datasets with
+PR #988's unified defaults against the archived A40 `yolo26s` baselines, both `folo-s` (`+0.018` mean AP) and
+`folo2-s-plus-coco` (`+0.016` mean AP) reach higher mean AP on all four datasets ([Accuracy](#accuracy)).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
-    <img src="img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26. COCO val2017 AP: folo-n v6 0.383 against 0.409 for yolo26n (0.392 with SEBF + DFL-CGR-DIoU), folo2-s plus 0.430 against 0.480 for yolo26s (0.438 with SEBF + DFL-CGR-DIoU, 8.1M fused); FOLO trained on COCO alone without external pretraining. Fine-tuned AP (folo-s vs yolo26s, 3-seed mean): blood cells 0.631 against 0.621, brain tumours 0.417 against 0.367, signatures 0.987 against 0.980, medical pills 0.809 against 0.805." width="840">
+    <img src="img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26. COCO val2017 AP: folo-n v6 0.383 against 0.409 for yolo26n (0.392 with SEBF + DFL-CGR-DIoU), folo2-s plus 0.430 against 0.486 for yolo26s (0.438 with SEBF + DFL-CGR-DIoU, 8.1M fused); FOLO trained on COCO alone without external pretraining. Fine-tuned AP (folo-s vs archived A40 yolo26s, 3-seed mean): blood cells 0.631 against 0.621, brain tumours 0.417 against 0.367, signatures 0.987 against 0.980, medical pills 0.809 against 0.805 (level)." width="840">
   </picture>
 </p>
 
@@ -384,8 +385,8 @@ Paired bootstrap over the 5000 images (`bench/fusion/bootstrap.py`, 1000 resampl
 [+0.0114, +0.0166]; v5 − control +0.0194 [+0.0160, +0.0223]. No teacher-free continuation was run, so the gain is
 64 more epochs and the teacher together, not the teacher alone; one training seed; the trainer's own mAP50-95 was
 still rising at epoch 64 (0.3658 → 0.3664). The weights are published as `folo-n-coco-v5` and `folo-n-coco-v5-f16`
-(release `weights-v6`, 2026-11-18; the fused f16 file reads 0.370 too), and this page's headline folo-n numbers are
-now v5's 0.370.
+(release `weights-v6`, 2026-11-18; the fused f16 file reads 0.370 too); v5's 0.370 was this page's headline folo-n
+number until `folo-n-coco-v6` (`weights-v7`, 0.383) superseded it.
 
 ### Tried and lost (2026-11-17)
 
@@ -1135,7 +1136,10 @@ v1–v3, folo-s) reads the AP below. The hill-climb 4 rows come from its noteboo
 publication on 2026-11-16 ([examples/coco, Evaluate (v4)](../examples/coco/README.md#evaluate-v4)), and v5's at
 theirs on 2026-11-18 ([examples/coco, Evaluate (v5)](../examples/coco/README.md#evaluate-v5)); the lane's own read
 of the v5 file, the same to every digit, is in its notebook ([notes/hill/r5-accuracy.md](notes/hill/r5-accuracy.md),
-Long run).
+Long run). Release `weights-v7` (2026-12-08 UTC) adds `folo-n-coco-v6` (v5 + 80 cosine epochs with PR #988 defaults and
+BCKD + GT-verified DFL distillation, val2017 AP 0.383) and `folo2-s-plus-coco` (`folo2-s` with `v2_plus=true`, 8.11 M
+fused params, 140 epochs from scratch, val2017 AP 0.430;
+[examples/coco, v6 and folo2-s plus](../examples/coco/README.md#v6-and-folo2-s-plus-weights-v7)).
 
 *Nano*
 
@@ -1166,7 +1170,7 @@ Long run).
 | **folo2-s plus, f32** (`folo2-s-plus-coco`, `weights-v7`) | **8.1 M** fused | **140 epochs from scratch** (`v2_plus=true`: SPD-Conv + FullPAD + RepConv, `Conv-GeoMuon`, `R-PIoU`, `OT-DFL 0.25`, MixUp 0.05), AMP, seed 0 | **0.430** | 0.603 | 0.466 | 0.241 | 0.472 | 0.590 |
 | folo2-s plus, f16 (`--half`, `folo2-s-plus-coco-f16`) | **8.1 M** fused | the same weights, RepConv + BN fused f16 file | 0.430 | 0.603 | 0.466 | 0.241 | 0.472 | 0.590 |
 | YOLO11s (Ultralytics, published) | 9.4 M | Ultralytics recipe (not given on its model page) | 0.470 | | | | | |
-| YOLO26s (Ultralytics, published) | 9.5 M | Objects365 pretraining, a long COCO schedule, evolved hyperparameters ([paper](https://arxiv.org/abs/2606.03748)) | 0.480 | | | | | |
+| YOLO26s (Ultralytics, published) | 9.5 M | Objects365 pretraining, a long COCO schedule, evolved hyperparameters ([paper](https://arxiv.org/abs/2606.03748)) | 0.486 (e2e 0.480) | | | | | |
 
 **This is not like for like:** YOLO26's numbers come from more data (Objects365 pretraining), a longer schedule and a
 tuned recipe (YOLO11's is not documented on its model pages), and the architectures differ. The gaps cannot be split
@@ -1189,11 +1193,13 @@ reads a little lower than the pycocotools-exact AP of the tables):
   29 h on the RTX 4080 SUPER, 25–45 h on what $9 rents) did not fit next to folo-s and the fine-tuning benchmark.
   It can be resumed from its checkpoint ([examples/coco, Resume (v2)](../examples/coco/README.md#resume-v2)); what
   the full schedule reaches is not known. v3 (2026-11-13) does not resume it: it gives v2's weights a short ending
-  (the learning rate decayed to 1%, mosaic off) and gains 0.023 AP over v2 (0.317 → 0.340). folo-n v5 (hill-climb 5,
-  below) is **0.025–0.039 AP behind the published nano models** (v4 was 0.04–0.05, v3 0.06–0.07, v2 0.08–0.09, v1
-  0.08–0.10).
-- **folo-s.** 56 epochs (103,544 optimizer steps, 9.49 h of epochs on a 140 W card) reach **AP 0.416 / AP50 0.580**,
-  **0.05–0.06 AP behind YOLO11s / YOLO26s** and above both published nano models. That is the epoch budget's floor,
+  (the learning rate decayed to 1%, mosaic off) and gains 0.023 AP over v2 (0.317 → 0.340). `folo-n` v6 (`weights-v7`,
+  0.383 B0 / 0.392 with opt-in `SEBF + DFL-CGR-DIoU`) narrows the gap to **0.012–0.026 AP behind the published nano
+  models** (v5 was 0.025–0.039, v4 0.04–0.05, v3 0.06–0.07, v2 0.08–0.09, v1 0.08–0.10).
+- **folo-s / folo2-s plus.** `folo-s` (56 epochs, 103,544 optimizer steps, 9.49 h on a 140 W card) reaches **AP 0.416 /
+  AP50 0.580**; `folo2-s-plus-coco` (`weights-v7`, 140 epochs from scratch, 8.11 M fused params — 15% smaller than
+  YOLO26s) reaches **AP 0.430 / AP50 0.603** (**0.438** with `SEBF + DFL-CGR-DIoU`), **0.040–0.056 AP behind published
+  YOLO11s (0.470) / YOLO26s (0.486 NMS, 0.480 e2e)**. That 56-epoch `folo-s` run was at its budget floor,
   not a plateau: internal mAP50-95 rose in every one of the 56 epochs, and the last six gains (0.0007 to 0.0001)
   shrank with the linear decay to `lr0 · lrf`, not at a healthy learning rate.
 
@@ -1265,11 +1271,12 @@ that choice, on the same images. At validation's settings the rule adds a median
 (mean 0.08–0.17 ms, p99 up to 1.9 ms; shared PC, 20–26% busy). The gain was measured at validation's `conf` 0.001 only.
 The server, Studio, ONNX export and the wasm build do not offer it.
 
-**SEBF + DFL-CGR post-processing (opt-in, docs/MODEL.md §9.4):** `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`
+**SEBF + DFL-CGR / DFL-CGR-DIoU post-processing (opt-in, docs/MODEL.md §9.4):** `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`
 was developed strictly on 5,000 `train2017` images (`train-dev`) and evaluated once on locked COCO `val2017` (GPU f32,
-pycocotools-exact, 1,000 paired image bootstrap resamples, seed 0):
+pycocotools-exact, 1,000 paired image bootstrap resamples, seed 0). The `weights-v7` rows below use PR #988's
+`--score dfl-cgr-diou` score mode (same `--fusion sebf --iou 0.78 --max-det 1000` flags):
 
-| weights | default (`B0`) AP / AP75 | `dfl + dfl-repulse` (`--iou 0.75`) | **`sebf + dfl-cgr` (`--iou 0.78`)** | gain vs `B0` [95% CI] | gain vs `dfl-repulse` [95% CI] |
+| weights | default (`B0`) AP / AP75 | `dfl + dfl-repulse` (`--iou 0.75`) | **`sebf + dfl-cgr(-diou)` (`--iou 0.78`)** | gain vs `B0` [95% CI] | gain vs `dfl-repulse` [95% CI] |
 |---|---|---|---:|---:|---:|
 | `folo-n-coco-v5` | 0.37008 / 0.39999 | 0.37678 / 0.40587 | **0.37764** / **0.40854** | +0.00756 [+0.00649, +0.00850] | +0.00086 [+0.00057, +0.00120] |
 | `folo-s-coco` | 0.41616 / 0.45193 | 0.42202 / 0.45848 | **0.42263** / **0.46014** | +0.00647 [+0.00565, +0.00736] | +0.00061 [+0.00032, +0.00092] |
@@ -1398,20 +1405,23 @@ Minutes per run of yolo26s: blank, because every one of its runs trained side by
 Trained on: NVIDIA A40; NVIDIA A40 (vulkan).
 <!-- finetune:end -->
 
-**PR #988 unified-defaults re-measurement (2026-12-06/07, RTX 4080 SUPER, 640 px, batch 16, 100 epochs, AMP, seeds 0–2, same pycocotools scorer):** promoting `Conv-GeoMuon` + `R-PIoU` + `eps_free` TAL + `OT-DFL 0.25` + cautious decoupled WD (`0.004`) as the out-of-the-box training defaults lifts both `folo-s` (`folo-s-coco`) and `folo2-s-plus-coco` (`8.11M` fused) ahead of `yolo26s` on **all four datasets (4/4 sweep)**:
+**PR #988 unified-defaults re-measurement (FOLO runs on RTX 4080 SUPER, 2026-12-06/07, 640 px, batch 16, 100 epochs, AMP, seeds 0–2; `yolo26s` / `yolo26n` columns are the reused archived A40 3-seed baselines above, scored with the same `pycocotools` evaluator):** promoting `Conv-GeoMuon` + `R-PIoU` + `eps_free` TAL + `OT-DFL 0.25` + cautious decoupled WD (`0.004`) as the out-of-the-box training defaults lifts both `folo-s` (`folo-s-coco`) and `folo2-s-plus-coco` (`8.11M` fused) to higher mean AP than `yolo26s` on **all four datasets**:
 
-| dataset | `yolo26s` | `folo-s` (PR #988) | `folo2-s-plus-coco` (8.11M) | `yolo26n` | `folo-n` (`v5`, PR #988) | `folo-n-coco-v6` |
+| dataset | `yolo26s` (archived A40) | `folo-s` (PR #988) | `folo2-s-plus-coco` (8.11M) | `yolo26n` (archived A40) | `folo-n` (`v5`, PR #988) | `folo-n-coco-v6` |
 |---|---:|---:|---:|---:|---:|---:|
 | bccd (test) | 0.6208 | **0.6309** (+0.0101) | **0.6251** (+0.0043) | 0.6262 | **0.6308** (+0.0046) | 0.6218 *(last 0.6290)* |
 | brain-tumor (val) | 0.3666 | **0.4172** (+0.0506) | **0.4210** (+0.0544) | 0.4355 | 0.3944 | 0.4185 *(s2 0.4489)* |
-| signature (val) | 0.9799 | **0.9867** (+0.0068) | **0.9802** (+0.0003) | 0.9818 | **0.9860** (+0.0042) | **0.9873** (+0.0055) |
+| signature (val) | 0.9799 | **0.9867** (+0.0068) | 0.9802 (+0.0003) | 0.9818 | **0.9860** (+0.0042) | **0.9873** (+0.0055) |
 | medical-pills (val) | 0.8054 | **0.8094** (+0.0040) | **0.8105** (+0.0051) | 0.8027 | **0.8065** (+0.0038) | **0.8062** (+0.0035) |
 
 **PR #988 reading.** With the unified defaults on `folo-s` (starting from `folo-s-coco`, AP 0.416) and on
-`folo2-s-plus-coco` (AP 0.430, 8.11 M fused), both small models surpass `yolo26s` on mean AP across all four datasets:
-BCCD flips from `−0.020` behind to `+0.010` ahead (`folo-s` 0.630–0.633 vs `yolo26s` 0.616–0.624, non-overlapping),
-brain-tumor and signatures stay cleanly ahead with non-overlapping 3-seed ranges, and medical-pills moves to `+0.004` /
-`+0.005` ahead (overlapping ranges: `folo-s` 0.807–0.812 vs `yolo26s` 0.802–0.810).
+`folo2-s-plus-coco` (AP 0.430, 8.11 M fused), both small models surpass the archived `yolo26s` baselines on mean AP across
+all four datasets (`+0.018` / `+0.016` unweighted mean): BCCD flips from `−0.020` behind to `+0.010` ahead for `folo-s`
+(3-seed range `0.630–0.633` vs `yolo26s` `0.616–0.624`, non-overlapping); brain-tumor stays cleanly ahead (`folo-s`
+`0.393–0.430` vs `yolo26s` `0.360–0.371`, non-overlapping); on saturated signatures, `folo-s` is non-overlappingly ahead
+(`0.985–0.988` vs `yolo26s` `0.978–0.981`) while `folo2-s-plus-coco` (`0.9802`) sits inside `yolo26s`'s seed spread
+(level); and on medical-pills, `folo-s` (`0.807–0.812`) and `yolo26s` (`0.802–0.810`) overlap within their 3-seed ranges
+(level, `+0.004` mean).
 
 **Earlier baseline reading (pre-PR #988, `folo-n-coco-v2` & old recipe).** Despite the weaker starting point (COCO AP 0.317 against 0.409), folo-n fine-tuned to the same accuracy
 as YOLO26n on three of the four datasets and lost on one:

@@ -72,14 +72,14 @@ const figures = {
       },
       {
         title: 'Fine-tuned on small datasets', hint: 'folo-s vs yolo26s · 3 seeds', flex: 1, labelW: 118, pillW: 56, sharedMax: 1.0,
-        note: '100 epochs out-of-the-box unified defaults, one pycocotools scorer (folo2-s+ also sweeps 4/4).',
+        note: '100 ep PR #988 defaults (RTX 4080 SUPER) vs archived A40 yolo26s, one pycocotools scorer.',
         groups: [{ rows: data.accuracy.finetune.rows.map((row) => ({
           ...row, label: row.label.replace(' (BCCD)', '').replace(' (MRI)', ''), detail: row.detail.replace(' training images', ' train imgs'),
           badge: row.verdict === 'level' ? 'level' : row.delta, badgeTone: row.verdict === 'ahead' ? 'accent' : row.verdict === 'level' ? 'neutral' : 'warn',
         })) }],
       },
     ]],
-    footer: ['Opt-in SEBF + DFL-CGR-DIoU (--iou 0.78 --max-det 1000) lifts COCO AP to 0.392 (folo-n v6) and 0.438 (folo2-s+); full tables in docs/BENCHMARKS.md.'],
+    footer: ['"level": overlapping 3-seed spread (Medical pills +0.004 mean). Opt-in SEBF + DFL-CGR-DIoU lifts COCO AP to 0.392 (folo-n v6) and 0.438 (folo2-s+); docs/BENCHMARKS.md.'],
   }, t),
 
   'speed-by-size': (t) => barsFigure({

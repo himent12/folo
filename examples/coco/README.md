@@ -823,7 +823,7 @@ then `sha256sum -c --ignore-missing SHA256SUMS`.
 
 ## v6 and folo2-s plus (`weights-v7`)
 
-Published on 2026-12-07 (`weights-v7`, `--latest=false`) using PR #988's unified training recipe (`Conv-GeoMuon`,
+Published on 2026-12-08 UTC (`weights-v7`, `--latest=false`) using PR #988's unified training recipe (`Conv-GeoMuon`,
 `R-PIoU` at `box_gain = 5.5`, `eps_free` TAL, `OT-DFL 0.25`, cautious decoupled weight decay `0.004`), strictly on
 COCO train2017 with no external pretraining:
 

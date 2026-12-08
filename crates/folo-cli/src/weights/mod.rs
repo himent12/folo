@@ -61,6 +61,7 @@ pub fn run(cmd: WeightsCommand, out: Out) -> Result<(), CliError> {
 
 fn list(out: Out) {
     let dir = cache_dir();
+    let name_w = PUBLISHED.iter().map(|p| p.name.len()).max().unwrap_or(20).max(20);
     for p in PUBLISHED {
         let path = dir.join(p.asset);
         let cached = path.is_file();
@@ -69,7 +70,7 @@ fn list(out: Out) {
             "cached": cached, "about": p.about,
         }));
         out.human(format!(
-            "{:<20} {:<14} {}\n{:<20} {}",
+            "{:<name_w$} {:<14} {}\n{:<name_w$} {}",
             p.name,
             cache_word(cached),
             p.about,

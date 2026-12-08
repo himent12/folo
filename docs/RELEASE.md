@@ -170,7 +170,7 @@ result is a new name.
 | `weights-v4` | `folo-n-coco-v3`, `folo-n-coco-v3-f16` | 2026-11-14 |
 | `weights-v5` | `folo-n-coco-v4`, `folo-n-coco-v4-f16` | 2026-11-16 |
 | `weights-v6` | `folo-n-coco-v5`, `folo-n-coco-v5-f16` | 2026-11-18 |
-| `weights-v7` | `folo-n-coco-v6`, `folo-n-coco-v6-f16`, `folo2-s-plus-coco`, `folo2-s-plus-coco-f16` | 2026-12-07 |
+| `weights-v7` | `folo-n-coco-v6`, `folo-n-coco-v6-f16`, `folo2-s-plus-coco`, `folo2-s-plus-coco-f16` | 2026-12-08 |
 
 All seven carry `--latest=false`.
 

@@ -157,22 +157,22 @@ are re-initialised, and everything else is kept. As a check: fine-tuning the sha
 
 ### Fine-tune from pretrained weights
 
-`folo-n-coco-v5` is folo-n trained on COCO alone from random weights ([examples/coco](../examples/coco/README.md)):
-val2017 AP 0.370 after 128 epochs, 96 of them distilled from `folo-s-coco` (`folo-n-coco`, AP 0.314,
-`folo-n-coco-v2`, AP 0.317, `folo-n-coco-v3`, AP 0.340, and `folo-n-coco-v4`, AP 0.356, are the earlier ones). `folo-s-coco` is the larger folo-s, trained from scratch on COCO for 56 epochs: val2017 AP 0.416 (fine-tuning from
-it takes the weights' architecture, folo-s). `folo weights list` shows every published name. Two commands fine-tune
-one on your dataset:
+`folo-n-coco-v6` is `folo-n` trained on COCO alone ([examples/coco](../examples/coco/README.md)): val2017 AP 0.383
+(0.392 with opt-in `SEBF + DFL-CGR-DIoU`) after 208 cumulative epochs with BCKD + GT-verified DFL distillation
+(`folo-n-coco` through `folo-n-coco-v5` are the earlier checkpoints). `folo2-s-plus-coco` is `folo2-s` plus (`8.11 M`
+fused params), trained from scratch on COCO for 140 epochs: val2017 AP 0.430 (0.438 with `SEBF + DFL-CGR-DIoU`), and
+`folo-s-coco` is the 56-epoch `folo-s` checkpoint (val2017 AP 0.416); fine-tuning from any published name takes the
+weights' architecture automatically. `folo weights list` shows every published name. Two commands fine-tune one on your
+dataset:
 
 ```sh
-folo weights pull folo-n-coco-v5                                  # into ~/.folo/weights/, checksum verified
-folo train --data my-data --weights folo-n-coco-v5 --epochs 20    # takes the weights' architecture (folo-n)
+folo weights pull folo2-s-plus-coco                                   # into ~/.folo/weights/, checksum verified
+folo train --data my-data --weights folo2-s-plus-coco --epochs 20     # takes the weights' architecture (folo2-s plus)
 ```
 
-`folo-n-coco-v5` is the documented start, but among the published files tested none fine-tuned best on every
-dataset of the fine-tuning benchmark. On three of its four sets v5 was level with v2 and v4. On brain-tumor (893
-train images of MRI scans, the largest set) the older `folo-n-coco-v2` came out ahead: `best.folo` scored 0.030 AP
-higher on val, the mean of three seeds a side (examples/coco, [Fine-tuning from
-v5](../examples/coco/README.md#publish-v5)). If a fine-tune falls short, run it once more from v2:
+For a smaller nano model, substitute `folo-n-coco-v6`. Note that on the earlier fine-tuning suite, no single nano
+checkpoint won every small dataset (for instance, on brain-tumor MRI `folo-n-coco-v2` occasionally edged out newer
+distilled checkpoints; see [examples/coco](../examples/coco/README.md#publish-v5) and [BENCHMARKS.md](BENCHMARKS.md#fine-tuning-on-small-datasets)). If a nano fine-tune falls short, you can also compare `folo-n-coco-v2`:
 
 ```sh
 folo weights pull folo-n-coco-v2
@@ -181,7 +181,7 @@ folo train --data my-data --weights folo-n-coco-v2 --epochs 20
 
 The weights are published GitHub releases, and `folo weights pull` downloads them over HTTPS: the `folo` binary is
 all it takes. `train` never downloads by itself: without the pull it stops with
-`weights_not_found` and the hint to run `folo weights pull folo-n-coco-v5` first.
+`weights_not_found` and the hint to run `folo weights pull folo2-s-plus-coco` first.
 
 Studio and MCP list downloaded published weights as models once pulled (`folo weights pull`), or you can copy a `.folo`
 file into `<data dir>/models/` ([CLI.md, Weights](CLI.md#weights)).

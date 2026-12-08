@@ -50,7 +50,7 @@
       "source": "docs/BENCHMARKS.md, Accuracy (COCO val2017 AP; the YOLO26 numbers are Ultralytics' published ones)",
       "rows": [
         { "label": "Nano", "detail": "folo-n v6: 208 ep, BCKD", "values": [0.383, 0.409], "text": ["0.383", "0.409"], "delta": "−0.026" },
-        { "label": "Small", "detail": "folo2-s+: 140 ep, 8.1M", "values": [0.43, 0.48], "text": ["0.430", "0.480"], "delta": "−0.050" }
+        { "label": "Small", "detail": "folo2-s+: 140 ep, 8.1M", "values": [0.43, 0.486], "text": ["0.430", "0.486"], "delta": "−0.056" }
       ]
     },
     "finetune": {
@@ -59,7 +59,7 @@
         { "label": "Blood cells (BCCD)", "detail": "205 training images", "values": [0.631, 0.621], "text": ["0.631", "0.621"], "ranges": [ [0.63, 0.633], [0.616, 0.624] ], "delta": "+0.010", "verdict": "ahead" },
         { "label": "Brain tumours (MRI)", "detail": "893 training images", "values": [0.417, 0.367], "text": ["0.417", "0.367"], "ranges": [ [0.393, 0.43], [0.36, 0.371] ], "delta": "+0.051", "verdict": "ahead" },
         { "label": "Signatures", "detail": "143 training images", "values": [0.987, 0.98], "text": ["0.987", "0.980"], "ranges": [ [0.985, 0.988], [0.978, 0.981] ], "delta": "+0.007", "verdict": "ahead" },
-        { "label": "Medical pills", "detail": "92 training images", "values": [0.809, 0.805], "text": ["0.809", "0.805"], "ranges": [ [0.807, 0.812], [0.802, 0.81] ], "delta": "+0.004", "verdict": "ahead" }
+        { "label": "Medical pills", "detail": "92 training images", "values": [0.809, 0.805], "text": ["0.809", "0.805"], "ranges": [ [0.807, 0.812], [0.802, 0.81] ], "delta": "+0.004", "verdict": "level" }
       ]
     }
   },
