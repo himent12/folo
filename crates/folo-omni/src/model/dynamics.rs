@@ -346,7 +346,16 @@ impl OmniDynamicsCore {
         let ckpt = self.grad_checkpoint;
         let base_cond = self.cond_embed.forward(t, tau, action, b)?;
         let cond_eff = match prior_cond {
-            Some(pc) => base_cond.add(&match_dtype(pc, base_cond.dtype())?)?,
+            Some(pc) => {
+                if pc.dims() != base_cond.dims() {
+                    return Err(OmniError::Invalid(format!(
+                        "OmniDynamicsCore: prior_cond shape {:?} does not match conditioning {:?}",
+                        pc.dims(),
+                        base_cond.dims()
+                    )));
+                }
+                base_cond.add(&match_dtype(pc, base_cond.dtype())?)?
+            }
             None => base_cond,
         };
 

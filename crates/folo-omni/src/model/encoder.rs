@@ -173,7 +173,7 @@ impl OmniPerceptionEncoder {
         self.grad_checkpoint = on;
     }
 
-    /// Encode `[B, C_in, H, W]` (`H, W >= 8` and divisible by 8) into a [`PerceptionPyramid`].
+    /// Encode `[B, C_in, H, W]` (`H, W >= 32` and divisible by 32) into a [`PerceptionPyramid`].
     pub fn forward(&self, x: &Tensor) -> Result<PerceptionPyramid> {
         let (_, c, h, w) = x.dims4().map_err(|_| {
             OmniError::Invalid(format!(
@@ -188,9 +188,9 @@ impl OmniPerceptionEncoder {
                 self.in_channels
             )));
         }
-        if h < 8 || w < 8 || !h.is_multiple_of(8) || !w.is_multiple_of(8) {
+        if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
             return Err(OmniError::Invalid(format!(
-                "OmniPerceptionEncoder: spatial size {h}x{w} must be >= 8 and divisible by 8"
+                "OmniPerceptionEncoder: spatial size {h}x{w} must be >= 32 and divisible by 32"
             )));
         }
         let ckpt = self.grad_checkpoint;

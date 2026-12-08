@@ -16,6 +16,21 @@ const MAX_MEMORY_CHANNELS: usize = 512;
 /// Maximum per-frame latent channels (`latent_channels`), matching `folo-world`.
 const MAX_LATENT_CHANNELS: usize = 512;
 
+/// Maximum supported number of detection classes (`num_classes`).
+pub const MAX_NUM_CLASSES: usize = 65_536;
+
+/// Maximum supported DFL bins per box side (`reg_max`).
+pub const MAX_REG_MAX: usize = 64;
+
+/// Maximum supported temporal context length (`context_len`).
+pub const MAX_CONTEXT_LEN: usize = 64;
+
+/// Maximum precomputed 2-D RoPE bottleneck grid side (`max_grid_hw`).
+pub const MAX_GRID_HW: usize = 4096;
+
+/// Maximum discrete action count or continuous action dimension (`action.size()`).
+pub const MAX_ACTION_SIZE: usize = 65_536;
+
 /// Architecture hyperparameters for one [`OmniScale`] preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OmniScaleSpec {
@@ -248,7 +263,7 @@ pub struct OmniModelConfig {
     ///
     /// - Pixel mode (`latent_space = false`): both `width` and `height` must be `>= 32` and divisible by `32`.
     /// - Latent mode (`latent_space = true`): both must be divisible by `latent_downsample`, with latent
-    ///   `width / latent_downsample` and `height / latent_downsample` each `>= 8` and divisible by `8`.
+    ///   `width / latent_downsample` and `height / latent_downsample` each `>= 32` and divisible by `32`.
     pub image_size: [usize; 2],
     /// Number of object detection classes (`>= 1`).
     pub num_classes: usize,
@@ -484,8 +499,11 @@ impl OmniModelConfig {
 
     /// Validate every architectural and numeric invariant.
     pub fn validate(&self) -> Result<()> {
-        if self.num_classes == 0 {
-            return Err(OmniError::Invalid("OmniModelConfig: num_classes must be >= 1".into()));
+        if self.num_classes == 0 || self.num_classes > MAX_NUM_CLASSES {
+            return Err(OmniError::Invalid(format!(
+                "OmniModelConfig: num_classes must be in 1..={MAX_NUM_CLASSES}, got {}",
+                self.num_classes
+            )));
         }
         if !self.class_names.is_empty() && self.class_names.len() != self.num_classes {
             return Err(OmniError::Invalid(format!(
@@ -494,12 +512,15 @@ impl OmniModelConfig {
                 self.num_classes
             )));
         }
-        if self.context_len == 0 {
-            return Err(OmniError::Invalid("OmniModelConfig: context_len must be >= 1".into()));
-        }
-        if self.reg_max < 2 {
+        if self.context_len == 0 || self.context_len > MAX_CONTEXT_LEN {
             return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: reg_max must be >= 2, got {}",
+                "OmniModelConfig: context_len must be in 1..={MAX_CONTEXT_LEN}, got {}",
+                self.context_len
+            )));
+        }
+        if self.reg_max < 2 || self.reg_max > MAX_REG_MAX {
+            return Err(OmniError::Invalid(format!(
+                "OmniModelConfig: reg_max must be in 2..={MAX_REG_MAX}, got {}",
                 self.reg_max
             )));
         }
@@ -509,7 +530,12 @@ impl OmniModelConfig {
                 self.latent_channels
             )));
         }
-        if self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none() {
+        if 4usize.checked_mul(self.reg_max).is_none() {
+            return Err(OmniError::Invalid("OmniModelConfig: 4 * reg_max overflows usize".into()));
+        }
+        if self.context_len.checked_mul(self.latent_channels).is_none()
+            || self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none()
+        {
             return Err(OmniError::Invalid("OmniModelConfig: dynamics_in_channels overflows usize".into()));
         }
 
@@ -540,9 +566,9 @@ impl OmniModelConfig {
                 )));
             }
             let (lw, lh) = (w / self.latent_downsample, h / self.latent_downsample);
-            if lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8) {
+            if lw < 32 || lh < 32 || !lw.is_multiple_of(32) || !lh.is_multiple_of(32) {
                 return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: latent size {lw}x{lh} (from {w}x{h} / {}) must be >= 8 and divisible by 8",
+                    "OmniModelConfig: latent size {lw}x{lh} (from {w}x{h} / {}) must be >= 32 and divisible by 32",
                     self.latent_downsample
                 )));
             }
@@ -567,6 +593,12 @@ impl OmniModelConfig {
         }
 
         self.action.validate()?;
+        if self.action.size() > MAX_ACTION_SIZE {
+            return Err(OmniError::Invalid(format!(
+                "OmniModelConfig: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
+                self.action.size()
+            )));
+        }
         if !self.max_context_noise.is_finite() || !(0.0..=1.0).contains(&self.max_context_noise) {
             return Err(OmniError::Invalid(format!(
                 "OmniModelConfig: max_context_noise must be finite and in [0.0, 1.0], got {}",
@@ -574,6 +606,12 @@ impl OmniModelConfig {
             )));
         }
 
+        if self.max_grid_hw == 0 || self.max_grid_hw > MAX_GRID_HW {
+            return Err(OmniError::Invalid(format!(
+                "OmniModelConfig: max_grid_hw must be in 1..={MAX_GRID_HW}, got {}",
+                self.max_grid_hw
+            )));
+        }
         let [op_w, op_h] = self.operating_size();
         let need_grid = op_w.max(op_h) / 8;
         if self.max_grid_hw < need_grid {
@@ -584,6 +622,33 @@ impl OmniModelConfig {
         }
 
         let spec = self.scale.spec();
+        // Checked arithmetic for derived bridge and reward/done head input widths.
+        let bridge_spatial_ok =
+            2usize.checked_mul(spec.neck[0]).and_then(|v| v.checked_add(self.num_classes)).is_some();
+        let bridge_global_ok = spec.neck[1]
+            .checked_add(self.num_classes)
+            .and_then(|v| v.checked_add(spec.neck[2]))
+            .and_then(|v| v.checked_add(self.num_classes))
+            .and_then(|v| v.checked_add(2usize.checked_mul(spec.encoder[5])?))
+            .is_some();
+        let reward_head_ok = 2usize
+            .checked_mul(spec.dynamics[3])
+            .and_then(|v| v.checked_add(2usize.checked_mul(spec.dynamics[0])?))
+            .and_then(|v| v.checked_add(spec.cond_dim))
+            .and_then(|v| {
+                if self.object_prior {
+                    v.checked_add(2usize.checked_mul(self.num_classes)?)
+                        .and_then(|u| u.checked_add(spec.neck[0]))
+                } else {
+                    Some(v)
+                }
+            })
+            .is_some();
+        if !bridge_spatial_ok || !bridge_global_ok || !reward_head_ok {
+            return Err(OmniError::Invalid(
+                "OmniModelConfig: derived bridge or reward/done channel count overflows usize".into(),
+            ));
+        }
         for &c in spec
             .encoder
             .iter()

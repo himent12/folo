@@ -1,8 +1,8 @@
 //! GroupNorm + SiLU SPD-PAN neck ([`OmniNeck`]) and zero-init content-adaptive
 //! World → Vision [`PredictiveFusionGate`].
 
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{DType, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, Module, TensorKind};
 use folo_vision::model::v2::space_to_depth_2x2;
 
@@ -101,21 +101,24 @@ impl OmniNeck {
         let (_, _, h3, w3) = pyr.p3.dims4()?;
 
         let up5 = upsample_to(&pyr.p5, [h4, w4])?;
-        let td4_cat = Tensor::cat(&[up5, match_dtype(&pyr.p4, pyr.p5.dtype())?], 1)?;
+        let up5_dt = up5.dtype();
+        let td4_cat = Tensor::cat(&[up5, match_dtype(&pyr.p4, up5_dt)?], 1)?;
         let td4 = self.td4_res.forward(&self.td4_proj.forward(&td4_cat)?)?;
 
         let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(&pyr.s2)?)?;
         let up4 = upsample_to(&td4, [h3, w3])?;
-        let out3_cat =
-            Tensor::cat(&[up4, match_dtype(&pyr.p3, td4.dtype())?, match_dtype(&p2_spd, td4.dtype())?], 1)?;
+        let up4_dt = up4.dtype();
+        let out3_cat = Tensor::cat(&[up4, match_dtype(&pyr.p3, up4_dt)?, match_dtype(&p2_spd, up4_dt)?], 1)?;
         let n3 = self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)?;
 
         let d3 = self.down3.forward(&n3)?;
-        let out4_cat = Tensor::cat(&[d3, match_dtype(&td4, n3.dtype())?], 1)?;
+        let d3_dt = d3.dtype();
+        let out4_cat = Tensor::cat(&[d3, match_dtype(&td4, d3_dt)?], 1)?;
         let n4 = self.out4_res.forward(&self.out4_proj.forward(&out4_cat)?)?;
 
         let d4 = self.down4.forward(&n4)?;
-        let out5_cat = Tensor::cat(&[d4, match_dtype(&pyr.p5, n4.dtype())?], 1)?;
+        let d4_dt = d4.dtype();
+        let out5_cat = Tensor::cat(&[d4, match_dtype(&pyr.p5, d4_dt)?], 1)?;
         let n5 = self.out5_res.forward(&self.out5_proj.forward(&out5_cat)?)?;
 
         Ok(OmniNeckFeatures { n3, n4, n5 })
@@ -184,14 +187,28 @@ impl PredictiveFusionLevel {
         }
         let f_c = match_dtype(f, n.dtype())?;
         let diff = f_c.sub(n)?;
-        let abs_diff = n.sub(&f_c)?.abs()?;
+        let abs_diff = diff.abs()?;
         let joined = Tensor::cat(&[n.clone(), f_c, abs_diff], 1)?;
         let gate = self.gate_conv.forward(&joined)?.sigmoid()?;
+
+        // Mirror `PeakSuppress::apply`: keep `n + gamma * gate * diff` in F32 under AMP autocast
+        // (or mixed dtype) so `sum_to([1, C, 1, 1])` gradients on `gamma` never overflow `F16` under
+        // `GradScaler(65536.0)`.
         let dt = gate.dtype();
-        let gamma = match_dtype(&self.gamma, dt)?;
-        let delta = gamma.mul(&gate)?.mul(&match_dtype(&diff, dt)?)?;
-        let n_c = match_dtype(n, dt)?;
-        Ok(n_c.add(&delta)?)
+        let under_autocast = folo_core::autocast_dtype().is_some();
+        let upcast = under_autocast || self.gamma.dtype() != dt;
+        let target_dt = if upcast { DType::F32 } else { dt };
+
+        let n_c = match_dtype(n, target_dt)?;
+        let gate_c = match_dtype(&gate, target_dt)?;
+        let diff_c = match_dtype(&diff, target_dt)?;
+        let gamma_c = match_dtype(&self.gamma, target_dt)?;
+        let out = n_c.add(&gamma_c.mul(&gate_c)?.mul(&diff_c)?)?;
+        if upcast && (!under_autocast || !is_grad_enabled()) && dt != DType::F32 {
+            match_dtype(&out, dt)
+        } else {
+            Ok(out)
+        }
     }
 }
 

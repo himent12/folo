@@ -259,42 +259,101 @@ impl OmniDetectHead {
         feats: &OmniNeckFeatures,
         input_hw: [usize; 2],
     ) -> Result<(HeadOutputV2, [Tensor; 3])> {
+        self.forward_with_cls_maps_mode(feats, input_hw, false)
+    }
+
+    /// Internal detection-head forward accepting an explicit `eval_mode` override (without mutating
+    /// `self.mode` from `&self`) so `detect_image` / `detect_image_with_prior` always run inference
+    /// head semantics (`HeadMode::O2o` + `PeakSuppress` when `o2o_head = true`) even before `.eval()`.
+    pub(crate) fn forward_with_cls_maps_mode(
+        &self,
+        feats: &OmniNeckFeatures,
+        input_hw: [usize; 2],
+        eval_mode: bool,
+    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
         let [ih, iw] = input_hw;
+        if ih == 0 || iw == 0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniDetectHead: input_hw must be positive in both dimensions, got {input_hw:?}"
+            )));
+        }
         let ih_u32 = u32::try_from(ih)
             .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: input height {ih} exceeds u32::MAX")))?;
         let iw_u32 = u32::try_from(iw)
             .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: input width {iw} exceeds u32::MAX")))?;
+        let box_ch = 4usize.checked_mul(self.reg_max).ok_or_else(|| {
+            OmniError::Invalid(format!("OmniDetectHead: 4 * reg_max ({}) overflows usize", self.reg_max))
+        })?;
+
+        // Validate every pyramid level's spatial dims and checked total anchor count BEFORE calling
+        // `make_anchors`, so mismatched or huge `input_hw` returns `OmniError::Invalid` without allocating.
+        let arr = feats.as_array();
+        let mut expected_batch: Option<usize> = None;
+        let mut total_anchors: usize = 0;
+        let mut level_shapes = [(0usize, 0usize, 0usize); 3];
+        for (i, &feat) in arr.iter().enumerate() {
+            let (b, _, h, w) = feat.dims4().map_err(|_| {
+                OmniError::Invalid(format!(
+                    "OmniDetectHead: level {i} expected 4-D NCHW tensor, got {:?}",
+                    feat.dims()
+                ))
+            })?;
+            match expected_batch {
+                Some(eb) if eb != b => {
+                    return Err(OmniError::Invalid(format!(
+                        "OmniDetectHead: level {i} batch {b} does not match level 0 batch {eb}"
+                    )));
+                }
+                None => expected_batch = Some(b),
+                _ => {}
+            }
+            let s = self.strides[i];
+            if s == 0 {
+                return Err(OmniError::Invalid(format!("OmniDetectHead: level {i} has zero stride")));
+            }
+            let want_h = ih_u32.div_ceil(s) as usize;
+            let want_w = iw_u32.div_ceil(s) as usize;
+            if (h, w) != (want_h, want_w) {
+                return Err(OmniError::Invalid(format!(
+                    "OmniDetectHead: level {i} feature map [{h}, {w}] does not match expected [{want_h}, {want_w}] for input_hw={input_hw:?} and stride={s}"
+                )));
+            }
+            let hw = h.checked_mul(w).ok_or_else(|| {
+                OmniError::Invalid(format!(
+                    "OmniDetectHead: level {i} anchor count {h} * {w} overflows usize"
+                ))
+            })?;
+            total_anchors = total_anchors.checked_add(hw).ok_or_else(|| {
+                OmniError::Invalid("OmniDetectHead: total anchor count overflows usize".into())
+            })?;
+            level_shapes[i] = (b, h, w);
+        }
+        let _ = total_anchors;
+
         let anchors = make_anchors(ih_u32, iw_u32, &self.strides, 0.5);
 
-        let arr = feats.as_array();
         let mut box_parts = Vec::with_capacity(3);
         let mut iou_parts = Vec::with_capacity(3);
         let mut cls_maps_vec = Vec::with_capacity(3);
         let mut cls_flat = Vec::with_capacity(3);
 
-        let eval_o2o = !self.mode.is_training() && self.head_mode == HeadMode::O2o && self.o2o_cls.is_some();
+        let training = !eval_mode && self.mode.is_training();
+        let eval_o2o = !training && self.head_mode == HeadMode::O2o && self.o2o_cls.is_some();
 
         for (i, &feat) in arr.iter().enumerate() {
-            let (b, _, h, w) = feat.dims4()?;
-            let want_h = anchors.levels[i].height;
-            let want_w = anchors.levels[i].width;
-            if (h, w) != (want_h, want_w) {
-                return Err(OmniError::Invalid(format!(
-                    "OmniDetectHead: level {i} feature map [{h}, {w}] does not match expected [{want_h}, {want_w}] for input_hw={input_hw:?} and stride={}",
-                    self.strides[i]
-                )));
-            }
+            let (b, h, w) = level_shapes[i];
+            let hw = h * w;
             let (bx, iou) = self.levels[i].box_branch.forward(feat, self.has_iou_head)?;
-            box_parts.push(bx.reshape([b, 4 * self.reg_max, h * w])?);
+            box_parts.push(bx.reshape([b, box_ch, hw])?);
             if let Some(iou_t) = iou {
-                iou_parts.push(iou_t.reshape([b, 1, h * w])?);
+                iou_parts.push(iou_t.reshape([b, 1, hw])?);
             }
             let cls_map = if eval_o2o {
                 self.o2o_cls.as_ref().expect("o2o_cls checked")[i].forward_logits(feat)?
             } else {
                 self.levels[i].cls_branch.forward_with_feat(feat)?.0
             };
-            cls_flat.push(cls_map.reshape([b, self.num_classes, h * w])?);
+            cls_flat.push(cls_map.reshape([b, self.num_classes, hw])?);
             cls_maps_vec.push(cls_map);
         }
 
@@ -303,7 +362,7 @@ impl OmniDetectHead {
         let iou_raw = if self.has_iou_head { Some(Tensor::cat(&iou_parts, 2)?) } else { None };
         let cls_maps: [Tensor; 3] = cls_maps_vec.try_into().expect("3 pyramid levels");
 
-        let (active_mode, o2o) = if self.mode.is_training() {
+        let (active_mode, o2o) = if training {
             let o2o = if let Some(o2o_levels) = &self.o2o_cls {
                 let detach_feats = self.o2o_detach && is_grad_enabled();
                 let detached;
@@ -315,7 +374,7 @@ impl OmniDetectHead {
                 };
                 let mut o2o_cls_parts = Vec::with_capacity(3);
                 for (i, &f) in o2o_feats.iter().enumerate() {
-                    let (b, _, h, w) = f.dims4()?;
+                    let (b, h, w) = level_shapes[i];
                     let c = o2o_levels[i].forward_logits(f)?;
                     o2o_cls_parts.push(c.reshape([b, self.num_classes, h * w])?);
                 }
@@ -323,9 +382,9 @@ impl OmniDetectHead {
                 let o2o_box_raw = if detach_feats {
                     let mut o2o_box_parts = Vec::with_capacity(3);
                     for (i, &f) in o2o_feats.iter().enumerate() {
-                        let (b, _, h, w) = f.dims4()?;
+                        let (b, h, w) = level_shapes[i];
                         let (bx, _) = self.levels[i].box_branch.forward(f, false)?;
-                        o2o_box_parts.push(bx.reshape([b, 4 * self.reg_max, h * w])?);
+                        o2o_box_parts.push(bx.reshape([b, box_ch, h * w])?);
                     }
                     Tensor::cat(&o2o_box_parts, 2)?
                 } else {

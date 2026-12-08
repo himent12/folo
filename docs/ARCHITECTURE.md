@@ -42,13 +42,16 @@ table in [The crates](#the-crates) lists them all).
      │            │                folo-wasm        folo-desktop (apps/desktop/, on folo-ui)
      ▼            ▼                    │                 │
  folo-vision ◄────┴────────────────────┴─────────────────┘    folo-world (sibling to folo-vision)
+     ▲                                                             ▲
+     └─────────────────────── folo-omni ───────────────────────────┘
      │                                                             │
      ├──► folo-data ◄──────────────────────────────────────────────┤
      ├──► folo-nn ───┐ ◄───────────────────────────────────────────┤
      └──► folo-gpu ──┴──► folo-core ◄──────────────────────────────┘
 
  Among the edges not drawn: folo-api is a direct dependency of folo-cli, folo-mcp, folo-server, folo-cloud,
- folo-bench, folo-vision, folo-world, folo-wasm and folo-desktop; folo-wasm and folo-desktop also use folo-nn,
+ folo-bench, folo-vision, folo-world, folo-omni, folo-wasm and folo-desktop; folo-omni also uses folo-nn,
+ folo-data and folo-core (with folo-gpu as a dev-dependency); folo-wasm and folo-desktop also use folo-nn,
  folo-gpu, folo-data and folo-core. folo-test-support is a dev-dependency only.
 ```
 
@@ -70,7 +73,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 
 | path | what it is | read more |
 |---|---|---|
-| `crates/` | the cargo workspace of the engine and services: the 15 crates below | [The crates](#the-crates) |
+| `crates/` | the cargo workspace of the engine and services: the 16 crates below | [The crates](#the-crates) |
 | `web/` | FOLO Studio: TypeScript + Vite on fw, FOLO's own UI framework (`web/framework/`) | [web/README.md](../web/README.md) |
 | `apps/desktop/` | FOLO Desktop, its own cargo workspace: the app and `ui/` (folo-ui, its UI framework) | [apps/desktop/README.md](../apps/desktop/README.md) |
 | `design/` | the design system both apps share: `tokens.json` (with the built-in colour themes under `themes`), fonts, the logo, `UNIFIED.md` (screen by screen), `THEMES.md` (themes and the custom theme format, with examples in `themes/` and the shared cases in `theme-cases.json`), `contrast.mjs` (the colour checks) | [design/README.md](../design/README.md) |
@@ -94,6 +97,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-data | image IO, YOLO / COCO datasets, augmentation, the data loader, synthetic data | none | `open`, `open_with`, `Dataset`, `DataLoader`, `AugmentConfig`, `synthetic`, `pack` | [DATA.md](DATA.md), [README](../crates/folo-data/README.md) |
 | folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
 | folo-world | flow-matching world models (`folo-world-n/s/m`, `DiTWorldModel`), ODE sampler, single & batched rollout engines, GPU MPC planner suite, trainer, evaluator | api, core, data, gpu, nn | `FlowWorldModel`, `DiTWorldModel`, `WorldModel`, `SpatialCodec`, `FlowObjective`, `RolloutEngine`, `BatchedRolloutEngine`, `WorldPlanner`, `WorldTrainer`, `WorldEvaluator` | [WORLD.md](WORLD.md), [README](../crates/folo-world/README.md) |
+| folo-omni | unified Vision + World models (`folo-omni-n/s/m`), bidirectional perception–dynamics bridges (`ObjectPriorInjector`, `FuturePyramidAdapter`, `PredictiveFusionGate`), `.folo` (`omni`) IO | api, core, data, nn, vision, world | `FoloOmniModel`, `LatentOmniModel`, `OmniModelConfig`, `OmniPerceptionContext`, `FuturePyramid`, `OmniWeightsMeta` | [README](../crates/folo-omni/README.md) |
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model benchmark suite | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors, tracker, and world models in the browser (wasm-bindgen) | api, core, data, gpu, nn, vision, world | `FoloDetector`, `FoloTracker`, `FoloWorld` (JS), `detector::Detector`, `world::WorldRuntime` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
@@ -317,6 +321,17 @@ state branching (including recurrent memory state); the inference & byte-loading
 `wasm32-unknown-unknown`. `WorldTrainer` (native) trains with WSD + `PC-PEMA` + AMP/`GradScaler`, optional multi-step
 truncated BPTT (`bptt_steps`), and bit-exact `.folo` (`TaskKind::World`) checkpoint resume; `WorldEvaluator` scores
 horizon, counterfactual ACS, entity tracking, and reward/done metrics.
+
+### folo-omni
+Unified Vision + World models (`FoloOmniModel` and `LatentOmniModel`), coupling `folo-vision` detection with
+`folo-world` Rectified Flow dynamics inside a single pure GroupNorm + SiLU architecture (`wasm32`-clean, no service
+dependencies). A shared `OmniPerceptionEncoder` + `OmniNeck` (`SPD-P2 -> P3`) feeds `OmniDetectHead` (`HeadOutputV2`,
+optional `iou_head` and `PeakSuppress` O2O) and the zero-init Vision → World `ObjectPriorInjector` into the 4-level
+AdaGN + 2-D RoPE `OmniDynamicsCore` (with optional `SpatialMemoryCell` and object-grounded `OmniRewardDoneHead`). In
+the reverse direction, `FuturePyramidAdapter` projects the dynamics bottleneck into a 3-scale `FuturePyramid` decoded
+by `OmniDetectHead` or blended into current neck features through the zero-init `PredictiveFusionGate`. Implements
+`folo_world::WorldModel` for drop-in `RolloutEngine` interop and serialises to unified `.folo` (`folo.task = "omni"`)
+containers.
 
 ### folo-bench
 Vision benchmarks ([BENCH.md](BENCH.md)): a pure library (no files, no server types) that folo-server's `/api/bench`

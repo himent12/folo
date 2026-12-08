@@ -159,19 +159,42 @@ impl FoloOmniModel {
                 self.config.latent_channels
             )));
         }
-        if self.config.latent_space {
-            if h < 8 || w < 8 || !h.is_multiple_of(8) || !w.is_multiple_of(8) {
-                return Err(OmniError::Invalid(format!(
-                    "FoloOmniModel::forward_vision (latent): spatial size {h}x{w} must be >= 8 and divisible by 8"
-                )));
-            }
-        } else if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
+        if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
+            let space = if self.config.latent_space { " (latent)" } else { "" };
             return Err(OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision: spatial size {h}x{w} must be >= 32 and divisible by 32"
+                "FoloOmniModel::forward_vision{space}: spatial size {h}x{w} must be >= 32 and divisible by 32"
             )));
         }
         let ds = self.config.effective_downsample();
-        Ok([h * ds, w * ds])
+        let px_h = h.checked_mul(ds).ok_or_else(|| {
+            OmniError::Invalid(format!(
+                "FoloOmniModel::forward_vision: pixel height {h} * {ds} overflows usize"
+            ))
+        })?;
+        let px_w = w.checked_mul(ds).ok_or_else(|| {
+            OmniError::Invalid(format!(
+                "FoloOmniModel::forward_vision: pixel width {w} * {ds} overflows usize"
+            ))
+        })?;
+        Ok([px_h, px_w])
+    }
+
+    pub(crate) fn forward_vision_inner(
+        &self,
+        image_neg1_to_1: &Tensor,
+        prior: Option<&FuturePyramid>,
+        eval_mode: bool,
+    ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
+        let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
+        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
+        let pyr = self.encoder.forward(&x)?;
+        let neck = self.neck.forward(&pyr)?;
+        let neck = match (prior, &self.predictive_gate) {
+            (Some(p), Some(gate)) => gate.forward(&neck, p)?,
+            _ => neck,
+        };
+        let (head, cls_maps) = self.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, eval_mode)?;
+        Ok((head, neck, cls_maps))
     }
 
     /// Pure single-frame vision forward pass (`[-1, 1]` pixels or latents) with ZERO dynamics compute.
@@ -181,12 +204,7 @@ impl FoloOmniModel {
         &self,
         image_neg1_to_1: &Tensor,
     ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
-        let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
-        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
-        let pyr = self.encoder.forward(&x)?;
-        let neck = self.neck.forward(&pyr)?;
-        let (head, cls_maps) = self.detect_head.forward_with_cls_maps(&neck, pixel_hw)?;
-        Ok((head, neck, cls_maps))
+        self.forward_vision_inner(image_neg1_to_1, None, false)
     }
 
     /// Temporal vision forward pass blending current neck features with a world-predicted
@@ -198,32 +216,62 @@ impl FoloOmniModel {
         image_neg1_to_1: &Tensor,
         prior: &FuturePyramid,
     ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
-        let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
-        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
-        let pyr = self.encoder.forward(&x)?;
-        let neck = self.neck.forward(&pyr)?;
-        let fused = match &self.predictive_gate {
-            Some(gate) => gate.forward(&neck, prior)?,
-            None => neck,
-        };
-        let (head, cls_maps) = self.detect_head.forward_with_cls_maps(&fused, pixel_hw)?;
-        Ok((head, fused, cls_maps))
+        self.forward_vision_inner(image_neg1_to_1, Some(prior), false)
     }
 
-    /// Detect objects on an RGB [`Image`] (pixel-space models only; converts RGB `u8` -> `[-1, 1]`
-    /// tensor, runs [`Self::forward_vision`], and decodes + NMS/O2O post-processes).
-    pub fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
+    fn detect_image_inner(
+        &self,
+        image: &Image,
+        prior: Option<&FuturePyramid>,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Vec<Detection>> {
         if self.config.latent_space {
             return Err(OmniError::Invalid(
                 "FoloOmniModel::detect_image: latent-space models must run via LatentOmniModel::detect_image"
                     .into(),
             ));
         }
+        #[cfg(target_arch = "wasm32")]
+        if !self.device().is_cpu() {
+            return Err(OmniError::Invalid(
+                "FoloOmniModel::detect_image: synchronous GPU readback is unsupported on wasm32 WebGPU; call forward_vision (or forward_vision_with_prior) and download asynchronously"
+                    .into(),
+            ));
+        }
         let _g = no_grad();
         let x = image_to_neg_one_tensor(image, self.device(), self.weight_dtype())?;
-        let (head, _, _) = self.forward_vision(&x)?;
+        let (head, _, _) = self.forward_vision_inner(&x, prior, true)?;
         let mut batch = head.detections(nms, iou_alpha)?;
         Ok(batch.pop().unwrap_or_default())
+    }
+
+    /// Detect objects on an RGB [`Image`] (pixel-space models only; converts RGB `u8` -> `[-1, 1]`
+    /// tensor, executes the inference detection head path honoring `o2o_head` even before `.eval()`,
+    /// and decodes + NMS/O2O post-processes).
+    ///
+    /// On `wasm32-unknown-unknown`, only CPU-resident models support synchronous readback; GPU
+    /// (WebGPU) models return [`OmniError::Invalid`] and should run [`Self::forward_vision`] with
+    /// async readback instead.
+    pub fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
+        self.detect_image_inner(image, None, nms, iou_alpha)
+    }
+
+    /// Detect objects on an RGB [`Image`] while fusing a world-predicted [`FuturePyramid`] via
+    /// [`PredictiveFusionGate`] (when enabled), always using inference head semantics (`o2o_head`
+    /// honored even before `.eval()`).
+    ///
+    /// On `wasm32-unknown-unknown`, GPU (WebGPU) models return [`OmniError::Invalid`] because
+    /// synchronous readback is unsupported; use [`Self::forward_vision_with_prior`] with async
+    /// readback instead.
+    pub fn detect_image_with_prior(
+        &self,
+        image: &Image,
+        prior: &FuturePyramid,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Vec<Detection>> {
+        self.detect_image_inner(image, Some(prior), nms, iou_alpha)
     }
 
     /// Extract [`OmniPerceptionContext`] ONCE per environment step from stacked `context`
@@ -246,9 +294,9 @@ impl FoloOmniModel {
                 "FoloOmniModel::extract_perception_context: context has {cc} channels, expected {expected_cc}"
             )));
         }
-        if h < 8 || w < 8 || !h.is_multiple_of(8) || !w.is_multiple_of(8) {
+        if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
             return Err(OmniError::Invalid(format!(
-                "FoloOmniModel::extract_perception_context: spatial size {h}x{w} must be >= 8 and divisible by 8"
+                "FoloOmniModel::extract_perception_context: spatial size {h}x{w} must be >= 32 and divisible by 32"
             )));
         }
 
@@ -397,6 +445,14 @@ impl Module for FoloOmniModel {
     }
 }
 
+/// Generic [`WorldModel`] adapter enabling drop-in interop with `folo_world::RolloutEngine`,
+/// `BatchedRolloutEngine`, `WorldPlanner`, and `WorldEvaluator`.
+///
+/// Note on perception context caching: [`WorldModel::predict_velocity_with_memory`] computes
+/// [`FoloOmniModel::extract_perception_context`] per call so generic `RolloutEngine` callers work
+/// unchanged without extra state. Dedicated multi-step ODE callers (such as `OmniRolloutEngine`)
+/// should call [`FoloOmniModel::extract_perception_context`] ONCE per environment step outside the
+/// ODE substep loop and pass `cached_ctx: Some(&ctx)` to [`FoloOmniModel::predict_velocity_omni`].
 impl WorldModel for FoloOmniModel {
     fn config(&self) -> &WorldModelConfig {
         &self.world_config
@@ -487,9 +543,9 @@ impl LatentOmniModel {
             )));
         }
         let (lw, lh) = (w / ds, h / ds);
-        if lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8) {
+        if lw < 32 || lh < 32 || !lw.is_multiple_of(32) || !lh.is_multiple_of(32) {
             return Err(OmniError::Invalid(format!(
-                "LatentOmniModel: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 8 and divisible by 8"
+                "LatentOmniModel: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 32 and divisible by 32"
             )));
         }
         if omni.device() != vae.device() {
@@ -524,15 +580,53 @@ impl LatentOmniModel {
         (self.omni, self.vae)
     }
 
-    /// Encode an RGB [`Image`] into VAE latent space and run single-frame detection.
-    pub fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
+    fn detect_image_inner(
+        &self,
+        image: &Image,
+        prior: Option<&FuturePyramid>,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Vec<Detection>> {
+        #[cfg(target_arch = "wasm32")]
+        if !self.omni.device().is_cpu() {
+            return Err(OmniError::Invalid(
+                "LatentOmniModel::detect_image: synchronous GPU readback is unsupported on wasm32 WebGPU; encode via vae(), call omni().forward_vision (or forward_vision_with_prior), and download asynchronously"
+                    .into(),
+            ));
+        }
         let _g = no_grad();
         let neg1 = image_to_neg_one_tensor(image, self.omni.device(), self.omni.weight_dtype())?;
         let unit = neg1.add_scalar(1.0)?.mul_scalar(0.5)?;
         let z = self.vae.encode(&unit)?;
-        let (head, _, _) = self.omni.forward_vision(&z)?;
+        let (head, _, _) = self.omni.forward_vision_inner(&z, prior, true)?;
         let mut batch = head.detections(nms, iou_alpha)?;
         Ok(batch.pop().unwrap_or_default())
+    }
+
+    /// Encode an RGB [`Image`] into VAE latent space and run single-frame detection using inference
+    /// head semantics (`o2o_head` honored even before `.eval()`).
+    ///
+    /// On `wasm32-unknown-unknown`, GPU (WebGPU) models return [`OmniError::Invalid`] because
+    /// synchronous readback is unsupported; encode via [`Self::vae`], run
+    /// `self.omni().forward_vision(&z)`, and download asynchronously instead.
+    pub fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
+        self.detect_image_inner(image, None, nms, iou_alpha)
+    }
+
+    /// Encode an RGB [`Image`] into VAE latent space and run detection fused with a world-predicted
+    /// [`FuturePyramid`] via [`PredictiveFusionGate`] (when enabled), always using inference head
+    /// semantics (`o2o_head` honored even before `.eval()`).
+    ///
+    /// On `wasm32-unknown-unknown`, GPU (WebGPU) models return [`OmniError::Invalid`] because
+    /// synchronous readback is unsupported.
+    pub fn detect_image_with_prior(
+        &self,
+        image: &Image,
+        prior: &FuturePyramid,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Vec<Detection>> {
+        self.detect_image_inner(image, Some(prior), nms, iou_alpha)
     }
 }
 

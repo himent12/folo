@@ -1,7 +1,7 @@
 //! **FOLO-Omni** (`folo-omni`): FOLO's unified Vision + World Model architecture.
 //!
-//! Built directly on `folo-core`, `folo-nn`, `folo-gpu`, `folo-data`, `folo-vision`, `folo-world`,
-//! and `folo-api` with zero service/async dependencies and 100% `wasm32-unknown-unknown` support:
+//! Built directly on `folo-core`, `folo-nn`, `folo-data`, `folo-vision`, `folo-world`, and
+//! `folo-api` with zero service/async dependencies and 100% `wasm32-unknown-unknown` support:
 //!
 //! - [`FoloOmniModel`]: unified entity coupling a pure GroupNorm + SiLU perception pyramid
 //!   ([`OmniPerceptionEncoder`]), lossless `SPD-P2 -> P3` PAN-FPN neck ([`OmniNeck`]), zero-init

@@ -168,15 +168,23 @@ fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> {
 fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
     let meta = parse_meta_from_file(file)?;
     let spec = meta.model.scale.spec();
-    for (name, want_shape) in [
-        ("encoder.stem_conv.conv.weight", [spec.encoder[0], meta.model.latent_channels, 3, 3]),
-        ("dynamics.in_conv.weight", [spec.dynamics[0], meta.model.dynamics_in_channels(), 3, 3]),
-        ("dynamics.out_conv.weight", [meta.model.latent_channels, spec.dynamics[0], 3, 3]),
-    ] {
+    let p5_rope_cols = (spec.encoder[5] / spec.attn_heads) / 4;
+    let sentinels: [(&str, &[usize]); 6] = [
+        ("encoder.stem_conv.conv.weight", &[spec.encoder[0], meta.model.latent_channels, 3, 3]),
+        ("encoder.p5_rope.cos_h", &[meta.model.max_grid_hw, p5_rope_cols]),
+        ("detect_head.cls.p3.out.weight", &[meta.model.num_classes, spec.c_cls, 1, 1]),
+        ("detect_head.box.p3.out.weight", &[4 * meta.model.reg_max, spec.c_box, 1, 1]),
+        ("dynamics.in_conv.weight", &[spec.dynamics[0], meta.model.dynamics_in_channels(), 3, 3]),
+        ("dynamics.out_conv.weight", &[meta.model.latent_channels, spec.dynamics[0], 3, 3]),
+    ];
+    for (name, want_shape) in sentinels {
         let ema_name = format!("ema.{name}");
-        if let Some(info) = file.info(&ema_name).or_else(|| file.info(name))
-            && info.shape.as_slice() != want_shape
-        {
+        let info = file.info(&ema_name).or_else(|| file.info(name)).ok_or_else(|| {
+            OmniError::Invalid(format!(
+                "omni .folo file is missing required sentinel tensor `{name}` (expected shape {want_shape:?})"
+            ))
+        })?;
+        if info.shape.as_slice() != want_shape {
             return Err(OmniError::Invalid(format!(
                 "omni tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
                 info.shape, meta.model

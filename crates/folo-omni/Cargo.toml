@@ -15,7 +15,6 @@ workspace = true
 folo-api.workspace = true
 folo-core.workspace = true
 folo-data.workspace = true
-folo-gpu.workspace = true
 folo-nn.workspace = true
 folo-vision.workspace = true
 folo-world.workspace = true
@@ -24,4 +23,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+folo-gpu.workspace = true
 folo-test-support.workspace = true
