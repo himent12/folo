@@ -1,6 +1,6 @@
 //! Device-resident Rectified Flow ODE sampler for [`OmniModel`] extracting
 //! [`OmniPerceptionContext`] **ONCE** per environment step outside the ODE substep loop and
-//! emitting [`FuturePyramid`] on the final conditioned evaluation.
+//! emitting [`FuturePyramid`] at the last conditioned ODE evaluation with `t <= 0.5`.
 //!
 //! Performs zero host-to-device uploads inside the ODE loop so multi-step integration compiles into
 //! a single [`folo_gpu::ForwardPlans::run_many`] command list on GPU.
@@ -12,6 +12,60 @@ use crate::error::{OmniError, Result};
 use crate::model::{FuturePyramid, OmniPerceptionContext, OmniVelocityOutput};
 
 use super::OmniModel;
+
+/// Maximum ODE flow time `t` at which [`sample_next_frame_omni`] emits [`FuturePyramid`].
+///
+/// Aligns multi-step ODE inference (`num_steps = 4, 8`, etc.) with the dense low-`t` (`t <= 0.5`,
+/// ~77% of logit-normal flow samples) training regime of `OmniObjective`, staying strictly
+/// in-distribution for both newly trained and legacy checkpoints with zero extra ODE evaluations.
+const FUTURE_PYRAMID_MAX_T: f32 = 0.5;
+const FUTURE_PYRAMID_T_EPS: f32 = 1e-6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvalStage {
+    First,
+    Second,
+}
+
+/// Select the single `(step, stage)` conditioned ODE evaluation that emits [`FuturePyramid`]:
+/// the last conditioned evaluation whose flow time satisfies `t <= FUTURE_PYRAMID_MAX_T`
+/// (with a tiny `1e-6` tolerance so exact `0.5` grid points are always included).
+///
+/// Because `t_at(0, num_steps) == 0.0 <= 0.5`, `(0, EvalStage::First)` is always a valid fallback.
+fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
+    let limit = FUTURE_PYRAMID_MAX_T + FUTURE_PYRAMID_T_EPS;
+    let mut chosen = (0usize, EvalStage::First);
+    for step in 0..cfg.num_steps {
+        let is_last_step = step + 1 == cfg.num_steps;
+        let t0 = cfg.schedule.t_at(step, cfg.num_steps);
+        let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
+        match cfg.solver {
+            OdeSolver::Euler => {
+                if t0 <= limit {
+                    chosen = (step, EvalStage::First);
+                }
+            }
+            OdeSolver::Midpoint => {
+                if t0 <= limit {
+                    chosen = (step, EvalStage::First);
+                }
+                let t_mid = 0.5 * (t0 + t1);
+                if t_mid <= limit {
+                    chosen = (step, EvalStage::Second);
+                }
+            }
+            OdeSolver::Heun => {
+                if t0 <= limit {
+                    chosen = (step, EvalStage::First);
+                }
+                if !is_last_step && t1 <= limit {
+                    chosen = (step, EvalStage::Second);
+                }
+            }
+        }
+    }
+    chosen
+}
 
 /// Device-resident output of one [`sample_next_frame_omni`] ODE integration pass.
 #[derive(Debug, Clone)]
@@ -28,15 +82,15 @@ pub struct OmniSampleOutput {
     /// Optional updated recurrent spatial memory `[B, C_mem, H_op/8, W_op/8]` from the final
     /// conditioned evaluation (all ODE substeps read the same incoming `h_{t-1}`).
     pub memory: Option<Tensor>,
-    /// Optional World → Vision [`FuturePyramid`] emitted on the final conditioned evaluation when
-    /// `emit_future == true`.
+    /// Optional World → Vision [`FuturePyramid`] emitted on the last conditioned ODE evaluation
+    /// with `t <= 0.5` when `emit_future == true`.
     pub future_pyramid: Option<FuturePyramid>,
 }
 
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from device-resident `z0`
 /// (`[B, C_z, H_op, W_op]`), extracting [`OmniPerceptionContext`] **ONCE** outside the ODE loop
-/// (or reusing caller-supplied `cached_ctx`) and emitting [`FuturePyramid`] only on the final
-/// conditioned ODE evaluation when `emit_future == true`.
+/// (or reusing caller-supplied `cached_ctx`) and emitting [`FuturePyramid`] once on the last
+/// conditioned ODE evaluation with `t <= 0.5` when `emit_future == true` (zero extra ODE evals).
 ///
 /// Supports `Euler`, `Midpoint`, and `Heun` solvers, `Uniform` / `Shifted` / `Cosine` schedules,
 /// classifier-free guidance (`cfg_scale`), and Lin et al. (2024) per-sample CFG variance rescaling
@@ -140,6 +194,7 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
         None
     };
 
+    let future_eval = select_future_pyramid_eval(cfg);
     let mut x = z0.clone();
     let mut last_reward = None;
     let mut last_done = None;
@@ -152,6 +207,8 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         let dt = t1 - t0;
         let t0_tensor = Tensor::full_with([b], t0 as f64, dtype, device)?;
+        let emit_first = emit_future && future_eval == (step, EvalStage::First);
+        let emit_second = emit_future && future_eval == (step, EvalStage::Second);
 
         match cfg.solver {
             OdeSolver::Euler => {
@@ -167,13 +224,15 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
                     step_ctx,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
-                    emit_future && is_last_step,
+                    emit_first,
                 )?;
                 x = x.add(&out.velocity.mul_scalar(dt)?)?;
                 last_reward = out.reward;
                 last_done = out.done_logits;
                 last_memory = out.memory_out;
-                last_future = out.future_pyramid;
+                if out.future_pyramid.is_some() {
+                    last_future = out.future_pyramid;
+                }
             }
             OdeSolver::Midpoint => {
                 let out1 = eval_velocity_omni(
@@ -188,8 +247,11 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
                     step_ctx,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
-                    false,
+                    emit_first,
                 )?;
+                if out1.future_pyramid.is_some() {
+                    last_future = out1.future_pyramid;
+                }
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
                 let t_mid = Tensor::full_with([b], (0.5 * (t0 + t1)) as f64, dtype, device)?;
                 let out2 = eval_velocity_omni(
@@ -204,13 +266,15 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
                     step_ctx,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
-                    emit_future && is_last_step,
+                    emit_second,
                 )?;
                 x = x.add(&out2.velocity.mul_scalar(dt)?)?;
                 last_reward = out2.reward;
                 last_done = out2.done_logits;
                 last_memory = out2.memory_out;
-                last_future = out2.future_pyramid;
+                if out2.future_pyramid.is_some() {
+                    last_future = out2.future_pyramid;
+                }
             }
             OdeSolver::Heun => {
                 let out1 = eval_velocity_omni(
@@ -225,8 +289,11 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
                     step_ctx,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
-                    emit_future && is_last_step,
+                    emit_first,
                 )?;
+                if out1.future_pyramid.is_some() {
+                    last_future = out1.future_pyramid;
+                }
                 let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
                 if !is_last_step {
                     let t1_tensor = Tensor::full_with([b], t1 as f64, dtype, device)?;
@@ -242,21 +309,22 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
                         step_ctx,
                         cfg.cfg_scale,
                         cfg.cfg_rescale,
-                        false,
+                        emit_second,
                     )?;
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
                     x = x.add(&v_avg)?;
                     last_reward = out2.reward;
                     last_done = out2.done_logits;
                     last_memory = out2.memory_out;
-                    last_future = out2.future_pyramid;
+                    if out2.future_pyramid.is_some() {
+                        last_future = out2.future_pyramid;
+                    }
                 } else {
                     // Final Heun step finishes at t = 1 via explicit Euler (EDM Alg. 1).
                     x = x_pred;
                     last_reward = out1.reward;
                     last_done = out1.done_logits;
                     last_memory = out1.memory_out;
-                    last_future = out1.future_pyramid;
                 }
             }
         }
@@ -382,5 +450,62 @@ fn make_null_action(
                 dim + 1
             ))),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_world::{OdeSolver, SampleConfig, TimeSchedule};
+
+    use super::{EvalStage, FUTURE_PYRAMID_MAX_T, FUTURE_PYRAMID_T_EPS, select_future_pyramid_eval};
+
+    #[test]
+    fn select_future_pyramid_eval_aligns_with_low_t_regime() {
+        let cases = [
+            (SampleConfig::new(OdeSolver::Euler, 1), (0, EvalStage::First), 0.0f32),
+            (SampleConfig::new(OdeSolver::Euler, 2), (1, EvalStage::First), 0.5),
+            (SampleConfig::new(OdeSolver::Euler, 3), (1, EvalStage::First), 1.0 / 3.0),
+            (SampleConfig::new(OdeSolver::Euler, 4), (2, EvalStage::First), 0.5),
+            (SampleConfig::new(OdeSolver::Euler, 8), (4, EvalStage::First), 0.5),
+            (
+                SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Cosine),
+                (2, EvalStage::First),
+                0.5,
+            ),
+            (
+                SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(3.0)),
+                (1, EvalStage::First),
+                0.5,
+            ),
+            (
+                SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(10.0)),
+                (0, EvalStage::First),
+                0.0,
+            ),
+            (SampleConfig::new(OdeSolver::Midpoint, 1), (0, EvalStage::Second), 0.5),
+            (SampleConfig::new(OdeSolver::Midpoint, 2), (1, EvalStage::First), 0.5),
+            (SampleConfig::new(OdeSolver::Midpoint, 4), (2, EvalStage::First), 0.5),
+            (SampleConfig::new(OdeSolver::Heun, 1), (0, EvalStage::First), 0.0),
+            (SampleConfig::new(OdeSolver::Heun, 2), (1, EvalStage::First), 0.5),
+            (SampleConfig::new(OdeSolver::Heun, 4), (2, EvalStage::First), 0.5),
+        ];
+
+        for (cfg, want_eval, want_t) in cases {
+            let got = select_future_pyramid_eval(&cfg);
+            assert_eq!(got, want_eval, "mismatch for {cfg:?}");
+            let t0 = cfg.schedule.t_at(got.0, cfg.num_steps);
+            let t1 = cfg.schedule.t_at(got.0 + 1, cfg.num_steps);
+            let got_t = match (cfg.solver, got.1) {
+                (_, EvalStage::First) => t0,
+                (OdeSolver::Midpoint, EvalStage::Second) => 0.5 * (t0 + t1),
+                (OdeSolver::Heun, EvalStage::Second) => t1,
+                (OdeSolver::Euler, EvalStage::Second) => unreachable!(),
+            };
+            assert!(
+                got_t <= FUTURE_PYRAMID_MAX_T + FUTURE_PYRAMID_T_EPS,
+                "chosen t={got_t} exceeded cap for {cfg:?}"
+            );
+            assert!((got_t - want_t).abs() < 1e-5, "t={got_t} != want {want_t} for {cfg:?}");
+        }
     }
 }

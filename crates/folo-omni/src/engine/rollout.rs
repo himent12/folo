@@ -1,7 +1,8 @@
 //! Stateful unified autoregressive rollout engine ([`OmniRolloutEngine`]) extracting
 //! [`crate::OmniPerceptionContext`] **ONCE** per environment step outside the ODE substep loop,
-//! emitting [`FuturePyramid`] on the final conditioned ODE evaluation, and compiling the entire
-//! step into a single cached [`folo_gpu::ForwardPlans::run_many`] command list on GPU.
+//! emitting [`FuturePyramid`] on the calibrated conditioned ODE evaluation (`t <= 0.5`), and
+//! compiling the entire step into a single cached [`folo_gpu::ForwardPlans::run_many`] command
+//! list on GPU.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -71,7 +72,8 @@ pub struct OmniRolloutStep {
     pub reward_tensor: Option<Tensor>,
     /// Optional device-resident 2-class done logits `[1, 2]` (`[running, done]`).
     pub done_logits: Option<Tensor>,
-    /// Optional World → Vision [`FuturePyramid`] emitted on the final conditioned ODE evaluation.
+    /// Optional World → Vision [`FuturePyramid`] emitted on the calibrated conditioned ODE
+    /// evaluation (`t <= 0.5`).
     pub future_pyramid: Option<FuturePyramid>,
     /// 1-based step index after applying the action.
     pub step: u64,
@@ -172,9 +174,9 @@ impl OmniRolloutStep {
 /// [`crate::LatentOmniModel`]).
 ///
 /// Extracts [`crate::OmniPerceptionContext`] **ONCE** per environment step outside the ODE substep
-/// loop, emits [`FuturePyramid`] on the final conditioned ODE evaluation, pre-caches discrete
-/// actions + null token on device, and compiles the entire step into a single cached
-/// [`ForwardPlans::run_many`] command list on GPU.
+/// loop, emits [`FuturePyramid`] on the calibrated conditioned ODE evaluation (`t <= 0.5`),
+/// pre-caches discrete actions + null token on device, and compiles the entire step into a single
+/// cached [`ForwardPlans::run_many`] command list on GPU.
 pub struct OmniRolloutEngine<M: OmniModel> {
     engine_id: u64,
     model: M,
@@ -622,8 +624,8 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 let mem_in = mem_idx.map(|mi| ins[mi]);
                 let prev_n3_in = prev_n3_idx.map(|pi| ins[pi]);
                 // Extracts `OmniPerceptionContext` ONCE outside the ODE substep loop (reusing
-                // cached `prev_n3` so only `c_last` is encoded) and emits `FuturePyramid` only on
-                // the final conditioned ODE evaluation.
+                // cached `prev_n3` so only `c_last` is encoded) and emits `FuturePyramid` once on
+                // the calibrated conditioned ODE evaluation (`t <= 0.5`).
                 let (sampled, next_prev_n3) = sample_next_frame_omni_cached(
                     model,
                     ins[0],

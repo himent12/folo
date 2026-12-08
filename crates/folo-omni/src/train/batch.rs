@@ -487,6 +487,7 @@ pub(super) fn compute_omni_bptt_microbatch(
 
     let mut total_tensor: Option<Tensor> = None;
     let mut sum_flow: Option<Tensor> = None;
+    let mut sum_perc: Option<Tensor> = None;
     let mut sum_det: Option<Tensor> = None;
     let mut sum_ff: Option<Tensor> = None;
     let mut sum_fd: Option<Tensor> = None;
@@ -585,6 +586,7 @@ pub(super) fn compute_omni_bptt_microbatch(
                 Ok(())
             };
             acc_opt(&mut sum_flow, lt.flow)?;
+            acc_opt(&mut sum_perc, lt.perceptual)?;
             acc_opt(&mut sum_det, lt.det)?;
             acc_opt(&mut sum_ff, lt.future_feat)?;
             acc_opt(&mut sum_fd, lt.future_det)?;
@@ -613,6 +615,7 @@ pub(super) fn compute_omni_bptt_microbatch(
         let packed = OmniLossTensors {
             total: avg_tot.clone(),
             flow: scale(sum_flow)?,
+            perceptual: scale(sum_perc)?,
             det: scale(sum_det)?,
             future_feat: scale(sum_ff)?,
             future_det: scale(sum_fd)?,

@@ -288,6 +288,14 @@ impl OmniTrainConfig {
         }
         if self.use_ema {
             self.ema_power.validate()?;
+        } else if self.mode != OmniTrainMode::VisionOnly
+            && !model_cfg.latent_space
+            && self.objective.perceptual_loss_weight > 0.0
+        {
+            return Err(OmniError::Invalid(
+                "OmniTrainConfig: perceptual_loss_weight > 0 requires use_ema = true so perceptual gradients flow through the frozen EMA teacher encoder without polluting model.encoder"
+                    .into(),
+            ));
         }
         if self.val_every > 0
             && self.mode != OmniTrainMode::VisionOnly

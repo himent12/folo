@@ -117,6 +117,11 @@ pub struct OmniObjectiveConfig {
     /// Weight multiplying the spatial-gradient edge-preserving `x1`-space MSE loss (`0.0` disables).
     #[serde(default = "default_edge_loss_weight")]
     pub edge_loss_weight: f32,
+    /// Weight multiplying the multi-scale (`P3 + P4 + P5`) self-perceptual feature matching loss
+    /// evaluated through the frozen EMA teacher encoder on `x1_pred = x_t + (1 - t) * v_pred`
+    /// (`0.0` disables; active for pixel-space models when an independent `teacher` is provided).
+    #[serde(default)]
+    pub perceptual_loss_weight: f32,
     /// When `true`, weight per-sample auxiliary reward & done losses by `(1 - t)`.
     #[serde(default = "default_true")]
     pub aux_low_t_weighting: bool,
@@ -183,6 +188,7 @@ impl Default for OmniObjectiveConfig {
             x1_loss_weighting: true,
             l1_loss_weight: default_l1_loss_weight(),
             edge_loss_weight: default_edge_loss_weight(),
+            perceptual_loss_weight: 0.0,
             aux_low_t_weighting: true,
             reward_loss_weight: default_reward_loss_weight(),
             done_loss_weight: default_done_loss_weight(),
@@ -236,6 +242,7 @@ impl OmniObjectiveConfig {
             )));
         }
         for (name, w) in [
+            ("perceptual_loss_weight", self.perceptual_loss_weight),
             ("det_loss_weight", self.det_loss_weight),
             ("iou_loss_weight", self.iou_loss_weight),
             ("obj_flow_weight", self.obj_flow_weight),

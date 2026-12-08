@@ -13,7 +13,9 @@ use folo_vision::model::v2::{HeadOutputV2, iou_quality_loss};
 use folo_world::WorldActionConfig;
 
 use crate::error::{OmniError, Result};
-use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext};
+use crate::model::{
+    FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, PerceptionPyramid,
+};
 
 /// Cast `t` to `target` dtype if it differs (zero-cost clone when matching).
 #[inline]
@@ -226,12 +228,50 @@ pub(super) fn weighted_spatial_gradient_mse(
     Ok(if count > 1.0 { total.mul_scalar(1.0 / count)? } else { total })
 }
 
-/// Low-`t`-weighted `(1 - t)` JEPA future feature pyramid Smooth-L1 (Pseudo-Huber) loss aligning
+/// Multi-scale (`P3 + P4 + P5`) self-perceptual feature matching loss combining zero-anchored
+/// smooth Charbonnier L1 and per-location channel-wise cosine distance (`1 - cos(p, q)`),
+/// weighted by per-sample `t_weight` (`[B, 1, 1, 1]`) strictly in `F32`.
+///
+/// Uses `sqrt(||v||^2 + 1e-6)` for L2 norms so gradients stay strictly finite even at exact zero
+/// feature vectors.
+pub(super) fn self_perceptual_feature_loss(
+    pred: &PerceptionPyramid,
+    target: &PerceptionPyramid,
+    t_weight: &Tensor,
+) -> Result<Tensor> {
+    const CHARB_EPS_SQ: f32 = 1e-4;
+    const CHARB_EPS: f32 = 1e-2;
+    const COS_EPS: f32 = 1e-6;
+
+    let scale_loss = |p: &Tensor, q: &Tensor| -> Result<Tensor> {
+        let p_f32 = match_dtype(p, DType::F32)?;
+        let q_f32 = match_dtype(&q.detach(), DType::F32)?;
+
+        let diff = p_f32.sub(&q_f32)?;
+        let charb = diff.square()?.add_scalar(CHARB_EPS_SQ)?.sqrt()?.sub_scalar(CHARB_EPS)?;
+        let l_charb = charb.mul(t_weight)?.mean_all()?;
+
+        let dot = p_f32.mul(&q_f32)?.sum([1], true)?;
+        let norm_p = p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
+        let norm_q = q_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
+        let cos_dist = dot.div(&norm_p.mul(&norm_q)?)?.rsub_scalar(1.0)?;
+        let l_cos = cos_dist.mul(t_weight)?.mean_all()?;
+
+        Ok(l_charb.add(&l_cos)?.mul_scalar(0.5)?)
+    };
+
+    let l3 = scale_loss(&pred.p3, &target.p3)?;
+    let l4 = scale_loss(&pred.p4, &target.p4)?;
+    let l5 = scale_loss(&pred.p5, &target.p5)?;
+    Ok(l3.add(&l4)?.add(&l5)?.mul_scalar(1.0 / 3.0)?)
+}
+
+/// Calibrated JEPA future feature pyramid Smooth-L1 (Pseudo-Huber) loss aligning
 /// `(f3, f4, f5)` with detached clean next-frame `(n3_{t+1}, n4_{t+1}, n5_{t+1})`.
 pub(super) fn jepa_future_feat_loss(
     pred: &FuturePyramid,
     target: &OmniNeckFeatures,
-    one_minus_t: &Tensor,
+    weight_4d: &Tensor,
 ) -> Result<Tensor> {
     let scale_loss = |p: &Tensor, t: &Tensor| -> Result<Tensor> {
         let p_f32 = match_dtype(p, DType::F32)?;
@@ -239,7 +279,7 @@ pub(super) fn jepa_future_feat_loss(
         let diff = p_f32.sub(&t_f32)?;
         // Smooth C-infinity Pseudo-Huber (delta = 1.0): ~0.5 * diff^2 near 0, linear |diff| - 1 at infinity.
         let huber = diff.square()?.add_scalar(1.0)?.sqrt()?.sub_scalar(1.0)?;
-        Ok(huber.mul(one_minus_t)?.mean_all()?)
+        Ok(huber.mul(weight_4d)?.mean_all()?)
     };
     let l3 = scale_loss(&pred.f3, &target.n3)?;
     let l4 = scale_loss(&pred.f4, &target.n4)?;
@@ -247,26 +287,163 @@ pub(super) fn jepa_future_feat_loss(
     Ok(l3.add(&l4)?.add(&l5)?.mul_scalar(1.0 / 3.0)?)
 }
 
-/// Select a subset of batch rows from a [`FuturePyramid`] (zero-copy clone when all rows selected).
-///
-/// Promotes `F16` tensors to `F32` before `index_select` so GPU AMP backward (`index_select_backward`)
-/// runs in `F32` cleanly without hitting unsupported `F16` scatter kernels.
-pub(super) fn select_future_pyramid(
-    fp: &FuturePyramid,
-    indices: &[u32],
+/// Gather batch rows `idx` while promoting `F16` tensors to `F32` first so GPU AMP backward
+/// (`index_select_backward`) runs in `F32` cleanly without hitting unsupported `F16` scatter kernels.
+fn index_select_batch_amp_safe(t: &Tensor, idx: &Tensor) -> Result<Tensor> {
+    if t.dtype() == DType::F16 {
+        Ok(t.to_dtype(DType::F32)?.index_select(0, idx)?)
+    } else {
+        Ok(t.index_select(0, idx)?)
+    }
+}
+
+/// Select a subset of batch rows from an [`OmniPerceptionContext`] (zero-copy when all rows selected).
+fn select_perception_ctx(
+    ctx: &OmniPerceptionContext,
+    idx: &Tensor,
+    selected_len: usize,
+    batch: usize,
+) -> Result<OmniPerceptionContext> {
+    if selected_len == batch {
+        return Ok(ctx.clone());
+    }
+    Ok(OmniPerceptionContext {
+        n3: index_select_batch_amp_safe(&ctx.n3, idx)?,
+        n4: index_select_batch_amp_safe(&ctx.n4, idx)?,
+        n5: index_select_batch_amp_safe(&ctx.n5, idx)?,
+        s3: index_select_batch_amp_safe(&ctx.s3, idx)?,
+        s4: index_select_batch_amp_safe(&ctx.s4, idx)?,
+        s5: index_select_batch_amp_safe(&ctx.s5, idx)?,
+        delta_n3: index_select_batch_amp_safe(&ctx.delta_n3, idx)?,
+        scene_vec: index_select_batch_amp_safe(&ctx.scene_vec, idx)?,
+    })
+}
+
+/// Replace `high_indices` rows of `base` with `high`, promoting `F16` tensors to `F32` before
+/// `cat + index_select` so GPU AMP backward stays strictly in `F32` and zero gradients flow into
+/// the replaced `high_indices` rows of `base`.
+pub(super) fn merge_future_pyramids(
+    base: &FuturePyramid,
+    high: &FuturePyramid,
+    high_indices: &[u32],
     batch: usize,
 ) -> Result<FuturePyramid> {
-    if indices.len() == batch {
-        return Ok(fp.clone());
+    if high_indices.is_empty() {
+        return Ok(base.clone());
     }
-    let dev = fp.f3.device();
-    let idx_cpu = Tensor::from_slice(indices, [indices.len()])?;
-    let idx = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
-    let pick = |t: &Tensor| -> Result<Tensor> {
-        let t_f32 = match_dtype(t, DType::F32)?;
-        Ok(t_f32.index_select(0, &idx)?)
+    if high_indices.len() == batch {
+        return Ok(high.clone());
+    }
+    let dev = base.f3.device();
+    let mut merge: Vec<u32> = (0..batch as u32).collect();
+    for (pos, &lane) in high_indices.iter().enumerate() {
+        merge[lane as usize] = (batch + pos) as u32;
+    }
+    let merge_cpu = Tensor::from_slice(&merge, [batch])?;
+    let merge_idx = if dev.is_cpu() { merge_cpu } else { merge_cpu.to_device(dev)? };
+    let merge_lvl = |b_lvl: &Tensor, h_lvl: &Tensor| -> Result<Tensor> {
+        let b_f32 = match_dtype(b_lvl, DType::F32)?;
+        let h_f32 = match_dtype(h_lvl, DType::F32)?;
+        Ok(Tensor::cat(&[b_f32, h_f32], 0)?.index_select(0, &merge_idx)?)
     };
-    Ok(FuturePyramid { f3: pick(&fp.f3)?, f4: pick(&fp.f4)?, f5: pick(&fp.f5)? })
+    Ok(FuturePyramid {
+        f3: merge_lvl(&base.f3, &high.f3)?,
+        f4: merge_lvl(&base.f4, &high.f4)?,
+        f5: merge_lvl(&base.f5, &high.f5)?,
+    })
+}
+
+/// Compute a strictly causal high-`t` (`t > 0.5`) [`FuturePyramid`] on `high_t_idx` with ZERO
+/// ground-truth `x1` leakage by synthesizing `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()`
+/// from a `no_grad` `t = 0, z0 = 0` self-prediction (reusing `x1_hat_causal_full` from
+/// `TemporalOcclusionTraining` when already computed) and running only the dynamics encoder +
+/// bottleneck (`predict_future_pyramid_only`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_causal_high_t_future_pyramid(
+    model: &FoloOmniModel,
+    x1_hat_causal_full: Option<&Tensor>,
+    z0: &Tensor,
+    ctx_noisy: &Tensor,
+    t_vals: &[f32],
+    tau_dev: &Tensor,
+    action_in: &Tensor,
+    memory: Option<&Tensor>,
+    perception_ctx: Option<&OmniPerceptionContext>,
+    high_t_idx: &[u32],
+    batch: usize,
+    device: Device,
+) -> Result<FuturePyramid> {
+    let k = high_t_idx.len();
+    debug_assert!(k > 0 && k <= batch);
+    let all_high = k == batch;
+
+    let idx_dev = if all_high {
+        None
+    } else {
+        let idx_cpu = Tensor::from_slice(high_t_idx, [k])?;
+        Some(if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? })
+    };
+    let pick = |t: &Tensor| -> Result<Tensor> {
+        match &idx_dev {
+            Some(idx) => index_select_batch_amp_safe(t, idx),
+            None => Ok(t.clone()),
+        }
+    };
+
+    let z0_hi = pick(z0)?;
+    let ctx_hi = pick(ctx_noisy)?;
+    let tau_hi = pick(tau_dev)?;
+    let act_hi = pick(action_in)?;
+    let mem_hi = memory.map(&pick).transpose()?;
+    let pctx_hi = match (perception_ctx, &idx_dev) {
+        (Some(p), Some(idx)) => Some(select_perception_ctx(p, idx, k, batch)?),
+        (Some(p), None) => Some(p.clone()),
+        (None, _) => None,
+    };
+
+    let x1_hat_hi = if let Some(full) = x1_hat_causal_full {
+        pick(full)?.detach()
+    } else {
+        let _ng = no_grad();
+        let z0_det = Tensor::zeros_with(z0_hi.dims(), DType::F32, device)?;
+        let t_zero = Tensor::zeros_with([k], DType::F32, device)?;
+        let mem_hi_det = mem_hi.as_ref().map(Tensor::detach);
+        let pctx_hi_det = pctx_hi.as_ref().map(detach_perception_ctx);
+        let prior_sub = model.predict_velocity_omni(
+            &z0_det,
+            &ctx_hi,
+            &t_zero,
+            &tau_hi,
+            &act_hi,
+            mem_hi_det.as_ref(),
+            pctx_hi_det.as_ref(),
+            false,
+        )?;
+        with_autocast(false, || -> Result<Tensor> {
+            let v_f32 = match_dtype(&prior_sub.velocity, DType::F32)?;
+            let clamped = if model.config().latent_space { v_f32 } else { v_f32.clamp(-1.0, 1.0)? };
+            Ok(clamped.detach())
+        })?
+    };
+
+    let (t_hi_dev, x_t_hat) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
+        let t_hi_vals: Vec<f32> = high_t_idx.iter().map(|&i| t_vals[i as usize]).collect();
+        let t_hi_dev = to_device_f32(&t_hi_vals, [k], device)?;
+        let t_hi_4d = t_hi_dev.reshape([k, 1, 1, 1])?;
+        let one_minus_hi = t_hi_4d.rsub_scalar(1.0)?;
+        let x_t_hat = one_minus_hi.mul(&z0_hi)?.add(&t_hi_4d.mul(&x1_hat_hi)?)?.detach();
+        Ok((t_hi_dev, x_t_hat))
+    })?;
+
+    model.predict_future_pyramid_only(
+        &x_t_hat,
+        &ctx_hi,
+        &t_hi_dev,
+        &tau_hi,
+        &act_hi,
+        mem_hi.as_ref(),
+        pctx_hi.as_ref(),
+    )
 }
 
 /// Detach every tensor in an [`OmniPerceptionContext`] for `no_grad` causal prior reuse.
@@ -520,4 +697,72 @@ pub(super) fn build_binary_one_hot_weighted(
     let col0 = is_done.rsub_scalar(1.0)?;
     let col1 = if pos_weight == 1.0 { is_done } else { is_done.mul_scalar(pos_weight)? };
     Ok(Tensor::cat(&[col0, col1], 1)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::Tensor;
+    use folo_core::rng::Rng;
+    use folo_core::testing::{GradCheck, grad_check_with};
+
+    use crate::model::PerceptionPyramid;
+
+    use super::self_perceptual_feature_loss;
+
+    fn make_pyr(p3: Tensor, p4: Tensor, p5: Tensor) -> PerceptionPyramid {
+        let b = p3.dims()[0];
+        let dummy = Tensor::zeros([b, 1, 1, 1]);
+        PerceptionPyramid {
+            s0: dummy.clone(),
+            s1: dummy.clone(),
+            s2: dummy,
+            p3,
+            p4,
+            p5,
+            scene_vec: Tensor::zeros([b, 2]),
+        }
+    }
+
+    #[test]
+    fn self_perceptual_feature_loss_grad_check_identity_and_zero_safety() {
+        let mut rng = Rng::seed(2026);
+        let p3 = Tensor::randn([2, 6, 4, 4], 0.0, 0.5, &mut rng);
+        let p4 = Tensor::randn([2, 8, 2, 2], 0.0, 0.5, &mut rng);
+        let p5 = Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng);
+        let q3 = Tensor::randn([2, 6, 4, 4], 0.0, 0.5, &mut rng);
+        let q4 = Tensor::randn([2, 8, 2, 2], 0.0, 0.5, &mut rng);
+        let q5 = Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng);
+        let t_weight = Tensor::from_slice(&[0.25f32, 0.90], [2, 1, 1, 1]).unwrap();
+
+        // 1. Finite-difference gradient check across all three scales (P3, P4, P5).
+        let target = make_pyr(q3.clone(), q4.clone(), q5.clone());
+        grad_check_with(
+            |xs| {
+                let pred = make_pyr(xs[0].clone(), xs[1].clone(), xs[2].clone());
+                Ok(self_perceptual_feature_loss(&pred, &target, &t_weight).unwrap())
+            },
+            &[p3.clone(), p4.clone(), p5.clone()],
+            &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 24, seed: 17 },
+        )
+        .unwrap();
+
+        // 2. Exact reconstruction identity: loss vanishes near 0 when pred == target.
+        let identical =
+            self_perceptual_feature_loss(&target, &target, &t_weight).unwrap().item::<f32>().unwrap();
+        assert!(identical.is_finite() && (0.0..1e-5).contains(&identical), "got {identical}");
+
+        // 3. Zero-vector safety: exact zero features produce finite loss and finite gradients (no NaN/Inf).
+        let z3 = Tensor::zeros([2, 6, 4, 4]).requires_grad_();
+        let z4 = Tensor::zeros([2, 8, 2, 2]).requires_grad_();
+        let z5 = Tensor::zeros([2, 8, 1, 1]).requires_grad_();
+        let zero_pyr = make_pyr(z3.clone(), z4.clone(), z5.clone());
+        let z_loss = self_perceptual_feature_loss(&zero_pyr, &zero_pyr, &t_weight).unwrap();
+        let z_val = z_loss.item::<f32>().unwrap();
+        assert!(z_val.is_finite(), "zero-vector perceptual loss must be finite, got {z_val}");
+        let grads = z_loss.backward().unwrap();
+        for (name, leaf) in [("p3", &z3), ("p4", &z4), ("p5", &z5)] {
+            let g = grads.get(leaf).expect("grad present").to_vec::<f32>().unwrap();
+            assert!(g.iter().all(|v| v.is_finite()), "non-finite zero-vector grad on {name}");
+        }
+    }
 }

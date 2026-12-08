@@ -422,7 +422,7 @@ impl OmniTrainer {
         let steps_per_epoch = batches_per_epoch.div_ceil(self.cfg.grad_accum_steps).max(1) as u64;
         let o2m_w = o2m_weight(epoch, self.cfg.epochs);
 
-        let mut sums = [0.0f64; 9];
+        let mut sums = [0.0f64; 10];
         let mut epoch_samples = 0u64;
         let mut finite_samples = 0u64;
         let mut accum_in_window = 0usize;
@@ -529,18 +529,20 @@ impl OmniTrainer {
             OmniLossValues {
                 total: (sums[0] / denom) as f32,
                 flow: (sums[1] / denom) as f32,
-                det: (sums[2] / denom) as f32,
-                future_feat: (sums[3] / denom) as f32,
-                future_det: (sums[4] / denom) as f32,
-                temporal_det: (sums[5] / denom) as f32,
-                shortcut: (sums[6] / denom) as f32,
-                reward: (sums[7] / denom) as f32,
-                done: (sums[8] / denom) as f32,
+                perceptual: (sums[2] / denom) as f32,
+                det: (sums[3] / denom) as f32,
+                future_feat: (sums[4] / denom) as f32,
+                future_det: (sums[5] / denom) as f32,
+                temporal_det: (sums[6] / denom) as f32,
+                shortcut: (sums[7] / denom) as f32,
+                reward: (sums[8] / denom) as f32,
+                done: (sums[9] / denom) as f32,
             }
         } else if epoch_samples > 0 {
             OmniLossValues {
                 total: f32::NAN,
                 flow: f32::NAN,
+                perceptual: f32::NAN,
                 det: f32::NAN,
                 future_feat: f32::NAN,
                 future_det: f32::NAN,
@@ -903,14 +905,15 @@ fn validate_dataset_classes(label: &str, ds_classes: &[String], mcfg: &OmniModel
     Ok(())
 }
 
-fn accumulate_loss_sums(sums: &mut [f64; 9], v: &OmniLossValues, weight: f64) {
+fn accumulate_loss_sums(sums: &mut [f64; 10], v: &OmniLossValues, weight: f64) {
     sums[0] += v.total as f64 * weight;
     sums[1] += v.flow as f64 * weight;
-    sums[2] += v.det as f64 * weight;
-    sums[3] += v.future_feat as f64 * weight;
-    sums[4] += v.future_det as f64 * weight;
-    sums[5] += v.temporal_det as f64 * weight;
-    sums[6] += v.shortcut as f64 * weight;
-    sums[7] += v.reward as f64 * weight;
-    sums[8] += v.done as f64 * weight;
+    sums[2] += v.perceptual as f64 * weight;
+    sums[3] += v.det as f64 * weight;
+    sums[4] += v.future_feat as f64 * weight;
+    sums[5] += v.future_det as f64 * weight;
+    sums[6] += v.temporal_det as f64 * weight;
+    sums[7] += v.shortcut as f64 * weight;
+    sums[8] += v.reward as f64 * weight;
+    sums[9] += v.done as f64 * weight;
 }

@@ -8,6 +8,7 @@
 
 mod convergence;
 mod objective_grad;
+mod perceptual_and_fp_cal;
 mod resume_and_gpu;
 
 use std::sync::Arc;

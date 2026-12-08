@@ -151,21 +151,29 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
 `OmniObjective` (`crates/folo-omni/src/objective/`) computes all reductions in strict `F32` with autocast disabled and
 zero duplicate encoder/neck passes:
 
-1. **Object-Aware Rectified Flow:** samples shifted logit-normal flow time (`logit_mean = -0.55`, `logit_std = 1.0`,
-   `t_zero_prob = 0.20`), context noise (`context_noise_prob = 0.15`, `max_context_noise = 0.10`), and zero-sync CFG
-   action dropout (`cfg_drop_prob = 0.10`). Combines `x1`-space flow MSE, zero-anchored Charbonnier L1 (`0.10`), and
-   spatial-gradient edge MSE (`0.20`) weighted by a per-batch mean-normalized importance map
-   `W(y, x) = (1 + lambda_obj * M(y, x)) / mean(1 + lambda_obj * M)` (`obj_flow_weight = 2.0`,
+1. **Object-Aware Rectified Flow & optional Self-Perceptual feature loss:** samples shifted logit-normal flow time
+   (`logit_mean = -0.55`, `logit_std = 1.0`, `t_zero_prob = 0.20`), context noise (`context_noise_prob = 0.15`,
+   `max_context_noise = 0.10`), and zero-sync CFG action dropout (`cfg_drop_prob = 0.10`). Combines `x1`-space flow MSE,
+   zero-anchored Charbonnier L1 (`0.10`), and spatial-gradient edge MSE (`0.20`) weighted by a per-batch mean-normalized
+   importance map `W(y, x) = (1 + lambda_obj * M(y, x)) / mean(1 + lambda_obj * M)` (`obj_flow_weight = 2.0`,
    `obj_mask_feather_px = 2.0`) built from combined `t` and `t + 1` ground-truth boxes — or from detached P3 class
-   saliency (`build_pseudo_saliency_weight_map(&s3.detach(), [h, w], obj_flow_weight)`) when training self-supervised on unlabeled episodes.
+   saliency (`build_pseudo_saliency_weight_map(&s3.detach(), [h, w], obj_flow_weight)`) when training self-supervised on
+   unlabeled episodes. For pixel-space models, setting `perceptual_loss_weight > 0.0` (default `0.0`; requires
+   `use_ema = true` in `OmniTrainer`) additionally matches multi-scale `P3 + P4 + P5` features of reconstructed
+   `x1_pred = x_t + (1 - t) * v_pred` against detached clean `x1` through the frozen EMA `teacher.encoder` (Charbonnier
+   L1 + channel cosine distance weighted by `0.25 + 0.75 * t` in strict `F32`), sharpening world rollouts while flowing
+   gradients strictly into `dynamics` and never polluting `model.encoder`.
 2. **Single-pass shared perception detection (`det_loss_weight = 0.12`, `iou_loss_weight = 0.25`):** extracts
    `OmniPerceptionContext` and `HeadOutputV2` in one encoder+neck pass and applies FOLO's detection losses configured by
    default with `eps_free` TAL (`tal.eps_free = true`, `tal.nwd_weight = 0.5`), **`R-PIoU`** box regression
    (`BoxLossKind::Rpiou`), **`OT-DFL`** (`dfl_ot_weight`), scale-adaptive **`NWD`** (`0.5`) for tiny objects, plus
    optional `iou_quality_loss` and dual `o2m`/`o2o` loss.
-3. **Low-`t`-weighted JEPA `future_feat` (`0.05`) & anticipatory `future_det` (`0.03`):** aligns `FuturePyramid` with
-   detached clean next-frame neck features weighted by `(1 - t)` (JEPA representation prediction), and supervises
-   `decode_future_head(future_pyramid)` on the `t <= 0.5` subset against `t + 1` ground-truth boxes.
+3. **Calibrated JEPA `future_feat` (`0.05`) & anticipatory `future_det` (`0.03`):** aligns `FuturePyramid` with detached
+   clean next-frame neck features and supervises `decode_future_head(future_pyramid)` against `t + 1` ground-truth boxes
+   across the full `t in [0, 0.95]` range with weight `(1 - t).max(0.5)`: low-`t` (`t <= 0.5`) rows reuse the main
+   dynamics pass, while high-`t` (`t > 0.5`) rows run a strictly causal, decoder-skipping bottleneck pass on
+   self-generated `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()` (reusing `TemporalOcclusionTraining`'s `t = 0,
+   z0 = 0` prediction with zero `x1` leakage).
 4. **Zero-leakage causal `TemporalOcclusionTraining` (`temporal_corrupt_prob = 0.50`, `temporal_det_weight = 0.05`):**
    computes a strictly causal detached **`t = 0, z0 = 0`** `FuturePyramid` (never using `x_t` with `t > 0`, guaranteeing
    zero `x1` leakage and sharing the deterministic known-action prior policy used by `TemporalDetectEngine`; unknown-action
@@ -207,9 +215,10 @@ Training recipe highlights:
 ### `OmniRolloutEngine` (autoregressive world rollouts + anticipated boxes)
 Extracts `OmniPerceptionContext` **once** per environment step outside the ODE substep loop, caches `prev_n3` inside
 `OmniRolloutState` to halve perception encoding across consecutive steps, pre-caches discrete actions and the CFG null
-token on device, emits `FuturePyramid` on the final conditioned ODE evaluation, and compiles the full step into one
-cached GPU command list via `folo_gpu::ForwardPlans::run_many` (while `FoloOmniModel::detect_image` uses its own
-`vision_plans` cache). `fork_state()` and `restore_state()` are O(1) with zero GPU copies, and
+token on device, emits `FuturePyramid` once on the last conditioned ODE evaluation with `t <= 0.5` (aligning multi-step
+`num_steps = 4, 8` rollouts with the dense low-`t` training regime with zero extra ODE evaluations), and compiles the
+full step into one cached GPU command list via `folo_gpu::ForwardPlans::run_many` (while `FoloOmniModel::detect_image`
+uses its own `vision_plans` cache). `fork_state()` and `restore_state()` are O(1) with zero GPU copies, and
 `OmniRolloutStep::anticipated_detections()` decodes next-frame boxes directly from `FuturePyramid` with zero pixel
 re-encoding.
 

@@ -22,8 +22,9 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `OmniRewardDoneHead`.
 - **Unified inference runtimes (`OmniModel` for both `FoloOmniModel` & `LatentOmniModel`)**:
   - **`OmniRolloutEngine`**: extracts `OmniPerceptionContext` **ONCE** per environment step outside the ODE substep
-    loop (reusing cached `prev_n3` to halve perception compute), emits `FuturePyramid` on the final conditioned
-    evaluation, pre-caches discrete actions + null token on device, and compiles the full step into one cached
+    loop (reusing cached `prev_n3` to halve perception compute), emits `FuturePyramid` once on the last conditioned ODE
+    evaluation with `t <= 0.5` (keeping 4/8-step rollouts in-distribution with zero extra ODE evals), pre-caches
+    discrete actions + null token on device, and compiles the full step into one cached
     `folo_gpu::ForwardPlans::run_many` GPU command list (with `vision_plans` caching single-image `detect_image`).
   - **`TemporalDetectEngine`**: real-time streaming object detector fusing action-conditioned causal world-model
     physics priors via `PredictiveFusionGate` (with a `use_predictive_fusion` A/B toggle) plus O(1)-forked multi-step
@@ -40,10 +41,12 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
   load, inspect, F16 export, and full resumable checkpoints (`weights/last.folo`, `weights/best.folo`).
 - **Multi-task joint objective & trainer (`objective/`, `train/`)**:
   - **Object-Aware Rectified Flow** (`x1`-MSE + Charbonnier L1 + spatial-gradient edge MSE weighted by feathered
-    entity masks or detached P3 pseudo-saliency), **single-pass shared perception** detection (`TAL/MAL`, `BCE/VFL/QFL`,
-    `CIoU/R-PIoU`, `DFL`, `iou_head`, `o2o_head`), **low-`t`-weighted JEPA `future_feat`**, **anticipatory
-    `future_det`**, **Temporal Occlusion Training** through `PredictiveFusionGate`, optional **shortcut
-    self-consistency**, and **auxiliary symlog reward & done** losses.
+    entity masks or detached P3 pseudo-saliency), optional **Self-Perceptual `P3 + P4 + P5`** feature matching via the
+    frozen EMA `teacher.encoder` (`perceptual_loss_weight`), **single-pass shared perception** detection (`TAL/MAL`,
+    `BCE/VFL/QFL`, `CIoU/R-PIoU`, `DFL`, `iou_head`, `o2o_head`), **calibrated JEPA `future_feat` & anticipatory
+    `future_det`** (low-`t` main pass + causal self-generated high-`t` bottleneck pass with zero `x1` leakage),
+    **Temporal Occlusion Training** through `PredictiveFusionGate`, optional **shortcut self-consistency**, and
+    **auxiliary symlog reward & done** losses.
   - **`OmniTrainer`** supporting `Joint`, `VisionOnly` (any standard YOLO/COCO/synthetic `folo_data::Dataset`), and
     `WorldSelfSupervised` (unboxed `.fep` datasets) with WSD schedule, `PC-PEMA`, AMP + `GradScaler`, truncated BPTT
     through `SpatialMemoryCell`, Self-Forcing, Diffusion Forcing, RAM caching, bit-exact CPU resume (`AdamW` &
@@ -65,7 +68,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/mod.rs](src/model/mod.rs) | `FoloOmniModel`, `LatentOmniModel`, `OmniVelocityOutput`, `Module` & `WorldModel` impls |
 | [src/engine/mod.rs](src/engine/mod.rs) | `OmniModel` trait (`FoloOmniModel` & `LatentOmniModel`) and engine re-exports |
 | [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |
-| [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (once-per-step perception context + Euler/Midpoint/Heun + CFG + rescale) |
+| [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (once-per-step perception context + Euler/Midpoint/Heun + CFG + rescale + calibrated `t <= 0.5` `FuturePyramid`) |
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + `anticipated_detections`) |
 | [src/engine/temporal_detect.rs](src/engine/temporal_detect.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep` |
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (`select_branches`, `step_batch_latents`, `decode_branch_detections`) |
@@ -80,7 +83,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig` (Rectified Flow + object-aware + future + temporal occlusion hyperparameters & validation) |
 | [src/objective/mask.rs](src/objective/mask.rs) | `build_object_weight_map`, `combine_frame_boxes`, and on-device `build_pseudo_saliency_weight_map` |
 | [src/objective/corrupt.rs](src/objective/corrupt.rs) | Deterministic on-device `corrupt_target_frames` & `corrupt_target_frames_with_boxes` (`TemporalOcclusionTraining`: entity-targeted `-1.0` blackout, noise, low-light dimming) |
-| [src/objective/loss_helpers.rs](src/objective/loss_helpers.rs) | Shared perception extraction, detection + IoU loss, weighted flow terms, JEPA feature loss, shortcut distillation, CFG dropout |
+| [src/objective/loss_helpers.rs](src/objective/loss_helpers.rs) | Shared perception extraction, detection + IoU loss, weighted flow terms, self-perceptual `P3..P5` loss, causal high-`t` `FuturePyramid` calibration, JEPA feature loss, shortcut distillation, CFG dropout |
 | [src/objective/mod.rs](src/objective/mod.rs) | `OmniObjective`, `OmniLoss`, `OmniLossValues` (`Joint`, `VisionOnly`, `WorldSelfSupervised`) |
 | [src/train/config.rs](src/train/config.rs) | `OmniTrainConfig`, `OmniEpochReport`, `OmniTrainSummary`, optimizer/WSD builders, resume compatibility checks |
 | [src/train/batch.rs](src/train/batch.rs) | Sequence/box batch unpacking, single/multi-step Self-Forcing, and truncated BPTT microbatch unrolling |
@@ -89,6 +92,6 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/train/mod.rs](src/train/mod.rs) | Native-only training module exports |
 | [tests/model.rs](tests/model.rs) | Config, scales, rectangular shapes, zero-init invariants, finite-diff `grad_check`, checkpointing, `RolloutEngine`, `LatentOmniModel`, and `.folo` IO tests |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
-| [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `ObjectAwareBranchScorer`, and `OmniPlanner` (CPU + GPU) |
-| [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, joint/vision-only/self-supervised convergence, temporal occlusion recovery, bit-exact resume (`AdamW`/`MuSgd` + BPTT + Self-Forcing), and GPU F16 AMP smoke tests |
+| [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, calibrated multi-step ODE `FuturePyramid` emission (`sampler_calibration.rs`), `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `ObjectAwareBranchScorer`, and `OmniPlanner` (CPU + GPU) |
+| [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, causal high-`t` calibration & self-perceptual loss (`perceptual_and_fp_cal.rs`), joint/vision-only/self-supervised convergence, temporal occlusion recovery, bit-exact resume (`AdamW`/`MuSgd` + BPTT + Self-Forcing), and GPU F16 AMP smoke tests |
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |
