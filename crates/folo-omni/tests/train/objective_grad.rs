@@ -9,7 +9,7 @@ use folo_nn::Module;
 use folo_omni::{
     FoloOmniModel, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
     build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes, corrupt_target_frames,
-    corrupt_target_frames_with_boxes,
+    corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
 };
 use folo_world::{WorldActionConfig, WorldOptimizerChoice};
 
@@ -464,6 +464,57 @@ fn temporal_occlusion_prior_is_causal_and_bit_identical_across_x1() {
             );
         }
     }
+
+    // Verify all-`t == 0` (`t_zero_prob = 1.0`) uses the same deterministic `z0 = 0` detached prior
+    // as `t_zero_prob = 0.0` (matching known-action inference, never reusing Gaussian `z0`).
+    let make_clean_obj = |t_zero_prob: f32| {
+        OmniObjective::new(OmniObjectiveConfig {
+            t_zero_prob,
+            context_noise_prob: 0.0,
+            cfg_drop_prob: 0.0,
+            temporal_corrupt_prob: 0.5,
+            temporal_det_weight: 0.5,
+            ..OmniObjectiveConfig::default()
+        })
+        .unwrap()
+    };
+    let (l0, _) = make_clean_obj(0.0)
+        .compute_joint_step(
+            &model,
+            None,
+            &x1_a,
+            &ctx,
+            &act,
+            None,
+            None,
+            Some(&boxes),
+            Some(&boxes),
+            Some(&mem),
+            &mut Rng::seed(888),
+        )
+        .unwrap();
+    let (l1, _) = make_clean_obj(1.0)
+        .compute_joint_step(
+            &model,
+            None,
+            &x1_a,
+            &ctx,
+            &act,
+            None,
+            None,
+            Some(&boxes),
+            Some(&boxes),
+            Some(&mem),
+            &mut Rng::seed(888),
+        )
+        .unwrap();
+    let p0 = l0.temporal_prior.expect("p0");
+    let p1 = l1.temporal_prior.expect("p1");
+    assert_eq!(
+        p0.f3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        p1.f3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        "t_zero_prob=1.0 must emit the same deterministic z0=0 temporal prior as t_zero_prob=0.0"
+    );
 }
 
 #[test]
@@ -666,4 +717,84 @@ fn default_eps_free_rpiou_rescues_small_boxes_and_trainer_clamps_gate_gamma() {
             vals.iter().copied().fold(f32::NEG_INFINITY, f32::max),
         );
     }
+}
+
+#[test]
+fn corrupt_preserves_uncorrupted_and_latent_space_unbounded() {
+    // Build a batch of 16 samples containing out-of-[-1, 1] values (2.5 and -3.0).
+    let (b, c, h, w) = (16usize, 3usize, 8usize, 8usize);
+    let sample_len = c * h * w;
+    let mut raw = vec![0.0f32; b * sample_len];
+    for bi in 0..b {
+        for i in 0..sample_len {
+            raw[bi * sample_len + i] = if (bi + i).is_multiple_of(2) { 2.5 } else { -3.0 };
+        }
+    }
+    let x = Tensor::from_slice(&raw, [b, c, h, w]).unwrap();
+
+    // 1. Pixel space (`pixel_space = true`, `prob = 0.5`):
+    //    - Some samples receive Gaussian noise (clamped into `[-1, 1]`).
+    //    - Uncorrupted samples retain exact `2.5` / `-3.0` bit-identically (never batch-wide clamped!).
+    let (px_out, px_any) =
+        corrupt_target_frames_with_boxes_in_space(&x, None, 0.5, true, &mut Rng::seed(1234)).unwrap();
+    assert!(px_any);
+    let px_vals = px_out.to_vec::<f32>().unwrap();
+    let mut px_exact_uncorrupted = 0usize;
+    let mut px_clamped_noised = 0usize;
+    for bi in 0..b {
+        let orig = &raw[bi * sample_len..(bi + 1) * sample_len];
+        let got = &px_vals[bi * sample_len..(bi + 1) * sample_len];
+        let exact = orig.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits());
+        if exact {
+            px_exact_uncorrupted += 1;
+        } else if got.iter().all(|&v| (-1.0..=1.0).contains(&v))
+            && got.iter().any(|&v| (v - 1.0).abs() < 1e-6 || (v + 1.0).abs() < 1e-6)
+        {
+            px_clamped_noised += 1;
+        }
+    }
+    assert!(px_exact_uncorrupted > 0, "expected uncorrupted pixel-space samples preserved bit-identically");
+    assert!(px_clamped_noised > 0, "expected Gaussian-noised pixel-space samples in the same batch");
+
+    // 2. Latent space (`pixel_space = false`, `prob = 0.5`):
+    //    - Uncorrupted samples are preserved bit-identically.
+    //    - Noised samples remain unbounded (values outside `[-1, 1]` stay > 1.0 or < -1.0, never clamped).
+    let (lat_out, lat_any) =
+        corrupt_target_frames_with_boxes_in_space(&x, None, 0.5, false, &mut Rng::seed(1234)).unwrap();
+    assert!(lat_any);
+    let lat_vals = lat_out.to_vec::<f32>().unwrap();
+    let mut lat_exact_uncorrupted = 0usize;
+    let mut lat_unbounded_noised = 0usize;
+    for bi in 0..b {
+        let orig = &raw[bi * sample_len..(bi + 1) * sample_len];
+        let got = &lat_vals[bi * sample_len..(bi + 1) * sample_len];
+        let exact = orig.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits());
+        if exact {
+            lat_exact_uncorrupted += 1;
+        } else if got.iter().any(|&v| v > 1.5) && got.iter().any(|&v| v < -1.5) {
+            // Corrupted sample (noise or partial occlusion) retains out-of-[-1, 1] latent magnitudes.
+            let changed_everywhere = orig.iter().zip(got).all(|(a, b)| (a - b).abs() > 1e-7);
+            if changed_everywhere {
+                lat_unbounded_noised += 1;
+            }
+        }
+    }
+    assert!(lat_exact_uncorrupted > 0, "expected uncorrupted latent-space samples preserved bit-identically");
+    assert!(
+        lat_unbounded_noised > 0,
+        "expected Gaussian-noised latent-space samples to remain unbounded (not clamped to [-1, 1])"
+    );
+
+    // 3. Latent space with `prob = 1.0` on a positive tensor (`+2.0`): occlusion fills 0.0 (never -1.0)
+    //    and dimming scales toward 0.0 (positive, never shifted toward -1.0).
+    let pos = Tensor::full([16, c, h, w], 2.0);
+    let (pos_lat, did) =
+        corrupt_target_frames_with_boxes_in_space(&pos, None, 1.0, false, &mut Rng::seed(999)).unwrap();
+    assert!(did);
+    let pos_vals = pos_lat.to_vec::<f32>().unwrap();
+    assert!(pos_vals.contains(&0.0), "latent-space occlusion must fill with 0.0");
+    assert!(
+        pos_vals.iter().all(|&v| v > -0.5),
+        "latent-space occlusion/dimming on +2.0 must never emit -1.0 blackout or -1.0 dim shift"
+    );
 }

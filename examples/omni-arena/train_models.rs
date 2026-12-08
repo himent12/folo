@@ -40,11 +40,12 @@ pub struct ShowdownTrainParams {
     pub device_str: String,
 }
 
-/// Trained Nano models + training wall-clock metadata.
+/// Trained models + training wall-clock metadata.
 pub struct TrainedShowdown {
     pub omni: FoloOmniModel,
     pub world: FlowWorldModel,
     pub vision: Predictor,
+    pub v2_arch: &'static str,
     pub omni_train_s: f64,
     pub omni_steps: u64,
     pub world_train_s: f64,
@@ -323,6 +324,7 @@ pub fn train_all_three(
         omni,
         world,
         vision,
+        v2_arch,
         omni_train_s,
         omni_steps,
         world_train_s,

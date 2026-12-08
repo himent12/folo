@@ -10,7 +10,7 @@ pub mod ops;
 
 use folo_api::OmniModelSummary;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, is_grad_enabled, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
 use folo_gpu::ForwardPlans;
 use folo_nn::Module;
@@ -241,13 +241,16 @@ impl FoloOmniModel {
 
     fn forward_vision_eval_planned(&self, x: &Tensor, pixel_hw: [usize; 2]) -> Result<HeadOutputV2> {
         let [px_h, px_w] = pixel_hw;
-        let o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
-        let has_iou = self.config.iou_head;
+        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let has_iou_head = self.detect_head.has_iou_head;
+        let strides = self.detect_head.strides;
+        let reg_max = self.detect_head.reg_max;
+        let num_classes = self.detect_head.num_classes;
         let dt_tag = match x.dtype() {
             DType::F16 => 1u64,
             _ => 0u64,
         };
-        let plan_key = [o2o as u64, has_iou as u64, dt_tag, px_h as u64, px_w as u64];
+        let plan_key = [eval_o2o as u64, has_iou_head as u64, dt_tag, px_h as u64, px_w as u64];
         let list_ext = |f: &mut dyn FnMut(&Tensor)| {
             each_module_tensor(&self.encoder, f);
             each_module_tensor(&self.neck, f);
@@ -257,7 +260,7 @@ impl FoloOmniModel {
             let pyr = self.encoder.forward(ins[0])?;
             let neck = self.neck.forward(&pyr)?;
             let (head, _) = self.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
-            let mut tensors = Vec::with_capacity(if has_iou { 3 } else { 2 });
+            let mut tensors = Vec::with_capacity(if has_iou_head { 3 } else { 2 });
             tensors.push(head.box_raw);
             tensors.push(head.cls_raw);
             if let Some(iou) = head.iou_raw {
@@ -265,22 +268,21 @@ impl FoloOmniModel {
             }
             Ok(tensors)
         })?;
-        let iou_raw = if has_iou { outs.pop() } else { None };
+        let iou_raw = if has_iou_head { outs.pop() } else { None };
         let (Some(cls_raw), Some(box_raw)) = (outs.pop(), outs.pop()) else {
             return Err(OmniError::Invalid(
                 "FoloOmniModel::forward_vision_eval_planned: missing outputs".into(),
             ));
         };
-        let strides = self.config.detection_strides();
         Ok(HeadOutputV2 {
             box_raw,
             cls_raw,
             iou_raw,
-            mode: if o2o { HeadMode::O2o } else { HeadMode::O2m },
+            mode: if eval_o2o { HeadMode::O2o } else { HeadMode::O2m },
             o2o: None,
             anchors: make_anchors(px_h as u32, px_w as u32, &strides, 0.5),
-            reg_max: self.config.reg_max,
-            num_classes: self.config.num_classes,
+            reg_max,
+            num_classes,
         })
     }
 
@@ -306,10 +308,9 @@ impl FoloOmniModel {
         }
         let _g = no_grad();
         let x = image_to_neg_one_tensor(image, self.device(), self.weight_dtype())?;
-        let head = if prior.is_none() && !x.device().is_cpu() && !is_grad_enabled() {
+        let head = if prior.is_none() && !x.device().is_cpu() {
             let pixel_hw = self.check_vision_input(&x)?;
-            let x_cast = ops::match_dtype(&x, self.weight_dtype())?;
-            self.forward_vision_eval_planned(&x_cast, pixel_hw)?
+            self.forward_vision_eval_planned(&x, pixel_hw)?
         } else {
             self.forward_vision_inner(&x, prior, true)?.0
         };

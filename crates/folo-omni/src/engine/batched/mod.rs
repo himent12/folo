@@ -25,8 +25,9 @@ use crate::model::{FoloOmniModel, FuturePyramid};
 use super::OmniModel;
 use super::helpers::{
     build_action_history, canonical_f32_bits, check_wasm_gpu_readback, checked_shape_bytes,
-    empty_action_history, encode_context_frames, ensure_tight_dense, future_pyramid_pixel_hw, init_memory,
-    prepare_action_batch_tensor, tile_batch, validate_omni_model_codec,
+    empty_action_history, encode_context_frames, encode_prev_n3_from_context, ensure_tight_dense,
+    future_pyramid_pixel_hw, init_memory, make_prev_n3_tag, next_engine_id, prepare_action_batch_tensor,
+    tile_batch, validate_omni_model_codec,
 };
 use super::rollout::OmniRolloutState;
 use super::sampler::sample_next_frame_omni_cached;
@@ -41,6 +42,7 @@ pub use self::state::{BatchedOmniState, BatchedOmniStep};
 /// decoding all `B` branches' anticipatory detections in one batched `decode_future_head_eval` pass
 /// with zero pixel decoding or backbone re-encoding.
 pub struct BatchedOmniRolloutEngine<M: OmniModel> {
+    engine_id: u64,
     model: M,
     sample_cfg: SampleConfig,
     noise_mode: BatchedNoiseMode,
@@ -89,6 +91,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
 
         Ok(Self {
+            engine_id: next_engine_id(),
             model,
             sample_cfg,
             noise_mode: BatchedNoiseMode::Shared,
@@ -98,6 +101,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 memory,
                 last_future: None,
                 prev_n3: None,
+                prev_n3_tag: None,
                 batch_size,
                 step: 0,
                 seed,
@@ -213,21 +217,19 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             self.device,
             "BatchedOmniRolloutEngine::reset_broadcast",
         )?;
-        let omni = self.model.omni_model();
-        let prev_n3 = if omni.object_prior.is_some() && cfg.context_len >= 2 {
-            let c_z = self.model.codec().latent_channels();
-            let c_prev = single_ctx.narrow(1, c_z * (cfg.context_len - 2), c_z)?;
-            let single_n3 = omni.encode_frame_n3(&c_prev)?;
-            Some(tile_batch(&single_n3, b)?)
-        } else {
-            None
+        let prev_n3 = match encode_prev_n3_from_context(&self.model, &single_ctx, self.dtype)? {
+            Some(single_n3) => Some(tile_batch(&single_n3, b)?),
+            None => None,
         };
+        let prev_n3_tag =
+            prev_n3.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &context, self.model.omni_model()));
         self.state = BatchedOmniState {
             context,
             action_history,
             memory,
             last_future: None,
             prev_n3,
+            prev_n3_tag,
             batch_size: b,
             step: 0,
             seed: seed.unwrap_or(self.state.seed),
@@ -242,6 +244,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     pub fn reset_from_rollout_state(&mut self, state: &OmniRolloutState) -> Result<()> {
         self.state = broadcast_rollout_state(
             &self.model,
+            self.engine_id,
             state,
             self.state.batch_size,
             self.device,
@@ -276,20 +279,16 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             self.device,
             "BatchedOmniRolloutEngine::reset_tensor",
         )?;
-        let omni = self.model.omni_model();
-        let prev_n3 = if omni.object_prior.is_some() && cfg.context_len >= 2 {
-            let c_z = self.model.codec().latent_channels();
-            let c_prev = ctx.narrow(1, c_z * (cfg.context_len - 2), c_z)?;
-            Some(ensure_tight_dense(&omni.encode_frame_n3(&c_prev)?)?)
-        } else {
-            None
-        };
+        let prev_n3 = encode_prev_n3_from_context(&self.model, &ctx, self.dtype)?;
+        let prev_n3_tag =
+            prev_n3.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &ctx, self.model.omni_model()));
         self.state = BatchedOmniState {
             context: ctx,
             action_history,
             memory,
             last_future: None,
             prev_n3,
+            prev_n3_tag,
             batch_size: b,
             step: 0,
             seed: seed.unwrap_or(self.state.seed),
@@ -332,21 +331,19 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             self.device,
             "BatchedOmniRolloutEngine::reset_tensor_broadcast",
         )?;
-        let omni = self.model.omni_model();
-        let prev_n3 = if omni.object_prior.is_some() && cfg.context_len >= 2 {
-            let c_z = self.model.codec().latent_channels();
-            let c_prev = ctx.narrow(1, c_z * (cfg.context_len - 2), c_z)?;
-            let single_n3 = omni.encode_frame_n3(&c_prev)?;
-            Some(tile_batch(&single_n3, b)?)
-        } else {
-            None
+        let prev_n3 = match encode_prev_n3_from_context(&self.model, &ctx, self.dtype)? {
+            Some(single_n3) => Some(tile_batch(&single_n3, b)?),
+            None => None,
         };
+        let prev_n3_tag =
+            prev_n3.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &tiled, self.model.omni_model()));
         self.state = BatchedOmniState {
             context: tiled,
             action_history,
             memory,
             last_future: None,
             prev_n3,
+            prev_n3_tag,
             batch_size: b,
             step: 0,
             seed: seed.unwrap_or(self.state.seed),
@@ -364,6 +361,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     pub fn restore_state(&mut self, state: &BatchedOmniState) -> Result<()> {
         self.state = validate_and_clone_batched_state(
             &self.model,
+            self.engine_id,
             state,
             self.state.batch_size,
             self.device,
@@ -412,15 +410,23 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             }),
             None => None,
         };
-        let next_prev_n3 = match &self.state.prev_n3 {
-            Some(p) => Some(ensure_tight_dense(&p.index_select(0, &idx_tensor)?)?),
-            None => None,
+        let omni = self.model.omni_model();
+        let cur_tag = make_prev_n3_tag(self.engine_id, &self.state.context, omni);
+        let next_prev_n3 = if let Some(p) = &self.state.prev_n3
+            && self.state.prev_n3_tag == Some(cur_tag)
+        {
+            Some(ensure_tight_dense(&p.index_select(0, &idx_tensor)?)?)
+        } else {
+            encode_prev_n3_from_context(&self.model, &next_context, self.dtype)?
         };
+        let next_prev_n3_tag =
+            next_prev_n3.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &next_context, omni));
         self.state.context = next_context;
         self.state.action_history = next_action_history;
         self.state.memory = next_memory;
         self.state.last_future = next_future;
         self.state.prev_n3 = next_prev_n3;
+        self.state.prev_n3_tag = next_prev_n3_tag;
         Ok(())
     }
 
@@ -884,9 +890,19 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             } else {
                 None
             };
-            self.state.prev_n3 = if (slot_mask & SLOT_NEXT_PREV_N3) != 0 { iter.next() } else { None };
+            self.state.prev_n3 = if (slot_mask & SLOT_NEXT_PREV_N3) != 0 {
+                let pn3 = iter.next().expect("next prev_n3");
+                Some(if has_prev_n3 { pn3 } else { ensure_tight_dense(&pn3)? })
+            } else {
+                None
+            };
 
             self.state.context = next_context;
+            self.state.prev_n3_tag = self
+                .state
+                .prev_n3
+                .as_ref()
+                .map(|_| make_prev_n3_tag(self.engine_id, &self.state.context, self.model.omni_model()));
             self.state.last_future = future_pyramid.clone();
             self.state.step += 1;
             self.state.philox_counter += 1;

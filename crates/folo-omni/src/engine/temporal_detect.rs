@@ -247,9 +247,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             } else {
                 None
             };
-            let mut candidate_state = self.rollout.build_reset_state(init_ctx, Some(seed))?;
+            let next_prev_n3 = if omni.object_prior.is_some() && context_len >= 2 {
+                Some(ensure_tight_dense(&neck_raw.n3)?)
+            } else {
+                None
+            };
+            let mut candidate_state =
+                self.rollout.build_reset_state_with_prev_n3(init_ctx, Some(seed), next_prev_n3.clone())?;
             let prior_out = self.compute_next_prior(&candidate_state, cached_ctx.as_ref())?;
-            let next_prev_n3 = ensure_tight_dense(&neck_raw.n3)?;
 
             // Keep live memory at `h_0` (do NOT overwrite with the speculative null-action
             // transition memory); stage the speculative null memory for `detect_next(_, None)`.
@@ -260,7 +265,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             *self.rollout.state_mut() = candidate_state;
             self.pending_prior = prior_out.future_pyramid;
             self.pending_null_memory = prior_out.next_memory;
-            self.prev_n3 = Some(next_prev_n3);
+            self.prev_n3 = next_prev_n3;
             self.prev_perception_ctx = cached_ctx;
             self.frame_index = 0;
             self.initialized = true;
@@ -280,12 +285,19 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     /// previous frame into `frame`):
     ///
     /// 1. Encodes `frame` to `[-1, 1]` (or latent via `codec`).
-    /// 2. Runs vision detection fused with `pending_prior` when `use_predictive_fusion` and
+    /// 2. Computes the causal fusion prior and live memory transition:
+    ///    - When `prev_action` is `Some(...)`, runs a deterministic 1-step `t = 0, z0 = 0` dynamics
+    ///      evaluation conditioned on `prev_action` (matching `OmniObjective`'s `TemporalOcclusionTraining`
+    ///      causal prior distribution, distinct from speculative `SampleConfig` ODE sampling) to produce
+    ///      the action-conditioned [`FuturePyramid`] prior and exact live `SpatialMemoryCell` update.
+    ///    - When `prev_action` is `None`, reuses the speculative `SampleConfig`-sampled null-action
+    ///      `pending_prior` and `pending_null_memory` computed on the preceding frame.
+    /// 3. Runs vision detection fused with the active prior when `use_predictive_fusion` and
     ///    `predictive_gate` are enabled (always using eval/inference head semantics).
-    /// 3. Advances the rolling context & action history with the REAL observed frame & `prev_action`.
-    /// 4. Runs one fast dynamics prior step (`emit_future = true`), reusing the already-computed
-    ///    current-frame features to produce `next_prior`, `anticipated_detections`, `reward`, and
-    ///    `done_prob`.
+    /// 4. Advances the rolling context & action history with the REAL observed frame & `prev_action`.
+    /// 5. Runs one speculative `SampleConfig` null-action dynamics prior step (`emit_future = true`),
+    ///    reusing the already-computed current-frame features to produce `next_prior`,
+    ///    `anticipated_detections`, `reward`, and `done_prob`.
     pub fn detect_next(
         &mut self,
         frame: &Image,
@@ -429,12 +441,17 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 ensure_tight_dense(&frame_latent)?
             };
 
+            let state_prev_n3 =
+                if omni.object_prior.is_some() && context_len >= 2 { self.prev_n3.clone() } else { None };
+            let state_prev_n3_tag =
+                state_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&next_context));
             let mut candidate_state = OmniRolloutState {
                 context: next_context,
                 action_history: next_action_history,
                 memory: next_live_memory,
                 last_future: None,
-                prev_n3: self.prev_n3.clone(),
+                prev_n3: state_prev_n3,
+                prev_n3_tag: state_prev_n3_tag,
                 step: prev_state.step + 1,
                 seed: prev_state.seed,
                 philox_counter: prev_state.philox_counter,
@@ -444,7 +461,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             //    from `(next_context, h_t)` reusing `cached_ctx`, keeping `candidate_state.memory`
             //    at `h_t` (zero double-ingestion of `f_t`).
             let prior_out = self.compute_next_prior(&candidate_state, cached_ctx.as_ref())?;
-            let next_prev_n3 = ensure_tight_dense(&neck_raw.n3)?;
+            let next_prev_n3 = if omni.object_prior.is_some() && context_len >= 2 {
+                Some(ensure_tight_dense(&neck_raw.n3)?)
+            } else {
+                None
+            };
 
             candidate_state.last_future = prior_out.future_pyramid.clone();
             candidate_state.philox_counter += 1;
@@ -453,7 +474,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             *self.rollout.state_mut() = candidate_state;
             self.pending_prior = prior_out.future_pyramid;
             self.pending_null_memory = prior_out.next_memory;
-            self.prev_n3 = Some(next_prev_n3);
+            self.prev_n3 = next_prev_n3;
             self.prev_perception_ctx = cached_ctx;
             self.frame_index += 1;
 

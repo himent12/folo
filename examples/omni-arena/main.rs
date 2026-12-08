@@ -19,7 +19,7 @@ mod mpc_eval;
 mod train_models;
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use folo_api::OmniEvalReport;
 use folo_bench::omni::{OmniBenchConfig, evaluate_omni_entry};
@@ -258,17 +258,23 @@ fn print_env_summary(rep: &EnvShowdownReport) {
     println!("\n### Axis 1 — Clean Single-Frame Detection");
     println!("| Model | mAP@0.50 | mAP@0.50:0.95 | Precision | Recall | F1 | Latency (ms) |");
     println!("|---|---:|---:|---:|---:|---:|---:|");
-    for r in [&rep.omni_fusion_on, &rep.standalone_vision, &rep.standalone_world] {
-        println!(
-            "| {:<24} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.2} |",
-            r.entry_name,
-            r.detection.map50,
-            r.detection.map50_95,
-            r.detection.precision,
-            r.detection.recall,
-            r.detection.f1,
-            r.speed.detect_ms
-        );
+    for (r, supports_det) in
+        [(&rep.omni_fusion_on, true), (&rep.standalone_vision, true), (&rep.standalone_world, false)]
+    {
+        if supports_det {
+            println!(
+                "| {:<24} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.2} |",
+                r.entry_name,
+                r.detection.map50,
+                r.detection.map50_95,
+                r.detection.precision,
+                r.detection.recall,
+                r.detection.f1,
+                r.speed.detect_ms
+            );
+        } else {
+            println!("| {:<24} | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |", r.entry_name);
+        }
     }
 
     // Axis 2: Temporal Stress & Occlusion Recovery
@@ -292,7 +298,13 @@ fn print_env_summary(rep: &EnvShowdownReport) {
     println!("\n### Axis 3 — Anticipatory Future Detection (FuturePyramid, Zero Pixel Re-encode)");
     println!("| Model | h=1 mAP@0.50 | h=2 mAP@0.50 | h=4 mAP@0.50 | h=8 mAP@0.50 | h=16 mAP@0.50 |");
     println!("|---|---:|---:|---:|---:|---:|");
-    for r in [&rep.omni_fusion_on, &rep.standalone_vision, &rep.standalone_world] {
+    for (r, supports_forecast) in
+        [(&rep.omni_fusion_on, true), (&rep.standalone_vision, false), (&rep.standalone_world, false)]
+    {
+        if !supports_forecast {
+            println!("| {:<24} | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |", r.entry_name);
+            continue;
+        }
         let map_at = |h: u32| -> String {
             r.forecast
                 .iter()
@@ -313,11 +325,12 @@ fn print_env_summary(rep: &EnvShowdownReport) {
     // Axis 4 & 5: World Rollout Fidelity, Entity Persistence & Counterfactual ACS
     println!("\n### Axes 4 & 5 — World Rollout Fidelity, Entity Persistence, Counterfactual ACS & Speed");
     println!(
-        "| Model | PSNR@1 | PSNR@H | SSIM@1 | SSIM@H | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Done-F1 | Pix-ACS | Obj-ACS | FPS |"
+        "| Model | PSNR@1 | PSNR@1..H (mean) | SSIM@1 | SSIM@1..H (mean) | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Done-F1 | Pix-ACS | Obj-ACS | FPS |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
-    for r in [&rep.omni_fusion_on, &rep.standalone_world] {
+    for (r, supports_obj_acs) in [(&rep.omni_fusion_on, true), (&rep.standalone_world, false)] {
         let w = &r.world;
+        let obj_acs = if supports_obj_acs { fmt_opt(w.object_acs_accuracy, 3) } else { "— (n/a)".into() };
         println!(
             "| {:<24} | {} | {} | {:.4} | {:.4} | {} | {} | {} | {} | {} | {} | {} | {:.1} |",
             r.entry_name,
@@ -331,7 +344,7 @@ fn print_env_summary(rep: &EnvShowdownReport) {
             fmt_opt(w.reward_mae, 4),
             fmt_opt(w.done_f1, 4),
             fmt_opt(w.acs_accuracy, 3),
-            fmt_opt(w.object_acs_accuracy, 3),
+            obj_acs,
             r.speed.rollout_fps
         );
     }
@@ -354,23 +367,22 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
         env_entity_classes(env_name).expect("supported env").iter().map(|s| (*s).to_string()).collect();
     let context_len = 4usize;
 
-    let env_root = scratch_root.join(format!("omni_arena_{env_name}"));
+    let env_root = create_unique_dir(scratch_root, &format!("omni_arena_{env_name}"));
     let world_dir = env_root.join("world_ds");
     let yolo_dir = env_root.join("yolo_ds");
-    if env_root.exists() {
-        let _ = std::fs::remove_dir_all(&env_root);
-    }
 
     // 1. Synthesize deterministic box-annotated world dataset + export exact same frames to YOLO.
-    let synth_episodes = args.train_episodes + (args.train_episodes / 10).max(10);
+    let val_episodes = (args.train_episodes / 10).max(10);
+    let synth_episodes = args.train_episodes + val_episodes;
+    let val_fraction = (val_episodes as f64 / synth_episodes as f64) as f32;
     println!(
-        "\n[Data] Synthesizing {env_name} {}x{} ({synth_episodes} episodes, {} steps, include_boxes=true)...",
-        args.size, args.size, args.episode_steps
+        "\n[Data] Synthesizing {env_name} {}x{} ({} train + {val_episodes} val = {synth_episodes} episodes, {} steps, include_boxes=true)...",
+        args.size, args.size, args.train_episodes, args.episode_steps
     );
     let synth_cfg = WorldSynthConfig {
         environment: env_name.into(),
         episodes: synth_episodes,
-        val_fraction: 0.10,
+        val_fraction,
         resolution: [args.size, args.size],
         fps: 15.0,
         max_steps: args.episode_steps,
@@ -466,8 +478,9 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
     .expect("StandaloneWorldEntry");
     let standalone_world = evaluate_omni_entry(&bench_cfg, &mut entry_world).expect("eval world");
 
-    println!("[Eval 4/4] Evaluating Standalone FoloV2Model...");
-    let mut entry_vision = StandaloneVisionEntry::new("folo2-n (vision)", trained.vision);
+    println!("[Eval 4/4] Evaluating Standalone FoloV2Model ({})...", trained.v2_arch);
+    let mut entry_vision =
+        StandaloneVisionEntry::new(format!("{} (vision)", trained.v2_arch), trained.vision);
     let standalone_vision = evaluate_omni_entry(&bench_cfg, &mut entry_vision).expect("eval vision");
 
     // 4. Axis 6 — Closed-loop MPC showdown (OmniPlanner vs WorldPlanner vs Random)
@@ -508,7 +521,7 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
         env_name: env_name.into(),
         scale: args.scale.as_str().into(),
         resolution: [args.size, args.size],
-        train_episodes: args.train_episodes,
+        train_episodes: written.episodes[0],
         test_episodes: args.test_episodes,
         horizon: args.horizon,
         omni_steps: trained.omni_steps,
@@ -527,16 +540,39 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
     report
 }
 
-fn resolve_scratch_dir(explicit: Option<&PathBuf>) -> PathBuf {
-    if let Some(p) = explicit {
-        return p.clone();
+fn create_unique_dir(parent: &Path, prefix: &str) -> PathBuf {
+    std::fs::create_dir_all(parent).expect("create parent scratch dir");
+    let pid = std::process::id();
+    let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    for attempt in 0u32..10_000 {
+        let name = if attempt == 0 {
+            format!("{prefix}_{pid}_{unix_ms}")
+        } else {
+            format!("{prefix}_{pid}_{unix_ms}_{attempt}")
+        };
+        let candidate = parent.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("failed to create work dir {}: {e}", candidate.display()),
+        }
     }
-    if let Ok(tmp) = std::env::var("FOLO_TEST_TMP")
+    panic!("failed to allocate unique work dir under {}", parent.display());
+}
+
+fn resolve_scratch_dir(explicit: Option<&PathBuf>) -> (PathBuf, bool) {
+    if let Some(p) = explicit {
+        std::fs::create_dir_all(p).expect("create explicit work dir");
+        return (p.clone(), false);
+    }
+    let base = if let Ok(tmp) = std::env::var("FOLO_TEST_TMP")
         && !tmp.trim().is_empty()
     {
-        return PathBuf::from(tmp).join(format!("folo-omni-arena-{}", std::process::id()));
-    }
-    std::env::temp_dir().join(format!("folo-omni-arena-{}", std::process::id()))
+        PathBuf::from(tmp)
+    } else {
+        std::env::temp_dir()
+    };
+    (create_unique_dir(&base, "folo-omni-arena"), true)
 }
 
 fn main() {
@@ -550,8 +586,7 @@ fn main() {
         folo_gpu::init().expect("init GPU")
     };
 
-    let scratch = resolve_scratch_dir(args.work_dir.as_ref());
-    std::fs::create_dir_all(&scratch).expect("create scratch dir");
+    let (scratch, owns_scratch_root) = resolve_scratch_dir(args.work_dir.as_ref());
 
     let mut reports = Vec::with_capacity(args.envs.len());
     for env_name in &args.envs {
@@ -567,7 +602,7 @@ fn main() {
         println!("\nSaved full JSON report to {}", out_path.display());
     }
 
-    if !args.keep_work_dir && args.work_dir.is_none() {
+    if !args.keep_work_dir && owns_scratch_root {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

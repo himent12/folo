@@ -1,8 +1,12 @@
 //! Shared tensor, action-history, codec, and state validation helpers for `folo-omni` engines.
 
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use folo_core::{DType, Device, Tensor, TensorId, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::Action;
+use folo_nn::Module;
 use folo_world::{WorldActionConfig, image_to_neg_one_tensor, images_to_context_tensor};
 
 use crate::error::{OmniError, Result};
@@ -37,12 +41,170 @@ pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
     let tight =
         t.is_contiguous() && t.layout().offset() == 0 && t.with_view(|v| v.storage.len()) == t.numel();
     if tight {
-        return Ok(t.detach());
+        return Ok(if t.requires_grad() { t.detach() } else { t.clone() });
     }
     let _ng = no_grad();
     let dst = Tensor::zeros_like(t)?;
     dst.copy_from(t)?;
     Ok(dst)
+}
+
+/// Provenance tag validating that a cached `prev_n3` tensor matches the originating engine
+/// instance, the exact `context` tensor identity & storage version, and the live perception
+/// (`encoder` + `neck`) parameter versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrevN3Tag {
+    pub(crate) engine_id: u64,
+    pub(crate) context_id: TensorId,
+    pub(crate) context_version: u64,
+    pub(crate) weights_sig: u64,
+}
+
+/// Allocate a unique monotonic engine instance ID for `prev_n3` provenance tracking.
+pub(crate) fn next_engine_id() -> u64 {
+    static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+}
+
+impl Hasher for Fnv1a64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
+fn hash_module_tensors(m: &dyn Module, h: &mut Fnv1a64) {
+    m.visit_tensors(&mut |_, t, _| {
+        t.id().hash(h);
+        t.storage_version().hash(h);
+    });
+    m.visit_children(&mut |_, child| hash_module_tensors(child, h));
+}
+
+/// Deterministic 64-bit signature of the perception `encoder` + `neck` tensor identities and
+/// storage mutation versions, invalidating cached `prev_n3` whenever weights change.
+pub(crate) fn perception_weights_sig(omni: &FoloOmniModel) -> u64 {
+    let mut h = Fnv1a64::new();
+    hash_module_tensors(&omni.encoder, &mut h);
+    hash_module_tensors(&omni.neck, &mut h);
+    h.finish()
+}
+
+/// Build a [`PrevN3Tag`] binding `prev_n3` to `(engine_id, context, omni.encoder + omni.neck)`.
+pub(crate) fn make_prev_n3_tag(engine_id: u64, context: &Tensor, omni: &FoloOmniModel) -> PrevN3Tag {
+    PrevN3Tag {
+        engine_id,
+        context_id: context.id(),
+        context_version: context.storage_version(),
+        weights_sig: perception_weights_sig(omni),
+    }
+}
+
+/// Validate an optional cached `prev_n3` tensor against model shape, device, dtype, and
+/// `object_prior.is_some() && context_len >= 2`.
+pub(crate) fn validate_prev_n3(
+    omni: &FoloOmniModel,
+    prev_n3: &Option<Tensor>,
+    expected_b: usize,
+    latent_hw: [usize; 2],
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<()> {
+    let enabled = omni.object_prior.is_some() && omni.config().context_len >= 2;
+    match (enabled, prev_n3) {
+        (_, None) => Ok(()),
+        (false, Some(p)) => Err(OmniError::Invalid(format!(
+            "{caller}: unexpected prev_n3 {:?} when object_prior is disabled or context_len < 2",
+            p.dims()
+        ))),
+        (true, Some(p)) => {
+            let [h, w] = latent_hw;
+            let exp_dims = [expected_b, omni.config().scale.spec().neck[0], h / 8, w / 8];
+            if p.dims() != exp_dims || p.device() != device || p.dtype() != dtype {
+                return Err(OmniError::Invalid(format!(
+                    "{caller}: invalid prev_n3 ({:?}, {:?}, {}), expected ({exp_dims:?}, {:?}, {})",
+                    p.dims(),
+                    p.device(),
+                    p.dtype(),
+                    device,
+                    dtype,
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Compute tight, dense `prev_n3 = n3(c_prev)` from `context` (`[B, C_z * L, H_op, W_op]`) inside
+/// `no_grad()` + `with_autocast(false, ...)` when `object_prior.is_some() && context_len >= 2`.
+pub(crate) fn encode_prev_n3_from_context<M: OmniModel + ?Sized>(
+    model: &M,
+    context: &Tensor,
+    dtype: DType,
+) -> Result<Option<Tensor>> {
+    let omni = model.omni_model();
+    let l = omni.config().context_len;
+    if omni.object_prior.is_none() || l < 2 {
+        return Ok(None);
+    }
+    let c_z = model.codec().latent_channels();
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Option<Tensor>> {
+        let c_prev = context.narrow(1, c_z * (l - 2), c_z)?;
+        let mut n3 = omni.encode_frame_n3(&c_prev)?;
+        if n3.dtype() != dtype {
+            n3 = n3.to_dtype(dtype)?;
+        }
+        Ok(Some(ensure_tight_dense(&n3)?))
+    })
+}
+
+/// Reuse `src_prev_n3` in O(1) when its provenance tag matches `(engine_id, src_context, weights)`
+/// and it passes [`validate_prev_n3`]; otherwise recompute it cleanly from `dst_context`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_restored_prev_n3<M: OmniModel + ?Sized>(
+    model: &M,
+    engine_id: u64,
+    src_context: &Tensor,
+    dst_context: &Tensor,
+    src_prev_n3: &Option<Tensor>,
+    src_tag: Option<PrevN3Tag>,
+    expected_b: usize,
+    latent_hw: [usize; 2],
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<(Option<Tensor>, Option<PrevN3Tag>)> {
+    let omni = model.omni_model();
+    let expected_tag = make_prev_n3_tag(engine_id, src_context, omni);
+    let prev_n3 = if let Some(p) = src_prev_n3
+        && src_tag == Some(expected_tag)
+        && validate_prev_n3(omni, src_prev_n3, expected_b, latent_hw, device, dtype, caller).is_ok()
+    {
+        Some(ensure_tight_dense(p)?)
+    } else {
+        encode_prev_n3_from_context(model, dst_context, dtype)?
+    };
+    let tag = prev_n3.as_ref().map(|_| make_prev_n3_tag(engine_id, dst_context, omni));
+    Ok((prev_n3, tag))
 }
 
 /// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`.

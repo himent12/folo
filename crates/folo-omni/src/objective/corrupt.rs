@@ -15,23 +15,43 @@ pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(T
     corrupt_target_frames_with_boxes(x1, None, prob, rng)
 }
 
-/// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`, `[-1, 1]` pixels
-/// or latents) with probability `prob` per sample, optionally targeting ground-truth entity `boxes`
-/// with blackout occlusion patches so [`crate::PredictiveFusionGate`] learns true object permanence.
+/// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`, `[-1, 1]` pixels)
+/// with probability `prob` per sample, optionally targeting ground-truth entity `boxes` with blackout
+/// occlusion patches so [`crate::PredictiveFusionGate`] learns true object permanence.
 ///
-/// Each corrupted sample deterministically receives one of three degradations:
-/// 1. **Occlusion blackout**: entity-targeted blackout patches (when `boxes` is provided) plus 1–3
-///    random blackout rectangles, or occasional full-frame blackout, filled with true black (`-1.0`
-///    in `[-1, 1]` pixel space, or `0.0` in 15% of samples for latent/gray-blackout generalization).
-/// 2. **Gaussian sensor noise**: additive zero-mean Gaussian noise with `sigma in [0.15, 0.40]`.
-/// 3. **Low-light contrast dimming**: brightness/contrast attenuation with `scale in [0.15, 0.45]`.
-///
-/// Runs cleanly on both CPU and GPU without mutating `x1`. When `prob == 0.0`, returns
-/// `(x1.clone(), false)` with zero tensor ops or RNG draws.
+/// Equivalent to [`corrupt_target_frames_with_boxes_in_space`] with `pixel_space = true`.
 pub fn corrupt_target_frames_with_boxes(
     x1: &Tensor,
     boxes: Option<&[Vec<FrameBox>]>,
     prob: f32,
+    rng: &mut Rng,
+) -> Result<(Tensor, bool)> {
+    corrupt_target_frames_with_boxes_in_space(x1, boxes, prob, true, rng)
+}
+
+/// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`, `[-1, 1]` pixels
+/// when `pixel_space == true` or unbounded VAE latents when `pixel_space == false`) with probability
+/// `prob` per sample, optionally targeting ground-truth entity `boxes` with blackout occlusion
+/// patches so [`crate::PredictiveFusionGate`] learns true object permanence.
+///
+/// Each corrupted sample deterministically receives one of three degradations:
+/// 1. **Occlusion blackout**: entity-targeted blackout patches (when `boxes` is provided) plus 1–3
+///    random blackout rectangles, or occasional full-frame blackout, filled with true black (`-1.0`
+///    in `[-1, 1]` pixel space, or `0.0` in 25% of pixel-space samples for gray-blackout
+///    generalization; always `0.0` in VAE latent space).
+/// 2. **Gaussian sensor noise**: additive zero-mean Gaussian noise with `sigma in [0.15, 0.40]`.
+///    Clamping to `[-1.0, 1.0]` is applied only in `pixel_space` and only to samples that received
+///    Gaussian noise, preserving uncorrupted samples and unbounded VAE latents bit-identically.
+/// 3. **Low-light contrast dimming**: brightness/contrast attenuation with `scale in [0.15, 0.45]`
+///    (toward `-1.0` in `pixel_space`, or toward `0.0` in VAE latent space).
+///
+/// Runs cleanly on both CPU and GPU without mutating `x1`. When `prob == 0.0`, returns
+/// `(x1.clone(), false)` with zero tensor ops or RNG draws.
+pub fn corrupt_target_frames_with_boxes_in_space(
+    x1: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    prob: f32,
+    pixel_space: bool,
     rng: &mut Rng,
 ) -> Result<(Tensor, bool)> {
     let (b, c, h, w) = x1.dims4().map_err(|_| {
@@ -77,7 +97,7 @@ pub fn corrupt_target_frames_with_boxes(
         // strongly, while keeping noise (25%) and low-light dimming (25%) well represented.
         match rng.next_u64() % 4 {
             0 | 1 => {
-                let fill_val = if rng.next_f32() < 0.75 { -1.0f32 } else { 0.0f32 };
+                let fill_val = if pixel_space && rng.next_f32() < 0.75 { -1.0f32 } else { 0.0f32 };
                 let mut rects = Vec::new();
 
                 if rng.next_f32() < 0.15 {
@@ -133,10 +153,12 @@ pub fn corrupt_target_frames_with_boxes(
                 any_noise = true;
             }
             _ => {
-                // Low-light contrast dimming: (x + 1.0) * scale - 1.0 == x * scale - (1.0 - scale).
+                // Low-light contrast dimming:
+                // - Pixel space `[-1, 1]`: `(x + 1.0) * scale - 1.0 == x * scale - (1.0 - scale)`.
+                // - Latent space (zero-centered, unbounded): `x * scale` with zero shift.
                 let scale = rng.uniform(0.15, 0.45);
                 dim_scales[bi] = scale;
-                dim_shifts[bi] = -(1.0 - scale);
+                dim_shifts[bi] = if pixel_space { -(1.0 - scale) } else { 0.0 };
                 any_dim = true;
             }
         }
@@ -161,7 +183,18 @@ pub fn corrupt_target_frames_with_boxes(
         if any_noise {
             let std_t = to_device_f32(&noise_stds, [b, 1, 1, 1], device)?;
             let eps = Tensor::randn_on([b, c, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-            y = y.add(&eps.mul(&std_t)?)?.clamp(-1.0, 1.0)?;
+            let y_noised = y.add(&eps.mul(&std_t)?)?;
+            y = if pixel_space {
+                let noised_mask: Vec<f32> =
+                    noise_stds.iter().map(|&s| if s > 0.0 { 1.0 } else { 0.0 }).collect();
+                let keep_mask: Vec<f32> =
+                    noise_stds.iter().map(|&s| if s > 0.0 { 0.0 } else { 1.0 }).collect();
+                let nm_t = to_device_f32(&noised_mask, [b, 1, 1, 1], device)?;
+                let km_t = to_device_f32(&keep_mask, [b, 1, 1, 1], device)?;
+                y_noised.clamp(-1.0, 1.0)?.mul(&nm_t)?.add(&y.mul(&km_t)?)?
+            } else {
+                y_noised
+            };
         }
 
         if any_occ {

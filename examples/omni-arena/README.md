@@ -109,7 +109,7 @@ Model parameter counts (`64×64`, `context=4`, `discrete=9`, `4` classes, `rewar
 |---|---:|---:|---:|---:|---:|---:|
 | **`folo-omni-n` (fusion=ON)** | **0.9922** | **0.9699** | **0.9996** | **0.9862** | **0.9929** | **1.39** |
 | `folo2-n` (vision) | 0.9887 | 0.9637 | 0.9979 | 0.9833 | 0.9905 | 2.40 |
-| `folo-world-n` (world) | 0.0000 | 0.0000 | 0.0000 | 0.0000 | 0.0000 | — |
+| `folo-world-n` (world) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axis 2 — Temporal Stress & Occlusion Recovery (Severity 3)
 
@@ -128,14 +128,14 @@ Model parameter counts (`64×64`, `context=4`, `discrete=9`, `4` classes, `rewar
 | Model | `h=1` | `h=2` | `h=4` | `h=8` | `h=16` |
 |---|---:|---:|---:|---:|---:|
 | **`folo-omni-n`** | **0.9922** | **0.9796** | **0.9419** | **0.6948** | **0.4523** |
-| `folo2-n` / `folo-world-n` | 0.0000 | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+| `folo2-n` / `folo-world-n` | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axes 4 & 5 — World Rollout Fidelity, Entity Persistence & Counterfactual ACS
 
-| Model | PSNR@1 | PSNR@16 | SSIM@1 | SSIM@16 | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Pix-ACS | Obj-ACS | FPS |
+| Model | PSNR@1 | PSNR@1..16 (mean) | SSIM@1 | SSIM@1..16 (mean) | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Pix-ACS | Obj-ACS | FPS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`folo-omni-n`** | **40.23** | **24.96** | **0.9932** | 0.8855 | **+7.17** | **0.9663** | 0.0255 | **0.0294** | **1.000** | **1.000** | 164.1 |
-| `folo-world-n` | 39.31 | 24.84 | 0.9924 | **0.8873** | +7.04 | 0.9653 | **0.0252** | 0.0361 | **1.000** | 0.000 | 212.8 |
+| `folo-world-n` | 39.31 | 24.84 | 0.9924 | **0.8873** | +7.04 | 0.9653 | **0.0252** | 0.0361 | **1.000** | — (n/a) | 212.8 |
 
 #### Axis 6 — Closed-Loop MPC Control (`16` episodes × `48` steps, `CEM H=6`)
 
@@ -155,7 +155,7 @@ Model parameter counts (`64×64`, `context=4`, `discrete=9`, `4` classes, `rewar
 |---|---:|---:|---:|---:|---:|---:|
 | **`folo-omni-n` (fusion=ON)** | 0.9054 | **0.7139** | 0.9839 | 0.8969 | 0.9372 | 1.69 |
 | `folo2-n` (vision) | **0.9430** | 0.6022 | **0.9928** | **0.9401** | **0.9650** | **1.41** |
-| `folo-world-n` (world) | 0.0000 | 0.0000 | 0.0000 | 0.0000 | 0.0000 | — |
+| `folo-world-n` (world) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axis 2 — Temporal Stress (Severity 3)
 
@@ -173,14 +173,14 @@ Model parameter counts (`64×64`, `context=4`, `discrete=9`, `4` classes, `rewar
 | Model | `h=1` | `h=2` | `h=4` | `h=8` | `h=16` |
 |---|---:|---:|---:|---:|---:|
 | **`folo-omni-n`** | **0.9218** | **0.9097** | **0.9229** | **0.6249** | **0.6721** |
-| `folo2-n` / `folo-world-n` | 0.0000 | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+| `folo2-n` / `folo-world-n` | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axes 4 & 5 — World Rollout Fidelity, Entity Persistence & Counterfactual ACS
 
-| Model | PSNR@1 | PSNR@16 | SSIM@1 | SSIM@16 | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Pix-ACS | Obj-ACS | FPS |
+| Model | PSNR@1 | PSNR@1..16 (mean) | SSIM@1 | SSIM@1..16 (mean) | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Pix-ACS | Obj-ACS | FPS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`folo-omni-n`** | **49.98** | **34.91** | **0.9985** | **0.9741** | **+14.70** | **0.9978** | **0.0009** | **0.0292** | **1.000** | **1.000** | 154.0 |
-| `folo-world-n` | 27.33 | 21.92 | 0.9512 | 0.8616 | +1.71 | 0.9565 | 0.0029 | 0.7155 | **1.000** | 0.000 | 205.1 |
+| `folo-world-n` | 27.33 | 21.92 | 0.9512 | 0.8616 | +1.71 | 0.9565 | 0.0029 | 0.7155 | **1.000** | — (n/a) | 205.1 |
 
 #### Axis 6 — Closed-Loop MPC Control (`16` episodes × `48` steps, `BeamSearch H=6, W=5`)
 
