@@ -159,10 +159,12 @@ pub struct OmniObjectiveConfig {
     /// Smooth feathering radius in pixels passed to [`folo_data::world::render_object_mask`].
     #[serde(default = "default_obj_mask_feather_px")]
     pub obj_mask_feather_px: f32,
-    /// Weight multiplying the low-`t`-weighted `(1 - t)` JEPA future feature pyramid Smooth-L1 loss.
+    /// Weight multiplying the calibrated JEPA future feature pyramid Smooth-L1 loss (per-sample
+    /// weighted by `(1 - t).max(0.5)` across low-`t` main rows and causal high-`t` rows).
     #[serde(default = "default_future_feat_weight")]
     pub future_feat_weight: f32,
-    /// Weight multiplying the low-`t`-weighted `(1 - t)` direct future detection loss on `decode_future_head`.
+    /// Weight multiplying the calibrated direct future detection loss on `decode_future_head`
+    /// (full-batch detection loss scaled by the batch mean `mean((1 - t).max(0.5))`).
     #[serde(default = "default_future_det_weight")]
     pub future_det_weight: f32,
     /// Probability in `[0.0, 1.0]` of corrupting target frames `x1` during `TemporalOcclusionTraining`.

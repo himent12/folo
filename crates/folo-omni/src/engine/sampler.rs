@@ -491,8 +491,7 @@ mod tests {
             let got_t = match (cfg.solver, got.1) {
                 (_, EvalStage::First) => t0,
                 (OdeSolver::Midpoint, EvalStage::Second) => 0.5 * (t0 + t1),
-                (OdeSolver::Heun, EvalStage::Second) => t1,
-                (OdeSolver::Euler, EvalStage::Second) => unreachable!(),
+                (OdeSolver::Euler | OdeSolver::Heun, EvalStage::Second) => unreachable!(),
             };
             assert!(
                 got_t <= FUTURE_PYRAMID_MAX_T + FUTURE_PYRAMID_T_EPS,
