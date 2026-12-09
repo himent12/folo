@@ -578,7 +578,9 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             let engine_device = self.device;
             let engine_dtype = self.dtype;
             let emit_future = true;
-            let has_prev_n3 = self.state.prev_n3.is_some();
+            let prev_n3_valid = self.state.prev_n3.is_some()
+                && self.state.prev_n3_tag == Some(self.make_prev_n3_tag(&self.state.context));
+            let has_prev_n3 = prev_n3_valid;
             let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
             let plan_key = [
                 cfg.solver.plan_tag(),
@@ -635,7 +637,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             } else {
                 None
             };
-            let prev_n3_idx = if let Some(ref pn3) = self.state.prev_n3 {
+            let prev_n3_idx = if prev_n3_valid && let Some(ref pn3) = self.state.prev_n3 {
                 let idx = active_inputs.len();
                 active_inputs.push(pn3);
                 Some(idx)

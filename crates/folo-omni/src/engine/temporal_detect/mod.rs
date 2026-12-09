@@ -26,11 +26,20 @@ use crate::model::{FuturePyramid, OmniPerceptionContext, PreparedObjectPrior};
 
 use super::OmniModel;
 use super::helpers::{
-    check_wasm_gpu_readback, done_prob_from_logits, encode_single_frame, ensure_tight_dense,
-    future_pyramid_pixel_hw,
+    PreparedPriorTag, PrevN3Tag, check_wasm_gpu_readback, done_prob_from_logits, encode_single_frame,
+    ensure_tight_dense, future_pyramid_pixel_hw, make_prepared_prior_tag,
 };
 use super::rollout::{OmniRolloutEngine, OmniRolloutState};
 use super::sampler::sample_next_frame_omni_prepared;
+
+/// Whether the 1-step velocity-skipping prior shortcut (`predict_prior_and_reward_only`) matches
+/// [`sample_next_frame_omni_prepared`] bit-for-bit: only when `num_steps == 1`, CFG is disabled,
+/// and the solver's final conditioned evaluation happens at `(z0, t = 0)` (`Euler` or `Heun`, NOT
+/// `Midpoint` whose `is_last_step` evaluation occurs at `(x_mid, t = 0.5)`).
+#[inline]
+pub(super) fn can_use_one_step_prior_shortcut(cfg: &SampleConfig) -> bool {
+    cfg.num_steps == 1 && !cfg.uses_cfg() && matches!(cfg.solver, OdeSolver::Euler | OdeSolver::Heun)
+}
 
 /// Output of one streaming frame processed by [`TemporalDetectEngine::reset`] or
 /// [`TemporalDetectEngine::detect_next`].
@@ -93,7 +102,9 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) pending_prior: Option<FuturePyramid>,
     pub(super) pending_null_memory: Option<Tensor>,
     pub(super) prev_n3: Option<Tensor>,
+    pub(super) prev_n3_tag: Option<PrevN3Tag>,
     pub(super) prev_prepared_prior: Option<PreparedObjectPrior>,
+    pub(super) prev_prepared_prior_tag: Option<PreparedPriorTag>,
     pub(super) initialized: bool,
     pub(super) frame_index: u64,
 }
@@ -134,7 +145,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             pending_prior: None,
             pending_null_memory: None,
             prev_n3: None,
+            prev_n3_tag: None,
             prev_prepared_prior: None,
+            prev_prepared_prior_tag: None,
             initialized: false,
             frame_index: 0,
         })
@@ -345,7 +358,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             *self.rollout.state_mut() = candidate_state;
             self.pending_prior = prior_out.future_pyramid;
             self.pending_null_memory = prior_out.next_memory;
+            self.prev_n3_tag =
+                next_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&self.rollout.state().context));
             self.prev_n3 = next_prev_n3;
+            self.prev_prepared_prior_tag = stored_prior
+                .as_ref()
+                .map(|_| make_prepared_prior_tag(&self.rollout.state().context, self.rollout.omni_model()));
             self.prev_prepared_prior = stored_prior;
             self.frame_index = 0;
             self.initialized = true;
@@ -446,39 +464,47 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             let want_fusion = self.use_predictive_fusion && omni.predictive_gate.is_some();
+            let has_memory = prev_state.memory.is_some();
             let (action_prior, next_live_memory) = if let Some(act_t) = prev_action_tensor {
                 let full_prev_action = if use_history { &next_action_history } else { act_t };
-                let need_mem = prev_state.memory.is_some();
-                if want_fusion || need_mem {
+                if want_fusion || has_memory {
+                    let prev_pp = self.resolve_prev_prepared_prior(&prev_state.context)?;
                     self.advance_action_transition(
                         &prev_state.context,
                         full_prev_action,
                         prev_state.memory.as_ref(),
-                        self.prev_prepared_prior.as_ref(),
+                        prev_pp.as_ref(),
                         want_fusion,
                     )?
                 } else {
                     (None, None)
                 }
-            } else if prev_state.memory.is_some() {
-                if let Some(m) = self.pending_null_memory.as_ref() {
-                    (None, Some(m.clone()))
-                } else {
+            } else {
+                let need_null_mem = has_memory && self.pending_null_memory.is_none();
+                let need_null_prior = want_fusion && self.pending_prior.is_none();
+                if need_null_mem || need_null_prior {
                     let null_act = if use_history {
                         next_action_history.clone()
                     } else {
                         self.rollout.null_action_step_tensor(false)?
                     };
-                    self.advance_action_transition(
+                    let prev_pp = self.resolve_prev_prepared_prior(&prev_state.context)?;
+                    let (fp, computed_mem) = self.advance_action_transition(
                         &prev_state.context,
                         &null_act,
                         prev_state.memory.as_ref(),
-                        self.prev_prepared_prior.as_ref(),
-                        want_fusion && self.pending_prior.is_none(),
-                    )?
+                        prev_pp.as_ref(),
+                        need_null_prior,
+                    )?;
+                    let next_mem = if has_memory && !need_null_mem {
+                        self.pending_null_memory.clone()
+                    } else {
+                        computed_mem
+                    };
+                    (fp, next_mem)
+                } else {
+                    (None, if has_memory { self.pending_null_memory.clone() } else { None })
                 }
-            } else {
-                (None, None)
             };
 
             // 3. Optionally fuse prior via PredictiveFusionGate and detect.
@@ -493,6 +519,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
 
             // 4. Build PreparedObjectPrior ONCE reusing `neck_raw` and `scene_vec`.
+            let resolved_prev_n3 = self.resolve_prev_n3(&prev_state.context)?;
             let eval_o2o =
                 omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
             let prepared_prior = if omni.object_prior.is_some() {
@@ -503,7 +530,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 };
                 let [cls3, cls4, cls5] = cls_maps;
                 let delta_n3 = if context_len >= 2 {
-                    match &self.prev_n3 {
+                    match &resolved_prev_n3 {
                         Some(prev) => neck_raw.n3.sub(prev)?,
                         None => {
                             Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), neck_raw.n3.device())?
@@ -537,7 +564,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             let state_prev_n3 =
-                if omni.object_prior.is_some() && context_len >= 2 { self.prev_n3.clone() } else { None };
+                if omni.object_prior.is_some() && context_len >= 2 { resolved_prev_n3 } else { None };
             let state_prev_n3_tag =
                 state_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&next_context));
             let mut candidate_state = OmniRolloutState {
@@ -586,7 +613,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             *self.rollout.state_mut() = candidate_state;
             self.pending_prior = prior_out.future_pyramid;
             self.pending_null_memory = prior_out.next_memory;
+            self.prev_n3_tag =
+                next_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&self.rollout.state().context));
             self.prev_n3 = next_prev_n3;
+            self.prev_prepared_prior_tag = stored_prior
+                .as_ref()
+                .map(|_| make_prepared_prior_tag(&self.rollout.state().context, self.rollout.omni_model()));
             self.prev_prepared_prior = stored_prior;
             self.frame_index += 1;
 
@@ -628,6 +660,61 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         // Always restore live state untouched (transactional).
         let _ = self.rollout.restore_state(&saved);
         res
+    }
+
+    pub(super) fn resolve_prev_n3(&self, prev_context: &Tensor) -> Result<Option<Tensor>> {
+        let omni = self.rollout.omni_model();
+        let context_len = omni.config().context_len;
+        if omni.object_prior.is_none() || context_len < 2 {
+            return Ok(None);
+        }
+        let expected_tag = self.rollout.make_prev_n3_tag(prev_context);
+        if let Some(pn3) = self.prev_n3.as_ref()
+            && self.prev_n3_tag == Some(expected_tag)
+        {
+            return Ok(Some(pn3.clone()));
+        }
+        let c_z = self.rollout.model().codec().latent_channels();
+        let c_last = prev_context.narrow(1, c_z * (context_len - 1), c_z)?;
+        let mut n3 = omni.encode_frame_n3(&c_last)?;
+        let dtype = self.rollout.dtype();
+        if n3.dtype() != dtype {
+            n3 = n3.to_dtype(dtype)?;
+        }
+        Ok(Some(ensure_tight_dense(&n3)?))
+    }
+
+    pub(super) fn resolve_prev_prepared_prior(
+        &self,
+        prev_context: &Tensor,
+    ) -> Result<Option<PreparedObjectPrior>> {
+        let omni = self.rollout.omni_model();
+        if omni.object_prior.is_none() {
+            return Ok(None);
+        }
+        let expected_tag = make_prepared_prior_tag(prev_context, omni);
+        if let Some(pp) = self.prev_prepared_prior.as_ref()
+            && self.prev_prepared_prior_tag == Some(expected_tag)
+        {
+            return Ok(Some(pp.clone()));
+        }
+        let prev_state = self.rollout.state();
+        let valid_state_prev_n3 = if prev_state.prev_n3.is_some()
+            && prev_state.prev_n3_tag == Some(self.rollout.make_prev_n3_tag(prev_context))
+        {
+            prev_state.prev_n3.as_ref()
+        } else {
+            None
+        };
+        let pctx = omni.extract_perception_context_with_prev_n3(prev_context, valid_state_prev_n3)?;
+        let Some(fresh) = omni.prepare_object_prior(&pctx, false)? else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedObjectPrior {
+            spatial: ensure_tight_dense(&fresh.spatial)?,
+            cond: ensure_tight_dense(&fresh.cond)?,
+            grounding: None,
+        }))
     }
 
     fn advance_action_transition(
@@ -700,7 +787,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             null_step
         };
 
-        let (future_pyramid, mem_out, reward_t, done_t) = if cfg.num_steps == 1 && !cfg.uses_cfg() {
+        let (future_pyramid, mem_out, reward_t, done_t) = if can_use_one_step_prior_shortcut(&cfg) {
             let t0 = Tensor::zeros_with([1], dtype, device)?;
             let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
             let tau = Tensor::full_with([1], tau_val as f64, dtype, device)?;
@@ -767,11 +854,9 @@ fn download_reward_and_done(
         && r.device() == d.device()
         && let Some(ctx) = folo_gpu::context_for(r.device())
     {
-        let rf = if r.dtype() == DType::F32 { r.clone() } else { r.to_dtype(DType::F32)? };
-        let df = if d.dtype() == DType::F32 { d.clone() } else { d.to_dtype(DType::F32)? };
-        let mut host = folo_gpu::download_many(&ctx, &[&rf, &df])?;
-        let dv = host.pop().expect("done").to_vec::<f32>()?;
-        let rv = host.pop().expect("reward").to_vec::<f32>()?;
+        let mut host = folo_gpu::download_many(&ctx, &[r, d])?;
+        let dv = crate::model::fast_infer::host_tensor_to_f32_vec(&host.pop().expect("done"))?;
+        let rv = crate::model::fast_infer::host_tensor_to_f32_vec(&host.pop().expect("reward"))?;
         if dv.len() != 2 {
             return Err(OmniError::Invalid(format!(
                 "TemporalDetectEngine: done_logits expected 2 values, got {}",

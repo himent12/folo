@@ -25,7 +25,17 @@ use folo_omni::{
 
 use crate::{assert_close, gpu, gpu_plan_lock, make_test_image, make_tiny_model};
 
-fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, box_tol: f32, label: &str) {
+fn gpu_supports_f16(dev: Device) -> bool {
+    folo_gpu::context_for(dev).is_some_and(|ctx| ctx.caps().shader_f16)
+}
+
+pub(crate) fn assert_dets_close(
+    got: &[Detection],
+    want: &[Detection],
+    score_tol: f32,
+    box_tol: f32,
+    label: &str,
+) {
     assert_eq!(got.len(), want.len(), "{label}: detection count mismatch ({} vs {})", got.len(), want.len());
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
         assert_eq!(a.class, b.class, "{label}[{i}]: class mismatch");
@@ -153,6 +163,10 @@ fn broadcast_root_perception_parity_cpu_and_gpu_and_tamper_guard() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     for (dt_label, dtype, tol) in [("F32", DType::F32, 1e-4f32), ("F16", DType::F16, 5e-3f32)] {
+        if dtype == DType::F16 && !gpu_supports_f16(dev) {
+            eprintln!("note: skipping F16 broadcast_root parity — GPU adapter lacks SHADER_F16");
+            continue;
+        }
         let mut m_bcast = base_model.clone_weights().unwrap();
         let mut m_ref = base_model.clone_weights().unwrap();
         if dtype != DType::F32 {
@@ -302,6 +316,10 @@ fn temporal_detect_decoder_skip_plans_f32_f16_and_emit_anticipated_toggle() {
     for (dt_label, dtype, score_tol, box_tol, rew_tol) in
         [("F32", DType::F32, 1e-4f32, 1e-3f32, 1e-4f32), ("F16", DType::F16, 1e-2f32, 5e-2f32, 2e-2f32)]
     {
+        if dtype == DType::F16 && !gpu_supports_f16(dev) {
+            eprintln!("note: skipping F16 TemporalDetectEngine parity — GPU adapter lacks SHADER_F16");
+            continue;
+        }
         for (fusion, emit_ant) in [(true, true), (false, true), (true, false)] {
             let mut m_plan = base_model.clone_weights().unwrap();
             let mut m_eager = base_model.clone_weights().unwrap();
@@ -408,6 +426,10 @@ fn precomputed_object_prior_and_last_step_reward_done_parity_across_solvers_and_
 
     // Verify F16 eval PredictiveFusionGate stays pure F16 (no unnecessary F32 upcast) and matches F32.
     let Some(dev) = gpu() else { return };
+    if !gpu_supports_f16(dev) {
+        eprintln!("note: skipping F16 PredictiveFusionGate parity — GPU adapter lacks SHADER_F16");
+        return;
+    }
     let _gpu_guard = gpu_plan_lock();
     let _ng = no_grad();
     let mut m_f16 = model.clone_weights().unwrap();

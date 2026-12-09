@@ -87,7 +87,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/detect_head.rs](src/model/detect_head.rs) | `OmniDetectHead` (`HeadOutputV2`, `iou_head`, `PeakSuppress` O2O, zero-redundant `cls_maps`) |
 | [src/model/bridge.rs](src/model/bridge.rs) | `OmniPerceptionContext`, `ObjectPriorInjector`, `FuturePyramid`, `FuturePyramidAdapter` |
 | [src/model/dynamics.rs](src/model/dynamics.rs) | `OmniDynamicsCore` (full, decoder-skipping, memory-only, and velocity-skipping prior passes), `OmniRewardDoneHead` |
-| [src/model/fast_infer.rs](src/model/fast_infer.rs) | Packed `u8` GPU RGB upload, cached `[3, A]` anchors, in-plan `Tensor::detect_candidates`, `future_head_plans`, and fast `PreparedObjectPrior` dynamics helpers |
+| [src/model/fast_infer/mod.rs](src/model/fast_infer/mod.rs) | Packed `u8` GPU RGB upload, validated cached `[3, A]` anchors, `vision_plans`, `future_head_plans`, and fast `PreparedObjectPrior` dynamics helpers |
+| [src/model/fast_infer/candidates.rs](src/model/fast_infer/candidates.rs) | In-plan GPU `Tensor::detect_candidates` sparse decode, exact first-class IoU tie-breaking, and tail-only batched overflow readbacks |
 | [src/model/mod.rs](src/model/mod.rs) | `FoloOmniModel`, `LatentOmniModel`, `OmniVelocityOutput`, `Module` & `WorldModel` impls |
 | [src/engine/mod.rs](src/engine/mod.rs) | `OmniModel` trait (`FoloOmniModel` & `LatentOmniModel`) and engine re-exports |
 | [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |

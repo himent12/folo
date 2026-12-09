@@ -468,7 +468,10 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let next_prev_n3_tag =
             next_prev_n3.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &next_context, omni));
         let all_same = branch_indices.windows(2).all(|w| w[0] == w[1]);
-        let next_broadcast = self.state.broadcast_root || all_same;
+        let broadcast_valid = self.state.broadcast_root
+            && self.state.broadcast_root_tag
+                == Some(make_broadcast_root_tag(self.engine_id, &self.state.context));
+        let next_broadcast = broadcast_valid || all_same;
         let next_broadcast_tag =
             next_broadcast.then(|| make_broadcast_root_tag(self.engine_id, &next_context));
         self.state.context = next_context;
@@ -718,8 +721,14 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             let engine_device = self.device;
             let engine_dtype = self.dtype;
             let omni = self.model.omni_model();
-            let use_broadcast_root =
-                self.state.broadcast_root && batch_size > 1 && omni.object_prior.is_some();
+            let broadcast_valid = self.state.broadcast_root
+                && self.state.broadcast_root_tag
+                    == Some(make_broadcast_root_tag(self.engine_id, &self.state.context));
+            let use_broadcast_root = broadcast_valid && batch_size > 1 && omni.object_prior.is_some();
+            let prev_n3_valid = self.state.prev_n3.is_some()
+                && self.state.prev_n3_tag
+                    == Some(make_prev_n3_tag(self.engine_id, &self.state.context, omni));
+            let active_prev_n3 = if prev_n3_valid { self.state.prev_n3.as_ref() } else { None };
             let want_grounding = omni.dynamics.has_reward_done();
 
             // Stage 1: Perception + ObjectPriorInjector + grounding in its own cached ForwardPlans
@@ -730,7 +739,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 &self.perception_plans,
                 &self.externals,
                 &self.state.context,
-                self.state.prev_n3.as_ref(),
+                active_prev_n3,
                 batch_size,
                 use_broadcast_root,
                 want_grounding,

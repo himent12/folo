@@ -18,23 +18,25 @@ use folo_world::symexp_f32;
 
 use crate::error::{OmniError, Result};
 use crate::model::fast_infer::{
-    OMNI_CANDIDATE_READBACK, cached_omni_anchors_tensor, decode_candidate_records_host,
-    finish_gpu_candidate_tensors, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, iou_pre_conf,
-    rgb8_u8_to_neg_one_gpu, total_anchors_for_hw, upload_rgb8_image_gpu,
+    OMNI_CANDIDATE_READBACK, cached_omni_anchors_tensor, decode_one_image_records,
+    gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, iou_pre_conf, rgb8_u8_to_neg_one_gpu,
+    split_packed_iou_host, upload_rgb8_image_gpu, validated_total_anchors_for_hw,
 };
 use crate::model::{FuturePyramid, OmniPerceptionContext, PreparedObjectPrior};
 
 use super::super::OmniModel;
 use super::super::helpers::{
     canonical_f32_bits, done_prob_from_logits, encode_single_frame, ensure_tight_dense,
+    make_prepared_prior_tag,
 };
 use super::super::rollout::OmniRolloutState;
 use super::super::sampler::sample_next_frame_omni_prepared;
-use super::{TemporalDetectEngine, TemporalDetectOutput};
+use super::{TemporalDetectEngine, TemporalDetectOutput, can_use_one_step_prior_shortcut};
 
-pub(super) type TemporalPlanKey = [u64; 18];
+pub(super) type TemporalPlanKey = [u64; 20];
 
 const SLOT_DET_IOU: u16 = 1 << 0;
+const SLOT_DET_CLS: u16 = 1 << 12;
 const SLOT_NEXT_CTX: u16 = 1 << 1;
 const SLOT_NEXT_ACT_HIST: u16 = 1 << 2;
 const SLOT_NEXT_LIVE_MEM: u16 = 1 << 3;
@@ -45,6 +47,7 @@ const SLOT_NEXT_FUTURE: u16 = 1 << 7;
 const SLOT_NEXT_NULL_MEM: u16 = 1 << 8;
 const SLOT_ANT_CANDS: u16 = 1 << 9;
 const SLOT_ANT_IOU: u16 = 1 << 10;
+const SLOT_ANT_CLS: u16 = 1 << 13;
 const SLOT_REWARD_DONE: u16 = 1 << 11;
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
@@ -88,7 +91,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let strides = omni.detect_head.strides;
             let reg_max = omni.detect_head.reg_max;
             let num_classes = omni.detect_head.num_classes;
-            let num_anchors = total_anchors_for_hw(pixel_hw, strides);
+            let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
             let eval_o2o =
                 omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
             let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
@@ -103,12 +106,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let has_memory = prev_state.memory.is_some();
             let has_pending_null_mem = self.pending_null_memory.is_some();
             let run_action_transition = has_prev_action && (want_fusion || has_memory);
-            let run_null_mem_transition = !has_prev_action && has_memory && !has_pending_null_mem;
-            let run_transition = run_action_transition || run_null_mem_transition;
+            let need_null_mem = has_memory && !has_pending_null_mem;
+            let need_null_prior = want_fusion && self.pending_prior.is_none();
+            let run_null_transition = !has_prev_action && (need_null_mem || need_null_prior);
+            let run_transition = run_action_transition || run_null_transition;
             let transition_emit_future = if run_action_transition {
                 want_fusion
-            } else if run_null_mem_transition {
-                want_fusion && self.pending_prior.is_none()
+            } else if run_null_transition {
+                need_null_prior
             } else {
                 false
             };
@@ -119,7 +124,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let has_rd = emit_anticipated && omni.dynamics.has_reward_done();
             let need_null_step = emit_anticipated
                 || (use_history && !has_prev_action)
-                || (run_null_mem_transition && !use_history);
+                || (run_null_transition && !use_history);
             let null_step_tensor =
                 if need_null_step { Some(self.rollout.null_action_step_tensor(use_history)?) } else { None };
             let stochastic_z0 = if emit_anticipated && !sample_cfg.deterministic_init {
@@ -129,6 +134,17 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     0x5445_4D50,
                 ]));
                 Some(Tensor::randn_on([1, c_z, h_op, w_op], 0.0, 1.0, dtype, device, &mut rng)?)
+            } else {
+                None
+            };
+
+            let resolved_prev_n3 = if omni.object_prior.is_some() && context_len >= 2 {
+                self.resolve_prev_n3(&prev_state.context)?
+            } else {
+                None
+            };
+            let resolved_prev_prior = if omni.object_prior.is_some() && run_transition {
+                self.resolve_prev_prepared_prior(&prev_state.context)?
             } else {
                 None
             };
@@ -157,27 +173,21 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             } else {
                 None
             };
-            let prev_mem_idx = if let Some(ref m) = prev_state.memory {
+            let prev_mem_idx = if run_transition && let Some(ref m) = prev_state.memory {
                 let idx = active_inputs.len();
                 active_inputs.push(m);
                 Some(idx)
             } else {
                 None
             };
-            let prev_n3_idx = if omni.object_prior.is_some()
-                && context_len >= 2
-                && let Some(ref pn3) = self.prev_n3
-            {
+            let prev_n3_idx = if let Some(ref pn3) = resolved_prev_n3 {
                 let idx = active_inputs.len();
                 active_inputs.push(pn3);
                 Some(idx)
             } else {
                 None
             };
-            let prev_prior_idxs = if omni.object_prior.is_some()
-                && run_transition
-                && let Some(ref pp) = self.prev_prepared_prior
-            {
+            let prev_prior_idxs = if let Some(ref pp) = resolved_prev_prior {
                 let si = if transition_emit_future {
                     let idx = active_inputs.len();
                     active_inputs.push(&pp.spatial);
@@ -225,7 +235,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 | (u64::from(want_fusion) << 1)
                 | (u64::from(has_prev_action) << 2)
                 | (u64::from(run_action_transition) << 3)
-                | (u64::from(run_null_mem_transition) << 4)
+                | (u64::from(run_null_transition) << 4)
                 | (u64::from(use_pending_prior_in) << 5)
                 | (u64::from(has_memory) << 6)
                 | (u64::from(has_pending_null_mem) << 7)
@@ -237,11 +247,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 | (u64::from(has_rd) << 13)
                 | (u64::from(use_history) << 14)
                 | (u64::from(sample_cfg.deterministic_init) << 15)
-                | (u64::from(sample_cfg.clamp_output) << 16);
+                | (u64::from(sample_cfg.clamp_output) << 16)
+                | (u64::from(transition_emit_future) << 17);
             let dt_tag = match dtype {
                 DType::F16 => 1u64,
                 _ => 0u64,
             };
+            let strides_01 = (strides[0] as u64) | ((strides[1] as u64) << 32);
+            let strides_2 = strides[2] as u64;
             let plan_key: TemporalPlanKey = [
                 flags,
                 dt_tag,
@@ -261,6 +274,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 u64::from(omni.object_prior.is_some()),
                 u64::from(omni.predictive_gate.is_some()),
                 num_classes as u64,
+                strides_01,
+                strides_2,
             ];
             let slot_key = (plan_key, h_op, w_op);
 
@@ -371,7 +386,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let (det_head, cls_maps_det) =
                     omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
                 drop(neck_for_det);
-                let Some((det_cands, det_iou_f32)) = gpu_detect_candidates_in_plan(
+                let Some(det_gpu) = gpu_detect_candidates_in_plan(
                     &det_head.box_raw,
                     &det_head.cls_raw,
                     det_head.iou_raw.as_ref(),
@@ -430,11 +445,15 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
                 // 6. Speculative next-frame prior + future head + in-plan detect_candidates.
                 let mut mask = 0u16;
-                let mut out = Vec::with_capacity(14);
-                out.push(det_cands);
-                if let Some(iou) = det_iou_f32 {
+                let mut out = Vec::with_capacity(16);
+                out.push(det_gpu.cands);
+                if let Some(iou) = det_gpu.iou_packed {
                     out.push(iou);
                     mask |= SLOT_DET_IOU;
+                }
+                if let Some(cls) = det_gpu.cls_raw {
+                    out.push(cls);
+                    mask |= SLOT_DET_CLS;
                 }
                 if next_ctx_emitted {
                     out.push(next_context.clone());
@@ -475,9 +494,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     let mem_for_prior = computed_live_mem
                         .as_ref()
                         .or_else(|| pending_null_mem_idx.map(|mi| ins[mi]));
-                    let (fp_opt, null_mem_out, rew_t, done_t) = if sample_cfg.num_steps == 1
-                        && !sample_cfg.uses_cfg()
-                    {
+                    let (fp_opt, null_mem_out, rew_t, done_t) =
+                        if can_use_one_step_prior_shortcut(&sample_cfg) {
                         let t0 = Tensor::zeros_with([1], dtype, device)?;
                         let tau_v = if sample_cfg.context_noise_level == 0.0 {
                             0.0
@@ -515,7 +533,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             pixel_hw,
                             true,
                         )?;
-                        let Some((ant_cands, ant_iou_f32)) = gpu_detect_candidates_in_plan(
+                        let Some(ant_gpu) = gpu_detect_candidates_in_plan(
                             &ant_head.box_raw,
                             &ant_head.cls_raw,
                             ant_head.iou_raw.as_ref(),
@@ -547,11 +565,15 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             mask |= SLOT_NEXT_NULL_MEM;
                         }
 
-                        out.push(ant_cands);
+                        out.push(ant_gpu.cands);
                         mask |= SLOT_ANT_CANDS;
-                        if let Some(aiou) = ant_iou_f32 {
+                        if let Some(aiou) = ant_gpu.iou_packed {
                             out.push(aiou);
                             mask |= SLOT_ANT_IOU;
+                        }
+                        if let Some(acls) = ant_gpu.cls_raw {
+                            out.push(acls);
+                            mask |= SLOT_ANT_CLS;
                         }
                     }
 
@@ -590,7 +612,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
             let mut iter = outs.into_iter();
             let det_cands = iter.next().expect("det_cands");
-            let det_iou_f32 = if (slot_mask & SLOT_DET_IOU) != 0 { iter.next() } else { None };
+            let det_iou_packed = if (slot_mask & SLOT_DET_IOU) != 0 { iter.next() } else { None };
+            let det_cls = if (slot_mask & SLOT_DET_CLS) != 0 { iter.next() } else { None };
             let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
                 iter.next().expect("next_context")
             } else {
@@ -635,12 +658,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 None
             };
             let ant_cands = if (slot_mask & SLOT_ANT_CANDS) != 0 { iter.next() } else { None };
-            let ant_iou_f32 = if (slot_mask & SLOT_ANT_IOU) != 0 { iter.next() } else { None };
+            let ant_iou_packed = if (slot_mask & SLOT_ANT_IOU) != 0 { iter.next() } else { None };
+            let ant_cls = if (slot_mask & SLOT_ANT_CLS) != 0 { iter.next() } else { None };
             let reward_done_f32 = if (slot_mask & SLOT_REWARD_DONE) != 0 { iter.next() } else { None };
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together!
+            const W: usize = DETECT_RECORD_WORDS;
             let cap = OMNI_CANDIDATE_READBACK.min(num_anchors);
-            let row_words = 1 + DETECT_RECORD_WORDS * cap;
+            let row_words = 1 + W * cap;
             let det_cands_slice = if det_cands.dims()[1] == row_words {
                 det_cands.clone()
             } else {
@@ -655,13 +680,13 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
             let mut dl: Vec<&Tensor> = Vec::with_capacity(5);
             dl.push(&det_cands_slice);
-            if let Some(ref t) = det_iou_f32 {
+            if let Some(ref t) = det_iou_packed {
                 dl.push(t);
             }
             if let Some(ref t) = ant_cands_slice {
                 dl.push(t);
             }
-            if let Some(ref t) = ant_iou_f32 {
+            if let Some(ref t) = ant_iou_packed {
                 dl.push(t);
             }
             if let Some(ref t) = reward_done_f32 {
@@ -670,7 +695,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
             let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
             let det_cands_h = host.next().expect("det_cands host").to_vec::<u32>()?;
-            let det_iou_h = det_iou_f32
+            let det_iou_packed_h = det_iou_packed
                 .as_ref()
                 .map(|_| host_tensor_to_f32_vec(&host.next().expect("det_iou host")))
                 .transpose()?;
@@ -678,7 +703,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .as_ref()
                 .map(|_| host.next().expect("ant_cands host").to_vec::<u32>())
                 .transpose()?;
-            let ant_iou_h = ant_iou_f32
+            let ant_iou_packed_h = ant_iou_packed
                 .as_ref()
                 .map(|_| host_tensor_to_f32_vec(&host.next().expect("ant_iou host")))
                 .transpose()?;
@@ -687,52 +712,122 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .map(|_| host_tensor_to_f32_vec(&host.next().expect("rd host")))
                 .transpose()?;
 
-            let detections = match decode_candidate_records_host(
-                &det_cands_h,
-                det_iou_h.as_deref(),
-                1,
-                row_words,
-                num_anchors,
-                head_mode,
-                &self.nms,
-                self.iou_alpha,
-            )? {
-                Some(mut b) => b.pop().unwrap_or_default(),
-                None => finish_gpu_candidate_tensors(
-                    &det_cands,
-                    det_iou_f32.as_ref(),
-                    num_anchors,
+            let (det_iou_h, det_ru_h) = match det_iou_packed_h.as_deref() {
+                Some(all) => {
+                    let (iou, ru) = split_packed_iou_host(all, 1, num_anchors)?;
+                    (Some(iou), ru)
+                }
+                None => (None, None),
+            };
+            let (ant_iou_h, ant_ru_h) = match ant_iou_packed_h.as_deref() {
+                Some(all) => {
+                    let (iou, ru) = split_packed_iou_host(all, 1, num_anchors)?;
+                    (Some(iou), ru)
+                }
+                None => (None, None),
+            };
+
+            let det_n = det_cands_h[0] as usize;
+            if det_n > num_anchors {
+                return Err(OmniError::Invalid(format!(
+                    "detect_candidates: {det_n} candidates for {num_anchors} anchors"
+                )));
+            }
+            let ant_n = match &ant_cands_h {
+                Some(v) => {
+                    let n = v[0] as usize;
+                    if n > num_anchors {
+                        return Err(OmniError::Invalid(format!(
+                            "detect_candidates: {n} anticipated candidates for {num_anchors} anchors"
+                        )));
+                    }
+                    Some(n)
+                }
+                None => None,
+            };
+
+            // On rare overflow (> cap), reuse count, prefix records, and IoU already on host and
+            // batch ONLY the missing tail slice(s) across both heads into ONE single `download_many`.
+            let det_tail_t =
+                if det_n > cap { Some(det_cands.narrow(1, 1 + W * cap, W * (det_n - cap))?) } else { None };
+            let ant_tail_t = match (&ant_cands, ant_n) {
+                (Some(ac), Some(n)) if n > cap => Some(ac.narrow(1, 1 + W * cap, W * (n - cap))?),
+                _ => None,
+            };
+            let (det_tail_h, ant_tail_h) = if det_tail_t.is_some() || ant_tail_t.is_some() {
+                let mut tail_dl: Vec<&Tensor> = Vec::with_capacity(2);
+                if let Some(ref t) = det_tail_t {
+                    tail_dl.push(t);
+                }
+                if let Some(ref t) = ant_tail_t {
+                    tail_dl.push(t);
+                }
+                let mut th = folo_gpu::download_many(&gpu_ctx, &tail_dl)?.into_iter();
+                let dt =
+                    det_tail_t.as_ref().map(|_| th.next().expect("det tail").to_vec::<u32>()).transpose()?;
+                let at =
+                    ant_tail_t.as_ref().map(|_| th.next().expect("ant tail").to_vec::<u32>()).transpose()?;
+                (dt, at)
+            } else {
+                (None, None)
+            };
+
+            let detections = if let Some(tail) = det_tail_h {
+                let mut full = Vec::with_capacity(W * det_n);
+                full.extend_from_slice(&det_cands_h[1..1 + W * cap]);
+                full.extend_from_slice(&tail);
+                decode_one_image_records(
+                    &full,
+                    det_iou_h,
+                    det_ru_h,
+                    det_cls.as_ref(),
+                    0,
                     head_mode,
                     &self.nms,
                     self.iou_alpha,
                 )?
-                .pop()
-                .unwrap_or_default(),
-            };
-
-            let anticipated_detections = match (&ant_cands, &ant_cands_h) {
-                (Some(ac_t), Some(ac_h)) => match decode_candidate_records_host(
-                    ac_h,
-                    ant_iou_h.as_deref(),
-                    1,
-                    row_words,
-                    num_anchors,
+            } else {
+                decode_one_image_records(
+                    &det_cands_h[1..1 + W * det_n],
+                    det_iou_h,
+                    det_ru_h,
+                    det_cls.as_ref(),
+                    0,
                     head_mode,
                     &self.nms,
                     self.iou_alpha,
-                )? {
-                    Some(mut b) => b.pop().unwrap_or_default(),
-                    None => finish_gpu_candidate_tensors(
-                        ac_t,
-                        ant_iou_f32.as_ref(),
-                        num_anchors,
-                        head_mode,
-                        &self.nms,
-                        self.iou_alpha,
-                    )?
-                    .pop()
-                    .unwrap_or_default(),
-                },
+                )?
+            };
+
+            let anticipated_detections = match (&ant_cands_h, ant_n) {
+                (Some(ac_h), Some(n)) => {
+                    if let Some(tail) = ant_tail_h {
+                        let mut full = Vec::with_capacity(W * n);
+                        full.extend_from_slice(&ac_h[1..1 + W * cap]);
+                        full.extend_from_slice(&tail);
+                        decode_one_image_records(
+                            &full,
+                            ant_iou_h,
+                            ant_ru_h,
+                            ant_cls.as_ref(),
+                            0,
+                            head_mode,
+                            &self.nms,
+                            self.iou_alpha,
+                        )?
+                    } else {
+                        decode_one_image_records(
+                            &ac_h[1..1 + W * n],
+                            ant_iou_h,
+                            ant_ru_h,
+                            ant_cls.as_ref(),
+                            0,
+                            head_mode,
+                            &self.nms,
+                            self.iou_alpha,
+                        )?
+                    }
+                }
                 _ => Vec::new(),
             };
 
@@ -750,7 +845,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             let state_prev_n3 =
-                if omni.object_prior.is_some() && context_len >= 2 { self.prev_n3.clone() } else { None };
+                if omni.object_prior.is_some() && context_len >= 2 { resolved_prev_n3 } else { None };
             let state_prev_n3_tag =
                 state_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&next_context));
             let candidate_state = OmniRolloutState {
@@ -769,7 +864,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             *self.rollout.state_mut() = candidate_state;
             self.pending_prior = next_future;
             self.pending_null_memory = next_null_memory;
+            self.prev_n3_tag =
+                next_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&self.rollout.state().context));
             self.prev_n3 = next_prev_n3;
+            self.prev_prepared_prior_tag = next_prepared_prior
+                .as_ref()
+                .map(|_| make_prepared_prior_tag(&self.rollout.state().context, self.rollout.omni_model()));
             self.prev_prepared_prior = next_prepared_prior;
             self.frame_index += 1;
 

@@ -7,6 +7,7 @@ mod planner;
 mod rollout_and_temporal;
 mod sampler_calibration;
 mod speed_parity;
+mod speed_review_fixes;
 
 use std::sync::{Mutex, MutexGuard};
 

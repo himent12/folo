@@ -219,7 +219,7 @@ impl FoloOmniModel {
     ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
         let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
         let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
-        let pyr = self.encoder.forward_neck_inputs(&x)?;
+        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
         let neck = self.neck.forward_from_inputs(&pyr)?;
         drop(pyr);
         let neck = match (prior, &self.predictive_gate) {
