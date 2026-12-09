@@ -13,11 +13,16 @@
 //!   (`run_dir = Some`/`None`, crash-recovery staging promotion, stale/corrupt/standalone resume
 //!   guards, `run_steps` fallback) and `Joint`-mode `val_det_loss` validation (sparse labels,
 //!   all-background episodes, rectangular O2O, non-finite rollout isolation).
+//! - `fast_train_parity`: split-neck `forward_p3_only` parity, subset-decoded temporal prior &
+//!   clean-row `target_neck` reuse parity, ROI + rayon object weight map parity, zero-clone batched
+//!   validation parity, BPTT live `prev_n3` & multi-step Self-Forcing resume, and GPU fused
+//!   detection loss + deferred `grad_accum_steps` parity.
 
 mod accuracy_upgrades;
 mod best_and_val_det;
 mod best_resume_and_val_edges;
 mod convergence;
+mod fast_train_parity;
 mod latent_trainer;
 mod objective_grad;
 mod perceptual_and_fp_cal;

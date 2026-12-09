@@ -182,10 +182,71 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
     emit_future: bool,
     broadcast_root: bool,
 ) -> Result<(OmniSampleOutput, Option<Tensor>)> {
+    sample_next_frame_omni_cached_opts(
+        model,
+        context,
+        action,
+        z0,
+        memory,
+        cached_ctx,
+        prev_n3,
+        cfg,
+        emit_future,
+        broadcast_root,
+        true,
+    )
+}
+
+/// Internal variant of [`sample_next_frame_omni_cached`] with an explicit `compute_reward_done`
+/// flag so callers that discard reward/done outputs (such as 1-step PSNR validation) skip
+/// [`crate::OmniRewardDoneHead`] and its object-prior grounding projection completely.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_next_frame_omni_opts<M: OmniModel + ?Sized>(
+    model: &M,
+    context: &Tensor,
+    action: &Tensor,
+    z0: &Tensor,
+    memory: Option<&Tensor>,
+    cached_ctx: Option<&OmniPerceptionContext>,
+    prev_n3: Option<&Tensor>,
+    cfg: &SampleConfig,
+    emit_future: bool,
+    compute_reward_done: bool,
+) -> Result<(OmniSampleOutput, Option<Tensor>)> {
+    sample_next_frame_omni_cached_opts(
+        model,
+        context,
+        action,
+        z0,
+        memory,
+        cached_ctx,
+        prev_n3,
+        cfg,
+        emit_future,
+        false,
+        compute_reward_done,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
+    model: &M,
+    context: &Tensor,
+    action: &Tensor,
+    z0: &Tensor,
+    memory: Option<&Tensor>,
+    cached_ctx: Option<&OmniPerceptionContext>,
+    prev_n3: Option<&Tensor>,
+    cfg: &SampleConfig,
+    emit_future: bool,
+    broadcast_root: bool,
+    compute_reward_done: bool,
+) -> Result<(OmniSampleOutput, Option<Tensor>)> {
     let b = validate_sampler_inputs(model, context, z0, cfg)?;
     let omni = model.omni_model();
     let world_cfg = model.config();
-    let want_grounding = omni.dynamics.has_reward_done();
+    let want_grounding = compute_reward_done && omni.dynamics.has_reward_done();
 
     let (prepared_prior, next_prev_n3): (Option<PreparedObjectPrior>, Option<Tensor>) =
         if omni.object_prior.is_some() {
@@ -224,7 +285,7 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
             (None, None)
         };
 
-    let sampled = sample_next_frame_omni_prepared(
+    let sampled = sample_next_frame_omni_prepared_opts(
         model,
         context,
         action,
@@ -233,6 +294,7 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
         prepared_prior.as_ref(),
         cfg,
         emit_future,
+        compute_reward_done,
     )?;
     Ok((sampled, next_prev_n3))
 }
@@ -249,6 +311,31 @@ pub(crate) fn sample_next_frame_omni_prepared<M: OmniModel + ?Sized>(
     prepared_prior: Option<&PreparedObjectPrior>,
     cfg: &SampleConfig,
     emit_future: bool,
+) -> Result<OmniSampleOutput> {
+    sample_next_frame_omni_prepared_opts(
+        model,
+        context,
+        action,
+        z0,
+        memory,
+        prepared_prior,
+        cfg,
+        emit_future,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
+    model: &M,
+    context: &Tensor,
+    action: &Tensor,
+    z0: &Tensor,
+    memory: Option<&Tensor>,
+    prepared_prior: Option<&PreparedObjectPrior>,
+    cfg: &SampleConfig,
+    emit_future: bool,
+    compute_reward_done: bool,
 ) -> Result<OmniSampleOutput> {
     let b = validate_sampler_inputs(model, context, z0, cfg)?;
     let codec = model.codec();
@@ -296,7 +383,7 @@ pub(crate) fn sample_next_frame_omni_prepared<M: OmniModel + ?Sized>(
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
-                    is_last_step,
+                    compute_reward_done && is_last_step,
                 )?;
                 let step_v = if dt == 1.0 { out.velocity } else { out.velocity.mul_scalar(dt)? };
                 x = x.add(&step_v)?;
@@ -343,7 +430,7 @@ pub(crate) fn sample_next_frame_omni_prepared<M: OmniModel + ?Sized>(
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_second,
-                    is_last_step,
+                    compute_reward_done && is_last_step,
                 )?;
                 let step_v = if dt == 1.0 { out2.velocity } else { out2.velocity.mul_scalar(dt)? };
                 x = x.add(&step_v)?;
@@ -370,7 +457,7 @@ pub(crate) fn sample_next_frame_omni_prepared<M: OmniModel + ?Sized>(
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
-                    is_last_step,
+                    compute_reward_done && is_last_step,
                 )?;
                 if out1.future_pyramid.is_some() {
                     last_future = out1.future_pyramid;

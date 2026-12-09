@@ -185,14 +185,15 @@ impl Module for OmniRewardDoneHead {
     }
 }
 
-/// Internal encoder + bottleneck output shared by full [`OmniDynamicsCore::forward`] and
-/// decoder-skipping [`OmniDynamicsCore::forward_bottleneck`].
-struct EncoderMidOutput {
-    d3: Tensor,
-    cond_eff: Tensor,
-    mid1: Tensor,
-    memory_out: Option<Tensor>,
-    skips: Vec<Tensor>,
+/// Internal encoder + bottleneck output shared by full [`OmniDynamicsCore::forward`],
+/// decoder-skipping [`OmniDynamicsCore::forward_bottleneck`], and subset-decoded temporal prior
+/// passes.
+pub(crate) struct EncoderMidOutput {
+    pub(crate) d3: Tensor,
+    pub(crate) cond_eff: Tensor,
+    pub(crate) mid1: Tensor,
+    pub(crate) memory_out: Option<Tensor>,
+    pub(crate) skips: Vec<Tensor>,
 }
 
 /// Internal output returned by [`OmniDynamicsCore::forward`], including post-`mid_res2` feature `d3`
@@ -421,7 +422,7 @@ impl OmniDynamicsCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_encoder_mid(
+    pub(crate) fn forward_encoder_mid(
         &self,
         x_t: &Tensor,
         context: &Tensor,
@@ -575,9 +576,61 @@ impl OmniDynamicsCore {
         Ok(self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?)
     }
 
-    /// Run one Rectified Flow velocity evaluation with optional memory and Vision → World priors.
+    /// Run the UNet upsampling decoder, output FiLM/norm/conv, optional [`OmniRewardDoneHead`],
+    /// and `x1`-residual velocity conversion on precomputed encoder/bottleneck outputs `(d3,
+    /// cond_eff, skips)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward(
+    pub(crate) fn decode_velocity(
+        &self,
+        d3: &Tensor,
+        cond_eff: &Tensor,
+        skips: Vec<Tensor>,
+        mid1: Option<&Tensor>,
+        x_t: &Tensor,
+        c_last: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        obj_grounding: Option<ObjGrounding<'_>>,
+        compute_reward_done: bool,
+    ) -> Result<(Tensor, Option<Tensor>, Option<Tensor>)> {
+        let b = x_t.dims4()?.0;
+        let out_feat = self.decode_up_out_feat(d3, cond_eff, skips)?;
+        let (reward, done_logits) = if compute_reward_done {
+            match &self.reward_done_head {
+                Some(head) => {
+                    let mid = mid1.ok_or_else(|| {
+                        OmniError::Invalid(
+                            "OmniDynamicsCore::decode_velocity: missing mid1 for reward head".into(),
+                        )
+                    })?;
+                    let (r, d) = head.forward_with_grounding(mid, &out_feat, cond_eff, obj_grounding)?;
+                    (Some(r), Some(d))
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let delta = self.out_conv.forward(&out_feat)?;
+        drop(out_feat);
+
+        // Rectified-Flow x1-residual parameterization:
+        //   x1_hat = (1 - tau) * c_last + delta,   v = (x1_hat - x_t) / max(1 - t, 0.05)
+        let out_dt = delta.dtype();
+        let c_last_c = match_dtype(c_last, out_dt)?;
+        let x_t_c = match_dtype(x_t, out_dt)?;
+        let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
+        let x1_hat = c_last_c.mul(&keep_ctx)?.add(&delta)?;
+        let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
+        let velocity = x1_hat.sub(&x_t_c)?.div(&denom)?;
+
+        Ok((velocity, reward, done_logits))
+    }
+
+    /// Run one Rectified Flow velocity evaluation with optional memory, Vision → World priors,
+    /// and a toggle for skipping [`OmniRewardDoneHead`] when callers discard reward/done outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_opts(
         &self,
         x_t: &Tensor,
         context: &Tensor,
@@ -588,6 +641,7 @@ impl OmniDynamicsCore {
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
         obj_grounding: Option<(&Tensor, &Tensor)>,
+        compute_reward_done: bool,
     ) -> Result<DynamicsOutput> {
         self.forward_inner(
             x_t,
@@ -599,7 +653,7 @@ impl OmniDynamicsCore {
             prior_spatial,
             prior_cond,
             obj_grounding.map(|(s3, dn3)| ObjGrounding::Raw(s3, dn3)),
-            true,
+            compute_reward_done,
         )
     }
 
@@ -633,35 +687,28 @@ impl OmniDynamicsCore {
             true,
         )?;
         let c_z = self.latent_channels;
-        let b = x_t.dims4()?.0;
-        let cond_eff = enc.cond_eff;
-        let d3 = enc.d3;
-        let want_rd = compute_reward_done && self.reward_done_head.is_some();
-        let mid1 = if want_rd { Some(enc.mid1) } else { None };
-
-        let out_feat = self.decode_up_out_feat(&d3, &cond_eff, enc.skips)?;
-        let (reward, done_logits) = match (&self.reward_done_head, mid1) {
-            (Some(head), Some(m1)) => {
-                let (r, d) = head.forward_with_grounding(&m1, &out_feat, &cond_eff, obj_grounding)?;
-                (Some(r), Some(d))
-            }
-            _ => (None, None),
-        };
-        let delta = self.out_conv.forward(&out_feat)?;
-        drop(out_feat);
-
-        // Rectified-Flow x1-residual parameterization:
-        //   x1_hat = (1 - tau) * c_last + delta,   v = (x1_hat - x_t) / max(1 - t, 0.05)
-        let out_dt = delta.dtype();
         let c_last = context.narrow(1, c_z * (self.context_len - 1), c_z)?;
-        let c_last = match_dtype(&c_last, out_dt)?;
-        let x_t_c = match_dtype(x_t, out_dt)?;
-        let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
-        let x1_hat = c_last.mul(&keep_ctx)?.add(&delta)?;
-        let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
-        let velocity = x1_hat.sub(&x_t_c)?.div(&denom)?;
-
-        Ok(DynamicsOutput { velocity, reward, done_logits, memory_out: enc.memory_out, d3, cond_eff })
+        let mid1 = (compute_reward_done && self.reward_done_head.is_some()).then_some(&enc.mid1);
+        let (velocity, reward, done_logits) = self.decode_velocity(
+            &enc.d3,
+            &enc.cond_eff,
+            enc.skips,
+            mid1,
+            x_t,
+            &c_last,
+            t,
+            tau,
+            obj_grounding,
+            compute_reward_done,
+        )?;
+        Ok(DynamicsOutput {
+            velocity,
+            reward,
+            done_logits,
+            memory_out: enc.memory_out,
+            d3: enc.d3,
+            cond_eff: enc.cond_eff,
+        })
     }
 }
 

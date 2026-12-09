@@ -95,7 +95,16 @@ impl OmniNeck {
         })
     }
 
-    fn forward_levels(&self, s2: &Tensor, p3: &Tensor, p4: &Tensor, p5: &Tensor) -> Result<OmniNeckFeatures> {
+    /// Run only the top-down stage (`td4_proj`, `td4_res`, `p2_proj`, `out3_proj`, `out3_res`)
+    /// on explicit `(s2, p3, p4, p5)` feature maps, returning `(n3, td4)` without executing the
+    /// bottom-up `down3/out4/down4/out5` path.
+    fn forward_top_down_levels(
+        &self,
+        s2: &Tensor,
+        p3: &Tensor,
+        p4: &Tensor,
+        p5: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
         let (_, _, h4, w4) = p4.dims4()?;
         let (_, _, h3, w3) = p3.dims4()?;
 
@@ -105,30 +114,38 @@ impl OmniNeck {
             let td4_cat = Tensor::cat(&[up5, match_dtype(p4, up5_dt)?], 1)?;
             self.td4_res.forward(&self.td4_proj.forward(&td4_cat)?)?
         };
+        let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(s2)?)?;
+        let up4 = upsample_to(&td4, [h3, w3])?;
+        let up4_dt = up4.dtype();
+        let out3_cat = Tensor::cat(&[up4, match_dtype(p3, up4_dt)?, match_dtype(&p2_spd, up4_dt)?], 1)?;
+        let n3 = self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)?;
+        Ok((n3, td4))
+    }
 
-        let n3 = {
-            let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(s2)?)?;
-            let up4 = upsample_to(&td4, [h3, w3])?;
-            let up4_dt = up4.dtype();
-            let out3_cat = Tensor::cat(&[up4, match_dtype(p3, up4_dt)?, match_dtype(&p2_spd, up4_dt)?], 1)?;
-            self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)?
-        };
+    /// Run only the top-down stage (`td4_proj`, `td4_res`, `p2_proj`, `out3_proj`, `out3_res`),
+    /// returning `(n3, td4)` without executing the bottom-up `down3/out4/down4/out5` path.
+    fn forward_top_down(&self, pyr: &PerceptionPyramid) -> Result<(Tensor, Tensor)> {
+        self.forward_top_down_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
+    }
 
-        let n4 = {
-            let d3 = self.down3.forward(&n3)?;
-            let d3_dt = d3.dtype();
-            let out4_cat = Tensor::cat(&[d3, match_dtype(&td4, d3_dt)?], 1)?;
-            self.out4_res.forward(&self.out4_proj.forward(&out4_cat)?)?
-        };
-        drop(td4);
+    /// Run only the bottom-up stage (`down3`, `out4_proj`, `out4_res`, `down4`, `out5_proj`,
+    /// `out5_res`) from `(n3, td4, p5)`, returning `(n4, n5)`.
+    fn forward_bottom_up(&self, n3: &Tensor, td4: &Tensor, p5: &Tensor) -> Result<(Tensor, Tensor)> {
+        let d3 = self.down3.forward(n3)?;
+        let d3_dt = d3.dtype();
+        let out4_cat = Tensor::cat(&[d3, match_dtype(td4, d3_dt)?], 1)?;
+        let n4 = self.out4_res.forward(&self.out4_proj.forward(&out4_cat)?)?;
 
-        let n5 = {
-            let d4 = self.down4.forward(&n4)?;
-            let d4_dt = d4.dtype();
-            let out5_cat = Tensor::cat(&[d4, match_dtype(p5, d4_dt)?], 1)?;
-            self.out5_res.forward(&self.out5_proj.forward(&out5_cat)?)?
-        };
+        let d4 = self.down4.forward(&n4)?;
+        let d4_dt = d4.dtype();
+        let out5_cat = Tensor::cat(&[d4, match_dtype(p5, d4_dt)?], 1)?;
+        let n5 = self.out5_res.forward(&self.out5_proj.forward(&out5_cat)?)?;
+        Ok((n4, n5))
+    }
 
+    fn forward_levels(&self, s2: &Tensor, p3: &Tensor, p4: &Tensor, p5: &Tensor) -> Result<OmniNeckFeatures> {
+        let (n3, td4) = self.forward_top_down_levels(s2, p3, p4, p5)?;
+        let (n4, n5) = self.forward_bottom_up(&n3, &td4, p5)?;
         Ok(OmniNeckFeatures { n3, n4, n5 })
     }
 
@@ -145,20 +162,67 @@ impl OmniNeck {
     /// Compute only the stride-8 `n3` neck feature map from [`NeckInputs`], skipping the
     /// bottom-up P4 (`down3`, `out4`) and P5 (`down4`, `out5`) stages when seeding `prev_n3`.
     pub(crate) fn forward_n3_only(&self, pyr: &NeckInputs) -> Result<Tensor> {
-        let (_, _, h4, w4) = pyr.p4.dims4()?;
-        let (_, _, h3, w3) = pyr.p3.dims4()?;
+        Ok(self.forward_top_down_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)?.0)
+    }
 
-        let td4 = {
-            let up5 = upsample_to(&pyr.p5, [h4, w4])?;
-            let up5_dt = up5.dtype();
-            let td4_cat = Tensor::cat(&[up5, match_dtype(&pyr.p4, up5_dt)?], 1)?;
-            self.td4_res.forward(&self.td4_proj.forward(&td4_cat)?)?
-        };
-        let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(&pyr.s2)?)?;
-        let up4 = upsample_to(&td4, [h3, w3])?;
-        let up4_dt = up4.dtype();
-        let out3_cat = Tensor::cat(&[up4, match_dtype(&pyr.p3, up4_dt)?, match_dtype(&p2_spd, up4_dt)?], 1)?;
-        self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)
+    /// Compute only stride-8 `n3` features (`td4_proj`, `td4_res`, `p2_proj`, `out3_proj`,
+    /// `out3_res`), skipping the bottom-up `down3/out4/down4/out5` stages.
+    ///
+    /// Bit-identical to `self.forward(pyr)?.n3` while avoiding all `n4`/`n5` compute and memory.
+    pub fn forward_p3_only(&self, pyr: &PerceptionPyramid) -> Result<Tensor> {
+        Ok(self.forward_top_down(pyr)?.0)
+    }
+
+    /// Given a stacked `[c_prev (0..prev_len), c_last (prev_len..prev_len+batch)]`
+    /// [`PerceptionPyramid`], run the top-down stage once across all `prev_len + batch` rows and
+    /// the bottom-up `n4`/`n5` stage ONLY on the trailing `batch` `c_last` rows, returning
+    /// `(neck_last, n3_prev)`.
+    pub(crate) fn forward_pair_offset_last_with_prev_n3(
+        &self,
+        pyr_pair: &PerceptionPyramid,
+        prev_len: usize,
+        batch: usize,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        let (n3_pair, td4_pair) = self.forward_top_down(pyr_pair)?;
+        let n3_prev = n3_pair.narrow(0, 0, prev_len)?;
+        let n3_last = n3_pair.narrow(0, prev_len, batch)?;
+        let td4_last = td4_pair.narrow(0, prev_len, batch)?;
+        let p5_last = pyr_pair.p5.narrow(0, prev_len, batch)?;
+        let (n4_last, n5_last) = self.forward_bottom_up(&n3_last, &td4_last, &p5_last)?;
+        Ok((OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
+    }
+
+    /// Given a stacked `[c_prev (0..batch), c_last (batch..2*batch)]` [`PerceptionPyramid`], run
+    /// the top-down stage once across all `2 * batch` rows and the bottom-up `n4`/`n5` stage ONLY
+    /// on the `batch` `c_last` rows, returning `(neck_last, n3_prev)`.
+    ///
+    /// Because [`OmniNeck`] uses pure GroupNorm + SiLU (strictly per-sample independent), this is
+    /// mathematically bit-identical to running full [`Self::forward`] on all `2 * batch` rows and
+    /// discarding `c_prev`'s `n4`/`n5` while halving bottom-up neck compute and autograd memory.
+    pub(crate) fn forward_pair_last_with_prev_n3(
+        &self,
+        pyr_pair: &PerceptionPyramid,
+        batch: usize,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        self.forward_pair_offset_last_with_prev_n3(pyr_pair, batch, batch)
+    }
+
+    /// Compact [`NeckInputs`] variant of [`Self::forward_pair_last_with_prev_n3`]: runs the
+    /// top-down stage across all `2 * batch` rows and the bottom-up `n4`/`n5` stage ONLY on the
+    /// trailing `batch` `c_last` rows.
+    pub(crate) fn forward_pair_inputs_last_with_prev_n3(
+        &self,
+        pyr_pair: &NeckInputs,
+        batch: usize,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        let (n3_pair, td4_pair) =
+            self.forward_top_down_levels(&pyr_pair.s2, &pyr_pair.p3, &pyr_pair.p4, &pyr_pair.p5)?;
+        let n3_prev = n3_pair.narrow(0, 0, batch)?;
+        let n3_last = n3_pair.narrow(0, batch, batch)?;
+        let td4_last = td4_pair.narrow(0, batch, batch)?;
+        let p5_last = pyr_pair.p5.narrow(0, batch, batch)?;
+        let (n4_last, n5_last) = self.forward_bottom_up(&n3_last, &td4_last, &p5_last)?;
+        Ok((OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
     }
 }
 

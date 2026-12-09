@@ -7,7 +7,9 @@
 //!   `WorldSelfSupervised` training on unlabeled world videos.
 
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
-use folo_data::world::{FrameBox, render_object_mask};
+use folo_data::world::FrameBox;
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 
 use crate::error::{OmniError, Result};
 
@@ -48,6 +50,107 @@ pub fn combine_frame_boxes(
         out.push(merged);
     }
     Ok(out)
+}
+
+/// Rasterize one sample's feathered object importance weights (`1.0 + obj_flow_weight * mask`)
+/// directly into `dst` (which must be pre-filled with `1.0f32` of length `h * w`), iterating only
+/// over each box's tight `[x0 - feather, x1 + feather] x [y0 - feather, y1 + feather]` ROI and
+/// preserving the exact floating-point falloff of `folo_data::world::render_object_mask`.
+///
+/// Returns the exact `f64` sum of all `h * w` elements in `dst`.
+fn rasterize_sample_weights_roi(
+    dst: &mut [f32],
+    boxes: &[FrameBox],
+    h: usize,
+    w: usize,
+    feather: f32,
+    obj_flow_weight: f32,
+) -> f64 {
+    let plane = dst.len();
+    if boxes.is_empty() {
+        return plane as f64;
+    }
+    let feather2 = feather * feather;
+    let inv_feather = if feather > 0.0 { 1.0 / feather } else { 0.0 };
+    let (wf, hf) = (w as f32, h as f32);
+    let max_weight = 1.0 + obj_flow_weight;
+
+    for b in boxes {
+        if !b.cx.is_finite()
+            || !b.cy.is_finite()
+            || !b.w.is_finite()
+            || !b.h.is_finite()
+            || b.w <= 0.0
+            || b.h <= 0.0
+        {
+            continue;
+        }
+        let x0 = ((b.cx - b.w * 0.5) * wf).clamp(0.0, wf);
+        let x1 = ((b.cx + b.w * 0.5) * wf).clamp(0.0, wf);
+        let y0 = ((b.cy - b.h * 0.5) * hf).clamp(0.0, hf);
+        let y1 = ((b.cy + b.h * 0.5) * hf).clamp(0.0, hf);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let px0 = ((x0 - feather).floor().max(0.0) as usize).min(w);
+        let px1 = ((x1 + feather).ceil().clamp(0.0, wf) as usize).min(w);
+        let py0 = ((y0 - feather).floor().max(0.0) as usize).min(h);
+        let py1 = ((y1 + feather).ceil().clamp(0.0, hf) as usize).min(h);
+
+        for py in py0..py1 {
+            let cy_px = py as f32 + 0.5;
+            let dy = if cy_px < y0 {
+                y0 - cy_px
+            } else if cy_px > y1 {
+                cy_px - y1
+            } else {
+                0.0
+            };
+            let dy2 = dy * dy;
+            if dy > 0.0 && dy2 >= feather2 {
+                continue;
+            }
+            let row = &mut dst[py * w..py * w + w];
+            for (px, slot) in row.iter_mut().enumerate().take(px1).skip(px0) {
+                if *slot >= max_weight {
+                    continue;
+                }
+                let cx_px = px as f32 + 0.5;
+                let dx = if cx_px < x0 {
+                    x0 - cx_px
+                } else if cx_px > x1 {
+                    cx_px - x1
+                } else {
+                    0.0
+                };
+                let mask_val = if dx == 0.0 && dy == 0.0 {
+                    1.0
+                } else if feather > 0.0 {
+                    let d2 = dx * dx + dy2;
+                    if d2 < feather2 {
+                        let t = (1.0 - d2.sqrt() * inv_feather).clamp(0.0, 1.0);
+                        t * t
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                if mask_val > 0.0 {
+                    let w_val = 1.0 + obj_flow_weight * mask_val;
+                    if w_val > *slot {
+                        *slot = w_val;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sample_sum = 0.0f64;
+    for &v in dst.iter() {
+        sample_sum += v as f64;
+    }
+    sample_sum
 }
 
 /// Build a batch-mean-normalized `[B, 1, H, W]` `F32` spatial importance weight map from per-sample
@@ -96,23 +199,51 @@ pub fn build_object_weight_map(
         OmniError::Invalid(format!("build_object_weight_map: batch size {b} * {plane} overflows usize"))
     })?;
 
-    let mut weights = Vec::with_capacity(total);
-    let mut sum = 0.0f64;
-    for sample_boxes in boxes_per_sample {
-        if sample_boxes.is_empty() {
-            weights.extend(std::iter::repeat_n(1.0f32, plane));
-            sum += plane as f64;
+    let feather = if feather_px > 0.0 { feather_px } else { 0.0 };
+    let mut weights = vec![1.0f32; total];
+
+    let sum: f64 = {
+        #[cfg(not(target_arch = "wasm32"))]
+        if b >= 2 && total >= 65_536 {
+            let sample_sums: Vec<f64> = weights
+                .par_chunks_mut(plane)
+                .zip(boxes_per_sample.par_iter())
+                .map(|(slice, sample_boxes)| {
+                    rasterize_sample_weights_roi(slice, sample_boxes, h, w, feather, obj_flow_weight)
+                })
+                .collect();
+            sample_sums.into_iter().sum()
         } else {
-            let mask = render_object_mask(sample_boxes, w, h, feather_px);
-            for &m in &mask {
-                let v = 1.0 + obj_flow_weight * m.clamp(0.0, 1.0);
-                weights.push(v);
-                sum += v as f64;
+            let mut acc = 0.0f64;
+            for (slice, sample_boxes) in weights.chunks_mut(plane).zip(boxes_per_sample.iter()) {
+                acc += rasterize_sample_weights_roi(slice, sample_boxes, h, w, feather, obj_flow_weight);
             }
+            acc
         }
-    }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut acc = 0.0f64;
+            for (slice, sample_boxes) in weights.chunks_mut(plane).zip(boxes_per_sample.iter()) {
+                acc += rasterize_sample_weights_roi(slice, sample_boxes, h, w, feather, obj_flow_weight);
+            }
+            acc
+        }
+    };
 
     let inv_mean = (1.0 / (sum / total as f64).max(1e-6)) as f32;
+    #[cfg(not(target_arch = "wasm32"))]
+    if b >= 2 && total >= 65_536 {
+        weights.par_chunks_mut(plane).for_each(|slice| {
+            for v in slice {
+                *v *= inv_mean;
+            }
+        });
+    } else {
+        for v in &mut weights {
+            *v *= inv_mean;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
     for v in &mut weights {
         *v *= inv_mean;
     }

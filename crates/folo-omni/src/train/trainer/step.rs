@@ -1,8 +1,9 @@
-//! Microbatch forward/backward steps, optimizer update, encoder-freeze RAII guard, CPU snapshot
-//! helpers, and loss aggregation helpers for [`super::OmniTrainer`].
+//! Microbatch forward/backward steps (with deferred GPU scalar readbacks to keep `forward ->
+//! backward` and `grad_accum_steps` windows fully pipelined), optimizer updates, encoder-freeze
+//! RAII guard, CPU weight snapshots, and loss aggregation helpers for [`super::OmniTrainer`].
 
 use folo_api::OmniTrainMode;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Batch;
 use folo_data::world::SequenceBatch;
 use folo_nn::{ModelEma, Module};
@@ -18,7 +19,7 @@ use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 use crate::model::FoloOmniModel;
-use crate::objective::OmniLossValues;
+use crate::objective::{OmniLossTensors, OmniLossValues};
 
 /// RAII guard restoring `requires_grad` on frozen `encoder.*` and `neck.*` parameters when an
 /// epoch completes, stops early, or returns an error.
@@ -47,6 +48,17 @@ impl Drop for RestoreGrad {
     }
 }
 
+/// Result of one microbatch forward + backward pass:
+/// - On CPU, scalar loss values are read immediately (zero sync overhead) and backward is skipped
+///   early on non-finite losses.
+/// - On GPU, `backward_and_accumulate` executes immediately without a mid-step host sync barrier
+///   and the packed `[10]` on-device loss tensor is deferred to the end of the accumulation window
+///   for a single batched GPU→CPU readback right before `apply_optimizer_step`.
+pub(super) enum PendingMicrobatchLoss {
+    Immediate(OmniLossValues, bool),
+    Deferred { packed: Tensor, known_finite: bool },
+}
+
 impl OmniTrainer {
     /// Run one standalone world microbatch + optimizer step directly (useful for tests/custom loops).
     ///
@@ -67,7 +79,7 @@ impl OmniTrainer {
             }
         };
         let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
-        let (mut vals, finite) = self.forward_backward_world_microbatch(
+        let pending = self.forward_backward_world_microbatch(
             batch,
             n as f32,
             0,
@@ -76,6 +88,7 @@ impl OmniTrainer {
             has_dones,
             o2m_w,
         )?;
+        let (mut vals, finite) = resolve_single_pending(pending)?;
         let mut sums = [0.0f64; 10];
         let mut win_sums = [0.0f64; 10];
         if finite {
@@ -103,7 +116,8 @@ impl OmniTrainer {
             .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
         let n = batch.len().max(1);
         let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
-        let (vals, finite) = self.forward_backward_vision_microbatch(batch, n as f32, o2m_w)?;
+        let pending = self.forward_backward_vision_microbatch(batch, n as f32, o2m_w)?;
+        let (vals, finite) = resolve_single_pending(pending)?;
         self.apply_optimizer_step(n, finite)?;
         Ok(vals)
     }
@@ -118,7 +132,7 @@ impl OmniTrainer {
         has_rewards: bool,
         has_dones: bool,
         o2m_w: f32,
-    ) -> Result<(OmniLossValues, bool)> {
+    ) -> Result<PendingMicrobatchLoss> {
         let step_count = self.optimizer.step_count();
         let warmup_iters = self.cfg.warmup_iters(steps_per_epoch);
         let eff_sf_prob = effective_self_forcing_prob(
@@ -142,7 +156,7 @@ impl OmniTrainer {
             .ok_or_else(|| OmniError::Invalid("missing `omni` RNG stream".into()))?;
         let teacher = self.ema.as_ref().map(ModelEma::module);
 
-        let (total_opt, vals, finite) = if self.cfg.bptt_steps > 1 {
+        let (total, tensors) = if self.cfg.bptt_steps > 1 {
             let _amp = self.cfg.amp.then(folo_core::autocast);
             compute_omni_bptt_microbatch(
                 &self.objective,
@@ -203,16 +217,24 @@ impl OmniTrainer {
                     rng,
                 )?
             };
-            let vals = tensors.download_values(self.cfg.device)?;
-            let ok = vals.is_finite();
-            (ok.then_some(tensors.total), vals, ok)
+            (tensors.total.clone(), tensors)
         };
 
-        let Some(total) = total_opt.filter(|_| finite) else {
-            return Ok((vals, false));
-        };
-        self.backward_and_accumulate(total, loss_scale_factor)?;
-        Ok((vals, true))
+        if self.cfg.device.is_cpu() {
+            let vals = tensors.download_values(Device::Cpu)?;
+            let ok = tensors.known_finite && vals.is_finite() && total.requires_grad();
+            if ok {
+                self.backward_and_accumulate(total, loss_scale_factor)?;
+            }
+            Ok(PendingMicrobatchLoss::Immediate(vals, ok))
+        } else {
+            let packed = tensors.pack_10(self.cfg.device)?;
+            let can_backward = tensors.known_finite && total.requires_grad();
+            if can_backward {
+                self.backward_and_accumulate(total, loss_scale_factor)?;
+            }
+            Ok(PendingMicrobatchLoss::Deferred { packed, known_finite: can_backward })
+        }
     }
 
     pub(super) fn forward_backward_vision_microbatch(
@@ -220,7 +242,7 @@ impl OmniTrainer {
         batch: &Batch,
         loss_scale_factor: f32,
         o2m_w: f32,
-    ) -> Result<(OmniLossValues, bool)> {
+    ) -> Result<PendingMicrobatchLoss> {
         let model_in = if let Some(ref vae) = self.vae {
             let [_, _, h, w] = batch.shape;
             let max_enc = auto_latent_encode_batch(vae, [w as u32, h as u32]);
@@ -228,17 +250,46 @@ impl OmniTrainer {
         } else {
             vision_batch_to_neg_one_tensor(batch, self.cfg.device)?
         };
-        let loss = {
+        let (det_t, det_known_finite) = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
-            self.objective.compute_vision_only_step_with_o2m(&self.model, &model_in, &batch.targets, o2m_w)?
+            self.objective.compute_vision_only_step_tensor(&self.model, &model_in, &batch.targets, o2m_w)?
         };
-        let vals = loss.values();
-        let ok = vals.is_finite();
-        if !ok {
-            return Ok((vals, false));
+        if self.cfg.device.is_cpu() {
+            let det_val = with_autocast(false, || -> Result<f32> {
+                Ok(det_t.detach().to_device(Device::Cpu)?.item::<f32>()?)
+            })?;
+            let vals = OmniLossValues { total: det_val, det: det_val, ..OmniLossValues::default() };
+            let ok = det_known_finite && vals.is_finite() && det_t.requires_grad();
+            if ok {
+                self.backward_and_accumulate(det_t, loss_scale_factor)?;
+            }
+            Ok(PendingMicrobatchLoss::Immediate(vals, ok))
+        } else {
+            let packed = with_autocast(false, || -> Result<Tensor> {
+                let d1 = det_t.detach().reshape([1])?;
+                let z = Tensor::zeros_with([1], DType::F32, self.cfg.device)?;
+                Ok(Tensor::cat(
+                    &[
+                        d1.clone(),
+                        z.clone(),
+                        z.clone(),
+                        d1,
+                        z.clone(),
+                        z.clone(),
+                        z.clone(),
+                        z.clone(),
+                        z.clone(),
+                        z,
+                    ],
+                    0,
+                )?)
+            })?;
+            let can_backward = det_known_finite && det_t.requires_grad();
+            if can_backward {
+                self.backward_and_accumulate(det_t, loss_scale_factor)?;
+            }
+            Ok(PendingMicrobatchLoss::Deferred { packed, known_finite: can_backward })
         }
-        self.backward_and_accumulate(loss.total, loss_scale_factor)?;
-        Ok((vals, true))
     }
 
     fn backward_and_accumulate(&mut self, total: Tensor, loss_scale_factor: f32) -> Result<()> {
@@ -289,6 +340,55 @@ impl OmniTrainer {
         self.acc.zero();
         Ok(finite)
     }
+}
+
+pub(super) fn resolve_single_pending(pending: PendingMicrobatchLoss) -> Result<(OmniLossValues, bool)> {
+    match pending {
+        PendingMicrobatchLoss::Immediate(vals, finite) => Ok((vals, finite)),
+        PendingMicrobatchLoss::Deferred { packed, known_finite } => {
+            let vals = OmniLossTensors::download_packed_many(&[packed])?.pop().expect("single packed loss");
+            let finite = known_finite && vals.is_finite();
+            Ok((vals, finite))
+        }
+    }
+}
+
+/// Resolve all pending microbatch losses in an accumulation window with at most ONE packed
+/// GPU→CPU transfer, accumulating finite microbatches into epoch and window sums and returning
+/// whether every microbatch in the window was finite.
+pub(super) fn flush_pending_window(
+    pending: &mut Vec<(PendingMicrobatchLoss, usize)>,
+    sums: &mut [f64; 10],
+    finite_samples: &mut u64,
+    win_sums: &mut [f64; 10],
+    win_finite_samples: &mut u64,
+) -> Result<bool> {
+    let mut deferred_tensors = Vec::new();
+    for (item, _) in pending.iter() {
+        if let PendingMicrobatchLoss::Deferred { packed, .. } = item {
+            deferred_tensors.push(packed.clone());
+        }
+    }
+    let mut deferred_iter = OmniLossTensors::download_packed_many(&deferred_tensors)?.into_iter();
+    let mut window_finite = true;
+    for (item, b_n) in pending.drain(..) {
+        let (bl, mb_finite) = match item {
+            PendingMicrobatchLoss::Immediate(v, ok) => (v, ok),
+            PendingMicrobatchLoss::Deferred { known_finite, .. } => {
+                let v = deferred_iter.next().expect("matched deferred count");
+                let ok = known_finite && v.is_finite();
+                (v, ok)
+            }
+        };
+        if mb_finite {
+            accumulate_loss_sums(sums, &bl, b_n as f64);
+            *finite_samples += b_n as u64;
+            accumulate_loss_sums(win_sums, &bl, b_n as f64);
+            *win_finite_samples += b_n as u64;
+        }
+        window_finite &= mb_finite;
+    }
+    Ok(window_finite)
 }
 
 /// Snapshot every tensor in `model` into detached, independent CPU-resident tensors (zero GPU VRAM).
@@ -473,13 +573,21 @@ pub(super) fn average_loss_sums(sums: &[f64; 10], finite_samples: u64, total_sam
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use folo_api::OmniTrainMode;
     use folo_core::Device;
     use folo_core::rng::Rng;
-    use folo_data::Batch;
+    use folo_data::synthetic::{SyntheticConfig, write_yolo};
+    use folo_data::{Batch, ImageFormat, Split, open};
     use folo_nn::Module;
-    use folo_world::{WorldVae, WorldVaeConfig};
+    use folo_test_support::TestDir;
+    use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
 
-    use super::encode_vision_batch_chunked;
+    use super::{encode_vision_batch_chunked, flush_pending_window, snapshot_model_cpu};
+    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::model::FoloOmniModel;
+    use crate::train::{OmniTrainConfig, OmniTrainer};
 
     #[test]
     fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
@@ -513,5 +621,147 @@ mod tests {
 
         let bad_batch = Batch { images: images[..10].to_vec(), ..batch };
         assert!(encode_vision_batch_chunked(&vae, &bad_batch, Device::Cpu, 2).is_err());
+    }
+
+    fn make_vision_batch(fill: f32) -> Batch {
+        Batch {
+            images: vec![fill; 3 * 32 * 32],
+            images_u8: Vec::new(),
+            shape: [1, 3, 32, 32],
+            targets: vec![[0.0, 0.0, 0.5, 0.5, 0.25, 0.25]],
+            meta: Vec::new(),
+        }
+    }
+
+    fn verify_non_finite_second_microbatch_in_grad_accum_window(device: Device, amp: bool) {
+        let ds_dir = TestDir::new("omni-nan-vision-accum");
+        let synth_cfg = SyntheticConfig { images: 2, imgsz: 32, seed: 701, ..Default::default() };
+        write_yolo(&synth_cfg, ds_dir.path(), ImageFormat::Png).unwrap();
+        let loaded = open(ds_dir.path()).unwrap();
+        let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
+
+        let mcfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            loaded.classes.len(),
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_class_names(loaded.classes.clone());
+        let model = FoloOmniModel::new(mcfg, &mut Rng::seed(702)).unwrap();
+
+        let cfg = OmniTrainConfig {
+            mode: OmniTrainMode::VisionOnly,
+            epochs: 1,
+            batch_size: 1,
+            grad_accum_steps: 2,
+            lr0: 1e-3,
+            weight_decay: 0.0,
+            warmup_epochs: 0.0,
+            use_ema: false,
+            amp,
+            val_every: 0,
+            seed: 703,
+            device,
+            ..OmniTrainConfig::default()
+        };
+        let mut trainer = OmniTrainer::new_vision(model, train_ds, None, cfg, None).unwrap();
+        if amp {
+            // Start at an F16-safe loss scale so clean follow-up windows apply immediately without
+            // needing extra initial GradScaler backoff rounds.
+            trainer.scaler = Some(folo_nn::amp::GradScaler::with_options(256.0, 2.0, 0.5, 2000).unwrap());
+        }
+        let init_snap = snapshot_model_cpu(trainer.model()).unwrap();
+        let init_scale = trainer.scaler.as_ref().map(|s| s.scale());
+
+        let batch_good = make_vision_batch(0.4);
+        let mut batch_nan = make_vision_batch(0.4);
+        batch_nan.images[0] = f32::NAN;
+
+        // Window 1: microbatch 1 is finite (accumulates gradients), microbatch 2 is NaN (detached
+        // scalar from det_loss). Must skip backward() without autograd error and clear self.acc!
+        let mut pending = Vec::with_capacity(2);
+        pending.push((trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
+        pending.push((trainer.forward_backward_vision_microbatch(&batch_nan, 1.0, 0.5).unwrap(), 1));
+
+        let mut sums = [0.0f64; 10];
+        let mut finite_samples = 0u64;
+        let mut win_sums = [0.0f64; 10];
+        let mut win_finite_samples = 0u64;
+        let win_finite = flush_pending_window(
+            &mut pending,
+            &mut sums,
+            &mut finite_samples,
+            &mut win_sums,
+            &mut win_finite_samples,
+        )
+        .unwrap();
+        assert!(!win_finite, "window containing a NaN microbatch must report non-finite");
+        assert_eq!(win_finite_samples, 1, "finite microbatch 1 loss should still be recorded");
+
+        let applied = trainer.apply_optimizer_step(2, win_finite).unwrap();
+        assert!(!applied, "optimizer step must be skipped on non-finite accumulation window");
+        assert_eq!(trainer.step_count(), 0);
+        if let Some(prev_scale) = init_scale {
+            assert!(
+                trainer.scaler.as_ref().unwrap().scale() < prev_scale,
+                "GradScaler must back off scale after skipped non-finite window"
+            );
+        }
+        // Weights must remain bit-identical to before window 1 (proving microbatch 1 grads were discarded).
+        let after_skip = snapshot_model_cpu(trainer.model()).unwrap();
+        for ((na, ta), (nb, tb)) in init_snap.iter().zip(&after_skip) {
+            assert_eq!(na, nb);
+            let va: Vec<u32> = ta.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+            let vb: Vec<u32> = tb.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+            assert_eq!(va, vb, "parameter `{na}` mutated on skipped window");
+        }
+
+        // Also verify standalone step_vision_batch with NaN skips cleanly without autograd error.
+        let nan_vals = trainer.step_vision_batch(&batch_nan).unwrap();
+        assert!(!nan_vals.is_finite());
+        assert_eq!(trainer.step_count(), 0);
+
+        // Window 2: two clean finite microbatches must succeed and update weights cleanly!
+        let mut win_sums2 = [0.0f64; 10];
+        let mut win_finite2 = 0u64;
+        pending.push((trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
+        pending.push((trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
+        let ok2 = flush_pending_window(
+            &mut pending,
+            &mut sums,
+            &mut finite_samples,
+            &mut win_sums2,
+            &mut win_finite2,
+        )
+        .unwrap();
+        assert!(ok2, "clean follow-up window must be finite");
+        assert_eq!(win_finite2, 2);
+        let applied2 = trainer.apply_optimizer_step(2, ok2).unwrap();
+        assert!(applied2, "clean follow-up window must apply optimizer step");
+        assert_eq!(trainer.step_count(), 1);
+        for nt in trainer.model().named_tensors() {
+            let vals = nt.tensor.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            assert!(vals.iter().all(|v| v.is_finite()), "non-finite model tensor `{}`", nt.name);
+        }
+    }
+
+    #[test]
+    fn vision_only_non_finite_second_microbatch_skips_cleanly_cpu_and_gpu() {
+        verify_non_finite_second_microbatch_in_grad_accum_window(Device::Cpu, false);
+
+        let Ok(ctx) = folo_gpu::GpuContext::shared() else {
+            return;
+        };
+        if ctx.summary().device_type == "Cpu" {
+            return;
+        }
+        let Ok(gpu_dev) = folo_gpu::init() else {
+            return;
+        };
+        verify_non_finite_second_microbatch_in_grad_accum_window(gpu_dev, false);
+        if ctx.caps().shader_f16 {
+            verify_non_finite_second_microbatch_in_grad_accum_window(gpu_dev, true);
+        }
     }
 }
