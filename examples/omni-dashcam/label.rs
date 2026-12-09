@@ -15,7 +15,7 @@ use folo_vision::{Precision, PredictConfig, Predictor, TtaConfig};
 
 use crate::{
     CLASS_NAMES, ClipMeta, DatasetMetaJson, FPS, IMG_SIZE, action_space, corridor_hazard_risk, parse_arg_str,
-    work_dir_from_args,
+    validate_known_flags, work_dir_from_args,
 };
 
 fn map_coco_to_traffic(dets: &[Detection], w: f32, h: f32) -> Vec<FrameBox> {
@@ -303,6 +303,7 @@ fn replace_dir_atomically(staging: &Path, dst: &Path) -> Result<(), Box<dyn std:
 
 pub fn run_label(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
+    validate_known_flags(args, &["--work-dir", "--device", "--teacher", "--reuse-boxes"], &[])?;
     let root = work_dir_from_args(args)?;
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
     let reuse_boxes_dir = parse_arg_str(args, "--reuse-boxes")?.map(PathBuf::from);

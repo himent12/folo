@@ -14,7 +14,8 @@ use image::{ImageBuffer, Rgb, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, IMG_SIZE, corridor_hazard_risk, parse_arg_str, work_dir_from_args,
+    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, IMG_SIZE, corridor_hazard_risk, parse_arg_str,
+    validate_known_flags, work_dir_from_args,
 };
 
 #[derive(Deserialize)]
@@ -154,15 +155,18 @@ fn save_png(img: &Image, path: &Path, sz: u32) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-fn eval_value(vh: &WorldValueHead, engine: &OmniRolloutEngine<FoloOmniModel>) -> f64 {
+fn eval_value(
+    vh: &WorldValueHead,
+    engine: &OmniRolloutEngine<FoloOmniModel>,
+) -> Result<f64, Box<dyn std::error::Error>> {
     let _ng = no_grad();
-    vh.predict_value(&engine.state().context)
-        .ok()
-        .and_then(|t| t.to_dtype(DType::F32).ok())
-        .and_then(|t| t.to_device(Device::Cpu).ok())
-        .and_then(|t| t.to_vec::<f32>().ok())
-        .and_then(|v| v.first().copied())
-        .unwrap_or(0.0) as f64
+    let v = vh
+        .predict_value(&engine.state().context)?
+        .to_dtype(DType::F32)?
+        .to_device(Device::Cpu)?
+        .to_vec::<f32>()?;
+    let val = v.first().copied().ok_or("WorldValueHead::predict_value returned an empty tensor")?;
+    Ok(val as f64)
 }
 
 fn load_model_device(path: &Path, device: Device) -> Result<FoloOmniModel, Box<dyn std::error::Error>> {
@@ -176,6 +180,7 @@ fn load_model_device(path: &Path, device: Device) -> Result<FoloOmniModel, Box<d
 
 pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
+    validate_known_flags(args, &["--work-dir", "--device", "--out-subdir", "--value-head"], &[])?;
     let root = work_dir_from_args(args)?;
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
     let device = match device_str.as_str() {
@@ -218,6 +223,15 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let model_roll = load_model_device(&model_path, device)?;
     let model_td = load_model_device(&model_path, device)?;
     let vh = WorldValueHead::load_folo(&vh_path, device)?;
+    let expected_vh_ch = model_roll.config().latent_channels * model_roll.config().context_len;
+    if vh.config().in_channels != expected_vh_ch {
+        return Err(format!(
+            "incompatible --value-head `{}`: expected in_channels={expected_vh_ch}, got {}",
+            vh_path.display(),
+            vh.config().in_channels
+        )
+        .into());
+    }
     let model_arch = format!("folo-omni-{:?}", model_roll.config().scale).to_lowercase();
     let model_params = model_roll.num_parameters() as u64;
 
@@ -263,19 +277,16 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             let detect_ms = td_start.elapsed().as_secs_f64() * 1000.0;
             let cur_risk = dets_corridor_risk(&td_out.detections);
 
-            let mut ctx_frames = Vec::with_capacity(CONTEXT_LEN);
-            let mut ctx_acts = Vec::with_capacity(CONTEXT_LEN - 1);
-            for k in 0..CONTEXT_LEN {
-                let back = CONTEXT_LEN - 1 - k;
-                let idx = ti.saturating_sub(back);
-                ctx_frames.push(frames_192[idx].clone());
-                if k + 1 < CONTEXT_LEN {
-                    ctx_acts.push(Action::Discrete(clip.actions_4hz[idx]));
-                }
-            }
+            // Strictly causal context: pass only observed frames [start..=ti] and completed
+            // transitions [start..ti] so early ticks pad missing history with null actions
+            // rather than peeking at future frame transitions.
+            let ctx_start = ti.saturating_sub(CONTEXT_LEN - 1);
+            let ctx_frames = &frames_192[ctx_start..=ti];
+            let ctx_acts: Vec<Action> =
+                (ctx_start..ti).map(|idx| Action::Discrete(clip.actions_4hz[idx])).collect();
 
             let plan_start = Instant::now();
-            engine.reset_frames_with_actions(&ctx_frames, &ctx_acts, Some((ci * 1000 + ti) as u64))?;
+            engine.reset_frames_with_actions(ctx_frames, &ctx_acts, Some((ci * 1000 + ti) as u64))?;
             let base_state = engine.fork_state();
 
             let mut branches = Vec::with_capacity(5);
@@ -314,7 +325,7 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                         h4_d = dets;
                     }
                 }
-                let term_v = eval_value(&vh, &engine);
+                let term_v = eval_value(&vh, &engine)?;
                 let rl_score = cum_r + disc * term_v - 0.55 * mean_rsk - 1.5 * max_d;
                 branches.push(ActionEvalOut {
                     action_id: a_id,
@@ -339,13 +350,18 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             save_png(&branch_h2_imgs[best_idx], &imag_dir.join(&h2_name), 256)?;
             save_png(&branch_h4_imgs[best_idx], &imag_dir.join(&h4_name), 256)?;
 
-            let obs_act = clip.actions_4hz[ti] as usize;
+            let (obs_act_name, obs_spd) = if ti == 0 {
+                ("N/A".to_string(), 0.0)
+            } else {
+                let prev_a = clip.actions_4hz[ti - 1] as usize;
+                (ACTION_NAMES.get(prev_a).copied().unwrap_or("Unknown").to_string(), clip.speeds_4hz[ti - 1])
+            };
             ticks_out.push(TickTelemetry {
                 tick_idx: ti,
                 clip_time_s: ti as f64 / manifest.model_hz as f64,
                 global_time_s: global_tick as f64 / manifest.model_hz as f64,
-                observed_ego_action: ACTION_NAMES[obs_act.min(4)].to_string(),
-                observed_ego_speed: clip.speeds_4hz[ti],
+                observed_ego_action: obs_act_name,
+                observed_ego_speed: obs_spd,
                 detect_ms,
                 plan_ms,
                 step_ms: step_ms_acc / 20.0,

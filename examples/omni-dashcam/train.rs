@@ -19,11 +19,38 @@ use folo_world::{
 
 use crate::{
     CLASS_NAMES, CONTEXT_LEN, IMG_SIZE, NUM_CLASSES, action_space, has_flag, parse_arg, parse_arg_str,
-    work_dir_from_args,
+    validate_known_flags, work_dir_from_args,
 };
 
 pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
+    validate_known_flags(
+        args,
+        &[
+            "--work-dir",
+            "--device",
+            "--out-subdir",
+            "--epochs",
+            "--batch",
+            "--grad-accum",
+            "--lr",
+            "--head-lr-scale",
+            "--bptt",
+            "--memory-channels",
+            "--sf",
+            "--sf-steps",
+            "--rare-oversample",
+            "--perceptual",
+            "--det-weight",
+            "--fdet-weight",
+            "--ffeat-weight",
+            "--obj-flow",
+            "--warm-start",
+            "--scale",
+            "--vh-epochs",
+        ],
+        &["--amp"],
+    )?;
     let root = work_dir_from_args(args)?;
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
     let device = match device_str.as_str() {

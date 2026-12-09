@@ -105,6 +105,34 @@ pub fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+/// Reject unknown/typo flags and stray positional tokens before doing any device or filesystem work.
+pub fn validate_known_flags(
+    args: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if let Some((flag, _)) = tok.split_once('=') {
+            if !value_flags.contains(&flag) {
+                return Err(format!("unknown flag `{flag}` in `{tok}`").into());
+            }
+            i += 1;
+        } else if value_flags.contains(&tok) {
+            if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+                return Err(format!("flag `{tok}` requires a value").into());
+            }
+            i += 2;
+        } else if bool_flags.contains(&tok) {
+            i += 1;
+        } else {
+            return Err(format!("unknown argument `{tok}`").into());
+        }
+    }
+    Ok(())
+}
+
 pub fn work_dir_from_args(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(parse_arg_str(args, "--work-dir")?
         .map(PathBuf::from)

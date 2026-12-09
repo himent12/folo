@@ -17,7 +17,7 @@ use folo_world::{OdeSolver, SampleConfig, WorldValueHead};
 
 use crate::{
     ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, DT_SEC, DatasetMetaJson, IMG_SIZE, NUM_CLASSES, parse_arg,
-    parse_arg_str, work_dir_from_args,
+    parse_arg_str, validate_known_flags, work_dir_from_args,
 };
 
 use self::metrics::{
@@ -29,6 +29,11 @@ use self::rl_mpc::{run_acs_and_rl_mpc, run_stress_recovery};
 
 pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
+    validate_known_flags(
+        args,
+        &["--work-dir", "--device", "--out-subdir", "--sample-steps", "--value-head"],
+        &[],
+    )?;
     let root = work_dir_from_args(args)?;
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
     let device = match device_str.as_str() {
@@ -58,6 +63,17 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let (model, _) = load_model_on_device(&model_path, device)?;
     let vh = WorldValueHead::load_folo(&vh_path, device)?;
+    let expected_vh_ch = model.config().latent_channels * model.config().context_len;
+    if vh.config().in_channels != expected_vh_ch {
+        return Err(format!(
+            "incompatible --value-head `{}`: expected in_channels={expected_vh_ch} (latent_channels={} * context_len={}), got {}",
+            vh_path.display(),
+            model.config().latent_channels,
+            model.config().context_len,
+            vh.config().in_channels
+        )
+        .into());
+    }
     let model_arch = format!("folo-omni-{:?}", model.config().scale).to_lowercase();
     let model_params = model.num_parameters() as u64;
     println!(
@@ -217,7 +233,8 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let clean_f1 = (2 * clean_tp) as f64 / (2 * clean_tp + clean_fp + clean_fn).max(1) as f64;
     let mut clean_per_cls = [0.0f64; 3];
     for (c, slot) in clean_per_cls.iter_mut().enumerate() {
-        *slot = clean_rep.per_class.get(c).map(|r| r.map50 as f64).unwrap_or(0.0);
+        *slot =
+            clean_rep.per_class.iter().find(|r| r.class == c as u32).map(|r| r.map50 as f64).unwrap_or(0.0);
     }
     let rollout_step_ms = rollout_ms_sum / rollout_step_count.max(1) as f64;
     let rollout_fps = 1000.0 / rollout_step_ms.max(1e-6);

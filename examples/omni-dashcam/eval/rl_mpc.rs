@@ -125,8 +125,10 @@ pub fn run_stress_recovery(
             (2 * f1_stats[1].0) as f64 / (2 * f1_stats[1].0 + f1_stats[1].1 + f1_stats[1].2).max(1) as f64;
         let (mut pc_off, mut pc_on) = ([0.0; 3], [0.0; 3]);
         for c in 0..3 {
-            pc_off[c] = r_off.per_class.get(c).map(|r| r.map50 as f64).unwrap_or(0.0);
-            pc_on[c] = r_on.per_class.get(c).map(|r| r.map50 as f64).unwrap_or(0.0);
+            pc_off[c] =
+                r_off.per_class.iter().find(|r| r.class == c as u32).map(|r| r.map50 as f64).unwrap_or(0.0);
+            pc_on[c] =
+                r_on.per_class.iter().find(|r| r.class == c as u32).map(|r| r.map50 as f64).unwrap_or(0.0);
         }
         println!(
             "  {:38} | OFF mAP@50={:.3} (F1={:.3}) -> ON mAP@50={:.3} (F1={:.3}) | delta={:+.3}",
@@ -278,7 +280,7 @@ pub fn run_acs_and_rl_mpc(
                 mean_rsk += corridor_hazard_risk(&tuples) as f64 / 4.0;
                 last_img = out.frame_image()?;
             }
-            let term_v = eval_value_from_state(vh, engine);
+            let term_v = eval_value_from_state(vh, engine)?;
             branch_frames.push(last_img);
             branch_rew[a as usize] = cum_r;
             branch_risk[a as usize] = mean_rsk;
@@ -387,7 +389,7 @@ pub fn run_acs_and_rl_mpc(
             plan_ms: pol_ms[pi] / n,
         };
         println!(
-            "  {:42} | Ret={:+.3} | Risk={:.3} | V(sH)={:+.3} | Safe={:.1}% | HumanAgree={:.1}% (Yield={:.0}%, Go={:.0}%)",
+            "  {:42} | Ret={:+.3} | Risk={:.3} | V(sH)={:+.3} | Safe={:.1}% | InstrAgree={:.1}% (Yield={:.0}%, Go={:.0}%)",
             pm.name,
             pm.mean_imagined_return,
             pm.mean_corridor_risk,
@@ -445,7 +447,7 @@ pub fn run_acs_and_rl_mpc(
             mean_rsk += corridor_hazard_risk(&tuples) as f64 / 4.0;
             last_img = out.frame_image()?;
         }
-        let term_v = eval_value_from_state(vh, engine);
+        let term_v = eval_value_from_state(vh, engine)?;
         save_upscaled_png(&last_img, &out_dir.join(fname), 256)?;
         cf_branches.push(CounterfactualBranch {
             action_id: a_id,

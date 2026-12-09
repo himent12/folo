@@ -18,7 +18,7 @@ Inside one pure-GroupNorm Rust + WGSL model — with zero external ML frameworks
    pixel re-encoding at `+0.5 s`, `+1.5 s`, and `+2.0 s` while matching within `0.012` at `+1.0 s`).
 4. **Counterfactual RL + MPC planning (`WorldValueHead` TD(λ) + corridor risk):** evaluates all 5 counterfactual action
    branches `+1.0 s` ahead at every tick, combining neural rewards, DreamerV3-style TD(λ) terminal value bootstrapping
-   (`MAE = 0.0480`), and ego-corridor hazard risk into a live telemetry HUD.
+   (training `MAE = 0.0480`), and ego-corridor hazard risk into a live telemetry HUD.
 
 <p align="center">
   <img src="../../docs/img/omni-dashcam/hud-traffic.webp" alt="FOLO-Omni V3 28.31M live telemetry HUD on an unseen real dashcam clip showing 93% cyclist and vehicle detections, dashed +1.0s anticipated trajectories, +0.5s and +1.0s open-loop imagined frames, 5-branch counterfactual MPC scores, and scrolling risk and TD(lambda) value sparklines at 168 FPS." width="860">
@@ -160,7 +160,7 @@ context. `V3-Ep16` and `V3.5-Ep2` were trained online on **NVIDIA A100-SXM4-40GB
 | Severe Low-Light `12%` (OFF → ON mAP@50) | — | 0.589 → **0.610** | 0.518 → 0.538 (`+0.020`) | 0.513 → 0.540 (**`+0.027`**) |
 | 1-Frame Blackout (OFF → ON mAP@50 / F1) | 0.000 → 0.351 | 0.000 → **0.502** | 0.000 → 0.476 (`0.518`) | 0.000 → 0.470 (**F1 `0.556`**) |
 | 2-Frame Blackout (OFF → ON mAP@50 / F1) | 0.000 → — | 0.000 → 0.239 | 0.000 → **0.247** (`0.348`) | 0.000 → 0.236 (**F1 `0.362`**) |
-| TD(λ) `WorldValueHead` MAE / RL `V(sH)` | 0.145 / `-1.901` | 0.1208 / `+0.138` | **0.0480 / `+0.377`** | **0.0480** / `+0.279` |
+| TD(λ) `WorldValueHead` Train MAE / Val RL `V(sH)` | 0.145 / `-1.901` | 0.1208 / `+0.138` | **0.0480 / `+0.377`** | **0.0480** / `+0.279` |
 | RL+MPC Instruction Agreement (`Yield / Go`) | 40% (`62% / 0%`) | 40% (`23% / 71%`) | **55% (`54% / 57%`)** | 25% (`0% / 71%`) |
 
 *†`V3.5-Ep2` shares the identical `28.31 M` `folo-omni-s` architecture (`151.3 FPS` on `V3-Ep16`, `146.9 FPS` on `V3.5-Ep6` uncontested on A100; the initial `V3.5-Ep2` eval ran at `61.2 FPS` while sharing the GPU with a trailing Stage 2B job). Note also that pre-PR-1003 table FPS was measured around `engine.step()` submission; `examples/omni-dashcam/eval/` now includes frame readback inside the rollout timer so reported FPS reflects synchronized GPU execution.*

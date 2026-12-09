@@ -445,7 +445,8 @@ impl MethodAccum {
         let (mut tot_err, mut tot_iou, mut tot_m) = (0.0, 0.0, 0usize);
         let (mut tot_tp, mut tot_fp, mut tot_fn) = (0usize, 0usize, 0usize);
         for c in 0..NUM_CLASSES {
-            let ap50 = rep.per_class.get(c).map(|r| r.map50 as f64).unwrap_or(0.0);
+            let ap50 =
+                rep.per_class.iter().find(|r| r.class == c as u32).map(|r| r.map50 as f64).unwrap_or(0.0);
             let m = self.matched[c];
             tot_err += self.err_sum[c];
             tot_iou += self.iou_sum[c];
@@ -478,15 +479,18 @@ impl MethodAccum {
     }
 }
 
-pub fn eval_value_from_state(vh: &WorldValueHead, engine: &OmniRolloutEngine<FoloOmniModel>) -> f64 {
+pub fn eval_value_from_state(
+    vh: &WorldValueHead,
+    engine: &OmniRolloutEngine<FoloOmniModel>,
+) -> Result<f64, Box<dyn std::error::Error>> {
     let _ng = no_grad();
-    vh.predict_value(&engine.state().context)
-        .ok()
-        .and_then(|t| t.to_dtype(DType::F32).ok())
-        .and_then(|t| t.to_device(Device::Cpu).ok())
-        .and_then(|t| t.to_vec::<f32>().ok())
-        .and_then(|v| v.first().copied())
-        .unwrap_or(0.0) as f64
+    let v = vh
+        .predict_value(&engine.state().context)?
+        .to_dtype(DType::F32)?
+        .to_device(Device::Cpu)?
+        .to_vec::<f32>()?;
+    let val = v.first().copied().ok_or("WorldValueHead::predict_value returned an empty tensor")?;
+    Ok(val as f64)
 }
 
 pub fn darken_image(img: &Image, factor: f32) -> Image {

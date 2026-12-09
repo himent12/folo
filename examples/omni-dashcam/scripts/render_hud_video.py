@@ -365,9 +365,9 @@ def main():
 
             d.text((px, 12), f"FOLO-OMNI LIVE BRAIN ({params_m:.1f}M)", fill=FG, font=F_TITLE)
             d.text((px, 34), f"{arch_lbl} · Self-Perceptual Flow + FuturePyramid + TD(λ) RL", fill=MUTED, font=F_SUB)
-            fps_pill = f"{1000.0 / max(1.0, tk['step_ms']):.0f} FPS · {tk['step_ms']:.1f}ms"
-            d.rounded_rectangle([W - 142, 13, W - 14, 36], radius=5, fill=(22, 46, 36), outline=GREEN, width=1)
-            d.text((W - 134, 18), fps_pill, fill=(134, 239, 172), font=F_MONOB)
+            fps_pill = f"{1000.0 / max(1.0, tk['step_ms']):.0f} step/s · {tk['step_ms']:.1f}ms"
+            d.rounded_rectangle([W - 166, 13, W - 14, 36], radius=5, fill=(22, 46, 36), outline=GREEN, width=1)
+            d.text((W - 158, 18), fps_pill, fill=(134, 239, 172), font=F_MONOB)
 
             # Card 1: Open-loop imagination
             c1_y, c1_h = 56, 202
@@ -394,7 +394,8 @@ def main():
             c2_y, c2_h = c1_y + c1_h + 10, 162
             d.rounded_rectangle([px, c2_y, px + pw, c2_y + c2_h], radius=8, fill=CARD, outline=BORDER, width=1)
             d.text((px + 12, c2_y + 9), "COUNTERFACTUAL MPC (5 ACTIONS ROLLED OUT +1.0 s)", fill=FG, font=F_HEAD)
-            d.text((px + pw - 74, c2_y + 10), f"GPU {20.0 * tk['step_ms']:.0f}ms", fill=MUTED, font=F_MONO)
+            p_lbl = f"Plan {tk['plan_ms']:.0f}ms"
+            d.text((px + pw - len(p_lbl) * 6 - 14, c2_y + 10), p_lbl, fill=MUTED, font=F_MONO)
 
             s_min = min(smooth_scores) - 0.15
             s_max = max(smooth_scores) + 0.05
@@ -483,7 +484,7 @@ def main():
             d.line([(px + 12, div_y), (px + pw - 12, div_y)], fill=BORDER, width=1)
             h_ins = clip["human_meta"].get("instruction", "")
             h_short = (h_ins[:62] + "...") if len(h_ins) > 65 else h_ins
-            d.text((px + 12, div_y + 6), f'Unseen Human Label: "{h_short}"', fill=MUTED, font=F_TINY)
+            d.text((px + 12, div_y + 6), f'Dataset Instruction: "{h_short}"', fill=MUTED, font=F_TINY)
             d.text((px + 12, div_y + 20), f"Observed Ego Optical Flow: {tk['observed_ego_action']} (spd {tk['observed_ego_speed']:.2f}) · Predictive Fusion: ON", fill=DIM, font=F_TINY)
 
             for packet in stream.encode(av.VideoFrame.from_image(canvas)):
