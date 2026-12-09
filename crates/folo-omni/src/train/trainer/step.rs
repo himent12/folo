@@ -463,7 +463,7 @@ pub(crate) fn snapshot_model_cpu(model: &FoloOmniModel) -> Result<Vec<(String, T
 
 /// Restore a CPU snapshot produced by [`snapshot_model_cpu`] into `dst_model` in place, uploading
 /// one tensor at a time when `dst_model` resides on GPU.
-pub(super) fn restore_model_from_cpu_snapshot(
+pub(crate) fn restore_model_from_cpu_snapshot(
     dst_model: &FoloOmniModel,
     snapshot: Vec<(String, Tensor)>,
 ) -> Result<()> {

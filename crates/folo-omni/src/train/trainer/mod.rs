@@ -33,20 +33,18 @@ use crate::error::{OmniError, Result};
 use crate::io::{OmniWeightsMeta, load_omni_weights};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjective};
-pub(super) use step::snapshot_model_cpu;
-use step::{
-    accumulate_loss_sums, average_loss_sums, restore_model_from_cpu_snapshot, validate_dataset_classes,
-};
+use step::{accumulate_loss_sums, average_loss_sums, validate_dataset_classes};
+pub(super) use step::{restore_model_from_cpu_snapshot, snapshot_model_cpu};
 
 /// Backing storage for the best-epoch weights captured by [`OmniTrainer`].
 ///
-/// Always keeps zero extra GPU VRAM during training: either references the persisted
-/// `weights/best.folo` file on disk (when `run_dir` is set) or holds detached CPU-resident tensor
-/// copies (when `run_dir` is `None` or resumed without a persisted `best.folo`).
+/// Always keeps zero extra GPU VRAM during training: either references a validated weights file on
+/// disk (when `run_dir` is set) or holds detached CPU-resident tensor copies (when `run_dir` is
+/// `None`, or deferred on resume until the next checkpoint write so `resume*` stays read-only).
 pub(super) enum BestWeights {
     None,
-    CpuSnapshot(Vec<(String, Tensor)>),
-    DiskFile(PathBuf),
+    CpuSnapshot { tensors: Vec<(String, Tensor)>, persist_on_checkpoint: bool },
+    DiskFile { path: PathBuf, is_staging: bool },
 }
 
 pub(super) enum TrainDataSource {
@@ -441,7 +439,7 @@ impl OmniTrainer {
 
         if best.epoch > 0 {
             match best_weights {
-                BestWeights::DiskFile(path) => {
+                BestWeights::DiskFile { path, .. } => {
                     let src = ema.as_ref().map_or(&model, ModelEma::module);
                     let target_dtype = src.weight_dtype();
                     let head_mode = src.detect_head.head_mode();
@@ -473,7 +471,7 @@ impl OmniTrainer {
                     best_model.eval();
                     return Ok(best_model);
                 }
-                BestWeights::CpuSnapshot(snapshot) => {
+                BestWeights::CpuSnapshot { tensors, .. } => {
                     drop(optimizer);
                     drop(acc);
                     drop(ema);
@@ -481,7 +479,7 @@ impl OmniTrainer {
                     if best_model.device() != cfg.device {
                         best_model.to_device(cfg.device)?;
                     }
-                    restore_model_from_cpu_snapshot(&best_model, snapshot)?;
+                    restore_model_from_cpu_snapshot(&best_model, tensors)?;
                     best_model.eval();
                     return Ok(best_model);
                 }
@@ -755,7 +753,7 @@ impl OmniTrainer {
                 self.best.fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev)
             };
         let new_best_psnr = if from_val { val_psnr_1step.filter(|v| v.is_finite()) } else { None };
-        let new_best_det = if from_val { val_det_loss.filter(|v| v.is_finite()) } else { None };
+        let new_best_det = val_det_loss.filter(|v| v.is_finite());
 
         if let Some(ref dir) = self.run_dir {
             let wdir = dir.join("weights");
@@ -798,16 +796,22 @@ impl OmniTrainer {
                 }
 
                 if let Err(err) = folo_nn::io::rename_over(&staging_path, &best_path) {
-                    self.best_weights = BestWeights::DiskFile(staging_path);
+                    self.best_weights = BestWeights::DiskFile { path: staging_path, is_staging: true };
                     return Err(err.into());
                 }
-                self.best_weights = BestWeights::DiskFile(best_path);
+                self.best_weights = BestWeights::DiskFile { path: best_path, is_staging: false };
             } else {
+                // Materialize any deferred pre-resume best (staging promotion, cross-dir carry-over,
+                // or standalone exact-peak recovery) BEFORE writing `last.folo`.
+                let _ = self.materialize_best_weights()?;
                 self.save_checkpoint(&last_path, epochs_done as u64)?;
             }
         } else if is_best {
             let best_src = self.ema_model().unwrap_or(&self.model);
-            self.best_weights = BestWeights::CpuSnapshot(snapshot_model_cpu(best_src)?);
+            self.best_weights = BestWeights::CpuSnapshot {
+                tensors: snapshot_model_cpu(best_src)?,
+                persist_on_checkpoint: false,
+            };
             self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
             self.best_from_val = from_val;
             self.best_val_psnr = new_best_psnr;

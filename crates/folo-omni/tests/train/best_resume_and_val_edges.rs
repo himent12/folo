@@ -117,14 +117,21 @@ fn crash_recovery_promotes_staging_best_and_rejects_stale_best_in_other_run_dir(
         Some(run_a.path().to_path_buf()),
     )
     .unwrap();
+    // `resume_vision` itself MUST remain strictly read-only on disk until `train_epoch()` runs
+    // (so callers like `folo omni train` can claim the run-directory lock before any mutation).
+    assert!(
+        wdir_a.join("best.staging.folo").is_file(),
+        "resume construction must remain read-only before training begins"
+    );
+    assert!(recovered.has_best_weights());
+    let sum = recovered.run(None, None).unwrap();
+    assert!(!sum.epoch_reports[0].is_best, "epoch 3 must degrade past epoch 2");
     assert!(
         !wdir_a.join("best.staging.folo").exists(),
-        "resume should atomically promote best.staging.folo -> best.folo"
+        "train_epoch should atomically promote best.staging.folo -> best.folo"
     );
     let (promoted_disk, _) = load_omni_weights(wdir_a.join("best.folo")).unwrap();
     assert_models_bit_identical(&promoted_disk, &ep2_expected, "promoted best.folo");
-    let sum = recovered.run(None, None).unwrap();
-    assert!(!sum.epoch_reports[0].is_best, "epoch 3 must degrade past epoch 2");
     let best = recovered.into_best_model().unwrap();
     assert_models_bit_identical(&best, &ep2_expected, "crash-recovered into_best_model");
 
@@ -158,7 +165,7 @@ fn standalone_resume_guards_mid_epoch_run_steps_and_persists_exact_peak_across_t
     let ds_dir = TestDir::new("omni-standalone-ds");
     let run1 = TestDir::new("omni-standalone-r1");
     let (train_ds, val_ds, mcfg) = make_tiny_vision_ds(&ds_dir, 911);
-    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(912)).unwrap();
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(912)).unwrap();
 
     // Part A: standalone `last.folo` saved AT exact peak (epoch 1, `best_step == step_count`)
     // without a sibling `best.folo` MUST recover epoch 1 and persist `best.folo` so a SECOND
@@ -201,11 +208,16 @@ fn standalone_resume_guards_mid_epoch_run_steps_and_persists_exact_peak_across_t
     )
     .unwrap();
     assert!(
-        dir_r1.path().join("weights/best.folo").is_file(),
-        "recovered standalone exact peak must be persisted to dir_r1/weights/best.folo"
+        !dir_r1.path().join("weights/best.folo").exists(),
+        "resume construction must remain read-only before train_epoch runs"
     );
+    assert!(res1.has_best_weights());
     let rep2 = res1.train_epoch(1, None).unwrap().expect("epoch 2");
     assert!(!rep2.is_best, "epoch 2 must degrade past epoch 1");
+    assert!(
+        dir_r1.path().join("weights/best.folo").is_file(),
+        "recovered standalone exact peak must be persisted to dir_r1/weights/best.folo on epoch write"
+    );
     drop(res1);
 
     let dir_r2 = TestDir::new("omni-two-resume-2");
@@ -232,11 +244,12 @@ fn standalone_resume_guards_mid_epoch_run_steps_and_persists_exact_peak_across_t
     let mut res_mid = OmniTrainer::resume_vision_with_config(
         &mid_ckpt,
         cfg_mid,
-        train_ds,
-        Some(val_ds),
+        train_ds.clone(),
+        Some(val_ds.clone()),
         Some(dir_mid.path().to_path_buf()),
     )
     .unwrap();
+    assert!(!res_mid.has_best_weights());
     assert!(
         !dir_mid.path().join("weights/best.folo").exists(),
         "mid-epoch run_steps checkpoint must NOT be misidentified as the epoch-1 peak best.folo"
@@ -245,6 +258,44 @@ fn standalone_resume_guards_mid_epoch_run_steps_and_persists_exact_peak_across_t
     let final_ema = res_mid.ema_model().unwrap().clone_weights().unwrap();
     let fallback = res_mid.into_best_model().unwrap();
     assert_models_bit_identical(&fallback, &final_ema, "mid-epoch standalone fallback");
+
+    // Part C: a hashless checkpoint (e.g. saved from a `run_dir = None` trainer) must NEVER adopt
+    // an uncommitted `best.staging.folo` sitting in the same directory!
+    let hashless_dir = TestDir::new("omni-hashless-staging");
+    let hashless_ckpt = hashless_dir.path().join("last.folo");
+    let model_h = FoloOmniModel::new(mcfg, &mut Rng::seed(912)).unwrap();
+    let mut mem_trainer = OmniTrainer::new_vision(
+        model_h,
+        train_ds.clone(),
+        Some(val_ds.clone()),
+        degrading_vision_cfg(3),
+        None,
+    )
+    .unwrap();
+    assert!(mem_trainer.train_epoch(0, None).unwrap().unwrap().is_best);
+    assert!(!mem_trainer.train_epoch(1, None).unwrap().unwrap().is_best);
+    mem_trainer.save_checkpoint(&hashless_ckpt, 2).unwrap();
+    drop(mem_trainer);
+    // Drop an unrelated valid weights file at `best.staging.folo` AND `best.folo`: neither has a
+    // matching `best_hash` (checkpoint has `best_step = Some`, `best_hash = None`), so both must
+    // be rejected rather than silently adopted!
+    std::fs::copy(run1.path().join("weights/best.folo"), hashless_dir.path().join("best.staging.folo"))
+        .unwrap();
+    std::fs::copy(run1.path().join("weights/best.folo"), hashless_dir.path().join("best.folo")).unwrap();
+    let mut cfg_h = degrading_vision_cfg(3);
+    cfg_h.val_every = 0;
+    let res_h = OmniTrainer::resume_vision_with_config(
+        &hashless_ckpt,
+        cfg_h,
+        train_ds,
+        Some(val_ds),
+        Some(hashless_dir.path().to_path_buf()),
+    )
+    .unwrap();
+    assert!(
+        !res_h.has_best_weights(),
+        "hashless checkpoint with best_step must not adopt unverified sibling best.folo or best.staging.folo"
+    );
 }
 
 #[test]

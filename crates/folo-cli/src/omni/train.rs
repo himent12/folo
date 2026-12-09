@@ -150,9 +150,10 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     let weights_json = args.output.as_ref().map(|dir| {
         let last = dir.join("weights").join("last.folo");
         let best = dir.join("weights").join("best.folo");
+        let best_verified = (trainer.has_best_weights() || run_out.wrote_best) && best.is_file();
         json!({
             "last_path": last.is_file().then(|| json::path(&last)),
-            "best_path": best.is_file().then(|| json::path(&best)),
+            "best_path": best_verified.then(|| json::path(&best)),
         })
     });
 
@@ -206,6 +207,7 @@ struct TrainRunOutcome {
     best_val_psnr: Option<f32>,
     best_val_det_loss: Option<f32>,
     best_epoch: Option<u32>,
+    wrote_best: bool,
     stopped: bool,
 }
 
@@ -668,6 +670,7 @@ fn run_epochs(
         best_val_psnr: summary.best_val_psnr,
         best_val_det_loss: summary.best_val_det_loss,
         best_epoch: summary.best_epoch,
+        wrote_best: false,
         stopped: summary.stopped,
     })
 }
@@ -694,8 +697,9 @@ fn run_step_budget(
         let wdir = dir.join("weights");
         std::fs::create_dir_all(&wdir)
             .map_err(|e| crate::bench::io_err(format!("cannot create {}: {e}", json::path(&wdir))))?;
-        let best_path = wdir.join("best.folo");
-        if !best_path.exists() {
+        let materialized = trainer.materialize_best_weights().map_err(|e| omni_error("omni train", e))?;
+        if materialized.is_none() {
+            let best_path = wdir.join("best.folo");
             trainer.save_weights(&best_path, use_ema).map_err(|e| omni_error("omni train", e))?;
             wrote_best = true;
         }
@@ -712,6 +716,7 @@ fn run_step_budget(
         best_val_psnr: None,
         best_val_det_loss: None,
         best_epoch: wrote_best.then_some(outcome.epochs_completed),
+        wrote_best,
         stopped: outcome.stopped,
     })
 }
