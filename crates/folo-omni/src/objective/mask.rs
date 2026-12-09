@@ -190,3 +190,131 @@ pub fn build_pseudo_saliency_weight_map(
         Ok(raw.div(&mean)?)
     })
 }
+
+/// Build an on-device, detached, per-sample normalized `[B, 1, H, W]` `F32` motion salience map in
+/// `[0.0, 1.0]` from consecutive clean frames `x1` and `c_last` (`[B, C, H, W]`):
+///
+/// ```text
+/// m(b, y, x)   = mean_c |x1(b, c, y, x) - c_last(b, c, y, x)|
+/// sal(b, y, x) = clamp(m(b, y, x) / (mean_{y, x}(m(b)) + 1e-4), 0.0, 3.0) / 3.0
+/// ```
+///
+/// Static frames yield exact `0.0`, while small high-motion entities (e.g. a `4×4` Breakout ball
+/// or moving road users in dashcam video) saturate cleanly to `1.0` even when global background
+/// motion is non-zero.
+pub fn build_motion_salience_map(x1: &Tensor, c_last: &Tensor) -> Result<Tensor> {
+    let (b, c, h, w) = x1.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "build_motion_salience_map: expected 4-D x1 [B, C, H, W], got {:?}",
+            x1.dims()
+        ))
+    })?;
+    let c_dims = c_last.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "build_motion_salience_map: expected 4-D c_last [B, C, H, W], got {:?}",
+            c_last.dims()
+        ))
+    })?;
+    if c_dims != (b, c, h, w) {
+        return Err(OmniError::Invalid(format!(
+            "build_motion_salience_map: x1 shape {:?} != c_last shape {:?}",
+            x1.dims(),
+            c_last.dims()
+        )));
+    }
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return Err(OmniError::Invalid(format!(
+            "build_motion_salience_map: non-positive dimensions {:?}",
+            x1.dims()
+        )));
+    }
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Tensor> {
+        let x1_f32 = if x1.dtype() == DType::F32 { x1.detach() } else { x1.detach().to_dtype(DType::F32)? };
+        let cl_f32 = if c_last.dtype() == DType::F32 {
+            c_last.detach()
+        } else {
+            c_last.detach().to_dtype(DType::F32)?
+        };
+        let abs_diff = x1_f32.sub(&cl_f32)?.abs()?;
+        let m = if c == 1 { abs_diff } else { abs_diff.sum([1], true)?.mul_scalar(1.0 / (c as f32))? };
+        let mean_m = m.sum([2, 3], true)?.mul_scalar(1.0 / ((h * w) as f32))?;
+        let norm_m = m.div(&mean_m.add_scalar(1e-4)?)?;
+        Ok(norm_m.clamp(0.0, 3.0)?.mul_scalar(1.0 / 3.0)?)
+    })
+}
+
+/// Additively combine a base spatial flow weight map (`[B, 1, H, W]`, e.g. from GT boxes, P3
+/// pseudo-saliency, or uniform ones) with a detached `[B, 1, H, W]` motion salience map and
+/// re-normalize per batch so `mean_all(W) == 1.0` strictly:
+///
+/// ```text
+/// s = 1 / (1 + motion_flow_weight)
+/// raw = s * base_weight_map + (motion_flow_weight * s) * motion_sal
+/// W = raw / mean_all(raw)   (or uniform 1.0 if mean_all(raw) == 0.0)
+/// ```
+///
+/// Always returns a detached `F32` tensor (including when `motion_flow_weight == 0.0`), prevents
+/// `f32` overflow for arbitrarily large finite `motion_flow_weight`, and preserves non-finite
+/// values cleanly without clamping `NaN`/`Inf`.
+pub fn combine_object_and_motion_weight_map(
+    base_weight_map: &Tensor,
+    motion_sal: &Tensor,
+    motion_flow_weight: f32,
+) -> Result<Tensor> {
+    if !motion_flow_weight.is_finite() || motion_flow_weight < 0.0 {
+        return Err(OmniError::Invalid(format!(
+            "combine_object_and_motion_weight_map: motion_flow_weight must be finite and >= 0.0, got {motion_flow_weight}"
+        )));
+    }
+    let (b, c, h, w) = base_weight_map.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "combine_object_and_motion_weight_map: expected 4-D base_weight_map, got {:?}",
+            base_weight_map.dims()
+        ))
+    })?;
+    if motion_sal.dims() != base_weight_map.dims() {
+        return Err(OmniError::Invalid(format!(
+            "combine_object_and_motion_weight_map: expected matching 4-D shapes, got {:?} vs {:?}",
+            base_weight_map.dims(),
+            motion_sal.dims()
+        )));
+    }
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return Err(OmniError::Invalid(format!(
+            "combine_object_and_motion_weight_map: non-positive dimensions {:?}",
+            base_weight_map.dims()
+        )));
+    }
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Tensor> {
+        let base_f32 = if base_weight_map.dtype() == DType::F32 {
+            base_weight_map.detach()
+        } else {
+            base_weight_map.detach().to_dtype(DType::F32)?
+        };
+        if motion_flow_weight == 0.0 {
+            return Ok(base_f32);
+        }
+        let sal_f32 = if motion_sal.dtype() == DType::F32 {
+            motion_sal.detach()
+        } else {
+            motion_sal.detach().to_dtype(DType::F32)?
+        };
+        // Scale both terms by `1 / (1 + motion_flow_weight)` in `f64` before adding so arbitrarily
+        // large finite `motion_flow_weight` (e.g. `1e37`) never overflows `f32`, while preserving
+        // exact scale-invariant mean-normalized ratios.
+        let inv_scale = 1.0f64 / (1.0f64 + f64::from(motion_flow_weight));
+        let base_coeff = inv_scale as f32;
+        let motion_coeff = (f64::from(motion_flow_weight) * inv_scale) as f32;
+        let raw = base_f32.mul_scalar(base_coeff)?.add(&sal_f32.mul_scalar(motion_coeff)?)?;
+        let mean = raw.mean_all()?;
+        // Pure on-device zero-mean guard (zero GPU-to-CPU sync): `mean == 0.0` evaluates to `1.0`
+        // strictly for exact zero (never for positive, `NaN`, or `Inf`), returning uniform `1.0`
+        // for all-zero maps while propagating non-finite inputs cleanly.
+        let zero = Tensor::zeros_with(mean.dims(), DType::F32, mean.device())?;
+        let is_zero = mean.eq(&zero)?;
+        let safe_denom = mean.add(&is_zero)?;
+        Ok(raw.div(&safe_denom)?.add(&is_zero)?)
+    })
+}

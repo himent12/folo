@@ -62,6 +62,7 @@ pub struct LatentEpisodeCache {
     pub(super) latent_hw: [usize; 2],
     downsample: usize,
     latent_scale: f32,
+    vae_dtype: DType,
     vae_fingerprint: u64,
 }
 
@@ -216,6 +217,7 @@ impl LatentEpisodeCache {
             latent_hw: [hz, wz],
             downsample: down,
             latent_scale: vae.config().latent_scale,
+            vae_dtype: vae.weight_dtype(),
             vae_fingerprint: vae_fp,
         })
     }
@@ -258,6 +260,11 @@ impl LatentEpisodeCache {
     /// Latent scaling factor of the [`WorldVae`] used to build this cache.
     pub const fn latent_scale(&self) -> f32 {
         self.latent_scale
+    }
+
+    /// Weight dtype of the [`WorldVae`] used to encode this cache.
+    pub const fn vae_dtype(&self) -> DType {
+        self.vae_dtype
     }
 
     /// Deterministic 64-bit fingerprint of the [`WorldVae`] config and weights used to build this cache.

@@ -159,10 +159,24 @@ pub struct OmniObjectiveConfig {
     /// Smooth feathering radius in pixels passed to [`folo_data::world::render_object_mask`].
     #[serde(default = "default_obj_mask_feather_px")]
     pub obj_mask_feather_px: f32,
+    /// Additive spatial importance boost `lambda_motion >= 0.0` on per-pixel frame-to-frame motion
+    /// salience `|x1 - c_last|` in Object- + Motion-Aware Rectified Flow (`0.0` disables; works in
+    /// both `Joint` and `WorldSelfSupervised` modes while keeping `mean_all(W) == 1.0`).
+    #[serde(default)]
+    pub motion_flow_weight: f32,
     /// Weight multiplying the calibrated JEPA future feature pyramid Smooth-L1 loss (per-sample
     /// weighted by `(1 - t).max(0.5)` across low-`t` main rows and causal high-`t` rows).
     #[serde(default = "default_future_feat_weight")]
     pub future_feat_weight: f32,
+    /// Additive weight multiplying the epsilon-normalized channel cosine direction distance
+    /// `0.5 * ||p_hat - q_hat||^2` inside the JEPA `future_feat` loss (`0.0` disables).
+    #[serde(default)]
+    pub jepa_cosine_weight: f32,
+    /// When `true` and an independent frozen EMA `teacher` is provided, compute JEPA future feature
+    /// targets from `teacher.encoder` + `teacher.neck` (true V-JEPA target network, reusing
+    /// `teacher.encoder(&x1)` when `perceptual_loss_weight > 0` is also active).
+    #[serde(default)]
+    pub jepa_use_ema_target: bool,
     /// Weight multiplying the calibrated direct future detection loss on `decode_future_head`
     /// (full-batch detection loss scaled by the batch mean `mean((1 - t).max(0.5))`).
     #[serde(default = "default_future_det_weight")]
@@ -170,6 +184,12 @@ pub struct OmniObjectiveConfig {
     /// Probability in `[0.0, 1.0]` of corrupting target frames `x1` during `TemporalOcclusionTraining`.
     #[serde(default = "default_temporal_corrupt_prob")]
     pub temporal_corrupt_prob: f32,
+    /// Probability in `[0.0, 1.0]` of ALSO corrupting the immediately preceding context frame
+    /// `c_last` on samples whose target frame `x1` is corrupted during `TemporalOcclusionTraining`,
+    /// training `PredictiveFusionGate` to recover across sustained 2-frame blackouts and persistent
+    /// low-light drops with strictly zero `x1` leakage (`0.0` disables).
+    #[serde(default)]
+    pub context_corrupt_prob: f32,
     /// Weight multiplying the temporal occlusion/recovery detection loss through `PredictiveFusionGate`.
     #[serde(default = "default_temporal_det_weight")]
     pub temporal_det_weight: f32,
@@ -202,9 +222,13 @@ impl Default for OmniObjectiveConfig {
             iou_loss_weight: default_iou_loss_weight(),
             obj_flow_weight: default_obj_flow_weight(),
             obj_mask_feather_px: default_obj_mask_feather_px(),
+            motion_flow_weight: 0.0,
             future_feat_weight: default_future_feat_weight(),
+            jepa_cosine_weight: 0.0,
+            jepa_use_ema_target: false,
             future_det_weight: default_future_det_weight(),
             temporal_corrupt_prob: default_temporal_corrupt_prob(),
+            context_corrupt_prob: 0.0,
             temporal_det_weight: default_temporal_det_weight(),
             loss_cfg: default_omni_loss_cfg(),
         }
@@ -212,6 +236,21 @@ impl Default for OmniObjectiveConfig {
 }
 
 impl OmniObjectiveConfig {
+    /// Curated SOTA accuracy preset enabling Motion- + Object-Aware Rectified Flow
+    /// (`motion_flow_weight = 2.0`), V-JEPA directional cosine + frozen EMA target alignment
+    /// (`jepa_cosine_weight = 0.5`, `jepa_use_ema_target = true`), multi-frame context corruption
+    /// for 2-frame blackout recovery (`context_corrupt_prob = 0.25`), and EMA self-perceptual
+    /// `P3 + P4 + P5` sharpening (`perceptual_loss_weight = 0.05`).
+    pub fn sota() -> Self {
+        Self {
+            motion_flow_weight: 2.0,
+            jepa_cosine_weight: 0.5,
+            jepa_use_ema_target: true,
+            context_corrupt_prob: 0.25,
+            perceptual_loss_weight: 0.05,
+            ..Self::default()
+        }
+    }
     /// Convert the Rectified Flow subset of this config into a [`FlowObjectiveConfig`].
     pub fn to_flow_config(&self) -> FlowObjectiveConfig {
         FlowObjectiveConfig {
@@ -243,13 +282,21 @@ impl OmniObjectiveConfig {
                 self.temporal_corrupt_prob
             )));
         }
+        if !self.context_corrupt_prob.is_finite() || !(0.0..=1.0).contains(&self.context_corrupt_prob) {
+            return Err(OmniError::Invalid(format!(
+                "context_corrupt_prob must be finite and in [0.0, 1.0], got {}",
+                self.context_corrupt_prob
+            )));
+        }
         for (name, w) in [
             ("perceptual_loss_weight", self.perceptual_loss_weight),
             ("det_loss_weight", self.det_loss_weight),
             ("iou_loss_weight", self.iou_loss_weight),
             ("obj_flow_weight", self.obj_flow_weight),
             ("obj_mask_feather_px", self.obj_mask_feather_px),
+            ("motion_flow_weight", self.motion_flow_weight),
             ("future_feat_weight", self.future_feat_weight),
+            ("jepa_cosine_weight", self.jepa_cosine_weight),
             ("future_det_weight", self.future_det_weight),
             ("temporal_det_weight", self.temporal_det_weight),
             ("loss_cfg.box_gain", self.loss_cfg.box_gain),

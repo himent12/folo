@@ -14,11 +14,14 @@
 //!   guards, `run_steps` fallback) and `Joint`-mode `val_det_loss` validation (sparse labels,
 //!   all-background episodes, rectangular O2O, non-finite rollout isolation).
 
+mod accuracy_upgrades;
 mod best_and_val_det;
 mod best_resume_and_val_edges;
 mod convergence;
+mod latent_trainer;
 mod objective_grad;
 mod perceptual_and_fp_cal;
+mod r1_review_regressions;
 mod rare_class_oversample;
 mod resume_and_gpu;
 mod vision_transfer;

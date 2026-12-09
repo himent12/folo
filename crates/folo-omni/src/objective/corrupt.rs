@@ -54,7 +54,7 @@ pub fn corrupt_target_frames_with_boxes_in_space(
     pixel_space: bool,
     rng: &mut Rng,
 ) -> Result<(Tensor, bool)> {
-    let (b, c, h, w) = x1.dims4().map_err(|_| {
+    let (b, _, h, w) = x1.dims4().map_err(|_| {
         OmniError::Invalid(format!("corrupt_target_frames: expected 4-D [B, C, H, W], got {:?}", x1.dims()))
     })?;
     if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
@@ -73,6 +73,54 @@ pub fn corrupt_target_frames_with_boxes_in_space(
     if prob == 0.0 || b == 0 || h == 0 || w == 0 {
         return Ok((x1.clone(), false));
     }
+    corrupt_frames_inner(x1, boxes, prob, None, pixel_space, rng)
+}
+
+/// Deterministically corrupt ONLY the batch samples where `selected[bi]` is `true` using the exact
+/// same degradation suite as [`corrupt_target_frames_with_boxes_in_space`] (occlusion blackout,
+/// Gaussian sensor noise, or low-light dimming).
+///
+/// Exposed for multi-frame `TemporalOcclusionTraining` where target frames `x1` and preceding
+/// context frames `c_last` share a correlated causal corruption mask without leaking `x1`.
+pub(super) fn corrupt_frames_selected_in_space(
+    x1: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    selected: &[bool],
+    pixel_space: bool,
+    rng: &mut Rng,
+) -> Result<(Tensor, bool)> {
+    let (b, _, h, w) = x1.dims4().map_err(|_| {
+        OmniError::Invalid(format!("corrupt_target_frames: expected 4-D [B, C, H, W], got {:?}", x1.dims()))
+    })?;
+    if selected.len() != b {
+        return Err(OmniError::Invalid(format!(
+            "corrupt_frames_selected_in_space: selected len ({}) != batch size ({b})",
+            selected.len()
+        )));
+    }
+    if let Some(bs) = boxes
+        && bs.len() != b
+    {
+        return Err(OmniError::Invalid(format!(
+            "corrupt_target_frames_with_boxes: boxes len ({}) != batch size ({b})",
+            bs.len()
+        )));
+    }
+    if b == 0 || h == 0 || w == 0 || !selected.iter().any(|&s| s) {
+        return Ok((x1.clone(), false));
+    }
+    corrupt_frames_inner(x1, boxes, 1.0, Some(selected), pixel_space, rng)
+}
+
+fn corrupt_frames_inner(
+    x1: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    prob: f32,
+    selected: Option<&[bool]>,
+    pixel_space: bool,
+    rng: &mut Rng,
+) -> Result<(Tensor, bool)> {
+    let (b, c, h, w) = x1.dims4()?;
 
     let mut any_corrupted = false;
     let mut any_occ = false;
@@ -89,7 +137,11 @@ pub fn corrupt_target_frames_with_boxes_in_space(
     let mut dim_shifts = vec![0.0f32; b];
 
     for bi in 0..b {
-        if rng.next_f32() >= prob {
+        let take = match selected {
+            Some(mask) => mask[bi],
+            None => rng.next_f32() < prob,
+        };
+        if !take {
             continue;
         }
         any_corrupted = true;
@@ -222,6 +274,35 @@ pub fn corrupt_target_frames_with_boxes_in_space(
         Ok(if orig_dt == DType::F32 { y } else { y.to_dtype(orig_dt)? })
     })?;
 
+    Ok((out, true))
+}
+
+/// Corrupt the most recent frame (`c_last`) inside a local copy of `ctx` (`[B, C_z * L, H, W]`) on
+/// the selected batch lanes without mutating `ctx`, returning `(ctx_out, any_corrupted)`.
+pub(super) fn corrupt_context_last_frame_selected(
+    ctx: &Tensor,
+    c_z: usize,
+    context_len: usize,
+    cur_boxes: Option<&[Vec<FrameBox>]>,
+    selected: &[bool],
+    pixel_space: bool,
+    rng: &mut Rng,
+) -> Result<(Tensor, bool)> {
+    if context_len == 0 || !selected.iter().any(|&s| s) {
+        return Ok((ctx.clone(), false));
+    }
+    let c_last = ctx.narrow(1, c_z * (context_len - 1), c_z)?;
+    let (c_last_corrupt, did) =
+        corrupt_frames_selected_in_space(&c_last, cur_boxes, selected, pixel_space, rng)?;
+    if !did {
+        return Ok((ctx.clone(), false));
+    }
+    let out = if context_len == 1 {
+        c_last_corrupt
+    } else {
+        let prefix = ctx.narrow(1, 0, c_z * (context_len - 1))?;
+        Tensor::cat(&[prefix, c_last_corrupt], 1)?
+    };
     Ok((out, true))
 }
 
