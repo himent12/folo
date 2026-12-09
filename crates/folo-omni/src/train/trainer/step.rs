@@ -3,10 +3,10 @@
 
 use folo_api::OmniTrainMode;
 use folo_core::{Device, Tensor, no_grad};
-use folo_data::Batch;
-use folo_data::world::SequenceBatch;
+use folo_data::world::{FrameBox, ResizeMode, SequenceBatch, WorldBoxSidecar, WorldDataset, resize_frame};
+use folo_data::{Batch, Image};
 use folo_nn::{ModelEma, Module};
-use folo_vision::loss::o2m_weight;
+use folo_vision::loss::{ImageTargets, o2m_weight};
 use folo_world::{RolloutEngine, WorldEvalConfig, WorldEvaluator, apply_context_noise};
 
 use super::super::batch::{
@@ -16,7 +16,24 @@ use super::super::batch::{
 use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
-use crate::objective::OmniLossValues;
+use crate::model::FoloOmniModel;
+use crate::objective::{OmniLossValues, frame_boxes_to_image_targets};
+
+/// Maximum number of deterministically sampled frames evaluated per validation episode when
+/// computing `Joint`-mode `val_det_loss` so validation remains fast even on long video episodes.
+const VAL_DET_MAX_FRAMES_PER_EPISODE: usize = 8;
+
+/// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[-1.0, 1.0]`.
+const U8_TO_NEG_ONE_ONE: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = i as f32 * (2.0 / 255.0) - 1.0;
+        i += 1;
+    }
+    t[255] = 1.0;
+    t
+};
 
 impl OmniTrainer {
     /// Run one standalone world microbatch + optimizer step directly (useful for tests/custom loops).
@@ -231,7 +248,7 @@ impl OmniTrainer {
 
     pub(super) fn run_validation(&self) -> Result<(Option<f32>, Option<f32>)> {
         match &self.source {
-            TrainDataSource::World { val_ds: Some(vds), .. } => {
+            TrainDataSource::World { val_ds: Some(vds), val_boxes, .. } => {
                 let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
                 eval_model.eval();
                 let eval_cfg = WorldEvalConfig {
@@ -246,7 +263,14 @@ impl OmniTrainer {
                 };
                 let mut engine = RolloutEngine::new(eval_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
                 let res = WorldEvaluator::evaluate_dataset(&mut engine, vds.as_ref(), &eval_cfg)?;
-                Ok((res.report.psnr_1step, None))
+                let val_det_loss = if self.cfg.mode == OmniTrainMode::Joint
+                    && let Some(sidecar) = val_boxes.as_ref()
+                {
+                    self.eval_world_val_det_loss(engine.model(), vds.as_ref(), sidecar)?
+                } else {
+                    None
+                };
+                Ok((res.report.psnr_1step, val_det_loss))
             }
             TrainDataSource::Vision { val_loader: Some(vloader), .. } => {
                 let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
@@ -273,6 +297,183 @@ impl OmniTrainer {
             _ => Ok((None, None)),
         }
     }
+
+    fn eval_world_val_det_loss(
+        &self,
+        eval_model: &FoloOmniModel,
+        vds: &dyn WorldDataset,
+        sidecar: &WorldBoxSidecar,
+    ) -> Result<Option<f32>> {
+        if vds.is_empty() || self.cfg.val_episodes == 0 {
+            return Ok(None);
+        }
+        let mcfg = eval_model.config();
+        let target_w = mcfg.image_size[0] as u32;
+        let target_h = mcfg.image_size[1] as u32;
+        let num_classes = mcfg.num_classes;
+
+        let mut selected: Vec<(usize, usize, ImageTargets)> = Vec::new();
+        let mut episodes_used = 0usize;
+        let mut total_gt_boxes = 0usize;
+
+        for ep in 0..vds.len() {
+            if episodes_used >= self.cfg.val_episodes {
+                break;
+            }
+            let ep_id = vds.episode_id(ep);
+            let Some(ep_boxes) = sidecar.episodes.get(ep_id) else {
+                continue;
+            };
+            let ep_len = vds.episode_len(ep);
+            if ep_boxes.len() != ep_len {
+                return Err(OmniError::Invalid(format!(
+                    "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                    ep_boxes.len()
+                )));
+            }
+            if ep_len == 0 {
+                continue;
+            }
+            let indices = sample_val_frame_indices(ep_len, VAL_DET_MAX_FRAMES_PER_EPISODE);
+            let frame_box_slices: Vec<Vec<FrameBox>> =
+                indices.iter().map(|&fi| ep_boxes[fi].clone()).collect();
+            let targets = frame_boxes_to_image_targets(&frame_box_slices, target_h, target_w, num_classes)?;
+            for (fi, tgt) in indices.into_iter().zip(targets) {
+                total_gt_boxes += tgt.boxes.len();
+                selected.push((ep, fi, tgt));
+            }
+            episodes_used += 1;
+        }
+
+        if selected.is_empty() || total_gt_boxes == 0 {
+            return Ok(None);
+        }
+
+        let _ng = no_grad();
+        let chunk_size = self.cfg.batch_size.max(1);
+        let target_size = [target_w, target_h];
+        let mut sum_det = 0.0f64;
+        let mut total_n = 0u64;
+
+        for chunk in selected.chunks(chunk_size) {
+            let b_n = chunk.len();
+            let mut planar = Vec::with_capacity(b_n * 3 * (target_w as usize) * (target_h as usize));
+            let mut chunk_targets = Vec::with_capacity(b_n);
+            for (ep, fi, tgt) in chunk {
+                let raw = vds.get_frame(*ep, *fi)?;
+                let img = if [raw.width, raw.height] == target_size {
+                    raw
+                } else {
+                    resize_frame(&raw, target_size, ResizeMode::default())
+                };
+                append_image_neg_one_planar(&img, &mut planar)?;
+                chunk_targets.push(tgt.clone());
+            }
+            let mut imgs = Tensor::from_vec(planar, [b_n, 3, target_h as usize, target_w as usize])?;
+            if !self.cfg.device.is_cpu() {
+                imgs = imgs.to_device(self.cfg.device)?;
+            }
+            let loss = self.objective.compute_vision_only_targets(eval_model, &imgs, &chunk_targets, 0.5)?;
+            if loss.det.is_finite() {
+                sum_det += loss.det as f64 * b_n as f64;
+                total_n += b_n as u64;
+            }
+        }
+
+        Ok((total_n > 0).then_some((sum_det / total_n as f64) as f32))
+    }
+}
+
+/// Snapshot every tensor in `model` into detached, independent CPU-resident tensors (zero GPU VRAM).
+pub(crate) fn snapshot_model_cpu(model: &FoloOmniModel) -> Result<Vec<(String, Tensor)>> {
+    let _ng = no_grad();
+    let named = model.named_tensors();
+    let mut out = Vec::with_capacity(named.len());
+    for nt in named {
+        let t = if nt.tensor.device().is_cpu() {
+            let copy = Tensor::zeros_with(nt.tensor.dims(), nt.tensor.dtype(), Device::Cpu)?;
+            copy.copy_from(&nt.tensor)?;
+            copy
+        } else {
+            nt.tensor.to_device(Device::Cpu)?
+        };
+        out.push((nt.name, t));
+    }
+    Ok(out)
+}
+
+/// Restore a CPU snapshot produced by [`snapshot_model_cpu`] into `dst_model` in place, uploading
+/// one tensor at a time when `dst_model` resides on GPU.
+pub(super) fn restore_model_from_cpu_snapshot(
+    dst_model: &FoloOmniModel,
+    snapshot: Vec<(String, Tensor)>,
+) -> Result<()> {
+    let _ng = no_grad();
+    let dst_tensors = dst_model.named_tensors();
+    if dst_tensors.len() != snapshot.len() {
+        return Err(OmniError::Invalid(format!(
+            "into_best_model: CPU snapshot has {} tensors, expected {}",
+            snapshot.len(),
+            dst_tensors.len()
+        )));
+    }
+    for (dst, (name, src_cpu)) in dst_tensors.iter().zip(snapshot) {
+        if dst.name != name {
+            return Err(OmniError::Invalid(format!(
+                "into_best_model: CPU snapshot tensor `{name}` does not match model tensor `{}`",
+                dst.name
+            )));
+        }
+        let mut src = if src_cpu.dtype() == dst.tensor.dtype() {
+            src_cpu
+        } else {
+            src_cpu.to_dtype(dst.tensor.dtype())?
+        };
+        if src.device() != dst.tensor.device() {
+            src = src.to_device(dst.tensor.device())?;
+        }
+        dst.tensor.copy_from(&src)?;
+    }
+    Ok(())
+}
+
+/// Deterministic evenly-spaced frame indices covering `[0, ep_len)` (`<= max_frames` frames).
+fn sample_val_frame_indices(ep_len: usize, max_frames: usize) -> Vec<usize> {
+    if ep_len == 0 || max_frames == 0 {
+        return Vec::new();
+    }
+    if ep_len <= max_frames {
+        return (0..ep_len).collect();
+    }
+    if max_frames == 1 {
+        return vec![0];
+    }
+    let span = (ep_len - 1) as u128;
+    let denom = (max_frames - 1) as u128;
+    (0..max_frames).map(|i| ((i as u128 * span) / denom) as usize).collect()
+}
+
+fn append_image_neg_one_planar(img: &Image, out: &mut Vec<f32>) -> Result<()> {
+    let plane = (img.width as usize) * (img.height as usize);
+    if img.data.len() != plane * 3 {
+        return Err(OmniError::Invalid(format!(
+            "validation image buffer length {} does not match {}x{}x3",
+            img.data.len(),
+            img.width,
+            img.height
+        )));
+    }
+    let base = out.len();
+    out.resize(base + 3 * plane, 0.0);
+    let dst = &mut out[base..];
+    let (r, rest) = dst.split_at_mut(plane);
+    let (g, b) = rest.split_at_mut(plane);
+    for (idx, px) in img.data.as_chunks::<3>().0.iter().enumerate() {
+        r[idx] = U8_TO_NEG_ONE_ONE[px[0] as usize];
+        g[idx] = U8_TO_NEG_ONE_ONE[px[1] as usize];
+        b[idx] = U8_TO_NEG_ONE_ONE[px[2] as usize];
+    }
+    Ok(())
 }
 
 fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
@@ -350,5 +551,31 @@ pub(super) fn average_loss_sums(sums: &[f64; 10], finite_samples: u64, total_sam
         }
     } else {
         OmniLossValues::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample_val_frame_indices;
+
+    #[test]
+    fn sample_val_frame_indices_bounds_and_spacing() {
+        assert_eq!(sample_val_frame_indices(0, 8), Vec::<usize>::new());
+        assert_eq!(sample_val_frame_indices(5, 0), Vec::<usize>::new());
+        assert_eq!(sample_val_frame_indices(5, 1), vec![0]);
+        assert_eq!(sample_val_frame_indices(5, 8), vec![0, 1, 2, 3, 4]);
+        assert_eq!(sample_val_frame_indices(8, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        let nine = sample_val_frame_indices(9, 8);
+        assert_eq!(nine.len(), 8);
+        assert_eq!(nine[0], 0);
+        assert_eq!(*nine.last().unwrap(), 8);
+        assert!(nine.windows(2).all(|w| w[0] < w[1]));
+
+        let hundred = sample_val_frame_indices(100, 8);
+        assert_eq!(hundred.len(), 8);
+        assert_eq!(hundred[0], 0);
+        assert_eq!(*hundred.last().unwrap(), 99);
+        assert!(hundred.windows(2).all(|w| w[0] < w[1]));
     }
 }

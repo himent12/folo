@@ -9,7 +9,10 @@
 //!   EMA preference, GroupNorm preservation, incomplete/corrupt rejection, broadcast-view rollback).
 //! - `rare_class_oversample`: `rare_class_oversample` config validation, strided gap-frame exclusion,
 //!   `Split::Train` scoping, `run_steps` + `grad_accum_steps` parity, and bit-exact resume.
+//! - `best_and_val_det`: `into_best_model()` peak-epoch restoration (`run_dir = Some`/`None`,
+//!   pre-resume best preservation, `run_steps` fallback) and `Joint`-mode `val_det_loss` validation.
 
+mod best_and_val_det;
 mod convergence;
 mod objective_grad;
 mod perceptual_and_fp_cal;

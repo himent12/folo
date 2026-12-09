@@ -34,7 +34,7 @@ pub(super) fn to_device_f32(
 }
 
 /// Convert per-sample normalized [`FrameBox`]es to pixel-space [`ImageTargets`].
-pub(super) fn frame_boxes_to_image_targets(
+pub(crate) fn frame_boxes_to_image_targets(
     boxes_per_sample: &[Vec<FrameBox>],
     pixel_h: u32,
     pixel_w: u32,

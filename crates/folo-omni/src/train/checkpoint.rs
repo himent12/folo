@@ -17,10 +17,10 @@ use folo_nn::optim::Optimizer;
 use folo_nn::{EmaState, LrSchedule, Module};
 
 use super::config::{OmniTrainConfig, validate_resume_config_compat};
-use super::trainer::OmniTrainer;
+use super::trainer::{BestWeights, OmniTrainer, snapshot_model_cpu};
 use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
 use crate::error::{OmniError, Result};
-use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights};
+use crate::io::{OMNI_TASK, OmniWeightsMeta, load_omni_weights, omni_task_kind, save_omni_weights};
 use crate::model::FoloOmniModel;
 
 /// Revision of [`crate::OmniObjective`] loss scaling stored in checkpoint metadata (`folo.omni.objective_rev`).
@@ -70,6 +70,8 @@ pub struct OmniResumed {
     pub best_from_val: Option<bool>,
     /// Saved `folo.omni.objective_rev` (`1` for legacy pre-calibration checkpoints without the key).
     pub objective_rev: u32,
+    /// Optional saved checkpoint metrics (`folo.metrics`, e.g. `best_val_psnr` / `best_val_det_loss`).
+    pub metrics: Option<serde_json::Value>,
 }
 
 /// Write a full resumable `folo.task = "omni"` checkpoint (`folo.kind = "checkpoint"`) atomically.
@@ -168,8 +170,9 @@ pub fn resume_omni_checkpoint(
         })?,
         None => 1,
     };
+    let metrics = cm.metrics.clone();
     let resumed = file.resume(model, optimizer, ema)?;
-    Ok(OmniResumed { meta, resumed, scaler, best_from_val, objective_rev })
+    Ok(OmniResumed { meta, resumed, scaler, best_from_val, objective_rev, metrics })
 }
 
 /// Summary of a partial transfer/upgrade weight load into [`FoloOmniModel`].
@@ -416,29 +419,71 @@ impl OmniTrainer {
             resolve_resumed_best(resumed.resumed.best, self.best_from_val, resumed.objective_rev, &self.cfg);
         self.best_val_psnr = None;
         self.best_val_det_loss = None;
-        if self.best_from_val
-            && let Some(fit) = self.best.fitness
-            && fit.is_finite()
-        {
-            if self.cfg.mode == OmniTrainMode::VisionOnly {
-                self.best_val_det_loss = Some((-fit) as f32);
-            } else {
-                self.best_val_psnr = Some(fit as f32);
+        if self.best.epoch > 0 && self.best_from_val {
+            if let Some(ref metrics) = resumed.metrics {
+                self.best_val_psnr = metrics
+                    .get("best_val_psnr")
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|v| v as f32)
+                    .filter(|v| v.is_finite());
+                self.best_val_det_loss = metrics
+                    .get("best_val_det_loss")
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|v| v as f32)
+                    .filter(|v| v.is_finite());
+            }
+            if let Some(fit) = self.best.fitness
+                && fit.is_finite()
+            {
+                if self.cfg.mode == OmniTrainMode::VisionOnly {
+                    if self.best_val_det_loss.is_none() {
+                        self.best_val_det_loss = Some((-fit) as f32);
+                    }
+                } else if self.best_val_psnr.is_none() {
+                    self.best_val_psnr = Some(fit as f32);
+                }
             }
         }
 
-        if let Some(ref run_dir) = self.run_dir {
-            let dst_best = run_dir.join("weights").join("best.folo");
-            if !dst_best.exists()
-                && let Some(src_best) = ckpt_path.as_ref().parent().map(|p| p.join("best.folo"))
-                && src_best.is_file()
-            {
-                if let Some(parent) = dst_best.parent() {
-                    std::fs::create_dir_all(parent)?;
+        let src_best = ckpt_path.as_ref().parent().map(|p| p.join("best.folo")).filter(|p| p.is_file());
+        self.best_weights = if self.best.epoch > 0 {
+            if let Some(ref run_dir) = self.run_dir {
+                let dst_best = run_dir.join("weights").join("best.folo");
+                if !dst_best.exists()
+                    && let Some(ref src) = src_best
+                {
+                    if let Some(parent) = dst_best.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(src, &dst_best)?;
                 }
-                std::fs::copy(&src_best, &dst_best)?;
+                if dst_best.is_file() {
+                    BestWeights::DiskFile(dst_best)
+                } else if self.best.epoch == self.start_epoch as i64 {
+                    let best_src = self.ema_model().unwrap_or(&self.model);
+                    BestWeights::CpuSnapshot(snapshot_model_cpu(best_src)?)
+                } else {
+                    BestWeights::None
+                }
+            } else if let Some(ref src) = src_best {
+                let (best_m, best_meta) = load_omni_weights(src)?;
+                if !best_meta.model.same_architecture(self.model.config()) {
+                    return Err(OmniError::Invalid(format!(
+                        "cannot resume: sibling best.folo architecture {:?} does not match checkpoint model {:?}",
+                        best_meta.model,
+                        self.model.config()
+                    )));
+                }
+                BestWeights::CpuSnapshot(snapshot_model_cpu(&best_m)?)
+            } else if self.best.epoch == self.start_epoch as i64 {
+                let best_src = self.ema_model().unwrap_or(&self.model);
+                BestWeights::CpuSnapshot(snapshot_model_cpu(best_src)?)
+            } else {
+                BestWeights::None
             }
-        }
+        } else {
+            BestWeights::None
+        };
 
         self.model.train();
         Ok(())
@@ -452,6 +497,20 @@ impl OmniTrainer {
             Some(e) => Some(e),
             None => None,
         };
+        let metrics = (self.best_val_psnr.is_some() || self.best_val_det_loss.is_some()).then(|| {
+            let mut m = serde_json::Map::new();
+            if let Some(p) = self.best_val_psnr
+                && p.is_finite()
+            {
+                m.insert("best_val_psnr".into(), serde_json::json!(f64::from(p)));
+            }
+            if let Some(dl) = self.best_val_det_loss
+                && dl.is_finite()
+            {
+                m.insert("best_val_det_loss".into(), serde_json::json!(f64::from(dl)));
+            }
+            serde_json::Value::Object(m)
+        });
         let parts = OmniCheckpointParts {
             model: &self.model,
             meta: &self.meta,
@@ -464,7 +523,7 @@ impl OmniTrainer {
             best: self.best,
             best_from_val: self.best_from_val,
             train_config: &train_json,
-            metrics: None,
+            metrics,
         };
         save_omni_checkpoint(path, &parts)
     }

@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use folo_api::OmniTrainMode;
+use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_data::world::{
     ActionSpace, FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
-    WorldDataset,
+    WorldBoxSidecar, WorldDataset,
 };
 use folo_data::{CacheMode, DataLoader, Dataset, LoaderConfig};
 use folo_nn::amp::GradScaler;
@@ -28,10 +29,24 @@ use super::config::{
     OmniEpochReport, OmniTrainConfig, OmniTrainSummary, is_augment_active, validate_dataset_action_compat,
 };
 use crate::error::{OmniError, Result};
-use crate::io::OmniWeightsMeta;
+use crate::io::{OmniWeightsMeta, load_omni_weights};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjective};
-use step::{accumulate_loss_sums, average_loss_sums, validate_dataset_classes};
+pub(super) use step::snapshot_model_cpu;
+use step::{
+    accumulate_loss_sums, average_loss_sums, restore_model_from_cpu_snapshot, validate_dataset_classes,
+};
+
+/// Backing storage for the best-epoch weights captured by [`OmniTrainer`].
+///
+/// Always keeps zero extra GPU VRAM during training: either references the persisted
+/// `weights/best.folo` file on disk (when `run_dir` is set) or holds detached CPU-resident tensor
+/// copies (when `run_dir` is `None` or resumed without a persisted `best.folo`).
+pub(super) enum BestWeights {
+    None,
+    CpuSnapshot(Vec<(String, Tensor)>),
+    DiskFile(PathBuf),
+}
 
 pub(super) enum TrainDataSource {
     World {
@@ -40,6 +55,7 @@ pub(super) enum TrainDataSource {
         has_rewards: bool,
         has_dones: bool,
         val_ds: Option<Arc<dyn WorldDataset>>,
+        val_boxes: Option<WorldBoxSidecar>,
     },
     Vision {
         loader: DataLoader,
@@ -104,6 +120,7 @@ pub struct OmniTrainer {
     pub(super) best_from_val: bool,
     pub(super) best_val_psnr: Option<f32>,
     pub(super) best_val_det_loss: Option<f32>,
+    pub(super) best_weights: BestWeights,
 }
 
 impl OmniTrainer {
@@ -183,6 +200,7 @@ impl OmniTrainer {
             ..SequenceLoaderConfig::default()
         };
         let loader = SequenceLoader::new(train_ds, lcfg)?;
+        let mut val_boxes = None;
         if cfg.mode == OmniTrainMode::Joint {
             let Some(train_classes) = loader.box_classes() else {
                 return Err(OmniError::Invalid(
@@ -202,6 +220,19 @@ impl OmniTrainer {
                         val_sidecar.classes
                     )));
                 }
+                for ep in 0..vds.len() {
+                    let ep_id = vds.episode_id(ep);
+                    if let Some(frames) = val_sidecar.episodes.get(ep_id) {
+                        let ep_len = vds.episode_len(ep);
+                        if frames.len() != ep_len {
+                            return Err(OmniError::Invalid(format!(
+                                "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                                frames.len()
+                            )));
+                        }
+                    }
+                }
+                val_boxes = Some(val_sidecar);
             }
         }
         let source = TrainDataSource::World {
@@ -210,6 +241,7 @@ impl OmniTrainer {
             has_rewards,
             has_dones,
             val_ds,
+            val_boxes,
         };
         Self::finish_construct(model, cfg, Some(action_space), source, run_dir)
     }
@@ -344,6 +376,7 @@ impl OmniTrainer {
             best_from_val: false,
             best_val_psnr: None,
             best_val_det_loss: None,
+            best_weights: BestWeights::None,
         })
     }
 
@@ -387,19 +420,90 @@ impl OmniTrainer {
         self.model
     }
 
-    /// Consume the trainer and return an eval-mode copy of the EMA model (if enabled) or the live model.
+    /// Consume the trainer and return an eval-mode [`FoloOmniModel`] on the trainer's configured
+    /// device carrying the best-epoch weights recorded during training.
+    ///
+    /// - When at least one epoch recorded a best state (`best.epoch > 0`) and its weights were
+    ///   captured (persisted in `run_dir/weights/best.folo` when `run_dir` is set, or snapshotted
+    ///   in CPU RAM when `run_dir` is `None`), returns those best-epoch weights rather than the
+    ///   final epoch's weights, releasing training buffers before moving to GPU so VRAM does not
+    ///   spike.
+    /// - If no epoch has recorded a best state yet (for example after [`Self::run_steps`] without
+    ///   [`Self::train_epoch`]) or no pre-resume best weights artifact was recoverable, falls back
+    ///   to an eval-mode copy of the EMA model (if enabled) or the live model.
     pub fn into_best_model(self) -> Result<FoloOmniModel> {
-        match self.ema {
-            Some(ema) => {
-                let best = ema.module().clone_weights()?;
-                best.eval();
-                Ok(best)
-            }
-            None => {
-                self.model.eval();
-                Ok(self.model)
+        let Self { cfg, model, ema, optimizer, acc, best, best_weights, .. } = self;
+
+        if best.epoch > 0 {
+            match best_weights {
+                BestWeights::DiskFile(path) => {
+                    let src = ema.as_ref().map_or(&model, ModelEma::module);
+                    let target_dtype = src.weight_dtype();
+                    let head_mode = src.detect_head.head_mode();
+                    let o2o_detach = src.detect_head.o2o_detach;
+                    let expected_cfg = model.config().clone();
+
+                    let (mut best_model, meta) = load_omni_weights(&path)?;
+                    if !meta.model.same_architecture(&expected_cfg) {
+                        return Err(OmniError::Invalid(format!(
+                            "into_best_model: best.folo architecture {:?} does not match trainer model {:?}",
+                            meta.model, expected_cfg
+                        )));
+                    }
+                    best_model.detect_head.set_head_mode(head_mode)?;
+                    best_model.detect_head.o2o_detach = o2o_detach;
+                    if best_model.weight_dtype() != target_dtype {
+                        best_model.to_dtype(target_dtype)?;
+                    }
+                    // Drop training allocations before uploading the restored checkpoint to GPU so
+                    // peak VRAM stays bounded to a single model instance.
+                    drop(optimizer);
+                    drop(acc);
+                    drop(ema);
+                    drop(model);
+                    if best_model.device() != cfg.device {
+                        best_model.to_device(cfg.device)?;
+                    }
+                    best_model.eval();
+                    return Ok(best_model);
+                }
+                BestWeights::CpuSnapshot(snapshot) => {
+                    drop(optimizer);
+                    drop(acc);
+                    drop(ema);
+                    let mut best_model = model;
+                    if best_model.device() != cfg.device {
+                        best_model.to_device(cfg.device)?;
+                    }
+                    restore_model_from_cpu_snapshot(&best_model, snapshot)?;
+                    best_model.eval();
+                    return Ok(best_model);
+                }
+                BestWeights::None => {}
             }
         }
+
+        drop(optimizer);
+        drop(acc);
+        let mut best_model = model;
+        if best_model.device() != cfg.device {
+            best_model.to_device(cfg.device)?;
+        }
+        if let Some(ema) = ema {
+            let _ng = folo_core::no_grad();
+            for (dst, src) in best_model.named_tensors().iter().zip(ema.module().named_tensors()) {
+                debug_assert_eq!(dst.name, src.name);
+                let src_dev = if src.tensor.device() == dst.tensor.device() {
+                    src.tensor
+                } else {
+                    src.tensor.to_device(dst.tensor.device())?
+                };
+                dst.tensor.copy_from(&src_dev)?;
+            }
+            drop(ema);
+        }
+        best_model.eval();
+        Ok(best_model)
     }
 
     /// Shared batch/accumulation loop powering both [`Self::train_epoch`] and [`Self::run_steps`].
@@ -637,29 +741,30 @@ impl OmniTrainer {
             } else {
                 self.best.fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev)
             };
+        // Capture best weights BEFORE updating `self.best` and writing `last.folo` so a mid-save
+        // failure or crash never leaves checkpoint best metadata ahead of the stored best weights.
+        if let Some(ref dir) = self.run_dir {
+            let wdir = dir.join("weights");
+            std::fs::create_dir_all(&wdir)?;
+            if is_best {
+                let best_path = wdir.join("best.folo");
+                self.save_weights(&best_path, true)?;
+                self.best_weights = BestWeights::DiskFile(best_path);
+            }
+        } else if is_best {
+            let best_src = self.ema_model().unwrap_or(&self.model);
+            self.best_weights = BestWeights::CpuSnapshot(snapshot_model_cpu(best_src)?);
+        }
+
         if is_best {
             self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
             self.best_from_val = from_val;
-            if let Some(p) = val_psnr_1step
-                && p.is_finite()
-            {
-                self.best_val_psnr = Some(p);
-            }
-            if let Some(dl) = val_det_loss
-                && dl.is_finite()
-            {
-                self.best_val_det_loss = Some(dl);
-            }
+            self.best_val_psnr = val_psnr_1step.filter(|v| v.is_finite());
+            self.best_val_det_loss = val_det_loss.filter(|v| v.is_finite());
         }
 
         if let Some(ref dir) = self.run_dir {
             let wdir = dir.join("weights");
-            std::fs::create_dir_all(&wdir)?;
-            // Persist best.folo BEFORE updating last.folo so a crash mid-save never leaves
-            // last.folo recording a newer best threshold than best.folo on disk.
-            if is_best {
-                self.save_weights(wdir.join("best.folo"), true)?;
-            }
             self.save_checkpoint(wdir.join("last.folo"), epochs_done as u64)?;
         }
 

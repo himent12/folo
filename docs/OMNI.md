@@ -208,7 +208,13 @@ Training recipe highlights:
   to `Split::Train` splits in `Joint` mode and deterministically repeats training windows containing minority-class
   boxes up to `rare_class_oversample`× based on supervised-frame class counts with zero validation leakage), and
   `cache_ram` (`WorldRamCache`).
-- **Resuming & weight transfer:** writes `weights/last.folo` (bit-exact CPU resume on epoch-boundary checkpoints for
+- **Validation, best-checkpoint restoration & resuming:** `Joint` validation runs autoregressive world rollout
+  evaluation (`val_psnr_1step`, which drives `is_best` fitness selection when finite) and, whenever `val_ds` carries
+  bounding-box annotations (`val_boxes.json`), also evaluates deterministic sampled-frame detection loss
+  (`val_det_loss`, stored on `OmniEpochReport` and `OmniTrainSummary::best_val_det_loss`). `OmniTrainer::into_best_model()`
+  restores the best-epoch weights from `weights/best.folo` (when `run_dir` is set) or from a CPU-resident snapshot
+  (when `run_dir` is `None`, zero extra GPU VRAM), preserving pre-resume peak weights across checkpoint resumes.
+  Checkpointing writes `weights/last.folo` (bit-exact CPU resume on epoch-boundary checkpoints for
   `AdamW` and `MuSgd`; mid-epoch CLI `--steps` stops run through `OmniTrainer::run_steps` with identical loader
   geometry, Self-Forcing prefix, and gradient accumulation, preserving exact model/optimizer/EMA/step state and
   restarting the unfinished epoch from its first batch) and `weights/best.folo` (EMA weights when `use_ema = true`, else
