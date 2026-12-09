@@ -151,37 +151,45 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
 `OmniObjective` (`crates/folo-omni/src/objective/`) computes all reductions in strict `F32` with autocast disabled and
 zero duplicate encoder/neck passes:
 
-1. **Object-Aware Rectified Flow & optional Self-Perceptual feature loss:** samples shifted logit-normal flow time
+1. **Object- + Motion-Aware Rectified Flow & optional Self-Perceptual feature loss:** samples shifted logit-normal flow time
    (`logit_mean = -0.55`, `logit_std = 1.0`, `t_zero_prob = 0.20`), context noise (`context_noise_prob = 0.15`,
    `max_context_noise = 0.10`), and zero-sync CFG action dropout (`cfg_drop_prob = 0.10`). Combines `x1`-space flow MSE,
    zero-anchored Charbonnier L1 (`0.10`), and spatial-gradient edge MSE (`0.20`) weighted by a per-batch mean-normalized
-   importance map `W(y, x) = (1 + lambda_obj * M(y, x)) / mean(1 + lambda_obj * M)` (`obj_flow_weight = 2.0`,
-   `obj_mask_feather_px = 2.0`) built from combined `t` and `t + 1` ground-truth boxes — or from detached P3 class
-   saliency (`build_pseudo_saliency_weight_map(&s3.detach(), [h, w], obj_flow_weight)`) when training self-supervised on
-   unlabeled episodes. For pixel-space models, setting `perceptual_loss_weight > 0.0` (default `0.0`; requires
-   `use_ema = true` in `OmniTrainer`) additionally matches multi-scale `P3 + P4 + P5` features of reconstructed
-   `x1_pred = x_t + (1 - t) * v_pred` against detached clean `x1` through a frozen independent EMA `teacher.encoder`
-   (Charbonnier L1 + epsilon-normalized cosine direction distance `0.5 * ||p_hat - q_hat||^2` weighted by
-   `0.25 + 0.75 * t` in strict `F32`), sharpening world rollouts while flowing gradients only through `x1_pred` (never
-   differentiating `model.encoder` or `teacher.encoder` as the perceptual feature extractor).
+   importance map `W(y, x)` (`mean_all(W) == 1.0`) built from combined `t` and `t + 1` ground-truth boxes
+   (`obj_flow_weight = 2.0`, `obj_mask_feather_px = 2.0`) — or detached P3 class saliency in `WorldSelfSupervised` —
+   optionally combined additively with detached per-pixel motion salience `|x1 - c_last|` (`motion_flow_weight`, `0.0`
+   by default; `2.0` in `OmniObjectiveConfig::sota()`) to boost small moving sprites and road users in both `Joint` and
+   `WorldSelfSupervised` modes. For pixel-space models, setting `perceptual_loss_weight > 0.0` (default `0.0`, `0.05` in
+   `sota()`; requires `use_ema = true` in `OmniTrainer`) additionally matches multi-scale `P3 + P4 + P5` features of
+   reconstructed `x1_pred = x_t + (1 - t) * v_pred` against detached clean `x1` through a frozen independent EMA
+   `teacher.encoder` (Charbonnier L1 + epsilon-normalized cosine direction distance `0.5 * ||p_hat - q_hat||^2` weighted
+   by `0.25 + 0.75 * t` in strict `F32`), sharpening world rollouts while flowing gradients only through `x1_pred`
+   (never differentiating `model.encoder` or `teacher.encoder` as the perceptual feature extractor).
 2. **Single-pass shared perception detection (`det_loss_weight = 0.12`, `iou_loss_weight = 0.25`):** extracts
    `OmniPerceptionContext` and `HeadOutputV2` in one encoder+neck pass and applies FOLO's detection losses configured by
    default with `eps_free` TAL (`tal.eps_free = true`, `tal.nwd_weight = 0.5`), **`R-PIoU`** box regression
    (`BoxLossKind::Rpiou`), **`OT-DFL`** (`dfl_ot_weight`), scale-adaptive **`NWD`** (`0.5`) for tiny objects, plus
    optional `iou_quality_loss` and dual `o2m`/`o2o` loss.
-3. **Calibrated JEPA `future_feat` (`0.05`) & anticipatory `future_det` (`0.03`):** aligns `FuturePyramid` with detached
-   clean next-frame neck features (per-sample weighted by `(1 - t).max(0.5)`) and supervises
-   `decode_future_head(future_pyramid)` against `t + 1` ground-truth boxes across the full `t in [0, 0.95]` range
-   (batch-mean detection loss scaled by `mean((1 - t).max(0.5))`): low-`t` (`t <= 0.5`) rows reuse the main dynamics
-   pass, while high-`t` (`t > 0.5`) rows run a strictly causal, decoder-skipping bottleneck pass on self-generated
+3. **Calibrated V-JEPA `future_feat` (`0.05`) & anticipatory `future_det` (`0.03`):** aligns `FuturePyramid` with
+   detached clean next-frame neck features (from `model.encoder + neck` by default, or from the frozen EMA
+   `teacher.encoder + neck` when `jepa_use_ema_target = true` — reusing `teacher.encoder(&x1)` directly when
+   `perceptual_loss_weight > 0` is also active) via Pseudo-Huber magnitude loss plus optional epsilon-normalized channel
+   cosine direction distance `0.5 * ||p_hat - q_hat||^2` (`jepa_cosine_weight`, `0.0` by default; `0.5` in `sota()`),
+   per-sample weighted by `(1 - t).max(0.5)`. Supervises `decode_future_head(future_pyramid)` against `t + 1`
+   ground-truth boxes across the full `t in [0, 0.95]` range (batch-mean detection loss scaled by
+   `mean((1 - t).max(0.5))`): low-`t` (`t <= 0.5`) rows reuse the main dynamics pass, while high-`t` (`t > 0.5`) rows
+   run a strictly causal, decoder-skipping bottleneck pass on self-generated
    `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()` (reusing `TemporalOcclusionTraining`'s `t = 0, z0 = 0`
    prediction with zero `x1` leakage).
-4. **Zero-leakage causal `TemporalOcclusionTraining` (`temporal_corrupt_prob = 0.50`, `temporal_det_weight = 0.05`):**
-   computes a strictly causal detached **`t = 0, z0 = 0`** `FuturePyramid` (never using `x_t` with `t > 0`, guaranteeing
-   zero `x1` leakage and sharing the deterministic known-action prior policy used by `TemporalDetectEngine`; unknown-action
-   calls use the active `SampleConfig`), applies entity-targeted occlusions (`-1.0` black or `0.0` gray fills in pixel
-   space; `0.0` in VAE latent space), Gaussian noise, or low-light dimming (`corrupt_target_frames_with_boxes_in_space`),
-   and supervises `forward_vision_with_prior` through `PredictiveFusionGate`.
+4. **Zero-leakage causal multi-frame `TemporalOcclusionTraining` (`temporal_corrupt_prob = 0.50`,
+   `context_corrupt_prob = 0.0` / `0.25` in `sota()`, `temporal_det_weight = 0.05`):** computes a strictly causal
+   detached **`t = 0, z0 = 0`** `FuturePyramid` (never using `x_t` with `t > 0`, guaranteeing zero `x1` leakage and
+   sharing the deterministic known-action prior policy used by `TemporalDetectEngine`; unknown-action calls use the
+   active `SampleConfig`), optionally also corrupting the immediately preceding context frame `c_last` on target-corrupted
+   samples (`context_corrupt_prob`) so `PredictiveFusionGate` learns sustained 2-frame blackout and persistent low-light
+   recovery, applies entity-targeted occlusions (`-1.0` black or `0.0` gray fills in pixel space; `0.0` in VAE latent
+   space), Gaussian noise, or low-light dimming (`corrupt_target_frames_with_boxes_in_space`), and supervises
+   `forward_vision_with_prior` through `PredictiveFusionGate`.
 5. **Optional Shortcut distillation & auxiliary reward/done:** supports two-half-step detached Rectified Flow shortcut
    self-consistency distillation (`shortcut_consistency_weight`, `shortcut_dt = 0.25`, `shortcut_batch_fraction = 0.25`)
    and low-`t`-weighted (`(1 - t)`) symlog reward MSE (`0.12`) plus 2-class terminal done cross-entropy (`0.05`).
@@ -197,10 +205,20 @@ zero duplicate encoder/neck passes:
 | `WorldSelfSupervised` | Unlabeled `.fep` world dataset (no bounding boxes) | Pseudo-saliency-weighted Object-Aware Flow + optional perceptual + `ObjectPriorInjector` + self-supervised calibrated JEPA `future_feat` + reward/done + optional shortcut |
 
 Training recipe highlights:
-- **Optimizer & schedule:** `AdamW` (default `lr0 = 3e-4`, `weight_decay = 1e-2`, `grad_clip = 5.0`) or `MuSgd`, with
-  `predictive_gate.*.gamma` excluded from weight decay and Muon orthogonalization and projected into `[0, 1]` after each
-  step; optional differential `head_lr_scale` for `detect_head.*`; Warmup-Stable-Decay (`DecayKind::Wsd`, cosine tail
-  over the final 20%); and `PC-PEMA` shadow weights (`use_ema = true`).
+- **Optimizer, warm-start protection & schedule:** `AdamW` (default `lr0 = 3e-4`, `weight_decay = 1e-2`,
+  `grad_clip = 5.0`) or `MuSgd`, with `predictive_gate.*.gamma` excluded from weight decay and Muon orthogonalization
+  and projected into `[0, 1]` after each step; differential LR multipliers (`head_lr_scale` for `detect_head.*`,
+  `encoder_lr_scale` for `encoder.*` / `neck.*`, `dynamics_lr_scale` for `dynamics.*` / `future_adapter.*` /
+  `object_prior.*`); `freeze_encoder_epochs` to freeze `encoder.*` + `neck.*` bitwise unchanged during early warmup
+  while preserving resume parameter layout; Warmup-Stable-Decay (`DecayKind::Wsd`, cosine tail over the final 20%); and
+  `PC-PEMA` shadow weights (`use_ema = true`).
+- **Multi-dataset co-training & latent-space training:**
+  - `OmniTrainer::with_aux_vision_dataset(ds, augment)` interleaves full YOLO-augmented static-image vision batches
+    every `aux_vision_every` world optimizer steps (scaled by `aux_vision_weight`) in `Joint` or `WorldSelfSupervised`
+    mode, strengthening shared `encoder + neck + detect_head` generalization on rare classes.
+  - `OmniTrainer::new_latent` / `new_latent_from_cache` / `resume_latent` / `into_best_latent_model` train
+    `LatentOmniModel` (`latent_space = true` paired with a frozen `WorldVae`) in both `Joint` (with synchronized
+    `WorldBoxSidecar` boxes and `flip_lr` mirroring) and `WorldSelfSupervised` modes over `folo_world::LatentEpisodeCache`.
 - **Stability & long-horizon rollouts:** optional `F16` AMP + `GradScaler`, truncated BPTT (`bptt_steps > 1`) through
   `SpatialMemoryCell`, single-step and BPTT Self-Forcing (`self_forcing_prob = 0.2`, `self_forcing_steps`,
   `self_forcing_ramp_epochs`), Diffusion Forcing per-context-frame noise (`context_noise_std`), `terminal_oversample`
@@ -208,11 +226,12 @@ Training recipe highlights:
   to `Split::Train` splits in `Joint` mode and deterministically repeats training windows containing minority-class
   boxes up to `rare_class_oversample`× based on supervised-frame class counts with zero validation leakage), and
   `cache_ram` (`WorldRamCache`).
-- **Validation, best-checkpoint restoration & resuming:** `Joint` validation runs autoregressive world rollout
-  evaluation (`val_psnr_1step`, which exclusively drives `is_best` validation fitness in `Joint`/`WorldSelfSupervised`
-  modes) and, whenever `val_ds` carries bounding-box annotations (`val_boxes.json`), also evaluates deterministic
-  sampled-frame diagnostic detection loss (`val_det_loss`, scoring the active inference head with matching O2O or O2M
-  assignment and stored on `OmniEpochReport` and `OmniTrainSummary::best_val_det_loss`). `OmniTrainer::into_best_model()`
+- **Validation, `val_map50`, composite checkpoint selection & resuming:** `Joint` and `VisionOnly` validation compute
+  both `val_det_loss` and `val_map50` (via `folo_vision::Evaluator` over the exact same forward pass — zero extra
+  forwards) alongside autoregressive pixel-space `val_psnr_1step` (through `WorldVae` in latent mode).
+  `OmniTrainConfig::best_metric` (`OmniBestMetric::{ValPsnr, ValDetLoss, JointComposite { psnr_weight, map50_weight }}`)
+  controls `weights/best.folo` selection (default `ValPsnr` for full backward compatibility;
+  `OmniBestMetric::joint_balanced()` balances both rollout PSNR and detection `mAP@50`). `OmniTrainer::into_best_model()`
   restores the best-epoch weights from `weights/best.folo` (committed via two-phase staging with `folo.omni.best_hash`
   verification when `run_dir` is set) or from a CPU-resident snapshot (when `run_dir` is `None`, zero extra GPU VRAM),
   preserving verified pre-resume peak weights across checkpoint resumes and falling back cleanly to eval-mode EMA/live

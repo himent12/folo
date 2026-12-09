@@ -42,6 +42,12 @@ const fn default_grad_clip() -> f32 {
 const fn default_head_lr_scale() -> f64 {
     1.0
 }
+const fn default_one_f64() -> f64 {
+    1.0
+}
+const fn default_one_f32() -> f32 {
+    1.0
+}
 const fn default_grad_accum_steps() -> usize {
     1
 }
@@ -77,6 +83,60 @@ fn default_ema_power() -> EmaPowerConfig {
     EmaPowerConfig::new(0.0)
 }
 
+/// Criterion used to select `weights/best.folo` during [`super::OmniTrainer`] validation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmniBestMetric {
+    /// Select by 1-step world validation PSNR in `Joint`/`WorldSelfSupervised` modes, or
+    /// negative `val_det_loss` in `VisionOnly` mode (default, backward-compatible).
+    #[default]
+    ValPsnr,
+    /// Select by lowest validation detection loss (`-val_det_loss`), falling back to negative
+    /// training loss when detection validation is unavailable.
+    ValDetLoss,
+    /// Select by a weighted composite of 1-step world validation PSNR (dB) and validation
+    /// `mAP@50` (`[0.0, 1.0]`): `psnr_weight * val_psnr_1step + map50_weight * val_map50`.
+    ///
+    /// Example: `psnr_weight = 1.0, map50_weight = 20.0` (see [`Self::joint_balanced`]) weights
+    /// `+0.05` `mAP@50` equally to `+1.0 dB` 1-step PSNR.
+    JointComposite {
+        /// Weight multiplying `val_psnr_1step` (dB, `>= 0.0`).
+        psnr_weight: f32,
+        /// Weight multiplying `val_map50` (`[0.0, 1.0]`, `>= 0.0`).
+        map50_weight: f32,
+    },
+}
+
+impl OmniBestMetric {
+    /// Balanced joint checkpoint selection (`psnr_weight = 1.0, map50_weight = 20.0`), valuing
+    /// `+0.05` `mAP@50` equally to `+1.0 dB` 1-step rollout PSNR.
+    pub const fn joint_balanced() -> Self {
+        Self::JointComposite { psnr_weight: 1.0, map50_weight: 20.0 }
+    }
+
+    /// Validate that composite weights are finite, non-negative, and not both zero.
+    pub fn validate(&self) -> Result<()> {
+        if let Self::JointComposite { psnr_weight, map50_weight } = *self {
+            if !psnr_weight.is_finite() || psnr_weight < 0.0 {
+                return Err(OmniError::Invalid(format!(
+                    "OmniBestMetric::JointComposite: psnr_weight must be finite and >= 0.0, got {psnr_weight}"
+                )));
+            }
+            if !map50_weight.is_finite() || map50_weight < 0.0 {
+                return Err(OmniError::Invalid(format!(
+                    "OmniBestMetric::JointComposite: map50_weight must be finite and >= 0.0, got {map50_weight}"
+                )));
+            }
+            if psnr_weight + map50_weight <= 0.0 {
+                return Err(OmniError::Invalid(
+                    "OmniBestMetric::JointComposite: psnr_weight + map50_weight must be > 0.0".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Complete training hyperparameters for [`super::OmniTrainer`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -99,6 +159,19 @@ pub struct OmniTrainConfig {
     /// detection-scale LR (`~1e-3`) while the Rectified Flow dynamics U-Net stays at `lr0` (`~3e-4`).
     #[serde(default = "default_head_lr_scale")]
     pub head_lr_scale: f64,
+    /// Differential learning-rate multiplier applied to `encoder.*` and `neck.*` parameters
+    /// (default `1.0`; e.g. `0.25` when warm-starting from pretrained `folo-vision` weights).
+    #[serde(default = "default_one_f64")]
+    pub encoder_lr_scale: f64,
+    /// Differential learning-rate multiplier applied to `dynamics.*`, `future_adapter.*`, and
+    /// `object_prior.*` parameters (default `1.0`).
+    #[serde(default = "default_one_f64")]
+    pub dynamics_lr_scale: f64,
+    /// Number of initial epochs (`0..freeze_encoder_epochs`) during which `encoder.*` and `neck.*`
+    /// parameters are frozen (bitwise unchanged, zero optimizer updates) while detection heads,
+    /// bridges, and dynamics warm up (`0` disables).
+    #[serde(default)]
+    pub freeze_encoder_epochs: u32,
     /// Weight decay applied to the `decay` parameter group (default `1e-2`).
     #[serde(default = "default_weight_decay")]
     pub weight_decay: f64,
@@ -152,6 +225,18 @@ pub struct OmniTrainConfig {
     /// containing minority-class entity boxes when box sidecars are present (`Joint` mode).
     #[serde(default = "default_one")]
     pub rare_class_oversample: usize,
+    /// Interleave 1 auxiliary static-image vision batch every `aux_vision_every` world optimizer
+    /// steps when an auxiliary dataset is attached via
+    /// [`super::OmniTrainer::with_aux_vision_dataset`] (`0` disables).
+    #[serde(default)]
+    pub aux_vision_every: usize,
+    /// Loss weight multiplying the auxiliary vision detection loss during interleaved co-training
+    /// (default `1.0`).
+    #[serde(default = "default_one_f32")]
+    pub aux_vision_weight: f32,
+    /// Criterion used to select `weights/best.folo` during validation (default [`OmniBestMetric::ValPsnr`]).
+    #[serde(default)]
+    pub best_metric: OmniBestMetric,
     /// Cache decoded & resized world episodes in RAM (`WorldRamCache` / `CacheMode::Ram`).
     #[serde(default)]
     pub cache_ram: bool,
@@ -196,6 +281,9 @@ impl Default for OmniTrainConfig {
             optimizer: WorldOptimizerChoice::AdamW,
             lr0: default_lr0(),
             head_lr_scale: default_head_lr_scale(),
+            encoder_lr_scale: default_one_f64(),
+            dynamics_lr_scale: default_one_f64(),
+            freeze_encoder_epochs: 0,
             weight_decay: default_weight_decay(),
             warmup_epochs: default_warmup_epochs(),
             lr_min_ratio: default_lr_min_ratio(),
@@ -213,6 +301,9 @@ impl Default for OmniTrainConfig {
             context_noise_std: 0.0,
             terminal_oversample: default_terminal_oversample(),
             rare_class_oversample: default_one(),
+            aux_vision_every: 0,
+            aux_vision_weight: default_one_f32(),
+            best_metric: OmniBestMetric::default(),
             cache_ram: false,
             augment: SequenceAugmentConfig::default(),
             vision_augment: None,
@@ -255,6 +346,25 @@ impl OmniTrainConfig {
                 self.head_lr_scale
             )));
         }
+        if !self.encoder_lr_scale.is_finite() || self.encoder_lr_scale <= 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniTrainConfig: encoder_lr_scale must be finite and > 0, got {}",
+                self.encoder_lr_scale
+            )));
+        }
+        if !self.dynamics_lr_scale.is_finite() || self.dynamics_lr_scale <= 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniTrainConfig: dynamics_lr_scale must be finite and > 0, got {}",
+                self.dynamics_lr_scale
+            )));
+        }
+        if !self.aux_vision_weight.is_finite() || self.aux_vision_weight <= 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniTrainConfig: aux_vision_weight must be finite and > 0, got {}",
+                self.aux_vision_weight
+            )));
+        }
+        self.best_metric.validate()?;
         if !self.lr_min_ratio.is_finite() || self.lr_min_ratio <= 0.0 || self.lr_min_ratio > 1.0 {
             return Err(OmniError::Invalid(format!(
                 "OmniTrainConfig: lr_min_ratio must be finite and in (0, 1], got {}",
@@ -387,32 +497,71 @@ impl OmniTrainConfig {
         std_groups.bn.extend(gate_gammas);
 
         let use_head_scale = self.mode == OmniTrainMode::Joint && (self.head_lr_scale - 1.0).abs() > 1e-9;
-        let groups = if use_head_scale {
-            let head_lr = self.lr0 * self.head_lr_scale;
-            let (head_decay, main_decay): (Vec<_>, Vec<_>) =
-                std_groups.decay.into_iter().partition(|(n, _)| n.starts_with("detect_head."));
-            let (head_bn, main_bn): (Vec<_>, Vec<_>) =
-                std_groups.bn.into_iter().partition(|(n, _)| n.starts_with("detect_head."));
-            let (head_bias, main_bias): (Vec<_>, Vec<_>) =
-                std_groups.bias.into_iter().partition(|(n, _)| n.starts_with("detect_head."));
-            std_groups.decay = main_decay;
-            std_groups.bn = main_bn;
-            std_groups.bias = main_bias;
-            let mut g = std_groups.into_groups(self.lr0, 0.9, self.weight_decay);
-            if !head_decay.is_empty() {
-                g.push(
-                    folo_nn::optim::ParamGroup::new("decay.head", head_decay)
-                        .lr(head_lr)
-                        .momentum(0.9)
-                        .weight_decay(self.weight_decay),
+        let use_encoder_scale = (self.encoder_lr_scale - 1.0).abs() > 1e-9;
+        let use_dynamics_scale = (self.dynamics_lr_scale - 1.0).abs() > 1e-9;
+
+        let groups = if use_head_scale || use_encoder_scale || use_dynamics_scale {
+            let mut extra_groups: Vec<folo_nn::optim::ParamGroup> = Vec::new();
+            let mut push_split =
+                |suffix: &str, lr_scale: f64, pred: fn(&str) -> bool, sg: &mut StandardGroups| {
+                    let scaled_lr = self.lr0 * lr_scale;
+                    let (s_decay, rem_decay): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut sg.decay).into_iter().partition(|(n, _)| pred(n));
+                    let (s_bn, rem_bn): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut sg.bn).into_iter().partition(|(n, _)| pred(n));
+                    let (s_bias, rem_bias): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut sg.bias).into_iter().partition(|(n, _)| pred(n));
+                    sg.decay = rem_decay;
+                    sg.bn = rem_bn;
+                    sg.bias = rem_bias;
+                    if !s_decay.is_empty() {
+                        extra_groups.push(
+                            folo_nn::optim::ParamGroup::new(format!("decay.{suffix}"), s_decay)
+                                .lr(scaled_lr)
+                                .momentum(0.9)
+                                .weight_decay(self.weight_decay),
+                        );
+                    }
+                    if !s_bn.is_empty() {
+                        extra_groups.push(
+                            folo_nn::optim::ParamGroup::new(format!("bn.{suffix}"), s_bn)
+                                .lr(scaled_lr)
+                                .momentum(0.9),
+                        );
+                    }
+                    if !s_bias.is_empty() {
+                        extra_groups.push(
+                            folo_nn::optim::ParamGroup::new(format!("bias.{suffix}"), s_bias)
+                                .lr(scaled_lr)
+                                .momentum(0.9),
+                        );
+                    }
+                };
+            if use_head_scale {
+                push_split("head", self.head_lr_scale, |n| n.starts_with("detect_head."), &mut std_groups);
+            }
+            if use_encoder_scale {
+                push_split(
+                    "encoder",
+                    self.encoder_lr_scale,
+                    |n| n.starts_with("encoder.") || n.starts_with("neck."),
+                    &mut std_groups,
                 );
             }
-            if !head_bn.is_empty() {
-                g.push(folo_nn::optim::ParamGroup::new("bn.head", head_bn).lr(head_lr).momentum(0.9));
+            if use_dynamics_scale {
+                push_split(
+                    "dynamics",
+                    self.dynamics_lr_scale,
+                    |n| {
+                        n.starts_with("dynamics.")
+                            || n.starts_with("future_adapter.")
+                            || n.starts_with("object_prior.")
+                    },
+                    &mut std_groups,
+                );
             }
-            if !head_bias.is_empty() {
-                g.push(folo_nn::optim::ParamGroup::new("bias.head", head_bias).lr(head_lr).momentum(0.9));
-            }
+            let mut g = std_groups.into_groups(self.lr0, 0.9, self.weight_decay);
+            g.extend(extra_groups);
             g
         } else {
             std_groups.into_groups(self.lr0, 0.9, self.weight_decay)
@@ -442,6 +591,10 @@ pub struct OmniEpochReport {
     /// Optional vision validation mean detection loss when validation ran on this epoch
     /// (`VisionOnly` with `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).
     pub val_det_loss: Option<f32>,
+    /// Optional validation `mAP@0.50` computed over the exact same detection forward pass as
+    /// `val_det_loss` (zero extra forwards) when validation boxes exist.
+    #[serde(default)]
+    pub val_map50: Option<f32>,
     /// Active learning rate at the end of the epoch.
     pub lr: f32,
     /// Wall-clock duration of this epoch in seconds.
@@ -469,6 +622,9 @@ pub struct OmniTrainSummary {
     /// Validation detection loss at `best_epoch`, if detection validation ran (`VisionOnly` with
     /// `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).
     pub best_val_det_loss: Option<f32>,
+    /// Validation `mAP@0.50` at `best_epoch`, if detection validation ran.
+    #[serde(default)]
+    pub best_val_map50: Option<f32>,
     /// 1-based epoch number achieving the best tracked metric.
     pub best_epoch: Option<u32>,
     /// True if training stopped early via the cooperative stop flag.
@@ -583,6 +739,9 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
     if saved.optimizer != cur.optimizer
         || saved.lr0 != cur.lr0
         || saved.head_lr_scale != cur.head_lr_scale
+        || saved.encoder_lr_scale != cur.encoder_lr_scale
+        || saved.dynamics_lr_scale != cur.dynamics_lr_scale
+        || saved.freeze_encoder_epochs != cur.freeze_encoder_epochs
         || saved.lr_min_ratio != cur.lr_min_ratio
         || saved.weight_decay != cur.weight_decay
         || saved.warmup_epochs.to_bits() != cur.warmup_epochs.to_bits()
@@ -591,7 +750,17 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
         || saved.grad_clip.to_bits() != cur.grad_clip.to_bits()
     {
         return Err(OmniError::Invalid(
-            "cannot resume: optimizer, LR schedule, or grad_clip does not match saved checkpoint".into(),
+            "cannot resume: optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, or grad_clip does not match saved checkpoint".into(),
+        ));
+    }
+    if saved.best_metric != cur.best_metric {
+        return Err(OmniError::Invalid("cannot resume: best_metric does not match saved checkpoint".into()));
+    }
+    if saved.aux_vision_every != cur.aux_vision_every
+        || saved.aux_vision_weight.to_bits() != cur.aux_vision_weight.to_bits()
+    {
+        return Err(OmniError::Invalid(
+            "cannot resume: aux_vision co-training config does not match saved checkpoint".into(),
         ));
     }
     if saved.use_ema != cur.use_ema || (saved.use_ema && saved.ema_power != cur.ema_power) {

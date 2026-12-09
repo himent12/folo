@@ -1,9 +1,12 @@
-//! Unified Vision-World trainer ([`OmniTrainer`]) supporting `Joint`, `VisionOnly`, and
-//! `WorldSelfSupervised` modes with WSD schedule, `PC-PEMA`, AMP + `GradScaler`, truncated BPTT
-//! through `SpatialMemoryCell`, Self-Forcing, Diffusion Forcing, RAM caching, and bit-exact `.folo`
+//! Unified Vision-World trainer ([`OmniTrainer`]) supporting pixel-space and latent-space
+//! `Joint`, `VisionOnly`, and `WorldSelfSupervised` modes with WSD schedule, differential LRs,
+//! `freeze_encoder_epochs`, interleaved auxiliary vision co-training, `PC-PEMA`, AMP +
+//! `GradScaler`, truncated BPTT through `SpatialMemoryCell`, Self-Forcing, Diffusion Forcing,
+//! composite `val_psnr_1step + val_map50` checkpoint selection, RAM caching, and bit-exact `.folo`
 //! checkpoint resume.
 
 mod step;
+mod val;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,26 +18,30 @@ use folo_api::OmniTrainMode;
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_data::world::{
-    ActionSpace, FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
-    WorldBoxSidecar, WorldDataset,
+    ActionSpace, FrameNormalize, SequenceBatch, SequenceEpochIter, SequenceLoader, SequenceLoaderConfig,
+    StartPadding, WindowSampling, WorldBoxSidecar, WorldDataset,
 };
-use folo_data::{CacheMode, DataLoader, Dataset, LoaderConfig};
+use folo_data::{AugmentConfig, CacheMode, DataLoader, Dataset, LoaderConfig};
 use folo_nn::amp::GradScaler;
 use folo_nn::io::{BestState, RngState};
 use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
 use folo_vision::loss::o2m_weight;
+use folo_world::WorldVae;
 
-use super::checkpoint::{BEST_STAGING_FILENAME, hash_bytes_128, hash_file_128};
+use super::checkpoint::{BEST_STAGING_FILENAME, hash_file_128};
+use super::co_train::AuxVisionState;
 use super::config::{
     OmniEpochReport, OmniTrainConfig, OmniTrainSummary, is_augment_active, validate_dataset_action_compat,
 };
+use super::latent::{OmniLatentEpochIter, OmniLatentSequenceLoader};
 use crate::error::{OmniError, Result};
-use crate::io::{OmniWeightsMeta, load_omni_weights_from_bytes};
+use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjective};
-use step::{accumulate_loss_sums, average_loss_sums, validate_dataset_classes};
-pub(super) use step::{restore_model_from_cpu_snapshot, snapshot_model_cpu};
+use step::{RestoreGrad, accumulate_loss_sums, average_loss_sums};
+pub(crate) use step::{restore_model_from_cpu_snapshot, snapshot_model_cpu, validate_dataset_classes};
+use val::{ValMetrics, compute_epoch_fitness};
 
 /// Backing storage for the best-epoch weights captured by [`OmniTrainer`].
 ///
@@ -56,6 +63,14 @@ pub(super) enum TrainDataSource {
         val_ds: Option<Arc<dyn WorldDataset>>,
         val_boxes: Option<WorldBoxSidecar>,
     },
+    LatentWorld {
+        loader: OmniLatentSequenceLoader,
+        loader_prefix_offset: usize,
+        has_rewards: bool,
+        has_dones: bool,
+        val_ds: Option<Arc<dyn WorldDataset>>,
+        val_boxes: Option<WorldBoxSidecar>,
+    },
     Vision {
         loader: DataLoader,
         val_loader: Option<DataLoader>,
@@ -66,7 +81,24 @@ impl TrainDataSource {
     pub(super) fn batches_per_epoch(&self) -> usize {
         match self {
             Self::World { loader, .. } => loader.batches_per_epoch(),
+            Self::LatentWorld { loader, .. } => loader.batches_per_epoch(),
             Self::Vision { loader, .. } => loader.batches_per_epoch(),
+        }
+    }
+}
+
+enum WorldEpochIter {
+    Pixel(SequenceEpochIter),
+    Latent(OmniLatentEpochIter),
+}
+
+impl Iterator for WorldEpochIter {
+    type Item = Result<SequenceBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Pixel(it) => it.next().map(|r| r.map_err(OmniError::from)),
+            Self::Latent(it) => it.next(),
         }
     }
 }
@@ -99,19 +131,21 @@ struct EpochBatchStats {
     stopped: bool,
 }
 
-/// Deterministic multi-task trainer for [`FoloOmniModel`] supporting `Joint`, `VisionOnly`, and
-/// `WorldSelfSupervised` training modes.
+/// Deterministic multi-task trainer for [`FoloOmniModel`] supporting pixel-space and latent-space
+/// `Joint`, `VisionOnly`, and `WorldSelfSupervised` training modes.
 pub struct OmniTrainer {
     pub(super) cfg: OmniTrainConfig,
     pub(super) meta: OmniWeightsMeta,
     pub(super) model: FoloOmniModel,
     pub(super) ema: Option<ModelEma<FoloOmniModel>>,
+    pub(super) vae: Option<WorldVae>,
     pub(super) optimizer: Box<dyn Optimizer>,
     pub(super) schedule: LrSchedule,
-    pub(self) acc: GradAccumulator,
+    pub(super) acc: GradAccumulator,
     pub(super) scaler: Option<GradScaler>,
     pub(self) objective: OmniObjective,
-    pub(self) source: TrainDataSource,
+    pub(super) source: TrainDataSource,
+    pub(self) aux_vision: Option<AuxVisionState>,
     pub(super) run_dir: Option<PathBuf>,
     pub(super) rng: RngState,
     pub(super) start_epoch: u32,
@@ -119,13 +153,14 @@ pub struct OmniTrainer {
     pub(super) best_from_val: bool,
     pub(super) best_val_psnr: Option<f32>,
     pub(super) best_val_det_loss: Option<f32>,
+    pub(super) best_val_map50: Option<f32>,
     pub(super) best_step: Option<u64>,
     pub(super) best_hash: Option<String>,
     pub(super) best_weights: BestWeights,
 }
 
 impl OmniTrainer {
-    /// Construct a fresh [`OmniTrainer`] for `Joint` (with `load_boxes: true`) or
+    /// Construct a fresh pixel-space [`OmniTrainer`] for `Joint` (with `load_boxes: true`) or
     /// `WorldSelfSupervised` training on a [`WorldDataset`].
     pub fn new_world(
         model: FoloOmniModel,
@@ -144,7 +179,7 @@ impl OmniTrainer {
         cfg.validate(&mcfg)?;
         if mcfg.latent_space || mcfg.latent_channels != 3 {
             return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_world currently trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
+                "OmniTrainer::new_world trains pixel-space RGB models only (got latent_space={}, latent_channels={}; use OmniTrainer::new_latent with a WorldVae)",
                 mcfg.latent_space, mcfg.latent_channels
             )));
         }
@@ -244,7 +279,7 @@ impl OmniTrainer {
             val_ds,
             val_boxes,
         };
-        Self::finish_construct(model, cfg, Some(action_space), source, run_dir)
+        Self::finish_construct(model, None, cfg, Some(action_space), source, run_dir)
     }
 
     /// Construct a fresh [`OmniTrainer`] for `VisionOnly` training on any standard YOLO/COCO/VOC or
@@ -315,11 +350,30 @@ impl OmniTrainer {
             .transpose()?;
 
         let source = TrainDataSource::Vision { loader, val_loader };
-        Self::finish_construct(model, cfg, None, source, run_dir)
+        Self::finish_construct(model, None, cfg, None, source, run_dir)
     }
 
-    fn finish_construct(
+    /// Attach an auxiliary static-image [`folo_data::Dataset`] (with full YOLO augmentation such
+    /// as mosaic, affine, HSV, flip, mixup, and copy-paste) for interleaved Vision + World
+    /// co-training in `Joint` or `WorldSelfSupervised` mode.
+    ///
+    /// Every `cfg.aux_vision_every` world optimizer steps (when `> 0`), pulls 1 deterministic
+    /// cycling batch from `ds`, computes `compute_vision_only_step_with_o2m` scaled by
+    /// `cfg.aux_vision_weight`, and co-accumulates its gradients into shared
+    /// `encoder + neck + detect_head` parameters cleanly alongside the world step.
+    pub fn with_aux_vision_dataset(
+        mut self,
+        ds: Arc<dyn Dataset>,
+        augment: Option<AugmentConfig>,
+    ) -> Result<Self> {
+        let state = AuxVisionState::new(ds, augment, self.model.config(), &self.cfg)?;
+        self.aux_vision = Some(state);
+        Ok(self)
+    }
+
+    pub(super) fn finish_construct(
         mut model: FoloOmniModel,
+        vae: Option<WorldVae>,
         cfg: OmniTrainConfig,
         action_space: Option<ActionSpace>,
         source: TrainDataSource,
@@ -364,12 +418,14 @@ impl OmniTrainer {
             meta,
             model,
             ema,
+            vae,
             optimizer,
             schedule,
             acc,
             scaler,
             objective,
             source,
+            aux_vision: None,
             run_dir,
             rng,
             start_epoch: 0,
@@ -377,6 +433,7 @@ impl OmniTrainer {
             best_from_val: false,
             best_val_psnr: None,
             best_val_det_loss: None,
+            best_val_map50: None,
             best_step: None,
             best_hash: None,
             best_weights: BestWeights::None,
@@ -428,103 +485,32 @@ impl OmniTrainer {
         self.model
     }
 
-    /// Consume the trainer and return an eval-mode [`FoloOmniModel`] on the trainer's configured
-    /// device carrying the best-epoch weights recorded during training.
-    ///
-    /// - When at least one epoch recorded a best state (`best.epoch > 0`) and its weights were
-    ///   captured (persisted in `run_dir/weights/best.folo` when `run_dir` is set, or snapshotted
-    ///   in CPU RAM when `run_dir` is `None`), returns those best-epoch weights rather than the
-    ///   final epoch's weights, releasing training buffers before moving to GPU so VRAM does not
-    ///   spike.
-    /// - If no epoch has recorded a best state yet (for example after [`Self::run_steps`] without
-    ///   [`Self::train_epoch`]) or no pre-resume best weights artifact was recoverable, falls back
-    ///   to an eval-mode copy of the EMA model (if enabled) or the live model.
-    pub fn into_best_model(self) -> Result<FoloOmniModel> {
-        let Self { cfg, model, ema, optimizer, acc, best, best_hash, best_weights, .. } = self;
-
-        if best.epoch > 0 {
-            match best_weights {
-                BestWeights::DiskFile { path, .. } => {
-                    let src = ema.as_ref().map_or(&model, ModelEma::module);
-                    let target_dtype = src.weight_dtype();
-                    let head_mode = src.detect_head.head_mode();
-                    let o2o_detach = src.detect_head.o2o_detach;
-                    let expected_cfg = model.config().clone();
-
-                    // Read bytes once, verify digest before decoding (zero TOCTOU between hash
-                    // check and weight load).
-                    let bytes = std::fs::read(&path)?;
-                    if let Some(ref want_hash) = best_hash {
-                        let got_hash = hash_bytes_128(&bytes);
-                        if got_hash != *want_hash {
-                            return Err(OmniError::Invalid(format!(
-                                "into_best_model: {} digest {got_hash} does not match expected {want_hash}",
-                                path.display()
-                            )));
-                        }
-                    }
-                    let (mut best_model, meta) = load_omni_weights_from_bytes(bytes)?;
-                    if !meta.model.same_architecture(&expected_cfg) {
-                        return Err(OmniError::Invalid(format!(
-                            "into_best_model: best.folo architecture {:?} does not match trainer model {:?}",
-                            meta.model, expected_cfg
-                        )));
-                    }
-                    best_model.detect_head.set_head_mode(head_mode)?;
-                    best_model.detect_head.o2o_detach = o2o_detach;
-                    best_model.set_grad_checkpoint(expected_cfg.grad_checkpoint);
-                    if best_model.weight_dtype() != target_dtype {
-                        best_model.to_dtype(target_dtype)?;
-                    }
-                    // Drop training allocations before uploading the restored checkpoint to GPU so
-                    // peak VRAM stays bounded to a single model instance.
-                    drop(optimizer);
-                    drop(acc);
-                    drop(ema);
-                    drop(model);
-                    if best_model.device() != cfg.device {
-                        best_model.to_device(cfg.device)?;
-                    }
-                    best_model.eval();
-                    return Ok(best_model);
-                }
-                BestWeights::CpuSnapshot { tensors, .. } => {
-                    drop(optimizer);
-                    drop(acc);
-                    drop(ema);
-                    let mut best_model = model;
-                    if best_model.device() != cfg.device {
-                        best_model.to_device(cfg.device)?;
-                    }
-                    restore_model_from_cpu_snapshot(&best_model, tensors)?;
-                    best_model.eval();
-                    return Ok(best_model);
-                }
-                BestWeights::None => {}
-            }
+    fn maybe_accumulate_aux_vision(
+        &mut self,
+        window_samples: usize,
+        window_finite: bool,
+        o2m_w: f32,
+        sums: &mut [f64; 10],
+        win_sums: &mut [f64; 10],
+    ) -> Result<bool> {
+        if !window_finite
+            || !self.aux_vision.as_mut().is_some_and(|aux| aux.should_run_step(self.cfg.aux_vision_every))
+        {
+            return Ok(window_finite);
         }
-
-        drop(optimizer);
-        drop(acc);
-        let mut best_model = model;
-        if best_model.device() != cfg.device {
-            best_model.to_device(cfg.device)?;
+        let aux_batch = self.aux_vision.as_mut().expect("checked").next_batch()?;
+        let aux_scale = (window_samples.max(1) as f32) * self.cfg.aux_vision_weight;
+        let (aux_bl, aux_finite) = self.forward_backward_vision_microbatch(&aux_batch, aux_scale, o2m_w)?;
+        if aux_finite {
+            let weighted_aux = OmniLossValues {
+                total: aux_bl.det * self.cfg.aux_vision_weight,
+                det: aux_bl.det,
+                ..OmniLossValues::default()
+            };
+            accumulate_loss_sums(sums, &weighted_aux, window_samples as f64);
+            accumulate_loss_sums(win_sums, &weighted_aux, window_samples as f64);
         }
-        if let Some(ema) = ema {
-            let _ng = folo_core::no_grad();
-            for (dst, src) in best_model.named_tensors().iter().zip(ema.module().named_tensors()) {
-                debug_assert_eq!(dst.name, src.name);
-                let src_dev = if src.tensor.device() == dst.tensor.device() {
-                    src.tensor
-                } else {
-                    src.tensor.to_device(dst.tensor.device())?
-                };
-                dst.tensor.copy_from(&src_dev)?;
-            }
-            drop(ema);
-        }
-        best_model.eval();
-        Ok(best_model)
+        Ok(aux_finite)
     }
 
     /// Shared batch/accumulation loop powering both [`Self::train_epoch`] and [`Self::run_steps`].
@@ -546,6 +532,8 @@ impl OmniTrainer {
             });
         }
         self.model.train();
+        let _freeze_guard = (epoch < self.cfg.freeze_encoder_epochs)
+            .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
 
         let batches_per_epoch = self.source.batches_per_epoch();
         let steps_per_epoch = batches_per_epoch.div_ceil(self.cfg.grad_accum_steps).max(1) as u64;
@@ -566,20 +554,21 @@ impl OmniTrainer {
         let mut stopped = false;
 
         enum ActiveEpochIter {
-            World {
-                iter: folo_data::world::SequenceEpochIter,
-                prefix_offset: usize,
-                has_rewards: bool,
-                has_dones: bool,
-            },
-            Vision {
-                iter: folo_data::EpochIter,
-            },
+            World { iter: WorldEpochIter, prefix_offset: usize, has_rewards: bool, has_dones: bool },
+            Vision { iter: folo_data::EpochIter },
         }
         let active = match &self.source {
             TrainDataSource::World { loader, loader_prefix_offset, has_rewards, has_dones, .. } => {
                 ActiveEpochIter::World {
-                    iter: loader.epoch(epoch),
+                    iter: WorldEpochIter::Pixel(loader.epoch(epoch)),
+                    prefix_offset: *loader_prefix_offset,
+                    has_rewards: *has_rewards,
+                    has_dones: *has_dones,
+                }
+            }
+            TrainDataSource::LatentWorld { loader, loader_prefix_offset, has_rewards, has_dones, .. } => {
+                ActiveEpochIter::World {
+                    iter: WorldEpochIter::Latent(loader.epoch(epoch)),
                     prefix_offset: *loader_prefix_offset,
                     has_rewards: *has_rewards,
                     has_dones: *has_dones,
@@ -588,6 +577,7 @@ impl OmniTrainer {
             TrainDataSource::Vision { loader, .. } => ActiveEpochIter::Vision { iter: loader.epoch(epoch) },
         };
 
+        let is_world = matches!(active, ActiveEpochIter::World { .. });
         match active {
             ActiveEpochIter::World { iter, prefix_offset, has_rewards, has_dones } => {
                 for (batch_idx, batch_res) in iter.enumerate() {
@@ -624,6 +614,13 @@ impl OmniTrainer {
 
                     let is_last = batch_idx + 1 == batches_per_epoch;
                     if accum_in_window >= self.cfg.grad_accum_steps || is_last {
+                        window_finite = self.maybe_accumulate_aux_vision(
+                            window_samples,
+                            window_finite,
+                            o2m_w,
+                            &mut sums,
+                            &mut win_sums,
+                        )?;
                         let applied = self.apply_optimizer_step(window_samples, window_finite)?;
                         let step_loss =
                             average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
@@ -705,6 +702,15 @@ impl OmniTrainer {
         }
 
         if !stopped && accum_in_window > 0 {
+            if is_world {
+                window_finite = self.maybe_accumulate_aux_vision(
+                    window_samples,
+                    window_finite,
+                    o2m_w,
+                    &mut sums,
+                    &mut win_sums,
+                )?;
+            }
             let applied = self.apply_optimizer_step(window_samples, window_finite)?;
             let step_loss = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
             last_step_loss = step_loss;
@@ -747,20 +753,10 @@ impl OmniTrainer {
         let should_val = self.cfg.val_every > 0
             && (epochs_done.is_multiple_of(self.cfg.val_every) || epochs_done == self.cfg.epochs);
 
-        let (val_psnr_1step, val_det_loss) = if should_val { self.run_validation()? } else { (None, None) };
+        let val = if should_val { self.run_validation()? } else { ValMetrics::default() };
+        let (fitness, from_val) =
+            compute_epoch_fitness(self.cfg.mode, self.cfg.best_metric, &val, &train_loss);
 
-        // Gate validation fitness strictly by training mode so Joint `val_det_loss` remains purely
-        // diagnostic and never mixes detection-loss units with PSNR dB when rollouts are non-finite.
-        let (fitness, from_val) = match self.cfg.mode {
-            OmniTrainMode::VisionOnly => match val_det_loss {
-                Some(dl) if dl.is_finite() => (-(dl as f64), true),
-                _ => (-(train_loss.total as f64), false),
-            },
-            _ => match val_psnr_1step {
-                Some(p) if p.is_finite() => (p as f64, true),
-                _ => (-(train_loss.total as f64), false),
-            },
-        };
         let is_best = fitness.is_finite()
             && if from_val && !self.best_from_val {
                 true
@@ -769,8 +765,9 @@ impl OmniTrainer {
             } else {
                 self.best.fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev)
             };
-        let new_best_psnr = if from_val { val_psnr_1step.filter(|v| v.is_finite()) } else { None };
-        let new_best_det = val_det_loss.filter(|v| v.is_finite());
+        let new_best_psnr = if from_val { val.val_psnr_1step.filter(|v| v.is_finite()) } else { None };
+        let new_best_det = val.val_det_loss.filter(|v| v.is_finite());
+        let new_best_map50 = val.val_map50.filter(|v| v.is_finite());
 
         if let Some(ref dir) = self.run_dir {
             let wdir = dir.join("weights");
@@ -796,6 +793,7 @@ impl OmniTrainer {
                 let prev_from_val = self.best_from_val;
                 let prev_psnr = self.best_val_psnr;
                 let prev_det = self.best_val_det_loss;
+                let prev_map50 = self.best_val_map50;
                 let prev_step = self.best_step;
                 let prev_hash = self.best_hash.clone();
 
@@ -803,6 +801,7 @@ impl OmniTrainer {
                 self.best_from_val = from_val;
                 self.best_val_psnr = new_best_psnr;
                 self.best_val_det_loss = new_best_det;
+                self.best_val_map50 = new_best_map50;
                 self.best_step = Some(self.optimizer.step_count());
                 self.best_hash = Some(new_hash);
 
@@ -811,6 +810,7 @@ impl OmniTrainer {
                     self.best_from_val = prev_from_val;
                     self.best_val_psnr = prev_psnr;
                     self.best_val_det_loss = prev_det;
+                    self.best_val_map50 = prev_map50;
                     self.best_step = prev_step;
                     self.best_hash = prev_hash;
                     let _ = std::fs::remove_file(&staging_path);
@@ -838,18 +838,26 @@ impl OmniTrainer {
             self.best_from_val = from_val;
             self.best_val_psnr = new_best_psnr;
             self.best_val_det_loss = new_best_det;
+            self.best_val_map50 = new_best_map50;
             self.best_step = Some(self.optimizer.step_count());
             self.best_hash = None;
         }
 
-        let lr = self.optimizer.groups().first().map_or(self.cfg.lr0, |g| g.lr) as f32;
+        let lr = self
+            .optimizer
+            .groups()
+            .iter()
+            .find(|g| !g.name.contains('.'))
+            .or_else(|| self.optimizer.groups().first())
+            .map_or(self.cfg.lr0, |g| g.lr) as f32;
         Ok(Some(OmniEpochReport {
             epoch: epochs_done,
             steps_completed: self.optimizer.step_count(),
             steps_skipped: stats.steps_skipped,
             train_loss,
-            val_psnr_1step,
-            val_det_loss,
+            val_psnr_1step: val.val_psnr_1step,
+            val_det_loss: val.val_det_loss,
+            val_map50: val.val_map50,
             lr,
             duration_s: epoch_start.elapsed().as_secs_f64(),
             is_best,
@@ -957,6 +965,7 @@ impl OmniTrainer {
             final_train_loss: final_loss,
             best_val_psnr: self.best_val_psnr,
             best_val_det_loss: self.best_val_det_loss,
+            best_val_map50: self.best_val_map50,
             best_epoch,
             stopped,
             epoch_reports: reports,

@@ -274,20 +274,41 @@ pub(super) fn self_perceptual_feature_loss(
     Ok(l3.add(&l4)?.add(&l5)?.mul_scalar(1.0 / 3.0)?)
 }
 
-/// Calibrated JEPA future feature pyramid Smooth-L1 (Pseudo-Huber) loss aligning
-/// `(f3, f4, f5)` with detached clean next-frame `(n3_{t+1}, n4_{t+1}, n5_{t+1})`.
-pub(super) fn jepa_future_feat_loss(
+/// Calibrated V-JEPA future feature pyramid loss aligning `(f3, f4, f5)` with detached clean
+/// next-frame `(n3_{t+1}, n4_{t+1}, n5_{t+1})` via Smooth-L1 (Pseudo-Huber) magnitude loss plus
+/// optional epsilon-normalized channel cosine direction distance `0.5 * ||p_hat - q_hat||^2`.
+///
+/// Guarantees exact `0.0` loss and `0.0` gradient when `pred == target` (at any norm, including
+/// exact zero), and strictly finite `C^infty` derivatives everywhere.
+pub fn jepa_future_feat_loss(
     pred: &FuturePyramid,
     target: &OmniNeckFeatures,
     weight_4d: &Tensor,
+    cosine_weight: f32,
 ) -> Result<Tensor> {
+    if !cosine_weight.is_finite() || cosine_weight < 0.0 {
+        return Err(OmniError::Invalid(format!(
+            "jepa_future_feat_loss: cosine_weight must be finite and >= 0.0, got {cosine_weight}"
+        )));
+    }
+    const COS_EPS: f32 = 1e-6;
     let scale_loss = |p: &Tensor, t: &Tensor| -> Result<Tensor> {
         let p_f32 = match_dtype(p, DType::F32)?;
         let t_f32 = match_dtype(&t.detach(), DType::F32)?;
         let diff = p_f32.sub(&t_f32)?;
         // Smooth C-infinity Pseudo-Huber (delta = 1.0): ~0.5 * diff^2 near 0, linear |diff| - 1 at infinity.
         let huber = diff.square()?.add_scalar(1.0)?.sqrt()?.sub_scalar(1.0)?;
-        Ok(huber.mul(weight_4d)?.mean_all()?)
+        let l_huber = huber.mul(weight_4d)?.mean_all()?;
+        if cosine_weight == 0.0 {
+            return Ok(l_huber);
+        }
+        let norm_p = p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
+        let norm_t = t_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
+        let p_hat = p_f32.div(&norm_p)?;
+        let t_hat = t_f32.div(&norm_t)?;
+        let cos_dist = p_hat.sub(&t_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?;
+        let l_cos = cos_dist.mul(weight_4d)?.mean_all()?;
+        Ok(l_huber.add(&l_cos.mul_scalar(cosine_weight)?)?)
     };
     let l3 = scale_loss(&pred.f3, &target.n3)?;
     let l4 = scale_loss(&pred.f4, &target.n4)?;
