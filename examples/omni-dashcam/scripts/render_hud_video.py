@@ -205,6 +205,7 @@ def main():
     t0 = time.time()
     demo_dir = args.work_dir / "video_demo"
     out_mp4 = args.out or (demo_dir / "folo_omni_dashcam_30s.mp4")
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
     tel = json.loads((demo_dir / "telemetry.json").read_text(encoding="utf-8"))
     fps = int(tel["video_fps"])
     clips = tel["clips"]
@@ -220,13 +221,15 @@ def main():
                 if fn not in imag_cache:
                     imag_cache[fn] = Image.open(imag_dir / fn).convert("RGB").resize((246, 152), Image.Resampling.LANCZOS)
 
-    container = av.open(str(out_mp4), mode="w")
+    container = av.open(str(out_mp4), mode="w", options={"movflags": "+faststart"})
     stream = container.add_stream("libx264", rate=fps)
     stream.width, stream.height, stream.pix_fmt = W, H, "yuv420p"
-    stream.options = {"crf": "18", "preset": "medium", "movflags": "+faststart"}
+    stream.options = {"crf": "18", "preset": "medium"}
 
     hist_risk, hist_val = [], []
     total_frames = sum(c["video_frames"] for c in clips)
+    total_sec = total_frames / max(1, fps)
+    num_clips = len(clips)
     global_frame = 0
     smooth_scores = smooth_risks = smooth_vals = None
     smooth_cur_risk = 0.0
@@ -246,7 +249,7 @@ def main():
             if fi % 5 == 0:
                 hist_risk.append(tk["cur_corridor_risk"])
                 hist_val.append(tk["chosen_value"])
-                if len(hist_risk) > 36:
+                if len(hist_risk) > 32:
                     hist_risk.pop(0)
                     hist_val.pop(0)
 
@@ -331,9 +334,9 @@ def main():
             od.rounded_rectangle([12, 12, 370, 42], radius=6, fill=(10, 14, 22, 200), outline=(56, 74, 102, 180), width=1)
             dot_col = (239, 68, 68, 255) if (global_frame // 10) % 2 == 0 else (248, 113, 113, 170)
             od.ellipse([22, 22, 31, 31], fill=dot_col)
-            od.text((38, 19), f"LIVE  FOLO-OMNI ({params_m:.1f}M) | 00:{t_sec:04.1f} / 00:30.0", fill=(241, 245, 249, 255), font=F_MONOB)
+            od.text((38, 19), f"LIVE  FOLO-OMNI ({params_m:.1f}M) | 00:{t_sec:04.1f} / 00:{total_sec:04.1f}", fill=(241, 245, 249, 255), font=F_MONOB)
 
-            sc_lbl = f"UNSEEN CLIP {ci + 1}/6 · {clip['source_file']}"
+            sc_lbl = f"UNSEEN CLIP {ci + 1}/{num_clips} · {clip['source_file']}"
             sc_w = len(sc_lbl) * 6 + 18
             od.rounded_rectangle([VID_W - sc_w - 12, 12, VID_W - 12, 42], radius=6, fill=(10, 14, 22, 200), outline=(56, 74, 102, 180), width=1)
             od.text((VID_W - sc_w - 3, 20), sc_lbl, fill=(203, 213, 225, 255), font=F_TINY)
@@ -443,7 +446,7 @@ def main():
             if len(hist_risk) >= 2:
                 pts_r, pts_v = [], []
                 for hi in range(len(hist_risk)):
-                    gx = sx + 8 + int((sw - 16) * (hi / 35.0))
+                    gx = sx + 8 + int((sw - 16) * (hi / 31.0))
                     pts_r.append((gx, sy + sh - 6 - int((sh - 24) * min(1.0, hist_risk[hi] / 2.0))))
                     v_norm = max(0.0, min(1.0, (hist_val[hi] + 2.0) / 3.5))
                     pts_v.append((gx, sy + sh - 6 - int((sh - 24) * v_norm)))
@@ -492,7 +495,7 @@ def main():
     for packet in stream.encode():
         container.mux(packet)
     container.close()
-    print(f"\nFinished 30.0s HD video -> {out_mp4} ({out_mp4.stat().st_size / (1024 * 1024):.2f} MB, {time.time() - t0:.1f}s)")
+    print(f"\nFinished {total_sec:.1f}s HD video -> {out_mp4} ({out_mp4.stat().st_size / (1024 * 1024):.2f} MB, {time.time() - t0:.1f}s)")
 
 
 if __name__ == "__main__":

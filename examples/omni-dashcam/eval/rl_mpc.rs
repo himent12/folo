@@ -1,20 +1,17 @@
 use std::path::Path;
 use std::time::Instant;
 
-use folo_api::OmniPlanObjective;
 use folo_core::Device;
 use folo_data::Image;
 use folo_data::world::boxes::WorldBoxSidecar;
 use folo_data::world::{Action, WorldDataset};
-use folo_omni::{FoloOmniModel, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, TemporalDetectEngine};
+use folo_omni::{FoloOmniModel, OmniRolloutEngine, TemporalDetectEngine};
 use folo_vision::metrics::Evaluator;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
-use folo_world::{PlannerConfig, PlannerKind, SampleConfig, WorldValueHead};
+use folo_world::{SampleConfig, WorldValueHead};
 
-use crate::{
-    ACTION_NAMES, CONTEXT_LEN, DatasetMetaJson, IMG_SIZE, NUM_CLASSES, action_space, corridor_hazard_risk,
-};
+use crate::{ACTION_NAMES, CONTEXT_LEN, DatasetMetaJson, IMG_SIZE, NUM_CLASSES, corridor_hazard_risk};
 
 use super::metrics::{
     CounterfactualBranch, OcclusionShowcase, RlPolicyMetric, StressResult, blackout_image,
@@ -177,8 +174,14 @@ pub fn run_stress_recovery(
     }
     save_upscaled_png(&black, &out_dir.join("occ_corrupted.png"), 256)?;
     save_upscaled_png(&frames[target_f], &out_dir.join("occ_clean.png"), 256)?;
-    let src_fn =
-        meta.val.get(ep).and_then(|m| m.source_path.split('/').next_back()).unwrap_or("").to_string();
+    let src_fn = meta
+        .val
+        .iter()
+        .find(|m| m.clip_id == ep_id)
+        .or_else(|| meta.val.get(ep))
+        .and_then(|m| m.source_path.split('/').next_back())
+        .unwrap_or("")
+        .to_string();
     let showcase = OcclusionShowcase {
         clip_id: ep_id,
         source_file: src_fn,
@@ -203,9 +206,6 @@ pub struct RlMpcSummary {
 #[allow(clippy::too_many_arguments)]
 pub fn run_acs_and_rl_mpc(
     engine: &mut OmniRolloutEngine<FoloOmniModel>,
-    model_path: &Path,
-    device: Device,
-    sample_cfg: &SampleConfig,
     nms_vis: &NmsConfig,
     vh: &WorldValueHead,
     val_ds: &dyn WorldDataset,
@@ -213,38 +213,19 @@ pub fn run_acs_and_rl_mpc(
     default_cf_ep: usize,
     out_dir: &Path,
 ) -> Result<RlMpcSummary, Box<dyn std::error::Error>> {
-    println!("\n--- ACS & Offline RL / MPC on Unseen Real Dashcam Clips ---");
+    println!("\n--- ACS & Offline RL / MPC on Held-Out Real Dashcam Clips ---");
     let (mut acs_all_sum, mut acs_sa_sum, mut acs_lr_sum, mut acs_count) = (0.0, 0.0, 0.0, 0usize);
     let (mut pol_ret, mut pol_risk, mut pol_val, mut pol_ms) =
         ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
     let (mut pol_safe, mut pol_yield_ok, mut pol_go_ok) = ([0usize; 4], [0usize; 4], [0usize; 4]);
     let (mut pol_yield_tot, mut pol_go_tot) = (0usize, 0usize);
 
-    let (model_plan, _) = load_model_on_device(model_path, device)?;
-    let pcfg = PlannerConfig {
-        kind: PlannerKind::Cem,
-        horizon: 4,
-        discount: 0.95,
-        terminal_penalty: 1.5,
-        survival_weighting: true,
-        num_samples: 15,
-        num_elites: 4,
-        iterations: 2,
-        warm_start: false,
-        seed: 55,
-        ..PlannerConfig::default()
-    };
-    let opcfg = OmniPlannerConfig::new(pcfg, vec![OmniPlanObjective::NeuralReward { weight: 1.0 }])
-        .with_nms(nms_vis.clone())
-        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
-        .with_value_weight(0.8);
-    let mut native_planner = OmniPlanner::new(model_plan, *sample_cfg, action_space(), opcfg)?;
-
     let mut best_cf_score = -1e9f64;
     let mut best_cf_ep = default_cf_ep;
     let num_val = val_ds.len();
 
     for ep in 0..num_val {
+        let ep_id = val_ds.episode_id(ep).to_string();
         let ep_len = val_ds.episode_len(ep);
         if ep_len < 12 {
             continue;
@@ -266,14 +247,17 @@ pub fn run_acs_and_rl_mpc(
             ([0.0f64; 5], [0.0f64; 5], [0.0f64; 5], [0.0f64; 5]);
 
         let tp_start = Instant::now();
+        let mut rew_only_ms = 0.0f64;
         for a in 0..5u32 {
             engine.restore_state(&base_state)?;
             let (mut cum_r, mut disc, mut max_d, mut mean_rsk) = (0.0, 1.0, 0.0f64, 0.0);
             let mut last_img = ctx_slice.last().unwrap().clone();
             for _ in 0..4usize {
+                let t_rew = Instant::now();
                 let out = engine.step(&Action::Discrete(a))?;
                 let r = out.reward().ok().flatten().unwrap_or(0.0) as f64;
                 let d = out.done_prob().ok().flatten().unwrap_or(0.0) as f64;
+                rew_only_ms += t_rew.elapsed().as_secs_f64() * 1000.0;
                 let dets = out.anticipated_detections(engine.model(), nms_vis, DEFAULT_IOU_FUSION_ALPHA)?;
                 let tuples: Vec<(u32, f32, f32, f32, f32)> = dets
                     .iter()
@@ -302,9 +286,6 @@ pub fn run_acs_and_rl_mpc(
             branch_rl_score[a as usize] = cum_r + disc * term_v - 0.55 * mean_rsk - 1.5 * max_d;
         }
         let elapsed_5b = tp_start.elapsed().as_secs_f64() * 1000.0;
-        if ep < 2 {
-            let _ = native_planner.plan_from_context_frames_with_value_head(ctx_slice, &ctx_acts, vh)?;
-        }
 
         let l1_imgs = |x: &Image, y: &Image| -> f64 {
             x.data.iter().zip(y.data.iter()).map(|(&u, &v)| (u as f64 - v as f64).abs() / 255.0).sum::<f64>()
@@ -336,7 +317,9 @@ pub fn run_acs_and_rl_mpc(
         let min_risk_ep = branch_risk.iter().copied().fold(f64::INFINITY, f64::min);
         let human_yield = meta
             .val
-            .get(ep)
+            .iter()
+            .find(|m| m.clip_id == ep_id)
+            .or_else(|| meta.val.get(ep))
             .and_then(|m| classify_human_instruction(&m.human_meta.instruction, &m.human_meta.action));
         if let Some(hy) = human_yield {
             if hy {
@@ -363,12 +346,16 @@ pub fn run_acs_and_rl_mpc(
             }
         }
         pol_ms[0] += elapsed_5b;
-        pol_ms[1] += elapsed_5b * 0.85;
-        pol_ms[2] += 0.05;
-        pol_ms[3] += 0.02;
+        pol_ms[1] += rew_only_ms;
+        // Constant and random baselines perform zero world-model rollout work.
+        pol_ms[2] += 0.0;
+        pol_ms[3] += 0.0;
     }
 
-    let n = acs_count.max(1) as f64;
+    if acs_count == 0 {
+        return Err("no validation clips had >= 12 frames required for ACS / RL+MPC evaluation".into());
+    }
+    let n = acs_count as f64;
     let (acs_l1, acs_sa, acs_lr) = (acs_all_sum / n, acs_sa_sum / n, acs_lr_sum / n);
     println!("  ACS (L1 @ +1.0s): mean={acs_l1:.4} | Stop vs Accel={acs_sa:.4} | Left vs Right={acs_lr:.4}");
 

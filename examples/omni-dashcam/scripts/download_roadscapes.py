@@ -111,9 +111,12 @@ def estimate_ego_motion(gray_frames):
         fwds[i] = fwd
     if n >= 2:
         yaws[-1], fwds[-1] = yaws[-2], fwds[-2]
-    kernel = np.array([0.25, 0.5, 0.25], dtype=np.float32)
-    yaws_s = np.convolve(np.pad(yaws, 1, mode="edge"), kernel, mode="valid") if n >= 3 else yaws
-    fwds_s = np.convolve(np.pad(fwds, 1, mode="edge"), kernel, mode="valid") if n >= 3 else fwds
+    # Strictly causal backward-only smoothing so action[t] never depends on frames after t + 1.
+    yaws_s = yaws.copy()
+    fwds_s = fwds.copy()
+    for i in range(1, n):
+        yaws_s[i] = 0.25 * yaws[i - 1] + 0.75 * yaws[i]
+        fwds_s[i] = 0.25 * fwds[i - 1] + 0.75 * fwds[i]
 
     actions, speeds_norm = [], []
     for i in range(n):
@@ -205,11 +208,10 @@ def process_clip(work_dir: Path, split: str, clip_idx: int, rel_path: str, human
             time.sleep(1.5 * (attempt + 1))
 
     try:
-        container = av.open(str(tmp_mp4))
-        stream = container.streams.video[0]
-        fps = float(stream.average_rate or 30.0)
-        raw_frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
-        container.close()
+        with av.open(str(tmp_mp4)) as container:
+            stream = container.streams.video[0]
+            fps = float(stream.average_rate or 30.0)
+            raw_frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
     except Exception as e:
         return {"error": f"decode {rel_path}: {e}", "clip_id": clip_id}
     finally:
@@ -289,6 +291,8 @@ def main():
     out_path = args.work_dir / "dataset_meta.json"
     out_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
     print(f"Done in {time.time() - t0:.1f}s -> {out_path} ({len(results['train'])} train, {len(results['val'])} val, {len(errors)} errors)")
+    if not results["train"] or not results["val"]:
+        raise SystemExit(f"Download produced an empty split (train={len(results['train'])}, val={len(results['val'])}, errors={len(errors)})")
 
 
 if __name__ == "__main__":

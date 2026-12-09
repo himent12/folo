@@ -18,57 +18,56 @@ use folo_world::{
 };
 
 use crate::{
-    CLASS_NAMES, CONTEXT_LEN, IMG_SIZE, NUM_CLASSES, action_space, has_flag, parse_arg_str,
+    CLASS_NAMES, CONTEXT_LEN, IMG_SIZE, NUM_CLASSES, action_space, has_flag, parse_arg, parse_arg_str,
     work_dir_from_args,
 };
 
 pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let root = work_dir_from_args(args);
-    let device_str = parse_arg_str(args, "--device").unwrap_or_else(|| "gpu".to_string());
-    let device = if device_str == "cpu" {
-        Device::Cpu
-    } else {
-        folo_gpu::init()?;
-        Device::Gpu(0)
+    let root = work_dir_from_args(args)?;
+    let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
+    let device = match device_str.as_str() {
+        "cpu" => Device::Cpu,
+        "gpu" => {
+            folo_gpu::init()?;
+            Device::Gpu(0)
+        }
+        other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
     };
 
     let ds_root = root.join("dataset");
-    let out_subdir = parse_arg_str(args, "--out-subdir").unwrap_or_else(|| "out".to_string());
+    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string());
     let out_dir = root.join(&out_subdir);
     fs::create_dir_all(&out_dir)?;
 
-    let epochs: u32 = parse_arg_str(args, "--epochs").and_then(|s| s.parse().ok()).unwrap_or(20);
-    let batch_size: usize = parse_arg_str(args, "--batch").and_then(|s| s.parse().ok()).unwrap_or(24);
-    let grad_accum_steps: usize =
-        parse_arg_str(args, "--grad-accum").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let lr0: f64 = parse_arg_str(args, "--lr").and_then(|s| s.parse().ok()).unwrap_or(3.2e-4);
-    let head_lr_scale: f64 =
-        parse_arg_str(args, "--head-lr-scale").and_then(|s| s.parse().ok()).unwrap_or(3.5);
-    let bptt_steps: usize = parse_arg_str(args, "--bptt").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let sf_prob: f32 = parse_arg_str(args, "--sf").and_then(|s| s.parse().ok()).unwrap_or(0.40);
-    let sf_steps: usize = parse_arg_str(args, "--sf-steps").and_then(|s| s.parse().ok()).unwrap_or(2);
-    let rare_class_oversample: usize =
-        parse_arg_str(args, "--rare-oversample").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let perceptual_loss_weight: f32 =
-        parse_arg_str(args, "--perceptual").and_then(|s| s.parse().ok()).unwrap_or(0.08);
-    let det_loss_weight: f32 =
-        parse_arg_str(args, "--det-weight").and_then(|s| s.parse().ok()).unwrap_or(0.30);
-    let future_det_weight: f32 =
-        parse_arg_str(args, "--fdet-weight").and_then(|s| s.parse().ok()).unwrap_or(0.18);
-    let future_feat_weight: f32 =
-        parse_arg_str(args, "--ffeat-weight").and_then(|s| s.parse().ok()).unwrap_or(0.12);
-    let obj_flow_weight: f32 = parse_arg_str(args, "--obj-flow").and_then(|s| s.parse().ok()).unwrap_or(3.5);
-    let warm_start = parse_arg_str(args, "--warm-start");
+    let epochs: u32 = parse_arg(args, "--epochs", 20)?;
+    let batch_size: usize = parse_arg(args, "--batch", 24)?;
+    let grad_accum_steps: usize = parse_arg(args, "--grad-accum", 1)?;
+    let lr0: f64 = parse_arg(args, "--lr", 3.2e-4)?;
+    let head_lr_scale: f64 = parse_arg(args, "--head-lr-scale", 3.5)?;
+    let bptt_steps: usize = parse_arg(args, "--bptt", 1)?;
+    let memory_channels: usize = parse_arg(args, "--memory-channels", 0)?;
+    let sf_prob: f32 = parse_arg(args, "--sf", 0.40)?;
+    let sf_steps: usize = parse_arg(args, "--sf-steps", 2)?;
+    let rare_class_oversample: usize = parse_arg(args, "--rare-oversample", 1)?;
+    let perceptual_loss_weight: f32 = parse_arg(args, "--perceptual", 0.08)?;
+    let det_loss_weight: f32 = parse_arg(args, "--det-weight", 0.30)?;
+    let future_det_weight: f32 = parse_arg(args, "--fdet-weight", 0.18)?;
+    let future_feat_weight: f32 = parse_arg(args, "--ffeat-weight", 0.12)?;
+    let obj_flow_weight: f32 = parse_arg(args, "--obj-flow", 3.5)?;
+    let warm_start = parse_arg_str(args, "--warm-start")?;
     let amp = has_flag(args, "--amp");
-    let scale_str = parse_arg_str(args, "--scale").unwrap_or_else(|| "s".to_string());
+    let scale_str = parse_arg_str(args, "--scale")?.unwrap_or_else(|| "s".to_string());
     let scale = match scale_str.as_str() {
         "m" => OmniScale::Medium,
+        "s" => OmniScale::Small,
         "n" => OmniScale::Nano,
         "tiny" => OmniScale::TinyTest,
-        _ => OmniScale::Small,
+        other => {
+            return Err(format!("invalid --scale `{other}` (expected `tiny`, `n`, `s`, or `m`)").into());
+        }
     };
-    let vh_epochs: usize = parse_arg_str(args, "--vh-epochs").and_then(|s| s.parse().ok()).unwrap_or(50);
+    let vh_epochs: usize = parse_arg(args, "--vh-epochs", 50)?;
 
     let loaded = open_world(&ds_root)?;
     let train_ds: Arc<dyn WorldDataset> = Arc::new(loaded.split(Split::Train).clone());
@@ -76,7 +75,7 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space())?;
     let classes: Vec<String> = CLASS_NAMES.iter().map(|s| (*s).to_string()).collect();
 
-    let mcfg = OmniModelConfig::new(
+    let mut mcfg = OmniModelConfig::new(
         scale,
         [IMG_SIZE as usize, IMG_SIZE as usize],
         NUM_CLASSES,
@@ -88,6 +87,9 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     .with_iou_head(true)
     .with_object_prior(true)
     .with_predictive_fusion(true);
+    if memory_channels > 0 {
+        mcfg = mcfg.with_memory_channels(memory_channels);
+    }
 
     let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(42))?;
     if let Some(ref ws_path) = warm_start {
@@ -102,7 +104,7 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let n_params = model.num_parameters();
     println!(
-        "=== Stage 2A: Training FoloOmniModel ({:?}, {:.2}M params) @ {}x{}, L={}, epochs={}, bs={}x{}, lr={:.1e}, amp={}, bptt={}, sf={:.2}x{}, rare_os={}, perc={:.3} ===",
+        "=== Stage 2A: Training FoloOmniModel ({:?}, {:.2}M params) @ {}x{}, L={}, epochs={}, bs={}x{}, lr={:.1e}, amp={}, bptt={}, mem_ch={}, sf={:.2}x{}, rare_os={}, perc={:.3} ===",
         scale,
         n_params as f64 / 1e6,
         IMG_SIZE,
@@ -114,6 +116,7 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         lr0,
         amp,
         bptt_steps,
+        memory_channels,
         sf_prob,
         sf_steps,
         rare_class_oversample,

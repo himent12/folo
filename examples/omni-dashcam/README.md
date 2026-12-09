@@ -14,8 +14,8 @@ Inside one pure-GroupNorm Rust + WGSL model — with zero external ML frameworks
    beating `Copy-Last` PSNR at every horizon out to a full `2.0 s` (`20.64 → 16.32 dB`).
 3. **Zero-re-encode anticipatory box forecasting (`FuturePyramid`):** decodes future bounding boxes straight from the
    world dynamics bottleneck without decoding pixels back through the vision encoder (`+0.5 s` `mAP@50 = 0.398`,
-   `+2.0 s` `mAP@50 = 0.073`, outperforming pixel re-encoding, linear velocity extrapolation, and copy-last at every
-   horizon).
+   `+2.0 s` `mAP@50 = 0.073`, outperforming linear velocity extrapolation and copy-last at every horizon, and beating
+   pixel re-encoding at `+0.5 s`, `+1.5 s`, and `+2.0 s` while matching within `0.012` at `+1.0 s`).
 4. **Counterfactual RL + MPC planning (`WorldValueHead` TD(λ) + corridor risk):** evaluates all 5 counterfactual action
    branches `+1.0 s` ahead at every tick, combining neural rewards, DreamerV3-style TD(λ) terminal value bootstrapping
    (`MAE = 0.0480`), and ego-corridor hazard risk into a live telemetry HUD.
@@ -30,9 +30,10 @@ Inside one pure-GroupNorm Rust + WGSL model — with zero external ML frameworks
 
 ## Open-loop real-street imagination (`+0.5 s` → `+2.0 s`)
 
-Conditioned only on the 4-frame context window at `t = 0.0 s` and ego actions (zero future pixels seen), `folo-omni-s`
-(`28.31 M` params, `V3.5-Ep2` with EMA Self-Perceptual flow loss and `bptt = 2`) maintains coherent traffic geometry,
-lane markings, and multi-agent motion over a full 2.0-second open-loop rollout:
+Conditioned only on the 4-frame visual context window at `t = 0.0 s` (zero future image frames seen) and offline
+optical-flow-derived discrete ego-action labels, `folo-omni-s` (`28.31 M` params, `V3.5-Ep2` with EMA Self-Perceptual
+flow loss and 2-step Self-Forcing BPTT) maintains coherent traffic geometry, lane markings, and multi-agent motion over
+a full 2.0-second open-loop rollout:
 
 <p align="center">
   <img src="../../docs/img/omni-dashcam/rollout-strip.webp" alt="Ground truth unseen urban street frames (top) compared against FOLO-Omni V3.5-Ep2 open-loop imagined frames (bottom) at t=0.0s, +0.5s (20.64 dB), +1.0s (18.46 dB), +1.5s (17.24 dB), and +2.0s (16.32 dB)." width="860">
@@ -95,11 +96,17 @@ cargo run --release -p folo-omni --example omni-dashcam -- train \
 On a 16 GB GPU (such as an RTX 4080 SUPER), use `--scale n --batch 24 --bptt 2` for `folo-omni-n` (`10.96 M` params) or
 `--scale s --batch 12 --grad-accum 2 --amp` for `folo-omni-s`.
 
-### 4. Evaluate on the 32 disjoint unseen test clips
+### 4. Evaluate on the 32 held-out validation clips
 
 ```sh
 cargo run --release -p folo-omni --example omni-dashcam -- eval \
   --work-dir work-omni-dashcam --out-subdir out_v3_s --sample-steps 4
+
+# When evaluating the optional V3.5 polish run (--vh-epochs 0), reuse V3's 50-epoch ValueHead:
+cargo run --release -p folo-omni --example omni-dashcam -- eval \
+  --work-dir work-omni-dashcam --out-subdir out_v3_5_polish \
+  --value-head work-omni-dashcam/out_v3_s/value_head_real_dashcam.folo \
+  --sample-steps 4
 ```
 
 ### 5. Render the 30.0 s live telemetry HUD video
@@ -109,6 +116,7 @@ cargo run --release -p folo-omni --example omni-dashcam -- eval \
 python examples/omni-dashcam/scripts/prepare_video_clips.py --work-dir work-omni-dashcam
 
 # Run live TemporalDetectEngine + 5-branch counterfactual rollout + TD(lambda) ValueHead
+# (pass --value-head <path> if evaluating a polish directory trained with --vh-epochs 0)
 cargo run --release -p folo-omni --example omni-dashcam -- video-infer \
   --work-dir work-omni-dashcam --out-subdir out_v3_s
 
@@ -118,16 +126,27 @@ python examples/omni-dashcam/scripts/render_hud_video.py --work-dir work-omni-da
 
 ---
 
-## Measured unseen real-street benchmarks
+## Measured held-out real-street benchmarks
 
-All 192×192 runs (`V2`, `V3-Ep16`, `V3.5-Ep2`) were evaluated on the **exact same 32 disjoint unseen daytime test clips**
-(`64` open-loop windows, `4` Euler ODE steps, `Copy-Last` PSNR floor `19.05 / 17.52 / 16.60 / 16.09 dB`). `V1` was an
-earlier `128×128` 156-clip baseline (higher `Copy-Last` PSNR floor `19.46 dB`) included for progression context.
-`V3-Ep16` and `V3.5-Ep2` were trained online on **NVIDIA A100-SXM4-40GB** (`Vulkan`, `F16 AMP`).
+All 192×192 runs (`V2`, `V3-Ep16`, `V3.5-Ep2`) were evaluated on the **exact same 32 disjoint held-out daytime
+`test/Sequence_Day_*` validation clips** (`64` open-loop windows, `4` Euler ODE steps, `Copy-Last` PSNR floor
+`19.05 / 17.52 / 16.60 / 16.09 dB`). Note on methodology:
+
+- **Checkpoint selection vs. test split:** these 32 clips have zero training gradient exposure, and served as `Split::Val`
+  for `val_psnr_1step` checkpoint selection during training. Treat the numbers below as **held-out validation results**;
+  reserve a separate sequence split for strict final test reporting.
+- **Pseudo-labels & instruction annotations:** box `mAP@50` is graded against single-pass `folo-s-coco` teacher
+  pseudo-labels on the validation split (4-view TTA on train). `Instruction Agreement` compares chosen actions against
+  the Roadscapes dataset's VLM-generated driving instruction annotations (`roadscapes_video_test.csv`, not human-verified).
+- **Action conditioning:** open-loop forecasting feeds offline optical-flow-derived discrete actions extracted from each
+  clip while withholding all future image frames.
+
+`V1` was an earlier `128×128` 156-clip baseline (higher `Copy-Last` PSNR floor `19.46 dB`) included for progression
+context. `V3-Ep16` and `V3.5-Ep2` were trained online on **NVIDIA A100-SXM4-40GB** (`Vulkan`, `F16 AMP`).
 
 | Metric | V1 Nano (`128px`) | V2 Nano (`192px`, `10.96 M`) | **V3-Ep16 Small (`192px`, `28.31 M`)** | **V3.5-Ep2 Polish (`192px`, `28.31 M`)** |
 |---|---:|---:|---:|---:|
-| Rollout throughput (4 ODE steps) | 348.2 FPS (4080) | 283.0 FPS (4080) | **151.3 FPS** (`6.61 ms`, A100) | 61.2 FPS |
+| Rollout throughput (4 ODE steps) | 348.2 FPS (4080) | 283.0 FPS (4080) | **151.3 FPS** (`6.61 ms`, A100) | ~147–151 FPS† (A100) |
 | `+0.5 s` Video PSNR / SSIM (`Copy 19.05`) | 21.29\* / 0.683 | 20.31 / 0.653 | 20.49 / 0.666 | **20.64 dB / 0.667** |
 | `+1.0 s` Video PSNR / SSIM (`Copy 17.52`) | 18.97\* / 0.590 | 18.19 / 0.573 | 18.33 / **0.582** | **18.46 dB** / 0.581 |
 | `+1.5 s` Video PSNR / SSIM (`Copy 16.60`) | 17.62\* / 0.536 | 16.87 / 0.524 | 17.04 / 0.530 | **17.24 dB / 0.532** |
@@ -142,7 +161,9 @@ earlier `128×128` 156-clip baseline (higher `Copy-Last` PSNR floor `19.46 dB`) 
 | 1-Frame Blackout (OFF → ON mAP@50 / F1) | 0.000 → 0.351 | 0.000 → **0.502** | 0.000 → 0.476 (`0.518`) | 0.000 → 0.470 (**F1 `0.556`**) |
 | 2-Frame Blackout (OFF → ON mAP@50 / F1) | 0.000 → — | 0.000 → 0.239 | 0.000 → **0.247** (`0.348`) | 0.000 → 0.236 (**F1 `0.362`**) |
 | TD(λ) `WorldValueHead` MAE / RL `V(sH)` | 0.145 / `-1.901` | 0.1208 / `+0.138` | **0.0480 / `+0.377`** | **0.0480** / `+0.279` |
-| RL+MPC Human Agreement (`Yield / Go`) | 40% (`62% / 0%`) | 40% (`23% / 71%`) | **55% (`54% / 57%`)** | 25% (`0% / 71%`) |
+| RL+MPC Instruction Agreement (`Yield / Go`) | 40% (`62% / 0%`) | 40% (`23% / 71%`) | **55% (`54% / 57%`)** | 25% (`0% / 71%`) |
+
+*†`V3.5-Ep2` shares the identical `28.31 M` `folo-omni-s` architecture (`151.3 FPS` on `V3-Ep16`, `146.9 FPS` on `V3.5-Ep6` uncontested on A100; the initial `V3.5-Ep2` eval ran at `61.2 FPS` while sharing the GPU with a trailing Stage 2B job). Note also that pre-PR-1003 table FPS was measured around `engine.step()` submission; `examples/omni-dashcam/eval/` now includes frame readback inside the rollout timer so reported FPS reflects synchronized GPU execution.*
 
 ### Key engineering takeaways
 
@@ -158,6 +179,12 @@ earlier `128×128` 156-clip baseline (higher `Copy-Last` PSNR floor `19.46 dB`) 
   `pedestrian` AP (`0.164`) still trailed `V2` Nano (`0.348`). Pedestrians make up only ~7% of boxes (`322` val /
   `4,502` train), where the `28.31 M` head overfits faster under `rare_class_oversample = 3`. Co-training `VisionOnly`
   COCO batches or lowering `--rare-oversample` to `1..2` from scratch is the clearest next lever.
+
+## Dataset attribution & license
+
+Dashcam video frames shown in `docs/img/omni-dashcam/` are derived from
+[`vijpandaturtle/roadscapes-video`](https://huggingface.co/datasets/vijpandaturtle/roadscapes-video), licensed under
+**CC BY-NC 4.0** (non-commercial research and demonstration use).
 
 ## Related docs
 

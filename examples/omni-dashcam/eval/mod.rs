@@ -16,8 +16,8 @@ use folo_vision::nms::Detection;
 use folo_world::{OdeSolver, SampleConfig, WorldValueHead};
 
 use crate::{
-    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, DT_SEC, DatasetMetaJson, IMG_SIZE, NUM_CLASSES, parse_arg_str,
-    work_dir_from_args,
+    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, DT_SEC, DatasetMetaJson, IMG_SIZE, NUM_CLASSES, parse_arg,
+    parse_arg_str, work_dir_from_args,
 };
 
 use self::metrics::{
@@ -29,25 +29,32 @@ use self::rl_mpc::{run_acs_and_rl_mpc, run_stress_recovery};
 
 pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let root = work_dir_from_args(args);
-    let device_str = parse_arg_str(args, "--device").unwrap_or_else(|| "gpu".to_string());
-    let device = if device_str == "cpu" {
-        Device::Cpu
-    } else {
-        folo_gpu::init()?;
-        Device::Gpu(0)
+    let root = work_dir_from_args(args)?;
+    let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
+    let device = match device_str.as_str() {
+        "cpu" => Device::Cpu,
+        "gpu" => {
+            folo_gpu::init()?;
+            Device::Gpu(0)
+        }
+        other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
     };
 
     let ds_root = root.join("dataset");
-    let out_subdir = parse_arg_str(args, "--out-subdir").unwrap_or_else(|| "out".to_string());
+    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string());
     let out_dir = root.join(&out_subdir);
     fs::create_dir_all(&out_dir)?;
 
-    let sample_steps: usize = parse_arg_str(args, "--sample-steps").and_then(|s| s.parse().ok()).unwrap_or(4);
+    let sample_steps: usize = parse_arg(args, "--sample-steps", 4)?;
+    if sample_steps == 0 {
+        return Err("--sample-steps must be >= 1".into());
+    }
 
     let meta: DatasetMetaJson = serde_json::from_str(&fs::read_to_string(root.join("dataset_meta.json"))?)?;
     let model_path = out_dir.join("omni_real_dashcam.folo");
-    let vh_path = out_dir.join("value_head_real_dashcam.folo");
+    let vh_path = parse_arg_str(args, "--value-head")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| out_dir.join("value_head_real_dashcam.folo"));
 
     let (model, _) = load_model_on_device(&model_path, device)?;
     let vh = WorldValueHead::load_folo(&vh_path, device)?;
@@ -90,6 +97,9 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut best_showcase_start = 4usize;
 
     let num_val = val_ds.len();
+    if num_val == 0 {
+        return Err("validation split is empty — nothing to evaluate".into());
+    }
     for ep in 0..num_val {
         let ep_id = val_ds.episode_id(ep).to_string();
         let ep_len = val_ds.episode_len(ep);
@@ -169,12 +179,14 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let act = Action::Discrete(trans.actions_discrete[start + step - 1]);
                 let ts = Instant::now();
                 let out = engine.step(&act)?;
+                // Synchronize GPU execution via frame readback so rollout latency reflects
+                // completed work rather than async queue submission.
+                let pred_frame = out.frame_image()?;
                 rollout_ms_sum += ts.elapsed().as_secs_f64() * 1000.0;
                 rollout_step_count += 1;
 
                 if let Some(hi) = HORIZONS.iter().position(|&h| h == step) {
                     let gt_frame = &frames[start + step];
-                    let pred_frame = out.frame_image()?;
                     let gt_b = &ep_boxes[start + step];
 
                     psnr_omni[hi] += psnr_u8(&pred_frame.data, &gt_frame.data);
@@ -195,6 +207,10 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             eval_windows += 1;
         }
+    }
+
+    if eval_windows == 0 {
+        return Err("no validation clips had >= 13 frames required for +2.0s forecasting evaluation".into());
     }
 
     let clean_rep = clean_eval.compute();
@@ -281,24 +297,19 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         &out_dir,
     )?;
 
-    let rl = run_acs_and_rl_mpc(
-        &mut engine,
-        &model_path,
-        device,
-        &sample_cfg,
-        &nms_vis,
-        &vh,
-        val_ds,
-        &meta,
-        best_showcase_ep,
-        &out_dir,
-    )?;
+    let rl = run_acs_and_rl_mpc(&mut engine, &nms_vis, &vh, val_ds, &meta, best_showcase_ep, &out_dir)?;
 
     // Export showcase rollout frames
     let sc_ep = best_showcase_ep;
     let sc_start = best_showcase_start;
     let sc_ep_id = val_ds.episode_id(sc_ep).to_string();
-    let sc_meta = meta.val.get(sc_ep).cloned().ok_or("missing showcase clip meta")?;
+    let sc_meta = meta
+        .val
+        .iter()
+        .find(|m| m.clip_id == sc_ep_id)
+        .or_else(|| meta.val.get(sc_ep))
+        .cloned()
+        .ok_or("missing showcase clip meta")?;
     let sc_trans = val_ds.get_transitions(sc_ep)?;
     let sc_boxes = val_boxes.episodes.get(&sc_ep_id).ok_or("missing showcase boxes")?;
     let mut sc_frames = Vec::new();
@@ -347,7 +358,7 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             showcase_steps.push(ShowcaseStep {
                 horizon_steps: step,
                 seconds: step as f64 * DT_SEC,
-                action_taken: ACTION_NAMES[a_id as usize].to_string(),
+                action_taken: ACTION_NAMES.get(a_id as usize).copied().unwrap_or("Unknown").to_string(),
                 gt_png: gname,
                 pred_png: pname,
                 psnr_db: psnr_u8(&pr_f.data, &gt_f.data),
@@ -361,10 +372,22 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cf_ep_id = val_ds.episode_id(rl.best_cf_ep).to_string();
-    let cf_meta = meta.val.get(rl.best_cf_ep).cloned().unwrap_or_else(|| sc_meta.clone());
+    let cf_meta = meta
+        .val
+        .iter()
+        .find(|m| m.clip_id == cf_ep_id)
+        .or_else(|| meta.val.get(rl.best_cf_ep))
+        .cloned()
+        .unwrap_or_else(|| sc_meta.clone());
 
     let report = RealVideoEvalReport {
-        dataset: "vijpandaturtle/roadscapes-video (576 Train + 32 Unseen Test, 4 Hz, 192x192)".to_string(),
+        dataset: format!(
+            "vijpandaturtle/roadscapes-video ({} Train + {} Held-Out Val, 4 Hz, {}x{})",
+            meta.train.len(),
+            meta.val.len(),
+            IMG_SIZE,
+            IMG_SIZE
+        ),
         resolution: [IMG_SIZE, IMG_SIZE],
         fps: 4.0,
         train_clips: meta.train.len(),

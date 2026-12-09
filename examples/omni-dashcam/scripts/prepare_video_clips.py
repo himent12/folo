@@ -85,14 +85,16 @@ def main():
         dir_m.mkdir(parents=True, exist_ok=True)
 
         mp4 = out_dir / f"_tmp_{cid}.mp4"
-        req = urllib.request.Request(f"{BASE_URL}/{rel_path}", headers={"User-Agent": "folo-omni-dashcam/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            mp4.write_bytes(resp.read())
-
-        container = av.open(str(mp4))
-        raw_frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
-        container.close()
-        mp4.unlink(missing_ok=True)
+        try:
+            req = urllib.request.Request(f"{BASE_URL}/{rel_path}", headers={"User-Agent": "folo-omni-dashcam/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                mp4.write_bytes(resp.read())
+            with av.open(str(mp4)) as container:
+                raw_frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+        finally:
+            mp4.unlink(missing_ok=True)
+        if not raw_frames:
+            raise RuntimeError(f"decoded zero video frames from {rel_path}")
 
         idxs_20 = np.linspace(0, len(raw_frames) - 1, FRAMES_PER_CLIP)
         grays_4hz = []

@@ -1,12 +1,13 @@
 //! Real-world urban dashcam Vision + World + RL/MPC example for FOLO-Omni.
 //!
-//! Runs the full four-stage pipeline on `vijpandaturtle/roadscapes-video` (4 Hz, 192×192):
+//! Runs the four-stage pipeline on `vijpandaturtle/roadscapes-video` (4 Hz, 192×192):
 //!
 //! 1. `label` — 4-view multi-scale flip TTA auto-labeling (`folo-vision`) + `.fep` packing.
 //! 2. `train` — `FoloOmniModel` joint training (COCO warm-start, EMA Self-Perceptual flow,
-//!    calibrated `FuturePyramid`, BPTT `SpatialMemoryCell`) + TD(λ) `WorldValueHead`.
-//! 3. `eval` — Apples-to-apples unseen real-street evaluation across forecasting horizons
-//!    (`+0.5s..+2.0s`), low-light/blackout recovery, ACS, and offline RL+MPC.
+//!    calibrated `FuturePyramid`, multi-step Self-Forcing BPTT, optional `SpatialMemoryCell`)
+//!    + TD(λ) `WorldValueHead`.
+//! 3. `eval` — Unseen real-street evaluation across forecasting horizons (`+0.5s..+2.0s`),
+//!    low-light/blackout recovery, ACS, and offline RL+MPC.
 //! 4. `video-infer` — 6-clip (30.0 s) live 4 Hz telemetry + imagined frame generation for the HUD.
 
 mod eval;
@@ -15,6 +16,7 @@ mod train;
 mod video_infer;
 
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use folo_data::world::ActionSpace;
 use serde::{Deserialize, Serialize};
@@ -65,16 +67,48 @@ pub struct DatasetMetaJson {
     pub val: Vec<ClipMeta>,
 }
 
-pub fn parse_arg_str(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+/// Parse an optional `--flag <value>` or `--flag=<value>` argument, returning an error if missing.
+pub fn parse_arg_str(args: &[String], flag: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = args[i].strip_prefix(&prefix) {
+            if val.is_empty() {
+                return Err(format!("flag `{flag}` requires a non-empty value").into());
+            }
+            return Ok(Some(val.to_string()));
+        }
+        if args[i] == flag {
+            let val = args.get(i + 1).ok_or_else(|| format!("flag `{flag}` requires a value"))?;
+            if val.starts_with("--") {
+                return Err(format!("flag `{flag}` requires a value (got `{val}`)").into());
+            }
+            return Ok(Some(val.clone()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+/// Parse a typed `--flag <value>` argument with default fallback, failing loudly on malformed values.
+pub fn parse_arg<T: FromStr>(args: &[String], flag: &str, default: T) -> Result<T, Box<dyn std::error::Error>>
+where
+    T::Err: std::fmt::Display,
+{
+    match parse_arg_str(args, flag)? {
+        Some(raw) => raw.parse::<T>().map_err(|e| format!("invalid value `{raw}` for `{flag}`: {e}").into()),
+        None => Ok(default),
+    }
 }
 
 pub fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-pub fn work_dir_from_args(args: &[String]) -> PathBuf {
-    parse_arg_str(args, "--work-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("work-omni-dashcam"))
+pub fn work_dir_from_args(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    Ok(parse_arg_str(args, "--work-dir")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("work-omni-dashcam")))
 }
 
 /// Scalar ego-corridor hazard risk in `[0.0, 2.0]` computed from normalized traffic detections.
@@ -111,24 +145,35 @@ fn print_usage() {
          Subcommands:\n\
          \x20 label        Auto-label extracted frames with a COCO teacher and pack .fep shards\n\
          \x20 train        Train FoloOmniModel + DreamerV3 TD(lambda) WorldValueHead\n\
-         \x20 eval         Evaluate on unseen test clips (forecasting, blackout recovery, ACS, RL+MPC)\n\
+         \x20 eval         Evaluate on unseen clips (forecasting, blackout recovery, ACS, RL+MPC)\n\
          \x20 video-infer  Generate 30s live 4 Hz telemetry and imagined frames for the HUD video\n\
          \n\
          Common options:\n\
-         \x20 --work-dir <DIR>    Working directory for frames, dataset, and outputs (default: work-omni-dashcam)\n\
-         \x20 --out-subdir <NAME> Output subdirectory inside --work-dir (default: out)\n\
-         \x20 --device <gpu|cpu>  Execution device (default: gpu)"
+         \x20 --work-dir <DIR>      Working directory for frames, dataset, and outputs (default: work-omni-dashcam)\n\
+         \x20 --out-subdir <NAME>   Output subdirectory inside --work-dir (default: out)\n\
+         \x20 --value-head <PATH>   Optional explicit path to value_head_real_dashcam.folo (eval / video-infer)\n\
+         \x20 --device <gpu|cpu>    Execution device (default: gpu)"
     );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str).unwrap_or("help") {
-        "label" => label::run_label(&args[1..])?,
-        "train" => train::run_train(&args[1..])?,
-        "eval" => eval::run_eval(&args[1..])?,
-        "video-infer" => video_infer::run_video_infer(&args[1..])?,
-        _ => print_usage(),
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return Ok(());
     }
-    Ok(())
+    match args.first().map(String::as_str) {
+        None | Some("help") => {
+            print_usage();
+            Ok(())
+        }
+        Some("label") => label::run_label(&args[1..]),
+        Some("train") => train::run_train(&args[1..]),
+        Some("eval") => eval::run_eval(&args[1..]),
+        Some("video-infer") => video_infer::run_video_infer(&args[1..]),
+        Some(other) => {
+            print_usage();
+            Err(format!("unknown subcommand `{other}`").into())
+        }
+    }
 }

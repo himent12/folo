@@ -98,6 +98,51 @@ fn load_rgb_image(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
     Ok(Image::from_raw(w, h, rgb.into_raw())?)
 }
 
+fn validate_clips(
+    split_name: &str,
+    clips: &[ClipMeta],
+    root: &Path,
+    needs_640: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if clips.is_empty() {
+        return Err(format!("split `{split_name}` contains zero clips in dataset_meta.json").into());
+    }
+    for clip in clips {
+        if clip.num_frames < 2 {
+            return Err(format!(
+                "clip `{}` in `{split_name}` has num_frames={} (need >= 2)",
+                clip.clip_id, clip.num_frames
+            )
+            .into());
+        }
+        let steps = clip.num_frames - 1;
+        if clip.actions.len() < steps || clip.speeds.len() < steps {
+            return Err(format!(
+                "clip `{}` in `{split_name}` has actions={} / speeds={} (need >= {steps})",
+                clip.clip_id,
+                clip.actions.len(),
+                clip.speeds.len()
+            )
+            .into());
+        }
+        let dir_sz = root.join("frames_192").join(&clip.split).join(&clip.clip_id);
+        let dir_640 = root.join("frames_640").join(&clip.split).join(&clip.clip_id);
+        for f in 0..clip.num_frames {
+            let p192 = dir_sz.join(format!("f{f:03}.png"));
+            if !p192.exists() {
+                return Err(format!("missing 192px frame `{}`", p192.display()).into());
+            }
+            if needs_640 {
+                let p640 = dir_640.join(format!("f{f:03}.jpg"));
+                if !p640.exists() {
+                    return Err(format!("missing 640px frame `{}`", p640.display()).into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 type PackStats = (usize, [usize; 3], f64, usize);
 
 #[allow(clippy::too_many_arguments)]
@@ -235,15 +280,40 @@ fn pack_split(
     Ok((total_frames, cls_counts, mean_r, terminal_count))
 }
 
+fn replace_dir_atomically(staging: &Path, dst: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let backup = dst.with_extension("bak");
+    if backup.exists() {
+        fs::remove_dir_all(&backup)?;
+    }
+    let had_existing = dst.exists();
+    if had_existing {
+        fs::rename(dst, &backup)?;
+    }
+    if let Err(err) = fs::rename(staging, dst) {
+        if had_existing && backup.exists() {
+            let _ = fs::rename(&backup, dst);
+        }
+        return Err(err.into());
+    }
+    if had_existing && backup.exists() {
+        fs::remove_dir_all(&backup)?;
+    }
+    Ok(())
+}
+
 pub fn run_label(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let root = work_dir_from_args(args);
-    let device_str = parse_arg_str(args, "--device").unwrap_or_else(|| "gpu".to_string());
-    let device = if device_str == "cpu" {
-        Device::Cpu
-    } else {
-        folo_gpu::init()?;
-        Device::Gpu(0)
+    let root = work_dir_from_args(args)?;
+    let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
+    let reuse_boxes_dir = parse_arg_str(args, "--reuse-boxes")?.map(PathBuf::from);
+    let device = match device_str.as_str() {
+        "cpu" => Device::Cpu,
+        "gpu" if reuse_boxes_dir.is_some() => Device::Cpu,
+        "gpu" => {
+            folo_gpu::init()?;
+            Device::Gpu(0)
+        }
+        other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
     };
     let meta: DatasetMetaJson = serde_json::from_str(&fs::read_to_string(root.join("dataset_meta.json"))?)?;
     println!(
@@ -252,14 +322,18 @@ pub fn run_label(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         meta.val.len()
     );
 
-    let reuse_boxes_dir = parse_arg_str(args, "--reuse-boxes").map(PathBuf::from);
+    let needs_640 = reuse_boxes_dir.is_none();
+    // Validate all inputs up front BEFORE touching or staging any dataset files.
+    validate_clips("train", &meta.train, &root, needs_640)?;
+    validate_clips("val", &meta.val, &root, needs_640)?;
+
     let (predictor_opt, pre_train, pre_val) = if let Some(ref bdir) = reuse_boxes_dir {
         println!("Reusing precomputed boxes from {} (instant .fep pack)", bdir.display());
         let tr = load_world_boxes(bdir, "train")?.ok_or("missing train_boxes.json")?;
         let va = load_world_boxes(bdir, "val")?.ok_or("missing val_boxes.json")?;
         (None, Some(tr), Some(va))
     } else {
-        let teacher = parse_arg_str(args, "--teacher").ok_or(
+        let teacher = parse_arg_str(args, "--teacher")?.ok_or(
             "missing --teacher <path/to/folo-s-coco.folo> (download via `folo weights pull folo-s-coco`)",
         )?;
         let cfg = PredictConfig {
@@ -277,48 +351,64 @@ pub fn run_label(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let tta_cfg = TtaConfig::multi_scale(vec![1.0, 1.25]);
 
+    // Write into a staging directory so an existing dataset is never destroyed on failure.
     let ds_root = root.join("dataset");
-    if ds_root.exists() {
-        fs::remove_dir_all(&ds_root)?;
+    let staging = root.join("dataset.staging");
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
     }
-    fs::create_dir_all(&ds_root)?;
+    fs::create_dir_all(&staging)?;
 
-    let mut splits = WorldSplits::default();
-    let (tr_f, tr_c, tr_r, tr_term) = pack_split(
-        "train",
-        &meta.train,
-        predictor_opt.as_ref(),
-        Some(&tta_cfg),
-        pre_train.as_ref(),
-        &root,
-        &ds_root,
-        &mut splits,
-    )?;
-    let (va_f, va_c, va_r, va_term) = pack_split(
-        "val",
-        &meta.val,
-        predictor_opt.as_ref(),
-        None,
-        pre_val.as_ref(),
-        &root,
-        &ds_root,
-        &mut splits,
-    )?;
+    let pack_result = (|| -> Result<(PackStats, PackStats), Box<dyn std::error::Error>> {
+        let mut splits = WorldSplits::default();
+        let tr = pack_split(
+            "train",
+            &meta.train,
+            predictor_opt.as_ref(),
+            Some(&tta_cfg),
+            pre_train.as_ref(),
+            &root,
+            &staging,
+            &mut splits,
+        )?;
+        let va = pack_split(
+            "val",
+            &meta.val,
+            predictor_opt.as_ref(),
+            None,
+            pre_val.as_ref(),
+            &root,
+            &staging,
+            &mut splits,
+        )?;
 
-    let manifest = WorldManifest {
-        format_version: WORLD_FORMAT_VERSION,
-        storage: WorldStorage::Packed,
-        codec: FrameCodec::RawRgb24,
-        fps: FPS as f32,
-        resolution: [IMG_SIZE, IMG_SIZE],
-        environment: Some("roadscapes_real_dashcam_4hz_192_tta".to_string()),
-        seed: Some(2026),
-        action_space: action_space(),
-        has_rewards: true,
-        has_dones: true,
-        splits,
+        let manifest = WorldManifest {
+            format_version: WORLD_FORMAT_VERSION,
+            storage: WorldStorage::Packed,
+            codec: FrameCodec::RawRgb24,
+            fps: FPS as f32,
+            resolution: [IMG_SIZE, IMG_SIZE],
+            environment: Some("roadscapes_real_dashcam_4hz_192_tta".to_string()),
+            seed: Some(2026),
+            action_space: action_space(),
+            has_rewards: true,
+            has_dones: true,
+            splits,
+        };
+        manifest.write_to(&staging.join(WORLD_MANIFEST_FILE))?;
+        Ok((tr, va))
+    })();
+
+    let ((tr_f, tr_c, tr_r, tr_term), (va_f, va_c, va_r, va_term)) = match pack_result {
+        Ok(stats) => {
+            replace_dir_atomically(&staging, &ds_root)?;
+            stats
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
     };
-    manifest.write_to(&ds_root.join(WORLD_MANIFEST_FILE))?;
 
     println!("\nPacked dataset -> {} in {:.1}s", ds_root.display(), t0.elapsed().as_secs_f64());
     println!(

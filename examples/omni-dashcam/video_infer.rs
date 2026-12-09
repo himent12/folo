@@ -176,16 +176,18 @@ fn load_model_device(path: &Path, device: Device) -> Result<FoloOmniModel, Box<d
 
 pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let root = work_dir_from_args(args);
-    let device_str = parse_arg_str(args, "--device").unwrap_or_else(|| "gpu".to_string());
-    let device = if device_str == "cpu" {
-        Device::Cpu
-    } else {
-        folo_gpu::init()?;
-        Device::Gpu(0)
+    let root = work_dir_from_args(args)?;
+    let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
+    let device = match device_str.as_str() {
+        "cpu" => Device::Cpu,
+        "gpu" => {
+            folo_gpu::init()?;
+            Device::Gpu(0)
+        }
+        other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
     };
 
-    let out_subdir = parse_arg_str(args, "--out-subdir").unwrap_or_else(|| "out".to_string());
+    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string());
     let out_dir = root.join(&out_subdir);
     let demo_dir = root.join("video_demo");
     let imag_dir = demo_dir.join("imagined");
@@ -193,8 +195,25 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 
     let manifest: ClipsManifest =
         serde_json::from_str(&fs::read_to_string(demo_dir.join("clips_manifest.json"))?)?;
+    if manifest.clips.is_empty() {
+        return Err("clips_manifest.json contains zero clips".into());
+    }
+    for clip in &manifest.clips {
+        if clip.model_ticks == 0 {
+            return Err(format!("clip `{}` has model_ticks=0", clip.clip_id).into());
+        }
+        if clip.actions_4hz.len() < clip.model_ticks || clip.speeds_4hz.len() < clip.model_ticks {
+            return Err(format!(
+                "clip `{}` actions/speeds shorter than model_ticks={}",
+                clip.clip_id, clip.model_ticks
+            )
+            .into());
+        }
+    }
     let model_path = out_dir.join("omni_real_dashcam.folo");
-    let vh_path = out_dir.join("value_head_real_dashcam.folo");
+    let vh_path = parse_arg_str(args, "--value-head")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| out_dir.join("value_head_real_dashcam.folo"));
 
     let model_roll = load_model_device(&model_path, device)?;
     let model_td = load_model_device(&model_path, device)?;
@@ -275,10 +294,10 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 for step in 1..=4usize {
                     let ts = Instant::now();
                     let out = engine.step(&Action::Discrete(a_id))?;
-                    step_ms_acc += ts.elapsed().as_secs_f64() * 1000.0;
-
                     let r = out.reward().ok().flatten().unwrap_or(0.0) as f64;
                     let d = out.done_prob().ok().flatten().unwrap_or(0.0) as f64;
+                    // Reward/done readback synchronizes the GPU step before stopping the timer.
+                    step_ms_acc += ts.elapsed().as_secs_f64() * 1000.0;
                     let dets =
                         out.anticipated_detections(engine.model(), &nms_fut, DEFAULT_IOU_FUSION_ALPHA)?;
                     let rsk = dets_corridor_risk(&dets);
