@@ -439,7 +439,8 @@ pub struct OmniEpochReport {
     pub train_loss: OmniLossValues,
     /// Optional 1-step world validation PSNR (dB) when world validation ran on this epoch.
     pub val_psnr_1step: Option<f32>,
-    /// Optional vision validation mean detection loss when vision validation ran on this epoch.
+    /// Optional vision validation mean detection loss when validation ran on this epoch
+    /// (`VisionOnly` with `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).
     pub val_det_loss: Option<f32>,
     /// Active learning rate at the end of the epoch.
     pub lr: f32,
@@ -465,7 +466,8 @@ pub struct OmniTrainSummary {
     pub final_train_loss: OmniLossValues,
     /// Best 1-step validation PSNR observed, if world validation ran.
     pub best_val_psnr: Option<f32>,
-    /// Best validation detection loss observed, if vision validation ran.
+    /// Validation detection loss at `best_epoch`, if detection validation ran (`VisionOnly` with
+    /// `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).
     pub best_val_det_loss: Option<f32>,
     /// 1-based epoch number achieving the best tracked metric.
     pub best_epoch: Option<u32>,

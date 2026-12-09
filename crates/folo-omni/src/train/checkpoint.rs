@@ -17,18 +17,27 @@ use folo_nn::optim::Optimizer;
 use folo_nn::{EmaState, LrSchedule, Module};
 
 use super::config::{OmniTrainConfig, validate_resume_config_compat};
-use super::trainer::OmniTrainer;
+use super::trainer::{BestWeights, OmniTrainer, restore_model_from_cpu_snapshot, snapshot_model_cpu};
 use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
+use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
-use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights};
+use crate::io::{
+    OMNI_TASK, OmniWeightsMeta, load_omni_weights_from_bytes, omni_task_kind, save_omni_weights,
+};
 use crate::model::FoloOmniModel;
 
-/// Revision of [`crate::OmniObjective`] loss scaling stored in checkpoint metadata (`folo.omni.objective_rev`).
+/// Filename used for the two-phase crash-safe staging write before promoting to `weights/best.folo`.
+pub(super) const BEST_STAGING_FILENAME: &str = "best.staging.folo";
+
+/// Revision of [`crate::OmniObjective`] loss/validation scaling stored in checkpoint metadata
+/// (`folo.omni.objective_rev`).
 ///
-/// Bumped from implicit legacy `1` to `2` when high-`t` (`t > 0.5`) causal `FuturePyramid`
-/// calibration changed the scale of `train_loss.total` on high-`t` batches so legacy checkpoints
-/// saved with `best_from_val = false` reset their incomparable training-loss best threshold cleanly.
-const OMNI_OBJECTIVE_REV: u32 = 2;
+/// - Rev 1 -> 2: high-`t` (`t > 0.5`) causal `FuturePyramid` calibration changed `train_loss.total`
+///   scale on high-`t` batches (`!best_from_val`).
+/// - Rev 2 -> 3: eval-mode `o2o_head = true` detection validation switched from one-to-many to
+///   matching one-to-one assignment (`o2o_branch(true)`), changing `VisionOnly` `val_det_loss`
+///   scale when `o2o_head = true`.
+const OMNI_OBJECTIVE_REV: u32 = 3;
 
 /// Everything needed to write a full resumable `folo.task = "omni"` training checkpoint.
 pub struct OmniCheckpointParts<'a> {
@@ -70,10 +79,25 @@ pub struct OmniResumed {
     pub best_from_val: Option<bool>,
     /// Saved `folo.omni.objective_rev` (`1` for legacy pre-calibration checkpoints without the key).
     pub objective_rev: u32,
+    /// Optional saved checkpoint metrics (`folo.metrics`, e.g. `best_val_psnr` / `best_val_det_loss`).
+    pub metrics: Option<serde_json::Value>,
+    /// Optional optimizer step count when `resumed.best` was recorded (`folo.omni.best_step`).
+    pub best_step: Option<u64>,
+    /// Optional 128-bit content digest of the matching `best.folo` weights file (`folo.omni.best_hash`).
+    pub best_hash: Option<String>,
 }
 
 /// Write a full resumable `folo.task = "omni"` checkpoint (`folo.kind = "checkpoint"`) atomically.
 pub fn save_omni_checkpoint(path: impl AsRef<Path>, parts: &OmniCheckpointParts<'_>) -> Result<()> {
+    save_omni_checkpoint_with_best_id(path, parts, None, None)
+}
+
+fn save_omni_checkpoint_with_best_id(
+    path: impl AsRef<Path>,
+    parts: &OmniCheckpointParts<'_>,
+    best_step: Option<u64>,
+    best_hash: Option<&str>,
+) -> Result<()> {
     parts.meta.validate()?;
     if !parts.meta.model.same_architecture(parts.model.config()) {
         return Err(OmniError::Invalid(
@@ -87,6 +111,12 @@ pub fn save_omni_checkpoint(path: impl AsRef<Path>, parts: &OmniCheckpointParts<
     cm.extra
         .insert("folo.omni.best_from_val".into(), if parts.best_from_val { "true" } else { "false" }.into());
     cm.extra.insert("folo.omni.objective_rev".into(), OMNI_OBJECTIVE_REV.to_string());
+    if let Some(step) = best_step {
+        cm.extra.insert("folo.omni.best_step".into(), step.to_string());
+    }
+    if let Some(hash) = best_hash {
+        cm.extra.insert("folo.omni.best_hash".into(), hash.to_string());
+    }
     let nn_parts = CheckpointParts {
         model: parts.model,
         ema: parts.ema,
@@ -168,8 +198,19 @@ pub fn resume_omni_checkpoint(
         })?,
         None => 1,
     };
+    let best_step = cm
+        .extra
+        .get("folo.omni.best_step")
+        .map(|raw| {
+            raw.parse::<u64>().map_err(|_| {
+                OmniError::Invalid(format!("invalid folo.omni.best_step metadata value {raw:?}"))
+            })
+        })
+        .transpose()?;
+    let best_hash = cm.extra.get("folo.omni.best_hash").cloned();
+    let metrics = cm.metrics.clone();
     let resumed = file.resume(model, optimizer, ema)?;
-    Ok(OmniResumed { meta, resumed, scaler, best_from_val, objective_rev })
+    Ok(OmniResumed { meta, resumed, scaler, best_from_val, objective_rev, metrics, best_step, best_hash })
 }
 
 /// Summary of a partial transfer/upgrade weight load into [`FoloOmniModel`].
@@ -412,32 +453,50 @@ impl OmniTrainer {
         self.rng = resumed.resumed.rng;
         self.start_epoch = resumed.resumed.epoch as u32;
         self.best_from_val = resumed.best_from_val.unwrap_or(false);
-        self.best =
-            resolve_resumed_best(resumed.resumed.best, self.best_from_val, resumed.objective_rev, &self.cfg);
+        self.best = resolve_resumed_best(
+            resumed.resumed.best,
+            self.best_from_val,
+            resumed.objective_rev,
+            &self.cfg,
+            self.model.config(),
+        );
         self.best_val_psnr = None;
         self.best_val_det_loss = None;
-        if self.best_from_val
-            && let Some(fit) = self.best.fitness
-            && fit.is_finite()
-        {
-            if self.cfg.mode == OmniTrainMode::VisionOnly {
-                self.best_val_det_loss = Some((-fit) as f32);
-            } else {
-                self.best_val_psnr = Some(fit as f32);
-            }
-        }
+        self.best_step = None;
+        self.best_hash = None;
 
-        if let Some(ref run_dir) = self.run_dir {
-            let dst_best = run_dir.join("weights").join("best.folo");
-            if !dst_best.exists()
-                && let Some(src_best) = ckpt_path.as_ref().parent().map(|p| p.join("best.folo"))
-                && src_best.is_file()
-            {
-                if let Some(parent) = dst_best.parent() {
-                    std::fs::create_dir_all(parent)?;
+        if self.best.epoch > 0 {
+            self.best_step = resumed.best_step;
+            self.best_hash = resumed.best_hash;
+            if let Some(ref metrics) = resumed.metrics {
+                if self.best_from_val {
+                    self.best_val_psnr = metrics
+                        .get("best_val_psnr")
+                        .and_then(serde_json::Value::as_f64)
+                        .map(|v| v as f32)
+                        .filter(|v| v.is_finite());
                 }
-                std::fs::copy(&src_best, &dst_best)?;
+                self.best_val_det_loss = metrics
+                    .get("best_val_det_loss")
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|v| v as f32)
+                    .filter(|v| v.is_finite());
+            } else if self.best_from_val
+                && let Some(fit) = self.best.fitness
+                && fit.is_finite()
+            {
+                // Legacy pre-metrics checkpoint fallback: derive the mode's primary val metric
+                // from `best.fitness`.
+                if self.cfg.mode == OmniTrainMode::VisionOnly {
+                    self.best_val_det_loss = Some((-fit) as f32);
+                } else {
+                    self.best_val_psnr = Some(fit as f32);
+                }
             }
+            self.restore_resumed_best_weights(ckpt_path.as_ref())?;
+        } else {
+            self.best_from_val = false;
+            self.best_weights = BestWeights::None;
         }
 
         self.model.train();
@@ -452,6 +511,20 @@ impl OmniTrainer {
             Some(e) => Some(e),
             None => None,
         };
+        let metrics = (self.best_val_psnr.is_some() || self.best_val_det_loss.is_some()).then(|| {
+            let mut m = serde_json::Map::new();
+            if let Some(p) = self.best_val_psnr
+                && p.is_finite()
+            {
+                m.insert("best_val_psnr".into(), serde_json::json!(f64::from(p)));
+            }
+            if let Some(dl) = self.best_val_det_loss
+                && dl.is_finite()
+            {
+                m.insert("best_val_det_loss".into(), serde_json::json!(f64::from(dl)));
+            }
+            serde_json::Value::Object(m)
+        });
         let parts = OmniCheckpointParts {
             model: &self.model,
             meta: &self.meta,
@@ -464,9 +537,163 @@ impl OmniTrainer {
             best: self.best,
             best_from_val: self.best_from_val,
             train_config: &train_json,
-            metrics: None,
+            metrics,
         };
-        save_omni_checkpoint(path, &parts)
+        save_omni_checkpoint_with_best_id(path, &parts, self.best_step, self.best_hash.as_deref())
+    }
+
+    /// True if this trainer currently holds verified best-epoch weights (on disk or in a CPU
+    /// snapshot) matching `self.best.epoch > 0`.
+    pub fn has_best_weights(&self) -> bool {
+        self.best.epoch > 0 && !matches!(self.best_weights, BestWeights::None)
+    }
+
+    /// Path to `run_dir/weights/best.folo` if and only if verified best-epoch weights have already
+    /// been materialized there on disk (never returns a stale, unpromoted staging, or corrupt path).
+    pub fn materialized_best_path(&self) -> Option<&Path> {
+        let dir = self.run_dir.as_ref()?;
+        if self.best.epoch <= 0 {
+            return None;
+        }
+        match &self.best_weights {
+            BestWeights::DiskFile { path, is_staging: false } => {
+                let expected = dir.join("weights").join("best.folo");
+                same_existing_file(path, &expected).then_some(path.as_path())
+            }
+            _ => None,
+        }
+    }
+
+    /// Atomically publish any deferred pre-resume best weights (crash-recovery staging promotion,
+    /// cross-directory carry-over, or standalone exact-peak CPU snapshot) into
+    /// `run_dir/weights/best.folo`.
+    ///
+    /// Called automatically before checkpoint writes in [`Self::train_epoch`] and by CLI callers
+    /// after acquiring a run-directory lock so [`Self::resume`] itself stays strictly read-only.
+    pub fn materialize_best_weights(&mut self) -> Result<Option<PathBuf>> {
+        let Some(ref dir) = self.run_dir else {
+            return Ok(None);
+        };
+        if self.best.epoch <= 0 {
+            return Ok(None);
+        }
+        let wdir = dir.join("weights");
+        let dst_best = wdir.join("best.folo");
+        match &self.best_weights {
+            BestWeights::None => Ok(None),
+            BestWeights::DiskFile { path, is_staging } => {
+                if !same_existing_file(path, &dst_best) {
+                    std::fs::create_dir_all(&wdir)?;
+                    if *is_staging && same_parent_dir(path, &dst_best) {
+                        folo_nn::io::rename_over(path, &dst_best)?;
+                    } else {
+                        atomic_copy_file(path, &dst_best)?;
+                    }
+                    self.best_weights = BestWeights::DiskFile { path: dst_best.clone(), is_staging: false };
+                }
+                Ok(Some(dst_best))
+            }
+            BestWeights::CpuSnapshot { tensors, persist_on_checkpoint } => {
+                if !*persist_on_checkpoint {
+                    return Ok(None);
+                }
+                std::fs::create_dir_all(&wdir)?;
+                let mut cpu_model = FoloOmniModel::new(self.model.config().clone(), &mut Rng::seed(0))?;
+                let target_dt = self.ema_model().unwrap_or(&self.model).weight_dtype();
+                if cpu_model.weight_dtype() != target_dt {
+                    cpu_model.to_dtype(target_dt)?;
+                }
+                let snap_clone: Vec<(String, Tensor)> =
+                    tensors.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
+                restore_model_from_cpu_snapshot(&cpu_model, snap_clone)?;
+                save_omni_weights(&dst_best, &cpu_model, &self.meta, None)?;
+                self.best_hash = Some(hash_file_128(&dst_best)?);
+                self.best_weights = BestWeights::DiskFile { path: dst_best.clone(), is_staging: false };
+                Ok(Some(dst_best))
+            }
+        }
+    }
+
+    /// Resolve and validate pre-resume best weights for `ckpt_path` strictly READ-ONLY (zero
+    /// filesystem writes or renames during trainer construction so callers can safely acquire
+    /// output-directory locks before any mutation occurs).
+    fn restore_resumed_best_weights(&mut self, ckpt_path: &Path) -> Result<()> {
+        let expected_cfg = self.model.config().clone();
+        let expected_hash = self.best_hash.as_deref();
+
+        // Candidate provenance rules:
+        // - `expected_hash.is_some()`: check `ckpt_dir/{best.folo, best.staging.folo}` and (when
+        //   different) `run_dir/weights/{best.folo, best.staging.folo}`; every candidate MUST match
+        //   the 128-bit digest.
+        // - `expected_hash.is_none() && best_step.is_none()` (legacy pre-PR checkpoint): check ONLY
+        //   `ckpt_dir/best.folo` (never `best.staging.folo` and never another `run_dir`).
+        // - `expected_hash.is_none() && best_step.is_some()` (new checkpoint saved without a disk
+        //   `best.folo`): never adopt an unverified sibling file; use exact-peak proof or fallback.
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::with_capacity(4);
+        let ckpt_dir = ckpt_path.parent();
+        if let Some(dir) = ckpt_dir {
+            if expected_hash.is_some() {
+                candidates.push((dir.join("best.folo"), false));
+                candidates.push((dir.join(BEST_STAGING_FILENAME), true));
+            } else if self.best_step.is_none() {
+                candidates.push((dir.join("best.folo"), false));
+            }
+        }
+        if let Some(ref run_dir) = self.run_dir
+            && expected_hash.is_some()
+        {
+            let wdir = run_dir.join("weights");
+            if !ckpt_dir.is_some_and(|cd| same_dir_path(cd, &wdir)) {
+                candidates.push((wdir.join("best.folo"), false));
+                candidates.push((wdir.join(BEST_STAGING_FILENAME), true));
+            }
+        }
+
+        let mut matched: Option<(PathBuf, bool, FoloOmniModel, String)> = None;
+        for (cand, is_staging) in candidates {
+            if let Some((loaded_m, actual_hash)) =
+                validate_best_candidate(&cand, &expected_cfg, expected_hash)
+            {
+                matched = Some((cand, is_staging, loaded_m, actual_hash));
+                break;
+            }
+        }
+
+        if let Some((cand_path, is_staging, loaded_m, actual_hash)) = matched {
+            self.best_hash = Some(actual_hash);
+            let same_output_dir = self
+                .run_dir
+                .as_ref()
+                .is_some_and(|dir| same_parent_dir(&cand_path, &dir.join("weights").join("best.folo")));
+            if same_output_dir {
+                self.best_weights = BestWeights::DiskFile { path: cand_path, is_staging };
+            } else {
+                // Either `run_dir` is `None` or resuming into a DIFFERENT output directory: retain
+                // the already-loaded verified CPU tensors directly (zero duplicate allocation and
+                // immune to concurrent mutation of the source directory before materialization).
+                let tensors = loaded_m.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
+                self.best_weights =
+                    BestWeights::CpuSnapshot { tensors, persist_on_checkpoint: self.run_dir.is_some() };
+            }
+            return Ok(());
+        }
+
+        // No valid on-disk best artifact matched. Recover from the resumed checkpoint itself ONLY
+        // when we have explicit proof (`best.epoch == start_epoch && best_step == step_count`) that
+        // the checkpoint weights have not been mutated past the recorded peak (e.g. by `run_steps`).
+        if self.best.epoch == self.start_epoch as i64 && self.best_step == Some(self.optimizer.step_count()) {
+            let best_src = self.ema_model().unwrap_or(&self.model);
+            self.best_weights = BestWeights::CpuSnapshot {
+                tensors: snapshot_model_cpu(best_src)?,
+                persist_on_checkpoint: self.run_dir.is_some(),
+            };
+        } else {
+            // Identical documented fallback for both `run_dir = Some` and `run_dir = None`: do not
+            // fail resuming an otherwise valid `last.folo`, and fall back to eval-mode EMA/live on
+            // `into_best_model()` if no later epoch improves.
+            self.best_weights = BestWeights::None;
+        }
+        Ok(())
     }
 
     /// Save inference weights (`folo.kind = "weights"`, `folo.task = "omni"`) from EMA (if enabled
@@ -475,6 +702,111 @@ impl OmniTrainer {
         let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
         save_omni_weights(path, m, &self.meta, None)
     }
+}
+
+/// Compute a deterministic 128-bit hex content digest over `bytes`.
+pub(super) fn hash_bytes_128(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ u64::from(b);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    for b in (bytes.len() as u64).to_le_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ u64::from(b);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+/// Compute a deterministic 128-bit hex content digest over `path` by streaming in 64 KiB chunks.
+pub(super) fn hash_file_128(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut len: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        len = len.wrapping_add(n as u64);
+        for &b in &buf[..n] {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.rotate_left(7) ^ u64::from(b);
+            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    for b in len.to_le_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ u64::from(b);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    Ok(format!("{h1:016x}{h2:016x}"))
+}
+
+fn validate_best_candidate(
+    path: &Path,
+    expected_cfg: &OmniModelConfig,
+    expected_hash: Option<&str>,
+) -> Option<(FoloOmniModel, String)> {
+    if !path.is_file() {
+        return None;
+    }
+    // Read once so digest verification and model deserialization inspect the exact same bytes.
+    let bytes = std::fs::read(path).ok()?;
+    let actual_hash = hash_bytes_128(&bytes);
+    if let Some(want) = expected_hash
+        && actual_hash != want
+    {
+        return None;
+    }
+    let (model, meta) = load_omni_weights_from_bytes(bytes).ok()?;
+    if !meta.model.same_architecture(expected_cfg) {
+        return None;
+    }
+    Some((model, actual_hash))
+}
+
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(ca, cb)| ca == cb)
+}
+
+fn normalize_dir(p: &Path) -> &Path {
+    if p.as_os_str().is_empty() { Path::new(".") } else { p }
+}
+
+fn same_dir_path(a: &Path, b: &Path) -> bool {
+    std::fs::canonicalize(normalize_dir(a))
+        .ok()
+        .zip(std::fs::canonicalize(normalize_dir(b)).ok())
+        .is_some_and(|(ca, cb)| ca == cb)
+}
+
+fn same_parent_dir(a: &Path, b: &Path) -> bool {
+    a.parent().zip(b.parent()).is_some_and(|(pa, pb)| same_dir_path(pa, pb))
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| OmniError::Invalid(format!("destination path has no parent: {}", dst.display())))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = folo_nn::io::temp_path(parent)?;
+    let copy_res = std::fs::copy(src, &tmp).and_then(|_| folo_nn::io::rename_over(&tmp, dst));
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// True if `cfg`'s active training objective had its loss scale changed by rev-2 high-`t` (`t > 0.5`)
@@ -493,20 +825,21 @@ fn objective_scale_changed_since_rev1(cfg: &OmniTrainConfig) -> bool {
     }
 }
 
-/// Preserve `best` on resume except when loading a legacy (`objective_rev < OMNI_OBJECTIVE_REV`)
-/// checkpoint whose `best.fitness` tracked `-train_loss.total` (`!best_from_val`) under an objective
-/// whose loss scale changed in rev 2.
+/// Preserve `best` on resume except when loading a legacy checkpoint whose fitness scale changed:
+/// - Rev < 2: `-train_loss.total` (`!best_from_val`) under an objective changed by high-`t` calibration.
+/// - Rev < 3: `VisionOnly` validation (`best_from_val`) on `o2o_head = true` models whose eval loss
+///   switched from one-to-many to matching one-to-one (`o2o_branch(true)`) assignment.
 fn resolve_resumed_best(
     best: BestState,
     best_from_val: bool,
     objective_rev: u32,
     cfg: &OmniTrainConfig,
+    model_cfg: &OmniModelConfig,
 ) -> BestState {
-    if !best_from_val && objective_rev < OMNI_OBJECTIVE_REV && objective_scale_changed_since_rev1(cfg) {
-        BestState::default()
-    } else {
-        best
-    }
+    let rev2_train_reset = !best_from_val && objective_rev < 2 && objective_scale_changed_since_rev1(cfg);
+    let rev3_o2o_val_reset =
+        best_from_val && objective_rev < 3 && cfg.mode == OmniTrainMode::VisionOnly && model_cfg.o2o_head;
+    if rev2_train_reset || rev3_o2o_val_reset { BestState::default() } else { best }
 }
 
 #[cfg(test)]
@@ -548,12 +881,20 @@ mod tests {
             ..OmniTrainConfig::default()
         };
 
-        assert_eq!(resolve_resumed_best(saved, false, 1, &joint), BestState::default());
-        assert_eq!(resolve_resumed_best(val_saved, true, 1, &joint), val_saved);
-        assert_eq!(resolve_resumed_best(saved, false, 1, &vision), saved);
-        assert_eq!(resolve_resumed_best(saved, false, 1, &self_sup_no_ff), saved);
-        assert_eq!(resolve_resumed_best(saved, false, 1, &joint_t0_only), saved);
-        assert_eq!(resolve_resumed_best(saved, false, OMNI_OBJECTIVE_REV, &joint), saved);
+        let base_mcfg = OmniModelConfig::default();
+        let o2o_mcfg = OmniModelConfig { o2o_head: true, ..OmniModelConfig::default() };
+
+        assert_eq!(resolve_resumed_best(saved, false, 1, &joint, &base_mcfg), BestState::default());
+        assert_eq!(resolve_resumed_best(val_saved, true, 1, &joint, &base_mcfg), val_saved);
+        assert_eq!(resolve_resumed_best(saved, false, 1, &vision, &base_mcfg), saved);
+        assert_eq!(resolve_resumed_best(saved, false, 1, &self_sup_no_ff, &base_mcfg), saved);
+        assert_eq!(resolve_resumed_best(saved, false, 1, &joint_t0_only, &base_mcfg), saved);
+        assert_eq!(resolve_resumed_best(saved, false, OMNI_OBJECTIVE_REV, &joint, &base_mcfg), saved);
+        // Rev 2 -> 3: VisionOnly + o2o_head validation fitness resets cleanly; non-o2o & rev 3 stay.
+        assert_eq!(resolve_resumed_best(val_saved, true, 2, &vision, &o2o_mcfg), BestState::default());
+        assert_eq!(resolve_resumed_best(val_saved, true, 2, &vision, &base_mcfg), val_saved);
+        assert_eq!(resolve_resumed_best(val_saved, true, 3, &vision, &o2o_mcfg), val_saved);
+        assert_eq!(resolve_resumed_best(saved, false, 2, &vision, &o2o_mcfg), saved);
     }
 
     #[test]

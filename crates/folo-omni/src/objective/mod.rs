@@ -37,12 +37,12 @@ pub use corrupt::{
 };
 pub use mask::{build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes};
 
+pub(crate) use loss_helpers::frame_boxes_to_image_targets;
 use loss_helpers::{
     apply_cfg_dropout, build_binary_one_hot_weighted, compute_causal_high_t_future_pyramid,
     compute_head_detection_loss, compute_omni_shortcut_predictions, detach_perception_ctx,
-    extract_perception_and_optional_head, frame_boxes_to_image_targets, jepa_future_feat_loss, match_dtype,
-    merge_future_pyramids, self_perceptual_feature_loss, to_device_f32, weighted_charbonnier_mean,
-    weighted_spatial_gradient_mse,
+    extract_perception_and_optional_head, jepa_future_feat_loss, match_dtype, merge_future_pyramids,
+    self_perceptual_feature_loss, to_device_f32, weighted_charbonnier_mean, weighted_spatial_gradient_mse,
 };
 
 use crate::error::{OmniError, Result};

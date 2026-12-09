@@ -9,6 +9,7 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{
     ImageTargets, LossConfig, assign_batch, detection_loss, dual_loss, loss_with_assignment,
 };
+use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{HeadOutputV2, iou_quality_loss};
 use folo_world::WorldActionConfig;
 
@@ -34,7 +35,7 @@ pub(super) fn to_device_f32(
 }
 
 /// Convert per-sample normalized [`FrameBox`]es to pixel-space [`ImageTargets`].
-pub(super) fn frame_boxes_to_image_targets(
+pub(crate) fn frame_boxes_to_image_targets(
     boxes_per_sample: &[Vec<FrameBox>],
     pixel_h: u32,
     pixel_w: u32,
@@ -133,7 +134,9 @@ pub(super) fn extract_perception_and_optional_head(
 /// Compute per-sample mean F32 detection loss (`(o2m_or_dual + iou_quality) / B`) from `head`.
 ///
 /// Always runs in `F32` with autocast disabled for AMP invariance and handles empty-GT batches
-/// cleanly without producing `NaN`.
+/// cleanly without producing `NaN`. When `head` is an eval-mode one-to-one output
+/// (`head.mode == HeadMode::O2o && head.o2o.is_none()`), scores `head.cls_raw` using the matching
+/// one-to-one assignment config (`loss_cfg.o2o_branch(true)`).
 pub(super) fn compute_head_detection_loss(
     head: &HeadOutputV2,
     targets: &[ImageTargets],
@@ -146,23 +149,25 @@ pub(super) fn compute_head_detection_loss(
         return Err(OmniError::Invalid("compute_head_detection_loss: empty batch".into()));
     }
     let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
+    let primary_cfg =
+        if head.mode == HeadMode::O2o && head.o2o.is_none() { eff_cfg.o2o_branch(true) } else { eff_cfg };
     with_autocast(false, || -> Result<Tensor> {
         let box_f32 = match_dtype(&head.box_raw, DType::F32)?;
         let cls_f32 = match_dtype(&head.cls_raw, DType::F32)?;
         let want_iou = head.iou_raw.is_some() && iou_loss_weight > 0.0;
 
         let (o2m, iou_t) = if want_iou {
-            let asg = assign_batch(&box_f32, &cls_f32, &head.anchors, targets, &eff_cfg)?;
+            let asg = assign_batch(&box_f32, &cls_f32, &head.anchors, targets, &primary_cfg)?;
             if !asg.inputs_finite {
                 return Ok(Tensor::scalar(f32::NAN).to_device(cls_f32.device())?);
             }
-            let o2m = loss_with_assignment(&box_f32, &cls_f32, &head.anchors, &asg, &eff_cfg)?;
+            let o2m = loss_with_assignment(&box_f32, &cls_f32, &head.anchors, &asg, &primary_cfg)?;
             let iou_raw_f32 = match_dtype(head.iou_raw.as_ref().expect("checked"), DType::F32)?;
             let iou_l =
                 iou_quality_loss(&iou_raw_f32, &box_f32, &head.anchors, &asg, head.reg_max, iou_loss_weight)?;
             (o2m, Some(iou_l))
         } else {
-            let o2m = detection_loss(&box_f32, &cls_f32, &head.anchors, targets, &eff_cfg)?;
+            let o2m = detection_loss(&box_f32, &cls_f32, &head.anchors, targets, &primary_cfg)?;
             (o2m, None)
         };
 

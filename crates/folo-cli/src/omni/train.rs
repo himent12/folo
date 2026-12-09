@@ -82,6 +82,11 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         Some(dir) => Some(claim_run_dir(dir)?),
         None => None,
     };
+    // Publish any deferred pre-resume best weights (e.g. crash-recovered staging or cross-dir
+    // carry-over) NOW that we hold the run-directory lock, even if 0 epochs subsequently run.
+    if args.resume.is_some() && args.output.is_some() {
+        trainer.materialize_best_weights().map_err(|e| omni_error("omni train", e))?;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     watch_interrupt(
         stop.clone(),
@@ -150,9 +155,11 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     let weights_json = args.output.as_ref().map(|dir| {
         let last = dir.join("weights").join("last.folo");
         let best = dir.join("weights").join("best.folo");
+        let best_verified =
+            (trainer.materialized_best_path().is_some() || run_out.best_valid) && best.is_file();
         json!({
             "last_path": last.is_file().then(|| json::path(&last)),
-            "best_path": best.is_file().then(|| json::path(&best)),
+            "best_path": best_verified.then(|| json::path(&best)),
         })
     });
 
@@ -206,6 +213,7 @@ struct TrainRunOutcome {
     best_val_psnr: Option<f32>,
     best_val_det_loss: Option<f32>,
     best_epoch: Option<u32>,
+    best_valid: bool,
     stopped: bool,
 }
 
@@ -643,9 +651,10 @@ fn run_epochs(
         }
         out.record(&val);
         let val_s = match (ep.val_psnr_1step, ep.val_det_loss) {
-            (Some(p), _) => format!("  val_psnr={p:.2}dB"),
-            (_, Some(dl)) => format!("  val_det={dl:.4}"),
-            _ => String::new(),
+            (Some(p), Some(dl)) => format!("  val_psnr={p:.2}dB  val_det={dl:.4}"),
+            (Some(p), None) => format!("  val_psnr={p:.2}dB"),
+            (None, Some(dl)) => format!("  val_det={dl:.4}"),
+            (None, None) => String::new(),
         };
         out.human(format!(
             "epoch {:>4}/{total_epochs}  step={}  loss={:.4} (flow={:.4} det={:.4}){val_s}  {:.2}s",
@@ -667,6 +676,7 @@ fn run_epochs(
         best_val_psnr: summary.best_val_psnr,
         best_val_det_loss: summary.best_val_det_loss,
         best_epoch: summary.best_epoch,
+        best_valid: false,
         stopped: summary.stopped,
     })
 }
@@ -687,16 +697,31 @@ fn run_step_budget(
         .map_err(|e| omni_error("omni train", e))?;
 
     let mut wrote_best = false;
+    let mut best_valid = trainer.materialized_best_path().is_some();
     if outcome.steps_taken > 0
         && let Some(dir) = output_dir
     {
         let wdir = dir.join("weights");
         std::fs::create_dir_all(&wdir)
             .map_err(|e| crate::bench::io_err(format!("cannot create {}: {e}", json::path(&wdir))))?;
+        let materialized = trainer.materialize_best_weights().map_err(|e| omni_error("omni train", e))?;
         let best_path = wdir.join("best.folo");
-        if !best_path.exists() {
-            trainer.save_weights(&best_path, use_ema).map_err(|e| omni_error("omni train", e))?;
-            wrote_best = true;
+        if materialized.is_some() {
+            best_valid = true;
+        } else {
+            // Preserve a valid pre-existing fallback `best.folo` written by an earlier `--steps`
+            // run (when no scored epoch best exists), while replacing absent or corrupt files.
+            let preserve_step_fallback = trainer.best_epoch().is_none()
+                && best_path.is_file()
+                && folo_omni::load_omni_weights(&best_path)
+                    .is_ok_and(|(_, m)| m.model.same_architecture(trainer.model().config()));
+            if preserve_step_fallback {
+                best_valid = true;
+            } else {
+                trainer.save_weights(&best_path, use_ema).map_err(|e| omni_error("omni train", e))?;
+                wrote_best = true;
+                best_valid = true;
+            }
         }
         trainer
             .save_checkpoint(wdir.join("last.folo"), u64::from(outcome.epochs_completed))
@@ -711,6 +736,7 @@ fn run_step_budget(
         best_val_psnr: None,
         best_val_det_loss: None,
         best_epoch: wrote_best.then_some(outcome.epochs_completed),
+        best_valid,
         stopped: outcome.stopped,
     })
 }
