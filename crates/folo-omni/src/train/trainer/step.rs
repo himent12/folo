@@ -298,6 +298,15 @@ impl OmniTrainer {
         }
     }
 
+    /// Evaluate deterministic validation detection loss on `vds` using `eval_model`'s active
+    /// inference detection head (`O2o` with one-to-one assignment when `o2o_head = true` and
+    /// `head_mode = HeadMode::O2o`, else `O2m` with one-to-many assignment).
+    ///
+    /// Samples up to `VAL_DET_MAX_FRAMES_PER_EPISODE` evenly-spaced frames per episode across the
+    /// first `cfg.val_episodes` sidecar-matched episodes (guaranteeing a positive frame is included
+    /// when an episode only carries sparse annotations, and scanning subsequent episodes if the
+    /// initial `val_episodes` are all-background). Returns `Ok(None)` cleanly if no GT boxes exist
+    /// or any validation chunk produces a non-finite detection loss.
     fn eval_world_val_det_loss(
         &self,
         eval_model: &FoloOmniModel,
@@ -315,11 +324,13 @@ impl OmniTrainer {
         let mut selected: Vec<(usize, usize, ImageTargets)> = Vec::new();
         let mut episodes_used = 0usize;
         let mut total_gt_boxes = 0usize;
+        let mut next_ep = 0usize;
 
         for ep in 0..vds.len() {
             if episodes_used >= self.cfg.val_episodes {
                 break;
             }
+            next_ep = ep + 1;
             let ep_id = vds.episode_id(ep);
             let Some(ep_boxes) = sidecar.episodes.get(ep_id) else {
                 continue;
@@ -334,15 +345,62 @@ impl OmniTrainer {
             if ep_len == 0 {
                 continue;
             }
-            let indices = sample_val_frame_indices(ep_len, VAL_DET_MAX_FRAMES_PER_EPISODE);
-            let frame_box_slices: Vec<Vec<FrameBox>> =
-                indices.iter().map(|&fi| ep_boxes[fi].clone()).collect();
-            let targets = frame_boxes_to_image_targets(&frame_box_slices, target_h, target_w, num_classes)?;
-            for (fi, tgt) in indices.into_iter().zip(targets) {
+            let sampled = sample_val_frames_with_boxes(
+                ep_boxes,
+                VAL_DET_MAX_FRAMES_PER_EPISODE,
+                target_h,
+                target_w,
+                num_classes,
+            )?;
+            for (fi, tgt) in sampled {
                 total_gt_boxes += tgt.boxes.len();
                 selected.push((ep, fi, tgt));
             }
             episodes_used += 1;
+        }
+
+        // If the initial `val_episodes` were all-background, scan remaining episodes so a boxed
+        // validation split still reports `val_det_loss` when later episodes contain GT boxes.
+        if total_gt_boxes == 0 && next_ep < vds.len() {
+            let mut fallback_selected: Vec<(usize, usize, ImageTargets)> = Vec::new();
+            let mut fallback_eps = 0usize;
+            for ep in next_ep..vds.len() {
+                if fallback_eps >= self.cfg.val_episodes {
+                    break;
+                }
+                let ep_id = vds.episode_id(ep);
+                let Some(ep_boxes) = sidecar.episodes.get(ep_id) else {
+                    continue;
+                };
+                let ep_len = vds.episode_len(ep);
+                if ep_boxes.len() != ep_len {
+                    return Err(OmniError::Invalid(format!(
+                        "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                        ep_boxes.len()
+                    )));
+                }
+                if ep_len == 0 {
+                    continue;
+                }
+                let sampled = sample_val_frames_with_boxes(
+                    ep_boxes,
+                    VAL_DET_MAX_FRAMES_PER_EPISODE,
+                    target_h,
+                    target_w,
+                    num_classes,
+                )?;
+                let ep_gt: usize = sampled.iter().map(|(_, t)| t.boxes.len()).sum();
+                if ep_gt > 0 {
+                    total_gt_boxes += ep_gt;
+                    for (fi, tgt) in sampled {
+                        fallback_selected.push((ep, fi, tgt));
+                    }
+                    fallback_eps += 1;
+                }
+            }
+            if total_gt_boxes > 0 {
+                selected = fallback_selected;
+            }
         }
 
         if selected.is_empty() || total_gt_boxes == 0 {
@@ -374,10 +432,11 @@ impl OmniTrainer {
                 imgs = imgs.to_device(self.cfg.device)?;
             }
             let loss = self.objective.compute_vision_only_targets(eval_model, &imgs, &chunk_targets, 0.5)?;
-            if loss.det.is_finite() {
-                sum_det += loss.det as f64 * b_n as f64;
-                total_n += b_n as u64;
+            if !loss.det.is_finite() {
+                return Ok(None);
             }
+            sum_det += loss.det as f64 * b_n as f64;
+            total_n += b_n as u64;
         }
 
         Ok((total_n > 0).then_some((sum_det / total_n as f64) as f32))
@@ -451,6 +510,50 @@ fn sample_val_frame_indices(ep_len: usize, max_frames: usize) -> Vec<usize> {
     let span = (ep_len - 1) as u128;
     let denom = (max_frames - 1) as u128;
     (0..max_frames).map(|i| ((i as u128 * span) / denom) as usize).collect()
+}
+
+/// Sample up to `max_frames` frames from `ep_boxes`, preserving evenly-spaced background coverage
+/// while guaranteeing that if `ep_boxes` contains any valid GT box on an unsampled frame, the
+/// nearest sampled slot is replaced by that positive frame in sorted order.
+fn sample_val_frames_with_boxes(
+    ep_boxes: &[Vec<FrameBox>],
+    max_frames: usize,
+    pixel_h: u32,
+    pixel_w: u32,
+    num_classes: usize,
+) -> Result<Vec<(usize, ImageTargets)>> {
+    let mut indices = sample_val_frame_indices(ep_boxes.len(), max_frames);
+    if indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let frame_box_slices: Vec<Vec<FrameBox>> = indices.iter().map(|&fi| ep_boxes[fi].clone()).collect();
+    let mut targets = frame_boxes_to_image_targets(&frame_box_slices, pixel_h, pixel_w, num_classes)?;
+
+    if targets.iter().all(|t| t.boxes.is_empty()) {
+        for (fi, boxes) in ep_boxes.iter().enumerate() {
+            if boxes.is_empty() || indices.binary_search(&fi).is_ok() {
+                continue;
+            }
+            let mut single =
+                frame_boxes_to_image_targets(std::slice::from_ref(boxes), pixel_h, pixel_w, num_classes)?;
+            let tgt = single.pop().expect("single slice");
+            if !tgt.boxes.is_empty() {
+                let replace_pos = indices
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &idx)| idx.abs_diff(fi))
+                    .map(|(pos, _)| pos)
+                    .expect("non-empty indices");
+                indices[replace_pos] = fi;
+                targets[replace_pos] = tgt;
+                let mut pairs: Vec<(usize, ImageTargets)> = indices.into_iter().zip(targets).collect();
+                pairs.sort_by_key(|(idx, _)| *idx);
+                return Ok(pairs);
+            }
+        }
+    }
+
+    Ok(indices.into_iter().zip(targets).collect())
 }
 
 fn append_image_neg_one_planar(img: &Image, out: &mut Vec<f32>) -> Result<()> {

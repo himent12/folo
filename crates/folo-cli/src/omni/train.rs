@@ -643,9 +643,10 @@ fn run_epochs(
         }
         out.record(&val);
         let val_s = match (ep.val_psnr_1step, ep.val_det_loss) {
-            (Some(p), _) => format!("  val_psnr={p:.2}dB"),
-            (_, Some(dl)) => format!("  val_det={dl:.4}"),
-            _ => String::new(),
+            (Some(p), Some(dl)) => format!("  val_psnr={p:.2}dB  val_det={dl:.4}"),
+            (Some(p), None) => format!("  val_psnr={p:.2}dB"),
+            (None, Some(dl)) => format!("  val_det={dl:.4}"),
+            (None, None) => String::new(),
         };
         out.human(format!(
             "epoch {:>4}/{total_epochs}  step={}  loss={:.4} (flow={:.4} det={:.4}){val_s}  {:.2}s",

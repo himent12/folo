@@ -209,11 +209,14 @@ Training recipe highlights:
   boxes up to `rare_class_oversample`× based on supervised-frame class counts with zero validation leakage), and
   `cache_ram` (`WorldRamCache`).
 - **Validation, best-checkpoint restoration & resuming:** `Joint` validation runs autoregressive world rollout
-  evaluation (`val_psnr_1step`, which drives `is_best` fitness selection when finite) and, whenever `val_ds` carries
-  bounding-box annotations (`val_boxes.json`), also evaluates deterministic sampled-frame detection loss
-  (`val_det_loss`, stored on `OmniEpochReport` and `OmniTrainSummary::best_val_det_loss`). `OmniTrainer::into_best_model()`
-  restores the best-epoch weights from `weights/best.folo` (when `run_dir` is set) or from a CPU-resident snapshot
-  (when `run_dir` is `None`, zero extra GPU VRAM), preserving pre-resume peak weights across checkpoint resumes.
+  evaluation (`val_psnr_1step`, which exclusively drives `is_best` validation fitness in `Joint`/`WorldSelfSupervised`
+  modes) and, whenever `val_ds` carries bounding-box annotations (`val_boxes.json`), also evaluates deterministic
+  sampled-frame diagnostic detection loss (`val_det_loss`, scoring the active inference head with matching O2O or O2M
+  assignment and stored on `OmniEpochReport` and `OmniTrainSummary::best_val_det_loss`). `OmniTrainer::into_best_model()`
+  restores the best-epoch weights from `weights/best.folo` (committed via two-phase staging with `folo.omni.best_hash`
+  verification when `run_dir` is set) or from a CPU-resident snapshot (when `run_dir` is `None`, zero extra GPU VRAM),
+  preserving verified pre-resume peak weights across checkpoint resumes and falling back cleanly to eval-mode EMA/live
+  weights if no recoverable peak artifact exists.
   Checkpointing writes `weights/last.folo` (bit-exact CPU resume on epoch-boundary checkpoints for
   `AdamW` and `MuSgd`; mid-epoch CLI `--steps` stops run through `OmniTrainer::run_steps` with identical loader
   geometry, Self-Forcing prefix, and gradient accumulation, preserving exact model/optimizer/EMA/step state and

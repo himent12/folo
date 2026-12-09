@@ -25,6 +25,7 @@ use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
 use folo_vision::loss::o2m_weight;
 
+use super::checkpoint::{BEST_STAGING_FILENAME, hash_file_128};
 use super::config::{
     OmniEpochReport, OmniTrainConfig, OmniTrainSummary, is_augment_active, validate_dataset_action_compat,
 };
@@ -120,6 +121,8 @@ pub struct OmniTrainer {
     pub(super) best_from_val: bool,
     pub(super) best_val_psnr: Option<f32>,
     pub(super) best_val_det_loss: Option<f32>,
+    pub(super) best_step: Option<u64>,
+    pub(super) best_hash: Option<String>,
     pub(super) best_weights: BestWeights,
 }
 
@@ -376,6 +379,8 @@ impl OmniTrainer {
             best_from_val: false,
             best_val_psnr: None,
             best_val_det_loss: None,
+            best_step: None,
+            best_hash: None,
             best_weights: BestWeights::None,
         })
     }
@@ -452,6 +457,7 @@ impl OmniTrainer {
                     }
                     best_model.detect_head.set_head_mode(head_mode)?;
                     best_model.detect_head.o2o_detach = o2o_detach;
+                    best_model.set_grad_checkpoint(expected_cfg.grad_checkpoint);
                     if best_model.weight_dtype() != target_dtype {
                         best_model.to_dtype(target_dtype)?;
                     }
@@ -728,10 +734,17 @@ impl OmniTrainer {
 
         let (val_psnr_1step, val_det_loss) = if should_val { self.run_validation()? } else { (None, None) };
 
-        let (fitness, from_val) = match (val_psnr_1step, val_det_loss) {
-            (Some(p), _) if p.is_finite() => (p as f64, true),
-            (_, Some(dl)) if dl.is_finite() => (-(dl as f64), true),
-            _ => (-(train_loss.total as f64), false),
+        // Gate validation fitness strictly by training mode so Joint `val_det_loss` remains purely
+        // diagnostic and never mixes detection-loss units with PSNR dB when rollouts are non-finite.
+        let (fitness, from_val) = match self.cfg.mode {
+            OmniTrainMode::VisionOnly => match val_det_loss {
+                Some(dl) if dl.is_finite() => (-(dl as f64), true),
+                _ => (-(train_loss.total as f64), false),
+            },
+            _ => match val_psnr_1step {
+                Some(p) if p.is_finite() => (p as f64, true),
+                _ => (-(train_loss.total as f64), false),
+            },
         };
         let is_best = fitness.is_finite()
             && if from_val && !self.best_from_val {
@@ -741,31 +754,66 @@ impl OmniTrainer {
             } else {
                 self.best.fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev)
             };
-        // Capture best weights BEFORE updating `self.best` and writing `last.folo` so a mid-save
-        // failure or crash never leaves checkpoint best metadata ahead of the stored best weights.
+        let new_best_psnr = if from_val { val_psnr_1step.filter(|v| v.is_finite()) } else { None };
+        let new_best_det = if from_val { val_det_loss.filter(|v| v.is_finite()) } else { None };
+
         if let Some(ref dir) = self.run_dir {
             let wdir = dir.join("weights");
             std::fs::create_dir_all(&wdir)?;
+            let last_path = wdir.join("last.folo");
             if is_best {
+                // Two-phase crash-safe commit:
+                // 1. Write new best weights atomically to `best.staging.folo` and hash its bytes
+                //    (leaving the previous `best.folo` untouched if a crash occurs before `last.folo`).
+                // 2. Commit `last.folo` recording the new `best.epoch`, `best_step`, and `best_hash`.
+                // 3. Atomically promote `best.staging.folo` -> `best.folo`.
+                let staging_path = wdir.join(BEST_STAGING_FILENAME);
                 let best_path = wdir.join("best.folo");
-                self.save_weights(&best_path, true)?;
+                self.save_weights(&staging_path, true)?;
+                let new_hash = hash_file_128(&staging_path)?;
+
+                let prev_best = self.best;
+                let prev_from_val = self.best_from_val;
+                let prev_psnr = self.best_val_psnr;
+                let prev_det = self.best_val_det_loss;
+                let prev_step = self.best_step;
+                let prev_hash = self.best_hash.clone();
+
+                self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
+                self.best_from_val = from_val;
+                self.best_val_psnr = new_best_psnr;
+                self.best_val_det_loss = new_best_det;
+                self.best_step = Some(self.optimizer.step_count());
+                self.best_hash = Some(new_hash);
+
+                if let Err(err) = self.save_checkpoint(&last_path, epochs_done as u64) {
+                    self.best = prev_best;
+                    self.best_from_val = prev_from_val;
+                    self.best_val_psnr = prev_psnr;
+                    self.best_val_det_loss = prev_det;
+                    self.best_step = prev_step;
+                    self.best_hash = prev_hash;
+                    let _ = std::fs::remove_file(&staging_path);
+                    return Err(err);
+                }
+
+                if let Err(err) = folo_nn::io::rename_over(&staging_path, &best_path) {
+                    self.best_weights = BestWeights::DiskFile(staging_path);
+                    return Err(err.into());
+                }
                 self.best_weights = BestWeights::DiskFile(best_path);
+            } else {
+                self.save_checkpoint(&last_path, epochs_done as u64)?;
             }
         } else if is_best {
             let best_src = self.ema_model().unwrap_or(&self.model);
             self.best_weights = BestWeights::CpuSnapshot(snapshot_model_cpu(best_src)?);
-        }
-
-        if is_best {
             self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
             self.best_from_val = from_val;
-            self.best_val_psnr = val_psnr_1step.filter(|v| v.is_finite());
-            self.best_val_det_loss = val_det_loss.filter(|v| v.is_finite());
-        }
-
-        if let Some(ref dir) = self.run_dir {
-            let wdir = dir.join("weights");
-            self.save_checkpoint(wdir.join("last.folo"), epochs_done as u64)?;
+            self.best_val_psnr = new_best_psnr;
+            self.best_val_det_loss = new_best_det;
+            self.best_step = Some(self.optimizer.step_count());
+            self.best_hash = None;
         }
 
         let lr = self.optimizer.groups().first().map_or(self.cfg.lr0, |g| g.lr) as f32;
