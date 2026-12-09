@@ -1,10 +1,13 @@
-//! Scalar and on-device loss breakdown types emitted by [`super::OmniObjective`].
+//! Output loss types ([`OmniLossValues`], [`OmniLoss`]) and internal on-device packed loss /
+//! perception-reuse helpers for [`super::OmniObjective`].
 
 use folo_core::{DType, Device, Tensor, with_autocast};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_arch = "wasm32")]
+use crate::error::OmniError;
 use crate::error::Result;
-use crate::model::FuturePyramid;
+use crate::model::{FuturePyramid, OmniPerceptionContext};
 
 /// Pure scalar breakdown of every loss component emitted by [`super::OmniObjective`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -101,12 +104,27 @@ impl OmniLoss {
     }
 }
 
-/// On-device scalar loss tensors produced before host readback so multi-step BPTT unrolls can
-/// accumulate across all steps and pay only ONE packed GPU→CPU transfer at the end.
+/// Perception context snapshot from a BPTT step paired with a per-lane mask indicating which
+/// batch rows had zero objective context noise (`tau == 0.0`):
+/// - `ctx` (detached, `Some` only when its saliency maps came from the O2M classification branch
+///   matching `FoloOmniModel::extract_perception_context`) lets the next step's `no_grad` BPTT
+///   Self-Forcing pass skip perception.
+/// - `live_n3` (on the live autograd tape) lets the next BPTT step reuse `n3(c_prev)` on
+///   non-boundary, zero-noise lanes, halving `encoder + top-down neck` forward & backward compute.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct StepPerceptionReuse {
+    pub(crate) ctx: Option<OmniPerceptionContext>,
+    pub(crate) live_n3: Tensor,
+    pub(crate) clean_lanes: Vec<bool>,
+}
+
+/// On-device scalar loss tensors produced before host readback so multi-step BPTT unrolls and
+/// gradient accumulation windows can pay only ONE packed GPU→CPU transfer after `backward()`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct OmniLossTensors {
     pub(crate) total: Tensor,
+    pub(crate) known_finite: bool,
     pub(crate) flow: Option<Tensor>,
     pub(crate) perceptual: Option<Tensor>,
     pub(crate) det: Option<Tensor>,
@@ -122,7 +140,7 @@ pub(crate) struct OmniLossTensors {
 #[cfg(target_arch = "wasm32")]
 pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result<()> {
     if !device.is_cpu() {
-        return Err(crate::error::OmniError::Invalid(format!(
+        return Err(OmniError::Invalid(format!(
             "OmniObjective::{fn_name}: synchronous GPU scalar readback is unsupported on wasm32 WebGPU"
         )));
     }
@@ -130,12 +148,10 @@ pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result
 }
 
 impl OmniLossTensors {
-    /// Pack and download `[total, flow, perceptual, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
-    /// in a single GPU→CPU transfer.
-    pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
-        #[cfg(target_arch = "wasm32")]
-        guard_wasm32_gpu_readback(device, "download_values")?;
-        let vals = with_autocast(false, || -> Result<Vec<f32>> {
+    /// Pack `[total, flow, perceptual, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
+    /// into a detached `[10]` `F32` tensor on `device` without triggering a host sync.
+    pub(crate) fn pack_10(&self, device: Device) -> Result<Tensor> {
+        with_autocast(false, || -> Result<Tensor> {
             let zero = || Tensor::zeros_with([1], DType::F32, device);
             let opt = |t: &Option<Tensor>| -> Result<Tensor> {
                 match t {
@@ -143,7 +159,7 @@ impl OmniLossTensors {
                     None => Ok(zero()?),
                 }
             };
-            let packed = Tensor::cat(
+            Ok(Tensor::cat(
                 &[
                     self.total.detach().reshape([1])?,
                     opt(&self.flow)?,
@@ -157,10 +173,12 @@ impl OmniLossTensors {
                     opt(&self.done)?,
                 ],
                 0,
-            )?;
-            Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
-        })?;
-        Ok(OmniLossValues {
+            )?)
+        })
+    }
+
+    fn values_from_array(vals: &[f32; 10]) -> OmniLossValues {
+        OmniLossValues {
             total: vals[0],
             flow: vals[1],
             perceptual: vals[2],
@@ -171,7 +189,34 @@ impl OmniLossTensors {
             shortcut: vals[7],
             reward: vals[8],
             done: vals[9],
-        })
+        }
+    }
+
+    /// Pack and download `[total, flow, perceptual, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
+    /// in a single GPU→CPU transfer.
+    pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(device, "download_values")?;
+        let vals = with_autocast(false, || -> Result<Vec<f32>> {
+            let packed = self.pack_10(device)?;
+            Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
+        })?;
+        Ok(Self::values_from_array(&vals.as_chunks::<10>().0[0]))
+    }
+
+    /// Download a batch of packed `[10]` loss tensors in ONE single GPU→CPU transfer.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn download_packed_many(packed: &[Tensor]) -> Result<Vec<OmniLossValues>> {
+        if packed.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(packed[0].device(), "download_packed_many")?;
+        let vals = with_autocast(false, || -> Result<Vec<f32>> {
+            let joined = if packed.len() == 1 { packed[0].clone() } else { Tensor::cat(packed, 0)? };
+            Ok(joined.to_device(Device::Cpu)?.to_vec::<f32>()?)
+        })?;
+        Ok(vals.as_chunks::<10>().0.iter().map(Self::values_from_array).collect())
     }
 
     pub(crate) fn into_omni_loss(self, device: Device) -> Result<OmniLoss> {

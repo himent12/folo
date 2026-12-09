@@ -54,6 +54,21 @@ pub fn corrupt_target_frames_with_boxes_in_space(
     pixel_space: bool,
     rng: &mut Rng,
 ) -> Result<(Tensor, bool)> {
+    let (out, mask) = corrupt_target_frames_with_boxes_in_space_mask(x1, boxes, prob, pixel_space, rng)?;
+    let any = mask.iter().any(|&c| c);
+    Ok((out, any))
+}
+
+/// Internal variant of [`corrupt_target_frames_with_boxes_in_space`] also returning the per-sample
+/// `corrupted_mask: Vec<bool>` (`true` iff sample `bi` was modified) so [`super::OmniObjective`]
+/// can reuse detached clean rows of the temporal vision forward pass as JEPA `target_neck`.
+pub(crate) fn corrupt_target_frames_with_boxes_in_space_mask(
+    x1: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    prob: f32,
+    pixel_space: bool,
+    rng: &mut Rng,
+) -> Result<(Tensor, Vec<bool>)> {
     let (b, _, h, w) = x1.dims4().map_err(|_| {
         OmniError::Invalid(format!("corrupt_target_frames: expected 4-D [B, C, H, W], got {:?}", x1.dims()))
     })?;
@@ -71,7 +86,7 @@ pub fn corrupt_target_frames_with_boxes_in_space(
         )));
     }
     if prob == 0.0 || b == 0 || h == 0 || w == 0 {
-        return Ok((x1.clone(), false));
+        return Ok((x1.clone(), vec![false; b]));
     }
     corrupt_frames_inner(x1, boxes, prob, None, pixel_space, rng)
 }
@@ -89,6 +104,18 @@ pub(super) fn corrupt_frames_selected_in_space(
     pixel_space: bool,
     rng: &mut Rng,
 ) -> Result<(Tensor, bool)> {
+    let (out, mask) = corrupt_frames_selected_in_space_mask(x1, boxes, selected, pixel_space, rng)?;
+    Ok((out, mask.iter().any(|&c| c)))
+}
+
+/// Mask-returning variant of [`corrupt_frames_selected_in_space`] returning `(corrupted, mask)`.
+pub(super) fn corrupt_frames_selected_in_space_mask(
+    x1: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    selected: &[bool],
+    pixel_space: bool,
+    rng: &mut Rng,
+) -> Result<(Tensor, Vec<bool>)> {
     let (b, _, h, w) = x1.dims4().map_err(|_| {
         OmniError::Invalid(format!("corrupt_target_frames: expected 4-D [B, C, H, W], got {:?}", x1.dims()))
     })?;
@@ -107,7 +134,7 @@ pub(super) fn corrupt_frames_selected_in_space(
         )));
     }
     if b == 0 || h == 0 || w == 0 || !selected.iter().any(|&s| s) {
-        return Ok((x1.clone(), false));
+        return Ok((x1.clone(), vec![false; b]));
     }
     corrupt_frames_inner(x1, boxes, 1.0, Some(selected), pixel_space, rng)
 }
@@ -119,9 +146,10 @@ fn corrupt_frames_inner(
     selected: Option<&[bool]>,
     pixel_space: bool,
     rng: &mut Rng,
-) -> Result<(Tensor, bool)> {
+) -> Result<(Tensor, Vec<bool>)> {
     let (b, c, h, w) = x1.dims4()?;
 
+    let mut corrupted_mask = vec![false; b];
     let mut any_corrupted = false;
     let mut any_occ = false;
     let mut any_noise = false;
@@ -144,6 +172,7 @@ fn corrupt_frames_inner(
         if !take {
             continue;
         }
+        corrupted_mask[bi] = true;
         any_corrupted = true;
         // Weight occlusion highest (50%) since blackout recovery requires PredictiveFusionGate most
         // strongly, while keeping noise (25%) and low-light dimming (25%) well represented.
@@ -217,7 +246,7 @@ fn corrupt_frames_inner(
     }
 
     if !any_corrupted {
-        return Ok((x1.clone(), false));
+        return Ok((x1.clone(), corrupted_mask));
     }
 
     let device = x1.device();
@@ -274,7 +303,7 @@ fn corrupt_frames_inner(
         Ok(if orig_dt == DType::F32 { y } else { y.to_dtype(orig_dt)? })
     })?;
 
-    Ok((out, true))
+    Ok((out, corrupted_mask))
 }
 
 /// Corrupt the most recent frame (`c_last`) inside a local copy of `ctx` (`[B, C_z * L, H, W]`) on

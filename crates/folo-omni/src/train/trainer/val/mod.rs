@@ -1,6 +1,8 @@
-//! Validation (`val_psnr_1step`, `val_det_loss`, zero-extra-forward `val_map50`) and best-checkpoint
-//! fitness evaluation (`OmniBestMetric`) for pixel-space, vision-only, and latent-space
-//! [`super::OmniTrainer`] runs.
+//! Zero-clone, batched validation (`val_psnr_1step`, `val_det_loss`, zero-extra-forward
+//! `val_map50`) and best-checkpoint fitness evaluation (`OmniBestMetric`) for pixel-space,
+//! vision-only, and latent-space [`super::OmniTrainer`] runs.
+
+mod psnr_1step;
 
 use folo_api::OmniTrainMode;
 use folo_core::{Tensor, no_grad};
@@ -28,7 +30,7 @@ use crate::train::config::OmniBestMetric;
 const VAL_DET_MAX_FRAMES_PER_EPISODE: usize = 8;
 
 /// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[-1.0, 1.0]`.
-const U8_TO_NEG_ONE_ONE: [f32; 256] = {
+pub(super) const U8_TO_NEG_ONE_ONE: [f32; 256] = {
     let mut t = [0.0f32; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -50,6 +52,30 @@ const U8_TO_ZERO_ONE: [f32; 256] = {
     t[255] = 1.0;
     t
 };
+
+/// RAII guard temporarily placing a borrowed [`FoloOmniModel`] into `.eval()` mode and restoring
+/// `.train()` on drop (including early returns or errors), avoiding full GPU weight cloning on
+/// every validation epoch.
+pub(super) struct EvalModeGuard<'a> {
+    model: &'a FoloOmniModel,
+    was_training: bool,
+}
+
+impl<'a> EvalModeGuard<'a> {
+    pub(super) fn enter(model: &'a FoloOmniModel) -> Self {
+        let was_training = model.is_training();
+        model.eval();
+        Self { model, was_training }
+    }
+}
+
+impl Drop for EvalModeGuard<'_> {
+    fn drop(&mut self) {
+        if self.was_training {
+            self.model.train();
+        }
+    }
+}
 
 /// Scalar metrics returned by one validation pass, together with applicability flags distinguishing
 /// "metric genuinely inapplicable" from "expected metric diverged to non-finite / `None`".
@@ -194,30 +220,53 @@ fn add_head_to_evaluator(
     Ok(())
 }
 
+pub(super) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+    if [img.width, img.height] == target_size {
+        img
+    } else {
+        resize_frame(&img, target_size, ResizeMode::default())
+    }
+}
+
+pub(super) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut Vec<f32>) -> Result<()> {
+    let plane = (img.width as usize) * (img.height as usize);
+    if img.data.len() != plane * 3 {
+        return Err(OmniError::Invalid(format!(
+            "validation image buffer length {} does not match {}x{}x3",
+            img.data.len(),
+            img.width,
+            img.height
+        )));
+    }
+    let base = out.len();
+    out.resize(base + 3 * plane, 0.0);
+    let dst = &mut out[base..];
+    let (r, rest) = dst.split_at_mut(plane);
+    let (g, b) = rest.split_at_mut(plane);
+    for (idx, px) in img.data.as_chunks::<3>().0.iter().enumerate() {
+        r[idx] = lut[px[0] as usize];
+        g[idx] = lut[px[1] as usize];
+        b[idx] = lut[px[2] as usize];
+    }
+    Ok(())
+}
+
 impl OmniTrainer {
     pub(super) fn run_validation(&self) -> Result<ValMetrics> {
         match &self.source {
             TrainDataSource::World { val_ds: Some(vds), val_boxes, .. } => {
-                let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
-                eval_model.eval();
-                let eval_cfg = self.build_world_eval_cfg();
-                let mut engine = RolloutEngine::new(eval_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
-                let res = WorldEvaluator::evaluate_dataset(&mut engine, vds.as_ref(), &eval_cfg)?;
+                let eval_model = self.ema_model().unwrap_or(&self.model);
+                let _eval_guard = EvalModeGuard::enter(eval_model);
+                let val_psnr_1step = self.eval_world_val_psnr_1step(eval_model, vds.as_ref())?;
                 let expect_psnr = !vds.is_empty() && self.cfg.val_episodes > 0;
                 let (val_det_loss, val_map50, expect_det) = if self.cfg.mode == OmniTrainMode::Joint
                     && let Some(sidecar) = val_boxes.as_ref()
                 {
-                    self.eval_world_val_det_and_map50(engine.model(), None, vds.as_ref(), sidecar)?
+                    self.eval_world_val_det_and_map50(eval_model, None, vds.as_ref(), sidecar)?
                 } else {
                     (None, None, false)
                 };
-                Ok(ValMetrics {
-                    val_psnr_1step: res.report.psnr_1step,
-                    val_det_loss,
-                    val_map50,
-                    expect_psnr,
-                    expect_det,
-                })
+                Ok(ValMetrics { val_psnr_1step, val_det_loss, val_map50, expect_psnr, expect_det })
             }
             TrainDataSource::LatentWorld { val_ds: Some(vds), val_boxes, .. } => {
                 let Some(ref vae) = self.vae else {
@@ -261,8 +310,8 @@ impl OmniTrainer {
                 })
             }
             TrainDataSource::Vision { val_loader: Some(vloader), .. } => {
-                let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
-                eval_model.eval();
+                let eval_model = self.ema_model().unwrap_or(&self.model);
+                let _eval_guard = EvalModeGuard::enter(eval_model);
                 let mcfg = eval_model.config();
                 let nms = NmsConfig::val();
                 let mut evaluator = Evaluator::new(mcfg.num_classes);
@@ -281,7 +330,7 @@ impl OmniTrainer {
                     let imgs = vision_batch_to_neg_one_tensor(&batch, self.cfg.device)?;
                     let img_targets = targets_from_normalized(&batch.targets, b_n, pixel_h, pixel_w)?;
                     let (loss, head) = self.objective.compute_vision_only_targets_with_head(
-                        &eval_model,
+                        eval_model,
                         &imgs,
                         &img_targets,
                         0.5,
@@ -449,12 +498,7 @@ impl OmniTrainer {
             let mut planar = Vec::with_capacity(b_n * 3 * (target_w as usize) * (target_h as usize));
             let mut chunk_targets = Vec::with_capacity(b_n);
             for (ep, fi, tgt) in chunk {
-                let raw = vds.get_frame(*ep, *fi)?;
-                let img = if [raw.width, raw.height] == target_size {
-                    raw
-                } else {
-                    resize_frame(&raw, target_size, ResizeMode::default())
-                };
+                let img = fit_frame(vds.get_frame(*ep, *fi)?, target_size);
                 if vae.is_some() {
                     append_image_planar_lut(&img, &U8_TO_ZERO_ONE, &mut planar)?;
                 } else {
@@ -556,42 +600,22 @@ fn sample_val_frames_with_boxes(
     Ok(indices.into_iter().zip(targets).collect())
 }
 
-fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut Vec<f32>) -> Result<()> {
-    let plane = (img.width as usize) * (img.height as usize);
-    if img.data.len() != plane * 3 {
-        return Err(OmniError::Invalid(format!(
-            "validation image buffer length {} does not match {}x{}x3",
-            img.data.len(),
-            img.width,
-            img.height
-        )));
-    }
-    let base = out.len();
-    out.resize(base + 3 * plane, 0.0);
-    let dst = &mut out[base..];
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    for (idx, px) in img.data.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = lut[px[0] as usize];
-        g[idx] = lut[px[1] as usize];
-        b[idx] = lut[px[2] as usize];
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use folo_api::OmniTrainMode;
     use folo_core::rng::Rng;
     use folo_data::ImageMeta;
+    use folo_nn::Module;
     use folo_vision::boxes::Xyxy;
     use folo_vision::nms::Detection;
-    use folo_world::{WorldVae, WorldVaeConfig};
+    use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
 
     use super::{
-        ValMetrics, clip_detections_to_image, compute_epoch_fitness, sample_val_frame_indices,
+        EvalModeGuard, ValMetrics, clip_detections_to_image, compute_epoch_fitness, sample_val_frame_indices,
         val_det_chunk_size,
     };
+    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::model::FoloOmniModel;
     use crate::objective::OmniLossValues;
     use crate::train::config::OmniBestMetric;
 
@@ -751,5 +775,31 @@ mod tests {
         assert_eq!(hundred[0], 0);
         assert_eq!(*hundred.last().unwrap(), 99);
         assert!(hundred.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn eval_mode_guard_restores_previous_mode_on_drop() {
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            2,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        );
+        let model = FoloOmniModel::new(cfg, &mut Rng::seed(1)).unwrap();
+        model.train();
+        assert!(model.is_training());
+        {
+            let _g = EvalModeGuard::enter(&model);
+            assert!(!model.is_training());
+        }
+        assert!(model.is_training());
+
+        model.eval();
+        {
+            let _g = EvalModeGuard::enter(&model);
+            assert!(!model.is_training());
+        }
+        assert!(!model.is_training());
     }
 }

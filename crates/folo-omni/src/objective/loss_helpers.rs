@@ -6,16 +6,14 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
 use folo_vision::boxes::Xyxy;
-use folo_vision::loss::{
-    ImageTargets, LossConfig, assign_batch, detection_loss, dual_loss, loss_with_assignment,
-};
-use folo_vision::model::HeadMode;
-use folo_vision::model::v2::{HeadOutputV2, iou_quality_loss};
+use folo_vision::loss::ImageTargets;
+use folo_vision::model::v2::HeadOutputV2;
 use folo_world::WorldActionConfig;
 
 use crate::error::{OmniError, Result};
 use crate::model::{
-    FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, PerceptionPyramid,
+    FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts,
+    PerceptionPyramid,
 };
 
 /// Cast `t` to `target` dtype if it differs (zero-cost clone when matching).
@@ -75,11 +73,16 @@ pub(crate) fn frame_boxes_to_image_targets(
 /// Extract [`OmniPerceptionContext`] AND optionally the full [`HeadOutputV2`] for `c_last` in a
 /// single batched pass through `OmniPerceptionEncoder` + `OmniNeck` + `OmniDetectHead`, guaranteeing
 /// zero duplicate encoder/neck forward passes during joint training.
+///
+/// When `prev_n3_reuse` supplies `(live_prev_n3, can_reuse_lane)` from the preceding BPTT step
+/// (where `c_prev[bi] == c_last_{k-1}[bi]` on clean non-boundary lanes), skips re-encoding those
+/// `c_prev` rows altogether while preserving exact forward values and autograd gradients.
 pub(super) fn extract_perception_and_optional_head(
     model: &FoloOmniModel,
     context: &Tensor,
     need_det_head: bool,
     pixel_hw: [usize; 2],
+    prev_n3_reuse: Option<(&Tensor, &[bool])>,
 ) -> Result<(OmniPerceptionContext, Option<HeadOutputV2>)> {
     let cfg = model.config();
     let c_z = cfg.latent_channels;
@@ -88,18 +91,65 @@ pub(super) fn extract_perception_and_optional_head(
     let ctx_cast = match_dtype(context, model.weight_dtype())?;
 
     let (neck_last, delta_n3, scene_vec) = if l >= 2 {
-        let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
         let c_last = ctx_cast.narrow(1, c_z * (l - 1), c_z)?;
-        let pair = Tensor::cat(&[c_prev, c_last], 0)?;
-        let pyr_pair = model.encoder.forward(&pair)?;
-        let neck_pair = model.neck.forward(&pyr_pair)?;
-        let n3_prev = neck_pair.n3.narrow(0, 0, b)?;
-        let n3_last = neck_pair.n3.narrow(0, b, b)?;
-        let n4_last = neck_pair.n4.narrow(0, b, b)?;
-        let n5_last = neck_pair.n5.narrow(0, b, b)?;
-        let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
-        let delta_n3 = n3_last.sub(&n3_prev)?;
-        (OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, delta_n3, scene_vec)
+        let reuse_plan = prev_n3_reuse.and_then(|(prev_n3, mask)| {
+            (mask.len() == b).then(|| {
+                let dirty: Vec<u32> =
+                    mask.iter().enumerate().filter_map(|(bi, &ok)| (!ok).then_some(bi as u32)).collect();
+                (prev_n3, dirty)
+            })
+        });
+        match reuse_plan {
+            Some((prev_n3, dirty_idx)) if dirty_idx.is_empty() => {
+                let pyr_last = model.encoder.forward(&c_last)?;
+                let neck_last = model.neck.forward(&pyr_last)?;
+                let prev_c = match_dtype(prev_n3, neck_last.n3.dtype())?;
+                let delta_n3 = neck_last.n3.sub(&prev_c)?;
+                (neck_last, delta_n3, pyr_last.scene_vec)
+            }
+            Some((prev_n3, dirty_idx)) if dirty_idx.len() < b => {
+                let dev = context.device();
+                let k_dirty = dirty_idx.len();
+                let d_cpu = Tensor::from_slice(&dirty_idx, [k_dirty])?;
+                let d_idx = if dev.is_cpu() { d_cpu } else { d_cpu.to_device(dev)? };
+                let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
+                let c_prev_dirty =
+                    match_dtype(&index_select_batch_amp_safe(&c_prev, &d_idx)?, c_last.dtype())?;
+                let stacked = Tensor::cat(&[c_prev_dirty, c_last], 0)?;
+                let pyr_s = model.encoder.forward(&stacked)?;
+                let (neck_last, n3_dirty) =
+                    model.neck.forward_pair_offset_last_with_prev_n3(&pyr_s, k_dirty, b)?;
+                let scene_vec = pyr_s.scene_vec.narrow(0, k_dirty, b)?;
+
+                let mut merge: Vec<u32> = (0..b as u32).collect();
+                for (pos, &lane) in dirty_idx.iter().enumerate() {
+                    merge[lane as usize] = (b + pos) as u32;
+                }
+                let m_cpu = Tensor::from_slice(&merge, [b])?;
+                let m_idx = if dev.is_cpu() { m_cpu } else { m_cpu.to_device(dev)? };
+                let merged_n3_prev = if prev_n3.dtype() == DType::F16 || n3_dirty.dtype() == DType::F16 {
+                    let a = match_dtype(prev_n3, DType::F32)?;
+                    let c = match_dtype(&n3_dirty, DType::F32)?;
+                    let m = Tensor::cat(&[a, c], 0)?.index_select(0, &m_idx)?;
+                    match_dtype(&m, neck_last.n3.dtype())?
+                } else {
+                    let c = match_dtype(&n3_dirty, prev_n3.dtype())?;
+                    let m = Tensor::cat(&[prev_n3.clone(), c], 0)?.index_select(0, &m_idx)?;
+                    match_dtype(&m, neck_last.n3.dtype())?
+                };
+                let delta_n3 = neck_last.n3.sub(&merged_n3_prev)?;
+                (neck_last, delta_n3, scene_vec)
+            }
+            _ => {
+                let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
+                let pair = Tensor::cat(&[c_prev, c_last], 0)?;
+                let pyr_pair = model.encoder.forward(&pair)?;
+                let (neck_last, n3_prev) = model.neck.forward_pair_last_with_prev_n3(&pyr_pair, b)?;
+                let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
+                let delta_n3 = neck_last.n3.sub(&n3_prev)?;
+                (neck_last, delta_n3, scene_vec)
+            }
+        }
     } else {
         let pyr = model.encoder.forward(&ctx_cast)?;
         let neck = model.neck.forward(&pyr)?;
@@ -129,72 +179,6 @@ pub(super) fn extract_perception_and_optional_head(
         scene_vec,
     };
     Ok((ctx, head_opt))
-}
-
-/// Compute per-sample mean F32 detection loss (`(o2m_or_dual + iou_quality) / B`) from `head`.
-///
-/// Always runs in `F32` with autocast disabled for AMP invariance and handles empty-GT batches
-/// cleanly without producing `NaN`. When `head` is an eval-mode one-to-one output
-/// (`head.mode == HeadMode::O2o && head.o2o.is_none()`), scores `head.cls_raw` using the matching
-/// one-to-one assignment config (`loss_cfg.o2o_branch(true)`).
-pub(super) fn compute_head_detection_loss(
-    head: &HeadOutputV2,
-    targets: &[ImageTargets],
-    loss_cfg: &LossConfig,
-    iou_loss_weight: f32,
-    o2m_w: f32,
-) -> Result<Tensor> {
-    let b = targets.len();
-    if b == 0 {
-        return Err(OmniError::Invalid("compute_head_detection_loss: empty batch".into()));
-    }
-    let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
-    let primary_cfg =
-        if head.mode == HeadMode::O2o && head.o2o.is_none() { eff_cfg.o2o_branch(true) } else { eff_cfg };
-    with_autocast(false, || -> Result<Tensor> {
-        let box_f32 = match_dtype(&head.box_raw, DType::F32)?;
-        let cls_f32 = match_dtype(&head.cls_raw, DType::F32)?;
-        let want_iou = head.iou_raw.is_some() && iou_loss_weight > 0.0;
-
-        let (o2m, iou_t) = if want_iou {
-            let asg = assign_batch(&box_f32, &cls_f32, &head.anchors, targets, &primary_cfg)?;
-            if !asg.inputs_finite {
-                return Ok(Tensor::scalar(f32::NAN).to_device(cls_f32.device())?);
-            }
-            let o2m = loss_with_assignment(&box_f32, &cls_f32, &head.anchors, &asg, &primary_cfg)?;
-            let iou_raw_f32 = match_dtype(head.iou_raw.as_ref().expect("checked"), DType::F32)?;
-            let iou_l =
-                iou_quality_loss(&iou_raw_f32, &box_f32, &head.anchors, &asg, head.reg_max, iou_loss_weight)?;
-            (o2m, Some(iou_l))
-        } else {
-            let o2m = detection_loss(&box_f32, &cls_f32, &head.anchors, targets, &primary_cfg)?;
-            (o2m, None)
-        };
-
-        if !o2m.is_finite() {
-            return Ok(o2m.total);
-        }
-
-        let mut total = if let Some((o2o_box, o2o_cls)) = &head.o2o {
-            let o2o_cfg = eff_cfg.o2o_branch(true);
-            let o2o_box_f32 = match_dtype(o2o_box, DType::F32)?;
-            let o2o_cls_f32 = match_dtype(o2o_cls, DType::F32)?;
-            let o2o = detection_loss(&o2o_box_f32, &o2o_cls_f32, &head.anchors, targets, &o2o_cfg)?;
-            if !o2o.is_finite() {
-                return Ok(o2o.total);
-            }
-            dual_loss(&o2m, &o2o, o2m_w)?.total
-        } else {
-            o2m.total
-        };
-
-        if let Some(iou_l) = iou_t {
-            total = total.add(&iou_l)?;
-        }
-
-        // Convert batch-summed detection loss `B * mean` into batch-size-invariant per-sample mean.
-        Ok(if b > 1 { total.mul_scalar(1.0 / (b as f32))? } else { total })
-    })
 }
 
 /// Object-weighted zero-anchored smooth Charbonnier L1 loss:
@@ -385,15 +369,70 @@ pub(super) fn merge_future_pyramids(
     })
 }
 
+/// Assemble detached clean next-frame neck features (`target_neck`) for JEPA `future_feat` by
+/// reusing uncorrupted (`!corrupted_mask[bi]`) rows of `raw_corrupt_neck` (already computed during
+/// `TemporalOcclusionTraining` before `PredictiveFusionGate`) and running `no_grad` `encoder +
+/// neck` ONLY on the corrupted subset rows.
+pub(super) fn build_target_neck_reusing_clean_rows(
+    model: &FoloOmniModel,
+    x1_f32: &Tensor,
+    raw_corrupt_neck: &OmniNeckFeatures,
+    corrupted_mask: &[bool],
+) -> Result<OmniNeckFeatures> {
+    let _ng = no_grad();
+    let b = corrupted_mask.len();
+    let corr_idx: Vec<u32> =
+        corrupted_mask.iter().enumerate().filter_map(|(bi, &c)| c.then_some(bi as u32)).collect();
+    if corr_idx.is_empty() {
+        return Ok(OmniNeckFeatures {
+            n3: raw_corrupt_neck.n3.detach(),
+            n4: raw_corrupt_neck.n4.detach(),
+            n5: raw_corrupt_neck.n5.detach(),
+        });
+    }
+    if corr_idx.len() == b {
+        let x1_cast = match_dtype(x1_f32, model.weight_dtype())?;
+        let pyr_next = model.encoder.forward(&x1_cast)?;
+        return model.neck.forward(&pyr_next);
+    }
+
+    let dev = x1_f32.device();
+    let k = corr_idx.len();
+    let idx_cpu = Tensor::from_slice(&corr_idx, [k])?;
+    let idx_dev = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
+    let x1_sub = x1_f32.index_select(0, &idx_dev)?;
+    let x1_sub_cast = match_dtype(&x1_sub, model.weight_dtype())?;
+    let corr_pyr = model.encoder.forward(&x1_sub_cast)?;
+    let corr_neck = model.neck.forward(&corr_pyr)?;
+
+    let mut merge: Vec<u32> = (0..b as u32).collect();
+    for (pos, &lane) in corr_idx.iter().enumerate() {
+        merge[lane as usize] = (b + pos) as u32;
+    }
+    let merge_cpu = Tensor::from_slice(&merge, [b])?;
+    let merge_idx = if dev.is_cpu() { merge_cpu } else { merge_cpu.to_device(dev)? };
+
+    let merge_lvl = |raw_lvl: &Tensor, corr_lvl: &Tensor| -> Result<Tensor> {
+        let r_det = raw_lvl.detach();
+        let c_det = match_dtype(&corr_lvl.detach(), r_det.dtype())?;
+        Ok(Tensor::cat(&[r_det, c_det], 0)?.index_select(0, &merge_idx)?)
+    };
+    Ok(OmniNeckFeatures {
+        n3: merge_lvl(&raw_corrupt_neck.n3, &corr_neck.n3)?,
+        n4: merge_lvl(&raw_corrupt_neck.n4, &corr_neck.n4)?,
+        n5: merge_lvl(&raw_corrupt_neck.n5, &corr_neck.n5)?,
+    })
+}
+
 /// Compute a strictly causal high-`t` (`t > 0.5`) [`FuturePyramid`] on `high_t_idx` with ZERO
 /// ground-truth `x1` leakage by synthesizing `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()`
-/// from a `no_grad` `t = 0, z0 = 0` self-prediction (reusing `x1_hat_causal_full` from
-/// `TemporalOcclusionTraining` when already computed) and running only the dynamics encoder +
-/// bottleneck (`predict_future_pyramid_only`).
+/// from a `no_grad` `t = 0, z0 = 0` self-prediction (reusing `x1_hat_causal_hi` already sliced to
+/// `high_t_idx` from `TemporalOcclusionTraining` when available) and running only the dynamics
+/// encoder + bottleneck (`predict_future_pyramid_only`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_causal_high_t_future_pyramid(
     model: &FoloOmniModel,
-    x1_hat_causal_full: Option<&Tensor>,
+    x1_hat_causal_hi: Option<&Tensor>,
     z0: &Tensor,
     ctx_noisy: &Tensor,
     t_vals: &[f32],
@@ -433,15 +472,15 @@ pub(super) fn compute_causal_high_t_future_pyramid(
         (None, _) => None,
     };
 
-    let x1_hat_hi = if let Some(full) = x1_hat_causal_full {
-        pick(full)?.detach()
+    let x1_hat_hi = if let Some(hi) = x1_hat_causal_hi {
+        hi.detach()
     } else {
         let _ng = no_grad();
         let z0_det = Tensor::zeros_with(z0_hi.dims(), DType::F32, device)?;
         let t_zero = Tensor::zeros_with([k], DType::F32, device)?;
         let mem_hi_det = mem_hi.as_ref().map(Tensor::detach);
         let pctx_hi_det = pctx_hi.as_ref().map(detach_perception_ctx);
-        let prior_sub = model.predict_velocity_omni(
+        let prior_sub = model.predict_velocity_omni_opts(
             &z0_det,
             &ctx_hi,
             &t_zero,
@@ -449,7 +488,7 @@ pub(super) fn compute_causal_high_t_future_pyramid(
             &act_hi,
             mem_hi_det.as_ref(),
             pctx_hi_det.as_ref(),
-            false,
+            OmniVelocityOpts { emit_future: false, compute_reward_done: false },
         )?;
         with_autocast(false, || -> Result<Tensor> {
             let v_f32 = match_dtype(&prior_sub.velocity, DType::F32)?;
@@ -565,7 +604,8 @@ pub(super) fn compute_omni_shortcut_predictions(
         } else {
             None
         };
-        let out1 = teacher.predict_velocity_omni(
+        let no_aux = OmniVelocityOpts { emit_future: false, compute_reward_done: false };
+        let out1 = teacher.predict_velocity_omni_opts(
             &x_t_sc,
             &ctx_sc,
             &t_sc,
@@ -573,7 +613,7 @@ pub(super) fn compute_omni_shortcut_predictions(
             &act_sc,
             mem_sc_det.as_ref(),
             teacher_ctx.as_ref(),
-            false,
+            no_aux,
         )?;
         let (v1_f32, x_mid, t_mid) = with_autocast(false, || -> Result<(Tensor, Tensor, Tensor)> {
             let v1 = match_dtype(&out1.velocity, DType::F32)?;
@@ -581,7 +621,7 @@ pub(super) fn compute_omni_shortcut_predictions(
             let t_mid = t_sc.add_scalar(dt)?;
             Ok((v1, x_mid, t_mid))
         })?;
-        let out2 = teacher.predict_velocity_omni(
+        let out2 = teacher.predict_velocity_omni_opts(
             &x_mid,
             &ctx_sc,
             &t_mid,
@@ -589,7 +629,7 @@ pub(super) fn compute_omni_shortcut_predictions(
             &act_sc,
             mem_sc_det.as_ref(),
             teacher_ctx.as_ref(),
-            false,
+            no_aux,
         )?;
         with_autocast(false, || -> Result<Tensor> {
             let v2 = match_dtype(&out2.velocity, DType::F32)?;
@@ -599,7 +639,7 @@ pub(super) fn compute_omni_shortcut_predictions(
 
     let mem_sc = memory.map(&slice_b).transpose()?;
     let student_ctx_sc = cached_student_ctx.map(|c| slice_perception_ctx(c, k, batch)).transpose()?;
-    let sc_pred = student.predict_velocity_omni(
+    let sc_pred = student.predict_velocity_omni_opts(
         &x_t_sc,
         &ctx_sc,
         &t_sc,
@@ -607,7 +647,7 @@ pub(super) fn compute_omni_shortcut_predictions(
         &act_sc,
         mem_sc.as_ref(),
         student_ctx_sc.as_ref(),
-        false,
+        OmniVelocityOpts { emit_future: false, compute_reward_done: false },
     )?;
     Ok((sc_pred.velocity, v_target))
 }

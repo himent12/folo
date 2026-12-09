@@ -23,6 +23,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
+
 [dev-dependencies]
 folo-bench.workspace = true
 folo-test-support.workspace = true
@@ -30,6 +33,10 @@ image.workspace = true
 
 [[bench]]
 name = "omni_speed"
+harness = false
+
+[[bench]]
+name = "omni_train_speed"
 harness = false
 
 [[example]]

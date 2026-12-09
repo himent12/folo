@@ -6,6 +6,7 @@ pub mod detect_head;
 pub mod dynamics;
 pub mod encoder;
 pub(crate) mod fast_infer;
+mod latent;
 pub mod neck;
 pub mod ops;
 
@@ -18,9 +19,7 @@ use folo_nn::Module;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{
-    SpatialCodec, VelocityOutput, WorldModel, WorldModelConfig, WorldVae, image_to_neg_one_tensor,
-};
+use folo_world::{VelocityOutput, WorldModel, WorldModelConfig, image_to_neg_one_tensor};
 
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, omni_to_world_err};
@@ -30,8 +29,18 @@ pub use bridge::{FuturePyramid, FuturePyramidAdapter, ObjectPriorInjector, OmniP
 pub use detect_head::{OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniHeadLevel, OmniO2oLevel};
 pub use dynamics::{OmniDynamicsCore, OmniRewardDoneHead};
 pub use encoder::{OmniPerceptionEncoder, OmniSppf, PerceptionPyramid};
+pub use latent::LatentOmniModel;
 pub use neck::{OmniNeck, OmniNeckFeatures, PredictiveFusionGate, PredictiveFusionLevel};
 pub use ops::{ConvGnSilu, GnResBlock};
+
+/// Internal execution options for [`FoloOmniModel::predict_velocity_omni_opts`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OmniVelocityOpts {
+    /// Emit [`FuturePyramid`] via [`FuturePyramidAdapter`].
+    pub emit_future: bool,
+    /// Evaluate [`OmniRewardDoneHead`] (skip on calls that discard reward/done).
+    pub compute_reward_done: bool,
+}
 
 /// Output of one unified FOLO-Omni velocity evaluation ([`FoloOmniModel::predict_velocity_omni`]).
 #[derive(Debug, Clone)]
@@ -240,6 +249,27 @@ impl FoloOmniModel {
         self.forward_vision_inner(image_neg1_to_1, None, false)
     }
 
+    /// Internal temporal vision forward pass returning `(HeadOutputV2, raw_pre_gate_neck)` so
+    /// [`crate::OmniObjective`] can reuse detached uncorrupted rows of `raw_pre_gate_neck` as
+    /// clean JEPA `target_neck` features without re-running `encoder + neck`.
+    pub(crate) fn forward_vision_with_prior_raw_neck(
+        &self,
+        image_neg1_to_1: &Tensor,
+        prior: &FuturePyramid,
+    ) -> Result<(HeadOutputV2, OmniNeckFeatures)> {
+        let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
+        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
+        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
+        let neck_raw = self.neck.forward_from_inputs(&pyr)?;
+        drop(pyr);
+        let neck_fused = match &self.predictive_gate {
+            Some(gate) => gate.forward(&neck_raw, prior)?,
+            None => neck_raw.clone(),
+        };
+        let (head, _) = self.detect_head.forward_with_cls_maps_mode(&neck_fused, pixel_hw, false)?;
+        Ok((head, neck_raw))
+    }
+
     /// Temporal vision forward pass blending current neck features with a world-predicted
     /// [`FuturePyramid`] via [`PredictiveFusionGate`] (when enabled).
     ///
@@ -392,15 +422,11 @@ impl FoloOmniModel {
                 let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
                 let pair = Tensor::cat(&[c_prev, c_last], 0)?;
                 let pyr_pair = self.encoder.forward_neck_inputs(&pair)?;
-                let neck_pair = self.neck.forward_from_inputs(&pyr_pair)?;
+                let (neck_last, n3_prev) = self.neck.forward_pair_inputs_last_with_prev_n3(&pyr_pair, b)?;
                 let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
                 drop(pyr_pair);
-                let n3_prev = neck_pair.n3.narrow(0, 0, b)?;
-                let n3_last = neck_pair.n3.narrow(0, b, b)?;
-                let n4_last = neck_pair.n4.narrow(0, b, b)?;
-                let n5_last = neck_pair.n5.narrow(0, b, b)?;
-                let delta_n3 = n3_last.sub(&n3_prev)?;
-                (OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, delta_n3, scene_vec)
+                let delta_n3 = neck_last.n3.sub(&n3_prev)?;
+                (neck_last, delta_n3, scene_vec)
             }
         } else {
             let pyr = self.encoder.forward_neck_inputs(&ctx_cast)?;
@@ -451,6 +477,32 @@ impl FoloOmniModel {
         cached_ctx: Option<&OmniPerceptionContext>,
         emit_future: bool,
     ) -> Result<OmniVelocityOutput> {
+        self.predict_velocity_omni_opts(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            cached_ctx,
+            OmniVelocityOpts { emit_future, compute_reward_done: true },
+        )
+    }
+
+    /// Internal velocity-field evaluation with fine-grained [`OmniVelocityOpts`] (allowing callers
+    /// that discard reward/done outputs to skip [`OmniRewardDoneHead`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn predict_velocity_omni_opts(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        cached_ctx: Option<&OmniPerceptionContext>,
+        opts: OmniVelocityOpts,
+    ) -> Result<OmniVelocityOutput> {
         let owned_ctx;
         let (prior_spatial, prior_cond, obj_grounding) = match &self.object_prior {
             Some(injector) => {
@@ -462,12 +514,13 @@ impl FoloOmniModel {
                     }
                 };
                 let (sp, cd) = injector.forward(ctx)?;
-                (Some(sp), Some(cd), Some((&ctx.s3, &ctx.delta_n3)))
+                let grounding = opts.compute_reward_done.then_some((&ctx.s3, &ctx.delta_n3));
+                (Some(sp), Some(cd), grounding)
             }
             None => (None, None, None),
         };
 
-        let dyn_out = self.dynamics.forward(
+        let dyn_out = self.dynamics.forward_opts(
             x_t,
             context,
             t,
@@ -477,9 +530,10 @@ impl FoloOmniModel {
             prior_spatial.as_ref(),
             prior_cond.as_ref(),
             obj_grounding,
+            opts.compute_reward_done,
         )?;
 
-        let future_pyramid = if emit_future {
+        let future_pyramid = if opts.emit_future {
             Some(self.future_adapter.forward(&dyn_out.d3, &dyn_out.cond_eff)?)
         } else {
             None
@@ -492,6 +546,111 @@ impl FoloOmniModel {
             memory_out: dyn_out.memory_out,
             future_pyramid,
         })
+    }
+
+    /// Run `dynamics.forward_encoder_mid` ONCE for the full batch `B`, emit [`FuturePyramid`] for
+    /// all `B` rows, and run the UNet upsampling decoder (`up_levels` + `out_norm/film/conv`,
+    /// skipping [`OmniRewardDoneHead`]) ONLY on the `subset_idx` rows (`K <= B`).
+    ///
+    /// Designed for `no_grad` temporal causal prior + high-`t` calibration: avoids decoding the
+    /// UNet upsampling path on low-`t` rows while producing mathematically identical outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn predict_future_pyramid_and_subset_velocity(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        cached_ctx: Option<&OmniPerceptionContext>,
+        subset_idx: &[u32],
+    ) -> Result<(FuturePyramid, Tensor)> {
+        let b = x_t.dims4()?.0;
+        let k = subset_idx.len();
+        if k == 0 || k > b {
+            return Err(OmniError::Invalid(format!(
+                "predict_future_pyramid_and_subset_velocity: invalid subset len {k} for batch {b}"
+            )));
+        }
+
+        let owned_ctx;
+        let (prior_spatial, prior_cond) = match &self.object_prior {
+            Some(injector) => {
+                let ctx = match cached_ctx {
+                    Some(c) => c,
+                    None => {
+                        owned_ctx = self.extract_perception_context(context)?;
+                        &owned_ctx
+                    }
+                };
+                let (sp, cd) = injector.forward(ctx)?;
+                (Some(sp), Some(cd))
+            }
+            None => (None, None),
+        };
+
+        let enc = self.dynamics.forward_encoder_mid(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            prior_spatial.as_ref(),
+            prior_cond.as_ref(),
+            true,
+            true,
+        )?;
+        let fp = self.future_adapter.forward(&enc.d3, &enc.cond_eff)?;
+
+        let c_z = self.config.latent_channels;
+        let c_last_full = context.narrow(1, c_z * (self.config.context_len - 1), c_z)?;
+        let vel_sub = if k == b && subset_idx.iter().enumerate().all(|(i, &v)| v as usize == i) {
+            self.dynamics
+                .decode_velocity(
+                    &enc.d3,
+                    &enc.cond_eff,
+                    enc.skips,
+                    None,
+                    x_t,
+                    &c_last_full,
+                    t,
+                    tau,
+                    None,
+                    false,
+                )?
+                .0
+        } else {
+            let dev = x_t.device();
+            let idx_cpu = Tensor::from_slice(subset_idx, [k])?;
+            let idx_dev = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
+            let d3_sub = enc.d3.index_select(0, &idx_dev)?;
+            let cond_sub = enc.cond_eff.index_select(0, &idx_dev)?;
+            let mut skips_sub = Vec::with_capacity(enc.skips.len());
+            for sk in enc.skips {
+                skips_sub.push(sk.index_select(0, &idx_dev)?);
+            }
+            let x_t_sub = x_t.index_select(0, &idx_dev)?;
+            let c_last_sub = c_last_full.index_select(0, &idx_dev)?;
+            let t_sub = t.index_select(0, &idx_dev)?;
+            let tau_sub = tau.index_select(0, &idx_dev)?;
+            self.dynamics
+                .decode_velocity(
+                    &d3_sub,
+                    &cond_sub,
+                    skips_sub,
+                    None,
+                    &x_t_sub,
+                    &c_last_sub,
+                    &t_sub,
+                    &tau_sub,
+                    None,
+                    false,
+                )?
+                .0
+        };
+        Ok((fp, vel_sub))
     }
 
     /// Decoder-skipping [`FuturePyramid`] evaluation running only the dynamics encoder + bottleneck
@@ -653,182 +812,6 @@ impl WorldModel for FoloOmniModel {
             done_logits: out.done_logits,
             memory_out: out.memory_out,
         })
-    }
-}
-
-/// Latent-space unified Vision + World model pairing a latent-mode [`FoloOmniModel`]
-/// (`config.latent_space == true`) with an owned [`WorldVae`] [`SpatialCodec`].
-///
-/// Mirrors [`folo_world::LatentFlowWorldModel`]: registers both `omni` and `vae` as [`Module`]
-/// children and returns `&self.vae` from [`WorldModel::codec`].
-pub struct LatentOmniModel {
-    omni: FoloOmniModel,
-    vae: WorldVae,
-}
-
-impl LatentOmniModel {
-    /// Pair a validated latent-space [`FoloOmniModel`] with an owned compatible [`WorldVae`].
-    pub fn new(omni: FoloOmniModel, vae: WorldVae) -> Result<Self> {
-        let ocfg = omni.config();
-        let vcfg = vae.config();
-        if !ocfg.latent_space {
-            return Err(OmniError::Invalid(
-                "LatentOmniModel: FoloOmniModel config must have latent_space = true (use OmniModelConfig::with_latent)"
-                    .into(),
-            ));
-        }
-        if ocfg.latent_channels != vcfg.latent_channels {
-            return Err(OmniError::Invalid(format!(
-                "LatentOmniModel: FoloOmniModel latent_channels ({}) != WorldVae latent_channels ({})",
-                ocfg.latent_channels, vcfg.latent_channels
-            )));
-        }
-        let ds = vae.spatial_downsample();
-        if ocfg.latent_downsample != ds {
-            return Err(OmniError::Invalid(format!(
-                "LatentOmniModel: FoloOmniModel latent_downsample ({}) != WorldVae spatial_downsample ({ds})",
-                ocfg.latent_downsample
-            )));
-        }
-        let [w, h] = ocfg.image_size;
-        if !w.is_multiple_of(ds) || !h.is_multiple_of(ds) {
-            return Err(OmniError::Invalid(format!(
-                "LatentOmniModel: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
-            )));
-        }
-        let (lw, lh) = (w / ds, h / ds);
-        if lw < 32 || lh < 32 || !lw.is_multiple_of(32) || !lh.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "LatentOmniModel: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 32 and divisible by 32"
-            )));
-        }
-        if omni.device() != vae.device() {
-            return Err(OmniError::Invalid(format!(
-                "LatentOmniModel: FoloOmniModel device ({:?}) != WorldVae device ({:?})",
-                omni.device(),
-                vae.device()
-            )));
-        }
-        if omni.weight_dtype() != vae.weight_dtype() {
-            return Err(OmniError::Invalid(format!(
-                "LatentOmniModel: FoloOmniModel dtype ({}) != WorldVae dtype ({})",
-                omni.weight_dtype(),
-                vae.weight_dtype()
-            )));
-        }
-        Ok(Self { omni, vae })
-    }
-
-    /// Borrow the underlying latent-space [`FoloOmniModel`].
-    pub fn omni(&self) -> &FoloOmniModel {
-        &self.omni
-    }
-
-    /// Borrow the underlying [`WorldVae`] spatial codec.
-    pub fn vae(&self) -> &WorldVae {
-        &self.vae
-    }
-
-    /// Consume `self` and return `(omni, vae)`.
-    pub fn into_parts(self) -> (FoloOmniModel, WorldVae) {
-        (self.omni, self.vae)
-    }
-
-    fn detect_image_inner(
-        &self,
-        image: &Image,
-        prior: Option<&FuturePyramid>,
-        nms: &NmsConfig,
-        iou_alpha: f32,
-    ) -> Result<Vec<Detection>> {
-        #[cfg(target_arch = "wasm32")]
-        if !self.omni.device().is_cpu() {
-            return Err(OmniError::Invalid(
-                "LatentOmniModel::detect_image: synchronous GPU readback is unsupported on wasm32 WebGPU; encode via vae(), call omni().forward_vision (or forward_vision_with_prior), and download asynchronously"
-                    .into(),
-            ));
-        }
-        let _g = no_grad();
-        let neg1 = image_to_neg_one_tensor(image, self.omni.device(), self.omni.weight_dtype())?;
-        let unit = neg1.add_scalar(1.0)?.mul_scalar(0.5)?;
-        let z = self.vae.encode(&unit)?;
-        let (head, _, _) = self.omni.forward_vision_inner(&z, prior, true)?;
-        let mut batch = head.detections(nms, iou_alpha)?;
-        Ok(batch.pop().unwrap_or_default())
-    }
-
-    /// Encode an RGB [`Image`] into VAE latent space and run single-frame detection using inference
-    /// head semantics (`o2o_head` honored even before `.eval()`).
-    ///
-    /// On `wasm32-unknown-unknown`, GPU (WebGPU) models return [`OmniError::Invalid`] because
-    /// synchronous readback is unsupported; encode via [`Self::vae`], run
-    /// `self.omni().forward_vision(&z)`, and download asynchronously instead.
-    pub fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
-        self.detect_image_inner(image, None, nms, iou_alpha)
-    }
-
-    /// Encode an RGB [`Image`] into VAE latent space and run detection fused with a world-predicted
-    /// [`FuturePyramid`] via [`PredictiveFusionGate`] (when enabled), always using inference head
-    /// semantics (`o2o_head` honored even before `.eval()`).
-    ///
-    /// On `wasm32-unknown-unknown`, GPU (WebGPU) models return [`OmniError::Invalid`] because
-    /// synchronous readback is unsupported.
-    pub fn detect_image_with_prior(
-        &self,
-        image: &Image,
-        prior: &FuturePyramid,
-        nms: &NmsConfig,
-        iou_alpha: f32,
-    ) -> Result<Vec<Detection>> {
-        self.detect_image_inner(image, Some(prior), nms, iou_alpha)
-    }
-}
-
-impl Module for LatentOmniModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("omni", &self.omni);
-        f("vae", &self.vae);
-    }
-}
-
-impl WorldModel for LatentOmniModel {
-    fn config(&self) -> &WorldModelConfig {
-        &self.omni.world_config
-    }
-
-    fn codec(&self) -> &dyn SpatialCodec {
-        &self.vae
-    }
-
-    fn supports_action_history(&self) -> bool {
-        self.omni.supports_action_history()
-    }
-
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        self.omni.memory_shape(batch, latent_hw)
-    }
-
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> folo_world::Result<VelocityOutput> {
-        self.omni.predict_velocity(x_t, context, t, tau, action)
-    }
-
-    fn predict_velocity_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> folo_world::Result<VelocityOutput> {
-        self.omni.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
     }
 }
 

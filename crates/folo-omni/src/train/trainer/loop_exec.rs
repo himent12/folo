@@ -13,7 +13,10 @@ use folo_vision::loss::o2m_weight;
 use super::super::checkpoint::{BEST_STAGING_FILENAME, hash_file_128};
 use super::super::config::{OmniEpochReport, OmniTrainSummary};
 use super::super::latent::OmniLatentEpochIter;
-use super::step::{RestoreGrad, accumulate_loss_sums, average_loss_sums, snapshot_model_cpu};
+use super::step::{
+    PendingMicrobatchLoss, RestoreGrad, accumulate_loss_sums, average_loss_sums, flush_pending_window,
+    resolve_single_pending, snapshot_model_cpu,
+};
 use super::val::{ValMetrics, compute_epoch_fitness};
 use super::{BestWeights, OmniTrainer, TrainDataSource};
 use crate::error::{OmniError, Result};
@@ -95,7 +98,7 @@ impl OmniTrainer {
         let aux_scale = (window_samples.max(1) as f32) * self.cfg.aux_vision_weight;
         let res = self.forward_backward_vision_microbatch(&pending.batch, aux_scale, o2m_w);
         self.aux_vision.as_mut().expect("checked").put_back_pending(pending);
-        let (aux_bl, aux_finite) = res?;
+        let (aux_bl, aux_finite) = resolve_single_pending(res?)?;
         if aux_finite {
             let weighted_aux = OmniLossValues {
                 total: aux_bl.det * self.cfg.aux_vision_weight,
@@ -140,9 +143,10 @@ impl OmniTrainer {
         let mut finite_samples = 0u64;
         let mut win_sums = [0.0f64; 10];
         let mut win_finite_samples = 0u64;
+        let mut pending_window: Vec<(PendingMicrobatchLoss, usize)> =
+            Vec::with_capacity(self.cfg.grad_accum_steps.min(batches_per_epoch));
         let mut accum_in_window = 0usize;
         let mut window_samples = 0usize;
-        let mut window_finite = true;
         let mut steps_taken = 0u64;
         let mut steps_skipped = 0u64;
         let mut last_step_loss = OmniLossValues::default();
@@ -178,6 +182,7 @@ impl OmniTrainer {
             ActiveEpochIter::World { iter, prefix_offset, has_rewards, has_dones } => {
                 for (batch_idx, batch_res) in iter.enumerate() {
                     if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        pending_window.clear();
                         self.acc.zero();
                         stopped = true;
                         finished_epoch = false;
@@ -188,7 +193,7 @@ impl OmniTrainer {
                     if b_n == 0 {
                         continue;
                     }
-                    let (bl, mb_finite) = self.forward_backward_world_microbatch(
+                    let pending = self.forward_backward_world_microbatch(
                         &batch,
                         b_n as f32,
                         prefix_offset,
@@ -197,27 +202,27 @@ impl OmniTrainer {
                         has_dones,
                         o2m_w,
                     )?;
-                    if mb_finite {
-                        accumulate_loss_sums(&mut sums, &bl, b_n as f64);
-                        finite_samples += b_n as u64;
-                        accumulate_loss_sums(&mut win_sums, &bl, b_n as f64);
-                        win_finite_samples += b_n as u64;
-                    }
+                    pending_window.push((pending, b_n));
                     epoch_samples += b_n as u64;
                     window_samples += b_n;
-                    window_finite &= mb_finite;
                     accum_in_window += 1;
 
                     let is_last = batch_idx + 1 == batches_per_epoch;
                     if accum_in_window >= self.cfg.grad_accum_steps || is_last {
-                        let (wf, aux_ran) = self.maybe_accumulate_aux_vision(
+                        let world_finite = flush_pending_window(
+                            &mut pending_window,
+                            &mut sums,
+                            &mut finite_samples,
+                            &mut win_sums,
+                            &mut win_finite_samples,
+                        )?;
+                        let (window_finite, aux_ran) = self.maybe_accumulate_aux_vision(
                             window_samples,
-                            window_finite,
+                            world_finite,
                             o2m_w,
                             &mut sums,
                             &mut win_sums,
                         )?;
-                        window_finite = wf;
                         let applied = self.apply_optimizer_step(window_samples, window_finite)?;
                         if applied && let Some(ref mut aux) = self.aux_vision {
                             aux.commit_step(self.cfg.aux_vision_every, aux_ran);
@@ -231,7 +236,6 @@ impl OmniTrainer {
                         }
                         accum_in_window = 0;
                         window_samples = 0;
-                        window_finite = true;
                         win_sums = [0.0f64; 10];
                         win_finite_samples = 0;
                         if let Some(ref mut cb) = on_step {
@@ -249,6 +253,7 @@ impl OmniTrainer {
             ActiveEpochIter::Vision { iter } => {
                 for (batch_idx, batch_res) in iter.enumerate() {
                     if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        pending_window.clear();
                         self.acc.zero();
                         stopped = true;
                         finished_epoch = false;
@@ -259,21 +264,21 @@ impl OmniTrainer {
                     if b_n == 0 {
                         continue;
                     }
-                    let (bl, mb_finite) =
-                        self.forward_backward_vision_microbatch(&batch, b_n as f32, o2m_w)?;
-                    if mb_finite {
-                        accumulate_loss_sums(&mut sums, &bl, b_n as f64);
-                        finite_samples += b_n as u64;
-                        accumulate_loss_sums(&mut win_sums, &bl, b_n as f64);
-                        win_finite_samples += b_n as u64;
-                    }
+                    let pending = self.forward_backward_vision_microbatch(&batch, b_n as f32, o2m_w)?;
+                    pending_window.push((pending, b_n));
                     epoch_samples += b_n as u64;
                     window_samples += b_n;
-                    window_finite &= mb_finite;
                     accum_in_window += 1;
 
                     let is_last = batch_idx + 1 == batches_per_epoch;
                     if accum_in_window >= self.cfg.grad_accum_steps || is_last {
+                        let window_finite = flush_pending_window(
+                            &mut pending_window,
+                            &mut sums,
+                            &mut finite_samples,
+                            &mut win_sums,
+                            &mut win_finite_samples,
+                        )?;
                         let applied = self.apply_optimizer_step(window_samples, window_finite)?;
                         let step_loss =
                             average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
@@ -284,7 +289,6 @@ impl OmniTrainer {
                         }
                         accum_in_window = 0;
                         window_samples = 0;
-                        window_finite = true;
                         win_sums = [0.0f64; 10];
                         win_finite_samples = 0;
                         if let Some(ref mut cb) = on_step {
@@ -302,6 +306,13 @@ impl OmniTrainer {
         }
 
         if !stopped && accum_in_window > 0 {
+            let mut window_finite = flush_pending_window(
+                &mut pending_window,
+                &mut sums,
+                &mut finite_samples,
+                &mut win_sums,
+                &mut win_finite_samples,
+            )?;
             let mut aux_ran = false;
             if is_world {
                 let (wf, ran) = self.maybe_accumulate_aux_vision(
