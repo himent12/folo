@@ -26,6 +26,7 @@ thiserror.workspace = true
 [dev-dependencies]
 folo-bench.workspace = true
 folo-test-support.workspace = true
+image.workspace = true
 
 [[bench]]
 name = "omni_speed"
@@ -34,3 +35,7 @@ harness = false
 [[example]]
 name = "omni-arena"
 path = "../../examples/omni-arena/main.rs"
+
+[[example]]
+name = "omni-dashcam"
+path = "../../examples/omni-dashcam/main.rs"

@@ -909,6 +909,7 @@ dependencies = [
  "folo-test-support",
  "folo-vision",
  "folo-world",
+ "image",
  "serde",
  "serde_json",
  "thiserror",

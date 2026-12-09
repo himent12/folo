@@ -482,6 +482,7 @@ DFL box bias priors): [examples/omni-arena/README.md](../examples/omni-arena/REA
 
 - [crates/folo-omni/README.md](../crates/folo-omni/README.md): crate module map and test suites.
 - [examples/omni-arena/README.md](../examples/omni-arena/README.md): full 6-axis showdown flags and hill-climb table.
+- [examples/omni-dashcam/README.md](../examples/omni-dashcam/README.md): real-world urban dashcam perception, 2.0 s open-loop imagination, blackout recovery, TD(λ) RL+MPC, and live telemetry HUD video showcase.
 - [WORLD.md](WORLD.md): standalone Rectified Flow world models (`folo-world`), `WorldVae`, and `WorldValueHead`.
 - [VISION.md](VISION.md): standalone object detectors (`folo-vision`) and `HeadOutputV2`.
 - [FORMAT.md](FORMAT.md): `.folo` v1 container specification including `folo.task = "omni"`.
