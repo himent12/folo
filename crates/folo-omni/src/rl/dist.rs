@@ -19,6 +19,9 @@ const HALF_LN_TWO_PI: f32 = 0.918_938_5;
 /// `0.5 * (1 + ln(2 * pi))` for exact Gaussian differential entropy.
 const HALF_ONE_PLUS_LN_TWO_PI: f32 = 1.418_938_5;
 
+/// Smallest magnitude `|u|` where `f32::tanh(u)` saturates to `±1.0f32` (`0.5 * ln(2^26)`).
+const TANH_F32_SAT_U: f64 = 9.010_913_347_279_288;
+
 /// Differentiable Actor policy distribution emitted by [`super::OmniPolicyHead::forward_dist`].
 ///
 /// All distribution math executes in strict `F32` with autocast disabled so `F16` AMP training
@@ -177,8 +180,13 @@ impl OmniPolicyDist {
 
     /// Exact differentiable squashed tanh-Gaussian log-probability `[B]` given bounded environment
     /// actions `actions [B, D]` in `[low, high]`.
+    ///
+    /// Preserves full `f64` interior precision via `0.5 * ln((a - low) / (high - a))` without
+    /// premature interior clamping, handles exact endpoints `[low, high]` monotonically, and
+    /// rejects non-finite or out-of-range actions with [`OmniError::Invalid`].
     pub fn log_prob_continuous(&self, actions: &Tensor, action_space: &ActionSpace) -> Result<Tensor> {
         validate_action_space_bounds(action_space, "OmniPolicyDist::log_prob_continuous")?;
+        check_wasm_gpu_readback(actions.device(), "OmniPolicyDist::log_prob_continuous")?;
         let ActionSpace::Continuous { dim, low, high, .. } = action_space else {
             return Err(OmniError::Invalid(
                 "OmniPolicyDist::log_prob_continuous requires ActionSpace::Continuous".into(),
@@ -191,33 +199,19 @@ impl OmniPolicyDist {
                 actions.dims()
             )));
         }
+        let vals = {
+            let _ng = no_grad();
+            let a_f32 = match_dtype(&actions.detach(), DType::F32)?;
+            let a_cpu = if a_f32.device().is_cpu() { a_f32 } else { a_f32.to_device(Device::Cpu)? };
+            a_cpu.to_vec::<f32>()?
+        };
+        let raw_u_vec =
+            invert_continuous_actions_f64(&vals, *dim, low, high, "OmniPolicyDist::log_prob_continuous")?;
         let dev = self.device();
-        let mid_vec: Vec<f32> =
-            (0..*dim).map(|i| (0.5 * (f64::from(low[i]) + f64::from(high[i]))) as f32).collect();
-        let inv_span_vec: Vec<f32> = (0..*dim)
-            .map(|i| {
-                let half = 0.5 * (f64::from(high[i]) - f64::from(low[i]));
-                (1.0 / half) as f32
-            })
-            .collect();
-        if mid_vec.iter().any(|v| !v.is_finite()) || inv_span_vec.iter().any(|v| !v.is_finite()) {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::log_prob_continuous: non-finite affine scale from ActionSpace bounds".into(),
-            ));
-        }
-        let mut mid = Tensor::from_vec(mid_vec, [1, *dim])?;
-        let mut inv_span = Tensor::from_vec(inv_span_vec, [1, *dim])?;
+        let mut raw_u = Tensor::from_vec(raw_u_vec, [b, *dim])?;
         if !dev.is_cpu() {
-            mid = mid.to_device(dev)?;
-            inv_span = inv_span.to_device(dev)?;
+            raw_u = raw_u.to_device(dev)?;
         }
-        let raw_u = with_autocast(false, || -> Result<Tensor> {
-            let a = match_dtype(&actions.detach(), DType::F32)?;
-            let y = a.sub(&mid)?.mul(&inv_span)?.clamp(-0.999_999, 0.999_999)?;
-            let num = y.add_scalar(1.0)?;
-            let den = y.rsub_scalar(1.0)?;
-            Ok(num.div(&den)?.log()?.mul_scalar(0.5)?)
-        })?;
         self.log_prob_continuous_raw(&raw_u, action_space)
     }
 
@@ -261,7 +255,7 @@ impl OmniPolicyDist {
                 }
                 self.log_prob_discrete(&idx_t)
             }
-            (Self::Continuous { mean, .. }, ActionSpace::Continuous { dim, .. }) => {
+            (Self::Continuous { mean, .. }, ActionSpace::Continuous { dim, low, high, .. }) => {
                 let d = mean.dims()[1];
                 if *dim != d {
                     return Err(OmniError::Invalid(format!(
@@ -283,11 +277,13 @@ impl OmniPolicyDist {
                     }
                     flat.extend_from_slice(vals);
                 }
-                let mut act_t = Tensor::from_vec(flat, [b, d])?;
+                let raw_u_vec =
+                    invert_continuous_actions_f64(&flat, d, low, high, "OmniPolicyDist::log_prob_actions")?;
+                let mut raw_u = Tensor::from_vec(raw_u_vec, [b, d])?;
                 if !dev.is_cpu() {
-                    act_t = act_t.to_device(dev)?;
+                    raw_u = raw_u.to_device(dev)?;
                 }
-                self.log_prob_continuous(&act_t, action_space)
+                self.log_prob_continuous_raw(&raw_u, action_space)
             }
             _ => Err(OmniError::Invalid(
                 "OmniPolicyDist::log_prob_actions: policy distribution kind does not match ActionSpace"
@@ -494,6 +490,58 @@ impl OmniPolicyDist {
             }),
         }
     }
+}
+
+/// Invert bounded continuous environment actions `[B, D]` into exact pre-tanh `raw_u` in `f64`
+/// without premature interior clamping, rejecting non-finite or out-of-range values and mapping
+/// exact endpoints `[low, high]` monotonically beyond every interior `f32` value.
+fn invert_continuous_actions_f64(
+    vals: &[f32],
+    dim: usize,
+    low: &[f32],
+    high: &[f32],
+    caller: &str,
+) -> Result<Vec<f32>> {
+    let mut raw_u = Vec::with_capacity(vals.len());
+    for (idx, &a) in vals.iter().enumerate() {
+        let d = idx % dim;
+        let lo = low[d];
+        let hi = high[d];
+        if !a.is_finite() || a < lo || a > hi {
+            return Err(OmniError::Invalid(format!(
+                "{caller}: continuous action dim {d} value {a} is out of bounds [{lo}, {hi}]"
+            )));
+        }
+        let u_f64 = if a == lo {
+            let near = lo.next_up();
+            let interior_u = if near < hi {
+                0.5 * ((f64::from(near) - f64::from(lo)) / (f64::from(hi) - f64::from(near))).ln()
+            } else {
+                -TANH_F32_SAT_U
+            };
+            interior_u.min(-TANH_F32_SAT_U) - 0.5
+        } else if a == hi {
+            let near = hi.next_down();
+            let interior_u = if near > lo {
+                0.5 * ((f64::from(near) - f64::from(lo)) / (f64::from(hi) - f64::from(near))).ln()
+            } else {
+                TANH_F32_SAT_U
+            };
+            interior_u.max(TANH_F32_SAT_U) + 0.5
+        } else {
+            let num = f64::from(a) - f64::from(lo);
+            let den = f64::from(hi) - f64::from(a);
+            0.5 * (num / den).ln()
+        };
+        let u = u_f64 as f32;
+        if !u.is_finite() {
+            return Err(OmniError::Invalid(format!(
+                "{caller}: continuous action dim {d} value {a} produced non-finite pre-tanh inverse"
+            )));
+        }
+        raw_u.push(u);
+    }
+    Ok(raw_u)
 }
 
 /// Validate `ActionSpace` structural invariants and strictly positive finite continuous bounds,

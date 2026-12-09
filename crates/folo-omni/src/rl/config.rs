@@ -333,8 +333,9 @@ pub struct OmniRlTrainConfig {
     /// IoU score fusion exponent in `[0.0, 1.0]` for imagined detections.
     #[serde(default = "default_iou_alpha")]
     pub iou_alpha: f32,
-    /// Enable `F16` AMP + [`folo_nn::amp::GradScaler`] for Actor/Critic updates (two-hot & policy
-    /// distribution math always run in strict `F32`).
+    /// Enable `F16` AMP + [`folo_nn::amp::GradScaler`] for Critic ensemble trunk updates
+    /// (Actor sampling, Actor policy-gradient updates, and two-hot / policy distribution math
+    /// always run in strict `F32`).
     pub amp: bool,
     /// Deterministic master seed.
     pub seed: u64,

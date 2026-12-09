@@ -385,52 +385,61 @@ fn plan_beam_chunked<M: OmniModel>(
         let need_child_states = h + 1 < horizon;
         let gamma_h = discount.powf((h * repeat) as f64);
 
-        // Evaluate the Actor ONCE per step over ONLY the `beams.len()` unique parent states,
-        // reusing that distribution for both continuous policy hints and all `k` child `log_prob`s.
+        // Evaluate the Actor ONCE per unique surviving parent in `engine.batch_size()`-sized chunks
+        // so chunked BeamSearch never exceeds the rollout engine's perception batch budget, reusing
+        // each chunk's distribution for both continuous policy hints and all `k` child `log_prob`s.
         let need_policy_hints =
             actor_critic.is_some() && matches!(action_space, ActionSpace::Continuous { .. });
         let need_policy_prior = actor_critic.is_some() && prior_weight > 0.0;
-        let parent_dist = if let Some(ac) = actor_critic
-            && (need_policy_hints || need_policy_prior)
-        {
-            let _ng = no_grad();
-            let parent_states: Vec<&OmniRolloutState> = beams.iter().map(|b| &b.state).collect();
-            let feats = extract_rl_features_from_states(engine.omni_model(), &parent_states)?;
-            Some(ac.forward_actor(feats.as_tensor())?)
-        } else {
-            None
-        };
-
-        let policy_hints: Option<Vec<Action>> = if need_policy_hints && let Some(ref dist) = parent_dist {
-            let _ng = no_grad();
-            Some(dist.greedy_actions(action_space)?)
-        } else {
-            None
-        };
-
         let mut all_children: Vec<Vec<Action>> = Vec::with_capacity(beams.len());
-        let mut flat_children: Vec<Action> = Vec::with_capacity(beams.len() * k);
-        for (p_idx, beam) in beams.iter().enumerate() {
-            let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.get(h)) } else { None };
-            let policy_hint = policy_hints.as_ref().map(|v| &v[p_idx]);
-            let children = expand_actions(
-                action_space,
-                k,
-                config.planner.init_std,
-                nominal_hint.or(policy_hint),
-                beam.actions.last(),
-                rng,
-            );
-            branches_evaluated = branches_evaluated.saturating_add(children.len());
-            flat_children.extend(children.iter().cloned());
-            all_children.push(children);
-        }
+        let mut all_log_ps: Option<Vec<f64>> = need_policy_prior.then(|| Vec::with_capacity(beams.len() * k));
 
-        let all_log_ps: Option<Vec<f64>> = if need_policy_prior && let Some(ref dist) = parent_dist {
-            Some(evaluate_parent_child_log_probs(dist, k, &flat_children, action_space)?)
-        } else {
-            None
-        };
+        for (p_chunk_idx, beam_chunk) in beams.chunks(batch_size).enumerate() {
+            let p_base = p_chunk_idx * batch_size;
+            let chunk_dist = if let Some(ac) = actor_critic
+                && (need_policy_hints || need_policy_prior)
+            {
+                let _ng = no_grad();
+                let parent_states: Vec<&OmniRolloutState> = beam_chunk.iter().map(|b| &b.state).collect();
+                let feats = extract_rl_features_from_states(engine.omni_model(), &parent_states)?;
+                Some(ac.forward_actor(feats.as_tensor())?)
+            } else {
+                None
+            };
+
+            let policy_hints: Option<Vec<Action>> = if need_policy_hints && let Some(ref dist) = chunk_dist {
+                let _ng = no_grad();
+                Some(dist.greedy_actions(action_space)?)
+            } else {
+                None
+            };
+
+            let mut chunk_flat_children: Vec<Action> =
+                if need_policy_prior { Vec::with_capacity(beam_chunk.len() * k) } else { Vec::new() };
+            for (local_i, beam) in beam_chunk.iter().enumerate() {
+                let p_idx = p_base + local_i;
+                let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.get(h)) } else { None };
+                let policy_hint = policy_hints.as_ref().map(|v| &v[local_i]);
+                let children = expand_actions(
+                    action_space,
+                    k,
+                    config.planner.init_std,
+                    nominal_hint.or(policy_hint),
+                    beam.actions.last(),
+                    rng,
+                );
+                branches_evaluated = branches_evaluated.saturating_add(children.len());
+                if need_policy_prior {
+                    chunk_flat_children.extend(children.iter().cloned());
+                }
+                all_children.push(children);
+            }
+
+            if let (Some(out_lps), Some(dist)) = (all_log_ps.as_mut(), chunk_dist.as_ref()) {
+                let chunk_lps = evaluate_parent_child_log_probs(dist, k, &chunk_flat_children, action_space)?;
+                out_lps.extend(chunk_lps);
+            }
+        }
 
         for (p_idx, (beam, children)) in beams.iter().zip(all_children.iter()).enumerate() {
             let surv_w = if config.planner.survival_weighting { beam.surv } else { 1.0 };

@@ -79,14 +79,7 @@ impl OmniActorCriticMeta {
             )));
         }
         self.config.validate()?;
-        self.action_space.validate()?;
-        let space_cfg = WorldActionConfig::from_action_space(&self.action_space)?;
-        if space_cfg != self.config.action {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticMeta: action_space ({space_cfg:?}) does not match config.action ({:?})",
-                self.config.action
-            )));
-        }
+        validate_action_space_compat(&self.config.action, &self.action_space, "OmniActorCriticMeta")?;
         self.return_normalizer.validate()?;
         Ok(())
     }

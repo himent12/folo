@@ -83,6 +83,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             &action_space,
             "OmniRlTrainer::with_actor_critic",
         )?;
+        if &action_space != dataset.action_space() {
+            return Err(OmniError::Invalid(format!(
+                "OmniRlTrainer::with_actor_critic: supplied action_space ({action_space:?}) does not match dataset.action_space() ({:?})",
+                dataset.action_space()
+            )));
+        }
         if world_model.device() != train_cfg.device {
             world_model.to_device(train_cfg.device)?;
         }
