@@ -21,7 +21,9 @@ use super::trainer::{BestWeights, OmniTrainer, restore_model_from_cpu_snapshot, 
 use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
-use crate::io::{OMNI_TASK, OmniWeightsMeta, load_omni_weights, omni_task_kind, save_omni_weights};
+use crate::io::{
+    OMNI_TASK, OmniWeightsMeta, load_omni_weights_from_bytes, omni_task_kind, save_omni_weights,
+};
 use crate::model::FoloOmniModel;
 
 /// Filename used for the two-phase crash-safe staging write before promoting to `weights/best.folo`.
@@ -493,6 +495,7 @@ impl OmniTrainer {
             }
             self.restore_resumed_best_weights(ckpt_path.as_ref())?;
         } else {
+            self.best_from_val = false;
             self.best_weights = BestWeights::None;
         }
 
@@ -543,6 +546,22 @@ impl OmniTrainer {
     /// snapshot) matching `self.best.epoch > 0`.
     pub fn has_best_weights(&self) -> bool {
         self.best.epoch > 0 && !matches!(self.best_weights, BestWeights::None)
+    }
+
+    /// Path to `run_dir/weights/best.folo` if and only if verified best-epoch weights have already
+    /// been materialized there on disk (never returns a stale, unpromoted staging, or corrupt path).
+    pub fn materialized_best_path(&self) -> Option<&Path> {
+        let dir = self.run_dir.as_ref()?;
+        if self.best.epoch <= 0 {
+            return None;
+        }
+        match &self.best_weights {
+            BestWeights::DiskFile { path, is_staging: false } => {
+                let expected = dir.join("weights").join("best.folo");
+                same_existing_file(path, &expected).then_some(path.as_path())
+            }
+            _ => None,
+        }
     }
 
     /// Atomically publish any deferred pre-resume best weights (crash-recovery staging promotion,
@@ -642,13 +661,19 @@ impl OmniTrainer {
 
         if let Some((cand_path, is_staging, loaded_m, actual_hash)) = matched {
             self.best_hash = Some(actual_hash);
-            if self.run_dir.is_some() {
+            let same_output_dir = self
+                .run_dir
+                .as_ref()
+                .is_some_and(|dir| same_parent_dir(&cand_path, &dir.join("weights").join("best.folo")));
+            if same_output_dir {
                 self.best_weights = BestWeights::DiskFile { path: cand_path, is_staging };
             } else {
-                // `loaded_m` is already an owned freshly allocated CPU model; transfer its tensors
-                // directly without duplicating CPU RAM.
+                // Either `run_dir` is `None` or resuming into a DIFFERENT output directory: retain
+                // the already-loaded verified CPU tensors directly (zero duplicate allocation and
+                // immune to concurrent mutation of the source directory before materialization).
                 let tensors = loaded_m.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
-                self.best_weights = BestWeights::CpuSnapshot { tensors, persist_on_checkpoint: false };
+                self.best_weights =
+                    BestWeights::CpuSnapshot { tensors, persist_on_checkpoint: self.run_dir.is_some() };
             }
             return Ok(());
         }
@@ -677,6 +702,25 @@ impl OmniTrainer {
         let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
         save_omni_weights(path, m, &self.meta, None)
     }
+}
+
+/// Compute a deterministic 128-bit hex content digest over `bytes`.
+pub(super) fn hash_bytes_128(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ u64::from(b);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    for b in (bytes.len() as u64).to_le_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ u64::from(b);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    format!("{h1:016x}{h2:016x}")
 }
 
 /// Compute a deterministic 128-bit hex content digest over `path` by streaming in 64 KiB chunks.
@@ -711,19 +755,21 @@ pub(super) fn hash_file_128(path: &Path) -> Result<String> {
 
 fn validate_best_candidate(
     path: &Path,
-    expected_cfg: &crate::config::OmniModelConfig,
+    expected_cfg: &OmniModelConfig,
     expected_hash: Option<&str>,
 ) -> Option<(FoloOmniModel, String)> {
     if !path.is_file() {
         return None;
     }
-    let actual_hash = hash_file_128(path).ok()?;
+    // Read once so digest verification and model deserialization inspect the exact same bytes.
+    let bytes = std::fs::read(path).ok()?;
+    let actual_hash = hash_bytes_128(&bytes);
     if let Some(want) = expected_hash
         && actual_hash != want
     {
         return None;
     }
-    let (model, meta) = load_omni_weights(path).ok()?;
+    let (model, meta) = load_omni_weights_from_bytes(bytes).ok()?;
     if !meta.model.same_architecture(expected_cfg) {
         return None;
     }

@@ -657,3 +657,87 @@ fn joint_val_det_loss_handles_sparse_labels_background_eps_rect_o2o_and_sidecar_
     .expect("mismatched val_boxes class order must be rejected");
     assert!(err_cls.to_string().contains("class"), "unexpected error: {err_cls}");
 }
+
+#[test]
+fn rev2_o2o_vision_resume_with_val_disabled_clears_best_from_val_and_records_new_best() {
+    use folo_nn::io::{BestState, CheckpointParts, FileKind, FileMetadata, save_checkpoint_any};
+    use folo_omni::OmniWeightsMeta;
+    use folo_world::OdeSolver;
+
+    let ds_dir = TestDir::new("omni-rev2-o2o-ds");
+    let run_dir = TestDir::new("omni-rev2-o2o-run");
+    let (train_ds, val_ds, base_mcfg) = make_tiny_vision_ds(&ds_dir, 951);
+    let mcfg = base_mcfg.with_o2o_head(true);
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(952)).unwrap();
+
+    let cfg = OmniTrainConfig {
+        mode: OmniTrainMode::VisionOnly,
+        epochs: 2,
+        batch_size: 4,
+        lr0: 1e-3,
+        weight_decay: 0.0,
+        warmup_epochs: 0.0,
+        use_ema: false,
+        val_every: 1,
+        seed: 953,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
+    };
+
+    // Run epoch 1, then synthesize a rev-2 checkpoint (`folo.omni.objective_rev = "2"`,
+    // `folo.omni.best_from_val = "true"`) simulating a pre-PR VisionOnly O2O run.
+    let mut trainer =
+        OmniTrainer::new_vision(model, train_ds.clone(), Some(val_ds), cfg.clone(), None).unwrap();
+    let rep1 = trainer.train_epoch(0, None).unwrap().expect("epoch 1");
+    assert!(rep1.is_best);
+
+    let wdir = run_dir.path().join("weights");
+    std::fs::create_dir_all(&wdir).unwrap();
+    let ckpt_path = wdir.join("last.folo");
+    trainer.save_checkpoint(&ckpt_path, 1).unwrap();
+    // Rewrite checkpoint header with `folo.omni.objective_rev = "2"` by reading tensors/meta back
+    // and saving a rev-2 checkpoint directly via `save_checkpoint_any`.
+    let reopened = folo_nn::io::FoloFile::open(&ckpt_path).unwrap();
+    let opt = cfg.build_optimizer(trainer.model()).unwrap();
+    let sched = cfg.build_schedule(trainer.batches_per_epoch().max(1) as u64).unwrap();
+    let mut opt = opt;
+    let resumed_raw = reopened.resume(trainer.model(), opt.as_mut(), None).unwrap();
+    let meta = OmniWeightsMeta::new(mcfg, OdeSolver::Euler, 4, None).unwrap();
+    let mut cm = meta.to_custom_metadata(FileKind::Checkpoint, None).unwrap();
+    cm.extra.insert("folo.omni.best_from_val".into(), "true".into());
+    cm.extra.insert("folo.omni.objective_rev".into(), "2".into());
+    let train_json = serde_json::to_value(&cfg).unwrap();
+    let rev2_parts = CheckpointParts {
+        model: trainer.model(),
+        ema: None,
+        optimizer: opt.as_ref(),
+        schedule: &resumed_raw.schedule,
+        rng: &resumed_raw.rng,
+        epoch: 1,
+        best: BestState { epoch: 1, fitness: Some(-0.5) },
+        train_config: &train_json,
+    };
+    let _ = sched;
+    save_checkpoint_any(&ckpt_path, &FileMetadata::from(cm), &rev2_parts).unwrap();
+    drop(trainer);
+
+    // Resume with `val_every = 0` (`--no-val`): rev-3 migration must reset BOTH `best` AND
+    // `best_from_val = false` so epoch 2 records `is_best = true` and publishes `best.folo`!
+    let mut no_val_cfg = cfg;
+    no_val_cfg.val_every = 0;
+    let mut resumed = OmniTrainer::resume_vision_with_config(
+        &ckpt_path,
+        no_val_cfg,
+        train_ds,
+        None,
+        Some(run_dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let sum = resumed.run(None, None).unwrap();
+    assert!(
+        sum.epoch_reports[0].is_best,
+        "epoch 2 after rev-2 O2O best reset with val_every=0 must record is_best = true"
+    );
+    assert_eq!(sum.best_epoch, Some(2));
+    assert!(resumed.materialized_best_path().is_some());
+}

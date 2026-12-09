@@ -25,12 +25,12 @@ use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
 use folo_vision::loss::o2m_weight;
 
-use super::checkpoint::{BEST_STAGING_FILENAME, hash_file_128};
+use super::checkpoint::{BEST_STAGING_FILENAME, hash_bytes_128, hash_file_128};
 use super::config::{
     OmniEpochReport, OmniTrainConfig, OmniTrainSummary, is_augment_active, validate_dataset_action_compat,
 };
 use crate::error::{OmniError, Result};
-use crate::io::{OmniWeightsMeta, load_omni_weights};
+use crate::io::{OmniWeightsMeta, load_omni_weights_from_bytes};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjective};
 use step::{accumulate_loss_sums, average_loss_sums, validate_dataset_classes};
@@ -413,6 +413,11 @@ impl OmniTrainer {
         self.start_epoch
     }
 
+    /// 1-based epoch number of the best recorded epoch, if any.
+    pub fn best_epoch(&self) -> Option<u32> {
+        (self.best.epoch > 0).then_some(self.best.epoch as u32)
+    }
+
     /// Number of training minibatches yielded per epoch.
     pub fn batches_per_epoch(&self) -> usize {
         self.source.batches_per_epoch()
@@ -435,7 +440,7 @@ impl OmniTrainer {
     ///   [`Self::train_epoch`]) or no pre-resume best weights artifact was recoverable, falls back
     ///   to an eval-mode copy of the EMA model (if enabled) or the live model.
     pub fn into_best_model(self) -> Result<FoloOmniModel> {
-        let Self { cfg, model, ema, optimizer, acc, best, best_weights, .. } = self;
+        let Self { cfg, model, ema, optimizer, acc, best, best_hash, best_weights, .. } = self;
 
         if best.epoch > 0 {
             match best_weights {
@@ -446,7 +451,19 @@ impl OmniTrainer {
                     let o2o_detach = src.detect_head.o2o_detach;
                     let expected_cfg = model.config().clone();
 
-                    let (mut best_model, meta) = load_omni_weights(&path)?;
+                    // Read bytes once, verify digest before decoding (zero TOCTOU between hash
+                    // check and weight load).
+                    let bytes = std::fs::read(&path)?;
+                    if let Some(ref want_hash) = best_hash {
+                        let got_hash = hash_bytes_128(&bytes);
+                        if got_hash != *want_hash {
+                            return Err(OmniError::Invalid(format!(
+                                "into_best_model: {} digest {got_hash} does not match expected {want_hash}",
+                                path.display()
+                            )));
+                        }
+                    }
+                    let (mut best_model, meta) = load_omni_weights_from_bytes(bytes)?;
                     if !meta.model.same_architecture(&expected_cfg) {
                         return Err(OmniError::Invalid(format!(
                             "into_best_model: best.folo architecture {:?} does not match trainer model {:?}",
@@ -760,6 +777,11 @@ impl OmniTrainer {
             std::fs::create_dir_all(&wdir)?;
             let last_path = wdir.join("last.folo");
             if is_best {
+                // Promote any crash-recovered `best.staging.folo` BEFORE reusing that staging path
+                // so a failure/crash during the new commit never loses the previous committed peak.
+                if matches!(self.best_weights, BestWeights::DiskFile { is_staging: true, .. }) {
+                    let _ = self.materialize_best_weights()?;
+                }
                 // Two-phase crash-safe commit:
                 // 1. Write new best weights atomically to `best.staging.folo` and hash its bytes
                 //    (leaving the previous `best.folo` untouched if a crash occurs before `last.folo`).
