@@ -20,7 +20,7 @@ use crate::error::{OmniError, Result};
 
 /// Serializable checkpoint state for interleaved auxiliary vision co-training
 /// (`folo.omni.aux_vision_state`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AuxVisionResumeState {
     /// True when the checkpoint was saved with an attached auxiliary vision dataset.
     pub used_aux_vision: bool,
@@ -31,6 +31,9 @@ pub(crate) struct AuxVisionResumeState {
     pub batches_drawn_in_epoch: usize,
     /// Committed world optimizer steps elapsed since the last committed auxiliary vision step.
     pub world_steps_since_aux: usize,
+    /// Optional YOLO augmentation config attached to the auxiliary vision loader (`None` when disabled).
+    #[serde(default)]
+    pub augment: Option<AugmentConfig>,
 }
 
 /// Peeked auxiliary vision batch held across forward/backward until `apply_optimizer_step` commits.
@@ -43,6 +46,7 @@ pub(super) struct PendingAuxBatch {
 /// Deterministic cycling static-image vision batch provider interleaved into world training steps.
 pub(super) struct AuxVisionState {
     loader: DataLoader,
+    augment: Option<AugmentConfig>,
     committed_epoch_cursor: u32,
     committed_batches_drawn: usize,
     iter_epoch: u32,
@@ -111,6 +115,7 @@ impl AuxVisionState {
         }
         Ok(Self {
             loader,
+            augment,
             committed_epoch_cursor: 0,
             committed_batches_drawn: 0,
             iter_epoch: 0,
@@ -184,12 +189,20 @@ impl AuxVisionState {
             epoch_cursor: self.committed_epoch_cursor,
             batches_drawn_in_epoch: self.committed_batches_drawn,
             world_steps_since_aux: self.world_steps_since_aux,
+            augment: self.augment,
         }
     }
 
-    /// Restore committed cursor and cadence state from a checkpoint, fast-forwarding the
-    /// deterministic [`DataLoader`] iterator to the exact saved batch offset.
+    /// Restore committed cursor and cadence state from a checkpoint, validating that the attached
+    /// augmentation config matches and fast-forwarding the deterministic [`DataLoader`] iterator to
+    /// the exact saved batch offset.
     pub(super) fn restore(&mut self, state: AuxVisionResumeState) -> Result<()> {
+        if self.augment != state.augment {
+            return Err(OmniError::Invalid(format!(
+                "cannot resume auxiliary vision dataset: augment config {:?} does not match checkpoint augment config {:?}",
+                self.augment, state.augment
+            )));
+        }
         self.committed_epoch_cursor = state.epoch_cursor;
         self.committed_batches_drawn = state.batches_drawn_in_epoch;
         self.iter_epoch = state.epoch_cursor;
@@ -299,6 +312,7 @@ mod tests {
                 epoch_cursor: 0,
                 batches_drawn_in_epoch: 0,
                 world_steps_since_aux: 1,
+                augment: None,
             }
         );
         assert!(aux.is_due(2), "skipped step must keep aux due on next valid update");
@@ -315,6 +329,7 @@ mod tests {
                 epoch_cursor: 0,
                 batches_drawn_in_epoch: 1,
                 world_steps_since_aux: 0,
+                augment: None,
             }
         );
 
@@ -332,6 +347,7 @@ mod tests {
                 epoch_cursor: 0,
                 batches_drawn_in_epoch: 2,
                 world_steps_since_aux: 0,
+                augment: None,
             }
         );
 
@@ -350,6 +366,7 @@ mod tests {
                 epoch_cursor: 0,
                 batches_drawn_in_epoch: 2,
                 world_steps_since_aux: 1,
+                augment: None,
             }
         );
 

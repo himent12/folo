@@ -94,11 +94,18 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
   - `"default_solver"` (`OdeSolver`), `"default_denoise_steps"` (`>= 1`, default `4`), and optional `"action_space"`
     (validated against `model.action`).
 - `folo.omni.best_from_val` *(checkpoint only)*: `"true"` or `"false"`, recording whether `folo.best.fitness` came from
-  validation (`val_psnr_1step` in `Joint`/`WorldSelfSupervised`, or `-val_det_loss` in `VisionOnly`) rather than
-  negative training loss (`crates/folo-omni/src/train/checkpoint.rs`).
+  validation (`val_psnr_1step`, `val_map50`, or `JointComposite` in `Joint`/`WorldSelfSupervised`, or `-val_det_loss` /
+  `val_map50` in `VisionOnly`) rather than negative training loss (`crates/folo-omni/src/train/checkpoint/mod.rs`).
 - `folo.omni.best_step` / `folo.omni.best_hash` *(checkpoint only, optional)*: optimizer step count at `folo.best.epoch`
   and 128-bit hex content digest of the paired `weights/best.folo` artifact, used during resume for two-phase crash
   recovery (`best.staging.folo` promotion), stale-artifact rejection, and exact-peak standalone recovery.
+- `folo.omni.vae_fingerprint` / `folo.omni.vae_latent_scale` *(latent checkpoint only)*: 64-bit FNV-1a hex fingerprint
+  and exact `latent_scale` of the frozen `WorldVae` paired with a latent-space training run, verified fail-fast on
+  `OmniTrainer::resume_latent` to reject mismatched VAEs or pixel-vs-latent cross-resumes.
+- `folo.omni.aux_vision_state` *(checkpoint only, optional)*: JSON object (`AuxVisionResumeState`) persisting
+  interleaved Vision + World co-training state (`used_aux_vision`, `epoch_cursor`, `batches_drawn_in_epoch`,
+  `world_steps_since_aux`, and `augment`), enforced on resume so reattaching the auxiliary dataset reproduces the exact
+  batch cursor, cadence, and augmentation configuration.
 - Loading validates six sentinel tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`,
   `detect_head.cls.p3.out.weight`, `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`,
   preferring `ema.*` when present) before allocating model weights. Because `FoloOmniModel` uses `GroupNorm` throughout

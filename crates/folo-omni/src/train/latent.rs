@@ -587,6 +587,12 @@ fn validate_latent_cache_compat(
             vae.config().latent_scale
         )));
     }
+    if cache.vae_dtype() != DType::F32 {
+        return Err(OmniError::Invalid(format!(
+            "LatentEpisodeCache was encoded with {:?} WorldVae weights, but OmniTrainer requires an F32-encoded cache so training, validation, and resume share identical latent coordinates (convert WorldVae to DType::F32 before building LatentEpisodeCache)",
+            cache.vae_dtype()
+        )));
+    }
     let vae_fp = vae_fingerprint(vae)?;
     if cache.vae_fingerprint() != vae_fp {
         return Err(OmniError::Invalid(
@@ -864,7 +870,12 @@ impl OmniTrainer {
                     .into(),
             ));
         }
-        // Fail fast on WorldVae config/scale/weights mismatch before pre-encoding `train_ds`.
+        // Fail fast on missing or mismatched WorldVae metadata before pre-encoding `train_ds`.
+        let Some(saved_fp) = saved_vae_fp else {
+            return Err(OmniError::Invalid(
+                "cannot resume_latent: checkpoint is missing folo.omni.vae_fingerprint metadata".into(),
+            ));
+        };
         if let Some(saved_scale) = saved_vae_scale
             && vae.config().latent_scale.to_bits() != saved_scale.to_bits()
         {
@@ -873,14 +884,12 @@ impl OmniTrainer {
                 vae.config().latent_scale
             )));
         }
-        if let Some(saved_fp) = saved_vae_fp {
-            let cur_fp = vae_fingerprint(&vae)?;
-            if cur_fp != saved_fp {
-                return Err(OmniError::Invalid(
-                    "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
-                        .into(),
-                ));
-            }
+        let cur_fp = vae_fingerprint(&vae)?;
+        if cur_fp != saved_fp {
+            return Err(OmniError::Invalid(
+                "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
+                    .into(),
+            ));
         }
         let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
         let train_space = train_ds.action_space().clone();

@@ -321,8 +321,10 @@ impl OmniTrainer {
     /// deterministic cycling batch from `ds`, computes `compute_vision_only_step_with_o2m` scaled
     /// by `cfg.aux_vision_weight`, and co-accumulates its gradients into shared
     /// `encoder + neck + detect_head` parameters cleanly alongside the world step. When called on
-    /// a resumed co-training checkpoint, automatically restores the saved auxiliary epoch cursor,
-    /// batch offset, and world-step cadence counter.
+    /// a resumed co-training checkpoint, validates that `augment` matches the checkpoint and
+    /// restores the saved auxiliary epoch cursor, batch offset, and world-step cadence counter;
+    /// callers must reattach the same dataset (same samples and sample order) for exact trajectory
+    /// continuity.
     pub fn with_aux_vision_dataset(
         mut self,
         ds: Arc<dyn Dataset>,

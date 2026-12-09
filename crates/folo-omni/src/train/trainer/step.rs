@@ -49,7 +49,11 @@ impl Drop for RestoreGrad {
 
 impl OmniTrainer {
     /// Run one standalone world microbatch + optimizer step directly (useful for tests/custom loops).
+    ///
+    /// Enforces auxiliary vision reattachment on resumed co-training checkpoints and honors the
+    /// configured `aux_vision_every` co-training cadence when an auxiliary vision dataset is attached.
     pub fn step_world_batch(&mut self, batch: &SequenceBatch) -> Result<OmniLossValues> {
+        self.ensure_aux_reattached()?;
         let _freeze_guard = (self.start_epoch < self.cfg.freeze_encoder_epochs)
             .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
         let n = batch.len().max(1);
@@ -63,7 +67,7 @@ impl OmniTrainer {
             }
         };
         let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
-        let (vals, finite) = self.forward_backward_world_microbatch(
+        let (mut vals, finite) = self.forward_backward_world_microbatch(
             batch,
             n as f32,
             0,
@@ -72,12 +76,29 @@ impl OmniTrainer {
             has_dones,
             o2m_w,
         )?;
-        self.apply_optimizer_step(n, finite)?;
+        let mut sums = [0.0f64; 10];
+        let mut win_sums = [0.0f64; 10];
+        if finite {
+            accumulate_loss_sums(&mut sums, &vals, n as f64);
+            accumulate_loss_sums(&mut win_sums, &vals, n as f64);
+        }
+        let (step_finite, aux_ran) =
+            self.maybe_accumulate_aux_vision(n, finite, o2m_w, &mut sums, &mut win_sums)?;
+        let applied = self.apply_optimizer_step(n, step_finite)?;
+        if applied && let Some(ref mut aux) = self.aux_vision {
+            aux.commit_step(self.cfg.aux_vision_every, aux_ran);
+        }
+        if aux_ran {
+            vals = average_loss_sums(&win_sums, if step_finite { n as u64 } else { 0 }, n as u64);
+        }
         Ok(vals)
     }
 
     /// Run one standalone static-image vision microbatch + optimizer step directly.
+    ///
+    /// Enforces auxiliary vision reattachment on resumed co-training checkpoints.
     pub fn step_vision_batch(&mut self, batch: &Batch) -> Result<OmniLossValues> {
+        self.ensure_aux_reattached()?;
         let _freeze_guard = (self.start_epoch < self.cfg.freeze_encoder_epochs)
             .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
         let n = batch.len().max(1);
@@ -201,23 +222,9 @@ impl OmniTrainer {
         o2m_w: f32,
     ) -> Result<(OmniLossValues, bool)> {
         let model_in = if let Some(ref vae) = self.vae {
-            let _ng = no_grad();
-            let imgs_01 = vision_batch_to_zero_one_tensor(batch, self.cfg.device)?;
-            let [b, _, h, w] = batch.shape;
+            let [_, _, h, w] = batch.shape;
             let max_enc = auto_latent_encode_batch(vae, [w as u32, h as u32]);
-            if b <= max_enc {
-                vae.encode(&imgs_01)?
-            } else {
-                let mut chunks = Vec::with_capacity(b.div_ceil(max_enc));
-                let mut start = 0usize;
-                while start < b {
-                    let len = (b - start).min(max_enc);
-                    let sub = imgs_01.narrow(0, start, len)?.contiguous()?;
-                    chunks.push(vae.encode(&sub)?);
-                    start += len;
-                }
-                Tensor::cat(&chunks, 0)?
-            }
+            encode_vision_batch_chunked(vae, batch, self.cfg.device, max_enc)?
         } else {
             vision_batch_to_neg_one_tensor(batch, self.cfg.device)?
         };
@@ -348,14 +355,53 @@ pub(super) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> R
     Ok(if device.is_cpu() { t } else { t.to_device(device)? })
 }
 
-fn vision_batch_to_zero_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
-    if batch.images.is_empty() {
+/// Slice a host RGB `[B, C, H, W]` `[0, 1]` float [`Batch`] into chunks of at most `max_enc`
+/// images on the host before uploading each chunk to `device` and encoding through frozen `vae`.
+///
+/// Slicing before upload guarantees that neither the raw RGB upload nor the VAE encoder stem
+/// exceeds the GPU per-binding storage buffer budget on large batches/resolutions.
+pub(super) fn encode_vision_batch_chunked(
+    vae: &folo_world::WorldVae,
+    batch: &Batch,
+    device: Device,
+    max_enc: usize,
+) -> Result<Tensor> {
+    let _ng = no_grad();
+    let max_enc = max_enc.max(1);
+    let [b, c, h, w] = batch.shape;
+    if b == 0 || batch.images.is_empty() {
         return Err(OmniError::Invalid(
-            "OmniTrainer auxiliary vision co-training requires float images (`u8_images = false`)".into(),
+            "OmniTrainer auxiliary vision co-training requires non-empty float images (`u8_images = false`)"
+                .into(),
         ));
     }
-    let t = Tensor::from_slice(&batch.images, batch.shape)?;
-    Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+    let frame_elems = c
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(w))
+        .ok_or_else(|| OmniError::Invalid("OmniTrainer auxiliary vision batch shape overflow".into()))?;
+    let expected = b
+        .checked_mul(frame_elems)
+        .ok_or_else(|| OmniError::Invalid("OmniTrainer auxiliary vision batch length overflow".into()))?;
+    if batch.images.len() != expected {
+        return Err(OmniError::Invalid(format!(
+            "OmniTrainer auxiliary vision batch has {} floats, expected {expected} for shape {:?}",
+            batch.images.len(),
+            batch.shape
+        )));
+    }
+    let mut chunks = Vec::with_capacity(b.div_ceil(max_enc));
+    let mut start = 0usize;
+    while start < b {
+        let len = (b - start).min(max_enc);
+        let slice = &batch.images[start * frame_elems..(start + len) * frame_elems];
+        let mut sub = Tensor::from_slice(slice, [len, c, h, w])?;
+        if !device.is_cpu() {
+            sub = sub.to_device(device)?;
+        }
+        chunks.push(vae.encode(&sub)?);
+        start += len;
+    }
+    if chunks.len() == 1 { Ok(chunks.pop().expect("non-empty")) } else { Ok(Tensor::cat(&chunks, 0)?) }
 }
 
 pub(crate) fn validate_dataset_classes(
@@ -422,5 +468,50 @@ pub(super) fn average_loss_sums(sums: &[f64; 10], finite_samples: u64, total_sam
         }
     } else {
         OmniLossValues::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::Device;
+    use folo_core::rng::Rng;
+    use folo_data::Batch;
+    use folo_nn::Module;
+    use folo_world::{WorldVae, WorldVaeConfig};
+
+    use super::encode_vision_batch_chunked;
+
+    #[test]
+    fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
+        let mut rng = Rng::seed(7301);
+        let vae =
+            WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut rng).unwrap();
+        vae.eval();
+
+        let (b, c, h, w) = (3usize, 3usize, 32usize, 32usize);
+        let images: Vec<f32> = (0..b * c * h * w).map(|i| ((i * 37) % 251) as f32 / 250.0).collect();
+        let batch = Batch {
+            images: images.clone(),
+            images_u8: Vec::new(),
+            shape: [b, c, h, w],
+            targets: Vec::new(),
+            meta: Vec::new(),
+        };
+
+        let full = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 8).unwrap();
+        let chunked = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 1).unwrap();
+        let chunked2 = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 2).unwrap();
+        assert_eq!(full.dims(), chunked.dims());
+        assert_eq!(full.dims(), chunked2.dims());
+        let fv = full.to_vec::<f32>().unwrap();
+        let cv = chunked.to_vec::<f32>().unwrap();
+        let c2v = chunked2.to_vec::<f32>().unwrap();
+        let max_diff_1 = fv.iter().zip(cv.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_diff_2 = fv.iter().zip(c2v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff_1 < 1e-5, "chunked max_enc=1 drifted by {max_diff_1}");
+        assert!(max_diff_2 < 1e-5, "chunked max_enc=2 drifted by {max_diff_2}");
+
+        let bad_batch = Batch { images: images[..10].to_vec(), ..batch };
+        assert!(encode_vision_batch_chunked(&vae, &bad_batch, Device::Cpu, 2).is_err());
     }
 }

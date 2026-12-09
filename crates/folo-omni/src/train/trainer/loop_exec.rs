@@ -78,7 +78,7 @@ impl OmniTrainer {
     /// permanently consuming the batch or advancing the cadence until `apply_optimizer_step` succeeds.
     ///
     /// Returns `(window_finite, aux_ran)`.
-    fn maybe_accumulate_aux_vision(
+    pub(super) fn maybe_accumulate_aux_vision(
         &mut self,
         window_samples: usize,
         window_finite: bool,

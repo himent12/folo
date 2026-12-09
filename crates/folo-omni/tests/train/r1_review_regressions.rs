@@ -16,7 +16,7 @@ use folo_core::{DType, Device, Tensor, autocast, no_grad};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::world::{
     FrameBox, FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
-    WorldBoxSidecar, WorldDataset,
+    WorldBoxSidecar, WorldDataset, WorldSynthConfig, open_world, write_world_synth,
 };
 use folo_data::{AugmentConfig, DataLoader, Dataset, ImageFormat, LoaderConfig, Split, open};
 use folo_nn::Module;
@@ -25,7 +25,7 @@ use folo_omni::{
     OmniTrainConfig, OmniTrainer, combine_object_and_motion_weight_map, jepa_future_feat_loss,
 };
 use folo_test_support::TestDir;
-use folo_world::WorldActionConfig;
+use folo_world::{LatentEpisodeCache, WorldActionConfig, WorldVae, WorldVaeConfig};
 
 use crate::{make_arena_world_ds, tiny_arena_model_cfg};
 
@@ -590,4 +590,210 @@ fn combine_weight_map_and_jepa_loss_edge_cases_overflow_and_f16_safety() {
         let g = grads.get(leaf).expect("grad").to_vec::<f32>().unwrap();
         assert!(g.iter().all(|v| v.is_finite()));
     }
+}
+
+#[test]
+fn f16_latent_cache_rejected_by_new_latent_from_cache() {
+    let Ok(ctx) = folo_gpu::GpuContext::shared() else {
+        eprintln!("note: skipping F16 latent cache test, no GPU adapter");
+        return;
+    };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        eprintln!("note: skipping F16 latent cache test on software adapter");
+        return;
+    }
+    if !ctx.caps().shader_f16 {
+        eprintln!("note: skipping F16 latent cache test, adapter lacks SHADER_F16");
+        return;
+    }
+    let Ok(gpu_dev) = folo_gpu::init() else {
+        return;
+    };
+
+    let dir = TestDir::new("omni-r2-f16-cache");
+    let synth_cfg = WorldSynthConfig {
+        environment: "arena".into(),
+        episodes: 2,
+        val_fraction: 0.0,
+        resolution: [128, 128],
+        max_steps: 5,
+        seed: 7101,
+        include_boxes: false,
+        ..WorldSynthConfig::default()
+    };
+    write_world_synth(&synth_cfg, dir.path()).unwrap();
+    let ds: Arc<dyn WorldDataset> = Arc::new(open_world(dir.path()).unwrap().train);
+
+    let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
+    let mut vae_f16 = WorldVae::new(vcfg.clone(), &mut Rng::seed(7102)).unwrap();
+    vae_f16.to_device(gpu_dev).unwrap();
+    vae_f16.to_dtype(DType::F16).unwrap();
+    let cache = Arc::new(LatentEpisodeCache::build(ds.as_ref(), &vae_f16, [128, 128], 2).unwrap());
+    assert_eq!(cache.vae_dtype(), DType::F16);
+
+    let mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [128, 128],
+        3,
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_latent(4, 4);
+    let tcfg = OmniTrainConfig {
+        mode: OmniTrainMode::WorldSelfSupervised,
+        epochs: 1,
+        batch_size: 2,
+        val_every: 0,
+        use_ema: false,
+        seed: 7103,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
+    };
+
+    // 1. Reject F16 cache paired with F16 VAE.
+    let m1 = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(7104)).unwrap();
+    let err_f16 = match OmniTrainer::new_latent_from_cache(
+        m1,
+        vae_f16,
+        cache.clone(),
+        None,
+        None,
+        tcfg.clone(),
+        None,
+    ) {
+        Ok(_) => panic!("F16-encoded LatentEpisodeCache must be rejected"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err_f16.contains("F32-encoded"), "unexpected error for F16 cache + F16 VAE: {err_f16}");
+
+    // 2. Reject F16 cache even when the same VAE is promoted back to F32 (fingerprints still match!).
+    let mut vae_promoted = WorldVae::new(vcfg, &mut Rng::seed(7102)).unwrap();
+    vae_promoted.to_dtype(DType::F16).unwrap();
+    vae_promoted.to_dtype(DType::F32).unwrap();
+    let m2 = FoloOmniModel::new(mcfg, &mut Rng::seed(7105)).unwrap();
+    let err_f32 = match OmniTrainer::new_latent_from_cache(m2, vae_promoted, cache, None, None, tcfg, None) {
+        Ok(_) => panic!("F16-encoded cache must be rejected even with promoted F32 VAE"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err_f32.contains("F32-encoded"), "unexpected error for F16 cache + promoted F32 VAE: {err_f32}");
+}
+
+#[test]
+fn standalone_steps_enforce_aux_reattach_augment_match_and_cadence() {
+    let wdir = TestDir::new("omni-r2-step-aux-world");
+    let vdir = TestDir::new("omni-r2-step-aux-vis");
+    let rdir = TestDir::new("omni-r2-step-aux-run");
+    let world_ds = make_arena_world_ds(&wdir, 2, 6, false, 7201);
+
+    let synth = SyntheticConfig { images: 4, imgsz: 32, seed: 7202, ..Default::default() };
+    write_yolo(&synth, vdir.path(), ImageFormat::Png).unwrap();
+    let loaded = open(vdir.path()).unwrap();
+    let vis_ds: Arc<dyn Dataset> = Arc::new(loaded.split(Split::Train).clone());
+
+    let mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        loaded.classes.len(),
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_class_names(loaded.classes.clone())
+    .with_reward_done(false);
+    let tcfg = OmniTrainConfig {
+        mode: OmniTrainMode::WorldSelfSupervised,
+        epochs: 2,
+        batch_size: 2,
+        lr0: 1e-3,
+        warmup_epochs: 0.0,
+        use_ema: false,
+        val_every: 0,
+        aux_vision_every: 2,
+        aux_vision_weight: 0.5,
+        seed: 7203,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
+    };
+
+    let saved_aug = Some(AugmentConfig { mosaic: 0.5, ..AugmentConfig::default() });
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(7204)).unwrap();
+    let mut trainer =
+        OmniTrainer::new_world(model, world_ds.clone(), None, tcfg.clone(), Some(rdir.path().to_path_buf()))
+            .unwrap()
+            .with_aux_vision_dataset(vis_ds.clone(), saved_aug)
+            .unwrap();
+    trainer.train_epoch(0, None).unwrap();
+    let ckpt_path = rdir.path().join("weights").join("last.folo");
+    trainer.save_checkpoint(&ckpt_path, 1).unwrap();
+
+    // Prepare a valid world batch and vision batch.
+    let w_loader = SequenceLoader::new(
+        world_ds.clone(),
+        SequenceLoaderConfig {
+            batch_size: 2,
+            context_len: mcfg.context_len,
+            rollout_len: 1,
+            size: [32, 32],
+            normalize: FrameNormalize::NegOneToOne,
+            shuffle: false,
+            seed: 7205,
+            start_padding: StartPadding::RepeatFirst,
+            sampling: WindowSampling::AllWindows,
+            workers: 0,
+            load_boxes: false,
+            ..SequenceLoaderConfig::default()
+        },
+    )
+    .unwrap();
+    let w_batch = w_loader.epoch(0).next().unwrap().unwrap();
+    let v_loader = DataLoader::new(
+        vis_ds.clone(),
+        LoaderConfig { batch_size: 2, imgsz: 32, workers: 0, augment: None, ..LoaderConfig::default() },
+    )
+    .unwrap();
+    let v_batch = v_loader.epoch(0).next().unwrap().unwrap();
+
+    // 1. Resumed co-trained trainer without reattachment must reject BOTH standalone step APIs.
+    let mut unattached = OmniTrainer::resume(&ckpt_path, world_ds.clone(), None, None).unwrap();
+    let before_bits = snapshot_param_bits(unattached.model());
+    assert!(
+        unattached.step_world_batch(&w_batch).is_err(),
+        "step_world_batch must reject resumed co-trained checkpoint until aux dataset is reattached"
+    );
+    assert!(
+        unattached.step_vision_batch(&v_batch).is_err(),
+        "step_vision_batch must reject resumed co-trained checkpoint until aux dataset is reattached"
+    );
+    assert_eq!(before_bits, snapshot_param_bits(unattached.model()));
+
+    // 2. Reattaching with mismatched `augment` (None vs Some(saved_aug)) must be rejected.
+    let mismatch_res = OmniTrainer::resume(&ckpt_path, world_ds.clone(), None, None)
+        .unwrap()
+        .with_aux_vision_dataset(vis_ds.clone(), None);
+    assert!(mismatch_res.is_err(), "with_aux_vision_dataset must reject mismatched augment config on resume");
+
+    // 3. Standalone `step_world_batch` honors `aux_vision_every = 2` cadence cleanly:
+    // step 1 matches a non-aux trainer bitwise; step 2 fires aux vision and diverges.
+    let m_aux = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(7206)).unwrap();
+    let m_plain = FoloOmniModel::new(mcfg, &mut Rng::seed(7206)).unwrap();
+    let mut t_aux = OmniTrainer::new_world(m_aux, world_ds.clone(), None, tcfg.clone(), None)
+        .unwrap()
+        .with_aux_vision_dataset(vis_ds, None)
+        .unwrap();
+    let mut t_plain = OmniTrainer::new_world(m_plain, world_ds, None, tcfg, None).unwrap();
+
+    t_aux.step_world_batch(&w_batch).unwrap();
+    t_plain.step_world_batch(&w_batch).unwrap();
+    assert_eq!(
+        snapshot_param_bits(t_aux.model()),
+        snapshot_param_bits(t_plain.model()),
+        "step 1 of aux_vision_every=2 must not run aux vision yet"
+    );
+
+    t_aux.step_world_batch(&w_batch).unwrap();
+    t_plain.step_world_batch(&w_batch).unwrap();
+    assert_ne!(
+        snapshot_param_bits(t_aux.model()),
+        snapshot_param_bits(t_plain.model()),
+        "step 2 of aux_vision_every=2 must co-accumulate an auxiliary vision batch"
+    );
 }
