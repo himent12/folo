@@ -3,6 +3,7 @@
 
 mod imagination_and_mpc;
 mod model_and_grad;
+mod regressions;
 mod returns_and_io;
 
 use std::sync::Arc;

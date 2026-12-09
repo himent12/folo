@@ -273,7 +273,7 @@ proposals (`policy_prior_fraction`, default `0.25` when an `OmniActorCritic` is 
 encoders:
 
 - **Shared perception & memory features (`OmniRlFeatures`):** pools
-  `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), scene_vec]` plus optional `[GAP(memory), GMP(memory)]`
+  `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]` plus optional `[GAP(memory), GMP(memory)]`
   directly from `OmniPerceptionContext`, `OmniRolloutState`, `BatchedOmniState`, or `FuturePyramid`.
 - **Actor & Ensemble Distributional Critics:** `OmniPolicyHead` (LayerNorm + SiLU MLP with small-gain output init,
   DreamerV3 `unimix` categorical or bounded tanh-Gaussian with exact Jacobian log-prob) paired with Twin/Ensemble

@@ -3,7 +3,7 @@
 //! - [`OmniActorCriticConfig`], [`OmniCriticAgg`], [`OmniActorCritic`], [`OmniPolicyHead`],
 //!   [`OmniPolicyDist`], [`OmniCriticNet`], [`OmniCriticEnsemble`]: compact Actor-Critic operating
 //!   directly on [`crate::FoloOmniModel`]'s shared perception pyramid (`[GAP(n3), GMP(n3), GAP(s3),
-//!   GMP(s3), GAP(|delta_n3|), scene_vec]` + optional `[GAP(memory), GMP(memory)]`).
+//!   GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]` + optional `[GAP(memory), GMP(memory)]`).
 //! - [`compute_imagination_lambda_returns`], [`compute_survival_weights`], [`ReturnNormalizer`]:
 //!   DreamerV3 survival-weighted TD(λ) returns and 5th/95th percentile return normalizer.
 //! - [`write_omni_actor_critic_to_bytes`] / [`load_omni_actor_critic_from_bytes`] (and native

@@ -11,7 +11,8 @@ use folo_world::{BatchedNoiseMode, PlanResult, PlannerConfig, WorldValueHead};
 
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
-use crate::rl::{OmniActorCritic, extract_rl_features_from_batched_state, extract_rl_features_from_state};
+use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
+use crate::rl::{OmniActorCritic, OmniPolicyDist};
 
 use super::OmniPlannerConfig;
 use super::objectives::ObjectAwareBranchScorer;
@@ -221,6 +222,31 @@ fn plan_beam_in_place<M: OmniModel>(
         let num_candidates = beams.len() * k;
         branches_evaluated = branches_evaluated.saturating_add(num_candidates);
 
+        // Evaluate the Actor ONCE per step over ONLY the `beams.len()` unique parent states
+        // BEFORE `select_branches` replicates them `k` times, then reuse that single distribution
+        // for both continuous policy hints and all `k` child `log_prob` scores.
+        let need_policy_hints =
+            actor_critic.is_some() && matches!(action_space, ActionSpace::Continuous { .. });
+        let need_policy_prior = actor_critic.is_some() && prior_weight > 0.0;
+        let parent_dist = if let Some(ac) = actor_critic
+            && (need_policy_hints || need_policy_prior)
+        {
+            let _ng = no_grad();
+            let parent_slots: Vec<usize> = beams.iter().map(|b| b.slot).collect();
+            let feats =
+                extract_rl_features_for_batched_slots(engine.omni_model(), engine.state(), &parent_slots)?;
+            Some(ac.forward_actor(feats.as_tensor())?)
+        } else {
+            None
+        };
+
+        let policy_hints: Option<Vec<Action>> = if need_policy_hints && let Some(ref dist) = parent_dist {
+            let _ng = no_grad();
+            Some(dist.greedy_actions(action_space)?)
+        } else {
+            None
+        };
+
         if h > 0 {
             gather_indices.clear();
             for beam in &beams {
@@ -234,23 +260,6 @@ fn plan_beam_in_place<M: OmniModel>(
             }
             engine.select_branches(&gather_indices)?;
         }
-
-        // Optional policy greedy hints (continuous) and log_pi bonuses for the expanded candidates.
-        let policy_hints: Option<Vec<Action>> = if let Some(ac) = actor_critic
-            && matches!(action_space, ActionSpace::Continuous { .. })
-        {
-            let _ng = no_grad();
-            let feats = extract_rl_features_from_batched_state(
-                engine.omni_model(),
-                engine.state(),
-                Some(num_candidates),
-            )?;
-            let dist = ac.forward_actor(feats.as_tensor())?;
-            let greedy = dist.greedy_actions(action_space)?;
-            Some((0..beams.len()).map(|p| greedy[p * k].clone()).collect())
-        } else {
-            None
-        };
 
         let mut cand_returns = Vec::with_capacity(num_candidates);
         let mut cand_priors = Vec::with_capacity(num_candidates);
@@ -278,13 +287,12 @@ fn plan_beam_in_place<M: OmniModel>(
             }
         }
 
-        if let Some(ac) = actor_critic
-            && prior_weight > 0.0
-        {
+        if need_policy_prior && let Some(ref dist) = parent_dist {
             let gamma_h = discount.powf((h * repeat) as f64);
-            let log_ps = evaluate_batched_log_probs(engine, ac, &cand_actions, num_candidates, action_space)?;
+            let log_ps = evaluate_parent_child_log_probs(dist, k, &cand_actions, action_space)?;
             for (slot, lp) in log_ps.into_iter().enumerate() {
-                cand_priors[slot] += gamma_h * prior_weight * lp;
+                let surv_w = if config.planner.survival_weighting { cand_survivals[slot] } else { 1.0 };
+                cand_priors[slot] += gamma_h * surv_w * prior_weight * lp;
             }
         }
 
@@ -377,42 +385,55 @@ fn plan_beam_chunked<M: OmniModel>(
         let need_child_states = h + 1 < horizon;
         let gamma_h = discount.powf((h * repeat) as f64);
 
+        // Evaluate the Actor ONCE per step over ONLY the `beams.len()` unique parent states,
+        // reusing that distribution for both continuous policy hints and all `k` child `log_prob`s.
+        let need_policy_hints =
+            actor_critic.is_some() && matches!(action_space, ActionSpace::Continuous { .. });
+        let need_policy_prior = actor_critic.is_some() && prior_weight > 0.0;
+        let parent_dist = if let Some(ac) = actor_critic
+            && (need_policy_hints || need_policy_prior)
+        {
+            let _ng = no_grad();
+            let parent_states: Vec<&OmniRolloutState> = beams.iter().map(|b| &b.state).collect();
+            let feats = extract_rl_features_from_states(engine.omni_model(), &parent_states)?;
+            Some(ac.forward_actor(feats.as_tensor())?)
+        } else {
+            None
+        };
+
+        let policy_hints: Option<Vec<Action>> = if need_policy_hints && let Some(ref dist) = parent_dist {
+            let _ng = no_grad();
+            Some(dist.greedy_actions(action_space)?)
+        } else {
+            None
+        };
+
+        let mut all_children: Vec<Vec<Action>> = Vec::with_capacity(beams.len());
+        let mut flat_children: Vec<Action> = Vec::with_capacity(beams.len() * k);
         for (p_idx, beam) in beams.iter().enumerate() {
             let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.get(h)) } else { None };
-            let policy_hint = if let Some(ac) = actor_critic
-                && matches!(action_space, ActionSpace::Continuous { .. })
-            {
-                let _ng = no_grad();
-                let feats = extract_rl_features_from_state(engine.omni_model(), &beam.state)?;
-                let dist = ac.forward_actor(feats.as_tensor())?;
-                dist.greedy_actions(action_space)?.pop()
-            } else {
-                None
-            };
+            let policy_hint = policy_hints.as_ref().map(|v| &v[p_idx]);
             let children = expand_actions(
                 action_space,
                 k,
                 config.planner.init_std,
-                nominal_hint.or(policy_hint.as_ref()),
+                nominal_hint.or(policy_hint),
                 beam.actions.last(),
                 rng,
             );
             branches_evaluated = branches_evaluated.saturating_add(children.len());
+            flat_children.extend(children.iter().cloned());
+            all_children.push(children);
+        }
 
-            let child_log_ps: Option<Vec<f64>> = if let Some(ac) = actor_critic
-                && prior_weight > 0.0
-            {
-                let _ng = no_grad();
-                let feats = extract_rl_features_from_state(engine.omni_model(), &beam.state)?;
-                let tiled_feats =
-                    feats.as_tensor().expand([children.len(), feats.feature_dim()])?.contiguous()?;
-                let dist = ac.forward_actor(&tiled_feats)?;
-                let lp = dist.log_prob_actions(&children, action_space)?;
-                let lp_cpu = if lp.device().is_cpu() { lp } else { lp.to_device(Device::Cpu)? };
-                Some(lp_cpu.to_vec::<f32>()?.into_iter().map(f64::from).collect())
-            } else {
-                None
-            };
+        let all_log_ps: Option<Vec<f64>> = if need_policy_prior && let Some(ref dist) = parent_dist {
+            Some(evaluate_parent_child_log_probs(dist, k, &flat_children, action_space)?)
+        } else {
+            None
+        };
+
+        for (p_idx, (beam, children)) in beams.iter().zip(all_children.iter()).enumerate() {
+            let surv_w = if config.planner.survival_weighting { beam.surv } else { 1.0 };
 
             for (chunk_idx, act_chunk) in children.chunks(batch_size).enumerate() {
                 let chunk_len = act_chunk.len();
@@ -462,9 +483,9 @@ fn plan_beam_chunked<M: OmniModel>(
                     cand_order_idx += 1;
                     let ret = rets[slot];
                     let prior_score = beam.prior_score
-                        + child_log_ps
-                            .as_ref()
-                            .map_or(0.0, |v| gamma_h * prior_weight * v[chunk_base + slot]);
+                        + all_log_ps.as_ref().map_or(0.0, |v| {
+                            gamma_h * surv_w * prior_weight * v[p_idx * k + chunk_base + slot]
+                        });
                     let rank_score = ret + prior_score;
                     let enters = top_beams.len() < config.planner.beam_width
                         || top_beams.last().is_some_and(|(w_idx, w_beam)| {
@@ -504,17 +525,15 @@ fn plan_beam_chunked<M: OmniModel>(
     finalize_beam(&best.actions, best.ret, best.surv, branches_evaluated, imagined_steps)
 }
 
-fn evaluate_batched_log_probs<M: OmniModel>(
-    engine: &BatchedOmniRolloutEngine<M>,
-    actor_critic: &OmniActorCritic,
+fn evaluate_parent_child_log_probs(
+    parent_dist: &OmniPolicyDist,
+    k: usize,
     actions: &[Action],
-    active: usize,
     action_space: &ActionSpace,
 ) -> Result<Vec<f64>> {
     let _ng = no_grad();
-    let feats = extract_rl_features_from_batched_state(engine.omni_model(), engine.state(), Some(active))?;
-    let dist = actor_critic.forward_actor(feats.as_tensor())?;
-    let lp = dist.log_prob_actions(actions, action_space)?;
+    let expanded = parent_dist.repeat_interleave(k)?;
+    let lp = expanded.log_prob_actions(actions, action_space)?;
     let lp_cpu = if lp.device().is_cpu() { lp } else { lp.to_device(Device::Cpu)? };
     Ok(lp_cpu.to_vec::<f32>()?.into_iter().map(f64::from).collect())
 }

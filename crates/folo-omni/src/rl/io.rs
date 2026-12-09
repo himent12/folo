@@ -6,8 +6,8 @@
 //! [`load_omni_actor_critic_from_bytes`] are 100% `wasm32-unknown-unknown`-clean; native file
 //! helpers are gated behind `#[cfg(not(target_arch = "wasm32"))]`.
 
-use folo_core::Device;
 use folo_core::rng::Rng;
+use folo_core::{DType, Device};
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
@@ -197,12 +197,34 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
     Ok(())
 }
 
+fn validate_model_tensors_finite(model: &OmniActorCritic) -> Result<()> {
+    for nt in model.named_tensors() {
+        if !nt.tensor.dtype().is_float() {
+            continue;
+        }
+        let t = if nt.tensor.dtype() == DType::F32 {
+            nt.tensor.clone()
+        } else {
+            nt.tensor.to_dtype(DType::F32)?
+        };
+        let vals = t.to_vec::<f32>()?;
+        if !vals.iter().all(|v| v.is_finite()) {
+            return Err(OmniError::Invalid(format!(
+                "omni-rl tensor `{}` contains non-finite value (NaN or Inf)",
+                nt.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn load_from_opened_file(file: &FoloFile, device: Device) -> Result<(OmniActorCritic, OmniActorCriticMeta)> {
     let meta = parse_meta_from_file(file)?;
     validate_header_shapes(file, &meta.config)?;
 
     let mut model = OmniActorCritic::new(meta.config.clone(), &mut Rng::seed(0))?;
     file.load_for_inference(&model)?;
+    validate_model_tensors_finite(&model)?;
     model.return_normalizer = meta.return_normalizer.clone();
     if !device.is_cpu() {
         model.to_device(device)?;

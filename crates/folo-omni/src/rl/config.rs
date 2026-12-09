@@ -136,12 +136,12 @@ impl OmniActorCriticConfig {
     /// Compute the exact compact RL state feature dimension extracted from a [`crate::FoloOmniModel`]
     /// configured with `model_cfg`:
     ///
-    /// `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), scene_vec]`
-    /// (`= 3 * neck_c3 + 2 * num_classes + 2 * enc_c5`)
+    /// `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]`
+    /// (`= 3 * neck_c3 + 2 * num_classes + 2 * neck_c5`)
     /// plus `[GAP(memory), GMP(memory)]` (`+ 2 * memory_channels`) when `memory_channels > 0`.
     pub const fn feature_dim_for_model(model_cfg: &OmniModelConfig) -> usize {
         let spec = model_cfg.scale.spec();
-        3 * spec.neck[0] + 2 * model_cfg.num_classes + 2 * spec.encoder[5] + 2 * model_cfg.memory_channels
+        3 * spec.neck[0] + 2 * model_cfg.num_classes + 2 * spec.neck[2] + 2 * model_cfg.memory_channels
     }
 
     /// Construct a default [`OmniActorCriticConfig`] whose `feature_dim` and `action` match

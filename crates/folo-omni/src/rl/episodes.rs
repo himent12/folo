@@ -3,16 +3,20 @@
 //!
 //! Native-only (`#[cfg(not(target_arch = "wasm32"))]`).
 
+use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::{Action, DoneFlag, ResizeMode, WorldDataset, resize_frame};
-use folo_world::{SpatialCodec, WorldActionConfig};
+use folo_vision::nms::NmsConfig;
+use folo_world::{SpatialCodec, WorldActionConfig, compute_lambda_returns};
 
 use crate::engine::OmniModel;
 use crate::error::{OmniError, Result};
 use crate::model::FoloOmniModel;
+use crate::planner::ObjectAwareBranchScorer;
 
 use super::features::extract_rl_features_from_ctx;
+use super::model::OmniActorCritic;
 
 /// One pre-encoded episode in model operating space (`[-1, 1]` pixels or VAE latents) with actions,
 /// optional rewards, termination flags, and optional pre-extracted RL state features.
@@ -132,14 +136,17 @@ impl OmniRlEpisode {
     }
 }
 
-/// Cached real-episode entry holding both the encoded [`OmniRlEpisode`] and its pre-extracted
-/// `[num_frames, feature_dim]` perception feature vectors on CPU for fast offline TD(λ) & BC updates.
+/// Cached real-episode entry holding both the encoded [`OmniRlEpisode`], its pre-extracted
+/// `[num_frames, feature_dim]` perception feature vectors on CPU, and optional per-transition
+/// `ObjectAwareBranchScorer`-aligned rewards for offline TD(λ) critic grounding & BC updates.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedRlEpisode {
     pub episode: OmniRlEpisode,
     /// Flat `[num_frames * feature_dim]` `f32` features extracted from the frozen perception encoder.
     pub features: Vec<f32>,
     pub feature_dim: usize,
+    /// Per-transition (`num_frames - 1`) offline rewards aligned to the active [`ObjectAwareBranchScorer`].
+    pub scored_rewards: Option<Vec<f32>>,
 }
 
 impl CachedRlEpisode {
@@ -300,6 +307,206 @@ pub(crate) fn extract_episode_features(
     debug_assert_eq!(out.len(), n * feature_dim);
     let _ = c_z;
     Ok(out)
+}
+
+/// Score every transition (`0..episode.num_frames - 1`) of a real [`OmniRlEpisode`] through the
+/// exact same [`ObjectAwareBranchScorer`] used during imagination rollouts so offline TD(λ) critic
+/// grounding matches imagination reward scales and object objectives identically.
+///
+/// Returns `Ok(None)` if `scorer.uses_neural_reward()` is `true` and `episode.rewards` is `None`.
+pub(crate) fn score_episode_rewards(
+    omni: &FoloOmniModel,
+    episode: &OmniRlEpisode,
+    scorer: &ObjectAwareBranchScorer,
+    nms: &NmsConfig,
+    iou_alpha: f32,
+    device: Device,
+) -> Result<Option<Vec<f32>>> {
+    let t_len = episode.num_frames - 1;
+    if scorer.uses_neural_reward() && episode.rewards.is_none() {
+        return Ok(None);
+    }
+    if !scorer.needs_detections() {
+        let zeros;
+        let raw: &[f32] = match &episode.rewards {
+            Some(r) => r.as_slice(),
+            None => {
+                zeros = vec![0.0f32; t_len];
+                &zeros
+            }
+        };
+        let scored_f64 = scorer.score_batch(None, [0, 0], raw)?;
+        return Ok(Some(checked_scores_to_f32(&scored_f64)?));
+    }
+
+    let _ng = no_grad();
+    let mcfg = omni.config();
+    let [c_z, hz, wz] = episode.frame_shape;
+    let img_hw = [mcfg.image_size[1], mcfg.image_size[0]];
+    let frame_elems = episode.frame_elems();
+    let chunk_bs = 32usize;
+    let zero_buf = vec![0.0f32; chunk_bs];
+    let mut scored = Vec::with_capacity(t_len);
+
+    with_autocast(false, || -> Result<()> {
+        let mut start = 0usize;
+        while start < t_len {
+            let end = (start + chunk_bs).min(t_len);
+            let chunk_len = end - start;
+            // Transition `t` ends in next-state frame `t + 1`.
+            let mut buf = Vec::with_capacity(chunk_len * frame_elems);
+            for t in start..end {
+                buf.extend_from_slice(episode.frame_slice(t + 1));
+            }
+            let mut x = Tensor::from_vec(buf, [chunk_len, c_z, hz, wz])?;
+            if omni.weight_dtype() != DType::F32 {
+                x = x.to_dtype(omni.weight_dtype())?;
+            }
+            if !device.is_cpu() {
+                x = x.to_device(device)?;
+            }
+            let (head, _, _) = omni.forward_vision_inner(&x, None, true)?;
+            let dets = head.detections(nms, iou_alpha)?;
+            let raw_slice = match &episode.rewards {
+                Some(r) => &r[start..end],
+                None => &zero_buf[..chunk_len],
+            };
+            let chunk_f64 = scorer.score_batch(Some(&dets), img_hw, raw_slice)?;
+            scored.extend(checked_scores_to_f32(&chunk_f64)?);
+            start = end;
+        }
+        Ok(())
+    })?;
+    Ok(Some(scored))
+}
+
+fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(vals.len());
+    for (i, &v) in vals.iter().enumerate() {
+        let f = v as f32;
+        if !f.is_finite() {
+            return Err(OmniError::Invalid(format!(
+                "score_episode_rewards: scored transition[{i}] ({v}) overflowed f32"
+            )));
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// Sample `(ep_idx, t)` transition coordinates uniformly across `episodes`.
+pub(crate) fn sample_transition_coords(
+    episodes: &[CachedRlEpisode],
+    count: usize,
+    rng: &mut Rng,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let ep_idx = (rng.next_u64() as usize) % episodes.len();
+        let t_len = episodes[ep_idx].episode.num_frames - 1;
+        let t = (rng.next_u64() as usize) % t_len;
+        out.push((ep_idx, t));
+    }
+    out
+}
+
+/// Build an offline real-dataset TD(λ) critic grounding batch `(feats [B, F], targets [B])`
+/// using the cached scorer-aligned per-transition rewards and slow-EMA target critic.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_offline_critic_batch(
+    episodes: &[CachedRlEpisode],
+    actor_critic: &OmniActorCritic,
+    batch_size: usize,
+    gamma: f32,
+    lambda: f32,
+    dev: Device,
+    rng: &mut Rng,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let rewarded_eps: Vec<usize> =
+        episodes.iter().enumerate().filter_map(|(i, c)| c.scored_rewards.is_some().then_some(i)).collect();
+    if rewarded_eps.is_empty() {
+        return Ok(None);
+    }
+    let fdim = actor_critic.config().feature_dim;
+
+    let mut chosen_coords = Vec::with_capacity(batch_size);
+    let mut unique_eps = Vec::new();
+    for _ in 0..batch_size {
+        let ep_idx = rewarded_eps[(rng.next_u64() as usize) % rewarded_eps.len()];
+        let t_len = episodes[ep_idx].episode.num_frames - 1;
+        let t = (rng.next_u64() as usize) % t_len;
+        chosen_coords.push((ep_idx, t));
+        if !unique_eps.contains(&ep_idx) {
+            unique_eps.push(ep_idx);
+        }
+    }
+
+    let mut ep_returns: Vec<(usize, Vec<f32>)> = Vec::with_capacity(unique_eps.len());
+    {
+        let _ng = no_grad();
+        for &ep_idx in &unique_eps {
+            let cached = &episodes[ep_idx];
+            let n = cached.episode.num_frames;
+            let mut f_t = Tensor::from_vec(cached.features.clone(), [n, fdim])?;
+            if !dev.is_cpu() {
+                f_t = f_t.to_device(dev)?;
+            }
+            let v = actor_critic.predict_target_value(&f_t)?;
+            let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
+            let boot = v_cpu.to_vec::<f32>()?;
+            let rews = cached.scored_rewards.as_ref().expect("scored rewarded episode");
+            let rets = compute_lambda_returns(rews, &cached.episode.dones, &boot, gamma, lambda)?;
+            ep_returns.push((ep_idx, rets));
+        }
+    }
+
+    let mut feat_buf = Vec::with_capacity(batch_size * fdim);
+    let mut tgt_buf = Vec::with_capacity(batch_size);
+    for &(ep_idx, t) in &chosen_coords {
+        feat_buf.extend_from_slice(episodes[ep_idx].feature_slice(t));
+        let rets = &ep_returns.iter().find(|(id, _)| *id == ep_idx).expect("cached ep returns").1;
+        tgt_buf.push(rets[t]);
+    }
+
+    let mut feats_t = Tensor::from_vec(feat_buf, [batch_size, fdim])?;
+    let mut tgts_t = Tensor::from_vec(tgt_buf, [batch_size])?;
+    if !dev.is_cpu() {
+        feats_t = feats_t.to_device(dev)?;
+        tgts_t = tgts_t.to_device(dev)?;
+    }
+    Ok(Some((feats_t, tgts_t)))
+}
+
+/// Build an offline behavior-cloning anchor batch `(feats [B, F], actions)` from `episodes`.
+pub(crate) fn sample_offline_bc_batch(
+    episodes: &[CachedRlEpisode],
+    actor_critic: &OmniActorCritic,
+    batch_size: usize,
+    dev: Device,
+    rng: &mut Rng,
+) -> Result<(Tensor, Vec<Action>)> {
+    let fdim = actor_critic.config().feature_dim;
+    let action_cfg = actor_critic.config().action.clone();
+    let coords = sample_transition_coords(episodes, batch_size, rng);
+    let mut feat_buf = Vec::with_capacity(batch_size * fdim);
+    let mut actions = Vec::with_capacity(batch_size);
+    for &(ep_idx, t) in &coords {
+        let cached = &episodes[ep_idx];
+        feat_buf.extend_from_slice(cached.feature_slice(t));
+        let act = match action_cfg {
+            WorldActionConfig::Discrete { .. } => Action::Discrete(cached.episode.actions_discrete[t]),
+            WorldActionConfig::Continuous { dim } => {
+                let off = t * dim;
+                Action::Continuous(cached.episode.actions_continuous[off..off + dim].to_vec())
+            }
+        };
+        actions.push(act);
+    }
+    let mut feats_t = Tensor::from_vec(feat_buf, [batch_size, fdim])?;
+    if !dev.is_cpu() {
+        feats_t = feats_t.to_device(dev)?;
+    }
+    Ok((feats_t, actions))
 }
 
 /// Pack `[B, C_z * L, H_op, W_op]` context windows for `(ep_idx, t)` coordinates, clamping at

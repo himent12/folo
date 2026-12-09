@@ -412,7 +412,8 @@ impl<M: OmniModel> OmniPlanner<M> {
 
     /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`]
     /// for TD-MPC2 policy proposals, BeamSearch prior guidance, and ensemble critic terminal
-    /// bootstrapping. Transactional on error.
+    /// bootstrapping (taking terminal-value precedence over any attached [`WorldValueHead`]).
+    /// Transactional on error.
     pub fn plan_from_state_with_actor_critic(
         &mut self,
         state: &OmniRolloutState,
@@ -447,7 +448,8 @@ impl<M: OmniModel> OmniPlanner<M> {
     }
 
     /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
-    /// borrowed [`OmniActorCritic`] for Policy-Guided GPU MPC.
+    /// borrowed [`OmniActorCritic`] for Policy-Guided GPU MPC (taking terminal-value precedence
+    /// over any attached [`WorldValueHead`]).
     pub fn plan_from_context_frames_with_actor_critic(
         &mut self,
         frames: &[Image],
@@ -512,7 +514,11 @@ impl<M: OmniModel> OmniPlanner<M> {
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
     ) -> Result<PlanResult> {
-        let active_vh = override_vh.or(self.value_head.as_ref());
+        // Explicit `*_with_actor_critic` gives the supplied Actor-Critic terminal-value precedence
+        // over an attached `self.value_head`, while explicit `*_with_value_head` takes precedence
+        // over an attached `self.actor_critic`.
+        let active_vh =
+            override_vh.or_else(|| if override_ac.is_some() { None } else { self.value_head.as_ref() });
         if let Some(vh) = active_vh {
             validate_value_head(&self.engine, vh, &self.config)?;
         }

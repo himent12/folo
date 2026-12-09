@@ -264,6 +264,13 @@ impl ReturnNormalizer {
                 self.ema_lo, self.ema_hi
             )));
         }
+        let span = (f64::from(self.ema_hi) - f64::from(self.ema_lo)) as f32;
+        if !span.is_finite() {
+            return Err(OmniError::Invalid(format!(
+                "ReturnNormalizer: non-finite EMA span ({} - {})",
+                self.ema_hi, self.ema_lo
+            )));
+        }
         Ok(())
     }
 
@@ -271,7 +278,11 @@ impl ReturnNormalizer {
     /// first [`Self::update`]).
     #[inline]
     pub fn scale(&self) -> f32 {
-        if !self.initialized { self.floor } else { (self.ema_hi - self.ema_lo).max(self.floor) }
+        if !self.initialized {
+            self.floor
+        } else {
+            ((f64::from(self.ema_hi) - f64::from(self.ema_lo)) as f32).max(self.floor)
+        }
     }
 
     /// Update the 5th/95th percentile EMA statistics from `values` and return the updated [`Self::scale`].
@@ -293,16 +304,25 @@ impl ReturnNormalizer {
 
         let q_lo = linear_quantile(&sorted, f64::from(self.low_quantile)) as f32;
         let q_hi = linear_quantile(&sorted, f64::from(self.high_quantile)) as f32;
-        if !self.initialized {
-            self.ema_lo = q_lo;
-            self.ema_hi = q_hi;
-            self.initialized = true;
+        let (new_lo, new_hi) = if !self.initialized {
+            (q_lo, q_hi)
         } else {
             let d = f64::from(self.decay);
             let one_m_d = 1.0 - d;
-            self.ema_lo = (d * f64::from(self.ema_lo) + one_m_d * f64::from(q_lo)) as f32;
-            self.ema_hi = (d * f64::from(self.ema_hi) + one_m_d * f64::from(q_hi)) as f32;
+            (
+                (d * f64::from(self.ema_lo) + one_m_d * f64::from(q_lo)) as f32,
+                (d * f64::from(self.ema_hi) + one_m_d * f64::from(q_hi)) as f32,
+            )
+        };
+        let span = (f64::from(new_hi) - f64::from(new_lo)) as f32;
+        if !new_lo.is_finite() || !new_hi.is_finite() || !span.is_finite() {
+            return Err(OmniError::Invalid(format!(
+                "ReturnNormalizer::update: updated EMA span ({new_hi} - {new_lo}) overflowed f32"
+            )));
         }
+        self.ema_lo = new_lo;
+        self.ema_hi = new_hi;
+        self.initialized = true;
         Ok(self.scale())
     }
 

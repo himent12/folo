@@ -17,6 +17,7 @@ use crate::model::ops::match_dtype;
 
 use super::config::{OmniActorCriticConfig, OmniCriticAgg};
 pub use super::dist::OmniPolicyDist;
+use super::dist::validate_action_space_bounds;
 use super::features::{extract_rl_features_from_batched_state, extract_rl_features_from_state};
 use super::returns::ReturnNormalizer;
 
@@ -550,6 +551,7 @@ pub(crate) fn validate_action_space_compat(
     space: &ActionSpace,
     caller: &str,
 ) -> Result<()> {
+    validate_action_space_bounds(space, caller)?;
     match (cfg_action, space) {
         (WorldActionConfig::Discrete { num_actions }, ActionSpace::Discrete { names })
             if *num_actions == names.len() =>

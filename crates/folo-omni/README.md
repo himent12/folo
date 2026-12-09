@@ -43,7 +43,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
   - **`OmniActorCritic`**: object- and memory-aware Actor (`OmniPolicyHead` — DreamerV3 unimix categorical or
     bounded tanh-Gaussian) and Twin/Ensemble `SymlogTwoHot` distributional Critics (`Min` / `Mean` aggregation)
     operating directly over `FoloOmniModel`'s shared perception pyramid (`[GAP(n3), GMP(n3), GAP(s3), GMP(s3),
-    GAP(|delta_n3|), scene_vec]` + optional `[GAP(memory), GMP(memory)]`) with zero duplicate pixel encoders.
+    GAP(|delta_n3|), GAP(n5), GMP(n5)]` + optional `[GAP(memory), GMP(memory)]`) with zero duplicate pixel encoders.
   - **`OmniRlTrainer`** *(native, CPU + GPU + F16 AMP)*: trains directly inside `BatchedOmniRolloutEngine`
     imagination rollouts over neural rewards and/or zero-shot `OmniPlanObjective`s with survival-weighted TD(λ)
     returns, DreamerV3 5th/95th percentile `ReturnNormalizer`, slow-EMA target critic regularization, optional offline
