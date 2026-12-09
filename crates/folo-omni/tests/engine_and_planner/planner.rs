@@ -360,6 +360,7 @@ fn omni_planner_all_four_strategies_and_value_head_cpu_and_gpu() {
 
     // 5. GPU MPC planning across strategies + WorldValueHead + ForwardPlans replays!
     let Some(dev) = gpu() else { return };
+    let _gpu_guard = crate::gpu_plan_lock();
     let mut gpu_model = model.clone_weights().unwrap();
     gpu_model.to_device(dev).unwrap();
     gpu_model.eval();
@@ -453,6 +454,7 @@ fn omni_planner_object_only_skips_unused_extreme_reward_logit() {
 #[test]
 fn gpu_omni_planner_alternating_emit_future_plan_key_isolation_and_eager_parity() {
     let Some(dev) = gpu() else { return };
+    let _gpu_guard = crate::gpu_plan_lock();
     let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 8, false, 860);
     {
         let _g = no_grad();

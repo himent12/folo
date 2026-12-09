@@ -117,6 +117,38 @@ pub(crate) fn make_prev_n3_tag(engine_id: u64, context: &Tensor, omni: &FoloOmni
     }
 }
 
+/// Provenance tag validating that a cached [`crate::model::PreparedObjectPrior`] matches the exact
+/// `context` tensor identity & storage version and the live `encoder` / `neck` / `detect_head` /
+/// `object_prior` parameter versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreparedPriorTag {
+    pub(crate) context_id: TensorId,
+    pub(crate) context_version: u64,
+    pub(crate) weights_sig: u64,
+}
+
+/// Deterministic 64-bit signature of the weights that feed [`crate::model::PreparedObjectPrior`]
+/// (`encoder`, `neck`, `detect_head`, and `object_prior`).
+pub(crate) fn object_prior_weights_sig(omni: &FoloOmniModel) -> u64 {
+    let mut h = Fnv1a64::new();
+    hash_module_tensors(&omni.encoder, &mut h);
+    hash_module_tensors(&omni.neck, &mut h);
+    hash_module_tensors(&omni.detect_head, &mut h);
+    if let Some(inj) = &omni.object_prior {
+        hash_module_tensors(inj, &mut h);
+    }
+    h.finish()
+}
+
+/// Build a [`PreparedPriorTag`] binding a cached `PreparedObjectPrior` to `(context, live weights)`.
+pub(crate) fn make_prepared_prior_tag(context: &Tensor, omni: &FoloOmniModel) -> PreparedPriorTag {
+    PreparedPriorTag {
+        context_id: context.id(),
+        context_version: context.storage_version(),
+        weights_sig: object_prior_weights_sig(omni),
+    }
+}
+
 /// Validate an optional cached `prev_n3` tensor against model shape, device, dtype, and
 /// `object_prior.is_some() && context_len >= 2`.
 pub(crate) fn validate_prev_n3(

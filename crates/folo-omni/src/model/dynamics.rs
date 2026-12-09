@@ -83,6 +83,14 @@ pub struct OmniRewardDoneHead {
     object_grounded: bool,
 }
 
+/// Object-grounding input accepted by [`OmniRewardDoneHead::forward_with_grounding`]: either raw
+/// spatial `(s3, delta_n3)` maps or pre-pooled `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]`.
+#[derive(Clone, Copy)]
+pub(crate) enum ObjGrounding<'a> {
+    Raw(&'a Tensor, &'a Tensor),
+    Pooled(&'a Tensor),
+}
+
 impl OmniRewardDoneHead {
     /// Construct an [`OmniRewardDoneHead`]. When `object_grounded` is true, expects
     /// `(s3 [B, nc, H/8, W/8], delta_n3 [B, neck_c3, H/8, W/8])` alongside `(mid_feat, out_feat, cond)`.
@@ -116,6 +124,21 @@ impl OmniRewardDoneHead {
         cond: &Tensor,
         obj_grounding: Option<(&Tensor, &Tensor)>,
     ) -> Result<(Tensor, Tensor)> {
+        self.forward_with_grounding(
+            mid_feat,
+            out_feat,
+            cond,
+            obj_grounding.map(|(s3, dn3)| ObjGrounding::Raw(s3, dn3)),
+        )
+    }
+
+    pub(crate) fn forward_with_grounding(
+        &self,
+        mid_feat: &Tensor,
+        out_feat: &Tensor,
+        cond: &Tensor,
+        obj_grounding: Option<ObjGrounding<'_>>,
+    ) -> Result<(Tensor, Tensor)> {
         let mid_mean = mid_feat.mean([2, 3], false)?;
         let dt = mid_mean.dtype();
         let mid_max = spatial_max_safe(mid_feat, dt)?;
@@ -124,15 +147,25 @@ impl OmniRewardDoneHead {
         let cond_c = match_dtype(cond, dt)?;
 
         let joined = if self.object_grounded {
-            let (s3, delta_n3) = obj_grounding.ok_or_else(|| {
+            match obj_grounding.ok_or_else(|| {
                 OmniError::Invalid(
                     "OmniRewardDoneHead: object-grounded head requires (s3, delta_n3) context".into(),
                 )
-            })?;
-            let s3_mean = match_dtype(&s3.mean([2, 3], false)?, dt)?;
-            let s3_max = spatial_max_safe(s3, dt)?;
-            let dn3_abs_mean = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?;
-            Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c, s3_mean, s3_max, dn3_abs_mean], 1)?
+            })? {
+                ObjGrounding::Raw(s3, delta_n3) => {
+                    let s3_mean = match_dtype(&s3.mean([2, 3], false)?, dt)?;
+                    let s3_max = spatial_max_safe(s3, dt)?;
+                    let dn3_abs_mean = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?;
+                    Tensor::cat(
+                        &[mid_mean, mid_max, out_mean, out_max, cond_c, s3_mean, s3_max, dn3_abs_mean],
+                        1,
+                    )?
+                }
+                ObjGrounding::Pooled(pooled) => {
+                    let g = match_dtype(pooled, dt)?;
+                    Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c, g], 1)?
+                }
+            }
         } else {
             Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c], 1)?
         };
@@ -304,6 +337,12 @@ impl OmniDynamicsCore {
         self.grad_checkpoint = on;
     }
 
+    /// Whether [`OmniRewardDoneHead`] is active on this dynamics core.
+    #[inline]
+    pub(crate) fn has_reward_done(&self) -> bool {
+        self.reward_done_head.is_some()
+    }
+
     /// Run only the dynamics encoder + bottleneck (`in_conv`, `down_levels`, `mid_res1`, optional
     /// `spatial_memory`, `mid_attn`, `mid_res2`), returning `(d3, cond_eff)` without allocating
     /// skip-connection stacks or running the UNet upsampling decoder, output conv, or reward/done head.
@@ -319,9 +358,66 @@ impl OmniDynamicsCore {
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
-        let enc =
-            self.forward_encoder_mid(x_t, context, t, tau, action, memory, prior_spatial, prior_cond, false)?;
+        let enc = self.forward_encoder_mid(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            prior_spatial,
+            prior_cond,
+            false,
+            true,
+        )?;
         Ok((enc.d3, enc.cond_eff))
+    }
+
+    /// Decoder-skipping encoder + bottleneck pass returning `(d3, cond_eff, memory_out)` without
+    /// allocating skip stacks or running the UNet decoder, `out_conv`, or reward/done head.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_bottleneck_with_memory(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        prior_spatial: Option<&Tensor>,
+        prior_cond: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let enc = self.forward_encoder_mid(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            prior_spatial,
+            prior_cond,
+            false,
+            true,
+        )?;
+        Ok((enc.d3, enc.cond_eff, enc.memory_out))
+    }
+
+    /// Memory-only encoder + `SpatialMemoryCell` pass returning `memory_out` without running
+    /// `prior_spatial`, bottleneck self-attention (`mid_attn`), `mid_res2`, or the UNet decoder.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_memory_only(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        prior_cond: Option<&Tensor>,
+    ) -> Result<Option<Tensor>> {
+        let enc =
+            self.forward_encoder_mid(x_t, context, t, tau, action, memory, None, prior_cond, false, false)?;
+        Ok(enc.memory_out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -336,6 +432,7 @@ impl OmniDynamicsCore {
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
         collect_skips: bool,
+        need_post_memory: bool,
     ) -> Result<EncoderMidOutput> {
         let c_z = self.latent_channels;
         let (b, cx, h, w) = x_t.dims4().map_err(|_| {
@@ -434,6 +531,10 @@ impl OmniDynamicsCore {
             None => (mid1, None),
         };
 
+        if !need_post_memory {
+            return Ok(EncoderMidOutput { d3: mid1.clone(), cond_eff, mid1, memory_out, skips });
+        }
+
         let mut mid = match prior_spatial {
             Some(ps) => {
                 if ps.dims() != mid1.dims() {
@@ -456,6 +557,24 @@ impl OmniDynamicsCore {
         Ok(EncoderMidOutput { d3, cond_eff, mid1, memory_out, skips })
     }
 
+    fn decode_up_out_feat(&self, d3: &Tensor, cond_eff: &Tensor, mut skips: Vec<Tensor>) -> Result<Tensor> {
+        let ckpt = self.grad_checkpoint;
+        let mut feat = d3.clone();
+        for lvl in &self.up_levels {
+            let skip = skips.pop().expect("balanced encoder/decoder skip stack");
+            let skip_cast = match_dtype(&skip, feat.dtype())?;
+            feat = Tensor::cat(&[feat, skip_cast], 1)?;
+            for blk in &lvl.blocks {
+                feat = run_adagn_res_block(blk, &feat, cond_eff, ckpt)?;
+            }
+            if let Some(us) = &lvl.upsample {
+                feat = us.forward(&feat)?;
+            }
+        }
+        let (scale, shift) = self.out_film.project(cond_eff)?;
+        Ok(self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?)
+    }
+
     /// Run one Rectified Flow velocity evaluation with optional memory and Vision → World priors.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
@@ -470,38 +589,66 @@ impl OmniDynamicsCore {
         prior_cond: Option<&Tensor>,
         obj_grounding: Option<(&Tensor, &Tensor)>,
     ) -> Result<DynamicsOutput> {
-        let enc =
-            self.forward_encoder_mid(x_t, context, t, tau, action, memory, prior_spatial, prior_cond, true)?;
-        let ckpt = self.grad_checkpoint;
+        self.forward_inner(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            prior_spatial,
+            prior_cond,
+            obj_grounding.map(|(s3, dn3)| ObjGrounding::Raw(s3, dn3)),
+            true,
+        )
+    }
+
+    /// Internal velocity evaluation allowing multi-step ODE loops to skip [`OmniRewardDoneHead`]
+    /// on intermediate/CFG-unconditional evaluations (`compute_reward_done = false`) and accept
+    /// pre-pooled object grounding (`ObjGrounding::Pooled`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_inner(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        prior_spatial: Option<&Tensor>,
+        prior_cond: Option<&Tensor>,
+        obj_grounding: Option<ObjGrounding<'_>>,
+        compute_reward_done: bool,
+    ) -> Result<DynamicsOutput> {
+        let enc = self.forward_encoder_mid(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            prior_spatial,
+            prior_cond,
+            true,
+            true,
+        )?;
         let c_z = self.latent_channels;
         let b = x_t.dims4()?.0;
-        let mut skips = enc.skips;
         let cond_eff = enc.cond_eff;
         let d3 = enc.d3;
+        let want_rd = compute_reward_done && self.reward_done_head.is_some();
+        let mid1 = if want_rd { Some(enc.mid1) } else { None };
 
-        let mut feat = d3.clone();
-        for lvl in &self.up_levels {
-            let skip = skips.pop().expect("balanced encoder/decoder skip stack");
-            let skip_cast = match_dtype(&skip, feat.dtype())?;
-            feat = Tensor::cat(&[feat, skip_cast], 1)?;
-            for blk in &lvl.blocks {
-                feat = run_adagn_res_block(blk, &feat, &cond_eff, ckpt)?;
-            }
-            if let Some(us) = &lvl.upsample {
-                feat = us.forward(&feat)?;
-            }
-        }
-
-        let (scale, shift) = self.out_film.project(&cond_eff)?;
-        let out_feat = self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?;
-        let (reward, done_logits) = match &self.reward_done_head {
-            Some(head) => {
-                let (r, d) = head.forward(&enc.mid1, &out_feat, &cond_eff, obj_grounding)?;
+        let out_feat = self.decode_up_out_feat(&d3, &cond_eff, enc.skips)?;
+        let (reward, done_logits) = match (&self.reward_done_head, mid1) {
+            (Some(head), Some(m1)) => {
+                let (r, d) = head.forward_with_grounding(&m1, &out_feat, &cond_eff, obj_grounding)?;
                 (Some(r), Some(d))
             }
-            None => (None, None),
+            _ => (None, None),
         };
         let delta = self.out_conv.forward(&out_feat)?;
+        drop(out_feat);
 
         // Rectified-Flow x1-residual parameterization:
         //   x1_hat = (1 - tau) * c_last + delta,   v = (x1_hat - x_t) / max(1 - t, 0.05)
@@ -515,6 +662,73 @@ impl OmniDynamicsCore {
         let velocity = x1_hat.sub(&x_t_c)?.div(&denom)?;
 
         Ok(DynamicsOutput { velocity, reward, done_logits, memory_out: enc.memory_out, d3, cond_eff })
+    }
+}
+
+/// Velocity-skipping bottleneck + optional reward/done output from
+/// [`OmniDynamicsCore::forward_prior_and_reward`].
+pub(crate) struct PriorAndRewardOutput {
+    pub d3: Tensor,
+    pub cond_eff: Tensor,
+    pub memory_out: Option<Tensor>,
+    pub reward: Option<Tensor>,
+    pub done_logits: Option<Tensor>,
+}
+
+impl OmniDynamicsCore {
+    /// Velocity-skipping evaluation returning [`PriorAndRewardOutput`].
+    ///
+    /// Used by 1-step non-CFG `TemporalDetectEngine::compute_next_prior` where pixel-space velocity
+    /// (`out_conv`, `x1_hat`, `velocity`) is discarded: skips the entire UNet decoder when
+    /// `reward_done_head` is absent, and skips `out_conv` + residual velocity math when present.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prior_and_reward(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        prior_spatial: Option<&Tensor>,
+        prior_cond: Option<&Tensor>,
+        obj_grounding: Option<ObjGrounding<'_>>,
+    ) -> Result<PriorAndRewardOutput> {
+        let Some(head) = &self.reward_done_head else {
+            let (d3, cond_eff, memory_out) = self.forward_bottleneck_with_memory(
+                x_t,
+                context,
+                t,
+                tau,
+                action,
+                memory,
+                prior_spatial,
+                prior_cond,
+            )?;
+            return Ok(PriorAndRewardOutput { d3, cond_eff, memory_out, reward: None, done_logits: None });
+        };
+        let enc = self.forward_encoder_mid(
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            prior_spatial,
+            prior_cond,
+            true,
+            true,
+        )?;
+        let out_feat = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
+        let (reward, done_logits) =
+            head.forward_with_grounding(&enc.mid1, &out_feat, &enc.cond_eff, obj_grounding)?;
+        Ok(PriorAndRewardOutput {
+            d3: enc.d3,
+            cond_eff: enc.cond_eff,
+            memory_out: enc.memory_out,
+            reward: Some(reward),
+            done_logits: Some(done_logits),
+        })
     }
 }
 

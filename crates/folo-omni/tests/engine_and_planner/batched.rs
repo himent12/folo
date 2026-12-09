@@ -152,6 +152,7 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
 #[test]
 fn gpu_batched_omni_parity_and_plan_replays() {
     let Some(dev) = gpu() else { return };
+    let _gpu_guard = crate::gpu_plan_lock();
     const B: usize = 4;
     let cpu_model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 601);
     let mut gpu_model = cpu_model.clone_weights().unwrap();

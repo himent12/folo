@@ -18,6 +18,7 @@ use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::{SampleConfig, WorldActionConfig, neg_one_tensor_to_image, symexp_f32};
 
 use crate::error::{OmniError, Result};
+use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::OmniModel;
@@ -151,10 +152,34 @@ impl OmniRolloutStep {
         let input_hw = future_pyramid_pixel_hw(fp, model)?;
         let _ng = no_grad();
         with_autocast(false, || -> Result<Vec<Detection>> {
-            let head = model.decode_future_head_eval(fp, input_hw)?;
-            let mut batch = head.detections(nms, iou_alpha)?;
+            let mut batch = model.decode_future_detections_planned(fp, input_hw, nms, iou_alpha, None)?;
             Ok(batch.pop().unwrap_or_default())
         })
+    }
+
+    /// Download both `reward` and `done_prob` in ONE single GPU→CPU transfer when both are present.
+    pub(crate) fn reward_and_done_prob(&self) -> Result<(Option<f32>, Option<f32>)> {
+        match (&self.reward_tensor, &self.done_logits) {
+            (Some(r), Some(d)) if !r.device().is_cpu() && r.device() == d.device() => {
+                check_wasm_gpu_readback(r.device(), "OmniRolloutStep::reward_and_done_prob")?;
+                if let Some(ctx) = folo_gpu::context_for(r.device()) {
+                    let mut host = folo_gpu::download_many(&ctx, &[r, d])?;
+                    let dv = host_tensor_to_f32_vec(&host.pop().expect("done"))?;
+                    let rv = host_tensor_to_f32_vec(&host.pop().expect("reward"))?;
+                    if dv.len() != 2 {
+                        return Err(OmniError::Invalid(format!(
+                            "done_logits expected 2 values, got {}",
+                            dv.len()
+                        )));
+                    }
+                    let rew = symexp_f32(rv.first().copied().unwrap_or(0.0));
+                    let dp = Self::done_prob_from_logits(dv[0], dv[1])?;
+                    return Ok((Some(rew), Some(dp)));
+                }
+                Ok((self.reward()?, self.done_prob()?))
+            }
+            _ => Ok((self.reward()?, self.done_prob()?)),
+        }
     }
 
     fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> {
@@ -274,6 +299,10 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
     pub(crate) fn state_mut(&mut self) -> &mut OmniRolloutState {
         &mut self.state
+    }
+
+    pub(crate) fn externals(&self) -> &[Tensor] {
+        &self.externals
     }
 
     pub(crate) fn make_prev_n3_tag(&self, context: &Tensor) -> PrevN3Tag {
@@ -549,7 +578,9 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             let engine_device = self.device;
             let engine_dtype = self.dtype;
             let emit_future = true;
-            let has_prev_n3 = self.state.prev_n3.is_some();
+            let prev_n3_valid = self.state.prev_n3.is_some()
+                && self.state.prev_n3_tag == Some(self.make_prev_n3_tag(&self.state.context));
+            let has_prev_n3 = prev_n3_valid;
             let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
             let plan_key = [
                 cfg.solver.plan_tag(),
@@ -606,7 +637,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             } else {
                 None
             };
-            let prev_n3_idx = if let Some(ref pn3) = self.state.prev_n3 {
+            let prev_n3_idx = if prev_n3_valid && let Some(ref pn3) = self.state.prev_n3 {
                 let idx = active_inputs.len();
                 active_inputs.push(pn3);
                 Some(idx)
@@ -636,6 +667,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                     prev_n3_in,
                     cfg,
                     emit_future,
+                    false,
                 )?;
                 let mut mask = 0u16;
                 let mut out = Vec::with_capacity(11);
