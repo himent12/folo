@@ -292,28 +292,31 @@ pub fn jepa_future_feat_loss(
         )));
     }
     const COS_EPS: f32 = 1e-6;
-    let scale_loss = |p: &Tensor, t: &Tensor| -> Result<Tensor> {
-        let p_f32 = match_dtype(p, DType::F32)?;
-        let t_f32 = match_dtype(&t.detach(), DType::F32)?;
-        let diff = p_f32.sub(&t_f32)?;
-        // Smooth C-infinity Pseudo-Huber (delta = 1.0): ~0.5 * diff^2 near 0, linear |diff| - 1 at infinity.
-        let huber = diff.square()?.add_scalar(1.0)?.sqrt()?.sub_scalar(1.0)?;
-        let l_huber = huber.mul(weight_4d)?.mean_all()?;
-        if cosine_weight == 0.0 {
-            return Ok(l_huber);
-        }
-        let norm_p = p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
-        let norm_t = t_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
-        let p_hat = p_f32.div(&norm_p)?;
-        let t_hat = t_f32.div(&norm_t)?;
-        let cos_dist = p_hat.sub(&t_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?;
-        let l_cos = cos_dist.mul(weight_4d)?.mean_all()?;
-        Ok(l_huber.add(&l_cos.mul_scalar(cosine_weight)?)?)
-    };
-    let l3 = scale_loss(&pred.f3, &target.n3)?;
-    let l4 = scale_loss(&pred.f4, &target.n4)?;
-    let l5 = scale_loss(&pred.f5, &target.n5)?;
-    Ok(l3.add(&l4)?.add(&l5)?.mul_scalar(1.0 / 3.0)?)
+    with_autocast(false, || -> Result<Tensor> {
+        let weight_f32 = match_dtype(weight_4d, DType::F32)?;
+        let scale_loss = |p: &Tensor, t: &Tensor| -> Result<Tensor> {
+            let p_f32 = match_dtype(p, DType::F32)?;
+            let t_f32 = match_dtype(&t.detach(), DType::F32)?;
+            let diff = p_f32.sub(&t_f32)?;
+            // Smooth C-infinity Pseudo-Huber (delta = 1.0): ~0.5 * diff^2 near 0, linear |diff| - 1 at infinity.
+            let huber = diff.square()?.add_scalar(1.0)?.sqrt()?.sub_scalar(1.0)?;
+            let l_huber = huber.mul(&weight_f32)?.mean_all()?;
+            if cosine_weight == 0.0 {
+                return Ok(l_huber);
+            }
+            let norm_p = p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
+            let norm_t = t_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
+            let p_hat = p_f32.div(&norm_p)?;
+            let t_hat = t_f32.div(&norm_t)?;
+            let cos_dist = p_hat.sub(&t_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?;
+            let l_cos = cos_dist.mul(&weight_f32)?.mean_all()?;
+            Ok(l_huber.add(&l_cos.mul_scalar(cosine_weight)?)?)
+        };
+        let l3 = scale_loss(&pred.f3, &target.n3)?;
+        let l4 = scale_loss(&pred.f4, &target.n4)?;
+        let l5 = scale_loss(&pred.f5, &target.n5)?;
+        Ok(l3.add(&l4)?.add(&l5)?.mul_scalar(1.0 / 3.0)?)
+    })
 }
 
 /// Gather batch rows `idx` while promoting `F16` tensors to `F32` first so GPU AMP backward

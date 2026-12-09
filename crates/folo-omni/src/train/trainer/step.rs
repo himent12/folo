@@ -13,6 +13,7 @@ use super::super::batch::{
     OmniBpttOptions, apply_self_forcing, compute_omni_bptt_microbatch, effective_self_forcing_prob,
     unpack_omni_batch,
 };
+use super::super::latent::auto_latent_encode_batch;
 use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
@@ -49,6 +50,8 @@ impl Drop for RestoreGrad {
 impl OmniTrainer {
     /// Run one standalone world microbatch + optimizer step directly (useful for tests/custom loops).
     pub fn step_world_batch(&mut self, batch: &SequenceBatch) -> Result<OmniLossValues> {
+        let _freeze_guard = (self.start_epoch < self.cfg.freeze_encoder_epochs)
+            .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
         let n = batch.len().max(1);
         let steps_per_epoch =
             self.source.batches_per_epoch().div_ceil(self.cfg.grad_accum_steps).max(1) as u64;
@@ -75,6 +78,8 @@ impl OmniTrainer {
 
     /// Run one standalone static-image vision microbatch + optimizer step directly.
     pub fn step_vision_batch(&mut self, batch: &Batch) -> Result<OmniLossValues> {
+        let _freeze_guard = (self.start_epoch < self.cfg.freeze_encoder_epochs)
+            .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
         let n = batch.len().max(1);
         let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
         let (vals, finite) = self.forward_backward_vision_microbatch(batch, n as f32, o2m_w)?;
@@ -198,7 +203,21 @@ impl OmniTrainer {
         let model_in = if let Some(ref vae) = self.vae {
             let _ng = no_grad();
             let imgs_01 = vision_batch_to_zero_one_tensor(batch, self.cfg.device)?;
-            vae.encode(&imgs_01)?
+            let [b, _, h, w] = batch.shape;
+            let max_enc = auto_latent_encode_batch(vae, [w as u32, h as u32]);
+            if b <= max_enc {
+                vae.encode(&imgs_01)?
+            } else {
+                let mut chunks = Vec::with_capacity(b.div_ceil(max_enc));
+                let mut start = 0usize;
+                while start < b {
+                    let len = (b - start).min(max_enc);
+                    let sub = imgs_01.narrow(0, start, len)?.contiguous()?;
+                    chunks.push(vae.encode(&sub)?);
+                    start += len;
+                }
+                Tensor::cat(&chunks, 0)?
+            }
         } else {
             vision_batch_to_neg_one_tensor(batch, self.cfg.device)?
         };

@@ -485,10 +485,18 @@ fn joint_non_finite_rollout_does_not_hijack_is_best_or_invent_psnr_on_resume() {
     // finite; `val_det_loss` must NOT hijack `from_val = true` or overwrite `best.folo`!
     let rep2 = trainer.train_epoch(1, None).unwrap().expect("epoch 2");
     assert_eq!(rep2.val_psnr_1step, None, "NaN dynamics rollout must yield val_psnr_1step = None");
+    assert!(!rep2.is_best, "NaN dynamics rollout must never become is_best");
     assert!(
         rep2.val_det_loss.is_some_and(|v| v.is_finite() && v > 0.0),
         "healthy perception head must still report finite val_det_loss, got {:?}",
         rep2.val_det_loss
+    );
+    let (disk_best_after_ep2, _) =
+        folo_omni::load_omni_weights(run_dir.path().join("weights/best.folo")).unwrap();
+    assert_models_bit_identical(
+        &disk_best_after_ep2,
+        &ep1_best,
+        "NaN rollout on epoch 2 must not overwrite epoch 1 best.folo",
     );
     // Even if train_loss happened to decrease or not, `best_from_val` must remain false so resuming
     // never invents a negative `best_val_psnr` from `-val_det_loss`.
@@ -509,7 +517,7 @@ fn joint_non_finite_rollout_does_not_hijack_is_best_or_invent_psnr_on_resume() {
         sum.best_val_psnr, None,
         "resuming a Joint checkpoint with no finite val_psnr_1step must never synthesize a negative PSNR"
     );
-    if !rep2.is_best {
+    if !rep2.is_best && !sum.epoch_reports[0].is_best {
         let best = resumed.into_best_model().unwrap();
         assert_models_bit_identical(&best, &ep1_best, "NaN rollout must not overwrite epoch 1 best");
     }

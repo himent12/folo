@@ -124,7 +124,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/train/checkpoint/mod.rs](src/train/checkpoint/mod.rs) | Full resumable `folo.task = "omni"` checkpoint save/inspect/resume and `transfer_from_world_or_vision` |
 | [src/train/checkpoint/best.rs](src/train/checkpoint/best.rs) | Two-phase crash-safe `weights/best.folo` materialization, digest verification, and `OmniTrainer::into_best_model` |
 | [src/train/vision_transfer.rs](src/train/vision_transfer.rs) | Pretrained `folo-vision` (`FoloModel`/`FoloV2Model`) BN-folding, `Conv2d` warm-start transfer into `encoder.*`/`neck.*`, and transactional commit helpers |
-| [src/train/trainer/mod.rs](src/train/trainer/mod.rs) | `OmniTrainer` (`new_world`, `new_vision`, `with_aux_vision_dataset`, `train_epoch`, `run_steps`, `run`, shared accumulation + encoder-freeze loop) |
+| [src/train/trainer/mod.rs](src/train/trainer/mod.rs) | `OmniTrainer` struct, constructors (`new_world`, `new_vision`, `with_aux_vision_dataset`), and accessors |
+| [src/train/trainer/loop_exec.rs](src/train/trainer/loop_exec.rs) | Epoch (`train_epoch`), step-budget (`run_steps`), `run`, and deferred-commit auxiliary co-training loops |
 | [src/train/trainer/step.rs](src/train/trainer/step.rs) | Microbatch forward/backward steps, `RestoreGrad` encoder-freeze guard, AMP/optimizer update, CPU snapshots, and loss aggregation helpers |
 | [src/train/trainer/val.rs](src/train/trainer/val.rs) | Pixel-space, vision-only, and latent-space validation (`val_psnr_1step`, `val_det_loss`, zero-extra-forward `val_map50`) and `OmniBestMetric` fitness resolution |
 | [src/train/mod.rs](src/train/mod.rs) | Native-only training module exports |

@@ -6,19 +6,20 @@
 //! compact host `f32` latent tensors + synchronized per-frame `FrameBox`es directly without
 //! re-running the VAE encoder.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device};
+use folo_core::{DType, Device, no_grad};
 use folo_data::world::{
     FlipActionMap, FrameBox, SequenceAugmentConfig, SequenceBatch, WindowMeta, WorldBoxSidecar, WorldDataset,
 };
 use folo_nn::Module;
 use folo_world::{DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache, SpatialCodec, WorldVae};
 
-use super::checkpoint::inspect_omni_checkpoint;
+use super::checkpoint::{inspect_omni_checkpoint, inspect_omni_checkpoint_vae_meta};
 use super::config::{OmniTrainConfig, validate_dataset_action_compat};
 use super::trainer::{OmniTrainer, TrainDataSource, validate_dataset_classes};
 use crate::config::OmniModelConfig;
@@ -40,7 +41,9 @@ struct LatentWindowSpec {
 pub(super) struct OmniLatentSequenceLoader {
     cache: Arc<LatentEpisodeCache>,
     /// Per-episode frame boxes aligned 1-to-1 with `cache.episode(ep)` (`None` in `WorldSelfSupervised`).
-    episode_boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
+    episode_boxes: Option<Arc<Vec<Vec<Vec<FrameBox>>>>>,
+    /// Semantic class names from the training [`WorldBoxSidecar`] (`None` in `WorldSelfSupervised`).
+    box_classes: Option<Vec<String>>,
     all_windows: Vec<LatentWindowSpec>,
     batch_size: usize,
     context_len: usize,
@@ -85,67 +88,70 @@ impl OmniLatentSequenceLoader {
             ));
         }
 
-        // Align sidecar boxes to cache episode indices and validate per-episode frame counts.
-        let episode_boxes = if let Some(sidecar) = box_sidecar {
+        // Align sidecar boxes to cache episode indices and strictly validate unique episode IDs,
+        // complete episode coverage, and exact per-episode frame counts (matching pixel SequenceLoader).
+        let (episode_boxes, box_classes) = if let Some(sidecar) = box_sidecar {
             let mut per_ep = Vec::with_capacity(cache.len());
+            let mut seen_ids = HashSet::with_capacity(cache.len());
             for ep_idx in 0..cache.len() {
                 let ep = cache.episode(ep_idx).expect("in bounds");
-                if let Some(frames) = sidecar.episodes.get(&ep.id) {
-                    if frames.len() != ep.num_frames {
-                        return Err(OmniError::Invalid(format!(
-                            "latent training box sidecar for episode {:?} has {} frames, expected {}",
-                            ep.id,
-                            frames.len(),
-                            ep.num_frames
-                        )));
-                    }
-                    per_ep.push(frames.clone());
-                } else {
-                    per_ep.push(vec![Vec::new(); ep.num_frames]);
+                if !seen_ids.insert(ep.id.as_str()) {
+                    return Err(OmniError::Invalid(format!(
+                        "latent training cache contains duplicate episode id {:?}",
+                        ep.id
+                    )));
                 }
+                let frames = sidecar.episodes.get(&ep.id).ok_or_else(|| {
+                    OmniError::Invalid(format!("latent training box sidecar is missing episode {:?}", ep.id))
+                })?;
+                if frames.len() != ep.num_frames {
+                    return Err(OmniError::Invalid(format!(
+                        "latent training box sidecar for episode {:?} has {} frames, expected {}",
+                        ep.id,
+                        frames.len(),
+                        ep.num_frames
+                    )));
+                }
+                per_ep.push(frames.clone());
             }
-            Some(per_ep)
+            (Some(Arc::new(per_ep)), Some(sidecar.classes.clone()))
         } else {
-            None
+            (None, None)
         };
 
-        // Precompute minority-class repeat multipliers when `rare_class_oversample > 1`.
+        // Precompute minority-class repeat multipliers when `rare_class_oversample > 1`,
+        // matching pixel `SequenceLoader::compute_rare_class_repeats`: count each unique
+        // supervised frame once (stride = 1 => 0..ep.num_frames for valid episodes) and use exact
+        // integer floor division `max_count / count` clamped to `1..=rare_class_oversample`.
         let class_repeats: Vec<usize> = if rare_class_oversample > 1
-            && let (Some(ep_boxes), Some(sidecar)) = (&episode_boxes, box_sidecar)
+            && let (Some(ep_boxes), Some(classes)) = (&episode_boxes, &box_classes)
+            && classes.len() > 1
         {
-            let nc = sidecar.classes.len();
+            let nc = classes.len();
             let mut counts = vec![0u64; nc];
             for (ep_idx, frames) in ep_boxes.iter().enumerate() {
                 let ep = cache.episode(ep_idx).expect("in bounds");
                 if ep.num_frames <= rollout_len {
                     continue;
                 }
-                let c_max = ep.num_frames - 1 - rollout_len;
-                for c_last in 0..=c_max {
-                    for frame_boxes in &frames[c_last..=(c_last + rollout_len)] {
-                        for b in frame_boxes {
-                            if let Some(slot) = counts.get_mut(b.class_id as usize) {
-                                *slot += 1;
-                            }
+                for frame_boxes in frames {
+                    for b in frame_boxes {
+                        if let Some(slot) = counts.get_mut(b.class_id as usize) {
+                            *slot = slot.saturating_add(1);
                         }
                     }
                 }
             }
             let max_count = counts.iter().copied().max().unwrap_or(0);
             if max_count == 0 {
-                vec![1; nc]
+                Vec::new()
             } else {
-                counts
+                let cap = rare_class_oversample as u64;
+                let repeats: Vec<usize> = counts
                     .into_iter()
-                    .map(|c| {
-                        if c == 0 {
-                            1
-                        } else {
-                            ((max_count as f64) / (c as f64)).round().clamp(1.0, rare_class_oversample as f64)
-                                as usize
-                        }
-                    })
-                    .collect()
+                    .map(|c| max_count.checked_div(c).map_or(1, |q| q.clamp(1, cap) as usize))
+                    .collect();
+                if repeats.iter().any(|&r| r > 1) { repeats } else { Vec::new() }
             }
         } else {
             Vec::new()
@@ -208,6 +214,7 @@ impl OmniLatentSequenceLoader {
         Ok(Self {
             cache,
             episode_boxes,
+            box_classes,
             all_windows,
             batch_size,
             context_len,
@@ -223,6 +230,10 @@ impl OmniLatentSequenceLoader {
         &self.cache
     }
 
+    pub(super) fn box_classes(&self) -> Option<&[String]> {
+        self.box_classes.as_deref()
+    }
+
     pub(super) fn batches_per_epoch(&self) -> usize {
         self.all_windows.len().div_ceil(self.batch_size)
     }
@@ -232,7 +243,7 @@ impl OmniLatentSequenceLoader {
         folo_data::Rng::derive(&[self.seed, epoch as u64, u64::MAX]).shuffle(&mut specs);
         OmniLatentEpochIter {
             cache: Arc::clone(&self.cache),
-            episode_boxes: self.episode_boxes.clone(),
+            episode_boxes: self.episode_boxes.as_ref().map(Arc::clone),
             specs,
             batch_size: self.batch_size,
             context_len: self.context_len,
@@ -251,7 +262,7 @@ impl OmniLatentSequenceLoader {
 /// bounding boxes) for one epoch.
 pub(super) struct OmniLatentEpochIter {
     cache: Arc<LatentEpisodeCache>,
-    episode_boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
+    episode_boxes: Option<Arc<Vec<Vec<Vec<FrameBox>>>>>,
     specs: Vec<LatentWindowSpec>,
     batch_size: usize,
     context_len: usize,
@@ -437,7 +448,47 @@ impl OmniLatentEpochIter {
     }
 }
 
-fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
+/// Compute the exact 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration
+/// (including `latent_scale`, `downsample`, `latent_channels`, `base_channels`, `groups`) and all
+/// parameter values — byte-identical to [`folo_world::LatentEpisodeCache::vae_fingerprint`].
+pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    let cfg = vae.config();
+    feed(&(cfg.downsample as u64).to_le_bytes());
+    feed(&(cfg.latent_channels as u64).to_le_bytes());
+    feed(&(cfg.base_channels as u64).to_le_bytes());
+    feed(&(cfg.groups as u64).to_le_bytes());
+    feed(&cfg.latent_scale.to_bits().to_le_bytes());
+
+    let _ng = no_grad();
+    for nt in vae.named_tensors() {
+        feed(nt.name.as_bytes());
+        feed(&[0xff]);
+        let t = if nt.tensor.dtype() == DType::F32 {
+            nt.tensor.clone()
+        } else {
+            nt.tensor.to_dtype(DType::F32)?
+        };
+        let cpu = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
+        let vals = cpu.to_vec::<f32>()?;
+        feed(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            feed(&v.to_bits().to_le_bytes());
+        }
+    }
+    Ok(h)
+}
+
+pub(super) fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
     let per_frame_bytes = vae
         .config()
         .base_channels
@@ -536,6 +587,13 @@ fn validate_latent_cache_compat(
             vae.config().latent_scale
         )));
     }
+    let vae_fp = vae_fingerprint(vae)?;
+    if cache.vae_fingerprint() != vae_fp {
+        return Err(OmniError::Invalid(
+            "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
+                .into(),
+        ));
+    }
     if need_flipped && !cache.has_flipped() {
         return Err(OmniError::Invalid(
             "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0".into(),
@@ -606,6 +664,16 @@ impl OmniTrainer {
         }
         validate_dataset_action_compat(&mcfg.action, train_ds.action_space())?;
         cfg.augment.validate(train_ds.action_space())?;
+        if let Some(ref vds) = val_ds {
+            validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
+            if vds.action_space() != train_ds.action_space() {
+                return Err(OmniError::Invalid(format!(
+                    "validation action space {:?} does not match training action space {:?}",
+                    vds.action_space(),
+                    train_ds.action_space()
+                )));
+            }
+        }
 
         let train_boxes = if cfg.mode == OmniTrainMode::Joint {
             let Some(sidecar) = train_ds.load_boxes()? else {
@@ -616,10 +684,38 @@ impl OmniTrainer {
             };
             sidecar.validate()?;
             validate_dataset_classes("training world dataset", &sidecar.classes, &mcfg)?;
+            // Fail fast on missing/duplicate episodes or frame-count mismatches before VAE encoding.
+            let mut seen_ids = HashSet::with_capacity(train_ds.len());
+            for ep in 0..train_ds.len() {
+                let ep_id = train_ds.episode_id(ep);
+                if !seen_ids.insert(ep_id) {
+                    return Err(OmniError::Invalid(format!(
+                        "training world dataset contains duplicate episode id {ep_id:?}"
+                    )));
+                }
+                let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
+                    OmniError::Invalid(format!("latent training box sidecar is missing episode {ep_id:?}"))
+                })?;
+                let ep_len = train_ds.episode_len(ep);
+                if frames.len() != ep_len {
+                    return Err(OmniError::Invalid(format!(
+                        "latent training box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                        frames.len()
+                    )));
+                }
+            }
             Some(sidecar)
         } else {
             None
         };
+
+        // Fail fast on invalid validation sidecar before pre-encoding `train_ds`.
+        if cfg.mode == OmniTrainMode::Joint
+            && let Some(ref vds) = val_ds
+        {
+            let _ =
+                validate_val_boxes(vds.as_ref(), &mcfg, train_boxes.as_ref().map(|s| s.classes.as_slice()))?;
+        }
 
         let vae = prepare_frozen_vae(vae, cfg.device)?;
         let img_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
@@ -760,7 +856,32 @@ impl OmniTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let (ckpt_meta, _saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
+        let (ckpt_meta, _saved_cfg, saved_vae_fp, saved_vae_scale) =
+            inspect_omni_checkpoint_vae_meta(&checkpoint_path)?;
+        if !ckpt_meta.model.latent_space {
+            return Err(OmniError::Invalid(
+                "checkpoint is a pixel-space omni model; use OmniTrainer::resume instead of resume_latent"
+                    .into(),
+            ));
+        }
+        // Fail fast on WorldVae config/scale/weights mismatch before pre-encoding `train_ds`.
+        if let Some(saved_scale) = saved_vae_scale
+            && vae.config().latent_scale.to_bits() != saved_scale.to_bits()
+        {
+            return Err(OmniError::Invalid(format!(
+                "cannot resume_latent: WorldVae latent_scale {} does not match checkpoint latent_scale {saved_scale}",
+                vae.config().latent_scale
+            )));
+        }
+        if let Some(saved_fp) = saved_vae_fp {
+            let cur_fp = vae_fingerprint(&vae)?;
+            if cur_fp != saved_fp {
+                return Err(OmniError::Invalid(
+                    "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
+                        .into(),
+                ));
+            }
+        }
         let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
         let train_space = train_ds.action_space().clone();
         let mut trainer = Self::new_latent(model, vae, train_ds, val_ds, cfg, run_dir)?;
