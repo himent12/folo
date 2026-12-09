@@ -11,6 +11,19 @@ use super::ops::{ConvGnSilu, GnResBlock, run_attn_block, run_gn_res_block, spati
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 
+/// Compact feature pyramid containing only the levels consumed by [`super::neck::OmniNeck`]
+/// (`s2, p3, p4, p5`) plus `scene_vec`, dropping full-res `s0` and half-res `s1` immediately
+/// after `down1`/`down2` so GPU buffer pooling and `ForwardPlans` liveness aliasing can reuse
+/// the two largest intermediate buffers without keeping them live through the neck.
+#[derive(Debug, Clone)]
+pub(crate) struct NeckInputs {
+    pub s2: Tensor,
+    pub p3: Tensor,
+    pub p4: Tensor,
+    pub p5: Tensor,
+    pub scene_vec: Tensor,
+}
+
 /// Multi-scale feature pyramid emitted by [`OmniPerceptionEncoder`].
 #[derive(Debug, Clone)]
 pub struct PerceptionPyramid {
@@ -173,8 +186,7 @@ impl OmniPerceptionEncoder {
         self.grad_checkpoint = on;
     }
 
-    /// Encode `[B, C_in, H, W]` (`H, W >= 32` and divisible by 32) into a [`PerceptionPyramid`].
-    pub fn forward(&self, x: &Tensor) -> Result<PerceptionPyramid> {
+    fn validate_input(&self, x: &Tensor) -> Result<()> {
         let (_, c, h, w) = x.dims4().map_err(|_| {
             OmniError::Invalid(format!(
                 "OmniPerceptionEncoder: expected [B, {}, H, W], got {:?}",
@@ -193,12 +205,11 @@ impl OmniPerceptionEncoder {
                 "OmniPerceptionEncoder: spatial size {h}x{w} must be >= 32 and divisible by 32"
             )));
         }
+        Ok(())
+    }
+
+    fn forward_from_s2(&self, s2: Tensor, need_scene_vec: bool) -> Result<NeckInputs> {
         let ckpt = self.grad_checkpoint;
-
-        let s0 = run_gn_res_block(&self.stem_res, &self.stem_conv.forward(x)?, ckpt)?;
-        let s1 = run_gn_res_block(&self.stage1, &self.down1.forward(&s0)?, ckpt)?;
-        let s2 = run_gn_res_block(&self.stage2, &self.down2.forward(&s1)?, ckpt)?;
-
         let mut p3 = self.down3.forward(&s2)?;
         for blk in &self.stage3 {
             p3 = run_gn_res_block(blk, &p3, ckpt)?;
@@ -216,11 +227,63 @@ impl OmniPerceptionEncoder {
         p5 = self.sppf.forward(&p5)?;
         p5 = run_attn_block(&self.p5_attn, &self.p5_rope, &p5, ckpt)?;
 
-        let p5_mean = p5.mean([2, 3], false)?;
-        let p5_max = spatial_max_safe(&p5, p5_mean.dtype())?;
-        let scene_vec = Tensor::cat(&[p5_mean, p5_max], 1)?;
+        let scene_vec = if need_scene_vec {
+            let p5_mean = p5.mean([2, 3], false)?;
+            let p5_max = spatial_max_safe(&p5, p5_mean.dtype())?;
+            Tensor::cat(&[p5_mean, p5_max], 1)?
+        } else {
+            // Lightweight placeholder when caller only consumes `(s2, p3, p4, p5)`.
+            p5.clone()
+        };
 
-        Ok(PerceptionPyramid { s0, s1, s2, p3, p4, p5, scene_vec })
+        Ok(NeckInputs { s2, p3, p4, p5, scene_vec })
+    }
+
+    /// Encode `[B, C_in, H, W]` (`H, W >= 32` and divisible by 32) into a [`PerceptionPyramid`].
+    pub fn forward(&self, x: &Tensor) -> Result<PerceptionPyramid> {
+        self.validate_input(x)?;
+        let ckpt = self.grad_checkpoint;
+
+        let s0 = run_gn_res_block(&self.stem_res, &self.stem_conv.forward(x)?, ckpt)?;
+        let s1 = run_gn_res_block(&self.stage1, &self.down1.forward(&s0)?, ckpt)?;
+        let s2 = run_gn_res_block(&self.stage2, &self.down2.forward(&s1)?, ckpt)?;
+        let tail = self.forward_from_s2(s2, true)?;
+
+        Ok(PerceptionPyramid {
+            s0,
+            s1,
+            s2: tail.s2,
+            p3: tail.p3,
+            p4: tail.p4,
+            p5: tail.p5,
+            scene_vec: tail.scene_vec,
+        })
+    }
+
+    /// Encode `[B, C_in, H, W]` into [`NeckInputs`], dropping `s0` (`[B, c0, H, W]`) and `s1`
+    /// (`[B, c1, H/2, W/2]`) immediately after `down1`/`down2` so their GPU buffers return to
+    /// the pool before the remaining encoder stages and neck execute.
+    pub(crate) fn forward_neck_inputs(&self, x: &Tensor) -> Result<NeckInputs> {
+        self.forward_neck_inputs_opt(x, true)
+    }
+
+    /// Like [`Self::forward_neck_inputs`], skipping `scene_vec` (`GAP/GMP/cat`) when `need_scene_vec == false`.
+    pub(crate) fn forward_neck_inputs_opt(&self, x: &Tensor, need_scene_vec: bool) -> Result<NeckInputs> {
+        self.validate_input(x)?;
+        let ckpt = self.grad_checkpoint;
+
+        let s1 = {
+            let s0 = run_gn_res_block(&self.stem_res, &self.stem_conv.forward(x)?, ckpt)?;
+            let d1 = self.down1.forward(&s0)?;
+            drop(s0);
+            run_gn_res_block(&self.stage1, &d1, ckpt)?
+        };
+        let s2 = {
+            let d2 = self.down2.forward(&s1)?;
+            drop(s1);
+            run_gn_res_block(&self.stage2, &d2, ckpt)?
+        };
+        self.forward_from_s2(s2, need_scene_vec)
     }
 }
 

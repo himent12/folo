@@ -6,6 +6,9 @@ mod batched;
 mod planner;
 mod rollout_and_temporal;
 mod sampler_calibration;
+mod speed_parity;
+
+use std::sync::{Mutex, MutexGuard};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -14,6 +17,13 @@ use folo_nn::Module;
 use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
 
 use folo_omni::{FoloOmniModel, LatentOmniModel, OmniModelConfig, OmniScale};
+
+/// Serialize GPU tests that assert exact `ForwardPlans` replay counts against the process-global
+/// `GpuContext` plan store (`MAX_PLANS = 8`, single active recorder).
+pub fn gpu_plan_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn gpu() -> Option<Device> {
     let ctx = match folo_gpu::GpuContext::shared() {

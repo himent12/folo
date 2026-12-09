@@ -7,7 +7,7 @@ use folo_nn::{Conv2d, Conv2dConfig, Forward, Module, TensorKind, init};
 use folo_vision::model::v2::space_to_depth_2x2;
 
 use super::bridge::FuturePyramid;
-use super::encoder::PerceptionPyramid;
+use super::encoder::{NeckInputs, PerceptionPyramid};
 use super::ops::{ConvGnSilu, GnResBlock, match_dtype, upsample_to};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
@@ -95,33 +95,70 @@ impl OmniNeck {
         })
     }
 
+    fn forward_levels(&self, s2: &Tensor, p3: &Tensor, p4: &Tensor, p5: &Tensor) -> Result<OmniNeckFeatures> {
+        let (_, _, h4, w4) = p4.dims4()?;
+        let (_, _, h3, w3) = p3.dims4()?;
+
+        let td4 = {
+            let up5 = upsample_to(p5, [h4, w4])?;
+            let up5_dt = up5.dtype();
+            let td4_cat = Tensor::cat(&[up5, match_dtype(p4, up5_dt)?], 1)?;
+            self.td4_res.forward(&self.td4_proj.forward(&td4_cat)?)?
+        };
+
+        let n3 = {
+            let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(s2)?)?;
+            let up4 = upsample_to(&td4, [h3, w3])?;
+            let up4_dt = up4.dtype();
+            let out3_cat = Tensor::cat(&[up4, match_dtype(p3, up4_dt)?, match_dtype(&p2_spd, up4_dt)?], 1)?;
+            self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)?
+        };
+
+        let n4 = {
+            let d3 = self.down3.forward(&n3)?;
+            let d3_dt = d3.dtype();
+            let out4_cat = Tensor::cat(&[d3, match_dtype(&td4, d3_dt)?], 1)?;
+            self.out4_res.forward(&self.out4_proj.forward(&out4_cat)?)?
+        };
+        drop(td4);
+
+        let n5 = {
+            let d4 = self.down4.forward(&n4)?;
+            let d4_dt = d4.dtype();
+            let out5_cat = Tensor::cat(&[d4, match_dtype(p5, d4_dt)?], 1)?;
+            self.out5_res.forward(&self.out5_proj.forward(&out5_cat)?)?
+        };
+
+        Ok(OmniNeckFeatures { n3, n4, n5 })
+    }
+
     /// Fuse [`PerceptionPyramid`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n3, n4, n5 }`.
     pub fn forward(&self, pyr: &PerceptionPyramid) -> Result<OmniNeckFeatures> {
+        self.forward_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
+    }
+
+    /// Fuse compact [`NeckInputs`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n3, n4, n5 }`.
+    pub(crate) fn forward_from_inputs(&self, pyr: &NeckInputs) -> Result<OmniNeckFeatures> {
+        self.forward_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
+    }
+
+    /// Compute only the stride-8 `n3` neck feature map from [`NeckInputs`], skipping the
+    /// bottom-up P4 (`down3`, `out4`) and P5 (`down4`, `out5`) stages when seeding `prev_n3`.
+    pub(crate) fn forward_n3_only(&self, pyr: &NeckInputs) -> Result<Tensor> {
         let (_, _, h4, w4) = pyr.p4.dims4()?;
         let (_, _, h3, w3) = pyr.p3.dims4()?;
 
-        let up5 = upsample_to(&pyr.p5, [h4, w4])?;
-        let up5_dt = up5.dtype();
-        let td4_cat = Tensor::cat(&[up5, match_dtype(&pyr.p4, up5_dt)?], 1)?;
-        let td4 = self.td4_res.forward(&self.td4_proj.forward(&td4_cat)?)?;
-
+        let td4 = {
+            let up5 = upsample_to(&pyr.p5, [h4, w4])?;
+            let up5_dt = up5.dtype();
+            let td4_cat = Tensor::cat(&[up5, match_dtype(&pyr.p4, up5_dt)?], 1)?;
+            self.td4_res.forward(&self.td4_proj.forward(&td4_cat)?)?
+        };
         let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(&pyr.s2)?)?;
         let up4 = upsample_to(&td4, [h3, w3])?;
         let up4_dt = up4.dtype();
         let out3_cat = Tensor::cat(&[up4, match_dtype(&pyr.p3, up4_dt)?, match_dtype(&p2_spd, up4_dt)?], 1)?;
-        let n3 = self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)?;
-
-        let d3 = self.down3.forward(&n3)?;
-        let d3_dt = d3.dtype();
-        let out4_cat = Tensor::cat(&[d3, match_dtype(&td4, d3_dt)?], 1)?;
-        let n4 = self.out4_res.forward(&self.out4_proj.forward(&out4_cat)?)?;
-
-        let d4 = self.down4.forward(&n4)?;
-        let d4_dt = d4.dtype();
-        let out5_cat = Tensor::cat(&[d4, match_dtype(&pyr.p5, d4_dt)?], 1)?;
-        let n5 = self.out5_res.forward(&self.out5_proj.forward(&out5_cat)?)?;
-
-        Ok(OmniNeckFeatures { n3, n4, n5 })
+        self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)
     }
 }
 
@@ -199,7 +236,7 @@ impl PredictiveFusionLevel {
         // `GradScaler(65536.0)`.
         let dt = gate.dtype();
         let under_autocast = folo_core::autocast_dtype().is_some();
-        let upcast = under_autocast || self.gamma.dtype() != dt;
+        let upcast = (under_autocast && is_grad_enabled()) || self.gamma.dtype() != dt;
         let target_dt = if upcast { DType::F32 } else { dt };
 
         let n_c = match_dtype(n, target_dt)?;

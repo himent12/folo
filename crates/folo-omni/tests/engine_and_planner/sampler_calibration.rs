@@ -245,6 +245,7 @@ fn gpu_forward_plans_replay_4_and_8_step_calibrated_future_pyramid() {
     let Some(gpu_dev) = gpu() else {
         return;
     };
+    let _gpu_guard = crate::gpu_plan_lock();
     for num_steps in [4usize, 8usize] {
         let sample_cfg = SampleConfig::new(OdeSolver::Euler, num_steps);
         let cpu_model = make_tiny_model(

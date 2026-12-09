@@ -9,7 +9,7 @@ use folo_core::rng::Rng;
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
 
 use super::neck::OmniNeckFeatures;
-use super::ops::{ConvGnSilu, match_dtype, safe_groups};
+use super::ops::{ConvGnSilu, match_dtype, safe_groups, spatial_max_safe};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 
@@ -35,6 +35,28 @@ pub struct OmniPerceptionContext {
     pub delta_n3: Tensor,
     /// Global P5 scene descriptor `cat[GAP(p5), GMP(p5)]` `[B, 2 * enc_c5]`.
     pub scene_vec: Tensor,
+}
+
+/// Precomputed Vision → World conditioning tensors extracted ONCE per environment step outside
+/// the multi-step ODE loop (and optionally cached across consecutive `TemporalDetectEngine` frames).
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedObjectPrior {
+    /// Bottleneck spatial residual `[B, c_mid, H/8, W/8]`.
+    pub spatial: Tensor,
+    /// AdaGN conditioning vector residual `[B, cond_dim]`.
+    pub cond: Tensor,
+    /// Optional pre-pooled object grounding `[B, 2 * nc + neck_c3]` =
+    /// `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]` for [`super::dynamics::OmniRewardDoneHead`].
+    pub grounding: Option<Tensor>,
+}
+
+/// Pre-pool object-grounding descriptor `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]` once per step.
+pub(crate) fn pool_object_grounding(s3: &Tensor, delta_n3: &Tensor) -> Result<Tensor> {
+    let s3_mean = s3.mean([2, 3], false)?;
+    let dt = s3_mean.dtype();
+    let s3_max = spatial_max_safe(s3, dt)?;
+    let dn3_abs_mean = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?;
+    Ok(Tensor::cat(&[s3_mean, s3_max, dn3_abs_mean], 1)?)
 }
 
 /// Vision → World bridge injecting spatial object/motion priors into `OmniDynamicsCore`'s `H/8`
@@ -157,6 +179,20 @@ impl ObjectPriorInjector {
         let cond_delta = self.cond_fc2.forward(&g_hid)?;
 
         Ok((spatial_delta, cond_delta))
+    }
+
+    /// Precompute `(spatial_delta, cond_delta)` and optional pooled object grounding ONCE per
+    /// environment step outside multi-step ODE / CFG loops so [`OmniPerceptionContext`] can be
+    /// dropped before `OmniDynamicsCore` allocates its UNet buffers.
+    pub(crate) fn prepare(
+        &self,
+        ctx: &OmniPerceptionContext,
+        include_grounding: bool,
+    ) -> Result<PreparedObjectPrior> {
+        let (spatial, cond) = self.forward(ctx)?;
+        let grounding =
+            if include_grounding { Some(pool_object_grounding(&ctx.s3, &ctx.delta_n3)?) } else { None };
+        Ok(PreparedObjectPrior { spatial, cond, grounding })
     }
 }
 

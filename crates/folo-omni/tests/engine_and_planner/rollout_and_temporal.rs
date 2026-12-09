@@ -455,6 +455,7 @@ fn temporal_detect_transactional_rollback_and_rollout_done_nan_guard() {
 #[test]
 fn gpu_omni_rollout_parity_and_plan_replays() {
     let Some(dev) = gpu() else { return };
+    let _gpu_guard = crate::gpu_plan_lock();
     let mut rng = Rng::seed(404);
     let cfg = OmniModelConfig::new(
         OmniScale::TinyTest,
@@ -528,6 +529,7 @@ fn prev_n3_perception_parity_and_gpu_vision_plan_replays() {
     let Ok(dev) = folo_gpu::init() else {
         return;
     };
+    let _gpu_guard = crate::gpu_plan_lock();
     let mut gpu_model = model.clone_weights().unwrap();
     gpu_model.to_device(dev).unwrap();
     gpu_model.eval();
@@ -717,6 +719,7 @@ fn detect_image_respects_live_detect_head_has_iou_head_toggle() {
     assert!(!cpu_no_iou.is_empty(), "toggling has_iou_head=false must emit non-IoU detections");
 
     let Some(dev) = gpu() else { return };
+    let _gpu_guard = crate::gpu_plan_lock();
 
     // Case A: Toggle `has_iou_head = false` BEFORE warming `vision_plans`.
     let mut gpu_pre = cpu_model.clone_weights().unwrap();

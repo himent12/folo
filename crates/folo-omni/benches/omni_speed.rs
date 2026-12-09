@@ -137,6 +137,7 @@ fn bench_single_image_detection(dtypes: &[(&str, DType)], dev: Device) {
                 let _ = omni.detect_image(&frame, &nms, DEFAULT_IOU_FUSION_ALPHA).expect("omni detect");
             }
             sync(dev);
+            let omni_rep0 = omni.vision_plan_replays();
             let t0 = Instant::now();
             for _ in 0..iters {
                 let _ = omni.detect_image(&frame, &nms, DEFAULT_IOU_FUSION_ALPHA).expect("omni detect");
@@ -144,6 +145,7 @@ fn bench_single_image_detection(dtypes: &[(&str, DType)], dev: Device) {
             sync(dev);
             let omni_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
             let omni_fps = 1000.0 / omni_ms;
+            let omni_rep = omni.vision_plan_replays() - omni_rep0;
 
             let pred = make_v2_nano_predictor(size as u32, dtype, dev);
             for _ in 0..warmup {
@@ -159,8 +161,9 @@ fn bench_single_image_detection(dtypes: &[(&str, DType)], dev: Device) {
             let v2_fps = 1000.0 / v2_ms;
 
             println!(
-                "{dt_name} {size:3}x{size:<3} | FoloOmniModel: {omni_ms:6.3} ms ({omni_fps:7.1} FPS) | FoloV2Model: {v2_ms:6.3} ms ({v2_fps:7.1} FPS) | ratio: {:.2}x",
-                v2_ms / omni_ms
+                "{dt_name} {size:3}x{size:<3} | FoloOmniModel: {omni_ms:6.3} ms ({omni_fps:7.1} FPS, rep {omni_rep}/{iters}) | FoloV2Model: {v2_ms:6.3} ms ({v2_fps:7.1} FPS) | ratio: {:.2}x{}",
+                v2_ms / omni_ms,
+                omni.vision_plan_refusal().map_or_else(String::new, |r| format!(" | refusal={r}"))
             );
         }
     }
@@ -232,17 +235,23 @@ fn bench_temporal_detect(dtypes: &[(&str, DType)], dev: Device) {
     let frames = make_arena_frames(64, warmup + iters + 2);
 
     for &(dt_name, dtype) in dtypes {
-        for fusion in [true, false] {
+        for (tag, fusion, emit_ant) in [
+            ("fusion=ON  ant=ON ", true, true),
+            ("fusion=OFF ant=ON ", false, true),
+            ("fusion=ON  ant=OFF", true, false),
+        ] {
             let omni = make_omni_nano(64, 9, dtype, dev);
             let mut eng = TemporalDetectEngine::new(omni, nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
                 .expect("TemporalDetectEngine::new")
-                .with_predictive_fusion(fusion);
+                .with_predictive_fusion(fusion)
+                .with_emit_anticipated(emit_ant);
             let _ = eng.reset(&frames[0], 42).expect("reset");
             for i in 0..warmup {
                 let act = Action::Discrete((i % 9) as u32);
                 let _ = eng.detect_next(&frames[i + 1], Some(&act)).expect("warmup");
             }
             sync(dev);
+            let rep0 = eng.plan_replays();
             let t0 = Instant::now();
             for i in 0..iters {
                 let act = Action::Discrete(((warmup + i) % 9) as u32);
@@ -251,8 +260,11 @@ fn bench_temporal_detect(dtypes: &[(&str, DType)], dev: Device) {
             sync(dev);
             let ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
             let fps = 1000.0 / ms;
-            let tag = if fusion { "fusion=ON " } else { "fusion=OFF" };
-            println!("{dt_name} {tag} | {ms:7.3} ms/frame | {fps:7.1} FPS");
+            let rep = eng.plan_replays() - rep0;
+            println!(
+                "{dt_name} {tag} | {ms:7.3} ms/frame | {fps:7.1} FPS | rep {rep}/{iters}{}",
+                eng.plan_refusal().map_or_else(String::new, |r| format!(" | refusal={r}"))
+            );
         }
     }
 }
@@ -295,6 +307,7 @@ fn bench_batched_rollout(dtypes: &[(&str, DType)], dev: Device) {
             let _ = omni_bat.decode_branch_detections(fp, &nms, DEFAULT_IOU_FUSION_ALPHA).expect("decode");
         }
         sync(dev);
+        let frep0 = omni_bat.future_head_plan_replays();
         let t_det = Instant::now();
         for _ in 0..iters {
             let st = omni_bat.step_batch_latents(&actions).expect("step_batch_latents");
@@ -304,6 +317,7 @@ fn bench_batched_rollout(dtypes: &[(&str, DType)], dev: Device) {
         sync(dev);
         let omni_det_ms = t_det.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
         let omni_det_br_s = (batch as f64) * 1000.0 / omni_det_ms;
+        let omni_frep = omni_bat.future_head_plan_replays() - frep0;
 
         // 3. Standalone BatchedRolloutEngine (FlowWorldModel)
         let world = make_world_nano(64, 9, dtype, dev);
@@ -329,7 +343,7 @@ fn bench_batched_rollout(dtypes: &[(&str, DType)], dev: Device) {
             omni_bat.plan_refusal().map_or_else(String::new, |r| format!(" | refusal={r}"))
         );
         println!(
-            "{dt_name} Omni B={batch} lat+future_det | {omni_det_ms:6.2} ms/step | {omni_det_br_s:7.0} br/s"
+            "{dt_name} Omni B={batch} lat+future_det | {omni_det_ms:6.2} ms/step | {omni_det_br_s:7.0} br/s | future_rep={omni_frep}/{iters}"
         );
         println!(
             "{dt_name} World B={batch} step_batch    | {world_ms:6.2} ms/step | {world_br_s:7.0} br/s | replays={world_rep}/{iters}",
@@ -401,6 +415,7 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
             }
             sync(dev);
             let rep_o0 = pl_obj.engine().plan_replays();
+            let frep_o0 = pl_obj.engine().future_head_plan_replays();
             let t1 = Instant::now();
             for _ in 0..decisions {
                 let _ = pl_obj.plan_from_state(&root_omni).expect("plan");
@@ -409,6 +424,7 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
             let obj_ms = t1.elapsed().as_secs_f64() * 1000.0 / (decisions as f64);
             let obj_hz = 1000.0 / obj_ms;
             let rep_o = pl_obj.engine().plan_replays() - rep_o0;
+            let frep_o = pl_obj.engine().future_head_plan_replays() - frep_o0;
 
             // 3. Standalone WorldPlanner (FlowWorldModel)
             let m_world = make_world_nano(64, 4, dtype, dev);
@@ -429,7 +445,7 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
             let w_hz = 1000.0 / w_ms;
 
             println!(
-                "{label:<35} | Omni(Rew): {fast_ms:6.2}ms ({fast_hz:5.1}Hz, rep {rep_f}) | Omni(Obj): {obj_ms:6.2}ms ({obj_hz:5.1}Hz, rep {rep_o}) | World: {w_ms:6.2}ms ({w_hz:5.1}Hz)"
+                "{label:<35} | Omni(Rew): {fast_ms:6.2}ms ({fast_hz:5.1}Hz, rep {rep_f}) | Omni(Obj): {obj_ms:6.2}ms ({obj_hz:5.1}Hz, rep {rep_o}, fut {frep_o}) | World: {w_ms:6.2}ms ({w_hz:5.1}Hz)"
             );
         }
     }
