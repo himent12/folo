@@ -1,7 +1,9 @@
 //! Validation and state-materialization helpers for [`super::BatchedOmniRolloutEngine`].
 
-use folo_core::{DType, Device, Tensor, TensorId, no_grad};
+use folo_core::{DType, Device, Tensor, TensorId, no_grad, with_autocast};
 use folo_gpu::ForwardPlans;
+use folo_vision::nms::{Detection, NmsConfig};
+use folo_world::SampleConfig;
 
 #[inline]
 pub(super) fn make_broadcast_root_tag(engine_id: u64, context: &Tensor) -> (u64, TensorId, u64) {
@@ -13,8 +15,9 @@ use crate::model::{FoloOmniModel, FuturePyramid, PreparedObjectPrior};
 
 use super::super::OmniModel;
 use super::super::helpers::{
-    encode_prev_n3_from_context, ensure_tight_dense, make_prev_n3_tag, resolve_restored_prev_n3, tile_batch,
-    validate_action_history, validate_future_pyramid, validate_memory, validate_prev_n3,
+    check_wasm_gpu_readback, encode_prev_n3_from_context, ensure_tight_dense, future_pyramid_pixel_hw,
+    make_prev_n3_tag, resolve_restored_prev_n3, tile_batch, validate_action_history, validate_future_pyramid,
+    validate_memory, validate_prev_n3,
 };
 use super::super::rollout::OmniRolloutState;
 use super::state::BatchedOmniState;
@@ -304,4 +307,90 @@ pub(super) fn run_batched_perception_planned(
         return Err(OmniError::Invalid("run_batched_perception_planned: missing prior outputs".into()));
     };
     Ok((Some(PreparedObjectPrior { spatial, cond, grounding }), next_prev_n3))
+}
+
+/// Decode a latent tensor `[N, C_z, H_op, W_op]` using explicit `cfg.clamp_output`.
+pub(super) fn decode_batched_latents<M: OmniModel>(
+    model: &M,
+    device: Device,
+    dtype: DType,
+    latents: &Tensor,
+    cfg: &SampleConfig,
+) -> Result<Tensor> {
+    cfg.validate()?;
+    let codec = model.codec();
+    let c_z = codec.latent_channels();
+    let (n, c, h, w) = latents.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "BatchedOmniRolloutEngine::decode_latents: expected [N, {c_z}, H, W], got {:?}",
+            latents.dims()
+        ))
+    })?;
+    if n == 0 || c != c_z || h == 0 || w == 0 {
+        return Err(OmniError::Invalid(format!(
+            "BatchedOmniRolloutEngine::decode_latents: invalid shape [{n}, {c}, {h}, {w}]"
+        )));
+    }
+    if latents.device() != device {
+        return Err(OmniError::Invalid(format!(
+            "BatchedOmniRolloutEngine::decode_latents: device {:?} != engine device {device:?}",
+            latents.device()
+        )));
+    }
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Tensor> {
+        let mut z = ensure_tight_dense(latents)?;
+        if z.dtype() != dtype {
+            z = z.to_dtype(dtype)?;
+        }
+        if codec.is_pixel_identity() {
+            if cfg.clamp_output { Ok(z.clamp(-1.0, 1.0)?) } else { Ok(z) }
+        } else {
+            Ok(codec.decode(&z)?.mul_scalar(2.0)?.sub_scalar(1.0)?)
+        }
+    })
+}
+
+/// Decode the leading `active_branches` (`<= B`) branches of `step_future` in ONE batched
+/// `decode_future_head_eval` pass using `future_head_plans`.
+pub(super) fn decode_active_branch_detections_inner(
+    omni: &FoloOmniModel,
+    device: Device,
+    future_head_plans: &ForwardPlans,
+    step_future: &FuturePyramid,
+    active_branches: usize,
+    nms: &NmsConfig,
+    iou_alpha: f32,
+) -> Result<Vec<Vec<Detection>>> {
+    let (b, _, _, _) = step_future.f3.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "BatchedOmniRolloutEngine::decode_branch_detections: expected 4-D f3, got {:?}",
+            step_future.f3.dims()
+        ))
+    })?;
+    if active_branches > b {
+        return Err(OmniError::Invalid(format!(
+            "BatchedOmniRolloutEngine::decode_branch_detections: active_branches ({active_branches}) > batch ({b})"
+        )));
+    }
+    if active_branches == 0 {
+        return Ok(Vec::new());
+    }
+    check_wasm_gpu_readback(device, "BatchedOmniRolloutEngine::decode_branch_detections")?;
+    let input_hw = future_pyramid_pixel_hw(step_future, omni)?;
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Vec<Vec<Detection>>> {
+        let sliced;
+        let fp = if active_branches == b {
+            step_future
+        } else {
+            sliced = FuturePyramid {
+                f3: step_future.f3.narrow(0, 0, active_branches)?.contiguous()?,
+                f4: step_future.f4.narrow(0, 0, active_branches)?.contiguous()?,
+                f5: step_future.f5.narrow(0, 0, active_branches)?.contiguous()?,
+            };
+            &sliced
+        };
+        omni.decode_future_detections_planned(fp, input_hw, nms, iou_alpha, Some(future_head_plans))
+    })
 }
