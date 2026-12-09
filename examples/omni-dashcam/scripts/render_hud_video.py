@@ -79,52 +79,6 @@ F_TINY = load_font(False, True, 10)
 F_PILL = load_font(True, False, 10)
 
 
-def box_iou(a, b) -> float:
-    ax1, ay1, ax2, ay2 = a["cx"] - 0.5 * a["w"], a["cy"] - 0.5 * a["h"], a["cx"] + 0.5 * a["w"], a["cy"] + 0.5 * a["h"]
-    bx1, by1, bx2, by2 = b["cx"] - 0.5 * b["w"], b["cy"] - 0.5 * b["h"], b["cx"] + 0.5 * b["w"], b["cy"] + 0.5 * b["h"]
-    inter = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(0.0, min(ay2, by2) - max(ay1, by1))
-    union = max(1e-6, a["w"] * a["h"] + b["w"] * b["h"] - inter)
-    return inter / union
-
-
-def interpolate_boxes(b0, b1, alpha: float):
-    if alpha <= 0.001 or not b1:
-        return b0
-    if alpha >= 0.999:
-        return b1
-    used1 = [False] * len(b1)
-    out = []
-    for a in b0:
-        best_j, best_sc = None, 0.0
-        for j, b in enumerate(b1):
-            if used1[j] or b["class_id"] != a["class_id"]:
-                continue
-            iou = box_iou(a, b)
-            dist = math.hypot(a["cx"] - b["cx"], a["cy"] - b["cy"])
-            if iou > 0.15 or dist < 0.10:
-                sc = iou + max(0.0, 0.12 - dist)
-                if sc > best_sc:
-                    best_sc, best_j = sc, j
-        if best_j is not None:
-            used1[best_j] = True
-            b = b1[best_j]
-            out.append({
-                "class_id": a["class_id"],
-                "class_name": a["class_name"],
-                "cx": a["cx"] * (1 - alpha) + b["cx"] * alpha,
-                "cy": a["cy"] * (1 - alpha) + b["cy"] * alpha,
-                "w": a["w"] * (1 - alpha) + b["w"] * alpha,
-                "h": a["h"] * (1 - alpha) + b["h"] * alpha,
-                "score": a["score"] * (1 - alpha) + b["score"] * alpha,
-            })
-        elif alpha < 0.65:
-            out.append(a)
-    for j, b in enumerate(b1):
-        if not used1[j] and alpha >= 0.35:
-            out.append(b)
-    return out
-
-
 def draw_dashed_rect(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, col, width: int = 2, dash: int = 7, gap: int = 5):
     for side in ("top", "bottom", "left", "right"):
         if side in ("top", "bottom"):
@@ -240,11 +194,8 @@ def main():
         hd_dir = demo_dir / "hd_720" / cid
 
         for fi in range(clip["video_frames"]):
-            tick_f = fi / 5.0
-            ti = min(len(ticks) - 1, int(tick_f))
-            ti_next = min(len(ticks) - 1, ti + 1)
-            alpha = tick_f - ti if ti < len(ticks) - 1 else 0.0
-            tk, tk_next = ticks[ti], ticks[ti_next]
+            ti = min(len(ticks) - 1, fi // 5)
+            tk = ticks[ti]
 
             if fi % 5 == 0:
                 hist_risk.append(tk["cur_corridor_risk"])
@@ -285,9 +236,10 @@ def main():
             od.line([poly[3], poly[2]], fill=corr_edge, width=2)
             od.line([poly[1], poly[2]], fill=corr_edge, width=1)
 
-            cur_boxes = interpolate_boxes(tk["cur_boxes"], tk_next["cur_boxes"], alpha)
-            fut2_boxes = interpolate_boxes(tk["fut_h2_boxes"], tk_next["fut_h2_boxes"], alpha)
-            fut4_boxes = interpolate_boxes(tk["fut_h4_boxes"], tk_next["fut_h4_boxes"], alpha)
+            # Hold the latest causal 4 Hz detections and forecasts between ticks (no lookahead).
+            cur_boxes = tk["cur_boxes"]
+            fut2_boxes = tk["fut_h2_boxes"]
+            fut4_boxes = tk["fut_h4_boxes"]
 
             for fb in sorted(fut4_boxes, key=lambda x: -x["score"])[:10]:
                 col = CLS_COL.get(fb["class_id"], FG)

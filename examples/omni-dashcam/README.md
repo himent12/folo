@@ -138,8 +138,11 @@ All 192×192 runs (`V2`, `V3-Ep16`, `V3.5-Ep2`) were evaluated on the **exact sa
 - **Pseudo-labels & instruction annotations:** box `mAP@50` is graded against single-pass `folo-s-coco` teacher
   pseudo-labels on the validation split (4-view TTA on train). `Instruction Agreement` compares chosen actions against
   the Roadscapes dataset's VLM-generated driving instruction annotations (`roadscapes_video_test.csv`, not human-verified).
-- **Action conditioning:** open-loop forecasting feeds offline optical-flow-derived discrete actions extracted from each
-  clip while withholding all future image frames.
+- **Action conditioning & preprocessing revision:** open-loop forecasting feeds offline optical-flow-derived discrete
+  actions extracted from each clip while withholding all future image frames. The historical V1–V3.5 table numbers
+  below were produced with a 3-tap `[0.25, 0.5, 0.25]` action-smoothing kernel prior to hardening
+  `scripts/download_roadscapes.py` to strictly causal `[0.25, 0.75]` backward-only smoothing, so fresh runs with the
+  published script may vary slightly.
 
 `V1` was an earlier `128×128` 156-clip baseline (higher `Copy-Last` PSNR floor `19.46 dB`) included for progression
 context. `V3-Ep16` and `V3.5-Ep2` were trained online on **NVIDIA A100-SXM4-40GB** (`Vulkan`, `F16 AMP`).
