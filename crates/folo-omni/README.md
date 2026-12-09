@@ -32,11 +32,24 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
   - **`BatchedOmniRolloutEngine`**: evaluates `B` parallel counterfactual trajectories in one batched GPU pass with
     `ForwardPlans::run_many`, Common Random Numbers (`BatchedNoiseMode::Shared`), on-device `select_branches()`,
     latent-only `step_batch_latents()`, and single-pass batched `decode_branch_detections()` (zero pixel decode).
-- **Object-Aware GPU MPC planner (`OmniPlanner` & `ObjectAwareBranchScorer`)**:
+- **Object-Aware & Policy-Guided GPU MPC planner (`OmniPlanner` & `ObjectAwareBranchScorer`)**:
   - Supports all four MPC strategies (`Exhaustive`, `BeamSearch` with on-device `select_branches`, `Cem`, `Mppi`),
     deterministic `f64` scoring over all five `folo_api::OmniPlanObjective` variants (`NeuralReward`, `Approach`,
     `Avoid`, `AlignAxis`, `KeepVisible`), zero-shot goal switching via `set_objectives()`, fast-path skipping of
-    `decode_future_head` when only `NeuralReward` is active, and optional terminal `WorldValueHead` bootstrapping.
+    `decode_future_head` when only `NeuralReward` is active, optional terminal `WorldValueHead` or `OmniActorCritic`
+    bootstrapping, TD-MPC2 policy-guided proposal trajectories (`policy_prior_fraction`), and `BeamSearch` policy prior
+    bonuses (`policy_prior_weight`).
+- **Native DreamerV3 / TD-MPC2 Imagination Actor-Critic RL (`rl/`)**:
+  - **`OmniActorCritic`**: object- and memory-aware Actor (`OmniPolicyHead` — DreamerV3 unimix categorical or
+    bounded tanh-Gaussian) and Twin/Ensemble `SymlogTwoHot` distributional Critics (`Min` / `Mean` aggregation)
+    operating directly over `FoloOmniModel`'s shared perception pyramid (`[GAP(n3), GMP(n3), GAP(s3), GMP(s3),
+    GAP(|delta_n3|), scene_vec]` + optional `[GAP(memory), GMP(memory)]`) with zero duplicate pixel encoders.
+  - **`OmniRlTrainer`** *(native, CPU + GPU + F16 AMP)*: trains directly inside `BatchedOmniRolloutEngine`
+    imagination rollouts over neural rewards and/or zero-shot `OmniPlanObjective`s with survival-weighted TD(λ)
+    returns, DreamerV3 5th/95th percentile `ReturnNormalizer`, slow-EMA target critic regularization, optional offline
+    TD(λ) critic grounding & behavior-cloning anchor, and Dyna-style `collect_env_episodes`.
+  - **Unified `.folo` persistence (`folo.task = "omni-rl"`)**: `wasm32`-clean byte IO and native atomic save/load/inspect
+    preserving live Actor, live Critics, slow-EMA target Critics, `ActionSpace`, and `ReturnNormalizer` state.
 - **Unified `.folo` container (`folo.task = "omni"`)**: `wasm32`-clean byte serialization plus native atomic save,
   load, inspect, F16 export, and full resumable checkpoints (`weights/last.folo`, `weights/best.folo`).
 - **Multi-task joint objective & trainer (`objective/`, `train/`)**:
@@ -75,11 +88,20 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (`select_branches`, `step_batch_latents`, `decode_branch_detections`) |
 | [src/engine/batched/helpers.rs](src/engine/batched/helpers.rs) | Context shape and state validation/broadcast helpers for `BatchedOmniRolloutEngine` |
 | [src/engine/batched/state.rs](src/engine/batched/state.rs) | `BatchedOmniState` and `BatchedOmniStep` batched decoding helpers |
-| [src/planner/mod.rs](src/planner/mod.rs) | `OmniPlannerConfig` and `OmniPlanner` with zero-shot objective switching and warm-start shifting |
+| [src/planner/mod.rs](src/planner/mod.rs) | `OmniPlannerConfig` and `OmniPlanner` with zero-shot objective switching, `OmniActorCritic` policy guidance, and warm-start shifting |
 | [src/planner/objectives.rs](src/planner/objectives.rs) | `ObjectAwareBranchScorer` validating and scoring `folo_api::OmniPlanObjective` in `f64` |
-| [src/planner/scoring.rs](src/planner/scoring.rs) | Discounted survival-weighted accumulator, `NeuralReward` fast path, and `WorldValueHead` terminal bootstrapping |
-| [src/planner/tree.rs](src/planner/tree.rs) | `Exhaustive` and `BeamSearch` (in-place `select_branches` + chunked) tree-search planners |
-| [src/planner/sampling.rs](src/planner/sampling.rs) | `Cem` and `Mppi` sampling-based trajectory optimization planners and warm-start shifting |
+| [src/planner/scoring.rs](src/planner/scoring.rs) | Discounted survival-weighted accumulator, `NeuralReward` fast path, `WorldValueHead` / `OmniActorCritic` terminal bootstrapping, and TD-MPC2 policy rollout proposals |
+| [src/planner/tree.rs](src/planner/tree.rs) | `Exhaustive` and policy-guided `BeamSearch` (in-place `select_branches` + chunked) tree-search planners |
+| [src/planner/sampling.rs](src/planner/sampling.rs) | TD-MPC2 policy-guided `Cem` and `Mppi` sampling-based trajectory optimization planners and warm-start shifting |
+| [src/rl/mod.rs](src/rl/mod.rs) | Native DreamerV3 / TD-MPC2 Imagination Actor-Critic module exports |
+| [src/rl/config.rs](src/rl/config.rs) | `OmniActorCriticConfig`, `OmniCriticAgg`, and native `OmniRlTrainConfig`, `OmniRlTrainReport`, `OmniCollectReport` |
+| [src/rl/features.rs](src/rl/features.rs) | `OmniRlFeatures` and zero-duplicate-CNN feature extraction (`ctx`, `state`, `batched_state`, `future`) |
+| [src/rl/dist.rs](src/rl/dist.rs) | `OmniPolicyDist` (DreamerV3 unimix categorical & bounded tanh-Gaussian log-prob, Jacobian, entropy, sampling) |
+| [src/rl/model.rs](src/rl/model.rs) | `OmniPolicyHead`, `OmniCriticNet`, `OmniCriticEnsemble`, `OmniActorCritic`, and sub-ms `select_action` |
+| [src/rl/returns.rs](src/rl/returns.rs) | Survival-weighted `compute_imagination_lambda_returns`, `compute_survival_weights`, and DreamerV3 `ReturnNormalizer` |
+| [src/rl/io.rs](src/rl/io.rs) | `.folo` (`folo.task = "omni-rl"`) `wasm32`-clean byte IO and native save/load/inspect |
+| [src/rl/episodes.rs](src/rl/episodes.rs) | Native `OmniRlEpisode` dataset encoding, reset-safe context/history packing, and cached feature extraction |
+| [src/rl/trainer.rs](src/rl/trainer.rs) | Native `OmniRlTrainer` (imagination rollouts, TD(λ) twin critics, slow-EMA reg, offline grounding, BC, Dyna `collect_env_episodes`) |
 | [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig` (Rectified Flow + object-aware + future + temporal occlusion hyperparameters & validation) |
 | [src/objective/mask.rs](src/objective/mask.rs) | `build_object_weight_map`, `combine_frame_boxes`, and on-device `build_pseudo_saliency_weight_map` |
@@ -96,5 +118,6 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/model.rs](tests/model.rs) | Config, scales, rectangular shapes, zero-init invariants, finite-diff `grad_check`, checkpointing, `RolloutEngine`, `LatentOmniModel`, and `.folo` IO tests |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
 | [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, calibrated multi-step ODE `FuturePyramid` emission (`sampler_calibration.rs`), `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `ObjectAwareBranchScorer`, and `OmniPlanner` (CPU + GPU) |
+| [tests/rl/main.rs](tests/rl/main.rs) | Integration tests for `folo_omni::rl`: survival-weighted TD(λ) & `ReturnNormalizer` (`returns_and_io.rs`), `folo.task = "omni-rl"` round-trips, finite-diff `grad_check` & GPU/CPU parity (`model_and_grad.rs`), imagination RL convergence, Dyna `collect_env_episodes`, and Policy-Guided GPU MPC (`imagination_and_mpc.rs`) |
 | [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, causal high-`t` calibration & self-perceptual loss (`perceptual_and_fp_cal.rs`), joint/vision-only/self-supervised convergence, temporal occlusion recovery, `vision_transfer`, `rare_class_oversample`, `into_best_model` peak-epoch restoration & `Joint` `val_det_loss` (`best_and_val_det.rs`, `best_resume_and_val_edges.rs`), bit-exact resume (`AdamW`/`MuSgd` + BPTT + Self-Forcing), and GPU F16 AMP smoke tests |
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |

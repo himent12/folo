@@ -23,6 +23,7 @@ pub mod io;
 pub mod model;
 pub mod objective;
 pub mod planner;
+pub mod rl;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod train;
 
@@ -52,6 +53,19 @@ pub use objective::{
     corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
 };
 pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
+pub use rl::{
+    OMNI_RL_FAMILY, OMNI_RL_FORMAT_SPEC, OMNI_RL_TASK, OmniActorCritic, OmniActorCriticConfig,
+    OmniActorCriticMeta, OmniCriticAgg, OmniCriticEnsemble, OmniCriticNet, OmniPolicyDist, OmniPolicyHead,
+    OmniRlFeatures, ReturnNormalizer, compute_imagination_lambda_returns, compute_survival_weights,
+    extract_rl_features_from_batched_state, extract_rl_features_from_ctx, extract_rl_features_from_future,
+    extract_rl_features_from_state, load_omni_actor_critic_from_bytes, omni_rl_task_kind,
+    write_omni_actor_critic_to_bytes,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use rl::{
+    OmniCollectReport, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainReport, OmniRlTrainer,
+    inspect_omni_actor_critic_meta, load_omni_actor_critic, save_omni_actor_critic,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{
     OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniStepBudgetOutcome, OmniTrainConfig,

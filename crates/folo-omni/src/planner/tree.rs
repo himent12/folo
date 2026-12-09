@@ -1,15 +1,17 @@
-//! Tree-search MPC strategies (`Exhaustive` and `BeamSearch` with on-device `select_branches`)
-//! over [`BatchedOmniRolloutEngine`].
+//! Tree-search MPC strategies (`Exhaustive` and policy-guided `BeamSearch` with on-device
+//! `select_branches`) over [`BatchedOmniRolloutEngine`].
 
 use std::cmp::Ordering;
 
 use folo_core::rng::Rng;
+use folo_core::{Device, no_grad};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{BatchedNoiseMode, PlanResult, PlannerConfig, WorldValueHead};
 
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
+use crate::rl::{OmniActorCritic, extract_rl_features_from_batched_state, extract_rl_features_from_state};
 
 use super::OmniPlannerConfig;
 use super::objectives::ObjectAwareBranchScorer;
@@ -55,6 +57,7 @@ pub(crate) fn plan_exhaustive<M: OmniModel>(
     config: &OmniPlannerConfig,
     scorer: &ObjectAwareBranchScorer,
     value_head: Option<&WorldValueHead>,
+    actor_critic: Option<&OmniActorCritic>,
 ) -> Result<PlanResult> {
     let ActionSpace::Discrete { names } = action_space else {
         return Err(OmniError::Invalid("Exhaustive planner requires ActionSpace::Discrete".into()));
@@ -82,7 +85,16 @@ pub(crate) fn plan_exhaustive<M: OmniModel>(
         sequences.push(seq);
     }
 
-    let eval = evaluate_omni_trajectories(engine, root_state, &sequences, config, scorer, value_head, 0)?;
+    let eval = evaluate_omni_trajectories(
+        engine,
+        root_state,
+        &sequences,
+        config,
+        scorer,
+        value_head,
+        actor_critic,
+        0,
+    )?;
     let mut best_idx = 0usize;
     let mut best_return = eval.returns[0];
     for (idx, &ret) in eval.returns.iter().enumerate().skip(1) {
@@ -111,6 +123,7 @@ struct FastBeam {
     slot: usize,
     actions: Vec<Action>,
     ret: f64,
+    prior_score: f64,
     surv: f64,
 }
 
@@ -119,11 +132,15 @@ struct ChunkedBeam {
     state: OmniRolloutState,
     actions: Vec<Action>,
     ret: f64,
+    prior_score: f64,
     surv: f64,
 }
 
 /// Batched Beam Search using on-device [`BatchedOmniRolloutEngine::select_branches`] pruning
 /// whenever `engine.batch_size() >= beam_width * branch_factor`, with chunked fallback otherwise.
+///
+/// When `actor_critic` is attached, adds `policy_prior_weight * log_pi(a | s)` guidance bonuses
+/// to beam ranking and evaluates `actor_critic` critic `V(s_H)` at the terminal horizon.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_beam<M: OmniModel>(
     engine: &mut BatchedOmniRolloutEngine<M>,
@@ -132,14 +149,37 @@ pub(crate) fn plan_beam<M: OmniModel>(
     config: &OmniPlannerConfig,
     scorer: &ObjectAwareBranchScorer,
     value_head: Option<&WorldValueHead>,
+    actor_critic: Option<&OmniActorCritic>,
     rng: &mut Rng,
     warm_start: Option<&[Action]>,
 ) -> Result<(PlanResult, OmniWarmStart)> {
     let k = branch_factor(action_space, &config.planner);
     if engine.batch_size() >= config.planner.beam_width.saturating_mul(k) {
-        plan_beam_in_place(engine, root_state, action_space, config, scorer, value_head, k, rng, warm_start)
+        plan_beam_in_place(
+            engine,
+            root_state,
+            action_space,
+            config,
+            scorer,
+            value_head,
+            actor_critic,
+            k,
+            rng,
+            warm_start,
+        )
     } else {
-        plan_beam_chunked(engine, root_state, action_space, config, scorer, value_head, k, rng, warm_start)
+        plan_beam_chunked(
+            engine,
+            root_state,
+            action_space,
+            config,
+            scorer,
+            value_head,
+            actor_critic,
+            k,
+            rng,
+            warm_start,
+        )
     }
 }
 
@@ -151,6 +191,7 @@ fn plan_beam_in_place<M: OmniModel>(
     config: &OmniPlannerConfig,
     scorer: &ObjectAwareBranchScorer,
     value_head: Option<&WorldValueHead>,
+    actor_critic: Option<&OmniActorCritic>,
     k: usize,
     rng: &mut Rng,
     warm_start: Option<&[Action]>,
@@ -160,9 +201,17 @@ fn plan_beam_in_place<M: OmniModel>(
     let repeat = config.planner.action_repeat;
     let emit_future = scorer.needs_detections();
     let sample_cfg = *engine.sample_config();
+    let prior_weight = f64::from(config.policy_prior_weight);
+    let discount = f64::from(config.planner.discount);
     engine.restore_state(root_state)?;
 
-    let mut beams = vec![FastBeam { slot: 0, actions: Vec::with_capacity(horizon), ret: 0.0, surv: 1.0 }];
+    let mut beams = vec![FastBeam {
+        slot: 0,
+        actions: Vec::with_capacity(horizon),
+        ret: 0.0,
+        prior_score: 0.0,
+        surv: 1.0,
+    }];
     let mut branches_evaluated = 0usize;
     let mut imagined_steps = 0usize;
     let mut gather_indices = Vec::with_capacity(batch_size);
@@ -186,28 +235,59 @@ fn plan_beam_in_place<M: OmniModel>(
             engine.select_branches(&gather_indices)?;
         }
 
+        // Optional policy greedy hints (continuous) and log_pi bonuses for the expanded candidates.
+        let policy_hints: Option<Vec<Action>> = if let Some(ac) = actor_critic
+            && matches!(action_space, ActionSpace::Continuous { .. })
+        {
+            let _ng = no_grad();
+            let feats = extract_rl_features_from_batched_state(
+                engine.omni_model(),
+                engine.state(),
+                Some(num_candidates),
+            )?;
+            let dist = ac.forward_actor(feats.as_tensor())?;
+            let greedy = dist.greedy_actions(action_space)?;
+            Some((0..beams.len()).map(|p| greedy[p * k].clone()).collect())
+        } else {
+            None
+        };
+
         let mut cand_returns = Vec::with_capacity(num_candidates);
+        let mut cand_priors = Vec::with_capacity(num_candidates);
         let mut cand_survivals = Vec::with_capacity(num_candidates);
         let mut cand_actions: Vec<Action> = Vec::with_capacity(num_candidates);
         step_actions.clear();
 
         for (p_idx, beam) in beams.iter().enumerate() {
             let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.get(h)) } else { None };
+            let policy_hint = policy_hints.as_ref().map(|v| &v[p_idx]);
             let children = expand_actions(
                 action_space,
                 k,
                 config.planner.init_std,
-                nominal_hint,
+                nominal_hint.or(policy_hint),
                 beam.actions.last(),
                 rng,
             );
             for act in children {
                 cand_returns.push(beam.ret);
+                cand_priors.push(beam.prior_score);
                 cand_survivals.push(beam.surv);
                 cand_actions.push(act.clone());
                 step_actions.push(act);
             }
         }
+
+        if let Some(ac) = actor_critic
+            && prior_weight > 0.0
+        {
+            let gamma_h = discount.powf((h * repeat) as f64);
+            let log_ps = evaluate_batched_log_probs(engine, ac, &cand_actions, num_candidates, action_space)?;
+            for (slot, lp) in log_ps.into_iter().enumerate() {
+                cand_priors[slot] += gamma_h * prior_weight * lp;
+            }
+        }
+
         let pad_action = step_actions[0].clone();
         while step_actions.len() < batch_size {
             step_actions.push(pad_action.clone());
@@ -218,13 +298,24 @@ fn plan_beam_in_place<M: OmniModel>(
             let rollout_step = h * repeat + r;
             let step = engine.step_batch_latents_with_options(&step_actions, &sample_cfg, emit_future)?;
             imagined_steps = imagined_steps.saturating_add(num_candidates);
-            acc.accumulate_step(engine, &step, num_candidates, rollout_step, scorer, config, value_head)?;
+            acc.accumulate_step(
+                engine,
+                &step,
+                num_candidates,
+                rollout_step,
+                scorer,
+                config,
+                value_head,
+                actor_critic,
+            )?;
         }
 
         let rets = acc.returns_f64();
         let survs = acc.survivals_f64();
         let mut order: Vec<usize> = (0..num_candidates).collect();
-        order.sort_by(|&a, &b| cmp_desc_f64(rets[a], rets[b]).then_with(|| a.cmp(&b)));
+        order.sort_by(|&a, &b| {
+            cmp_desc_f64(rets[a] + cand_priors[a], rets[b] + cand_priors[b]).then_with(|| a.cmp(&b))
+        });
 
         let keep = num_candidates.min(config.planner.beam_width);
         let mut next_beams = Vec::with_capacity(keep);
@@ -236,6 +327,7 @@ fn plan_beam_in_place<M: OmniModel>(
                 slot: cand_idx,
                 actions: seq,
                 ret: rets[cand_idx],
+                prior_score: cand_priors[cand_idx],
                 surv: survs[cand_idx],
             });
         }
@@ -254,6 +346,7 @@ fn plan_beam_chunked<M: OmniModel>(
     config: &OmniPlannerConfig,
     scorer: &ObjectAwareBranchScorer,
     value_head: Option<&WorldValueHead>,
+    actor_critic: Option<&OmniActorCritic>,
     k: usize,
     rng: &mut Rng,
     warm_start: Option<&[Action]>,
@@ -263,12 +356,15 @@ fn plan_beam_chunked<M: OmniModel>(
     let repeat = config.planner.action_repeat;
     let emit_future = scorer.needs_detections();
     let sample_cfg = *engine.sample_config();
+    let prior_weight = f64::from(config.policy_prior_weight);
+    let discount = f64::from(config.planner.discount);
     let initial_single = root_state.branch_state(0)?;
 
     let mut beams = vec![ChunkedBeam {
         state: initial_single,
         actions: Vec::with_capacity(horizon),
         ret: 0.0,
+        prior_score: 0.0,
         surv: 1.0,
     }];
     let mut branches_evaluated = 0usize;
@@ -279,21 +375,48 @@ fn plan_beam_chunked<M: OmniModel>(
         let mut top_beams: Vec<(usize, ChunkedBeam)> = Vec::with_capacity(config.planner.beam_width + 1);
         let mut cand_order_idx = 0usize;
         let need_child_states = h + 1 < horizon;
+        let gamma_h = discount.powf((h * repeat) as f64);
 
         for (p_idx, beam) in beams.iter().enumerate() {
             let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.get(h)) } else { None };
+            let policy_hint = if let Some(ac) = actor_critic
+                && matches!(action_space, ActionSpace::Continuous { .. })
+            {
+                let _ng = no_grad();
+                let feats = extract_rl_features_from_state(engine.omni_model(), &beam.state)?;
+                let dist = ac.forward_actor(feats.as_tensor())?;
+                dist.greedy_actions(action_space)?.pop()
+            } else {
+                None
+            };
             let children = expand_actions(
                 action_space,
                 k,
                 config.planner.init_std,
-                nominal_hint,
+                nominal_hint.or(policy_hint.as_ref()),
                 beam.actions.last(),
                 rng,
             );
             branches_evaluated = branches_evaluated.saturating_add(children.len());
 
+            let child_log_ps: Option<Vec<f64>> = if let Some(ac) = actor_critic
+                && prior_weight > 0.0
+            {
+                let _ng = no_grad();
+                let feats = extract_rl_features_from_state(engine.omni_model(), &beam.state)?;
+                let tiled_feats =
+                    feats.as_tensor().expand([children.len(), feats.feature_dim()])?.contiguous()?;
+                let dist = ac.forward_actor(&tiled_feats)?;
+                let lp = dist.log_prob_actions(&children, action_space)?;
+                let lp_cpu = if lp.device().is_cpu() { lp } else { lp.to_device(Device::Cpu)? };
+                Some(lp_cpu.to_vec::<f32>()?.into_iter().map(f64::from).collect())
+            } else {
+                None
+            };
+
             for (chunk_idx, act_chunk) in children.chunks(batch_size).enumerate() {
                 let chunk_len = act_chunk.len();
+                let chunk_base = chunk_idx * batch_size;
                 let mut parent_state = beam.state.clone();
                 if matches!(engine.noise_mode(), BatchedNoiseMode::Independent)
                     && (p_idx > 0 || chunk_idx > 0)
@@ -320,7 +443,16 @@ fn plan_beam_chunked<M: OmniModel>(
                     let step =
                         engine.step_batch_latents_with_options(&step_actions, &sample_cfg, emit_future)?;
                     imagined_steps = imagined_steps.saturating_add(chunk_len);
-                    acc.accumulate_step(engine, &step, chunk_len, rollout_step, scorer, config, value_head)?;
+                    acc.accumulate_step(
+                        engine,
+                        &step,
+                        chunk_len,
+                        rollout_step,
+                        scorer,
+                        config,
+                        value_head,
+                        actor_critic,
+                    )?;
                 }
 
                 let rets = acc.returns_f64();
@@ -329,9 +461,16 @@ fn plan_beam_chunked<M: OmniModel>(
                     let order_idx = cand_order_idx;
                     cand_order_idx += 1;
                     let ret = rets[slot];
+                    let prior_score = beam.prior_score
+                        + child_log_ps
+                            .as_ref()
+                            .map_or(0.0, |v| gamma_h * prior_weight * v[chunk_base + slot]);
+                    let rank_score = ret + prior_score;
                     let enters = top_beams.len() < config.planner.beam_width
                         || top_beams.last().is_some_and(|(w_idx, w_beam)| {
-                            cmp_desc_f64(ret, w_beam.ret).then_with(|| order_idx.cmp(w_idx)) == Ordering::Less
+                            cmp_desc_f64(rank_score, w_beam.ret + w_beam.prior_score)
+                                .then_with(|| order_idx.cmp(w_idx))
+                                == Ordering::Less
                         });
                     if enters {
                         let state = if need_child_states {
@@ -341,11 +480,12 @@ fn plan_beam_chunked<M: OmniModel>(
                         };
                         let mut seq = beam.actions.clone();
                         seq.push(act_chunk[slot].clone());
-                        let cand = ChunkedBeam { state, actions: seq, ret, surv: survs[slot] };
+                        let cand = ChunkedBeam { state, actions: seq, ret, prior_score, surv: survs[slot] };
                         let pos = top_beams
                             .iter()
                             .position(|(b_idx, b_beam)| {
-                                cmp_desc_f64(ret, b_beam.ret).then_with(|| order_idx.cmp(b_idx))
+                                cmp_desc_f64(rank_score, b_beam.ret + b_beam.prior_score)
+                                    .then_with(|| order_idx.cmp(b_idx))
                                     == Ordering::Less
                             })
                             .unwrap_or(top_beams.len());
@@ -362,6 +502,21 @@ fn plan_beam_chunked<M: OmniModel>(
 
     let best = &beams[0];
     finalize_beam(&best.actions, best.ret, best.surv, branches_evaluated, imagined_steps)
+}
+
+fn evaluate_batched_log_probs<M: OmniModel>(
+    engine: &BatchedOmniRolloutEngine<M>,
+    actor_critic: &OmniActorCritic,
+    actions: &[Action],
+    active: usize,
+    action_space: &ActionSpace,
+) -> Result<Vec<f64>> {
+    let _ng = no_grad();
+    let feats = extract_rl_features_from_batched_state(engine.omni_model(), engine.state(), Some(active))?;
+    let dist = actor_critic.forward_actor(feats.as_tensor())?;
+    let lp = dist.log_prob_actions(actions, action_space)?;
+    let lp_cpu = if lp.device().is_cpu() { lp } else { lp.to_device(Device::Cpu)? };
+    Ok(lp_cpu.to_vec::<f32>()?.into_iter().map(f64::from).collect())
 }
 
 fn finalize_beam(
