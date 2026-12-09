@@ -121,6 +121,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         &self.model
     }
 
+    /// Consume the engine and return the underlying [`OmniModel`].
+    pub fn into_model(self) -> M {
+        self.model
+    }
+
     /// Borrow the underlying [`FoloOmniModel`].
     pub fn omni_model(&self) -> &FoloOmniModel {
         self.model.omni_model()
@@ -257,6 +262,24 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     /// Reset directly from a pre-batched `[B, C_z * L, H_op, W_op]` context tensor.
     pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
         let cfg = self.model.config();
+        let ah = empty_action_history(
+            &cfg.action,
+            self.state.batch_size,
+            cfg.context_len,
+            self.dtype,
+            self.device,
+        )?;
+        self.reset_tensor_with_history(context, ah, seed)
+    }
+
+    /// Reset directly from pre-batched `[B, C_z * L, H_op, W_op]` context and matching `action_history`.
+    pub(crate) fn reset_tensor_with_history(
+        &mut self,
+        context: Tensor,
+        action_history: Tensor,
+        seed: Option<u64>,
+    ) -> Result<()> {
+        let cfg = self.model.config();
         let b = self.state.batch_size;
         let expected_c = self.model.codec().latent_channels() * cfg.context_len;
         let (h, w) =
@@ -270,7 +293,6 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         if ctx.device() != self.device {
             ctx = ctx.to_device(self.device)?;
         }
-        let action_history = empty_action_history(&cfg.action, b, cfg.context_len, self.dtype, self.device)?;
         let memory = init_memory(
             &self.model,
             b,

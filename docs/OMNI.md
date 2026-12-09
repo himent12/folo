@@ -258,12 +258,37 @@ Random Numbers (`BatchedNoiseMode::Shared`, default) or independent noise, cache
 `step_batch` and on-device `select_branches(&indices)`, pixel-skipping `step_batch_latents()`, and single-pass batched
 `decode_branch_detections()` directly from `FuturePyramid` (zero pixel decode).
 
-### `OmniPlanner` & `ObjectAwareBranchScorer` (Object-Aware GPU MPC)
+### `OmniPlanner` & `ObjectAwareBranchScorer` (Object-Aware & Policy-Guided GPU MPC)
 Layers all four MPC search algorithms (`PlannerKind::{Exhaustive, BeamSearch, Cem, Mppi}`) directly over
 `BatchedOmniRolloutEngine` with discounted survival-weighted accumulation, receding-horizon warm-start shifting,
 zero-shot goal switching via `set_objectives()` (changing goals without touching model weights), automatic fast-path
-skipping of `decode_future_head` when only `NeuralReward` is active, and optional terminal `WorldValueHead`
-bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`).
+skipping of `decode_future_head` when only `NeuralReward` is active, optional terminal `WorldValueHead` or
+`OmniActorCritic` critic bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`), TD-MPC2 policy-guided candidate
+proposals (`policy_prior_fraction`, default `0.25` when an `OmniActorCritic` is attached), and policy-prior
+`BeamSearch` guidance (`policy_prior_weight * log_pi(a | s)`, default `0.15`).
+
+### Native DreamerV3 / TD-MPC2 Imagination Actor-Critic RL (`folo_omni::rl`)
+`crates/folo-omni/src/rl/` trains an object- and memory-aware Actor-Critic (`OmniActorCritic`) directly inside
+`FoloOmniModel` / `LatentOmniModel` imagination rollouts (`BatchedOmniRolloutEngine`) with zero duplicate CNN pixel
+encoders:
+
+- **Shared perception & memory features (`OmniRlFeatures`):** pools
+  `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]` plus optional `[GAP(memory), GMP(memory)]`
+  directly from `OmniPerceptionContext`, `OmniRolloutState`, `BatchedOmniState`, or `FuturePyramid`.
+- **Actor & Ensemble Distributional Critics:** `OmniPolicyHead` (LayerNorm + SiLU MLP with small-gain output init,
+  DreamerV3 `unimix` categorical or bounded tanh-Gaussian with exact Jacobian log-prob) paired with Twin/Ensemble
+  `SymlogTwoHot` distributional Critics (`Min` or `Mean` aggregation, zero-init output layers) and slow-EMA target
+  critics.
+- **Imagination Trainer & Dyna collection (`OmniRlTrainer`, native CPU/GPU/AMP):** rolls out `B` parallel imagined
+  trajectories of length `H`, scores steps via neural rewards and/or zero-shot `OmniPlanObjective`s, computes
+  survival-weighted TD(λ) returns with DreamerV3 5th/95th percentile `ReturnNormalizer`, updates critics with
+  slow-target regularization + optional offline real-dataset TD(λ) grounding (`offline_critic_weight`), updates the
+  actor with survival-weighted advantage policy gradient + entropy bonus + optional behavior-cloning anchor
+  (`bc_weight`), and supports Dyna-style online rollouts via `collect_env_episodes` (Actor or Policy-Guided
+  `OmniPlanner`).
+- **Unified `.folo` persistence (`folo.task = "omni-rl"`):** `wasm32`-clean byte IO (`write_omni_actor_critic_to_bytes`
+  / `load_omni_actor_critic_from_bytes`) and native atomic save/load/inspect persisting live actor, live critics,
+  slow-EMA target critics, `ActionSpace`, and `ReturnNormalizer` state.
 
 `ObjectAwareBranchScorer` validates class names up front and scores all five `folo_api::OmniPlanObjective` variants
 deterministically in `f64`:

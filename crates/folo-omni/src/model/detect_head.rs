@@ -272,6 +272,12 @@ impl OmniDetectHead {
         Ok([c0, c1, c2])
     }
 
+    /// Run only the P3 classification branch on `n3` (`[B, neck_c3, H/8, W/8]`), returning spatial
+    /// class logits `[B, nc, H/8, W/8]` (used by RL feature extraction from [`crate::FuturePyramid`]).
+    pub(crate) fn forward_p3_cls_map(&self, n3: &Tensor) -> Result<Tensor> {
+        Ok(self.levels[0].cls_branch.forward_with_feat(n3)?.0)
+    }
+
     /// Run detection head on `(n3, n4, n5)` for input image resolution `input_hw = [height_px, width_px]`,
     /// returning `(HeadOutputV2, [cls_logits_p3, cls_logits_p4, cls_logits_p5])`.
     pub fn forward_with_cls_maps(

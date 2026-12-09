@@ -28,9 +28,10 @@ use serde::{Deserialize, Serialize};
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
+use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
-use self::scoring::validate_value_head;
+use self::scoring::{validate_actor_critic, validate_value_head};
 use self::tree::{branch_factor, checked_pow_usize, plan_beam, plan_exhaustive};
 
 pub use self::objectives::ObjectAwareBranchScorer;
@@ -47,9 +48,17 @@ fn default_value_weight() -> f32 {
     1.0
 }
 
+fn default_policy_prior_fraction() -> f32 {
+    0.25
+}
+
+fn default_policy_prior_weight() -> f32 {
+    0.15
+}
+
 /// Configuration for [`OmniPlanner`]: wraps [`folo_world::PlannerConfig`] with object-aware
-/// [`OmniPlanObjective`]s, detection decoding [`NmsConfig`] + `iou_alpha`, and optional terminal
-/// [`WorldValueHead`] weight.
+/// [`OmniPlanObjective`]s, detection decoding [`NmsConfig`] + `iou_alpha`, optional terminal
+/// value bootstrapping weight, and TD-MPC2 policy-guided search weights.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OmniPlannerConfig {
@@ -65,10 +74,19 @@ pub struct OmniPlannerConfig {
     /// IoU score fusion exponent in `[0.0, 1.0]` used when decoding imagined detections.
     #[serde(default = "default_iou_alpha")]
     pub iou_alpha: f32,
-    /// Multiplier applied to optional terminal [`WorldValueHead`] bootstrapping
-    /// (`gamma^H * S_H * value_weight * V(s_H)`). Must be finite and `>= 0.0` (`0.0` disables).
+    /// Multiplier applied to optional terminal [`WorldValueHead`] or [`OmniActorCritic`] critic
+    /// bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`). Must be finite and `>= 0.0` (`0.0` disables).
     #[serde(default = "default_value_weight")]
     pub value_weight: f32,
+    /// Fraction of `Cem` / `Mppi` candidate trajectories seeded by [`OmniActorCritic`]'s Actor
+    /// policy when attached (in `[0.0, 1.0]`, default `0.25`). Ignored when no actor-critic is attached.
+    #[serde(default = "default_policy_prior_fraction")]
+    pub policy_prior_fraction: f32,
+    /// Prior log-probability bonus weight (`policy_prior_weight * log_pi(a | s)`) used for
+    /// policy-guided [`PlannerKind::BeamSearch`] ranking when an [`OmniActorCritic`] is attached
+    /// (`>= 0.0`, default `0.15`).
+    #[serde(default = "default_policy_prior_weight")]
+    pub policy_prior_weight: f32,
 }
 
 impl Default for OmniPlannerConfig {
@@ -79,6 +97,8 @@ impl Default for OmniPlannerConfig {
             nms: NmsConfig::default(),
             iou_alpha: default_iou_alpha(),
             value_weight: default_value_weight(),
+            policy_prior_fraction: default_policy_prior_fraction(),
+            policy_prior_weight: default_policy_prior_weight(),
         }
     }
 }
@@ -101,13 +121,25 @@ impl OmniPlannerConfig {
         self
     }
 
-    /// Set the terminal [`WorldValueHead`] bootstrap weight (`>= 0.0`).
+    /// Set the terminal [`WorldValueHead`] / [`OmniActorCritic`] critic bootstrap weight (`>= 0.0`).
     pub fn with_value_weight(mut self, value_weight: f32) -> Self {
         self.value_weight = value_weight;
         self
     }
 
-    /// Validate planner, NMS/IoU, value weight, and objectives against `(action_space, class_names, num_classes)`.
+    /// Set the fraction of `Cem` / `Mppi` trajectories proposed by [`OmniActorCritic`] in `[0.0, 1.0]`.
+    pub fn with_policy_prior_fraction(mut self, fraction: f32) -> Self {
+        self.policy_prior_fraction = fraction;
+        self
+    }
+
+    /// Set the `BeamSearch` policy prior bonus weight (`>= 0.0`).
+    pub fn with_policy_prior_weight(mut self, weight: f32) -> Self {
+        self.policy_prior_weight = weight;
+        self
+    }
+
+    /// Validate planner, NMS/IoU, value/policy weights, and objectives against `(action_space, class_names, num_classes)`.
     pub fn validate(
         &self,
         action_space: &ActionSpace,
@@ -127,6 +159,18 @@ impl OmniPlannerConfig {
                 self.value_weight
             )));
         }
+        if !self.policy_prior_fraction.is_finite() || !(0.0..=1.0).contains(&self.policy_prior_fraction) {
+            return Err(OmniError::Invalid(format!(
+                "OmniPlannerConfig: policy_prior_fraction must be finite and in [0.0, 1.0], got {}",
+                self.policy_prior_fraction
+            )));
+        }
+        if !self.policy_prior_weight.is_finite() || self.policy_prior_weight < 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniPlannerConfig: policy_prior_weight must be finite and >= 0.0, got {}",
+                self.policy_prior_weight
+            )));
+        }
         ObjectAwareBranchScorer::new(self.objectives.clone(), class_names, num_classes)
     }
 }
@@ -143,6 +187,7 @@ pub struct OmniPlanner<M: OmniModel> {
     config: OmniPlannerConfig,
     scorer: ObjectAwareBranchScorer,
     value_head: Option<WorldValueHead>,
+    actor_critic: Option<OmniActorCritic>,
     warm_start: Option<OmniWarmStart>,
     warm_start_pending_shift: bool,
     plan_step: u64,
@@ -186,6 +231,7 @@ impl<M: OmniModel> OmniPlanner<M> {
             config,
             scorer,
             value_head: None,
+            actor_critic: None,
             warm_start: None,
             warm_start_pending_shift: false,
             plan_step: 0,
@@ -208,6 +254,7 @@ impl<M: OmniModel> OmniPlanner<M> {
             config,
             scorer,
             value_head: None,
+            actor_critic: None,
             warm_start: None,
             warm_start_pending_shift: false,
             plan_step: 0,
@@ -232,6 +279,27 @@ impl<M: OmniModel> OmniPlanner<M> {
     /// Borrow the attached [`WorldValueHead`], if any.
     pub fn value_head(&self) -> Option<&WorldValueHead> {
         self.value_head.as_ref()
+    }
+
+    /// Attach an owned [`OmniActorCritic`] for TD-MPC2 Policy-Guided MPC proposals, BeamSearch
+    /// prior guidance, and ensemble critic terminal bootstrapping.
+    pub fn with_actor_critic(mut self, actor_critic: OmniActorCritic) -> Result<Self> {
+        self.set_actor_critic(Some(actor_critic))?;
+        Ok(self)
+    }
+
+    /// Attach or detach an owned [`OmniActorCritic`].
+    pub fn set_actor_critic(&mut self, actor_critic: Option<OmniActorCritic>) -> Result<()> {
+        if let Some(ref ac) = actor_critic {
+            validate_actor_critic(&self.engine, ac, &self.config)?;
+        }
+        self.actor_critic = actor_critic;
+        Ok(())
+    }
+
+    /// Borrow the attached [`OmniActorCritic`], if any.
+    pub fn actor_critic(&self) -> Option<&OmniActorCritic> {
+        self.actor_critic.as_ref()
     }
 
     /// Borrow the underlying [`BatchedOmniRolloutEngine`].
@@ -283,6 +351,9 @@ impl<M: OmniModel> OmniPlanner<M> {
         if let Some(ref vh) = self.value_head {
             validate_value_head(&self.engine, vh, &config)?;
         }
+        if let Some(ref ac) = self.actor_critic {
+            validate_actor_critic(&self.engine, ac, &config)?;
+        }
         let reset_ws = config.planner.kind != self.config.planner.kind
             || config.planner.horizon != self.config.planner.horizon
             || config.planner.action_repeat != self.config.planner.action_repeat
@@ -323,10 +394,10 @@ impl<M: OmniModel> OmniPlanner<M> {
         self.warm_start.as_ref().map(OmniWarmStart::nominal_sequence)
     }
 
-    /// Plan from a single-stream [`OmniRolloutState`] (using the attached [`WorldValueHead`] if set).
-    /// Transactional on error.
+    /// Plan from a single-stream [`OmniRolloutState`] (using the attached [`WorldValueHead`] and/or
+    /// [`OmniActorCritic`] if set). Transactional on error.
     pub fn plan_from_state(&mut self, state: &OmniRolloutState) -> Result<PlanResult> {
-        self.plan_from_state_inner(state, None)
+        self.plan_from_state_inner(state, None, None)
     }
 
     /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`WorldValueHead`]
@@ -336,7 +407,19 @@ impl<M: OmniModel> OmniPlanner<M> {
         state: &OmniRolloutState,
         value_head: &WorldValueHead,
     ) -> Result<PlanResult> {
-        self.plan_from_state_inner(state, Some(value_head))
+        self.plan_from_state_inner(state, Some(value_head), None)
+    }
+
+    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`]
+    /// for TD-MPC2 policy proposals, BeamSearch prior guidance, and ensemble critic terminal
+    /// bootstrapping (taking terminal-value precedence over any attached [`WorldValueHead`]).
+    /// Transactional on error.
+    pub fn plan_from_state_with_actor_critic(
+        &mut self,
+        state: &OmniRolloutState,
+        actor_critic: &OmniActorCritic,
+    ) -> Result<PlanResult> {
+        self.plan_from_state_inner(state, None, Some(actor_critic))
     }
 
     /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history).
@@ -350,7 +433,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         frames: &[Image],
         context_actions: &[Action],
     ) -> Result<PlanResult> {
-        self.plan_from_frames_inner(frames, context_actions, None)
+        self.plan_from_frames_inner(frames, context_actions, None, None)
     }
 
     /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
@@ -361,7 +444,19 @@ impl<M: OmniModel> OmniPlanner<M> {
         context_actions: &[Action],
         value_head: &WorldValueHead,
     ) -> Result<PlanResult> {
-        self.plan_from_frames_inner(frames, context_actions, Some(value_head))
+        self.plan_from_frames_inner(frames, context_actions, Some(value_head), None)
+    }
+
+    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+    /// borrowed [`OmniActorCritic`] for Policy-Guided GPU MPC (taking terminal-value precedence
+    /// over any attached [`WorldValueHead`]).
+    pub fn plan_from_context_frames_with_actor_critic(
+        &mut self,
+        frames: &[Image],
+        context_actions: &[Action],
+        actor_critic: &OmniActorCritic,
+    ) -> Result<PlanResult> {
+        self.plan_from_frames_inner(frames, context_actions, None, Some(actor_critic))
     }
 
     fn effective_plan_step(&self) -> u64 {
@@ -376,13 +471,14 @@ impl<M: OmniModel> OmniPlanner<M> {
         &mut self,
         state: &OmniRolloutState,
         override_vh: Option<&WorldValueHead>,
+        override_ac: Option<&OmniActorCritic>,
     ) -> Result<PlanResult> {
         check_wasm_gpu_readback(self.engine.device(), "OmniPlanner::plan_from_state")?;
         let prev_engine = self.engine.fork_state();
         let res = (|| -> Result<PlanResult> {
             self.engine.reset_from_rollout_state(state)?;
             let root_state = self.engine.fork_state();
-            self.plan_from_batched_root(&root_state, override_vh)
+            self.plan_from_batched_root(&root_state, override_vh, override_ac)
         })();
         if res.is_err() {
             let _ = self.engine.restore_state(&prev_engine);
@@ -395,6 +491,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         frames: &[Image],
         context_actions: &[Action],
         override_vh: Option<&WorldValueHead>,
+        override_ac: Option<&OmniActorCritic>,
     ) -> Result<PlanResult> {
         check_wasm_gpu_readback(self.engine.device(), "OmniPlanner::plan_from_context_frames")?;
         let prev_engine = self.engine.fork_state();
@@ -403,7 +500,7 @@ impl<M: OmniModel> OmniPlanner<M> {
             let rollout_seed = mix_seed(&[self.config.planner.seed, step_idx, 0x504C_414E]);
             self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
             let root_state = self.engine.fork_state();
-            self.plan_from_batched_root(&root_state, override_vh)
+            self.plan_from_batched_root(&root_state, override_vh, override_ac)
         })();
         if res.is_err() {
             let _ = self.engine.restore_state(&prev_engine);
@@ -415,10 +512,19 @@ impl<M: OmniModel> OmniPlanner<M> {
         &mut self,
         root_state: &BatchedOmniState,
         override_vh: Option<&WorldValueHead>,
+        override_ac: Option<&OmniActorCritic>,
     ) -> Result<PlanResult> {
-        let active_vh = override_vh.or(self.value_head.as_ref());
+        // Explicit `*_with_actor_critic` gives the supplied Actor-Critic terminal-value precedence
+        // over an attached `self.value_head`, while explicit `*_with_value_head` takes precedence
+        // over an attached `self.actor_critic`.
+        let active_vh =
+            override_vh.or_else(|| if override_ac.is_some() { None } else { self.value_head.as_ref() });
         if let Some(vh) = active_vh {
             validate_value_head(&self.engine, vh, &self.config)?;
+        }
+        let active_ac = override_ac.or(self.actor_critic.as_ref());
+        if let Some(ac) = active_ac {
+            validate_actor_critic(&self.engine, ac, &self.config)?;
         }
 
         let will_shift = self.config.planner.warm_start && self.warm_start_pending_shift;
@@ -435,62 +541,17 @@ impl<M: OmniModel> OmniPlanner<M> {
         };
         let mut rng = Rng::seed(mix_seed(&[self.config.planner.seed, effective_step, 0x4D50_4352]));
 
-        let (result, next_ws) = match self.config.planner.kind {
-            PlannerKind::Exhaustive => {
-                let res = plan_exhaustive(
-                    &mut self.engine,
-                    root_state,
-                    &self.action_space,
-                    &self.config,
-                    &self.scorer,
-                    active_vh,
-                )?;
-                (res, None)
-            }
-            PlannerKind::BeamSearch => {
-                let ws_slice = match &shifted_ws {
-                    Some(OmniWarmStart::Beam { nominal }) => Some(nominal.as_slice()),
-                    _ => None,
-                };
-                let (res, new_ws) = plan_beam(
-                    &mut self.engine,
-                    root_state,
-                    &self.action_space,
-                    &self.config,
-                    &self.scorer,
-                    active_vh,
-                    &mut rng,
-                    ws_slice,
-                )?;
-                (res, Some(new_ws))
-            }
-            PlannerKind::Cem => {
-                let (res, new_ws) = plan_cem(
-                    &mut self.engine,
-                    root_state,
-                    &self.action_space,
-                    &self.config,
-                    &self.scorer,
-                    active_vh,
-                    &mut rng,
-                    shifted_ws.as_ref(),
-                )?;
-                (res, Some(new_ws))
-            }
-            PlannerKind::Mppi => {
-                let (res, new_ws) = plan_mppi(
-                    &mut self.engine,
-                    root_state,
-                    &self.action_space,
-                    &self.config,
-                    &self.scorer,
-                    active_vh,
-                    &mut rng,
-                    shifted_ws.as_ref(),
-                )?;
-                (res, Some(new_ws))
-            }
-        };
+        let (result, next_ws) = dispatch_plan(
+            &mut self.engine,
+            root_state,
+            &self.action_space,
+            &self.config,
+            &self.scorer,
+            active_vh,
+            active_ac,
+            &mut rng,
+            shifted_ws.as_ref(),
+        )?;
 
         self.plan_step = effective_step;
         if self.config.planner.warm_start {
@@ -502,6 +563,117 @@ impl<M: OmniModel> OmniPlanner<M> {
         }
         Ok(result)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_plan<M: OmniModel>(
+    engine: &mut BatchedOmniRolloutEngine<M>,
+    root_state: &BatchedOmniState,
+    action_space: &ActionSpace,
+    config: &OmniPlannerConfig,
+    scorer: &ObjectAwareBranchScorer,
+    active_vh: Option<&WorldValueHead>,
+    active_ac: Option<&OmniActorCritic>,
+    rng: &mut Rng,
+    shifted_ws: Option<&OmniWarmStart>,
+) -> Result<(PlanResult, Option<OmniWarmStart>)> {
+    match config.planner.kind {
+        PlannerKind::Exhaustive => {
+            let res =
+                plan_exhaustive(engine, root_state, action_space, config, scorer, active_vh, active_ac)?;
+            Ok((res, None))
+        }
+        PlannerKind::BeamSearch => {
+            let ws_slice = match shifted_ws {
+                Some(OmniWarmStart::Beam { nominal }) => Some(nominal.as_slice()),
+                _ => None,
+            };
+            let (res, new_ws) = plan_beam(
+                engine,
+                root_state,
+                action_space,
+                config,
+                scorer,
+                active_vh,
+                active_ac,
+                rng,
+                ws_slice,
+            )?;
+            Ok((res, Some(new_ws)))
+        }
+        PlannerKind::Cem => {
+            let (res, new_ws) = plan_cem(
+                engine,
+                root_state,
+                action_space,
+                config,
+                scorer,
+                active_vh,
+                active_ac,
+                rng,
+                shifted_ws,
+            )?;
+            Ok((res, Some(new_ws)))
+        }
+        PlannerKind::Mppi => {
+            let (res, new_ws) = plan_mppi(
+                engine,
+                root_state,
+                action_space,
+                config,
+                scorer,
+                active_vh,
+                active_ac,
+                rng,
+                shifted_ws,
+            )?;
+            Ok((res, Some(new_ws)))
+        }
+    }
+}
+
+/// Stateless Policy-Guided MPC helper operating over a borrowed [`BatchedOmniRolloutEngine`]
+/// (used by [`crate::rl::OmniRlTrainer::collect_env_episodes`] without cloning the world model).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
+    engine: &mut BatchedOmniRolloutEngine<M>,
+    frames: &[Image],
+    context_actions: &[Action],
+    action_space: &ActionSpace,
+    config: &OmniPlannerConfig,
+    actor_critic: Option<&OmniActorCritic>,
+    seed: u64,
+) -> Result<PlanResult> {
+    validate_action_space_matches_model(action_space, &engine.model().config().action)?;
+    let mcfg = engine.omni_model().config();
+    let scorer = config.validate(action_space, &mcfg.class_names, mcfg.num_classes)?;
+    if let Some(ac) = actor_critic {
+        validate_actor_critic(engine, ac, config)?;
+    }
+    let prev_noise = engine.noise_mode();
+    let prev_state = engine.fork_state();
+    engine.set_noise_mode(config.planner.noise_mode);
+    let res = (|| -> Result<PlanResult> {
+        let rollout_seed = mix_seed(&[config.planner.seed, seed, 0x504C_414E]);
+        engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
+        let root_state = engine.fork_state();
+        let mut rng = Rng::seed(mix_seed(&[config.planner.seed, seed, 0x4D50_4352]));
+        let (plan, _) = dispatch_plan(
+            engine,
+            &root_state,
+            action_space,
+            config,
+            &scorer,
+            None,
+            actor_critic,
+            &mut rng,
+            None,
+        )?;
+        Ok(plan)
+    })();
+    engine.set_noise_mode(prev_noise);
+    let _ = engine.restore_state(&prev_state);
+    res
 }
 
 fn validate_action_space_matches_model(space: &ActionSpace, model_action: &WorldActionConfig) -> Result<()> {

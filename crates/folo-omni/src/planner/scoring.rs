@@ -1,15 +1,17 @@
 //! Discounted survival-weighted trajectory accumulation, smart detection fast-path, optional
-//! [`WorldValueHead`] terminal bootstrapping, and chunked batched rollout evaluation for
-//! [`super::OmniPlanner`].
+//! [`WorldValueHead`] or [`OmniActorCritic`] terminal bootstrapping, TD-MPC2 policy rollout
+//! proposals, and chunked batched rollout evaluation for [`super::OmniPlanner`].
 
+use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
-use folo_data::world::Action;
+use folo_data::world::{Action, ActionSpace};
 use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead};
 
 use crate::engine::helpers::{check_wasm_gpu_readback, future_pyramid_pixel_hw};
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, OmniModel};
 use crate::error::{OmniError, Result};
+use crate::rl::{OmniActorCritic, OmniActorCriticConfig, extract_rl_features_from_batched_state};
 
 use super::OmniPlannerConfig;
 use super::objectives::ObjectAwareBranchScorer;
@@ -55,8 +57,58 @@ pub(crate) fn validate_value_head<M: OmniModel>(
     Ok(())
 }
 
+/// Validate an [`OmniActorCritic`] against the active model and planner config before rolling out.
+pub(crate) fn validate_actor_critic<M: OmniModel>(
+    engine: &BatchedOmniRolloutEngine<M>,
+    actor_critic: &OmniActorCritic,
+    config: &OmniPlannerConfig,
+) -> Result<()> {
+    actor_critic.config().validate()?;
+    let mcfg = engine.omni_model().config();
+    let expected_feat = OmniActorCriticConfig::feature_dim_for_model(mcfg);
+    if actor_critic.config().feature_dim != expected_feat {
+        return Err(OmniError::Invalid(format!(
+            "OmniPlanner: actor_critic feature_dim ({}) != model feature_dim ({expected_feat})",
+            actor_critic.config().feature_dim
+        )));
+    }
+    if actor_critic.config().action != mcfg.action {
+        return Err(OmniError::Invalid(format!(
+            "OmniPlanner: actor_critic action ({:?}) != model action ({:?})",
+            actor_critic.config().action,
+            mcfg.action
+        )));
+    }
+    if actor_critic.device() != engine.device() {
+        return Err(OmniError::Invalid(format!(
+            "OmniPlanner: actor_critic device {:?} != model device {:?}",
+            actor_critic.device(),
+            engine.device()
+        )));
+    }
+    if !config.value_weight.is_finite() || config.value_weight < 0.0 {
+        return Err(OmniError::Invalid(format!(
+            "OmniPlanner: value_weight ({}) must be finite and >= 0.0",
+            config.value_weight
+        )));
+    }
+    if !config.policy_prior_fraction.is_finite() || !(0.0..=1.0).contains(&config.policy_prior_fraction) {
+        return Err(OmniError::Invalid(format!(
+            "OmniPlanner: policy_prior_fraction ({}) must be finite and in [0.0, 1.0]",
+            config.policy_prior_fraction
+        )));
+    }
+    if !config.policy_prior_weight.is_finite() || config.policy_prior_weight < 0.0 {
+        return Err(OmniError::Invalid(format!(
+            "OmniPlanner: policy_prior_weight ({}) must be finite and >= 0.0",
+            config.policy_prior_weight
+        )));
+    }
+    Ok(())
+}
+
 /// Discounted, optionally survival-weighted `f64` trajectory accumulator with optional terminal
-/// [`WorldValueHead`] bootstrapping.
+/// [`WorldValueHead`] or [`OmniActorCritic`] critic bootstrapping.
 #[derive(Debug, Clone)]
 pub(crate) struct OmniTrajectoryAccumulator {
     returns: Vec<f64>,
@@ -110,6 +162,7 @@ impl OmniTrajectoryAccumulator {
         scorer: &ObjectAwareBranchScorer,
         config: &OmniPlannerConfig,
         value_head: Option<&WorldValueHead>,
+        actor_critic: Option<&OmniActorCritic>,
     ) -> Result<()> {
         let n = self.returns.len();
         if active_branches != n {
@@ -136,11 +189,14 @@ impl OmniTrajectoryAccumulator {
         };
 
         let is_terminal = rollout_step.saturating_add(1) == self.terminal_horizon_steps;
-        let terminal_values: Option<Vec<f64>> = if is_terminal
-            && self.value_weight > 0.0
-            && let Some(vh) = value_head
-        {
-            Some(evaluate_terminal_values(vh, &engine.state().context, active_branches)?)
+        let terminal_values: Option<Vec<f64>> = if is_terminal && self.value_weight > 0.0 {
+            if let Some(vh) = value_head {
+                Some(evaluate_terminal_values(vh, &engine.state().context, active_branches)?)
+            } else if let Some(ac) = actor_critic {
+                Some(evaluate_terminal_critic_values(engine, ac, active_branches)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -238,11 +294,28 @@ fn evaluate_terminal_values(
     };
     let input = if need_c == ctx_c { active_ctx } else { active_ctx.narrow(1, ctx_c - need_c, need_c)? };
     let v = with_autocast(false, || value_head.predict_value(&input))?;
-    let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
+    download_f64_values(&v, active_branches, "value_head")
+}
+
+fn evaluate_terminal_critic_values<M: OmniModel>(
+    engine: &BatchedOmniRolloutEngine<M>,
+    actor_critic: &OmniActorCritic,
+    active_branches: usize,
+) -> Result<Vec<f64>> {
+    check_wasm_gpu_readback(actor_critic.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
+    let _ng = no_grad();
+    let feats =
+        extract_rl_features_from_batched_state(engine.omni_model(), engine.state(), Some(active_branches))?;
+    let v = with_autocast(false, || actor_critic.predict_value(feats.as_tensor()))?;
+    download_f64_values(&v, active_branches, "actor_critic")
+}
+
+fn download_f64_values(v: &Tensor, active_branches: usize, label: &str) -> Result<Vec<f64>> {
+    let v_cpu = if v.device().is_cpu() { v.clone() } else { v.to_device(Device::Cpu)? };
     let vals = v_cpu.to_vec::<f32>()?;
     if vals.len() != active_branches {
         return Err(OmniError::Invalid(format!(
-            "OmniPlanner: value_head returned {} values, expected {active_branches}",
+            "OmniPlanner: {label} returned {} values, expected {active_branches}",
             vals.len()
         )));
     }
@@ -250,7 +323,7 @@ fn evaluate_terminal_values(
     for (b, val) in vals.into_iter().enumerate() {
         if !val.is_finite() {
             return Err(OmniError::Invalid(format!(
-                "OmniPlanner: branch {b} produced non-finite terminal value ({val})"
+                "OmniPlanner: branch {b} produced non-finite terminal value from {label} ({val})"
             )));
         }
         out.push(f64::from(val));
@@ -275,9 +348,13 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     config: &OmniPlannerConfig,
     scorer: &ObjectAwareBranchScorer,
     value_head: Option<&WorldValueHead>,
+    actor_critic: Option<&OmniActorCritic>,
     iter_tag: u64,
 ) -> Result<BatchEvalOutput> {
     let total = sequences.len();
+    if total == 0 {
+        return Ok(BatchEvalOutput { returns: Vec::new(), survivals: Vec::new(), imagined_steps: 0 });
+    }
     let batch_size = engine.batch_size();
     let pcfg: &PlannerConfig = &config.planner;
     let horizon = pcfg.horizon;
@@ -313,7 +390,16 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
                 let rollout_step = h * repeat + r;
                 let step = engine.step_batch_latents_with_options(&step_actions, &sample_cfg, emit_future)?;
                 imagined_steps = imagined_steps.saturating_add(chunk_len);
-                acc.accumulate_step(engine, &step, chunk_len, rollout_step, scorer, config, value_head)?;
+                acc.accumulate_step(
+                    engine,
+                    &step,
+                    chunk_len,
+                    rollout_step,
+                    scorer,
+                    config,
+                    value_head,
+                    actor_critic,
+                )?;
             }
         }
 
@@ -323,4 +409,121 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     }
 
     Ok(BatchEvalOutput { returns, survivals, imagined_steps })
+}
+
+pub(crate) struct PolicyRolloutOutput {
+    pub sequences: Vec<Vec<Action>>,
+    pub returns: Vec<f64>,
+    pub survivals: Vec<f64>,
+    pub imagined_steps: usize,
+}
+
+/// TD-MPC2 Policy-Guided proposal generator: rolls out `num_trajectories` closed-loop imagined
+/// trajectories from `root_state` driven by `actor_critic`'s Actor inside `BatchedOmniRolloutEngine`,
+/// scoring every step and terminal state in the exact same GPU pass (trajectory `0` uses the greedy
+/// policy action; trajectories `1..num_trajectories` sample stochastically from the policy).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rollout_policy_trajectories<M: OmniModel>(
+    engine: &mut BatchedOmniRolloutEngine<M>,
+    root_state: &BatchedOmniState,
+    action_space: &ActionSpace,
+    config: &OmniPlannerConfig,
+    scorer: &ObjectAwareBranchScorer,
+    value_head: Option<&WorldValueHead>,
+    actor_critic: &OmniActorCritic,
+    num_trajectories: usize,
+    rng: &mut Rng,
+    iter_tag: u64,
+) -> Result<PolicyRolloutOutput> {
+    if num_trajectories == 0 {
+        return Ok(PolicyRolloutOutput {
+            sequences: Vec::new(),
+            returns: Vec::new(),
+            survivals: Vec::new(),
+            imagined_steps: 0,
+        });
+    }
+    let batch_size = engine.batch_size();
+    let horizon = config.planner.horizon;
+    let repeat = config.planner.action_repeat;
+    let emit_future = scorer.needs_detections();
+    let sample_cfg = *engine.sample_config();
+
+    let mut sequences = Vec::with_capacity(num_trajectories);
+    let mut returns = Vec::with_capacity(num_trajectories);
+    let mut survivals = Vec::with_capacity(num_trajectories);
+    let mut imagined_steps = 0usize;
+    let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
+
+    let mut remaining = num_trajectories;
+    let mut chunk_idx = 0usize;
+    while remaining > 0 {
+        let chunk_len = remaining.min(batch_size);
+        let include_greedy = chunk_idx == 0;
+        let mut chunk_root = root_state.clone();
+        if matches!(engine.noise_mode(), BatchedNoiseMode::Independent) {
+            chunk_root.seed = mix_seed(&[root_state.seed, iter_tag, chunk_idx as u64, 0x504F_4C50]);
+        }
+        engine.restore_state(&chunk_root)?;
+
+        let mut chunk_seqs: Vec<Vec<Action>> = (0..chunk_len).map(|_| Vec::with_capacity(horizon)).collect();
+        let mut acc = OmniTrajectoryAccumulator::new(chunk_len, config)?;
+
+        for h in 0..horizon {
+            let chosen = {
+                let _ng = no_grad();
+                let feats = extract_rl_features_from_batched_state(
+                    engine.omni_model(),
+                    engine.state(),
+                    Some(chunk_len),
+                )?;
+                let dist = actor_critic.forward_actor(feats.as_tensor())?;
+                if include_greedy && chunk_len == 1 {
+                    dist.greedy_actions(action_space)?
+                } else if include_greedy {
+                    let mut sampled = dist.sample_actions(action_space, rng)?;
+                    let greedy = dist.greedy_actions(action_space)?;
+                    sampled[0] = greedy[0].clone();
+                    sampled
+                } else {
+                    dist.sample_actions(action_space, rng)?
+                }
+            };
+
+            step_actions.clear();
+            for (slot, act) in chosen.into_iter().enumerate() {
+                chunk_seqs[slot].push(act.clone());
+                step_actions.push(act);
+            }
+            let pad_action = step_actions[0].clone();
+            while step_actions.len() < batch_size {
+                step_actions.push(pad_action.clone());
+            }
+
+            for r in 0..repeat {
+                let rollout_step = h * repeat + r;
+                let step = engine.step_batch_latents_with_options(&step_actions, &sample_cfg, emit_future)?;
+                imagined_steps = imagined_steps.saturating_add(chunk_len);
+                acc.accumulate_step(
+                    engine,
+                    &step,
+                    chunk_len,
+                    rollout_step,
+                    scorer,
+                    config,
+                    value_head,
+                    Some(actor_critic),
+                )?;
+            }
+        }
+
+        let (chunk_r, chunk_s) = acc.finish_f64()?;
+        sequences.extend(chunk_seqs);
+        returns.extend(chunk_r);
+        survivals.extend(chunk_s);
+        remaining -= chunk_len;
+        chunk_idx += 1;
+    }
+
+    Ok(PolicyRolloutOutput { sequences, returns, survivals, imagined_steps })
 }
