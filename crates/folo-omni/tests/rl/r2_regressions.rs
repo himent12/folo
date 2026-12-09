@@ -8,7 +8,7 @@
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
-use folo_data::world::{Action, ActionSpace};
+use folo_data::world::{Action, ActionSpace, DoneFlag};
 use folo_nn::Module;
 use folo_omni::{
     BatchedOmniRolloutEngine, OMNI_RL_FAMILY, OMNI_RL_FORMAT_SPEC, OmniActorCritic, OmniActorCriticConfig,
@@ -152,11 +152,66 @@ fn log_prob_continuous_preserves_interior_precision_handles_endpoints_and_reject
     assert!((v_lo - v_hi).abs() < 1e-3, "symmetric endpoints should match: lo={v_lo}, hi={v_hi}");
     assert!(v_hi < v_tensor, "exact endpoint ({v_hi}) should be lower density than interior ({v_tensor})");
 
-    // 3. Out-of-range and NaN actions must return Err.
+    // 3. Asymmetric `[0, 1]` action space must score exact endpoints `0.0` and `1.0` symmetrically
+    //    under a zero-mean Gaussian policy (no subnormal `0.0.next_up()` asymmetry bias!).
+    let unit_space =
+        ActionSpace::Continuous { dim: 1, low: vec![0.0], high: vec![1.0], names: vec!["throttle".into()] };
+    let std_dist = OmniPolicyDist::Continuous {
+        mean: Tensor::zeros([1, 1]),
+        log_std: Tensor::zeros([1, 1]),
+        log_std_min: -5.0,
+        log_std_max: 2.0,
+    };
+    let lp_zero =
+        std_dist.log_prob_continuous(&Tensor::from_slice(&[0.0f32], [1, 1]).unwrap(), &unit_space).unwrap();
+    let lp_one =
+        std_dist.log_prob_continuous(&Tensor::from_slice(&[1.0f32], [1, 1]).unwrap(), &unit_space).unwrap();
+    let v_zero = lp_zero.to_vec::<f32>().unwrap()[0];
+    let v_one = lp_one.to_vec::<f32>().unwrap()[0];
+    assert!(
+        (v_zero - v_one).abs() < 1e-4,
+        "[0, 1] endpoint scores must be symmetric for N(0, 1): at 0.0 = {v_zero}, at 1.0 = {v_one}"
+    );
+
+    // 4. Out-of-range and NaN actions must return Err.
     assert!(dist.log_prob_continuous(&Tensor::from_slice(&[1.0001f32], [1, 1]).unwrap(), &space).is_err());
     assert!(dist.log_prob_continuous(&Tensor::from_slice(&[-1.0001f32], [1, 1]).unwrap(), &space).is_err());
     assert!(dist.log_prob_continuous(&Tensor::from_slice(&[f32::NAN], [1, 1]).unwrap(), &space).is_err());
     assert!(dist.log_prob_actions(&[Action::Continuous(vec![1.5])], &space).is_err());
+}
+
+#[test]
+fn from_episodes_rejects_out_of_bounds_recorded_continuous_action() {
+    let model = make_tiny_model(WorldActionConfig::Continuous { dim: 1 }, 2, 0, 8401);
+    let ac_cfg = OmniActorCriticConfig::for_model(model.config()).with_hidden_dim(16).with_num_layers(1);
+    let ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(8402)).unwrap();
+    let space =
+        ActionSpace::Continuous { dim: 1, low: vec![-1.0], high: vec![1.0], names: vec!["steer".into()] };
+    let ep = folo_omni::OmniRlEpisode {
+        num_frames: 3,
+        frame_shape: [3, 32, 32],
+        frames: vec![0.0f32; 3 * 3 * 32 * 32],
+        actions_discrete: Vec::new(),
+        actions_continuous: vec![0.25, 1.5], // Transition 1 out of [-1, 1] bounds!
+        rewards: Some(vec![0.0, 0.0]),
+        dones: vec![DoneFlag::Running, DoneFlag::Terminated],
+    };
+    let tcfg = OmniRlTrainConfig {
+        iterations: 1,
+        batch_size: 2,
+        imagination_horizon: 2,
+        bc_weight: 0.5,
+        device: Device::Cpu,
+        ..OmniRlTrainConfig::default()
+    };
+    let err = match OmniRlTrainer::from_episodes(model, ac, space, tcfg, vec![ep]) {
+        Ok(_) => panic!("from_episodes must reject recorded continuous action outside ActionSpace bounds"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("transition 1") && err.contains("out of bounds"),
+        "expected transition 1 out-of-bounds error, got: {err}"
+    );
 }
 
 #[test]

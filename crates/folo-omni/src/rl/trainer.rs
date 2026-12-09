@@ -166,6 +166,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let mut cached_episodes = Vec::with_capacity(raw_episodes.len());
         for (i, ep) in raw_episodes.into_iter().enumerate() {
             ep.validate(&mcfg.action)?;
+            ep.validate_action_bounds(&action_space)
+                .map_err(|e| OmniError::Invalid(format!("OmniRlTrainer: episode {i}: {e}")))?;
             if ep.frame_shape != expected_frame_shape {
                 return Err(OmniError::Invalid(format!(
                     "OmniRlTrainer: episode {i} frame_shape {:?} != expected {expected_frame_shape:?}",

@@ -182,8 +182,13 @@ impl OmniPolicyDist {
     /// actions `actions [B, D]` in `[low, high]`.
     ///
     /// Preserves full `f64` interior precision via `0.5 * ln((a - low) / (high - a))` without
-    /// premature interior clamping, handles exact endpoints `[low, high]` monotonically, and
-    /// rejects non-finite or out-of-range actions with [`OmniError::Invalid`].
+    /// premature interior clamping, scores exact endpoints `[low, high]` symmetrically at the
+    /// forward sampler's `f32::tanh` saturation threshold (`±TANH_F32_SAT_U`), and rejects
+    /// non-finite or out-of-range actions with [`OmniError::Invalid`].
+    ///
+    /// Note: on `wasm32-unknown-unknown` WebGPU where synchronous GPU readbacks are unsupported,
+    /// call [`Self::log_prob_actions`] (for host [`Action`]s) or [`Self::log_prob_continuous_raw`]
+    /// (for device-resident pre-tanh tensors), both of which execute with zero GPU readbacks.
     pub fn log_prob_continuous(&self, actions: &Tensor, action_space: &ActionSpace) -> Result<Tensor> {
         validate_action_space_bounds(action_space, "OmniPolicyDist::log_prob_continuous")?;
         check_wasm_gpu_readback(actions.device(), "OmniPolicyDist::log_prob_continuous")?;
@@ -494,7 +499,8 @@ impl OmniPolicyDist {
 
 /// Invert bounded continuous environment actions `[B, D]` into exact pre-tanh `raw_u` in `f64`
 /// without premature interior clamping, rejecting non-finite or out-of-range values and mapping
-/// exact endpoints `[low, high]` monotonically beyond every interior `f32` value.
+/// exact endpoints `[low, high]` symmetrically to the forward sampler's `f32::tanh` saturation
+/// threshold (`∓TANH_F32_SAT_U`).
 fn invert_continuous_actions_f64(
     vals: &[f32],
     dim: usize,
@@ -513,21 +519,9 @@ fn invert_continuous_actions_f64(
             )));
         }
         let u_f64 = if a == lo {
-            let near = lo.next_up();
-            let interior_u = if near < hi {
-                0.5 * ((f64::from(near) - f64::from(lo)) / (f64::from(hi) - f64::from(near))).ln()
-            } else {
-                -TANH_F32_SAT_U
-            };
-            interior_u.min(-TANH_F32_SAT_U) - 0.5
+            -TANH_F32_SAT_U
         } else if a == hi {
-            let near = hi.next_down();
-            let interior_u = if near > lo {
-                0.5 * ((f64::from(near) - f64::from(lo)) / (f64::from(hi) - f64::from(near))).ln()
-            } else {
-                TANH_F32_SAT_U
-            };
-            interior_u.max(TANH_F32_SAT_U) + 0.5
+            TANH_F32_SAT_U
         } else {
             let num = f64::from(a) - f64::from(lo);
             let den = f64::from(hi) - f64::from(a);

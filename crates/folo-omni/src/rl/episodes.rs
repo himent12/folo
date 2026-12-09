@@ -6,7 +6,7 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
-use folo_data::world::{Action, DoneFlag, ResizeMode, WorldDataset, resize_frame};
+use folo_data::world::{Action, ActionSpace, DoneFlag, ResizeMode, WorldDataset, resize_frame};
 use folo_vision::nms::NmsConfig;
 use folo_world::{SpatialCodec, WorldActionConfig, compute_lambda_returns};
 
@@ -117,6 +117,27 @@ impl OmniRlEpisode {
                     return Err(OmniError::Invalid(format!(
                         "OmniRlEpisode: rewards[{i}] is non-finite ({r})"
                     )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate that every recorded continuous action lies within `action_space` bounds `[low, high]`.
+    pub(crate) fn validate_action_bounds(&self, action_space: &ActionSpace) -> Result<()> {
+        if let ActionSpace::Continuous { dim, low, high, .. } = action_space {
+            let t_len = self.num_frames.saturating_sub(1);
+            for t in 0..t_len {
+                let base = t * dim;
+                for d in 0..*dim {
+                    let v = self.actions_continuous[base + d];
+                    let lo = low[d];
+                    let hi = high[d];
+                    if !v.is_finite() || v < lo || v > hi {
+                        return Err(OmniError::Invalid(format!(
+                            "OmniRlEpisode: transition {t} continuous action dim {d} value {v} is out of bounds [{lo}, {hi}]"
+                        )));
+                    }
                 }
             }
         }
