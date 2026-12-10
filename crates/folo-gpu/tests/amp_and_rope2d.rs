@@ -252,22 +252,22 @@ fn mha_qk_norm_rope2d_f16_parity_tc_dispatch_and_forward_plans() {
     assert_eq!(y_amp.dtype(), DType::F16);
     assert_close(&y_amp, &y_ref, 2e-2, 2e-2, "MHA qk_norm+RoPE2d AMP fwd");
 
-    let rope_dispatches = fwd_ops.iter().filter(|o| o.name == "rope2d").count();
+    let qkv_dispatches = fwd_ops.iter().filter(|o| o.name == "qkv_norm_rope2d_fwd_rstd").count();
+    let flash_dispatches = fwd_ops.iter().filter(|o| o.name.starts_with("flash_attn_fwd_")).count();
     let cast_dispatches = fwd_ops.iter().filter(|o| o.name.starts_with("cast")).count();
-    assert_eq!(rope_dispatches, 2, "expected exactly 2 rope2d dispatches (Q and K)");
-    // Only 1 cast should remain in forward: attn softmax F32 -> F16 (zero Q/K casts, zero RoPE table casts, zero bias casts!).
+    assert_eq!(qkv_dispatches, 1, "expected 1 fused qkv_norm_rope2d_fwd_rstd dispatch");
+    assert_eq!(flash_dispatches, 1, "expected 1 fused flash_attn_fwd_* dispatch");
     assert_eq!(
         cast_dispatches,
-        1,
-        "expected only 1 cast (attn F32->F16) in warmed AMP MHA forward, got ops: {:?}",
+        0,
+        "expected 0 casts in warmed AMP MHA forward with fused FlashAttention, got ops: {:?}",
         fwd_ops.iter().map(|o| (o.name, o.spec.as_str())).collect::<Vec<_>>()
     );
     if ctx.tensor_cores() {
         let non_coop_gemm = fwd_ops.iter().filter(|o| o.name == "gemm").count();
         assert_eq!(non_coop_gemm, 0, "expected 0 non-coop GEMMs in TC AMP MHA forward");
-        let coop_f32_out =
-            fwd_ops.iter().filter(|o| o.name == "coop_gemm" && o.spec.contains("OUT_F16=0")).count();
-        assert_eq!(coop_f32_out, 1, "expected Q@K^T to hit coop_gemm with OUT_F16=0 (F32 scores)");
+        let coop_flash = fwd_ops.iter().filter(|o| o.name == "flash_attn_fwd_coop_lse").count();
+        assert_eq!(coop_flash, 1, "expected TC AMP MHA forward to hit flash_attn_fwd_coop_lse");
     }
 
     // Backward parity + dispatch audit.
@@ -281,11 +281,13 @@ fn mha_qk_norm_rope2d_f16_parity_tc_dispatch_and_forward_plans() {
         let scale = f32s(want).iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1.0);
         assert_close(got, want, 3e-2 * scale, 5e-2, &format!("MHA AMP grad {name}"));
     }
-    let bwd_rope = bwd_ops.iter().filter(|o| o.name == "rope2d").count();
-    assert_eq!(bwd_rope, 2, "expected exactly 2 rope2d backward dispatches (dQ and dK)");
+    let bwd_qkv = bwd_ops.iter().filter(|o| o.name == "qkv_norm_rope2d_bwd_dx").count();
+    assert_eq!(bwd_qkv, 1, "expected 1 fused qkv_norm_rope2d_bwd_dx dispatch");
     if ctx.tensor_cores() {
         let bwd_non_coop_gemm = bwd_ops.iter().filter(|o| o.name == "gemm").count();
         assert_eq!(bwd_non_coop_gemm, 0, "expected 0 non-coop GEMMs in TC AMP MHA backward");
+        assert!(bwd_ops.iter().any(|o| o.name == "flash_attn_bwd_dq_coop"));
+        assert!(bwd_ops.iter().any(|o| o.name == "flash_attn_bwd_dkv_coop"));
     }
 
     // 2. Pure-F16 inference (F16 weights + F16 RoPE2d tables, matching saved `.folo` F16 checkpoints) + ForwardPlans.

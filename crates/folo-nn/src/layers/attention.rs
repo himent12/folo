@@ -307,12 +307,12 @@ impl MultiHeadAttention {
     /// incremental `kv_cache`, and additive `attn_mask` (e.g. `0.0` / `-inf`) that broadcasts *into*
     /// `[B, H, N, kv_len]` (rank `<= 4`).
     ///
-    /// - Attention scores, scaling, masking, and softmax are computed in `F32`. When `qk_norm = true` and `Q`/`K`
-    ///   are `F16` on an `F16`-capable device, the score product runs via native `F16 x F16 -> F32` matmul with
-    ///   fused scaling (hitting Tensor Cores without `F16 -> F32` input casts); otherwise `Q`/`K` are cast and
-    ///   pre-scaled in `F32` (autocast off) to guard against unnormalized logit overflow.
-    /// - When `attn_mask` masks every key of a query row (`-inf`), that query row outputs zero attention weights
-    ///   (and zero score gradients) rather than `NaN`.
+    /// - When `attn_mask` is `None`, QKV split + optional QK-RMSNorm + optional 2-D RoPE run in a single fused
+    ///   `qkv_qk_norm_rope2d` dispatch and scaled dot-product attention runs via fused online-softmax
+    ///   `flash_attn` (in `F32` accumulators without materialising `[B, H, N, kv_len]`, writing `[B, N, D]`
+    ///   directly).
+    /// - When `attn_mask` is `Some`, scores, masking, and softmax run in `F32` and fully `-inf` query rows
+    ///   output zero attention weights (and zero score gradients) rather than `NaN`.
     /// - `kv_cache` is updated transactionally only after the forward pass succeeds; on error it is unchanged.
     /// - With 1-D `rope`, positions start at `kv_cache.len()`. With `rope2d`, every chunk uses local
     ///   `(0..h, 0..w)` spatial grid coordinates (for per-frame temporal KV caching, not partial spatial tiles).
@@ -346,79 +346,111 @@ impl MultiHeadAttention {
         if let Some(mask) = attn_mask {
             validate_attn_mask(mask, [b, h, n, kv_len])?;
         }
-
+        let rope2d_tabs = match rope2d {
+            Some((r2, gh, gw)) => {
+                if hd != r2.head_dim() {
+                    return Err(Error::Invalid(format!(
+                        "RoPE2d::apply: head_dim mismatch (input {hd}, table {})",
+                        r2.head_dim()
+                    )));
+                }
+                if gh > r2.max_h() || gw > r2.max_w() {
+                    return Err(Error::Invalid(format!(
+                        "RoPE2d::apply: spatial grid {gh}x{gw} exceeds max {}x{}",
+                        r2.max_h(),
+                        r2.max_w()
+                    )));
+                }
+                if gh.checked_mul(gw) != Some(n) {
+                    return Err(Error::Invalid(format!(
+                        "RoPE2d::apply: sequence length {n} != h * w ({gh} * {gw})"
+                    )));
+                }
+                Some((
+                    r2.cos_h.narrow(0, 0, gh)?,
+                    r2.sin_h.narrow(0, 0, gh)?,
+                    r2.cos_w.narrow(0, 0, gw)?,
+                    r2.sin_w.narrow(0, 0, gw)?,
+                    gh,
+                    gw,
+                ))
+            }
+            None => None,
+        };
+        let rope2d_arg = rope2d_tabs.as_ref().map(|(ch, sh, cw, sw, gh, gw)| (ch, sh, cw, sw, *gh, *gw));
+        let (qk_norm, w_q, w_k, eps_q, eps_k) = match (&self.q_norm, &self.k_norm) {
+            (Some(qn), Some(kn)) => {
+                (true, qn.weight.as_ref(), kn.weight.as_ref(), qn.epsilon() as f32, kn.epsilon() as f32)
+            }
+            _ => (false, None, None, 1e-6f32, 1e-6f32),
+        };
+        let scale = (hd as f64).powf(-0.5) as f32;
         let qkv = self.qkv.forward(x)?;
-        let q = qkv.narrow(2, 0, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-        let k = qkv.narrow(2, d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-        let v = qkv.narrow(2, 2 * d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
 
-        let q = match &self.q_norm {
-            Some(qn) => qn.forward(&q)?,
-            None => q,
-        };
-        let k = match &self.k_norm {
-            Some(kn) => kn.forward(&k)?,
-            None => k,
-        };
+        // Fast path: fused QKV + QK-RMSNorm + RoPE2d + FlashAttention (2 dispatches total, zero transpose copies).
+        if rope.is_none() && kv_cache.is_none() && attn_mask.is_none() {
+            let out = qkv.fused_qkv_flash_attn(
+                h,
+                qk_norm,
+                w_q,
+                w_k,
+                eps_q,
+                eps_k,
+                rope2d_arg,
+                scale,
+                self.config.causal,
+                true,
+            )?;
+            return self.out_proj.forward(&out);
+        }
 
-        let (q, k) = if let Some(r) = rope {
-            (r.apply(&q, past_len)?, r.apply(&k, past_len)?)
-        } else if let Some((r2, gh, gw)) = rope2d {
-            (r2.apply(&q, gh, gw)?, r2.apply(&k, gh, gw)?)
-        } else {
-            (q, k)
+        let (q, k, v) = qkv.qkv_qk_norm_rope2d(h, qk_norm, w_q, w_k, eps_q, eps_k, rope2d_arg)?;
+        let (q, k) = match rope {
+            Some(r) => (r.apply(&q, past_len)?, r.apply(&k, past_len)?),
+            None => (q, k),
         };
-
         let (k_full, v_full) = match kv_cache.as_deref() {
             Some(cache) => cache.preview_append(k, v)?,
             None => (k, v),
         };
 
-        // Keep scores, masking, and softmax in F32. With `qk_norm = true` on F16 Q/K, Q and K are RMS-normalized
-        // O(1) so native `F16 x F16 -> F32` matmul with fused `scale` hits Tensor Cores directly without Q/K casts.
-        // Without `qk_norm`, pre-scale in F32 (autocast off) to guard against unnormalized logit overflow.
-        let scale = (hd as f64).powf(-0.5) as f32;
-        let mut scores = if self.config.qk_norm
-            && q.dtype() == DType::F16
-            && k_full.dtype() == DType::F16
-            && folo_core::backend::computes_f16(q.device())
-        {
-            q.matmul_scaled_as(&k_full.transpose(-2, -1)?, scale, DType::F32)?
-        } else {
-            folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-                let q32 = if q.dtype() == DType::F32 { q.clone() } else { q.to_dtype(DType::F32)? };
-                let k32 = if k_full.dtype() == DType::F32 {
-                    k_full.clone()
-                } else {
-                    k_full.to_dtype(DType::F32)?
-                };
-                q32.mul_scalar(scale)?.matmul(&k32.transpose(-2, -1)?)
-            })?
-        };
-
-        if self.config.causal && n > 1 {
-            let future = build_causal_future_mask(n, kv_len, past_len, scores.device())?;
-            let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
-            scores = future.where_cond(&neg_inf, &scores)?;
-        }
-        if let Some(mask) = attn_mask {
+        let out = if let Some(mask) = attn_mask {
+            let mut scores = if self.config.qk_norm
+                && q.dtype() == DType::F16
+                && k_full.dtype() == DType::F16
+                && folo_core::backend::computes_f16(q.device())
+            {
+                q.matmul_scaled_as(&k_full.transpose(-2, -1)?, scale, DType::F32)?
+            } else {
+                folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+                    let q32 = if q.dtype() == DType::F32 { q.clone() } else { q.to_dtype(DType::F32)? };
+                    let k32 = if k_full.dtype() == DType::F32 {
+                        k_full.clone()
+                    } else {
+                        k_full.to_dtype(DType::F32)?
+                    };
+                    q32.mul_scalar(scale)?.matmul(&k32.transpose(-2, -1)?)
+                })?
+            };
+            if self.config.causal && n > 1 {
+                let future = build_causal_future_mask(n, kv_len, past_len, scores.device())?;
+                let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
+                scores = future.where_cond(&neg_inf, &scores)?;
+            }
             let mask32 = if mask.dtype() == DType::F32 { mask.clone() } else { mask.to_dtype(DType::F32)? };
             scores = scores.add(&mask32)?;
-        }
-
-        let attn = if attn_mask.is_some() {
             // Protect fully `-inf` query rows (e.g. padded queries) from producing NaN in softmax.
             let valid = scores.gt_scalar(f32::NEG_INFINITY)?;
             let has_valid = valid.sum(-1, true)?.gt_scalar(0.0)?;
             let zero = Tensor::zeros_with([1], DType::F32, scores.device())?;
             let safe_scores = has_valid.where_cond(&scores, &zero)?;
-            has_valid.where_cond(&safe_scores.softmax(-1)?, &zero)?
+            let attn = has_valid.where_cond(&safe_scores.softmax(-1)?, &zero)?;
+            let attn = if attn.dtype() == v_full.dtype() { attn } else { attn.to_dtype(v_full.dtype())? };
+            attn.matmul(&v_full)?.transpose(1, 2)?.reshape([b, n, d])?
         } else {
-            scores.softmax(-1)?
+            Tensor::flash_attn_with(&q, &k_full, &v_full, scale, self.config.causal, past_len, true)?
+                .reshape([b, n, d])?
         };
-        let attn = if attn.dtype() == v_full.dtype() { attn } else { attn.to_dtype(v_full.dtype())? };
-        let out = attn.matmul(&v_full)?;
-        let out = out.transpose(1, 2)?.reshape([b, n, d])?;
         let projected = self.out_proj.forward(&out)?;
 
         if let Some(cache) = kv_cache {

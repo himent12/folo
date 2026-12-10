@@ -1,9 +1,9 @@
 //! folo-core's [`Backend`] trait for [`GpuBackend`]: maps each op onto the kernel layer.
 
 use folo_core::backend::{
-    Backend, BinaryOp, ClassSites, Conv2dParams, DetectDecode, LetterboxImage, MuonItem, MuonSettings,
-    NormAct, NormReduce, OptimItem, OptimStep, Pool2dParams, ReduceOp, RunningUpdate, SiteLevel, UnaryOp,
-    View,
+    Backend, BinaryOp, ClassSites, Conv2dParams, DetectDecode, FlashAttnParams, LetterboxImage, MuonItem,
+    MuonSettings, NormAct, NormReduce, OptimItem, OptimStep, Pool2dParams, QkvNormRopeParams, ReduceOp,
+    RunningUpdate, SiteLevel, UnaryOp, View,
 };
 use folo_core::{CpuStorage, DType as CoreDType, Device, Error, Layout, Result, Shape, Storage};
 
@@ -18,7 +18,7 @@ use crate::kernels::ew::EwOp;
 use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, MAX_CAT_PARTS};
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
 use crate::kernels::strided::{self, Indices};
-use crate::kernels::{conv, layout, muon, optim, pool_grad, pooling, vision};
+use crate::kernels::{conv, layout, optim, pool_grad, pooling};
 use crate::profile;
 
 impl GpuBackend {
@@ -850,42 +850,7 @@ impl Backend for GpuBackend {
     }
 
     fn muon_step_many(&self, items: &mut [MuonItem<'_>], s: &MuonSettings) -> Result<()> {
-        let _p = profile::scope(|| "muon_many".to_string());
-        let dense = items
-            .iter()
-            .map(|it| Ok((self.dense(&it.momentum)?, self.dense(&it.grad)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let mats = items
-            .iter()
-            .zip(&dense)
-            .map(|(it, (m, g))| -> Result<_> {
-                Ok(muon::MuonMatrix {
-                    p: self.storage_buf(it.param)?,
-                    m: m.raw(),
-                    g: g.raw(),
-                    rows: it.rows,
-                    cols: it.cols,
-                    scale: it.scale,
-                    depthwise: it.depthwise,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let settings = muon::MuonSettings {
-            momentum: s.momentum,
-            nesterov: s.nesterov,
-            step_coeffs: s.step_coeffs,
-            cs9_coeffs: s.cs9_coeffs,
-            cs9: s.cs9,
-            steps: s.steps,
-            schatten4: s.schatten4,
-            eps: s.eps,
-            lr: s.lr,
-        };
-        if muon::muon_step_many(&self.ctx, &mats, &settings).core()? {
-            Ok(())
-        } else {
-            Err(Error::NotSupported { op: "muon_step_many", backend: BACKEND_NAME })
-        }
+        self.run_muon_step_many(items, s)
     }
 
     fn unscale_check(&self, x: &mut Storage, n: usize, factor: f32, flag: &mut Storage) -> Result<()> {
@@ -915,25 +880,7 @@ impl Backend for GpuBackend {
         anchors: View<'_>,
         p: &DetectDecode,
     ) -> Result<Storage> {
-        let d = box_raw.shape().dims();
-        let (b, a) = (d[0], d[2]);
-        self.alloc_wrap(CoreDType::U32, b * (1 + vision::RECORD_WORDS * a), |out| {
-            let (bd, cd, ad) = (self.dense(&box_raw)?, self.dense(&cls_raw)?, self.dense(&anchors)?);
-            vision::detect_candidates(
-                &self.ctx,
-                bd.raw(),
-                cd.raw(),
-                ad.raw(),
-                out,
-                b,
-                a,
-                p.num_classes,
-                p.reg_max,
-                p.conf,
-                kdt(box_raw.storage.dtype()),
-            )
-            .core()
-        })
+        self.run_detect_candidates(box_raw, cls_raw, anchors, p)
     }
 
     fn detect_class_sites(&self, cls: View<'_>, p: &ClassSites) -> Result<(Storage, Storage, Storage)> {
@@ -971,5 +918,50 @@ impl Backend for GpuBackend {
 
     fn cast_many_f32_to_f16(&self, srcs: &[View<'_>]) -> Result<Vec<Storage>> {
         self.run_cast_many_f32_to_f16(srcs)
+    }
+
+    fn qkv_qk_norm_rope2d(
+        &self,
+        qkv: View<'_>,
+        p: &QkvNormRopeParams<'_>,
+    ) -> Result<(Storage, Storage, Storage, Option<Storage>)> {
+        self.run_qkv_qk_norm_rope2d(qkv, p)
+    }
+
+    fn qkv_qk_norm_rope2d_backward(
+        &self,
+        qkv: View<'_>,
+        dq: Option<View<'_>>,
+        dk: Option<View<'_>>,
+        dv: Option<View<'_>>,
+        rstd_qk: Option<View<'_>>,
+        p: &QkvNormRopeParams<'_>,
+        need: [bool; 3],
+    ) -> Result<(Option<Storage>, Option<Storage>, Option<Storage>)> {
+        self.run_qkv_qk_norm_rope2d_backward(qkv, dq, dk, dv, rstd_qk, p, need)
+    }
+
+    fn flash_attn(
+        &self,
+        q: View<'_>,
+        k: View<'_>,
+        v: View<'_>,
+        p: &FlashAttnParams,
+    ) -> Result<(Storage, Option<Storage>)> {
+        self.run_flash_attn(q, k, v, p)
+    }
+
+    fn flash_attn_backward(
+        &self,
+        q: View<'_>,
+        k: View<'_>,
+        v: View<'_>,
+        o: View<'_>,
+        grad: View<'_>,
+        lse: View<'_>,
+        p: &FlashAttnParams,
+        need: [bool; 3],
+    ) -> Result<[Option<Storage>; 3]> {
+        self.run_flash_attn_backward(q, k, v, o, grad, lse, p, need)
     }
 }
