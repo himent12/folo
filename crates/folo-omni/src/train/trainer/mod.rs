@@ -188,7 +188,7 @@ impl OmniTrainer {
             start_padding: StartPadding::RepeatFirst,
             sampling: WindowSampling::AllWindows,
             augment,
-            u8_frames: false,
+            u8_frames: !cfg.device.is_cpu() && cfg.bptt_steps == 1,
             normalize: FrameNormalize::NegOneToOne,
             workers: cfg.loader_workers,
             shuffle: true,
@@ -300,7 +300,7 @@ impl OmniTrainer {
                 seed: cfg.seed,
                 augment: cfg.vision_augment,
                 epochs: cfg.epochs,
-                u8_images: false,
+                u8_images: !cfg.device.is_cpu(),
                 cache,
                 ..LoaderConfig::default()
             },
@@ -310,6 +310,7 @@ impl OmniTrainer {
                 let mut vcfg = LoaderConfig::val(cfg.batch_size, imgsz);
                 vcfg.workers = cfg.loader_workers;
                 vcfg.seed = cfg.seed ^ 0xA11A;
+                vcfg.u8_images = !cfg.device.is_cpu();
                 DataLoader::new(vds, vcfg)
             })
             .transpose()?;

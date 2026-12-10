@@ -4,7 +4,7 @@
 use folo_core::backend::{Backend, Conv2dParams, LetterboxImage, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape, Storage};
 
-use super::convert::{Core, bn_act, elem, kdt, nchw, require_f32, split3, strided_of};
+use super::convert::{Core, bn_act, elem, kdt, nchw, split3, strided_of};
 use super::{BACKEND_NAME, GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::conv::{Conv2dDesc, ConvInput};
@@ -289,7 +289,11 @@ impl GpuBackend {
         })
     }
 
-    /// Direct zero-cleared `index_select` or `gather` backward.
+    /// Direct zero-cleared `index_select` or `gather` backward (`F32` and `F16`).
+    ///
+    /// For `F16` gradients (on both `shader_f16` and non-`shader_f16` adapters), casts `grad` to
+    /// `F32`, accumulates via atomic `F32` scatter/index-add into an `F32` buffer, and casts the
+    /// result back to `F16`.
     pub(super) fn run_index_backward(
         &self,
         grad: View<'_>,
@@ -299,12 +303,17 @@ impl GpuBackend {
         is_gather: bool,
     ) -> Result<Storage> {
         let op = if is_gather { "gather_backward" } else { "index_select_backward" };
-        require_f32(&grad, op)?;
+        let dtype = grad.storage.dtype();
+        if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
+            return Err(Error::UnsupportedDType { op, dtype });
+        }
         if !matches!(idx.storage.dtype(), CoreDType::I64 | CoreDType::U32) {
             return Err(Error::UnsupportedDType { op, dtype: idx.storage.dtype() });
         }
         self.check_fits(&grad, op)?;
         self.check_fits(&idx, op)?;
+        self.buf(&grad)?;
+        self.buf(&idx)?;
         if dim >= input_shape.rank() {
             return Err(Error::DimOutOfRange { op, dim: dim as isize, rank: input_shape.rank() });
         }
@@ -334,15 +343,42 @@ impl GpuBackend {
         }
         let dims = split3(input_shape.dims(), dim);
         let len = input_shape.numel();
-        self.alloc_wrap_nonempty(CoreDType::F32, len, |out| {
-            self.ctx.clear(out, Elem::F32.buffer_bytes(len).core()?);
-            let ((id, i64), gd) = (self.indices(&idx, op)?, self.dense(&grad)?);
+        if dtype == CoreDType::F32 {
+            return self.alloc_wrap_nonempty(CoreDType::F32, len, |out| {
+                self.ctx.clear(out, Elem::F32.buffer_bytes(len).core()?);
+                if grad.layout.numel() == 0 {
+                    return Ok(());
+                }
+                let ((id, i64), gd) = (self.indices(&idx, op)?, self.dense(&grad)?);
+                let ix = Indices { buf: id.raw(), i64, len: idx.layout.numel() };
+                if is_gather {
+                    strided::scatter_add(&self.ctx, out, dims, ix, idx.shape().dims()[dim], gd.raw()).core()
+                } else {
+                    strided::index_add(&self.ctx, out, dims, ix, gd.raw()).core()
+                }
+            });
+        }
+        // CoreDType::F16: accumulate in F32 via atomic float add, then cast back to F16.
+        if len == 0 || grad.layout.numel() == 0 {
+            return self.alloc_wrap_nonempty(CoreDType::F16, len, |out| {
+                self.ctx.clear(out, Elem::F16.buffer_bytes(len).core()?);
+                Ok(())
+            });
+        }
+        let acc = self.alloc(CoreDType::F32, len)?;
+        self.ctx.clear(acc.raw(), Elem::F32.buffer_bytes(len).core()?);
+        {
+            let grad_f32 = self.cast(grad, CoreDType::F32)?;
+            let ((id, i64), gd) = (self.indices(&idx, op)?, self.storage_buf(&grad_f32)?);
             let ix = Indices { buf: id.raw(), i64, len: idx.layout.numel() };
             if is_gather {
-                strided::scatter_add(&self.ctx, out, dims, ix, idx.shape().dims()[dim], gd.raw()).core()
+                strided::scatter_add(&self.ctx, acc.raw(), dims, ix, idx.shape().dims()[dim], gd).core()?;
             } else {
-                strided::index_add(&self.ctx, out, dims, ix, gd.raw()).core()
+                strided::index_add(&self.ctx, acc.raw(), dims, ix, gd).core()?;
             }
+        }
+        self.alloc_wrap(CoreDType::F16, len, |out| {
+            strided::cast(&self.ctx, acc.raw(), Elem::F32, 0, out, Elem::F16, len).core()
         })
     }
 

@@ -25,11 +25,11 @@ pub(super) fn detach_perception_ctx(ctx: &OmniPerceptionContext) -> OmniPercepti
     }
 }
 
-/// Gather batch rows `idx` while promoting differentiable `F16` tensors to `F32` first so GPU AMP
-/// backward (`index_select_backward`) runs in `F32` cleanly without hitting unsupported `F16`
-/// scatter kernels (leaving non-differentiable / `no_grad` `F16` tensors in native `F16`).
+/// Gather batch rows `idx` while keeping native `F16` on GPU (where `index_select_backward`
+/// accumulates in `F32` and returns `F16` natively) and only promoting differentiable CPU `F16`
+/// tensors to `F32` because `CpuBackend::index_select_backward` is `F32`-only.
 pub(super) fn index_select_batch_amp_safe(t: &Tensor, idx: &Tensor) -> Result<Tensor> {
-    if t.dtype() == DType::F16 && t.requires_grad() && folo_core::is_grad_enabled() {
+    if t.device().is_cpu() && t.dtype() == DType::F16 && t.requires_grad() && folo_core::is_grad_enabled() {
         Ok(t.to_dtype(DType::F32)?.index_select(0, idx)?)
     } else {
         Ok(t.index_select(0, idx)?)
@@ -190,7 +190,11 @@ pub(super) fn extract_perception_and_optional_head(
                 }
                 let m_cpu = Tensor::from_slice(&merge, [b])?;
                 let m_idx = if dev.is_cpu() { m_cpu } else { m_cpu.to_device(dev)? };
-                let merged_n3_prev = if prev_n3.dtype() == DType::F16 || n3_dirty.dtype() == DType::F16 {
+                let merged_n3_prev = if dev.is_cpu()
+                    && (prev_n3.dtype() == DType::F16 || n3_dirty.dtype() == DType::F16)
+                    && (prev_n3.requires_grad() || n3_dirty.requires_grad())
+                    && folo_core::is_grad_enabled()
+                {
                     let a = match_dtype(prev_n3, DType::F32)?;
                     let c = match_dtype(&n3_dirty, DType::F32)?;
                     let m = Tensor::cat(&[a, c], 0)?.index_select(0, &m_idx)?;
@@ -430,9 +434,10 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
     Ok((FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }, Some(causal_x1_hat_hi)))
 }
 
-/// Replace `high_indices` rows of `base` with `high`, promoting `F16` tensors to `F32` before
-/// `cat + index_select` so GPU AMP backward stays strictly in `F32` and zero gradients flow into
-/// the replaced `high_indices` rows of `base`.
+/// Replace `high_indices` rows of `base` with `high`, keeping native `F16`/`F32` on GPU (where
+/// `index_select_backward` natively supports `F16` via `F32` accumulation) while promoting
+/// differentiable CPU `F16` tensors to `F32` because `CpuBackend::index_select_backward` is
+/// `F32`-only. Zero gradients flow into the replaced `high_indices` rows of `base`.
 pub(super) fn merge_future_pyramids(
     base: &FuturePyramid,
     high: &FuturePyramid,
@@ -453,9 +458,18 @@ pub(super) fn merge_future_pyramids(
     let merge_cpu = Tensor::from_slice(&merge, [batch])?;
     let merge_idx = if dev.is_cpu() { merge_cpu } else { merge_cpu.to_device(dev)? };
     let merge_lvl = |b_lvl: &Tensor, h_lvl: &Tensor| -> Result<Tensor> {
-        let b_f32 = match_dtype(b_lvl, DType::F32)?;
-        let h_f32 = match_dtype(h_lvl, DType::F32)?;
-        Ok(Tensor::cat(&[b_f32, h_f32], 0)?.index_select(0, &merge_idx)?)
+        if dev.is_cpu()
+            && (b_lvl.dtype() == DType::F16 || h_lvl.dtype() == DType::F16)
+            && (b_lvl.requires_grad() || h_lvl.requires_grad())
+            && folo_core::is_grad_enabled()
+        {
+            let b_f32 = match_dtype(b_lvl, DType::F32)?;
+            let h_f32 = match_dtype(h_lvl, DType::F32)?;
+            Ok(Tensor::cat(&[b_f32, h_f32], 0)?.index_select(0, &merge_idx)?)
+        } else {
+            let h_matched = match_dtype(h_lvl, b_lvl.dtype())?;
+            Ok(Tensor::cat(&[b_lvl.clone(), h_matched], 0)?.index_select(0, &merge_idx)?)
+        }
     };
     Ok(FuturePyramid {
         f3: merge_lvl(&base.f3, &high.f3)?,
