@@ -38,7 +38,19 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 wgm: spec.get_u32("WGM", 2),
                 wgn: spec.get_u32("WGN", 4),
             };
-            cfg.valid() && cat_fits && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8))
+            let dx_ok = match spec.get("DX_DIRECT_W") {
+                None | Some(SpecVal::Bool(false)) => true,
+                Some(SpecVal::Bool(true)) => {
+                    matches!(spec.get("CONV_MODE"), Some(SpecVal::U32(2)))
+                        && !spec.get_bool("PHASE")
+                        && !spec.get_bool("TRANS_A")
+                        && !spec.get_bool("VEC_A")
+                        && matches!(spec.get("KH"), Some(SpecVal::U32(kh)) if kh >= 1)
+                        && matches!(spec.get("KW"), Some(SpecVal::U32(kw)) if kw >= 1)
+                }
+                Some(_) => false,
+            };
+            cfg.valid() && cat_fits && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8)) && dx_ok
         }
         "ew1" | "ew2" | "ew3" => rank && (1..=4).contains(&u("KIND", 1)) && u("BCAST", 0) < 8,
         "binary" => rank && u("BCAST", 0) < 4,
@@ -51,6 +63,18 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         }
         "tal_topk" => {
             (1..=MAX_TOPK).contains(&u("K", 0)) && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))
+        }
+        "det_box" => {
+            let r_ok =
+                matches!(spec.get("R"), Some(SpecVal::U32(r)) if (2..=MAX_REG_MAX).contains(&(r as usize)));
+            let k_ok =
+                matches!(spec.get("K"), Some(SpecVal::U32(k)) if (1..=MAX_TOPK).contains(&(k as usize)));
+            let mode_ok = matches!(spec.get("MODE"), None | Some(SpecVal::U32(0 | 1)));
+            let kind_ok = matches!(spec.get("BOX_KIND"), None | Some(SpecVal::U32(0..=2)));
+            let flags_ok = ["HAS_NWD", "HAS_OT", "HAS_CRPS", "SAFE_SPLIT"]
+                .iter()
+                .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))));
+            r_ok && k_ok && mode_ok && kind_ok && flags_ok && !(spec.get_bool("HAS_OT") && u("R", 0) <= 2)
         }
         "det_dfl_stats" => {
             matches!(spec.get("R"), Some(SpecVal::U32(r)) if (1..=MAX_REG_MAX).contains(&(r as usize)))
@@ -328,6 +352,24 @@ mod tests {
             ("letterbox", sp!(PREFILTER = false, PACKED_SRC = false, VEC4 = false)),
             ("coop_gemm", sp!(BM = 16, BN = 256, BK = 32, WGM = 1, WGN = 8)),
             ("coop_gemm", sp!(BM = 16, BN = 32, BK = 32, WGM = 1, WGN = 2, WG_RUN = 16, B_COL = true)),
+            (
+                "coop_gemm",
+                sp!(
+                    BM = 32,
+                    BN = 32,
+                    BK = 32,
+                    WGM = 2,
+                    WGN = 2,
+                    CONV_MODE = 2,
+                    DX_DIRECT_W = true,
+                    KH = 3,
+                    KW = 3
+                ),
+            ),
+            (
+                "coop_gemm",
+                sp!(BM = 32, BN = 64, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, DX_DIRECT_W = false),
+            ),
             ("conv2d_wgrad_reduce", sp!(FLAT = true)),
             ("conv2d_wgrad_reduce", sp!(FLAT = false, sg)),
             ("strided_transpose", sp!(EB = 4)),
@@ -367,6 +409,20 @@ mod tests {
             ("rgb8_hwc_to_chw_norm", sp!(VEC4 = true)),
             ("tal_topk", sp!(K = 64, WG = 16)),
             ("det_box", sp!(R = 16, K = 10)),
+            (
+                "det_box",
+                sp!(
+                    R = 16,
+                    K = 10,
+                    MODE = 1,
+                    BOX_KIND = 2,
+                    HAS_NWD = true,
+                    HAS_OT = true,
+                    HAS_CRPS = true,
+                    SAFE_SPLIT = true
+                ),
+            ),
+            ("det_box", sp!(R = 2, K = 1, MODE = 0, BOX_KIND = 1, HAS_OT = false, SAFE_SPLIT = false)),
             ("det_dfl_stats", sp!(f16, R = 16, MOMENTS = true, ENT = true)),
             ("detect", sp!(f16, R = 16)),
             ("sites_decode", sp!(R = 16)),
@@ -445,6 +501,97 @@ mod tests {
             ("gemm_sites", sp!(BM = 65536)),
             ("gemm_cat", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, CAT = 5)),
             ("coop_gemm", sp!(BK = 65536)),
+            (
+                "coop_gemm",
+                sp!(
+                    BM = 32,
+                    BN = 32,
+                    BK = 32,
+                    WGM = 2,
+                    WGN = 2,
+                    CONV_MODE = 1,
+                    DX_DIRECT_W = true,
+                    KH = 3,
+                    KW = 3
+                ),
+            ),
+            (
+                "coop_gemm",
+                sp!(
+                    BM = 32,
+                    BN = 32,
+                    BK = 32,
+                    WGM = 2,
+                    WGN = 2,
+                    CONV_MODE = 2,
+                    PHASE = true,
+                    DX_DIRECT_W = true,
+                    KH = 3,
+                    KW = 3
+                ),
+            ),
+            (
+                "coop_gemm",
+                sp!(
+                    BM = 32,
+                    BN = 32,
+                    BK = 32,
+                    WGM = 2,
+                    WGN = 2,
+                    CONV_MODE = 2,
+                    TRANS_A = true,
+                    DX_DIRECT_W = true,
+                    KH = 3,
+                    KW = 3
+                ),
+            ),
+            (
+                "coop_gemm",
+                sp!(
+                    BM = 32,
+                    BN = 32,
+                    BK = 32,
+                    WGM = 2,
+                    WGN = 2,
+                    CONV_MODE = 2,
+                    VEC_A = true,
+                    DX_DIRECT_W = true,
+                    KH = 3,
+                    KW = 3
+                ),
+            ),
+            (
+                "coop_gemm",
+                sp!(
+                    BM = 32,
+                    BN = 32,
+                    BK = 32,
+                    WGM = 2,
+                    WGN = 2,
+                    CONV_MODE = 2,
+                    DX_DIRECT_W = true,
+                    KH = 0,
+                    KW = 3
+                ),
+            ),
+            (
+                "coop_gemm",
+                sp!(BM = 32, BN = 32, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 2, DX_DIRECT_W = true, KH = 3),
+            ),
+            (
+                "coop_gemm",
+                sp!(
+                    BM = 32,
+                    BN = 32,
+                    BK = 32,
+                    WGM = 2,
+                    WGN = 2,
+                    CONV_MODE = 2,
+                    DX_DIRECT_W = 1,
+                    KH = 3,
+                    KW = 3
+                ),
+            ),
             ("coop_gemm_sites", sp!(BK = 65536)),
             ("ew1", sp!(RANK = 9)),
             ("move", sp!(EB = 0)),
@@ -453,6 +600,13 @@ mod tests {
             ("tal_topk", sp!(K = 65)),
             ("tal_targets", sp!(K = 10, K2 = 65536)),
             ("det_box", sp!(R = 33)),
+            ("det_box", sp!(R = 1, K = 10)),
+            ("det_box", sp!(R = 16, K = 0)),
+            ("det_box", sp!(R = 16, K = 65)),
+            ("det_box", sp!(R = 16, K = 10, MODE = 2)),
+            ("det_box", sp!(R = 16, K = 10, BOX_KIND = 3)),
+            ("det_box", sp!(R = 16, K = 10, HAS_OT = 1)),
+            ("det_box", sp!(R = 2, K = 10, HAS_OT = true)),
             ("philox_rng", sp!()),
             ("philox_rng", sp!(MODE = true)),
             ("philox_rng", sp!(MODE = 2)),

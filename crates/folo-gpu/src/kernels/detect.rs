@@ -111,8 +111,79 @@ static BCE_FWD: KernelDef = KernelDef {
     storage: &[Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
     source: Source::Generated(gen_bce_fwd),
 };
+fn gen_box(spec: &Spec) -> String {
+    let mode = spec.get_u32("MODE", 0);
+    let box_kind = spec.get_u32("BOX_KIND", 0);
+    let has_nwd = spec.get_bool("HAS_NWD");
+    let has_ot = spec.get_bool("HAS_OT") && spec.get_u32("R", 16) > 2;
+    let has_crps = spec.get_bool("HAS_CRPS");
+    let safe_split = spec.get_bool("SAFE_SPLIT");
+    let fwd = mode == 0;
+    let bwd = !fwd;
+    let rpiou = box_kind == 1;
+    let saeiou = box_kind == 2;
+    let ciou = !rpiou && !saeiou;
+    let split_jac = rpiou || saeiou;
+    let eval = |tag: &str| match tag {
+        "FWD" => fwd,
+        "BWD" => bwd,
+        "CIOU" => ciou,
+        "RPIOU" => rpiou,
+        "SAEIOU" => saeiou,
+        "SPLIT_JAC" => split_jac,
+        "NWD" => has_nwd,
+        "OT" => has_ot,
+        "CRPS" => has_crps,
+        "OT_OR_CRPS" => has_ot || has_crps,
+        "OT_FWD" => fwd && has_ot,
+        "OT_BWD" => bwd && has_ot,
+        "RPIOU_FWD_FAST" => fwd && rpiou && !safe_split,
+        "RPIOU_FWD_SPLIT" => fwd && rpiou && safe_split,
+        "RPIOU_BWD_SPLIT" => bwd && rpiou && safe_split,
+        "SAFE_SPLIT" => safe_split,
+        "FAST_SCALE" => !safe_split,
+        "NEED_SPLIT_HELPERS" => has_ot || (bwd && split_jac && safe_split),
+        "NEED_GD" => ciou || has_nwd,
+        "NEED_SD_SP" => has_ot || safe_split,
+        other => panic!("det_box.wgsl: unknown @if flag `{other}`"),
+    };
+    let tmpl = include_str!("../shaders/det_box.wgsl");
+    let mut out = common_prelude("");
+    out.reserve(tmpl.len());
+    let mut stack: Vec<(bool, bool)> = Vec::new(); // (parent_active, branch_active)
+    for line in tmpl.lines() {
+        let trim = line.trim();
+        if let Some(tag) = trim.strip_prefix("// @if ") {
+            let parent = stack.last().is_none_or(|&(_, active)| active);
+            stack.push((parent, parent && eval(tag.trim())));
+        } else if trim == "// @else" {
+            let top = stack.last_mut().expect("det_box.wgsl: unmatched @else");
+            top.1 = top.0 && !top.1;
+        } else if trim == "// @endif" {
+            stack.pop().expect("det_box.wgsl: unmatched @endif");
+        } else if stack.last().is_none_or(|&(_, active)| active) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(stack.is_empty(), "det_box.wgsl: unclosed @if block");
+    out
+}
+
 detect_kernel!(BCE_BWD, "det_bce_bwd", "det_bce_bwd.wgsl", [Read, Read, Read, Read, ReadWrite]);
-detect_kernel!(BOX, "det_box", "det_box.wgsl", [Read, Read, Read, Read, ReadWrite, Read, Read]);
+static BOX: KernelDef = KernelDef {
+    name: "det_box",
+    storage: &[
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::ReadWrite,
+        Access::Read,
+        Access::Read,
+    ],
+    source: Source::Generated(gen_box),
+};
 static COMBINE: KernelDef = KernelDef {
     name: "det_combine",
     storage: &[Access::Read, Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
@@ -367,6 +438,20 @@ pub fn bce_backward(
     ctx.dispatch(&k, &[cls_raw, dense, stats, grad, dcls], &p, ctx.grid_1d(n as u64, 256)?)
 }
 
+fn box_needs_safe_split(d: &DetectDesc) -> bool {
+    let extreme = |v: f32| !v.is_finite() || v.abs() > 1e6 || (v != 0.0 && v.abs() < 1e-6);
+    extreme(d.box_gain)
+        || extreme(d.dfl_gain)
+        || extreme(d.dfl_ot_weight)
+        || extreme(d.dfl_crps_weight)
+        || (d.box_loss_kind != 0
+            && (extreme(d.rpiou_beta)
+                || extreme(d.rpiou_kappa)
+                || !d.rpiou_delta.is_finite()
+                || d.rpiou_delta > 1e6
+                || d.rpiou_delta < 1e-4))
+}
+
 /// The box terms: `backward = false` writes per-slot `(box, dfl)` terms; `backward = true` writes `box_raw`
 /// gradients into `out` (zeroed by the caller).
 #[allow(clippy::too_many_arguments)]
@@ -387,7 +472,15 @@ pub fn box_terms(
     }
     let k = ctx.kernel(
         &BOX,
-        Spec::new().u32("R", d.reg_max as u32).u32("K", d.k as u32).u32("MODE", backward as u32),
+        Spec::new()
+            .u32("R", d.reg_max as u32)
+            .u32("K", d.k as u32)
+            .u32("MODE", backward as u32)
+            .u32("BOX_KIND", d.box_loss_kind)
+            .bool("HAS_NWD", d.box_nwd_weight > 0.0)
+            .bool("HAS_OT", d.dfl_ot_weight > 0.0 && d.reg_max > 2)
+            .bool("HAS_CRPS", d.dfl_crps_weight > 0.0)
+            .bool("SAFE_SPLIT", box_needs_safe_split(d)),
     )?;
     let p = push_f(
         push_uz(Params::new(), &[d.slots(), d.a, d.g, d.gt_box_offset()])?
@@ -556,5 +649,80 @@ mod tests {
         for k in 1..=MAX_TOPK {
             assert!(desc(k).topk_spec(16 * 1024).is_ok(), "k {k}");
         }
+    }
+
+    #[test]
+    fn gen_box_specializes_all_combinations_without_4r_arrays() {
+        for mode in [0u32, 1] {
+            for box_kind in [0u32, 1, 2] {
+                for has_nwd in [false, true] {
+                    for has_ot in [false, true] {
+                        for has_crps in [false, true] {
+                            for safe_split in [false, true] {
+                                let spec = Spec::new()
+                                    .u32("R", 16)
+                                    .u32("K", 10)
+                                    .u32("MODE", mode)
+                                    .u32("BOX_KIND", box_kind)
+                                    .bool("HAS_NWD", has_nwd)
+                                    .bool("HAS_OT", has_ot)
+                                    .bool("HAS_CRPS", has_crps)
+                                    .bool("SAFE_SPLIT", safe_split);
+                                let src = gen_box(&spec);
+                                assert!(
+                                    !src.contains("// @if")
+                                        && !src.contains("// @else")
+                                        && !src.contains("// @endif"),
+                                    "unprocessed directive"
+                                );
+                                assert!(!src.contains("4u * R>"), "must not allocate 4*R local arrays");
+                                if !has_ot {
+                                    assert!(
+                                        !src.contains("ot_softplus_split")
+                                            && !src.contains("ot_sigmoid_split")
+                                    );
+                                }
+                                if !has_crps {
+                                    assert!(!src.contains("crps_g"));
+                                }
+                                if !has_ot && !has_crps {
+                                    assert!(!src.contains("p_side"));
+                                }
+                                if box_kind == 1 && !safe_split {
+                                    assert!(!src.contains("rpiou_edge_split"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // R = 2 suppresses OT even when HAS_OT is requested, stripping OT helpers and per-side OT arrays.
+        for mode in [0u32, 1] {
+            let r2_ot = gen_box(
+                &Spec::new()
+                    .u32("R", 2)
+                    .u32("K", 10)
+                    .u32("MODE", mode)
+                    .u32("BOX_KIND", 0)
+                    .bool("HAS_OT", true),
+            );
+            assert!(!r2_ot.contains("// @if") && !r2_ot.contains("// @else") && !r2_ot.contains("// @endif"));
+            assert!(
+                !r2_ot.contains("ot_softplus_split")
+                    && !r2_ot.contains("ot_sigmoid_split")
+                    && !r2_ot.contains("ot_tmp")
+                    && !r2_ot.contains("ot_r")
+                    && !r2_ot.contains("p_side")
+            );
+        }
+        // Legacy precompile spec with only R/K/MODE still generates cleanly.
+        let legacy = gen_box(&Spec::new().u32("R", 16).u32("K", 10).u32("MODE", 0));
+        assert!(
+            legacy.contains("fn main(")
+                && !legacy.contains("// @if")
+                && !legacy.contains("// @else")
+                && !legacy.contains("// @endif")
+        );
     }
 }

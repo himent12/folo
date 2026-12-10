@@ -79,7 +79,7 @@ fn coop_conv_split_k() {
         ];
         assert_eq!(got, chunks, "splits={sp}");
     }
-    assert_eq!(run((1, 128, 6, 6, 40, 1, s1), true, DType::F16, 39, Some(8)), [8, 4]);
+    assert_eq!(run((1, 128, 6, 6, 40, 1, s1), true, DType::F16, 39, Some(8)), [8, 1]);
     assert_eq!(run((2, 1, 9, 9, 4, 1, sq(1, 2, 0)), true, DType::F16, 40, Some(4)), [1, 1]);
     for (out, chunks) in [(DType::F16, [2, 2]), (DType::F32, [0, 2])] {
         assert_eq!(run((1, 64, 20, 20, 64, 1, s1), true, out, 41, None), chunks);
