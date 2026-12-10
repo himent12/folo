@@ -56,14 +56,16 @@ pub(crate) fn parse_sample_steps(args: &[String]) -> Result<usize, Box<dyn std::
 /// writes `telemetry.json` and `imagined/` into `work_dir/<demo_subdir>`, while resolving
 /// `manifest_dir` first as a single atomic unit (`work_dir/<demo_subdir>` if it contains
 /// `clips_manifest.json`, else `work_dir/video_demo`). Tick frames are then resolved
-/// strictly inside `manifest_dir` (`model_{res_w}`, else `model_192`, else any existing
-/// `model_*` directory inside `manifest_dir` sorted deterministically, else
-/// `manifest_dir/model_{res_w}`) so `clips_manifest.json` and tick frames are never mixed
-/// across demo directories.
-pub(crate) fn resolve_demo_io_paths(
+/// strictly inside `manifest_dir`: first honoring `manifest_model_subdir` (when recorded as
+/// `"model_frames_subdir"` in `clips_manifest.json` so re-extracting a different resolution
+/// into the same directory never reads stale frames), else `model_{res_w}`, else `model_192`,
+/// else any existing `model_*` directory inside `manifest_dir` sorted deterministically, else
+/// `manifest_dir/model_{res_w}`.
+pub(crate) fn resolve_demo_io_paths_with_hint(
     root: &Path,
     demo_subdir: &str,
     res_w: u32,
+    manifest_model_subdir: Option<&str>,
 ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let demo_out_dir = root.join(demo_subdir);
     let fallback_dir = root.join("video_demo");
@@ -73,7 +75,12 @@ pub(crate) fn resolve_demo_io_paths(
     let res_dir_name = format!("model_{res_w}");
     let exact_dir = manifest_dir.join(&res_dir_name);
     let legacy_dir = manifest_dir.join("model_192");
-    let model_frames_dir = if exact_dir.is_dir() {
+    let hinted_dir = manifest_model_subdir
+        .filter(|s| validate_subdir_name("model_frames_subdir", s).is_ok())
+        .map(|s| manifest_dir.join(s));
+    let model_frames_dir = if let Some(hint) = hinted_dir {
+        hint
+    } else if exact_dir.is_dir() {
         exact_dir
     } else if legacy_dir.is_dir() {
         legacy_dir
@@ -100,10 +107,21 @@ pub(crate) fn resolve_demo_io_paths(
     (demo_out_dir, manifest_path, model_frames_dir, imag_dir)
 }
 
+#[cfg(test)]
+pub(crate) fn resolve_demo_io_paths(
+    root: &Path,
+    demo_subdir: &str,
+    res_w: u32,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    resolve_demo_io_paths_with_hint(root, demo_subdir, res_w, None)
+}
+
 #[derive(Deserialize)]
 struct ClipsManifest {
     video_fps: u32,
     model_hz: u32,
+    #[serde(default)]
+    model_frames_subdir: Option<String>,
     clips: Vec<VideoClipEntry>,
 }
 
@@ -418,7 +436,8 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         &parse_arg_str(args, "--demo-subdir")?.unwrap_or_else(|| "video_demo".to_string()),
     )?;
     let sample_steps = parse_sample_steps(args)?;
-    let (demo_out_dir, manifest_path, _, imag_dir) = resolve_demo_io_paths(&root, &demo_subdir, 192);
+    let (demo_out_dir, manifest_path, _, imag_dir) =
+        resolve_demo_io_paths_with_hint(&root, &demo_subdir, 192, None);
     let tensor_cores = has_flag(args, "--tensor-cores");
     let want_f16 = has_flag(args, "--f16");
     let full_encode_prior = has_flag(args, "--full-encode-prior");
@@ -444,7 +463,15 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let res_w_u32 = u32::try_from(res_w)?;
     let res_h_u32 = u32::try_from(res_h)?;
     let (wf, hf) = (res_w as f32, res_h as f32);
-    let (_, _, model_frames_dir, _) = resolve_demo_io_paths(&root, &demo_subdir, res_w_u32);
+    if let Some(ref hint) = manifest.model_frames_subdir {
+        validate_subdir_name("model_frames_subdir", hint)?;
+    }
+    let (_, _, model_frames_dir, _) = resolve_demo_io_paths_with_hint(
+        &root,
+        &demo_subdir,
+        res_w_u32,
+        manifest.model_frames_subdir.as_deref(),
+    );
     let model_arch = format!("folo-omni-{:?}", model_roll.config().scale).to_lowercase();
     let model_params = model_roll.num_parameters() as u64;
     let memory_channels = model_roll.config().memory_channels;
@@ -825,6 +852,11 @@ mod tests {
         // And an unmatched resolution (e.g. 320) prefers manifest_dir/model_192 before other model_*.
         let (_, _, model_320_own, _) = resolve_demo_io_paths(root, "video_demo_v3", 320);
         assert_eq!(model_320_own, out_dir.join("model_192"));
+        // When clips_manifest.json records `model_frames_subdir: "model_256"`, even a 192px model
+        // MUST use model_256 rather than stale model_192 left behind from an earlier extraction.
+        let (_, _, model_hinted_192, _) =
+            resolve_demo_io_paths_with_hint(root, "video_demo_v3", 192, Some("model_256"));
+        assert_eq!(model_hinted_192, out_dir.join("model_256"));
 
         // If custom demo_subdir has clips_manifest.json but NO model_* directory at all,
         // default strictly to manifest_dir/model_<res_w> (never falling back to video_demo).

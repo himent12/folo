@@ -747,7 +747,15 @@ def save_hud_demo_clips(
         )
 
     (demo_dir / "clips_manifest.json").write_text(
-        json.dumps({"video_fps": VIDEO_FPS, "model_hz": int(TARGET_HZ), "clips": manifest_clips}, indent=2),
+        json.dumps(
+            {
+                "video_fps": VIDEO_FPS,
+                "model_hz": int(TARGET_HZ),
+                "model_frames_subdir": f"model_{img_size}",
+                "clips": manifest_clips,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
@@ -849,7 +857,7 @@ def main():
         fetched = list(ex.map(fetch_one, tasks))
 
     reused_mp4s = {item[-1] for item, ok, reused in fetched if ok and reused}
-    task_mp4s = [item[-1] for item in tasks]
+    downloaded_mp4s = [item[-1] for item, ok, reused in fetched if ok and not reused]
 
     train_cands, val_cands = [], []
     for (src_id, split, scenario, title, arch_id, fname, si, ss, dur, mp4), ok, _reused in fetched:
@@ -895,7 +903,7 @@ def main():
         )
 
     cleanup_run_segments(
-        task_mp4s,
+        downloaded_mp4s,
         reused_mp4s,
         keep_segments=bool(args.keep_segments),
         skip_existing_segments=bool(args.skip_existing_segments),

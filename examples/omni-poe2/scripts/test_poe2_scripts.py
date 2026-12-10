@@ -452,13 +452,14 @@ class TestFrames640IsolationAndDownloader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             work_dir = Path(td)
             mp4 = work_dir / "synth.mp4"
-            # Write a tiny 20 FPS synthetic MP4 with 120 frames (24 ticks at 4 Hz -> >= 1 clip of 20 frames).
+            # Write a tiny 20 FPS synthetic MP4 with 240 frames (48 ticks at 4 Hz -> >= 2 clips,
+            # exercising both clip_start_idx == 0 and non-zero clip_start_idx alignment!).
             with av.open(str(mp4), mode="w") as container:
                 stream = container.add_stream("mpeg4", rate=20)
                 stream.width = 640
                 stream.height = 360
                 stream.pix_fmt = "yuv420p"
-                for fi in range(120):
+                for fi in range(240):
                     img = np.zeros((360, 640, 3), dtype=np.uint8)
                     # Draw bottom-left crimson Life Orb & bottom-right sapphire Mana Orb so HUD check passes.
                     img[300:355, 24:48] = (220, 20, 20)
@@ -476,7 +477,8 @@ class TestFrames640IsolationAndDownloader(unittest.TestCase):
             cands = download_poe2.extract_clips_from_mp4(
                 mp4, "src_test", "train", "boss", "Test", stride_sec=5.5, min_activity=0.05
             )
-            self.assertGreaterEqual(len(cands), 1)
+            self.assertGreaterEqual(len(cands), 2, "240-frame MP4 must yield >= 2 clips including non-zero offset")
+            self.assertGreater(cands[1]["clip_start_idx"], 0)
             for c in cands:
                 self.assertNotIn("frames_4hz", c, "candidate descriptors must not retain RGB frames in RAM")
                 self.assertIn("clip_start_idx", c)
@@ -486,23 +488,37 @@ class TestFrames640IsolationAndDownloader(unittest.TestCase):
             with mock.patch.object(download_poe2.av, "open", wraps=av.open) as mock_open:
                 tr_meta, va_meta = download_poe2.export_selected_dataset_clips(
                     work_dir,
-                    [cands[0]],
-                    [cands[0]],
+                    [cands[0], cands[1]],
+                    [cands[1]],
                     img_size=256,
                     frames_640_subdir="frames_640_v3",
                 )
             self.assertEqual(mock_open.call_count, 1, "selected clips from the same MP4 must decode in a single pass")
-            self.assertEqual(len(tr_meta), 1)
+            self.assertEqual(len(tr_meta), 2)
             self.assertEqual(len(va_meta), 1)
             self.assertFalse((work_dir / "frames_640").exists(), "v3 export must not touch legacy frames_640/")
-            f_model = work_dir / "frames_256" / "train" / "train_000" / "f000.png"
-            f_640 = work_dir / "frames_640_v3" / "train" / "train_000" / "f019.jpg"
+            f_model = work_dir / "frames_256" / "train" / "train_001" / "f000.png"
+            f_640 = work_dir / "frames_640_v3" / "train" / "train_001" / "f019.jpg"
             self.assertTrue(f_model.is_file())
             self.assertTrue(f_640.is_file())
             with Image.open(f_model) as im_m:
                 self.assertEqual(im_m.size, (256, 256))
             with Image.open(f_640) as im_6:
                 self.assertEqual(im_6.size, (640, 360))
+
+    def test_postprocess_confidence_increase_never_erases_neighbor_match(self):
+        # Repro: Frame 0 has overlapping GDINO (shifted slightly) + motion box (matching Frame 1).
+        # Increasing GDINO confidence from 0.43 -> 0.45 must NOT erase Frame 1's tracked detection!
+        mot0 = {"class_id": 1, "cx": 0.50, "cy": 0.50, "w": 0.10, "h": 0.14, "score": 0.44, "_source": "comp_diff"}
+        f1_box = {"class_id": 1, "cx": 0.535, "cy": 0.50, "w": 0.10, "h": 0.14, "score": 0.40, "_source": "gdino"}
+        for gdino_score in (0.43, 0.45):
+            gd0 = {"class_id": 1, "cx": 0.47, "cy": 0.50, "w": 0.10, "h": 0.14, "score": gdino_score, "_source": "gdino"}
+            tagged_mot = label_poe2_post.corroborate_enemy_candidates([gd0], [dict(mot0)], [])
+            f0 = [gd0] + tagged_mot
+            out, _, _ = label_poe2_post.postprocess_clip_boxes(
+                [f0, [dict(f1_box)]], temporal_persist=True, temporal_smooth=False
+            )
+            self.assertEqual(len(out[1]), 1, f"Frame 1 detection dropped when GDINO score={gdino_score}")
 
     def test_label_clip_frames_end_to_end_returns_persist_dropped_and_monotonic_corroboration(self):
         with tempfile.TemporaryDirectory() as td:

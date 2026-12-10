@@ -213,15 +213,16 @@ The v3 pipeline upgrades resolution, data scale, label precision, and model capa
 existing `192×192` Phase-1/v2 artifacts:
 
 - **Expanded clean dataset (`download_poe2.py --v3-expanded --img-size 256`)**: extracts from an expanded set of
-  verified 100% zero-webcam Archive.org PoE2 segments (preserving identical unseen validation windows for v2-vs-v3
-  comparability: a `50 s` train/val gap on `youtube-6-NcZw_Rh1Q` (`1,490 s` → `1,540..1,770 s`), an exact `1,180 s`
-  train/val gap on `jerma-streams-path-of-exile-2-with-ster` (`12,620 s` → `13,800 s`), plus the 100% unseen
-  `youtube-hZMpdgHb75U` validation video). Uses bounded-RAM two-pass streaming extraction (scanning with a 20-frame
-  window and decoding only final selected clips per MP4), writes `frames_256/`, `frames_640_v3/` (configurable via
-  `--frames-640-subdir`, recorded as `"frames_640_subdir"` in `<meta_name>` so Phase-1/v2 `frames_640/` is never
-  clobbered), `<demo_subdir>/model_256/`, and `"img_size": 256` into `<meta_name>`, reuses cached segments by default
-  (pass `--redownload` to force re-fetch; `--keep-segments` retains newly downloaded files), and scopes cleanup
-  strictly to newly downloaded segments of the current run.
+  verified 100% zero-webcam Archive.org PoE2 segments across the same three held-out validation sources with expanded
+  Jerma validation windows (`450 s × 2` vs `320 s`): a `50 s` train/val gap on `youtube-6-NcZw_Rh1Q` (`1,490 s` →
+  `1,540..1,770 s`), an exact `1,180 s` train/val gap on `jerma-streams-path-of-exile-2-with-ster` (`12,620 s` →
+  `13,800 s`), plus the 100% unseen `youtube-hZMpdgHb75U` validation video. Uses bounded-RAM two-pass streaming
+  extraction (scanning with a 20-frame window and decoding only final selected clips per MP4), writes `frames_256/`,
+  `frames_640_v3/` (configurable via `--frames-640-subdir`, recorded as `"frames_640_subdir"` in `<meta_name>` so
+  Phase-1/v2 `frames_640/` is never clobbered), `<demo_subdir>/model_256/` (recorded as `"model_frames_subdir"` in
+  `clips_manifest.json`), and `"img_size": 256` into `<meta_name>`, reuses cached segments by default (pass
+  `--redownload` to force re-fetch; `--keep-segments` retains newly downloaded files), and scopes cleanup strictly to
+  segments freshly downloaded by the current run.
 - **High-precision v3 auto-labeler (`label_poe2_colab.py --v3` + `label_poe2_post.py`)**: defaults to
   `IDEA-Research/grounding-dino-base` at `--img-short-edge 640`, reads `"frames_640_subdir"` from `<meta_name>`
   automatically (falling back to `frames_640` for legacy v1/v2 metadata, or overriding via `--frames-640-subdir`),

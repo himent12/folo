@@ -394,19 +394,20 @@ def postprocess_clip_boxes(
     temporal_persist: bool = False,
     temporal_smooth: bool = True,
 ) -> tuple[list[list[dict]], int, int]:
-    """Run clip-level dedup -> temporal persistence -> per-class cap -> smoothing -> sanitization.
+    """Run temporal persistence -> NMS & per-class cap -> smoothing -> sanitization.
 
-    Pre-persistence NMS deduplicates overlapping same-class detections WITHOUT applying
-    `DEFAULT_MAX_PER_CLS` so noisy single-frame `0.44` motion blobs never crowd out lower-scoring
-    temporally-tracked GroundingDINO enemies before persistence runs.
+    Running `temporal_persist_clip_boxes` directly on `frame_cands` before `nms_per_class`
+    keeps every overlapping detector candidate's exact geometry available for cross-frame
+    matching (preventing score-increase geometry shifts from breaking neighbor matches) and
+    prevents single-frame uncorroborated `0.44` motion blobs from crowding out tracked boxes
+    before the per-class cap is applied.
     """
-    raw_clip_boxes = [nms_per_class(cands, max_per_cls=None) for cands in frame_cands]
-
     persist_dropped = 0
     if temporal_persist:
-        raw_clip_boxes, persist_dropped = temporal_persist_clip_boxes(raw_clip_boxes)
-
-    raw_clip_boxes = [nms_per_class(fb) for fb in raw_clip_boxes]
+        persisted, persist_dropped = temporal_persist_clip_boxes(frame_cands)
+        raw_clip_boxes = [nms_per_class(fb) for fb in persisted]
+    else:
+        raw_clip_boxes = [nms_per_class(cands) for cands in frame_cands]
 
     bridged_boxes = 0
     if temporal_smooth and len(raw_clip_boxes) >= 2:
