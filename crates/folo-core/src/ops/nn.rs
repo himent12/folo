@@ -265,13 +265,13 @@ impl Tensor {
         let mut saved = smallvec::SmallVec::new();
         let sx16 = y_req.then(|| {
             saved.push(x16.saved_cell());
-            x16
+            x16.detach()
         });
         let sy16 = x_req.then(|| {
             if !saved.iter().any(|(c, _)| std::sync::Arc::ptr_eq(c, y16.cell())) {
                 saved.push(y16.saved_cell());
             }
-            y16
+            y16.detach()
         });
         let ((x_dt, x_shape), (y_dt, y_shape, y_rank)) =
             ((self.dtype(), self.shape().clone()), (other.dtype(), other.shape().clone(), other.rank()));

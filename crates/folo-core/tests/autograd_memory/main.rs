@@ -1,5 +1,7 @@
 //! Autograd memory soundness, dead-capture stripping, and progressive `backward_consuming` tests.
 
+mod soundness;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -335,113 +337,6 @@ fn storage_free_ops_do_not_retain_input_storage() -> Result<()> {
     let y_cv = ch.conv2d(&cw, None, 1, 1, 1, 1)?;
     assert_eq!(ch.storage_ref_count(), 1, "autocast conv2d must not retain F32 activation");
     assert!(y_cv.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
-    Ok(())
-}
-
-#[test]
-fn modified_in_place_remains_sound_for_all_saved_ops() -> Result<()> {
-    let expect_mod = |label: &str, r: Result<folo_core::Grads>| {
-        assert!(
-            matches!(r, Err(Error::ModifiedInPlace { .. })),
-            "{label}: expected ModifiedInPlace, got {r:?}"
-        );
-    };
-    let mut rng = Rng::seed(1002);
-
-    let (a, b) = (
-        Tensor::randn([4], 1.0, 0.5, &mut rng).requires_grad_(),
-        Tensor::randn([4], 1.0, 0.5, &mut rng).requires_grad_(),
-    );
-    let y = a.mul(&b)?.sum_all()?;
-    with_no_grad(|| b.fill_assign(9.0))?;
-    expect_mod("mul backward", y.backward());
-    expect_mod("mul backward_consuming", y.backward_consuming());
-
-    let (a, c) = (Tensor::randn([4], 1.0, 0.5, &mut rng).requires_grad_(), Tensor::full([4], 2.0));
-    let y = a.mul(&c)?.sum_all()?;
-    with_no_grad(|| c.fill_assign(5.0))?;
-    expect_mod("mul frozen rhs", y.backward());
-
-    let (a, b) = (Tensor::full([4], 2.0).requires_grad_(), Tensor::full([4], 3.0).requires_grad_());
-    let y = a.div(&b)?.sum_all()?;
-    with_no_grad(|| a.fill_assign(5.0))?;
-    expect_mod("div lhs mutated", y.backward());
-    let (a2, b2) = (Tensor::full([4], 2.0).requires_grad_(), Tensor::full([4], 3.0));
-    let y2 = a2.div(&b2)?.sum_all()?;
-    with_no_grad(|| b2.fill_assign(4.0))?;
-    expect_mod("div rhs mutated", y2.backward());
-
-    let nonlinear: [UnaryCase; 6] = [
-        ("silu", Tensor::silu),
-        ("gelu", Tensor::gelu),
-        ("relu", Tensor::relu),
-        ("square", Tensor::square),
-        ("exp", Tensor::exp),
-        ("tanh", Tensor::tanh),
-    ];
-    for (label, f) in nonlinear {
-        let x = Tensor::randn([4], 0.5, 0.5, &mut rng).requires_grad_();
-        let loss = f(&x)?.sum_all()?;
-        with_no_grad(|| x.fill_assign(7.0))?;
-        expect_mod(label, loss.backward());
-    }
-
-    // Softmax / log_softmax check output `y`, not input `x`.
-    let x = Tensor::randn([2, 4], 0.0, 1.0, &mut rng).requires_grad_();
-    let s = x.softmax(-1)?;
-    let loss_s = s.mul(&Tensor::ones([2, 4]))?.sum_all()?;
-    with_no_grad(|| x.fill_assign(3.0))?;
-    assert!(loss_s.backward().is_ok());
-    with_no_grad(|| s.detach().fill_assign(0.0))?;
-    expect_mod("softmax output", loss_s.backward());
-
-    let ls = Tensor::randn([2, 4], 0.0, 1.0, &mut rng).requires_grad_().log_softmax(-1)?;
-    let loss_ls = ls.sum_all()?;
-    with_no_grad(|| ls.detach().fill_assign(0.0))?;
-    expect_mod("log_softmax output", loss_ls.backward_consuming());
-
-    // MatMul, Conv2d, and untouched external ops (LayerNorm, GroupNorm, SwiGLU, RoPE2d).
-    let (mx, mw) = (
-        Tensor::randn([2, 4], 0.0, 1.0, &mut rng).requires_grad_(),
-        Tensor::randn([4, 3], 0.0, 1.0, &mut rng).requires_grad_(),
-    );
-    let loss_mm = mx.matmul(&mw)?.sum_all()?;
-    with_no_grad(|| mw.fill_assign(1.0))?;
-    expect_mod("matmul w", loss_mm.backward());
-
-    let (cx, cw) = (
-        Tensor::randn([1, 2, 4, 4], 0.0, 1.0, &mut rng).requires_grad_(),
-        Tensor::randn([2, 2, 3, 3], 0.0, 0.2, &mut rng).requires_grad_(),
-    );
-    let loss_cv = cx.conv2d(&cw, None, 1, 1, 1, 1)?.sum_all()?;
-    with_no_grad(|| cx.fill_assign(1.0))?;
-    expect_mod("conv2d x", loss_cv.backward());
-
-    let (lx, lw) =
-        (Tensor::randn([2, 8], 0.0, 1.0, &mut rng).requires_grad_(), Tensor::ones([8]).requires_grad_());
-    let loss_ln = lx.layer_norm(Some(&lw), None, 1e-5)?.sum_all()?;
-    with_no_grad(|| lw.fill_assign(2.0))?;
-    expect_mod("layer_norm w", loss_ln.backward());
-
-    let gx = Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut rng).requires_grad_();
-    let loss_gn = gx.group_norm(2, None, None, 1e-5)?.sum_all()?;
-    with_no_grad(|| gx.fill_assign(2.0))?;
-    expect_mod("group_norm x", loss_gn.backward());
-
-    let (sg, su) = (
-        Tensor::randn([2, 8], 0.0, 1.0, &mut rng).requires_grad_(),
-        Tensor::randn([2, 8], 0.0, 1.0, &mut rng).requires_grad_(),
-    );
-    let loss_sw = sg.swiglu(&su)?.sum_all()?;
-    with_no_grad(|| sg.fill_assign(2.0))?;
-    expect_mod("swiglu gate", loss_sw.backward());
-
-    let rx = Tensor::randn([1, 2, 4, 8], 0.0, 1.0, &mut rng).requires_grad_();
-    let (ch, sh, cw, sw) =
-        (Tensor::ones([2, 2]), Tensor::zeros([2, 2]), Tensor::ones([2, 2]), Tensor::zeros([2, 2]));
-    let loss_rp = rx.rope2d(&ch, &sh, &cw, &sw)?.sum_all()?;
-    with_no_grad(|| ch.fill_assign(0.5))?;
-    expect_mod("rope2d cos_h", loss_rp.backward());
     Ok(())
 }
 

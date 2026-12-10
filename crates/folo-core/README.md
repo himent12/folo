@@ -29,7 +29,7 @@ API.
 | `tests/reference.rs` | Forward results against naive reference implementations, at sizes that take the parallel paths. |
 | `tests/determinism.rs` | Bitwise identical results from run to run and for every rayon thread count. |
 | `tests/autograd.rs` | Autograd semantics (leaves, repeated backward, `no_grad`, version checks) and the backend registry contract. |
-| `tests/autograd_memory.rs` | Storage-free `GraphEdge` retention, dead-capture stripping, `ModifiedInPlace` soundness, bit-exact `backward_consuming` parity, and peak live-byte reduction. |
+| `tests/autograd_memory/` | `main.rs` (storage-free `GraphEdge` retention, dead-capture stripping, bit-exact `backward_consuming` parity, peak live-byte reduction) and `soundness.rs` (`ModifiedInPlace`, live leaf toggles and dtype/device checks, panic recovery, dead-branch and partial-consumption safety). |
 | `tests/custom_op.rs` | `Tensor::custom_op` used the way a downstream crate would. |
 | `tests/in_pool.rs` | `cpu::in_pool`: grad mode and autocast travel with the closure. |
 | `benches/` | `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |

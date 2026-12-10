@@ -75,7 +75,14 @@ pub(crate) type BackwardFn = Box<dyn Fn(&Tensor) -> Result<SmallVec<[Option<Tens
 pub(crate) enum EdgeTarget {
     /// Non-leaf tensor: always requires grad and continues through `Arc<Node>`.
     Node(Arc<Node>),
-    /// Leaf tensor: observes live `set_requires_grad` toggles via a weak handle without pinning storage.
+    /// Leaf tensor: holds a weak handle to observe live `set_requires_grad(false)` toggles and
+    /// live `dtype`/`device` without pinning storage.
+    ///
+    /// Enabling `requires_grad` after forward (`initial_req == false`) never retroactively
+    /// differentiates already-recorded ops (whose forward pass may have stripped dead captures),
+    /// while disabling it on a live leaf suppresses gradient delivery. If a leaf with
+    /// `initial_req == true` is disabled via `set_requires_grad(false)` and then dropped before
+    /// `backward`, the weak handle can no longer be upgraded and falls back to `initial_req`.
     Leaf { inner: Weak<TensorInner>, initial_req: bool },
 }
 
@@ -85,8 +92,8 @@ pub(crate) enum EdgeTarget {
 pub(crate) struct GraphEdge {
     pub id: TensorId,
     pub shape: Shape,
-    pub dtype: DType,
-    pub device: Device,
+    dtype: DType,
+    device: Device,
     pub target: EdgeTarget,
 }
 
@@ -129,8 +136,24 @@ impl GraphEdge {
         match &self.target {
             EdgeTarget::Node(_) => true,
             EdgeTarget::Leaf { inner, initial_req } => {
-                inner.upgrade().map_or(*initial_req, |t| t.requires_grad_live())
+                *initial_req && inner.upgrade().is_none_or(|t| t.requires_grad_live())
             }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dtype(&self) -> DType {
+        match &self.target {
+            EdgeTarget::Node(_) => self.dtype,
+            EdgeTarget::Leaf { inner, .. } => inner.upgrade().map_or(self.dtype, |t| t.dtype()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn device(&self) -> Device {
+        match &self.target {
+            EdgeTarget::Node(_) => self.device,
+            EdgeTarget::Leaf { inner, .. } => inner.upgrade().map_or(self.device, |t| t.device()),
         }
     }
 }
@@ -187,7 +210,7 @@ impl Drop for Node {
         // captured by a backward closure decrements its child `Arc<Node>` without recursing.
         let _ = self.state.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         while let Some(arc) = stack.pop() {
-            if let Ok(mut n) = Arc::try_unwrap(arc) {
+            if let Some(mut n) = Arc::into_inner(arc) {
                 for edge in n.inputs.drain(..) {
                     if let EdgeTarget::Node(child) = edge.target {
                         stack.push(child);
@@ -355,10 +378,11 @@ fn run_backward(mut graph: Graph, seed: Tensor, consuming: bool) -> Result<Grads
             }
         };
         let gins = if consuming {
-            let state = node.take_state()?;
-            check_saved_versions(node.op, &state.saved)?;
-            let gins = (state.backward)(&g)?;
-            drop(state);
+            let BackwardState { saved, backward } = node.take_state()?;
+            check_saved_versions(node.op, &saved)?;
+            drop(saved);
+            let gins = backward(&g)?;
+            drop(backward);
             gins
         } else {
             let guard = node.state.read().unwrap_or_else(|e| e.into_inner());
@@ -380,7 +404,8 @@ fn run_backward(mut graph: Graph, seed: Tensor, consuming: bool) -> Result<Grads
             if slot == NO_GRAD_SLOT || !inp.requires_grad() {
                 continue;
             }
-            if gi.shape() != &inp.shape || gi.dtype() != inp.dtype || gi.device() != inp.device {
+            let (inp_dtype, inp_device) = (inp.dtype(), inp.device());
+            if gi.shape() != &inp.shape || gi.dtype() != inp_dtype || gi.device() != inp_device {
                 return Err(Error::Autograd(format!(
                     "backward of `{}` produced a gradient [{} {} {}] for an input [{} {} {}]",
                     node.op,
@@ -388,8 +413,8 @@ fn run_backward(mut graph: Graph, seed: Tensor, consuming: bool) -> Result<Grads
                     gi.dtype(),
                     gi.device(),
                     inp.shape,
-                    inp.dtype,
-                    inp.device
+                    inp_dtype,
+                    inp_device
                 )));
             }
             pending[slot] = Some(match pending[slot].take() {

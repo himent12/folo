@@ -41,6 +41,16 @@ impl TensorInner {
     pub(crate) fn requires_grad_live(&self) -> bool {
         self.node.is_some() || self.requires_grad.load(Ordering::Relaxed)
     }
+
+    #[inline]
+    pub(crate) fn dtype(&self) -> DType {
+        self.storage.dtype()
+    }
+
+    #[inline]
+    pub(crate) fn device(&self) -> Device {
+        self.storage.device()
+    }
 }
 
 /// An n-dimensional array with autograd (cheap `Arc` handle; ops return `Result`).
@@ -116,10 +126,8 @@ impl Tensor {
         "Size of dimension `d` (negative counts from the end)." pub fn dim(&self, d: impl crate::Dim) -> Result<usize> { self.shape().dim(d) }
         "True if `self` and `other` share a storage buffer." pub fn same_storage(&self, other: &Tensor) -> bool { Arc::ptr_eq(&self.0.storage, &other.0.storage) }
         "Mark this leaf as requiring grad and return it." pub fn requires_grad_(self) -> Tensor { self.set_requires_grad(true); self }
-        "Set whether this leaf requires grad." pub fn set_requires_grad(&self, on: bool) { self.0.requires_grad.store(on, Ordering::Relaxed) }
         "New tensor sharing the data, cut from the graph." pub fn detach(&self) -> Tensor { self.with_layout(self.0.layout.clone()) }
         "Reverse-mode gradients seeded with `grad` (same shape as `self`)." pub fn backward_with(&self, grad: &Tensor) -> Result<Grads> { autograd::backward(self, grad.detach()) }
-        "Like [`Tensor::backward_with`], consuming the autograd graph progressively to free saved activations and intermediate gradients." pub fn backward_with_consuming(self, grad: &Tensor) -> Result<Grads> { autograd::backward_consuming(self, grad.detach()) }
         pub(crate) fn backend(&self) -> Result<Arc<dyn Backend>> { backend::backend(self.device()) }
         "Elements in row-major order as host data (downloads from device if needed)." pub fn to_cpu_storage(&self) -> Result<CpuStorage> { let b = self.backend()?; self.with_view(|v| b.download(v)) }
     }
@@ -277,6 +285,15 @@ impl Tensor {
         "Four dims of a rank-4 tensor." dims4 -> (usize, usize, usize, usize) : [a, b, c, d] rank "4";
     }
 
+    /// Set whether this leaf requires grad.
+    ///
+    /// Affects subsequent recorded ops. Enabling `requires_grad` after a forward pass does not
+    /// retroactively differentiate ops already recorded while it was `false`, whereas disabling it
+    /// still suppresses gradient delivery for live leaves.
+    pub fn set_requires_grad(&self, on: bool) {
+        self.0.requires_grad.store(on, Ordering::Relaxed)
+    }
+
     /// Reverse-mode gradients of this single-element tensor w.r.t. every contributing grad leaf.
     pub fn backward(&self) -> Result<Grads> {
         if self.numel() != 1 {
@@ -302,6 +319,15 @@ impl Tensor {
         }
         let seed = self.ones_like()?;
         autograd::backward_consuming(self, seed)
+    }
+
+    /// Like [`Tensor::backward_with`], consuming the autograd graph progressively to free saved
+    /// activations and intermediate gradients as reverse traversal walks backward.
+    ///
+    /// Each reachable graph node can be consumed at most once; running backward again on a clone
+    /// or another root sharing already-consumed nodes returns [`Error::Autograd`].
+    pub fn backward_with_consuming(self, grad: &Tensor) -> Result<Grads> {
+        autograd::backward_consuming(self, grad.detach())
     }
 
     #[inline]
