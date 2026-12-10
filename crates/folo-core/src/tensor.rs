@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
-use crate::autograd::{self, BackwardFn, Grads, Node};
+use crate::autograd::{self, BackwardFn, Grads, GraphEdge, Node};
 use crate::backend::{self, Backend, View};
 use crate::rng::Rng;
 use crate::storage::StorageCell;
@@ -22,26 +22,24 @@ impl TensorId {
     }
 }
 
+fn push_saved_unique(dst: &mut SmallVec<[(Arc<StorageCell>, u64); 2]>, item: (Arc<StorageCell>, u64)) {
+    if !dst.iter().any(|(c, _)| Arc::ptr_eq(c, &item.0)) {
+        dst.push(item);
+    }
+}
+
 pub(crate) struct TensorInner {
     id: TensorId,
     storage: Arc<StorageCell>,
     layout: Layout,
     requires_grad: AtomicBool,
-    node: Option<Node>,
+    node: Option<Arc<Node>>,
 }
 
-impl Drop for TensorInner {
-    fn drop(&mut self) {
-        let Some(node) = self.node.take() else { return };
-        let mut stack = Vec::new();
-        node.into_inputs(&mut stack);
-        while let Some(t) = stack.pop() {
-            if let Ok(mut inner) = Arc::try_unwrap(t.0)
-                && let Some(n) = inner.node.take()
-            {
-                n.into_inputs(&mut stack);
-            }
-        }
+impl TensorInner {
+    #[inline]
+    pub(crate) fn requires_grad_live(&self) -> bool {
+        self.node.is_some() || self.requires_grad.load(Ordering::Relaxed)
     }
 }
 
@@ -121,6 +119,7 @@ impl Tensor {
         "Set whether this leaf requires grad." pub fn set_requires_grad(&self, on: bool) { self.0.requires_grad.store(on, Ordering::Relaxed) }
         "New tensor sharing the data, cut from the graph." pub fn detach(&self) -> Tensor { self.with_layout(self.0.layout.clone()) }
         "Reverse-mode gradients seeded with `grad` (same shape as `self`)." pub fn backward_with(&self, grad: &Tensor) -> Result<Grads> { autograd::backward(self, grad.detach()) }
+        "Like [`Tensor::backward_with`], consuming the autograd graph progressively to free saved activations and intermediate gradients." pub fn backward_with_consuming(self, grad: &Tensor) -> Result<Grads> { autograd::backward_consuming(self, grad.detach()) }
         pub(crate) fn backend(&self) -> Result<Arc<dyn Backend>> { backend::backend(self.device()) }
         "Elements in row-major order as host data (downloads from device if needed)." pub fn to_cpu_storage(&self) -> Result<CpuStorage> { let b = self.backend()?; self.with_view(|v| b.download(v)) }
     }
@@ -264,7 +263,9 @@ impl Tensor {
         "True if this tensor was not produced by a recorded op." pub fn is_leaf(&self) -> bool { self.0.node.is_none() }
         "Name of the op that produced this tensor, if recorded." pub fn grad_fn_name(&self) -> Option<&'static str> { self.0.node.as_ref().map(|n| n.op) }
         "Storage mutation version, bumped by in-place writes and conversions." pub fn storage_version(&self) -> u64 { self.0.storage.version() }
-        pub(crate) fn node(&self) -> Option<&Node> { self.0.node.as_ref() }
+        "Number of live handles (tensors, views, and saved autograd nodes) sharing this storage." pub fn storage_ref_count(&self) -> usize { Arc::strong_count(&self.0.storage) }
+        pub(crate) fn node(&self) -> Option<&Node> { self.0.node.as_deref() }
+        pub(crate) fn node_arc(&self) -> Option<Arc<Node>> { self.0.node.clone() }
         pub(crate) fn cell(&self) -> &Arc<StorageCell> { &self.0.storage }
         pub(crate) fn is_exclusive(&self) -> bool { Arc::strong_count(&self.0) == 1 && Arc::strong_count(&self.0.storage) == 1 }
         pub(crate) fn saved_cell(&self) -> (Arc<StorageCell>, u64) { (self.0.storage.clone(), self.storage_version()) }
@@ -285,6 +286,22 @@ impl Tensor {
             )));
         }
         autograd::backward(self, self.ones_like()?)
+    }
+
+    /// Like [`Tensor::backward`], consuming the autograd graph progressively to free saved
+    /// activations and intermediate gradients as reverse traversal walks backward.
+    ///
+    /// Each reachable graph node can be consumed at most once; running backward again on a clone
+    /// or another root sharing already-consumed nodes returns [`Error::Autograd`].
+    pub fn backward_consuming(self) -> Result<Grads> {
+        if self.numel() != 1 {
+            return Err(Error::Autograd(format!(
+                "backward_consuming() needs a single-element tensor, got shape {}; use backward_with_consuming(grad)",
+                self.shape()
+            )));
+        }
+        let seed = self.ones_like()?;
+        autograd::backward_consuming(self, seed)
     }
 
     #[inline]
@@ -323,6 +340,45 @@ impl Tensor {
         self.track_saved_cells(op, inputs, cells, make_bw())
     }
 
+    /// Track an op whose backward closure reads no tensor storages (zero saved storage refs).
+    #[inline]
+    pub(crate) fn maybe_track_none<F>(
+        self,
+        op: &'static str,
+        inputs: &[&Tensor],
+        make_bw: impl FnOnce() -> F,
+    ) -> Tensor
+    where
+        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+    {
+        if !Self::needs_track(inputs) {
+            return self;
+        }
+        self.track_only_saved(op, inputs, SmallVec::new(), make_bw())
+    }
+
+    /// Track an op recording version checks ONLY for `saved` (not automatically for `inputs`).
+    #[inline]
+    pub(crate) fn maybe_track_only_saved<F>(
+        self,
+        op: &'static str,
+        inputs: &[&Tensor],
+        saved: &[&Tensor],
+        make_bw: impl FnOnce() -> F,
+    ) -> Tensor
+    where
+        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+    {
+        if !Self::needs_track(inputs) {
+            return self;
+        }
+        let mut cells = SmallVec::with_capacity(saved.len());
+        for &t in saved {
+            push_saved_unique(&mut cells, t.saved_cell());
+        }
+        self.track_only_saved(op, inputs, cells, make_bw())
+    }
+
     /// Like [`maybe_track`], also recording `self`'s own storage version and passing `self.detach()` to `make_bw`.
     #[inline]
     pub(crate) fn maybe_track_out<F>(
@@ -340,6 +396,25 @@ impl Tensor {
         let saved = smallvec::smallvec![self.saved_cell()];
         let out_copy = self.detach();
         self.track_saved_cells(op, inputs, saved, make_bw(out_copy))
+    }
+
+    /// Track an op whose backward reads ONLY `self`'s output storage (not `inputs`), passing `self.detach()` to `make_bw`.
+    #[inline]
+    pub(crate) fn maybe_track_only_out<F>(
+        self,
+        op: &'static str,
+        inputs: &[&Tensor],
+        make_bw: impl FnOnce(Tensor) -> F,
+    ) -> Tensor
+    where
+        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+    {
+        if !Self::needs_track(inputs) {
+            return self;
+        }
+        let saved = smallvec::smallvec![self.saved_cell()];
+        let out_copy = self.detach();
+        self.track_only_saved(op, inputs, saved, make_bw(out_copy))
     }
 
     /// Record a custom differentiable op built outside folo-core.
@@ -368,8 +443,9 @@ impl Tensor {
         Ok(out.track_saved_cells(name, inputs, saved, move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
     }
 
+    /// Attach a backward node that version-checks all `inputs` plus any additional `saved` cells.
     pub(crate) fn track_saved_cells<F>(
-        mut self,
+        self,
         op: &'static str,
         inputs: &[&Tensor],
         saved: SmallVec<[(Arc<StorageCell>, u64); 1]>,
@@ -381,13 +457,33 @@ impl Tensor {
         if !Self::needs_track(inputs) {
             return self;
         }
-        let node = Node {
-            op,
-            inputs: inputs.iter().map(|&t| t.clone()).collect(),
-            versions: inputs.iter().map(|t| t.storage_version()).collect(),
-            saved,
-            backward: Box::new(backward) as BackwardFn,
-        };
+        let mut all_saved: SmallVec<[(Arc<StorageCell>, u64); 2]> =
+            SmallVec::with_capacity(inputs.len() + saved.len());
+        for &t in inputs {
+            push_saved_unique(&mut all_saved, t.saved_cell());
+        }
+        for s in saved {
+            push_saved_unique(&mut all_saved, s);
+        }
+        self.track_only_saved(op, inputs, all_saved, backward)
+    }
+
+    /// Attach a backward node using storage-free [`GraphEdge`]s and version-checking ONLY `saved`.
+    pub(crate) fn track_only_saved<F>(
+        mut self,
+        op: &'static str,
+        inputs: &[&Tensor],
+        saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
+        backward: F,
+    ) -> Tensor
+    where
+        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+    {
+        if !Self::needs_track(inputs) {
+            return self;
+        }
+        let edges = inputs.iter().map(|&t| GraphEdge::from_tensor(t)).collect();
+        let node = Arc::new(Node::new(op, edges, saved, Box::new(backward) as BackwardFn));
         if let Some(inner) = Arc::get_mut(&mut self.0)
             && inner.node.is_none()
             && !*inner.requires_grad.get_mut()

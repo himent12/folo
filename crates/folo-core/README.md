@@ -14,7 +14,7 @@ API.
 | `src/lib.rs` | Crate doc with a runnable example, the module map and the re-exports. |
 | `src/tensor.rs` | `Tensor`: construction, inspection, data access; `Tensor::track` / `track_saved` (attach a backward node to an op's result) and the public `Tensor::custom_op`. |
 | `src/ops/` | Every tensor op, as `Tensor` methods: `elementwise.rs` (including `gelu`), `reduce.rs` (including `reduce_sum_as`), `norm/` (`mod.rs`: `layer_norm`, `rms_norm`, `group_norm`; `adaln.rs`: fused `layer_norm_adaln`; `group_film.rs`: fused `group_norm_act` / `group_norm_film_act`; `tests.rs`), `swiglu.rs` (fused `swiglu` / `swiglu_split`), `rope.rs` (fused `rope2d`), `nn.rs` (matmul / `matmul_as` / `matmul_scaled_as`, conv, pooling, upsampling), `view.rs` (including `pixel_shuffle`, `pixel_unshuffle`), `copy.rs`, `inplace.rs`, `overload.rs` (`+ - * /`), `fused.rs`, `muon.rs`, `vision.rs`. `ops/mod.rs` lists them. |
-| `src/autograd.rs` | Grad mode (`no_grad`, `enable_grad`, `with_no_grad`, `with_grad`, `is_grad_enabled`), `Grads`, and the backward walk over the recorded graph. |
+| `src/autograd.rs` | Grad mode (`no_grad`, `enable_grad`, `with_no_grad`, `with_grad`, `is_grad_enabled`), `Grads`, storage-free `GraphEdge`, and both non-destructive `backward` and progressive `backward_consuming` walks. |
 | `src/autocast.rs` | Mixed precision for the forward pass (`autocast`, `with_autocast`, like `torch.autocast`). |
 | `src/checkpoint.rs` | Activation / gradient checkpointing (`checkpoint`): recomputes forward segments on backward with version, autocast, and unlisted-leaf checks. |
 | `src/backend/` | `mod.rs` (the `Backend` trait — memory methods required; compute, fused and detector methods optional — and the registry `register_backend`, `backend`) and `types.rs` (`View` and the op descriptions `UnaryOp`, `BinaryOp`, `ReduceOp`, `Conv2dParams`, `Pool2dParams`, ...). |
@@ -29,6 +29,7 @@ API.
 | `tests/reference.rs` | Forward results against naive reference implementations, at sizes that take the parallel paths. |
 | `tests/determinism.rs` | Bitwise identical results from run to run and for every rayon thread count. |
 | `tests/autograd.rs` | Autograd semantics (leaves, repeated backward, `no_grad`, version checks) and the backend registry contract. |
+| `tests/autograd_memory.rs` | Storage-free `GraphEdge` retention, dead-capture stripping, `ModifiedInPlace` soundness, bit-exact `backward_consuming` parity, and peak live-byte reduction. |
 | `tests/custom_op.rs` | `Tensor::custom_op` used the way a downstream crate would. |
 | `tests/in_pool.rs` | `cpu::in_pool`: grad mode and autocast travel with the closure. |
 | `benches/` | `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |

@@ -45,8 +45,8 @@ impl Tensor {
                 |[x, i]| if is_gather { b.gather(x, d, i) } else { b.index_select(x, d, i) },
             )?;
         let out = Tensor::wrap(s, out_shape, op)?;
-        Ok(out.maybe_track_saved(op, &[self], &[idx], || {
-            let (idx, in_shape) = (idx.clone(), self.shape().clone());
+        Ok(out.maybe_track_only_saved(op, &[self], &[idx], || {
+            let (idx, in_shape) = (idx.detach(), self.shape().clone());
             move |g| {
                 let gx = if is_gather {
                     g.gather_backward(d, &idx, &in_shape)?
@@ -86,10 +86,20 @@ impl Tensor {
             if is_scatter { b.scatter_add(x, d, i, s) } else { b.index_add(x, d, i, s) }
         })?;
         let out = Tensor::wrap(s, self.shape().clone(), op)?;
-        Ok(out.maybe_track_saved(op, &[self, src], &[idx], || {
-            let idx = idx.clone();
-            move |g| Ok(grads![Some(g.clone()), Some(g.select_index_op(d, &idx, is_scatter)?)])
-        }))
+        if !Tensor::needs_track(&[self, src]) {
+            return Ok(out);
+        }
+        let (need_self, need_src) = (self.requires_grad(), src.requires_grad());
+        if need_src {
+            Ok(out.maybe_track_only_saved(op, &[self, src], &[idx], || {
+                let idx = idx.detach();
+                move |g| {
+                    Ok(grads![need_self.then(|| g.clone()), Some(g.select_index_op(d, &idx, is_scatter)?)])
+                }
+            }))
+        } else {
+            Ok(out.maybe_track_none(op, &[self, src], || move |g| Ok(grads![Some(g.clone()), None])))
+        }
     }
 
     /// Concatenate along `dim`. All tensors need the same rank, dtype, device, and non-`dim` sizes.
@@ -132,11 +142,12 @@ impl Tensor {
                 }
             }
         }
-        Ok(out.maybe_track("cat", &inputs, || {
+        Ok(out.maybe_track_none("cat", &inputs, || {
+            let reqs: SmallVec<[bool; 8]> = inputs.iter().map(|t| t.requires_grad()).collect();
             move |g| {
                 let (mut start, mut gs) = (0, SmallVec::new());
-                for &n in &sizes {
-                    gs.push(Some(g.narrow(d, start, n)?));
+                for (&n, &req) in sizes.iter().zip(&reqs) {
+                    gs.push(if req { Some(g.narrow(d, start, n)?) } else { None });
                     start += n;
                 }
                 Ok(gs)
@@ -244,14 +255,15 @@ impl Tensor {
             shape,
             "where_cond",
         )?;
-        Ok(out.maybe_track_saved("where_cond", &[on_true, on_false], &[self], || {
-            let (cond, sa, sb) = (self.clone(), on_true.shape().clone(), on_false.shape().clone());
+        Ok(out.maybe_track_only_saved("where_cond", &[on_true, on_false], &[self], || {
+            let cond = self.detach();
+            let sa = on_true.requires_grad().then(|| on_true.shape().clone());
+            let sb = on_false.requires_grad().then(|| on_false.shape().clone());
             move |g| {
                 let zero = g.scalar_like(0.0)?;
-                Ok(grads![
-                    Some(cond.where_cond(g, &zero)?.sum_to(&sa)?),
-                    Some(cond.where_cond(&zero, g)?.sum_to(&sb)?)
-                ])
+                let ga = sa.as_ref().map(|s| cond.where_cond(g, &zero)?.sum_to(s)).transpose()?;
+                let gb = sb.as_ref().map(|s| cond.where_cond(&zero, g)?.sum_to(s)).transpose()?;
+                Ok(grads![ga, gb])
             }
         }))
     }
@@ -290,7 +302,7 @@ impl Tensor {
             let mut os = out.cell().write();
             self.with_view(|v| b.copy_into(&mut os, &inner, v))?;
         }
-        Ok(out.maybe_track("pad", &[self], || {
+        Ok(out.maybe_track_none("pad", &[self], || {
             let (pads, in_dims): (SmallVec<[(usize, usize); 4]>, DimVec) =
                 (pads.iter().copied().collect(), self.dims().iter().copied().collect());
             move |g| {
@@ -333,7 +345,7 @@ impl Tensor {
         if !(dtype.is_float() && self.dtype().is_float()) {
             return Ok(out);
         }
-        Ok(out.maybe_track("to_dtype", &[self], || {
+        Ok(out.maybe_track_none("to_dtype", &[self], || {
             let src = self.dtype();
             move |g| Ok(grads![Some(g.to_dtype(src)?)])
         }))
@@ -346,7 +358,7 @@ impl Tensor {
         }
         let s = backend::backend(device)?.upload(device, &self.to_cpu_storage()?)?;
         let out = Tensor::wrap(s, self.shape().clone(), "to_device")?;
-        Ok(out.maybe_track("to_device", &[self], || {
+        Ok(out.maybe_track_none("to_device", &[self], || {
             let src = self.device();
             move |g| Ok(grads![Some(g.to_device(src)?)])
         }))

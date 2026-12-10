@@ -14,8 +14,8 @@ macro_rules! view_fns {
 impl Tensor {
     view_fns! {
         pub(crate) fn copy_contiguous(&self) -> Result<Tensor> { let b = self.backend()?; Tensor::wrap(self.with_view(|v| b.copy_strided(v))?, self.shape().clone(), "contiguous") }
-        "`self` if already contiguous, else a contiguous copy." pub fn contiguous(&self) -> Result<Tensor> { if self.is_contiguous() { return Ok(self.clone()); } Ok(self.copy_contiguous()?.maybe_track("contiguous", &[self], || |g: &Tensor| Ok(grads![Some(g.clone())]))) }
-        "Swap two dimensions (a view)." pub fn transpose(&self, d0: impl Dim, d1: impl Dim) -> Result<Tensor> { let (a, b) = (d0.to_index(self.rank(), "transpose")?, d1.to_index(self.rank(), "transpose")?); if a == b { return Ok(self.clone()); } Ok(self.with_layout(self.layout().transpose(a, b)).maybe_track("transpose", &[self], || move |g| Ok(grads![Some(g.transpose(a, b)?)]))) }
+        "`self` if already contiguous, else a contiguous copy." pub fn contiguous(&self) -> Result<Tensor> { if self.is_contiguous() { return Ok(self.clone()); } Ok(self.copy_contiguous()?.maybe_track_none("contiguous", &[self], || |g: &Tensor| Ok(grads![Some(g.clone())]))) }
+        "Swap two dimensions (a view)." pub fn transpose(&self, d0: impl Dim, d1: impl Dim) -> Result<Tensor> { let (a, b) = (d0.to_index(self.rank(), "transpose")?, d1.to_index(self.rank(), "transpose")?); if a == b { return Ok(self.clone()); } Ok(self.with_layout(self.layout().transpose(a, b)).maybe_track_none("transpose", &[self], || move |g| Ok(grads![Some(g.transpose(a, b)?)]))) }
         "Swap the last two dimensions (matrix transpose; batched for rank > 2)." pub fn t(&self) -> Result<Tensor> { if self.rank() < 2 { return Err(Error::invalid_shape("t", self.shape(), "needs rank >= 2")); } self.transpose(-2, -1) }
         "Remove dimension `dim` if it has size 1 (otherwise a no-op)." pub fn squeeze(&self, dim: impl Dim) -> Result<Tensor> { let d = dim.to_index(self.rank(), "squeeze")?; if self.dims()[d] != 1 { return Ok(self.clone()); } Ok(self.track_reshape("squeeze", self.with_layout(self.layout().squeeze(d)))) }
         "Insert a dimension of size 1 at `dim` (`0..=rank`; `-1` appends)." pub fn unsqueeze(&self, dim: impl Dim) -> Result<Tensor> { let d = dim.to_index(self.rank() + 1, "unsqueeze")?; Ok(self.track_reshape("unsqueeze", self.with_layout(self.layout().unsqueeze(d)))) }
@@ -24,7 +24,7 @@ impl Tensor {
     }
 
     fn track_reshape(&self, op: &'static str, out: Tensor) -> Tensor {
-        out.maybe_track(op, &[self], || {
+        out.maybe_track_none(op, &[self], || {
             let in_shape = self.shape().clone();
             move |g| Ok(grads![Some(g.reshape(&in_shape)?)])
         })
@@ -56,7 +56,7 @@ impl Tensor {
                 return Err(Error::invalid_arg("permute", format!("{perm:?} is not a permutation")));
             }
         }
-        Ok(self.with_layout(self.layout().permute(&perm)).maybe_track("permute", &[self], || {
+        Ok(self.with_layout(self.layout().permute(&perm)).maybe_track_none("permute", &[self], || {
             let mut inv = DimVec::from_elem(0, r);
             for (i, &p) in perm.iter().enumerate() {
                 inv[p] = i;
@@ -100,7 +100,7 @@ impl Tensor {
         if start == 0 && step == 1 && len == self.dims()[d] {
             return Ok(self.clone());
         }
-        Ok(self.with_layout(self.layout().slice(d, start, len, step)).maybe_track(op, &[self], || {
+        Ok(self.with_layout(self.layout().slice(d, start, len, step)).maybe_track_none(op, &[self], || {
             let in_shape = self.shape().clone();
             move |g| Ok(grads![Some(g.scatter_into_zeros(&in_shape, |l| l.slice(d, start, len, step))?)])
         }))
@@ -143,7 +143,7 @@ impl Tensor {
             return Ok(self.clone());
         }
         let out = self.with_layout(self.layout().broadcast_to(&shape, "broadcast_to")?);
-        Ok(out.maybe_track("broadcast_to", &[self], || {
+        Ok(out.maybe_track_none("broadcast_to", &[self], || {
             let in_shape = self.shape().clone();
             move |g| Ok(grads![Some(g.sum_to(&in_shape)?)])
         }))

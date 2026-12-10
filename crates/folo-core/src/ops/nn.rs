@@ -150,37 +150,46 @@ impl Tensor {
         }
         let (m, k, n, batch) = check_matmul(self, other)?;
         let out = matmul_dispatch_as(self, other, &batch, m, k, n, alpha, out_dtype)?;
-        Ok(out.maybe_track(OP, &[self, other], || {
-            let (x, y) = (self.clone(), other.clone());
+        if !Tensor::needs_track(&[self, other]) {
+            return Ok(out);
+        }
+        let (x_req, y_req) = (self.requires_grad(), other.requires_grad());
+        let mut saved: smallvec::SmallVec<[&Tensor; 2]> = smallvec::SmallVec::new();
+        if alpha != 0.0 {
+            if x_req {
+                saved.push(other);
+            }
+            if y_req {
+                saved.push(self);
+            }
+        }
+        Ok(out.maybe_track_only_saved(OP, &[self, other], &saved, || {
+            let (in_dt, dev) = (self.dtype(), self.device());
+            let (x_shape, y_shape, y_rank) = (self.shape().clone(), other.shape().clone(), other.rank());
+            let sx = (alpha != 0.0 && y_req).then(|| self.detach());
+            let sy = (alpha != 0.0 && x_req).then(|| other.detach());
             move |g| {
-                let in_dt = x.dtype();
                 if alpha == 0.0 {
-                    let ga = x
-                        .requires_grad()
-                        .then(|| Tensor::zeros_with(x.shape(), in_dt, x.device()))
-                        .transpose()?;
-                    let gb = y
-                        .requires_grad()
-                        .then(|| Tensor::zeros_with(y.shape(), in_dt, y.device()))
-                        .transpose()?;
+                    let ga = x_req.then(|| Tensor::zeros_with(&x_shape, in_dt, dev)).transpose()?;
+                    let gb = y_req.then(|| Tensor::zeros_with(&y_shape, in_dt, dev)).transpose()?;
                     return Ok(grads![ga, gb]);
                 }
-                if in_dt == DType::F16 && !crate::backend::computes_f16(x.device()) {
+                if in_dt == DType::F16 && !crate::backend::computes_f16(dev) {
                     let g32 = if g.dtype() == DType::F32 { g.clone() } else { g.to_dtype(DType::F32)? };
-                    let ga = x
-                        .requires_grad()
-                        .then(|| {
+                    let ga = sy
+                        .as_ref()
+                        .map(|y| {
                             let y32 = y.to_dtype(DType::F32)?;
                             g32.matmul_scaled_as(&y32.t()?, alpha, DType::F32)?
-                                .sum_to(x.shape())?
+                                .sum_to(&x_shape)?
                                 .to_dtype(DType::F16)
                         })
                         .transpose()?;
-                    let gb = y
-                        .requires_grad()
-                        .then(|| {
+                    let gb = sx
+                        .as_ref()
+                        .map(|x| {
                             let x32 = x.to_dtype(DType::F32)?;
-                            matmul_rhs_grad_as(&x32, &g32, y.shape(), y.rank(), k, n, alpha, DType::F32)?
+                            matmul_rhs_grad_as(&x32, &g32, &y_shape, y_rank, k, n, alpha, DType::F32)?
                                 .to_dtype(DType::F16)
                         })
                         .transpose()?;
@@ -193,13 +202,13 @@ impl Tensor {
                 } else {
                     (g.to_dtype(in_dt)?, alpha)
                 };
-                let ga = x
-                    .requires_grad()
-                    .then(|| g_in.matmul_scaled_as(&y.t()?, bwd_alpha, in_dt)?.sum_to(x.shape()))
+                let ga = sy
+                    .as_ref()
+                    .map(|y| g_in.matmul_scaled_as(&y.t()?, bwd_alpha, in_dt)?.sum_to(&x_shape))
                     .transpose()?;
-                let gb = y
-                    .requires_grad()
-                    .then(|| matmul_rhs_grad_as(&x, &g_in, y.shape(), y.rank(), k, n, bwd_alpha, in_dt))
+                let gb = sx
+                    .as_ref()
+                    .map(|x| matmul_rhs_grad_as(x, &g_in, &y_shape, y_rank, k, n, bwd_alpha, in_dt))
                     .transpose()?;
                 Ok(grads![ga, gb])
             }
@@ -212,14 +221,24 @@ impl Tensor {
         other.check_float_like(self, "matmul")?;
         let (m, k, n, batch) = check_matmul(self, other)?;
         let out = matmul_dispatch(self, other, &batch, m, k, n)?;
-        Ok(out.maybe_track("matmul", &[self, other], || {
-            let (x, y) = (self.clone(), other.clone());
+        if !Tensor::needs_track(&[self, other]) {
+            return Ok(out);
+        }
+        let (x_req, y_req) = (self.requires_grad(), other.requires_grad());
+        let mut saved: smallvec::SmallVec<[&Tensor; 2]> = smallvec::SmallVec::new();
+        if x_req {
+            saved.push(other);
+        }
+        if y_req {
+            saved.push(self);
+        }
+        Ok(out.maybe_track_only_saved("matmul", &[self, other], &saved, || {
+            let (x_shape, y_shape, y_rank) = (self.shape().clone(), other.shape().clone(), other.rank());
+            let sx = y_req.then(|| self.detach());
+            let sy = x_req.then(|| other.detach());
             move |g| {
-                let ga = x.requires_grad().then(|| g.matmul_raw(&y.t()?)?.sum_to(x.shape())).transpose()?;
-                let gb = y
-                    .requires_grad()
-                    .then(|| matmul_rhs_grad(&x, g, y.shape(), y.rank(), k, n))
-                    .transpose()?;
+                let ga = sy.as_ref().map(|y| g.matmul_raw(&y.t()?)?.sum_to(&x_shape)).transpose()?;
+                let gb = sx.as_ref().map(|x| matmul_rhs_grad(x, g, &y_shape, y_rank, k, n)).transpose()?;
                 Ok(grads![ga, gb])
             }
         }))
@@ -240,49 +259,56 @@ impl Tensor {
         };
         let (x16, y16) = crate::with_no_grad(|| Ok::<_, Error>((cast16(self)?, cast16(other)?)))?;
         let out = matmul_dispatch(&x16, &y16, &batch, m, k, n)?;
-        Ok(out.maybe_track("matmul", &[self, other], || {
-            let ((x_dt, x_shape), (y_dt, y_shape, y_rank)) =
-                ((self.dtype(), self.shape().clone()), (other.dtype(), other.shape().clone(), other.rank()));
-            let (sx16, sy16) = (y_req.then_some(x16), x_req.then_some(y16));
-            move |g| {
-                if g.dtype() == DType::F16 {
-                    let ga = x_req
-                        .then(|| g.matmul_as(&sy16.as_ref().unwrap().t()?, x_dt)?.sum_to(&x_shape))
-                        .transpose()?;
-                    let gb = y_req
-                        .then(|| {
-                            matmul_rhs_grad_as(sx16.as_ref().unwrap(), g, &y_shape, y_rank, k, n, 1.0, y_dt)
-                        })
-                        .transpose()?;
-                    return Ok(grads![ga, gb]);
-                }
-                let g32 = ((x_req && x_dt == DType::F32) || (y_req && y_dt == DType::F32))
-                    .then(|| g.to_dtype(DType::F32))
-                    .transpose()?;
-                let g_as = |dt| {
-                    if dt == DType::F32 { Ok(g32.as_ref().unwrap().clone()) } else { g.to_dtype(DType::F16) }
-                };
-                let op_as =
-                    |t: &Tensor, dt| if dt == DType::F32 { t.to_dtype(DType::F32) } else { Ok(t.clone()) };
+        if !Tensor::needs_track(&[self, other]) {
+            return Ok(out);
+        }
+        let mut saved = smallvec::SmallVec::new();
+        let sx16 = y_req.then(|| {
+            saved.push(x16.saved_cell());
+            x16
+        });
+        let sy16 = x_req.then(|| {
+            if !saved.iter().any(|(c, _)| std::sync::Arc::ptr_eq(c, y16.cell())) {
+                saved.push(y16.saved_cell());
+            }
+            y16
+        });
+        let ((x_dt, x_shape), (y_dt, y_shape, y_rank)) =
+            ((self.dtype(), self.shape().clone()), (other.dtype(), other.shape().clone(), other.rank()));
+        Ok(out.track_only_saved("matmul", &[self, other], saved, move |g| {
+            if g.dtype() == DType::F16 {
                 let ga = x_req
-                    .then(|| {
-                        g_as(x_dt)?.matmul_raw(&op_as(sy16.as_ref().unwrap(), x_dt)?.t()?)?.sum_to(&x_shape)
-                    })
+                    .then(|| g.matmul_as(&sy16.as_ref().unwrap().t()?, x_dt)?.sum_to(&x_shape))
                     .transpose()?;
                 let gb = y_req
-                    .then(|| {
-                        matmul_rhs_grad(
-                            &op_as(sx16.as_ref().unwrap(), y_dt)?,
-                            &g_as(y_dt)?,
-                            &y_shape,
-                            y_rank,
-                            k,
-                            n,
-                        )
-                    })
+                    .then(|| matmul_rhs_grad_as(sx16.as_ref().unwrap(), g, &y_shape, y_rank, k, n, 1.0, y_dt))
                     .transpose()?;
-                Ok(grads![ga, gb])
+                return Ok(grads![ga, gb]);
             }
+            let g32 = ((x_req && x_dt == DType::F32) || (y_req && y_dt == DType::F32))
+                .then(|| g.to_dtype(DType::F32))
+                .transpose()?;
+            let g_as = |dt| {
+                if dt == DType::F32 { Ok(g32.as_ref().unwrap().clone()) } else { g.to_dtype(DType::F16) }
+            };
+            let op_as =
+                |t: &Tensor, dt| if dt == DType::F32 { t.to_dtype(DType::F32) } else { Ok(t.clone()) };
+            let ga = x_req
+                .then(|| g_as(x_dt)?.matmul_raw(&op_as(sy16.as_ref().unwrap(), x_dt)?.t()?)?.sum_to(&x_shape))
+                .transpose()?;
+            let gb = y_req
+                .then(|| {
+                    matmul_rhs_grad(
+                        &op_as(sx16.as_ref().unwrap(), y_dt)?,
+                        &g_as(y_dt)?,
+                        &y_shape,
+                        y_rank,
+                        k,
+                        n,
+                    )
+                })
+                .transpose()?;
+            Ok(grads![ga, gb])
         }))
     }
 
@@ -345,50 +371,58 @@ impl Tensor {
     ) -> Tensor {
         let mut inputs: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![x, weight];
         inputs.extend(bias);
-        out.maybe_track("conv2d", &inputs, || {
-            let (xs, wt, bias_info) =
-                (x.clone(), weight.clone(), bias.map(|b| (b.requires_grad(), b.dtype())));
-            move |g| {
-                let g = &g.contiguous()?;
-                let (be, autocast) = (g.backend()?, w16.is_some());
-                let gx = xs
-                    .requires_grad()
-                    .then(|| {
-                        let w_in = w16.as_ref().unwrap_or(&wt);
-                        let s = with_views_of([g, w_in], |[gv, wv]| {
-                            be.conv2d_backward_input(gv, wv, xs.shape(), &p)
-                        })?;
-                        Tensor::wrap(s, xs.shape().clone(), "conv2d_backward_input")
-                    })
-                    .transpose()?;
-                let gw = wt
-                    .requires_grad()
-                    .then(|| {
-                        let s = with_views_of([&xs, g], |[xv, gv]| {
-                            if autocast {
-                                be.conv2d_backward_weight_as(xv, gv, wt.shape(), &p, wt.dtype())
-                            } else {
-                                be.conv2d_backward_weight(xv, gv, wt.shape(), &p)
-                            }
-                        })?;
-                        Tensor::wrap(s, wt.shape().clone(), "conv2d_backward_weight")
-                    })
-                    .transpose()?;
-                let mut gs = grads![gx, gw];
-                if let Some((b_req, bd)) = bias_info {
-                    let gb = b_req
-                        .then(|| {
-                            if autocast {
-                                g.reduce_sum_as([0, 2, 3], false, bd)
-                            } else {
-                                g.sum([0, 2, 3], false)
-                            }
-                        })
-                        .transpose()?;
-                    gs.push(gb);
-                }
-                Ok(gs)
+        if !Tensor::needs_track(&inputs) {
+            return out;
+        }
+        let (x_req, w_req, autocast) = (x.requires_grad(), weight.requires_grad(), w16.is_some());
+        let mut saved = smallvec::SmallVec::new();
+        let xs = w_req.then(|| {
+            let d = x.detach();
+            saved.push(d.saved_cell());
+            d
+        });
+        let w_in = x_req.then(|| {
+            let d = w16.unwrap_or_else(|| weight.detach());
+            if !saved.iter().any(|(c, _)| std::sync::Arc::ptr_eq(c, d.cell())) {
+                saved.push(d.saved_cell());
             }
+            d
+        });
+        let (x_shape, w_shape, w_dtype) = (x.shape().clone(), weight.shape().clone(), weight.dtype());
+        let bias_info = bias.map(|b| (b.requires_grad(), b.dtype()));
+        out.track_only_saved("conv2d", &inputs, saved, move |g| {
+            let g = &g.contiguous()?;
+            let be = g.backend()?;
+            let gx = w_in
+                .as_ref()
+                .map(|w| {
+                    let s = with_views_of([g, w], |[gv, wv]| be.conv2d_backward_input(gv, wv, &x_shape, &p))?;
+                    Tensor::wrap(s, x_shape.clone(), "conv2d_backward_input")
+                })
+                .transpose()?;
+            let gw = xs
+                .as_ref()
+                .map(|x| {
+                    let s = with_views_of([x, g], |[xv, gv]| {
+                        if autocast {
+                            be.conv2d_backward_weight_as(xv, gv, &w_shape, &p, w_dtype)
+                        } else {
+                            be.conv2d_backward_weight(xv, gv, &w_shape, &p)
+                        }
+                    })?;
+                    Tensor::wrap(s, w_shape.clone(), "conv2d_backward_weight")
+                })
+                .transpose()?;
+            let mut gs = grads![gx, gw];
+            if let Some((b_req, bd)) = bias_info {
+                let gb = b_req
+                    .then(|| {
+                        if autocast { g.reduce_sum_as([0, 2, 3], false, bd) } else { g.sum([0, 2, 3], false) }
+                    })
+                    .transpose()?;
+                gs.push(gb);
+            }
+            Ok(gs)
         })
     }
 
@@ -440,7 +474,7 @@ impl Tensor {
         out: Tensor,
         bw: impl Fn(&dyn Backend, View<'_>, &Shape) -> Result<Storage> + Send + Sync + 'static,
     ) -> Tensor {
-        out.maybe_track(op, &[self], || {
+        out.maybe_track_none(op, &[self], || {
             let in_shape = self.shape().clone();
             move |g| {
                 let b = g.backend()?;
@@ -460,8 +494,8 @@ impl Tensor {
         let (vs, is) = self.with_view(|v| b.max_pool2d(v, p))?;
         let out = Tensor::wrap(vs, out_shape.clone(), "max_pool2d")?;
         let idx = Tensor::wrap(is, out_shape, "max_pool2d")?;
-        Ok(out.maybe_track_saved("max_pool2d", &[self], &[&idx], || {
-            let (in_shape, p, idx) = (self.shape().clone(), *p, idx.clone());
+        Ok(out.maybe_track_only_saved("max_pool2d", &[self], &[&idx], || {
+            let (in_shape, p, idx) = (self.shape().clone(), *p, idx.detach());
             move |g| {
                 let b = g.backend()?;
                 let s = with_views_of([g, &idx], |[gv, iv]| b.max_pool2d_backward(gv, iv, &in_shape, &p))?;

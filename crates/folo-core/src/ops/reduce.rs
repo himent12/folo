@@ -89,7 +89,7 @@ impl Tensor {
         let dims = dims.to_indices(self.rank(), "sum")?;
         let kept = self.reduce_keepdim(ReduceOp::Sum, &dims, "sum")?;
         let keep_shape = kept.shape().clone();
-        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track("sum", &[self], || {
+        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_none("sum", &[self], || {
             let in_shape = self.shape().clone();
             move |g| Ok(grads![Some(g.reshape(&keep_shape)?.broadcast_to(&in_shape)?)])
         }))
@@ -110,7 +110,7 @@ impl Tensor {
         let dims = dims.to_indices(self.rank(), OP)?;
         let kept = self.reduce_keepdim_as(ReduceOp::Sum, &dims, out_dtype, OP)?;
         let keep_shape = kept.shape().clone();
-        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track(OP, &[self], || {
+        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_none(OP, &[self], || {
             let (in_shape, in_dt) = (self.shape().clone(), self.dtype());
             move |g| {
                 let g_in = if g.dtype() == in_dt { g.clone() } else { g.to_dtype(in_dt)? };
@@ -149,7 +149,7 @@ impl Tensor {
                 if let Some(s) = opt_unsupported(cur.with_view(|v| b.reduce_var(v, reduced[0], unbiased)))? {
                     let keep_shape = Shape::from(keep_shape);
                     let out = Self::finish_reduce(Tensor::wrap(s, keep_shape.clone(), "var")?, &d, keepdim)?;
-                    return Ok(out.maybe_track("var", &[self], || {
+                    return Ok(out.maybe_track_only_saved("var", &[self], &[self], || {
                         let (x_saved, scale) = (self.detach(), 2.0 / denom as f32);
                         move |g| {
                             let raw = x_saved
@@ -172,7 +172,7 @@ impl Tensor {
         let kept = self.reduce_keepdim(op, &dims, name)?;
         let keep_shape = kept.shape().clone();
         Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_out(name, &[self], |out_copy| {
-            let (x, y) = (self.clone(), out_copy.with_layout(Layout::contiguous(keep_shape)));
+            let (x, y) = (self.detach(), out_copy.with_layout(Layout::contiguous(keep_shape)));
             move |g| {
                 let mask = x.eq(&y)?;
                 Ok(grads![Some(mask.mul(&g.reshape(y.shape())?.div(&mask.sum(&dims, true)?)?)?)])
@@ -212,7 +212,7 @@ impl Tensor {
         self.check_float(name)?;
         let (d, b) = (dim.to_index(self.rank(), name)?, self.backend()?);
         let out = Tensor::wrap(self.with_view(|v| b.softmax(v, d, log))?, self.shape().clone(), name)?;
-        Ok(out.maybe_track_out(name, &[self], |y| {
+        Ok(out.maybe_track_only_out(name, &[self], |y| {
             move |g| {
                 y.check_same_device(g, name)?;
                 g.check_float_like(&y, name)?;
@@ -255,8 +255,8 @@ impl Tensor {
         let (vs, is) = self.with_view(|v| b.topk(v, k, largest))?;
         let shape = self.shape().with_dim(self.rank() - 1, k);
         let (values, indices) = (Tensor::wrap(vs, shape.clone(), "topk")?, Tensor::wrap(is, shape, "topk")?);
-        let values = values.maybe_track_saved("topk", &[self], &[&indices], || {
-            let (idx, in_shape, last) = (indices.clone(), self.shape().clone(), self.rank() - 1);
+        let values = values.maybe_track_only_saved("topk", &[self], &[&indices], || {
+            let (idx, in_shape, last) = (indices.detach(), self.shape().clone(), self.rank() - 1);
             move |g| Ok(grads![Some(g.gather_backward(last, &idx, &in_shape)?)])
         });
         Ok((values, indices))
