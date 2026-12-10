@@ -155,14 +155,14 @@ zero duplicate encoder/neck passes:
    logit-normal flow time (`logit_mean = -0.55`, `logit_std = 1.0`, `t_zero_prob = 0.20`), context noise
    (`context_noise_prob = 0.15`, `max_context_noise = 0.10`), and zero-sync CFG action dropout (`cfg_drop_prob = 0.10`).
    Combines `x1`-space flow MSE, zero-anchored Charbonnier L1 (`0.10`), spatial-gradient edge MSE (`0.20`), optional
-   **multi-scale Laplacian pyramid flow loss** (`laplacian_flow_weight`, `0.15` in `OmniObjectiveConfig::sota_v2()`) for
+   **multi-scale Laplacian pyramid flow loss** (`laplacian_flow_weight`, `0.25` in `OmniObjectiveConfig::sota_v2()`) for
    crisp high-frequency edges/sprites, and optional **2-step velocity straightness regularization**
-   (`flow_straightness_weight`, `0.05` in `sota_v2()`) to straighten ODE trajectories for high-accuracy 1-step rollouts —
+   (`flow_straightness_weight`, `0.15` in `sota_v2()`) to straighten ODE trajectories for high-accuracy 1-step rollouts —
    weighted by a per-batch mean-normalized importance map `W(y, x)` (`mean_all(W) == 1.0`) built from combined `t` and
    `t + 1` ground-truth boxes (`obj_flow_weight = 2.0`, `obj_mask_feather_px = 2.0`) — or detached P3 class saliency in
    `WorldSelfSupervised` — optionally combined additively with detached per-pixel motion salience `|x1 - c_last|`
    (`motion_flow_weight`, `0.0` by default; `2.0` in `sota()` / `sota_v2()`) to boost small moving sprites and road
-   users in both `Joint` and `WorldSelfSupervised` modes. `prior_grad_scale` (default `1.0`, `0.35` in `sota_v2()`)
+   users in both `Joint` and `WorldSelfSupervised` modes. `prior_grad_scale` (default `1.0`, `0.25` in `sota_v2()`)
    scales gradients flowing back from dynamics into the perception backbone via `ObjectPriorInjector` to prevent
    world-loss gradient interference on detection features. For pixel-space models, setting `perceptual_loss_weight > 0.0`
    (default `0.0`, `0.05` in `sota()` / `sota_v2()`; requires `use_ema = true` in `OmniTrainer`) additionally matches
@@ -188,7 +188,7 @@ zero duplicate encoder/neck passes:
    `x_t_hat = (1 - t) * z0 + t * x1_hat_causal.detach()` (reusing `TemporalOcclusionTraining`'s `t = 0, z0 = 0`
    prediction with zero `x1` leakage).
 4. **Zero-leakage causal multi-frame `TemporalOcclusionTraining` (`temporal_corrupt_prob = 0.50`,
-   `context_corrupt_prob = 0.0` / `0.25` in `sota()` & `sota_v2()`, `small_entity_knockout_prob = 0.0` / `0.25` in
+   `context_corrupt_prob = 0.0` / `0.25` in `sota()` & `sota_v2()`, `small_entity_knockout_prob = 0.0` / `0.35` in
    `sota_v2()`, `temporal_det_weight = 0.05`):** computes a strictly causal detached **`t = 0, z0 = 0`**
    `FuturePyramid` (never using `x_t` with `t > 0`, guaranteeing zero `x1` leakage and sharing the deterministic
    known-action prior policy used by `TemporalDetectEngine`; unknown-action calls use the active `SampleConfig`),
@@ -215,9 +215,9 @@ zero duplicate encoder/neck passes:
 Training recipe highlights:
 - **Optimizer, adaptive task balancing, warm-start protection & schedule:** `AdamW` (default `lr0 = 3e-4`,
   `weight_decay = 1e-2`, `grad_clip = 5.0`) or `MuSgd`, with `predictive_gate.*.gamma` excluded from weight decay and
-  Muon orthogonalization and projected into `[0, 1]` after each step; opt-in GradNorm-style **adaptive multi-task
-  balancing** (`adaptive_task_balance = true`, CLI `--adaptive-task-balance`, tracked in `train/trainer/balance.rs` via
-  EMA loss-ratio scaling across flow, detection, future-feature, temporal-detection, and reward/done tasks);
+  Muon orthogonalization and projected into `[0, 1]` after each step; opt-in **2-task EMA loss-scale balancing**
+  (`adaptive_task_balance = true`, CLI `--adaptive-task-balance`, tracked in `train/trainer/balance.rs`, scaling
+  current-frame `det` relative to `flow` via `det_scale = clamp((det_ema / flow_ema) * init_ratio, 0.5, 2.5)`);
   differential LR multipliers (`head_lr_scale` for `detect_head.*`, `encoder_lr_scale` for `encoder.*` / `neck.*`,
   `dynamics_lr_scale` for `dynamics.*` / `future_adapter.*` / `object_prior.*`); `freeze_encoder_epochs` to freeze
   `encoder.*` + `neck.*` bitwise unchanged during early warmup while preserving resume parameter layout;
@@ -263,8 +263,8 @@ Training recipe highlights:
   - existing `folo-omni` checkpoints — with zero partial mutation on failure. When matched tensor coverage
     (`TransferReport::coverage()`) falls below **25%** (for example, warm-starting a pure-`GroupNorm` `FoloOmniModel`
     from a `BatchNorm2d` v1 `folo-n-coco.folo` checkpoint), `TransferReport::low_coverage_warning` records an explicit
-    diagnostic and `transfer_from_world_or_vision` emits a stderr `warning:` (also surfaced in `folo omni train --json`)
-    so low-coverage transfers never succeed silently.
+    diagnostic (surfaced by `folo omni train` in both human and `--json` output) so low-coverage transfers never
+    succeed silently.
 
 ## Inference engines & Object-Aware GPU MPC planning
 
@@ -295,7 +295,8 @@ Evaluates `B` counterfactual action trajectories in a single batched GPU pass wi
 Random Numbers (`BatchedNoiseMode::Shared`, default) or independent noise, cached `prev_n3` propagated across both
 `step_batch` and on-device `select_branches(&indices)`, opt-in `BatchedPriorMode::FuturePyramidReuse` (reusing the
 previous step's `FuturePyramid` directly as the next-step object prior with O(1) `storage_write_epoch`-cached weight
-signatures — reaching **5,929 br/s** F16 at `B = 16`, **2.80×** over `FullEncode` baseline), pixel-skipping
+signatures — reaching **5,929 br/s** F16 at `B = 16`, **2.80×** over the pre-Tensor-Core `2,117 br/s` baseline and
+**1.25×** over same-table F16 `FullEncode` `4,744 br/s`), pixel-skipping
 `step_batch_latents()`, and single-pass batched `decode_branch_detections()` directly from `FuturePyramid` (zero pixel
 decode).
 
@@ -317,8 +318,9 @@ encoders:
 
 - **Shared perception & memory features (`OmniRlFeatures`, `OmniRlFeatureMode`):** supports both `LegacyPool` (global
   GAP/GMP pooling over `n3`, `s3`, `|delta_n3|`, `n5`, and optional `memory`) and SOTA **`GeoSpatial`** (default in
-  `OmniActorCriticConfig::sota_for_model`, CLI `--feature-mode geospatial`), which adds spatial-softmax 2-D `(x, y)`
-  centroids per class saliency channel, spatial quadrant pooling, and motion coordinates directly from
+  `OmniActorCriticConfig::sota_for_model`, CLI `--feature-mode geospatial`), which adds **squared-saliency mass-gated
+  spatial moments** (`s3^2 / (sum(s3^2) + eps)`) for 2-D `(x, y)` centroids and spreads per class saliency channel,
+  spatial quadrant pooling, signed motion dipole coordinates, and pairwise relational geometry directly from
   `OmniPerceptionContext`, `OmniRolloutState`, `BatchedOmniState`, or `FuturePyramid` (enabling zero-re-encode
   `fast_future_rl_features` inside `OmniPlanner` and `collect_env_episodes`).
 - **Actor, `SimNorm` & Twin/Ensemble Distributional Critics (`V`-Critic or `Q`-Critic):** `OmniPolicyHead` (LayerNorm +
@@ -333,7 +335,8 @@ encoders:
   rolls out `B` parallel imagined trajectories of length `H`, scores steps via neural rewards and/or zero-shot
   `OmniPlanObjective`s, computes survival-weighted TD(λ) returns with DreamerV3 5th/95th percentile `ReturnNormalizer`,
   supports **exact discrete Expected-Q** actor gradients (`expected_q_actor_loss`), **PPO clipped surrogate** updates,
-  **RND curiosity** intrinsic exploration bonuses, **Prioritized Experience Replay (PER)**, **MPC policy distillation**
+  **critic-ensemble epistemic disagreement curiosity** (`curiosity_beta * std_k(V_k(s))`) intrinsic exploration bonuses,
+  **Prioritized Experience Replay (PER)**, optional **MPC policy distillation**
   from `OmniPlanner`, slow-target critic regularization + optional offline real-dataset TD(λ) grounding
   (`offline_critic_weight`), optional behavior-cloning anchor (`bc_weight`), fast SOTA LRs (`critic_lr = 2e-3`,
   `actor_lr = 5e-4`, `critic_ema_tau = 0.05`), and Dyna-style online rollouts via `collect_env_episodes` (Actor or
@@ -341,7 +344,8 @@ encoders:
 - **Unified `.folo` persistence (`folo.task = "omni-rl"`):** `wasm32`-clean byte IO (`write_omni_actor_critic_to_bytes`
   / `load_omni_actor_critic_from_bytes`) and native atomic save/load/inspect persisting live actor, live `V`/`Q`
   critics, slow-EMA target critics, `feature_mode`, `simnorm_groups`, `twohot` bin config, `ActionSpace`, and
-  `ReturnNormalizer` state (also loadable directly in browser `FoloOmni` via `load_policy_from_bytes`).
+  `ReturnNormalizer` state (also loadable directly in browser `FoloOmni` via `loadPolicyFromBytes`, backed by Rust
+  `OmniRuntime::load_policy_from_bytes`).
 
 `ObjectAwareBranchScorer` validates class names up front and scores all five `folo_api::OmniPlanObjective` variants
 deterministically in `f64`:
@@ -364,7 +368,7 @@ Every `folo omni` subcommand supports `--json` (NDJSON stdout, progress on stder
 # 1. Synthesize a box-annotated world dataset (.fep shards + *_boxes.json sidecars)
 folo omni synth --env arena --out ./arena-omni --episodes 32 --steps 32 --size 64
 
-# 2. Train FoloOmniModel jointly with SOTA v2 objectives + GradNorm task balance + composite checkpointing
+# 2. Train FoloOmniModel jointly with SOTA v2 objectives + 2-task EMA loss-scale balance + composite checkpointing
 #    (also supports --mode vision-only / world-self-supervised, --aux-vision, --vae, --freeze-encoder-epochs, --transfer-from, --resume, --tensor-cores)
 folo omni train --dataset ./arena-omni --output ./runs/arena-omni --scale nano --mode joint \
   --sota-v2 --adaptive-task-balance --best-metric joint-composite --epochs 12 --val-every 1 --tensor-cores
@@ -399,10 +403,11 @@ folo omni export --model ./runs/arena-omni/weights/best.folo --dtype f16 --outpu
 `crates/folo-wasm` exports `FoloOmni` for running pixel-space `FoloOmniModel` and paired `WorldVae` + `LatentOmniModel`
 (`options.vaeBytes`) checkpoints directly in the browser on WebGPU (with batched `download_many_async` readbacks and
 optional `f16`) or WASM SIMD128 CPU — covering `detect`, `resetEnv` / `resetRgba`, `step`, `detectNext`
-(`usePredictiveFusion`), O(1) `fork` / `restore`, byte-level v2 `GeoSpatial + SimNorm + Q-Critic` `OmniActorCritic`
-policy loading (`load_policy_from_bytes` / `select_policy_action`), and `planAndStep` (including `fast_future_prior` and
-`fast_future_rl_features`; note: on `wasm32`, `planAndStep` requires `{ backend: "cpu" }` because browser WebGPU forbids
-blocking synchronous batched readbacks inside the planner loop; check `omni.info().supportsPlanning`). See the full
+(`usePredictiveFusion`), O(1) `fork` / `restore`, byte-level v1/v2 `GeoSpatial + SimNorm + Q-Critic` `OmniActorCritic`
+policy loading (`loadPolicyFromBytes`, `clearPolicy`, `hasPolicy`, `selectPolicyAction`), and `planAndStep` (including
+`valueWeight`, `policyPriorFraction`, `policyPriorWeight`, `fastFuturePrior`, and `fastFutureRlFeatures`; note: on
+`wasm32`, `planAndStep` and `selectPolicyAction` require `{ backend: "cpu" }` because browser WebGPU forbids blocking
+synchronous batched readbacks inside the planner/policy loop; check `omni.info().supportsPlanning`). See the full
 JS/TS API reference in [WASM.md](WASM.md#foloomni-unified-vision--world-models).
 
 ## Verified RTX 4080 SUPER benchmarks

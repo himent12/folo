@@ -23,10 +23,20 @@ use folo_world::{OdeSolver, WorldActionConfig};
 
 use common::{cmd_err, cmd_json, cmd_ok, s, write_rgb};
 
-fn save_tiny_omni(path: &Path, env_name: &str, context_len: usize) -> (OmniModelConfig, ActionSpace) {
+fn save_tiny_omni(
+    path: &Path,
+    env_name: &str,
+    context_len: usize,
+    continuous: bool,
+) -> (OmniModelConfig, ActionSpace) {
     let env = create_env(
         env_name,
-        EnvConfig { resolution: [32, 32], max_steps: 16, continuous: Some(false), ..EnvConfig::default() },
+        EnvConfig {
+            resolution: [32, 32],
+            max_steps: 16,
+            continuous: Some(continuous),
+            ..EnvConfig::default()
+        },
     )
     .expect("built-in env");
     let space = env.action_space();
@@ -85,6 +95,11 @@ fn omni_train_sota_v2_adaptive_balance_and_low_coverage_transfer_warning() {
         "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 12",
     );
     assert_eq!(code, 0, "transfer train failed: {stderr}");
+    assert_eq!(
+        stderr.matches("warning: low warm-start transfer coverage").count(),
+        1,
+        "low-coverage warning must be emitted exactly once by CLI progress (not duplicated by library eprintln!): {stderr}"
+    );
     let xfer_ev = lines.iter().find(|v| v["event"] == "transfer").expect("transfer event");
     assert!(xfer_ev["coverage"].as_f64().unwrap() < 0.25);
     assert!(
@@ -118,9 +133,9 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
         "--episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 111",
     );
     let model = dir.join("tiny_omni.folo");
-    save_tiny_omni(&model, "arena", 2);
+    save_tiny_omni(&model, "arena", 2, false);
 
-    // 1. `rl-train --sota` produces GeoSpatial + SimNorm-8 + 65-bin Q-critic policy!
+    // 1. `rl-train --sota` produces GeoSpatial + SimNorm-8 + 65-bin Q-critic policy with SOTA LRs (5e-4 / 2e-3)!
     let sota_policy = dir.join("sota_policy.folo");
     let rl_sota = cmd_ok(
         &["omni", "rl-train", "--weights", s(&model), "--dataset", s(&ds), "--output", s(&sota_policy)],
@@ -133,7 +148,36 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
     assert_eq!(rl_sota["simnorm_groups"], 8);
     assert_eq!(rl_sota["twohot_bins"], 65);
     assert_eq!(rl_sota["tensor_cores"], true);
+    assert!((rl_sota["actor_lr"].as_f64().unwrap() - 5e-4).abs() < 1e-12);
+    assert!((rl_sota["critic_lr"].as_f64().unwrap() - 2e-3).abs() < 1e-12);
     assert!(sota_policy.is_file());
+
+    // Explicit `--actor-lr` / `--critic-lr` override `--sota` LR defaults cleanly.
+    let sota_lr_policy = dir.join("sota_lr_override.folo");
+    let rl_sota_lr = cmd_ok(
+        &["omni", "rl-train", "--weights", s(&model), "--dataset", s(&ds), "--output", s(&sota_lr_policy)],
+        "--sota --actor-lr 0.0001 --critic-lr 0.0007 --iterations 1 --batch-size 2 --horizon 1 --hidden-dim 32 --critics 2 --steps 1 --no-amp --seed 5 --device cpu",
+    );
+    assert_eq!(rl_sota_lr["event"], "done");
+    assert!((rl_sota_lr["actor_lr"].as_f64().unwrap() - 1e-4).abs() < 1e-12);
+    assert!((rl_sota_lr["critic_lr"].as_f64().unwrap() - 7e-4).abs() < 1e-12);
+
+    // Invalid `--simnorm-groups` divisibility (`32 % 6 != 0`) fails fast.
+    cmd_err(
+        &[
+            "omni",
+            "rl-train",
+            "--weights",
+            s(&model),
+            "--dataset",
+            s(&ds),
+            "--output",
+            s(&dir.join("bad_simnorm.folo")),
+        ],
+        "--hidden-dim 32 --simnorm-groups 6 --iterations 1 --device cpu",
+        2,
+        "invalid_config",
+    );
 
     // 2. Explicit `--feature-mode legacy --q-critic --simnorm-groups 4` works cleanly too.
     let custom_policy = dir.join("custom_policy.folo");
@@ -182,6 +226,47 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
         2,
         "invalid_config",
     );
+    cmd_err(
+        &[
+            "omni",
+            "rl-train",
+            "--weights",
+            s(&model),
+            "--dataset",
+            s(&ds),
+            "--resume",
+            s(&sota_policy),
+            "--output",
+            s(&dir.join("bad_resume3.folo")),
+        ],
+        "--simnorm-groups 4 --iterations 1 --device cpu",
+        2,
+        "invalid_config",
+    );
+
+    // `--q-critic` on a continuous action space fails fast.
+    let cont_ds = dir.join("drive_cont_ds");
+    cmd_ok(
+        &["omni", "synth", "--env", "drive", "--out", s(&cont_ds)],
+        "--continuous --episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 112",
+    );
+    let cont_model = dir.join("tiny_omni_cont.folo");
+    save_tiny_omni(&cont_model, "drive", 2, true);
+    cmd_err(
+        &[
+            "omni",
+            "rl-train",
+            "--weights",
+            s(&cont_model),
+            "--dataset",
+            s(&cont_ds),
+            "--output",
+            s(&dir.join("bad_cont_q.folo")),
+        ],
+        "--q-critic --iterations 1 --hidden-dim 32 --device cpu",
+        2,
+        "invalid_config",
+    );
 
     // 3. `folo omni plan` with v2 GeoSpatial + Q-critic policy + `--fast-future-prior` + `--fast-future-rl` + `--tensor-cores`.
     let plan_cem = cmd_ok(
@@ -221,10 +306,11 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
     assert_eq!(done_det["emit_reward_done"], false);
     assert_eq!(done_det["tensor_cores"], true);
 
-    // 5. `folo omni rollout --tensor-cores` executes cleanly.
+    // 5. `folo omni rollout --tensor-cores` executes cleanly and reports `tensor_cores: true`.
     let rollout_done = cmd_ok(
         &["omni", "rollout", "--model", s(&model), "--env", "arena"],
         "--horizon 2 --denoise-steps 1 --tensor-cores --device cpu",
     );
     assert_eq!(rollout_done["event"], "done");
+    assert_eq!(rollout_done["tensor_cores"], true);
 }

@@ -190,8 +190,9 @@ pub(super) fn transfer_from_vision_detector(
 /// Minimum destination tensor coverage ratio before warm-start transfer emits a warning.
 pub(super) const LOW_TRANSFER_COVERAGE_THRESHOLD: f64 = 0.25;
 
-/// Assemble a [`TransferReport`] and emit a clear warning on `stderr` whenever matched tensor
-/// coverage falls below 25% so low-coverage warm-starts never appear to succeed silently.
+/// Assemble a [`TransferReport`] and populate `low_coverage_warning` whenever matched tensor
+/// coverage falls below 25% so callers (CLI, server, examples) can surface it cleanly without
+/// unsolicited library `stderr` output.
 pub(super) fn build_transfer_report(
     source_task: String,
     loaded_names: Vec<String>,
@@ -212,7 +213,6 @@ pub(super) fn build_transfer_report(
                 "low warm-start transfer coverage from `{source_task}` checkpoint: only {loaded}/{total} ({pct:.1}%) FoloOmniModel tensors matched (< 25%); verify scale, context_len, latent_channels, or BatchNorm vs GroupNorm architecture compatibility."
             )
         };
-        eprintln!("warning: {msg}");
         Some(msg)
     } else {
         None

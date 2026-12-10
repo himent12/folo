@@ -2,7 +2,7 @@
 
 use folo_api::{OmniAxis, OmniPlanObjective, ScoredBox};
 use folo_data::world::ActionSpace;
-use folo_omni::OmniPlannerConfig;
+use folo_omni::{OmniActorCriticMeta, OmniPlannerConfig, OmniRlFeatureMode};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, SampleConfig};
@@ -541,6 +541,52 @@ pub struct OmniPlanAndStepOutput {
     pub plan: WorldPlanResult,
     /// Autoregressive omni step produced by executing `plan.action`.
     pub step: OmniStepOutput,
+}
+
+/// Summary metadata returned by `FoloOmni.loadPolicyFromBytes` (JS: `FoloOmniPolicyInfo`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmniPolicyInfo {
+    /// Always `"folo-omni-rl"`.
+    pub family: String,
+    /// Schema revision (`1` for legacy `LegacyPool` + `V`-critic, `2` for `GeoSpatial` / `SimNorm` / `Q`-critic).
+    pub spec: u32,
+    /// RL perception feature pooling layout (`"legacy_pool"` or `"geo_spatial"`).
+    pub feature_mode: OmniRlFeatureMode,
+    /// Input feature dimension expected by the Actor and Critic MLPs.
+    pub feature_dim: usize,
+    /// MLP hidden width.
+    pub hidden_dim: usize,
+    /// Number of hidden MLP layers.
+    pub num_layers: usize,
+    /// Number of distributional critics in the ensemble.
+    pub num_critics: usize,
+    /// TD-MPC2 SimNorm simplex group count (`0` when disabled).
+    pub simnorm_groups: usize,
+    /// Whether the policy uses action-value `Q(s, a)` critics (`true`) or state-value `V(s)` critics (`false`).
+    pub use_q_critic: bool,
+    /// Number of `SymlogTwoHot` distributional bins (e.g. `65` for SOTA v2, `255` for legacy v1).
+    pub twohot_bins: usize,
+    /// Action space accepted by the policy.
+    pub action_space: ActionSpace,
+}
+
+impl From<&OmniActorCriticMeta> for OmniPolicyInfo {
+    fn from(meta: &OmniActorCriticMeta) -> Self {
+        Self {
+            family: meta.family.clone(),
+            spec: meta.spec,
+            feature_mode: meta.config.feature_mode,
+            feature_dim: meta.config.feature_dim,
+            hidden_dim: meta.config.hidden_dim,
+            num_layers: meta.config.num_layers,
+            num_critics: meta.config.num_critics,
+            simnorm_groups: meta.config.simnorm_groups,
+            use_q_critic: meta.config.use_q_critic,
+            twohot_bins: meta.config.twohot.num_bins,
+            action_space: meta.action_space.clone(),
+        }
+    }
 }
 
 pub(crate) fn resolve_simple_nms(

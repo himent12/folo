@@ -47,7 +47,7 @@ impl OmniRuntime {
             );
         }
 
-        let (plan_gen, reset_epoch, state, plan_cfg, mut planner) = {
+        let (plan_gen, reset_epoch, state, action_space, plan_cfg, mut planner) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(eg) = expected_gen
                 && inner.generation != eg
@@ -60,9 +60,10 @@ impl OmniRuntime {
                         .into(),
                 );
             }
+            let action_space = self.effective_action_space(&inner).clone();
             let omni_cfg = inner.engine.omni_config();
             let (plan_cfg, sample_cfg) = opts.resolve(
-                &self.action_space,
+                &action_space,
                 inner.engine.sample_config(),
                 self.default_seed,
                 &omni_cfg.class_names,
@@ -70,7 +71,7 @@ impl OmniRuntime {
             )?;
             let want_batch = OmniPlanner::<SharedOmniModel<FoloOmniModel>>::recommended_batch_size(
                 &plan_cfg.planner,
-                &self.action_space,
+                &action_space,
             )
             .map_err(err)?;
 
@@ -94,7 +95,7 @@ impl OmniRuntime {
                         inner.policy.as_ref().map(|ac| ac.clone_weights()).transpose().map_err(err)?;
                     inner
                         .engine
-                        .new_planner(sample_cfg, self.action_space.clone(), plan_cfg.clone(), ac_clone)
+                        .new_planner(sample_cfg, action_space.clone(), plan_cfg.clone(), ac_clone)
                         .map_err(err)?
                 }
             };
@@ -103,7 +104,7 @@ impl OmniRuntime {
             let plan_gen = inner.generation;
             let reset_epoch = inner.planner_reset_epoch;
             inner.in_flight_gen = Some(plan_gen);
-            (plan_gen, reset_epoch, state, plan_cfg, planner)
+            (plan_gen, reset_epoch, state, action_space, plan_cfg, planner)
         };
         let txn = OmniTxnGuard::new(&self.inner, plan_gen);
 
@@ -129,7 +130,7 @@ impl OmniRuntime {
         };
         drop(txn);
 
-        Ok(WorldPlanResult::from_plan_result(plan_cfg.planner.kind, result, &self.action_space, ms(t0)))
+        Ok(WorldPlanResult::from_plan_result(plan_cfg.planner.kind, result, &action_space, ms(t0)))
     }
 
     pub(crate) async fn plan_and_step_at(

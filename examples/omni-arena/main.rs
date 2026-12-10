@@ -11,7 +11,7 @@
 //!
 //! Run on GPU:
 //! ```sh
-//! cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both
+//! cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both --tensor-cores
 //! ```
 
 mod entries;

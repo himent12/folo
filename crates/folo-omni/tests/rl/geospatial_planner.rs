@@ -5,7 +5,7 @@
 
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::{
     Action, ActionSpace, DoneFlag, EnvConfig, Environment, StepInfo, StepOut, create_env,
@@ -17,7 +17,7 @@ use folo_world::{OdeSolver, PlannerConfig, PlannerKind, SampleConfig, SymlogTwoH
 use folo_omni::{
     BatchedOmniRolloutEngine, BatchedPriorMode, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig,
     OmniModelConfig, OmniPlanner, OmniPlannerConfig, OmniRlEpisode, OmniRlFeatureMode, OmniRlTrainConfig,
-    OmniRlTrainer, load_omni_actor_critic_from_bytes, write_omni_actor_critic_to_bytes,
+    OmniRlTrainer, OmniRolloutEngine, load_omni_actor_critic_from_bytes, write_omni_actor_critic_to_bytes,
 };
 
 use super::{gpu, make_test_image, make_tiny_model, perturb_zero_inits, tiny_arena_model_cfg};
@@ -482,7 +482,7 @@ fn sota_65bin_twohot_roundtrip_and_faster_critic_convergence() {
     assert_eq!(reloaded.config().feature_mode, OmniRlFeatureMode::GeoSpatial);
     assert!(reloaded.config().use_q_critic);
 
-    // 2. Compare 40 RL iterations: SOTA (65-bin + `OmniRlTrainConfig::sota()` critic_lr & ppo_epochs)
+    // 2. Compare 60 RL iterations: SOTA (65-bin + `OmniRlTrainConfig::sota()` critic_lr & ppo_epochs)
     //    vs legacy (255-bin + `OmniRlTrainConfig::default()` critic_lr & ppo_epochs) on the same task,
     //    verifying BOTH two-hot CE loss AND decoded Q-value MAE drop dramatically faster!
     let mut rng = Rng::seed(2402);
@@ -553,10 +553,110 @@ fn sota_65bin_twohot_roundtrip_and_faster_critic_convergence() {
     );
     assert!(
         sota_final < leg_final - 2.5 && sota_final < 2.2,
-        "65-bin + sota() must drop critic CE much faster over 40 iters: sota={sota_final:.3} vs legacy={leg_final:.3}"
+        "65-bin + sota() must drop critic CE much faster over 60 iters: sota={sota_final:.3} vs legacy={leg_final:.3}"
     );
     assert!(
         sota_mae < leg_mae * 0.5 && sota_mae < 2.0,
-        "65-bin + sota() must achieve much lower Q-value MAE over 40 iters: sota_mae={sota_mae:.3} vs legacy_mae={leg_mae:.3}"
+        "65-bin + sota() must achieve much lower Q-value MAE over 60 iters: sota_mae={sota_mae:.3} vs legacy_mae={leg_mae:.3}"
     );
+}
+
+#[test]
+fn f16_world_model_with_f32_geospatial_q_critic_planner_and_select_action_gpu() {
+    let Some(dev) = gpu() else {
+        return;
+    };
+    if !folo_core::backend::computes_f16(dev) {
+        eprintln!("note: skipping F16 world model + F32 GeoSpatial Q-critic test, GPU lacks shader_f16");
+        return;
+    }
+
+    let mut model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 2501);
+    model.to_device(dev).unwrap();
+    model.to_dtype(DType::F16).unwrap();
+    model.eval();
+
+    let space = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] };
+    let ac_cfg = OmniActorCriticConfig::sota_for_model(model.config())
+        .with_hidden_dim(32)
+        .with_num_layers(2)
+        .with_num_critics(2);
+    let mut ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(2502)).unwrap();
+    ac.to_device(dev).unwrap();
+    ac.eval();
+
+    let sample_cfg = SampleConfig {
+        solver: OdeSolver::Euler,
+        num_steps: 1,
+        cfg_scale: 1.0,
+        deterministic_init: true,
+        ..SampleConfig::default()
+    };
+    let frames = vec![make_test_image(32, 32, 5), make_test_image(32, 32, 11)];
+
+    // 1. Direct F32 GeoSpatial + Q-critic policy selection over an F16 world model state.
+    let mut rollout = OmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 19).unwrap();
+    assert_eq!(rollout.dtype(), DType::F16);
+    rollout.reset_frames(&frames, Some(19)).unwrap();
+    let act = ac.select_action(&model, rollout.state(), &space, true, &mut Rng::seed(2503)).unwrap();
+    assert!(matches!(act, Action::Discrete(i) if i < 4));
+
+    // 2. Mixed-dtype Policy-Guided OmniPlanner (F16 world model + F32 GeoSpatial Q-critic),
+    //    exercising both CEM and BeamSearch with `fast_future_rl_features` on/off and inside
+    //    `with_autocast(true, ...)` to confirm strict F32 Actor/Critic stability.
+    let objectives = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+    for fast_rl in [false, true] {
+        for (label, pcfg) in [
+            (
+                "cem",
+                OmniPlannerConfig::new(
+                    PlannerConfig {
+                        kind: PlannerKind::Cem,
+                        horizon: 2,
+                        num_samples: 4,
+                        num_elites: 2,
+                        iterations: 1,
+                        seed: 23,
+                        ..PlannerConfig::default()
+                    },
+                    objectives.clone(),
+                )
+                .with_policy_prior_fraction(0.5)
+                .with_value_weight(1.0)
+                .with_fast_future_prior(true)
+                .with_fast_future_rl_features(fast_rl),
+            ),
+            (
+                "beam",
+                OmniPlannerConfig::new(
+                    PlannerConfig {
+                        kind: PlannerKind::BeamSearch,
+                        horizon: 2,
+                        beam_width: 2,
+                        seed: 29,
+                        ..PlannerConfig::default()
+                    },
+                    objectives.clone(),
+                )
+                .with_policy_prior_weight(0.15)
+                .with_value_weight(1.0)
+                .with_fast_future_prior(true)
+                .with_fast_future_rl_features(fast_rl),
+            ),
+        ] {
+            let mut planner =
+                OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), pcfg)
+                    .unwrap()
+                    .with_actor_critic(ac.clone_weights().unwrap())
+                    .unwrap();
+            assert_eq!(planner.engine().dtype(), DType::F16);
+            let res = with_autocast(true, || planner.plan_from_state(rollout.state())).unwrap();
+            assert!(
+                res.expected_return.is_finite(),
+                "{label} (fast_rl={fast_rl}) expected_return not finite: {}",
+                res.expected_return
+            );
+            assert!(matches!(res.best_action, Action::Discrete(i) if i < 4));
+        }
+    }
 }

@@ -346,7 +346,7 @@ pub struct OmniTrainArgs {
     /// Use the frozen EMA shadow teacher encoder+neck as the V-JEPA `future_feat` target network.
     #[arg(long, conflicts_with = "no_jepa_use_ema_target")]
     pub jepa_use_ema_target: bool,
-    /// Disable the frozen EMA shadow teacher V-JEPA target network (overrides `--sota`).
+    /// Disable the frozen EMA shadow teacher V-JEPA target network (overrides `--sota` / `--sota-v2`).
     #[arg(long, conflicts_with = "jepa_use_ema_target")]
     pub no_jepa_use_ema_target: bool,
     /// Probability of also corrupting `c_last` alongside corrupted `x1` for 2-frame blackout recovery [0..=1].

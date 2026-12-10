@@ -3,7 +3,7 @@
 //! [`FuturePyramid`] RL feature extraction helpers for [`super::OmniPlanner`].
 
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{BatchedNoiseMode, WorldValueHead};
@@ -71,13 +71,15 @@ impl RootPolicyCache {
         actor_critic: &OmniActorCritic,
     ) -> Result<Self> {
         let _ng = no_grad();
-        let feats = extract_rl_features_from_batched_state_mode(
-            engine.omni_model(),
-            root_state,
-            Some(1),
-            actor_critic.config().feature_mode,
-        )?;
-        let dist_dev = actor_critic.forward_actor(feats.as_tensor())?;
+        let dist_dev = with_autocast(false, || {
+            let feats = extract_rl_features_from_batched_state_mode(
+                engine.omni_model(),
+                root_state,
+                Some(1),
+                actor_critic.config().feature_mode,
+            )?;
+            actor_critic.forward_actor(feats.as_tensor())
+        })?;
         let dist_cpu = policy_dist_to_cpu(&dist_dev)?;
         let greedy_action = dist_cpu.greedy_actions(action_space)?.pop().ok_or_else(|| {
             OmniError::Invalid("RootPolicyCache::build: greedy_actions returned empty".into())
@@ -429,15 +431,17 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng)?
                 } else {
                     let _ng = no_grad();
-                    let feats = extract_batched_rl_features(
-                        engine.omni_model(),
-                        engine.state(),
-                        None,
-                        chunk_n_pol,
-                        config.fast_future_rl_features && h > 0,
-                        ac.config().feature_mode,
-                    )?;
-                    let dist = ac.forward_actor(feats.as_tensor())?;
+                    let dist = with_autocast(false, || {
+                        let feats = extract_batched_rl_features(
+                            engine.omni_model(),
+                            engine.state(),
+                            None,
+                            chunk_n_pol,
+                            config.fast_future_rl_features && h > 0,
+                            ac.config().feature_mode,
+                        )?;
+                        ac.forward_actor(feats.as_tensor())
+                    })?;
                     sample_policy_chunk(&dist, include_greedy, action_space, rng)?
                 };
                 for (slot, act) in chosen.into_iter().enumerate() {

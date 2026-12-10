@@ -52,8 +52,8 @@ use js_util::{
 };
 pub use omni::{
     MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP, OmniDetectOutput, OmniInfo, OmniLoadOptions,
-    OmniPlanAndStepOutput, OmniPlanOptions, OmniResetOutput, OmniRuntime, OmniStepOptions, OmniStepOutput,
-    OmniTemporalOptions, OmniTemporalOutput,
+    OmniPlanAndStepOutput, OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime, OmniStepOptions,
+    OmniStepOutput, OmniTemporalOptions, OmniTemporalOutput,
 };
 pub use omni_js::FoloOmni;
 pub use tracker::{
@@ -498,12 +498,35 @@ export type FoloOmniPlanObjective =
   | { kind: "keep_visible" | "keepVisible"; className: string; bonus: number }
   | { kind: "keep_visible" | "keepVisible"; class_name: string; bonus: number };
 
+/** RL perception feature pooling mode reported by `FoloOmni.loadPolicyFromBytes`. */
+export type FoloOmniRlFeatureMode = "legacy_pool" | "geo_spatial";
+
+/** Summary metadata returned by `FoloOmni.loadPolicyFromBytes`. */
+export interface FoloOmniPolicyInfo {
+  family: string;
+  spec: number;
+  featureMode: FoloOmniRlFeatureMode;
+  featureDim: number;
+  hiddenDim: number;
+  numLayers: number;
+  numCritics: number;
+  simnormGroups: number;
+  useQCritic: boolean;
+  twohotBins: number;
+  actionSpace: WorldActionSpace;
+}
+
 /** Options of `FoloOmni.planAndStep`. */
 export interface FoloOmniPlanOptions extends WorldPlanOptions {
   objectives?: FoloOmniPlanObjective[];
   conf?: number;
   iou?: number;
   maxDet?: number;
+  valueWeight?: number;
+  policyPriorFraction?: number;
+  policyPriorWeight?: number;
+  fastFuturePrior?: boolean;
+  fastFutureRlFeatures?: boolean;
 }
 
 /** Resolved output of `FoloOmni.planAndStep`. */
@@ -527,6 +550,10 @@ export interface FoloOmni {
   restore(id: number): void;
   dropSnapshot(id: number): void;
   planAndStep(options?: FoloOmniPlanOptions): Promise<FoloOmniPlanAndStepResult>;
+  loadPolicyFromBytes(bytes: Uint8Array | ArrayBuffer): FoloOmniPolicyInfo;
+  clearPolicy(): void;
+  hasPolicy(): boolean;
+  selectPolicyAction(deterministic?: boolean, seed?: number): WorldActionValue;
   setSampleConfig(options: WorldStepOptions): void;
 }
 export declare namespace FoloOmni {

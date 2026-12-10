@@ -340,6 +340,7 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
         "image": args.image.as_deref().map(json::path),
         "dataset": args.dataset.as_deref().map(json::path),
         "device": device_label(device),
+        "tensor_cores": args.tensor_cores,
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
         "horizon": actions.len(),

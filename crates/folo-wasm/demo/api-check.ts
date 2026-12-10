@@ -16,7 +16,9 @@ import init, {
   type FoloOmniPlanAndStepResult,
   type FoloOmniPlanObjective,
   type FoloOmniPlanOptions,
+  type FoloOmniPolicyInfo,
   type FoloOmniResetResult,
+  type FoloOmniRlFeatureMode,
   type FoloOmniStepOptions,
   type FoloOmniStepResult,
   type FoloOmniTemporalOptions,
@@ -223,13 +225,24 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   // @ts-expect-error keep_visible requires className or class_name
   const _badKeep: FoloOmniPlanObjective = { kind: "keep_visible", bonus: 1.0 };
   void [_badApproach, _badAvoid, _badAlign, _badKeep];
+  const omniPolicyInfo: FoloOmniPolicyInfo = omni.loadPolicyFromBytes(bytes);
+  const omniPolicyMode: FoloOmniRlFeatureMode = omniPolicyInfo.featureMode;
+  const omniHasPolicy: boolean = omni.hasPolicy();
+  const omniPolicyAct1: WorldActionValue = omni.selectPolicyAction();
+  const omniPolicyAct2: WorldActionValue = omni.selectPolicyAction(false, 42);
   const omniPlanOpts: FoloOmniPlanOptions = {
     strategy: "beam",
     horizon: 2,
     beamWidth: 2,
     objectives: omniObjectives,
+    valueWeight: 1.0,
+    policyPriorFraction: 0.25,
+    policyPriorWeight: 0.15,
+    fastFuturePrior: true,
+    fastFutureRlFeatures: true,
   };
   const omniPlanStep: FoloOmniPlanAndStepResult = await omni.planAndStep(omniPlanOpts);
+  omni.clearPolicy();
   omni.setSampleConfig(stepOpts);
   omni.resetPlanner();
   omni.restore(omniSnap);
@@ -250,6 +263,9 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + planStep.step.rgba.length + omniBackend.length + omniInfo.params + (omniSupportsPlanning ? 1 : 0)
     + omniDet.boxes.length + omniInit.rgba.length + omniResetImg.rgba.length
     + omniStep.anticipatedDetections.length + omniTemp.detections.length + omniPlanStep.plan.planningMs
+    + omniPolicyInfo.twohotBins + omniPolicyMode.length + (omniHasPolicy ? 1 : 0)
+    + (typeof omniPolicyAct1 === "number" ? omniPolicyAct1 : omniPolicyAct1.length)
+    + (typeof omniPolicyAct2 === "number" ? omniPolicyAct2 : omniPolicyAct2.length)
     + (hasWebGpu() ? 1 : 0) + version().length
     + (a.backend === "cpu" ? 0 : 1);
 }

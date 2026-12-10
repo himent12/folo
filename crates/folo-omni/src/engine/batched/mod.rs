@@ -465,7 +465,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
     /// Restore a previously snapshotted [`BatchedOmniState`] with strict validation.
     pub fn restore_state(&mut self, state: &BatchedOmniState) -> Result<()> {
-        let future_weights_sig = self.cached_future_weights_sig();
+        let future_weights_sig = if state.last_future_tag.is_some() || state.prev_future_f3_tag.is_some() {
+            Some(self.cached_future_weights_sig())
+        } else {
+            None
+        };
         self.state = validate_and_clone_batched_state(
             &self.model,
             self.engine_id,

@@ -217,10 +217,21 @@ pub(crate) fn reject_omitted_world_plan_field(
 }
 
 /// Extra recognized top-level keys on `OmniPlanOptions` beyond [`WORLD_PLAN_OPTION_KEYS`].
-const OMNI_PLAN_EXTRA_KEYS: &[&str] = &["objectives", "conf", "iou", "maxDet"];
+const OMNI_PLAN_EXTRA_KEYS: &[&str] = &[
+    "objectives",
+    "conf",
+    "iou",
+    "maxDet",
+    "valueWeight",
+    "policyPriorFraction",
+    "policyPriorWeight",
+    "fastFuturePrior",
+    "fastFutureRlFeatures",
+];
 
 /// Same policy as [`reject_omitted_world_plan_field`] extended with `OmniPlanOptions` keys
-/// (`objectives`, `conf`, `iou`, `maxDet`).
+/// (`objectives`, `conf`, `iou`, `maxDet`, `valueWeight`, `policyPriorFraction`, `policyPriorWeight`,
+/// `fastFuturePrior`, `fastFutureRlFeatures`).
 pub(crate) fn reject_omitted_omni_plan_field(
     parent_path: &str,
     name: &str,
@@ -534,7 +545,7 @@ pub(crate) fn validate_world_plan_option_ranges(
             return Err(format!("invalid options: {key} must be finite and > 0, got {f}"));
         }
     }
-    for key in ["terminalPenalty", "cfgScale"] {
+    for key in ["terminalPenalty", "cfgScale", "valueWeight", "policyPriorWeight"] {
         if let Some(v) = map.get(key).filter(|v| !v.is_null())
             && let Some(f) = v.as_f64()
             && (!f.is_finite() || f < 0.0 || !(f as f32).is_finite())
@@ -542,6 +553,7 @@ pub(crate) fn validate_world_plan_option_ranges(
             return Err(format!("invalid options: {key} must be finite and >= 0, got {f}"));
         }
     }
+    check_f64_unit_closed(map, "policyPriorFraction")?;
     let eff_init = map.get("initStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64()).unwrap_or(0.5);
     if let Some(min) = map.get("minStd").filter(|v| !v.is_null()).and_then(|v| v.as_f64())
         && min > eff_init
@@ -753,6 +765,16 @@ mod tests {
         assert!(reject_omitted_omni_plan_field("", "objectives", false).is_err());
         assert!(reject_omitted_omni_plan_field("", "conf", false).is_err());
         assert!(reject_omitted_omni_plan_field("", "horizon", false).is_err());
+        for key in [
+            "valueWeight",
+            "policyPriorFraction",
+            "policyPriorWeight",
+            "fastFuturePrior",
+            "fastFutureRlFeatures",
+        ] {
+            assert!(reject_omitted_omni_plan_field("", key, true).is_ok(), "{key}");
+            assert!(reject_omitted_omni_plan_field("", key, false).is_err(), "{key}");
+        }
     }
 
     #[test]
@@ -845,6 +867,9 @@ mod tests {
             r#"{"strategy":"cem","iterations":2,"elites":4,"momentum":0.25,"initStd":0.5,"minStd":0.05}"#,
             r#"{"strategy":"mppi","temperature":0.5,"terminalPenalty":0.0,"actionRepeat":2,"discount":1.0}"#,
             r#"{"horizon":null,"discount":null,"temperature":null}"#,
+            r#"{"valueWeight":0.0,"policyPriorFraction":0.0,"policyPriorWeight":0.0}"#,
+            r#"{"valueWeight":1.5,"policyPriorFraction":1.0,"policyPriorWeight":0.25}"#,
+            r#"{"valueWeight":null,"policyPriorFraction":null,"policyPriorWeight":null}"#,
         ] {
             assert!(validate_world_plan_option_ranges(&parse_map(ok)).is_ok(), "{ok}");
         }
@@ -872,6 +897,15 @@ mod tests {
             r#"{"minStd":0.50000001}"#,
             r#"{"terminalPenalty":-0.001}"#,
             r#"{"cfgScale":-1e-12}"#,
+            r#"{"valueWeight":-1e-12}"#,
+            r#"{"valueWeight":-1e-50}"#,
+            r#"{"valueWeight":1e39}"#,
+            r#"{"policyPriorFraction":1.00000001}"#,
+            r#"{"policyPriorFraction":-1e-12}"#,
+            r#"{"policyPriorFraction":-1e-50}"#,
+            r#"{"policyPriorWeight":-1e-12}"#,
+            r#"{"policyPriorWeight":-1e-50}"#,
+            r#"{"policyPriorWeight":1e39}"#,
         ] {
             assert!(validate_world_plan_option_ranges(&parse_map(bad)).is_err(), "{bad}");
         }

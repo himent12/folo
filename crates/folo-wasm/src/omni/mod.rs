@@ -39,7 +39,7 @@ use crate::world::{WorldPrecision, WorldStepOptions, rgb_image_to_rgba};
 
 pub use options::{
     MAX_OMNI_SNAPSHOTS_CAP, OmniDetectOutput, OmniInfo, OmniLoadOptions, OmniPlanAndStepOutput,
-    OmniPlanOptions, OmniResetOutput, OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
+    OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
     OmniTemporalOutput,
 };
 
@@ -66,6 +66,7 @@ struct OmniSnapshot {
 struct OmniInner {
     engine: OmniEngine,
     policy: Option<OmniActorCritic>,
+    policy_action_space: Option<ActionSpace>,
     planner: Option<CachedOmniPlanner>,
     planner_reset_epoch: u64,
     gpu_temporal: Option<GpuTemporalState>,
@@ -117,6 +118,7 @@ impl OmniRuntime {
             inner: RefCell::new(OmniInner {
                 engine,
                 policy: None,
+                policy_action_space: None,
                 planner: None,
                 planner_reset_epoch: 0,
                 gpu_temporal: None,
@@ -160,6 +162,19 @@ impl OmniRuntime {
         self.inner.borrow().generation
     }
 
+    /// Active action space used for policy sampling, planning, and diagnostics.
+    ///
+    /// When the omni checkpoint omits a named `action_space` metadata entry, an attached policy's
+    /// validated [`ActionSpace`] (including exact continuous `[low, high]` bounds) takes precedence
+    /// over the synthetic default bounds so actions are never silently rescaled to `[-1, 1]`.
+    fn effective_action_space<'a>(&'a self, inner: &'a OmniInner) -> &'a ActionSpace {
+        if self.has_named_action_space {
+            &self.action_space
+        } else {
+            inner.policy_action_space.as_ref().unwrap_or(&self.action_space)
+        }
+    }
+
     /// Model architecture, capabilities, action space, backend, precision, and runtime diagnostics.
     pub fn info(&self) -> OmniInfo {
         let inner = self.inner.borrow();
@@ -186,7 +201,7 @@ impl OmniRuntime {
             latent_space: cfg.latent_space,
             object_prior: cfg.object_prior,
             predictive_fusion: cfg.predictive_fusion,
-            action_space: self.action_space.clone(),
+            action_space: self.effective_action_space(&inner).clone(),
             params: self.params,
             simd128: folo_core::cpu::gemm::uses_simd128(),
             threads: if cfg!(target_arch = "wasm32") {
@@ -245,18 +260,44 @@ impl OmniRuntime {
                 meta.config.action, mcfg.action
             ));
         }
-        if self.has_named_action_space && meta.action_space != self.action_space {
+        let policy_act_cfg = WorldActionConfig::from_action_space(&meta.action_space).map_err(err)?;
+        if policy_act_cfg != mcfg.action {
             return Err(format!(
-                "load_policy_from_bytes: policy action space {:?} != model action space {:?}",
-                meta.action_space, self.action_space
+                "load_policy_from_bytes: policy action space {:?} does not match model action {:?}",
+                meta.action_space, mcfg.action
             ));
         }
+        if self.has_named_action_space {
+            if meta.action_space != self.action_space {
+                return Err(format!(
+                    "load_policy_from_bytes: policy action space {:?} != model action space {:?}",
+                    meta.action_space, self.action_space
+                ));
+            }
+        } else if let Some(ref env) = inner.shadow_env {
+            let env_space = env.action_space();
+            if meta.action_space != env_space {
+                return Err(format!(
+                    "load_policy_from_bytes: policy action space {:?} != active shadow environment `{}` action space {env_space:?}",
+                    meta.action_space,
+                    env.name()
+                ));
+            }
+        }
         ac.eval();
-        if let Some(p) = inner.planner.as_mut() {
+        let new_policy_space = (!self.has_named_action_space).then(|| meta.action_space.clone());
+        let space_changed = !self.has_named_action_space && inner.policy_action_space != new_policy_space;
+        if !space_changed && let Some(p) = inner.planner.as_mut() {
             let ac_clone = ac.clone_weights().map_err(err)?;
             p.set_actor_critic(Some(ac_clone)).map_err(err)?;
+            p.reset_warm_start();
+        }
+        if space_changed {
+            inner.planner = None;
         }
         inner.policy = Some(ac);
+        inner.policy_action_space = new_policy_space;
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
         Ok(meta)
     }
 
@@ -264,8 +305,13 @@ impl OmniRuntime {
     pub fn clear_policy(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.policy = None;
-        if let Some(p) = inner.planner.as_mut() {
+        let space_changed = !self.has_named_action_space && inner.policy_action_space.take().is_some();
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
+        if space_changed {
+            inner.planner = None;
+        } else if let Some(p) = inner.planner.as_mut() {
             let _ = p.set_actor_critic(None);
+            p.reset_warm_start();
         }
     }
 
@@ -293,7 +339,7 @@ impl OmniRuntime {
         ac.select_action(
             inner.engine.omni_model(),
             inner.engine.rollout_state(),
-            &self.action_space,
+            self.effective_action_space(&inner),
             greedy,
             &mut rng,
         )
@@ -333,6 +379,13 @@ impl OmniRuntime {
             if env_act != model_action {
                 return Err(format!(
                     "reset_env: environment `{env_name}` action config {env_act:?} does not match model {model_action:?}"
+                ));
+            }
+            if let Some(ref policy_space) = self.inner.borrow().policy_action_space
+                && env_space != *policy_space
+            {
+                return Err(format!(
+                    "reset_env: environment `{env_name}` action space {env_space:?} does not match loaded policy action space {policy_space:?}"
                 ));
             }
         }

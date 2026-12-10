@@ -122,7 +122,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
             }
             if args.no_q_critic && ac_meta.config.use_q_critic {
                 return Err(invalid_config(format!(
-                    "cannot disable `--no-q-critic` when resuming Q-critic policy {}",
+                    "cannot pass `--no-q-critic` when resuming Q-critic policy {}",
                     json::path(path),
                 )));
             }
@@ -220,6 +220,8 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         train_cfg.amp,
     ));
 
+    let actor_lr = train_cfg.actor_lr;
+    let critic_lr = train_cfg.critic_lr;
     let t0 = Instant::now();
     let (trained_ac, report) = if let Some(ref vae_path) = args.vae {
         let (mut vae, _vae_meta) = load_world_vae_model(vae_path, device)?;
@@ -274,6 +276,8 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "iterations": args.iterations,
         "batch_size": args.batch_size,
         "horizon": args.horizon,
+        "actor_lr": actor_lr,
+        "critic_lr": critic_lr,
         "hidden_dim": ac_cfg.hidden_dim,
         "critics": ac_cfg.num_critics,
         "report": report,
