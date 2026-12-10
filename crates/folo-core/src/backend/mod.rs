@@ -119,6 +119,10 @@ pub trait Backend: Send + Sync + 'static {
         "Copy of `x` with `src` scatter-added along `dim` at `idx`." fn scatter_add(&self, x: View<'_>, dim: usize, idx: View<'_>, src: View<'_>) -> Result<Storage>;
         "`k` largest (or smallest) sorted entries along last dim as `(values, I64 indices)`." fn topk(&self, x: View<'_>, k: usize, largest: bool) -> Result<(Storage, Storage)>;
         "Inference `act(conv2d(x, w) + bias)` in one kernel." fn conv2d_act(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>) -> Result<Storage>;
+        "Fused `conv2d(x, w, bias, p) + res` adding `res` in F32 registers before store." fn conv2d_add(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, res: View<'_>, p: &Conv2dParams) -> Result<Storage>;
+        "Algebraically exact 4-quadrant `Conv3x3(Upsample2x(x), w, bias)` (stride=1, pad=1, dilation=1, groups=1)." fn conv2d_up2x(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>) -> Result<Storage>;
+        "Input gradient of [`Backend::conv2d_up2x`] for coarse `input_shape`." fn conv2d_up2x_backward_input(&self, grad: View<'_>, w: View<'_>, input_shape: &Shape) -> Result<Storage>;
+        "Weight gradient of [`Backend::conv2d_up2x`] for `weight_shape` stored as `out`." fn conv2d_up2x_backward_weight_as(&self, x: View<'_>, grad: View<'_>, weight_shape: &Shape, out: DType) -> Result<Storage>;
         "[`Backend::conv2d_act`] over channel concatenation of `xs` without materialising the cat." fn conv2d_act_cat(&self, xs: &[View<'_>], w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>) -> Result<Storage>;
         "Sparse [`Backend::conv2d_act`] computing only output sites `at` (`U32 [S]`)." fn conv2d_act_at(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>, at: View<'_>) -> Result<Storage>;
         "Sparse [`Backend::conv2d_act`] at per-image pixel list `sites` (`U32 [N, 1 + cap]`)." fn conv2d_act_sites(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>, sites: View<'_>, to_map: bool) -> Result<Storage>;

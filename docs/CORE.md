@@ -165,9 +165,18 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   is compact `[N, O, cap]` or scattered back into a full map. `detect_class_sites` and `detect_decode_sites`
   (`kernels/detect_sites.rs`) are the head's class pass into such lists and the decode of the boxes computed there.
 
-### Concatenated inputs
-`Tensor::conv2d_act_cat` runs the same conv over the channel concatenation of several inputs, reading each part (or a
-channel slice of a tensor) in place, so `cat` + conv never writes the concatenation.
+### Concatenated inputs and fused convs
+- `Tensor::conv2d_act_cat` runs a conv (+ optional bias and activation) over the channel concatenation of several
+  inputs, reading each part (or a channel slice of a tensor) in place so `cat` + conv never writes the concatenation.
+  During training on non-CPU backends, ungrouped `conv2d_act_cat` also stays fused and records per-branch `dx_i` / `dw`
+  backward without materialising the concatenated input (CPU training keeps the composite direct-conv fallback for
+  bit-exact grad parity against non-Winograd direct conv).
+- `Tensor::conv2d_up2x` (`ops/conv_up2x.rs`) computes `Conv3x3(Upsample2x(x), w, bias)` (`stride=1, pad=1, dilation=1,
+  groups=1`) via its algebraically exact 4-quadrant `2×2` identity over coarse `x` (2.25× fewer MACs, saving coarse `x`
+  on the autograd tape instead of the 4× upsampled tensor, with exact `Backend::conv2d_up2x(_backward_input|_backward_weight_as)` hooks and a composite fallback on backends without them).
+- `Tensor::conv2d_add` (`ops/conv_up2x.rs`) fuses `conv2d(x, w, bias) + res` through `Backend::conv2d_add` (adding the
+  residual in F32 registers before the output store) and passes `grad` straight through to `res` in backward while
+  reusing standard conv backward for `x`, `w`, and `bias`.
 
 ### conv2d gradients
 - The input gradient (`cpu/conv/backward_input.rs`): pointwise convs multiply by `Wᵀ` directly (`Wᵀ · gy`). Other
@@ -372,8 +381,10 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,
   BatchNorm, DFL / CIoU losses) with a hand-written backward; inputs and output are version-checked like built-in ops
   and a wrong gradient count or shape is an error at `backward()`.
-- Fused ops with composite fallbacks (`ops/fused.rs`, `ops/rope.rs`, `ops/flash_attn.rs`): `Tensor::conv2d_act`
-  (conv + bias + activation), `Tensor::conv2d_act_cat` (the same over a channel concatenation, without writing it),
+- Fused ops with composite fallbacks (`ops/fused.rs`, `ops/conv_up2x.rs`, `ops/rope.rs`, `ops/flash_attn.rs`):
+  `Tensor::conv2d_act` (conv + bias + activation), `Tensor::conv2d_act_cat` (the same over a channel concatenation,
+  without writing it — inference and differentiable GPU training), `Tensor::conv2d_up2x` (algebraically exact
+  4-quadrant `Upsample2x + Conv3x3`), `Tensor::conv2d_add` (conv + bias + fused residual add),
   `Tensor::batch_norm_act_train` / `batch_norm_act_train_backward` (train-mode BatchNorm + activation, running update
   in place), `Tensor::qkv_qk_norm_rope2d` (fused QKV split + optional QK-RMSNorm + optional 2-D spatial RoPE),
   `Tensor::flash_attn` / `Tensor::flash_attn_with` (online-softmax FlashAttention saving only `[B, H, N]` `LSE`),
@@ -441,7 +452,8 @@ This is the contract for folo-gpu and any other device.
 - `max_pool2d_backward` also receives the pooling window (`Pool2dParams`), so a backend can compute the gradient as a
   gather (each input element visits only the windows that cover it) instead of a scatter with float atomics; the CPU
   backend ignores it.
-- **Fused hooks** (`conv2d_act`, `conv2d_act_cat`, `batch_norm_act`, `batch_norm_act_backward`, `rope2d`,
+- **Fused hooks** (`conv2d_act`, `conv2d_act_cat`, `conv2d_add`, `conv2d_up2x`, `conv2d_up2x_backward_input`,
+  `conv2d_up2x_backward_weight_as`, `batch_norm_act`, `batch_norm_act_backward`, `rope2d`,
   `qkv_qk_norm_rope2d`, `qkv_qk_norm_rope2d_backward`, `flash_attn`, `flash_attn_backward`,
   `optimizer_step`, `letterbox_rgb8`, `detect_candidates`) default to `NotSupported`; folo-core's fused entry points then
   compose ordinary ops (or report "not available" so folo-nn uses its own path). `Tensor::rope2d` (`Backend::rope2d`)

@@ -419,13 +419,13 @@ impl AdaGnResBlock {
         let h = self.conv1.forward(&h)?;
         let (scale, shift) = self.film.project(cond)?;
         let h = self.norm2.forward_film_act(&h, Some(&scale), Some(&shift), NormAct::Gelu)?;
-        let h = self.conv2.forward(&h)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,
             None => x.clone(),
         };
         let res = match_dtype(&res, h.dtype())?;
-        Ok(h.add(&res)?)
+        let p = self.conv2.config().params();
+        Ok(h.conv2d_add(&self.conv2.weight, self.conv2.bias.as_ref(), &res, &p)?)
     }
 }
 

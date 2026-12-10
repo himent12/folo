@@ -389,8 +389,7 @@ impl OmniTrainer {
         if let Some(ref sc) = self.scaler {
             scaled = scaled.mul_scalar(sc.scale() as f32)?;
         }
-        let grads = scaled.backward()?;
-        drop(scaled);
+        let grads = scaled.backward_consuming()?;
         self.acc.add_owned(grads)?;
         Ok(())
     }

@@ -38,6 +38,11 @@ pub(crate) static GEMM_SITES: KernelDef = KernelDef {
     storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
     source: Source::Generated(gen_gemm),
 };
+pub(crate) static GEMM_RES: KernelDef = KernelDef {
+    name: "gemm_res",
+    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
+    source: Source::Generated(gen_gemm),
+};
 
 /// Highest element index (exclusive) a strided batched matrix operand touches (0 when empty).
 pub(crate) fn extent(
@@ -250,5 +255,39 @@ fn gemm_impl(
     )
 }
 
+/// [`gemm_with_config`] adding a dense residual `res` (same layout and dtype as `C`) in F32 registers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_with_config_res(
+    ctx: &GpuContext,
+    d: &GemmDesc,
+    a: &wgpu::Buffer,
+    b: &wgpu::Buffer,
+    bias: Option<&wgpu::Buffer>,
+    res: &wgpu::Buffer,
+    c: &wgpu::Buffer,
+    cfg: TileConfig,
+) -> Result<()> {
+    check_dtype(ctx, d.dtype, "gemm_res")?;
+    if ctx.caps().max_storage_buffers < 5 {
+        return Err(GpuError::Unsupported("gemm_res: 5 storage buffers per shader stage"));
+    }
+    check_config(ctx, cfg)?;
+    let Some(bias_buf) = validate_gemm_buffers(ctx, d, d.dtype, d.dtype, a, b, bias, c)? else {
+        return Ok(());
+    };
+    check_buf(res, extent(&d.c, d.batch, d.m, d.n, d.ldc)?, d.dtype, "gemm residual")?;
+    let spec = matmul_spec(base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0)
+        .bool("HAS_RESIDUAL", true);
+    let k = ctx.kernel(&GEMM_RES, spec)?;
+    let batch =
+        d.batch.0.checked_mul(d.batch.1).ok_or_else(|| GpuError::Limit("gemm batch too large".into()))?;
+    ctx.dispatch(
+        &k,
+        &[a, b, bias_buf, c, res],
+        &gemm_params(d)?,
+        grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?,
+    )
+}
+
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[&GEMM, &GEMM_CAT, &GEMM_SITES];
+pub(crate) static DEFS: &[&KernelDef] = &[&GEMM, &GEMM_CAT, &GEMM_SITES, &GEMM_RES];

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::shader::{COOP, COOP_CAT};
+use super::shader::{COOP, COOP_CAT, COOP_RES};
 use super::{CoopConfig, col_major_tiles, pick_config, pick_config_conv_batched, resolve};
 use crate::DType;
 use crate::context::GpuContext;
@@ -94,6 +94,39 @@ pub(crate) fn encode_gemm(
     ctx.dispatch(
         &k,
         &[a, b, bias, c],
+        &gemm_params(d)?,
+        grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?,
+    )?;
+    Ok(true)
+}
+
+/// [`encode_gemm`] adding dense residual `res` (same layout and `out` dtype as `C`) in F32 registers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_gemm_res(
+    ctx: &GpuContext,
+    d: &GemmDesc,
+    out: DType,
+    a: &wgpu::Buffer,
+    b: &wgpu::Buffer,
+    bias: &wgpu::Buffer,
+    res: &wgpu::Buffer,
+    c: &wgpu::Buffer,
+    cfg: Option<CoopConfig>,
+) -> Result<bool> {
+    if ctx.caps().max_storage_buffers < 5 {
+        return Ok(false);
+    }
+    let batch = d.batch.0.saturating_mul(d.batch.1);
+    let Some(cfg) = resolve(ctx, cfg, || pick_config(d.m, d.n, batch))? else { return Ok(false) };
+    let (a_col, b_col) = col_major_tiles(ctx, cfg, d.trans_a, d.trans_b);
+    let spec = matmul_spec(base_spec(d, out, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0)
+        .bool("A_COL", a_col)
+        .bool("B_COL", b_col)
+        .bool("HAS_RESIDUAL", true);
+    let Some(k) = build_def(ctx, &COOP_RES, spec) else { return Ok(false) };
+    ctx.dispatch(
+        &k,
+        &[a, b, bias, c, res],
         &gemm_params(d)?,
         grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?,
     )?;

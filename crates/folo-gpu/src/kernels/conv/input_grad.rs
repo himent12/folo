@@ -573,7 +573,7 @@ pub fn conv2d_backward_input(
         d,
         (&g, &g),
         (oh, ow),
-        (wt.raw(), grad, None, gx, None),
+        (wt.raw(), grad, None, gx, split::ConvExtra::None),
         (2, None, None, d.win.stride == (1, 1)),
     )
 }

@@ -5,10 +5,10 @@ use super::depthwise::{DEPTHWISE, DW_TILE_H, DW_TILE_W, DW_TILED_MAX_K, DW_TILED
 use super::{Conv2dDesc, split};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{Result, shape_err};
+use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::{self, TileConfig, check_dtype};
-use crate::kernels::gemm_cat::{CatPart, MAX_CAT_PARTS, gemm_cat};
-use crate::kernels::{coop, prod};
+use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, CatPart, MAX_CAT_PARTS, conv_part_table, gemm_cat};
+use crate::kernels::{check_buf, coop, prod};
 use crate::pipeline::Params;
 
 /// Where a forward conv reads its input in its buffer (`offset` for image 0, `n_stride` elements between images).
@@ -75,7 +75,7 @@ pub fn conv2d_with_plan(
     y: &wgpu::Buffer,
     plan: ConvPlan,
 ) -> Result<(usize, usize)> {
-    conv2d_at(ctx, d, (x, ConvInput { offset: 0, n_stride: d.c_in * d.h * d.w }), weight, bias, y, plan)
+    conv2d_at(ctx, d, (x, ConvInput { offset: 0, n_stride: d.c_in * d.h * d.w }), weight, bias, None, y, plan)
 }
 
 /// [`conv2d_with_config`] on a strided channel-slice input `at` in `x` (dense inputs only for depthwise).
@@ -88,26 +88,52 @@ pub fn conv2d_input(
     y: &wgpu::Buffer,
     cfg: Option<TileConfig>,
 ) -> Result<(usize, usize)> {
-    conv2d_at(ctx, d, (x, at), weight, bias, y, ConvPlan { tiles: cfg, splits: None })
+    conv2d_at(ctx, d, (x, at), weight, bias, None, y, ConvPlan { tiles: cfg, splits: None })
 }
 
+/// Fused `y = act(conv2d(x, weight) + bias + res)` on a dense or channel-slice input `at` in `x`
+/// (adds dense `res` in F32 registers before final store; requires `max_storage_buffers >= 5`, non-depthwise).
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_input_add(
+    ctx: &GpuContext,
+    d: &Conv2dDesc,
+    (x, at): (&wgpu::Buffer, ConvInput),
+    weight: &wgpu::Buffer,
+    bias: Option<&wgpu::Buffer>,
+    res: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+) -> Result<(usize, usize)> {
+    conv2d_at(ctx, d, (x, at), weight, bias, Some(res), y, ConvPlan::default())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn conv2d_at(
     ctx: &GpuContext,
     d: &Conv2dDesc,
     (x, at): (&wgpu::Buffer, ConvInput),
     weight: &wgpu::Buffer,
     bias: Option<&wgpu::Buffer>,
+    res: Option<&wgpu::Buffer>,
     y: &wgpu::Buffer,
     plan: ConvPlan,
 ) -> Result<(usize, usize)> {
     check_dtype(ctx, d.dtype, "conv2d")?;
+    if res.is_some() && ctx.caps().max_storage_buffers < 5 {
+        return Err(GpuError::Unsupported("conv2d_add: 5 storage buffers per shader stage"));
+    }
     let (oh, ow) = d.check_input_buffers((x, at.offset, at.n_stride), weight, bias, y)?;
+    if let Some(r) = res {
+        check_buf(r, prod(&[d.n, d.c_out, oh, ow])?, d.dtype, "conv2d residual")?;
+    }
     if d.n * d.c_out * oh * ow == 0 {
         return Ok((oh, ow));
     }
     let dense = at.offset == 0 && (d.n <= 1 || at.n_stride == d.c_in * d.h * d.w);
 
     if d.is_depthwise() {
+        if res.is_some() {
+            return Err(GpuError::Unsupported("conv2d_add: depthwise conv"));
+        }
         if !dense {
             return Err(shape_err("conv2d: a depthwise conv reads only dense inputs"));
         }
@@ -145,19 +171,35 @@ fn conv2d_at(
     g.b.offset = at.offset;
     g.b.outer = at.n_stride;
 
-    if plan.tiles.is_none() && d.dtype == DType::F16 && ctx.tensor_cores() {
+    if plan.tiles.is_none() && d.dtype == DType::F16 && ctx.tensor_cores() && g.k > 0 {
         let bias_buf = bias.unwrap_or(ctx.dummy());
         let done = if d.is_pointwise() {
-            coop::encode_gemm(
-                ctx,
-                &g,
-                DType::F16,
-                weight,
-                x,
-                bias_buf,
-                y,
-                coop::conv_config_batched(ctx, g.m, g.n, g.batch.0 * g.batch.1),
-            )?
+            if let Some(res_buf) = res {
+                coop::encode_gemm_res(
+                    ctx,
+                    &g,
+                    DType::F16,
+                    weight,
+                    x,
+                    bias_buf,
+                    res_buf,
+                    y,
+                    coop::conv_config_batched(ctx, g.m, g.n, g.batch.0 * g.batch.1),
+                )?
+            } else {
+                coop::encode_gemm(
+                    ctx,
+                    &g,
+                    DType::F16,
+                    weight,
+                    x,
+                    bias_buf,
+                    y,
+                    coop::conv_config_batched(ctx, g.m, g.n, g.batch.0 * g.batch.1),
+                )?
+            }
+        } else if let Some(res_buf) = res {
+            coop::encode_conv_res(ctx, d, &g, DType::F16, x, weight, bias_buf, res_buf, y, None, plan.splits)?
         } else {
             coop::encode_conv(ctx, d, &g, DType::F16, x, weight, bias_buf, y, None, plan.splits)?
         };
@@ -168,23 +210,28 @@ fn conv2d_at(
 
     if d.is_pointwise() {
         let cfg = plan.tiles.unwrap_or_else(|| gemm::pick_config_conv(ctx, &g));
-        gemm::gemm_with_config(ctx, &g, weight, x, bias, y, cfg)?;
+        if let Some(res_buf) = res {
+            gemm::gemm_with_config_res(ctx, &g, weight, x, bias, res_buf, y, cfg)?;
+        } else {
+            gemm::gemm_with_config(ctx, &g, weight, x, bias, y, cfg)?;
+        }
         return Ok((oh, ow));
     }
 
+    let extra = res.map_or(split::ConvExtra::None, split::ConvExtra::Residual);
     split::dispatch_gemm_conv(
         ctx,
         d,
         (&g, &g),
         (oh, ow),
-        (weight, x, bias, y, None),
+        (weight, x, bias, y, extra),
         (1, plan.tiles, plan.splits, true),
     )?;
     Ok((oh, ow))
 }
 
-/// `y = act(conv2d(cat(parts, 1), weight) + bias)` for a 1×1, stride-1, unpadded, ungrouped conv reading `parts`
-/// in place. Returns `(OH, OW)`.
+/// `y = act(conv2d(cat(parts, 1), weight) + bias)` for an ungrouped conv (pointwise 1×1 or general k×k,
+/// e.g. 3×3) reading `parts` in place without materialising the channel concatenation. Returns `(OH, OW)`.
 pub fn conv2d_cat(
     ctx: &GpuContext,
     d: &Conv2dDesc,
@@ -194,8 +241,11 @@ pub fn conv2d_cat(
     y: &wgpu::Buffer,
 ) -> Result<(usize, usize)> {
     check_dtype(ctx, d.dtype, "conv2d_cat")?;
-    if !d.is_pointwise() || d.groups != 1 {
-        return Err(shape_err("conv2d_cat: only 1x1, stride-1, unpadded, ungrouped convs"));
+    if ctx.caps().max_storage_buffers < CAT_STORAGE_BUFFERS {
+        return Err(GpuError::Unsupported("conv2d_cat: 7 storage buffers per shader stage"));
+    }
+    if d.groups != 1 {
+        return Err(shape_err("conv2d_cat: only ungrouped convs are supported"));
     }
     if !(2..=MAX_CAT_PARTS).contains(&parts.len()) {
         return Err(shape_err(format!("conv2d_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())));
@@ -205,10 +255,46 @@ pub fn conv2d_cat(
     }
     d.validate()?;
     let (oh, ow) = d.output()?;
-    let cat: Vec<CatPart<'_>> = parts
-        .iter()
-        .map(|p| CatPart { buf: p.buf, rows: p.channels, offset: p.at.offset, outer: p.at.n_stride })
-        .collect();
-    gemm_cat(ctx, &d.gemm_view(oh, ow, bias.is_some()), weight, &cat, bias, y, None)?;
+    if d.is_pointwise() {
+        let cat: Vec<CatPart<'_>> = parts
+            .iter()
+            .map(|p| CatPart { buf: p.buf, rows: p.channels, offset: p.at.offset, outer: p.at.n_stride })
+            .collect();
+        gemm_cat(ctx, &d.gemm_view(oh, ow, bias.is_some()), weight, &cat, bias, y, None)?;
+        return Ok((oh, ow));
+    }
+    let out_elems = prod(&[d.n, d.c_out, oh, ow])?;
+    if out_elems == 0 {
+        return Ok((oh, ow));
+    }
+    let table = conv_part_table(d, parts)?;
+    if parts.iter().map(|p| p.buf).chain([weight]).chain(bias).any(|b| b == y) {
+        return Err(shape_err("conv2d_cat: output must not share a buffer with weight, bias or a part"));
+    }
+    let (kh, kw) = d.win.kernel;
+    check_buf(weight, prod(&[d.c_out, d.c_in, kh, kw])?, d.dtype, "conv2d_cat weight")?;
+    if let Some(b) = bias {
+        check_buf(b, d.c_out, d.dtype, "conv2d_cat bias")?;
+    }
+    check_buf(y, out_elems, d.dtype, "conv2d_cat output")?;
+    let g = d.gemm_view(oh, ow, bias.is_some());
+    let rest: [&wgpu::Buffer; MAX_CAT_PARTS - 1] =
+        std::array::from_fn(|i| parts.get(i + 1).map_or(ctx.dummy(), |p| p.buf));
+    let extra = split::ConvExtra::Cat { rest, parts: parts.len() as u32, table };
+    if d.dtype == DType::F16
+        && ctx.tensor_cores()
+        && g.k > 0
+        && coop::encode_conv_cat(ctx, d, &g, parts[0].buf, weight, bias.unwrap_or(ctx.dummy()), y, extra)?
+    {
+        return Ok((oh, ow));
+    }
+    split::dispatch_gemm_conv(
+        ctx,
+        d,
+        (&g, &g),
+        (oh, ow),
+        (weight, parts[0].buf, bias, y, extra),
+        (1, None, None, true),
+    )?;
     Ok((oh, ow))
 }

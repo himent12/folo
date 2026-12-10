@@ -1,6 +1,7 @@
 //! folo-core's [`Backend`] on a [`GpuContext`]: tensors on `Device::Gpu(i)` live in pooled wgpu buffers.
 
 mod adaln_swiglu;
+mod conv_fused;
 mod convert;
 mod encode;
 mod extra;
