@@ -14,6 +14,9 @@ const MIN_GROUPS: usize = 320;
 const MIN_CHUNK_TILES: usize = 9;
 const MAX_SPLITS: usize = 8;
 const MAX_PARTIAL_ELEMS: usize = 16 << 20;
+/// Minimum output volume worth paying a second `conv_split_finish` reduction pass for; smaller outputs launch
+/// tiny finish grids (`[1,1,1]..[4,1,1]`) whose dispatch overhead outweighs split-K parallelism.
+const MIN_SPLIT_OUT_ELEMS: usize = 8_000;
 
 /// `(splits, chunk)` for an implicit-GEMM conv using [`MIN_CHUNK_TILES`].
 pub(crate) fn plan(
@@ -29,7 +32,7 @@ pub(crate) fn plan(
     let cap = MAX_SPLITS.min(k_tiles).min(MAX_PARTIAL_ELEMS / out_elems.max(1)).min(65535 / batch.max(1));
     let splits = match want {
         Some(s) => s.min(cap),
-        None if groups >= MIN_GROUPS => 1,
+        None if groups >= MIN_GROUPS || out_elems < MIN_SPLIT_OUT_ELEMS => 1,
         None => TARGET_GROUPS.div_ceil(groups.max(1)).min(k_tiles / MIN_CHUNK_TILES).min(cap),
     }
     .max(1);
@@ -257,5 +260,9 @@ mod tests {
         assert_eq!(plan(8, 2304, 16, 16, 16 * 512 * 400, None).0, 2);
         assert_eq!(plan(16, 576, 50, 16, 16 * 64 * 6400, None).0, 1);
         assert_eq!(plan(16, 4608, 1, 30000, 30000 * 64, Some(8)).0, 2);
+        // Tiny outputs (e.g. 64x64 P4/P5) skip automatic split-K, while explicit `want` still overrides.
+        assert_eq!(plan(32, 2304, 8, 1, 256 * 16, None).0, 1);
+        assert_eq!(plan(32, 2304, 8, 1, 256 * 16, Some(4)).0, 4);
+        assert_eq!(plan(32, 576, 2, 2, 8_000, None).0, 2);
     }
 }

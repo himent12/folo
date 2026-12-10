@@ -76,14 +76,18 @@ fn encode_conv_split(
         tile,
         (conv_mode, want_splits, allow_split, MAX_WG, out),
         |g, split, sites| {
+            let dx_direct_w = conv_mode == 2;
             let mut spec = matmul_spec(
                 base_spec(g, if split { DType::F32 } else { out }, cfg),
                 g,
                 tile,
-                (g.k.is_multiple_of(4), false, g.n.is_multiple_of(4)),
+                (!dx_direct_w && g.k.is_multiple_of(4), false, g.n.is_multiple_of(4)),
                 conv_mode,
             )
             .bool("SPLIT", split);
+            if dx_direct_w {
+                spec = spec.bool("DX_DIRECT_W", true);
+            }
             let def = if sites {
                 spec = spec.bool("SITES", true);
                 &COOP_SITES
@@ -135,12 +139,14 @@ pub(crate) fn encode_conv_backward_input(
     ctx: &GpuContext,
     d: &Conv2dDesc,
     g: &GemmDesc,
-    wt: &wgpu::Buffer,
+    weight: &wgpu::Buffer,
     grad: &wgpu::Buffer,
     gx: &wgpu::Buffer,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, None, || pick_config_conv(g.m, g.n))? else { return Ok(false) };
-    encode_conv_split(ctx, d, (g, g), DType::F16, (wt, grad, None, gx, None), cfg, 2, None)
+    let Some(cfg) = resolve(ctx, None, || pick_config_conv_batched(g.m, g.n, d.n * d.groups))? else {
+        return Ok(false);
+    };
+    encode_conv_split(ctx, d, (g, g), DType::F16, (weight, grad, None, gx, None), cfg, 2, None)
 }
 
 fn pick_config_stride2_dx(m: usize, n: usize) -> CoopConfig {

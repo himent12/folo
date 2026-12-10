@@ -554,6 +554,11 @@ pub fn conv2d_backward_input(
         }
         return gemm::gemm_with_config(ctx, &g, weight, grad, None, gx, gemm::pick_config_conv(ctx, &g));
     }
+    let k_dim = cout_g * khkw;
+    let g = dx_gemm_desc(d, (cin_g, hw_in, k_dim), (oh, ow), 0, false);
+    if coop && coop::encode_conv_backward_input(ctx, d, &g, weight, grad, gx)? {
+        return Ok(());
+    }
     let wt = ctx.alloc(dt.bytes(prod(&[d.c_out, cin_g, khkw])?))?;
     crate::kernels::layout::permute(
         ctx,
@@ -563,11 +568,6 @@ pub fn conv2d_backward_input(
         &[0, 2, 1, 3],
         dt,
     )?;
-    let k_dim = cout_g * khkw;
-    let g = dx_gemm_desc(d, (cin_g, hw_in, k_dim), (oh, ow), 0, false);
-    if coop && coop::encode_conv_backward_input(ctx, d, &g, wt.raw(), grad, gx)? {
-        return Ok(());
-    }
     split::dispatch_gemm_conv(
         ctx,
         d,

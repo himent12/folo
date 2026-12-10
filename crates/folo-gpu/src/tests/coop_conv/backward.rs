@@ -373,10 +373,13 @@ fn stride1_dx_split_k_and_direct_f16_wgrad() {
     conv_grads(&ctx, &d_split, 650, true);
     conv_grads(&ctx, &cd((1, 35, 13, 11, 96, 1, s1)), 651, true);
     let (gg, gw, dx) = zero_bwd(&ctx, &d_split);
-    for (tc, gemm_name) in [(true, "coop_gemm"), (false, "gemm")] {
+    for (tc, expect, idx) in [
+        (true, &["coop_gemm", "conv_split_finish"][..], 0),
+        (false, &["permute", "gemm", "conv_split_finish"][..], 1),
+    ] {
         ctx.set_tensor_cores(tc);
         let f = || conv::conv2d_backward_input(&ctx, &d_split, gg.raw(), gw.raw(), dx.raw()).unwrap();
-        assert_trace_spec(&ctx, f, &["permute", gemm_name, "conv_split_finish"], 1, "SPLIT=1");
+        assert_trace_spec(&ctx, f, expect, idx, "SPLIT=1");
     }
     let (d32, mut rng) = (Conv2dDesc { dtype: DType::F32, ..d_split }, Rng::new(652));
     let mut dv = |n| rng.vec(n, -1.0, 1.0).into_iter().map(|v| (v * 2.49).round()).collect::<Vec<_>>();

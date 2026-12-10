@@ -147,13 +147,58 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         if c.sites { format!("select(0u, {nt_expr}, n0 < live)") } else { nt_expr }
     );
 
+    let dx_direct_w = c.mode == 2 && !c.phase && !c.ta && !c.va && spec.get_bool("DX_DIRECT_W");
     let (mut load, a_zero, b_zero) = (String::new(), format!("{a_reg}(0.0)"), format!("{b_reg}(0.0)"));
-    for u in 0..pa.count {
-        load.push_str(&pa.guarded(a_load_stmt(
-            &c,
-            (&pa.outer(u), &pa.inner_expr()),
-            ("MA", &format!("ra{u}"), "", &a_zero),
-        )));
+    if dx_direct_w {
+        let step = pa.threads / pa.inner;
+        let mut blk = format!(
+            "      let k_a = k0 + {inner};\n\
+             \x20     let co_a = k_a / (KH * KW);\n\
+             \x20     let r_a = k_a - co_a * (KH * KW);\n\
+             \x20     let a_kbase = offA + (co_a * M + m0 + tid / {bk}u) * (KH * KW) + r_a;\n",
+            inner = pa.inner_expr(),
+            bk = pa.inner,
+        );
+        if c.check_k {
+            blk.push_str("      let a_kok = k_a < K;\n");
+        }
+        for u in 0..pa.count {
+            let off = u * step;
+            let idx = if off == 0 { "a_kbase".to_string() } else { format!("a_kbase + {off}u * (KH * KW)") };
+            let m_c = format!("m0 + {} < M", pa.outer(u));
+            match (c.check_m, c.check_k) {
+                (true, true) => {
+                    let _ = writeln!(
+                        blk,
+                        "      if ({m_c} && a_kok) {{ ra{u} = MA[{idx}]; }} else {{ ra{u} = {a_zero}; }}"
+                    );
+                }
+                (true, false) => {
+                    let _ = writeln!(
+                        blk,
+                        "      if ({m_c}) {{ ra{u} = MA[{idx}]; }} else {{ ra{u} = {a_zero}; }}"
+                    );
+                }
+                (false, true) => {
+                    let _ = writeln!(
+                        blk,
+                        "      if (a_kok) {{ ra{u} = MA[{idx}]; }} else {{ ra{u} = {a_zero}; }}"
+                    );
+                }
+                (false, false) => {
+                    let _ = writeln!(blk, "      ra{u} = MA[{idx}];");
+                }
+            }
+        }
+        load.push_str(&pa.guarded(format!("    {{\n{blk}    }}\n")));
+    } else {
+        for u in 0..pa.count {
+            load.push_str(&pa.guarded(a_load_stmt(
+                &c,
+                (&pa.outer(u), &pa.inner_expr()),
+                ("MA", &format!("ra{u}"), "", &a_zero),
+            )));
+        }
     }
     if let Some(wb) = &wb {
         load.push_str(&conv::wgrad_b_load(
@@ -392,5 +437,33 @@ mod tests {
                 && src.contains("if (col < N)")
                 && !src.contains(" < K)")
         );
+    }
+
+    #[test]
+    fn dx_direct_w_hoists_kernel_div_and_reads_unpermuted_weight() {
+        let cfg = CoopConfig::C32X32;
+        let spec = Spec::new()
+            .u32("BM", cfg.bm)
+            .u32("BN", cfg.bn)
+            .u32("BK", cfg.bk)
+            .u32("WGM", cfg.wgm)
+            .u32("WGN", cfg.wgn)
+            .bool("VEC_A", false)
+            .bool("VEC_B", false)
+            .bool("VEC_C", true)
+            .bool("TRANS_A", false)
+            .bool("TRANS_B", false)
+            .bool("CHECK_M", true)
+            .bool("CHECK_N", true)
+            .bool("CHECK_K", true)
+            .u32("CONV_MODE", 2)
+            .bool("DX_DIRECT_W", true)
+            .u32("KH", 3)
+            .u32("KW", 3);
+        let src = gen_coop(&spec);
+        assert!(src.contains("let co_a = k_a / (KH * KW);"));
+        assert!(src.contains("let a_kbase = offA + (co_a * M + m0 + tid / 32u) * (KH * KW) + r_a;"));
+        assert!(src.contains("MA[a_kbase + 4u * (KH * KW)]"));
+        assert!(!src.contains(" * lda "));
     }
 }
