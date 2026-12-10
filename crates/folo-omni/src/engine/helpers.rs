@@ -140,6 +140,22 @@ pub(crate) fn object_prior_weights_sig(omni: &FoloOmniModel) -> u64 {
     h.finish()
 }
 
+/// Deterministic 64-bit signature of the weights that produce and interpret a [`FuturePyramid`]
+/// (`encoder`, `neck`, `detect_head`, optional `object_prior`, `future_adapter`, and `dynamics`),
+/// invalidating cached `last_future` and `prev_future_f3` whenever any relevant weight mutates.
+pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 {
+    let mut h = Fnv1a64::new();
+    hash_module_tensors(&omni.encoder, &mut h);
+    hash_module_tensors(&omni.neck, &mut h);
+    hash_module_tensors(&omni.detect_head, &mut h);
+    if let Some(inj) = &omni.object_prior {
+        hash_module_tensors(inj, &mut h);
+    }
+    hash_module_tensors(&omni.future_adapter, &mut h);
+    hash_module_tensors(&omni.dynamics, &mut h);
+    h.finish()
+}
+
 /// Build a [`PreparedPriorTag`] binding a cached `PreparedObjectPrior` to `(context, live weights)`.
 pub(crate) fn make_prepared_prior_tag(context: &Tensor, omni: &FoloOmniModel) -> PreparedPriorTag {
     PreparedPriorTag {

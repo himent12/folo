@@ -21,7 +21,7 @@ use super::BatchedOmniRolloutEngine;
 use super::helpers::{
     make_broadcast_root_tag, run_batched_future_prior_planned, run_batched_perception_planned,
 };
-use super::state::{BatchedOmniStep, BatchedPriorMode};
+use super::state::{BatchedOmniStep, BatchedPriorMode, FuturePyramidTag, PrevFutureF3Tag};
 
 impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     pub(super) fn step_batch_inner(
@@ -103,29 +103,41 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             let prev_n3_valid = self.state.prev_n3.is_some()
                 && self.state.prev_n3_tag
                     == Some(make_prev_n3_tag(self.engine_id, &self.state.context, omni));
-            let active_prev_n3 = if prev_n3_valid { self.state.prev_n3.as_ref() } else { None };
+            let active_exact_prev_n3 = if prev_n3_valid { self.state.prev_n3.as_ref() } else { None };
+            let prev_future_f3_valid = match (&self.state.prev_future_f3, self.state.prev_future_f3_tag) {
+                (Some(pf3), Some(tag)) => {
+                    tag == PrevFutureF3Tag::new(self.engine_id, &self.state.context, pf3, omni)
+                }
+                _ => false,
+            };
+            let active_prev_future_f3 =
+                if prev_future_f3_valid { self.state.prev_future_f3.as_ref() } else { None };
             let want_grounding = omni.dynamics.has_reward_done();
 
-            let last_future_valid =
-                self.state.last_future.is_some() && self.state.last_future_tag == Some(live_ctx_tag);
+            let last_future_valid = match (&self.state.last_future, self.state.last_future_tag) {
+                (Some(fp), Some(tag)) => {
+                    tag == FuturePyramidTag::new(self.engine_id, &self.state.context, fp, omni)
+                }
+                _ => false,
+            };
+            let future_prev_n3 = active_exact_prev_n3.or(active_prev_future_f3);
             let use_future_prior = self.prior_mode == BatchedPriorMode::FuturePyramidReuse
                 && omni.object_prior.is_some()
                 && omni.can_reuse_future_pyramid_as_prior()
-                && !broadcast_valid
                 && last_future_valid
-                && (context_len < 2 || prev_n3_valid);
+                && (context_len < 2 || future_prev_n3.is_some());
 
             // Stage 1: Perception + ObjectPriorInjector + grounding in its own cached ForwardPlans.
             // Under `FuturePyramidReuse` on steps `h >= 1`, build priors directly from
             // `state.last_future` (skipping `OmniPerceptionEncoder` + `OmniNeck` completely!).
-            let (prepared_prior, next_prev_n3) =
+            let (prepared_prior, next_prev_feature) =
                 if use_future_prior && let Some(ref last_fp) = self.state.last_future {
                     run_batched_future_prior_planned(
                         omni,
                         &self.perception_plans,
                         &self.externals,
                         last_fp,
-                        active_prev_n3,
+                        future_prev_n3,
                         batch_size,
                         want_grounding,
                     )?
@@ -135,7 +147,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                         &self.perception_plans,
                         &self.externals,
                         &self.state.context,
-                        active_prev_n3,
+                        active_exact_prev_n3,
                         batch_size,
                         use_broadcast_root,
                         want_grounding,
@@ -374,14 +386,30 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             } else {
                 None
             };
-            self.state.prev_n3 = next_prev_n3;
-
             self.state.context = next_context;
-            self.state.prev_n3_tag = self
-                .state
-                .prev_n3
-                .as_ref()
-                .map(|_| make_prev_n3_tag(self.engine_id, &self.state.context, self.model.omni_model()));
+            let omni = self.model.omni_model();
+            if use_future_prior {
+                // Never stamp approximate `FuturePyramid::f3` into exact `state.prev_n3`; keep
+                // exact `prev_n3` clear so any subsequent `FullEncode` or exact RL extraction
+                // computes exact `n3_encoder - n3_encoder`.
+                self.state.prev_n3 = None;
+                self.state.prev_n3_tag = None;
+                self.state.prev_future_f3 = next_prev_feature;
+                self.state.prev_future_f3_tag = self
+                    .state
+                    .prev_future_f3
+                    .as_ref()
+                    .map(|pf3| PrevFutureF3Tag::new(self.engine_id, &self.state.context, pf3, omni));
+            } else {
+                self.state.prev_n3 = next_prev_feature;
+                self.state.prev_n3_tag = self
+                    .state
+                    .prev_n3
+                    .as_ref()
+                    .map(|_| make_prev_n3_tag(self.engine_id, &self.state.context, omni));
+                self.state.prev_future_f3 = None;
+                self.state.prev_future_f3_tag = None;
+            }
             self.state.broadcast_root = false;
             self.state.broadcast_root_tag = None;
             self.state.last_future = future_pyramid.clone();
@@ -389,7 +417,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 .state
                 .last_future
                 .as_ref()
-                .map(|_| make_broadcast_root_tag(self.engine_id, &self.state.context));
+                .map(|fp| FuturePyramidTag::new(self.engine_id, &self.state.context, fp, omni));
             self.state.step += 1;
             self.state.philox_counter += 1;
 
@@ -402,5 +430,135 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 step: self.state.step,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_core::{Tensor, no_grad};
+    use folo_data::Image;
+    use folo_data::world::Action;
+    use folo_nn::Module;
+    use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+
+    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode};
+    use crate::model::FoloOmniModel;
+
+    fn make_img(phase: u8) -> Image {
+        let mut data = Vec::with_capacity(32 * 32 * 3);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                data.push(((x * 7 + phase as u32 * 19) & 0xFF) as u8);
+                data.push(((y * 11 + phase as u32 * 31) & 0xFF) as u8);
+                data.push((((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8);
+            }
+        }
+        Image { width: 32, height: 32, data }
+    }
+
+    fn make_perturbed_model(seed: u64) -> FoloOmniModel {
+        let mut rng = Rng::seed(seed);
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true);
+        let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+        {
+            let _ng = no_grad();
+            for (name, p) in model.named_parameters() {
+                if name.contains("spatial_proj.")
+                    || name.contains("cond_fc2.")
+                    || name.contains("out_conv.")
+                    || name.contains("film.proj.")
+                    || name.contains("fuse_out.")
+                    || name.ends_with(".gamma")
+                {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
+                }
+            }
+        }
+        model.eval();
+        model
+    }
+
+    #[test]
+    fn future_reuse_separates_prev_future_f3_and_triggers_after_identical_select_branches() {
+        let model = make_perturbed_model(9011);
+        let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+        let frames = [make_img(3), make_img(9)];
+        let acts_b4 = [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)];
+
+        let mut eng = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 7)
+            .unwrap()
+            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        eng.reset_broadcast(&frames, &[], Some(7)).unwrap();
+        assert!(eng.state().prev_n3.is_some() && eng.state().prev_n3_tag.is_some());
+        assert!(eng.state().prev_future_f3.is_none() && eng.state().prev_future_f3_tag.is_none());
+        assert!(eng.state().last_future_tag.is_none());
+
+        // Step 0 runs FullEncode (broadcast root) -> populates exact prev_n3 and last_future_tag.
+        let _ = eng.step_batch_latents(&acts_b4).unwrap();
+        assert!(eng.state().prev_n3.is_some() && eng.state().prev_n3_tag.is_some());
+        assert!(eng.state().prev_future_f3.is_none() && eng.state().prev_future_f3_tag.is_none());
+        assert!(eng.state().last_future_tag.is_some());
+
+        // Step 1 runs FuturePyramidReuse -> clears exact prev_n3, sets authenticated prev_future_f3.
+        let _ = eng.step_batch_latents(&acts_b4).unwrap();
+        assert!(eng.state().prev_n3.is_none() && eng.state().prev_n3_tag.is_none());
+        assert!(eng.state().prev_future_f3.is_some() && eng.state().prev_future_f3_tag.is_some());
+        assert!(eng.state().last_future_tag.is_some());
+
+        // Identical-index select_branches (`beam_width == 1` pattern) keeps authenticated tags and
+        // MUST still trigger FuturePyramidReuse on the next step (`h >= 1`)!
+        eng.select_branches(&[2, 2, 2, 2]).unwrap();
+        assert!(eng.state().broadcast_root);
+        assert!(eng.state().prev_n3.is_none() && eng.state().prev_n3_tag.is_none());
+        assert!(eng.state().prev_future_f3.is_some() && eng.state().prev_future_f3_tag.is_some());
+        assert!(eng.state().last_future_tag.is_some());
+
+        let _ = eng.step_batch_latents(&acts_b4).unwrap();
+        assert!(
+            eng.state().prev_n3.is_none() && eng.state().prev_future_f3.is_some(),
+            "FuturePyramidReuse must trigger after identical-index select_branches at h >= 1"
+        );
+
+        // Switching back to FullEncode clears prev_future_f3 and restores exact prev_n3.
+        eng.set_prior_mode(BatchedPriorMode::FullEncode);
+        let _ = eng.step_batch_latents(&acts_b4).unwrap();
+        assert!(eng.state().prev_n3.is_some() && eng.state().prev_n3_tag.is_some());
+        assert!(eng.state().prev_future_f3.is_none() && eng.state().prev_future_f3_tag.is_none());
+
+        // Verify `batch_size == 1` (`select_branches(&[0])` at `h >= 1`) also triggers FuturePyramidReuse.
+        let mut eng_b1 = BatchedOmniRolloutEngine::new(model, sample_cfg, 1, 13)
+            .unwrap()
+            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        eng_b1.reset_broadcast(&frames, &[], Some(13)).unwrap();
+        let _ = eng_b1.step_batch_latents(&[Action::Discrete(1)]).unwrap();
+        assert!(eng_b1.state().prev_n3.is_some() && eng_b1.state().prev_future_f3.is_none());
+        eng_b1.select_branches(&[0]).unwrap();
+        assert!(eng_b1.state().last_future_tag.is_some());
+        let _ = eng_b1.step_batch_latents(&[Action::Discrete(2)]).unwrap();
+        assert!(
+            eng_b1.state().prev_n3.is_none() && eng_b1.state().prev_future_f3.is_some(),
+            "B = 1 FuturePyramidReuse must trigger after select_branches(&[0]) at h >= 1"
+        );
+
+        // All reset_* methods clear prev_future_f3 and last_future_tag.
+        let ctx_b1 = eng_b1.state().context.clone();
+        eng_b1.reset_tensor(ctx_b1.clone(), Some(13)).unwrap();
+        assert!(eng_b1.state().prev_future_f3.is_none() && eng_b1.state().prev_future_f3_tag.is_none());
+        assert!(eng_b1.state().last_future_tag.is_none());
+
+        eng_b1.reset_tensor_broadcast(ctx_b1, Some(13)).unwrap();
+        assert!(eng_b1.state().prev_future_f3.is_none() && eng_b1.state().prev_future_f3_tag.is_none());
+        assert!(eng_b1.state().last_future_tag.is_none());
     }
 }

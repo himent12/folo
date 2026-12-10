@@ -45,7 +45,10 @@ pub(crate) fn should_emit_future<M: OmniModel>(
     {
         return true;
     }
-    if config.fast_future_rl_features && actor_critic.is_some() {
+    if config.fast_future_rl_features
+        && actor_critic.is_some()
+        && (omni.config().context_len < 2 || omni.object_prior.is_some())
+    {
         let need_terminal_critic = value_head.is_none() && config.value_weight > 0.0;
         if need_mid_rl_features || need_terminal_critic {
             return true;

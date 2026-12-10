@@ -804,6 +804,11 @@ impl OmniDynamicsCore {
         let memory_out = if return_memory {
             match enc.memory_out {
                 Some(m) => {
+                    // `narrow(0, 0, cond_batch)` is already contiguous with offset 0, so
+                    // `.contiguous()` would return a view backed by the oversized `2 * B` buffer
+                    // (rejected by `ForwardPlans`'s tight `whole_buffer` check), and
+                    // `Tensor::copy_contiguous` is `pub(crate)` in `folo-core`; copy into a fresh
+                    // tight buffer that records & replays cleanly in GPU `ForwardPlans`.
                     let m_cond = m.narrow(0, 0, cond_batch)?;
                     let _ng = no_grad();
                     let dst = Tensor::zeros_like(&m_cond)?;

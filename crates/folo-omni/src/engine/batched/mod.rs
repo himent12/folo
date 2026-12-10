@@ -34,6 +34,7 @@ use self::helpers::{
     make_broadcast_root_tag, validate_and_clone_batched_state, validate_context_shape,
 };
 pub use self::state::{BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
+use self::state::{FuturePyramidTag, PrevFutureF3Tag};
 
 /// Parallel batched autoregressive rollout runtime over any [`OmniModel`].
 ///
@@ -108,6 +109,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 last_future_tag: None,
                 prev_n3: None,
                 prev_n3_tag: None,
+                prev_future_f3: None,
+                prev_future_f3_tag: None,
                 broadcast_root: false,
                 broadcast_root_tag: None,
                 batch_size,
@@ -280,6 +283,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             last_future_tag: None,
             prev_n3,
             prev_n3_tag,
+            prev_future_f3: None,
+            prev_future_f3_tag: None,
             broadcast_root: true,
             broadcast_root_tag,
             batch_size: b,
@@ -359,6 +364,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             last_future_tag: None,
             prev_n3,
             prev_n3_tag,
+            prev_future_f3: None,
+            prev_future_f3_tag: None,
             broadcast_root: false,
             broadcast_root_tag: None,
             batch_size: b,
@@ -418,6 +425,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             last_future_tag: None,
             prev_n3,
             prev_n3_tag,
+            prev_future_f3: None,
+            prev_future_f3_tag: None,
             broadcast_root: true,
             broadcast_root_tag,
             batch_size: b,
@@ -487,16 +496,6 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             None => None,
         };
         let omni = self.model.omni_model();
-        let cur_tag = make_prev_n3_tag(self.engine_id, &self.state.context, omni);
-        let next_prev_n3 = if let Some(p) = &self.state.prev_n3
-            && self.state.prev_n3_tag == Some(cur_tag)
-        {
-            Some(ensure_tight_dense(&p.index_select(0, &idx_tensor)?)?)
-        } else {
-            encode_prev_n3_from_context(&self.model, &next_context, self.dtype)?
-        };
-        let next_prev_n3_tag =
-            next_prev_n3.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &next_context, omni));
         let live_ctx_tag = make_broadcast_root_tag(self.engine_id, &self.state.context);
         let all_same = branch_indices.windows(2).all(|w| w[0] == w[1]);
         let broadcast_valid =
@@ -504,10 +503,50 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let next_broadcast = broadcast_valid || all_same;
         let next_broadcast_tag =
             next_broadcast.then(|| make_broadcast_root_tag(self.engine_id, &next_context));
-        let last_future_valid =
-            self.state.last_future.is_some() && self.state.last_future_tag == Some(live_ctx_tag);
-        let next_future_tag = (last_future_valid && next_future.is_some())
-            .then(|| make_broadcast_root_tag(self.engine_id, &next_context));
+
+        let last_future_valid = match (&self.state.last_future, self.state.last_future_tag) {
+            (Some(fp), Some(tag)) => {
+                tag == FuturePyramidTag::new(self.engine_id, &self.state.context, fp, omni)
+            }
+            _ => false,
+        };
+        let next_future_tag = if last_future_valid {
+            next_future.as_ref().map(|fp| FuturePyramidTag::new(self.engine_id, &next_context, fp, omni))
+        } else {
+            None
+        };
+
+        let prev_future_f3_valid = match (&self.state.prev_future_f3, self.state.prev_future_f3_tag) {
+            (Some(pf3), Some(tag)) => {
+                tag == PrevFutureF3Tag::new(self.engine_id, &self.state.context, pf3, omni)
+            }
+            _ => false,
+        };
+        let (next_prev_future_f3, next_prev_future_f3_tag) = if prev_future_f3_valid {
+            let gathered = ensure_tight_dense(
+                &self.state.prev_future_f3.as_ref().expect("checked").index_select(0, &idx_tensor)?,
+            )?;
+            let tag = PrevFutureF3Tag::new(self.engine_id, &next_context, &gathered, omni);
+            (Some(gathered), Some(tag))
+        } else {
+            (None, None)
+        };
+
+        let cur_tag = make_prev_n3_tag(self.engine_id, &self.state.context, omni);
+        let (next_prev_n3, next_prev_n3_tag) = if let Some(p) = &self.state.prev_n3
+            && self.state.prev_n3_tag == Some(cur_tag)
+        {
+            let gathered = ensure_tight_dense(&p.index_select(0, &idx_tensor)?)?;
+            let tag = make_prev_n3_tag(self.engine_id, &next_context, omni);
+            (Some(gathered), Some(tag))
+        } else if next_prev_future_f3.is_some() {
+            (None, None)
+        } else {
+            let encoded = encode_prev_n3_from_context(&self.model, &next_context, self.dtype)?;
+            let tag = encoded.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &next_context, omni));
+            (encoded, tag)
+        };
+
         self.state.context = next_context;
         self.state.action_history = next_action_history;
         self.state.memory = next_memory;
@@ -515,6 +554,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self.state.last_future_tag = next_future_tag;
         self.state.prev_n3 = next_prev_n3;
         self.state.prev_n3_tag = next_prev_n3_tag;
+        self.state.prev_future_f3 = next_prev_future_f3;
+        self.state.prev_future_f3_tag = next_prev_future_f3_tag;
         self.state.broadcast_root = next_broadcast;
         self.state.broadcast_root_tag = next_broadcast_tag;
         Ok(())
