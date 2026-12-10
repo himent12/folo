@@ -28,6 +28,16 @@ pub fn size_class(bytes: u64) -> u64 {
     (half + bytes.saturating_sub(half).div_ceil(step) * step).min(p).next_multiple_of(MIN_CLASS)
 }
 
+/// Next quarter-step size class strictly above `class` within at most 25% above `class`, or `None`
+/// below 1 KiB (where the 256 B floor exceeds 25% above `class`) or above the quarter-step range.
+pub(crate) fn next_size_class(class: u64) -> Option<u64> {
+    if class >= (1 << 62) {
+        return None;
+    }
+    let next = size_class(class.saturating_add(1));
+    (next > class && next <= class.saturating_add(class / 4)).then_some(next)
+}
+
 /// Buffer pool counters for `folo doctor` and benchmarks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
@@ -76,8 +86,10 @@ pub struct BufferPool {
     created: u64,
     cached_buffers: usize,
     high_water: u64,
+    window_peak_live: u64,
+    prev_window_peak_live: u64,
     stats: PoolStats,
-    /// Floor for bytes the free lists may keep (may also grow up to the live high-water mark or need).
+    /// Floor for total held bytes (`live + cached`); may also grow up to `high_water` or `1.5×` high-water need.
     pub max_cached_bytes: u64,
     vram: Arc<VramCounters>,
     retired: Retired,
@@ -122,6 +134,8 @@ impl BufferPool {
             created: 0,
             cached_buffers: 0,
             high_water: 0,
+            window_peak_live: 0,
+            prev_window_peak_live: 0,
             stats: PoolStats::default(),
             max_cached_bytes,
             vram,
@@ -215,11 +229,29 @@ impl BufferPool {
             l.prev > 0 || l.now > 0
         });
         self.stats.need_bytes = self.lent.iter().map(|(k, l)| k.0 * l.cur.max(l.prev) as u64).sum();
+        if forget {
+            self.prev_window_peak_live = self.stats.live_bytes;
+            self.window_peak_live = self.stats.live_bytes;
+            self.high_water = self.stats.live_bytes;
+        } else {
+            let recent_peak =
+                self.stats.live_bytes.max(self.window_peak_live).max(self.prev_window_peak_live);
+            self.prev_window_peak_live = self.window_peak_live;
+            self.window_peak_live = self.stats.live_bytes;
+            self.high_water = if self.high_water > recent_peak {
+                recent_peak + (self.high_water - recent_peak) / 2
+            } else {
+                recent_peak
+            };
+        }
     }
 
     fn cache_cap_for(&self, live: u64, high_water: u64, need_bytes: u64) -> u64 {
-        let need = need_bytes.min(high_water.saturating_mul(2)).saturating_sub(live);
-        let base = self.max_cached_bytes.max(high_water).max(need);
+        let target_held = self
+            .max_cached_bytes
+            .max(high_water)
+            .max(need_bytes.min(high_water.saturating_add(high_water / 2)));
+        let base = target_held.saturating_sub(live);
         let soft = self.vram.soft_limit_bytes.load(Ordering::Relaxed);
         if soft > 0 { base.min(soft.saturating_sub(live)) } else { base }
     }
@@ -253,7 +285,6 @@ impl BufferPool {
         self.order.clear();
         self.cached_buffers = 0;
         self.stats.cached_bytes = 0;
-        self.high_water = self.stats.live_bytes;
         self.roll_window(true);
         self.sync_vram();
     }
@@ -261,6 +292,7 @@ impl BufferPool {
     fn record_lent(&mut self, class: u64, usage: wgpu::BufferUsages) {
         self.stats.live_bytes += class;
         self.high_water = self.high_water.max(self.stats.live_bytes);
+        self.window_peak_live = self.window_peak_live.max(self.stats.live_bytes);
         self.stats.peak_live_bytes = self.stats.peak_live_bytes.max(self.stats.live_bytes);
         let lent = self.lent.entry((class, usage)).or_default();
         lent.now += 1;
@@ -272,15 +304,24 @@ impl BufferPool {
         }
     }
 
-    /// Fast path: reuses the oldest idle buffer for `(class, usage)` if present without allocating.
+    /// Fast path: reuses the oldest idle buffer for `(class, usage)` if present, falling back to
+    /// the next quarter-octave bucket (`<= 25%` above the requested size class) without allocating.
     pub(crate) fn take_hit(&mut self, class: u64, usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
-        let (_, buf) = self.free.get_mut(&(class, usage)).and_then(BTreeMap::pop_first)?;
-        self.record_lent(class, usage);
+        let (actual_class, buf) =
+            if let Some((_, buf)) = self.free.get_mut(&(class, usage)).and_then(BTreeMap::pop_first) {
+                (class, buf)
+            } else {
+                let next = next_size_class(class)?;
+                let (_, buf) = self.free.get_mut(&(next, usage)).and_then(BTreeMap::pop_first)?;
+                (next, buf)
+            };
+        debug_assert_eq!(buf.size(), actual_class);
+        self.record_lent(actual_class, usage);
         self.stats.hits += 1;
-        self.stats.cached_bytes -= class;
+        self.stats.cached_bytes -= actual_class;
         self.cached_buffers -= 1;
         self.window_takes += 1;
-        if self.window_takes == NEED_WINDOW {
+        if self.window_takes >= NEED_WINDOW {
             self.roll_window(false);
             self.evict_to(self.cache_cap());
         }
@@ -303,9 +344,10 @@ impl BufferPool {
 
     /// Registers a freshly created driver buffer after a miss succeeded.
     pub(crate) fn commit_miss(&mut self, buf: &wgpu::Buffer, class: u64, usage: wgpu::BufferUsages) {
+        debug_assert_eq!(buf.size(), class);
         self.record_lent(class, usage);
         self.window_takes += 1;
-        if self.window_takes == NEED_WINDOW {
+        if self.window_takes >= NEED_WINDOW {
             self.roll_window(false);
         }
         self.evict_to(self.cache_cap());
@@ -345,12 +387,14 @@ impl BufferPool {
         }
     }
 
-    pub(crate) fn give(&mut self, buf: wgpu::Buffer, class: u64) {
+    pub(crate) fn give(&mut self, buf: wgpu::Buffer, _class: u64) {
+        let class = buf.size();
         let key = (class, buf.usage());
         self.release_live(class, key.1);
         let cap = self.cache_cap();
         if class > cap {
             self.retire(&buf);
+            self.evict_to(cap);
             self.sync_vram();
             return;
         }
@@ -370,7 +414,8 @@ impl BufferPool {
         self.sync_vram();
     }
 
-    pub(crate) fn discard(&mut self, buf: wgpu::Buffer, class: u64) {
+    pub(crate) fn discard(&mut self, buf: wgpu::Buffer, _class: u64) {
+        let class = buf.size();
         self.release_live(class, buf.usage());
         self.retire(&buf);
         self.sync_vram();
@@ -387,7 +432,12 @@ pub struct GpuBuffer {
 
 impl GpuBuffer {
     pub(crate) fn new(buf: wgpu::Buffer, class: u64, pool: Arc<Mutex<BufferPool>>) -> Self {
-        Self { buf: Some(buf), class, pool }
+        let actual_class = buf.size();
+        debug_assert!(
+            actual_class >= class,
+            "pooled buffer ({actual_class} B) smaller than requested class ({class} B)"
+        );
+        Self { buf: Some(buf), class: actual_class, pool }
     }
 
     /// Underlying wgpu buffer (sized to the pool's size class).
@@ -447,19 +497,52 @@ mod tests {
     }
 
     #[test]
-    fn cache_cap_for_saturates_under_soft_limit_without_underflow() {
+    fn next_size_class_steps_at_most_25_percent() {
+        assert_eq!(next_size_class(256), None);
+        assert_eq!(next_size_class(512), None);
+        assert_eq!(next_size_class(768), None);
+        assert_eq!(next_size_class(1024), Some(1280));
+        assert_eq!(next_size_class(1280), Some(1536));
+        assert_eq!(next_size_class(1536), Some(1792));
+        assert_eq!(next_size_class(1792), Some(2048));
+        assert_eq!(next_size_class(1 << 20), Some((1 << 20) + (1 << 18)));
+        assert_eq!(next_size_class(4 << 20), Some(5 << 20));
+        assert_eq!(next_size_class(1 << 62), None);
+        assert_eq!(next_size_class(u64::MAX), None);
+        for b in (1024..8_000_000u64).step_by(17_389) {
+            let c = size_class(b);
+            let next = next_size_class(c).expect("quarter-step class >= 1024 has next");
+            assert!(next > c, "{c} -> {next}");
+            assert!(next <= c + c / 4, "slack > 25%: {c} -> {next}");
+            assert_eq!(size_class(next), next);
+        }
+    }
+
+    #[test]
+    fn cache_cap_for_bounds_total_held_and_saturates_under_soft_limit() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let vram = Arc::new(VramCounters::default());
         let pool = BufferPool::with_vram(2 * GIB, vram.clone());
 
-        // Soft limit disabled (0): unconstrained by soft limit.
-        assert_eq!(pool.cache_cap_for(512 * MIB, 512 * MIB, 1024 * MIB), 2 * GIB);
-        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 6 * GIB), 4 * GIB);
+        // Total held (`live + cap`) is bounded by `max(max_cached_bytes, hw, min(need, 1.5*hw))`.
+        assert_eq!(pool.cache_cap_for(512 * MIB, 512 * MIB, 1024 * MIB), 1536 * MIB);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 4 * GIB), 0);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 5 * GIB), GIB);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 6 * GIB), 2 * GIB);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 12 * GIB), 2 * GIB);
 
-        // Soft limit above live bytes: capped to remaining headroom `soft - live`.
+        // Forward/backward wave cycle around 6 GiB live: live + cap stays pinned at target_held.
+        let peak = 6 * GIB;
+        let need = 7 * GIB;
+        for live in [GIB, 2 * GIB, 4 * GIB, 5 * GIB, 6 * GIB] {
+            let cap = pool.cache_cap_for(live, peak, need);
+            assert_eq!(live + cap, need, "live={live}");
+        }
+
+        // Soft limit above live bytes: capped to min(base, soft - live).
         vram.soft_limit_bytes.store(3 * GIB, Ordering::Relaxed);
-        assert_eq!(pool.cache_cap_for(GIB, GIB, 2 * GIB), 2 * GIB);
+        assert_eq!(pool.cache_cap_for(GIB, GIB, 2 * GIB), GIB);
         assert_eq!(pool.cache_cap_for(2560 * MIB, 2560 * MIB, 3 * GIB), 512 * MIB);
 
         // Soft limit equal to or below live bytes: saturates cleanly to 0 with no underflow.
@@ -468,5 +551,51 @@ mod tests {
         vram.soft_limit_bytes.store(1, Ordering::Relaxed);
         assert_eq!(pool.cache_cap_for(10 * GIB, 10 * GIB, 20 * GIB), 0);
         assert_eq!(pool.cache_cap_for(u64::MAX, u64::MAX, u64::MAX), 0);
+    }
+
+    #[test]
+    fn high_water_decays_after_spike_without_thrashing_steady_cycles() {
+        const MIB: u64 = 1 << 20;
+        let usage = wgpu::BufferUsages::STORAGE;
+        let mut pool = BufferPool::new(1024);
+
+        // Spike to 80 MiB during window 0, then drop live back to 16 MiB.
+        pool.record_lent(80 * MIB, usage);
+        assert_eq!(pool.high_water, 80 * MIB);
+        pool.release_live(80 * MIB, usage);
+        pool.record_lent(16 * MIB, usage);
+        assert_eq!(pool.high_water, 80 * MIB);
+
+        // Two-window horizon (matching `need_bytes`): spike stays in `cur`/`prev` for 2 rollovers.
+        pool.roll_window(false);
+        assert_eq!(pool.high_water, 80 * MIB);
+        pool.roll_window(false);
+        assert_eq!(pool.high_water, 80 * MIB);
+
+        // Subsequent quiet windows at 16 MiB live: high_water smoothly halves toward 16 MiB.
+        pool.roll_window(false);
+        assert_eq!(pool.high_water, 48 * MIB);
+        pool.roll_window(false);
+        assert_eq!(pool.high_water, 32 * MIB);
+        pool.roll_window(false);
+        assert_eq!(pool.high_water, 24 * MIB);
+        for _ in 0..30 {
+            pool.roll_window(false);
+        }
+        assert_eq!(pool.high_water, 16 * MIB);
+
+        // Steady-state cycle peaking at 40 MiB inside every window never decays below 40 MiB.
+        for _ in 0..6 {
+            pool.record_lent(24 * MIB, usage); // live = 40 MiB
+            pool.release_live(24 * MIB, usage); // live = 16 MiB
+            pool.roll_window(false);
+            assert_eq!(pool.high_water, 40 * MIB);
+        }
+
+        // `clear()` forgets the decayed high_water and snaps to current live_bytes.
+        pool.clear();
+        assert_eq!(pool.high_water, 16 * MIB);
+        assert_eq!(pool.window_peak_live, 16 * MIB);
+        assert_eq!(pool.prev_window_peak_live, 16 * MIB);
     }
 }

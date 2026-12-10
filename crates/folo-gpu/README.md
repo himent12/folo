@@ -12,7 +12,7 @@ and FOLO Desktop (`apps/desktop`) for local inference.
 | Path | What it holds |
 |---|---|
 | `src/lib.rs` | Crate doc, module map and re-exports. |
-| `src/context/` | `GpuContext`: `device.rs` (adapter selection, device creation, OOM error classification), `memory.rs` (allocation, soft high-water VRAM pressure trimming, `OutOfMemory` reclaim-and-retry, uploads), `batch.rs` (the open command batch; `kernel` and `dispatch`), `binds.rs` (bind-group cache), `readback.rs` (single, deferred `Readback`, and single-submission batched readbacks), `wait.rs` (`sync`, submission-targeted waits, device loss, OOM/wgpu error draining), `plan.rs` (frozen dispatch lists, forward plans), `precompile.rs`, `trace.rs`. |
+| `src/context/` | `GpuContext`: `device.rs` (adapter selection, device creation, OOM error classification), `memory.rs` (allocation, soft high-water VRAM pressure trimming, `OutOfMemory` reclaim-and-retry, uploads), `batch.rs` (the open command batch; `kernel` and `dispatch`), `binds.rs` (bind-group cache), `readback.rs` (single, deferred `Readback`, and single-submission batched readbacks), `wait.rs` (`sync`, submission-targeted waits, device loss, OOM/wgpu error draining), `plan/` (`mod.rs` frozen dispatch lists & forward plans, `alias.rs` cross-size static liveness aliasing), `precompile.rs`, `trace.rs`. |
 | `src/pool.rs` | The size-class buffer pool (`GpuBuffer`, `PoolStats`, lock-free atomic `VramCounters`, soft-limit cache capping). |
 | `src/memory_budget.rs` | Live & peak memory watermarks (`PeakMemory`), `MemoryLimits`, `MemoryUsage`, `MemoryBudget`, `HeadroomEstimate`, and OOM/limit diagnostics. |
 | `src/pipeline.rs` | `KernelDef`, `Spec` (specialisation constants), `Params` (the per-dispatch uniform block), the WGSL `PRELUDE`, `render` and pipeline compilation. |
@@ -27,10 +27,10 @@ and FOLO Desktop (`apps/desktop`) for local inference.
 | `src/profile.rs` | Per-kernel GPU timings (`FOLO_GPU_PROFILE=1`). |
 | `src/dtype.rs`, `src/error.rs` | Buffer element types; `GpuError` (including `DeviceLost`, `OutOfMemory`, and `Limit`). |
 | `src/tests/` | The GPU tests (unit tests, compiled with `cargo test`; `kernel_list.rs`, `pool.rs` and `pipeline_cache.rs` also have unit tests of their own): `backend/` (the backend against folo-core's CPU backend, by area) and kernel-level files (`gemm.rs`, `conv.rs`, `coop.rs`, `elementwise.rs`, ...) plus runtime tests (`runtime.rs`, `readback.rs`, `pool.rs`, `binds.rs`, `plan.rs`, `precompile.rs`, `pipeline_cache.rs`). |
-| `tests/` | Crate-root integration tests: `amp_and_rope2d.rs` (RoPE2d, `qk_norm` TC attention, `reduce_sum_as`, `matmul_scaled_as`, `!shader_f16` fallbacks), `group_norm_split.rs` (spatial-split two-pass GroupNorm + FiLM/GELU/SiLU forward & backward parity, `ForwardPlans`, and portable fallback), `amp_shadow_and_oom.rs` (batched `cast_many_f32_to_f16` bit-exactness, `prewarm_f16_caches`, `AdamW`/`Sgd`/`MuSgd` auto-refresh parity, `vram_stats()`, limit guards, and high-water soft VRAM trimming). |
+| `tests/` | Crate-root integration tests: `amp_and_rope2d.rs` (RoPE2d, `qk_norm` TC attention, `reduce_sum_as`, `matmul_scaled_as`, `!shader_f16` fallbacks), `group_norm_split.rs` (spatial-split two-pass GroupNorm + FiLM/GELU/SiLU forward & backward parity, `ForwardPlans`, and portable fallback), `amp_shadow_and_oom.rs` (batched `cast_many_f32_to_f16` bit-exactness, `prewarm_f16_caches`, `AdamW`/`Sgd`/`MuSgd` auto-refresh parity, `vram_stats()`, limit guards, and high-water soft VRAM trimming), `pool_plan_vram.rs` (cross-size `ForwardPlans` aliasing under `poison_uninit(true)`, `BufferPool` 1-bucket-up reuse accounting & bounds, total-held VRAM bounds and soft-limit enforcement). |
 | `benches/` | `common/mod.rs` (shared bench helpers), `gemm.rs`, `conv.rs`, `conv_model.rs`, `elementwise.rs`, `backend.rs`, `pooling.rs`, `norm_softmax.rs`, `vision.rs`, `readback.rs`. |
 
-Integration tests live under `tests/` (`tests/amp_and_rope2d.rs`, `tests/group_norm_split.rs`, `tests/amp_shadow_and_oom.rs`); there is no `build.rs`.
+Integration tests live under `tests/` (`tests/amp_and_rope2d.rs`, `tests/group_norm_split.rs`, `tests/amp_shadow_and_oom.rs`, `tests/pool_plan_vram.rs`); there is no `build.rs`.
 
 ### How shader source is assembled
 
