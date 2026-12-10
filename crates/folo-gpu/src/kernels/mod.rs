@@ -26,6 +26,7 @@
 //! - `layout.rs`: permute, concat, nearest upsampling and f32 / f16 casts (upsampling for the backend too).
 //! - `norm/`: train-mode BatchNorm + activation; `layer_norm/`: fused F32/F16 LayerNorm (+ AdaLN) & RMSNorm;
 //!   `group_norm/`: fused F32/F16 GroupNorm (+ optional FiLM + GELU/SiLU); `swiglu.rs`: fused F32/F16 SwiGLU;
+//!   `rope.rs`: fused F32/F16 2-D spatial RoPE (`rope2d`); `rng.rs`: deterministic Philox-4x32-10 PRNG;
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing and detection-head candidates; `detect.rs`: the assigner and detection loss;
 //!   `detect_sites.rs`: candidate-first detection.
@@ -55,6 +56,7 @@ pub mod pool_grad;
 pub mod pooling;
 pub mod reduce;
 pub mod rng;
+pub mod rope;
 pub mod softmax_bwd;
 pub mod strided;
 pub mod swiglu;
@@ -102,6 +104,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         pooling::DEFS,
         reduce::DEFS,
         rng::DEFS,
+        rope::DEFS,
         softmax_bwd::DEFS,
         strided::DEFS,
         swiglu::DEFS,

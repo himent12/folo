@@ -196,7 +196,7 @@ impl RoPE2d {
 
     /// Apply 2-D spatial rotary embeddings to `x` (`[B, H, h * w, D]`).
     pub fn apply(&self, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
-        let (b, heads, n, d) = x.dims4().map_err(|_| {
+        let (_, _, n, d) = x.dims4().map_err(|_| {
             Error::Invalid(format!("RoPE2d::apply: expected [B, H, h * w, D], got {:?}", x.dims()))
         })?;
         if d != self.head_dim {
@@ -214,27 +214,22 @@ impl RoPE2d {
         if h.checked_mul(w) != Some(n) {
             return Err(Error::Invalid(format!("RoPE2d::apply: sequence length {n} != h * w ({h} * {w})")));
         }
-        let axis_dim = d / 2;
-        let q = d / 4;
-        let dt = x.dtype();
-        let x5 = match_dtype(x, DType::F32)?.reshape([b, heads, h, w, d])?;
-
-        let ch = match_dtype(&self.cos_h.narrow(0, 0, h)?, DType::F32)?.reshape([1, 1, h, 1, q])?;
-        let sh = match_dtype(&self.sin_h.narrow(0, 0, h)?, DType::F32)?.reshape([1, 1, h, 1, q])?;
-        let xy1 = x5.narrow(4, 0, q)?;
-        let xy2 = x5.narrow(4, q, q)?;
-        let ry1 = xy1.mul(&ch)?.sub(&xy2.mul(&sh)?)?;
-        let ry2 = xy1.mul(&sh)?.add(&xy2.mul(&ch)?)?;
-
-        let cw = match_dtype(&self.cos_w.narrow(0, 0, w)?, DType::F32)?.reshape([1, 1, 1, w, q])?;
-        let sw = match_dtype(&self.sin_w.narrow(0, 0, w)?, DType::F32)?.reshape([1, 1, 1, w, q])?;
-        let xx1 = x5.narrow(4, axis_dim, q)?;
-        let xx2 = x5.narrow(4, axis_dim + q, q)?;
-        let rx1 = xx1.mul(&cw)?.sub(&xx2.mul(&sw)?)?;
-        let rx2 = xx1.mul(&sw)?.add(&xx2.mul(&cw)?)?;
-
-        let y = Tensor::cat(&[ry1, ry2, rx1, rx2], 4)?.reshape([b, heads, n, d])?;
-        match_dtype(&y, dt)
+        let ch = self.cos_h.narrow(0, 0, h)?;
+        let sh = self.sin_h.narrow(0, 0, h)?;
+        let cw = self.cos_w.narrow(0, 0, w)?;
+        let sw = self.sin_w.narrow(0, 0, w)?;
+        if !folo_core::backend::computes_f16(x.device()) {
+            let dt = x.dtype();
+            let x32 = match_dtype(x, DType::F32)?;
+            let y = x32.rope2d(
+                &match_dtype(&ch, DType::F32)?,
+                &match_dtype(&sh, DType::F32)?,
+                &match_dtype(&cw, DType::F32)?,
+                &match_dtype(&sw, DType::F32)?,
+            )?;
+            return match_dtype(&y, dt);
+        }
+        Ok(x.rope2d(&ch, &sh, &cw, &sw)?)
     }
 }
 

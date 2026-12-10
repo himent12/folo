@@ -111,14 +111,16 @@ impl Forward for Linear {
                 && y.dtype() == DType::F16
                 && folo_core::autocast_dtype() == Some(DType::F16)
             {
+                let cache_bias = !is_grad_enabled() || b.is_leaf();
                 let out = {
                     let _g = folo_core::no_grad();
-                    y.add(&b.to_dtype(DType::F16)?)?
+                    let b16 = if cache_bias { b.to_f16_cached()? } else { b.to_dtype(DType::F16)? };
+                    y.add(&b16)?
                 };
                 let (y_req, b_req) = (y.requires_grad(), b.requires_grad());
                 y = Tensor::custom_op("linear_bias_autocast", &[&y, b], out, move |g| {
                     let gy = y_req.then(|| g.clone());
-                    let gb = if b_req { Some(g.to_dtype(DType::F32)?.sum([0], false)?) } else { None };
+                    let gb = b_req.then(|| g.reduce_sum_as([0], false, DType::F32)).transpose()?;
                     Ok(vec![gy, gb])
                 })?;
             } else {

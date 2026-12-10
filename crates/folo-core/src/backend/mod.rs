@@ -83,6 +83,7 @@ pub trait Backend: Send + Sync + 'static {
         "Gradient of [`Backend::swiglu`]; returns `(dgate, dup)` according to `(need_gate, need_up)`." fn swiglu_backward(&self, gate: View<'_>, up: View<'_>, grad: View<'_>, need_gate: bool, need_up: bool) -> Result<(Option<Storage>, Option<Storage>)>;
         "Fused SwiGLU over packed `[..., 2*H]` (`silu(x[..., :H]) * x[..., H:] -> [..., H]`)." fn swiglu_split(&self, gate_up: View<'_>) -> Result<Storage>;
         "Gradient of [`Backend::swiglu_split`]; returns `dgate_up [..., 2*H]`." fn swiglu_split_backward(&self, gate_up: View<'_>, grad: View<'_>) -> Result<Storage>;
+        "Fused 2-D spatial rotary positional embedding over `[B, H, h * w, 4 * q]` (`cos_h`/`sin_h` `[h, q]`, `cos_w`/`sin_w` `[w, q]`; `inverse` rotates by `-sin`)." fn rope2d(&self, x: View<'_>, cos_h: View<'_>, sin_h: View<'_>, cos_w: View<'_>, sin_w: View<'_>, inverse: bool) -> Result<Storage>;
         "Batched matrix product `[B.., m, k] @ [B.., k, n] -> [B.., m, n]` (already broadcast)." fn matmul(&self, a: View<'_>, b: View<'_>) -> Result<Storage>;
         "2-D convolution of NCHW `x` with OIHW `w` and optional `[O]` `bias`." fn conv2d(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams) -> Result<Storage>;
         "Input gradient of conv2d for `input_shape`." fn conv2d_backward_input(&self, grad: View<'_>, w: View<'_>, input_shape: &Shape, p: &Conv2dParams) -> Result<Storage>;
@@ -120,6 +121,59 @@ pub trait Backend: Send + Sync + 'static {
         "Decode per-level box logits at candidate slots into `U32 [B, 2 + 7*sum(cap)]`." fn detect_decode_sites(&self, levels: &[SiteLevel<'_>], reg_max: usize) -> Result<Storage>;
         "Deterministic Philox-4x32-10 uniform samples in `[lo, hi)` of `dtype` on `device`." fn rand_uniform_philox(&self, device: Device, dtype: DType, len: usize, lo: f32, hi: f32, key: u64, offset: u64) -> Result<Storage>;
         "Deterministic Philox-4x32-10 normal samples `(mean, std)` of `dtype` on `device`." fn rand_normal_philox(&self, device: Device, dtype: DType, len: usize, mean: f32, std: f32, key: u64, offset: u64) -> Result<Storage>;
+    }
+
+    /// [`Backend::reduce`] storing the result as `out` (accumulating `F16` inputs in `F32` without
+    /// materializing a full `F32` copy); defaults to widening before reducing for `F16 -> F32`, or
+    /// reducing then casting. For `ArgMax` / `ArgMin`, `out` must be `I64`.
+    fn reduce_as(&self, op: ReduceOp, x: View<'_>, dim: usize, out: DType) -> Result<Storage> {
+        if matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin) {
+            if out != DType::I64 {
+                return Err(Error::DTypeMismatch { op: "reduce_as", expected: DType::I64, got: out });
+            }
+            return self.reduce(op, x, dim);
+        }
+        if x.storage.dtype() == out && (out != DType::F16 || self.computes_f16()) {
+            return self.reduce(op, x, dim);
+        }
+        let s = if x.storage.dtype() == DType::F16 && (out == DType::F32 || !self.computes_f16()) {
+            let wide = self.cast(x, DType::F32)?;
+            self.reduce(op, View::new(&wide, &Layout::contiguous(x.shape().clone())), dim)?
+        } else {
+            self.reduce(op, x, dim)?
+        };
+        if s.dtype() == out {
+            Ok(s)
+        } else {
+            let out_shape = x.shape().with_dim(dim, 1);
+            self.cast(View::new(&s, &Layout::contiguous(out_shape)), out)
+        }
+    }
+
+    /// Scaled [`Backend::matmul`] `alpha * (a @ b)` storing the result as `out` (`F16 x F16 -> F32`
+    /// accumulates in `F32` directly without casting operands); defaults to `matmul`, scaling, then casting.
+    fn matmul_as(&self, a: View<'_>, b: View<'_>, alpha: f32, out: DType) -> Result<Storage> {
+        let r = a.layout.rank();
+        let mut out_dims: crate::shape::DimVec = a.layout.dims()[..r - 2].iter().copied().collect();
+        out_dims.extend([a.layout.dims()[r - 2], b.layout.dims()[r - 1]]);
+        let out_shape = Shape::from(out_dims);
+        let mut s = if a.storage.dtype() == DType::F16 && (out == DType::F32 || !self.computes_f16()) {
+            let a32 = self.cast(a, DType::F32)?;
+            let b32 = self.cast(b, DType::F32)?;
+            self.matmul(
+                View::new(&a32, &Layout::contiguous(a.shape().clone())),
+                View::new(&b32, &Layout::contiguous(b.shape().clone())),
+            )?
+        } else {
+            self.matmul(a, b)?
+        };
+        if alpha != 1.0 && out_shape.numel() > 0 {
+            let l = Layout::contiguous(out_shape.clone());
+            let sc = self.full(s.device(), s.dtype(), 1, alpha as f64)?;
+            let sl = Layout::new(out_shape.clone(), crate::shape::DimVec::from_elem(0, out_shape.rank()), 0);
+            s = self.binary(BinaryOp::Mul, View::new(&s, &l), View::new(&sc, &sl))?;
+        }
+        if s.dtype() == out { Ok(s) } else { self.cast(View::new(&s, &Layout::contiguous(out_shape)), out) }
     }
 
     /// [`Backend::conv2d_backward_weight`] stored as `out`; defaults to computing then casting.

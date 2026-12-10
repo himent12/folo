@@ -522,18 +522,34 @@ pub fn reduce_split(
     inner: usize,
     dtype: DType,
 ) -> Result<()> {
+    reduce_split_as(ctx, op, (x, dtype), (y, dtype), outer, r, inner)
+}
+
+/// [`reduce_as`] (sum / mean / max / min) that splits a long reduction over few outputs into two passes using
+/// ceiling-division chunks so the GPU fills up for any `r` (pass 1 accumulates into `F32` partials, pass 2
+/// finishes in `F32` and stores as `ydt`).
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_split_as(
+    ctx: &GpuContext,
+    op: ReduceOp,
+    (x, xdt): (&wgpu::Buffer, DType),
+    (y, ydt): (&wgpu::Buffer, DType),
+    outer: usize,
+    r: usize,
+    inner: usize,
+) -> Result<()> {
     let (splits, chunk) = split_plan(outer, r, inner);
     if splits <= 1 {
-        return reduce_as(ctx, op, (x, dtype), (y, dtype), outer, r, inner);
+        return reduce_as(ctx, op, (x, xdt), (y, ydt), outer, r, inner);
     }
-    check_buf(x, prod(&[outer, r, inner])?, dtype, "reduce input")?;
-    check_buf(y, prod(&[outer, inner])?, dtype, "reduce output")?;
+    check_buf(x, prod(&[outer, r, inner])?, xdt, "reduce input")?;
+    check_buf(y, prod(&[outer, inner])?, ydt, "reduce output")?;
     let tmp = ctx.alloc(DType::F32.bytes(prod(&[outer, splits, inner])?))?;
     let pass_op = if op == ReduceOp::Mean { ReduceOp::Sum } else { op };
     reduce_dispatch(
         ctx,
         pass_op,
-        (x, dtype),
+        (x, xdt),
         (tmp.raw(), DType::F32),
         outer,
         r,
@@ -542,7 +558,7 @@ pub fn reduce_split(
         Some((splits, chunk)),
     )?;
     let scale = if op == ReduceOp::Mean { 1.0 / r as f32 } else { 1.0 };
-    reduce_dispatch(ctx, pass_op, (tmp.raw(), DType::F32), (y, dtype), outer, splits, inner, scale, None)
+    reduce_dispatch(ctx, pass_op, (tmp.raw(), DType::F32), (y, ydt), outer, splits, inner, scale, None)
 }
 
 /// Softmax (or log-softmax) over the middle axis of dense `[outer, d, inner]` of `dtype` (f32 or f16, f32
