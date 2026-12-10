@@ -19,7 +19,7 @@ use folo_world::WorldModel;
 
 use crate::model::{FoloOmniModel, LatentOmniModel};
 
-pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep};
+pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
 pub use rollout::{OmniRolloutEngine, OmniRolloutState, OmniRolloutStep};
 pub use sampler::{OmniSampleOutput, sample_next_frame_omni};
 pub use temporal_detect::{AnticipatedStep, TemporalDetectEngine, TemporalDetectOutput};

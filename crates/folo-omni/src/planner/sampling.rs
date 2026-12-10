@@ -12,10 +12,9 @@ use crate::error::Result;
 use crate::rl::OmniActorCritic;
 
 use super::OmniPlannerConfig;
+use super::mixed::{RootPolicyCache, evaluate_mixed_omni_trajectories};
 use super::objectives::ObjectAwareBranchScorer;
-use super::scoring::{
-    PolicyRolloutOutput, checked_f64_to_f32, evaluate_omni_trajectories, rollout_policy_trajectories,
-};
+use super::scoring::{PolicyRolloutOutput, checked_f64_to_f32, evaluate_omni_trajectories};
 
 #[derive(Debug, Clone)]
 pub(crate) enum OmniWarmStart {
@@ -169,8 +168,8 @@ fn policy_proposal_count(num_samples: usize, fraction: f32, iter: usize, has_pol
     }
 }
 
-/// Evaluate `n_policy` actor-guided proposals plus `exp_sequences` exploratory trajectories,
-/// merging both into a unified `N`-candidate pool.
+/// Evaluate `n_policy` actor-guided proposals plus `exp_sequences` exploratory trajectories in a
+/// single unified `engine.batch_size()` GPU rollout pass, reusing `root_cache` at `h = 0`.
 #[allow(clippy::too_many_arguments)]
 fn eval_mixed_candidates<M: OmniModel>(
     engine: &mut BatchedOmniRolloutEngine<M>,
@@ -180,56 +179,43 @@ fn eval_mixed_candidates<M: OmniModel>(
     scorer: &ObjectAwareBranchScorer,
     value_head: Option<&WorldValueHead>,
     actor_critic: Option<&OmniActorCritic>,
+    root_cache: Option<&RootPolicyCache>,
     n_policy: usize,
     exp_sequences: Vec<Vec<Action>>,
     rng: &mut Rng,
     iter_tag: u64,
 ) -> Result<PolicyRolloutOutput> {
-    let total = n_policy + exp_sequences.len();
-    let mut sequences = Vec::with_capacity(total);
-    let mut returns = Vec::with_capacity(total);
-    let mut survivals = Vec::with_capacity(total);
-    let mut imagined_steps = 0usize;
+    evaluate_mixed_omni_trajectories(
+        engine,
+        root_state,
+        action_space,
+        config,
+        scorer,
+        value_head,
+        actor_critic,
+        root_cache,
+        n_policy,
+        exp_sequences,
+        rng,
+        iter_tag,
+    )
+}
 
-    if n_policy > 0
-        && let Some(ac) = actor_critic
+fn build_root_policy_cache<M: OmniModel>(
+    engine: &BatchedOmniRolloutEngine<M>,
+    root_state: &BatchedOmniState,
+    action_space: &ActionSpace,
+    config: &OmniPlannerConfig,
+    actor_critic: Option<&OmniActorCritic>,
+) -> Result<Option<RootPolicyCache>> {
+    if let Some(ac) = actor_critic
+        && config.policy_prior_fraction > 0.0
+        && root_state.broadcast_root
     {
-        let pol = rollout_policy_trajectories(
-            engine,
-            root_state,
-            action_space,
-            config,
-            scorer,
-            value_head,
-            ac,
-            n_policy,
-            rng,
-            iter_tag,
-        )?;
-        imagined_steps = imagined_steps.saturating_add(pol.imagined_steps);
-        sequences.extend(pol.sequences);
-        returns.extend(pol.returns);
-        survivals.extend(pol.survivals);
+        Ok(Some(RootPolicyCache::build(engine, root_state, action_space, ac)?))
+    } else {
+        Ok(None)
     }
-
-    if !exp_sequences.is_empty() {
-        let eval = evaluate_omni_trajectories(
-            engine,
-            root_state,
-            &exp_sequences,
-            config,
-            scorer,
-            value_head,
-            actor_critic,
-            iter_tag,
-        )?;
-        imagined_steps = imagined_steps.saturating_add(eval.imagined_steps);
-        sequences.extend(exp_sequences);
-        returns.extend(eval.returns);
-        survivals.extend(eval.survivals);
-    }
-
-    Ok(PolicyRolloutOutput { sequences, returns, survivals, imagined_steps })
 }
 
 /// Cross-Entropy Method (CEM) for discrete categorical or bounded continuous action spaces,
@@ -312,6 +298,8 @@ fn plan_cem_discrete<M: OmniModel>(
         _ => vec![vec![uniform; num_actions]; horizon],
     };
 
+    let root_cache = build_root_policy_cache(engine, root_state, action_space, config, actor_critic)?;
+
     let mut best_return = f64::NEG_INFINITY;
     let mut best_survival = 1.0f64;
     let mut best_seq: Vec<Action> = Vec::new();
@@ -342,6 +330,7 @@ fn plan_cem_discrete<M: OmniModel>(
                 scorer,
                 value_head,
                 actor_critic,
+                root_cache.as_ref(),
                 n_pol,
                 exp_sequences,
                 rng,
@@ -422,6 +411,8 @@ fn plan_cem_continuous<M: OmniModel>(
     };
     let mut stds: Vec<Vec<f32>> = vec![vec![pcfg.init_std; dim]; horizon];
 
+    let root_cache = build_root_policy_cache(engine, root_state, action_space, config, actor_critic)?;
+
     let mut best_return = f64::NEG_INFINITY;
     let mut best_survival = 1.0f64;
     let mut best_seq: Vec<Action> = Vec::new();
@@ -458,6 +449,7 @@ fn plan_cem_continuous<M: OmniModel>(
                 scorer,
                 value_head,
                 actor_critic,
+                root_cache.as_ref(),
                 n_pol,
                 exp_sequences,
                 rng,
@@ -600,6 +592,8 @@ fn plan_mppi_discrete<M: OmniModel>(
         _ => vec![vec![uniform; num_actions]; horizon],
     };
 
+    let root_cache = build_root_policy_cache(engine, root_state, action_space, config, actor_critic)?;
+
     let mut best_return = f64::NEG_INFINITY;
     let mut best_survival = 1.0f64;
     let mut best_seq: Vec<Action> = Vec::new();
@@ -633,6 +627,7 @@ fn plan_mppi_discrete<M: OmniModel>(
                 scorer,
                 value_head,
                 actor_critic,
+                root_cache.as_ref(),
                 n_pol,
                 exp_sequences,
                 rng,
@@ -740,6 +735,8 @@ fn plan_mppi_continuous<M: OmniModel>(
         _ => (0..horizon).map(|_| (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect()).collect(),
     };
 
+    let root_cache = build_root_policy_cache(engine, root_state, action_space, config, actor_critic)?;
+
     let mut best_return = f64::NEG_INFINITY;
     let mut best_survival = 1.0f64;
     let mut best_seq: Vec<Action> = Vec::new();
@@ -780,6 +777,7 @@ fn plan_mppi_continuous<M: OmniModel>(
                 scorer,
                 value_head,
                 actor_critic,
+                root_cache.as_ref(),
                 n_pol,
                 exp_sequences,
                 rng,

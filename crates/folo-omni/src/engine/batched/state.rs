@@ -8,13 +8,128 @@ use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::{neg_one_tensor_to_image, symexp_f32};
 
 use crate::error::{OmniError, Result};
-use crate::model::FuturePyramid;
 use crate::model::fast_infer::host_tensor_to_f32_vec;
+use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::super::helpers::{
-    PrevN3Tag, check_wasm_gpu_readback, done_and_alive_probs_f64, ensure_tight_dense, neg_one_to_u8,
+    PrevN3Tag, check_wasm_gpu_readback, done_and_alive_probs_f64, ensure_tight_dense,
+    future_pyramid_weights_sig, neg_one_to_u8,
 };
 use super::super::rollout::OmniRolloutState;
+
+/// Vision → World perception prior strategy for multi-step imagination inside
+/// [`super::BatchedOmniRolloutEngine`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BatchedPriorMode {
+    /// Run `OmniPerceptionEncoder + OmniNeck` on imagined frames at every step (100% bit-exact
+    /// backward-compatible default).
+    #[default]
+    FullEncode,
+    /// On imagination steps `h >= 1` (after step 0 encodes the real root frame), build
+    /// [`crate::OmniPerceptionContext`] directly from the preceding step's V-JEPA-aligned
+    /// [`FuturePyramid`] (`state.last_future`) inside a dedicated cached [`folo_gpu::ForwardPlans`]
+    /// slot — skipping `OmniPerceptionEncoder` and `OmniNeck` completely.
+    ///
+    /// Falls back cleanly to [`Self::FullEncode`] on step 0, when `state.last_future` is absent or
+    /// invalidated, or when `neck_c5 != enc_c5`.
+    FuturePyramidReuse,
+}
+
+/// Tamper-proof provenance tag authenticating [`BatchedOmniState::last_future`] against the
+/// originating engine, unmodified `context`, all three [`FuturePyramid`] tensors (`f3`, `f4`,
+/// `f5`) by `(TensorId, storage_version)`, and live world/perception weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FuturePyramidTag {
+    pub(crate) engine_id: u64,
+    pub(crate) context_id: TensorId,
+    pub(crate) context_version: u64,
+    pub(crate) f3: (TensorId, u64),
+    pub(crate) f4: (TensorId, u64),
+    pub(crate) f5: (TensorId, u64),
+    pub(crate) weights_sig: u64,
+}
+
+impl FuturePyramidTag {
+    /// Mint a [`FuturePyramidTag`] binding `future` to `(engine_id, context, omni)`.
+    pub(crate) fn new(
+        engine_id: u64,
+        context: &Tensor,
+        future: &FuturePyramid,
+        omni: &FoloOmniModel,
+    ) -> Self {
+        Self {
+            engine_id,
+            context_id: context.id(),
+            context_version: context.storage_version(),
+            f3: (future.f3.id(), future.f3.storage_version()),
+            f4: (future.f4.id(), future.f4.storage_version()),
+            f5: (future.f5.id(), future.f5.storage_version()),
+            weights_sig: future_pyramid_weights_sig(omni),
+        }
+    }
+
+    /// Validate `self` against `(context, future, omni)` (for read-only planner extractors that do
+    /// not hold `engine_id`).
+    pub(crate) fn matches_tensors_and_weights(
+        &self,
+        context: &Tensor,
+        future: &FuturePyramid,
+        omni: &FoloOmniModel,
+    ) -> bool {
+        self.context_id == context.id()
+            && self.context_version == context.storage_version()
+            && self.f3 == (future.f3.id(), future.f3.storage_version())
+            && self.f4 == (future.f4.id(), future.f4.storage_version())
+            && self.f5 == (future.f5.id(), future.f5.storage_version())
+            && self.weights_sig == future_pyramid_weights_sig(omni)
+    }
+}
+
+/// Tamper-proof provenance tag authenticating [`BatchedOmniState::prev_future_f3`] (approximate
+/// P3 neck feature carried across consecutive [`BatchedPriorMode::FuturePyramidReuse`] steps,
+/// strictly separated from exact encoder+neck [`BatchedOmniState::prev_n3`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrevFutureF3Tag {
+    pub(crate) engine_id: u64,
+    pub(crate) context_id: TensorId,
+    pub(crate) context_version: u64,
+    pub(crate) f3_id: TensorId,
+    pub(crate) f3_version: u64,
+    pub(crate) weights_sig: u64,
+}
+
+impl PrevFutureF3Tag {
+    /// Mint a [`PrevFutureF3Tag`] binding `prev_future_f3` to `(engine_id, context, omni)`.
+    pub(crate) fn new(
+        engine_id: u64,
+        context: &Tensor,
+        prev_future_f3: &Tensor,
+        omni: &FoloOmniModel,
+    ) -> Self {
+        Self {
+            engine_id,
+            context_id: context.id(),
+            context_version: context.storage_version(),
+            f3_id: prev_future_f3.id(),
+            f3_version: prev_future_f3.storage_version(),
+            weights_sig: future_pyramid_weights_sig(omni),
+        }
+    }
+
+    /// Validate `self` against `(context, prev_future_f3, omni)` (for read-only planner extractors).
+    pub(crate) fn matches_tensors_and_weights(
+        &self,
+        context: &Tensor,
+        prev_future_f3: &Tensor,
+        omni: &FoloOmniModel,
+    ) -> bool {
+        self.context_id == context.id()
+            && self.context_version == context.storage_version()
+            && self.f3_id == prev_future_f3.id()
+            && self.f3_version == prev_future_f3.storage_version()
+            && self.weights_sig == future_pyramid_weights_sig(omni)
+    }
+}
 
 /// Snapshot of a [`super::BatchedOmniRolloutEngine`]'s device-resident batched context ring,
 /// action history ring, optional recurrent spatial memory, latest batched [`FuturePyramid`],
@@ -31,10 +146,22 @@ pub struct BatchedOmniState {
     pub memory: Option<Tensor>,
     /// Optional device-resident batched [`FuturePyramid`] `[B, ...]`.
     pub last_future: Option<FuturePyramid>,
-    /// Optional cached P3 neck feature `n3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`).
+    /// Tamper-proof provenance tag authenticating `last_future.{f3, f4, f5}`, `context`,
+    /// `engine_id`, and live world/perception weights before reusing `last_future`.
+    pub(crate) last_future_tag: Option<FuturePyramidTag>,
+    /// Optional cached exact P3 neck feature `n3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`)
+    /// produced strictly by `OmniPerceptionEncoder + OmniNeck` (`FullEncode` or `reset_*`).
     pub(crate) prev_n3: Option<Tensor>,
-    /// Provenance tag validating that `prev_n3` matches this engine, `context`, and live weights.
+    /// Provenance tag validating that exact `prev_n3` matches this engine, `context`, and live
+    /// perception weights.
     pub(crate) prev_n3_tag: Option<PrevN3Tag>,
+    /// Optional cached approximate P3 feature `f3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`)
+    /// carried across [`BatchedPriorMode::FuturePyramidReuse`] steps, kept strictly separate from
+    /// exact [`Self::prev_n3`] so `FullEncode` and exact RL extraction never consume approximate `f3`.
+    pub(crate) prev_future_f3: Option<Tensor>,
+    /// Provenance tag validating `prev_future_f3` against this engine, `context`, tensor version,
+    /// and live world/perception weights.
+    pub(crate) prev_future_f3_tag: Option<PrevFutureF3Tag>,
     /// True immediately after a single-root broadcast reset (`reset_broadcast`,
     /// `reset_tensor_broadcast`, `reset_from_rollout_state`) so step 0 runs perception once at
     /// `B = 1` and tiles across `B` branches; cleared after stepping.

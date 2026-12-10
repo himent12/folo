@@ -11,6 +11,7 @@
 //!
 //! Compiles cleanly to `wasm32-unknown-unknown`.
 
+mod mixed;
 pub mod objectives;
 mod sampling;
 mod scoring;
@@ -26,7 +27,9 @@ use folo_world::{PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldActi
 use serde::{Deserialize, Serialize};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
-use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
+use crate::engine::{
+    BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
+};
 use crate::error::{OmniError, Result};
 use crate::rl::OmniActorCritic;
 
@@ -50,6 +53,10 @@ fn default_value_weight() -> f32 {
 
 fn default_policy_prior_fraction() -> f32 {
     0.25
+}
+
+fn prior_mode_for_config(config: &OmniPlannerConfig) -> BatchedPriorMode {
+    if config.fast_future_prior { BatchedPriorMode::FuturePyramidReuse } else { BatchedPriorMode::FullEncode }
 }
 
 fn default_policy_prior_weight() -> f32 {
@@ -87,6 +94,19 @@ pub struct OmniPlannerConfig {
     /// (`>= 0.0`, default `0.15`).
     #[serde(default = "default_policy_prior_weight")]
     pub policy_prior_weight: f32,
+    /// Opt-in fast multi-step imagination prior mode: switches [`BatchedOmniRolloutEngine`] to
+    /// [`BatchedPriorMode::FuturePyramidReuse`] on steps `h >= 1`, building Vision → World priors
+    /// directly from the preceding step's V-JEPA-aligned [`crate::FuturePyramid`] without re-running
+    /// `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).
+    #[serde(default)]
+    pub fast_future_prior: bool,
+    /// Opt-in fast RL state feature extraction: when an [`OmniActorCritic`] is attached, extracts
+    /// Actor features at rollout steps `h >= 1` (Policy-Guided `Cem`/`Mppi`/`BeamSearch`) and
+    /// terminal critic features `V(s_H)` directly from [`crate::FuturePyramid`] via
+    /// [`crate::extract_rl_features_from_future`] instead of re-encoding imagined frames through
+    /// `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).
+    #[serde(default)]
+    pub fast_future_rl_features: bool,
 }
 
 impl Default for OmniPlannerConfig {
@@ -99,6 +119,8 @@ impl Default for OmniPlannerConfig {
             value_weight: default_value_weight(),
             policy_prior_fraction: default_policy_prior_fraction(),
             policy_prior_weight: default_policy_prior_weight(),
+            fast_future_prior: false,
+            fast_future_rl_features: false,
         }
     }
 }
@@ -136,6 +158,19 @@ impl OmniPlannerConfig {
     /// Set the `BeamSearch` policy prior bonus weight (`>= 0.0`).
     pub fn with_policy_prior_weight(mut self, weight: f32) -> Self {
         self.policy_prior_weight = weight;
+        self
+    }
+
+    /// Enable or disable [`BatchedPriorMode::FuturePyramidReuse`] during multi-step MPC imagination.
+    pub fn with_fast_future_prior(mut self, on: bool) -> Self {
+        self.fast_future_prior = on;
+        self
+    }
+
+    /// Enable or disable direct [`crate::FuturePyramid`] RL feature extraction for Policy-Guided
+    /// MPC rollouts (`h >= 1`) and terminal critic bootstrapping.
+    pub fn with_fast_future_rl_features(mut self, on: bool) -> Self {
+        self.fast_future_rl_features = on;
         self
     }
 
@@ -225,6 +260,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         let batch_size = Self::recommended_batch_size(&config.planner, &action_space)?;
         let mut engine = BatchedOmniRolloutEngine::new(model, sample_cfg, batch_size, config.planner.seed)?;
         engine.set_noise_mode(config.planner.noise_mode);
+        engine.set_prior_mode(prior_mode_for_config(&config));
         Ok(Self {
             engine,
             action_space,
@@ -248,6 +284,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         let mcfg = engine.omni_model().config();
         let scorer = config.validate(&action_space, &mcfg.class_names, mcfg.num_classes)?;
         engine.set_noise_mode(config.planner.noise_mode);
+        engine.set_prior_mode(prior_mode_for_config(&config));
         Ok(Self {
             engine,
             action_space,
@@ -360,6 +397,7 @@ impl<M: OmniModel> OmniPlanner<M> {
             || config.objectives != self.config.objectives
             || !config.planner.warm_start;
         self.engine.set_noise_mode(config.planner.noise_mode);
+        self.engine.set_prior_mode(prior_mode_for_config(&config));
         self.config = config;
         self.scorer = scorer;
         if reset_ws {
@@ -651,8 +689,10 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
         validate_actor_critic(engine, ac, config)?;
     }
     let prev_noise = engine.noise_mode();
+    let prev_prior_mode = engine.prior_mode();
     let prev_state = engine.fork_state();
     engine.set_noise_mode(config.planner.noise_mode);
+    engine.set_prior_mode(prior_mode_for_config(config));
     let res = (|| -> Result<PlanResult> {
         let rollout_seed = mix_seed(&[config.planner.seed, seed, 0x504C_414E]);
         engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
@@ -672,6 +712,7 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
         Ok(plan)
     })();
     engine.set_noise_mode(prev_noise);
+    engine.set_prior_mode(prev_prior_mode);
     let _ = engine.restore_state(&prev_state);
     res
 }
@@ -691,5 +732,111 @@ fn validate_action_space_matches_model(space: &ActionSpace, model_action: &World
         _ => Err(OmniError::Invalid(format!(
             "OmniPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_action:?}"
         ))),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use folo_api::OmniPlanObjective;
+    use folo_core::rng::Rng;
+    use folo_core::{Tensor, no_grad};
+    use folo_data::Image;
+    use folo_data::world::ActionSpace;
+    use folo_nn::Module;
+    use folo_world::{OdeSolver, PlannerConfig, SampleConfig, WorldActionConfig};
+
+    use super::{OmniPlannerConfig, plan_with_borrowed_engine};
+    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode};
+    use crate::model::FoloOmniModel;
+
+    fn make_img(phase: u8) -> Image {
+        let mut data = Vec::with_capacity(32 * 32 * 3);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                data.push(((x * 7 + phase as u32 * 19) & 0xFF) as u8);
+                data.push(((y * 11 + phase as u32 * 31) & 0xFF) as u8);
+                data.push((((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8);
+            }
+        }
+        Image { width: 32, height: 32, data }
+    }
+
+    #[test]
+    fn plan_with_borrowed_engine_forces_full_encode_when_fast_future_prior_is_false() {
+        let mut rng = Rng::seed(9021);
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true);
+        let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+        {
+            let _ng = no_grad();
+            for (name, p) in model.named_parameters() {
+                if name.contains("spatial_proj.")
+                    || name.contains("cond_fc2.")
+                    || name.contains("out_conv.")
+                    || name.contains("film.proj.")
+                    || name.contains("fuse_out.")
+                    || name.ends_with(".gamma")
+                {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
+                }
+            }
+        }
+        model.eval();
+
+        let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+        let frames = [make_img(2), make_img(11)];
+        let space = ActionSpace::Discrete { names: vec!["a".into(), "b".into(), "c".into(), "d".into()] };
+        let objectives = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+        let cfg_full =
+            OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), objectives.clone())
+                .with_fast_future_prior(false);
+        let cfg_fast = OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), objectives)
+            .with_fast_future_prior(true);
+
+        let mut eng_borrowed_fp =
+            BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 19)
+                .unwrap()
+                .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        let mut eng_clean_full =
+            BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 19).unwrap();
+        let mut eng_ref_fast = BatchedOmniRolloutEngine::new(model, sample_cfg, 4, 19)
+            .unwrap()
+            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+
+        let res_borrowed =
+            plan_with_borrowed_engine(&mut eng_borrowed_fp, &frames, &[], &space, &cfg_full, None, 5)
+                .unwrap();
+        let res_clean_full =
+            plan_with_borrowed_engine(&mut eng_clean_full, &frames, &[], &space, &cfg_full, None, 5).unwrap();
+        let res_ref_fast =
+            plan_with_borrowed_engine(&mut eng_ref_fast, &frames, &[], &space, &cfg_fast, None, 5).unwrap();
+
+        assert_eq!(
+            eng_borrowed_fp.prior_mode(),
+            BatchedPriorMode::FuturePyramidReuse,
+            "plan_with_borrowed_engine must restore caller's prior_mode on exit"
+        );
+        assert_eq!(res_borrowed.action_sequence, res_clean_full.action_sequence);
+        assert!(
+            (res_borrowed.expected_return - res_clean_full.expected_return).abs() < 1e-6,
+            "borrowed FuturePyramidReuse engine with fast_future_prior=false ({}) must match FullEncode ({})",
+            res_borrowed.expected_return,
+            res_clean_full.expected_return
+        );
+        assert!(
+            (res_ref_fast.expected_return - res_clean_full.expected_return).abs() > 1e-6,
+            "non-vacuity: fast_future_prior=true ({}) and false ({}) should differ on perturbed weights",
+            res_ref_fast.expected_return,
+            res_clean_full.expected_return
+        );
     }
 }

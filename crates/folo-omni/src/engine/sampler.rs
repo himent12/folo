@@ -325,8 +325,20 @@ pub(crate) fn sample_next_frame_omni_prepared<M: OmniModel + ?Sized>(
     )
 }
 
+/// Constant `[2 * B, ...]` tensors concatenated ONCE outside the ODE substep loop when
+/// `cfg.uses_cfg()` is active so every CFG substep runs a single `2 * B` dynamics forward pass
+/// without repeating `Tensor::cat` on static conditioning inputs.
+struct CfgPreparedInputs {
+    context_2b: Tensor,
+    tau_2b: Tensor,
+    action_2b: Tensor,
+    memory_2b: Option<Tensor>,
+    prior_spatial_2b: Option<Tensor>,
+    prior_cond_2b: Option<Tensor>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
+pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     model: &M,
     context: &Tensor,
     action: &Tensor,
@@ -345,13 +357,23 @@ fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     let device = z0.device();
     let dtype = z0.dtype();
     let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
-    let tau = Tensor::full_with([b], tau_val as f64, dtype, device)?;
-    let null_action = if cfg.uses_cfg() {
-        Some(make_null_action(&world_cfg.action, b, action, dtype, device)?)
+    let tau =
+        if cfg.uses_cfg() { None } else { Some(Tensor::full_with([b], tau_val as f64, dtype, device)?) };
+    let cfg_inputs = if cfg.uses_cfg() {
+        let context_2b = Tensor::cat(&[context.clone(), context.clone()], 0)?;
+        let tau_2b = Tensor::full_with([b * 2], tau_val as f64, dtype, device)?;
+        let action_2b = make_cfg_action_pair(&world_cfg.action, b, action, dtype, device)?;
+        let memory_2b = memory.map(|m| Tensor::cat(&[m.clone(), m.clone()], 0)).transpose()?;
+        let prior_spatial_2b =
+            prepared_prior.map(|p| Tensor::cat(&[p.spatial.clone(), p.spatial.clone()], 0)).transpose()?;
+        let prior_cond_2b =
+            prepared_prior.map(|p| Tensor::cat(&[p.cond.clone(), p.cond.clone()], 0)).transpose()?;
+        Some(CfgPreparedInputs { context_2b, tau_2b, action_2b, memory_2b, prior_spatial_2b, prior_cond_2b })
     } else {
         None
     };
 
+    let t_batch = if cfg_inputs.is_some() { b * 2 } else { b };
     let future_eval = select_future_pyramid_eval(cfg);
     let mut x = z0.clone();
     let mut last_reward = None;
@@ -364,7 +386,7 @@ fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
         let t0 = cfg.schedule.t_at(step, cfg.num_steps);
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         let dt = t1 - t0;
-        let t0_tensor = Tensor::full_with([b], t0 as f64, dtype, device)?;
+        let t0_tensor = Tensor::full_with([t_batch], t0 as f64, dtype, device)?;
         let emit_first = emit_future && future_eval == (step, EvalStage::First);
         let emit_second = emit_future && future_eval == (step, EvalStage::Second);
 
@@ -375,15 +397,17 @@ fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
                     &x,
                     context,
                     &t0_tensor,
-                    &tau,
+                    tau.as_ref(),
                     action,
-                    null_action.as_ref(),
                     memory,
                     prepared_prior,
+                    cfg_inputs.as_ref(),
+                    b,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
                     compute_reward_done && is_last_step,
+                    is_last_step,
                 )?;
                 let step_v = if dt == 1.0 { out.velocity } else { out.velocity.mul_scalar(dt)? };
                 x = x.add(&step_v)?;
@@ -402,35 +426,39 @@ fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
                     &x,
                     context,
                     &t0_tensor,
-                    &tau,
+                    tau.as_ref(),
                     action,
-                    null_action.as_ref(),
                     memory,
                     prepared_prior,
+                    cfg_inputs.as_ref(),
+                    b,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
+                    false,
                     false,
                 )?;
                 if out1.future_pyramid.is_some() {
                     last_future = out1.future_pyramid;
                 }
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
-                let t_mid = Tensor::full_with([b], (0.5 * (t0 + t1)) as f64, dtype, device)?;
+                let t_mid = Tensor::full_with([t_batch], (0.5 * (t0 + t1)) as f64, dtype, device)?;
                 let out2 = eval_velocity_omni(
                     omni,
                     &x_mid,
                     context,
                     &t_mid,
-                    &tau,
+                    tau.as_ref(),
                     action,
-                    null_action.as_ref(),
                     memory,
                     prepared_prior,
+                    cfg_inputs.as_ref(),
+                    b,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_second,
                     compute_reward_done && is_last_step,
+                    is_last_step,
                 )?;
                 let step_v = if dt == 1.0 { out2.velocity } else { out2.velocity.mul_scalar(dt)? };
                 x = x.add(&step_v)?;
@@ -449,15 +477,17 @@ fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
                     &x,
                     context,
                     &t0_tensor,
-                    &tau,
+                    tau.as_ref(),
                     action,
-                    null_action.as_ref(),
                     memory,
                     prepared_prior,
+                    cfg_inputs.as_ref(),
+                    b,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
                     compute_reward_done && is_last_step,
+                    is_last_step,
                 )?;
                 if out1.future_pyramid.is_some() {
                     last_future = out1.future_pyramid;
@@ -465,19 +495,21 @@ fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
                 let x_pred =
                     if dt == 1.0 { x.add(&out1.velocity)? } else { x.add(&out1.velocity.mul_scalar(dt)?)? };
                 if !is_last_step {
-                    let t1_tensor = Tensor::full_with([b], t1 as f64, dtype, device)?;
+                    let t1_tensor = Tensor::full_with([t_batch], t1 as f64, dtype, device)?;
                     let out2 = eval_velocity_omni(
                         omni,
                         &x_pred,
                         context,
                         &t1_tensor,
-                        &tau,
+                        tau.as_ref(),
                         action,
-                        null_action.as_ref(),
                         memory,
                         prepared_prior,
+                        cfg_inputs.as_ref(),
+                        b,
                         cfg.cfg_scale,
                         cfg.cfg_rescale,
+                        false,
                         false,
                         false,
                     )?;
@@ -512,55 +544,63 @@ fn eval_velocity_omni(
     x: &Tensor,
     context: &Tensor,
     t: &Tensor,
-    tau: &Tensor,
+    tau: Option<&Tensor>,
     action: &Tensor,
-    null_action: Option<&Tensor>,
     memory: Option<&Tensor>,
     prepared_prior: Option<&PreparedObjectPrior>,
+    cfg_inputs: Option<&CfgPreparedInputs>,
+    cond_batch: usize,
     cfg_scale: f32,
     cfg_rescale: f32,
     emit_future: bool,
     compute_reward_done: bool,
+    return_memory: bool,
 ) -> Result<OmniVelocityOutput> {
-    let mut cond = omni.predict_velocity_omni_prepared(
-        x,
-        context,
-        t,
-        tau,
-        action,
-        memory,
-        prepared_prior,
-        emit_future,
-        compute_reward_done,
-    )?;
-    let Some(null_act) = null_action else {
+    let Some(cfg_in) = cfg_inputs else {
+        let mut cond = omni.predict_velocity_omni_prepared(
+            x,
+            context,
+            t,
+            tau.expect("tau tensor when CFG is disabled"),
+            action,
+            memory,
+            prepared_prior,
+            emit_future,
+            compute_reward_done,
+        )?;
         if cond.velocity.dtype() != x.dtype() {
             cond.velocity = cond.velocity.to_dtype(x.dtype())?;
         }
         return Ok(cond);
     };
-    let uncond = omni.predict_velocity_omni_prepared(
-        x,
-        context,
+
+    // Single 2*B batched CFG dynamics forward (`[cond; uncond]`), running `future_adapter` and
+    // `OmniRewardDoneHead` ONLY on the leading `B` conditioned slice.
+    let x_2b = Tensor::cat(&[x.clone(), x.clone()], 0)?;
+    let grounding = prepared_prior.and_then(|p| p.grounding.as_ref());
+    let batched = omni.predict_velocity_omni_cfg_batched(
+        &x_2b,
+        &cfg_in.context_2b,
         t,
-        tau,
-        null_act,
-        memory,
-        prepared_prior,
-        false,
-        false,
+        &cfg_in.tau_2b,
+        &cfg_in.action_2b,
+        cfg_in.memory_2b.as_ref(),
+        cfg_in.prior_spatial_2b.as_ref(),
+        cfg_in.prior_cond_2b.as_ref(),
+        grounding,
+        cond_batch,
+        emit_future,
+        compute_reward_done,
+        return_memory,
     )?;
+    let cond_vel = batched.velocity.narrow(0, 0, cond_batch)?;
+    let uncond_vel = batched.velocity.narrow(0, cond_batch, cond_batch)?;
+
     let velocity = if cfg_rescale > 0.0 {
-        let cond_f32 = if cond.velocity.dtype() == DType::F32 {
-            cond.velocity
-        } else {
-            cond.velocity.to_dtype(DType::F32)?
-        };
-        let uncond_f32 = if uncond.velocity.dtype() == DType::F32 {
-            uncond.velocity
-        } else {
-            uncond.velocity.to_dtype(DType::F32)?
-        };
+        let cond_f32 =
+            if cond_vel.dtype() == DType::F32 { cond_vel } else { cond_vel.to_dtype(DType::F32)? };
+        let uncond_f32 =
+            if uncond_vel.dtype() == DType::F32 { uncond_vel } else { uncond_vel.to_dtype(DType::F32)? };
         let guided_f32 = uncond_f32.add(&cond_f32.sub(&uncond_f32)?.mul_scalar(cfg_scale)?)?;
         let anchor_cond = cond_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
         let anchor_cfg = guided_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
@@ -581,28 +621,24 @@ fn eval_velocity_omni(
         };
         if blended.dtype() == x.dtype() { blended } else { blended.to_dtype(x.dtype())? }
     } else {
-        let cond_v = if cond.velocity.dtype() == x.dtype() {
-            cond.velocity
-        } else {
-            cond.velocity.to_dtype(x.dtype())?
-        };
-        let uncond_v = if uncond.velocity.dtype() == x.dtype() {
-            uncond.velocity
-        } else {
-            uncond.velocity.to_dtype(x.dtype())?
-        };
+        let cond_v = if cond_vel.dtype() == x.dtype() { cond_vel } else { cond_vel.to_dtype(x.dtype())? };
+        let uncond_v =
+            if uncond_vel.dtype() == x.dtype() { uncond_vel } else { uncond_vel.to_dtype(x.dtype())? };
         uncond_v.add(&cond_v.sub(&uncond_v)?.mul_scalar(cfg_scale)?)?
     };
     Ok(OmniVelocityOutput {
         velocity,
-        reward: cond.reward,
-        done_logits: cond.done_logits,
-        memory_out: cond.memory_out,
-        future_pyramid: cond.future_pyramid,
+        reward: batched.reward,
+        done_logits: batched.done_logits,
+        memory_out: batched.memory_out,
+        future_pyramid: batched.future_pyramid,
     })
 }
 
-fn make_null_action(
+/// Concatenate `[action; null_action]` along batch axis `0` for `2 * B` batched CFG, normalizing
+/// continuous `[B, dim]` / `[B, L, dim]` actions with a `1.0` conditioning flag column so they
+/// match the `dim + 1` null-action layout expected by `CondEmbed`.
+fn make_cfg_action_pair(
     cfg: &WorldActionConfig,
     batch: usize,
     action: &Tensor,
@@ -610,28 +646,54 @@ fn make_null_action(
     device: Device,
 ) -> Result<Tensor> {
     match *cfg {
-        WorldActionConfig::Discrete { num_actions } => match action.dims() {
-            [b] if *b == batch => Ok(Tensor::full_with([batch], num_actions as f64, DType::U32, device)?),
-            [b, l] if *b == batch => {
-                Ok(Tensor::full_with([batch, *l], num_actions as f64, DType::U32, device)?)
+        WorldActionConfig::Discrete { num_actions } => {
+            let act_dt = action.dtype();
+            if !matches!(act_dt, DType::U32 | DType::I64) {
+                return Err(OmniError::Invalid(format!(
+                    "sample_next_frame_omni: discrete action must have dtype U32 or I64, got {act_dt}"
+                )));
             }
-            dims => Err(OmniError::Invalid(format!(
-                "sample_next_frame_omni: discrete action must have shape [{batch}] or [{batch}, L], got {dims:?}"
-            ))),
-        },
-        WorldActionConfig::Continuous { dim } => match action.dims() {
-            [b, d] if *b == batch && (*d == dim || *d == dim + 1) => {
-                Ok(Tensor::zeros_with([batch, dim + 1], dtype, device)?)
+            let null_act = match action.dims() {
+                [b] if *b == batch => Tensor::full_with([batch], num_actions as f64, act_dt, device)?,
+                [b, l] if *b == batch => Tensor::full_with([batch, *l], num_actions as f64, act_dt, device)?,
+                dims => {
+                    return Err(OmniError::Invalid(format!(
+                        "sample_next_frame_omni: discrete action must have shape [{batch}] or [{batch}, L], got {dims:?}"
+                    )));
+                }
+            };
+            Ok(Tensor::cat(&[action.clone(), null_act], 0)?)
+        }
+        WorldActionConfig::Continuous { dim } => {
+            let act_cast = if action.dtype() == dtype { action.clone() } else { action.to_dtype(dtype)? };
+            match *act_cast.dims() {
+                [b, d] if b == batch && d == dim => {
+                    let flag = Tensor::full_with([batch, 1], 1.0, dtype, device)?;
+                    let cond_act = Tensor::cat(&[act_cast, flag], 1)?;
+                    let null_act = Tensor::zeros_with([batch, dim + 1], dtype, device)?;
+                    Ok(Tensor::cat(&[cond_act, null_act], 0)?)
+                }
+                [b, d] if b == batch && d == dim + 1 => {
+                    let null_act = Tensor::zeros_with([batch, dim + 1], dtype, device)?;
+                    Ok(Tensor::cat(&[act_cast, null_act], 0)?)
+                }
+                [b, l, d] if b == batch && d == dim => {
+                    let flag = Tensor::full_with([batch, l, 1], 1.0, dtype, device)?;
+                    let cond_act = Tensor::cat(&[act_cast, flag], 2)?;
+                    let null_act = Tensor::zeros_with([batch, l, dim + 1], dtype, device)?;
+                    Ok(Tensor::cat(&[cond_act, null_act], 0)?)
+                }
+                [b, l, d] if b == batch && d == dim + 1 => {
+                    let null_act = Tensor::zeros_with([batch, l, dim + 1], dtype, device)?;
+                    Ok(Tensor::cat(&[act_cast, null_act], 0)?)
+                }
+                ref dims => Err(OmniError::Invalid(format!(
+                    "sample_next_frame_omni: continuous action must have shape [{batch}, {dim}|{}] or [{batch}, L, {dim}|{}], got {dims:?}",
+                    dim + 1,
+                    dim + 1
+                ))),
             }
-            [b, l, d] if *b == batch && (*d == dim || *d == dim + 1) => {
-                Ok(Tensor::zeros_with([batch, *l, dim + 1], dtype, device)?)
-            }
-            dims => Err(OmniError::Invalid(format!(
-                "sample_next_frame_omni: continuous action must have shape [{batch}, {dim}|{}] or [{batch}, L, {dim}|{}], got {dims:?}",
-                dim + 1,
-                dim + 1
-            ))),
-        },
+        }
     }
 }
 

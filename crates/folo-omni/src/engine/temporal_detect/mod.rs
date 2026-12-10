@@ -30,7 +30,7 @@ use super::helpers::{
     ensure_tight_dense, future_pyramid_pixel_hw, make_prepared_prior_tag,
 };
 use super::rollout::{OmniRolloutEngine, OmniRolloutState};
-use super::sampler::sample_next_frame_omni_prepared;
+use super::sampler::sample_next_frame_omni_prepared_opts;
 
 /// Whether the 1-step velocity-skipping prior shortcut (`predict_prior_and_reward_only`) matches
 /// [`sample_next_frame_omni_prepared`] bit-for-bit: only when `num_steps == 1`, CFG is disabled,
@@ -96,6 +96,7 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) iou_alpha: f32,
     pub(super) use_predictive_fusion: bool,
     pub(super) emit_anticipated: bool,
+    pub(super) emit_reward_done: bool,
     pub(super) detect_plans: ForwardPlans,
     pub(super) plans_enabled: AtomicBool,
     pub(super) slot_masks: HashMap<(gpu_plan::TemporalPlanKey, usize, usize), u16>,
@@ -139,6 +140,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             iou_alpha,
             use_predictive_fusion: true,
             emit_anticipated: true,
+            emit_reward_done: true,
             detect_plans: ForwardPlans::new(),
             plans_enabled: AtomicBool::new(true),
             slot_masks: HashMap::new(),
@@ -241,6 +243,29 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self
     }
 
+    /// Whether reward and termination probability (`reward`, `done_prob`) are computed during
+    /// speculative next-frame anticipation on [`Self::reset`] and [`Self::detect_next`]
+    /// (default `true`).
+    pub fn emit_reward_done(&self) -> bool {
+        self.emit_reward_done
+    }
+
+    /// Toggle reward/done head evaluation during streaming detection.
+    ///
+    /// When `false` (and `emit_anticipated == true`), 1-step Euler/Heun prior prediction skips
+    /// the entire 4-level UNet upsampling decoder and [`crate::OmniRewardDoneHead`], producing
+    /// bit-identical `detections`, `anticipated_detections`, and recurrent memory while setting
+    /// `reward = None` and `done_prob = None`.
+    pub fn set_emit_reward_done(&mut self, on: bool) {
+        self.emit_reward_done = on;
+    }
+
+    /// Builder-style toggle for `emit_reward_done`.
+    pub fn with_emit_reward_done(mut self, on: bool) -> Self {
+        self.emit_reward_done = on;
+        self
+    }
+
     /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` and `anticipate` (enabled by default).
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
@@ -319,7 +344,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     delta_n3,
                     scene_vec,
                 };
-                omni.prepare_object_prior(&ctx, omni.dynamics.has_reward_done())?
+                omni.prepare_object_prior(
+                    &ctx,
+                    self.emit_anticipated && self.emit_reward_done && omni.dynamics.has_reward_done(),
+                )?
             } else {
                 None
             };
@@ -549,7 +577,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     delta_n3,
                     scene_vec,
                 };
-                omni.prepare_object_prior(&ctx, self.emit_anticipated && omni.dynamics.has_reward_done())?
+                omni.prepare_object_prior(
+                    &ctx,
+                    self.emit_anticipated && self.emit_reward_done && omni.dynamics.has_reward_done(),
+                )?
             } else {
                 None
             };
@@ -787,6 +818,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             null_step
         };
 
+        let compute_rd = self.emit_reward_done && self.rollout.omni_model().dynamics.has_reward_done();
         let (future_pyramid, mem_out, reward_t, done_t) = if can_use_one_step_prior_shortcut(&cfg) {
             let t0 = Tensor::zeros_with([1], dtype, device)?;
             let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
@@ -799,10 +831,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 &full_action,
                 state.memory.as_ref(),
                 prepared_prior,
+                compute_rd,
             )?;
             (Some(po.future_pyramid), po.memory_out, po.reward, po.done_logits)
         } else {
-            let sampled = sample_next_frame_omni_prepared(
+            let sampled = sample_next_frame_omni_prepared_opts(
                 self.rollout.model(),
                 &state.context,
                 &full_action,
@@ -811,6 +844,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 prepared_prior,
                 &cfg,
                 true,
+                compute_rd,
             )?;
             (sampled.future_pyramid, sampled.memory, sampled.reward, sampled.done_logits)
         };

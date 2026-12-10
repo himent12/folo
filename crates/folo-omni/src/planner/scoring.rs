@@ -2,19 +2,60 @@
 //! [`WorldValueHead`] or [`OmniActorCritic`] terminal bootstrapping, TD-MPC2 policy rollout
 //! proposals, and chunked batched rollout evaluation for [`super::OmniPlanner`].
 
-use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
-use folo_data::world::{Action, ActionSpace};
+use folo_data::world::Action;
 use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead};
 
 use crate::engine::helpers::{check_wasm_gpu_readback, future_pyramid_pixel_hw};
-use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, OmniModel};
+use crate::engine::{
+    BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode, OmniModel,
+};
 use crate::error::{OmniError, Result};
-use crate::rl::{OmniActorCritic, OmniActorCriticConfig, extract_rl_features_from_batched_state};
+use crate::rl::{OmniActorCritic, OmniActorCriticConfig};
 
 use super::OmniPlannerConfig;
+use super::mixed::extract_batched_rl_features;
 use super::objectives::ObjectAwareBranchScorer;
+
+/// Whether batched rollout steps should emit [`crate::FuturePyramid`]:
+/// - Always when `scorer.needs_detections()` (object-aware objectives).
+/// - When [`BatchedPriorMode::FuturePyramidReuse`] is active across multi-step imagination
+///   (`horizon * action_repeat > 1`) with an active `object_prior` and compatible scale.
+/// - When `config.fast_future_rl_features` is enabled with an attached [`OmniActorCritic`] that
+///   needs intermediate policy/beam RL features (`need_mid_rl_features`) or terminal critic
+///   bootstrapping (`value_head.is_none() && config.value_weight > 0.0`).
+pub(crate) fn should_emit_future<M: OmniModel>(
+    engine: &BatchedOmniRolloutEngine<M>,
+    config: &OmniPlannerConfig,
+    scorer: &ObjectAwareBranchScorer,
+    value_head: Option<&WorldValueHead>,
+    actor_critic: Option<&OmniActorCritic>,
+    need_mid_rl_features: bool,
+) -> bool {
+    if scorer.needs_detections() {
+        return true;
+    }
+    let total_steps = config.planner.horizon.saturating_mul(config.planner.action_repeat);
+    let omni = engine.omni_model();
+    if engine.prior_mode() == BatchedPriorMode::FuturePyramidReuse
+        && total_steps > 1
+        && omni.object_prior.is_some()
+        && omni.can_reuse_future_pyramid_as_prior()
+    {
+        return true;
+    }
+    if config.fast_future_rl_features
+        && actor_critic.is_some()
+        && (omni.config().context_len < 2 || omni.object_prior.is_some())
+    {
+        let need_terminal_critic = value_head.is_none() && config.value_weight > 0.0;
+        if need_mid_rl_features || need_terminal_critic {
+            return true;
+        }
+    }
+    false
+}
 
 /// Narrow a finite `f64` to `f32`, failing if non-finite.
 #[inline]
@@ -193,7 +234,13 @@ impl OmniTrajectoryAccumulator {
             if let Some(vh) = value_head {
                 Some(evaluate_terminal_values(vh, &engine.state().context, active_branches)?)
             } else if let Some(ac) = actor_critic {
-                Some(evaluate_terminal_critic_values(engine, ac, active_branches)?)
+                Some(evaluate_terminal_critic_values(
+                    engine,
+                    step,
+                    ac,
+                    active_branches,
+                    config.fast_future_rl_features,
+                )?)
             } else {
                 None
             }
@@ -299,13 +346,20 @@ fn evaluate_terminal_values(
 
 fn evaluate_terminal_critic_values<M: OmniModel>(
     engine: &BatchedOmniRolloutEngine<M>,
+    step: &BatchedOmniStep,
     actor_critic: &OmniActorCritic,
     active_branches: usize,
+    fast_future_rl_features: bool,
 ) -> Result<Vec<f64>> {
     check_wasm_gpu_readback(actor_critic.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
     let _ng = no_grad();
-    let feats =
-        extract_rl_features_from_batched_state(engine.omni_model(), engine.state(), Some(active_branches))?;
+    let feats = extract_batched_rl_features(
+        engine.omni_model(),
+        engine.state(),
+        step.future_pyramid.as_ref(),
+        active_branches,
+        fast_future_rl_features,
+    )?;
     let v = with_autocast(false, || actor_critic.predict_value(feats.as_tensor()))?;
     download_f64_values(&v, active_branches, "actor_critic")
 }
@@ -359,7 +413,7 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     let pcfg: &PlannerConfig = &config.planner;
     let horizon = pcfg.horizon;
     let repeat = pcfg.action_repeat;
-    let emit_future = scorer.needs_detections();
+    let emit_future = should_emit_future(engine, config, scorer, value_head, actor_critic, false);
     let sample_cfg = *engine.sample_config();
 
     let mut returns = Vec::with_capacity(total);
@@ -416,114 +470,4 @@ pub(crate) struct PolicyRolloutOutput {
     pub returns: Vec<f64>,
     pub survivals: Vec<f64>,
     pub imagined_steps: usize,
-}
-
-/// TD-MPC2 Policy-Guided proposal generator: rolls out `num_trajectories` closed-loop imagined
-/// trajectories from `root_state` driven by `actor_critic`'s Actor inside `BatchedOmniRolloutEngine`,
-/// scoring every step and terminal state in the exact same GPU pass (trajectory `0` uses the greedy
-/// policy action; trajectories `1..num_trajectories` sample stochastically from the policy).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rollout_policy_trajectories<M: OmniModel>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
-    root_state: &BatchedOmniState,
-    action_space: &ActionSpace,
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    value_head: Option<&WorldValueHead>,
-    actor_critic: &OmniActorCritic,
-    num_trajectories: usize,
-    rng: &mut Rng,
-    iter_tag: u64,
-) -> Result<PolicyRolloutOutput> {
-    if num_trajectories == 0 {
-        return Ok(PolicyRolloutOutput {
-            sequences: Vec::new(),
-            returns: Vec::new(),
-            survivals: Vec::new(),
-            imagined_steps: 0,
-        });
-    }
-    let batch_size = engine.batch_size();
-    let horizon = config.planner.horizon;
-    let repeat = config.planner.action_repeat;
-    let emit_future = scorer.needs_detections();
-    let sample_cfg = *engine.sample_config();
-
-    let mut sequences = Vec::with_capacity(num_trajectories);
-    let mut returns = Vec::with_capacity(num_trajectories);
-    let mut survivals = Vec::with_capacity(num_trajectories);
-    let mut imagined_steps = 0usize;
-    let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
-
-    let mut remaining = num_trajectories;
-    let mut chunk_idx = 0usize;
-    while remaining > 0 {
-        let chunk_len = remaining.min(batch_size);
-        let include_greedy = chunk_idx == 0;
-        let mut chunk_root = root_state.clone();
-        if matches!(engine.noise_mode(), BatchedNoiseMode::Independent) {
-            chunk_root.seed = mix_seed(&[root_state.seed, iter_tag, chunk_idx as u64, 0x504F_4C50]);
-        }
-        engine.restore_state(&chunk_root)?;
-
-        let mut chunk_seqs: Vec<Vec<Action>> = (0..chunk_len).map(|_| Vec::with_capacity(horizon)).collect();
-        let mut acc = OmniTrajectoryAccumulator::new(chunk_len, config)?;
-
-        for h in 0..horizon {
-            let chosen = {
-                let _ng = no_grad();
-                let feats = extract_rl_features_from_batched_state(
-                    engine.omni_model(),
-                    engine.state(),
-                    Some(chunk_len),
-                )?;
-                let dist = actor_critic.forward_actor(feats.as_tensor())?;
-                if include_greedy && chunk_len == 1 {
-                    dist.greedy_actions(action_space)?
-                } else if include_greedy {
-                    let mut sampled = dist.sample_actions(action_space, rng)?;
-                    let greedy = dist.greedy_actions(action_space)?;
-                    sampled[0] = greedy[0].clone();
-                    sampled
-                } else {
-                    dist.sample_actions(action_space, rng)?
-                }
-            };
-
-            step_actions.clear();
-            for (slot, act) in chosen.into_iter().enumerate() {
-                chunk_seqs[slot].push(act.clone());
-                step_actions.push(act);
-            }
-            let pad_action = step_actions[0].clone();
-            while step_actions.len() < batch_size {
-                step_actions.push(pad_action.clone());
-            }
-
-            for r in 0..repeat {
-                let rollout_step = h * repeat + r;
-                let step = engine.step_batch_latents_with_options(&step_actions, &sample_cfg, emit_future)?;
-                imagined_steps = imagined_steps.saturating_add(chunk_len);
-                acc.accumulate_step(
-                    engine,
-                    &step,
-                    chunk_len,
-                    rollout_step,
-                    scorer,
-                    config,
-                    value_head,
-                    Some(actor_critic),
-                )?;
-            }
-        }
-
-        let (chunk_r, chunk_s) = acc.finish_f64()?;
-        sequences.extend(chunk_seqs);
-        returns.extend(chunk_r);
-        survivals.extend(chunk_s);
-        remaining -= chunk_len;
-        chunk_idx += 1;
-    }
-
-    Ok(PolicyRolloutOutput { sequences, returns, survivals, imagined_steps })
 }
