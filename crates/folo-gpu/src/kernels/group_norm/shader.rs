@@ -6,7 +6,7 @@ use crate::kernels::layer_norm::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXT
 use crate::kernels::{WGSL_LANE_SUM, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn};
 use crate::pipeline::Spec;
 
-const GN_XH_HELPER: &str = "
+pub(super) const GN_XH_HELPER: &str = "
 fn gn_xh(x: vec4<f32>, mean: f32, rstd_s: f32, scale: f32) -> vec4<f32> {
     if (scale != 1.0) {
         return (x * scale - vec4<f32>(mean * scale)) * rstd_s;
@@ -15,7 +15,7 @@ fn gn_xh(x: vec4<f32>, mean: f32, rstd_s: f32, scale: f32) -> vec4<f32> {
 }
 ";
 
-fn scalar_param_prelude(ty: &str, load_fn: &str, f16: bool) -> String {
+pub(super) fn scalar_param_prelude(ty: &str, load_fn: &str, f16: bool) -> String {
     if f16 {
         format!("alias {ty} = f16;\nfn {load_fn}(x: {ty}) -> f32 {{ return f32(x); }}\n")
     } else {
@@ -24,7 +24,7 @@ fn scalar_param_prelude(ty: &str, load_fn: &str, f16: bool) -> String {
 }
 
 /// WGSL activation forward (`gn_act_fwd`) and backward (`gn_act_bwd`) matching `kernels::ew` semantics.
-fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
+pub(super) fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
     match (act, need_bwd) {
         (0, false) => "fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> { return x; }\n",
         (0, true) => "fn gn_act_bwd(g: vec4<f32>, x: vec4<f32>) -> vec4<f32> { return g; }\n",
@@ -81,7 +81,7 @@ fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
     }
 }
 
-fn gen_apply_affine(has_film: bool) -> &'static str {
+pub(super) fn gen_apply_affine(has_film: bool) -> &'static str {
     if has_film {
         r#"
 fn apply_affine(xh: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, unit: u32, hw_or_hwu: u32) -> E {
@@ -159,7 +159,7 @@ fn apply_affine(xh: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, unit: 
     }
 }
 
-fn gen_eval_gw(has_b: bool, has_film: bool, has_act: bool) -> String {
+pub(super) fn gen_eval_gw(has_b: bool, has_film: bool, has_act: bool) -> String {
     let mut s = String::from(
         "fn eval_gw(xh: vec4<f32>, g: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, unit: u32, hw_or_hwu: u32) -> vec4<f32> {\n",
     );
