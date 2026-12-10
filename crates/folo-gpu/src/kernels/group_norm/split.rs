@@ -13,7 +13,7 @@
 use super::{FilmBuf, GN_CACHE_MAX, GroupNormAct, split_shader};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::Result;
+use crate::error::{GpuError, Result};
 use crate::kernels::layer_norm::check_u32_span;
 use crate::kernels::{prod, use_subgroups};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
@@ -141,6 +141,10 @@ pub(super) fn dispatch_fwd_split(
     let part_elems = prod(&[ng, splits, 4])?;
     check_u32_span(part_elems, op)?;
     check_u32_span(prod(&[splits, chunk])?, op)?;
+    check_u32_span(
+        units.checked_add(256).ok_or_else(|| GpuError::Limit(format!("{op}: units span overflows")))?,
+        op,
+    )?;
     let part = ctx.alloc(DType::F32.bytes(part_elems))?;
     let grid = [splits as u32, ng as u32, 1];
 
@@ -262,6 +266,10 @@ pub(super) fn dispatch_bwd_dx_split(
     let part_elems = prod(&[ng, part_stride, 4])?;
     check_u32_span(part_elems, op)?;
     check_u32_span(prod(&[splits, chunk])?, op)?;
+    check_u32_span(
+        units.checked_add(256).ok_or_else(|| GpuError::Limit(format!("{op}: units span overflows")))?,
+        op,
+    )?;
     let part = ctx.alloc(DType::F32.bytes(part_elems))?;
     let grid = [splits as u32, ng as u32, 1];
 

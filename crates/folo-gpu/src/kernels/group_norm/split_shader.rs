@@ -141,9 +141,16 @@ fn gen_merge_part_stats(sg: bool, f32_scale: bool) -> String {
             var mp = p.y;
             var qp = p.z;
             let dsh = target_shift - sh_s;
-            if (dsh != 0i && is_finite1(mp) && is_finite1(qp)) {
-                mp = ldexp(mp, dsh);
-                qp = ldexp(qp, dsh * 2i);
+            if (dsh < 0i && (mp != 0.0 || qp != 0.0) && is_finite1(mp) && is_finite1(qp)) {
+                if (dsh >= -96i) {
+                    mp = ldexp(mp, dsh);
+                    qp = ldexp(ldexp(qp, dsh), dsh);
+                } else {
+                    let h1 = dsh / 2i;
+                    let h2 = dsh - h1;
+                    mp = ldexp(ldexp(mp, h1), h2);
+                    qp = ldexp(ldexp(ldexp(ldexp(qp, h1), h2), h1), h2);
+                }
             }
             acc = chan_merge(acc.x, acc.y, acc.z, p.x, mp, qp);
         }

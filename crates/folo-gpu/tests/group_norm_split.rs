@@ -1,25 +1,35 @@
 //! Integration tests for spatial-split two-pass GroupNorm (+ optional FiLM + GELU/SiLU)
 //! forward and backward `dx` kernels.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, NormAct, Tensor};
 use folo_gpu::{ForwardPlans, GpuContext};
 
-static NEXT_DEV: AtomicUsize = AtomicUsize::new(1);
+static GPU_LOCK: Mutex<()> = Mutex::new(());
 
-fn gpu_dev() -> Option<(GpuContext, Device)> {
-    let ctx = match GpuContext::new() {
+fn gpu_dev() -> Option<(MutexGuard<'static, ()>, GpuContext, Device)> {
+    let ctx = match GpuContext::shared() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("note: skipping group_norm_split GPU test: {e}");
             return None;
         }
     };
-    let dev = Device::Gpu(NEXT_DEV.fetch_add(1, Ordering::Relaxed));
-    folo_gpu::register(ctx.clone(), dev).ok()?;
-    Some((ctx, dev))
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        eprintln!("note: skipping group_norm_split GPU test on software adapter {}", ctx.summary().name);
+        return None;
+    }
+    let dev = match folo_gpu::init() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("note: skipping group_norm_split GPU test: {e}");
+            return None;
+        }
+    };
+    let guard = GPU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    Some((guard, ctx, dev))
 }
 
 fn randn(shape: &[usize], seed: u64) -> Tensor {
@@ -63,16 +73,16 @@ fn trace_names<R>(ctx: &folo_gpu::GpuContext, f: impl FnOnce() -> R) -> (R, Vec<
 
 #[test]
 fn spatial_split_f32_and_f16_shapes_acts_and_film_match_cpu() {
-    let Some((ctx, dev)) = gpu_dev() else { return };
+    let Some((_guard, ctx, dev)) = gpu_dev() else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
 
-    // Covers the 256x256 / 128x128 FOLO-Omni bottlenecks, B=4 training, cross-channel VEC4,
-    // scalar !VEC4, non-power-of-two odd H*W, and C=16 G=4.
+    // Covers S=32 and S=16 HW_VEC4, B=2 strided FiLM, multi-iteration step_s wrap,
+    // cross-channel VEC4, scalar !VEC4, and non-power-of-two odd tail splits while staying fast in debug.
     let cases: &[([usize; 4], usize, &str)] = &[
-        ([1, 32, 256, 256], 8, "omni 256x256 units=65536"),
-        ([1, 48, 128, 128], 8, "omni 128x128 units=24576"),
-        ([4, 64, 128, 128], 8, "train B=4 128x128 units=32768"),
-        ([1, 16, 64, 64], 4, "C=16 G=4 hw=4096"),
+        ([1, 32, 128, 64], 8, "S=32 hw_vec4 units=8192"),
+        ([1, 32, 64, 64], 8, "S=16 hw_vec4 units=4096"),
+        ([2, 32, 64, 64], 8, "B=2 S=16 hw_vec4 units=4096"),
+        ([1, 32, 12, 28], 1, "S=10 hw_vec4 multi-iter step_s wrap"),
         ([1, 8, 45, 47], 2, "odd cross-ch vec4 hw=2115"),
         ([1, 3, 45, 47], 3, "odd scalar hw=2115"),
         ([1, 16, 47, 49], 4, "odd tail split hw=2303"),
@@ -312,8 +322,8 @@ fn spatial_split_f32_and_f16_shapes_acts_and_film_match_cpu() {
                     3e-2,
                     &format!("f16 dx {label} {act:?} film={with_film}"),
                 );
-                // Larger spatial tensors accumulate more F16 rounding over H*W for dw/db/dfilm.
-                let sum_atol = if shape[2] * shape[3] >= 16384 { 5e-1 } else { 1e-1 };
+                // Larger spatial tensors accumulate more F16 rounding over N*H*W for dw/db/dfilm.
+                let sum_atol = if shape[0] * shape[2] * shape[3] >= 8192 { 5e-1 } else { 1e-1 };
                 assert_close(
                     gg.get(&wg).unwrap(),
                     gc.get(&wc).unwrap(),
@@ -388,7 +398,7 @@ fn spatial_split_f32_and_f16_shapes_acts_and_film_match_cpu() {
 
 #[test]
 fn spatial_split_matches_nonsplit_gpu_path() {
-    let Some((ctx, dev)) = gpu_dev() else { return };
+    let Some((_guard, ctx, dev)) = gpu_dev() else { return };
     // Row 0 of N=32, G=8 (ng=256 -> non-split path) must match N=1, G=8 (ng=8 -> spatial-split path).
     // Shape [N, 32, 32, 64] -> cpg=4, hw=2048, m=8192, units=2048 > GN_CACHE_MAX(1024).
     let (c, h, w_dim, g) = (32usize, 32usize, 64usize, 8usize);
@@ -474,7 +484,7 @@ fn spatial_split_matches_nonsplit_gpu_path() {
 
 #[test]
 fn spatial_split_large_offset_and_extreme_stability() {
-    let Some((ctx, dev)) = gpu_dev() else { return };
+    let Some((_guard, ctx, dev)) = gpu_dev() else { return };
 
     // 1. Large-offset inputs where naive `E[x^2] - E[x]^2` suffers catastrophic cancellation
     //    (`1e4 + noise`, `1e3 + 1e-2*noise`, `1e4 + 1e-2*noise`, `1e6 + noise`):
@@ -560,7 +570,12 @@ fn spatial_split_large_offset_and_extreme_stability() {
             .requires_grad_();
         // Scale upstream grad by 1e-2 so true `dx ~ 1e-2 * sqrt(m/2) / MIN_POSITIVE ~ 5e37` fits in F32.
         let go = randn(&[1, 1, 1, m], 951).mul_scalar(1e-2).unwrap().to_device(dev).unwrap();
-        let yg = xg.group_norm(1, None, None, 0.0).unwrap();
+        let ((yg, dxg), ops) = trace_names(&ctx, || {
+            let y = xg.group_norm(1, None, None, 0.0).unwrap();
+            let gr = y.backward_with(&go).unwrap();
+            (y, gr.get(&xg).unwrap().clone())
+        });
+        assert!(ops.iter().any(|&(n, _)| n == "gn_stats_part"), "min_pos expected split path: {ops:?}");
         let yv = yg.to_vec::<f32>().unwrap();
         let want_s = ((m / 2) as f32).sqrt();
         assert!(yv[..m - 2].iter().all(|&v| v == 0.0), "expected zeros before last 2");
@@ -569,8 +584,7 @@ fn spatial_split_large_offset_and_extreme_stability() {
             "min_pos mixed-split tail: got {:?}, want ±{want_s}",
             &yv[m - 2..]
         );
-        let gr = yg.backward_with(&go).unwrap();
-        let dxg = gr.get(&xg).unwrap().to_vec::<f32>().unwrap();
+        let dxg = dxg.to_vec::<f32>().unwrap();
         assert!(dxg.iter().all(|v| v.is_finite()), "min_pos mixed-split: non-finite dx");
     }
 
@@ -588,15 +602,121 @@ fn spatial_split_large_offset_and_extreme_stability() {
 }
 
 #[test]
+fn spatial_split_mixed_scale_and_constant_eps_stability() {
+    let Some((_guard, ctx, dev)) = gpu_dev() else { return };
+    // `[1, 1, 1, 8192]`, `G = 1` -> `units = 2048`, `splits = 8`, `chunk = 256` (1024 elems/split).
+    // Splits 0..4 cover `0..m/2` and splits 4..8 cover `m/2..m`.
+    let m = 8192usize;
+    let half_mix = |lo: f32, hi: f32| -> Vec<f32> {
+        (0..m)
+            .map(|i| {
+                let mag = if i < m / 2 { lo } else { hi };
+                if i % 2 == 0 { mag } else { -mag }
+            })
+            .collect()
+    };
+
+    // 1. Mixed-threshold cross-chunk `ldexp` rescale cases:
+    //    - `±1e13` (sh=0) vs `±1.01e13` (sh=-64): `dsh = -64i` (2*dsh = -128 would flush without decomposition).
+    //    - `±9.9e-12` (sh=+64) vs `±1.01e-11` (sh=0) at `eps = 0.0`: `dsh = -64i`.
+    //    - Wide spread `±1e-28` (sh=+96) vs `±1e25` (sh=-96) at `eps = 0.0`: `dsh = -192i` (two-stage `h1/h2`).
+    for (label, vals, eps, dx_atol) in [
+        ("mixed 1e13/1.01e13 (dsh=-64)", half_mix(1e13, 1.01e13), 1e-5f32, 1e-17f32),
+        ("mixed 9.9e-12/1.01e-11 (dsh=-64)", half_mix(9.9e-12, 1.01e-11), 0.0, 1e7),
+        ("wide spread 1e-28/1e25 (dsh=-192)", half_mix(1e-28, 1e25), 0.0, 1e-29),
+    ] {
+        let x = Tensor::from_vec(vals, [1, 1, 1, m]).unwrap();
+        let go = randn(&[1, 1, 1, m], 1501);
+        let xc = x.detach().requires_grad_();
+        let yc = xc.group_norm(1, None, None, eps).unwrap();
+        let dxc = yc.backward_with(&go).unwrap().get(&xc).unwrap().clone();
+
+        let xg = x.to_device(dev).unwrap().detach().requires_grad_();
+        let go_g = go.to_device(dev).unwrap();
+        let ((yg, dxg), ops) = trace_names(&ctx, || {
+            let y = xg.group_norm(1, None, None, eps).unwrap();
+            let gr = y.backward_with(&go_g).unwrap();
+            (y, gr.get(&xg).unwrap().clone())
+        });
+        assert!(
+            ops.iter().any(|&(n, grp)| n == "gn_stats_part" && grp[0] >= 2)
+                && ops.iter().any(|&(n, grp)| n == "gn_apply_split" && grp[0] >= 2)
+                && ops.iter().any(|&(n, grp)| n == "gn_bwd_dx_part" && grp[0] >= 2)
+                && ops.iter().any(|&(n, grp)| n == "gn_bwd_dx_apply" && grp[0] >= 2),
+            "{label}: expected spatial-split fwd+bwd in {ops:?}"
+        );
+        assert_close(&yg, &yc, 1e-4, 1e-4, &format!("{label} fwd"));
+        assert_close(&dxg, &dxc, dx_atol, 1e-4, &format!("{label} dx"));
+    }
+
+    // 2. Constant large inputs (`x_i = 1e14` and `2^47 ≈ 1.41e14`) with `eps = 3e-7`:
+    //    `es = ldexp(sqrt(3e-7), -64)` squares into F32 subnormals (~8.8e-46 -> 1.4e-45, ~20.7% rstd error)
+    //    unless `target_shift < 0 && m2 == 0` uses `1.0 / eps_sqrt`.
+    {
+        let w = Tensor::from_slice(&[1.5f32], [1]).unwrap();
+        let b = Tensor::from_slice(&[-0.25f32], [1]).unwrap();
+        let go = randn(&[1, 1, 1, m], 1502);
+        let eps = 3e-7f32;
+
+        // Exact power-of-2 `2^47 ≈ 1.407e14` triggers `shift = -64` and avoids F32 mean drift in CPU fallback.
+        let x_p2 = Tensor::from_vec(vec![(1u64 << 47) as f32; m], [1, 1, 1, m]).unwrap();
+        let (xc, wc, bc) =
+            (x_p2.detach().requires_grad_(), w.detach().requires_grad_(), b.detach().requires_grad_());
+        let yc = xc.group_norm(1, Some(&wc), Some(&bc), eps).unwrap();
+        let gc = yc.backward_with(&go).unwrap();
+
+        let (xg, wg, bg) = (
+            x_p2.to_device(dev).unwrap().detach().requires_grad_(),
+            w.to_device(dev).unwrap().detach().requires_grad_(),
+            b.to_device(dev).unwrap().detach().requires_grad_(),
+        );
+        let go_g = go.to_device(dev).unwrap();
+        let ((yg, gg), ops) = trace_names(&ctx, || {
+            let y = xg.group_norm(1, Some(&wg), Some(&bg), eps).unwrap();
+            let gr = y.backward_with(&go_g).unwrap();
+            (y, gr)
+        });
+        assert!(ops.iter().any(|&(n, grp)| n == "gn_stats_part" && grp[0] >= 2), "{ops:?}");
+        assert_close(&yg, &yc, 1e-4, 1e-4, "const 2^47 eps=3e-7 fwd");
+        assert_close(gg.get(&xg).unwrap(), gc.get(&xc).unwrap(), 1e-1, 1e-4, "const 2^47 eps=3e-7 dx");
+        assert_close(gg.get(&wg).unwrap(), gc.get(&wc).unwrap(), 1e-4, 1e-4, "const 2^47 eps=3e-7 dw");
+        assert_close(gg.get(&bg).unwrap(), gc.get(&bc).unwrap(), 1e-2, 1e-4, "const 2^47 eps=3e-7 db");
+
+        // Exact `1e14` constant input verified against exact analytical f64 (`y = b`, `dx = (w*g - mean(w*g)) / sqrt(eps)`).
+        let x_1e14 = Tensor::from_vec(vec![1e14f32; m], [1, 1, 1, m]).unwrap();
+        let xg = x_1e14.to_device(dev).unwrap().detach().requires_grad_();
+        let wg = w.to_device(dev).unwrap().detach().requires_grad_();
+        let bg = b.to_device(dev).unwrap().detach().requires_grad_();
+        let ((yg, gg), ops) = trace_names(&ctx, || {
+            let y = xg.group_norm(1, Some(&wg), Some(&bg), eps).unwrap();
+            let gr = y.backward_with(&go_g).unwrap();
+            (y, gr)
+        });
+        assert!(ops.iter().any(|&(n, grp)| n == "gn_stats_part" && grp[0] >= 2), "{ops:?}");
+        let go_v = go.to_vec::<f32>().unwrap();
+        let mean_gw = go_v.iter().map(|&v| 1.5f64 * v as f64).sum::<f64>() / m as f64;
+        let inv_sqrt_eps = 1.0f64 / (eps as f64).sqrt();
+        let want_y = Tensor::from_vec(vec![-0.25f32; m], [1, 1, 1, m]).unwrap();
+        let want_dx = Tensor::from_vec(
+            go_v.iter().map(|&v| ((1.5f64 * v as f64 - mean_gw) * inv_sqrt_eps) as f32).collect(),
+            [1, 1, 1, m],
+        )
+        .unwrap();
+        assert_close(&yg, &want_y, 1e-4, 1e-4, "const 1e14 eps=3e-7 fwd");
+        assert_close(gg.get(&xg).unwrap(), &want_dx, 1e-1, 1e-4, "const 1e14 eps=3e-7 dx");
+    }
+}
+
+#[test]
 fn spatial_split_forward_plans_replay_bit_identical() {
-    let Some((ctx, dev)) = gpu_dev() else { return };
+    let Some((_guard, ctx, dev)) = gpu_dev() else { return };
     let _ng = folo_core::no_grad();
 
     let dtypes: &[DType] =
         if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
     for &dt in dtypes {
         let lift = |t: &Tensor| t.to_device(dev).unwrap().to_dtype(dt).unwrap();
-        let x = lift(&randn(&[1, 32, 256, 256], 1201));
+        let x = lift(&randn(&[1, 32, 128, 64], 1201));
         let w = lift(&randn(&[32], 1202).add_scalar(1.0).unwrap());
         let b = lift(&randn(&[32], 1203));
         let proj = lift(&randn(&[1, 64], 1204).mul_scalar(0.25).unwrap());

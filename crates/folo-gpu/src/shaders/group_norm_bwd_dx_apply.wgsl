@@ -4,7 +4,7 @@
 // from `PART[pbase + splits]`, then computes and writes `DX[base + i]` across `[start..end)` in one pass.
 //
 // `group_norm/split_shader.rs` prepends `vec_prelude` / `vec_prelude_f16`, scalar param preludes,
-// `HAS_FILM`, `act_prelude`, `GN_XH_HELPER`, `gn_dx`, `eval_gw`, `eval_gw_c`, `load_b`/`load_fs`/`load_fb`,
+// `HAS_FILM`, `act_prelude`, `GN_XH_HELPER`, `eval_gw`, `eval_gw_c`, `load_b`/`load_fs`/`load_fb`,
 // `gn_sum_part_dx`, bindings (`X`, `G`, `W`, optional `B`/`FS`/`FB`, `PART`, `DX`), and `@compute fn main`.
 // Params: 0 = units, 1 = splits, 2 = chunk, 3 = cpg, 4 = hw_or_hwu, 5 = num_groups, 6 = inv_m,
 //         7 = step_c, 8 = step_s.

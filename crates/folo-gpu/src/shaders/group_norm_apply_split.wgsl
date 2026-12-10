@@ -6,7 +6,7 @@
 //
 // `group_norm/split_shader.rs` prepends `vec_prelude` / `vec_prelude_f16`, scalar param preludes,
 // `HAS_FILM`, `F32_SCALE`, `act_prelude`, `WGSL_CHAN_MERGE`, `LANE_HELPERS`, `gn_merge_part_stats`,
-// `apply_affine`, `apply_affine_cached_loop`, bindings (`X`, `W`, `B`, optional `FS`/`FB`, `PART`, `Y`, `STATS`),
+// `apply_affine`, `apply_affine_c`, bindings (`X`, `W`, `B`, optional `FS`/`FB`, `PART`, `Y`, `STATS`),
 // `var<workgroup> sh_stats: vec4<f32>;`, and `@compute fn main`.
 // Params: 0 = units, 1 = splits, 2 = chunk, 3 = cpg, 4 = hw_or_hwu, 5 = num_groups,
 //         6 = inv_m, 7 = eps, 8 = eps_sqrt, 9 = step_c, 10 = step_s.
@@ -39,8 +39,8 @@ fn gn_finalize_stats(
         mean_out = select(mean_sh, ldexp(mean_sh, -target_shift), is_finite1(mean_sh));
         let es = ldexp(eps_sqrt, target_shift);
         let var_sh = m2 * inv_m + es * es;
-        if (var_sh == 0.0 && eps > 0.0) {
-            rstd_s = inverseSqrt(eps);
+        if ((var_sh == 0.0 || (target_shift < 0i && m2 == 0.0)) && eps > 0.0) {
+            rstd_s = 1.0 / eps_sqrt;
             scale_pow = 1.0;
             rstd_sh = 0.0;
         } else {

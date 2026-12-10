@@ -1,6 +1,6 @@
 //! Fused GPU `GroupNorm` parity, edge-case, F16/AMP, validation, and dispatch-trace tests against CPU.
 
-use folo_core::{DType, Tensor};
+use folo_core::{DType, NormAct, Tensor};
 
 use super::fixtures::{assert_close_t, check, check_one, dev, f16_round, force_no_subgroups, randn};
 use crate::tests::{alloc_private_dev, trace_with};
@@ -833,5 +833,115 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
         trace_with(&ctx, || ln_x.rms_norm(Some(&ln_w), 1e-5).unwrap().backward_with(&ln_g).unwrap());
     assert_eq!(rms_ops, vec!["norm_fwd", "norm_bwd_dx", "norm_bwd_param"]);
 
+    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+}
+
+#[test]
+fn group_norm_spatial_split_portable_and_subgroups() {
+    let Some((ctx, dev)) = alloc_private_dev() else { return };
+    let (shape, c, g) = ([1usize, 16, 64, 64], 16usize, 4usize);
+    let (x, w, b, go) = (
+        randn(&shape, 1401),
+        randn(&[c], 1402).add_scalar(1.0).unwrap(),
+        randn(&[c], 1403),
+        randn(&shape, 1406),
+    );
+    let (fs, fb) =
+        (randn(&[1, c], 1404).mul_scalar(0.25).unwrap(), randn(&[1, c], 1405).mul_scalar(0.25).unwrap());
+
+    // Mixed-scale 1e13 (sh=0) / 1.01e13 (sh=-64) per group exercises `rescale_loop` on both paths.
+    let n_el = shape.iter().product::<usize>();
+    let gl = n_el / g;
+    let x_mix = Tensor::from_vec(
+        (0..n_el)
+            .map(|i| {
+                let m = if (i % gl) < gl / 2 { 1e13f32 } else { 1.01e13f32 };
+                if i % 2 == 0 { m } else { -m }
+            })
+            .collect(),
+        shape,
+    )
+    .unwrap();
+
+    let run = |d: folo_core::Device,
+               dt: DType,
+               xi: &Tensor,
+               go_in: &Tensor,
+               act: NormAct,
+               film: bool,
+               aff: bool| {
+        let lift = |t: &Tensor| t.to_device(d).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let xg = lift(xi);
+        let (wg, bg) = (aff.then(|| lift(&w)), aff.then(|| lift(&b)));
+        let (fsg, fbg) = (film.then(|| lift(&fs)), film.then(|| lift(&fb)));
+        let y = if film {
+            xg.group_norm_film_act(g, wg.as_ref(), bg.as_ref(), fsg.as_ref(), fbg.as_ref(), 1e-5, act)
+                .unwrap()
+        } else {
+            xg.group_norm_act(g, wg.as_ref(), bg.as_ref(), 1e-5, act).unwrap()
+        };
+        let go_d = go_in.to_device(d).unwrap().to_dtype(dt).unwrap();
+        let dx = y.backward_with(&go_d).unwrap().get(&xg).unwrap().clone();
+        (y, dx)
+    };
+
+    let f32_cases = [
+        (NormAct::None, false, "gn_apply_split", "gn_bwd_dx_part", "gn_bwd_dx_apply"),
+        (NormAct::Gelu, false, "gn_apply_split", "gn_act_bwd_dx_part", "gn_act_bwd_dx_apply"),
+        (NormAct::Silu, true, "gn_film_apply_split", "gn_film_bwd_dx_part", "gn_film_bwd_dx_apply"),
+        (NormAct::Gelu, true, "gn_film_apply_split", "gn_film_bwd_dx_part", "gn_film_bwd_dx_apply"),
+    ];
+    let f32_refs: Vec<_> = f32_cases
+        .iter()
+        .map(|&(act, film, ..)| run(folo_core::Device::Cpu, DType::F32, &x, &go, act, film, true))
+        .collect();
+    let (yc_mix, dxc_mix) = run(folo_core::Device::Cpu, DType::F32, &x_mix, &go, NormAct::None, false, false);
+    let f16_data = ctx.caps().shader_f16.then(|| {
+        let (xq, goq) = (f16_round(&x), f16_round(&go));
+        let r0 = run(folo_core::Device::Cpu, DType::F32, &xq, &goq, NormAct::None, false, false);
+        let r1 = run(folo_core::Device::Cpu, DType::F32, &xq, &goq, NormAct::Silu, true, true);
+        (xq, goq, r0, r1)
+    });
+
+    for portable in [false, true] {
+        let _fg = force_no_subgroups(portable);
+        for (&(act, film, wa, wp, wd), (yc, dxc)) in f32_cases.iter().zip(&f32_refs) {
+            let ((yg, dxg), ops) = trace_with(&ctx, || run(dev, DType::F32, &x, &go, act, film, true));
+            for req in ["gn_stats_part", wa, wp, wd] {
+                assert!(ops.contains(&req), "p={portable} {act:?} film={film}: missing {req} in {ops:?}");
+            }
+            assert_close_t(&yg, yc, 5e-4, 5e-4, &format!("split f32 fwd p={portable} {act:?} film={film}"));
+            assert_close_t(&dxg, dxc, 5e-4, 5e-4, &format!("split f32 dx p={portable} {act:?} film={film}"));
+        }
+        let ((ym, dxm), ops_m) =
+            trace_with(&ctx, || run(dev, DType::F32, &x_mix, &go, NormAct::None, false, false));
+        assert!(ops_m.contains(&"gn_stats_part") && ops_m.contains(&"gn_apply_split"), "{ops_m:?}");
+        assert_close_t(&ym, &yc_mix, 1e-4, 1e-4, &format!("split mix1e13 fwd p={portable}"));
+        assert_close_t(&dxm, &dxc_mix, 1e-17, 1e-4, &format!("split mix1e13 dx p={portable}"));
+
+        if let Some((xq, goq, (yc0, dxc0), (yc1, dxc1))) = &f16_data {
+            for (act, film, aff, yc, dxc) in
+                [(NormAct::None, false, false, yc0, dxc0), (NormAct::Silu, true, true, yc1, dxc1)]
+            {
+                let ((yg, dxg), ops) = trace_with(&ctx, || run(dev, DType::F16, xq, goq, act, film, aff));
+                assert!(ops.contains(&"gn_stats_part"), "f16 p={portable}: {ops:?}");
+                assert_eq!((yg.dtype(), dxg.dtype()), (DType::F16, DType::F16));
+                assert_close_t(
+                    &yg.to_dtype(DType::F32).unwrap(),
+                    yc,
+                    2e-2,
+                    2e-2,
+                    &format!("split f16 fwd p={portable} film={film}"),
+                );
+                assert_close_t(
+                    &dxg.to_dtype(DType::F32).unwrap(),
+                    dxc,
+                    4e-2,
+                    3e-2,
+                    &format!("split f16 dx p={portable} film={film}"),
+                );
+            }
+        }
+    }
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }

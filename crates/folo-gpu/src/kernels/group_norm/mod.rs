@@ -17,6 +17,16 @@
 //! 3. With FiLM: `gn_film_bwd_nc` reduces `(H, W)` per `(split, n, c)` in a single pass over `X` and `G` into
 //!    a compact packed `F32` scratch buffer `PART`, followed by tiny `gn_film_bwd_reduce_c` (`dw`/`db`) and
 //!    `gn_film_bwd_reduce_nc` (`dfilm_scale`/`dfilm_shift`) finishing passes.
+//!
+//! Spatial-split two-pass path (`split.rs`, `split_shader.rs`): when `N * G < 256` and per-group units exceed
+//! the register-cache threshold (`split::group_split_plan`), forward and backward `dx` split each `(n, group)`
+//! across `S <= 32` spatial chunks to saturate wide GPUs:
+//! - Forward: `gn_stats_part` (`shaders/group_norm_stats_part.wgsl`) computes anchor-shifted Welford/Chan
+//!   partial stats, followed by `gn_apply_split` / `gn_film_apply_split` (`shaders/group_norm_apply_split.wgsl`)
+//!   merging partials, writing `STATS`, and applying affine/FiLM/activation.
+//! - Backward `dx`: `gn*_bwd_dx_part` (`shaders/group_norm_bwd_dx_part.wgsl`) accumulates partial `(s1, s2, s3)`
+//!   sums and copies `STATS`, followed by `gn*_bwd_dx_apply` (`shaders/group_norm_bwd_dx_apply.wgsl`) merging
+//!   partials and writing `DX`.
 
 mod shader;
 mod split;
