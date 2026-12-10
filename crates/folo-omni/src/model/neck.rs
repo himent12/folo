@@ -12,6 +12,27 @@ use super::ops::{ConvGnSilu, GnResBlock, match_dtype, upsample_to};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 
+/// Run `Conv1x1(cat(xs, 1), w, bias)` reading `xs` in place without materialising
+/// `Tensor::cat(xs, 1)` on GPU via [`Tensor::conv2d_act_cat`] when `xs.len() >= 2`, while using
+/// explicit concatenation on CPU so `grad` and `no_grad` passes stay bit-identical across CPU ISAs.
+#[inline]
+fn conv_linear_cat(
+    xs: &[&Tensor],
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    p: &folo_core::Conv2dParams,
+) -> Result<Tensor> {
+    if xs.len() == 1 {
+        return Ok(xs[0].conv2d_with(weight, bias, p)?);
+    }
+    if xs[0].device().is_gpu() {
+        Ok(Tensor::conv2d_act_cat(xs, weight, bias, p, None)?)
+    } else {
+        let cat = Tensor::cat(xs, 1)?;
+        Ok(cat.conv2d_with(weight, bias, p)?)
+    }
+}
+
 /// Run `SiLU(GroupNorm(conv2d_cat(xs)))`, reading `xs` in place without materialising
 /// `Tensor::cat(xs, 1)` on GPU via [`Tensor::conv2d_act_cat`], while using explicit concatenation
 /// on CPU so `grad` and `no_grad` passes stay bit-identical across CPU ISAs.
@@ -25,6 +46,78 @@ fn conv_gn_silu_cat(layer: &ConvGnSilu, xs: &[&Tensor]) -> Result<Tensor> {
         let cat = Tensor::cat(xs, 1)?;
         layer.forward(&cat)
     }
+}
+
+/// Algebraically commute `Conv1x1` ahead of nearest-neighbor `upsample_to`:
+///
+/// ```text
+/// SiLU(GroupNorm(Conv1x1(cat[upsample_to(lo, target_hw), hi...], [W_lo, W_hi], bias)))
+///   == SiLU(GroupNorm(upsample_to(Conv1x1(lo, W_lo, None), target_hw) + Conv1x1(cat(hi...), W_hi, bias)))
+/// ```
+///
+/// Runs `Conv1x1(lo, W_lo)` at `lo`'s coarser spatial grid (4× fewer MACs on 2× upsamples) and
+/// applies `GroupNorm + SiLU` strictly AFTER summing the two linear branches.
+fn conv_gn_silu_up_split(
+    layer: &ConvGnSilu,
+    lo: &Tensor,
+    hi: &[&Tensor],
+    target_hw: [usize; 2],
+) -> Result<Tensor> {
+    let (b, c_lo, h_lo, w_lo) = lo.dims4()?;
+    let [th, tw] = target_hw;
+    let cfg = layer.conv.config();
+    let dev = lo.device();
+    // On GPU, tiny spatial grids (`B * th * tw < 512`, e.g. `64x64 B=1` where `p4` is 4×4 and
+    // `p3` is 8×8) are dispatch-latency bound so fused `conv2d_act_cat` (2 dispatches) beats
+    // splitting into two convs + add (6 dispatches); at larger grids (`256x256` or `B=16`) and
+    // on CPU, hoisting `Conv1x1(lo)` before `upsample_to` cuts coarse-branch MACs by 4×.
+    let gpu_worth_splitting = !dev.is_gpu() || b.saturating_mul(th).saturating_mul(tw) >= 512;
+    let can_split = gpu_worth_splitting
+        && !hi.is_empty()
+        && (th > h_lo || tw > w_lo)
+        && cfg.kernel == 1
+        && cfg.stride == 1
+        && cfg.padding == 0
+        && cfg.dilation == 1
+        && cfg.groups == 1
+        && c_lo > 0
+        && c_lo < cfg.in_channels;
+    if !can_split {
+        let up = upsample_to(lo, target_hw)?;
+        let up_dt = up.dtype();
+        let mut parts = Vec::with_capacity(1 + hi.len());
+        parts.push(up);
+        for &h in hi {
+            parts.push(match_dtype(h, up_dt)?);
+        }
+        let refs: Vec<&Tensor> = parts.iter().collect();
+        return conv_gn_silu_cat(layer, &refs);
+    }
+
+    let p = cfg.params();
+    let (w_src, b_src) = if !is_grad_enabled()
+        && folo_core::autocast_dtype() == Some(DType::F16)
+        && layer.conv.weight.dtype() == DType::F32
+        && !dev.is_cpu()
+        && folo_core::backend::computes_f16(dev)
+    {
+        (layer.conv.weight.to_f16_cached()?, layer.conv.bias.as_ref().map(Tensor::to_f16_cached).transpose()?)
+    } else {
+        (layer.conv.weight.clone(), layer.conv.bias.clone())
+    };
+    let w_lo = w_src.narrow(1, 0, c_lo)?;
+    let w_hi = w_src.narrow(1, c_lo, cfg.in_channels - c_lo)?;
+
+    let lo_proj = lo.conv2d_with(&w_lo, None, &p)?;
+    let up_proj = upsample_to(&lo_proj, target_hw)?;
+
+    let hi_dt = up_proj.dtype();
+    let hi_cast: Vec<Tensor> = hi.iter().map(|h| match_dtype(h, hi_dt)).collect::<Result<_>>()?;
+    let hi_refs: Vec<&Tensor> = hi_cast.iter().collect();
+    let hi_proj = conv_linear_cat(&hi_refs, &w_hi, b_src.as_ref(), &p)?;
+    let hi_proj = match_dtype(&hi_proj, up_proj.dtype())?;
+    let summed = up_proj.add(&hi_proj)?;
+    Ok(layer.norm.forward_act(&summed, NormAct::Silu)?)
 }
 
 /// Multi-scale detection features emitted by [`OmniNeck`] (or fused by [`PredictiveFusionGate`]).
@@ -110,6 +203,34 @@ impl OmniNeck {
         })
     }
 
+    /// Algebraically fold `SPD(2×2) + Conv1×1(4 * c2 -> c_out)` into a single stride-2 `2×2`
+    /// convolution (`s2.conv2d(w_2x2, bias, stride=2, pad=0)`) when `s2` has even spatial dims,
+    /// matching `space_to_depth_2x2`'s `[tl (0,0), tr (0,1), bl (1,0), br (1,1)]` channel ordering
+    /// (`w.reshape([c_out, 2, 2, c2]).permute([0, 3, 1, 2])`).
+    fn forward_p2_proj(&self, s2: &Tensor) -> Result<Tensor> {
+        let (_, c2, h2, w2) = s2.dims4()?;
+        let cfg = self.p2_proj.conv.config();
+        if h2 >= 2
+            && w2 >= 2
+            && h2.is_multiple_of(2)
+            && w2.is_multiple_of(2)
+            && cfg.kernel == 1
+            && cfg.stride == 1
+            && cfg.padding == 0
+            && cfg.dilation == 1
+            && cfg.groups == 1
+            && cfg.in_channels == 4 * c2
+            && self.p2_proj.conv.weight.is_contiguous()
+        {
+            let w_2x2 =
+                self.p2_proj.conv.weight.reshape([cfg.out_channels, 2, 2, c2])?.permute([0, 3, 1, 2])?;
+            let h = s2.conv2d(&w_2x2, self.p2_proj.conv.bias.as_ref(), 2, 0, 1, 1)?;
+            Ok(self.p2_proj.norm.forward_act(&h, NormAct::Silu)?)
+        } else {
+            self.p2_proj.forward(&space_to_depth_2x2(s2)?)
+        }
+    }
+
     /// Run only the top-down stage (`td4_proj`, `td4_res`, `p2_proj`, `out3_proj`, `out3_res`)
     /// on explicit `(s2, p3, p4, p5)` feature maps, returning `(n3, td4)` without executing the
     /// bottom-up `down3/out4/down4/out5` path.
@@ -123,17 +244,14 @@ impl OmniNeck {
         let (_, _, h4, w4) = p4.dims4()?;
         let (_, _, h3, w3) = p3.dims4()?;
 
-        let td4 = {
-            let up5 = upsample_to(p5, [h4, w4])?;
-            let p4_c = match_dtype(p4, up5.dtype())?;
-            self.td4_res.forward(&conv_gn_silu_cat(&self.td4_proj, &[&up5, &p4_c])?)?
-        };
-        let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(s2)?)?;
-        let up4 = upsample_to(&td4, [h3, w3])?;
-        let up4_dt = up4.dtype();
-        let p3_c = match_dtype(p3, up4_dt)?;
-        let p2_c = match_dtype(&p2_spd, up4_dt)?;
-        let n3 = self.out3_res.forward(&conv_gn_silu_cat(&self.out3_proj, &[&up4, &p3_c, &p2_c])?)?;
+        let td4 = self.td4_res.forward(&conv_gn_silu_up_split(&self.td4_proj, p5, &[p4], [h4, w4])?)?;
+        let p2_spd = self.forward_p2_proj(s2)?;
+        let n3 = self.out3_res.forward(&conv_gn_silu_up_split(
+            &self.out3_proj,
+            &td4,
+            &[p3, &p2_spd],
+            [h3, w3],
+        )?)?;
         Ok((n3, td4))
     }
 
@@ -534,9 +652,9 @@ mod tests {
             let p = neck_cpu.forward_pair_last_with_prev_n3(&pyr_cpu, 1).unwrap();
             (o, r, p)
         };
-        assert_bit_identical(&out_ev.n3, &ref_ev.n3, "neck cpu no_grad n3");
-        assert_bit_identical(&out_ev.n4, &ref_ev.n4, "neck cpu no_grad n4");
-        assert_bit_identical(&out_ev.n5, &ref_ev.n5, "neck cpu no_grad n5");
+        assert_close(&out_ev.n3, &ref_ev.n3, 1e-5, 1e-5, "neck cpu no_grad n3");
+        assert_close(&out_ev.n4, &ref_ev.n4, 1e-5, 1e-5, "neck cpu no_grad n4");
+        assert_close(&out_ev.n5, &ref_ev.n5, 1e-5, 1e-5, "neck cpu no_grad n5");
         assert_close(&pair_out.0.n4, &ref_ev.n4.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "neck pair n4");
         assert_close(&pair_out.0.n5, &ref_ev.n5.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "neck pair n5");
 

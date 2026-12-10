@@ -1,12 +1,17 @@
 //! 4-level AdaGN + 2-D RoPE Rectified Flow dynamics UNet ([`OmniDynamicsCore`]) and
 //! object-grounded multi-scale symlog reward & done head ([`OmniRewardDoneHead`]).
 
+mod ode_hoist;
+
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{NormAct, Tensor, no_grad};
+use folo_core::{NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module, RoPE2d, Upsample};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCell};
+
+pub(crate) use ode_hoist::PreparedOdeCond;
+use ode_hoist::{add_broadcast_cfg, tight_leading_batch};
 
 use super::ops::{match_dtype, run_adagn_res_block, run_attn_block, safe_groups, spatial_max_safe};
 use crate::config::OmniModelConfig;
@@ -470,7 +475,6 @@ impl OmniDynamicsCore {
             ));
         }
 
-        let ckpt = self.grad_checkpoint;
         let base_cond = self.cond_embed.forward(t, tau, action, b)?;
         let cond_eff = match prior_cond {
             Some(pc) => {
@@ -488,8 +492,37 @@ impl OmniDynamicsCore {
 
         let ctx_cast = match_dtype(context, x_t.dtype())?;
         let inp = Tensor::cat(&[x_t.clone(), ctx_cast], 1)?;
-        let mut feat = self.in_conv.forward(&inp)?;
+        let feat = self.in_conv.forward(&inp)?;
 
+        self.forward_trunk(
+            feat,
+            cond_eff,
+            b,
+            h,
+            w,
+            memory,
+            prior_spatial,
+            false,
+            collect_skips,
+            need_post_memory,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_trunk(
+        &self,
+        mut feat: Tensor,
+        cond_eff: Tensor,
+        b: usize,
+        h: usize,
+        w: usize,
+        memory: Option<&Tensor>,
+        prior_spatial: Option<&Tensor>,
+        broadcast_prior_spatial: bool,
+        collect_skips: bool,
+        need_post_memory: bool,
+    ) -> Result<EncoderMidOutput> {
+        let ckpt = self.grad_checkpoint;
         let mut skips = if collect_skips { Vec::with_capacity(4) } else { Vec::new() };
         for lvl in &self.down_levels {
             for blk in &lvl.blocks {
@@ -538,14 +571,18 @@ impl OmniDynamicsCore {
 
         let mut mid = match prior_spatial {
             Some(ps) => {
-                if ps.dims() != mid1.dims() {
+                let expected_ps = if broadcast_prior_spatial {
+                    [b / 2, mid1.dims()[1], mid1.dims()[2], mid1.dims()[3]]
+                } else {
+                    [mid1.dims()[0], mid1.dims()[1], mid1.dims()[2], mid1.dims()[3]]
+                };
+                if ps.dims() != expected_ps {
                     return Err(OmniError::Invalid(format!(
-                        "OmniDynamicsCore: prior_spatial shape {:?} does not match bottleneck {:?}",
+                        "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
                         ps.dims(),
-                        mid1.dims()
                     )));
                 }
-                mid1.add(&match_dtype(ps, mid1.dtype())?)?
+                add_broadcast_cfg(&mid1, &match_dtype(ps, mid1.dtype())?, broadcast_prior_spatial)?
             }
             None => mid1.clone(),
         };
@@ -803,18 +840,7 @@ impl OmniDynamicsCore {
 
         let memory_out = if return_memory {
             match enc.memory_out {
-                Some(m) => {
-                    // `narrow(0, 0, cond_batch)` is already contiguous with offset 0, so
-                    // `.contiguous()` would return a view backed by the oversized `2 * B` buffer
-                    // (rejected by `ForwardPlans`'s tight `whole_buffer` check), and
-                    // `Tensor::copy_contiguous` is `pub(crate)` in `folo-core`; copy into a fresh
-                    // tight buffer that records & replays cleanly in GPU `ForwardPlans`.
-                    let m_cond = m.narrow(0, 0, cond_batch)?;
-                    let _ng = no_grad();
-                    let dst = Tensor::zeros_like(&m_cond)?;
-                    dst.copy_from(&m_cond)?;
-                    Some(dst)
-                }
+                Some(m) => Some(tight_leading_batch(&m, cond_batch)?),
                 None => None,
             }
         } else {
