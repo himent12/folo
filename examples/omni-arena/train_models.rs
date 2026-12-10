@@ -14,8 +14,10 @@ use folo_data::world::{WorldDataset, open_world};
 use folo_data::{AugmentConfig, CacheMode, Split, open as open_vision_ds};
 use folo_nn::Module;
 use folo_omni::{
-    FoloOmniModel, OmniModelConfig, OmniObjectiveConfig, OmniScale, OmniTrainConfig, OmniTrainer,
+    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniBestMetric, OmniModelConfig,
+    OmniObjectiveConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale, OmniTrainConfig, OmniTrainer,
 };
+use folo_vision::nms::NmsConfig;
 use folo_vision::train::{LrScheduleKind, OptimizerChoice};
 use folo_vision::{PredictConfig, Predictor, TrainConfig, TrainData, TrainOptions, Trainer};
 use folo_world::{
@@ -23,15 +25,19 @@ use folo_world::{
     WorldOptimizerChoice, WorldTrainConfig, WorldTrainer,
 };
 
+use crate::entries::omni_objectives_for_env;
+
 /// Shared training budget and architecture parameters across all 3 models.
 #[derive(Clone, Debug)]
 pub struct ShowdownTrainParams {
+    pub env_name: String,
     pub scale: OmniScale,
     pub size: u32,
     pub context_len: usize,
     pub omni_epochs: u32,
     pub world_epochs: u32,
     pub vision_epochs: u32,
+    pub rl_iters: usize,
     pub batch_size: usize,
     pub lr: f64,
     pub amp: bool,
@@ -43,11 +49,14 @@ pub struct ShowdownTrainParams {
 /// Trained models + training wall-clock metadata.
 pub struct TrainedShowdown {
     pub omni: FoloOmniModel,
+    pub actor_critic: OmniActorCritic,
     pub world: FlowWorldModel,
     pub vision: Predictor,
     pub v2_arch: &'static str,
     pub omni_train_s: f64,
     pub omni_steps: u64,
+    pub rl_train_s: f64,
+    pub rl_iters: usize,
     pub world_train_s: f64,
     pub world_steps: u64,
     pub vision_train_s: f64,
@@ -111,8 +120,9 @@ pub fn train_all_three(
         self_forcing_steps: 1,
         self_forcing_ramp_epochs: (params.omni_epochs / 5).max(1),
         terminal_oversample: 4,
+        best_metric: OmniBestMetric::joint_balanced(),
         cache_ram: true,
-        val_every: 0,
+        val_every: (params.omni_epochs / 4).max(1),
         loader_workers: 0,
         seed: params.seed,
         device: params.device,
@@ -138,7 +148,7 @@ pub fn train_all_three(
             future_det_weight: 0.03,
             temporal_corrupt_prob: 0.50,
             temporal_det_weight: 0.05,
-            ..OmniObjectiveConfig::default()
+            ..OmniObjectiveConfig::sota()
         },
         ..OmniTrainConfig::default()
     };
@@ -169,7 +179,54 @@ pub fn train_all_three(
     let omni_train_s = t_omni.elapsed().as_secs_f64();
     let omni_steps = omni_summary.steps_completed;
     let omni = omni_trainer.into_best_model().expect("into_best_model");
-    println!("   done in {omni_train_s:.1}s ({omni_steps} steps)");
+    println!(
+        "   done in {omni_train_s:.1}s ({omni_steps} steps, best_psnr={:?}, best_map50={:?})",
+        omni_summary.best_val_psnr, omni_summary.best_val_map50
+    );
+
+    // -------------------------------------------------------------------------
+    // 1b. Train DreamerV3/TD-MPC2 OmniActorCritic inside frozen FoloOmniModel
+    // -------------------------------------------------------------------------
+    let rl_batch = if params.device.is_cpu() { 8 } else { 16 };
+    println!(
+        "\n[Train 1b/3] OmniActorCritic Imagination RL ({} iters, B={rl_batch}, H=6, amp={}) on {:?}...",
+        params.rl_iters, params.amp, params.device
+    );
+    let ac_cfg = OmniActorCriticConfig::for_model(omni.config()).with_hidden_dim(128).with_num_critics(2);
+    let rl_cfg = OmniRlTrainConfig {
+        iterations: params.rl_iters.max(1),
+        batch_size: rl_batch,
+        imagination_horizon: 6,
+        gamma: 0.95,
+        lambda: 0.95,
+        actor_lr: 3e-4,
+        critic_lr: 3e-4,
+        offline_critic_weight: 0.25,
+        bc_weight: 0.10,
+        objectives: omni_objectives_for_env(&params.env_name),
+        sample: SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true),
+        nms: NmsConfig { conf: 0.25, iou: 0.50, ..NmsConfig::default() },
+        amp: params.amp,
+        seed: params.seed ^ 0x524C_0001,
+        device: params.device,
+        ..OmniRlTrainConfig::default()
+    };
+    let t_rl = Instant::now();
+    let mut rl_trainer = OmniRlTrainer::new(
+        omni.clone_weights().expect("clone omni for rl"),
+        ac_cfg,
+        rl_cfg,
+        train_ds.as_ref(),
+    )
+    .expect("OmniRlTrainer::new");
+    let rl_report = rl_trainer.train().expect("OmniRlTrainer::train");
+    let rl_train_s = t_rl.elapsed().as_secs_f64();
+    let rl_iters = rl_report.iterations_completed;
+    let actor_critic = rl_trainer.into_actor_critic();
+    println!(
+        "   done in {rl_train_s:.1}s ({rl_iters} iters, critic_loss={:.4}, actor_loss={:.4}, imagined_ret={:+.3})",
+        rl_report.final_critic_loss, rl_report.final_actor_loss, rl_report.final_imagined_return
+    );
 
     // -------------------------------------------------------------------------
     // 2. Train standalone FlowWorldModel (folo-world-n) via WorldTrainer
@@ -322,11 +379,14 @@ pub fn train_all_three(
 
     TrainedShowdown {
         omni,
+        actor_critic,
         world,
         vision,
         v2_arch,
         omni_train_s,
         omni_steps,
+        rl_train_s,
+        rl_iters,
         world_train_s,
         world_steps,
         vision_train_s,

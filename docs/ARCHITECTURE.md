@@ -333,11 +333,16 @@ the reverse direction, `FuturePyramidAdapter` projects the dynamics bottleneck i
 by `OmniDetectHead` or blended into current neck features through the zero-init `PredictiveFusionGate`. Implements
 `folo_world::WorldModel` for drop-in `RolloutEngine` interop and serialises to unified `.folo` (`folo.task = "omni"`)
 containers. On top of the models, `engine/` provides `OmniRolloutEngine` (once-per-step perception extraction compiled
-into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine` (streaming prior-fused detection with
-O(1)-forked `anticipate`), and `BatchedOmniRolloutEngine` (`B`-branch counterfactual rollouts with on-device
-`select_branches` and single-pass batched `FuturePyramid` detection decoding), while `planner/` implements
-`OmniPlanner` and `ObjectAwareBranchScorer` for Object-Aware GPU MPC (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`,
-zero-shot goal switching, and optional `WorldValueHead` terminal bootstrapping).
+into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine` (GPU-plan-compiled streaming prior-fused
+detection with `set_emit_anticipated(false)` fast path and O(1)-forked `anticipate`), and `BatchedOmniRolloutEngine`
+(`B`-branch counterfactual rollouts with on-device `select_branches`, 100% plan replays, and single-pass batched
+`FuturePyramid` detection decoding), `planner/` implements `OmniPlanner` and `ObjectAwareBranchScorer` for Object-Aware
+and TD-MPC2 Policy-Guided GPU MPC (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`, zero-shot goal switching, and optional
+`WorldValueHead` or `OmniActorCritic` terminal bootstrapping), `rl/` implements native DreamerV3/TD-MPC2 imagination
+Actor-Critic RL (`OmniActorCritic`, `OmniRlTrainer`, Dyna collection, and `.folo` `folo.task = "omni-rl"` persistence),
+and `train/` implements pixel-space and latent-space (`WorldVae`) `OmniTrainer` with `OmniObjectiveConfig::sota()`,
+interleaved static-image co-training (`with_aux_vision_dataset`), `freeze_encoder_epochs`, differential LR scales,
+composite `val_psnr_1step + val_map50` checkpoint selection (`OmniBestMetric`), and fast batched GPU validation.
 
 ### folo-bench
 Vision benchmarks ([BENCH.md](BENCH.md)): a pure library (no files, no server types) that folo-server's `/api/bench`

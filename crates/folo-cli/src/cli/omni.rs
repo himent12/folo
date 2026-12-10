@@ -1,5 +1,5 @@
-//! `folo omni` subcommands and value enums (`synth`, `train`, `detect`, `rollout`, `plan`,
-//! `bench`, `export`).
+//! `folo omni` subcommands and value enums (`synth`, `train`, `rl-train`, `detect`, `rollout`,
+//! `plan`, `bench`, `export`).
 
 use std::path::PathBuf;
 
@@ -26,6 +26,10 @@ pub enum OmniCommand {
     Synth(OmniSynthArgs),
     /// Train or resume a unified `FoloOmniModel` (`joint`, `vision-only`, or `world-self-supervised`).
     Train(OmniTrainArgs),
+    /// Train or resume a native DreamerV3/TD-MPC2 `OmniActorCritic` policy inside a frozen `FoloOmniModel`
+    /// (or latent `LatentOmniModel` with `--vae`).
+    #[command(name = "rl-train")]
+    RlTrain(OmniRlTrainArgs),
     /// Run single-image detection (`--image`) or streaming temporal predictive detection (`--frames` / `--dataset`)
     /// with optional multi-step box anticipation (`--anticipate`).
     Detect(OmniDetectArgs),
@@ -149,6 +153,48 @@ impl OmniStrategyArg {
     }
 }
 
+/// Best-checkpoint selection criterion for `folo omni train`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum OmniBestMetricArg {
+    /// Select `weights/best.folo` by 1-step validation PSNR (`val-psnr`; or `-val_det_loss` in `vision-only`).
+    #[default]
+    #[value(name = "val-psnr", alias = "val_psnr")]
+    ValPsnr,
+    /// Select `weights/best.folo` by lowest validation detection loss (`-val_det_loss`).
+    #[value(name = "val-det-loss", alias = "val_det_loss")]
+    ValDetLoss,
+    /// Select `weights/best.folo` by highest validation `mAP@0.50`.
+    #[value(name = "val-map50", alias = "val_map50")]
+    ValMap50,
+    /// Select `weights/best.folo` by balanced joint composite (`1.0 * val_psnr_1step + 20.0 * val_map50`).
+    #[value(name = "joint-composite", alias = "joint_composite")]
+    JointComposite,
+}
+
+impl OmniBestMetricArg {
+    /// Convert to `folo_omni::OmniBestMetric`.
+    pub const fn to_omni_best_metric(self) -> folo_omni::OmniBestMetric {
+        match self {
+            Self::ValPsnr => folo_omni::OmniBestMetric::ValPsnr,
+            Self::ValDetLoss => folo_omni::OmniBestMetric::ValDetLoss,
+            Self::ValMap50 => {
+                folo_omni::OmniBestMetric::JointComposite { psnr_weight: 0.0, map50_weight: 1.0 }
+            }
+            Self::JointComposite => folo_omni::OmniBestMetric::joint_balanced(),
+        }
+    }
+
+    /// Canonical lowercase CLI name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ValPsnr => "val-psnr",
+            Self::ValDetLoss => "val-det-loss",
+            Self::ValMap50 => "val-map50",
+            Self::JointComposite => "joint-composite",
+        }
+    }
+}
+
 /// Target precision of `folo omni export`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum OmniExportDtypeArg {
@@ -195,6 +241,7 @@ pub struct OmniSynthArgs {
 
 /// `folo omni train`.
 #[derive(Debug, Args)]
+#[command(allow_negative_numbers = true)]
 pub struct OmniTrainArgs {
     /// Dataset folder or manifest (`world.yaml` / folder for `joint` & `world-self-supervised`;
     /// YOLO/COCO/VOC dataset for `vision-only`).
@@ -236,6 +283,50 @@ pub struct OmniTrainArgs {
     /// Maximum repeat factor for windows containing minority-class entity boxes in `joint` mode [1..=16] (`1` disables).
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub rare_class_oversample: usize,
+    /// Enable the curated SOTA accuracy objective preset (`OmniObjectiveConfig::sota()`: motion-aware flow,
+    /// V-JEPA cosine + EMA teacher target, 2-frame context blackout corruption, EMA self-perceptual sharpening)
+    /// before applying explicit overrides.
+    #[arg(long)]
+    pub sota: bool,
+    /// Motion-aware Rectified Flow salience boost `lambda_motion` [>= 0] (`0` disables).
+    #[arg(long, value_name = "W")]
+    pub motion_flow_weight: Option<f32>,
+    /// V-JEPA directional channel cosine distance weight inside `future_feat` loss [>= 0] (`0` disables).
+    #[arg(long, value_name = "W")]
+    pub jepa_cosine_weight: Option<f32>,
+    /// Use the frozen EMA shadow teacher encoder+neck as the V-JEPA `future_feat` target network.
+    #[arg(long, conflicts_with = "no_jepa_use_ema_target")]
+    pub jepa_use_ema_target: bool,
+    /// Disable the frozen EMA shadow teacher V-JEPA target network (overrides `--sota`).
+    #[arg(long, conflicts_with = "jepa_use_ema_target")]
+    pub no_jepa_use_ema_target: bool,
+    /// Probability of also corrupting `c_last` alongside corrupted `x1` for 2-frame blackout recovery [0..=1].
+    #[arg(long, value_name = "P")]
+    pub context_corrupt_prob: Option<f32>,
+    /// Number of initial epochs (`0..N`) during which `encoder.*` and `neck.*` stay frozen [>= 0].
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub freeze_encoder_epochs: u32,
+    /// Differential learning-rate multiplier for `encoder.*` and `neck.*` parameters [> 0].
+    #[arg(long, value_name = "SCALE", default_value_t = 1.0)]
+    pub encoder_lr_scale: f64,
+    /// Differential learning-rate multiplier for `dynamics.*`, `future_adapter.*`, and `object_prior.*` [> 0].
+    #[arg(long, value_name = "SCALE", default_value_t = 1.0)]
+    pub dynamics_lr_scale: f64,
+    /// Checkpoint selection metric for `weights/best.folo` (`val-psnr`, `val-det-loss`, `val-map50`, `joint-composite`).
+    #[arg(long, value_enum, default_value_t = OmniBestMetricArg::ValPsnr)]
+    pub best_metric: OmniBestMetricArg,
+    /// Optional static-image YOLO/COCO/VOC dataset for interleaved Vision + World co-training (`joint` or `world-self-supervised`).
+    #[arg(long, value_name = "DIR")]
+    pub aux_vision: Option<PathBuf>,
+    /// With `--aux-vision`: interleave one static-image vision batch every N world optimizer steps [>= 1] [default: 4].
+    #[arg(long, value_name = "N", requires = "aux_vision")]
+    pub aux_vision_every: Option<usize>,
+    /// With `--aux-vision`: loss weight multiplying the interleaved vision detection loss [> 0] [default: 1.0].
+    #[arg(long, value_name = "W", requires = "aux_vision")]
+    pub aux_vision_weight: Option<f32>,
+    /// Optional frozen `WorldVae` `.folo` file for first-class latent-space `FoloOmniModel` training/resuming.
+    #[arg(long, value_name = "PATH")]
+    pub vae: Option<PathBuf>,
     /// Disable `PC-PEMA` exponential moving average shadow weights.
     #[arg(long)]
     pub no_ema: bool,
@@ -262,8 +353,86 @@ pub struct OmniTrainArgs {
     pub explicit: Vec<String>,
 }
 
+/// `folo omni rl-train`.
+#[derive(Debug, Args)]
+#[command(allow_negative_numbers = true)]
+pub struct OmniRlTrainArgs {
+    /// Path to a frozen `.folo` (`folo.task = "omni"`) world model weights or checkpoint file.
+    #[arg(long, value_name = "PATH")]
+    pub weights: PathBuf,
+    /// Optional frozen `WorldVae` `.folo` file (required when `--weights` is a latent-space omni model; rejected for pixel models).
+    #[arg(long, value_name = "PATH")]
+    pub vae: Option<PathBuf>,
+    /// World dataset folder or `world.yaml` providing real seed trajectories (and optional offline rewards/actions).
+    #[arg(long, visible_alias = "data", value_name = "DIR")]
+    pub dataset: PathBuf,
+    /// Output `.folo` (`folo.task = "omni-rl"`) path for saving the trained `OmniActorCritic` policy.
+    #[arg(long, visible_alias = "out", value_name = "PATH")]
+    pub output: PathBuf,
+    /// Optional existing `omni-rl` `.folo` policy file to warm-start `OmniActorCritic` from.
+    #[arg(long, value_name = "PATH")]
+    pub resume: Option<PathBuf>,
+    /// Imagination reward objective spec (repeatable): `neural-reward[:weight]`, `approach:<actor>:<target>[:weight]`,
+    /// `avoid:<actor>:<target>[:weight|<min_dist>:<penalty>]`, `align-axis:<actor>:<target>:<x|y>[:weight]`,
+    /// `keep-visible:<class>[:bonus]` [default: `neural-reward`].
+    #[arg(long = "objective", value_name = "SPEC")]
+    pub objectives: Vec<String>,
+    /// Total imagination Actor-Critic update iterations [>= 1].
+    #[arg(long, default_value_t = 100)]
+    pub iterations: usize,
+    /// Parallel imagination rollout batch size `B` per iteration [>= 1].
+    #[arg(long, default_value_t = 16)]
+    pub batch_size: usize,
+    /// Imagination rollout horizon `H` in steps [>= 1].
+    #[arg(long, default_value_t = 8)]
+    pub horizon: usize,
+    /// TD(lambda) discount factor `gamma` [0..=1].
+    #[arg(long, default_value_t = 0.99)]
+    pub gamma: f32,
+    /// TD(lambda) trace parameter `lambda` [0..=1].
+    #[arg(long, default_value_t = 0.95)]
+    pub lambda: f32,
+    /// AdamW learning rate for the Actor network in (0, 10).
+    #[arg(long, default_value_t = 3e-4)]
+    pub actor_lr: f64,
+    /// AdamW learning rate for the Critic ensemble in (0, 10).
+    #[arg(long, default_value_t = 3e-4)]
+    pub critic_lr: f64,
+    /// Weight on offline real-dataset TD(lambda) critic grounding loss [>= 0].
+    #[arg(long, default_value_t = 0.25)]
+    pub offline_critic_weight: f32,
+    /// Weight on offline behavior-cloning NLL anchor loss [>= 0] (`0` disables).
+    #[arg(long, default_value_t = 0.0)]
+    pub bc_weight: f32,
+    /// ODE denoising steps per imagined frame [>= 1].
+    #[arg(long, default_value_t = 1)]
+    pub steps: usize,
+    /// ODE solver for imagination rollouts (`euler`, `midpoint`, or `heun`).
+    #[arg(long, value_enum, default_value_t = WorldSolverArg::Euler)]
+    pub solver: WorldSolverArg,
+    /// Hidden width of Actor and Critic LayerNorm + SiLU MLPs [>= 1] [default: 256].
+    #[arg(long, value_name = "N")]
+    pub hidden_dim: Option<usize>,
+    /// Number of independent distributional critics in the ensemble [1..=16] [default: 2].
+    #[arg(long, value_name = "K")]
+    pub critics: Option<usize>,
+    /// Enable mixed-precision (`f16` autocast + `GradScaler`) for Critic trunk updates (requires GPU tensor cores).
+    #[arg(long, conflicts_with = "no_amp")]
+    pub amp: bool,
+    /// Explicitly disable mixed-precision training.
+    #[arg(long, conflicts_with = "amp")]
+    pub no_amp: bool,
+    /// Master deterministic RNG seed.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
+    #[arg(long, default_value = "auto")]
+    pub device: String,
+}
+
 /// `folo omni detect`.
 #[derive(Debug, Args)]
+#[command(allow_negative_numbers = true)]
 #[command(group(clap::ArgGroup::new("input").required(true).args(["image", "frames", "dataset"])))]
 pub struct OmniDetectArgs {
     /// Path to a `.folo` (`folo.task = "omni"`) weights or checkpoint file.
@@ -293,6 +462,10 @@ pub struct OmniDetectArgs {
     /// Anticipate future object detections for `H` steps via `TemporalDetectEngine::anticipate` (`0` disables).
     #[arg(long, value_name = "H", default_value_t = 0)]
     pub anticipate: usize,
+    /// Disable speculative null-action next-frame anticipation during streaming temporal detection
+    /// (`TemporalDetectEngine::set_emit_anticipated(false)`); conflicts with `--anticipate > 0`.
+    #[arg(long)]
+    pub no_anticipate: bool,
     /// Optional action sequence for `--anticipate`: comma-separated discrete indices/names or JSON list
     /// [default: next logged actions for `--dataset`, else action `0` / zeros].
     #[arg(long, value_name = "SPEC", allow_hyphen_values = true)]
@@ -374,6 +547,7 @@ pub struct OmniRolloutArgs {
 
 /// `folo omni plan`.
 #[derive(Debug, Args)]
+#[command(allow_negative_numbers = true)]
 #[command(group(clap::ArgGroup::new("source").required(true).args(["env", "image"])))]
 pub struct OmniPlanArgs {
     /// Path to a `.folo` (`folo.task = "omni"`) weights or checkpoint file.
@@ -424,6 +598,16 @@ pub struct OmniPlanArgs {
     /// ODE denoising steps per frame override [>= 1] [default: the model's stored default].
     #[arg(long, value_name = "K")]
     pub denoise_steps: Option<usize>,
+    /// Optional trained `OmniActorCritic` `.folo` policy (`folo.task = "omni-rl"`) for TD-MPC2 Policy-Guided MPC
+    /// trajectory proposals, BeamSearch prior bonus, and ensemble critic terminal bootstrapping.
+    #[arg(long, value_name = "PATH")]
+    pub policy: Option<PathBuf>,
+    /// With `--policy`: fraction of `cem`/`mppi` trajectories seeded by the Actor policy [0..=1].
+    #[arg(long, default_value_t = 0.25)]
+    pub policy_prior_fraction: f32,
+    /// With `--policy`: prior log-probability weight (`w * log_pi(a|s)`) for `beam` ranking [>= 0].
+    #[arg(long, default_value_t = 0.15)]
+    pub policy_prior_weight: f32,
     /// Detection confidence threshold used when scoring imagined object detections [0..=1].
     #[arg(long, default_value_t = 0.25)]
     pub conf: f32,

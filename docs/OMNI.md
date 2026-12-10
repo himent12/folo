@@ -264,12 +264,14 @@ zero GPU copies, and `OmniRolloutStep::anticipated_detections()` decodes next-fr
 with zero pixel re-encoding.
 
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
-Streams live frames through `FoloOmniModel` or `LatentOmniModel`, maintaining a fast 1-step deterministic
-(`t = 0, z0 = 0`) action-conditioned world prior fused via `PredictiveFusionGate`. Exposes
-`set_use_predictive_fusion(bool)` (and builder `with_predictive_fusion(bool)`) for clean A/B benchmarking on identical
-streams, plus O(1)-forked multi-step `anticipate(&actions)` (one rollout step per supplied action) returning
-`Vec<AnticipatedStep>` (anticipated boxes decoded directly from `FuturePyramid`, rewards, and termination probabilities)
-without mutating live stream state.
+Streams live frames through `FoloOmniModel` or `LatentOmniModel`, compiling hot streaming steps into a single cached
+`folo_gpu::ForwardPlans::run_many` command list (with in-plan `Tensor::detect_candidates`, decoder-skipping action
+transitions, velocity-skipping 1-step prior evaluation, and one batched `folo_gpu::download_many` readback). Maintains a
+fast 1-step deterministic (`t = 0, z0 = 0`) action-conditioned world prior fused via `PredictiveFusionGate`. Exposes
+`set_use_predictive_fusion(bool)` (and builder `with_predictive_fusion(bool)`) for clean A/B benchmarking,
+`set_emit_anticipated(bool)` (CLI `--no-anticipate`) to skip speculative null-action next-frame decoding when callers
+only need current detections (**463.9 FPS** F32 / **422.6 FPS** F16 @ `64×64`), plus O(1)-forked multi-step
+`anticipate(&actions)` returning `Vec<AnticipatedStep>` without mutating live stream state.
 
 ### `BatchedOmniRolloutEngine` (parallel counterfactual branches)
 Evaluates `B` counterfactual action trajectories in a single batched GPU pass with `ForwardPlans::run_many`, Common
@@ -330,23 +332,30 @@ Every `folo omni` subcommand supports `--json` (NDJSON stdout, progress on stder
 # 1. Synthesize a box-annotated world dataset (.fep shards + *_boxes.json sidecars)
 folo omni synth --env arena --out ./arena-omni --episodes 32 --steps 32 --size 64
 
-# 2. Train FoloOmniModel jointly (or use --mode vision-only / --mode world-self-supervised, --transfer-from, --resume)
-folo omni train --dataset ./arena-omni --output ./runs/arena-omni --scale nano --mode joint --steps 500
+# 2. Train FoloOmniModel jointly with SOTA objectives + composite checkpointing
+#    (also supports --mode vision-only / world-self-supervised, --aux-vision, --vae, --freeze-encoder-epochs, --transfer-from, --resume)
+folo omni train --dataset ./arena-omni --output ./runs/arena-omni --scale nano --mode joint \
+  --sota --best-metric joint-composite --steps 500
 
-# 3. Run streaming temporal predictive detection + 4-step anticipation
+# 3. Train a DreamerV3/TD-MPC2 OmniActorCritic policy inside the frozen world model
+folo omni rl-train --weights ./runs/arena-omni/weights/best.folo --dataset ./arena-omni \
+  --output ./runs/arena-omni/policy.folo --objective neural-reward:1.0 --objective approach:player:star:0.5 \
+  --iterations 50
+
+# 4. Run streaming temporal predictive detection + 4-step anticipation (or --no-anticipate for max FPS)
 folo omni detect --model ./runs/arena-omni/weights/best.folo --dataset ./arena-omni --predictive-fusion on --anticipate 4
 
-# 4. Roll out action-conditioned futures with anticipated boxes and PNG frames
+# 5. Roll out action-conditioned futures with anticipated boxes and PNG frames
 folo omni rollout --model ./runs/arena-omni/weights/best.folo --env arena --actions up,right,down --horizon 8 --out-dir ./rollout-frames
 
-# 5. Run Object-Aware MPC planning over zero-shot object objectives
-folo omni plan --model ./runs/arena-omni/weights/best.folo --env arena --strategy beam --horizon 4 \
-  --objective approach:player:star:2.0 --objective avoid:player:obstacle:1.5
+# 6. Run Object-Aware + Policy-Guided MPC planning over zero-shot object objectives
+folo omni plan --model ./runs/arena-omni/weights/best.folo --policy ./runs/arena-omni/policy.folo \
+  --env arena --strategy beam --horizon 4 --objective approach:player:star:2.0 --objective avoid:player:obstacle:1.5
 
-# 6. Grade on the deterministic 6-axis folo-bench::omni suite (pass --mpc-episodes > 0 for Axis 6 closed-loop MPC)
+# 7. Grade on the deterministic 6-axis folo-bench::omni suite (pass --mpc-episodes > 0 for Axis 6 closed-loop MPC)
 folo omni bench --model ./runs/arena-omni/weights/best.folo --env arena --episodes 4 --horizon 8 --mpc-episodes 4 --out ./omni-report.json
 
-# 7. Export unfused F16 inference weights (or pass --info to inspect metadata)
+# 8. Export unfused F16 inference weights (or pass --info to inspect metadata)
 folo omni export --model ./runs/arena-omni/weights/best.folo --dtype f16 --output ./arena-omni-f16.folo
 ```
 
@@ -368,11 +377,14 @@ All tables below are verified measurements from **NVIDIA GeForce RTX 4080 SUPER*
 Reproducible commands:
 
 ```sh
-# GPU speed microbenchmarks (detect_image, OmniRolloutEngine, TemporalDetectEngine,
+# GPU inference & MPC speed microbenchmarks (detect_image, OmniRolloutEngine, TemporalDetectEngine,
 # BatchedOmniRolloutEngine, OmniPlanner vs standalone folo2-n and folo-world-n)
 cargo bench -p folo-omni --bench omni_speed
 
-# Full 6-axis head-to-head showdown on arena and breakout (64×64, Nano, 200 train eps, 12 epochs)
+# GPU training & in-loop validation throughput microbenchmarks (Joint F32/AMP, BPTT, Self-Forcing, perceptual)
+cargo bench -p folo-omni --bench omni_train_speed
+
+# Full 6-axis + 5-way RL/MPC head-to-head showdown on arena and breakout (64×64, Nano, 200 train eps, 12 epochs, 50 RL iters)
 cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both
 ```
 
@@ -380,147 +392,169 @@ cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both
 
 #### 1. Single-image detection (`FoloOmniModel::detect_image` vs `FoloV2Model`, Nano)
 
-| Precision & Size | `FoloOmniModel` | `FoloV2Model` | Throughput Ratio |
-|---|---:|---:|---:|
-| F32 `64×64` | **1.210 ms** (826.6 FPS) | 0.928 ms (1077.9 FPS) | 0.77× |
-| F16 `64×64` | **1.226 ms** (815.4 FPS) | 0.983 ms (1017.3 FPS) | 0.80× |
-| F32 `256×256` | **3.051 ms** (327.8 FPS) | 1.040 ms (961.7 FPS) | 0.34× |
-| F16 `256×256` | **2.909 ms** (343.7 FPS) | 0.999 ms (1000.5 FPS) | 0.34× |
+| Precision & Size | `FoloOmniModel` | `FoloV2Model` | Throughput Ratio | Plan Replays |
+|---|---:|---:|---:|---:|
+| F32 `64×64` | **1.199 ms** (834.0 FPS) | 0.930 ms (1075.8 FPS) | 0.78× | 40/40 |
+| F16 `64×64` | **1.199 ms** (834.1 FPS) | 0.959 ms (1042.8 FPS) | 0.80× | 40/40 |
+| F32 `256×256` | **2.680 ms** (373.1 FPS) | 1.037 ms (963.9 FPS) | 0.39× | 40/40 |
+| F16 `256×256` | **2.442 ms** (409.5 FPS) | 1.006 ms (994.2 FPS) | 0.41× | 40/40 |
 
 #### 2. Autoregressive rollout @ `64×64` (`ForwardPlans::run_many`, Nano)
 
 | Precision & Solver | `OmniRolloutEngine` | Standalone `RolloutEngine` | Plan Replays |
 |---|---:|---:|---:|
-| F32 1-step Euler | **2.493 ms** (401.1 FPS) | 1.341 ms (745.5 FPS) | 30/30 |
-| F32 3-step Euler | **5.465 ms** (183.0 FPS) | 4.117 ms (242.9 FPS) | 30/30 |
-| F16 1-step Euler | **2.364 ms** (423.1 FPS) | 1.310 ms (763.5 FPS) | 30/30 |
-| F16 3-step Euler | **5.241 ms** (190.8 FPS) | 3.866 ms (258.7 FPS) | 30/30 |
+| F32 1-step Euler | **2.483 ms** (402.7 FPS) | 1.360 ms (735.3 FPS) | 30/30 |
+| F32 3-step Euler | **5.048 ms** (198.1 FPS) | 4.033 ms (247.9 FPS) | 30/30 |
+| F16 1-step Euler | **2.369 ms** (422.2 FPS) | 1.307 ms (765.0 FPS) | 30/30 |
+| F16 3-step Euler | **5.015 ms** (199.4 FPS) | 3.993 ms (250.4 FPS) | 30/30 |
 
 #### 3. Streaming `TemporalDetectEngine` @ `64×64` (Nano)
 
-| Precision & Mode | Latency | Throughput |
-|---|---:|---:|
-| F32 `fusion = ON` | 5.578 ms/frame | **179.3 FPS** |
-| F32 `fusion = OFF` | 4.010 ms/frame | **249.4 FPS** |
-| F16 `fusion = ON` | 6.376 ms/frame | **156.8 FPS** |
-| F16 `fusion = OFF` | 5.649 ms/frame | **177.0 FPS** |
+| Precision & Mode | Latency | Throughput | Plan Replays |
+|---|---:|---:|---:|
+| F32 `fusion = ON, ant = ON` | 3.940 ms/frame | **253.8 FPS** | 25/25 |
+| F32 `fusion = OFF, ant = ON` | 3.104 ms/frame | **322.1 FPS** | 25/25 |
+| F32 `fusion = ON, ant = OFF` (`--no-anticipate`) | **2.156 ms/frame** | **463.9 FPS** | 25/25 |
+| F16 `fusion = ON, ant = ON` | 3.997 ms/frame | **250.2 FPS** | 25/25 |
+| F16 `fusion = OFF, ant = ON` | 2.973 ms/frame | **336.3 FPS** | 25/25 |
+| F16 `fusion = ON, ant = OFF` (`--no-anticipate`) | **2.366 ms/frame** | **422.6 FPS** | 25/25 |
 
 #### 4. Batched parallel rollouts (`B = 16`, 1-step Euler @ `64×64`, Nano)
 
 | Engine & Mode | Precision | Latency/Step | Branches/sec | Plan Replays |
 |---|---|---:|---:|---:|
-| `BatchedOmniRolloutEngine` (`step_batch`) | F32 | 7.78 ms | **2,056 br/s** | 0/20 (>256 MiB cap) |
-| `BatchedOmniRolloutEngine` (`lat+future_det`) | F32 | 8.82 ms | **1,814 br/s** | — |
-| `BatchedRolloutEngine` (World baseline) | F32 | 5.72 ms | 2,800 br/s | 20/20 |
-| `BatchedOmniRolloutEngine` (`step_batch`) | F16 | 7.56 ms | **2,117 br/s** | 20/20 |
-| `BatchedOmniRolloutEngine` (`lat+future_det`) | F16 | 8.48 ms | **1,888 br/s** | — |
-| `BatchedRolloutEngine` (World baseline) | F16 | 5.61 ms | 2,850 br/s | 20/20 |
+| `BatchedOmniRolloutEngine` (`step_batch`) | F32 | 7.82 ms | **2,047 br/s** | 20/20 |
+| `BatchedOmniRolloutEngine` (`lat+future_det`) | F32 | 8.22 ms | **1,945 br/s** | 20/20 |
+| `BatchedRolloutEngine` (World baseline) | F32 | 5.74 ms | 2,785 br/s | 20/20 |
+| `BatchedOmniRolloutEngine` (`step_batch`) | F16 | **7.56 ms** | **2,117 br/s** | 20/20 |
+| `BatchedOmniRolloutEngine` (`lat+future_det`) | F16 | **8.05 ms** | **1,988 br/s** | 20/20 |
+| `BatchedRolloutEngine` (World baseline) | F16 | 5.65 ms | 2,832 br/s | 20/20 |
 
-#### 5. GPU MPC planning (`horizon = 6`, 1-step Euler @ `64×64`, Nano)
+#### 5. GPU MPC planning (`horizon = 6`, 1-step Euler @ `64×64`, Nano, 100% plan replays)
 
 | Strategy | Precision | `OmniPlanner` (Rew) | `OmniPlanner` (Obj+Rew) | `WorldPlanner` |
 |---|---|---:|---:|---:|
-| `BeamSearch` (`H=6, W=4, A=4 -> B=16`) | F32 | 47.86 ms (20.9 Hz) | 54.80 ms (18.2 Hz) | 37.39 ms (26.7 Hz) |
-| `CEM` (`H=6, N=16, E=4, it=2`) | F32 | 96.07 ms (10.4 Hz) | 115.02 ms (8.7 Hz) | 74.09 ms (13.5 Hz) |
-| `MPPI` (`H=6, N=16, it=1`) | F32 | 90.98 ms (11.0 Hz) | 102.08 ms (9.8 Hz) | 74.11 ms (13.5 Hz) |
-| `BeamSearch` (`H=6, W=4, A=4 -> B=16`) | F16 | **47.46 ms (21.1 Hz)** | **53.18 ms (18.8 Hz)** | 38.24 ms (26.2 Hz) |
-| `CEM` (`H=6, N=16, E=4, it=2`) | F16 | **93.63 ms (10.7 Hz)** | **111.40 ms (9.0 Hz)** | 74.40 ms (13.4 Hz) |
-| `MPPI` (`H=6, N=16, it=1`) | F16 | **89.25 ms (11.2 Hz)** | **101.85 ms (9.8 Hz)** | 74.00 ms (13.5 Hz) |
+| `BeamSearch` (`H=6, W=4, A=4 -> B=16`) | F32 | 48.50 ms (20.6 Hz) | **51.71 ms (19.3 Hz)** | 37.56 ms (26.6 Hz) |
+| `CEM` (`H=6, N=16, E=4, it=2`) | F32 | 94.90 ms (10.5 Hz) | **102.20 ms (9.8 Hz)** | 75.49 ms (13.2 Hz) |
+| `MPPI` (`H=6, N=16, it=1`) | F32 | 92.27 ms (10.8 Hz) | **99.29 ms (10.1 Hz)** | 81.25 ms (12.3 Hz) |
+| `BeamSearch` (`H=6, W=4, A=4 -> B=16`) | F16 | 49.01 ms (20.4 Hz) | 53.64 ms (18.6 Hz) | 37.45 ms (26.7 Hz) |
+| `CEM` (`H=6, N=16, E=4, it=2`) | F16 | **93.67 ms (10.7 Hz)** | **100.45 ms (10.0 Hz)** | 75.17 ms (13.3 Hz) |
+| `MPPI` (`H=6, N=16, it=1`) | F16 | **87.69 ms (11.4 Hz)** | **94.09 ms (10.6 Hz)** | 74.34 ms (13.5 Hz) |
+
+### GPU training & validation throughput (`omni_train_speed`, Nano)
+
+| Workload (`folo-omni-n` Joint) | Latency / Step | Throughput | Notes |
+|---|---:|---:|---|
+| `64×64` `B=8` F32 `bptt=1` | **44.94 ms/step** | **178.0 samples/s** | `skip=0` |
+| `64×64` `B=4` F32 `bptt=2, mem=16, SF=1` | 84.77 ms/step | 94.4 samples/s | `skip=0` |
+| `128×128` `B=4` F32 `bptt=1` | 66.82 ms/step | 59.9 samples/s | `skip=0` |
+| `64×64` `B=8` AMP `bptt=1` | 51.98 ms/step | 153.9 samples/s | F16 autocast + `GradScaler` |
+| `64×64` `B=8` AMP `bptt=1, SF=1 (k=2)` | 59.84 ms/step | 133.7 samples/s | 2-step Self-Forcing |
+| `64×64` `B=4` AMP `bptt=2, mem=16, SF=1` | 92.74 ms/step | 86.3 samples/s | `skip=0` |
+| `64×64` `B=8` AMP `bptt=1, perc=0.2` | **51.31 ms/step** | **155.9 samples/s** | frozen EMA self-perceptual |
+| `64×64` `B=4×2` AMP `grad_accum=2` | 96.19 ms/step | 83.2 samples/s | accumulated window |
+| `128×128` `B=4` AMP `bptt=1` | 74.38 ms/step | 53.8 samples/s | `skip=0` |
+| In-Loop Joint Val (`64×64`, 4 eps, `H=8`, 4-step) F32 / AMP | **< 50 ms/val** | — | zero-clone batched PSNR + zero-extra-forward `val_det_loss` / `val_map50` (`epoch=780.8 ms` F32, `839.9 ms` AMP) |
 
 ---
 
-### 6-axis head-to-head showdown: `arena` (`64×64`, 200 train eps, 12 epochs, 24 test eps, `H = 16`)
+### 6-axis head-to-head showdown: `arena` (`64×64`, 200 train eps, 12 epochs SOTA + 50 RL iters, 24 test eps, `H = 16`)
 
 #### Axis 1 — Clean single-frame detection
 
 | Model | mAP@0.50 | mAP@0.50:0.95 | Precision | Recall | F1 | Latency (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`folo-omni-n`** | **0.9922** | **0.9699** | **0.9996** | **0.9862** | **0.9929** | **1.39** |
-| `folo2-n` (vision) | 0.9887 | 0.9637 | 0.9979 | 0.9833 | 0.9905 | 2.40 |
+| **`folo-omni-n`** | **0.9876** | **0.9673** | 0.9979 | **0.9878** | **0.9928** | 1.62 |
+| `folo2-n` (vision) | 0.9848 | 0.9609 | **0.9991** | 0.9819 | 0.9904 | **1.54** |
 | `folo-world-n` (world) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axis 2 — Temporal stress & occlusion recovery (Severity 3)
 
 | Model | Condition | Stateless mAP@0.50 | Temporal mAP@0.50 | Recovery Delta |
 |---|---|---:|---:|---:|
-| **`folo-omni-n` (fusion=ON)** | `occlusion` | 0.6350 | **0.7633** | **+0.1283** |
-| **`folo-omni-n` (fusion=ON)** | `noise` | 0.9900 | **0.9900** | +0.0000 |
-| **`folo-omni-n` (fusion=ON)** | `low_light` | **0.9910** | **0.9889** | -0.0021 |
-| `folo-omni-n` (fusion=OFF) | `occlusion` | 0.6350 | 0.6350 | +0.0000 |
-| `folo2-n` (vision) | `occlusion` | 0.5678 | 0.5678 | +0.0000 |
-| `folo2-n` (vision) | `noise` | 0.9844 | 0.9844 | +0.0000 |
-| `folo2-n` (vision) | `low_light` | 0.2793 | 0.2793 | +0.0000 |
+| **`folo-omni-n` (fusion=ON)** | `occlusion` | 0.7105 | **0.9125** | **+0.2019** |
+| **`folo-omni-n` (fusion=ON)** | `noise` | 0.9876 | **0.9888** | **+0.0013** |
+| **`folo-omni-n` (fusion=ON)** | `low_light` | **0.9887** | **0.9870** | -0.0016 |
+| `folo-omni-n` (fusion=OFF) | `occlusion` | 0.7105 | 0.7105 | +0.0000 |
+| `folo2-n` (vision) | `occlusion` | 0.5643 | 0.5643 | +0.0000 |
+| `folo2-n` (vision) | `noise` | 0.9825 | 0.9825 | +0.0000 |
+| `folo2-n` (vision) | `low_light` | 0.4556 | 0.4556 | +0.0000 |
 
 #### Axis 3 — Anticipatory future detection (`FuturePyramid`, zero pixel re-encode)
 
 | Model | `h=1` | `h=2` | `h=4` | `h=8` | `h=16` |
 |---|---:|---:|---:|---:|---:|
-| **`folo-omni-n`** | **0.9922** | **0.9796** | **0.9419** | **0.6948** | **0.4523** |
+| **`folo-omni-n`** | **0.9917** | **0.9845** | **0.9625** | **0.7396** | **0.4583** |
 | `folo2-n` / `folo-world-n` | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axes 4 & 5 — World rollout fidelity, entity persistence & counterfactual ACS
 
 | Model | PSNR@1 | PSNR@1..16 (mean) | SSIM@1 | SSIM@1..16 (mean) | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Pix-ACS | Obj-ACS | FPS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`folo-omni-n`** | **40.23** | **24.96** | **0.9932** | 0.8855 | **+7.17** | **0.9663** | 0.0255 | **0.0294** | **1.000** | **1.000** | 164.1 |
-| `folo-world-n` | 39.31 | 24.84 | 0.9924 | **0.8873** | +7.04 | 0.9653 | **0.0252** | 0.0361 | **1.000** | — (n/a) | 212.8 |
+| **`folo-omni-n`** | **40.87** | **25.23** | **0.9936** | **0.8881** | **+7.44** | **0.9710** | **0.0263** | **0.0292** | **1.000** | **1.000** | 149.8 |
+| `folo-world-n` | 39.66 | 24.60 | 0.9927 | 0.8835 | +6.80 | 0.9673 | 0.0280 | 0.0295 | **1.000** | — (n/a) | 202.4 |
 
-#### Axis 6 — Closed-loop MPC control (`16` episodes × `48` steps, `CEM H=6`)
+#### Axis 6 — Closed-loop RL & MPC control (`16` episodes × `48` steps, `CEM H=6`, RL 50 iters in 9.4 s)
 
 | Policy | Mean Return | Mean Survival Steps | Plan Latency (ms) | Plan Hz |
 |---|---:|---:|---:|---:|
-| **`OmniPlanner` (Obj+Rew)** | **+3.062** | 48.00 | 209.43 | 4.8 |
-| `WorldPlanner` (Rew-only) | +1.000 | 48.00 | 118.24 | 8.5 |
+| `Omni Imagination RL Actor` | +0.125 | 48.00 | **3.68** | **272.1** |
+| **`Omni Policy-Guided MPC`** | **+2.875** | 48.00 | 342.06 | 2.9 |
+| **`Omni Object-Aware MPC`** | **+2.938** | 48.00 | 164.43 | 6.1 |
+| `World Reward-Only MPC` | +1.000 | 48.00 | 114.98 | 8.7 |
 | `Random Policy` | +0.500 | 48.00 | 0.00 | — |
 
 ---
 
-### 6-axis head-to-head showdown: `breakout` (`64×64`, 200 train eps, 12 epochs, 24 test eps, `H = 16`)
+### 6-axis head-to-head showdown: `breakout` (`64×64`, 200 train eps, 12 epochs SOTA + 50 RL iters, 24 test eps, `H = 16`)
 
 #### Axis 1 — Clean single-frame detection (`breakout`)
 
 | Model | mAP@0.50 | mAP@0.50:0.95 | Precision | Recall | F1 | Latency (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`folo-omni-n`** | 0.9054 | **0.7139** | 0.9839 | 0.8969 | 0.9372 | 1.69 |
-| `folo2-n` (vision) | **0.9430** | 0.6022 | **0.9928** | **0.9401** | **0.9650** | **1.41** |
+| **`folo-omni-n`** | 0.9051 | 0.7411 | 0.9831 | 0.8966 | 0.9368 | 1.41 |
+| `folo2-n` (vision) | **0.9334** | **0.8001** | **0.9957** | **0.9293** | **0.9600** | **1.37** |
 | `folo-world-n` (world) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axis 2 — Temporal stress (Severity 3, `breakout`)
 
 | Model | Condition | Stateless mAP@0.50 | Temporal mAP@0.50 | Recovery Delta |
 |---|---|---:|---:|---:|
-| **`folo-omni-n` (fusion=ON)** | `occlusion` | **0.8406** | **0.8346** | -0.0059 |
-| **`folo-omni-n` (fusion=ON)** | `noise` | 0.8988 | 0.8960 | -0.0027 |
-| **`folo-omni-n` (fusion=ON)** | `low_light` | 0.8898 | **0.8899** | +0.0001 |
-| `folo2-n` (vision) | `occlusion` | 0.5578 | 0.5578 | +0.0000 |
-| `folo2-n` (vision) | `noise` | **0.9427** | **0.9427** | +0.0000 |
-| `folo2-n` (vision) | `low_light` | 0.1144 | 0.1144 | +0.0000 |
+| **`folo-omni-n` (fusion=ON)** | `occlusion` | **0.8487** | **0.8461** | -0.0026 |
+| **`folo-omni-n` (fusion=ON)** | `noise` | 0.8953 | 0.8955 | +0.0001 |
+| **`folo-omni-n` (fusion=ON)** | `low_light` | 0.8869 | **0.8897** | **+0.0029** |
+| `folo2-n` (vision) | `occlusion` | 0.5766 | 0.5766 | +0.0000 |
+| `folo2-n` (vision) | `noise` | **0.9301** | **0.9301** | +0.0000 |
+| `folo2-n` (vision) | `low_light` | 0.3498 | 0.3498 | +0.0000 |
 
 #### Axis 3 — Anticipatory future detection (`FuturePyramid`, zero pixel re-encode, `breakout`)
 
 | Model | `h=1` | `h=2` | `h=4` | `h=8` | `h=16` |
 |---|---:|---:|---:|---:|---:|
-| **`folo-omni-n`** | **0.9218** | **0.9097** | **0.9229** | **0.6249** | **0.6721** |
+| **`folo-omni-n`** | **0.9253** | **0.9121** | **0.9253** | **0.6859** | **0.7543** |
 | `folo2-n` / `folo-world-n` | — (n/a) | — (n/a) | — (n/a) | — (n/a) | — (n/a) |
 
 #### Axes 4 & 5 — World rollout fidelity, entity persistence & counterfactual ACS (`breakout`)
 
 | Model | PSNR@1 | PSNR@1..16 (mean) | SSIM@1 | SSIM@1..16 (mean) | ΔCL-PSNR | Ent-F1 | CentErr | Rew-MAE | Pix-ACS | Obj-ACS | FPS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`folo-omni-n`** | **49.98** | **34.91** | **0.9985** | **0.9741** | **+14.70** | **0.9978** | **0.0009** | **0.0292** | **1.000** | **1.000** | 154.0 |
-| `folo-world-n` | 27.33 | 21.92 | 0.9512 | 0.8616 | +1.71 | 0.9565 | 0.0029 | 0.7155 | **1.000** | — (n/a) | 205.1 |
+| **`folo-omni-n`** | **52.37** | **37.36** | **0.9989** | **0.9835** | **+17.16** | **0.9987** | **0.0005** | **0.0350** | **1.000** | **1.000** | 166.8 |
+| `folo-world-n` | 23.48 | 20.19 | 0.9390 | 0.8785 | -0.02 | 0.9883 | 0.0160 | 0.5581 | 0.312 | — (n/a) | 200.8 |
 
-#### Axis 6 — Closed-loop MPC control (`16` episodes × `48` steps, `BeamSearch H=6, W=5`, `breakout`)
+#### Axis 6 — Closed-loop RL & MPC control (`16` episodes × `48` steps, `BeamSearch H=6, W=5`, `breakout`, RL 50 iters in 7.5 s)
 
 | Policy | Mean Return | Mean Survival Steps | Plan Latency (ms) | Plan Hz |
 |---|---:|---:|---:|---:|
-| **`OmniPlanner` (Obj+Rew)** | **+2.812** | **48.00 / 48.00** | 74.48 | 13.4 |
-| `WorldPlanner` (Rew-only) | +1.750 | 43.06 / 48.00 | 38.89 | 25.7 |
-| `Random Policy` | +0.625 | 31.00 / 48.00 | 0.00 | — |
+| `Omni Imagination RL Actor` | +0.500 | 28.88 | **3.25** | **307.4** |
+| **`Omni Policy-Guided MPC`** | **+2.562** | **48.00 / 48.00** | 66.17 | 15.1 |
+| **`Omni Object-Aware MPC`** | **+2.688** | **48.00 / 48.00** | **50.88** | **19.7** |
+| `World Reward-Only MPC` | +0.500 | 29.38 | 36.27 | 27.6 |
+| `Random Policy` | +0.625 | 31.00 | 0.00 | — |
 
-Full hill-climb breakdown (caching `vision_plans` for a **6.1×** F16 detection speedup, `prev_n3` caching for a **2.02×**
-rollout speedup, entity-targeted occlusions + `[0, 1]` `gamma` projection, rebalanced multi-task weights, and localized
-DFL box bias priors): [examples/omni-arena/README.md](../examples/omni-arena/README.md).
+Full hill-climb breakdown (GPU-plan-compiled `TemporalDetectEngine` up to **463.9 FPS**, 100% `ForwardPlans` replays
+across `B=16` F32/F16 rollouts and `FuturePyramid` decoding, `OmniObjectiveConfig::sota()` + `OmniBestMetric::joint_balanced()`
+pushing `arena` occlusion recovery to **0.9125 (+0.2019)** and `breakout` PSNR@1 to **52.37 dB**, plus native DreamerV3/TD-MPC2
+Imagination RL): [examples/omni-arena/README.md](../examples/omni-arena/README.md).
 
 ## Related docs
 

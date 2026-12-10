@@ -19,8 +19,8 @@ use crate::world::rollout::fit_frame;
 use crate::world::{device_label, invalid_config, resolve_world_device, solver_name, validate_env_name};
 
 use super::{
-    SharedOmniModel, check_omni_action_space_compat, describe_action, load_omni_model, load_rgb_image,
-    model_size_u32, omni_error, resolve_omni_action_space,
+    SharedOmniModel, check_omni_action_space_compat, describe_action, load_omni_model, load_omni_policy,
+    load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
 };
 
 #[derive(Debug, Clone)]
@@ -65,11 +65,20 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     let omni_planner_cfg =
         OmniPlannerConfig::new(planner_cfg.clone(), parsed_objs.planner_objectives.clone())
             .with_nms(nms)
-            .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
+            .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
+            .with_policy_prior_fraction(args.policy_prior_fraction)
+            .with_policy_prior_weight(args.policy_prior_weight);
 
     let shared = SharedOmniModel::new(model);
     let mut planner = OmniPlanner::new(shared.clone(), sample, action_space.clone(), omni_planner_cfg)
         .map_err(|e| omni_error("omni plan", e))?;
+    let policy_guided = if let Some(ref policy_path) = args.policy {
+        let (ac, _ac_meta) = load_omni_policy(policy_path, device)?;
+        planner = planner.with_actor_critic(ac).map_err(|e| omni_error("omni plan", e))?;
+        true
+    } else {
+        false
+    };
 
     let t_all = Instant::now();
     let mut total_planning_ms = 0.0f64;
@@ -213,6 +222,10 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         "denoise_steps": denoise_steps,
         "strategy": strategy_arg.as_str(),
         "horizon": planner_cfg.horizon,
+        "policy_guided": policy_guided,
+        "policy": args.policy.as_deref().map(json::path),
+        "policy_prior_fraction": args.policy_prior_fraction,
+        "policy_prior_weight": args.policy_prior_weight,
         "objectives": parsed_objs.wire_specs,
         "steps_executed": decisions.len(),
         "best_action": best_action,
@@ -229,9 +242,10 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     folo_api::json::clean_floats(&mut rec);
     out.record(&rec);
     out.human(format!(
-        "omni plan ({}, {source_kind}, horizon={})  {} decision(s)  mean_plan={mean_plan_ms:.2} ms ({plan_hz:.1} Hz) in {secs:.2}s",
+        "omni plan ({}, {source_kind}, horizon={}, policy={})  {} decision(s)  mean_plan={mean_plan_ms:.2} ms ({plan_hz:.1} Hz) in {secs:.2}s",
         strategy_arg.as_str(),
         planner_cfg.horizon,
+        if policy_guided { "on" } else { "off" },
         decisions.len(),
     ));
     Ok(())
@@ -276,6 +290,18 @@ fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
         return Err(invalid_config(format!(
             "--terminal-penalty must be finite and >= 0, got {}",
             args.terminal_penalty
+        )));
+    }
+    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.policy_prior_fraction)) {
+        return Err(invalid_config(format!(
+            "--policy-prior-fraction must be finite in 0..=1, got {}",
+            args.policy_prior_fraction
+        )));
+    }
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.policy_prior_weight)) {
+        return Err(invalid_config(format!(
+            "--policy-prior-weight must be finite and >= 0, got {}",
+            args.policy_prior_weight
         )));
     }
     if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.conf)) {

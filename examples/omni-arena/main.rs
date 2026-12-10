@@ -52,6 +52,7 @@ struct CliArgs {
     omni_epochs: u32,
     world_epochs: u32,
     vision_epochs: u32,
+    rl_iters: Option<usize>,
     batch_size: usize,
     lr: f64,
     amp: bool,
@@ -77,6 +78,7 @@ impl Default for CliArgs {
             omni_epochs: 12,
             world_epochs: 12,
             vision_epochs: 12,
+            rl_iters: None,
             batch_size: 32,
             lr: 1.0e-3,
             amp: false,
@@ -158,6 +160,10 @@ fn parse_args() -> CliArgs {
                 i += 1;
                 cfg.vision_epochs = args[i].parse().expect("valid vision-epochs");
             }
+            "--rl-iters" if i + 1 < args.len() => {
+                i += 1;
+                cfg.rl_iters = Some(args[i].parse().expect("valid rl-iters"));
+            }
             "--batch-size" if i + 1 < args.len() => {
                 i += 1;
                 cfg.batch_size = args[i].parse().expect("valid batch-size");
@@ -193,6 +199,7 @@ fn parse_args() -> CliArgs {
                 cfg.omni_epochs = 4;
                 cfg.world_epochs = 4;
                 cfg.vision_epochs = 4;
+                cfg.rl_iters = Some(8);
                 cfg.batch_size = 16;
             }
             other => {
@@ -200,7 +207,7 @@ fn parse_args() -> CliArgs {
                 eprintln!(
                     "Usage: omni-arena [--device gpu|cpu] [--env arena|breakout|both] [--scale folo-omni-n] \
                      [--size 64] [--train-episodes N] [--episode-steps N] [--test-episodes N] [--horizon 16] \
-                     [--mpc-episodes 16] [--mpc-steps 48] [--epochs N] [--batch-size 32] [--lr 1e-3] \
+                     [--mpc-episodes 16] [--mpc-steps 48] [--epochs N] [--rl-iters 50] [--batch-size 32] [--lr 1e-3] \
                      [--amp|--no-amp] [--seed 42] [--json-out PATH] [--fast-smoke]"
                 );
                 std::process::exit(2);
@@ -222,6 +229,8 @@ struct EnvShowdownReport {
     omni_steps: u64,
     world_steps: u64,
     omni_train_s: f64,
+    rl_train_s: f64,
+    rl_iters: usize,
     world_train_s: f64,
     vision_train_s: f64,
     omni_fusion_on: OmniEvalReport,
@@ -349,13 +358,22 @@ fn print_env_summary(rep: &EnvShowdownReport) {
         );
     }
 
-    // Axis 6: Closed-Loop MPC Control
-    println!("\n### Axis 6 — Closed-Loop MPC Control ({} episodes)", rep.closed_loop.omni_mpc.episodes);
+    // Axis 6: Closed-Loop Control (Imagination RL Actor, Policy-Guided MPC, Object-Aware MPC, World MPC, Random)
+    println!(
+        "\n### Axis 6 — Closed-Loop RL & MPC Control ({} episodes, RL trained {} iters in {:.1}s)",
+        rep.closed_loop.omni_mpc.episodes, rep.rl_iters, rep.rl_train_s
+    );
     println!("| Policy | Mean Return | Mean Survival Steps | Plan Latency (ms) | Plan Hz |");
     println!("|---|---:|---:|---:|---:|");
-    for m in [&rep.closed_loop.omni_mpc, &rep.closed_loop.world_mpc, &rep.closed_loop.random] {
+    for m in [
+        &rep.closed_loop.omni_rl_actor,
+        &rep.closed_loop.omni_policy_mpc,
+        &rep.closed_loop.omni_mpc,
+        &rep.closed_loop.world_mpc,
+        &rep.closed_loop.random,
+    ] {
         println!(
-            "| {:<24} | {:+.3} | {:.2} | {:.2} | {:.1} |",
+            "| {:<26} | {:+.3} | {:.2} | {:.2} | {:.1} |",
             m.policy_name, m.mean_return, m.mean_survival_steps, m.plan_ms_mean, m.plan_hz
         );
     }
@@ -403,14 +421,17 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
     let n_val_yolo = export_world_split_to_yolo(&world_dir, "val", &yolo_dir, 1).expect("export val");
     println!("   exported exact YOLO frames: train={n_train_yolo}, val={n_val_yolo}");
 
-    // 2. Train all 3 matched Nano models on the EXACT SAME training data.
+    // 2. Train all 3 matched Nano models + DreamerV3/TD-MPC2 OmniActorCritic on the EXACT SAME training data.
+    let rl_iters = args.rl_iters.unwrap_or(if device.is_cpu() { 8 } else { 50 });
     let train_params = ShowdownTrainParams {
+        env_name: env_name.into(),
         scale: args.scale,
         size: args.size,
         context_len,
         omni_epochs: args.omni_epochs,
         world_epochs: args.world_epochs,
         vision_epochs: args.vision_epochs,
+        rl_iters,
         batch_size: args.batch_size,
         lr: args.lr,
         amp: args.amp,
@@ -483,9 +504,9 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
         StandaloneVisionEntry::new(format!("{} (vision)", trained.v2_arch), trained.vision);
     let standalone_vision = evaluate_omni_entry(&bench_cfg, &mut entry_vision).expect("eval vision");
 
-    // 4. Axis 6 — Closed-loop MPC showdown (OmniPlanner vs WorldPlanner vs Random)
+    // 4. Axis 6 — Closed-loop RL & MPC showdown (RL Actor vs Policy-Guided MPC vs Object-Aware MPC vs World MPC vs Random)
     println!(
-        "\n[Axis 6] Closed-Loop MPC Showdown on {env_name} ({} episodes x {} steps)...",
+        "\n[Axis 6] Closed-Loop RL & MPC Showdown on {env_name} ({} episodes x {} steps)...",
         args.mpc_episodes, args.mpc_steps
     );
     let mpc_sample = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
@@ -510,6 +531,7 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
         mpc_sample,
         &mpc_planner_cfg,
         &trained.omni,
+        trained.actor_critic,
         &trained.world,
     );
 
@@ -527,6 +549,8 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
         omni_steps: trained.omni_steps,
         world_steps: trained.world_steps,
         omni_train_s: trained.omni_train_s,
+        rl_train_s: trained.rl_train_s,
+        rl_iters: trained.rl_iters,
         world_train_s: trained.world_train_s,
         vision_train_s: trained.vision_train_s,
         omni_fusion_on,

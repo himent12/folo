@@ -9,7 +9,7 @@ mod prep;
 pub(crate) mod rollout;
 pub(crate) mod synth;
 pub(crate) mod train;
-mod vae;
+pub(crate) mod vae;
 
 use std::path::Path;
 use std::time::Instant;
