@@ -222,6 +222,9 @@ struct VideoTelemetryReport {
 }
 
 fn validate_clips_manifest(manifest: &ClipsManifest) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(ref hint) = manifest.model_frames_subdir {
+        validate_subdir_name("model_frames_subdir", hint)?;
+    }
     if manifest.model_hz == 0 {
         return Err("clips_manifest.json has model_hz=0 (expected > 0)".into());
     }
@@ -734,22 +737,52 @@ mod tests {
 
     #[test]
     fn validate_clips_manifest_checks_rates_ticks_and_actions() {
-        let ok = ClipsManifest { video_fps: 20, model_hz: 4, clips: vec![sample_clip(4, vec![0, 1, 2])] };
+        let ok = ClipsManifest {
+            video_fps: 20,
+            model_hz: 4,
+            model_frames_subdir: Some("model_256".into()),
+            clips: vec![sample_clip(4, vec![0, 1, 2])],
+        };
         assert!(validate_clips_manifest(&ok).is_ok());
 
-        let zero_hz =
-            ClipsManifest { video_fps: 20, model_hz: 0, clips: vec![sample_clip(4, vec![0, 1, 2])] };
+        let bad_hint = ClipsManifest {
+            video_fps: 20,
+            model_hz: 4,
+            model_frames_subdir: Some("../escape".into()),
+            clips: vec![sample_clip(4, vec![0, 1, 2])],
+        };
+        assert!(validate_clips_manifest(&bad_hint).is_err());
+
+        let zero_hz = ClipsManifest {
+            video_fps: 20,
+            model_hz: 0,
+            model_frames_subdir: None,
+            clips: vec![sample_clip(4, vec![0, 1, 2])],
+        };
         assert!(validate_clips_manifest(&zero_hz).is_err());
 
-        let zero_fps =
-            ClipsManifest { video_fps: 0, model_hz: 4, clips: vec![sample_clip(4, vec![0, 1, 2])] };
+        let zero_fps = ClipsManifest {
+            video_fps: 0,
+            model_hz: 4,
+            model_frames_subdir: None,
+            clips: vec![sample_clip(4, vec![0, 1, 2])],
+        };
         assert!(validate_clips_manifest(&zero_fps).is_err());
 
-        let zero_ticks = ClipsManifest { video_fps: 20, model_hz: 4, clips: vec![sample_clip(0, vec![])] };
+        let zero_ticks = ClipsManifest {
+            video_fps: 20,
+            model_hz: 4,
+            model_frames_subdir: None,
+            clips: vec![sample_clip(0, vec![])],
+        };
         assert!(validate_clips_manifest(&zero_ticks).is_err());
 
-        let short_acts =
-            ClipsManifest { video_fps: 20, model_hz: 4, clips: vec![sample_clip(4, vec![0, 1])] };
+        let short_acts = ClipsManifest {
+            video_fps: 20,
+            model_hz: 4,
+            model_frames_subdir: None,
+            clips: vec![sample_clip(4, vec![0, 1])],
+        };
         assert!(validate_clips_manifest(&short_acts).is_err());
     }
 

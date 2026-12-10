@@ -235,8 +235,9 @@ existing `192×192` Phase-1/v2 artifacts:
   `--meta-name`) for any multiple of 32 (`>= 32`), validates `frames_<size>/`, writes `[size, size]` into `.fep`
   headers and `WorldManifest`, and atomically stages `dataset_meta.json` inside `<dataset_subdir>/` (which
   `omni-poe2 eval` prefers first). `omni-poe2 video-infer` supports `--sample-steps <N>`, resolves `clips_manifest.json`
-  and `model_<res>/` atomically within a single demo directory (preferring `model_<res_w>/`, then `model_192/`, then
-  any existing `model_*` inside that manifest directory, resizing cleanly with Catmull-Rom), and records
+  and `model_<res>/` atomically within a single demo directory (preferring the manifest's `"model_frames_subdir"` hint
+  first, then `model_<res_w>/`, then `model_192/`, then any existing `model_*` inside that manifest directory, resizing
+  cleanly with Catmull-Rom), and records
   `memory_channels` in `telemetry.json` so `render_poe2_hud.py` renders `MEM <n>` and `256×256` badges in the HUD header.
 
 ```sh
