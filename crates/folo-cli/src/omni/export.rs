@@ -53,7 +53,13 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
         .hint("pass an omni `.folo` file written by `folo omni train` or `folo omni export`"));
     }
     let source = if opened.has_ema() { "ema" } else { "model" };
-    let metrics = opened.as_custom_metadata().and_then(|cm| cm.metrics.clone());
+    let (metrics, vae_extra) = opened.as_custom_metadata().map_or((None, Vec::new()), |cm| {
+        let extra = ["folo.omni.vae_fingerprint", "folo.omni.vae_latent_scale"]
+            .into_iter()
+            .filter_map(|k| cm.extra.get(k).map(|v| (k.to_string(), v.clone())))
+            .collect();
+        (cm.metrics.clone(), extra)
+    });
     drop(opened);
 
     let (model, meta) = load_omni_weights(&args.model).map_err(|e| omni_weights_error(&args.model, e))?;
@@ -61,7 +67,11 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
         OmniExportDtypeArg::F16 => (FloatDType::F16, "folo-f16", "f16"),
         OmniExportDtypeArg::F32 => (FloatDType::F32, "folo-f32", "f32"),
     };
-    let cm = meta.to_custom_metadata(FileKind::Weights, metrics).map_err(|e| omni_error("omni export", e))?;
+    let mut cm =
+        meta.to_custom_metadata(FileKind::Weights, metrics).map_err(|e| omni_error("omni export", e))?;
+    for (k, v) in vae_extra {
+        cm.extra.insert(k, v);
+    }
     let fm = FileMetadata::from(cm);
     let params = model.param_count();
     let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();

@@ -17,4 +17,5 @@ pub use checkpoint::{
     save_omni_checkpoint, transfer_from_world_or_vision,
 };
 pub use config::{OmniBestMetric, OmniEpochReport, OmniTrainConfig, OmniTrainSummary};
+pub use latent::vae_fingerprint;
 pub use trainer::{OmniStepBudgetOutcome, OmniTrainer};

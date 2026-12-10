@@ -393,7 +393,7 @@ fn inspect(args: WorldVaeInspectArgs, out: Out) -> Result<(), CliError> {
 
 // ---- shared VAE loading helpers ----------------------------------------------------------------------------------
 
-pub(super) fn load_world_vae_model(
+pub(crate) fn load_world_vae_model(
     path: &Path,
     device: Device,
 ) -> Result<(WorldVae, WorldVaeMeta), CliError> {

@@ -57,7 +57,7 @@ fn save_tiny_omni_custom(
 fn describe_omni_covers_every_subcommand_and_flag() {
     let desc = cmd_ok(&["describe", "omni"], "");
     let subs: Vec<&str> = varr(&desc["subcommands"]).iter().map(|c| vs(&c["name"])).collect();
-    for want in ["synth", "train", "detect", "rollout", "plan", "bench", "export"] {
+    for want in ["synth", "train", "rl-train", "detect", "rollout", "plan", "bench", "export"] {
         assert!(subs.contains(&want), "missing `folo omni {want}` in {subs:?}");
     }
 
@@ -75,6 +75,20 @@ fn describe_omni_covers_every_subcommand_and_flag() {
         "resume",
         "transfer_from",
         "rare_class_oversample",
+        "sota",
+        "motion_flow_weight",
+        "jepa_cosine_weight",
+        "jepa_use_ema_target",
+        "no_jepa_use_ema_target",
+        "context_corrupt_prob",
+        "freeze_encoder_epochs",
+        "encoder_lr_scale",
+        "dynamics_lr_scale",
+        "best_metric",
+        "aux_vision",
+        "aux_vision_every",
+        "aux_vision_weight",
+        "vae",
         "seed",
         "amp",
     ] {
@@ -89,16 +103,67 @@ fn describe_omni_covers_every_subcommand_and_flag() {
 
     let detect_desc = cmd_ok(&["describe", "omni", "detect"], "");
     let detect_args: Vec<&str> = varr(&detect_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
-    for want in
-        ["model", "image", "frames", "dataset", "predictive_fusion", "anticipate", "conf", "iou", "device"]
-    {
+    for want in [
+        "model",
+        "image",
+        "frames",
+        "dataset",
+        "predictive_fusion",
+        "anticipate",
+        "no_anticipate",
+        "conf",
+        "iou",
+        "device",
+    ] {
         assert!(detect_args.contains(&want), "missing `folo omni detect` arg `{want}` in {detect_args:?}");
     }
 
     let plan_desc = cmd_ok(&["describe", "omni", "plan"], "");
     let plan_args: Vec<&str> = varr(&plan_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
-    for want in ["model", "strategy", "horizon", "samples", "objectives", "env", "image", "device"] {
+    for want in [
+        "model",
+        "strategy",
+        "horizon",
+        "samples",
+        "objectives",
+        "policy",
+        "policy_prior_fraction",
+        "policy_prior_weight",
+        "env",
+        "image",
+        "device",
+    ] {
         assert!(plan_args.contains(&want), "missing `folo omni plan` arg `{want}` in {plan_args:?}");
+    }
+
+    let rl_desc = cmd_ok(&["describe", "omni", "rl-train"], "");
+    let rl_args: Vec<&str> = varr(&rl_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
+    for want in [
+        "weights",
+        "vae",
+        "dataset",
+        "output",
+        "resume",
+        "objectives",
+        "iterations",
+        "batch_size",
+        "horizon",
+        "gamma",
+        "lambda",
+        "actor_lr",
+        "critic_lr",
+        "offline_critic_weight",
+        "bc_weight",
+        "steps",
+        "solver",
+        "hidden_dim",
+        "critics",
+        "amp",
+        "no_amp",
+        "seed",
+        "device",
+    ] {
+        assert!(rl_args.contains(&want), "missing `folo omni rl-train` arg `{want}` in {rl_args:?}");
     }
 
     // Verify non-negative bounds are advertised in `folo describe`.

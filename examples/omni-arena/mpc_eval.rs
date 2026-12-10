@@ -1,13 +1,20 @@
-//! Axis 6 — Closed-loop MPC head-to-head episode control evaluation on real environments:
-//! compares `OmniPlanner` (Object-Aware + Neural Reward MPC), standalone `WorldPlanner`
-//! (Reward-only MPC), and `Random Policy` on identical deterministic episode seeds.
+//! Axis 6 — Closed-loop control head-to-head evaluation on real environments:
+//! compares:
+//! 1. **Omni Imagination RL Actor** (`OmniActorCritic::select_action` — sub-ms reflex!)
+//! 2. **Omni Policy-Guided MPC** (`OmniPlanner` + `OmniActorCritic` TD-MPC2 proposals & terminal critic)
+//! 3. **Omni Object-Aware MPC** (`OmniPlanner` without policy prior)
+//! 4. **World Reward-Only MPC** (standalone `WorldPlanner`)
+//! 5. **Random Policy**
+//!
+//! Evaluated on identical deterministic episode seeds.
 
 use std::time::Instant;
 
 use folo_core::Device;
+use folo_core::rng::Rng as CoreRng;
 use folo_data::world::{Action, EnvConfig, Policy, PolicyKind, ScriptedPolicy, create_env};
 use folo_data::{Rng, mix_seed};
-use folo_omni::{FoloOmniModel, OmniPlanner, OmniPlannerConfig};
+use folo_omni::{FoloOmniModel, OmniActorCritic, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::{FlowWorldModel, PlannerConfig, SampleConfig, WorldPlanner};
@@ -32,9 +39,12 @@ pub struct ClosedLoopMetrics {
     pub plan_hz: f64,
 }
 
-/// Complete Axis 6 closed-loop comparison across `OmniPlanner`, `WorldPlanner`, and `Random`.
+/// Complete Axis 6 closed-loop comparison across Imagination RL Actor, Policy-Guided MPC,
+/// Object-Aware MPC, standalone `WorldPlanner`, and `Random`.
 #[derive(Clone, Debug, Serialize)]
 pub struct ClosedLoopShowdown {
+    pub omni_rl_actor: ClosedLoopMetrics,
+    pub omni_policy_mpc: ClosedLoopMetrics,
     pub omni_mpc: ClosedLoopMetrics,
     pub world_mpc: ClosedLoopMetrics,
     pub random: ClosedLoopMetrics,
@@ -128,7 +138,7 @@ where
     }
 }
 
-/// Evaluate `OmniPlanner` vs standalone `WorldPlanner` vs `Random Policy` on `episodes` closed-loop rollouts.
+/// Evaluate all 5 Axis 6 closed-loop controllers on `episodes` deterministic rollouts.
 #[allow(clippy::too_many_arguments)]
 pub fn run_closed_loop_showdown(
     env_name: &str,
@@ -140,6 +150,7 @@ pub fn run_closed_loop_showdown(
     sample_cfg: SampleConfig,
     planner_cfg: &PlannerConfig,
     omni_model: &FoloOmniModel,
+    actor_critic: OmniActorCritic,
     world_model: &FlowWorldModel,
 ) -> ClosedLoopShowdown {
     let probe_env = create_env(
@@ -150,10 +161,81 @@ pub fn run_closed_loop_showdown(
     let action_space = probe_env.action_space();
     let dev = omni_model.device();
     let det_sample = sample_cfg.with_deterministic_init(true);
-
-    // 1. OmniPlanner (Object-Aware + Neural Reward MPC)
     let objectives = omni_objectives_for_env(env_name);
     let nms = NmsConfig { conf: 0.25, iou: 0.50, ..NmsConfig::default() };
+
+    // 1. Omni Imagination RL Actor (`OmniActorCritic::select_action`, sub-ms reflex)
+    let mut rl_engine = OmniRolloutEngine::new(
+        omni_model.clone_weights().expect("clone omni for rl eval"),
+        det_sample,
+        seed ^ 0x524C_E7A1,
+    )
+    .expect("OmniRolloutEngine::new");
+    let mut rl_rng = CoreRng::seed(seed ^ 0x524C_AC70);
+    let omni_rl_actor = run_episodes(
+        "Omni Imagination RL Actor",
+        env_name,
+        size,
+        context_len,
+        episodes,
+        max_steps,
+        seed,
+        dev,
+        |frames, actions, space, ep_idx| {
+            sync_dev(dev);
+            let t0 = Instant::now();
+            rl_engine
+                .reset_frames_with_actions(frames, actions, Some(seed ^ (ep_idx as u64)))
+                .expect("reset_frames_with_actions");
+            let act = actor_critic
+                .select_action(rl_engine.omni_model(), rl_engine.state(), space, true, &mut rl_rng)
+                .expect("select_action");
+            sync_dev(dev);
+            (act, t0.elapsed().as_secs_f64() * 1000.0)
+        },
+    );
+
+    // 2. Omni Policy-Guided MPC (`OmniPlanner` + `OmniActorCritic`)
+    let pg_cfg = OmniPlannerConfig::new(planner_cfg.clone(), objectives.clone())
+        .with_nms(nms.clone())
+        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
+        .with_policy_prior_fraction(0.25)
+        .with_policy_prior_weight(0.15);
+    let mut pg_planner = OmniPlanner::new(
+        omni_model.clone_weights().expect("clone omni for policy-guided mpc"),
+        det_sample,
+        action_space.clone(),
+        pg_cfg,
+    )
+    .expect("OmniPlanner::new")
+    .with_actor_critic(actor_critic)
+    .expect("with_actor_critic");
+    let mut last_pg_ep = usize::MAX;
+    let omni_policy_mpc = run_episodes(
+        "Omni Policy-Guided MPC",
+        env_name,
+        size,
+        context_len,
+        episodes,
+        max_steps,
+        seed,
+        dev,
+        |frames, actions, _, ep_idx| {
+            if ep_idx != last_pg_ep {
+                pg_planner.reset_warm_start();
+                last_pg_ep = ep_idx;
+            }
+            sync_dev(dev);
+            let t0 = Instant::now();
+            let res = pg_planner
+                .plan_from_context_frames_with_actions(frames, actions)
+                .expect("policy-guided plan");
+            sync_dev(dev);
+            (res.best_action, t0.elapsed().as_secs_f64() * 1000.0)
+        },
+    );
+
+    // 3. Omni Object-Aware MPC (`OmniPlanner` without policy prior)
     let ocfg = OmniPlannerConfig::new(planner_cfg.clone(), objectives)
         .with_nms(nms)
         .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
@@ -166,7 +248,7 @@ pub fn run_closed_loop_showdown(
     .expect("OmniPlanner::new");
     let mut last_omni_ep = usize::MAX;
     let omni_mpc = run_episodes(
-        "OmniPlanner (Obj+Rew)",
+        "Omni Object-Aware MPC",
         env_name,
         size,
         context_len,
@@ -187,7 +269,7 @@ pub fn run_closed_loop_showdown(
         },
     );
 
-    // 2. Standalone WorldPlanner (Reward-only MPC)
+    // 4. Standalone WorldPlanner (Reward-only MPC)
     let mut world_planner = WorldPlanner::new(
         clone_world_model(world_model).expect("clone world"),
         det_sample,
@@ -197,7 +279,7 @@ pub fn run_closed_loop_showdown(
     .expect("WorldPlanner::new");
     let mut last_world_ep = usize::MAX;
     let world_mpc = run_episodes(
-        "WorldPlanner (Rew-only)",
+        "World Reward-Only MPC",
         env_name,
         size,
         context_len,
@@ -219,7 +301,7 @@ pub fn run_closed_loop_showdown(
         },
     );
 
-    // 3. Random Policy
+    // 5. Random Policy
     let mut rand_rng = Rng::derive(&[seed, 0x0A16_0BAD]);
     let random = run_episodes(
         "Random Policy",
@@ -237,5 +319,5 @@ pub fn run_closed_loop_showdown(
         },
     );
 
-    ClosedLoopShowdown { omni_mpc, world_mpc, random }
+    ClosedLoopShowdown { omni_rl_actor, omni_policy_mpc, omni_mpc, world_mpc, random }
 }

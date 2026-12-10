@@ -451,7 +451,7 @@ impl OmniLatentEpochIter {
 /// Compute the exact 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration
 /// (including `latent_scale`, `downsample`, `latent_channels`, `base_channels`, `groups`) and all
 /// parameter values — byte-identical to [`folo_world::LatentEpisodeCache::vae_fingerprint`].
-pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
+pub fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;

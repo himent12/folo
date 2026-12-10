@@ -32,6 +32,12 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     {
         return Err(invalid_config("--max-frames must be at least 1"));
     }
+    if args.no_anticipate && args.anticipate > 0 {
+        return Err(invalid_config(format!(
+            "--no-anticipate cannot be combined with --anticipate {} (> 0)",
+            args.anticipate
+        )));
+    }
     if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.conf)) {
         return Err(invalid_config(format!("--conf must be finite in 0..=1, got {}", args.conf)));
     }
@@ -87,6 +93,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "scale": meta.model.scale.as_str(),
             "device": device_label(device),
             "predictive_fusion": args.predictive_fusion.is_on(),
+            "emit_anticipated": !args.no_anticipate,
             "frames": 1,
             "total_detections": boxes.len(),
             "anticipate_horizon": 0,
@@ -172,7 +179,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
 
     let mut engine = TemporalDetectEngine::new(model, nms, iou_alpha)
         .map_err(|e| omni_error("omni detect", e))?
-        .with_predictive_fusion(args.predictive_fusion.is_on());
+        .with_predictive_fusion(args.predictive_fusion.is_on())
+        .with_emit_anticipated(!args.no_anticipate);
 
     let mut frames_processed = 0usize;
     let mut total_detections = 0usize;
@@ -280,6 +288,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "scale": meta.model.scale.as_str(),
         "device": device_label(device),
         "predictive_fusion": args.predictive_fusion.is_on(),
+        "emit_anticipated": !args.no_anticipate,
         "frames": frames_processed,
         "total_detections": total_detections,
         "anticipate_horizon": args.anticipate,

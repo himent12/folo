@@ -7,6 +7,7 @@ mod bench_entry;
 mod detect;
 mod export;
 mod plan;
+mod rl;
 mod rollout;
 mod synth;
 mod train;
@@ -19,7 +20,10 @@ use folo_core::{DType, Device, Tensor};
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_nn::Module;
-use folo_omni::{FoloOmniModel, OmniError, OmniModel, OmniWeightsMeta, load_omni_weights};
+use folo_omni::{
+    FoloOmniModel, OmniActorCritic, OmniActorCriticMeta, OmniError, OmniModel, OmniWeightsMeta,
+    load_omni_actor_critic, load_omni_weights,
+};
 use folo_vision::nms::Detection;
 use folo_world::{SpatialCodec, VelocityOutput, WorldActionConfig, WorldModel, WorldModelConfig};
 
@@ -33,6 +37,7 @@ pub fn run(cmd: OmniCommand, out: Out) -> Result<(), CliError> {
     match cmd {
         OmniCommand::Synth(a) => synth::synth(a, out),
         OmniCommand::Train(a) => train::train(a, out),
+        OmniCommand::RlTrain(a) => rl::rl_train(a, out),
         OmniCommand::Detect(a) => detect::detect(a, out),
         OmniCommand::Rollout(a) => rollout::rollout(a, out),
         OmniCommand::Plan(a) => plan::plan(a, out),
@@ -119,8 +124,24 @@ impl OmniModel for SharedOmniModel {
     }
 }
 
-/// Load a `.folo` (`folo.task = "omni"`) model onto `device` in eval mode.
+/// Load a `.folo` (`folo.task = "omni"`) pixel-space model onto `device` in eval mode.
 pub(super) fn load_omni_model(
+    path: &Path,
+    device: Device,
+) -> Result<(FoloOmniModel, OmniWeightsMeta), CliError> {
+    let (model, meta) = load_omni_model_any(path, device)?;
+    if meta.model.latent_space {
+        return Err(invalid_config(format!(
+            "{} is a latent-space omni model (latent_channels={}), which requires a paired spatial VAE not yet supported by this CLI command",
+            json::path(path),
+            meta.model.latent_channels,
+        )));
+    }
+    Ok((model, meta))
+}
+
+/// Load any `.folo` (`folo.task = "omni"`) pixel- or latent-space model onto `device` in eval mode.
+pub(super) fn load_omni_model_any(
     path: &Path,
     device: Device,
 ) -> Result<(FoloOmniModel, OmniWeightsMeta), CliError> {
@@ -129,18 +150,52 @@ pub(super) fn load_omni_model(
             .hint("pass a `.folo` omni weights or checkpoint file written by `folo omni train` or `folo omni export`"));
     }
     let (mut model, meta) = load_omni_weights(path).map_err(|e| omni_weights_error(path, e))?;
-    if meta.model.latent_space {
-        return Err(invalid_config(format!(
-            "{} is a latent-space omni model (latent_channels={}), which requires a paired spatial VAE not yet supported by this CLI command",
-            json::path(path),
-            meta.model.latent_channels,
-        )));
-    }
     if !device.is_cpu() {
         model.to_device(device).map_err(|e| omni_error("omni", OmniError::Nn(e)))?;
     }
     model.eval();
     Ok((model, meta))
+}
+
+/// Load a `.folo` (`folo.task = "omni-rl"`) [`OmniActorCritic`] policy onto `device` in eval mode.
+pub(super) fn load_omni_policy(
+    path: &Path,
+    device: Device,
+) -> Result<(OmniActorCritic, OmniActorCriticMeta), CliError> {
+    if !path.exists() {
+        return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
+            .hint("pass a `.folo` (`omni-rl`) policy file written by `folo omni rl-train`"));
+    }
+    load_omni_actor_critic(path, device).map_err(|e| omni_rl_weights_error(path, e))
+}
+
+/// Map a `.folo` `omni-rl` policy loading failure to a stable CLI error.
+pub(super) fn omni_rl_weights_error(path: &Path, e: OmniError) -> CliError {
+    match e {
+        OmniError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
+        }
+        OmniError::Nn(folo_nn::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
+        }
+        OmniError::Invalid(msg) => rt_err(
+            "invalid_weights",
+            folo_api::codes::cap(
+                &format!("{} is not a valid omni-rl `.folo` policy file ({msg})", json::path(path)),
+                folo_api::codes::MAX_MESSAGE_CHARS,
+            ),
+        )
+        .hint("pass a `.folo` file with `folo.task = \"omni-rl\"` produced by `folo omni rl-train`"),
+        OmniError::Nn(nn_err) => rt_err(
+            "invalid_weights",
+            folo_api::codes::cap(
+                &format!("{} is not a readable `.folo` policy file ({nn_err})", json::path(path)),
+                folo_api::codes::MAX_MESSAGE_CHARS,
+            ),
+        )
+        .hint("pass a `.folo` file with `folo.task = \"omni-rl\"` produced by `folo omni rl-train`"),
+        other => omni_error("omni", other),
+    }
 }
 
 /// Map a `.folo` omni weights loading/inspection failure to a stable CLI error.
