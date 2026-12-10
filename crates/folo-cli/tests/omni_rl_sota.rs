@@ -261,7 +261,10 @@ fn omni_train_sota_best_metric_freeze_and_aux_vision() {
 fn omni_train_and_rl_train_latent_with_vae() {
     let dir = TestDir::new("cli-omni-latent");
     let vae_path = dir.join("tiny_vae.folo");
-    save_tiny_vae(&vae_path);
+    // Use a sub-1e-9-ULP scale so exact `f32::to_string()` round-tripping on `best.folo` and
+    // exported weights is exercised directly.
+    let vae_scale = 0.0012345678_f32;
+    save_tiny_vae_with(&vae_path, 23, vae_scale);
 
     // downsample=4 requires 32*4 = 128x128 pixel frames -> 32x32 latent operating grid.
     let ds = dir.join("arena_128");
@@ -348,16 +351,20 @@ fn omni_train_and_rl_train_latent_with_vae() {
     assert_eq!(rl_latent["latent_space"], true);
     assert!(policy_path.is_file());
 
-    // Both latent inference weights (`best.folo`) and latent checkpoints (`last.folo`) carry
-    // `folo.omni.vae_fingerprint` + `vae_latent_scale`: mismatched WorldVae weights (identical
-    // config, different seed) or mismatched latent_scale must fail fast without creating output
-    // directories, while the matching WorldVae succeeds.
+    // Latent inference weights (`best.folo`), checkpoints (`last.folo`), and `omni export` outputs
+    // all carry `folo.omni.vae_fingerprint` + exact `vae_latent_scale`: mismatched WorldVae
+    // weights (identical config, different seed) or mismatched latent_scale must fail fast without
+    // creating output directories, while the matching WorldVae succeeds.
+    let exported_f16 = dir.join("latent_best_f16.folo");
+    cmd_ok(&["omni", "export", "--model", s(&best_weights), "--output", s(&exported_f16)], "--dtype f16");
     let wrong_vae_weights = dir.join("wrong_vae_weights.folo");
-    save_tiny_vae_with(&wrong_vae_weights, 99, 1.0);
+    save_tiny_vae_with(&wrong_vae_weights, 99, vae_scale);
     let wrong_vae_scale = dir.join("wrong_vae_scale.folo");
     save_tiny_vae_with(&wrong_vae_scale, 23, 0.5);
     let stray_parent = dir.join("should_not_exist_latent");
-    for (label, target_weights) in [("best.folo", &best_weights), ("last.folo", &last_ckpt)] {
+    for (label, target_weights) in
+        [("best.folo", &best_weights), ("last.folo", &last_ckpt), ("exported_f16", &exported_f16)]
+    {
         cmd_err(
             &[
                 "omni",
@@ -536,6 +543,33 @@ fn omni_rl_train_path_alias_empty_flags_survive_zero_and_deferred_output_dir() {
             "usage",
         );
     }
+
+    // 1b. `--output` aliasing `--dataset` (explicit `world.yaml` or directory's `world.yaml`)
+    //     must fail upfront with exit 2 (`usage`) and leave the dataset manifest intact.
+    let world_yaml = ds.join("world.yaml");
+    let yaml_before = std::fs::read(&world_yaml).expect("read world.yaml");
+    cmd_err(
+        &[
+            "omni",
+            "rl-train",
+            "--weights",
+            s(&model),
+            "--dataset",
+            s(&world_yaml),
+            "--output",
+            s(&world_yaml),
+        ],
+        "--iterations 1 --device cpu",
+        2,
+        "usage",
+    );
+    cmd_err(
+        &["omni", "rl-train", "--weights", s(&model), "--dataset", s(&ds), "--output", s(&world_yaml)],
+        "--iterations 1 --device cpu",
+        2,
+        "usage",
+    );
+    assert_eq!(std::fs::read(&world_yaml).expect("re-read world.yaml"), yaml_before);
 
     // 2. Empty `--vae ""` and `--resume ""` fail upfront with exit 2 (`usage`).
     let out_policy = dir.join("out.folo");

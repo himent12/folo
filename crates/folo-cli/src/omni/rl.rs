@@ -185,14 +185,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "return_scale": report.return_scale,
     });
     ensure_output_parent(&args.output)?;
-    if same_target_path(&args.weights, &args.output) {
-        return Err(usage_err("--output must not overwrite --weights"));
-    }
-    if let Some(ref vae_p) = args.vae
-        && same_target_path(vae_p, &args.output)
-    {
-        return Err(usage_err("--output must not overwrite --vae"));
-    }
+    check_output_not_overwriting_inputs(&args)?;
     save_omni_actor_critic(&args.output, &trained_ac, &action_space, Some(metrics_json))
         .map_err(|e| omni_error("omni rl-train", e))?;
 
@@ -280,14 +273,7 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
             json::path(&args.output)
         )));
     }
-    if same_target_path(&args.weights, &args.output) {
-        return Err(usage_err("--output must not overwrite --weights"));
-    }
-    if let Some(ref vae) = args.vae
-        && same_target_path(vae, &args.output)
-    {
-        return Err(usage_err("--output must not overwrite --vae"));
-    }
+    check_output_not_overwriting_inputs(args)?;
     let check_pos = |name: &str, v: usize| -> Result<(), CliError> {
         if !bounds::POSITIVE_INT.contains_u64(v as u64) {
             return Err(invalid_config(format!("{name} must be at least 1, got {v}")));
@@ -426,6 +412,34 @@ fn resolve_target_path(path: &Path) -> PathBuf {
         }
     }
     std::fs::canonicalize(&cur).unwrap_or(cur)
+}
+
+fn check_output_not_overwriting_inputs(args: &OmniRlTrainArgs) -> Result<(), CliError> {
+    if same_target_path(&args.weights, &args.output) {
+        return Err(usage_err("--output must not overwrite --weights"));
+    }
+    if let Some(ref vae) = args.vae
+        && same_target_path(vae, &args.output)
+    {
+        return Err(usage_err("--output must not overwrite --vae"));
+    }
+    if same_target_path(&args.dataset, &args.output) {
+        return Err(usage_err("--output must not overwrite --dataset"));
+    }
+    let resolved_ds = resolve_target_path(&args.dataset);
+    let ds_root = if resolved_ds.is_dir() { Some(resolved_ds.as_path()) } else { resolved_ds.parent() };
+    if let Some(root) = ds_root {
+        if same_target_path(&root.join("world.yaml"), &args.output) {
+            return Err(usage_err("--output must not overwrite --dataset manifest `world.yaml`"));
+        }
+        for sidecar in ["train_boxes.json", "val_boxes.json"] {
+            let p = root.join(sidecar);
+            if p.exists() && same_target_path(&p, &args.output) {
+                return Err(usage_err(format!("--output must not overwrite --dataset sidecar `{sidecar}`")));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn same_target_path(existing_input: &Path, output: &Path) -> bool {

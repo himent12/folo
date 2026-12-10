@@ -689,7 +689,7 @@ impl OmniTrainer {
         match self.vae.as_ref() {
             Some(vae) => Ok(vec![
                 ("folo.omni.vae_fingerprint", vae_fingerprint(vae)?.to_string()),
-                ("folo.omni.vae_latent_scale", format!("{:.9}", vae.config().latent_scale)),
+                ("folo.omni.vae_latent_scale", vae.config().latent_scale.to_string()),
             ]),
             None => Ok(Vec::new()),
         }
