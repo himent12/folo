@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -73,9 +73,18 @@ fn with_recorder(ctx: &GpuContext, f: impl FnOnce(&mut Recorder)) {
 
 #[derive(Clone)]
 enum Buf {
-    Fixed(wgpu::Buffer),
+    Fixed(wgpu::Buffer, Option<wgpu::BufferSize>),
     Input(usize),
     Output(usize),
+}
+
+impl Buf {
+    fn bind_size(&self) -> Option<wgpu::BufferSize> {
+        match self {
+            Self::Fixed(_, size) => *size,
+            Self::Input(_) | Self::Output(_) => None,
+        }
+    }
 }
 
 enum Bind {
@@ -100,34 +109,60 @@ fn resolve_buf<'a>(
     results: &[&'a wgpu::Buffer],
 ) -> &'a wgpu::Buffer {
     match buf {
-        Buf::Fixed(b) => b,
+        Buf::Fixed(b, _) => b,
         Buf::Input(k) => inputs[*k],
         Buf::Output(k) => results[*k],
     }
 }
 
-fn create_dynamic_bind(
+fn storage_binding<'a>(
+    buffer: &'a wgpu::Buffer,
+    size: Option<wgpu::BufferSize>,
+) -> wgpu::BindingResource<'a> {
+    match size {
+        Some(size) if size.get() < buffer.size() => {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: Some(size) })
+        }
+        _ => buffer.as_entire_binding(),
+    }
+}
+
+fn create_plan_bind<'a>(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
-    buffers: &[Buf],
-    inputs: &[&wgpu::Buffer],
-    results: &[&wgpu::Buffer],
+    count: usize,
+    mut entry: impl FnMut(usize) -> (&'a wgpu::Buffer, Option<wgpu::BufferSize>),
 ) -> wgpu::BindGroup {
-    const INLINE_REFS: usize = 24;
-    if buffers.is_empty() {
-        return super::binds::create(device, layout, uniform, &[]);
+    const INLINE: usize = 24;
+    let uniform_entry = || wgpu::BindGroupEntry {
+        binding: 0,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: uniform,
+            offset: 0,
+            size: wgpu::BufferSize::new(UNIFORM_SLOT),
+        }),
+    };
+    let n = count + 1;
+    if n <= INLINE {
+        let entries: [wgpu::BindGroupEntry<'_>; INLINE] = std::array::from_fn(|i| {
+            if i == 0 || i > count {
+                uniform_entry()
+            } else {
+                let (buf, size) = entry(i - 1);
+                wgpu::BindGroupEntry { binding: i as u32, resource: storage_binding(buf, size) }
+            }
+        });
+        let desc = wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..n] };
+        return device.create_bind_group(&desc);
     }
-    if buffers.len() <= INLINE_REFS {
-        let mut refs = [resolve_buf(&buffers[0], inputs, results); INLINE_REFS];
-        for (slot, buf) in refs.iter_mut().zip(buffers.iter()).skip(1) {
-            *slot = resolve_buf(buf, inputs, results);
-        }
-        super::binds::create(device, layout, uniform, &refs[..buffers.len()])
-    } else {
-        let refs: Vec<_> = buffers.iter().map(|buf| resolve_buf(buf, inputs, results)).collect();
-        super::binds::create(device, layout, uniform, &refs)
-    }
+    let mut entries = Vec::with_capacity(n);
+    entries.push(uniform_entry());
+    entries.extend((0..count).map(|i| {
+        let (buf, size) = entry(i);
+        wgpu::BindGroupEntry { binding: i as u32 + 1, resource: storage_binding(buf, size) }
+    }));
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
 }
 
 /// Traced operations frozen for direct replay ([`GpuContext::freeze`], [`GpuContext::replay_frozen`]).
@@ -159,6 +194,7 @@ type LastBinds = Vec<Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>>;
 pub(crate) struct Plan {
     frozen: Frozen,
     pub signature: Vec<u64>,
+    pub input_min_sizes: Vec<u64>,
     pub output_sizes: Vec<u64>,
     pub results: Vec<PlanOutput>,
     pub state_ids: Vec<TensorId>,
@@ -187,36 +223,55 @@ struct BufferSlot {
 }
 
 type BucketKey = (u64, wgpu::BufferUsages);
-type SlotHeap = BinaryHeap<Reverse<(usize, usize)>>;
 
-/// Assigns each internal buffer lifetime to a physical slot so two lifetimes share a slot only when they have the
-/// exact same `(size, usage)` and strictly disjoint `[first_use, last_use]` op-index intervals (`a.last_use < b.first_use`).
+/// Assigns each internal buffer lifetime to a physical slot of matching `usage` and `slot.size >= iv.size`
+/// so two lifetimes share a slot only when their `[first_use, last_use]` op-index intervals are strictly
+/// disjoint (`a.last_use < b.first_use`).
 ///
-/// Processing intervals in ascending `first_use` order and reusing the oldest-dead compatible slot produces the
-/// exact minimum slot count per `(size, usage)` bucket while maximizing inter-use distance for GPU pipelining.
+/// Processing intervals in descending `size` (ascending `(first_use, last_use)` within each size) and picking
+/// the smallest fitting slot (`slot.size`), breaking ties by earliest upcoming use (filling bounded holes
+/// first) and then oldest prior use (maximizing GPU pipelining distance), guarantees total slot bytes never
+/// exceed exact-size interval coloring while collapsing multi-resolution activations across size classes.
 fn alias_internal_intervals(intervals: &[LiveInterval]) -> (Vec<usize>, Vec<BufferSlot>) {
     let mut order: Vec<usize> = (0..intervals.len()).collect();
-    order.sort_by_key(|&i| (intervals[i].first_use, intervals[i].last_use, i));
+    order.sort_by_key(|&i| (Reverse(intervals[i].size), intervals[i].first_use, intervals[i].last_use, i));
 
     let mut slot_of = vec![0usize; intervals.len()];
     let mut slots: Vec<BufferSlot> = Vec::new();
-    let mut buckets: FxHashMap<BucketKey, SlotHeap> = FxHashMap::default();
+    let mut ranges: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut by_usage: FxHashMap<wgpu::BufferUsages, BTreeMap<u64, Vec<usize>>> = FxHashMap::default();
 
     for idx in order {
         let iv = intervals[idx];
         debug_assert!(iv.first_use <= iv.last_use);
-        let bucket = buckets.entry((iv.size, iv.usage)).or_default();
-        if let Some(&Reverse((last_use, slot_id))) = bucket.peek()
-            && last_use < iv.first_use
-        {
-            bucket.pop();
-            bucket.push(Reverse((iv.last_use, slot_id)));
+        let by_size = by_usage.entry(iv.usage).or_default();
+        let mut chosen: Option<(usize, usize, usize, Option<usize>)> = None;
+        for (_, slot_ids) in by_size.range(iv.size..) {
+            for &slot_id in slot_ids {
+                let rs = &ranges[slot_id];
+                let pos = rs.partition_point(|&(first, _)| first < iv.first_use);
+                let prev_last = (pos > 0).then(|| rs[pos - 1].1);
+                let next_first = rs.get(pos).map_or(usize::MAX, |r| r.0);
+                if prev_last.is_some_and(|l| l >= iv.first_use) || iv.last_use >= next_first {
+                    continue;
+                }
+                if chosen.is_none_or(|(_, _, bn, bp)| (next_first, prev_last) < (bn, bp)) {
+                    chosen = Some((slot_id, pos, next_first, prev_last));
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        if let Some((slot_id, pos, _, _)) = chosen {
+            ranges[slot_id].insert(pos, (iv.first_use, iv.last_use));
+            slots[slot_id].members.insert(pos, idx);
             slot_of[idx] = slot_id;
-            slots[slot_id].members.push(idx);
         } else {
             let slot_id = slots.len();
             slots.push(BufferSlot { size: iv.size, usage: iv.usage, members: vec![idx] });
-            bucket.push(Reverse((iv.last_use, slot_id)));
+            ranges.push(vec![(iv.first_use, iv.last_use)]);
+            by_size.entry(iv.size).or_default().push(slot_id);
             slot_of[idx] = slot_id;
         }
     }
@@ -402,7 +457,7 @@ impl GpuContext {
 
     /// Freezes traced operations into a [`Frozen`] list for [`GpuContext::replay_frozen`].
     pub fn freeze(&self, ops: &[TracedOp]) -> Result<Frozen> {
-        self.freeze_mapped(ops, |_, b| Buf::Fixed(b.clone()))
+        self.freeze_mapped(ops, |_, b| Buf::Fixed(b.clone(), None))
     }
 
     fn uniform_bytes(&self, ops: &[TracedOp]) -> Result<u64> {
@@ -443,16 +498,19 @@ impl GpuContext {
                 TracedKind::Dispatch { kernel, buffers, params } => {
                     let u = uniform.as_ref().expect("a dispatch makes the buffer");
                     let mapped: Vec<Buf> = buffers.iter().map(|b| map(op_idx, b)).collect();
-                    let fixed: Vec<&wgpu::Buffer> = mapped
-                        .iter()
-                        .filter_map(|b| match b {
-                            Buf::Fixed(b) => Some(b),
-                            _ => None,
-                        })
-                        .collect();
-                    let bind = if fixed.len() == mapped.len() {
+                    let all_fixed = mapped.iter().all(|b| matches!(b, Buf::Fixed(_, _)));
+                    let bind = if all_fixed {
                         self.inner.stats.bind_groups.fetch_add(1, Ordering::Relaxed);
-                        Bind::Static(super::binds::create(&self.inner.device, &kernel.layout, u, &fixed))
+                        Bind::Static(create_plan_bind(
+                            &self.inner.device,
+                            &kernel.layout,
+                            u,
+                            mapped.len(),
+                            |i| match &mapped[i] {
+                                Buf::Fixed(b, sz) => (b, *sz),
+                                _ => unreachable!(),
+                            },
+                        ))
                     } else {
                         dynamic.push(DynamicBind { layout: kernel.layout.clone(), buffers: mapped });
                         Bind::Dynamic(dynamic.len() - 1)
@@ -518,13 +576,17 @@ impl GpuContext {
                             );
                             if !hit {
                                 let u = f.uniform.as_ref().expect("a dispatch makes the buffer");
-                                let g = create_dynamic_bind(
+                                let g = create_plan_bind(
                                     &self.inner.device,
                                     &d.layout,
                                     u,
-                                    &d.buffers,
-                                    inputs,
-                                    results,
+                                    d.buffers.len(),
+                                    |j| {
+                                        (
+                                            resolve_buf(&d.buffers[j], inputs, results),
+                                            d.buffers[j].bind_size(),
+                                        )
+                                    },
                                 );
                                 self.inner.stats.bind_groups.fetch_add(1, Ordering::Relaxed);
                                 let bufs = d
@@ -589,8 +651,10 @@ impl GpuContext {
         let mut internal_bufs: Vec<wgpu::Buffer> = Vec::new();
         let mut intervals: Vec<LiveInterval> = Vec::new();
         let mut output_written = vec![false; outputs.len()];
+        let mut input_min_sizes = vec![0u64; inputs.len()];
+        let mut output_min_sizes = vec![0u64; outputs.len()];
         for (op_idx, op) in rec.ops.iter().enumerate() {
-            let mut visit = |buf: &wgpu::Buffer| -> std::result::Result<(), String> {
+            let mut visit = |buf: &wgpu::Buffer, min_end: u64| -> std::result::Result<(), String> {
                 let id = id_of(buf);
                 if let Some(known) = seen_bufs.get(&id) {
                     if known != buf {
@@ -599,10 +663,11 @@ impl GpuContext {
                 } else {
                     seen_bufs.insert(id, buf.clone());
                 }
-                if inputs.iter().any(|inp| inp == buf)
-                    || buf == self.dummy()
-                    || ext.get(&id).is_some_and(|e| *e == buf)
-                {
+                if let Some(k) = inputs.iter().position(|inp| inp == buf) {
+                    input_min_sizes[k] = input_min_sizes[k].max(min_end);
+                    return Ok(());
+                }
+                if buf == self.dummy() || ext.get(&id).is_some_and(|e| *e == buf) {
                     return Ok(());
                 }
                 let Some(takes) = rec.taken.get(&id) else {
@@ -623,6 +688,7 @@ impl GpuContext {
                     && let Some(k) = outputs.iter().position(|o| o == buf)
                 {
                     output_written[k] = true;
+                    output_min_sizes[k] = output_min_sizes[k].max(min_end);
                     return Ok(());
                 }
                 if let Some(&idx) = internal_by_gen.get(&(id, gen_idx)) {
@@ -643,14 +709,14 @@ impl GpuContext {
             match &op.kind {
                 TracedKind::Dispatch { buffers, .. } => {
                     for b in buffers {
-                        visit(b)?;
+                        visit(b, 0)?;
                     }
                 }
-                TracedKind::Copy { src, dst, .. } => {
-                    visit(src)?;
-                    visit(dst)?;
+                TracedKind::Copy { src, src_off, dst, dst_off, len } => {
+                    visit(src, src_off.saturating_add(*len))?;
+                    visit(dst, dst_off.saturating_add(*len))?;
                 }
-                TracedKind::Clear { buf, .. } => visit(buf)?,
+                TracedKind::Clear { buf, bytes } => visit(buf, *bytes)?,
             }
         }
         if let Some(k) = output_written.iter().position(|&w| !w) {
@@ -675,26 +741,26 @@ impl GpuContext {
         let adopted: Vec<Option<wgpu::Buffer>> = {
             let mut pool = self.inner.pool.lock().expect("pool lock");
             let mut tried = FxSet::default();
-            let mut try_adopt = |member: usize| -> Option<wgpu::Buffer> {
+            let mut try_adopt = |member: usize, slot: &BufferSlot| -> Option<wgpu::Buffer> {
                 let cand = &internal_bufs[member];
-                if tried.insert(id_of(cand)) && pool.adopt(cand) { Some(cand.clone()) } else { None }
+                (cand.size() == slot.size
+                    && cand.usage() == slot.usage
+                    && tried.insert(id_of(cand))
+                    && pool.adopt(cand))
+                .then(|| cand.clone())
             };
             slots
                 .iter()
                 .map(|slot| {
-                    for &member in &slot.members {
-                        if let Some(buf) = try_adopt(member) {
-                            return Some(buf);
-                        }
-                    }
-                    if let Some(cands) = bucket_cands.get_mut(&(slot.size, slot.usage)) {
-                        while let Some(member) = cands.pop() {
-                            if let Some(buf) = try_adopt(member) {
+                    slot.members.iter().find_map(|&m| try_adopt(m, slot)).or_else(|| {
+                        let cands = bucket_cands.get_mut(&(slot.size, slot.usage))?;
+                        while let Some(m) = cands.pop() {
+                            if let Some(buf) = try_adopt(m, slot) {
                                 return Some(buf);
                             }
                         }
-                    }
-                    None
+                        None
+                    })
                 })
                 .collect()
         };
@@ -702,13 +768,14 @@ impl GpuContext {
         // inside `build_plan`, which would clear plans and bump `plan_epoch`).
         let mut internal = Vec::with_capacity(slots.len());
         for (slot, buf) in slots.iter().zip(adopted) {
-            match buf {
-                Some(b) => internal.push(b),
-                None => internal.push(
-                    self.try_create_buf_oom("folo-gpu plan intermediate", slot.size, slot.usage, false)
-                        .map_err(|e| e.to_string())?,
-                ),
-            }
+            let b = match buf {
+                Some(b) => b,
+                None => self
+                    .try_create_buf_oom("folo-gpu plan intermediate", slot.size, slot.usage, false)
+                    .map_err(|e| e.to_string())?,
+            };
+            debug_assert!(b.size() >= slot.size && b.usage() == slot.usage);
+            internal.push(b);
         }
         let frozen = self
             .freeze_mapped(&rec.ops, |op_idx, b| {
@@ -716,7 +783,7 @@ impl GpuContext {
                 if let Some(k) = inputs.iter().position(|inp| inp == b) {
                     Buf::Input(k)
                 } else if b == self.dummy() || ext.get(&id).is_some_and(|e| *e == b) {
-                    Buf::Fixed(b.clone())
+                    Buf::Fixed(b.clone(), None)
                 } else {
                     let takes = &rec.taken[&id];
                     let gen_idx = takes.partition_point(|&t| t <= op_idx) - 1;
@@ -726,7 +793,7 @@ impl GpuContext {
                         Buf::Output(k)
                     } else {
                         let idx = internal_by_gen[&(id, gen_idx)];
-                        Buf::Fixed(internal[slot_of[idx]].clone())
+                        Buf::Fixed(internal[slot_of[idx]].clone(), wgpu::BufferSize::new(intervals[idx].size))
                     }
                 }
             })
@@ -735,7 +802,8 @@ impl GpuContext {
         Ok(Plan {
             frozen,
             signature: Vec::new(),
-            output_sizes: outputs.iter().map(wgpu::Buffer::size).collect(),
+            input_min_sizes,
+            output_sizes: output_min_sizes,
             results: Vec::new(),
             state_ids: Vec::new(),
             state_versions: Vec::new(),
@@ -772,21 +840,17 @@ mod tests {
         let mut seen = vec![false; intervals.len()];
         for (slot_id, slot) in slots.iter().enumerate() {
             assert!(!slot.members.is_empty());
-            let mut prev_last: Option<usize> = None;
+            let (mut prev_last, mut max_sz) = (None::<usize>, 0u64);
             for &idx in &slot.members {
-                assert!(!seen[idx], "interval {idx} assigned twice");
+                assert!(!seen[idx] && slot_of[idx] == slot_id);
                 seen[idx] = true;
-                assert_eq!(slot_of[idx], slot_id);
                 let cur = intervals[idx];
-                assert_eq!((cur.size, cur.usage), (slot.size, slot.usage));
-                if let Some(prev) = prev_last {
-                    assert!(
-                        prev < cur.first_use,
-                        "overlapping intervals in slot {slot_id}: prev_last={prev}, cur={cur:?}"
-                    );
-                }
+                assert!(cur.size <= slot.size && cur.usage == slot.usage);
+                max_sz = max_sz.max(cur.size);
+                assert!(prev_last.is_none_or(|p| p < cur.first_use), "overlap in slot {slot_id}: {cur:?}");
                 prev_last = Some(cur.last_use);
             }
+            assert_eq!(max_sz, slot.size);
         }
         assert!(seen.into_iter().all(|s| s));
     }
@@ -834,11 +898,14 @@ mod tests {
         assert_ne!(slot_of[4], slot_of[5]);
         assert_ne!(slot_of[4], slot_of[6]);
         assert_ne!(slot_of[5], slot_of[6]);
-        // Distinct size (2048) and distinct usage (STORAGE_DST) get their own dedicated slots.
-        assert_eq!(slots[slot_of[7]].members, vec![7]);
+        // Disjoint 2048 B RW interval aliases with a non-overlapping 1024 B RW lifetime, while distinct
+        // usage (STORAGE_DST) still gets its own dedicated slot.
+        assert_eq!(slots[slot_of[7]].size, 2048);
+        assert!(slots[slot_of[7]].members.len() >= 2);
         assert_eq!(slots[slot_of[8]].members, vec![8]);
-        // Peak live in (1024, RW) is 4 at op 5 ([0,10], [4,5], [5,5], [5,5]), plus 2 other buckets = 6 slots.
-        assert_eq!(slots.len(), 6);
+        // Peak live in RW is 4 at op 5 (one aliases with the 2048 B slot at [11,12]), plus 1 STORAGE_DST = 5 slots.
+        assert_eq!(slots.len(), 5);
+        assert_eq!(slots.iter().map(|s| s.size).sum::<u64>(), 2048 + 3 * 1024 + 1024);
     }
 
     #[test]
@@ -881,7 +948,9 @@ mod tests {
             let (slot_of, slots) = alias_internal_intervals(&intervals);
             verify_slot_invariants(&intervals, &slot_of, &slots);
 
-            // Exact optimality: per (size, usage) bucket, slot count must equal max simultaneous live count.
+            // Cross-size best-fit never exceeds exact-size slot counts per `(size, usage)` bucket
+            // and never uses more total bytes than exact-size interval coloring.
+            let mut exact_bytes = 0u64;
             for &size in &sizes {
                 for &usage in &usages {
                     let bucket_slots = slots.iter().filter(|s| s.size == size && s.usage == usage).count();
@@ -896,9 +965,26 @@ mod tests {
                         })
                         .max()
                         .unwrap_or(0);
-                    assert_eq!(bucket_slots, max_live);
+                    assert!(
+                        bucket_slots <= max_live,
+                        "size={size} slots={bucket_slots} > max_live={max_live}"
+                    );
+                    exact_bytes += max_live as u64 * size;
                 }
             }
+            let total_bytes: u64 = slots.iter().map(|s| s.size).sum();
+            assert!(total_bytes <= exact_bytes);
         }
+
+        // Multi-resolution pyramid (descending + ascending stages): cross-size aliasing saves >= 50%.
+        let pyramid: Vec<_> = [16u64, 16, 8, 8, 4, 4, 2, 2, 4, 8, 16]
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| iv(m << 20, RW, i, i + 1))
+            .collect();
+        let (slot_of, slots) = alias_internal_intervals(&pyramid);
+        verify_slot_invariants(&pyramid, &slot_of, &slots);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.iter().map(|s| s.size).sum::<u64>(), 32 << 20);
     }
 }

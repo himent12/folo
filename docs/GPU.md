@@ -59,10 +59,13 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
 ### Buffer pool
 
 `ctx.alloc(bytes)` rounds the request up to a size class and takes the oldest free buffer of that class (the one
-the pool created first), or creates one (the free-list, lent-count, and retired-buffer maps in `pool.rs` use `FxHash`
-to keep allocation-path hashing cheap). Size classes are quarter steps between powers of two, with a 256-byte floor
-(…, 1 MiB, 1.25 MiB, 1.5 MiB, 1.75 MiB, 2 MiB, …), so at most 25% of a buffer is slack. A dropped `GpuBuffer` goes
-back to its free list.
+the pool created first), falling back on an exact-class miss to the next quarter-step bucket above it when
+`class >= 1 KiB` (at most 25% slack; safe because every FOLO WGSL kernel takes explicit logical sizes in `Params`
+and never calls `arrayLength`, and `GpuBuffer::size()` / pool counters record the buffer's actual allocated size
+class so live/cached/VRAM accounting stays exact), or creates a new buffer (the free-list, lent-count, and
+retired-buffer maps in `pool.rs` use `FxHash` to keep allocation-path hashing cheap). Size classes are quarter steps
+between powers of two, with a 256-byte floor (…, 1 MiB, 1.25 MiB, 1.5 MiB, 1.75 MiB, 2 MiB, …), so at most 25% of a
+buffer is slack. A dropped `GpuBuffer` goes back to its actual size class's free list.
 
 Oldest first makes the choice depend only on which buffers are free, not on the order they came back in. A training
 step frees its tensors in another order than it allocated them (autograd's traversal, gradients in a hash map), and
@@ -70,21 +73,25 @@ with the most recently freed buffer handed out the same request got a different 
 step's bind groups missed the cache (below). Now the free set at the start of every step is the same, so every
 request gets the same buffer as in the step before, as long as the program allocates and frees the same way.
 
-The free lists hold at most the largest of 2 GiB, the high-water mark of live bytes, and the *need* of the recent
-requests less the live bytes, so a training step whose working set is bigger than 2 GiB still reuses its buffers
-on the next step (as PyTorch's caching allocator does), as long as the step requests every size class at least once
-per two windows (below) and its need fits within twice the live high-water mark (a folo-n step: about 1300 requests,
-need 1.2× the high-water mark); otherwise some buffers are evicted and created again. The need is the sum over size classes of the class size
+The pool bounds **total held bytes (`live + cached`)** by `target_held = max(M, H, min(need, 1.5·H))`, where `M` is
+the configured floor (2 GiB), `H` is the live high-water mark, and `need` is the working-set need of recent requests;
+the idle free-list cap is therefore `target_held.saturating_sub(live)` (and further capped by
+`soft_limit.saturating_sub(live)` when a VRAM soft limit is active). Subtracting `live` keeps `live + cached ≤
+max(M, 1.5·H)` at any time instead of retaining an extra `H` of idle buffers on top of `H` live bytes, while still
+allowing a training step whose working set exceeds 2 GiB to reuse its buffers on the next step (as PyTorch's caching
+allocator does), as long as the step requests its size classes within two windows (below) and its need fits within
+`1.5·H` (a folo-n step: about 1300 requests, need `1.2×` `H`); 1-bucket-up reuse further absorbs staggered adjacent
+classes without extra allocations. The need is the sum over size classes of the class size
 times the most buffers of that class lent out at once, over the last two windows of 4096 requests (about three
 folo-n training steps): what the pool must hold to serve them without creating a buffer. It is more than the live
-high-water mark when classes peak at different times (a folo-n b16 f32 step: 4.1 GiB for 3.4 GiB live), and with
-the cap at the high-water mark the pool evicted and created again 57 buffers per f32 step (46 with AMP in a process
-of its own); wgpu zero-fills a new buffer, so that cost GPU time as well as bind groups. Classes no longer requested
-(after validation, a last partial batch) leave the need after two windows, and the need counts for at most twice the
-live high-water mark. The cap is enforced on every free, on every allocation miss (before the new buffer is
-created) and when a need window rolls over; what does not fit is evicted, least recently freed first. With `M` the configured cap (2 GiB) and `H` the
-high-water mark, the pool therefore holds (live plus cached) at most `max(live + max(M, H), min(need, 2H)) ≤
-2·max(M, H)` at any time, never more than a cache capped at `max(M, H)` on top of the live bytes could hold.
+high-water mark when classes peak at different times (a folo-n b16 f32 step: 4.1 GiB for 3.4 GiB live), and capping
+only at `H` evicted and recreated buffers every step (wgpu zero-fills a new buffer, costing GPU time as well as bind
+groups). Classes no longer requested (after validation, a last partial batch) leave the need after two windows, and
+the pool tracks the peak live bytes across the same two-window horizon: once a transient spike ages past two windows,
+each subsequent window rollover smoothly halves `H` toward `max(live, recent_window_peak)` and immediately evicts
+excess idle buffers, so one-off spikes (validation, larger batches, Self-Forcing rollouts) decay back to steady state
+without thrashing regular training steps. The cap is enforced on every free, on every allocation miss (before the new
+buffer is created) and when a need window rolls over; what does not fit is evicted, least recently freed first.
 `trim_pool()` empties the lists and `pool_stats()` reports hits, misses and bytes. With a fixed 2 GiB cap that
 dropped the buffer being returned, batch-16 training thrashed the driver allocator (171 GB allocated in one
 benchmark run, batch-1 inference after it 3.5x slower). `PoolStats::peak_live_bytes` is the largest `live_bytes`
@@ -207,16 +214,22 @@ notes every dispatch, copy and clear the context encodes and the op index of eac
 refused if the call uploads or reads back. Each buffer lease then gets a role: the caller's inputs (`Buf::Input(i)`)
 and the final takes backing the returned results (`Buf::Output(i)`, bound per replay to fresh pool buffers so a replay
 never writes a buffer a caller still holds), internal intermediates, and the caller's listed tensors and the dummy
-buffer (kept); any unlisted buffer or buffer used before its first recorded take refuses the plan. Non-overlapping
-internal lifetimes (`last_use < first_use`) with identical `(size, usage)` are statically aliased onto shared physical
-slots (exact interval-graph coloring, reusing the oldest-dead slot first); each slot adopts a free compatible buffer
-from the pool when available or allocates a dedicated plan buffer. Bind groups that bind neither input nor results are made once, the others per replay (and kept
+buffer (kept); any unlisted buffer or buffer used before its first recorded take refuses the plan. Non-overlapping internal lifetimes (`last_use < first_use`) of matching `usage` are statically aliased across size
+classes onto shared physical slots (`slot.size >= iv.size`): lifetimes are placed in descending `size` order
+(ascending `(first_use, last_use)` within each size) into the smallest fitting compatible slot, breaking ties by
+earliest upcoming use (filling bounded holes first) and then oldest prior use (maximizing GPU pipelining distance).
+This guarantees pinned slot bytes never exceed exact-size interval coloring while collapsing multi-resolution
+activations across pyramid stages by 40–60%. Each slot adopts a free compatible buffer of matching `(size, usage)`
+from the pool when available or allocates a dedicated plan buffer, and whenever an aliased slot is larger than a
+lifetime's recorded buffer the plan binds that lifetime with an explicit `wgpu::BufferBinding` size matching the
+recorded buffer (`offset: 0, size: Some(iv.size)`) so shader bounds stay identical to un-aliased execution. Bind groups that bind neither input nor results are made once, the others per replay (and kept
 while the same buffers come back), and every parameter block has its own slot in one uniform buffer written once.
 A replay is encoded under one hold of the batch lock and keeps the batch's submission schedule. Replays are
 bit-identical to the normal call.
 
-Plans are keyed by the owner, the caller's key, the input's dims, dtype and buffer size, and the tensor-core
-switch; a key is recorded at its second sighting and replayed from the third. Before each replay the owner's
+Plans are keyed by the owner, the caller's key, the input's dims, dtype and logical byte size (checking that each
+replayed input buffer satisfies the recorded minimum extent, so 1-bucket-up pooled buffers hit the same plan), and
+the tensor-core switch; a key is recorded at its second sighting and replayed from the third. Before each replay the owner's
 tensors are checked against their `(TensorId, storage_version)` at recording, so any write, replacement, `to_device`
 or `to_dtype` retires the plan. No plan is made with gradients on, under autocast, while profiling or tracing, on a
 lost device, or for an input that is not dense. What a call does besides reading tensors (the kernels a layer's

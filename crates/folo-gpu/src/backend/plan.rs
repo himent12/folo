@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use folo_core::{Device, Result, Tensor, autocast_dtype, is_grad_enabled};
 
-use super::convert::Core;
+use super::convert::{Core, elem};
 use super::{context_for, contexts, dense_buffer, raw_tensor_buf, tensor_from_buffer};
 use crate::context::{GpuContext, Plan, PlanOutput};
 use crate::lock_unpoison;
@@ -138,6 +138,11 @@ impl ForwardPlans {
             return f(xs);
         }
         const INLINE_SIG: usize = 24;
+        let Some(input_bytes) =
+            xs.iter().map(|x| elem(x.dtype()).buffer_bytes(x.numel()).ok()).collect::<Option<Vec<_>>>()
+        else {
+            return f(xs);
+        };
         let total = 3 + key.len() + xs.iter().map(|x| 3 + x.dims().len()).sum::<usize>();
         let mut inline = [0u64; INLINE_SIG];
         let mut heap = Vec::new();
@@ -151,9 +156,9 @@ impl ForwardPlans {
             p += 1;
             inline[p] = xs.len() as u64;
             p += 1;
-            for (x, buf) in xs.iter().zip(&inputs) {
+            for (x, &logical) in xs.iter().zip(&input_bytes) {
                 inline[p] = x.dtype() as u64;
-                inline[p + 1] = buf.size();
+                inline[p + 1] = logical;
                 inline[p + 2] = x.dims().len() as u64;
                 p += 3;
                 for &d in x.dims() {
@@ -168,9 +173,9 @@ impl ForwardPlans {
             heap.extend_from_slice(key);
             heap.push(ctx.tensor_cores() as u64);
             heap.push(xs.len() as u64);
-            for (x, buf) in xs.iter().zip(&inputs) {
+            for (x, &logical) in xs.iter().zip(&input_bytes) {
                 heap.push(x.dtype() as u64);
-                heap.push(buf.size());
+                heap.push(logical);
                 heap.push(x.dims().len() as u64);
                 heap.extend(x.dims().iter().map(|&d| d as u64));
             }
@@ -180,7 +185,10 @@ impl ForwardPlans {
         let cached = ctx.plans().get(self.id, hash_key);
         if let Some(plan) = cached {
             let (same_state, aliased_ext) = unchanged(&plan, xs, tensors);
+            let inputs_fit = inputs.len() == plan.input_min_sizes.len()
+                && inputs.iter().zip(&plan.input_min_sizes).all(|(b, &min)| b.size() >= min);
             if !aliased_ext
+                && inputs_fit
                 && plan.signature.as_slice() == sig_slice
                 && plan.epoch == ctx.plan_epoch()
                 && same_state
@@ -188,7 +196,7 @@ impl ForwardPlans {
                 self.replays.fetch_add(1, Ordering::Relaxed);
                 return Ok(replay(&ctx, &plan, dev, &inputs)?);
             }
-            if aliased_ext {
+            if aliased_ext || !inputs_fit {
                 return f(xs);
             }
             ctx.plans().remove(self.id, hash_key);
@@ -219,6 +227,13 @@ impl ForwardPlans {
                 externals.extend(raw_tensor_buf(t));
             });
             let mut plan = ctx.build_plan(rec, &inputs, &outputs, &externals)?;
+            for (min_sz, &logical) in plan.input_min_sizes.iter_mut().zip(&input_bytes) {
+                *min_sz = (*min_sz).max(logical);
+            }
+            for (out_sz, t) in plan.output_sizes.iter_mut().zip(&out) {
+                let logical = elem(t.dtype()).buffer_bytes(t.numel()).map_err(|e| e.to_string())?;
+                *out_sz = (*out_sz).max(logical);
+            }
             plan.results =
                 out.iter().map(|t| PlanOutput { dtype: t.dtype(), shape: t.shape().clone() }).collect();
             plan.state_ids = state_ids;
