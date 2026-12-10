@@ -20,7 +20,7 @@ use super::step::{
 use super::val::{ValMetrics, compute_epoch_fitness};
 use super::{BestWeights, OmniTrainer, TrainDataSource};
 use crate::error::{OmniError, Result};
-use crate::objective::OmniLossValues;
+use crate::objective::{NUM_LOSS_SLOTS, OmniLossValues};
 
 enum WorldEpochIter {
     Pixel(SequenceEpochIter),
@@ -86,8 +86,8 @@ impl OmniTrainer {
         window_samples: usize,
         window_finite: bool,
         o2m_w: f32,
-        sums: &mut [f64; 10],
-        win_sums: &mut [f64; 10],
+        sums: &mut [f64; NUM_LOSS_SLOTS],
+        win_sums: &mut [f64; NUM_LOSS_SLOTS],
     ) -> Result<(bool, bool)> {
         if !window_finite
             || !self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every))
@@ -138,10 +138,10 @@ impl OmniTrainer {
         let steps_per_epoch = batches_per_epoch.div_ceil(self.cfg.grad_accum_steps).max(1) as u64;
         let o2m_w = o2m_weight(epoch, self.cfg.epochs);
 
-        let mut sums = [0.0f64; 10];
+        let mut sums = [0.0f64; NUM_LOSS_SLOTS];
         let mut epoch_samples = 0u64;
         let mut finite_samples = 0u64;
-        let mut win_sums = [0.0f64; 10];
+        let mut win_sums = [0.0f64; NUM_LOSS_SLOTS];
         let mut win_finite_samples = 0u64;
         let mut pending_window: Vec<(PendingMicrobatchLoss, usize)> =
             Vec::with_capacity(self.cfg.grad_accum_steps.min(batches_per_epoch));
@@ -209,26 +209,49 @@ impl OmniTrainer {
 
                     let is_last = batch_idx + 1 == batches_per_epoch;
                     if accum_in_window >= self.cfg.grad_accum_steps || is_last {
-                        let world_finite = flush_pending_window(
-                            &mut pending_window,
-                            &mut sums,
-                            &mut finite_samples,
-                            &mut win_sums,
-                            &mut win_finite_samples,
-                        )?;
-                        let (window_finite, aux_ran) = self.maybe_accumulate_aux_vision(
-                            window_samples,
-                            world_finite,
-                            o2m_w,
-                            &mut sums,
-                            &mut win_sums,
-                        )?;
-                        let applied = self.apply_optimizer_step(window_samples, window_finite)?;
-                        if applied && let Some(ref mut aux) = self.aux_vision {
-                            aux.commit_step(self.cfg.aux_vision_every, aux_ran);
+                        let aux_due =
+                            self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every));
+                        let (applied, step_loss, world_loss) = if !aux_due {
+                            let applied = self.flush_and_apply_window_no_aux(
+                                &mut pending_window,
+                                window_samples,
+                                &mut sums,
+                                &mut finite_samples,
+                                &mut win_sums,
+                                &mut win_finite_samples,
+                            )?;
+                            if applied && let Some(ref mut aux) = self.aux_vision {
+                                aux.commit_step(self.cfg.aux_vision_every, false);
+                            }
+                            let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                            (applied, sl, sl)
+                        } else {
+                            let world_finite = flush_pending_window(
+                                &mut pending_window,
+                                &mut sums,
+                                &mut finite_samples,
+                                &mut win_sums,
+                                &mut win_finite_samples,
+                            )?;
+                            let world_loss =
+                                average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                            let (window_finite, aux_ran) = self.maybe_accumulate_aux_vision(
+                                window_samples,
+                                world_finite,
+                                o2m_w,
+                                &mut sums,
+                                &mut win_sums,
+                            )?;
+                            let applied = self.apply_optimizer_step(window_samples, window_finite)?;
+                            if applied && let Some(ref mut aux) = self.aux_vision {
+                                aux.commit_step(self.cfg.aux_vision_every, aux_ran);
+                            }
+                            let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                            (applied, sl, world_loss)
+                        };
+                        if applied {
+                            self.record_committed_task_balance(&world_loss);
                         }
-                        let step_loss =
-                            average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
                         last_step_loss = step_loss;
                         steps_taken += 1;
                         if !applied {
@@ -236,7 +259,7 @@ impl OmniTrainer {
                         }
                         accum_in_window = 0;
                         window_samples = 0;
-                        win_sums = [0.0f64; 10];
+                        win_sums = [0.0f64; NUM_LOSS_SLOTS];
                         win_finite_samples = 0;
                         if let Some(ref mut cb) = on_step {
                             cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
@@ -272,14 +295,14 @@ impl OmniTrainer {
 
                     let is_last = batch_idx + 1 == batches_per_epoch;
                     if accum_in_window >= self.cfg.grad_accum_steps || is_last {
-                        let window_finite = flush_pending_window(
+                        let applied = self.flush_and_apply_window_no_aux(
                             &mut pending_window,
+                            window_samples,
                             &mut sums,
                             &mut finite_samples,
                             &mut win_sums,
                             &mut win_finite_samples,
                         )?;
-                        let applied = self.apply_optimizer_step(window_samples, window_finite)?;
                         let step_loss =
                             average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
                         last_step_loss = step_loss;
@@ -289,7 +312,7 @@ impl OmniTrainer {
                         }
                         accum_in_window = 0;
                         window_samples = 0;
-                        win_sums = [0.0f64; 10];
+                        win_sums = [0.0f64; NUM_LOSS_SLOTS];
                         win_finite_samples = 0;
                         if let Some(ref mut cb) = on_step {
                             cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
@@ -306,33 +329,51 @@ impl OmniTrainer {
         }
 
         if !stopped && accum_in_window > 0 {
-            let mut window_finite = flush_pending_window(
-                &mut pending_window,
-                &mut sums,
-                &mut finite_samples,
-                &mut win_sums,
-                &mut win_finite_samples,
-            )?;
-            let mut aux_ran = false;
-            if is_world {
-                let (wf, ran) = self.maybe_accumulate_aux_vision(
+            let aux_due =
+                is_world && self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every));
+            let (applied, step_loss, world_loss) = if !aux_due {
+                let applied = self.flush_and_apply_window_no_aux(
+                    &mut pending_window,
                     window_samples,
-                    window_finite,
+                    &mut sums,
+                    &mut finite_samples,
+                    &mut win_sums,
+                    &mut win_finite_samples,
+                )?;
+                if is_world
+                    && applied
+                    && let Some(ref mut aux) = self.aux_vision
+                {
+                    aux.commit_step(self.cfg.aux_vision_every, false);
+                }
+                let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                (applied, sl, sl)
+            } else {
+                let world_finite = flush_pending_window(
+                    &mut pending_window,
+                    &mut sums,
+                    &mut finite_samples,
+                    &mut win_sums,
+                    &mut win_finite_samples,
+                )?;
+                let world_loss = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                let (window_finite, aux_ran) = self.maybe_accumulate_aux_vision(
+                    window_samples,
+                    world_finite,
                     o2m_w,
                     &mut sums,
                     &mut win_sums,
                 )?;
-                window_finite = wf;
-                aux_ran = ran;
+                let applied = self.apply_optimizer_step(window_samples, window_finite)?;
+                if applied && let Some(ref mut aux) = self.aux_vision {
+                    aux.commit_step(self.cfg.aux_vision_every, aux_ran);
+                }
+                let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
+                (applied, sl, world_loss)
+            };
+            if is_world && applied {
+                self.record_committed_task_balance(&world_loss);
             }
-            let applied = self.apply_optimizer_step(window_samples, window_finite)?;
-            if is_world
-                && applied
-                && let Some(ref mut aux) = self.aux_vision
-            {
-                aux.commit_step(self.cfg.aux_vision_every, aux_ran);
-            }
-            let step_loss = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
             last_step_loss = step_loss;
             steps_taken += 1;
             if !applied {

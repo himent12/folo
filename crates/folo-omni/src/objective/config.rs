@@ -49,6 +49,12 @@ const fn default_shortcut_dt() -> f32 {
 const fn default_shortcut_batch_fraction() -> f32 {
     0.25
 }
+const fn default_straightness_batch_fraction() -> f32 {
+    0.25
+}
+const fn default_prior_grad_scale() -> f32 {
+    1.0
+}
 const fn default_det_loss_weight() -> f32 {
     0.12
 }
@@ -85,8 +91,10 @@ fn default_omni_loss_cfg() -> LossConfig {
 }
 
 /// Hyperparameters for [`super::OmniObjective`]: Rectified Flow world dynamics, Object-Aware spatial
-/// flow weighting, multi-scale detection (TAL/MAL/VFL/QFL + CIoU/R-PIoU + DFL + IoU quality),
-/// JEPA future feature prediction, anticipatory future detection, and temporal occlusion recovery.
+/// flow weighting, multi-scale Laplacian pyramid detail loss, two-point Straight-Flow trajectory
+/// rectification, gradient-conflict-free Vision → World soft gradient scaling, multi-scale detection
+/// (TAL/MAL/VFL/QFL + CIoU/R-PIoU + DFL + IoU quality), JEPA future feature prediction, anticipatory
+/// future detection, and temporal occlusion recovery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OmniObjectiveConfig {
@@ -117,6 +125,25 @@ pub struct OmniObjectiveConfig {
     /// Weight multiplying the spatial-gradient edge-preserving `x1`-space MSE loss (`0.0` disables).
     #[serde(default = "default_edge_loss_weight")]
     pub edge_loss_weight: f32,
+    /// Weight multiplying the 2-octave multi-scale spectral Laplacian pyramid Charbonnier `x1`-space
+    /// flow loss (`0.0` disables; sharpens mid-frequency structure, tiny sprites, and crisp edges).
+    #[serde(default)]
+    pub laplacian_flow_weight: f32,
+    /// Weight multiplying the two-point Straight-Flow trajectory rectification MSE loss aligning the
+    /// student's `x1_pred` toward a detached higher-time (`t_hi = clamp(t + 0.25, 0.25, 0.90)`)
+    /// teacher endpoint along the same `(z0, x1)` interpolant ray (`0.0` disables).
+    #[serde(default)]
+    pub flow_straightness_weight: f32,
+    /// Fraction of each training batch in `(0.0, 1.0]` supervised by two-point Straight-Flow
+    /// trajectory rectification (default `0.25`).
+    #[serde(default = "default_straightness_batch_fraction")]
+    pub straightness_batch_fraction: f32,
+    /// Straight-through soft gradient scale `alpha in [0.0, 1.0]` applied to `OmniPerceptionContext`
+    /// entering `ObjectPriorInjector` / dynamics (default `1.0` = unscaled; e.g. `0.25` preserves
+    /// bit-identical Vision → World forward priors while attenuating conflicting flow gradients
+    /// into shared `encoder + neck` detection features).
+    #[serde(default = "default_prior_grad_scale")]
+    pub prior_grad_scale: f32,
     /// Weight multiplying the multi-scale (`P3 + P4 + P5`) self-perceptual feature matching loss
     /// evaluated through the frozen EMA teacher encoder on `x1_pred = x_t + (1 - t) * v_pred`
     /// (`0.0` disables; active for pixel-space models when an independent `teacher` is provided).
@@ -190,6 +217,12 @@ pub struct OmniObjectiveConfig {
     /// low-light drops with strictly zero `x1` leakage (`0.0` disables).
     #[serde(default)]
     pub context_corrupt_prob: f32,
+    /// Probability in `[0.0, 1.0]` on corrupted boxed frames during `TemporalOcclusionTraining` of
+    /// applying localized 100%-coverage small/minority entity knockout (padded by 2–4 px so zero
+    /// edge pixels leak, optionally paired with spatial dimming/blur) so `PredictiveFusionGate`
+    /// learns to recover tiny moving sprites from the causal world prior (`0.0` disables).
+    #[serde(default)]
+    pub small_entity_knockout_prob: f32,
     /// Weight multiplying the temporal occlusion/recovery detection loss through `PredictiveFusionGate`.
     #[serde(default = "default_temporal_det_weight")]
     pub temporal_det_weight: f32,
@@ -210,6 +243,10 @@ impl Default for OmniObjectiveConfig {
             x1_loss_weighting: true,
             l1_loss_weight: default_l1_loss_weight(),
             edge_loss_weight: default_edge_loss_weight(),
+            laplacian_flow_weight: 0.0,
+            flow_straightness_weight: 0.0,
+            straightness_batch_fraction: default_straightness_batch_fraction(),
+            prior_grad_scale: default_prior_grad_scale(),
             perceptual_loss_weight: 0.0,
             aux_low_t_weighting: true,
             reward_loss_weight: default_reward_loss_weight(),
@@ -229,6 +266,7 @@ impl Default for OmniObjectiveConfig {
             future_det_weight: default_future_det_weight(),
             temporal_corrupt_prob: default_temporal_corrupt_prob(),
             context_corrupt_prob: 0.0,
+            small_entity_knockout_prob: 0.0,
             temporal_det_weight: default_temporal_det_weight(),
             loss_cfg: default_omni_loss_cfg(),
         }
@@ -251,6 +289,24 @@ impl OmniObjectiveConfig {
             ..Self::default()
         }
     }
+
+    /// Curated SOTA v2 accuracy preset extending [`Self::sota`] with:
+    /// - 2-octave spectral Laplacian pyramid flow loss (`laplacian_flow_weight = 0.25`),
+    /// - Two-point Straight-Flow trajectory rectification (`flow_straightness_weight = 0.15`,
+    ///   `straightness_batch_fraction = 0.25`),
+    /// - Gradient-conflict-free Vision → World soft gradient scaling (`prior_grad_scale = 0.25`), and
+    /// - Small/minority entity-focused temporal occlusion knockout (`small_entity_knockout_prob = 0.35`).
+    pub fn sota_v2() -> Self {
+        Self {
+            laplacian_flow_weight: 0.25,
+            flow_straightness_weight: 0.15,
+            straightness_batch_fraction: 0.25,
+            prior_grad_scale: 0.25,
+            small_entity_knockout_prob: 0.35,
+            ..Self::sota()
+        }
+    }
+
     /// Convert the Rectified Flow subset of this config into a [`FlowObjectiveConfig`].
     pub fn to_flow_config(&self) -> FlowObjectiveConfig {
         FlowObjectiveConfig {
@@ -276,19 +332,28 @@ impl OmniObjectiveConfig {
     /// Validate every probability, scale, weight, and nested [`LossConfig`] parameter.
     pub fn validate(&self) -> Result<()> {
         self.to_flow_config().validate()?;
-        if !self.temporal_corrupt_prob.is_finite() || !(0.0..=1.0).contains(&self.temporal_corrupt_prob) {
-            return Err(OmniError::Invalid(format!(
-                "temporal_corrupt_prob must be finite and in [0.0, 1.0], got {}",
-                self.temporal_corrupt_prob
-            )));
+        for (name, p) in [
+            ("temporal_corrupt_prob", self.temporal_corrupt_prob),
+            ("context_corrupt_prob", self.context_corrupt_prob),
+            ("small_entity_knockout_prob", self.small_entity_knockout_prob),
+            ("prior_grad_scale", self.prior_grad_scale),
+        ] {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(OmniError::Invalid(format!("{name} must be finite and in [0.0, 1.0], got {p}")));
+            }
         }
-        if !self.context_corrupt_prob.is_finite() || !(0.0..=1.0).contains(&self.context_corrupt_prob) {
+        if !self.straightness_batch_fraction.is_finite()
+            || self.straightness_batch_fraction <= 0.0
+            || self.straightness_batch_fraction > 1.0
+        {
             return Err(OmniError::Invalid(format!(
-                "context_corrupt_prob must be finite and in [0.0, 1.0], got {}",
-                self.context_corrupt_prob
+                "straightness_batch_fraction must be finite and in (0.0, 1.0], got {}",
+                self.straightness_batch_fraction
             )));
         }
         for (name, w) in [
+            ("laplacian_flow_weight", self.laplacian_flow_weight),
+            ("flow_straightness_weight", self.flow_straightness_weight),
             ("perceptual_loss_weight", self.perceptual_loss_weight),
             ("det_loss_weight", self.det_loss_weight),
             ("iou_loss_weight", self.iou_loss_weight),

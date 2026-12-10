@@ -234,6 +234,11 @@ pub struct OmniTrainConfig {
     /// (default `1.0`).
     #[serde(default = "default_one_f32")]
     pub aux_vision_weight: f32,
+    /// Enable deterministic, resumable EMA running-scale balancing between flow and detection
+    /// losses in `Joint` mode (clamped multiplier in `[0.5, 2.5]` applied to `det_loss_weight`;
+    /// default `false` for backward compatibility).
+    #[serde(default)]
+    pub adaptive_task_balance: bool,
     /// Criterion used to select `weights/best.folo` during validation (default [`OmniBestMetric::ValPsnr`]).
     #[serde(default)]
     pub best_metric: OmniBestMetric,
@@ -303,6 +308,7 @@ impl Default for OmniTrainConfig {
             rare_class_oversample: default_one(),
             aux_vision_every: 0,
             aux_vision_weight: default_one_f32(),
+            adaptive_task_balance: false,
             best_metric: OmniBestMetric::default(),
             cache_ram: false,
             augment: SequenceAugmentConfig::default(),
@@ -762,6 +768,12 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
         return Err(OmniError::Invalid(
             "cannot resume: aux_vision co-training config does not match saved checkpoint".into(),
         ));
+    }
+    if saved.adaptive_task_balance != cur.adaptive_task_balance {
+        return Err(OmniError::Invalid(format!(
+            "cannot resume: adaptive_task_balance={} does not match saved adaptive_task_balance={}",
+            cur.adaptive_task_balance, saved.adaptive_task_balance
+        )));
     }
     if saved.use_ema != cur.use_ema || (saved.use_ema && saved.ema_power != cur.ema_power) {
         return Err(OmniError::Invalid(

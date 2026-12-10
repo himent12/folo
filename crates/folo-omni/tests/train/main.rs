@@ -18,6 +18,7 @@
 //!   validation parity, BPTT live `prev_n3` & multi-step Self-Forcing resume, and GPU fused
 //!   detection loss + deferred `grad_accum_steps` parity.
 
+mod accuracy_math_and_fast_sota;
 mod accuracy_upgrades;
 mod best_and_val_det;
 mod best_resume_and_val_edges;
