@@ -355,15 +355,17 @@ fn evaluate_terminal_critic_values<M: OmniModel>(
 ) -> Result<Vec<f64>> {
     check_wasm_gpu_readback(actor_critic.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
     let _ng = no_grad();
-    let feats = extract_batched_rl_features(
-        engine.omni_model(),
-        engine.state(),
-        step.future_pyramid.as_ref(),
-        active_branches,
-        fast_future_rl_features,
-        actor_critic.config().feature_mode,
-    )?;
-    let v = with_autocast(false, || actor_critic.predict_value(feats.as_tensor()))?;
+    let v = with_autocast(false, || {
+        let feats = extract_batched_rl_features(
+            engine.omni_model(),
+            engine.state(),
+            step.future_pyramid.as_ref(),
+            active_branches,
+            fast_future_rl_features,
+            actor_critic.config().feature_mode,
+        )?;
+        actor_critic.predict_value(feats.as_tensor())
+    })?;
     download_f64_values(&v, active_branches, "actor_critic")
 }
 

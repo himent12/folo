@@ -373,4 +373,31 @@ fn omni_continuous_policy_bounds_preserved_when_model_omits_action_space_and_rej
     let err = named_rt.load_policy_from_bytes(&policy_bytes).unwrap_err();
     assert!(err.contains("action space"), "{err}");
     assert!(!named_rt.has_policy());
+
+    // 3. `restore_snapshot` must reject restoring a snapshot whose `shadow_env` action space
+    //    contradicts the currently loaded policy's custom bounds, leaving runtime state intact.
+    rt.reset_env("drive", 7).unwrap();
+    let drive_snap = rt.fork_snapshot().unwrap();
+    rt.reset_rgba(&vec![96u8; 32 * 32 * 4], 32, 32, 9).unwrap();
+    assert!(rt.info().shadow_env.is_none());
+    rt.load_policy_from_bytes(&policy_bytes).unwrap();
+    let restore_err = rt.restore_snapshot(drive_snap).unwrap_err();
+    assert!(
+        restore_err.contains("restore_snapshot") && restore_err.contains("action space"),
+        "{restore_err}"
+    );
+    // Atomicity: shadow_env stays None and custom-bounds policy remains active and usable.
+    assert!(rt.info().shadow_env.is_none());
+    assert!(rt.has_policy());
+    match rt.select_policy_action(true, 11).unwrap() {
+        Action::Continuous(vals) => {
+            assert!((2.0..=4.0).contains(&vals[0]), "vals={vals:?}");
+            assert!((-5.0..=-2.0).contains(&vals[1]), "vals={vals:?}");
+        }
+        other => panic!("expected continuous action after failed restore, got {other:?}"),
+    }
+    // After clearing the conflicting policy, restoring the drive snapshot succeeds cleanly.
+    rt.clear_policy();
+    rt.restore_snapshot(drive_snap).unwrap();
+    assert_eq!(rt.info().shadow_env.as_deref(), Some("drive"));
 }

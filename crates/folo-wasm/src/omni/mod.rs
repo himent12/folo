@@ -548,6 +548,18 @@ impl OmniRuntime {
         let mut inner = self.inner.borrow_mut();
         let (state, shadow_env, shadow_env_id) = {
             let snap = inner.snapshots.get(&id).ok_or_else(|| format!("unknown snapshot handle {id}"))?;
+            if !self.has_named_action_space
+                && let (Some(env), Some(policy_space)) =
+                    (snap.shadow_env.as_ref(), inner.policy_action_space.as_ref())
+            {
+                let env_space = env.action_space();
+                if env_space != *policy_space {
+                    let env_name = snap.shadow_env_id.as_deref().unwrap_or(env.name());
+                    return Err(format!(
+                        "restore_snapshot: snapshot shadow environment `{env_name}` action space {env_space:?} does not match loaded policy action space {policy_space:?}"
+                    ));
+                }
+            }
             (
                 snap.rollout_state.clone(),
                 snap.shadow_env.as_ref().map(|e| e.clone_box()),

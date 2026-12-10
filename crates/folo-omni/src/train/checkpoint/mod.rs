@@ -334,9 +334,9 @@ pub struct TransferReport {
     pub loaded_names: Vec<String>,
     /// Destination tensor names skipped (absent or shape mismatch).
     pub skipped_names: Vec<String>,
-    /// Populated (and emitted to `stderr`) when matched tensor coverage is below 25% of
-    /// destination tensors (e.g. loading a BatchNorm `folo-vision` detector into a pure-GroupNorm
-    /// `FoloOmniModel` or mismatched scale/config).
+    /// Populated when matched tensor coverage is below 25% of destination tensors (e.g. loading a
+    /// BatchNorm `folo-vision` detector into a pure-GroupNorm `FoloOmniModel` or mismatched
+    /// scale/config). Callers such as `folo-cli` surface this warning to the user.
     pub low_coverage_warning: Option<String>,
 }
 
