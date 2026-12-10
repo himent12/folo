@@ -18,6 +18,7 @@ The examples are worked runs: [shapes](../examples/shapes/README.md) (the conver
 [world-arena](../examples/world-arena/README.md) (the world-model walkthrough),
 [omni-arena](../examples/omni-arena/README.md) (6-axis Vision + World head-to-head showdown),
 [omni-dashcam](../examples/omni-dashcam/README.md) (real-world urban dashcam perception, 2.0 s imagination, blackout recovery, and TD(λ) RL+MPC HUD),
+[omni-poe2](../examples/omni-poe2/README.md) (Path of Exile 2 ARPG perception, imagination, DreamerV3/TD-MPC2 RL & GPU MPC bot, pure-Rust boss simulator, and Tactical Brain HUD video),
 [world-game-player](../examples/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers), and
 [coco](../examples/coco/README.md) (pretraining on COCO 2017), and
 [colab](../examples/colab/README.md) (one-click Google Colab GPU worker notebook).

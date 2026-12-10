@@ -135,6 +135,7 @@ Fastest path for an agent:
 - [World Arena](examples/world-arena/README.md): end-to-end `folo-world` synth → train → rollout → eval walkthrough on `arena`
 - [Omni Arena](examples/omni-arena/README.md): end-to-end 6-axis Vision + World showdown pitting `FoloOmniModel` against standalone `FlowWorldModel` and `FoloV2Model` on `arena` and `breakout`
 - [Omni Dashcam](examples/omni-dashcam/README.md): real-world urban dashcam Vision + World + TD(λ) RL/MPC showcase (`folo-omni-s`, 28.31 M @ 192×192 on `roadscapes-video`: 2.0 s open-loop imagination, zero-reencode `FuturePyramid` box anticipation, blackout recovery, and 1280×720 live telemetry HUD renderer)
+- [Omni PoE2](examples/omni-poe2/README.md): Path of Exile 2 (PoE2) real-gameplay & deterministic Boss Arena simulator Vision + World + Imagination Actor-Critic RL & 8-action GPU MPC bot (`player/enemy/aoe_hazard/projectile/loot`, HUD Life/Mana orb + inverse isometric flow, Colab GPU auto-labeling, closed-loop boss showdown, and 1280×720 Tactical Brain HUD video renderer)
 - [World Game Player](examples/world-game-player/README.md): unified 2D & 3D game-playing world model runner across all 9 built-in games (`train`, closed-loop GPU MPC `play`, pure neural `dream`, HTML5 viewers)
 - [Google Colab worker](examples/colab/README.md): one-click Google Colab GPU worker notebook (`folo_worker.ipynb`)
   to run `folo serve` on T4/L4/A100/H100 runtimes using Google AI Ultra / Colab Pro+ compute units over an HTTPS tunnel

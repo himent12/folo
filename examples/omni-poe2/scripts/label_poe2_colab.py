@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""GPU Open-Vocabulary (GroundingDINO / YOLO-World) + PoE2 Domain-Fused Auto-Labeler.
+
+Runs on Google Colab GPU (T4 / L4 / A100 / H100) or any CUDA/CPU machine to produce
+FOLO `WorldBoxSidecar` files (`train_boxes.json`, `val_boxes.json`) across the 5 PoE2
+combat classes:
+
+    0: player      — center-tracked exile refined by open-vocab hero detection
+    1: enemy       — GroundingDINO monsters/bosses fused with PoE2 overhead crimson HP bars
+                     and camera-compensated independent foreground motion clusters
+    2: aoe_hazard  — glowing crimson/amber/violet/cyan spell blasts, laser lines & slam zones
+    3: projectile  — fast-moving compact luminous bolts/orbs/arrows (compensated motion + VLM)
+    4: loot        — PoE2 item-filter drop plates (dark-plate + crisp text contrast + VLM)
+
+Requirements (Colab GPU):
+    pip install transformers torch opencv-python-headless pillow numpy
+    (or `ultralytics` when using `--backend yoloworld`)
+"""
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+
+CLASS_NAMES = ["player", "enemy", "aoe_hazard", "projectile", "loot"]
+
+# GroundingDINO dot-separated prompt groups mapped cleanly to PoE2 classes.
+GDINO_PROMPT = (
+    "monster . boss creature . demon . enemy . skeleton . tentacle . "
+    "fire explosion . red laser . glowing magic . lightning . "
+    "glowing orb . fireball . "
+    "text label . floating text . "
+    "knight warrior"
+)
+
+PROMPT_KEYWORDS = [
+    (4, ("text", "label", "tag", "treasure", "chest")),
+    (2, ("fire", "explosion", "laser", "magic", "lightning", "lava", "blast", "beam", "ring")),
+    (3, ("orb", "fireball", "arrow", "bolt", "sphere", "projectile")),
+    (0, ("knight", "warrior", "mage", "character", "hero", "person")),
+    (1, ("monster", "boss", "creature", "demon", "enemy", "skeleton", "tentacle", "beast", "golem", "zombie")),
+]
+
+
+def label_to_class_id(phrase: str) -> int:
+    low = phrase.lower().strip()
+    for cid, kws in PROMPT_KEYWORDS:
+        if any(k in low for k in kws):
+            return cid
+    return 1
+
+
+def in_hud_mask(cx: float, cy: float) -> bool:
+    """Return True if normalized (cx, cy) lies inside static PoE2 HUD overlays."""
+    if cy >= 0.78 and (cx <= 0.28 or cx >= 0.72):
+        return True  # Life Orb + flasks / Mana Orb + skill bar
+    if cy >= 0.71 and (cx <= 0.16 or cx >= 0.84):
+        return True  # Life/Mana numeric overlays above globes + bottom-left chat
+    if cy >= 0.90:
+        return True  # Bottom XP / center HUD bar
+    if cy <= 0.09 and 0.24 <= cx <= 0.76:
+        return True  # Top-center Boss name & HP bar
+    if cy <= 0.42 and cx >= 0.77:
+        return True  # Top-right minimap & quest tracker list
+    if cy <= 0.15 and cx <= 0.22:
+        return True  # Top-left party / buff icons
+    return False
+
+
+def box_iou(a: dict, b: dict) -> float:
+    ax1, ay1, ax2, ay2 = a["cx"] - 0.5 * a["w"], a["cy"] - 0.5 * a["h"], a["cx"] + 0.5 * a["w"], a["cy"] + 0.5 * a["h"]
+    bx1, by1, bx2, by2 = b["cx"] - 0.5 * b["w"], b["cy"] - 0.5 * b["h"], b["cx"] + 0.5 * b["w"], b["cy"] + 0.5 * b["h"]
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    return inter / max(1e-6, a["w"] * a["h"] + b["w"] * b["h"] - inter)
+
+
+def nms_per_class(boxes: list[dict], iou_thresh: float = 0.45) -> list[dict]:
+    max_per_cls = {0: 1, 1: 8, 2: 6, 3: 7, 4: 6}
+    out = []
+    for cid in range(5):
+        cand = sorted([b for b in boxes if b["class_id"] == cid], key=lambda x: -x.get("score", 0.5))
+        kept = []
+        for b in cand:
+            if all(box_iou(b, k) < iou_thresh for k in kept):
+                kept.append(b)
+                if len(kept) >= max_per_cls[cid]:
+                    break
+        out.extend(kept)
+    return out
+
+
+def detect_enemy_hp_bars(rgb: np.ndarray) -> list[dict]:
+    """Detect PoE2 crimson horizontal enemy health bars and infer enemy boxes below them."""
+    h, w, _ = rgb.shape
+    r = rgb[:, :, 0].astype(np.int16)
+    g = rgb[:, :, 1].astype(np.int16)
+    b = rgb[:, :, 2].astype(np.int16)
+    red_mask = ((r > 130) & (r - g > 60) & (r - b > 60) & (g < 85) & (b < 85)).astype(np.uint8) * 255
+    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(red_mask, connectivity=8)
+    out = []
+    for i in range(1, n_lbl):
+        x, y, bw, bh, area = stats[i]
+        cx, cy = (x + 0.5 * bw) / w, (y + 0.5 * bh) / h
+        nw, nh = bw / w, bh / h
+        if in_hud_mask(cx, cy):
+            continue
+        if abs(cx - 0.50) < 0.07 and 0.33 <= cy <= 0.44:
+            continue  # Hero's own overhead bar
+        aspect = bw / max(1.0, float(bh))
+        fill = area / max(1.0, float(bw * bh))
+        if aspect >= 2.5 and 0.020 <= nw <= 0.15 and 0.004 <= nh <= 0.026 and fill >= 0.42:
+            ew = min(0.24, max(0.070, nw * 1.45))
+            eh = min(0.32, max(0.12, nw * 2.0))
+            ecy = min(0.84, cy + 0.50 * eh)
+            out.append({"class_id": 1, "cx": cx, "cy": ecy, "w": ew, "h": eh, "score": 0.80})
+    return out
+
+
+def detect_aoe_hazards(hsv: np.ndarray) -> list[dict]:
+    """Detect glowing crimson/amber/violet/cyan spell telegraphs, beams & ground explosions."""
+    h, w, _ = hsv.shape
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    warm_glow = ((H <= 24) | (H >= 158)) & (S >= 135) & (V >= 145)
+    arcane_glow = ((H >= 122) & (H <= 157)) & (S >= 120) & (V >= 150)
+    frost_glow = ((H >= 88) & (H <= 116)) & (S >= 140) & (V >= 185)
+    mask = (warm_glow | arcane_glow | frost_glow).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    out = []
+    frame_area = float(w * h)
+    for i in range(1, n_lbl):
+        x, y, bw, bh, area = stats[i]
+        area_frac = area / frame_area
+        if not (0.0030 <= area_frac <= 0.20):
+            continue
+        cx, cy = (x + 0.5 * bw) / w, (y + 0.5 * bh) / h
+        nw, nh = bw / w, bh / h
+        if in_hud_mask(cx, cy) or nw > 0.48 or nh > 0.48:
+            continue
+        # Exclude hero cast core if very tiny
+        if math.hypot(cx - 0.50, cy - 0.46) < 0.045 and area_frac < 0.006:
+            continue
+        score = min(0.86, 0.50 + 2.0 * area_frac)
+        out.append({"class_id": 2, "cx": cx, "cy": cy, "w": nw, "h": nh, "score": score})
+    return out
+
+
+def detect_compensated_motion_entities(
+    prev_gray: np.ndarray | None,
+    cur_gray: np.ndarray,
+    hsv: np.ndarray,
+) -> tuple[list[dict], list[dict]]:
+    """Compensate camera pan via phase correlation to isolate independently moving enemies & projectiles."""
+    if prev_gray is None:
+        return [], []
+    h, w = cur_gray.shape
+    a_sm = cv2.resize(prev_gray, (160, 90)).astype(np.float32)
+    b_sm = cv2.resize(cur_gray, (160, 90)).astype(np.float32)
+    win = np.outer(np.hanning(54), np.hanning(120)).astype(np.float32)
+    (sx, sy), resp = cv2.phaseCorrelate(a_sm[14:68, 20:140] * win, b_sm[14:68, 20:140] * win)
+    if resp > 0.05 and abs(sx) < 22.0 and abs(sy) < 16.0:
+        M = np.float32([[1, 0, sx * (w / 160.0)], [0, 1, sy * (h / 90.0)]])
+        warped = cv2.warpAffine(prev_gray, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
+    else:
+        warped = prev_gray
+
+    diff = cv2.absdiff(cur_gray, warped)
+    S, V = hsv[:, :, 1], hsv[:, :, 2]
+
+    # 1. Fast compact luminous projectiles
+    proj_mask = ((diff >= 36) & (V >= 190) & (S >= 85)).astype(np.uint8) * 255
+    proj_mask = cv2.morphologyEx(proj_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    proj_mask = cv2.dilate(proj_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
+    n_p, _, stats_p, _ = cv2.connectedComponentsWithStats(proj_mask, connectivity=8)
+    projectiles = []
+    frame_area = float(w * h)
+    for i in range(1, n_p):
+        x, y, bw, bh, area = stats_p[i]
+        af = area / frame_area
+        if not (0.0005 <= af <= 0.0052):
+            continue
+        cx, cy = (x + 0.5 * bw) / w, (y + 0.5 * bh) / h
+        if in_hud_mask(cx, cy) or math.hypot(cx - 0.50, cy - 0.46) < 0.070:
+            continue
+        projectiles.append({
+            "class_id": 3,
+            "cx": cx,
+            "cy": cy,
+            "w": float(np.clip(bw / w, 0.028, 0.095)),
+            "h": float(np.clip(bh / h, 0.032, 0.105)),
+            "score": 0.60,
+        })
+
+    # 2. Independently moving medium/large monsters/bosses (when camera pan aligned cleanly)
+    enemies = []
+    if resp > 0.10:
+        mob_mask = (diff >= 28).astype(np.uint8) * 255
+        mob_mask = cv2.morphologyEx(mob_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        mob_mask = cv2.morphologyEx(mob_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+        n_m, _, stats_m, _ = cv2.connectedComponentsWithStats(mob_mask, connectivity=8)
+        for i in range(1, n_m):
+            x, y, bw, bh, area = stats_m[i]
+            af = area / frame_area
+            if not (0.0065 <= af <= 0.11):
+                continue
+            cx, cy = (x + 0.5 * bw) / w, (y + 0.5 * bh) / h
+            nw, nh = bw / w, bh / h
+            if in_hud_mask(cx, cy) or nw > 0.34 or nh > 0.38:
+                continue
+            if math.hypot(cx - 0.50, cy - 0.46) < 0.085 and af < 0.035:
+                continue  # Skip center hero motion
+            # Exclude bright pure fire/spell flashes (handled by AoE detector)
+            patch_s = float(np.mean(S[y : y + bh, x : x + bw]))
+            patch_v = float(np.mean(V[y : y + bh, x : x + bw]))
+            if patch_s > 135.0 and patch_v > 175.0:
+                continue
+            enemies.append({"class_id": 1, "cx": cx, "cy": cy, "w": nw, "h": nh, "score": 0.44})
+
+    return enemies, projectiles
+
+
+def detect_loot_plates(rgb: np.ndarray) -> list[dict]:
+    """Detect PoE2 rectangular dark-backed item drop plates (e.g. `LARGE SOUL CORE`, `79 GOLD`, `SCROLL OF WISDOM`)."""
+    h, w, _ = rgb.shape
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    # Dark interior plates with crisp high-contrast bright text letters inside
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 5)))
+    txt_mask = (tophat >= 48).astype(np.uint8) * 255
+    # Connect characters horizontally into plate banners
+    merged = cv2.morphologyEx(txt_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 3)))
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
+    out = []
+    for i in range(1, n_lbl):
+        x, y, bw, bh, area = stats[i]
+        nw, nh = bw / w, bh / h
+        if not (0.045 <= nw <= 0.22 and 0.016 <= nh <= 0.046):
+            continue
+        aspect = bw / max(1.0, float(bh))
+        if not (2.1 <= aspect <= 8.5):
+            continue
+        cx, cy = (x + 0.5 * bw) / w, (y + 0.5 * bh) / h
+        if in_hud_mask(cx, cy) or cy < 0.12 or cy > 0.78:
+            continue
+        # PoE2 loot plates have a dark background behind bright crisp letters (median < 60, p95 > 135)
+        patch_g = gray[max(0, y - 2) : min(h, y + bh + 2), max(0, x - 3) : min(w, x + bw + 3)]
+        if patch_g.size < 20:
+            continue
+        med = float(np.median(patch_g))
+        p95 = float(np.percentile(patch_g, 95))
+        if med <= 55.0 and p95 >= 125.0 and (p95 - med) >= 80.0:
+            out.append({
+                "class_id": 4,
+                "cx": cx,
+                "cy": cy,
+                "w": min(0.24, nw + 0.014),
+                "h": min(0.055, nh + 0.010),
+                "score": 0.72,
+            })
+    return out
+
+
+class GroundingDinoDetector:
+    """Batched HuggingFace GroundingDINO open-vocabulary detector on CUDA GPU."""
+
+    def __init__(
+        self,
+        model_id: str,
+        device: str,
+        box_thresh: float,
+        text_thresh: float,
+        img_short_edge: int = 384,
+    ):
+        import torch
+        from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+
+        self.torch = torch
+        self.device = f"cuda:{device}" if device.isdigit() else device
+        self.box_thresh = box_thresh
+        self.text_thresh = text_thresh
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        # Keep inference near native 640x360 frame size rather than upscaling 2x to 800x1333,
+        # cutting VRAM by ~4x (fits easily on 15 GB T4 GPUs) and running ~3-4x faster.
+        if hasattr(self.processor, "image_processor"):
+            self.processor.image_processor.size = {
+                "shortest_edge": img_short_edge,
+                "longest_edge": int(round(img_short_edge * 16.0 / 9.0)),
+            }
+        self.model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id).to(self.device)
+        self.model.eval()
+        self.use_fp16 = "cuda" in self.device
+
+    def predict_batch(self, pil_images: list[Image.Image], batch_size: int = 8) -> list[list[dict]]:
+        all_out = []
+        for i in range(0, len(pil_images), batch_size):
+            chunk = pil_images[i : i + batch_size]
+            texts = [GDINO_PROMPT] * len(chunk)
+            inputs = self.processor(images=chunk, text=texts, return_tensors="pt").to(self.device)
+            with self.torch.inference_mode():
+                if self.use_fp16:
+                    with self.torch.amp.autocast("cuda", dtype=self.torch.float16):
+                        outputs = self.model(**inputs)
+                else:
+                    outputs = self.model(**inputs)
+            target_sizes = [(im.height, im.width) for im in chunk]
+            results = self.processor.post_process_grounded_object_detection(
+                outputs,
+                inputs.input_ids,
+                threshold=self.box_thresh,
+                text_threshold=self.text_thresh,
+                target_sizes=target_sizes,
+            )
+            for im, res in zip(chunk, results):
+                w, h = float(im.width), float(im.height)
+                boxes_out = []
+                labels = res.get("text_labels") or res.get("labels") or []
+                for box, sc, lbl in zip(res["boxes"].cpu().numpy(), res["scores"].cpu().numpy(), labels):
+                    x1, y1, x2, y2 = float(box[0] / w), float(box[1] / h), float(box[2] / w), float(box[3] / h)
+                    x1, y1, x2, y2 = max(0.0, min(1.0, x1)), max(0.0, min(1.0, y1)), max(0.0, min(1.0, x2)), max(0.0, min(1.0, y2))
+                    bw, bh = x2 - x1, y2 - y1
+                    cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                    if bw < 0.02 or bh < 0.02 or in_hud_mask(cx, cy):
+                        continue
+                    cid = label_to_class_id(str(lbl))
+                    if cid == 1 and (bw * bh > 0.18 or bw > 0.36 or bh > 0.42):
+                        continue  # Drop giant background terrain / ruin false positives
+                    if bw * bh > 0.28:
+                        continue
+                    boxes_out.append({
+                        "class_id": cid,
+                        "cx": cx,
+                        "cy": cy,
+                        "w": bw,
+                        "h": bh,
+                        "score": float(sc),
+                    })
+                all_out.append(boxes_out)
+            del inputs, outputs
+        return all_out
+
+
+def label_clip_frames(frame_paths: list[Path], detector: GroundingDinoDetector, batch_size: int) -> list[list[dict]]:
+    pils = [Image.open(p).convert("RGB") for p in frame_paths]
+    vlm_batches = detector.predict_batch(pils, batch_size=batch_size)
+    clip_boxes = []
+    prev_gray = None
+
+    for pil_im, vlm_boxes in zip(pils, vlm_batches):
+        rgb = np.array(pil_im)
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        cur_gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+        cands = []
+        player_cand = None
+        for b in vlm_boxes:
+            cid = b["class_id"]
+            dist_hero = math.hypot(b["cx"] - 0.50, b["cy"] - 0.46)
+            if cid == 0:
+                if dist_hero <= 0.13 and b["w"] <= 0.18 and b["h"] <= 0.28:
+                    if player_cand is None or b["score"] > player_cand["score"]:
+                        player_cand = b
+                else:
+                    cands.append({**b, "class_id": 1, "score": b["score"] * 0.92})
+            else:
+                if cid == 1 and dist_hero < 0.055 and b["w"] * b["h"] < 0.03:
+                    continue
+                cands.append(b)
+
+        if player_cand is not None:
+            cands.append(player_cand)
+        else:
+            cands.append({"class_id": 0, "cx": 0.50, "cy": 0.46, "w": 0.072, "h": 0.135, "score": 0.90})
+
+        cands.extend(detect_enemy_hp_bars(rgb))
+        cands.extend(detect_aoe_hazards(hsv))
+        mob_mot, proj_mot = detect_compensated_motion_entities(prev_gray, cur_gray, hsv)
+        cands.extend(mob_mot)
+        cands.extend(proj_mot)
+        cands.extend(detect_loot_plates(rgb))
+
+        kept = nms_per_class(cands)
+        sanitized = []
+        for b in kept:
+            x1 = max(0.0, min(1.0, float(b["cx"]) - 0.5 * float(b["w"])))
+            y1 = max(0.0, min(1.0, float(b["cy"]) - 0.5 * float(b["h"])))
+            x2 = max(0.0, min(1.0, float(b["cx"]) + 0.5 * float(b["w"])))
+            y2 = max(0.0, min(1.0, float(b["cy"]) + 0.5 * float(b["h"])))
+            bw, bh = x2 - x1, y2 - y1
+            if bw >= 0.015 and bh >= 0.015:
+                bw_r = round(bw, 5)
+                bh_r = round(bh, 5)
+                cx_r = round(max(0.5 * bw_r, min(1.0 - 0.5 * bw_r, 0.5 * (x1 + x2))), 5)
+                cy_r = round(max(0.5 * bh_r, min(1.0 - 0.5 * bh_r, 0.5 * (y1 + y2))), 5)
+                sanitized.append({
+                    "class_id": int(b["class_id"]),
+                    "cx": cx_r,
+                    "cy": cy_r,
+                    "w": bw_r,
+                    "h": bh_r,
+                })
+        clip_boxes.append(sanitized)
+        prev_gray = cur_gray
+    return clip_boxes
+
+
+def render_contact_sheet(samples: list[tuple[Path, list[dict], str]], out_path: Path):
+    cols = {0: (245, 198, 66), 1: (239, 68, 68), 2: (249, 115, 22), 3: (34, 211, 238), 4: (34, 197, 94)}
+    tags = {0: "HERO", 1: "ENEMY", 2: "AOE", 3: "PROJ", 4: "LOOT"}
+    tw, th = 480, 270
+    grid = Image.new("RGB", (tw * 2, th * 4), (10, 12, 18))
+    for idx, (fp, boxes, title) in enumerate(samples[:8]):
+        im = Image.open(fp).convert("RGB").resize((tw, th), Image.Resampling.LANCZOS)
+        d = ImageDraw.Draw(im)
+        for b in boxes:
+            col = cols.get(b["class_id"], (255, 255, 255))
+            x1, y1 = int((b["cx"] - 0.5 * b["w"]) * tw), int((b["cy"] - 0.5 * b["h"]) * th)
+            x2, y2 = int((b["cx"] + 0.5 * b["w"]) * tw), int((b["cy"] + 0.5 * b["h"]) * th)
+            d.rectangle([x1, y1, x2, y2], outline=col, width=2)
+            d.text((x1 + 2, max(2, y1 - 11)), tags[b["class_id"]], fill=col)
+        d.rectangle([0, 0, tw, 18], fill=(10, 12, 18))
+        d.text((6, 3), f"{title} ({len(boxes)} boxes)", fill=(240, 244, 250))
+        grid.paste(im, ((idx % 2) * tw, (idx // 2) * th))
+    grid.save(out_path, quality=92)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="GPU GroundingDINO + PoE2 domain-fused entity auto-labeler.")
+    ap.add_argument("--work-dir", type=Path, default=Path("work-omni-poe2"))
+    ap.add_argument("--model", default="IDEA-Research/grounding-dino-tiny")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--img-short-edge", type=int, default=384)
+    ap.add_argument("--box-thresh", type=float, default=0.22)
+    ap.add_argument("--text-thresh", type=float, default=0.18)
+    args = ap.parse_args()
+
+    t0 = time.time()
+    meta = json.loads((args.work_dir / "dataset_meta.json").read_text(encoding="utf-8"))
+    labels_dir = args.work_dir / "labels"
+    labels_dir.mkdir(parents=True, exist_ok=True)
+
+    print(
+        f"Loading GroundingDINO `{args.model}` on {args.device} "
+        f"(batch={args.batch_size}, short_edge={args.img_short_edge})...",
+        flush=True,
+    )
+    detector = GroundingDinoDetector(
+        args.model, args.device, args.box_thresh, args.text_thresh, img_short_edge=args.img_short_edge
+    )
+
+    preview_samples = []
+    for split in ("train", "val"):
+        clips = meta[split]
+        episodes = {}
+        cls_counts = [0] * 5
+        total_frames = 0
+        for ci, clip in enumerate(clips):
+            cid = clip["clip_id"]
+            n = int(clip["num_frames"])
+            fdir = args.work_dir / "frames_640" / split / cid
+            fpaths = [fdir / f"f{f:03d}.jpg" for f in range(n)]
+            ep_boxes = label_clip_frames(fpaths, detector, args.batch_size)
+            episodes[cid] = ep_boxes
+            for fboxes in ep_boxes:
+                total_frames += 1
+                for b in fboxes:
+                    cls_counts[b["class_id"]] += 1
+            if len(preview_samples) < 8 and (split == "val" or ci % max(1, len(clips) // 6) == 0):
+                mid = n // 2
+                preview_samples.append((fpaths[mid], ep_boxes[mid], f"{cid} ({clip.get('scenario', '')})"))
+            if (ci + 1) % 25 == 0 or ci + 1 == len(clips):
+                print(
+                    f"  [{split}] labeled {ci + 1}/{len(clips)} clips ({total_frames} frames, {time.time() - t0:.1f}s) "
+                    f"counts={dict(zip(CLASS_NAMES, cls_counts))}",
+                    flush=True,
+                )
+
+        sidecar = {"classes": CLASS_NAMES, "episodes": episodes}
+        out_json = labels_dir / f"{split}_boxes.json"
+        out_json.write_text(json.dumps(sidecar), encoding="utf-8")
+        print(f"Saved {out_json} ({len(episodes)} clips, counts={dict(zip(CLASS_NAMES, cls_counts))})", flush=True)
+
+    if preview_samples:
+        prev_path = labels_dir / "label_preview.jpg"
+        render_contact_sheet(preview_samples, prev_path)
+        print(f"Saved visual QA contact sheet -> {prev_path}", flush=True)
+    print(f"\nAuto-labeling complete in {time.time() - t0:.1f}s!")
+
+
+if __name__ == "__main__":
+    main()
