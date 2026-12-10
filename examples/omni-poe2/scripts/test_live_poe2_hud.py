@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""Unit tests for the read-only PoE2 Live Co-Pilot HUD (CPU-only, no GPU required)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import struct
+import sys
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import live_poe2_capture as cap
+import live_poe2_hud as hud_mod
+import live_poe2_render as rnd
+
+
+def make_poe2_frame(
+    hp: float,
+    mana: float,
+    *,
+    w: int = 320,
+    h: int = 180,
+    bg_seed: int = 0,
+    shift_x: int = 0,
+    shift_y: int = 0,
+    draw_bezel: bool = False,
+    mana_occluded_bright: bool = False,
+) -> np.ndarray:
+    """Create a synthetic PoE2-like RGB frame with bottom-left Life & bottom-right Mana orbs."""
+    rng = np.random.default_rng(bg_seed)
+    base = rng.integers(18, 85, size=(h, w, 3), dtype=np.uint8)
+    # Add deterministic spatial blocks so optical flow has clear texture
+    yy, xx = np.mgrid[0:h, 0:w]
+    pattern = (((xx + shift_x) // 12 + (yy + shift_y) // 12) % 2) * 35
+    base = np.clip(base.astype(np.int32) + pattern[:, :, None], 0, 255).astype(np.uint8)
+
+    y0, y1 = int(h * 0.835), int(h * 0.978)
+    lx0, lx1 = int(w * 0.044), int(w * 0.068)
+    mx0, mx1 = int(w * 0.922), int(w * 0.952)
+    span = y1 - y0
+
+    # Empty dark glass interiors
+    base[y0:y1, lx0:lx1] = (14, 14, 18)
+    base[y0:y1, mx0:mx1] = (14, 14, 20)
+
+    if draw_bezel:
+        ry0 = max(0, int(h * 0.805))
+        for ox0, ox1 in ((lx0, lx1), (mx0, mx1)):
+            rx0, rx1 = max(0, ox0 - max(2, int(w * 0.015))), min(w, ox1 + max(2, int(w * 0.015)))
+            base[ry0:y0, rx0:rx1] = (135, 118, 82)
+
+    if hp > 0.0:
+        n_red = min(span, max(0, int(round(hp * 0.90 * span))))
+        if n_red > 0:
+            base[y1 - n_red : y1, lx0:lx1] = (215, 22, 24)
+    if mana_occluded_bright:
+        base[y0:y1, mx0:mx1] = (195, 172, 130)
+    elif mana > 0.0:
+        n_blue = min(span, max(0, int(round(mana * 0.92 * span))))
+        if n_blue > 0:
+            base[y1 - n_blue : y1, mx0:mx1] = (22, 48, 220)
+    return base
+
+
+class TestOrbAndFlowSignals(unittest.TestCase):
+    def test_empty_mana_does_not_freeze_life_tracking(self) -> None:
+        ext = cap.LiveSignalExtractor()
+        f1 = make_poe2_frame(1.0, 0.0, bg_seed=1)
+        f2 = make_poe2_frame(0.35, 0.0, bg_seed=1)
+        f3 = make_poe2_frame(0.75, 0.0, bg_seed=1)
+
+        hp1, mn1, lv1, mv1 = cap.parse_poe2_hud_orbs(f1)
+        self.assertTrue(lv1)
+        self.assertTrue(mv1)
+        self.assertEqual(mn1, 0.0)
+        self.assertGreaterEqual(hp1, 0.95)
+
+        hp2, mn2, lv2, mv2 = cap.parse_poe2_hud_orbs(f2)
+        self.assertTrue(lv2)
+        self.assertTrue(mv2)
+        self.assertEqual(mn2, 0.0)
+        self.assertAlmostEqual(hp2, 0.35, delta=0.06)
+
+        e_hp1, e_mn1, act1, _spd1, vis1 = ext.update(f1)
+        e_hp2, e_mn2, act2, _spd2, vis2 = ext.update(f2)
+        e_hp3, e_mn3, act3, _spd3, vis3 = ext.update(f3)
+
+        self.assertTrue(vis1 and vis2 and vis3)
+        self.assertEqual(e_mn1, 0.0)
+        self.assertEqual(e_mn2, 0.0)
+        self.assertEqual(e_mn3, 0.0)
+        self.assertGreaterEqual(e_hp1, 0.95)
+        self.assertAlmostEqual(e_hp2, 0.35, delta=0.06)
+        self.assertGreater(e_hp3, 0.68)
+        self.assertEqual(act1, 0)
+        self.assertEqual(act3, 7, "Life Flask recovery must still be detected when Mana is empty (0.0)")
+
+    def test_independent_orb_visibility_blackout_bezel_and_single_occlusion(self) -> None:
+        # Pure black blackout frame -> neither orb visible (must hold previous vitals)
+        black = np.zeros((180, 320, 3), dtype=np.uint8)
+        _hp, _mn, lv, mv = cap.parse_poe2_hud_orbs(black)
+        self.assertFalse(lv)
+        self.assertFalse(mv)
+
+        # Both orbs empty (0.0, 0.0) WITH visible metallic bezel rim on textured scene -> both visible at 0.0
+        empty_bezel = make_poe2_frame(0.0, 0.0, bg_seed=5, draw_bezel=True)
+        hp_b, mn_b, lv_b, mv_b = cap.parse_poe2_hud_orbs(empty_bezel)
+        self.assertTrue(lv_b and mv_b)
+        self.assertEqual(hp_b, 0.0)
+        self.assertEqual(mn_b, 0.0)
+
+        # Bright right-side UI panel covering Mana orb -> Life stays visible, Mana holds prior value
+        ext = cap.LiveSignalExtractor()
+        ext.update(make_poe2_frame(0.90, 0.65, bg_seed=7))
+        occluded = make_poe2_frame(0.40, 0.0, bg_seed=7, mana_occluded_bright=True)
+        hp_o, mn_o, _act, _spd, vis_o = ext.update(occluded)
+        self.assertTrue(vis_o)
+        self.assertAlmostEqual(hp_o, 0.40, delta=0.06)
+        self.assertAlmostEqual(mn_o, 0.65, delta=0.08, msg="Occluded Mana orb should hold previous Mana")
+
+    def test_textured_to_solid_phase_correlation_yields_zero_flow(self) -> None:
+        rng = np.random.default_rng(42)
+        textured_rgb = rng.integers(10, 240, size=(90, 160, 3), dtype=np.uint8)
+        solid_rgb = np.full((90, 160, 3), (200, 50, 10), dtype=np.uint8)
+
+        gray_tex = (0.299 * textured_rgb[:, :, 0] + 0.587 * textured_rgb[:, :, 1] + 0.114 * textured_rgb[:, :, 2]).astype(np.float32)
+        gray_sol = (0.299 * solid_rgb[:, :, 0] + 0.587 * solid_rgb[:, :, 1] + 0.114 * solid_rgb[:, :, 2]).astype(np.float32)
+
+        # Direct pure-NumPy phase correlation guard
+        shift, resp = cap.phase_correlate_numpy(gray_tex[:32, :32], gray_sol[:32, :32])
+        self.assertEqual(shift, (0.0, 0.0))
+        self.assertEqual(resp, 0.0)
+
+        # Full estimate_camera_flow with both pure-NumPy fallback and cv2 (if installed)
+        self.assertEqual(cap.estimate_camera_flow(gray_tex, gray_sol), (0.0, 0.0, 0.0))
+        with mock.patch.object(cap, "cv2", None):
+            self.assertEqual(cap.estimate_camera_flow(gray_tex, gray_sol), (0.0, 0.0, 0.0))
+
+        # Positive sanity check: known shift on textured frame still recovers nonzero flow
+        shifted = np.roll(gray_tex, shift=(0, -4), axis=(0, 1))
+        with mock.patch.object(cap, "cv2", None):
+            hx, hy, conf = cap.estimate_camera_flow(gray_tex, shifted)
+        self.assertGreater(conf, 0.1)
+        self.assertGreater(hx, 2.0, "Leftward background shift must yield positive Eastward hero motion")
+        self.assertLess(abs(hy), 2.0)
+
+
+class TestPipeAndShutdownSafety(unittest.TestCase):
+    def test_write_all_loops_over_partial_pipe_writes_and_rejects_zero(self) -> None:
+        class ShortPipe:
+            def __init__(self, max_chunk: int) -> None:
+                self.max_chunk = max_chunk
+                self.buf = bytearray()
+                self.calls = 0
+                self.flushed = False
+
+            def write(self, view) -> int:
+                self.calls += 1
+                chunk = bytes(view[: self.max_chunk])
+                self.buf.extend(chunk)
+                return len(chunk)
+
+            def flush(self) -> None:
+                self.flushed = True
+
+        payload = bytes(range(256)) * 20  # 5120 bytes
+        pipe = ShortPipe(max_chunk=13)
+        hud_mod.write_all(pipe, payload)
+        self.assertEqual(bytes(pipe.buf), payload)
+        self.assertGreater(pipe.calls, 100)
+        self.assertTrue(pipe.flushed)
+
+        class ZeroPipe:
+            def write(self, _view):
+                return 0
+
+            def flush(self) -> None:
+                pass
+
+        with self.assertRaises(OSError):
+            hud_mod.write_all(ZeroPipe(), b"abc")
+
+    def _spawn_fake_engine(self, *, wedged: bool) -> hud_mod.LiveEngineClient:
+        mode = "wedge" if wedged else "ok"
+        script = textwrap.dedent(f"""
+            import json, struct, sys, time
+            REQ_HDR = struct.Struct("<4sBBBBIIffIf")
+            RESP_HDR = struct.Struct("<4sB3sIIII")
+            inp, out = sys.stdin.buffer, sys.stdout.buffer
+
+            def send_resp(status, payload):
+                jb = json.dumps(payload).encode("utf-8")
+                out.write(RESP_HDR.pack(b"FLR1", status, b"\\x00\\x00\\x00", len(jb), 0, 0, 0) + jb)
+                out.flush()
+
+            def read_exact(n):
+                buf = bytearray()
+                while len(buf) < n:
+                    part = inp.read(n - len(buf))
+                    if not part:
+                        return None
+                    buf.extend(part)
+                return bytes(buf)
+
+            sys.stderr.write("fake-engine boot line 1\\n")
+            sys.stderr.write("fake-engine boot line 2\\n")
+            sys.stderr.flush()
+            send_resp(0, {{"ready": True, "read_only": True, "resolution": [16, 16], "model_arch": "tiny", "model_params": 1000, "precision": "F32", "rl_mode": "Q", "memory_channels": 8}})
+
+            if "{mode}" == "wedge":
+                time.sleep(60.0)
+                sys.exit(0)
+
+            tick = 0
+            while True:
+                hdr = read_exact(REQ_HDR.size)
+                if hdr is None:
+                    break
+                magic, cmd, flags, hor, steps, w, h, hp, mana, act, flow = REQ_HDR.unpack(hdr)
+                if cmd == 0:
+                    payload = read_exact(w * h * 3)
+                    if payload is None:
+                        break
+                    send_resp(0, {{"read_only": True, "tick_idx": tick, "hp_pct": hp, "mana_pct": mana, "observed_action": str(act), "observed_flow_speed": flow, "cur_threat_risk": 0.1, "chosen_action_id": 0, "chosen_action_name": "Hold/Attack", "chosen_value": 0.2, "chosen_risk": 0.1, "recommendation_valid": True, "callout_banner": "OK", "action_branches": [], "mode": "mpc", "lookahead_sec": 0.5}})
+                    tick += 1
+                elif cmd == 1:
+                    tick = 0
+                    send_resp(0, {{"ok": True, "read_only": True, "event": "reset"}})
+                elif cmd == 2:
+                    send_resp(0, {{"ok": True, "read_only": True, "event": "shutdown"}})
+                    break
+        """)
+        return hud_mod.LiveEngineClient([sys.executable, "-u", "-c", script])
+
+    def test_clean_single_owner_shutdown_and_bounded_stderr_drain(self) -> None:
+        client = self._spawn_fake_engine(wedged=False)
+        worker = hud_mod.AsyncInferenceWorker(client, model_hz=0.0)
+        try:
+            img = Image.fromarray(make_poe2_frame(0.85, 0.70, bg_seed=3))
+            worker.submit({"frame_pil": img, "want_imagined_rgb": False, "fast_actor_only": False, "horizon": 2, "sample_steps": 1})
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                tel, _imag, src_f, err, hz = worker.snapshot()
+                if tel is not None:
+                    self.assertIsNone(err)
+                    self.assertIs(src_f, img)
+                    self.assertGreater(hz, 0.0)
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("worker did not publish telemetry in time")
+        finally:
+            t0 = time.monotonic()
+            worker.stop(join_timeout=2.5)
+            elapsed = time.monotonic() - t0
+            client.close()
+
+        self.assertLess(elapsed, 2.5)
+        self.assertEqual(client.proc.poll(), 0, "clean shutdown should exit 0 after draining FLR1 ack")
+        self.assertFalse(worker._thread.is_alive())
+        stderr_lines = client.recent_stderr()
+        self.assertTrue(any("fake-engine boot line 1" in ln for ln in stderr_lines))
+
+    def test_wedged_fake_engine_shutdown_terminates_without_hanging(self) -> None:
+        client = self._spawn_fake_engine(wedged=True)
+        worker = hud_mod.AsyncInferenceWorker(client, model_hz=0.0)
+        img = Image.fromarray(make_poe2_frame(0.85, 0.70, bg_seed=4))
+        worker.submit({"frame_pil": img, "want_imagined_rgb": False, "fast_actor_only": False, "horizon": 2, "sample_steps": 1})
+        time.sleep(0.15)  # Allow worker to block inside read_response on wedged child
+
+        t0 = time.monotonic()
+        worker.stop(join_timeout=0.35)
+        elapsed = time.monotonic() - t0
+        client.close()
+
+        self.assertLess(elapsed, 2.5, "stop() must not hang when child engine is wedged")
+        self.assertFalse(worker._thread.is_alive(), "worker thread must unblock and exit after child termination")
+        self.assertIsNotNone(client.proc.poll(), "wedged child process must be terminated/killed")
+
+
+class TestWorkerCadenceResetAndRewind(unittest.TestCase):
+    def test_causal_action_preserved_when_intermediate_frames_dropped(self) -> None:
+        recorded: list[dict] = []
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_done = threading.Event()
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.resets = 0
+                self.shutdowns = 0
+
+            def infer(self, frame_pil, **kwargs):
+                recorded.append({"frame": frame_pil, **kwargs})
+                if len(recorded) == 1:
+                    first_started.set()
+                    release_first.wait(timeout=3.0)
+                elif len(recorded) == 2:
+                    second_done.set()
+                return ({"tick_idx": len(recorded) - 1, "hp_pct": kwargs["hp_pct"], "obs_action": kwargs["obs_action"]}, None)
+
+            def reset(self):
+                self.resets += 1
+                return {"ok": True}
+
+            def shutdown_rpc(self):
+                self.shutdowns += 1
+
+        fake = FakeClient()
+        worker = hud_mod.AsyncInferenceWorker(fake, model_hz=0.0)
+        try:
+            f_low = Image.fromarray(make_poe2_frame(0.35, 0.0, bg_seed=10))
+            worker.submit({"frame_pil": f_low})
+            self.assertTrue(first_started.wait(timeout=2.0))
+
+            # Flood 10 intermediate frames ramping HP gradually while worker is busy; all 9 mid frames drop.
+            for step_hp in (0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.72, 0.75):
+                worker.submit({"frame_pil": Image.fromarray(make_poe2_frame(step_hp, 0.0, bg_seed=10))})
+            f_final = Image.fromarray(make_poe2_frame(0.78, 0.0, bg_seed=10))
+            worker.submit({"frame_pil": f_final})
+            release_first.set()
+            self.assertTrue(second_done.wait(timeout=2.0))
+
+            # Wait briefly for snapshot publication
+            time.sleep(0.05)
+            tel, _imag, src_f, err, hz = worker.snapshot()
+            self.assertIsNone(err)
+            self.assertIs(src_f, f_final)
+            self.assertGreater(hz, 0.0)
+            self.assertEqual(len(recorded), 2, "Only frame 0 and latest frame 11 should be sent to engine")
+            self.assertEqual(recorded[0]["obs_action"], 0)
+            self.assertEqual(
+                recorded[1]["obs_action"],
+                7,
+                "Causal delta between sent frames (0.35 -> 0.78) must detect Life Flask even though mid frames dropped",
+            )
+            self.assertEqual(tel["tick_idx"], 1)
+        finally:
+            worker.stop(join_timeout=1.0)
+        self.assertEqual(fake.shutdowns, 1)
+
+    def test_request_reset_clears_stale_telemetry_and_extractor_and_drops_inflight(self) -> None:
+        infer_entered = threading.Event()
+        infer_release = threading.Event()
+        reset_seen = threading.Event()
+
+        class SlowFakeClient:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.resets = 0
+
+            def infer(self, frame_pil, **kwargs):
+                self.calls += 1
+                if self.calls == 2:
+                    infer_entered.set()
+                    infer_release.wait(timeout=3.0)
+                return ({"tick_idx": self.calls - 1, "hp_pct": kwargs["hp_pct"]}, Image.new("RGB", (8, 8)))
+
+            def reset(self):
+                self.resets += 1
+                reset_seen.set()
+                return {"ok": True}
+
+        ext = cap.LiveSignalExtractor()
+        fake = SlowFakeClient()
+        worker = hud_mod.AsyncInferenceWorker(fake, model_hz=0.0, extractor=ext)
+        try:
+            f0 = Image.fromarray(make_poe2_frame(0.70, 0.60, bg_seed=11))
+            worker.submit({"frame_pil": f0})
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and worker.snapshot()[0] is None:
+                time.sleep(0.01)
+            self.assertIsNotNone(worker.snapshot()[0])
+            self.assertIsNotNone(ext.prev_gray)
+
+            # Start a second in-flight inference, then trigger reset while it is still running.
+            worker.submit({"frame_pil": Image.fromarray(make_poe2_frame(0.50, 0.50, bg_seed=11))})
+            self.assertTrue(infer_entered.wait(timeout=2.0))
+
+            worker.request_reset()
+            # Snapshot must be cleared IMMEDIATELY
+            self.assertEqual(worker.snapshot(), (None, None, None, None, 0.0))
+
+            # Release stale in-flight infer -> result MUST be discarded, then reset runs
+            infer_release.set()
+            self.assertTrue(reset_seen.wait(timeout=2.0))
+            time.sleep(0.05)
+            self.assertEqual(worker.snapshot(), (None, None, None, None, 0.0))
+            self.assertIsNone(ext.prev_gray, "extractor must be reset on do_reset")
+            self.assertEqual(fake.resets, 1)
+        finally:
+            worker.stop(join_timeout=1.0)
+
+    def test_video_loop_rewind_triggers_reset_in_headless(self) -> None:
+        class FakeLoopingSource:
+            def __init__(self) -> None:
+                self.fps = 4.0
+                self.status_note = "FakeVideo"
+                self._frames = [
+                    Image.fromarray(make_poe2_frame(0.35, 0.50, bg_seed=20)),
+                    Image.fromarray(make_poe2_frame(0.35, 0.50, bg_seed=20)),
+                    # Rewind happens before frame 2 -> HP jumps back to 0.90 (must NOT trigger Life Flask!)
+                    Image.fromarray(make_poe2_frame(0.90, 0.80, bg_seed=20)),
+                ]
+                self._i = 0
+                self._rewound = False
+                self.closed = False
+
+            def read_frame(self):
+                if self._i >= len(self._frames):
+                    return None
+                if self._i == 2:
+                    self._rewound = True
+                fr = self._frames[self._i]
+                self._i += 1
+                return fr
+
+            def consume_rewound(self) -> bool:
+                if self._rewound:
+                    self._rewound = False
+                    return True
+                return False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeRecorder:
+            def __init__(self) -> None:
+                self.frames = 0
+                self.closed = False
+
+            def write(self, _img) -> None:
+                self.frames += 1
+
+            def close(self) -> None:
+                self.closed = True
+
+        class RecordingClient:
+            def __init__(self) -> None:
+                self.ready = {"model_arch": "tiny", "model_params": 1000, "precision": "F32", "memory_channels": 8, "rl_mode": "Q"}
+                self.resets = 0
+                self.obs_actions: list[int] = []
+
+            def infer(self, _frame, **kwargs):
+                self.obs_actions.append(kwargs["obs_action"])
+                return ({"tick_idx": len(self.obs_actions) - 1, "hp_pct": kwargs["hp_pct"], "mana_pct": kwargs["mana_pct"], "action_branches": []}, None)
+
+            def reset(self):
+                self.resets += 1
+                return {"ok": True}
+
+        src = FakeLoopingSource()
+        rec = FakeRecorder()
+        cli = RecordingClient()
+        args = hud_mod.build_arg_parser().parse_args(["--model-hz", "4.0"])
+        hud_mod.run_headless(args, cli, source=src, recorder=rec)
+
+        self.assertEqual(cli.resets, 1, "video loop rewind must send CMD_RESET to live engine")
+        self.assertEqual(cli.obs_actions, [0, 0, 0], "HP jump across loop rewind must NOT trigger false Life Flask (act 7)")
+        self.assertEqual(rec.frames, 3)
+        self.assertTrue(src.closed and rec.closed)
+
+    def test_model_hz_cadence_throttling_and_video_source_consume_rewound(self) -> None:
+        times: list[float] = []
+        done = threading.Event()
+
+        class FastClient:
+            def infer(self, _frame, **_kw):
+                times.append(time.monotonic())
+                if len(times) >= 2:
+                    done.set()
+                return ({"tick_idx": len(times) - 1}, None)
+
+            def reset(self):
+                return {"ok": True}
+
+        worker = hud_mod.AsyncInferenceWorker(FastClient(), model_hz=8.0)  # 0.125s cadence
+        try:
+            f = Image.fromarray(make_poe2_frame(0.8, 0.8, bg_seed=21))
+            worker.submit({"frame_pil": f})
+            time.sleep(0.02)
+            worker.submit({"frame_pil": f})
+            self.assertTrue(done.wait(timeout=2.0))
+            self.assertGreaterEqual(times[1] - times[0], 0.10, "worker must honor --model-hz minimum interval")
+        finally:
+            worker.stop(join_timeout=1.0)
+
+        # Verify VideoFrameSource.consume_rewound() sets & clears flag on StopIteration loop wrap.
+        src = object.__new__(cap.VideoFrameSource)
+        src.loop, src.rewound, src.loop_count, src.container = True, False, 0, None
+        img0 = Image.new("RGB", (16, 16), (10, 20, 30))
+
+        class _FakeAVFrame:
+            def to_image(self):
+                return img0
+
+        opens = 0
+
+        def _fake_open():
+            nonlocal opens
+            opens += 1
+            src.decoder = iter([_FakeAVFrame()])
+
+        src._open = _fake_open  # type: ignore[method-assign]
+        _fake_open()
+        self.assertIsNotNone(src.read_frame())
+        self.assertFalse(src.consume_rewound())
+        self.assertIsNotNone(src.read_frame())  # Hits StopIteration -> reopens & returns frame 0
+        self.assertEqual(opens, 2)
+        self.assertTrue(src.consume_rewound())
+        self.assertFalse(src.consume_rewound())
+
+
+class TestHudInvalidBranchesAndCliWin32(unittest.TestCase):
+    def test_invalid_branch_bars_and_hud_render(self) -> None:
+        # Partial invalid branch (0.0) must NOT beat valid negative scores (-2.5, -1.0)
+        exact = [-2.5, -1.0, 0.0, -3.0]
+        valid = [True, True, False, True]
+        bars = rnd.compute_bar_display_scores(exact, exact, chosen_bi=1, valid_mask=valid)
+        self.assertEqual(bars[1], -1.0)
+        self.assertGreater(bars[1], bars[0])
+
+        hud = rnd.HudRenderer({"model_arch": "tiny", "model_params": 1000, "precision": "F32", "memory_channels": 8, "rl_mode": "Q"})
+        frame = Image.fromarray(make_poe2_frame(0.65, 0.50, bg_seed=30))
+
+        # 1. Partial invalid branches
+        branches_partial = [
+            {"action_id": i, "action_name": hud_mod.ACTION_NAMES[i], "threat_risk": 0.2, "terminal_value": -1.0, "rl_score": (-1.0 if i == 1 else (0.0 if i == 3 else -2.0)), "valid": (i != 3)}
+            for i in range(8)
+        ]
+        tel_partial = {
+            "tick_idx": 0, "hp_pct": 0.65, "mana_pct": 0.50, "cur_threat_risk": 0.2,
+            "chosen_action_id": 1, "chosen_action_name": "Move/Kite North", "chosen_value": -1.0,
+            "chosen_risk": 0.2, "recommendation_valid": True, "callout_banner": "MOVE/KITE NORTH",
+            "action_branches": branches_partial, "cur_boxes": [], "fut_boxes": [], "mode": "mpc", "lookahead_sec": 0.5,
+        }
+        out1 = hud.render(frame, tel_partial, None, infer_frame_pil=frame, live_hz=4.0)
+        self.assertEqual(out1.size, (cap.HUD_W, cap.HUD_H))
+
+        # 2. All invalid branches -> fallback banner & N/A rows
+        branches_all_bad = [
+            {"action_id": i, "action_name": hud_mod.ACTION_NAMES[i], "threat_risk": 0.4, "terminal_value": 0.0, "rl_score": 0.0, "valid": False}
+            for i in range(8)
+        ]
+        tel_bad = {
+            **tel_partial, "tick_idx": 1, "chosen_action_id": 0, "chosen_action_name": "Hold/Attack",
+            "recommendation_valid": False, "callout_banner": "HOLD / FALLBACK — NON-FINITE MODEL OUTPUT",
+            "action_branches": branches_all_bad,
+        }
+        out2 = hud.render(frame, tel_bad, None, infer_frame_pil=frame, live_hz=4.0)
+        self.assertEqual(out2.size, (cap.HUD_W, cap.HUD_H))
+
+        # Scene cut detector distinguishes identical vs abruptly changed frames
+        bright = Image.new("RGB", (64, 36), (240, 240, 240))
+        dark = Image.new("RGB", (64, 36), (10, 10, 10))
+        self.assertFalse(rnd.is_hard_scene_cut(dark, dark))
+        self.assertTrue(rnd.is_hard_scene_cut(dark, bright))
+
+    def test_cli_validation_and_cargo_manifest_fallback_and_win32_argtypes(self) -> None:
+        ap = hud_mod.build_arg_parser()
+        # --headless-out without --video fails BEFORE engine launch
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hud_mod.validate_cli_args(ap, ap.parse_args(["--headless-out", "out.mp4"]))
+        # Negative --model-hz rejected
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hud_mod.validate_cli_args(ap, ap.parse_args(["--model-hz", "-1.0"]))
+        # --monitor 0 rejected
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hud_mod.validate_cli_args(ap, ap.parse_args(["--monitor", "0"]))
+
+        # cargo run fallback includes --manifest-path <repo>/Cargo.toml
+        args = ap.parse_args(["--device", "cpu"])
+        with mock.patch.dict("os.environ", {"CARGO_TARGET_DIR": str(Path(__file__).resolve().parent / "_nonexistent_target_dir")}):
+            with mock.patch.object(Path, "is_file", return_value=False):
+                cmd = hud_mod.resolve_engine_cmd(args)
+        self.assertIn("--manifest-path", cmd)
+        mp = Path(cmd[cmd.index("--manifest-path") + 1])
+        self.assertEqual(mp.name, "Cargo.toml")
+
+        # --monitor N without mss: non-Windows fails loudly for monitor > 1
+        with mock.patch.object(cap, "mss", None), mock.patch.object(cap.sys, "platform", "linux"):
+            with self.assertRaises(RuntimeError):
+                cap.ScreenCaptureSource(monitor=2)
+
+        # --monitor 2 without mss on Windows: passes enumerated monitor bbox to ImageGrab.grab(..., all_screens=True)
+        fake_rects = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)]
+        grab_calls: list[dict] = []
+
+        def _fake_grab(**kw):
+            grab_calls.append(kw)
+            return Image.new("RGB", (32, 32), (5, 5, 5))
+
+        with (
+            mock.patch.object(cap, "mss", None),
+            mock.patch.object(cap.sys, "platform", "win32"),
+            mock.patch.object(cap, "enum_monitor_rects", return_value=fake_rects),
+            mock.patch.object(cap.ImageGrab, "grab", side_effect=_fake_grab),
+        ):
+            src = cap.ScreenCaptureSource(monitor=2)
+            fr = src.read_frame()
+            self.assertIsNotNone(fr)
+            self.assertEqual(grab_calls, [{"bbox": (1920, 0, 3840, 1080), "all_screens": True}])
+
+        if sys.platform == "win32":
+            u32 = cap._get_user32()
+            self.assertIsNotNone(u32)
+            for fn_name in (
+                "EnumWindows", "IsWindowVisible", "IsIconic", "GetWindowTextLengthW", "GetWindowTextW",
+                "GetClientRect", "ClientToScreen", "EnumDisplayMonitors", "GetMonitorInfoW",
+                "GetSystemMetrics", "SetProcessDPIAware",
+            ):
+                fn = getattr(u32, fn_name)
+                self.assertIsNotNone(fn.argtypes, f"{fn_name}.argtypes must be explicitly set")
+                self.assertIsNotNone(fn.restype, f"{fn_name}.restype must be explicitly set")
+            if hasattr(u32, "SetProcessDpiAwarenessContext"):
+                self.assertIsNotNone(u32.SetProcessDpiAwarenessContext.argtypes)
+                self.assertIsNotNone(u32.SetProcessDpiAwarenessContext.restype)
+            mons = cap.enum_monitor_rects()
+            self.assertGreaterEqual(len(mons), 1)
+            for l, t, r, b in mons:
+                self.assertGreater(r, l)
+                self.assertGreater(b, t)
+            vdesk = cap.get_virtual_desktop_rect()
+            self.assertIsNotNone(vdesk)
+            # Live EnumWindows smoke check with explicit 64-bit argtypes
+            self.assertIsNone(cap.find_window_client_rect("__folo_nonexistent_window_99999__"))
+            with self.assertRaises(ValueError):
+                cap.ScreenCaptureSource(monitor=99)
+
+
+if __name__ == "__main__":
+    unittest.main()

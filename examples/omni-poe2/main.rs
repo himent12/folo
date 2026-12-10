@@ -1,6 +1,6 @@
 //! Path of Exile 2 (PoE2) Vision + World + Imagination RL/MPC Bot example for FOLO-Omni.
 //!
-//! Runs the complete five-stage pipeline on real PoE2 boss/endgame gameplay footage (4 Hz, 192×192)
+//! Runs the complete six-stage pipeline on real PoE2 boss/endgame gameplay footage (4 Hz, 192×192)
 //! and/or the built-in deterministic pure-Rust PoE2 Boss Arena Simulator (`sim/`):
 //!
 //! 1. `pack` — Pack real PoE2 extracted frames + GPU-labeled boxes (`train_boxes.json` /
@@ -17,6 +17,10 @@
 //!    Object-Aware GPU MPC), `Scripted Tactical Oracle`, and `Random Policy`.
 //! 5. `video-infer` — Run live 4 Hz `TemporalDetectEngine` + 8-branch `BatchedOmniRolloutEngine` +
 //!    critic inference on held-out PoE2 clips to feed `scripts/render_poe2_hud.py`.
+//! 6. `live` — Run the strictly read-only real-time PoE2 Tactical Co-Pilot RPC engine
+//!    (`--stdin-frames` binary `FLV1`/`FLR1` streaming for `scripts/live_poe2_hud.py`, or
+//!    `--benchmark-ticks <N>` latency benchmarking) with zero OS input injection and zero
+//!    game memory reading.
 
 mod eval;
 mod live;

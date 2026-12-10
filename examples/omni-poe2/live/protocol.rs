@@ -123,6 +123,10 @@ pub struct LiveBoxOut {
     pub score: f32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Per-action branch score emitted in live JSON telemetry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiveActionBranch {
@@ -133,6 +137,8 @@ pub struct LiveActionBranch {
     pub max_done_prob: f64,
     pub terminal_value: f64,
     pub rl_score: f64,
+    #[serde(default = "default_true")]
+    pub valid: bool,
 }
 
 /// Startup handshake JSON sent immediately after model load in `--stdin-frames` mode.
@@ -175,6 +181,8 @@ pub struct LiveTickResponse {
     pub chosen_reward: f64,
     pub chosen_done_prob: f64,
     pub chosen_risk: f64,
+    #[serde(default = "default_true")]
+    pub recommendation_valid: bool,
     pub callout_banner: String,
     pub action_branches: Vec<LiveActionBranch>,
     pub model_arch: String,

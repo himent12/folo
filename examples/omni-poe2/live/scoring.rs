@@ -89,7 +89,8 @@ pub(crate) fn life_flask_gate(action_idx: usize, hp: f32) -> f64 {
 }
 
 /// Score all 8 counterfactual MPC rollout branches using reward, critic value, risk, done prob,
-/// and the Life Flask HP gate; returns `(branches, best_idx)` with NaN/Inf-safe argmax.
+/// and the Life Flask HP gate; returns `(branches, best_idx, any_valid)` with NaN/Inf-safe argmax.
+/// Invalid/non-finite branches get `valid: false` and `rl_score: 0.0` and never beat valid scores.
 pub(crate) fn score_mpc_branches(
     cum_r: &[f64; NUM_ACTIONS],
     max_d: &[f64; NUM_ACTIONS],
@@ -98,19 +99,28 @@ pub(crate) fn score_mpc_branches(
     branch_ok: &[bool; NUM_ACTIONS],
     disc: f64,
     hp_pct: f32,
-) -> (Vec<LiveActionBranch>, usize) {
+) -> (Vec<LiveActionBranch>, usize, bool) {
     let hp = sanitize_unit_f32(hp_pct, DEFAULT_HP_PCT);
     let mut branches = Vec::with_capacity(NUM_ACTIONS);
     let mut argmax_scores = [f64::NEG_INFINITY; NUM_ACTIONS];
+    let mut any_valid = false;
     for a in 0..NUM_ACTIONS {
-        let tv = term_vals.get(a).copied().unwrap_or(0.0);
-        let raw_score = if branch_ok[a] && tv.is_finite() {
+        let tv = term_vals.get(a).copied().unwrap_or(f64::NAN);
+        let inputs_ok = branch_ok[a]
+            && cum_r[a].is_finite()
+            && max_d[a].is_finite()
+            && mean_risk[a].is_finite()
+            && tv.is_finite()
+            && disc.is_finite();
+        let raw_score = if inputs_ok {
             cum_r[a] + disc * tv - 0.55 * mean_risk[a] - 1.5 * max_d[a] + life_flask_gate(a, hp)
         } else {
             f64::NEG_INFINITY
         };
-        if raw_score.is_finite() {
+        let valid = inputs_ok && raw_score.is_finite();
+        if valid {
             argmax_scores[a] = raw_score;
+            any_valid = true;
         }
         branches.push(LiveActionBranch {
             action_id: a as u32,
@@ -119,11 +129,12 @@ pub(crate) fn score_mpc_branches(
             threat_risk: finite_f64(mean_risk[a]),
             max_done_prob: finite_f64(max_d[a]),
             terminal_value: finite_f64(tv),
-            rl_score: finite_f64(raw_score),
+            rl_score: if valid { raw_score } else { 0.0 },
+            valid,
         });
     }
-    let best_idx = argmax_finite(&argmax_scores);
-    (branches, best_idx)
+    let best_idx = if any_valid { argmax_finite(&argmax_scores) } else { 0 };
+    (branches, best_idx, any_valid)
 }
 
 /// Fast deterministic threat heuristic fallback when Fast-Actor-Only runs without an `OmniActorCritic`.
@@ -199,6 +210,7 @@ pub(crate) fn score_heuristic_fallback(
             max_done_prob: 0.0,
             terminal_value: finite_f64(base_val),
             rl_score: sc,
+            valid: true,
         });
     }
     let best_idx = argmax_finite(&argmax_scores);
@@ -212,7 +224,15 @@ pub(crate) fn build_live_callout_banner(
     cur_risk: f64,
     fut_boxes: &[LiveBoxOut],
     lookahead_sec: f64,
+    recommendation_valid: bool,
 ) -> String {
+    if !recommendation_valid {
+        if chosen_id == 0 {
+            return "HOLD / FALLBACK — NON-FINITE MODEL OUTPUT".to_string();
+        }
+        let act_label = ACTION_NAMES.get(chosen_id as usize).copied().unwrap_or("HOLD").to_uppercase();
+        return format!("{act_label} / FALLBACK — NON-FINITE MODEL OUTPUT");
+    }
     let hp = sanitize_unit_f32(hp_pct, DEFAULT_HP_PCT);
     let hp_100 = hp * 100.0;
     if chosen_id == 7 {
