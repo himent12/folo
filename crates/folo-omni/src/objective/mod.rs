@@ -560,6 +560,7 @@ impl OmniObjective {
                 model,
                 teacher.unwrap_or(model),
                 dyn_perception_ctx.as_ref(),
+                saliency_is_o2m,
                 &x1_f32,
                 &z0,
                 &ctx_noisy,

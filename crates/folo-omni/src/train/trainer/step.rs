@@ -215,10 +215,27 @@ impl OmniTrainer {
         let (total, tensors) = if self.cfg.bptt_steps > 1 {
             let bptt_owned;
             let bptt_batch = if batch.frames.is_empty() && !batch.frames_u8.is_empty() {
-                let mut cloned = batch.clone();
-                cloned.frames = cloned.frames_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
-                cloned.frames_u8.clear();
-                bptt_owned = cloned;
+                let mcfg = self.model.config();
+                if mcfg.latent_space || mcfg.latent_channels != 3 {
+                    return Err(OmniError::Invalid(format!(
+                        "OmniTrainer u8_frames requires pixel-space 3-channel RGB batches (got latent_space={}, latent_channels={})",
+                        mcfg.latent_space, mcfg.latent_channels
+                    )));
+                }
+                bptt_owned = SequenceBatch {
+                    frames: batch.frames_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect(),
+                    frames_u8: Vec::new(),
+                    shape: batch.shape,
+                    actions_discrete: batch.actions_discrete.clone(),
+                    actions_continuous: batch.actions_continuous.clone(),
+                    action_dim: batch.action_dim,
+                    rewards: batch.rewards.clone(),
+                    dones: batch.dones.clone(),
+                    frame_mask: batch.frame_mask.clone(),
+                    step_mask: batch.step_mask.clone(),
+                    meta: batch.meta.clone(),
+                    frame_boxes: batch.frame_boxes.clone(),
+                };
                 &bptt_owned
             } else {
                 batch

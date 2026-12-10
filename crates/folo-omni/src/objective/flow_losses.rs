@@ -79,7 +79,7 @@ impl TeacherPerceptionCacheGuard {
 
 impl Drop for TeacherPerceptionCacheGuard {
     fn drop(&mut self) {
-        TEACHER_CTX_CACHE.with(|cell| {
+        let _ = TEACHER_CTX_CACHE.try_with(|cell| {
             let mut st = cell.borrow_mut();
             st.active_depth = st.active_depth.saturating_sub(1);
             if st.active_depth == 0 {
@@ -87,6 +87,14 @@ impl Drop for TeacherPerceptionCacheGuard {
             }
         });
     }
+}
+
+#[cfg(test)]
+pub(super) fn teacher_ctx_cache_debug_state() -> (usize, bool) {
+    TEACHER_CTX_CACHE.with(|cell| {
+        let st = cell.borrow();
+        (st.active_depth, st.entry.is_some())
+    })
 }
 
 fn teacher_ctx_key(teacher: &FoloOmniModel, ctx_noisy: &Tensor) -> Option<TeacherCtxKey> {
@@ -168,8 +176,9 @@ fn take_cached_teacher_ctx(
     if entry.rows == want_rows {
         return Ok(Some(entry.ctx));
     }
-    // In `.train()` mode, BatchNorm statistics depend on exact batch size, so only slice/extend
-    // when the teacher is in `.eval()` mode (e.g. frozen `ModelEma`).
+    // `FoloOmniModel` uses GroupNorm (batch-size independent), but defensively require `.eval()`
+    // mode (e.g. frozen `ModelEma`) before slicing/extending cached rows in case any layer has
+    // training-mode-dependent behavior.
     if teacher.is_training() {
         return Ok(None);
     }
@@ -576,6 +585,7 @@ pub(super) fn compute_omni_shortcut_predictions(
     student: &FoloOmniModel,
     teacher: &FoloOmniModel,
     cached_student_ctx: Option<&OmniPerceptionContext>,
+    saliency_is_o2m: bool,
     x1_f32: &Tensor,
     z0: &Tensor,
     ctx_noisy: &Tensor,
@@ -618,7 +628,7 @@ pub(super) fn compute_omni_shortcut_predictions(
         let teacher_ctx = if !teacher.config().object_prior {
             None
         } else if std::ptr::eq(teacher, student)
-            && student.detect_head.head_mode() == HeadMode::O2m
+            && saliency_is_o2m
             && let Some(c) = cached_student_ctx
         {
             let det = detach_perception_ctx(c);
@@ -679,143 +689,4 @@ pub(super) fn compute_omni_shortcut_predictions(
         OmniVelocityOpts { emit_future: false, compute_reward_done: false },
     )?;
     Ok((sc_pred.velocity, v_target))
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use folo_core::rng::Rng;
-    use folo_core::{Tensor, no_grad};
-    use folo_nn::Module;
-    use folo_world::WorldActionConfig;
-
-    use super::{TEACHER_CTX_CACHE, TeacherPerceptionCacheGuard};
-    use crate::config::{OmniModelConfig, OmniScale};
-    use crate::model::FoloOmniModel;
-    use crate::objective::{OmniObjective, OmniObjectiveConfig};
-
-    fn make_test_model(seed: u64) -> FoloOmniModel {
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_object_prior(true)
-        .with_predictive_fusion(true);
-        let model = FoloOmniModel::new(cfg, &mut Rng::seed(seed)).unwrap();
-        let mut rng = Rng::seed(seed ^ 0x1357);
-        let _ng = no_grad();
-        for (name, p) in model.named_parameters() {
-            if name.contains("spatial_proj.")
-                || name.contains("cond_fc2.")
-                || name.contains("out_conv.")
-                || name.contains("film.proj.")
-                || name.contains("fuse_out.")
-                || name.ends_with(".gamma")
-            {
-                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
-            }
-        }
-        model
-    }
-
-    #[test]
-    fn teacher_perception_cache_guard_exact_parity_all_fraction_ratios_and_drop_cleanup() {
-        let student = make_test_model(7101);
-        let teacher = make_test_model(7102);
-        teacher.eval();
-        for p in teacher.parameters() {
-            p.set_requires_grad(false);
-        }
-
-        let mut drng = Rng::seed(7103);
-        let x1 = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
-        let ctx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
-        let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 1, 0, 3, 2], [4, 2]).unwrap();
-
-        // Exercise equal (2 vs 2), extend (1 vs 3), and slice (3 vs 1) row counts.
-        for (sc_frac, sf_frac) in [(0.5f32, 0.5f32), (0.25, 0.75), (0.75, 0.25)] {
-            let obj = OmniObjective::new(OmniObjectiveConfig {
-                t_zero_prob: 0.0,
-                context_noise_prob: 0.0,
-                cfg_drop_prob: 0.0,
-                det_loss_weight: 0.0,
-                future_feat_weight: 0.0,
-                future_det_weight: 0.0,
-                temporal_det_weight: 0.0,
-                shortcut_consistency_weight: 0.5,
-                shortcut_batch_fraction: sc_frac,
-                flow_straightness_weight: 0.25,
-                straightness_batch_fraction: sf_frac,
-                ..OmniObjectiveConfig::default()
-            })
-            .unwrap();
-
-            let (uncached, _) = obj
-                .compute_joint_step(
-                    &student,
-                    Some(&teacher),
-                    &x1,
-                    &ctx,
-                    &act,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    &mut Rng::seed(7104),
-                )
-                .unwrap();
-            let g_uncached = uncached.total.backward().unwrap();
-
-            let cached = {
-                let _guard = TeacherPerceptionCacheGuard::enter();
-                obj.compute_joint_step(
-                    &student,
-                    Some(&teacher),
-                    &x1,
-                    &ctx,
-                    &act,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    &mut Rng::seed(7104),
-                )
-                .unwrap()
-                .0
-            };
-            // Verify guard drop leaves zero retained cached tensors.
-            TEACHER_CTX_CACHE.with(|cell| {
-                let st = cell.borrow();
-                assert_eq!(st.active_depth, 0);
-                assert!(st.entry.is_none());
-            });
-            let g_cached = cached.total.backward().unwrap();
-
-            assert!(
-                (uncached.shortcut - cached.shortcut).abs() < 1e-6
-                    && (uncached.straightness - cached.straightness).abs() < 1e-6
-                    && (uncached.total_value - cached.total_value).abs() < 1e-6,
-                "sc={sc_frac} sf={sf_frac}: cached vs uncached loss drift: u={uncached:?} c={cached:?}"
-            );
-            for (name, p) in student.named_parameters() {
-                match (g_uncached.get(&p), g_cached.get(&p)) {
-                    (Some(a), Some(b)) => {
-                        let va = a.to_vec::<f32>().unwrap();
-                        let vb = b.to_vec::<f32>().unwrap();
-                        let max_diff = va.iter().zip(&vb).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-                        assert!(
-                            max_diff < 1e-5,
-                            "sc={sc_frac} sf={sf_frac}: grad `{name}` drifted by {max_diff}"
-                        );
-                    }
-                    (None, None) => {}
-                    _ => panic!("sc={sc_frac} sf={sf_frac}: grad presence mismatch for `{name}`"),
-                }
-            }
-        }
-    }
 }

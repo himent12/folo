@@ -3,33 +3,32 @@
 //!   views, zero-length slices, CPU-vs-GPU parity & finite-difference check),
 //! - `OmniTrainer` zero-copy `add_owned(grads)`, early loss-graph drop, `u8` GPU batch upload
 //!   (`SequenceBatch` & `Batch`), native `F16` temporal pyramid merge, Shortcut/Straight-Flow
-//!   teacher perception + `ObjectPrior` dedup, and bounded `vram_stats()`,
-//! - Device-resident `OmniRlTrainer` imagination loop and `OmniPlanner` batched readbacks.
+//!   teacher perception + `ObjectPrior` dedup, and isolated `vram_stats()` stability,
+//! - Device-resident `OmniRlTrainer` imagination loop and `OmniPlanner` batched readbacks
+//!   (`rl_planner_deferred.rs`).
+
+mod rl_planner_deferred;
 
 use std::sync::Arc;
 
-use folo_api::{OmniPlanObjective, OmniTrainMode};
+use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::world::{
-    Action, FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldDataset,
+    FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldDataset,
     WorldSynthConfig, env_entity_classes, open_world, write_world_synth,
 };
 use folo_data::{DataLoader, ImageFormat, LoaderConfig, Split, open};
 use folo_nn::Module;
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig,
-    OmniObjective, OmniObjectiveConfig, OmniPlanner, OmniPlannerConfig, OmniRlTrainConfig, OmniRlTrainer,
-    OmniScale, OmniTrainConfig, OmniTrainer,
+    FoloOmniModel, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
+    OmniTrainer,
 };
 use folo_test_support::TestDir;
-use folo_world::{
-    OdeSolver, PlannerConfig, PlannerKind, SampleConfig, SymlogTwoHot, WorldActionConfig, WorldValueHead,
-    WorldValueHeadConfig,
-};
+use folo_world::WorldActionConfig;
 
-fn gpu() -> Option<Device> {
+pub(crate) fn gpu() -> Option<Device> {
     let ctx = match folo_gpu::GpuContext::shared() {
         Ok(c) => c,
         Err(e) => {
@@ -44,7 +43,24 @@ fn gpu() -> Option<Device> {
     folo_gpu::init().ok()
 }
 
-fn max_abs_diff_slices(a: &[f32], b: &[f32]) -> f32 {
+fn private_dev(ord: usize) -> Option<(Device, folo_gpu::GpuContext)> {
+    let ctx = match folo_gpu::GpuContext::with_options(&folo_gpu::GpuOptions::from_env()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("note: skipping GPU test, no adapter: {e}");
+            return None;
+        }
+    };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
+        return None;
+    }
+    let dev = Device::Gpu(ord);
+    folo_gpu::register(ctx.clone(), dev).ok()?;
+    Some((dev, ctx))
+}
+
+pub(crate) fn max_abs_diff_slices(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "slice length mismatch: {} vs {}", a.len(), b.len());
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
@@ -61,11 +77,11 @@ fn assert_tensor_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label:
     }
 }
 
-fn arena_classes() -> Vec<String> {
+pub(crate) fn arena_classes() -> Vec<String> {
     env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect()
 }
 
-fn make_tiny_arena_model(seed: u64, context_len: usize) -> FoloOmniModel {
+pub(crate) fn make_tiny_arena_model(seed: u64, context_len: usize) -> FoloOmniModel {
     let classes = arena_classes();
     let cfg = OmniModelConfig::new(
         OmniScale::TinyTest,
@@ -100,7 +116,12 @@ fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
     }
 }
 
-fn make_arena_world_ds(dir: &TestDir, episodes: usize, max_steps: u32, seed: u64) -> Arc<dyn WorldDataset> {
+pub(crate) fn make_arena_world_ds(
+    dir: &TestDir,
+    episodes: usize,
+    max_steps: u32,
+    seed: u64,
+) -> Arc<dyn WorldDataset> {
     let cfg = WorldSynthConfig {
         environment: "arena".into(),
         episodes,
@@ -343,8 +364,6 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
 #[test]
 fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let Some(dev) = gpu() else { return };
-    let ctx = folo_gpu::context_for(dev).expect("GPU context registered");
-    let has_f16 = ctx.caps().shader_f16;
 
     // Part A: SequenceBatch `frames_u8` GPU upload matches `frames` f32 bit-for-bit (< 1e-5 loss & param diff).
     let world_dir = TestDir::new("omni-w4-u8-world-parity");
@@ -374,39 +393,40 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     assert!(!batch_f32.frames.is_empty() && batch_f32.frames_u8.is_empty());
     assert!(batch_u8.frames.is_empty() && !batch_u8.frames_u8.is_empty());
 
-    let mk_world_trainer = |amp: bool, grad_accum: usize, shortcut_w: f32, straight_w: f32| {
-        let model = make_tiny_arena_model(4403, 2);
-        let obj = OmniObjectiveConfig {
-            shortcut_consistency_weight: shortcut_w,
-            shortcut_batch_fraction: 0.5,
-            flow_straightness_weight: straight_w,
-            straightness_batch_fraction: 0.5,
-            ..OmniObjectiveConfig::sota_v2()
+    let mk_world_trainer =
+        |target_dev: Device, amp: bool, grad_accum: usize, shortcut_w: f32, straight_w: f32| {
+            let model = make_tiny_arena_model(4403, 2);
+            let obj = OmniObjectiveConfig {
+                shortcut_consistency_weight: shortcut_w,
+                shortcut_batch_fraction: 0.5,
+                flow_straightness_weight: straight_w,
+                straightness_batch_fraction: 0.5,
+                ..OmniObjectiveConfig::sota_v2()
+            };
+            let cfg = OmniTrainConfig {
+                mode: OmniTrainMode::Joint,
+                epochs: 2,
+                batch_size: 2,
+                grad_accum_steps: grad_accum,
+                loader_workers: 0,
+                lr0: 3e-4,
+                warmup_epochs: 0.0,
+                use_ema: true,
+                amp,
+                bptt_steps: 1,
+                self_forcing_prob: 0.0,
+                terminal_oversample: 1,
+                val_every: 0,
+                seed: 4404,
+                device: target_dev,
+                objective: obj,
+                ..OmniTrainConfig::default()
+            };
+            OmniTrainer::new_world(model, world_ds.clone(), None, cfg, None).unwrap()
         };
-        let cfg = OmniTrainConfig {
-            mode: OmniTrainMode::Joint,
-            epochs: 2,
-            batch_size: 2,
-            grad_accum_steps: grad_accum,
-            loader_workers: 0,
-            lr0: 3e-4,
-            warmup_epochs: 0.0,
-            use_ema: true,
-            amp,
-            bptt_steps: 1,
-            self_forcing_prob: 0.0,
-            terminal_oversample: 1,
-            val_every: 0,
-            seed: 4404,
-            device: dev,
-            objective: obj,
-            ..OmniTrainConfig::default()
-        };
-        OmniTrainer::new_world(model, world_ds.clone(), None, cfg, None).unwrap()
-    };
 
-    let mut t_f32 = mk_world_trainer(false, 1, 0.25, 0.15);
-    let mut t_u8 = mk_world_trainer(false, 1, 0.25, 0.15);
+    let mut t_f32 = mk_world_trainer(dev, false, 1, 0.25, 0.15);
+    let mut t_u8 = mk_world_trainer(dev, false, 1, 0.25, 0.15);
     let l_f32 = t_f32.step_world_batch(&batch_f32).unwrap();
     let l_u8 = t_u8.step_world_batch(&batch_u8).unwrap();
     assert!(l_f32.is_finite() && l_u8.is_finite());
@@ -486,12 +506,22 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         vl_u8.det
     );
 
-    // Part C: Shortcut + Straight-Flow teacher dedup & `prepare_object_prior` exact parity vs
-    // direct uncached `OmniObjective` evaluation (both EMA teacher and self-distillation!).
-    let student = make_tiny_arena_model(4420, 2);
-    let ema_teacher = make_tiny_arena_model(4421, 2);
-    ema_teacher.eval();
-    for p in ema_teacher.parameters() {
+    // Part C: GPU Shortcut + Straight-Flow `prepare_object_prior` & self-distillation
+    // `cached_student_ctx` reuse parity vs independent EMA teacher perception extraction (direct
+    // `TeacherPerceptionCacheGuard` cached-vs-uncached parity across all fraction ratios and
+    // `o2o_head` modes is covered in `objective::flow_losses_tests`).
+    let mut student = make_tiny_arena_model(4420, 2);
+    student.to_device(dev).unwrap();
+    let mut ema_clone = make_tiny_arena_model(4420, 2);
+    ema_clone.to_device(dev).unwrap();
+    ema_clone.eval();
+    for p in ema_clone.parameters() {
+        p.set_requires_grad(false);
+    }
+    let mut ema_distinct = make_tiny_arena_model(4421, 2);
+    ema_distinct.to_device(dev).unwrap();
+    ema_distinct.eval();
+    for p in ema_distinct.parameters() {
         p.set_requires_grad(false);
     }
     let obj_dedup = OmniObjective::new(OmniObjectiveConfig {
@@ -510,13 +540,63 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     })
     .unwrap();
     let mut drng = Rng::seed(4422);
-    let x1_c = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
-    let ctx_c = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
-    let act_c = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap();
+    let x1_c =
+        Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
+    let ctx_c =
+        Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
+    let act_c = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap().to_device(dev).unwrap();
+    let (ol_self, _) = obj_dedup
+        .compute_joint_step(
+            &student,
+            None,
+            &x1_c,
+            &ctx_c,
+            &act_c,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut Rng::seed(4423),
+        )
+        .unwrap();
+    let g_self = ol_self.total.backward().unwrap();
+    let (ol_clone_ema, _) = obj_dedup
+        .compute_joint_step(
+            &student,
+            Some(&ema_clone),
+            &x1_c,
+            &ctx_c,
+            &act_c,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut Rng::seed(4423),
+        )
+        .unwrap();
+    let g_clone_ema = ol_clone_ema.total.backward().unwrap();
+    assert!(ol_self.is_finite() && ol_self.shortcut > 0.0 && ol_self.straightness > 0.0);
+    assert!(
+        (ol_self.shortcut - ol_clone_ema.shortcut).abs() < 1e-5
+            && (ol_self.straightness - ol_clone_ema.straightness).abs() < 1e-5
+            && (ol_self.total_value - ol_clone_ema.total_value).abs() < 1e-5,
+        "GPU self-distill cached_student_ctx vs independent EMA parity drift: self={ol_self:?} ema={ol_clone_ema:?}"
+    );
+    for (name, p) in student.named_parameters() {
+        match (g_self.get(&p), g_clone_ema.get(&p)) {
+            (Some(a), Some(b)) => {
+                assert_tensor_close(a, b, 1e-4, 1e-4, &format!("self vs ema grad `{name}`"))
+            }
+            (None, None) => {}
+            _ => panic!("self vs ema grad presence mismatch for `{name}`"),
+        }
+    }
     let (ol_ema, _) = obj_dedup
         .compute_joint_step(
             &student,
-            Some(&ema_teacher),
+            Some(&ema_distinct),
             &x1_c,
             &ctx_c,
             &act_c,
@@ -530,19 +610,22 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         .unwrap();
     assert!(ol_ema.is_finite() && ol_ema.shortcut > 0.0 && ol_ema.straightness > 0.0);
     let g_ema = ol_ema.total.backward().unwrap();
-    for (name, tp) in ema_teacher.named_parameters() {
+    for (name, tp) in ema_distinct.named_parameters() {
         assert!(g_ema.get(&tp).is_none(), "EMA teacher param `{name}` must receive zero gradients");
     }
 
     // Part D: Full AMP + `grad_accum_steps = 2` + `sota_v2()` + shortcut + `u8_frames` + native F16
-    // `index_select_backward` multi-step training + `vram_stats()` stability check!
-    let mut t_amp = mk_world_trainer(has_f16, 2, 0.2, 0.15);
+    // `index_select_backward` multi-step training + `vram_stats()` stability check on an isolated
+    // private `GpuContext` so concurrent tests on `GpuContext::shared()` cannot perturb `live_bytes`.
+    let Some((vram_dev, vram_ctx)) = private_dev(17) else { return };
+    let vram_has_f16 = vram_ctx.caps().shader_f16;
+    let mut t_amp = mk_world_trainer(vram_dev, vram_has_f16, 2, 0.2, 0.15);
     let out1 = t_amp.run_steps(1, None, None).unwrap();
-    ctx.sync().unwrap();
-    let vram_after_1 = ctx.vram_stats();
+    vram_ctx.sync().unwrap();
+    let vram_after_1 = vram_ctx.vram_stats();
     let out2 = t_amp.run_steps(1, None, None).unwrap();
-    ctx.sync().unwrap();
-    let vram_after_2 = ctx.vram_stats();
+    vram_ctx.sync().unwrap();
+    let vram_after_2 = vram_ctx.vram_stats();
 
     assert_eq!(out1.steps_taken, 1);
     assert_eq!(out2.steps_taken, 1);
@@ -561,229 +644,4 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         vram_after_1.live_bytes,
         vram_after_2.live_bytes
     );
-}
-
-#[test]
-fn omni_rl_trainer_and_planner_deferred_readback_parity() {
-    let dir = TestDir::new("omni-w4-rl-planner-parity");
-    let ds = make_arena_world_ds(&dir, 3, 10, 4501);
-
-    let mk_rl_trainer = |device: Device, use_q_critic: bool, objectives: Vec<OmniPlanObjective>| {
-        let model = make_tiny_arena_model(4502, 2);
-        let mcfg = model.config().clone();
-        let ac_cfg = OmniActorCriticConfig::for_model(&mcfg)
-            .with_hidden_dim(24)
-            .with_num_layers(2)
-            .with_num_critics(2)
-            .with_q_critic(use_q_critic)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap());
-        let rl_cfg = OmniRlTrainConfig::default()
-            .with_iterations(3)
-            .with_batch_size(3)
-            .with_imagination_horizon(4)
-            .with_lrs(2e-3, 2e-3)
-            .with_curiosity_beta(0.15)
-            .with_prioritized_replay_alpha(0.6)
-            .with_objectives(objectives)
-            .with_sample(SampleConfig {
-                solver: OdeSolver::Euler,
-                num_steps: 1,
-                cfg_scale: 1.0,
-                deterministic_init: true,
-                ..SampleConfig::default()
-            })
-            .with_seed(4503)
-            .with_device(device);
-        OmniRlTrainer::new(model, ac_cfg, rl_cfg, ds.as_ref()).unwrap()
-    };
-
-    let neural_only = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
-    // Adding a zero-bonus `KeepVisible` forces `scorer.needs_detections() == true` (the
-    // immediate per-step `extract_active_scores` reference path) with mathematically identical
-    // step rewards and done probabilities, giving an exact same-device parity reference!
-    let immediate_ref = vec![
-        OmniPlanObjective::NeuralReward { weight: 1.0 },
-        OmniPlanObjective::KeepVisible { class_name: arena_classes()[0].clone(), bonus: 0.0 },
-    ];
-
-    // 1. CPU determinism & exact deferred-vs-immediate reference parity for both V-critic and Q-critic!
-    for use_q in [false, true] {
-        let mut r_def = mk_rl_trainer(Device::Cpu, use_q, neural_only.clone());
-        let mut r_ref = mk_rl_trainer(Device::Cpu, use_q, immediate_ref.clone());
-        let rep_def = r_def.train().unwrap();
-        let rep_ref = r_ref.train().unwrap();
-        assert_eq!(rep_def.iterations_completed, 3);
-        assert!(rep_def.final_critic_loss.is_finite() && rep_def.final_actor_loss.is_finite());
-        assert!(
-            max_abs_diff_slices(&rep_def.critic_losses, &rep_ref.critic_losses) < 1e-6,
-            "use_q={use_q}: CPU deferred vs immediate RL critic losses drifted"
-        );
-        assert!(
-            max_abs_diff_slices(&rep_def.actor_losses, &rep_ref.actor_losses) < 1e-6,
-            "use_q={use_q}: CPU deferred vs immediate RL actor losses drifted"
-        );
-        assert!(
-            (rep_def.final_imagined_return - rep_ref.final_imagined_return).abs() < 1e-6,
-            "use_q={use_q}: CPU deferred vs immediate imagined return drifted"
-        );
-    }
-
-    // 2. GPU deferred reward/done/curiosity/target-V readback parity:
-    //    (a) Exact `< 1e-6` same-device GPU deferred vs immediate `extract_active_scores` parity
-    //        (losses, imagined returns, AND every updated Actor-Critic parameter!),
-    //    (b) Cross-device GPU vs CPU parity (both V-critic and Q-critic).
-    let Some(dev) = gpu() else { return };
-    for use_q in [false, true] {
-        let mut cpu_t = mk_rl_trainer(Device::Cpu, use_q, neural_only.clone());
-        let mut gpu_def = mk_rl_trainer(dev, use_q, neural_only.clone());
-        let mut gpu_ref = mk_rl_trainer(dev, use_q, immediate_ref.clone());
-        let rep_cpu = cpu_t.train().unwrap();
-        let rep_gpu_def = gpu_def.train().unwrap();
-        let rep_gpu_ref = gpu_ref.train().unwrap();
-
-        assert!(rep_gpu_def.final_critic_loss.is_finite() && rep_gpu_def.final_actor_loss.is_finite());
-        assert!(
-            max_abs_diff_slices(&rep_gpu_def.critic_losses, &rep_gpu_ref.critic_losses) < 1e-6,
-            "use_q={use_q}: GPU deferred vs immediate RL critic_losses drifted: def={:?} ref={:?}",
-            rep_gpu_def.critic_losses,
-            rep_gpu_ref.critic_losses
-        );
-        assert!(
-            max_abs_diff_slices(&rep_gpu_def.actor_losses, &rep_gpu_ref.actor_losses) < 1e-6,
-            "use_q={use_q}: GPU deferred vs immediate RL actor_losses drifted: def={:?} ref={:?}",
-            rep_gpu_def.actor_losses,
-            rep_gpu_ref.actor_losses
-        );
-        assert!(
-            (rep_gpu_def.final_imagined_return - rep_gpu_ref.final_imagined_return).abs() < 1e-6,
-            "use_q={use_q}: GPU deferred vs immediate imagined return drifted: def={} ref={}",
-            rep_gpu_def.final_imagined_return,
-            rep_gpu_ref.final_imagined_return
-        );
-        for (a, b) in
-            gpu_def.actor_critic().named_tensors().iter().zip(gpu_ref.actor_critic().named_tensors())
-        {
-            let va = a.tensor.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-            let vb = b.tensor.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-            let diff = max_abs_diff_slices(&va, &vb);
-            assert!(
-                diff < 1e-6,
-                "use_q={use_q}: GPU deferred vs immediate RL param `{}` drifted by {diff}",
-                a.name
-            );
-        }
-        let c_diff = max_abs_diff_slices(&rep_cpu.critic_losses, &rep_gpu_def.critic_losses);
-        let a_diff = max_abs_diff_slices(&rep_cpu.actor_losses, &rep_gpu_def.actor_losses);
-        assert!(
-            c_diff < 5e-3 && a_diff < 5e-3,
-            "use_q={use_q}: GPU vs CPU RL drift too large: critic_diff={c_diff}, actor_diff={a_diff} (cpu={:?} vs gpu={:?})",
-            rep_cpu.critic_losses,
-            rep_gpu_def.critic_losses
-        );
-        let ret_diff = (rep_cpu.final_imagined_return - rep_gpu_def.final_imagined_return).abs();
-        assert!(
-            ret_diff < 5e-3,
-            "use_q={use_q}: GPU vs CPU imagined return drift={ret_diff} (cpu={}, gpu={})",
-            rep_cpu.final_imagined_return,
-            rep_gpu_def.final_imagined_return
-        );
-    }
-
-    // 3. Direct reference check on `OmniPlanner` deferred horizon scoring (CEM + WorldValueHead,
-    //    CEM + ActorCritic, BeamSearch + ActorCritic): exact `< 1e-6` GPU deferred vs immediate
-    //    parity AND GPU vs CPU parity!
-    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
-    let init_frames = [ds.get_frame(0, 0).unwrap(), ds.get_frame(0, 1).unwrap()];
-    let action_space = ds.action_space().clone();
-
-    let run_planner = |device: Device,
-                       kind: PlannerKind,
-                       with_vh: bool,
-                       with_ac: bool,
-                       objectives: Vec<OmniPlanObjective>| {
-        let mut model = make_tiny_arena_model(4510, 2);
-        let mcfg = model.config().clone();
-        if !device.is_cpu() {
-            model.to_device(device).unwrap();
-        }
-        model.eval();
-        let pcfg = OmniPlannerConfig::new(
-            PlannerConfig {
-                kind,
-                horizon: 3,
-                action_repeat: 1,
-                num_samples: 6,
-                num_elites: 2,
-                iterations: 1,
-                beam_width: 2,
-                max_branches: 1000,
-                seed: 4511,
-                ..PlannerConfig::default()
-            },
-            objectives,
-        )
-        .with_value_weight(if with_vh || with_ac { 0.5 } else { 0.0 });
-        let engine = BatchedOmniRolloutEngine::new(model, sample_cfg, 6, 4512).unwrap();
-        let mut planner = OmniPlanner::from_engine(engine, action_space.clone(), pcfg).unwrap();
-        if with_vh {
-            let mut vh = WorldValueHead::new(
-                WorldValueHeadConfig::new(mcfg.latent_channels).with_channels(vec![8, 16]),
-                &mut Rng::seed(4513),
-            )
-            .unwrap();
-            if !device.is_cpu() {
-                vh.to_device(device).unwrap();
-            }
-            vh.eval();
-            planner = planner.with_value_head(vh).unwrap();
-        }
-        if with_ac {
-            let ac_cfg = OmniActorCriticConfig::for_model(&mcfg)
-                .with_hidden_dim(16)
-                .with_num_layers(1)
-                .with_num_critics(2)
-                .with_twohot(SymlogTwoHot::new(15, 10.0).unwrap());
-            let mut ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(4514)).unwrap();
-            if !device.is_cpu() {
-                ac.to_device(device).unwrap();
-            }
-            ac.eval();
-            planner = planner.with_actor_critic(ac).unwrap();
-        }
-        planner.plan_from_context_frames_with_actions(&init_frames, &[Action::Discrete(0)]).unwrap()
-    };
-
-    for (label, kind, with_vh, with_ac) in [
-        ("CEM+WorldValueHead", PlannerKind::Cem, true, false),
-        ("CEM+ActorCritic", PlannerKind::Cem, false, true),
-        ("BeamSearch+ActorCritic", PlannerKind::BeamSearch, false, true),
-    ] {
-        let p_cpu = run_planner(Device::Cpu, kind, with_vh, with_ac, neural_only.clone());
-        let p_gpu_def = run_planner(dev, kind, with_vh, with_ac, neural_only.clone());
-        let p_gpu_ref = run_planner(dev, kind, with_vh, with_ac, immediate_ref.clone());
-        assert!(p_cpu.expected_return.is_finite() && p_gpu_def.expected_return.is_finite());
-        assert!(
-            (p_gpu_def.expected_return - p_gpu_ref.expected_return).abs() < 1e-6,
-            "{label}: GPU deferred vs immediate planner expected_return drifted: def={} ref={}",
-            p_gpu_def.expected_return,
-            p_gpu_ref.expected_return
-        );
-        assert!(
-            (p_gpu_def.survival_prob - p_gpu_ref.survival_prob).abs() < 1e-6,
-            "{label}: GPU deferred vs immediate planner survival_prob drifted: def={} ref={}",
-            p_gpu_def.survival_prob,
-            p_gpu_ref.survival_prob
-        );
-        let diff = (p_cpu.expected_return - p_gpu_def.expected_return).abs();
-        assert!(
-            diff < 5e-3,
-            "{label}: GPU vs CPU planner expected_return drifted by {diff} (cpu={}, gpu={})",
-            p_cpu.expected_return,
-            p_gpu_def.expected_return
-        );
-        assert!(
-            (p_cpu.survival_prob - p_gpu_def.survival_prob).abs() < 5e-3,
-            "{label}: GPU vs CPU planner survival_prob drifted"
-        );
-    }
 }

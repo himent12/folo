@@ -2,7 +2,7 @@
 //! [`WorldValueHead`] or [`OmniActorCritic`] terminal bootstrapping, TD-MPC2 policy rollout
 //! proposals, and chunked batched rollout evaluation for [`super::OmniPlanner`].
 
-use folo_core::{Device, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead, symexp_f32};
@@ -429,23 +429,20 @@ fn extract_step_score_tensors(
 }
 
 fn cat_optional_step_tensors(steps: &[Option<Tensor>]) -> Result<Option<Tensor>> {
-    let mut present: Vec<Tensor> = Vec::with_capacity(steps.len());
-    for t in steps.iter().flatten() {
-        if let Some(first) = present.first()
-            && t.dtype() != first.dtype()
-        {
-            present.push(match_dtype(t, first.dtype())?);
-        } else {
-            present.push(t.clone());
+    let mut present: Vec<Tensor> = steps.iter().flatten().cloned().collect();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    if present.len() == 1 {
+        return Ok(present.pop());
+    }
+    let first_dt = present[0].dtype();
+    if present.iter().any(|t| t.dtype() != first_dt) {
+        for t in &mut present {
+            *t = match_dtype(t, DType::F32)?;
         }
     }
-    if present.is_empty() {
-        Ok(None)
-    } else if present.len() == 1 {
-        Ok(present.pop())
-    } else {
-        Ok(Some(Tensor::cat(&present, 0)?))
-    }
+    Ok(Some(Tensor::cat(&present, 0)?))
 }
 
 fn download_many_to_host(tensors: &[&Tensor]) -> Result<Vec<Tensor>> {

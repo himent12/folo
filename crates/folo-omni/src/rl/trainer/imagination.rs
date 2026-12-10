@@ -8,9 +8,7 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{BatchedNoiseMode, symexp_f32};
 
-use crate::engine::helpers::{
-    check_wasm_gpu_readback, done_and_alive_probs_f64, future_pyramid_pixel_hw, init_memory,
-};
+use crate::engine::helpers::{done_and_alive_probs_f64, future_pyramid_pixel_hw, init_memory};
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
@@ -170,7 +168,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     let rew_t = if uses_neural_rew {
                         match &step_out.reward_tensor {
                             Some(t) => {
-                                check_wasm_gpu_readback(t.device(), "OmniRlTrainer::train_one_iteration")?;
                                 if t.dims() != [step_b, 1] && t.dims() != [step_b] {
                                     return Err(OmniError::Invalid(format!(
                                         "BatchedOmniStep: reward_tensor shape {:?} != [{step_b}, 1] or [{step_b}]",
@@ -188,7 +185,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     };
                     let done_t = match &step_out.done_logits {
                         Some(t) => {
-                            check_wasm_gpu_readback(t.device(), "OmniRlTrainer::train_one_iteration")?;
                             if t.dims() != [step_b, 2] {
                                 return Err(OmniError::Invalid(format!(
                                     "BatchedOmniStep: done_logits shape {:?} != [{step_b}, 2]",
@@ -368,11 +364,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         }
 
         if let (Some((k, _)), Some(idx)) = (&curiosity_dev_opt, cur_dl_idx) {
-            let flat_vals = downloaded[idx].to_vec::<f32>()?;
+            let flat_vals = host_tensor_to_f32_vec(&downloaded[idx])?;
             self.apply_epistemic_curiosity_bonus(*k, &flat_vals, &step_alives, &mut step_rewards, h, b);
         }
 
-        let v_packed_vec = downloaded[v_dl_idx].to_vec::<f32>()?;
+        let v_packed_vec = host_tensor_to_f32_vec(&downloaded[v_dl_idx])?;
         let (target_v_all, root_q_target) = if let Some(num_actions) = q_num_actions_opt {
             let (v_slice, rq_slice) = v_packed_vec.split_at((h + 1) * b);
             (v_slice.to_vec(), Some((rq_slice.to_vec(), num_actions)))
@@ -645,25 +641,22 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     }
 }
 
-/// Concatenate every present step tensor along dim 0 (promoting mismatched dtypes only if needed).
+/// Concatenate every present step tensor along dim 0 (promoting all to `F32` only if dtypes differ).
 fn cat_optional_steps(steps: &[Option<Tensor>]) -> Result<Option<Tensor>> {
-    let mut present: Vec<Tensor> = Vec::with_capacity(steps.len());
-    for t in steps.iter().flatten() {
-        if let Some(first) = present.first()
-            && t.dtype() != first.dtype()
-        {
-            present.push(match_dtype(t, first.dtype())?);
-        } else {
-            present.push(t.clone());
+    let mut present: Vec<Tensor> = steps.iter().flatten().cloned().collect();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    if present.len() == 1 {
+        return Ok(present.pop());
+    }
+    let first_dt = present[0].dtype();
+    if present.iter().any(|t| t.dtype() != first_dt) {
+        for t in &mut present {
+            *t = match_dtype(t, DType::F32)?;
         }
     }
-    if present.is_empty() {
-        Ok(None)
-    } else if present.len() == 1 {
-        Ok(present.pop())
-    } else {
-        Ok(Some(Tensor::cat(&present, 0)?))
-    }
+    Ok(Some(Tensor::cat(&present, 0)?))
 }
 
 /// Download a heterogeneous list of small device tensors in ONE GPU→CPU submission when all live
