@@ -10,7 +10,8 @@ The crate's file map and its common changes are in [crates/folo-core/README.md](
 tensor.rs, layout.rs, shape.rs   the Tensor handle, Layout (shape, strides, offset), shapes and broadcasting
 dtype.rs, device.rs, storage.rs  DType, Device, Storage (CpuStorage, or a backend's DeviceStorage)
 ops/                             the Tensor ops: view (incl. pixel_shuffle/unshuffle), copy, elementwise (incl. gelu),
-                                 reduce, norm (layer_norm, rms_norm, group_norm), nn (matmul, conv, pooling),
+                                 reduce (incl. reduce_sum_as), norm (layer_norm, rms_norm, group_norm),
+                                 swiglu, rope (rope2d), nn (matmul / matmul_as / matmul_scaled_as, conv, pooling),
                                  fused, vision (detector hooks), inplace, muon, overload (+ - * /)
 backend/                         the Backend trait and the device registry
 cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4)),
@@ -372,9 +373,12 @@ all five:
 ## Mixed precision
 `folo_core::autocast` works like `torch.autocast`:
 - While an `autocast()` guard is alive on the thread, `conv2d_with` and `matmul` of tensors on a backend that computes
-  in f16 run in f16 (`F32` operands cast by recorded casts; a conv uses f16 copies of its weight and bias but is
-  recorded against the f32 ones, and its backward writes the weight gradient straight to f32 with
-  `Backend::conv2d_backward_weight_as`), and softmax runs in f32.
+  in f16 run in f16 (`F32` operands cast via recorded casts or cached parameter `F16` shadows via `Tensor::to_f16_cached`;
+  a conv uses f16 copies of its weight and bias but is recorded against the f32 ones, and its backward writes the weight
+  gradient straight to f32 with `Backend::conv2d_backward_weight_as` and bias gradient via `Tensor::reduce_sum_as` /
+  `Backend::reduce_as`, while `matmul` backward writes `F32` parameter gradients via `Tensor::matmul_as` /
+  `Backend::matmul_as`), and softmax runs in f32. `Tensor::matmul_scaled_as` also exposes `alpha * (a @ b)` storing
+  `F16 x F16 -> F32` directly (used by QK-RMSNorm attention scores).
 - Everything downstream runs in the dtype it receives; the fused train-mode BatchNorm takes f16 data with f32
   parameters and statistics.
 - `Tensor::unscale_check_` (a `Backend::unscale_check` hook) is the loss scaler's fused unscale and overflow flag.
@@ -409,13 +413,17 @@ This is the contract for folo-gpu and any other device.
   backend can grow op by op. Gradients are composed from the same methods, so an op is trainable on a device once its
   forward and `*_backward` methods exist.
 - **Gradient fast paths** with composing defaults: `index_select_backward` and `gather_backward` (default `full`
-  zeros then `index_add` / `scatter_add`).
+  zeros then `index_add` / `scatter_add`), plus mixed-dtype `reduce_as` (`Tensor::reduce_sum_as`; `ArgMax`/`ArgMin`
+  require `I64` output) and `matmul_as` (`Tensor::matmul_as` / `Tensor::matmul_scaled_as`, defaulting to widening
+  `F16 -> F32` or casting the result).
 - `max_pool2d_backward` also receives the pooling window (`Pool2dParams`), so a backend can compute the gradient as a
   gather (each input element visits only the windows that cover it) instead of a scatter with float atomics; the CPU
   backend ignores it.
-- **Fused hooks** (`conv2d_act`, `conv2d_act_cat`, `batch_norm_act`, `batch_norm_act_backward`, `optimizer_step`,
-  `letterbox_rgb8`, `detect_candidates`) default to `NotSupported`; folo-core's fused entry points then compose
-  ordinary ops (or report "not available" so folo-nn uses its own path). `batch_norm_act` and `optimizer_step` write
+- **Fused hooks** (`conv2d_act`, `conv2d_act_cat`, `batch_norm_act`, `batch_norm_act_backward`, `rope2d`,
+  `optimizer_step`, `letterbox_rgb8`, `detect_candidates`) default to `NotSupported`; folo-core's fused entry points then
+  compose ordinary ops (or report "not available" so folo-nn uses its own path). `Tensor::rope2d` (`Backend::rope2d`)
+  applies 2-D spatial rotary embeddings over `[B, H, h * w, 4 * q]` with independent `F32`/`F16` trig tables (`F32`
+  trig arithmetic, `-sin` inverse in backward). `batch_norm_act` and `optimizer_step` write
   into `&mut Storage` arguments (running statistics, parameters, optimizer state) that folo-core has write-locked,
   checked to be contiguous and distinct. The trait has further optional hooks with the same `NotSupported` default
   (`conv2d_act_at`, `conv2d_act_sites`, the multi-tensor `*_many` updates, `unscale_check`, `detect_class_sites`,

@@ -369,6 +369,18 @@ mod tests {
         // Reject F16 output on CPU (computes_f16 == false) and non-float output.
         assert!(matches!(x.reduce_sum_as([0], false, DType::F16), Err(Error::DTypeMismatch { .. })));
         assert!(matches!(x.reduce_sum_as([0], false, DType::I64), Err(Error::DTypeMismatch { .. })));
+
+        // Default Backend::reduce_as guards ArgMax/ArgMin to require I64 output.
+        let b = x.backend()?;
+        let ok_arg = x.with_view(|v| b.reduce_as(crate::backend::ReduceOp::ArgMax, v, 2, DType::I64))?;
+        assert_eq!(ok_arg.dtype(), DType::I64);
+        for op in [crate::backend::ReduceOp::ArgMax, crate::backend::ReduceOp::ArgMin] {
+            let err = x.with_view(|v| b.reduce_as(op, v, 2, DType::F32));
+            assert!(matches!(
+                err,
+                Err(Error::DTypeMismatch { op: "reduce_as", expected: DType::I64, got: DType::F32 })
+            ));
+        }
         Ok(())
     }
 }

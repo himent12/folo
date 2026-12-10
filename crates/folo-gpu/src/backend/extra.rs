@@ -50,14 +50,29 @@ impl GpuBackend {
             }
             return self.reduce(op, x, dim);
         }
-        let xdt = check_norm_float(self, &x, OP)?;
+        let xdt = x.storage.dtype();
+        if !matches!(xdt, CoreDType::F32 | CoreDType::F16) {
+            return Err(Error::UnsupportedDType { op: OP, dtype: xdt });
+        }
+        if !matches!(out_dtype, CoreDType::F32 | CoreDType::F16) {
+            return Err(Error::UnsupportedDType { op: OP, dtype: out_dtype });
+        }
+        if !self.computes_f16() && (xdt == CoreDType::F16 || out_dtype == CoreDType::F16) {
+            let s = if xdt == CoreDType::F16 {
+                let wide = self.cast(x, CoreDType::F32)?;
+                self.reduce(op, View::new(&wide, &Layout::contiguous(x.shape().clone())), dim)?
+            } else {
+                self.reduce(op, x, dim)?
+            };
+            return if out_dtype == CoreDType::F32 {
+                Ok(s)
+            } else {
+                let whole = Layout::contiguous(Shape::new(&[s.len()]));
+                self.cast(View::new(&s, &whole), CoreDType::F16)
+            };
+        }
         if out_dtype == xdt {
             return self.reduce(op, x, dim);
-        }
-        if !matches!(out_dtype, CoreDType::F32 | CoreDType::F16)
-            || (out_dtype == CoreDType::F16 && !self.ctx.caps().shader_f16)
-        {
-            return Err(Error::UnsupportedDType { op: OP, dtype: out_dtype });
         }
         let (outer, r, inner) = split3(x.shape().dims(), dim);
         let _p = profile::scope(|| {
@@ -71,8 +86,16 @@ impl GpuBackend {
                 ReduceOp::Min => GpuReduce::Min,
                 ReduceOp::ArgMax | ReduceOp::ArgMin => unreachable!(),
             };
-            reduce::reduce_as(&self.ctx, gop, (xd.raw(), kdt(xdt)), (out, kdt(out_dtype)), outer, r, inner)
-                .core()
+            reduce::reduce_split_as(
+                &self.ctx,
+                gop,
+                (xd.raw(), kdt(xdt)),
+                (out, kdt(out_dtype)),
+                outer,
+                r,
+                inner,
+            )
+            .core()
         })
     }
 
@@ -119,9 +142,10 @@ impl GpuBackend {
         }
         let q = d / 4;
         if cos_h.shape().rank() != 2 || cos_w.shape().rank() != 2 {
+            let bad = if cos_h.shape().rank() != 2 { cos_h.shape() } else { cos_w.shape() };
             return Err(Error::InvalidShape {
                 op: OP,
-                shape: cos_h.shape().clone(),
+                shape: bad.clone(),
                 msg: "cos/sin tables must be rank 2".into(),
             });
         }

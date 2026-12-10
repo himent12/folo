@@ -4,9 +4,10 @@
 //! - `Conv2d` & `Linear` AMP `F16` forward + backward (`reduce_sum_as` bias grads, `matmul_as` weight grads,
 //!   cached bias `F16` shadows, and overflow-free `F32` grad accumulation).
 
+use folo_core::backend::ReduceOp;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Tensor, autocast, no_grad};
-use folo_gpu::{ForwardPlans, GpuContext};
+use folo_core::{DType, Device, Error as CoreError, Shape, Tensor, autocast, no_grad};
+use folo_gpu::{ForwardPlans, GpuContext, GpuOptions};
 use folo_nn::{
     Conv2d, Conv2dConfig, Forward, Linear, Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d,
 };
@@ -545,5 +546,189 @@ fn matmul_scaled_as_and_reduce_sum_as_tc_and_non_tc_parity() {
             assert_close(&y_g, &y_c, 2e-3, 1e-3, &format!("{label} reduce_sum_as {dims:?}"));
         }
     }
+
+    // Extreme alpha / upstream F32 gradient scaling on shader_f16 GPU (exercises F32 pre-scaling in backward).
+    let x0 = Tensor::full([2, 3], 0.5)
+        .to_device(dev_shared)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .requires_grad_();
+    let y0 = Tensor::full([3, 2], 0.5)
+        .to_device(dev_shared)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .requires_grad_();
+    let g_hi = Tensor::full([2, 2], 100_000.0).to_device(dev_shared).unwrap();
+    let gr0 = x0.matmul_scaled_as(&y0, 0.0, DType::F32).unwrap().backward_with(&g_hi).unwrap();
+    assert_eq!(f32s(gr0.get(&x0).unwrap()), vec![0.0; 6]);
+    assert_eq!(f32s(gr0.get(&y0).unwrap()), vec![0.0; 6]);
+
+    let x_hi = Tensor::full([2, 3], 0.25)
+        .to_device(dev_shared)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .requires_grad_();
+    let y_hi = Tensor::full([3, 2], 0.25)
+        .to_device(dev_shared)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .requires_grad_();
+    let gr_hi = x_hi.matmul_scaled_as(&y_hi, 0.125, DType::F32).unwrap().backward_with(&g_hi).unwrap();
+    assert_close(gr_hi.get(&x_hi).unwrap(), &Tensor::full([2, 3], 6_250.0), 1e-1, 1e-3, "gpu alpha=0.125 gx");
+    assert_close(gr_hi.get(&y_hi).unwrap(), &Tensor::full([3, 2], 6_250.0), 1e-1, 1e-3, "gpu alpha=0.125 gy");
+
+    let x_lo = Tensor::full([2, 3], 1.0)
+        .to_device(dev_shared)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .requires_grad_();
+    let y_lo = Tensor::full([3, 2], 1.0)
+        .to_device(dev_shared)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .requires_grad_();
+    let g_lo = Tensor::full([2, 2], 1e-8).to_device(dev_shared).unwrap();
+    let gr_lo = x_lo.matmul_scaled_as(&y_lo, 1024.0, DType::F32).unwrap().backward_with(&g_lo).unwrap();
+    assert_close(gr_lo.get(&x_lo).unwrap(), &Tensor::full([2, 3], 2.048e-5), 2e-7, 1e-2, "gpu alpha=1024 gx");
+    assert_close(gr_lo.get(&y_lo).unwrap(), &Tensor::full([3, 2], 2.048e-5), 2e-7, 1e-2, "gpu alpha=1024 gy");
+
     assert!(ctx_notc.kernels_without_registry().is_empty());
+}
+
+#[test]
+fn reduce_sum_as_long_split_f16_to_f32_parity() {
+    let Some((dev, ctx)) = private_dev(14) else { return };
+    if !ctx.caps().shader_f16 {
+        eprintln!("note: skipping F16 split reduce_as test, adapter has no shader-f16");
+        return;
+    }
+    let mut rng = Rng::seed(1005);
+    // Cover row split ([1, 16384], [1, 16387]) and col split ([16384, 32], [16387, 33]) with r >= 8192.
+    for &(shape, dim) in
+        &[(&[1usize, 16384][..], 1usize), (&[1, 16387], 1), (&[16384, 32], 0), (&[16387, 33], 0)]
+    {
+        let x_c = quant_f16(&Tensor::randn(shape, 0.0, 0.25, &mut rng));
+        let y_c = x_c.reduce_sum_as([dim], false, DType::F32).unwrap();
+        let x_g = x_c.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+
+        let (y_g, ops) = trace_ops(&ctx, || x_g.reduce_sum_as([dim], false, DType::F32).unwrap());
+        assert_eq!(y_g.dtype(), DType::F32);
+        assert_eq!(
+            ops.len(),
+            2,
+            "expected 2-pass split reduce_as for {shape:?} dim {dim}, got {:?}",
+            ops.iter().map(|o| o.name).collect::<Vec<_>>()
+        );
+        assert_close(&y_g, &y_c, 2e-2, 2e-3, &format!("split reduce_sum_as {shape:?} dim {dim}"));
+    }
+    assert!(ctx.kernels_without_registry().is_empty());
+}
+
+#[test]
+fn gpu_without_shader_f16_reduce_as_and_matmul_as_fallbacks() {
+    let opts = GpuOptions { enable_f16: false, ..GpuOptions::from_env() };
+    let Ok(ctx) = GpuContext::with_options(&opts) else { return };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return;
+    }
+    assert!(!ctx.caps().shader_f16);
+    let dev = Device::Gpu(15);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+    let be = folo_core::backend::backend(dev).unwrap();
+    assert!(!be.computes_f16());
+
+    let mut rng = Rng::seed(1006);
+    // 1. GpuBackend::reduce_as fallback for F16->F32, F32->F16, F16->F16, and ArgMax guard.
+    let x_c = quant_f16(&Tensor::randn([3, 5, 4], 0.0, 1.0, &mut rng));
+    let x_f32 = x_c.to_device(dev).unwrap();
+    let x_f16 = x_f32.to_dtype(DType::F16).unwrap();
+    let sum_ref = x_c.sum(1, true).unwrap();
+    let max_ref = x_c.max(1, true).unwrap();
+    let out_shape = Shape::new(&[3, 1, 4]);
+
+    let s_16_32 = x_f16.with_view(|v| be.reduce_as(ReduceOp::Sum, v, 1, DType::F32)).unwrap();
+    assert_eq!(s_16_32.dtype(), DType::F32);
+    assert_close(
+        &Tensor::from_storage(s_16_32, out_shape.clone()).unwrap(),
+        &sum_ref,
+        1e-4,
+        1e-4,
+        "nof16 sum 16->32",
+    );
+
+    let s_32_16 = x_f32.with_view(|v| be.reduce_as(ReduceOp::Sum, v, 1, DType::F16)).unwrap();
+    assert_eq!(s_32_16.dtype(), DType::F16);
+    assert_close(
+        &Tensor::from_storage(s_32_16, out_shape.clone()).unwrap(),
+        &sum_ref,
+        1e-2,
+        1e-2,
+        "nof16 sum 32->16",
+    );
+
+    let s_16_16 = x_f16.with_view(|v| be.reduce_as(ReduceOp::Max, v, 1, DType::F16)).unwrap();
+    assert_eq!(s_16_16.dtype(), DType::F16);
+    assert_close(
+        &Tensor::from_storage(s_16_16, out_shape.clone()).unwrap(),
+        &max_ref,
+        1e-3,
+        1e-3,
+        "nof16 max 16->16",
+    );
+
+    let arg_ok = x_f16.with_view(|v| be.reduce_as(ReduceOp::ArgMax, v, 1, DType::I64)).unwrap();
+    assert_eq!(arg_ok.dtype(), DType::I64);
+    assert!(matches!(
+        x_f16.with_view(|v| be.reduce_as(ReduceOp::ArgMax, v, 1, DType::F32)),
+        Err(CoreError::DTypeMismatch { op: "reduce_as", expected: DType::I64, got: DType::F32 })
+    ));
+
+    // 2. GpuBackend::matmul_as + Tensor::matmul_scaled_as (F16 x F16 -> F32 fwd+bwd) on !computes_f16 GPU.
+    let a_c = quant_f16(&Tensor::randn([2, 3, 4], 0.0, 1.0, &mut rng)).requires_grad_();
+    let b_c = quant_f16(&Tensor::randn([2, 4, 5], 0.0, 1.0, &mut rng)).requires_grad_();
+    let g_c = quant_f16(&Tensor::randn([2, 3, 5], 0.0, 1.0, &mut rng));
+    let alpha = 0.25f32;
+    let y_c = a_c.matmul_scaled_as(&b_c, alpha, DType::F32).unwrap();
+    let gr_c = y_c.backward_with(&g_c).unwrap();
+
+    let a_g = a_c.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_();
+    let b_g = b_c.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_();
+    let g_g = g_c.to_device(dev).unwrap();
+    let y_g = a_g.matmul_scaled_as(&b_g, alpha, DType::F32).unwrap();
+    assert_eq!(y_g.dtype(), DType::F32);
+    assert_close(&y_g, &y_c, 1e-4, 1e-4, "nof16 matmul_scaled_as fwd");
+    let gr_g = y_g.backward_with(&g_g).unwrap();
+    assert_eq!(gr_g.get(&a_g).unwrap().dtype(), DType::F16);
+    assert_eq!(gr_g.get(&b_g).unwrap().dtype(), DType::F16);
+    assert_close(gr_g.get(&a_g).unwrap(), gr_c.get(&a_c).unwrap(), 1e-2, 1e-2, "nof16 matmul_scaled_as da");
+    assert_close(gr_g.get(&b_g).unwrap(), gr_c.get(&b_c).unwrap(), 1e-2, 1e-2, "nof16 matmul_scaled_as db");
+
+    // Direct Backend::matmul_as F16->F16 and F32->F16 fallbacks on !computes_f16 GPU.
+    let m_16_16 = a_g.with_view(|va| b_g.with_view(|vb| be.matmul_as(va, vb, alpha, DType::F16))).unwrap();
+    assert_eq!(m_16_16.dtype(), DType::F16);
+    assert_close(
+        &Tensor::from_storage(m_16_16, Shape::new(&[2, 3, 5])).unwrap(),
+        &y_c,
+        1e-2,
+        1e-2,
+        "nof16 matmul_as 16->16",
+    );
+    let a_f32 = a_c.detach().to_device(dev).unwrap();
+    let b_f32 = b_c.detach().to_device(dev).unwrap();
+    let m_32_16 =
+        a_f32.with_view(|va| b_f32.with_view(|vb| be.matmul_as(va, vb, alpha, DType::F16))).unwrap();
+    assert_eq!(m_32_16.dtype(), DType::F16);
+    assert_close(
+        &Tensor::from_storage(m_32_16, Shape::new(&[2, 3, 5])).unwrap(),
+        &y_c,
+        1e-2,
+        1e-2,
+        "nof16 matmul_as 32->16",
+    );
 }

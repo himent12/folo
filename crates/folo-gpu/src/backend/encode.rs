@@ -5,7 +5,6 @@ use folo_core::backend::{Backend, Conv2dParams, LetterboxImage, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape, Storage};
 
 use super::convert::{Core, bn_act, elem, kdt, nchw, require_f32, split3, strided_of};
-use super::norm::check_norm_float;
 use super::{BACKEND_NAME, GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::conv::{Conv2dDesc, ConvInput};
@@ -235,14 +234,31 @@ impl GpuBackend {
         out_dtype: CoreDType,
     ) -> Result<Storage> {
         const OP: &str = "matmul_as";
-        let in_dtype = check_norm_float(self, &a, OP)?;
+        let in_dtype = a.storage.dtype();
+        if !matches!(in_dtype, CoreDType::F32 | CoreDType::F16) {
+            return Err(Error::UnsupportedDType { op: OP, dtype: in_dtype });
+        }
         if b.storage.dtype() != in_dtype {
             return Err(Error::DTypeMismatch { op: OP, expected: in_dtype, got: b.storage.dtype() });
         }
-        if !matches!(out_dtype, CoreDType::F32 | CoreDType::F16)
-            || (out_dtype == CoreDType::F16 && !self.ctx.caps().shader_f16)
-        {
+        if !matches!(out_dtype, CoreDType::F32 | CoreDType::F16) {
             return Err(Error::UnsupportedDType { op: OP, dtype: out_dtype });
+        }
+        if !self.computes_f16() && in_dtype == CoreDType::F16 {
+            let a32 = self.cast(a, CoreDType::F32)?;
+            let b32 = self.cast(b, CoreDType::F32)?;
+            let tmp = self.run_matmul_as(
+                View::new(&a32, &Layout::contiguous(a.shape().clone())),
+                View::new(&b32, &Layout::contiguous(b.shape().clone())),
+                alpha,
+                CoreDType::F32,
+            )?;
+            return if out_dtype == CoreDType::F32 {
+                Ok(tmp)
+            } else {
+                let whole = Layout::contiguous(Shape::new(&[tmp.len()]));
+                self.cast(View::new(&tmp, &whole), CoreDType::F16)
+            };
         }
         if in_dtype == CoreDType::F32 && out_dtype == CoreDType::F16 {
             let tmp = self.run_matmul_as(a, b, alpha, CoreDType::F32)?;

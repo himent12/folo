@@ -111,13 +111,10 @@ impl Forward for Linear {
                 && y.dtype() == DType::F16
                 && folo_core::autocast_dtype() == Some(DType::F16)
             {
+                let cache_bias = !is_grad_enabled() || b.is_leaf();
                 let out = {
                     let _g = folo_core::no_grad();
-                    let b16 = if !is_grad_enabled() || b.is_leaf() {
-                        b.to_f16_cached()?
-                    } else {
-                        b.to_dtype(DType::F16)?
-                    };
+                    let b16 = if cache_bias { b.to_f16_cached()? } else { b.to_dtype(DType::F16)? };
                     y.add(&b16)?
                 };
                 let (y_req, b_req) = (y.requires_grad(), b.requires_grad());

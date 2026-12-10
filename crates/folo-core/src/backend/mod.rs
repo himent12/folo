@@ -125,16 +125,23 @@ pub trait Backend: Send + Sync + 'static {
 
     /// [`Backend::reduce`] storing the result as `out` (accumulating `F16` inputs in `F32` without
     /// materializing a full `F32` copy); defaults to widening before reducing for `F16 -> F32`, or
-    /// reducing then casting.
+    /// reducing then casting. For `ArgMax` / `ArgMin`, `out` must be `I64`.
     fn reduce_as(&self, op: ReduceOp, x: View<'_>, dim: usize, out: DType) -> Result<Storage> {
-        if x.storage.dtype() == out {
+        if matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin) {
+            if out != DType::I64 {
+                return Err(Error::DTypeMismatch { op: "reduce_as", expected: DType::I64, got: out });
+            }
             return self.reduce(op, x, dim);
         }
-        if x.storage.dtype() == DType::F16 && out == DType::F32 {
-            let wide = self.cast(x, DType::F32)?;
-            return self.reduce(op, View::new(&wide, &Layout::contiguous(x.shape().clone())), dim);
+        if x.storage.dtype() == out && (out != DType::F16 || self.computes_f16()) {
+            return self.reduce(op, x, dim);
         }
-        let s = self.reduce(op, x, dim)?;
+        let s = if x.storage.dtype() == DType::F16 && (out == DType::F32 || !self.computes_f16()) {
+            let wide = self.cast(x, DType::F32)?;
+            self.reduce(op, View::new(&wide, &Layout::contiguous(x.shape().clone())), dim)?
+        } else {
+            self.reduce(op, x, dim)?
+        };
         if s.dtype() == out {
             Ok(s)
         } else {
@@ -150,7 +157,7 @@ pub trait Backend: Send + Sync + 'static {
         let mut out_dims: crate::shape::DimVec = a.layout.dims()[..r - 2].iter().copied().collect();
         out_dims.extend([a.layout.dims()[r - 2], b.layout.dims()[r - 1]]);
         let out_shape = Shape::from(out_dims);
-        let mut s = if a.storage.dtype() == DType::F16 && out == DType::F32 {
+        let mut s = if a.storage.dtype() == DType::F16 && (out == DType::F32 || !self.computes_f16()) {
             let a32 = self.cast(a, DType::F32)?;
             let b32 = self.cast(b, DType::F32)?;
             self.matmul(

@@ -133,11 +133,16 @@ impl Tensor {
     pub fn matmul_scaled_as(&self, other: &Tensor, alpha: f32, out_dtype: DType) -> Result<Tensor> {
         const OP: &str = "matmul";
         self.check_same_device(other, OP)?;
-        self.check_float(OP)?;
+        let f16_ok = crate::backend::computes_f16(self.device());
+        match self.dtype() {
+            DType::F32 => {}
+            DType::F16 if out_dtype == DType::F32 || f16_ok => {}
+            got => return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got }),
+        }
         other.check_float_like(self, OP)?;
         match out_dtype {
             DType::F32 => {}
-            DType::F16 if crate::backend::computes_f16(self.device()) => {}
+            DType::F16 if f16_ok => {}
             got => return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got }),
         }
         if !alpha.is_finite() {
@@ -149,14 +154,52 @@ impl Tensor {
             let (x, y) = (self.clone(), other.clone());
             move |g| {
                 let in_dt = x.dtype();
-                let g_in = if g.dtype() == in_dt { g.clone() } else { g.to_dtype(in_dt)? };
+                if alpha == 0.0 {
+                    let ga = x
+                        .requires_grad()
+                        .then(|| Tensor::zeros_with(x.shape(), in_dt, x.device()))
+                        .transpose()?;
+                    let gb = y
+                        .requires_grad()
+                        .then(|| Tensor::zeros_with(y.shape(), in_dt, y.device()))
+                        .transpose()?;
+                    return Ok(grads![ga, gb]);
+                }
+                if in_dt == DType::F16 && !crate::backend::computes_f16(x.device()) {
+                    let g32 = if g.dtype() == DType::F32 { g.clone() } else { g.to_dtype(DType::F32)? };
+                    let ga = x
+                        .requires_grad()
+                        .then(|| {
+                            let y32 = y.to_dtype(DType::F32)?;
+                            g32.matmul_scaled_as(&y32.t()?, alpha, DType::F32)?
+                                .sum_to(x.shape())?
+                                .to_dtype(DType::F16)
+                        })
+                        .transpose()?;
+                    let gb = y
+                        .requires_grad()
+                        .then(|| {
+                            let x32 = x.to_dtype(DType::F32)?;
+                            matmul_rhs_grad_as(&x32, &g32, y.shape(), y.rank(), k, n, alpha, DType::F32)?
+                                .to_dtype(DType::F16)
+                        })
+                        .transpose()?;
+                    return Ok(grads![ga, gb]);
+                }
+                let (g_in, bwd_alpha) = if g.dtype() == in_dt {
+                    (g.clone(), alpha)
+                } else if g.dtype() == DType::F32 && in_dt == DType::F16 && alpha != 1.0 {
+                    (g.mul_scalar(alpha)?.to_dtype(in_dt)?, 1.0)
+                } else {
+                    (g.to_dtype(in_dt)?, alpha)
+                };
                 let ga = x
                     .requires_grad()
-                    .then(|| g_in.matmul_scaled_as(&y.t()?, alpha, in_dt)?.sum_to(x.shape()))
+                    .then(|| g_in.matmul_scaled_as(&y.t()?, bwd_alpha, in_dt)?.sum_to(x.shape()))
                     .transpose()?;
                 let gb = y
                     .requires_grad()
-                    .then(|| matmul_rhs_grad_as(&x, &g_in, y.shape(), y.rank(), k, n, alpha, in_dt))
+                    .then(|| matmul_rhs_grad_as(&x, &g_in, y.shape(), y.rank(), k, n, bwd_alpha, in_dt))
                     .transpose()?;
                 Ok(grads![ga, gb])
             }
@@ -188,8 +231,9 @@ impl Tensor {
         other.check_float("matmul")?;
         let (m, k, n, batch) = check_matmul(self, other)?;
         let (x_req, y_req) = (self.requires_grad(), other.requires_grad());
+        let grad_on = crate::is_grad_enabled();
         let cast16 = |t: &Tensor| -> Result<Tensor> {
-            let cache = !crate::is_grad_enabled()
+            let cache = !grad_on
                 || t.is_leaf()
                 || t.node().is_some_and(|n| n.op == "transpose" && n.inputs[0].is_leaf());
             if cache { t.to_f16_cached() } else { t.to_dtype(DType::F16) }
@@ -510,6 +554,79 @@ mod tests {
         assert!(a.matmul_scaled_as(&b2, f32::NAN, DType::F32).is_err());
         assert!(a.matmul_scaled_as(&b2, f32::INFINITY, DType::F32).is_err());
         assert!(matches!(a.matmul_as(&b2, DType::F16), Err(Error::DTypeMismatch { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn matmul_scaled_as_f16_to_f32_cpu_fwd_bwd_and_extreme_scales() -> Result<()> {
+        let mut rng = Rng::seed(404);
+        let q16 = |t: &Tensor| t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap();
+
+        // 3D @ 2D, 3D @ 3D, and broadcast batch F16 x F16 -> F32 forward & backward on CPU (!computes_f16).
+        for &(sa, sb, alpha) in &[
+            (&[2usize, 3, 4][..], &[4usize, 5][..], 0.5f32),
+            (&[2, 3, 4], &[2, 4, 5], 0.25),
+            (&[1, 3, 4], &[2, 4, 5], 1.0),
+            (&[2, 3, 4], &[1, 4, 5], 0.125),
+        ] {
+            let a_ref = q16(&Tensor::randn(sa, 0.0, 1.0, &mut rng)).requires_grad_();
+            let b_ref = q16(&Tensor::randn(sb, 0.0, 1.0, &mut rng)).requires_grad_();
+            let y_ref = a_ref.matmul_scaled_as(&b_ref, alpha, DType::F32)?;
+            let g_up = q16(&Tensor::randn(y_ref.dims(), 0.0, 1.0, &mut rng));
+            let gr_ref = y_ref.backward_with(&g_up)?;
+
+            let a16 = a_ref.detach().to_dtype(DType::F16)?.requires_grad_();
+            let b16 = b_ref.detach().to_dtype(DType::F16)?.requires_grad_();
+            let y16 = a16.matmul_scaled_as(&b16, alpha, DType::F32)?;
+            assert_eq!(y16.dtype(), DType::F32);
+            for (got, want) in y16.to_vec::<f32>()?.iter().zip(y_ref.to_vec::<f32>()?) {
+                assert!((got - want).abs() < 1e-5, "fwd mismatch: {got} vs {want}");
+            }
+            let gr16 = y16.backward_with(&g_up)?;
+            let (ga, gb) = (gr16.get(&a16).unwrap(), gr16.get(&b16).unwrap());
+            assert_eq!((ga.dtype(), gb.dtype()), (DType::F16, DType::F16));
+            let ga_want = gr_ref.get(&a_ref).unwrap().to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+            let gb_want = gr_ref.get(&b_ref).unwrap().to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+            assert_eq!(ga.to_dtype(DType::F32)?.to_vec::<f32>()?, ga_want.to_vec::<f32>()?);
+            assert_eq!(gb.to_dtype(DType::F32)?.to_vec::<f32>()?, gb_want.to_vec::<f32>()?);
+        }
+
+        // Reject F16 x F16 -> F16 on CPU (!computes_f16).
+        let x16 = Tensor::ones([2, 4]).to_dtype(DType::F16)?;
+        let y16 = Tensor::ones([4, 3]).to_dtype(DType::F16)?;
+        assert!(matches!(x16.matmul_scaled_as(&y16, 1.0, DType::F16), Err(Error::DTypeMismatch { .. })));
+
+        // Extreme alpha / upstream F32 gradient scaling:
+        // 1. alpha = 0.0 with g = 100_000.0 (> F16::MAX) must produce exact zeros, never NaN.
+        let x0 = Tensor::full([2, 3], 0.5).to_dtype(DType::F16)?.requires_grad_();
+        let y0 = Tensor::full([3, 2], 0.5).to_dtype(DType::F16)?.requires_grad_();
+        let out0 = x0.matmul_scaled_as(&y0, 0.0, DType::F32)?;
+        let gr0 = out0.backward_with(&Tensor::full([2, 2], 100_000.0))?;
+        assert_eq!(gr0.get(&x0).unwrap().to_dtype(DType::F32)?.to_vec::<f32>()?, vec![0.0; 6]);
+        assert_eq!(gr0.get(&y0).unwrap().to_dtype(DType::F32)?.to_vec::<f32>()?, vec![0.0; 6]);
+
+        // 2. alpha = 0.125 with g = 100_000.0 (> F16::MAX) must not overflow F16 prematurely.
+        //    g * alpha = 12_500.0; each entry of gx = 2 * (12_500 * 0.25) = 6_250.0 (rounds to 6_248.0 in F16).
+        let x_hi = Tensor::full([2, 3], 0.25).to_dtype(DType::F16)?.requires_grad_();
+        let y_hi = Tensor::full([3, 2], 0.25).to_dtype(DType::F16)?.requires_grad_();
+        let out_hi = x_hi.matmul_scaled_as(&y_hi, 0.125, DType::F32)?;
+        let gr_hi = out_hi.backward_with(&Tensor::full([2, 2], 100_000.0))?;
+        let want_hi = half::f16::from_f32(6_250.0).to_f32();
+        assert_eq!(gr_hi.get(&x_hi).unwrap().to_dtype(DType::F32)?.to_vec::<f32>()?, vec![want_hi; 6]);
+        assert_eq!(gr_hi.get(&y_hi).unwrap().to_dtype(DType::F32)?.to_vec::<f32>()?, vec![want_hi; 6]);
+
+        // 3. alpha = 1024.0 with g = 1e-8 (< F16 min subnormal) must not flush to zero prematurely.
+        //    g * alpha = 1.024e-5; each entry of gx = 2 * (1.024e-5 * 1.0) = 2.048e-5.
+        let x_lo = Tensor::full([2, 3], 1.0).to_dtype(DType::F16)?.requires_grad_();
+        let y_lo = Tensor::full([3, 2], 1.0).to_dtype(DType::F16)?.requires_grad_();
+        let out_lo = x_lo.matmul_scaled_as(&y_lo, 1024.0, DType::F32)?;
+        let gr_lo = out_lo.backward_with(&Tensor::full([2, 2], 1e-8))?;
+        for v in gr_lo.get(&x_lo).unwrap().to_dtype(DType::F32)?.to_vec::<f32>()? {
+            assert!((v - 2.048e-5).abs() < 2e-7, "underflowed gx: {v}");
+        }
+        for v in gr_lo.get(&y_lo).unwrap().to_dtype(DType::F32)?.to_vec::<f32>()? {
+            assert!((v - 2.048e-5).abs() < 2e-7, "underflowed gy: {v}");
+        }
         Ok(())
     }
 }

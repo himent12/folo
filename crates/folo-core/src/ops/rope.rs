@@ -242,6 +242,7 @@ impl Tensor {
                 (self.dtype(), cos_h.dtype(), sin_h.dtype(), cos_w.dtype(), sin_w.dtype());
             move |g| {
                 g.check_same_device(&ch_d, OP)?;
+                g.check_float(OP)?;
                 let dx = x_req
                     .then(|| {
                         let r = rope2d_raw(g, &ch_d, &sh_d, &cw_d, &sw_d, true)?;
