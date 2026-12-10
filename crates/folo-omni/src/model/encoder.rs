@@ -64,21 +64,27 @@ impl OmniSppf {
     }
 
     /// Run `cv2(cat[y0, pool(y0), pool^2(y0), pool^3(y0)])`, reading the four pyramid branches in
-    /// place via [`Tensor::conv2d_act_cat`] when supported.
+    /// place via [`Tensor::conv2d_act_cat`] on GPU while preserving bit-exact CPU `grad`/`no_grad`
+    /// parity via explicit concatenation.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let y0 = self.cv1.forward(x)?;
         let y1 = self.pool.forward(&y0)?;
         let y2 = self.pool.forward(&y1)?;
         let y3 = self.pool.forward(&y2)?;
-        let p = self.cv2.conv.config().params();
-        let h = Tensor::conv2d_act_cat(
-            &[&y0, &y1, &y2, &y3],
-            &self.cv2.conv.weight,
-            self.cv2.conv.bias.as_ref(),
-            &p,
-            None,
-        )?;
-        Ok(self.cv2.norm.forward_act(&h, NormAct::Silu)?)
+        if x.device().is_gpu() {
+            let p = self.cv2.conv.config().params();
+            let h = Tensor::conv2d_act_cat(
+                &[&y0, &y1, &y2, &y3],
+                &self.cv2.conv.weight,
+                self.cv2.conv.bias.as_ref(),
+                &p,
+                None,
+            )?;
+            Ok(self.cv2.norm.forward_act(&h, NormAct::Silu)?)
+        } else {
+            let cat = Tensor::cat(&[y0, y1, y2, y3], 1)?;
+            self.cv2.forward(&cat)
+        }
     }
 }
 
@@ -337,6 +343,31 @@ mod tests {
         folo_gpu::init().ok()
     }
 
+    fn assert_bit_identical(got: &Tensor, want: &Tensor, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        let g: Vec<u32> = got
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let w: Vec<u32> = want
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(g, w, "{label}: not bit-identical");
+    }
+
     fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
         assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
         let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
@@ -370,14 +401,15 @@ mod tests {
             let _ng = no_grad();
             (sppf_cpu.forward(&x_cpu).unwrap(), ref_sppf_forward(&sppf_cpu, &x_cpu))
         };
-        assert_close(&y_eval, &y_ref_eval, 1e-5, 1e-5, "sppf cpu no_grad");
+        assert_bit_identical(&y_eval, &y_ref_eval, "sppf cpu no_grad");
 
-        // 2. CPU autograd forward & backward parity.
+        // 2. CPU autograd forward & backward parity (plus bit-exact grad vs no_grad parity).
         let x_grad = x_cpu.detach().requires_grad_();
         let x_ref_grad = x_cpu.detach().requires_grad_();
         let y_tr = sppf_cpu.forward(&x_grad).unwrap();
         let y_ref_tr = ref_sppf_forward(&sppf_cpu, &x_ref_grad);
-        assert_close(&y_tr, &y_ref_tr, 1e-5, 1e-5, "sppf cpu train fwd");
+        assert_bit_identical(&y_tr, &y_eval, "sppf cpu grad vs no_grad");
+        assert_bit_identical(&y_tr, &y_ref_tr, "sppf cpu train fwd");
         let g_tr = y_tr.mul(&w_loss).unwrap().mean_all().unwrap().backward().unwrap();
         let g_ref = y_ref_tr.mul(&w_loss).unwrap().mean_all().unwrap().backward().unwrap();
         assert_close(g_tr.get(&x_grad).unwrap(), g_ref.get(&x_ref_grad).unwrap(), 1e-5, 1e-5, "sppf cpu dx");

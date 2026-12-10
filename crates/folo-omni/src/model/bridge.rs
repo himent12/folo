@@ -389,6 +389,9 @@ mod tests {
             inj_cpu.forward(&ctx_cpu).unwrap()
         };
         assert_eq!((sp_cpu.dtype(), cd_cpu.dtype()), (DType::F32, DType::F32));
+        // CPU autocast must remain F32 because CPU does not compute native F16.
+        let (sp_cpu_ac, cd_cpu_ac) = with_autocast(true, || inj_cpu.forward(&ctx_cpu).unwrap());
+        assert_eq!((sp_cpu_ac.dtype(), cd_cpu_ac.dtype()), (DType::F32, DType::F32));
 
         let ctx_c_tr = ctx_to(&ctx_cpu, Device::Cpu, DType::F32, true);
         let (sp_ct, cd_ct) = inj_cpu.forward(&ctx_c_tr).unwrap();

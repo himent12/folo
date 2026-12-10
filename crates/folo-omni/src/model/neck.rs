@@ -3,7 +3,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor, UnaryOp, is_grad_enabled};
-use folo_nn::{Conv2d, Conv2dConfig, Module, TensorKind, init};
+use folo_nn::{Conv2d, Conv2dConfig, Forward, Module, TensorKind, init};
 use folo_vision::model::v2::space_to_depth_2x2;
 
 use super::bridge::FuturePyramid;
@@ -13,12 +13,18 @@ use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 
 /// Run `SiLU(GroupNorm(conv2d_cat(xs)))`, reading `xs` in place without materialising
-/// `Tensor::cat(xs, 1)` when the backend supports zero-copy pointwise `conv2d_act_cat`.
+/// `Tensor::cat(xs, 1)` on GPU via [`Tensor::conv2d_act_cat`], while using explicit concatenation
+/// on CPU so `grad` and `no_grad` passes stay bit-identical across CPU ISAs.
 #[inline]
 fn conv_gn_silu_cat(layer: &ConvGnSilu, xs: &[&Tensor]) -> Result<Tensor> {
-    let p = layer.conv.config().params();
-    let h = Tensor::conv2d_act_cat(xs, &layer.conv.weight, layer.conv.bias.as_ref(), &p, None)?;
-    Ok(layer.norm.forward_act(&h, NormAct::Silu)?)
+    if xs.first().is_some_and(|x| x.device().is_gpu()) {
+        let p = layer.conv.config().params();
+        let h = Tensor::conv2d_act_cat(xs, &layer.conv.weight, layer.conv.bias.as_ref(), &p, None)?;
+        Ok(layer.norm.forward_act(&h, NormAct::Silu)?)
+    } else {
+        let cat = Tensor::cat(xs, 1)?;
+        layer.forward(&cat)
+    }
 }
 
 /// Multi-scale detection features emitted by [`OmniNeck`] (or fused by [`PredictiveFusionGate`]).
@@ -299,14 +305,19 @@ impl PredictiveFusionLevel {
         let f_c = match_dtype(f, n.dtype())?;
         let diff = f_c.sub(n)?;
         let abs_diff = diff.abs()?;
-        let gate_p = self.gate_conv.config().params();
-        let gate = Tensor::conv2d_act_cat(
-            &[n, &f_c, &abs_diff],
-            &self.gate_conv.weight,
-            self.gate_conv.bias.as_ref(),
-            &gate_p,
-            Some(UnaryOp::Sigmoid),
-        )?;
+        let gate = if n.device().is_gpu() {
+            let gate_p = self.gate_conv.config().params();
+            Tensor::conv2d_act_cat(
+                &[n, &f_c, &abs_diff],
+                &self.gate_conv.weight,
+                self.gate_conv.bias.as_ref(),
+                &gate_p,
+                Some(UnaryOp::Sigmoid),
+            )?
+        } else {
+            let joined = Tensor::cat(&[n, &f_c, &abs_diff], 1)?;
+            self.gate_conv.forward(&joined)?.sigmoid()?
+        };
 
         // Keep `n + gamma * gate * diff` in F32 under AMP autocast (or mixed dtype) so
         // `sum_to([1, C, 1, 1])` gradients on `gamma` never overflow `F16` under
@@ -398,6 +409,31 @@ mod tests {
             return None;
         }
         folo_gpu::init().ok()
+    }
+
+    fn assert_bit_identical(got: &Tensor, want: &Tensor, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        let g: Vec<u32> = got
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let w: Vec<u32> = want
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(g, w, "{label}: not bit-identical");
     }
 
     fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
@@ -498,17 +534,20 @@ mod tests {
             let p = neck_cpu.forward_pair_last_with_prev_n3(&pyr_cpu, 1).unwrap();
             (o, r, p)
         };
-        assert_close(&out_ev.n3, &ref_ev.n3, 1e-5, 1e-5, "neck cpu no_grad n3");
-        assert_close(&out_ev.n4, &ref_ev.n4, 1e-5, 1e-5, "neck cpu no_grad n4");
-        assert_close(&out_ev.n5, &ref_ev.n5, 1e-5, 1e-5, "neck cpu no_grad n5");
+        assert_bit_identical(&out_ev.n3, &ref_ev.n3, "neck cpu no_grad n3");
+        assert_bit_identical(&out_ev.n4, &ref_ev.n4, "neck cpu no_grad n4");
+        assert_bit_identical(&out_ev.n5, &ref_ev.n5, "neck cpu no_grad n5");
         assert_close(&pair_out.0.n4, &ref_ev.n4.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "neck pair n4");
         assert_close(&pair_out.0.n5, &ref_ev.n5.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "neck pair n5");
 
-        // 2. CPU autograd forward & backward parity.
+        // 2. CPU autograd forward & backward parity (plus bit-exact grad vs no_grad parity).
         let p_tr = pyr_to(&pyr_cpu, Device::Cpu, DType::F32, true);
         let p_rf = pyr_to(&pyr_cpu, Device::Cpu, DType::F32, true);
         let o_tr = neck_cpu.forward(&p_tr).unwrap();
         let o_rf = ref_neck_forward(&neck_cpu, &p_rf);
+        assert_bit_identical(&o_tr.n3, &out_ev.n3, "neck cpu grad vs no_grad n3");
+        assert_bit_identical(&o_tr.n4, &out_ev.n4, "neck cpu grad vs no_grad n4");
+        assert_bit_identical(&o_tr.n5, &out_ev.n5, "neck cpu grad vs no_grad n5");
         let loss_of = |o: &OmniNeckFeatures, w3: &Tensor, w4: &Tensor, w5: &Tensor| {
             o.n3.to_dtype(DType::F32)
                 .unwrap()
@@ -624,18 +663,19 @@ mod tests {
         let f5 = Tensor::randn([2, 24, 2, 2], 0.0, 0.8, &mut rng);
         let w3 = Tensor::randn([2, 16, 8, 8], 0.0, 0.3, &mut rng);
 
-        // 1. CPU no_grad & autograd parity against explicit cat + sigmoid reference.
+        // 1. CPU no_grad & autograd bit-exact parity against explicit cat + sigmoid reference.
         let (ev_got, ev_ref) = {
             let _ng = no_grad();
             (gate_cpu.p3.forward(&n3, &f3).unwrap(), ref_fusion_level(&gate_cpu.p3, &n3, &f3))
         };
-        assert_close(&ev_got, &ev_ref, 1e-5, 1e-5, "fusion cpu no_grad p3");
+        assert_bit_identical(&ev_got, &ev_ref, "fusion cpu no_grad p3");
 
         let (n3_t, f3_t) = (n3.detach().requires_grad_(), f3.detach().requires_grad_());
         let (n3_r, f3_r) = (n3.detach().requires_grad_(), f3.detach().requires_grad_());
         let y_t = gate_cpu.p3.forward(&n3_t, &f3_t).unwrap();
         let y_r = ref_fusion_level(&gate_cpu.p3, &n3_r, &f3_r);
-        assert_close(&y_t, &y_r, 1e-5, 1e-5, "fusion cpu train p3");
+        assert_bit_identical(&y_t, &ev_got, "fusion cpu grad vs no_grad p3");
+        assert_bit_identical(&y_t, &y_r, "fusion cpu train p3");
         let g_t = y_t.mul(&w3).unwrap().mean_all().unwrap().backward().unwrap();
         let g_r = y_r.mul(&w3).unwrap().mean_all().unwrap().backward().unwrap();
         assert_close(g_t.get(&n3_t).unwrap(), g_r.get(&n3_r).unwrap(), 1e-5, 1e-5, "fusion cpu dn3");
