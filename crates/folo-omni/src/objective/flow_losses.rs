@@ -166,11 +166,11 @@ pub fn scale_grad(x: &Tensor, alpha: f32) -> Result<Tensor> {
             "scale_grad: alpha must be finite and in [0.0, 1.0], got {alpha}"
         )));
     }
-    if alpha == 1.0 || !x.requires_grad() || !folo_core::is_grad_enabled() {
-        return Ok(x.clone());
-    }
-    if alpha == 0.0 {
+    if alpha == 0.0 || !folo_core::is_grad_enabled() {
         return Ok(x.detach());
+    }
+    if alpha == 1.0 || !x.requires_grad() {
+        return Ok(x.clone());
     }
     let detached = x.detach();
     Ok(detached.add(&x.sub(&detached)?.mul_scalar(alpha)?)?)
@@ -185,11 +185,11 @@ pub fn scale_perception_ctx_grad(ctx: &OmniPerceptionContext, alpha: f32) -> Res
             "scale_perception_ctx_grad: alpha must be finite and in [0.0, 1.0], got {alpha}"
         )));
     }
+    if alpha == 0.0 || !folo_core::is_grad_enabled() {
+        return Ok(detach_perception_ctx(ctx));
+    }
     if alpha == 1.0 {
         return Ok(ctx.clone());
-    }
-    if alpha == 0.0 {
-        return Ok(detach_perception_ctx(ctx));
     }
     Ok(OmniPerceptionContext {
         n3: scale_grad(&ctx.n3, alpha)?,
@@ -236,9 +236,10 @@ pub(super) fn straight_flow_t_hi(t: f32) -> f32 {
 }
 
 /// Evaluate the detached higher-time Straight-Flow endpoint target
-/// `x1_ref = x_{t_hi} + (1 - t_hi) * v_teacher(x_{t_hi}, t_hi)` along the SAME `(z0, x1)`
+/// `x1_ref = x_{t_hi} + max(1 - t_hi, 0.05) * v_teacher(x_{t_hi}, t_hi)` along the SAME `(z0, x1)`
 /// interpolant ray on the leading `[0..k]` rows (`t_hi = min(t + 0.25, 0.5 + 0.5 * t)`, clamped
-/// to `[0.25, 0.99]`), with ZERO gradient flow into `teacher`.
+/// to `[0.25, 0.99]`), inverting `OmniDynamicsCore::decode_velocity`'s `0.05` denominator floor for
+/// `t_hi > 0.95` with ZERO gradient flow into `teacher`.
 ///
 /// When `teacher.config().object_prior` is enabled:
 /// - if `cached_ctx` is `Some` (self-distillation with O2M student context), reuses detached
@@ -303,7 +304,8 @@ pub(super) fn compute_straight_flow_reference(
 
     with_autocast(false, || -> Result<Tensor> {
         let v_ref_f32 = match_dtype(&pred_ref.velocity, DType::F32)?;
-        let x1_ref = x_t_hi.add(&one_minus_t_hi.mul(&v_ref_f32)?)?;
+        let v_denom = one_minus_t_hi.maximum_scalar(0.05)?;
+        let x1_ref = x_t_hi.add(&v_denom.mul(&v_ref_f32)?)?;
         Ok(if latent_space { x1_ref } else { x1_ref.clamp(-1.0, 1.0)? }.detach())
     })
 }

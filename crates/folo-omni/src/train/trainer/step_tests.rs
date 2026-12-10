@@ -257,6 +257,8 @@ fn verify_fused_window_no_aux_gpu_amp_overflow(device: Device, amp: bool, grad_c
         )
         .unwrap();
     assert!(!applied, "grad_clip={grad_clip}: fused GPU path must skip step on gradient overflow");
+    assert_eq!(win_finite_samples, 1);
+    assert!(pending.is_empty());
     assert_eq!(trainer.step_count(), 0, "grad_clip={grad_clip}: step_count must stay 0 on overflow");
     assert!(
         !trainer.acc.has_grads(),

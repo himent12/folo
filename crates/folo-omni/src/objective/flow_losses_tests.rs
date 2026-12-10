@@ -7,13 +7,13 @@ use folo_vision::model::HeadMode;
 use folo_world::WorldActionConfig;
 
 use super::flow_losses::{
-    compute_straight_flow_reference, laplacian_pyramid_flow_loss, scale_grad, self_perceptual_feature_loss,
-    straight_flow_loss, straight_flow_t_hi,
+    compute_straight_flow_reference, laplacian_pyramid_flow_loss, scale_grad, scale_perception_ctx_grad,
+    self_perceptual_feature_loss, straight_flow_loss, straight_flow_t_hi,
 };
 use super::temporal::extract_perception_and_optional_head;
 use super::{OmniObjective, OmniObjectiveConfig};
 use crate::config::{OmniModelConfig, OmniScale};
-use crate::model::FoloOmniModel;
+use crate::model::{FoloOmniModel, OmniPerceptionContext};
 
 #[test]
 fn self_perceptual_feature_loss_grad_check_identity_and_zero_safety() {
@@ -137,14 +137,43 @@ fn laplacian_pyramid_and_straight_flow_and_scale_grad_unit_grad_checks() {
         }
     }
 
-    // Inside no_grad(), scale_grad short-circuits immediately with bit-identical output.
+    // Inside no_grad(), scale_grad and scale_perception_ctx_grad short-circuit immediately with
+    // bit-identical detached output regardless of alpha.
     let leaf_ng = x.detach().requires_grad_();
-    let y_ng = {
-        let _ng = no_grad();
-        scale_grad(&leaf_ng, 0.25).unwrap()
+    let ctx_ng = OmniPerceptionContext {
+        n3: leaf_ng.clone(),
+        n4: leaf_ng.clone(),
+        n5: leaf_ng.clone(),
+        s3: leaf_ng.clone(),
+        s4: leaf_ng.clone(),
+        s5: leaf_ng.clone(),
+        delta_n3: leaf_ng.clone(),
+        scene_vec: leaf_ng.clone(),
     };
-    let y_ng_bits: Vec<u32> = y_ng.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-    assert_eq!(x_bits, y_ng_bits);
+    for alpha in [0.0f32, 0.25, 1.0] {
+        let (y_ng, pctx_ng) = {
+            let _ng = no_grad();
+            (scale_grad(&leaf_ng, alpha).unwrap(), scale_perception_ctx_grad(&ctx_ng, alpha).unwrap())
+        };
+        assert!(!y_ng.requires_grad(), "alpha={alpha}: scale_grad inside no_grad() must detach");
+        let y_ng_bits: Vec<u32> = y_ng.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        assert_eq!(x_bits, y_ng_bits, "alpha={alpha}: no_grad forward must be bit-identical");
+        for t in [
+            &pctx_ng.n3,
+            &pctx_ng.n4,
+            &pctx_ng.n5,
+            &pctx_ng.s3,
+            &pctx_ng.s4,
+            &pctx_ng.s5,
+            &pctx_ng.delta_n3,
+            &pctx_ng.scene_vec,
+        ] {
+            assert!(
+                !t.requires_grad(),
+                "alpha={alpha}: scale_perception_ctx_grad inside no_grad() must detach"
+            );
+        }
+    }
 }
 
 #[test]
@@ -174,8 +203,9 @@ fn straight_flow_t_hi_ordering_and_positive_chord_supervision() {
 
     // 2. End-to-end `compute_straight_flow_reference`:
     //    (a) With an oracle anchor (`c_last = x1 = +0.5`, `z0 = -0.5`, zero-init `out_conv`),
-    //        every row t in [0.0, 0.50, 0.90, 0.95] yields strictly positive chord supervision
-    //        `(x1_ref - x_t) / (1 - t) > 0` (never negated velocity!).
+    //        every row t in [0.0, 0.50, 0.90, 0.95] hits the exact fixed-point velocity
+    //        `(x1_ref - x_t) / (1 - t) == 1.0` (inverting `decode_velocity`'s `0.05` floor at
+    //        `t_hi = 0.975` as well as never negating velocity supervision).
     //    (b) With perturbed dynamics weights, `compute_straight_flow_reference` matches a
     //        direct teacher forward evaluated at exact `t_hi = [0.25, 0.75, 0.95, 0.975]`
     //        and strictly differs from the old buggy `t_hi = 0.90` clamp at `t = 0.95`.
@@ -220,8 +250,8 @@ fn straight_flow_t_hi_ordering_and_positive_chord_supervision() {
         for &val in &oracle_vals[bi * stride..(bi + 1) * stride] {
             let implied_v = (val - x_t) / (1.0 - t);
             assert!(
-                implied_v > 0.5,
-                "row {bi} (t={t}): expected strictly positive chord velocity, got {implied_v}"
+                (implied_v - 1.0).abs() < 1e-5,
+                "row {bi} (t={t}): expected exact oracle fixed-point velocity 1.0, got {implied_v}"
             );
         }
     }
@@ -253,7 +283,8 @@ fn straight_flow_t_hi_ordering_and_positive_chord_supervision() {
         let x_hi = om.mul(&z0).unwrap().add(&t4.mul(&x1).unwrap()).unwrap();
         let v =
             model.predict_velocity_omni(&x_hi, &ctx, &td, &tau, &act, None, None, false).unwrap().velocity;
-        x_hi.add(&om.mul(&v).unwrap()).unwrap().clamp(-1.0, 1.0).unwrap().to_vec::<f32>().unwrap()
+        let v_denom = om.maximum_scalar(0.05).unwrap();
+        x_hi.add(&v_denom.mul(&v).unwrap()).unwrap().clamp(-1.0, 1.0).unwrap().to_vec::<f32>().unwrap()
     };
     let got = x1_ref.to_vec::<f32>().unwrap();
     let want = eval_at_t(&[0.25, 0.75, 0.95, 0.975]);
