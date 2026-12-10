@@ -19,6 +19,7 @@
 //!    critic inference on held-out PoE2 clips to feed `scripts/render_poe2_hud.py`.
 
 mod eval;
+mod live;
 mod pack;
 mod sim;
 mod sim_eval;
@@ -629,6 +630,7 @@ fn print_usage() {
          \x20 eval         Evaluate on unseen PoE2 clips (forecasting, occlusion, ACS, RL+MPC)\n\
          \x20 sim-eval     Closed-loop PoE2 Boss Arena Simulator head-to-head RL/MPC stress-test\n\
          \x20 video-infer  Run live 4 Hz TemporalDetect + 8-branch BatchedRollout HUD inference\n\
+         \x20 live         Run real-time read-only Co-Pilot RPC engine (--stdin-frames / --benchmark-ticks)\n\
          \n\
          Common options:\n\
          \x20 --work-dir <DIR>         Working directory outside git (default: work-omni-poe2)\n\
@@ -656,6 +658,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("eval") => eval::run_eval(&args[1..]),
         Some("sim-eval") => sim_eval::run_sim_eval(&args[1..]),
         Some("video-infer") => video_infer::run_video_infer(&args[1..]),
+        Some("live") => live::run_live(&args[1..]),
         Some(other) => {
             print_usage();
             Err(format!("unknown subcommand `{other}`").into())
