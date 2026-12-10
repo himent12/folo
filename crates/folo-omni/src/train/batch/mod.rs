@@ -5,7 +5,7 @@
 mod bptt;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::{FrameBox, SequenceBatch};
 use folo_world::WorldActionConfig;
 
@@ -14,6 +14,33 @@ use crate::error::{OmniError, Result};
 use crate::model::{FoloOmniModel, OmniVelocityOpts};
 
 pub(super) use bptt::{OmniBpttOptions, compute_omni_bptt_microbatch};
+
+/// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[-1.0, 1.0]` (`v * (2.0 / 255.0) - 1.0`),
+/// matching `folo_data::world::FrameNormalize::NegOneToOne` bit-for-bit.
+pub(super) const U8_TO_NEG_ONE_LUT: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = i as f32 * (2.0 / 255.0) - 1.0;
+        i += 1;
+    }
+    t[255] = 1.0;
+    t
+};
+
+/// Convert packed planar `u8` pixels (`0..=255`) into a `[-1.0, 1.0]` `F32` tensor on `device`,
+/// uploading raw `u8` bytes over PCIe and converting on GPU via `u8_to_float_scale` when on GPU.
+fn u8_pixels_to_neg_one_tensor(pixels_u8: Vec<u8>, shape: [usize; 4], device: Device) -> Result<Tensor> {
+    if device.is_cpu() {
+        let scaled: Vec<f32> = pixels_u8.into_iter().map(|v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
+        return Ok(Tensor::from_vec(scaled, shape)?);
+    }
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Tensor> {
+        let u8_dev = Tensor::from_vec(pixels_u8, shape)?.to_device(device)?;
+        Ok(u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)?)
+    })
+}
 
 /// Unpacked `(x1, context, action, reward, done, cur_boxes, next_boxes)` for one training step.
 pub(super) struct UnpackedOmniStep {
@@ -171,14 +198,38 @@ pub(super) fn unpack_omni_batch(
             batch.shape
         )));
     }
-    if batch.frames.is_empty() {
-        return Err(OmniError::Invalid("OmniTrainer requires float frames (`u8_frames = false`)".into()));
+    let use_u8 = batch.frames.is_empty() && !batch.frames_u8.is_empty();
+    if batch.frames.is_empty() && batch.frames_u8.is_empty() {
+        return Err(OmniError::Invalid("OmniTrainer requires non-empty float or u8 sequence frames".into()));
+    }
+    if use_u8 && (cfg.latent_space || c_z != 3) {
+        return Err(OmniError::Invalid(format!(
+            "OmniTrainer u8_frames requires pixel-space 3-channel RGB batches (got latent_space={}, latent_channels={c_z})",
+            cfg.latent_space
+        )));
     }
 
     let offset = prefix_offset;
     let steps = t - 1;
-    let frame_elems = c_z * h * w;
-    let ctx_elems = l * frame_elems;
+    let frame_elems = c_z
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(w))
+        .ok_or_else(|| OmniError::Invalid("SequenceBatch frame size overflow".into()))?;
+    let ctx_elems = l
+        .checked_mul(frame_elems)
+        .ok_or_else(|| OmniError::Invalid("SequenceBatch context size overflow".into()))?;
+    let expected_total = b
+        .checked_mul(t)
+        .and_then(|v| v.checked_mul(frame_elems))
+        .ok_or_else(|| OmniError::Invalid("SequenceBatch total frame count overflow".into()))?;
+    let actual_total = if use_u8 { batch.frames_u8.len() } else { batch.frames.len() };
+    if actual_total != expected_total {
+        return Err(OmniError::Invalid(format!(
+            "SequenceBatch has {actual_total} {}, expected {expected_total} for shape {:?}",
+            if use_u8 { "u8 pixels" } else { "floats" },
+            batch.shape
+        )));
+    }
     let act_step = offset + l - 1;
 
     let sf_steps = if want_sf { offset.min(l) } else { 0 };
@@ -189,17 +240,66 @@ pub(super) fn unpack_omni_batch(
         vec![0usize; b]
     };
 
-    let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
-    let mut x1_buf = Vec::with_capacity(b * frame_elems);
-    for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
-        let base = bi * t * frame_elems + offset * frame_elems;
-        push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
-        let x1_off = base + ctx_elems;
-        x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
-    }
-
-    let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
-    let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
+    let (ctx, x1) = if use_u8 {
+        if device.is_cpu() {
+            let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
+            let mut x1_buf = Vec::with_capacity(b * frame_elems);
+            for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
+                let base = bi * t * frame_elems + offset * frame_elems;
+                push_context_frames_u8_to_f32(
+                    &batch.frames_u8,
+                    base,
+                    ep_start,
+                    frame_elems,
+                    ctx_elems,
+                    &mut ctx_buf,
+                );
+                let x1_off = base + ctx_elems;
+                x1_buf.extend(
+                    batch.frames_u8[x1_off..x1_off + frame_elems]
+                        .iter()
+                        .map(|&v| U8_TO_NEG_ONE_LUT[v as usize]),
+                );
+            }
+            (Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?, Tensor::from_vec(x1_buf, [b, c_z, h, w])?)
+        } else {
+            let n_ctx = b * ctx_elems;
+            let n_x1 = b * frame_elems;
+            let mut packed_u8 = Vec::with_capacity(n_ctx + n_x1);
+            for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
+                let base = bi * t * frame_elems + offset * frame_elems;
+                push_context_frames(&batch.frames_u8, base, ep_start, frame_elems, ctx_elems, &mut packed_u8);
+            }
+            for bi in 0..b {
+                let x1_off = bi * t * frame_elems + (offset + l) * frame_elems;
+                packed_u8.extend_from_slice(&batch.frames_u8[x1_off..x1_off + frame_elems]);
+            }
+            let _ng = no_grad();
+            with_autocast(false, || -> Result<(Tensor, Tensor)> {
+                let u8_dev = Tensor::from_vec(packed_u8, [n_ctx + n_x1])?.to_device(device)?;
+                let f32_dev = u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)?;
+                let ctx = f32_dev.narrow(0, 0, n_ctx)?.reshape([b, c_z * l, h, w])?;
+                let x1 = f32_dev.narrow(0, n_ctx, n_x1)?.reshape([b, c_z, h, w])?;
+                Ok((ctx, x1))
+            })?
+        }
+    } else {
+        let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
+        let mut x1_buf = Vec::with_capacity(b * frame_elems);
+        for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
+            let base = bi * t * frame_elems + offset * frame_elems;
+            push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
+            let x1_off = base + ctx_elems;
+            x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
+        }
+        let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
+        let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
+        if !device.is_cpu() {
+            ctx = ctx.to_device(device)?;
+            x1 = x1.to_device(device)?;
+        }
+        (ctx, x1)
+    };
     let mut act = pack_action_window(batch, &cfg.action, b, l, steps, offset, &target_ep_starts, true)?;
     let (cur_boxes, next_boxes) = extract_step_boxes(batch, b, l, offset, use_boxes)?;
 
@@ -253,15 +353,32 @@ pub(super) fn unpack_omni_batch(
             } else {
                 vec![0usize; b]
             };
-            let mut init_buf = Vec::with_capacity(b * ctx_elems);
-            for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
-                let base = bi * t * frame_elems + start_off * frame_elems;
-                push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut init_buf);
-            }
-            let mut init_ctx = Tensor::from_vec(init_buf, [b, c_z * l, h, w])?;
-            if !device.is_cpu() {
-                init_ctx = init_ctx.to_device(device)?;
-            }
+            let init_ctx = if use_u8 {
+                let mut init_buf = Vec::with_capacity(b * ctx_elems);
+                for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
+                    let base = bi * t * frame_elems + start_off * frame_elems;
+                    push_context_frames(
+                        &batch.frames_u8,
+                        base,
+                        ep_start,
+                        frame_elems,
+                        ctx_elems,
+                        &mut init_buf,
+                    );
+                }
+                u8_pixels_to_neg_one_tensor(init_buf, [b, c_z * l, h, w], device)?
+            } else {
+                let mut init_buf = Vec::with_capacity(b * ctx_elems);
+                for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
+                    let base = bi * t * frame_elems + start_off * frame_elems;
+                    push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut init_buf);
+                }
+                let mut init_ctx = Tensor::from_vec(init_buf, [b, c_z * l, h, w])?;
+                if !device.is_cpu() {
+                    init_ctx = init_ctx.to_device(device)?;
+                }
+                init_ctx
+            };
             let mut actions = Vec::with_capacity(sf_steps);
             for k in 0..sf_steps {
                 let step_ep_starts = if isolate_boundaries {
@@ -293,8 +410,6 @@ pub(super) fn unpack_omni_batch(
     };
 
     if !device.is_cpu() {
-        ctx = ctx.to_device(device)?;
-        x1 = x1.to_device(device)?;
         act = act.to_device(device)?;
         rew = rew.map(|t| t.to_device(device)).transpose()?;
         done = done.map(|t| t.to_device(device)).transpose()?;
@@ -497,13 +612,13 @@ pub(super) fn interior_ep_start_slots(
     ep_starts
 }
 
-pub(super) fn push_context_frames(
-    frames: &[f32],
+pub(super) fn push_context_frames<T: Copy>(
+    frames: &[T],
     base: usize,
     ep_start: usize,
     frame_elems: usize,
     ctx_elems: usize,
-    dst: &mut Vec<f32>,
+    dst: &mut Vec<T>,
 ) {
     if ep_start == 0 {
         dst.extend_from_slice(&frames[base..base + ctx_elems]);
@@ -514,6 +629,26 @@ pub(super) fn push_context_frames(
             dst.extend_from_slice(first_frame);
         }
         dst.extend_from_slice(&frames[first_off..base + ctx_elems]);
+    }
+}
+
+fn push_context_frames_u8_to_f32(
+    frames_u8: &[u8],
+    base: usize,
+    ep_start: usize,
+    frame_elems: usize,
+    ctx_elems: usize,
+    dst: &mut Vec<f32>,
+) {
+    if ep_start == 0 {
+        dst.extend(frames_u8[base..base + ctx_elems].iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]));
+    } else {
+        let first_off = base + ep_start * frame_elems;
+        let first_frame = &frames_u8[first_off..first_off + frame_elems];
+        for _ in 0..ep_start {
+            dst.extend(first_frame.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]));
+        }
+        dst.extend(frames_u8[first_off..base + ctx_elems].iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]));
     }
 }
 

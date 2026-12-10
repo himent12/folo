@@ -15,13 +15,181 @@
 //! - [`jepa_future_feat_loss`]: calibrated V-JEPA Pseudo-Huber + cosine feature alignment,
 //! - [`compute_omni_shortcut_predictions`]: two-half-step shortcut self-consistency distillation.
 
+use std::cell::RefCell;
+
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Device, Tensor, TensorId, autocast_dtype, no_grad, with_autocast};
+use folo_nn::Module;
+use folo_vision::model::HeadMode;
 
 use super::loss_helpers::{match_dtype, to_device_f32};
 use super::temporal::detach_perception_ctx;
+use crate::engine::helpers::object_prior_weights_sig;
 use crate::error::{OmniError, Result};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TeacherCtxKey {
+    teacher_ptr: usize,
+    weights_sig: u64,
+    head_mode: HeadMode,
+    is_training: bool,
+    autocast: Option<DType>,
+    ctx_id: TensorId,
+    ctx_version: u64,
+    ctx_shape: [usize; 4],
+}
+
+struct CachedTeacherCtx {
+    key: TeacherCtxKey,
+    rows: usize,
+    ctx: OmniPerceptionContext,
+}
+
+struct TeacherCtxCacheState {
+    active_depth: usize,
+    entry: Option<CachedTeacherCtx>,
+}
+
+thread_local! {
+    static TEACHER_CTX_CACHE: RefCell<TeacherCtxCacheState> = const {
+        RefCell::new(TeacherCtxCacheState { active_depth: 0, entry: None })
+    };
+}
+
+/// Scoped RAII guard enabling per-step deduplication of detached teacher
+/// [`OmniPerceptionContext`] between shortcut consistency ([`compute_omni_shortcut_predictions`])
+/// and two-point Straight-Flow ([`compute_straight_flow_reference`]) on the same
+/// `(teacher, ctx_noisy)`.
+///
+/// Clears any cached tensors immediately when the outermost guard drops so zero GPU buffers are
+/// retained across `backward()` or across training steps.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct TeacherPerceptionCacheGuard;
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl TeacherPerceptionCacheGuard {
+    pub(crate) fn enter() -> Self {
+        TEACHER_CTX_CACHE.with(|cell| {
+            cell.borrow_mut().active_depth += 1;
+        });
+        Self
+    }
+}
+
+impl Drop for TeacherPerceptionCacheGuard {
+    fn drop(&mut self) {
+        let _ = TEACHER_CTX_CACHE.try_with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.active_depth = st.active_depth.saturating_sub(1);
+            if st.active_depth == 0 {
+                st.entry = None;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn teacher_ctx_cache_debug_state() -> (usize, bool) {
+    TEACHER_CTX_CACHE.with(|cell| {
+        let st = cell.borrow();
+        (st.active_depth, st.entry.is_some())
+    })
+}
+
+fn teacher_ctx_key(teacher: &FoloOmniModel, ctx_noisy: &Tensor) -> Option<TeacherCtxKey> {
+    let (b, c, h, w) = ctx_noisy.dims4().ok()?;
+    Some(TeacherCtxKey {
+        teacher_ptr: std::ptr::from_ref(teacher) as usize,
+        weights_sig: object_prior_weights_sig(teacher),
+        head_mode: teacher.detect_head.head_mode(),
+        is_training: teacher.is_training(),
+        autocast: autocast_dtype(),
+        ctx_id: ctx_noisy.id(),
+        ctx_version: ctx_noisy.storage_version(),
+        ctx_shape: [b, c, h, w],
+    })
+}
+
+fn store_cached_teacher_ctx(
+    teacher: &FoloOmniModel,
+    ctx_noisy: &Tensor,
+    rows: usize,
+    ctx: &OmniPerceptionContext,
+) {
+    let active = TEACHER_CTX_CACHE.with(|cell| cell.borrow().active_depth > 0);
+    if !active {
+        return;
+    }
+    let Some(key) = teacher_ctx_key(teacher, ctx_noisy) else {
+        return;
+    };
+    TEACHER_CTX_CACHE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.active_depth > 0 {
+            st.entry = Some(CachedTeacherCtx { key, rows, ctx: detach_perception_ctx(ctx) });
+        }
+    });
+}
+
+fn concat_perception_ctx(
+    a: &OmniPerceptionContext,
+    b: &OmniPerceptionContext,
+) -> Result<OmniPerceptionContext> {
+    let join = |x: &Tensor, y: &Tensor| -> Result<Tensor> {
+        let y_c = match_dtype(y, x.dtype())?;
+        Ok(Tensor::cat(&[x.clone(), y_c], 0)?)
+    };
+    Ok(OmniPerceptionContext {
+        n3: join(&a.n3, &b.n3)?,
+        n4: join(&a.n4, &b.n4)?,
+        n5: join(&a.n5, &b.n5)?,
+        s3: join(&a.s3, &b.s3)?,
+        s4: join(&a.s4, &b.s4)?,
+        s5: join(&a.s5, &b.s5)?,
+        delta_n3: join(&a.delta_n3, &b.delta_n3)?,
+        scene_vec: join(&a.scene_vec, &b.scene_vec)?,
+    })
+}
+
+fn take_cached_teacher_ctx(
+    teacher: &FoloOmniModel,
+    ctx_noisy: &Tensor,
+    want_rows: usize,
+) -> Result<Option<OmniPerceptionContext>> {
+    let cached = TEACHER_CTX_CACHE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.active_depth == 0 {
+            return None;
+        }
+        st.entry.take()
+    });
+    let Some(entry) = cached else {
+        return Ok(None);
+    };
+    let Some(key) = teacher_ctx_key(teacher, ctx_noisy) else {
+        return Ok(None);
+    };
+    if entry.key != key {
+        return Ok(None);
+    }
+    if entry.rows == want_rows {
+        return Ok(Some(entry.ctx));
+    }
+    // `FoloOmniModel` uses GroupNorm (batch-size independent), but defensively require `.eval()`
+    // mode (e.g. frozen `ModelEma`) before slicing/extending cached rows in case any layer has
+    // training-mode-dependent behavior.
+    if teacher.is_training() {
+        return Ok(None);
+    }
+    if entry.rows > want_rows {
+        return Ok(Some(slice_perception_ctx(&entry.ctx, want_rows, entry.rows)?));
+    }
+    let tail_rows = want_rows - entry.rows;
+    let ctx_tail = ctx_noisy.detach().narrow(0, entry.rows, tail_rows)?.contiguous()?;
+    let tail_ctx = teacher.extract_perception_context(&ctx_tail)?;
+    Ok(Some(concat_perception_ctx(&entry.ctx, &tail_ctx)?))
+}
 
 /// Object-weighted zero-anchored smooth Charbonnier L1 loss:
 /// `mean(W * (sqrt(err^2 + 1e-4) - 1e-2))`.
@@ -278,6 +446,8 @@ pub(super) fn compute_straight_flow_reference(
     } else if let Some(c) = cached_ctx {
         let det = detach_perception_ctx(c);
         Some(slice_perception_ctx(&det, k, batch)?)
+    } else if let Some(reused) = take_cached_teacher_ctx(teacher, ctx_noisy, k)? {
+        Some(reused)
     } else {
         Some(teacher.extract_perception_context(&ctx_sub)?)
     };
@@ -415,6 +585,7 @@ pub(super) fn compute_omni_shortcut_predictions(
     student: &FoloOmniModel,
     teacher: &FoloOmniModel,
     cached_student_ctx: Option<&OmniPerceptionContext>,
+    saliency_is_o2m: bool,
     x1_f32: &Tensor,
     z0: &Tensor,
     ctx_noisy: &Tensor,
@@ -454,21 +625,33 @@ pub(super) fn compute_omni_shortcut_predictions(
     let v_target = {
         let _ng = no_grad();
         let mem_sc_det = memory.map(|m| slice_b(&m.detach())).transpose()?;
-        let teacher_ctx = if teacher.config().object_prior {
-            Some(teacher.extract_perception_context(&ctx_sc)?)
-        } else {
+        let teacher_ctx = if !teacher.config().object_prior {
             None
+        } else if std::ptr::eq(teacher, student)
+            && saliency_is_o2m
+            && let Some(c) = cached_student_ctx
+        {
+            let det = detach_perception_ctx(c);
+            Some(slice_perception_ctx(&det, k, batch)?)
+        } else {
+            let ctx = teacher.extract_perception_context(&ctx_sc)?;
+            store_cached_teacher_ctx(teacher, ctx_noisy, k, &ctx);
+            Some(ctx)
         };
-        let no_aux = OmniVelocityOpts { emit_future: false, compute_reward_done: false };
-        let out1 = teacher.predict_velocity_omni_opts(
+        // Prepare ObjectPrior ONCE and reuse it across both half-step teacher evaluations.
+        let prepared_prior =
+            teacher_ctx.as_ref().map(|c| teacher.prepare_object_prior(c, false)).transpose()?.flatten();
+        drop(teacher_ctx);
+        let out1 = teacher.predict_velocity_omni_prepared(
             &x_t_sc,
             &ctx_sc,
             &t_sc,
             &tau_sc,
             &act_sc,
             mem_sc_det.as_ref(),
-            teacher_ctx.as_ref(),
-            no_aux,
+            prepared_prior.as_ref(),
+            false,
+            false,
         )?;
         let (v1_f32, x_mid, t_mid) = with_autocast(false, || -> Result<(Tensor, Tensor, Tensor)> {
             let v1 = match_dtype(&out1.velocity, DType::F32)?;
@@ -476,15 +659,16 @@ pub(super) fn compute_omni_shortcut_predictions(
             let t_mid = t_sc.add_scalar(dt)?;
             Ok((v1, x_mid, t_mid))
         })?;
-        let out2 = teacher.predict_velocity_omni_opts(
+        let out2 = teacher.predict_velocity_omni_prepared(
             &x_mid,
             &ctx_sc,
             &t_mid,
             &tau_sc,
             &act_sc,
             mem_sc_det.as_ref(),
-            teacher_ctx.as_ref(),
-            no_aux,
+            prepared_prior.as_ref(),
+            false,
+            false,
         )?;
         with_autocast(false, || -> Result<Tensor> {
             let v2 = match_dtype(&out2.velocity, DType::F32)?;

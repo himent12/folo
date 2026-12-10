@@ -7,8 +7,9 @@ use folo_vision::model::HeadMode;
 use folo_world::WorldActionConfig;
 
 use super::flow_losses::{
-    compute_straight_flow_reference, laplacian_pyramid_flow_loss, scale_grad, scale_perception_ctx_grad,
-    self_perceptual_feature_loss, straight_flow_loss, straight_flow_t_hi,
+    TeacherPerceptionCacheGuard, compute_straight_flow_reference, laplacian_pyramid_flow_loss, scale_grad,
+    scale_perception_ctx_grad, self_perceptual_feature_loss, straight_flow_loss, straight_flow_t_hi,
+    teacher_ctx_cache_debug_state,
 };
 use super::temporal::extract_perception_and_optional_head;
 use super::{OmniObjective, OmniObjectiveConfig};
@@ -519,4 +520,294 @@ fn straight_flow_teacher_uses_own_perception_ctx_and_eval_o2o_safety() {
         )
         .unwrap();
     assert!(ol_np.is_finite() && ol_np.straightness > 0.0);
+}
+
+fn make_cache_test_model(seed: u64, o2o_head: bool) -> FoloOmniModel {
+    let cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        3,
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_object_prior(true)
+    .with_predictive_fusion(true)
+    .with_o2o_head(o2o_head);
+    let model = FoloOmniModel::new(cfg, &mut Rng::seed(seed)).unwrap();
+    let mut rng = Rng::seed(seed ^ 0x1357);
+    let _ng = no_grad();
+    for (name, p) in model.named_parameters() {
+        if name.contains("spatial_proj.")
+            || name.contains("cond_fc2.")
+            || name.contains("out_conv.")
+            || name.contains("film.proj.")
+            || name.contains("fuse_out.")
+            || name.ends_with(".gamma")
+            || (o2o_head && name.contains("detect_head.o2o."))
+        {
+            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
+        }
+    }
+    model
+}
+
+fn assert_grads_match(model: &FoloOmniModel, g_a: &folo_core::Grads, g_b: &folo_core::Grads, label: &str) {
+    for (name, p) in model.named_parameters() {
+        match (g_a.get(&p), g_b.get(&p)) {
+            (Some(a), Some(b)) => {
+                let va = a.to_vec::<f32>().unwrap();
+                let vb = b.to_vec::<f32>().unwrap();
+                let max_diff = va.iter().zip(&vb).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                assert!(max_diff < 1e-5, "{label}: grad `{name}` drifted by {max_diff}");
+            }
+            (None, None) => {}
+            _ => panic!("{label}: grad presence mismatch for `{name}`"),
+        }
+    }
+}
+
+#[test]
+fn teacher_perception_cache_guard_exact_parity_all_fraction_ratios_and_drop_cleanup() {
+    let student = make_cache_test_model(7101, false);
+    let teacher = make_cache_test_model(7102, false);
+    teacher.eval();
+    for p in teacher.parameters() {
+        p.set_requires_grad(false);
+    }
+
+    let mut drng = Rng::seed(7103);
+    let x1 = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
+    let ctx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
+    let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 1, 0, 3, 2], [4, 2]).unwrap();
+
+    // Exercise equal (2 vs 2), extend (1 vs 3), and slice (3 vs 1) row counts.
+    for (sc_frac, sf_frac) in [(0.5f32, 0.5f32), (0.25, 0.75), (0.75, 0.25)] {
+        let obj = OmniObjective::new(OmniObjectiveConfig {
+            t_zero_prob: 0.0,
+            context_noise_prob: 0.0,
+            cfg_drop_prob: 0.0,
+            det_loss_weight: 0.0,
+            future_feat_weight: 0.0,
+            future_det_weight: 0.0,
+            temporal_det_weight: 0.0,
+            shortcut_consistency_weight: 0.5,
+            shortcut_batch_fraction: sc_frac,
+            flow_straightness_weight: 0.25,
+            straightness_batch_fraction: sf_frac,
+            ..OmniObjectiveConfig::default()
+        })
+        .unwrap();
+
+        let (uncached, _) = obj
+            .compute_joint_step(
+                &student,
+                Some(&teacher),
+                &x1,
+                &ctx,
+                &act,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &mut Rng::seed(7104),
+            )
+            .unwrap();
+        let g_uncached = uncached.total.backward().unwrap();
+
+        let cached = {
+            let _guard = TeacherPerceptionCacheGuard::enter();
+            let (out, _) = obj
+                .compute_joint_step(
+                    &student,
+                    Some(&teacher),
+                    &x1,
+                    &ctx,
+                    &act,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut Rng::seed(7104),
+                )
+                .unwrap();
+            // Straight-Flow must consume the cached teacher ctx before guard drop.
+            assert_eq!(teacher_ctx_cache_debug_state(), (1, false));
+            out
+        };
+        assert_eq!(teacher_ctx_cache_debug_state(), (0, false));
+        let g_cached = cached.total.backward().unwrap();
+
+        assert!(
+            (uncached.shortcut - cached.shortcut).abs() < 1e-6
+                && (uncached.straightness - cached.straightness).abs() < 1e-6
+                && (uncached.total_value - cached.total_value).abs() < 1e-6,
+            "sc={sc_frac} sf={sf_frac}: cached vs uncached loss drift: u={uncached:?} c={cached:?}"
+        );
+        assert_grads_match(&student, &g_uncached, &g_cached, &format!("sc={sc_frac} sf={sf_frac}"));
+    }
+}
+
+#[test]
+fn self_distillation_shortcut_and_straight_flow_o2o_cache_reuse_and_parity() {
+    let mut drng = Rng::seed(7201);
+    let x1 = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
+    let ctx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
+    let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 1, 0, 3, 2], [4, 2]).unwrap();
+    let boxes = vec![
+        vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 }],
+        vec![FrameBox { class_id: 1, cx: 0.4, cy: 0.6, w: 0.25, h: 0.25 }],
+        vec![FrameBox { class_id: 2, cx: 0.6, cy: 0.4, w: 0.25, h: 0.25 }],
+        vec![FrameBox { class_id: 0, cx: 0.3, cy: 0.7, w: 0.25, h: 0.25 }],
+    ];
+
+    // 1. Self-distillation (`teacher = None`) in `.train()` mode for BOTH `o2o_head = false` and
+    //    `o2o_head = true` (with and without `det_loss_weight > 0`): shortcut MUST reuse
+    //    `cached_student_ctx` directly without stranding an entry in `TEACHER_CTX_CACHE`.
+    for o2o_head in [false, true] {
+        let student = make_cache_test_model(7210 + u64::from(o2o_head), o2o_head);
+        student.train();
+        for (det_w, cur_boxes_opt) in [(0.0f32, None), (0.5f32, Some(boxes.as_slice()))] {
+            for (sc_frac, sf_frac) in [(0.5f32, 0.25f32), (0.25, 0.75)] {
+                let obj = OmniObjective::new(OmniObjectiveConfig {
+                    t_zero_prob: 0.0,
+                    context_noise_prob: 0.0,
+                    cfg_drop_prob: 0.0,
+                    det_loss_weight: det_w,
+                    future_feat_weight: 0.0,
+                    future_det_weight: 0.0,
+                    temporal_det_weight: 0.0,
+                    shortcut_consistency_weight: 0.5,
+                    shortcut_batch_fraction: sc_frac,
+                    flow_straightness_weight: 0.25,
+                    straightness_batch_fraction: sf_frac,
+                    ..OmniObjectiveConfig::default()
+                })
+                .unwrap();
+
+                let (uncached, _) = obj
+                    .compute_joint_step(
+                        &student,
+                        None,
+                        &x1,
+                        &ctx,
+                        &act,
+                        None,
+                        None,
+                        cur_boxes_opt,
+                        None,
+                        None,
+                        &mut Rng::seed(7215),
+                    )
+                    .unwrap();
+                let g_uncached = uncached.total.backward().unwrap();
+
+                let cached = {
+                    let _guard = TeacherPerceptionCacheGuard::enter();
+                    let (out, _) = obj
+                        .compute_joint_step(
+                            &student,
+                            None,
+                            &x1,
+                            &ctx,
+                            &act,
+                            None,
+                            None,
+                            cur_boxes_opt,
+                            None,
+                            None,
+                            &mut Rng::seed(7215),
+                        )
+                        .unwrap();
+                    // Check BEFORE guard drop: `cached_student_ctx` was reused so `TEACHER_CTX_CACHE`
+                    // must have ZERO stranded entries while the guard is active.
+                    assert_eq!(
+                        teacher_ctx_cache_debug_state(),
+                        (1, false),
+                        "o2o={o2o_head} det_w={det_w} sc={sc_frac} sf={sf_frac}: stranded TEACHER_CTX_CACHE entry"
+                    );
+                    out
+                };
+                assert_eq!(teacher_ctx_cache_debug_state(), (0, false));
+                let g_cached = cached.total.backward().unwrap();
+
+                let label =
+                    format!("self_distill train o2o={o2o_head} det_w={det_w} sc={sc_frac} sf={sf_frac}");
+                assert!(
+                    (uncached.shortcut - cached.shortcut).abs() < 1e-6
+                        && (uncached.straightness - cached.straightness).abs() < 1e-6
+                        && (uncached.total_value - cached.total_value).abs() < 1e-6,
+                    "{label}: cached vs uncached drift: u={uncached:?} c={cached:?}"
+                );
+                assert_grads_match(&student, &g_uncached, &g_cached, &label);
+            }
+        }
+    }
+
+    // 2. Eval-mode `o2o_head = true` with `det_loss_weight > 0` (`saliency_is_o2m == false`):
+    //    shortcut extracts & caches O2M perception ctx, Straight-Flow consumes & extends it cleanly,
+    //    and cached vs uncached losses & gradients match identically.
+    let eval_o2o = make_cache_test_model(7220, true);
+    eval_o2o.eval();
+    let obj_eval = OmniObjective::new(OmniObjectiveConfig {
+        t_zero_prob: 0.0,
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        det_loss_weight: 0.5,
+        future_feat_weight: 0.0,
+        future_det_weight: 0.0,
+        temporal_det_weight: 0.0,
+        shortcut_consistency_weight: 0.5,
+        shortcut_batch_fraction: 0.25,
+        flow_straightness_weight: 0.25,
+        straightness_batch_fraction: 0.75,
+        ..OmniObjectiveConfig::default()
+    })
+    .unwrap();
+    let (u_eval, _) = obj_eval
+        .compute_joint_step(
+            &eval_o2o,
+            None,
+            &x1,
+            &ctx,
+            &act,
+            None,
+            None,
+            Some(&boxes),
+            None,
+            None,
+            &mut Rng::seed(7221),
+        )
+        .unwrap();
+    let g_u_eval = u_eval.total.backward().unwrap();
+    let c_eval = {
+        let _guard = TeacherPerceptionCacheGuard::enter();
+        let (out, _) = obj_eval
+            .compute_joint_step(
+                &eval_o2o,
+                None,
+                &x1,
+                &ctx,
+                &act,
+                None,
+                None,
+                Some(&boxes),
+                None,
+                None,
+                &mut Rng::seed(7221),
+            )
+            .unwrap();
+        assert_eq!(teacher_ctx_cache_debug_state(), (1, false));
+        out
+    };
+    assert_eq!(teacher_ctx_cache_debug_state(), (0, false));
+    let g_c_eval = c_eval.total.backward().unwrap();
+    assert!(
+        (u_eval.shortcut - c_eval.shortcut).abs() < 1e-6
+            && (u_eval.straightness - c_eval.straightness).abs() < 1e-6
+            && (u_eval.total_value - c_eval.total_value).abs() < 1e-6,
+        "eval o2o cached vs uncached drift: u={u_eval:?} c={c_eval:?}"
+    );
+    assert_grads_match(&eval_o2o, &g_u_eval, &g_c_eval, "eval o2o self_distill");
 }
