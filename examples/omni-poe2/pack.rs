@@ -575,27 +575,34 @@ fn pack_sim_split(
     ))
 }
 
+const PACK_VALUE_FLAGS: &[&str] = &[
+    "--work-dir",
+    "--dataset-subdir",
+    "--boxes-dir",
+    "--sim-train-eps",
+    "--sim-val-eps",
+    "--sim-steps",
+    "--sim-size",
+    "--sim-eps-random",
+];
+
+const PACK_BOOL_FLAGS: &[&str] = &["--from-sim"];
+
+pub(crate) fn validate_pack_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_known_flags(args, PACK_VALUE_FLAGS, PACK_BOOL_FLAGS)
+}
+
 pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    validate_known_flags(
-        args,
-        &[
-            "--work-dir",
-            "--boxes-dir",
-            "--sim-train-eps",
-            "--sim-val-eps",
-            "--sim-steps",
-            "--sim-size",
-            "--sim-eps-random",
-        ],
-        &["--from-sim"],
-    )?;
+    validate_pack_flags(args)?;
     let root = work_dir_from_args(args)?;
     fs::create_dir_all(&root)?;
     let from_sim = has_flag(args, "--from-sim");
 
-    let ds_root = root.join(if from_sim { "sim_dataset" } else { "dataset" });
-    let staging = root.join(if from_sim { "sim_dataset.staging" } else { "dataset.staging" });
+    let dataset_subdir = parse_arg_str(args, "--dataset-subdir")?
+        .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() });
+    let ds_root = root.join(&dataset_subdir);
+    let staging = root.join(format!("{dataset_subdir}.staging"));
 
     if from_sim {
         let train_eps: usize = parse_arg(args, "--sim-train-eps", 120)?;
@@ -669,7 +676,7 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(e);
             }
         };
-        fs::write(root.join("sim_dataset_meta.json"), serde_json::to_string_pretty(&meta)?)?;
+        fs::write(root.join(format!("{dataset_subdir}_meta.json")), serde_json::to_string_pretty(&meta)?)?;
         print_pack_summary(&ds_root, &tr, &va, t0.elapsed().as_secs_f64());
         return Ok(());
     }
@@ -898,5 +905,23 @@ mod tests {
         let staging2 = root.join("staging2");
         fs::create_dir_all(&staging2).unwrap();
         assert!(pack_real_split("train", &[bad_dim_clip], &sidecar, root, &staging2, &mut splits).is_err());
+    }
+
+    #[test]
+    fn pack_flag_validation_accepts_dataset_subdir() {
+        let ok: Vec<String> = [
+            "--work-dir",
+            "work-omni-poe2",
+            "--dataset-subdir",
+            "dataset_v2",
+            "--boxes-dir",
+            "work-omni-poe2/labels_v2",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(validate_pack_flags(&ok).is_ok());
+        assert!(validate_pack_flags(&["--dataset-subdir".to_string()]).is_err());
+        assert!(validate_pack_flags(&["--unknown-pack-flag".to_string()]).is_err());
     }
 }

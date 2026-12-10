@@ -54,18 +54,18 @@ cargo run --release -p folo-omni --example omni-poe2 -- pack \
   --work-dir work-omni-poe2 --from-sim \
   --sim-train-eps 96 --sim-val-eps 16 --sim-steps 36 --sim-size 96
 
-# 2. Train FoloOmniModel (folo-omni-n, 10.96 M) + DreamerV3/TD-MPC2 OmniActorCritic
+# 2. Train FoloOmniModel (Wave-3 sota_v2 + adaptive balance) + GeoSpatial SimNorm 65-bin Q-Critic RL
 cargo run --release -p folo-omni --example omni-poe2 -- train \
   --work-dir work-omni-poe2 --from-sim --scale n \
-  --epochs 12 --batch 16 --lr 4e-4 --amp --rl-iters 150 --vh-epochs 0
+  --epochs 12 --batch 16 --lr 4e-4 --amp --tensor-cores --rl-iters 150 --vh-epochs 0
 
-# 3. Evaluate perception, +0.5s..+2.0s imagination, blackout recovery, and 8-action ACS
+# 3. Evaluate perception, +0.5s..+2.0s imagination, blackout recovery, and 8-action ACS (F16 + FuturePyramidReuse)
 cargo run --release -p folo-omni --example omni-poe2 -- eval \
-  --work-dir work-omni-poe2 --from-sim --sample-steps 4
+  --work-dir work-omni-poe2 --from-sim --sample-steps 4 --tensor-cores --f16
 
-# 4. Run 5-policy closed-loop Boss Arena showdown
+# 4. Run 5-policy closed-loop Boss Arena showdown (fast FuturePyramid MPC + F16 world model + F32 Q-Critic)
 cargo run --release -p folo-omni --example omni-poe2 -- sim-eval \
-  --work-dir work-omni-poe2 --episodes 10 --max-steps 36 --horizon 3 --beam-width 4
+  --work-dir work-omni-poe2 --episodes 10 --max-steps 36 --horizon 3 --beam-width 4 --tensor-cores --f16
 ```
 
 ### Measured PoE2 Boss Arena Simulator results (RTX 4080 SUPER)
@@ -124,40 +124,85 @@ python examples/omni-poe2/scripts/download_poe2.py \
 
 Runs batched FP16 **GroundingDINO-Tiny** (`IDEA-Research/grounding-dino-tiny`) fused with PoE2 domain signals (crimson
 overhead enemy HP bars, camera-compensated independent foreground motion for monsters/projectiles, warm/arcane/frost
-AoE telegraph segmentation, and dark-backed crisp-text loot plates) on a GPU (e.g. Google Colab T4/L4/A100):
+AoE telegraph segmentation, and dark-backed crisp-text loot plates) on a GPU (e.g. Google Colab T4/L4/A100).
+
+Wave 3 enables three labeling quality upgrades by default (toggleable with `--no-*` for ablations):
+- **`--clahe`** *(default on)*: feeds a gentle LAB L-channel CLAHE (`clipLimit=2.2`, `tileGridSize=(8,8)`) RGB copy into
+  GroundingDINO so dark gothic PoE2 monsters and bosses pop clearly without blowing out bright spells (domain HSV/RGB
+  detectors still operate on raw RGB).
+- **`--filter-static-ruins`** *(default on)*: drops low-confidence (`score < 0.44`) GroundingDINO `enemy` boxes without
+  an overlapping overhead crimson HP bar (`IoU < 0.15`) whenever camera-compensated foreground motion inside the box is
+  near zero (`mean_diff < 9.0` and `p90_diff < 24.0`), eliminating static stone ruins, statues, pillars, and cliff corners.
+- **`--temporal-smooth`** *(default on)*: applies 3-frame IoU-matched (`>= 0.35`) coordinate smoothing `(0.20, 0.60, 0.20)`
+  across `(t-1, t, t+1)` for `enemy`/`aoe_hazard`/`projectile` and bridges single-frame dropouts for `enemy`/`aoe_hazard`
+  (`score >= 0.50`).
 
 ```sh
 python examples/omni-poe2/scripts/label_poe2_colab.py \
-  --work-dir work-omni-poe2 --model IDEA-Research/grounding-dino-tiny \
+  --work-dir work-omni-poe2 --out-labels-subdir labels_v2 \
+  --model IDEA-Research/grounding-dino-tiny \
   --batch-size 4 --img-short-edge 384 --device cuda:0
 ```
 
-Outputs `work-omni-poe2/labels/train_boxes.json`, `val_boxes.json` (in FOLO's native `WorldBoxSidecar` schema), and a
-2×4 visual QA grid at `work-omni-poe2/labels/label_preview.jpg`.
+Outputs `work-omni-poe2/<out-labels-subdir>/train_boxes.json`, `val_boxes.json` (in FOLO's native `WorldBoxSidecar`
+schema), and a 2×4 visual QA grid at `work-omni-poe2/<out-labels-subdir>/label_preview.jpg`.
 
-### 3. Pack `.fep` world shards, train, evaluate & render `1280×720` Tactical Brain HUD MP4
+### 3. Pack `.fep` world shards, train (Wave-3 SOTA v2 + GeoSpatial Q-Critic), evaluate & render HD HUD MP4
+
+Wave 3 defaults in `omni-poe2`:
+- **`train`**: defaults to `OmniObjectiveConfig::sota_v2()` (2-octave Spectral Laplacian Pyramid flow loss, Two-Point
+  Straight-Flow trajectory rectification, Straight-Through `prior_grad_scale = 0.25`, Small-Entity Occlusion Curriculum
+  `small_entity_knockout_prob = 0.35`, and multi-frame `context_corrupt_prob = 0.25`) + `adaptive_task_balance = true`,
+  and defaults Stage 2B RL to `OmniActorCriticConfig::sota_for_model` (`GeoSpatial` moments/dipoles/quadrants/pairwise +
+  `SimNorm(8)` + 65-bin Distributional `Q(s,a)` critic ensemble) + `OmniRlTrainConfig::sota()` (Exact Expected-Q PPO,
+  survival-gated epistemic curiosity, global PER, `use_future_pyramid_features = true`, `actor_lr = 5e-4`,
+  `critic_lr = 2e-3`). Use `--legacy-objective` / `--legacy-rl` / `--no-adaptive-balance` for Phase-1 ablations,
+  `--laplacian-flow`, `--straight-flow`, `--prior-grad-scale`, `--occlusion-prob`, `--rl-actor-lr`, `--rl-critic-lr`
+  for overrides, `--skip-world` to load an existing `omni_poe2.folo` and retrain Stage 2B/2C independently, and
+  `--tensor-cores` to request cooperative-matrix Tensor Cores before GPU init. Warm-start coverage warnings
+  (`rep.low_coverage_warning`) and Stage 2A/2B GPU peak/total VRAM telemetry are printed automatically.
+- **`eval`, `sim-eval`, `video-infer`**: support `--tensor-cores`, `--f16` (converts `FoloOmniModel` to `DType::F16` on
+  `SHADER_F16` GPUs while keeping `OmniActorCritic` / `WorldValueHead` in strict `F32` under `with_autocast(false)`),
+  `--dataset-subdir` (in `pack`, `train`, `eval`), and `--demo-subdir` (in `video-infer` & `render_poe2_hud.py`, reusing
+  raw `clips_manifest.json`, `model_192/`, and `hd_720/` from `work-omni-poe2/video_demo/` without clobbering Phase 1).
+  `eval` and `video-infer` default to `BatchedPriorMode::FuturePyramidReuse` (opt out with `--full-encode-prior`), and
+  `sim-eval` enables `.with_fast_future_prior(true).with_fast_future_rl_features(true)` on both MPC planners (opt out
+  with `--no-fast-mpc`).
+- **`render_poe2_hud.py`**: prints exact current-tick numeric telemetry everywhere (banner, vitals, KPIs, narrative,
+  and all 8 action rows), resets sparklines and animation-only bar-fill smoothing (`lerp = 0.55`) cleanly at every clip
+  boundary with guaranteed chosen-bar monotonicity, de-overlaps viewport tag pills (`HERO`/`ENEMY`/`AOE`/`PROJ`/`LOOT`),
+  and displays `precision` and `rl_mode` badges in the top header.
 
 ```sh
-# Pack 192x192 @ 4 Hz real PoE2 .fep shards + causal HUD/risk rewards
-cargo run --release -p folo-omni --example omni-poe2 -- pack --work-dir work-omni-poe2
+# Pack 192x192 @ 4 Hz real PoE2 .fep shards from v2 labels without clobbering Phase 1
+cargo run --release -p folo-omni --example omni-poe2 -- pack \
+  --work-dir work-omni-poe2 --boxes-dir work-omni-poe2/labels_v2 --dataset-subdir dataset_v2
 
-# Train FoloOmniModel + OmniActorCritic + TD(lambda) WorldValueHead
+# Train FoloOmniModel (sota_v2 + adaptive task balance) + GeoSpatial 65-bin Q-Critic RL
 # (on 16 GB Windows GPUs with ~13.6 GiB free VRAM, use --batch 8 --grad-accum 2 --sf-steps 1)
 cargo run --release -p folo-omni --example omni-poe2 -- train \
-  --work-dir work-omni-poe2 --scale n --epochs 8 --batch 8 --grad-accum 2 \
-  --lr 4e-4 --sf 0.30 --sf-steps 1 --amp --rl-iters 150 --rl-batch 12 \
-  --vh-epochs 25 --workers 0 --warm-start ~/.folo/weights/folo-n-coco.folo
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v2 --out-subdir out_v2 \
+  --scale n --epochs 12 --batch 8 --grad-accum 2 --lr 4e-4 --sf 0.30 --sf-steps 1 \
+  --amp --tensor-cores --rl-iters 200 --rl-batch 12 --vh-epochs 0 --workers 0
 
-# Evaluate on the 32 held-out real PoE2 validation clips
+# Optional: re-train Stage 2B RL independently on an already-trained omni_poe2.folo
+cargo run --release -p folo-omni --example omni-poe2 -- train \
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v2 --out-subdir out_v2 \
+  --skip-world --amp --tensor-cores --rl-iters 250 --vh-epochs 0
+
+# Evaluate on the held-out real PoE2 validation clips (F16 world model + F32 Q-Critic + FuturePyramidReuse)
 cargo run --release -p folo-omni --example omni-poe2 -- eval \
-  --work-dir work-omni-poe2 --sample-steps 4
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v2 --out-subdir out_v2 \
+  --sample-steps 4 --tensor-cores --f16
 
 # Run live 4 Hz TemporalDetectEngine + 8-branch BatchedOmniRolloutEngine on unseen HD clips
 cargo run --release -p folo-omni --example omni-poe2 -- video-infer \
-  --work-dir work-omni-poe2
+  --work-dir work-omni-poe2 --out-subdir out_v2 --demo-subdir video_demo_v2 \
+  --tensor-cores --f16
 
 # Render the 1280x720 @ 20 FPS H.264 PoE2 Tactical Brain HUD MP4
-python examples/omni-poe2/scripts/render_poe2_hud.py --work-dir work-omni-poe2
+python examples/omni-poe2/scripts/render_poe2_hud.py \
+  --work-dir work-omni-poe2 --demo-subdir video_demo_v2
 ```
 
 ### Measured real Path of Exile 2 results (Phase-1 Nano, RTX 4080 SUPER)
@@ -185,10 +230,11 @@ aoe\_hazard, `4,944` projectile, `3,396` loot; `val`: `640 / 835 / 864 / 541 / 5
 
 ---
 
-## FOLO-Omni Stress-Test Findings (Wave 2 Action Items)
+## FOLO-Omni Stress-Test Findings (Addressed in Wave 2 & Wired in Wave 3)
 
 Stress-testing `crates/folo-omni/` end-to-end on both real PoE2 boss/map-clear footage and the deterministic Boss Arena
-Simulator surfaced **nine** concrete engineering opportunities for Wave 2:
+Simulator surfaced **nine** concrete engineering opportunities, which have since landed across Wave 2 (`crates/folo-gpu`,
+`crates/folo-omni`) and are now wired by default in `examples/omni-poe2/` (Wave 3):
 
 1. **Windows Vulkan/wgpu `0xc0000005` (`STATUS_ACCESS_VIOLATION`) under VRAM pressure at `192×192 B=16 sf=2`:**
    On an RTX 4080 SUPER with `13.6 GiB` free VRAM (`16 GiB` total minus desktop), `OmniTrainer` at `192×192`,

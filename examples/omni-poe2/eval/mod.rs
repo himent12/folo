@@ -3,36 +3,58 @@
 //! 2. Open-loop `+0.5s..+2.0s` imagination PSNR/SSIM & `FuturePyramid` box forecasting vs baselines,
 //! 3. Streaming low-light & 1-/2-frame blackout occlusion recovery (`TemporalDetectEngine`),
 //! 4. 8-action batched Action-Conditioned Sensitivity (ACS) & offline RL/MPC scoring via
-//!    `BatchedOmniRolloutEngine` + `OmniActorCritic` / `WorldValueHead`.
+//!    `BatchedOmniRolloutEngine` (`FuturePyramidReuse` by default) + `OmniActorCritic` (v1 or v2
+//!    `GeoSpatial + SimNorm + 65-bin Q-Critic`) / `WorldValueHead`.
+
+mod metrics;
 
 use std::fs;
-use std::path::Path;
 use std::time::Instant;
 
-use folo_core::{DType, Device, no_grad};
-use folo_data::world::boxes::{FrameBox, load_world_boxes};
+use folo_core::Tensor;
+use folo_data::Split;
+use folo_data::world::boxes::load_world_boxes;
 use folo_data::world::{Action, WorldDataset, open_world};
-use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, OmniRolloutEngine, TemporalDetectEngine,
-    extract_rl_features_from_batched_state, load_omni_actor_critic, load_omni_weights,
+    BatchedOmniRolloutEngine, BatchedPriorMode, FuturePyramid, OmniRolloutEngine, TemporalDetectEngine,
+    load_omni_actor_critic,
 };
-use folo_vision::boxes::Xyxy;
-use folo_vision::metrics::{Evaluator, Truth};
+use folo_vision::metrics::Evaluator;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, SampleConfig, WorldValueHead};
-use image::{ImageBuffer, Rgb, imageops::FilterType};
 use serde::Serialize;
 
 use crate::{
-    ACTION_NAMES, CONTEXT_LEN, CriticPath, DT_SEC, DatasetMetaJson, NUM_ACTIONS, NUM_CLASSES, argmax_finite,
-    finite_f64, parse_arg, parse_arg_str, resolve_critic_path, serialize_finite_json_pretty,
-    tactical_threat_risk, validate_known_flags, work_dir_from_args,
+    ACTION_NAMES, CONTEXT_LEN, CriticPath, DT_SEC, DatasetMetaJson, NUM_ACTIONS, NUM_CLASSES,
+    eval_batched_critic_values, finite_f64, has_flag, init_device, load_omni_model_on_device, parse_arg,
+    parse_arg_str, precision_label, prior_mode_label, resolve_critic_path, rl_mode_label,
+    serialize_finite_json_pretty, validate_known_flags, work_dir_from_args,
+};
+
+use self::metrics::{
+    blackout_image, darken_image, dets_threat_risk, extrapolate_linear, fbs_to_truths, iou_xyxy, l1_u8,
+    psnr_u8, save_upscaled_png, score_eval_branches, ssim_u8,
 };
 
 const HORIZONS: [usize; 4] = [2, 4, 6, 8];
+
+const EVAL_VALUE_FLAGS: &[&str] = &[
+    "--work-dir",
+    "--device",
+    "--dataset-subdir",
+    "--out-subdir",
+    "--sample-steps",
+    "--actor-critic",
+    "--value-head",
+];
+
+const EVAL_BOOL_FLAGS: &[&str] = &["--from-sim", "--tensor-cores", "--f16", "--full-encode-prior"];
+
+pub(crate) fn validate_eval_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_known_flags(args, EVAL_VALUE_FLAGS, EVAL_BOOL_FLAGS)
+}
 
 #[derive(Clone, Serialize)]
 struct HorizonMetrics {
@@ -76,6 +98,9 @@ struct Poe2EvalReport {
     eval_windows: usize,
     model_arch: String,
     model_params: u64,
+    precision: String,
+    rl_mode: String,
+    prior_mode: String,
     rollout_step_ms: f64,
     rollout_fps: f64,
     batched_8act_step_ms: f64,
@@ -91,225 +116,21 @@ struct Poe2EvalReport {
     offline_policies: Vec<OfflinePolicyMetric>,
 }
 
-fn load_model_on_device(path: &Path, device: Device) -> Result<FoloOmniModel, Box<dyn std::error::Error>> {
-    let (mut m, _) = load_omni_weights(path)?;
-    if !device.is_cpu() {
-        m.to_device(device)?;
-    }
-    m.eval();
-    Ok(m)
-}
-
-fn fbs_to_truths(fbs: &[FrameBox], w: f32, h: f32) -> Vec<Truth> {
-    fbs.iter()
-        .map(|b| Truth {
-            bbox: Xyxy::new(
-                (b.cx - 0.5 * b.w) * w,
-                (b.cy - 0.5 * b.h) * h,
-                (b.cx + 0.5 * b.w) * w,
-                (b.cy + 0.5 * b.h) * h,
-            ),
-            class: b.class_id,
-        })
-        .collect()
-}
-
-fn iou_xyxy(a: Xyxy, b: Xyxy) -> f32 {
-    let ix1 = a.x1.max(b.x1);
-    let iy1 = a.y1.max(b.y1);
-    let ix2 = a.x2.min(b.x2);
-    let iy2 = a.y2.min(b.y2);
-    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-    let ua = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
-    let ub = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
-    inter / (ua + ub - inter).max(1e-6)
-}
-
-fn psnr_u8(a: &[u8], b: &[u8]) -> f64 {
-    let mse: f64 = a
-        .iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| {
-            let d = f64::from(x) - f64::from(y);
-            d * d
-        })
-        .sum::<f64>()
-        / a.len().max(1) as f64;
-    if mse <= 1e-10 { 60.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() }
-}
-
-fn ssim_u8(a: &[u8], b: &[u8]) -> f64 {
-    let n = a.len().max(1) as f64;
-    let ma = a.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-    let mb = b.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-    let (mut va, mut vb, mut cov) = (0.0, 0.0, 0.0);
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let dx = f64::from(x) - ma;
-        let dy = f64::from(y) - mb;
-        va += dx * dx;
-        vb += dy * dy;
-        cov += dx * dy;
-    }
-    va /= n;
-    vb /= n;
-    cov /= n;
-    let (c1, c2) = ((0.01 * 255.0f64).powi(2), (0.03 * 255.0f64).powi(2));
-    ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
-}
-
-fn l1_u8(a: &[u8], b: &[u8]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&u, &v)| (f64::from(u) - f64::from(v)).abs() / 255.0).sum::<f64>()
-        / a.len().max(1) as f64
-}
-
-fn extrapolate_linear(prev: &[Detection], cur: &[Detection], step: usize, w: f32, h: f32) -> Vec<Detection> {
-    let k = step as f32;
-    let mut out = Vec::with_capacity(cur.len());
-    for d in cur {
-        let cx = 0.5 * (d.bbox.x1 + d.bbox.x2);
-        let cy = 0.5 * (d.bbox.y1 + d.bbox.y2);
-        let bw = d.bbox.x2 - d.bbox.x1;
-        let bh = d.bbox.y2 - d.bbox.y1;
-        let mut best_dx = 0.0f32;
-        let mut best_dy = 0.0f32;
-        let mut best_dist = w * 0.20;
-        for p in prev {
-            if p.class == d.class {
-                let pcx = 0.5 * (p.bbox.x1 + p.bbox.x2);
-                let pcy = 0.5 * (p.bbox.y1 + p.bbox.y2);
-                let dist = (cx - pcx).hypot(cy - pcy);
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_dx = cx - pcx;
-                    best_dy = cy - pcy;
-                }
-            }
-        }
-        let ncx = (cx + best_dx * k).clamp(0.0, w);
-        let ncy = (cy + best_dy * k).clamp(0.0, h);
-        out.push(Detection {
-            bbox: Xyxy::new(
-                (ncx - 0.5 * bw).clamp(0.0, w),
-                (ncy - 0.5 * bh).clamp(0.0, h),
-                (ncx + 0.5 * bw).clamp(0.0, w),
-                (ncy + 0.5 * bh).clamp(0.0, h),
-            ),
-            score: d.score,
-            class: d.class,
-        });
-    }
-    out
-}
-
-fn darken_image(img: &Image, factor: f32) -> Image {
-    let data = img.data.iter().map(|&v| (f32::from(v) * factor).round().clamp(0.0, 255.0) as u8).collect();
-    Image::from_raw(img.width, img.height, data).expect("valid darkened image")
-}
-
-fn blackout_image(img: &Image) -> Image {
-    Image::from_raw(img.width, img.height, vec![0u8; img.data.len()]).expect("valid blackout image")
-}
-
-fn save_upscaled_png(img: &Image, path: &Path, sz: u32) -> Result<(), Box<dyn std::error::Error>> {
-    let buf: ImageBuffer<Rgb<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(img.width, img.height, img.data.clone()).ok_or("bad rgb buffer")?;
-    let up = image::imageops::resize(&buf, sz, sz, FilterType::CatmullRom);
-    up.save(path)?;
-    Ok(())
-}
-
-fn dets_threat_risk(dets: &[Detection], w: f32, h: f32, hp_pct: f32) -> f64 {
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return 0.0;
-    }
-    let tuples: Vec<(u32, f32, f32, f32, f32)> = dets
-        .iter()
-        .filter(|d| {
-            d.bbox.x1.is_finite()
-                && d.bbox.y1.is_finite()
-                && d.bbox.x2.is_finite()
-                && d.bbox.y2.is_finite()
-                && d.score.is_finite()
-        })
-        .map(|d| {
-            (
-                d.class,
-                0.5 * (d.bbox.x1 + d.bbox.x2) / w,
-                0.5 * (d.bbox.y1 + d.bbox.y2) / h,
-                (d.bbox.x2 - d.bbox.x1) / w,
-                (d.bbox.y2 - d.bbox.y1) / h,
-            )
-        })
-        .collect();
-    finite_f64(f64::from(tactical_threat_risk(&tuples, hp_pct)))
-}
-
-fn score_eval_branches(
-    cum_r: &[f64; NUM_ACTIONS],
-    max_d: &[f64; NUM_ACTIONS],
-    mean_risk: &[f64; NUM_ACTIONS],
-    term_vals: &[f64],
-    rew_ok: &[bool; NUM_ACTIONS],
-    rl_ok: &[bool; NUM_ACTIONS],
-    disc: f64,
-) -> (usize, usize, [f64; NUM_ACTIONS]) {
-    let mut rl_scores = [f64::NEG_INFINITY; NUM_ACTIONS];
-    let mut rew_scores = [f64::NEG_INFINITY; NUM_ACTIONS];
-    let mut clean_term_vals = [0.0f64; NUM_ACTIONS];
-    for a in 0..NUM_ACTIONS {
-        let tv = term_vals.get(a).copied().unwrap_or(0.0);
-        clean_term_vals[a] = finite_f64(tv);
-        if rew_ok[a] && cum_r[a].is_finite() {
-            rew_scores[a] = cum_r[a];
-        }
-        if rl_ok[a] && tv.is_finite() {
-            let s = cum_r[a] + disc * tv - 0.55 * mean_risk[a] - 1.5 * max_d[a];
-            if s.is_finite() {
-                rl_scores[a] = s;
-            }
-        }
-    }
-    (argmax_finite(&rl_scores), argmax_finite(&rew_scores), clean_term_vals)
-}
-
-fn eval_batched_critic(
-    ac_opt: Option<&OmniActorCritic>,
-    vh_opt: Option<&WorldValueHead>,
-    batched: &BatchedOmniRolloutEngine<FoloOmniModel>,
-) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
-    let b = batched.batch_size();
-    let _ng = no_grad();
-    if let Some(ac) = ac_opt {
-        let feats = extract_rl_features_from_batched_state(batched.omni_model(), batched.state(), None)?;
-        let vals = ac
-            .predict_value(feats.as_tensor())?
-            .to_dtype(DType::F32)?
-            .to_device(Device::Cpu)?
-            .to_vec::<f32>()?;
-        return Ok(vals.into_iter().map(f64::from).collect());
-    }
-    if let Some(vh) = vh_opt {
-        let vals = vh
-            .predict_value(&batched.state().context)?
-            .to_dtype(DType::F32)?
-            .to_device(Device::Cpu)?
-            .to_vec::<f32>()?;
-        return Ok(vals.into_iter().map(f64::from).collect());
-    }
-    Ok(vec![0.0; b])
-}
-
 pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    validate_known_flags(
-        args,
-        &["--work-dir", "--device", "--out-subdir", "--sample-steps", "--actor-critic", "--value-head"],
-        &["--from-sim"],
-    )?;
+    validate_eval_flags(args)?;
 
     let root = work_dir_from_args(args)?;
-    let from_sim = crate::has_flag(args, "--from-sim");
-    let ds_root = root.join(if from_sim { "sim_dataset" } else { "dataset" });
+    let from_sim = has_flag(args, "--from-sim");
+    let tensor_cores = has_flag(args, "--tensor-cores");
+    let want_f16 = has_flag(args, "--f16");
+    let full_encode_prior = has_flag(args, "--full-encode-prior");
+    let prior_mode =
+        if full_encode_prior { BatchedPriorMode::FullEncode } else { BatchedPriorMode::FuturePyramidReuse };
+
+    let dataset_subdir = parse_arg_str(args, "--dataset-subdir")?
+        .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() });
+    let ds_root = root.join(&dataset_subdir);
     let out_subdir = parse_arg_str(args, "--out-subdir")?
         .unwrap_or_else(|| if from_sim { "out_sim".to_string() } else { "out".to_string() });
     let out_dir = root.join(&out_subdir);
@@ -320,34 +141,36 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let critic_path = resolve_critic_path(args, &out_dir)?;
 
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
-    let device = match device_str.as_str() {
-        "cpu" => Device::Cpu,
-        "gpu" => {
-            folo_gpu::init()?;
-            Device::Gpu(0)
-        }
-        other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
-    };
+    let device = init_device(&device_str, tensor_cores)?;
 
     fs::create_dir_all(&out_dir)?;
 
     let model_path = out_dir.join("omni_poe2.folo");
-    let model = load_model_on_device(&model_path, device)?;
+    let (model, using_f16) = load_omni_model_on_device(&model_path, device, want_f16, true)?;
     let [res_w, res_h] = model.config().image_size;
     let (wf, hf) = (res_w as f32, res_h as f32);
     let model_arch = format!("folo-omni-{:?}", model.config().scale).to_lowercase();
     let model_params = model.num_parameters() as u64;
 
+    // Keep OmniActorCritic / WorldValueHead in F32 even when FoloOmniModel runs in F16 on GPU.
     let (ac_opt, vh_opt) = match critic_path {
         CriticPath::ActorCritic(p) => (Some(load_omni_actor_critic(&p, device)?.0), None),
         CriticPath::ValueHead(p) => (None, Some(WorldValueHead::load_folo(&p, device)?)),
         CriticPath::None => (None, None),
     };
+    let precision = precision_label(using_f16, tensor_cores, device);
+    let rl_mode = rl_mode_label(ac_opt.as_ref(), vh_opt.as_ref());
+    let prior_mode_str = prior_mode_label(prior_mode);
 
     let loaded = open_world(&ds_root)?;
     let val_ds = loaded.split(Split::Val);
     let val_boxes = load_world_boxes(&ds_root, "val")?.ok_or("missing val_boxes.json")?;
-    let meta_path = root.join(if from_sim { "sim_dataset_meta.json" } else { "dataset_meta.json" });
+    let custom_meta = root.join(format!("{dataset_subdir}_meta.json"));
+    let meta_path = if custom_meta.is_file() {
+        custom_meta
+    } else {
+        root.join(if from_sim { "sim_dataset_meta.json" } else { "dataset_meta.json" })
+    };
     let meta_opt: Option<DatasetMetaJson> = meta_path
         .exists()
         .then(|| fs::read_to_string(&meta_path).ok().and_then(|s| serde_json::from_str(&s).ok()))
@@ -373,7 +196,7 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "=== Stage 3: Unseen PoE2 Evaluation ({num_val} clips, {model_arch}, {:.2}M @ {res_w}x{res_h}, {sample_steps} ODE steps) ===",
+        "=== Stage 3: Unseen PoE2 Evaluation ({num_val} clips, {model_arch}, {:.2}M @ {res_w}x{res_h}, {precision}, {rl_mode}, prior={prior_mode_str}, {sample_steps} ODE steps) ===",
         model_params as f64 / 1e6
     );
 
@@ -557,8 +380,9 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     // Temporal Occlusion & Low-Light Recovery
     println!("\n--- PoE2 Temporal Occlusion & Visual-Clutter Recovery ---");
+    let (model_td, _) = load_omni_model_on_device(&model_path, device, want_f16, false)?;
     let mut td = TemporalDetectEngine::with_sample_config(
-        load_model_on_device(&model_path, device)?,
+        model_td,
         sample_cfg.with_deterministic_init(true),
         nms_eval,
         DEFAULT_IOU_FUSION_ALPHA,
@@ -625,13 +449,15 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 8-Action Batched ACS & Offline RL/MPC via BatchedOmniRolloutEngine
-    println!("\n--- 8-Action Batched Counterfactual ACS & Offline RL/MPC ---");
+    println!("\n--- 8-Action Batched Counterfactual ACS & Offline RL/MPC (prior={prior_mode_str}) ---");
+    let (model_batched, _) = load_omni_model_on_device(&model_path, device, want_f16, false)?;
     let mut batched = BatchedOmniRolloutEngine::new(
-        load_model_on_device(&model_path, device)?,
+        model_batched,
         sample_cfg.with_deterministic_init(true),
         NUM_ACTIONS,
         42,
-    )?;
+    )?
+    .with_prior_mode(prior_mode);
     let all_acts: Vec<Action> = (0..NUM_ACTIONS as u32).map(Action::Discrete).collect();
     let (mut acs_all, mut acs_we, mut acs_ns, mut acs_ad, mut acs_n) = (0.0, 0.0, 0.0, 0.0, 0usize);
     let mut batched_ms_sum = 0.0f64;
@@ -674,6 +500,8 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut rl_ok = [true; NUM_ACTIONS];
         let mut disc = 1.0f64;
         let mut last_imgs = Vec::new();
+        let mut prev_future_f3: Option<Tensor> = None;
+        let mut last_future: Option<FuturePyramid> = None;
         for step in 1..=4usize {
             let ts = Instant::now();
             let bstep = batched.step_batch(&all_acts)?;
@@ -717,12 +545,22 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             rl_mpc_ms += t_extra.elapsed().as_secs_f64() * 1000.0;
             disc *= 0.95;
+            if let Some(ref prev_fp) = last_future {
+                prev_future_f3 = Some(prev_fp.f3.clone());
+            }
+            last_future = bstep.future_pyramid.clone();
             if step == 4 {
                 last_imgs = bstep.frame_images()?;
             }
         }
         let t_crit = Instant::now();
-        let term_vals = eval_batched_critic(ac_opt.as_ref(), vh_opt.as_ref(), &batched)?;
+        let term_vals = eval_batched_critic_values(
+            ac_opt.as_ref(),
+            vh_opt.as_ref(),
+            &batched,
+            last_future.as_ref(),
+            prev_future_f3.as_ref(),
+        )?;
         rl_mpc_ms += t_crit.elapsed().as_secs_f64() * 1000.0;
         if term_vals.len() != NUM_ACTIONS {
             return Err(format!(
@@ -811,6 +649,9 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         eval_windows,
         model_arch,
         model_params,
+        precision,
+        rl_mode,
+        prior_mode: prior_mode_str,
         rollout_step_ms: finite_f64(rollout_step_ms),
         rollout_fps: finite_f64(rollout_fps),
         batched_8act_step_ms: finite_f64(batched_8act_step_ms),
@@ -836,28 +677,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eval_branch_scoring_ignores_nan_and_inf_branches() {
-        let cum_r = [0.2, 0.5, 0.1, 0.3, 0.0, 0.8, 0.4, 0.2];
-        let max_d = [0.0; NUM_ACTIONS];
-        let mean_risk = [0.2; NUM_ACTIONS];
-        let term_vals = [0.1, f64::NAN, 0.1, 0.1, f64::INFINITY, 0.4, 0.1, 0.1];
-        let mut rew_ok = [true; NUM_ACTIONS];
-        rew_ok[5] = false; // simulate NaN reward on branch 5
-        let mut rl_ok = [true; NUM_ACTIONS];
-        rl_ok[5] = false;
-        let (a_rl, a_rew, clean_tv) =
-            score_eval_branches(&cum_r, &max_d, &mean_risk, &term_vals, &rew_ok, &rl_ok, 0.8);
-        assert_eq!(a_rl, 6, "finite branch 6 must beat NaN/Inf branches 1, 4, and invalid branch 5");
-        assert_eq!(a_rew, 1, "finite reward branch 1 (0.5) must beat invalid branch 5");
-        assert!(clean_tv.iter().all(|v| v.is_finite()));
-    }
+    fn eval_flag_validation_accepts_wave3_flags_and_rejects_unknown() {
+        let ok: Vec<String> = [
+            "--work-dir",
+            "work-omni-poe2",
+            "--dataset-subdir",
+            "dataset_v2",
+            "--out-subdir",
+            "out_v2",
+            "--tensor-cores",
+            "--f16",
+            "--full-encode-prior",
+            "--sample-steps",
+            "4",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(validate_eval_flags(&ok).is_ok());
 
-    #[test]
-    fn dets_threat_risk_filters_non_finite_detections() {
-        let dets = vec![
-            Detection { bbox: Xyxy::new(f32::NAN, 10.0, 20.0, 20.0), score: 0.9, class: 2 },
-            Detection { bbox: Xyxy::new(80.0, 80.0, 110.0, 110.0), score: f32::INFINITY, class: 2 },
-        ];
-        assert_eq!(dets_threat_risk(&dets, 192.0, 192.0, 0.5), 0.0);
+        assert!(validate_eval_flags(&["--bogus".to_string()]).is_err());
+        assert!(validate_eval_flags(&["--dataset-subdir".to_string()]).is_err());
     }
 }
