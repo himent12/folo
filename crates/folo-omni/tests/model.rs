@@ -801,28 +801,44 @@ fn amp_autocast_predictive_fusion_grad_scaler_no_overflow() {
 
     let _ac = autocast();
     let fused = gate.forward(&neck, &prior).unwrap();
-    assert_eq!(fused.n3.dtype(), DType::F32);
-    assert_eq!(fused.n4.dtype(), DType::F32);
-    assert_eq!(fused.n5.dtype(), DType::F32);
+    assert_eq!((fused.n3.dtype(), fused.n4.dtype(), fused.n5.dtype()), (DType::F32, DType::F32, DType::F32));
 
-    let loss = fused
-        .n3
-        .square()
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .add(&fused.n4.square().unwrap().sum_all().unwrap())
-        .unwrap()
-        .add(&fused.n5.square().unwrap().sum_all().unwrap())
-        .unwrap();
-    let scaled_loss = loss.mul_scalar(65_536.0).unwrap();
-    let grads = scaled_loss.backward().unwrap();
+    let sq_sum = |t: &Tensor| t.square().unwrap().sum_all().unwrap();
+    let loss = sq_sum(&fused.n3).add(&sq_sum(&fused.n4)).unwrap().add(&sq_sum(&fused.n5)).unwrap();
+    let grads = loss.mul_scalar(65_536.0).unwrap().backward().unwrap();
     for (label, g_param) in [("p3", &gate.p3.gamma), ("p4", &gate.p4.gamma), ("p5", &gate.p5.gamma)] {
         let g = grads.get(g_param).expect("gamma grad must exist under AMP autocast");
         assert_eq!(g.dtype(), DType::F32);
         let vals = g.to_vec::<f32>().unwrap();
         assert!(vals.iter().all(|v| v.is_finite()), "{label}.gamma grad overflowed under GradScaler(65536)");
         assert!(vals.iter().any(|v| v.abs() > 0.0), "{label}.gamma grad should be non-zero");
+    }
+
+    // On F16-capable GPUs, PredictiveFusionLevel returns F16 under AMP while keeping gamma grads F32.
+    if let Ok(ctx) = folo_gpu::GpuContext::shared()
+        && ctx.summary().device_type != "Cpu"
+        && let Ok(dev) = folo_gpu::init()
+        && folo_core::backend::computes_f16(dev)
+    {
+        let mut gg = PredictiveFusionGate::new([16, 24, 24], &mut Rng::seed(901)).unwrap();
+        gg.to_device(dev).unwrap();
+        let h =
+            |t: &Tensor| t.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_();
+        let nf = OmniNeckFeatures { n3: h(&neck.n3), n4: h(&neck.n4), n5: h(&neck.n5) };
+        let pf = FuturePyramid { f3: h(&prior.f3), f4: h(&prior.f4), f5: h(&prior.f5) };
+        let fg = gg.forward(&nf, &pf).unwrap();
+        assert_eq!((fg.n3.dtype(), fg.n4.dtype(), fg.n5.dtype()), (DType::F16, DType::F16, DType::F16));
+        let l3 = fg.n3.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap();
+        let g3 = l3.mul_scalar(65_536.0).unwrap().backward().unwrap().get(&gg.p3.gamma).unwrap().clone();
+        assert_eq!(g3.dtype(), DType::F32);
+        assert!(
+            g3.to_device(folo_core::Device::Cpu)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
     }
 }
 

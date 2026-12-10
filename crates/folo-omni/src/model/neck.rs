@@ -2,7 +2,7 @@
 //! World → Vision [`PredictiveFusionGate`].
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, is_grad_enabled};
+use folo_core::{DType, NormAct, Tensor, UnaryOp, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, Module, TensorKind, init};
 use folo_vision::model::v2::space_to_depth_2x2;
 
@@ -11,6 +11,21 @@ use super::encoder::{NeckInputs, PerceptionPyramid};
 use super::ops::{ConvGnSilu, GnResBlock, match_dtype, upsample_to};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
+
+/// Run `SiLU(GroupNorm(conv2d_cat(xs)))`, reading `xs` in place without materialising
+/// `Tensor::cat(xs, 1)` on GPU via [`Tensor::conv2d_act_cat`], while using explicit concatenation
+/// on CPU so `grad` and `no_grad` passes stay bit-identical across CPU ISAs.
+#[inline]
+fn conv_gn_silu_cat(layer: &ConvGnSilu, xs: &[&Tensor]) -> Result<Tensor> {
+    if xs.first().is_some_and(|x| x.device().is_gpu()) {
+        let p = layer.conv.config().params();
+        let h = Tensor::conv2d_act_cat(xs, &layer.conv.weight, layer.conv.bias.as_ref(), &p, None)?;
+        Ok(layer.norm.forward_act(&h, NormAct::Silu)?)
+    } else {
+        let cat = Tensor::cat(xs, 1)?;
+        layer.forward(&cat)
+    }
+}
 
 /// Multi-scale detection features emitted by [`OmniNeck`] (or fused by [`PredictiveFusionGate`]).
 #[derive(Debug, Clone)]
@@ -110,15 +125,15 @@ impl OmniNeck {
 
         let td4 = {
             let up5 = upsample_to(p5, [h4, w4])?;
-            let up5_dt = up5.dtype();
-            let td4_cat = Tensor::cat(&[up5, match_dtype(p4, up5_dt)?], 1)?;
-            self.td4_res.forward(&self.td4_proj.forward(&td4_cat)?)?
+            let p4_c = match_dtype(p4, up5.dtype())?;
+            self.td4_res.forward(&conv_gn_silu_cat(&self.td4_proj, &[&up5, &p4_c])?)?
         };
         let p2_spd = self.p2_proj.forward(&space_to_depth_2x2(s2)?)?;
         let up4 = upsample_to(&td4, [h3, w3])?;
         let up4_dt = up4.dtype();
-        let out3_cat = Tensor::cat(&[up4, match_dtype(p3, up4_dt)?, match_dtype(&p2_spd, up4_dt)?], 1)?;
-        let n3 = self.out3_res.forward(&self.out3_proj.forward(&out3_cat)?)?;
+        let p3_c = match_dtype(p3, up4_dt)?;
+        let p2_c = match_dtype(&p2_spd, up4_dt)?;
+        let n3 = self.out3_res.forward(&conv_gn_silu_cat(&self.out3_proj, &[&up4, &p3_c, &p2_c])?)?;
         Ok((n3, td4))
     }
 
@@ -132,14 +147,12 @@ impl OmniNeck {
     /// `out5_res`) from `(n3, td4, p5)`, returning `(n4, n5)`.
     fn forward_bottom_up(&self, n3: &Tensor, td4: &Tensor, p5: &Tensor) -> Result<(Tensor, Tensor)> {
         let d3 = self.down3.forward(n3)?;
-        let d3_dt = d3.dtype();
-        let out4_cat = Tensor::cat(&[d3, match_dtype(td4, d3_dt)?], 1)?;
-        let n4 = self.out4_res.forward(&self.out4_proj.forward(&out4_cat)?)?;
+        let td4_c = match_dtype(td4, d3.dtype())?;
+        let n4 = self.out4_res.forward(&conv_gn_silu_cat(&self.out4_proj, &[&d3, &td4_c])?)?;
 
         let d4 = self.down4.forward(&n4)?;
-        let d4_dt = d4.dtype();
-        let out5_cat = Tensor::cat(&[d4, match_dtype(p5, d4_dt)?], 1)?;
-        let n5 = self.out5_res.forward(&self.out5_proj.forward(&out5_cat)?)?;
+        let p5_c = match_dtype(p5, d4.dtype())?;
+        let n5 = self.out5_res.forward(&conv_gn_silu_cat(&self.out5_proj, &[&d4, &p5_c])?)?;
         Ok((n4, n5))
     }
 
@@ -292,12 +305,24 @@ impl PredictiveFusionLevel {
         let f_c = match_dtype(f, n.dtype())?;
         let diff = f_c.sub(n)?;
         let abs_diff = diff.abs()?;
-        let joined = Tensor::cat(&[n.clone(), f_c, abs_diff], 1)?;
-        let gate = self.gate_conv.forward(&joined)?.sigmoid()?;
+        let gate = if n.device().is_gpu() {
+            let gate_p = self.gate_conv.config().params();
+            Tensor::conv2d_act_cat(
+                &[n, &f_c, &abs_diff],
+                &self.gate_conv.weight,
+                self.gate_conv.bias.as_ref(),
+                &gate_p,
+                Some(UnaryOp::Sigmoid),
+            )?
+        } else {
+            let joined = Tensor::cat(&[n, &f_c, &abs_diff], 1)?;
+            self.gate_conv.forward(&joined)?.sigmoid()?
+        };
 
-        // Mirror `PeakSuppress::apply`: keep `n + gamma * gate * diff` in F32 under AMP autocast
-        // (or mixed dtype) so `sum_to([1, C, 1, 1])` gradients on `gamma` never overflow `F16` under
-        // `GradScaler(65536.0)`.
+        // Keep `n + gamma * gate * diff` in F32 under AMP autocast (or mixed dtype) so
+        // `sum_to([1, C, 1, 1])` gradients on `gamma` never overflow `F16` under
+        // `GradScaler(65536.0)`, then cast the fused feature map back to `dt` (`F16` under AMP)
+        // so downstream `OmniDetectHead` stays in `F16` instead of running in `F32`.
         let dt = gate.dtype();
         let under_autocast = folo_core::autocast_dtype().is_some();
         let upcast = (under_autocast && is_grad_enabled()) || self.gamma.dtype() != dt;
@@ -308,11 +333,7 @@ impl PredictiveFusionLevel {
         let diff_c = match_dtype(&diff, target_dt)?;
         let gamma_c = match_dtype(&self.gamma, target_dt)?;
         let out = n_c.add(&gamma_c.mul(&gate_c)?.mul(&diff_c)?)?;
-        if upcast && (!under_autocast || !is_grad_enabled()) && dt != DType::F32 {
-            match_dtype(&out, dt)
-        } else {
-            Ok(out)
-        }
+        match_dtype(&out, dt)
     }
 }
 
@@ -362,5 +383,484 @@ impl Module for PredictiveFusionGate {
         f("p3", &self.p3);
         f("p4", &self.p4);
         f("p5", &self.p5);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+    use folo_data::Image;
+    use folo_nn::{Forward, Module};
+    use folo_vision::model::v2::space_to_depth_2x2;
+    use folo_vision::nms::NmsConfig;
+    use folo_world::WorldActionConfig;
+
+    use super::{OmniNeck, OmniNeckFeatures, PredictiveFusionGate, PredictiveFusionLevel};
+    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::model::FoloOmniModel;
+    use crate::model::bridge::FuturePyramid;
+    use crate::model::encoder::PerceptionPyramid;
+    use crate::model::ops::{match_dtype, upsample_to};
+
+    fn gpu() -> Option<Device> {
+        let ctx = folo_gpu::GpuContext::shared().ok()?;
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return None;
+        }
+        folo_gpu::init().ok()
+    }
+
+    fn assert_bit_identical(got: &Tensor, want: &Tensor, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        let g: Vec<u32> = got
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let w: Vec<u32> = want
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(g, w, "{label}: not bit-identical");
+    }
+
+    fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+            assert!(
+                (a - b).abs() <= atol + rtol * b.abs(),
+                "{label}[{i}]: got {a}, want {b} (atol={atol}, rtol={rtol})"
+            );
+        }
+    }
+
+    fn ref_neck_forward(neck: &OmniNeck, pyr: &PerceptionPyramid) -> OmniNeckFeatures {
+        let (_, _, h4, w4) = pyr.p4.dims4().unwrap();
+        let (_, _, h3, w3) = pyr.p3.dims4().unwrap();
+        let up5 = upsample_to(&pyr.p5, [h4, w4]).unwrap();
+        let td4_cat = Tensor::cat(&[up5.clone(), match_dtype(&pyr.p4, up5.dtype()).unwrap()], 1).unwrap();
+        let td4 = neck.td4_res.forward(&neck.td4_proj.forward(&td4_cat).unwrap()).unwrap();
+        let p2_spd = neck.p2_proj.forward(&space_to_depth_2x2(&pyr.s2).unwrap()).unwrap();
+        let up4 = upsample_to(&td4, [h3, w3]).unwrap();
+        let up4_dt = up4.dtype();
+        let out3_cat = Tensor::cat(
+            &[up4, match_dtype(&pyr.p3, up4_dt).unwrap(), match_dtype(&p2_spd, up4_dt).unwrap()],
+            1,
+        )
+        .unwrap();
+        let n3 = neck.out3_res.forward(&neck.out3_proj.forward(&out3_cat).unwrap()).unwrap();
+        let d3 = neck.down3.forward(&n3).unwrap();
+        let out4_cat = Tensor::cat(&[d3.clone(), match_dtype(&td4, d3.dtype()).unwrap()], 1).unwrap();
+        let n4 = neck.out4_res.forward(&neck.out4_proj.forward(&out4_cat).unwrap()).unwrap();
+        let d4 = neck.down4.forward(&n4).unwrap();
+        let out5_cat = Tensor::cat(&[d4.clone(), match_dtype(&pyr.p5, d4.dtype()).unwrap()], 1).unwrap();
+        let n5 = neck.out5_res.forward(&neck.out5_proj.forward(&out5_cat).unwrap()).unwrap();
+        OmniNeckFeatures { n3, n4, n5 }
+    }
+
+    fn ref_fusion_level(lvl: &PredictiveFusionLevel, n: &Tensor, f: &Tensor) -> Tensor {
+        let f_c = match_dtype(f, n.dtype()).unwrap();
+        let diff = f_c.sub(n).unwrap();
+        let joined = Tensor::cat(&[n.clone(), f_c, diff.abs().unwrap()], 1).unwrap();
+        let gate = lvl.gate_conv.forward(&joined).unwrap().sigmoid().unwrap();
+        n.add(&lvl.gamma.mul(&gate).unwrap().mul(&diff).unwrap()).unwrap()
+    }
+
+    fn make_pyr(b: usize, rng: &mut Rng) -> PerceptionPyramid {
+        let [c0, c1, c2, c3, c4, c5] = OmniScale::TinyTest.spec().encoder;
+        PerceptionPyramid {
+            s0: Tensor::zeros([b, c0, 32, 32]),
+            s1: Tensor::zeros([b, c1, 16, 16]),
+            s2: Tensor::randn([b, c2, 8, 8], 0.0, 0.5, rng),
+            p3: Tensor::randn([b, c3, 4, 4], 0.0, 0.5, rng),
+            p4: Tensor::randn([b, c4, 2, 2], 0.0, 0.5, rng),
+            p5: Tensor::randn([b, c5, 1, 1], 0.0, 0.5, rng),
+            scene_vec: Tensor::zeros([b, 2 * c5]),
+        }
+    }
+
+    fn pyr_to(pyr: &PerceptionPyramid, dev: Device, dt: DType, req: bool) -> PerceptionPyramid {
+        let mv = |t: &Tensor| {
+            let x = t.detach().to_device(dev).unwrap().to_dtype(dt).unwrap();
+            if req { x.requires_grad_() } else { x }
+        };
+        PerceptionPyramid {
+            s0: mv(&pyr.s0),
+            s1: mv(&pyr.s1),
+            s2: mv(&pyr.s2),
+            p3: mv(&pyr.p3),
+            p4: mv(&pyr.p4),
+            p5: mv(&pyr.p5),
+            scene_vec: mv(&pyr.scene_vec),
+        }
+    }
+
+    #[test]
+    fn omni_neck_conv2d_act_cat_parity_cpu_gpu_f16_amp() {
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        );
+        let neck_cpu = OmniNeck::new(&cfg, &mut Rng::seed(1201)).unwrap();
+        let mut rng = Rng::seed(1202);
+        let pyr_cpu = make_pyr(2, &mut rng);
+        let spec = OmniScale::TinyTest.spec();
+        let w3 = Tensor::randn([2, spec.neck[0], 4, 4], 0.0, 0.3, &mut rng);
+        let w4 = Tensor::randn([2, spec.neck[1], 2, 2], 0.0, 0.3, &mut rng);
+        let w5 = Tensor::randn([2, spec.neck[2], 1, 1], 0.0, 0.3, &mut rng);
+
+        // 1. CPU no_grad forward parity (full + pair_last with batch narrow slices).
+        let (out_ev, ref_ev, pair_out) = {
+            let _ng = no_grad();
+            let o = neck_cpu.forward(&pyr_cpu).unwrap();
+            let r = ref_neck_forward(&neck_cpu, &pyr_cpu);
+            let p = neck_cpu.forward_pair_last_with_prev_n3(&pyr_cpu, 1).unwrap();
+            (o, r, p)
+        };
+        assert_bit_identical(&out_ev.n3, &ref_ev.n3, "neck cpu no_grad n3");
+        assert_bit_identical(&out_ev.n4, &ref_ev.n4, "neck cpu no_grad n4");
+        assert_bit_identical(&out_ev.n5, &ref_ev.n5, "neck cpu no_grad n5");
+        assert_close(&pair_out.0.n4, &ref_ev.n4.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "neck pair n4");
+        assert_close(&pair_out.0.n5, &ref_ev.n5.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "neck pair n5");
+
+        // 2. CPU autograd forward & backward parity (plus bit-exact grad vs no_grad parity).
+        let p_tr = pyr_to(&pyr_cpu, Device::Cpu, DType::F32, true);
+        let p_rf = pyr_to(&pyr_cpu, Device::Cpu, DType::F32, true);
+        let o_tr = neck_cpu.forward(&p_tr).unwrap();
+        let o_rf = ref_neck_forward(&neck_cpu, &p_rf);
+        assert_bit_identical(&o_tr.n3, &out_ev.n3, "neck cpu grad vs no_grad n3");
+        assert_bit_identical(&o_tr.n4, &out_ev.n4, "neck cpu grad vs no_grad n4");
+        assert_bit_identical(&o_tr.n5, &out_ev.n5, "neck cpu grad vs no_grad n5");
+        let loss_of = |o: &OmniNeckFeatures, w3: &Tensor, w4: &Tensor, w5: &Tensor| {
+            o.n3.to_dtype(DType::F32)
+                .unwrap()
+                .mul(w3)
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .add(&o.n4.to_dtype(DType::F32).unwrap().mul(w4).unwrap().mean_all().unwrap())
+                .unwrap()
+                .add(&o.n5.to_dtype(DType::F32).unwrap().mul(w5).unwrap().mean_all().unwrap())
+                .unwrap()
+        };
+        let g_tr = loss_of(&o_tr, &w3, &w4, &w5).backward().unwrap();
+        let g_rf = loss_of(&o_rf, &w3, &w4, &w5).backward().unwrap();
+        for (name, p) in neck_cpu.named_parameters() {
+            assert_close(
+                g_tr.get(&p).unwrap(),
+                g_rf.get(&p).unwrap(),
+                1e-5,
+                1e-5,
+                &format!("neck cpu grad {name}"),
+            );
+        }
+
+        // 3. GPU F32, GPU F16, and GPU AMP parity.
+        let Some(dev) = gpu() else { return };
+        let mut neck_gpu = OmniNeck::new(&cfg, &mut Rng::seed(1201)).unwrap();
+        neck_gpu.to_device(dev).unwrap();
+        let p_g = pyr_to(&pyr_cpu, dev, DType::F32, false);
+        let (w3_g, w4_g, w5_g) =
+            (w3.to_device(dev).unwrap(), w4.to_device(dev).unwrap(), w5.to_device(dev).unwrap());
+        let (o_ge, pair_g) = {
+            let _ng = no_grad();
+            (neck_gpu.forward(&p_g).unwrap(), neck_gpu.forward_pair_last_with_prev_n3(&p_g, 1).unwrap())
+        };
+        assert_close(&o_ge.n3, &ref_ev.n3, 3e-4, 3e-4, "neck gpu f32 no_grad n3");
+        assert_close(&o_ge.n4, &ref_ev.n4, 3e-4, 3e-4, "neck gpu f32 no_grad n4");
+        assert_close(&o_ge.n5, &ref_ev.n5, 3e-4, 3e-4, "neck gpu f32 no_grad n5");
+        assert_close(&pair_g.0.n4, &ref_ev.n4.narrow(0, 1, 1).unwrap(), 3e-4, 3e-4, "neck gpu pair n4");
+
+        let p_gt = pyr_to(&pyr_cpu, dev, DType::F32, true);
+        let g_gt = loss_of(&neck_gpu.forward(&p_gt).unwrap(), &w3_g, &w4_g, &w5_g).backward().unwrap();
+        for ((name, pc), (_, pg)) in neck_cpu.named_parameters().into_iter().zip(neck_gpu.named_parameters())
+        {
+            assert_close(
+                g_gt.get(&pg).unwrap(),
+                g_rf.get(&pc).unwrap(),
+                8e-4,
+                8e-4,
+                &format!("neck gpu f32 grad {name}"),
+            );
+        }
+
+        if folo_core::backend::computes_f16(dev) {
+            let p_amp_ev = pyr_to(&pyr_cpu, dev, DType::F16, false);
+            let o_amp_ev = {
+                let _ng = no_grad();
+                with_autocast(true, || neck_gpu.forward(&p_amp_ev).unwrap())
+            };
+            assert_eq!(
+                (o_amp_ev.n3.dtype(), o_amp_ev.n4.dtype(), o_amp_ev.n5.dtype()),
+                (DType::F16, DType::F16, DType::F16)
+            );
+            assert_close(&o_amp_ev.n3, &ref_ev.n3, 3e-2, 3e-2, "neck gpu amp no_grad n3");
+
+            let p_amp = pyr_to(&pyr_cpu, dev, DType::F16, true);
+            let o_amp = with_autocast(true, || neck_gpu.forward(&p_amp).unwrap());
+            assert_eq!(
+                (o_amp.n3.dtype(), o_amp.n4.dtype(), o_amp.n5.dtype()),
+                (DType::F16, DType::F16, DType::F16)
+            );
+            let g_amp =
+                loss_of(&o_amp, &w3_g, &w4_g, &w5_g).mul_scalar(65_536.0).unwrap().backward().unwrap();
+            for (name, p) in neck_gpu.named_parameters() {
+                let g = g_amp.get(&p).unwrap_or_else(|| panic!("neck amp missing grad {name}"));
+                assert_eq!(g.dtype(), DType::F32, "neck amp grad dtype {name}");
+                let vals = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+                assert!(vals.iter().all(|v| v.is_finite()), "neck amp non-finite grad {name}");
+            }
+
+            let mut neck_f16 = OmniNeck::new(&cfg, &mut Rng::seed(1201)).unwrap();
+            neck_f16.to_dtype(DType::F16).unwrap();
+            neck_f16.to_device(dev).unwrap();
+            let o_f16 = {
+                let _ng = no_grad();
+                neck_f16.forward(&p_amp_ev).unwrap()
+            };
+            assert_eq!(
+                (o_f16.n3.dtype(), o_f16.n4.dtype(), o_f16.n5.dtype()),
+                (DType::F16, DType::F16, DType::F16)
+            );
+            assert_close(&o_f16.n3, &ref_ev.n3, 3e-2, 3e-2, "neck gpu f16 eval n3");
+            assert_close(&o_f16.n4, &ref_ev.n4, 3e-2, 3e-2, "neck gpu f16 eval n4");
+            assert_close(&o_f16.n5, &ref_ev.n5, 3e-2, 3e-2, "neck gpu f16 eval n5");
+        }
+    }
+
+    #[test]
+    fn predictive_fusion_gate_conv_cat_and_amp_f16_grad_scaler() {
+        let mut rng = Rng::seed(1301);
+        let gate_cpu = PredictiveFusionGate::new([16, 24, 24], &mut rng).unwrap();
+        {
+            let _ng = no_grad();
+            for g in [&gate_cpu.p3.gamma, &gate_cpu.p4.gamma, &gate_cpu.p5.gamma] {
+                g.copy_from(&Tensor::randn(g.dims(), 0.0, 0.4, &mut rng)).unwrap();
+            }
+        }
+        let n3 = Tensor::randn([2, 16, 8, 8], 0.0, 0.8, &mut rng);
+        let n4 = Tensor::randn([2, 24, 4, 4], 0.0, 0.8, &mut rng);
+        let n5 = Tensor::randn([2, 24, 2, 2], 0.0, 0.8, &mut rng);
+        let f3 = Tensor::randn([2, 16, 8, 8], 0.0, 0.8, &mut rng);
+        let f4 = Tensor::randn([2, 24, 4, 4], 0.0, 0.8, &mut rng);
+        let f5 = Tensor::randn([2, 24, 2, 2], 0.0, 0.8, &mut rng);
+        let w3 = Tensor::randn([2, 16, 8, 8], 0.0, 0.3, &mut rng);
+
+        // 1. CPU no_grad & autograd bit-exact parity against explicit cat + sigmoid reference.
+        let (ev_got, ev_ref) = {
+            let _ng = no_grad();
+            (gate_cpu.p3.forward(&n3, &f3).unwrap(), ref_fusion_level(&gate_cpu.p3, &n3, &f3))
+        };
+        assert_bit_identical(&ev_got, &ev_ref, "fusion cpu no_grad p3");
+
+        let (n3_t, f3_t) = (n3.detach().requires_grad_(), f3.detach().requires_grad_());
+        let (n3_r, f3_r) = (n3.detach().requires_grad_(), f3.detach().requires_grad_());
+        let y_t = gate_cpu.p3.forward(&n3_t, &f3_t).unwrap();
+        let y_r = ref_fusion_level(&gate_cpu.p3, &n3_r, &f3_r);
+        assert_bit_identical(&y_t, &ev_got, "fusion cpu grad vs no_grad p3");
+        assert_bit_identical(&y_t, &y_r, "fusion cpu train p3");
+        let g_t = y_t.mul(&w3).unwrap().mean_all().unwrap().backward().unwrap();
+        let g_r = y_r.mul(&w3).unwrap().mean_all().unwrap().backward().unwrap();
+        assert_close(g_t.get(&n3_t).unwrap(), g_r.get(&n3_r).unwrap(), 1e-5, 1e-5, "fusion cpu dn3");
+        assert_close(g_t.get(&f3_t).unwrap(), g_r.get(&f3_r).unwrap(), 1e-5, 1e-5, "fusion cpu df3");
+        for (name, p) in gate_cpu.p3.named_parameters() {
+            assert_close(
+                g_t.get(&p).unwrap(),
+                g_r.get(&p).unwrap(),
+                1e-5,
+                1e-5,
+                &format!("fusion cpu grad {name}"),
+            );
+        }
+
+        // 2. GPU F32, F16, AMP F16 output + GradScaler(65536.0) safety + ForwardPlans replay.
+        let Some(dev) = gpu() else { return };
+        let mut gate_gpu = PredictiveFusionGate::new([16, 24, 24], &mut Rng::seed(1301)).unwrap();
+        {
+            let _ng = no_grad();
+            for ((_, pc), (_, pg)) in gate_cpu.named_parameters().into_iter().zip(gate_gpu.named_parameters())
+            {
+                pg.copy_from(&pc).unwrap();
+            }
+        }
+        gate_gpu.to_device(dev).unwrap();
+
+        let (n3_g, f3_g, w3_g) =
+            (n3.to_device(dev).unwrap(), f3.to_device(dev).unwrap(), w3.to_device(dev).unwrap());
+        let y_ge = {
+            let _ng = no_grad();
+            gate_gpu.p3.forward(&n3_g, &f3_g).unwrap()
+        };
+        assert_close(&y_ge, &ev_ref, 2e-4, 2e-4, "fusion gpu f32 no_grad");
+
+        let (n3_gt, f3_gt) = (n3_g.detach().requires_grad_(), f3_g.detach().requires_grad_());
+        let g_gt = gate_gpu
+            .p3
+            .forward(&n3_gt, &f3_gt)
+            .unwrap()
+            .mul(&w3_g)
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_close(g_gt.get(&n3_gt).unwrap(), g_r.get(&n3_r).unwrap(), 5e-4, 5e-4, "fusion gpu f32 dn3");
+        assert_close(
+            g_gt.get(&gate_gpu.p3.gamma).unwrap(),
+            g_r.get(&gate_cpu.p3.gamma).unwrap(),
+            5e-4,
+            5e-4,
+            "fusion gpu f32 dgamma",
+        );
+
+        if folo_core::backend::computes_f16(dev) {
+            // Pure F16 inference.
+            let mut gate_f16 = PredictiveFusionGate::new([16, 24, 24], &mut Rng::seed(1301)).unwrap();
+            {
+                let _ng = no_grad();
+                for ((_, pc), (_, pf)) in
+                    gate_cpu.named_parameters().into_iter().zip(gate_f16.named_parameters())
+                {
+                    pf.copy_from(&pc).unwrap();
+                }
+            }
+            gate_f16.to_dtype(DType::F16).unwrap();
+            gate_f16.to_device(dev).unwrap();
+            let y_f16 = {
+                let _ng = no_grad();
+                gate_f16
+                    .p3
+                    .forward(&n3_g.to_dtype(DType::F16).unwrap(), &f3_g.to_dtype(DType::F16).unwrap())
+                    .unwrap()
+            };
+            assert_eq!(y_f16.dtype(), DType::F16);
+            assert_close(&y_f16, &ev_ref, 2e-2, 2e-2, "fusion gpu f16 no_grad");
+
+            // GPU AMP training: PredictiveFusionLevel MUST return F16 while keeping gamma grads F32 & finite
+            // under GradScaler(65536.0) even on a large spatial map (2 * 32 * 32 = 2048 elements/ch).
+            let big_n3 = Tensor::randn([2, 16, 32, 32], 0.0, 1.0, &mut rng)
+                .to_device(dev)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap()
+                .requires_grad_();
+            let big_f3 = Tensor::randn([2, 16, 32, 32], 0.0, 1.0, &mut rng)
+                .to_device(dev)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap()
+                .requires_grad_();
+            let neck_amp = OmniNeckFeatures {
+                n3: big_n3,
+                n4: n4.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_(),
+                n5: n5.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_(),
+            };
+            let prior_amp = FuturePyramid {
+                f3: big_f3,
+                f4: f4.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_(),
+                f5: f5.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_(),
+            };
+            let fused_amp = with_autocast(true, || gate_gpu.forward(&neck_amp, &prior_amp).unwrap());
+            assert_eq!(fused_amp.n3.dtype(), DType::F16, "AMP fused n3 must stay F16 for OmniDetectHead");
+            assert_eq!(fused_amp.n4.dtype(), DType::F16, "AMP fused n4 must stay F16 for OmniDetectHead");
+            assert_eq!(fused_amp.n5.dtype(), DType::F16, "AMP fused n5 must stay F16 for OmniDetectHead");
+
+            // Mean loss scaled by GradScaler(65536.0): per-element grad stays finite in F16 while
+            // sum_to([1, C, 1, 1]) over 2048 elements stays strictly F32 and overflow-free.
+            let amp_loss = fused_amp
+                .n3
+                .to_dtype(DType::F32)
+                .unwrap()
+                .square()
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .add(&fused_amp.n4.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
+                .unwrap()
+                .add(&fused_amp.n5.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
+                .unwrap()
+                .mul_scalar(65_536.0)
+                .unwrap();
+            let grads_amp = amp_loss.backward().unwrap();
+            for (lbl, p) in
+                [("p3", &gate_gpu.p3.gamma), ("p4", &gate_gpu.p4.gamma), ("p5", &gate_gpu.p5.gamma)]
+            {
+                let g = grads_amp.get(p).unwrap_or_else(|| panic!("missing AMP {lbl}.gamma grad"));
+                assert_eq!(g.dtype(), DType::F32, "{lbl}.gamma grad must stay F32");
+                let vals = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+                assert!(
+                    vals.iter().all(|v| v.is_finite()),
+                    "{lbl}.gamma grad overflowed under GradScaler(65536)"
+                );
+                assert!(vals.iter().any(|v| v.abs() > 0.0), "{lbl}.gamma grad must be non-zero");
+            }
+
+            // End-to-end FoloOmniModel::forward_vision_with_prior under GPU AMP keeps OmniDetectHead in F16.
+            let cfg = OmniModelConfig::new(
+                OmniScale::TinyTest,
+                [32, 32],
+                3,
+                2,
+                WorldActionConfig::Discrete { num_actions: 4 },
+            );
+            let mut omni = FoloOmniModel::new(cfg, &mut Rng::seed(1309)).unwrap();
+            omni.to_device(dev).unwrap();
+            let spec = OmniScale::TinyTest.spec();
+            let x_in = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+            let prior_in = FuturePyramid {
+                f3: Tensor::randn([2, spec.neck[0], 4, 4], 0.0, 0.5, &mut rng)
+                    .to_device(dev)
+                    .unwrap()
+                    .to_dtype(DType::F16)
+                    .unwrap(),
+                f4: Tensor::randn([2, spec.neck[1], 2, 2], 0.0, 0.5, &mut rng)
+                    .to_device(dev)
+                    .unwrap()
+                    .to_dtype(DType::F16)
+                    .unwrap(),
+                f5: Tensor::randn([2, spec.neck[2], 1, 1], 0.0, 0.5, &mut rng)
+                    .to_device(dev)
+                    .unwrap()
+                    .to_dtype(DType::F16)
+                    .unwrap(),
+            };
+            let (head, fused_neck, _) =
+                with_autocast(true, || omni.forward_vision_with_prior(&x_in, &prior_in).unwrap());
+            assert_eq!(fused_neck.n3.dtype(), DType::F16);
+            assert_eq!(head.box_raw.dtype(), DType::F16, "OmniDetectHead box_raw must run in F16 under AMP");
+            assert_eq!(head.cls_raw.dtype(), DType::F16, "OmniDetectHead cls_raw must run in F16 under AMP");
+
+            // Verify ForwardPlans replay in detect_image stays 100% intact with conv2d_act_cat active.
+            omni.eval();
+            let img = Image { width: 32, height: 32, data: vec![128u8; 32 * 32 * 3] };
+            let nms = NmsConfig::default();
+            for _ in 0..5 {
+                let _ = omni.detect_image(&img, &nms, 0.25).unwrap();
+            }
+            assert!(
+                omni.vision_plan_replays() >= 3,
+                "expected ForwardPlans replays >= 3 in detect_image (replays={}, refusal={:?})",
+                omni.vision_plan_replays(),
+                omni.vision_plan_refusal()
+            );
+            assert!(omni.vision_plan_refusal().is_none());
+        }
     }
 }

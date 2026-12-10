@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{NormAct, Tensor};
 use folo_nn::{Forward, MaxPool2d, Module, RoPE2d};
 use folo_world::BottleneckAttnBlock;
 
@@ -63,14 +63,28 @@ impl OmniSppf {
         Ok(Self { cv1, pool, cv2 })
     }
 
-    /// Run `cv2(cat[y0, pool(y0), pool^2(y0), pool^3(y0)])`.
+    /// Run `cv2(cat[y0, pool(y0), pool^2(y0), pool^3(y0)])`, reading the four pyramid branches in
+    /// place via [`Tensor::conv2d_act_cat`] on GPU while preserving bit-exact CPU `grad`/`no_grad`
+    /// parity via explicit concatenation.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let y0 = self.cv1.forward(x)?;
         let y1 = self.pool.forward(&y0)?;
         let y2 = self.pool.forward(&y1)?;
         let y3 = self.pool.forward(&y2)?;
-        let cat = Tensor::cat(&[y0, y1, y2, y3], 1)?;
-        self.cv2.forward(&cat)
+        if x.device().is_gpu() {
+            let p = self.cv2.conv.config().params();
+            let h = Tensor::conv2d_act_cat(
+                &[&y0, &y1, &y2, &y3],
+                &self.cv2.conv.weight,
+                self.cv2.conv.bias.as_ref(),
+                &p,
+                None,
+            )?;
+            Ok(self.cv2.norm.forward_act(&h, NormAct::Silu)?)
+        } else {
+            let cat = Tensor::cat(&[y0, y1, y2, y3], 1)?;
+            self.cv2.forward(&cat)
+        }
     }
 }
 
@@ -310,5 +324,180 @@ impl Module for OmniPerceptionEncoder {
         f("sppf", &self.sppf);
         f("p5_rope", self.p5_rope.as_ref());
         f("p5_attn", self.p5_attn.as_ref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+    use folo_nn::{Forward, Module};
+
+    use super::OmniSppf;
+
+    fn gpu() -> Option<Device> {
+        let ctx = folo_gpu::GpuContext::shared().ok()?;
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return None;
+        }
+        folo_gpu::init().ok()
+    }
+
+    fn assert_bit_identical(got: &Tensor, want: &Tensor, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        let g: Vec<u32> = got
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let w: Vec<u32> = want
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_device(Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(g, w, "{label}: not bit-identical");
+    }
+
+    fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+            assert!(
+                (a - b).abs() <= atol + rtol * b.abs(),
+                "{label}[{i}]: got {a}, want {b} (atol={atol}, rtol={rtol})"
+            );
+        }
+    }
+
+    fn ref_sppf_forward(sppf: &OmniSppf, x: &Tensor) -> Tensor {
+        let y0 = sppf.cv1.forward(x).unwrap();
+        let y1 = sppf.pool.forward(&y0).unwrap();
+        let y2 = sppf.pool.forward(&y1).unwrap();
+        let y3 = sppf.pool.forward(&y2).unwrap();
+        let cat = Tensor::cat(&[y0, y1, y2, y3], 1).unwrap();
+        sppf.cv2.forward(&cat).unwrap()
+    }
+
+    #[test]
+    fn omni_sppf_conv2d_act_cat_parity_cpu_gpu_f16_amp() {
+        let mut rng = Rng::seed(1101);
+        let sppf_cpu = OmniSppf::new(16, 4, &mut rng).unwrap();
+        let x_cpu = Tensor::randn([2, 16, 6, 6], 0.0, 0.5, &mut rng);
+        let w_loss = Tensor::randn([2, 16, 6, 6], 0.0, 0.3, &mut rng);
+
+        // 1. CPU no_grad forward parity vs explicit cat + cv2.
+        let (y_eval, y_ref_eval) = {
+            let _ng = no_grad();
+            (sppf_cpu.forward(&x_cpu).unwrap(), ref_sppf_forward(&sppf_cpu, &x_cpu))
+        };
+        assert_bit_identical(&y_eval, &y_ref_eval, "sppf cpu no_grad");
+
+        // 2. CPU autograd forward & backward parity (plus bit-exact grad vs no_grad parity).
+        let x_grad = x_cpu.detach().requires_grad_();
+        let x_ref_grad = x_cpu.detach().requires_grad_();
+        let y_tr = sppf_cpu.forward(&x_grad).unwrap();
+        let y_ref_tr = ref_sppf_forward(&sppf_cpu, &x_ref_grad);
+        assert_bit_identical(&y_tr, &y_eval, "sppf cpu grad vs no_grad");
+        assert_bit_identical(&y_tr, &y_ref_tr, "sppf cpu train fwd");
+        let g_tr = y_tr.mul(&w_loss).unwrap().mean_all().unwrap().backward().unwrap();
+        let g_ref = y_ref_tr.mul(&w_loss).unwrap().mean_all().unwrap().backward().unwrap();
+        assert_close(g_tr.get(&x_grad).unwrap(), g_ref.get(&x_ref_grad).unwrap(), 1e-5, 1e-5, "sppf cpu dx");
+        for (name, p) in sppf_cpu.named_parameters() {
+            assert_close(
+                g_tr.get(&p).unwrap(),
+                g_ref.get(&p).unwrap(),
+                1e-5,
+                1e-5,
+                &format!("sppf cpu grad {name}"),
+            );
+        }
+
+        // 3. GPU F32, GPU F16, and GPU AMP (GradScaler 65536.0) parity.
+        let Some(dev) = gpu() else { return };
+        let mut sppf_gpu = OmniSppf::new(16, 4, &mut Rng::seed(1101)).unwrap();
+        sppf_gpu.to_device(dev).unwrap();
+
+        let x_g = x_cpu.to_device(dev).unwrap();
+        let w_g = w_loss.to_device(dev).unwrap();
+        let y_g_eval = {
+            let _ng = no_grad();
+            sppf_gpu.forward(&x_g).unwrap()
+        };
+        assert_close(&y_g_eval, &y_ref_eval, 2e-4, 2e-4, "sppf gpu f32 no_grad");
+
+        let x_g_tr = x_g.detach().requires_grad_();
+        let y_g_tr = sppf_gpu.forward(&x_g_tr).unwrap();
+        assert_close(&y_g_tr, &y_ref_tr, 2e-4, 2e-4, "sppf gpu f32 train fwd");
+        let g_g = y_g_tr.mul(&w_g).unwrap().mean_all().unwrap().backward().unwrap();
+        assert_close(
+            g_g.get(&x_g_tr).unwrap(),
+            g_ref.get(&x_ref_grad).unwrap(),
+            5e-4,
+            5e-4,
+            "sppf gpu f32 dx",
+        );
+        for ((name, pc), (_, pg)) in sppf_cpu.named_parameters().into_iter().zip(sppf_gpu.named_parameters())
+        {
+            assert_close(
+                g_g.get(&pg).unwrap(),
+                g_ref.get(&pc).unwrap(),
+                5e-4,
+                5e-4,
+                &format!("sppf gpu f32 grad {name}"),
+            );
+        }
+
+        if folo_core::backend::computes_f16(dev) {
+            // GPU AMP training + GradScaler(65536.0) + AMP no_grad conv2d_act_cat.
+            let y_amp_eval = {
+                let _ng = no_grad();
+                with_autocast(true, || sppf_gpu.forward(&x_g.to_dtype(DType::F16).unwrap()).unwrap())
+            };
+            assert_eq!(y_amp_eval.dtype(), DType::F16);
+            assert_close(&y_amp_eval, &y_ref_eval, 2e-2, 2e-2, "sppf gpu amp no_grad");
+
+            let x_amp = x_g.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+            let y_amp = with_autocast(true, || sppf_gpu.forward(&x_amp).unwrap());
+            assert_eq!(y_amp.dtype(), DType::F16);
+            assert_close(&y_amp, &y_ref_tr, 2e-2, 2e-2, "sppf gpu amp train fwd");
+            let scaled = y_amp
+                .to_dtype(DType::F32)
+                .unwrap()
+                .mul(&w_g)
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .mul_scalar(65_536.0)
+                .unwrap();
+            let g_amp = scaled.backward().unwrap();
+            for (name, p) in sppf_gpu.named_parameters() {
+                let g = g_amp.get(&p).unwrap_or_else(|| panic!("sppf amp missing grad {name}"));
+                assert_eq!(g.dtype(), DType::F32, "sppf amp grad dtype {name}");
+                let vals = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+                assert!(vals.iter().all(|v| v.is_finite()), "sppf amp non-finite grad {name}");
+            }
+
+            // Pure F16 inference.
+            let mut sppf_f16 = OmniSppf::new(16, 4, &mut Rng::seed(1101)).unwrap();
+            sppf_f16.to_dtype(DType::F16).unwrap();
+            sppf_f16.to_device(dev).unwrap();
+            let y_f16 = {
+                let _ng = no_grad();
+                sppf_f16.forward(&x_g.to_dtype(DType::F16).unwrap()).unwrap()
+            };
+            assert_eq!(y_f16.dtype(), DType::F16);
+            assert_close(&y_f16, &y_ref_eval, 2e-2, 2e-2, "sppf gpu f16 eval");
+        }
     }
 }
