@@ -2,6 +2,7 @@
 
 mod copy;
 mod elementwise;
+mod flash_attn;
 mod fused;
 mod inplace;
 pub(crate) mod muon;

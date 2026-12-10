@@ -27,7 +27,9 @@
 //! - `layout.rs`: permute, concat, nearest upsampling and f32 / f16 casts (upsampling for the backend too).
 //! - `norm/`: train-mode BatchNorm + activation; `layer_norm/`: fused F32/F16 LayerNorm (+ AdaLN) & RMSNorm;
 //!   `group_norm/`: fused F32/F16 GroupNorm (+ optional FiLM + GELU/SiLU); `swiglu.rs`: fused F32/F16 SwiGLU;
-//!   `rope.rs`: fused F32/F16 2-D spatial RoPE (`rope2d`); `rng.rs`: deterministic Philox-4x32-10 PRNG;
+//!   `rope/`: fused F32/F16 2-D spatial RoPE (`rope2d`) and fused QKV+QK-RMSNorm+RoPE2d (`qkv.rs`);
+//!   `flash_attn/`: fused online-softmax FlashAttention forward + backward (Tensor-Core `coop_f16` + portable);
+//!   `rng.rs`: deterministic Philox-4x32-10 PRNG;
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing and detection-head candidates; `detect.rs`: the assigner and detection loss;
 //!   `detect_sites.rs`: candidate-first detection.
@@ -46,6 +48,7 @@ pub mod detect_sites;
 pub mod distill;
 pub mod elementwise;
 pub mod ew;
+pub mod flash_attn;
 pub mod gemm;
 pub mod gemm_cat;
 pub mod group_norm;
@@ -96,6 +99,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         distill::DEFS,
         elementwise::DEFS,
         ew::DEFS,
+        flash_attn::DEFS,
         gemm::DEFS,
         group_norm::DEFS,
         layer_norm::DEFS,

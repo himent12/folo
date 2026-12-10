@@ -294,3 +294,56 @@ pub struct RunningUpdate<'a> {
     /// Batch statistic weight.
     pub momentum: f32,
 }
+
+/// 2-D spatial rotary tables `(cos_h, sin_h, cos_w, sin_w)` for [`super::Backend::qkv_qk_norm_rope2d`].
+#[derive(Clone, Copy, Debug)]
+pub struct Rope2dViews<'a> {
+    /// Y-axis cosine table `[grid_h, head_dim / 4]`.
+    pub cos_h: View<'a>,
+    /// Y-axis sine table `[grid_h, head_dim / 4]`.
+    pub sin_h: View<'a>,
+    /// X-axis cosine table `[grid_w, head_dim / 4]`.
+    pub cos_w: View<'a>,
+    /// X-axis sine table `[grid_w, head_dim / 4]`.
+    pub sin_w: View<'a>,
+    /// Spatial grid height (`grid_h * grid_w == N`).
+    pub grid_h: usize,
+    /// Spatial grid width (`grid_h * grid_w == N`).
+    pub grid_w: usize,
+}
+
+/// Parameters for [`super::Backend::qkv_qk_norm_rope2d`] and [`super::Backend::qkv_qk_norm_rope2d_backward`].
+#[derive(Clone, Copy, Debug)]
+pub struct QkvNormRopeParams<'a> {
+    /// Number of attention heads `H` (`3 * D` input has `D = H * head_dim`).
+    pub num_heads: usize,
+    /// Apply per-head RMSNorm to Q and K before optional 2-D RoPE.
+    pub qk_norm: bool,
+    /// Optional per-head RMSNorm scale `[head_dim]` for Q.
+    pub w_q: Option<View<'a>>,
+    /// Optional per-head RMSNorm scale `[head_dim]` for K.
+    pub w_k: Option<View<'a>>,
+    /// RMSNorm epsilon for Q.
+    pub eps_q: f32,
+    /// RMSNorm epsilon for K.
+    pub eps_k: f32,
+    /// Optional 2-D spatial RoPE tables applied to Q and K.
+    pub rope2d: Option<Rope2dViews<'a>>,
+    /// Save `[2, B, H, N]` F32 `(rstd_q, rstd_k)` for backward (ignored when `!qk_norm`).
+    pub save_rstd: bool,
+}
+
+/// Parameters for [`super::Backend::flash_attn`] and [`super::Backend::flash_attn_backward`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlashAttnParams {
+    /// Attention score scale (typically `1 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// Apply causal lower-triangular masking (`k_pos <= past_len + q_pos`).
+    pub causal: bool,
+    /// Number of cached prefix keys preceding query index 0 (`0` for full self-attention).
+    pub past_len: usize,
+    /// Output (and backward `grad`) layout: `false` = `[B, H, N_q, head_dim]`, `true` = `[B, N_q, H, head_dim]`.
+    pub out_bnhd: bool,
+    /// Save `[B, H, N_q]` F32 logsumexp `L` for backward.
+    pub save_lse: bool,
+}
