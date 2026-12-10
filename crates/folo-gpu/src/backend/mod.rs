@@ -375,6 +375,12 @@ pub fn is_device_lost(e: &Error) -> bool {
     matches!(e, Error::Backend { backend, msg } if *backend == BACKEND_NAME && msg.starts_with(lost.as_str()))
 }
 
+/// Whether `e` is this backend reporting [`GpuError::OutOfMemory`].
+pub fn is_out_of_memory(e: &Error) -> bool {
+    let oom = GpuError::OutOfMemory(String::new()).to_string();
+    matches!(e, Error::Backend { backend, msg } if *backend == BACKEND_NAME && msg.starts_with(oom.as_str()))
+}
+
 impl From<GpuError> for Error {
     fn from(e: GpuError) -> Self {
         core_err(e)

@@ -1,6 +1,6 @@
 //! Adapter selection, device creation, [`AdapterSummary`], and the process-wide shared context.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(target_arch = "wasm32")]
@@ -14,7 +14,7 @@ use super::{
 use crate::error::{GpuError, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lock_unpoison;
-use crate::pool::BufferPool;
+use crate::pool::{BufferPool, VramCounters};
 use crate::profile::Profiler;
 
 /// Adapter summary reported by `folo doctor`.
@@ -342,10 +342,20 @@ impl GpuContext {
             request(features, false).await.map_err(|e| GpuError::RequestDevice(e.to_string()))?
         };
         let errors: Arc<Mutex<Vec<String>>> = Arc::default();
-        let sink = errors.clone();
-        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-            if let Ok(mut v) = sink.lock() {
-                v.push(e.to_string());
+        let oom: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let oom_error: Arc<Mutex<Option<String>>> = Arc::default();
+        let (sink, oom_flag, oom_sink) = (errors.clone(), oom.clone(), oom_error.clone());
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| match e {
+            wgpu::Error::OutOfMemory { source } => {
+                if let Ok(mut slot) = oom_sink.lock() {
+                    slot.get_or_insert_with(|| source.to_string());
+                }
+                oom_flag.store(true, Ordering::Release);
+            }
+            other => {
+                if let Ok(mut v) = sink.lock() {
+                    v.push(other.to_string());
+                }
             }
         }));
         let lost: Arc<Mutex<Option<String>>> = Arc::default();
@@ -375,7 +385,14 @@ impl GpuContext {
             .filter(|_| device.features().contains(wgpu::Features::PIPELINE_CACHE))
             .map(|path| crate::pipeline_cache::DiskCache::open(&device, &adapter.get_info(), path));
         let dummy = super::device_buf(&device, "folo-gpu dummy", 256, wgpu::BufferUsages::STORAGE, false);
-        let pool = BufferPool::default();
+        let vram = Arc::new(VramCounters::default());
+        let soft_limit = std::env::var(super::ENV_VRAM_SOFT_LIMIT_MB)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|mb| mb.saturating_mul(1 << 20))
+            .unwrap_or_else(|| super::default_vram_soft_limit(summary.memory_bytes));
+        vram.soft_limit_bytes.store(soft_limit, Ordering::Relaxed);
+        let pool = BufferPool::with_vram(2 << 30, vram.clone());
         let retired = pool.retired_flag();
         let env_flush = std::env::var(ENV_FLUSH_EVERY).ok().and_then(|v| v.parse::<u32>().ok());
         let wait_spin_ns = std::env::var(super::ENV_WAIT_SPIN_US)
@@ -390,10 +407,14 @@ impl GpuContext {
                 summary,
                 caps,
                 pool: Arc::new(Mutex::new(pool)),
+                vram,
                 retired,
                 kernels: RwLock::default(),
                 batch: Mutex::default(),
                 errors,
+                oom,
+                oom_error,
+                oom_alloc_lock: Mutex::new(()),
                 lost,
                 dummy,
                 stats: Default::default(),

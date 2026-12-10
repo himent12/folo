@@ -2,7 +2,7 @@
 //! stability, windowed working-set need tracking, and retirement notifications for the bind-group cache.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::context::binds::{FxHashMap, FxMap, FxSet};
@@ -56,6 +56,16 @@ impl PoolStats {
     }
 }
 
+/// Lock-free atomic VRAM counters mirrored from [`BufferPool`] for zero-lock [`crate::GpuContext::vram_stats`].
+#[derive(Default)]
+pub(crate) struct VramCounters {
+    pub(crate) live_bytes: AtomicU64,
+    pub(crate) pooled_bytes: AtomicU64,
+    pub(crate) peak_live_bytes: AtomicU64,
+    pub(crate) soft_limit_bytes: AtomicU64,
+    pub(crate) pressure_trims: AtomicU64,
+}
+
 type Key = (u64, wgpu::BufferUsages);
 
 /// Free lists of buffers keyed by `(size class, usage)`.
@@ -69,6 +79,7 @@ pub struct BufferPool {
     stats: PoolStats,
     /// Floor for bytes the free lists may keep (may also grow up to the live high-water mark or need).
     pub max_cached_bytes: u64,
+    vram: Arc<VramCounters>,
     retired: Retired,
     retired_flag: Arc<AtomicBool>,
     owned: FxMap<u64>,
@@ -100,6 +111,10 @@ impl Default for BufferPool {
 impl BufferPool {
     /// Creates an empty pool caching at least `max_cached_bytes`.
     pub fn new(max_cached_bytes: u64) -> Self {
+        Self::with_vram(max_cached_bytes, Arc::default())
+    }
+
+    pub(crate) fn with_vram(max_cached_bytes: u64, vram: Arc<VramCounters>) -> Self {
         Self {
             free: FxHashMap::default(),
             order: VecDeque::new(),
@@ -109,12 +124,20 @@ impl BufferPool {
             high_water: 0,
             stats: PoolStats::default(),
             max_cached_bytes,
+            vram,
             retired: Retired::None,
             retired_flag: Arc::default(),
             owned: FxMap::default(),
             lent: FxHashMap::default(),
             window_takes: 0,
         }
+    }
+
+    #[inline]
+    fn sync_vram(&self) {
+        self.vram.peak_live_bytes.store(self.stats.peak_live_bytes, Ordering::Release);
+        self.vram.live_bytes.store(self.stats.live_bytes, Ordering::Release);
+        self.vram.pooled_bytes.store(self.stats.cached_bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn retired_flag(&self) -> Arc<AtomicBool> {
@@ -156,6 +179,7 @@ impl BufferPool {
         self.stats.cached_bytes -= key.0;
         self.cached_buffers -= 1;
         self.retire(&buf);
+        self.sync_vram();
         true
     }
 
@@ -168,6 +192,7 @@ impl BufferPool {
     pub fn reset_peak(&mut self) {
         self.stats.peak_live_bytes = self.stats.live_bytes;
         self.stats.peak_held_bytes = self.stats.held_bytes();
+        self.sync_vram();
     }
 
     /// Snapshots current and peak memory counters without resetting them.
@@ -192,12 +217,19 @@ impl BufferPool {
         self.stats.need_bytes = self.lent.iter().map(|(k, l)| k.0 * l.cur.max(l.prev) as u64).sum();
     }
 
-    fn cache_cap(&self) -> u64 {
-        let need = self.stats.need_bytes.min(2 * self.high_water).saturating_sub(self.stats.live_bytes);
-        self.max_cached_bytes.max(self.high_water).max(need)
+    fn cache_cap_for(&self, live: u64, high_water: u64, need_bytes: u64) -> u64 {
+        let need = need_bytes.min(high_water.saturating_mul(2)).saturating_sub(live);
+        let base = self.max_cached_bytes.max(high_water).max(need);
+        let soft = self.vram.soft_limit_bytes.load(Ordering::Relaxed);
+        if soft > 0 { base.min(soft.saturating_sub(live)) } else { base }
     }
 
-    fn evict_to(&mut self, limit: u64) {
+    fn cache_cap(&self) -> u64 {
+        self.cache_cap_for(self.stats.live_bytes, self.high_water, self.stats.need_bytes)
+    }
+
+    pub(crate) fn evict_to(&mut self, limit: u64) -> u64 {
+        let before = self.stats.cached_bytes;
         while self.stats.cached_bytes > limit {
             let Some((stamp, key, n)) = self.order.pop_front() else { break };
             if let Some(gone) = self.free.get_mut(&key).and_then(|l| l.remove(&(n, stamp))) {
@@ -206,6 +238,11 @@ impl BufferPool {
                 self.cached_buffers -= 1;
             }
         }
+        let evicted = before.saturating_sub(self.stats.cached_bytes);
+        if evicted > 0 {
+            self.sync_vram();
+        }
+        evicted
     }
 
     /// Drops every cached buffer.
@@ -218,14 +255,10 @@ impl BufferPool {
         self.stats.cached_bytes = 0;
         self.high_water = self.stats.live_bytes;
         self.roll_window(true);
+        self.sync_vram();
     }
 
-    pub(crate) fn take(
-        &mut self,
-        device: &wgpu::Device,
-        class: u64,
-        usage: wgpu::BufferUsages,
-    ) -> wgpu::Buffer {
+    fn record_lent(&mut self, class: u64, usage: wgpu::BufferUsages) {
         self.stats.live_bytes += class;
         self.high_water = self.high_water.max(self.stats.live_bytes);
         self.stats.peak_live_bytes = self.stats.peak_live_bytes.max(self.stats.live_bytes);
@@ -237,32 +270,71 @@ impl BufferPool {
             }
             lent.cur = lent.now;
         }
-        let hit = self.free.get_mut(&(class, usage)).and_then(BTreeMap::pop_first);
-        if hit.is_some() {
-            self.stats.hits += 1;
-            self.stats.cached_bytes -= class;
-            self.cached_buffers -= 1;
-        }
+    }
+
+    /// Fast path: reuses the oldest idle buffer for `(class, usage)` if present without allocating.
+    pub(crate) fn take_hit(&mut self, class: u64, usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+        let (_, buf) = self.free.get_mut(&(class, usage)).and_then(BTreeMap::pop_first)?;
+        self.record_lent(class, usage);
+        self.stats.hits += 1;
+        self.stats.cached_bytes -= class;
+        self.cached_buffers -= 1;
         self.window_takes += 1;
         if self.window_takes == NEED_WINDOW {
             self.roll_window(false);
             self.evict_to(self.cache_cap());
         }
-        if let Some((_, buf)) = hit {
-            return buf;
+        self.sync_vram();
+        Some(buf)
+    }
+
+    /// Evicts idle cached buffers ahead of a driver allocation for `(class, usage)`.
+    pub(crate) fn prepare_miss(&mut self, class: u64, usage: wgpu::BufferUsages) -> u64 {
+        let next_live = self.stats.live_bytes.saturating_add(class);
+        let next_hw = self.high_water.max(next_live);
+        let next_need = match self.lent.get(&(class, usage)) {
+            Some(l) if l.now + 1 > l.prev.max(l.cur) => self.stats.need_bytes.saturating_add(class),
+            None => self.stats.need_bytes.saturating_add(class),
+            Some(_) => self.stats.need_bytes,
+        };
+        let cap = self.cache_cap_for(next_live, next_hw, next_need);
+        self.evict_to(cap)
+    }
+
+    /// Registers a freshly created driver buffer after a miss succeeded.
+    pub(crate) fn commit_miss(&mut self, buf: &wgpu::Buffer, class: u64, usage: wgpu::BufferUsages) {
+        self.record_lent(class, usage);
+        self.window_takes += 1;
+        if self.window_takes == NEED_WINDOW {
+            self.roll_window(false);
         }
         self.evict_to(self.cache_cap());
         self.stats.misses += 1;
         self.stats.allocated_bytes += class;
+        self.stats.peak_held_bytes = self.stats.peak_held_bytes.max(self.stats.held_bytes());
+        self.owned.insert(crate::context::buffer_id(buf), self.created);
+        self.created += 1;
+        self.sync_vram();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take(
+        &mut self,
+        device: &wgpu::Device,
+        class: u64,
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        if let Some(buf) = self.take_hit(class, usage) {
+            return buf;
+        }
+        self.prepare_miss(class, usage);
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("folo-gpu pooled"),
             size: class,
             usage,
             mapped_at_creation: false,
         });
-        self.stats.peak_held_bytes = self.stats.peak_held_bytes.max(self.stats.held_bytes());
-        self.owned.insert(crate::context::buffer_id(&buf), self.created);
-        self.created += 1;
+        self.commit_miss(&buf, class, usage);
         buf
     }
 
@@ -279,6 +351,7 @@ impl BufferPool {
         let cap = self.cache_cap();
         if class > cap {
             self.retire(&buf);
+            self.sync_vram();
             return;
         }
         self.evict_to(cap - class);
@@ -294,11 +367,13 @@ impl BufferPool {
             live.sort_unstable_by_key(|e| e.0);
             self.order = live.into();
         }
+        self.sync_vram();
     }
 
     pub(crate) fn discard(&mut self, buf: wgpu::Buffer, class: u64) {
         self.release_live(class, buf.usage());
         self.retire(&buf);
+        self.sync_vram();
         drop(buf);
     }
 }
@@ -369,5 +444,29 @@ mod tests {
             assert!(c >= prev);
             prev = c;
         }
+    }
+
+    #[test]
+    fn cache_cap_for_saturates_under_soft_limit_without_underflow() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let vram = Arc::new(VramCounters::default());
+        let pool = BufferPool::with_vram(2 * GIB, vram.clone());
+
+        // Soft limit disabled (0): unconstrained by soft limit.
+        assert_eq!(pool.cache_cap_for(512 * MIB, 512 * MIB, 1024 * MIB), 2 * GIB);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 6 * GIB), 4 * GIB);
+
+        // Soft limit above live bytes: capped to remaining headroom `soft - live`.
+        vram.soft_limit_bytes.store(3 * GIB, Ordering::Relaxed);
+        assert_eq!(pool.cache_cap_for(GIB, GIB, 2 * GIB), 2 * GIB);
+        assert_eq!(pool.cache_cap_for(2560 * MIB, 2560 * MIB, 3 * GIB), 512 * MIB);
+
+        // Soft limit equal to or below live bytes: saturates cleanly to 0 with no underflow.
+        assert_eq!(pool.cache_cap_for(3 * GIB, 3 * GIB, 4 * GIB), 0);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 8 * GIB), 0);
+        vram.soft_limit_bytes.store(1, Ordering::Relaxed);
+        assert_eq!(pool.cache_cap_for(10 * GIB, 10 * GIB, 20 * GIB), 0);
+        assert_eq!(pool.cache_cap_for(u64::MAX, u64::MAX, u64::MAX), 0);
     }
 }

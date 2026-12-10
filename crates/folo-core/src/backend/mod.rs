@@ -57,6 +57,19 @@ pub trait Backend: Send + Sync + 'static {
     fn copy_into(&self, dst: &mut Storage, dst_layout: &Layout, src: View<'_>) -> Result<()>;
     /// Contiguous copy of `src` converted to `dtype` (floats to ints truncate toward zero and saturate).
     fn cast(&self, src: View<'_>, dtype: DType) -> Result<Storage>;
+    /// Batch-convert `F32` views to contiguous `F16` storages in fewer kernel launches; defaults to per-view [`Backend::cast`].
+    fn cast_many_f32_to_f16(&self, srcs: &[View<'_>]) -> Result<Vec<Storage>> {
+        for v in srcs {
+            if v.storage.dtype() != DType::F32 {
+                return Err(Error::DTypeMismatch {
+                    op: "cast_many_f32_to_f16",
+                    expected: DType::F32,
+                    got: v.storage.dtype(),
+                });
+            }
+        }
+        srcs.iter().map(|&v| self.cast(v, DType::F16)).collect()
+    }
 
     // ----- Compute, fused, and detector ops (optional; default NotSupported) -----
 

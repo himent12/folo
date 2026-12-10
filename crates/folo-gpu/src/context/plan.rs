@@ -10,8 +10,9 @@ use folo_core::{DType, Shape, TensorId};
 
 use super::binds::{FxHashMap, FxMap, FxSet, id_of};
 use super::{GpuContext, TracedKind, TracedOp};
-use crate::error::Result;
+use crate::error::{GpuError, Result};
 use crate::lock_unpoison;
+use crate::memory_budget::AllocationKind;
 use crate::pipeline::UNIFORM_SLOT;
 
 /// Plans a context keeps at most (LRU evicted).
@@ -401,25 +402,38 @@ impl GpuContext {
 
     /// Freezes traced operations into a [`Frozen`] list for [`GpuContext::replay_frozen`].
     pub fn freeze(&self, ops: &[TracedOp]) -> Result<Frozen> {
-        Ok(self.freeze_mapped(ops, |_, b| Buf::Fixed(b.clone())))
+        self.freeze_mapped(ops, |_, b| Buf::Fixed(b.clone()))
     }
 
-    fn uniform_bytes(&self, ops: &[TracedOp]) -> u64 {
+    fn uniform_bytes(&self, ops: &[TracedOp]) -> Result<u64> {
         let align = UNIFORM_SLOT.max(self.inner.caps.uniform_align as u64);
-        ops.iter().filter(|o| matches!(o.kind, TracedKind::Dispatch { .. })).count() as u64 * align
+        let dispatches = ops.iter().filter(|o| matches!(o.kind, TracedKind::Dispatch { .. })).count() as u64;
+        dispatches
+            .checked_mul(align)
+            .ok_or_else(|| GpuError::Limit("freeze: uniform buffer size overflow".into()))
     }
 
-    fn freeze_mapped(&self, ops: &[TracedOp], map: impl Fn(usize, &wgpu::Buffer) -> Buf) -> Frozen {
+    fn freeze_mapped(&self, ops: &[TracedOp], map: impl Fn(usize, &wgpu::Buffer) -> Buf) -> Result<Frozen> {
         let align = UNIFORM_SLOT.max(self.inner.caps.uniform_align as u64);
-        let size = self.uniform_bytes(ops);
-        let uniform = (size > 0).then(|| {
-            self.create_buf(
+        let size = self.uniform_bytes(ops)?;
+        let uniform = if size > 0 {
+            if size > self.inner.caps.max_buffer_size {
+                return Err(GpuError::Limit(self.limit_diagnostic(size, AllocationKind::Buffer)));
+            }
+            if size > u32::MAX as u64 || usize::try_from(size).is_err() {
+                return Err(GpuError::Limit(format!(
+                    "freeze: uniform buffer of {size} bytes exceeds dynamic offset limit"
+                )));
+            }
+            Some(self.try_create_buf_oom(
                 "folo-gpu plan params",
                 size,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 false,
-            )
-        });
+            )?)
+        } else {
+            None
+        };
         let mut bytes = vec![0u8; size as usize];
         let mut steps = Vec::with_capacity(ops.len());
         let mut dynamic = Vec::new();
@@ -467,7 +481,7 @@ impl GpuContext {
         if let Some(u) = &uniform {
             self.inner.queue.write_buffer(u, 0, &bytes);
         }
-        Frozen { steps, dynamic, uniform }
+        Ok(Frozen { steps, dynamic, uniform })
     }
 
     /// Encodes a [`Frozen`] list into the open command batch.
@@ -645,8 +659,9 @@ impl GpuContext {
         let (slot_of, slots) = alias_internal_intervals(&intervals);
         let held = inputs.iter().map(wgpu::Buffer::size).sum::<u64>()
             + outputs.iter().map(wgpu::Buffer::size).sum::<u64>();
-        let exclusive_bytes = slots.iter().map(|s| s.size).sum::<u64>() + self.uniform_bytes(&rec.ops);
-        let pinned = exclusive_bytes + held;
+        let uniform_bytes = self.uniform_bytes(&rec.ops).map_err(|e| e.to_string())?;
+        let exclusive_bytes = slots.iter().map(|s| s.size).sum::<u64>().saturating_add(uniform_bytes);
+        let pinned = exclusive_bytes.saturating_add(held);
         if pinned > MAX_PLAN_BYTES_EACH {
             return Err(format!("the plan would hold {pinned} bytes, more than {MAX_PLAN_BYTES_EACH}"));
         }
@@ -657,7 +672,7 @@ impl GpuContext {
                 bucket_cands.entry((buf.size(), buf.usage())).or_default().push(idx);
             }
         }
-        let internal: Vec<wgpu::Buffer> = {
+        let adopted: Vec<Option<wgpu::Buffer>> = {
             let mut pool = self.inner.pool.lock().expect("pool lock");
             let mut tried = FxSet::default();
             let mut try_adopt = |member: usize| -> Option<wgpu::Buffer> {
@@ -669,39 +684,53 @@ impl GpuContext {
                 .map(|slot| {
                     for &member in &slot.members {
                         if let Some(buf) = try_adopt(member) {
-                            return buf;
+                            return Some(buf);
                         }
                     }
                     if let Some(cands) = bucket_cands.get_mut(&(slot.size, slot.usage)) {
                         while let Some(member) = cands.pop() {
                             if let Some(buf) = try_adopt(member) {
-                                return buf;
+                                return Some(buf);
                             }
                         }
                     }
-                    self.create_buf("folo-gpu plan intermediate", slot.size, slot.usage, false)
+                    None
                 })
                 .collect()
         };
-        let frozen = self.freeze_mapped(&rec.ops, |op_idx, b| {
-            let id = id_of(b);
-            if let Some(k) = inputs.iter().position(|inp| inp == b) {
-                Buf::Input(k)
-            } else if b == self.dummy() || ext.get(&id).is_some_and(|e| *e == b) {
-                Buf::Fixed(b.clone())
-            } else {
-                let takes = &rec.taken[&id];
-                let gen_idx = takes.partition_point(|&t| t <= op_idx) - 1;
-                if gen_idx + 1 == takes.len()
-                    && let Some(k) = outputs.iter().position(|o| o == b)
-                {
-                    Buf::Output(k)
-                } else {
-                    let idx = internal_by_gen[&(id, gen_idx)];
-                    Buf::Fixed(internal[slot_of[idx]].clone())
-                }
+        // `pool` lock is dropped before OOM-scoped driver allocation (never call `release_memory`
+        // inside `build_plan`, which would clear plans and bump `plan_epoch`).
+        let mut internal = Vec::with_capacity(slots.len());
+        for (slot, buf) in slots.iter().zip(adopted) {
+            match buf {
+                Some(b) => internal.push(b),
+                None => internal.push(
+                    self.try_create_buf_oom("folo-gpu plan intermediate", slot.size, slot.usage, false)
+                        .map_err(|e| e.to_string())?,
+                ),
             }
-        });
+        }
+        let frozen = self
+            .freeze_mapped(&rec.ops, |op_idx, b| {
+                let id = id_of(b);
+                if let Some(k) = inputs.iter().position(|inp| inp == b) {
+                    Buf::Input(k)
+                } else if b == self.dummy() || ext.get(&id).is_some_and(|e| *e == b) {
+                    Buf::Fixed(b.clone())
+                } else {
+                    let takes = &rec.taken[&id];
+                    let gen_idx = takes.partition_point(|&t| t <= op_idx) - 1;
+                    if gen_idx + 1 == takes.len()
+                        && let Some(k) = outputs.iter().position(|o| o == b)
+                    {
+                        Buf::Output(k)
+                    } else {
+                        let idx = internal_by_gen[&(id, gen_idx)];
+                        Buf::Fixed(internal[slot_of[idx]].clone())
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
         let last = std::sync::Mutex::new((0..frozen.dynamic.len()).map(|_| None).collect());
         Ok(Plan {
             frozen,

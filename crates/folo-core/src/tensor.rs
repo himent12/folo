@@ -405,6 +405,106 @@ impl Tensor {
         }))
     }
 
+    /// Whether this tensor's storage currently holds a cached `F16` shadow populated by [`Tensor::to_f16_cached`]
+    /// or [`Tensor::prewarm_f16_caches`].
+    #[inline]
+    pub fn has_f16_cache(&self) -> bool {
+        self.0.storage.has_f16_cache()
+    }
+
+    /// Batch-populates the cached `F16` shadows of eligible full-storage contiguous `F32` tensors on
+    /// `F16`-capable device backends via [`backend::Backend::cast_many_f32_to_f16`].
+    ///
+    /// Deduplicates shared storages, skips CPU tensors, non-`F32` tensors, sub-views, empty tensors,
+    /// backends where [`backend::computes_f16`] is false, and storages that already hold a valid shadow
+    /// for their current version. Returns the number of shadows freshly populated.
+    pub fn prewarm_f16_caches(tensors: &[&Tensor]) -> Result<usize> {
+        if tensors.is_empty() {
+            return Ok(0);
+        }
+        let mut seen: std::collections::HashMap<*const StorageCell, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut by_device: Vec<(Device, Vec<&Tensor>)> = Vec::new();
+        for &t in tensors {
+            let dev = t.device();
+            if dev.is_cpu()
+                || t.dtype() != DType::F32
+                || !backend::computes_f16(dev)
+                || t.numel() == 0
+                || !t.is_contiguous()
+                || t.layout().offset() != 0
+            {
+                continue;
+            }
+            let ptr = Arc::as_ptr(&t.0.storage);
+            if let Some(&(dev_idx, group_idx)) = seen.get(&ptr) {
+                if t.numel() > by_device[dev_idx].1[group_idx].numel() {
+                    by_device[dev_idx].1[group_idx] = t;
+                }
+                continue;
+            }
+            let (dev_idx, group_idx) = if let Some(di) = by_device.iter().position(|(d, _)| *d == dev) {
+                let gi = by_device[di].1.len();
+                by_device[di].1.push(t);
+                (di, gi)
+            } else {
+                let di = by_device.len();
+                by_device.push((dev, vec![t]));
+                (di, 0)
+            };
+            seen.insert(ptr, (dev_idx, group_idx));
+        }
+        let mut populated = 0usize;
+        for (dev, group) in by_device {
+            // Acquire read locks in canonical storage-pointer order so concurrent callers never deadlock,
+            // while keeping `group` order for stable multi-tensor batching and bind-group reuse.
+            let mut lock_order: Vec<usize> = (0..group.len()).collect();
+            lock_order.sort_unstable_by_key(|&i| Arc::as_ptr(&group[i].0.storage) as usize);
+            let mut guards: Vec<Option<std::sync::RwLockReadGuard<'_, Storage>>> =
+                (0..group.len()).map(|_| None).collect();
+            for i in lock_order {
+                guards[i] = Some(group[i].0.storage.read());
+            }
+            let mut eligible: Vec<(usize, u64, Layout)> = Vec::new();
+            for (i, &t) in group.iter().enumerate() {
+                let g = guards[i].as_ref().expect("locked above");
+                if g.dtype() == DType::F32
+                    && g.device() == dev
+                    && g.len() == t.numel()
+                    && t.0.layout.fits(g.len())
+                    && !t.0.storage.has_valid_f16(g)
+                {
+                    eligible.push((i, t.0.storage.version(), Layout::contiguous(Shape::new(&[g.len()]))));
+                }
+            }
+            if eligible.is_empty() {
+                continue;
+            }
+            let views: Vec<View<'_>> = eligible
+                .iter()
+                .map(|(i, _, layout)| View::new(guards[*i].as_ref().expect("locked above"), layout))
+                .collect();
+            let f16s = backend::backend(dev)?.cast_many_f32_to_f16(&views)?;
+            if f16s.len() != eligible.len() {
+                return Err(Error::Backend {
+                    backend: "?",
+                    msg: format!(
+                        "cast_many_f32_to_f16: backend returned {} storages for {} inputs",
+                        f16s.len(),
+                        eligible.len()
+                    ),
+                });
+            }
+            for ((i, ver, _), f16_storage) in eligible.into_iter().zip(f16s) {
+                let g = guards[i].as_ref().expect("locked above");
+                if group[i].0.storage.install_f16(g, ver, f16_storage) {
+                    populated += 1;
+                }
+            }
+        }
+        Ok(populated)
+    }
+
     /// Detached `F16` view of `self`, caching the converted shadow buffer on any full-storage `F32` view
     /// (including transposed views such as `w.t()`) until the next in-place write.
     pub fn to_f16_cached(&self) -> Result<Tensor> {
@@ -523,6 +623,105 @@ mod tests {
         let h3 = w.to_f16_cached()?;
         assert!(!h3.same_storage(&h1) && h3.to_f16_cached()?.same_storage(&h3));
         assert_eq!(h3.to_dtype(DType::F32)?.to_vec::<f32>()?, [5.5; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn prewarm_f16_caches_replaces_prefix_subview_with_full_tensor() -> Result<()> {
+        use crate::backend::{Backend, BinaryOp, ReduceOp, UnaryOp, register_backend};
+        use crate::cpu::CpuBackend;
+        use crate::storage::{CpuStorage, DeviceStorage};
+
+        struct MockF16Backend(Device);
+        impl MockF16Backend {
+            fn unwrap(&self, s: &Storage) -> Storage {
+                match s {
+                    Storage::Device(d) => Storage::Cpu(d.downcast_ref::<CpuStorage>().unwrap().clone()),
+                    Storage::Cpu(c) => Storage::Cpu(c.clone()),
+                }
+            }
+            fn wrap(&self, s: Storage) -> Storage {
+                let Storage::Cpu(c) = s else { unreachable!() };
+                Storage::Device(DeviceStorage::new(self.0, c.dtype(), c.len(), c))
+            }
+        }
+        impl Backend for MockF16Backend {
+            fn name(&self) -> &'static str {
+                "mock-f16-prewarm"
+            }
+            fn computes_f16(&self) -> bool {
+                true
+            }
+            fn full(&self, _: Device, dt: DType, len: usize, v: f64) -> Result<Storage> {
+                Ok(self.wrap(CpuBackend.full(Device::Cpu, dt, len, v)?))
+            }
+            fn upload(&self, _: Device, data: &CpuStorage) -> Result<Storage> {
+                Ok(self.wrap(Storage::Cpu(data.clone())))
+            }
+            fn download(&self, src: View<'_>) -> Result<CpuStorage> {
+                let s = self.unwrap(src.storage);
+                CpuBackend.download(View::new(&s, src.layout))
+            }
+            fn copy_strided(&self, src: View<'_>) -> Result<Storage> {
+                let s = self.unwrap(src.storage);
+                Ok(self.wrap(CpuBackend.copy_strided(View::new(&s, src.layout))?))
+            }
+            fn copy_into(&self, dst: &mut Storage, dl: &Layout, src: View<'_>) -> Result<()> {
+                let (mut d, s) = (self.unwrap(dst), self.unwrap(src.storage));
+                CpuBackend.copy_into(&mut d, dl, View::new(&s, src.layout))?;
+                *dst = self.wrap(d);
+                Ok(())
+            }
+            fn cast(&self, src: View<'_>, dtype: DType) -> Result<Storage> {
+                let s = self.unwrap(src.storage);
+                Ok(self.wrap(CpuBackend.cast(View::new(&s, src.layout), dtype)?))
+            }
+            fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
+                let s = self.unwrap(x.storage);
+                Ok(self.wrap(CpuBackend.unary(op, View::new(&s, x.layout))?))
+            }
+            fn unary_backward(&self, op: UnaryOp, x: View<'_>, grad: View<'_>) -> Result<Storage> {
+                let (xs, gs) = (self.unwrap(x.storage), self.unwrap(grad.storage));
+                Ok(self.wrap(CpuBackend.unary_backward(
+                    op,
+                    View::new(&xs, x.layout),
+                    View::new(&gs, grad.layout),
+                )?))
+            }
+            fn binary(&self, op: BinaryOp, a: View<'_>, b: View<'_>) -> Result<Storage> {
+                let (as_, bs) = (self.unwrap(a.storage), self.unwrap(b.storage));
+                Ok(self.wrap(CpuBackend.binary(op, View::new(&as_, a.layout), View::new(&bs, b.layout))?))
+            }
+            fn reduce(&self, op: ReduceOp, x: View<'_>, dim: usize) -> Result<Storage> {
+                let s = self.unwrap(x.storage);
+                Ok(self.wrap(CpuBackend.reduce(op, View::new(&s, x.layout), dim)?))
+            }
+        }
+
+        let dev = Device::Gpu(49);
+        let _ = register_backend(dev, Arc::new(MockF16Backend(dev)));
+        let data: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
+        let full = Tensor::from_vec(data.clone(), [4, 4])?.to_device(dev)?;
+        let sub_small = full.narrow(0, 0, 1)?;
+        let sub_med = full.narrow(0, 0, 2)?;
+        assert!(sub_small.is_contiguous() && sub_small.layout().offset() == 0);
+        assert!(sub_med.is_contiguous() && sub_med.layout().offset() == 0);
+
+        // Prefix subviews alone are ineligible (not full storage).
+        assert_eq!(Tensor::prewarm_f16_caches(&[&sub_small, &sub_med])?, 0);
+        assert!(!full.has_f16_cache());
+
+        // Passing prefix subview(s) BEFORE `full` must replace the slot with `full` and populate its cache.
+        assert_eq!(Tensor::prewarm_f16_caches(&[&sub_small, &sub_med, &full])?, 1);
+        assert!(full.has_f16_cache());
+        assert_eq!(full.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()?, data);
+
+        // Invalidate and check reverse order `[&full, &sub_med]` too.
+        crate::with_no_grad(|| full.fill_assign(2.0))?;
+        assert!(!full.has_f16_cache());
+        assert_eq!(Tensor::prewarm_f16_caches(&[&full, &sub_med])?, 1);
+        assert!(full.has_f16_cache());
+        assert_eq!(full.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()?, vec![2.0; 16]);
         Ok(())
     }
 }

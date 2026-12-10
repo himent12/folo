@@ -7,6 +7,7 @@ use super::convert::{Core, kdt, split3};
 use super::norm::check_norm_float;
 use super::storage::Dense;
 use super::{BACKEND_NAME, GpuBackend};
+use crate::kernels::cast_many::{self, CastPair};
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
 use crate::kernels::{rng, rope};
 use crate::profile;
@@ -260,5 +261,39 @@ impl GpuBackend {
             }
             _ => Err(Error::UnsupportedDType { op: "rand_normal_philox", dtype }),
         }
+    }
+
+    pub(super) fn run_cast_many_f32_to_f16(&self, srcs: &[View<'_>]) -> Result<Vec<Storage>> {
+        const OP: &str = "cast_many_f32_to_f16";
+        if srcs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for v in srcs {
+            self.buf(v)?;
+            self.check_fits(v, OP)?;
+            if v.storage.dtype() != CoreDType::F32 {
+                return Err(Error::DTypeMismatch {
+                    op: OP,
+                    expected: CoreDType::F32,
+                    got: v.storage.dtype(),
+                });
+            }
+        }
+        let _p = profile::scope(|| format!("cast_many_f16 n={}", srcs.len()));
+        let dense: Vec<Dense<'_>> = srcs.iter().map(|v| self.dense(v)).collect::<Result<Vec<_>>>()?;
+        let mut dsts = Vec::with_capacity(srcs.len());
+        for v in srcs {
+            dsts.push((v.layout.numel(), self.alloc(CoreDType::F16, v.layout.numel())?));
+        }
+        let pairs: Vec<CastPair<'_>> = dense
+            .iter()
+            .zip(&dsts)
+            .filter(|(_, (n, _))| *n > 0)
+            .map(|(src, (n, dst))| CastPair { src: src.raw(), dst: dst.raw(), n: *n })
+            .collect();
+        if !pairs.is_empty() {
+            cast_many::cast_many_f32_to_f16(&self.ctx, &pairs).core()?;
+        }
+        Ok(dsts.into_iter().map(|(n, buf)| self.wrap(CoreDType::F16, n, buf)).collect())
     }
 }

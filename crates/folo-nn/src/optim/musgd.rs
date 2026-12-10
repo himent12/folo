@@ -14,8 +14,8 @@ use super::simd::{
 };
 use super::{
     GradRef, GradSource, OptimContract, OptimKind, Optimizer, PAR_THRESHOLD, ParamGroup, Sgd,
-    apply_group_contract, check_aliasing, check_grad_shape, collect_state, cpu_fast_disjoint, depthwise_mask,
-    group_contract, is_depthwise_conv_shape,
+    apply_group_contract, check_aliasing, check_grad_shape, collect_f16_shadow_indices, collect_state,
+    cpu_fast_disjoint, depthwise_mask, group_contract, is_depthwise_conv_shape, refresh_f16_shadows,
 };
 use crate::{Error, Result};
 
@@ -516,17 +516,20 @@ impl Optimizer for MuSgd {
             ));
         }
         self.ensure_buffers()?;
+        let f16_shadows = collect_f16_shadow_indices(self.sgd.groups(), grads);
         self.muon_step(grads)?;
         if self.weights.sgd == 1.0 {
-            return self.sgd.step(grads);
+            self.sgd.step_with_lr_scales(grads, None, false)?;
+        } else {
+            let scales: Vec<f64> = self
+                .sgd
+                .groups()
+                .iter()
+                .map(|g| if is_muon_group(&g.name) { self.weights.sgd } else { 1.0 })
+                .collect();
+            self.sgd.step_with_lr_scales(grads, Some(&scales), false)?;
         }
-        let scales: Vec<f64> = self
-            .sgd
-            .groups()
-            .iter()
-            .map(|g| if is_muon_group(&g.name) { self.weights.sgd } else { 1.0 })
-            .collect();
-        self.sgd.step_with_lr_scales(grads, Some(&scales))
+        refresh_f16_shadows(self.sgd.groups(), &f16_shadows)
     }
 
     fn step_count(&self) -> u64 {

@@ -148,6 +148,40 @@ impl GpuContext {
         self.inner.errors.lock().expect("error lock").push(msg.into());
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_oom_for_test(&self, msg: &str) {
+        *lock_unpoison(&self.inner.oom_error) = Some(msg.into());
+        self.inner.oom.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_oom_for_test(&self) -> Option<String> {
+        self.take_oom_error()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_error_for_test(&self) -> Result<()> {
+        self.take_error()
+    }
+
+    /// Drains any pending uncaptured out-of-memory error without locking `batch`, clearing any
+    /// follow-on queued validation errors so a recovery step starts clean.
+    pub(super) fn take_oom_error(&self) -> Option<String> {
+        if !self.inner.oom.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let mut msg =
+            lock_unpoison(&self.inner.oom_error).take().unwrap_or_else(|| "device out of memory".into());
+        let mut errs = lock_unpoison(&self.inner.errors);
+        let follow_on = errs.len();
+        errs.clear();
+        if follow_on > 0 {
+            let suffix = if follow_on == 1 { "error" } else { "errors" };
+            msg.push_str(&format!("\n({follow_on} follow-on wgpu {suffix} cleared)"));
+        }
+        Some(msg)
+    }
+
     /// Drains queued wgpu errors under `batch -> errors` lock order.
     pub(super) fn take_error(&self) -> Result<()> {
         let _b = self.inner.batch.lock().expect("batch lock");
@@ -155,7 +189,10 @@ impl GpuContext {
     }
 
     pub(super) fn take_error_locked(&self) -> Result<()> {
-        let mut errs = self.inner.errors.lock().expect("error lock");
+        if let Some(msg) = self.take_oom_error() {
+            return Err(GpuError::OutOfMemory(msg));
+        }
+        let mut errs = lock_unpoison(&self.inner.errors);
         if errs.is_empty() {
             return Ok(());
         }

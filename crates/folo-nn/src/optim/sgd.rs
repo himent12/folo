@@ -10,8 +10,9 @@ use super::cautious::{
 };
 use super::simd::{SgdParams, sgd_coupled_slice, sgd_decoupled_slice};
 use super::{
-    GradSource, OptimKind, Optimizer, ParamGroup, ParamPlan, check_grad_shape, collect_state,
-    cpu_fast_disjoint, for_each_param_planned, step_many, validate_groups,
+    GradSource, OptimKind, Optimizer, ParamGroup, ParamPlan, check_grad_shape, collect_f16_shadow_indices,
+    collect_state, cpu_fast_disjoint, for_each_param_planned, refresh_f16_shadows, step_many,
+    validate_groups,
 };
 use crate::Result;
 
@@ -55,14 +56,18 @@ impl Sgd {
     }
 
     /// Step with optional per-group LR scales on `u` (used by [`super::MuSgd`]).
+    /// When `refresh_f16` is true, parameters that had cached `F16` shadows before the step are
+    /// batch-repopulated afterwards via [`Tensor::prewarm_f16_caches`].
     pub(crate) fn step_with_lr_scales(
         &mut self,
         grads: &dyn GradSource,
         lr_scales: Option<&[f64]>,
+        refresh_f16: bool,
     ) -> Result<()> {
         self.ensure_buffers(|g| g.momentum > 0.0)?;
         self.plan.sync(&self.groups);
         let (groups, bufs, plan) = (&self.groups, &self.bufs, &self.plan);
+        let f16_shadows = if refresh_f16 { collect_f16_shadow_indices(groups, grads) } else { Vec::new() };
         let scale_of = |gi: usize| lr_scales.map_or(1.0, |s| s[gi]);
         let sgd_step = |gi: usize| {
             let g = &groups[gi];
@@ -100,7 +105,7 @@ impl Sgd {
             })?;
         }
         self.step += 1;
-        Ok(())
+        refresh_f16_shadows(&self.groups, &f16_shadows)
     }
 }
 
@@ -197,7 +202,7 @@ impl Optimizer for Sgd {
     }
 
     fn step(&mut self, grads: &dyn GradSource) -> Result<()> {
-        self.step_with_lr_scales(grads, None)
+        self.step_with_lr_scales(grads, None, true)
     }
 
     fn step_count(&self) -> u64 {

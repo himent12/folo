@@ -9,8 +9,8 @@ use super::cautious::{adamw_cautious_slice, cautious_mask_and_scale_tensor};
 use super::simd::{AdamWParams, adamw_slice};
 use super::{
     GradSource, OptimContract, OptimKind, Optimizer, ParamGroup, ParamPlan, apply_group_contract,
-    check_grad_shape, collect_state, cpu_fast_disjoint, for_each_param_planned, group_contract,
-    step_many_per_param, validate_groups,
+    check_grad_shape, collect_f16_shadow_indices, collect_state, cpu_fast_disjoint, for_each_param_planned,
+    group_contract, refresh_f16_shadows, step_many_per_param, validate_groups,
 };
 use crate::{Error, Result};
 
@@ -145,6 +145,7 @@ impl Optimizer for AdamW {
             }
         }
         let (groups, state, param_steps, plan) = (&self.groups, &self.state, &self.param_steps, &self.plan);
+        let f16_shadows = collect_f16_shadow_indices(groups, grads);
         let done = if groups.iter().any(|g| g.cautious) {
             None
         } else {
@@ -175,7 +176,7 @@ impl Optimizer for AdamW {
             }
         }
         self.step += 1;
-        Ok(())
+        refresh_f16_shadows(&self.groups, &f16_shadows)
     }
 
     fn step_count(&self) -> u64 {

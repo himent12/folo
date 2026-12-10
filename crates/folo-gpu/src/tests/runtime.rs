@@ -353,3 +353,57 @@ fn stage_pools_and_recycles_staging_buffers() {
     let uncached = ctx.cached_static_value(1, &[99], 4, f).unwrap();
     assert_eq!((uncached.as_slice(), ctx.static_cache_len()), (&[7, 8][..], 0));
 }
+
+#[test]
+fn oom_error_drains_follow_on_validation_errors() {
+    let ctx = private_gpu!();
+
+    // OOM recorded alongside cascading validation errors: `take_error_locked` must classify as
+    // `GpuError::OutOfMemory` and drain every queued follow-on error so the next step starts clean.
+    ctx.record_oom_for_test("vram exhausted");
+    ctx.record_error_for_test("cascading invalid buffer");
+    ctx.record_error_for_test("cascading invalid bind group");
+    let err = ctx.take_error_for_test().unwrap_err();
+    assert!(
+        matches!(err, GpuError::OutOfMemory(ref m) if m.contains("vram exhausted") && m.contains("2 follow-on")),
+        "expected OutOfMemory with follow-on count, got {err:?}"
+    );
+    assert!(ctx.take_error_for_test().is_ok());
+    assert!(ctx.take_oom_for_test().is_none());
+
+    // Direct `take_oom_error` must also drain follow-on validation errors.
+    ctx.record_oom_for_test("direct oom");
+    ctx.record_error_for_test("stale follow-on");
+    let msg = ctx.take_oom_for_test().expect("oom message");
+    assert!(msg.contains("direct oom") && msg.contains("1 follow-on"), "unexpected msg: {msg}");
+    assert!(ctx.take_error_for_test().is_ok());
+
+    // `map_outcome` classifies recorded OOM as `OutOfMemory` and leaves the context clean.
+    ctx.record_oom_for_test("oom during map");
+    ctx.record_error_for_test("cascading map error");
+    assert!(matches!(ctx.map_outcome(Err("map failed".into())), Err(GpuError::OutOfMemory(_))));
+    assert!(ctx.sync().is_ok());
+
+    // Non-OOM validation errors continue to surface as `GpuError::Wgpu`.
+    ctx.record_error_for_test("plain validation");
+    assert!(
+        matches!(ctx.take_error_for_test(), Err(GpuError::Wgpu(ref m)) if m.contains("plain validation"))
+    );
+    assert!(ctx.take_error_for_test().is_ok());
+}
+
+#[test]
+fn default_vram_soft_limit_edge_cases() {
+    use crate::context::default_vram_soft_limit;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    assert_eq!(default_vram_soft_limit(0), 0);
+    assert_eq!(default_vram_soft_limit(1), 1);
+    assert_eq!(default_vram_soft_limit(128 * MIB), 64 * MIB);
+    assert_eq!(default_vram_soft_limit(511 * MIB), 511 * MIB - (511 * MIB) / 2);
+    assert_eq!(default_vram_soft_limit(512 * MIB), 256 * MIB);
+    assert_eq!(default_vram_soft_limit(GIB), 768 * MIB);
+    assert_eq!(default_vram_soft_limit(2 * GIB), 1792 * MIB);
+    assert_eq!(default_vram_soft_limit(16 * GIB), 14 * GIB);
+}
