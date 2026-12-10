@@ -38,6 +38,29 @@ fn matmul_dispatch(a: &Tensor, b: &Tensor, batch: &Shape, m: usize, k: usize, n:
     Tensor::wrap(s, matmul_shape(batch, m, n), "matmul")
 }
 
+#[allow(clippy::too_many_arguments)]
+fn matmul_dispatch_as(
+    a: &Tensor,
+    b: &Tensor,
+    batch: &Shape,
+    m: usize,
+    k: usize,
+    n: usize,
+    alpha: f32,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    if alpha == 1.0 && out_dtype == a.dtype() {
+        return matmul_dispatch(a, b, batch, m, k, n);
+    }
+    let (la, lb) = (
+        a.layout().broadcast_to(&matmul_shape(batch, m, k), "matmul")?,
+        b.layout().broadcast_to(&matmul_shape(batch, k, n), "matmul")?,
+    );
+    let be = a.backend()?;
+    let s = with_views([a, b], [&la, &lb], |[va, vb]| be.matmul_as(va, vb, alpha, out_dtype))?;
+    Tensor::wrap(s, matmul_shape(batch, m, n), "matmul")
+}
+
 fn matmul_rhs_grad(
     x: &Tensor,
     g: &Tensor,
@@ -51,6 +74,25 @@ fn matmul_rhs_grad(
         x.reshape([rows, k])?.t()?.matmul_raw(&g.reshape([rows, n])?)
     } else {
         x.t()?.matmul_raw(g)?.sum_to(y_shape)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_rhs_grad_as(
+    x: &Tensor,
+    g: &Tensor,
+    y_shape: &Shape,
+    y_rank: usize,
+    k: usize,
+    n: usize,
+    alpha: f32,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    if y_rank == 2 && x.rank() > 2 {
+        let rows: usize = x.dims()[..x.rank() - 1].iter().product();
+        x.reshape([rows, k])?.t()?.matmul_scaled_as(&g.reshape([rows, n])?, alpha, out_dtype)
+    } else {
+        x.t()?.matmul_scaled_as(g, alpha, out_dtype)?.sum_to(y_shape)
     }
 }
 
@@ -78,6 +120,47 @@ impl Tensor {
         pub fn avg_pool2d(&self, kernel: usize, stride: usize, padding: usize) -> Result<Tensor> { self.avg_pool2d_with(&pool_sq(kernel, stride, padding)) }
         "Nearest-neighbour upsampling of NCHW by an integer factor on both axes."
         pub fn upsample_nearest2d(&self, scale: usize) -> Result<Tensor> { self.upsample_nearest2d_hw([scale, scale]) }
+    }
+
+    /// Matrix product `[.., m, k] @ [.., k, n] -> [.., m, n]` storing the result as `out_dtype`
+    /// (`F16 x F16 -> F32` accumulates in `F32` directly without casting operands).
+    pub fn matmul_as(&self, other: &Tensor, out_dtype: DType) -> Result<Tensor> {
+        self.matmul_scaled_as(other, 1.0, out_dtype)
+    }
+
+    /// Scaled matrix product `alpha * (self @ other)` storing the result as `out_dtype` (bypasses autocast;
+    /// operands must share the same float dtype).
+    pub fn matmul_scaled_as(&self, other: &Tensor, alpha: f32, out_dtype: DType) -> Result<Tensor> {
+        const OP: &str = "matmul";
+        self.check_same_device(other, OP)?;
+        self.check_float(OP)?;
+        other.check_float_like(self, OP)?;
+        match out_dtype {
+            DType::F32 => {}
+            DType::F16 if crate::backend::computes_f16(self.device()) => {}
+            got => return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got }),
+        }
+        if !alpha.is_finite() {
+            return Err(Error::invalid_arg(OP, format!("alpha must be finite (got {alpha})")));
+        }
+        let (m, k, n, batch) = check_matmul(self, other)?;
+        let out = matmul_dispatch_as(self, other, &batch, m, k, n, alpha, out_dtype)?;
+        Ok(out.maybe_track(OP, &[self, other], || {
+            let (x, y) = (self.clone(), other.clone());
+            move |g| {
+                let in_dt = x.dtype();
+                let g_in = if g.dtype() == in_dt { g.clone() } else { g.to_dtype(in_dt)? };
+                let ga = x
+                    .requires_grad()
+                    .then(|| g_in.matmul_scaled_as(&y.t()?, alpha, in_dt)?.sum_to(x.shape()))
+                    .transpose()?;
+                let gb = y
+                    .requires_grad()
+                    .then(|| matmul_rhs_grad_as(&x, &g_in, y.shape(), y.rank(), k, n, alpha, in_dt))
+                    .transpose()?;
+                Ok(grads![ga, gb])
+            }
+        }))
     }
 
     fn matmul_raw(&self, other: &Tensor) -> Result<Tensor> {
@@ -118,6 +201,17 @@ impl Tensor {
                 ((self.dtype(), self.shape().clone()), (other.dtype(), other.shape().clone(), other.rank()));
             let (sx16, sy16) = (y_req.then_some(x16), x_req.then_some(y16));
             move |g| {
+                if g.dtype() == DType::F16 {
+                    let ga = x_req
+                        .then(|| g.matmul_as(&sy16.as_ref().unwrap().t()?, x_dt)?.sum_to(&x_shape))
+                        .transpose()?;
+                    let gb = y_req
+                        .then(|| {
+                            matmul_rhs_grad_as(sx16.as_ref().unwrap(), g, &y_shape, y_rank, k, n, 1.0, y_dt)
+                        })
+                        .transpose()?;
+                    return Ok(grads![ga, gb]);
+                }
                 let g32 = ((x_req && x_dt == DType::F32) || (y_req && y_dt == DType::F32))
                     .then(|| g.to_dtype(DType::F32))
                     .transpose()?;
@@ -208,7 +302,8 @@ impl Tensor {
         let mut inputs: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![x, weight];
         inputs.extend(bias);
         out.maybe_track("conv2d", &inputs, || {
-            let (xs, wt, bias_dtype) = (x.clone(), weight.clone(), bias.map(Tensor::dtype));
+            let (xs, wt, bias_info) =
+                (x.clone(), weight.clone(), bias.map(|b| (b.requires_grad(), b.dtype())));
             move |g| {
                 let g = &g.contiguous()?;
                 let (be, autocast) = (g.backend()?, w16.is_some());
@@ -236,13 +331,17 @@ impl Tensor {
                     })
                     .transpose()?;
                 let mut gs = grads![gx, gw];
-                if let Some(bd) = bias_dtype {
-                    let gb = if autocast {
-                        g.to_dtype(DType::F32)?.sum([0, 2, 3], false)?.to_dtype(bd)?
-                    } else {
-                        g.sum([0, 2, 3], false)?
-                    };
-                    gs.push(Some(gb));
+                if let Some((b_req, bd)) = bias_info {
+                    let gb = b_req
+                        .then(|| {
+                            if autocast {
+                                g.reduce_sum_as([0, 2, 3], false, bd)
+                            } else {
+                                g.sum([0, 2, 3], false)
+                            }
+                        })
+                        .transpose()?;
+                    gs.push(gb);
                 }
                 Ok(gs)
             }
@@ -373,5 +472,44 @@ impl Tensor {
         Ok(self.track_1_bwd(OP, "upsample_nearest2d_backward", out, move |b, gv, _| {
             b.upsample_nearest2d_backward(gv, scale)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+    use crate::testing::grad_check;
+
+    #[test]
+    fn matmul_scaled_as_and_autocast_grad_check() -> Result<()> {
+        let mut rng = Rng::seed(403);
+        let a = Tensor::randn([2, 3, 4], 0.0, 1.0, &mut rng);
+        let b2 = Tensor::randn([4, 5], 0.0, 1.0, &mut rng);
+        let b3 = Tensor::randn([2, 4, 5], 0.0, 1.0, &mut rng);
+        let scale = 0.25f32;
+
+        // 3D @ 2D and 3D @ 3D scaled matmul_as grad checks.
+        grad_check(|xs| xs[0].matmul_scaled_as(&xs[1], scale, DType::F32), &[a.clone(), b2.clone()])?;
+        grad_check(|xs| xs[0].matmul_scaled_as(&xs[1], scale, DType::F32), &[a.clone(), b3.clone()])?;
+        grad_check(|xs| xs[0].matmul_as(&xs[1], DType::F32), &[a.clone(), b2.clone()])?;
+
+        // 4D attention-shaped Q @ K^T * scale.
+        let q = Tensor::randn([2, 2, 4, 8], 0.0, 1.0, &mut rng);
+        let k = Tensor::randn([2, 2, 5, 8], 0.0, 1.0, &mut rng);
+        let s = (8.0f64).powf(-0.5) as f32;
+        grad_check(|xs| xs[0].matmul_scaled_as(&xs[1].transpose(-2, -1)?, s, DType::F32), &[q, k])?;
+
+        // Autocast on CPU stays F32 and passes grad_check.
+        {
+            let _ac = crate::autocast();
+            grad_check(|xs| xs[0].matmul(&xs[1]), &[a.clone(), b2.clone()])?;
+        }
+
+        // Validation: reject non-finite alpha and F16 output on CPU.
+        assert!(a.matmul_scaled_as(&b2, f32::NAN, DType::F32).is_err());
+        assert!(a.matmul_scaled_as(&b2, f32::INFINITY, DType::F32).is_err());
+        assert!(matches!(a.matmul_as(&b2, DType::F16), Err(Error::DTypeMismatch { .. })));
+        Ok(())
     }
 }

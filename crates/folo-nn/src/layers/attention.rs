@@ -307,8 +307,10 @@ impl MultiHeadAttention {
     /// incremental `kv_cache`, and additive `attn_mask` (e.g. `0.0` / `-inf`) that broadcasts *into*
     /// `[B, H, N, kv_len]` (rank `<= 4`).
     ///
-    /// - Attention scores, scaling, masking, and softmax are computed in `F32` (with autocast disabled on the
-    ///   score product) to prevent `F16` logit overflow before scaling.
+    /// - Attention scores, scaling, masking, and softmax are computed in `F32`. When `qk_norm = true` and `Q`/`K`
+    ///   are `F16` on an `F16`-capable device, the score product runs via native `F16 x F16 -> F32` matmul with
+    ///   fused scaling (hitting Tensor Cores without `F16 -> F32` input casts); otherwise `Q`/`K` are cast and
+    ///   pre-scaled in `F32` (autocast off) to guard against unnormalized logit overflow.
     /// - When `attn_mask` masks every key of a query row (`-inf`), that query row outputs zero attention weights
     ///   (and zero score gradients) rather than `NaN`.
     /// - `kv_cache` is updated transactionally only after the forward pass succeeds; on error it is unchanged.
@@ -372,15 +374,27 @@ impl MultiHeadAttention {
             None => (k, v),
         };
 
-        // Keep score matmul, pre-scaling, masking, and softmax in F32 with autocast off to prevent F16
-        // overflow before scaling (even when `qk_norm = false` or `head_dim` is large).
+        // Keep scores, masking, and softmax in F32. With `qk_norm = true` on F16 Q/K, Q and K are RMS-normalized
+        // O(1) so native `F16 x F16 -> F32` matmul with fused `scale` hits Tensor Cores directly without Q/K casts.
+        // Without `qk_norm`, pre-scale in F32 (autocast off) to guard against unnormalized logit overflow.
         let scale = (hd as f64).powf(-0.5) as f32;
-        let mut scores = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-            let q32 = if q.dtype() == DType::F32 { q.clone() } else { q.to_dtype(DType::F32)? };
-            let k32 =
-                if k_full.dtype() == DType::F32 { k_full.clone() } else { k_full.to_dtype(DType::F32)? };
-            q32.mul_scalar(scale)?.matmul(&k32.transpose(-2, -1)?)
-        })?;
+        let mut scores = if self.config.qk_norm
+            && q.dtype() == DType::F16
+            && k_full.dtype() == DType::F16
+            && folo_core::backend::computes_f16(q.device())
+        {
+            q.matmul_scaled_as(&k_full.transpose(-2, -1)?, scale, DType::F32)?
+        } else {
+            folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+                let q32 = if q.dtype() == DType::F32 { q.clone() } else { q.to_dtype(DType::F32)? };
+                let k32 = if k_full.dtype() == DType::F32 {
+                    k_full.clone()
+                } else {
+                    k_full.to_dtype(DType::F32)?
+                };
+                q32.mul_scalar(scale)?.matmul(&k32.transpose(-2, -1)?)
+            })?
+        };
 
         if self.config.causal && n > 1 {
             let future = build_causal_future_mask(n, kv_len, past_len, scores.device())?;

@@ -1,13 +1,15 @@
 //! Shared kernel dispatch helpers for [`GpuBackend`]: elementwise, conv/BN descriptions, batch splitting,
 //! strided matmul, index backwards, and vision preprocessing.
 
-use folo_core::backend::{Conv2dParams, LetterboxImage, UnaryOp, View};
-use folo_core::{DType as CoreDType, Error, Result, Shape, Storage};
+use folo_core::backend::{Backend, Conv2dParams, LetterboxImage, UnaryOp, View};
+use folo_core::{DType as CoreDType, Error, Layout, Result, Shape, Storage};
 
-use super::convert::{Core, bn_act, kdt, nchw, require_f32, split3, strided_of};
-use super::{BACKEND_NAME, GpuBackend};
+use super::convert::{Core, bn_act, elem, kdt, nchw, require_f32, split3, strided_of};
+use super::norm::check_norm_float;
+use super::{BACKEND_NAME, GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::conv::{Conv2dDesc, ConvInput};
+use crate::kernels::coop;
 use crate::kernels::elementwise::UnaryOp as GpuUnary;
 use crate::kernels::ew::{self, EwInput, EwOp};
 use crate::kernels::gemm::{self, BatchStrides, GemmDesc};
@@ -38,6 +40,44 @@ pub(crate) fn conv_input(v: &View<'_>) -> Option<ConvInput> {
     let inner = (w <= 1 || s[3] == 1) && (h <= 1 || s[2] == w) && (c <= 1 || s[1] == h * w);
     let n_stride = if n <= 1 { image } else { s[0] };
     (inner && n_stride >= image).then_some(ConvInput { offset: v.layout.offset(), n_stride })
+}
+
+fn encode_gemm_f16_out_f32(
+    ctx: &crate::context::GpuContext,
+    d: &GemmDesc,
+    a: &wgpu::Buffer,
+    b: &wgpu::Buffer,
+    c: &wgpu::Buffer,
+) -> Result<()> {
+    gemm::check_dtype(ctx, crate::DType::F16, "matmul_as").core()?;
+    let Some(bias_buf) =
+        gemm::validate_gemm_buffers(ctx, d, crate::DType::F16, crate::DType::F32, a, b, None, c).core()?
+    else {
+        return Ok(());
+    };
+    if d.k > 0
+        && ctx.tensor_cores()
+        && coop::encode_gemm(ctx, d, crate::DType::F32, a, b, bias_buf, c, None).core()?
+    {
+        return Ok(());
+    }
+    let cfg = gemm::pick_config(ctx, d);
+    gemm::check_config(ctx, cfg).core()?;
+    let spec = gemm::matmul_spec(gemm::base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), gemm::vec_flags(d), 0)
+        .bool("OUT_F32", true);
+    let k = ctx.kernel(&gemm::GEMM, spec).core()?;
+    let batch = d
+        .batch
+        .0
+        .checked_mul(d.batch.1)
+        .ok_or_else(|| core_err(GpuError::Limit("gemm batch too large".into())))?;
+    ctx.dispatch(
+        &k,
+        &[a, b, bias_buf, c],
+        &gemm::gemm_params(d).core()?,
+        gemm::grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize).core()?,
+    )
+    .core()
 }
 
 impl GpuBackend {
@@ -117,6 +157,18 @@ impl GpuBackend {
 
     /// Encodes `a @ b` for strided views, returning `None` if an operand layout is not GEMM-addressable.
     pub(super) fn try_matmul(&self, a: &View<'_>, b: &View<'_>, out: &wgpu::Buffer) -> Result<Option<()>> {
+        self.try_matmul_as(a, b, 1.0, a.storage.dtype(), out)
+    }
+
+    /// Encodes `alpha * (a @ b)` into `out` (`out_dtype` matches `a` or is `F32` for `F16` inputs).
+    pub(super) fn try_matmul_as(
+        &self,
+        a: &View<'_>,
+        b: &View<'_>,
+        alpha: f32,
+        out_dtype: CoreDType,
+        out: &wgpu::Buffer,
+    ) -> Result<Option<()>> {
         let (la, lb) = (a.layout, b.layout);
         let r = la.rank();
         let (m, k, n) = (la.dims()[r - 2], la.dims()[r - 1], lb.dims()[r - 1]);
@@ -139,6 +191,7 @@ impl GpuBackend {
         let (outer, inner) = (cd.first().copied().unwrap_or(1), cd.get(1).copied().unwrap_or(1));
         let mut g = GemmDesc::new(m, n, k, ta, tb, outer);
         g.dtype = kdt(a.storage.dtype());
+        g.alpha = alpha;
         g.lda = lda;
         g.ldb = ldb;
         g.ldc = n;
@@ -156,6 +209,7 @@ impl GpuBackend {
         let (outer, inner) = g.batch;
         let (step_i, step_o) = (inner.min(65535), (65535 / inner).max(1));
         let (ba, bb) = (self.buf(a)?, self.buf(b)?);
+        let f16_to_f32 = a.storage.dtype() == CoreDType::F16 && out_dtype == CoreDType::F32;
         for o in (0..outer).step_by(step_o) {
             for i in (0..inner).step_by(step_i) {
                 let mut p = g.clone();
@@ -163,10 +217,60 @@ impl GpuBackend {
                 for (s, base) in [(&mut p.a, &g.a), (&mut p.b, &g.b), (&mut p.c, &g.c)] {
                     s.offset = base.offset + o * base.outer + i * base.inner;
                 }
-                gemm::gemm(&self.ctx, &p, ba, bb, None, out).core()?;
+                if f16_to_f32 {
+                    encode_gemm_f16_out_f32(&self.ctx, &p, ba, bb, out)?;
+                } else {
+                    gemm::gemm(&self.ctx, &p, ba, bb, None, out).core()?;
+                }
             }
         }
         Ok(Some(()))
+    }
+
+    pub(super) fn run_matmul_as(
+        &self,
+        a: View<'_>,
+        b: View<'_>,
+        alpha: f32,
+        out_dtype: CoreDType,
+    ) -> Result<Storage> {
+        const OP: &str = "matmul_as";
+        let in_dtype = check_norm_float(self, &a, OP)?;
+        if b.storage.dtype() != in_dtype {
+            return Err(Error::DTypeMismatch { op: OP, expected: in_dtype, got: b.storage.dtype() });
+        }
+        if !matches!(out_dtype, CoreDType::F32 | CoreDType::F16)
+            || (out_dtype == CoreDType::F16 && !self.ctx.caps().shader_f16)
+        {
+            return Err(Error::UnsupportedDType { op: OP, dtype: out_dtype });
+        }
+        if in_dtype == CoreDType::F32 && out_dtype == CoreDType::F16 {
+            let tmp = self.run_matmul_as(a, b, alpha, CoreDType::F32)?;
+            let whole = Layout::contiguous(Shape::new(&[tmp.len()]));
+            return self.cast(View::new(&tmp, &whole), CoreDType::F16);
+        }
+        let r = a.layout.rank();
+        let (m, k, n) = (a.layout.dims()[r - 2], a.layout.dims()[r - 1], b.layout.dims()[r - 1]);
+        let batch: usize = a.layout.dims()[..r - 2].iter().product();
+        let _p = profile::scope(|| format!("matmul_as {in_dtype}->{out_dtype} {batch}x{m}x{k}x{n}"));
+        let len = batch * m * n;
+        self.alloc_wrap_nonempty(out_dtype, len, |out| {
+            if k == 0 {
+                self.ctx.clear(out, elem(out_dtype).buffer_bytes(len).core()?);
+                return Ok(());
+            }
+            self.check_fits(&a, OP)?;
+            self.check_fits(&b, OP)?;
+            if self.try_matmul_as(&a, &b, alpha, out_dtype, out)?.is_none() {
+                let (sa, sb) = (self.copy_strided(a)?, self.copy_strided(b)?);
+                let (la, lb) = (Layout::contiguous(a.shape().clone()), Layout::contiguous(b.shape().clone()));
+                self.try_matmul_as(&View::new(&sa, &la), &View::new(&sb, &lb), alpha, out_dtype, out)?
+                    .ok_or_else(|| {
+                        core_err(GpuError::Limit("matmul batch does not fit one dispatch".into()))
+                    })?;
+            }
+            Ok(())
+        })
     }
 
     /// Direct zero-cleared `index_select` or `gather` backward.

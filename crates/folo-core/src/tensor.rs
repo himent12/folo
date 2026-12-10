@@ -405,7 +405,9 @@ impl Tensor {
         }))
     }
 
-    pub(crate) fn to_f16_cached(&self) -> Result<Tensor> {
+    /// Detached `F16` view of `self`, caching the converted shadow buffer on contiguous `F32` storages
+    /// until the next in-place write.
+    pub fn to_f16_cached(&self) -> Result<Tensor> {
         if self.dtype() == DType::F16 {
             return Ok(self.detach());
         }

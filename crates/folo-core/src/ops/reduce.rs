@@ -40,22 +40,37 @@ impl Tensor {
     }
 
     fn reduce_keepdim(&self, op: ReduceOp, dims: &[usize], name: &'static str) -> Result<Tensor> {
+        self.reduce_keepdim_as(op, dims, self.dtype(), name)
+    }
+
+    fn reduce_keepdim_as(
+        &self,
+        op: ReduceOp,
+        dims: &[usize],
+        out_dtype: DType,
+        name: &'static str,
+    ) -> Result<Tensor> {
         self.check_float(name)?;
         if dims.is_empty() {
-            return Ok(self.detach());
+            return if self.dtype() == out_dtype {
+                Ok(self.detach())
+            } else {
+                self.detach().to_dtype(out_dtype)
+            };
         }
         let (b, (keep_shape, merged, reduced)) = (self.backend()?, merge_reduce_dims(self.dims(), dims));
         let mut cur = self.merged_contiguous(merged)?;
-        let widen = op == ReduceOp::Sum && cur.dtype() == DType::F16 && reduced.len() > 1;
-        if widen {
-            cur = cur.to_dtype(DType::F32)?.detach();
-        }
-        for &d in reduced.iter().rev() {
-            let s = cur.with_view(|v| b.reduce(op, v, d))?;
+        let last = reduced.len() - 1;
+        for (i, &d) in reduced.iter().rev().enumerate() {
+            let step_out = if i == last {
+                out_dtype
+            } else if op == ReduceOp::Sum && (cur.dtype() == DType::F16 || out_dtype == DType::F32) {
+                DType::F32
+            } else {
+                cur.dtype()
+            };
+            let s = cur.with_view(|v| b.reduce_as(op, v, d, step_out))?;
             cur = Tensor::wrap(s, cur.shape().with_dim(d, 1), name)?;
-        }
-        if widen {
-            cur = cur.to_dtype(DType::F16)?;
         }
         Ok(cur.with_layout(Layout::contiguous(Shape::from(keep_shape))))
     }
@@ -80,14 +95,41 @@ impl Tensor {
         }))
     }
 
+    /// Sum over `dims`, storing the result as `out_dtype` (`F32` or `F16` on `F16` backends).
+    ///
+    /// When `self` is `F16` and `out_dtype` is `F32`, backends accumulate directly from `F16` into `F32`
+    /// without materializing a full `F32` copy of `self`.
+    pub fn reduce_sum_as(&self, dims: impl Dims, keepdim: bool, out_dtype: DType) -> Result<Tensor> {
+        const OP: &str = "reduce_sum_as";
+        self.check_float(OP)?;
+        match out_dtype {
+            DType::F32 => {}
+            DType::F16 if crate::backend::computes_f16(self.device()) => {}
+            got => return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got }),
+        }
+        let dims = dims.to_indices(self.rank(), OP)?;
+        let kept = self.reduce_keepdim_as(ReduceOp::Sum, &dims, out_dtype, OP)?;
+        let keep_shape = kept.shape().clone();
+        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track(OP, &[self], || {
+            let (in_shape, in_dt) = (self.shape().clone(), self.dtype());
+            move |g| {
+                let g_in = if g.dtype() == in_dt { g.clone() } else { g.to_dtype(in_dt)? };
+                Ok(grads![Some(g_in.reshape(&keep_shape)?.broadcast_to(&in_shape)?)])
+            }
+        }))
+    }
+
     /// Mean over `dims` (`F16` inputs are averaged in `F32` and rounded back).
     pub fn mean(&self, dims: impl Dims, keepdim: bool) -> Result<Tensor> {
         let d = dims.to_indices(self.rank(), "mean")?;
+        let n: usize = d.iter().map(|&i| self.dims()[i]).product();
         if self.dtype() == DType::F16 {
             self.check_float("mean")?;
-            return self.to_dtype(DType::F32)?.mean(&d, keepdim)?.to_dtype(DType::F16);
+            return self
+                .reduce_sum_as(&d, keepdim, DType::F32)?
+                .mul_scalar(1.0 / n.max(1) as f32)?
+                .to_dtype(DType::F16);
         }
-        let n: usize = d.iter().map(|&i| self.dims()[i]).product();
         self.sum(&d, keepdim)?.mul_scalar(1.0 / n.max(1) as f32)
     }
 
@@ -299,6 +341,34 @@ mod tests {
         assert!(matches!(h.logsumexp(1, false), Err(Error::DTypeMismatch { .. })));
         let _a = crate::autocast();
         assert!(matches!(h.logsumexp(1, false), Err(Error::DTypeMismatch { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn reduce_sum_as_grad_check_and_validation() -> Result<()> {
+        use crate::rng::Rng;
+        use crate::testing::grad_check;
+
+        let mut rng = Rng::seed(402);
+        let x = Tensor::randn([2, 3, 4, 3], 0.0, 1.0, &mut rng);
+        for dims in [vec![0usize], vec![2], vec![0, 2, 3], vec![0, 1, 2, 3]] {
+            let d1 = dims.clone();
+            let d2 = dims.clone();
+            grad_check(
+                move |xs| xs[0].reduce_sum_as(d1.clone(), false, DType::F32),
+                std::slice::from_ref(&x),
+            )?;
+            grad_check(
+                move |xs| xs[0].reduce_sum_as(d2.clone(), true, DType::F32),
+                std::slice::from_ref(&x),
+            )?;
+        }
+        // Empty dims list preserves values and passes grad_check.
+        let empty: &[usize] = &[];
+        grad_check(|xs| xs[0].reduce_sum_as(empty, true, DType::F32), std::slice::from_ref(&x))?;
+        // Reject F16 output on CPU (computes_f16 == false) and non-float output.
+        assert!(matches!(x.reduce_sum_as([0], false, DType::F16), Err(Error::DTypeMismatch { .. })));
+        assert!(matches!(x.reduce_sum_as([0], false, DType::I64), Err(Error::DTypeMismatch { .. })));
         Ok(())
     }
 }

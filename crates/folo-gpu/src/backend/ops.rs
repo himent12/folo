@@ -249,6 +249,10 @@ impl Backend for GpuBackend {
         })
     }
 
+    fn reduce_as(&self, op: ReduceOp, x: View<'_>, dim: usize, out: CoreDType) -> Result<Storage> {
+        self.run_reduce_as(op, x, dim, out)
+    }
+
     fn reduce_var(&self, x: View<'_>, dim: usize, unbiased: bool) -> Result<Storage> {
         self.run_reduce_var(x, dim, unbiased)
     }
@@ -397,6 +401,17 @@ impl Backend for GpuBackend {
     fn swiglu_split_backward(&self, gate_up: View<'_>, grad: View<'_>) -> Result<Storage> {
         self.run_swiglu_split_bwd(gate_up, grad)
     }
+    fn rope2d(
+        &self,
+        x: View<'_>,
+        cos_h: View<'_>,
+        sin_h: View<'_>,
+        cos_w: View<'_>,
+        sin_w: View<'_>,
+        inverse: bool,
+    ) -> Result<Storage> {
+        self.run_rope2d(x, cos_h, sin_h, cos_w, sin_w, inverse)
+    }
 
     fn matmul(&self, a: View<'_>, b: View<'_>) -> Result<Storage> {
         let r = a.layout.rank();
@@ -420,6 +435,10 @@ impl Backend for GpuBackend {
             }
             Ok(())
         })
+    }
+
+    fn matmul_as(&self, a: View<'_>, b: View<'_>, alpha: f32, out: CoreDType) -> Result<Storage> {
+        self.run_matmul_as(a, b, alpha, out)
     }
 
     fn conv2d(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams) -> Result<Storage> {
