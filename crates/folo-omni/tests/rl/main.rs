@@ -1,11 +1,13 @@
 //! Integration tests for `folo_omni::rl` (DreamerV3 / TD-MPC2 Imagination Actor-Critic RL)
 //! and Policy-Guided GPU MPC (`OmniPlanner` + `OmniActorCritic`).
 
+mod geospatial_and_q;
 mod imagination_and_mpc;
 mod model_and_grad;
 mod r2_regressions;
 mod regressions;
 mod returns_and_io;
+mod sota_trainer_and_convergence;
 
 use std::sync::Arc;
 

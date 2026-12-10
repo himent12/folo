@@ -162,6 +162,7 @@ fn omni_rl_folo_roundtrip_discrete_and_continuous_bytes_and_disk() {
             unimix: 0.02,
             log_std_min: -4.0,
             log_std_max: 1.5,
+            ..OmniActorCriticConfig::default()
         };
         let mut model = OmniActorCritic::new(cfg.clone(), &mut rng).unwrap();
 

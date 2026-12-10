@@ -2,17 +2,40 @@
 //! perception pyramid (`OmniPerceptionContext`, `OmniRolloutState`, `BatchedOmniState`, or
 //! `FuturePyramid`), requiring **zero** duplicate CNN pixel encoders.
 //!
-//! Layout of `[B, feature_dim]`:
-//! `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]`
-//! plus `[GAP(memory), GMP(memory)]` when `memory_channels > 0`.
+//! Supports two [`OmniRlFeatureMode`] layouts:
+//! - [`OmniRlFeatureMode::LegacyPool`] (`v1` default):
+//!   `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]`
+//!   plus `[GAP(memory), GMP(memory)]` when `memory_channels > 0`.
+//! - [`OmniRlFeatureMode::GeoSpatial`]:
+//!   all `LegacyPool` features plus:
+//!   1. Mass-gated differentiable class spatial moments `(mu_x, mu_y, sigma_x, sigma_y)` on `s3`
+//!      over normalized `[-1, 1]` `(u, v)` coordinate grids (`4 * nc`),
+//!   2. Signed spatial motion dipole moments `[GAP(delta_n3), mean(u * delta_n3), mean(v * delta_n3)]`
+//!      (`3 * neck_c3`),
+//!   3. 2×2 spatial quadrant pooling (`TL, TR, BL, BR`) on `s3` (`4 * nc`) and `n5` (`4 * neck_c5`),
+//!      gracefully broadcasting `1×1` grids so `feature_dim` is resolution-independent,
+//!   4. Mass-gated pairwise relational geometry
+//!      `(m_i * m_j * (mu_x_j - mu_x_i), m_i * m_j * (mu_y_j - mu_y_i), m_i * m_j * sqrt(dx^2 + dy^2 + eps))`
+//!      for all class pairs `0 <= i < j < min(nc, 12)` (`3 * K * (K - 1) / 2`).
 
-use folo_core::Tensor;
+use folo_core::{DType, Device, Tensor, with_autocast};
 
 use crate::engine::helpers::{PrevN3Tag, perception_weights_sig};
 use crate::engine::{BatchedOmniState, OmniRolloutState};
 use crate::error::{OmniError, Result};
 use crate::model::ops::{match_dtype, spatial_max_safe};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
+
+use super::config::{MAX_GEOSPATIAL_PAIRWISE_CLASSES, OmniRlFeatureMode};
+
+/// Denominator stabilizer for sharpened class spatial mass `w_c = s3_c^2 / (sum(s3_c^2) + eps)`.
+const GEOSPATIAL_MOMENT_EPS: f32 = 1e-6;
+
+/// Variance stabilizer for differentiable spatial spread `sqrt(var + eps)`.
+const GEOSPATIAL_VAR_EPS: f32 = 1e-6;
+
+/// Distance stabilizer for differentiable pairwise Euclidean distance `sqrt(dx^2 + dy^2 + eps)`.
+const GEOSPATIAL_DIST_EPS: f32 = 1e-6;
 
 /// Compact, object- and memory-aware RL state feature vector `[B, feature_dim]` extracted from
 /// [`FoloOmniModel`]'s shared perception pyramid.
@@ -53,20 +76,207 @@ impl OmniRlFeatures {
     }
 }
 
-/// Extract compact `[B, feature_dim]` object- and memory-aware RL state features directly from an
-/// [`OmniPerceptionContext`] and optional recurrent spatial `memory` (`[B, C_mem, H/8, W/8]`).
+/// Build a 1-D normalized coordinate ramp spanning `[-1, 1]` (or `[0.0]` when `len == 1`) with the
+/// requested 4-D broadcast shape on `device`.
+fn coord_grid_1d(len: usize, shape: [usize; 4], device: Device) -> Result<Tensor> {
+    let vals: Vec<f32> = if len <= 1 {
+        vec![0.0f32; len]
+    } else {
+        let denom = (len - 1) as f64;
+        (0..len).map(|i| (-1.0 + 2.0 * (i as f64) / denom) as f32).collect()
+    };
+    let mut t = Tensor::from_vec(vals, shape)?;
+    if !device.is_cpu() {
+        t = t.to_device(device)?;
+    }
+    Ok(t)
+}
+
+/// 2×2 Spatial Quadrant Average Pooling (`[TL, TR, BL, BR]`) mapping `[B, C, H, W]` -> `[B, 4 * C]`.
 ///
-/// Produces `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]` plus
-/// `[GAP(memory), GMP(memory)]` when `memory` is `Some` — living in the exact same PAN-FPN neck
-/// feature space as [`extract_rl_features_from_future`].
+/// Handles `1×1` grids (such as `n5` on `32×32` `TinyTest`) by repeating the single cell across all
+/// four quadrants, and handles odd dimensions symmetrically (`top = 0..ceil(H/2)`, `bot = H/2..H`),
+/// ensuring `feature_dim` is strictly resolution-independent.
+fn quadrant_pool_2x2(x: &Tensor) -> Result<Tensor> {
+    let (b, c, h, w) = x.dims4()?;
+    if h == 1 && w == 1 {
+        let v = x.reshape([b, c])?;
+        return Ok(Tensor::cat(&[v.clone(), v.clone(), v.clone(), v], 1)?);
+    }
+    let h_half = h.div_ceil(2);
+    let h_bot = h / 2;
+    let w_half = w.div_ceil(2);
+    let w_right = w / 2;
+
+    let top = x.narrow(2, 0, h_half)?;
+    let bot = x.narrow(2, h_bot, h_half)?;
+    let tl = top.narrow(3, 0, w_half)?.mean([2, 3], false)?;
+    let tr = top.narrow(3, w_right, w_half)?.mean([2, 3], false)?;
+    let bl = bot.narrow(3, 0, w_half)?.mean([2, 3], false)?;
+    let br = bot.narrow(3, w_right, w_half)?.mean([2, 3], false)?;
+    Ok(Tensor::cat(&[tl, tr, bl, br], 1)?)
+}
+
+/// Compute the [`OmniRlFeatureMode::GeoSpatial`] extension feature chunks in strict `F32` (preventing
+/// `F16` underflow on `s3^2` / `eps = 1e-6`), then cast back to `target_dt`.
+fn geospatial_extension_parts(
+    s3: &Tensor,
+    delta_n3: &Tensor,
+    n5: &Tensor,
+    target_dt: DType,
+) -> Result<Vec<Tensor>> {
+    let (b, nc, h3, w3) = s3.dims4()?;
+    let dev = s3.device();
+
+    with_autocast(false, || -> Result<Vec<Tensor>> {
+        let s3_f = match_dtype(s3, DType::F32)?;
+        let dn3_f = match_dtype(delta_n3, DType::F32)?;
+        let n5_f = match_dtype(n5, DType::F32)?;
+
+        let u_grid = coord_grid_1d(w3, [1, 1, 1, w3], dev)?;
+        let v_grid = coord_grid_1d(h3, [1, 1, h3, 1], dev)?;
+
+        // (a) Mass-gated differentiable spatial moments per class on `s3`:
+        // w_c = s3_c^2 / (sum_{y,x} s3_c^2 + eps), gated by m_c = max_{y,x}(s3_c).
+        let s3_sq = s3_f.square()?;
+        let mass_sum = s3_sq.sum([2, 3], true)?.add_scalar(GEOSPATIAL_MOMENT_EPS)?;
+        let w = s3_sq.div(&mass_sum)?;
+        let raw_mu_x = w.mul(&u_grid)?.sum([2, 3], false)?;
+        let raw_mu_y = w.mul(&v_grid)?.sum([2, 3], false)?;
+
+        let du = u_grid.sub(&raw_mu_x.reshape([b, nc, 1, 1])?)?;
+        let dv = v_grid.sub(&raw_mu_y.reshape([b, nc, 1, 1])?)?;
+        let var_x = w.mul(&du.square()?)?.sum([2, 3], false)?;
+        let var_y = w.mul(&dv.square()?)?.sum([2, 3], false)?;
+        let raw_sigma_x = var_x.add_scalar(GEOSPATIAL_VAR_EPS)?.sqrt()?;
+        let raw_sigma_y = var_y.add_scalar(GEOSPATIAL_VAR_EPS)?.sqrt()?;
+
+        let m = spatial_max_safe(&s3_f, DType::F32)?;
+        let mu_x = m.mul(&raw_mu_x)?;
+        let mu_y = m.mul(&raw_mu_y)?;
+        let sigma_x = m.mul(&raw_sigma_x)?;
+        let sigma_y = m.mul(&raw_sigma_y)?;
+
+        // (b) Signed spatial motion dipole moments on `delta_n3`.
+        let mean_dn3 = dn3_f.mean([2, 3], false)?;
+        let dipole_x = dn3_f.mul(&u_grid)?.mean([2, 3], false)?;
+        let dipole_y = dn3_f.mul(&v_grid)?.mean([2, 3], false)?;
+
+        // (c) 2×2 Spatial Quadrant Pooling (`TL, TR, BL, BR`) on `s3` and `n5`.
+        let quad_s3 = quadrant_pool_2x2(&s3_f)?;
+        let quad_n5 = quadrant_pool_2x2(&n5_f)?;
+
+        let mut parts = Vec::with_capacity(12);
+        parts.push(match_dtype(&mu_x, target_dt)?);
+        parts.push(match_dtype(&mu_y, target_dt)?);
+        parts.push(match_dtype(&sigma_x, target_dt)?);
+        parts.push(match_dtype(&sigma_y, target_dt)?);
+        parts.push(match_dtype(&mean_dn3, target_dt)?);
+        parts.push(match_dtype(&dipole_x, target_dt)?);
+        parts.push(match_dtype(&dipole_y, target_dt)?);
+        parts.push(match_dtype(&quad_s3, target_dt)?);
+        parts.push(match_dtype(&quad_n5, target_dt)?);
+
+        // (d) Pairwise relational geometry for 0 <= i < j < min(nc, 12).
+        let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES);
+        if k >= 2 {
+            let num_pairs = k * (k - 1) / 2;
+            let mut idx_i = Vec::with_capacity(num_pairs);
+            let mut idx_j = Vec::with_capacity(num_pairs);
+            for i in 0..k {
+                for j in (i + 1)..k {
+                    idx_i.push(i as u32);
+                    idx_j.push(j as u32);
+                }
+            }
+            let mut ti = Tensor::from_vec(idx_i, [num_pairs])?;
+            let mut tj = Tensor::from_vec(idx_j, [num_pairs])?;
+            if !dev.is_cpu() {
+                ti = ti.to_device(dev)?;
+                tj = tj.to_device(dev)?;
+            }
+            let mx_i = raw_mu_x.index_select(1, &ti)?;
+            let mx_j = raw_mu_x.index_select(1, &tj)?;
+            let my_i = raw_mu_y.index_select(1, &ti)?;
+            let my_j = raw_mu_y.index_select(1, &tj)?;
+            let m_i = m.index_select(1, &ti)?;
+            let m_j = m.index_select(1, &tj)?;
+
+            let gate = m_i.mul(&m_j)?;
+            let dx = mx_j.sub(&mx_i)?;
+            let dy = my_j.sub(&my_i)?;
+            let dist = dx.square()?.add(&dy.square()?)?.add_scalar(GEOSPATIAL_DIST_EPS)?.sqrt()?;
+            parts.push(match_dtype(&gate.mul(&dx)?, target_dt)?);
+            parts.push(match_dtype(&gate.mul(&dy)?, target_dt)?);
+            parts.push(match_dtype(&gate.mul(&dist)?, target_dt)?);
+        }
+
+        Ok(parts)
+    })
+}
+
+/// Unified pooling kernel shared by `extract_rl_features_from_ctx_mode` and
+/// `extract_rl_features_from_future_mode` so both paths stay bit-for-bit aligned.
+fn pool_rl_features(
+    n3: &Tensor,
+    s3: &Tensor,
+    delta_n3: &Tensor,
+    n5: &Tensor,
+    memory: Option<&Tensor>,
+    mode: OmniRlFeatureMode,
+) -> Result<OmniRlFeatures> {
+    let gap_n3 = n3.mean([2, 3], false)?;
+    let dt = gap_n3.dtype();
+    let gmp_n3 = spatial_max_safe(n3, dt)?;
+    let gap_s3 = match_dtype(&s3.mean([2, 3], false)?, dt)?;
+    let gmp_s3 = spatial_max_safe(s3, dt)?;
+    let gap_dn3 = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?;
+    let gap_n5 = match_dtype(&n5.mean([2, 3], false)?, dt)?;
+    let gmp_n5 = spatial_max_safe(n5, dt)?;
+
+    let mut parts = Vec::with_capacity(21);
+    parts.push(gap_n3);
+    parts.push(gmp_n3);
+    parts.push(gap_s3);
+    parts.push(gmp_s3);
+    parts.push(gap_dn3);
+    parts.push(gap_n5);
+    parts.push(gmp_n5);
+    if let Some(mem) = memory {
+        let gap_mem = match_dtype(&mem.mean([2, 3], false)?, dt)?;
+        let gmp_mem = spatial_max_safe(mem, dt)?;
+        parts.push(gap_mem);
+        parts.push(gmp_mem);
+    }
+    if mode == OmniRlFeatureMode::GeoSpatial {
+        parts.extend(geospatial_extension_parts(s3, delta_n3, n5, dt)?);
+    }
+    let tensor = Tensor::cat(&parts, 1)?;
+    OmniRlFeatures::new(tensor)
+}
+
+/// Extract compact `[B, feature_dim]` object- and memory-aware RL state features directly from an
+/// [`OmniPerceptionContext`] and optional recurrent spatial `memory` (`[B, C_mem, H/8, W/8]`) using
+/// [`OmniRlFeatureMode::LegacyPool`].
 pub fn extract_rl_features_from_ctx(
     ctx: &OmniPerceptionContext,
     memory: Option<&Tensor>,
 ) -> Result<OmniRlFeatures> {
+    extract_rl_features_from_ctx_mode(ctx, memory, OmniRlFeatureMode::LegacyPool)
+}
+
+/// Extract compact `[B, feature_dim]` object- and memory-aware RL state features directly from an
+/// [`OmniPerceptionContext`] and optional recurrent spatial `memory` under an explicit
+/// [`OmniRlFeatureMode`] (`LegacyPool` or `GeoSpatial`).
+pub fn extract_rl_features_from_ctx_mode(
+    ctx: &OmniPerceptionContext,
+    memory: Option<&Tensor>,
+    mode: OmniRlFeatureMode,
+) -> Result<OmniRlFeatures> {
     let (b, cn3, h3, w3) = ctx.n3.dims4().map_err(|_| {
         OmniError::Invalid(format!("extract_rl_features_from_ctx: n3 must be 4-D, got {:?}", ctx.n3.dims()))
     })?;
-    let (bs3, _, hs3, ws3) = ctx.s3.dims4().map_err(|_| {
+    let (bs3, nc, hs3, ws3) = ctx.s3.dims4().map_err(|_| {
         OmniError::Invalid(format!("extract_rl_features_from_ctx: s3 must be 4-D, got {:?}", ctx.s3.dims()))
     })?;
     let (bd3, cd3, hd3, wd3) = ctx.delta_n3.dims4().map_err(|_| {
@@ -75,10 +285,15 @@ pub fn extract_rl_features_from_ctx(
             ctx.delta_n3.dims()
         ))
     })?;
-    let (bn5, cn5, _, _) = ctx.n5.dims4().map_err(|_| {
+    let (bn5, cn5, h5, w5) = ctx.n5.dims4().map_err(|_| {
         OmniError::Invalid(format!("extract_rl_features_from_ctx: n5 must be 4-D, got {:?}", ctx.n5.dims()))
     })?;
-    if bs3 != b
+    if b == 0
+        || cn3 == 0
+        || h3 == 0
+        || w3 == 0
+        || bs3 != b
+        || nc == 0
         || hs3 != h3
         || ws3 != w3
         || bd3 != b
@@ -87,6 +302,8 @@ pub fn extract_rl_features_from_ctx(
         || wd3 != w3
         || bn5 != b
         || cn5 == 0
+        || h5 == 0
+        || w5 == 0
     {
         return Err(OmniError::Invalid(format!(
             "extract_rl_features_from_ctx: mismatched shapes (n3={:?}, s3={:?}, delta_n3={:?}, n5={:?})",
@@ -96,36 +313,22 @@ pub fn extract_rl_features_from_ctx(
             ctx.n5.dims()
         )));
     }
-
-    let gap_n3 = ctx.n3.mean([2, 3], false)?;
-    let dt = gap_n3.dtype();
-    let gmp_n3 = spatial_max_safe(&ctx.n3, dt)?;
-    let gap_s3 = match_dtype(&ctx.s3.mean([2, 3], false)?, dt)?;
-    let gmp_s3 = spatial_max_safe(&ctx.s3, dt)?;
-    let gap_dn3 = match_dtype(&ctx.delta_n3.abs()?.mean([2, 3], false)?, dt)?;
-    let gap_n5 = match_dtype(&ctx.n5.mean([2, 3], false)?, dt)?;
-    let gmp_n5 = spatial_max_safe(&ctx.n5, dt)?;
-
-    let tensor = if let Some(mem) = memory {
-        let (bm, cm, _, _) = mem.dims4().map_err(|_| {
+    if let Some(mem) = memory {
+        let (bm, cm, hm, wm) = mem.dims4().map_err(|_| {
             OmniError::Invalid(format!(
                 "extract_rl_features_from_ctx: memory must be 4-D [B, C_mem, H, W], got {:?}",
                 mem.dims()
             ))
         })?;
-        if bm != b || cm == 0 {
+        if bm != b || cm == 0 || hm == 0 || wm == 0 {
             return Err(OmniError::Invalid(format!(
                 "extract_rl_features_from_ctx: memory shape {:?} incompatible with batch {b}",
                 mem.dims()
             )));
         }
-        let gap_mem = match_dtype(&mem.mean([2, 3], false)?, dt)?;
-        let gmp_mem = spatial_max_safe(mem, dt)?;
-        Tensor::cat(&[gap_n3, gmp_n3, gap_s3, gmp_s3, gap_dn3, gap_n5, gmp_n5, gap_mem, gmp_mem], 1)?
-    } else {
-        Tensor::cat(&[gap_n3, gmp_n3, gap_s3, gmp_s3, gap_dn3, gap_n5, gmp_n5], 1)?
-    };
-    OmniRlFeatures::new(tensor)
+    }
+
+    pool_rl_features(&ctx.n3, &ctx.s3, &ctx.delta_n3, &ctx.n5, memory, mode)
 }
 
 fn validate_memory_for_model(
@@ -184,11 +387,21 @@ fn reusable_prev_n3<'a>(
     Some(p)
 }
 
-/// Extract `[1, feature_dim]` RL state features from a single-stream [`OmniRolloutState`],
-/// reusing `state.prev_n3` only when its provenance tag and shape match `(state.context, omni)`.
+/// Extract `[1, feature_dim]` legacy (`LegacyPool`) RL state features from a single-stream
+/// [`OmniRolloutState`], reusing `state.prev_n3` only when its provenance tag and shape match.
 pub fn extract_rl_features_from_state(
     omni: &FoloOmniModel,
     state: &OmniRolloutState,
+) -> Result<OmniRlFeatures> {
+    extract_rl_features_from_state_mode(omni, state, OmniRlFeatureMode::LegacyPool)
+}
+
+/// Extract `[1, feature_dim]` RL state features from a single-stream [`OmniRolloutState`] under an
+/// explicit [`OmniRlFeatureMode`], reusing validated `state.prev_n3`.
+pub fn extract_rl_features_from_state_mode(
+    omni: &FoloOmniModel,
+    state: &OmniRolloutState,
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     let (b, _, _, _) = state.context.dims4().map_err(|_| {
         OmniError::Invalid(format!(
@@ -199,15 +412,26 @@ pub fn extract_rl_features_from_state(
     validate_memory_for_model(omni, state.memory.as_ref(), b, "extract_rl_features_from_state")?;
     let valid_prev_n3 = reusable_prev_n3(omni, &state.context, &state.prev_n3, state.prev_n3_tag);
     let ctx = omni.extract_perception_context_with_prev_n3(&state.context, valid_prev_n3)?;
-    extract_rl_features_from_ctx(&ctx, state.memory.as_ref())
+    extract_rl_features_from_ctx_mode(&ctx, state.memory.as_ref(), mode)
 }
 
-/// Extract `[active_branches, feature_dim]` RL state features from a [`BatchedOmniState`],
-/// reusing validated `prev_n3` and skipping padded trailing slots when `active_branches < batch_size`.
+/// Extract `[active_branches, feature_dim]` legacy (`LegacyPool`) RL state features from a
+/// [`BatchedOmniState`], reusing validated `prev_n3` and skipping padded trailing slots.
 pub fn extract_rl_features_from_batched_state(
     omni: &FoloOmniModel,
     state: &BatchedOmniState,
     active_branches: Option<usize>,
+) -> Result<OmniRlFeatures> {
+    extract_rl_features_from_batched_state_mode(omni, state, active_branches, OmniRlFeatureMode::LegacyPool)
+}
+
+/// Extract `[active_branches, feature_dim]` RL state features from a [`BatchedOmniState`] under an
+/// explicit [`OmniRlFeatureMode`], reusing validated `prev_n3` and skipping padded trailing slots.
+pub fn extract_rl_features_from_batched_state_mode(
+    omni: &FoloOmniModel,
+    state: &BatchedOmniState,
+    active_branches: Option<usize>,
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     let (b, _, _, _) = state.context.dims4().map_err(|_| {
         OmniError::Invalid(format!(
@@ -232,7 +456,7 @@ pub fn extract_rl_features_from_batched_state(
         .map(|p| if active == b { Ok(p.clone()) } else { p.narrow(0, 0, active) })
         .transpose()?;
     let ctx = omni.extract_perception_context_with_prev_n3(&ctx_in, prev_n3_in.as_ref())?;
-    extract_rl_features_from_ctx(&ctx, mem_in.as_ref())
+    extract_rl_features_from_ctx_mode(&ctx, mem_in.as_ref(), mode)
 }
 
 /// Extract `[slots.len(), feature_dim]` RL state features for a subset of unique parent slots in
@@ -323,17 +547,30 @@ pub(crate) fn extract_rl_features_from_states(
     extract_rl_features_from_ctx(&ctx, mem_batch.as_ref())
 }
 
-/// Fast zero-re-encode RL state feature extraction directly from a world-predicted [`FuturePyramid`],
-/// optional `prev_n3` (for `delta_n3 = f3 - prev_n3`), and optional recurrent spatial `memory`.
-///
-/// Produces the exact same `[B, feature_dim]` layout as [`extract_rl_features_from_ctx`] without
-/// re-running `omni.encoder` or `omni.neck`:
-/// `[GAP(f3), GMP(f3), GAP(s3), GMP(s3), GAP(|f3 - prev_n3|), GAP(f5), GMP(f5), (opt) GAP(mem), GMP(mem)]`.
+/// Fast zero-re-encode legacy (`LegacyPool`) RL state feature extraction directly from a
+/// world-predicted [`FuturePyramid`], optional `prev_n3` (`delta_n3 = f3 - prev_n3`), and optional
+/// recurrent spatial `memory`.
 pub fn extract_rl_features_from_future(
     omni: &FoloOmniModel,
     future: &FuturePyramid,
     prev_n3: Option<&Tensor>,
     memory: Option<&Tensor>,
+) -> Result<OmniRlFeatures> {
+    extract_rl_features_from_future_mode(omni, future, prev_n3, memory, OmniRlFeatureMode::LegacyPool)
+}
+
+/// Fast zero-re-encode RL state feature extraction directly from a world-predicted
+/// [`FuturePyramid`], optional `prev_n3` (for `delta_n3 = f3 - prev_n3`), and optional recurrent
+/// spatial `memory` under an explicit [`OmniRlFeatureMode`] (`LegacyPool` or `GeoSpatial`).
+///
+/// Produces the exact same `[B, feature_dim]` layout as [`extract_rl_features_from_ctx_mode`]
+/// without re-running `omni.encoder` or `omni.neck`.
+pub fn extract_rl_features_from_future_mode(
+    omni: &FoloOmniModel,
+    future: &FuturePyramid,
+    prev_n3: Option<&Tensor>,
+    memory: Option<&Tensor>,
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     let spec = omni.config().scale.spec();
     let f3 = match_dtype(&future.f3, omni.weight_dtype())?;
@@ -341,16 +578,17 @@ pub fn extract_rl_features_from_future(
     let (b, cn3, h3, w3) = f3.dims4().map_err(|_| {
         OmniError::Invalid(format!("extract_rl_features_from_future: f3 must be 4-D, got {:?}", f3.dims()))
     })?;
-    let (b5, c5, _, _) = f5.dims4().map_err(|_| {
+    let (b5, c5, h5, w5) = f5.dims4().map_err(|_| {
         OmniError::Invalid(format!("extract_rl_features_from_future: f5 must be 4-D, got {:?}", f5.dims()))
     })?;
-    if cn3 != spec.neck[0] {
+    if b == 0 || h3 == 0 || w3 == 0 || cn3 != spec.neck[0] {
         return Err(OmniError::Invalid(format!(
-            "extract_rl_features_from_future: f3 channels ({cn3}) != model neck[0] ({})",
+            "extract_rl_features_from_future: f3 shape {:?} incompatible with model neck[0] ({})",
+            f3.dims(),
             spec.neck[0]
         )));
     }
-    if b5 != b || c5 != spec.neck[2] {
+    if b5 != b || h5 == 0 || w5 == 0 || c5 != spec.neck[2] {
         return Err(OmniError::Invalid(format!(
             "extract_rl_features_from_future: f5 shape {:?} incompatible with batch {b} and neck[2] ({})",
             f5.dims(),
@@ -376,21 +614,5 @@ pub fn extract_rl_features_from_future(
         Tensor::zeros_with([b, cn3, h3, w3], f3.dtype(), f3.device())?
     };
 
-    let gap_n3 = f3.mean([2, 3], false)?;
-    let dt = gap_n3.dtype();
-    let gmp_n3 = spatial_max_safe(&f3, dt)?;
-    let gap_s3 = match_dtype(&s3.mean([2, 3], false)?, dt)?;
-    let gmp_s3 = spatial_max_safe(&s3, dt)?;
-    let gap_dn3 = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?;
-    let gap_f5 = match_dtype(&f5.mean([2, 3], false)?, dt)?;
-    let gmp_f5 = spatial_max_safe(&f5, dt)?;
-
-    let tensor = if let Some(mem) = memory {
-        let gap_mem = match_dtype(&mem.mean([2, 3], false)?, dt)?;
-        let gmp_mem = spatial_max_safe(mem, dt)?;
-        Tensor::cat(&[gap_n3, gmp_n3, gap_s3, gmp_s3, gap_dn3, gap_f5, gmp_f5, gap_mem, gmp_mem], 1)?
-    } else {
-        Tensor::cat(&[gap_n3, gmp_n3, gap_s3, gmp_s3, gap_dn3, gap_f5, gmp_f5], 1)?
-    };
-    OmniRlFeatures::new(tensor)
+    pool_rl_features(&f3, &s3, &delta_n3, &f5, memory, mode)
 }

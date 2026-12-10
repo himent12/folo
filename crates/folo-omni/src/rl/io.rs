@@ -165,12 +165,27 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
             expected.push(("actor.log_std_out.bias".into(), vec![dim]));
         }
     }
-    for prefix in ["critics", "target_critics"] {
-        for k in 0..cfg.num_critics {
-            let p = format!("{prefix}.{k}");
-            push_mlp(&mut expected, &p);
-            expected.push((format!("{p}.out.weight"), vec![cfg.twohot.num_bins, cfg.hidden_dim]));
-            expected.push((format!("{p}.out.bias"), vec![cfg.twohot.num_bins]));
+    if cfg.use_q_critic {
+        let WorldActionConfig::Discrete { num_actions } = cfg.action else {
+            return Err(OmniError::Invalid("omni-rl: use_q_critic = true requires discrete actions".into()));
+        };
+        let q_out = num_actions * cfg.twohot.num_bins;
+        for prefix in ["q_critics", "target_q_critics"] {
+            for k in 0..cfg.num_critics {
+                let p = format!("{prefix}.{k}");
+                push_mlp(&mut expected, &p);
+                expected.push((format!("{p}.out.weight"), vec![q_out, cfg.hidden_dim]));
+                expected.push((format!("{p}.out.bias"), vec![q_out]));
+            }
+        }
+    } else {
+        for prefix in ["critics", "target_critics"] {
+            for k in 0..cfg.num_critics {
+                let p = format!("{prefix}.{k}");
+                push_mlp(&mut expected, &p);
+                expected.push((format!("{p}.out.weight"), vec![cfg.twohot.num_bins, cfg.hidden_dim]));
+                expected.push((format!("{p}.out.bias"), vec![cfg.twohot.num_bins]));
+            }
         }
     }
 
