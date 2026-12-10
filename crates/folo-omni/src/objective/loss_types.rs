@@ -9,16 +9,24 @@ use crate::error::OmniError;
 use crate::error::Result;
 use crate::model::{FuturePyramid, OmniPerceptionContext};
 
+/// Number of packed scalar loss components in [`OmniLossValues`] / [`OmniLossTensors::pack_11`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const NUM_LOSS_SLOTS: usize = 11;
+
 /// Pure scalar breakdown of every loss component emitted by [`super::OmniObjective`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct OmniLossValues {
     /// Total weighted loss value.
     pub total: f32,
-    /// Object- and motion-weighted Rectified Flow loss (`x1`-MSE + Charbonnier L1 + edge MSE).
+    /// Object- and motion-weighted Rectified Flow loss (`x1`-MSE + Charbonnier L1 + edge MSE +
+    /// optional multi-scale Laplacian pyramid Charbonnier).
     pub flow: f32,
     /// Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).
     #[serde(default)]
     pub perceptual: f32,
+    /// Two-point Straight-Flow trajectory rectification MSE (`0.0` when disabled).
+    #[serde(default)]
+    pub straightness: f32,
     /// Current-frame detection loss (`box + cls + dfl + iou`).
     pub det: f32,
     /// Calibrated JEPA future feature pyramid loss.
@@ -41,6 +49,7 @@ impl OmniLossValues {
         self.total.is_finite()
             && self.flow.is_finite()
             && self.perceptual.is_finite()
+            && self.straightness.is_finite()
             && self.det.is_finite()
             && self.future_feat.is_finite()
             && self.future_det.is_finite()
@@ -62,6 +71,8 @@ pub struct OmniLoss {
     pub flow: f32,
     /// Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).
     pub perceptual: f32,
+    /// Two-point Straight-Flow trajectory rectification MSE (`0.0` when disabled).
+    pub straightness: f32,
     /// Current-frame detection loss.
     pub det: f32,
     /// Calibrated JEPA future feature pyramid loss.
@@ -88,6 +99,7 @@ impl OmniLoss {
             total: self.total_value,
             flow: self.flow,
             perceptual: self.perceptual,
+            straightness: self.straightness,
             det: self.det,
             future_feat: self.future_feat,
             future_det: self.future_det,
@@ -127,6 +139,7 @@ pub(crate) struct OmniLossTensors {
     pub(crate) known_finite: bool,
     pub(crate) flow: Option<Tensor>,
     pub(crate) perceptual: Option<Tensor>,
+    pub(crate) straightness: Option<Tensor>,
     pub(crate) det: Option<Tensor>,
     pub(crate) future_feat: Option<Tensor>,
     pub(crate) future_det: Option<Tensor>,
@@ -148,9 +161,10 @@ pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result
 }
 
 impl OmniLossTensors {
-    /// Pack `[total, flow, perceptual, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
-    /// into a detached `[10]` `F32` tensor on `device` without triggering a host sync.
-    pub(crate) fn pack_10(&self, device: Device) -> Result<Tensor> {
+    /// Pack `[total, flow, perceptual, straightness, det, future_feat, future_det, temporal_det,
+    /// shortcut, reward, done]` into a detached `[11]` `F32` tensor on `device` without triggering
+    /// a host sync.
+    pub(crate) fn pack_11(&self, device: Device) -> Result<Tensor> {
         with_autocast(false, || -> Result<Tensor> {
             let zero = || Tensor::zeros_with([1], DType::F32, device);
             let opt = |t: &Option<Tensor>| -> Result<Tensor> {
@@ -164,6 +178,7 @@ impl OmniLossTensors {
                     self.total.detach().reshape([1])?,
                     opt(&self.flow)?,
                     opt(&self.perceptual)?,
+                    opt(&self.straightness)?,
                     opt(&self.det)?,
                     opt(&self.future_feat)?,
                     opt(&self.future_det)?,
@@ -177,34 +192,34 @@ impl OmniLossTensors {
         })
     }
 
-    fn values_from_array(vals: &[f32; 10]) -> OmniLossValues {
+    pub(crate) fn values_from_array(vals: &[f32; NUM_LOSS_SLOTS]) -> OmniLossValues {
         OmniLossValues {
             total: vals[0],
             flow: vals[1],
             perceptual: vals[2],
-            det: vals[3],
-            future_feat: vals[4],
-            future_det: vals[5],
-            temporal_det: vals[6],
-            shortcut: vals[7],
-            reward: vals[8],
-            done: vals[9],
+            straightness: vals[3],
+            det: vals[4],
+            future_feat: vals[5],
+            future_det: vals[6],
+            temporal_det: vals[7],
+            shortcut: vals[8],
+            reward: vals[9],
+            done: vals[10],
         }
     }
 
-    /// Pack and download `[total, flow, perceptual, det, future_feat, future_det, temporal_det, shortcut, reward, done]`
-    /// in a single GPU→CPU transfer.
+    /// Pack and download all 11 scalar loss components in a single GPU→CPU transfer.
     pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
         #[cfg(target_arch = "wasm32")]
         guard_wasm32_gpu_readback(device, "download_values")?;
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
-            let packed = self.pack_10(device)?;
+            let packed = self.pack_11(device)?;
             Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
-        Ok(Self::values_from_array(&vals.as_chunks::<10>().0[0]))
+        Ok(Self::values_from_array(&vals.as_chunks::<NUM_LOSS_SLOTS>().0[0]))
     }
 
-    /// Download a batch of packed `[10]` loss tensors in ONE single GPU→CPU transfer.
+    /// Download a batch of packed `[11]` loss tensors in ONE single GPU→CPU transfer.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn download_packed_many(packed: &[Tensor]) -> Result<Vec<OmniLossValues>> {
         if packed.is_empty() {
@@ -216,7 +231,7 @@ impl OmniLossTensors {
             let joined = if packed.len() == 1 { packed[0].clone() } else { Tensor::cat(packed, 0)? };
             Ok(joined.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
-        Ok(vals.as_chunks::<10>().0.iter().map(Self::values_from_array).collect())
+        Ok(vals.as_chunks::<NUM_LOSS_SLOTS>().0.iter().map(Self::values_from_array).collect())
     }
 
     pub(crate) fn into_omni_loss(self, device: Device) -> Result<OmniLoss> {
@@ -226,6 +241,7 @@ impl OmniLossTensors {
             total_value: v.total,
             flow: v.flow,
             perceptual: v.perceptual,
+            straightness: v.straightness,
             det: v.det,
             future_feat: v.future_feat,
             future_det: v.future_det,

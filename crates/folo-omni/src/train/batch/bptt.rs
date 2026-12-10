@@ -25,6 +25,7 @@ pub(in crate::train) struct OmniBpttOptions {
     pub self_forcing_prob: f32,
     pub context_noise_std: f32,
     pub o2m_w: f32,
+    pub det_loss_scale: f32,
     pub device: Device,
 }
 
@@ -145,6 +146,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     let mut all_known_finite = true;
     let mut sum_flow: Option<Tensor> = None;
     let mut sum_perc: Option<Tensor> = None;
+    let mut sum_straight: Option<Tensor> = None;
     let mut sum_det: Option<Tensor> = None;
     let mut sum_ff: Option<Tensor> = None;
     let mut sum_fd: Option<Tensor> = None;
@@ -243,6 +245,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             step_data.next_boxes.as_deref(),
             h.as_ref(),
             opts.o2m_w,
+            opts.det_loss_scale,
             prev_n3_arg,
             want_reuse,
             rng,
@@ -292,6 +295,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             };
             acc_opt(&mut sum_flow, lt.flow)?;
             acc_opt(&mut sum_perc, lt.perceptual)?;
+            acc_opt(&mut sum_straight, lt.straightness)?;
             acc_opt(&mut sum_det, lt.det)?;
             acc_opt(&mut sum_ff, lt.future_feat)?;
             acc_opt(&mut sum_fd, lt.future_det)?;
@@ -322,6 +326,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             known_finite: all_known_finite,
             flow: scale(sum_flow)?,
             perceptual: scale(sum_perc)?,
+            straightness: scale(sum_straight)?,
             det: scale(sum_det)?,
             future_feat: scale(sum_ff)?,
             future_det: scale(sum_fd)?,
@@ -788,6 +793,7 @@ mod tests {
                 None,
                 None,
                 0.5,
+                1.0,
                 None,
                 true,
                 &mut Rng::seed(734),
@@ -835,6 +841,7 @@ mod tests {
                 None,
                 None,
                 0.5,
+                1.0,
                 None,
                 true,
                 &mut Rng::seed(734),

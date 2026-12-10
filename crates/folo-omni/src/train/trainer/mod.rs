@@ -5,8 +5,11 @@
 //! composite `val_psnr_1step + val_map50` checkpoint selection, RAM caching, and bit-exact `.folo`
 //! checkpoint resume.
 
+mod balance;
 mod loop_exec;
 mod step;
+#[cfg(test)]
+mod step_tests;
 mod val;
 
 use std::collections::BTreeMap;
@@ -35,6 +38,7 @@ use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
 use crate::objective::OmniObjective;
 
+pub(super) use balance::TaskBalanceState;
 pub use loop_exec::OmniStepBudgetOutcome;
 pub(crate) use step::{restore_model_from_cpu_snapshot, snapshot_model_cpu, validate_dataset_classes};
 
@@ -106,6 +110,7 @@ pub struct OmniTrainer {
     pub(super) source: TrainDataSource,
     pub(super) aux_vision: Option<AuxVisionState>,
     pub(super) pending_aux_resume: Option<AuxVisionResumeState>,
+    pub(super) task_balance: TaskBalanceState,
     pub(super) run_dir: Option<PathBuf>,
     pub(super) rng: RngState,
     pub(super) start_epoch: u32,
@@ -406,6 +411,7 @@ impl OmniTrainer {
             source,
             aux_vision: None,
             pending_aux_resume: None,
+            task_balance: TaskBalanceState::default(),
             run_dir,
             rng,
             start_epoch: 0,
@@ -458,6 +464,12 @@ impl OmniTrainer {
     /// Number of training minibatches yielded per epoch.
     pub fn batches_per_epoch(&self) -> usize {
         self.source.batches_per_epoch()
+    }
+
+    /// Active adaptive detection loss weight multiplier (`1.0` when `adaptive_task_balance` is
+    /// disabled; clamped to `[0.5, 2.5]` when enabled).
+    pub fn task_balance_det_scale(&self) -> f32 {
+        if self.cfg.adaptive_task_balance { self.task_balance.det_scale } else { 1.0 }
     }
 
     /// Consume the trainer and return the live training model.

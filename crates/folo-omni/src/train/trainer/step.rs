@@ -1,6 +1,7 @@
-//! Microbatch forward/backward steps (with deferred GPU scalar readbacks to keep `forward ->
-//! backward` and `grad_accum_steps` windows fully pipelined), optimizer updates, encoder-freeze
-//! RAII guard, CPU weight snapshots, and loss aggregation helpers for [`super::OmniTrainer`].
+//! Microbatch forward/backward steps (with deferred GPU scalar readbacks and single-sync fused
+//! loss + `unscale_clip_device_prepare` optimizer updates to keep `forward -> backward -> step`
+//! pipelined), encoder-freeze RAII guard, CPU weight snapshots, and loss aggregation helpers for
+//! [`super::OmniTrainer`].
 
 use folo_api::OmniTrainMode;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
@@ -19,7 +20,7 @@ use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 use crate::model::FoloOmniModel;
-use crate::objective::{OmniLossTensors, OmniLossValues};
+use crate::objective::{NUM_LOSS_SLOTS, OmniLossTensors, OmniLossValues};
 
 /// RAII guard restoring `requires_grad` on frozen `encoder.*` and `neck.*` parameters when an
 /// epoch completes, stops early, or returns an error.
@@ -52,14 +53,23 @@ impl Drop for RestoreGrad {
 /// - On CPU, scalar loss values are read immediately (zero sync overhead) and backward is skipped
 ///   early on non-finite losses.
 /// - On GPU, `backward_and_accumulate` executes immediately without a mid-step host sync barrier
-///   and the packed `[10]` on-device loss tensor is deferred to the end of the accumulation window
-///   for a single batched GPU→CPU readback right before `apply_optimizer_step`.
+///   and the packed `[11]` on-device loss tensor is deferred to the end of the accumulation window
+///   for a single batched GPU→CPU readback (fused with `unscale_clip_device_prepare` when no
+///   auxiliary vision batch is due).
 pub(super) enum PendingMicrobatchLoss {
     Immediate(OmniLossValues, bool),
     Deferred { packed: Tensor, known_finite: bool },
 }
 
 impl OmniTrainer {
+    /// Update `task_balance` EMA running scales after a committed `Joint` optimizer step using
+    /// raw unscaled `(flow, det)` losses.
+    pub(super) fn record_committed_task_balance(&mut self, world_loss: &OmniLossValues) {
+        if self.cfg.adaptive_task_balance && self.cfg.mode == OmniTrainMode::Joint {
+            self.task_balance.update(world_loss.flow, world_loss.det);
+        }
+    }
+
     /// Run one standalone world microbatch + optimizer step directly (useful for tests/custom loops).
     ///
     /// Enforces auxiliary vision reattachment on resumed co-training checkpoints and honors the
@@ -88,22 +98,53 @@ impl OmniTrainer {
             has_dones,
             o2m_w,
         )?;
-        let (mut vals, finite) = resolve_single_pending(pending)?;
-        let mut sums = [0.0f64; 10];
-        let mut win_sums = [0.0f64; 10];
-        if finite {
-            accumulate_loss_sums(&mut sums, &vals, n as f64);
-            accumulate_loss_sums(&mut win_sums, &vals, n as f64);
-        }
-        let (step_finite, aux_ran) =
-            self.maybe_accumulate_aux_vision(n, finite, o2m_w, &mut sums, &mut win_sums)?;
-        let applied = self.apply_optimizer_step(n, step_finite)?;
-        if applied && let Some(ref mut aux) = self.aux_vision {
-            aux.commit_step(self.cfg.aux_vision_every, aux_ran);
-        }
-        if aux_ran {
-            vals = average_loss_sums(&win_sums, if step_finite { n as u64 } else { 0 }, n as u64);
-        }
+        let aux_due = self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every));
+        let mut sums = [0.0f64; NUM_LOSS_SLOTS];
+        let mut win_sums = [0.0f64; NUM_LOSS_SLOTS];
+        let mut finite_samples = 0u64;
+
+        let (vals, applied) = if !aux_due {
+            let mut win_finite_samples = 0u64;
+            let mut pend_vec = vec![(pending, n)];
+            let applied = self.flush_and_apply_window_no_aux(
+                &mut pend_vec,
+                n,
+                &mut sums,
+                &mut finite_samples,
+                &mut win_sums,
+                &mut win_finite_samples,
+            )?;
+            let world_vals = average_loss_sums(&win_sums, win_finite_samples, n as u64);
+            if applied {
+                if let Some(ref mut aux) = self.aux_vision {
+                    aux.commit_step(self.cfg.aux_vision_every, false);
+                }
+                self.record_committed_task_balance(&world_vals);
+            }
+            (world_vals, applied)
+        } else {
+            let (world_vals, finite) = resolve_single_pending(pending)?;
+            if finite {
+                accumulate_loss_sums(&mut sums, &world_vals, n as f64);
+                accumulate_loss_sums(&mut win_sums, &world_vals, n as f64);
+            }
+            let (step_finite, aux_ran) =
+                self.maybe_accumulate_aux_vision(n, finite, o2m_w, &mut sums, &mut win_sums)?;
+            let applied = self.apply_optimizer_step(n, step_finite)?;
+            if applied {
+                if let Some(ref mut aux) = self.aux_vision {
+                    aux.commit_step(self.cfg.aux_vision_every, aux_ran);
+                }
+                self.record_committed_task_balance(&world_vals);
+            }
+            let reported = if aux_ran {
+                average_loss_sums(&win_sums, if step_finite { n as u64 } else { 0 }, n as u64)
+            } else {
+                world_vals
+            };
+            (reported, applied)
+        };
+        let _ = applied;
         Ok(vals)
     }
 
@@ -117,9 +158,20 @@ impl OmniTrainer {
         let n = batch.len().max(1);
         let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
         let pending = self.forward_backward_vision_microbatch(batch, n as f32, o2m_w)?;
-        let (vals, finite) = resolve_single_pending(pending)?;
-        self.apply_optimizer_step(n, finite)?;
-        Ok(vals)
+        let mut pend_vec = vec![(pending, n)];
+        let mut sums = [0.0f64; NUM_LOSS_SLOTS];
+        let mut win_sums = [0.0f64; NUM_LOSS_SLOTS];
+        let mut finite_samples = 0u64;
+        let mut win_finite_samples = 0u64;
+        let _ = self.flush_and_apply_window_no_aux(
+            &mut pend_vec,
+            n,
+            &mut sums,
+            &mut finite_samples,
+            &mut win_sums,
+            &mut win_finite_samples,
+        )?;
+        Ok(average_loss_sums(&win_sums, win_finite_samples, n as u64))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -148,6 +200,7 @@ impl OmniTrainer {
             && eff_sf_prob > 0.0
             && batch.shape[1] > prefix_offset + self.model.config().context_len;
         let bptt_sf_prob = if self.cfg.bptt_steps > 1 { eff_sf_prob } else { 0.0 };
+        let det_loss_scale = self.task_balance_det_scale();
 
         let rng = self
             .rng
@@ -171,6 +224,7 @@ impl OmniTrainer {
                     self_forcing_prob: bptt_sf_prob,
                     context_noise_std: self.cfg.context_noise_std,
                     o2m_w,
+                    det_loss_scale,
                     device: self.cfg.device,
                 },
                 rng,
@@ -214,6 +268,7 @@ impl OmniTrainer {
                     unpacked.next_boxes.as_deref(),
                     None,
                     o2m_w,
+                    det_loss_scale,
                     rng,
                 )?
             };
@@ -228,7 +283,7 @@ impl OmniTrainer {
             }
             Ok(PendingMicrobatchLoss::Immediate(vals, ok))
         } else {
-            let packed = tensors.pack_10(self.cfg.device)?;
+            let packed = tensors.pack_11(self.cfg.device)?;
             let can_backward = tensors.known_finite && total.requires_grad();
             if can_backward {
                 self.backward_and_accumulate(total, loss_scale_factor)?;
@@ -273,6 +328,7 @@ impl OmniTrainer {
                         d1.clone(),
                         z.clone(),
                         z.clone(),
+                        z.clone(),
                         d1,
                         z.clone(),
                         z.clone(),
@@ -303,6 +359,124 @@ impl OmniTrainer {
         Ok(())
     }
 
+    fn commit_scaled_optimizer_step(&mut self) -> Result<()> {
+        self.schedule.apply(self.optimizer.as_mut());
+        self.optimizer.step(&self.acc)?;
+        // Keep `PredictiveFusionGate` scales in `[0.0, 1.0]` so fusion is always a convex
+        // interpolation `(1 - w) * n + w * f` and never repels the prior during early noisy
+        // warmup steps.
+        if let Some(ref gate) = self.model.predictive_gate {
+            let _ng = no_grad();
+            for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
+                let clamped = g.clamp(0.0, 1.0)?;
+                g.copy_from(&clamped)?;
+            }
+        }
+        let lf = self.schedule.effective_lf(self.schedule.step());
+        if let Some(ref mut ema) = self.ema {
+            ema.update_with_lf(&self.model, lf)?;
+        }
+        self.schedule.advance();
+        Ok(())
+    }
+
+    /// Resolve `pending` microbatch losses AND run `unscale_clip` + optimizer update in ONE
+    /// single GPU→CPU sync (`folo_gpu::download_many_deferred`) whenever running on GPU without
+    /// a due auxiliary vision batch, overlapping gradient scaling (`plan.apply()`) with readback.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flush_and_apply_window_no_aux(
+        &mut self,
+        pending: &mut Vec<(PendingMicrobatchLoss, usize)>,
+        window_samples: usize,
+        sums: &mut [f64; NUM_LOSS_SLOTS],
+        finite_samples: &mut u64,
+        win_sums: &mut [f64; NUM_LOSS_SLOTS],
+        win_finite_samples: &mut u64,
+    ) -> Result<bool> {
+        let all_deferred_known_finite = !pending.is_empty()
+            && pending
+                .iter()
+                .all(|(item, _)| matches!(item, PendingMicrobatchLoss::Deferred { known_finite: true, .. }));
+        if all_deferred_known_finite
+            && self.acc.has_grads()
+            && let Some(ctx) = folo_gpu::context_for(self.cfg.device)
+        {
+            let clip = self.cfg.grad_clip as f64;
+            let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
+            let inv_scale = self.scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples);
+
+            let joined_losses = with_autocast(false, || -> Result<Tensor> {
+                let mut tensors = Vec::with_capacity(pending.len());
+                for (item, _) in pending.iter() {
+                    if let PendingMicrobatchLoss::Deferred { packed, .. } = item {
+                        tensors.push(packed.clone());
+                    }
+                }
+                Ok(if tensors.len() == 1 {
+                    tensors.pop().expect("non-empty")
+                } else {
+                    Tensor::cat(&tensors, 0)?
+                })
+            })?;
+
+            let fused_res = if clip > 0.0 {
+                if let Some(plan) = self.acc.unscale_clip_device_prepare(inv_scale, clip)? {
+                    let mut dls =
+                        folo_gpu::download_many_deferred(&ctx, &[&joined_losses, plan.finite_scalar()])?
+                            .into_iter();
+                    let dl_loss = dls.next().expect("loss download");
+                    let dl_fin = dls.next().expect("finite download");
+                    plan.apply()?;
+                    ctx.flush();
+                    let lt = dl_loss.finish()?;
+                    let ft = dl_fin.finish()?;
+                    Some((lt, ft.item::<f32>()?.is_finite()))
+                } else {
+                    None
+                }
+            } else if let Some(flag) = self.acc.unscale_prepare_device(inv_scale)? {
+                let mut dls = folo_gpu::download_many_deferred(&ctx, &[&joined_losses, &flag])?.into_iter();
+                let dl_loss = dls.next().expect("loss download");
+                let dl_flag = dls.next().expect("flag download");
+                let lt = dl_loss.finish()?;
+                let ft = dl_flag.finish()?;
+                Some((lt, ft.to_vec::<u32>()?[0] == 0))
+            } else {
+                None
+            };
+
+            if let Some((loss_tensor, grads_finite)) = fused_res {
+                let raw_vals = loss_tensor.to_vec::<f32>()?;
+                let mut val_iter =
+                    raw_vals.as_chunks::<NUM_LOSS_SLOTS>().0.iter().map(OmniLossTensors::values_from_array);
+                let mut window_finite = true;
+                for (_, b_n) in pending.drain(..) {
+                    let bl = val_iter.next().expect("matched pending count");
+                    let mb_finite = bl.is_finite();
+                    if mb_finite {
+                        accumulate_loss_sums(sums, &bl, b_n as f64);
+                        *finite_samples += b_n as u64;
+                        accumulate_loss_sums(win_sums, &bl, b_n as f64);
+                        *win_finite_samples += b_n as u64;
+                    }
+                    window_finite &= mb_finite;
+                }
+                let finite = window_finite && grads_finite;
+                if let Some(ref mut sc) = self.scaler {
+                    sc.update(!finite);
+                }
+                if finite {
+                    self.commit_scaled_optimizer_step()?;
+                }
+                self.acc.zero();
+                return Ok(finite);
+            }
+        }
+
+        let wf = flush_pending_window(pending, sums, finite_samples, win_sums, win_finite_samples)?;
+        self.apply_optimizer_step(window_samples, wf)
+    }
+
     pub(super) fn apply_optimizer_step(
         &mut self,
         window_samples: usize,
@@ -310,32 +484,38 @@ impl OmniTrainer {
     ) -> Result<bool> {
         let clip = self.cfg.grad_clip as f64;
         let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
-        let finite = if let Some(ref mut sc) = self.scaler {
-            let ok = window_finite && self.acc.unscale_clip(sc.inv_scale() * inv_samples, clip)?;
-            sc.update(!ok);
-            ok
+        let inv_scale = self.scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples);
+
+        let grads_finite = if !window_finite {
+            false
+        } else if self.acc.has_grads()
+            && let Some(ctx) = folo_gpu::context_for(self.cfg.device)
+        {
+            if clip > 0.0 {
+                if let Some(plan) = self.acc.unscale_clip_device_prepare(inv_scale, clip)? {
+                    let dl = folo_gpu::download_deferred(&ctx, plan.finite_scalar())?;
+                    plan.apply()?;
+                    ctx.flush();
+                    dl.finish()?.item::<f32>()?.is_finite()
+                } else {
+                    self.acc.unscale_clip(inv_scale, clip)?
+                }
+            } else if let Some(flag) = self.acc.unscale_prepare_device(inv_scale)? {
+                let dl = folo_gpu::download_deferred(&ctx, &flag)?;
+                dl.finish()?.to_vec::<u32>()?[0] == 0
+            } else {
+                self.acc.unscale_clip(inv_scale, clip)?
+            }
         } else {
-            window_finite && self.acc.unscale_clip(inv_samples, clip)?
+            self.acc.unscale_clip(inv_scale, clip)?
         };
 
+        let finite = window_finite && grads_finite;
+        if let Some(ref mut sc) = self.scaler {
+            sc.update(!finite);
+        }
         if finite {
-            self.schedule.apply(self.optimizer.as_mut());
-            self.optimizer.step(&self.acc)?;
-            // Keep `PredictiveFusionGate` scales in `[0.0, 1.0]` so fusion is always a convex
-            // interpolation `(1 - w) * n + w * f` and never repels the prior during early noisy
-            // warmup steps.
-            if let Some(ref gate) = self.model.predictive_gate {
-                let _ng = no_grad();
-                for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
-                    let clamped = g.clamp(0.0, 1.0)?;
-                    g.copy_from(&clamped)?;
-                }
-            }
-            let lf = self.schedule.effective_lf(self.schedule.step());
-            if let Some(ref mut ema) = self.ema {
-                ema.update_with_lf(&self.model, lf)?;
-            }
-            self.schedule.advance();
+            self.commit_scaled_optimizer_step()?;
         }
         self.acc.zero();
         Ok(finite)
@@ -358,9 +538,9 @@ pub(super) fn resolve_single_pending(pending: PendingMicrobatchLoss) -> Result<(
 /// whether every microbatch in the window was finite.
 pub(super) fn flush_pending_window(
     pending: &mut Vec<(PendingMicrobatchLoss, usize)>,
-    sums: &mut [f64; 10],
+    sums: &mut [f64; NUM_LOSS_SLOTS],
     finite_samples: &mut u64,
-    win_sums: &mut [f64; 10],
+    win_sums: &mut [f64; NUM_LOSS_SLOTS],
     win_finite_samples: &mut u64,
 ) -> Result<bool> {
     let mut deferred_tensors = Vec::new();
@@ -457,9 +637,6 @@ pub(super) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> R
 
 /// Slice a host RGB `[B, C, H, W]` `[0, 1]` float [`Batch`] into chunks of at most `max_enc`
 /// images on the host before uploading each chunk to `device` and encoding through frozen `vae`.
-///
-/// Slicing before upload guarantees that neither the raw RGB upload nor the VAE encoder stem
-/// exceeds the GPU per-binding storage buffer budget on large batches/resolutions.
 pub(super) fn encode_vision_batch_chunked(
     vae: &folo_world::WorldVae,
     batch: &Batch,
@@ -525,39 +702,46 @@ pub(crate) fn validate_dataset_classes(
     Ok(())
 }
 
-pub(super) fn accumulate_loss_sums(sums: &mut [f64; 10], v: &OmniLossValues, weight: f64) {
+pub(super) fn accumulate_loss_sums(sums: &mut [f64; NUM_LOSS_SLOTS], v: &OmniLossValues, weight: f64) {
     sums[0] += v.total as f64 * weight;
     sums[1] += v.flow as f64 * weight;
     sums[2] += v.perceptual as f64 * weight;
-    sums[3] += v.det as f64 * weight;
-    sums[4] += v.future_feat as f64 * weight;
-    sums[5] += v.future_det as f64 * weight;
-    sums[6] += v.temporal_det as f64 * weight;
-    sums[7] += v.shortcut as f64 * weight;
-    sums[8] += v.reward as f64 * weight;
-    sums[9] += v.done as f64 * weight;
+    sums[3] += v.straightness as f64 * weight;
+    sums[4] += v.det as f64 * weight;
+    sums[5] += v.future_feat as f64 * weight;
+    sums[6] += v.future_det as f64 * weight;
+    sums[7] += v.temporal_det as f64 * weight;
+    sums[8] += v.shortcut as f64 * weight;
+    sums[9] += v.reward as f64 * weight;
+    sums[10] += v.done as f64 * weight;
 }
 
-pub(super) fn average_loss_sums(sums: &[f64; 10], finite_samples: u64, total_samples: u64) -> OmniLossValues {
+pub(super) fn average_loss_sums(
+    sums: &[f64; NUM_LOSS_SLOTS],
+    finite_samples: u64,
+    total_samples: u64,
+) -> OmniLossValues {
     if finite_samples > 0 {
         let denom = finite_samples as f64;
         OmniLossValues {
             total: (sums[0] / denom) as f32,
             flow: (sums[1] / denom) as f32,
             perceptual: (sums[2] / denom) as f32,
-            det: (sums[3] / denom) as f32,
-            future_feat: (sums[4] / denom) as f32,
-            future_det: (sums[5] / denom) as f32,
-            temporal_det: (sums[6] / denom) as f32,
-            shortcut: (sums[7] / denom) as f32,
-            reward: (sums[8] / denom) as f32,
-            done: (sums[9] / denom) as f32,
+            straightness: (sums[3] / denom) as f32,
+            det: (sums[4] / denom) as f32,
+            future_feat: (sums[5] / denom) as f32,
+            future_det: (sums[6] / denom) as f32,
+            temporal_det: (sums[7] / denom) as f32,
+            shortcut: (sums[8] / denom) as f32,
+            reward: (sums[9] / denom) as f32,
+            done: (sums[10] / denom) as f32,
         }
     } else if total_samples > 0 {
         OmniLossValues {
             total: f32::NAN,
             flow: f32::NAN,
             perceptual: f32::NAN,
+            straightness: f32::NAN,
             det: f32::NAN,
             future_feat: f32::NAN,
             future_det: f32::NAN,
@@ -568,200 +752,5 @@ pub(super) fn average_loss_sums(sums: &[f64; 10], finite_samples: u64, total_sam
         }
     } else {
         OmniLossValues::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use folo_api::OmniTrainMode;
-    use folo_core::Device;
-    use folo_core::rng::Rng;
-    use folo_data::synthetic::{SyntheticConfig, write_yolo};
-    use folo_data::{Batch, ImageFormat, Split, open};
-    use folo_nn::Module;
-    use folo_test_support::TestDir;
-    use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
-
-    use super::{encode_vision_batch_chunked, flush_pending_window, snapshot_model_cpu};
-    use crate::config::{OmniModelConfig, OmniScale};
-    use crate::model::FoloOmniModel;
-    use crate::train::{OmniTrainConfig, OmniTrainer};
-
-    #[test]
-    fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
-        let mut rng = Rng::seed(7301);
-        let vae =
-            WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut rng).unwrap();
-        vae.eval();
-
-        let (b, c, h, w) = (3usize, 3usize, 32usize, 32usize);
-        let images: Vec<f32> = (0..b * c * h * w).map(|i| ((i * 37) % 251) as f32 / 250.0).collect();
-        let batch = Batch {
-            images: images.clone(),
-            images_u8: Vec::new(),
-            shape: [b, c, h, w],
-            targets: Vec::new(),
-            meta: Vec::new(),
-        };
-
-        let full = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 8).unwrap();
-        let chunked = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 1).unwrap();
-        let chunked2 = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 2).unwrap();
-        assert_eq!(full.dims(), chunked.dims());
-        assert_eq!(full.dims(), chunked2.dims());
-        let fv = full.to_vec::<f32>().unwrap();
-        let cv = chunked.to_vec::<f32>().unwrap();
-        let c2v = chunked2.to_vec::<f32>().unwrap();
-        let max_diff_1 = fv.iter().zip(cv.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let max_diff_2 = fv.iter().zip(c2v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_diff_1 < 1e-5, "chunked max_enc=1 drifted by {max_diff_1}");
-        assert!(max_diff_2 < 1e-5, "chunked max_enc=2 drifted by {max_diff_2}");
-
-        let bad_batch = Batch { images: images[..10].to_vec(), ..batch };
-        assert!(encode_vision_batch_chunked(&vae, &bad_batch, Device::Cpu, 2).is_err());
-    }
-
-    fn make_vision_batch(fill: f32) -> Batch {
-        Batch {
-            images: vec![fill; 3 * 32 * 32],
-            images_u8: Vec::new(),
-            shape: [1, 3, 32, 32],
-            targets: vec![[0.0, 0.0, 0.5, 0.5, 0.25, 0.25]],
-            meta: Vec::new(),
-        }
-    }
-
-    fn verify_non_finite_second_microbatch_in_grad_accum_window(device: Device, amp: bool) {
-        let ds_dir = TestDir::new("omni-nan-vision-accum");
-        let synth_cfg = SyntheticConfig { images: 2, imgsz: 32, seed: 701, ..Default::default() };
-        write_yolo(&synth_cfg, ds_dir.path(), ImageFormat::Png).unwrap();
-        let loaded = open(ds_dir.path()).unwrap();
-        let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
-
-        let mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            loaded.classes.len(),
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_class_names(loaded.classes.clone());
-        let model = FoloOmniModel::new(mcfg, &mut Rng::seed(702)).unwrap();
-
-        let cfg = OmniTrainConfig {
-            mode: OmniTrainMode::VisionOnly,
-            epochs: 1,
-            batch_size: 1,
-            grad_accum_steps: 2,
-            lr0: 1e-3,
-            weight_decay: 0.0,
-            warmup_epochs: 0.0,
-            use_ema: false,
-            amp,
-            val_every: 0,
-            seed: 703,
-            device,
-            ..OmniTrainConfig::default()
-        };
-        let mut trainer = OmniTrainer::new_vision(model, train_ds, None, cfg, None).unwrap();
-        if amp {
-            // Start at an F16-safe loss scale so clean follow-up windows apply immediately without
-            // needing extra initial GradScaler backoff rounds.
-            trainer.scaler = Some(folo_nn::amp::GradScaler::with_options(256.0, 2.0, 0.5, 2000).unwrap());
-        }
-        let init_snap = snapshot_model_cpu(trainer.model()).unwrap();
-        let init_scale = trainer.scaler.as_ref().map(|s| s.scale());
-
-        let batch_good = make_vision_batch(0.4);
-        let mut batch_nan = make_vision_batch(0.4);
-        batch_nan.images[0] = f32::NAN;
-
-        // Window 1: microbatch 1 is finite (accumulates gradients), microbatch 2 is NaN (detached
-        // scalar from det_loss). Must skip backward() without autograd error and clear self.acc!
-        let mut pending = Vec::with_capacity(2);
-        pending.push((trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
-        pending.push((trainer.forward_backward_vision_microbatch(&batch_nan, 1.0, 0.5).unwrap(), 1));
-
-        let mut sums = [0.0f64; 10];
-        let mut finite_samples = 0u64;
-        let mut win_sums = [0.0f64; 10];
-        let mut win_finite_samples = 0u64;
-        let win_finite = flush_pending_window(
-            &mut pending,
-            &mut sums,
-            &mut finite_samples,
-            &mut win_sums,
-            &mut win_finite_samples,
-        )
-        .unwrap();
-        assert!(!win_finite, "window containing a NaN microbatch must report non-finite");
-        assert_eq!(win_finite_samples, 1, "finite microbatch 1 loss should still be recorded");
-
-        let applied = trainer.apply_optimizer_step(2, win_finite).unwrap();
-        assert!(!applied, "optimizer step must be skipped on non-finite accumulation window");
-        assert_eq!(trainer.step_count(), 0);
-        if let Some(prev_scale) = init_scale {
-            assert!(
-                trainer.scaler.as_ref().unwrap().scale() < prev_scale,
-                "GradScaler must back off scale after skipped non-finite window"
-            );
-        }
-        // Weights must remain bit-identical to before window 1 (proving microbatch 1 grads were discarded).
-        let after_skip = snapshot_model_cpu(trainer.model()).unwrap();
-        for ((na, ta), (nb, tb)) in init_snap.iter().zip(&after_skip) {
-            assert_eq!(na, nb);
-            let va: Vec<u32> = ta.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-            let vb: Vec<u32> = tb.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-            assert_eq!(va, vb, "parameter `{na}` mutated on skipped window");
-        }
-
-        // Also verify standalone step_vision_batch with NaN skips cleanly without autograd error.
-        let nan_vals = trainer.step_vision_batch(&batch_nan).unwrap();
-        assert!(!nan_vals.is_finite());
-        assert_eq!(trainer.step_count(), 0);
-
-        // Window 2: two clean finite microbatches must succeed and update weights cleanly!
-        let mut win_sums2 = [0.0f64; 10];
-        let mut win_finite2 = 0u64;
-        pending.push((trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
-        pending.push((trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
-        let ok2 = flush_pending_window(
-            &mut pending,
-            &mut sums,
-            &mut finite_samples,
-            &mut win_sums2,
-            &mut win_finite2,
-        )
-        .unwrap();
-        assert!(ok2, "clean follow-up window must be finite");
-        assert_eq!(win_finite2, 2);
-        let applied2 = trainer.apply_optimizer_step(2, ok2).unwrap();
-        assert!(applied2, "clean follow-up window must apply optimizer step");
-        assert_eq!(trainer.step_count(), 1);
-        for nt in trainer.model().named_tensors() {
-            let vals = nt.tensor.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-            assert!(vals.iter().all(|v| v.is_finite()), "non-finite model tensor `{}`", nt.name);
-        }
-    }
-
-    #[test]
-    fn vision_only_non_finite_second_microbatch_skips_cleanly_cpu_and_gpu() {
-        verify_non_finite_second_microbatch_in_grad_accum_window(Device::Cpu, false);
-
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else {
-            return;
-        };
-        if ctx.summary().device_type == "Cpu" {
-            return;
-        }
-        let Ok(gpu_dev) = folo_gpu::init() else {
-            return;
-        };
-        verify_non_finite_second_microbatch_in_grad_accum_window(gpu_dev, false);
-        if ctx.caps().shader_f16 {
-            verify_non_finite_second_microbatch_in_grad_accum_window(gpu_dev, true);
-        }
     }
 }

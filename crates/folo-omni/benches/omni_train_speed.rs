@@ -2,13 +2,14 @@
 //! (`folo-omni-n` @ `Nano` scale):
 //!
 //! Benchmarks real `OmniTrainer` training steps (`Joint`, F32 & F16 AMP, `64x64` & `128x128`,
-//! `bptt=1` & `bptt=2`, Self-Forcing `sf_steps=2`, EMA self-perceptual loss, gradient accumulation)
-//! plus in-loop Joint validation (`val_psnr_1step` + `val_det_loss`), reporting exact ms/step and
-//! samples/sec.
+//! `bptt=1` & `bptt=2`, Self-Forcing `sf_steps=2`, EMA self-perceptual loss, `sota()`, `sota_v2()`,
+//! gradient accumulation) plus in-loop Joint validation (`val_psnr_1step` + `val_det_loss`),
+//! reporting exact ms/step and samples/sec.
 //!
 //! Run on GPU in release mode:
 //! ```sh
 //! cargo bench -p folo-omni --bench omni_train_speed
+//! cargo bench -p folo-omni --bench omni_train_speed -- --tensor-cores
 //! ```
 
 use std::sync::Arc;
@@ -85,7 +86,8 @@ struct TrainCase {
     amp: bool,
     self_forcing_prob: f32,
     self_forcing_steps: usize,
-    perceptual_weight: f32,
+    objective: OmniObjectiveConfig,
+    adaptive_task_balance: bool,
     warmup_steps: u64,
     bench_steps: u64,
 }
@@ -108,15 +110,13 @@ fn run_train_case(case: &TrainCase, train_ds: Arc<dyn WorldDataset>, dev: Device
         self_forcing_ramp_epochs: 0,
         context_noise_std: 0.0,
         terminal_oversample: 1,
+        adaptive_task_balance: case.adaptive_task_balance,
         val_every: 0,
         cache_ram: true,
         loader_workers: 0,
         seed: 77,
         device: dev,
-        objective: OmniObjectiveConfig {
-            perceptual_loss_weight: case.perceptual_weight,
-            ..OmniObjectiveConfig::default()
-        },
+        objective: case.objective.clone(),
         ..OmniTrainConfig::default()
     };
 
@@ -174,7 +174,6 @@ fn bench_validation(
 
     let mut t_noval = make_trainer(0);
     let mut t_val = make_trainer(1);
-    // Warmup 1 epoch each so GPU pipelines/caches are compiled.
     let _ = t_noval.train_epoch(0, None).expect("warmup noval");
     let _ = t_val.train_epoch(0, None).expect("warmup val");
     sync(dev);
@@ -207,6 +206,11 @@ fn bench_validation(
 
 fn main() {
     let force_cpu = std::env::args().any(|a| a == "--cpu");
+    let use_tensor_cores = std::env::args().any(|a| a == "--tensor-cores");
+    if use_tensor_cores {
+        let _ = folo_gpu::request_tensor_cores();
+    }
+
     let (dev, has_f16) = if force_cpu {
         println!("=== FOLO-Omni Training Speed Microbenchmarks (CPU mode) ===");
         (Device::Cpu, false)
@@ -216,7 +220,13 @@ fn main() {
                 let dev = folo_gpu::init().expect("init folo-gpu");
                 let sum = ctx.summary();
                 println!("=== FOLO-Omni Training Speed Microbenchmarks (GPU mode) ===");
-                println!("Adapter: {} ({}, shader_f16={})", sum.name, sum.backend, ctx.caps().shader_f16);
+                println!(
+                    "Adapter: {} ({}, shader_f16={}, tensor_cores={})",
+                    sum.name,
+                    sum.backend,
+                    ctx.caps().shader_f16,
+                    ctx.tensor_cores_status(),
+                );
                 (dev, ctx.caps().shader_f16)
             }
             Err(e) => {
@@ -250,8 +260,39 @@ fn main() {
             amp: false,
             self_forcing_prob: 0.0,
             self_forcing_steps: 1,
-            perceptual_weight: 0.0,
-            warmup_steps: 3,
+            objective: OmniObjectiveConfig::default(),
+            adaptive_task_balance: false,
+            warmup_steps: 4,
+            bench_steps: 12,
+        },
+        TrainCase {
+            label: "Joint 64x64  B=8  F32  sota()",
+            size: 64,
+            batch_size: 8,
+            grad_accum: 1,
+            bptt_steps: 1,
+            memory_channels: 0,
+            amp: false,
+            self_forcing_prob: 0.0,
+            self_forcing_steps: 1,
+            objective: OmniObjectiveConfig::sota(),
+            adaptive_task_balance: false,
+            warmup_steps: 4,
+            bench_steps: 12,
+        },
+        TrainCase {
+            label: "Joint 64x64  B=8  F32  sota_v2()",
+            size: 64,
+            batch_size: 8,
+            grad_accum: 1,
+            bptt_steps: 1,
+            memory_channels: 0,
+            amp: false,
+            self_forcing_prob: 0.0,
+            self_forcing_steps: 1,
+            objective: OmniObjectiveConfig::sota_v2(),
+            adaptive_task_balance: true,
+            warmup_steps: 4,
             bench_steps: 12,
         },
         TrainCase {
@@ -264,8 +305,9 @@ fn main() {
             amp: false,
             self_forcing_prob: 1.0,
             self_forcing_steps: 1,
-            perceptual_weight: 0.0,
-            warmup_steps: 3,
+            objective: OmniObjectiveConfig::default(),
+            adaptive_task_balance: false,
+            warmup_steps: 4,
             bench_steps: 10,
         },
         TrainCase {
@@ -278,8 +320,9 @@ fn main() {
             amp: false,
             self_forcing_prob: 0.0,
             self_forcing_steps: 1,
-            perceptual_weight: 0.0,
-            warmup_steps: 2,
+            objective: OmniObjectiveConfig::default(),
+            adaptive_task_balance: false,
+            warmup_steps: 3,
             bench_steps: 8,
         },
     ];
@@ -296,8 +339,39 @@ fn main() {
                 amp: true,
                 self_forcing_prob: 0.0,
                 self_forcing_steps: 1,
-                perceptual_weight: 0.0,
-                warmup_steps: 3,
+                objective: OmniObjectiveConfig::default(),
+                adaptive_task_balance: false,
+                warmup_steps: 6,
+                bench_steps: 12,
+            },
+            TrainCase {
+                label: "Joint 64x64  B=8  AMP  sota()",
+                size: 64,
+                batch_size: 8,
+                grad_accum: 1,
+                bptt_steps: 1,
+                memory_channels: 0,
+                amp: true,
+                self_forcing_prob: 0.0,
+                self_forcing_steps: 1,
+                objective: OmniObjectiveConfig::sota(),
+                adaptive_task_balance: false,
+                warmup_steps: 6,
+                bench_steps: 12,
+            },
+            TrainCase {
+                label: "Joint 64x64  B=8  AMP  sota_v2()",
+                size: 64,
+                batch_size: 8,
+                grad_accum: 1,
+                bptt_steps: 1,
+                memory_channels: 0,
+                amp: true,
+                self_forcing_prob: 0.0,
+                self_forcing_steps: 1,
+                objective: OmniObjectiveConfig::sota_v2(),
+                adaptive_task_balance: true,
+                warmup_steps: 6,
                 bench_steps: 12,
             },
             TrainCase {
@@ -310,8 +384,9 @@ fn main() {
                 amp: true,
                 self_forcing_prob: 1.0,
                 self_forcing_steps: 2,
-                perceptual_weight: 0.0,
-                warmup_steps: 3,
+                objective: OmniObjectiveConfig::default(),
+                adaptive_task_balance: false,
+                warmup_steps: 6,
                 bench_steps: 10,
             },
             TrainCase {
@@ -324,8 +399,9 @@ fn main() {
                 amp: true,
                 self_forcing_prob: 1.0,
                 self_forcing_steps: 1,
-                perceptual_weight: 0.0,
-                warmup_steps: 3,
+                objective: OmniObjectiveConfig::default(),
+                adaptive_task_balance: false,
+                warmup_steps: 6,
                 bench_steps: 10,
             },
             TrainCase {
@@ -338,8 +414,12 @@ fn main() {
                 amp: true,
                 self_forcing_prob: 0.0,
                 self_forcing_steps: 1,
-                perceptual_weight: 0.2,
-                warmup_steps: 3,
+                objective: OmniObjectiveConfig {
+                    perceptual_loss_weight: 0.2,
+                    ..OmniObjectiveConfig::default()
+                },
+                adaptive_task_balance: false,
+                warmup_steps: 6,
                 bench_steps: 10,
             },
             TrainCase {
@@ -352,8 +432,9 @@ fn main() {
                 amp: true,
                 self_forcing_prob: 0.0,
                 self_forcing_steps: 1,
-                perceptual_weight: 0.0,
-                warmup_steps: 3,
+                objective: OmniObjectiveConfig::default(),
+                adaptive_task_balance: false,
+                warmup_steps: 6,
                 bench_steps: 10,
             },
             TrainCase {
@@ -366,8 +447,24 @@ fn main() {
                 amp: true,
                 self_forcing_prob: 0.0,
                 self_forcing_steps: 1,
-                perceptual_weight: 0.0,
-                warmup_steps: 2,
+                objective: OmniObjectiveConfig::default(),
+                adaptive_task_balance: false,
+                warmup_steps: 5,
+                bench_steps: 8,
+            },
+            TrainCase {
+                label: "Joint 128x128 B=4 AMP  sota_v2()",
+                size: 128,
+                batch_size: 4,
+                grad_accum: 1,
+                bptt_steps: 1,
+                memory_channels: 0,
+                amp: true,
+                self_forcing_prob: 0.0,
+                self_forcing_steps: 1,
+                objective: OmniObjectiveConfig::sota_v2(),
+                adaptive_task_balance: true,
+                warmup_steps: 5,
                 bench_steps: 8,
             },
         ]);
