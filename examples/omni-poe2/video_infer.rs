@@ -4,16 +4,15 @@
 //! `telemetry.json` and `+0.5s` / `+1.0s` imagined frames for `scripts/render_poe2_hud.py`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use folo_core::{DType, Device, no_grad};
+use folo_core::Tensor;
 use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, TemporalDetectEngine,
-    extract_rl_features_from_batched_state, load_omni_actor_critic, load_omni_weights,
+    BatchedOmniRolloutEngine, BatchedPriorMode, FuturePyramid, TemporalDetectEngine, load_omni_actor_critic,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
@@ -22,10 +21,42 @@ use image::{ImageBuffer, Rgb, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, CriticPath, NUM_ACTIONS, argmax_finite, finite_f32, finite_f64,
-    parse_arg_str, resolve_critic_path, serialize_finite_json_pretty, tactical_threat_risk,
-    validate_known_flags, work_dir_from_args,
+    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, CriticPath, NUM_ACTIONS, argmax_finite,
+    eval_batched_critic_values, finite_f32, finite_f64, has_flag, init_device, load_omni_model_on_device,
+    parse_arg_str, precision_label, prior_mode_label, resolve_critic_path, rl_mode_label,
+    serialize_finite_json_pretty, tactical_threat_risk, validate_known_flags, validate_subdir_name,
+    work_dir_from_args,
 };
+
+const VIDEO_INFER_VALUE_FLAGS: &[&str] =
+    &["--work-dir", "--device", "--out-subdir", "--demo-subdir", "--actor-critic", "--value-head"];
+
+const VIDEO_INFER_BOOL_FLAGS: &[&str] = &["--tensor-cores", "--f16", "--full-encode-prior"];
+
+pub(crate) fn validate_video_infer_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_known_flags(args, VIDEO_INFER_VALUE_FLAGS, VIDEO_INFER_BOOL_FLAGS)
+}
+
+/// Resolve output and input demo paths for `--demo-subdir`:
+/// writes `telemetry.json` and `imagined/` into `work_dir/<demo_subdir>`, while reading
+/// `clips_manifest.json` and `model_192/` from `work_dir/<demo_subdir>` if present else falling
+/// back to `work_dir/video_demo` so v2 inference reuses raw clips without clobbering Phase 1.
+pub(crate) fn resolve_demo_io_paths(root: &Path, demo_subdir: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let demo_out_dir = root.join(demo_subdir);
+    let fallback_dir = root.join("video_demo");
+    let manifest_path = if demo_out_dir.join("clips_manifest.json").is_file() {
+        demo_out_dir.join("clips_manifest.json")
+    } else {
+        fallback_dir.join("clips_manifest.json")
+    };
+    let model_192_dir = if demo_out_dir.join("model_192").is_dir() {
+        demo_out_dir.join("model_192")
+    } else {
+        fallback_dir.join("model_192")
+    };
+    let imag_dir = demo_out_dir.join("imagined");
+    (demo_out_dir, manifest_path, model_192_dir, imag_dir)
+}
 
 #[derive(Deserialize)]
 struct ClipsManifest {
@@ -51,7 +82,7 @@ struct VideoClipEntry {
     flow_speed_4hz: Vec<f32>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct BoxOut {
     class_id: u32,
     class_name: String,
@@ -62,7 +93,7 @@ struct BoxOut {
     score: f32,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ActionEvalOut {
     action_id: u32,
     action_name: String,
@@ -73,7 +104,7 @@ struct ActionEvalOut {
     rl_score: f64,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct TickTelemetry {
     tick_idx: usize,
     clip_time_s: f64,
@@ -101,7 +132,7 @@ struct TickTelemetry {
     action_branches: Vec<ActionEvalOut>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ClipTelemetry {
     clip_id: String,
     source_id: String,
@@ -112,13 +143,19 @@ struct ClipTelemetry {
     ticks: Vec<TickTelemetry>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct VideoTelemetryReport {
     video_fps: u32,
     model_hz: u32,
     model_arch: String,
     model_params: u64,
     resolution: [u32; 2],
+    #[serde(default)]
+    precision: String,
+    #[serde(default)]
+    rl_mode: String,
+    #[serde(default)]
+    prior_mode: String,
     clips: Vec<ClipTelemetry>,
 }
 
@@ -314,90 +351,62 @@ fn score_video_branches(
     (branches, best_idx)
 }
 
-fn load_model_device(path: &Path, device: Device) -> Result<FoloOmniModel, Box<dyn std::error::Error>> {
-    let (mut m, _) = load_omni_weights(path)?;
-    if !device.is_cpu() {
-        m.to_device(device)?;
-    }
-    m.eval();
-    Ok(m)
-}
-
-fn eval_batched_values(
-    ac_opt: Option<&OmniActorCritic>,
-    vh_opt: Option<&WorldValueHead>,
-    batched: &BatchedOmniRolloutEngine<FoloOmniModel>,
-) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
-    let _ng = no_grad();
-    if let Some(ac) = ac_opt {
-        let feats = extract_rl_features_from_batched_state(batched.omni_model(), batched.state(), None)?;
-        let v = ac
-            .predict_value(feats.as_tensor())?
-            .to_dtype(DType::F32)?
-            .to_device(Device::Cpu)?
-            .to_vec::<f32>()?;
-        return Ok(v.into_iter().map(f64::from).collect());
-    }
-    if let Some(vh) = vh_opt {
-        let v = vh
-            .predict_value(&batched.state().context)?
-            .to_dtype(DType::F32)?
-            .to_device(Device::Cpu)?
-            .to_vec::<f32>()?;
-        return Ok(v.into_iter().map(f64::from).collect());
-    }
-    Ok(vec![0.0; batched.batch_size()])
-}
-
 pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    validate_known_flags(
-        args,
-        &["--work-dir", "--device", "--out-subdir", "--actor-critic", "--value-head"],
-        &[],
-    )?;
+    validate_video_infer_flags(args)?;
     let root = work_dir_from_args(args)?;
-    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string());
+    let out_subdir = validate_subdir_name(
+        "--out-subdir",
+        &parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string()),
+    )?;
     let out_dir = root.join(&out_subdir);
-    let demo_dir = root.join("video_demo");
-    let imag_dir = demo_dir.join("imagined");
+    let demo_subdir = validate_subdir_name(
+        "--demo-subdir",
+        &parse_arg_str(args, "--demo-subdir")?.unwrap_or_else(|| "video_demo".to_string()),
+    )?;
+    let (demo_out_dir, manifest_path, model_192_dir, imag_dir) = resolve_demo_io_paths(&root, &demo_subdir);
+    let tensor_cores = has_flag(args, "--tensor-cores");
+    let want_f16 = has_flag(args, "--f16");
+    let full_encode_prior = has_flag(args, "--full-encode-prior");
+    let prior_mode =
+        if full_encode_prior { BatchedPriorMode::FullEncode } else { BatchedPriorMode::FuturePyramidReuse };
 
     let critic_path = resolve_critic_path(args, &out_dir)?;
-    let manifest: ClipsManifest =
-        serde_json::from_str(&fs::read_to_string(demo_dir.join("clips_manifest.json"))?)?;
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
+    let manifest: ClipsManifest = serde_json::from_str(&manifest_raw)
+        .map_err(|e| format!("failed to parse `{}`: {e}", manifest_path.display()))?;
     validate_clips_manifest(&manifest)?;
 
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
-    let device = match device_str.as_str() {
-        "cpu" => Device::Cpu,
-        "gpu" => {
-            folo_gpu::init()?;
-            Device::Gpu(0)
-        }
-        other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
-    };
+    let device = init_device(&device_str, tensor_cores)?;
 
     fs::create_dir_all(&imag_dir)?;
 
     let model_path = out_dir.join("omni_poe2.folo");
-    let model_roll = load_model_device(&model_path, device)?;
-    let model_td = load_model_device(&model_path, device)?;
+    let (model_roll, using_f16) = load_omni_model_on_device(&model_path, device, want_f16, true)?;
+    let (model_td, _) = load_omni_model_on_device(&model_path, device, want_f16, false)?;
     let [res_w, res_h] = model_roll.config().image_size;
     let (wf, hf) = (res_w as f32, res_h as f32);
     let model_arch = format!("folo-omni-{:?}", model_roll.config().scale).to_lowercase();
     let model_params = model_roll.num_parameters() as u64;
 
+    // Keep OmniActorCritic / WorldValueHead in F32 even when FoloOmniModel runs in F16 on GPU.
     let (ac_opt, vh_opt) = match critic_path {
         CriticPath::ActorCritic(p) => (Some(load_omni_actor_critic(&p, device)?.0), None),
         CriticPath::ValueHead(p) => (None, Some(WorldValueHead::load_folo(&p, device)?)),
         CriticPath::None => (None, None),
     };
+    let precision = precision_label(using_f16, device);
+    let rl_mode = rl_mode_label(ac_opt.as_ref(), vh_opt.as_ref());
+    let prior_mode_str = prior_mode_label(prior_mode);
 
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 4).with_deterministic_init(true);
     let nms_det = NmsConfig { conf: 0.25, iou: 0.50, max_det: 24, ..NmsConfig::default() };
     let nms_fut = NmsConfig { conf: 0.22, iou: 0.50, max_det: 20, ..NmsConfig::default() };
 
-    let mut batched = BatchedOmniRolloutEngine::new(model_roll, sample_cfg, NUM_ACTIONS, 42)?;
+    let mut batched =
+        BatchedOmniRolloutEngine::new(model_roll, sample_cfg, NUM_ACTIONS, 42)?.with_prior_mode(prior_mode);
     let mut td = TemporalDetectEngine::with_sample_config(
         model_td,
         SampleConfig::new(OdeSolver::Euler, 2).with_deterministic_init(true),
@@ -408,9 +417,10 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let all_acts: Vec<Action> = (0..NUM_ACTIONS as u32).map(Action::Discrete).collect();
 
     println!(
-        "=== Stage 5: Live PoE2 FOLO-Omni ({model_arch}, {:.2}M @ {res_w}x{res_h}) + 8-Action Batched Rollout on {} unseen clips ===",
+        "=== Stage 5: Live PoE2 FOLO-Omni ({model_arch}, {:.2}M @ {res_w}x{res_h}, {precision}, {rl_mode}, prior={prior_mode_str}) + 8-Action Batched Rollout on {} unseen clips -> {} ===",
         model_params as f64 / 1e6,
-        manifest.clips.len()
+        manifest.clips.len(),
+        demo_out_dir.display()
     );
 
     let mut clip_reports = Vec::new();
@@ -419,7 +429,7 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     for (ci, clip) in manifest.clips.iter().enumerate() {
         let mut frames_192 = Vec::with_capacity(clip.model_ticks);
         for ti in 0..clip.model_ticks {
-            let p = demo_dir.join("model_192").join(&clip.clip_id).join(format!("t{ti:03}.png"));
+            let p = model_192_dir.join(&clip.clip_id).join(format!("t{ti:03}.png"));
             frames_192.push(load_rgb_image(&p)?);
         }
 
@@ -457,6 +467,8 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             let mut h4_imgs = Vec::new();
             let mut h2_dets = vec![Vec::new(); NUM_ACTIONS];
             let mut h4_dets = vec![Vec::new(); NUM_ACTIONS];
+            let mut prev_future_f3: Option<Tensor> = None;
+            let mut last_future: Option<FuturePyramid> = None;
 
             for step in 1..=4usize {
                 let ts = Instant::now();
@@ -493,6 +505,8 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     mean_risk[a] += dets_threat(&dets_all[a], wf, hf, hp_pct) / 4.0;
                 }
                 disc *= 0.95;
+                prev_future_f3 = last_future.as_ref().map(|fp| fp.f3.clone());
+                last_future = bstep.future_pyramid.clone();
                 if step == 2 {
                     h2_imgs = bstep.frame_images()?;
                     h2_dets = dets_all;
@@ -501,7 +515,13 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     h4_dets = dets_all;
                 }
             }
-            let term_vals = eval_batched_values(ac_opt.as_ref(), vh_opt.as_ref(), &batched)?;
+            let term_vals = eval_batched_critic_values(
+                ac_opt.as_ref(),
+                vh_opt.as_ref(),
+                &batched,
+                last_future.as_ref(),
+                prev_future_f3.as_ref(),
+            )?;
             let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
             if term_vals.len() != NUM_ACTIONS {
                 return Err(format!(
@@ -588,9 +608,12 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         model_arch,
         model_params,
         resolution: [res_w as u32, res_h as u32],
+        precision,
+        rl_mode,
+        prior_mode: prior_mode_str,
         clips: clip_reports,
     };
-    let tel_path = demo_dir.join("telemetry.json");
+    let tel_path = demo_out_dir.join("telemetry.json");
     fs::write(&tel_path, serialize_finite_json_pretty(&report)?)?;
     println!(
         "\nSaved live PoE2 HUD telemetry ({global_tick} ticks) -> {} in {:.1}s",
@@ -671,5 +694,58 @@ mod tests {
         let out = dets_to_out(&dets, 192.0, 192.0);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].class_id, 2);
+    }
+
+    #[test]
+    fn video_infer_flags_demo_subdir_fallback_and_telemetry_metadata_serde() {
+        let ok: Vec<String> = [
+            "--work-dir",
+            "work-omni-poe2",
+            "--demo-subdir",
+            "video_demo_v2",
+            "--tensor-cores",
+            "--f16",
+            "--full-encode-prior",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(validate_video_infer_flags(&ok).is_ok());
+        assert!(validate_video_infer_flags(&["--bogus-video-flag".to_string()]).is_err());
+
+        let td = folo_test_support::TestDir::new("poe2-demo-subdir");
+        let root = td.path();
+        let base_demo = root.join("video_demo");
+        fs::create_dir_all(base_demo.join("model_192")).unwrap();
+        fs::write(base_demo.join("clips_manifest.json"), b"{}").unwrap();
+
+        // v2 demo subdir does not contain clips_manifest.json or model_192/ -> falls back to video_demo,
+        // while writing telemetry.json and imagined/ into video_demo_v2/.
+        let (out_dir, manifest_p, model_192_p, imag_p) = resolve_demo_io_paths(root, "video_demo_v2");
+        assert_eq!(out_dir, root.join("video_demo_v2"));
+        assert_eq!(manifest_p, base_demo.join("clips_manifest.json"));
+        assert_eq!(model_192_p, base_demo.join("model_192"));
+        assert_eq!(imag_p, root.join("video_demo_v2").join("imagined"));
+
+        // If custom demo_subdir has its own clips_manifest.json & model_192/, prefer them directly.
+        fs::create_dir_all(out_dir.join("model_192")).unwrap();
+        fs::write(out_dir.join("clips_manifest.json"), b"{}").unwrap();
+        let (_, manifest_own, model_192_own, _) = resolve_demo_io_paths(root, "video_demo_v2");
+        assert_eq!(manifest_own, out_dir.join("clips_manifest.json"));
+        assert_eq!(model_192_own, out_dir.join("model_192"));
+
+        // Phase-1 telemetry JSON without precision/rl_mode/prior_mode must deserialize via #[serde(default)].
+        let legacy_json = r#"{
+            "video_fps": 20,
+            "model_hz": 4,
+            "model_arch": "folo-omni-nano",
+            "model_params": 10960000,
+            "resolution": [192, 192],
+            "clips": []
+        }"#;
+        let parsed: VideoTelemetryReport = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.precision, "");
+        assert_eq!(parsed.rl_mode, "");
+        assert_eq!(parsed.prior_mode, "");
     }
 }

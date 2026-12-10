@@ -2,13 +2,16 @@
 """Render a 1280x720 @ 20 FPS H.264 PoE2 Tactical Brain HUD video from live `omni-poe2 video-infer` output.
 
 Layout (1280x720, zero widescreen cropping so Life & Mana orbs stay fully visible):
-  - Top bar (1280x44): live model badge, scenario tag, timestamp, batched GPU MPC latency.
-  - Left-top (768x432, exact 16:9): HD PoE2 gameplay with 5-class entity boxes, pulsing hero
-    danger ring, dashed +0.5s/+1.0s anticipated threat trajectories, and tactical callout banner.
-  - Left-bottom (768x216): Hero HP%/Mana% bars, Threat/Critic KPIs, scrolling sparklines, and
-    natural-language "WHAT THE POE2 BOT IS THINKING & RECOMMENDING" panel.
+  - Top bar (1280x44): live model badge, precision & RL mode badges, scenario tag, timestamp,
+    and batched GPU MPC latency.
+  - Left-top (768x432, exact 16:9): HD PoE2 gameplay with 5-class entity boxes (de-overlapped
+    tag pills), pulsing hero danger ring, dashed +0.5s/+1.0s anticipated threat trajectories,
+    and tactical callout banner.
+  - Left-bottom (768x216): Exact current-tick Hero HP%/Mana%, Threat/Critic KPIs, per-clip
+    scrolling sparklines, and natural-language "WHAT THE POE2 BOT IS THINKING & RECOMMENDING" panel.
   - Right sidebar (476x658): live +0.5s & +1.0s open-loop imagined frames with FuturePyramid
-    boxes, entity class legend, and all 8 counterfactual PoE2 tactical action scores.
+    boxes, entity class legend, and all 8 counterfactual PoE2 tactical action scores (exact numeric
+    labels with smooth animated bar fills and guaranteed chosen-bar monotonicity).
 
 Requirements:
     pip install av numpy pillow
@@ -89,16 +92,48 @@ def load_font(bold: bool, mono: bool, size: int):
         return ImageFont.load_default()
 
 
+def validate_subdir_name(flag: str, name: str) -> str:
+    """Validate that a subdirectory CLI flag is a single relative normal path segment."""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ":" in name
+        or "\x00" in name
+        or Path(name).is_absolute()
+        or len(Path(name).parts) != 1
+    ):
+        raise ValueError(
+            f"invalid {flag} value {name!r}: expected a single relative directory name without path separators"
+        )
+    return name
+
+
+def finite_float(val, default: float = 0.0) -> float:
+    """Coerce `val` to a finite float, falling back to `default` for NaN, ±Inf, or invalid inputs."""
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def clamp_unit(val, default: float = 0.0) -> float:
+    """Coerce `val` to a finite float clamped to `[0.0, 1.0]`."""
+    return max(0.0, min(1.0, finite_float(val, default)))
+
+
 def fmt_mmss(sec: float) -> str:
     """Format seconds as `MM:SS.t` without overflowing 60 seconds."""
-    sec = max(0.0, float(sec))
+    sec = max(0.0, finite_float(sec, 0.0))
     total_tenths = int(round(sec * 10.0))
     whole_sec, tenths = divmod(total_tenths, 10)
     mins, rem_sec = divmod(whole_sec, 60)
     return f"{mins:02d}:{rem_sec:02d}.{tenths}"
 
 
-F_TITLE = load_font(True, False, 16)
+F_TITLE = load_font(True, False, 15)
 F_HEAD = load_font(True, False, 12)
 F_SUB = load_font(False, False, 11)
 F_BODY = load_font(False, False, 11)
@@ -109,6 +144,128 @@ F_MONO = load_font(False, True, 11)
 F_MONOB = load_font(True, True, 11)
 F_TINY = load_font(False, True, 10)
 F_PILL = load_font(True, False, 10)
+
+
+def text_width(draw: ImageDraw.ImageDraw, txt: str, font) -> int:
+    bb = draw.textbbox((0, 0), txt, font=font)
+    return int(bb[2] - bb[0])
+
+
+def rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+
+def place_tag_pill(
+    x1: int,
+    y1: int,
+    tw: int,
+    placed_pills: list[tuple[int, int, int, int]],
+    *,
+    vp_w: int = GAME_W,
+    vp_h: int = GAME_H,
+    min_y: int = 44,
+    pill_h: int = 15,
+    step_y: int = 18,
+) -> tuple[int, int]:
+    """Place a bounding-box tag pill without colliding with previously drawn tag pills or banner."""
+    px1 = max(2, min(vp_w - tw - 2, x1))
+    base_y = max(min_y, min(vp_h - pill_h - 4, y1 - 17))
+    ly = base_y
+    if any(rects_overlap((px1, ly, px1 + tw, ly + pill_h), p) for p in placed_pills):
+        for k in range(1, 14):
+            cand_down = base_y + k * step_y
+            if cand_down + pill_h <= vp_h - 2 and not any(
+                rects_overlap((px1, cand_down, px1 + tw, cand_down + pill_h), p) for p in placed_pills
+            ):
+                ly = cand_down
+                break
+            cand_up = base_y - k * step_y
+            if cand_up >= min_y and not any(
+                rects_overlap((px1, cand_up, px1 + tw, cand_up + pill_h), p) for p in placed_pills
+            ):
+                ly = cand_up
+                break
+    placed_pills.append((px1, ly, px1 + tw, ly + pill_h))
+    return px1, ly
+
+
+def compute_bar_display_scores(
+    anim_scores: list[float],
+    exact_scores: list[float],
+    chosen_bi: int,
+) -> list[float]:
+    """Return finite display bar values ensuring the chosen action's bar is never shorter than a lower-scoring action."""
+    clean_exact = [finite_float(v, 0.0) for v in exact_scores]
+    if not clean_exact:
+        return []
+    if len(anim_scores) != len(clean_exact):
+        bar_scores = list(clean_exact)
+    else:
+        bar_scores = [finite_float(a, e) for a, e in zip(anim_scores, clean_exact)]
+    if 0 <= chosen_bi < len(bar_scores):
+        chosen_exact = clean_exact[chosen_bi]
+        lower_vals = [
+            bar_scores[i] for i in range(len(bar_scores)) if i != chosen_bi and clean_exact[i] <= chosen_exact
+        ]
+        if lower_vals:
+            max_lower = max(lower_vals)
+            if bar_scores[chosen_bi] < max_lower:
+                bar_scores[chosen_bi] = max(max_lower, chosen_exact)
+    return bar_scores
+
+
+def append_tick_history(
+    ti: int,
+    prev_ti: int,
+    exact_hp: float,
+    exact_risk: float,
+    exact_val: float,
+    hist_hp: list[float],
+    hist_risk: list[float],
+    hist_val: list[float],
+    max_len: int = 36,
+) -> int:
+    """Append sanitized per-tick telemetry only when `ti != prev_ti` (avoids duplicating trailing ticks)."""
+    if ti == prev_ti:
+        return prev_ti
+    hist_hp.append(clamp_unit(exact_hp, 0.0))
+    hist_risk.append(max(0.0, finite_float(exact_risk, 0.0)))
+    hist_val.append(finite_float(exact_val, 0.0))
+    if len(hist_risk) > max_len:
+        hist_hp.pop(0)
+        hist_risk.pop(0)
+        hist_val.pop(0)
+    return ti
+
+
+def build_sparkline_points(
+    hist_hp: list[float],
+    hist_risk: list[float],
+    hist_val: list[float],
+    num_ticks: int,
+    sx: int,
+    sy: int,
+    sw: int,
+    sh: int,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    """Compute strictly in-bounds `(x, y)` polylines for HP%, Threat Risk, and Critic V(sH)."""
+    n = min(len(hist_hp), len(hist_risk), len(hist_val))
+    if n < 2:
+        return [], [], []
+    denom = max(1.0, float(max(n - 1, min(35, max(1, num_ticks - 1)))))
+    pts_hp: list[tuple[int, int]] = []
+    pts_r: list[tuple[int, int]] = []
+    pts_v: list[tuple[int, int]] = []
+    for hi in range(n):
+        x_frac = max(0.0, min(1.0, hi / denom))
+        gx = sx + 8 + int((sw - 16) * x_frac)
+        hp_n = clamp_unit(hist_hp[hi], 0.0)
+        risk_n = max(0.0, min(1.0, finite_float(hist_risk[hi], 0.0) / 2.2))
+        val_n = max(0.0, min(1.0, (finite_float(hist_val[hi], 0.0) + 2.0) / 4.0))
+        pts_hp.append((gx, sy + sh - 6 - int((sh - 24) * hp_n)))
+        pts_r.append((gx, sy + sh - 6 - int((sh - 24) * risk_n)))
+        pts_v.append((gx, sy + sh - 6 - int((sh - 24) * val_n)))
+    return pts_hp, pts_r, pts_v
 
 
 def draw_dashed_rect(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, col, width: int = 2, dash: int = 7, gap: int = 5):
@@ -167,8 +324,8 @@ def build_thought_lines(tk: dict) -> tuple[str, str]:
         parts.append(f"{counts[4]} loot")
     seen = ", ".join(parts) if parts else "clear arena space"
 
-    hp = tk.get("hp_pct", 0.85) * 100.0
-    r = tk["cur_threat_risk"]
+    hp = clamp_unit(tk.get("hp_pct", 0.85), 0.85) * 100.0
+    r = max(0.0, finite_float(tk.get("cur_threat_risk", 0.0), 0.0))
     if hp < 38.0:
         assess = f"HP critical ({hp:.0f}%); prioritize Life Flask & defensive disengage."
     elif r >= 1.0:
@@ -178,12 +335,26 @@ def build_thought_lines(tk: dict) -> tuple[str, str]:
     else:
         assess = f"Hero HP {hp:.0f}% & low danger (risk {r:.2f}); holding DPS window."
 
-    branches = sorted(tk["action_branches"], key=lambda b: -b["rl_score"])
-    best, runner = branches[0], branches[1]
+    chosen_id = int(tk.get("chosen_action_id", 0))
+    branches = tk.get("action_branches") or []
+    if not branches:
+        act_name = str(tk.get("chosen_action_name") or "Hold/Attack")
+        val = finite_float(tk.get("chosen_value", 0.0), 0.0)
+        return f"Tracking {seen}. {assess}", f"8-action GPU MPC recommends {act_name} (V={val:+.2f})."
+    best = next(
+        (b for b in branches if int(b["action_id"]) == chosen_id),
+        max(branches, key=lambda b: finite_float(b.get("rl_score"), -1e30)),
+    )
+    others = [b for b in branches if int(b["action_id"]) != int(best["action_id"])]
+    runner = max(others, key=lambda b: finite_float(b.get("rl_score"), -1e30)) if others else best
+    best_sc = finite_float(best.get("rl_score", 0.0), 0.0)
+    best_rk = max(0.0, finite_float(best.get("threat_risk", 0.0), 0.0))
+    best_v = finite_float(best.get("terminal_value", 0.0), 0.0)
+    run_sc = finite_float(runner.get("rl_score", 0.0), 0.0)
     l2 = (
         f"8-action GPU MPC recommends {best['action_name']} "
-        f"(Score {best['rl_score']:+.2f}, Risk {best['threat_risk']:.2f}, V={best['terminal_value']:+.2f} "
-        f"vs {runner['action_name']} {runner['rl_score']:+.2f})."
+        f"(Score {best_sc:+.2f}, Risk {best_rk:.2f}, V={best_v:+.2f} "
+        f"vs {runner['action_name']} {run_sc:+.2f})."
     )
     return f"Tracking {seen}. {assess}", l2
 
@@ -191,11 +362,22 @@ def build_thought_lines(tk: dict) -> tuple[str, str]:
 def main():
     ap = argparse.ArgumentParser(description="Render 1280x720 @ 20 FPS FOLO-Omni PoE2 Tactical HUD MP4.")
     ap.add_argument("--work-dir", type=Path, default=Path("work-omni-poe2"))
+    ap.add_argument(
+        "--demo-subdir",
+        default="video_demo",
+        help="Subdirectory under --work-dir holding telemetry.json & imagined/ (default: video_demo)",
+    )
     ap.add_argument("--out", type=Path, default=None, help="Output MP4 path")
     args = ap.parse_args()
+    try:
+        demo_subdir = validate_subdir_name("--demo-subdir", args.demo_subdir)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     t0 = time.time()
-    demo_dir = args.work_dir / "video_demo"
+    demo_dir = args.work_dir / demo_subdir
+    fallback_hd_root = args.work_dir / "video_demo" / "hd_720"
+    hd_root = (demo_dir / "hd_720") if (demo_dir / "hd_720").is_dir() else fallback_hd_root
     out_mp4 = args.out or (demo_dir / "folo_omni_poe2_demo.mp4")
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     tel = json.loads((demo_dir / "telemetry.json").read_text(encoding="utf-8"))
@@ -203,6 +385,14 @@ def main():
     clips = tel["clips"]
     params_m = tel.get("model_params", 0) / 1e6
     arch_lbl = tel.get("model_arch", "folo-omni")
+    precision_badge = str(tel.get("precision") or "").strip().upper()
+    rl_mode_badge = str(tel.get("rl_mode") or "").strip()
+    prior_mode_raw = str(tel.get("prior_mode") or "").strip()
+    prior_tag = (
+        "FP-Reuse"
+        if prior_mode_raw == "future_pyramid_reuse"
+        else ("FullEnc" if prior_mode_raw == "full_encode" else "")
+    )
 
     imag_dir = demo_dir / "imagined"
     imag_cache = {}
@@ -213,13 +403,10 @@ def main():
                 if fn not in imag_cache:
                     imag_cache[fn] = Image.open(imag_dir / fn).convert("RGB").resize((220, 124), Image.Resampling.LANCZOS)
 
-    hist_hp, hist_risk, hist_val = [], [], []
     total_frames = sum(c["video_frames"] for c in clips)
     total_sec = total_frames / fps
     num_clips = len(clips)
     global_frame = 0
-    smooth_scores = smooth_risks = smooth_vals = None
-    smooth_risk = smooth_hp = smooth_mana = 0.0
 
     with av.open(str(out_mp4), mode="w", options={"movflags": "+faststart"}) as container:
         stream = container.add_stream("libx264", rate=fps)
@@ -229,69 +416,124 @@ def main():
         for ci, clip in enumerate(clips):
             cid = clip["clip_id"]
             ticks = clip["ticks"]
-            hd_dir = demo_dir / "hd_720" / cid
+            if not ticks:
+                continue
+            hd_dir = hd_root / cid
             ratio = max(1, clip["video_frames"] // max(1, len(ticks)))
+
+            # Reset sparkline history & animation-only bar fills cleanly at every clip boundary.
+            hist_hp: list[float] = []
+            hist_risk: list[float] = []
+            hist_val: list[float] = []
+            prev_ti = -1
+            anim_scores: list[float] | None = None
+            anim_hp = 0.85
+            anim_mana = 0.80
 
             for fi in range(clip["video_frames"]):
                 ti = min(len(ticks) - 1, fi // ratio)
                 tk = ticks[ti]
 
-                if fi % ratio == 0:
-                    hist_hp.append(tk.get("hp_pct", 0.85))
-                    hist_risk.append(tk["cur_threat_risk"])
-                    hist_val.append(tk["chosen_value"])
-                    if len(hist_risk) > 36:
-                        hist_hp.pop(0)
-                        hist_risk.pop(0)
-                        hist_val.pop(0)
+                exact_hp = clamp_unit(tk.get("hp_pct", 0.85), 0.85)
+                exact_mana = clamp_unit(tk.get("mana_pct", 0.80), 0.80)
+                exact_risk = max(0.0, finite_float(tk.get("cur_threat_risk", 0.0), 0.0))
+                exact_val = finite_float(tk.get("chosen_value", 0.0), 0.0)
+                exact_rew = finite_float(tk.get("chosen_reward", 0.0), 0.0)
+                branches = tk.get("action_branches") or []
+                cur_scores = [finite_float(b.get("rl_score", 0.0), 0.0) for b in branches]
+                cur_risks = [max(0.0, finite_float(b.get("threat_risk", 0.0), 0.0)) for b in branches]
+                cur_vals = [finite_float(b.get("terminal_value", 0.0), 0.0) for b in branches]
 
-                cur_scores = [b["rl_score"] for b in tk["action_branches"]]
-                cur_risks = [b["threat_risk"] for b in tk["action_branches"]]
-                cur_vals = [b["terminal_value"] for b in tk["action_branches"]]
-                if smooth_scores is None:
-                    smooth_scores, smooth_risks, smooth_vals = list(cur_scores), list(cur_risks), list(cur_vals)
-                    smooth_risk = tk["cur_threat_risk"]
-                    smooth_hp = tk.get("hp_pct", 0.85)
-                    smooth_mana = tk.get("mana_pct", 0.80)
+                if fi == 0:
+                    hist_hp.clear()
+                    hist_risk.clear()
+                    hist_val.clear()
+                    prev_ti = -1
+                    anim_scores = list(cur_scores)
+                    anim_hp = exact_hp
+                    anim_mana = exact_mana
                 else:
-                    lerp = 0.28
-                    smooth_scores = [s * (1 - lerp) + c * lerp for s, c in zip(smooth_scores, cur_scores)]
-                    smooth_risks = [s * (1 - lerp) + c * lerp for s, c in zip(smooth_risks, cur_risks)]
-                    smooth_vals = [s * (1 - lerp) + c * lerp for s, c in zip(smooth_vals, cur_vals)]
-                    smooth_risk = smooth_risk * (1 - lerp) + tk["cur_threat_risk"] * lerp
-                    smooth_hp = smooth_hp * (1 - lerp) + tk.get("hp_pct", 0.85) * lerp
-                    smooth_mana = smooth_mana * (1 - lerp) + tk.get("mana_pct", 0.80) * lerp
+                    # Smooth ONLY visual bar-fill width animation (lerp=0.55); all numeric text stays exact!
+                    lerp = 0.55
+                    if anim_scores is None or len(anim_scores) != len(cur_scores):
+                        anim_scores = list(cur_scores)
+                    else:
+                        anim_scores = [finite_float(s, c) * (1.0 - lerp) + c * lerp for s, c in zip(anim_scores, cur_scores)]
+                    anim_hp = finite_float(anim_hp, exact_hp) * (1.0 - lerp) + exact_hp * lerp
+                    anim_mana = finite_float(anim_mana, exact_mana) * (1.0 - lerp) + exact_mana * lerp
+
+                prev_ti = append_tick_history(
+                    ti, prev_ti, exact_hp, exact_risk, exact_val, hist_hp, hist_risk, hist_val
+                )
 
                 canvas = Image.new("RGB", (W, H), BG)
                 d = ImageDraw.Draw(canvas)
 
-                # ---- Top Global Header Bar ----
+                # ---- Top Global Header Bar (measured widths for zero overlap) ----
                 d.rectangle([0, 0, W, 42], fill=(12, 16, 26))
                 d.line([(0, 42), (W, 42)], fill=BORDER, width=1)
                 dot_col = CRIMSON if (global_frame // 10) % 2 == 0 else (248, 113, 113)
-                d.ellipse([14, 15, 25, 26], fill=dot_col)
+                d.ellipse([12, 15, 23, 26], fill=dot_col)
                 t_sec = global_frame / fps
-                d.text((34, 12), f"FOLO-OMNI POE2 TACTICAL BRAIN ({arch_lbl} · {params_m:.1f}M)", fill=FG, font=F_TITLE)
+
+                # Right-aligned status pills first so left badges never collide with them.
+                batched_ms = finite_float(tk.get("batched_step_ms", 0.0), 0.0)
+                plan_ms = finite_float(tk.get("plan_ms", 0.0), 0.0)
+                spd_txt = f"8-ACT {batched_ms:.1f}ms | PLAN {plan_ms:.0f}ms"
+                spd_w = text_width(d, spd_txt, F_TINY) + 18
+                x_spd = W - 12 - spd_w
+                d.rounded_rectangle([x_spd, 9, W - 12, 33], radius=5, fill=(18, 46, 33), outline=EMERALD, width=1)
+                d.text((x_spd + 9, 15), spd_txt, fill=(134, 239, 172), font=F_TINY)
+
+                time_txt = f"{fmt_mmss(t_sec)} / {fmt_mmss(total_sec)}"
+                time_w = text_width(d, time_txt, F_MONOB)
+                x_time = x_spd - time_w - 12
+                d.text((x_time, 14), time_txt, fill=MUTED, font=F_MONOB)
+
                 scen = (clip.get("scenario") or cid).replace("_", " ").upper()
-                d.rounded_rectangle([540, 9, 860, 33], radius=5, fill=CARD_ALT, outline=BORDER, width=1)
-                d.text((552, 14), f"UNSEEN CLIP {ci + 1}/{num_clips} · {scen[:28]}", fill=GOLD, font=F_MONOB)
-                d.text((878, 14), f"{fmt_mmss(t_sec)} / {fmt_mmss(total_sec)}", fill=MUTED, font=F_MONOB)
-                spd_txt = f"8-ACT BATCHED: {tk['batched_step_ms']:.1f}ms | PLAN {tk['plan_ms']:.0f}ms"
-                d.rounded_rectangle([1018, 9, 1268, 33], radius=5, fill=(18, 46, 33), outline=EMERALD, width=1)
-                d.text((1028, 14), spd_txt, fill=(134, 239, 172), font=F_TINY)
+                clip_txt = f"CLIP {ci + 1}/{num_clips} · {scen[:20]}"
+                clip_w = text_width(d, clip_txt, F_MONOB) + 18
+                x_clip = x_time - clip_w - 12
+                d.rounded_rectangle([x_clip, 9, x_clip + clip_w, 33], radius=5, fill=CARD_ALT, outline=BORDER, width=1)
+                d.text((x_clip + 9, 14), clip_txt, fill=GOLD, font=F_MONOB)
+
+                # Left title + optional precision & rl_mode badges
+                title_txt = (
+                    f"FOLO-OMNI POE2 ({arch_lbl} · {params_m:.1f}M)"
+                    if (precision_badge or rl_mode_badge)
+                    else f"FOLO-OMNI POE2 TACTICAL BRAIN ({arch_lbl} · {params_m:.1f}M)"
+                )
+                d.text((30, 12), title_txt, fill=FG, font=F_TITLE)
+                bx = 30 + text_width(d, title_txt, F_TITLE) + 10
+                if precision_badge:
+                    pw = text_width(d, precision_badge, F_TINY) + 14
+                    if bx + pw + 6 < x_clip:
+                        d.rounded_rectangle([bx, 10, bx + pw, 32], radius=5, fill=(14, 42, 58), outline=CYAN, width=1)
+                        d.text((bx + 7, 15), precision_badge, fill=(165, 243, 252), font=F_TINY)
+                        bx += pw + 6
+                if rl_mode_badge:
+                    badge_txt = rl_mode_badge
+                    avail_w = x_clip - bx - 8
+                    if avail_w >= 64:
+                        while len(badge_txt) > 8 and text_width(d, badge_txt, F_TINY) + 14 > avail_w:
+                            badge_txt = badge_txt[:-2] + "…"
+                        rw = text_width(d, badge_txt, F_TINY) + 14
+                        if rw <= avail_w:
+                            d.rounded_rectangle([bx, 10, bx + rw, 32], radius=5, fill=(44, 24, 68), outline=VIOLET, width=1)
+                            d.text((bx + 7, 15), badge_txt, fill=(233, 213, 255), font=F_TINY)
 
                 # ---- Left-Top 16:9 HD PoE2 Gameplay Viewport ----
                 game_img = Image.open(hd_dir / f"f{fi:03d}.jpg").convert("RGBA").resize((GAME_W, GAME_H), Image.Resampling.LANCZOS)
                 ov = Image.new("RGBA", (GAME_W, GAME_H), (0, 0, 0, 0))
                 od = ImageDraw.Draw(ov)
 
-                # Pulsing Hero Danger Zone Ring around screen-center hero (0.50, 0.46)
+                # Pulsing Hero Danger Zone Ring around screen-center hero (0.50, 0.46) using EXACT tick vitals
                 hx, hy = int(0.50 * GAME_W), int(0.46 * GAME_H)
                 rx, ry = 88, 62
-                if smooth_risk >= 0.95 or smooth_hp < 0.35:
+                if exact_risk >= 0.95 or exact_hp < 0.35:
                     pulse = int(42 + 24 * math.sin(global_frame * 0.5))
                     od.ellipse([hx - rx, hy - ry, hx + rx, hy + ry], fill=(239, 68, 68, pulse), outline=(248, 113, 113, 210), width=3)
-                elif smooth_risk >= 0.45:
+                elif exact_risk >= 0.45:
                     od.ellipse([hx - rx, hy - ry, hx + rx, hy + ry], fill=(245, 158, 11, 26), outline=(251, 191, 36, 170), width=2)
                 else:
                     od.ellipse([hx - rx, hy - ry, hx + rx, hy + ry], fill=(34, 197, 94, 16), outline=(52, 211, 153, 115), width=2)
@@ -333,7 +575,8 @@ def main():
                         ex, ey = pts[-1]
                         od.ellipse([ex - 4, ey - 4, ex + 4, ey + 4], fill=(*col, 245))
 
-                # Current detections with crisp corner brackets
+                # Current detections with crisp corner brackets & de-overlapped tag pills
+                placed_pills: list[tuple[int, int, int, int]] = [(0, 0, GAME_W, 42)]  # Reserve banner band
                 for cb in sorted(cur_boxes, key=lambda x: -x["score"])[:14]:
                     col = CLS_COL.get(cb["class_id"], FG)
                     x1, y1 = int((cb["cx"] - 0.5 * cb["w"]) * GAME_W), int((cb["cy"] - 0.5 * cb["h"]) * GAME_H)
@@ -342,17 +585,17 @@ def main():
                     od.rectangle([x1, y1, x2, y2], fill=(*col, fill_alpha))
                     draw_corner_box(od, x1, y1, x2, y2, (*col, 245), corner_len=12, width=3)
                     lbl = f"{CLS_TAG.get(cb['class_id'], 'OBJ')} {int(round(cb['score'] * 100))}%"
-                    tw = len(lbl) * 6 + 10
-                    ly = max(4, y1 - 17)
-                    od.rounded_rectangle([x1, ly, x1 + tw, ly + 15], radius=3, fill=(*col, 230))
-                    od.text((x1 + 5, ly + 1), lbl, fill=(9, 11, 18, 255), font=F_PILL)
+                    tw = text_width(od, lbl, F_PILL) + 10
+                    px1, ly = place_tag_pill(x1, y1, tw, placed_pills)
+                    od.rounded_rectangle([px1, ly, px1 + tw, ly + 15], radius=3, fill=(*col, 230))
+                    od.text((px1 + 5, ly + 1), lbl, fill=(9, 11, 18, 255), font=F_PILL)
 
                 # Prominent Tactical Callout Banner at top-center of gameplay frame
                 banner = tk.get("callout_banner") or f"RECOMMEND: {tk['chosen_action_name'].upper()}"
                 cid_act = int(tk["chosen_action_id"])
-                if cid_act == 7 or smooth_hp < 0.35:
+                if cid_act == 7 or exact_hp < 0.35:
                     b_bg, b_fg = (120, 20, 32, 225), (254, 202, 202, 255)
-                elif cid_act == 5 or smooth_risk >= 0.85:
+                elif cid_act == 5 or exact_risk >= 0.85:
                     b_bg, b_fg = (124, 45, 18, 225), (254, 215, 170, 255)
                 elif cid_act == 6:
                     b_bg, b_fg = (30, 58, 138, 225), (191, 219, 254, 255)
@@ -375,26 +618,25 @@ def main():
                 mid_x = CONS_X + 356
                 d.line([(mid_x, CONS_Y + 10), (mid_x, CONS_Y + CONS_H - 10)], fill=BORDER, width=1)
 
-                # Left half: HP / Mana bars + Sparklines
+                # Left half: Exact HP / Mana labels + animated bar fills + per-clip Sparklines
                 d.text((CONS_X + 12, CONS_Y + 8), "HERO VITALS & THREAT TELEMETRY", fill=FG, font=F_HEAD)
-                # HP bar
                 bar_x, bar_w = CONS_X + 12, 158
-                d.text((bar_x, CONS_Y + 28), f"LIFE ORB  {smooth_hp * 100:4.0f}%", fill=(252, 165, 165), font=F_MONOB)
+                d.text((bar_x, CONS_Y + 28), f"LIFE ORB  {exact_hp * 100:4.0f}%", fill=(252, 165, 165), font=F_MONOB)
                 d.rounded_rectangle([bar_x, CONS_Y + 44, bar_x + bar_w, CONS_Y + 58], radius=4, fill=(45, 16, 20), outline=CRIMSON, width=1)
-                d.rounded_rectangle([bar_x + 1, CONS_Y + 45, bar_x + 1 + int((bar_w - 2) * max(0.02, min(1.0, smooth_hp))), CONS_Y + 57], radius=3, fill=CRIMSON)
-                # Mana bar
-                mx = bar_x + 172
-                d.text((mx, CONS_Y + 28), f"MANA ORB  {smooth_mana * 100:4.0f}%", fill=(147, 197, 253), font=F_MONOB)
-                d.rounded_rectangle([mx, CONS_Y + 44, mx + bar_w, CONS_Y + 58], radius=4, fill=(16, 28, 56), outline=BLUE, width=1)
-                d.rounded_rectangle([mx + 1, CONS_Y + 45, mx + 1 + int((bar_w - 2) * max(0.02, min(1.0, smooth_mana))), CONS_Y + 57], radius=3, fill=BLUE)
+                d.rounded_rectangle([bar_x + 1, CONS_Y + 45, bar_x + 1 + int((bar_w - 2) * max(0.02, min(1.0, anim_hp))), CONS_Y + 57], radius=3, fill=CRIMSON)
 
-                # Mini KPI pills
-                r_col = CRIMSON if smooth_risk >= 0.95 else (ORANGE if smooth_risk >= 0.45 else EMERALD)
-                v_col = EMERALD if tk["chosen_value"] >= 0.0 else CRIMSON
+                mx = bar_x + 172
+                d.text((mx, CONS_Y + 28), f"MANA ORB  {exact_mana * 100:4.0f}%", fill=(147, 197, 253), font=F_MONOB)
+                d.rounded_rectangle([mx, CONS_Y + 44, mx + bar_w, CONS_Y + 58], radius=4, fill=(16, 28, 56), outline=BLUE, width=1)
+                d.rounded_rectangle([mx + 1, CONS_Y + 45, mx + 1 + int((bar_w - 2) * max(0.02, min(1.0, anim_mana))), CONS_Y + 57], radius=3, fill=BLUE)
+
+                # Mini KPI pills (EXACT current-tick values!)
+                r_col = CRIMSON if exact_risk >= 0.95 else (ORANGE if exact_risk >= 0.45 else EMERALD)
+                v_col = EMERALD if exact_val >= 0.0 else CRIMSON
                 for ki, (kl, kv, kc) in enumerate([
-                    ("THREAT", f"{smooth_risk:.2f}", r_col),
-                    ("CRITIC V(sH)", f"{tk['chosen_value']:+.2f}", v_col),
-                    ("PRED REW", f"{tk['chosen_reward']:+.2f}", CYAN if tk["chosen_reward"] >= 0 else CRIMSON),
+                    ("THREAT", f"{exact_risk:.2f}", r_col),
+                    ("CRITIC V(sH)", f"{exact_val:+.2f}", v_col),
+                    ("PRED REW", f"{exact_rew:+.2f}", CYAN if exact_rew >= 0.0 else CRIMSON),
                 ]):
                     kx = CONS_X + 12 + ki * 112
                     ky = CONS_Y + 66
@@ -402,21 +644,17 @@ def main():
                     d.text((kx + 6, ky + 3), kl, fill=MUTED, font=F_TINY)
                     d.text((kx + 6, ky + 17), kv, fill=kc, font=F_KPI)
 
-                # Scrolling sparkline (HP%, Threat Risk, Critic V(sH))
+                # Scrolling sparkline (per-clip reset so clips never bleed into each other)
                 sx, sy, sw, sh = CONS_X + 12, CONS_Y + 112, 330, 92
                 d.rounded_rectangle([sx, sy, sx + sw, sy + sh], radius=5, fill=CARD_ALT, outline=BORDER, width=1)
                 d.text((sx + 7, sy + 4), "HP%", fill=CRIMSON, font=F_TINY)
                 d.text((sx + 38, sy + 4), "THREAT", fill=ORANGE, font=F_TINY)
                 d.text((sx + 88, sy + 4), "CRITIC V(sH)", fill=CYAN, font=F_TINY)
-                d.text((sx + sw - 64, sy + 4), "9s window", fill=DIM, font=F_TINY)
-                if len(hist_risk) >= 2:
-                    pts_hp, pts_r, pts_v = [], [], []
-                    for hi in range(len(hist_risk)):
-                        gx = sx + 8 + int((sw - 16) * (hi / 35.0))
-                        pts_hp.append((gx, sy + sh - 6 - int((sh - 24) * max(0.0, min(1.0, hist_hp[hi])))))
-                        pts_r.append((gx, sy + sh - 6 - int((sh - 24) * min(1.0, hist_risk[hi] / 2.2))))
-                        vn = max(0.0, min(1.0, (hist_val[hi] + 2.0) / 4.0))
-                        pts_v.append((gx, sy + sh - 6 - int((sh - 24) * vn)))
+                d.text((sx + sw - 64, sy + 4), "clip window", fill=DIM, font=F_TINY)
+                pts_hp, pts_r, pts_v = build_sparkline_points(
+                    hist_hp, hist_risk, hist_val, len(ticks), sx, sy, sw, sh
+                )
+                if len(pts_r) >= 2:
                     d.line(pts_hp, fill=CRIMSON, width=2)
                     d.line(pts_r, fill=ORANGE, width=2)
                     d.line(pts_v, fill=CYAN, width=2)
@@ -436,10 +674,13 @@ def main():
 
                 div_y = CONS_Y + CONS_H - 42
                 d.line([(tx, div_y), (CONS_X + CONS_W - 14, div_y)], fill=BORDER, width=1)
-                d.text((tx, div_y + 6), f"Observed Player Action (HUD+Flow): {tk['observed_action']} (spd {tk['observed_flow_speed']:.2f})", fill=MUTED, font=F_TINY)
+                obs_spd = finite_float(tk.get("observed_flow_speed", 0.0), 0.0)
+                det_ms = finite_float(tk.get("detect_ms", 0.0), 0.0)
+                d.text((tx, div_y + 6), f"Observed Player Action (HUD+Flow): {tk['observed_action']} (spd {obs_spd:.2f})", fill=MUTED, font=F_TINY)
+                prior_suffix = f" · {prior_tag}" if prior_tag else ""
                 d.text(
                     (tx, div_y + 21),
-                    f"Detect {tk['detect_ms']:.1f}ms · Fusion ON · FuturePyr {len(fut2_boxes)}@+0.5s, {len(fut4_boxes)}@+1.0s",
+                    f"Detect {det_ms:.1f}ms · Fusion ON{prior_suffix} · FuturePyr {len(fut2_boxes)}@+0.5s, {len(fut4_boxes)}@+1.0s",
                     fill=DIM,
                     font=F_TINY,
                 )
@@ -450,7 +691,7 @@ def main():
                 d.rounded_rectangle([SIDE_X, c1_y, SIDE_X + SIDE_W, c1_y + c1_h], radius=8, fill=CARD, outline=BORDER, width=1)
                 d.text((SIDE_X + 12, c1_y + 8), "OPEN-LOOP IMAGINATION (+0.5s / +1.0s)", fill=FG, font=F_HEAD)
                 sim_lbl = f"Sim: {tk['chosen_action_name']}"
-                d.text((SIDE_X + SIDE_W - len(sim_lbl) * 6 - 14, c1_y + 9), sim_lbl, fill=CYAN, font=F_MONOB)
+                d.text((SIDE_X + SIDE_W - text_width(d, sim_lbl, F_MONOB) - 12, c1_y + 9), sim_lbl, fill=CYAN, font=F_MONOB)
 
                 im2 = draw_small_boxes(imag_cache[tk["imag_h2_png"]].copy(), fut2_boxes, max_b=7)
                 im4 = draw_small_boxes(imag_cache[tk["imag_h4_png"]].copy(), fut4_boxes, max_b=7)
@@ -470,7 +711,7 @@ def main():
                 for col, name in CLS_LABEL:
                     d.rectangle([lx, ly_leg + 2, lx + 9, ly_leg + 11], fill=col)
                     d.text((lx + 13, ly_leg), name, fill=MUTED, font=F_TINY)
-                    lx += 18 + len(name) * 6 + 8
+                    lx += 18 + text_width(d, name, F_TINY) + 10
                 d.text((SIDE_X + 14, ly_leg + 22), "Dashed boxes = +1.0s FuturePyramid forecast · Arrows = predicted motion", fill=DIM, font=F_TINY)
 
                 # Card 2: All 8 Counterfactual Tactical Actions
@@ -479,30 +720,39 @@ def main():
                 d.rounded_rectangle([SIDE_X, c2_y, SIDE_X + SIDE_W, c2_y + c2_h], radius=8, fill=CARD, outline=BORDER, width=1)
                 d.text((SIDE_X + 12, c2_y + 9), "COUNTERFACTUAL GPU MPC (ALL 8 POE2 ACTIONS +1.0s)", fill=FG, font=F_HEAD)
 
-                s_min = min(smooth_scores) - 0.15
-                s_max = max(smooth_scores) + 0.05
-                s_span = max(0.35, s_max - s_min)
-                chosen_id = int(tk["chosen_action_id"])
-                row_h = 46
-                for bi, br in enumerate(tk["action_branches"]):
-                    ry = c2_y + 34 + bi * row_h
-                    is_best = int(br["action_id"]) == chosen_id
-                    if is_best:
-                        d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=6, fill=(18, 46, 33), outline=EMERALD, width=1)
-                        d.ellipse([SIDE_X + 15, ry + 7, SIDE_X + 22, ry + 14], fill=EMERALD)
-                        d.text((SIDE_X + 28, ry + 3), br["action_name"], fill=(187, 247, 208), font=F_BOLD)
-                    else:
-                        d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=5, fill=CARD_ALT, outline=(32, 42, 62), width=1)
-                        d.text((SIDE_X + 18, ry + 3), br["action_name"], fill=MUTED, font=F_BODY)
+                chosen_id = int(tk.get("chosen_action_id", 0))
+                if branches:
+                    chosen_bi = next(
+                        (i for i, br in enumerate(branches) if int(br["action_id"]) == chosen_id),
+                        0,
+                    )
+                    bar_scores = compute_bar_display_scores(anim_scores or [], cur_scores, chosen_bi)
+                    s_min = min(bar_scores) - 0.15
+                    s_max = max(bar_scores) + 0.05
+                    s_span = max(0.35, s_max - s_min)
+                    row_h = 46
+                    for bi, br in enumerate(branches):
+                        ry = c2_y + 34 + bi * row_h
+                        is_best = int(br["action_id"]) == chosen_id
+                        if is_best:
+                            d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=6, fill=(18, 46, 33), outline=EMERALD, width=1)
+                            d.ellipse([SIDE_X + 15, ry + 7, SIDE_X + 22, ry + 14], fill=EMERALD)
+                            d.text((SIDE_X + 28, ry + 3), br["action_name"], fill=(187, 247, 208), font=F_BOLD)
+                        else:
+                            d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=5, fill=CARD_ALT, outline=(32, 42, 62), width=1)
+                            d.text((SIDE_X + 18, ry + 3), br["action_name"], fill=MUTED, font=F_BODY)
 
-                    stat_s = f"Sc {smooth_scores[bi]:+.2f} | Rk {smooth_risks[bi]:.2f} | V {smooth_vals[bi]:+.2f}"
-                    d.text((SIDE_X + SIDE_W - len(stat_s) * 6 - 14, ry + 4), stat_s, fill=FG if is_best else MUTED, font=F_TINY)
+                        # Always print EXACT current-tick numeric values (100% consistent with banner & narrative).
+                        stat_s = f"Sc {cur_scores[bi]:+.2f} | Rk {cur_risks[bi]:.2f} | V {cur_vals[bi]:+.2f}"
+                        d.text((SIDE_X + SIDE_W - text_width(d, stat_s, F_TINY) - 14, ry + 4), stat_s, fill=FG if is_best else MUTED, font=F_TINY)
 
-                    bx0, bx1 = SIDE_X + 18, SIDE_X + SIDE_W - 18
-                    frac = max(0.05, min(1.0, (smooth_scores[bi] - s_min) / s_span))
-                    bar_col = EMERALD if is_best else (ORANGE if bi == 5 else (VIOLET if bi == 6 else (CRIMSON if bi == 7 else BLUE)))
-                    d.rounded_rectangle([bx0, ry + 23, bx1, ry + 33], radius=3, fill=(12, 16, 26))
-                    d.rounded_rectangle([bx0, ry + 23, bx0 + int((bx1 - bx0) * frac), ry + 33], radius=3, fill=bar_col)
+                        bx0, bx1 = SIDE_X + 18, SIDE_X + SIDE_W - 18
+                        frac = max(0.05, min(1.0, finite_float((bar_scores[bi] - s_min) / s_span, 0.05)))
+                        bar_col = EMERALD if is_best else (ORANGE if bi == 5 else (VIOLET if bi == 6 else (CRIMSON if bi == 7 else BLUE)))
+                        d.rounded_rectangle([bx0, ry + 23, bx1, ry + 33], radius=3, fill=(12, 16, 26))
+                        d.rounded_rectangle([bx0, ry + 23, bx0 + int((bx1 - bx0) * frac), ry + 33], radius=3, fill=bar_col)
+                else:
+                    d.text((SIDE_X + 18, c2_y + 42), "No counterfactual action branches reported.", fill=MUTED, font=F_BODY)
 
                 for packet in stream.encode(av.VideoFrame.from_image(canvas)):
                     container.mux(packet)

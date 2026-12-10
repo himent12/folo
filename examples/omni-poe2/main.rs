@@ -29,7 +29,15 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use folo_api::OmniPlanObjective;
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::ActionSpace;
+use folo_nn::Module;
+use folo_omni::{
+    BatchedOmniRolloutEngine, BatchedPriorMode, FoloOmniModel, FuturePyramid, OmniActorCritic,
+    OmniRlFeatureMode, extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
+    load_omni_weights,
+};
+use folo_world::WorldValueHead;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -183,6 +191,247 @@ pub fn work_dir_from_args(args: &[String]) -> Result<PathBuf, Box<dyn std::error
     Ok(parse_arg_str(args, "--work-dir")?
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("work-omni-poe2")))
+}
+
+/// Validate a subdirectory name flag (`--dataset-subdir`, `--out-subdir`, `--demo-subdir`) as a
+/// single relative `Component::Normal` segment with no path separators, traversal, or drive prefix.
+pub fn validate_subdir_name(flag: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+    {
+        return Err(format!(
+            "invalid `{flag}` value `{name}`: expected a single relative directory name without path separators or drive prefixes"
+        )
+        .into());
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name.to_string()),
+        _ => Err(format!(
+            "invalid `{flag}` value `{name}`: expected a single normal directory name (no `.`, `..`, or absolute paths)"
+        )
+        .into()),
+    }
+}
+
+/// Initialize the execution device, optionally requesting cooperative-matrix tensor cores BEFORE
+/// `folo_gpu::init()` on GPU.
+pub fn init_device(device_str: &str, tensor_cores: bool) -> Result<Device, Box<dyn std::error::Error>> {
+    match device_str {
+        "cpu" => Ok(Device::Cpu),
+        "gpu" => {
+            if tensor_cores {
+                folo_gpu::request_tensor_cores();
+            }
+            folo_gpu::init()?;
+            Ok(Device::Gpu(0))
+        }
+        other => Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
+    }
+}
+
+pub(crate) fn format_vram_stats_values(
+    peak_live_bytes: u64,
+    dedicated_bytes: u64,
+    live_bytes: u64,
+    pooled_bytes: u64,
+    pressure_trims: u64,
+) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let peak_mib = peak_live_bytes as f64 / MIB;
+    let live_mib = live_bytes as f64 / MIB;
+    let pooled_mib = pooled_bytes as f64 / MIB;
+    if dedicated_bytes > 0 {
+        let total_mib = dedicated_bytes as f64 / MIB;
+        format!(
+            "VRAM peak_live={peak_mib:.1} MiB / total={total_mib:.1} MiB (live={live_mib:.1} MiB, pooled={pooled_mib:.1} MiB, trims={pressure_trims})"
+        )
+    } else {
+        format!(
+            "VRAM peak_live={peak_mib:.1} MiB (live={live_mib:.1} MiB, pooled={pooled_mib:.1} MiB, trims={pressure_trims})"
+        )
+    }
+}
+
+/// Format GPU VRAM telemetry (peak live, live, pooled, and dedicated total in MiB when known) on GPU.
+pub fn format_vram_stats(device: Device) -> Option<String> {
+    folo_gpu::context_for(device).map(|c| {
+        let s = c.vram_stats();
+        format_vram_stats_values(
+            s.peak_live_bytes,
+            s.dedicated_bytes,
+            s.live_bytes,
+            s.pooled_bytes,
+            s.pressure_trims,
+        )
+    })
+}
+
+/// Load a `FoloOmniModel` onto `device` in eval mode, optionally converting to `DType::F16` on GPU
+/// when `folo_core::backend::computes_f16(device)` is supported. Returns `(model, is_f16)`.
+pub fn load_omni_model_on_device(
+    path: &Path,
+    device: Device,
+    want_f16: bool,
+    warn_on_fallback: bool,
+) -> Result<(FoloOmniModel, bool), Box<dyn std::error::Error>> {
+    let (mut m, _) = load_omni_weights(path)?;
+    if !device.is_cpu() {
+        m.to_device(device)?;
+    }
+    let use_f16 = if want_f16 {
+        if !device.is_cpu() && folo_core::backend::computes_f16(device) {
+            m.to_dtype(DType::F16)?;
+            true
+        } else {
+            if warn_on_fallback {
+                eprintln!(
+                    "  [WARN] --f16 requested, but device {device:?} lacks native F16 compute; keeping F32."
+                );
+            }
+            false
+        }
+    } else {
+        m.weight_dtype() == DType::F16
+    };
+    m.eval();
+    Ok((m, use_f16))
+}
+
+/// Return whether cooperative-matrix GPU tensor cores are actually active on `device`.
+pub fn gpu_tensor_cores_active(device: Device) -> bool {
+    folo_gpu::context_for(device).is_some_and(|c| c.tensor_cores())
+}
+
+/// Format a concise precision badge (`F16+TC`, `F16`, `F32`) from `(using_f16, tc_active)`.
+pub(crate) fn format_precision_label(using_f16: bool, tc_active: bool) -> String {
+    match (using_f16, tc_active) {
+        (true, true) => "F16+TC".to_string(),
+        (true, false) => "F16".to_string(),
+        (false, _) => "F32".to_string(),
+    }
+}
+
+/// Concise precision badge label (`F16+TC`, `F16`, `F32`) reflecting actual active GPU tensor cores.
+pub fn precision_label(using_f16: bool, device: Device) -> String {
+    let tc_active = gpu_tensor_cores_active(device);
+    format_precision_label(using_f16, tc_active)
+}
+
+/// Concise RL/critic runtime badge label for telemetry & logs.
+pub fn rl_mode_label(ac_opt: Option<&OmniActorCritic>, vh_opt: Option<&WorldValueHead>) -> String {
+    if let Some(ac) = ac_opt {
+        let cfg = ac.config();
+        let feat = match cfg.feature_mode {
+            OmniRlFeatureMode::GeoSpatial => "GeoSpatial",
+            OmniRlFeatureMode::LegacyPool => "LegacyPool",
+        };
+        let crit = if cfg.use_q_critic { "Q-Critic" } else { "V-Critic" };
+        format!("{feat} {crit} ({}b)", cfg.twohot.num_bins)
+    } else if vh_opt.is_some() {
+        "TD(lambda) ValueHead".to_string()
+    } else {
+        "Reward-Only MPC".to_string()
+    }
+}
+
+/// Canonical string label for [`BatchedPriorMode`].
+pub fn prior_mode_label(mode: BatchedPriorMode) -> String {
+    match mode {
+        BatchedPriorMode::FuturePyramidReuse => "future_pyramid_reuse".to_string(),
+        BatchedPriorMode::FullEncode => "full_encode".to_string(),
+    }
+}
+
+pub(crate) fn can_use_fast_future_rl_features(
+    batched: &BatchedOmniRolloutEngine<FoloOmniModel>,
+    last_future: Option<&FuturePyramid>,
+    prev_future_f3: Option<&Tensor>,
+) -> bool {
+    if batched.prior_mode() != BatchedPriorMode::FuturePyramidReuse {
+        return false;
+    }
+    let Some(fp) = last_future else {
+        return false;
+    };
+    let Some(state_fp) = batched.state().last_future.as_ref() else {
+        return false;
+    };
+    let b = batched.batch_size();
+    if fp.f3.dims().first() != Some(&b)
+        || fp.f4.dims().first() != Some(&b)
+        || fp.f5.dims().first() != Some(&b)
+    {
+        return false;
+    }
+    if fp.f3.id() != state_fp.f3.id()
+        || fp.f3.storage_version() != state_fp.f3.storage_version()
+        || fp.f4.id() != state_fp.f4.id()
+        || fp.f4.storage_version() != state_fp.f4.storage_version()
+        || fp.f5.id() != state_fp.f5.id()
+        || fp.f5.storage_version() != state_fp.f5.storage_version()
+    {
+        return false;
+    }
+    let need_prev = batched.omni_model().config().context_len >= 2;
+    match prev_future_f3 {
+        Some(prev) => {
+            prev.dims().first() == Some(&b) && prev.dims() == fp.f3.dims() && prev.device() == fp.f3.device()
+        }
+        None => !need_prev,
+    }
+}
+
+/// Evaluate batched terminal critic values `[B]` in strict `F32` (under `with_autocast(false)`),
+/// supporting both v1 (`LegacyPool` V-critic) and v2 (`GeoSpatial + SimNorm + 65-bin Q-Critic`)
+/// `OmniActorCritic` checkpoints as well as `WorldValueHead` on both `F32` and `F16` world models.
+///
+/// When `batched.prior_mode() == BatchedPriorMode::FuturePyramidReuse` and `last_future` (matching
+/// `batched.state().last_future` with batch size `B`, plus matching `prev_future_f3` whenever
+/// `context_len >= 2`) are supplied, reuses `FuturePyramid` directly via
+/// [`extract_rl_features_from_future_mode`] with zero redundant perception passes; otherwise falls
+/// back cleanly to [`extract_rl_features_from_batched_state_mode`].
+pub fn eval_batched_critic_values(
+    ac_opt: Option<&OmniActorCritic>,
+    vh_opt: Option<&WorldValueHead>,
+    batched: &BatchedOmniRolloutEngine<FoloOmniModel>,
+    last_future: Option<&FuturePyramid>,
+    prev_future_f3: Option<&Tensor>,
+) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
+    let b = batched.batch_size();
+    let _ng = no_grad();
+    if let Some(ac) = ac_opt {
+        let vals = folo_core::with_autocast(false, || -> folo_omni::Result<Vec<f32>> {
+            let omni = batched.omni_model();
+            let mode = ac.config().feature_mode;
+            let use_fast_future = can_use_fast_future_rl_features(batched, last_future, prev_future_f3);
+            let feats = if use_fast_future {
+                extract_rl_features_from_future_mode(
+                    omni,
+                    last_future.expect("checked by can_use_fast_future_rl_features"),
+                    prev_future_f3,
+                    batched.state().memory.as_ref(),
+                    mode,
+                )?
+            } else {
+                extract_rl_features_from_batched_state_mode(omni, batched.state(), None, mode)?
+            };
+            let v = ac.predict_value(feats.as_tensor())?;
+            Ok(v.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
+        })?;
+        return Ok(vals.into_iter().map(f64::from).collect());
+    }
+    if let Some(vh) = vh_opt {
+        let vals = folo_core::with_autocast(false, || -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+            let v = vh.predict_value(&batched.state().context)?;
+            Ok(v.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
+        })?;
+        return Ok(vals.into_iter().map(f64::from).collect());
+    }
+    Ok(vec![0.0; b])
 }
 
 /// Selected terminal critic checkpoint for `eval` and `video-infer`.
@@ -382,9 +631,12 @@ fn print_usage() {
          \x20 video-infer  Run live 4 Hz TemporalDetect + 8-branch BatchedRollout HUD inference\n\
          \n\
          Common options:\n\
-         \x20 --work-dir <DIR>      Working directory outside git (default: work-omni-poe2)\n\
-         \x20 --out-subdir <NAME>   Output subdirectory inside --work-dir (default: out)\n\
-         \x20 --device <gpu|cpu>    Execution device (default: gpu)"
+         \x20 --work-dir <DIR>         Working directory outside git (default: work-omni-poe2)\n\
+         \x20 --dataset-subdir <NAME>  Dataset subdirectory under --work-dir (default: dataset / sim_dataset)\n\
+         \x20 --out-subdir <NAME>      Output subdirectory inside --work-dir (default: out / out_sim)\n\
+         \x20 --device <gpu|cpu>       Execution device (default: gpu)\n\
+         \x20 --tensor-cores           Request GPU cooperative-matrix Tensor Cores before init\n\
+         \x20 --f16                    Convert FoloOmniModel to F16 on GPU (eval/sim-eval/video-infer; critic stays F32)"
     );
 }
 
@@ -536,5 +788,145 @@ mod tests {
         assert!(serialize_finite_json_pretty(&Sample { ok: 1.0, bad: f64::NAN }).is_err());
         assert!(serialize_finite_json_pretty(&Sample { ok: 1.0, bad: f64::INFINITY }).is_err());
         assert!(serialize_finite_json_pretty(&Sample { ok: 1.0, bad: 2.5 }).is_ok());
+    }
+
+    #[test]
+    fn eval_batched_critic_values_supports_v1_legacy_and_v2_geospatial_q_critic() {
+        use folo_core::rng::Rng;
+        use folo_data::Image;
+        use folo_omni::{OmniActorCriticConfig, OmniModelConfig, OmniScale};
+        use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+
+        let action_cfg = WorldActionConfig::from_action_space(&action_space()).unwrap();
+        let mcfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], NUM_CLASSES, 2, action_cfg)
+            .with_class_names(CLASS_NAMES.iter().map(|s| (*s).to_string()).collect())
+            .with_reward_done(true)
+            .with_iou_head(true)
+            .with_object_prior(true)
+            .with_predictive_fusion(true);
+        let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(11)).unwrap();
+
+        let ac_v1_cfg = OmniActorCriticConfig::for_model(&mcfg).with_hidden_dim(32).with_num_critics(2);
+        let ac_v1 = OmniActorCritic::new(ac_v1_cfg, &mut Rng::seed(12)).unwrap();
+        assert_eq!(rl_mode_label(Some(&ac_v1), None), "LegacyPool V-Critic (255b)");
+
+        let ac_v2_cfg = OmniActorCriticConfig::sota_for_model(&mcfg).with_hidden_dim(32).with_num_critics(2);
+        let ac_v2 = OmniActorCritic::new(ac_v2_cfg, &mut Rng::seed(13)).unwrap();
+        assert_eq!(rl_mode_label(Some(&ac_v2), None), "GeoSpatial Q-Critic (65b)");
+
+        let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+        let frame = Image::from_raw(32, 32, vec![96u8; 32 * 32 * 3]).unwrap();
+        let ctx_frames = [frame.clone(), frame];
+        let ctx_acts = [Action::Discrete(0)];
+        let step_acts = [Action::Discrete(0), Action::Discrete(5)];
+
+        for prior_mode in [BatchedPriorMode::FuturePyramidReuse, BatchedPriorMode::FullEncode] {
+            let mut batched =
+                BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 2, 42)
+                    .unwrap()
+                    .with_prior_mode(prior_mode);
+            batched.reset_broadcast(&ctx_frames, &ctx_acts, Some(7)).unwrap();
+            let s1 = batched.step_batch(&step_acts).unwrap();
+            let prev_f3 = s1.future_pyramid.as_ref().map(|fp| fp.f3.clone());
+            let s2 = batched.step_batch(&step_acts).unwrap();
+            let last_fp = s2.future_pyramid.as_ref();
+
+            for ac in [&ac_v1, &ac_v2] {
+                // Fast FuturePyramid path (when FuturePyramidReuse) + batched-state fallback path.
+                let vals_fast =
+                    eval_batched_critic_values(Some(ac), None, &batched, last_fp, prev_f3.as_ref()).unwrap();
+                assert_eq!(vals_fast.len(), 2);
+                assert!(vals_fast.iter().all(|v| v.is_finite()));
+
+                let vals_state = eval_batched_critic_values(Some(ac), None, &batched, None, None).unwrap();
+                assert_eq!(vals_state.len(), 2);
+                assert!(vals_state.iter().all(|v| v.is_finite()));
+            }
+            let zeros = eval_batched_critic_values(None, None, &batched, last_fp, prev_f3.as_ref()).unwrap();
+            assert_eq!(zeros, vec![0.0, 0.0]);
+
+            if prior_mode == BatchedPriorMode::FuturePyramidReuse {
+                assert!(can_use_fast_future_rl_features(&batched, last_fp, prev_f3.as_ref()));
+                // Stale FuturePyramid from an earlier step must NOT pass ID check, and must fall back cleanly.
+                assert!(!can_use_fast_future_rl_features(
+                    &batched,
+                    s1.future_pyramid.as_ref(),
+                    prev_f3.as_ref()
+                ));
+                let vals_stale = eval_batched_critic_values(
+                    Some(&ac_v2),
+                    None,
+                    &batched,
+                    s1.future_pyramid.as_ref(),
+                    prev_f3.as_ref(),
+                )
+                .unwrap();
+                assert_eq!(vals_stale.len(), 2);
+                assert!(vals_stale.iter().all(|v| v.is_finite()));
+
+                // Mismatched batch dimension on prev_future_f3 or last_future must fall back cleanly.
+                let bad_prev = prev_f3.as_ref().unwrap().narrow(0, 0, 1).unwrap();
+                assert!(!can_use_fast_future_rl_features(&batched, last_fp, Some(&bad_prev)));
+                let vals_bad_prev =
+                    eval_batched_critic_values(Some(&ac_v2), None, &batched, last_fp, Some(&bad_prev))
+                        .unwrap();
+                assert_eq!(vals_bad_prev.len(), 2);
+                assert!(vals_bad_prev.iter().all(|v| v.is_finite()));
+
+                let fp_ref = last_fp.unwrap();
+                let bad_fp = FuturePyramid {
+                    f3: fp_ref.f3.narrow(0, 0, 1).unwrap(),
+                    f4: fp_ref.f4.narrow(0, 0, 1).unwrap(),
+                    f5: fp_ref.f5.narrow(0, 0, 1).unwrap(),
+                };
+                assert!(!can_use_fast_future_rl_features(&batched, Some(&bad_fp), prev_f3.as_ref()));
+                let vals_bad_fp =
+                    eval_batched_critic_values(Some(&ac_v2), None, &batched, Some(&bad_fp), prev_f3.as_ref())
+                        .unwrap();
+                assert_eq!(vals_bad_fp.len(), 2);
+                assert!(vals_bad_fp.iter().all(|v| v.is_finite()));
+            } else {
+                assert!(!can_use_fast_future_rl_features(&batched, last_fp, prev_f3.as_ref()));
+            }
+        }
+    }
+
+    #[test]
+    fn validate_subdir_name_rejects_traversal_separators_drives_and_accepts_simple_names() {
+        for ok in ["dataset_v2", "dataset.v2", "out_sim", "video_demo-2"] {
+            assert_eq!(validate_subdir_name("--dataset-subdir", ok).unwrap(), ok);
+        }
+        for bad in ["", ".", "..", "../escape", "/abs/path", "a/b", "a\\b", "C:\\foo", "dataset_v2/"] {
+            assert!(
+                validate_subdir_name("--dataset-subdir", bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn precision_label_and_vram_stats_formatting() {
+        assert_eq!(format_precision_label(true, true), "F16+TC");
+        assert_eq!(format_precision_label(true, false), "F16");
+        assert_eq!(format_precision_label(false, true), "F32");
+        assert_eq!(format_precision_label(false, false), "F32");
+        assert_eq!(precision_label(true, Device::Cpu), "F16");
+        assert_eq!(precision_label(false, Device::Cpu), "F32");
+
+        let unknown_total = format_vram_stats_values(512 * 1024 * 1024, 0, 256 * 1024 * 1024, 0, 1);
+        assert!(unknown_total.contains("peak_live=512.0 MiB"));
+        assert!(
+            !unknown_total.contains("total="),
+            "must omit total when dedicated_bytes==0: {unknown_total}"
+        );
+
+        let known_total = format_vram_stats_values(
+            512 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+            256 * 1024 * 1024,
+            128 * 1024 * 1024,
+            2,
+        );
+        assert!(known_total.contains("/ total=16384.0 MiB"));
     }
 }

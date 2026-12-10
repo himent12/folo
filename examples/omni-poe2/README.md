@@ -54,18 +54,18 @@ cargo run --release -p folo-omni --example omni-poe2 -- pack \
   --work-dir work-omni-poe2 --from-sim \
   --sim-train-eps 96 --sim-val-eps 16 --sim-steps 36 --sim-size 96
 
-# 2. Train FoloOmniModel (folo-omni-n, 10.96 M) + DreamerV3/TD-MPC2 OmniActorCritic
+# 2. Train FoloOmniModel (Wave-3 sota_v2 + adaptive balance) + GeoSpatial SimNorm 65-bin Q-Critic RL
 cargo run --release -p folo-omni --example omni-poe2 -- train \
   --work-dir work-omni-poe2 --from-sim --scale n \
-  --epochs 12 --batch 16 --lr 4e-4 --amp --rl-iters 150 --vh-epochs 0
+  --epochs 12 --batch 16 --lr 4e-4 --amp --tensor-cores --rl-iters 150 --vh-epochs 0
 
-# 3. Evaluate perception, +0.5s..+2.0s imagination, blackout recovery, and 8-action ACS
+# 3. Evaluate perception, +0.5s..+2.0s imagination, blackout recovery, and 8-action ACS (F16 + FuturePyramidReuse)
 cargo run --release -p folo-omni --example omni-poe2 -- eval \
-  --work-dir work-omni-poe2 --from-sim --sample-steps 4
+  --work-dir work-omni-poe2 --from-sim --sample-steps 4 --tensor-cores --f16
 
-# 4. Run 5-policy closed-loop Boss Arena showdown
+# 4. Run 5-policy closed-loop Boss Arena showdown (fast FuturePyramid MPC + F16 world model + F32 Q-Critic)
 cargo run --release -p folo-omni --example omni-poe2 -- sim-eval \
-  --work-dir work-omni-poe2 --episodes 10 --max-steps 36 --horizon 3 --beam-width 4
+  --work-dir work-omni-poe2 --episodes 10 --max-steps 36 --horizon 3 --beam-width 4 --tensor-cores --f16
 ```
 
 ### Measured PoE2 Boss Arena Simulator results (RTX 4080 SUPER)
@@ -124,40 +124,85 @@ python examples/omni-poe2/scripts/download_poe2.py \
 
 Runs batched FP16 **GroundingDINO-Tiny** (`IDEA-Research/grounding-dino-tiny`) fused with PoE2 domain signals (crimson
 overhead enemy HP bars, camera-compensated independent foreground motion for monsters/projectiles, warm/arcane/frost
-AoE telegraph segmentation, and dark-backed crisp-text loot plates) on a GPU (e.g. Google Colab T4/L4/A100):
+AoE telegraph segmentation, and dark-backed crisp-text loot plates) on a GPU (e.g. Google Colab T4/L4/A100).
+
+Wave 3 enables three labeling quality upgrades by default (toggleable with `--no-*` for ablations):
+- **`--clahe`** *(default on)*: feeds a gentle LAB L-channel CLAHE (`clipLimit=2.2`, `tileGridSize=(8,8)`) RGB copy into
+  GroundingDINO so dark gothic PoE2 monsters and bosses pop clearly without blowing out bright spells (domain HSV/RGB
+  detectors still operate on raw RGB).
+- **`--filter-static-ruins`** *(default on)*: drops low-confidence (`score < 0.44`) GroundingDINO `enemy` boxes without
+  an overlapping overhead crimson HP bar (`IoU < 0.15`) whenever camera-compensated foreground motion inside the box is
+  near zero (`mean_diff < 9.0` and `p90_diff < 24.0`), eliminating static stone ruins, statues, pillars, and cliff corners.
+- **`--temporal-smooth`** *(default on)*: applies 3-frame IoU-matched (`>= 0.35`) coordinate smoothing `(0.20, 0.60, 0.20)`
+  across `(t-1, t, t+1)` for `enemy`/`aoe_hazard`/`projectile` and bridges single-frame dropouts for `enemy`/`aoe_hazard`
+  (`score >= 0.50`).
 
 ```sh
 python examples/omni-poe2/scripts/label_poe2_colab.py \
-  --work-dir work-omni-poe2 --model IDEA-Research/grounding-dino-tiny \
+  --work-dir work-omni-poe2 --out-labels-subdir labels_v2 \
+  --model IDEA-Research/grounding-dino-tiny \
   --batch-size 4 --img-short-edge 384 --device cuda:0
 ```
 
-Outputs `work-omni-poe2/labels/train_boxes.json`, `val_boxes.json` (in FOLO's native `WorldBoxSidecar` schema), and a
-2×4 visual QA grid at `work-omni-poe2/labels/label_preview.jpg`.
+Outputs `work-omni-poe2/<out-labels-subdir>/train_boxes.json`, `val_boxes.json` (in FOLO's native `WorldBoxSidecar`
+schema), and a 2×4 visual QA grid at `work-omni-poe2/<out-labels-subdir>/label_preview.jpg`.
 
-### 3. Pack `.fep` world shards, train, evaluate & render `1280×720` Tactical Brain HUD MP4
+### 3. Pack `.fep` world shards, train (Wave-3 SOTA v2 + GeoSpatial Q-Critic), evaluate & render HD HUD MP4
+
+Wave 3 defaults in `omni-poe2`:
+- **`train`**: defaults to `OmniObjectiveConfig::sota_v2()` (2-octave Spectral Laplacian Pyramid flow loss, Two-Point
+  Straight-Flow trajectory rectification, Straight-Through `prior_grad_scale = 0.25`, Small-Entity Occlusion Curriculum
+  `small_entity_knockout_prob = 0.35`, and multi-frame `context_corrupt_prob = 0.25`) + `adaptive_task_balance = true`,
+  and defaults Stage 2B RL to `OmniActorCriticConfig::sota_for_model` (`GeoSpatial` moments/dipoles/quadrants/pairwise +
+  `SimNorm(8)` + 65-bin Distributional `Q(s,a)` critic ensemble) + `OmniRlTrainConfig::sota()` (Exact Expected-Q PPO,
+  survival-gated epistemic curiosity, global PER, `use_future_pyramid_features = true`, `actor_lr = 5e-4`,
+  `critic_lr = 2e-3`). Use `--legacy-objective` / `--legacy-rl` / `--no-adaptive-balance` for Phase-1 ablations,
+  `--laplacian-flow`, `--straight-flow`, `--prior-grad-scale`, `--occlusion-prob`, `--rl-actor-lr`, `--rl-critic-lr`
+  for overrides, `--skip-world` to load an existing `omni_poe2.folo` and retrain Stage 2B/2C independently, and
+  `--tensor-cores` to request cooperative-matrix Tensor Cores before GPU init. Warm-start coverage warnings
+  (`rep.low_coverage_warning`) and Stage 2A/2B GPU peak/total VRAM telemetry are printed automatically.
+- **`eval`, `sim-eval`, `video-infer`**: support `--tensor-cores`, `--f16` (converts `FoloOmniModel` to `DType::F16` on
+  `SHADER_F16` GPUs while keeping `OmniActorCritic` / `WorldValueHead` in strict `F32` under `with_autocast(false)`),
+  `--dataset-subdir` (in `pack`, `train`, `eval`), and `--demo-subdir` (in `video-infer` & `render_poe2_hud.py`, reusing
+  raw `clips_manifest.json`, `model_192/`, and `hd_720/` from `work-omni-poe2/video_demo/` without clobbering Phase 1).
+  `eval` and `video-infer` default to `BatchedPriorMode::FuturePyramidReuse` (opt out with `--full-encode-prior`), and
+  `sim-eval` enables `.with_fast_future_prior(true).with_fast_future_rl_features(true)` on both MPC planners (opt out
+  with `--no-fast-mpc`).
+- **`render_poe2_hud.py`**: prints exact current-tick numeric telemetry everywhere (banner, vitals, KPIs, narrative,
+  and all 8 action rows), resets sparklines and animation-only bar-fill smoothing (`lerp = 0.55`) cleanly at every clip
+  boundary with guaranteed chosen-bar monotonicity, de-overlaps viewport tag pills (`HERO`/`ENEMY`/`AOE`/`PROJ`/`LOOT`),
+  and displays `precision` and `rl_mode` badges in the top header.
 
 ```sh
-# Pack 192x192 @ 4 Hz real PoE2 .fep shards + causal HUD/risk rewards
-cargo run --release -p folo-omni --example omni-poe2 -- pack --work-dir work-omni-poe2
+# Pack 192x192 @ 4 Hz real PoE2 .fep shards from v2 labels without clobbering Phase 1
+cargo run --release -p folo-omni --example omni-poe2 -- pack \
+  --work-dir work-omni-poe2 --boxes-dir work-omni-poe2/labels_v2 --dataset-subdir dataset_v2
 
-# Train FoloOmniModel + OmniActorCritic + TD(lambda) WorldValueHead
+# Train FoloOmniModel (sota_v2 + adaptive task balance) + GeoSpatial 65-bin Q-Critic RL
 # (on 16 GB Windows GPUs with ~13.6 GiB free VRAM, use --batch 8 --grad-accum 2 --sf-steps 1)
 cargo run --release -p folo-omni --example omni-poe2 -- train \
-  --work-dir work-omni-poe2 --scale n --epochs 8 --batch 8 --grad-accum 2 \
-  --lr 4e-4 --sf 0.30 --sf-steps 1 --amp --rl-iters 150 --rl-batch 12 \
-  --vh-epochs 25 --workers 0 --warm-start ~/.folo/weights/folo-n-coco.folo
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v2 --out-subdir out_v2 \
+  --scale n --epochs 12 --batch 8 --grad-accum 2 --lr 4e-4 --sf 0.30 --sf-steps 1 \
+  --amp --tensor-cores --rl-iters 200 --rl-batch 12 --vh-epochs 0 --workers 0
 
-# Evaluate on the 32 held-out real PoE2 validation clips
+# Optional: re-train Stage 2B RL independently on an already-trained omni_poe2.folo
+cargo run --release -p folo-omni --example omni-poe2 -- train \
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v2 --out-subdir out_v2 \
+  --skip-world --amp --tensor-cores --rl-iters 250 --vh-epochs 0
+
+# Evaluate on the held-out real PoE2 validation clips (F16 world model + F32 Q-Critic + FuturePyramidReuse)
 cargo run --release -p folo-omni --example omni-poe2 -- eval \
-  --work-dir work-omni-poe2 --sample-steps 4
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v2 --out-subdir out_v2 \
+  --sample-steps 4 --tensor-cores --f16
 
 # Run live 4 Hz TemporalDetectEngine + 8-branch BatchedOmniRolloutEngine on unseen HD clips
 cargo run --release -p folo-omni --example omni-poe2 -- video-infer \
-  --work-dir work-omni-poe2
+  --work-dir work-omni-poe2 --out-subdir out_v2 --demo-subdir video_demo_v2 \
+  --tensor-cores --f16
 
 # Render the 1280x720 @ 20 FPS H.264 PoE2 Tactical Brain HUD MP4
-python examples/omni-poe2/scripts/render_poe2_hud.py --work-dir work-omni-poe2
+python examples/omni-poe2/scripts/render_poe2_hud.py \
+  --work-dir work-omni-poe2 --demo-subdir video_demo_v2
 ```
 
 ### Measured real Path of Exile 2 results (Phase-1 Nano, RTX 4080 SUPER)
@@ -185,61 +230,65 @@ aoe\_hazard, `4,944` projectile, `3,396` loot; `val`: `640 / 835 / 864 / 541 / 5
 
 ---
 
-## FOLO-Omni Stress-Test Findings (Wave 2 Action Items)
+## FOLO-Omni Stress-Test Findings (Addressed in Wave 2 & Wired in Wave 3)
 
 Stress-testing `crates/folo-omni/` end-to-end on both real PoE2 boss/map-clear footage and the deterministic Boss Arena
-Simulator surfaced **nine** concrete engineering opportunities for Wave 2:
+Simulator surfaced **nine** concrete engineering opportunities, which have since landed across Wave 2 (`crates/folo-gpu`,
+`crates/folo-omni`) and are wired by default in `examples/omni-poe2/` (Wave 3):
 
 1. **Windows Vulkan/wgpu `0xc0000005` (`STATUS_ACCESS_VIOLATION`) under VRAM pressure at `192×192 B=16 sf=2`:**
-   On an RTX 4080 SUPER with `13.6 GiB` free VRAM (`16 GiB` total minus desktop), `OmniTrainer` at `192×192`,
-   `batch_size=16`, `self_forcing_steps=2`, `perceptual_loss_weight=0.08`, `--amp` crashed during Epoch 1 with a hard
-   driver `0xc0000005` access violation instead of returning a graceful Rust OOM error. Dropping to `--batch 8
-   --grad-accum 2 --sf-steps 1 --workers 0` (same effective batch `16`) ran all 8 epochs + RL + ValueHead cleanly for
-   32 minutes. Wave 2 should add upfront VRAM budgeting / graceful `gpu-allocator` OOM handling and reduce peak
-   self-forcing intermediate buffer retention.
+   On an RTX 4080 SUPER with `13.6 GiB` free VRAM (`16 GiB` total minus desktop), Phase-1 `OmniTrainer` at `192×192`,
+   `batch_size=16`, `self_forcing_steps=2`, `perceptual_loss_weight=0.08`, `--amp` hit a hard driver `0xc0000005`
+   access violation during Epoch 1 instead of returning a graceful Rust OOM error; dropping to `--batch 8 --grad-accum 2
+   --sf-steps 1 --workers 0` (same effective batch `16`) ran all 8 epochs + RL + ValueHead cleanly for 32 minutes.
+   Wave 2 added VRAM budgeting, proactive pool trims / graceful OOM recovery, and `GpuContext::vram_stats()` in
+   `crates/folo-gpu`, and Wave 3 wired automatic Stage 2A/2B GPU VRAM peak/total telemetry into `omni-poe2 train`
+   (while `--batch 8 --grad-accum 2 --sf-steps 1` remains the recommended preset on 16 GB desktop GPUs).
 2. **Double perception encoding inside `OmniPlanner` + `OmniActorCritic` (`+160 ms` MPC latency penalty):** Adding
-   `.with_actor_critic(...)` to `BeamSearch` (`horizon=3, beam_width=4, 8 actions → B=32`) increased per-tick planning
-   latency from `247.7 ms (4.0 Hz)` to `408.1 ms (2.5 Hz)`. `extract_rl_features_from_batched_state` re-runs the full
-   perception encoder on the `B=32` rollout batch instead of reusing `BatchedOmniRolloutEngine`'s already-encoded
-   `OmniPerceptionContext`, and `B=32` overflows the 256 MiB `ForwardPlans` pool cap. Caching/reusing the perception
-   context inside batched planning and tuning the plan pool cap for `B ≥ 32` will cut Policy-Guided MPC latency sharply.
+   `.with_actor_critic(...)` to Phase-1 `BeamSearch` (`horizon=3, beam_width=4, 8 actions → B=32`) increased per-tick
+   planning latency from `247.7 ms (4.0 Hz)` to `408.1 ms (2.5 Hz)` because `extract_rl_features_from_batched_state`
+   re-ran the full perception encoder on the `B=32` rollout batch instead of reusing `BatchedOmniRolloutEngine`'s
+   `FuturePyramid`. Wave 2 added `BatchedPriorMode::FuturePyramidReuse`, fast `FuturePyramid` RL feature extraction
+   (`fast_future_prior` / `fast_future_rl_features`), and expanded forward-plan caching, and Wave 3 enabled them by
+   default across `eval`, `sim-eval`, and `video-infer`.
 3. **`FuturePyramid` collapse on tiny fast-moving projectiles (`0.822` at `t=0` → `0.041` at `+0.5 s`):** Even in the
    crisp synthetic Boss Arena where `t=0` clean detection hits `0.942 mAP@50` (`player 1.000`, `enemy 0.990`,
-   `aoe_hazard 1.000`, `projectile 0.822`), open-loop `+0.5 s` `FuturePyramid` AP for `projectile` drops to `0.041`
-   (`0.017` at `+1.0 s`) while large objects remain strong (`player 1.000`, `enemy 0.857`, `aoe_hazard 0.722`, `loot
-   0.646`). Projecting `FuturePyramid` solely from the coarse `H/8` `u_mid` bottleneck loses sub-cell precision on
-   4–6 px fast projectiles where a 3–4 px drift yields zero IoU@50. High-resolution P2/P3 temporal skip features and
-   NWD-IoU / center-distance weighting for small classes are high-leverage Wave 2 upgrades.
+   `aoe_hazard 1.000`, `projectile 0.822`), Phase-1 open-loop `+0.5 s` `FuturePyramid` AP for `projectile` dropped to
+   `0.041` (`0.017` at `+1.0 s`) while large objects remained strong (`player 1.000`, `enemy 0.857`, `aoe_hazard 0.722`,
+   `loot 0.646`). Wave 2 shipped `OmniObjectiveConfig::sota_v2()` (2-octave Spectral Laplacian Pyramid flow loss,
+   Two-Point Straight-Flow rectification, Straight-Through `prior_grad_scale = 0.25`, Small-Entity Occlusion Curriculum,
+   and adaptive task balancing), which Wave 3 enabled by default in `omni-poe2 train` (while dedicated P2 temporal skips
+   and NWD-IoU remain optional future R&D).
 4. **Slow 255-bin SymlogTwoHot critic warmup in short `OmniActorCritic` RL runs (vs TD(λ) `WorldValueHead`):**
-   After 150 imagination RL iterations at `critic_lr = 3e-4`, `OmniActorCritic` `critic_loss` remained at `5.246` (sim)
-   and `5.136` (real PoE2) — close to the uniform `ln(255) = 5.54` prior — whereas standalone `WorldValueHead` reached
-   `twohot_ce = 1.283, MAE = 0.204` in 25 epochs (`307 s`) on the exact same real PoE2 dataset. Offering a configurable
-   bin count (e.g., `65` bins), a higher default `critic_lr` (`1e-3`), and per-iteration critic calibration telemetry
-   will make short `OmniRlTrainer` runs calibrate much faster.
+   After 150 Phase-1 imagination RL iterations at `critic_lr = 3e-4`, `OmniActorCritic` `critic_loss` remained at
+   `5.246` (sim) and `5.136` (real PoE2) — close to the uniform `ln(255) = 5.54` prior — whereas standalone
+   `WorldValueHead` reached `twohot_ce = 1.283, MAE = 0.204` in 25 epochs (`307 s`) on the exact same real PoE2 dataset.
+   Wave 2 introduced `OmniActorCriticConfig::sota_for_model` (`GeoSpatial + SimNorm(8) + 65-bin Distributional Q(s,a)`)
+   and `OmniRlTrainConfig::sota()` (Exact Expected-Q PPO, `actor_lr = 5e-4`, `critic_lr = 2e-3`, curiosity, global PER,
+   and `FuturePyramid` RL features), now enabled by default in Wave 3 `omni-poe2 train`.
 5. **Silent low-coverage warm-start in `transfer_from_world_or_vision`:** Passing v1 `folo-n-coco.folo` (`BatchNorm2d`)
-   to pure-`GroupNorm` `FoloOmniModel` (`folo-omni-n`) succeeded quietly while transferring only **`12 / 384` tensors**
-   (`372` skipped), forcing the real-PoE2 Nano detector to learn almost from scratch in 8 epochs. Emitting an explicit
-   warning when `< 25%` of backbone tensors transfer (and recommending a `FoloV2` / `GroupNorm`-compatible checkpoint)
-   will prevent silent warm-start misses.
+   to pure-`GroupNorm` `FoloOmniModel` (`folo-omni-n`) previously succeeded quietly while transferring only **`12 / 384`
+   tensors** (`372` skipped), forcing the Phase-1 real-PoE2 Nano detector to learn almost from scratch in 8 epochs.
+   Wave 2 added `low_coverage_warning` to `transfer_from_world_or_vision` when backbone coverage is low, and Wave 3
+   prints it prominently during `omni-poe2 train`.
 6. **Offline-RL selection bias (confounding) on reactive healing actions (`Life Flask`):** In passive real gameplay
    recordings, `Life Flask` (`action 7`) occurs almost exclusively right before positive `hp_delta > 0` healing ticks.
-   Consequently, an offline reward model learns an inflated conditional reward `E[r | a=7]` and recommends `Life Flask`
-   even at `96%` HP unless gated by current HP state or corrected via conservative offline-RL penalties / closed-loop
-   rollouts.
-7. **Dark gothic enemy recall vs high-contrast classes (`loot 0.451` vs `enemy 0.035` in 8-epoch Nano):** On real PoE2
-   at `192×192`, high-contrast `loot` plates (`0.451` AP) and glowing `aoe_hazard` telegraphs (`0.169` AP) converged
-   quickly, while low-contrast dark gothic monsters on dark stone floors lagged (`0.035` AP) due to frame-to-frame
-   zero-shot GroundingDINO jitter and short 8-epoch Nano training from scratch. Adding temporal multi-frame box tracking
-   (IoU/Kalman smoothing) in `label_poe2_colab.py` and scaling Wave 2 training to `folo-omni-s` (`28.31 M`) for 20+
-   epochs on Colab H100/A100 is the highest-leverage accuracy win.
+   An offline reward model therefore learns an inflated conditional reward `E[r | a=7]` unless corrected; `video-infer`
+   applies HP-aware flask gating on offline rollouts, while closed-loop `sim-eval` avoids passive-dataset confounding.
+7. **Dark gothic enemy recall vs high-contrast classes (`loot 0.451` vs `enemy 0.035` in 8-epoch Nano):** On Phase-1
+   real PoE2 at `192×192`, high-contrast `loot` plates (`0.451` AP) and glowing `aoe_hazard` telegraphs (`0.169` AP)
+   converged quickly, while low-contrast dark gothic monsters on dark stone floors lagged (`0.035` AP) due to
+   frame-to-frame zero-shot GroundingDINO jitter and short 8-epoch Nano training from scratch. Wave 3 shipped LAB-L
+   CLAHE enhancement, compensated-motion static-ruin rejection, and 3-frame IoU-matched temporal smoothing + dropout
+   bridging in `label_poe2_colab.py` (enabled by default); scaling real-footage training to `folo-omni-s` (`28.31 M`)
+   for 20+ epochs on Colab H100/A100 remains a high-leverage accuracy step.
 8. **Sign convention ergonomics on `PlannerConfig::terminal_penalty`:** `PlannerConfig::validate` rejects negative
    values (`terminal_penalty must be finite and >= 0.0`) because the planner subtracts `terminal_penalty * done_prob`
-   internally. Documenting the non-negative magnitude convention clearly on the field and builder prevents caller errors.
-9. **Windows `[profile.release]` LTO memory spikes & `[profile.dev]` `folo-omni` optimization:** Workspace
-   `[profile.release]` (`lto = true, codegen-units = 1`) triggered transient `rustc` `0xc0000005` under concurrent
-   Windows builds, while `[profile.dev.package]` compiles `folo-core/nn/data/vision/world` at `opt-level = 3` but omits
-   `folo-omni`. Including `folo-omni` in `[profile.dev.package]` (or using thin LTO) keeps local dev builds fast and
-   resilient.
+   internally; this non-negative magnitude convention is documented on the field and builder.
+9. **Windows `[profile.release]` LTO memory spikes & `[profile.dev]` `folo-omni` optimization:** Fat workspace LTO
+   (`lto = true, codegen-units = 1`) previously triggered transient `rustc` `0xc0000005` crashes under concurrent
+   Windows builds, while `folo-omni` lacked a `[profile.dev.package]` override. The root `Cargo.toml` now uses
+   `lto = "thin"` in `[profile.release]` and compiles `folo-omni` at `opt-level = 3` in `[profile.dev.package]`.
 
 ## Related docs
 

@@ -18,7 +18,7 @@ use crate::sim::{Poe2BossArenaEnv, mixed_training_action};
 use crate::{
     ACTION_NAMES, CLASS_NAMES, ClipMeta, DatasetMetaJson, FPS, IMG_SIZE, NUM_ACTIONS, NUM_CLASSES,
     action_space, has_flag, parse_arg, parse_arg_str, tactical_threat_risk, validate_known_flags,
-    work_dir_from_args,
+    validate_subdir_name, work_dir_from_args,
 };
 
 fn load_rgb_image(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
@@ -28,7 +28,10 @@ fn load_rgb_image(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
 }
 
 fn replace_dir_atomically(staging: &Path, dst: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let backup = dst.with_extension("bak");
+    let name = dst.file_name().ok_or_else(|| {
+        format!("cannot replace directory `{}` atomically: missing final path component", dst.display())
+    })?;
+    let backup = dst.with_file_name(format!("{}.bak", name.to_string_lossy()));
     if backup.exists() {
         fs::remove_dir_all(&backup)?;
     }
@@ -575,27 +578,37 @@ fn pack_sim_split(
     ))
 }
 
+const PACK_VALUE_FLAGS: &[&str] = &[
+    "--work-dir",
+    "--dataset-subdir",
+    "--boxes-dir",
+    "--sim-train-eps",
+    "--sim-val-eps",
+    "--sim-steps",
+    "--sim-size",
+    "--sim-eps-random",
+];
+
+const PACK_BOOL_FLAGS: &[&str] = &["--from-sim"];
+
+pub(crate) fn validate_pack_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_known_flags(args, PACK_VALUE_FLAGS, PACK_BOOL_FLAGS)
+}
+
 pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    validate_known_flags(
-        args,
-        &[
-            "--work-dir",
-            "--boxes-dir",
-            "--sim-train-eps",
-            "--sim-val-eps",
-            "--sim-steps",
-            "--sim-size",
-            "--sim-eps-random",
-        ],
-        &["--from-sim"],
-    )?;
+    validate_pack_flags(args)?;
     let root = work_dir_from_args(args)?;
-    fs::create_dir_all(&root)?;
     let from_sim = has_flag(args, "--from-sim");
 
-    let ds_root = root.join(if from_sim { "sim_dataset" } else { "dataset" });
-    let staging = root.join(if from_sim { "sim_dataset.staging" } else { "dataset.staging" });
+    let dataset_subdir = validate_subdir_name(
+        "--dataset-subdir",
+        &parse_arg_str(args, "--dataset-subdir")?
+            .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() }),
+    )?;
+    fs::create_dir_all(&root)?;
+    let ds_root = root.join(&dataset_subdir);
+    let staging = root.join(format!("{dataset_subdir}.staging"));
 
     if from_sim {
         let train_eps: usize = parse_arg(args, "--sim-train-eps", 120)?;
@@ -669,7 +682,7 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(e);
             }
         };
-        fs::write(root.join("sim_dataset_meta.json"), serde_json::to_string_pretty(&meta)?)?;
+        fs::write(root.join(format!("{dataset_subdir}_meta.json")), serde_json::to_string_pretty(&meta)?)?;
         print_pack_summary(&ds_root, &tr, &va, t0.elapsed().as_secs_f64());
         return Ok(());
     }
@@ -898,5 +911,46 @@ mod tests {
         let staging2 = root.join("staging2");
         fs::create_dir_all(&staging2).unwrap();
         assert!(pack_real_split("train", &[bad_dim_clip], &sidecar, root, &staging2, &mut splits).is_err());
+    }
+
+    #[test]
+    fn pack_flag_validation_accepts_dataset_subdir() {
+        let ok: Vec<String> = [
+            "--work-dir",
+            "work-omni-poe2",
+            "--dataset-subdir",
+            "dataset_v2",
+            "--boxes-dir",
+            "work-omni-poe2/labels_v2",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(validate_pack_flags(&ok).is_ok());
+        assert!(validate_pack_flags(&["--dataset-subdir".to_string()]).is_err());
+        assert!(validate_pack_flags(&["--unknown-pack-flag".to_string()]).is_err());
+    }
+
+    #[test]
+    fn replace_dir_atomically_preserves_dotted_names_and_rejects_missing_filename() {
+        let td = folo_test_support::TestDir::new("poe2-pack-atomic");
+        let root = td.path();
+        let sibling_bak = root.join("dataset.bak");
+        fs::create_dir_all(&sibling_bak).unwrap();
+        fs::write(sibling_bak.join("keep.txt"), b"keep").unwrap();
+
+        let dst = root.join("dataset.v2");
+        let staging = root.join("dataset.v2.staging");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("old.txt"), b"old").unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("new.txt"), b"new").unwrap();
+
+        replace_dir_atomically(&staging, &dst).unwrap();
+        assert!(dst.join("new.txt").is_file());
+        assert!(!dst.join("old.txt").exists());
+        assert!(sibling_bak.join("keep.txt").is_file(), "sibling dataset.bak must not be touched");
+        assert!(!root.join("dataset.v2.bak").exists());
+        assert!(replace_dir_atomically(&staging, Path::new("..")).is_err());
     }
 }

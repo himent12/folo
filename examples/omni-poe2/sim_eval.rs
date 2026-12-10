@@ -21,7 +21,7 @@ use folo_data::{Image, Rng, mix_seed};
 use folo_nn::Module;
 use folo_omni::{
     FoloOmniModel, OmniActorCritic, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, TemporalDetectEngine,
-    load_omni_actor_critic, load_omni_weights,
+    load_omni_actor_critic,
 };
 use folo_vision::boxes::Xyxy;
 use folo_vision::metrics::{Evaluator, Truth};
@@ -32,9 +32,49 @@ use serde::Serialize;
 
 use crate::sim::Poe2BossArenaEnv;
 use crate::{
-    CLASS_NAMES, CONTEXT_LEN, NUM_CLASSES, finite_f64, parse_arg, parse_arg_str, poe2_objectives,
-    serialize_finite_json_pretty, validate_known_flags, work_dir_from_args,
+    CLASS_NAMES, CONTEXT_LEN, NUM_CLASSES, finite_f64, has_flag, init_device, load_omni_model_on_device,
+    parse_arg, parse_arg_str, poe2_objectives, precision_label, rl_mode_label, serialize_finite_json_pretty,
+    validate_known_flags, validate_subdir_name, work_dir_from_args,
 };
+
+const SIM_EVAL_VALUE_FLAGS: &[&str] = &[
+    "--work-dir",
+    "--device",
+    "--out-subdir",
+    "--episodes",
+    "--max-steps",
+    "--horizon",
+    "--beam-width",
+    "--sample-steps",
+    "--seed",
+];
+
+const SIM_EVAL_BOOL_FLAGS: &[&str] = &["--tensor-cores", "--f16", "--no-fast-mpc"];
+
+pub(crate) fn validate_sim_eval_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_known_flags(args, SIM_EVAL_VALUE_FLAGS, SIM_EVAL_BOOL_FLAGS)
+}
+
+pub(crate) fn build_sim_planner_configs(
+    planner_cfg: &PlannerConfig,
+    objectives: &[folo_api::OmniPlanObjective],
+    nms: &NmsConfig,
+    fast_mpc: bool,
+) -> (OmniPlannerConfig, OmniPlannerConfig) {
+    let pg_cfg = OmniPlannerConfig::new(planner_cfg.clone(), objectives.to_vec())
+        .with_nms(nms.clone())
+        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
+        .with_policy_prior_fraction(0.25)
+        .with_policy_prior_weight(0.15)
+        .with_fast_future_prior(fast_mpc)
+        .with_fast_future_rl_features(fast_mpc);
+    let oa_cfg = OmniPlannerConfig::new(planner_cfg.clone(), objectives.to_vec())
+        .with_nms(nms.clone())
+        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
+        .with_fast_future_prior(fast_mpc)
+        .with_fast_future_rl_features(fast_mpc);
+    (pg_cfg, oa_cfg)
+}
 
 fn sync_dev(dev: Device) {
     if let Some(ctx) = folo_gpu::context_for(dev) {
@@ -74,6 +114,9 @@ pub struct SimEvalReport {
     pub max_steps: u32,
     pub model_arch: String,
     pub model_params: u64,
+    pub precision: String,
+    pub rl_mode: String,
+    pub fast_mpc: bool,
     pub temporal_check: SimTemporalCheck,
     pub policies: Vec<SimPolicyMetrics>,
 }
@@ -310,24 +353,13 @@ fn eval_sim_temporal(
 
 pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    validate_known_flags(
-        args,
-        &[
-            "--work-dir",
-            "--device",
-            "--out-subdir",
-            "--episodes",
-            "--max-steps",
-            "--horizon",
-            "--beam-width",
-            "--sample-steps",
-            "--seed",
-        ],
-        &[],
-    )?;
+    validate_sim_eval_flags(args)?;
 
     let root = work_dir_from_args(args)?;
-    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out_sim".to_string());
+    let out_subdir = validate_subdir_name(
+        "--out-subdir",
+        &parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out_sim".to_string()),
+    )?;
     let out_dir = root.join(&out_subdir);
     let episodes: usize = parse_arg(args, "--episodes", 12)?;
     let max_steps: u32 = parse_arg(args, "--max-steps", 36)?;
@@ -335,28 +367,21 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let beam_width: usize = parse_arg(args, "--beam-width", 4)?;
     let sample_steps: usize = parse_arg(args, "--sample-steps", 2)?;
     let seed: u64 = parse_arg(args, "--seed", 2026)?;
+    let tensor_cores = has_flag(args, "--tensor-cores");
+    let want_f16 = has_flag(args, "--f16");
+    let fast_mpc = !has_flag(args, "--no-fast-mpc");
     validate_sim_eval_args(episodes, max_steps, horizon, beam_width, sample_steps)?;
 
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
-    let device = match device_str.as_str() {
-        "cpu" => Device::Cpu,
-        "gpu" => {
-            folo_gpu::init()?;
-            Device::Gpu(0)
-        }
-        other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
-    };
+    let device = init_device(&device_str, tensor_cores)?;
 
     let model_path = out_dir.join("omni_poe2.folo");
-    let (mut omni_model, _) = load_omni_weights(&model_path)?;
-    if !device.is_cpu() {
-        omni_model.to_device(device)?;
-    }
-    omni_model.eval();
+    let (omni_model, using_f16) = load_omni_model_on_device(&model_path, device, want_f16, true)?;
     let size = square_sim_size(omni_model.config().image_size)?;
     let model_arch = format!("folo-omni-{:?}", omni_model.config().scale).to_lowercase();
     let model_params = omni_model.num_parameters() as u64;
 
+    // Keep OmniActorCritic in F32 even when FoloOmniModel runs in F16 on GPU.
     let ac_path = out_dir.join("omni_actor_critic_poe2.folo");
     let ac_opt: Option<OmniActorCritic> = if ac_path.exists() {
         let (ac, _) = load_omni_actor_critic(&ac_path, device)?;
@@ -364,9 +389,11 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let precision = precision_label(using_f16, device);
+    let rl_mode = rl_mode_label(ac_opt.as_ref(), None);
 
     println!(
-        "=== Stage 4: Closed-Loop PoE2 Boss Arena Stress-Test ({model_arch}, {:.2}M @ {size}x{size}, {episodes} eps x <= {max_steps} steps) ===",
+        "=== Stage 4: Closed-Loop PoE2 Boss Arena Stress-Test ({model_arch}, {:.2}M @ {size}x{size}, {precision}, {rl_mode}, fast_mpc={fast_mpc}, {episodes} eps x <= {max_steps} steps) ===",
         model_params as f64 / 1e6
     );
 
@@ -408,10 +435,11 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ..PlannerConfig::default()
     };
 
+    let (pg_cfg, oa_cfg) = build_sim_planner_configs(&planner_cfg, &objectives, &nms, fast_mpc);
     let mut policies = Vec::new();
 
     if let Some(ac) = ac_opt {
-        // 1. Sub-ms Imagination RL Actor
+        // 1. Sub-ms Imagination RL Actor (strict F32 actor/critic on F32 or F16 world model)
         let mut rl_eng = OmniRolloutEngine::new(omni_model.clone_weights()?, sample_cfg, seed ^ 0xA101)?;
         let mut rl_rng = CoreRng::seed(seed ^ 0xA102);
         let m_actor = run_sim_policy(
@@ -425,19 +453,16 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 sync_dev(device);
                 let ts = Instant::now();
                 rl_eng.reset_frames_with_actions(frames, acts, Some(seed ^ ep_idx as u64))?;
-                let a = ac.select_action(rl_eng.omni_model(), rl_eng.state(), sp, true, &mut rl_rng)?;
+                let a = folo_core::with_autocast(false, || {
+                    ac.select_action(rl_eng.omni_model(), rl_eng.state(), sp, true, &mut rl_rng)
+                })?;
                 sync_dev(device);
                 Ok((a, ts.elapsed().as_secs_f64() * 1000.0))
             },
         )?;
         policies.push(m_actor);
 
-        // 2. Policy-Guided GPU MPC (OmniPlanner + OmniActorCritic)
-        let pg_cfg = OmniPlannerConfig::new(planner_cfg.clone(), objectives.clone())
-            .with_nms(nms.clone())
-            .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
-            .with_policy_prior_fraction(0.25)
-            .with_policy_prior_weight(0.15);
+        // 2. Policy-Guided GPU MPC (OmniPlanner + OmniActorCritic + fast FuturePyramid reuse)
         let mut pg_planner =
             OmniPlanner::new(omni_model.clone_weights()?, sample_cfg, action_space.clone(), pg_cfg)?
                 .with_actor_critic(ac)?;
@@ -464,10 +489,7 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         policies.push(m_pg);
     }
 
-    // 3. Object-Aware GPU MPC (OmniPlanner without actor-critic)
-    let oa_cfg = OmniPlannerConfig::new(planner_cfg, objectives)
-        .with_nms(nms)
-        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
+    // 3. Object-Aware GPU MPC (OmniPlanner without actor-critic + fast FuturePyramid reuse)
     let mut oa_planner = OmniPlanner::new(omni_model.clone_weights()?, sample_cfg, action_space, oa_cfg)?;
     let mut last_oa_ep = usize::MAX;
     let m_oa = run_sim_policy(
@@ -540,6 +562,9 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         max_steps,
         model_arch,
         model_params,
+        precision,
+        rl_mode,
+        fast_mpc,
         temporal_check,
         policies,
     };
@@ -571,5 +596,33 @@ mod tests {
         });
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("simulated GPU failure"));
+    }
+
+    #[test]
+    fn sim_eval_flags_and_fast_mpc_config_builder() {
+        let ok: Vec<String> =
+            ["--work-dir", "work-omni-poe2", "--tensor-cores", "--f16", "--no-fast-mpc", "--episodes", "4"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        assert!(validate_sim_eval_flags(&ok).is_ok());
+        assert!(validate_sim_eval_flags(&["--bad-flag".to_string()]).is_err());
+
+        let pcfg = PlannerConfig {
+            kind: PlannerKind::BeamSearch,
+            horizon: 3,
+            beam_width: 4,
+            ..PlannerConfig::default()
+        };
+        let objs = poe2_objectives();
+        let nms = NmsConfig::default();
+
+        let (pg_fast, oa_fast) = build_sim_planner_configs(&pcfg, &objs, &nms, true);
+        assert!(pg_fast.fast_future_prior && pg_fast.fast_future_rl_features);
+        assert!(oa_fast.fast_future_prior && oa_fast.fast_future_rl_features);
+
+        let (pg_slow, oa_slow) = build_sim_planner_configs(&pcfg, &objs, &nms, false);
+        assert!(!pg_slow.fast_future_prior && !pg_slow.fast_future_rl_features);
+        assert!(!oa_slow.fast_future_prior && !oa_slow.fast_future_rl_features);
     }
 }
