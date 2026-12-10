@@ -46,3 +46,7 @@ path = "../../examples/omni-arena/main.rs"
 [[example]]
 name = "omni-dashcam"
 path = "../../examples/omni-dashcam/main.rs"
+
+[[example]]
+name = "omni-poe2"
+path = "../../examples/omni-poe2/main.rs"

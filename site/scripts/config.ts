@@ -28,6 +28,7 @@ export const NAV: NavGroup[] = [
     ['examples/shapes/README.md', 'Shapes: the convergence gate'], ['examples/world-arena/README.md', 'World Arena: flow world model'],
     ['examples/omni-arena/README.md', 'Omni Arena: 6-axis Vision + World showdown'],
     ['examples/omni-dashcam/README.md', 'Omni Dashcam: real-video world model & RL'],
+    ['examples/omni-poe2/README.md', 'Omni PoE2: Path of Exile 2 ARPG bot & sim'],
     ['examples/world-game-player/README.md', 'World Game Player: 2D & 3D MPC'], ['examples/coco/README.md', 'COCO: pretraining'],
     ['examples/colab/README.md', 'Google Colab worker'],
   ]),
