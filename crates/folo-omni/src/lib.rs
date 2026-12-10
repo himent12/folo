@@ -29,8 +29,8 @@ pub mod train;
 
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
-    AnticipatedStep, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, OmniModel,
-    OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, TemporalDetectEngine,
+    AnticipatedStep, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode,
+    OmniModel, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, TemporalDetectEngine,
     TemporalDetectOutput, sample_next_frame_omni,
 };
 pub use error::{OmniError, Result};
@@ -57,9 +57,12 @@ pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
 pub use rl::{
     OMNI_RL_FAMILY, OMNI_RL_FORMAT_SPEC, OMNI_RL_TASK, OmniActorCritic, OmniActorCriticConfig,
     OmniActorCriticMeta, OmniCriticAgg, OmniCriticEnsemble, OmniCriticNet, OmniPolicyDist, OmniPolicyHead,
-    OmniRlFeatures, ReturnNormalizer, compute_imagination_lambda_returns, compute_survival_weights,
-    extract_rl_features_from_batched_state, extract_rl_features_from_ctx, extract_rl_features_from_future,
-    extract_rl_features_from_state, load_omni_actor_critic_from_bytes, omni_rl_task_kind,
+    OmniQCriticEnsemble, OmniQCriticNet, OmniRlFeatureMode, OmniRlFeatures, ReturnNormalizer,
+    compute_imagination_lambda_returns, compute_survival_weights, expected_q_actor_loss,
+    extract_rl_features_from_batched_state, extract_rl_features_from_batched_state_mode,
+    extract_rl_features_from_ctx, extract_rl_features_from_ctx_mode, extract_rl_features_from_future,
+    extract_rl_features_from_future_mode, extract_rl_features_from_state,
+    extract_rl_features_from_state_mode, load_omni_actor_critic_from_bytes, omni_rl_task_kind, simnorm,
     write_omni_actor_critic_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]

@@ -591,3 +591,38 @@ fn transfer_from_folo_vision_is_atomic_on_zero_match_corrupt_incomplete_and_broa
         "earlier matched encoder.down2 must remain untouched on broadcast-view commit failure"
     );
 }
+
+#[test]
+fn transfer_low_coverage_warning_triggers_below_25_percent_and_stays_none_above() {
+    let dir = TestDir::new("omni-transfer-low-cov");
+
+    // 1. Loading a v1 BatchNorm `folo-n` detector into pure-GroupNorm `FoloOmniModel(Nano)`
+    //    matches < 25% of tensors -> must populate `low_coverage_warning` explaining the mismatch.
+    let v1_n = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(61)).unwrap();
+    let v1_n_path = dir.path().join("folo_n_coco.folo");
+    v1_n.save(&v1_n_path).unwrap();
+
+    let nano_cfg =
+        OmniModelConfig::new(OmniScale::Nano, [32, 32], 3, 2, WorldActionConfig::Discrete { num_actions: 4 });
+    let omni_nano = FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(62)).unwrap();
+    let rep_low = transfer_from_world_or_vision(&omni_nano, &v1_n_path).unwrap();
+    assert!(rep_low.coverage() < 0.25, "expected < 25% coverage, got {:.3}", rep_low.coverage());
+    let warn = rep_low
+        .low_coverage_warning
+        .as_deref()
+        .expect("expected low_coverage_warning for < 25% detect warm-start");
+    assert!(warn.contains("BatchNorm2d") && warn.contains("GroupNorm"), "unexpected warning: {warn}");
+
+    // 2. Loading a full matching `omni` weights file matches 100% (>= 25%) -> `low_coverage_warning` is None.
+    let omni_src = FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(63)).unwrap();
+    let omni_path = dir.path().join("omni_nano.folo");
+    let omni_meta = folo_omni::OmniWeightsMeta::new(nano_cfg, folo_world::OdeSolver::Euler, 1, None).unwrap();
+    folo_omni::save_omni_weights(&omni_path, &omni_src, &omni_meta, None).unwrap();
+    let rep_high = transfer_from_world_or_vision(&omni_nano, &omni_path).unwrap();
+    assert!(rep_high.coverage() >= 0.25, "expected >= 25% coverage, got {:.3}", rep_high.coverage());
+    assert!(
+        rep_high.low_coverage_warning.is_none(),
+        "expected no low_coverage_warning on full omni transfer, got {:?}",
+        rep_high.low_coverage_warning
+    );
+}

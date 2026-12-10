@@ -50,12 +50,14 @@ pub(crate) struct FuturePyramidTag {
 }
 
 impl FuturePyramidTag {
-    /// Mint a [`FuturePyramidTag`] binding `future` to `(engine_id, context, omni)`.
-    pub(crate) fn new(
+    /// Mint a [`FuturePyramidTag`] binding `future` to `(engine_id, context)` with a precomputed
+    /// `weights_sig` (e.g. from [`super::BatchedOmniRolloutEngine::cached_future_weights_sig`]).
+    #[inline]
+    pub(crate) fn new_with_sig(
         engine_id: u64,
         context: &Tensor,
         future: &FuturePyramid,
-        omni: &FoloOmniModel,
+        weights_sig: u64,
     ) -> Self {
         Self {
             engine_id,
@@ -64,7 +66,7 @@ impl FuturePyramidTag {
             f3: (future.f3.id(), future.f3.storage_version()),
             f4: (future.f4.id(), future.f4.storage_version()),
             f5: (future.f5.id(), future.f5.storage_version()),
-            weights_sig: future_pyramid_weights_sig(omni),
+            weights_sig,
         }
     }
 
@@ -99,12 +101,14 @@ pub(crate) struct PrevFutureF3Tag {
 }
 
 impl PrevFutureF3Tag {
-    /// Mint a [`PrevFutureF3Tag`] binding `prev_future_f3` to `(engine_id, context, omni)`.
-    pub(crate) fn new(
+    /// Mint a [`PrevFutureF3Tag`] binding `prev_future_f3` to `(engine_id, context)` with a
+    /// precomputed `weights_sig`.
+    #[inline]
+    pub(crate) fn new_with_sig(
         engine_id: u64,
         context: &Tensor,
         prev_future_f3: &Tensor,
-        omni: &FoloOmniModel,
+        weights_sig: u64,
     ) -> Self {
         Self {
             engine_id,
@@ -112,7 +116,7 @@ impl PrevFutureF3Tag {
             context_version: context.storage_version(),
             f3_id: prev_future_f3.id(),
             f3_version: prev_future_f3.storage_version(),
-            weights_sig: future_pyramid_weights_sig(omni),
+            weights_sig,
         }
     }
 

@@ -334,6 +334,18 @@ pub struct TransferReport {
     pub loaded_names: Vec<String>,
     /// Destination tensor names skipped (absent or shape mismatch).
     pub skipped_names: Vec<String>,
+    /// Populated (and emitted to `stderr`) when matched tensor coverage is below 25% of
+    /// destination tensors (e.g. loading a BatchNorm `folo-vision` detector into a pure-GroupNorm
+    /// `FoloOmniModel` or mismatched scale/config).
+    pub low_coverage_warning: Option<String>,
+}
+
+impl TransferReport {
+    /// Fraction of destination tensors populated from the source checkpoint in `[0.0, 1.0]`.
+    pub fn coverage(&self) -> f64 {
+        let total = self.loaded + self.skipped_names.len();
+        if total == 0 { 0.0 } else { self.loaded as f64 / total as f64 }
+    }
 }
 
 /// Verified top-level child module prefixes shared identically between standalone
@@ -412,8 +424,7 @@ pub fn transfer_from_world_or_vision(
     }
 
     let loaded_names = commit_staged_tensors(staged)?;
-    let loaded = loaded_names.len();
-    Ok(TransferReport { source_task, loaded, loaded_names, skipped_names })
+    Ok(super::vision_transfer::build_transfer_report(source_task, loaded_names, skipped_names))
 }
 
 impl OmniTrainer {

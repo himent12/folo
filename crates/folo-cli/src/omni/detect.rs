@@ -48,6 +48,9 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         return Err(invalid_config("--max-det must be at least 1"));
     }
 
+    if args.tensor_cores {
+        folo_gpu::context::request_tensor_cores();
+    }
     let device = resolve_world_device("omni detect", &args.device)?;
     let (model, meta) = load_omni_model(&args.model, device)?;
     let target_size = model_size_u32(&meta);
@@ -94,6 +97,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "device": device_label(device),
             "predictive_fusion": args.predictive_fusion.is_on(),
             "emit_anticipated": !args.no_anticipate,
+            "emit_reward_done": !args.no_reward_done,
+            "tensor_cores": args.tensor_cores,
             "frames": 1,
             "total_detections": boxes.len(),
             "anticipate_horizon": 0,
@@ -180,7 +185,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     let mut engine = TemporalDetectEngine::new(model, nms, iou_alpha)
         .map_err(|e| omni_error("omni detect", e))?
         .with_predictive_fusion(args.predictive_fusion.is_on())
-        .with_emit_anticipated(!args.no_anticipate);
+        .with_emit_anticipated(!args.no_anticipate)
+        .with_emit_reward_done(!args.no_reward_done);
 
     let mut frames_processed = 0usize;
     let mut total_detections = 0usize;
@@ -289,6 +295,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "device": device_label(device),
         "predictive_fusion": args.predictive_fusion.is_on(),
         "emit_anticipated": !args.no_anticipate,
+        "emit_reward_done": !args.no_reward_done,
+        "tensor_cores": args.tensor_cores,
         "frames": frames_processed,
         "total_detections": total_detections,
         "anticipate_horizon": args.anticipate,

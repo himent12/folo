@@ -106,11 +106,13 @@ pub(crate) fn validate_actor_critic<M: OmniModel>(
 ) -> Result<()> {
     actor_critic.config().validate()?;
     let mcfg = engine.omni_model().config();
-    let expected_feat = OmniActorCriticConfig::feature_dim_for_model(mcfg);
+    let expected_feat =
+        OmniActorCriticConfig::feature_dim_for_model_mode(mcfg, actor_critic.config().feature_mode);
     if actor_critic.config().feature_dim != expected_feat {
         return Err(OmniError::Invalid(format!(
-            "OmniPlanner: actor_critic feature_dim ({}) != model feature_dim ({expected_feat})",
-            actor_critic.config().feature_dim
+            "OmniPlanner: actor_critic feature_dim ({}) != model feature_dim ({expected_feat}) for feature_mode {:?}",
+            actor_critic.config().feature_dim,
+            actor_critic.config().feature_mode
         )));
     }
     if actor_critic.config().action != mcfg.action {
@@ -359,6 +361,7 @@ fn evaluate_terminal_critic_values<M: OmniModel>(
         step.future_pyramid.as_ref(),
         active_branches,
         fast_future_rl_features,
+        actor_critic.config().feature_mode,
     )?;
     let v = with_autocast(false, || actor_critic.predict_value(feats.as_tensor()))?;
     download_f64_values(&v, active_branches, "actor_critic")

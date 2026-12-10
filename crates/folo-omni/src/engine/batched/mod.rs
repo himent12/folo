@@ -23,9 +23,9 @@ use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::OmniModel;
 use super::helpers::{
-    build_action_history, checked_shape_bytes, empty_action_history, encode_context_frames,
-    encode_prev_n3_from_context, ensure_tight_dense, init_memory, make_prev_n3_tag, next_engine_id,
-    tile_batch, validate_omni_model_codec,
+    build_action_history, checked_shape_bytes, collect_future_pyramid_weight_tensors, empty_action_history,
+    encode_context_frames, encode_prev_n3_from_context, ensure_tight_dense, hash_tensor_slice, init_memory,
+    make_prev_n3_tag, next_engine_id, tile_batch, validate_omni_model_codec,
 };
 use super::rollout::OmniRolloutState;
 
@@ -56,6 +56,8 @@ pub struct BatchedOmniRolloutEngine<M: OmniModel> {
     pub(super) plans_enabled: AtomicBool,
     pub(super) slot_masks: HashMap<([u64; 17], usize, usize, usize), u16>,
     pub(super) externals: Vec<Tensor>,
+    pub(super) future_weight_tensors: Vec<Tensor>,
+    pub(super) future_weights_sig_cache: (u64, u64),
     pub(super) device: Device,
     pub(super) dtype: DType,
 }
@@ -94,6 +96,9 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             "BatchedOmniRolloutEngine::new",
         )?;
         let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
+        let future_weight_tensors = collect_future_pyramid_weight_tensors(model.omni_model());
+        let init_epoch = folo_core::backend::storage_write_epoch();
+        let init_sig = hash_tensor_slice(&future_weight_tensors);
 
         Ok(Self {
             engine_id: next_engine_id(),
@@ -124,9 +129,25 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             plans_enabled: AtomicBool::new(true),
             slot_masks: HashMap::new(),
             externals,
+            future_weight_tensors,
+            future_weights_sig_cache: (init_epoch, init_sig),
             device,
             dtype,
         })
+    }
+
+    /// Return the 64-bit `FuturePyramid` weights signature in O(1) when no tensor storage has been
+    /// written since the last check (matching [`ForwardPlans`]'s `storage_write_epoch` guard),
+    /// otherwise re-hashing the flat pre-collected `future_weight_tensors` with zero allocations.
+    #[inline]
+    pub(super) fn cached_future_weights_sig(&mut self) -> u64 {
+        let cur_epoch = folo_core::backend::storage_write_epoch();
+        if cur_epoch == self.future_weights_sig_cache.0 {
+            return self.future_weights_sig_cache.1;
+        }
+        let sig = hash_tensor_slice(&self.future_weight_tensors);
+        self.future_weights_sig_cache = (cur_epoch, sig);
+        sig
     }
 
     /// Borrow the underlying [`OmniModel`].
@@ -444,6 +465,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
     /// Restore a previously snapshotted [`BatchedOmniState`] with strict validation.
     pub fn restore_state(&mut self, state: &BatchedOmniState) -> Result<()> {
+        let future_weights_sig = self.cached_future_weights_sig();
         self.state = validate_and_clone_batched_state(
             &self.model,
             self.engine_id,
@@ -451,6 +473,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             self.state.batch_size,
             self.device,
             self.dtype,
+            future_weights_sig,
             "BatchedOmniRolloutEngine::restore_state",
         )?;
         Ok(())
@@ -495,6 +518,12 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             }),
             None => None,
         };
+        let future_weights_sig =
+            if self.state.last_future_tag.is_some() || self.state.prev_future_f3_tag.is_some() {
+                Some(self.cached_future_weights_sig())
+            } else {
+                None
+            };
         let omni = self.model.omni_model();
         let live_ctx_tag = make_broadcast_root_tag(self.engine_id, &self.state.context);
         let all_same = branch_indices.windows(2).all(|w| w[0] == w[1]);
@@ -504,33 +533,38 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let next_broadcast_tag =
             next_broadcast.then(|| make_broadcast_root_tag(self.engine_id, &next_context));
 
-        let last_future_valid = match (&self.state.last_future, self.state.last_future_tag) {
-            (Some(fp), Some(tag)) => {
-                tag == FuturePyramidTag::new(self.engine_id, &self.state.context, fp, omni)
-            }
-            _ => false,
-        };
-        let next_future_tag = if last_future_valid {
-            next_future.as_ref().map(|fp| FuturePyramidTag::new(self.engine_id, &next_context, fp, omni))
+        let last_future_valid =
+            match (&self.state.last_future, self.state.last_future_tag, future_weights_sig) {
+                (Some(fp), Some(tag), Some(sig)) => {
+                    tag == FuturePyramidTag::new_with_sig(self.engine_id, &self.state.context, fp, sig)
+                }
+                _ => false,
+            };
+        let next_future_tag = if last_future_valid && let Some(sig) = future_weights_sig {
+            next_future
+                .as_ref()
+                .map(|fp| FuturePyramidTag::new_with_sig(self.engine_id, &next_context, fp, sig))
         } else {
             None
         };
 
-        let prev_future_f3_valid = match (&self.state.prev_future_f3, self.state.prev_future_f3_tag) {
-            (Some(pf3), Some(tag)) => {
-                tag == PrevFutureF3Tag::new(self.engine_id, &self.state.context, pf3, omni)
-            }
-            _ => false,
-        };
-        let (next_prev_future_f3, next_prev_future_f3_tag) = if prev_future_f3_valid {
-            let gathered = ensure_tight_dense(
-                &self.state.prev_future_f3.as_ref().expect("checked").index_select(0, &idx_tensor)?,
-            )?;
-            let tag = PrevFutureF3Tag::new(self.engine_id, &next_context, &gathered, omni);
-            (Some(gathered), Some(tag))
-        } else {
-            (None, None)
-        };
+        let prev_future_f3_valid =
+            match (&self.state.prev_future_f3, self.state.prev_future_f3_tag, future_weights_sig) {
+                (Some(pf3), Some(tag), Some(sig)) => {
+                    tag == PrevFutureF3Tag::new_with_sig(self.engine_id, &self.state.context, pf3, sig)
+                }
+                _ => false,
+            };
+        let (next_prev_future_f3, next_prev_future_f3_tag) =
+            if prev_future_f3_valid && let Some(sig) = future_weights_sig {
+                let gathered = ensure_tight_dense(
+                    &self.state.prev_future_f3.as_ref().expect("checked").index_select(0, &idx_tensor)?,
+                )?;
+                let tag = PrevFutureF3Tag::new_with_sig(self.engine_id, &next_context, &gathered, sig);
+                (Some(gathered), Some(tag))
+            } else {
+                (None, None)
+            };
 
         let cur_tag = make_prev_n3_tag(self.engine_id, &self.state.context, omni);
         let (next_prev_n3, next_prev_n3_tag) = if let Some(p) = &self.state.prev_n3

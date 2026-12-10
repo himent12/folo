@@ -69,6 +69,9 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
     }
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
 
+    if args.tensor_cores {
+        folo_gpu::context::request_tensor_cores();
+    }
     let device = resolve_world_device("omni rollout", &args.device)?;
     let (model, meta) = load_omni_model(&args.model, device)?;
     let ctx_len = meta.model.context_len;

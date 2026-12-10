@@ -442,6 +442,18 @@ pub struct OmniPlanOptions {
     pub iou: Option<f32>,
     /// Maximum imagined detections kept per branch/step (`>= 1`, default `300`).
     pub max_det: Option<usize>,
+    /// Multiplier applied to optional terminal `OmniActorCritic` bootstrapping (`>= 0`, default `1.0`).
+    pub value_weight: Option<f32>,
+    /// Fraction of `cem`/`mppi` trajectories seeded by an attached `OmniActorCritic` policy (`[0, 1]`).
+    pub policy_prior_fraction: Option<f32>,
+    /// Prior log-probability bonus weight (`w * log_pi(a|s)`) for policy-guided `beam` ranking (`>= 0`).
+    pub policy_prior_weight: Option<f32>,
+    /// Reuse `FuturePyramid` directly as the next step's Vision->World prior (`h >= 1`), skipping
+    /// encoder+neck re-encoding during multi-step imagination.
+    pub fast_future_prior: Option<bool>,
+    /// Extract Actor and terminal Critic RL features directly from `FuturePyramid` (`h >= 1`) when
+    /// an `OmniActorCritic` policy is attached.
+    pub fast_future_rl_features: Option<bool>,
 }
 
 impl OmniPlanOptions {
@@ -485,9 +497,24 @@ impl OmniPlanOptions {
         let nms = resolve_simple_nms(self.conf, self.iou, self.max_det)?;
         let objectives =
             self.objectives.clone().unwrap_or_else(|| vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]);
-        let cfg = OmniPlannerConfig::new(planner, objectives)
+        let mut cfg = OmniPlannerConfig::new(planner, objectives)
             .with_nms(nms)
             .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
+        if let Some(vw) = self.value_weight {
+            cfg = cfg.with_value_weight(vw);
+        }
+        if let Some(frac) = self.policy_prior_fraction {
+            cfg = cfg.with_policy_prior_fraction(frac);
+        }
+        if let Some(pw) = self.policy_prior_weight {
+            cfg = cfg.with_policy_prior_weight(pw);
+        }
+        if let Some(ffp) = self.fast_future_prior {
+            cfg = cfg.with_fast_future_prior(ffp);
+        }
+        if let Some(ffrl) = self.fast_future_rl_features {
+            cfg = cfg.with_fast_future_rl_features(ffrl);
+        }
         cfg.validate(action_space, class_names, num_classes).map_err(|e| e.to_string())?;
         Ok((cfg, sample_cfg))
     }

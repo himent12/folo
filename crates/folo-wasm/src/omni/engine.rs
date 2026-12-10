@@ -8,8 +8,8 @@ use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_nn::Module;
 use folo_omni::{
-    FoloOmniModel, LatentOmniModel, OmniModel, OmniModelConfig, OmniPerceptionContext, OmniPlanner,
-    OmniPlannerConfig, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput,
+    FoloOmniModel, LatentOmniModel, OmniActorCritic, OmniModel, OmniModelConfig, OmniPerceptionContext,
+    OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput,
     Result as OmniResult, TemporalDetectEngine, TemporalDetectOutput, sample_next_frame_omni,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -213,6 +213,13 @@ impl OmniEngine {
         }
     }
 
+    pub(crate) fn rollout_state(&self) -> &OmniRolloutState {
+        match self {
+            Self::Pixel(p) => p.rollout.state(),
+            Self::Latent(p) => p.rollout.state(),
+        }
+    }
+
     pub(crate) fn restore_rollout_state(&mut self, state: &OmniRolloutState) -> OmniResult<()> {
         match self {
             Self::Pixel(p) => p.rollout.restore_state(state),
@@ -352,14 +359,21 @@ impl OmniEngine {
         sample_cfg: SampleConfig,
         action_space: ActionSpace,
         config: OmniPlannerConfig,
+        actor_critic: Option<OmniActorCritic>,
     ) -> OmniResult<CachedOmniPlanner> {
         match self {
             Self::Pixel(p) => {
-                let pl = OmniPlanner::new(p.rollout.model().clone(), sample_cfg, action_space, config)?;
+                let mut pl = OmniPlanner::new(p.rollout.model().clone(), sample_cfg, action_space, config)?;
+                if let Some(ac) = actor_critic {
+                    pl.set_actor_critic(Some(ac))?;
+                }
                 Ok(CachedOmniPlanner::Pixel(Box::new(pl)))
             }
             Self::Latent(p) => {
-                let pl = OmniPlanner::new(p.rollout.model().clone(), sample_cfg, action_space, config)?;
+                let mut pl = OmniPlanner::new(p.rollout.model().clone(), sample_cfg, action_space, config)?;
+                if let Some(ac) = actor_critic {
+                    pl.set_actor_critic(Some(ac))?;
+                }
                 Ok(CachedOmniPlanner::Latent(Box::new(pl)))
             }
         }
@@ -373,6 +387,12 @@ pub(crate) enum CachedOmniPlanner {
 }
 
 impl CachedOmniPlanner {
+    pub(crate) fn set_actor_critic(&mut self, ac: Option<OmniActorCritic>) -> OmniResult<()> {
+        match self {
+            Self::Pixel(p) => p.set_actor_critic(ac),
+            Self::Latent(p) => p.set_actor_critic(ac),
+        }
+    }
     pub(crate) fn batch_size(&self) -> usize {
         match self {
             Self::Pixel(p) => p.engine().batch_size(),

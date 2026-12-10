@@ -247,6 +247,7 @@ fn plan_beam_in_place<M: OmniModel>(
                 engine.state(),
                 &parent_slots,
                 config.fast_future_rl_features && h > 0,
+                ac.config().feature_mode,
             )?;
             Some(ac.forward_actor(feats.as_tensor())?)
         } else {
@@ -424,6 +425,7 @@ fn plan_beam_chunked<M: OmniModel>(
                     engine.omni_model(),
                     &parent_states,
                     config.fast_future_rl_features && h > 0,
+                    ac.config().feature_mode,
                 )?;
                 Some(ac.forward_actor(feats.as_tensor())?)
             } else {

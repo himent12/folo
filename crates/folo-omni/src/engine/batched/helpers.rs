@@ -135,6 +135,7 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     batch_size: usize,
     device: Device,
     dtype: DType,
+    future_weights_sig: u64,
     caller: &str,
 ) -> Result<BatchedOmniState> {
     if state.batch_size != batch_size {
@@ -192,7 +193,7 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     let omni = model.omni_model();
     let keep_prev_future_f3 = match (&state.prev_future_f3, state.prev_future_f3_tag) {
         (Some(pf3), Some(tag)) => {
-            tag == PrevFutureF3Tag::new(engine_id, &state.context, pf3, omni)
+            tag == PrevFutureF3Tag::new_with_sig(engine_id, &state.context, pf3, future_weights_sig)
                 && validate_prev_n3(omni, &state.prev_future_f3, batch_size, [h, w], device, dtype, caller)
                     .is_ok()
         }
@@ -200,7 +201,7 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     };
     let (prev_future_f3, prev_future_f3_tag) = if keep_prev_future_f3 {
         let pf3 = ensure_tight_dense(state.prev_future_f3.as_ref().expect("checked"))?;
-        let tag = PrevFutureF3Tag::new(engine_id, &context, &pf3, omni);
+        let tag = PrevFutureF3Tag::new_with_sig(engine_id, &context, &pf3, future_weights_sig);
         (Some(pf3), Some(tag))
     } else {
         (None, None)
@@ -229,11 +230,15 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
         && state.broadcast_root_tag == Some(make_broadcast_root_tag(engine_id, &state.context));
     let broadcast_root_tag = keep_broadcast.then(|| make_broadcast_root_tag(engine_id, &context));
     let keep_future_tag = match (&state.last_future, state.last_future_tag) {
-        (Some(fp), Some(tag)) => tag == FuturePyramidTag::new(engine_id, &state.context, fp, omni),
+        (Some(fp), Some(tag)) => {
+            tag == FuturePyramidTag::new_with_sig(engine_id, &state.context, fp, future_weights_sig)
+        }
         _ => false,
     };
     let last_future_tag = if keep_future_tag {
-        last_future.as_ref().map(|fp| FuturePyramidTag::new(engine_id, &context, fp, omni))
+        last_future
+            .as_ref()
+            .map(|fp| FuturePyramidTag::new_with_sig(engine_id, &context, fp, future_weights_sig))
     } else {
         None
     };

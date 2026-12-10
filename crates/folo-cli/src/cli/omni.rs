@@ -195,6 +195,35 @@ impl OmniBestMetricArg {
     }
 }
 
+/// RL feature pooling layout for `folo omni rl-train`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OmniRlFeatureModeArg {
+    /// Legacy global average/max pooling (`v1` `.folo` compatible).
+    #[value(name = "legacy", alias = "legacy-pool", alias = "legacy_pool")]
+    Legacy,
+    /// Coordinate-moment, motion-dipole, quadrant, and pairwise relational pooling (`GeoSpatial`).
+    #[value(name = "geospatial", alias = "geo", alias = "geo-spatial", alias = "geo_spatial")]
+    Geospatial,
+}
+
+impl OmniRlFeatureModeArg {
+    /// Convert to `folo_omni::OmniRlFeatureMode`.
+    pub const fn to_feature_mode(self) -> folo_omni::OmniRlFeatureMode {
+        match self {
+            Self::Legacy => folo_omni::OmniRlFeatureMode::LegacyPool,
+            Self::Geospatial => folo_omni::OmniRlFeatureMode::GeoSpatial,
+        }
+    }
+
+    /// Canonical lowercase CLI name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Geospatial => "geospatial",
+        }
+    }
+}
+
 /// Target precision of `folo omni export`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum OmniExportDtypeArg {
@@ -286,11 +315,31 @@ pub struct OmniTrainArgs {
     /// Enable the curated SOTA accuracy objective preset (`OmniObjectiveConfig::sota()`: motion-aware flow,
     /// V-JEPA cosine + EMA teacher target, 2-frame context blackout corruption, EMA self-perceptual sharpening)
     /// before applying explicit overrides.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "sota_v2")]
     pub sota: bool,
+    /// Enable the curated SOTA v2 accuracy objective preset (`OmniObjectiveConfig::sota_v2()`: extends `--sota`
+    /// with 2-octave Laplacian pyramid flow loss, two-point Straight-Flow trajectory rectification, Vision->World
+    /// soft prior gradient scaling, and small-entity knockout occlusion training) before applying explicit overrides.
+    #[arg(long, conflicts_with = "sota")]
+    pub sota_v2: bool,
+    /// Enable deterministic EMA running-scale balancing between flow and detection losses in `joint` mode.
+    #[arg(long)]
+    pub adaptive_task_balance: bool,
     /// Motion-aware Rectified Flow salience boost `lambda_motion` [>= 0] (`0` disables).
     #[arg(long, value_name = "W")]
     pub motion_flow_weight: Option<f32>,
+    /// 2-octave spectral Laplacian pyramid `x1`-space flow loss weight [>= 0] (`0` disables).
+    #[arg(long, value_name = "W")]
+    pub laplacian_flow_weight: Option<f32>,
+    /// Two-point Straight-Flow trajectory rectification MSE loss weight [>= 0] (`0` disables).
+    #[arg(long, value_name = "W")]
+    pub flow_straightness_weight: Option<f32>,
+    /// Straight-through soft gradient scale `alpha` in [0..=1] on Vision->World perception priors (`1.0` = unscaled).
+    #[arg(long, value_name = "SCALE")]
+    pub prior_grad_scale: Option<f32>,
+    /// Probability of 100%-coverage small/minority entity knockout on corrupted boxed frames [0..=1] (`0` disables).
+    #[arg(long, value_name = "P")]
+    pub small_entity_knockout_prob: Option<f32>,
     /// V-JEPA directional channel cosine distance weight inside `future_feat` loss [>= 0] (`0` disables).
     #[arg(long, value_name = "W")]
     pub jepa_cosine_weight: Option<f32>,
@@ -348,6 +397,9 @@ pub struct OmniTrainArgs {
     /// Enable mixed-precision training (`f16` autocast + `GradScaler`; requires GPU tensor cores).
     #[arg(long)]
     pub amp: bool,
+    /// Request hardware GPU cooperative-matrix tensor cores before initializing the GPU backend.
+    #[arg(long)]
+    pub tensor_cores: bool,
     /// Arguments given explicitly on the command line (populated by `main` for `--resume` compatibility checks).
     #[arg(skip)]
     pub explicit: Vec<String>,
@@ -416,18 +468,42 @@ pub struct OmniRlTrainArgs {
     /// Number of independent distributional critics in the ensemble [1..=16] [default: 2].
     #[arg(long, value_name = "K")]
     pub critics: Option<usize>,
+    /// Enable the curated SOTA RL preset (`OmniActorCriticConfig::sota_for_model` + `OmniRlTrainConfig::sota()`:
+    /// GeoSpatial pooling, SimNorm-8, 65-bin SymlogTwoHot, discrete Q-critic + Exact Expected-Q, PPO-3,
+    /// epistemic curiosity, prioritized replay, FuturePyramid imagination, and fast critic/actor LRs)
+    /// before applying explicit overrides.
+    #[arg(long)]
+    pub sota: bool,
+    /// RL state feature pooling layout (`legacy` or `geospatial`).
+    #[arg(long, value_enum)]
+    pub feature_mode: Option<OmniRlFeatureModeArg>,
+    /// Enable discrete action-value distributional `Q(s, a)` critics with Exact Expected-Q soft policy gradients.
+    #[arg(long, conflicts_with = "no_q_critic")]
+    pub q_critic: bool,
+    /// Disable discrete `Q(s, a)` critics (overrides `--sota` back to state-value `V(s)` critics).
+    #[arg(long, conflicts_with = "q_critic")]
+    pub no_q_critic: bool,
+    /// TD-MPC2 SimNorm simplex group count on penultimate MLP hidden layers [>= 0] (`0` disables; must divide `hidden_dim`).
+    #[arg(long, value_name = "N")]
+    pub simnorm_groups: Option<usize>,
     /// Enable mixed-precision (`f16` autocast + `GradScaler`) for Critic trunk updates (requires GPU tensor cores).
     #[arg(long, conflicts_with = "no_amp")]
     pub amp: bool,
     /// Explicitly disable mixed-precision training.
     #[arg(long, conflicts_with = "amp")]
     pub no_amp: bool,
+    /// Request hardware GPU cooperative-matrix tensor cores before initializing the GPU backend.
+    #[arg(long)]
+    pub tensor_cores: bool,
     /// Master deterministic RNG seed.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
     /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
     #[arg(long, default_value = "auto")]
     pub device: String,
+    /// Arguments given explicitly on the command line (populated by `main` for `--sota` LR precedence).
+    #[arg(skip)]
+    pub explicit: Vec<String>,
 }
 
 /// `folo omni detect`.
@@ -466,6 +542,10 @@ pub struct OmniDetectArgs {
     /// (`TemporalDetectEngine::set_emit_anticipated(false)`); conflicts with `--anticipate > 0`.
     #[arg(long)]
     pub no_anticipate: bool,
+    /// Skip reward/done head and 4-level UNet decoder upsampling during speculative next-frame anticipation
+    /// (`TemporalDetectEngine::with_emit_reward_done(false)`) for faster pure-detection streaming.
+    #[arg(long)]
+    pub no_reward_done: bool,
     /// Optional action sequence for `--anticipate`: comma-separated discrete indices/names or JSON list
     /// [default: next logged actions for `--dataset`, else action `0` / zeros].
     #[arg(long, value_name = "SPEC", allow_hyphen_values = true)]
@@ -482,6 +562,9 @@ pub struct OmniDetectArgs {
     /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
     #[arg(long, default_value = "auto")]
     pub device: String,
+    /// Request hardware GPU cooperative-matrix tensor cores before initializing the GPU backend.
+    #[arg(long)]
+    pub tensor_cores: bool,
     /// Deterministic RNG seed for temporal priors and anticipation.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
@@ -540,6 +623,9 @@ pub struct OmniRolloutArgs {
     /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
     #[arg(long, default_value = "auto")]
     pub device: String,
+    /// Request hardware GPU cooperative-matrix tensor cores before initializing the GPU backend.
+    #[arg(long)]
+    pub tensor_cores: bool,
     /// Deterministic rollout seed.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
@@ -608,6 +694,14 @@ pub struct OmniPlanArgs {
     /// With `--policy`: prior log-probability weight (`w * log_pi(a|s)`) for `beam` ranking [>= 0].
     #[arg(long, default_value_t = 0.15)]
     pub policy_prior_weight: f32,
+    /// Reuse each imagined step's V-JEPA-aligned `FuturePyramid` directly as the next step's Vision->World
+    /// prior (`BatchedPriorMode::FuturePyramidReuse`), skipping encoder+neck re-encoding on steps `h >= 1`.
+    #[arg(long)]
+    pub fast_future_prior: bool,
+    /// Extract Actor and terminal Critic RL features directly from `FuturePyramid` on rollout steps `h >= 1`
+    /// (`fast_future_rl_features = true`), skipping encoder+neck re-encoding during Policy-Guided MPC.
+    #[arg(long)]
+    pub fast_future_rl: bool,
     /// Detection confidence threshold used when scoring imagined object detections [0..=1].
     #[arg(long, default_value_t = 0.25)]
     pub conf: f32,
@@ -617,6 +711,9 @@ pub struct OmniPlanArgs {
     /// Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`.
     #[arg(long, default_value = "auto")]
     pub device: String,
+    /// Request hardware GPU cooperative-matrix tensor cores before initializing the GPU backend.
+    #[arg(long)]
+    pub tensor_cores: bool,
     /// Deterministic master RNG seed.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,

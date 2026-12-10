@@ -10,8 +10,8 @@ use folo_data::world::WorldDataset;
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_omni::{
-    LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniRlTrainConfig, OmniRlTrainReport,
-    OmniRlTrainer, save_omni_actor_critic, vae_fingerprint,
+    LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniRlFeatureMode, OmniRlTrainConfig,
+    OmniRlTrainReport, OmniRlTrainer, save_omni_actor_critic, vae_fingerprint,
 };
 use folo_world::{SampleConfig, WorldVae};
 use serde_json::json;
@@ -39,7 +39,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     }
 
     let want_amp = args.amp && !args.no_amp;
-    if want_amp {
+    if want_amp || args.tensor_cores {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device("omni rl-train", &args.device)?;
@@ -104,36 +104,88 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
                     ac_meta.config.num_critics,
                 )));
             }
+            if let Some(fm) = args.feature_mode
+                && fm.to_feature_mode() != ac_meta.config.feature_mode
+            {
+                return Err(invalid_config(format!(
+                    "cannot change `--feature-mode` ({}) when resuming policy {} (feature_mode={:?})",
+                    fm.as_str(),
+                    json::path(path),
+                    ac_meta.config.feature_mode,
+                )));
+            }
+            if args.q_critic && !ac_meta.config.use_q_critic {
+                return Err(invalid_config(format!(
+                    "cannot enable `--q-critic` when resuming V-critic policy {}",
+                    json::path(path),
+                )));
+            }
+            if args.no_q_critic && ac_meta.config.use_q_critic {
+                return Err(invalid_config(format!(
+                    "cannot disable `--no-q-critic` when resuming Q-critic policy {}",
+                    json::path(path),
+                )));
+            }
+            if let Some(g) = args.simnorm_groups
+                && g != ac_meta.config.simnorm_groups
+            {
+                return Err(invalid_config(format!(
+                    "cannot change `--simnorm-groups` ({g}) when resuming policy {} (simnorm_groups={})",
+                    json::path(path),
+                    ac_meta.config.simnorm_groups,
+                )));
+            }
             Some(ac)
         }
         None => None,
     };
 
+    let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
     let solver = args.solver.to_solver();
     let sample = SampleConfig::new(solver, args.steps);
-    let train_cfg = OmniRlTrainConfig {
-        iterations: args.iterations,
-        batch_size: args.batch_size,
-        imagination_horizon: args.horizon,
-        gamma: args.gamma,
-        lambda: args.lambda,
-        actor_lr: args.actor_lr,
-        critic_lr: args.critic_lr,
-        offline_critic_weight: args.offline_critic_weight,
-        bc_weight: args.bc_weight,
-        objectives: parsed_objs.planner_objectives,
-        sample,
-        amp: want_amp,
-        seed: args.seed,
-        device,
-        ..OmniRlTrainConfig::default()
-    };
+    let mut train_cfg = if args.sota { OmniRlTrainConfig::sota() } else { OmniRlTrainConfig::default() };
+    train_cfg.iterations = args.iterations;
+    train_cfg.batch_size = args.batch_size;
+    train_cfg.imagination_horizon = args.horizon;
+    train_cfg.gamma = args.gamma;
+    train_cfg.lambda = args.lambda;
+    if !args.sota || is_explicit("actor_lr") {
+        train_cfg.actor_lr = args.actor_lr;
+    }
+    if !args.sota || is_explicit("critic_lr") {
+        train_cfg.critic_lr = args.critic_lr;
+    }
+    train_cfg.offline_critic_weight = args.offline_critic_weight;
+    train_cfg.bc_weight = args.bc_weight;
+    train_cfg.objectives = parsed_objs.planner_objectives;
+    train_cfg.sample = sample;
+    train_cfg.amp = want_amp;
+    train_cfg.seed = args.seed;
+    train_cfg.device = device;
     train_cfg.validate().map_err(|e| omni_error("omni rl-train", e))?;
 
     let ac_cfg = if let Some(ref ac) = resume_policy {
         ac.config().clone()
     } else {
-        let mut cfg = OmniActorCriticConfig::for_model(&meta.model);
+        let mut cfg = if args.sota {
+            OmniActorCriticConfig::sota_for_model(&meta.model)
+        } else {
+            OmniActorCriticConfig::for_model(&meta.model)
+        };
+        if let Some(fm) = args.feature_mode {
+            let mode = fm.to_feature_mode();
+            cfg = cfg
+                .with_feature_mode(mode)
+                .with_feature_dim(OmniActorCriticConfig::feature_dim_for_model_mode(&meta.model, mode));
+        }
+        if args.q_critic {
+            cfg = cfg.with_q_critic(true);
+        } else if args.no_q_critic {
+            cfg = cfg.with_q_critic(false);
+        }
+        if let Some(g) = args.simnorm_groups {
+            cfg = cfg.with_simnorm_groups(g);
+        }
         if let Some(hd) = args.hidden_dim {
             cfg = cfg.with_hidden_dim(hd);
         }
@@ -143,13 +195,22 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         cfg.validate().map_err(|e| omni_error("omni rl-train", e))?;
         cfg
     };
+    let feature_mode_label = match ac_cfg.feature_mode {
+        OmniRlFeatureMode::LegacyPool => "legacy",
+        OmniRlFeatureMode::GeoSpatial => "geospatial",
+    };
 
     let action_space = train_ds.action_space().clone();
     let action_space_desc = describe_action_space(&action_space);
     out.human(format!(
-        "training omni-rl policy ({}, latent={}, iters={}, B={}, H={}, hidden={}, critics={}, device={}, amp={})",
+        "training omni-rl policy ({}, latent={}, sota={}, features={}, q_critic={}, simnorm={}, bins={}, iters={}, B={}, H={}, hidden={}, critics={}, device={}, amp={})",
         meta.model.scale.as_str(),
         meta.model.latent_space,
+        args.sota,
+        feature_mode_label,
+        ac_cfg.use_q_critic,
+        ac_cfg.simnorm_groups,
+        ac_cfg.twohot.num_bins,
         train_cfg.iterations,
         train_cfg.batch_size,
         train_cfg.imagination_horizon,
@@ -200,6 +261,12 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "latent_space": meta.model.latent_space,
         "device": device_label(device),
         "amp": want_amp,
+        "tensor_cores": want_amp || args.tensor_cores,
+        "sota": args.sota,
+        "feature_mode": feature_mode_label,
+        "use_q_critic": ac_cfg.use_q_critic,
+        "simnorm_groups": ac_cfg.simnorm_groups,
+        "twohot_bins": ac_cfg.twohot.num_bins,
         "action_space": action_space_desc,
         "objectives": parsed_objs.wire_specs,
         "solver": solver_name(solver),

@@ -184,8 +184,40 @@ pub(super) fn transfer_from_vision_detector(
     }
 
     let loaded_names = commit_staged_tensors(commit_plan)?;
+    Ok(build_transfer_report(source_task, loaded_names, skipped_names))
+}
+
+/// Minimum destination tensor coverage ratio before warm-start transfer emits a warning.
+pub(super) const LOW_TRANSFER_COVERAGE_THRESHOLD: f64 = 0.25;
+
+/// Assemble a [`TransferReport`] and emit a clear warning on `stderr` whenever matched tensor
+/// coverage falls below 25% so low-coverage warm-starts never appear to succeed silently.
+pub(super) fn build_transfer_report(
+    source_task: String,
+    loaded_names: Vec<String>,
+    skipped_names: Vec<String>,
+) -> TransferReport {
     let loaded = loaded_names.len();
-    Ok(TransferReport { source_task, loaded, loaded_names, skipped_names })
+    let total = loaded + skipped_names.len();
+    let low_coverage_warning = if total > 0
+        && (loaded as f64 / total as f64) < LOW_TRANSFER_COVERAGE_THRESHOLD
+    {
+        let pct = (loaded as f64 / total as f64) * 100.0;
+        let msg = if source_task == "detect" {
+            format!(
+                "low warm-start transfer coverage from `{source_task}` checkpoint: only {loaded}/{total} ({pct:.1}%) FoloOmniModel tensors matched (< 25%). Standalone `folo-vision` detectors use BatchNorm2d + v1/v2 channel widths whereas `FoloOmniModel` uses pure GroupNorm + Omni dynamics/bridges, so most tensors remain randomly initialized."
+            )
+        } else {
+            format!(
+                "low warm-start transfer coverage from `{source_task}` checkpoint: only {loaded}/{total} ({pct:.1}%) FoloOmniModel tensors matched (< 25%); verify scale, context_len, latent_channels, or BatchNorm vs GroupNorm architecture compatibility."
+            )
+        };
+        eprintln!("warning: {msg}");
+        Some(msg)
+    } else {
+        None
+    };
+    TransferReport { source_task, loaded, loaded_names, skipped_names, low_coverage_warning }
 }
 
 /// Preflight every destination tensor for writability, snapshot originals, and transactionally

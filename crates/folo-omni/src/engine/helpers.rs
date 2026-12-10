@@ -156,6 +156,38 @@ pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 {
     h.finish()
 }
 
+fn collect_module_tensors(m: &dyn Module, out: &mut Vec<Tensor>) {
+    m.visit_tensors(&mut |_, t, _| out.push(t.clone()));
+    m.visit_children(&mut |_, child| collect_module_tensors(child, out));
+}
+
+/// Collect a flat tensor list in the exact same traversal order as [`future_pyramid_weights_sig`]
+/// so [`super::BatchedOmniRolloutEngine`] can cache `(storage_write_epoch, weights_sig)` in O(1)
+/// with zero module-tree traversal on hot rollout steps.
+pub(crate) fn collect_future_pyramid_weight_tensors(omni: &FoloOmniModel) -> Vec<Tensor> {
+    let mut out = Vec::new();
+    collect_module_tensors(&omni.encoder, &mut out);
+    collect_module_tensors(&omni.neck, &mut out);
+    collect_module_tensors(&omni.detect_head, &mut out);
+    if let Some(inj) = &omni.object_prior {
+        collect_module_tensors(inj, &mut out);
+    }
+    collect_module_tensors(&omni.future_adapter, &mut out);
+    collect_module_tensors(&omni.dynamics, &mut out);
+    out
+}
+
+/// Compute the FNV-1a `(id, storage_version)` signature of a pre-collected tensor slice, matching
+/// [`future_pyramid_weights_sig`] bit-for-bit.
+pub(crate) fn hash_tensor_slice(tensors: &[Tensor]) -> u64 {
+    let mut h = Fnv1a64::new();
+    for t in tensors {
+        t.id().hash(&mut h);
+        t.storage_version().hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Build a [`PreparedPriorTag`] binding a cached `PreparedObjectPrior` to `(context, live weights)`.
 pub(crate) fn make_prepared_prior_tag(context: &Tensor, omni: &FoloOmniModel) -> PreparedPriorTag {
     PreparedPriorTag {

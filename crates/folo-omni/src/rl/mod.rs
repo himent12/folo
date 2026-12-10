@@ -35,8 +35,9 @@ pub mod trainer;
 
 pub use config::{
     DEFAULT_RL_HIDDEN_DIM, DEFAULT_RL_LOG_STD_MAX, DEFAULT_RL_LOG_STD_MIN, DEFAULT_RL_NUM_CRITICS,
-    DEFAULT_RL_NUM_LAYERS, DEFAULT_RL_SIMNORM_GROUPS, DEFAULT_RL_UNIMIX, MAX_GEOSPATIAL_PAIRWISE_CLASSES,
-    MAX_RL_CRITICS, MAX_RL_LAYERS, OmniActorCriticConfig, OmniCriticAgg, OmniRlFeatureMode,
+    DEFAULT_RL_NUM_LAYERS, DEFAULT_RL_SIMNORM_GROUPS, DEFAULT_RL_SOTA_TWOHOT_BINS, DEFAULT_RL_UNIMIX,
+    MAX_GEOSPATIAL_PAIRWISE_CLASSES, MAX_RL_CRITICS, MAX_RL_LAYERS, OmniActorCriticConfig, OmniCriticAgg,
+    OmniRlFeatureMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::{OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
