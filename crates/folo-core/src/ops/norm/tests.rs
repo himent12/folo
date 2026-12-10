@@ -72,6 +72,8 @@ fn norm_validation_aliasing_composite_and_edge_cases() -> Result<()> {
     );
     assert!(CpuBackend.rms_norm_backward(vx, vw, None, vs, false).is_err());
 
+    // Post-forward `set_requires_grad(true)` does not retroactively differentiate already-recorded norms,
+    // while newly recorded ops observe it and `set_requires_grad(false)` suppresses live leaf gradients.
     let (x, w, b) = (
         Tensor::randn([3, 8], 0.0, 1.0, &mut Rng::seed(103)).requires_grad_(),
         Tensor::ones([8]),
@@ -82,7 +84,17 @@ fn norm_validation_aliasing_composite_and_edge_cases() -> Result<()> {
     b.set_requires_grad(true);
     let g_ln = y_ln.sum_all()?.backward()?;
     assert!(
-        g_ln.get(&w).is_some() && g_ln.get(&b).is_some() && y_rms.sum_all()?.backward()?.get(&w).is_some()
+        g_ln.get(&w).is_none() && g_ln.get(&b).is_none() && y_rms.sum_all()?.backward()?.get(&w).is_none()
+    );
+    let (y_ln2, y_rms2) = (x.layer_norm(Some(&w), Some(&b), 1e-5)?, x.rms_norm(Some(&w), 1e-5)?);
+    let g_ln2 = y_ln2.sum_all()?.backward()?;
+    assert!(
+        g_ln2.get(&w).is_some() && g_ln2.get(&b).is_some() && y_rms2.sum_all()?.backward()?.get(&w).is_some()
+    );
+    w.set_requires_grad(false);
+    let g_ln3 = y_ln2.sum_all()?.backward()?;
+    assert!(
+        g_ln3.get(&w).is_none() && g_ln3.get(&b).is_some() && y_rms2.sum_all()?.backward()?.get(&w).is_none()
     );
 
     let big = Tensor::from_slice(&[100_000_000.0f32, 100_000_008.0], [2])?.requires_grad_();

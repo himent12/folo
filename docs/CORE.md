@@ -328,12 +328,30 @@ operating systems, so two systems need not agree. The synthetic datasets ([DATA.
 benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and are the same everywhere.
 
 ## Autograd
-- Define-by-run, reverse mode. An op whose input requires grad records a node (`SmallVec` storage for inputs, versions,
-  and saved cells, plus a backward closure built from ordinary tensor ops) on the result.
-- `loss.backward()` builds a dense slot-indexed post-order graph (`topo_order`, slots `0..nodes.len()`), accumulates
-  intermediate gradients in a flat `Vec<Option<Tensor>>` without `HashMap` lookups on the reverse walk, and returns
-  `Grads` (keyed by tensor id, leaves only); graphs are retained, so backward can run twice. Graph teardown is
-  iterative (deep graphs do not overflow the stack).
+- Define-by-run, reverse mode. An op whose input requires grad records a node (`SmallVec` of storage-free `GraphEdge`s,
+  plus a `BackwardState` holding saved `(Arc<StorageCell>, version)` cells and a backward closure built from ordinary
+  tensor ops) on the result. Non-leaf edges retain only `Arc<Node>`, and leaf edges hold a `Weak<TensorInner>` plus
+  forward-time `initial_req` so graph topology never pins input `StorageCell`s; live leaf edges still observe
+  `set_requires_grad(false)` (suppressing gradient delivery) and in-place `to_dtype_()` / `to_device_()` (failing
+  with `Error::Autograd` on gradient mismatch), while enabling `set_requires_grad(true)` after forward never
+  retroactively differentiates already-recorded ops.
+- **Dead-capture stripping and saved-only version checks:** ops save and version-check only the storages their backward
+  closure actually reads (zero saved cells for storage-free ops such as `add`, `sub`, `cat`, `pad`, views, reductions,
+  pooling, upsampling, and `to_dtype` / `to_device`; only the needed sibling for asymmetric ops such as `mul`, `div`,
+  `matmul`, `conv2d`, and `where_cond`; output storage only for `softmax` / `log_softmax`). `Error::ModifiedInPlace` is
+  checked against those saved storages rather than every forward input, so mutating an input storage that a backward
+  closure does not read is allowed while mutating any saved activation, mask, index, or output fails cleanly.
+- `loss.backward()` / `loss.backward_with(grad)` builds a dense slot-indexed post-order graph (`topo_order`, slots
+  `0..nodes.len()`), accumulates intermediate gradients in a flat `Vec<Option<Tensor>>` without `HashMap` lookups on
+  the reverse walk, and returns `Grads` (keyed by tensor id, leaves only); graphs are retained, so backward can run
+  twice.
+- `Tensor::backward_consuming()` and `Tensor::backward_with_consuming(grad)` take `self` by value and release each
+  visited node's saved storages (before invoking its backward closure), backward closure, and intermediate gradients
+  progressively along the reverse walk. Each visited node can be consumed at most once: running backward again on a
+  clone or another root sharing an already-consumed node returns `Error::Autograd`.
+- Graph teardown is iterative (`Arc::into_inner` in `Node::drop`, so deep graphs do not overflow the stack even under
+  concurrent drops). `Tensor::storage_ref_count()` reports the live `Arc<StorageCell>` handle count (tensors, views,
+  and saved autograd nodes sharing that storage).
 - A thread-local `no_grad()` guard disables recording (`enable_grad()` / `with_grad()` temporarily re-enable it).
 - `folo_core::checkpoint(inputs, params, f)` trades compute for memory by running `f` under `no_grad` during the
   forward pass and recomputing it under `with_grad` + saved `with_autocast` on backward, verifying leaf params,

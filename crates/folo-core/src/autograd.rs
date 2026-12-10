@@ -4,14 +4,15 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 
 use smallvec::SmallVec;
 
 use crate::ops::check_shape_eq;
 use crate::storage::StorageCell;
-use crate::tensor::TensorId;
-use crate::{Error, Result, Tensor};
+use crate::tensor::{TensorId, TensorInner};
+use crate::{DType, Device, Error, Result, Shape, Tensor};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -70,19 +71,154 @@ impl Drop for NoGradGuard {
 
 pub(crate) type BackwardFn = Box<dyn Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync>;
 
-pub(crate) struct Node {
-    pub op: &'static str,
-    pub inputs: SmallVec<[Tensor; 2]>,
-    pub versions: SmallVec<[u64; 2]>,
-    pub saved: SmallVec<[(Arc<StorageCell>, u64); 1]>,
+#[derive(Clone)]
+pub(crate) enum EdgeTarget {
+    /// Non-leaf tensor: always requires grad and continues through `Arc<Node>`.
+    Node(Arc<Node>),
+    /// Leaf tensor: holds a weak handle to observe live `set_requires_grad(false)` toggles and
+    /// live `dtype`/`device` without pinning storage.
+    ///
+    /// Enabling `requires_grad` after forward (`initial_req == false`) never retroactively
+    /// differentiates already-recorded ops (whose forward pass may have stripped dead captures),
+    /// while disabling it on a live leaf suppresses gradient delivery. If a leaf with
+    /// `initial_req == true` is disabled via `set_requires_grad(false)` and then dropped before
+    /// `backward`, the weak handle can no longer be upgraded and falls back to `initial_req`.
+    Leaf { inner: Weak<TensorInner>, initial_req: bool },
+}
+
+/// Storage-free graph edge recorded on a backward [`Node`]: retains topology and metadata
+/// without pinning the input tensor's [`StorageCell`].
+#[derive(Clone)]
+pub(crate) struct GraphEdge {
+    pub id: TensorId,
+    pub shape: Shape,
+    dtype: DType,
+    device: Device,
+    pub target: EdgeTarget,
+}
+
+impl GraphEdge {
+    pub(crate) fn from_tensor(t: &Tensor) -> Self {
+        let target = match t.node_arc() {
+            Some(node) => EdgeTarget::Node(node),
+            None => EdgeTarget::Leaf { inner: Arc::downgrade(&t.0), initial_req: t.requires_grad() },
+        };
+        GraphEdge { id: t.id(), shape: t.shape().clone(), dtype: t.dtype(), device: t.device(), target }
+    }
+
+    #[inline]
+    pub(crate) fn is_leaf(&self) -> bool {
+        matches!(self.target, EdgeTarget::Leaf { .. })
+    }
+
+    #[inline]
+    pub(crate) fn node(&self) -> Option<&Arc<Node>> {
+        match &self.target {
+            EdgeTarget::Node(n) => Some(n),
+            EdgeTarget::Leaf { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_node(&mut self) -> Option<Arc<Node>> {
+        match std::mem::replace(&mut self.target, EdgeTarget::Leaf { inner: Weak::new(), initial_req: false })
+        {
+            EdgeTarget::Node(n) => Some(n),
+            other @ EdgeTarget::Leaf { .. } => {
+                self.target = other;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn requires_grad(&self) -> bool {
+        match &self.target {
+            EdgeTarget::Node(_) => true,
+            EdgeTarget::Leaf { inner, initial_req } => {
+                *initial_req && inner.upgrade().is_none_or(|t| t.requires_grad_live())
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dtype(&self) -> DType {
+        match &self.target {
+            EdgeTarget::Node(_) => self.dtype,
+            EdgeTarget::Leaf { inner, .. } => inner.upgrade().map_or(self.dtype, |t| t.dtype()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn device(&self) -> Device {
+        match &self.target {
+            EdgeTarget::Node(_) => self.device,
+            EdgeTarget::Leaf { inner, .. } => inner.upgrade().map_or(self.device, |t| t.device()),
+        }
+    }
+}
+
+pub(crate) struct BackwardState {
+    pub saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
     pub backward: BackwardFn,
 }
 
+pub(crate) struct Node {
+    pub op: &'static str,
+    pub inputs: SmallVec<[GraphEdge; 2]>,
+    pub state: RwLock<Option<BackwardState>>,
+    consumed: AtomicBool,
+}
+
 impl Node {
-    pub fn into_inputs(self, stack: &mut Vec<Tensor>) {
-        let Node { inputs, backward, .. } = self;
-        drop(backward);
-        stack.extend(inputs);
+    pub(crate) fn new(
+        op: &'static str,
+        inputs: SmallVec<[GraphEdge; 2]>,
+        saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
+        backward: BackwardFn,
+    ) -> Self {
+        Node {
+            op,
+            inputs,
+            state: RwLock::new(Some(BackwardState { saved, backward })),
+            consumed: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_consumed(&self) -> bool {
+        self.consumed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_state(&self) -> Result<BackwardState> {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let state = guard.take().ok_or_else(|| consumed_err(self.op))?;
+        self.consumed.store(true, Ordering::Release);
+        Ok(state)
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut stack: Vec<Arc<Node>> = Vec::new();
+        for edge in self.inputs.drain(..) {
+            if let EdgeTarget::Node(child) = edge.target {
+                stack.push(child);
+            }
+        }
+        // Drop `state` after moving child `Arc<Node>`s onto `stack` so any non-detached `Tensor`
+        // captured by a backward closure decrements its child `Arc<Node>` without recursing.
+        let _ = self.state.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        while let Some(arc) = stack.pop() {
+            if let Some(mut n) = Arc::into_inner(arc) {
+                for edge in n.inputs.drain(..) {
+                    if let EdgeTarget::Node(child) = edge.target {
+                        stack.push(child);
+                    }
+                }
+                let _ = n.state.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
     }
 }
 
@@ -116,18 +252,19 @@ impl std::fmt::Debug for Grads {
 const NO_GRAD_SLOT: usize = usize::MAX;
 
 struct Graph {
-    nodes: Vec<Tensor>,
+    nodes: Vec<GraphEdge>,
     child_slots: Vec<SmallVec<[usize; 2]>>,
     order: Vec<usize>,
 }
 
 fn topo_order(root: &Tensor) -> Graph {
-    let (mut nodes, mut child_slots, mut order) = (vec![root.clone()], vec![SmallVec::new()], Vec::new());
+    let (mut nodes, mut child_slots, mut order) =
+        (vec![GraphEdge::from_tensor(root)], vec![SmallVec::new()], Vec::new());
     let mut ids = HashMap::from([(root.id(), 0usize)]);
     let mut stack = vec![(0usize, 0usize)];
     while let Some((u, i)) = stack.pop() {
         let Some((cid, req)) =
-            nodes[u].node().and_then(|n| n.inputs.get(i)).map(|c| (c.id(), c.requires_grad()))
+            nodes[u].node().and_then(|n| n.inputs.get(i)).map(|c| (c.id, c.requires_grad()))
         else {
             order.push(u);
             continue;
@@ -168,6 +305,20 @@ fn accumulate(acc: Tensor, g: &Tensor) -> Result<Tensor> {
     acc.add(g)
 }
 
+fn consumed_err(op: &'static str) -> Error {
+    Error::Autograd(format!("backward of `{op}`: graph node was already consumed by backward_consuming()"))
+}
+
+fn check_saved_versions(op: &'static str, saved: &[(Arc<StorageCell>, u64)]) -> Result<()> {
+    for (cell, v) in saved {
+        let cur = cell.version();
+        if cur != *v {
+            return Err(Error::ModifiedInPlace { op, recorded: *v, current: cur });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn backward(root: &Tensor, seed: Tensor) -> Result<Grads> {
     if !root.requires_grad() {
         return Err(Error::Autograd("backward() on a tensor that does not require grad".into()));
@@ -175,24 +326,71 @@ pub(crate) fn backward(root: &Tensor, seed: Tensor) -> Result<Grads> {
     check_shape_eq("backward", root.shape(), seed.shape())?;
     let _guard = no_grad();
     let graph = topo_order(root);
+    run_backward(graph, seed, false)
+}
+
+pub(crate) fn backward_consuming(root: Tensor, seed: Tensor) -> Result<Grads> {
+    if !root.requires_grad() {
+        return Err(Error::Autograd("backward_consuming() on a tensor that does not require grad".into()));
+    }
+    check_shape_eq("backward_consuming", root.shape(), seed.shape())?;
+    let _guard = no_grad();
+    let graph = topo_order(&root);
+    drop(root);
+    run_backward(graph, seed, true)
+}
+
+fn run_backward(mut graph: Graph, seed: Tensor, consuming: bool) -> Result<Grads> {
+    for &u in graph.order.iter().rev() {
+        if let Some(node) = graph.nodes[u].node()
+            && node.is_consumed()
+        {
+            return Err(consumed_err(node.op));
+        }
+    }
     let mut pending: Vec<Option<Tensor>> = vec![None; graph.nodes.len()];
     pending[0] = Some(seed);
     let mut out = Grads::default();
     for &u in graph.order.iter().rev() {
-        let Some(g) = pending[u].take() else { continue };
-        let t = &graph.nodes[u];
-        let Some(node) = t.node() else {
-            out.0.insert(t.id(), g);
+        let Some(g) = pending[u].take() else {
+            if consuming {
+                let _ = graph.nodes[u].take_node();
+            }
             continue;
         };
-        let recorded = node.inputs.iter().map(Tensor::cell).zip(node.versions.iter().copied());
-        for (cell, v) in recorded.chain(node.saved.iter().map(|(c, v)| (c, *v))) {
-            let cur = cell.version();
-            if cur != v {
-                return Err(Error::ModifiedInPlace { op: node.op, recorded: v, current: cur });
+        let owned_node;
+        let node: &Node = if consuming {
+            owned_node = graph.nodes[u].take_node();
+            match owned_node.as_deref() {
+                Some(n) => n,
+                None => {
+                    out.0.insert(graph.nodes[u].id, g);
+                    continue;
+                }
             }
-        }
-        let gins = (node.backward)(&g)?;
+        } else {
+            match graph.nodes[u].node() {
+                Some(n) => n.as_ref(),
+                None => {
+                    out.0.insert(graph.nodes[u].id, g);
+                    continue;
+                }
+            }
+        };
+        let gins = if consuming {
+            let BackwardState { saved, backward } = node.take_state()?;
+            check_saved_versions(node.op, &saved)?;
+            drop(saved);
+            let gins = backward(&g)?;
+            drop(backward);
+            gins
+        } else {
+            let guard = node.state.read().unwrap_or_else(|e| e.into_inner());
+            let state = guard.as_ref().ok_or_else(|| consumed_err(node.op))?;
+            check_saved_versions(node.op, &state.saved)?;
+            (state.backward)(&g)?
+        };
+        drop(g);
         if gins.len() != node.inputs.len() {
             return Err(Error::Autograd(format!(
                 "backward of `{}` returned {} gradients for {} inputs",
@@ -206,16 +404,17 @@ pub(crate) fn backward(root: &Tensor, seed: Tensor) -> Result<Grads> {
             if slot == NO_GRAD_SLOT || !inp.requires_grad() {
                 continue;
             }
-            if gi.shape() != inp.shape() || gi.dtype() != inp.dtype() || gi.device() != inp.device() {
+            let (inp_dtype, inp_device) = (inp.dtype(), inp.device());
+            if gi.shape() != &inp.shape || gi.dtype() != inp_dtype || gi.device() != inp_device {
                 return Err(Error::Autograd(format!(
                     "backward of `{}` produced a gradient [{} {} {}] for an input [{} {} {}]",
                     node.op,
                     gi.shape(),
                     gi.dtype(),
                     gi.device(),
-                    inp.shape(),
-                    inp.dtype(),
-                    inp.device()
+                    inp.shape,
+                    inp_dtype,
+                    inp_device
                 )));
             }
             pending[slot] = Some(match pending[slot].take() {

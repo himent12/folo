@@ -92,10 +92,27 @@ impl Tensor {
         self.check_float(name)?;
         let b = self.backend()?;
         let out = Tensor::wrap(self.with_view(|v| b.unary(op, v))?, self.shape().clone(), name)?;
-        Ok(out.maybe_track(name, &[self], || {
-            let x = self.clone();
-            move |g| Ok(grads![Some(x.unary_grad(op, g)?)])
-        }))
+        Ok(match op {
+            UnaryOp::AddScalar(_) => {
+                out.maybe_track_none(name, &[self], || |g: &Tensor| Ok(grads![Some(g.clone())]))
+            }
+            UnaryOp::Neg | UnaryOp::RSubScalar(_) => {
+                out.maybe_track_none(name, &[self], || |g: &Tensor| Ok(grads![Some(g.neg()?)]))
+            }
+            UnaryOp::MulScalar(c) => {
+                out.maybe_track_none(name, &[self], || move |g: &Tensor| Ok(grads![Some(g.mul_scalar(c)?)]))
+            }
+            UnaryOp::DivScalar(c) => {
+                out.maybe_track_none(name, &[self], || move |g: &Tensor| Ok(grads![Some(g.div_scalar(c)?)]))
+            }
+            UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round | UnaryOp::Sign | UnaryOp::PowScalar(0.0) => {
+                out.maybe_track_none(name, &[self], || |g: &Tensor| Ok(grads![Some(g.zeros_like()?)]))
+            }
+            _ => out.maybe_track_only_saved(name, &[self], &[self], || {
+                let x = self.detach();
+                move |g| Ok(grads![Some(x.unary_grad(op, g)?)])
+            }),
+        })
     }
 
     pub(crate) fn unary_grad(&self, op: UnaryOp, g: &Tensor) -> Result<Tensor> {
@@ -122,13 +139,71 @@ impl Tensor {
         let (shape, s) =
             self.with_broadcast(other, name, |shape, va, vb| Ok((shape.clone(), b.binary(op, va, vb)?)))?;
         let out = Tensor::wrap(s, shape, name)?;
-        if op.is_comparison() {
+        if op.is_comparison() || !Tensor::needs_track(&[self, other]) {
             return Ok(out);
         }
-        Ok(out.maybe_track(name, &[self, other], || {
-            let (x, y) = (self.clone(), other.clone());
-            move |g| binary_backward(op, &x, &y, g)
-        }))
+        let (need_a, need_b) = (self.requires_grad(), other.requires_grad());
+        Ok(match op {
+            BinaryOp::Add => out.maybe_track_none(name, &[self, other], || {
+                let sa = need_a.then(|| self.shape().clone());
+                let sb = need_b.then(|| other.shape().clone());
+                move |g| {
+                    let ga = sa.as_ref().map(|s| g.sum_to(s)).transpose()?;
+                    let gb = sb.as_ref().map(|s| g.sum_to(s)).transpose()?;
+                    Ok(grads![ga, gb])
+                }
+            }),
+            BinaryOp::Sub => out.maybe_track_none(name, &[self, other], || {
+                let sa = need_a.then(|| self.shape().clone());
+                let sb = need_b.then(|| other.shape().clone());
+                move |g| {
+                    let ga = sa.as_ref().map(|s| g.sum_to(s)).transpose()?;
+                    let gb = sb.as_ref().map(|s| g.neg()?.sum_to(s)).transpose()?;
+                    Ok(grads![ga, gb])
+                }
+            }),
+            BinaryOp::Mul => {
+                let mut saved: smallvec::SmallVec<[&Tensor; 2]> = smallvec::SmallVec::new();
+                if need_a {
+                    saved.push(other);
+                }
+                if need_b {
+                    saved.push(self);
+                }
+                out.maybe_track_only_saved(name, &[self, other], &saved, || {
+                    let ga_ctx = need_a.then(|| (self.shape().clone(), other.detach()));
+                    let gb_ctx = need_b.then(|| (other.shape().clone(), self.detach()));
+                    move |g| {
+                        let ga = ga_ctx.as_ref().map(|(s, y)| g.mul(y)?.sum_to(s)).transpose()?;
+                        let gb = gb_ctx.as_ref().map(|(s, x)| g.mul(x)?.sum_to(s)).transpose()?;
+                        Ok(grads![ga, gb])
+                    }
+                })
+            }
+            BinaryOp::Div => {
+                let mut saved: smallvec::SmallVec<[&Tensor; 2]> = smallvec::smallvec![other];
+                if need_b {
+                    saved.push(self);
+                }
+                out.maybe_track_only_saved(name, &[self, other], &saved, || {
+                    let sa = need_a.then(|| self.shape().clone());
+                    let gb_ctx = need_b.then(|| (other.shape().clone(), self.detach()));
+                    let y = other.detach();
+                    move |g| {
+                        let ga = sa.as_ref().map(|s| g.div(&y)?.sum_to(s)).transpose()?;
+                        let gb = gb_ctx
+                            .as_ref()
+                            .map(|(s, x)| g.mul(&x.div(&y)?)?.div(&y)?.neg()?.sum_to(s))
+                            .transpose()?;
+                        Ok(grads![ga, gb])
+                    }
+                })
+            }
+            _ => out.maybe_track_only_saved(name, &[self, other], &[self, other], || {
+                let (x, y) = (self.detach(), other.detach());
+                move |g| binary_backward(op, &x, &y, need_a, need_b, g)
+            }),
+        })
     }
 
     /// Sum `self` (a broadcast result) down to `shape` (reverse of broadcasting).
@@ -156,21 +231,17 @@ fn binary_backward(
     op: BinaryOp,
     a: &Tensor,
     b: &Tensor,
+    need_a: bool,
+    need_b: bool,
     g: &Tensor,
 ) -> Result<smallvec::SmallVec<[Option<Tensor>; 2]>> {
-    let ((sa, sb), (need_a, need_b)) = ((a.shape(), b.shape()), (a.requires_grad(), b.requires_grad()));
+    let (sa, sb) = (a.shape(), b.shape());
     macro_rules! side {
         ($need:expr, $s:expr, $e:expr) => {
             if $need { Some(($e)?.sum_to($s)?) } else { None }
         };
     }
     Ok(match op {
-        BinaryOp::Add => grads![side!(need_a, sa, Ok(g.clone())), side!(need_b, sb, Ok(g.clone()))],
-        BinaryOp::Sub => grads![side!(need_a, sa, Ok(g.clone())), side!(need_b, sb, g.neg())],
-        BinaryOp::Mul => grads![side!(need_a, sa, g.mul(b)), side!(need_b, sb, g.mul(a))],
-        BinaryOp::Div => {
-            grads![side!(need_a, sa, g.div(b)), side!(need_b, sb, g.mul(&a.div(b)?)?.div(b)?.neg())]
-        }
         BinaryOp::Pow => grads![
             side!(
                 need_a,
