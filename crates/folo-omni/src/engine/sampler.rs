@@ -5,10 +5,11 @@
 //! Performs zero host-to-device uploads inside the ODE loop so multi-step integration compiles into
 //! a single [`folo_gpu::ForwardPlans::run_many`] command list on GPU.
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, Tensor, is_grad_enabled};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
 use crate::error::{OmniError, Result};
+use crate::model::dynamics::PreparedOdeCond;
 use crate::model::{FuturePyramid, OmniPerceptionContext, OmniVelocityOutput, PreparedObjectPrior};
 
 use super::OmniModel;
@@ -326,8 +327,7 @@ pub(crate) fn sample_next_frame_omni_prepared<M: OmniModel + ?Sized>(
 }
 
 /// Constant `[2 * B, ...]` tensors concatenated ONCE outside the ODE substep loop when
-/// `cfg.uses_cfg()` is active so every CFG substep runs a single `2 * B` dynamics forward pass
-/// without repeating `Tensor::cat` on static conditioning inputs.
+/// `cfg.uses_cfg()` is active on the unhoisted (autograd-enabled) path.
 struct CfgPreparedInputs {
     context_2b: Tensor,
     tau_2b: Tensor,
@@ -335,6 +335,49 @@ struct CfgPreparedInputs {
     memory_2b: Option<Tensor>,
     prior_spatial_2b: Option<Tensor>,
     prior_cond_2b: Option<Tensor>,
+}
+
+/// Pre-allocated device-resident scalar constants `(eps = 1e-6, one = 1.0)` for `cfg_rescale`.
+struct CfgRescaleConsts {
+    eps: Tensor,
+    one: Tensor,
+}
+
+/// Per-call ODE evaluation backend: hoisted [`PreparedOdeCond`] under `no_grad` (both CPU & GPU,
+/// hoisting `CondEmbed` static branch, scalar `[1]` `t`, `in_conv` context branch, and scalar
+/// `decode_velocity`), or the unhoisted path when autograd recording is active.
+enum OdeEvalState<'a> {
+    Hoisted {
+        prepared: PreparedOdeCond,
+        rescale_consts: Option<CfgRescaleConsts>,
+    },
+    Unhoisted {
+        context: &'a Tensor,
+        tau: Option<Tensor>,
+        action: &'a Tensor,
+        memory: Option<&'a Tensor>,
+        prepared_prior: Option<&'a PreparedObjectPrior>,
+        cfg_inputs: Option<CfgPreparedInputs>,
+        rescale_consts: Option<CfgRescaleConsts>,
+        t_batch: usize,
+        cond_batch: usize,
+        dtype: DType,
+        device: Device,
+    },
+}
+
+fn ode_eval_count(cfg: &SampleConfig) -> usize {
+    match cfg.solver {
+        OdeSolver::Euler => cfg.num_steps,
+        OdeSolver::Midpoint => cfg.num_steps.saturating_mul(2),
+        OdeSolver::Heun => {
+            if cfg.num_steps <= 1 {
+                1
+            } else {
+                cfg.num_steps.saturating_mul(2) - 1
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,23 +400,88 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     let device = z0.device();
     let dtype = z0.dtype();
     let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
-    let tau =
-        if cfg.uses_cfg() { None } else { Some(Tensor::full_with([b], tau_val as f64, dtype, device)?) };
-    let cfg_inputs = if cfg.uses_cfg() {
-        let context_2b = Tensor::cat(&[context.clone(), context.clone()], 0)?;
-        let tau_2b = Tensor::full_with([b * 2], tau_val as f64, dtype, device)?;
-        let action_2b = make_cfg_action_pair(&world_cfg.action, b, action, dtype, device)?;
-        let memory_2b = memory.map(|m| Tensor::cat(&[m.clone(), m.clone()], 0)).transpose()?;
-        let prior_spatial_2b =
-            prepared_prior.map(|p| Tensor::cat(&[p.spatial.clone(), p.spatial.clone()], 0)).transpose()?;
-        let prior_cond_2b =
-            prepared_prior.map(|p| Tensor::cat(&[p.cond.clone(), p.cond.clone()], 0)).transpose()?;
-        Some(CfgPreparedInputs { context_2b, tau_2b, action_2b, memory_2b, prior_spatial_2b, prior_cond_2b })
+    let is_cfg = cfg.uses_cfg();
+    let rescale_consts = if is_cfg && cfg.cfg_rescale > 0.0 {
+        Some(CfgRescaleConsts {
+            eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, device)?,
+            one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, device)?,
+        })
     } else {
         None
     };
 
-    let t_batch = if cfg_inputs.is_some() { b * 2 } else { b };
+    let eval_state = if !is_grad_enabled() {
+        let action_2b = if is_cfg {
+            Some(make_cfg_action_pair(&world_cfg.action, b, action, dtype, device)?)
+        } else {
+            None
+        };
+        let eff_action = action_2b.as_ref().unwrap_or(action);
+        // Hoist `in_conv`'s `context` branch on GPU whenever reused across >= 2 ODE evaluations or
+        // both CFG halves (saving 80% of `in_conv` MACs on substeps 2..N and 50% on CFG). Keep CPU
+        // `in_conv` unsplit in the sampler so multi-step CPU rollouts stay within `1e-5` of
+        // `folo_world::RolloutEngine` (avoiding AVX2 SGEMM K-split accumulation drift across
+        // high-leverage `t -> 1` steps, matching `neck::conv_gn_silu_cat`); `prepare_ode_cond`
+        // still supports and tests `hoist_in_conv = true` on both CPU and GPU.
+        let hoist_in_conv = device.is_gpu() && (is_cfg || ode_eval_count(cfg) > 1);
+        let (prior_spatial, prior_cond, grounding) = match prepared_prior {
+            Some(p) => (Some(&p.spatial), Some(&p.cond), p.grounding.as_ref()),
+            None => (None, None, None),
+        };
+        let prepared = omni.dynamics.prepare_ode_cond(
+            context,
+            eff_action,
+            tau_val,
+            dtype,
+            device,
+            b,
+            is_cfg,
+            hoist_in_conv,
+            memory,
+            prior_spatial,
+            prior_cond,
+            grounding,
+        )?;
+        OdeEvalState::Hoisted { prepared, rescale_consts }
+    } else {
+        let tau = if is_cfg { None } else { Some(Tensor::full_with([b], tau_val as f64, dtype, device)?) };
+        let cfg_inputs = if is_cfg {
+            let context_2b = Tensor::cat(&[context.clone(), context.clone()], 0)?;
+            let tau_2b = Tensor::full_with([b * 2], tau_val as f64, dtype, device)?;
+            let action_2b = make_cfg_action_pair(&world_cfg.action, b, action, dtype, device)?;
+            let memory_2b = memory.map(|m| Tensor::cat(&[m.clone(), m.clone()], 0)).transpose()?;
+            let prior_spatial_2b = prepared_prior
+                .map(|p| Tensor::cat(&[p.spatial.clone(), p.spatial.clone()], 0))
+                .transpose()?;
+            let prior_cond_2b =
+                prepared_prior.map(|p| Tensor::cat(&[p.cond.clone(), p.cond.clone()], 0)).transpose()?;
+            Some(CfgPreparedInputs {
+                context_2b,
+                tau_2b,
+                action_2b,
+                memory_2b,
+                prior_spatial_2b,
+                prior_cond_2b,
+            })
+        } else {
+            None
+        };
+        let t_batch = if is_cfg { b * 2 } else { b };
+        OdeEvalState::Unhoisted {
+            context,
+            tau,
+            action,
+            memory,
+            prepared_prior,
+            cfg_inputs,
+            rescale_consts,
+            t_batch,
+            cond_batch: b,
+            dtype,
+            device,
+        }
+    };
+
     let future_eval = select_future_pyramid_eval(cfg);
     let mut x = z0.clone();
     let mut last_reward = None;
@@ -386,7 +494,6 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
         let t0 = cfg.schedule.t_at(step, cfg.num_steps);
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         let dt = t1 - t0;
-        let t0_tensor = Tensor::full_with([t_batch], t0 as f64, dtype, device)?;
         let emit_first = emit_future && future_eval == (step, EvalStage::First);
         let emit_second = emit_future && future_eval == (step, EvalStage::Second);
 
@@ -394,15 +501,9 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
             OdeSolver::Euler => {
                 let out = eval_velocity_omni(
                     omni,
+                    &eval_state,
                     &x,
-                    context,
-                    &t0_tensor,
-                    tau.as_ref(),
-                    action,
-                    memory,
-                    prepared_prior,
-                    cfg_inputs.as_ref(),
-                    b,
+                    t0,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
@@ -423,15 +524,9 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
             OdeSolver::Midpoint => {
                 let out1 = eval_velocity_omni(
                     omni,
+                    &eval_state,
                     &x,
-                    context,
-                    &t0_tensor,
-                    tau.as_ref(),
-                    action,
-                    memory,
-                    prepared_prior,
-                    cfg_inputs.as_ref(),
-                    b,
+                    t0,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
@@ -442,18 +537,11 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
                     last_future = out1.future_pyramid;
                 }
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
-                let t_mid = Tensor::full_with([t_batch], (0.5 * (t0 + t1)) as f64, dtype, device)?;
                 let out2 = eval_velocity_omni(
                     omni,
+                    &eval_state,
                     &x_mid,
-                    context,
-                    &t_mid,
-                    tau.as_ref(),
-                    action,
-                    memory,
-                    prepared_prior,
-                    cfg_inputs.as_ref(),
-                    b,
+                    0.5 * (t0 + t1),
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_second,
@@ -474,15 +562,9 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
             OdeSolver::Heun => {
                 let out1 = eval_velocity_omni(
                     omni,
+                    &eval_state,
                     &x,
-                    context,
-                    &t0_tensor,
-                    tau.as_ref(),
-                    action,
-                    memory,
-                    prepared_prior,
-                    cfg_inputs.as_ref(),
-                    b,
+                    t0,
                     cfg.cfg_scale,
                     cfg.cfg_rescale,
                     emit_first,
@@ -495,18 +577,11 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
                 let x_pred =
                     if dt == 1.0 { x.add(&out1.velocity)? } else { x.add(&out1.velocity.mul_scalar(dt)?)? };
                 if !is_last_step {
-                    let t1_tensor = Tensor::full_with([t_batch], t1 as f64, dtype, device)?;
                     let out2 = eval_velocity_omni(
                         omni,
+                        &eval_state,
                         &x_pred,
-                        context,
-                        &t1_tensor,
-                        tau.as_ref(),
-                        action,
-                        memory,
-                        prepared_prior,
-                        cfg_inputs.as_ref(),
-                        b,
+                        t1,
                         cfg.cfg_scale,
                         cfg.cfg_rescale,
                         false,
@@ -538,69 +613,25 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_velocity_omni(
-    omni: &crate::model::FoloOmniModel,
-    x: &Tensor,
-    context: &Tensor,
-    t: &Tensor,
-    tau: Option<&Tensor>,
-    action: &Tensor,
-    memory: Option<&Tensor>,
-    prepared_prior: Option<&PreparedObjectPrior>,
-    cfg_inputs: Option<&CfgPreparedInputs>,
+/// Apply classifier-free guidance and optional Lin et al. (2024) per-sample variance rescaling
+/// to a `[2 * cond_batch, C, H, W]` (`[cond; uncond]`) velocity tensor, collapsing the rescale
+/// blend into a single `[B, 1, 1, 1]` scalar factor (`factor * r + (1 - r)`).
+fn apply_cfg_guidance(
+    velocity_2b: &Tensor,
     cond_batch: usize,
+    out_dtype: DType,
     cfg_scale: f32,
     cfg_rescale: f32,
-    emit_future: bool,
-    compute_reward_done: bool,
-    return_memory: bool,
-) -> Result<OmniVelocityOutput> {
-    let Some(cfg_in) = cfg_inputs else {
-        let mut cond = omni.predict_velocity_omni_prepared(
-            x,
-            context,
-            t,
-            tau.expect("tau tensor when CFG is disabled"),
-            action,
-            memory,
-            prepared_prior,
-            emit_future,
-            compute_reward_done,
-        )?;
-        if cond.velocity.dtype() != x.dtype() {
-            cond.velocity = cond.velocity.to_dtype(x.dtype())?;
-        }
-        return Ok(cond);
-    };
-
-    // Single 2*B batched CFG dynamics forward (`[cond; uncond]`), running `future_adapter` and
-    // `OmniRewardDoneHead` ONLY on the leading `B` conditioned slice.
-    let x_2b = Tensor::cat(&[x.clone(), x.clone()], 0)?;
-    let grounding = prepared_prior.and_then(|p| p.grounding.as_ref());
-    let batched = omni.predict_velocity_omni_cfg_batched(
-        &x_2b,
-        &cfg_in.context_2b,
-        t,
-        &cfg_in.tau_2b,
-        &cfg_in.action_2b,
-        cfg_in.memory_2b.as_ref(),
-        cfg_in.prior_spatial_2b.as_ref(),
-        cfg_in.prior_cond_2b.as_ref(),
-        grounding,
-        cond_batch,
-        emit_future,
-        compute_reward_done,
-        return_memory,
-    )?;
-    let cond_vel = batched.velocity.narrow(0, 0, cond_batch)?;
-    let uncond_vel = batched.velocity.narrow(0, cond_batch, cond_batch)?;
-
-    let velocity = if cfg_rescale > 0.0 {
-        let cond_f32 =
-            if cond_vel.dtype() == DType::F32 { cond_vel } else { cond_vel.to_dtype(DType::F32)? };
-        let uncond_f32 =
-            if uncond_vel.dtype() == DType::F32 { uncond_vel } else { uncond_vel.to_dtype(DType::F32)? };
+    rescale_consts: Option<&CfgRescaleConsts>,
+) -> Result<Tensor> {
+    if cfg_rescale > 0.0 {
+        let vel_f32 = if velocity_2b.dtype() == DType::F32 {
+            velocity_2b.clone()
+        } else {
+            velocity_2b.to_dtype(DType::F32)?
+        };
+        let cond_f32 = vel_f32.narrow(0, 0, cond_batch)?;
+        let uncond_f32 = vel_f32.narrow(0, cond_batch, cond_batch)?;
         let guided_f32 = uncond_f32.add(&cond_f32.sub(&uncond_f32)?.mul_scalar(cfg_scale)?)?;
         let anchor_cond = cond_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
         let anchor_cfg = guided_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
@@ -608,31 +639,166 @@ fn eval_velocity_omni(
             cond_f32.sub(&anchor_cond)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
         let std_cfg =
             guided_f32.sub(&anchor_cfg)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
-        let eps = Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, x.device())?;
-        let one = Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, x.device())?;
-        let has_var = std_cfg.gt(&eps)?;
+        let owned_consts;
+        let consts = match rescale_consts {
+            Some(c) => c,
+            None => {
+                owned_consts = CfgRescaleConsts {
+                    eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, velocity_2b.device())?,
+                    one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, velocity_2b.device())?,
+                };
+                &owned_consts
+            }
+        };
+        let has_var = std_cfg.gt(&consts.eps)?;
         let raw_factor = std_cond.div(&std_cfg.maximum_scalar(1e-6)?)?;
-        let factor = has_var.where_cond(&raw_factor, &one)?;
-        let rescaled = guided_f32.mul(&factor)?;
+        let factor = has_var.where_cond(&raw_factor, &consts.one)?;
         let blended = if cfg_rescale == 1.0 {
-            rescaled
+            guided_f32.mul(&factor)?
+        } else if velocity_2b.device().is_gpu() {
+            let blend_factor = factor.mul_scalar(cfg_rescale)?.add_scalar(1.0 - cfg_rescale)?;
+            guided_f32.mul(&blend_factor)?
         } else {
+            let rescaled = guided_f32.mul(&factor)?;
             rescaled.mul_scalar(cfg_rescale)?.add(&guided_f32.mul_scalar(1.0 - cfg_rescale)?)?
         };
-        if blended.dtype() == x.dtype() { blended } else { blended.to_dtype(x.dtype())? }
+        Ok(if blended.dtype() == out_dtype { blended } else { blended.to_dtype(out_dtype)? })
     } else {
-        let cond_v = if cond_vel.dtype() == x.dtype() { cond_vel } else { cond_vel.to_dtype(x.dtype())? };
-        let uncond_v =
-            if uncond_vel.dtype() == x.dtype() { uncond_vel } else { uncond_vel.to_dtype(x.dtype())? };
-        uncond_v.add(&cond_v.sub(&uncond_v)?.mul_scalar(cfg_scale)?)?
-    };
-    Ok(OmniVelocityOutput {
-        velocity,
-        reward: batched.reward,
-        done_logits: batched.done_logits,
-        memory_out: batched.memory_out,
-        future_pyramid: batched.future_pyramid,
-    })
+        let vel_c = if velocity_2b.dtype() == out_dtype {
+            velocity_2b.clone()
+        } else {
+            velocity_2b.to_dtype(out_dtype)?
+        };
+        let cond_v = vel_c.narrow(0, 0, cond_batch)?;
+        let uncond_v = vel_c.narrow(0, cond_batch, cond_batch)?;
+        Ok(uncond_v.add(&cond_v.sub(&uncond_v)?.mul_scalar(cfg_scale)?)?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_velocity_omni(
+    omni: &crate::model::FoloOmniModel,
+    state: &OdeEvalState<'_>,
+    x: &Tensor,
+    t_val: f32,
+    cfg_scale: f32,
+    cfg_rescale: f32,
+    emit_future: bool,
+    compute_reward_done: bool,
+    return_memory: bool,
+) -> Result<OmniVelocityOutput> {
+    match state {
+        OdeEvalState::Hoisted { prepared, rescale_consts } => {
+            let x_2b;
+            let x_in = if prepared.is_cfg {
+                x_2b = Tensor::cat(&[x.clone(), x.clone()], 0)?;
+                &x_2b
+            } else {
+                x
+            };
+            let dyn_out = omni.dynamics.forward_prepared(
+                x_in,
+                prepared,
+                t_val,
+                compute_reward_done,
+                return_memory,
+                emit_future,
+            )?;
+            let future_pyramid = if emit_future {
+                let d3 = dyn_out.d3_cond.as_ref().expect("d3_cond when emit_future");
+                let cond = dyn_out.cond_eff_cond.as_ref().expect("cond_eff_cond when emit_future");
+                Some(omni.future_adapter.forward(d3, cond)?)
+            } else {
+                None
+            };
+            let velocity = if prepared.is_cfg {
+                apply_cfg_guidance(
+                    &dyn_out.velocity,
+                    prepared.cond_batch,
+                    x.dtype(),
+                    cfg_scale,
+                    cfg_rescale,
+                    rescale_consts.as_ref(),
+                )?
+            } else if dyn_out.velocity.dtype() == x.dtype() {
+                dyn_out.velocity
+            } else {
+                dyn_out.velocity.to_dtype(x.dtype())?
+            };
+            Ok(OmniVelocityOutput {
+                velocity,
+                reward: dyn_out.reward,
+                done_logits: dyn_out.done_logits,
+                memory_out: dyn_out.memory_out,
+                future_pyramid,
+            })
+        }
+        OdeEvalState::Unhoisted {
+            context,
+            tau,
+            action,
+            memory,
+            prepared_prior,
+            cfg_inputs,
+            rescale_consts,
+            t_batch,
+            cond_batch,
+            dtype,
+            device,
+        } => {
+            let t_tensor = Tensor::full_with([*t_batch], t_val as f64, *dtype, *device)?;
+            let Some(cfg_in) = cfg_inputs else {
+                let mut cond = omni.predict_velocity_omni_prepared(
+                    x,
+                    context,
+                    &t_tensor,
+                    tau.as_ref().expect("tau tensor when CFG is disabled"),
+                    action,
+                    *memory,
+                    *prepared_prior,
+                    emit_future,
+                    compute_reward_done,
+                )?;
+                if cond.velocity.dtype() != x.dtype() {
+                    cond.velocity = cond.velocity.to_dtype(x.dtype())?;
+                }
+                return Ok(cond);
+            };
+
+            let x_2b = Tensor::cat(&[x.clone(), x.clone()], 0)?;
+            let grounding = prepared_prior.and_then(|p| p.grounding.as_ref());
+            let batched = omni.predict_velocity_omni_cfg_batched(
+                &x_2b,
+                &cfg_in.context_2b,
+                &t_tensor,
+                &cfg_in.tau_2b,
+                &cfg_in.action_2b,
+                cfg_in.memory_2b.as_ref(),
+                cfg_in.prior_spatial_2b.as_ref(),
+                cfg_in.prior_cond_2b.as_ref(),
+                grounding,
+                *cond_batch,
+                emit_future,
+                compute_reward_done,
+                return_memory,
+            )?;
+            let velocity = apply_cfg_guidance(
+                &batched.velocity,
+                *cond_batch,
+                x.dtype(),
+                cfg_scale,
+                cfg_rescale,
+                rescale_consts.as_ref(),
+            )?;
+            Ok(OmniVelocityOutput {
+                velocity,
+                reward: batched.reward,
+                done_logits: batched.done_logits,
+                memory_out: batched.memory_out,
+                future_pyramid: batched.future_pyramid,
+            })
+        }
+    }
 }
 
 /// Concatenate `[action; null_action]` along batch axis `0` for `2 * B` batched CFG, normalizing
