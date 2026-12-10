@@ -95,6 +95,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
             let engine_device = self.device;
             let engine_dtype = self.dtype;
+            let want_future_prior_check = self.prior_mode == BatchedPriorMode::FuturePyramidReuse
+                && self.model.omni_model().object_prior.is_some()
+                && self.model.omni_model().can_reuse_future_pyramid_as_prior();
+            let mut future_sig_once =
+                if want_future_prior_check { Some(self.cached_future_weights_sig()) } else { None };
             let omni = self.model.omni_model();
             let live_ctx_tag = make_broadcast_root_tag(self.engine_id, &self.state.context);
             let broadcast_valid =
@@ -104,28 +109,30 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 && self.state.prev_n3_tag
                     == Some(make_prev_n3_tag(self.engine_id, &self.state.context, omni));
             let active_exact_prev_n3 = if prev_n3_valid { self.state.prev_n3.as_ref() } else { None };
-            let prev_future_f3_valid = match (&self.state.prev_future_f3, self.state.prev_future_f3_tag) {
-                (Some(pf3), Some(tag)) => {
-                    tag == PrevFutureF3Tag::new(self.engine_id, &self.state.context, pf3, omni)
-                }
-                _ => false,
-            };
-            let active_prev_future_f3 =
-                if prev_future_f3_valid { self.state.prev_future_f3.as_ref() } else { None };
             let want_grounding = omni.dynamics.has_reward_done();
 
-            let last_future_valid = match (&self.state.last_future, self.state.last_future_tag) {
-                (Some(fp), Some(tag)) => {
-                    tag == FuturePyramidTag::new(self.engine_id, &self.state.context, fp, omni)
-                }
-                _ => false,
+            // Skip `last_future_valid` & `prev_future_f3_valid` checks completely unless
+            // `FuturePyramidReuse` is active and eligible on this model.
+            let (use_future_prior, future_prev_n3) = if let Some(sig) = future_sig_once {
+                let prev_future_f3_valid = match (&self.state.prev_future_f3, self.state.prev_future_f3_tag) {
+                    (Some(pf3), Some(tag)) => {
+                        tag == PrevFutureF3Tag::new_with_sig(self.engine_id, &self.state.context, pf3, sig)
+                    }
+                    _ => false,
+                };
+                let active_prev_future_f3 =
+                    if prev_future_f3_valid { self.state.prev_future_f3.as_ref() } else { None };
+                let last_future_valid = match (&self.state.last_future, self.state.last_future_tag) {
+                    (Some(fp), Some(tag)) => {
+                        tag == FuturePyramidTag::new_with_sig(self.engine_id, &self.state.context, fp, sig)
+                    }
+                    _ => false,
+                };
+                let fp_prev = active_exact_prev_n3.or(active_prev_future_f3);
+                (last_future_valid && (context_len < 2 || fp_prev.is_some()), fp_prev)
+            } else {
+                (false, None)
             };
-            let future_prev_n3 = active_exact_prev_n3.or(active_prev_future_f3);
-            let use_future_prior = self.prior_mode == BatchedPriorMode::FuturePyramidReuse
-                && omni.object_prior.is_some()
-                && omni.can_reuse_future_pyramid_as_prior()
-                && last_future_valid
-                && (context_len < 2 || future_prev_n3.is_some());
 
             // Stage 1: Perception + ObjectPriorInjector + grounding in its own cached ForwardPlans.
             // Under `FuturePyramidReuse` on steps `h >= 1`, build priors directly from
@@ -387,6 +394,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 None
             };
             self.state.context = next_context;
+            let need_future_sig =
+                future_pyramid.is_some() || (use_future_prior && next_prev_feature.is_some());
+            if need_future_sig && future_sig_once.is_none() {
+                future_sig_once = Some(self.cached_future_weights_sig());
+            }
             let omni = self.model.omni_model();
             if use_future_prior {
                 // Never stamp approximate `FuturePyramid::f3` into exact `state.prev_n3`; keep
@@ -395,11 +407,14 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 self.state.prev_n3 = None;
                 self.state.prev_n3_tag = None;
                 self.state.prev_future_f3 = next_prev_feature;
-                self.state.prev_future_f3_tag = self
-                    .state
-                    .prev_future_f3
-                    .as_ref()
-                    .map(|pf3| PrevFutureF3Tag::new(self.engine_id, &self.state.context, pf3, omni));
+                self.state.prev_future_f3_tag = self.state.prev_future_f3.as_ref().map(|pf3| {
+                    PrevFutureF3Tag::new_with_sig(
+                        self.engine_id,
+                        &self.state.context,
+                        pf3,
+                        future_sig_once.expect("future_sig_once computed"),
+                    )
+                });
             } else {
                 self.state.prev_n3 = next_prev_feature;
                 self.state.prev_n3_tag = self
@@ -413,11 +428,14 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             self.state.broadcast_root = false;
             self.state.broadcast_root_tag = None;
             self.state.last_future = future_pyramid.clone();
-            self.state.last_future_tag = self
-                .state
-                .last_future
-                .as_ref()
-                .map(|fp| FuturePyramidTag::new(self.engine_id, &self.state.context, fp, omni));
+            self.state.last_future_tag = self.state.last_future.as_ref().map(|fp| {
+                FuturePyramidTag::new_with_sig(
+                    self.engine_id,
+                    &self.state.context,
+                    fp,
+                    future_sig_once.expect("future_sig_once computed"),
+                )
+            });
             self.state.step += 1;
             self.state.philox_counter += 1;
 
@@ -560,5 +578,50 @@ mod tests {
         eng_b1.reset_tensor_broadcast(ctx_b1, Some(13)).unwrap();
         assert!(eng_b1.state().prev_future_f3.is_none() && eng_b1.state().prev_future_f3_tag.is_none());
         assert!(eng_b1.state().last_future_tag.is_none());
+    }
+
+    #[test]
+    fn cached_future_weights_sig_matches_full_walk_and_invalidates_on_in_place_weight_mutation() {
+        let model = make_perturbed_model(9044);
+        let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+        let frames = [make_img(2), make_img(7)];
+        let acts = [Action::Discrete(0), Action::Discrete(1)];
+
+        // Keep an external handle to a dynamics weight so we can mutate it in-place after step 0.
+        let dyn_weight = model
+            .named_parameters()
+            .into_iter()
+            .find(|(n, _)| n.starts_with("future_adapter."))
+            .expect("future_adapter weight")
+            .1;
+
+        let mut eng = BatchedOmniRolloutEngine::new(model, sample_cfg, 2, 19)
+            .unwrap()
+            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        let sig0 = eng.cached_future_weights_sig();
+        assert_eq!(sig0, crate::engine::helpers::future_pyramid_weights_sig(eng.omni_model()));
+
+        eng.reset_broadcast(&frames, &[], Some(19)).unwrap();
+        let _ = eng.step_batch_latents(&acts).unwrap();
+        assert!(eng.state().last_future_tag.is_some());
+        assert_eq!(eng.cached_future_weights_sig(), sig0);
+
+        // Mutate weight in-place: `storage_write_epoch()` bumps, O(1) cache refreshes cleanly,
+        // matches full walk bit-for-bit, and forces step 1 to fall back to `FullEncode` (leaving
+        // `prev_future_f3 = None` and `prev_n3 = Some`).
+        {
+            let _ng = no_grad();
+            let zeros = Tensor::zeros_like(&dyn_weight).unwrap();
+            dyn_weight.copy_from(&zeros).unwrap();
+        }
+        let sig1 = eng.cached_future_weights_sig();
+        assert_ne!(sig1, sig0, "in-place weight mutation must change cached future_weights_sig");
+        assert_eq!(sig1, crate::engine::helpers::future_pyramid_weights_sig(eng.omni_model()));
+
+        let _ = eng.step_batch_latents(&acts).unwrap();
+        assert!(
+            eng.state().prev_future_f3.is_none() && eng.state().prev_n3.is_some(),
+            "stale FuturePyramidTag after weight mutation must fall back to FullEncode"
+        );
     }
 }

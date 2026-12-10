@@ -2,6 +2,7 @@
 //! and Policy-Guided GPU MPC (`OmniPlanner` + `OmniActorCritic`).
 
 mod geospatial_and_q;
+mod geospatial_planner;
 mod imagination_and_mpc;
 mod model_and_grad;
 mod r2_regressions;

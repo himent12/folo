@@ -120,6 +120,7 @@ pub fn train_all_three(
         self_forcing_steps: 1,
         self_forcing_ramp_epochs: (params.omni_epochs / 5).max(1),
         terminal_oversample: 4,
+        adaptive_task_balance: true,
         best_metric: OmniBestMetric::joint_balanced(),
         cache_ram: true,
         val_every: (params.omni_epochs / 4).max(1),
@@ -148,7 +149,7 @@ pub fn train_all_three(
             future_det_weight: 0.03,
             temporal_corrupt_prob: 0.50,
             temporal_det_weight: 0.05,
-            ..OmniObjectiveConfig::sota()
+            ..OmniObjectiveConfig::sota_v2()
         },
         ..OmniTrainConfig::default()
     };
@@ -185,23 +186,27 @@ pub fn train_all_three(
     );
 
     // -------------------------------------------------------------------------
-    // 1b. Train DreamerV3/TD-MPC2 OmniActorCritic inside frozen FoloOmniModel
+    // 1b. Train SOTA GeoSpatial + SimNorm + 65-bin Q-Critic OmniActorCritic inside frozen FoloOmniModel
     // -------------------------------------------------------------------------
     let rl_batch = if params.device.is_cpu() { 8 } else { 16 };
     let eff_rl_iters = params.rl_iters.max(1);
+    let ac_cfg =
+        OmniActorCriticConfig::sota_for_model(omni.config()).with_hidden_dim(128).with_num_critics(2);
     println!(
-        "\n[Train 1b/3] OmniActorCritic Imagination RL ({eff_rl_iters} iters, B={rl_batch}, H=6, amp={}) on {:?}...",
-        params.amp, params.device
+        "\n[Train 1b/3] SOTA OmniActorCritic Imagination RL ({eff_rl_iters} iters, B={rl_batch}, H=6, features={:?}, simnorm={}, q_critic={}, bins={}, amp={}) on {:?}...",
+        ac_cfg.feature_mode,
+        ac_cfg.simnorm_groups,
+        ac_cfg.use_q_critic,
+        ac_cfg.twohot.num_bins,
+        params.amp,
+        params.device
     );
-    let ac_cfg = OmniActorCriticConfig::for_model(omni.config()).with_hidden_dim(128).with_num_critics(2);
     let rl_cfg = OmniRlTrainConfig {
         iterations: eff_rl_iters,
         batch_size: rl_batch,
         imagination_horizon: 6,
         gamma: 0.95,
         lambda: 0.95,
-        actor_lr: 3e-4,
-        critic_lr: 3e-4,
         offline_critic_weight: 0.25,
         bc_weight: 0.10,
         objectives: omni_objectives_for_env(&params.env_name),
@@ -210,7 +215,7 @@ pub fn train_all_three(
         amp: params.amp,
         seed: params.seed ^ 0x524C_0001,
         device: params.device,
-        ..OmniRlTrainConfig::default()
+        ..OmniRlTrainConfig::sota()
     };
     let t_rl = Instant::now();
     let mut rl_trainer = OmniRlTrainer::new(

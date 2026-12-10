@@ -21,9 +21,14 @@ mod temporal;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use folo_data::world::{ActionSpace, EnvConfig, Environment, ResizeMode, create_env, resize_frame};
+use folo_core::rng::Rng;
+use folo_data::world::{Action, ActionSpace, EnvConfig, Environment, ResizeMode, create_env, resize_frame};
 use folo_gpu::GpuContext;
-use folo_omni::OmniRolloutState;
+use folo_nn::Module;
+use folo_omni::{
+    OmniActorCritic, OmniActorCriticConfig, OmniActorCriticMeta, OmniRolloutState,
+    load_omni_actor_critic_from_bytes,
+};
 use folo_world::{OdeSolver, WorldActionConfig};
 
 use self::engine::{CachedOmniPlanner, OmniEngine};
@@ -34,7 +39,7 @@ use crate::world::{WorldPrecision, WorldStepOptions, rgb_image_to_rgba};
 
 pub use options::{
     MAX_OMNI_SNAPSHOTS_CAP, OmniDetectOutput, OmniInfo, OmniLoadOptions, OmniPlanAndStepOutput,
-    OmniPlanOptions, OmniResetOutput, OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
+    OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
     OmniTemporalOutput,
 };
 
@@ -60,6 +65,8 @@ struct OmniSnapshot {
 
 struct OmniInner {
     engine: OmniEngine,
+    policy: Option<OmniActorCritic>,
+    policy_action_space: Option<ActionSpace>,
     planner: Option<CachedOmniPlanner>,
     planner_reset_epoch: u64,
     gpu_temporal: Option<GpuTemporalState>,
@@ -110,6 +117,8 @@ impl OmniRuntime {
         Self {
             inner: RefCell::new(OmniInner {
                 engine,
+                policy: None,
+                policy_action_space: None,
                 planner: None,
                 planner_reset_epoch: 0,
                 gpu_temporal: None,
@@ -153,6 +162,19 @@ impl OmniRuntime {
         self.inner.borrow().generation
     }
 
+    /// Active action space used for policy sampling, planning, and diagnostics.
+    ///
+    /// When the omni checkpoint omits a named `action_space` metadata entry, an attached policy's
+    /// validated [`ActionSpace`] (including exact continuous `[low, high]` bounds) takes precedence
+    /// over the synthetic default bounds so actions are never silently rescaled to `[-1, 1]`.
+    fn effective_action_space<'a>(&'a self, inner: &'a OmniInner) -> &'a ActionSpace {
+        if self.has_named_action_space {
+            &self.action_space
+        } else {
+            inner.policy_action_space.as_ref().unwrap_or(&self.action_space)
+        }
+    }
+
     /// Model architecture, capabilities, action space, backend, precision, and runtime diagnostics.
     pub fn info(&self) -> OmniInfo {
         let inner = self.inner.borrow();
@@ -179,7 +201,7 @@ impl OmniRuntime {
             latent_space: cfg.latent_space,
             object_prior: cfg.object_prior,
             predictive_fusion: cfg.predictive_fusion,
-            action_space: self.action_space.clone(),
+            action_space: self.effective_action_space(&inner).clone(),
             params: self.params,
             simd128: folo_core::cpu::gemm::uses_simd128(),
             threads: if cfg!(target_arch = "wasm32") {
@@ -216,6 +238,114 @@ impl OmniRuntime {
         }
     }
 
+    /// Load a v1 (`LegacyPool + V-critic`) or v2 (`GeoSpatial + SimNorm + Q-critic`)
+    /// `folo.task = "omni-rl"` [`OmniActorCritic`] policy from `.folo` bytes and attach it to this
+    /// runtime (for both direct [`Self::select_policy_action`] inference and TD-MPC2 Policy-Guided
+    /// [`Self::plan`] / [`Self::plan_and_step`]).
+    pub fn load_policy_from_bytes(&self, bytes: &[u8]) -> Result<OmniActorCriticMeta, String> {
+        let mut inner = self.inner.borrow_mut();
+        let dev = inner.engine.device();
+        let (ac, meta) = load_omni_actor_critic_from_bytes(bytes.to_vec(), dev).map_err(err)?;
+        let mcfg = inner.engine.omni_config();
+        let expected_dim = OmniActorCriticConfig::feature_dim_for_model_mode(mcfg, meta.config.feature_mode);
+        if meta.config.feature_dim != expected_dim {
+            return Err(format!(
+                "load_policy_from_bytes: policy feature_dim ({}) != model feature_dim ({expected_dim}) for feature_mode {:?}",
+                meta.config.feature_dim, meta.config.feature_mode
+            ));
+        }
+        if meta.config.action != mcfg.action {
+            return Err(format!(
+                "load_policy_from_bytes: policy action ({:?}) != model action ({:?})",
+                meta.config.action, mcfg.action
+            ));
+        }
+        let policy_act_cfg = WorldActionConfig::from_action_space(&meta.action_space).map_err(err)?;
+        if policy_act_cfg != mcfg.action {
+            return Err(format!(
+                "load_policy_from_bytes: policy action space {:?} does not match model action {:?}",
+                meta.action_space, mcfg.action
+            ));
+        }
+        if self.has_named_action_space {
+            if meta.action_space != self.action_space {
+                return Err(format!(
+                    "load_policy_from_bytes: policy action space {:?} != model action space {:?}",
+                    meta.action_space, self.action_space
+                ));
+            }
+        } else if let Some(ref env) = inner.shadow_env {
+            let env_space = env.action_space();
+            if meta.action_space != env_space {
+                return Err(format!(
+                    "load_policy_from_bytes: policy action space {:?} != active shadow environment `{}` action space {env_space:?}",
+                    meta.action_space,
+                    env.name()
+                ));
+            }
+        }
+        ac.eval();
+        let new_policy_space = (!self.has_named_action_space).then(|| meta.action_space.clone());
+        let space_changed = !self.has_named_action_space && inner.policy_action_space != new_policy_space;
+        if !space_changed && let Some(p) = inner.planner.as_mut() {
+            let ac_clone = ac.clone_weights().map_err(err)?;
+            p.set_actor_critic(Some(ac_clone)).map_err(err)?;
+            p.reset_warm_start();
+        }
+        if space_changed {
+            inner.planner = None;
+        }
+        inner.policy = Some(ac);
+        inner.policy_action_space = new_policy_space;
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
+        Ok(meta)
+    }
+
+    /// Detach any currently loaded [`OmniActorCritic`] policy from this runtime and cached planner.
+    pub fn clear_policy(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.policy = None;
+        let space_changed = !self.has_named_action_space && inner.policy_action_space.take().is_some();
+        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
+        if space_changed {
+            inner.planner = None;
+        } else if let Some(p) = inner.planner.as_mut() {
+            let _ = p.set_actor_critic(None);
+            p.reset_warm_start();
+        }
+    }
+
+    /// Whether an [`OmniActorCritic`] policy is currently loaded on this runtime.
+    pub fn has_policy(&self) -> bool {
+        self.inner.borrow().policy.is_some()
+    }
+
+    /// Select an action directly from the attached [`OmniActorCritic`] policy (supporting both v1
+    /// `LegacyPool` and v2 `GeoSpatial + SimNorm + Q-Critic` policies) using the current rollout state.
+    pub fn select_policy_action(&self, greedy: bool, seed: u64) -> Result<Action, String> {
+        #[cfg(target_arch = "wasm32")]
+        if self.gpu.is_some() {
+            return Err(
+                "select_policy_action: synchronous policy readback is unsupported on wasm32 WebGPU; load with { backend: \"cpu\" }"
+                    .into(),
+            );
+        }
+        let inner = self.inner.borrow();
+        let ac = inner
+            .policy
+            .as_ref()
+            .ok_or_else(|| "select_policy_action: no omni-rl policy is loaded".to_string())?;
+        let mut rng = Rng::seed(seed);
+        ac.select_action(
+            inner.engine.omni_model(),
+            inner.engine.rollout_state(),
+            self.effective_action_space(&inner),
+            greedy,
+            &mut rng,
+        )
+        .map_err(err)
+    }
+
     /// Reset BOTH rollout and temporal engines from a built-in pure-Rust environment (`"arena"`,
     /// `"breakout"`, or `"drive"`), retaining a shadow [`Environment`] for Real vs Model split-screen.
     ///
@@ -249,6 +379,13 @@ impl OmniRuntime {
             if env_act != model_action {
                 return Err(format!(
                     "reset_env: environment `{env_name}` action config {env_act:?} does not match model {model_action:?}"
+                ));
+            }
+            if let Some(ref policy_space) = self.inner.borrow().policy_action_space
+                && env_space != *policy_space
+            {
+                return Err(format!(
+                    "reset_env: environment `{env_name}` action space {env_space:?} does not match loaded policy action space {policy_space:?}"
                 ));
             }
         }
@@ -411,6 +548,18 @@ impl OmniRuntime {
         let mut inner = self.inner.borrow_mut();
         let (state, shadow_env, shadow_env_id) = {
             let snap = inner.snapshots.get(&id).ok_or_else(|| format!("unknown snapshot handle {id}"))?;
+            if !self.has_named_action_space
+                && let (Some(env), Some(policy_space)) =
+                    (snap.shadow_env.as_ref(), inner.policy_action_space.as_ref())
+            {
+                let env_space = env.action_space();
+                if env_space != *policy_space {
+                    let env_name = snap.shadow_env_id.as_deref().unwrap_or(env.name());
+                    return Err(format!(
+                        "restore_snapshot: snapshot shadow environment `{env_name}` action space {env_space:?} does not match loaded policy action space {policy_space:?}"
+                    ));
+                }
+            }
             (
                 snap.rollout_state.clone(),
                 snap.shadow_env.as_ref().map(|e| e.clone_box()),

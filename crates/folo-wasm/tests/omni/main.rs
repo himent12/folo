@@ -6,6 +6,8 @@
 //! eviction, `detect_next_rgba` streaming temporal detection (`use_predictive_fusion: true/false`),
 //! and `plan_and_step` with `OmniPlanObjective::{NeuralReward, Approach, Avoid, AlignAxis, KeepVisible}`.
 
+mod policy;
+
 use std::sync::OnceLock;
 
 use folo_api::{OmniAxis, OmniPlanObjective};
@@ -32,11 +34,11 @@ use folo_world::{
     write_world_vae_to_bytes,
 };
 
-fn class_names() -> Vec<String> {
+pub(crate) fn class_names() -> Vec<String> {
     vec!["player".into(), "goal".into(), "hazard".into()]
 }
 
-fn perturb_omni_zero_inits(model: &FoloOmniModel, seed: u64) {
+pub(crate) fn perturb_omni_zero_inits(model: &FoloOmniModel, seed: u64) {
     let mut rng = Rng::seed(seed);
     let _g = no_grad();
     for (name, p) in model.named_parameters() {
@@ -53,7 +55,7 @@ fn perturb_omni_zero_inits(model: &FoloOmniModel, seed: u64) {
     }
 }
 
-fn arena_omni_bytes() -> Vec<u8> {
+pub(crate) fn arena_omni_bytes() -> Vec<u8> {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES
         .get_or_init(|| {
@@ -118,7 +120,7 @@ fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
     .clone()
 }
 
-fn detector_only_bytes() -> Vec<u8> {
+pub(crate) fn detector_only_bytes() -> Vec<u8> {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES
         .get_or_init(|| {
@@ -132,7 +134,7 @@ fn detector_only_bytes() -> Vec<u8> {
         .clone()
 }
 
-fn pattern_rgba(w: u32, h: u32, offset: u32) -> Vec<u8> {
+pub(crate) fn pattern_rgba(w: u32, h: u32, offset: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {

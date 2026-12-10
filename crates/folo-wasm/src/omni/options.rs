@@ -2,7 +2,7 @@
 
 use folo_api::{OmniAxis, OmniPlanObjective, ScoredBox};
 use folo_data::world::ActionSpace;
-use folo_omni::OmniPlannerConfig;
+use folo_omni::{OmniActorCriticMeta, OmniPlannerConfig, OmniRlFeatureMode};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, SampleConfig};
@@ -442,6 +442,18 @@ pub struct OmniPlanOptions {
     pub iou: Option<f32>,
     /// Maximum imagined detections kept per branch/step (`>= 1`, default `300`).
     pub max_det: Option<usize>,
+    /// Multiplier applied to optional terminal `OmniActorCritic` bootstrapping (`>= 0`, default `1.0`).
+    pub value_weight: Option<f32>,
+    /// Fraction of `cem`/`mppi` trajectories seeded by an attached `OmniActorCritic` policy (`[0, 1]`).
+    pub policy_prior_fraction: Option<f32>,
+    /// Prior log-probability bonus weight (`w * log_pi(a|s)`) for policy-guided `beam` ranking (`>= 0`).
+    pub policy_prior_weight: Option<f32>,
+    /// Reuse `FuturePyramid` directly as the next step's Vision->World prior (`h >= 1`), skipping
+    /// encoder+neck re-encoding during multi-step imagination.
+    pub fast_future_prior: Option<bool>,
+    /// Extract Actor and terminal Critic RL features directly from `FuturePyramid` (`h >= 1`) when
+    /// an `OmniActorCritic` policy is attached.
+    pub fast_future_rl_features: Option<bool>,
 }
 
 impl OmniPlanOptions {
@@ -485,9 +497,24 @@ impl OmniPlanOptions {
         let nms = resolve_simple_nms(self.conf, self.iou, self.max_det)?;
         let objectives =
             self.objectives.clone().unwrap_or_else(|| vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]);
-        let cfg = OmniPlannerConfig::new(planner, objectives)
+        let mut cfg = OmniPlannerConfig::new(planner, objectives)
             .with_nms(nms)
             .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
+        if let Some(vw) = self.value_weight {
+            cfg = cfg.with_value_weight(vw);
+        }
+        if let Some(frac) = self.policy_prior_fraction {
+            cfg = cfg.with_policy_prior_fraction(frac);
+        }
+        if let Some(pw) = self.policy_prior_weight {
+            cfg = cfg.with_policy_prior_weight(pw);
+        }
+        if let Some(ffp) = self.fast_future_prior {
+            cfg = cfg.with_fast_future_prior(ffp);
+        }
+        if let Some(ffrl) = self.fast_future_rl_features {
+            cfg = cfg.with_fast_future_rl_features(ffrl);
+        }
         cfg.validate(action_space, class_names, num_classes).map_err(|e| e.to_string())?;
         Ok((cfg, sample_cfg))
     }
@@ -514,6 +541,52 @@ pub struct OmniPlanAndStepOutput {
     pub plan: WorldPlanResult,
     /// Autoregressive omni step produced by executing `plan.action`.
     pub step: OmniStepOutput,
+}
+
+/// Summary metadata returned by `FoloOmni.loadPolicyFromBytes` (JS: `FoloOmniPolicyInfo`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmniPolicyInfo {
+    /// Always `"folo-omni-rl"`.
+    pub family: String,
+    /// Schema revision (`1` for legacy `LegacyPool` + `V`-critic, `2` for `GeoSpatial` / `SimNorm` / `Q`-critic).
+    pub spec: u32,
+    /// RL perception feature pooling layout (`"legacy_pool"` or `"geo_spatial"`).
+    pub feature_mode: OmniRlFeatureMode,
+    /// Input feature dimension expected by the Actor and Critic MLPs.
+    pub feature_dim: usize,
+    /// MLP hidden width.
+    pub hidden_dim: usize,
+    /// Number of hidden MLP layers.
+    pub num_layers: usize,
+    /// Number of distributional critics in the ensemble.
+    pub num_critics: usize,
+    /// TD-MPC2 SimNorm simplex group count (`0` when disabled).
+    pub simnorm_groups: usize,
+    /// Whether the policy uses action-value `Q(s, a)` critics (`true`) or state-value `V(s)` critics (`false`).
+    pub use_q_critic: bool,
+    /// Number of `SymlogTwoHot` distributional bins (e.g. `65` for SOTA v2, `255` for legacy v1).
+    pub twohot_bins: usize,
+    /// Action space accepted by the policy.
+    pub action_space: ActionSpace,
+}
+
+impl From<&OmniActorCriticMeta> for OmniPolicyInfo {
+    fn from(meta: &OmniActorCriticMeta) -> Self {
+        Self {
+            family: meta.family.clone(),
+            spec: meta.spec,
+            feature_mode: meta.config.feature_mode,
+            feature_dim: meta.config.feature_dim,
+            hidden_dim: meta.config.hidden_dim,
+            num_layers: meta.config.num_layers,
+            num_critics: meta.config.num_critics,
+            simnorm_groups: meta.config.simnorm_groups,
+            use_q_critic: meta.config.use_q_critic,
+            twohot_bins: meta.config.twohot.num_bins,
+            action_space: meta.action_space.clone(),
+        }
+    }
 }
 
 pub(crate) fn resolve_simple_nms(

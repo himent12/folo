@@ -195,12 +195,14 @@ pub fn run_closed_loop_showdown(
         },
     );
 
-    // 2. Omni Policy-Guided MPC (`OmniPlanner` + `OmniActorCritic`)
+    // 2. Omni Policy-Guided MPC (`OmniPlanner` + SOTA GeoSpatial/Q-Critic `OmniActorCritic` + Fast FuturePyramid Reuse)
     let pg_cfg = OmniPlannerConfig::new(planner_cfg.clone(), objectives.clone())
         .with_nms(nms.clone())
         .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
         .with_policy_prior_fraction(0.25)
-        .with_policy_prior_weight(0.15);
+        .with_policy_prior_weight(0.15)
+        .with_fast_future_prior(true)
+        .with_fast_future_rl_features(true);
     let mut pg_planner = OmniPlanner::new(
         omni_model.clone_weights().expect("clone omni for policy-guided mpc"),
         det_sample,
@@ -235,10 +237,11 @@ pub fn run_closed_loop_showdown(
         },
     );
 
-    // 3. Omni Object-Aware MPC (`OmniPlanner` without policy prior)
+    // 3. Omni Object-Aware MPC (`OmniPlanner` without policy prior, with Fast FuturePyramid Reuse)
     let ocfg = OmniPlannerConfig::new(planner_cfg.clone(), objectives)
         .with_nms(nms)
-        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
+        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
+        .with_fast_future_prior(true);
     let mut omni_planner = OmniPlanner::new(
         omni_model.clone_weights().expect("clone omni"),
         det_sample,

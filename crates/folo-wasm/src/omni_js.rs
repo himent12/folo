@@ -13,9 +13,10 @@ use crate::js_util::{
     validate_world_plan_option_ranges, validate_world_step_option_ranges,
 };
 use crate::omni::{
-    MAX_OMNI_SNAPSHOTS_CAP, OmniLoadOptions, OmniPlanOptions, OmniResetOutput, OmniRuntime, OmniStepOptions,
-    OmniStepOutput, OmniTemporalOptions,
+    MAX_OMNI_SNAPSHOTS_CAP, OmniLoadOptions, OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime,
+    OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
 };
+use crate::world::WorldActionValue;
 use crate::world_js::{copy_exact_rgba, parse_world_action};
 
 /// Unified FOLO-Omni Vision + World model (`folo-omni-*`) loaded from `.folo` (`folo.task = "omni"`)
@@ -196,6 +197,53 @@ impl FoloOmni {
     #[wasm_bindgen(js_name = resetPlanner)]
     pub fn reset_planner(&self) {
         self.inner.reset_planner();
+    }
+
+    /// Load a v1 (`LegacyPool + V-critic`) or v2 (`GeoSpatial + SimNorm + Q-critic`)
+    /// `folo.task = "omni-rl"` policy from `.folo` bytes (`Uint8Array` or `ArrayBuffer`) and attach
+    /// it to this runtime for `selectPolicyAction` and policy-guided `planAndStep`.
+    /// Returns `FoloOmniPolicyInfo`. (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(js_name = loadPolicyFromBytes, skip_typescript)]
+    pub fn load_policy_from_bytes(&self, bytes: JsValue) -> Result<JsValue, JsValue> {
+        let bytes = bytes_of(&bytes, "loadPolicyFromBytes")?;
+        let meta = self.inner.load_policy_from_bytes(&bytes).map_err(js_err)?;
+        to_js(&OmniPolicyInfo::from(&meta))
+    }
+
+    /// Detach any currently loaded `omni-rl` policy from this runtime and cached planner.
+    /// (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(js_name = clearPolicy, skip_typescript)]
+    pub fn clear_policy(&self) {
+        self.inner.clear_policy();
+    }
+
+    /// Whether an `omni-rl` policy is currently attached to this runtime.
+    /// (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(js_name = hasPolicy, skip_typescript)]
+    pub fn has_policy(&self) -> bool {
+        self.inner.has_policy()
+    }
+
+    /// Select an action directly from the attached `omni-rl` policy using the current rollout state,
+    /// returning a `WorldActionValue` (`number` for discrete, `number[]` for continuous).
+    /// `deterministic` defaults to `true` (greedy argmax / mean); pass `false` to sample stochastically
+    /// with optional `seed` (defaults to load-time `seed`). (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(js_name = selectPolicyAction, skip_typescript)]
+    pub fn select_policy_action(
+        &self,
+        deterministic: Option<JsValue>,
+        seed: Option<JsValue>,
+    ) -> Result<JsValue, JsValue> {
+        let greedy = match deterministic.as_ref().filter(|v| !v.is_undefined() && !v.is_null()) {
+            Some(v) => {
+                v.as_bool().ok_or_else(|| js_err("selectPolicyAction: deterministic must be a boolean"))?
+            }
+            None => true,
+        };
+        let seed = parse_optional_seed(seed.as_ref(), "selectPolicyAction")?
+            .unwrap_or_else(|| self.inner.default_seed());
+        let action = self.inner.select_policy_action(greedy, seed).map_err(js_err)?;
+        to_js(&WorldActionValue::from(&action))
     }
 
     /// Update the active default ODE sampling configuration (`solver`, `denoiseSteps`, `cfgScale`).

@@ -47,7 +47,7 @@ impl OmniRuntime {
             );
         }
 
-        let (plan_gen, reset_epoch, state, plan_cfg, mut planner) = {
+        let (plan_gen, reset_epoch, state, action_space, plan_cfg, mut planner) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(eg) = expected_gen
                 && inner.generation != eg
@@ -60,9 +60,10 @@ impl OmniRuntime {
                         .into(),
                 );
             }
+            let action_space = self.effective_action_space(&inner).clone();
             let omni_cfg = inner.engine.omni_config();
             let (plan_cfg, sample_cfg) = opts.resolve(
-                &self.action_space,
+                &action_space,
                 inner.engine.sample_config(),
                 self.default_seed,
                 &omni_cfg.class_names,
@@ -70,7 +71,7 @@ impl OmniRuntime {
             )?;
             let want_batch = OmniPlanner::<SharedOmniModel<FoloOmniModel>>::recommended_batch_size(
                 &plan_cfg.planner,
-                &self.action_space,
+                &action_space,
             )
             .map_err(err)?;
 
@@ -89,17 +90,21 @@ impl OmniRuntime {
                     }
                     p
                 }
-                _ => inner
-                    .engine
-                    .new_planner(sample_cfg, self.action_space.clone(), plan_cfg.clone())
-                    .map_err(err)?,
+                _ => {
+                    let ac_clone =
+                        inner.policy.as_ref().map(|ac| ac.clone_weights()).transpose().map_err(err)?;
+                    inner
+                        .engine
+                        .new_planner(sample_cfg, action_space.clone(), plan_cfg.clone(), ac_clone)
+                        .map_err(err)?
+                }
             };
 
             let state = inner.engine.fork_rollout_state();
             let plan_gen = inner.generation;
             let reset_epoch = inner.planner_reset_epoch;
             inner.in_flight_gen = Some(plan_gen);
-            (plan_gen, reset_epoch, state, plan_cfg, planner)
+            (plan_gen, reset_epoch, state, action_space, plan_cfg, planner)
         };
         let txn = OmniTxnGuard::new(&self.inner, plan_gen);
 
@@ -125,7 +130,7 @@ impl OmniRuntime {
         };
         drop(txn);
 
-        Ok(WorldPlanResult::from_plan_result(plan_cfg.planner.kind, result, &self.action_space, ms(t0)))
+        Ok(WorldPlanResult::from_plan_result(plan_cfg.planner.kind, result, &action_space, ms(t0)))
     }
 
     pub(crate) async fn plan_and_step_at(
@@ -147,5 +152,81 @@ impl OmniRuntime {
         let action = plan.best_action();
         let step = self.step_action_at(action, step_opts, Some(entry_gen)).await?;
         Ok(OmniPlanAndStepOutput { plan, step })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_data::world::{Action, ActionSpace};
+    use folo_omni::{
+        FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig, OmniRlFeatureMode, OmniScale,
+        OmniWeightsMeta, write_omni_actor_critic_to_bytes, write_omni_weights_to_bytes,
+    };
+    use folo_world::{OdeSolver, WorldActionConfig};
+
+    use crate::detector::BackendChoice;
+    use crate::omni::{OmniLoadOptions, OmniPlanOptions, OmniRuntime};
+    use crate::world::WorldPlanStrategy;
+
+    #[test]
+    fn wasm_omni_runtime_loads_v2_geospatial_simnorm_q_critic_policy_and_plans() {
+        let space = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] };
+        let mcfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_class_names(vec!["player".into(), "star".into(), "hazard".into()])
+        .with_reward_done(true)
+        .with_object_prior(true);
+        let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(3101)).unwrap();
+        let meta = OmniWeightsMeta::new(mcfg.clone(), OdeSolver::Euler, 1, Some(space.clone())).unwrap();
+        let model_bytes = write_omni_weights_to_bytes(&model, &meta, None).unwrap();
+
+        let ac_cfg = OmniActorCriticConfig::sota_for_model(&mcfg).with_hidden_dim(32).with_num_layers(2);
+        assert_eq!(ac_cfg.feature_mode, OmniRlFeatureMode::GeoSpatial);
+        assert_eq!(ac_cfg.simnorm_groups, 8);
+        assert!(ac_cfg.use_q_critic);
+        assert_eq!(ac_cfg.twohot.num_bins, 65);
+        let ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(3102)).unwrap();
+        let policy_bytes = write_omni_actor_critic_to_bytes(&ac, &space, None).unwrap();
+
+        let rt = pollster::block_on(OmniRuntime::load_from_bytes(
+            &model_bytes,
+            OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() },
+        ))
+        .unwrap();
+        assert!(!rt.has_policy());
+        let pmeta = rt.load_policy_from_bytes(&policy_bytes).unwrap();
+        assert!(rt.has_policy());
+        assert_eq!(pmeta.config.feature_mode, OmniRlFeatureMode::GeoSpatial);
+        assert_eq!(pmeta.config.simnorm_groups, 8);
+        assert!(pmeta.config.use_q_critic);
+        assert_eq!(pmeta.config.twohot.num_bins, 65);
+
+        let rgba = vec![128u8; 32 * 32 * 4];
+        rt.reset_rgba(&rgba, 32, 32, 7).unwrap();
+        let act = rt.select_policy_action(true, 9).unwrap();
+        assert!(matches!(act, Action::Discrete(i) if i < 4));
+
+        let plan_res = pollster::block_on(rt.plan(OmniPlanOptions {
+            strategy: Some(WorldPlanStrategy::Cem),
+            horizon: Some(2),
+            branches: Some(4),
+            iterations: Some(1),
+            elites: Some(2),
+            policy_prior_fraction: Some(0.5),
+            fast_future_prior: Some(true),
+            fast_future_rl_features: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(matches!(plan_res.best_action(), Action::Discrete(i) if i < 4));
+
+        rt.clear_policy();
+        assert!(!rt.has_policy());
     }
 }

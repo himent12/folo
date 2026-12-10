@@ -11,7 +11,7 @@
 //!
 //! Run on GPU:
 //! ```sh
-//! cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both
+//! cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both --tensor-cores
 //! ```
 
 mod entries;
@@ -56,6 +56,7 @@ struct CliArgs {
     batch_size: usize,
     lr: f64,
     amp: bool,
+    tensor_cores: bool,
     seed: u64,
     work_dir: Option<PathBuf>,
     json_out: Option<PathBuf>,
@@ -82,6 +83,7 @@ impl Default for CliArgs {
             batch_size: 32,
             lr: 1.0e-3,
             amp: false,
+            tensor_cores: false,
             seed: 42,
             work_dir: None,
             json_out: None,
@@ -174,6 +176,8 @@ fn parse_args() -> CliArgs {
             }
             "--amp" => cfg.amp = true,
             "--no-amp" => cfg.amp = false,
+            "--tensor-cores" => cfg.tensor_cores = true,
+            "--no-tensor-cores" => cfg.tensor_cores = false,
             "--seed" if i + 1 < args.len() => {
                 i += 1;
                 cfg.seed = args[i].parse().expect("valid seed");
@@ -207,8 +211,8 @@ fn parse_args() -> CliArgs {
                 eprintln!(
                     "Usage: omni-arena [--device gpu|cpu] [--env arena|breakout|both] [--scale folo-omni-n] \
                      [--size 64] [--train-episodes N] [--episode-steps N] [--test-episodes N] [--horizon 16] \
-                     [--mpc-episodes 16] [--mpc-steps 48] [--epochs N] [--rl-iters 50] [--batch-size 32] [--lr 1e-3] \
-                     [--amp|--no-amp] [--seed 42] [--json-out PATH] [--fast-smoke]"
+                     [--mpc-episodes 16] [--mpc-steps 48] [--epochs N] [--rl-iters 200] [--batch-size 32] [--lr 1e-3] \
+                     [--amp|--no-amp] [--tensor-cores|--no-tensor-cores] [--seed 42] [--json-out PATH] [--fast-smoke]"
                 );
                 std::process::exit(2);
             }
@@ -421,8 +425,8 @@ fn run_for_env(args: &CliArgs, env_name: &str, device: Device, scratch_root: &Pa
     let n_val_yolo = export_world_split_to_yolo(&world_dir, "val", &yolo_dir, 1).expect("export val");
     println!("   exported exact YOLO frames: train={n_train_yolo}, val={n_val_yolo}");
 
-    // 2. Train all 3 matched Nano models + DreamerV3/TD-MPC2 OmniActorCritic on the EXACT SAME training data.
-    let rl_iters = args.rl_iters.unwrap_or(if device.is_cpu() { 8 } else { 50 });
+    // 2. Train all 3 matched Nano models + SOTA GeoSpatial/SimNorm/Q-Critic OmniActorCritic on the EXACT SAME training data.
+    let rl_iters = args.rl_iters.unwrap_or(if device.is_cpu() { 8 } else { 200 });
     let train_params = ShowdownTrainParams {
         env_name: env_name.into(),
         scale: args.scale,
@@ -604,9 +608,19 @@ fn main() {
     let device = if args.device == "cpu" {
         Device::Cpu
     } else {
+        if args.tensor_cores || args.amp {
+            let ok = folo_gpu::request_tensor_cores();
+            println!("Requested tensor cores (coop_f16): accepted={ok}");
+        }
         let ctx = folo_gpu::GpuContext::shared().expect("GPU context required for --device gpu");
         let sum = ctx.summary();
-        println!("GPU Adapter: {} ({}, shader_f16={})", sum.name, sum.backend, ctx.caps().shader_f16);
+        println!(
+            "GPU Adapter: {} ({}, shader_f16={}, tensor_cores={})",
+            sum.name,
+            sum.backend,
+            ctx.caps().shader_f16,
+            ctx.tensor_cores()
+        );
         folo_gpu::init().expect("init GPU")
     };
 

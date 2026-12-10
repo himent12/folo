@@ -331,19 +331,32 @@ const tempOut = await omni.detectNext(imageData, undefined, undefined, 1, {
   usePredictiveFusion: true,
 });
 
-// 5. Object-Aware MPC planning (requires `{ backend: "cpu" }` on wasm32; inspect `omni.info().supportsPlanning`):
+// 5. Optional v1/v2 OmniActorCritic policy (`folo.task = "omni-rl"`) + Policy-Guided Object-Aware MPC
+//    (requires `{ backend: "cpu" }` on wasm32; inspect `omni.info().supportsPlanning`):
 if (info.supportsPlanning) {
+  const policyInfo = omni.loadPolicyFromBytes(policyBytes); // v1 LegacyPool or v2 GeoSpatial + SimNorm + Q-Critic
+  if (omni.hasPolicy()) {
+    const greedyAction = omni.selectPolicyAction(true);     // direct policy inference (WorldActionValue)
+    void greedyAction;
+  }
   const { plan, step } = await omni.planAndStep({
     strategy: "beam",
     horizon: 3,
     beamWidth: 2,
+    valueWeight: 1.0,
+    policyPriorFraction: 0.25,
+    policyPriorWeight: 0.15,
+    fastFuturePrior: true,
+    fastFutureRlFeatures: true,
     objectives: [
       { kind: "neural_reward", weight: 1.0 },
       { kind: "approach", actorClass: "player", targetClass: "goal", weight: 1.5 },
       { kind: "avoid", actorClass: "player", hazardClass: "hazard", minDistNorm: 0.2, penalty: 2.0 },
     ],
   });
+  omni.clearPolicy();
   omni.resetPlanner();
+  void policyInfo;
 }
 
 omni.free();                                           // releases wasm memory and WebGPU buffers
@@ -403,7 +416,8 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 - `omni.planAndStep(options?) → Promise<FoloOmniPlanAndStepResult>`: runs Object-Aware MPC planning (`OmniPlanner`, also
   callable as `OmniRuntime::plan` / `OmniRuntime::plan_and_step` in Rust) from the current rollout state and immediately
   executes the selected action via `step`. Accepts `FoloOmniPlanOptions` (extending `WorldPlanOptions` with `objectives`,
-  `conf`, `iou`, `maxDet`). Each objective in `objectives` (`FoloOmniPlanObjective`, accepting camelCase or snake_case
+  `conf`, `iou`, `maxDet`, `valueWeight`, `policyPriorFraction`, `policyPriorWeight`, `fastFuturePrior`, and
+  `fastFutureRlFeatures`). Each objective in `objectives` (`FoloOmniPlanObjective`, accepting camelCase or snake_case
   field spellings) is one of:
   - `{ kind: "neural_reward" | "neuralReward", weight? }`
   - `{ kind: "approach", actorClass, targetClass, weight? }` (or `actor_class`, `target_class`)
@@ -415,6 +429,17 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
   requires `{ backend: "cpu" }` because browser WebGPU does not allow synchronous batched head readback inside the
   planner loop — inspect `omni.info().supportsPlanning` at runtime (`true` on CPU and native GPU, `false` on `wasm32`
   WebGPU) and load with `{ backend: "cpu" }` when in-browser planning is needed.
+- `omni.loadPolicyFromBytes(bytes) → FoloOmniPolicyInfo`: loads a v1 (`LegacyPool + V-critic`) or v2
+  (`GeoSpatial + SimNorm + Q-critic`) `folo.task = "omni-rl"` policy from a `Uint8Array` or `ArrayBuffer`, validates
+  feature dimension and action space compatibility without clobbering any previously loaded policy on error, attaches
+  the policy to this runtime and any cached planner, and returns
+  `{ family, spec, featureMode, featureDim, hiddenDim, numLayers, numCritics, simnormGroups, useQCritic, twohotBins, actionSpace }`.
+- `omni.clearPolicy() → void`: detaches any currently loaded `omni-rl` policy from this runtime and cached planner.
+- `omni.hasPolicy() → boolean`: returns `true` when an `omni-rl` policy is currently attached.
+- `omni.selectPolicyAction(deterministic?, seed?) → WorldActionValue`: selects an action directly from the attached
+  `omni-rl` policy using the current rollout state (`deterministic` defaults to `true`; pass `false` to sample
+  stochastically with optional `seed`, defaulting to the load-time seed). Returns a discrete index (`number`) or
+  continuous vector (`number[]`) passable directly to `omni.step(...)`. On `wasm32`, requires `{ backend: "cpu" }`.
 - `omni.resetPlanner() → void`: clears any cached MPC warm-start distribution (also cleared automatically by `resetEnv`,
   `resetRgba`, and `restore`).
 - `omni.fork() → number`: takes an O(1) snapshot of the rollout state (and active shadow environment), returning a
@@ -438,7 +463,8 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 `WorldPlanStrategy`, `WorldNoiseMode`, `WorldActionValue`, `WorldPlanOptions`, `WorldPlanResult`,
 `WorldPlanAndStepJsResult`, `FoloOmni`, `FoloOmniLoadOptions`, `FoloOmniInfo`, `FoloOmniDetectResult`,
 `FoloOmniResetResult`, `FoloOmniStepOptions`, `FoloOmniStepResult`, `FoloOmniTemporalOptions`,
-`FoloOmniTemporalResult`, `FoloOmniPlanObjective`, `FoloOmniPlanOptions`, `FoloOmniPlanAndStepResult`).
+`FoloOmniTemporalResult`, `FoloOmniPlanObjective`, `FoloOmniPlanOptions`, `FoloOmniPlanAndStepResult`,
+`FoloOmniRlFeatureMode`, `FoloOmniPolicyInfo`).
 wasm-bindgen's class declaration uses `Symbol.dispose`, so a strict type check of
 it needs the `esnext.disposable` lib (or `skipLibCheck`, as Studio has). `crates/folo-wasm/demo/api-check.ts`
 exercises the documented calls; CI runs `tsc -p crates/folo-wasm/demo/tsconfig.json` on it.

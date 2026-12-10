@@ -80,6 +80,26 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
     {
         return Err(invalid_config(format!("--motion-flow-weight must be finite and >= 0, got {w}")));
     }
+    if let Some(w) = args.laplacian_flow_weight
+        && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(w))
+    {
+        return Err(invalid_config(format!("--laplacian-flow-weight must be finite and >= 0, got {w}")));
+    }
+    if let Some(w) = args.flow_straightness_weight
+        && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(w))
+    {
+        return Err(invalid_config(format!("--flow-straightness-weight must be finite and >= 0, got {w}")));
+    }
+    if let Some(s) = args.prior_grad_scale
+        && !bounds::UNIT_INTERVAL.contains_f64(f64::from(s))
+    {
+        return Err(invalid_config(format!("--prior-grad-scale must be finite in 0..=1, got {s}")));
+    }
+    if let Some(p) = args.small_entity_knockout_prob
+        && !bounds::UNIT_INTERVAL.contains_f64(f64::from(p))
+    {
+        return Err(invalid_config(format!("--small-entity-knockout-prob must be finite in 0..=1, got {p}")));
+    }
     if let Some(w) = args.jepa_cosine_weight
         && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(w))
     {
@@ -162,6 +182,14 @@ pub(super) fn is_sota_objective(obj: &OmniObjectiveConfig) -> bool {
             && obj.context_corrupt_prob > 0.0)
 }
 
+pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool {
+    is_sota_objective(obj)
+        && (obj.laplacian_flow_weight > 0.0
+            || obj.flow_straightness_weight > 0.0
+            || obj.prior_grad_scale < 1.0
+            || obj.small_entity_knockout_prob > 0.0)
+}
+
 pub(super) fn build_fresh_train_config(
     args: &OmniTrainArgs,
     mode: OmniTrainMode,
@@ -169,9 +197,27 @@ pub(super) fn build_fresh_train_config(
 ) -> OmniTrainConfig {
     let epochs = args.epochs.unwrap_or(if args.steps.is_some() { 1 } else { DEFAULT_EPOCHS });
     let val_every = if args.no_val || args.steps.is_some() { 0 } else { args.val_every };
-    let mut objective = if args.sota { OmniObjectiveConfig::sota() } else { OmniObjectiveConfig::default() };
+    let mut objective = if args.sota_v2 {
+        OmniObjectiveConfig::sota_v2()
+    } else if args.sota {
+        OmniObjectiveConfig::sota()
+    } else {
+        OmniObjectiveConfig::default()
+    };
     if let Some(w) = args.motion_flow_weight {
         objective.motion_flow_weight = w;
+    }
+    if let Some(w) = args.laplacian_flow_weight {
+        objective.laplacian_flow_weight = w;
+    }
+    if let Some(w) = args.flow_straightness_weight {
+        objective.flow_straightness_weight = w;
+    }
+    if let Some(s) = args.prior_grad_scale {
+        objective.prior_grad_scale = s;
+    }
+    if let Some(p) = args.small_entity_knockout_prob {
+        objective.small_entity_knockout_prob = p;
     }
     if let Some(w) = args.jepa_cosine_weight {
         objective.jepa_cosine_weight = w;
@@ -203,6 +249,7 @@ pub(super) fn build_fresh_train_config(
         rare_class_oversample: args.rare_class_oversample,
         aux_vision_every,
         aux_vision_weight,
+        adaptive_task_balance: args.adaptive_task_balance,
         best_metric: args.best_metric.to_omni_best_metric(),
         objective,
         device,
@@ -294,12 +341,28 @@ pub(super) fn apply_resume_overrides(
             saved.aux_vision_weight
         )));
     }
-    if is_explicit("sota") {
-        let sota = OmniObjectiveConfig::sota();
-        saved.objective = sota;
+    if is_explicit("sota_v2") {
+        saved.objective = OmniObjectiveConfig::sota_v2();
+    } else if is_explicit("sota") {
+        saved.objective = OmniObjectiveConfig::sota();
+    }
+    if is_explicit("adaptive_task_balance") {
+        saved.adaptive_task_balance = args.adaptive_task_balance;
     }
     if let Some(w) = args.motion_flow_weight {
         saved.objective.motion_flow_weight = w;
+    }
+    if let Some(w) = args.laplacian_flow_weight {
+        saved.objective.laplacian_flow_weight = w;
+    }
+    if let Some(w) = args.flow_straightness_weight {
+        saved.objective.flow_straightness_weight = w;
+    }
+    if let Some(s) = args.prior_grad_scale {
+        saved.objective.prior_grad_scale = s;
+    }
+    if let Some(p) = args.small_entity_knockout_prob {
+        saved.objective.small_entity_knockout_prob = p;
     }
     if let Some(w) = args.jepa_cosine_weight {
         saved.objective.jepa_cosine_weight = w;

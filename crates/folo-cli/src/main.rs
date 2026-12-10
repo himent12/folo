@@ -82,6 +82,15 @@ fn parse() -> Result<Cli, clap::Error> {
             .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
             .map(|id| id.to_string())
             .collect();
+    } else if let (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", om))) =
+        (&mut cli.command, matches.subcommand())
+        && let Some(("rl-train", m)) = om.subcommand()
+    {
+        t.explicit = m
+            .ids()
+            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
+            .map(|id| id.to_string())
+            .collect();
     }
     Ok(cli)
 }

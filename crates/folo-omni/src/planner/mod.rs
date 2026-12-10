@@ -103,8 +103,9 @@ pub struct OmniPlannerConfig {
     /// Opt-in fast RL state feature extraction: when an [`OmniActorCritic`] is attached, extracts
     /// Actor features at rollout steps `h >= 1` (Policy-Guided `Cem`/`Mppi`/`BeamSearch`) and
     /// terminal critic features `V(s_H)` directly from [`crate::FuturePyramid`] via
-    /// [`crate::extract_rl_features_from_future`] instead of re-encoding imagined frames through
-    /// `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).
+    /// [`crate::extract_rl_features_from_future_mode`] (honoring `actor_critic.config().feature_mode`)
+    /// instead of re-encoding imagined frames through `OmniPerceptionEncoder + OmniNeck`
+    /// (default `false` for exact backward compatibility).
     #[serde(default)]
     pub fast_future_rl_features: bool,
 }

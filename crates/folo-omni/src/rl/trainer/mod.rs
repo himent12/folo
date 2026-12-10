@@ -29,9 +29,7 @@ use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
-use super::config::{
-    OmniActorCriticConfig, OmniCollectReport, OmniRlFeatureMode, OmniRlTrainConfig, OmniRlTrainReport,
-};
+use super::config::{OmniActorCriticConfig, OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
 use super::episodes::{
     CachedRlEpisode, OmniRlEpisode, encode_single_image, encode_world_dataset_episodes,
     extract_episode_features, pack_action_history_tensors, pack_collected_actions, pack_context_tensors,
@@ -377,15 +375,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     ///
     /// Runs `num_episodes` episodes (up to `max_steps` each) selecting actions via either:
     /// - the fast sub-millisecond live Actor (`planner_cfg = None`), or
-    /// - [`crate::OmniPlanner`] (`planner_cfg = Some(&OmniPlannerConfig)`),
+    /// - Policy-Guided [`crate::OmniPlanner`] (`planner_cfg = Some(&OmniPlannerConfig)`), attaching
+    ///   `self.actor_critic` directly for any [`crate::OmniRlFeatureMode`] (`LegacyPool` or
+    ///   `GeoSpatial`, `V`-critic or `Q`-critic, with or without `SimNorm`),
     ///
     /// encodes every collected episode into model operating space, pre-extracts its RL state
     /// features using `actor_critic.config().feature_mode`, and appends it to the replay pool.
-    ///
-    /// Note: When `planner_cfg = Some(...)` and `actor_critic.config().feature_mode` is
-    /// [`OmniRlFeatureMode::GeoSpatial`], collection currently falls back to pure Object-Aware MPC
-    /// (without attaching the Actor-Critic to `OmniPlanner`) until Wave-2 wires `GeoSpatial`
-    /// support into `OmniPlanner`.
     pub fn collect_env_episodes(
         &mut self,
         env: &mut dyn Environment,
@@ -447,10 +442,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 let act_win = &actions[act_start..];
 
                 let action = if let Some(pcfg) = planner_cfg {
-                    // Planner validates legacy feature_dim when actor_critic is passed; fall back
-                    // cleanly to pure Object-Aware MPC for GeoSpatial actors until planner wiring lands.
-                    let ac_opt =
-                        (feature_mode == OmniRlFeatureMode::LegacyPool).then_some(&self.actor_critic);
                     let engine = self.rollout_engine.as_mut().expect("rollout_engine always present");
                     let plan = plan_with_borrowed_engine(
                         engine,
@@ -458,7 +449,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         act_win,
                         &self.action_space,
                         pcfg,
-                        ac_opt,
+                        Some(&self.actor_critic),
                         ep_seed.wrapping_add(step_idx as u64),
                     )?;
                     plan.best_action

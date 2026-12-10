@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use folo_core::rng::Rng;
-use folo_core::{Device, no_grad};
+use folo_core::{Device, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{BatchedNoiseMode, PlanResult, PlannerConfig, WorldValueHead};
@@ -242,13 +242,16 @@ fn plan_beam_in_place<M: OmniModel>(
         {
             let _ng = no_grad();
             let parent_slots: Vec<usize> = beams.iter().map(|b| b.slot).collect();
-            let feats = extract_batched_slots_rl_features(
-                engine.omni_model(),
-                engine.state(),
-                &parent_slots,
-                config.fast_future_rl_features && h > 0,
-            )?;
-            Some(ac.forward_actor(feats.as_tensor())?)
+            Some(with_autocast(false, || {
+                let feats = extract_batched_slots_rl_features(
+                    engine.omni_model(),
+                    engine.state(),
+                    &parent_slots,
+                    config.fast_future_rl_features && h > 0,
+                    ac.config().feature_mode,
+                )?;
+                ac.forward_actor(feats.as_tensor())
+            })?)
         } else {
             None
         };
@@ -420,12 +423,15 @@ fn plan_beam_chunked<M: OmniModel>(
             {
                 let _ng = no_grad();
                 let parent_states: Vec<&OmniRolloutState> = beam_chunk.iter().map(|b| &b.state).collect();
-                let feats = extract_states_rl_features(
-                    engine.omni_model(),
-                    &parent_states,
-                    config.fast_future_rl_features && h > 0,
-                )?;
-                Some(ac.forward_actor(feats.as_tensor())?)
+                Some(with_autocast(false, || {
+                    let feats = extract_states_rl_features(
+                        engine.omni_model(),
+                        &parent_states,
+                        config.fast_future_rl_features && h > 0,
+                        ac.config().feature_mode,
+                    )?;
+                    ac.forward_actor(feats.as_tensor())
+                })?)
             } else {
                 None
             };

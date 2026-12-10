@@ -33,8 +33,8 @@ use crate::world::{device_label, invalid_config, open_world_dataset, parse_size,
 use super::omni_error;
 use config::{
     ResumeCheckpointInfo, apply_resume_overrides, build_fresh_train_config, check_val_episode_lengths,
-    derive_step_budget_epochs, estimate_world_steps_per_epoch, is_sota_objective, read_resume_checkpoint,
-    validate_train_args,
+    derive_step_budget_epochs, estimate_world_steps_per_epoch, is_sota_objective, is_sota_v2_objective,
+    read_resume_checkpoint, validate_train_args,
 };
 
 pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
@@ -74,7 +74,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         check_out_dir_safety(dir, args.resume.as_deref())?;
     }
     let want_amp = args.amp || resume_info.as_ref().is_some_and(|i| i.train_cfg.amp);
-    if want_amp {
+    if want_amp || args.tensor_cores {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device("omni train", &args.device)?;
@@ -145,14 +145,20 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
             "source_task": tr.source_task,
             "loaded": tr.loaded,
             "skipped": tr.skipped_names.len(),
+            "coverage": tr.coverage(),
+            "low_coverage_warning": tr.low_coverage_warning,
         }));
         out.human(format!(
-            "transferred {} of {} tensors from {} (task `{}`)",
+            "transferred {} of {} tensors ({:.1}%) from {} (task `{}`)",
             tr.loaded,
             tr.loaded + tr.skipped_names.len(),
+            tr.coverage() * 100.0,
             args.transfer_from.as_deref().map(json::path).unwrap_or_default(),
             tr.source_task,
         ));
+        if let Some(ref warn) = tr.low_coverage_warning {
+            out.human(format!("warning: {warn}"));
+        }
     }
 
     let mcfg = trainer.model().config().clone();
@@ -206,6 +212,16 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         })
     });
 
+    let transfer_json = transfer_report.as_ref().map(|tr| {
+        json!({
+            "source_task": tr.source_task,
+            "loaded": tr.loaded,
+            "skipped": tr.skipped_names.len(),
+            "coverage": tr.coverage(),
+            "low_coverage_warning": tr.low_coverage_warning,
+        })
+    });
+
     let mut done_rec = json!({
         "event": "done",
         "status": status,
@@ -221,7 +237,10 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         "memory_channels": mcfg.memory_channels,
         "device": device_label(device),
         "amp": tcfg.amp,
+        "tensor_cores": want_amp || args.tensor_cores,
         "sota": is_sota_objective(&tcfg.objective),
+        "sota_v2": is_sota_v2_objective(&tcfg.objective),
+        "adaptive_task_balance": tcfg.adaptive_task_balance,
         "best_metric": tcfg.best_metric,
         "rare_class_oversample": tcfg.rare_class_oversample,
         "freeze_encoder_epochs": tcfg.freeze_encoder_epochs,
@@ -241,11 +260,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         "best_val_map50": run_out.best_val_map50,
         "best_epoch": run_out.best_epoch,
         "stopped": run_out.stopped,
-        "transfer": transfer_report.as_ref().map(|tr| json!({
-            "source_task": tr.source_task,
-            "loaded": tr.loaded,
-            "skipped": tr.skipped_names.len(),
-        })),
+        "transfer": transfer_json,
         "output_dir": args.output.as_deref().map(json::path),
         "weights": weights_json,
         "seconds": secs,

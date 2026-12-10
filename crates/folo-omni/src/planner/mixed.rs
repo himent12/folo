@@ -3,7 +3,7 @@
 //! [`FuturePyramid`] RL feature extraction helpers for [`super::OmniPlanner`].
 
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{BatchedNoiseMode, WorldValueHead};
@@ -14,8 +14,8 @@ use crate::error::{OmniError, Result};
 use crate::model::{FoloOmniModel, FuturePyramid};
 use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
 use crate::rl::{
-    OmniActorCritic, OmniPolicyDist, OmniRlFeatures, extract_rl_features_from_batched_state,
-    extract_rl_features_from_future,
+    OmniActorCritic, OmniPolicyDist, OmniRlFeatureMode, OmniRlFeatures,
+    extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
 };
 
 use super::OmniPlannerConfig;
@@ -71,8 +71,15 @@ impl RootPolicyCache {
         actor_critic: &OmniActorCritic,
     ) -> Result<Self> {
         let _ng = no_grad();
-        let feats = extract_rl_features_from_batched_state(engine.omni_model(), root_state, Some(1))?;
-        let dist_dev = actor_critic.forward_actor(feats.as_tensor())?;
+        let dist_dev = with_autocast(false, || {
+            let feats = extract_rl_features_from_batched_state_mode(
+                engine.omni_model(),
+                root_state,
+                Some(1),
+                actor_critic.config().feature_mode,
+            )?;
+            actor_critic.forward_actor(feats.as_tensor())
+        })?;
         let dist_cpu = policy_dist_to_cpu(&dist_dev)?;
         let greedy_action = dist_cpu.greedy_actions(action_space)?.pop().ok_or_else(|| {
             OmniError::Invalid("RootPolicyCache::build: greedy_actions returned empty".into())
@@ -167,15 +174,16 @@ fn validated_batched_prev_n3<'a>(
 }
 
 /// Extract `[active, feature_dim]` RL features for the leading `active` slots of `state`,
-/// using [`extract_rl_features_from_future`] directly from authenticated `step_future` /
+/// using [`extract_rl_features_from_future_mode`] directly from authenticated `step_future` /
 /// `state.last_future` when `fast_future` is enabled (skipping `OmniPerceptionEncoder + OmniNeck`),
-/// and falling back cleanly to [`extract_rl_features_from_batched_state`] otherwise.
+/// and falling back cleanly to [`extract_rl_features_from_batched_state_mode`] otherwise.
 pub(crate) fn extract_batched_rl_features(
     omni: &FoloOmniModel,
     state: &BatchedOmniState,
     step_future: Option<&FuturePyramid>,
     active: usize,
     fast_future: bool,
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     if fast_future && let Some(fp) = validated_batched_future(omni, state, step_future) {
         let b = fp.f3.dims().first().copied().unwrap_or(0);
@@ -204,11 +212,17 @@ pub(crate) fn extract_batched_rl_features(
                 let prev_in = valid_prev
                     .map(|p| if active == b { Ok(p.clone()) } else { p.narrow(0, 0, active) })
                     .transpose()?;
-                return extract_rl_features_from_future(omni, &fp_in, prev_in.as_ref(), mem_in.as_ref());
+                return extract_rl_features_from_future_mode(
+                    omni,
+                    &fp_in,
+                    prev_in.as_ref(),
+                    mem_in.as_ref(),
+                    mode,
+                );
             }
         }
     }
-    extract_rl_features_from_batched_state(omni, state, Some(active))
+    extract_rl_features_from_batched_state_mode(omni, state, Some(active), mode)
 }
 
 /// Extract `[slots.len(), feature_dim]` RL features for arbitrary parent `slots` in `state`
@@ -219,12 +233,13 @@ pub(crate) fn extract_batched_slots_rl_features(
     state: &BatchedOmniState,
     slots: &[usize],
     fast_future: bool,
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     if slots.is_empty() {
         return Err(OmniError::Invalid("extract_batched_slots_rl_features: slots cannot be empty".into()));
     }
     if slots.iter().enumerate().all(|(i, &s)| s == i) {
-        return extract_batched_rl_features(omni, state, None, slots.len(), fast_future);
+        return extract_batched_rl_features(omni, state, None, slots.len(), fast_future, mode);
     }
     if fast_future && let Some(fp) = validated_batched_future(omni, state, None) {
         let b = fp.f3.dims().first().copied().unwrap_or(0);
@@ -248,10 +263,16 @@ pub(crate) fn extract_batched_slots_rl_features(
             };
             let mem_sel = state.memory.as_ref().map(|m| m.index_select(0, &idx)).transpose()?;
             let prev_sel = valid_prev.map(|p| p.index_select(0, &idx)).transpose()?;
-            return extract_rl_features_from_future(omni, &fp_sel, prev_sel.as_ref(), mem_sel.as_ref());
+            return extract_rl_features_from_future_mode(
+                omni,
+                &fp_sel,
+                prev_sel.as_ref(),
+                mem_sel.as_ref(),
+                mode,
+            );
         }
     }
-    extract_rl_features_for_batched_slots(omni, state, slots)
+    extract_rl_features_for_batched_slots(omni, state, slots, mode)
 }
 
 /// Extract `[states.len(), feature_dim]` RL features across a slice of single-stream
@@ -261,6 +282,7 @@ pub(crate) fn extract_states_rl_features(
     omni: &FoloOmniModel,
     states: &[&OmniRolloutState],
     fast_future: bool,
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     if fast_future && !states.is_empty() && states.iter().all(|s| s.last_future.is_some()) {
         let need_prev = omni.config().context_len >= 2;
@@ -274,7 +296,7 @@ pub(crate) fn extract_states_rl_features(
                 let st = states[0];
                 let fp = st.last_future.as_ref().expect("checked");
                 let prev = need_prev.then_some(st.prev_n3.as_ref()).flatten();
-                return extract_rl_features_from_future(omni, fp, prev, st.memory.as_ref());
+                return extract_rl_features_from_future_mode(omni, fp, prev, st.memory.as_ref(), mode);
             }
             let mut f3s = Vec::with_capacity(states.len());
             let mut f4s = Vec::with_capacity(states.len());
@@ -300,10 +322,16 @@ pub(crate) fn extract_states_rl_features(
             };
             let mem_batch = if mems.is_empty() { None } else { Some(Tensor::cat(&mems, 0)?) };
             let prev_batch = if prevs.is_empty() { None } else { Some(Tensor::cat(&prevs, 0)?) };
-            return extract_rl_features_from_future(omni, &fp_batch, prev_batch.as_ref(), mem_batch.as_ref());
+            return extract_rl_features_from_future_mode(
+                omni,
+                &fp_batch,
+                prev_batch.as_ref(),
+                mem_batch.as_ref(),
+                mode,
+            );
         }
     }
-    extract_rl_features_from_states(omni, states)
+    extract_rl_features_from_states(omni, states, mode)
 }
 
 /// Unified single-batch mixed rollout evaluator packing `n_policy` closed-loop Actor policy
@@ -403,14 +431,17 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng)?
                 } else {
                     let _ng = no_grad();
-                    let feats = extract_batched_rl_features(
-                        engine.omni_model(),
-                        engine.state(),
-                        None,
-                        chunk_n_pol,
-                        config.fast_future_rl_features && h > 0,
-                    )?;
-                    let dist = ac.forward_actor(feats.as_tensor())?;
+                    let dist = with_autocast(false, || {
+                        let feats = extract_batched_rl_features(
+                            engine.omni_model(),
+                            engine.state(),
+                            None,
+                            chunk_n_pol,
+                            config.fast_future_rl_features && h > 0,
+                            ac.config().feature_mode,
+                        )?;
+                        ac.forward_actor(feats.as_tensor())
+                    })?;
                     sample_policy_chunk(&dist, include_greedy, action_space, rng)?
                 };
                 for (slot, act) in chosen.into_iter().enumerate() {
@@ -469,7 +500,9 @@ mod tests {
     use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode};
     use crate::model::{FoloOmniModel, FuturePyramid};
     use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
-    use crate::rl::{extract_rl_features_from_batched_state, extract_rl_features_from_future};
+    use crate::rl::{
+        OmniRlFeatureMode, extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
+    };
 
     fn make_img(phase: u8) -> Image {
         let mut data = Vec::with_capacity(32 * 32 * 3);
@@ -527,131 +560,158 @@ mod tests {
         let frames = [make_img(4), make_img(17)];
         let acts = [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)];
 
-        // Part A (Should-Fix 3): `context_len == 2, object_prior == false` MUST NOT zero `delta_n3`;
-        // all three fast-future extractors must fall back cleanly to exact encoder+neck extraction.
-        let m_no_prior = make_model(false, 9031);
-        let mut eng_no_prior = BatchedOmniRolloutEngine::new(m_no_prior, sample_cfg, 4, 5).unwrap();
-        eng_no_prior.reset_broadcast(&frames, &[], Some(5)).unwrap();
-        let step0 = eng_no_prior.step_batch_latents(&acts).unwrap();
-        let _ng = no_grad();
+        for mode in [OmniRlFeatureMode::LegacyPool, OmniRlFeatureMode::GeoSpatial] {
+            // Part A (Should-Fix 3): `context_len == 2, object_prior == false` MUST NOT zero `delta_n3`;
+            // all three fast-future extractors must fall back cleanly to exact encoder+neck extraction.
+            let m_no_prior = make_model(false, 9031);
+            let mut eng_no_prior = BatchedOmniRolloutEngine::new(m_no_prior, sample_cfg, 4, 5).unwrap();
+            eng_no_prior.reset_broadcast(&frames, &[], Some(5)).unwrap();
+            let step0 = eng_no_prior.step_batch_latents(&acts).unwrap();
+            let _ng = no_grad();
 
-        let f_fast = extract_batched_rl_features(
-            eng_no_prior.omni_model(),
-            eng_no_prior.state(),
-            step0.future_pyramid.as_ref(),
-            3,
-            true,
-        )
-        .unwrap();
-        let f_exact =
-            extract_rl_features_from_batched_state(eng_no_prior.omni_model(), eng_no_prior.state(), Some(3))
-                .unwrap();
-        assert!(
-            max_abs_diff(f_fast.as_tensor(), f_exact.as_tensor()) < 1e-6,
-            "context_len=2, object_prior=false fast_future must fall back to exact features"
-        );
-        // Non-vacuity: verify the `delta_n3` block (`gap_dn3`) in exact features is strictly non-zero.
-        let spec = eng_no_prior.omni_model().config().scale.spec();
-        let n3_c = spec.neck[0];
-        let s3_c = eng_no_prior.omni_model().config().num_classes;
-        let dn3_offset = 2 * n3_c + 2 * s3_c;
-        let dn3_slice = f_exact.as_tensor().narrow(1, dn3_offset, n3_c).unwrap().to_vec::<f32>().unwrap();
-        assert!(
-            dn3_slice.iter().any(|&v| v.abs() > 1e-4),
-            "expected non-zero delta_n3 features for distinct context frames"
-        );
+            let f_fast = extract_batched_rl_features(
+                eng_no_prior.omni_model(),
+                eng_no_prior.state(),
+                step0.future_pyramid.as_ref(),
+                3,
+                true,
+                mode,
+            )
+            .unwrap();
+            let f_exact = extract_rl_features_from_batched_state_mode(
+                eng_no_prior.omni_model(),
+                eng_no_prior.state(),
+                Some(3),
+                mode,
+            )
+            .unwrap();
+            assert!(
+                max_abs_diff(f_fast.as_tensor(), f_exact.as_tensor()) < 1e-6,
+                "context_len=2, object_prior=false fast_future ({mode:?}) must fall back to exact features"
+            );
+            // Non-vacuity: verify the `delta_n3` block (`gap_dn3`) in exact features is strictly non-zero.
+            let spec = eng_no_prior.omni_model().config().scale.spec();
+            let n3_c = spec.neck[0];
+            let s3_c = eng_no_prior.omni_model().config().num_classes;
+            let dn3_offset = 2 * n3_c + 2 * s3_c;
+            let dn3_slice = f_exact.as_tensor().narrow(1, dn3_offset, n3_c).unwrap().to_vec::<f32>().unwrap();
+            assert!(
+                dn3_slice.iter().any(|&v| v.abs() > 1e-4),
+                "expected non-zero delta_n3 features for distinct context frames"
+            );
 
-        let slots_fast =
-            extract_batched_slots_rl_features(eng_no_prior.omni_model(), eng_no_prior.state(), &[3, 1], true)
-                .unwrap();
-        let slots_exact =
-            extract_rl_features_for_batched_slots(eng_no_prior.omni_model(), eng_no_prior.state(), &[3, 1])
-                .unwrap();
-        assert!(max_abs_diff(slots_fast.as_tensor(), slots_exact.as_tensor()) < 1e-6);
+            let slots_fast = extract_batched_slots_rl_features(
+                eng_no_prior.omni_model(),
+                eng_no_prior.state(),
+                &[3, 1],
+                true,
+                mode,
+            )
+            .unwrap();
+            let slots_exact = extract_rl_features_for_batched_slots(
+                eng_no_prior.omni_model(),
+                eng_no_prior.state(),
+                &[3, 1],
+                mode,
+            )
+            .unwrap();
+            assert!(max_abs_diff(slots_fast.as_tensor(), slots_exact.as_tensor()) < 1e-6);
 
-        let b0 = eng_no_prior.state().branch_state(0).unwrap();
-        let b2 = eng_no_prior.state().branch_state(2).unwrap();
-        let b3 = eng_no_prior.state().branch_state(3).unwrap();
-        let states_fast =
-            extract_states_rl_features(eng_no_prior.omni_model(), &[&b0, &b2, &b3], true).unwrap();
-        let states_exact =
-            extract_rl_features_from_states(eng_no_prior.omni_model(), &[&b0, &b2, &b3]).unwrap();
-        assert!(max_abs_diff(states_fast.as_tensor(), states_exact.as_tensor()) < 1e-6);
+            let b0 = eng_no_prior.state().branch_state(0).unwrap();
+            let b2 = eng_no_prior.state().branch_state(2).unwrap();
+            let b3 = eng_no_prior.state().branch_state(3).unwrap();
+            let states_fast =
+                extract_states_rl_features(eng_no_prior.omni_model(), &[&b0, &b2, &b3], true, mode).unwrap();
+            let states_exact =
+                extract_rl_features_from_states(eng_no_prior.omni_model(), &[&b0, &b2, &b3], mode).unwrap();
+            assert!(max_abs_diff(states_fast.as_tensor(), states_exact.as_tensor()) < 1e-6);
 
-        // Part B (Blocking 1 & 2 + Nit 6): after `FuturePyramidReuse`, `prev_future_f3` feeds
-        // `fast_future_rl_features` cleanly (with narrowed/gathered/catted `f4`), and in-place
-        // tampering on `last_future.f4` or `future_adapter` weights invalidates `FuturePyramidTag`.
-        let m_prior = make_model(true, 9032);
-        let mut eng_fp = BatchedOmniRolloutEngine::new(m_prior, sample_cfg, 4, 7)
-            .unwrap()
-            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-        eng_fp.reset_broadcast(&frames, &[], Some(7)).unwrap();
-        let _ = eng_fp.step_batch_latents(&acts).unwrap();
-        // Verify multi-state `extract_states_rl_features` concatenates `f4` with batch == 3.
-        let s0 = eng_fp.state().branch_state(0).unwrap();
-        let s1 = eng_fp.state().branch_state(1).unwrap();
-        let s3 = eng_fp.state().branch_state(3).unwrap();
-        let multi_fast = extract_states_rl_features(eng_fp.omni_model(), &[&s0, &s1, &s3], true).unwrap();
-        assert_eq!(multi_fast.batch_size(), 3);
+            // Part B (Blocking 1 & 2 + Nit 6): after `FuturePyramidReuse`, `prev_future_f3` feeds
+            // `fast_future_rl_features` cleanly (with narrowed/gathered/catted `f4`), and in-place
+            // tampering on `last_future.f4` or `future_adapter` weights invalidates `FuturePyramidTag`.
+            let m_prior = make_model(true, 9032);
+            let mut eng_fp = BatchedOmniRolloutEngine::new(m_prior, sample_cfg, 4, 7)
+                .unwrap()
+                .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+            eng_fp.reset_broadcast(&frames, &[], Some(7)).unwrap();
+            let _ = eng_fp.step_batch_latents(&acts).unwrap();
+            // Verify multi-state `extract_states_rl_features` concatenates `f4` with batch == 3.
+            let s0 = eng_fp.state().branch_state(0).unwrap();
+            let s1 = eng_fp.state().branch_state(1).unwrap();
+            let s3 = eng_fp.state().branch_state(3).unwrap();
+            let multi_fast =
+                extract_states_rl_features(eng_fp.omni_model(), &[&s0, &s1, &s3], true, mode).unwrap();
+            assert_eq!(multi_fast.batch_size(), 3);
 
-        // Step 1 runs `FuturePyramidReuse`: exact `prev_n3` is None, `prev_future_f3` is Some.
-        let step1 = eng_fp.step_batch_latents(&acts).unwrap();
-        assert!(eng_fp.state().prev_n3.is_none());
-        assert!(eng_fp.state().prev_future_f3.is_some());
+            // Step 1 runs `FuturePyramidReuse`: exact `prev_n3` is None, `prev_future_f3` is Some.
+            let step1 = eng_fp.step_batch_latents(&acts).unwrap();
+            assert!(eng_fp.state().prev_n3.is_none());
+            assert!(eng_fp.state().prev_future_f3.is_some());
 
-        let fp = step1.future_pyramid.as_ref().unwrap();
-        let pf3 = eng_fp.state().prev_future_f3.as_ref().unwrap();
-        let mem = eng_fp.state().memory.as_ref().unwrap();
+            let fp = step1.future_pyramid.as_ref().unwrap();
+            let pf3 = eng_fp.state().prev_future_f3.as_ref().unwrap();
+            let mem = eng_fp.state().memory.as_ref().unwrap();
 
-        // Active slice (`active = 2 < 4`) uses `prev_future_f3` and matches direct future features.
-        let active_fast =
-            extract_batched_rl_features(eng_fp.omni_model(), eng_fp.state(), Some(fp), 2, true).unwrap();
-        let fp_2 = FuturePyramid {
-            f3: fp.f3.narrow(0, 0, 2).unwrap(),
-            f4: fp.f4.narrow(0, 0, 2).unwrap(),
-            f5: fp.f5.narrow(0, 0, 2).unwrap(),
-        };
-        let active_ref = extract_rl_features_from_future(
-            eng_fp.omni_model(),
-            &fp_2,
-            Some(&pf3.narrow(0, 0, 2).unwrap()),
-            Some(&mem.narrow(0, 0, 2).unwrap()),
-        )
-        .unwrap();
-        assert!(max_abs_diff(active_fast.as_tensor(), active_ref.as_tensor()) < 1e-6);
+            // Active slice (`active = 2 < 4`) uses `prev_future_f3` and matches direct future features.
+            let active_fast =
+                extract_batched_rl_features(eng_fp.omni_model(), eng_fp.state(), Some(fp), 2, true, mode)
+                    .unwrap();
+            let fp_2 = FuturePyramid {
+                f3: fp.f3.narrow(0, 0, 2).unwrap(),
+                f4: fp.f4.narrow(0, 0, 2).unwrap(),
+                f5: fp.f5.narrow(0, 0, 2).unwrap(),
+            };
+            let active_ref = extract_rl_features_from_future_mode(
+                eng_fp.omni_model(),
+                &fp_2,
+                Some(&pf3.narrow(0, 0, 2).unwrap()),
+                Some(&mem.narrow(0, 0, 2).unwrap()),
+                mode,
+            )
+            .unwrap();
+            assert!(max_abs_diff(active_fast.as_tensor(), active_ref.as_tensor()) < 1e-6);
 
-        // Arbitrary slot gather (`&[3, 1]`) uses `prev_future_f3` and matches direct future features.
-        let slot_fast =
-            extract_batched_slots_rl_features(eng_fp.omni_model(), eng_fp.state(), &[3, 1], true).unwrap();
-        let idx = Tensor::from_slice(&[3u32, 1u32], [2]).unwrap();
-        let fp_sel = FuturePyramid {
-            f3: fp.f3.index_select(0, &idx).unwrap(),
-            f4: fp.f4.index_select(0, &idx).unwrap(),
-            f5: fp.f5.index_select(0, &idx).unwrap(),
-        };
-        let slot_ref = extract_rl_features_from_future(
-            eng_fp.omni_model(),
-            &fp_sel,
-            Some(&pf3.index_select(0, &idx).unwrap()),
-            Some(&mem.index_select(0, &idx).unwrap()),
-        )
-        .unwrap();
-        assert!(max_abs_diff(slot_fast.as_tensor(), slot_ref.as_tensor()) < 1e-6);
+            // Arbitrary slot gather (`&[3, 1]`) uses `prev_future_f3` and matches direct future features.
+            let slot_fast =
+                extract_batched_slots_rl_features(eng_fp.omni_model(), eng_fp.state(), &[3, 1], true, mode)
+                    .unwrap();
+            let idx = Tensor::from_slice(&[3u32, 1u32], [2]).unwrap();
+            let fp_sel = FuturePyramid {
+                f3: fp.f3.index_select(0, &idx).unwrap(),
+                f4: fp.f4.index_select(0, &idx).unwrap(),
+                f5: fp.f5.index_select(0, &idx).unwrap(),
+            };
+            let slot_ref = extract_rl_features_from_future_mode(
+                eng_fp.omni_model(),
+                &fp_sel,
+                Some(&pf3.index_select(0, &idx).unwrap()),
+                Some(&mem.index_select(0, &idx).unwrap()),
+                mode,
+            )
+            .unwrap();
+            assert!(max_abs_diff(slot_fast.as_tensor(), slot_ref.as_tensor()) < 1e-6);
 
-        // In-place tamper of `last_future.f4` must invalidate `FuturePyramidTag` and fall back to exact!
-        let exact_2 =
-            extract_rl_features_from_batched_state(eng_fp.omni_model(), eng_fp.state(), Some(2)).unwrap();
-        assert!(
-            max_abs_diff(active_fast.as_tensor(), exact_2.as_tensor()) > 1e-5,
-            "non-vacuity: fast_future and exact encoder features should differ on perturbed weights"
-        );
-        let bad_f4 = Tensor::zeros_like(&fp.f4).unwrap();
-        fp.f4.copy_from(&bad_f4).unwrap();
-        let after_f4_tamper =
-            extract_batched_rl_features(eng_fp.omni_model(), eng_fp.state(), None, 2, true).unwrap();
-        assert!(
-            max_abs_diff(after_f4_tamper.as_tensor(), exact_2.as_tensor()) < 1e-6,
-            "mutating last_future.f4 in place must invalidate FuturePyramidTag in planner/mixed.rs"
-        );
+            // In-place tamper of `last_future.f4` must invalidate `FuturePyramidTag` and fall back to exact!
+            let exact_2 = extract_rl_features_from_batched_state_mode(
+                eng_fp.omni_model(),
+                eng_fp.state(),
+                Some(2),
+                mode,
+            )
+            .unwrap();
+            assert!(
+                max_abs_diff(active_fast.as_tensor(), exact_2.as_tensor()) > 1e-5,
+                "non-vacuity: fast_future and exact encoder features should differ on perturbed weights ({mode:?})"
+            );
+            let bad_f4 = Tensor::zeros_like(&fp.f4).unwrap();
+            fp.f4.copy_from(&bad_f4).unwrap();
+            let after_f4_tamper =
+                extract_batched_rl_features(eng_fp.omni_model(), eng_fp.state(), None, 2, true, mode)
+                    .unwrap();
+            assert!(
+                max_abs_diff(after_f4_tamper.as_tensor(), exact_2.as_tensor()) < 1e-6,
+                "mutating last_future.f4 in place must invalidate FuturePyramidTag in planner/mixed.rs ({mode:?})"
+            );
+        }
     }
 }

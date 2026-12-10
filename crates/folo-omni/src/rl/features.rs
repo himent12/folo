@@ -553,6 +553,7 @@ pub(crate) fn extract_rl_features_for_batched_slots(
     omni: &FoloOmniModel,
     state: &BatchedOmniState,
     slots: &[usize],
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     if slots.is_empty() {
         return Err(OmniError::Invalid(
@@ -560,7 +561,7 @@ pub(crate) fn extract_rl_features_for_batched_slots(
         ));
     }
     if slots.iter().enumerate().all(|(i, &s)| s == i) {
-        return extract_rl_features_from_batched_state(omni, state, Some(slots.len()));
+        return extract_rl_features_from_batched_state_mode(omni, state, Some(slots.len()), mode);
     }
     let (b, _, _, _) = state.context.dims4().map_err(|_| {
         OmniError::Invalid(format!(
@@ -589,7 +590,7 @@ pub(crate) fn extract_rl_features_for_batched_slots(
         .map(|p| p.index_select(0, &idx))
         .transpose()?;
     let ctx = omni.extract_perception_context_with_prev_n3(&ctx_in, prev_n3_in.as_ref())?;
-    extract_rl_features_from_ctx(&ctx, mem_in.as_ref())
+    extract_rl_features_from_ctx_mode(&ctx, mem_in.as_ref(), mode)
 }
 
 /// Extract `[states.len(), feature_dim]` RL state features across a slice of single-stream
@@ -597,12 +598,13 @@ pub(crate) fn extract_rl_features_for_batched_slots(
 pub(crate) fn extract_rl_features_from_states(
     omni: &FoloOmniModel,
     states: &[&OmniRolloutState],
+    mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     if states.is_empty() {
         return Err(OmniError::Invalid("extract_rl_features_from_states: states cannot be empty".into()));
     }
     if states.len() == 1 {
-        return extract_rl_features_from_state(omni, states[0]);
+        return extract_rl_features_from_state_mode(omni, states[0], mode);
     }
     let mut ctxs = Vec::with_capacity(states.len());
     let mut mems = Vec::with_capacity(states.len());
@@ -632,7 +634,7 @@ pub(crate) fn extract_rl_features_from_states(
     let mem_batch = if mems.is_empty() { None } else { Some(Tensor::cat(&mems, 0)?) };
     let prev_batch = if all_prev_valid { Some(Tensor::cat(&prevs, 0)?) } else { None };
     let ctx = omni.extract_perception_context_with_prev_n3(&ctx_batch, prev_batch.as_ref())?;
-    extract_rl_features_from_ctx(&ctx, mem_batch.as_ref())
+    extract_rl_features_from_ctx_mode(&ctx, mem_batch.as_ref(), mode)
 }
 
 /// Fast zero-re-encode legacy (`LegacyPool`) RL state feature extraction directly from a

@@ -38,6 +38,9 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     validate_plan_args(&args)?;
 
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
+    if args.tensor_cores {
+        folo_gpu::context::request_tensor_cores();
+    }
     let device = resolve_world_device("omni plan", &args.device)?;
     let (model, meta) = load_omni_model(&args.model, device)?;
     let target_size = model_size_u32(&meta);
@@ -110,7 +113,9 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
             .with_nms(nms)
             .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA)
             .with_policy_prior_fraction(args.policy_prior_fraction)
-            .with_policy_prior_weight(args.policy_prior_weight);
+            .with_policy_prior_weight(args.policy_prior_weight)
+            .with_fast_future_prior(args.fast_future_prior)
+            .with_fast_future_rl_features(args.fast_future_rl);
 
     let shared = SharedOmniModel::new(model);
     let mut planner = OmniPlanner::new(shared.clone(), sample, action_space.clone(), omni_planner_cfg)
@@ -268,6 +273,9 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         "policy": args.policy.as_deref().map(json::path),
         "policy_prior_fraction": args.policy_prior_fraction,
         "policy_prior_weight": args.policy_prior_weight,
+        "fast_future_prior": args.fast_future_prior,
+        "fast_future_rl": args.fast_future_rl,
+        "tensor_cores": args.tensor_cores,
         "objectives": parsed_objs.wire_specs,
         "steps_executed": decisions.len(),
         "best_action": best_action,

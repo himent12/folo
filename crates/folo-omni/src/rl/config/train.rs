@@ -173,10 +173,15 @@ impl Default for OmniRlTrainConfig {
 
 impl OmniRlTrainConfig {
     /// SOTA imagination RL preset enabling PPO clipped multi-epoch reuse (`epochs=3, clip=0.2`),
-    /// advantage whitening, critic-ensemble epistemic curiosity (`0.05`), TD-error prioritized
-    /// start-state sampling (`alpha=0.6`), and zero-duplicate-perception `FuturePyramid` features.
+    /// faster short-run critic/actor learning rates (`actor_lr=5e-4, critic_lr=2e-3, critic_ema_tau=0.05`)
+    /// paired with 65-bin [`OmniActorCriticConfig::sota_for_model`], advantage whitening,
+    /// critic-ensemble epistemic curiosity (`0.05`), TD-error prioritized start-state sampling
+    /// (`alpha=0.6`), and zero-duplicate-perception `FuturePyramid` features.
     pub fn sota() -> Self {
         Self {
+            actor_lr: 5e-4,
+            critic_lr: 2e-3,
+            critic_ema_tau: 0.05,
             ppo_epochs: 3,
             ppo_clip_eps: 0.2,
             normalize_advantage_std: true,
