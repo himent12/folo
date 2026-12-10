@@ -800,16 +800,17 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   operand folds the batch into `M`) and copies an operand only when no such mapping exists. Non-depthwise convs
   read any input whose images are contiguous (a channel slice, `narrow` along dim 1) in place through the GEMM's
   `B` offset and batch stride. Every other kernel takes dense data, so a strided input is copied once first.
-- **Concatenations read in place.** Every `forward_cat` of the detector (C3k2, C3k, SPPF, C2PSA and the neck's
-  Concat + C3k2) is a 1×1 conv over a channel concatenation. `conv2d_act_cat` runs it as one GEMM whose `B` is
-  the parts' rows read from their own buffers (`kernels::gemm_cat`, `CAT` in the GEMM and tensor-core
-  generators): part 0 binds where `B` does, parts 1–3 at `@binding(5..7)`, and uniform words 40–51 hold each
-  part's row end, offset and image stride; the generated `cat_b(k, i, b1)` picks the part by row. Up to four parts
-  (`MAX_CAT_PARTS`), each a dense tensor or a channel slice with contiguous images; parts without channels are left
-  out (one part left is the plain conv on it). Anything else (3×3 or grouped convs, more parts, strided images, a
-  device with fewer than 7 storage buffers per stage) is `NotSupported`, and folo-core concatenates first. The
-  output must not share a buffer with a part, the weight or the bias (the backend always allocates a fresh one).
-  Inference only: a recorded (training) forward keeps `cat` then the conv.
+- **Concatenations read in place.** Both 1×1 `forward_cat` layers (C3k2, C3k, SPPF, C2PSA, neck Concat + C3k2) and
+  general ungrouped k×k convs over channel concatenations (such as 3×3 `SpatialMemoryCell` gates and candidate convs)
+  run via `conv2d_act_cat` (`backend/conv_fused.rs`) as one GEMM or implicit-GEMM conv whose `B` reads each part's rows
+  from its own buffer (`kernels::gemm_cat`, `CAT` in the GEMM and tensor-core generators, including split-K): part 0
+  binds where `B` does, parts 1–3 at `@binding(5..7)`, and uniform words 40–51 hold each part's channel end, offset,
+  and image stride; the generated `cat_b(k, i, b1)` picks the part by channel. Up to four parts (`MAX_CAT_PARTS`), each
+  a dense tensor or a channel slice with contiguous images; parts without channels are left out (one part left runs the
+  plain conv on it). Anything else (grouped convs, more parts, strided images, a device with fewer than 7 storage
+  buffers per stage) returns `NotSupported`, and folo-core concatenates first. The output must not share a buffer with
+  a part, the weight or the bias (the backend always allocates a fresh one). Both inference and differentiable GPU
+  training use this fused forward path without materialising a concatenated input buffer.
 - **Op mapping.** Reductions: sum / max / min through the reduce kernels (`reduce` / `reduce_as` via `reduce_split_as`,
   split into two passes when long rows meet few outputs; without `shader-f16`, `reduce_as` casts `f16` operands/outputs
   around `f32` reduction), arg-reductions to `i64`. Softmax over any dim. `matmul` and `matmul_as` (`alpha * (a @ b)`
@@ -821,7 +822,15 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   `ConvBnAct` in eval / fused mode, so a fused folo-n forward is one dispatch per conv), and reads a channel
   slice (`narrow` along dim 1, any view whose images are contiguous) in place through the GEMM's `B` offset and
   batch stride instead of gathering it first (depthwise convs still take dense inputs); `conv2d_act_cat` (see
-  Concatenations read in place, above) is the 1×1 conv over a concatenation without writing it;
+  Concatenations read in place, above) runs 1×1 and general k×k ungrouped convs over a concatenation without writing it
+  (both inference and GPU training); `conv2d_add` (`kernels::conv::conv2d_input_add`, `gemm_res` / `coop_gemm_res` /
+  `conv_split_finish_res`, requiring `max_storage_buffers >= 5`) adds a dense residual in F32 registers before the
+  final activation/store (eliminating separate residual `Add` dispatches in `AdaGnResBlock`, `GnResBlock`, and
+  `SpatialMemoryCell`); `conv2d_up2x` (`kernels::conv::up2x`, `conv2d_up2x_pack` + batched `CONV_MODE=1, UP2X=true`
+  4-quadrant `2×2` implicit GEMM with direct scatter or `conv_up2x_split_finish`, plus `conv2d_up2x_dx_pack` + exact
+  `4×4 s2 p1` conv for `dX` and `4×4 s2 p1` F32 weight-grad + `conv2d_up2x_dw_fold` for `dW`) computes
+  `Conv3x3(Upsample2x(x), w, bias)` algebraically identically with 2.25× fewer MACs and saves only coarse `x` on the
+  autograd tape (used by `OmniDynamicsCore` and `FlowWorldModel` `UpStage`s);
   `batch_norm_act` / `batch_norm_act_backward` are the BatchNorm kernels above (`Tensor::batch_norm_act_train`,
   recorded by folo-nn's `BatchNorm2d` as one custom op); `layer_norm` / `layer_norm_backward`, `layer_norm_adaln` /
   `layer_norm_adaln_backward`, `rms_norm` / `rms_norm_backward`, `group_norm` / `group_norm_backward`,

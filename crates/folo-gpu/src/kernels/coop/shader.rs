@@ -7,7 +7,7 @@ use super::{CoopConfig, FRAG, PAD};
 use crate::kernels::conv;
 use crate::kernels::gemm::shader::{
     CommonSpec, a_load_stmt, b_load_stmt, bias_col_vec4, emit_bindings, emit_c_store, emit_conv_setup,
-    emit_header_offsets, load_dims, wgsl_ty,
+    emit_header_offsets, emit_res_add, load_dims, wgsl_ty,
 };
 use crate::pipeline::{Access, KernelDef, Source, Spec};
 
@@ -100,7 +100,8 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         if spec.get_bool("OUT_F16") { "alias CT = f16;\n" } else { "alias CT = f32;\n" },
         ["MA", "MB", "MBIAS", "MC"],
         [a_reg, b_reg, "CT", if c.vc { "vec4<CT>" } else { "CT" }],
-        wgsl_ty(true, c.vb),
+        wgsl_ty(true, c.vb && !conv_mode),
+        "MRES",
     );
     for b in 0..2 {
         let _ = writeln!(
@@ -324,12 +325,15 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
                     2 => s.push_str("        v += bcol;\n"),
                     _ => {}
                 }
+                if c.has_res {
+                    emit_res_add(&mut s, "        ", "MRES", c.vc, c.check_n);
+                }
                 s.push_str("        v = unary4(ACT, v, act_alpha);\n");
                 emit_c_store(
                     &mut s,
                     ("        ", "MC", "vec4<CT>(v)"),
                     |k| format!("CT(v[{k}])"),
-                    (c.vc, c.check_n, c.phase),
+                    (c.vc, c.check_n, c.phase, c.up2x && !c.split),
                 );
                 s.push_str("      }\n    }\n");
             }
@@ -347,6 +351,11 @@ pub(crate) static COOP: KernelDef = KernelDef {
 };
 pub(crate) static COOP_SITES: KernelDef = KernelDef {
     name: "coop_gemm_sites",
+    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
+    source: Source::Generated(gen_coop),
+};
+pub(crate) static COOP_RES: KernelDef = KernelDef {
+    name: "coop_gemm_res",
     storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
     source: Source::Generated(gen_coop),
 };
@@ -465,5 +474,62 @@ mod tests {
         assert!(src.contains("let a_kbase = offA + (co_a * M + m0 + tid / 32u) * (KH * KW) + r_a;"));
         assert!(src.contains("MA[a_kbase + 4u * (KH * KW)]"));
         assert!(!src.contains(" * lda "));
+    }
+
+    #[test]
+    fn residual_up2x_and_general_conv_cat_emit_expected_wgsl() {
+        let cfg = CoopConfig::C32X64;
+        let base = || {
+            Spec::new()
+                .u32("BM", cfg.bm)
+                .u32("BN", cfg.bn)
+                .u32("BK", cfg.bk)
+                .u32("WGM", cfg.wgm)
+                .u32("WGN", cfg.wgn)
+                .bool("OUT_F16", true)
+                .bool("CHECK_M", true)
+                .bool("CHECK_N", true)
+                .bool("CHECK_K", true)
+        };
+
+        // 1. Fused residual epilogue adds MRES in F32 before unary4 and single F16 round.
+        let res_src = gen_coop(
+            &base()
+                .bool("VEC_C", true)
+                .bool("HAS_RESIDUAL", true)
+                .u32("CONV_MODE", 1)
+                .u32("KH", 3)
+                .u32("KW", 3),
+        );
+        assert!(res_src.contains("@group(0) @binding(5) var<storage, read> MRES: array<vec4<CT>>;"));
+        let res_pos = res_src.find("v += vec4<f32>(MRES[").expect("MRES add");
+        let act_pos = res_src.find("v = unary4(ACT, v, act_alpha);").expect("unary4");
+        let store_pos = res_src.find("MC[(offC + row * ldc + col) / 4u] = vec4<CT>(v);").expect("MC store");
+        assert!(res_pos < act_pos && act_pos < store_pos);
+
+        // 2. UP2X direct scatter vs split-K dense slab write.
+        let up2x_src = gen_coop(
+            &base().bool("VEC_C", false).u32("CONV_MODE", 1).u32("KH", 2).u32("KW", 2).bool("UP2X", true),
+        );
+        assert!(up2x_src.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
+        assert!(up2x_src.contains("let uqy = b2 >> 1u; let uqx = b2 & 1u; let uw2 = OW * 2u;"));
+        let up2x_split = gen_coop(
+            &base()
+                .bool("VEC_C", true)
+                .u32("CONV_MODE", 1)
+                .u32("KH", 2)
+                .u32("KW", 2)
+                .bool("UP2X", true)
+                .bool("SPLIT", true),
+        );
+        assert!(up2x_split.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
+        assert!(!up2x_split.contains("let uqy = b2 >> 1u;"));
+
+        // 3. General 3x3 CONV_MODE=1 with CAT=2 uses cat_b without offB prefix on tap_mask base.
+        let cat_src =
+            gen_coop(&base().bool("VEC_C", true).u32("CONV_MODE", 1).u32("KH", 3).u32("KW", 3).u32("CAT", 2));
+        assert!(cat_src.contains("fn cat_b(k: u32, i: u32, b1: u32)"));
+        assert!(cat_src.contains("let wbase = bitcast<u32>(cih0 * i32(IW) + ciw0);"));
+        assert!(cat_src.contains("cat_b(ch, wbase + (r / KW) * DHIW + (r % KW) * DW, b1)"));
     }
 }

@@ -215,9 +215,10 @@ impl SpatialMemoryCell {
         };
 
         let h_norm = self.out_norm.forward(&h_next)?;
-        let delta = self.fuse_out.forward(&h_norm)?;
-        let feat_c = match_dtype(feat, delta.dtype())?;
-        let feat_out = feat_c.add(&delta)?;
+        let feat_c = match_dtype(feat, h_norm.dtype())?;
+        let fuse_p = self.fuse_out.config().params();
+        let feat_out =
+            h_norm.conv2d_add(&self.fuse_out.weight, self.fuse_out.bias.as_ref(), &feat_c, &fuse_p)?;
         Ok((feat_out, h_next))
     }
 }
@@ -437,6 +438,20 @@ mod tests {
             ew1_count,
             0,
             "SpatialMemoryCell::forward(no_grad) should fuse sigmoid/tanh and skip 1-z (ops={:?})",
+            ops.iter().map(|o| o.name).collect::<Vec<_>>()
+        );
+        let cat_conv_count = ops.iter().filter(|o| o.name == "gemm_cat" || o.name == "coop_gemm_cat").count();
+        assert_eq!(
+            cat_conv_count,
+            2,
+            "SpatialMemoryCell::forward(no_grad) should dispatch fused 3x3 conv2d_act_cat for gates & cand (ops={:?})",
+            ops.iter().map(|o| o.name).collect::<Vec<_>>()
+        );
+        let res_conv_count = ops.iter().filter(|o| o.name == "gemm_res" || o.name == "coop_gemm_res").count();
+        assert_eq!(
+            res_conv_count,
+            1,
+            "SpatialMemoryCell::forward(no_grad) should dispatch fused conv2d_add for fuse_out (ops={:?})",
             ops.iter().map(|o| o.name).collect::<Vec<_>>()
         );
 

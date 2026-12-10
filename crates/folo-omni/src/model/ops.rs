@@ -134,13 +134,13 @@ impl GnResBlock {
         let h = self.norm1.forward_act(x, NormAct::Silu)?;
         let h = self.conv1.forward(&h)?;
         let h = self.norm2.forward_act(&h, NormAct::Silu)?;
-        let h = self.conv2.forward(&h)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,
             None => x.clone(),
         };
         let res = match_dtype(&res, h.dtype())?;
-        Ok(h.add(&res)?)
+        let p = self.conv2.config().params();
+        Ok(h.conv2d_add(&self.conv2.weight, self.conv2.bias.as_ref(), &res, &p)?)
     }
 }
 

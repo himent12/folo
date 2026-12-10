@@ -19,8 +19,10 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
     match name {
         "conv2d_depthwise" => super::conv::depthwise_fits(spec),
         "conv2d_depthwise_grad" => super::conv::depthwise_grad_fits(spec),
-        "conv_split_finish" => super::conv::split_fits(spec),
-        "gemm" | "gemm_cat" | "gemm_sites" => {
+        "conv_split_finish" => super::conv::split_fits(spec) && !spec.get_bool("HAS_RESIDUAL"),
+        "conv_split_finish_res" => super::conv::split_fits(spec) && spec.get_bool("HAS_RESIDUAL"),
+        "conv_up2x_split_finish" => super::conv::split_fits(spec),
+        "gemm" | "gemm_cat" | "gemm_sites" | "gemm_res" => {
             let cfg = super::gemm::TileConfig {
                 bm: spec.get_u32("BM", 128),
                 bn: spec.get_u32("BN", 128),
@@ -28,9 +30,36 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 tm: spec.get_u32("TM", 8),
                 tn: spec.get_u32("TN", 8),
             };
-            cfg.valid() && cat_fits && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", cfg.bk.min(16)))
+            let (has_res, sites, cat, up2x, split, mode) = (
+                spec.get_bool("HAS_RESIDUAL"),
+                spec.get_bool("SITES"),
+                u("CAT", 1),
+                spec.get_bool("UP2X"),
+                spec.get_bool("SPLIT"),
+                spec.get_u32("CONV_MODE", 0),
+            );
+            let extra_ok = match name {
+                "gemm_res" => has_res && !split && !sites && cat == 1 && !up2x,
+                "gemm_sites" => sites && !has_res && cat == 1 && !up2x,
+                "gemm_cat" => {
+                    (2..=super::gemm_cat::MAX_CAT_PARTS).contains(&cat) && !has_res && !sites && !up2x
+                }
+                _ => {
+                    !has_res
+                        && !sites
+                        && cat == 1
+                        && (!up2x
+                            || (mode == 1
+                                && !spec.get_bool("SUBPIXEL")
+                                && !(spec.get_bool("VEC_C") && !split)))
+                }
+            };
+            cfg.valid()
+                && cat_fits
+                && extra_ok
+                && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", cfg.bk.min(16)))
         }
-        "coop_gemm" | "coop_gemm_cat" | "coop_gemm_sites" => {
+        "coop_gemm" | "coop_gemm_cat" | "coop_gemm_sites" | "coop_gemm_res" => {
             let cfg = super::coop::CoopConfig {
                 bm: spec.get_u32("BM", 128),
                 bn: spec.get_u32("BN", 128),
@@ -50,7 +79,31 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 }
                 Some(_) => false,
             };
-            cfg.valid() && cat_fits && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8)) && dx_ok
+            let (has_res, sites, cat, up2x, split, mode) = (
+                spec.get_bool("HAS_RESIDUAL"),
+                spec.get_bool("SITES"),
+                u("CAT", 1),
+                spec.get_bool("UP2X"),
+                spec.get_bool("SPLIT"),
+                spec.get_u32("CONV_MODE", 0),
+            );
+            let extra_ok = match name {
+                "coop_gemm_res" => has_res && !split && !sites && cat == 1 && !up2x,
+                "coop_gemm_sites" => sites && !has_res && cat == 1 && !up2x,
+                "coop_gemm_cat" => {
+                    (2..=super::gemm_cat::MAX_CAT_PARTS).contains(&cat) && !has_res && !sites && !up2x
+                }
+                _ => {
+                    !has_res
+                        && !sites
+                        && cat == 1
+                        && (!up2x
+                            || (mode == 1
+                                && !spec.get_bool("SUBPIXEL")
+                                && !(spec.get_bool("VEC_C") && !split)))
+                }
+            };
+            cfg.valid() && cat_fits && extra_ok && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8)) && dx_ok
         }
         "ew1" | "ew2" | "ew3" => rank && (1..=4).contains(&u("KIND", 1)) && u("BCAST", 0) < 8,
         "binary" => rank && u("BCAST", 0) < 4,
@@ -395,10 +448,16 @@ mod tests {
             ("avg_2x2_s2_bwd_vec4", sp!(f16)),
             ("adaptive_gap_bwd", sp!(VEC4 = true)),
             ("conv_split_finish", sp!(S = 8)),
+            ("conv_split_finish_res", sp!(S = 4, HAS_RESIDUAL = true)),
+            ("conv_up2x_split_finish", sp!(S = 4, HAS_BIAS = true)),
             ("gemm", sp!(BM = 64, BN = 128, BK = 16, TM = 4, TN = 8)),
-            ("gemm_cat", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, CAT = 4)),
+            ("gemm_res", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, HAS_RESIDUAL = true)),
+            ("gemm_cat", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, CAT = 4, CONV_MODE = 1)),
             ("gemm_sites", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, SITES = true)),
             ("coop_gemm_sites", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, SITES = true)),
+            ("coop_gemm_res", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, HAS_RESIDUAL = true)),
+            ("coop_gemm_cat", sp!(BM = 32, BN = 32, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, CAT = 2)),
+            ("coop_gemm", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, UP2X = true)),
             ("ew2", sp!(KIND = 3, RANK = 8)),
             ("move", sp!(EB = 2, MODE = 1, RANK = 0)),
             ("move_vec4", sp!(MODE = 1, RANK = 0)),
@@ -440,6 +499,28 @@ mod tests {
         let bad = [
             ("conv_split_finish", sp!(S = u32::MAX)),
             ("conv_split_finish", sp!(S = 9)),
+            ("conv_split_finish", sp!(S = 4, HAS_RESIDUAL = true)),
+            ("conv_split_finish_res", sp!(S = 9, HAS_RESIDUAL = true)),
+            ("conv_split_finish_res", sp!(S = 4)),
+            ("conv_up2x_split_finish", sp!(S = 9)),
+            ("gemm", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, HAS_RESIDUAL = true)),
+            ("gemm", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, UP2X = true, CONV_MODE = 0)),
+            (
+                "gemm",
+                sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, UP2X = true, CONV_MODE = 1, VEC_C = true),
+            ),
+            ("gemm_res", sp!(BM = 65536, HAS_RESIDUAL = true)),
+            ("gemm_res", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4)),
+            ("gemm_res", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, HAS_RESIDUAL = true, SPLIT = true)),
+            ("coop_gemm", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, HAS_RESIDUAL = true)),
+            ("coop_gemm", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, UP2X = true, CONV_MODE = 0)),
+            (
+                "coop_gemm",
+                sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, UP2X = true, CONV_MODE = 1, VEC_C = true),
+            ),
+            ("coop_gemm_res", sp!(BK = 65536, HAS_RESIDUAL = true)),
+            ("coop_gemm_res", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2)),
+            ("coop_gemm_cat", sp!(BM = 32, BN = 32, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, CAT = 1)),
             ("max_pool2d", sp!(TILED = true, KH = 8, KW = 5)),
             ("max_pool2d", sp!(TILED = true, KH = 1, KW = 3)),
             ("max_pool2d", sp!(TILED = true, KH = i(5), KW = 5)),

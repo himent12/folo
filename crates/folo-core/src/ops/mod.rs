@@ -1,5 +1,6 @@
 //! Tensor ops: argument validation, backend dispatch, and autograd recording.
 
+mod conv_up2x;
 mod copy;
 mod elementwise;
 mod flash_attn;

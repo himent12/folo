@@ -247,3 +247,191 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
         gpu_eng.plan_refusal()
     );
 }
+
+#[test]
+fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
+    let ctx = match folo_gpu::GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("note: skipping GPU test, no adapter: {e}");
+            return;
+        }
+    };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
+        return;
+    }
+    let dev = Device::Gpu(32);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+
+    let mut rng = Rng::seed(910);
+    let cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        3,
+        2,
+        WorldActionConfig::Discrete { num_actions: 5 },
+    )
+    .with_memory_channels(8)
+    .with_reward_done(true)
+    .with_object_prior(false);
+
+    let mut model = FoloOmniModel::new(cfg, &mut Rng::seed(911)).unwrap();
+    perturb_zero_inits(&model, &mut rng);
+
+    // 1. Verify .folo checkpoint compatibility: every UpStage conv weight stays [C_out, C_in, 3, 3].
+    let up_weights: Vec<_> =
+        model.named_parameters().into_iter().filter(|(n, _)| n.contains(".up.conv.weight")).collect();
+    assert!(up_weights.len() >= 2, "expected UpStage conv weights in OmniDynamicsCore");
+    for (name, p) in &up_weights {
+        assert_eq!(p.dims().len(), 4, "{name} rank");
+        assert_eq!(&p.dims()[2..4], &[3, 3], "{name} must keep 3x3 .folo weight shape");
+    }
+
+    model.to_device(dev).unwrap();
+    let x = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+    let ctx_t = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+    let t = Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap().to_device(dev).unwrap();
+    let tau = Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap().to_device(dev).unwrap();
+    let act = Tensor::from_slice(&[1u32, 4], [2]).unwrap().to_device(dev).unwrap();
+
+    // Warmup pipelines before tracing.
+    {
+        let _ng = no_grad();
+        let _ = model.predict_velocity_omni(&x, &ctx_t, &t, &tau, &act, None, None, true).unwrap();
+    }
+
+    // 2. Trace both no_grad inference and grad-enabled training forward passes.
+    for is_train in [false, true] {
+        ctx.trace_begin();
+        let _out = if is_train {
+            model.predict_velocity_omni(&x, &ctx_t, &t, &tau, &act, None, None, true).unwrap()
+        } else {
+            let _ng = no_grad();
+            model.predict_velocity_omni(&x, &ctx_t, &t, &tau, &act, None, None, true).unwrap()
+        };
+        let ops = ctx.trace_end();
+        let names: Vec<_> = ops.iter().map(|o| o.name).collect();
+        let up2x_packs = names.iter().filter(|&&n| n == "conv2d_up2x_pack").count();
+        let upsamples = names.iter().filter(|&&n| n.starts_with("upsample")).count();
+        assert_eq!(
+            up2x_packs,
+            up_weights.len(),
+            "train={is_train}: expected {0} conv2d_up2x_pack dispatches, got {up2x_packs}",
+            up_weights.len()
+        );
+        assert_eq!(upsamples, 0, "train={is_train}: expected 0 upsample dispatches in OmniDynamicsCore");
+        if ctx.caps().max_storage_buffers >= 5 {
+            let res_convs = names.iter().filter(|&&n| n == "gemm_res" || n == "coop_gemm_res").count();
+            assert!(
+                res_convs >= 9,
+                "train={is_train}: expected >= 9 fused conv2d_add dispatches in OmniDynamicsCore, got {res_convs}"
+            );
+        }
+        if ctx.caps().max_storage_buffers >= folo_gpu::kernels::gemm_cat::CAT_STORAGE_BUFFERS {
+            let cat_convs = names.iter().filter(|&&n| n == "gemm_cat" || n == "coop_gemm_cat").count();
+            assert!(
+                cat_convs >= 2,
+                "train={is_train}: expected >= 2 fused 3x3 conv2d_act_cat dispatches in SpatialMemoryCell, got {cat_convs}"
+            );
+        }
+    }
+
+    // 3. Verify vision encoder GnResBlock also dispatches fused conv2d_add.
+    if ctx.caps().max_storage_buffers >= 5 {
+        let _ng = no_grad();
+        let _ = model.forward_vision(&x).unwrap();
+        ctx.trace_begin();
+        let _ = model.forward_vision(&x).unwrap();
+        let ops = ctx.trace_end();
+        let res_convs = ops.iter().filter(|o| o.name == "gemm_res" || o.name == "coop_gemm_res").count();
+        assert!(res_convs >= 1, "expected GnResBlock fused conv2d_add in forward_vision, got {res_convs}");
+    }
+}
+
+#[test]
+fn omni_backward_consuming_bit_exact_parity_cpu_and_gpu() {
+    let mut rng = Rng::seed(920);
+    let cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        3,
+        2,
+        WorldActionConfig::Discrete { num_actions: 5 },
+    )
+    .with_memory_channels(8)
+    .with_reward_done(true)
+    .with_object_prior(true);
+
+    let cpu_model = FoloOmniModel::new(cfg, &mut Rng::seed(921)).unwrap();
+    perturb_zero_inits(&cpu_model, &mut rng);
+
+    let x_c = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
+    let ctx_c = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
+    let t_c = Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap();
+    let tau_c = Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap();
+    let act_c = Tensor::from_slice(&[1u32, 4], [2]).unwrap();
+
+    let eval_loss = |m: &FoloOmniModel, dev: Device, amp: bool| -> Tensor {
+        let x = x_c.to_device(dev).unwrap();
+        let ctx = ctx_c.to_device(dev).unwrap();
+        let t = t_c.to_device(dev).unwrap();
+        let tau = tau_c.to_device(dev).unwrap();
+        let act = act_c.to_device(dev).unwrap();
+        folo_core::with_autocast(amp, || {
+            let y = m.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, true).unwrap();
+            let fp = y.future_pyramid.as_ref().unwrap();
+            let v = y.velocity.to_dtype(DType::F32)?.square()?.mean_all()?;
+            let r = y.reward.as_ref().unwrap().to_dtype(DType::F32)?.square()?.mean_all()?;
+            let d = y.done_logits.as_ref().unwrap().to_dtype(DType::F32)?.square()?.mean_all()?;
+            let f = fp.f3.to_dtype(DType::F32)?.square()?.mean_all()?;
+            v.add(&r)?.add(&d)?.add(&f)
+        })
+        .unwrap()
+    };
+
+    let check_parity = |m: &FoloOmniModel, dev: Device, amp: bool, label: &str| {
+        let g_std = eval_loss(m, dev, amp).backward().unwrap();
+        let g_con = eval_loss(m, dev, amp).backward_consuming().unwrap();
+        for (name, p) in m.named_parameters() {
+            match (g_std.get(&p), g_con.get(&p)) {
+                (Some(a), Some(b)) => {
+                    let av: Vec<u32> = a
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_device(Device::Cpu)
+                        .unwrap()
+                        .to_vec::<f32>()
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect();
+                    let bv: Vec<u32> = b
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_device(Device::Cpu)
+                        .unwrap()
+                        .to_vec::<f32>()
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect();
+                    assert_eq!(av, bv, "{label} grad mismatch on {name}");
+                }
+                (None, None) => {}
+                _ => panic!("{label}: gradient presence mismatch on {name}"),
+            }
+        }
+    };
+
+    check_parity(&cpu_model, Device::Cpu, false, "cpu f32");
+
+    if let Some(dev) = gpu() {
+        let mut gpu_model = cpu_model.clone_weights().unwrap();
+        gpu_model.to_device(dev).unwrap();
+        check_parity(&gpu_model, dev, false, "gpu f32");
+        if folo_core::backend::computes_f16(dev) {
+            check_parity(&gpu_model, dev, true, "gpu amp");
+        }
+    }
+}

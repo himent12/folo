@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
-use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, Upsample, checkpoint_module};
+use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::memory::SpatialMemoryCell;
@@ -29,19 +29,17 @@ impl Module for DownLevel {
 }
 
 struct UpStage {
-    up: Upsample,
     conv: Conv2d,
 }
 
 impl UpStage {
     fn new(in_ch: usize, out_ch: usize, rng: &mut Rng) -> Result<Self> {
         let conv = Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).padding(1), rng)?;
-        Ok(Self { up: Upsample::nearest(2), conv })
+        Ok(Self { conv })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let up = self.up.forward(x)?;
-        Ok(self.conv.forward(&up)?)
+        Ok(x.conv2d_up2x(&self.conv.weight, self.conv.bias.as_ref())?)
     }
 }
 

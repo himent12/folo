@@ -312,7 +312,12 @@ impl Tensor {
         }))
     }
 
-    fn check_conv2d(&self, weight: &Tensor, bias: Option<&Tensor>, p: &Conv2dParams) -> Result<Shape> {
+    pub(super) fn check_conv2d(
+        &self,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        p: &Conv2dParams,
+    ) -> Result<Shape> {
         const OP: &str = "conv2d";
         self.check_float(OP)?;
         weight.check_float_like(self, OP)?;

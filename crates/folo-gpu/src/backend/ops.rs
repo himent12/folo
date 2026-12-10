@@ -15,7 +15,6 @@ use super::storage::Dense;
 use super::{BACKEND_NAME, GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::ew::EwOp;
-use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, MAX_CAT_PARTS};
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
 use crate::kernels::strided::{self, Indices};
 use crate::kernels::{conv, layout, optim, pool_grad, pooling};
@@ -689,6 +688,40 @@ impl Backend for GpuBackend {
         })
     }
 
+    fn conv2d_add(
+        &self,
+        x: View<'_>,
+        w: View<'_>,
+        bias: Option<View<'_>>,
+        res: View<'_>,
+        p: &Conv2dParams,
+    ) -> Result<Storage> {
+        self.run_conv2d_add(x, w, bias, res, p)
+    }
+
+    fn conv2d_up2x(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>) -> Result<Storage> {
+        self.run_conv2d_up2x(x, w, bias)
+    }
+
+    fn conv2d_up2x_backward_input(
+        &self,
+        grad: View<'_>,
+        w: View<'_>,
+        input_shape: &Shape,
+    ) -> Result<Storage> {
+        self.run_conv2d_up2x_backward_input(grad, w, input_shape)
+    }
+
+    fn conv2d_up2x_backward_weight_as(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        weight_shape: &Shape,
+        out_dtype: CoreDType,
+    ) -> Result<Storage> {
+        self.run_conv2d_up2x_backward_weight_as(x, grad, weight_shape, out_dtype)
+    }
+
     fn conv2d_act_sites(
         &self,
         x: View<'_>,
@@ -710,46 +743,7 @@ impl Backend for GpuBackend {
         p: &Conv2dParams,
         act: Option<UnaryOp>,
     ) -> Result<Storage> {
-        let unsupported = Error::NotSupported { op: "conv2d_act_cat", backend: BACKEND_NAME };
-        if xs.is_empty()
-            || xs.iter().any(|x| x.shape().rank() != 4)
-            || self.ctx.caps().max_storage_buffers < CAT_STORAGE_BUFFERS
-        {
-            return Err(unsupported);
-        }
-        let (n, _, h, wi) = nchw(xs[0].shape());
-        if xs.iter().any(|x| {
-            let (pn, _, ph, pw) = nchw(x.shape());
-            (pn, ph, pw) != (n, h, wi)
-        }) {
-            return Err(unsupported);
-        }
-        let xs: Vec<View<'_>> = xs.iter().copied().filter(|x| nchw(x.shape()).1 > 0).collect();
-        match xs.len() {
-            1 => return self.conv2d_act(xs[0], w, bias, p, act),
-            2..=MAX_CAT_PARTS => {}
-            _ => return Err(unsupported),
-        }
-        let dtype = xs[0].storage.dtype();
-        let c: usize = xs.iter().map(|x| nchw(x.shape()).1).sum();
-        let mut d = self.conv_desc(&Shape::new(&[n, c, h, wi]), w.shape(), p, dtype);
-        d.act = conv_act(act).ok_or(unsupported.clone())?;
-        if !d.is_pointwise() || d.groups != 1 || n > 65535 {
-            return Err(unsupported);
-        }
-        let mut parts = Vec::with_capacity(xs.len());
-        for x in &xs {
-            let Some(at) = conv_input(x) else { return Err(unsupported) };
-            parts.push(conv::ConvPart { buf: self.buf(x)?, channels: nchw(x.shape()).1, at });
-        }
-        let _p = profile::scope(|| format!("conv_cat {} {}", xs.len(), conv_label(&d)));
-        let (oh, ow) = d.output().core()?;
-        self.alloc_wrap(dtype, d.n * d.c_out * oh * ow, |out| {
-            let (wd, bd) = (self.dense(&w)?, self.dense_opt(&bias)?);
-            conv::conv2d_cat(&self.ctx, &d, &parts, wd.raw(), bd.as_ref().map(Dense::raw), out)
-                .map(drop)
-                .core()
-        })
+        self.run_conv2d_act_cat(xs, w, bias, p, act)
     }
 
     fn batch_norm_act(

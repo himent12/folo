@@ -33,8 +33,23 @@ pub(crate) fn tap_mask_setup(
     kw_n: u32,
     dh_n: u32,
     dw_n: u32,
+    coords: (&str, &str, &str, &str, &str),
+    base_var: &str,
+    extra_consts: &str,
+) -> String {
+    tap_mask_setup_with(kh_n, kw_n, dh_n, dw_n, coords, base_var, "offB + ", extra_consts)
+}
+
+/// [`tap_mask_setup`] with a configurable `base_prefix` (empty for `CAT > 1` where `cat_b` adds per-part offsets).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tap_mask_setup_with(
+    kh_n: u32,
+    kw_n: u32,
+    dh_n: u32,
+    dw_n: u32,
     (h_var, w_var, sign, h_lim, w_lim): (&str, &str, &str, &str, &str),
     base_var: &str,
+    base_prefix: &str,
     extra_consts: &str,
 ) -> String {
     let mut s = String::from("  var vm = 0u;\n  if (cjok) {\n");
@@ -51,7 +66,7 @@ pub(crate) fn tap_mask_setup(
     }
     let _ = writeln!(
         s,
-        "  }}\n  let {base_var} = offB + bitcast<u32>({h_var} * i32({w_lim}) + {w_var});\n  {extra_consts}"
+        "  }}\n  let {base_var} = {base_prefix}bitcast<u32>({h_var} * i32({w_lim}) + {w_var});\n  {extra_consts}"
     );
     s
 }
@@ -115,7 +130,7 @@ pub fn conv2d_sites(
         d,
         (&dense, &g),
         (oh, ow),
-        (weight, x, bias, y, Some(sites)),
+        (weight, x, bias, y, split::ConvExtra::Sites(sites)),
         (1, None, None, !d.is_pointwise()),
     )
 }

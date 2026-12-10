@@ -6,17 +6,22 @@ mod forward;
 mod input_grad;
 mod sites;
 pub(crate) mod split;
+mod up2x;
 mod weight_grad;
 
 pub use forward::{
-    ConvInput, ConvPart, ConvPlan, conv2d, conv2d_cat, conv2d_input, conv2d_with_config, conv2d_with_plan,
+    ConvInput, ConvPart, ConvPlan, conv2d, conv2d_cat, conv2d_input, conv2d_input_add, conv2d_with_config,
+    conv2d_with_plan,
 };
 pub use input_grad::conv2d_backward_input;
 pub(crate) use input_grad::{
     PHASE_PIXEL, Phase, subpixel_epilogue_coop, subpixel_epilogue_gemm, subpixel_spec_params,
 };
 pub use sites::conv2d_sites;
-pub(crate) use sites::{SITES_BINDING, SITES_LIVE, forward_column, tap_mask_load, tap_mask_setup};
+pub(crate) use sites::{
+    SITES_BINDING, SITES_LIVE, forward_column, tap_mask_load, tap_mask_setup, tap_mask_setup_with,
+};
+pub use up2x::{Up2xDesc, conv2d_up2x, conv2d_up2x_backward_input, conv2d_up2x_backward_weight_as};
 #[cfg(test)]
 pub(crate) use weight_grad::{LAST_ROUTE, WgradRoute, finish_wgrad};
 pub(crate) use weight_grad::{
@@ -32,6 +37,11 @@ pub(crate) static DEFS: &[&crate::pipeline::KernelDef] = &[
     &input_grad::PHASE_PACK,
     &input_grad::SUBPIXEL_PACK,
     &split::SPLIT_FINISH,
+    &split::SPLIT_FINISH_RES,
+    &split::UP2X_SPLIT_FINISH,
+    &up2x::UP2X_PACK,
+    &up2x::UP2X_DX_PACK,
+    &up2x::UP2X_DW_FOLD,
     &weight_grad::WGRAD_REDUCE,
 ];
 

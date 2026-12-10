@@ -87,6 +87,48 @@ pub(crate) fn part_table(d: &GemmDesc, parts: &[CatPart<'_>]) -> Result<([u32; 1
     Ok((table, vec))
 }
 
+/// Checks `parts` for a general (non-pointwise) ungrouped conv `d` and returns its `CAT_WORD` table.
+pub(crate) fn conv_part_table(
+    d: &super::conv::Conv2dDesc,
+    parts: &[super::conv::ConvPart<'_>],
+) -> Result<[u32; 12]> {
+    if !(2..=MAX_CAT_PARTS).contains(&parts.len()) {
+        return Err(shape_err(format!("conv2d_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())));
+    }
+    if d.groups != 1 {
+        return Err(shape_err("conv2d_cat: only ungrouped convs are supported"));
+    }
+    if parts.iter().map(|p| p.channels).sum::<usize>() != d.c_in || parts.iter().any(|p| p.channels == 0) {
+        return Err(shape_err(format!("conv2d_cat: parts must be non-empty and sum to C_in={}", d.c_in)));
+    }
+    let hw = super::prod(&[d.h, d.w])?;
+    let u =
+        |v: usize| u32::try_from(v).map_err(|_| GpuError::Limit(format!("{v} does not fit a u32 parameter")));
+    let (mut table, mut end) = ([0u32; 12], 0usize);
+    for (i, p) in parts.iter().enumerate() {
+        let image = super::prod(&[p.channels, hw])?;
+        if d.n > 1 && p.at.n_stride < image {
+            return Err(shape_err(format!(
+                "conv2d_cat: part {i} images {} elements apart overlap ({image} each)",
+                p.at.n_stride
+            )));
+        }
+        let last = match d.n.checked_sub(1) {
+            Some(last_img) if image > 0 => last_img
+                .checked_mul(p.at.n_stride)
+                .and_then(|v| v.checked_add(p.at.offset)?.checked_add(image))
+                .ok_or_else(|| shape_err("conv2d_cat: part input extent overflows"))?,
+            _ => 0,
+        };
+        check_buf(p.buf, last, d.dtype, "conv2d_cat part")?;
+        end += p.channels;
+        table[i] = u(end)?;
+        table[4 + i] = u(p.at.offset)?;
+        table[8 + i] = u(p.at.n_stride)?;
+    }
+    Ok(table)
+}
+
 /// `C = alpha · A · cat(parts) (+ bias) → act` reading `parts` in place (tensor cores for f16 when enabled).
 pub fn gemm_cat(
     ctx: &GpuContext,

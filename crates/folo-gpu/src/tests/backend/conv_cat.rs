@@ -111,9 +111,16 @@ fn concatenations_it_cannot_read_in_place_fall_back() {
     let t = b.transpose(2, 3).unwrap();
     let w = |co, ci, k, seed| to(&randn(&[co, ci, k, k], seed));
     let bias = |co, seed| to(&randn(&[co], seed));
+    // General ungrouped 3x3 conv_cat now runs fused in place.
+    let (w3, b3) = (w(5, 8, 3, 4), bias(5, 3));
+    let (out3, ops3) = traced(&[&a, &b], || direct(&[&a, &b], &w3, &b3, &p, None));
+    assert!(one_cat_gemm(&ops3), "3x3 conv_cat should run in place, got {ops3:?}");
+    let got3 = Tensor::from_storage(out3.expect("3x3 read in place"), [2, 5, 4, 4]).unwrap();
+    assert_close_t(&got3, &cpu_cat(&[&a, &b], &w3, &b3, &p, None), 1e-4, 1e-4, "3x3 in-place");
+
     let cases = [
-        ("3x3", vec![&a, &b], w(5, 8, 3, 4), bias(5, 3), p),
         ("grouped", vec![&a, &b], w(4, 4, 1, 5), bias(4, 6), Conv2dParams { groups: 2, ..p }),
+        ("depthwise", vec![&a, &b], w(8, 1, 3, 5), bias(8, 6), Conv2dParams { groups: 8, ..p }),
         ("strided part", vec![&a, &t], w(5, 8, 1, 7), bias(5, 3), p),
         ("five parts", vec![&a, &b, &e, &a, &e], w(5, 16, 1, 9), bias(5, 3), p),
     ];

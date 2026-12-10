@@ -162,6 +162,173 @@ fn wrap_bn(
     Ok((Tensor::wrap(a, s0, op)?, Tensor::wrap(b, cs.clone(), op)?, Tensor::wrap(c, cs, op)?))
 }
 
+fn push_unique_cell(saved: &mut SmallVec<[(Arc<crate::storage::StorageCell>, u64); 2]>, t: &Tensor) {
+    if !saved.iter().any(|(c, _)| Arc::ptr_eq(c, t.cell())) {
+        saved.push(t.saved_cell());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv2d_act_cat_train_try(
+    xs: &[&Tensor],
+    w_run: &Tensor,
+    b_run: Option<&Tensor>,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    p: &Conv2dParams,
+    act: Option<UnaryOp>,
+    autocast: bool,
+) -> Result<Option<Tensor>> {
+    const OP: &str = "conv2d_act_cat";
+    let first = xs[0];
+    let Some((n, c_total, h, wi)) = first.dims4().ok().and_then(|(n, mut c, h, w)| {
+        for &x in &xs[1..] {
+            let (n2, c2, h2, w2) = x.dims4().ok()?;
+            if (n2, h2, w2) != (n, h, w) {
+                return None;
+            }
+            c = c.checked_add(c2)?;
+        }
+        Some((n, c, h, w))
+    }) else {
+        return Ok(None);
+    };
+    if c_total == 0 {
+        return Ok(None);
+    }
+    let Some(out_shape) = conv_out_shape_dims((n, c_total, h, wi), w_run, b_run, p) else {
+        return Ok(None);
+    };
+    let b = first.backend()?;
+    let Some(storage) =
+        conv_views_opt(xs, w_run, b_run, None, |vs, wv, bv, _| b.conv2d_act_cat(vs, wv, bv, p, act))?
+    else {
+        return Ok(None);
+    };
+    let out = Tensor::wrap(storage, out_shape, OP)?;
+    let mut inputs: SmallVec<[&Tensor; 10]> = SmallVec::with_capacity(xs.len() + 2);
+    inputs.extend_from_slice(xs);
+    inputs.push(weight);
+    inputs.extend(bias);
+    if !Tensor::needs_track(&inputs) {
+        return Ok(Some(out));
+    }
+    let x_reqs: SmallVec<[bool; 8]> = xs.iter().map(|x| x.requires_grad()).collect();
+    let x_chs: SmallVec<[usize; 8]> = xs.iter().map(|x| x.dims()[1]).collect();
+    let (any_x_req, w_req) = (x_reqs.iter().any(|&r| r), weight.requires_grad());
+    let mut saved = SmallVec::new();
+    let y_saved = act.is_some().then(|| {
+        let d = out.detach();
+        push_unique_cell(&mut saved, &d);
+        d
+    });
+    let xs_saved: SmallVec<[Tensor; 8]> = if w_req {
+        xs.iter()
+            .map(|x| {
+                let d = x.detach();
+                push_unique_cell(&mut saved, &d);
+                d
+            })
+            .collect()
+    } else {
+        SmallVec::new()
+    };
+    let w_in = any_x_req.then(|| {
+        let d = if autocast { w_run.clone() } else { weight.detach() };
+        push_unique_cell(&mut saved, &d);
+        if autocast {
+            push_unique_cell(&mut saved, weight);
+        }
+        d
+    });
+    let (cat_shape, w_shape, w_dtype) =
+        (Shape::new(&[n, c_total, h, wi]), weight.shape().clone(), weight.dtype());
+    let bias_info = bias.map(|b| (b.requires_grad(), b.dtype()));
+    let p = *p;
+    Ok(Some(out.track_only_saved(OP, &inputs, saved, move |g| {
+        let dz = match act {
+            None => g.contiguous()?,
+            Some(UnaryOp::Sigmoid) => {
+                let y = y_saved.as_ref().unwrap();
+                let deriv = y.rsub_scalar(1.0)?.mul(y)?;
+                g.mul(&deriv)?.contiguous()?
+            }
+            Some(UnaryOp::Tanh) => {
+                let y = y_saved.as_ref().unwrap();
+                let deriv = y.square()?.rsub_scalar(1.0)?;
+                g.mul(&deriv)?.contiguous()?
+            }
+            _ => unreachable!("unsupported training conv2d_act_cat activation"),
+        };
+        let mut gs: SmallVec<[Option<Tensor>; 2]> = SmallVec::with_capacity(x_chs.len() + 2);
+        if any_x_req {
+            if cat_shape.numel() == 0 || dz.numel() == 0 {
+                for (&c_i, &req) in x_chs.iter().zip(&x_reqs) {
+                    gs.push(
+                        req.then(|| Tensor::zeros_with([n, c_i, h, wi], dz.dtype(), dz.device()))
+                            .transpose()?,
+                    );
+                }
+            } else {
+                let be = dz.backend()?;
+                let s = with_views_of([&dz, w_in.as_ref().unwrap()], |[gv, wv]| {
+                    be.conv2d_backward_input(gv, wv, &cat_shape, &p)
+                })?;
+                let dx = Tensor::wrap(s, cat_shape.clone(), "conv2d_backward_input")?;
+                let mut off = 0usize;
+                for (&c_i, &req) in x_chs.iter().zip(&x_reqs) {
+                    gs.push(req.then(|| dx.narrow(1, off, c_i)).transpose()?);
+                    off += c_i;
+                }
+            }
+        } else {
+            gs.extend(std::iter::repeat_n(None, x_chs.len()));
+        }
+        let gw = if w_req {
+            if w_shape.numel() == 0 || dz.numel() == 0 {
+                Some(Tensor::zeros_with(&w_shape, w_dtype, dz.device())?)
+            } else {
+                let [o, _, kh, kw] = *w_shape.dims() else { unreachable!("conv2d weight is 4-D") };
+                let be = dz.backend()?;
+                let mut parts: SmallVec<[Tensor; 8]> = SmallVec::with_capacity(xs_saved.len());
+                for (x_i, &c_i) in xs_saved.iter().zip(&x_chs) {
+                    if c_i == 0 {
+                        continue;
+                    }
+                    let ps = Shape::new(&[o, c_i, kh, kw]);
+                    let s = with_views_of([x_i, &dz], |[xv, gv]| {
+                        if autocast {
+                            be.conv2d_backward_weight_as(xv, gv, &ps, &p, w_dtype)
+                        } else {
+                            be.conv2d_backward_weight(xv, gv, &ps, &p)
+                        }
+                    })?;
+                    parts.push(Tensor::wrap(s, ps, "conv2d_backward_weight")?);
+                }
+                Some(if parts.len() == 1 { parts.pop().unwrap() } else { Tensor::cat(&parts, 1)? })
+            }
+        } else {
+            None
+        };
+        gs.push(gw);
+        if let Some((b_req, bd)) = bias_info {
+            let gb = b_req
+                .then(|| {
+                    if dz.numel() == 0 {
+                        Tensor::zeros_with([w_shape.dims()[0]], bd, dz.device())
+                    } else if autocast {
+                        dz.reduce_sum_as([0, 2, 3], false, bd)
+                    } else {
+                        dz.sum([0, 2, 3], false)
+                    }
+                })
+                .transpose()?;
+            gs.push(gb);
+        }
+        Ok(gs)
+    })))
+}
+
 impl Tensor {
     /// Inference-fused `act(conv2d(self, weight) + bias)`; falls back to `conv2d_with` + `unary` when recording or unsupported.
     pub fn conv2d_act(
@@ -192,6 +359,10 @@ impl Tensor {
     }
 
     /// [`Tensor::conv2d_act`] over `Tensor::cat(xs, 1)` without materialising the concatenation when supported.
+    ///
+    /// Supports both inference and autograd training on GPU (`act` in `{None, Sigmoid, Tanh}` fused directly;
+    /// other activations run fused linear `conv2d_act_cat(..., None)` followed by `unary`), computing exact
+    /// per-branch input and weight gradients without ever materialising `Tensor::cat(xs, 1)`.
     pub fn conv2d_act_cat(
         xs: &[&Tensor],
         weight: &Tensor,
@@ -204,7 +375,36 @@ impl Tensor {
             return first.conv2d_act(weight, bias, p, act);
         }
         let rec = conv_records(xs, weight, bias);
-        if !rec && can_autocast_conv2d(xs, weight, bias) {
+        if rec {
+            if !first.device().is_cpu() && p.groups == 1 {
+                if let Some(op) = act
+                    && !matches!(op, UnaryOp::Sigmoid | UnaryOp::Tanh)
+                {
+                    return Self::conv2d_act_cat(xs, weight, bias, p, None)?.unary(op);
+                }
+                if can_autocast_conv2d(xs, weight, bias) {
+                    let xs16: SmallVec<[Tensor; 8]> =
+                        xs.iter().map(|x| x.to_dtype(DType::F16)).collect::<Result<_>>()?;
+                    let (w16, b16) = {
+                        let _g = no_grad();
+                        (weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)
+                    };
+                    let refs: SmallVec<[&Tensor; 8]> = xs16.iter().collect();
+                    if let Some(out) =
+                        conv2d_act_cat_train_try(&refs, &w16, b16.as_ref(), weight, bias, p, act, true)?
+                    {
+                        return Ok(out);
+                    }
+                } else if conv_uniform(xs, weight, bias, "conv2d_act_cat")
+                    && let Some(out) =
+                        conv2d_act_cat_train_try(xs, weight, bias, weight, bias, p, act, false)?
+                {
+                    return Ok(out);
+                }
+            }
+            return Tensor::cat(xs, 1)?.conv2d_act(weight, bias, p, act);
+        }
+        if can_autocast_conv2d(xs, weight, bias) {
             let (xs16, w16, b16) = cast_conv_f16(xs, weight, bias, "conv2d_act_cat")?;
             let refs: SmallVec<[&Tensor; 8]> = xs16.iter().collect();
             return Self::conv2d_act_cat(&refs, &w16, b16.as_ref(), p, act);
@@ -219,8 +419,7 @@ impl Tensor {
             }
             Some((n, c, h, w))
         });
-        if !rec
-            && conv_uniform(xs, weight, bias, "conv2d_act_cat")
+        if conv_uniform(xs, weight, bias, "conv2d_act_cat")
             && let Some(shape) = cat_dims.and_then(|d| conv_out_shape_dims(d, weight, bias, p))
         {
             let b = first.backend()?;
