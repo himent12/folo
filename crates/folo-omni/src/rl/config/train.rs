@@ -418,6 +418,12 @@ impl OmniRlTrainConfig {
                 self.ppo_clip_eps
             )));
         }
+        if self.ppo_epochs > 1 && self.ppo_clip_eps == 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniRlTrainConfig: ppo_epochs ({}) > 1 requires ppo_clip_eps > 0.0 to guard multi-epoch policy reuse",
+                self.ppo_epochs
+            )));
+        }
         if !self.curiosity_beta.is_finite() || self.curiosity_beta < 0.0 {
             return Err(OmniError::Invalid(format!(
                 "OmniRlTrainConfig: curiosity_beta must be finite and >= 0.0, got {}",

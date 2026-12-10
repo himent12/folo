@@ -558,9 +558,10 @@ fn folo_io_roundtrip_geospatial_q_critic_simnorm_and_legacy_v1_compat() {
     model.return_normalizer.update(&[-5.0, 0.0, 3.0, 12.0]).unwrap();
     model.eval();
 
-    // 1. In-memory bytes round-trip (wasm32-clean path).
+    // 1. In-memory bytes round-trip (wasm32-clean path) — v2 fields bump spec to 2.
     let bytes = write_omni_actor_critic_to_bytes(&model, &space, None).unwrap();
     let (loaded_bytes, meta_bytes) = load_omni_actor_critic_from_bytes(bytes, Device::Cpu).unwrap();
+    assert_eq!(meta_bytes.spec, folo_omni::OMNI_RL_FORMAT_SPEC);
     assert_eq!(meta_bytes.config, cfg);
     assert_eq!(meta_bytes.config.feature_mode, OmniRlFeatureMode::GeoSpatial);
     assert_eq!(meta_bytes.config.simnorm_groups, 8);

@@ -314,7 +314,7 @@ impl OmniActorCritic {
                 q_logits.dims()
             ))
         })?;
-        if a == 0 || k != self.config.twohot.num_bins {
+        if b == 0 || a == 0 || k != self.config.twohot.num_bins {
             return Err(OmniError::Invalid(format!(
                 "OmniActorCritic::gather_action_q_logits: invalid shape [{b}, {a}, {k}]"
             )));
@@ -559,7 +559,7 @@ impl Module for OmniActorCritic {
 /// Computes:
 /// - `pi_base = pi_old.unwrap_or(pi.detach())`
 /// - `A_Q(s, a) = (Q(s, a).detach() - sum_{a'} pi_base(a'|s) * Q(s, a').detach()) / return_scale`
-///   (optionally divided by on-device RMS `max(sqrt(mean(A_Q^2)), 1e-3)` when `whiten_adv = true`),
+///   (optionally divided by on-device RMS `max(sqrt(mean(A_Q^2)), 0.1)` when `whiten_adv = true`),
 /// - When `ppo_clip_eps == 0.0` (or `pi_old` is `None`):
 ///   `L_actor = E_s [ w_s * sum_a pi(a|s) * (entropy_coef * log pi(a|s) - A_Q(s, a)) ]`,
 /// - When `ppo_clip_eps > 0.0` and `pi_old` is `Some`:

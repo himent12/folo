@@ -31,15 +31,29 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let mut last_mean_val = 0.0f32;
         let mut any_ok = false;
 
-        // Cache detached policy probabilities once for Q-critic expected-value logging (`V_k = sum pi Q_k`).
+        // Cache detached policy probabilities and broadcast slow-reg weights once outside the epoch loop.
         let policy_probs_det = if use_q {
             let _ng = no_grad();
             Some(with_autocast(false, || self.actor_critic.forward_actor(imag_feats)?.discrete_probs())?)
         } else {
             None
         };
+        let w_all = if use_q && self.cfg.critic_slow_reg > 0.0 && q_target_all_flat.is_some() {
+            let hb = imag_feats.dims()[0];
+            let num_actions = self.actor_critic.q_critics.as_ref().expect("q_critics active").num_actions();
+            Some(
+                weights_t
+                    .reshape([hb, 1])?
+                    .broadcast_to([hb, num_actions])?
+                    .contiguous()?
+                    .reshape([hb * num_actions])?,
+            )
+        } else {
+            None
+        };
 
-        for _epoch in 0..epochs {
+        for epoch in 0..epochs {
+            let is_last_epoch = epoch + 1 == epochs;
             let mut mean_val_out = 0.0f32;
             let loss_tensor = with_autocast(self.cfg.amp, || -> Result<Tensor> {
                 if use_q {
@@ -50,20 +64,10 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     })?;
                     let q_logits_list = self.actor_critic.forward_q_critic_logits(imag_feats)?;
                     let (hb, num_actions, num_bins) = q_logits_list[0].dims3()?;
-                    let w_all = if self.cfg.critic_slow_reg > 0.0 && q_target_all_flat.is_some() {
-                        Some(
-                            weights_t
-                                .reshape([hb, 1])?
-                                .broadcast_to([hb, num_actions])?
-                                .contiguous()?
-                                .reshape([hb * num_actions])?,
-                        )
-                    } else {
-                        None
-                    };
 
                     let mut sum_loss: Option<Tensor> = None;
-                    let mut decoded_vs = Vec::with_capacity(q_logits_list.len());
+                    let mut decoded_vs =
+                        if is_last_epoch { Vec::with_capacity(q_logits_list.len()) } else { Vec::new() };
                     let probs = policy_probs_det.as_ref().expect("policy probs cached for Q-critic");
 
                     for q_logits in &q_logits_list {
@@ -88,15 +92,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                             None => k_loss,
                         });
 
-                        let _ng = no_grad();
-                        let q_dec = self.actor_critic.decode_q_critic_logits(&q_logits.detach())?;
-                        let v = with_autocast(false, || -> Result<Tensor> {
-                            Ok(probs.mul(&q_dec)?.sum(1, false)?)
-                        })?;
-                        decoded_vs.push(v);
+                        if is_last_epoch {
+                            let _ng = no_grad();
+                            let q_dec = self.actor_critic.decode_q_critic_logits(&q_logits.detach())?;
+                            let v = with_autocast(false, || -> Result<Tensor> {
+                                Ok(probs.mul(&q_dec)?.sum(1, false)?)
+                            })?;
+                            decoded_vs.push(v);
+                        }
                     }
 
-                    {
+                    if is_last_epoch {
                         let _ng = no_grad();
                         let agg = self.actor_critic.aggregate_values(&decoded_vs)?;
                         let m = agg.mean_all()?;
@@ -132,7 +138,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 } else {
                     let logits_list = self.actor_critic.forward_critic_logits(imag_feats)?;
                     let mut sum_loss: Option<Tensor> = None;
-                    let mut decoded_vals = Vec::with_capacity(logits_list.len());
+                    let mut decoded_vals =
+                        if is_last_epoch { Vec::with_capacity(logits_list.len()) } else { Vec::new() };
 
                     for logits in &logits_list {
                         let td_loss =
@@ -151,11 +158,13 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                             Some(acc) => acc.add(&k_loss)?,
                             None => k_loss,
                         });
-                        let _ng = no_grad();
-                        decoded_vals.push(self.actor_critic.decode_critic_logits(&logits.detach())?);
+                        if is_last_epoch {
+                            let _ng = no_grad();
+                            decoded_vals.push(self.actor_critic.decode_critic_logits(&logits.detach())?);
+                        }
                     }
 
-                    {
+                    if is_last_epoch {
                         let _ng = no_grad();
                         let agg = self.actor_critic.aggregate_values(&decoded_vals)?;
                         let m = agg.mean_all()?;
@@ -270,7 +279,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let mut last_loss_val = 0.0f32;
         let mut last_ent_val = 0.0f32;
 
-        for _epoch in 0..ppo_epochs {
+        for epoch in 0..ppo_epochs {
+            let is_last_epoch = epoch + 1 == ppo_epochs;
             // Keep the compact Actor MLP in strict `F32` to match imagination action sampling
             // bit-for-bit and prevent F16 rounding drift on narrow continuous policy stds.
             let mut mean_ent_out = 0.0f32;
@@ -288,7 +298,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         self.cfg.normalize_advantage_std,
                         Some(weights_t),
                     )?;
-                    {
+                    if is_last_epoch {
                         let _ng = no_grad();
                         let ent_cpu = if ent_mean.device().is_cpu() {
                             ent_mean
@@ -309,11 +319,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                             ));
                         }
                     };
-                    let entropy = dist.entropy()?;
-                    let weighted_ent = weights_t.mul(&entropy)?.mean_all()?;
-                    {
+                    let need_entropy = self.cfg.entropy_coef > 0.0 || is_last_epoch;
+                    let entropy = if need_entropy { Some(dist.entropy()?) } else { None };
+                    if is_last_epoch && let Some(ref ent) = entropy {
                         let _ng = no_grad();
-                        let ent_mean = entropy.detach().mean_all()?;
+                        let ent_mean = ent.detach().mean_all()?;
                         let ent_cpu = if ent_mean.device().is_cpu() {
                             ent_mean
                         } else {
@@ -332,6 +342,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     };
 
                     if self.cfg.entropy_coef > 0.0 {
+                        let weighted_ent =
+                            weights_t.mul(entropy.as_ref().expect("entropy computed"))?.mean_all()?;
                         pg_loss.sub(&weighted_ent.mul_scalar(self.cfg.entropy_coef)?)?
                     } else {
                         pg_loss

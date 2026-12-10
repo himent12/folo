@@ -145,8 +145,8 @@ pub struct OmniActorCriticConfig {
     #[serde(default)]
     pub feature_mode: OmniRlFeatureMode,
     /// Optional TD-MPC2 SimNorm simplex group count applied to the penultimate hidden representation
-    /// of Actor and Critic MLPs (`0` = disabled for legacy compatibility; must divide `hidden_dim`
-    /// when `> 0`).
+    /// of Actor and Critic MLPs (`0` = disabled for legacy compatibility; when `> 0`, must divide
+    /// `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).
     #[serde(default)]
     pub simnorm_groups: usize,
     /// When `true` (discrete actions only), use an ensemble of distributional action-value
@@ -318,7 +318,8 @@ impl OmniActorCriticConfig {
         self
     }
 
-    /// Override TD-MPC2 SimNorm simplex group count (`0` disables SimNorm; must divide `hidden_dim`).
+    /// Override TD-MPC2 SimNorm simplex group count (`0` disables SimNorm; when `> 0`, must divide
+    /// `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).
     pub fn with_simnorm_groups(mut self, simnorm_groups: usize) -> Self {
         self.simnorm_groups = simnorm_groups;
         self
@@ -397,11 +398,20 @@ impl OmniActorCriticConfig {
                 self.log_std_min, self.log_std_max
             )));
         }
-        if self.simnorm_groups > 0 && !self.hidden_dim.is_multiple_of(self.simnorm_groups) {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: hidden_dim ({}) must be divisible by simnorm_groups ({})",
-                self.hidden_dim, self.simnorm_groups
-            )));
+        if self.simnorm_groups > 0 {
+            if !self.hidden_dim.is_multiple_of(self.simnorm_groups) {
+                return Err(OmniError::Invalid(format!(
+                    "OmniActorCriticConfig: hidden_dim ({}) must be divisible by simnorm_groups ({})",
+                    self.hidden_dim, self.simnorm_groups
+                )));
+            }
+            let simplex_dim = self.hidden_dim / self.simnorm_groups;
+            if simplex_dim < 2 {
+                return Err(OmniError::Invalid(format!(
+                    "OmniActorCriticConfig: simnorm simplex width hidden_dim / simnorm_groups ({} / {} = {simplex_dim}) must be >= 2",
+                    self.hidden_dim, self.simnorm_groups
+                )));
+            }
         }
         if self.use_q_critic && !matches!(self.action, WorldActionConfig::Discrete { .. }) {
             return Err(OmniError::Invalid(

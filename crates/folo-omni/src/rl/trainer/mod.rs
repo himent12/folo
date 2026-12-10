@@ -215,7 +215,14 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             } else {
                 None
             };
-            cached_episodes.push(CachedRlEpisode::new(ep, features, expected_feat_dim, scored_rewards, 1.0));
+            cached_episodes.push(CachedRlEpisode::new(
+                ep,
+                features,
+                expected_feat_dim,
+                feature_mode,
+                scored_rewards,
+                1.0,
+            ));
         }
 
         let mut rollout_engine = BatchedOmniRolloutEngine::new(
@@ -374,6 +381,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     ///
     /// encodes every collected episode into model operating space, pre-extracts its RL state
     /// features using `actor_critic.config().feature_mode`, and appends it to the replay pool.
+    ///
+    /// Note: When `planner_cfg = Some(...)` and `actor_critic.config().feature_mode` is
+    /// [`OmniRlFeatureMode::GeoSpatial`], collection currently falls back to pure Object-Aware MPC
+    /// (without attaching the Actor-Critic to `OmniPlanner`) until Wave-2 wires `GeoSpatial`
+    /// support into `OmniPlanner`.
     pub fn collect_env_episodes(
         &mut self,
         env: &mut dyn Environment,
@@ -547,11 +559,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             } else {
                 None
             };
-            let init_prio = self.episodes.iter().map(|c| c.priority).fold(1.0f32, f32::max);
+            let init_prio = self
+                .episodes
+                .iter()
+                .flat_map(|c| c.transition_priorities.iter().copied().chain(std::iter::once(c.priority)))
+                .fold(1.0f32, f32::max);
             self.episodes.push(CachedRlEpisode::new(
                 episode,
                 features,
                 feature_dim,
+                feature_mode,
                 scored_rewards,
                 init_prio,
             ));

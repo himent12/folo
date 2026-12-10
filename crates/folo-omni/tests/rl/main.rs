@@ -5,6 +5,7 @@ mod geospatial_and_q;
 mod imagination_and_mpc;
 mod model_and_grad;
 mod r2_regressions;
+mod r3_regressions;
 mod regressions;
 mod returns_and_io;
 mod sota_trainer_and_convergence;

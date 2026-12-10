@@ -2,14 +2,16 @@
 //! feature extraction, epistemic curiosity bonus, TD-error prioritized replay updates, and
 //! periodic MPC-to-policy expert distillation for [`super::OmniRlTrainer`].
 
-use folo_core::{Device, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 use folo_nn::Module;
+use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::{future_pyramid_pixel_hw, init_memory};
-use crate::engine::{OmniModel, OmniRolloutState};
+use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
+use crate::model::ops::match_dtype;
 use crate::planner::OmniPlanner;
 
 use super::super::episodes::{
@@ -19,8 +21,29 @@ use super::super::episodes::{
 use super::super::features::{
     extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
 };
+use super::super::model::validate_action_space_compat;
 use super::super::returns::{compute_imagination_lambda_returns, compute_survival_weights};
 use super::{IterMetrics, OmniRlTrainer, to_dev_1d};
+
+/// RAII guard restoring [`OmniRlTrainer::rollout_engine`] (noise mode + state) on every exit path,
+/// including errors or panics while lending the engine to [`OmniPlanner`].
+struct PlannerEngineGuard<'a, M: OmniModel> {
+    slot: &'a mut Option<BatchedOmniRolloutEngine<M>>,
+    planner: Option<OmniPlanner<M>>,
+    prev_noise: BatchedNoiseMode,
+    prev_state: BatchedOmniState,
+}
+
+impl<M: OmniModel> Drop for PlannerEngineGuard<'_, M> {
+    fn drop(&mut self) {
+        if let Some(planner) = self.planner.take() {
+            let mut engine = planner.into_engine();
+            engine.set_noise_mode(self.prev_noise);
+            let _ = engine.restore_state(&self.prev_state);
+            *self.slot = Some(engine);
+        }
+    }
+}
 
 impl<M: OmniModel> OmniRlTrainer<M> {
     pub(super) fn train_one_iteration(&mut self) -> Result<IterMetrics> {
@@ -40,7 +63,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             self.cfg.prioritized_replay_alpha,
             &mut self.rng,
         );
-        let root_feats = pack_cached_features_tensor(&self.episodes, &start_coords, feature_dim, dev)?;
+        let root_feats =
+            pack_cached_features_tensor(&self.episodes, &start_coords, feature_dim, feature_mode, dev)?;
         let raw_eps: Vec<&OmniRlEpisode> = self.episodes.iter().map(|c| &c.episode).collect();
         let (init_ctx, init_ah) = self.pack_starting_batch(&raw_eps, &start_coords)?;
         let rollout_seed = mix_seed(&[self.cfg.seed, iter_idx as u64, 0x494D_4147]);
@@ -62,7 +86,29 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             let _ng = no_grad();
             self.actor_critic.actor.eval();
             let mut cur_feats = root_feats.detach();
-            let mut prev_future_f3: Option<Tensor> = None;
+            // Seed `prev_future_f3 = n3(s_0)` before step 0 when `object_prior` is absent so
+            // `use_future_pyramid_features` computes true `delta_n3 = fp.f3(s_1) - n3(s_0)` at h = 1.
+            let mut prev_future_f3: Option<Tensor> = if self.cfg.use_future_pyramid_features {
+                let eng = self.engine();
+                let omni = eng.omni_model();
+                let mcfg = omni.config();
+                if mcfg.context_len >= 2 && omni.object_prior.is_none() {
+                    with_autocast(false, || -> Result<Option<Tensor>> {
+                        let c_z = mcfg.latent_channels;
+                        let l = mcfg.context_len;
+                        let ctx_cast = match_dtype(&eng.state().context, omni.weight_dtype())?;
+                        let c_last = ctx_cast.narrow(1, c_z * (l - 1), c_z)?;
+                        let pyr = omni.encoder.forward_neck_inputs(&c_last)?;
+                        let neck = omni.neck.forward_from_inputs(&pyr)?;
+                        drop(pyr);
+                        Ok(Some(neck.n3.detach()))
+                    })?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             for _step_h in 0..h {
                 step_feats.push(cur_feats.clone());
@@ -119,43 +165,67 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         feature_mode,
                     )?;
                     prev_future_f3 = Some(fp.f3.detach());
-                    next_f.as_tensor().detach()
+                    match_dtype(next_f.as_tensor(), DType::F32)?.detach()
                 } else {
                     let eng = self.engine();
-                    extract_rl_features_from_batched_state_mode(
+                    let next_f = extract_rl_features_from_batched_state_mode(
                         eng.omni_model(),
                         eng.state(),
                         Some(b),
                         feature_mode,
-                    )?
-                    .as_tensor()
-                    .detach()
+                    )?;
+                    match_dtype(next_f.as_tensor(), DType::F32)?.detach()
                 };
             }
             step_feats.push(cur_feats);
         }
 
-        // 2b. Optional epistemic curiosity bonus: `beta * std_k(V_k(s_{h+1}))` clamped by return scale.
+        // Concatenate all `H + 1` steps once and slice views for `0..H` (`imag_feats`) and `1..=H` (`next_feats`).
+        let hb = h * b;
+        let all_feats = Tensor::cat(&step_feats, 0)?.detach();
+        let imag_feats = all_feats.narrow(0, 0, hb)?;
+        let next_feats = all_feats.narrow(0, b, hb)?;
+
+        // 2b. Optional survival-gated epistemic curiosity bonus: `alive_h * clamp(beta * std_k(V_k(s_{h+1})), 0, scale)`.
         if self.cfg.curiosity_beta > 0.0 && self.actor_critic.config().num_critics >= 2 {
-            self.add_epistemic_curiosity_bonus(&step_feats[1..], &mut step_rewards, h, b)?;
+            self.add_epistemic_curiosity_bonus(&next_feats, &step_alives, &mut step_rewards, h, b)?;
         }
 
-        // 3. Evaluate slow-EMA target critic values V_target(s_0..=s_H) and compute TD(λ) returns.
-        let all_feats = Tensor::cat(&step_feats, 0)?;
-        let imag_feats = Tensor::cat(&step_feats[..h], 0)?.detach();
-        let (target_v_all, target_q_all_flat) = {
+        // 3. Evaluate slow-EMA target critic values V_target(s_0..=s_H) (single Q-critic pass when
+        //    `use_q_critic == true`) and compute TD(λ) returns.
+        let want_per = self.cfg.prioritized_replay_alpha > 0.0;
+        let (target_v_all, target_q_all_flat, root_q_target) = {
             let _ng = no_grad();
-            let v = self.actor_critic.predict_target_value(&all_feats)?;
-            let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
-            let v_vec = v_cpu.to_vec::<f32>()?;
-            let q_flat = if use_q_critic && self.cfg.critic_slow_reg > 0.0 {
-                let q = self.actor_critic.predict_target_q_values(&imag_feats)?;
-                let (hb, a) = q.dims2()?;
-                Some(q.reshape([hb * a])?.detach())
+            if use_q_critic {
+                let target_q_all = self.actor_critic.predict_target_q_values(&all_feats)?;
+                let (_, num_actions) = target_q_all.dims2()?;
+                let probs_all =
+                    with_autocast(false, || self.actor_critic.forward_actor(&all_feats)?.discrete_probs())?;
+                let v_all = with_autocast(false, || -> Result<Tensor> {
+                    Ok(probs_all.mul(&target_q_all)?.sum(1, false)?)
+                })?;
+                let q_flat = if self.cfg.critic_slow_reg > 0.0 {
+                    Some(target_q_all.narrow(0, 0, hb)?.reshape([hb * num_actions])?.detach())
+                } else {
+                    None
+                };
+                if want_per {
+                    let root_q_flat = target_q_all.narrow(0, 0, b)?.reshape([b * num_actions])?;
+                    let packed = Tensor::cat(&[v_all, root_q_flat], 0)?;
+                    let packed_cpu =
+                        if packed.device().is_cpu() { packed } else { packed.to_device(Device::Cpu)? };
+                    let packed_vec = packed_cpu.to_vec::<f32>()?;
+                    let (v_slice, rq_slice) = packed_vec.split_at((h + 1) * b);
+                    (v_slice.to_vec(), q_flat, Some((rq_slice.to_vec(), num_actions)))
+                } else {
+                    let v_cpu = if v_all.device().is_cpu() { v_all } else { v_all.to_device(Device::Cpu)? };
+                    (v_cpu.to_vec::<f32>()?, q_flat, None)
+                }
             } else {
-                None
-            };
-            (v_vec, q_flat)
+                let v = self.actor_critic.predict_target_value(&all_feats)?;
+                let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
+                (v_cpu.to_vec::<f32>()?, None, None)
+            }
         };
         let bootstrap_values: Vec<Vec<f32>> = target_v_all.chunks_exact(b).map(|row| row.to_vec()).collect();
         let lambda_returns = compute_imagination_lambda_returns(
@@ -167,16 +237,21 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         )?;
         let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
 
-        // 3b. Update per-episode & per-transition prioritized replay weights from root TD errors.
-        if self.cfg.prioritized_replay_alpha > 0.0 {
+        // 3b. Update per-episode & per-transition prioritized replay weights from root TD errors
+        //     (`|G_0 - Q_target(s_0, a_0)|` for Q-critics, `|G_0 - V_target(s_0)|` for V-critics).
+        if want_per {
             for (bi, &(ep_idx, t)) in start_coords.iter().enumerate() {
-                let td_err =
-                    (f64::from(lambda_returns[0][bi]) - f64::from(bootstrap_values[0][bi])).abs() as f32;
+                let pred = if let Some((ref rq, num_actions)) = root_q_target {
+                    let a0 = step_actions_disc[0][bi] as usize;
+                    rq[bi * num_actions + a0]
+                } else {
+                    bootstrap_values[0][bi]
+                };
+                let td_err = (f64::from(lambda_returns[0][bi]) - f64::from(pred)).abs() as f32;
                 self.episodes[ep_idx].update_priority(t, td_err);
             }
         }
 
-        let hb = h * b;
         let mut flat_returns = Vec::with_capacity(hb);
         let mut flat_v_target = Vec::with_capacity(hb);
         let mut flat_weights = Vec::with_capacity(hb);
@@ -288,49 +363,53 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         })
     }
 
-    /// Add clamped critic-ensemble epistemic disagreement `beta * std_k(V_k(s_{h+1}))` to each
-    /// imagined transition reward to drive exploration of uncertain states.
+    /// Add survival-gated, clamped critic-ensemble epistemic disagreement
+    /// `alive_h * clamp(beta * std_k(V_k(s_{h+1})), 0, scale)` to each imagined transition reward
+    /// to drive exploration of uncertain non-terminal states with a single GPU→CPU readback.
     fn add_epistemic_curiosity_bonus(
         &self,
-        next_step_feats: &[Tensor],
+        next_feats: &Tensor,
+        step_alives: &[Vec<f32>],
         step_rewards: &mut [Vec<f32>],
         h: usize,
         b: usize,
     ) -> Result<()> {
-        let next_feats = Tensor::cat(next_step_feats, 0)?;
-        let member_vecs: Vec<Vec<f32>> = {
+        let (k, flat_vals) = {
             let _ng = no_grad();
-            let members = self.actor_critic.predict_critic_values_per_member(&next_feats)?;
-            let mut out = Vec::with_capacity(members.len());
-            for v in members {
-                let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
-                out.push(v_cpu.to_vec::<f32>()?);
+            let members = self.actor_critic.predict_critic_values_per_member(next_feats)?;
+            let k = members.len();
+            if k < 2 {
+                return Ok(());
             }
-            out
+            let stacked = Tensor::stack(&members, 0)?;
+            let cpu = if stacked.device().is_cpu() { stacked } else { stacked.to_device(Device::Cpu)? };
+            (k, cpu.to_vec::<f32>()?)
         };
-        let k = member_vecs.len();
-        if k < 2 {
-            return Ok(());
-        }
+        let hb = h * b;
         let inv_k = 1.0 / (k as f64);
         let beta = f64::from(self.cfg.curiosity_beta);
         let cap = f64::from(self.actor_critic.return_normalizer.scale()).max(1.0);
         for (step_h, reward_row) in step_rewards.iter_mut().enumerate().take(h) {
             let row_off = step_h * b;
+            let alive_row = &step_alives[step_h];
             for (bi, reward_slot) in reward_row.iter_mut().enumerate().take(b) {
+                let alive = f64::from(alive_row[bi]);
+                if alive <= 0.0 {
+                    continue;
+                }
                 let idx = row_off + bi;
                 let mut mean = 0.0f64;
-                for m in &member_vecs {
-                    mean += f64::from(m[idx]);
+                for m in 0..k {
+                    mean += f64::from(flat_vals[m * hb + idx]);
                 }
                 mean *= inv_k;
                 let mut var = 0.0f64;
-                for m in &member_vecs {
-                    let d = f64::from(m[idx]) - mean;
+                for m in 0..k {
+                    let d = f64::from(flat_vals[m * hb + idx]) - mean;
                     var += d * d;
                 }
                 let std = (var * inv_k).max(0.0).sqrt();
-                let bonus = (beta * std).clamp(0.0, cap) as f32;
+                let bonus = (alive * (beta * std).clamp(0.0, cap)) as f32;
                 if bonus.is_finite() {
                     *reward_slot += bonus;
                 }
@@ -389,25 +468,39 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             }
         }
 
+        // Pre-validate planner config & action compatibility BEFORE taking `rollout_engine` so
+        // `OmniPlanner::from_engine` cannot fail after ownership transfer, and guard restoration on Drop.
+        {
+            let engine = self.engine();
+            let mcfg = engine.omni_model().config();
+            validate_action_space_compat(
+                &engine.model().config().action,
+                &self.action_space,
+                "OmniRlTrainer::sample_mpc_distill_batch",
+            )?;
+            let _ = pcfg.validate(&self.action_space, &mcfg.class_names, mcfg.num_classes)?;
+        }
+
         let engine = self.rollout_engine.take().expect("rollout_engine always present");
         let prev_noise = engine.noise_mode();
         let prev_state = engine.fork_state();
-        let mut planner = OmniPlanner::from_engine(engine, self.action_space.clone(), pcfg)?;
-        let res = (|| -> Result<Vec<Action>> {
-            let mut expert_actions = Vec::with_capacity(count);
-            for rs in &root_states {
-                planner.reset_warm_start();
-                let plan = planner.plan_from_state(rs)?;
-                expert_actions.push(plan.best_action);
-            }
-            Ok(expert_actions)
-        })();
-        let mut engine = planner.into_engine();
-        engine.set_noise_mode(prev_noise);
-        let _ = engine.restore_state(&prev_state);
-        self.rollout_engine = Some(engine);
+        let planner = OmniPlanner::from_engine(engine, self.action_space.clone(), pcfg)?;
+        let mut guard = PlannerEngineGuard {
+            slot: &mut self.rollout_engine,
+            planner: Some(planner),
+            prev_noise,
+            prev_state,
+        };
+        let mut expert_actions = Vec::with_capacity(count);
+        for rs in &root_states {
+            let p = guard.planner.as_mut().expect("planner active inside guard");
+            p.reset_warm_start();
+            let plan = p.plan_from_state(rs)?;
+            expert_actions.push(plan.best_action);
+        }
+        drop(guard);
 
-        Ok((distill_feats, res?))
+        Ok((distill_feats, expert_actions))
     }
 }
 

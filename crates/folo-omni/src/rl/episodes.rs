@@ -174,6 +174,8 @@ pub(crate) struct CachedRlEpisode {
     /// Flat `[num_frames * feature_dim]` `f32` features extracted from the frozen perception encoder.
     pub features: Vec<f32>,
     pub feature_dim: usize,
+    /// Feature pooling layout used to pre-extract `features`.
+    pub feature_mode: OmniRlFeatureMode,
     /// Per-transition (`num_frames - 1`) offline rewards aligned to the active [`ObjectAwareBranchScorer`].
     pub scored_rewards: Option<Vec<f32>>,
     /// Episode-level priority weight updated from root TD-error magnitudes.
@@ -187,6 +189,7 @@ impl CachedRlEpisode {
         episode: OmniRlEpisode,
         features: Vec<f32>,
         feature_dim: usize,
+        feature_mode: OmniRlFeatureMode,
         scored_rewards: Option<Vec<f32>>,
         initial_priority: f32,
     ) -> Self {
@@ -196,6 +199,7 @@ impl CachedRlEpisode {
             episode,
             features,
             feature_dim,
+            feature_mode,
             scored_rewards,
             priority: p,
             transition_priorities: vec![p; t_len],
@@ -477,8 +481,13 @@ pub(crate) fn sample_transition_coords(
     out
 }
 
-/// Sample `(ep_idx, t)` transition coordinates proportional to `priority^alpha` across episodes and
-/// transitions (delegating identically to uniform [`sample_transition_coords`] when `alpha == 0.0`).
+/// Sample `(ep_idx, t)` transition coordinates with exact global proportional priority
+/// `P(e, t) = p_{e,t}^alpha / sum_{e',t'} p_{e',t'}^alpha` regardless of episode length
+/// (delegating identically to uniform [`sample_transition_coords`] when `alpha == 0.0`).
+///
+/// Note: Dyna imagination root sampling intentionally omits importance-sampling (IS) reweighting
+/// so rollout compute focuses on high-TD states while on-policy imagination generates unbiased
+/// multi-step targets from those roots.
 pub(crate) fn sample_prioritized_transition_coords(
     episodes: &[CachedRlEpisode],
     count: usize,
@@ -489,42 +498,44 @@ pub(crate) fn sample_prioritized_transition_coords(
         return sample_transition_coords(episodes, count, rng);
     }
     let alpha_f64 = f64::from(alpha);
-    let mut ep_cdf = Vec::with_capacity(episodes.len());
-    let mut total_ep_w = 0.0f64;
+    let mut ep_t_cdfs: Vec<Vec<f64>> = Vec::with_capacity(episodes.len());
+    let mut ep_cdf: Vec<f64> = Vec::with_capacity(episodes.len());
+    let mut total_global_w = 0.0f64;
+
     for ep in episodes {
-        let w = f64::from(ep.priority.max(PRIORITY_EPS)).powf(alpha_f64);
-        total_ep_w += if w.is_finite() && w > 0.0 { w } else { 1.0 };
-        ep_cdf.push(total_ep_w);
+        let t_prios = &ep.transition_priorities;
+        let mut t_cdf = Vec::with_capacity(t_prios.len());
+        let mut ep_total_w = 0.0f64;
+        for &p in t_prios {
+            let w = f64::from(p.max(PRIORITY_EPS)).powf(alpha_f64);
+            if !w.is_finite() {
+                return sample_transition_coords(episodes, count, rng);
+            }
+            ep_total_w += w;
+            t_cdf.push(ep_total_w);
+        }
+        if !ep_total_w.is_finite() {
+            return sample_transition_coords(episodes, count, rng);
+        }
+        total_global_w += ep_total_w;
+        ep_t_cdfs.push(t_cdf);
+        ep_cdf.push(total_global_w);
     }
-    if !(total_ep_w.is_finite() && total_ep_w > 0.0) {
+    if !(total_global_w.is_finite() && total_global_w > 0.0) {
         return sample_transition_coords(episodes, count, rng);
     }
 
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let u_ep = f64::from(rng.uniform(0.0, 1.0)) * total_ep_w;
+        let u_ep = f64::from(rng.uniform(0.0, 1.0)) * total_global_w;
         let ep_idx = ep_cdf.partition_point(|&c| c <= u_ep).min(episodes.len() - 1);
-        let t_prios = &episodes[ep_idx].transition_priorities;
-        let t_len = t_prios.len().max(1);
-        let mut total_tw = 0.0f64;
-        for &p in t_prios {
-            let w = f64::from(p.max(PRIORITY_EPS)).powf(alpha_f64);
-            total_tw += if w.is_finite() && w > 0.0 { w } else { 1.0 };
-        }
-        let t = if total_tw.is_finite() && total_tw > 0.0 {
-            let u_t = f64::from(rng.uniform(0.0, 1.0)) * total_tw;
-            let mut acc = 0.0f64;
-            let mut picked = t_len - 1;
-            for (idx, &p) in t_prios.iter().enumerate() {
-                let w = f64::from(p.max(PRIORITY_EPS)).powf(alpha_f64);
-                acc += if w.is_finite() && w > 0.0 { w } else { 1.0 };
-                if u_t < acc {
-                    picked = idx;
-                    break;
-                }
-            }
-            picked
+        let t_cdf = &ep_t_cdfs[ep_idx];
+        let ep_total_w = t_cdf.last().copied().unwrap_or(0.0);
+        let t = if ep_total_w > 0.0 {
+            let u_t = f64::from(rng.uniform(0.0, 1.0)) * ep_total_w;
+            t_cdf.partition_point(|&c| c <= u_t).min(t_cdf.len() - 1)
         } else {
+            let t_len = episodes[ep_idx].episode.num_frames.saturating_sub(1).max(1);
             (rng.next_u64() as usize) % t_len
         };
         out.push((ep_idx, t));
@@ -533,17 +544,26 @@ pub(crate) fn sample_prioritized_transition_coords(
 }
 
 /// Pack cached `[coords.len(), feature_dim]` root state features directly from `episodes` onto
-/// `device`, eliminating redundant `encoder + neck + cls` perception at imagination step `h == 0`.
+/// `device`, verifying `feature_mode` and `feature_dim` match and eliminating redundant
+/// `encoder + neck + cls` perception at imagination step `h == 0`.
 pub(crate) fn pack_cached_features_tensor(
     episodes: &[CachedRlEpisode],
     coords: &[(usize, usize)],
     feature_dim: usize,
+    feature_mode: OmniRlFeatureMode,
     device: Device,
 ) -> Result<Tensor> {
     let b = coords.len();
     let mut buf = Vec::with_capacity(b * feature_dim);
     for &(ep_idx, t) in coords {
-        buf.extend_from_slice(episodes[ep_idx].feature_slice(t));
+        let ep = &episodes[ep_idx];
+        if ep.feature_mode != feature_mode || ep.feature_dim != feature_dim {
+            return Err(OmniError::Invalid(format!(
+                "pack_cached_features_tensor: episode {ep_idx} cached features ({:?}, dim={}) != expected ({feature_mode:?}, dim={feature_dim})",
+                ep.feature_mode, ep.feature_dim
+            )));
+        }
+        buf.extend_from_slice(ep.feature_slice(t));
     }
     let mut t = Tensor::from_vec(buf, [b, feature_dim])?;
     if !device.is_cpu() {
@@ -578,7 +598,12 @@ pub(crate) fn sample_offline_critic_batch(
         return Ok(None);
     }
     let fdim = actor_critic.config().feature_dim;
+    let fmode = actor_critic.config().feature_mode;
     let use_q = actor_critic.config().use_q_critic;
+    // For off-policy discrete Q-critics, use exact 1-step Expected SARSA (`lambda = 0.0`):
+    // `r_t + gamma * (1 - d_t) * sum_{a'} pi(a'|s_{t+1}) * Q_target(s_{t+1}, a')` so behavior-policy
+    // offline trajectories never bias `Q^pi(s, a)` toward `Q^mu(s, a)`.
+    let off_lambda = if use_q { 0.0 } else { lambda };
 
     let mut chosen_coords = Vec::with_capacity(batch_size);
     let mut unique_eps = Vec::new();
@@ -597,6 +622,12 @@ pub(crate) fn sample_offline_critic_batch(
         let _ng = no_grad();
         for &ep_idx in &unique_eps {
             let cached = &episodes[ep_idx];
+            if cached.feature_mode != fmode || cached.feature_dim != fdim {
+                return Err(OmniError::Invalid(format!(
+                    "sample_offline_critic_batch: episode {ep_idx} cached features ({:?}, dim={}) != actor_critic ({fmode:?}, dim={fdim})",
+                    cached.feature_mode, cached.feature_dim
+                )));
+            }
             let n = cached.episode.num_frames;
             let mut f_t = Tensor::from_vec(cached.features.clone(), [n, fdim])?;
             if !dev.is_cpu() {
@@ -606,7 +637,7 @@ pub(crate) fn sample_offline_critic_batch(
             let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
             let boot = v_cpu.to_vec::<f32>()?;
             let rews = cached.scored_rewards.as_ref().expect("scored rewarded episode");
-            let rets = compute_lambda_returns(rews, &cached.episode.dones, &boot, gamma, lambda)?;
+            let rets = compute_lambda_returns(rews, &cached.episode.dones, &boot, gamma, off_lambda)?;
             ep_returns.push((ep_idx, rets));
         }
     }
@@ -645,12 +676,19 @@ pub(crate) fn sample_offline_bc_batch(
     rng: &mut Rng,
 ) -> Result<(Tensor, Vec<Action>)> {
     let fdim = actor_critic.config().feature_dim;
+    let fmode = actor_critic.config().feature_mode;
     let action_cfg = actor_critic.config().action.clone();
     let coords = sample_transition_coords(episodes, batch_size, rng);
     let mut feat_buf = Vec::with_capacity(batch_size * fdim);
     let mut actions = Vec::with_capacity(batch_size);
     for &(ep_idx, t) in &coords {
         let cached = &episodes[ep_idx];
+        if cached.feature_mode != fmode || cached.feature_dim != fdim {
+            return Err(OmniError::Invalid(format!(
+                "sample_offline_bc_batch: episode {ep_idx} cached features ({:?}, dim={}) != actor_critic ({fmode:?}, dim={fdim})",
+                cached.feature_mode, cached.feature_dim
+            )));
+        }
         feat_buf.extend_from_slice(cached.feature_slice(t));
         let act = match action_cfg {
             WorldActionConfig::Discrete { .. } => Action::Discrete(cached.episode.actions_discrete[t]),
@@ -851,3 +889,6 @@ fn pack_rgb_01(rgb: &[u8], w: usize, h: usize, dst: &mut [f32]) {
         b[idx] = f32::from(px[2]) * inv;
     }
 }
+
+#[cfg(test)]
+mod tests;

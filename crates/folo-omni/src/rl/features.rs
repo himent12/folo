@@ -18,7 +18,10 @@
 //!      `(m_i * m_j * (mu_x_j - mu_x_i), m_i * m_j * (mu_y_j - mu_y_i), m_i * m_j * sqrt(dx^2 + dy^2 + eps))`
 //!      for all class pairs `0 <= i < j < min(nc, 12)` (`3 * K * (K - 1) / 2`).
 
-use folo_core::{DType, Device, Tensor, with_autocast};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 
 use crate::engine::helpers::{PrevN3Tag, perception_weights_sig};
 use crate::engine::{BatchedOmniState, OmniRolloutState};
@@ -36,6 +39,26 @@ const GEOSPATIAL_VAR_EPS: f32 = 1e-6;
 
 /// Distance stabilizer for differentiable pairwise Euclidean distance `sqrt(dx^2 + dy^2 + eps)`.
 const GEOSPATIAL_DIST_EPS: f32 = 1e-6;
+
+/// `folo_gpu::GpuContext` static cache namespaces for constant `GeoSpatial` coordinate grids
+/// and pairwise index tensors (distinct from `folo-vision` 1..=3 and `OMNI_ANCHORS_NS` = 11;
+/// automatically reclaimed on `GpuContext::release_memory()`).
+const OMNI_RL_COORD_GRID_NS: u8 = 12;
+const OMNI_RL_PAIRWISE_IDX_NS: u8 = 13;
+const OMNI_RL_GEO_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static CPU_COORD_GRID_CACHE: RefCell<HashMap<(usize, [usize; 4]), Tensor>> = RefCell::new(HashMap::new());
+    static CPU_PAIRWISE_IDX_CACHE: RefCell<HashMap<usize, (Tensor, Tensor)>> = RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn device_cache_key(dev: Device) -> u64 {
+    match dev {
+        Device::Cpu => 0,
+        Device::Gpu(id) => (id as u64) + 1,
+    }
+}
 
 /// Compact, object- and memory-aware RL state feature vector `[B, feature_dim]` extracted from
 /// [`FoloOmniModel`]'s shared perception pyramid.
@@ -76,20 +99,99 @@ impl OmniRlFeatures {
     }
 }
 
-/// Build a 1-D normalized coordinate ramp spanning `[-1, 1]` (or `[0.0]` when `len == 1`) with the
-/// requested 4-D broadcast shape on `device`.
-fn coord_grid_1d(len: usize, shape: [usize; 4], device: Device) -> Result<Tensor> {
-    let vals: Vec<f32> = if len <= 1 {
-        vec![0.0f32; len]
-    } else {
-        let denom = (len - 1) as f64;
-        (0..len).map(|i| (-1.0 + 2.0 * (i as f64) / denom) as f32).collect()
+/// Return a cached 1-D normalized coordinate ramp spanning `[-1, 1]` (or `[0.0]` when `len == 1`)
+/// with the requested 4-D broadcast shape on `device` (avoiding repeated host→GPU uploads).
+fn cached_coord_grid_1d(len: usize, shape: [usize; 4], device: Device) -> Result<Tensor> {
+    let build = || -> Result<Tensor> {
+        let _ng = no_grad();
+        let vals: Vec<f32> = if len <= 1 {
+            vec![0.0f32; len]
+        } else {
+            let denom = (len - 1) as f64;
+            (0..len).map(|i| (-1.0 + 2.0 * (i as f64) / denom) as f32).collect()
+        };
+        let mut t = Tensor::from_vec(vals, shape)?;
+        if !device.is_cpu() {
+            t = t.to_device(device)?;
+        }
+        Ok(t.detach())
     };
-    let mut t = Tensor::from_vec(vals, shape)?;
-    if !device.is_cpu() {
-        t = t.to_device(device)?;
+
+    if device.is_cpu() {
+        return CPU_COORD_GRID_CACHE.with(|cell| {
+            let key = (len, shape);
+            if let Some(hit) = cell.borrow().get(&key) {
+                return Ok(hit.clone());
+            }
+            let t = build()?;
+            let mut map = cell.borrow_mut();
+            if map.len() >= OMNI_RL_GEO_CACHE_CAP {
+                map.clear();
+            }
+            map.insert(key, t.clone());
+            Ok(t)
+        });
     }
-    Ok(t)
+
+    if let Some(ctx) = folo_gpu::context_for(device) {
+        let key = [
+            device_cache_key(device),
+            len as u64,
+            shape[0] as u64,
+            shape[1] as u64,
+            shape[2] as u64,
+            shape[3] as u64,
+        ];
+        let cached = ctx.cached_static_value(OMNI_RL_COORD_GRID_NS, &key, OMNI_RL_GEO_CACHE_CAP, build)?;
+        return Ok((*cached).clone());
+    }
+    build()
+}
+
+/// Return cached pairwise index tensors `(ti, tj)` (`U32`, `[k * (k - 1) / 2]`) on `device` for
+/// all ordered pairs `0 <= i < j < k` (avoiding repeated host→GPU uploads).
+fn cached_pairwise_indices(k: usize, device: Device) -> Result<(Tensor, Tensor)> {
+    let build = || -> Result<(Tensor, Tensor)> {
+        let _ng = no_grad();
+        let num_pairs = k * (k - 1) / 2;
+        let mut idx_i = Vec::with_capacity(num_pairs);
+        let mut idx_j = Vec::with_capacity(num_pairs);
+        for i in 0..k {
+            for j in (i + 1)..k {
+                idx_i.push(i as u32);
+                idx_j.push(j as u32);
+            }
+        }
+        let mut ti = Tensor::from_vec(idx_i, [num_pairs])?;
+        let mut tj = Tensor::from_vec(idx_j, [num_pairs])?;
+        if !device.is_cpu() {
+            ti = ti.to_device(device)?;
+            tj = tj.to_device(device)?;
+        }
+        Ok((ti.detach(), tj.detach()))
+    };
+
+    if device.is_cpu() {
+        return CPU_PAIRWISE_IDX_CACHE.with(|cell| {
+            if let Some((ti, tj)) = cell.borrow().get(&k) {
+                return Ok((ti.clone(), tj.clone()));
+            }
+            let pair = build()?;
+            let mut map = cell.borrow_mut();
+            if map.len() >= OMNI_RL_GEO_CACHE_CAP {
+                map.clear();
+            }
+            map.insert(k, (pair.0.clone(), pair.1.clone()));
+            Ok(pair)
+        });
+    }
+
+    if let Some(ctx) = folo_gpu::context_for(device) {
+        let key = [device_cache_key(device), k as u64];
+        let cached = ctx.cached_static_value(OMNI_RL_PAIRWISE_IDX_NS, &key, OMNI_RL_GEO_CACHE_CAP, build)?;
+        return Ok((cached.0.clone(), cached.1.clone()));
+    }
+    build()
 }
 
 /// 2×2 Spatial Quadrant Average Pooling (`[TL, TR, BL, BR]`) mapping `[B, C, H, W]` -> `[B, 4 * C]`.
@@ -133,8 +235,8 @@ fn geospatial_extension_parts(
         let dn3_f = match_dtype(delta_n3, DType::F32)?;
         let n5_f = match_dtype(n5, DType::F32)?;
 
-        let u_grid = coord_grid_1d(w3, [1, 1, 1, w3], dev)?;
-        let v_grid = coord_grid_1d(h3, [1, 1, h3, 1], dev)?;
+        let u_grid = cached_coord_grid_1d(w3, [1, 1, 1, w3], dev)?;
+        let v_grid = cached_coord_grid_1d(h3, [1, 1, h3, 1], dev)?;
 
         // (a) Mass-gated differentiable spatial moments per class on `s3`:
         // w_c = s3_c^2 / (sum_{y,x} s3_c^2 + eps), gated by m_c = max_{y,x}(s3_c).
@@ -151,7 +253,7 @@ fn geospatial_extension_parts(
         let raw_sigma_x = var_x.add_scalar(GEOSPATIAL_VAR_EPS)?.sqrt()?;
         let raw_sigma_y = var_y.add_scalar(GEOSPATIAL_VAR_EPS)?.sqrt()?;
 
-        let m = spatial_max_safe(&s3_f, DType::F32)?;
+        let m = spatial_max_safe(&s3_f, DType::F32)?.maximum_scalar(0.0)?;
         let mu_x = m.mul(&raw_mu_x)?;
         let mu_y = m.mul(&raw_mu_y)?;
         let sigma_x = m.mul(&raw_sigma_x)?;
@@ -180,21 +282,7 @@ fn geospatial_extension_parts(
         // (d) Pairwise relational geometry for 0 <= i < j < min(nc, 12).
         let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES);
         if k >= 2 {
-            let num_pairs = k * (k - 1) / 2;
-            let mut idx_i = Vec::with_capacity(num_pairs);
-            let mut idx_j = Vec::with_capacity(num_pairs);
-            for i in 0..k {
-                for j in (i + 1)..k {
-                    idx_i.push(i as u32);
-                    idx_j.push(j as u32);
-                }
-            }
-            let mut ti = Tensor::from_vec(idx_i, [num_pairs])?;
-            let mut tj = Tensor::from_vec(idx_j, [num_pairs])?;
-            if !dev.is_cpu() {
-                ti = ti.to_device(dev)?;
-                tj = tj.to_device(dev)?;
-            }
+            let (ti, tj) = cached_pairwise_indices(k, dev)?;
             let mx_i = raw_mu_x.index_select(1, &ti)?;
             let mx_j = raw_mu_x.index_select(1, &tj)?;
             let my_i = raw_mu_y.index_select(1, &ti)?;

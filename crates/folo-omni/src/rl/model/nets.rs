@@ -21,7 +21,7 @@ use super::validate_feature_input;
 const ACTOR_OUT_INIT_STD: f32 = 0.01;
 
 /// TD-MPC2 Simplicial Normalization (`SimNorm`): projects `[B, D]` into `groups` probability
-/// simplices of width `D / groups` via `softmax(dim = -1)` in strict `F32`, smoothly bounding
+/// simplices of width `D / groups >= 2` via `softmax(dim = -1)` in strict `F32`, smoothly bounding
 /// latent norms without sacrificing differentiability.
 ///
 /// When `groups == 0`, returns `x.clone()` unchanged (legacy compatibility).
@@ -32,12 +32,25 @@ pub fn simnorm(x: &Tensor, groups: usize) -> Result<Tensor> {
     let (b, d) = x.dims2().map_err(|_| {
         OmniError::Invalid(format!("simnorm: expected 2-D [B, D] tensor, got {:?}", x.dims()))
     })?;
+    if b == 0 || d == 0 {
+        return Err(OmniError::Invalid(format!(
+            "simnorm: batch and feature dims must be >= 1, got [{b}, {d}]"
+        )));
+    }
+    if !x.dtype().is_float() {
+        return Err(OmniError::Invalid(format!("simnorm: input must be floating-point, got {}", x.dtype())));
+    }
     if !d.is_multiple_of(groups) {
         return Err(OmniError::Invalid(format!(
             "simnorm: feature width ({d}) must be divisible by groups ({groups})"
         )));
     }
     let v = d / groups;
+    if v < 2 {
+        return Err(OmniError::Invalid(format!(
+            "simnorm: simplex width d / groups ({d} / {groups} = {v}) must be >= 2"
+        )));
+    }
     let orig_dt = x.dtype();
     let out_f32 = with_autocast(false, || -> Result<Tensor> {
         let xf = match_dtype(x, DType::F32)?;

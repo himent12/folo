@@ -184,7 +184,8 @@ fn omni_rl_folo_roundtrip_discrete_and_continuous_bytes_and_disk() {
             write_omni_actor_critic_to_bytes(&model, &space, Some(serde_json::json!({"iter": 7}))).unwrap();
         let (loaded_bytes, meta_bytes) = load_omni_actor_critic_from_bytes(bytes, Device::Cpu).unwrap();
         assert_eq!(meta_bytes.family, OMNI_RL_FAMILY);
-        assert_eq!(meta_bytes.spec, OMNI_RL_FORMAT_SPEC);
+        assert_eq!(meta_bytes.spec, 1);
+        assert_eq!(OMNI_RL_FORMAT_SPEC, 2);
         assert_eq!(meta_bytes.config, cfg);
         assert_eq!(meta_bytes.action_space, space);
         assert_eq!(loaded_bytes.return_normalizer, model.return_normalizer);
