@@ -137,7 +137,7 @@ fn classes_no_longer_requested_leave_the_cache() {
     let mut pool = BufferPool::new(1024);
     (1..=40u64).for_each(|i| _ = take_give(&mut pool, dev, 1, i * 64 * 1024));
     let s = pool.stats();
-    assert!(s.need_bytes == (1..=40u64).sum::<u64>() * 64 * 1024 && s.cached_bytes <= 2 * 40 * 64 * 1024);
+    assert!(s.need_bytes == (1..=40u64).sum::<u64>() * 64 * 1024 && s.cached_bytes <= 60 * 64 * 1024);
 }
 
 #[test]
@@ -152,6 +152,46 @@ fn a_window_rollover_on_a_hit_applies_the_lower_need() {
     let s = pool.stats();
     assert!(s.need_bytes == small && s.live_bytes + s.cached_bytes <= 4 * MIB);
     pool.give(b, small);
+}
+
+#[test]
+fn high_water_decays_and_evicts_cached_buffers_on_real_gpu() {
+    let ctx = gpu!();
+    let (dev, mut pool) = pool1k(&ctx);
+
+    // Spike to 16 MiB (16 x 1 MiB real `wgpu::Buffer`s), then return all to the pool.
+    let spiked = take_give(&mut pool, dev, 16, MIB);
+    assert_eq!(pool.stats().misses, 16);
+    assert_eq!((pool.stats().live_bytes, pool.stats().cached_bytes), (0, 16 * MIB));
+
+    // Steady smaller workload: 2 MiB (2 x 1 MiB) per cycle.
+    // Finish window 0 (4096 - 16 = 4080 takes -> 2040 pairs) to trigger rollover 1:
+    // both `need_bytes` and `high_water` remain at 16 MiB.
+    for _ in 0..((NEED_WINDOW - 16) / 2) {
+        _ = take_give(&mut pool, dev, 2, MIB);
+    }
+    let r1 = pool.stats();
+    assert_eq!((r1.misses, r1.need_bytes, r1.cached_bytes), (16, 16 * MIB, 16 * MIB));
+
+    // Rollover 2 (4096 takes = 2048 pairs): `need_bytes` drops to 2 MiB, while the two-window
+    // horizon keeps `high_water` at 16 MiB so `cached_bytes` stays intact.
+    for _ in 0..(NEED_WINDOW / 2) {
+        _ = take_give(&mut pool, dev, 2, MIB);
+    }
+    let r2 = pool.stats();
+    assert_eq!((r2.misses, r2.need_bytes, r2.cached_bytes), (16, 2 * MIB, 16 * MIB));
+
+    // Rollovers 3, 4, 5, 6: `high_water` halves toward 2 MiB (9, 5.5, 3.75, 2.875 MiB),
+    // evicting excess real `wgpu::Buffer`s downward to 9, 5, 3, 2 MiB with zero misses.
+    for expected_cached in [9 * MIB, 5 * MIB, 3 * MIB, 2 * MIB] {
+        for _ in 0..(NEED_WINDOW / 2) {
+            _ = take_give(&mut pool, dev, 2, MIB);
+        }
+        let s = pool.stats();
+        assert_eq!((s.misses, s.need_bytes, s.cached_bytes), (16, 2 * MIB, expected_cached));
+    }
+    let retired = spiked.iter().filter(|&&id| !pool.owns(id)).count();
+    assert_eq!(retired, 14);
 }
 
 #[test]

@@ -60,7 +60,7 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
 
 `ctx.alloc(bytes)` rounds the request up to a size class and takes the oldest free buffer of that class (the one
 the pool created first), falling back on an exact-class miss to the next quarter-step bucket above it when
-`class >= 1 KiB` (at most 25% slack; safe because every FOLO WGSL kernel takes explicit logical sizes in `Params`
+`class >= 1 KiB` (at most 25% above the requested size class; safe because every FOLO WGSL kernel takes explicit logical sizes in `Params`
 and never calls `arrayLength`, and `GpuBuffer::size()` / pool counters record the buffer's actual allocated size
 class so live/cached/VRAM accounting stays exact), or creates a new buffer (the free-list, lent-count, and
 retired-buffer maps in `pool.rs` use `FxHash` to keep allocation-path hashing cheap). Size classes are quarter steps
@@ -206,7 +206,7 @@ back. `ctx.bind_cache_len()` is its size; `ctx.set_bind_cache(false)` (or `FOLO_
 created afterwards) turns it off for A/B runs, and the `dispatch_ab` bench of folo-vision compares both in one
 process.
 
-**Forward plans** (`context/plan.rs`, `backend/plan.rs`). An inference forward of one model on one input shape (or
+**Forward plans** (`context/plan/`, `backend/plan.rs`). An inference forward of one model on one input shape (or
 multi-input call via `ForwardPlans::run_many`, with `ForwardPlans::run` delegating to it)
 encodes the same dispatches on the same buffers every call, so `ForwardPlans::run` / `run_many` records the call once and
 replays it as a flat list: no tensor-op layer, no pool or bind-group lookups, no parameter packing. A recording

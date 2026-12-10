@@ -185,18 +185,15 @@ impl ForwardPlans {
         let cached = ctx.plans().get(self.id, hash_key);
         if let Some(plan) = cached {
             let (same_state, aliased_ext) = unchanged(&plan, xs, tensors);
-            let inputs_fit = inputs.len() == plan.input_min_sizes.len()
-                && inputs.iter().zip(&plan.input_min_sizes).all(|(b, &min)| b.size() >= min);
-            if !aliased_ext
-                && inputs_fit
-                && plan.signature.as_slice() == sig_slice
-                && plan.epoch == ctx.plan_epoch()
-                && same_state
-            {
-                self.replays.fetch_add(1, Ordering::Relaxed);
-                return Ok(replay(&ctx, &plan, dev, &inputs)?);
-            }
-            if aliased_ext || !inputs_fit {
+            let valid =
+                plan.signature.as_slice() == sig_slice && plan.epoch == ctx.plan_epoch() && same_state;
+            if valid {
+                let inputs_fit = inputs.len() == plan.input_min_sizes.len()
+                    && inputs.iter().zip(&plan.input_min_sizes).all(|(b, &min)| b.size() >= min);
+                if !aliased_ext && inputs_fit {
+                    self.replays.fetch_add(1, Ordering::Relaxed);
+                    return Ok(replay(&ctx, &plan, dev, &inputs)?);
+                }
                 return f(xs);
             }
             ctx.plans().remove(self.id, hash_key);

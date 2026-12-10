@@ -4,10 +4,10 @@
 //!   un-planned execution and `>= 35%` reduction in pinned plan bytes),
 //! - `BufferPool` 1-bucket-up reuse accounting exactness (zero `live_bytes`/`cached_bytes`/`VramStats`
 //!   drift, data integrity, and strict `<= 25%` slack enforcement),
-//! - Total-held VRAM bounding (`live + pooled`), `soft_limit_bytes` enforcement, post-spike `high_water`
-//!   decay, and zero-thrashing steady-state training cycles.
+//! - Total-held VRAM bounding (`live + pooled`), tight `soft_limit_bytes` enforcement across training
+//!   spikes and wave cycles, and zero-thrashing steady-state training reuse.
 
-use std::sync::Mutex;
+use std::sync::{RwLock, RwLockWriteGuard};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -16,16 +16,18 @@ use folo_nn::optim::{AdamW, Optimizer, StandardGroups};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Result};
 
 const MIB: u64 = 1 << 20;
-const GIB: u64 = 1 << 30;
 
-static POISON_LOCK: Mutex<()> = Mutex::new(());
+static POISON_LOCK: RwLock<()> = RwLock::new(());
 
-struct PoisonGuard;
+struct PoisonGuard {
+    _write: RwLockWriteGuard<'static, ()>,
+}
 
 impl PoisonGuard {
     fn enable() -> Self {
+        let write = POISON_LOCK.write().unwrap_or_else(|e| e.into_inner());
         poison_uninit(true);
-        Self
+        Self { _write: write }
     }
 }
 
@@ -57,7 +59,7 @@ fn f32_bits(ts: &[Tensor]) -> Vec<Vec<u32>> {
 }
 
 struct MultiResNet {
-    // Stage 0: 64x64 (32 ch) -> 64x64 (48 ch)
+    // Stage 0: 64x64 (16 ch) -> 64x64 (48 ch)
     enc0_a: Conv2d,
     gn0_a: GroupNorm,
     enc0_b: Conv2d,
@@ -176,10 +178,9 @@ impl Module for MultiResNet {
 
 #[test]
 fn forward_plan_cross_size_aliasing_poisoned_bit_exact_and_saves_vram() {
-    let _poison_lock = POISON_LOCK.lock().expect("poison lock");
+    let _poison = PoisonGuard::enable();
     let Some((dev, ctx)) = private_dev(26) else { return };
     let _g = no_grad();
-    let _poison = PoisonGuard::enable();
 
     let mut net = MultiResNet::new(404);
     net.to_device(dev).unwrap();
@@ -310,14 +311,14 @@ fn forward_plan_cross_size_aliasing_poisoned_bit_exact_and_saves_vram() {
         "expected >=35% plan_pinned VRAM reduction vs exact-size lower bound: \
          cross_size pinned={seq_pinned} B (exclusive={seq_exclusive} B), exact_size_lb={exact_size_lower_bound} B"
     );
-    // Also verify the UNet skip-pyramid stayed compact (well below exact-size >18 MiB).
+    // Also verify the UNet skip-pyramid stayed compact (well below exact-size > 15 MiB).
     assert!(
         plan_exclusive < 14 * MIB,
         "expected UNet cross-size plan_exclusive < 14 MiB, got {plan_exclusive} B (pinned={plan_pinned} B)"
     );
 
     // Also verify F16 cross-size aliasing under `poison_uninit(true)` when hardware supports F16.
-    if folo_core::backend::computes_f16(dev) {
+    if ctx.caps().shader_f16 {
         let mut net_f16 = MultiResNet::new(404);
         net_f16.to_dtype(DType::F16).unwrap();
         net_f16.to_device(dev).unwrap();
@@ -346,11 +347,81 @@ fn forward_plan_cross_size_aliasing_poisoned_bit_exact_and_saves_vram() {
         let out2_f16 = plans_f16.run(&[3], &x2_f16, &visit_f16, |inp| net_f16.forward_pyramid(inp)).unwrap();
         assert_eq!(f16_bits(&out2_f16), ref2_f16);
     }
+
+    // Compact odd/unaligned multi-stage F32 + F16 test under `poison_uninit(true)` verifying
+    // bit-exact parity when small odd/unaligned tensors alias onto larger dead slots.
+    drop(seq_plans);
+    let check_odd_unaligned = |dtype: DType, plan_key: u64, seed: u64| {
+        ctx.release_memory().unwrap();
+        let mut r = Rng::seed(seed);
+        let mut c0 = Conv2d::new(Conv2dConfig::new(13, 29, 3).padding(1), &mut r);
+        let mut c1 = Conv2d::new(Conv2dConfig::new(29, 19, 3).stride(2).padding(1), &mut r);
+        let mut c2 = Conv2d::new(Conv2dConfig::new(19, 14, 3).stride(2).padding(1), &mut r);
+        let mut c_out = Conv2d::new(Conv2dConfig::new(19, 7, 1), &mut r);
+        for c in [&mut c0, &mut c1, &mut c2, &mut c_out] {
+            c.to_dtype(dtype).unwrap();
+            c.to_device(dev).unwrap();
+            c.eval();
+        }
+        let odd_params: Vec<Tensor> = [&c0, &c1, &c2, &c_out].iter().flat_map(|c| c.parameters()).collect();
+        let odd_visit = |f: &mut dyn FnMut(&Tensor)| {
+            for p in &odd_params {
+                f(p);
+            }
+        };
+        // [1, 13, 17, 19] -> [1, 29, 17, 19] (9367) -> [1, 19, 9, 10] (1710) -> [1, 14, 5, 5] (350),
+        // plus odd 1-D stages [1025] -> [513] -> cat([513], [350]) = [863] so smaller odd/unaligned
+        // lifetimes alias onto dead larger slots with explicit sub-buffer bindings.
+        let run_odd = |inp: &Tensor| -> Result<Vec<Tensor>> {
+            let h0 = c0.forward(inp)?.silu()?;
+            let h1 = c1.forward(&h0)?.silu()?;
+            let h2 = c2.forward(&h1)?.silu()?;
+            let flat_big = h0.reshape([29 * 17 * 19])?.narrow(0, 0, 1025)?.silu()?;
+            let flat_mid = flat_big.narrow(0, 0, 513)?.add_scalar(0.25)?.relu()?;
+            let flat_cat = Tensor::cat(&[&flat_mid, &h2.reshape([14 * 5 * 5])?], 0)?;
+            let out_1d = flat_cat.mul_scalar(0.5)?.add_scalar(-0.1)?;
+            let out_4d = c_out.forward(&h1)?;
+            Ok(vec![out_4d, out_1d])
+        };
+        let ox1 =
+            Tensor::randn([1, 13, 17, 19], 0.0, 0.5, &mut r).to_dtype(dtype).unwrap().to_device(dev).unwrap();
+        let ox2 =
+            Tensor::randn([1, 13, 17, 19], 0.0, 0.5, &mut r).to_dtype(dtype).unwrap().to_device(dev).unwrap();
+        let raw_bits = |ts: &[Tensor]| -> Vec<Vec<u32>> {
+            match dtype {
+                DType::F32 => f32_bits(ts),
+                DType::F16 => ts
+                    .iter()
+                    .map(|t| {
+                        t.to_vec::<half::f16>().unwrap().into_iter().map(|v| u32::from(v.to_bits())).collect()
+                    })
+                    .collect(),
+                _ => unreachable!(),
+            }
+        };
+        let oref1 = raw_bits(&run_odd(&ox1).unwrap());
+        let oref2 = raw_bits(&run_odd(&ox2).unwrap());
+        let odd_plans = ForwardPlans::new();
+        for _ in 0..3 {
+            let out = odd_plans.run(&[plan_key], &ox1, &odd_visit, run_odd).unwrap();
+            assert_eq!(raw_bits(&out), oref1, "odd/unaligned {dtype:?} x1 parity failed");
+        }
+        assert_eq!(odd_plans.refusal(), None);
+        assert_eq!(odd_plans.replays(), 1);
+        let orep2 = odd_plans.run(&[plan_key], &ox2, &odd_visit, run_odd).unwrap();
+        assert_eq!(odd_plans.replays(), 2);
+        assert_eq!(raw_bits(&orep2), oref2, "odd/unaligned {dtype:?} x2 parity failed");
+    };
+    check_odd_unaligned(DType::F32, 4, 707);
+    if ctx.caps().shader_f16 {
+        check_odd_unaligned(DType::F16, 5, 708);
+    }
 }
 
 #[test]
 fn pool_one_bucket_up_reuse_accounting_and_bounds() {
-    let Some((_dev, ctx)) = private_dev(27) else { return };
+    let _no_poison = POISON_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let Some((dev, ctx)) = private_dev(27) else { return };
     ctx.release_memory().unwrap();
     ctx.reset_peak_memory();
 
@@ -411,8 +482,9 @@ fn pool_one_bucket_up_reuse_accounting_and_bounds() {
 
     // 4. ForwardPlans replays seamlessly when a replayed input receives a 1-bucket-up pooled buffer.
     let _g = no_grad();
-    let w = Tensor::full([1024], 2.0f32).to_device(_dev).unwrap(); // 4 KiB
-    let x_exact = Tensor::full([1024], 3.0f32).to_device(_dev).unwrap(); // 4 KiB
+    let w = Tensor::full([1024], 2.0f32).to_device(dev).unwrap(); // 4 KiB
+    let x_exact = Tensor::full([1024], 3.0f32).to_device(dev).unwrap(); // 4 KiB
+    assert_eq!(folo_gpu::dense_buffer(&x_exact).unwrap().size(), 4 * 1024);
     let plans = ForwardPlans::new();
     let run = |x: &Tensor| plans.run::<folo_core::Error>(&[99], x, &|f| f(&w), |inp| Ok(vec![inp.mul(&w)?]));
     for _ in 0..3 {
@@ -425,20 +497,53 @@ fn pool_one_bucket_up_reuse_accounting_and_bounds() {
     let seed5k = ctx.alloc(5 * 1024).unwrap();
     assert_eq!(seed5k.size(), 5 * 1024);
     drop(seed5k);
-    let x_up = Tensor::full([1024], 4.0f32).to_device(_dev).unwrap();
+    let x_up = Tensor::full([1024], 4.0f32).to_device(dev).unwrap();
+    assert_eq!(folo_gpu::dense_buffer(&x_up).unwrap().size(), 5 * 1024);
     let out_up = run(&x_up).unwrap();
     assert_eq!(plans.replays(), 2, "1-bucket-up input buffer must hit existing ForwardPlan");
     assert_eq!(out_up[0].to_vec::<f32>().unwrap(), vec![8.0; 1024]);
+
+    // 5. Reverse direction: seed 5 KiB idle buffers, record a plan with 5 KiB input & output,
+    //    trim the pool, and replay with a tight exact 4 KiB input (must replay with 4 KiB output).
+    drop((x_exact, x_up, out_up, plans));
+    ctx.trim_pool();
+    let s1 = ctx.alloc(5 * 1024).unwrap();
+    let s2 = ctx.alloc(5 * 1024).unwrap();
+    assert_eq!((s1.size(), s2.size()), (5 * 1024, 5 * 1024));
+    drop((s1, s2));
+    let x_rec_5k = Tensor::full([1024], 5.0f32).to_device(dev).unwrap();
+    assert_eq!(folo_gpu::dense_buffer(&x_rec_5k).unwrap().size(), 5 * 1024);
+    let rev_plans = ForwardPlans::new();
+    let rev_run =
+        |x: &Tensor| rev_plans.run::<folo_core::Error>(&[100], x, &|f| f(&w), |inp| Ok(vec![inp.mul(&w)?]));
+    let out_warm = rev_run(&x_rec_5k).unwrap();
+    assert_eq!(folo_gpu::dense_buffer(&out_warm[0]).unwrap().size(), 5 * 1024);
+    assert_eq!(out_warm[0].to_vec::<f32>().unwrap(), vec![10.0; 1024]);
+    drop(out_warm);
+    let out_rec = rev_run(&x_rec_5k).unwrap();
+    assert_eq!(folo_gpu::dense_buffer(&out_rec[0]).unwrap().size(), 5 * 1024);
+    assert_eq!(out_rec[0].to_vec::<f32>().unwrap(), vec![10.0; 1024]);
+    assert_eq!(rev_plans.refusal(), None);
+    assert_eq!(rev_plans.replays(), 0);
+    drop(out_rec);
+    ctx.trim_pool();
+    let x_tight_4k = Tensor::full([1024], 6.0f32).to_device(dev).unwrap();
+    assert_eq!(folo_gpu::dense_buffer(&x_tight_4k).unwrap().size(), 4 * 1024);
+    let out_tight = rev_run(&x_tight_4k).unwrap();
+    assert_eq!(rev_plans.replays(), 1, "tight 4 KiB input must replay plan recorded on 5 KiB buffers");
+    assert_eq!(folo_gpu::dense_buffer(&out_tight[0]).unwrap().size(), 4 * 1024);
+    assert_eq!(out_tight[0].to_vec::<f32>().unwrap(), vec![12.0; 1024]);
 }
 
 #[test]
-fn pool_training_waves_bound_vram_and_decay_post_spike() {
+fn pool_training_waves_bound_vram_and_enforce_soft_limit() {
+    let _no_poison = POISON_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let Some((dev, ctx)) = private_dev(28) else { return };
     ctx.release_memory().unwrap();
     ctx.reset_peak_memory();
 
-    // 1. Multi-step Conv + GroupNorm + AdamW training cycle: zero thrashing in steady state
-    //    and exact `VramStats` <-> `PoolStats` parity.
+    // 1. Multi-step Conv + GroupNorm + AdamW training cycle: zero thrashing in steady state,
+    //    exact `VramStats` <-> `PoolStats` parity, and non-vacuous held-memory bounds.
     let mut net = MultiResNet::new(707);
     net.to_device(dev).unwrap();
     let groups = StandardGroups::from_module(&net).into_groups(1e-3, 0.9, 1e-2);
@@ -465,11 +570,18 @@ fn pool_training_waves_bound_vram_and_decay_post_spike() {
         assert_eq!(v.live_bytes, p.live_bytes);
         assert_eq!(v.pooled_bytes, p.cached_bytes);
         assert_eq!(v.peak_live_bytes, p.peak_live_bytes);
-        let bound = (2 * GIB).max(p.peak_live_bytes.saturating_add(p.peak_live_bytes / 2));
+        assert!(p.peak_live_bytes > 0);
         assert!(
-            p.held_bytes() <= bound,
-            "step {step}: held_bytes ({}) exceeded total-held bound ({bound})",
-            p.held_bytes()
+            p.held_bytes() <= p.need_bytes,
+            "step {step}: held_bytes ({}) exceeded working-set need_bytes ({})",
+            p.held_bytes(),
+            p.need_bytes
+        );
+        assert!(
+            p.peak_held_bytes <= p.peak_live_bytes.saturating_mul(2),
+            "step {step}: peak_held_bytes ({}) exceeded 2x peak_live_bytes ({})",
+            p.peak_held_bytes,
+            p.peak_live_bytes
         );
         if step == 2 {
             steady_misses = p.misses;
@@ -478,7 +590,39 @@ fn pool_training_waves_bound_vram_and_decay_post_spike() {
         }
     }
 
-    // 2. Soft-limit enforcement keeps `live + pooled <= soft_limit` across wave cycles.
+    // 2. Tight soft limit + larger-batch training spike: proactively trims idle pool buffers and
+    //    keeps `live + pooled <= tight_limit` once spike activations drop.
+    let steady = ctx.pool_stats();
+    let tight_limit = steady.peak_live_bytes.max(32 * MIB);
+    let trims_before = ctx.vram_stats().pressure_trims;
+    ctx.set_vram_soft_limit(Some(tight_limit));
+    {
+        let x_spike = Tensor::randn([4, 16, 64, 64], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+        let outs = net.forward_pyramid(&x_spike).unwrap();
+        let loss = outs[0]
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&outs[1].square().unwrap().mean_all().unwrap())
+            .unwrap();
+        let grads = loss.backward().unwrap();
+        opt.step(&grads).unwrap();
+        ctx.sync().unwrap();
+    }
+    let after_spike = ctx.vram_stats();
+    assert!(
+        after_spike.pressure_trims > trims_before,
+        "spike step under tight soft limit ({tight_limit} B) should trigger pressure trimming"
+    );
+    assert!(
+        after_spike.live_bytes + after_spike.pooled_bytes <= tight_limit,
+        "post-spike live ({}) + pooled ({}) exceeded tight soft limit ({tight_limit})",
+        after_spike.live_bytes,
+        after_spike.pooled_bytes
+    );
+
+    // 3. Soft-limit enforcement keeps `live + pooled <= soft_limit` across wave cycles.
     drop(opt);
     drop(net);
     ctx.release_memory().unwrap();

@@ -28,8 +28,8 @@ pub fn size_class(bytes: u64) -> u64 {
     (half + bytes.saturating_sub(half).div_ceil(step) * step).min(p).next_multiple_of(MIN_CLASS)
 }
 
-/// Next quarter-step size class strictly above `class` within at most 25% slack, or `None`
-/// below 1 KiB (where the 256 B floor exceeds 25% slack) or above the quarter-step range.
+/// Next quarter-step size class strictly above `class` within at most 25% above `class`, or `None`
+/// below 1 KiB (where the 256 B floor exceeds 25% above `class`) or above the quarter-step range.
 pub(crate) fn next_size_class(class: u64) -> Option<u64> {
     if class >= (1 << 62) {
         return None;
@@ -285,7 +285,6 @@ impl BufferPool {
         self.order.clear();
         self.cached_buffers = 0;
         self.stats.cached_bytes = 0;
-        self.high_water = self.stats.live_bytes;
         self.roll_window(true);
         self.sync_vram();
     }
@@ -306,7 +305,7 @@ impl BufferPool {
     }
 
     /// Fast path: reuses the oldest idle buffer for `(class, usage)` if present, falling back to
-    /// the next quarter-octave bucket (`<= 25%` slack) without allocating.
+    /// the next quarter-octave bucket (`<= 25%` above the requested size class) without allocating.
     pub(crate) fn take_hit(&mut self, class: u64, usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
         let (actual_class, buf) =
             if let Some((_, buf)) = self.free.get_mut(&(class, usage)).and_then(BTreeMap::pop_first) {
