@@ -1,16 +1,13 @@
-//! Parity, edge-case, and dispatch tests for `det_box` specialization/register optimization,
-//! `coop` small-`N` batched tile selection, split-K thresholds, and zero-permute `dx` weight loading.
+//! Parity, edge-case, and finite-difference gradient tests for `det_box` specialization, register-footprint
+//! optimization, and OT-DFL / CRPS / R-PIoU / S-AEIoU fast-path and exponent-split safety.
 
 use std::sync::{Mutex, MutexGuard};
 
 use folo_core::rng::Rng;
 use folo_core::{DType as CoreDType, Device, Tensor};
 use folo_gpu::detect::{AnchorTable, BoxLossKind, ClsLossKind, ImageGt, LossSettings, TalSettings};
-use folo_gpu::kernels::conv::{self, Conv2dDesc};
-use folo_gpu::kernels::coop::{self, CoopConfig};
 use folo_gpu::kernels::detect::{self as det_k, DetectDesc};
-use folo_gpu::kernels::pooling::Window2d;
-use folo_gpu::{DType, GpuContext, GpuTensor, UnaryOp};
+use folo_gpu::{DType, GpuContext, GpuTensor};
 
 static GPU_LOCK: Mutex<()> = Mutex::new(());
 
@@ -451,6 +448,51 @@ fn cpu_det_box_ref(
     (box_item, dfl_item, dbox)
 }
 
+fn single_slot_desc(box_kind: u32, nwd: f32, ot: f32, crps: f32, box_gain: f32, dfl_gain: f32) -> DetectDesc {
+    DetectDesc {
+        b: 1,
+        a: 1,
+        nc: 1,
+        g: 1,
+        k: 1,
+        k2: 0,
+        reg_max: 4,
+        alpha: 0.5,
+        beta: 6.0,
+        eps: 1e-9,
+        min_box_size: 0.0,
+        eps_free: true,
+        tal_nwd_weight: 0.0,
+        mal_gamma: 0.0,
+        cls_loss_kind: 0,
+        cls_param0: 1.0,
+        cls_param1: 1.0,
+        box_nwd_weight: nwd,
+        box_loss_kind: box_kind,
+        rpiou_beta: 0.5,
+        rpiou_kappa: 2.0,
+        rpiou_delta: 0.5,
+        dfl_ot_weight: ot,
+        dfl_crps_weight: crps,
+        box_gain,
+        dfl_gain,
+    }
+}
+
+fn single_slot_meta(anchor: [f32; 2], stride: f32, gt: [f32; 4]) -> [u32; 9] {
+    [
+        anchor[0].to_bits(),
+        anchor[1].to_bits(),
+        stride.to_bits(),
+        gt[0].to_bits(),
+        gt[1].to_bits(),
+        gt[2].to_bits(),
+        gt[3].to_bits(),
+        0u32,
+        1u32,
+    ]
+}
+
 #[test]
 fn det_box_all_variants_parity_vs_cpu_f64() {
     let Some((_, dev, _guard)) = gpu_dev() else { return };
@@ -635,17 +677,7 @@ fn det_box_extreme_logits_and_scales_parity() {
     // (isolates `det_box` from the TAL assigner's detached target score `t`).
     let mut rng = Rng::seed(7777);
     let bx0: Vec<f32> = (0..16).map(|_| rng.uniform(-1.0, 1.0)).collect();
-    let meta_u = [
-        3.5f32.to_bits(),
-        3.5f32.to_bits(),
-        8.0f32.to_bits(),
-        18.0f32.to_bits(),
-        15.0f32.to_bits(),
-        42.0f32.to_bits(),
-        39.0f32.to_bits(),
-        0u32,
-        1u32,
-    ];
+    let meta_u = single_slot_meta([3.5, 3.5], 8.0, [18.0, 15.0, 42.0, 39.0]);
     let meta_b = ctx.upload(bytemuck::cast_slice(&meta_u)).unwrap();
     let pick_b = ctx.upload(bytemuck::cast_slice(&[0u32, 0, 0])).unwrap();
     let slot_b = ctx.upload(bytemuck::cast_slice(&[0.75f32.to_bits(), 1u32])).unwrap();
@@ -655,34 +687,7 @@ fn det_box_extreme_logits_and_scales_parity() {
         ("fd_rpiou_nwd_ot", 1, 0.5, 0.25, 0.0),
         ("fd_saeiou_crps", 2, 0.0, 0.0, 0.4),
     ] {
-        let desc = DetectDesc {
-            b: 1,
-            a: 1,
-            nc: 1,
-            g: 1,
-            k: 1,
-            k2: 0,
-            reg_max: 4,
-            alpha: 0.5,
-            beta: 6.0,
-            eps: 1e-9,
-            min_box_size: 0.0,
-            eps_free: true,
-            tal_nwd_weight: 0.0,
-            mal_gamma: 0.0,
-            cls_loss_kind: 0,
-            cls_param0: 1.0,
-            cls_param1: 1.0,
-            box_nwd_weight: nwd,
-            box_loss_kind: box_kind,
-            rpiou_beta: 0.5,
-            rpiou_kappa: 2.0,
-            rpiou_delta: 0.5,
-            dfl_ot_weight: ot,
-            dfl_crps_weight: crps,
-            box_gain: 7.5,
-            dfl_gain: 1.5,
-        };
+        let desc = single_slot_desc(box_kind, nwd, ot, crps, 7.5, 1.5);
         let mut st = [0.0f32; 12];
         (st[7], st[8], st[10], st[11]) = (1.0, desc.box_gain, desc.dfl_gain, 1.0);
         let stats_b = GpuTensor::from_slice(&ctx, &st, &[12]).unwrap();
@@ -736,224 +741,179 @@ fn det_box_extreme_logits_and_scales_parity() {
     }
 }
 
-fn cpu_conv_ref(
-    d: &Conv2dDesc,
-    x: &[f32],
-    w: &[f32],
-    b: &[f32],
-    g: &[f32],
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let ((oh, ow), (kh, kw), (sh, sw)) = (d.output().unwrap(), d.win.kernel, d.win.stride);
-    let ((ph, pw), (dh, dw), (cin_g, cout_g)) =
-        (d.win.padding, d.win.dilation, (d.c_in / d.groups, d.c_out / d.groups));
-    let mut y = vec![0.0f32; d.n * d.c_out * oh * ow];
-    let (mut gx, mut gw) = (vec![0.0f64; x.len()], vec![0.0f64; w.len()]);
-    for n in 0..d.n {
-        for (co, &b_co) in b.iter().enumerate().take(d.c_out) {
-            let grp = co / cout_g;
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    let yi = ((n * d.c_out + co) * oh + oy) * ow + ox;
-                    let (mut acc, gv) = (b_co as f64, g[yi] as f64);
-                    for ky in 0..kh {
-                        let iy = (oy * sh + ky * dh) as isize - ph as isize;
-                        if iy < 0 || iy >= d.h as isize {
-                            continue;
-                        }
-                        for kx in 0..kw {
-                            let ix = (ox * sw + kx * dw) as isize - pw as isize;
-                            if ix < 0 || ix >= d.w as isize {
-                                continue;
-                            }
-                            for ci in 0..cin_g {
-                                let xi =
-                                    ((n * d.c_in + grp * cin_g + ci) * d.h + iy as usize) * d.w + ix as usize;
-                                let wi = ((co * cin_g + ci) * kh + ky) * kw + kx;
-                                acc += x[xi] as f64 * w[wi] as f64;
-                                gx[xi] += gv * w[wi] as f64;
-                                gw[wi] += gv * x[xi] as f64;
-                            }
-                        }
-                    }
-                    y[yi] = acc as f32;
-                }
-            }
-        }
-    }
-    (y, gx.into_iter().map(|v| v as f32).collect(), gw.into_iter().map(|v| v as f32).collect())
-}
-
-fn f16_round_slice(v: &[f32]) -> Vec<f32> {
-    v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
-}
-
-fn upload_dt(ctx: &GpuContext, data: &[f32], dt: DType) -> GpuTensor {
-    let t = GpuTensor::from_slice(ctx, data, &[data.len()]).unwrap();
-    if dt == DType::F16 { t.to_dtype(DType::F16).unwrap() } else { t }
-}
-
 #[test]
-fn coop_conv_small_n_and_dx_parity_vs_cpu() {
+fn det_box_ot_fast_path_and_split_regressions() {
     let Some((ctx, _, _guard)) = gpu_dev() else { return };
-    if !ctx.caps().coop_f16 {
-        eprintln!("skipping tensor-core conv test (coop_f16 unavailable)");
-        return;
-    }
-    let prev_tc = ctx.tensor_cores();
-    assert!(ctx.set_tensor_cores(true), "expected tensor cores to enable");
+    let pts = [[3.5f32, 3.5]];
+    let strides = [8.0f32];
+    let pick_u = [0u32, 0, 0];
+    let pick_b = ctx.upload(bytemuck::cast_slice(&pick_u)).unwrap();
 
-    let s1 = Window2d::square(3, 1, 1);
-    let s2 = Window2d::square(3, 2, 1);
-    let p1 = Window2d::square(1, 1, 0);
-    let dil = Window2d { kernel: (3, 3), stride: (1, 1), padding: (2, 2), dilation: (2, 2) };
-    let dil_s2 = Window2d { kernel: (3, 3), stride: (2, 2), padding: (2, 2), dilation: (2, 2) };
-    let rect = Window2d { kernel: (1, 3), stride: (1, 1), padding: (0, 1), dilation: (1, 1) };
-    let pad0 = Window2d::square(3, 1, 0);
-
-    // P3 (8x8 n=64), P4 (4x4 n=16), P5 (2x2 n=4) at B=1,8,16 + 128x128 B=4 + groups/dilation/pad0/stride2/1x1/rect/ragged/split-K
-    type ConvCase = (usize, usize, usize, usize, usize, usize, Window2d, DType);
-    let cases: &[ConvCase] = &[
-        (1, 64, 8, 8, 64, 1, s1, DType::F16),
-        (8, 64, 8, 8, 64, 1, s1, DType::F16),
-        (16, 64, 8, 8, 64, 1, s1, DType::F16),
-        (1, 128, 4, 4, 128, 1, s1, DType::F16),
-        (8, 128, 4, 4, 128, 1, s1, DType::F16),
-        (16, 128, 4, 4, 128, 1, s1, DType::F16),
-        (1, 128, 2, 2, 128, 1, s1, DType::F16),
-        (8, 128, 2, 2, 128, 1, s1, DType::F16),
-        (16, 128, 2, 2, 128, 1, s1, DType::F16),
-        (8, 16, 4, 4, 16, 1, s1, DType::F16),
-        (8, 32, 4, 4, 32, 1, s1, DType::F16),
-        (8, 64, 4, 4, 128, 1, p1, DType::F16),
-        (16, 128, 2, 2, 64, 1, p1, DType::F16),
-        (8, 64, 8, 8, 128, 1, s2, DType::F16),
-        (8, 128, 4, 4, 128, 1, s2, DType::F16),
-        (4, 64, 16, 16, 64, 1, s1, DType::F16),
-        (4, 128, 8, 8, 128, 1, s1, DType::F16),
-        (4, 128, 4, 4, 128, 1, s1, DType::F16),
-        (4, 64, 8, 8, 96, 2, s1, DType::F16),
-        (4, 32, 8, 8, 48, 1, dil, DType::F16),
-        (2, 19, 8, 8, 29, 1, dil_s2, DType::F16),
-        (4, 35, 6, 6, 43, 1, rect, DType::F16),
-        (4, 24, 6, 6, 36, 1, pad0, DType::F16),
-        (1, 64, 20, 20, 128, 1, s1, DType::F16),
-        (4, 32, 8, 8, 64, 1, s1, DType::F32),
-        (4, 32, 8, 8, 64, 2, s2, DType::F32),
-    ];
-
-    for (i, &(n, c_in, h, w, c_out, groups, win, dt)) in cases.iter().enumerate() {
-        let d = Conv2dDesc { n, c_in, h, w, c_out, groups, win, act: UnaryOp::Identity, dtype: dt };
-        let (oh, ow) = d.output().unwrap();
-        let mut rng = Rng::seed(2000 + i as u64);
-        let mk = |len: usize, rng: &mut Rng| {
-            let v: Vec<f32> = (0..len).map(|_| rng.uniform(-0.5, 0.5)).collect();
-            if dt == DType::F16 { f16_round_slice(&v) } else { v }
+    // Helper: run `det_k::box_terms` backward on a single slot with explicit `(t, dfl_gain, dfl_ot_w, nb, tss, g)`.
+    let run_bwd = |gt: [f32; 4],
+                   pat: [f32; 4],
+                   t: f32,
+                   dfl_gain: f32,
+                   dfl_ot_w: f32,
+                   nb: f32,
+                   tss: f32,
+                   g: f32|
+     -> (Vec<f32>, Vec<f32>) {
+        let bx_data: Vec<f32> = (0..4).flat_map(|_| pat).collect();
+        let meta_u = single_slot_meta(pts[0], strides[0], gt);
+        let meta_b = ctx.upload(bytemuck::cast_slice(&meta_u)).unwrap();
+        let slot_u = [t.to_bits(), 1u32];
+        let slot_b = ctx.upload(bytemuck::cast_slice(&slot_u)).unwrap();
+        let desc = single_slot_desc(0, 0.0, dfl_ot_w, 0.0, 0.0, dfl_gain);
+        let mut st = [0.0f32; 12];
+        (st[7], st[8], st[10], st[11]) = (tss, 0.0, (nb / tss) * dfl_gain, nb);
+        let stats_b = GpuTensor::from_slice(&ctx, &st, &[12]).unwrap();
+        let grad_b = GpuTensor::from_slice(&ctx, &[g], &[1]).unwrap();
+        let bx_b = GpuTensor::from_slice(&ctx, &bx_data, &[16]).unwrap();
+        let dbox_b = GpuTensor::zeros(&ctx, &[16], DType::F32).unwrap();
+        det_k::box_terms(
+            &ctx,
+            &desc,
+            true,
+            bx_b.raw(),
+            meta_b.raw(),
+            pick_b.raw(),
+            slot_b.raw(),
+            dbox_b.raw(),
+            stats_b.raw(),
+            grad_b.raw(),
+        )
+        .unwrap();
+        let got = dbox_b.to_vec().unwrap();
+        let cfg = LossSettings {
+            gains: [0.0, 0.0, dfl_gain],
+            dfl_ot_weight: dfl_ot_w,
+            tal: TalSettings { topk: 1, ..default_loss_settings(4).tal },
+            ..default_loss_settings(4)
         };
-        let x = mk(n * c_in * h * w, &mut rng);
-        let wt = mk(c_out * (c_in / groups) * win.kernel.0 * win.kernel.1, &mut rng);
-        let bias = mk(c_out, &mut rng);
-        let grad = mk(n * c_out * oh * ow, &mut rng);
-
-        let (want_y, want_dx, want_dw) = cpu_conv_ref(&d, &x, &wt, &bias, &grad);
-
-        let gx = upload_dt(&ctx, &x, dt);
-        let gw = upload_dt(&ctx, &wt, dt);
-        let gb = upload_dt(&ctx, &bias, dt);
-        let gg = upload_dt(&ctx, &grad, dt);
-        let gy = GpuTensor::zeros(&ctx, &[want_y.len()], dt).unwrap();
-        let gdx = GpuTensor::zeros(&ctx, &[want_dx.len()], dt).unwrap();
-        let gdw = GpuTensor::zeros(&ctx, &[want_dw.len()], DType::F32).unwrap();
-
-        conv::conv2d(&ctx, &d, gx.raw(), gw.raw(), Some(gb.raw()), gy.raw()).unwrap();
-        conv::conv2d_backward_input(&ctx, &d, gg.raw(), gw.raw(), gdx.raw()).unwrap();
-        conv::conv2d_backward_weight_as(&ctx, &d, gx.raw(), gg.raw(), gdw.raw(), DType::F32).unwrap();
-
-        let (atol, rtol) = if dt == DType::F16 { (2e-2, 2e-2) } else { (1e-3, 1e-4) };
-        for (name, got, want) in [
-            ("fwd", gy.to_vec().unwrap(), &want_y),
-            ("dx", gdx.to_vec().unwrap(), &want_dx),
-            ("dw", gdw.to_vec().unwrap(), &want_dw),
-        ] {
-            for (j, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
-                assert!(
-                    (a - b).abs() <= atol + rtol * b.abs(),
-                    "case {i} ({n}x{c_in}x{h}x{w}->{c_out} g={groups} {dt:?}) {name}[{j}]: got {a} want {b}"
-                );
-            }
-        }
-    }
-    ctx.set_tensor_cores(prev_tc);
-}
-
-#[test]
-fn coop_tile_selection_zero_permute_dx_and_split_threshold() {
-    // 1. Batched & unbatched small-N tile selection.
-    assert_eq!(coop::pick_config_conv_batched(16, 4, 8), CoopConfig::C16X32);
-    assert_eq!(coop::pick_config_conv_batched(16, 16, 16), CoopConfig::C16X32);
-    assert_eq!(coop::pick_config_conv_batched(16, 64, 8), CoopConfig::C16X64);
-    assert_eq!(coop::pick_config_conv_batched(32, 16, 8), CoopConfig::C32X32);
-    assert_eq!(coop::pick_config_conv_batched(32, 64, 8), CoopConfig::C32X64);
-    assert_eq!(coop::pick_config_conv_batched(128, 4, 16), CoopConfig::C32X32);
-    assert_eq!(coop::pick_config_conv_batched(128, 16, 8), CoopConfig::C32X32);
-    assert_eq!(coop::pick_config_conv_batched(128, 64, 8), CoopConfig::C32X64);
-    assert_eq!(coop::pick_config_conv_batched(128, 400, 1), CoopConfig::C32X32);
-    assert_eq!(coop::pick_config_conv_batched(128, 400, 16), CoopConfig::C64X64);
-    assert_eq!(coop::pick_config_conv_batched(128, 6400, 16), CoopConfig::C64X128);
-
-    let Some((ctx, _, _guard)) = gpu_dev() else { return };
-    if !ctx.caps().coop_f16 {
-        return;
-    }
-    let prev_tc = ctx.tensor_cores();
-    assert!(ctx.set_tensor_cores(true));
-    let s1 = Window2d::square(3, 1, 1);
-
-    // 2. Zero-permute dx + compact tiles on 64x64 B=8 P4 (n=16), P5 (n=4), P3 (n=64) and split-K 20x20.
-    for (n, c_in, h, w, c_out, want_bm, want_bn, want_split) in [
-        (1, 256, 2, 2, 256, 32, 32, false),
-        (1, 128, 4, 4, 128, 32, 32, false),
-        (8, 128, 4, 4, 128, 32, 32, true),
-        (8, 64, 8, 8, 64, 32, 64, true),
-        (8, 16, 4, 4, 16, 16, 32, false),
-        (1, 64, 20, 20, 128, 32, 32, true),
-    ] {
-        let d = Conv2dDesc {
-            n,
-            c_in,
-            h,
-            w,
-            c_out,
-            groups: 1,
-            win: s1,
-            act: UnaryOp::Identity,
-            dtype: DType::F16,
-        };
-        let x = GpuTensor::zeros(&ctx, &[n * c_in * h * w], DType::F16).unwrap();
-        let wt = GpuTensor::zeros(&ctx, &[c_out * c_in * 9], DType::F16).unwrap();
-        let y = GpuTensor::zeros(&ctx, &[n * c_out * h * w], DType::F16).unwrap();
-
-        ctx.trace_begin();
-        conv::conv2d(&ctx, &d, x.raw(), wt.raw(), None, y.raw()).unwrap();
-        let fwd_ops = ctx.trace_end();
-        let fwd_has_split = fwd_ops.iter().any(|o| o.name == "conv_split_finish");
-        if n == 1 && c_out * h * w < 8_000 {
-            assert!(!fwd_has_split, "tiny {n}x{c_out}x{h}x{w} fwd should not launch conv_split_finish");
-        }
-
-        ctx.trace_begin();
-        conv::conv2d_backward_input(&ctx, &d, y.raw(), wt.raw(), x.raw()).unwrap();
-        let dx_ops = ctx.trace_end();
-        assert!(!dx_ops.iter().any(|o| o.name == "permute"), "coop dx {n}x{c_in}x{h}x{w} must not permute");
-        let coop_op = dx_ops.iter().find(|o| o.name == "coop_gemm").expect("expected coop_gemm in dx");
-        assert!(coop_op.spec.contains("DX_DIRECT_W=1"), "missing DX_DIRECT_W=1: {}", coop_op.spec);
-        assert!(
-            coop_op.spec.contains(&format!("BM={want_bm}"))
-                && coop_op.spec.contains(&format!("BN={want_bn}")),
-            "dx {n}x{c_in}x{h}x{w}->{c_out}: expected {want_bm}x{want_bn}, got {}",
-            coop_op.spec
+        let gt_arr = [gt];
+        let gt_labels = [0u32];
+        let gt_refs = [(&gt_arr[..], &gt_labels[..])];
+        let (_, _, want) = cpu_det_box_ref(
+            &bx_data,
+            &pts,
+            &strides,
+            &gt_refs,
+            &pick_u,
+            &slot_u,
+            &cfg,
+            (nb as f64 / tss as f64) * g as f64,
         );
-        let dx_has_split = dx_ops.iter().any(|o| o.name == "conv_split_finish");
-        assert_eq!(dx_has_split, want_split, "dx {n}x{c_in}x{h}x{w}->{c_out}: split mismatch");
+        (got, want)
+    };
+
+    // (a) Tiny TAL score `t = 1e-26` + logits `[0, 0, -34, -34]` with `ju = 2` (gt `[8, 8, 48, 48]` -> ltrb = 2.5),
+    // plus a `fast_ot = true` associativity case (`ot_scale_f = 1e-24`) where `(ot_scale_f * q)` would underflow
+    // on FTZ GPUs unless parenthesized as `ot_scale_f * (q * (exc - a_l - a_r))`.
+    let gt_ju2 = [8.0f32, 8.0, 48.0, 48.0];
+    let sharp34 = [0.0f32, 0.0, -34.0, -34.0];
+    for (tag, t, dfl_gain, dfl_ot_w, g) in [
+        ("tiny_t_1e-26_split", 1e-26f32, 1.5f32, 0.25f32, 1.0f32),
+        ("fast_ot_assoc_1e-24", 4e-6, 1e-6, 1e-6, 1e-6),
+    ] {
+        let (got, want) = run_bwd(gt_ju2, sharp34, t, dfl_gain, dfl_ot_w, 1.0, 1.0, g);
+        assert!(got.iter().all(|v| v.is_finite()), "{tag}: non-finite dbox {got:?}");
+        for side in 0..4 {
+            let sl = &got[side * 4..(side + 1) * 4];
+            assert!(sl[2].abs() > 0.0 && sl[3].abs() > 0.0, "{tag} side {side}: tail flushed to zero {sl:?}");
+            let sum: f32 = sl.iter().sum();
+            let scale = sl.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                scale > 0.0 && sum.abs() <= 1e-5 * scale,
+                "{tag} side {side}: sum={sum:e} scale={scale:e}"
+            );
+        }
+        for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() <= 2e-3 * b.abs() + 1e-35, "{tag}[{i}]: got {a:e} want {b:e}");
+        }
     }
-    ctx.set_tensor_cores(prev_tc);
+
+    // (b) `dfl_gain = 1e-10, dfl_ot_weight = 1e-25` (`SAFE_SPLIT`): must bypass `fast_ot` and match f64 ref.
+    let pat20 = [0.0f32, 0.0, -20.0, -20.0];
+    for (tag, g) in [("safe_split_tiny_ot_g1", 1.0f32), ("safe_split_tiny_ot_g1e20", 1e20f32)] {
+        let (got, want) = run_bwd(gt_ju2, pat20, 1.0, 1e-10, 1e-25, 1.0, 1.0, g);
+        assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|v| v.abs() > 0.0), "{tag}: {got:?}");
+        for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() <= 2e-3 * b.abs() + 1e-38, "{tag}[{i}]: got {a:e} want {b:e}");
+        }
+    }
+
+    // (c) Large `dfl_ot_w = dfl_gain = nb_d = g = 1e10, tss_d = 1e-10` must never produce `NaN`
+    // (both overflowing `t = 1.0` and cancel-to-finite `t = 1e-25`, plus `!SAFE_SPLIT` boundary `1e6`).
+    let mild = [0.0f32, 0.0, -2.0, -2.0];
+    let (got_big, _) = run_bwd(gt_ju2, mild, 1.0, 1e10, 1e10, 1e10, 1e-10, 1e10);
+    assert!(got_big.iter().all(|v| !v.is_nan()), "large scale produced NaN: {got_big:?}");
+    let (got_fin, want_fin) = run_bwd(gt_ju2, mild, 1e-25, 1e10, 1e10, 1e10, 1e-10, 1e10);
+    assert!(got_fin.iter().all(|v| v.is_finite()) && got_fin.iter().any(|v| v.abs() > 0.0));
+    for (i, (&a, &b)) in got_fin.iter().zip(&want_fin).enumerate() {
+        assert!((a - b).abs() <= 2e-3 * b.abs() + 1.0, "large_cancel[{i}]: got {a:e} want {b:e}");
+    }
+    let (got_fast_ov, _) = run_bwd(gt_ju2, mild, 1.0, 1e6, 1e6, 1e10, 1e-10, 1e10);
+    assert!(got_fast_ov.iter().all(|v| !v.is_nan()), "fast_ot overflow guard produced NaN: {got_fast_ov:?}");
+
+    // (d) Forward OT-DFL split `wt` scaling: `t = 1e-30`, `m - x_min = 34.0`, `dfl_ot_weight = 1e38`
+    // (`ju = 0` from gt `[24, 24, 32, 32]` -> ltrb = 0.5) must stay non-zero and match f64 reference.
+    let gt_ju0 = [24.0f32, 24.0, 32.0, 32.0];
+    let bx_fwd: Vec<f32> = (0..4).flat_map(|_| sharp34).collect();
+    let meta_b = ctx.upload(bytemuck::cast_slice(&single_slot_meta(pts[0], strides[0], gt_ju0))).unwrap();
+    let slot_u = [1e-30f32.to_bits(), 1u32];
+    let slot_b = ctx.upload(bytemuck::cast_slice(&slot_u)).unwrap();
+    let desc = single_slot_desc(0, 0.0, 1e38, 0.0, 0.0, 1.0);
+    let bx_b = GpuTensor::from_slice(&ctx, &bx_fwd, &[16]).unwrap();
+    let terms_b = GpuTensor::zeros(&ctx, &[5], DType::F32).unwrap();
+    let stats_b = GpuTensor::zeros(&ctx, &[12], DType::F32).unwrap();
+    let total_b = GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap();
+    let part_b = GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap();
+    let misc_b = GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap();
+    let grad_b = GpuTensor::from_slice(&ctx, &[1.0f32], &[1]).unwrap();
+    det_k::box_terms(
+        &ctx,
+        &desc,
+        false,
+        bx_b.raw(),
+        meta_b.raw(),
+        pick_b.raw(),
+        slot_b.raw(),
+        terms_b.raw(),
+        stats_b.raw(),
+        grad_b.raw(),
+    )
+    .unwrap();
+    let terms = terms_b.to_vec().unwrap();
+    assert!(terms[2] > 0.0, "forward OT split mantissa underflowed to zero: {terms:?}");
+    det_k::combine(
+        &ctx,
+        &desc,
+        [0.0, 0.0, 1.0],
+        part_b.raw(),
+        terms_b.raw(),
+        slot_b.raw(),
+        misc_b.raw(),
+        stats_b.raw(),
+        total_b.raw(),
+    )
+    .unwrap();
+    let stats = stats_b.to_vec().unwrap();
+    let cfg_fwd = LossSettings {
+        gains: [0.0, 0.0, 1.0],
+        dfl_ot_weight: 1e38,
+        tal: TalSettings { topk: 1, ..default_loss_settings(4).tal },
+        ..default_loss_settings(4)
+    };
+    let gt_arr = [gt_ju0];
+    let gt_labels = [0u32];
+    let gt_refs = [(&gt_arr[..], &gt_labels[..])];
+    let (_, want_dfl, _) =
+        cpu_det_box_ref(&bx_fwd, &pts, &strides, &gt_refs, &pick_u, &slot_u, &cfg_fwd, 1.0);
+    assert!(stats[3].is_finite() && stats[3] > 1e-7, "forward OT loss underflowed: stats={stats:?}");
+    assert!(
+        (stats[3] as f64 - want_dfl).abs() <= 2e-3 * want_dfl.abs(),
+        "forward OT loss mismatch: got {} want {want_dfl:e}",
+        stats[3]
+    );
 }

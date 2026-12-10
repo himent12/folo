@@ -132,8 +132,9 @@ pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
     CoopConfig::C64X64
 }
 
-/// [`pick_config`] for convs (avoids `C128X128` occupancy cliffs on Ada and picks compact tiles for small
-/// spatial planes `n <= 64`).
+/// [`pick_config`] for convs: avoids `C128X128` occupancy cliffs on Ada and picks compact tiles on small
+/// spatial planes (`C16X32`/`C16X64` for `m <= 16` up to `n <= 32`/`128`, `C32X32`/`C32X64` for `n <= 32`/`64`
+/// when `m > 16` and `m.div_ceil(32) <= 65_535`, else `C32X128`/`C64X64`/`C64X128`).
 pub fn pick_config_conv(m: usize, n: usize) -> CoopConfig {
     if m <= 16 {
         return if n <= 32 {
@@ -162,8 +163,8 @@ pub fn pick_config_conv(m: usize, n: usize) -> CoopConfig {
     if (m >= 128 && n >= 6400) || n.div_ceil(64) > 65_535 { CoopConfig::C64X128 } else { CoopConfig::C64X64 }
 }
 
-/// Batch-aware conv tile picker (`C32X32` for small spatial planes `n <= 32` at any batch and batch-1 planes
-/// `n <= 400`, `C32X64` / `C16X32` / `C16X64` for `n <= 64`).
+/// Batch-aware conv tile picker: picks `C32X32` for `batch == 1`, `n <= 400`, and `17 <= m <= 256`,
+/// delegating all other shapes (including batched small-`n` planes) to [`pick_config_conv`].
 pub fn pick_config_conv_batched(m: usize, n: usize, batch: usize) -> CoopConfig {
     if batch == 1 && n <= 400 && (17..=256).contains(&m) {
         CoopConfig::C32X32

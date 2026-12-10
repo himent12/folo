@@ -15,7 +15,7 @@ const MIN_CHUNK_TILES: usize = 9;
 const MAX_SPLITS: usize = 8;
 const MAX_PARTIAL_ELEMS: usize = 16 << 20;
 /// Minimum output volume worth paying a second `conv_split_finish` reduction pass for; smaller outputs launch
-/// tiny finish grids (`[1,1,1]..[4,1,1]`) whose dispatch overhead outweighs split-K parallelism.
+/// tiny finish grids (`<= 8` `vec4` workgroups) whose dispatch overhead outweighs split-K parallelism.
 const MIN_SPLIT_OUT_ELEMS: usize = 8_000;
 
 /// `(splits, chunk)` for an implicit-GEMM conv using [`MIN_CHUNK_TILES`].

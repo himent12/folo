@@ -141,9 +141,10 @@ fn gen_box(spec: &Spec) -> String {
         "RPIOU_FWD_SPLIT" => fwd && rpiou && safe_split,
         "RPIOU_BWD_SPLIT" => bwd && rpiou && safe_split,
         "SAFE_SPLIT" => safe_split,
+        "FAST_SCALE" => !safe_split,
         "NEED_SPLIT_HELPERS" => has_ot || (bwd && split_jac && safe_split),
         "NEED_GD" => ciou || has_nwd,
-        "NEED_SD_SP" => has_ot || (has_crps && safe_split),
+        "NEED_SD_SP" => has_ot || safe_split,
         other => panic!("det_box.wgsl: unknown @if flag `{other}`"),
     };
     let tmpl = include_str!("../shaders/det_box.wgsl");
@@ -438,7 +439,7 @@ pub fn bce_backward(
 }
 
 fn box_needs_safe_split(d: &DetectDesc) -> bool {
-    let extreme = |v: f32| !v.is_finite() || v.abs() > 1e10 || (v != 0.0 && v.abs() < 1e-10);
+    let extreme = |v: f32| !v.is_finite() || v.abs() > 1e6 || (v != 0.0 && v.abs() < 1e-6);
     extreme(d.box_gain)
         || extreme(d.dfl_gain)
         || extreme(d.dfl_ot_weight)
@@ -447,8 +448,8 @@ fn box_needs_safe_split(d: &DetectDesc) -> bool {
             && (extreme(d.rpiou_beta)
                 || extreme(d.rpiou_kappa)
                 || !d.rpiou_delta.is_finite()
-                || d.rpiou_delta > 1e10
-                || d.rpiou_delta < 1e-6))
+                || d.rpiou_delta > 1e6
+                || d.rpiou_delta < 1e-4))
 }
 
 /// The box terms: `backward = false` writes per-slot `(box, dfl)` terms; `backward = true` writes `box_raw`
@@ -668,7 +669,12 @@ mod tests {
                                     .bool("HAS_CRPS", has_crps)
                                     .bool("SAFE_SPLIT", safe_split);
                                 let src = gen_box(&spec);
-                                assert!(!src.contains("// @if"), "unprocessed directive");
+                                assert!(
+                                    !src.contains("// @if")
+                                        && !src.contains("// @else")
+                                        && !src.contains("// @endif"),
+                                    "unprocessed directive"
+                                );
                                 assert!(!src.contains("4u * R>"), "must not allocate 4*R local arrays");
                                 if !has_ot {
                                     assert!(
@@ -691,8 +697,32 @@ mod tests {
                 }
             }
         }
+        // R = 2 suppresses OT even when HAS_OT is requested, stripping OT helpers and per-side OT arrays.
+        for mode in [0u32, 1] {
+            let r2_ot = gen_box(
+                &Spec::new()
+                    .u32("R", 2)
+                    .u32("K", 10)
+                    .u32("MODE", mode)
+                    .u32("BOX_KIND", 0)
+                    .bool("HAS_OT", true),
+            );
+            assert!(!r2_ot.contains("// @if") && !r2_ot.contains("// @else") && !r2_ot.contains("// @endif"));
+            assert!(
+                !r2_ot.contains("ot_softplus_split")
+                    && !r2_ot.contains("ot_sigmoid_split")
+                    && !r2_ot.contains("ot_tmp")
+                    && !r2_ot.contains("ot_r")
+                    && !r2_ot.contains("p_side")
+            );
+        }
         // Legacy precompile spec with only R/K/MODE still generates cleanly.
         let legacy = gen_box(&Spec::new().u32("R", 16).u32("K", 10).u32("MODE", 0));
-        assert!(legacy.contains("fn main(") && !legacy.contains("// @if"));
+        assert!(
+            legacy.contains("fn main(")
+                && !legacy.contains("// @if")
+                && !legacy.contains("// @else")
+                && !legacy.contains("// @endif")
+        );
     }
 }
