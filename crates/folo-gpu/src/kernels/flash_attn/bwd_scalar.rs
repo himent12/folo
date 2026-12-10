@@ -6,7 +6,9 @@
 
 use std::fmt::Write as _;
 
-use super::{FlashAttnConfig, GEN_MAX_HD, check_grid_2d, scalar_x_prelude, vec4_x_prelude};
+use super::{
+    FlashAttnConfig, GEN_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, scalar_x_prelude, vec4_x_prelude,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -90,6 +92,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
 
     let mut s = String::with_capacity(6144);
     s.push_str(vec4_x_prelude(x_f16));
+    s.push_str(WGSL_FLASH_HELPERS);
     let do_off = if out_bnhd { "((bi * n_q + q_row) * heads + hi) * d4" } else { "(bh * n_q + q_row) * d4" };
     let max_k = if causal { format!("min(n_kv, past + min(q0 + {br}u, n_q))") } else { "n_kv".into() };
     let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
@@ -139,7 +142,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         s,
         "  var l_i = bitcast<f32>(0xff800000u); var d_i = 0.0;\n\
          \x20 if (q_row < n_q) {{ l_i = LSE[bh * n_q + q_row]; d_i = D[bh * n_q + q_row]; }}\n\
-         \x20 let row_ok = (q_row < n_q) && (l_i > -1e37);\n\
+         \x20 let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
          \x20 let max_k = {max_k};\n\
          \x20 for (var k0 = 0u; k0 < max_k; k0 += {bc}u) {{"
     );
@@ -171,12 +174,13 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
             "      s_acc += subgroupShuffleXor(s_acc, 1u); s_acc += subgroupShuffleXor(s_acc, 2u);\n\
              \x20     dp_acc += subgroupShuffleXor(dp_acc, 1u); dp_acc += subgroupShuffleXor(dp_acc, 2u);\n\
              \x20     let p = select(0.0, exp(s_acc * scale - l_i), ok);\n\
-             \x20     let ds = p * (dp_acc - d_i) * scale;"
+             \x20     let ds = select(0.0, p * (dp_acc - d_i) * scale, ok);\n\
+             \x20     if (ok) {{"
         );
         for u in 0..regs {
-            let _ = writeln!(s, "      dq_{u} += ds * kv_{u};");
+            let _ = writeln!(s, "        dq_{u} += ds * kv_{u};");
         }
-        let _ = writeln!(s, "    }}\n    workgroupBarrier();\n  }}");
+        let _ = writeln!(s, "      }}\n    }}\n    workgroupBarrier();\n  }}");
     } else {
         let _ = writeln!(
             s,
@@ -214,12 +218,13 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
              \x20     let db = (r * {bc}u + c) * {TP}u;\n\
              \x20     let s_v = ((sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u])) * scale;\n\
              \x20     let p = select(0.0, exp(s_v - l_i), ok);\n\
-             \x20     let ds = p * (dp_reg[c] - d_i) * scale; let kb = c * {sh_d}u + tp;"
+             \x20     let ds = select(0.0, p * (dp_reg[c] - d_i) * scale, ok); let kb = c * {sh_d}u + tp;\n\
+             \x20     if (ok) {{"
         );
         for u in 0..regs {
-            let _ = writeln!(s, "      dq_{u} += ds * KVs[kb + {}u];", u * TP);
+            let _ = writeln!(s, "        dq_{u} += ds * KVs[kb + {}u];", u * TP);
         }
-        let _ = writeln!(s, "    }}\n    workgroupBarrier();\n  }}");
+        let _ = writeln!(s, "      }}\n    }}\n    workgroupBarrier();\n  }}");
     }
 
     let _ = writeln!(s, "  if (q_row < n_q) {{");
@@ -252,6 +257,7 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
 
     let mut s = String::with_capacity(6144);
     s.push_str(vec4_x_prelude(x_f16));
+    s.push_str(WGSL_FLASH_HELPERS);
     let do_off = if out_bnhd { "((bi * n_q + gq) * heads + hi) * d4" } else { "(bh * n_q + gq) * d4" };
     let q0_start = if causal { "select(0u, k0 - past, k0 > past)" } else { "0u" };
     let causal_cond = if causal { " && (k_row <= past + q_col)" } else { "" };
@@ -316,7 +322,7 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
             s,
             "    for (var c = 0u; c < {bq}u; c += 1u) {{\n\
              \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
-             \x20     let ok = (k_row < n_kv) && (q_col < n_q) && (l_q > -1e37){causal_cond};\n\
+             \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
              \x20     let qb = c * {sh_d}u + tp;\n\
              \x20     var s_acc = 0.0; var dp_acc = 0.0;"
         );
@@ -342,27 +348,31 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
              \x20     let p = select(0.0, exp(s_acc * scale - l_q), ok);"
         );
         if need_dv {
+            let _ = writeln!(s, "      if (ok) {{");
             for u in 0..regs {
                 if cache_qdo {
-                    let _ = writeln!(s, "      dv_{u} += p * dov_{u};");
+                    let _ = writeln!(s, "        dv_{u} += p * dov_{u};");
                 } else {
-                    let _ = writeln!(s, "      dv_{u} += p * dOs[qb + {}u];", u * TP);
+                    let _ = writeln!(s, "        dv_{u} += p * dOs[qb + {}u];", u * TP);
                 }
             }
+            let _ = writeln!(s, "      }}");
         }
         if need_dk {
             let _ = writeln!(
                 s,
                 "      dp_acc += subgroupShuffleXor(dp_acc, 1u); dp_acc += subgroupShuffleXor(dp_acc, 2u);\n\
-                 \x20     let ds = p * (dp_acc - Ds[c]) * scale;"
+                 \x20     let ds = select(0.0, p * (dp_acc - Ds[c]) * scale, ok);\n\
+                 \x20     if (ok) {{"
             );
             for u in 0..regs {
                 if cache_qdo {
-                    let _ = writeln!(s, "      dk_{u} += ds * qv_{u};");
+                    let _ = writeln!(s, "        dk_{u} += ds * qv_{u};");
                 } else {
-                    let _ = writeln!(s, "      dk_{u} += ds * Qs[qb + {}u];", u * TP);
+                    let _ = writeln!(s, "        dk_{u} += ds * Qs[qb + {}u];", u * TP);
                 }
             }
+            let _ = writeln!(s, "      }}");
         }
         let _ = writeln!(s, "    }}\n    workgroupBarrier();\n  }}");
     } else {
@@ -379,7 +389,7 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
              \x20   var p_reg: array<f32, {bq}>;\n\
              \x20   for (var c = 0u; c < {bq}u; c += 1u) {{\n\
              \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
-             \x20     let ok = (k_row < n_kv) && (q_col < n_q) && (l_q > -1e37){causal_cond};\n\
+             \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
              \x20     let db = (r * {bq}u + c) * {TP}u;\n\
              \x20     let s_v = ((sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u])) * scale;\n\
              \x20     p_reg[c] = select(0.0, exp(s_v - l_q), ok);\n\
@@ -388,12 +398,15 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
         if need_dv {
             let _ = writeln!(
                 s,
-                "    for (var c = 0u; c < {bq}u; c += 1u) {{\n      let p = p_reg[c]; let qb = c * {sh_d}u + tp;"
+                "    for (var c = 0u; c < {bq}u; c += 1u) {{\n\
+                 \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
+                 \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
+                 \x20     if (ok) {{ let p = p_reg[c]; let qb = c * {sh_d}u + tp;"
             );
             for u in 0..regs {
-                let _ = writeln!(s, "      dv_{u} += p * dOs[qb + {}u];", u * TP);
+                let _ = writeln!(s, "        dv_{u} += p * dOs[qb + {}u];", u * TP);
             }
-            let _ = writeln!(s, "    }}");
+            let _ = writeln!(s, "      }}\n    }}");
         }
         if need_dk {
             let _ = writeln!(
@@ -408,14 +421,17 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
                 s,
                 "      sh_dot[(r * {bq}u + c) * {TP}u + tp] = acc;\n    }}\n    workgroupBarrier();\n\
                  \x20   for (var c = 0u; c < {bq}u; c += 1u) {{\n\
+                 \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
+                 \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
                  \x20     let db = (r * {bq}u + c) * {TP}u;\n\
                  \x20     let dp = (sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u]);\n\
-                 \x20     let ds = p_reg[c] * (dp - Ds[c]) * scale; let qb = c * {sh_d}u + tp;"
+                 \x20     let ds = select(0.0, p_reg[c] * (dp - Ds[c]) * scale, ok); let qb = c * {sh_d}u + tp;\n\
+                 \x20     if (ok) {{"
             );
             for u in 0..regs {
-                let _ = writeln!(s, "      dk_{u} += ds * Qs[qb + {}u];", u * TP);
+                let _ = writeln!(s, "        dk_{u} += ds * Qs[qb + {}u];", u * TP);
             }
-            let _ = writeln!(s, "    }}");
+            let _ = writeln!(s, "      }}\n    }}");
         }
         let _ = writeln!(s, "    workgroupBarrier();\n  }}");
     }
@@ -444,6 +460,7 @@ fn gen_bwd_dq_gen(spec: &Spec) -> String {
     let max_k = if causal { "min(n_kv, past + q_row + 1u)" } else { "n_kv" };
     let mut s = String::with_capacity(2048);
     s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> Q: array<XE>;\n\
@@ -461,12 +478,13 @@ fn gen_bwd_dq_gen(spec: &Spec) -> String {
          \x20 let q_row = wid.x; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
          \x20 let q_off = (bh * n_q + q_row) * hd; let do_off = {do_off}; let kv_base = bh * n_kv * hd;\n\
          \x20 let l_i = LSE[bh * n_q + q_row]; let d_i = D[bh * n_q + q_row];\n\
+         \x20 let row_ok = lse_valid(l_i);\n\
          \x20 var q_reg: array<f32, {max_u}>; var do_reg: array<f32, {max_u}>; var dq_acc: array<f32, {max_u}>;\n\
          \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
          \x20   let d = tid + u * 64u; dq_acc[u] = 0.0;\n\
          \x20   if (d < hd) {{ q_reg[u] = XL(Q[q_off + d]); do_reg[u] = XL(DO[do_off + d]); }} else {{ q_reg[u] = 0.0; do_reg[u] = 0.0; }}\n\
          \x20 }}\n\
-         \x20 let max_k = select(0u, {max_k}, l_i > -1e37);\n\
+         \x20 let max_k = {max_k};\n\
          \x20 for (var k = 0u; k < max_k; k += 1u) {{\n\
          \x20   let ko = kv_base + k * hd; var a = 0.0; var b = 0.0;\n\
          \x20   for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
@@ -478,9 +496,12 @@ fn gen_bwd_dq_gen(spec: &Spec) -> String {
          \x20     if (tid < st) {{ sh_a[tid] += sh_a[tid + st]; sh_b[tid] += sh_b[tid + st]; }}\n\
          \x20     workgroupBarrier();\n\
          \x20   }}\n\
-         \x20   let ds = exp(sh_a[0] * scale - l_i) * (sh_b[0] - d_i) * scale;\n\
-         \x20   for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20     let d = tid + u * 64u; if (d < hd) {{ dq_acc[u] += ds * XL(K[ko + d]); }}\n\
+         \x20   let p = select(0.0, exp(sh_a[0] * scale - l_i), row_ok);\n\
+         \x20   let ds = select(0.0, p * (sh_b[0] - d_i) * scale, row_ok);\n\
+         \x20   if (row_ok) {{\n\
+         \x20     for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
+         \x20       let d = tid + u * 64u; if (d < hd) {{ dq_acc[u] += ds * XL(K[ko + d]); }}\n\
+         \x20     }}\n\
          \x20   }}\n    workgroupBarrier();\n  }}\n\
          \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
          \x20   let d = tid + u * 64u; if (d < hd) {{ DQ[q_off + d] = XOUT(dq_acc[u]); }}\n\
@@ -500,6 +521,7 @@ fn gen_bwd_dkv_gen(spec: &Spec) -> String {
     let q_start = if causal { "select(0u, k_row - past, k_row > past)" } else { "0u" };
     let mut s = String::with_capacity(2048);
     s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> Q: array<XE>;\n\
@@ -536,21 +558,23 @@ fn gen_bwd_dkv_gen(spec: &Spec) -> String {
          \x20     if (tid < st) {{ sh_a[tid] += sh_a[tid + st]; sh_b[tid] += sh_b[tid + st]; }}\n\
          \x20     workgroupBarrier();\n\
          \x20   }}\n\
-         \x20   let p = select(0.0, exp(sh_a[0] * scale - l_q), l_q > -1e37);\n\
-         \x20   let ds = p * (sh_b[0] - d_q) * scale;\n\
-         \x20   for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20     let d = tid + u * 64u;\n\
-         \x20     if (d < hd) {{"
+         \x20   let q_ok = lse_valid(l_q);\n\
+         \x20   let p = select(0.0, exp(sh_a[0] * scale - l_q), q_ok);\n\
+         \x20   let ds = select(0.0, p * (sh_b[0] - d_q) * scale, q_ok);\n\
+         \x20   if (q_ok) {{\n\
+         \x20     for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
+         \x20       let d = tid + u * 64u;\n\
+         \x20       if (d < hd) {{"
     );
     if need_dk {
-        let _ = writeln!(s, "        dk_acc[u] += ds * XL(Q[qo + d]);");
+        let _ = writeln!(s, "          dk_acc[u] += ds * XL(Q[qo + d]);");
     }
     if need_dv {
-        let _ = writeln!(s, "        dv_acc[u] += p * XL(DO[doo + d]);");
+        let _ = writeln!(s, "          dv_acc[u] += p * XL(DO[doo + d]);");
     }
     let _ = writeln!(
         s,
-        "      }}\n    }}\n    workgroupBarrier();\n  }}\n\
+        "        }}\n      }}\n    }}\n    workgroupBarrier();\n  }}\n\
          \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
          \x20   let d = tid + u * 64u; if (d < hd) {{"
     );

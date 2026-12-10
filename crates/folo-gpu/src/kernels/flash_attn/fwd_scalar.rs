@@ -8,7 +8,9 @@
 
 use std::fmt::Write as _;
 
-use super::{FlashAttnConfig, GEN_MAX_HD, check_grid_2d, scalar_x_prelude, vec4_x_prelude};
+use super::{
+    FlashAttnConfig, GEN_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, scalar_x_prelude, vec4_x_prelude,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -82,6 +84,7 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
 
     let mut s = String::with_capacity(6144);
     s.push_str(vec4_x_prelude(x_f16));
+    s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> Q: array<XV>;\n\
@@ -114,7 +117,7 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
          \x20 let q0 = wid.x * {br}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
          \x20 let r = tid / {TP}u; let tp = tid - r * {TP}u; let q_row = q0 + r;\n\
          \x20 let q_base = bh * n_q * d4; let kv_base = bh * n_kv * d4;\n\
-         \x20 let neg_inf = bitcast<f32>(0xff800000u);"
+         \x20 let neg_inf = bitcast<f32>(0xff800000u); let qnan = bitcast<f32>(0x7fc00000u);"
     );
     for u in 0..regs {
         let _ = writeln!(
@@ -160,7 +163,7 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
     if sg {
         // Process 8 keys per online-softmax chunk in pure scalar registers (zero local arrays, zero extra barriers).
         let _ = writeln!(s, "    for (var c0 = 0u; c0 < {bc}u; c0 += 8u) {{");
-        let _ = writeln!(s, "      var m_blk = neg_inf;");
+        let _ = writeln!(s, "      var m_blk = neg_inf; var blk_nan = false;");
         for k in 0..8u32 {
             let _ = writeln!(s, "      var s_{k} = 0.0; {{ let kb = (c0 + {k}u) * {sh_d}u + tp;");
             for u in 0..regs {
@@ -172,14 +175,17 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
                  \x20     s_{k} += subgroupShuffleXor(s_{k}, 1u); s_{k} += subgroupShuffleXor(s_{k}, 2u);\n\
                  \x20     {{ let k_col = k0 + c0 + {k}u; let ok = (k_col < n_kv){causal_cond};\n\
                  \x20       let sv = s_{k} * scale; s_{k} = select(neg_inf, sv, ok);\n\
-                 \x20       if (ok) {{ m_blk = max(m_blk, sv); }}\n      }}"
+                 \x20       if (ok) {{ if (isnan1(sv)) {{ blk_nan = true; }} else {{ m_blk = max(m_blk, sv); }} }}\n      }}"
             );
         }
         let _ = writeln!(
             s,
-            "      let has_blk = (m_blk != neg_inf);\n\
-             \x20     let m_new = select(m_i, max(m_i, m_blk), has_blk);\n\
-             \x20     let alpha = select(1.0, select(0.0, exp(m_i - m_new), m_i != neg_inf), has_blk);"
+            "      if (blk_nan) {{ m_blk = qnan; }}\n\
+             \x20     let has_blk = blk_nan || (bitcast<u32>(m_blk) != 0xff800000u);\n\
+             \x20     let m_new = select(m_i, max_nan(m_i, m_blk), has_blk);\n\
+             \x20     let m_i_neginf = bitcast<u32>(m_i) == 0xff800000u;\n\
+             \x20     let alpha = select(1.0, select(exp(m_i - m_new), 0.0, m_i_neginf), has_blk);\n\
+             \x20     let m_new_nan = isnan1(m_new);"
         );
         for u in 0..regs {
             let _ = writeln!(s, "      o_{u} *= alpha;");
@@ -188,13 +194,15 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
         for k in 0..8u32 {
             let _ = writeln!(
                 s,
-                "      {{ let p = select(0.0, exp(s_{k} - m_new), has_blk && s_{k} != neg_inf); l_blk += p;\n\
-                 \x20       let vb = (c0 + {k}u) * {sh_d}u + tp;"
+                "      {{ let k_col = k0 + c0 + {k}u; let ok = (k_col < n_kv){causal_cond};\n\
+                 \x20       let valid_p = has_blk && ok && (m_new_nan || bitcast<u32>(s_{k}) != 0xff800000u);\n\
+                 \x20       let p = select(0.0, exp(s_{k} - m_new), valid_p); l_blk += p;\n\
+                 \x20       if (valid_p) {{ let vb = (c0 + {k}u) * {sh_d}u + tp;"
             );
             for u in 0..regs {
-                let _ = writeln!(s, "        o_{u} += p * Vs[vb + {}u];", u * TP);
+                let _ = writeln!(s, "          o_{u} += p * Vs[vb + {}u];", u * TP);
             }
-            let _ = writeln!(s, "      }}");
+            let _ = writeln!(s, "        }}\n      }}");
         }
         let _ = writeln!(s, "      l_i = l_i * alpha + l_blk; m_i = m_new;\n    }}");
         let _ = writeln!(s, "    workgroupBarrier();\n  }}");
@@ -220,16 +228,20 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
         }
         let _ = writeln!(
             s,
-            "    var sc: array<f32, {bc}>; var m_blk = neg_inf;\n\
+            "    var sc: array<f32, {bc}>; var m_blk = neg_inf; var blk_nan = false;\n\
              \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
              \x20     let k_col = k0 + c; let ok = (k_col < n_kv){causal_cond};\n\
              \x20     let db = (r * {bc}u + c) * {TP}u;\n\
              \x20     let s_v = ((sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u])) * scale;\n\
-             \x20     sc[c] = select(neg_inf, s_v, ok); if (ok) {{ m_blk = max(m_blk, s_v); }}\n\
+             \x20     sc[c] = select(neg_inf, s_v, ok);\n\
+             \x20     if (ok) {{ if (isnan1(s_v)) {{ blk_nan = true; }} else {{ m_blk = max(m_blk, s_v); }} }}\n\
              \x20   }}\n\
-             \x20   let has_blk = (m_blk != neg_inf);\n\
-             \x20   let m_new = select(m_i, max(m_i, m_blk), has_blk);\n\
-             \x20   let alpha = select(1.0, select(0.0, exp(m_i - m_new), m_i != neg_inf), has_blk);"
+             \x20   if (blk_nan) {{ m_blk = qnan; }}\n\
+             \x20   let has_blk = blk_nan || (bitcast<u32>(m_blk) != 0xff800000u);\n\
+             \x20   let m_new = select(m_i, max_nan(m_i, m_blk), has_blk);\n\
+             \x20   let m_i_neginf = bitcast<u32>(m_i) == 0xff800000u;\n\
+             \x20   let alpha = select(1.0, select(exp(m_i - m_new), 0.0, m_i_neginf), has_blk);\n\
+             \x20   let m_new_nan = isnan1(m_new);"
         );
         for u in 0..regs {
             let _ = writeln!(s, "    o_{u} *= alpha;");
@@ -238,20 +250,24 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
             s,
             "    var l_blk = 0.0;\n\
              \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
-             \x20     let p = select(0.0, exp(sc[c] - m_new), has_blk && sc[c] != neg_inf);\n\
-             \x20     l_blk += p; let vb = c * {sh_d}u + tp;"
+             \x20     let k_col = k0 + c; let ok = (k_col < n_kv){causal_cond};\n\
+             \x20     let valid_p = has_blk && ok && (m_new_nan || bitcast<u32>(sc[c]) != 0xff800000u);\n\
+             \x20     let p = select(0.0, exp(sc[c] - m_new), valid_p);\n\
+             \x20     l_blk += p; if (valid_p) {{ let vb = c * {sh_d}u + tp;"
         );
         for u in 0..regs {
-            let _ = writeln!(s, "      o_{u} += p * {v_arr}[vb + {}u];", u * TP);
+            let _ = writeln!(s, "        o_{u} += p * {v_arr}[vb + {}u];", u * TP);
         }
-        let _ =
-            writeln!(s, "    }}\n    l_i = l_i * alpha + l_blk; m_i = m_new;\n    workgroupBarrier();\n  }}");
+        let _ = writeln!(
+            s,
+            "      }}\n    }}\n    l_i = l_i * alpha + l_blk; m_i = m_new;\n    workgroupBarrier();\n  }}"
+        );
     }
 
     let o_off = if out_bnhd { "((bi * n_q + q_row) * heads + hi) * d4" } else { "(bh * n_q + q_row) * d4" };
     let _ = writeln!(
         s,
-        "  if (q_row < n_q) {{\n    let inv_l = select(0.0, 1.0 / l_i, l_i > 0.0); let o_row = {o_off};"
+        "  if (q_row < n_q) {{\n    let empty = (bitcast<u32>(l_i) & 0x7fffffffu) == 0u;\n    let inv_l = select(1.0 / l_i, 0.0, empty); let o_row = {o_off};"
     );
     for u in 0..regs {
         let _ = writeln!(
@@ -264,7 +280,7 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
     if save_lse {
         let _ = writeln!(
             s,
-            "    if (tp == 0u) {{ LSE[bh * n_q + q_row] = select(neg_inf, m_i + log(l_i), l_i > 0.0); }}"
+            "    if (tp == 0u) {{ LSE[bh * n_q + q_row] = select(m_i + log(l_i), neg_inf, empty); }}"
         );
     }
     let _ = writeln!(s, "  }}\n}}");
@@ -280,6 +296,7 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool) -> String {
 
     let mut s = String::with_capacity(2048);
     s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> Q: array<XE>;\n\
@@ -321,15 +338,18 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool) -> String {
          \x20     workgroupBarrier();\n\
          \x20   }}\n\
          \x20   let sc = sh[0] * scale;\n\
-         \x20   let m_new = max(m_i, sc);\n\
-         \x20   let alpha = select(0.0, exp(m_i - m_new), m_i != neg_inf);\n\
-         \x20   let p = exp(sc - m_new);\n\
+         \x20   let m_new = max_nan(m_i, sc);\n\
+         \x20   let m_i_neginf = bitcast<u32>(m_i) == 0xff800000u;\n\
+         \x20   let alpha = select(exp(m_i - m_new), 0.0, m_i_neginf);\n\
+         \x20   let valid_p = isnan1(m_new) || (bitcast<u32>(sc) != 0xff800000u);\n\
+         \x20   let p = select(0.0, exp(sc - m_new), valid_p);\n\
          \x20   l_i = l_i * alpha + p; m_i = m_new;\n\
          \x20   for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
          \x20     let d = tid + u * 64u;\n\
          \x20     if (d < hd) {{ o_acc[u] = o_acc[u] * alpha + p * XL(V[k_off + d]); }}\n\
          \x20   }}\n    workgroupBarrier();\n  }}\n\
-         \x20 let inv_l = select(0.0, 1.0 / l_i, l_i > 0.0); let o_row = {o_off};\n\
+         \x20 let empty = (bitcast<u32>(l_i) & 0x7fffffffu) == 0u;\n\
+         \x20 let inv_l = select(1.0 / l_i, 0.0, empty); let o_row = {o_off};\n\
          \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
          \x20   let d = tid + u * 64u; if (d < hd) {{ O[o_row + d] = XOUT(o_acc[u] * inv_l); }}\n\
          \x20 }}"
@@ -337,7 +357,7 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool) -> String {
     if save_lse {
         let _ = writeln!(
             s,
-            "  if (tid == 0u) {{ LSE[bh * n_q + q_row] = select(neg_inf, m_i + log(l_i), l_i > 0.0); }}"
+            "  if (tid == 0u) {{ LSE[bh * n_q + q_row] = select(m_i + log(l_i), neg_inf, empty); }}"
         );
     }
     let _ = writeln!(s, "}}");

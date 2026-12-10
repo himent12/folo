@@ -11,7 +11,8 @@ tensor.rs, layout.rs, shape.rs   the Tensor handle, Layout (shape, strides, offs
 dtype.rs, device.rs, storage.rs  DType, Device, Storage (CpuStorage, or a backend's DeviceStorage)
 ops/                             the Tensor ops: view (incl. pixel_shuffle/unshuffle), copy, elementwise (incl. gelu),
                                  reduce (incl. reduce_sum_as), norm (layer_norm, rms_norm, group_norm),
-                                 swiglu, rope (rope2d), nn (matmul / matmul_as / matmul_scaled_as, conv, pooling),
+                                 swiglu, rope (rope2d, qkv_qk_norm_rope2d), flash_attn (flash_attn, flash_attn_with,
+                                 fused_qkv_flash_attn), nn (matmul / matmul_as / matmul_scaled_as, conv, pooling),
                                  fused, vision (detector hooks), inplace, muon, overload (+ - * /)
 backend/                         the Backend trait and the device registry
 cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4)),
@@ -371,11 +372,14 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,
   BatchNorm, DFL / CIoU losses) with a hand-written backward; inputs and output are version-checked like built-in ops
   and a wrong gradient count or shape is an error at `backward()`.
-- Fused ops with composite fallbacks (`ops/fused.rs`): `Tensor::conv2d_act` (conv + bias + activation),
-  `Tensor::conv2d_act_cat` (the same over a channel concatenation, without writing it),
+- Fused ops with composite fallbacks (`ops/fused.rs`, `ops/rope.rs`, `ops/flash_attn.rs`): `Tensor::conv2d_act`
+  (conv + bias + activation), `Tensor::conv2d_act_cat` (the same over a channel concatenation, without writing it),
   `Tensor::batch_norm_act_train` / `batch_norm_act_train_backward` (train-mode BatchNorm + activation, running update
-  in place) and `Tensor::optimizer_step_` (in-place SGD / AdamW / EMA update) call optional `Backend` hooks. folo-gpu
-  implements them, the CPU backend implements `conv2d_act` and `conv2d_act_cat`, other backends fall back.
+  in place), `Tensor::qkv_qk_norm_rope2d` (fused QKV split + optional QK-RMSNorm + optional 2-D spatial RoPE),
+  `Tensor::flash_attn` / `Tensor::flash_attn_with` (online-softmax FlashAttention saving only `[B, H, N]` `LSE`),
+  `Tensor::fused_qkv_flash_attn` (combining both into two GPU dispatches), and `Tensor::optimizer_step_` (in-place
+  SGD / AdamW / EMA update) call optional `Backend` hooks. folo-gpu implements them, the CPU backend implements
+  `conv2d_act` and `conv2d_act_cat`, and other backends fall back to reference / composite implementations.
 
 ## Detector pre- and post-processing hooks
 `ops/vision.rs` holds five hooks (four returning `Ok(None)` without a kernel so callers keep their host code, plus
@@ -438,10 +442,14 @@ This is the contract for folo-gpu and any other device.
   gather (each input element visits only the windows that cover it) instead of a scatter with float atomics; the CPU
   backend ignores it.
 - **Fused hooks** (`conv2d_act`, `conv2d_act_cat`, `batch_norm_act`, `batch_norm_act_backward`, `rope2d`,
+  `qkv_qk_norm_rope2d`, `qkv_qk_norm_rope2d_backward`, `flash_attn`, `flash_attn_backward`,
   `optimizer_step`, `letterbox_rgb8`, `detect_candidates`) default to `NotSupported`; folo-core's fused entry points then
   compose ordinary ops (or report "not available" so folo-nn uses its own path). `Tensor::rope2d` (`Backend::rope2d`)
   applies 2-D spatial rotary embeddings over `[B, H, h * w, 4 * q]` with independent `F32`/`F16` trig tables (`F32`
-  trig arithmetic, `-sin` inverse in backward). `batch_norm_act` and `optimizer_step` write
+  trig arithmetic, `-sin` inverse in backward); `Tensor::qkv_qk_norm_rope2d` (`Backend::qkv_qk_norm_rope2d`) fuses QKV
+  split, per-head QK-RMSNorm, and 2-D RoPE into one pass; and `Tensor::flash_attn` / `flash_attn_with` /
+  `fused_qkv_flash_attn` (`Backend::flash_attn` / `flash_attn_backward`) run online-softmax FlashAttention without
+  materialising `[B, H, N_q, N_kv]`. `batch_norm_act` and `optimizer_step` write
   into `&mut Storage` arguments (running statistics, parameters, optimizer state) that folo-core has write-locked,
   checked to be contiguous and distinct. The trait has further optional hooks with the same `NotSupported` default
   (`conv2d_act_at`, `conv2d_act_sites`, the multi-tensor `*_many` updates, `unscale_check`, `detect_class_sites`,

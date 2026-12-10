@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use super::{FlashAttnConfig, TILED_MAX_HD, check_grid_2d, scalar_x_prelude};
+use super::{FlashAttnConfig, TILED_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, scalar_x_prelude};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -107,6 +107,7 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
 
     let mut s = String::with_capacity(6144);
     s.push_str(scalar_x_prelude(true));
+    s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> Q: array<f16>;\n\
@@ -134,7 +135,7 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
          \x20 let q_row = q0 + sg * 16u + r_loc;\n\
          \x20 let q_base_g = bh * n_q * {hd}u; let kv_base_g = bh * n_kv * {hd}u;\n\
          \x20 let s_base = sg * 512u; let p_base = sg * {}u;\n\
-         \x20 let neg_inf = bitcast<f32>(0xff800000u);",
+         \x20 let neg_inf = bitcast<f32>(0xff800000u); let qnan = bitcast<f32>(0x7fc00000u);",
         n_sg - 1,
         16 * STRIDE_C
     );
@@ -202,22 +203,30 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
     let _ = writeln!(
         s,
-        "    var sc: array<f32, 16>; var m_loc = neg_inf;\n\
+        "    var sc: array<f32, 16>; var m_loc = neg_inf; var any_nan = 0u;\n\
          \x20   let s_row = s_base + r_loc * 32u + half * 16u;\n\
          \x20   for (var c = 0u; c < 16u; c += 1u) {{\n\
          \x20     let k_col = k0 + half * 16u + c;\n\
          \x20     let ok = (k_col < n_kv){causal_cond};\n\
-         \x20     let sv = select(neg_inf, Ss[s_row + c] * scale, ok);\n\
-         \x20     sc[c] = sv; if (ok) {{ m_loc = max(m_loc, sv); }}\n\
+         \x20     let sv = Ss[s_row + c] * scale;\n\
+         \x20     sc[c] = select(neg_inf, sv, ok);\n\
+         \x20     if (ok) {{ if (isnan1(sv)) {{ any_nan = 1u; }} else {{ m_loc = max(m_loc, sv); }} }}\n\
          \x20   }}\n\
-         \x20   let m_blk = max(m_loc, subgroupShuffleXor(m_loc, 1u));\n\
-         \x20   let has_blk = (m_blk != neg_inf);\n\
-         \x20   let m_new = select(m_i, max(m_i, m_blk), has_blk);\n\
-         \x20   let alpha = select(1.0, select(0.0, exp(m_i - m_new), m_i != neg_inf), has_blk);\n\
+         \x20   let m_pair = max(m_loc, subgroupShuffleXor(m_loc, 1u));\n\
+         \x20   let blk_nan = (any_nan | subgroupShuffleXor(any_nan, 1u)) != 0u;\n\
+         \x20   let m_blk = select(m_pair, qnan, blk_nan);\n\
+         \x20   let has_blk = blk_nan || (bitcast<u32>(m_blk) != 0xff800000u);\n\
+         \x20   let m_new = select(m_i, max_nan(m_i, m_blk), has_blk);\n\
+         \x20   let m_i_neginf = bitcast<u32>(m_i) == 0xff800000u;\n\
+         \x20   let alpha = select(1.0, select(exp(m_i - m_new), 0.0, m_i_neginf), has_blk);\n\
+         \x20   let m_new_nan = isnan1(m_new);\n\
          \x20   var l_loc = 0.0;\n\
          \x20   let p_row = p_base + r_loc * {STRIDE_C}u + half * 16u;\n\
          \x20   for (var c = 0u; c < 16u; c += 1u) {{\n\
-         \x20     let p = select(0.0, exp(sc[c] - m_new), has_blk && sc[c] != neg_inf);\n\
+         \x20     let k_col = k0 + half * 16u + c;\n\
+         \x20     let ok = (k_col < n_kv){causal_cond};\n\
+         \x20     let valid_p = has_blk && ok && (m_new_nan || bitcast<u32>(sc[c]) != 0xff800000u);\n\
+         \x20     let p = select(0.0, exp(sc[c] - m_new), valid_p);\n\
          \x20     l_loc += p; Ps[p_row + c] = f16(p);\n\
          \x20   }}\n\
          \x20   let l_blk = l_loc + subgroupShuffleXor(l_loc, 1u);\n\
@@ -297,7 +306,8 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     let _ = writeln!(
         s,
         "  if (q_row < n_q) {{\n\
-         \x20   let inv_l = select(0.0, 1.0 / l_i, l_i > 0.0);\n\
+         \x20   let empty = (bitcast<u32>(l_i) & 0x7fffffffu) == 0u;\n\
+         \x20   let inv_l = select(1.0 / l_i, 0.0, empty);\n\
          \x20   let o_row = {o_off}{hd}u;"
     );
     for kt in 0..k_tiles {
@@ -313,7 +323,7 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     if save_lse {
         let _ = writeln!(
             s,
-            "    if (half == 0u) {{ LSE[bh * n_q + q_row] = select(neg_inf, m_i + log(l_i), l_i > 0.0); }}"
+            "    if (half == 0u) {{ LSE[bh * n_q + q_row] = select(m_i + log(l_i), neg_inf, empty); }}"
         );
     }
     let _ = writeln!(s, "  }}\n}}");

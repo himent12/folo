@@ -1,90 +1,9 @@
-//! Fused native `F32`/`F16` 2-D spatial RoPE (`rope2d`) and fused QKV split + optional per-head QK-RMSNorm +
-//! optional 2-D spatial RoPE (`qkv_qk_norm_rope2d_fwd` / `qkv_qk_norm_rope2d_bwd`).
+//! WGSL shader generators and `KernelDef`s for fused QKV split + QK-RMSNorm + 2-D RoPE.
 
 use std::fmt::Write as _;
 
-use super::layer_norm::{check_storage_buf, check_u32_span};
-use super::{check_buf, prod, reduce, use_subgroups, vec_prelude, vec_prelude_f16};
-use crate::DType;
-use crate::context::GpuContext;
-use crate::error::{GpuError, Result};
-use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
-
-/// Optional 2-D spatial RoPE buffers and grid shape for fused QKV kernels.
-pub struct Rope2dBufs<'a> {
-    pub cos_h: &'a wgpu::Buffer,
-    pub sin_h: &'a wgpu::Buffer,
-    pub cos_w: &'a wgpu::Buffer,
-    pub sin_w: &'a wgpu::Buffer,
-    pub grid_h: usize,
-    pub grid_w: usize,
-    pub dtype: DType,
-}
-
-/// Shape and normalisation parameters for [`qkv_qk_norm_rope2d_fwd`] and [`qkv_qk_norm_rope2d_bwd`].
-#[derive(Clone, Copy, Debug)]
-pub struct QkvNormRopeConfig {
-    pub b: usize,
-    pub n: usize,
-    pub heads: usize,
-    pub head_dim: usize,
-    pub qk_norm: bool,
-    pub eps_q: f32,
-    pub eps_k: f32,
-    pub x_dtype: DType,
-    pub wq_dtype: Option<DType>,
-    pub wk_dtype: Option<DType>,
-}
-
-/// Optional gradient input buffers `(dQ, dK, dV)` for [`qkv_qk_norm_rope2d_bwd`].
-pub struct QkvGradIn<'a> {
-    pub dq: Option<&'a wgpu::Buffer>,
-    pub dk: Option<&'a wgpu::Buffer>,
-    pub dv: Option<&'a wgpu::Buffer>,
-}
-
-/// Optional gradient output buffers `(dQKV, dW_Q, dW_K)` for [`qkv_qk_norm_rope2d_bwd`].
-pub struct QkvGradOut<'a> {
-    pub dqkv: Option<&'a wgpu::Buffer>,
-    pub dw_q: Option<&'a wgpu::Buffer>,
-    pub dw_k: Option<&'a wgpu::Buffer>,
-}
-
-fn table_prelude(f16: bool, vec: bool) -> &'static str {
-    match (f16, vec) {
-        (false, true) => "alias TE = vec4<f32>;\nfn TV4(x: TE) -> vec4<f32> { return x; }\n",
-        (false, false) => "alias TE = f32;\nfn TV4(x: TE) -> vec4<f32> { return vec4<f32>(x); }\n",
-        (true, true) => "alias TE = vec4<f16>;\nfn TV4(x: TE) -> vec4<f32> { return vec4<f32>(x); }\n",
-        (true, false) => "alias TE = f16;\nfn TV4(x: TE) -> vec4<f32> { return vec4<f32>(f32(x)); }\n",
-    }
-}
-
-fn gen_rope2d(spec: &Spec) -> String {
-    let vec = spec.get_bool("VEC4");
-    let (x_f16, t_f16) = (spec.is_f16() && spec.get_bool("X_F16"), spec.is_f16() && spec.get_bool("T_F16"));
-    let x_pre = if x_f16 { vec_prelude_f16(vec) } else { vec_prelude(vec) };
-    format!("{x_pre}{}{}", table_prelude(t_f16, vec), include_str!("../shaders/rope2d.wgsl"))
-}
-
-fn scalar_read_ty(alias: &str, load: &str, f16: bool) -> String {
-    let (ty, expr) = if f16 { ("f16", "f32(x)") } else { ("f32", "x") };
-    format!("alias {alias} = {ty};\nfn {load}(x: {alias}) -> f32 {{ return {expr}; }}\n")
-}
-
-fn scalar_x_prelude(f16: bool) -> &'static str {
-    if f16 {
-        "alias XE = f16;\nfn XL(x: XE) -> f32 { return f32(x); }\n\
-         fn XOUT(x: f32) -> XE {\n\
-           let b = bitcast<u32>(x); let a = b & 0x7fffffffu;\n\
-           let inf = bitcast<f32>((b & 0x80000000u) | 0x7f800000u);\n\
-           let fin = clamp(x, -65504.0, 65504.0);\n\
-           return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
-         }\n"
-    } else {
-        "alias XE = f32;\nfn XL(x: XE) -> f32 { return x; }\nfn XOUT(x: f32) -> XE { return x; }\n"
-    }
-}
+use super::{scalar_read_ty, scalar_x_prelude};
+use crate::pipeline::{Access, KernelDef, Source, Spec};
 
 const QKV_COMMON: &str = "\
 fn is_fin(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }\n\
@@ -604,52 +523,48 @@ fn gen_qkv_bwd_dw(spec: &Spec, has_rope: bool) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static ROPE2D: KernelDef =
-    KernelDef { name: "rope2d", storage: &[R, R, R, R, R, RW], source: Source::Generated(gen_rope2d) };
-static QKV_FWD: KernelDef = KernelDef {
+pub(super) static QKV_FWD: KernelDef = KernelDef {
     name: "qkv_norm_fwd",
     storage: &[R, R, R, RW, RW, RW],
     source: Source::Generated(|s| gen_qkv_fwd(s, false, false)),
 };
-static QKV_FWD_RSTD: KernelDef = KernelDef {
+pub(super) static QKV_FWD_RSTD: KernelDef = KernelDef {
     name: "qkv_norm_fwd_rstd",
     storage: &[R, R, R, RW, RW, RW, RW],
     source: Source::Generated(|s| gen_qkv_fwd(s, false, true)),
 };
-static QKV_ROPE_FWD: KernelDef = KernelDef {
+pub(super) static QKV_ROPE_FWD: KernelDef = KernelDef {
     name: "qkv_norm_rope2d_fwd",
     storage: &[R, R, R, R, R, R, R, RW, RW, RW],
     source: Source::Generated(|s| gen_qkv_fwd(s, true, false)),
 };
-static QKV_ROPE_FWD_RSTD: KernelDef = KernelDef {
+pub(super) static QKV_ROPE_FWD_RSTD: KernelDef = KernelDef {
     name: "qkv_norm_rope2d_fwd_rstd",
     storage: &[R, R, R, R, R, R, R, RW, RW, RW, RW],
     source: Source::Generated(|s| gen_qkv_fwd(s, true, true)),
 };
-static QKV_BWD_DX: KernelDef = KernelDef {
+pub(super) static QKV_BWD_DX: KernelDef = KernelDef {
     name: "qkv_norm_bwd_dx",
     storage: &[R, R, R, R, R, R, R, RW],
     source: Source::Generated(|s| gen_qkv_bwd_dx(s, false)),
 };
-static QKV_ROPE_BWD_DX: KernelDef = KernelDef {
+pub(super) static QKV_ROPE_BWD_DX: KernelDef = KernelDef {
     name: "qkv_norm_rope2d_bwd_dx",
     storage: &[R, R, R, R, R, R, R, R, R, R, R, RW],
     source: Source::Generated(|s| gen_qkv_bwd_dx(s, true)),
 };
-static QKV_BWD_DW: KernelDef = KernelDef {
+pub(super) static QKV_BWD_DW: KernelDef = KernelDef {
     name: "qkv_norm_bwd_dw",
     storage: &[R, R, R, R, RW, RW],
     source: Source::Generated(|s| gen_qkv_bwd_dw(s, false)),
 };
-static QKV_ROPE_BWD_DW: KernelDef = KernelDef {
+pub(super) static QKV_ROPE_BWD_DW: KernelDef = KernelDef {
     name: "qkv_norm_rope2d_bwd_dw",
     storage: &[R, R, R, R, R, R, R, R, RW, RW],
     source: Source::Generated(|s| gen_qkv_bwd_dw(s, true)),
 };
 
-/// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[
-    &ROPE2D,
+pub(super) static QKV_DEFS: &[&KernelDef; 8] = &[
     &QKV_FWD,
     &QKV_FWD_RSTD,
     &QKV_ROPE_FWD,
@@ -659,340 +574,3 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &QKV_BWD_DW,
     &QKV_ROPE_BWD_DW,
 ];
-
-fn pick_t(head_dim: usize) -> u32 {
-    if head_dim <= 32 {
-        8
-    } else if head_dim <= 64 {
-        16
-    } else if head_dim <= 128 {
-        32
-    } else {
-        256
-    }
-}
-
-fn check_rope_bufs(
-    ctx: &GpuContext,
-    rope: &Rope2dBufs<'_>,
-    n: usize,
-    hd: usize,
-    op: &'static str,
-) -> Result<()> {
-    check_dtype(ctx, rope.dtype, op)?;
-    if hd < 4 || !hd.is_multiple_of(4) || rope.grid_h.checked_mul(rope.grid_w) != Some(n) {
-        return Err(GpuError::Shape(format!(
-            "{op}: invalid rope2d grid {}x{} for n={n}, hd={hd}",
-            rope.grid_h, rope.grid_w
-        )));
-    }
-    let q = hd / 4;
-    let (he, we) = (prod(&[rope.grid_h, q])?, prod(&[rope.grid_w, q])?);
-    for (b, elems) in [(rope.cos_h, he), (rope.sin_h, he), (rope.cos_w, we), (rope.sin_w, we)] {
-        check_storage_buf(b, elems, rope.dtype, op)?;
-    }
-    check_u32_span(he, op)?;
-    check_u32_span(we, op)
-}
-
-/// Fused 2-D spatial RoPE over dense `x` (`[bh, h, w, 4 * q]`) with tables `cos_h`/`sin_h` (`[h, q]`) and
-/// `cos_w`/`sin_w` (`[w, q]`), writing dense `y` (`[bh, h, w, 4 * q]`).
-#[allow(clippy::too_many_arguments)]
-pub fn rope2d(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    cos_h: &wgpu::Buffer,
-    sin_h: &wgpu::Buffer,
-    cos_w: &wgpu::Buffer,
-    sin_w: &wgpu::Buffer,
-    y: &wgpu::Buffer,
-    bh: usize,
-    h: usize,
-    w: usize,
-    q: usize,
-    x_dtype: DType,
-    table_dtype: DType,
-    inverse: bool,
-) -> Result<()> {
-    let op = "rope2d";
-    check_dtype(ctx, x_dtype, op)?;
-    check_dtype(ctx, table_dtype, op)?;
-    if ctx.caps().max_storage_buffers < 6 {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires 6 storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
-    let total_elems = prod(&[bh, h, w, prod(&[4, q])?])?;
-    let (h_elems, w_elems) = (prod(&[h, q])?, prod(&[w, q])?);
-    check_storage_buf(x, total_elems, x_dtype, op)?;
-    check_storage_buf(cos_h, h_elems, table_dtype, op)?;
-    check_storage_buf(sin_h, h_elems, table_dtype, op)?;
-    check_storage_buf(cos_w, w_elems, table_dtype, op)?;
-    check_storage_buf(sin_w, w_elems, table_dtype, op)?;
-    check_storage_buf(y, total_elems, x_dtype, op)?;
-    if total_elems == 0 {
-        return Ok(());
-    }
-    let vec4 = q.is_multiple_of(4);
-    let units_q = if vec4 { q / 4 } else { q };
-    let total_units = prod(&[bh, h, w, units_q])?;
-    check_u32_span(prod(&[total_units, 4])?, op)?;
-    check_u32_span(prod(&[h, units_q])?, op)?;
-    check_u32_span(prod(&[w, units_q])?, op)?;
-
-    let (x_f16, t_f16) = (x_dtype == DType::F16, table_dtype == DType::F16);
-    let spec = Spec::new().bool("VEC4", vec4).bool("X_F16", x_f16).bool("T_F16", t_f16).f16(x_f16 || t_f16);
-    let k = ctx.kernel(&ROPE2D, spec)?;
-    let p = Params::new().uz(total_units)?.uz(units_q)?.uz(h)?.uz(w)?.f(if inverse { -1.0 } else { 1.0 });
-    ctx.dispatch(&k, &[x, cos_h, sin_h, cos_w, sin_w, y], &p, ctx.grid_1d(total_units as u64, 256)?)
-}
-
-fn check_qkv_common(
-    ctx: &GpuContext,
-    qkv: &wgpu::Buffer,
-    rope: Option<&Rope2dBufs<'_>>,
-    cfg: QkvNormRopeConfig,
-    op: &'static str,
-) -> Result<(usize, usize, usize)> {
-    check_dtype(ctx, cfg.x_dtype, op)?;
-    for dt in [cfg.wq_dtype, cfg.wk_dtype].into_iter().flatten() {
-        check_dtype(ctx, dt, op)?;
-    }
-    let total_items = prod(&[cfg.b, cfg.n, cfg.heads])?;
-    let part_elems = prod(&[total_items, cfg.head_dim])?;
-    let qkv_elems = prod(&[part_elems, 3])?;
-    check_storage_buf(qkv, qkv_elems, cfg.x_dtype, op)?;
-    if let Some(rp) = rope {
-        check_rope_bufs(ctx, rp, cfg.n, cfg.head_dim, op)?;
-    }
-    Ok((total_items, part_elems, qkv_elems))
-}
-
-fn qkv_f16_flags(cfg: QkvNormRopeConfig, rope: Option<&Rope2dBufs<'_>>) -> (bool, bool, bool, bool) {
-    (
-        cfg.x_dtype == DType::F16,
-        cfg.wq_dtype == Some(DType::F16),
-        cfg.wk_dtype == Some(DType::F16),
-        rope.is_some_and(|r| r.dtype == DType::F16),
-    )
-}
-
-fn check_buf_limit(ctx: &GpuContext, def: &KernelDef, op: &'static str) -> Result<()> {
-    if (ctx.caps().max_storage_buffers as usize) < def.storage.len() {
-        return Err(GpuError::Limit(format!("{op}: requires {} storage buffers", def.storage.len())));
-    }
-    Ok(())
-}
-
-/// Fused QKV split + optional QK-RMSNorm + optional 2-D RoPE forward in a single GPU dispatch.
-#[allow(clippy::too_many_arguments)]
-pub fn qkv_qk_norm_rope2d_fwd(
-    ctx: &GpuContext,
-    qkv: &wgpu::Buffer,
-    w_q: Option<&wgpu::Buffer>,
-    w_k: Option<&wgpu::Buffer>,
-    rope: Option<&Rope2dBufs<'_>>,
-    q_out: &wgpu::Buffer,
-    k_out: &wgpu::Buffer,
-    v_out: &wgpu::Buffer,
-    rstd_qk: Option<&wgpu::Buffer>,
-    cfg: QkvNormRopeConfig,
-) -> Result<()> {
-    let op = "qkv_qk_norm_rope2d";
-    let save_rstd = cfg.qk_norm && rstd_qk.is_some();
-    let def = match (rope.is_some(), save_rstd) {
-        (false, false) => &QKV_FWD,
-        (false, true) => &QKV_FWD_RSTD,
-        (true, false) => &QKV_ROPE_FWD,
-        (true, true) => &QKV_ROPE_FWD_RSTD,
-    };
-    check_buf_limit(ctx, def, op)?;
-    let (total_items, part_elems, qkv_elems) = check_qkv_common(ctx, qkv, rope, cfg, op)?;
-    for b in [q_out, k_out, v_out] {
-        check_storage_buf(b, part_elems, cfg.x_dtype, op)?;
-    }
-    for (w, dt) in [(w_q, cfg.wq_dtype), (w_k, cfg.wk_dtype)] {
-        if let (Some(b), Some(d)) = (w, dt) {
-            check_storage_buf(b, cfg.head_dim, d, op)?;
-        }
-    }
-    if let Some(r) = rstd_qk.filter(|_| save_rstd) {
-        check_storage_buf(r, prod(&[2, total_items])?, DType::F32, op)?;
-    }
-    if part_elems == 0 {
-        return Ok(());
-    }
-    check_u32_span(qkv_elems, op)?;
-
-    let t = pick_t(cfg.head_dim);
-    let sg = cfg.qk_norm && t <= 32 && use_subgroups(ctx);
-    let (x_f16, wq_f16, wk_f16, t_f16) = qkv_f16_flags(cfg, rope);
-    let spec = Spec::new()
-        .u32("GRP", t)
-        .bool("HAS_QK_NORM", cfg.qk_norm)
-        .bool("HAS_WQ", cfg.qk_norm && w_q.is_some())
-        .bool("HAS_WK", cfg.qk_norm && w_k.is_some())
-        .bool("X_F16", x_f16)
-        .bool("WQ_F16", wq_f16)
-        .bool("WK_F16", wk_f16)
-        .bool("T_F16", t_f16)
-        .f16(x_f16 || wq_f16 || wk_f16 || t_f16)
-        .subgroups(sg);
-    let k = ctx.kernel(def, spec)?;
-    let dummy = ctx.dummy();
-    let p = Params::new()
-        .uz(total_items)?
-        .uz(cfg.n)?
-        .uz(cfg.heads)?
-        .uz(cfg.head_dim)?
-        .f(cfg.eps_q)
-        .f(cfg.eps_k)
-        .uz(rope.map_or(1, |r| r.grid_w))?;
-    let mut bufs: Vec<&wgpu::Buffer> = vec![qkv, w_q.unwrap_or(dummy), w_k.unwrap_or(dummy)];
-    if let Some(rp) = rope {
-        bufs.extend([rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w]);
-    }
-    bufs.extend([q_out, k_out, v_out]);
-    if let Some(r) = rstd_qk.filter(|_| save_rstd) {
-        bufs.push(r);
-    }
-    ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(total_items as u64, 256 / t)?)
-}
-
-/// Fused QKV split + optional QK-RMSNorm + optional 2-D RoPE backward (`dQKV` + optional `dW_Q`/`dW_K` in `F32`).
-#[allow(clippy::too_many_arguments)]
-pub fn qkv_qk_norm_rope2d_bwd(
-    ctx: &GpuContext,
-    qkv: &wgpu::Buffer,
-    grads_in: QkvGradIn<'_>,
-    rstd_qk: Option<&wgpu::Buffer>,
-    w_q: Option<&wgpu::Buffer>,
-    w_k: Option<&wgpu::Buffer>,
-    rope: Option<&Rope2dBufs<'_>>,
-    grads_out: QkvGradOut<'_>,
-    cfg: QkvNormRopeConfig,
-) -> Result<()> {
-    let op = "qkv_qk_norm_rope2d_bwd";
-    let (total_items, part_elems, qkv_elems) = check_qkv_common(ctx, qkv, rope, cfg, op)?;
-    for g in [grads_in.dq, grads_in.dk, grads_in.dv].into_iter().flatten() {
-        check_storage_buf(g, part_elems, cfg.x_dtype, op)?;
-    }
-    if cfg.qk_norm {
-        let r = rstd_qk.ok_or_else(|| GpuError::Shape(format!("{op}: missing rstd_qk")))?;
-        check_storage_buf(r, prod(&[2, total_items])?, DType::F32, op)?;
-    }
-    if part_elems == 0 {
-        return Ok(());
-    }
-    check_u32_span(qkv_elems, op)?;
-    let dummy = ctx.dummy();
-    let (x_f16, wq_f16, wk_f16, t_f16) = qkv_f16_flags(cfg, rope);
-    let grid_w = rope.map_or(1, |r| r.grid_w);
-
-    if let Some(dqkv) = grads_out.dqkv {
-        check_storage_buf(dqkv, qkv_elems, cfg.x_dtype, op)?;
-        let def = if rope.is_some() { &QKV_ROPE_BWD_DX } else { &QKV_BWD_DX };
-        check_buf_limit(ctx, def, op)?;
-        let t = pick_t(cfg.head_dim);
-        let sg =
-            cfg.qk_norm && (grads_in.dq.is_some() || grads_in.dk.is_some()) && t <= 32 && use_subgroups(ctx);
-        let spec = Spec::new()
-            .u32("GRP", t)
-            .bool("HAS_QK_NORM", cfg.qk_norm)
-            .bool("HAS_WQ", cfg.qk_norm && w_q.is_some())
-            .bool("HAS_WK", cfg.qk_norm && w_k.is_some())
-            .bool("HAS_DQ", grads_in.dq.is_some())
-            .bool("HAS_DK", grads_in.dk.is_some())
-            .bool("HAS_DV", grads_in.dv.is_some())
-            .bool("X_F16", x_f16)
-            .bool("WQ_F16", wq_f16)
-            .bool("WK_F16", wk_f16)
-            .bool("T_F16", t_f16)
-            .f16(x_f16 || wq_f16 || wk_f16 || t_f16)
-            .subgroups(sg);
-        let k = ctx.kernel(def, spec)?;
-        let p = Params::new().uz(total_items)?.uz(cfg.n)?.uz(cfg.heads)?.uz(cfg.head_dim)?.uz(grid_w)?;
-        let mut bufs = vec![
-            qkv,
-            grads_in.dq.unwrap_or(dummy),
-            grads_in.dk.unwrap_or(dummy),
-            grads_in.dv.unwrap_or(dummy),
-            rstd_qk.unwrap_or(dummy),
-            w_q.unwrap_or(dummy),
-            w_k.unwrap_or(dummy),
-        ];
-        if let Some(rp) = rope {
-            bufs.extend([rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w]);
-        }
-        bufs.push(dqkv);
-        ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(total_items as u64, 256 / t)?)?;
-    }
-
-    let (need_wq, need_wk) = (
-        cfg.qk_norm && grads_out.dw_q.is_some() && grads_in.dq.is_some(),
-        cfg.qk_norm && grads_out.dw_k.is_some() && grads_in.dk.is_some(),
-    );
-    if need_wq || need_wk {
-        let def = if rope.is_some() { &QKV_ROPE_BWD_DW } else { &QKV_BWD_DW };
-        check_buf_limit(ctx, def, op)?;
-        for (b, on) in [(grads_out.dw_q, need_wq), (grads_out.dw_k, need_wk)] {
-            if let Some(buf) = b.filter(|_| on) {
-                check_buf(buf, cfg.head_dim, DType::F32, op)?;
-            }
-        }
-        let col_groups = cfg.head_dim.div_ceil(32);
-        let (splits, chunk) = if total_items < 256 || col_groups >= 256 {
-            (1, total_items)
-        } else {
-            let c = total_items.div_ceil(64usize.min((total_items / 32).max(1)));
-            (total_items.div_ceil(c), c)
-        };
-        let part_q = (splits > 1 && need_wq)
-            .then(|| ctx.alloc(DType::F32.bytes(splits * cfg.head_dim)))
-            .transpose()?;
-        let part_k = (splits > 1 && need_wk)
-            .then(|| ctx.alloc(DType::F32.bytes(splits * cfg.head_dim)))
-            .transpose()?;
-        let rw_dummy = (!need_wq || !need_wk).then(|| ctx.alloc(4)).transpose()?;
-        let rw_d = rw_dummy.as_ref().map(|b| b.raw()).unwrap_or(dummy);
-        let spec = Spec::new()
-            .bool("NEED_WQ", need_wq)
-            .bool("NEED_WK", need_wk)
-            .bool("X_F16", x_f16)
-            .bool("T_F16", t_f16)
-            .f16(x_f16 || t_f16);
-        let k = ctx.kernel(def, spec)?;
-        let p = Params::new()
-            .uz(total_items)?
-            .uz(cfg.n)?
-            .uz(cfg.heads)?
-            .uz(cfg.head_dim)?
-            .uz(chunk)?
-            .uz(grid_w)?;
-        let mut bufs =
-            vec![qkv, grads_in.dq.unwrap_or(dummy), grads_in.dk.unwrap_or(dummy), rstd_qk.unwrap_or(dummy)];
-        if let Some(rp) = rope {
-            bufs.extend([rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w]);
-        }
-        bufs.extend([
-            part_q.as_ref().map(|b| b.raw()).or(grads_out.dw_q).unwrap_or(rw_d),
-            part_k.as_ref().map(|b| b.raw()).or(grads_out.dw_k).unwrap_or(rw_d),
-        ]);
-        ctx.dispatch(&k, &bufs, &p, [col_groups as u32, splits as u32, 1])?;
-        for (part, dst) in [(part_q, grads_out.dw_q), (part_k, grads_out.dw_k)] {
-            if let (Some(pb), Some(out)) = (part, dst) {
-                reduce::reduce_split_as(
-                    ctx,
-                    reduce::ReduceOp::Sum,
-                    (pb.raw(), DType::F32),
-                    (out, DType::F32),
-                    1,
-                    splits,
-                    cfg.head_dim,
-                )?;
-            }
-        }
-    }
-    Ok(())
-}

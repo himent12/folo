@@ -7,9 +7,9 @@ use super::{
 };
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::Result;
+use crate::error::{GpuError, Result};
 use crate::kernels::layer_norm::check_storage_buf;
-use crate::kernels::{prod, use_subgroups};
+use crate::kernels::{prod, strided, use_subgroups};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
@@ -135,7 +135,14 @@ pub fn flash_attn_backward(
     if grads.dq.is_none() && grads.dk.is_none() && grads.dv.is_none() {
         return Ok(());
     }
-    let (q_elems, kv_elems) = validate_common(ctx, cfg, op)?;
+    let need = if grads.dk.is_some() || grads.dv.is_some() { 8 } else { 7 };
+    if (ctx.caps().max_storage_buffers as usize) < need {
+        return Err(GpuError::Limit(format!(
+            "{op}: requires {need} storage buffers, adapter supports {}",
+            ctx.caps().max_storage_buffers
+        )));
+    }
+    let (cfg, q_elems, kv_elems) = validate_common(ctx, cfg, op)?;
     let lse_elems = prod(&[cfg.b, cfg.heads, cfg.n_q])?;
     check_storage_buf(q, q_elems, cfg.dtype, op)?;
     check_storage_buf(k, kv_elems, cfg.dtype, op)?;
@@ -153,6 +160,20 @@ pub fn flash_attn_backward(
         check_storage_buf(dv, kv_elems, cfg.dtype, op)?;
     }
     if q_elems == 0 || kv_elems == 0 {
+        if q_elems > 0
+            && let Some(dq) = grads.dq
+        {
+            strided::fill_words(ctx, dq, (q_elems * cfg.dtype.size()).div_ceil(4), 0, 0)?;
+        }
+        if kv_elems > 0 {
+            let kv_words = (kv_elems * cfg.dtype.size()).div_ceil(4);
+            if let Some(dk) = grads.dk {
+                strided::fill_words(ctx, dk, kv_words, 0, 0)?;
+            }
+            if let Some(dv) = grads.dv {
+                strided::fill_words(ctx, dv, kv_words, 0, 0)?;
+            }
+        }
         return Ok(());
     }
 

@@ -27,7 +27,7 @@
 //! - `layout.rs`: permute, concat, nearest upsampling and f32 / f16 casts (upsampling for the backend too).
 //! - `norm/`: train-mode BatchNorm + activation; `layer_norm/`: fused F32/F16 LayerNorm (+ AdaLN) & RMSNorm;
 //!   `group_norm/`: fused F32/F16 GroupNorm (+ optional FiLM + GELU/SiLU); `swiglu.rs`: fused F32/F16 SwiGLU;
-//!   `rope.rs`: fused F32/F16 2-D spatial RoPE (`rope2d`) and fused QKV+QK-RMSNorm+RoPE2d;
+//!   `rope/`: fused F32/F16 2-D spatial RoPE (`rope2d`) and fused QKV+QK-RMSNorm+RoPE2d (`qkv.rs`);
 //!   `flash_attn/`: fused online-softmax FlashAttention forward + backward (Tensor-Core `coop_f16` + portable);
 //!   `rng.rs`: deterministic Philox-4x32-10 PRNG;
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.

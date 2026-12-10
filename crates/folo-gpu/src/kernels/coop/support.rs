@@ -57,14 +57,17 @@ pub(crate) const FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_COOPERA
 ///
 /// 1. Enabled only when opted in and the adapter reports 16×16×16 f16→f32 cooperative matrices with 32-wide
 ///    subgroups ([`unavailable_reason`]).
-/// 2. Only this module's kernels (and [`PROBE`]) contain `enable wgpu_cooperative_matrix;`, and they only
-///    `coopLoad`/`coopLoadT`/`coopStoreT` through compile-time-sized workgroup arrays whose fragment bounds
-///    [`gen_coop`] asserts; global storage is touched only by ordinary bounds-checked WGSL loads/stores.
-/// 3. Every cooperative op executes in workgroup-uniform control flow with 64/128/256 invocations (multiples of 32).
+/// 2. Only this module's kernels (and [`PROBE`]) and `kernels::flash_attn::{fwd_coop, bwd_coop}` contain
+///    `enable wgpu_cooperative_matrix;`, and they only `coopLoad`/`coopLoadT`/`coopStoreT` through
+///    compile-time-sized workgroup arrays whose fragment bounds their generators ([`gen_coop`] and
+///    `flash_attn::{fwd_coop, bwd_coop}`) assert; global storage is touched only by ordinary bounds-checked
+///    WGSL loads/stores.
+/// 3. Every cooperative op executes in workgroup-uniform control flow with 32/64/128/256 invocations (multiples of 32).
 /// 4. Devices must pass [`self_test`] before use; otherwise the experimental device is dropped.
 /// 5. No safe API exposes the raw experimental `wgpu::Device`.
 pub(crate) fn experimental_opt_in() -> wgpu::ExperimentalFeatures {
-    // SAFETY: `EXPERIMENTAL_COOPERATIVE_MATRIX` is used only by this module under conditions 1-5 above.
+    // SAFETY: `EXPERIMENTAL_COOPERATIVE_MATRIX` is used only by this module and
+    // `kernels::flash_attn::{fwd_coop, bwd_coop}` under conditions 1-5 above.
     unsafe { wgpu::ExperimentalFeatures::enabled() }
 }
 

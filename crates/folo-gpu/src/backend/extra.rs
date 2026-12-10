@@ -14,7 +14,7 @@ use crate::kernels::cast_many::{self, CastPair};
 use crate::kernels::flash_attn::{self, FlashAttnConfig, FlashAttnGradOut};
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
 use crate::kernels::rope::{self, QkvGradIn, QkvGradOut, QkvNormRopeConfig, Rope2dBufs};
-use crate::kernels::{muon, rng, vision};
+use crate::kernels::{muon, rng, strided, vision};
 use crate::profile;
 
 enum RopeTab<'a> {
@@ -424,6 +424,17 @@ impl GpuBackend {
                     msg: format!("invalid rope2d grid {}x{} for n={n}, hd={head_dim}", r.grid_h, r.grid_w),
                 });
             }
+            let qd4 = head_dim / 4;
+            for (tab, exp) in [
+                (&r.cos_h, [r.grid_h, qd4]),
+                (&r.sin_h, [r.grid_h, qd4]),
+                (&r.cos_w, [r.grid_w, qd4]),
+                (&r.sin_w, [r.grid_w, qd4]),
+            ] {
+                if tab.shape().dims() != exp {
+                    return Err(Error::ShapeMismatch { op, lhs: Shape::new(&exp), rhs: tab.shape().clone() });
+                }
+            }
             Some(if dts.iter().all(|&d| d == dts[0]) { dts[0] } else { CoreDType::F32 })
         } else {
             None
@@ -477,9 +488,9 @@ impl GpuBackend {
         let q_buf = self.alloc(x_dt, part_elems)?;
         let k_buf = self.alloc(x_dt, part_elems)?;
         let v_buf = self.alloc(x_dt, part_elems)?;
-        let rstd_buf = (cfg.qk_norm && p.save_rstd)
-            .then(|| self.alloc(CoreDType::F32, 2 * cfg.b * cfg.heads * cfg.n))
-            .transpose()?;
+        let rstd_elems = 2 * cfg.b * cfg.heads * cfg.n;
+        let rstd_buf =
+            (cfg.qk_norm && p.save_rstd).then(|| self.alloc(CoreDType::F32, rstd_elems)).transpose()?;
         if part_elems > 0 {
             let qkv_d = self.dense(&qkv)?;
             let wq_d = p.w_q.as_ref().map(|v| self.dense(v)).transpose()?;
@@ -521,12 +532,16 @@ impl GpuBackend {
                 cfg,
             )
             .core()?;
+        } else if rstd_elems > 0
+            && let Some(r) = &rstd_buf
+        {
+            strided::fill_words(&self.ctx, r.raw(), rstd_elems, 0, 0).core()?;
         }
         Ok((
             self.wrap(x_dt, part_elems, q_buf),
             self.wrap(x_dt, part_elems, k_buf),
             self.wrap(x_dt, part_elems, v_buf),
-            rstd_buf.map(|b| self.wrap(CoreDType::F32, 2 * cfg.b * cfg.heads * cfg.n, b)),
+            rstd_buf.map(|b| self.wrap(CoreDType::F32, rstd_elems, b)),
         ))
     }
 
@@ -548,16 +563,34 @@ impl GpuBackend {
         }
         let (cfg, r_dt) = self.validate_qkv_cfg(&qkv, p, OP)?;
         let x_dt = qkv.storage.dtype();
+        let exp_g = [cfg.b, cfg.heads, cfg.n, cfg.head_dim];
         for g in [dq, dk, dv].into_iter().flatten() {
             self.buf(&g)?;
             self.check_fits(&g, OP)?;
             if g.storage.dtype() != x_dt {
                 return Err(Error::DTypeMismatch { op: OP, expected: x_dt, got: g.storage.dtype() });
             }
+            if g.shape().dims() != exp_g {
+                return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_g), rhs: g.shape().clone() });
+            }
+        }
+        if cfg.qk_norm && rstd_qk.is_none() {
+            return Err(Error::InvalidArgument { op: OP, msg: "missing rstd_qk".into() });
         }
         if let Some(r) = &rstd_qk {
             self.buf(r)?;
             self.check_fits(r, OP)?;
+            if r.storage.dtype() != CoreDType::F32 {
+                return Err(Error::DTypeMismatch {
+                    op: OP,
+                    expected: CoreDType::F32,
+                    got: r.storage.dtype(),
+                });
+            }
+            let exp_r = [2, cfg.b, cfg.heads, cfg.n];
+            if r.shape().dims() != exp_r {
+                return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_r), rhs: r.shape().clone() });
+            }
         }
         let qkv_elems = qkv.layout.numel();
         let dqkv_buf = need[0].then(|| self.alloc(x_dt, qkv_elems)).transpose()?;
@@ -619,6 +652,10 @@ impl GpuBackend {
                 cfg,
             )
             .core()?;
+        } else if cfg.head_dim > 0 {
+            for buf in [dwq_buf.as_ref(), dwk_buf.as_ref()].into_iter().flatten() {
+                strided::fill_words(&self.ctx, buf.raw(), cfg.head_dim, 0, 0).core()?;
+            }
         }
         Ok((
             dqkv_buf.map(|b| self.wrap(x_dt, qkv_elems, b)),
@@ -640,14 +677,30 @@ impl GpuBackend {
             self.check_fits(view, op)?;
         }
         let dt = check_norm_float(self, q, op)?;
-        if k.storage.dtype() != dt || v.storage.dtype() != dt {
+        if k.storage.dtype() != dt {
             return Err(Error::DTypeMismatch { op, expected: dt, got: k.storage.dtype() });
         }
-        if q.shape().rank() != 4 || k.shape().rank() != 4 || v.shape().rank() != 4 {
-            return Err(Error::InvalidShape { op, shape: q.shape().clone(), msg: "expected rank-4".into() });
+        if v.storage.dtype() != dt {
+            return Err(Error::DTypeMismatch { op, expected: dt, got: v.storage.dtype() });
+        }
+        for view in [q, k, v] {
+            if view.shape().rank() != 4 {
+                return Err(Error::InvalidShape {
+                    op,
+                    shape: view.shape().clone(),
+                    msg: "expected rank-4".into(),
+                });
+            }
         }
         let (qd, kd, vd) = (q.shape().dims(), k.shape().dims(), v.shape().dims());
-        if (kd[0], kd[1], kd[3]) != (qd[0], qd[1], qd[3]) || vd != kd {
+        if (kd[0], kd[1], kd[3]) != (qd[0], qd[1], qd[3]) {
+            return Err(Error::ShapeMismatch {
+                op,
+                lhs: Shape::new(&[qd[0], qd[1], kd[2], qd[3]]),
+                rhs: k.shape().clone(),
+            });
+        }
+        if vd != kd {
             return Err(Error::ShapeMismatch { op, lhs: k.shape().clone(), rhs: v.shape().clone() });
         }
         let (b, heads, n_q, head_dim, n_kv) = (qd[0], qd[1], qd[2], qd[3], kd[2]);
@@ -680,6 +733,10 @@ impl GpuBackend {
         p: &FlashAttnParams,
     ) -> Result<(Storage, Option<Storage>)> {
         const OP: &str = "flash_attn";
+        let need_bufs = if p.save_lse { 5 } else { 4 };
+        if self.ctx.caps().max_storage_buffers < need_bufs {
+            return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
+        }
         let (cfg, dt) = self.flash_attn_cfg(&q, &k, &v, p, OP)?;
         let q_elems = cfg.b * cfg.heads * cfg.n_q * cfg.head_dim;
         let lse_elems = cfg.b * cfg.heads * cfg.n_q;
@@ -703,6 +760,13 @@ impl GpuBackend {
                 cfg,
             )
             .core()?;
+        } else if q_elems > 0 {
+            strided::fill_words(&self.ctx, o_buf.raw(), (q_elems * kdt(dt).size()).div_ceil(4), 0, 0)
+                .core()?;
+            if let Some(l) = &lse_buf {
+                let ni = f32::NEG_INFINITY.to_bits();
+                strided::fill_words(&self.ctx, l.raw(), lse_elems, ni, ni).core()?;
+            }
         }
         Ok((self.wrap(dt, q_elems, o_buf), lse_buf.map(|b| self.wrap(CoreDType::F32, lse_elems, b))))
     }
@@ -720,7 +784,14 @@ impl GpuBackend {
         need: [bool; 3],
     ) -> Result<[Option<Storage>; 3]> {
         const OP: &str = "flash_attn_backward";
-        if self.ctx.caps().max_storage_buffers < 8 {
+        let need_bufs = if need[1] || need[2] {
+            8
+        } else if need[0] {
+            7
+        } else {
+            0
+        };
+        if self.ctx.caps().max_storage_buffers < need_bufs {
             return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
         }
         let (cfg, dt) = self.flash_attn_cfg(&q, &k, &v, p, OP)?;
@@ -728,11 +799,29 @@ impl GpuBackend {
             self.buf(view)?;
             self.check_fits(view, OP)?;
         }
-        if o.storage.dtype() != dt || grad.storage.dtype() != dt {
+        if o.storage.dtype() != dt {
+            return Err(Error::DTypeMismatch { op: OP, expected: dt, got: o.storage.dtype() });
+        }
+        if grad.storage.dtype() != dt {
             return Err(Error::DTypeMismatch { op: OP, expected: dt, got: grad.storage.dtype() });
         }
         if lse.storage.dtype() != CoreDType::F32 {
             return Err(Error::DTypeMismatch { op: OP, expected: CoreDType::F32, got: lse.storage.dtype() });
+        }
+        let exp_o = if cfg.out_bnhd {
+            [cfg.b, cfg.n_q, cfg.heads, cfg.head_dim]
+        } else {
+            [cfg.b, cfg.heads, cfg.n_q, cfg.head_dim]
+        };
+        if o.shape().dims() != exp_o {
+            return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_o), rhs: o.shape().clone() });
+        }
+        if grad.shape().dims() != exp_o {
+            return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_o), rhs: grad.shape().clone() });
+        }
+        let exp_lse = [cfg.b, cfg.heads, cfg.n_q];
+        if lse.shape().dims() != exp_lse {
+            return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_lse), rhs: lse.shape().clone() });
         }
         let q_elems = cfg.b * cfg.heads * cfg.n_q * cfg.head_dim;
         let kv_elems = cfg.b * cfg.heads * cfg.n_kv * cfg.head_dim;
@@ -764,6 +853,22 @@ impl GpuBackend {
                 cfg,
             )
             .core()?;
+        } else {
+            let esz = kdt(dt).size();
+            if q_elems > 0
+                && let Some(dq) = &dq_buf
+            {
+                strided::fill_words(&self.ctx, dq.raw(), (q_elems * esz).div_ceil(4), 0, 0).core()?;
+            }
+            if kv_elems > 0 {
+                let kv_words = (kv_elems * esz).div_ceil(4);
+                if let Some(dk) = &dk_buf {
+                    strided::fill_words(&self.ctx, dk.raw(), kv_words, 0, 0).core()?;
+                }
+                if let Some(dv) = &dv_buf {
+                    strided::fill_words(&self.ctx, dv.raw(), kv_words, 0, 0).core()?;
+                }
+            }
         }
         Ok([
             dq_buf.map(|b| self.wrap(dt, q_elems, b)),

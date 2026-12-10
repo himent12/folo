@@ -4,13 +4,13 @@
 //!   for `dK`/`dV`).
 //! - Zero shared-memory transposes across all 6 backward GEMMs (`Q@K^T`, `dO@V^T`, `dS@K`, `K@Q^T`, `V@dO^T`,
 //!   `P^T@dO`, `dS^T@Q`).
-//! - Per-subgroup `subgroupMax` dynamic scaling of `dS` (and `P^T`) into `[-1, 1]` before `f16` conversion,
-//!   preventing `F16` overflow under `GradScaler(65536.0)` and underflow on tiny gradients while preserving
-//!   `NaN`/`Inf` propagation.
+//! - Per-row `subgroupShuffleXor` dynamic scaling of `dS` (and `P^T`) into `[-1, 1]` before `f16` conversion,
+//!   preventing `F16` overflow under `GradScaler(65536.0)` and underflow on tiny gradients while keeping each
+//!   row's dynamic range and `NaN`/`Inf` propagation isolated.
 
 use std::fmt::Write as _;
 
-use super::{FlashAttnConfig, TILED_MAX_HD, check_grid_2d, scalar_x_prelude};
+use super::{FlashAttnConfig, TILED_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, scalar_x_prelude};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -163,7 +163,7 @@ fn emit_accum_pv(s: &mut String, b_arr: &str, acc: &str, scale_var: &str, k_tile
     let _ = writeln!(s, "    }}");
 }
 
-/// Emit per-subgroup `subgroupMax` dynamic scaling of `arr_var[0..16]` into `Ps[p_row + c]`, returning `out_scale`.
+/// Emit per-row `subgroupShuffleXor` dynamic scaling of `arr_var[0..16]` into `Ps[p_row + c]`, returning `out_scale`.
 fn emit_scale_to_ps(s: &mut String, arr_var: &str, out_scale: &str) {
     let _ = writeln!(
         s,
@@ -174,7 +174,8 @@ fn emit_scale_to_ps(s: &mut String, arr_var: &str, out_scale: &str) {
          \x20       let v = {arr_var}[c];\n\
          \x20       if ((bitcast<u32>(v) & 0x7fffffffu) < 0x7f800000u) {{ lm = max(lm, abs(v)); }} else {{ lnf = 1.0; }}\n\
          \x20     }}\n\
-         \x20     let gm = subgroupMax(lm); let any_nf = subgroupMax(lnf) > 0.0;\n\
+         \x20     let gm = max(lm, subgroupShuffleXor(lm, 1u));\n\
+         \x20     let any_nf = max(lnf, subgroupShuffleXor(lnf, 1u)) > 0.0;\n\
          \x20     let use_sc = (!any_nf) && (gm > 1e-35);\n\
          \x20     {out_scale} = select(select(0.0, 1.0, any_nf), gm, use_sc);\n\
          \x20     let inv_sc = select(1.0, 1.0 / gm, use_sc);\n\
@@ -211,6 +212,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
 
     let mut s = String::with_capacity(6144);
     s.push_str(scalar_x_prelude(true));
+    s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> Q: array<f16>;\n\
@@ -281,7 +283,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
         s,
         "    var p_reg: array<f32, 16>;\n\
          \x20   let s_row = s_base + r_loc * 32u + half * 16u;\n\
-         \x20   let row_ok = (q_row < n_q) && (l_i > -1e37);\n\
+         \x20   let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
          \x20   for (var c = 0u; c < 16u; c += 1u) {{\n\
          \x20     let k_col = k0 + half * 16u + c;\n\
          \x20     let ok = row_ok && (k_col < n_kv){causal_cond};\n\
@@ -292,7 +294,11 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     let _ = writeln!(
         s,
         "    var ds_reg: array<f32, 16>;\n\
-         \x20   for (var c = 0u; c < 16u; c += 1u) {{ ds_reg[c] = p_reg[c] * (Ss[s_row + c] - d_i) * scale; }}"
+         \x20   for (var c = 0u; c < 16u; c += 1u) {{\n\
+         \x20     let k_col = k0 + half * 16u + c;\n\
+         \x20     let ok = row_ok && (k_col < n_kv){causal_cond};\n\
+         \x20     ds_reg[c] = select(0.0, p_reg[c] * (Ss[s_row + c] - d_i) * scale, ok);\n\
+         \x20   }}"
     );
     emit_scale_to_ps(&mut s, "ds_reg", "ds_scale");
     emit_accum_pv(&mut s, "Ks", "dq_acc", "ds_scale", k_tiles, stride_d);
@@ -339,6 +345,7 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
 
     let mut s = String::with_capacity(6144);
     s.push_str(scalar_x_prelude(true));
+    s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> Q: array<f16>;\n\
@@ -428,7 +435,7 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
          \x20   let s_row = s_base + r_loc * 32u + half * 16u;\n\
          \x20   for (var c = 0u; c < 16u; c += 1u) {{\n\
          \x20     let lc = half * 16u + c; let q_col = q0 + lc; let l_q = Ls[lc];\n\
-         \x20     let ok = (k_row < n_kv) && (q_col < n_q) && (l_q > -1e37){causal_cond};\n\
+         \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
          \x20     p_reg[c] = select(0.0, exp(Ss[s_row + c] * scale - l_q), ok);\n\
          \x20   }}\n    subgroupBarrier();"
     );
@@ -448,7 +455,11 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
         let _ = writeln!(
             s,
             "    var ds_reg: array<f32, 16>;\n\
-             \x20   for (var c = 0u; c < 16u; c += 1u) {{ ds_reg[c] = p_reg[c] * (Ss[s_row + c] - Ds[half * 16u + c]) * scale; }}"
+             \x20   for (var c = 0u; c < 16u; c += 1u) {{\n\
+             \x20     let lc = half * 16u + c; let q_col = q0 + lc; let l_q = Ls[lc];\n\
+             \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
+             \x20     ds_reg[c] = select(0.0, p_reg[c] * (Ss[s_row + c] - Ds[lc]) * scale, ok);\n\
+             \x20   }}"
         );
         emit_scale_to_ps(&mut s, "ds_reg", "ds_scale");
         emit_accum_pv(&mut s, "Qs", "dk_acc", "ds_scale", k_tiles, stride_d);

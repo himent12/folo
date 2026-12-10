@@ -255,14 +255,18 @@ fn mha_qk_norm_rope2d_f16_parity_tc_dispatch_and_forward_plans() {
     let qkv_dispatches = fwd_ops.iter().filter(|o| o.name == "qkv_norm_rope2d_fwd_rstd").count();
     let flash_dispatches = fwd_ops.iter().filter(|o| o.name.starts_with("flash_attn_fwd_")).count();
     let cast_dispatches = fwd_ops.iter().filter(|o| o.name.starts_with("cast")).count();
-    assert_eq!(qkv_dispatches, 1, "expected 1 fused qkv_norm_rope2d_fwd_rstd dispatch");
-    assert_eq!(flash_dispatches, 1, "expected 1 fused flash_attn_fwd_* dispatch");
-    assert_eq!(
-        cast_dispatches,
-        0,
-        "expected 0 casts in warmed AMP MHA forward with fused FlashAttention, got ops: {:?}",
-        fwd_ops.iter().map(|o| (o.name, o.spec.as_str())).collect::<Vec<_>>()
-    );
+    if ctx.caps().max_storage_buffers >= 5 {
+        assert_eq!(flash_dispatches, 1, "expected 1 fused flash_attn_fwd_* dispatch");
+    }
+    if ctx.caps().max_storage_buffers >= 11 {
+        assert_eq!(qkv_dispatches, 1, "expected 1 fused qkv_norm_rope2d_fwd_rstd dispatch");
+        assert_eq!(
+            cast_dispatches,
+            0,
+            "expected 0 casts in warmed AMP MHA forward with fused FlashAttention, got ops: {:?}",
+            fwd_ops.iter().map(|o| (o.name, o.spec.as_str())).collect::<Vec<_>>()
+        );
+    }
     if ctx.tensor_cores() {
         let non_coop_gemm = fwd_ops.iter().filter(|o| o.name == "gemm").count();
         assert_eq!(non_coop_gemm, 0, "expected 0 non-coop GEMMs in TC AMP MHA forward");
@@ -281,8 +285,10 @@ fn mha_qk_norm_rope2d_f16_parity_tc_dispatch_and_forward_plans() {
         let scale = f32s(want).iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1.0);
         assert_close(got, want, 3e-2 * scale, 5e-2, &format!("MHA AMP grad {name}"));
     }
-    let bwd_qkv = bwd_ops.iter().filter(|o| o.name == "qkv_norm_rope2d_bwd_dx").count();
-    assert_eq!(bwd_qkv, 1, "expected 1 fused qkv_norm_rope2d_bwd_dx dispatch");
+    if ctx.caps().max_storage_buffers >= 12 {
+        let bwd_qkv = bwd_ops.iter().filter(|o| o.name == "qkv_norm_rope2d_bwd_dx").count();
+        assert_eq!(bwd_qkv, 1, "expected 1 fused qkv_norm_rope2d_bwd_dx dispatch");
+    }
     if ctx.tensor_cores() {
         let bwd_non_coop_gemm = bwd_ops.iter().filter(|o| o.name == "gemm").count();
         assert_eq!(bwd_non_coop_gemm, 0, "expected 0 non-coop GEMMs in TC AMP MHA backward");
@@ -306,12 +312,14 @@ fn mha_qk_norm_rope2d_f16_parity_tc_dispatch_and_forward_plans() {
     let (y_f16, inf_ops) = trace_ops(&ctx, || mha_f16.forward_2d(&x_f16, Some(&rope_f16)).unwrap());
     assert_eq!(y_f16.dtype(), DType::F16);
     assert_close(&y_f16, &y_ref, 2e-2, 2e-2, "MHA pure-F16 fwd");
-    assert!(
-        inf_ops.len() <= 18,
-        "pure-F16 BottleneckAttnBlock should stay <= 18 dispatches (was ~63!), got {}: {:?}",
-        inf_ops.len(),
-        inf_ops.iter().map(|o| o.name).collect::<Vec<_>>()
-    );
+    if ctx.caps().max_storage_buffers >= 10 {
+        assert!(
+            inf_ops.len() <= 18,
+            "pure-F16 BottleneckAttnBlock should stay <= 18 dispatches (was ~63!), got {}: {:?}",
+            inf_ops.len(),
+            inf_ops.iter().map(|o| o.name).collect::<Vec<_>>()
+        );
+    }
 
     let plans = ForwardPlans::new();
     let mut exts: Vec<Tensor> = mha_f16.named_tensors().into_iter().map(|nt| nt.tensor).collect();
