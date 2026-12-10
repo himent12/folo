@@ -387,14 +387,21 @@ impl GpuBackend {
         }
         let qd = qkv.shape().dims();
         let (b, n, three_d) = (qd[0], qd[1], qd[2]);
-        if p.num_heads == 0 || !three_d.is_multiple_of(3 * p.num_heads) {
+        let Some(denom) = p.num_heads.checked_mul(3).filter(|&v| v > 0) else {
             return Err(Error::InvalidShape {
                 op,
                 shape: qkv.shape().clone(),
-                msg: format!("last dim {three_d} not divisible by 3 * num_heads ({})", p.num_heads),
+                msg: format!("num_heads ({}) must be positive without 3 * num_heads overflow", p.num_heads),
+            });
+        };
+        if three_d == 0 || !three_d.is_multiple_of(denom) {
+            return Err(Error::InvalidShape {
+                op,
+                shape: qkv.shape().clone(),
+                msg: format!("last dim {three_d} must be positive and divisible by 3 * num_heads ({denom})"),
             });
         }
-        let head_dim = three_d / (3 * p.num_heads);
+        let head_dim = three_d / denom;
         let check_w = |w: Option<View<'_>>| -> Result<Option<CoreDType>> {
             let Some(wv) = w else { return Ok(None) };
             self.buf(&wv)?;
@@ -473,7 +480,7 @@ impl GpuBackend {
         }
         let (cfg, r_dt) = self.validate_qkv_cfg(&qkv, p, OP)?;
         let x_dt = qkv.storage.dtype();
-        let part_elems = cfg.b * cfg.heads * cfg.n * cfg.head_dim;
+        let part_elems = qkv.layout.numel() / 3;
         let _p = profile::scope(|| {
             format!(
                 "qkv_norm_rope {}x{}x{}x{} norm={} rope={} {x_dt:?}",
@@ -488,7 +495,19 @@ impl GpuBackend {
         let q_buf = self.alloc(x_dt, part_elems)?;
         let k_buf = self.alloc(x_dt, part_elems)?;
         let v_buf = self.alloc(x_dt, part_elems)?;
-        let rstd_elems = 2 * cfg.b * cfg.heads * cfg.n;
+        let rstd_elems = if cfg.b == 0 || cfg.n == 0 {
+            0
+        } else {
+            cfg.b
+                .checked_mul(cfg.heads)
+                .and_then(|bh| bh.checked_mul(cfg.n))
+                .and_then(|m| m.checked_mul(2))
+                .ok_or_else(|| Error::InvalidShape {
+                op: OP,
+                shape: qkv.shape().clone(),
+                msg: "rstd size overflow".into(),
+            })?
+        };
         let rstd_buf =
             (cfg.qk_norm && p.save_rstd).then(|| self.alloc(CoreDType::F32, rstd_elems)).transpose()?;
         if part_elems > 0 {
@@ -705,7 +724,12 @@ impl GpuBackend {
         }
         let (b, heads, n_q, head_dim, n_kv) = (qd[0], qd[1], qd[2], qd[3], kd[2]);
         let lim = self.ctx.caps().max_workgroups_per_dim as usize;
-        if head_dim == 0 || head_dim > flash_attn::GEN_MAX_HD || b * heads > lim || n_q > lim || n_kv > lim {
+        if head_dim == 0
+            || head_dim > flash_attn::GEN_MAX_HD
+            || b.checked_mul(heads).is_none_or(|bh| bh > lim)
+            || n_q > lim
+            || n_kv > lim
+        {
             return Err(Error::NotSupported { op, backend: BACKEND_NAME });
         }
         Ok((
@@ -738,8 +762,8 @@ impl GpuBackend {
             return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
         }
         let (cfg, dt) = self.flash_attn_cfg(&q, &k, &v, p, OP)?;
-        let q_elems = cfg.b * cfg.heads * cfg.n_q * cfg.head_dim;
-        let lse_elems = cfg.b * cfg.heads * cfg.n_q;
+        let q_elems = q.layout.numel();
+        let lse_elems = q_elems / cfg.head_dim;
         let _p = profile::scope(|| {
             format!(
                 "flash_attn {}x{}x{}x{}x{} causal={} bnhd={} {dt:?}",
@@ -823,8 +847,8 @@ impl GpuBackend {
         if lse.shape().dims() != exp_lse {
             return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_lse), rhs: lse.shape().clone() });
         }
-        let q_elems = cfg.b * cfg.heads * cfg.n_q * cfg.head_dim;
-        let kv_elems = cfg.b * cfg.heads * cfg.n_kv * cfg.head_dim;
+        let q_elems = q.layout.numel();
+        let kv_elems = k.layout.numel();
         let _p = profile::scope(|| {
             format!(
                 "flash_attn_bwd {}x{}x{}x{}x{} causal={} {dt:?}",

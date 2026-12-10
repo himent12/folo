@@ -146,7 +146,7 @@ pub(super) fn validate_common(
     let kv_elems = prod(&[bh, cfg.n_kv, cfg.head_dim])?;
     check_u32_span(q_elems, op)?;
     check_u32_span(kv_elems, op)?;
-    if cfg.causal && cfg.past_len >= cfg.n_kv {
+    if !cfg.causal || cfg.past_len >= cfg.n_kv {
         cfg.causal = false;
         cfg.past_len = 0;
     }
@@ -368,10 +368,12 @@ mod tests {
         assert!(read_pod::<f32>(&ctx, dk.raw(), elems).iter().all(|&v| v == 0.0));
         assert!(read_pod::<f32>(&ctx, dv.raw(), elems).iter().all(|&v| v == 0.0));
 
-        // 3. past_len >= n_kv normalizes cleanly (even huge past_len does not overflow u32 causal math).
-        let cfg_huge_past =
-            FlashAttnConfig { n_q: 4, n_kv: 4, causal: true, past_len: usize::MAX, ..cfg_empty_kv };
-        let (norm_cfg, _, _) = validate_common(&ctx, cfg_huge_past, "test").unwrap();
-        assert!(!norm_cfg.causal && norm_cfg.past_len == 0);
+        // 3. !causal or past_len >= n_kv normalizes cleanly (even huge past_len does not fail Params::uz).
+        for causal in [true, false] {
+            let cfg_huge_past =
+                FlashAttnConfig { n_q: 4, n_kv: 4, causal, past_len: usize::MAX, ..cfg_empty_kv };
+            let (norm_cfg, _, _) = validate_common(&ctx, cfg_huge_past, "test").unwrap();
+            assert!(!norm_cfg.causal && norm_cfg.past_len == 0);
+        }
     }
 }

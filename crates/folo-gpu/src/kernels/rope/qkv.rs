@@ -107,6 +107,27 @@ fn check_buf_limit(ctx: &GpuContext, def: &KernelDef, op: &'static str) -> Resul
     Ok(())
 }
 
+fn check_qkv_weights(
+    w_q: Option<&wgpu::Buffer>,
+    w_k: Option<&wgpu::Buffer>,
+    cfg: QkvNormRopeConfig,
+    op: &'static str,
+) -> Result<()> {
+    for (name, w, dt) in [("w_q", w_q, cfg.wq_dtype), ("w_k", w_k, cfg.wk_dtype)] {
+        match (w, dt) {
+            (Some(b), Some(d)) => check_storage_buf(b, cfg.head_dim, d, op)?,
+            (None, None) => {}
+            (Some(_), None) => {
+                return Err(GpuError::Shape(format!("{op}: {name} buffer provided without dtype")));
+            }
+            (None, Some(_)) => {
+                return Err(GpuError::Shape(format!("{op}: {name} dtype set without buffer")));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fused QKV split + optional QK-RMSNorm + optional 2-D RoPE forward in a single GPU dispatch.
 #[allow(clippy::too_many_arguments)]
 pub fn qkv_qk_norm_rope2d_fwd(
@@ -134,11 +155,7 @@ pub fn qkv_qk_norm_rope2d_fwd(
     for b in [q_out, k_out, v_out] {
         check_storage_buf(b, part_elems, cfg.x_dtype, op)?;
     }
-    for (w, dt) in [(w_q, cfg.wq_dtype), (w_k, cfg.wk_dtype)] {
-        if let (Some(b), Some(d)) = (w, dt) {
-            check_storage_buf(b, cfg.head_dim, d, op)?;
-        }
-    }
+    check_qkv_weights(w_q, w_k, cfg, op)?;
     let rstd_elems = prod(&[2, total_items])?;
     if let Some(r) = rstd_qk.filter(|_| save_rstd) {
         check_storage_buf(r, rstd_elems, DType::F32, op)?;
@@ -206,11 +223,7 @@ pub fn qkv_qk_norm_rope2d_bwd(
     for g in [grads_in.dq, grads_in.dk, grads_in.dv].into_iter().flatten() {
         check_storage_buf(g, part_elems, cfg.x_dtype, op)?;
     }
-    for (w, dt) in [(w_q, cfg.wq_dtype), (w_k, cfg.wk_dtype)] {
-        if let (Some(b), Some(d)) = (w, dt) {
-            check_storage_buf(b, cfg.head_dim, d, op)?;
-        }
-    }
+    check_qkv_weights(w_q, w_k, cfg, op)?;
     if cfg.qk_norm {
         let r = rstd_qk.ok_or_else(|| GpuError::Shape(format!("{op}: missing rstd_qk")))?;
         check_storage_buf(r, prod(&[2, total_items])?, DType::F32, op)?;
@@ -335,8 +348,8 @@ pub fn qkv_qk_norm_rope2d_bwd(
             bufs.extend([rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w]);
         }
         bufs.extend([
-            part_q.as_ref().map(|b| b.raw()).or(grads_out.dw_q).unwrap_or(rw_d),
-            part_k.as_ref().map(|b| b.raw()).or(grads_out.dw_k).unwrap_or(rw_d),
+            if need_wq { part_q.as_ref().map(|b| b.raw()).or(grads_out.dw_q).unwrap_or(rw_d) } else { rw_d },
+            if need_wk { part_k.as_ref().map(|b| b.raw()).or(grads_out.dw_k).unwrap_or(rw_d) } else { rw_d },
         ]);
         ctx.dispatch(&k, &bufs, &p, [col_groups as u32, splits as u32, 1])?;
         for (part, dst) in [(part_q, grads_out.dw_q), (part_k, grads_out.dw_k)] {
@@ -499,8 +512,8 @@ mod tests {
             eps_q: 1e-6,
             eps_k: 1e-6,
             x_dtype: DType::F32,
-            wq_dtype: Some(DType::F32),
-            wk_dtype: Some(DType::F32),
+            wq_dtype: None,
+            wk_dtype: None,
         };
         qkv_qk_norm_rope2d_bwd(
             &ctx,
@@ -538,5 +551,54 @@ mod tests {
         .unwrap();
         assert!(read_pod::<f32>(&ctx, dwq.raw(), hd).iter().all(|&v| v == 0.0));
         assert!(read_pod::<f32>(&ctx, dwk.raw(), hd).iter().all(|&v| v == 0.0));
+
+        // 3. One-sided grad (dq = None, dk = Some) with both dw_q and dw_k requested binds rw_d for dw_q.
+        let dk = ctx.upload(bytemuck::cast_slice(&mk_vals(part_elems, 22))).unwrap();
+        strided::fill_words(&ctx, dwq.raw(), hd, nan, nan).unwrap();
+        strided::fill_words(&ctx, dwk.raw(), hd, nan, nan).unwrap();
+        qkv_qk_norm_rope2d_bwd(
+            &ctx,
+            qkv.raw(),
+            QkvGradIn { dq: None, dk: Some(dk.raw()), dv: None },
+            Some(rstd.raw()),
+            None,
+            None,
+            None,
+            QkvGradOut { dqkv: None, dw_q: Some(dwq.raw()), dw_k: Some(dwk.raw()) },
+            cfg1,
+        )
+        .unwrap();
+        assert!(read_pod::<f32>(&ctx, dwq.raw(), hd).iter().all(|&v| v == 0.0));
+        assert!(read_pod::<f32>(&ctx, dwk.raw(), hd).iter().all(|v| v.is_finite()));
+
+        // 4. Mismatched weight buffer vs dtype returns GpuError::Shape on fwd and bwd.
+        let qo = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
+        let ko = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
+        let vo = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
+        let bad_no_dt = qkv_qk_norm_rope2d_fwd(
+            &ctx,
+            qkv.raw(),
+            Some(dummy.raw()),
+            None,
+            None,
+            qo.raw(),
+            ko.raw(),
+            vo.raw(),
+            None,
+            cfg1,
+        );
+        assert!(matches!(bad_no_dt, Err(GpuError::Shape(_))));
+        let bad_no_buf = qkv_qk_norm_rope2d_bwd(
+            &ctx,
+            qkv.raw(),
+            QkvGradIn { dq: None, dk: None, dv: None },
+            Some(rstd.raw()),
+            None,
+            None,
+            None,
+            QkvGradOut { dqkv: None, dw_q: None, dw_k: None },
+            QkvNormRopeConfig { wq_dtype: Some(DType::F32), ..cfg1 },
+        );
+        assert!(matches!(bad_no_buf, Err(GpuError::Shape(_))));
     }
 }
