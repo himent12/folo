@@ -112,6 +112,7 @@ pub(super) fn broadcast_rollout_state<M: OmniModel>(
         action_history,
         memory,
         last_future,
+        last_future_tag: None,
         prev_n3,
         prev_n3_tag,
         broadcast_root: true,
@@ -202,11 +203,15 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     let keep_broadcast = state.broadcast_root
         && state.broadcast_root_tag == Some(make_broadcast_root_tag(engine_id, &state.context));
     let broadcast_root_tag = keep_broadcast.then(|| make_broadcast_root_tag(engine_id, &context));
+    let keep_future_tag = last_future.is_some()
+        && state.last_future_tag == Some(make_broadcast_root_tag(engine_id, &state.context));
+    let last_future_tag = keep_future_tag.then(|| make_broadcast_root_tag(engine_id, &context));
     Ok(BatchedOmniState {
         context,
         action_history,
         memory,
         last_future,
+        last_future_tag,
         prev_n3,
         prev_n3_tag,
         broadcast_root: keep_broadcast,
@@ -241,7 +246,9 @@ pub(super) fn run_batched_perception_planned(
     let context_len = omni.config().context_len;
     let has_prev_n3 = prev_n3.is_some();
     let emit_next_prev_n3 = context_len >= 2;
+    const PRIOR_PLAN_FULL_ENCODE: u64 = 0;
     let plan_key = [
+        PRIOR_PLAN_FULL_ENCODE,
         u64::from(use_broadcast_root),
         u64::from(has_prev_n3),
         u64::from(want_grounding),
@@ -306,6 +313,72 @@ pub(super) fn run_batched_perception_planned(
     let (Some(cond), Some(spatial)) = (outs.pop(), outs.pop()) else {
         return Err(OmniError::Invalid("run_batched_perception_planned: missing prior outputs".into()));
     };
+    Ok((Some(PreparedObjectPrior { spatial, cond, grounding }), next_prev_n3))
+}
+
+/// Build Vision → World [`PreparedObjectPrior`] directly from the preceding imagination step's
+/// V-JEPA-aligned [`FuturePyramid`] (`{ f3, f4, f5 }`) inside its own cached [`ForwardPlans`] slot
+/// (`PRIOR_PLAN_FUTURE_REUSE = 1`), skipping `OmniPerceptionEncoder` and `OmniNeck` completely.
+///
+/// Returns `(Some(PreparedObjectPrior), next_prev_n3)` where `next_prev_n3` is `future.f3.clone()`
+/// outside `run_many` (avoiding returning an input buffer verbatim as a plan output).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_batched_future_prior_planned(
+    omni: &FoloOmniModel,
+    perception_plans: &ForwardPlans,
+    externals: &[Tensor],
+    future: &FuturePyramid,
+    prev_n3: Option<&Tensor>,
+    batch_size: usize,
+    want_grounding: bool,
+) -> Result<(Option<PreparedObjectPrior>, Option<Tensor>)> {
+    if omni.object_prior.is_none() {
+        return Ok((None, None));
+    }
+    let context_len = omni.config().context_len;
+    let has_prev_n3 = prev_n3.is_some();
+    let emit_next_prev_n3 = context_len >= 2;
+    const PRIOR_PLAN_FUTURE_REUSE: u64 = 1;
+    let plan_key = [
+        PRIOR_PLAN_FUTURE_REUSE,
+        u64::from(has_prev_n3),
+        u64::from(want_grounding),
+        u64::from(emit_next_prev_n3),
+        context_len as u64,
+        batch_size as u64,
+    ];
+    let mut inputs: Vec<&Tensor> = Vec::with_capacity(4);
+    inputs.push(&future.f3);
+    inputs.push(&future.f4);
+    inputs.push(&future.f5);
+    if let Some(pn3) = prev_n3 {
+        inputs.push(pn3);
+    }
+    let list_ext = |f: &mut dyn FnMut(&Tensor)| {
+        for t in externals {
+            f(t);
+        }
+    };
+    let mut outs = perception_plans.run_many::<OmniError>(&plan_key, &inputs, &list_ext, |ins| {
+        let fp_in = FuturePyramid { f3: ins[0].clone(), f4: ins[1].clone(), f5: ins[2].clone() };
+        let prev_in = has_prev_n3.then(|| ins[3]);
+        let pctx = omni.extract_perception_context_from_future(&fp_in, prev_in)?;
+        let prior = omni
+            .prepare_object_prior(&pctx, want_grounding)?
+            .ok_or_else(|| OmniError::Invalid("missing object_prior".into()))?;
+        let mut out = Vec::with_capacity(3);
+        out.push(prior.spatial);
+        out.push(prior.cond);
+        if let Some(g) = prior.grounding {
+            out.push(g);
+        }
+        Ok(out)
+    })?;
+    let grounding = if want_grounding { outs.pop() } else { None };
+    let (Some(cond), Some(spatial)) = (outs.pop(), outs.pop()) else {
+        return Err(OmniError::Invalid("run_batched_future_prior_planned: missing prior outputs".into()));
+    };
+    let next_prev_n3 = emit_next_prev_n3.then(|| future.f3.clone());
     Ok((Some(PreparedObjectPrior { spatial, cond, grounding }), next_prev_n3))
 }
 

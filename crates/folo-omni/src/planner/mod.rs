@@ -11,6 +11,7 @@
 //!
 //! Compiles cleanly to `wasm32-unknown-unknown`.
 
+mod mixed;
 pub mod objectives;
 mod sampling;
 mod scoring;
@@ -26,7 +27,9 @@ use folo_world::{PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldActi
 use serde::{Deserialize, Serialize};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
-use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
+use crate::engine::{
+    BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
+};
 use crate::error::{OmniError, Result};
 use crate::rl::OmniActorCritic;
 
@@ -87,6 +90,19 @@ pub struct OmniPlannerConfig {
     /// (`>= 0.0`, default `0.15`).
     #[serde(default = "default_policy_prior_weight")]
     pub policy_prior_weight: f32,
+    /// Opt-in fast multi-step imagination prior mode: switches [`BatchedOmniRolloutEngine`] to
+    /// [`BatchedPriorMode::FuturePyramidReuse`] on steps `h >= 1`, building Vision → World priors
+    /// directly from the preceding step's V-JEPA-aligned [`crate::FuturePyramid`] without re-running
+    /// `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).
+    #[serde(default)]
+    pub fast_future_prior: bool,
+    /// Opt-in fast RL state feature extraction: when an [`OmniActorCritic`] is attached, extracts
+    /// Actor features at rollout steps `h >= 1` (Policy-Guided `Cem`/`Mppi`/`BeamSearch`) and
+    /// terminal critic features `V(s_H)` directly from [`crate::FuturePyramid`] via
+    /// [`crate::extract_rl_features_from_future`] instead of re-encoding imagined frames through
+    /// `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).
+    #[serde(default)]
+    pub fast_future_rl_features: bool,
 }
 
 impl Default for OmniPlannerConfig {
@@ -99,6 +115,8 @@ impl Default for OmniPlannerConfig {
             value_weight: default_value_weight(),
             policy_prior_fraction: default_policy_prior_fraction(),
             policy_prior_weight: default_policy_prior_weight(),
+            fast_future_prior: false,
+            fast_future_rl_features: false,
         }
     }
 }
@@ -136,6 +154,19 @@ impl OmniPlannerConfig {
     /// Set the `BeamSearch` policy prior bonus weight (`>= 0.0`).
     pub fn with_policy_prior_weight(mut self, weight: f32) -> Self {
         self.policy_prior_weight = weight;
+        self
+    }
+
+    /// Enable or disable [`BatchedPriorMode::FuturePyramidReuse`] during multi-step MPC imagination.
+    pub fn with_fast_future_prior(mut self, on: bool) -> Self {
+        self.fast_future_prior = on;
+        self
+    }
+
+    /// Enable or disable direct [`crate::FuturePyramid`] RL feature extraction for Policy-Guided
+    /// MPC rollouts (`h >= 1`) and terminal critic bootstrapping.
+    pub fn with_fast_future_rl_features(mut self, on: bool) -> Self {
+        self.fast_future_rl_features = on;
         self
     }
 
@@ -225,6 +256,9 @@ impl<M: OmniModel> OmniPlanner<M> {
         let batch_size = Self::recommended_batch_size(&config.planner, &action_space)?;
         let mut engine = BatchedOmniRolloutEngine::new(model, sample_cfg, batch_size, config.planner.seed)?;
         engine.set_noise_mode(config.planner.noise_mode);
+        if config.fast_future_prior {
+            engine.set_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        }
         Ok(Self {
             engine,
             action_space,
@@ -248,6 +282,9 @@ impl<M: OmniModel> OmniPlanner<M> {
         let mcfg = engine.omni_model().config();
         let scorer = config.validate(&action_space, &mcfg.class_names, mcfg.num_classes)?;
         engine.set_noise_mode(config.planner.noise_mode);
+        if config.fast_future_prior {
+            engine.set_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        }
         Ok(Self {
             engine,
             action_space,
@@ -360,6 +397,13 @@ impl<M: OmniModel> OmniPlanner<M> {
             || config.objectives != self.config.objectives
             || !config.planner.warm_start;
         self.engine.set_noise_mode(config.planner.noise_mode);
+        if config.fast_future_prior != self.config.fast_future_prior {
+            self.engine.set_prior_mode(if config.fast_future_prior {
+                BatchedPriorMode::FuturePyramidReuse
+            } else {
+                BatchedPriorMode::FullEncode
+            });
+        }
         self.config = config;
         self.scorer = scorer;
         if reset_ws {
@@ -651,8 +695,12 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
         validate_actor_critic(engine, ac, config)?;
     }
     let prev_noise = engine.noise_mode();
+    let prev_prior_mode = engine.prior_mode();
     let prev_state = engine.fork_state();
     engine.set_noise_mode(config.planner.noise_mode);
+    if config.fast_future_prior {
+        engine.set_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+    }
     let res = (|| -> Result<PlanResult> {
         let rollout_seed = mix_seed(&[config.planner.seed, seed, 0x504C_414E]);
         engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
@@ -672,6 +720,7 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
         Ok(plan)
     })();
     engine.set_noise_mode(prev_noise);
+    engine.set_prior_mode(prev_prior_mode);
     let _ = engine.restore_state(&prev_state);
     res
 }

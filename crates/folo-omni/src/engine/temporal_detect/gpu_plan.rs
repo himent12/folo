@@ -30,7 +30,7 @@ use super::super::helpers::{
     make_prepared_prior_tag,
 };
 use super::super::rollout::OmniRolloutState;
-use super::super::sampler::sample_next_frame_omni_prepared;
+use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::{TemporalDetectEngine, TemporalDetectOutput, can_use_one_step_prior_shortcut};
 
 pub(super) type TemporalPlanKey = [u64; 20];
@@ -121,7 +121,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let used_prior = transition_emit_future || use_pending_prior_in;
             let emit_anticipated = self.emit_anticipated;
             let sample_cfg = *self.rollout.sample_config();
-            let has_rd = emit_anticipated && omni.dynamics.has_reward_done();
+            let has_rd = emit_anticipated && self.emit_reward_done && omni.dynamics.has_reward_done();
             let need_null_step = emit_anticipated
                 || (use_history && !has_prev_action)
                 || (run_null_transition && !use_history);
@@ -511,10 +511,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             &full_null_act,
                             mem_for_prior,
                             prepared_prior.as_ref(),
+                            has_rd,
                         )?;
                         (Some(po.future_pyramid), po.memory_out, po.reward, po.done_logits)
                     } else {
-                        let sampled = sample_next_frame_omni_prepared(
+                        let sampled = sample_next_frame_omni_prepared_opts(
                             model,
                             &next_context,
                             &full_null_act,
@@ -523,6 +524,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             prepared_prior.as_ref(),
                             &sample_cfg,
                             true,
+                            has_rd,
                         )?;
                         (sampled.future_pyramid, sampled.memory, sampled.reward, sampled.done_logits)
                     };

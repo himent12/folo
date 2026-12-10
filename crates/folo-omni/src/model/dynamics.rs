@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{NormAct, Tensor};
+use folo_core::{NormAct, Tensor, no_grad};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module, RoPE2d, Upsample};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCell};
 
@@ -712,6 +712,16 @@ impl OmniDynamicsCore {
     }
 }
 
+/// Internal output returned by [`OmniDynamicsCore::forward_cfg_batched`].
+pub(crate) struct CfgDynamicsOutput {
+    pub velocity_2b: Tensor,
+    pub reward: Option<Tensor>,
+    pub done_logits: Option<Tensor>,
+    pub memory_out: Option<Tensor>,
+    pub d3_cond: Option<Tensor>,
+    pub cond_eff_cond: Option<Tensor>,
+}
+
 /// Velocity-skipping bottleneck + optional reward/done output from
 /// [`OmniDynamicsCore::forward_prior_and_reward`].
 pub(crate) struct PriorAndRewardOutput {
@@ -723,11 +733,102 @@ pub(crate) struct PriorAndRewardOutput {
 }
 
 impl OmniDynamicsCore {
+    /// Run a single `2 * B` batched CFG dynamics pass (`[cond; uncond]`), evaluating
+    /// [`OmniRewardDoneHead`] ONLY on the leading `B` conditioned slice and returning tight dense
+    /// leading-`B` `memory_out` and bottleneck `(d3_cond, cond_eff_cond)` only when requested.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_cfg_batched(
+        &self,
+        x_2b: &Tensor,
+        context_2b: &Tensor,
+        t_2b: &Tensor,
+        tau_2b: &Tensor,
+        action_2b: &Tensor,
+        memory_2b: Option<&Tensor>,
+        prior_spatial_2b: Option<&Tensor>,
+        prior_cond_2b: Option<&Tensor>,
+        obj_grounding_cond: Option<ObjGrounding<'_>>,
+        cond_batch: usize,
+        compute_reward_done: bool,
+        return_memory: bool,
+        return_bottleneck: bool,
+    ) -> Result<CfgDynamicsOutput> {
+        let b2 = x_2b.dims4()?.0;
+        if cond_batch == 0 || b2 != cond_batch.saturating_mul(2) {
+            return Err(OmniError::Invalid(format!(
+                "OmniDynamicsCore::forward_cfg_batched: x_2b batch {b2} != 2 * cond_batch ({cond_batch})"
+            )));
+        }
+        let enc = self.forward_encoder_mid(
+            x_2b,
+            context_2b,
+            t_2b,
+            tau_2b,
+            action_2b,
+            memory_2b,
+            prior_spatial_2b,
+            prior_cond_2b,
+            true,
+            true,
+        )?;
+        let out_feat_2b = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
+        let (reward, done_logits) = if compute_reward_done {
+            match &self.reward_done_head {
+                Some(head) => {
+                    let mid_cond = enc.mid1.narrow(0, 0, cond_batch)?;
+                    let out_cond = out_feat_2b.narrow(0, 0, cond_batch)?;
+                    let cond_cond = enc.cond_eff.narrow(0, 0, cond_batch)?;
+                    let (r, d) =
+                        head.forward_with_grounding(&mid_cond, &out_cond, &cond_cond, obj_grounding_cond)?;
+                    (Some(r), Some(d))
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let delta_2b = self.out_conv.forward(&out_feat_2b)?;
+        drop(out_feat_2b);
+
+        let c_z = self.latent_channels;
+        let c_last_2b = context_2b.narrow(1, c_z * (self.context_len - 1), c_z)?;
+        let out_dt = delta_2b.dtype();
+        let c_last_c = match_dtype(&c_last_2b, out_dt)?;
+        let x_t_c = match_dtype(x_2b, out_dt)?;
+        let keep_ctx = match_dtype(&tau_2b.reshape([b2, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
+        let x1_hat = c_last_c.mul(&keep_ctx)?.add(&delta_2b)?;
+        let denom =
+            match_dtype(&t_2b.reshape([b2, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
+        let velocity_2b = x1_hat.sub(&x_t_c)?.div(&denom)?;
+
+        let memory_out = if return_memory {
+            match enc.memory_out {
+                Some(m) => {
+                    let m_cond = m.narrow(0, 0, cond_batch)?;
+                    let _ng = no_grad();
+                    let dst = Tensor::zeros_like(&m_cond)?;
+                    dst.copy_from(&m_cond)?;
+                    Some(dst)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let (d3_cond, cond_eff_cond) = if return_bottleneck {
+            (Some(enc.d3.narrow(0, 0, cond_batch)?), Some(enc.cond_eff.narrow(0, 0, cond_batch)?))
+        } else {
+            (None, None)
+        };
+        Ok(CfgDynamicsOutput { velocity_2b, reward, done_logits, memory_out, d3_cond, cond_eff_cond })
+    }
+
     /// Velocity-skipping evaluation returning [`PriorAndRewardOutput`].
     ///
     /// Used by 1-step non-CFG `TemporalDetectEngine::compute_next_prior` where pixel-space velocity
     /// (`out_conv`, `x1_hat`, `velocity`) is discarded: skips the entire UNet decoder when
-    /// `reward_done_head` is absent, and skips `out_conv` + residual velocity math when present.
+    /// `compute_reward_done == false` or `reward_done_head` is absent, and skips `out_conv` +
+    /// residual velocity math when reward/done is requested.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_prior_and_reward(
         &self,
@@ -740,8 +841,9 @@ impl OmniDynamicsCore {
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
         obj_grounding: Option<ObjGrounding<'_>>,
+        compute_reward_done: bool,
     ) -> Result<PriorAndRewardOutput> {
-        let Some(head) = &self.reward_done_head else {
+        let Some(head) = self.reward_done_head.as_ref().filter(|_| compute_reward_done) else {
             let (d3, cond_eff, memory_out) = self.forward_bottleneck_with_memory(
                 x_t,
                 context,

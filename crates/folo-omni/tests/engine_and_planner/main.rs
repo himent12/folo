@@ -3,6 +3,7 @@
 //! `OmniPlanner`).
 
 mod batched;
+mod fast_inference_mpc_cfg;
 mod planner;
 mod rollout_and_temporal;
 mod sampler_calibration;

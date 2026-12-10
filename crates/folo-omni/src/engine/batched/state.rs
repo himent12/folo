@@ -16,6 +16,24 @@ use super::super::helpers::{
 };
 use super::super::rollout::OmniRolloutState;
 
+/// Vision → World perception prior strategy for multi-step imagination inside
+/// [`super::BatchedOmniRolloutEngine`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BatchedPriorMode {
+    /// Run `OmniPerceptionEncoder + OmniNeck` on imagined frames at every step (100% bit-exact
+    /// backward-compatible default).
+    #[default]
+    FullEncode,
+    /// On imagination steps `h >= 1` (after step 0 encodes the real root frame), build
+    /// [`crate::OmniPerceptionContext`] directly from the preceding step's V-JEPA-aligned
+    /// [`FuturePyramid`] (`state.last_future`) inside a dedicated cached [`folo_gpu::ForwardPlans`]
+    /// slot — skipping `OmniPerceptionEncoder` and `OmniNeck` completely.
+    ///
+    /// Falls back cleanly to [`Self::FullEncode`] on step 0, when `state.last_future` is absent or
+    /// invalidated, or when `neck_c5 != enc_c5`.
+    FuturePyramidReuse,
+}
+
 /// Snapshot of a [`super::BatchedOmniRolloutEngine`]'s device-resident batched context ring,
 /// action history ring, optional recurrent spatial memory, latest batched [`FuturePyramid`],
 /// batch size, step count, and Philox RNG stream.
@@ -31,6 +49,9 @@ pub struct BatchedOmniState {
     pub memory: Option<Tensor>,
     /// Optional device-resident batched [`FuturePyramid`] `[B, ...]`.
     pub last_future: Option<FuturePyramid>,
+    /// Tamper-proof `(engine_id, context.id(), context.storage_version())` tag verifying that
+    /// `last_future` was produced for the unmodified live `context` before reusing it as a prior.
+    pub(crate) last_future_tag: Option<(u64, TensorId, u64)>,
     /// Optional cached P3 neck feature `n3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`).
     pub(crate) prev_n3: Option<Tensor>,
     /// Provenance tag validating that `prev_n3` matches this engine, `context`, and live weights.

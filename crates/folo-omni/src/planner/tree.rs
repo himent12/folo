@@ -11,13 +11,15 @@ use folo_world::{BatchedNoiseMode, PlanResult, PlannerConfig, WorldValueHead};
 
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
-use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
 use crate::rl::{OmniActorCritic, OmniPolicyDist};
 
 use super::OmniPlannerConfig;
+use super::mixed::{extract_batched_slots_rl_features, extract_states_rl_features};
 use super::objectives::ObjectAwareBranchScorer;
 use super::sampling::{OmniWarmStart, cmp_desc_f64, midpoint_f32};
-use super::scoring::{OmniTrajectoryAccumulator, checked_f64_to_f32, evaluate_omni_trajectories};
+use super::scoring::{
+    OmniTrajectoryAccumulator, checked_f64_to_f32, evaluate_omni_trajectories, should_emit_future,
+};
 
 pub(crate) fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {
     let mut acc = 1usize;
@@ -200,10 +202,19 @@ fn plan_beam_in_place<M: OmniModel>(
     let batch_size = engine.batch_size();
     let horizon = config.planner.horizon;
     let repeat = config.planner.action_repeat;
-    let emit_future = scorer.needs_detections();
     let sample_cfg = *engine.sample_config();
     let prior_weight = f64::from(config.policy_prior_weight);
     let discount = f64::from(config.planner.discount);
+    let need_policy_hints = actor_critic.is_some() && matches!(action_space, ActionSpace::Continuous { .. });
+    let need_policy_prior = actor_critic.is_some() && prior_weight > 0.0;
+    let emit_future = should_emit_future(
+        engine,
+        config,
+        scorer,
+        value_head,
+        actor_critic,
+        horizon > 1 && (need_policy_hints || need_policy_prior),
+    );
     engine.restore_state(root_state)?;
 
     let mut beams = vec![FastBeam {
@@ -223,18 +234,20 @@ fn plan_beam_in_place<M: OmniModel>(
         branches_evaluated = branches_evaluated.saturating_add(num_candidates);
 
         // Evaluate the Actor ONCE per step over ONLY the `beams.len()` unique parent states
-        // BEFORE `select_branches` replicates them `k` times, then reuse that single distribution
-        // for both continuous policy hints and all `k` child `log_prob` scores.
-        let need_policy_hints =
-            actor_critic.is_some() && matches!(action_space, ActionSpace::Continuous { .. });
-        let need_policy_prior = actor_critic.is_some() && prior_weight > 0.0;
+        // BEFORE `select_branches` replicates them `k` times (`B = 1` at `h == 0`, and reusing
+        // `state.last_future` at `h >= 1` when `config.fast_future_rl_features` is enabled), then
+        // reuse that single distribution for both continuous policy hints and all `k` child `log_prob`s.
         let parent_dist = if let Some(ac) = actor_critic
             && (need_policy_hints || need_policy_prior)
         {
             let _ng = no_grad();
             let parent_slots: Vec<usize> = beams.iter().map(|b| b.slot).collect();
-            let feats =
-                extract_rl_features_for_batched_slots(engine.omni_model(), engine.state(), &parent_slots)?;
+            let feats = extract_batched_slots_rl_features(
+                engine.omni_model(),
+                engine.state(),
+                &parent_slots,
+                config.fast_future_rl_features && h > 0,
+            )?;
             Some(ac.forward_actor(feats.as_tensor())?)
         } else {
             None
@@ -362,10 +375,19 @@ fn plan_beam_chunked<M: OmniModel>(
     let batch_size = engine.batch_size();
     let horizon = config.planner.horizon;
     let repeat = config.planner.action_repeat;
-    let emit_future = scorer.needs_detections();
     let sample_cfg = *engine.sample_config();
     let prior_weight = f64::from(config.policy_prior_weight);
     let discount = f64::from(config.planner.discount);
+    let need_policy_hints = actor_critic.is_some() && matches!(action_space, ActionSpace::Continuous { .. });
+    let need_policy_prior = actor_critic.is_some() && prior_weight > 0.0;
+    let emit_future = should_emit_future(
+        engine,
+        config,
+        scorer,
+        value_head,
+        actor_critic,
+        horizon > 1 && (need_policy_hints || need_policy_prior),
+    );
     let initial_single = root_state.branch_state(0)?;
 
     let mut beams = vec![ChunkedBeam {
@@ -388,9 +410,6 @@ fn plan_beam_chunked<M: OmniModel>(
         // Evaluate the Actor ONCE per unique surviving parent in `engine.batch_size()`-sized chunks
         // so chunked BeamSearch never exceeds the rollout engine's perception batch budget, reusing
         // each chunk's distribution for both continuous policy hints and all `k` child `log_prob`s.
-        let need_policy_hints =
-            actor_critic.is_some() && matches!(action_space, ActionSpace::Continuous { .. });
-        let need_policy_prior = actor_critic.is_some() && prior_weight > 0.0;
         let mut all_children: Vec<Vec<Action>> = Vec::with_capacity(beams.len());
         let mut all_log_ps: Option<Vec<f64>> = need_policy_prior.then(|| Vec::with_capacity(beams.len() * k));
 
@@ -401,7 +420,11 @@ fn plan_beam_chunked<M: OmniModel>(
             {
                 let _ng = no_grad();
                 let parent_states: Vec<&OmniRolloutState> = beam_chunk.iter().map(|b| &b.state).collect();
-                let feats = extract_rl_features_from_states(engine.omni_model(), &parent_states)?;
+                let feats = extract_states_rl_features(
+                    engine.omni_model(),
+                    &parent_states,
+                    config.fast_future_rl_features && h > 0,
+                )?;
                 Some(ac.forward_actor(feats.as_tensor())?)
             } else {
                 None

@@ -25,9 +25,10 @@ use folo_core::{DType, Device, Tensor};
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace, EnvConfig, create_env, env_entity_classes};
 use folo_nn::Module;
+use folo_omni::engine::BatchedPriorMode;
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniModelConfig, OmniPlanner, OmniPlannerConfig,
-    OmniRolloutEngine, OmniScale, TemporalDetectEngine,
+    BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig,
+    OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniScale, TemporalDetectEngine,
 };
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model};
 use folo_vision::nms::NmsConfig;
@@ -179,9 +180,11 @@ fn bench_rollout_engines(dtypes: &[(&str, DType)], dev: Device) {
     let init_ctx = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
 
     for &(dt_name, dtype) in dtypes {
-        for (solver_label, steps) in [("1-step Euler", 1usize), ("3-step Euler", 3usize)] {
-            let sample = SampleConfig::new(OdeSolver::Euler, steps);
-
+        for (solver_label, sample) in [
+            ("1-step Euler", SampleConfig::new(OdeSolver::Euler, 1)),
+            ("3-step Euler", SampleConfig::new(OdeSolver::Euler, 3)),
+            ("3-step CFG1.5", SampleConfig::new(OdeSolver::Euler, 3).with_cfg_scale(1.5)),
+        ] {
             // FoloOmniModel OmniRolloutEngine
             let omni = make_omni_nano(64, 9, dtype, dev);
             let mut omni_eng = OmniRolloutEngine::new(omni, sample, 123).expect("OmniRolloutEngine::new");
@@ -235,16 +238,18 @@ fn bench_temporal_detect(dtypes: &[(&str, DType)], dev: Device) {
     let frames = make_arena_frames(64, warmup + iters + 2);
 
     for &(dt_name, dtype) in dtypes {
-        for (tag, fusion, emit_ant) in [
-            ("fusion=ON  ant=ON ", true, true),
-            ("fusion=OFF ant=ON ", false, true),
-            ("fusion=ON  ant=OFF", true, false),
+        for (tag, fusion, emit_ant, emit_rd) in [
+            ("fusion=ON  ant=ON  rd=ON ", true, true, true),
+            ("fusion=ON  ant=ON  rd=OFF", true, true, false),
+            ("fusion=OFF ant=ON  rd=ON ", false, true, true),
+            ("fusion=ON  ant=OFF rd=OFF", true, false, false),
         ] {
             let omni = make_omni_nano(64, 9, dtype, dev);
             let mut eng = TemporalDetectEngine::new(omni, nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
                 .expect("TemporalDetectEngine::new")
                 .with_predictive_fusion(fusion)
-                .with_emit_anticipated(emit_ant);
+                .with_emit_anticipated(emit_ant)
+                .with_emit_reward_done(emit_rd);
             let _ = eng.reset(&frames[0], 42).expect("reset");
             for i in 0..warmup {
                 let act = Action::Discrete((i % 9) as u32);
@@ -319,7 +324,47 @@ fn bench_batched_rollout(dtypes: &[(&str, DType)], dev: Device) {
         let omni_det_br_s = (batch as f64) * 1000.0 / omni_det_ms;
         let omni_frep = omni_bat.future_head_plan_replays() - frep0;
 
-        // 3. Standalone BatchedRolloutEngine (FlowWorldModel)
+        // 3. BatchedOmniRolloutEngine (FuturePyramidReuse: step_batch & lat+future_det)
+        let omni_fp = make_omni_nano(64, 9, dtype, dev);
+        let mut omni_bat_fp = BatchedOmniRolloutEngine::new(omni_fp, sample, batch, 123)
+            .expect("BatchedOmniRolloutEngine::new")
+            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        omni_bat_fp.reset_tensor_broadcast(init_ctx.clone(), Some(123)).expect("reset");
+        for _ in 0..warmup {
+            let _ = omni_bat_fp.step_batch(&actions).expect("warmup fp");
+        }
+        sync(dev);
+        let fp_rep0 = omni_bat_fp.plan_replays();
+        let fp_prep0 = omni_bat_fp.perception_plan_replays();
+        let t_fp = Instant::now();
+        for _ in 0..iters {
+            let _ = omni_bat_fp.step_batch(&actions).expect("step_batch fp");
+        }
+        sync(dev);
+        let omni_fp_ms = t_fp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let omni_fp_br_s = (batch as f64) * 1000.0 / omni_fp_ms;
+        let omni_fp_rep = omni_bat_fp.plan_replays() - fp_rep0;
+        let omni_fp_prep = omni_bat_fp.perception_plan_replays() - fp_prep0;
+
+        for _ in 0..warmup {
+            let st = omni_bat_fp.step_batch_latents(&actions).expect("warmup fp lat");
+            let fp = st.future_pyramid.as_ref().expect("future_pyramid");
+            let _ = omni_bat_fp.decode_branch_detections(fp, &nms, DEFAULT_IOU_FUSION_ALPHA).expect("decode");
+        }
+        sync(dev);
+        let fp_frep0 = omni_bat_fp.future_head_plan_replays();
+        let t_fp_det = Instant::now();
+        for _ in 0..iters {
+            let st = omni_bat_fp.step_batch_latents(&actions).expect("step_batch_latents fp");
+            let fp = st.future_pyramid.as_ref().expect("future_pyramid");
+            let _ = omni_bat_fp.decode_branch_detections(fp, &nms, DEFAULT_IOU_FUSION_ALPHA).expect("decode");
+        }
+        sync(dev);
+        let omni_fp_det_ms = t_fp_det.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let omni_fp_det_br_s = (batch as f64) * 1000.0 / omni_fp_det_ms;
+        let omni_fp_frep = omni_bat_fp.future_head_plan_replays() - fp_frep0;
+
+        // 4. Standalone BatchedRolloutEngine (FlowWorldModel)
         let world = make_world_nano(64, 9, dtype, dev);
         let mut world_bat =
             BatchedRolloutEngine::new(world, sample, batch, 123).expect("BatchedRolloutEngine::new");
@@ -339,14 +384,20 @@ fn bench_batched_rollout(dtypes: &[(&str, DType)], dev: Device) {
         let world_rep = world_bat.plan_replays() - w_rep0;
 
         println!(
-            "{dt_name} Omni B={batch} step_batch     | {omni_ms:6.2} ms/step | {omni_br_s:7.0} br/s | replays={omni_rep}/{iters}{}",
+            "{dt_name} Omni B={batch} FullEncode step  | {omni_ms:6.2} ms/step | {omni_br_s:7.0} br/s | replays={omni_rep}/{iters}{}",
             omni_bat.plan_refusal().map_or_else(String::new, |r| format!(" | refusal={r}"))
         );
         println!(
-            "{dt_name} Omni B={batch} lat+future_det | {omni_det_ms:6.2} ms/step | {omni_det_br_s:7.0} br/s | future_rep={omni_frep}/{iters}"
+            "{dt_name} Omni B={batch} FutureReuse step | {omni_fp_ms:6.2} ms/step | {omni_fp_br_s:7.0} br/s | replays={omni_fp_rep}/{iters}, p_rep={omni_fp_prep}/{iters}"
         );
         println!(
-            "{dt_name} World B={batch} step_batch    | {world_ms:6.2} ms/step | {world_br_s:7.0} br/s | replays={world_rep}/{iters}",
+            "{dt_name} Omni B={batch} FullEnc lat+det  | {omni_det_ms:6.2} ms/step | {omni_det_br_s:7.0} br/s | future_rep={omni_frep}/{iters}"
+        );
+        println!(
+            "{dt_name} Omni B={batch} FutReuse lat+det | {omni_fp_det_ms:6.2} ms/step | {omni_fp_det_br_s:7.0} br/s | future_rep={omni_fp_frep}/{iters}"
+        );
+        println!(
+            "{dt_name} World B={batch} step_batch      | {world_ms:6.2} ms/step | {world_br_s:7.0} br/s | replays={world_rep}/{iters}",
         );
     }
 }
@@ -426,7 +477,65 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
             let rep_o = pl_obj.engine().plan_replays() - rep_o0;
             let frep_o = pl_obj.engine().future_head_plan_replays() - frep_o0;
 
-            // 3. Standalone WorldPlanner (FlowWorldModel)
+            // 3. OmniPlanner (Policy-Guided Object-Aware, exact default RL features)
+            let m_pol = make_omni_nano(64, 4, dtype, dev);
+            let ac_cfg = OmniActorCriticConfig::for_model(m_pol.config());
+            let mut ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(99)).expect("OmniActorCritic::new");
+            if dtype != DType::F32 {
+                ac.to_dtype(dtype).expect("ac to_dtype");
+            }
+            if !dev.is_cpu() {
+                ac.to_device(dev).expect("ac to_device");
+            }
+            ac.eval();
+            let ac_fast = ac.clone_weights().expect("ac clone");
+            let mut eng_pol = BatchedOmniRolloutEngine::new(m_pol, sample, *batch_size, 42).expect("eng");
+            eng_pol.reset_tensor_broadcast(init_ctx.clone(), Some(42)).expect("reset");
+            let ocfg_pol = OmniPlannerConfig::new(pcfg.clone(), obj_aware.clone());
+            let mut pl_pol = OmniPlanner::from_engine(eng_pol, action_space.clone(), ocfg_pol)
+                .expect("pl")
+                .with_actor_critic(ac)
+                .expect("with_actor_critic");
+            for _ in 0..2 {
+                let _ = pl_pol.plan_from_state(&root_omni).expect("warmup");
+            }
+            sync(dev);
+            let rep_p0 = pl_pol.engine().plan_replays();
+            let t_pol = Instant::now();
+            for _ in 0..decisions {
+                let _ = pl_pol.plan_from_state(&root_omni).expect("plan");
+            }
+            sync(dev);
+            let pol_ms = t_pol.elapsed().as_secs_f64() * 1000.0 / (decisions as f64);
+            let pol_hz = 1000.0 / pol_ms;
+            let rep_p = pl_pol.engine().plan_replays() - rep_p0;
+
+            // 4. OmniPlanner (Policy-Guided Object-Aware + fast_future_prior + fast_future_rl_features)
+            let m_pfast = make_omni_nano(64, 4, dtype, dev);
+            let mut eng_pfast = BatchedOmniRolloutEngine::new(m_pfast, sample, *batch_size, 42).expect("eng");
+            eng_pfast.reset_tensor_broadcast(init_ctx.clone(), Some(42)).expect("reset");
+            let ocfg_pfast = OmniPlannerConfig::new(pcfg.clone(), obj_aware.clone())
+                .with_fast_future_prior(true)
+                .with_fast_future_rl_features(true);
+            let mut pl_pfast = OmniPlanner::from_engine(eng_pfast, action_space.clone(), ocfg_pfast)
+                .expect("pl")
+                .with_actor_critic(ac_fast)
+                .expect("with_actor_critic");
+            for _ in 0..2 {
+                let _ = pl_pfast.plan_from_state(&root_omni).expect("warmup");
+            }
+            sync(dev);
+            let rep_pf0 = pl_pfast.engine().plan_replays();
+            let t_pfast = Instant::now();
+            for _ in 0..decisions {
+                let _ = pl_pfast.plan_from_state(&root_omni).expect("plan");
+            }
+            sync(dev);
+            let pfast_ms = t_pfast.elapsed().as_secs_f64() * 1000.0 / (decisions as f64);
+            let pfast_hz = 1000.0 / pfast_ms;
+            let rep_pf = pl_pfast.engine().plan_replays() - rep_pf0;
+
+            // 5. Standalone WorldPlanner (FlowWorldModel)
             let m_world = make_world_nano(64, 4, dtype, dev);
             let mut eng_w = BatchedRolloutEngine::new(m_world, sample, *batch_size, 42).expect("eng");
             eng_w.reset_tensor_broadcast(init_ctx.clone(), Some(42)).expect("reset");
@@ -445,14 +554,20 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
             let w_hz = 1000.0 / w_ms;
 
             println!(
-                "{label:<35} | Omni(Rew): {fast_ms:6.2}ms ({fast_hz:5.1}Hz, rep {rep_f}) | Omni(Obj): {obj_ms:6.2}ms ({obj_hz:5.1}Hz, rep {rep_o}, fut {frep_o}) | World: {w_ms:6.2}ms ({w_hz:5.1}Hz)"
+                "{label:<35} | Rew: {fast_ms:6.2}ms ({fast_hz:4.1}Hz) | Obj: {obj_ms:6.2}ms ({obj_hz:4.1}Hz, f={frep_o}) | PolObj: {pol_ms:6.2}ms ({pol_hz:4.1}Hz, r={rep_p}) | PolFast: {pfast_ms:6.2}ms ({pfast_hz:4.1}Hz, r={rep_pf}) | World: {w_ms:6.2}ms ({w_hz:4.1}Hz)"
             );
+            let _ = (rep_f, rep_o);
         }
     }
 }
 
 fn main() {
     let force_cpu = std::env::args().any(|a| a == "--cpu");
+    let use_tensor_cores = std::env::args().any(|a| a == "--tensor-cores");
+    if use_tensor_cores && !force_cpu {
+        let ok = folo_gpu::request_tensor_cores();
+        println!("Requested tensor cores (coop_f16): accepted={ok}");
+    }
     let (dev, dtypes): (Device, Vec<(&str, DType)>) = if force_cpu {
         println!("=== FOLO-Omni Speed Microbenchmarks (CPU mode) ===");
         (Device::Cpu, vec![("F32", DType::F32)])
@@ -462,7 +577,13 @@ fn main() {
                 let dev = folo_gpu::init().expect("init folo-gpu");
                 let sum = ctx.summary();
                 println!("=== FOLO-Omni Speed Microbenchmarks (GPU mode) ===");
-                println!("Adapter: {} ({}, shader_f16={})", sum.name, sum.backend, ctx.caps().shader_f16);
+                println!(
+                    "Adapter: {} ({}, shader_f16={}, tensor_cores={})",
+                    sum.name,
+                    sum.backend,
+                    ctx.caps().shader_f16,
+                    ctx.tensor_cores()
+                );
                 let mut list = vec![("F32", DType::F32)];
                 if ctx.caps().shader_f16 {
                     list.push(("F16", DType::F16));
