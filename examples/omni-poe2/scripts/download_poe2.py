@@ -4,13 +4,13 @@
 Fetches clean, zero-webcam, public PoE2 gameplay footage from Archive.org, filters for active
 combat (HUD Life+Mana orbs visible, non-menu, active camera/spell motion), extracts:
   - Training & held-out validation clips (4 Hz, 20 frames = 5.0 s):
-      `frames_192/<split>/<clip_id>/f000..f019.png`  (192x192 full-frame RGB for FOLO-Omni)
+      `frames_<img_size>/<split>/<clip_id>/f000..f019.png`  (192x192 or 256x256 full-frame RGB for FOLO-Omni)
       `frames_640/<split>/<clip_id>/f000..f019.jpg`  (640x360 RGB for GPU entity auto-labeling)
-      `dataset_meta.json`
-  - Unseen held-out HUD demo clips (20 FPS HD 1280x720 + 4 Hz 192x192 ticks):
-      `video_demo/hd_720/<clip_id>/f000..f099.jpg`
-      `video_demo/model_192/<clip_id>/t000..t019.png`
-      `video_demo/clips_manifest.json`
+      `<meta_name>` (default `dataset_meta.json`, includes `"img_size"`)
+  - Unseen held-out HUD demo clips (20 FPS HD 1280x720 + 4 Hz `<img_size>x<img_size>` ticks):
+      `<demo_subdir>/hd_720/<clip_id>/f000..f099.jpg`
+      `<demo_subdir>/model_<img_size>/<clip_id>/t000..t019.png`
+      `<demo_subdir>/clips_manifest.json`
 
 Causal ground-truth signal extraction per clip:
   1. PoE2 HUD Globe Parser: reads bottom-left crimson Life Orb (`hp_pct`) and bottom-right
@@ -117,6 +117,118 @@ DEFAULT_SOURCES = [
         [(13800, 320)],
     ),
 ]
+
+# Expanded v3 clean 100% zero-webcam Archive.org PoE2 segments.
+# Jerma train stops at 12,620s -> 1,180s (>1,000s) temporal gap before val at 13,800s.
+V3_EXPANDED_SOURCES = [
+    (
+        "exilecon_walkthrough_train",
+        "train",
+        "act_walkthrough_combat",
+        "PoE2 Official Gameplay Walkthrough (Monk & Sorceress)",
+        "youtube-6-NcZw_Rh1Q",
+        "6-NcZw_Rh1Q.webm",
+        [(30, 500), (540, 500), (1050, 440)],
+    ),
+    (
+        "presentation_bosses_train",
+        "train",
+        "boss_showcase_combat",
+        "PoE2 Official Presentation (Perennial King & Bosses)",
+        "youtube-11fUaWvWYFQ",
+        "11fUaWvWYFQ.mkv",
+        [(300, 450), (760, 450), (1220, 450), (1680, 450), (2140, 450), (2600, 240)],
+    ),
+    (
+        "jerma_coop_train",
+        "train",
+        "act_bosses_and_packs",
+        "PoE2 Clean Co-op Bosses & Pack Clearing (No Webcam)",
+        "jerma-streams-path-of-exile-2-with-ster",
+        "MERGEDPath of Exile Part 1-1-merged-1744448396620.mp4",
+        [
+            (800, 520),
+            (1600, 520),
+            (2400, 520),
+            (3200, 520),
+            (4100, 520),
+            (5000, 520),
+            (5900, 520),
+            (6800, 520),
+            (7700, 520),
+            (8600, 520),
+            (9500, 520),
+            (10400, 520),
+            (11300, 520),
+            (12100, 520),
+        ],
+    ),
+    # ---- Temporally disjoint held-out segments (>1,000s gap on Jerma) + fully unseen video (youtube-hZMpdgHb75U) ----
+    (
+        "witch_sgf_unseen",
+        "val",
+        "witch_dungeon_boss",
+        "PoE2 Official Witch Gameplay (Unseen Held-Out)",
+        "youtube-hZMpdgHb75U",
+        "hZMpdgHb75U.mp4",
+        [(15, 480)],
+    ),
+    (
+        "exilecon_finale_unseen",
+        "val",
+        "act_boss_finale",
+        "PoE2 Walkthrough Late Boss Arena (Unseen Held-Out)",
+        "youtube-6-NcZw_Rh1Q",
+        "6-NcZw_Rh1Q.webm",
+        [(1540, 230)],
+    ),
+    (
+        "jerma_late_unseen",
+        "val",
+        "late_act_combat",
+        "PoE2 Late Act Combat & Bosses (Unseen Held-Out)",
+        "jerma-streams-path-of-exile-2-with-ster",
+        "MERGEDPath of Exile Part 1-1-merged-1744448396620.mp4",
+        [(13800, 450), (14600, 450)],
+    ),
+]
+
+
+def get_sources(v3_expanded: bool = False):
+    """Return the configured Archive.org PoE2 source list (`DEFAULT_SOURCES` or `V3_EXPANDED_SOURCES`)."""
+    return V3_EXPANDED_SOURCES if v3_expanded else DEFAULT_SOURCES
+
+
+def validate_img_size(img_size: int) -> int:
+    """Validate that `--img-size` is >= 32 and divisible by 32."""
+    if img_size < 32 or img_size % 32 != 0:
+        raise ValueError(f"invalid --img-size {img_size}: must be >= 32 and divisible by 32")
+    return img_size
+
+
+def validate_single_name(flag: str, name: str, kind: str = "name") -> str:
+    """Validate that a CLI file/directory name is a single relative normal path segment."""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ":" in name
+        or "\x00" in name
+        or Path(name).is_absolute()
+        or len(Path(name).parts) != 1
+    ):
+        raise ValueError(
+            f"invalid {flag} value {name!r}: expected a single relative {kind} without path separators"
+        )
+    return name
+
+
+def segment_cache_path(seg_dir: Path, src_id: str, seg_idx: int, start_s: int, dur_s: int, v3_expanded: bool) -> Path:
+    """Return the local cached MP4 path for a segment (namespaced for v3 so windows never collide)."""
+    if v3_expanded:
+        return seg_dir / f"{src_id}_v3_s{seg_idx}_{start_s}_{dur_s}.mp4"
+    return seg_dir / f"{src_id}_s{seg_idx}.mp4"
 
 
 def parse_poe2_hud_orbs(rgb: np.ndarray) -> tuple[float, float, bool]:
@@ -270,8 +382,17 @@ def infer_poe2_actions(
     return actions, flow_dx, flow_dy, speeds, combat_score
 
 
-def download_segment(archive_id: str, filename: str, start_s: int, dur_s: int, dst_mp4: Path, height: int = 720) -> bool:
-    if dst_mp4.exists() and dst_mp4.stat().st_size > 500_000:
+def download_segment(
+    archive_id: str,
+    filename: str,
+    start_s: int,
+    dur_s: int,
+    dst_mp4: Path,
+    height: int = 720,
+    *,
+    skip_existing: bool = True,
+) -> bool:
+    if skip_existing and dst_mp4.exists() and dst_mp4.stat().st_size > 500_000:
         return True
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://archive.org/download/{archive_id}/{urllib.parse.quote(filename)}"
@@ -397,15 +518,15 @@ def extract_clips_from_mp4(
     return accepted
 
 
-def save_dataset_clip(work_dir: Path, split: str, idx: int, cand: dict) -> dict:
+def save_dataset_clip(work_dir: Path, split: str, idx: int, cand: dict, *, img_size: int = IMG_SIZE) -> dict:
     cid = f"{split}_{idx:03d}"
-    d192 = work_dir / "frames_192" / split / cid
+    d_model = work_dir / f"frames_{img_size}" / split / cid
     d640 = work_dir / "frames_640" / split / cid
-    d192.mkdir(parents=True, exist_ok=True)
+    d_model.mkdir(parents=True, exist_ok=True)
     d640.mkdir(parents=True, exist_ok=True)
     for k, arr in enumerate(cand["frames_4hz"]):
         im = Image.fromarray(arr)
-        im.resize((IMG_SIZE, IMG_SIZE), Image.Resampling.LANCZOS).save(d192 / f"f{k:03d}.png")
+        im.resize((img_size, img_size), Image.Resampling.LANCZOS).save(d_model / f"f{k:03d}.png")
         im640 = im if im.size == (640, 360) else im.resize((640, 360), Image.Resampling.BILINEAR)
         im640.save(d640 / f"f{k:03d}.jpg", quality=91)
     return {
@@ -424,8 +545,15 @@ def save_dataset_clip(work_dir: Path, split: str, idx: int, cand: dict) -> dict:
     }
 
 
-def save_hud_demo_clips(work_dir: Path, val_cands: list[dict], max_demo: int = 7):
-    demo_dir = work_dir / "video_demo"
+def save_hud_demo_clips(
+    work_dir: Path,
+    val_cands: list[dict],
+    max_demo: int = 7,
+    *,
+    img_size: int = IMG_SIZE,
+    demo_subdir: str = "video_demo",
+):
+    demo_dir = work_dir / demo_subdir
     demo_dir.mkdir(parents=True, exist_ok=True)
     # Pick top dramatic combat clips with diversity across unseen sources
     by_src: dict[str, list[dict]] = {}
@@ -448,7 +576,7 @@ def save_hud_demo_clips(work_dir: Path, val_cands: list[dict], max_demo: int = 7
     for ci, cand in enumerate(picked):
         cid = f"clip_{ci:02d}"
         d_hd = demo_dir / "hd_720" / cid
-        d_m = demo_dir / "model_192" / cid
+        d_m = demo_dir / f"model_{img_size}" / cid
         d_hd.mkdir(parents=True, exist_ok=True)
         d_m.mkdir(parents=True, exist_ok=True)
         # Stream-slice ONLY this 5.0 s clip at 1280x720 20 FPS using ffmpeg (zero full-file RAM decode!)
@@ -496,7 +624,7 @@ def save_hud_demo_clips(work_dir: Path, val_cands: list[dict], max_demo: int = 7
             im = Image.fromarray(arr)
             im.save(d_hd / f"f{k:03d}.jpg", quality=92)
             if k % 5 == 0:
-                im.resize((IMG_SIZE, IMG_SIZE), Image.Resampling.LANCZOS).save(d_m / f"t{k // 5:03d}.png")
+                im.resize((img_size, img_size), Image.Resampling.LANCZOS).save(d_m / f"t{k // 5:03d}.png")
         manifest_clips.append({
             "clip_id": cid,
             "source_id": cand["source_id"],
@@ -509,7 +637,10 @@ def save_hud_demo_clips(work_dir: Path, val_cands: list[dict], max_demo: int = 7
             "mana_4hz": cand["mana_pct"],
             "flow_speed_4hz": cand["flow_speed"],
         })
-        print(f"  [HUD demo] {cid} ({cand['scenario']}, score={cand['score']:.2f}): 100 HD + 20 model frames", flush=True)
+        print(
+            f"  [HUD demo] {cid} ({cand['scenario']}, score={cand['score']:.2f}): 100 HD + 20 {img_size}px model frames",
+            flush=True,
+        )
 
     (demo_dir / "clips_manifest.json").write_text(
         json.dumps({"video_fps": VIDEO_FPS, "model_hz": int(TARGET_HZ), "clips": manifest_clips}, indent=2),
@@ -520,6 +651,27 @@ def save_hud_demo_clips(work_dir: Path, val_cands: list[dict], max_demo: int = 7
 def main():
     ap = argparse.ArgumentParser(description="Download and extract real Path of Exile 2 combat clips.")
     ap.add_argument("--work-dir", type=Path, default=Path("work-omni-poe2"))
+    ap.add_argument(
+        "--img-size",
+        type=int,
+        default=IMG_SIZE,
+        help=f"Square model frame resolution, >= 32 and divisible by 32 (default: {IMG_SIZE})",
+    )
+    ap.add_argument(
+        "--meta-name",
+        default="dataset_meta.json",
+        help="Output metadata filename under --work-dir (default: dataset_meta.json)",
+    )
+    ap.add_argument(
+        "--demo-subdir",
+        default="video_demo",
+        help="Output HUD demo subdirectory under --work-dir (default: video_demo)",
+    )
+    ap.add_argument(
+        "--v3-expanded",
+        action="store_true",
+        help="Use expanded clean zero-webcam v3 Archive.org PoE2 segment list (>1,000s train/val gap)",
+    )
     ap.add_argument(
         "--max-train",
         "--train-clips",
@@ -538,7 +690,18 @@ def main():
     )
     ap.add_argument("--demo-clips", type=int, default=7, help="Unseen 1280x720 HUD video clips (default: 7)")
     ap.add_argument("--keep-segments", action="store_true", help="Keep downloaded raw MP4 segments")
+    ap.add_argument(
+        "--skip-existing-segments",
+        action="store_true",
+        help="Reuse existing segments in _segments/ without re-downloading (pair with --keep-segments)",
+    )
     args = ap.parse_args()
+    try:
+        img_size = validate_img_size(args.img_size)
+        meta_name = validate_single_name("--meta-name", args.meta_name, "file name")
+        demo_subdir = validate_single_name("--demo-subdir", args.demo_subdir, "directory name")
+    except ValueError as exc:
+        ap.error(str(exc))
 
     t0 = time.time()
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -547,16 +710,22 @@ def main():
 
     import concurrent.futures
 
+    sources = get_sources(args.v3_expanded)
     tasks = []
-    for src_id, split, scenario, title, arch_id, fname, segs in DEFAULT_SOURCES:
+    for src_id, split, scenario, title, arch_id, fname, segs in sources:
         for si, (ss, dur) in enumerate(segs):
-            mp4 = seg_dir / f"{src_id}_s{si}.mp4"
+            mp4 = segment_cache_path(seg_dir, src_id, si, ss, dur, args.v3_expanded)
             tasks.append((src_id, split, scenario, title, arch_id, fname, si, ss, dur, mp4))
+
+    skip_existing = bool(args.skip_existing_segments)
 
     def fetch_one(item):
         src_id, split, scenario, title, arch_id, fname, si, ss, dur, mp4 = item
+        if skip_existing and mp4.exists() and mp4.stat().st_size > 500_000:
+            print(f"Skipping existing segment {mp4.name} ({arch_id} @ {ss}s +{dur}s)...", flush=True)
+            return item, True
         print(f"Fetching {src_id} seg {si} ({arch_id} @ {ss}s +{dur}s)...", flush=True)
-        ok = download_segment(arch_id, fname, ss, dur, mp4, height=720)
+        ok = download_segment(arch_id, fname, ss, dur, mp4, height=720, skip_existing=skip_existing)
         return item, ok
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
@@ -582,12 +751,22 @@ def main():
     if not sel_train or not sel_val:
         raise SystemExit(f"Empty split extracted! train={len(sel_train)} val={len(sel_val)}")
 
-    print(f"\nWriting {len(sel_train)} train + {len(sel_val)} val clips...", flush=True)
-    train_meta = [save_dataset_clip(args.work_dir, "train", i, c) for i, c in enumerate(sel_train)]
-    val_meta = [save_dataset_clip(args.work_dir, "val", i, c) for i, c in enumerate(sel_val)]
+    print(
+        f"\nWriting {len(sel_train)} train + {len(sel_val)} val clips ({img_size}x{img_size} -> frames_{img_size}/)...",
+        flush=True,
+    )
+    train_meta = [save_dataset_clip(args.work_dir, "train", i, c, img_size=img_size) for i, c in enumerate(sel_train)]
+    val_meta = [save_dataset_clip(args.work_dir, "val", i, c, img_size=img_size) for i, c in enumerate(sel_val)]
 
-    # Save 6-8 dramatic unseen HD HUD demo clips BEFORE cleaning up raw segments
-    save_hud_demo_clips(args.work_dir, val_cands, max_demo=args.demo_clips)
+    # Save dramatic unseen HD HUD demo clips BEFORE cleaning up raw segments
+    if args.demo_clips > 0:
+        save_hud_demo_clips(
+            args.work_dir,
+            val_cands,
+            max_demo=args.demo_clips,
+            img_size=img_size,
+            demo_subdir=demo_subdir,
+        )
 
     if not args.keep_segments:
         for p in seg_dir.glob("*.mp4"):
@@ -602,15 +781,17 @@ def main():
     meta_out = {
         "hz": TARGET_HZ,
         "num_frames_per_clip": NUM_FRAMES,
+        "img_size": img_size,
         "action_names": ACTION_NAMES,
         "class_names": CLASS_NAMES,
         "train": train_meta,
         "val": val_meta,
     }
-    meta_path = args.work_dir / "dataset_meta.json"
+    meta_path = args.work_dir / meta_name
     meta_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
     print(
         f"\nDone in {time.time() - t0:.1f}s -> {meta_path}\n"
+        f"  resolution={img_size}x{img_size}, v3_expanded={args.v3_expanded}, demo_subdir={demo_subdir}\n"
         f"  train={len(train_meta)} clips ({len(train_meta)*NUM_FRAMES} frames), "
         f"val={len(val_meta)} clips ({len(val_meta)*NUM_FRAMES} frames)\n"
         f"  action histogram: {dict(zip(ACTION_NAMES, act_hist))}"

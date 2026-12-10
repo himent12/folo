@@ -22,6 +22,14 @@ Wave-3 upgrades (enabled by default; disable individually via `--no-*` for ablat
   - `--temporal-smooth`: 3-frame IoU-matched (`>= 0.35`) coordinate smoothing `(0.20, 0.60, 0.20)`
     for classes `{1, 2, 3}` plus single-frame dropout bridging for classes `{1, 2}` (`score >= 0.50`).
   - `--out-labels-subdir`: writes outputs cleanly to `<work-dir>/<subdir>` (default: `labels`).
+  - `--meta-name`: metadata filename under `--work-dir` (default: `dataset_meta.json`).
+
+v3 High-Precision Preset (`--v3`, or toggle flags individually):
+  - Defaults to `IDEA-Research/grounding-dino-base` + `--img-short-edge 640` (unless overridden).
+  - `--split-prompts`: runs two focused GroundingDINO passes per batch (entities vs effects/loot).
+  - `--temporal-persist`: prunes uncorroborated `comp_diff` enemy blobs and single-frame low/mid
+    confidence `enemy`/`projectile` flicker.
+  - Automatic `torch.bfloat16` autocast on Ampere/Hopper GPUs with FP16 fallback on T4.
 
 Requirements (Colab GPU):
     pip install transformers torch opencv-python-headless pillow numpy
@@ -48,17 +56,31 @@ GDINO_PROMPT = (
     "knight warrior"
 )
 
+# Focused v3 split prompts so GroundingDINO's BERT token budget doesn't dilute enemy detection.
+GDINO_PROMPT_ENTITIES = (
+    "monster . demon . boss creature . enemy . skeleton . spider . zombie . warrior hero"
+)
+GDINO_PROMPT_EFFECTS = (
+    "fire explosion . glowing spell . red beam . lightning ring . "
+    "fireball . glowing orb . arrow projectile . floating text label"
+)
+
+V2_DEFAULT_MODEL = "IDEA-Research/grounding-dino-tiny"
+V3_DEFAULT_MODEL = "IDEA-Research/grounding-dino-base"
+V2_DEFAULT_SHORT_EDGE = 384
+V3_DEFAULT_SHORT_EDGE = 640
+
 PROMPT_KEYWORDS = [
     (4, ("text", "label", "tag", "treasure", "chest")),
     (3, ("orb", "fireball", "arrow", "bolt", "sphere", "projectile")),
-    (2, ("fire", "explosion", "laser", "magic", "lightning", "lava", "blast", "beam", "ring")),
+    (2, ("fire", "explosion", "laser", "magic", "spell", "lightning", "lava", "blast", "beam", "ring")),
     (0, ("knight", "warrior", "mage", "character", "hero", "person")),
-    (1, ("monster", "boss", "creature", "demon", "enemy", "skeleton", "tentacle", "beast", "golem", "zombie")),
+    (1, ("monster", "boss", "creature", "demon", "enemy", "skeleton", "spider", "tentacle", "beast", "golem", "zombie")),
 ]
 
 
 def validate_subdir_name(flag: str, name: str) -> str:
-    """Validate that a subdirectory CLI flag is a single relative normal path segment."""
+    """Validate that a subdirectory/filename CLI flag is a single relative normal path segment."""
     if (
         not name
         or name in (".", "..")
@@ -70,17 +92,28 @@ def validate_subdir_name(flag: str, name: str) -> str:
         or len(Path(name).parts) != 1
     ):
         raise ValueError(
-            f"invalid {flag} value {name!r}: expected a single relative directory name without path separators"
+            f"invalid {flag} value {name!r}: expected a single relative name without path separators"
         )
     return name
 
 
-def label_to_class_id(phrase: str) -> int:
+def label_to_class_id(phrase: str, default_class_id: int = 1) -> int:
     low = phrase.lower().strip()
     for cid, kws in PROMPT_KEYWORDS:
         if any(k in low for k in kws):
             return cid
-    return 1
+    return default_class_id
+
+
+def select_cuda_autocast_dtype(torch_mod, device: str):
+    """Select `torch.bfloat16` on Ampere/Hopper CUDA GPUs when supported, else `torch.float16` on CUDA."""
+    if "cuda" not in device:
+        return None
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    is_bf16 = getattr(cuda_mod, "is_bf16_supported", None) if cuda_mod is not None else None
+    if callable(is_bf16) and is_bf16():
+        return torch_mod.bfloat16
+    return torch_mod.float16
 
 
 def enhance_clahe_rgb(rgb: np.ndarray) -> np.ndarray:
@@ -299,7 +332,15 @@ def detect_compensated_motion_entities(
             patch_v = float(np.mean(V[y : y + bh, x : x + bw]))
             if patch_s > 135.0 and patch_v > 175.0:
                 continue
-            enemies.append({"class_id": 1, "cx": cx, "cy": cy, "w": nw, "h": nh, "score": 0.44})
+            enemies.append({
+                "class_id": 1,
+                "cx": cx,
+                "cy": cy,
+                "w": nw,
+                "h": nh,
+                "score": 0.44,
+                "_source": "comp_diff",
+            })
 
     return enemies, projectiles
 
@@ -356,6 +397,68 @@ def _best_iou_match(box: dict, candidates: list[dict], iou_thresh: float = 0.35,
             best_iou = iou
             best = c
     return best
+
+
+def temporal_persist_clip_boxes(clip_boxes: list[list[dict]]) -> tuple[list[list[dict]], int]:
+    """Prune single-frame flicker and uncorroborated `comp_diff` enemy blobs across a clip.
+
+    1. Raw `comp_diff` enemy blobs (`score=0.44`, `_source == "comp_diff"`) are kept ONLY if
+       corroborated by an overlapping HP bar (`_hp_anchored`) OR a GroundingDINO box (`_gdino_corroborated`,
+       IoU >= 0.15) OR temporally matched (`IoU >= 0.25`) in `t-1` or `t+1`.
+    2. Low/medium confidence `enemy` (`score < 0.48`) and `projectile` (`score < 0.48`) boxes
+       without an HP-bar anchor must have an IoU match (`>= 0.22`) in `t-1` or `t+1` to survive.
+    """
+    n = len(clip_boxes)
+    if n == 0:
+        return clip_boxes, 0
+
+    dropped = 0
+    # Pass 1: filter raw comp_diff enemy blobs against corroboration or neighbor match (>= 0.25).
+    stage1: list[list[dict]] = []
+    for t in range(n):
+        prev_f = clip_boxes[t - 1] if t > 0 else []
+        next_f = clip_boxes[t + 1] if t + 1 < n else []
+        kept_t: list[dict] = []
+        for b in clip_boxes[t]:
+            if b.get("_source") == "comp_diff" and b["class_id"] == 1:
+                corroborated = bool(b.get("_hp_anchored", False)) or bool(b.get("_gdino_corroborated", False))
+                matched = (
+                    (bool(prev_f) and _best_iou_match(b, prev_f, iou_thresh=0.25) is not None)
+                    or (bool(next_f) and _best_iou_match(b, next_f, iou_thresh=0.25) is not None)
+                )
+                if not (corroborated or matched):
+                    dropped += 1
+                    continue
+            kept_t.append(dict(b))
+        stage1.append(kept_t)
+
+    if n < 2:
+        return stage1, dropped
+
+    # Pass 2: require temporal match (>= 0.22) for non-HP-anchored low/mid-confidence enemy & projectile boxes.
+    out: list[list[dict]] = []
+    for t in range(n):
+        prev_f = stage1[t - 1] if t > 0 else []
+        next_f = stage1[t + 1] if t + 1 < n else []
+        kept_t = []
+        for b in stage1[t]:
+            cid = b["class_id"]
+            if (
+                cid in (1, 3)
+                and b.get("score", 1.0) < 0.48
+                and not b.get("_hp_anchored", False)
+                and not (b.get("_source") == "comp_diff" and b.get("_gdino_corroborated", False))
+            ):
+                matched = (
+                    (bool(prev_f) and _best_iou_match(b, prev_f, iou_thresh=0.22) is not None)
+                    or (bool(next_f) and _best_iou_match(b, next_f, iou_thresh=0.22) is not None)
+                )
+                if not matched:
+                    dropped += 1
+                    continue
+            kept_t.append(b)
+        out.append(kept_t)
+    return out, dropped
 
 
 def temporal_smooth_clip_boxes(clip_boxes: list[list[dict]]) -> tuple[list[list[dict]], int]:
@@ -481,6 +584,7 @@ class GroundingDinoDetector:
         box_thresh: float,
         text_thresh: float,
         img_short_edge: int = 384,
+        split_prompts: bool = False,
     ):
         import torch
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
@@ -489,6 +593,7 @@ class GroundingDinoDetector:
         self.device = f"cuda:{device}" if device.isdigit() else device
         self.box_thresh = box_thresh
         self.text_thresh = text_thresh
+        self.split_prompts = split_prompts
         self.processor = AutoProcessor.from_pretrained(model_id)
         # Keep inference near native 640x360 frame size rather than upscaling 2x to 800x1333,
         # cutting VRAM by ~4x (fits easily on 15 GB T4 GPUs) and running ~3-4x faster.
@@ -499,17 +604,25 @@ class GroundingDinoDetector:
             }
         self.model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id).to(self.device)
         self.model.eval()
-        self.use_fp16 = "cuda" in self.device
+        self.amp_dtype = select_cuda_autocast_dtype(torch, self.device)
+        self.use_fp16 = self.amp_dtype == torch.float16
 
-    def predict_batch(self, pil_images: list[Image.Image], batch_size: int = 8) -> list[list[dict]]:
+    def _predict_prompt_batch(
+        self,
+        pil_images: list[Image.Image],
+        prompt: str,
+        batch_size: int = 8,
+        *,
+        default_class_id: int = 1,
+    ) -> list[list[dict]]:
         all_out = []
         for i in range(0, len(pil_images), batch_size):
             chunk = pil_images[i : i + batch_size]
-            texts = [GDINO_PROMPT] * len(chunk)
+            texts = [prompt] * len(chunk)
             inputs = self.processor(images=chunk, text=texts, return_tensors="pt").to(self.device)
             with self.torch.inference_mode():
-                if self.use_fp16:
-                    with self.torch.amp.autocast("cuda", dtype=self.torch.float16):
+                if self.amp_dtype is not None:
+                    with self.torch.amp.autocast("cuda", dtype=self.amp_dtype):
                         outputs = self.model(**inputs)
                 else:
                     outputs = self.model(**inputs)
@@ -532,7 +645,7 @@ class GroundingDinoDetector:
                     cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
                     if bw < 0.02 or bh < 0.02 or in_hud_mask(cx, cy):
                         continue
-                    cid = label_to_class_id(str(lbl))
+                    cid = label_to_class_id(str(lbl), default_class_id=default_class_id)
                     if cid == 1 and (bw * bh > 0.18 or bw > 0.36 or bh > 0.42):
                         continue  # Drop giant background terrain / ruin false positives
                     if bw * bh > 0.28:
@@ -544,10 +657,29 @@ class GroundingDinoDetector:
                         "w": bw,
                         "h": bh,
                         "score": float(sc),
+                        "_source": "gdino",
                     })
                 all_out.append(boxes_out)
             del inputs, outputs
         return all_out
+
+    def predict_batch(
+        self,
+        pil_images: list[Image.Image],
+        batch_size: int = 8,
+        *,
+        split_prompts: bool | None = None,
+    ) -> list[list[dict]]:
+        use_split = self.split_prompts if split_prompts is None else split_prompts
+        if not use_split:
+            return self._predict_prompt_batch(pil_images, GDINO_PROMPT, batch_size=batch_size, default_class_id=1)
+        ent_out = self._predict_prompt_batch(
+            pil_images, GDINO_PROMPT_ENTITIES, batch_size=batch_size, default_class_id=1
+        )
+        fx_out = self._predict_prompt_batch(
+            pil_images, GDINO_PROMPT_EFFECTS, batch_size=batch_size, default_class_id=2
+        )
+        return [a + b for a, b in zip(ent_out, fx_out)]
 
 
 def label_clip_frames(
@@ -557,6 +689,7 @@ def label_clip_frames(
     *,
     use_clahe: bool = True,
     filter_static_ruins: bool = True,
+    temporal_persist: bool = False,
     temporal_smooth: bool = True,
 ) -> tuple[list[list[dict]], int, int]:
     raw_rgbs = [np.array(Image.open(p).convert("RGB")) for p in frame_paths]
@@ -573,31 +706,40 @@ def label_clip_frames(
     for rgb, vlm_boxes in zip(raw_rgbs, vlm_batches):
         hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
         cur_gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        hp_bar_enemies = detect_enemy_hp_bars(rgb)
+        hp_bar_enemies = [{**hb, "_source": "hp_bar", "_hp_anchored": True} for hb in detect_enemy_hp_bars(rgb)]
         comp_diff, resp, aligned = compute_compensated_diff(prev_gray, cur_gray)
 
         cands = []
+        gdino_enemies = []
         player_cand = None
         for b in vlm_boxes:
-            cid = b["class_id"]
-            dist_hero = math.hypot(b["cx"] - 0.50, b["cy"] - 0.46)
+            b_tag = {**b, "_source": b.get("_source", "gdino")}
+            cid = b_tag["class_id"]
+            dist_hero = math.hypot(b_tag["cx"] - 0.50, b_tag["cy"] - 0.46)
             if cid == 0:
-                if dist_hero <= 0.13 and b["w"] <= 0.18 and b["h"] <= 0.28:
-                    if player_cand is None or b["score"] > player_cand["score"]:
-                        player_cand = b
+                if dist_hero <= 0.13 and b_tag["w"] <= 0.18 and b_tag["h"] <= 0.28:
+                    if player_cand is None or b_tag["score"] > player_cand["score"]:
+                        player_cand = b_tag
                 else:
-                    enemy_b = {**b, "class_id": 1, "score": b["score"] * 0.92}
+                    enemy_b = {**b_tag, "class_id": 1, "score": b_tag["score"] * 0.92}
                     if filter_static_ruins and is_static_ruin_enemy_fp(enemy_b, hp_bar_enemies, comp_diff, resp, aligned):
                         dropped_ruins += 1
                         continue
+                    if any(box_iou(enemy_b, hb) >= 0.15 for hb in hp_bar_enemies):
+                        enemy_b["_hp_anchored"] = True
+                    gdino_enemies.append(enemy_b)
                     cands.append(enemy_b)
             else:
-                if cid == 1 and dist_hero < 0.055 and b["w"] * b["h"] < 0.03:
+                if cid == 1 and dist_hero < 0.055 and b_tag["w"] * b_tag["h"] < 0.03:
                     continue
-                if cid == 1 and filter_static_ruins and is_static_ruin_enemy_fp(b, hp_bar_enemies, comp_diff, resp, aligned):
+                if cid == 1 and filter_static_ruins and is_static_ruin_enemy_fp(b_tag, hp_bar_enemies, comp_diff, resp, aligned):
                     dropped_ruins += 1
                     continue
-                cands.append(b)
+                if cid == 1:
+                    if any(box_iou(b_tag, hb) >= 0.15 for hb in hp_bar_enemies):
+                        b_tag["_hp_anchored"] = True
+                    gdino_enemies.append(b_tag)
+                cands.append(b_tag)
 
         if player_cand is not None:
             cands.append(player_cand)
@@ -607,12 +749,22 @@ def label_clip_frames(
         cands.extend(hp_bar_enemies)
         cands.extend(detect_aoe_hazards(hsv))
         mob_mot, proj_mot = detect_compensated_motion_entities(comp_diff, resp, hsv)
-        cands.extend(mob_mot)
+        for mb in mob_mot:
+            mb_tag = {
+                **mb,
+                "_source": "comp_diff",
+                "_hp_anchored": any(box_iou(mb, hb) >= 0.15 for hb in hp_bar_enemies),
+                "_gdino_corroborated": any(box_iou(mb, gb) >= 0.15 for gb in gdino_enemies),
+            }
+            cands.append(mb_tag)
         cands.extend(proj_mot)
         cands.extend(detect_loot_plates(rgb))
 
         raw_clip_boxes.append(nms_per_class(cands))
         prev_gray = cur_gray
+
+    if temporal_persist:
+        raw_clip_boxes, _ = temporal_persist_clip_boxes(raw_clip_boxes)
 
     bridged_boxes = 0
     if temporal_smooth and len(raw_clip_boxes) >= 2:
@@ -642,14 +794,37 @@ def render_contact_sheet(samples: list[tuple[Path, list[dict], str]], out_path: 
     grid.save(out_path, quality=92)
 
 
-def main():
+def resolve_labeler_config(args) -> dict:
+    """Resolve v2 defaults vs `--v3` high-precision preset while honoring explicit flag overrides."""
+    v3 = bool(args.v3)
+    model = args.model if args.model is not None else (V3_DEFAULT_MODEL if v3 else V2_DEFAULT_MODEL)
+    img_short_edge = (
+        int(args.img_short_edge)
+        if args.img_short_edge is not None
+        else (V3_DEFAULT_SHORT_EDGE if v3 else V2_DEFAULT_SHORT_EDGE)
+    )
+    if img_short_edge <= 0:
+        raise ValueError(f"invalid --img-short-edge {img_short_edge}: must be > 0")
+    split_prompts = bool(v3) if args.split_prompts is None else bool(args.split_prompts)
+    temporal_persist = bool(v3) if args.temporal_persist is None else bool(args.temporal_persist)
+    return {
+        "model": model,
+        "img_short_edge": img_short_edge,
+        "split_prompts": split_prompts,
+        "temporal_persist": temporal_persist,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="GPU GroundingDINO + PoE2 domain-fused entity auto-labeler.")
     ap.add_argument("--work-dir", type=Path, default=Path("work-omni-poe2"))
+    ap.add_argument("--meta-name", default="dataset_meta.json", help="Metadata filename under --work-dir (default: dataset_meta.json)")
     ap.add_argument("--out-labels-subdir", default="labels", help="Output labels subdir under --work-dir (default: labels)")
-    ap.add_argument("--model", default="IDEA-Research/grounding-dino-tiny")
+    ap.add_argument("--v3", action="store_true", help="Enable v3 preset (grounding-dino-base, 640px, --split-prompts, --temporal-persist)")
+    ap.add_argument("--model", default=None, help=f"GroundingDINO model ID (default: {V2_DEFAULT_MODEL}, or {V3_DEFAULT_MODEL} with --v3)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--batch-size", type=int, default=4)
-    ap.add_argument("--img-short-edge", type=int, default=384)
+    ap.add_argument("--img-short-edge", type=int, default=None, help=f"Detector short-edge size (default: {V2_DEFAULT_SHORT_EDGE}, or {V3_DEFAULT_SHORT_EDGE} with --v3)")
     ap.add_argument("--box-thresh", type=float, default=0.22)
     ap.add_argument("--text-thresh", type=float, default=0.18)
     ap.add_argument(
@@ -665,32 +840,58 @@ def main():
         help="Drop low-confidence static GroundingDINO enemy false positives via compensated motion (default: on)",
     )
     ap.add_argument(
+        "--split-prompts",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run two focused GroundingDINO passes per batch: entities vs hazards/projectiles/loot (default: off, on with --v3)",
+    )
+    ap.add_argument(
+        "--temporal-persist",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Prune uncorroborated comp_diff enemy blobs and single-frame low/mid-confidence enemy/projectile flicker (default: off, on with --v3)",
+    )
+    ap.add_argument(
         "--temporal-smooth",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="3-frame IoU-matched box smoothing (classes 1/2/3) & dropout bridging (classes 1/2) (default: on)",
     )
+    return ap
+
+
+def main():
+    ap = build_arg_parser()
     args = ap.parse_args()
     try:
         out_labels_subdir = validate_subdir_name("--out-labels-subdir", args.out_labels_subdir)
+        meta_name = validate_subdir_name("--meta-name", args.meta_name)
+        cfg = resolve_labeler_config(args)
     except ValueError as exc:
         ap.error(str(exc))
 
     t0 = time.time()
-    meta = json.loads((args.work_dir / "dataset_meta.json").read_text(encoding="utf-8"))
+    meta = json.loads((args.work_dir / meta_name).read_text(encoding="utf-8"))
     labels_dir = args.work_dir / out_labels_subdir
     labels_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"Loading GroundingDINO `{args.model}` on {args.device} "
-        f"(batch={args.batch_size}, short_edge={args.img_short_edge}, "
+        f"Loading GroundingDINO `{cfg['model']}` on {args.device} "
+        f"(v3={args.v3}, meta={meta_name}, batch={args.batch_size}, short_edge={cfg['img_short_edge']}, "
+        f"split_prompts={cfg['split_prompts']}, temporal_persist={cfg['temporal_persist']}, "
         f"clahe={args.clahe}, filter_static_ruins={args.filter_static_ruins}, "
         f"temporal_smooth={args.temporal_smooth}, out={labels_dir})...",
         flush=True,
     )
     detector = GroundingDinoDetector(
-        args.model, args.device, args.box_thresh, args.text_thresh, img_short_edge=args.img_short_edge
+        cfg["model"],
+        args.device,
+        args.box_thresh,
+        args.text_thresh,
+        img_short_edge=cfg["img_short_edge"],
+        split_prompts=cfg["split_prompts"],
     )
+    print(f"  autocast dtype: {detector.amp_dtype}", flush=True)
 
     preview_samples = []
     for split in ("train", "val"):
@@ -711,6 +912,7 @@ def main():
                 args.batch_size,
                 use_clahe=args.clahe,
                 filter_static_ruins=args.filter_static_ruins,
+                temporal_persist=cfg["temporal_persist"],
                 temporal_smooth=args.temporal_smooth,
             )
             total_dropped_ruins += dropped_r

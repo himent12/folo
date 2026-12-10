@@ -13,6 +13,7 @@ use folo_data::world::{
     WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage, encode_frame,
 };
 use folo_data::{Image, Rng, mix_seed};
+use serde::Deserialize;
 
 use crate::sim::{Poe2BossArenaEnv, mixed_training_action};
 use crate::{
@@ -20,6 +21,75 @@ use crate::{
     action_space, has_flag, parse_arg, parse_arg_str, tactical_threat_risk, validate_known_flags,
     validate_subdir_name, work_dir_from_args,
 };
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+struct RealDatasetMetaWrapper {
+    #[serde(default)]
+    img_size: Option<u32>,
+    #[serde(flatten)]
+    meta: DatasetMetaJson,
+}
+
+pub(crate) fn validate_img_size(flag: &str, img_size: u32) -> Result<u32, Box<dyn std::error::Error>> {
+    if img_size < 32 || !img_size.is_multiple_of(32) {
+        return Err(format!("{flag} must be >= 32 and divisible by 32 (got {img_size})").into());
+    }
+    Ok(img_size)
+}
+
+pub(crate) fn validate_meta_name(flag: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+    {
+        return Err(format!(
+            "invalid `{flag}` value `{name}`: expected a single relative file name without path separators or drive prefixes"
+        )
+        .into());
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name.to_string()),
+        _ => Err(format!(
+            "invalid `{flag}` value `{name}`: expected a single normal file name (no `.`, `..`, or absolute paths)"
+        )
+        .into()),
+    }
+}
+
+fn parse_opt_u32(args: &[String], flag: &str) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+    match parse_arg_str(args, flag)? {
+        Some(raw) => {
+            Ok(Some(raw.parse::<u32>().map_err(|e| format!("invalid value `{raw}` for `{flag}`: {e}"))?))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn parse_real_dataset_meta(
+    raw: &str,
+) -> Result<(DatasetMetaJson, Option<u32>), Box<dyn std::error::Error>> {
+    let wrapped: RealDatasetMetaWrapper = serde_json::from_str(raw)?;
+    Ok((wrapped.meta, wrapped.img_size))
+}
+
+pub(crate) fn resolve_real_img_size(
+    cli_img_size: Option<u32>,
+    meta_img_size: Option<u32>,
+) -> Result<u32, Box<dyn std::error::Error>> {
+    match cli_img_size {
+        Some(sz) => validate_img_size("--img-size", sz),
+        None => match meta_img_size {
+            Some(sz) => validate_img_size("dataset meta `img_size`", sz),
+            None => Ok(IMG_SIZE),
+        },
+    }
+}
 
 fn load_rgb_image(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
     let rgb = image::open(path)?.to_rgb8();
@@ -109,9 +179,7 @@ fn validate_sim_pack_args(
     if sim_steps == 0 {
         return Err("--sim-steps must be >= 1".into());
     }
-    if sim_size < 32 || !sim_size.is_multiple_of(32) {
-        return Err(format!("--sim-size must be >= 32 and divisible by 32 (got {sim_size})").into());
-    }
+    validate_img_size("--sim-size", sim_size)?;
     if !eps_random.is_finite() || !(0.0..=1.0).contains(&eps_random) {
         return Err(format!("--sim-eps-random must be finite and in [0.0, 1.0] (got {eps_random})").into());
     }
@@ -122,10 +190,13 @@ fn validate_real_clips(
     split_name: &str,
     clips: &[ClipMeta],
     root: &Path,
+    img_size: u32,
+    meta_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if clips.is_empty() {
-        return Err(format!("split `{split_name}` contains zero clips in dataset_meta.json").into());
+        return Err(format!("split `{split_name}` contains zero clips in {meta_name}").into());
     }
+    let frames_root = root.join(format!("frames_{img_size}"));
     for clip in clips {
         if clip.num_frames < 2 {
             return Err(
@@ -166,16 +237,16 @@ fn validate_real_clips(
                 .into());
             }
         }
-        let dir_192 = root.join("frames_192").join(&clip.split).join(&clip.clip_id);
+        let clip_dir = frames_root.join(&clip.split).join(&clip.clip_id);
         for f in 0..clip.num_frames {
-            let p = dir_192.join(format!("f{f:03}.png"));
+            let p = clip_dir.join(format!("f{f:03}.png"));
             if !p.exists() {
-                return Err(format!("missing 192px frame `{}`", p.display()).into());
+                return Err(format!("missing {img_size}px frame `{}`", p.display()).into());
             }
             let (w, h) = image::image_dimensions(&p)?;
-            if w != IMG_SIZE || h != IMG_SIZE {
+            if w != img_size || h != img_size {
                 return Err(format!(
-                    "frame `{}` has resolution {w}x{h} (expected {IMG_SIZE}x{IMG_SIZE})",
+                    "frame `{}` has resolution {w}x{h} (expected {img_size}x{img_size})",
                     p.display()
                 )
                 .into());
@@ -268,6 +339,7 @@ fn pack_real_split(
     boxes_sidecar: &WorldBoxSidecar,
     root: &Path,
     staging: &Path,
+    img_size: u32,
     splits: &mut WorldSplits,
 ) -> Result<PackSplitStats, Box<dyn std::error::Error>> {
     validate_boxes_sidecar(split_name, boxes_sidecar)?;
@@ -286,8 +358,8 @@ fn pack_real_split(
         continuous_actions: false,
         codec: FrameCodec::RawRgb24,
         action_dim: NUM_ACTIONS as u32,
-        width: IMG_SIZE,
-        height: IMG_SIZE,
+        width: img_size,
+        height: img_size,
         fps: FPS as f32,
         episode_count: 0,
         index_offset: 64,
@@ -300,9 +372,10 @@ fn pack_real_split(
     let mut total_frames = 0usize;
     let mut reward_sum = 0.0f64;
     let mut terminals = 0usize;
+    let frames_root = root.join(format!("frames_{img_size}"));
 
     for (ci, clip) in clips.iter().enumerate() {
-        let dir_192 = root.join("frames_192").join(&clip.split).join(&clip.clip_id);
+        let clip_dir = frames_root.join(&clip.split).join(&clip.clip_id);
         let n = clip.num_frames;
         let ep_boxes_src = boxes_sidecar
             .episodes
@@ -323,11 +396,11 @@ fn pack_real_split(
         let mut ep_enemies = Vec::with_capacity(n);
 
         for f in 0..n {
-            let frame_path = dir_192.join(format!("f{f:03}.png"));
+            let frame_path = clip_dir.join(format!("f{f:03}.png"));
             let img = load_rgb_image(&frame_path)?;
-            if img.width != IMG_SIZE || img.height != IMG_SIZE {
+            if img.width != img_size || img.height != img_size {
                 return Err(format!(
-                    "frame `{}` has resolution {}x{} (expected {IMG_SIZE}x{IMG_SIZE})",
+                    "frame `{}` has resolution {}x{} (expected {img_size}x{img_size})",
                     frame_path.display(),
                     img.width,
                     img.height
@@ -401,8 +474,8 @@ fn pack_real_split(
 
         writer.write_episode(&EpisodeWrite {
             id: &clip.clip_id,
-            width: IMG_SIZE,
-            height: IMG_SIZE,
+            width: img_size,
+            height: img_size,
             frames: &encoded_frames,
             actions_discrete: &actions_discrete,
             actions_continuous: &[],
@@ -582,6 +655,8 @@ const PACK_VALUE_FLAGS: &[&str] = &[
     "--work-dir",
     "--dataset-subdir",
     "--boxes-dir",
+    "--img-size",
+    "--meta-name",
     "--sim-train-eps",
     "--sim-val-eps",
     "--sim-steps",
@@ -606,6 +681,15 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         &parse_arg_str(args, "--dataset-subdir")?
             .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() }),
     )?;
+    let cli_img_size = match parse_opt_u32(args, "--img-size")? {
+        Some(sz) => Some(validate_img_size("--img-size", sz)?),
+        None => None,
+    };
+    let meta_name = validate_meta_name(
+        "--meta-name",
+        &parse_arg_str(args, "--meta-name")?.unwrap_or_else(|| "dataset_meta.json".to_string()),
+    )?;
+
     fs::create_dir_all(&root)?;
     let ds_root = root.join(&dataset_subdir);
     let staging = root.join(format!("{dataset_subdir}.staging"));
@@ -688,9 +772,14 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Real PoE2 footage packing path.
-    let meta: DatasetMetaJson = serde_json::from_str(&fs::read_to_string(root.join("dataset_meta.json"))?)?;
-    validate_real_clips("train", &meta.train, &root)?;
-    validate_real_clips("val", &meta.val, &root)?;
+    let meta_path = root.join(&meta_name);
+    let raw_meta = fs::read_to_string(&meta_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", meta_path.display()))?;
+    let (meta, meta_img_size) = parse_real_dataset_meta(&raw_meta)
+        .map_err(|e| format!("failed to parse `{}`: {e}", meta_path.display()))?;
+    let img_size = resolve_real_img_size(cli_img_size, meta_img_size)?;
+    validate_real_clips("train", &meta.train, &root, img_size, &meta_name)?;
+    validate_real_clips("val", &meta.val, &root, img_size, &meta_name)?;
     let boxes_dir =
         parse_arg_str(args, "--boxes-dir")?.map(PathBuf::from).unwrap_or_else(|| root.join("labels"));
     let tr_boxes = load_world_boxes(&boxes_dir, "train")?.ok_or_else(|| {
@@ -714,25 +803,25 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&staging)?;
 
     println!(
-        "=== Stage 1 (Real PoE2): Packing {} train + {} val clips ({}x{} @ {} Hz) with boxes from {} ===",
+        "=== Stage 1 (Real PoE2): Packing {} train + {} val clips ({}x{} @ {} Hz, meta={meta_name}) with boxes from {} ===",
         meta.train.len(),
         meta.val.len(),
-        IMG_SIZE,
-        IMG_SIZE,
+        img_size,
+        img_size,
         FPS,
         boxes_dir.display()
     );
     let res = (|| -> Result<(PackSplitStats, PackSplitStats), Box<dyn std::error::Error>> {
         let mut splits = WorldSplits::default();
-        let tr = pack_real_split("train", &meta.train, &tr_boxes, &root, &staging, &mut splits)?;
-        let va = pack_real_split("val", &meta.val, &va_boxes, &root, &staging, &mut splits)?;
+        let tr = pack_real_split("train", &meta.train, &tr_boxes, &root, &staging, img_size, &mut splits)?;
+        let va = pack_real_split("val", &meta.val, &va_boxes, &root, &staging, img_size, &mut splits)?;
         let manifest = WorldManifest {
             format_version: WORLD_FORMAT_VERSION,
             storage: WorldStorage::Packed,
             codec: FrameCodec::RawRgb24,
             fps: FPS as f32,
-            resolution: [IMG_SIZE, IMG_SIZE],
-            environment: Some("poe2_real_gameplay_4hz_192".to_string()),
+            resolution: [img_size, img_size],
+            environment: Some(format!("poe2_real_gameplay_4hz_{img_size}")),
             seed: Some(2026),
             action_space: action_space(),
             has_rewards: true,
@@ -753,6 +842,12 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             return Err(e);
         }
     };
+    if meta_name != "dataset_meta.json" && dataset_subdir != "dataset" {
+        let eval_meta_path = root.join(format!("{dataset_subdir}_meta.json"));
+        if eval_meta_path != meta_path {
+            fs::write(&eval_meta_path, &raw_meta)?;
+        }
+    }
     print_pack_summary(&ds_root, &tr, &va, t0.elapsed().as_secs_f64());
     Ok(())
 }
@@ -783,174 +878,4 @@ fn print_pack_summary(ds_root: &Path, tr: &PackSplitStats, va: &PackSplitStats, 
         va.terminals
     );
     println!("         actions={:?}", va.act_counts);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use folo_data::world::FepShard;
-    use image::{ImageBuffer, Rgb};
-
-    fn write_rgb_png(path: &Path, w: u32, h: u32) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let buf: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(w, h, Rgb([32, 48, 64]));
-        buf.save(path).unwrap();
-    }
-
-    #[test]
-    fn sanitize_frame_box_clamps_edges_and_rejects_invalid_or_non_finite() {
-        let clipped = sanitize_frame_box(FrameBox { class_id: 1, cx: 0.99, cy: 0.01, w: 0.04, h: 0.04 })
-            .expect("partially overlapping box should clamp cleanly");
-        assert!((clipped.cx - 0.985).abs() < 1e-5);
-        assert!((clipped.w - 0.03).abs() < 1e-5);
-        assert!((clipped.cy - 0.015).abs() < 1e-5);
-        assert!((clipped.h - 0.03).abs() < 1e-5);
-
-        assert!(sanitize_frame_box(FrameBox { class_id: 1, cx: 1.5, cy: 0.5, w: 0.1, h: 0.1 }).is_none());
-        assert!(
-            sanitize_frame_box(FrameBox { class_id: 1, cx: f32::NAN, cy: 0.5, w: 0.1, h: 0.1 }).is_none()
-        );
-        assert!(sanitize_frame_box(FrameBox { class_id: 99, cx: 0.5, cy: 0.5, w: 0.1, h: 0.1 }).is_none());
-    }
-
-    #[test]
-    fn pack_validators_reject_bad_sim_args_sidecar_and_non_finite_rewards() {
-        assert!(validate_sim_pack_args(1, 1, 1, 32, 0.0).is_ok());
-        assert!(validate_sim_pack_args(0, 1, 1, 32, 0.0).is_err());
-        assert!(validate_sim_pack_args(1, 0, 1, 32, 0.0).is_err());
-        assert!(validate_sim_pack_args(1, 1, 0, 32, 0.0).is_err());
-        assert!(validate_sim_pack_args(1, 1, 1, 16, 0.0).is_err());
-        assert!(validate_sim_pack_args(1, 1, 1, 48, 0.0).is_err());
-        assert!(validate_sim_pack_args(1, 1, 1, 32, f32::NAN).is_err());
-        assert!(validate_sim_pack_args(1, 1, 1, 32, 1.2).is_err());
-
-        let bad_sidecar =
-            WorldBoxSidecar { classes: vec!["player".into(), "enemy".into()], episodes: BTreeMap::new() };
-        assert!(validate_boxes_sidecar("train", &bad_sidecar).is_err());
-
-        assert!(compute_poe2_step_reward(0, f32::NAN, 0.8, 0.8, 0.8, 0.1, 0.1, 1, 1).is_err());
-        assert!(compute_poe2_step_reward(0, 0.8, 0.8, f32::INFINITY, 0.8, 0.1, 0.1, 1, 1).is_err());
-        let (r, died) = compute_poe2_step_reward(0, 0.9, 0.9, 0.9, 0.9, 0.0, 0.0, 1, 1).unwrap();
-        assert!(r.is_finite() && !died);
-    }
-
-    #[test]
-    fn real_clip_validation_and_pack_emit_truncated_and_reject_bad_inputs() {
-        let td = folo_test_support::TestDir::new("poe2-pack-real");
-        let root = td.path();
-        let clip_dir = root.join("frames_192").join("train").join("train_000");
-        for f in 0..3 {
-            write_rgb_png(&clip_dir.join(format!("f{f:03}.png")), IMG_SIZE, IMG_SIZE);
-        }
-
-        let base_clip = ClipMeta {
-            clip_id: "train_000".into(),
-            split: "train".into(),
-            source_id: "src".into(),
-            scenario: "boss".into(),
-            title: "t".into(),
-            num_frames: 3,
-            actions: vec![0, 5],
-            hp_pct: vec![0.9, 0.88, 0.86],
-            mana_pct: vec![0.8, 0.8, 0.8],
-            flow_dx: vec![],
-            flow_dy: vec![],
-            flow_speed: vec![],
-        };
-        assert!(validate_real_clips("train", &[base_clip.clone()], root).is_ok());
-
-        // Reject out-of-range action (>= 8).
-        let mut bad_act = base_clip.clone();
-        bad_act.actions[1] = NUM_ACTIONS as u32;
-        assert!(validate_real_clips("train", &[bad_act], root).is_err());
-
-        // Reject non-finite hp_pct.
-        let mut bad_hp = base_clip.clone();
-        bad_hp.hp_pct[1] = f32::NAN;
-        assert!(validate_real_clips("train", &[bad_hp], root).is_err());
-
-        // Pack and verify DoneFlag::Truncated on final step when !died.
-        let mut episodes = BTreeMap::new();
-        episodes.insert(
-            "train_000".to_string(),
-            vec![
-                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.46, w: 0.1, h: 0.1 }],
-                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.46, w: 0.1, h: 0.1 }],
-                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.46, w: 0.1, h: 0.1 }],
-            ],
-        );
-        let sidecar =
-            WorldBoxSidecar { classes: CLASS_NAMES.iter().map(|s| (*s).to_string()).collect(), episodes };
-        let staging = root.join("staging");
-        fs::create_dir_all(&staging).unwrap();
-        let mut splits = WorldSplits::default();
-        pack_real_split("train", &[base_clip], &sidecar, root, &staging, &mut splits).unwrap();
-        let shard = FepShard::open(&staging.join("shards/train-0000.fep")).unwrap();
-        let ep = shard.episode(0).unwrap();
-        assert_eq!(ep.dones().unwrap(), Some(vec![DoneFlag::Running, DoneFlag::Truncated]));
-        assert!(ep.rewards().unwrap().unwrap().iter().all(|r| r.is_finite()));
-
-        // Wrong frame dimensions MUST be rejected.
-        write_rgb_png(&clip_dir.join("f000.png"), 64, 64);
-        let mut bad_dim_clip = ClipMeta {
-            clip_id: "train_000".into(),
-            split: "train".into(),
-            source_id: "src".into(),
-            scenario: "boss".into(),
-            title: "t".into(),
-            num_frames: 3,
-            actions: vec![0, 5],
-            hp_pct: vec![0.9, 0.88, 0.86],
-            mana_pct: vec![0.8, 0.8, 0.8],
-            flow_dx: vec![],
-            flow_dy: vec![],
-            flow_speed: vec![],
-        };
-        assert!(validate_real_clips("train", &[bad_dim_clip.clone()], root).is_err());
-        bad_dim_clip.actions[0] = 0;
-        let staging2 = root.join("staging2");
-        fs::create_dir_all(&staging2).unwrap();
-        assert!(pack_real_split("train", &[bad_dim_clip], &sidecar, root, &staging2, &mut splits).is_err());
-    }
-
-    #[test]
-    fn pack_flag_validation_accepts_dataset_subdir() {
-        let ok: Vec<String> = [
-            "--work-dir",
-            "work-omni-poe2",
-            "--dataset-subdir",
-            "dataset_v2",
-            "--boxes-dir",
-            "work-omni-poe2/labels_v2",
-        ]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-        assert!(validate_pack_flags(&ok).is_ok());
-        assert!(validate_pack_flags(&["--dataset-subdir".to_string()]).is_err());
-        assert!(validate_pack_flags(&["--unknown-pack-flag".to_string()]).is_err());
-    }
-
-    #[test]
-    fn replace_dir_atomically_preserves_dotted_names_and_rejects_missing_filename() {
-        let td = folo_test_support::TestDir::new("poe2-pack-atomic");
-        let root = td.path();
-        let sibling_bak = root.join("dataset.bak");
-        fs::create_dir_all(&sibling_bak).unwrap();
-        fs::write(sibling_bak.join("keep.txt"), b"keep").unwrap();
-
-        let dst = root.join("dataset.v2");
-        let staging = root.join("dataset.v2.staging");
-        fs::create_dir_all(&dst).unwrap();
-        fs::write(dst.join("old.txt"), b"old").unwrap();
-        fs::create_dir_all(&staging).unwrap();
-        fs::write(staging.join("new.txt"), b"new").unwrap();
-
-        replace_dir_atomically(&staging, &dst).unwrap();
-        assert!(dst.join("new.txt").is_file());
-        assert!(!dst.join("old.txt").exists());
-        assert!(sibling_bak.join("keep.txt").is_file(), "sibling dataset.bak must not be touched");
-        assert!(!root.join("dataset.v2.bak").exists());
-        assert!(replace_dir_atomically(&staging, Path::new("..")).is_err());
-    }
 }
