@@ -204,18 +204,64 @@ fn straight_flow_rectification_grad_check_and_zero_teacher_leakage() {
 fn prior_grad_scale_forward_identity_and_exact_backward_scaling() {
     let mut rng = Rng::seed(8301);
 
-    // 1. Direct finite-diff grad_check on scale_grad with alpha = 0.25.
-    let x = Tensor::randn([2, 4, 4, 4], 0.0, 0.5, &mut rng);
-    let w = Tensor::randn([2, 4, 4, 4], 0.0, 0.5, &mut rng);
-    grad_check_with(
-        |xs| {
-            let scaled = scale_grad(&xs[0], 0.25).unwrap();
-            scaled.mul(&w)?.square()?.mean_all()
-        },
-        std::slice::from_ref(&x),
-        &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 16, seed: 8302 },
-    )
-    .unwrap();
+    // 1. Explicit central finite-difference check comparing analytic `grad` of `scale_grad(&x, alpha)`
+    //    against `alpha * numeric_grad` of unscaled `f(x) = sum((x * w)^2)` across alpha in {0.0, 0.25, 1.0}
+    //    with tight tolerances (`atol = 1e-4, rtol = 1e-3`).
+    let shape = [2, 2, 2, 2];
+    let x = Tensor::randn(shape, 0.0, 0.7, &mut rng);
+    let w = Tensor::randn(shape, 0.0, 0.7, &mut rng);
+    let x_vals = x.to_vec::<f32>().unwrap();
+    let x_bits: Vec<u32> = x_vals.iter().map(|v| v.to_bits()).collect();
+    let eval_unscaled = |t: &Tensor| t.mul(&w).unwrap().square().unwrap().sum_all().unwrap();
+    let eps = 5e-3f32;
+    let num_grad: Vec<f32> = {
+        let _ng = no_grad();
+        (0..x_vals.len())
+            .map(|i| {
+                let mut xp = x_vals.clone();
+                xp[i] += eps;
+                let mut xm = x_vals.clone();
+                xm[i] -= eps;
+                let fp = eval_unscaled(&Tensor::from_vec(xp, shape).unwrap()).item::<f32>().unwrap();
+                let fm = eval_unscaled(&Tensor::from_vec(xm, shape).unwrap()).item::<f32>().unwrap();
+                (fp - fm) / (2.0 * eps)
+            })
+            .collect()
+    };
+    let max_num = num_grad.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(max_num > 0.5, "expected non-trivial numeric gradient magnitude, got {max_num}");
+    let unscaled_loss_bits = {
+        let _ng = no_grad();
+        eval_unscaled(&x).item::<f32>().unwrap().to_bits()
+    };
+    for alpha in [0.0f32, 0.25, 1.0] {
+        let leaf = x.detach().requires_grad_();
+        let scaled = scale_grad(&leaf, alpha).unwrap();
+        let scaled_bits: Vec<u32> = scaled.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        assert_eq!(x_bits, scaled_bits, "alpha={alpha}: scale_grad forward must be bit-identical");
+        let loss = eval_unscaled(&scaled);
+        assert_eq!(
+            loss.item::<f32>().unwrap().to_bits(),
+            unscaled_loss_bits,
+            "alpha={alpha}: forward loss must be bit-identical to unscaled f(x)"
+        );
+        if alpha == 0.0 {
+            assert!(!scaled.requires_grad(), "alpha=0.0 must detach output");
+            assert!(!loss.requires_grad(), "alpha=0.0 loss must not require grad");
+        } else {
+            let grads = loss.backward().unwrap();
+            let analytic = grads.get(&leaf).expect("analytic grad").to_vec::<f32>().unwrap();
+            for (i, (&ag, &ng)) in analytic.iter().zip(&num_grad).enumerate() {
+                let expected = alpha * ng;
+                let err = (ag - expected).abs();
+                let tol = 1e-4 + 1e-3 * expected.abs();
+                assert!(
+                    err <= tol,
+                    "alpha={alpha} idx={i}: analytic {ag} != alpha*numeric {expected} (err={err}, tol={tol})"
+                );
+            }
+        }
+    }
 
     // 2. End-to-end OmniObjective: isolate Vision->World gradient path through ObjectPriorInjector
     //    (det=0, future=0, temporal=0, obj_flow_weight=0) and verify:

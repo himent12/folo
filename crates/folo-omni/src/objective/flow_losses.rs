@@ -6,7 +6,9 @@
 //!   loss weighted by matching downsampled importance maps (`mean_all(W_l) == 1.0`),
 //! - [`compute_straight_flow_reference`] & [`straight_flow_loss`]: two-point Straight-Flow
 //!   trajectory rectification along the same `(z0, x1)` interpolant ray using ONE detached teacher
-//!   forward while reusing the student's main-pass `x1_pred` and `OmniPerceptionContext`,
+//!   forward while reusing the student's main-pass `x1_pred` (and O2M `OmniPerceptionContext` for
+//!   self-distillation, or the independent teacher's own perception context when `object_prior` is
+//!   enabled),
 //! - [`scale_grad`] & [`scale_perception_ctx_grad`]: exact straight-through soft gradient scaling
 //!   with bit-identical forward identity and exact `alpha`-scaled backward gradients,
 //! - [`self_perceptual_feature_loss`]: multi-scale (`P3 + P4 + P5`) EMA teacher-encoder matching,
@@ -78,7 +80,11 @@ pub(super) fn normalize_weight_map_f32(w: &Tensor) -> Result<Tensor> {
 ///   `d1 = e1 - up(avg_pool2d(e1, 2))`, weighted by downsampled `W_1 = avg_pool2d(W_0, 2)`
 ///   (`mean_all(W_l) == 1.0`),
 ///
-/// evaluated with zero-anchored smooth Charbonnier L1 (`sqrt(d^2 + 1e-4) - 1e-2`), guaranteeing
+/// `weight_map` is expected to be pre-normalized (`mean_all(weight_map) == 1.0`); on even grids,
+/// `avg_pool2d(2, 2)` preserves `mean_all == 1.0` directly, while odd-grid trimming re-normalizes
+/// the cropped `W_0` / `W_1` via [`normalize_weight_map_f32`] to preserve `mean_all == 1.0`.
+///
+/// Evaluated with zero-anchored smooth Charbonnier L1 (`sqrt(d^2 + 1e-4) - 1e-2`), guaranteeing
 /// exact `0.0` loss and `0.0` gradient at zero residual and strictly `C^infty` derivatives everywhere.
 pub fn laplacian_pyramid_flow_loss(x1_err: &Tensor, weight_map: &Tensor) -> Result<Tensor> {
     let (b, _, h, w) = x1_err.dims4().map_err(|_| {
@@ -160,7 +166,7 @@ pub fn scale_grad(x: &Tensor, alpha: f32) -> Result<Tensor> {
             "scale_grad: alpha must be finite and in [0.0, 1.0], got {alpha}"
         )));
     }
-    if alpha == 1.0 || !x.requires_grad() {
+    if alpha == 1.0 || !x.requires_grad() || !folo_core::is_grad_enabled() {
         return Ok(x.clone());
     }
     if alpha == 0.0 {
@@ -218,10 +224,28 @@ fn slice_perception_ctx(
     })
 }
 
+/// Compute the strictly higher Straight-Flow reference time `t_hi` along the `(z0, x1)` ray:
+/// `t_hi = clamp(min(t + 0.25, 0.5 + 0.5 * t), 0.25, 0.99)`.
+///
+/// For every training time `t in [0.0, 0.95]`, this guarantees `t < t_hi <= 0.975 < 1.0` strictly
+/// and chord weight `lambda = (t_hi - t) / (1 - t) in [0.25, 0.50]` strictly positive (never
+/// inverting `t_hi < t` or negating velocity supervision at high `t`).
+#[inline]
+pub(super) fn straight_flow_t_hi(t: f32) -> f32 {
+    (t + 0.25).min(0.5 + 0.5 * t).clamp(0.25, 0.99)
+}
+
 /// Evaluate the detached higher-time Straight-Flow endpoint target
 /// `x1_ref = x_{t_hi} + (1 - t_hi) * v_teacher(x_{t_hi}, t_hi)` along the SAME `(z0, x1)`
-/// interpolant ray on the leading `[0..k]` rows (`t_hi = clamp(t + 0.25, 0.25, 0.90)`), reusing
-/// detached `cached_ctx` with ZERO extra encoder/neck passes and ZERO gradient flow into `teacher`.
+/// interpolant ray on the leading `[0..k]` rows (`t_hi = min(t + 0.25, 0.5 + 0.5 * t)`, clamped
+/// to `[0.25, 0.99]`), with ZERO gradient flow into `teacher`.
+///
+/// When `teacher.config().object_prior` is enabled:
+/// - if `cached_ctx` is `Some` (self-distillation with O2M student context), reuses detached
+///   `cached_ctx` with zero extra encoder/neck passes;
+/// - if `cached_ctx` is `None` (independent / EMA teacher, or eval-mode O2O student context),
+///   extracts `teacher.extract_perception_context(&ctx_sub)` inside `no_grad()` so
+///   `teacher.object_prior` always sees its own aligned encoder + neck feature space.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_straight_flow_reference(
     teacher: &FoloOmniModel,
@@ -248,15 +272,17 @@ pub(super) fn compute_straight_flow_reference(
     let tau_sub = slice_b(tau_dev)?;
     let act_sub = slice_b(action_in)?;
     let mem_sub = memory.map(&slice_b).transpose()?;
-    let pctx_sub = cached_ctx
-        .map(|c| {
-            let det = detach_perception_ctx(c);
-            slice_perception_ctx(&det, k, batch)
-        })
-        .transpose()?;
+    let pctx_sub = if !teacher.config().object_prior {
+        None
+    } else if let Some(c) = cached_ctx {
+        let det = detach_perception_ctx(c);
+        Some(slice_perception_ctx(&det, k, batch)?)
+    } else {
+        Some(teacher.extract_perception_context(&ctx_sub)?)
+    };
 
     let (t_hi_dev, one_minus_t_hi, x_t_hi) = with_autocast(false, || -> Result<(Tensor, Tensor, Tensor)> {
-        let t_hi_vals: Vec<f32> = t_vals[..k].iter().map(|&tv| (tv + 0.25).clamp(0.25, 0.90)).collect();
+        let t_hi_vals: Vec<f32> = t_vals[..k].iter().map(|&tv| straight_flow_t_hi(tv)).collect();
         let t_hi_dev = to_device_f32(&t_hi_vals, [k], device)?;
         let t_hi_4d = t_hi_dev.reshape([k, 1, 1, 1])?;
         let one_minus_hi = t_hi_4d.rsub_scalar(1.0)?;
@@ -477,139 +503,4 @@ pub(super) fn compute_omni_shortcut_predictions(
         OmniVelocityOpts { emit_future: false, compute_reward_done: false },
     )?;
     Ok((sc_pred.velocity, v_target))
-}
-
-#[cfg(test)]
-mod tests {
-    use folo_core::Tensor;
-    use folo_core::rng::Rng;
-    use folo_core::testing::{GradCheck, grad_check_with};
-
-    use super::{laplacian_pyramid_flow_loss, scale_grad, self_perceptual_feature_loss, straight_flow_loss};
-
-    #[test]
-    fn self_perceptual_feature_loss_grad_check_identity_and_zero_safety() {
-        let mut rng = Rng::seed(2026);
-        let p3 = Tensor::randn([2, 6, 4, 4], 0.0, 0.5, &mut rng);
-        let p4 = Tensor::randn([2, 8, 2, 2], 0.0, 0.5, &mut rng);
-        let p5 = Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng);
-        let q3 = Tensor::randn([2, 6, 4, 4], 0.0, 0.5, &mut rng);
-        let q4 = Tensor::randn([2, 8, 2, 2], 0.0, 0.5, &mut rng);
-        let q5 = Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng);
-        let t_weight = Tensor::from_slice(&[0.25f32, 0.90], [2, 1, 1, 1]).unwrap();
-
-        grad_check_with(
-            |xs| {
-                Ok(self_perceptual_feature_loss([&xs[0], &xs[1], &xs[2]], [&q3, &q4, &q5], &t_weight)
-                    .unwrap())
-            },
-            &[p3.clone(), p4.clone(), p5.clone()],
-            &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 24, seed: 17 },
-        )
-        .unwrap();
-
-        let identical = self_perceptual_feature_loss([&q3, &q4, &q5], [&q3, &q4, &q5], &t_weight)
-            .unwrap()
-            .item::<f32>()
-            .unwrap();
-        assert_eq!(identical, 0.0, "ordinary identical vectors must have exact 0.0 loss, got {identical}");
-
-        for scale in [1e-3f32, 0.0f32] {
-            let l3 = p3.mul_scalar(scale).unwrap().detach().requires_grad_();
-            let l4 = p4.mul_scalar(scale).unwrap().detach().requires_grad_();
-            let l5 = p5.mul_scalar(scale).unwrap().detach().requires_grad_();
-            let t3 = l3.detach();
-            let t4 = l4.detach();
-            let t5 = l5.detach();
-            let loss = self_perceptual_feature_loss([&l3, &l4, &l5], [&t3, &t4, &t5], &t_weight).unwrap();
-            let val = loss.item::<f32>().unwrap();
-            assert_eq!(val, 0.0, "scale={scale}: identical vectors must have exact 0.0 loss, got {val}");
-            let grads = loss.backward().unwrap();
-            for (name, leaf) in [("p3", &l3), ("p4", &l4), ("p5", &l5)] {
-                let g = grads.get(leaf).expect("grad present").to_vec::<f32>().unwrap();
-                assert!(
-                    g.iter().all(|&v| v.is_finite() && v == 0.0),
-                    "scale={scale}: identical {name} must have exact 0.0 finite grad"
-                );
-            }
-        }
-
-        let z3 = Tensor::zeros([2, 6, 4, 4]).requires_grad_();
-        let z4 = Tensor::zeros([2, 8, 2, 2]).requires_grad_();
-        let z5 = Tensor::zeros([2, 8, 1, 1]).requires_grad_();
-        let z_loss = self_perceptual_feature_loss([&z3, &z4, &z5], [&q3, &q4, &q5], &t_weight).unwrap();
-        let z_val = z_loss.item::<f32>().unwrap();
-        assert!(z_val.is_finite() && z_val > 0.0);
-        let grads = z_loss.backward().unwrap();
-        for (name, leaf) in [("p3", &z3), ("p4", &z4), ("p5", &z5)] {
-            let g = grads.get(leaf).expect("grad present").to_vec::<f32>().unwrap();
-            assert!(g.iter().all(|v| v.is_finite()), "non-finite zero-pred grad on {name}");
-        }
-    }
-
-    #[test]
-    fn laplacian_pyramid_and_straight_flow_and_scale_grad_unit_grad_checks() {
-        let mut rng = Rng::seed(2027);
-        let err = Tensor::randn([2, 3, 8, 8], 0.0, 0.5, &mut rng);
-        let w_raw = Tensor::rand_uniform([2, 1, 8, 8], 0.5, 2.5, &mut rng);
-        let w_mean = w_raw.mean_all().unwrap();
-        let w = w_raw.div(&w_mean).unwrap().detach();
-
-        // 1. Laplacian pyramid flow loss finite-diff grad check (even 8x8 and odd 7x7).
-        grad_check_with(
-            |xs| Ok(laplacian_pyramid_flow_loss(&xs[0], &w).unwrap()),
-            std::slice::from_ref(&err),
-            &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 24, seed: 31 },
-        )
-        .unwrap();
-
-        let err_odd = Tensor::randn([1, 2, 7, 7], 0.0, 0.5, &mut rng);
-        let w_odd = Tensor::ones([1, 1, 7, 7]);
-        grad_check_with(
-            |xs| Ok(laplacian_pyramid_flow_loss(&xs[0], &w_odd).unwrap()),
-            std::slice::from_ref(&err_odd),
-            &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 16, seed: 32 },
-        )
-        .unwrap();
-
-        // Exact zero residual -> exact 0.0 loss and 0.0 grad.
-        let zero_leaf = Tensor::zeros([1, 3, 8, 8]).requires_grad_();
-        let z_lap = laplacian_pyramid_flow_loss(&zero_leaf, &Tensor::ones([1, 1, 8, 8])).unwrap();
-        assert_eq!(z_lap.item::<f32>().unwrap(), 0.0);
-        let zg = z_lap.backward().unwrap().get(&zero_leaf).unwrap().to_vec::<f32>().unwrap();
-        assert!(zg.iter().all(|&v| v == 0.0));
-
-        // 2. Straight-Flow loss finite-diff grad check.
-        let x1_ref = Tensor::randn([2, 3, 8, 8], 0.0, 0.5, &mut rng);
-        grad_check_with(
-            |xs| Ok(straight_flow_loss(&xs[0], &x1_ref, &w).unwrap()),
-            std::slice::from_ref(&err),
-            &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 20, seed: 33 },
-        )
-        .unwrap();
-
-        // 3. scale_grad bit-identical forward + exact alpha-scaled backward.
-        let x = Tensor::randn([2, 4, 4, 4], 0.0, 0.7, &mut rng);
-        let x_bits: Vec<u32> = x.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-        for alpha in [0.0f32, 0.25, 0.3, 1.0] {
-            let leaf = x.detach().requires_grad_();
-            let y = scale_grad(&leaf, alpha).unwrap();
-            let y_bits: Vec<u32> = y.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-            assert_eq!(x_bits, y_bits, "alpha={alpha}: forward must be bit-identical");
-
-            let coef = Tensor::randn(x.dims(), 0.0, 1.0, &mut rng);
-            let loss = y.mul(&coef).unwrap().sum_all().unwrap();
-            if alpha == 0.0 {
-                assert!(!y.requires_grad(), "alpha=0 must detach cleanly with zero tape overhead");
-                assert!(!loss.requires_grad(), "alpha=0 loss must not require grad");
-            } else {
-                let grads = loss.backward().unwrap();
-                let c_vals = coef.to_vec::<f32>().unwrap();
-                let g_vals = grads.get(&leaf).unwrap().to_vec::<f32>().unwrap();
-                for (&g, &c) in g_vals.iter().zip(&c_vals) {
-                    assert!((g - c * alpha).abs() < 1e-5, "alpha={alpha}: got {g}, want {}", c * alpha);
-                }
-            }
-        }
-    }
 }

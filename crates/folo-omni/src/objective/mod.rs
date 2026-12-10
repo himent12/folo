@@ -3,9 +3,11 @@
 //!   optional 2-octave spectral Laplacian pyramid Charbonnier weighted by a batch-mean-normalized
 //!   feathered entity/motion mask or detached detector pseudo-saliency),
 //! - **Two-Point Straight-Flow Trajectory Rectification** (`flow_straightness_weight`): aligns the
-//!   main-pass `x1_pred` toward a detached higher-time (`t_hi = clamp(t + 0.25, 0.25, 0.90)`)
-//!   teacher endpoint along the same `(z0, x1)` ray using ONE `no_grad` teacher forward while
-//!   reusing `OmniPerceptionContext` (zero extra encoder/neck passes),
+//!   main-pass `x1_pred` toward a detached higher-time (`t_hi = min(t + 0.25, 0.5 + 0.5 * t)`,
+//!   clamped to `[0.25, 0.99]`) teacher endpoint along the same `(z0, x1)` ray using ONE `no_grad`
+//!   teacher forward (reusing detached O2M `OmniPerceptionContext` for self-distillation, or
+//!   extracting the teacher's own perception context on `k` rows for an independent EMA teacher
+//!   when `object_prior = true`),
 //! - **Gradient-Conflict-Free Vision → World Soft Gradient Scaling** (`prior_grad_scale`): preserves
 //!   bit-identical Vision → World forward priors while attenuating conflicting dynamics gradients
 //!   flowing back into shared `encoder + neck` detection features,
@@ -31,6 +33,8 @@ pub mod config;
 pub mod corrupt;
 mod det_loss;
 pub mod flow_losses;
+#[cfg(test)]
+mod flow_losses_tests;
 mod loss_helpers;
 mod loss_types;
 pub mod mask;
@@ -486,12 +490,12 @@ impl OmniObjective {
         } else {
             (None, None, None)
         };
+        let saliency_is_o2m = cur_head_opt.as_ref().is_none_or(|h| h.mode == HeadMode::O2m);
+        let prior_perception_ctx = mcfg.object_prior.then_some(perception_ctx.as_ref()).flatten();
         // Straight-through soft gradient scaling on perception priors entering dynamics (forward is
         // bit-identical; backward into encoder + neck from flow/dynamics is scaled by prior_grad_scale).
-        let dyn_perception_ctx = perception_ctx
-            .as_ref()
-            .map(|p| scale_perception_ctx_grad(p, cfg.prior_grad_scale))
-            .transpose()?;
+        let dyn_perception_ctx =
+            prior_perception_ctx.map(|p| scale_perception_ctx_grad(p, cfg.prior_grad_scale)).transpose()?;
 
         // 6. Build spatial Object- + Motion-Aware Rectified Flow weight map W [B, 1, H, W] (mean == 1.0).
         let base_weight_map = if has_gt_boxes_for_mask {
@@ -609,11 +613,13 @@ impl OmniObjective {
         };
 
         // 7d. Optional Two-Point Straight-Flow trajectory rectification reference along the same
-        //     `(z0, x1)` interpolant ray (ONE `no_grad` teacher forward on `k` rows, zero extra
-        //     encoder/neck passes).
+        //     `(z0, x1)` interpolant ray (ONE `no_grad` teacher forward on `k` rows; reuses
+        //     detached O2M student perception context for self-distillation, or extracts the
+        //     independent teacher's own perception context on `k` rows when `object_prior = true`).
         let straightness_ref = if cfg.flow_straightness_weight > 0.0 {
             let sf_teacher = teacher.unwrap_or(model);
-            if !std::ptr::eq(sf_teacher, model) {
+            let sf_is_self = std::ptr::eq(sf_teacher, model);
+            if !sf_is_self {
                 if sf_teacher.device() != device {
                     return Err(OmniError::Invalid(format!(
                         "OmniObjective: straight-flow teacher device ({:?}) != input device ({device:?})",
@@ -629,9 +635,10 @@ impl OmniObjective {
             }
             let k_sf =
                 ((b as f64) * (cfg.straightness_batch_fraction as f64)).ceil().clamp(1.0, b as f64) as usize;
+            let sf_cached_ctx = (sf_is_self && saliency_is_o2m).then_some(prior_perception_ctx).flatten();
             let x1_ref = compute_straight_flow_reference(
                 sf_teacher,
-                perception_ctx.as_ref(),
+                sf_cached_ctx,
                 &x1_f32,
                 &z0,
                 &ctx_noisy,
@@ -689,7 +696,7 @@ impl OmniObjective {
                     &ctx_for_temporal,
                     ctx_sel_opt.as_deref(),
                     ctx_corrupted,
-                    perception_ctx.as_ref(),
+                    prior_perception_ctx,
                     prev_n3_det.as_ref(),
                     &tau_dev,
                     &action_in,
@@ -842,10 +849,9 @@ impl OmniObjective {
             temporal_prior_opt,
         })?;
 
-        let saliency_is_o2m = cur_head_opt.as_ref().is_none_or(|h| h.mode == HeadMode::O2m);
         let perception_reuse = if want_perception_reuse {
             perception_ctx.as_ref().map(|pctx| StepPerceptionReuse {
-                ctx: saliency_is_o2m.then(|| detach_perception_ctx(pctx)),
+                ctx: (mcfg.object_prior && saliency_is_o2m).then(|| detach_perception_ctx(pctx)),
                 live_n3: pctx.n3.clone(),
                 clean_lanes: tau_vals.iter().map(|&tv| tv == 0.0).collect(),
             })

@@ -384,8 +384,11 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
         let tau_ch = tau_dev.index_select(0, &ch_idx)?;
         let act_ch = action_in.index_select(0, &ch_idx)?;
         let mem_ch = mem_det.as_ref().map(|m| m.index_select(0, &ch_idx)).transpose()?;
-        let pctx_ch =
-            perception_ctx.map(|p| select_perception_ctx_no_grad(p, &ch_idx, k_ch, batch)).transpose()?;
+        let pctx_ch = if mcfg.object_prior {
+            perception_ctx.map(|p| select_perception_ctx_no_grad(p, &ch_idx, k_ch, batch)).transpose()?
+        } else {
+            None
+        };
         let vel_corr = model
             .predict_velocity_omni_opts(
                 &z0_ch,

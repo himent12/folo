@@ -9,7 +9,9 @@ use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
 
-use super::step::{encode_vision_batch_chunked, flush_pending_window, snapshot_model_cpu};
+use super::step::{
+    PendingMicrobatchLoss, encode_vision_batch_chunked, flush_pending_window, snapshot_model_cpu,
+};
 use crate::config::{OmniModelConfig, OmniScale};
 use crate::model::FoloOmniModel;
 use crate::objective::NUM_LOSS_SLOTS;
@@ -182,4 +184,134 @@ fn vision_only_non_finite_second_microbatch_skips_cleanly_cpu_and_gpu() {
     if ctx.caps().shader_f16 {
         verify_non_finite_second_microbatch_in_grad_accum_window(gpu_dev, true);
     }
+}
+
+fn verify_fused_window_no_aux_gpu_amp_overflow(device: Device, amp: bool, grad_clip: f32) {
+    let ds_dir = TestDir::new("omni-fused-amp-overflow");
+    let synth_cfg = SyntheticConfig { images: 2, imgsz: 32, seed: 741, ..Default::default() };
+    write_yolo(&synth_cfg, ds_dir.path(), ImageFormat::Png).unwrap();
+    let loaded = open(ds_dir.path()).unwrap();
+    let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
+
+    let mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        loaded.classes.len(),
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_class_names(loaded.classes.clone());
+    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(742)).unwrap();
+
+    let cfg = OmniTrainConfig {
+        mode: OmniTrainMode::VisionOnly,
+        epochs: 1,
+        batch_size: 1,
+        grad_accum_steps: 1,
+        lr0: 1e-3,
+        weight_decay: 0.0,
+        warmup_epochs: 0.0,
+        grad_clip,
+        use_ema: false,
+        amp,
+        val_every: 0,
+        seed: 743,
+        device,
+        ..OmniTrainConfig::default()
+    };
+    let mut trainer = OmniTrainer::new_vision(model, train_ds, None, cfg, None).unwrap();
+    trainer.scaler = Some(folo_nn::amp::GradScaler::with_options(256.0, 2.0, 0.5, 2000).unwrap());
+    let init_snap = snapshot_model_cpu(trainer.model()).unwrap();
+    let init_scale = trainer.scaler.as_ref().unwrap().scale();
+
+    // 1. Clean deferred microbatch (`known_finite == true`, finite loss on device) so
+    //    `flush_and_apply_window_no_aux` MUST take the fused GPU path (`unscale_clip_device_prepare`
+    //    for `grad_clip = 5.0` or `unscale_prepare_device` for `grad_clip = 0.0`), then inject a
+    //    non-finite gradient directly into `trainer.acc` to simulate an AMP backward overflow.
+    let batch_good = make_vision_batch(0.4);
+    let pending_item = trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap();
+    assert!(
+        matches!(pending_item, PendingMicrobatchLoss::Deferred { known_finite: true, .. }),
+        "expected GPU Deferred known_finite=true microbatch"
+    );
+    assert!(trainer.acc.has_grads());
+
+    let p = trainer.model().encoder.parameters()[0].clone();
+    let overflow_grads =
+        p.mul_scalar(1e30).unwrap().mul_scalar(1e30).unwrap().sum_all().unwrap().backward().unwrap();
+    trainer.acc.add(&overflow_grads).unwrap();
+
+    let mut pending = vec![(pending_item, 1)];
+    let mut sums = [0.0f64; NUM_LOSS_SLOTS];
+    let mut finite_samples = 0u64;
+    let mut win_sums = [0.0f64; NUM_LOSS_SLOTS];
+    let mut win_finite_samples = 0u64;
+    let applied = trainer
+        .flush_and_apply_window_no_aux(
+            &mut pending,
+            1,
+            &mut sums,
+            &mut finite_samples,
+            &mut win_sums,
+            &mut win_finite_samples,
+        )
+        .unwrap();
+    assert!(!applied, "grad_clip={grad_clip}: fused GPU path must skip step on gradient overflow");
+    assert_eq!(trainer.step_count(), 0, "grad_clip={grad_clip}: step_count must stay 0 on overflow");
+    assert!(
+        !trainer.acc.has_grads(),
+        "grad_clip={grad_clip}: GradAccumulator must be cleared after skipped overflow step"
+    );
+    let backed_off = trainer.scaler.as_ref().unwrap().scale();
+    assert!(
+        backed_off < init_scale,
+        "grad_clip={grad_clip}: GradScaler must back off ({backed_off} vs {init_scale})"
+    );
+    let after_skip = snapshot_model_cpu(trainer.model()).unwrap();
+    for ((na, ta), (nb, tb)) in init_snap.iter().zip(&after_skip) {
+        assert_eq!(na, nb);
+        let va: Vec<u32> = ta.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        let vb: Vec<u32> = tb.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        assert_eq!(va, vb, "grad_clip={grad_clip}: parameter `{na}` mutated on skipped overflow step");
+    }
+
+    // 2. Clean follow-up finite step must apply normally and leave all weights finite.
+    let pending_next = trainer.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap();
+    assert!(matches!(pending_next, PendingMicrobatchLoss::Deferred { known_finite: true, .. }));
+    pending.push((pending_next, 1));
+    let mut win_sums2 = [0.0f64; NUM_LOSS_SLOTS];
+    let mut win_finite2 = 0u64;
+    let applied2 = trainer
+        .flush_and_apply_window_no_aux(
+            &mut pending,
+            1,
+            &mut sums,
+            &mut finite_samples,
+            &mut win_sums2,
+            &mut win_finite2,
+        )
+        .unwrap();
+    assert!(applied2, "grad_clip={grad_clip}: clean follow-up step must apply");
+    assert_eq!(trainer.step_count(), 1);
+    assert!(!trainer.acc.has_grads());
+    for nt in trainer.model().named_tensors() {
+        let vals = nt.tensor.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()), "non-finite model tensor `{}`", nt.name);
+    }
+}
+
+#[test]
+fn fused_window_no_aux_gpu_amp_overflow_skips_and_recovers_clip_and_noclip() {
+    let Ok(ctx) = folo_gpu::GpuContext::shared() else {
+        return;
+    };
+    if ctx.summary().device_type == "Cpu" {
+        return;
+    }
+    let Ok(gpu_dev) = folo_gpu::init() else {
+        return;
+    };
+    let amp = ctx.caps().shader_f16;
+    verify_fused_window_no_aux_gpu_amp_overflow(gpu_dev, amp, 5.0);
+    verify_fused_window_no_aux_gpu_amp_overflow(gpu_dev, amp, 0.0);
 }

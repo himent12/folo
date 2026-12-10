@@ -130,8 +130,9 @@ pub struct OmniObjectiveConfig {
     #[serde(default)]
     pub laplacian_flow_weight: f32,
     /// Weight multiplying the two-point Straight-Flow trajectory rectification MSE loss aligning the
-    /// student's `x1_pred` toward a detached higher-time (`t_hi = clamp(t + 0.25, 0.25, 0.90)`)
-    /// teacher endpoint along the same `(z0, x1)` interpolant ray (`0.0` disables).
+    /// student's `x1_pred` toward a detached higher-time (`t_hi = min(t + 0.25, 0.5 + 0.5 * t)`,
+    /// clamped to `[0.25, 0.99]`) teacher endpoint along the same `(z0, x1)` interpolant ray
+    /// (`0.0` disables).
     #[serde(default)]
     pub flow_straightness_weight: f32,
     /// Fraction of each training batch in `(0.0, 1.0]` supervised by two-point Straight-Flow

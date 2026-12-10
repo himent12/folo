@@ -438,7 +438,6 @@ impl OmniTrainer {
                 let mut dls = folo_gpu::download_many_deferred(&ctx, &[&joined_losses, &flag])?.into_iter();
                 let dl_loss = dls.next().expect("loss download");
                 let dl_flag = dls.next().expect("flag download");
-                ctx.flush();
                 let lt = dl_loss.finish()?;
                 let ft = dl_flag.finish()?;
                 Some((lt, ft.to_vec::<u32>()?[0] == 0))
@@ -503,7 +502,6 @@ impl OmniTrainer {
                 }
             } else if let Some(flag) = self.acc.unscale_prepare_device(inv_scale)? {
                 let dl = folo_gpu::download_deferred(&ctx, &flag)?;
-                ctx.flush();
                 dl.finish()?.to_vec::<u32>()?[0] == 0
             } else {
                 self.acc.unscale_clip(inv_scale, clip)?
