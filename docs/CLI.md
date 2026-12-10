@@ -546,7 +546,7 @@ folo world inspect ./runs/arena-world/weights/best-f16.folo
 
 ```sh
 folo omni synth --env arena --out ./arena-omni --episodes 32 --steps 32 --size 64
-folo omni train --dataset ./arena-omni --output ./runs/arena-omni --scale nano --mode joint --sota --best-metric joint-composite --steps 500
+folo omni train --dataset ./arena-omni --output ./runs/arena-omni --scale nano --mode joint --sota --best-metric joint-composite --epochs 12 --val-every 1
 folo omni rl-train --weights ./runs/arena-omni/weights/best.folo --dataset ./arena-omni --output ./runs/arena-omni/policy.folo --objective neural-reward:1.0 --objective approach:player:star:0.5 --iterations 50
 folo omni detect --model ./runs/arena-omni/weights/best.folo --dataset ./arena-omni --predictive-fusion on --no-anticipate
 folo omni rollout --model ./runs/arena-omni/weights/best.folo --env arena --actions up,right,down --horizon 8 --out-dir ./rollout-frames

@@ -2,18 +2,18 @@
 //! (`OmniRlTrainer`) inside a frozen pixel-space `FoloOmniModel` or latent-space
 //! `LatentOmniModel` (with `--vae`), saving an `omni-rl` `.folo` policy file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use folo_api::json;
-use folo_core::DType;
 use folo_data::world::WorldDataset;
 use folo_nn::Module;
+use folo_nn::io::FoloFile;
 use folo_omni::{
     LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniRlTrainConfig, OmniRlTrainReport,
-    OmniRlTrainer, save_omni_actor_critic,
+    OmniRlTrainer, save_omni_actor_critic, vae_fingerprint,
 };
-use folo_world::SampleConfig;
+use folo_world::{SampleConfig, WorldVae};
 use serde_json::json;
 
 use crate::bench::{io_err, rt_err, usage_err};
@@ -32,7 +32,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     validate_rl_train_args(&args)?;
 
     let parsed_objs = parse_objectives(&args.objectives)?;
-    if parsed_objs.extra_terminal_penalty > 0.0 || parsed_objs.planner_objectives.is_empty() {
+    if parsed_objs.has_survive || parsed_objs.planner_objectives.is_empty() {
         return Err(invalid_config(
             "`survive` terminal-penalty objective is only supported by `folo omni plan`; pass `neural-reward`, `approach`, `avoid`, `align-axis`, or `keep-visible` for `folo omni rl-train`",
         ));
@@ -78,6 +78,14 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     let resume_policy = match &args.resume {
         Some(path) => {
             let (ac, ac_meta) = load_omni_policy(path, device)?;
+            if ac_meta.action_space != *train_ds.action_space() {
+                return Err(invalid_config(format!(
+                    "resumed policy {} action space ({}) does not match dataset action space ({})",
+                    json::path(path),
+                    describe_action_space(&ac_meta.action_space),
+                    describe_action_space(train_ds.action_space()),
+                )));
+            }
             if let Some(hd) = args.hidden_dim
                 && hd != ac_meta.config.hidden_dim
             {
@@ -136,8 +144,6 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         cfg
     };
 
-    ensure_output_parent(&args.output)?;
-
     let action_space = train_ds.action_space().clone();
     let action_space_desc = describe_action_space(&action_space);
     out.human(format!(
@@ -156,12 +162,10 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     let t0 = Instant::now();
     let (trained_ac, report) = if let Some(ref vae_path) = args.vae {
         let (mut vae, _vae_meta) = load_world_vae_model(vae_path, device)?;
+        validate_latent_vae_against_weights(&args.weights, &vae)?;
         let model_dtype = model.weight_dtype();
         if vae.weight_dtype() != model_dtype {
             vae.to_dtype(model_dtype).map_err(|e| omni_error("omni rl-train", e.into()))?;
-        }
-        if vae.weight_dtype() != DType::F32 && model_dtype == DType::F32 {
-            vae.to_dtype(DType::F32).map_err(|e| omni_error("omni rl-train", e.into()))?;
         }
         vae.eval();
         let latent_model = LatentOmniModel::new(model, vae).map_err(|e| omni_error("omni rl-train", e))?;
@@ -180,6 +184,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "final_imagined_return": report.final_imagined_return,
         "return_scale": report.return_scale,
     });
+    ensure_output_parent(&args.output)?;
     save_omni_actor_critic(&args.output, &trained_ac, &action_space, Some(metrics_json))
         .map_err(|e| omni_error("omni rl-train", e))?;
 
@@ -251,17 +256,27 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
     if args.output.as_os_str().is_empty() {
         return Err(usage_err("--output path must not be empty"));
     }
+    if let Some(ref vae) = args.vae
+        && vae.as_os_str().is_empty()
+    {
+        return Err(usage_err("--vae path must not be empty"));
+    }
+    if let Some(ref resume) = args.resume
+        && resume.as_os_str().is_empty()
+    {
+        return Err(usage_err("--resume path must not be empty"));
+    }
     if args.output.is_dir() {
         return Err(invalid_config(format!(
             "--output {} is an existing directory; pass a `.folo` file path",
             json::path(&args.output)
         )));
     }
-    if same_path(&args.output, &args.weights) {
+    if same_target_path(&args.weights, &args.output) {
         return Err(usage_err("--output must not overwrite --weights"));
     }
     if let Some(ref vae) = args.vae
-        && same_path(&args.output, vae)
+        && same_target_path(vae, &args.output)
     {
         return Err(usage_err("--output must not overwrite --vae"));
     }
@@ -320,12 +335,133 @@ fn ensure_output_parent(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+/// When `--weights` carries latent training checkpoint metadata (`folo.omni.vae_latent_scale`
+/// and/or `folo.omni.vae_fingerprint`), verify the loaded [`WorldVae`] matches before RL training.
+fn validate_latent_vae_against_weights(weights_path: &Path, vae: &WorldVae) -> Result<(), CliError> {
+    let file = FoloFile::open(weights_path).map_err(|e| omni_error("omni rl-train", e.into()))?;
+    let Some(cm) = file.as_custom_metadata() else {
+        return Ok(());
+    };
+    if let Some(raw_scale) = cm.extra.get("folo.omni.vae_latent_scale") {
+        let saved_scale = raw_scale.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+            invalid_config(format!(
+                "{} has invalid `folo.omni.vae_latent_scale` metadata {raw_scale:?}",
+                json::path(weights_path)
+            ))
+        })?;
+        if vae.config().latent_scale.to_bits() != saved_scale.to_bits() {
+            return Err(invalid_config(format!(
+                "--vae latent_scale {} does not match {} latent_scale {saved_scale}",
+                vae.config().latent_scale,
+                json::path(weights_path)
+            )));
+        }
+    }
+    if let Some(raw_fp) = cm.extra.get("folo.omni.vae_fingerprint") {
+        let saved_fp = raw_fp.parse::<u64>().map_err(|_| {
+            invalid_config(format!(
+                "{} has invalid `folo.omni.vae_fingerprint` metadata {raw_fp:?}",
+                json::path(weights_path)
+            ))
+        })?;
+        let cur_fp = vae_fingerprint(vae).map_err(|e| omni_error("omni rl-train", e))?;
+        if cur_fp != saved_fp {
+            return Err(invalid_config(format!(
+                "--vae config or weights do not match {} (WorldVae fingerprint mismatch)",
+                json::path(weights_path)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_target_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let norm = normalize_lexical(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&norm) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon_anc) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon_anc.push(part);
+            }
+            return canon_anc;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+fn same_target_path(existing_input: &Path, output: &Path) -> bool {
+    let a = resolve_target_path(existing_input);
+    let b = resolve_target_path(output);
     if a == b {
         return true;
     }
-    match (std::path::absolute(a), std::path::absolute(b)) {
-        (Ok(aa), Ok(bb)) => aa == bb,
-        _ => false,
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_test_support::TestDir;
+
+    #[test]
+    fn same_target_path_detects_parent_aliases_and_case_variants() {
+        let dir = TestDir::new("cli-omni-rl-same-path");
+        let existing = dir.join("model.folo");
+        std::fs::write(&existing, b"stub").unwrap();
+
+        let via_parent = dir.join("nested").join("..").join("model.folo");
+        assert!(same_target_path(&existing, &via_parent));
+        assert!(!same_target_path(&existing, &dir.join("policy.folo")));
+
+        #[cfg(windows)]
+        {
+            let upper = dir.join("MODEL.FOLO");
+            assert!(same_target_path(&existing, &upper));
+            let non_existing_a = dir.join("missing.folo");
+            let non_existing_b = dir.join("MISSING.FOLO");
+            assert!(same_target_path(&non_existing_a, &non_existing_b));
+        }
     }
 }

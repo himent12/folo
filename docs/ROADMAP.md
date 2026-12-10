@@ -125,7 +125,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   `BatchedOmniRolloutEngine`, `FuturePyramid` decoding, and `OmniPlanner` (#1007); and Wave-2 CLI + `omni-arena`
   5-way RL/MPC showdown on RTX 4080 SUPER: `256×256` F16 detection **409.5 FPS** (+19.1%), `TemporalDetectEngine`
   F32 `fusion=ON, ant=ON` **253.8 FPS** (+41.6%) and `ant=OFF` **463.9 FPS** (2.59×), `arena` Severity-3 occlusion
-  recovery `0.7633 ->` **0.9125 (+0.2019)** (vs `folo2-n` `0.5643`), `breakout` PSNR@1 `49.98 ->` **52.37 dB** /
+  recovery `0.7633 ->` **0.9125** (**+0.1492** vs #998 baseline; **+0.2019** over fusion-OFF `0.7105`, vs `folo2-n` `0.5643`), `breakout` PSNR@1 `49.98 ->` **52.37 dB** /
   PSNR@1..16 `34.91 ->` **37.36 dB** / `h=16` forecast mAP `0.6721 ->` **0.7543**, `Omni Object-Aware MPC` **19.7 Hz**
   (+32% faster, 100% survival), and `Omni Imagination RL Actor` trained in **7.5–9.4 s** running at **272–307 Hz**
   ([OMNI.md](OMNI.md), [CLI.md](CLI.md#unified-vision-world-models-folo-omni), [examples/omni-arena/README.md](../examples/omni-arena/README.md))

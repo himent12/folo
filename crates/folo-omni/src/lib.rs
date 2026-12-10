@@ -71,5 +71,5 @@ pub use rl::{
 pub use train::{
     OmniBestMetric, OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniStepBudgetOutcome,
     OmniTrainConfig, OmniTrainSummary, OmniTrainer, TransferReport, inspect_omni_checkpoint,
-    resume_omni_checkpoint, save_omni_checkpoint, transfer_from_world_or_vision,
+    resume_omni_checkpoint, save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
 };

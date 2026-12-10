@@ -16,8 +16,8 @@ use folo_core::rng::Rng;
 use folo_data::world::{WorldDataset, env_entity_classes};
 use folo_data::{Dataset, Format};
 use folo_omni::{
-    FoloOmniModel, OmniEpochReport, OmniLossValues, OmniModelConfig, OmniTrainConfig, OmniTrainer,
-    OmniWeightsMeta, TransferReport, transfer_from_world_or_vision,
+    FoloOmniModel, OmniEpochReport, OmniLossValues, OmniModelConfig, OmniTrainer, TransferReport,
+    transfer_from_world_or_vision,
 };
 use folo_world::{SpatialCodec, WorldActionConfig, WorldVae};
 use serde_json::json;
@@ -32,19 +32,20 @@ use crate::world::{device_label, invalid_config, open_world_dataset, parse_size,
 
 use super::omni_error;
 use config::{
-    apply_resume_overrides, build_fresh_train_config, check_val_episode_lengths, derive_step_budget_epochs,
-    estimate_world_steps_per_epoch, read_resume_checkpoint, validate_train_args,
+    ResumeCheckpointInfo, apply_resume_overrides, build_fresh_train_config, check_val_episode_lengths,
+    derive_step_budget_epochs, estimate_world_steps_per_epoch, is_sota_objective, read_resume_checkpoint,
+    validate_train_args,
 };
 
 pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     validate_train_args(&args)?;
 
-    let resume_pair = match &args.resume {
+    let resume_info = match &args.resume {
         Some(ckpt) => Some(read_resume_checkpoint(ckpt)?),
         None => None,
     };
-    if let Some((ref ckpt_meta, _)) = resume_pair {
-        if ckpt_meta.model.latent_space && args.vae.is_none() {
+    if let Some(ref info) = resume_info {
+        if info.meta.model.latent_space && args.vae.is_none() {
             return Err(invalid_config(
                 "checkpoint is a latent-space omni model; pass `--vae <PATH>` with the matching WorldVae",
             )
@@ -52,16 +53,27 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
                 "pass `--vae <PATH>` pointing to the same `.folo` WorldVae used to train this checkpoint",
             ));
         }
-        if !ckpt_meta.model.latent_space && args.vae.is_some() {
+        if !info.meta.model.latent_space && args.vae.is_some() {
             return Err(invalid_config(
                 "checkpoint is a pixel-space omni model; omit `--vae` when resuming it",
+            ));
+        }
+        if info.used_aux_vision && args.aux_vision.is_none() {
+            return Err(invalid_config(
+                "checkpoint was trained with --aux-vision; re-pass --aux-vision <DIR> when resuming",
+            )
+            .hint("pass `--aux-vision <DIR>` pointing to the same static-image dataset used during initial training"));
+        }
+        if (!info.used_aux_vision || info.train_cfg.aux_vision_every == 0) && args.aux_vision.is_some() {
+            return Err(invalid_config(
+                "cannot attach --aux-vision when resuming a checkpoint trained without auxiliary vision co-training",
             ));
         }
     }
     if let Some(ref dir) = args.output {
         check_out_dir_safety(dir, args.resume.as_deref())?;
     }
-    let want_amp = args.amp || resume_pair.as_ref().is_some_and(|(_, c)| c.amp);
+    let want_amp = args.amp || resume_info.as_ref().is_some_and(|i| i.train_cfg.amp);
     if want_amp {
         folo_gpu::context::request_tensor_cores();
     }
@@ -70,16 +82,16 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         folo_vision::train::amp_support(device).map_err(|e| crate::engine::engine_error("omni train", e))?;
     }
 
-    let mode = match &resume_pair {
-        Some((_, saved)) => {
-            if args.explicit.iter().any(|k| k == "mode") && args.mode.to_api_mode() != saved.mode {
+    let mode = match &resume_info {
+        Some(info) => {
+            if args.explicit.iter().any(|k| k == "mode") && args.mode.to_api_mode() != info.train_cfg.mode {
                 return Err(invalid_config(format!(
                     "cannot change `--mode` ({:?}) when resuming a checkpoint trained with mode {:?}",
                     args.mode.to_api_mode(),
-                    saved.mode,
+                    info.train_cfg.mode,
                 )));
             }
-            saved.mode
+            info.train_cfg.mode
         }
         None => args.mode.to_api_mode(),
     };
@@ -99,9 +111,9 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     let t0 = Instant::now();
     let (mut trainer, transfer_report) = match mode {
         OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised => {
-            build_world_trainer(&args, mode, resume_pair, device)?
+            build_world_trainer(&args, mode, resume_info, device)?
         }
-        OmniTrainMode::VisionOnly => build_vision_trainer(&args, resume_pair, device)?,
+        OmniTrainMode::VisionOnly => build_vision_trainer(&args, resume_info, device)?,
         OmniTrainMode::Unknown => return Err(invalid_config("unsupported omni training mode")),
     };
 
@@ -209,7 +221,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         "memory_channels": mcfg.memory_channels,
         "device": device_label(device),
         "amp": tcfg.amp,
-        "sota": args.sota,
+        "sota": is_sota_objective(&tcfg.objective),
         "best_metric": tcfg.best_metric,
         "rare_class_oversample": tcfg.rare_class_oversample,
         "freeze_encoder_epochs": tcfg.freeze_encoder_epochs,
@@ -268,7 +280,7 @@ struct TrainRunOutcome {
 fn build_world_trainer(
     args: &OmniTrainArgs,
     mode: OmniTrainMode,
-    resume_pair: Option<(OmniWeightsMeta, OmniTrainConfig)>,
+    resume_info: Option<ResumeCheckpointInfo>,
     device: Device,
 ) -> Result<(OmniTrainer, Option<TransferReport>), CliError> {
     let loaded = open_world_dataset(&args.dataset)?;
@@ -279,6 +291,26 @@ fn build_world_trainer(
         )
         .hint("generate a box-annotated dataset with `folo omni synth`"));
     }
+    let aux_train_ds: Option<Arc<dyn Dataset>> = match &args.aux_vision {
+        Some(aux_path) => {
+            let aux_str = aux_path.to_string_lossy();
+            let (aux_loaded, _name) = crate::engine::open_dataset(&aux_str, Format::Auto)?;
+            if aux_loaded.train.is_empty() {
+                return Err(rt_err(
+                    "invalid_dataset",
+                    format!("--aux-vision {} has no training images", json::path(aux_path)),
+                ));
+            }
+            if aux_loaded.train.class_names().is_empty() {
+                return Err(rt_err(
+                    "invalid_dataset",
+                    format!("--aux-vision {} has zero classes", json::path(aux_path)),
+                ));
+            }
+            Some(Arc::new(aux_loaded.train))
+        }
+        None => None,
+    };
     let val_ds: Option<Arc<dyn WorldDataset>> =
         if args.no_val || args.steps.is_some() || loaded.val.is_empty() {
             None
@@ -291,12 +323,12 @@ fn build_world_trainer(
         None => None,
     };
 
-    let (mut trainer, transfer) = if let Some((ckpt_meta, saved_cfg)) = resume_pair {
-        let cfg = apply_resume_overrides(args, saved_cfg, &ckpt_meta.model, device)?;
+    let (mut trainer, transfer) = if let Some(info) = resume_info {
+        let cfg = apply_resume_overrides(args, info.train_cfg, &info.meta.model, device)?;
         if let Some(ref vds) = val_ds
             && cfg.val_every > 0
         {
-            check_val_episode_lengths(vds.as_ref(), ckpt_meta.model.context_len, cfg.val_horizon)?;
+            check_val_episode_lengths(vds.as_ref(), info.meta.model.context_len, cfg.val_horizon)?;
         }
         let ckpt = args.resume.as_deref().expect("checked");
         let trainer = match vae {
@@ -360,7 +392,10 @@ fn build_world_trainer(
                 ));
             }
             None => {
-                if let Some(env_name) = loaded.manifest.environment.as_deref()
+                if let Some(ref aux_ds) = aux_train_ds {
+                    let names = aux_ds.class_names().to_vec();
+                    (names.len(), names)
+                } else if let Some(env_name) = loaded.manifest.environment.as_deref()
                     && let Some(classes) = env_entity_classes(env_name)
                 {
                     let names: Vec<String> = classes.iter().map(|s| (*s).to_string()).collect();
@@ -426,18 +461,8 @@ fn build_world_trainer(
         (trainer, transfer)
     };
 
-    if let Some(ref aux_path) = args.aux_vision {
-        let aux_str = aux_path.to_string_lossy();
-        let (aux_loaded, _name) = crate::engine::open_dataset(&aux_str, Format::Auto)?;
-        if aux_loaded.train.is_empty() {
-            return Err(rt_err(
-                "invalid_dataset",
-                format!("--aux-vision {} has no training images", json::path(aux_path)),
-            ));
-        }
-        trainer = trainer
-            .with_aux_vision_dataset(Arc::new(aux_loaded.train), None)
-            .map_err(|e| omni_error("omni train", e))?;
+    if let Some(aux_ds) = aux_train_ds {
+        trainer = trainer.with_aux_vision_dataset(aux_ds, None).map_err(|e| omni_error("omni train", e))?;
     }
 
     Ok((trainer, transfer))
@@ -445,7 +470,7 @@ fn build_world_trainer(
 
 fn build_vision_trainer(
     args: &OmniTrainArgs,
-    resume_pair: Option<(OmniWeightsMeta, OmniTrainConfig)>,
+    resume_info: Option<ResumeCheckpointInfo>,
     device: Device,
 ) -> Result<(OmniTrainer, Option<TransferReport>), CliError> {
     let ds_str = args.dataset.to_string_lossy();
@@ -463,8 +488,8 @@ fn build_vision_trainer(
     };
     let train_ds: Arc<dyn Dataset> = Arc::new(loaded.train);
 
-    if let Some((ckpt_meta, saved_cfg)) = resume_pair {
-        let cfg = apply_resume_overrides(args, saved_cfg, &ckpt_meta.model, device)?;
+    if let Some(info) = resume_info {
+        let cfg = apply_resume_overrides(args, info.train_cfg, &info.meta.model, device)?;
         let ckpt = args.resume.as_deref().expect("checked");
         let trainer = OmniTrainer::resume_vision_with_config(
             ckpt,

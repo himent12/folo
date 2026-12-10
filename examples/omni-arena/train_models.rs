@@ -188,13 +188,14 @@ pub fn train_all_three(
     // 1b. Train DreamerV3/TD-MPC2 OmniActorCritic inside frozen FoloOmniModel
     // -------------------------------------------------------------------------
     let rl_batch = if params.device.is_cpu() { 8 } else { 16 };
+    let eff_rl_iters = params.rl_iters.max(1);
     println!(
-        "\n[Train 1b/3] OmniActorCritic Imagination RL ({} iters, B={rl_batch}, H=6, amp={}) on {:?}...",
-        params.rl_iters, params.amp, params.device
+        "\n[Train 1b/3] OmniActorCritic Imagination RL ({eff_rl_iters} iters, B={rl_batch}, H=6, amp={}) on {:?}...",
+        params.amp, params.device
     );
     let ac_cfg = OmniActorCriticConfig::for_model(omni.config()).with_hidden_dim(128).with_num_critics(2);
     let rl_cfg = OmniRlTrainConfig {
-        iterations: params.rl_iters.max(1),
+        iterations: eff_rl_iters,
         batch_size: rl_batch,
         imagination_horizon: 6,
         gamma: 0.95,

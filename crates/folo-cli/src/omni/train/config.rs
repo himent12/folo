@@ -9,8 +9,10 @@ use folo_core::Device;
 use folo_data::world::{
     FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldDataset,
 };
+use folo_nn::io::FoloFile;
 use folo_omni::{
-    OmniModelConfig, OmniObjectiveConfig, OmniTrainConfig, OmniWeightsMeta, inspect_omni_checkpoint,
+    OmniError, OmniModelConfig, OmniObjectiveConfig, OmniTrainConfig, OmniWeightsMeta,
+    inspect_omni_checkpoint,
 };
 
 use crate::bench::{not_found_err, usage_err};
@@ -116,12 +118,48 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
     Ok(())
 }
 
-pub(super) fn read_resume_checkpoint(path: &Path) -> Result<(OmniWeightsMeta, OmniTrainConfig), CliError> {
+pub(super) struct ResumeCheckpointInfo {
+    pub(super) meta: OmniWeightsMeta,
+    pub(super) train_cfg: OmniTrainConfig,
+    pub(super) used_aux_vision: bool,
+}
+
+pub(super) fn read_resume_checkpoint(path: &Path) -> Result<ResumeCheckpointInfo, CliError> {
     if !path.exists() {
         return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
             .hint("pass a `.folo` omni checkpoint (`weights/last.folo`) written by `folo omni train`"));
     }
-    inspect_omni_checkpoint(path).map_err(|e| omni_weights_error(path, e))
+    let (meta, train_cfg) = inspect_omni_checkpoint(path).map_err(|e| omni_weights_error(path, e))?;
+    let file = FoloFile::open(path).map_err(|e| omni_weights_error(path, e.into()))?;
+    let used_aux_vision =
+        match file.as_custom_metadata().and_then(|cm| cm.extra.get("folo.omni.aux_vision_state")) {
+            Some(raw) => {
+                let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+                    omni_weights_error(
+                        path,
+                        OmniError::Invalid(format!("invalid folo.omni.aux_vision_state metadata value: {e}")),
+                    )
+                })?;
+                val.get("used_aux_vision").and_then(serde_json::Value::as_bool).ok_or_else(|| {
+                    omni_weights_error(
+                        path,
+                        OmniError::Invalid(
+                            "folo.omni.aux_vision_state metadata is missing boolean `used_aux_vision`".into(),
+                        ),
+                    )
+                })?
+            }
+            None => false,
+        };
+    Ok(ResumeCheckpointInfo { meta, train_cfg, used_aux_vision })
+}
+
+pub(super) fn is_sota_objective(obj: &OmniObjectiveConfig) -> bool {
+    obj.perceptual_loss_weight > 0.0
+        || (obj.motion_flow_weight > 0.0
+            && obj.jepa_cosine_weight > 0.0
+            && obj.jepa_use_ema_target
+            && obj.context_corrupt_prob > 0.0)
 }
 
 pub(super) fn build_fresh_train_config(

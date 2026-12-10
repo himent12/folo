@@ -335,7 +335,7 @@ folo omni synth --env arena --out ./arena-omni --episodes 32 --steps 32 --size 6
 # 2. Train FoloOmniModel jointly with SOTA objectives + composite checkpointing
 #    (also supports --mode vision-only / world-self-supervised, --aux-vision, --vae, --freeze-encoder-epochs, --transfer-from, --resume)
 folo omni train --dataset ./arena-omni --output ./runs/arena-omni --scale nano --mode joint \
-  --sota --best-metric joint-composite --steps 500
+  --sota --best-metric joint-composite --epochs 12 --val-every 1
 
 # 3. Train a DreamerV3/TD-MPC2 OmniActorCritic policy inside the frozen world model
 folo omni rl-train --weights ./runs/arena-omni/weights/best.folo --dataset ./arena-omni \

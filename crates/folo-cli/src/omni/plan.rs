@@ -10,13 +10,16 @@ use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, create_env};
 use folo_omni::{OmniPlanner, OmniPlannerConfig, OmniRolloutEngine};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
-use folo_world::{PlannerConfig, PlannerKind, SampleConfig};
+use folo_world::{PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig};
 use serde_json::{Value, json};
 
+use crate::bench::usage_err;
 use crate::cli::{OmniPlanArgs, OmniStrategyArg, bounds};
 use crate::output::{CliError, Out};
 use crate::world::rollout::fit_frame;
-use crate::world::{device_label, invalid_config, resolve_world_device, solver_name, validate_env_name};
+use crate::world::{
+    describe_action_space, device_label, invalid_config, resolve_world_device, solver_name, validate_env_name,
+};
 
 use super::{
     SharedOmniModel, check_omni_action_space_compat, describe_action, load_omni_model, load_omni_policy,
@@ -27,6 +30,7 @@ use super::{
 pub(super) struct ParsedObjectives {
     pub(super) planner_objectives: Vec<OmniPlanObjective>,
     pub(super) extra_terminal_penalty: f64,
+    pub(super) has_survive: bool,
     pub(super) wire_specs: Vec<Value>,
 }
 
@@ -42,6 +46,11 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
     let sample = SampleConfig::new(solver, denoise_steps);
 
+    let loaded_policy = match &args.policy {
+        Some(policy_path) => Some((policy_path.as_path(), load_omni_policy(policy_path, device)?)),
+        None => None,
+    };
+
     let (action_space, source_kind) = if let Some(ref env_id) = env_name {
         let probe_cfg = EnvConfig {
             resolution: [target_size[0].max(32), target_size[1].max(32)],
@@ -53,7 +62,41 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         let space = probe_env.action_space();
         drop(probe_env);
         check_omni_action_space_compat(&meta, &space, &format!("environment `{env_id}`"))?;
+        if let Some((policy_path, (_, ref ac_meta))) = loaded_policy
+            && ac_meta.action_space != space
+        {
+            return Err(invalid_config(format!(
+                "policy {} action space ({}) does not match environment `{env_id}` action space ({})",
+                json::path(policy_path),
+                describe_action_space(&ac_meta.action_space),
+                describe_action_space(&space),
+            )));
+        }
         (space, "env")
+    } else if let Some((policy_path, (_, ref ac_meta))) = loaded_policy {
+        if let Some(ref model_space) = meta.action_space {
+            if ac_meta.action_space != *model_space {
+                return Err(invalid_config(format!(
+                    "policy {} action space ({}) does not match model action space ({})",
+                    json::path(policy_path),
+                    describe_action_space(&ac_meta.action_space),
+                    describe_action_space(model_space),
+                )));
+            }
+            (model_space.clone(), "image")
+        } else {
+            let policy_act_cfg = WorldActionConfig::from_action_space(&ac_meta.action_space)
+                .map_err(|e| omni_error("omni plan", e.into()))?;
+            if policy_act_cfg != model.config().action {
+                return Err(invalid_config(format!(
+                    "policy {} action space ({}) does not match model action config {:?}",
+                    json::path(policy_path),
+                    describe_action_space(&ac_meta.action_space),
+                    model.config().action,
+                )));
+            }
+            (ac_meta.action_space.clone(), "image")
+        }
     } else {
         (resolve_omni_action_space(&meta), "image")
     };
@@ -72,8 +115,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     let shared = SharedOmniModel::new(model);
     let mut planner = OmniPlanner::new(shared.clone(), sample, action_space.clone(), omni_planner_cfg)
         .map_err(|e| omni_error("omni plan", e))?;
-    let policy_guided = if let Some(ref policy_path) = args.policy {
-        let (ac, _ac_meta) = load_omni_policy(policy_path, device)?;
+    let policy_guided = if let Some((_, (ac, _))) = loaded_policy {
         planner = planner.with_actor_critic(ac).map_err(|e| omni_error("omni plan", e))?;
         true
     } else {
@@ -252,6 +294,11 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
 }
 
 fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
+    if let Some(ref policy) = args.policy
+        && policy.as_os_str().is_empty()
+    {
+        return Err(usage_err("--policy path must not be empty"));
+    }
     let check_pos = |name: &str, v: usize| -> Result<(), CliError> {
         if !bounds::POSITIVE_INT.contains_u64(v as u64) {
             return Err(invalid_config(format!("{name} must be at least 1, got {v}")));
@@ -391,12 +438,14 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
             wire_specs: vec![serde_json::to_value(&def).expect("objective serializes")],
             planner_objectives: vec![def],
             extra_terminal_penalty: 0.0,
+            has_survive: false,
         });
     }
 
     let mut planner_objectives = Vec::new();
     let mut wire_specs = Vec::new();
     let mut extra_terminal_penalty = 0.0f64;
+    let mut has_survive = false;
 
     for raw in specs {
         let trimmed = raw.trim();
@@ -509,6 +558,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                 if weight < 0.0 {
                     return Err(bad_objective(raw, "survive weight must be >= 0"));
                 }
+                has_survive = true;
                 extra_terminal_penalty += f64::from(weight);
                 wire_specs.push(json!({ "kind": "survive", "weight": weight }));
             }
@@ -521,7 +571,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
         }
     }
 
-    Ok(ParsedObjectives { planner_objectives, extra_terminal_penalty, wire_specs })
+    Ok(ParsedObjectives { planner_objectives, extra_terminal_penalty, has_survive, wire_specs })
 }
 
 fn parse_finite_f32(s: &str, raw: &str, label: &str) -> Result<f32, CliError> {
