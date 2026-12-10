@@ -126,7 +126,7 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let classes: Vec<String> = CLASS_NAMES.iter().map(|s| (*s).to_string()).collect();
 
     let mut mcfg =
-        OmniModelConfig::new(scale, [res_h as usize, res_w as usize], NUM_CLASSES, CONTEXT_LEN, action_cfg)
+        OmniModelConfig::new(scale, [res_w as usize, res_h as usize], NUM_CLASSES, CONTEXT_LEN, action_cfg)
             .with_class_names(classes)
             .with_reward_done(true)
             .with_iou_head(true)

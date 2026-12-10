@@ -287,6 +287,9 @@ impl Poe2BossArenaEnv {
         let mut danger_vec = [0.0f32; 2];
         let mut imminent_hit = false;
         for hz in &self.hazards {
+            if hz.detonated {
+                continue;
+            }
             let dx = self.hero_x - hz.x;
             let dy = self.hero_y - hz.y;
             let d = dx.hypot(dy);
@@ -372,6 +375,9 @@ impl Poe2BossArenaEnv {
         let mut ex = 0.0f32;
         let mut ey = 0.0f32;
         for hz in &self.hazards {
+            if hz.detonated {
+                continue;
+            }
             let dx = self.hero_x - hz.x;
             let dy = self.hero_y - hz.y;
             let d = dx.hypot(dy);
@@ -799,4 +805,63 @@ pub fn mixed_training_action(env: &Poe2BossArenaEnv, rng: &mut Rng, eps_random: 
 #[allow(dead_code)]
 pub fn default_poe2_sim(max_steps: u32) -> Poe2BossArenaEnv {
     Poe2BossArenaEnv::new(Poe2BossArenaEnv::default_config(IMG_SIZE, max_steps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detonated_hazard_does_not_trigger_dodge_or_bias_escape_dir() {
+        let mut env = Poe2BossArenaEnv::new(Poe2BossArenaEnv::default_config(64, 24));
+        env.hero_x = 0.0;
+        env.hero_y = 0.0;
+        env.hero_dir = [0.0, -1.0];
+        env.hero_hp = 1.0;
+        env.hero_mana = 0.0;
+        env.dodge_cd = 0;
+        env.projectiles.clear();
+        env.loot.clear();
+        env.enemies = vec![Enemy {
+            id: 99,
+            is_boss: true,
+            x: 0.0,
+            y: -0.40,
+            vx: 0.0,
+            vy: 0.0,
+            hp: 4.0,
+            max_hp: 4.0,
+            radius: 0.145,
+            attack_cd: 5,
+            stagger_ticks: 0,
+        }];
+        env.hazards = vec![AoeHazard {
+            id: 100,
+            x: 0.05,
+            y: 0.0,
+            radius: 0.34,
+            age: 2,
+            detonate_tick: 3,
+            detonated: false,
+        }];
+
+        // Active imminent hazard right on the hero MUST trigger Dodge Roll and Westward escape.
+        assert_eq!(env.oracle_action(), Action::Discrete(5));
+        let active_dir = env.compute_escape_dir();
+        assert!(active_dir[0] < -0.5, "expected Westward escape away from active hazard, got {active_dir:?}");
+
+        // Once detonated (fading visual tick), the hazard must be ignored by both oracle & escape_dir.
+        env.hazards[0].detonated = true;
+        env.hazards[0].age = 3;
+        assert_eq!(
+            env.oracle_action(),
+            Action::Discrete(0),
+            "already-detonated hazard must not trigger a wasted Dodge Roll"
+        );
+        assert_eq!(
+            env.compute_escape_dir(),
+            [0.0, -1.0],
+            "already-detonated hazard must not bias compute_escape_dir away from hero_dir"
+        );
+    }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GPU Open-Vocabulary (GroundingDINO / YOLO-World) + PoE2 Domain-Fused Auto-Labeler.
+"""GPU Open-Vocabulary (GroundingDINO) + PoE2 Domain-Fused Auto-Labeler.
 
 Runs on Google Colab GPU (T4 / L4 / A100 / H100) or any CUDA/CPU machine to produce
 FOLO `WorldBoxSidecar` files (`train_boxes.json`, `val_boxes.json`) across the 5 PoE2
@@ -14,7 +14,6 @@ combat classes:
 
 Requirements (Colab GPU):
     pip install transformers torch opencv-python-headless pillow numpy
-    (or `ultralytics` when using `--backend yoloworld`)
 """
 
 import argparse
@@ -40,8 +39,8 @@ GDINO_PROMPT = (
 
 PROMPT_KEYWORDS = [
     (4, ("text", "label", "tag", "treasure", "chest")),
-    (2, ("fire", "explosion", "laser", "magic", "lightning", "lava", "blast", "beam", "ring")),
     (3, ("orb", "fireball", "arrow", "bolt", "sphere", "projectile")),
+    (2, ("fire", "explosion", "laser", "magic", "lightning", "lava", "blast", "beam", "ring")),
     (0, ("knight", "warrior", "mage", "character", "hero", "person")),
     (1, ("monster", "boss", "creature", "demon", "enemy", "skeleton", "tentacle", "beast", "golem", "zombie")),
 ]

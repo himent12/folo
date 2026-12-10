@@ -22,7 +22,8 @@ use image::{ImageBuffer, Rgb, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, NUM_ACTIONS, parse_arg_str, tactical_threat_risk,
+    ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, CriticPath, NUM_ACTIONS, argmax_finite, finite_f32, finite_f64,
+    parse_arg_str, resolve_critic_path, serialize_finite_json_pretty, tactical_threat_risk,
     validate_known_flags, work_dir_from_args,
 };
 
@@ -121,6 +122,44 @@ struct VideoTelemetryReport {
     clips: Vec<ClipTelemetry>,
 }
 
+fn validate_clips_manifest(manifest: &ClipsManifest) -> Result<(), Box<dyn std::error::Error>> {
+    if manifest.model_hz == 0 {
+        return Err("clips_manifest.json has model_hz=0 (expected > 0)".into());
+    }
+    if manifest.video_fps == 0 {
+        return Err("clips_manifest.json has video_fps=0 (expected > 0)".into());
+    }
+    if manifest.clips.is_empty() {
+        return Err("clips_manifest.json contains zero clips".into());
+    }
+    for clip in &manifest.clips {
+        if clip.model_ticks == 0 {
+            return Err(format!("clip `{}` has model_ticks=0 (expected > 0)", clip.clip_id).into());
+        }
+        let need_acts = clip.model_ticks.saturating_sub(1);
+        if clip.actions_4hz.len() < need_acts {
+            return Err(format!(
+                "clip `{}` has {} actions_4hz entries (expected >= {need_acts} for {} model_ticks)",
+                clip.clip_id,
+                clip.actions_4hz.len(),
+                clip.model_ticks
+            )
+            .into());
+        }
+        if clip.hp_4hz.iter().any(|v| !v.is_finite())
+            || clip.mana_4hz.iter().any(|v| !v.is_finite())
+            || clip.flow_speed_4hz.iter().any(|v| !v.is_finite())
+        {
+            return Err(format!(
+                "clip `{}` contains non-finite hp_4hz / mana_4hz / flow_speed_4hz values",
+                clip.clip_id
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn load_rgb_image(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
     let rgb = image::open(path)?.to_rgb8();
     let (w, h) = rgb.dimensions();
@@ -128,28 +167,51 @@ fn load_rgb_image(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
 }
 
 fn dets_to_out(dets: &[Detection], w: f32, h: f32) -> Vec<BoxOut> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
     dets.iter()
-        .map(|d| {
+        .filter(|d| {
+            d.bbox.x1.is_finite()
+                && d.bbox.y1.is_finite()
+                && d.bbox.x2.is_finite()
+                && d.bbox.y2.is_finite()
+                && d.score.is_finite()
+        })
+        .filter_map(|d| {
             let x1 = (d.bbox.x1 / w).clamp(0.0, 1.0);
             let y1 = (d.bbox.y1 / h).clamp(0.0, 1.0);
             let x2 = (d.bbox.x2 / w).clamp(0.0, 1.0);
             let y2 = (d.bbox.y2 / h).clamp(0.0, 1.0);
-            BoxOut {
+            if !(x2 > x1 && y2 > y1) {
+                return None;
+            }
+            Some(BoxOut {
                 class_id: d.class,
                 class_name: CLASS_NAMES.get(d.class as usize).copied().unwrap_or("obj").to_string(),
                 cx: 0.5 * (x1 + x2),
                 cy: 0.5 * (y1 + y2),
-                w: (x2 - x1).max(0.0),
-                h: (y2 - y1).max(0.0),
-                score: d.score,
-            }
+                w: x2 - x1,
+                h: y2 - y1,
+                score: finite_f32(d.score),
+            })
         })
         .collect()
 }
 
 fn dets_threat(dets: &[Detection], w: f32, h: f32, hp_pct: f32) -> f64 {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return 0.0;
+    }
     let tuples: Vec<(u32, f32, f32, f32, f32)> = dets
         .iter()
+        .filter(|d| {
+            d.bbox.x1.is_finite()
+                && d.bbox.y1.is_finite()
+                && d.bbox.x2.is_finite()
+                && d.bbox.y2.is_finite()
+                && d.score.is_finite()
+        })
         .map(|d| {
             (
                 d.class,
@@ -160,7 +222,7 @@ fn dets_threat(dets: &[Detection], w: f32, h: f32, hp_pct: f32) -> f64 {
             )
         })
         .collect();
-    f64::from(tactical_threat_risk(&tuples, hp_pct))
+    finite_f64(f64::from(tactical_threat_risk(&tuples, hp_pct)))
 }
 
 fn save_png(img: &Image, path: &Path, sz: u32) -> Result<(), Box<dyn std::error::Error>> {
@@ -172,14 +234,22 @@ fn save_png(img: &Image, path: &Path, sz: u32) -> Result<(), Box<dyn std::error:
 }
 
 fn build_callout_banner(chosen_id: u32, hp_pct: f32, cur_risk: f64, fut2: &[BoxOut]) -> String {
+    let hp = if hp_pct.is_finite() { hp_pct.clamp(0.0, 1.0) } else { 0.85 };
+    let hp_100 = hp * 100.0;
+    if chosen_id == 7 {
+        return if hp < 0.40 {
+            format!("POP LIFE FLASK — HP CRITICAL ({hp_100:.0}%)!")
+        } else {
+            format!("POP LIFE FLASK — RECOVER LIFE ({hp_100:.0}%)")
+        };
+    }
+    if hp < 0.40 {
+        let act_label =
+            ACTION_NAMES.get(chosen_id as usize).copied().unwrap_or("HOLD & ATTACK").to_uppercase();
+        return format!("{act_label} — HP CRITICAL ({hp_100:.0}%)!");
+    }
     let has_aoe = fut2.iter().any(|b| b.class_id == 2);
     let has_proj = fut2.iter().any(|b| b.class_id == 3);
-    if hp_pct < 0.40 {
-        return format!("POP LIFE FLASK — HP CRITICAL ({:.0}%)!", hp_pct * 100.0);
-    }
-    if chosen_id == 7 {
-        return format!("POP LIFE FLASK — RECOVER LIFE ({:.0}%)", hp_pct * 100.0);
-    }
     match chosen_id {
         5 if has_aoe => "DODGE ROLL — BOSS AOE SLAM IN +0.5s!".to_string(),
         5 if has_proj => "DODGE ROLL — INCOMING PROJECTILE VOLLEY!".to_string(),
@@ -191,6 +261,57 @@ fn build_callout_banner(chosen_id: u32, hp_pct: f32, cur_risk: f64, fut2: &[BoxO
         1..=4 => format!("{} — MAINTAIN KITING ANGLE", ACTION_NAMES[chosen_id as usize].to_uppercase()),
         _ => "HOLD & ATTACK — PRESSURE TARGET".to_string(),
     }
+}
+
+fn score_video_branches(
+    cum_r: &[f64; NUM_ACTIONS],
+    max_d: &[f64; NUM_ACTIONS],
+    mean_risk: &[f64; NUM_ACTIONS],
+    term_vals: &[f64],
+    branch_ok: &[bool; NUM_ACTIONS],
+    disc: f64,
+    hp_pct: f32,
+) -> (Vec<ActionEvalOut>, usize) {
+    let hp = if hp_pct.is_finite() { hp_pct.clamp(0.0, 1.0) } else { 0.85 };
+    let mut branches = Vec::with_capacity(NUM_ACTIONS);
+    let mut argmax_scores = [f64::NEG_INFINITY; NUM_ACTIONS];
+    for a in 0..NUM_ACTIONS {
+        // Counteract offline-RL selection bias on Life Flask (observed only on healing ticks):
+        // boost when HP is depleted, and gate/penalize wasteful flasks when HP is healthy.
+        let flask_gate = if a == 7 {
+            if hp < 0.45 {
+                1.10 * f64::from(0.50 - hp)
+            } else if hp < 0.68 {
+                0.0
+            } else if hp < 0.82 {
+                -0.65
+            } else {
+                -1.35
+            }
+        } else {
+            0.0
+        };
+        let tv = term_vals.get(a).copied().unwrap_or(0.0);
+        let raw_score = if branch_ok[a] && tv.is_finite() {
+            cum_r[a] + disc * tv - 0.55 * mean_risk[a] - 1.5 * max_d[a] + flask_gate
+        } else {
+            f64::NEG_INFINITY
+        };
+        if raw_score.is_finite() {
+            argmax_scores[a] = raw_score;
+        }
+        branches.push(ActionEvalOut {
+            action_id: a as u32,
+            action_name: ACTION_NAMES[a].to_string(),
+            cum_reward: finite_f64(cum_r[a]),
+            threat_risk: finite_f64(mean_risk[a]),
+            max_done_prob: finite_f64(max_d[a]),
+            terminal_value: finite_f64(tv),
+            rl_score: finite_f64(raw_score),
+        });
+    }
+    let best_idx = argmax_finite(&argmax_scores);
+    (branches, best_idx)
 }
 
 fn load_model_device(path: &Path, device: Device) -> Result<FoloOmniModel, Box<dyn std::error::Error>> {
@@ -236,6 +357,16 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         &[],
     )?;
     let root = work_dir_from_args(args)?;
+    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string());
+    let out_dir = root.join(&out_subdir);
+    let demo_dir = root.join("video_demo");
+    let imag_dir = demo_dir.join("imagined");
+
+    let critic_path = resolve_critic_path(args, &out_dir)?;
+    let manifest: ClipsManifest =
+        serde_json::from_str(&fs::read_to_string(demo_dir.join("clips_manifest.json"))?)?;
+    validate_clips_manifest(&manifest)?;
+
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
     let device = match device_str.as_str() {
         "cpu" => Device::Cpu,
@@ -246,35 +377,21 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
     };
 
-    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string());
-    let out_dir = root.join(&out_subdir);
-    let demo_dir = root.join("video_demo");
-    let imag_dir = demo_dir.join("imagined");
     fs::create_dir_all(&imag_dir)?;
-
-    let manifest: ClipsManifest =
-        serde_json::from_str(&fs::read_to_string(demo_dir.join("clips_manifest.json"))?)?;
-    if manifest.clips.is_empty() {
-        return Err("clips_manifest.json contains zero clips".into());
-    }
 
     let model_path = out_dir.join("omni_poe2.folo");
     let model_roll = load_model_device(&model_path, device)?;
     let model_td = load_model_device(&model_path, device)?;
-    let [res_h, res_w] = model_roll.config().image_size;
+    let [res_w, res_h] = model_roll.config().image_size;
     let (wf, hf) = (res_w as f32, res_h as f32);
     let model_arch = format!("folo-omni-{:?}", model_roll.config().scale).to_lowercase();
     let model_params = model_roll.num_parameters() as u64;
 
-    let ac_path = parse_arg_str(args, "--actor-critic")?
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| out_dir.join("omni_actor_critic_poe2.folo"));
-    let ac_opt = if ac_path.exists() { Some(load_omni_actor_critic(&ac_path, device)?.0) } else { None };
-
-    let vh_path = parse_arg_str(args, "--value-head")?
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| out_dir.join("value_head_poe2.folo"));
-    let vh_opt = if vh_path.exists() { Some(WorldValueHead::load_folo(&vh_path, device)?) } else { None };
+    let (ac_opt, vh_opt) = match critic_path {
+        CriticPath::ActorCritic(p) => (Some(load_omni_actor_critic(&p, device)?.0), None),
+        CriticPath::ValueHead(p) => (None, Some(WorldValueHead::load_folo(&p, device)?)),
+        CriticPath::None => (None, None),
+    };
 
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 4).with_deterministic_init(true);
     let nms_det = NmsConfig { conf: 0.25, iou: 0.50, max_det: 24, ..NmsConfig::default() };
@@ -333,6 +450,7 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             let mut cum_r = [0.0f64; NUM_ACTIONS];
             let mut max_d = [0.0f64; NUM_ACTIONS];
             let mut mean_risk = [0.0f64; NUM_ACTIONS];
+            let mut branch_ok = [true; NUM_ACTIONS];
             let mut disc = 1.0f64;
             let mut step_ms_acc = 0.0f64;
             let mut h2_imgs = Vec::new();
@@ -346,14 +464,32 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 let rews = bstep.rewards()?.unwrap_or_else(|| vec![0.0; NUM_ACTIONS]);
                 let dones = bstep.done_probs()?.unwrap_or_else(|| vec![0.0; NUM_ACTIONS]);
                 step_ms_acc += ts.elapsed().as_secs_f64() * 1000.0;
+                if rews.len() != NUM_ACTIONS || dones.len() != NUM_ACTIONS {
+                    return Err(format!(
+                        "batched rollout returned {} rewards / {} done_probs (expected {NUM_ACTIONS})",
+                        rews.len(),
+                        dones.len()
+                    )
+                    .into());
+                }
                 let dets_all = if let Some(ref fp) = bstep.future_pyramid {
                     batched.decode_branch_detections(fp, &nms_fut, DEFAULT_IOU_FUSION_ALPHA)?
                 } else {
                     vec![Vec::new(); NUM_ACTIONS]
                 };
                 for a in 0..NUM_ACTIONS {
-                    cum_r[a] += disc * f64::from(rews[a]);
-                    max_d[a] = max_d[a].max(f64::from(dones[a]));
+                    let r = f64::from(rews[a]);
+                    if r.is_finite() {
+                        cum_r[a] += disc * r;
+                    } else {
+                        branch_ok[a] = false;
+                    }
+                    let d = f64::from(dones[a]);
+                    if d.is_finite() {
+                        max_d[a] = max_d[a].max(d.clamp(0.0, 1.0));
+                    } else {
+                        branch_ok[a] = false;
+                    }
                     mean_risk[a] += dets_threat(&dets_all[a], wf, hf, hp_pct) / 4.0;
                 }
                 disc *= 0.95;
@@ -367,39 +503,16 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             }
             let term_vals = eval_batched_values(ac_opt.as_ref(), vh_opt.as_ref(), &batched)?;
             let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
-
-            let mut branches = Vec::with_capacity(NUM_ACTIONS);
-            for a in 0..NUM_ACTIONS {
-                // Counteract offline-RL selection bias on Life Flask (observed only on healing ticks):
-                // boost when HP is depleted, and gate/penalize wasteful flasks when HP is healthy.
-                let flask_gate = if a == 7 {
-                    if hp_pct < 0.45 {
-                        1.10 * f64::from(0.50 - hp_pct)
-                    } else if hp_pct < 0.68 {
-                        0.0
-                    } else if hp_pct < 0.82 {
-                        -0.65
-                    } else {
-                        -1.35
-                    }
-                } else {
-                    0.0
-                };
-                let rl_score =
-                    cum_r[a] + disc * term_vals[a] - 0.55 * mean_risk[a] - 1.5 * max_d[a] + flask_gate;
-                branches.push(ActionEvalOut {
-                    action_id: a as u32,
-                    action_name: ACTION_NAMES[a].to_string(),
-                    cum_reward: cum_r[a],
-                    threat_risk: mean_risk[a],
-                    max_done_prob: max_d[a],
-                    terminal_value: term_vals[a],
-                    rl_score,
-                });
+            if term_vals.len() != NUM_ACTIONS {
+                return Err(format!(
+                    "batched critic returned {} values (expected {NUM_ACTIONS})",
+                    term_vals.len()
+                )
+                .into());
             }
-            let best_idx = (0..NUM_ACTIONS)
-                .max_by(|&i, &j| branches[i].rl_score.total_cmp(&branches[j].rl_score))
-                .unwrap();
+
+            let (branches, best_idx) =
+                score_video_branches(&cum_r, &max_d, &mean_risk, &term_vals, &branch_ok, disc, hp_pct);
 
             let h2_name = format!("{}_t{ti:02}_h2.png", clip.clip_id);
             let h4_name = format!("{}_t{ti:02}_h4.png", clip.clip_id);
@@ -422,16 +535,16 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 
             ticks_out.push(TickTelemetry {
                 tick_idx: ti,
-                clip_time_s: ti as f64 / manifest.model_hz as f64,
-                global_time_s: global_tick as f64 / manifest.model_hz as f64,
-                hp_pct,
-                mana_pct,
+                clip_time_s: finite_f64(ti as f64 / manifest.model_hz as f64),
+                global_time_s: finite_f64(global_tick as f64 / manifest.model_hz as f64),
+                hp_pct: finite_f32(hp_pct),
+                mana_pct: finite_f32(mana_pct),
                 observed_action: obs_act,
-                observed_flow_speed: obs_spd,
-                detect_ms,
-                plan_ms,
-                batched_step_ms: step_ms_acc / 4.0,
-                cur_threat_risk: cur_risk,
+                observed_flow_speed: finite_f32(obs_spd),
+                detect_ms: finite_f64(detect_ms),
+                plan_ms: finite_f64(plan_ms),
+                batched_step_ms: finite_f64(step_ms_acc / 4.0),
+                cur_threat_risk: finite_f64(cur_risk),
                 cur_boxes: dets_to_out(&td_out.detections, wf, hf),
                 fut_h2_boxes: fut2_out,
                 fut_h4_boxes: fut4_out,
@@ -478,11 +591,85 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         clips: clip_reports,
     };
     let tel_path = demo_dir.join("telemetry.json");
-    fs::write(&tel_path, serde_json::to_string_pretty(&report)?)?;
+    fs::write(&tel_path, serialize_finite_json_pretty(&report)?)?;
     println!(
         "\nSaved live PoE2 HUD telemetry ({global_tick} ticks) -> {} in {:.1}s",
         tel_path.display(),
         t0.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_vision::boxes::Xyxy;
+
+    fn sample_clip(ticks: usize, acts: Vec<u32>) -> VideoClipEntry {
+        VideoClipEntry {
+            clip_id: "clip_00".into(),
+            source_id: "src".into(),
+            scenario: "boss".into(),
+            title: "t".into(),
+            video_frames: ticks * 5,
+            model_ticks: ticks,
+            actions_4hz: acts,
+            hp_4hz: vec![0.8; ticks],
+            mana_4hz: vec![0.7; ticks],
+            flow_speed_4hz: vec![0.1; ticks.saturating_sub(1)],
+        }
+    }
+
+    #[test]
+    fn validate_clips_manifest_checks_rates_ticks_and_actions() {
+        let ok = ClipsManifest { video_fps: 20, model_hz: 4, clips: vec![sample_clip(4, vec![0, 1, 2])] };
+        assert!(validate_clips_manifest(&ok).is_ok());
+
+        let zero_hz =
+            ClipsManifest { video_fps: 20, model_hz: 0, clips: vec![sample_clip(4, vec![0, 1, 2])] };
+        assert!(validate_clips_manifest(&zero_hz).is_err());
+
+        let zero_fps =
+            ClipsManifest { video_fps: 0, model_hz: 4, clips: vec![sample_clip(4, vec![0, 1, 2])] };
+        assert!(validate_clips_manifest(&zero_fps).is_err());
+
+        let zero_ticks = ClipsManifest { video_fps: 20, model_hz: 4, clips: vec![sample_clip(0, vec![])] };
+        assert!(validate_clips_manifest(&zero_ticks).is_err());
+
+        let short_acts =
+            ClipsManifest { video_fps: 20, model_hz: 4, clips: vec![sample_clip(4, vec![0, 1])] };
+        assert!(validate_clips_manifest(&short_acts).is_err());
+    }
+
+    #[test]
+    fn callout_banner_matches_chosen_action_at_critical_hp() {
+        assert_eq!(build_callout_banner(7, 0.32, 0.5, &[]), "POP LIFE FLASK — HP CRITICAL (32%)!");
+        assert_eq!(build_callout_banner(5, 0.32, 0.5, &[]), "DODGE ROLL — HP CRITICAL (32%)!");
+        assert_eq!(build_callout_banner(1, 0.25, 0.5, &[]), "MOVE/KITE NORTH — HP CRITICAL (25%)!");
+        assert_eq!(build_callout_banner(7, 0.65, 0.2, &[]), "POP LIFE FLASK — RECOVER LIFE (65%)");
+    }
+
+    #[test]
+    fn video_branch_scoring_sanitizes_nan_and_inf_for_argmax_and_json() {
+        let cum_r = [0.1, 0.2, 0.3, 0.6, 0.0, 0.9, 0.2, 0.1];
+        let max_d = [0.0; NUM_ACTIONS];
+        let mean_risk = [0.1; NUM_ACTIONS];
+        let term_vals = [0.1, f64::NAN, 0.1, 0.4, f64::INFINITY, 0.5, 0.1, 0.1];
+        let mut branch_ok = [true; NUM_ACTIONS];
+        branch_ok[5] = false; // non-finite rollout reward/done
+        let (branches, best_idx) =
+            score_video_branches(&cum_r, &max_d, &mean_risk, &term_vals, &branch_ok, 0.8, 0.85);
+        assert_eq!(best_idx, 3, "finite branch 3 must win over NaN/Inf branches");
+        let json = serialize_finite_json_pretty(&branches).expect("all branch floats must be finite");
+        assert!(!json.contains("null"));
+
+        let dets = vec![
+            Detection { bbox: Xyxy::new(f32::NAN, 0.0, 10.0, 10.0), score: 0.9, class: 1 },
+            Detection { bbox: Xyxy::new(10.0, 10.0, 30.0, 30.0), score: f32::INFINITY, class: 1 },
+            Detection { bbox: Xyxy::new(20.0, 20.0, 50.0, 50.0), score: 0.75, class: 2 },
+        ];
+        let out = dets_to_out(&dets, 192.0, 192.0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].class_id, 2);
+    }
 }

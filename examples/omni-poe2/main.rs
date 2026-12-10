@@ -25,12 +25,13 @@ mod sim_eval;
 mod train;
 mod video_infer;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use folo_api::OmniPlanObjective;
 use folo_data::world::ActionSpace;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const IMG_SIZE: u32 = 192;
 pub const FPS: f64 = 4.0;
@@ -184,13 +185,125 @@ pub fn work_dir_from_args(args: &[String]) -> Result<PathBuf, Box<dyn std::error
         .unwrap_or_else(|| PathBuf::from("work-omni-poe2")))
 }
 
+/// Selected terminal critic checkpoint for `eval` and `video-infer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CriticPath {
+    None,
+    ActorCritic(PathBuf),
+    ValueHead(PathBuf),
+}
+
+/// Resolve `--actor-critic` / `--value-head` flags cleanly:
+/// - Rejects passing both flags explicitly (mutually exclusive).
+/// - Fails loudly if an explicitly supplied path does not exist as a file.
+/// - When `--value-head` is explicitly passed, skips auto-discovering `omni_actor_critic_poe2.folo`.
+/// - When neither is passed, auto-discovers `omni_actor_critic_poe2.folo`, then `value_head_poe2.folo`.
+pub fn resolve_critic_path(
+    args: &[String],
+    out_dir: &Path,
+) -> Result<CriticPath, Box<dyn std::error::Error>> {
+    let explicit_ac = parse_arg_str(args, "--actor-critic")?.map(PathBuf::from);
+    let explicit_vh = parse_arg_str(args, "--value-head")?.map(PathBuf::from);
+    match (explicit_ac, explicit_vh) {
+        (Some(_), Some(_)) => {
+            Err("flags `--actor-critic` and `--value-head` are mutually exclusive; specify at most one"
+                .into())
+        }
+        (Some(path), None) => {
+            if !path.is_file() {
+                return Err(format!("explicit `--actor-critic` file not found: `{}`", path.display()).into());
+            }
+            Ok(CriticPath::ActorCritic(path))
+        }
+        (None, Some(path)) => {
+            if !path.is_file() {
+                return Err(format!("explicit `--value-head` file not found: `{}`", path.display()).into());
+            }
+            Ok(CriticPath::ValueHead(path))
+        }
+        (None, None) => {
+            let default_ac = out_dir.join("omni_actor_critic_poe2.folo");
+            if default_ac.is_file() {
+                return Ok(CriticPath::ActorCritic(default_ac));
+            }
+            let default_vh = out_dir.join("value_head_poe2.folo");
+            if default_vh.is_file() {
+                return Ok(CriticPath::ValueHead(default_vh));
+            }
+            Ok(CriticPath::None)
+        }
+    }
+}
+
+/// Return `v` if finite, else `0.0` so non-finite values never leak into JSON telemetry or reports.
+pub fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Return `v` if finite, else `0.0`.
+pub fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Argmax over branch scores that maps any non-finite (`NaN`/`±Inf`) score to `f64::NEG_INFINITY`
+/// so a `NaN` or `+Inf` branch can never beat valid finite scores.
+pub fn argmax_finite(scores: &[f64]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = f64::NEG_INFINITY;
+    for (i, &s) in scores.iter().enumerate() {
+        let v = if s.is_finite() { s } else { f64::NEG_INFINITY };
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
+fn find_json_null_path(val: &Value, path: &str) -> Option<String> {
+    match val {
+        Value::Null => Some(path.to_string()),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if let Some(found) = find_json_null_path(item, &format!("{path}[{i}]")) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                if let Some(found) = find_json_null_path(v, &child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Serialize a report/telemetry struct with no optional fields and fail if any `NaN`/`Inf` float
+/// serialized as JSON `null`.
+pub fn serialize_finite_json_pretty<T: Serialize>(value: &T) -> Result<String, Box<dyn std::error::Error>> {
+    let json_val = serde_json::to_value(value)?;
+    if let Some(null_path) = find_json_null_path(&json_val, "") {
+        return Err(format!("refusing to write non-finite float (JSON null) at `{null_path}`").into());
+    }
+    Ok(serde_json::to_string_pretty(&json_val)?)
+}
+
 /// Scalar PoE2 tactical danger around the center-tracked hero in `[0.0, 2.5]` computed from
 /// normalized entity boxes `(class_id, cx, cy, w, h)` and optional `hp_pct in [0, 1]`.
 pub fn tactical_threat_risk(boxes: &[(u32, f32, f32, f32, f32)], hp_pct: f32) -> f32 {
     // Anchor hero near center (PoE2 camera tracks the hero at ~(0.50, 0.46)).
     let (mut px, mut py) = (0.50f32, 0.46f32);
     let mut best_center_d = f32::INFINITY;
-    for &(cls, cx, cy, _, _) in boxes {
+    for &(cls, cx, cy, w, h) in boxes {
+        if !cx.is_finite() || !cy.is_finite() || !w.is_finite() || !h.is_finite() {
+            continue;
+        }
         if cls == 0 {
             let d = (cx - 0.50).hypot(cy - 0.46);
             if d < 0.20 && d < best_center_d {
@@ -203,33 +316,40 @@ pub fn tactical_threat_risk(boxes: &[(u32, f32, f32, f32, f32)], hp_pct: f32) ->
 
     let mut risks = Vec::with_capacity(boxes.len());
     for &(cls, cx, cy, w, h) in boxes {
+        if !cx.is_finite() || !cy.is_finite() || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+            continue;
+        }
         let dist = (cx - px).hypot(cy - py);
-        match cls {
+        if !dist.is_finite() {
+            continue;
+        }
+        let risk = match cls {
             // 2: aoe_hazard (telegraphed slam zones & ground pools)
             2 => {
                 let rad = 0.5 * w.hypot(h).max(0.08);
                 let inside = (1.0 - (dist / (rad + 0.12)).min(1.0)).powf(1.3);
-                if inside > 0.02 {
-                    risks.push(1.65 * inside);
-                }
+                (inside > 0.02).then_some(1.65 * inside)
             }
             // 3: projectile (incoming bolts/orbs/beams)
             3 => {
                 let prox = (1.0 - (dist / 0.28).min(1.0)).powi(2);
-                if prox > 0.02 {
-                    risks.push(1.20 * prox);
-                }
+                (prox > 0.02).then_some(1.20 * prox)
             }
             // 1: enemy (boss/elite melee pressure)
             1 => {
                 let rad = 0.5 * w.max(h);
                 let prox = (1.0 - ((dist - rad * 0.5).max(0.0) / 0.25).min(1.0)).powf(1.5);
-                if prox > 0.02 {
+                (prox > 0.02).then(|| {
                     let boss_boost = if w * h > 0.022 { 1.35 } else { 0.80 };
-                    risks.push(boss_boost * prox);
-                }
+                    boss_boost * prox
+                })
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(r) = risk
+            && r.is_finite()
+        {
+            risks.push(r);
         }
     }
     if risks.is_empty() {
@@ -238,14 +358,16 @@ pub fn tactical_threat_risk(boxes: &[(u32, f32, f32, f32, f32)], hp_pct: f32) ->
     risks.sort_by(|a, b| b.total_cmp(a));
     let top = risks[0];
     let rest: f32 = risks[1..].iter().sum();
-    let hp_mult = if hp_pct < 0.35 {
+    let hp = if hp_pct.is_finite() { hp_pct.clamp(0.0, 1.0) } else { 0.8 };
+    let hp_mult = if hp < 0.35 {
         1.35
-    } else if hp_pct < 0.60 {
+    } else if hp < 0.60 {
         1.12
     } else {
         1.0
     };
-    ((top + 0.28 * rest) * hp_mult).clamp(0.0, 2.5)
+    let total = ((top + 0.28 * rest) * hp_mult).clamp(0.0, 2.5);
+    if total.is_finite() { total } else { 0.0 }
 }
 
 fn print_usage() {
@@ -350,5 +472,69 @@ mod tests {
         let classes: Vec<String> = CLASS_NAMES.iter().map(|s| (*s).to_string()).collect();
         let scorer = folo_omni::ObjectAwareBranchScorer::new(poe2_objectives(), &classes, NUM_CLASSES);
         assert!(scorer.is_ok(), "poe2_objectives should validate cleanly: {scorer:?}");
+    }
+
+    #[test]
+    fn resolve_critic_path_honors_explicit_flags_and_rejects_missing_or_both() {
+        let td = folo_test_support::TestDir::new("poe2-critic-resolve");
+        let out_dir = td.path();
+        let default_ac = out_dir.join("omni_actor_critic_poe2.folo");
+        let default_vh = out_dir.join("value_head_poe2.folo");
+        let custom_vh = out_dir.join("custom_vh.folo");
+        let missing = out_dir.join("does_not_exist.folo");
+
+        // Empty out_dir -> auto-discovers None.
+        assert_eq!(resolve_critic_path(&[], out_dir).unwrap(), CriticPath::None);
+
+        // Only default value head exists -> auto-discovers ValueHead.
+        std::fs::write(&default_vh, b"vh").unwrap();
+        assert_eq!(resolve_critic_path(&[], out_dir).unwrap(), CriticPath::ValueHead(default_vh.clone()));
+
+        // Both defaults exist -> auto-discovers ActorCritic by default.
+        std::fs::write(&default_ac, b"ac").unwrap();
+        assert_eq!(resolve_critic_path(&[], out_dir).unwrap(), CriticPath::ActorCritic(default_ac.clone()));
+
+        // Explicit --value-head MUST NOT auto-discover default ActorCritic!
+        std::fs::write(&custom_vh, b"custom").unwrap();
+        let args_vh = vec!["--value-head".to_string(), custom_vh.display().to_string()];
+        assert_eq!(resolve_critic_path(&args_vh, out_dir).unwrap(), CriticPath::ValueHead(custom_vh.clone()));
+
+        // Explicit missing --actor-critic or --value-head MUST fail loudly (never fall back to None).
+        let args_missing_ac = vec!["--actor-critic".to_string(), missing.display().to_string()];
+        assert!(resolve_critic_path(&args_missing_ac, out_dir).is_err());
+        let args_missing_vh = vec!["--value-head".to_string(), missing.display().to_string()];
+        assert!(resolve_critic_path(&args_missing_vh, out_dir).is_err());
+
+        // Passing both explicitly MUST error as mutually exclusive.
+        let args_both = vec![
+            "--actor-critic".to_string(),
+            default_ac.display().to_string(),
+            "--value-head".to_string(),
+            custom_vh.display().to_string(),
+        ];
+        let err = resolve_critic_path(&args_both, out_dir).unwrap_err().to_string();
+        assert!(err.contains("mutually exclusive"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn argmax_finite_rejects_nan_and_inf_and_strict_json_blocks_nulls() {
+        assert_eq!(argmax_finite(&[-10.0, f64::NAN, f64::INFINITY, -2.5]), 3);
+        assert_eq!(argmax_finite(&[f64::NAN, f64::NEG_INFINITY, f64::INFINITY]), 0);
+        assert_eq!(argmax_finite(&[0.2, 0.9, 0.5]), 1);
+
+        let risk = tactical_threat_risk(
+            &[(0, f32::NAN, 0.46, 0.1, 0.1), (2, 0.50, 0.46, f32::INFINITY, 0.2), (1, 0.55, 0.46, 0.1, 0.1)],
+            f32::NAN,
+        );
+        assert!(risk.is_finite() && (0.0..=2.5).contains(&risk));
+
+        #[derive(Serialize)]
+        struct Sample {
+            ok: f64,
+            bad: f64,
+        }
+        assert!(serialize_finite_json_pretty(&Sample { ok: 1.0, bad: f64::NAN }).is_err());
+        assert!(serialize_finite_json_pretty(&Sample { ok: 1.0, bad: f64::INFINITY }).is_err());
+        assert!(serialize_finite_json_pretty(&Sample { ok: 1.0, bad: 2.5 }).is_ok());
     }
 }

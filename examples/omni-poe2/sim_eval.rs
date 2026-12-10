@@ -32,8 +32,8 @@ use serde::Serialize;
 
 use crate::sim::Poe2BossArenaEnv;
 use crate::{
-    CLASS_NAMES, CONTEXT_LEN, NUM_CLASSES, parse_arg, parse_arg_str, poe2_objectives, validate_known_flags,
-    work_dir_from_args,
+    CLASS_NAMES, CONTEXT_LEN, NUM_CLASSES, finite_f64, parse_arg, parse_arg_str, poe2_objectives,
+    serialize_finite_json_pretty, validate_known_flags, work_dir_from_args,
 };
 
 fn sync_dev(dev: Device) {
@@ -78,6 +78,39 @@ pub struct SimEvalReport {
     pub policies: Vec<SimPolicyMetrics>,
 }
 
+fn validate_sim_eval_args(
+    episodes: usize,
+    max_steps: u32,
+    horizon: usize,
+    beam_width: usize,
+    sample_steps: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if episodes == 0 {
+        return Err("--episodes must be >= 1".into());
+    }
+    if max_steps == 0 {
+        return Err("--max-steps must be >= 1".into());
+    }
+    if horizon == 0 {
+        return Err("--horizon must be >= 1".into());
+    }
+    if beam_width == 0 {
+        return Err("--beam-width must be >= 1".into());
+    }
+    if sample_steps == 0 {
+        return Err("--sample-steps must be >= 1".into());
+    }
+    Ok(())
+}
+
+fn square_sim_size(image_size: [usize; 2]) -> Result<u32, Box<dyn std::error::Error>> {
+    let [res_w, res_h] = image_size;
+    if res_w != res_h {
+        return Err(format!("sim-eval requires square model image_size, got {res_w}x{res_h}").into());
+    }
+    u32::try_from(res_w).map_err(|_| format!("invalid model image_size {res_w}x{res_h}").into())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_sim_policy<F>(
     policy_name: &str,
@@ -87,9 +120,15 @@ fn run_sim_policy<F>(
     seed: u64,
     dev: Device,
     mut choose_action: F,
-) -> SimPolicyMetrics
+) -> Result<SimPolicyMetrics, Box<dyn std::error::Error>>
 where
-    F: FnMut(&Poe2BossArenaEnv, &[Image], &[Action], &ActionSpace, usize) -> (Action, f64),
+    F: FnMut(
+        &Poe2BossArenaEnv,
+        &[Image],
+        &[Action],
+        &ActionSpace,
+        usize,
+    ) -> Result<(Action, f64), Box<dyn std::error::Error>>,
 {
     let warmup = CONTEXT_LEN.saturating_sub(1);
     let mut tot_ret = 0.0f64;
@@ -134,11 +173,11 @@ where
             }
             let f_start = frames.len().saturating_sub(CONTEXT_LEN);
             let a_start = actions.len().saturating_sub(CONTEXT_LEN - 1);
-            let (act, ms) = choose_action(&env, &frames[f_start..], &actions[a_start..], &space, ep_idx);
+            let (act, ms) = choose_action(&env, &frames[f_start..], &actions[a_start..], &space, ep_idx)?;
             let out = env.step(&act);
             ep_ret += f64::from(out.reward);
             ep_steps += 1;
-            plan_ms += ms;
+            plan_ms += finite_f64(ms);
             plan_calls += 1;
             actions.push(act);
             frames.push(out.frame);
@@ -162,22 +201,22 @@ where
 
     sync_dev(dev);
     let n = episodes.max(1) as f64;
-    let ms_mean = if plan_calls > 0 { plan_ms / plan_calls as f64 } else { 0.0 };
-    SimPolicyMetrics {
+    let ms_mean = if plan_calls > 0 { finite_f64(plan_ms / plan_calls as f64) } else { 0.0 };
+    Ok(SimPolicyMetrics {
         policy_name: policy_name.to_string(),
         episodes,
-        mean_return: tot_ret / n,
-        mean_survival_steps: tot_steps / n,
-        boss_kill_rate_pct: 100.0 * kills as f64 / n,
-        hero_death_rate_pct: 100.0 * deaths as f64 / n,
-        mean_damage_dealt: dmg_dealt / n,
-        mean_damage_taken: dmg_taken / n,
-        mean_clutch_dodges: clutch_dodges / n,
-        mean_flasks_used: flasks / n,
-        mean_bursts_used: bursts / n,
+        mean_return: finite_f64(tot_ret / n),
+        mean_survival_steps: finite_f64(tot_steps / n),
+        boss_kill_rate_pct: finite_f64(100.0 * kills as f64 / n),
+        hero_death_rate_pct: finite_f64(100.0 * deaths as f64 / n),
+        mean_damage_dealt: finite_f64(dmg_dealt / n),
+        mean_damage_taken: finite_f64(dmg_taken / n),
+        mean_clutch_dodges: finite_f64(clutch_dodges / n),
+        mean_flasks_used: finite_f64(flasks / n),
+        mean_bursts_used: finite_f64(bursts / n),
         plan_ms_mean: ms_mean,
-        plan_hz: if ms_mean > 0.0 { 1000.0 / ms_mean } else { 0.0 },
-    }
+        plan_hz: if ms_mean > 0.0 { finite_f64(1000.0 / ms_mean) } else { 0.0 },
+    })
 }
 
 fn eval_sim_temporal(
@@ -220,7 +259,7 @@ fn eval_sim_temporal(
         }
         for fusion_on in [false, true] {
             td.set_use_predictive_fusion(fusion_on);
-            td.reset(&frames[0], (ep * 17 + usize::from(fusion_on)) as u64)?;
+            td.reset(&frames[0], (ep * 17) as u64)?;
             for f in 1..frames.len() {
                 let is_blackout = f == 6 || f == 11;
                 let feed = if is_blackout {
@@ -262,10 +301,10 @@ fn eval_sim_temporal(
         *slot = rc.per_class.iter().find(|r| r.class == c as u32).map_or(0.0, |r| f64::from(r.map50));
     }
     Ok(SimTemporalCheck {
-        clean_map50: f64::from(rc.map50),
-        blackout_stateless_map50: f64::from(roff.map50),
-        blackout_temporal_map50: f64::from(ron.map50),
-        clean_per_class: pc,
+        clean_map50: finite_f64(f64::from(rc.map50)),
+        blackout_stateless_map50: finite_f64(f64::from(roff.map50)),
+        blackout_temporal_map50: finite_f64(f64::from(ron.map50)),
+        clean_per_class: pc.map(finite_f64),
     })
 }
 
@@ -288,6 +327,16 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let root = work_dir_from_args(args)?;
+    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out_sim".to_string());
+    let out_dir = root.join(&out_subdir);
+    let episodes: usize = parse_arg(args, "--episodes", 12)?;
+    let max_steps: u32 = parse_arg(args, "--max-steps", 36)?;
+    let horizon: usize = parse_arg(args, "--horizon", 3)?;
+    let beam_width: usize = parse_arg(args, "--beam-width", 4)?;
+    let sample_steps: usize = parse_arg(args, "--sample-steps", 2)?;
+    let seed: u64 = parse_arg(args, "--seed", 2026)?;
+    validate_sim_eval_args(episodes, max_steps, horizon, beam_width, sample_steps)?;
+
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
     let device = match device_str.as_str() {
         "cpu" => Device::Cpu,
@@ -298,23 +347,13 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("invalid --device `{other}` (expected `gpu` or `cpu`)").into()),
     };
 
-    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out_sim".to_string());
-    let out_dir = root.join(&out_subdir);
-    let episodes: usize = parse_arg(args, "--episodes", 12)?;
-    let max_steps: u32 = parse_arg(args, "--max-steps", 36)?;
-    let horizon: usize = parse_arg(args, "--horizon", 3)?;
-    let beam_width: usize = parse_arg(args, "--beam-width", 4)?;
-    let sample_steps: usize = parse_arg(args, "--sample-steps", 2)?;
-    let seed: u64 = parse_arg(args, "--seed", 2026)?;
-
     let model_path = out_dir.join("omni_poe2.folo");
     let (mut omni_model, _) = load_omni_weights(&model_path)?;
     if !device.is_cpu() {
         omni_model.to_device(device)?;
     }
     omni_model.eval();
-    let [h, w] = omni_model.config().image_size;
-    let size = w.min(h) as u32;
+    let size = square_sim_size(omni_model.config().image_size)?;
     let model_arch = format!("folo-omni-{:?}", omni_model.config().scale).to_lowercase();
     let model_params = omni_model.num_parameters() as u64;
 
@@ -385,16 +424,12 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             |_, frames, acts, sp, ep_idx| {
                 sync_dev(device);
                 let ts = Instant::now();
-                rl_eng
-                    .reset_frames_with_actions(frames, acts, Some(seed ^ ep_idx as u64))
-                    .expect("reset_frames_with_actions");
-                let a = ac
-                    .select_action(rl_eng.omni_model(), rl_eng.state(), sp, true, &mut rl_rng)
-                    .expect("select_action");
+                rl_eng.reset_frames_with_actions(frames, acts, Some(seed ^ ep_idx as u64))?;
+                let a = ac.select_action(rl_eng.omni_model(), rl_eng.state(), sp, true, &mut rl_rng)?;
                 sync_dev(device);
-                (a, ts.elapsed().as_secs_f64() * 1000.0)
+                Ok((a, ts.elapsed().as_secs_f64() * 1000.0))
             },
-        );
+        )?;
         policies.push(m_actor);
 
         // 2. Policy-Guided GPU MPC (OmniPlanner + OmniActorCritic)
@@ -421,12 +456,11 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 sync_dev(device);
                 let ts = Instant::now();
-                let res =
-                    pg_planner.plan_from_context_frames_with_actions(frames, acts).expect("pg mpc plan");
+                let res = pg_planner.plan_from_context_frames_with_actions(frames, acts)?;
                 sync_dev(device);
-                (res.best_action, ts.elapsed().as_secs_f64() * 1000.0)
+                Ok((res.best_action, ts.elapsed().as_secs_f64() * 1000.0))
             },
-        );
+        )?;
         policies.push(m_pg);
     }
 
@@ -450,11 +484,11 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             sync_dev(device);
             let ts = Instant::now();
-            let res = oa_planner.plan_from_context_frames_with_actions(frames, acts).expect("oa mpc plan");
+            let res = oa_planner.plan_from_context_frames_with_actions(frames, acts)?;
             sync_dev(device);
-            (res.best_action, ts.elapsed().as_secs_f64() * 1000.0)
+            Ok((res.best_action, ts.elapsed().as_secs_f64() * 1000.0))
         },
-    );
+    )?;
     policies.push(m_oa);
 
     // 4. Scripted Tactical Oracle (upper bound)
@@ -465,8 +499,8 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         max_steps,
         seed,
         Device::Cpu,
-        |env, _, _, _, _| (env.oracle_action(), 0.005),
-    );
+        |env, _, _, _, _| Ok((env.oracle_action(), 0.005)),
+    )?;
     policies.push(m_oracle);
 
     // 5. Random Baseline
@@ -478,8 +512,8 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         max_steps,
         seed,
         Device::Cpu,
-        |_, _, _, sp, _| (Action::Discrete(rand_rng.below(sp.size()) as u32), 0.001),
-    );
+        |_, _, _, sp, _| Ok((Action::Discrete(rand_rng.below(sp.size()) as u32), 0.001)),
+    )?;
     policies.push(m_rand);
 
     println!("\n--- Closed-Loop PoE2 Boss Arena Showdown ---");
@@ -510,11 +544,32 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         policies,
     };
     let out_path = out_dir.join("sim_eval_results.json");
-    fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
+    fs::write(&out_path, serialize_finite_json_pretty(&report)?)?;
     println!(
         "\nSaved closed-loop PoE2 sim evaluation -> {} ({:.1}s)",
         out_path.display(),
         t0.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_eval_validates_args_square_size_and_propagates_policy_errors() {
+        assert!(validate_sim_eval_args(1, 1, 1, 1, 1).is_ok());
+        assert!(validate_sim_eval_args(0, 1, 1, 1, 1).is_err());
+        assert!(validate_sim_eval_args(1, 0, 1, 1, 1).is_err());
+
+        assert_eq!(square_sim_size([96, 96]).unwrap(), 96);
+        assert!(square_sim_size([192, 128]).is_err());
+
+        let res = run_sim_policy("Failing Policy", 64, 1, 4, 42, Device::Cpu, |_, _, _, _, _| {
+            Err("simulated GPU failure".into())
+        });
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("simulated GPU failure"));
+    }
 }

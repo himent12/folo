@@ -48,6 +48,73 @@ fn replace_dir_atomically(staging: &Path, dst: &Path) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+fn sanitize_frame_box(b: FrameBox) -> Option<FrameBox> {
+    if (b.class_id as usize) >= NUM_CLASSES {
+        return None;
+    }
+    if !b.cx.is_finite() || !b.cy.is_finite() || !b.w.is_finite() || !b.h.is_finite() {
+        return None;
+    }
+    if b.w <= 0.0 || b.h <= 0.0 {
+        return None;
+    }
+    let x1 = (b.cx - 0.5 * b.w).clamp(0.0, 1.0);
+    let y1 = (b.cy - 0.5 * b.h).clamp(0.0, 1.0);
+    let x2 = (b.cx + 0.5 * b.w).clamp(0.0, 1.0);
+    let y2 = (b.cy + 0.5 * b.h).clamp(0.0, 1.0);
+    if !(x2 > x1 && y2 > y1) {
+        return None;
+    }
+    let w = x2 - x1;
+    let h = y2 - y1;
+    let cx = 0.5 * (x1 + x2);
+    let cy = 0.5 * (y1 + y2);
+    if !cx.is_finite() || !cy.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    Some(FrameBox { class_id: b.class_id, cx, cy, w, h })
+}
+
+fn validate_boxes_sidecar(
+    split_name: &str,
+    sidecar: &WorldBoxSidecar,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected: Vec<&str> = CLASS_NAMES.to_vec();
+    let actual: Vec<&str> = sidecar.classes.iter().map(String::as_str).collect();
+    if actual != expected {
+        return Err(format!(
+            "{split_name}_boxes.json classes mismatch: expected {expected:?}, got {actual:?}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_sim_pack_args(
+    train_eps: usize,
+    val_eps: usize,
+    sim_steps: u32,
+    sim_size: u32,
+    eps_random: f32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if train_eps == 0 {
+        return Err("--sim-train-eps must be >= 1".into());
+    }
+    if val_eps == 0 {
+        return Err("--sim-val-eps must be >= 1".into());
+    }
+    if sim_steps == 0 {
+        return Err("--sim-steps must be >= 1".into());
+    }
+    if sim_size < 32 || !sim_size.is_multiple_of(32) {
+        return Err(format!("--sim-size must be >= 32 and divisible by 32 (got {sim_size})").into());
+    }
+    if !eps_random.is_finite() || !(0.0..=1.0).contains(&eps_random) {
+        return Err(format!("--sim-eps-random must be finite and in [0.0, 1.0] (got {eps_random})").into());
+    }
+    Ok(())
+}
+
 fn validate_real_clips(
     split_name: &str,
     clips: &[ClipMeta],
@@ -77,11 +144,38 @@ fn validate_real_clips(
             )
             .into());
         }
+        for (t, &act) in clip.actions[..steps].iter().enumerate() {
+            if act >= NUM_ACTIONS as u32 {
+                return Err(format!(
+                    "clip `{}` has out-of-range action {act} at step {t} (expected 0..{})",
+                    clip.clip_id,
+                    NUM_ACTIONS - 1
+                )
+                .into());
+            }
+        }
+        for f in 0..clip.num_frames {
+            if !clip.hp_pct[f].is_finite() || !clip.mana_pct[f].is_finite() {
+                return Err(format!(
+                    "clip `{}` has non-finite hp_pct/mana_pct at frame {f} (hp={}, mana={})",
+                    clip.clip_id, clip.hp_pct[f], clip.mana_pct[f]
+                )
+                .into());
+            }
+        }
         let dir_192 = root.join("frames_192").join(&clip.split).join(&clip.clip_id);
         for f in 0..clip.num_frames {
             let p = dir_192.join(format!("f{f:03}.png"));
             if !p.exists() {
                 return Err(format!("missing 192px frame `{}`", p.display()).into());
+            }
+            let (w, h) = image::image_dimensions(&p)?;
+            if w != IMG_SIZE || h != IMG_SIZE {
+                return Err(format!(
+                    "frame `{}` has resolution {w}x{h} (expected {IMG_SIZE}x{IMG_SIZE})",
+                    p.display()
+                )
+                .into());
             }
         }
     }
@@ -107,7 +201,19 @@ fn compute_poe2_step_reward(
     risk_next: f32,
     enemy_count_cur: usize,
     enemy_count_next: usize,
-) -> (f32, bool) {
+) -> Result<(f32, bool), Box<dyn std::error::Error>> {
+    if !hp_cur.is_finite()
+        || !hp_next.is_finite()
+        || !mana_cur.is_finite()
+        || !mana_next.is_finite()
+        || !risk_cur.is_finite()
+        || !risk_next.is_finite()
+    {
+        return Err(format!(
+            "non-finite reward input (hp={hp_cur}->{hp_next}, mana={mana_cur}->{mana_next}, risk={risk_cur}->{risk_next})"
+        )
+        .into());
+    }
     let hp_delta = hp_next - hp_cur;
     let mana_delta = mana_next - mana_cur;
     let risk_delta = risk_next - risk_cur;
@@ -143,7 +249,14 @@ fn compute_poe2_step_reward(
     if died {
         r -= 2.0;
     }
-    (r.clamp(-2.5, 1.5), died)
+    if !r.is_finite() {
+        return Err(format!("computed non-finite step reward `{r}`").into());
+    }
+    let clamped = r.clamp(-2.5, 1.5);
+    if !clamped.is_finite() {
+        return Err(format!("clamped step reward is non-finite `{clamped}`").into());
+    }
+    Ok((clamped, died))
 }
 
 fn pack_real_split(
@@ -154,6 +267,7 @@ fn pack_real_split(
     staging: &Path,
     splits: &mut WorldSplits,
 ) -> Result<PackSplitStats, Box<dyn std::error::Error>> {
+    validate_boxes_sidecar(split_name, boxes_sidecar)?;
     let shards_dir = staging.join("shards");
     fs::create_dir_all(&shards_dir)?;
     let rel = format!("shards/{split_name}-0000.fep");
@@ -206,12 +320,19 @@ fn pack_real_split(
         let mut ep_enemies = Vec::with_capacity(n);
 
         for f in 0..n {
-            let img = load_rgb_image(&dir_192.join(format!("f{f:03}.png")))?;
-            let fboxes: Vec<FrameBox> = ep_boxes_src[f]
-                .iter()
-                .copied()
-                .filter(|b| (b.class_id as usize) < NUM_CLASSES && b.w > 0.0 && b.h > 0.0)
-                .collect();
+            let frame_path = dir_192.join(format!("f{f:03}.png"));
+            let img = load_rgb_image(&frame_path)?;
+            if img.width != IMG_SIZE || img.height != IMG_SIZE {
+                return Err(format!(
+                    "frame `{}` has resolution {}x{} (expected {IMG_SIZE}x{IMG_SIZE})",
+                    frame_path.display(),
+                    img.width,
+                    img.height
+                )
+                .into());
+            }
+            let fboxes: Vec<FrameBox> =
+                ep_boxes_src[f].iter().copied().filter_map(sanitize_frame_box).collect();
             let mut n_enemies = 0usize;
             for b in &fboxes {
                 cls_counts[b.class_id as usize] += 1;
@@ -233,7 +354,15 @@ fn pack_real_split(
         let mut dones = Vec::with_capacity(steps);
 
         for t in 0..steps {
-            let act = clip.actions[t].min((NUM_ACTIONS - 1) as u32);
+            let act = clip.actions[t];
+            if act >= NUM_ACTIONS as u32 {
+                return Err(format!(
+                    "clip `{}` has out-of-range action {act} at step {t} (expected 0..{})",
+                    clip.clip_id,
+                    NUM_ACTIONS - 1
+                )
+                .into());
+            }
             act_counts[act as usize] += 1;
             let (r, died) = compute_poe2_step_reward(
                 act,
@@ -245,13 +374,25 @@ fn pack_real_split(
                 ep_risks[t + 1],
                 ep_enemies[t],
                 ep_enemies[t + 1],
-            );
+            )?;
+            if !r.is_finite() {
+                return Err(
+                    format!("clip `{}` step {t} produced non-finite reward `{r}`", clip.clip_id).into()
+                );
+            }
             if died {
                 terminals += 1;
             }
+            let done_flag = if died {
+                DoneFlag::Terminated
+            } else if t + 1 == steps {
+                DoneFlag::Truncated
+            } else {
+                DoneFlag::Running
+            };
             actions_discrete.push(act);
             rewards.push(r);
-            dones.push(if died { DoneFlag::Terminated } else { DoneFlag::Running });
+            dones.push(done_flag);
             reward_sum += f64::from(r);
         }
 
@@ -360,6 +501,11 @@ fn pack_sim_split(
             let act = mixed_training_action(&env, &mut pol_rng, eps_random);
             let a_id = act.as_discrete().unwrap_or(0);
             let out = env.step(&act);
+            if !out.reward.is_finite() {
+                return Err(
+                    format!("sim episode `{ep_id}` produced non-finite reward `{}`", out.reward).into()
+                );
+            }
             let fb = env.render_boxes();
             for b in &fb {
                 cls_counts[b.class_id as usize] += 1;
@@ -450,10 +596,6 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let ds_root = root.join(if from_sim { "sim_dataset" } else { "dataset" });
     let staging = root.join(if from_sim { "sim_dataset.staging" } else { "dataset.staging" });
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
 
     if from_sim {
         let train_eps: usize = parse_arg(args, "--sim-train-eps", 120)?;
@@ -461,6 +603,11 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let sim_steps: u32 = parse_arg(args, "--sim-steps", 36)?;
         let sim_size: u32 = parse_arg(args, "--sim-size", 96)?;
         let eps_random: f32 = parse_arg(args, "--sim-eps-random", 0.35)?;
+        validate_sim_pack_args(train_eps, val_eps, sim_steps, sim_size, eps_random)?;
+        if staging.exists() {
+            fs::remove_dir_all(&staging)?;
+        }
+        fs::create_dir_all(&staging)?;
         println!(
             "=== Stage 1 (Sim): Generating PoE2 Boss Arena dataset ({train_eps} train + {val_eps} val, {}x{}, <= {sim_steps} steps, eps_rand={eps_random:.2}) ===",
             sim_size, sim_size
@@ -545,6 +692,13 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             boxes_dir.join("val_boxes.json").display()
         )
     })?;
+    validate_boxes_sidecar("train", &tr_boxes)?;
+    validate_boxes_sidecar("val", &va_boxes)?;
+
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
 
     println!(
         "=== Stage 1 (Real PoE2): Packing {} train + {} val clips ({}x{} @ {} Hz) with boxes from {} ===",
@@ -616,4 +770,133 @@ fn print_pack_summary(ds_root: &Path, tr: &PackSplitStats, va: &PackSplitStats, 
         va.terminals
     );
     println!("         actions={:?}", va.act_counts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_data::world::FepShard;
+    use image::{ImageBuffer, Rgb};
+
+    fn write_rgb_png(path: &Path, w: u32, h: u32) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let buf: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(w, h, Rgb([32, 48, 64]));
+        buf.save(path).unwrap();
+    }
+
+    #[test]
+    fn sanitize_frame_box_clamps_edges_and_rejects_invalid_or_non_finite() {
+        let clipped = sanitize_frame_box(FrameBox { class_id: 1, cx: 0.99, cy: 0.01, w: 0.04, h: 0.04 })
+            .expect("partially overlapping box should clamp cleanly");
+        assert!((clipped.cx - 0.985).abs() < 1e-5);
+        assert!((clipped.w - 0.03).abs() < 1e-5);
+        assert!((clipped.cy - 0.015).abs() < 1e-5);
+        assert!((clipped.h - 0.03).abs() < 1e-5);
+
+        assert!(sanitize_frame_box(FrameBox { class_id: 1, cx: 1.5, cy: 0.5, w: 0.1, h: 0.1 }).is_none());
+        assert!(
+            sanitize_frame_box(FrameBox { class_id: 1, cx: f32::NAN, cy: 0.5, w: 0.1, h: 0.1 }).is_none()
+        );
+        assert!(sanitize_frame_box(FrameBox { class_id: 99, cx: 0.5, cy: 0.5, w: 0.1, h: 0.1 }).is_none());
+    }
+
+    #[test]
+    fn pack_validators_reject_bad_sim_args_sidecar_and_non_finite_rewards() {
+        assert!(validate_sim_pack_args(1, 1, 1, 32, 0.0).is_ok());
+        assert!(validate_sim_pack_args(0, 1, 1, 32, 0.0).is_err());
+        assert!(validate_sim_pack_args(1, 0, 1, 32, 0.0).is_err());
+        assert!(validate_sim_pack_args(1, 1, 0, 32, 0.0).is_err());
+        assert!(validate_sim_pack_args(1, 1, 1, 16, 0.0).is_err());
+        assert!(validate_sim_pack_args(1, 1, 1, 48, 0.0).is_err());
+        assert!(validate_sim_pack_args(1, 1, 1, 32, f32::NAN).is_err());
+        assert!(validate_sim_pack_args(1, 1, 1, 32, 1.2).is_err());
+
+        let bad_sidecar =
+            WorldBoxSidecar { classes: vec!["player".into(), "enemy".into()], episodes: BTreeMap::new() };
+        assert!(validate_boxes_sidecar("train", &bad_sidecar).is_err());
+
+        assert!(compute_poe2_step_reward(0, f32::NAN, 0.8, 0.8, 0.8, 0.1, 0.1, 1, 1).is_err());
+        assert!(compute_poe2_step_reward(0, 0.8, 0.8, f32::INFINITY, 0.8, 0.1, 0.1, 1, 1).is_err());
+        let (r, died) = compute_poe2_step_reward(0, 0.9, 0.9, 0.9, 0.9, 0.0, 0.0, 1, 1).unwrap();
+        assert!(r.is_finite() && !died);
+    }
+
+    #[test]
+    fn real_clip_validation_and_pack_emit_truncated_and_reject_bad_inputs() {
+        let td = folo_test_support::TestDir::new("poe2-pack-real");
+        let root = td.path();
+        let clip_dir = root.join("frames_192").join("train").join("train_000");
+        for f in 0..3 {
+            write_rgb_png(&clip_dir.join(format!("f{f:03}.png")), IMG_SIZE, IMG_SIZE);
+        }
+
+        let base_clip = ClipMeta {
+            clip_id: "train_000".into(),
+            split: "train".into(),
+            source_id: "src".into(),
+            scenario: "boss".into(),
+            title: "t".into(),
+            num_frames: 3,
+            actions: vec![0, 5],
+            hp_pct: vec![0.9, 0.88, 0.86],
+            mana_pct: vec![0.8, 0.8, 0.8],
+            flow_dx: vec![],
+            flow_dy: vec![],
+            flow_speed: vec![],
+        };
+        assert!(validate_real_clips("train", &[base_clip.clone()], root).is_ok());
+
+        // Reject out-of-range action (>= 8).
+        let mut bad_act = base_clip.clone();
+        bad_act.actions[1] = NUM_ACTIONS as u32;
+        assert!(validate_real_clips("train", &[bad_act], root).is_err());
+
+        // Reject non-finite hp_pct.
+        let mut bad_hp = base_clip.clone();
+        bad_hp.hp_pct[1] = f32::NAN;
+        assert!(validate_real_clips("train", &[bad_hp], root).is_err());
+
+        // Pack and verify DoneFlag::Truncated on final step when !died.
+        let mut episodes = BTreeMap::new();
+        episodes.insert(
+            "train_000".to_string(),
+            vec![
+                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.46, w: 0.1, h: 0.1 }],
+                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.46, w: 0.1, h: 0.1 }],
+                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.46, w: 0.1, h: 0.1 }],
+            ],
+        );
+        let sidecar =
+            WorldBoxSidecar { classes: CLASS_NAMES.iter().map(|s| (*s).to_string()).collect(), episodes };
+        let staging = root.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let mut splits = WorldSplits::default();
+        pack_real_split("train", &[base_clip], &sidecar, root, &staging, &mut splits).unwrap();
+        let shard = FepShard::open(&staging.join("shards/train-0000.fep")).unwrap();
+        let ep = shard.episode(0).unwrap();
+        assert_eq!(ep.dones().unwrap(), Some(vec![DoneFlag::Running, DoneFlag::Truncated]));
+        assert!(ep.rewards().unwrap().unwrap().iter().all(|r| r.is_finite()));
+
+        // Wrong frame dimensions MUST be rejected.
+        write_rgb_png(&clip_dir.join("f000.png"), 64, 64);
+        let mut bad_dim_clip = ClipMeta {
+            clip_id: "train_000".into(),
+            split: "train".into(),
+            source_id: "src".into(),
+            scenario: "boss".into(),
+            title: "t".into(),
+            num_frames: 3,
+            actions: vec![0, 5],
+            hp_pct: vec![0.9, 0.88, 0.86],
+            mana_pct: vec![0.8, 0.8, 0.8],
+            flow_dx: vec![],
+            flow_dy: vec![],
+            flow_speed: vec![],
+        };
+        assert!(validate_real_clips("train", &[bad_dim_clip.clone()], root).is_err());
+        bad_dim_clip.actions[0] = 0;
+        let staging2 = root.join("staging2");
+        fs::create_dir_all(&staging2).unwrap();
+        assert!(pack_real_split("train", &[bad_dim_clip], &sidecar, root, &staging2, &mut splits).is_err());
+    }
 }

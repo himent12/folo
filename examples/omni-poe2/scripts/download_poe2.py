@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Download, filter, and extract real Path of Exile 2 combat clips for `examples/omni-poe2/`.
 
-Fetches clean, zero-webcam, public PoE2 gameplay footage from Archive.org (or local MP4/WebM/MKV
-files via `--local-dir`), filters for active combat (HUD Life+Mana orbs visible, non-menu, active
-camera/spell motion), extracts:
+Fetches clean, zero-webcam, public PoE2 gameplay footage from Archive.org, filters for active
+combat (HUD Life+Mana orbs visible, non-menu, active camera/spell motion), extracts:
   - Training & held-out validation clips (4 Hz, 20 frames = 5.0 s):
       `frames_192/<split>/<clip_id>/f000..f019.png`  (192x192 full-frame RGB for FOLO-Omni)
       `frames_640/<split>/<clip_id>/f000..f019.jpg`  (640x360 RGB for GPU entity auto-labeling)
@@ -89,7 +88,7 @@ DEFAULT_SOURCES = [
         "MERGEDPath of Exile Part 1-1-merged-1744448396620.mp4",
         [(1600, 420), (3600, 420), (6200, 420), (9200, 420)],
     ),
-    # ---- Strictly disjoint UNSEEN validation + HUD video sources ----
+    # ---- Temporally disjoint held-out segments (40 s–70 min gap) + 1 fully unseen video (youtube-hZMpdgHb75U) ----
     (
         "witch_sgf_unseen",
         "val",
@@ -407,7 +406,8 @@ def save_dataset_clip(work_dir: Path, split: str, idx: int, cand: dict) -> dict:
     for k, arr in enumerate(cand["frames_4hz"]):
         im = Image.fromarray(arr)
         im.resize((IMG_SIZE, IMG_SIZE), Image.Resampling.LANCZOS).save(d192 / f"f{k:03d}.png")
-        im.resize((640, 360), Image.Resampling.BILINEAR).save(d640 / f"f{k:03d}.jpg", quality=91)
+        im640 = im if im.size == (640, 360) else im.resize((640, 360), Image.Resampling.BILINEAR)
+        im640.save(d640 / f"f{k:03d}.jpg", quality=91)
     return {
         "clip_id": cid,
         "split": split,
@@ -453,41 +453,47 @@ def save_hud_demo_clips(work_dir: Path, val_cands: list[dict], max_demo: int = 7
         d_m.mkdir(parents=True, exist_ok=True)
         # Stream-slice ONLY this 5.0 s clip at 1280x720 20 FPS using ffmpeg (zero full-file RAM decode!)
         slice_mp4 = demo_dir / f"_slice_{cid}.mp4"
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{cand['start_sec']:.3f}",
-                "-i",
-                str(cand["mp4_path"]),
-                "-t",
-                "5.3",
-                "-an",
-                "-vf",
-                f"scale=1280:720:flags=lanczos,fps={VIDEO_FPS}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "16",
-                str(slice_mp4),
-            ],
-            check=True,
-            timeout=60,
-        )
-        with av.open(str(slice_mp4)) as container:
-            raw_frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
-        slice_mp4.unlink(missing_ok=True)
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{cand['start_sec']:.3f}",
+                    "-i",
+                    str(cand["mp4_path"]),
+                    "-t",
+                    "5.3",
+                    "-an",
+                    "-vf",
+                    f"scale=1280:720:flags=lanczos,fps={VIDEO_FPS}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "16",
+                    str(slice_mp4),
+                ],
+                check=True,
+                timeout=60,
+            )
+            with av.open(str(slice_mp4)) as container:
+                raw_frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+        finally:
+            slice_mp4.unlink(missing_ok=True)
         if not raw_frames:
             continue
-        idxs_20 = np.linspace(0, len(raw_frames) - 1, VIDEO_FRAMES)
-        for k, fi_f in enumerate(idxs_20):
-            im = Image.fromarray(raw_frames[int(round(fi_f))])
+        if len(raw_frames) >= VIDEO_FRAMES:
+            selected_frames = raw_frames[:VIDEO_FRAMES]
+        else:
+            idxs_20 = np.linspace(0, len(raw_frames) - 1, VIDEO_FRAMES)
+            selected_frames = [raw_frames[int(round(fi_f))] for fi_f in idxs_20]
+        for k, arr in enumerate(selected_frames):
+            im = Image.fromarray(arr)
             im.save(d_hd / f"f{k:03d}.jpg", quality=92)
             if k % 5 == 0:
                 im.resize((IMG_SIZE, IMG_SIZE), Image.Resampling.LANCZOS).save(d_m / f"t{k // 5:03d}.png")
@@ -514,8 +520,22 @@ def save_hud_demo_clips(work_dir: Path, val_cands: list[dict], max_demo: int = 7
 def main():
     ap = argparse.ArgumentParser(description="Download and extract real Path of Exile 2 combat clips.")
     ap.add_argument("--work-dir", type=Path, default=Path("work-omni-poe2"))
-    ap.add_argument("--max-train", type=int, default=260, help="Maximum training clips (default: 260)")
-    ap.add_argument("--max-val", type=int, default=32, help="Maximum held-out unseen val clips (default: 32)")
+    ap.add_argument(
+        "--max-train",
+        "--train-clips",
+        dest="max_train",
+        type=int,
+        default=260,
+        help="Maximum training clips (default: 260)",
+    )
+    ap.add_argument(
+        "--max-val",
+        "--val-clips",
+        dest="max_val",
+        type=int,
+        default=32,
+        help="Maximum held-out validation clips (default: 32)",
+    )
     ap.add_argument("--demo-clips", type=int, default=7, help="Unseen 1280x720 HUD video clips (default: 7)")
     ap.add_argument("--keep-segments", action="store_true", help="Keep downloaded raw MP4 segments")
     args = ap.parse_args()

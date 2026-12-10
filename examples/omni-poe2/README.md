@@ -4,8 +4,9 @@
 **`FoloOmniModel`** (`crates/folo-omni/`). It exercises the unified pure-Rust + WGSL Vision + World + DreamerV3/TD-MPC2
 RL stack on **both**:
 
-1. **Real, high-action Path of Exile 2 combat footage** (`192×192` @ 4 Hz, 260 train clips + 32 disjoint unseen
-   validation clips + 7 unseen `1280×720` @ 20 FPS boss/map-clear HUD demo clips), with causal **PoE2 HUD Life/Mana orb
+1. **Real, high-action Path of Exile 2 combat footage** (`192×192` @ 4 Hz, 260 train clips + 32 held-out validation
+   clips from temporally disjoint held-out segments (40 s–70 min gap) + 1 fully unseen video (`youtube-hZMpdgHb75U`) +
+   7 held-out `1280×720` @ 20 FPS boss/map-clear HUD demo clips), with causal **PoE2 HUD Life/Mana orb
    parsing**, **inverse isometric optical-flow action extraction**, **Colab GPU open-vocabulary (GroundingDINO-Tiny) +
    domain-fused entity auto-labeling**, and a **`1280×720` @ 20 FPS Tactical Brain HUD video renderer**.
 2. **A deterministic pure-Rust PoE2 Boss Arena Tactical Simulator** (`sim/`), implementing
@@ -103,7 +104,8 @@ bosses cleanly inside 21.2 steps where the conservative scripted oracle over-kit
 
 ## Quickstart B — Real Path of Exile 2 Gameplay Pipeline + Colab GPU Labeling + HUD Video
 
-Prerequisites: Rust stable, a GPU, Python 3.10+ with `pip install av numpy pillow opencv-python-headless`, and a GPU
+Prerequisites: Rust stable, a GPU, `ffmpeg` on `PATH`, Python 3.10+ with
+`pip install av numpy pillow opencv-python-headless`, and a GPU
 runtime (such as Google Colab T4/L4/A100 via [examples/colab/README.md](../colab/README.md)) with
 `pip install torch transformers pillow numpy opencv-python-headless` for open-vocabulary auto-labeling.
 
@@ -115,7 +117,7 @@ bottom-right blue Mana Orb per frame, computes inverse isometric camera optical 
 
 ```sh
 python examples/omni-poe2/scripts/download_poe2.py \
-  --work-dir work-omni-poe2 --train-clips 260 --val-clips 32 --demo-clips 7
+  --work-dir work-omni-poe2 --max-train 260 --max-val 32 --demo-clips 7
 ```
 
 ### 2. GPU auto-label entities (`player`, `enemy`, `aoe_hazard`, `projectile`, `loot`)
@@ -131,7 +133,7 @@ python examples/omni-poe2/scripts/label_poe2_colab.py \
 ```
 
 Outputs `work-omni-poe2/labels/train_boxes.json`, `val_boxes.json` (in FOLO's native `WorldBoxSidecar` schema), and a
-4×3 visual QA grid at `work-omni-poe2/labels/label_preview.jpg`.
+2×4 visual QA grid at `work-omni-poe2/labels/label_preview.jpg`.
 
 ### 3. Pack `.fep` world shards, train, evaluate & render `1280×720` Tactical Brain HUD MP4
 
@@ -146,7 +148,7 @@ cargo run --release -p folo-omni --example omni-poe2 -- train \
   --lr 4e-4 --sf 0.30 --sf-steps 1 --amp --rl-iters 150 --rl-batch 12 \
   --vh-epochs 25 --workers 0 --warm-start ~/.folo/weights/folo-n-coco.folo
 
-# Evaluate on the 32 disjoint unseen real PoE2 validation clips
+# Evaluate on the 32 held-out real PoE2 validation clips
 cargo run --release -p folo-omni --example omni-poe2 -- eval \
   --work-dir work-omni-poe2 --sample-steps 4
 
@@ -160,7 +162,8 @@ python examples/omni-poe2/scripts/render_poe2_hud.py --work-dir work-omni-poe2
 
 ### Measured real Path of Exile 2 results (Phase-1 Nano, RTX 4080 SUPER)
 
-Dataset: **260 train clips (5,200 frames)** + **32 strictly disjoint unseen val clips (640 frames)** extracted from
+Dataset: **260 train clips (5,200 frames)** + **32 held-out val clips (640 frames)** from temporally disjoint held-out
+segments (40 s–70 min gap) + 1 fully unseen video (`youtube-hZMpdgHb75U`), extracted from
 zero-webcam PoE2 gameplay at `192×192 @ 4 Hz`, labeled on Google Colab **Tesla T4** with batched FP16
 **GroundingDINO-Tiny** (`short_edge=384`) + PoE2 domain fusion (`train`: `5,200` player, `7,626` enemy, `9,099`
 aoe\_hazard, `4,944` projectile, `3,396` loot; `val`: `640 / 835 / 864 / 541 / 509`), trained `folo-omni-n`
