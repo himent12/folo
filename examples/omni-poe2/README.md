@@ -213,36 +213,47 @@ The v3 pipeline upgrades resolution, data scale, label precision, and model capa
 existing `192×192` Phase-1/v2 artifacts:
 
 - **Expanded clean dataset (`download_poe2.py --v3-expanded --img-size 256`)**: extracts from an expanded set of
-  verified 100% zero-webcam Archive.org PoE2 segments (keeping a `>1,180 s` train/val temporal gap on long co-op
-  streams plus the fully unseen `youtube-hZMpdgHb75U` validation video), writes `frames_256/`,
-  `<demo_subdir>/model_256/`, and `"img_size": 256` into `<meta_name>`, and supports `--keep-segments
-  --skip-existing-segments` for fast resumable re-runs.
-- **High-precision v3 auto-labeler (`label_poe2_colab.py --v3`)**: defaults to `IDEA-Research/grounding-dino-base` at
-  `--img-short-edge 640`, enables automatic `torch.bfloat16` autocast on Ampere/Hopper GPUs (FP16 fallback on T4),
-  splits GroundingDINO into two focused passes per batch (`--split-prompts`: entities vs hazards/projectiles/loot), and
-  applies `--temporal-persist` to prune uncorroborated `comp_diff` enemy blobs and single-frame low/mid-confidence
-  `enemy`/`projectile` flicker.
+  verified 100% zero-webcam Archive.org PoE2 segments (preserving identical unseen validation windows for v2-vs-v3
+  comparability: a `50 s` train/val gap on `youtube-6-NcZw_Rh1Q` (`1,490 s` → `1,540..1,770 s`), an exact `1,180 s`
+  train/val gap on `jerma-streams-path-of-exile-2-with-ster` (`12,620 s` → `13,800 s`), plus the 100% unseen
+  `youtube-hZMpdgHb75U` validation video). Uses bounded-RAM two-pass streaming extraction (scanning with a 20-frame
+  window and decoding only final selected clips per MP4), writes `frames_256/`, `frames_640_v3/` (configurable via
+  `--frames-640-subdir`, recorded as `"frames_640_subdir"` in `<meta_name>` so Phase-1/v2 `frames_640/` is never
+  clobbered), `<demo_subdir>/model_256/`, and `"img_size": 256` into `<meta_name>`, reuses cached segments by default
+  (pass `--redownload` to force re-fetch; `--keep-segments` retains newly downloaded files), and scopes cleanup
+  strictly to newly downloaded segments of the current run.
+- **High-precision v3 auto-labeler (`label_poe2_colab.py --v3` + `label_poe2_post.py`)**: defaults to
+  `IDEA-Research/grounding-dino-base` at `--img-short-edge 640`, reads `"frames_640_subdir"` from `<meta_name>`
+  automatically (falling back to `frames_640` for legacy v1/v2 metadata, or overriding via `--frames-640-subdir`),
+  probes the selected CUDA device's native compute capability (`SM >= 8.0`) for `torch.bfloat16` autocast (strictly
+  `torch.float16` on T4) and casts outputs to FP32 before post-processing, splits GroundingDINO into two focused passes
+  per batch (`--split-prompts`: entities vs hazards/projectiles/loot), and runs `--temporal-persist` (with symmetric
+  GDINO/motion corroboration) before per-class capping via `scripts/label_poe2_post.py` (unit-tested in
+  `scripts/test_poe2_scripts.py`).
 - **Dynamic resolution packing & inference**: `omni-poe2 pack` reads `--img-size` (or infers `"img_size"` from
-  `--meta-name`) for any multiple of 32 (`>= 32`), validates `frames_<size>/`, and writes `[size, size]` into `.fep`
-  headers and `WorldManifest`. `omni-poe2 video-infer` supports `--sample-steps <N>`, prefers `model_<res_w>/` with
-  automatic fallback to `model_192/` (resizing cleanly with Catmull-Rom), and records `memory_channels` in
-  `telemetry.json` so `render_poe2_hud.py` renders `MEM <n>` and `256×256` badges in the HUD header.
+  `--meta-name`) for any multiple of 32 (`>= 32`), validates `frames_<size>/`, writes `[size, size]` into `.fep`
+  headers and `WorldManifest`, and atomically stages `dataset_meta.json` inside `<dataset_subdir>/` (which
+  `omni-poe2 eval` prefers first). `omni-poe2 video-infer` supports `--sample-steps <N>`, resolves `clips_manifest.json`
+  and `model_<res>/` atomically within a single demo directory (preferring `model_<res_w>/`, then `model_192/`, then
+  any existing `model_*` inside that manifest directory, resizing cleanly with Catmull-Rom), and records
+  `memory_channels` in `telemetry.json` so `render_poe2_hud.py` renders `MEM <n>` and `256×256` badges in the HUD header.
 
 ```sh
-# 1. Extract expanded 256x256 @ 4 Hz clean v3 clips + 256px HUD demo ticks
+# 1. Extract expanded 256x256 @ 4 Hz clean v3 clips + frames_640_v3/ + 256px HUD demo ticks
 python examples/omni-poe2/scripts/download_poe2.py \
   --work-dir work-omni-poe2 --v3-expanded --img-size 256 \
   --meta-name dataset_v3_meta.json --demo-subdir video_demo_v3 \
   --max-train 700 --max-val 64 --demo-clips 7 \
   --keep-segments --skip-existing-segments
 
-# 2. High-precision v3 GPU auto-labeling (GroundingDINO-Base @ 640px, split prompts, temporal persistence, bf16/fp16)
+# 2. High-precision v3 GPU auto-labeling (auto-reads frames_640_v3 from dataset_v3_meta.json;
+#    GroundingDINO-Base @ 640px, split prompts, temporal persistence, native SM>=8 bf16 / T4 fp16)
 python examples/omni-poe2/scripts/label_poe2_colab.py \
   --work-dir work-omni-poe2 --v3 \
   --meta-name dataset_v3_meta.json --out-labels-subdir labels_v3 \
   --batch-size 4 --device cuda:0
 
-# 3. Pack 256x256 @ 4 Hz .fep shards (infers img_size=256 from dataset_v3_meta.json or via --img-size 256)
+# 3. Pack 256x256 @ 4 Hz .fep shards (infers img_size=256 from dataset_v3_meta.json and stages dataset_meta.json)
 cargo run --release -p folo-omni --example omni-poe2 -- pack \
   --work-dir work-omni-poe2 --meta-name dataset_v3_meta.json \
   --boxes-dir work-omni-poe2/labels_v3 --dataset-subdir dataset_v3 --img-size 256
@@ -255,12 +266,12 @@ cargo run --release -p folo-omni --example omni-poe2 -- train \
   --epochs 20 --batch 8 --grad-accum 2 --lr 3e-4 --sf 0.30 --sf-steps 1 \
   --amp --tensor-cores --rl-iters 250 --rl-batch 16 --vh-epochs 0 --workers 4
 
-# 5. Evaluate unseen v3 validation clips (eval automatically finds dataset_v3_meta.json)
+# 5. Evaluate unseen v3 validation clips (eval automatically prefers dataset_v3/dataset_meta.json)
 cargo run --release -p folo-omni --example omni-poe2 -- eval \
   --work-dir work-omni-poe2 --dataset-subdir dataset_v3 --out-subdir out_v3 \
   --sample-steps 4 --tensor-cores --f16
 
-# 6. Run live 4 Hz inference on unseen HD clips (uses video_demo_v3/model_256 or resizes model_192 cleanly)
+# 6. Run live 4 Hz inference on unseen HD clips (resolves video_demo_v3/clips_manifest.json + model_256 atomically)
 cargo run --release -p folo-omni --example omni-poe2 -- video-infer \
   --work-dir work-omni-poe2 --out-subdir out_v3 --demo-subdir video_demo_v3 \
   --sample-steps 4 --tensor-cores --f16

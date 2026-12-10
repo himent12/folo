@@ -709,54 +709,46 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "=== Stage 1 (Sim): Generating PoE2 Boss Arena dataset ({train_eps} train + {val_eps} val, {}x{}, <= {sim_steps} steps, eps_rand={eps_random:.2}) ===",
             sim_size, sim_size
         );
-        let res =
-            (|| -> Result<(PackSplitStats, PackSplitStats, DatasetMetaJson), Box<dyn std::error::Error>> {
-                let mut splits = WorldSplits::default();
-                let (tr, tr_meta) = pack_sim_split(
-                    "train",
-                    train_eps,
-                    sim_steps,
-                    sim_size,
-                    202_601,
-                    eps_random,
-                    &staging,
-                    &mut splits,
-                )?;
-                let (va, va_meta) = pack_sim_split(
-                    "val",
-                    val_eps,
-                    sim_steps,
-                    sim_size,
-                    202_699,
-                    0.20,
-                    &staging,
-                    &mut splits,
-                )?;
-                let manifest = WorldManifest {
-                    format_version: WORLD_FORMAT_VERSION,
-                    storage: WorldStorage::Packed,
-                    codec: FrameCodec::RawRgb24,
-                    fps: FPS as f32,
-                    resolution: [sim_size, sim_size],
-                    environment: Some("poe2_boss_arena_sim".to_string()),
-                    seed: Some(2026),
-                    action_space: action_space(),
-                    has_rewards: true,
-                    has_dones: true,
-                    splits,
-                };
-                manifest.write_to(&staging.join(WORLD_MANIFEST_FILE))?;
-                let meta = DatasetMetaJson {
-                    hz: FPS,
-                    num_frames_per_clip: sim_steps as usize + 1,
-                    action_names: ACTION_NAMES.iter().map(|s| (*s).to_string()).collect(),
-                    class_names: CLASS_NAMES.iter().map(|s| (*s).to_string()).collect(),
-                    train: tr_meta,
-                    val: va_meta,
-                };
-                Ok((tr, va, meta))
-            })();
-        let (tr, va, meta) = match res {
+        let res = (|| -> Result<(PackSplitStats, PackSplitStats), Box<dyn std::error::Error>> {
+            let mut splits = WorldSplits::default();
+            let (tr, tr_meta) = pack_sim_split(
+                "train",
+                train_eps,
+                sim_steps,
+                sim_size,
+                202_601,
+                eps_random,
+                &staging,
+                &mut splits,
+            )?;
+            let (va, va_meta) =
+                pack_sim_split("val", val_eps, sim_steps, sim_size, 202_699, 0.20, &staging, &mut splits)?;
+            let manifest = WorldManifest {
+                format_version: WORLD_FORMAT_VERSION,
+                storage: WorldStorage::Packed,
+                codec: FrameCodec::RawRgb24,
+                fps: FPS as f32,
+                resolution: [sim_size, sim_size],
+                environment: Some("poe2_boss_arena_sim".to_string()),
+                seed: Some(2026),
+                action_space: action_space(),
+                has_rewards: true,
+                has_dones: true,
+                splits,
+            };
+            manifest.write_to(&staging.join(WORLD_MANIFEST_FILE))?;
+            let meta = DatasetMetaJson {
+                hz: FPS,
+                num_frames_per_clip: sim_steps as usize + 1,
+                action_names: ACTION_NAMES.iter().map(|s| (*s).to_string()).collect(),
+                class_names: CLASS_NAMES.iter().map(|s| (*s).to_string()).collect(),
+                train: tr_meta,
+                val: va_meta,
+            };
+            fs::write(staging.join("dataset_meta.json"), serde_json::to_string_pretty(&meta)?)?;
+            Ok((tr, va))
+        })();
+        let (tr, va) = match res {
             Ok(v) => {
                 replace_dir_atomically(&staging, &ds_root)?;
                 v
@@ -766,7 +758,6 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(e);
             }
         };
-        fs::write(root.join(format!("{dataset_subdir}_meta.json")), serde_json::to_string_pretty(&meta)?)?;
         print_pack_summary(&ds_root, &tr, &va, t0.elapsed().as_secs_f64());
         return Ok(());
     }
@@ -829,6 +820,7 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             splits,
         };
         manifest.write_to(&staging.join(WORLD_MANIFEST_FILE))?;
+        fs::write(staging.join("dataset_meta.json"), &raw_meta)?;
         Ok((tr, va))
     })();
 
@@ -842,12 +834,6 @@ pub fn run_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             return Err(e);
         }
     };
-    if meta_name != "dataset_meta.json" && dataset_subdir != "dataset" {
-        let eval_meta_path = root.join(format!("{dataset_subdir}_meta.json"));
-        if eval_meta_path != meta_path {
-            fs::write(&eval_meta_path, &raw_meta)?;
-        }
-    }
     print_pack_summary(&ds_root, &tr, &va, t0.elapsed().as_secs_f64());
     Ok(())
 }

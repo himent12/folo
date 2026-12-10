@@ -133,29 +133,54 @@ def fmt_mmss(sec: float) -> str:
     return f"{mins:02d}:{rem_sec:02d}.{tenths}"
 
 
+def _parse_positive_int(val) -> int | None:
+    """Parse a finite positive integer, rejecting bools, NaN/Inf, fractional floats, and <= 0."""
+    if val is None or isinstance(val, bool) or type(val).__name__ == "bool_":
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        iv = int(val)
+        return iv if iv > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            iv = int(s)
+        except ValueError:
+            return None
+        return iv if iv > 0 else None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or not f.is_integer():
+        return None
+    try:
+        iv = int(f)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return iv if iv > 0 else None
+
+
 def format_resolution_label(tel: dict) -> str:
     """Format telemetry `resolution: [w, h]` cleanly (e.g. `256×256`, `192×192`) without hardcoded sizes."""
     res = tel.get("resolution")
     if isinstance(res, (list, tuple)) and len(res) == 2:
-        try:
-            rw, rh = int(res[0]), int(res[1])
-        except (TypeError, ValueError):
-            return ""
-        if rw > 0 and rh > 0:
+        rw = _parse_positive_int(res[0])
+        rh = _parse_positive_int(res[1])
+        if rw is not None and rh is not None:
             return f"{rw}×{rh}"
     return ""
 
 
 def format_memory_badge(tel: dict) -> str:
     """Return `MEM <n>` badge text when recurrent SpatialMemory (`memory_channels > 0`) is active."""
-    raw = tel.get("memory_channels", 0)
-    if isinstance(raw, bool):
-        return ""
-    try:
-        mem_ch = int(raw)
-    except (TypeError, ValueError):
-        return ""
-    return f"MEM {mem_ch}" if mem_ch > 0 else ""
+    mem_ch = _parse_positive_int(tel.get("memory_channels", 0))
+    return f"MEM {mem_ch}" if mem_ch is not None else ""
 
 
 def format_header_title(tel: dict) -> str:

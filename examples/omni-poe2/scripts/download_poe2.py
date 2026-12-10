@@ -5,8 +5,9 @@ Fetches clean, zero-webcam, public PoE2 gameplay footage from Archive.org, filte
 combat (HUD Life+Mana orbs visible, non-menu, active camera/spell motion), extracts:
   - Training & held-out validation clips (4 Hz, 20 frames = 5.0 s):
       `frames_<img_size>/<split>/<clip_id>/f000..f019.png`  (192x192 or 256x256 full-frame RGB for FOLO-Omni)
-      `frames_640/<split>/<clip_id>/f000..f019.jpg`  (640x360 RGB for GPU entity auto-labeling)
-      `<meta_name>` (default `dataset_meta.json`, includes `"img_size"`)
+      `<frames_640_subdir>/<split>/<clip_id>/f000..f019.jpg`  (640x360 RGB for GPU entity auto-labeling;
+        default `frames_640`, or `frames_640_v3` with `--v3-expanded`)
+      `<meta_name>` (default `dataset_meta.json`, includes `"img_size"` and `"frames_640_subdir"`)
   - Unseen held-out HUD demo clips (20 FPS HD 1280x720 + 4 Hz `<img_size>x<img_size>` ticks):
       `<demo_subdir>/hd_720/<clip_id>/f000..f099.jpg`
       `<demo_subdir>/model_<img_size>/<clip_id>/t000..t019.png`
@@ -27,6 +28,7 @@ Requirements:
 """
 
 import argparse
+import collections
 import json
 import math
 import subprocess
@@ -118,8 +120,10 @@ DEFAULT_SOURCES = [
     ),
 ]
 
-# Expanded v3 clean 100% zero-webcam Archive.org PoE2 segments.
-# Jerma train stops at 12,620s -> 1,180s (>1,000s) temporal gap before val at 13,800s.
+# Expanded v3 clean 100% zero-webcam Archive.org PoE2 segments (keeping identical val arenas for v2-vs-v3 comparability):
+#   - youtube-hZMpdgHb75U (Witch SGF): 100% unseen validation video
+#   - youtube-6-NcZw_Rh1Q (ExileCon): train ends at 1,490 s -> 50 s gap before val at 1,540..1,770 s
+#   - jerma-streams-path-of-exile-2-with-ster: train ends at 12,620 s -> 1,180 s gap before val at 13,800 s
 V3_EXPANDED_SOURCES = [
     (
         "exilecon_walkthrough_train",
@@ -163,7 +167,7 @@ V3_EXPANDED_SOURCES = [
             (12100, 520),
         ],
     ),
-    # ---- Temporally disjoint held-out segments (>1,000s gap on Jerma) + fully unseen video (youtube-hZMpdgHb75U) ----
+    # ---- Temporally disjoint held-out segments (50 s gap on ExileCon, 1,180 s gap on Jerma) + 100% unseen video (youtube-hZMpdgHb75U) ----
     (
         "witch_sgf_unseen",
         "val",
@@ -224,11 +228,46 @@ def validate_single_name(flag: str, name: str, kind: str = "name") -> str:
     return name
 
 
+def resolve_frames_640_subdir(frames_640_subdir: str | None, v3_expanded: bool) -> str:
+    """Resolve and validate the 640px labeling frames directory (isolating v3 from v1/v2 by default)."""
+    raw = (
+        frames_640_subdir
+        if frames_640_subdir is not None
+        else ("frames_640_v3" if v3_expanded else "frames_640")
+    )
+    return validate_single_name("--frames-640-subdir", raw, "directory name")
+
+
 def segment_cache_path(seg_dir: Path, src_id: str, seg_idx: int, start_s: int, dur_s: int, v3_expanded: bool) -> Path:
     """Return the local cached MP4 path for a segment (namespaced for v3 so windows never collide)."""
     if v3_expanded:
         return seg_dir / f"{src_id}_v3_s{seg_idx}_{start_s}_{dur_s}.mp4"
     return seg_dir / f"{src_id}_s{seg_idx}.mp4"
+
+
+def cleanup_run_segments(
+    task_mp4s: list[Path],
+    reused_mp4s: set[Path],
+    *,
+    keep_segments: bool,
+    skip_existing_segments: bool = False,
+) -> list[Path]:
+    """Delete only newly downloaded segment MP4s belonging to this run's tasks.
+
+    Never globs `_segments/*.mp4` (so another pipeline's cached segments stay intact) and never
+    deletes pre-existing reused segments (including when `--skip-existing-segments` is set).
+    """
+    if keep_segments:
+        return []
+    _ = skip_existing_segments  # Reused segments are always preserved even when cleanup runs.
+    removed: list[Path] = []
+    for mp4 in dict.fromkeys(task_mp4s):
+        if mp4 in reused_mp4s:
+            continue
+        if mp4.exists():
+            mp4.unlink(missing_ok=True)
+            removed.append(mp4)
+    return removed
 
 
 def parse_poe2_hud_orbs(rgb: np.ndarray) -> tuple[float, float, bool]:
@@ -443,94 +482,92 @@ def extract_clips_from_mp4(
     stride_sec: float = 5.5,
     min_activity: float = 0.42,
 ):
-    """Stream-scan a 20 FPS segment MP4 at 4 Hz (low RAM) and return active-combat 5.0 s clips."""
-    frames_4hz = []
+    """Stream-scan a 20 FPS segment MP4 at 4 Hz using a bounded 20-frame sliding window.
+
+    Returns lightweight candidate descriptors (zero RGB frame buffers retained in memory!) so peak
+    host RAM stays well under 500 MiB even across 700+ v3 clips; frames are decoded in a single
+    sequential pass per MP4 only for the final selected clips.
+    """
+    stride_ticks = max(NUM_FRAMES // 2, int(round(stride_sec * TARGET_HZ)))
+    window: collections.deque[np.ndarray] = collections.deque(maxlen=NUM_FRAMES)
+    accepted = []
+    next_start_tick = 0
+    tick_idx = 0
+
     with av.open(str(mp4_path)) as container:
         stream = container.streams.video[0]
         fps = float(stream.average_rate or VIDEO_FPS)
         decim = max(1, int(round(fps / TARGET_HZ)))
         for idx, frame in enumerate(container.decode(video=0)):
-            if idx % decim == 0:
-                # Stream-resize to 640x360 so peak RAM stays under ~400 MB even on 10-min 720p segments
-                arr = frame.to_ndarray(format="rgb24")
-                if arr.shape[1] != 640 or arr.shape[0] != 360:
-                    arr = cv2.resize(arr, (640, 360), interpolation=cv2.INTER_AREA)
-                frames_4hz.append(arr)
+            if idx % decim != 0:
+                continue
+            arr = frame.to_ndarray(format="rgb24")
+            if arr.shape[1] != 640 or arr.shape[0] != 360:
+                arr = cv2.resize(arr, (640, 360), interpolation=cv2.INTER_AREA)
+            window.append(arr)
+            cur_tick = tick_idx
+            tick_idx += 1
 
-    if len(frames_4hz) < NUM_FRAMES:
-        return []
+            if len(window) < NUM_FRAMES:
+                continue
+            window_start = cur_tick - NUM_FRAMES + 1
+            if window_start != next_start_tick:
+                continue
+            next_start_tick += stride_ticks
 
-    stride_ticks = max(NUM_FRAMES // 2, int(round(stride_sec * TARGET_HZ)))
-    accepted = []
-    start_tick = 0
-    while start_tick + NUM_FRAMES <= len(frames_4hz):
-        sub_rgb = frames_4hz[start_tick : start_tick + NUM_FRAMES]
+            sub_rgb = list(window)
+            hp_seq, mana_seq, hud_ok_cnt = [], [], 0
+            for fr in sub_rgb:
+                hp, mn, ok = parse_poe2_hud_orbs(fr)
+                hp_seq.append(hp)
+                mana_seq.append(mn)
+                if ok:
+                    hud_ok_cnt += 1
 
-        hp_seq, mana_seq, hud_ok_cnt = [], [], 0
-        for fr in sub_rgb:
-            hp, mn, ok = parse_poe2_hud_orbs(fr)
-            hp_seq.append(hp)
-            mana_seq.append(mn)
-            if ok:
-                hud_ok_cnt += 1
+            # Require PoE2 HUD visible across at least 85% of the clip (eliminates menus/cutscenes/title cards!)
+            if hud_ok_cnt < int(NUM_FRAMES * 0.85):
+                continue
 
-        # Require PoE2 HUD visible across at least 85% of the clip (eliminates menus/cutscenes/title cards!)
-        if hud_ok_cnt < int(NUM_FRAMES * 0.85):
-            start_tick += stride_ticks
-            continue
+            actions, fdx, fdy, fspd, score = infer_poe2_actions(sub_rgb, hp_seq, mana_seq)
+            if score < min_activity:
+                continue
 
-        actions, fdx, fdy, fspd, score = infer_poe2_actions(sub_rgb, hp_seq, mana_seq)
-        if score < min_activity:
-            start_tick += stride_ticks
-            continue
-
-        # Reject static right-side inventory panel overlays
-        h0, w0 = sub_rgb[0].shape[:2]
-        right_diff = float(
-            np.mean(
-                np.abs(
-                    sub_rgb[0][int(h0 * 0.15) : int(h0 * 0.72), int(w0 * 0.72) :].astype(np.float32)
-                    - sub_rgb[10][int(h0 * 0.15) : int(h0 * 0.72), int(w0 * 0.72) :].astype(np.float32)
+            # Reject static right-side inventory panel overlays
+            h0, w0 = sub_rgb[0].shape[:2]
+            right_diff = float(
+                np.mean(
+                    np.abs(
+                        sub_rgb[0][int(h0 * 0.15) : int(h0 * 0.72), int(w0 * 0.72) :].astype(np.float32)
+                        - sub_rgb[10][int(h0 * 0.15) : int(h0 * 0.72), int(w0 * 0.72) :].astype(np.float32)
+                    )
                 )
             )
-        )
-        if right_diff < 5.5:
-            start_tick += stride_ticks
-            continue
+            if right_diff < 5.5:
+                continue
 
-        accepted.append({
-            "score": score,
-            "source_id": source_id,
-            "split": split,
-            "scenario": scenario,
-            "title": title,
-            "mp4_path": mp4_path,
-            "start_sec": start_tick / TARGET_HZ,
-            "frames_4hz": list(sub_rgb),
-            "hp_pct": hp_seq,
-            "mana_pct": mana_seq,
-            "actions": actions,
-            "flow_dx": fdx,
-            "flow_dy": fdy,
-            "flow_speed": fspd,
-        })
-        start_tick += stride_ticks
+            accepted.append({
+                "score": score,
+                "source_id": source_id,
+                "split": split,
+                "scenario": scenario,
+                "title": title,
+                "mp4_path": mp4_path,
+                "clip_start_idx": window_start,
+                "start_sec": window_start / TARGET_HZ,
+                "hp_pct": hp_seq,
+                "mana_pct": mana_seq,
+                "actions": actions,
+                "flow_dx": fdx,
+                "flow_dy": fdy,
+                "flow_speed": fspd,
+            })
     return accepted
 
 
-def save_dataset_clip(work_dir: Path, split: str, idx: int, cand: dict, *, img_size: int = IMG_SIZE) -> dict:
-    cid = f"{split}_{idx:03d}"
-    d_model = work_dir / f"frames_{img_size}" / split / cid
-    d640 = work_dir / "frames_640" / split / cid
-    d_model.mkdir(parents=True, exist_ok=True)
-    d640.mkdir(parents=True, exist_ok=True)
-    for k, arr in enumerate(cand["frames_4hz"]):
-        im = Image.fromarray(arr)
-        im.resize((img_size, img_size), Image.Resampling.LANCZOS).save(d_model / f"f{k:03d}.png")
-        im640 = im if im.size == (640, 360) else im.resize((640, 360), Image.Resampling.BILINEAR)
-        im640.save(d640 / f"f{k:03d}.jpg", quality=91)
+def build_clip_meta(split: str, idx: int, cand: dict) -> dict:
+    """Build a JSON-serializable clip metadata entry for `dataset_meta.json`."""
     return {
-        "clip_id": cid,
+        "clip_id": f"{split}_{idx:03d}",
         "split": split,
         "source_id": cand["source_id"],
         "scenario": cand["scenario"],
@@ -543,6 +580,73 @@ def save_dataset_clip(work_dir: Path, split: str, idx: int, cand: dict, *, img_s
         "flow_dy": cand["flow_dy"],
         "flow_speed": cand["flow_speed"],
     }
+
+
+def export_selected_dataset_clips(
+    work_dir: Path,
+    sel_train: list[dict],
+    sel_val: list[dict],
+    *,
+    img_size: int = IMG_SIZE,
+    frames_640_subdir: str = "frames_640",
+) -> tuple[list[dict], list[dict]]:
+    """Decode & write frames ONLY for selected train/val clips in a single sequential pass per MP4."""
+    train_meta = [build_clip_meta("train", i, c) for i, c in enumerate(sel_train)]
+    val_meta = [build_clip_meta("val", i, c) for i, c in enumerate(sel_val)]
+
+    by_mp4: dict[Path, list[tuple[str, str, int]]] = {}
+    for split, cands, metas in (("train", sel_train, train_meta), ("val", sel_val, val_meta)):
+        for cand, meta in zip(cands, metas):
+            mp4_path = Path(cand["mp4_path"])
+            start_tick = int(cand["clip_start_idx"])
+            by_mp4.setdefault(mp4_path, []).append((split, meta["clip_id"], start_tick))
+
+    for mp4_path, clip_specs in by_mp4.items():
+        tick_targets: dict[int, list[tuple[Path, Path, int, str]]] = {}
+        written_counts: dict[str, int] = {}
+        max_needed_tick = -1
+        for split, cid, start_tick in clip_specs:
+            d_model = work_dir / f"frames_{img_size}" / split / cid
+            d640 = work_dir / frames_640_subdir / split / cid
+            d_model.mkdir(parents=True, exist_ok=True)
+            d640.mkdir(parents=True, exist_ok=True)
+            written_counts[cid] = 0
+            for k in range(NUM_FRAMES):
+                t_idx = start_tick + k
+                tick_targets.setdefault(t_idx, []).append((d_model, d640, k, cid))
+            max_needed_tick = max(max_needed_tick, start_tick + NUM_FRAMES - 1)
+
+        with av.open(str(mp4_path)) as container:
+            stream = container.streams.video[0]
+            fps = float(stream.average_rate or VIDEO_FPS)
+            decim = max(1, int(round(fps / TARGET_HZ)))
+            tick_idx = 0
+            for idx, frame in enumerate(container.decode(video=0)):
+                if idx % decim != 0:
+                    continue
+                cur_tick = tick_idx
+                tick_idx += 1
+                if cur_tick > max_needed_tick:
+                    break
+                targets = tick_targets.get(cur_tick)
+                if not targets:
+                    continue
+                arr = frame.to_ndarray(format="rgb24")
+                im = Image.fromarray(arr)
+                im_model = im.resize((img_size, img_size), Image.Resampling.LANCZOS)
+                im640 = im if im.size == (640, 360) else im.resize((640, 360), Image.Resampling.BILINEAR)
+                for d_model, d640, k, cid in targets:
+                    im_model.save(d_model / f"f{k:03d}.png")
+                    im640.save(d640 / f"f{k:03d}.jpg", quality=91)
+                    written_counts[cid] += 1
+
+        incomplete = {cid: cnt for cid, cnt in written_counts.items() if cnt != NUM_FRAMES}
+        if incomplete:
+            raise RuntimeError(
+                f"failed to export all {NUM_FRAMES} frames from `{mp4_path}`: incomplete={incomplete}"
+            )
+
+    return train_meta, val_meta
 
 
 def save_hud_demo_clips(
@@ -668,9 +772,14 @@ def main():
         help="Output HUD demo subdirectory under --work-dir (default: video_demo)",
     )
     ap.add_argument(
+        "--frames-640-subdir",
+        default=None,
+        help="Output 640x360 labeling frames subdir under --work-dir (default: frames_640, or frames_640_v3 with --v3-expanded)",
+    )
+    ap.add_argument(
         "--v3-expanded",
         action="store_true",
-        help="Use expanded clean zero-webcam v3 Archive.org PoE2 segment list (>1,000s train/val gap)",
+        help="Use expanded clean zero-webcam v3 Archive.org PoE2 segment list (50s ExileCon gap, 1,180s Jerma gap, plus 100%% unseen Witch video)",
     )
     ap.add_argument(
         "--max-train",
@@ -693,13 +802,21 @@ def main():
     ap.add_argument(
         "--skip-existing-segments",
         action="store_true",
-        help="Reuse existing segments in _segments/ without re-downloading (pair with --keep-segments)",
+        help="Reuse existing segments in _segments/ without re-downloading (default unless --redownload is set; reused segments are never deleted)",
+    )
+    ap.add_argument(
+        "--redownload",
+        action="store_true",
+        help="Force re-downloading segments in _segments/ even if cached files already exist",
     )
     args = ap.parse_args()
+    if args.redownload and args.skip_existing_segments:
+        ap.error("cannot combine --redownload and --skip-existing-segments")
     try:
         img_size = validate_img_size(args.img_size)
         meta_name = validate_single_name("--meta-name", args.meta_name, "file name")
         demo_subdir = validate_single_name("--demo-subdir", args.demo_subdir, "directory name")
+        frames_640_subdir = resolve_frames_640_subdir(args.frames_640_subdir, args.v3_expanded)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -717,22 +834,25 @@ def main():
             mp4 = segment_cache_path(seg_dir, src_id, si, ss, dur, args.v3_expanded)
             tasks.append((src_id, split, scenario, title, arch_id, fname, si, ss, dur, mp4))
 
-    skip_existing = bool(args.skip_existing_segments)
+    skip_existing = not bool(args.redownload)
 
     def fetch_one(item):
         src_id, split, scenario, title, arch_id, fname, si, ss, dur, mp4 = item
         if skip_existing and mp4.exists() and mp4.stat().st_size > 500_000:
-            print(f"Skipping existing segment {mp4.name} ({arch_id} @ {ss}s +{dur}s)...", flush=True)
-            return item, True
+            print(f"Reusing existing segment {mp4.name} ({arch_id} @ {ss}s +{dur}s)...", flush=True)
+            return item, True, True
         print(f"Fetching {src_id} seg {si} ({arch_id} @ {ss}s +{dur}s)...", flush=True)
         ok = download_segment(arch_id, fname, ss, dur, mp4, height=720, skip_existing=skip_existing)
-        return item, ok
+        return item, ok, False
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         fetched = list(ex.map(fetch_one, tasks))
 
+    reused_mp4s = {item[-1] for item, ok, reused in fetched if ok and reused}
+    task_mp4s = [item[-1] for item in tasks]
+
     train_cands, val_cands = [], []
-    for (src_id, split, scenario, title, arch_id, fname, si, ss, dur, mp4), ok in fetched:
+    for (src_id, split, scenario, title, arch_id, fname, si, ss, dur, mp4), ok, _reused in fetched:
         if not ok:
             continue
         cands = extract_clips_from_mp4(mp4, src_id, split, scenario, title)
@@ -742,7 +862,7 @@ def main():
         else:
             val_cands.extend(cands)
 
-    # Sort by combat richness and cap cleanly
+    # Sort by combat richness and cap cleanly before decoding selected clip frames
     train_cands.sort(key=lambda c: -c["score"])
     val_cands.sort(key=lambda c: -c["score"])
     sel_train = train_cands[: args.max_train]
@@ -752,11 +872,17 @@ def main():
         raise SystemExit(f"Empty split extracted! train={len(sel_train)} val={len(sel_val)}")
 
     print(
-        f"\nWriting {len(sel_train)} train + {len(sel_val)} val clips ({img_size}x{img_size} -> frames_{img_size}/)...",
+        f"\nWriting {len(sel_train)} train + {len(sel_val)} val clips "
+        f"({img_size}x{img_size} -> frames_{img_size}/, 640x360 -> {frames_640_subdir}/)...",
         flush=True,
     )
-    train_meta = [save_dataset_clip(args.work_dir, "train", i, c, img_size=img_size) for i, c in enumerate(sel_train)]
-    val_meta = [save_dataset_clip(args.work_dir, "val", i, c, img_size=img_size) for i, c in enumerate(sel_val)]
+    train_meta, val_meta = export_selected_dataset_clips(
+        args.work_dir,
+        sel_train,
+        sel_val,
+        img_size=img_size,
+        frames_640_subdir=frames_640_subdir,
+    )
 
     # Save dramatic unseen HD HUD demo clips BEFORE cleaning up raw segments
     if args.demo_clips > 0:
@@ -768,9 +894,12 @@ def main():
             demo_subdir=demo_subdir,
         )
 
-    if not args.keep_segments:
-        for p in seg_dir.glob("*.mp4"):
-            p.unlink(missing_ok=True)
+    cleanup_run_segments(
+        task_mp4s,
+        reused_mp4s,
+        keep_segments=bool(args.keep_segments),
+        skip_existing_segments=bool(args.skip_existing_segments),
+    )
 
     act_hist = [0] * len(ACTION_NAMES)
     for m in train_meta + val_meta:
@@ -782,6 +911,7 @@ def main():
         "hz": TARGET_HZ,
         "num_frames_per_clip": NUM_FRAMES,
         "img_size": img_size,
+        "frames_640_subdir": frames_640_subdir,
         "action_names": ACTION_NAMES,
         "class_names": CLASS_NAMES,
         "train": train_meta,
@@ -791,7 +921,8 @@ def main():
     meta_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
     print(
         f"\nDone in {time.time() - t0:.1f}s -> {meta_path}\n"
-        f"  resolution={img_size}x{img_size}, v3_expanded={args.v3_expanded}, demo_subdir={demo_subdir}\n"
+        f"  resolution={img_size}x{img_size}, frames_640_subdir={frames_640_subdir}, "
+        f"v3_expanded={args.v3_expanded}, demo_subdir={demo_subdir}\n"
         f"  train={len(train_meta)} clips ({len(train_meta)*NUM_FRAMES} frames), "
         f"val={len(val_meta)} clips ({len(val_meta)*NUM_FRAMES} frames)\n"
         f"  action histogram: {dict(zip(ACTION_NAMES, act_hist))}"

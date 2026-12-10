@@ -184,8 +184,15 @@ fn pack_dynamic_img_size_256_and_meta_resolution_fallback() {
     let shard = FepShard::open(&ds_dir.join("shards/train-0000.fep")).unwrap();
     assert_eq!(shard.header().width, 256);
     assert_eq!(shard.header().height, 256);
+    let expected_raw_meta = fs::read_to_string(root.join("dataset_v3_meta.json")).unwrap();
+    assert_eq!(
+        fs::read_to_string(ds_dir.join("dataset_meta.json")).unwrap(),
+        expected_raw_meta,
+        "dataset_meta.json must be staged atomically inside ds_root"
+    );
 
-    // 2. Omitting --img-size automatically infers 256 from dataset_v3_meta.json `"img_size": 256`.
+    // 2. Omitting --img-size automatically infers 256 from dataset_v3_meta.json `"img_size": 256`,
+    //    and stages dataset_meta.json inside ds_root without writing an external sibling copy.
     let args_inferred: Vec<String> = [
         "--work-dir",
         &root.display().to_string(),
@@ -200,18 +207,85 @@ fn pack_dynamic_img_size_256_and_meta_resolution_fallback() {
     .map(|s| (*s).to_string())
     .collect();
     run_pack(&args_inferred).unwrap();
-    let manifest_auto =
-        WorldManifest::read_from(&root.join("dataset_v3_auto").join(WORLD_MANIFEST_FILE)).unwrap();
+    let ds_auto = root.join("dataset_v3_auto");
+    let manifest_auto = WorldManifest::read_from(&ds_auto.join(WORLD_MANIFEST_FILE)).unwrap();
     assert_eq!(manifest_auto.resolution, [256, 256]);
+    assert_eq!(
+        fs::read_to_string(ds_auto.join("dataset_meta.json")).unwrap(),
+        expected_raw_meta,
+        "dataset_meta.json must be atomically committed inside custom dataset_subdir"
+    );
     assert!(
-        root.join("dataset_v3_auto_meta.json").is_file(),
-        "custom meta name with different dataset_subdir should copy to <dataset_subdir>_meta.json"
+        !root.join("dataset_v3_auto_meta.json").exists(),
+        "pack must NOT write non-atomic <dataset_subdir>_meta.json outside ds_root"
     );
 
-    // 3. Resolution helper falls back to IMG_SIZE (192) when neither CLI nor meta specifies it.
+    // 3. Default --dataset-subdir (`dataset`) + custom --meta-name commits ds_root/dataset_meta.json
+    //    atomically without overwriting root/dataset_meta.json.
+    fs::write(root.join("dataset_meta.json"), "{\"legacy\":true}").unwrap();
+    let args_default_subdir: Vec<String> = [
+        "--work-dir",
+        &root.display().to_string(),
+        "--boxes-dir",
+        &root.join("labels_v3").display().to_string(),
+        "--meta-name",
+        "dataset_v3_meta.json",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    run_pack(&args_default_subdir).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("dataset").join("dataset_meta.json")).unwrap(),
+        expected_raw_meta,
+        "default dataset_subdir must receive staged dataset_meta.json"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("dataset_meta.json")).unwrap(),
+        "{\"legacy\":true}",
+        "root/dataset_meta.json must remain untouched when packing with custom --meta-name"
+    );
+
+    // 4. Resolution helper falls back to IMG_SIZE (192) when neither CLI nor meta specifies it.
     assert_eq!(resolve_real_img_size(None, None).unwrap(), IMG_SIZE);
     assert_eq!(resolve_real_img_size(None, Some(256)).unwrap(), 256);
     assert_eq!(resolve_real_img_size(Some(128), Some(256)).unwrap(), 128);
+}
+
+#[test]
+fn pack_from_sim_stages_dataset_meta_inside_ds_root_atomically() {
+    let td = folo_test_support::TestDir::new("poe2-pack-sim-meta");
+    let root = td.path();
+    let args: Vec<String> = [
+        "--work-dir",
+        &root.display().to_string(),
+        "--from-sim",
+        "--sim-train-eps",
+        "1",
+        "--sim-val-eps",
+        "1",
+        "--sim-steps",
+        "2",
+        "--sim-size",
+        "32",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    run_pack(&args).unwrap();
+    let ds_dir = root.join("sim_dataset");
+    assert!(
+        ds_dir.join("dataset_meta.json").is_file(),
+        "sim pack must stage dataset_meta.json atomically inside ds_root"
+    );
+    assert!(
+        !root.join("sim_dataset_meta.json").exists(),
+        "sim pack must not write non-atomic sibling metadata outside ds_root"
+    );
+    let parsed: DatasetMetaJson =
+        serde_json::from_str(&fs::read_to_string(ds_dir.join("dataset_meta.json")).unwrap()).unwrap();
+    assert_eq!(parsed.train.len(), 1);
+    assert_eq!(parsed.val.len(), 1);
 }
 
 #[test]

@@ -9,6 +9,7 @@
 mod metrics;
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use folo_core::Tensor;
@@ -116,6 +117,23 @@ struct Poe2EvalReport {
     offline_policies: Vec<OfflinePolicyMetric>,
 }
 
+pub(crate) fn resolve_eval_meta_path(
+    root: &Path,
+    ds_root: &Path,
+    dataset_subdir: &str,
+    from_sim: bool,
+) -> PathBuf {
+    let staged_meta = ds_root.join("dataset_meta.json");
+    if staged_meta.is_file() {
+        return staged_meta;
+    }
+    let custom_meta = root.join(format!("{dataset_subdir}_meta.json"));
+    if custom_meta.is_file() {
+        return custom_meta;
+    }
+    root.join(if from_sim { "sim_dataset_meta.json" } else { "dataset_meta.json" })
+}
+
 pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     validate_eval_flags(args)?;
@@ -171,12 +189,7 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let loaded = open_world(&ds_root)?;
     let val_ds = loaded.split(Split::Val);
     let val_boxes = load_world_boxes(&ds_root, "val")?.ok_or("missing val_boxes.json")?;
-    let custom_meta = root.join(format!("{dataset_subdir}_meta.json"));
-    let meta_path = if custom_meta.is_file() {
-        custom_meta
-    } else {
-        root.join(if from_sim { "sim_dataset_meta.json" } else { "dataset_meta.json" })
-    };
+    let meta_path = resolve_eval_meta_path(&root, &ds_root, &dataset_subdir, from_sim);
     let meta_opt: Option<DatasetMetaJson> = meta_path
         .exists()
         .then(|| fs::read_to_string(&meta_path).ok().and_then(|s| serde_json::from_str(&s).ok()))
@@ -702,5 +715,37 @@ mod tests {
 
         assert!(validate_eval_flags(&["--bogus".to_string()]).is_err());
         assert!(validate_eval_flags(&["--dataset-subdir".to_string()]).is_err());
+    }
+
+    #[test]
+    fn resolve_eval_meta_path_prefers_staged_then_custom_then_legacy_root() {
+        let td = folo_test_support::TestDir::new("poe2-eval-meta-resolve");
+        let root = td.path();
+        let ds_root = root.join("dataset_v3");
+        fs::create_dir_all(&ds_root).unwrap();
+
+        // 1. Legacy root fallback when neither ds_root/dataset_meta.json nor <subdir>_meta.json exists.
+        assert_eq!(
+            resolve_eval_meta_path(root, &ds_root, "dataset_v3", false),
+            root.join("dataset_meta.json")
+        );
+        assert_eq!(
+            resolve_eval_meta_path(root, &ds_root, "sim_dataset", true),
+            root.join("sim_dataset_meta.json")
+        );
+
+        // 2. Falls back to root/<dataset_subdir>_meta.json when staged file is absent.
+        fs::write(root.join("dataset_v3_meta.json"), b"{}").unwrap();
+        assert_eq!(
+            resolve_eval_meta_path(root, &ds_root, "dataset_v3", false),
+            root.join("dataset_v3_meta.json")
+        );
+
+        // 3. Always prefers ds_root/dataset_meta.json first once present.
+        fs::write(ds_root.join("dataset_meta.json"), b"{}").unwrap();
+        assert_eq!(
+            resolve_eval_meta_path(root, &ds_root, "dataset_v3", false),
+            ds_root.join("dataset_meta.json")
+        );
     }
 }

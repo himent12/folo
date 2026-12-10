@@ -53,11 +53,13 @@ pub(crate) fn parse_sample_steps(args: &[String]) -> Result<usize, Box<dyn std::
 }
 
 /// Resolve output and input demo paths for `--demo-subdir` and model width `res_w`:
-/// writes `telemetry.json` and `imagined/` into `work_dir/<demo_subdir>`, while reading
-/// `clips_manifest.json` from `work_dir/<demo_subdir>` if present else `work_dir/video_demo`.
-/// For tick frames, checks `model_{res_w}` first then falls back to `model_192`, in
-/// `work_dir/<demo_subdir>` first and then `work_dir/video_demo`, so 256×256 models work
-/// seamlessly on either `model_256/` or existing `model_192/` clips without clobbering Phase 1.
+/// writes `telemetry.json` and `imagined/` into `work_dir/<demo_subdir>`, while resolving
+/// `manifest_dir` first as a single atomic unit (`work_dir/<demo_subdir>` if it contains
+/// `clips_manifest.json`, else `work_dir/video_demo`). Tick frames are then resolved
+/// strictly inside `manifest_dir` (`model_{res_w}`, else `model_192`, else any existing
+/// `model_*` directory inside `manifest_dir` sorted deterministically, else
+/// `manifest_dir/model_{res_w}`) so `clips_manifest.json` and tick frames are never mixed
+/// across demo directories.
 pub(crate) fn resolve_demo_io_paths(
     root: &Path,
     demo_subdir: &str,
@@ -65,21 +67,35 @@ pub(crate) fn resolve_demo_io_paths(
 ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let demo_out_dir = root.join(demo_subdir);
     let fallback_dir = root.join("video_demo");
-    let manifest_path = if demo_out_dir.join("clips_manifest.json").is_file() {
-        demo_out_dir.join("clips_manifest.json")
-    } else {
-        fallback_dir.join("clips_manifest.json")
-    };
+    let manifest_dir =
+        if demo_out_dir.join("clips_manifest.json").is_file() { demo_out_dir.clone() } else { fallback_dir };
+    let manifest_path = manifest_dir.join("clips_manifest.json");
     let res_dir_name = format!("model_{res_w}");
-    let model_frames_dir = [
-        demo_out_dir.join(&res_dir_name),
-        demo_out_dir.join("model_192"),
-        fallback_dir.join(&res_dir_name),
-        fallback_dir.join("model_192"),
-    ]
-    .into_iter()
-    .find(|p| p.is_dir())
-    .unwrap_or_else(|| fallback_dir.join(&res_dir_name));
+    let exact_dir = manifest_dir.join(&res_dir_name);
+    let legacy_dir = manifest_dir.join("model_192");
+    let model_frames_dir = if exact_dir.is_dir() {
+        exact_dir
+    } else if legacy_dir.is_dir() {
+        legacy_dir
+    } else {
+        let mut model_dirs: Vec<PathBuf> = fs::read_dir(&manifest_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                if name_str.starts_with("model_") && entry.path().is_dir() {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        model_dirs.sort();
+        model_dirs.into_iter().next().unwrap_or(exact_dir)
+    };
     let imag_dir = demo_out_dir.join("imagined");
     (demo_out_dir, manifest_path, model_frames_dir, imag_dir)
 }
@@ -785,17 +801,39 @@ mod tests {
         let (_, _, model_192_base, _) = resolve_demo_io_paths(root, "video_demo_v3", 192);
         assert_eq!(model_192_base, base_demo.join("model_192"));
 
-        // If custom demo_subdir has its own clips_manifest.json & model_192/, prefer demo_out_dir
-        // and prefer demo_out_dir/model_256 once created.
-        fs::create_dir_all(out_dir.join("model_192")).unwrap();
-        fs::write(out_dir.join("clips_manifest.json"), b"{}").unwrap();
-        let (_, manifest_own, model_192_own, _) = resolve_demo_io_paths(root, "video_demo_v3", 256);
-        assert_eq!(manifest_own, out_dir.join("clips_manifest.json"));
-        assert_eq!(model_192_own, out_dir.join("model_192"));
-
+        // Atomic unit test: when video_demo_v3/ has its own clips_manifest.json + model_256/ AND
+        // video_demo/ has model_192/, requesting res_w = 192 MUST stay inside video_demo_v3/ and
+        // resolve video_demo_v3/model_256 (NEVER crossing over to video_demo/model_192!).
         fs::create_dir_all(out_dir.join("model_256")).unwrap();
+        fs::write(out_dir.join("clips_manifest.json"), b"{}").unwrap();
+        let (_, manifest_own_192, model_for_192, _) = resolve_demo_io_paths(root, "video_demo_v3", 192);
+        assert_eq!(manifest_own_192, out_dir.join("clips_manifest.json"));
+        assert_eq!(
+            model_for_192,
+            out_dir.join("model_256"),
+            "must resolve model frames strictly inside manifest_dir, never mixing with video_demo/model_192"
+        );
+        let (_, _, model_for_256, _) = resolve_demo_io_paths(root, "video_demo_v3", 256);
+        assert_eq!(model_for_256, out_dir.join("model_256"));
+
+        // If video_demo_v3/ also has model_192/, res_w=192 prefers model_192 and res_w=256 prefers model_256.
+        fs::create_dir_all(out_dir.join("model_192")).unwrap();
+        let (_, _, model_192_own, _) = resolve_demo_io_paths(root, "video_demo_v3", 192);
+        assert_eq!(model_192_own, out_dir.join("model_192"));
         let (_, _, model_256_own, _) = resolve_demo_io_paths(root, "video_demo_v3", 256);
         assert_eq!(model_256_own, out_dir.join("model_256"));
+        // And an unmatched resolution (e.g. 320) prefers manifest_dir/model_192 before other model_*.
+        let (_, _, model_320_own, _) = resolve_demo_io_paths(root, "video_demo_v3", 320);
+        assert_eq!(model_320_own, out_dir.join("model_192"));
+
+        // If custom demo_subdir has clips_manifest.json but NO model_* directory at all,
+        // default strictly to manifest_dir/model_<res_w> (never falling back to video_demo).
+        let empty_demo = root.join("video_demo_empty");
+        fs::create_dir_all(&empty_demo).unwrap();
+        fs::write(empty_demo.join("clips_manifest.json"), b"{}").unwrap();
+        let (_, empty_manifest, empty_model, _) = resolve_demo_io_paths(root, "video_demo_empty", 192);
+        assert_eq!(empty_manifest, empty_demo.join("clips_manifest.json"));
+        assert_eq!(empty_model, empty_demo.join("model_192"));
 
         // Phase-1 telemetry JSON without memory_channels/precision/rl_mode/prior_mode deserializes via #[serde(default)].
         let legacy_json = r#"{
