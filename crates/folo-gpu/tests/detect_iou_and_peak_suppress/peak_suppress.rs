@@ -202,9 +202,10 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
     }
 
     // `!shader_f16` fallback with F16 inputs must cleanly cast to F32 on GPU, run fused F32 kernel, and return F16.
-    if let Some((dev_nof16, _)) =
+    if let Some((dev_nof16, ctx_nof16)) =
         private_dev_opts(45, GpuOptions { enable_f16: false, ..GpuOptions::default() })
     {
+        assert!(!ctx_nof16.caps().shader_f16);
         let mut rng = Rng::seed(5151);
         let cls = Tensor::rand_uniform([1, 4, 9, 11], -2.0, 2.0, &mut rng);
         let alpha = Tensor::rand_uniform([4], -1.0, 1.5, &mut rng);
