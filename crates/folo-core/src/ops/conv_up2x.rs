@@ -1,23 +1,15 @@
 //! Algebraically exact 4-quadrant `Upsample2x + Conv3x3` ([`Tensor::conv2d_up2x`]) and fused
 //! residual-epilogue convolution ([`Tensor::conv2d_add`]), both with full autograd and AMP autocast.
 
-use std::sync::Arc;
-
 use smallvec::SmallVec;
 
-use super::{check_shape_eq, grads, opt_unsupported, with_views_of};
+use super::{check_shape_eq, grads, opt_unsupported, push_unique_cell, with_views_of};
 use crate::autocast::casts;
 use crate::backend::Conv2dParams;
 use crate::{DType, Error, Result, Shape, Storage, Tensor, no_grad};
 
 const CONV3X3_P1: Conv2dParams =
     Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
-
-fn push_unique_cell(saved: &mut SmallVec<[(Arc<crate::storage::StorageCell>, u64); 2]>, t: &Tensor) {
-    if !saved.iter().any(|(c, _)| Arc::ptr_eq(c, t.cell())) {
-        saved.push(t.saved_cell());
-    }
-}
 
 fn check_conv2d_up2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Shape> {
     const OP: &str = "conv2d_up2x";
@@ -331,13 +323,13 @@ impl Tensor {
                 let out = Tensor::wrap(s, shape, OP)?;
                 return Ok(conv2d_add_finish(out, &x, Some(w16), weight, &res, bias, *p));
             }
-            let y = self.conv2d_with(weight, bias, p)?;
-            let r = if residual.dtype() == y.dtype() {
-                residual.clone()
+            let b_fb = if !casts(weight) && bias.is_some_and(casts) {
+                bias.map(|b| b.to_dtype(DType::F16)).transpose()?
             } else {
-                residual.to_dtype(y.dtype())?
+                bias.cloned()
             };
-            return y.add(&r);
+            let y = x.conv2d_with(weight, b_fb.as_ref(), p)?;
+            return y.add(&res);
         }
         let shape = self.check_conv2d(weight, bias, p)?;
         residual.check_float_like(self, OP)?;
@@ -442,6 +434,331 @@ mod tests {
         )?;
         // Residual aliasing `x` itself (`res.same_storage(x)`).
         grad_check(|xs| xs[0].conv2d_add(&xs[1], None, &xs[0], &p3), &[x, w])?;
+        Ok(())
+    }
+
+    #[test]
+    fn conv2d_act_cat_and_add_amp_fallback_regression() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::backend::{Backend, BinaryOp, ReduceOp, UnaryOp, View, register_backend};
+        use crate::cpu::CpuBackend;
+        use crate::storage::{CpuStorage, DeviceStorage};
+        use crate::{Device, Layout, with_autocast};
+
+        /// Mock F16-capable backend whose fused `conv2d_act_cat`/`conv2d_add` hooks return `NotSupported`,
+        /// forcing the AMP fallback paths on CPU-only CI while counting `F32 -> F16` casts.
+        struct FallbackF16Backend {
+            dev: Device,
+            casts_to_f16: Arc<AtomicUsize>,
+        }
+        impl FallbackF16Backend {
+            fn unwrap(&self, s: &Storage) -> Storage {
+                match s {
+                    Storage::Device(d) => Storage::Cpu(d.downcast_ref::<CpuStorage>().unwrap().clone()),
+                    Storage::Cpu(c) => Storage::Cpu(c.clone()),
+                }
+            }
+            fn wrap(&self, s: Storage) -> Storage {
+                let Storage::Cpu(c) = s else { unreachable!() };
+                Storage::Device(DeviceStorage::new(self.dev, c.dtype(), c.len(), c))
+            }
+            fn to_f32(&self, v: View<'_>) -> Result<(Storage, Layout)> {
+                let s = self.unwrap(v.storage);
+                if s.dtype() == DType::F32 {
+                    Ok((s, v.layout.clone()))
+                } else {
+                    let s32 = CpuBackend.cast(View::new(&s, v.layout), DType::F32)?;
+                    Ok((s32, Layout::contiguous(v.shape().clone())))
+                }
+            }
+            fn finish(&self, s: Storage, shape: &Shape, dt: DType) -> Result<Storage> {
+                if s.dtype() == dt {
+                    Ok(self.wrap(s))
+                } else {
+                    let out = CpuBackend.cast(View::new(&s, &Layout::contiguous(shape.clone())), dt)?;
+                    Ok(self.wrap(out))
+                }
+            }
+        }
+        impl Backend for FallbackF16Backend {
+            fn name(&self) -> &'static str {
+                "fallback-f16-mock"
+            }
+            fn computes_f16(&self) -> bool {
+                true
+            }
+            fn full(&self, _: Device, dt: DType, len: usize, v: f64) -> Result<Storage> {
+                Ok(self.wrap(CpuBackend.full(Device::Cpu, dt, len, v)?))
+            }
+            fn alloc_uninit(&self, _: Device, dt: DType, len: usize) -> Result<Storage> {
+                Ok(self.wrap(CpuBackend.alloc_uninit(Device::Cpu, dt, len)?))
+            }
+            fn upload(&self, _: Device, data: &CpuStorage) -> Result<Storage> {
+                Ok(self.wrap(Storage::Cpu(data.clone())))
+            }
+            fn download(&self, src: View<'_>) -> Result<CpuStorage> {
+                let s = self.unwrap(src.storage);
+                CpuBackend.download(View::new(&s, src.layout))
+            }
+            fn copy_strided(&self, src: View<'_>) -> Result<Storage> {
+                let s = self.unwrap(src.storage);
+                Ok(self.wrap(CpuBackend.copy_strided(View::new(&s, src.layout))?))
+            }
+            fn copy_into(&self, dst: &mut Storage, dl: &Layout, src: View<'_>) -> Result<()> {
+                let (mut d, s) = (self.unwrap(dst), self.unwrap(src.storage));
+                CpuBackend.copy_into(&mut d, dl, View::new(&s, src.layout))?;
+                *dst = self.wrap(d);
+                Ok(())
+            }
+            fn cast(&self, src: View<'_>, dtype: DType) -> Result<Storage> {
+                if src.storage.dtype() == DType::F32 && dtype == DType::F16 {
+                    self.casts_to_f16.fetch_add(1, Ordering::Relaxed);
+                }
+                let s = self.unwrap(src.storage);
+                Ok(self.wrap(CpuBackend.cast(View::new(&s, src.layout), dtype)?))
+            }
+            fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
+                let dt = x.storage.dtype();
+                let (xs, xl) = self.to_f32(x)?;
+                let y = CpuBackend.unary(op, View::new(&xs, &xl))?;
+                self.finish(y, x.shape(), dt)
+            }
+            fn unary_backward(&self, op: UnaryOp, x: View<'_>, grad: View<'_>) -> Result<Storage> {
+                let dt = grad.storage.dtype();
+                let ((xs, xl), (gs, gl)) = (self.to_f32(x)?, self.to_f32(grad)?);
+                let y = CpuBackend.unary_backward(op, View::new(&xs, &xl), View::new(&gs, &gl))?;
+                self.finish(y, x.shape(), dt)
+            }
+            fn binary(&self, op: BinaryOp, a: View<'_>, b: View<'_>) -> Result<Storage> {
+                let dt = a.storage.dtype();
+                let ((as_, al), (bs, bl)) = (self.to_f32(a)?, self.to_f32(b)?);
+                let y = CpuBackend.binary(op, View::new(&as_, &al), View::new(&bs, &bl))?;
+                self.finish(y, a.shape(), dt)
+            }
+            fn reduce(&self, op: ReduceOp, x: View<'_>, dim: usize) -> Result<Storage> {
+                let dt = x.storage.dtype();
+                let (xs, xl) = self.to_f32(x)?;
+                let y = CpuBackend.reduce(op, View::new(&xs, &xl), dim)?;
+                self.finish(y, &x.shape().with_dim(dim, 1), dt)
+            }
+            fn conv2d(
+                &self,
+                x: View<'_>,
+                w: View<'_>,
+                bias: Option<View<'_>>,
+                p: &Conv2dParams,
+            ) -> Result<Storage> {
+                let dt = x.storage.dtype();
+                let ((xs, xl), (ws, wl)) = (self.to_f32(x)?, self.to_f32(w)?);
+                let b32 = bias.map(|b| self.to_f32(b)).transpose()?;
+                let y = CpuBackend.conv2d(
+                    View::new(&xs, &xl),
+                    View::new(&ws, &wl),
+                    b32.as_ref().map(|(bs, bl)| View::new(bs, bl)),
+                    p,
+                )?;
+                let [oh, ow] = p
+                    .output_hw(
+                        x.shape().dims()[2],
+                        x.shape().dims()[3],
+                        w.shape().dims()[2],
+                        w.shape().dims()[3],
+                    )
+                    .unwrap();
+                let out_shape = Shape::new(&[x.shape().dims()[0], w.shape().dims()[0], oh, ow]);
+                self.finish(y, &out_shape, dt)
+            }
+            fn conv2d_backward_input(
+                &self,
+                grad: View<'_>,
+                w: View<'_>,
+                input_shape: &Shape,
+                p: &Conv2dParams,
+            ) -> Result<Storage> {
+                let dt = grad.storage.dtype();
+                let ((gs, gl), (ws, wl)) = (self.to_f32(grad)?, self.to_f32(w)?);
+                let y = CpuBackend.conv2d_backward_input(
+                    View::new(&gs, &gl),
+                    View::new(&ws, &wl),
+                    input_shape,
+                    p,
+                )?;
+                self.finish(y, input_shape, dt)
+            }
+            fn conv2d_backward_weight(
+                &self,
+                x: View<'_>,
+                grad: View<'_>,
+                weight_shape: &Shape,
+                p: &Conv2dParams,
+            ) -> Result<Storage> {
+                let dt = x.storage.dtype();
+                let ((xs, xl), (gs, gl)) = (self.to_f32(x)?, self.to_f32(grad)?);
+                let y = CpuBackend.conv2d_backward_weight(
+                    View::new(&xs, &xl),
+                    View::new(&gs, &gl),
+                    weight_shape,
+                    p,
+                )?;
+                self.finish(y, weight_shape, dt)
+            }
+        }
+
+        let dev = Device::Gpu(50);
+        let casts_to_f16 = Arc::new(AtomicUsize::new(0));
+        register_backend(dev, Arc::new(FallbackF16Backend { dev, casts_to_f16: casts_to_f16.clone() }))?;
+        let mut rng = Rng::seed(703);
+
+        let assert_near = |got: &Tensor, want: &Tensor, tol: f32, msg: &str| {
+            let g =
+                got.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            let w =
+                want.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(g.len(), w.len(), "{msg}: len mismatch");
+            for (i, (&a, &e)) in g.iter().zip(&w).enumerate() {
+                assert!((a - e).abs() <= tol, "{msg}[{i}]: {a} vs {e}");
+            }
+        };
+
+        // 1. conv2d_act_cat AMP training fallback: mixed F16/F32 with 5 branches (xs.len() > 4).
+        let xs_cpu: Vec<Tensor> = (0..5).map(|_| Tensor::randn([1, 2, 4, 4], 0.0, 0.4, &mut rng)).collect();
+        let w_cpu = Tensor::randn([4, 10, 3, 3], 0.0, 0.25, &mut rng);
+        let b_cpu = Tensor::randn([4], 0.0, 0.2, &mut rng);
+        let go_cpu = Tensor::randn([1, 4, 4, 4], 0.0, 0.3, &mut rng);
+        let xs_ref: Vec<Tensor> = xs_cpu.iter().map(|t| t.detach().requires_grad_()).collect();
+        let xs_ref_p: Vec<&Tensor> = xs_ref.iter().collect();
+        let (w_ref, b_ref) = (w_cpu.detach().requires_grad_(), b_cpu.detach().requires_grad_());
+        let y_ref = Tensor::cat(&xs_ref_p, 1)?.conv2d_with(&w_ref, Some(&b_ref), &CONV3X3_P1)?.sigmoid()?;
+        let g_ref = y_ref.backward_with(&go_cpu)?;
+
+        let xs_mix: Vec<Tensor> = xs_cpu
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let d = t.to_device(dev)?;
+                let d = if i % 2 == 0 { d.to_dtype(DType::F16)? } else { d };
+                Ok(d.detach().requires_grad_())
+            })
+            .collect::<Result<_>>()?;
+        let xs_mix_p: Vec<&Tensor> = xs_mix.iter().collect();
+        let w_d = w_cpu.to_device(dev)?.detach().requires_grad_();
+        let b_d = b_cpu.to_device(dev)?.detach().requires_grad_();
+        let y_mix = with_autocast(true, || {
+            Tensor::conv2d_act_cat(&xs_mix_p, &w_d, Some(&b_d), &CONV3X3_P1, Some(UnaryOp::Sigmoid))
+        })?;
+        assert_eq!(y_mix.dtype(), DType::F16);
+        assert_near(&y_mix, &y_ref, 2e-2, "cat AMP mixed 5-branch fwd");
+        let go_f16 = go_cpu.to_device(dev)?.to_dtype(DType::F16)?;
+        let g_mix = y_mix.backward_with(&go_f16)?;
+        for (i, (xd, xr)) in xs_mix.iter().zip(&xs_ref).enumerate() {
+            let gd = g_mix.get(xd).unwrap();
+            assert_eq!(gd.dtype(), xd.dtype(), "cat AMP mixed dx[{i}] dtype");
+            assert_near(gd, g_ref.get(xr).unwrap(), 3e-2, &format!("cat AMP mixed dx[{i}]"));
+        }
+        assert_eq!(g_mix.get(&w_d).unwrap().dtype(), DType::F32);
+        assert_eq!(g_mix.get(&b_d).unwrap().dtype(), DType::F32);
+        assert_near(g_mix.get(&w_d).unwrap(), g_ref.get(&w_ref).unwrap(), 3e-2, "cat AMP mixed dw");
+        assert_near(g_mix.get(&b_d).unwrap(), g_ref.get(&b_ref).unwrap(), 3e-2, "cat AMP mixed db");
+
+        // 2. conv2d_act_cat AMP training fallback: all-F32 5-branch does not double-cast inputs.
+        let xs_f32: Vec<Tensor> =
+            xs_cpu.iter().map(|t| Ok(t.to_device(dev)?.detach().requires_grad_())).collect::<Result<_>>()?;
+        let xs_f32_p: Vec<&Tensor> = xs_f32.iter().collect();
+        let w_d2 = w_cpu.to_device(dev)?.detach().requires_grad_();
+        let b_d2 = b_cpu.to_device(dev)?.detach().requires_grad_();
+        casts_to_f16.store(0, Ordering::Relaxed);
+        let y_f32 = with_autocast(true, || {
+            Tensor::conv2d_act_cat(&xs_f32_p, &w_d2, Some(&b_d2), &CONV3X3_P1, Some(UnaryOp::Sigmoid))
+        })?;
+        assert_eq!(y_f32.dtype(), DType::F16);
+        assert_eq!(
+            casts_to_f16.load(Ordering::Relaxed),
+            7,
+            "expected 5 input casts + 1 weight + 1 bias (no double-cast)"
+        );
+
+        // 3. conv2d_act_cat AMP training fallback: non-contiguous branch + F16 weight + F32 bias.
+        let a_c = Tensor::randn([1, 2, 4, 4], 0.0, 0.4, &mut rng);
+        let b_c = Tensor::randn([1, 2, 4, 4], 0.0, 0.4, &mut rng);
+        let w2_c = Tensor::randn([3, 4, 3, 3], 0.0, 0.25, &mut rng);
+        let bi2_c = Tensor::randn([3], 0.0, 0.2, &mut rng);
+        let go2_c = Tensor::randn([1, 3, 4, 4], 0.0, 0.3, &mut rng);
+        let (ar, br, w2r, bi2r) = (
+            a_c.detach().requires_grad_(),
+            b_c.detach().requires_grad_(),
+            w2_c.detach().requires_grad_(),
+            bi2_c.detach().requires_grad_(),
+        );
+        let y2_ref = Tensor::cat(&[&ar, &br.transpose(2, 3)?], 1)?
+            .conv2d_with(&w2r, Some(&bi2r), &CONV3X3_P1)?
+            .tanh()?;
+        let g2_ref = y2_ref.backward_with(&go2_c)?;
+
+        let a_d = a_c.to_device(dev)?.to_dtype(DType::F16)?.detach().requires_grad_();
+        let b_d_t = b_c.to_device(dev)?.detach().requires_grad_();
+        let b_nc = b_d_t.transpose(2, 3)?;
+        let w2_d = w2_c.to_device(dev)?.to_dtype(DType::F16)?.detach().requires_grad_();
+        let bi2_d = bi2_c.to_device(dev)?.detach().requires_grad_();
+        let y2_d = with_autocast(true, || {
+            Tensor::conv2d_act_cat(&[&a_d, &b_nc], &w2_d, Some(&bi2_d), &CONV3X3_P1, Some(UnaryOp::Tanh))
+        })?;
+        assert_eq!(y2_d.dtype(), DType::F16);
+        assert_near(&y2_d, &y2_ref, 2e-2, "cat AMP non-contig F16-w/F32-b fwd");
+        let g2_d = y2_d.backward_with(&go2_c.to_device(dev)?.to_dtype(DType::F16)?)?;
+        assert_eq!(g2_d.get(&a_d).unwrap().dtype(), DType::F16);
+        assert_eq!(g2_d.get(&b_d_t).unwrap().dtype(), DType::F32);
+        assert_eq!(g2_d.get(&w2_d).unwrap().dtype(), DType::F16);
+        assert_eq!(g2_d.get(&bi2_d).unwrap().dtype(), DType::F32);
+        assert_near(g2_d.get(&bi2_d).unwrap(), g2_ref.get(&bi2r).unwrap(), 3e-2, "cat AMP F16-w/F32-b db");
+
+        // 4. conv2d_add AMP fallback: depthwise (groups > 1) with F16 x/weight/res and F32 bias.
+        let p_dw = Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 4 };
+        let xd_c = Tensor::randn([2, 4, 4, 4], 0.0, 0.5, &mut rng);
+        let wd_c = Tensor::randn([4, 1, 3, 3], 0.0, 0.3, &mut rng);
+        let bd_c = Tensor::randn([4], 0.0, 0.25, &mut rng);
+        let rd_c = Tensor::randn([2, 4, 4, 4], 0.0, 0.5, &mut rng);
+        let god_c = Tensor::randn([2, 4, 4, 4], 0.0, 0.3, &mut rng);
+        let (xdr, wdr, bdr, rdr) = (
+            xd_c.detach().requires_grad_(),
+            wd_c.detach().requires_grad_(),
+            bd_c.detach().requires_grad_(),
+            rd_c.detach().requires_grad_(),
+        );
+        let yd_ref = xdr.conv2d_with(&wdr, Some(&bdr), &p_dw)?.add(&rdr)?;
+        let gd_ref = yd_ref.backward_with(&god_c)?;
+
+        let x_f16 = xd_c.to_device(dev)?.to_dtype(DType::F16)?.detach().requires_grad_();
+        let w_f16 = wd_c.to_device(dev)?.to_dtype(DType::F16)?.detach().requires_grad_();
+        let b_f32 = bd_c.to_device(dev)?.detach().requires_grad_();
+        let r_f16 = rd_c.to_device(dev)?.to_dtype(DType::F16)?.detach().requires_grad_();
+        let y_dw = with_autocast(true, || x_f16.conv2d_add(&w_f16, Some(&b_f32), &r_f16, &p_dw))?;
+        assert_eq!(y_dw.dtype(), DType::F16);
+        assert_near(&y_dw, &yd_ref, 2e-2, "conv2d_add AMP depthwise F16-xw/F32-b fwd");
+        let g_dw = y_dw.backward_with(&god_c.to_device(dev)?.to_dtype(DType::F16)?)?;
+        assert_eq!(g_dw.get(&x_f16).unwrap().dtype(), DType::F16);
+        assert_eq!(g_dw.get(&w_f16).unwrap().dtype(), DType::F16);
+        assert_eq!(g_dw.get(&b_f32).unwrap().dtype(), DType::F32);
+        assert_eq!(g_dw.get(&r_f16).unwrap().dtype(), DType::F16);
+        assert_near(g_dw.get(&x_f16).unwrap(), gd_ref.get(&xdr).unwrap(), 3e-2, "conv2d_add AMP dw dx");
+        assert_near(g_dw.get(&w_f16).unwrap(), gd_ref.get(&wdr).unwrap(), 3e-2, "conv2d_add AMP dw dw");
+        assert_near(g_dw.get(&b_f32).unwrap(), gd_ref.get(&bdr).unwrap(), 3e-2, "conv2d_add AMP dw db");
+        assert_near(g_dw.get(&r_f16).unwrap(), gd_ref.get(&rdr).unwrap(), 3e-2, "conv2d_add AMP dw dres");
+
+        // 5. conv2d_add AMP fallback: all-F32 depthwise does not double-cast x or residual.
+        let x_f32 = xd_c.to_device(dev)?.detach().requires_grad_();
+        let w_f32 = wd_c.to_device(dev)?.detach().requires_grad_();
+        let b_f32_2 = bd_c.to_device(dev)?.detach().requires_grad_();
+        let r_f32 = rd_c.to_device(dev)?.detach().requires_grad_();
+        casts_to_f16.store(0, Ordering::Relaxed);
+        let y_dw_f32 = with_autocast(true, || x_f32.conv2d_add(&w_f32, Some(&b_f32_2), &r_f32, &p_dw))?;
+        assert_eq!(y_dw_f32.dtype(), DType::F16);
+        assert_eq!(
+            casts_to_f16.load(Ordering::Relaxed),
+            4,
+            "expected 1 cast each for x, res, weight, bias (no double-cast)"
+        );
         Ok(())
     }
 }

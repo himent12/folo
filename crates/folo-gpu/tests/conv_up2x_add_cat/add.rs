@@ -432,6 +432,53 @@ fn conv2d_add_grad_check_amp_plan_aliasing_and_edges() {
             let unscaled = got.to_dtype(DType::F32).unwrap().mul_scalar(1.0 / loss_scale).unwrap();
             assert_close(&unscaled, want, 4e-2, 4e-2, &format!("add AMP GradScaler(65536) {name}"));
         }
+
+        // AMP fallback (depthwise, groups > 1): F16 x/weight/res with F32 bias, plus F32 residual-only.
+        let cp_dw = conv_params(1, 1, 1, 8);
+        let xdw_c = Tensor::randn([2, 8, 6, 6], 0.0, 0.35, &mut rng);
+        let wdw_c = Tensor::randn([8, 1, 3, 3], 0.0, 0.25, &mut rng);
+        let bdw_c = Tensor::randn([8], 0.0, 0.2, &mut rng);
+        let rdw_c = Tensor::randn([2, 8, 6, 6], 0.0, 0.35, &mut rng);
+        let godw_c = Tensor::randn([2, 8, 6, 6], 0.0, 0.3, &mut rng);
+        let (xdwr, wdwr, bdwr, rdwr) = (
+            quant_f16(&xdw_c).detach().requires_grad_(),
+            quant_f16(&wdw_c).detach().requires_grad_(),
+            quant_f16(&bdw_c).detach().requires_grad_(),
+            quant_f16(&rdw_c).detach().requires_grad_(),
+        );
+        let ydw_ref = ref_conv_add(&xdwr, &wdwr, Some(&bdwr), &rdwr, 1, 1, 8);
+        let gdw_ref = ydw_ref.backward_with(&quant_f16(&godw_c)).unwrap();
+
+        let xdw_g = xdw_c.to_device(dev_tc).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let wdw_g = wdw_c.to_device(dev_tc).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let bdw_g = bdw_c.to_device(dev_tc).unwrap().detach().requires_grad_();
+        let rdw_g = rdw_c.to_device(dev_tc).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let ydw_g = with_autocast(true, || xdw_g.conv2d_add(&wdw_g, Some(&bdw_g), &rdw_g, &cp_dw)).unwrap();
+        assert_eq!(ydw_g.dtype(), DType::F16);
+        assert_close(&ydw_g, &ydw_ref, 3e-2, 3e-2, "add AMP depthwise F16-xwr/F32-b fwd");
+        let godw_g = godw_c.to_device(dev_tc).unwrap().to_dtype(DType::F16).unwrap();
+        let gdw_g = ydw_g.backward_with(&godw_g).unwrap();
+        assert_eq!(gdw_g.get(&xdw_g).unwrap().dtype(), DType::F16);
+        assert_eq!(gdw_g.get(&wdw_g).unwrap().dtype(), DType::F16);
+        assert_eq!(gdw_g.get(&bdw_g).unwrap().dtype(), DType::F32);
+        assert_eq!(gdw_g.get(&rdw_g).unwrap().dtype(), DType::F16);
+        for (name, got, want) in [
+            ("dx", gdw_g.get(&xdw_g).unwrap(), gdw_ref.get(&xdwr).unwrap()),
+            ("dw", gdw_g.get(&wdw_g).unwrap(), gdw_ref.get(&wdwr).unwrap()),
+            ("db", gdw_g.get(&bdw_g).unwrap(), gdw_ref.get(&bdwr).unwrap()),
+            ("dres", gdw_g.get(&rdw_g).unwrap(), gdw_ref.get(&rdwr).unwrap()),
+        ] {
+            assert_close(got, want, 4e-2, 4e-2, &format!("add AMP depthwise F16-xwr/F32-b {name}"));
+        }
+
+        let rdw_f32 = rdw_c.to_device(dev_tc).unwrap().detach().requires_grad_();
+        let ydw_r32 = with_autocast(true, || xdw_g.conv2d_add(&wdw_g, None, &rdw_f32, &cp_dw)).unwrap();
+        assert_eq!(ydw_r32.dtype(), DType::F16);
+        let ydw_r32_ref = ref_conv_add(&xdwr, &wdwr, None, &rdwr, 1, 1, 8);
+        assert_close(&ydw_r32, &ydw_r32_ref, 3e-2, 3e-2, "add AMP depthwise F32-res fwd");
+        let gdw_r32 = ydw_r32.backward_with(&godw_g).unwrap();
+        assert_eq!(gdw_r32.get(&rdw_f32).unwrap().dtype(), DType::F32);
+        assert_close(gdw_r32.get(&rdw_f32).unwrap(), &godw_c, 3e-2, 3e-2, "add AMP depthwise F32-res dres");
     }
 
     // 3. Self-residual res.same_storage(x) + detached operand combinations.

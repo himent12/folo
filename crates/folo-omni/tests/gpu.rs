@@ -322,7 +322,10 @@ fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
         );
         assert_eq!(upsamples, 0, "train={is_train}: expected 0 upsample dispatches in OmniDynamicsCore");
         if ctx.caps().max_storage_buffers >= 5 {
-            let res_convs = names.iter().filter(|&&n| n == "gemm_res" || n == "coop_gemm_res").count();
+            let res_convs = names
+                .iter()
+                .filter(|&&n| n == "gemm_res" || n == "coop_gemm_res" || n == "conv_split_finish_res")
+                .count();
             assert!(
                 res_convs >= 9,
                 "train={is_train}: expected >= 9 fused conv2d_add dispatches in OmniDynamicsCore, got {res_convs}"
@@ -344,7 +347,12 @@ fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
         ctx.trace_begin();
         let _ = model.forward_vision(&x).unwrap();
         let ops = ctx.trace_end();
-        let res_convs = ops.iter().filter(|o| o.name == "gemm_res" || o.name == "coop_gemm_res").count();
+        let res_convs = ops
+            .iter()
+            .filter(|o| {
+                o.name == "gemm_res" || o.name == "coop_gemm_res" || o.name == "conv_split_finish_res"
+            })
+            .count();
         assert!(res_convs >= 1, "expected GnResBlock fused conv2d_add in forward_vision, got {res_convs}");
     }
 }

@@ -157,6 +157,13 @@ pub(crate) fn check_inplace_grad<'a>(
     Ok(())
 }
 
+/// Append `t`'s `(cell, version)` snapshot to `saved` if its storage cell is not already present.
+pub(super) fn push_unique_cell(saved: &mut SmallVec<[(Arc<StorageCell>, u64); 2]>, t: &Tensor) {
+    if !saved.iter().any(|(c, _)| Arc::ptr_eq(c, t.cell())) {
+        saved.push(t.saved_cell());
+    }
+}
+
 pub(crate) fn all_unique_cells<'a>(ts: impl IntoIterator<Item = &'a Tensor>) -> bool {
     let (mut buf, mut len, mut set) = ([std::ptr::null::<StorageCell>(); 8], 0, None);
     for t in ts {

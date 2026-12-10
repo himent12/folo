@@ -440,20 +440,30 @@ mod tests {
             "SpatialMemoryCell::forward(no_grad) should fuse sigmoid/tanh and skip 1-z (ops={:?})",
             ops.iter().map(|o| o.name).collect::<Vec<_>>()
         );
-        let cat_conv_count = ops.iter().filter(|o| o.name == "gemm_cat" || o.name == "coop_gemm_cat").count();
-        assert_eq!(
-            cat_conv_count,
-            2,
-            "SpatialMemoryCell::forward(no_grad) should dispatch fused 3x3 conv2d_act_cat for gates & cand (ops={:?})",
-            ops.iter().map(|o| o.name).collect::<Vec<_>>()
-        );
-        let res_conv_count = ops.iter().filter(|o| o.name == "gemm_res" || o.name == "coop_gemm_res").count();
-        assert_eq!(
-            res_conv_count,
-            1,
-            "SpatialMemoryCell::forward(no_grad) should dispatch fused conv2d_add for fuse_out (ops={:?})",
-            ops.iter().map(|o| o.name).collect::<Vec<_>>()
-        );
+        if pctx.caps().max_storage_buffers >= folo_gpu::kernels::gemm_cat::CAT_STORAGE_BUFFERS {
+            let cat_conv_count =
+                ops.iter().filter(|o| o.name == "gemm_cat" || o.name == "coop_gemm_cat").count();
+            assert_eq!(
+                cat_conv_count,
+                2,
+                "SpatialMemoryCell::forward(no_grad) should dispatch fused 3x3 conv2d_act_cat for gates & cand (ops={:?})",
+                ops.iter().map(|o| o.name).collect::<Vec<_>>()
+            );
+        }
+        if pctx.caps().max_storage_buffers >= 5 {
+            let res_conv_count = ops
+                .iter()
+                .filter(|o| {
+                    o.name == "gemm_res" || o.name == "coop_gemm_res" || o.name == "conv_split_finish_res"
+                })
+                .count();
+            assert_eq!(
+                res_conv_count,
+                1,
+                "SpatialMemoryCell::forward(no_grad) should dispatch fused conv2d_add for fuse_out (ops={:?})",
+                ops.iter().map(|o| o.name).collect::<Vec<_>>()
+            );
+        }
 
         // GPU F32 2-step BPTT backward parity vs CPU.
         let (f1_gt, f2_gt, h0_gt) =

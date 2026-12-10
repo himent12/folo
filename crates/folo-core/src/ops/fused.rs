@@ -5,8 +5,8 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use super::{
-    all_unique_cells, check_inplace_grad, check_shape_eq, dedup_read_guards, opt_unsupported, unsupported,
-    with_views_dyn, with_views_of, with_write_unversioned,
+    all_unique_cells, check_inplace_grad, check_shape_eq, dedup_read_guards, opt_unsupported,
+    push_unique_cell, unsupported, with_views_dyn, with_views_of, with_write_unversioned,
 };
 use crate::autograd::is_grad_enabled;
 use crate::backend::{Conv2dParams, NormReduce, OptimItem, OptimStep, RunningUpdate, UnaryOp, View};
@@ -162,12 +162,6 @@ fn wrap_bn(
     Ok((Tensor::wrap(a, s0, op)?, Tensor::wrap(b, cs.clone(), op)?, Tensor::wrap(c, cs, op)?))
 }
 
-fn push_unique_cell(saved: &mut SmallVec<[(Arc<crate::storage::StorageCell>, u64); 2]>, t: &Tensor) {
-    if !saved.iter().any(|(c, _)| Arc::ptr_eq(c, t.cell())) {
-        saved.push(t.saved_cell());
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn conv2d_act_cat_train_try(
     xs: &[&Tensor],
@@ -285,7 +279,7 @@ fn conv2d_act_cat_train_try(
             gs.extend(std::iter::repeat_n(None, x_chs.len()));
         }
         let gw = if w_req {
-            if w_shape.numel() == 0 || dz.numel() == 0 {
+            if w_shape.numel() == 0 || cat_shape.numel() == 0 || dz.numel() == 0 {
                 Some(Tensor::zeros_with(&w_shape, w_dtype, dz.device())?)
             } else {
                 let [o, _, kh, kw] = *w_shape.dims() else { unreachable!("conv2d weight is 4-D") };
@@ -376,8 +370,9 @@ impl Tensor {
         }
         let rec = conv_records(xs, weight, bias);
         if rec {
-            if !first.device().is_cpu() && p.groups == 1 {
-                if let Some(op) = act
+            if !first.device().is_cpu() {
+                if p.groups == 1
+                    && let Some(op) = act
                     && !matches!(op, UnaryOp::Sigmoid | UnaryOp::Tanh)
                 {
                     return Self::conv2d_act_cat(xs, weight, bias, p, None)?.unary(op);
@@ -385,17 +380,27 @@ impl Tensor {
                 if can_autocast_conv2d(xs, weight, bias) {
                     let xs16: SmallVec<[Tensor; 8]> =
                         xs.iter().map(|x| x.to_dtype(DType::F16)).collect::<Result<_>>()?;
-                    let (w16, b16) = {
-                        let _g = no_grad();
-                        (weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)
-                    };
                     let refs: SmallVec<[&Tensor; 8]> = xs16.iter().collect();
-                    if let Some(out) =
-                        conv2d_act_cat_train_try(&refs, &w16, b16.as_ref(), weight, bias, p, act, true)?
-                    {
-                        return Ok(out);
+                    if p.groups == 1 {
+                        let (w16, b16) = {
+                            let _g = no_grad();
+                            (weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)
+                        };
+                        if let Some(out) =
+                            conv2d_act_cat_train_try(&refs, &w16, b16.as_ref(), weight, bias, p, act, true)?
+                        {
+                            return Ok(out);
+                        }
                     }
-                } else if conv_uniform(xs, weight, bias, "conv2d_act_cat")
+                    let b_fb = if !crate::autocast::casts(weight) && bias.is_some_and(crate::autocast::casts)
+                    {
+                        bias.map(|b| b.to_dtype(DType::F16)).transpose()?
+                    } else {
+                        bias.cloned()
+                    };
+                    return Tensor::cat(&refs, 1)?.conv2d_act(weight, b_fb.as_ref(), p, act);
+                } else if p.groups == 1
+                    && conv_uniform(xs, weight, bias, "conv2d_act_cat")
                     && let Some(out) =
                         conv2d_act_cat_train_try(xs, weight, bias, weight, bias, p, act, false)?
                 {

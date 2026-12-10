@@ -92,11 +92,17 @@ pub(super) static UP2X_DW_FOLD: KernelDef = KernelDef {
 /// Problem dimensions of an algebraically exact `Upsample2x + Conv3x3` (`stride=1, pad=1, dilation=1, groups=1`).
 #[derive(Clone, Copy, Debug)]
 pub struct Up2xDesc {
+    /// Batch size.
     pub n: usize,
+    /// Input channels.
     pub c_in: usize,
+    /// Coarse input height (output height is `2 * h`).
     pub h: usize,
+    /// Coarse input width (output width is `2 * w`).
     pub w: usize,
+    /// Output channels.
     pub c_out: usize,
+    /// Storage type of input, weight, bias, and output (accumulation is `f32`).
     pub dtype: DType,
 }
 

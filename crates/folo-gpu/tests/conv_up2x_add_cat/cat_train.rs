@@ -449,6 +449,94 @@ fn conv2d_act_cat_grad_check_amp_plan_and_edges() {
             let unscaled = got.to_dtype(DType::F32).unwrap().mul_scalar(1.0 / loss_scale).unwrap();
             assert_close(&unscaled, want, 4e-2, 4e-2, &format!("cat AMP GradScaler(65536) {name}"));
         }
+
+        // Mixed F16/F32 AMP training fallback (xs.len() == 5 > MAX_CAT_PARTS and non-contiguous branch).
+        let xs5_c: Vec<Tensor> = (0..5).map(|_| Tensor::randn([1, 2, 4, 4], 0.0, 0.35, &mut rng)).collect();
+        let w5_c = Tensor::randn([4, 10, 3, 3], 0.0, 0.2, &mut rng);
+        let b5_c = Tensor::randn([4], 0.0, 0.15, &mut rng);
+        let go5_c = Tensor::randn([1, 4, 4, 4], 0.0, 0.25, &mut rng);
+        let xs5_r: Vec<Tensor> = xs5_c.iter().map(|t| quant_f16(t).detach().requires_grad_()).collect();
+        let xs5_rp: Vec<&Tensor> = xs5_r.iter().collect();
+        let (w5_r, b5_r) =
+            (quant_f16(&w5_c).detach().requires_grad_(), quant_f16(&b5_c).detach().requires_grad_());
+        let y5_r = ref_conv_act_cat(&xs5_rp, &w5_r, Some(&b5_r), 1, 1, 1, Some(UnaryOp::Sigmoid));
+        let g5_r = y5_r.backward_with(&quant_f16(&go5_c)).unwrap();
+
+        let xs5_g: Vec<Tensor> = xs5_c
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let g = t.to_device(dev_tc).unwrap();
+                let g = if i % 2 == 0 { g.to_dtype(DType::F16).unwrap() } else { g };
+                g.detach().requires_grad_()
+            })
+            .collect();
+        let xs5_gp: Vec<&Tensor> = xs5_g.iter().collect();
+        let w5_g = w5_c.to_device(dev_tc).unwrap().detach().requires_grad_();
+        let b5_g = b5_c.to_device(dev_tc).unwrap().detach().requires_grad_();
+        let y5_g = with_autocast(true, || {
+            Tensor::conv2d_act_cat(&xs5_gp, &w5_g, Some(&b5_g), &cp3, Some(UnaryOp::Sigmoid))
+        })
+        .unwrap();
+        assert_eq!(y5_g.dtype(), DType::F16);
+        assert_close(&y5_g, &y5_r, 3e-2, 3e-2, "cat AMP mixed 5-branch fwd");
+        let go5_g = go5_c.to_device(dev_tc).unwrap().to_dtype(DType::F16).unwrap();
+        let g5_g = y5_g.backward_with(&go5_g).unwrap();
+        for (i, (xg, xr)) in xs5_g.iter().zip(&xs5_r).enumerate() {
+            assert_eq!(g5_g.get(xg).unwrap().dtype(), xg.dtype(), "cat AMP mixed 5-branch dx[{i}] dtype");
+            assert_close(
+                g5_g.get(xg).unwrap(),
+                g5_r.get(xr).unwrap(),
+                4e-2,
+                4e-2,
+                &format!("cat AMP mixed dx[{i}]"),
+            );
+        }
+        assert_eq!(g5_g.get(&w5_g).unwrap().dtype(), DType::F32);
+        assert_eq!(g5_g.get(&b5_g).unwrap().dtype(), DType::F32);
+        assert_close(
+            g5_g.get(&w5_g).unwrap(),
+            g5_r.get(&w5_r).unwrap(),
+            4e-2,
+            4e-2,
+            "cat AMP mixed 5-branch dw",
+        );
+        assert_close(
+            g5_g.get(&b5_g).unwrap(),
+            g5_r.get(&b5_r).unwrap(),
+            4e-2,
+            4e-2,
+            "cat AMP mixed 5-branch db",
+        );
+
+        // Non-contiguous branch (transposed) with F16 weight and F32 bias under AMP.
+        let nc0_g =
+            xs5_c[0].to_device(dev_tc).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let nc1_base = xs5_c[1].to_device(dev_tc).unwrap().detach().requires_grad_();
+        let nc1_g = nc1_base.transpose(2, 3).unwrap();
+        let wnc_c = Tensor::randn([4, 4, 3, 3], 0.0, 0.2, &mut rng);
+        let wnc_g = wnc_c.to_device(dev_tc).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let bnc_g = b5_c.to_device(dev_tc).unwrap().detach().requires_grad_();
+        let ync_g = with_autocast(true, || {
+            Tensor::conv2d_act_cat(&[&nc0_g, &nc1_g], &wnc_g, Some(&bnc_g), &cp3, Some(UnaryOp::Tanh))
+        })
+        .unwrap();
+        assert_eq!(ync_g.dtype(), DType::F16);
+        let ync_r = ref_conv_act_cat(
+            &[&quant_f16(&xs5_c[0]), &quant_f16(&xs5_c[1]).transpose(2, 3).unwrap()],
+            &quant_f16(&wnc_c),
+            Some(&quant_f16(&b5_c)),
+            1,
+            1,
+            1,
+            Some(UnaryOp::Tanh),
+        );
+        assert_close(&ync_g, &ync_r, 3e-2, 3e-2, "cat AMP non-contig F16-w/F32-b fwd");
+        let gnc = ync_g.backward_with(&go5_g).unwrap();
+        assert_eq!(gnc.get(&nc0_g).unwrap().dtype(), DType::F16);
+        assert_eq!(gnc.get(&nc1_base).unwrap().dtype(), DType::F32);
+        assert_eq!(gnc.get(&wnc_g).unwrap().dtype(), DType::F16);
+        assert_eq!(gnc.get(&bnc_g).unwrap().dtype(), DType::F32);
     }
 
     // 3. Duplicate input &[&a, &a] & zero-channel branch &[&a, &empty, &b].

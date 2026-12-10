@@ -24,7 +24,12 @@ impl GpuBackend {
         let (n, c_in, h, wi) = nchw(x.shape());
         let (c_out, _, _, _) = nchw(w.shape());
         let _p = profile::scope(|| format!("conv_up2x {c_in}->{c_out} {n}x{h}x{wi} {dtype:?}"));
-        let out_len = crate::kernels::prod(&[n, c_out, h * 2, wi * 2]).core()?;
+        let (oh, ow) = h
+            .checked_mul(2)
+            .zip(wi.checked_mul(2))
+            .ok_or_else(|| crate::error::shape_err("conv2d_up2x: 2*H or 2*W overflows"))
+            .core()?;
+        let out_len = crate::kernels::prod(&[n, c_out, oh, ow]).core()?;
         self.alloc_wrap(dtype, out_len, |out| {
             let (wd, bd) = (self.dense(&w)?, self.dense_opt(&bias)?);
             let bias_raw = bd.as_ref().map(Dense::raw);
@@ -162,12 +167,13 @@ impl GpuBackend {
             return Err(unsupported);
         }
         let d = self.conv_desc(x.shape(), w.shape(), p, dtype);
-        if d.is_depthwise() || d.n * d.groups > 65_535 {
+        if d.is_depthwise() || d.n.saturating_mul(d.groups) > 65_535 {
             return Err(unsupported);
         }
         let _p = profile::scope(|| format!("conv_add {}", conv_label(&d)));
         let (oh, ow) = d.output().core()?;
-        self.alloc_wrap(dtype, d.n * d.c_out * oh * ow, |out| {
+        let out_len = crate::kernels::prod(&[d.n, d.c_out, oh, ow]).core()?;
+        self.alloc_wrap(dtype, out_len, |out| {
             let (wd, bd, rd) = (self.dense(&w)?, self.dense_opt(&bias)?, self.dense(&res)?);
             let bias_raw = bd.as_ref().map(Dense::raw);
             if let Some(at) = conv_input(&x) {
@@ -233,7 +239,8 @@ impl GpuBackend {
         }
         let _p = profile::scope(|| format!("conv_cat {} {}", xs.len(), conv_label(&d)));
         let (oh, ow) = d.output().core()?;
-        self.alloc_wrap(dtype, d.n * d.c_out * oh * ow, |out| {
+        let out_len = crate::kernels::prod(&[d.n, d.c_out, oh, ow]).core()?;
+        self.alloc_wrap(dtype, out_len, |out| {
             let (wd, bd) = (self.dense(&w)?, self.dense_opt(&bias)?);
             conv::conv2d_cat(&self.ctx, &d, &parts, wd.raw(), bd.as_ref().map(Dense::raw), out)
                 .map(drop)
