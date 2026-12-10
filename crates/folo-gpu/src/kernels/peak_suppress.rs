@@ -10,7 +10,7 @@
 //! saved pooling index buffers and zero float atomics.
 
 use super::detect::common_prelude;
-use super::{check_buf, prod, use_subgroups, wg256_entry, wg256_reduce_sum_fn};
+use super::{check_buf, prod, strided, use_subgroups, wg256_entry, wg256_reduce_sum_fn};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -512,7 +512,10 @@ fn validate_cfg(ctx: &GpuContext, cfg: PeakSuppressConfig, op: &'static str) -> 
     let hw = prod(&[cfg.h, cfg.w])?;
     let total = prod(&[cfg.b, cfg.c, hw])?;
     let gate_n = prod(&[cfg.b, hw])?;
-    if total.max(gate_n).max(cfg.c) > u32::MAX as usize {
+    if cfg.h.max(cfg.w) > (i32::MAX as usize - 32)
+        || hw >= u32::MAX as usize
+        || total.max(gate_n).max(cfg.c) > u32::MAX as usize
+    {
         return Err(GpuError::Limit(format!("{op}: tensor too large for 32-bit indexing")));
     }
     Ok((total, gate_n))
@@ -586,7 +589,21 @@ pub fn peak_suppress_backward(
         check_buf(dg, gate_n, cfg.gate_dtype, "peak_suppress_bwd d_gate")?;
     }
     let need_any = out.d_cls.is_some() || out.d_alpha.is_some() || out.d_gate.is_some();
-    if total == 0 || !need_any {
+    if !need_any {
+        return Ok(());
+    }
+    if total == 0 {
+        if cfg.c > 0
+            && let Some(da) = out.d_alpha
+        {
+            strided::fill_words(ctx, da, cfg.c, 0, 0)?;
+        }
+        if gate_n > 0
+            && let Some(dg) = out.d_gate
+        {
+            let words = (gate_n * cfg.gate_dtype.size()).div_ceil(4);
+            strided::fill_words(ctx, dg, words, 0, 0)?;
+        }
         return Ok(());
     }
     if ctx.caps().max_storage_buffers < 5 {
@@ -681,3 +698,134 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &PEAK_SUPPRESS_BWD_ALPHA_REDUCE,
     &PEAK_SUPPRESS_BWD_GATE,
 ];
+
+#[cfg(test)]
+mod tests {
+    use folo_core::Tensor;
+    use folo_core::rng::Rng;
+
+    use super::*;
+    use crate::tests::{assert_close, read_pod, sg_guard, upload_pod};
+
+    #[test]
+    fn peak_suppress_portable_no_subgroup_parity_against_cpu() {
+        let Some(ctx) = crate::tests::ctx() else { return };
+        if ctx.caps().max_storage_buffers < 5 {
+            return;
+        }
+        // Single-tile (`tiles_per_c == 1`) and multi-tile (`tiles_per_c > 1`) shapes.
+        for &(b, c, h, w) in &[(1usize, 4, 8, 8), (2, 5, 17, 19)] {
+            let mut rng = Rng::seed((b * 1000 + c * 100 + h * 10 + w) as u64);
+            let cls = Tensor::rand_uniform([b, c, h, w], -3.0, 3.0, &mut rng);
+            let alpha = Tensor::rand_uniform([c], -2.0, 2.5, &mut rng);
+            let gate = Tensor::rand_uniform([b, 1, h, w], -2.5, 2.5, &mut rng);
+            let dy = Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng);
+
+            let (cc, ac, gc) = (
+                cls.detach().requires_grad_(),
+                alpha.detach().requires_grad_(),
+                gate.detach().requires_grad_(),
+            );
+            let y_cpu = cc.peak_suppress(&ac, &gc).unwrap();
+            let g_cpu = y_cpu.backward_with(&dy).unwrap();
+            let y_ref = y_cpu.to_vec::<f32>().unwrap();
+            let dc_ref = g_cpu.get(&cc).unwrap().to_vec::<f32>().unwrap();
+            let da_ref = g_cpu.get(&ac).unwrap().to_vec::<f32>().unwrap();
+            let dg_ref = g_cpu.get(&gc).unwrap().to_vec::<f32>().unwrap();
+
+            let cls_buf = upload_pod(&ctx, &cls.to_vec::<f32>().unwrap());
+            let alpha_buf = upload_pod(&ctx, &alpha.to_vec::<f32>().unwrap());
+            let gate_buf = upload_pod(&ctx, &gate.to_vec::<f32>().unwrap());
+            let dy_buf = upload_pod(&ctx, &dy.to_vec::<f32>().unwrap());
+
+            let total = b * c * h * w;
+            let gate_n = b * h * w;
+            let cfg = PeakSuppressConfig {
+                b,
+                c,
+                h,
+                w,
+                cls_dtype: DType::F32,
+                alpha_dtype: DType::F32,
+                gate_dtype: DType::F32,
+            };
+
+            for portable in [false, true] {
+                let _sg = sg_guard(portable);
+                if portable {
+                    assert!(!use_subgroups(&ctx));
+                }
+                let out_buf = ctx.alloc(DType::F32.bytes(total)).unwrap();
+                peak_suppress_forward(
+                    &ctx,
+                    cls_buf.raw(),
+                    alpha_buf.raw(),
+                    gate_buf.raw(),
+                    out_buf.raw(),
+                    cfg,
+                )
+                .unwrap();
+                let y_got = read_pod::<f32>(&ctx, out_buf.raw(), total);
+                assert_close(&y_got, &y_ref, 1e-5, 1e-5, &format!("fwd {b}x{c}x{h}x{w} portable={portable}"));
+
+                // `[true, true, true]` hits `bwd_cls_alpha` (+ `bwd_alpha_reduce` on multi-tile);
+                // `[false, true, false]` hits `bwd_alpha_part` (+ `bwd_alpha_reduce` on multi-tile).
+                for need in [[true, true, true], [false, true, false]] {
+                    let dc_buf = need[0].then(|| ctx.alloc(DType::F32.bytes(total)).unwrap());
+                    let da_buf = need[1].then(|| ctx.alloc(DType::F32.bytes(c)).unwrap());
+                    let dg_buf = need[2].then(|| ctx.alloc(DType::F32.bytes(gate_n)).unwrap());
+                    peak_suppress_backward(
+                        &ctx,
+                        cls_buf.raw(),
+                        alpha_buf.raw(),
+                        gate_buf.raw(),
+                        dy_buf.raw(),
+                        DType::F32,
+                        PeakSuppressGradOut {
+                            d_cls: dc_buf.as_ref().map(|x| x.raw()),
+                            d_alpha: da_buf.as_ref().map(|x| x.raw()),
+                            d_gate: dg_buf.as_ref().map(|x| x.raw()),
+                        },
+                        cfg,
+                    )
+                    .unwrap();
+                    let tag = format!("{b}x{c}x{h}x{w} portable={portable} need={need:?}");
+                    if let Some(dc) = &dc_buf {
+                        assert_close(&read_pod::<f32>(&ctx, dc.raw(), total), &dc_ref, 2e-5, 2e-5, &tag);
+                    }
+                    if let Some(da) = &da_buf {
+                        assert_close(&read_pod::<f32>(&ctx, da.raw(), c), &da_ref, 1e-4, 1e-4, &tag);
+                    }
+                    if let Some(dg) = &dg_buf {
+                        assert_close(&read_pod::<f32>(&ctx, dg.raw(), gate_n), &dg_ref, 2e-5, 2e-5, &tag);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peak_suppress_validate_cfg_rejects_spatial_and_sentinel_limits() {
+        let Some(ctx) = crate::tests::ctx() else { return };
+        let mk = |h, w| PeakSuppressConfig {
+            b: 0,
+            c: 1,
+            h,
+            w,
+            cls_dtype: DType::F32,
+            alpha_dtype: DType::F32,
+            gate_dtype: DType::F32,
+        };
+        assert!(matches!(
+            validate_cfg(&ctx, mk(i32::MAX as usize - 31, 1), "peak_suppress"),
+            Err(GpuError::Limit(_))
+        ));
+        assert!(matches!(
+            validate_cfg(&ctx, mk(1, i32::MAX as usize - 31), "peak_suppress"),
+            Err(GpuError::Limit(_))
+        ));
+        // 65535 * 65537 == 2^32 - 1 == u32::MAX (collides with `0xffffffffu` sentinel in `sh_idx`).
+        assert!(matches!(validate_cfg(&ctx, mk(65_535, 65_537), "peak_suppress"), Err(GpuError::Limit(_))));
+        assert!(validate_cfg(&ctx, mk(65_535, 65_536), "peak_suppress").is_ok());
+    }
+}

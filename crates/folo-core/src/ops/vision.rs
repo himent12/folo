@@ -122,7 +122,7 @@ impl Tensor {
         }
         let bad = |t: &Tensor| Error::invalid_shape(OP, t.shape(), format!("does not match {p:?}"));
         let [b, r, a] = *box_raw.dims() else { return Err(bad(box_raw)) };
-        if p.reg_max == 0 || r != 4 * p.reg_max || a == 0 {
+        if p.reg_max == 0 || p.reg_max.checked_mul(4) != Some(r) || a == 0 {
             return Err(bad(box_raw));
         }
         if cls_raw.dims() != [b, p.num_classes, a] || p.num_classes == 0 {
@@ -256,33 +256,27 @@ impl Tensor {
             if !Tensor::needs_track(&[self, alpha_raw, gate_logit]) {
                 return Ok(out);
             }
-            let (cls_i, alpha_i, gate_i) = (self.clone(), alpha_raw.clone(), gate_logit.clone());
-            return Ok(out.track_saved_cells(
-                OP,
-                &[self, alpha_raw, gate_logit],
-                SmallVec::new(),
-                move |g| {
-                    if g.device() != dev {
-                        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: g.device() });
-                    }
-                    if !g.dtype().is_float() {
-                        return Err(Error::UnsupportedDType { op: OP, dtype: g.dtype() });
-                    }
-                    let dc = cls_i
-                        .requires_grad()
-                        .then(|| Tensor::zeros_with([b, c, h, w], cls_dt, dev))
-                        .transpose()?;
-                    let da = alpha_i
-                        .requires_grad()
-                        .then(|| Tensor::zeros_with([c], alpha_dt, dev))
-                        .transpose()?;
-                    let dg = gate_i
-                        .requires_grad()
-                        .then(|| Tensor::zeros_with([b, 1, h, w], gate_dt, dev))
-                        .transpose()?;
-                    Ok(grads![dc, da, dg])
-                },
-            ));
+            let (req_c, req_a, req_g) =
+                (self.requires_grad(), alpha_raw.requires_grad(), gate_logit.requires_grad());
+            return Ok(out.track_only_saved(OP, &[self, alpha_raw, gate_logit], SmallVec::new(), move |g| {
+                if g.device() != dev {
+                    return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: g.device() });
+                }
+                if !g.dtype().is_float() {
+                    return Err(Error::UnsupportedDType { op: OP, dtype: g.dtype() });
+                }
+                if g.dims() != [b, c, h, w] {
+                    return Err(Error::ShapeMismatch {
+                        op: OP,
+                        lhs: Shape::new(&[b, c, h, w]),
+                        rhs: g.shape().clone(),
+                    });
+                }
+                let dc = req_c.then(|| Tensor::zeros_with([b, c, h, w], cls_dt, dev)).transpose()?;
+                let da = req_a.then(|| Tensor::zeros_with([c], alpha_dt, dev)).transpose()?;
+                let dg = req_g.then(|| Tensor::zeros_with([b, 1, h, w], gate_dt, dev)).transpose()?;
+                Ok(grads![dc, da, dg])
+            }));
         }
 
         let be = self.backend()?;

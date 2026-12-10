@@ -252,6 +252,9 @@ mod tests {
         if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
             return;
         }
+        if ctx.caps().max_storage_buffers < 5 {
+            return;
+        }
         let Ok(dev) = folo_gpu::init() else { return };
 
         let logit0 = 0.0f32;

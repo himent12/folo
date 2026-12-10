@@ -370,14 +370,16 @@ pub fn detect_candidates_with_iou(
                 .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?,
         )
         .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?;
-    check_buf(box_raw, prod(&[ba, 4, rm])?, dtype, "detect box_raw")?;
+    let box_ch = prod(&[4, rm])?;
+    check_buf(box_raw, prod(&[ba, box_ch])?, dtype, "detect box_raw")?;
     check_buf(cls_raw, prod(&[ba, nc])?, dtype, "detect cls_raw")?;
     if let Some(iou) = iou_raw {
         check_buf(iou, ba, dtype, "detect iou_raw")?;
     }
     check_buf(anchors, prod(&[3, anchors_n])?, DType::F32, "detect anchors")?;
     check_buf(out, words, DType::F32, "detect output")?;
-    if (words as u64).max((ba * nc.max(4 * rm)) as u64) > u32::MAX as u64 {
+    let max_in = prod(&[ba, nc.max(box_ch)])?;
+    if (words as u64).max(max_in as u64) > u32::MAX as u64 {
         return Err(GpuError::Limit("detect_candidates: head too large".into()));
     }
     if batch == 0 {
@@ -575,5 +577,30 @@ mod tests {
         assert_eq!(check(64 * MB, 32 * MB, Some(100 * MB), 50 * MB, 40 * MB), None);
         assert_eq!(check(64 * MB, 8 * MB, None, 0, 0), None);
         assert_eq!(check(8 * MB, 32 * MB, None, 0, 0), None);
+    }
+
+    #[test]
+    fn detect_candidates_rejects_reg_max_overflow_when_batch_zero() {
+        let Some(ctx) = crate::tests::ctx() else { return };
+        if ctx.caps().max_storage_buffers < 5 {
+            return;
+        }
+        let dummy = ctx.alloc(16).unwrap();
+        let res = super::detect_candidates_with_iou(
+            &ctx,
+            dummy.raw(),
+            dummy.raw(),
+            None,
+            dummy.raw(),
+            dummy.raw(),
+            0,
+            1,
+            1,
+            usize::MAX,
+            0.25,
+            0.0,
+            super::DType::F32,
+        );
+        assert!(matches!(res, Err(super::GpuError::Limit(_))), "expected Limit error, got {res:?}");
     }
 }

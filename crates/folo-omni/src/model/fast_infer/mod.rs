@@ -2,7 +2,7 @@
 //! - Direct packed `u8` RGB upload + GPU `[-1, 1]` conversion (avoiding CPU planar loops & F16 casts).
 //! - Cached `[3, A]` device anchor tables reclaimed by `GpuContext::release_memory()`, with upfront
 //!   stride validation.
-//! - In-plan GPU candidate-first decoding (`Tensor::detect_candidates`) with exact first-class IoU
+//! - In-plan GPU candidate-first decoding (`Tensor::detect_candidates_with_iou`) with exact first-class IoU
 //!   score fusion tie-breaking and single-submission `folo_gpu::download_many` readback.
 
 mod candidates;
@@ -613,7 +613,7 @@ impl FoloOmniModel {
 
     /// Decode a batched or single [`FuturePyramid`] into detections using cached GPU
     /// [`ForwardPlans`] (`future_head_plans`, or caller-supplied `plans`) + in-plan
-    /// `Tensor::detect_candidates` sparse decode when eligible, falling back cleanly to
+    /// `Tensor::detect_candidates_with_iou` sparse decode when eligible, falling back cleanly to
     /// `decode_future_head_eval` + `HeadOutputV2::detections` otherwise.
     pub(crate) fn decode_future_detections_planned(
         &self,

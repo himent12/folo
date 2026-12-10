@@ -1,6 +1,11 @@
+use folo_core::backend::Backend;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, with_no_grad};
-use folo_gpu::{ForwardPlans, GpuOptions, poison_uninit};
+use folo_core::{DType, Shape, Tensor, with_no_grad};
+use folo_gpu::kernels::peak_suppress::{
+    PeakSuppressConfig, PeakSuppressGradOut, peak_suppress_backward as kernel_peak_suppress_backward,
+};
+use folo_gpu::kernels::strided;
+use folo_gpu::{DType as GpuDType, ForwardPlans, GpuBackend, GpuOptions, poison_uninit, tensor_from_buffer};
 
 use super::{TEST_LOCK, assert_close, f32s, private_dev, private_dev_opts, quant_f16, trace_ops};
 
@@ -220,7 +225,82 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
         assert_eq!(yg.dtype(), DType::F16);
         assert_close(&yg, &y_ref, 5e-3, 5e-3, "!shader_f16 fwd");
         let gs = yg.to_dtype(DType::F32).unwrap().backward_with(&dy.to_device(dev_nof16).unwrap()).unwrap();
+        assert_eq!(gs.get(&cg).unwrap().dtype(), DType::F16);
+        assert_eq!(gs.get(&ag).unwrap().dtype(), DType::F32);
+        assert_eq!(gs.get(&gg).unwrap().dtype(), DType::F16);
+        assert_close(gs.get(&cg).unwrap(), gs_ref.get(&cr).unwrap(), 1e-2, 1e-2, "!shader_f16 d_cls");
         assert_close(gs.get(&ag).unwrap(), gs_ref.get(&ar).unwrap(), 2e-2, 2e-2, "!shader_f16 d_alpha");
+        assert_close(gs.get(&gg).unwrap(), gs_ref.get(&gr).unwrap(), 1e-2, 1e-2, "!shader_f16 d_gate");
+
+        // Direct `yg.backward_with(&dy_f16)` on `!shader_f16`.
+        let dy_q = quant_f16(&dy);
+        let gs_ref_f16 = y_ref.backward_with(&dy_q).unwrap();
+        let dy_f16 = dy.to_device(dev_nof16).unwrap().to_dtype(DType::F16).unwrap();
+        let (cg2, ag2, gg2) = (
+            cls.to_device(dev_nof16).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_(),
+            alpha.to_device(dev_nof16).unwrap().detach().requires_grad_(),
+            gate.to_device(dev_nof16).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_(),
+        );
+        let yg2 = cg2.peak_suppress(&ag2, &gg2).unwrap();
+        let gs_f16 = yg2.backward_with(&dy_f16).unwrap();
+        assert_eq!(gs_f16.get(&cg2).unwrap().dtype(), DType::F16);
+        assert_eq!(gs_f16.get(&ag2).unwrap().dtype(), DType::F32);
+        assert_eq!(gs_f16.get(&gg2).unwrap().dtype(), DType::F16);
+        assert_close(
+            gs_f16.get(&cg2).unwrap(),
+            gs_ref_f16.get(&cr).unwrap(),
+            1e-2,
+            1e-2,
+            "!shader_f16 dy_f16 d_cls",
+        );
+        assert_close(
+            gs_f16.get(&ag2).unwrap(),
+            gs_ref_f16.get(&ar).unwrap(),
+            2e-2,
+            2e-2,
+            "!shader_f16 dy_f16 d_alpha",
+        );
+        assert_close(
+            gs_f16.get(&gg2).unwrap(),
+            gs_ref_f16.get(&gr).unwrap(),
+            1e-2,
+            1e-2,
+            "!shader_f16 dy_f16 d_gate",
+        );
+
+        // F32 inputs with F16 `dy` on `!shader_f16` (exercises `g.dtype() == F16 && !be.computes_f16()` cast).
+        let (cr32, ar32, gr32) =
+            (cls.detach().requires_grad_(), alpha.detach().requires_grad_(), gate.detach().requires_grad_());
+        let gs_ref_32_16 = cr32.peak_suppress(&ar32, &gr32).unwrap().backward_with(&dy_q).unwrap();
+        let (cg32, ag32, gg32) = (
+            cls.to_device(dev_nof16).unwrap().detach().requires_grad_(),
+            alpha.to_device(dev_nof16).unwrap().detach().requires_grad_(),
+            gate.to_device(dev_nof16).unwrap().detach().requires_grad_(),
+        );
+        let yg32 = cg32.peak_suppress(&ag32, &gg32).unwrap();
+        assert_eq!(yg32.dtype(), DType::F32);
+        let gs_32_16 = yg32.backward_with(&dy_f16).unwrap();
+        assert_close(
+            gs_32_16.get(&cg32).unwrap(),
+            gs_ref_32_16.get(&cr32).unwrap(),
+            2e-5,
+            2e-5,
+            "!shader_f16 f32+dy_f16 d_cls",
+        );
+        assert_close(
+            gs_32_16.get(&ag32).unwrap(),
+            gs_ref_32_16.get(&ar32).unwrap(),
+            1e-4,
+            1e-4,
+            "!shader_f16 f32+dy_f16 d_alpha",
+        );
+        assert_close(
+            gs_32_16.get(&gg32).unwrap(),
+            gs_ref_32_16.get(&gr32).unwrap(),
+            2e-5,
+            2e-5,
+            "!shader_f16 f32+dy_f16 d_gate",
+        );
     }
 }
 
@@ -341,6 +421,9 @@ fn peak_suppress_ties_nan_inf_and_grad_scaler_amp() {
 fn peak_suppress_forward_plans_and_dispatch_collapse() {
     let _guard = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev(48) else { return };
+    if ctx.caps().max_storage_buffers < 4 {
+        return;
+    }
     let dt = if ctx.caps().shader_f16 { DType::F16 } else { DType::F32 };
     let mut rng = Rng::seed(9001);
     let c = 16usize;
@@ -462,7 +545,7 @@ impl Drop for PoisonGuard {
 #[test]
 fn peak_suppress_zero_dim_under_poison_uninit() {
     let _write_guard = TEST_LOCK.write().unwrap();
-    let Some((dev, _)) = private_dev(49) else { return };
+    let Some((dev, ctx)) = private_dev(49) else { return };
     poison_uninit(true);
     let _reset = PoisonGuard;
 
@@ -478,5 +561,101 @@ fn peak_suppress_zero_dim_under_poison_uninit() {
         assert!(da.iter().all(|&v| v == 0.0), "zero-dim {b}x{c}x{h}x{w} poisoned d_alpha: {da:?}");
         let dg = f32s(gs.get(&gate).unwrap());
         assert!(dg.iter().all(|&v| v == 0.0), "zero-dim {b}x{c}x{h}x{w} poisoned d_gate: {dg:?}");
+    }
+
+    // Directly exercise `GpuBackend::peak_suppress_backward` and `kernels::peak_suppress::peak_suppress_backward`
+    // under `poison_uninit(true)`, including odd-length F16 `d_gate` (`(1, 0, 3, 3)` -> 9 F16 elements = 5 words).
+    let mut dtypes = vec![DType::F32];
+    if ctx.caps().shader_f16 {
+        dtypes.push(DType::F16);
+    }
+    let be = GpuBackend::new(ctx.clone(), dev);
+    let shapes = [(0usize, 4usize, 8usize, 8usize), (2, 0, 3, 3), (1, 0, 3, 3)];
+
+    if ctx.caps().max_storage_buffers >= 5 {
+        for &dt in &dtypes {
+            for &(b, c, h, w) in &shapes {
+                let cls = Tensor::zeros_with([b, c, h, w], dt, dev).unwrap();
+                let alpha = Tensor::zeros_with([c], dt, dev).unwrap();
+                let gate = Tensor::zeros_with([b, 1, h, w], dt, dev).unwrap();
+                let dy = Tensor::zeros_with([b, c, h, w], dt, dev).unwrap();
+                let [dc_s, da_s, dg_s] = cls
+                    .with_view(|cv| {
+                        alpha.with_view(|av| {
+                            gate.with_view(|gv| {
+                                dy.with_view(|dyv| be.peak_suppress_backward(cv, av, gv, dyv, [true; 3]))
+                            })
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(dc_s.unwrap().len(), 0);
+                let da_t = Tensor::from_storage(da_s.unwrap(), Shape::new(&[c])).unwrap();
+                let da = f32s(&da_t);
+                assert_eq!(da.len(), c);
+                assert!(
+                    da.iter().all(|&v| v == 0.0),
+                    "GpuBackend zero-dim {dt:?} {b}x{c}x{h}x{w} poisoned d_alpha: {da:?}"
+                );
+                let dg_t = Tensor::from_storage(dg_s.unwrap(), Shape::new(&[b, 1, h, w])).unwrap();
+                let dg = f32s(&dg_t);
+                assert_eq!(dg.len(), b * h * w);
+                assert!(
+                    dg.iter().all(|&v| v == 0.0),
+                    "GpuBackend zero-dim {dt:?} {b}x{c}x{h}x{w} poisoned d_gate: {dg:?}"
+                );
+            }
+        }
+    }
+
+    for &dt in &dtypes {
+        let gdt = if dt == DType::F16 { GpuDType::F16 } else { GpuDType::F32 };
+        let nan_word = if dt == DType::F16 { 0x7e00_7e00u32 } else { 0x7fc0_0000u32 };
+        for &(b, c, h, w) in &shapes {
+            let gate_n = b * h * w;
+            let empty = ctx.alloc(4).unwrap();
+            let alpha_buf = ctx.alloc(gdt.bytes(c).max(4)).unwrap();
+            let gate_buf = ctx.alloc(gdt.bytes(gate_n).max(4)).unwrap();
+            let d_alpha_buf = ctx.alloc(GpuDType::F32.bytes(c).max(4)).unwrap();
+            let d_gate_buf = ctx.alloc(gdt.bytes(gate_n).max(4)).unwrap();
+            if c > 0 {
+                strided::fill_words(&ctx, d_alpha_buf.raw(), c, 0x7fc0_0000, 0x7fc0_0000).unwrap();
+            }
+            if gate_n > 0 {
+                let words = (gate_n * gdt.size()).div_ceil(4);
+                strided::fill_words(&ctx, d_gate_buf.raw(), words, nan_word, nan_word).unwrap();
+            }
+            let cfg = PeakSuppressConfig { b, c, h, w, cls_dtype: gdt, alpha_dtype: gdt, gate_dtype: gdt };
+            kernel_peak_suppress_backward(
+                &ctx,
+                empty.raw(),
+                alpha_buf.raw(),
+                gate_buf.raw(),
+                empty.raw(),
+                gdt,
+                PeakSuppressGradOut {
+                    d_cls: Some(empty.raw()),
+                    d_alpha: Some(d_alpha_buf.raw()),
+                    d_gate: Some(d_gate_buf.raw()),
+                },
+                cfg,
+            )
+            .unwrap();
+            if c > 0 {
+                let da_t = tensor_from_buffer(dev, DType::F32, [c], d_alpha_buf).unwrap();
+                let da = f32s(&da_t);
+                assert!(
+                    da.iter().all(|&v| v == 0.0),
+                    "kernel zero-dim {dt:?} {b}x{c}x{h}x{w} poisoned d_alpha: {da:?}"
+                );
+            }
+            if gate_n > 0 {
+                let dg_t = tensor_from_buffer(dev, dt, [b, 1, h, w], d_gate_buf).unwrap();
+                let dg = f32s(&dg_t);
+                assert!(
+                    dg.iter().all(|&v| v == 0.0),
+                    "kernel zero-dim {dt:?} {b}x{c}x{h}x{w} poisoned d_gate: {dg:?}"
+                );
+            }
+        }
     }
 }

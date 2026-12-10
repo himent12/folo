@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
 
-use folo_core::backend::DETECT_RECORD_WORDS;
+use folo_core::backend::{Backend, DETECT_RECORD_WORDS};
 use folo_core::rng::Rng;
-use folo_core::{DType, DetectDecode, Tensor, with_no_grad};
-use folo_gpu::{ForwardPlans, GpuOptions};
+use folo_core::{DType, DetectDecode, Device, Error as CoreError, Tensor, with_no_grad};
+use folo_gpu::{ForwardPlans, GpuBackend, GpuOptions};
 
 use super::{TEST_LOCK, f32s, private_dev, private_dev_opts, quant_f16, trace_ops};
 
@@ -185,6 +185,9 @@ fn assert_detect_records_match(got: &[Vec<DetectRec>], want: &[Vec<DetectRec>], 
 fn detect_iou_parity_alphas_nc_and_dtypes() {
     let _guard = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev(40) else { return };
+    if ctx.caps().max_storage_buffers < 5 {
+        return;
+    }
     let levels = [(8usize, 8usize, 8.0f32), (4, 4, 16.0), (2, 2, 32.0)];
     let (anc_cpu, anc_vec, a) = make_anchors_tensor(&levels);
     let anc_gpu = anc_cpu.to_device(dev).unwrap();
@@ -229,6 +232,7 @@ fn detect_iou_parity_alphas_nc_and_dtypes() {
     // Also verify `!shader_f16` device works in F32.
     if let Some((dev_nof16, ctx_nof16)) =
         private_dev_opts(41, GpuOptions { enable_f16: false, ..GpuOptions::default() })
+        && ctx_nof16.caps().max_storage_buffers >= 5
     {
         assert!(!ctx_nof16.caps().shader_f16);
         let mut rng = Rng::seed(2025);
@@ -271,6 +275,9 @@ fn detect_iou_parity_alphas_nc_and_dtypes() {
 fn detect_iou_ties_nan_inf_zero_and_saturated() {
     let _guard = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev(42) else { return };
+    if ctx.caps().max_storage_buffers < 5 {
+        return;
+    }
     let (inf, ninf, nan) = (f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
 
     // 11 targeted edge-case anchors with nc = 4, rm = 4:
@@ -410,6 +417,9 @@ fn detect_iou_ties_nan_inf_zero_and_saturated() {
 fn detect_iou_forward_plans_and_zero_runner_up_dispatches() {
     let _guard = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev(43) else { return };
+    if ctx.caps().max_storage_buffers < 5 {
+        return;
+    }
     let dt = if ctx.caps().shader_f16 { DType::F16 } else { DType::F32 };
     let (b, nc, rm) = (1usize, 16usize, 16usize);
     let (anc_cpu, _, a) = make_anchors_tensor(&[(16, 16, 8.0), (8, 8, 16.0), (4, 4, 32.0)]);
@@ -483,4 +493,138 @@ fn detect_iou_forward_plans_and_zero_runner_up_dispatches() {
     assert_eq!(plans.replays(), rep0 + 1, "expected 100% ForwardPlans replay");
     assert_eq!(ctx.work_stats().dispatches - d0, 1, "replayed detect_with_iou must issue 1 compute dispatch");
     assert_eq!(unpack_gpu_records(&out3.to_vec::<u32>().unwrap(), b, a), unpack_gpu_records(&eager, b, a));
+}
+
+#[test]
+fn detect_iou_backend_validation_and_broadcast_overflow() {
+    let _guard = TEST_LOCK.read().unwrap();
+    let Some((dev, ctx)) = private_dev(50) else { return };
+    if ctx.caps().max_storage_buffers < 5 {
+        return;
+    }
+    let be = GpuBackend::new(ctx, dev);
+    let (b, rm, nc, a) = (1usize, 4usize, 4usize, 6usize);
+    let p = DetectDecode { reg_max: rm, num_classes: nc, conf: 0.25 };
+    let bx = Tensor::zeros_with([b, 4 * rm, a], DType::F32, dev).unwrap();
+    let cl = Tensor::zeros_with([b, nc, a], DType::F32, dev).unwrap();
+    let io = Tensor::zeros_with([b, 1, a], DType::F32, dev).unwrap();
+    let anc = Tensor::zeros_with([3, a], DType::F32, dev).unwrap();
+
+    let call =
+        |b_t: &Tensor, c_t: &Tensor, i_t: Option<&Tensor>, a_t: &Tensor, dec: &DetectDecode, alpha: f32| {
+            b_t.with_view(|bv| {
+                c_t.with_view(|cv| {
+                    a_t.with_view(|av| match i_t {
+                        Some(it) => {
+                            it.with_view(|iv| be.detect_candidates_with_iou(bv, cv, Some(iv), av, dec, alpha))
+                        }
+                        None => be.detect_candidates_with_iou(bv, cv, None, av, dec, alpha),
+                    })
+                })
+            })
+        };
+
+    // 1. Invalid `iou_alpha` rejected upfront even when `iou_raw` is `None`.
+    for bad_alpha in [-0.1f32, 1.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for iou_opt in [Some(&io), None] {
+            let err = call(&bx, &cl, iou_opt, &anc, &p, bad_alpha).unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidArgument { op: "detect_candidates", .. }),
+                "bad iou_alpha={bad_alpha} iou={} got {err:?}",
+                iou_opt.is_some()
+            );
+        }
+    }
+
+    // 2. Dtype mismatches (including `iou_raw` when `iou_alpha == 0.0` and non-F32 `anchors`).
+    let bx_u32 = Tensor::zeros_with([b, 4 * rm, a], DType::U32, dev).unwrap();
+    assert!(matches!(
+        call(&bx_u32, &cl, None, &anc, &p, 0.0),
+        Err(CoreError::UnsupportedDType { op: "detect_candidates", dtype: DType::U32 })
+    ));
+    let cl_f16 = Tensor::zeros_with([b, nc, a], DType::F16, dev).unwrap();
+    assert!(matches!(
+        call(&bx, &cl_f16, None, &anc, &p, 0.0),
+        Err(CoreError::DTypeMismatch { op: "detect_candidates", expected: DType::F32, got: DType::F16 })
+    ));
+    let io_f16 = Tensor::zeros_with([b, 1, a], DType::F16, dev).unwrap();
+    assert!(matches!(
+        call(&bx, &cl, Some(&io_f16), &anc, &p, 0.0),
+        Err(CoreError::DTypeMismatch { op: "detect_candidates", expected: DType::F32, got: DType::F16 })
+    ));
+    let anc_f16 = Tensor::zeros_with([3, a], DType::F16, dev).unwrap();
+    assert!(matches!(
+        call(&bx, &cl, None, &anc_f16, &p, 0.0),
+        Err(CoreError::DTypeMismatch { op: "detect_candidates", expected: DType::F32, got: DType::F16 })
+    ));
+    // `iou_raw` device/buffer checked even when `iou_alpha == 0.0`.
+    let io_cpu = Tensor::zeros_with([b, 1, a], DType::F32, Device::Cpu).unwrap();
+    assert!(matches!(call(&bx, &cl, Some(&io_cpu), &anc, &p, 0.0), Err(CoreError::DeviceMismatch { .. })));
+
+    // 3. Exact rank/shape and Decode param validation (including `iou_raw` when `iou_alpha == 0.0`).
+    assert!(matches!(
+        call(&bx, &cl, None, &anc, &DetectDecode { reg_max: 0, num_classes: nc, conf: 0.25 }, 0.0),
+        Err(CoreError::InvalidArgument { op: "detect_candidates", .. })
+    ));
+    assert!(matches!(
+        call(&bx, &cl, None, &anc, &DetectDecode { reg_max: rm, num_classes: 0, conf: 0.25 }, 0.0),
+        Err(CoreError::InvalidArgument { op: "detect_candidates", .. })
+    ));
+    let bx_2d = Tensor::zeros_with([b, 4 * rm], DType::F32, dev).unwrap();
+    assert!(matches!(
+        call(&bx_2d, &cl, None, &anc, &p, 0.0),
+        Err(CoreError::InvalidShape { op: "detect_candidates", .. })
+    ));
+    let bx_bad_r = Tensor::zeros_with([b, 4 * rm + 1, a], DType::F32, dev).unwrap();
+    assert!(matches!(
+        call(&bx_bad_r, &cl, None, &anc, &p, 0.0),
+        Err(CoreError::InvalidShape { op: "detect_candidates", .. })
+    ));
+    let bx_a0 = Tensor::zeros_with([b, 4 * rm, 0], DType::F32, dev).unwrap();
+    let cl_a0 = Tensor::zeros_with([b, nc, 0], DType::F32, dev).unwrap();
+    let anc_a0 = Tensor::zeros_with([3, 0], DType::F32, dev).unwrap();
+    assert!(matches!(
+        call(&bx_a0, &cl_a0, None, &anc_a0, &p, 0.0),
+        Err(CoreError::InvalidShape { op: "detect_candidates", .. })
+    ));
+    let cl_bad = Tensor::zeros_with([b, nc + 1, a], DType::F32, dev).unwrap();
+    assert!(matches!(
+        call(&bx, &cl_bad, None, &anc, &p, 0.0),
+        Err(CoreError::ShapeMismatch { op: "detect_candidates", .. })
+    ));
+    let anc_bad = Tensor::zeros_with([2, a], DType::F32, dev).unwrap();
+    assert!(matches!(
+        call(&bx, &cl, None, &anc_bad, &p, 0.0),
+        Err(CoreError::ShapeMismatch { op: "detect_candidates", .. })
+    ));
+    let io_bad = Tensor::zeros_with([b, 2, a], DType::F32, dev).unwrap();
+    assert!(matches!(
+        call(&bx, &cl, Some(&io_bad), &anc, &p, 0.0),
+        Err(CoreError::ShapeMismatch { op: "detect_candidates", .. })
+    ));
+
+    // 4. Broadcast huge-batch overflow rejection (checked `words` arithmetic & u32 limit guard).
+    let p_tiny = DetectDecode { reg_max: 1, num_classes: 1, conf: 0.25 };
+    let anc_1 = Tensor::zeros_with([3, 1], DType::F32, dev).unwrap();
+    let b_over = usize::MAX / 5;
+    let bx_over =
+        Tensor::zeros_with([1, 4, 1], DType::F32, dev).unwrap().broadcast_to([b_over, 4, 1]).unwrap();
+    let cl_over =
+        Tensor::zeros_with([1, 1, 1], DType::F32, dev).unwrap().broadcast_to([b_over, 1, 1]).unwrap();
+    assert!(matches!(
+        call(&bx_over, &cl_over, None, &anc_1, &p_tiny, 0.0),
+        Err(CoreError::InvalidShape { op: "detect_candidates", .. })
+    ));
+    assert!(matches!(
+        Tensor::detect_candidates_with_iou(&bx_over, &cl_over, None, &anc_1, &p_tiny, 0.0),
+        Err(CoreError::InvalidShape { op: "detect_candidates", .. })
+    ));
+
+    // Exceeds u32 words without overflowing usize: rejected before any huge GPU allocation.
+    let b_u32_over = (u32::MAX as usize) / 2;
+    let bx_big =
+        Tensor::zeros_with([1, 4, 1], DType::F32, dev).unwrap().broadcast_to([b_u32_over, 4, 1]).unwrap();
+    let cl_big =
+        Tensor::zeros_with([1, 1, 1], DType::F32, dev).unwrap().broadcast_to([b_u32_over, 1, 1]).unwrap();
+    assert!(matches!(call(&bx_big, &cl_big, None, &anc_1, &p_tiny, 0.0), Err(CoreError::Backend { .. })));
 }

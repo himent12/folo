@@ -7,8 +7,9 @@ use folo_core::{DType as CoreDType, Error, Result, Shape, Storage};
 use super::convert::{Core, kdt};
 use super::norm::check_norm_float;
 use super::{BACKEND_NAME, GpuBackend};
+use crate::error::GpuError;
 use crate::kernels::peak_suppress::{self, PeakSuppressConfig, PeakSuppressGradOut};
-use crate::kernels::{strided, vision};
+use crate::kernels::vision;
 use crate::profile;
 
 impl GpuBackend {
@@ -25,21 +26,113 @@ impl GpuBackend {
         if self.ctx.caps().max_storage_buffers < 5 {
             return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
         }
+        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
+            return Err(Error::InvalidArgument {
+                op: OP,
+                msg: format!("iou_alpha must be in 0..=1, got {iou_alpha}"),
+            });
+        }
         for v in [&box_raw, &cls_raw, &anchors] {
             self.buf(v)?;
             self.check_fits(v, OP)?;
         }
-        let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
-        if let Some(iv) = &use_iou {
+        if let Some(iv) = &iou_raw {
             self.buf(iv)?;
             self.check_fits(iv, OP)?;
         }
-        let d = box_raw.shape().dims();
-        let (b, a) = (d[0], d[2]);
+        let box_dt = check_norm_float(self, &box_raw, OP)?;
+        if cls_raw.storage.dtype() != box_dt {
+            return Err(Error::DTypeMismatch { op: OP, expected: box_dt, got: cls_raw.storage.dtype() });
+        }
+        if anchors.storage.dtype() != CoreDType::F32 {
+            return Err(Error::DTypeMismatch {
+                op: OP,
+                expected: CoreDType::F32,
+                got: anchors.storage.dtype(),
+            });
+        }
+        if let Some(iv) = &iou_raw
+            && iv.storage.dtype() != box_dt
+        {
+            return Err(Error::DTypeMismatch { op: OP, expected: box_dt, got: iv.storage.dtype() });
+        }
+        if p.reg_max == 0 || p.num_classes == 0 {
+            return Err(Error::InvalidArgument {
+                op: OP,
+                msg: format!("reg_max and num_classes must be non-zero ({p:?})"),
+            });
+        }
+        let Some(box_ch) = p.reg_max.checked_mul(4) else {
+            return Err(Error::InvalidShape {
+                op: OP,
+                shape: box_raw.shape().clone(),
+                msg: format!("4 * reg_max overflows ({p:?})"),
+            });
+        };
+        let [b, r, a] = *box_raw.shape().dims() else {
+            return Err(Error::InvalidShape {
+                op: OP,
+                shape: box_raw.shape().clone(),
+                msg: "expected [B, 4 * reg_max, A]".into(),
+            });
+        };
+        if a == 0 || r != box_ch {
+            return Err(Error::InvalidShape {
+                op: OP,
+                shape: box_raw.shape().clone(),
+                msg: format!("expected [{b}, {box_ch}, A] with A > 0"),
+            });
+        }
+        if cls_raw.shape().dims() != [b, p.num_classes, a] {
+            return Err(Error::ShapeMismatch {
+                op: OP,
+                lhs: Shape::new(&[b, p.num_classes, a]),
+                rhs: cls_raw.shape().clone(),
+            });
+        }
+        if anchors.shape().dims() != [3, a] {
+            return Err(Error::ShapeMismatch {
+                op: OP,
+                lhs: Shape::new(&[3, a]),
+                rhs: anchors.shape().clone(),
+            });
+        }
+        if let Some(iv) = &iou_raw
+            && iv.shape().dims() != [b, 1, a]
+        {
+            return Err(Error::ShapeMismatch {
+                op: OP,
+                lhs: Shape::new(&[b, 1, a]),
+                rhs: iv.shape().clone(),
+            });
+        }
+        let words = vision::RECORD_WORDS
+            .checked_mul(a)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|row| b.checked_mul(row))
+            .ok_or_else(|| Error::InvalidShape {
+                op: OP,
+                shape: box_raw.shape().clone(),
+                msg: "candidate output size overflows".into(),
+            })?;
+        let ba = b.checked_mul(a).ok_or_else(|| Error::InvalidShape {
+            op: OP,
+            shape: box_raw.shape().clone(),
+            msg: "batch * anchors overflows".into(),
+        })?;
+        let max_in = ba.checked_mul(p.num_classes.max(box_ch)).ok_or_else(|| Error::InvalidShape {
+            op: OP,
+            shape: box_raw.shape().clone(),
+            msg: "head input size overflows".into(),
+        })?;
+        if (words as u64).max(max_in as u64) > u32::MAX as u64 {
+            return Err(GpuError::Limit("detect_candidates: head too large".into()).into());
+        }
+        let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
         let _p = profile::scope(|| {
             format!("detect_candidates {b}x{a} nc={} iou={}", p.num_classes, use_iou.is_some() as u8)
         });
-        self.alloc_wrap(CoreDType::U32, b * (1 + vision::RECORD_WORDS * a), |out| {
+        self.alloc_wrap(CoreDType::U32, words, |out| {
             let (bd, cd, ad) = (self.dense(&box_raw)?, self.dense(&cls_raw)?, self.dense(&anchors)?);
             let id = use_iou.as_ref().map(|iv| self.dense(iv)).transpose()?;
             vision::detect_candidates_with_iou(
@@ -55,7 +148,7 @@ impl GpuBackend {
                 p.reg_max,
                 p.conf,
                 if use_iou.is_some() { iou_alpha } else { 0.0 },
-                kdt(box_raw.storage.dtype()),
+                kdt(box_dt),
             )
             .core()
         })
@@ -158,7 +251,7 @@ impl GpuBackend {
         let da_buf = need[1].then(|| self.alloc(CoreDType::F32, cfg.c)).transpose()?;
         let dg_buf = need[2].then(|| self.alloc(gate_dt, gate_n)).transpose()?;
 
-        if total > 0 && need.iter().any(|&v| v) {
+        if need.iter().any(|&v| v) {
             let (cd, ad, gd, dyd) =
                 (self.dense(&cls)?, self.dense(&alpha_raw)?, self.dense(&gate_logit)?, self.dense(&grad)?);
             peak_suppress::peak_suppress_backward(
@@ -176,18 +269,6 @@ impl GpuBackend {
                 cfg,
             )
             .core()?;
-        } else {
-            if cfg.c > 0
-                && let Some(da) = &da_buf
-            {
-                strided::fill_words(&self.ctx, da.raw(), cfg.c, 0, 0).core()?;
-            }
-            if gate_n > 0
-                && let Some(dg) = &dg_buf
-            {
-                let words = (gate_n * kdt(gate_dt).size()).div_ceil(4);
-                strided::fill_words(&self.ctx, dg.raw(), words, 0, 0).core()?;
-            }
         }
         Ok([
             dc_buf.map(|b| self.wrap(cls_dt, total, b)),
