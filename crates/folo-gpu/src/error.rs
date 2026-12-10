@@ -22,9 +22,12 @@ pub enum GpuError {
     /// more. Restart the process and resume from a checkpoint.
     #[error("GPU device lost: {0}")]
     DeviceLost(String),
-    /// wgpu reported a validation or out-of-memory error for previously encoded work.
+    /// wgpu reported a validation or internal error for previously encoded work.
     #[error("wgpu error: {0}")]
     Wgpu(String),
+    /// The device ran out of GPU memory (VRAM) for an allocation or submission.
+    #[error("GPU out of memory: {0}")]
+    OutOfMemory(String),
     /// Shapes or sizes passed to a kernel are inconsistent.
     #[error("shape error: {0}")]
     Shape(String),

@@ -148,6 +148,14 @@ impl GpuContext {
         self.inner.errors.lock().expect("error lock").push(msg.into());
     }
 
+    /// Drains any pending uncaptured out-of-memory error without locking `batch`.
+    pub(super) fn take_oom_error(&self) -> Option<String> {
+        if !self.inner.oom.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(lock_unpoison(&self.inner.oom_error).take().unwrap_or_else(|| "device out of memory".into()))
+    }
+
     /// Drains queued wgpu errors under `batch -> errors` lock order.
     pub(super) fn take_error(&self) -> Result<()> {
         let _b = self.inner.batch.lock().expect("batch lock");
@@ -155,6 +163,9 @@ impl GpuContext {
     }
 
     pub(super) fn take_error_locked(&self) -> Result<()> {
+        if let Some(msg) = self.take_oom_error() {
+            return Err(GpuError::OutOfMemory(msg));
+        }
         let mut errs = self.inner.errors.lock().expect("error lock");
         if errs.is_empty() {
             return Ok(());

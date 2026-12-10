@@ -42,8 +42,14 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   `ctx.tensor_cores_status()` says whether its tensor cores are on (or why not).
 - **Shared context.** `GpuContext::shared()` is a process-wide context created once from the environment. Tests
   and the folo-core backend (`folo_gpu::init()`) use it.
-- **Errors.** Validation and out-of-memory errors are captured, not panicked on. `sync()` and readbacks return
-  them as `GpuError::Wgpu`. A kernel that fails to compile returns an error from the call that needed it.
+- **Errors.** Validation and out-of-memory errors are captured, not panicked on. Uncaptured validation/internal errors
+  are returned by `sync()` and readbacks as `GpuError::Wgpu`, while `wgpu::Error::OutOfMemory` is classified as
+  `GpuError::OutOfMemory` (recognised on `folo_core::Error` via `folo_gpu::is_out_of_memory`). Fresh driver buffer
+  allocations of `>= 4 MiB`, allocations above the soft VRAM pressure threshold, and staging allocations run inside a
+  synchronous native `ErrorFilter::OutOfMemory` scope (zero overhead on pool hits): on OOM, the invalid handle is
+  dropped immediately, `release_memory()` reclaims all idle caches, and the allocation retries once before returning
+  `GpuError::OutOfMemory` with live/pooled/dedicated VRAM diagnostics. A kernel that fails to compile returns an error
+  from the call that needed it.
   A lost device (driver reset / TDR, `destroy`) is `GpuError::DeviceLost`: wgpu panics inside `Device::poll` then, so
   FOLO polls under `catch_unwind`, remembers the loss (`lost_reason()`) and fails every later wait; folo-core sees it
   as a backend error that `folo_gpu::is_device_lost` recognises.
@@ -99,6 +105,16 @@ that fits both remaining VRAM (with an optional safety reserve via `with_reserve
 and the aligned per-buffer storage limit. Oversized `alloc`, `stage`, `upload_with`, and cached-anchor requests fail
 with `GpuError::Limit` before touching the device or invoking `upload_with`'s fill callback, naming the exceeded limit,
 pool live/cached/peak watermarks, and estimated free VRAM.
+
+For low-overhead live diagnostics and proactive VRAM exhaustion defense, `BufferPool` mirrors its live, cached-idle, and
+peak-live byte counts to lock-free atomics readable via `ctx.vram_stats()` (`VramStats`: `live_bytes`, `pooled_bytes`,
+`peak_live_bytes`, `dedicated_bytes`, `soft_limit_bytes`, `pressure_trims`). On adapters with known dedicated VRAM, the
+pool automatically applies a soft high-water limit (`~87.5%` of dedicated VRAM by default, overridable via
+`ctx.set_vram_soft_limit(Option<u64>)` or `FOLO_GPU_VRAM_SOFT_LIMIT_MB`): pool hits pay zero extra checks, while any
+pool miss whose `live_bytes + pooled_bytes + class` would cross the soft limit proactively evicts idle pool buckets,
+sweeps retired bind groups, and submits/polls so the driver reclaims blocks **without** touching live tensors or
+evicting cached `ForwardPlans`. Only if a fresh driver allocation still hits `wgpu::Error::OutOfMemory` does Tier-2
+recovery run `ctx.release_memory()` and retry once before returning `GpuError::OutOfMemory`.
 
 The high-water mark is what lets a training loop keep its working set, and it is also why a long-lived process must
 give the pool back between jobs: after a run the free lists hold up to the run's peak (about 7 GB for a folo-n
@@ -317,7 +333,7 @@ constant larger in magnitude than 65536 (call sites stay far below: the largest 
 size), or has constants outside the kernel's own bound (`kernels::bounds::precompilable`) where its source or
 unrolled loops grow with a constant: the split-K finish's `S` (at most 8), the GEMMs' tile configuration (a valid
 `TileConfig` / `CoopConfig`) and `CAT` (at most 4), the elementwise and strided kernels' `RANK` (at most 8) and
-`EB`, the multi-tensor kernels' `J` (at most 16), the direct depthwise kernels' taps (forward at most 32x32, weight
+`EB`, the multi-tensor kernels' `J` (at most 16, covering `optim_many`, `unscale_check_many`, `norm_partials_many`, `scale_many`, and `cast_many_f32_to_f16`), the direct depthwise kernels' taps (forward at most 32x32, weight
 gradient at most 49), the tiled and whole-plane `vec4` stride-1 max-pool kernels' `KH`/`KW` (`2..=7` or `{3, 5, 7}` for `PLANE_VEC4`/`TILED_VEC4`), `PLANE_CAP` (`256 | 512`), and `MODE` (`max_pool2d`, `pool`, `pool_idx`, `pool_bw_idx`), the assigner's `K`, `WG` and `R` (plus `det_dfl_stats`, `detect`, and `sites_decode` `R`), and the Muon grouped GEMM's tile configuration (`MuonTile` and `S4`/`S8`/`DIAG_BIAS`/`INPLACE_SR` mode flags). A kernel outside a bound still compiles when a run asks for
 it. A kernel that fails or panics on a worker is compiled again by the thread that needs it, which reports the
 error. `GpuContext::release_memory` drops the pipelines workers finished that no thread took (a list of another
@@ -386,7 +402,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | LayerNorm (+ AdaLN) / RMSNorm | `kernels::layer_norm::*` (`layer_norm/{mod,adaln,shader}.rs`) | f32, f16 activations; f32 or f16 params & per-batch AdaLN scale/shift; f32 stats & param grads | last dim (`[outer, d]` / `[B, S, d]`), one 256-thread workgroup per row, `vec4` loads/stores when `d % 4 == 0`, per-thread register caching up to 4 units (`d ≤ 4096` with `VEC4`, `d ≤ 1024` scalar), 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` normalization guard, zero-copy strided `(offset, row_stride)` per-batch AdaLN `(1 + scale) * y + shift` (`norm_adaln_fwd` / `norm_adaln_bwd_dx`), and coalesced split-K `(32, 8)` column/sequence reductions (`norm_bwd_*` / `norm_adaln_bwd_*`) |
 | SwiGLU / SwiGLU-split | `kernels::swiglu::*` | f32, f16 (f32 register arithmetic) | fused `silu(gate) * up` (`swiglu_fwd`/`swiglu_bwd`, flat or zero-copy row-strided views) and packed `[..., 2*H] -> [..., H]` (`swiglu_split_fwd`/`swiglu_split_bwd`, 2–3 bindings), `vec4` when aligned, recomputing `sigmoid(gate)` in backward registers without saving `silu(gate)` |
 | RoPE2d | `kernels::rope::rope2d` | f32, f16 activations; independent f32, f16 trig tables (f32 arithmetic) | fused 2-D spatial rotary embedding over `[B * H, h, w, 4 * q]` (`rope2d.wgsl`, `vec4` when `q % 4 == 0`), single-dispatch forward (`sign = +1`) and adjoint backward (`sign = -1`) |
-| GroupNorm (+ FiLM + GELU/SiLU) | `kernels::group_norm::*` (`group_norm/mod.rs`, `group_norm/shader.rs`) | f32, f16 activations; f32 or f16 per-channel & per-`(n, c)` FiLM params; f32 stats & param/FiLM grads | NCHW `[N, C, H, W]`, one 256-thread workgroup per `(n, group)`, `HW_VEC4` (`hw % 4 == 0`) and cross-channel `VEC4` (`(c/g · hw) % 4 == 0`) loads/stores, per-thread register caching up to 4 units (`M ≤ 4096` with `VEC4`, `M ≤ 1024` scalar), 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` guard, optional zero-copy strided `(offset, row_stride)` FiLM `(1 + scale) * y + shift` and `GELU`/`SiLU` epilogue in one dispatch, recomputing pre-activation `z` in backward registers, coalesced split-K per-channel `(N, H, W)` reduction (`gn_bwd_*` / `gn_act_bwd_*`), and single-read per-`(n, c)` FiLM+param reduction (`gn_film_bwd_nc` + `gn_film_bwd_reduce_{c,nc}`) |
+| GroupNorm (+ FiLM + GELU/SiLU) | `kernels::group_norm::*` (`group_norm/{mod,shader,split,split_shader}.rs`) | f32, f16 activations; f32 or f16 per-channel & per-`(n, c)` FiLM params; f32 stats & param/FiLM grads | NCHW `[N, C, H, W]`, `HW_VEC4` (`hw % 4 == 0`) and cross-channel `VEC4` (`(c/g · hw) % 4 == 0`) loads/stores, 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` guard, optional zero-copy strided `(offset, row_stride)` FiLM `(1 + scale) * y + shift` and `GELU`/`SiLU` epilogue in one dispatch, recomputing pre-activation `z` in backward registers, coalesced split-K per-channel `(N, H, W)` reduction (`gn_bwd_*` / `gn_act_bwd_*`), and single-read per-`(n, c)` FiLM+param reduction (`gn_film_bwd_nc` + `gn_film_bwd_reduce_{c,nc}`). Small/medium groups (`units ≤ GN_CACHE_MAX`) or wide batches (`N·G ≥ 256`) run 1 workgroup per `(n, g)` with register caching up to 4 units; low-`N·G` large-plane shapes (`N·G < 256`, `units > GN_CACHE_MAX`) automatically dispatch the spatial-split two-pass path (`group_norm_{stats_part,apply_split,bwd_dx_part,bwd_dx_apply}.wgsl`, `S ≤ 32` spatial chunks per group, zero-barrier warp merge in backward `dx`, packing `(mean, rstd_s, scale)` into `PART` so FiLM stays within 8 storage buffers; tested in `tests/group_norm_split.rs`) |
 | GEMM | `kernels::gemm::gemm` | f32, f16 (`OUT_F32` for `f16 → f32`) | `alpha·op(A)·op(B) (+ row/col bias) → act`; A, Aᵀ, B, Bᵀ; two-level batch with arbitrary offsets and strides (stride 0 broadcasts); f16 storage with f32 accumulation; backs `matmul` and `matmul_as` |
 | conv2d | `kernels::conv::conv2d` | f32, f16 | NCHW; stride, padding, dilation, groups; fused bias + activation. Implicit GEMM, a pointwise GEMM fast path for 1×1, and a direct depthwise kernel (4 adjacent outputs of a row per invocation, the window unrolled by the generator, so the input columns they share load once) |
 | tensor-core GEMM / conv2d | `kernels::coop::{gemm, conv2d}` | f16 in; f16 or f32 out | cooperative matrices (16×16×16, f32 accumulation), the same GEMM / implicit-GEMM conv contract and fused `alpha` + bias + activation; `gemm::gemm` and `conv::conv2d` route f16 problems here when the context has [tensor cores](#tensor-cores-cooperative-matrices) on, and so do the f16 conv gradients (`CONV_MODE` 2 / 3, split-K, below) |
@@ -397,7 +413,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | cast | `kernels::layout::cast` | f32 ↔ f16 | packed words; needs no `shader-f16` |
 | strided gather | `kernels::strided::gather_strided` | any (1/2/4/8-byte) | make-contiguous of any view (offset, strides, stride-0 broadcast); dims coalesced; contiguous views become a buffer copy; fast paths in `kernels/strided/fast.rs` cover 16-byte `vec4<u32>` strided copies and shared-memory padded 32×32 batched 2-D transposes; word-aligned sub-word views (even f16 runs, u8 runs of four, aligned offsets/outer strides) copy as `u32` words; other sub-word elements assemble one output word per thread |
 | strided scatter | `kernels::strided::scatter_strided` | any | `copy_into` (cat, pad, view gradients, `copy_from`); 16-byte `vec4<u32>` fast path when aligned (`kernels/strided/fast.rs`); word-aligned sub-word views (e.g. concatenating f16 feature maps with even `H·W`) write as `u32` words; other sub-word elements use `atomicAnd` / `atomicOr` on their own bits |
-| fill / cast | `kernels::strided::{fill_words, cast}` | any | `full` with 16-byte `vec4<u32>` fill (`fast.rs`), a two-word pattern (`i64`), or `clear_buffer` for zeros; casts between all five dtypes with Rust `as` semantics (truncate, saturate, NaN → 0), plus a branchless integer `vec4` `f16 ↔ f32` cast (`fast.rs`: 16 B ↔ 8 B normal/zero vector path with exact IEEE-754 RNE / subnormal / ±inf / NaN fallback, no `shader-f16` required) |
+| fill / cast / batched cast | `kernels::strided::{fill_words, cast}`, `kernels::cast_many::cast_many_f32_to_f16` | any (`cast_many`: f32 → f16) | `full` with 16-byte `vec4<u32>` fill (`fast.rs`), a two-word pattern (`i64`), or `clear_buffer` for zeros; casts between all five dtypes with Rust `as` semantics (truncate, saturate, NaN → 0), plus a branchless integer `vec4` `f16 ↔ f32` cast (`fast.rs`: 16 B ↔ 8 B normal/zero vector path with exact IEEE-754 RNE / subnormal / ±inf / NaN fallback, no `shader-f16` required); `cast_many_f32_to_f16` (`cast_many.wgsl` + generated per-`J` wrapper) fuses up to `min(16, max_storage_buffers / 2)` `(src_f32, dst_f16)` pairs per dispatch (`≤ 4` pairs / 8 storage buffers on WebGPU), partitioning 4-aligned (`vec4<u32> → vec2<u32>`) and unaligned tensors bit-exact with `half::f16::from_f32` to refresh AMP parameter `F16` shadows after optimizer steps |
 | index_select / gather | `kernels::strided::{index_select, gather}` | any | `i64` or `u32` indices (with a 16-byte `vec4<u32>` `index_select` fast path in `fast.rs`); out-of-range indices give zeros |
 | index_add / scatter_add | `kernels::strided::{index_add, scatter_add}` | f32 | compare-and-swap float atomics; out-of-range indices skipped |
 | strided elementwise | `kernels::ew::elementwise` | f32, f16 (f32 arithmetic; a `where` condition stays f32 / u8) | folo-core's unary ops and their gradients, binary ops and comparisons, `where` (f32 or u8 mask); every operand a strided view read in place, with `vec4` fast paths for both contiguous and inner-broadcast (stride-0) operands (splatting broadcast operands and unpacking 4 `u8` condition bytes per `u32` word); each generated shader prunes unused op cases and helpers, emitting only the active `(KIND, OP)` body |
@@ -802,7 +818,10 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   (`Tensor::optimizer_step_`) and `optimizer_step_many` / `unscale_check_many` its multi-tensor form
   (`Tensor::optimizer_step_many_`, `Tensor::unscale_check_many_`), which folo-nn's SGD, AdamW, EMA, gradient
   accumulation and loss scaler use on the GPU: a folo-n step's 255 parameters take 16 dispatches per pass instead
-  of 255 (the AMP step's copy + unscale + SGD phase was 766 dispatches).
+  of 255 (the AMP step's copy + unscale + SGD phase was 766 dispatches). After each `AdamW`, `Sgd`, or `MuSgd` step on
+  an `F16`-capable device, parameters that already held cached `F16` shadows are batch-repopulated via
+  `Backend::cast_many_f32_to_f16` (`Tensor::prewarm_f16_caches`), replacing per-parameter lazy forward weight casts
+  (e.g. refreshing all ~93 `folo-n` AMP conv weights/biases in 6 dispatches / `0.03 ms` with zero forward weight casts).
 - **Half precision** (`Backend::computes_f16`, true with `shader-f16` unless `FOLO_GPU_NO_F16` is set): the forward
   ops folo-core lets `F16` through (elementwise and `where`, reductions, softmax, matmul, conv2d and the fused
   conv, max / average / adaptive pooling, upsampling, the letterbox output and `detect_candidates`) take f16

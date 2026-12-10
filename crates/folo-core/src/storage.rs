@@ -250,6 +250,45 @@ impl StorageCell {
         }
     }
 
+    #[inline]
+    pub fn has_f16_cache(&self) -> bool {
+        self.has_f16.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_valid_f16(&self, _guard: &RwLockReadGuard<'_, Storage>) -> bool {
+        if !self.has_f16.load(Ordering::Acquire) {
+            return false;
+        }
+        let ver = self.version();
+        let slot = self.f16_cache.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().is_some_and(|(v, c)| *v == ver && c.version() == 0)
+    }
+
+    pub(crate) fn install_f16(
+        &self,
+        guard: &RwLockReadGuard<'_, Storage>,
+        expected_ver: u64,
+        storage: Storage,
+    ) -> bool {
+        if storage.dtype() != DType::F16
+            || storage.device() != guard.device()
+            || storage.len() != guard.len()
+            || self.version() != expected_ver
+        {
+            return false;
+        }
+        let mut slot = self.f16_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.version() != expected_ver {
+            return false;
+        }
+        if slot.as_ref().is_some_and(|(v, c)| *v == expected_ver && c.version() == 0) {
+            return false;
+        }
+        *slot = Some((expected_ver, Arc::new(StorageCell::new(storage))));
+        self.has_f16.store(true, Ordering::Release);
+        true
+    }
+
     pub(crate) fn get_or_make_f16(
         &self,
         _guard: &RwLockReadGuard<'_, Storage>,

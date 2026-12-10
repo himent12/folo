@@ -41,8 +41,9 @@ use serde::{Deserialize, Serialize};
 pub use adamw::AdamW;
 pub use agc::{AGC_DEFAULT_CLIP_FACTOR, AGC_DEFAULT_EPS, AgcStats, clip_grad_agc_tensor};
 pub(crate) use dispatch::{
-    GradRef, PAR_THRESHOLD, ParamPlan, check_aliasing, check_grad_shape, cpu_fast, cpu_fast_disjoint,
-    for_each_param_planned, step_many, step_many_per_param, storage_key,
+    GradRef, PAR_THRESHOLD, ParamPlan, check_aliasing, check_grad_shape, collect_f16_shadow_indices,
+    cpu_fast, cpu_fast_disjoint, for_each_param_planned, refresh_f16_shadows, step_many, step_many_per_param,
+    storage_key,
 };
 pub use grads::{DeviceUnscaleClip, GradAccumulator, global_grad_norm};
 pub use musgd::{MUON_SCALE, MuSgd, MuSgdWeights, is_muon_group};

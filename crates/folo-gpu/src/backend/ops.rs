@@ -968,4 +968,8 @@ impl Backend for GpuBackend {
     ) -> Result<Storage> {
         self.run_rand_normal_philox(dtype, len, mean, std, key, offset)
     }
+
+    fn cast_many_f32_to_f16(&self, srcs: &[View<'_>]) -> Result<Vec<Storage>> {
+        self.run_cast_many_f32_to_f16(srcs)
+    }
 }

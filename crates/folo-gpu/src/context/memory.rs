@@ -14,6 +14,10 @@ use crate::memory_budget::{
 };
 use crate::pool::{GpuBuffer, PoolStats};
 
+/// Minimum fresh driver allocation size (bytes) wrapped in a synchronous `ErrorFilter::OutOfMemory` scope
+/// even when below the soft VRAM high-water mark.
+const OOM_SCOPE_THRESHOLD: u64 = 4 << 20;
+
 impl AnchorCache {
     fn touch(&mut self, key: u64, matches: impl Fn(&[u32]) -> bool) -> Option<wgpu::Buffer> {
         let pos = self.entries.iter().position(|e| e.key == key && matches(&e.words))?;
@@ -269,12 +273,13 @@ impl GpuContext {
         for (p, s) in points.iter().zip(strides) {
             words.extend([p[0].to_bits(), p[1].to_bits(), s.to_bits()]);
         }
-        let buf = self.create_buf(
+        let buf = self.create_buf_oom_guarded(
             "folo-gpu cached anchors",
             bytes,
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             false,
-        );
+            bytes >= OOM_SCOPE_THRESHOLD,
+        )?;
         if !words.is_empty() {
             self.inner.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&words));
         }
@@ -308,6 +313,129 @@ impl GpuContext {
         self.alloc_usage(bytes, usage)
     }
 
+    fn oom_diagnostic(&self, requested_bytes: u64, reason: &str) -> String {
+        let v = self.vram_stats();
+        let dedicated = if v.dedicated_bytes > 0 {
+            format!(", dedicated {:.2} GiB", v.dedicated_bytes as f64 / (1u64 << 30) as f64)
+        } else {
+            String::new()
+        };
+        format!(
+            "failed to allocate {requested_bytes} bytes ({:.1} MiB): {reason} \
+             [live {:.1} MiB, pooled {:.1} MiB, peak live {:.1} MiB{dedicated}]",
+            requested_bytes as f64 / (1u64 << 20) as f64,
+            v.live_bytes as f64 / (1u64 << 20) as f64,
+            v.pooled_bytes as f64 / (1u64 << 20) as f64,
+            v.peak_live_bytes as f64 / (1u64 << 20) as f64,
+        )
+    }
+
+    fn try_create_buf_oom(
+        &self,
+        label: &'static str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+        mapped: bool,
+    ) -> Result<wgpu::Buffer> {
+        if let Some(why) = self.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
+        if size > self.inner.caps.max_buffer_size {
+            let kind = if usage.contains(wgpu::BufferUsages::STORAGE) {
+                AllocationKind::Storage
+            } else {
+                AllocationKind::Buffer
+            };
+            return Err(GpuError::Limit(self.limit_diagnostic(size, kind)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _guard = lock_unpoison(&self.inner.oom_alloc_lock);
+            let scope = self.inner.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let buf = super::device_buf(&self.inner.device, label, size, usage, mapped);
+            let oom = pollster::block_on(scope.pop());
+            drop(_guard);
+            if let Some(err) = oom {
+                drop(buf);
+                return Err(GpuError::OutOfMemory(self.oom_diagnostic(size, &err.to_string())));
+            }
+            Ok(buf)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let buf = super::device_buf(&self.inner.device, label, size, usage, mapped);
+            if let Some(msg) = self.take_oom_error() {
+                drop(buf);
+                return Err(GpuError::OutOfMemory(self.oom_diagnostic(size, &msg)));
+            }
+            Ok(buf)
+        }
+    }
+
+    /// Creates a driver buffer, catching `OutOfMemory` when `check_oom` is set and retrying once after
+    /// reclaiming all idle caches via [`Self::release_memory`].
+    fn create_buf_oom_guarded(
+        &self,
+        label: &'static str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+        mapped: bool,
+        check_oom: bool,
+    ) -> Result<wgpu::Buffer> {
+        if size > self.inner.caps.max_buffer_size {
+            let kind = if usage.contains(wgpu::BufferUsages::STORAGE) {
+                AllocationKind::Storage
+            } else {
+                AllocationKind::Buffer
+            };
+            return Err(GpuError::Limit(self.limit_diagnostic(size, kind)));
+        }
+        if !check_oom {
+            return Ok(self.create_buf(label, size, usage, mapped));
+        }
+        match self.try_create_buf_oom(label, size, usage, mapped) {
+            Ok(buf) => Ok(buf),
+            Err(GpuError::OutOfMemory(_)) => {
+                let _ = self.release_memory();
+                self.inner.vram.pressure_trims.fetch_add(1, Ordering::Relaxed);
+                self.try_create_buf_oom(label, size, usage, mapped)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Proactively trims idle pooled buffers under VRAM pressure without touching live tensors or
+    /// cached forward plans, sweeping retired bind groups and polling so the driver can reclaim blocks.
+    fn trim_pool_for_pressure(&self, requested: u64, soft_limit: u64) -> Result<()> {
+        let (evicted, over_soft_live) = {
+            // Lock order: batch -> pool (same as trim_pool / release_memory).
+            let mut b = self.inner.batch.lock().expect("batch lock");
+            let (evicted, over_soft_live) = {
+                let mut pool = self.inner.pool.lock().expect("pool lock");
+                let live = pool.stats().live_bytes;
+                let target = soft_limit.saturating_sub(live.saturating_add(requested));
+                (pool.evict_to(target), live.saturating_add(requested) > soft_limit)
+            };
+            if evicted > 0 {
+                self.inner.vram.pressure_trims.fetch_add(1, Ordering::Relaxed);
+                self.sweep_binds(&mut b);
+                if b.encoder.is_some() {
+                    self.submit(&mut b);
+                }
+            }
+            (evicted, over_soft_live)
+        };
+        if evicted > 0 {
+            if over_soft_live {
+                self.wait_idle()?;
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = self.poll_checked(wgpu::PollType::Poll);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn alloc_usage(&self, bytes: u64, usage: wgpu::BufferUsages) -> Result<GpuBuffer> {
         let kind = if usage.contains(wgpu::BufferUsages::STORAGE) {
             AllocationKind::Storage
@@ -318,7 +446,33 @@ impl GpuContext {
         let Some(class) = aligned_within_limit(bytes, limit) else {
             return Err(GpuError::Limit(self.limit_diagnostic(bytes, kind)));
         };
-        let buf = self.inner.pool.lock().expect("pool lock").take(&self.inner.device, class, usage);
+        // Fast path: reuse an idle pooled buffer with zero pressure checks or error scopes.
+        if let Some(buf) = self.inner.pool.lock().expect("pool lock").take_hit(class, usage) {
+            self.record_taken(&buf);
+            return Ok(GpuBuffer::new(buf, class, self.inner.pool.clone()));
+        }
+        // Slow path: fresh driver allocation with VRAM pressure trimming and OOM guard.
+        if let Some(why) = self.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
+        if let Some(msg) = self.take_oom_error() {
+            return Err(GpuError::OutOfMemory(self.oom_diagnostic(class, &msg)));
+        }
+        let vram = self.vram_stats();
+        let under_pressure = vram.soft_limit_bytes > 0
+            && vram.live_bytes.saturating_add(vram.pooled_bytes).saturating_add(class)
+                > vram.soft_limit_bytes;
+        if under_pressure && vram.pooled_bytes > 0 {
+            self.trim_pool_for_pressure(class, vram.soft_limit_bytes)?;
+        }
+        let evicted = self.inner.pool.lock().expect("pool lock").prepare_miss(class, usage);
+        let guard_oom = class >= OOM_SCOPE_THRESHOLD || under_pressure;
+        if evicted > 0 && guard_oom {
+            let mut b = self.inner.batch.lock().expect("batch lock");
+            self.sweep_binds(&mut b);
+        }
+        let buf = self.create_buf_oom_guarded("folo-gpu pooled", class, usage, false, guard_oom)?;
+        self.inner.pool.lock().expect("pool lock").commit_miss(&buf, class, usage);
         self.record_taken(&buf);
         Ok(GpuBuffer::new(buf, class, self.inner.pool.clone()))
     }
@@ -355,9 +509,16 @@ impl GpuContext {
         };
         #[cfg(target_arch = "wasm32")]
         let _ = try_poll;
-        let buf = reused.unwrap_or_else(|| {
-            self.create_buf(label, class, wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, true)
-        });
+        let buf = match reused {
+            Some(b) => b,
+            None => self.create_buf_oom_guarded(
+                label,
+                class,
+                wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                true,
+                true,
+            )?,
+        };
         Ok((buf, generation))
     }
 

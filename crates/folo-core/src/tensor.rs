@@ -405,6 +405,96 @@ impl Tensor {
         }))
     }
 
+    /// Whether this tensor's storage currently holds a cached `F16` shadow populated by [`Tensor::to_f16_cached`]
+    /// or [`Tensor::prewarm_f16_caches`].
+    #[inline]
+    pub fn has_f16_cache(&self) -> bool {
+        self.0.storage.has_f16_cache()
+    }
+
+    /// Batch-populates the cached `F16` shadows of eligible full-storage contiguous `F32` tensors on
+    /// `F16`-capable device backends via [`backend::Backend::cast_many_f32_to_f16`].
+    ///
+    /// Deduplicates shared storages, skips CPU tensors, non-`F32` tensors, sub-views, empty tensors,
+    /// backends where [`backend::computes_f16`] is false, and storages that already hold a valid shadow
+    /// for their current version. Returns the number of shadows freshly populated.
+    pub fn prewarm_f16_caches(tensors: &[&Tensor]) -> Result<usize> {
+        if tensors.is_empty() {
+            return Ok(0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut by_device: Vec<(Device, Vec<&Tensor>)> = Vec::new();
+        for &t in tensors {
+            let dev = t.device();
+            if dev.is_cpu()
+                || t.dtype() != DType::F32
+                || !backend::computes_f16(dev)
+                || t.numel() == 0
+                || !t.is_contiguous()
+                || t.layout().offset() != 0
+            {
+                continue;
+            }
+            if !seen.insert(Arc::as_ptr(&t.0.storage)) {
+                continue;
+            }
+            if let Some((_, group)) = by_device.iter_mut().find(|(d, _)| *d == dev) {
+                group.push(t);
+            } else {
+                by_device.push((dev, vec![t]));
+            }
+        }
+        let mut populated = 0usize;
+        for (dev, group) in by_device {
+            // Acquire read locks in canonical storage-pointer order so concurrent callers never deadlock,
+            // while keeping `group` order for stable multi-tensor batching and bind-group reuse.
+            let mut lock_order: Vec<usize> = (0..group.len()).collect();
+            lock_order.sort_unstable_by_key(|&i| Arc::as_ptr(&group[i].0.storage) as usize);
+            let mut guards: Vec<Option<std::sync::RwLockReadGuard<'_, Storage>>> =
+                (0..group.len()).map(|_| None).collect();
+            for i in lock_order {
+                guards[i] = Some(group[i].0.storage.read());
+            }
+            let mut eligible: Vec<(usize, u64, Layout)> = Vec::new();
+            for (i, &t) in group.iter().enumerate() {
+                let g = guards[i].as_ref().expect("locked above");
+                if g.dtype() == DType::F32
+                    && g.device() == dev
+                    && g.len() == t.numel()
+                    && t.0.layout.fits(g.len())
+                    && !t.0.storage.has_valid_f16(g)
+                {
+                    eligible.push((i, t.0.storage.version(), Layout::contiguous(Shape::new(&[g.len()]))));
+                }
+            }
+            if eligible.is_empty() {
+                continue;
+            }
+            let views: Vec<View<'_>> = eligible
+                .iter()
+                .map(|(i, _, layout)| View::new(guards[*i].as_ref().expect("locked above"), layout))
+                .collect();
+            let f16s = backend::backend(dev)?.cast_many_f32_to_f16(&views)?;
+            if f16s.len() != eligible.len() {
+                return Err(Error::Backend {
+                    backend: "?",
+                    msg: format!(
+                        "cast_many_f32_to_f16: backend returned {} storages for {} inputs",
+                        f16s.len(),
+                        eligible.len()
+                    ),
+                });
+            }
+            for ((i, ver, _), f16_storage) in eligible.into_iter().zip(f16s) {
+                let g = guards[i].as_ref().expect("locked above");
+                if group[i].0.storage.install_f16(g, ver, f16_storage) {
+                    populated += 1;
+                }
+            }
+        }
+        Ok(populated)
+    }
+
     /// Detached `F16` view of `self`, caching the converted shadow buffer on any full-storage `F32` view
     /// (including transposed views such as `w.t()`) until the next in-place write.
     pub fn to_f16_cached(&self) -> Result<Tensor> {

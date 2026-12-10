@@ -56,6 +56,8 @@ pub const DEFAULT_FLUSH_INTERVAL: u32 = 64;
 pub const MAX_DISPATCHES_PER_BATCH: u32 = 1024;
 /// Environment variable overriding [`GpuContext::set_wait_spin`] in microseconds.
 pub const ENV_WAIT_SPIN_US: &str = "FOLO_GPU_WAIT_SPIN_US";
+/// Environment variable overriding the soft VRAM pressure trim threshold in MiB (`0` disables).
+pub const ENV_VRAM_SOFT_LIMIT_MB: &str = "FOLO_GPU_VRAM_SOFT_LIMIT_MB";
 /// Default spin duration before blocking on a GPU wait.
 pub const DEFAULT_WAIT_SPIN: std::time::Duration = std::time::Duration::from_millis(2);
 
@@ -232,6 +234,31 @@ pub(super) fn device_buf(
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation })
 }
 
+pub(super) fn default_vram_soft_limit(dedicated_bytes: u64) -> u64 {
+    if dedicated_bytes == 0 {
+        return 0;
+    }
+    let reserve = (dedicated_bytes / 8).max(256 << 20).min(dedicated_bytes / 2);
+    dedicated_bytes.saturating_sub(reserve)
+}
+
+/// Lock-free snapshot of live, pooled, and peak live GPU buffer bytes ([`GpuContext::vram_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VramStats {
+    /// Bytes currently lent out to live [`crate::GpuBuffer`] handles.
+    pub live_bytes: u64,
+    /// Bytes currently sitting idle in the [`BufferPool`] free lists.
+    pub pooled_bytes: u64,
+    /// Highest [`Self::live_bytes`] observed since creation or peak reset.
+    pub peak_live_bytes: u64,
+    /// Dedicated VRAM reported by the adapter (`0` when unknown).
+    pub dedicated_bytes: u64,
+    /// Soft high-water VRAM trim threshold in bytes (`0` when disabled / unknown VRAM).
+    pub soft_limit_bytes: u64,
+    /// Number of proactive pool trims or OOM recovery reclaims performed.
+    pub pressure_trims: u64,
+}
+
 struct Inner {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -239,10 +266,15 @@ struct Inner {
     summary: AdapterSummary,
     caps: Capabilities,
     pool: Arc<Mutex<BufferPool>>,
+    vram: Arc<crate::pool::VramCounters>,
     retired: Arc<AtomicBool>,
     kernels: RwLock<binds::FxHashMap<KernelKey, Arc<Kernel>>>,
     batch: Mutex<Batch>,
     errors: Arc<Mutex<Vec<String>>>,
+    oom: Arc<AtomicBool>,
+    oom_error: Arc<Mutex<Option<String>>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    oom_alloc_lock: Mutex<()>,
     lost: Arc<Mutex<Option<String>>>,
     dummy: wgpu::Buffer,
     stats: Counters,
@@ -513,6 +545,26 @@ impl GpuContext {
         mapped: bool,
     ) -> wgpu::Buffer {
         device_buf(&self.inner.device, label, size, usage, mapped)
+    }
+
+    /// Lock-free snapshot of live, pooled, and peak live GPU buffer bytes and VRAM pressure settings.
+    pub fn vram_stats(&self) -> VramStats {
+        let v = &self.inner.vram;
+        VramStats {
+            live_bytes: v.live_bytes.load(Ordering::Relaxed),
+            pooled_bytes: v.pooled_bytes.load(Ordering::Relaxed),
+            peak_live_bytes: v.peak_live_bytes.load(Ordering::Relaxed),
+            dedicated_bytes: self.inner.summary.memory_bytes,
+            soft_limit_bytes: v.soft_limit_bytes.load(Ordering::Relaxed),
+            pressure_trims: v.pressure_trims.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Sets the soft VRAM high-water threshold that triggers proactive idle-pool trimming on pool misses.
+    /// Pass `Some(0)` to disable proactive trimming, or `None` to restore the adapter's default (~87.5% VRAM).
+    pub fn set_vram_soft_limit(&self, bytes: Option<u64>) {
+        let limit = bytes.unwrap_or_else(|| default_vram_soft_limit(self.inner.summary.memory_bytes));
+        self.inner.vram.soft_limit_bytes.store(limit, Ordering::Relaxed);
     }
 
     /// Dispatch, submission, bind-group, and wait counters.

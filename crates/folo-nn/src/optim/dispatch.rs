@@ -399,3 +399,38 @@ pub(crate) fn step_many_per_param<'a>(
     }
     Ok(Some(StepDone { params: done_params }))
 }
+
+/// Collects `(group_index, param_index)` for active GPU `F32` parameters that currently hold a cached
+/// `F16` shadow before an optimizer step mutates them and invalidates their `f16_cache`.
+///
+/// Performs zero heap allocations on CPU or non-AMP (`F32`) training steps.
+pub(crate) fn collect_f16_shadow_indices(
+    groups: &[ParamGroup],
+    grads: &dyn GradSource,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (gi, grp) in groups.iter().enumerate() {
+        for (pi, (_, p)) in grp.params.iter().enumerate() {
+            if !p.device().is_cpu()
+                && p.has_f16_cache()
+                && grads.grad(p).is_some()
+                && folo_core::backend::computes_f16(p.device())
+            {
+                out.push((gi, pi));
+            }
+        }
+    }
+    out
+}
+
+/// Batch-repopulates the `F16` weight/bias shadows recorded by [`collect_f16_shadow_indices`] after
+/// parameter updates complete, via [`Tensor::prewarm_f16_caches`].
+pub(crate) fn refresh_f16_shadows(groups: &[ParamGroup], indices: &[(usize, usize)]) -> Result<()> {
+    if indices.is_empty() {
+        return Ok(());
+    }
+    let _g = folo_core::no_grad();
+    let params: Vec<&Tensor> = indices.iter().map(|&(gi, pi)| &groups[gi].params[pi].1).collect();
+    Tensor::prewarm_f16_caches(&params)?;
+    Ok(())
+}

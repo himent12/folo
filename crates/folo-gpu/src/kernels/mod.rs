@@ -16,7 +16,8 @@
 //!
 //! Modules used by the folo-core backend:
 //! - `ew.rs`: strided elementwise ops (unary and their gradients, binary, comparisons, `where`).
-//! - `strided/`: strided gathers and scatters, fills, casts, tiled transpose and index ops for every dtype.
+//! - `strided/`: strided gathers and scatters, fills, casts, tiled transpose and index ops for every dtype;
+//!   `cast_many.rs`: batched multi-tensor `F32 -> F16` parameter-shadow cast (`cast_many_f32_to_f16`).
 //! - `reduce/`: reductions, arg-reductions, softmax and top-k (also the tensor wrapper's reduce and softmax).
 //! - `gemm/`: the tiled GEMM descriptors/config (`config.rs`), WGSL generator (`shader.rs`) and dispatch (`mod.rs`);
 //!   `gemm_cat.rs`: GEMMs whose `B` is a concatenation read in place.
@@ -37,6 +38,7 @@
 //! kernel list may ask a generator for.
 
 pub(crate) mod bounds;
+pub mod cast_many;
 pub mod conv;
 pub mod coop;
 pub mod detect;
@@ -81,6 +83,7 @@ pub(crate) fn find_def(name: &str, spec: &Spec) -> Option<&'static KernelDef> {
         .copied()
         .or_else(|| optim::many_def_for(name, spec))
         .or_else(|| muon::many_def_for(name, spec))
+        .or_else(|| cast_many::many_def_for(name, spec))
 }
 
 /// Every fixed kernel definition.
