@@ -99,9 +99,10 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
 - `folo.omni.best_step` / `folo.omni.best_hash` *(checkpoint only, optional)*: optimizer step count at `folo.best.epoch`
   and 128-bit hex content digest of the paired `weights/best.folo` artifact, used during resume for two-phase crash
   recovery (`best.staging.folo` promotion), stale-artifact rejection, and exact-peak standalone recovery.
-- `folo.omni.vae_fingerprint` / `folo.omni.vae_latent_scale` *(latent checkpoint only)*: 64-bit FNV-1a decimal `u64`
+- `folo.omni.vae_fingerprint` / `folo.omni.vae_latent_scale` *(latent weights & checkpoints)*: 64-bit FNV-1a decimal `u64`
   fingerprint and exact `latent_scale` of the frozen `WorldVae` paired with a latent-space training run, verified
-  fail-fast on `OmniTrainer::resume_latent` to reject mismatched VAEs or pixel-vs-latent cross-resumes.
+  fail-fast on `OmniTrainer::resume_latent` and `folo omni rl-train --vae` to reject mismatched VAEs or pixel-vs-latent
+  cross-resumes.
 - `folo.omni.aux_vision_state` *(checkpoint only, optional)*: JSON object (`AuxVisionResumeState`) persisting
   interleaved Vision + World co-training state (`used_aux_vision`, `epoch_cursor`, `batches_drawn_in_epoch`,
   `world_steps_since_aux`, and `augment`), enforced on resume so reattaching the auxiliary dataset reproduces the exact

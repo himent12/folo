@@ -27,7 +27,7 @@ use super::trainer::{BestWeights, OmniTrainer};
 use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
-use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights};
+use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights_with_extra};
 use crate::model::FoloOmniModel;
 
 /// Filename used for the two-phase crash-safe staging write before promoting to `weights/best.folo`.
@@ -681,11 +681,26 @@ impl OmniTrainer {
         )
     }
 
+    /// Build the extra `.folo` metadata keys (`folo.omni.vae_fingerprint` and
+    /// `folo.omni.vae_latent_scale`) for latent-space weight files so downstream tools (such as
+    /// `folo omni rl-train --vae`) can verify `WorldVae` compatibility on `weights/best.folo` as
+    /// well as on resumable checkpoints.
+    pub(super) fn latent_vae_extra_meta(&self) -> Result<Vec<(&'static str, String)>> {
+        match self.vae.as_ref() {
+            Some(vae) => Ok(vec![
+                ("folo.omni.vae_fingerprint", vae_fingerprint(vae)?.to_string()),
+                ("folo.omni.vae_latent_scale", format!("{:.9}", vae.config().latent_scale)),
+            ]),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Save inference weights (`folo.kind = "weights"`, `folo.task = "omni"`) from EMA (if enabled
     /// and requested) or the live model.
     pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> {
         let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
-        save_omni_weights(path, m, &self.meta, None)
+        let extra = self.latent_vae_extra_meta()?;
+        save_omni_weights_with_extra(path, m, &self.meta, None, &extra)
     }
 }
 

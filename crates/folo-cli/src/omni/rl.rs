@@ -185,6 +185,14 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "return_scale": report.return_scale,
     });
     ensure_output_parent(&args.output)?;
+    if same_target_path(&args.weights, &args.output) {
+        return Err(usage_err("--output must not overwrite --weights"));
+    }
+    if let Some(ref vae_p) = args.vae
+        && same_target_path(vae_p, &args.output)
+    {
+        return Err(usage_err("--output must not overwrite --vae"));
+    }
     save_omni_actor_critic(&args.output, &trained_ac, &action_space, Some(metrics_json))
         .map_err(|e| omni_error("omni rl-train", e))?;
 
@@ -375,68 +383,61 @@ fn validate_latent_vae_against_weights(weights_path: &Path, vae: &WorldVae) -> R
     Ok(())
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 fn resolve_target_path(path: &Path) -> PathBuf {
+    use std::path::Component;
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let norm = normalize_lexical(&abs);
-    if let Ok(canon) = std::fs::canonicalize(&norm) {
-        return canon;
-    }
-    let mut tail = Vec::new();
-    let mut cur = norm.as_path();
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        if let Ok(mut canon_anc) = std::fs::canonicalize(parent) {
-            for part in tail.into_iter().rev() {
-                canon_anc.push(part);
+    let abs = if path.is_relative() {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    // Walk left-to-right, canonicalizing each existing prefix BEFORE collapsing `..` so symlinks
+    // followed by `..` resolve relative to the symlink target rather than lexically.
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                if matches!(cur.components().next_back(), Some(Component::Normal(_))) {
+                    cur.pop();
+                } else if !cur.has_root() {
+                    cur.push(comp);
+                }
             }
-            return canon_anc;
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+            }
+            other => {
+                cur.push(other.as_os_str());
+                if cur.has_root()
+                    && let Ok(canon) = std::fs::canonicalize(&cur)
+                {
+                    cur = canon;
+                }
+            }
         }
-        cur = parent;
     }
-    norm
+    std::fs::canonicalize(&cur).unwrap_or(cur)
 }
 
 fn same_target_path(existing_input: &Path, output: &Path) -> bool {
     let a = resolve_target_path(existing_input);
     let b = resolve_target_path(output);
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 
@@ -454,6 +455,23 @@ mod tests {
         let via_parent = dir.join("nested").join("..").join("model.folo");
         assert!(same_target_path(&existing, &via_parent));
         assert!(!same_target_path(&existing, &dir.join("policy.folo")));
+
+        #[cfg(unix)]
+        {
+            let models_sub = dir.join("models").join("sub");
+            let work = dir.join("work");
+            std::fs::create_dir_all(&models_sub).unwrap();
+            std::fs::create_dir_all(&work).unwrap();
+            let real_weights = dir.join("models").join("model.folo");
+            std::fs::write(&real_weights, b"stub").unwrap();
+            let link = work.join("link");
+            std::os::unix::fs::symlink(&models_sub, &link).unwrap();
+            // `/work/link/../new/../model.folo` resolves through `link -> /models/sub` to
+            // `/models/model.folo` even when `new` does not exist yet.
+            let aliased = link.join("..").join("new").join("..").join("model.folo");
+            assert!(same_target_path(&real_weights, &aliased));
+            assert!(!same_target_path(&real_weights, &work.join("model.folo")));
+        }
 
         #[cfg(windows)]
         {

@@ -348,50 +348,59 @@ fn omni_train_and_rl_train_latent_with_vae() {
     assert_eq!(rl_latent["latent_space"], true);
     assert!(policy_path.is_file());
 
-    // Latent checkpoint (`last.folo`) carries `folo.omni.vae_fingerprint` + `vae_latent_scale`:
-    // mismatched WorldVae weights (identical config, different seed) or mismatched latent_scale
-    // must fail fast without creating output directories, while the matching WorldVae succeeds.
+    // Both latent inference weights (`best.folo`) and latent checkpoints (`last.folo`) carry
+    // `folo.omni.vae_fingerprint` + `vae_latent_scale`: mismatched WorldVae weights (identical
+    // config, different seed) or mismatched latent_scale must fail fast without creating output
+    // directories, while the matching WorldVae succeeds.
     let wrong_vae_weights = dir.join("wrong_vae_weights.folo");
     save_tiny_vae_with(&wrong_vae_weights, 99, 1.0);
     let wrong_vae_scale = dir.join("wrong_vae_scale.folo");
     save_tiny_vae_with(&wrong_vae_scale, 23, 0.5);
     let stray_parent = dir.join("should_not_exist_latent");
-    cmd_err(
-        &[
-            "omni",
-            "rl-train",
-            "--weights",
-            s(&last_ckpt),
-            "--vae",
-            s(&wrong_vae_weights),
-            "--dataset",
-            s(&ds),
-            "--output",
-            s(&stray_parent.join("policy.folo")),
-        ],
-        "--iterations 1 --batch-size 1 --horizon 1 --device cpu",
-        2,
-        "invalid_config",
-    );
-    assert!(!stray_parent.exists(), "preflight VAE fingerprint mismatch must not create output parent dir");
-    cmd_err(
-        &[
-            "omni",
-            "rl-train",
-            "--weights",
-            s(&last_ckpt),
-            "--vae",
-            s(&wrong_vae_scale),
-            "--dataset",
-            s(&ds),
-            "--output",
-            s(&stray_parent.join("policy.folo")),
-        ],
-        "--iterations 1 --batch-size 1 --horizon 1 --device cpu",
-        2,
-        "invalid_config",
-    );
-    assert!(!stray_parent.exists(), "preflight VAE scale mismatch must not create output parent dir");
+    for (label, target_weights) in [("best.folo", &best_weights), ("last.folo", &last_ckpt)] {
+        cmd_err(
+            &[
+                "omni",
+                "rl-train",
+                "--weights",
+                s(target_weights),
+                "--vae",
+                s(&wrong_vae_weights),
+                "--dataset",
+                s(&ds),
+                "--output",
+                s(&stray_parent.join("policy.folo")),
+            ],
+            "--iterations 1 --batch-size 1 --horizon 1 --device cpu",
+            2,
+            "invalid_config",
+        );
+        assert!(
+            !stray_parent.exists(),
+            "{label}: preflight VAE fingerprint mismatch must not create output parent dir"
+        );
+        cmd_err(
+            &[
+                "omni",
+                "rl-train",
+                "--weights",
+                s(target_weights),
+                "--vae",
+                s(&wrong_vae_scale),
+                "--dataset",
+                s(&ds),
+                "--output",
+                s(&stray_parent.join("policy.folo")),
+            ],
+            "--iterations 1 --batch-size 1 --horizon 1 --device cpu",
+            2,
+            "invalid_config",
+        );
+        assert!(
+            !stray_parent.exists(),
+            "{label}: preflight VAE scale mismatch must not create output parent dir"
+        );
+    }
 
     let policy_from_ckpt = dir.join("latent_policy_ckpt.folo");
     let rl_ckpt = cmd_ok(
@@ -830,4 +839,33 @@ fn omni_train_world_self_supervised_aux_vision_and_bidirectional_resume() {
         !clean_out2.exists(),
         "adding --aux-vision to non-aux checkpoint must fail before claiming --output"
     );
+
+    // 5. In `world-self-supervised` mode, `--aux-vision` also takes precedence over an unused
+    //    world box sidecar (`folo omni synth` has `train_boxes.json` with 3 arena classes) so
+    //    co-training with a custom YOLO dataset of different classes succeeds cleanly.
+    let boxed_ds = dir.join("world_boxed");
+    cmd_ok(
+        &["omni", "synth", "--env", "arena", "--out", s(&boxed_ds)],
+        "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 85",
+    );
+    let run_boxed_aux = dir.join("run_wss_boxed_aux");
+    let done_boxed_aux = cmd_ok(
+        &[
+            "omni",
+            "train",
+            "--dataset",
+            s(&boxed_ds),
+            "--aux-vision",
+            s(&yolo_ds),
+            "--output",
+            s(&run_boxed_aux),
+        ],
+        "--scale tiny-test --mode world-self-supervised --device cpu --steps 1 --batch 2 --context 2 --aux-vision-every 1 --seed 86",
+    );
+    assert_eq!(done_boxed_aux["event"], "done");
+    assert_eq!(done_boxed_aux["mode"], "world_self_supervised");
+    assert_eq!(done_boxed_aux["num_classes"], expected_classes.len());
+    let got_boxed_classes: Vec<&str> =
+        varr(&done_boxed_aux["class_names"]).iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(got_boxed_classes, expected_classes.iter().map(String::as_str).collect::<Vec<_>>());
 }

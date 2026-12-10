@@ -369,39 +369,40 @@ fn build_world_trainer(
             }
         };
 
-        let (num_classes, class_names) = match train_ds
-            .load_boxes()
-            .map_err(|e| crate::world::world_data_error(e, &args.dataset))?
+        let (num_classes, class_names) = if mode == OmniTrainMode::WorldSelfSupervised
+            && let Some(ref aux_ds) = aux_train_ds
         {
-            Some(sidecar) => {
-                if sidecar.classes.is_empty() {
-                    return Err(rt_err("invalid_dataset", "world box sidecar has zero classes"));
+            let names = aux_ds.class_names().to_vec();
+            (names.len(), names)
+        } else {
+            match train_ds.load_boxes().map_err(|e| crate::world::world_data_error(e, &args.dataset))? {
+                Some(sidecar) => {
+                    if sidecar.classes.is_empty() {
+                        return Err(rt_err("invalid_dataset", "world box sidecar has zero classes"));
+                    }
+                    (sidecar.classes.len(), sidecar.classes)
                 }
-                (sidecar.classes.len(), sidecar.classes)
-            }
-            None if mode == OmniTrainMode::Joint => {
-                return Err(rt_err(
-                    "invalid_dataset",
-                    format!(
-                        "{} has no bounding-box sidecar (`train_boxes.json`) required for `--mode joint`",
-                        json::path(&args.dataset)
-                    ),
-                )
-                .hint(
-                    "generate a box-annotated dataset with `folo omni synth`, or train with `--mode world-self-supervised`",
-                ));
-            }
-            None => {
-                if let Some(ref aux_ds) = aux_train_ds {
-                    let names = aux_ds.class_names().to_vec();
-                    (names.len(), names)
-                } else if let Some(env_name) = loaded.manifest.environment.as_deref()
-                    && let Some(classes) = env_entity_classes(env_name)
-                {
-                    let names: Vec<String> = classes.iter().map(|s| (*s).to_string()).collect();
-                    (names.len(), names)
-                } else {
-                    (1, vec!["object".to_string()])
+                None if mode == OmniTrainMode::Joint => {
+                    return Err(rt_err(
+                            "invalid_dataset",
+                            format!(
+                                "{} has no bounding-box sidecar (`train_boxes.json`) required for `--mode joint`",
+                                json::path(&args.dataset)
+                            ),
+                        )
+                        .hint(
+                            "generate a box-annotated dataset with `folo omni synth`, or train with `--mode world-self-supervised`",
+                        ));
+                }
+                None => {
+                    if let Some(env_name) = loaded.manifest.environment.as_deref()
+                        && let Some(classes) = env_entity_classes(env_name)
+                    {
+                        let names: Vec<String> = classes.iter().map(|s| (*s).to_string()).collect();
+                        (names.len(), names)
+                    } else {
+                        (1, vec!["object".to_string()])
+                    }
                 }
             }
         };

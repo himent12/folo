@@ -10,7 +10,7 @@ use folo_nn::{ModelEma, Module};
 use super::BEST_STAGING_FILENAME;
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
-use crate::io::{load_omni_weights_from_bytes, save_omni_weights};
+use crate::io::{load_omni_weights_from_bytes, save_omni_weights_with_extra};
 use crate::model::FoloOmniModel;
 use crate::train::trainer::{BestWeights, OmniTrainer, restore_model_from_cpu_snapshot, snapshot_model_cpu};
 
@@ -79,7 +79,8 @@ impl OmniTrainer {
                 let snap_clone: Vec<(String, Tensor)> =
                     tensors.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
                 restore_model_from_cpu_snapshot(&cpu_model, snap_clone)?;
-                save_omni_weights(&dst_best, &cpu_model, &self.meta, None)?;
+                let extra = self.latent_vae_extra_meta()?;
+                save_omni_weights_with_extra(&dst_best, &cpu_model, &self.meta, None, &extra)?;
                 self.best_hash = Some(hash_file_128(&dst_best)?);
                 self.best_weights = BestWeights::DiskFile { path: dst_best.clone(), is_staging: false };
                 Ok(Some(dst_best))

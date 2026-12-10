@@ -215,8 +215,23 @@ mod native {
         meta: &OmniWeightsMeta,
         metrics: Option<serde_json::Value>,
     ) -> Result<()> {
+        save_omni_weights_with_extra(path, model, meta, metrics, &[])
+    }
+
+    /// Save inference weights with optional extra `folo.*` metadata entries (e.g. latent VAE
+    /// pairing metadata `folo.omni.vae_fingerprint` / `folo.omni.vae_latent_scale`).
+    pub(crate) fn save_omni_weights_with_extra(
+        path: impl AsRef<Path>,
+        model: &FoloOmniModel,
+        meta: &OmniWeightsMeta,
+        metrics: Option<serde_json::Value>,
+        extra: &[(&str, String)],
+    ) -> Result<()> {
         check_meta_matches_model(model, meta)?;
-        let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
+        let mut cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
+        for (k, v) in extra {
+            cm.extra.insert((*k).to_string(), v.clone());
+        }
         save_weights_any(path, &FileMetadata::from(cm), model)?;
         Ok(())
     }
@@ -250,5 +265,7 @@ mod native {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::save_omni_weights_with_extra;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{export_omni_f16, inspect_omni_meta, load_omni_weights, save_omni_weights};
