@@ -1,0 +1,465 @@
+//! MLP trunks, TD-MPC2 [`simnorm`], [`OmniPolicyHead`], state-value distributional critics
+//! ([`OmniCriticNet`], [`OmniCriticEnsemble`]), and discrete action-value distributional critics
+//! ([`OmniQCriticNet`], [`OmniQCriticEnsemble`]).
+//!
+//! 100% `wasm32-unknown-unknown`-clean.
+
+use folo_core::rng::Rng;
+use folo_core::{DType, Device, Tensor, with_autocast};
+use folo_nn::{Forward, LayerNorm, Linear, Module};
+use folo_world::WorldActionConfig;
+
+use crate::error::{OmniError, Result};
+use crate::model::ops::match_dtype;
+
+use super::super::config::OmniActorCriticConfig;
+use super::super::dist::OmniPolicyDist;
+use super::validate_feature_input;
+
+/// Small output-layer weight std so step-0 discrete policies are near-uniform and step-0
+/// continuous policies are near-zero-mean.
+const ACTOR_OUT_INIT_STD: f32 = 0.01;
+
+/// TD-MPC2 Simplicial Normalization (`SimNorm`): projects `[B, D]` into `groups` probability
+/// simplices of width `D / groups >= 2` via `softmax(dim = -1)` in strict `F32`, smoothly bounding
+/// latent norms without sacrificing differentiability.
+///
+/// When `groups == 0`, returns `x.clone()` unchanged (legacy compatibility).
+pub fn simnorm(x: &Tensor, groups: usize) -> Result<Tensor> {
+    if groups == 0 {
+        return Ok(x.clone());
+    }
+    let (b, d) = x.dims2().map_err(|_| {
+        OmniError::Invalid(format!("simnorm: expected 2-D [B, D] tensor, got {:?}", x.dims()))
+    })?;
+    if b == 0 || d == 0 {
+        return Err(OmniError::Invalid(format!(
+            "simnorm: batch and feature dims must be >= 1, got [{b}, {d}]"
+        )));
+    }
+    if !x.dtype().is_float() {
+        return Err(OmniError::Invalid(format!("simnorm: input must be floating-point, got {}", x.dtype())));
+    }
+    if !d.is_multiple_of(groups) {
+        return Err(OmniError::Invalid(format!(
+            "simnorm: feature width ({d}) must be divisible by groups ({groups})"
+        )));
+    }
+    let v = d / groups;
+    if v < 2 {
+        return Err(OmniError::Invalid(format!(
+            "simnorm: simplex width d / groups ({d} / {groups} = {v}) must be >= 2"
+        )));
+    }
+    let orig_dt = x.dtype();
+    let out_f32 = with_autocast(false, || -> Result<Tensor> {
+        let xf = match_dtype(x, DType::F32)?;
+        Ok(xf.reshape([b, groups, v])?.softmax(2)?.reshape([b, d])?)
+    })?;
+    match_dtype(&out_f32, orig_dt)
+}
+
+/// Single `Linear -> LayerNorm -> SiLU` MLP block used in Actor and Critic trunks.
+pub struct MlpLayer {
+    /// Affine projection (`in_dim -> out_dim`).
+    pub linear: Linear,
+    /// LayerNorm over `out_dim`.
+    pub norm: LayerNorm,
+}
+
+impl MlpLayer {
+    fn new(in_dim: usize, out_dim: usize, rng: &mut Rng) -> Result<Self> {
+        let linear = Linear::new(in_dim, out_dim, true, rng);
+        let norm = LayerNorm::new(out_dim)?;
+        Ok(Self { linear, norm })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let h = self.linear.forward(x)?;
+        Ok(self.norm.forward(&h)?.silu()?)
+    }
+
+    /// Forward `Linear -> LayerNorm` without SiLU, used as the penultimate layer when TD-MPC2
+    /// [`simnorm`] serves as the layer's simplicial activation.
+    fn forward_norm(&self, x: &Tensor) -> Result<Tensor> {
+        let h = self.linear.forward(x)?;
+        Ok(self.norm.forward(&h)?)
+    }
+}
+
+/// Run an MLP hidden trunk: `Linear -> LayerNorm -> SiLU` on all layers when `simnorm_groups == 0`,
+/// or `Linear -> LayerNorm -> SimNorm` on the final hidden layer when `simnorm_groups > 0`
+/// (matching TD-MPC2 so `SimNorm` acts as the penultimate simplicial activation rather than
+/// squashing negative pre-activations through `SiLU` before `softmax`).
+fn forward_mlp_trunk(layers: &[MlpLayer], x: &Tensor, simnorm_groups: usize) -> Result<Tensor> {
+    let n = layers.len();
+    let mut h = x.clone();
+    for (i, layer) in layers.iter().enumerate() {
+        if simnorm_groups > 0 && i + 1 == n {
+            h = simnorm(&layer.forward_norm(&h)?, simnorm_groups)?;
+        } else {
+            h = layer.forward(&h)?;
+        }
+    }
+    Ok(h)
+}
+
+impl Module for MlpLayer {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("linear", &self.linear);
+        f("norm", &self.norm);
+    }
+}
+
+enum PolicyOutHead {
+    Discrete { out: Linear },
+    Continuous { mean_out: Linear, log_std_out: Linear },
+}
+
+/// LayerNorm + SiLU (+ optional [`simnorm`]) Actor head outputting either a DreamerV3 unimix
+/// categorical policy (discrete) or a bounded tanh-squashed Gaussian policy (continuous).
+pub struct OmniPolicyHead {
+    action: WorldActionConfig,
+    feature_dim: usize,
+    unimix: f32,
+    log_std_min: f32,
+    log_std_max: f32,
+    simnorm_groups: usize,
+    layers: Vec<MlpLayer>,
+    head: PolicyOutHead,
+}
+
+impl OmniPolicyHead {
+    /// Construct a fresh [`OmniPolicyHead`] with small-gain output projection initialization.
+    pub fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
+        cfg.validate()?;
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        let mut in_dim = cfg.feature_dim;
+        for _ in 0..cfg.num_layers {
+            layers.push(MlpLayer::new(in_dim, cfg.hidden_dim, rng)?);
+            in_dim = cfg.hidden_dim;
+        }
+        let head = match cfg.action {
+            WorldActionConfig::Discrete { num_actions } => {
+                let w = Tensor::randn([num_actions, cfg.hidden_dim], 0.0, ACTOR_OUT_INIT_STD, rng)
+                    .requires_grad_();
+                let b = Tensor::zeros([num_actions]).requires_grad_();
+                PolicyOutHead::Discrete { out: Linear::from_tensors(w, Some(b))? }
+            }
+            WorldActionConfig::Continuous { dim } => {
+                let mw = Tensor::randn([dim, cfg.hidden_dim], 0.0, ACTOR_OUT_INIT_STD, rng).requires_grad_();
+                let mb = Tensor::zeros([dim]).requires_grad_();
+                let sw = Tensor::randn([dim, cfg.hidden_dim], 0.0, ACTOR_OUT_INIT_STD, rng).requires_grad_();
+                let sb = Tensor::zeros([dim]).requires_grad_();
+                PolicyOutHead::Continuous {
+                    mean_out: Linear::from_tensors(mw, Some(mb))?,
+                    log_std_out: Linear::from_tensors(sw, Some(sb))?,
+                }
+            }
+        };
+        Ok(Self {
+            action: cfg.action.clone(),
+            feature_dim: cfg.feature_dim,
+            unimix: cfg.unimix,
+            log_std_min: cfg.log_std_min,
+            log_std_max: cfg.log_std_max,
+            simnorm_groups: cfg.simnorm_groups,
+            layers,
+            head,
+        })
+    }
+
+    /// Floating weight dtype of this Actor head.
+    pub fn weight_dtype(&self) -> DType {
+        Module::dtype(self)
+    }
+
+    /// Device on which this Actor head resides.
+    pub fn device(&self) -> Device {
+        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
+    }
+
+    /// Forward pass mapping `[B, feature_dim]` state features into an [`OmniPolicyDist`] (with
+    /// distribution parameters promoted to `F32` for AMP-safe log-prob/entropy math).
+    pub fn forward_dist(&self, features: &Tensor) -> Result<OmniPolicyDist> {
+        validate_feature_input(features, self.feature_dim, self.device(), "OmniPolicyHead::forward_dist")?;
+        let x = match_dtype(features, self.weight_dtype())?;
+        let h = forward_mlp_trunk(&self.layers, &x, self.simnorm_groups)?;
+        match &self.head {
+            PolicyOutHead::Discrete { out } => {
+                let logits = out.forward(&h)?;
+                let logits_f32 = with_autocast(false, || match_dtype(&logits, DType::F32))?;
+                Ok(OmniPolicyDist::Discrete { logits: logits_f32, unimix: self.unimix })
+            }
+            PolicyOutHead::Continuous { mean_out, log_std_out } => {
+                let mean = mean_out.forward(&h)?;
+                let log_std = log_std_out.forward(&h)?;
+                let (mean_f32, log_std_f32) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
+                    Ok((match_dtype(&mean, DType::F32)?, match_dtype(&log_std, DType::F32)?))
+                })?;
+                Ok(OmniPolicyDist::Continuous {
+                    mean: mean_f32,
+                    log_std: log_std_f32,
+                    log_std_min: self.log_std_min,
+                    log_std_max: self.log_std_max,
+                })
+            }
+        }
+    }
+
+    /// Action specification of this policy head.
+    pub fn action_config(&self) -> &WorldActionConfig {
+        &self.action
+    }
+}
+
+impl Module for OmniPolicyHead {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        for (i, layer) in self.layers.iter().enumerate() {
+            f(&format!("layers.{i}"), layer);
+        }
+        match &self.head {
+            PolicyOutHead::Discrete { out } => f("out", out),
+            PolicyOutHead::Continuous { mean_out, log_std_out } => {
+                f("mean_out", mean_out);
+                f("log_std_out", log_std_out);
+            }
+        }
+    }
+}
+
+/// Single state-value distributional Critic network: `num_layers` × (`Linear -> LayerNorm -> SiLU`)
+/// (+ optional [`simnorm`]) -> zero-initialised `Linear(hidden_dim -> num_bins)` outputting
+/// [`folo_world::SymlogTwoHot`] logits.
+pub struct OmniCriticNet {
+    simnorm_groups: usize,
+    layers: Vec<MlpLayer>,
+    out: Linear,
+}
+
+impl OmniCriticNet {
+    fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        let mut in_dim = cfg.feature_dim;
+        for _ in 0..cfg.num_layers {
+            layers.push(MlpLayer::new(in_dim, cfg.hidden_dim, rng)?);
+            in_dim = cfg.hidden_dim;
+        }
+        // DreamerV3 zero-init output projection so initial V_k(s) == 0.0 identically.
+        let out_w = Tensor::zeros([cfg.twohot.num_bins, cfg.hidden_dim]).requires_grad_();
+        let out_b = Tensor::zeros([cfg.twohot.num_bins]).requires_grad_();
+        let out = Linear::from_tensors(out_w, Some(out_b))?;
+        Ok(Self { simnorm_groups: cfg.simnorm_groups, layers, out })
+    }
+
+    fn forward_logits(&self, x: &Tensor) -> Result<Tensor> {
+        let h = forward_mlp_trunk(&self.layers, x, self.simnorm_groups)?;
+        Ok(self.out.forward(&h)?)
+    }
+}
+
+impl Module for OmniCriticNet {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        for (i, layer) in self.layers.iter().enumerate() {
+            f(&format!("layers.{i}"), layer);
+        }
+        f("out", &self.out);
+    }
+}
+
+/// Ensemble of `num_critics` independent state-value distributional [`OmniCriticNet`]s.
+pub struct OmniCriticEnsemble {
+    nets: Vec<OmniCriticNet>,
+}
+
+impl OmniCriticEnsemble {
+    pub(super) fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
+        let mut nets = Vec::with_capacity(cfg.num_critics);
+        for _ in 0..cfg.num_critics {
+            nets.push(OmniCriticNet::new(cfg, rng)?);
+        }
+        Ok(Self { nets })
+    }
+
+    /// Empty placeholder ensemble used when `OmniActorCriticConfig::use_q_critic == true`.
+    pub(super) fn empty() -> Self {
+        Self { nets: Vec::new() }
+    }
+
+    /// Number of critics in this ensemble.
+    pub fn len(&self) -> usize {
+        self.nets.len()
+    }
+
+    /// True if empty (only when `use_q_critic == true` and Q-critics are active instead).
+    pub fn is_empty(&self) -> bool {
+        self.nets.is_empty()
+    }
+
+    /// Floating weight dtype of this ensemble.
+    pub fn weight_dtype(&self) -> DType {
+        Module::dtype(self)
+    }
+
+    /// Device holding this ensemble's parameters.
+    pub fn device(&self) -> Device {
+        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
+    }
+
+    /// Forward every critic in the ensemble, returning `num_critics` `[B, num_bins]` logit tensors.
+    pub fn forward_logits(&self, features: &Tensor, feature_dim: usize) -> Result<Vec<Tensor>> {
+        if self.nets.is_empty() {
+            return Err(OmniError::Invalid(
+                "OmniCriticEnsemble::forward_logits: ensemble is empty (use q_critics when use_q_critic = true)"
+                    .into(),
+            ));
+        }
+        validate_feature_input(features, feature_dim, self.device(), "OmniCriticEnsemble::forward_logits")?;
+        let x = match_dtype(features, self.weight_dtype())?;
+        let mut out = Vec::with_capacity(self.nets.len());
+        for net in &self.nets {
+            out.push(net.forward_logits(&x)?);
+        }
+        Ok(out)
+    }
+}
+
+impl Module for OmniCriticEnsemble {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        for (i, net) in self.nets.iter().enumerate() {
+            f(&i.to_string(), net);
+        }
+    }
+}
+
+/// Single discrete action-value distributional Critic network:
+/// `num_layers` × (`Linear -> LayerNorm -> SiLU`) (+ optional [`simnorm`]) -> zero-initialised
+/// `Linear(hidden_dim -> num_actions * num_bins)` reshaped to `[B, num_actions, num_bins]`
+/// [`folo_world::SymlogTwoHot`] Q-value logits.
+pub struct OmniQCriticNet {
+    num_actions: usize,
+    num_bins: usize,
+    simnorm_groups: usize,
+    layers: Vec<MlpLayer>,
+    out: Linear,
+}
+
+impl OmniQCriticNet {
+    fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
+        let WorldActionConfig::Discrete { num_actions } = cfg.action else {
+            return Err(OmniError::Invalid("OmniQCriticNet: requires WorldActionConfig::Discrete".into()));
+        };
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        let mut in_dim = cfg.feature_dim;
+        for _ in 0..cfg.num_layers {
+            layers.push(MlpLayer::new(in_dim, cfg.hidden_dim, rng)?);
+            in_dim = cfg.hidden_dim;
+        }
+        let out_dim = num_actions * cfg.twohot.num_bins;
+        // DreamerV3 zero-init output projection so initial Q_k(s, a) == 0.0 for all (s, a).
+        let out_w = Tensor::zeros([out_dim, cfg.hidden_dim]).requires_grad_();
+        let out_b = Tensor::zeros([out_dim]).requires_grad_();
+        let out = Linear::from_tensors(out_w, Some(out_b))?;
+        Ok(Self {
+            num_actions,
+            num_bins: cfg.twohot.num_bins,
+            simnorm_groups: cfg.simnorm_groups,
+            layers,
+            out,
+        })
+    }
+
+    /// Forward pass producing `[B, num_actions, num_bins]` symlog two-hot Q-logits.
+    pub fn forward_q_logits(&self, x: &Tensor) -> Result<Tensor> {
+        let (b, _) = x.dims2()?;
+        let h = forward_mlp_trunk(&self.layers, x, self.simnorm_groups)?;
+        let flat = self.out.forward(&h)?;
+        Ok(flat.reshape([b, self.num_actions, self.num_bins])?)
+    }
+}
+
+impl Module for OmniQCriticNet {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        for (i, layer) in self.layers.iter().enumerate() {
+            f(&format!("layers.{i}"), layer);
+        }
+        f("out", &self.out);
+    }
+}
+
+/// Ensemble of `num_critics` independent discrete action-value distributional [`OmniQCriticNet`]s
+/// outputting `[B, num_actions, num_bins]` symlog two-hot Q-distributions per critic.
+pub struct OmniQCriticEnsemble {
+    nets: Vec<OmniQCriticNet>,
+    num_actions: usize,
+    num_bins: usize,
+}
+
+impl OmniQCriticEnsemble {
+    pub(super) fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
+        let WorldActionConfig::Discrete { num_actions } = cfg.action else {
+            return Err(OmniError::Invalid(
+                "OmniQCriticEnsemble: requires WorldActionConfig::Discrete".into(),
+            ));
+        };
+        let mut nets = Vec::with_capacity(cfg.num_critics);
+        for _ in 0..cfg.num_critics {
+            nets.push(OmniQCriticNet::new(cfg, rng)?);
+        }
+        Ok(Self { nets, num_actions, num_bins: cfg.twohot.num_bins })
+    }
+
+    /// Number of Q-critics in this ensemble.
+    pub fn len(&self) -> usize {
+        self.nets.len()
+    }
+
+    /// True if empty (never true for validated Q-critic ensembles).
+    pub fn is_empty(&self) -> bool {
+        self.nets.is_empty()
+    }
+
+    /// Discrete action count `A`.
+    pub fn num_actions(&self) -> usize {
+        self.num_actions
+    }
+
+    /// Two-hot distributional bin count `K`.
+    pub fn num_bins(&self) -> usize {
+        self.num_bins
+    }
+
+    /// Floating weight dtype of this ensemble.
+    pub fn weight_dtype(&self) -> DType {
+        Module::dtype(self)
+    }
+
+    /// Device holding this ensemble's parameters.
+    pub fn device(&self) -> Device {
+        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
+    }
+
+    /// Forward every Q-critic in the ensemble, returning `num_critics` `[B, A, num_bins]` tensors.
+    pub fn forward_q_logits(&self, features: &Tensor, feature_dim: usize) -> Result<Vec<Tensor>> {
+        validate_feature_input(
+            features,
+            feature_dim,
+            self.device(),
+            "OmniQCriticEnsemble::forward_q_logits",
+        )?;
+        let x = match_dtype(features, self.weight_dtype())?;
+        let mut out = Vec::with_capacity(self.nets.len());
+        for net in &self.nets {
+            out.push(net.forward_q_logits(&x)?);
+        }
+        Ok(out)
+    }
+}
+
+impl Module for OmniQCriticEnsemble {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        for (i, net) in self.nets.iter().enumerate() {
+            f(&i.to_string(), net);
+        }
+    }
+}

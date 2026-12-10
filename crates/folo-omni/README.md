@@ -114,14 +114,14 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/planner/tree.rs](src/planner/tree.rs) | `Exhaustive` and policy-guided `BeamSearch` (in-place `select_branches` + chunked) tree-search planners |
 | [src/planner/sampling.rs](src/planner/sampling.rs) | TD-MPC2 policy-guided `Cem` and `Mppi` sampling-based trajectory optimization planners and warm-start shifting |
 | [src/rl/mod.rs](src/rl/mod.rs) | Native DreamerV3 / TD-MPC2 Imagination Actor-Critic module exports |
-| [src/rl/config.rs](src/rl/config.rs) | `OmniActorCriticConfig`, `OmniCriticAgg`, and native `OmniRlTrainConfig`, `OmniRlTrainReport`, `OmniCollectReport` |
+| [src/rl/config/mod.rs](src/rl/config/mod.rs), [src/rl/config/train.rs](src/rl/config/train.rs) | `OmniRlFeatureMode`, `OmniActorCriticConfig`, `OmniCriticAgg`, and native `OmniRlTrainConfig`, `OmniRlTrainReport`, `OmniCollectReport` |
 | [src/rl/features.rs](src/rl/features.rs) | `OmniRlFeatures` and zero-duplicate-CNN feature extraction (`ctx`, `state`, `batched_state`, `future`) |
 | [src/rl/dist.rs](src/rl/dist.rs) | `OmniPolicyDist` (DreamerV3 unimix categorical & bounded tanh-Gaussian log-prob, Jacobian, entropy, sampling) |
-| [src/rl/model.rs](src/rl/model.rs) | `OmniPolicyHead`, `OmniCriticNet`, `OmniCriticEnsemble`, `OmniActorCritic`, and sub-ms `select_action` |
+| [src/rl/model/mod.rs](src/rl/model/mod.rs), [src/rl/model/nets.rs](src/rl/model/nets.rs) | `OmniPolicyHead`, `OmniCriticNet`, `OmniCriticEnsemble`, `OmniQCriticNet`, `OmniQCriticEnsemble`, `simnorm`, `expected_q_actor_loss`, `OmniActorCritic`, and sub-ms `select_action` |
 | [src/rl/returns.rs](src/rl/returns.rs) | Survival-weighted `compute_imagination_lambda_returns`, `compute_survival_weights`, and DreamerV3 `ReturnNormalizer` |
 | [src/rl/io.rs](src/rl/io.rs) | `.folo` (`folo.task = "omni-rl"`) `wasm32`-clean byte IO and native save/load/inspect |
 | [src/rl/episodes.rs](src/rl/episodes.rs) | Native `OmniRlEpisode` dataset encoding, reset-safe context/history packing, and cached feature extraction |
-| [src/rl/trainer.rs](src/rl/trainer.rs) | Native `OmniRlTrainer` (imagination rollouts, TD(λ) twin critics, slow-EMA reg, offline grounding, BC, Dyna `collect_env_episodes`) |
+| [src/rl/trainer/mod.rs](src/rl/trainer/mod.rs), [src/rl/trainer/imagination.rs](src/rl/trainer/imagination.rs), [src/rl/trainer/updates.rs](src/rl/trainer/updates.rs) | Native `OmniRlTrainer` (imagination rollouts, `FuturePyramid` features, TD(λ) V/Q critics, PPO / Expected-Q, curiosity, PER, MPC distillation, offline grounding, BC, Dyna `collect_env_episodes`) |
 | [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig` & `OmniObjectiveConfig::sota()` (Rectified Flow + object/motion + V-JEPA cosine/EMA + multi-frame occlusion hyperparameters & validation) |
 | [src/objective/mask.rs](src/objective/mask.rs) | Tight-ROI + rayon `build_object_weight_map`, `combine_frame_boxes`, `build_pseudo_saliency_weight_map`, `build_motion_salience_map`, and `combine_object_and_motion_weight_map` |

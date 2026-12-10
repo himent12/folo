@@ -1,290 +1,40 @@
-//! Configuration and reporting types for native DreamerV3 / TD-MPC2 imagination Actor-Critic RL
-//! ([`OmniActorCriticConfig`], [`OmniCriticAgg`], and native [`OmniRlTrainConfig`],
-//! [`OmniRlTrainReport`], [`OmniCollectReport`]).
+//! Native training configuration and report types ([`OmniRlTrainConfig`], [`OmniRlTrainReport`],
+//! [`OmniCollectReport`]) for [`crate::rl::OmniRlTrainer`].
 
-#[cfg(not(target_arch = "wasm32"))]
 use folo_api::OmniPlanObjective;
-#[cfg(not(target_arch = "wasm32"))]
 use folo_core::Device;
-#[cfg(not(target_arch = "wasm32"))]
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-#[cfg(not(target_arch = "wasm32"))]
 use folo_vision::nms::NmsConfig;
-#[cfg(not(target_arch = "wasm32"))]
 use folo_world::SampleConfig;
-use folo_world::{SymlogTwoHot, WorldActionConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{MAX_ACTION_SIZE, OmniModelConfig};
 use crate::error::{OmniError, Result};
+use crate::planner::OmniPlannerConfig;
 
-/// Maximum hidden MLP depth allowed in [`OmniActorCriticConfig`].
-pub const MAX_RL_LAYERS: usize = 8;
-
-/// Maximum critic ensemble size allowed in [`OmniActorCriticConfig`].
-pub const MAX_RL_CRITICS: usize = 16;
-
-/// Default MLP hidden width for [`OmniActorCriticConfig`].
-pub const DEFAULT_RL_HIDDEN_DIM: usize = 256;
-
-/// Default MLP hidden layer count for [`OmniActorCriticConfig`].
-pub const DEFAULT_RL_NUM_LAYERS: usize = 2;
-
-/// Default critic ensemble size (`2` — Twin distributional critics).
-pub const DEFAULT_RL_NUM_CRITICS: usize = 2;
-
-/// Default DreamerV3 uniform exploration mixture for discrete policies (`1%`).
-pub const DEFAULT_RL_UNIMIX: f32 = 0.01;
-
-/// Default minimum clamped log-standard-deviation for continuous tanh-Gaussian policies.
-pub const DEFAULT_RL_LOG_STD_MIN: f32 = -5.0;
-
-/// Default maximum clamped log-standard-deviation for continuous tanh-Gaussian policies.
-pub const DEFAULT_RL_LOG_STD_MAX: f32 = 2.0;
-
-/// Ensemble aggregation rule across distributional critic value estimates `V_k(s)`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OmniCriticAgg {
-    /// Conservative elementwise minimum across critics (TD3 / TD-MPC2 lower bound).
-    #[default]
-    Min,
-    /// Arithmetic mean across critics.
-    Mean,
-}
-
-const fn default_hidden_dim() -> usize {
-    DEFAULT_RL_HIDDEN_DIM
-}
-
-const fn default_num_layers() -> usize {
-    DEFAULT_RL_NUM_LAYERS
-}
-
-const fn default_num_critics() -> usize {
-    DEFAULT_RL_NUM_CRITICS
-}
-
-const fn default_unimix() -> f32 {
-    DEFAULT_RL_UNIMIX
-}
-
-const fn default_log_std_min() -> f32 {
-    DEFAULT_RL_LOG_STD_MIN
-}
-
-const fn default_log_std_max() -> f32 {
-    DEFAULT_RL_LOG_STD_MAX
-}
-
-/// Architecture and distribution configuration for [`super::OmniActorCritic`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniActorCriticConfig {
-    /// Compact object- and memory-aware state feature dimension (`>= 1`).
-    ///
-    /// Use [`Self::for_model`] or [`Self::feature_dim_for_model`] to derive the exact dimension
-    /// matching a [`crate::FoloOmniModel`].
-    pub feature_dim: usize,
-    /// Action conditioning interface (`Discrete { num_actions }` or `Continuous { dim }`).
-    pub action: WorldActionConfig,
-    /// Hidden width of the LayerNorm + SiLU Actor and Critic MLPs (default `256`).
-    #[serde(default = "default_hidden_dim")]
-    pub hidden_dim: usize,
-    /// Number of LayerNorm + SiLU hidden MLP layers per network (`1..=8`, default `2`).
-    #[serde(default = "default_num_layers")]
-    pub num_layers: usize,
-    /// Number of independent distributional critics in the ensemble (`1..=16`, default `2`).
-    #[serde(default = "default_num_critics")]
-    pub num_critics: usize,
-    /// Ensemble value aggregation strategy (`Min` [default] or `Mean`).
-    #[serde(default)]
-    pub critic_agg: OmniCriticAgg,
-    /// DreamerV3 symlog two-hot distributional codec for every critic (default 255 bins, `±20.0`).
-    #[serde(default)]
-    pub twohot: SymlogTwoHot,
-    /// DreamerV3 uniform exploration floor in `[0.0, 1.0)` mixed into discrete softmax probabilities
-    /// (`(1 - unimix) * softmax(logits) + unimix / A`, default `0.01`).
-    #[serde(default = "default_unimix")]
-    pub unimix: f32,
-    /// Lower clamp on continuous policy `log_std` (default `-5.0`).
-    #[serde(default = "default_log_std_min")]
-    pub log_std_min: f32,
-    /// Upper clamp on continuous policy `log_std` (default `2.0`).
-    #[serde(default = "default_log_std_max")]
-    pub log_std_max: f32,
-}
-
-impl Default for OmniActorCriticConfig {
-    fn default() -> Self {
-        Self {
-            feature_dim: 128,
-            action: WorldActionConfig::Discrete { num_actions: 9 },
-            hidden_dim: DEFAULT_RL_HIDDEN_DIM,
-            num_layers: DEFAULT_RL_NUM_LAYERS,
-            num_critics: DEFAULT_RL_NUM_CRITICS,
-            critic_agg: OmniCriticAgg::Min,
-            twohot: SymlogTwoHot::default(),
-            unimix: DEFAULT_RL_UNIMIX,
-            log_std_min: DEFAULT_RL_LOG_STD_MIN,
-            log_std_max: DEFAULT_RL_LOG_STD_MAX,
-        }
-    }
-}
-
-impl OmniActorCriticConfig {
-    /// Compute the exact compact RL state feature dimension extracted from a [`crate::FoloOmniModel`]
-    /// configured with `model_cfg`:
-    ///
-    /// `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]`
-    /// (`= 3 * neck_c3 + 2 * num_classes + 2 * neck_c5`)
-    /// plus `[GAP(memory), GMP(memory)]` (`+ 2 * memory_channels`) when `memory_channels > 0`.
-    pub const fn feature_dim_for_model(model_cfg: &OmniModelConfig) -> usize {
-        let spec = model_cfg.scale.spec();
-        3 * spec.neck[0] + 2 * model_cfg.num_classes + 2 * spec.neck[2] + 2 * model_cfg.memory_channels
-    }
-
-    /// Construct a default [`OmniActorCriticConfig`] whose `feature_dim` and `action` match
-    /// `model_cfg` exactly.
-    pub fn for_model(model_cfg: &OmniModelConfig) -> Self {
-        Self {
-            feature_dim: Self::feature_dim_for_model(model_cfg),
-            action: model_cfg.action.clone(),
-            ..Self::default()
-        }
-    }
-
-    /// Override the MLP hidden dimension.
-    pub fn with_hidden_dim(mut self, hidden_dim: usize) -> Self {
-        self.hidden_dim = hidden_dim;
-        self
-    }
-
-    /// Override the number of hidden LayerNorm + SiLU MLP layers (`1..=8`).
-    pub fn with_num_layers(mut self, num_layers: usize) -> Self {
-        self.num_layers = num_layers;
-        self
-    }
-
-    /// Override the distributional critic ensemble size (`1..=16`).
-    pub fn with_num_critics(mut self, num_critics: usize) -> Self {
-        self.num_critics = num_critics;
-        self
-    }
-
-    /// Override the ensemble critic aggregation rule (`Min` or `Mean`).
-    pub fn with_critic_agg(mut self, critic_agg: OmniCriticAgg) -> Self {
-        self.critic_agg = critic_agg;
-        self
-    }
-
-    /// Override the [`SymlogTwoHot`] distributional codec.
-    pub fn with_twohot(mut self, twohot: SymlogTwoHot) -> Self {
-        self.twohot = twohot;
-        self
-    }
-
-    /// Override the discrete DreamerV3 uniform exploration floor in `[0.0, 1.0)`.
-    pub fn with_unimix(mut self, unimix: f32) -> Self {
-        self.unimix = unimix;
-        self
-    }
-
-    /// Override the continuous policy `[log_std_min, log_std_max]` clamp bounds.
-    pub fn with_log_std_bounds(mut self, min: f32, max: f32) -> Self {
-        self.log_std_min = min;
-        self.log_std_max = max;
-        self
-    }
-
-    /// Short canonical architecture identifier written to `folo.arch` in `.folo` files.
-    pub fn arch_name(&self) -> String {
-        let act = match self.action {
-            WorldActionConfig::Discrete { num_actions } => format!("d{num_actions}"),
-            WorldActionConfig::Continuous { dim } => format!("c{dim}"),
-        };
-        format!(
-            "folo-omni-rl-f{}h{}l{}k{}-{}",
-            self.feature_dim, self.hidden_dim, self.num_layers, self.num_critics, act
-        )
-    }
-
-    /// Validate all architecture, action, and distributional hyperparameters.
-    pub fn validate(&self) -> Result<()> {
-        if self.feature_dim == 0 {
-            return Err(OmniError::Invalid("OmniActorCriticConfig: feature_dim must be >= 1".into()));
-        }
-        if self.hidden_dim == 0 {
-            return Err(OmniError::Invalid("OmniActorCriticConfig: hidden_dim must be >= 1".into()));
-        }
-        if self.num_layers == 0 || self.num_layers > MAX_RL_LAYERS {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: num_layers must be in 1..={MAX_RL_LAYERS}, got {}",
-                self.num_layers
-            )));
-        }
-        if self.num_critics == 0 || self.num_critics > MAX_RL_CRITICS {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: num_critics must be in 1..={MAX_RL_CRITICS}, got {}",
-                self.num_critics
-            )));
-        }
-        self.action.validate()?;
-        if self.action.size() > MAX_ACTION_SIZE {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
-                self.action.size()
-            )));
-        }
-        self.twohot.validate()?;
-        if !self.unimix.is_finite() || !(0.0..1.0).contains(&self.unimix) {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: unimix must be finite and in [0.0, 1.0), got {}",
-                self.unimix
-            )));
-        }
-        if !self.log_std_min.is_finite()
-            || !self.log_std_max.is_finite()
-            || self.log_std_min < -20.0
-            || self.log_std_max > 10.0
-            || self.log_std_min >= self.log_std_max
-        {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: log_std bounds [{}, {}] must be finite, within [-20, 10], with min < max",
-                self.log_std_min, self.log_std_max
-            )));
-        }
-
-        // Checked dimension products so corrupt headers cannot overflow allocation sizes.
-        let check_mul = |a: usize, b: usize, label: &str| -> Result<()> {
-            if a.checked_mul(b).is_none() {
-                return Err(OmniError::Invalid(format!(
-                    "OmniActorCriticConfig: {label} [{a}, {b}] overflows usize"
-                )));
-            }
-            Ok(())
-        };
-        check_mul(self.hidden_dim, self.feature_dim, "input linear weight")?;
-        check_mul(self.hidden_dim, self.hidden_dim, "hidden linear weight")?;
-        check_mul(self.action.size(), self.hidden_dim, "actor output weight")?;
-        check_mul(self.twohot.num_bins, self.hidden_dim, "critic output weight")?;
-        Ok(())
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn default_rl_objectives() -> Vec<OmniPlanObjective> {
     vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const fn default_iou_alpha() -> f32 {
     DEFAULT_IOU_FUSION_ALPHA
 }
 
-/// Native configuration for [`super::OmniRlTrainer`] (DreamerV3 / TD-MPC2 imagination Actor-Critic
-/// with optional offline critic grounding and behavior-cloning anchor).
-#[cfg(not(target_arch = "wasm32"))]
+const fn default_ppo_epochs() -> usize {
+    1
+}
+
+const fn default_mpc_distill_every() -> usize {
+    4
+}
+
+const fn default_mpc_distill_batch_size() -> usize {
+    2
+}
+
+/// Native configuration for [`crate::rl::OmniRlTrainer`] (DreamerV3 / TD-MPC2 / PPO / Expected-Q
+/// imagination Actor-Critic with optional epistemic curiosity, TD-error prioritized replay,
+/// offline critic grounding, behavior-cloning anchor, MPC expert distillation, and zero-duplicate-
+/// perception `FuturePyramid` imagination).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OmniRlTrainConfig {
@@ -315,13 +65,50 @@ pub struct OmniRlTrainConfig {
     pub critic_slow_reg: f32,
     /// DreamerV3 percentile return normalizer EMA decay in `[0.0, 1.0)` (default `0.99`).
     pub return_ema_decay: f32,
-    /// Minimum scale floor for [`super::ReturnNormalizer`] (`> 0.0`, default `1.0`).
+    /// Minimum scale floor for [`crate::rl::ReturnNormalizer`] (`> 0.0`, default `1.0`).
     pub return_scale_floor: f32,
     /// Weight on offline real-dataset TD(λ) critic grounding loss (`>= 0.0`, default `0.25`;
     /// automatically skipped when episodes carry no rewards).
     pub offline_critic_weight: f32,
     /// Optional behavior-cloning NLL anchor weight on offline dataset actions (`>= 0.0`, default `0.0`).
     pub bc_weight: f32,
+    /// Number of gradient reuse epochs over each imagined rollout batch (`>= 1`, default `1`, SOTA `3`).
+    #[serde(default = "default_ppo_epochs")]
+    pub ppo_epochs: usize,
+    /// PPO clipped trust-region epsilon in `[0.0, 1.0)` (`0.0` = unclipped PG [default], SOTA `0.2`).
+    #[serde(default)]
+    pub ppo_clip_eps: f32,
+    /// When `true`, whiten advantages by batch standard deviation after percentile scaling
+    /// (default `false` for legacy parity, SOTA `true`).
+    #[serde(default)]
+    pub normalize_advantage_std: bool,
+    /// Epistemic curiosity weight `beta >= 0.0` adding clamped critic-ensemble disagreement
+    /// `beta * std_k(V_k(s_{h+1}))` to imagined rewards (default `0.0`, SOTA `0.05`).
+    #[serde(default)]
+    pub curiosity_beta: f32,
+    /// TD-error prioritized replay exponent `alpha >= 0.0` controlling start-state sampling focus
+    /// (`0.0` = uniform [default], SOTA `0.6`).
+    #[serde(default)]
+    pub prioritized_replay_alpha: f32,
+    /// Optional MPC-to-policy expert distillation NLL loss weight (`>= 0.0`, default `0.0`).
+    #[serde(default)]
+    pub mpc_distill_weight: f32,
+    /// Run MPC expert distillation every `mpc_distill_every` iterations (`>= 1`, default `4`).
+    #[serde(default = "default_mpc_distill_every")]
+    pub mpc_distill_every: usize,
+    /// Number of sampled root states distilled via MPC per distillation step (`>= 1`, default `2`,
+    /// capped at `batch_size`).
+    #[serde(default = "default_mpc_distill_batch_size")]
+    pub mpc_distill_batch_size: usize,
+    /// Optional [`OmniPlannerConfig`] used when `mpc_distill_weight > 0.0` to query an Object-Aware
+    /// MPC expert on sampled root states and distill its action into the sub-ms Actor.
+    #[serde(default)]
+    pub mpc_distill_planner: Option<OmniPlannerConfig>,
+    /// When `true`, extract imagination step `h >= 1` RL features directly from
+    /// `step_out.future_pyramid` (`extract_rl_features_from_future_mode`) instead of re-running
+    /// `encoder + neck` (default `false` for legacy parity, SOTA `true`).
+    #[serde(default)]
+    pub use_future_pyramid_features: bool,
     /// Imagination reward objectives evaluated at every imagined step (default `[NeuralReward { weight: 1.0 }]`;
     /// supports zero-shot object-aware objectives like `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).
     #[serde(default = "default_rl_objectives")]
@@ -344,7 +131,6 @@ pub struct OmniRlTrainConfig {
     pub device: Device,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Default for OmniRlTrainConfig {
     fn default() -> Self {
         Self {
@@ -364,6 +150,16 @@ impl Default for OmniRlTrainConfig {
             return_scale_floor: 1.0,
             offline_critic_weight: 0.25,
             bc_weight: 0.0,
+            ppo_epochs: 1,
+            ppo_clip_eps: 0.0,
+            normalize_advantage_std: false,
+            curiosity_beta: 0.0,
+            prioritized_replay_alpha: 0.0,
+            mpc_distill_weight: 0.0,
+            mpc_distill_every: default_mpc_distill_every(),
+            mpc_distill_batch_size: default_mpc_distill_batch_size(),
+            mpc_distill_planner: None,
+            use_future_pyramid_features: false,
             objectives: default_rl_objectives(),
             sample: SampleConfig::default(),
             nms: NmsConfig::default(),
@@ -375,8 +171,23 @@ impl Default for OmniRlTrainConfig {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OmniRlTrainConfig {
+    /// SOTA imagination RL preset enabling PPO clipped multi-epoch reuse (`epochs=3, clip=0.2`),
+    /// advantage whitening, critic-ensemble epistemic curiosity (`0.05`), TD-error prioritized
+    /// start-state sampling (`alpha=0.6`), and zero-duplicate-perception `FuturePyramid` features.
+    pub fn sota() -> Self {
+        Self {
+            ppo_epochs: 3,
+            ppo_clip_eps: 0.2,
+            normalize_advantage_std: true,
+            curiosity_beta: 0.05,
+            prioritized_replay_alpha: 0.6,
+            use_future_pyramid_features: true,
+            entropy_coef: 3e-2,
+            ..Self::default()
+        }
+    }
+
     /// Set total imagination update iterations (`>= 1`).
     pub fn with_iterations(mut self, iterations: usize) -> Self {
         self.iterations = iterations;
@@ -424,6 +235,52 @@ impl OmniRlTrainConfig {
     /// Set offline behavior-cloning NLL weight (`>= 0.0`).
     pub fn with_bc_weight(mut self, weight: f32) -> Self {
         self.bc_weight = weight;
+        self
+    }
+
+    /// Configure PPO multi-epoch reuse (`epochs >= 1`) and clip range (`clip_eps in [0.0, 1.0)`).
+    pub fn with_ppo(mut self, epochs: usize, clip_eps: f32) -> Self {
+        self.ppo_epochs = epochs;
+        self.ppo_clip_eps = clip_eps;
+        self
+    }
+
+    /// Enable or disable batch standard-deviation advantage whitening.
+    pub fn with_normalize_advantage_std(mut self, normalize: bool) -> Self {
+        self.normalize_advantage_std = normalize;
+        self
+    }
+
+    /// Set critic-ensemble epistemic curiosity bonus weight (`>= 0.0`).
+    pub fn with_curiosity_beta(mut self, beta: f32) -> Self {
+        self.curiosity_beta = beta;
+        self
+    }
+
+    /// Set TD-error prioritized start-state sampling exponent `alpha >= 0.0`.
+    pub fn with_prioritized_replay_alpha(mut self, alpha: f32) -> Self {
+        self.prioritized_replay_alpha = alpha;
+        self
+    }
+
+    /// Enable periodic MPC-to-policy expert distillation with loss `weight`, cadence `every`, and
+    /// planner configuration `planner`.
+    pub fn with_mpc_distill(mut self, weight: f32, every: usize, planner: OmniPlannerConfig) -> Self {
+        self.mpc_distill_weight = weight;
+        self.mpc_distill_every = every;
+        self.mpc_distill_planner = Some(planner);
+        self
+    }
+
+    /// Set how many sampled root states are queried by MPC on each distillation step (`>= 1`).
+    pub fn with_mpc_distill_batch_size(mut self, count: usize) -> Self {
+        self.mpc_distill_batch_size = count;
+        self
+    }
+
+    /// Enable or disable zero-re-encode `FuturePyramid` RL features on imagination steps `h >= 1`.
+    pub fn with_use_future_pyramid_features(mut self, enabled: bool) -> Self {
+        self.use_future_pyramid_features = enabled;
         self
     }
 
@@ -552,6 +409,50 @@ impl OmniRlTrainConfig {
                 self.bc_weight
             )));
         }
+        if self.ppo_epochs == 0 {
+            return Err(OmniError::Invalid("OmniRlTrainConfig: ppo_epochs must be >= 1".into()));
+        }
+        if !self.ppo_clip_eps.is_finite() || !(0.0..1.0).contains(&self.ppo_clip_eps) {
+            return Err(OmniError::Invalid(format!(
+                "OmniRlTrainConfig: ppo_clip_eps must be finite and in [0.0, 1.0), got {}",
+                self.ppo_clip_eps
+            )));
+        }
+        if self.ppo_epochs > 1 && self.ppo_clip_eps == 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniRlTrainConfig: ppo_epochs ({}) > 1 requires ppo_clip_eps > 0.0 to guard multi-epoch policy reuse",
+                self.ppo_epochs
+            )));
+        }
+        if !self.curiosity_beta.is_finite() || self.curiosity_beta < 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniRlTrainConfig: curiosity_beta must be finite and >= 0.0, got {}",
+                self.curiosity_beta
+            )));
+        }
+        if !self.prioritized_replay_alpha.is_finite() || self.prioritized_replay_alpha < 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniRlTrainConfig: prioritized_replay_alpha must be finite and >= 0.0, got {}",
+                self.prioritized_replay_alpha
+            )));
+        }
+        if !self.mpc_distill_weight.is_finite() || self.mpc_distill_weight < 0.0 {
+            return Err(OmniError::Invalid(format!(
+                "OmniRlTrainConfig: mpc_distill_weight must be finite and >= 0.0, got {}",
+                self.mpc_distill_weight
+            )));
+        }
+        if self.mpc_distill_every == 0 {
+            return Err(OmniError::Invalid("OmniRlTrainConfig: mpc_distill_every must be >= 1".into()));
+        }
+        if self.mpc_distill_batch_size == 0 {
+            return Err(OmniError::Invalid("OmniRlTrainConfig: mpc_distill_batch_size must be >= 1".into()));
+        }
+        if self.mpc_distill_weight > 0.0 && self.mpc_distill_planner.is_none() {
+            return Err(OmniError::Invalid(
+                "OmniRlTrainConfig: mpc_distill_weight > 0.0 requires mpc_distill_planner = Some(...)".into(),
+            ));
+        }
         if self.objectives.is_empty() {
             return Err(OmniError::Invalid(
                 "OmniRlTrainConfig: objectives must contain at least one OmniPlanObjective".into(),
@@ -568,8 +469,7 @@ impl OmniRlTrainConfig {
     }
 }
 
-/// Metrics summary returned by [`super::OmniRlTrainer::train`].
-#[cfg(not(target_arch = "wasm32"))]
+/// Metrics summary returned by [`crate::rl::OmniRlTrainer::train`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmniRlTrainReport {
     /// Total imagination iterations executed.
@@ -580,7 +480,7 @@ pub struct OmniRlTrainReport {
     pub critic_steps: u64,
     /// Per-iteration total Critic loss (imagination two-hot CE + slow reg + optional offline grounding).
     pub critic_losses: Vec<f32>,
-    /// Per-iteration total Actor loss (advantage PG - entropy bonus + optional BC anchor).
+    /// Per-iteration total Actor loss (advantage/expected-Q PG - entropy bonus + optional BC/MPC distill).
     pub actor_losses: Vec<f32>,
     /// Per-iteration mean policy entropy across imagined steps.
     pub entropies: Vec<f32>,
@@ -588,11 +488,11 @@ pub struct OmniRlTrainReport {
     pub mean_imagined_returns: Vec<f32>,
     /// Per-iteration mean predicted live critic value `mean(V(s_h))`.
     pub mean_critic_values: Vec<f32>,
-    /// Final [`super::ReturnNormalizer::scale`] after training.
+    /// Final [`crate::rl::ReturnNormalizer::scale`] after training.
     pub return_scale: f32,
-    /// Final 5th-percentile EMA bound of [`super::ReturnNormalizer`].
+    /// Final 5th-percentile EMA bound of [`crate::rl::ReturnNormalizer`].
     pub return_ema_lo: f32,
-    /// Final 95th-percentile EMA bound of [`super::ReturnNormalizer`].
+    /// Final 95th-percentile EMA bound of [`crate::rl::ReturnNormalizer`].
     pub return_ema_hi: f32,
     /// Last recorded Critic loss (`NaN` if zero iterations).
     pub final_critic_loss: f32,
@@ -602,8 +502,7 @@ pub struct OmniRlTrainReport {
     pub final_imagined_return: f32,
 }
 
-/// Summary returned by [`super::OmniRlTrainer::collect_env_episodes`].
-#[cfg(not(target_arch = "wasm32"))]
+/// Summary returned by [`crate::rl::OmniRlTrainer::collect_env_episodes`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmniCollectReport {
     /// Number of newly collected episodes appended to the trainer's episode pool.

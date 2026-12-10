@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result};
 
-use super::config::OmniActorCriticConfig;
+use super::config::{OmniActorCriticConfig, OmniRlFeatureMode};
 use super::model::{OmniActorCritic, validate_action_space_compat};
 use super::returns::ReturnNormalizer;
 
@@ -26,8 +26,17 @@ pub const OMNI_RL_TASK: &str = "omni-rl";
 /// Canonical `folo.config.family` string for [`OmniActorCritic`] `.folo` files.
 pub const OMNI_RL_FAMILY: &str = "folo-omni-rl";
 
-/// Current `folo.config.spec` schema revision for [`OmniActorCritic`] `.folo` files.
-pub const OMNI_RL_FORMAT_SPEC: u32 = 1;
+/// Legacy `folo.config.spec` schema revision (`1`: `LegacyPool`, no `SimNorm`, `V(s)` critics).
+const OMNI_RL_FORMAT_SPEC_V1: u32 = 1;
+
+/// Current `folo.config.spec` schema revision for [`OmniActorCritic`] `.folo` files (`2`: supports
+/// `GeoSpatial`, `SimNorm`, and `Q(s, a)` critics while retaining full v1 backward compatibility).
+pub const OMNI_RL_FORMAT_SPEC: u32 = 2;
+
+/// Returns `true` when `cfg` activates any v2 schema feature that older v1 binaries would ignore.
+fn requires_v2_spec(cfg: &OmniActorCriticConfig) -> bool {
+    cfg.feature_mode != OmniRlFeatureMode::LegacyPool || cfg.simnorm_groups > 0 || cfg.use_q_critic
+}
 
 /// Canonical [`TaskKind`] for `folo.task = "omni-rl"`.
 pub fn omni_rl_task_kind() -> TaskKind {
@@ -39,7 +48,8 @@ pub fn omni_rl_task_kind() -> TaskKind {
 pub struct OmniActorCriticMeta {
     /// Always [`OMNI_RL_FAMILY`] (`"folo-omni-rl"`).
     pub family: String,
-    /// Schema revision (always [`OMNI_RL_FORMAT_SPEC`] = `1`).
+    /// Schema revision (`1` for legacy `LegacyPool` / `V(s)` models; [`OMNI_RL_FORMAT_SPEC`] = `2`
+    /// when `GeoSpatial`, `SimNorm`, or `Q(s, a)` critics are active).
     pub spec: u32,
     /// Complete [`OmniActorCriticConfig`].
     pub config: OmniActorCriticConfig,
@@ -52,10 +62,16 @@ pub struct OmniActorCriticMeta {
 
 impl OmniActorCriticMeta {
     /// Construct validated metadata from a live [`OmniActorCritic`] and its [`ActionSpace`].
+    ///
+    /// Emits `spec = 1` for pure v1 configs (`LegacyPool`, `simnorm_groups == 0`, `!use_q_critic`)
+    /// and `spec = 2` (`OMNI_RL_FORMAT_SPEC`) whenever any v2 field is active so older v1 binaries
+    /// reject v2 files cleanly instead of silently ignoring `simnorm_groups` or `feature_mode`.
     pub fn from_model(model: &OmniActorCritic, action_space: &ActionSpace) -> Result<Self> {
+        let spec =
+            if requires_v2_spec(model.config()) { OMNI_RL_FORMAT_SPEC } else { OMNI_RL_FORMAT_SPEC_V1 };
         let meta = Self {
             family: OMNI_RL_FAMILY.to_string(),
-            spec: OMNI_RL_FORMAT_SPEC,
+            spec,
             config: model.config().clone(),
             action_space: action_space.clone(),
             return_normalizer: model.return_normalizer.clone(),
@@ -64,7 +80,8 @@ impl OmniActorCriticMeta {
         Ok(meta)
     }
 
-    /// Validate family, spec version, actor-critic config, action space compatibility, and normalizer.
+    /// Validate family, spec version (`1` or `2`), actor-critic config, action space compatibility,
+    /// and normalizer.
     pub fn validate(&self) -> Result<()> {
         if self.family != OMNI_RL_FAMILY {
             return Err(OmniError::Invalid(format!(
@@ -72,11 +89,17 @@ impl OmniActorCriticMeta {
                 self.family
             )));
         }
-        if self.spec != OMNI_RL_FORMAT_SPEC {
+        if self.spec != OMNI_RL_FORMAT_SPEC_V1 && self.spec != OMNI_RL_FORMAT_SPEC {
             return Err(OmniError::Invalid(format!(
-                "unsupported omni-rl format spec {} (expected {OMNI_RL_FORMAT_SPEC})",
+                "unsupported omni-rl format spec {} (expected {OMNI_RL_FORMAT_SPEC_V1} or {OMNI_RL_FORMAT_SPEC})",
                 self.spec
             )));
+        }
+        if self.spec == OMNI_RL_FORMAT_SPEC_V1 && requires_v2_spec(&self.config) {
+            return Err(OmniError::Invalid(
+                "omni-rl format spec 1 cannot enable v2 fields (feature_mode != legacy_pool, simnorm_groups > 0, or use_q_critic); use spec 2"
+                    .into(),
+            ));
         }
         self.config.validate()?;
         validate_action_space_compat(&self.config.action, &self.action_space, "OmniActorCriticMeta")?;
@@ -165,12 +188,27 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
             expected.push(("actor.log_std_out.bias".into(), vec![dim]));
         }
     }
-    for prefix in ["critics", "target_critics"] {
-        for k in 0..cfg.num_critics {
-            let p = format!("{prefix}.{k}");
-            push_mlp(&mut expected, &p);
-            expected.push((format!("{p}.out.weight"), vec![cfg.twohot.num_bins, cfg.hidden_dim]));
-            expected.push((format!("{p}.out.bias"), vec![cfg.twohot.num_bins]));
+    if cfg.use_q_critic {
+        let WorldActionConfig::Discrete { num_actions } = cfg.action else {
+            return Err(OmniError::Invalid("omni-rl: use_q_critic = true requires discrete actions".into()));
+        };
+        let q_out = num_actions * cfg.twohot.num_bins;
+        for prefix in ["q_critics", "target_q_critics"] {
+            for k in 0..cfg.num_critics {
+                let p = format!("{prefix}.{k}");
+                push_mlp(&mut expected, &p);
+                expected.push((format!("{p}.out.weight"), vec![q_out, cfg.hidden_dim]));
+                expected.push((format!("{p}.out.bias"), vec![q_out]));
+            }
+        }
+    } else {
+        for prefix in ["critics", "target_critics"] {
+            for k in 0..cfg.num_critics {
+                let p = format!("{prefix}.{k}");
+                push_mlp(&mut expected, &p);
+                expected.push((format!("{p}.out.weight"), vec![cfg.twohot.num_bins, cfg.hidden_dim]));
+                expected.push((format!("{p}.out.bias"), vec![cfg.twohot.num_bins]));
+            }
         }
     }
 
