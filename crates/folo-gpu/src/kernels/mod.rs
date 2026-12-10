@@ -31,7 +31,8 @@
 //!   `flash_attn/`: fused online-softmax FlashAttention forward + backward (Tensor-Core `coop_f16` + portable);
 //!   `rng.rs`: deterministic Philox-4x32-10 PRNG;
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
-//! - `vision.rs`: letterboxing and detection-head candidates; `detect.rs`: the assigner and detection loss;
+//! - `vision.rs`: letterboxing and detection-head candidates; `peak_suppress.rs`: fused `3×3` peak-preserving
+//!   lateral suppression forward and atomic-free backward; `detect.rs`: the assigner and detection loss;
 //!   `detect_sites.rs`: candidate-first detection.
 //!
 //! Modules only the tensor wrapper (and the benches) call: `elementwise.rs` (unary, broadcasting binary and bias +
@@ -57,6 +58,7 @@ pub mod layout;
 pub mod muon;
 pub mod norm;
 pub mod optim;
+pub mod peak_suppress;
 pub mod pool_grad;
 pub mod pooling;
 pub mod reduce;
@@ -107,6 +109,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         muon::DEFS,
         norm::DEFS,
         optim::DEFS,
+        peak_suppress::DEFS,
         pool_grad::DEFS,
         pooling::DEFS,
         reduce::DEFS,

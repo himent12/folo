@@ -1,8 +1,8 @@
 //! Extra [`GpuBackend`] op helpers (Philox-4x32-10 PRNG, mixed-dtype reductions, fused RoPE2d, fused
-//! QKV+QK-RMSNorm+RoPE2d, FlashAttention, Muon, detection decode) kept outside `ops.rs`.
+//! QKV+QK-RMSNorm+RoPE2d, FlashAttention, Muon) kept outside `ops.rs`.
 
 use folo_core::backend::{
-    Backend, DetectDecode, FlashAttnParams, MuonItem, MuonSettings, QkvNormRopeParams, ReduceOp, View,
+    Backend, FlashAttnParams, MuonItem, MuonSettings, QkvNormRopeParams, ReduceOp, View,
 };
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape, Storage};
 
@@ -14,7 +14,7 @@ use crate::kernels::cast_many::{self, CastPair};
 use crate::kernels::flash_attn::{self, FlashAttnConfig, FlashAttnGradOut};
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
 use crate::kernels::rope::{self, QkvGradIn, QkvGradOut, QkvNormRopeConfig, Rope2dBufs};
-use crate::kernels::{muon, rng, strided, vision};
+use crate::kernels::{muon, rng, strided};
 use crate::profile;
 
 enum RopeTab<'a> {
@@ -339,34 +339,6 @@ impl GpuBackend {
         } else {
             Err(Error::NotSupported { op: "muon_step_many", backend: BACKEND_NAME })
         }
-    }
-
-    pub(super) fn run_detect_candidates(
-        &self,
-        box_raw: View<'_>,
-        cls_raw: View<'_>,
-        anchors: View<'_>,
-        p: &DetectDecode,
-    ) -> Result<Storage> {
-        let d = box_raw.shape().dims();
-        let (b, a) = (d[0], d[2]);
-        self.alloc_wrap(CoreDType::U32, b * (1 + vision::RECORD_WORDS * a), |out| {
-            let (bd, cd, ad) = (self.dense(&box_raw)?, self.dense(&cls_raw)?, self.dense(&anchors)?);
-            vision::detect_candidates(
-                &self.ctx,
-                bd.raw(),
-                cd.raw(),
-                ad.raw(),
-                out,
-                b,
-                a,
-                p.num_classes,
-                p.reg_max,
-                p.conf,
-                kdt(box_raw.storage.dtype()),
-            )
-            .core()
-        })
     }
 
     fn validate_qkv_cfg(

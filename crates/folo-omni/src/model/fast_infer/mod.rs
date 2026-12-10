@@ -2,7 +2,7 @@
 //! - Direct packed `u8` RGB upload + GPU `[-1, 1]` conversion (avoiding CPU planar loops & F16 casts).
 //! - Cached `[3, A]` device anchor tables reclaimed by `GpuContext::release_memory()`, with upfront
 //!   stride validation.
-//! - In-plan GPU candidate-first decoding (`Tensor::detect_candidates`) with exact first-class IoU
+//! - In-plan GPU candidate-first decoding (`Tensor::detect_candidates_with_iou`) with exact first-class IoU
 //!   score fusion tie-breaking and single-submission `folo_gpu::download_many` readback.
 
 mod candidates;
@@ -25,8 +25,7 @@ use crate::model::{
 
 pub(crate) use candidates::{
     OMNI_CANDIDATE_READBACK, can_use_gpu_candidate_decode, decode_one_image_records,
-    finish_gpu_candidate_tensors, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, iou_pre_conf,
-    split_packed_iou_host,
+    finish_gpu_candidate_tensors, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec,
 };
 
 /// Static cache namespace inside `folo_gpu::GpuContext` for `folo-omni` `[3, A]` anchor tensors
@@ -552,10 +551,9 @@ impl FoloOmniModel {
         let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
         let mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let use_iou = self.detect_head.has_iou_head && iou_alpha > 0.0;
-        let pre_conf = if use_iou { iou_pre_conf(nms.conf, iou_alpha) } else { nms.conf };
+        let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
         let reg_max = self.detect_head.reg_max;
         let num_classes = self.detect_head.num_classes;
-        let keep_cls = use_iou && num_classes > 1;
         let weight_dt = self.weight_dtype();
         let dt_tag = match weight_dt {
             DType::F16 => 1u64,
@@ -563,6 +561,7 @@ impl FoloOmniModel {
         };
         let anchors_t = cached_omni_anchors_tensor(dev, pixel_hw, strides)?;
         let (s01, s2) = pack_strides_key(strides);
+        let conf_alpha_bits = (nms.conf.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
         let plan_key = [
             VISION_PLAN_DETECT_CANDS_TAG,
             eval_o2o as u64,
@@ -570,7 +569,7 @@ impl FoloOmniModel {
             dt_tag,
             px_h as u64,
             px_w as u64,
-            pre_conf.to_bits() as u64,
+            conf_alpha_bits,
             s01,
             s2,
             num_classes as u64,
@@ -587,52 +586,34 @@ impl FoloOmniModel {
             let neck = self.neck.forward_from_inputs(&pyr)?;
             drop(pyr);
             let (head, _) = self.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
-            let Some(gpu_out) = gpu_detect_candidates_in_plan(
+            let Some(cands) = gpu_detect_candidates_in_plan(
                 &head.box_raw,
                 &head.cls_raw,
                 head.iou_raw.as_ref(),
                 &anchors_t,
                 reg_max,
                 num_classes,
-                pre_conf,
-                use_iou,
+                nms.conf,
+                eff_iou_alpha,
             )?
             else {
                 return Ok(Vec::new());
             };
-            let mut tensors = Vec::with_capacity(3);
-            tensors.push(gpu_out.cands);
-            if let Some(iou) = gpu_out.iou_packed {
-                tensors.push(iou);
-            }
-            if let Some(cls) = gpu_out.cls_raw {
-                tensors.push(cls);
-            }
-            Ok(tensors)
+            Ok(vec![cands])
         })?;
         if outs.is_empty() {
             return Ok(None);
         }
-        let cls_raw = if keep_cls { outs.pop() } else { None };
-        let iou_packed = if use_iou { outs.pop() } else { None };
         let cands = outs.pop().ok_or_else(|| {
             OmniError::Invalid("FoloOmniModel::detect_image_gpu_planned: missing candidate buffer".into())
         })?;
-        let mut batch = finish_gpu_candidate_tensors(
-            &cands,
-            iou_packed.as_ref(),
-            cls_raw.as_ref(),
-            num_anchors,
-            mode,
-            nms,
-            iou_alpha,
-        )?;
+        let mut batch = finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms)?;
         Ok(Some(batch.pop().unwrap_or_default()))
     }
 
     /// Decode a batched or single [`FuturePyramid`] into detections using cached GPU
     /// [`ForwardPlans`] (`future_head_plans`, or caller-supplied `plans`) + in-plan
-    /// `Tensor::detect_candidates` sparse decode when eligible, falling back cleanly to
+    /// `Tensor::detect_candidates_with_iou` sparse decode when eligible, falling back cleanly to
     /// `decode_future_head_eval` + `HeadOutputV2::detections` otherwise.
     pub(crate) fn decode_future_detections_planned(
         &self,
@@ -665,9 +646,9 @@ impl FoloOmniModel {
 
         if can_use_gpu_candidate_decode(dev, nms, iou_alpha) {
             let use_iou = has_iou_head && iou_alpha > 0.0;
-            let keep_cls = use_iou && num_classes > 1;
-            let pre_conf = if use_iou { iou_pre_conf(nms.conf, iou_alpha) } else { nms.conf };
+            let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
             let anchors_t = cached_omni_anchors_tensor(dev, input_hw, strides)?;
+            let conf_alpha_bits = (nms.conf.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
             let plan_key = [
                 FUTURE_PLAN_CANDS_TAG,
                 eval_o2o as u64,
@@ -675,7 +656,7 @@ impl FoloOmniModel {
                 dt_tag,
                 px_h as u64,
                 px_w as u64,
-                pre_conf.to_bits() as u64,
+                conf_alpha_bits,
                 s01,
                 s2,
                 num_classes as u64,
@@ -688,48 +669,30 @@ impl FoloOmniModel {
                 let fp = FuturePyramid { f3: ins[0].clone(), f4: ins[1].clone(), f5: ins[2].clone() };
                 let (head, _) =
                     self.detect_head.forward_with_cls_maps_mode(&fp.as_neck_features(), input_hw, true)?;
-                let Some(gpu_out) = gpu_detect_candidates_in_plan(
+                let Some(cands) = gpu_detect_candidates_in_plan(
                     &head.box_raw,
                     &head.cls_raw,
                     head.iou_raw.as_ref(),
                     &anchors_t,
                     reg_max,
                     num_classes,
-                    pre_conf,
-                    use_iou,
+                    nms.conf,
+                    eff_iou_alpha,
                 )?
                 else {
                     return Ok(Vec::new());
                 };
-                let mut tensors = Vec::with_capacity(3);
-                tensors.push(gpu_out.cands);
-                if let Some(iou) = gpu_out.iou_packed {
-                    tensors.push(iou);
-                }
-                if let Some(cls) = gpu_out.cls_raw {
-                    tensors.push(cls);
-                }
-                Ok(tensors)
+                Ok(vec![cands])
             })?;
             if !outs.is_empty() {
-                let cls_raw = if keep_cls { outs.pop() } else { None };
-                let iou_packed = if use_iou { outs.pop() } else { None };
                 let cands = outs.pop().ok_or_else(|| {
                     OmniError::Invalid("decode_future_detections_planned: missing candidate buffer".into())
                 })?;
-                return finish_gpu_candidate_tensors(
-                    &cands,
-                    iou_packed.as_ref(),
-                    cls_raw.as_ref(),
-                    num_anchors,
-                    mode,
-                    nms,
-                    iou_alpha,
-                );
+                return finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms);
             }
         }
 
-        // Fallback for multi_label / DFL / conf == 0 / iou_alpha == 1.0: still cache the head in `plans`.
+        // Fallback for multi_label / DFL / conf == 0: still cache the head in `plans`.
         let plan_key = [
             FUTURE_PLAN_HEAD_TAG,
             eval_o2o as u64,

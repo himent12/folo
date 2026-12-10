@@ -137,7 +137,9 @@ pub trait Backend: Send + Sync + 'static {
         "Fused MuSGD Muon update over `items`." fn muon_step_many(&self, items: &mut [MuonItem<'_>], settings: &MuonSettings) -> Result<()>;
         "Convert `U8` `input` to `out_dtype` (`F32`/`F16`) multiplied by `scale`." fn u8_to_float_scale(&self, input: View<'_>, scale: f32, out_dtype: DType) -> Result<Storage>;
         "Letterbox `U8` RGB images onto `[B, 3, OH, OW]` canvas of `dtype`." fn letterbox_rgb8(&self, images: &[View<'_>], taps: View<'_>, geoms: &[LetterboxImage], out_hw: [usize; 2], pad_value: u8, scale: f32, dtype: DType) -> Result<Storage>;
-        "Decode anchor-free detection head into `U32 [B, 1 + 7*A]` candidate records." fn detect_candidates(&self, box_raw: View<'_>, cls_raw: View<'_>, anchors: View<'_>, p: &DetectDecode) -> Result<Storage>;
+        "Decode anchor-free detection head into `U32 [B, 1 + 7*A]` candidate records, with optional fused IoU quality logits." fn detect_candidates_with_iou(&self, box_raw: View<'_>, cls_raw: View<'_>, iou_raw: Option<View<'_>>, anchors: View<'_>, p: &DetectDecode, iou_alpha: f32) -> Result<Storage>;
+        "Fused 3x3 peak-preserving lateral suppression `cls - softplus(alpha_raw) * sigmoid(gate_logit) * (max_pool2d(cls, 3, 1, 1) - cls)`." fn peak_suppress(&self, cls: View<'_>, alpha_raw: View<'_>, gate_logit: View<'_>) -> Result<Storage>;
+        "Gradient of [`Backend::peak_suppress`]; returns `[d_cls, d_alpha_raw (F32), d_gate_logit]` according to `need`." fn peak_suppress_backward(&self, cls: View<'_>, alpha_raw: View<'_>, gate_logit: View<'_>, grad: View<'_>, need: [bool; 3]) -> Result<[Option<Storage>; 3]>;
         "Candidate-first class pass returning `(sites, recs, field)` `U32` tensors." fn detect_class_sites(&self, cls: View<'_>, p: &ClassSites) -> Result<(Storage, Storage, Storage)>;
         "Decode per-level box logits at candidate slots into `U32 [B, 2 + 7*sum(cap)]`." fn detect_decode_sites(&self, levels: &[SiteLevel<'_>], reg_max: usize) -> Result<Storage>;
         "Deterministic Philox-4x32-10 uniform samples in `[lo, hi)` of `dtype` on `device`." fn rand_uniform_philox(&self, device: Device, dtype: DType, len: usize, lo: f32, hi: f32, key: u64, offset: u64) -> Result<Storage>;
@@ -241,6 +243,18 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<Storage> {
         let z = self.full(grad.storage.device(), DType::F32, input_shape.numel(), 0.0)?;
         self.scatter_add(View::new(&z, &Layout::contiguous(input_shape.clone())), dim, idx, grad)
+    }
+
+    /// Decode anchor-free detection head into `U32 [B, 1 + 7*A]` candidate records without IoU fusion;
+    /// defaults to [`Backend::detect_candidates_with_iou`] with `iou_raw = None, iou_alpha = 0.0`.
+    fn detect_candidates(
+        &self,
+        box_raw: View<'_>,
+        cls_raw: View<'_>,
+        anchors: View<'_>,
+        p: &DetectDecode,
+    ) -> Result<Storage> {
+        self.detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0)
     }
 
     /// Tile-patched [`Backend::conv2d_act_at`] permitting tiled algorithms (e.g. Winograd F(4x4)); defaults to `conv2d_act_at`.

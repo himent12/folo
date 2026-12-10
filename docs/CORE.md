@@ -393,15 +393,22 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
   `conv2d_act` and `conv2d_act_cat`, and other backends fall back to reference / composite implementations.
 
 ## Detector pre- and post-processing hooks
-`ops/vision.rs` holds five hooks (four returning `Ok(None)` without a kernel so callers keep their host code, plus
-`Tensor::u8_to_float_scale` which falls back to `to_dtype(F32) * scale -> to_dtype(out_dtype)`); folo-gpu implements
-all five:
+`ops/vision.rs` holds six hooks (four returning `Ok(None)` without a kernel so callers keep their host code,
+`Tensor::u8_to_float_scale` falling back to `to_dtype(F32) * scale -> to_dtype(out_dtype)`, and
+`Tensor::peak_suppress` with a built-in exact CPU reference + autograd and composite fallback); folo-gpu implements
+all six:
 - `Tensor::u8_to_float_scale`: contiguous `u8` tensor → scaled `f32` or `f16` tensor in a single pass.
 - `Tensor::letterbox_rgb8`: raw `u8` images → letterboxed `f32` NCHW input, sampled with folo-data's exact resize
   taps.
-- `Tensor::detect_candidates`: head → per-anchor best class above `conf` with its decoded box, as a compact list.
+- `Tensor::detect_candidates` / `Tensor::detect_candidates_with_iou`: head → per-anchor best class above `conf` with
+  its decoded box, as a compact list, optionally fusing `iou_raw [B, 1, A]` with `iou_alpha ∈ [0, 1]` in `F32` with
+  exact first-class tie-breaking.
 - `Tensor::detect_class_sites` and `Tensor::detect_decode_sites`: the class pass of one head level into a list of
   candidate sites, and the decode of the boxes computed at those sites (candidate-first prediction, above).
+- `Tensor::peak_suppress`: fused content-adaptive `3×3` peak-preserving lateral suppression
+  `cls - softplus(alpha_raw) * sigmoid(gate_logit) * (max_pool2d(cls, 3, 1, 1) - cls)` over `[B, C, H, W]` with
+  independent `F32`/`F16` inputs, `F32` internal math and parameter reductions, and exact `max_pool2d(3, 1, 1)`
+  first-maximum tie-breaking in backward.
 
 ## Mixed precision
 `folo_core::autocast` works like `torch.autocast`:
@@ -455,7 +462,8 @@ This is the contract for folo-gpu and any other device.
 - **Fused hooks** (`conv2d_act`, `conv2d_act_cat`, `conv2d_add`, `conv2d_up2x`, `conv2d_up2x_backward_input`,
   `conv2d_up2x_backward_weight_as`, `batch_norm_act`, `batch_norm_act_backward`, `rope2d`,
   `qkv_qk_norm_rope2d`, `qkv_qk_norm_rope2d_backward`, `flash_attn`, `flash_attn_backward`,
-  `optimizer_step`, `letterbox_rgb8`, `detect_candidates`) default to `NotSupported`; folo-core's fused entry points then
+  `optimizer_step`, `letterbox_rgb8`, `detect_candidates` / `detect_candidates_with_iou`, `peak_suppress`,
+  `peak_suppress_backward`) default to `NotSupported`; folo-core's fused entry points then
   compose ordinary ops (or report "not available" so folo-nn uses its own path). `Tensor::rope2d` (`Backend::rope2d`)
   applies 2-D spatial rotary embeddings over `[B, H, h * w, 4 * q]` with independent `F32`/`F16` trig tables (`F32`
   trig arithmetic, `-sin` inverse in backward); `Tensor::qkv_qk_norm_rope2d` (`Backend::qkv_qk_norm_rope2d`) fuses QKV

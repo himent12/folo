@@ -867,14 +867,16 @@ impl Backend for GpuBackend {
         self.run_letterbox_rgb8(images, taps, geoms, out_hw, pad_value, scale, dtype)
     }
 
-    fn detect_candidates(
+    fn detect_candidates_with_iou(
         &self,
         box_raw: View<'_>,
         cls_raw: View<'_>,
+        iou_raw: Option<View<'_>>,
         anchors: View<'_>,
         p: &DetectDecode,
+        iou_alpha: f32,
     ) -> Result<Storage> {
-        self.run_detect_candidates(box_raw, cls_raw, anchors, p)
+        self.run_detect_candidates(box_raw, cls_raw, iou_raw, anchors, p, iou_alpha)
     }
 
     fn detect_class_sites(&self, cls: View<'_>, p: &ClassSites) -> Result<(Storage, Storage, Storage)> {
@@ -957,5 +959,20 @@ impl Backend for GpuBackend {
         need: [bool; 3],
     ) -> Result<[Option<Storage>; 3]> {
         self.run_flash_attn_backward(q, k, v, o, grad, lse, p, need)
+    }
+
+    fn peak_suppress(&self, cls: View<'_>, alpha: View<'_>, gate: View<'_>) -> Result<Storage> {
+        self.run_peak_suppress(cls, alpha, gate)
+    }
+
+    fn peak_suppress_backward(
+        &self,
+        cls: View<'_>,
+        alpha: View<'_>,
+        gate: View<'_>,
+        grad: View<'_>,
+        need: [bool; 3],
+    ) -> Result<[Option<Storage>; 3]> {
+        self.run_peak_suppress_backward(cls, alpha, gate, grad, need)
     }
 }
