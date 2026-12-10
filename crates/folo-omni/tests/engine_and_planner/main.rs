@@ -5,6 +5,7 @@
 mod batched;
 mod fast_inference_mpc_cfg;
 mod fast_inference_review_regressions;
+mod neck_algebra_parity;
 mod ode_hoist_parity;
 mod planner;
 mod rollout_and_temporal;

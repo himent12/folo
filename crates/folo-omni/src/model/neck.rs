@@ -66,12 +66,14 @@ fn conv_gn_silu_up_split(
     let (b, c_lo, h_lo, w_lo) = lo.dims4()?;
     let [th, tw] = target_hw;
     let cfg = layer.conv.config();
+    let dev = lo.device();
     // On GPU, tiny spatial grids (`B * th * tw < 512`, e.g. `64x64 B=1` where `p4` is 4×4 and
     // `p3` is 8×8) are dispatch-latency bound so fused `conv2d_act_cat` (2 dispatches) beats
     // splitting into two convs + add (6 dispatches); at larger grids (`256x256` or `B=16`) and
     // on CPU, hoisting `Conv1x1(lo)` before `upsample_to` cuts coarse-branch MACs by 4×.
-    let gpu_worth_splitting = !lo.device().is_gpu() || b.saturating_mul(th).saturating_mul(tw) >= 512;
+    let gpu_worth_splitting = !dev.is_gpu() || b.saturating_mul(th).saturating_mul(tw) >= 512;
     let can_split = gpu_worth_splitting
+        && !hi.is_empty()
         && (th > h_lo || tw > w_lo)
         && cfg.kernel == 1
         && cfg.stride == 1
@@ -93,16 +95,26 @@ fn conv_gn_silu_up_split(
     }
 
     let p = cfg.params();
-    let w_lo = layer.conv.weight.narrow(1, 0, c_lo)?;
-    let w_hi = layer.conv.weight.narrow(1, c_lo, cfg.in_channels - c_lo)?;
+    let (w_src, b_src) = if !is_grad_enabled()
+        && folo_core::autocast_dtype() == Some(DType::F16)
+        && layer.conv.weight.dtype() == DType::F32
+        && !dev.is_cpu()
+        && folo_core::backend::computes_f16(dev)
+    {
+        (layer.conv.weight.to_f16_cached()?, layer.conv.bias.as_ref().map(Tensor::to_f16_cached).transpose()?)
+    } else {
+        (layer.conv.weight.clone(), layer.conv.bias.clone())
+    };
+    let w_lo = w_src.narrow(1, 0, c_lo)?;
+    let w_hi = w_src.narrow(1, c_lo, cfg.in_channels - c_lo)?;
 
     let lo_proj = lo.conv2d_with(&w_lo, None, &p)?;
     let up_proj = upsample_to(&lo_proj, target_hw)?;
 
-    let lo_dt = lo.dtype();
-    let hi_cast: Vec<Tensor> = hi.iter().map(|h| match_dtype(h, lo_dt)).collect::<Result<_>>()?;
+    let hi_dt = up_proj.dtype();
+    let hi_cast: Vec<Tensor> = hi.iter().map(|h| match_dtype(h, hi_dt)).collect::<Result<_>>()?;
     let hi_refs: Vec<&Tensor> = hi_cast.iter().collect();
-    let hi_proj = conv_linear_cat(&hi_refs, &w_hi, layer.conv.bias.as_ref(), &p)?;
+    let hi_proj = conv_linear_cat(&hi_refs, &w_hi, b_src.as_ref(), &p)?;
     let hi_proj = match_dtype(&hi_proj, up_proj.dtype())?;
     let summed = up_proj.add(&hi_proj)?;
     Ok(layer.norm.forward_act(&summed, NormAct::Silu)?)

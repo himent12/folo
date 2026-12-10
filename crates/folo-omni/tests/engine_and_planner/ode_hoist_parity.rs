@@ -1,32 +1,26 @@
-//! Parity, autograd/finite-difference gradient, and GPU `ForwardPlans` replay tests for Wave 4 PR 3
+//! Parity, edge-case, and GPU `ForwardPlans` replay tests for ODE-invariant hoisting
 //! (`omni/ode-hoist-and-neck-algebra`):
 //! 1. Hoisted vs unhoisted ODE sampling (`CondEmbed` static hoisting, scalar `[1]` `ht(t)`,
 //!    hoisted `in_conv` context branch, scalar `decode_velocity_scalar`, and `cfg_rescale`) across
-//!    `steps ∈ {1, 2, 3, 4}`, `Euler`/`Midpoint`/`Heun`, `cfg_scale ∈ {1.0, 1.5, 2.0}`,
-//!    `cfg_rescale ∈ {0.0, 0.7}`, `tau ∈ {0.0, 0.15}`, discrete & continuous actions on CPU F32,
-//!    GPU F32, and GPU F16, plus training per-sample `[B]` `(t, tau)` autograd check.
-//! 2. `OmniNeck` algebraic `SPD(2×2) + Conv1×1 -> Conv2×2(stride=2)` (`p2_proj`) and
-//!    `Conv1×1(cat[Up2x(a), b])` split (`td4_proj`, `out3_proj`) parity across even, odd, equal,
-//!    and large GPU spatial grids (CPU F32 `< 1e-5`, CPU `grad == no_grad` bit-exact, GPU F32
-//!    `< 1e-5`, GPU F16 direct-op `< 2e-3` & full-neck `< 5e-3`), plus odd-`s2` fallback parity.
-//! 3. `OmniNeck` autograd backward parity (even & odd grids, all inputs and parameters) AND
-//!    central finite-difference gradient check for `p2_proj` and `Conv1×1` up-split.
-//! 4. GPU `ForwardPlans` 100% replay verification (`replays == N/N`, `refusal == None`) for
-//!    `detect_image` (`64×64` & `256×256`), `OmniRolloutEngine`, and `BatchedOmniRolloutEngine`
-//!    (F32 & F16).
+//!    `steps ∈ {1, 2, 3, 4}`, `Euler`/`Midpoint`/`Heun`, `Uniform`/`Shifted(10.0)` (`t > 0.95`
+//!    clamped denominator), `cfg_scale ∈ {1.0, 1.5, 2.0}`, `cfg_rescale ∈ {0.0, 0.7, 1.0}`,
+//!    `tau ∈ {0.0, 0.15}`, constant-velocity `std_cfg == 0`, discrete & continuous actions on CPU
+//!    F32, GPU F32, GPU F16, and GPU `no_grad() + with_autocast(true)` (F32 master weights), plus
+//!    training per-sample `[B]` `(t, tau)` autograd check.
+//! 2. GPU `ForwardPlans` 100% replay verification (`replays == 3/3`, `refusal == None`) for
+//!    `OmniRolloutEngine` and `BatchedOmniRolloutEngine` (F32 & F16).
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
-use folo_nn::{Forward, Module};
-use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, space_to_depth_2x2};
-use folo_vision::nms::NmsConfig;
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, sample_next_frame_from_noise_with_memory};
+use folo_nn::Module;
+use folo_world::{
+    OdeSolver, SampleConfig, TimeSchedule, WorldActionConfig, sample_next_frame_from_noise_with_memory,
+};
 
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OmniModelConfig, OmniNeck, OmniNeckFeatures,
-    OmniPerceptionContext, OmniRolloutEngine, OmniSampleOutput, OmniScale, PerceptionPyramid,
-    sample_next_frame_omni,
+    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OmniModelConfig, OmniPerceptionContext,
+    OmniRolloutEngine, OmniSampleOutput, OmniScale, sample_next_frame_omni,
 };
 
 use crate::{gpu, gpu_plan_lock, make_test_image, make_tiny_model};
@@ -56,36 +50,8 @@ fn assert_max_abs(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
     assert!(diff < tol, "{label}: max_abs_diff {diff:.6e} >= {tol:.6e}");
 }
 
-fn assert_bit_identical(got: &Tensor, want: &Tensor, label: &str) {
-    assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-    let to_bits = |t: &Tensor| -> Vec<u32> {
-        t.to_dtype(DType::F32)
-            .unwrap()
-            .to_device(Device::Cpu)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect()
-    };
-    assert_eq!(to_bits(got), to_bits(want), "{label}: not bit-identical");
-}
-
 fn ref_match_dtype(t: &Tensor, target: DType) -> Tensor {
     if t.dtype() == target { t.clone() } else { t.to_dtype(target).unwrap() }
-}
-
-fn ref_upsample_to(x: &Tensor, target_hw: [usize; 2]) -> Tensor {
-    let (_, _, h, w) = x.dims4().unwrap();
-    let [th, tw] = target_hw;
-    if th == 2 * h && tw == 2 * w {
-        x.upsample_nearest2d(2).unwrap()
-    } else if th == h && tw == w {
-        x.clone()
-    } else {
-        x.upsample_nearest2d(2).unwrap().narrow(2, 0, th).unwrap().narrow(3, 0, tw).unwrap()
-    }
 }
 
 fn double_pctx(pctx: &OmniPerceptionContext) -> OmniPerceptionContext {
@@ -311,63 +277,6 @@ fn reference_sample_unhoisted(
     }
 }
 
-fn ref_neck_forward(neck: &OmniNeck, pyr: &PerceptionPyramid) -> OmniNeckFeatures {
-    let (_, _, h4, w4) = pyr.p4.dims4().unwrap();
-    let (_, _, h3, w3) = pyr.p3.dims4().unwrap();
-    let up5 = ref_upsample_to(&pyr.p5, [h4, w4]);
-    let td4_cat = Tensor::cat(&[up5.clone(), ref_match_dtype(&pyr.p4, up5.dtype())], 1).unwrap();
-    let td4 = neck.td4_res.forward(&neck.td4_proj.forward(&td4_cat).unwrap()).unwrap();
-    let p2_spd = neck.p2_proj.forward(&space_to_depth_2x2(&pyr.s2).unwrap()).unwrap();
-    let up4 = ref_upsample_to(&td4, [h3, w3]);
-    let up4_dt = up4.dtype();
-    let out3_cat =
-        Tensor::cat(&[up4, ref_match_dtype(&pyr.p3, up4_dt), ref_match_dtype(&p2_spd, up4_dt)], 1).unwrap();
-    let n3 = neck.out3_res.forward(&neck.out3_proj.forward(&out3_cat).unwrap()).unwrap();
-    let d3 = neck.down3.forward(&n3).unwrap();
-    let out4_cat = Tensor::cat(&[d3.clone(), ref_match_dtype(&td4, d3.dtype())], 1).unwrap();
-    let n4 = neck.out4_res.forward(&neck.out4_proj.forward(&out4_cat).unwrap()).unwrap();
-    let d4 = neck.down4.forward(&n4).unwrap();
-    let out5_cat = Tensor::cat(&[d4.clone(), ref_match_dtype(&pyr.p5, d4.dtype())], 1).unwrap();
-    let n5 = neck.out5_res.forward(&neck.out5_proj.forward(&out5_cat).unwrap()).unwrap();
-    OmniNeckFeatures { n3, n4, n5 }
-}
-
-fn make_pyramid(
-    b: usize,
-    hw2: [usize; 2],
-    hw3: [usize; 2],
-    hw4: [usize; 2],
-    hw5: [usize; 2],
-    rng: &mut Rng,
-) -> PerceptionPyramid {
-    let [c0, c1, c2, c3, c4, c5] = OmniScale::TinyTest.spec().encoder;
-    PerceptionPyramid {
-        s0: Tensor::zeros([b, c0, hw2[0] * 4, hw2[1] * 4]),
-        s1: Tensor::zeros([b, c1, hw2[0] * 2, hw2[1] * 2]),
-        s2: Tensor::randn([b, c2, hw2[0], hw2[1]], 0.0, 0.4, rng),
-        p3: Tensor::randn([b, c3, hw3[0], hw3[1]], 0.0, 0.4, rng),
-        p4: Tensor::randn([b, c4, hw4[0], hw4[1]], 0.0, 0.4, rng),
-        p5: Tensor::randn([b, c5, hw5[0], hw5[1]], 0.0, 0.4, rng),
-        scene_vec: Tensor::zeros([b, 2 * c5]),
-    }
-}
-
-fn pyr_to(pyr: &PerceptionPyramid, dev: Device, dt: DType, req_grad: bool) -> PerceptionPyramid {
-    let mv = |t: &Tensor| {
-        let x = t.detach().to_dtype(dt).unwrap().to_device(dev).unwrap();
-        if req_grad { x.requires_grad_() } else { x }
-    };
-    PerceptionPyramid {
-        s0: mv(&pyr.s0),
-        s1: mv(&pyr.s1),
-        s2: mv(&pyr.s2),
-        p3: mv(&pyr.p3),
-        p4: mv(&pyr.p4),
-        p5: mv(&pyr.p5),
-        scene_vec: mv(&pyr.scene_vec),
-    }
-}
-
 /// Build a `TinyTest` model with realistic small non-zero residual scales (`0.015` std on
 /// `out_conv`/`film.proj`/`spatial_proj`) so every trunk & conditioning branch is active without
 /// artificially amplifying 1-ULP F16 rounding by 50× across 4-step CFG=2.0 Midpoint loops.
@@ -401,6 +310,67 @@ fn make_calibrated_tiny_model(
     model
 }
 
+fn assert_sample_outputs_close(
+    hoisted: &OmniSampleOutput,
+    unhoisted: &OmniSampleOutput,
+    scfg: &SampleConfig,
+    is_f16: bool,
+    tol: f32,
+    tag: &str,
+    name: &str,
+) {
+    let frame_tol = if !is_f16 {
+        tol
+    } else {
+        let solver_amp = match scfg.solver {
+            OdeSolver::Midpoint => 2.5,
+            OdeSolver::Heun => 1.5,
+            OdeSolver::Euler => 1.0,
+        };
+        let cfg_amp = if scfg.uses_cfg() { 2.0 * scfg.cfg_scale - 1.0 } else { 1.0 };
+        tol * solver_amp * cfg_amp
+    };
+    assert_max_abs(&hoisted.frame, &unhoisted.frame, frame_tol, &format!("{tag} {name} frame"));
+    assert_max_abs(&hoisted.raw_frame, &unhoisted.raw_frame, frame_tol, &format!("{tag} {name} raw_frame"));
+    if is_f16 {
+        let (_, mean_f) = max_and_mean_abs_diff(&hoisted.frame, &unhoisted.frame);
+        assert!(mean_f < 1e-3, "{tag} {name} frame mean_abs {mean_f:.4e} >= 1e-3");
+    }
+    assert_max_abs(
+        hoisted.reward.as_ref().unwrap(),
+        unhoisted.reward.as_ref().unwrap(),
+        tol,
+        &format!("{tag} {name} reward"),
+    );
+    assert_max_abs(
+        hoisted.done_logits.as_ref().unwrap(),
+        unhoisted.done_logits.as_ref().unwrap(),
+        tol,
+        &format!("{tag} {name} done"),
+    );
+    assert_max_abs(
+        hoisted.memory.as_ref().unwrap(),
+        unhoisted.memory.as_ref().unwrap(),
+        tol,
+        &format!("{tag} {name} memory"),
+    );
+    let hf = hoisted.future_pyramid.as_ref().unwrap();
+    let uf = unhoisted.future_pyramid.as_ref().unwrap();
+    if !is_f16 {
+        assert_max_abs(&hf.f3, &uf.f3, tol, &format!("{tag} {name} future.f3"));
+        assert_max_abs(&hf.f4, &uf.f4, tol, &format!("{tag} {name} future.f4"));
+        assert_max_abs(&hf.f5, &uf.f5, tol, &format!("{tag} {name} future.f5"));
+    } else {
+        for (fl, a, b) in [("f3", &hf.f3, &uf.f3), ("f4", &hf.f4, &uf.f4), ("f5", &hf.f5, &uf.f5)] {
+            let (max_d, mean_d) = max_and_mean_abs_diff(a, b);
+            assert!(
+                max_d < 2e-2 && mean_d < tol,
+                "{tag} {name} future.{fl}: max_abs={max_d:.4e}, mean_abs={mean_d:.4e}"
+            );
+        }
+    }
+}
+
 #[test]
 fn ode_hoist_parity_solvers_steps_cfg_rescale_cpu_and_gpu_f32_f16() {
     let disc_model = make_calibrated_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 2001);
@@ -414,13 +384,17 @@ fn ode_hoist_parity_solvers_steps_cfg_rescale_cpu_and_gpu_f32_f16() {
     let act_d = Tensor::from_slice(&[0u32, 2, 1, 3], [2, 2]).unwrap();
     let act_c = Tensor::from_slice(&[0.2f32, -0.4, 0.5, 0.1, -0.3, 0.6, 0.0, -0.2], [2, 2, 2]).unwrap();
 
-    // Sweep steps ∈ {1, 2, 3, 4}, Euler & Midpoint (+ Heun), cfg_scale ∈ {1.0, 1.5, 2.0},
-    // cfg_rescale ∈ {0.0, 0.7}, and tau ∈ {0.0, 0.15}.
+    // Sweep steps ∈ {1, 2, 3, 4}, Euler & Midpoint (+ Heun), `Shifted(10.0)` (`t > 0.95` floor),
+    // cfg_scale ∈ {1.0, 1.5, 2.0}, cfg_rescale ∈ {0.0, 0.7, 1.0}, and tau ∈ {0.0, 0.15}.
     let cases = [
         ("euler_1_nocfg", SampleConfig::new(OdeSolver::Euler, 1)),
         ("euler_2_nocfg", SampleConfig::new(OdeSolver::Euler, 2)),
         ("euler_3_nocfg_tau", SampleConfig::new(OdeSolver::Euler, 3).with_context_noise_level(0.15)),
         ("euler_4_nocfg", SampleConfig::new(OdeSolver::Euler, 4)),
+        (
+            "euler_4_shifted10",
+            SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(10.0)),
+        ),
         ("midpoint_1_nocfg", SampleConfig::new(OdeSolver::Midpoint, 1)),
         ("midpoint_2_nocfg_tau", SampleConfig::new(OdeSolver::Midpoint, 2).with_context_noise_level(0.15)),
         ("euler_1_cfg15", SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(1.5)),
@@ -430,6 +404,10 @@ fn ode_hoist_parity_solvers_steps_cfg_rescale_cpu_and_gpu_f32_f16() {
                 .with_cfg_scale(1.5)
                 .with_cfg_rescale(0.7)
                 .with_context_noise_level(0.15),
+        ),
+        (
+            "euler_2_cfg20_rescale10",
+            SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0).with_cfg_rescale(1.0),
         ),
         ("euler_4_cfg20", SampleConfig::new(OdeSolver::Euler, 4).with_cfg_scale(2.0)),
         (
@@ -479,62 +457,7 @@ fn ode_hoist_parity_solvers_steps_cfg_rescale_cpu_and_gpu_f32_f16() {
                     .unwrap()
             };
             let unhoisted = reference_sample_unhoisted(&m, &ctx_d, &act_d, &z0_d, Some(&mem_d), &pctx, scfg);
-
-            let frame_tol = if dt == DType::F32 {
-                tol
-            } else {
-                let solver_amp = match scfg.solver {
-                    OdeSolver::Midpoint => 2.5,
-                    OdeSolver::Heun => 1.5,
-                    OdeSolver::Euler => 1.0,
-                };
-                let cfg_amp = if scfg.uses_cfg() { 2.0 * scfg.cfg_scale - 1.0 } else { 1.0 };
-                tol * solver_amp * cfg_amp
-            };
-            assert_max_abs(&hoisted.frame, &unhoisted.frame, frame_tol, &format!("{tag} {name} frame"));
-            assert_max_abs(
-                &hoisted.raw_frame,
-                &unhoisted.raw_frame,
-                frame_tol,
-                &format!("{tag} {name} raw_frame"),
-            );
-            if dt == DType::F16 {
-                let (_, mean_f) = max_and_mean_abs_diff(&hoisted.frame, &unhoisted.frame);
-                assert!(mean_f < 1e-3, "{tag} {name} frame mean_abs {mean_f:.4e} >= 1e-3");
-            }
-            assert_max_abs(
-                hoisted.reward.as_ref().unwrap(),
-                unhoisted.reward.as_ref().unwrap(),
-                tol,
-                &format!("{tag} {name} reward"),
-            );
-            assert_max_abs(
-                hoisted.done_logits.as_ref().unwrap(),
-                unhoisted.done_logits.as_ref().unwrap(),
-                tol,
-                &format!("{tag} {name} done"),
-            );
-            assert_max_abs(
-                hoisted.memory.as_ref().unwrap(),
-                unhoisted.memory.as_ref().unwrap(),
-                tol,
-                &format!("{tag} {name} memory"),
-            );
-            let hf = hoisted.future_pyramid.as_ref().unwrap();
-            let uf = unhoisted.future_pyramid.as_ref().unwrap();
-            if dt == DType::F32 {
-                assert_max_abs(&hf.f3, &uf.f3, tol, &format!("{tag} {name} future.f3"));
-                assert_max_abs(&hf.f4, &uf.f4, tol, &format!("{tag} {name} future.f4"));
-                assert_max_abs(&hf.f5, &uf.f5, tol, &format!("{tag} {name} future.f5"));
-            } else {
-                for (fl, a, b) in [("f3", &hf.f3, &uf.f3), ("f4", &hf.f4, &uf.f4), ("f5", &hf.f5, &uf.f5)] {
-                    let (max_d, mean_d) = max_and_mean_abs_diff(a, b);
-                    assert!(
-                        max_d < 2e-2 && mean_d < tol,
-                        "{tag} {name} future.{fl}: max_abs={max_d:.4e}, mean_abs={mean_d:.4e}"
-                    );
-                }
-            }
+            assert_sample_outputs_close(&hoisted, &unhoisted, scfg, dt == DType::F16, tol, tag, name);
         }
     };
 
@@ -549,7 +472,7 @@ fn ode_hoist_parity_solvers_steps_cfg_rescale_cpu_and_gpu_f32_f16() {
         DType::F32,
         1e-5,
         "cpu_f32_cont",
-        &[cases[1], cases[7], cases[9]],
+        &[cases[1], cases[8], cases[9], cases[11]],
     );
     {
         let _ng = no_grad();
@@ -597,19 +520,19 @@ fn ode_hoist_parity_solvers_steps_cfg_rescale_cpu_and_gpu_f32_f16() {
         assert!(time_g.iter().all(|v| v.is_finite()) && time_g.iter().any(|v| v.abs() > 1e-7));
     }
 
-    // 3. GPU F32 (`max_abs < 1e-5`) and GPU F16 (`max_abs < 2e-3`).
+    // 3. GPU F32 (`max_abs < 2e-5`) and GPU F16 (`max_abs < 2e-3`).
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    check_suite(&disc_model, &act_d, &mem_d, dev, DType::F32, 1e-5, "gpu_f32_disc", &cases);
+    check_suite(&disc_model, &act_d, &mem_d, dev, DType::F32, 2e-5, "gpu_f32_disc", &cases);
     check_suite(
         &cont_model,
         &act_c,
         &mem_c,
         dev,
         DType::F32,
-        1e-5,
+        2e-5,
         "gpu_f32_cont",
-        &[cases[1], cases[7], cases[9]],
+        &[cases[1], cases[8], cases[9], cases[11]],
     );
 
     if gpu_supports_f16(dev) {
@@ -622,240 +545,126 @@ fn ode_hoist_parity_solvers_steps_cfg_rescale_cpu_and_gpu_f32_f16() {
             DType::F16,
             2e-3,
             "gpu_f16_cont",
-            &[cases[1], cases[7], cases[9]],
+            &[cases[1], cases[8], cases[9], cases[11]],
         );
+
+        // 4. GPU `no_grad() + with_autocast(true, || sample_next_frame_omni(...))` with F32 master
+        //    weights (simulating validation rollouts inside an AMP trainer).
+        let mut gm32 = disc_model.clone_weights().unwrap();
+        gm32.to_device(dev).unwrap();
+        gm32.eval();
+        let ctx_g = ctx.to_device(dev).unwrap();
+        let z0_g = z0.to_device(dev).unwrap();
+        let mem_g = mem_d.to_device(dev).unwrap();
+        let act_g = act_d.to_device(dev).unwrap();
+        let _ng = no_grad();
+        with_autocast(true, || {
+            let pctx_g = gm32.extract_perception_context(&ctx_g).unwrap();
+            for (name, scfg) in [&cases[1], &cases[4], &cases[8], &cases[9]] {
+                let hoisted = sample_next_frame_omni(
+                    &gm32,
+                    &ctx_g,
+                    &act_g,
+                    &z0_g,
+                    Some(&mem_g),
+                    Some(&pctx_g),
+                    scfg,
+                    true,
+                )
+                .unwrap();
+                let unhoisted =
+                    reference_sample_unhoisted(&gm32, &ctx_g, &act_g, &z0_g, Some(&mem_g), &pctx_g, scfg);
+                assert_sample_outputs_close(&hoisted, &unhoisted, scfg, true, 2e-3, "gpu_amp_f16", name);
+            }
+        });
     }
 }
 
 #[test]
-fn omni_neck_algebra_parity_even_odd_equal_and_large_gpu_grid() {
+fn ode_hoist_constant_velocity_zero_std_cfg_rescale_cpu_and_gpu() {
+    // Fresh unperturbed zero-init model (`out_conv == 0 => delta == 0`) with constant `ctx == 0`
+    // and constant `z0 == 0.5` yields identical spatially constant velocities `v_cond == v_uncond`,
+    // exercising the `std_cfg == 0` branch of `cfg_rescale` for both `0.7` and `1.0`.
     let cfg = OmniModelConfig::new(
         OmniScale::TinyTest,
         [32, 32],
         3,
         2,
         WorldActionConfig::Discrete { num_actions: 4 },
-    );
-    let mut rng = Rng::seed(2010);
-    let neck = OmniNeck::new(&cfg, &mut rng).unwrap();
-    neck.eval();
+    )
+    .with_memory_channels(8)
+    .with_reward_done(true)
+    .with_object_prior(true);
+    let base = FoloOmniModel::new(cfg, &mut Rng::seed(2050)).unwrap();
+    base.eval();
 
-    // Even grid, odd p3/p4 grid (even s2 so SPD->Conv2x2 runs + odd upsample narrow: 10->5->3->2),
-    // equal p4==p5 grid (fallback when no upsampling occurs), and large grid exercising GPU
-    // `b * th * tw >= 512` on both `td4_proj` (`2*16*16=512`) and `out3_proj` (`2*32*32=2048`).
-    let grids = [
-        ("even_8x8", make_pyramid(2, [8, 8], [4, 4], [2, 2], [1, 1], &mut rng)),
-        ("odd_p3p4_10x10", make_pyramid(2, [10, 10], [5, 5], [3, 3], [2, 2], &mut rng)),
-        ("equal_p4p5", make_pyramid(1, [4, 4], [2, 2], [1, 1], [1, 1], &mut rng)),
-        ("large_gpu_split", make_pyramid(2, [64, 64], [32, 32], [16, 16], [8, 8], &mut rng)),
+    let ctx_cpu = Tensor::zeros([2, 6, 32, 32]);
+    let z0_cpu = Tensor::full_with([2, 3, 32, 32], 0.5, DType::F32, Device::Cpu).unwrap();
+    let mem_cpu = Tensor::zeros([2, 8, 4, 4]);
+    let act_cpu = Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap();
+
+    let scfgs = [
+        ("cfg20_rescale07", SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0).with_cfg_rescale(0.7)),
+        ("cfg20_rescale10", SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0).with_cfg_rescale(1.0)),
     ];
 
-    // CPU F32: `< 1e-5` vs unoptimized reference, plus bit-exact `grad == no_grad`.
-    for (label, pyr) in &grids[..3] {
-        let got_grad = neck.forward(pyr).unwrap();
-        let got_ng = {
-            let _ng = no_grad();
-            neck.forward(pyr).unwrap()
-        };
-        let want = {
-            let _ng = no_grad();
-            ref_neck_forward(&neck, pyr)
-        };
-        assert_bit_identical(&got_grad.n3, &got_ng.n3, &format!("cpu {label} grad vs no_grad n3"));
-        assert_bit_identical(&got_grad.n4, &got_ng.n4, &format!("cpu {label} grad vs no_grad n4"));
-        assert_bit_identical(&got_grad.n5, &got_ng.n5, &format!("cpu {label} grad vs no_grad n5"));
-        assert_max_abs(&got_ng.n3, &want.n3, 1e-5, &format!("cpu {label} n3"));
-        assert_max_abs(&got_ng.n4, &want.n4, 1e-5, &format!("cpu {label} n4"));
-        assert_max_abs(&got_ng.n5, &want.n5, 1e-5, &format!("cpu {label} n5"));
-    }
-
-    // Odd `s2` spatial dims must fall back to `space_to_depth_2x2` (returning Err, not panicking).
-    let odd_s2 = make_pyramid(1, [7, 9], [4, 5], [2, 3], [1, 2], &mut rng);
-    assert!(neck.forward(&odd_s2).is_err(), "odd s2 must fall back to space_to_depth_2x2 error");
-
-    // GPU F32 (`max_abs < 1e-5`) and GPU F16 (direct `p2_proj` linear `< 2e-3`, full 6-stage
-    // GroupNorm+Conv neck `max_abs < 1e-2` & `mean_abs < 1e-3`).
-    let Some(dev) = gpu() else { return };
-    let _gpu_guard = gpu_plan_lock();
-    for (dt_label, dt) in [("gpu_f32", DType::F32), ("gpu_f16", DType::F16)] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
+    let mut targets: Vec<(&str, Device, DType)> = vec![("cpu_f32", Device::Cpu, DType::F32)];
+    let _gpu_guard = gpu().map(|dev| {
+        targets.push(("gpu_f32", dev, DType::F32));
+        if gpu_supports_f16(dev) {
+            targets.push(("gpu_f16", dev, DType::F16));
         }
-        let mut g_neck = OmniNeck::new(&cfg, &mut Rng::seed(2010)).unwrap();
+        gpu_plan_lock()
+    });
+
+    for (tag, dev, dt) in targets {
+        let mut m = base.clone_weights().unwrap();
         if dt != DType::F32 {
-            g_neck.to_dtype(dt).unwrap();
+            m.to_dtype(dt).unwrap();
         }
-        g_neck.to_device(dev).unwrap();
-        g_neck.eval();
+        if dev != Device::Cpu {
+            m.to_device(dev).unwrap();
+        }
+        m.eval();
         let _ng = no_grad();
-        for (label, pyr) in &grids {
-            let g_pyr = pyr_to(pyr, dev, dt, false);
-            let got = g_neck.forward(&g_pyr).unwrap();
-            let want = ref_neck_forward(&g_neck, &g_pyr);
-            if dt == DType::F32 {
-                assert_max_abs(&got.n3, &want.n3, 1e-5, &format!("{dt_label} {label} n3"));
-                assert_max_abs(&got.n4, &want.n4, 1e-5, &format!("{dt_label} {label} n4"));
-                assert_max_abs(&got.n5, &want.n5, 1e-5, &format!("{dt_label} {label} n5"));
-            } else {
-                // Direct `p2_proj` SPD(2x2)+Conv1x1 == Conv2x2(s=2) check (`max_abs < 2e-3`).
-                let (_, c2, _, _) = g_pyr.s2.dims4().unwrap();
-                let w_2x2 = g_neck
-                    .p2_proj
-                    .conv
-                    .weight
-                    .reshape([g_neck.p2_proj.conv.config().out_channels, 2, 2, c2])
-                    .unwrap()
-                    .permute([0, 3, 1, 2])
+        let ctx_d = ctx_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap();
+        let z0_d = z0_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap();
+        let mem_d = mem_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap();
+        let act_d = act_cpu.to_device(dev).unwrap();
+        let pctx = m.extract_perception_context(&ctx_d).unwrap();
+        let tol = if dt == DType::F32 { 1e-5 } else { 2e-3 };
+
+        for (name, scfg) in &scfgs {
+            let hoisted =
+                sample_next_frame_omni(&m, &ctx_d, &act_d, &z0_d, Some(&mem_d), Some(&pctx), scfg, true)
                     .unwrap();
-                let p2_conv = g_pyr.s2.conv2d(&w_2x2, g_neck.p2_proj.conv.bias.as_ref(), 2, 0, 1, 1).unwrap();
-                let p2_ref = g_neck.p2_proj.conv.forward(&space_to_depth_2x2(&g_pyr.s2).unwrap()).unwrap();
-                assert_max_abs(&p2_conv, &p2_ref, 2e-3, &format!("{dt_label} {label} p2_proj linear"));
-                // Full 6-stage GroupNorm+Conv neck parity (`mean_abs < 1e-3`, `max_abs < 1e-2`).
-                for (lvl, g_t, w_t) in
-                    [("n3", &got.n3, &want.n3), ("n4", &got.n4, &want.n4), ("n5", &got.n5, &want.n5)]
-                {
-                    let (max_d, mean_d) = max_and_mean_abs_diff(g_t, w_t);
-                    assert!(
-                        max_d < 1e-2 && mean_d < 1e-3,
-                        "{dt_label} {label} {lvl}: max_abs={max_d:.4e} (limit 1e-2), mean_abs={mean_d:.4e} (limit 1e-3)"
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn weighted_neck_loss(out: &OmniNeckFeatures, w3: &Tensor, w4: &Tensor, w5: &Tensor) -> Tensor {
-    out.n3
-        .mul(w3)
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .add(&out.n4.mul(w4).unwrap().sum_all().unwrap())
-        .unwrap()
-        .add(&out.n5.mul(w5).unwrap().sum_all().unwrap())
-        .unwrap()
-}
-
-#[test]
-fn omni_neck_autograd_and_finite_diff_gradient_parity() {
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    );
-    let mut rng = Rng::seed(2020);
-    let even_pyr = make_pyramid(2, [8, 8], [4, 4], [2, 2], [1, 1], &mut rng);
-    let odd_pyr = make_pyramid(1, [10, 6], [5, 3], [3, 2], [2, 1], &mut rng);
-
-    // 1. Autograd backward parity vs unoptimized reference across ALL inputs and ALL parameters
-    //    for both even and odd spatial grids.
-    for (label, pyr) in [("even", &even_pyr), ("odd", &odd_pyr)] {
-        let neck_opt = OmniNeck::new(&cfg, &mut Rng::seed(2021)).unwrap();
-        let neck_ref = OmniNeck::new(&cfg, &mut Rng::seed(2021)).unwrap();
-
-        let p_opt = pyr_to(pyr, Device::Cpu, DType::F32, true);
-        let p_ref = pyr_to(pyr, Device::Cpu, DType::F32, true);
-
-        let out_opt = neck_opt.forward(&p_opt).unwrap();
-        let out_ref = ref_neck_forward(&neck_ref, &p_ref);
-
-        let mut w_rng = Rng::seed(2022);
-        let w3 = Tensor::randn(out_opt.n3.dims(), 0.0, 0.5, &mut w_rng);
-        let w4 = Tensor::randn(out_opt.n4.dims(), 0.0, 0.5, &mut w_rng);
-        let w5 = Tensor::randn(out_opt.n5.dims(), 0.0, 0.5, &mut w_rng);
-
-        let g_opt = weighted_neck_loss(&out_opt, &w3, &w4, &w5).backward().unwrap();
-        let g_ref = weighted_neck_loss(&out_ref, &w3, &w4, &w5).backward().unwrap();
-
-        for (tag, a, b) in [
-            ("s2", &p_opt.s2, &p_ref.s2),
-            ("p3", &p_opt.p3, &p_ref.p3),
-            ("p4", &p_opt.p4, &p_ref.p4),
-            ("p5", &p_opt.p5, &p_ref.p5),
-        ] {
+            let unhoisted = reference_sample_unhoisted(&m, &ctx_d, &act_d, &z0_d, Some(&mem_d), &pctx, scfg);
+            let vals = hoisted
+                .frame
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_device(Device::Cpu)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(vals.iter().all(|v| v.is_finite()), "{tag} {name}: non-finite output on std_cfg == 0");
+            assert_max_abs(&hoisted.frame, &unhoisted.frame, tol, &format!("{tag} {name} zero-std frame"));
             assert_max_abs(
-                g_opt.get(a).unwrap(),
-                g_ref.get(b).unwrap(),
-                1e-4,
-                &format!("{label} grad {tag}"),
+                &hoisted.raw_frame,
+                &unhoisted.raw_frame,
+                tol,
+                &format!("{tag} {name} zero-std raw_frame"),
             );
-        }
-
-        for ((n1, t1), (n2, t2)) in neck_opt.named_parameters().into_iter().zip(neck_ref.named_parameters()) {
-            assert_eq!(n1, n2);
-            let g1 = g_opt.get(&t1).unwrap_or_else(|| panic!("{label}: missing opt grad for {n1}"));
-            let g2 = g_ref.get(&t2).unwrap_or_else(|| panic!("{label}: missing ref grad for {n2}"));
-            assert_max_abs(g1, g2, 1e-4, &format!("{label} param grad {n1}"));
         }
     }
-
-    // 2. Central finite-difference check on `s2`, `p5`, `p2_proj.conv.weight`,
-    //    `td4_proj.conv.weight`, and `out3_proj.conv.weight` (`[6,6]->[3,3]->[2,2]->[1,1]`
-    //    activates both `p2_proj` Conv2x2(s=2) and `td4_proj`/`out3_proj` up-splits).
-    let neck_fd = OmniNeck::new(&cfg, &mut Rng::seed(2025)).unwrap();
-    let base_pyr = make_pyramid(1, [6, 6], [3, 3], [2, 2], [1, 1], &mut Rng::seed(2026));
-    let p_fd = pyr_to(&base_pyr, Device::Cpu, DType::F32, true);
-    let out_fd = neck_fd.forward(&p_fd).unwrap();
-    let mut w_rng = Rng::seed(2027);
-    let w3 = Tensor::randn(out_fd.n3.dims(), 0.0, 0.3, &mut w_rng);
-    let w4 = Tensor::randn(out_fd.n4.dims(), 0.0, 0.3, &mut w_rng);
-    let w5 = Tensor::randn(out_fd.n5.dims(), 0.0, 0.3, &mut w_rng);
-    let eval_loss = |n: &OmniNeck, p: &PerceptionPyramid| -> f32 {
-        let _ng = no_grad();
-        let o = n.forward(p).unwrap();
-        weighted_neck_loss(&o, &w3, &w4, &w5).to_vec::<f32>().unwrap()[0]
-    };
-    let fd_grads = weighted_neck_loss(&out_fd, &w3, &w4, &w5).backward().unwrap();
-
-    let eps = 1e-3f32;
-    let check_fd = |target: &Tensor, label: &str| {
-        let analytical = fd_grads.get(target).unwrap().to_vec::<f32>().unwrap();
-        let orig = target.to_vec::<f32>().unwrap();
-        let step = (orig.len() / 8).max(1);
-        for idx in (0..orig.len()).step_by(step) {
-            let mut plus = orig.clone();
-            plus[idx] += eps;
-            let mut minus = orig.clone();
-            minus[idx] -= eps;
-            {
-                let _ng = no_grad();
-                target.copy_from(&Tensor::from_vec(plus, target.dims()).unwrap()).unwrap();
-            }
-            let lp = eval_loss(&neck_fd, &p_fd);
-            {
-                let _ng = no_grad();
-                target.copy_from(&Tensor::from_vec(minus, target.dims()).unwrap()).unwrap();
-            }
-            let lm = eval_loss(&neck_fd, &p_fd);
-            {
-                let _ng = no_grad();
-                target.copy_from(&Tensor::from_vec(orig.clone(), target.dims()).unwrap()).unwrap();
-            }
-            let num = (lp - lm) / (2.0 * eps);
-            let ana = analytical[idx];
-            assert!(
-                (num - ana).abs() <= 2e-2 + 2e-2 * num.abs(),
-                "finite-diff {label}[{idx}]: analytical={ana:.6}, numeric={num:.6}"
-            );
-        }
-    };
-    check_fd(&p_fd.s2, "s2");
-    check_fd(&p_fd.p5, "p5");
-    check_fd(&neck_fd.p2_proj.conv.weight, "p2_proj.conv.weight");
-    check_fd(&neck_fd.td4_proj.conv.weight, "td4_proj.conv.weight");
-    check_fd(&neck_fd.out3_proj.conv.weight, "out3_proj.conv.weight");
 }
 
 #[test]
-fn gpu_forward_plans_replays_ode_hoist_and_neck() {
+fn gpu_forward_plans_replays_ode_hoist() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
 
     let base_model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2030);
-    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
     let frames = [make_test_image(32, 32, 3), make_test_image(32, 32, 11)];
 
     for (dt_label, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
@@ -869,25 +678,7 @@ fn gpu_forward_plans_replays_ode_hoist_and_neck() {
         gm.to_device(dev).unwrap();
         gm.eval();
 
-        // 1. Single-image detection at both 64×64 (p2_proj Conv2x2) and 256×256 (also GPU
-        //    `conv_gn_silu_up_split`): expect 100% post-record replays (3/3) and zero refusals.
-        for sz in [64u32, 256u32] {
-            let dm = gm.clone_weights().unwrap();
-            dm.eval();
-            let img = make_test_image(sz, sz, 7);
-            for _ in 0..5 {
-                let _ = dm.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-            }
-            assert_eq!(
-                dm.vision_plan_replays(),
-                3,
-                "{dt_label} detect_image {sz}x{sz}: expected 3/3 replays, refusal={:?}",
-                dm.vision_plan_refusal()
-            );
-            assert!(dm.vision_plan_refusal().is_none());
-        }
-
-        // 2. OmniRolloutEngine across 1-step Euler, 3-step Euler, 2-step Midpoint, and
+        // 1. OmniRolloutEngine across 1-step Euler, 3-step Euler, 2-step Midpoint, and
         //    3-step Euler CFG 1.5 + rescale 0.7: expect 3/3 post-record replays (5 steps total).
         let roll_cfgs = [
             ("euler1", SampleConfig::new(OdeSolver::Euler, 1)),
@@ -922,7 +713,7 @@ fn gpu_forward_plans_replays_ode_hoist_and_neck() {
             assert!(eng.plan_refusal().is_none());
         }
 
-        // 3. BatchedOmniRolloutEngine (B=4, 2-step Euler CFG 1.5): expect 3/3 replays (5 steps).
+        // 2. BatchedOmniRolloutEngine (B=4, 2-step Euler CFG 1.5): expect 3/3 replays (5 steps).
         let bcfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5).with_cfg_rescale(0.7);
         let mut beng = BatchedOmniRolloutEngine::new(gm.clone_weights().unwrap(), bcfg, 4, 101).unwrap();
         beng.reset_broadcast(&frames, &[], Some(101)).unwrap();

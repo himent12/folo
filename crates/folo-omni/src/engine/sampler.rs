@@ -865,9 +865,13 @@ fn make_cfg_action_pair(
 
 #[cfg(test)]
 mod tests {
+    use folo_core::{DType, Device, Tensor};
     use folo_world::{OdeSolver, SampleConfig, TimeSchedule};
 
-    use super::{EvalStage, FUTURE_PYRAMID_MAX_T, FUTURE_PYRAMID_T_EPS, select_future_pyramid_eval};
+    use super::{
+        CfgRescaleConsts, EvalStage, FUTURE_PYRAMID_MAX_T, FUTURE_PYRAMID_T_EPS, apply_cfg_guidance,
+        select_future_pyramid_eval,
+    };
 
     #[test]
     fn select_future_pyramid_eval_aligns_with_low_t_regime() {
@@ -915,6 +919,49 @@ mod tests {
                 "chosen t={got_t} exceeded cap for {cfg:?}"
             );
             assert!((got_t - want_t).abs() < 1e-5, "t={got_t} != want {want_t} for {cfg:?}");
+        }
+    }
+
+    #[test]
+    fn apply_cfg_guidance_handles_zero_std_and_rescale_one() {
+        // Row 0: constant cond=2.0, uncond=1.0 => guided=3.0, std_cfg=0 (must preserve 3.0 cleanly).
+        // Row 1: varying cond=[1,3,1,3], uncond=[0,0,0,0] => guided=[2,6,2,6], factor=0.5.
+        let v_cpu = Tensor::from_slice(
+            &[
+                2.0f32, 2.0, 2.0, 2.0, // cond row 0 (const)
+                1.0, 3.0, 1.0, 3.0, // cond row 1 (varying)
+                1.0, 1.0, 1.0, 1.0, // uncond row 0 (const)
+                0.0, 0.0, 0.0, 0.0, // uncond row 1
+            ],
+            [4, 1, 2, 2],
+        )
+        .unwrap();
+        let mut devs = vec![Device::Cpu];
+        if let Ok(ctx) = folo_gpu::GpuContext::shared()
+            && (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+            && let Ok(gdev) = folo_gpu::init()
+        {
+            devs.push(gdev);
+        }
+        for dev in devs {
+            let v = v_cpu.to_device(dev).unwrap();
+            let consts = CfgRescaleConsts {
+                eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, dev).unwrap(),
+                one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, dev).unwrap(),
+            };
+            for (rescale, want_row1) in [(0.7f32, [1.3f32, 3.9, 1.3, 3.9]), (1.0f32, [1.0, 3.0, 1.0, 3.0])] {
+                let got = apply_cfg_guidance(&v, 2, DType::F32, 2.0, rescale, Some(&consts))
+                    .unwrap()
+                    .to_device(Device::Cpu)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap();
+                assert!(got.iter().all(|x| x.is_finite()), "dev={dev:?} rescale={rescale}: non-finite");
+                let want = [3.0f32, 3.0, 3.0, 3.0, want_row1[0], want_row1[1], want_row1[2], want_row1[3]];
+                for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                    assert!((a - b).abs() < 1e-5, "dev={dev:?} rescale={rescale}[{i}]: got {a}, want {b}");
+                }
+            }
         }
     }
 }
