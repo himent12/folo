@@ -10,6 +10,7 @@ mod ops;
 mod plan;
 mod sites;
 mod storage;
+mod vision;
 pub use storage::poison_uninit;
 
 use std::cell::RefCell;

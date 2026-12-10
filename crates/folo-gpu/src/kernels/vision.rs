@@ -23,7 +23,7 @@ static LETTERBOX: KernelDef = KernelDef {
 };
 static DETECT: KernelDef = KernelDef {
     name: "detect",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
+    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
     source: Source::Generated(|spec| {
         let extra = format!("const R_CAP: u32 = {}u;\n", spec.get_u32("R", 0).max(1));
         format!("{}{}", common_prelude(&extra), include_str!("../shaders/detect.wgsl"))
@@ -324,15 +324,58 @@ pub fn detect_candidates(
     conf: f32,
     dtype: DType,
 ) -> Result<()> {
+    detect_candidates_with_iou(
+        ctx, box_raw, cls_raw, None, anchors, out, batch, anchors_n, nc, rm, conf, 0.0, dtype,
+    )
+}
+
+/// Decode `box_raw [B, 4·rm, A]`, `cls_raw [B, nc, A]`, optional `iou_raw [B, 1, A]`, and `anchors [3, A]`
+/// into `out [B, 1 + 7·A]`, fusing `iou_raw` with exponent `iou_alpha` in `0..=1` when `iou_raw.is_some()
+/// && iou_alpha > 0.0`. Clears `out` first.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_candidates_with_iou(
+    ctx: &GpuContext,
+    box_raw: &wgpu::Buffer,
+    cls_raw: &wgpu::Buffer,
+    iou_raw: Option<&wgpu::Buffer>,
+    anchors: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    batch: usize,
+    anchors_n: usize,
+    nc: usize,
+    rm: usize,
+    conf: f32,
+    iou_alpha: f32,
+    dtype: DType,
+) -> Result<()> {
     check_dtype(ctx, dtype, "detect_candidates")?;
+    if ctx.caps().max_storage_buffers < 5 {
+        return Err(GpuError::Limit("detect_candidates requires at least 5 storage buffers".into()));
+    }
     if anchors_n == 0 || nc == 0 || rm == 0 {
         return Err(shape_err("detect_candidates: empty head"));
     }
+    if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
+        return Err(shape_err(format!("detect_candidates: iou_alpha must be in 0..=1, got {iou_alpha}")));
+    }
     let ba = batch.checked_mul(anchors_n).ok_or_else(|| shape_err("detect_candidates: too many anchors"))?;
-    let words = batch * (1 + RECORD_WORDS * anchors_n);
-    check_buf(box_raw, ba * 4 * rm, dtype, "detect box_raw")?;
-    check_buf(cls_raw, ba * nc, dtype, "detect cls_raw")?;
-    check_buf(anchors, 3 * anchors_n, DType::F32, "detect anchors")?;
+    let words = batch
+        .checked_mul(
+            1usize
+                .checked_add(
+                    RECORD_WORDS
+                        .checked_mul(anchors_n)
+                        .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?,
+                )
+                .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?,
+        )
+        .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?;
+    check_buf(box_raw, prod(&[ba, 4, rm])?, dtype, "detect box_raw")?;
+    check_buf(cls_raw, prod(&[ba, nc])?, dtype, "detect cls_raw")?;
+    if let Some(iou) = iou_raw {
+        check_buf(iou, ba, dtype, "detect iou_raw")?;
+    }
+    check_buf(anchors, prod(&[3, anchors_n])?, DType::F32, "detect anchors")?;
     check_buf(out, words, DType::F32, "detect output")?;
     if (words as u64).max((ba * nc.max(4 * rm)) as u64) > u32::MAX as u64 {
         return Err(GpuError::Limit("detect_candidates: head too large".into()));
@@ -341,10 +384,19 @@ pub fn detect_candidates(
         return Ok(());
     }
     ctx.clear(out, 4 * words as u64);
+    let has_iou = iou_raw.is_some() && iou_alpha > 0.0;
+    let iou_buf = iou_raw.unwrap_or(cls_raw);
     let r_spec = if rm <= MAX_REG_MAX { rm as u32 } else { 0 };
     let k = ctx.kernel(&DETECT, Spec::new().f16(dtype == DType::F16).u32("R", r_spec))?;
-    let p = Params::new().uz(ba)?.uz(anchors_n)?.uz(nc)?.uz(rm)?.f(conf);
-    ctx.dispatch(&k, &[box_raw, cls_raw, anchors, out], &p, ctx.grid_1d(ba as u64, 256)?)
+    let p = Params::new()
+        .uz(ba)?
+        .uz(anchors_n)?
+        .uz(nc)?
+        .uz(rm)?
+        .f(conf)
+        .f(if has_iou { iou_alpha } else { 0.0 })
+        .u(u32::from(has_iou));
+    ctx.dispatch(&k, &[box_raw, cls_raw, anchors, out, iou_buf], &p, ctx.grid_1d(ba as u64, 256)?)
 }
 
 fn check_u8_io(

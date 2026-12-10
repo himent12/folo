@@ -226,7 +226,7 @@ pub struct LetterboxImage {
     pub taps: usize,
 }
 
-/// Settings of [`super::Backend::detect_candidates`].
+/// Settings of [`super::Backend::detect_candidates`] and [`super::Backend::detect_candidates_with_iou`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectDecode {
     /// DFL bins per box side.
@@ -237,7 +237,8 @@ pub struct DetectDecode {
     pub conf: f32,
 }
 
-/// Words per record of [`super::Backend::detect_candidates`]: anchor, class, score, x1, y1, x2, y2.
+/// Words per record of [`super::Backend::detect_candidates`] / [`super::Backend::detect_candidates_with_iou`]:
+/// anchor, class, score, x1, y1, x2, y2.
 pub const DETECT_RECORD_WORDS: usize = 7;
 
 /// Per-element `f32` update applied by [`super::Backend::optimizer_step`].

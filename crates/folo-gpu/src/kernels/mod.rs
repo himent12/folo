@@ -57,6 +57,7 @@ pub mod layout;
 pub mod muon;
 pub mod norm;
 pub mod optim;
+pub mod peak_suppress;
 pub mod pool_grad;
 pub mod pooling;
 pub mod reduce;
@@ -107,6 +108,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         muon::DEFS,
         norm::DEFS,
         optim::DEFS,
+        peak_suppress::DEFS,
         pool_grad::DEFS,
         pooling::DEFS,
         reduce::DEFS,

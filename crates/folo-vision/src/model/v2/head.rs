@@ -246,20 +246,13 @@ impl PeakSuppress {
 
     /// Apply content-adaptive peak-preserving suppression to `logits [B, nc, H, W]` using `feat [B, c_cls, H, W]`.
     pub fn apply(&self, logits: &Tensor, feat: &Tensor) -> Result<Tensor> {
-        let g = self.gate.forward(feat)?.sigmoid()?;
+        let gate_logit = self.gate.forward(feat)?;
         let under_autocast = folo_core::autocast_dtype().is_some();
-        let upcast = under_autocast || self.alpha_raw.dtype() != logits.dtype();
-        let target_dt = if upcast { folo_core::DType::F32 } else { logits.dtype() };
-        let cast = |t: &Tensor| -> Result<Tensor> {
-            Ok(if t.dtype() == target_dt { t.clone() } else { t.to_dtype(target_dt)? })
-        };
-        let (z, g) = (cast(logits)?, cast(&g)?);
-        let alpha = cast(&self.alpha_raw)?.softplus()?.reshape([1, self.num_classes, 1, 1])?;
-        let out = z.sub(&z.max_pool2d(3, 1, 1)?.sub(&z)?.mul(&g)?.mul(&alpha)?)?;
-        if upcast && (!under_autocast || !is_grad_enabled()) && logits.dtype() != folo_core::DType::F32 {
-            Ok(out.to_dtype(logits.dtype())?)
+        if under_autocast && is_grad_enabled() && logits.dtype() != folo_core::DType::F32 {
+            let z = logits.to_dtype(folo_core::DType::F32)?;
+            Ok(z.peak_suppress(&self.alpha_raw, &gate_logit)?)
         } else {
-            Ok(out)
+            Ok(logits.peak_suppress(&self.alpha_raw, &gate_logit)?)
         }
     }
 }
