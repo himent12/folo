@@ -34,7 +34,7 @@ use crate::sim::Poe2BossArenaEnv;
 use crate::{
     CLASS_NAMES, CONTEXT_LEN, NUM_CLASSES, finite_f64, has_flag, init_device, load_omni_model_on_device,
     parse_arg, parse_arg_str, poe2_objectives, precision_label, rl_mode_label, serialize_finite_json_pretty,
-    validate_known_flags, work_dir_from_args,
+    validate_known_flags, validate_subdir_name, work_dir_from_args,
 };
 
 const SIM_EVAL_VALUE_FLAGS: &[&str] = &[
@@ -356,7 +356,10 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     validate_sim_eval_flags(args)?;
 
     let root = work_dir_from_args(args)?;
-    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out_sim".to_string());
+    let out_subdir = validate_subdir_name(
+        "--out-subdir",
+        &parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out_sim".to_string()),
+    )?;
     let out_dir = root.join(&out_subdir);
     let episodes: usize = parse_arg(args, "--episodes", 12)?;
     let max_steps: u32 = parse_arg(args, "--max-steps", 36)?;
@@ -386,7 +389,7 @@ pub fn run_sim_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let precision = precision_label(using_f16, tensor_cores, device);
+    let precision = precision_label(using_f16, device);
     let rl_mode = rl_mode_label(ac_opt.as_ref(), None);
 
     println!(

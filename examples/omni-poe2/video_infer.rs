@@ -24,7 +24,8 @@ use crate::{
     ACTION_NAMES, CLASS_NAMES, CONTEXT_LEN, CriticPath, NUM_ACTIONS, argmax_finite,
     eval_batched_critic_values, finite_f32, finite_f64, has_flag, init_device, load_omni_model_on_device,
     parse_arg_str, precision_label, prior_mode_label, resolve_critic_path, rl_mode_label,
-    serialize_finite_json_pretty, tactical_threat_risk, validate_known_flags, work_dir_from_args,
+    serialize_finite_json_pretty, tactical_threat_risk, validate_known_flags, validate_subdir_name,
+    work_dir_from_args,
 };
 
 const VIDEO_INFER_VALUE_FLAGS: &[&str] =
@@ -354,9 +355,15 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let t0 = Instant::now();
     validate_video_infer_flags(args)?;
     let root = work_dir_from_args(args)?;
-    let out_subdir = parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string());
+    let out_subdir = validate_subdir_name(
+        "--out-subdir",
+        &parse_arg_str(args, "--out-subdir")?.unwrap_or_else(|| "out".to_string()),
+    )?;
     let out_dir = root.join(&out_subdir);
-    let demo_subdir = parse_arg_str(args, "--demo-subdir")?.unwrap_or_else(|| "video_demo".to_string());
+    let demo_subdir = validate_subdir_name(
+        "--demo-subdir",
+        &parse_arg_str(args, "--demo-subdir")?.unwrap_or_else(|| "video_demo".to_string()),
+    )?;
     let (demo_out_dir, manifest_path, model_192_dir, imag_dir) = resolve_demo_io_paths(&root, &demo_subdir);
     let tensor_cores = has_flag(args, "--tensor-cores");
     let want_f16 = has_flag(args, "--f16");
@@ -365,7 +372,10 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         if full_encode_prior { BatchedPriorMode::FullEncode } else { BatchedPriorMode::FuturePyramidReuse };
 
     let critic_path = resolve_critic_path(args, &out_dir)?;
-    let manifest: ClipsManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
+    let manifest: ClipsManifest = serde_json::from_str(&manifest_raw)
+        .map_err(|e| format!("failed to parse `{}`: {e}", manifest_path.display()))?;
     validate_clips_manifest(&manifest)?;
 
     let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
@@ -387,7 +397,7 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         CriticPath::ValueHead(p) => (None, Some(WorldValueHead::load_folo(&p, device)?)),
         CriticPath::None => (None, None),
     };
-    let precision = precision_label(using_f16, tensor_cores, device);
+    let precision = precision_label(using_f16, device);
     let rl_mode = rl_mode_label(ac_opt.as_ref(), vh_opt.as_ref());
     let prior_mode_str = prior_mode_label(prior_mode);
 
@@ -495,9 +505,7 @@ pub fn run_video_infer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     mean_risk[a] += dets_threat(&dets_all[a], wf, hf, hp_pct) / 4.0;
                 }
                 disc *= 0.95;
-                if let Some(ref prev_fp) = last_future {
-                    prev_future_f3 = Some(prev_fp.f3.clone());
-                }
+                prev_future_f3 = last_future.as_ref().map(|fp| fp.f3.clone());
                 last_future = bstep.future_pyramid.clone();
                 if step == 2 {
                     h2_imgs = bstep.frame_images()?;

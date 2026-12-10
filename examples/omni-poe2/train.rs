@@ -28,8 +28,9 @@ use folo_world::{
 };
 
 use crate::{
-    CLASS_NAMES, CONTEXT_LEN, NUM_CLASSES, action_space, format_vram_stats, has_flag, init_device, parse_arg,
-    parse_arg_str, poe2_objectives, validate_known_flags, work_dir_from_args,
+    CLASS_NAMES, CONTEXT_LEN, NUM_CLASSES, action_space, format_vram_stats, gpu_tensor_cores_active,
+    has_flag, init_device, parse_arg, parse_arg_str, poe2_objectives, validate_known_flags,
+    validate_subdir_name, work_dir_from_args,
 };
 
 const TRAIN_VALUE_FLAGS: &[&str] = &[
@@ -93,6 +94,36 @@ where
 
 pub(crate) fn validate_train_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     validate_known_flags(args, TRAIN_VALUE_FLAGS, TRAIN_BOOL_FLAGS)
+}
+
+/// Upfront validation of Stage 2B RL CLI arguments before Stage 2A world-model training begins.
+pub(crate) fn validate_rl_train_args(
+    rl_iters: usize,
+    rl_batch: usize,
+    rl_horizon: usize,
+    rl_hidden: usize,
+    legacy_rl: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if rl_iters == 0 {
+        return Ok(());
+    }
+    if rl_batch == 0 {
+        return Err("--rl-batch must be >= 1 when --rl-iters > 0".into());
+    }
+    if rl_horizon == 0 {
+        return Err("--rl-horizon must be >= 1 when --rl-iters > 0".into());
+    }
+    if !legacy_rl {
+        if !rl_hidden.is_multiple_of(8) || rl_hidden < 16 {
+            return Err(format!(
+                "--rl-hidden must be >= 16 and divisible by 8 for SOTA SimNorm(8) RL (got {rl_hidden}); pass --legacy-rl to disable SimNorm"
+            )
+            .into());
+        }
+    } else if rl_hidden == 0 {
+        return Err("--rl-hidden must be >= 1 when --rl-iters > 0".into());
+    }
+    Ok(())
 }
 
 /// Build the PoE2 Stage 2A `OmniObjectiveConfig` and `adaptive_task_balance` flag from CLI args:
@@ -233,21 +264,14 @@ pub(crate) fn build_poe2_rl_configs_from_args(
     Ok((ac_cfg, rl_cfg))
 }
 
-/// Load an existing `out_dir/omni_poe2.folo` checkpoint for `--skip-world` Stage 2B/2C retraining.
-pub(crate) fn load_skip_world_model(
+/// Validate that a `--skip-world` checkpoint's [`OmniModelConfig`] matches the PoE2 dataset & schema.
+pub(crate) fn validate_skip_world_config(
     model_path: &Path,
+    mcfg: &OmniModelConfig,
     expected_res: [u32; 2],
-    device: Device,
-) -> Result<FoloOmniModel, Box<dyn std::error::Error>> {
-    if !model_path.is_file() {
-        return Err(format!(
-            "--skip-world requires an existing world model checkpoint at `{}`",
-            model_path.display()
-        )
-        .into());
-    }
-    let (mut model, _) = load_omni_weights(model_path)?;
-    let [mw, mh] = model.config().image_size;
+    expected_action: &WorldActionConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let [mw, mh] = mcfg.image_size;
     if [mw, mh] != [expected_res[0] as usize, expected_res[1] as usize] {
         return Err(format!(
             "--skip-world checkpoint `{}` has image_size {}x{}, which does not match dataset resolution {}x{}",
@@ -259,6 +283,73 @@ pub(crate) fn load_skip_world_model(
         )
         .into());
     }
+    if &mcfg.action != expected_action {
+        return Err(format!(
+            "--skip-world checkpoint `{}` has action {:?}, expected {:?}",
+            model_path.display(),
+            mcfg.action,
+            expected_action
+        )
+        .into());
+    }
+    if mcfg.context_len != CONTEXT_LEN {
+        return Err(format!(
+            "--skip-world checkpoint `{}` has context_len {}, expected {CONTEXT_LEN}",
+            model_path.display(),
+            mcfg.context_len
+        )
+        .into());
+    }
+    if mcfg.num_classes != NUM_CLASSES {
+        return Err(format!(
+            "--skip-world checkpoint `{}` has num_classes {}, expected {NUM_CLASSES}",
+            model_path.display(),
+            mcfg.num_classes
+        )
+        .into());
+    }
+    let expected_classes: Vec<&str> = CLASS_NAMES.to_vec();
+    let actual_classes: Vec<&str> = mcfg.class_names.iter().map(String::as_str).collect();
+    if actual_classes != expected_classes {
+        return Err(format!(
+            "--skip-world checkpoint `{}` has class_names {actual_classes:?}, expected {expected_classes:?}",
+            model_path.display()
+        )
+        .into());
+    }
+    if !mcfg.predict_reward_done {
+        return Err(format!(
+            "--skip-world checkpoint `{}` has predict_reward_done=false (PoE2 RL requires reward/done head)",
+            model_path.display()
+        )
+        .into());
+    }
+    if mcfg.latent_space {
+        return Err(format!(
+            "--skip-world checkpoint `{}` has latent_space=true (PoE2 expects a pixel-space model)",
+            model_path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Load an existing `out_dir/omni_poe2.folo` checkpoint for `--skip-world` Stage 2B/2C retraining.
+pub(crate) fn load_skip_world_model(
+    model_path: &Path,
+    expected_res: [u32; 2],
+    expected_action: &WorldActionConfig,
+    device: Device,
+) -> Result<FoloOmniModel, Box<dyn std::error::Error>> {
+    if !model_path.is_file() {
+        return Err(format!(
+            "--skip-world requires an existing world model checkpoint at `{}`",
+            model_path.display()
+        )
+        .into());
+    }
+    let (mut model, _) = load_omni_weights(model_path)?;
+    validate_skip_world_config(model_path, model.config(), expected_res, expected_action)?;
     if !device.is_cpu() {
         model.to_device(device)?;
     }
@@ -277,12 +368,19 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let legacy_objective = has_flag(args, "--legacy-objective");
     let legacy_rl = has_flag(args, "--legacy-rl");
 
-    let dataset_subdir = parse_arg_str(args, "--dataset-subdir")?
-        .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() });
+    let dataset_subdir = validate_subdir_name(
+        "--dataset-subdir",
+        &parse_arg_str(args, "--dataset-subdir")?
+            .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() }),
+    )?;
     let ds_root = root.join(&dataset_subdir);
-    let out_subdir = parse_arg_str(args, "--out-subdir")?
-        .unwrap_or_else(|| if from_sim { "out_sim".to_string() } else { "out".to_string() });
+    let out_subdir = validate_subdir_name(
+        "--out-subdir",
+        &parse_arg_str(args, "--out-subdir")?
+            .unwrap_or_else(|| if from_sim { "out_sim".to_string() } else { "out".to_string() }),
+    )?;
     let out_dir = root.join(&out_subdir);
+    let model_path = out_dir.join("omni_poe2.folo");
 
     let epochs: u32 = parse_arg(args, "--epochs", 16)?;
     let batch_size: usize = parse_arg(args, "--batch", 16)?;
@@ -304,8 +402,16 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let rl_hidden: usize = parse_arg(args, "--rl-hidden", 192)?;
     let vh_epochs: usize = parse_arg(args, "--vh-epochs", 25)?;
 
-    // Validate objective and optional RL LR overrides before initializing GPU.
+    let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
+    if device_str != "gpu" && device_str != "cpu" {
+        return Err(format!("invalid --device `{device_str}` (expected `gpu` or `cpu`)").into());
+    }
+    let rl_batch: usize = parse_arg(args, "--rl-batch", if device_str == "cpu" { 8 } else { 16 })?;
+    let loader_workers: usize = parse_arg(args, "--workers", if device_str == "cpu" { 0 } else { 4 })?;
+
+    // Validate objective and all Stage 2B RL args BEFORE initializing GPU or creating directories.
     let (objective, adaptive_task_balance) = build_poe2_objective_from_args(args)?;
+    validate_rl_train_args(rl_iters, rl_batch, rl_horizon, rl_hidden, legacy_rl)?;
     for flag in ["--rl-actor-lr", "--rl-critic-lr"] {
         if let Some(lr) = parse_opt_arg::<f64>(args, flag)?
             && (!lr.is_finite() || lr <= 0.0)
@@ -323,25 +429,46 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("invalid --scale `{other}` (expected `tiny`, `n`, `s`, or `m`)").into()),
     };
 
-    let device_str = parse_arg_str(args, "--device")?.unwrap_or_else(|| "gpu".to_string());
-    let device = init_device(&device_str, tensor_cores)?;
-    let rl_batch: usize = parse_arg(args, "--rl-batch", if device.is_cpu() { 8 } else { 16 })?;
-    let loader_workers: usize = parse_arg(args, "--workers", if device.is_cpu() { 0 } else { 4 })?;
-
-    fs::create_dir_all(&out_dir)?;
+    if skip_world && !model_path.is_file() {
+        return Err(format!(
+            "--skip-world requires an existing world model checkpoint at `{}`",
+            model_path.display()
+        )
+        .into());
+    }
 
     let loaded = open_world(&ds_root)?;
     let [res_w, res_h] = loaded.manifest.resolution;
     let train_ds: Arc<dyn WorldDataset> = Arc::new(loaded.split(Split::Train).clone());
     let val_ds: Arc<dyn WorldDataset> = Arc::new(loaded.split(Split::Val).clone());
+    let expected_action_space = action_space();
+    if train_ds.action_space() != &expected_action_space {
+        return Err(format!(
+            "dataset `{}` action_space {:?} does not match expected PoE2 action_space {:?}",
+            ds_root.display(),
+            train_ds.action_space(),
+            expected_action_space
+        )
+        .into());
+    }
     let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space())?;
     let classes: Vec<String> = CLASS_NAMES.iter().map(|s| (*s).to_string()).collect();
 
-    let model_path = out_dir.join("omni_poe2.folo");
+    let device = init_device(&device_str, tensor_cores)?;
+    let tc_active = gpu_tensor_cores_active(device);
+    if tensor_cores && !device.is_cpu() && !tc_active {
+        let status = folo_gpu::context_for(device)
+            .map(|c| c.tensor_cores_status())
+            .unwrap_or_else(|| "unavailable".to_string());
+        eprintln!(
+            "  [WARN] --tensor-cores requested on {device:?}, but GPU tensor cores are not active ({status})."
+        );
+    }
+
     let best_model = if skip_world {
-        let loaded_model = load_skip_world_model(&model_path, [res_w, res_h], device)?;
+        let loaded_model = load_skip_world_model(&model_path, [res_w, res_h], &action_cfg, device)?;
         println!(
-            "=== Stage 2A: Skipped (--skip-world); loaded FoloOmniModel ({:?}, {:.2}M params @ {}x{}) from {} ===",
+            "=== Stage 2A: Skipped (--skip-world); loaded FoloOmniModel ({:?}, {:.2}M params @ {}x{}, tc={tc_active}) from {} ===",
             loaded_model.config().scale,
             loaded_model.num_parameters() as f64 / 1e6,
             res_w,
@@ -350,6 +477,7 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
         loaded_model
     } else {
+        fs::create_dir_all(&out_dir)?;
         let mut mcfg = OmniModelConfig::new(
             scale,
             [res_w as usize, res_h as usize],
@@ -394,7 +522,7 @@ pub fn run_train(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             grad_accum_steps,
             lr0,
             amp,
-            tensor_cores,
+            tc_active,
             obj_tag,
             objective.laplacian_flow_weight,
             objective.flow_straightness_weight,
@@ -724,20 +852,80 @@ mod tests {
     }
 
     #[test]
-    fn skip_world_loads_existing_tiny_checkpoint_and_rejects_missing_or_wrong_res() {
+    fn rl_train_args_validation_enforces_simnorm_and_positive_bounds() {
+        assert!(validate_rl_train_args(0, 0, 0, 0, false).is_ok());
+        assert!(validate_rl_train_args(10, 8, 6, 192, false).is_ok());
+        assert!(validate_rl_train_args(10, 8, 6, 16, false).is_ok());
+        assert!(validate_rl_train_args(10, 8, 6, 12, false).is_err(), "not divisible by 8");
+        assert!(validate_rl_train_args(10, 8, 6, 8, false).is_err(), "simplex width < 2");
+        assert!(validate_rl_train_args(10, 0, 6, 192, false).is_err(), "rl_batch == 0");
+        assert!(validate_rl_train_args(10, 8, 0, 192, false).is_err(), "rl_horizon == 0");
+
+        assert!(validate_rl_train_args(10, 8, 6, 1, true).is_ok());
+        assert!(validate_rl_train_args(10, 8, 6, 10, true).is_ok());
+        assert!(validate_rl_train_args(10, 8, 6, 0, true).is_err());
+    }
+
+    #[test]
+    fn skip_world_loads_existing_tiny_checkpoint_and_validates_all_invariants() {
         let td = folo_test_support::TestDir::new("poe2-skip-world");
         let missing = td.path().join("omni_poe2.folo");
-        assert!(load_skip_world_model(&missing, [64, 64], Device::Cpu).is_err());
+        let action_cfg = WorldActionConfig::from_action_space(&action_space()).unwrap();
+        assert!(load_skip_world_model(&missing, [64, 64], &action_cfg, Device::Cpu).is_err());
+
+        // Preflight inside run_train must fail before creating an empty out_subdir.
+        let typo_out = td.path().join("out_typo");
+        let preflight_args: Vec<String> = [
+            "--work-dir",
+            &td.path().display().to_string(),
+            "--out-subdir",
+            "out_typo",
+            "--skip-world",
+            "--device",
+            "cpu",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(run_train(&preflight_args).is_err());
+        assert!(!typo_out.exists(), "--skip-world preflight must not create empty out_dir");
 
         let mcfg = tiny_model_cfg();
         let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(7)).unwrap();
-        let meta = OmniWeightsMeta::new(mcfg, OdeSolver::Euler, 4, Some(action_space())).unwrap();
+        let meta = OmniWeightsMeta::new(mcfg.clone(), OdeSolver::Euler, 4, Some(action_space())).unwrap();
         save_omni_weights(&missing, &model, &meta, None).unwrap();
 
-        let loaded = load_skip_world_model(&missing, [64, 64], Device::Cpu).unwrap();
+        let loaded = load_skip_world_model(&missing, [64, 64], &action_cfg, Device::Cpu).unwrap();
         assert_eq!(loaded.config().scale, OmniScale::TinyTest);
         assert_eq!(loaded.config().image_size, [64, 64]);
 
-        assert!(load_skip_world_model(&missing, [96, 96], Device::Cpu).is_err());
+        assert!(load_skip_world_model(&missing, [96, 96], &action_cfg, Device::Cpu).is_err());
+
+        // Validate every remaining mcfg invariant directly.
+        assert!(validate_skip_world_config(&missing, &mcfg, [64, 64], &action_cfg).is_ok());
+
+        let mut bad_action = mcfg.clone();
+        bad_action.action = WorldActionConfig::Discrete { num_actions: 4 };
+        assert!(validate_skip_world_config(&missing, &bad_action, [64, 64], &action_cfg).is_err());
+
+        let mut bad_ctx = mcfg.clone();
+        bad_ctx.context_len = 2;
+        assert!(validate_skip_world_config(&missing, &bad_ctx, [64, 64], &action_cfg).is_err());
+
+        let mut bad_nc = mcfg.clone();
+        bad_nc.num_classes = 3;
+        assert!(validate_skip_world_config(&missing, &bad_nc, [64, 64], &action_cfg).is_err());
+
+        let mut bad_names = mcfg.clone();
+        bad_names.class_names = vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()];
+        assert!(validate_skip_world_config(&missing, &bad_names, [64, 64], &action_cfg).is_err());
+
+        let mut bad_rd = mcfg.clone();
+        bad_rd.predict_reward_done = false;
+        assert!(validate_skip_world_config(&missing, &bad_rd, [64, 64], &action_cfg).is_err());
+
+        let mut bad_lat = mcfg;
+        bad_lat.latent_space = true;
+        assert!(validate_skip_world_config(&missing, &bad_lat, [64, 64], &action_cfg).is_err());
     }
 }

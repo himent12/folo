@@ -30,7 +30,7 @@ use crate::{
     ACTION_NAMES, CONTEXT_LEN, CriticPath, DT_SEC, DatasetMetaJson, NUM_ACTIONS, NUM_CLASSES,
     eval_batched_critic_values, finite_f64, has_flag, init_device, load_omni_model_on_device, parse_arg,
     parse_arg_str, precision_label, prior_mode_label, resolve_critic_path, rl_mode_label,
-    serialize_finite_json_pretty, validate_known_flags, work_dir_from_args,
+    serialize_finite_json_pretty, validate_known_flags, validate_subdir_name, work_dir_from_args,
 };
 
 use self::metrics::{
@@ -128,11 +128,17 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let prior_mode =
         if full_encode_prior { BatchedPriorMode::FullEncode } else { BatchedPriorMode::FuturePyramidReuse };
 
-    let dataset_subdir = parse_arg_str(args, "--dataset-subdir")?
-        .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() });
+    let dataset_subdir = validate_subdir_name(
+        "--dataset-subdir",
+        &parse_arg_str(args, "--dataset-subdir")?
+            .unwrap_or_else(|| if from_sim { "sim_dataset".to_string() } else { "dataset".to_string() }),
+    )?;
     let ds_root = root.join(&dataset_subdir);
-    let out_subdir = parse_arg_str(args, "--out-subdir")?
-        .unwrap_or_else(|| if from_sim { "out_sim".to_string() } else { "out".to_string() });
+    let out_subdir = validate_subdir_name(
+        "--out-subdir",
+        &parse_arg_str(args, "--out-subdir")?
+            .unwrap_or_else(|| if from_sim { "out_sim".to_string() } else { "out".to_string() }),
+    )?;
     let out_dir = root.join(&out_subdir);
     let sample_steps: usize = parse_arg(args, "--sample-steps", 4)?;
     if sample_steps == 0 {
@@ -158,7 +164,7 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         CriticPath::ValueHead(p) => (None, Some(WorldValueHead::load_folo(&p, device)?)),
         CriticPath::None => (None, None),
     };
-    let precision = precision_label(using_f16, tensor_cores, device);
+    let precision = precision_label(using_f16, device);
     let rl_mode = rl_mode_label(ac_opt.as_ref(), vh_opt.as_ref());
     let prior_mode_str = prior_mode_label(prior_mode);
 
@@ -545,9 +551,7 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             rl_mpc_ms += t_extra.elapsed().as_secs_f64() * 1000.0;
             disc *= 0.95;
-            if let Some(ref prev_fp) = last_future {
-                prev_future_f3 = Some(prev_fp.f3.clone());
-            }
+            prev_future_f3 = last_future.as_ref().map(|fp| fp.f3.clone());
             last_future = bstep.future_pyramid.clone();
             if step == 4 {
                 last_imgs = bstep.frame_images()?;

@@ -57,6 +57,24 @@ PROMPT_KEYWORDS = [
 ]
 
 
+def validate_subdir_name(flag: str, name: str) -> str:
+    """Validate that a subdirectory CLI flag is a single relative normal path segment."""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ":" in name
+        or "\x00" in name
+        or Path(name).is_absolute()
+        or len(Path(name).parts) != 1
+    ):
+        raise ValueError(
+            f"invalid {flag} value {name!r}: expected a single relative directory name without path separators"
+        )
+    return name
+
+
 def label_to_class_id(phrase: str) -> int:
     low = phrase.lower().strip()
     for cid, kws in PROMPT_KEYWORDS:
@@ -410,6 +428,7 @@ def temporal_smooth_clip_boxes(clip_boxes: list[list[dict]]) -> tuple[list[list[
                     "w": 0.5 * (pb["w"] + nb_match["w"]),
                     "h": 0.5 * (pb["h"] + nb_match["h"]),
                     "score": 0.85 * min(pb.get("score", 0.5), nb_match.get("score", 0.5)),
+                    "_bridged": True,
                 }
                 if in_hud_mask(bridged["cx"], bridged["cy"]):
                     continue
@@ -420,9 +439,12 @@ def temporal_smooth_clip_boxes(clip_boxes: list[list[dict]]) -> tuple[list[list[
                 if not already_present:
                     used_next.add(best_j)
                     smoothed_t.append(bridged)
-                    bridged_count += 1
 
-        out.append(nms_per_class(smoothed_t))
+        kept_t = nms_per_class(smoothed_t)
+        for b in kept_t:
+            if b.pop("_bridged", False):
+                bridged_count += 1
+        out.append(kept_t)
     return out, bridged_count
 
 
@@ -649,10 +671,14 @@ def main():
         help="3-frame IoU-matched box smoothing (classes 1/2/3) & dropout bridging (classes 1/2) (default: on)",
     )
     args = ap.parse_args()
+    try:
+        out_labels_subdir = validate_subdir_name("--out-labels-subdir", args.out_labels_subdir)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     t0 = time.time()
     meta = json.loads((args.work_dir / "dataset_meta.json").read_text(encoding="utf-8"))
-    labels_dir = args.work_dir / args.out_labels_subdir
+    labels_dir = args.work_dir / out_labels_subdir
     labels_dir.mkdir(parents=True, exist_ok=True)
 
     print(

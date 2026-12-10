@@ -92,9 +92,41 @@ def load_font(bold: bool, mono: bool, size: int):
         return ImageFont.load_default()
 
 
+def validate_subdir_name(flag: str, name: str) -> str:
+    """Validate that a subdirectory CLI flag is a single relative normal path segment."""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ":" in name
+        or "\x00" in name
+        or Path(name).is_absolute()
+        or len(Path(name).parts) != 1
+    ):
+        raise ValueError(
+            f"invalid {flag} value {name!r}: expected a single relative directory name without path separators"
+        )
+    return name
+
+
+def finite_float(val, default: float = 0.0) -> float:
+    """Coerce `val` to a finite float, falling back to `default` for NaN, ±Inf, or invalid inputs."""
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def clamp_unit(val, default: float = 0.0) -> float:
+    """Coerce `val` to a finite float clamped to `[0.0, 1.0]`."""
+    return max(0.0, min(1.0, finite_float(val, default)))
+
+
 def fmt_mmss(sec: float) -> str:
     """Format seconds as `MM:SS.t` without overflowing 60 seconds."""
-    sec = max(0.0, float(sec))
+    sec = max(0.0, finite_float(sec, 0.0))
     total_tenths = int(round(sec * 10.0))
     whole_sec, tenths = divmod(total_tenths, 10)
     mins, rem_sec = divmod(whole_sec, 60)
@@ -162,18 +194,78 @@ def compute_bar_display_scores(
     exact_scores: list[float],
     chosen_bi: int,
 ) -> list[float]:
-    """Return display bar values ensuring the chosen action's bar is never shorter than a lower-scoring action."""
-    bar_scores = list(anim_scores)
+    """Return finite display bar values ensuring the chosen action's bar is never shorter than a lower-scoring action."""
+    clean_exact = [finite_float(v, 0.0) for v in exact_scores]
+    if not clean_exact:
+        return []
+    if len(anim_scores) != len(clean_exact):
+        bar_scores = list(clean_exact)
+    else:
+        bar_scores = [finite_float(a, e) for a, e in zip(anim_scores, clean_exact)]
     if 0 <= chosen_bi < len(bar_scores):
-        chosen_exact = exact_scores[chosen_bi]
+        chosen_exact = clean_exact[chosen_bi]
         lower_vals = [
-            bar_scores[i] for i in range(len(bar_scores)) if i != chosen_bi and exact_scores[i] <= chosen_exact
+            bar_scores[i] for i in range(len(bar_scores)) if i != chosen_bi and clean_exact[i] <= chosen_exact
         ]
         if lower_vals:
             max_lower = max(lower_vals)
             if bar_scores[chosen_bi] < max_lower:
                 bar_scores[chosen_bi] = max(max_lower, chosen_exact)
     return bar_scores
+
+
+def append_tick_history(
+    ti: int,
+    prev_ti: int,
+    exact_hp: float,
+    exact_risk: float,
+    exact_val: float,
+    hist_hp: list[float],
+    hist_risk: list[float],
+    hist_val: list[float],
+    max_len: int = 36,
+) -> int:
+    """Append sanitized per-tick telemetry only when `ti != prev_ti` (avoids duplicating trailing ticks)."""
+    if ti == prev_ti:
+        return prev_ti
+    hist_hp.append(clamp_unit(exact_hp, 0.0))
+    hist_risk.append(max(0.0, finite_float(exact_risk, 0.0)))
+    hist_val.append(finite_float(exact_val, 0.0))
+    if len(hist_risk) > max_len:
+        hist_hp.pop(0)
+        hist_risk.pop(0)
+        hist_val.pop(0)
+    return ti
+
+
+def build_sparkline_points(
+    hist_hp: list[float],
+    hist_risk: list[float],
+    hist_val: list[float],
+    num_ticks: int,
+    sx: int,
+    sy: int,
+    sw: int,
+    sh: int,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    """Compute strictly in-bounds `(x, y)` polylines for HP%, Threat Risk, and Critic V(sH)."""
+    n = min(len(hist_hp), len(hist_risk), len(hist_val))
+    if n < 2:
+        return [], [], []
+    denom = max(1.0, float(max(n - 1, min(35, max(1, num_ticks - 1)))))
+    pts_hp: list[tuple[int, int]] = []
+    pts_r: list[tuple[int, int]] = []
+    pts_v: list[tuple[int, int]] = []
+    for hi in range(n):
+        x_frac = max(0.0, min(1.0, hi / denom))
+        gx = sx + 8 + int((sw - 16) * x_frac)
+        hp_n = clamp_unit(hist_hp[hi], 0.0)
+        risk_n = max(0.0, min(1.0, finite_float(hist_risk[hi], 0.0) / 2.2))
+        val_n = max(0.0, min(1.0, (finite_float(hist_val[hi], 0.0) + 2.0) / 4.0))
+        pts_hp.append((gx, sy + sh - 6 - int((sh - 24) * hp_n)))
+        pts_r.append((gx, sy + sh - 6 - int((sh - 24) * risk_n)))
+        pts_v.append((gx, sy + sh - 6 - int((sh - 24) * val_n)))
+    return pts_hp, pts_r, pts_v
 
 
 def draw_dashed_rect(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, col, width: int = 2, dash: int = 7, gap: int = 5):
@@ -232,8 +324,8 @@ def build_thought_lines(tk: dict) -> tuple[str, str]:
         parts.append(f"{counts[4]} loot")
     seen = ", ".join(parts) if parts else "clear arena space"
 
-    hp = float(tk.get("hp_pct", 0.85)) * 100.0
-    r = float(tk["cur_threat_risk"])
+    hp = clamp_unit(tk.get("hp_pct", 0.85), 0.85) * 100.0
+    r = max(0.0, finite_float(tk.get("cur_threat_risk", 0.0), 0.0))
     if hp < 38.0:
         assess = f"HP critical ({hp:.0f}%); prioritize Life Flask & defensive disengage."
     elif r >= 1.0:
@@ -243,15 +335,26 @@ def build_thought_lines(tk: dict) -> tuple[str, str]:
     else:
         assess = f"Hero HP {hp:.0f}% & low danger (risk {r:.2f}); holding DPS window."
 
-    chosen_id = int(tk["chosen_action_id"])
-    branches = tk["action_branches"]
-    best = next((b for b in branches if int(b["action_id"]) == chosen_id), max(branches, key=lambda b: b["rl_score"]))
+    chosen_id = int(tk.get("chosen_action_id", 0))
+    branches = tk.get("action_branches") or []
+    if not branches:
+        act_name = str(tk.get("chosen_action_name") or "Hold/Attack")
+        val = finite_float(tk.get("chosen_value", 0.0), 0.0)
+        return f"Tracking {seen}. {assess}", f"8-action GPU MPC recommends {act_name} (V={val:+.2f})."
+    best = next(
+        (b for b in branches if int(b["action_id"]) == chosen_id),
+        max(branches, key=lambda b: finite_float(b.get("rl_score"), -1e30)),
+    )
     others = [b for b in branches if int(b["action_id"]) != int(best["action_id"])]
-    runner = max(others, key=lambda b: b["rl_score"]) if others else best
+    runner = max(others, key=lambda b: finite_float(b.get("rl_score"), -1e30)) if others else best
+    best_sc = finite_float(best.get("rl_score", 0.0), 0.0)
+    best_rk = max(0.0, finite_float(best.get("threat_risk", 0.0), 0.0))
+    best_v = finite_float(best.get("terminal_value", 0.0), 0.0)
+    run_sc = finite_float(runner.get("rl_score", 0.0), 0.0)
     l2 = (
         f"8-action GPU MPC recommends {best['action_name']} "
-        f"(Score {best['rl_score']:+.2f}, Risk {best['threat_risk']:.2f}, V={best['terminal_value']:+.2f} "
-        f"vs {runner['action_name']} {runner['rl_score']:+.2f})."
+        f"(Score {best_sc:+.2f}, Risk {best_rk:.2f}, V={best_v:+.2f} "
+        f"vs {runner['action_name']} {run_sc:+.2f})."
     )
     return f"Tracking {seen}. {assess}", l2
 
@@ -266,9 +369,13 @@ def main():
     )
     ap.add_argument("--out", type=Path, default=None, help="Output MP4 path")
     args = ap.parse_args()
+    try:
+        demo_subdir = validate_subdir_name("--demo-subdir", args.demo_subdir)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     t0 = time.time()
-    demo_dir = args.work_dir / args.demo_subdir
+    demo_dir = args.work_dir / demo_subdir
     fallback_hd_root = args.work_dir / "video_demo" / "hd_720"
     hd_root = (demo_dir / "hd_720") if (demo_dir / "hd_720").is_dir() else fallback_hd_root
     out_mp4 = args.out or (demo_dir / "folo_omni_poe2_demo.mp4")
@@ -309,6 +416,8 @@ def main():
         for ci, clip in enumerate(clips):
             cid = clip["clip_id"]
             ticks = clip["ticks"]
+            if not ticks:
+                continue
             hd_dir = hd_root / cid
             ratio = max(1, clip["video_frames"] // max(1, len(ticks)))
 
@@ -316,6 +425,7 @@ def main():
             hist_hp: list[float] = []
             hist_risk: list[float] = []
             hist_val: list[float] = []
+            prev_ti = -1
             anim_scores: list[float] | None = None
             anim_hp = 0.85
             anim_mana = 0.80
@@ -324,36 +434,37 @@ def main():
                 ti = min(len(ticks) - 1, fi // ratio)
                 tk = ticks[ti]
 
-                exact_hp = float(tk.get("hp_pct", 0.85))
-                exact_mana = float(tk.get("mana_pct", 0.80))
-                exact_risk = float(tk["cur_threat_risk"])
-                exact_val = float(tk["chosen_value"])
-                exact_rew = float(tk["chosen_reward"])
-                cur_scores = [float(b["rl_score"]) for b in tk["action_branches"]]
+                exact_hp = clamp_unit(tk.get("hp_pct", 0.85), 0.85)
+                exact_mana = clamp_unit(tk.get("mana_pct", 0.80), 0.80)
+                exact_risk = max(0.0, finite_float(tk.get("cur_threat_risk", 0.0), 0.0))
+                exact_val = finite_float(tk.get("chosen_value", 0.0), 0.0)
+                exact_rew = finite_float(tk.get("chosen_reward", 0.0), 0.0)
+                branches = tk.get("action_branches") or []
+                cur_scores = [finite_float(b.get("rl_score", 0.0), 0.0) for b in branches]
+                cur_risks = [max(0.0, finite_float(b.get("threat_risk", 0.0), 0.0)) for b in branches]
+                cur_vals = [finite_float(b.get("terminal_value", 0.0), 0.0) for b in branches]
 
                 if fi == 0:
                     hist_hp.clear()
                     hist_risk.clear()
                     hist_val.clear()
+                    prev_ti = -1
                     anim_scores = list(cur_scores)
                     anim_hp = exact_hp
                     anim_mana = exact_mana
                 else:
                     # Smooth ONLY visual bar-fill width animation (lerp=0.55); all numeric text stays exact!
                     lerp = 0.55
-                    assert anim_scores is not None
-                    anim_scores = [s * (1.0 - lerp) + c * lerp for s, c in zip(anim_scores, cur_scores)]
-                    anim_hp = anim_hp * (1.0 - lerp) + exact_hp * lerp
-                    anim_mana = anim_mana * (1.0 - lerp) + exact_mana * lerp
+                    if anim_scores is None or len(anim_scores) != len(cur_scores):
+                        anim_scores = list(cur_scores)
+                    else:
+                        anim_scores = [finite_float(s, c) * (1.0 - lerp) + c * lerp for s, c in zip(anim_scores, cur_scores)]
+                    anim_hp = finite_float(anim_hp, exact_hp) * (1.0 - lerp) + exact_hp * lerp
+                    anim_mana = finite_float(anim_mana, exact_mana) * (1.0 - lerp) + exact_mana * lerp
 
-                if fi % ratio == 0:
-                    hist_hp.append(exact_hp)
-                    hist_risk.append(exact_risk)
-                    hist_val.append(exact_val)
-                    if len(hist_risk) > 36:
-                        hist_hp.pop(0)
-                        hist_risk.pop(0)
-                        hist_val.pop(0)
+                prev_ti = append_tick_history(
+                    ti, prev_ti, exact_hp, exact_risk, exact_val, hist_hp, hist_risk, hist_val
+                )
 
                 canvas = Image.new("RGB", (W, H), BG)
                 d = ImageDraw.Draw(canvas)
@@ -366,7 +477,9 @@ def main():
                 t_sec = global_frame / fps
 
                 # Right-aligned status pills first so left badges never collide with them.
-                spd_txt = f"8-ACT {tk['batched_step_ms']:.1f}ms | PLAN {tk['plan_ms']:.0f}ms"
+                batched_ms = finite_float(tk.get("batched_step_ms", 0.0), 0.0)
+                plan_ms = finite_float(tk.get("plan_ms", 0.0), 0.0)
+                spd_txt = f"8-ACT {batched_ms:.1f}ms | PLAN {plan_ms:.0f}ms"
                 spd_w = text_width(d, spd_txt, F_TINY) + 18
                 x_spd = W - 12 - spd_w
                 d.rounded_rectangle([x_spd, 9, W - 12, 33], radius=5, fill=(18, 46, 33), outline=EMERALD, width=1)
@@ -538,15 +651,10 @@ def main():
                 d.text((sx + 38, sy + 4), "THREAT", fill=ORANGE, font=F_TINY)
                 d.text((sx + 88, sy + 4), "CRITIC V(sH)", fill=CYAN, font=F_TINY)
                 d.text((sx + sw - 64, sy + 4), "clip window", fill=DIM, font=F_TINY)
-                if len(hist_risk) >= 2:
-                    pts_hp, pts_r, pts_v = [], [], []
-                    denom = max(1.0, float(min(35, max(1, len(ticks) - 1))))
-                    for hi in range(len(hist_risk)):
-                        gx = sx + 8 + int((sw - 16) * (hi / denom))
-                        pts_hp.append((gx, sy + sh - 6 - int((sh - 24) * max(0.0, min(1.0, hist_hp[hi])))))
-                        pts_r.append((gx, sy + sh - 6 - int((sh - 24) * min(1.0, hist_risk[hi] / 2.2))))
-                        vn = max(0.0, min(1.0, (hist_val[hi] + 2.0) / 4.0))
-                        pts_v.append((gx, sy + sh - 6 - int((sh - 24) * vn)))
+                pts_hp, pts_r, pts_v = build_sparkline_points(
+                    hist_hp, hist_risk, hist_val, len(ticks), sx, sy, sw, sh
+                )
+                if len(pts_r) >= 2:
                     d.line(pts_hp, fill=CRIMSON, width=2)
                     d.line(pts_r, fill=ORANGE, width=2)
                     d.line(pts_v, fill=CYAN, width=2)
@@ -566,11 +674,13 @@ def main():
 
                 div_y = CONS_Y + CONS_H - 42
                 d.line([(tx, div_y), (CONS_X + CONS_W - 14, div_y)], fill=BORDER, width=1)
-                d.text((tx, div_y + 6), f"Observed Player Action (HUD+Flow): {tk['observed_action']} (spd {tk['observed_flow_speed']:.2f})", fill=MUTED, font=F_TINY)
+                obs_spd = finite_float(tk.get("observed_flow_speed", 0.0), 0.0)
+                det_ms = finite_float(tk.get("detect_ms", 0.0), 0.0)
+                d.text((tx, div_y + 6), f"Observed Player Action (HUD+Flow): {tk['observed_action']} (spd {obs_spd:.2f})", fill=MUTED, font=F_TINY)
                 prior_suffix = f" · {prior_tag}" if prior_tag else ""
                 d.text(
                     (tx, div_y + 21),
-                    f"Detect {tk['detect_ms']:.1f}ms · Fusion ON{prior_suffix} · FuturePyr {len(fut2_boxes)}@+0.5s, {len(fut4_boxes)}@+1.0s",
+                    f"Detect {det_ms:.1f}ms · Fusion ON{prior_suffix} · FuturePyr {len(fut2_boxes)}@+0.5s, {len(fut4_boxes)}@+1.0s",
                     fill=DIM,
                     font=F_TINY,
                 )
@@ -610,37 +720,39 @@ def main():
                 d.rounded_rectangle([SIDE_X, c2_y, SIDE_X + SIDE_W, c2_y + c2_h], radius=8, fill=CARD, outline=BORDER, width=1)
                 d.text((SIDE_X + 12, c2_y + 9), "COUNTERFACTUAL GPU MPC (ALL 8 POE2 ACTIONS +1.0s)", fill=FG, font=F_HEAD)
 
-                chosen_id = int(tk["chosen_action_id"])
-                chosen_bi = next(
-                    (i for i, br in enumerate(tk["action_branches"]) if int(br["action_id"]) == chosen_id),
-                    0,
-                )
-                assert anim_scores is not None
-                bar_scores = compute_bar_display_scores(anim_scores, cur_scores, chosen_bi)
-                s_min = min(bar_scores) - 0.15
-                s_max = max(bar_scores) + 0.05
-                s_span = max(0.35, s_max - s_min)
-                row_h = 46
-                for bi, br in enumerate(tk["action_branches"]):
-                    ry = c2_y + 34 + bi * row_h
-                    is_best = int(br["action_id"]) == chosen_id
-                    if is_best:
-                        d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=6, fill=(18, 46, 33), outline=EMERALD, width=1)
-                        d.ellipse([SIDE_X + 15, ry + 7, SIDE_X + 22, ry + 14], fill=EMERALD)
-                        d.text((SIDE_X + 28, ry + 3), br["action_name"], fill=(187, 247, 208), font=F_BOLD)
-                    else:
-                        d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=5, fill=CARD_ALT, outline=(32, 42, 62), width=1)
-                        d.text((SIDE_X + 18, ry + 3), br["action_name"], fill=MUTED, font=F_BODY)
+                chosen_id = int(tk.get("chosen_action_id", 0))
+                if branches:
+                    chosen_bi = next(
+                        (i for i, br in enumerate(branches) if int(br["action_id"]) == chosen_id),
+                        0,
+                    )
+                    bar_scores = compute_bar_display_scores(anim_scores or [], cur_scores, chosen_bi)
+                    s_min = min(bar_scores) - 0.15
+                    s_max = max(bar_scores) + 0.05
+                    s_span = max(0.35, s_max - s_min)
+                    row_h = 46
+                    for bi, br in enumerate(branches):
+                        ry = c2_y + 34 + bi * row_h
+                        is_best = int(br["action_id"]) == chosen_id
+                        if is_best:
+                            d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=6, fill=(18, 46, 33), outline=EMERALD, width=1)
+                            d.ellipse([SIDE_X + 15, ry + 7, SIDE_X + 22, ry + 14], fill=EMERALD)
+                            d.text((SIDE_X + 28, ry + 3), br["action_name"], fill=(187, 247, 208), font=F_BOLD)
+                        else:
+                            d.rounded_rectangle([SIDE_X + 8, ry - 2, SIDE_X + SIDE_W - 8, ry + row_h - 6], radius=5, fill=CARD_ALT, outline=(32, 42, 62), width=1)
+                            d.text((SIDE_X + 18, ry + 3), br["action_name"], fill=MUTED, font=F_BODY)
 
-                    # Always print EXACT current-tick numeric values (100% consistent with banner & narrative).
-                    stat_s = f"Sc {br['rl_score']:+.2f} | Rk {br['threat_risk']:.2f} | V {br['terminal_value']:+.2f}"
-                    d.text((SIDE_X + SIDE_W - text_width(d, stat_s, F_TINY) - 14, ry + 4), stat_s, fill=FG if is_best else MUTED, font=F_TINY)
+                        # Always print EXACT current-tick numeric values (100% consistent with banner & narrative).
+                        stat_s = f"Sc {cur_scores[bi]:+.2f} | Rk {cur_risks[bi]:.2f} | V {cur_vals[bi]:+.2f}"
+                        d.text((SIDE_X + SIDE_W - text_width(d, stat_s, F_TINY) - 14, ry + 4), stat_s, fill=FG if is_best else MUTED, font=F_TINY)
 
-                    bx0, bx1 = SIDE_X + 18, SIDE_X + SIDE_W - 18
-                    frac = max(0.05, min(1.0, (bar_scores[bi] - s_min) / s_span))
-                    bar_col = EMERALD if is_best else (ORANGE if bi == 5 else (VIOLET if bi == 6 else (CRIMSON if bi == 7 else BLUE)))
-                    d.rounded_rectangle([bx0, ry + 23, bx1, ry + 33], radius=3, fill=(12, 16, 26))
-                    d.rounded_rectangle([bx0, ry + 23, bx0 + int((bx1 - bx0) * frac), ry + 33], radius=3, fill=bar_col)
+                        bx0, bx1 = SIDE_X + 18, SIDE_X + SIDE_W - 18
+                        frac = max(0.05, min(1.0, finite_float((bar_scores[bi] - s_min) / s_span, 0.05)))
+                        bar_col = EMERALD if is_best else (ORANGE if bi == 5 else (VIOLET if bi == 6 else (CRIMSON if bi == 7 else BLUE)))
+                        d.rounded_rectangle([bx0, ry + 23, bx1, ry + 33], radius=3, fill=(12, 16, 26))
+                        d.rounded_rectangle([bx0, ry + 23, bx0 + int((bx1 - bx0) * frac), ry + 33], radius=3, fill=bar_col)
+                else:
+                    d.text((SIDE_X + 18, c2_y + 42), "No counterfactual action branches reported.", fill=MUTED, font=F_BODY)
 
                 for packet in stream.encode(av.VideoFrame.from_image(canvas)):
                     container.mux(packet)
