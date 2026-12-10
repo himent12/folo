@@ -3,9 +3,8 @@
 //! - [`ObjectPriorInjector`]: zero-initialised Vision → World bottleneck + conditioning injector.
 //! - [`FuturePyramid`] & [`FuturePyramidAdapter`]: World → Vision future multi-scale feature pyramid.
 
-use folo_core::NormAct;
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{DType, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
 
 use super::neck::OmniNeckFeatures;
@@ -160,7 +159,13 @@ impl ObjectPriorInjector {
             )));
         }
 
-        let sp_dt = self.spatial_proj.weight.dtype();
+        // Align inputs to the active compute dtype: stay in `F16` under AMP autocast or `F16`
+        // inference so `spatial_norm`, `spatial_proj`, `cond_fc1`, and `cond_fc2` avoid mid-graph
+        // `F16 -> F32 -> F16` cast ping-pong while still matching weight dtype outside autocast.
+        let amp_f16 = folo_core::autocast_dtype() == Some(DType::F16)
+            && folo_core::backend::computes_f16(ctx.n3.device());
+        let sp_w_dt = self.spatial_proj.weight.dtype();
+        let sp_dt = if sp_w_dt == DType::F16 || amp_f16 { DType::F16 } else { sp_w_dt };
         let sp_cat = Tensor::cat(
             &[match_dtype(&ctx.n3, sp_dt)?, match_dtype(&ctx.s3, sp_dt)?, match_dtype(&ctx.delta_n3, sp_dt)?],
             1,
@@ -168,7 +173,8 @@ impl ObjectPriorInjector {
         let sp_act = self.spatial_norm.forward_act(&sp_cat, NormAct::Silu)?;
         let spatial_delta = self.spatial_proj.forward(&sp_act)?;
 
-        let fc_dt = self.cond_fc1.weight.dtype();
+        let fc_w_dt = self.cond_fc1.weight.dtype();
+        let fc_dt = if fc_w_dt == DType::F16 || amp_f16 { DType::F16 } else { fc_w_dt };
         let gap_n4 = match_dtype(&ctx.n4.mean([2, 3], false)?, fc_dt)?;
         let gap_s4 = match_dtype(&ctx.s4.mean([2, 3], false)?, fc_dt)?;
         let gap_n5 = match_dtype(&ctx.n5.mean([2, 3], false)?, fc_dt)?;
@@ -290,5 +296,208 @@ impl Module for FuturePyramidAdapter {
         f("proj3", &self.proj3);
         f("down4", &self.down4);
         f("down5", &self.down5);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+    use folo_nn::Module;
+    use folo_world::WorldActionConfig;
+
+    use super::{ObjectPriorInjector, OmniPerceptionContext};
+    use crate::config::{OmniModelConfig, OmniScale};
+
+    fn gpu() -> Option<Device> {
+        let ctx = folo_gpu::GpuContext::shared().ok()?;
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return None;
+        }
+        folo_gpu::init().ok()
+    }
+
+    fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+            assert!(
+                (a - b).abs() <= atol + rtol * b.abs(),
+                "{label}[{i}]: got {a}, want {b} (atol={atol}, rtol={rtol})"
+            );
+        }
+    }
+
+    fn make_ctx(cfg: &OmniModelConfig, rng: &mut Rng) -> OmniPerceptionContext {
+        let spec = cfg.scale.spec();
+        let nc = cfg.num_classes;
+        OmniPerceptionContext {
+            n3: Tensor::randn([2, spec.neck[0], 4, 4], 0.0, 0.5, rng),
+            n4: Tensor::randn([2, spec.neck[1], 2, 2], 0.0, 0.5, rng),
+            n5: Tensor::randn([2, spec.neck[2], 1, 1], 0.0, 0.5, rng),
+            s3: Tensor::rand_uniform([2, nc, 4, 4], 0.1, 0.9, rng),
+            s4: Tensor::rand_uniform([2, nc, 2, 2], 0.1, 0.9, rng),
+            s5: Tensor::rand_uniform([2, nc, 1, 1], 0.1, 0.9, rng),
+            delta_n3: Tensor::randn([2, spec.neck[0], 4, 4], 0.0, 0.4, rng),
+            scene_vec: Tensor::randn([2, 2 * spec.encoder[5]], 0.0, 0.5, rng),
+        }
+    }
+
+    fn ctx_to(ctx: &OmniPerceptionContext, dev: Device, dt: DType, req: bool) -> OmniPerceptionContext {
+        let mv = |t: &Tensor| {
+            let x = t.detach().to_device(dev).unwrap().to_dtype(dt).unwrap();
+            if req { x.requires_grad_() } else { x }
+        };
+        OmniPerceptionContext {
+            n3: mv(&ctx.n3),
+            n4: mv(&ctx.n4),
+            n5: mv(&ctx.n5),
+            s3: mv(&ctx.s3),
+            s4: mv(&ctx.s4),
+            s5: mv(&ctx.s5),
+            delta_n3: mv(&ctx.delta_n3),
+            scene_vec: mv(&ctx.scene_vec),
+        }
+    }
+
+    fn perturb_injector(inj: &ObjectPriorInjector, rng: &mut Rng) {
+        let _ng = no_grad();
+        for (name, p) in inj.named_parameters() {
+            if name.contains("spatial_proj.") || name.contains("cond_fc2.") {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, rng)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn object_prior_injector_amp_no_f32_leak_and_parity() {
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        );
+        let inj_cpu = ObjectPriorInjector::new(&cfg, &mut Rng::seed(1401)).unwrap();
+        let mut rng = Rng::seed(1402);
+        perturb_injector(&inj_cpu, &mut rng);
+        let ctx_cpu = make_ctx(&cfg, &mut rng);
+
+        let (sp_cpu, cd_cpu) = {
+            let _ng = no_grad();
+            inj_cpu.forward(&ctx_cpu).unwrap()
+        };
+        assert_eq!((sp_cpu.dtype(), cd_cpu.dtype()), (DType::F32, DType::F32));
+
+        let ctx_c_tr = ctx_to(&ctx_cpu, Device::Cpu, DType::F32, true);
+        let (sp_ct, cd_ct) = inj_cpu.forward(&ctx_c_tr).unwrap();
+        let g_cpu = sp_ct
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&cd_ct.square().unwrap().mean_all().unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+
+        let Some(dev) = gpu() else { return };
+        let mut inj_gpu = ObjectPriorInjector::new(&cfg, &mut Rng::seed(1401)).unwrap();
+        {
+            let _ng = no_grad();
+            for ((_, pc), (_, pg)) in inj_cpu.named_parameters().into_iter().zip(inj_gpu.named_parameters()) {
+                pg.copy_from(&pc).unwrap();
+            }
+        }
+        inj_gpu.to_device(dev).unwrap();
+
+        // 1. GPU F32 forward & backward parity vs CPU.
+        let ctx_gt = ctx_to(&ctx_cpu, dev, DType::F32, true);
+        let (sp_gt, cd_gt) = inj_gpu.forward(&ctx_gt).unwrap();
+        assert_close(&sp_gt, &sp_cpu, 3e-4, 3e-4, "bridge gpu f32 spatial");
+        assert_close(&cd_gt, &cd_cpu, 3e-4, 3e-4, "bridge gpu f32 cond");
+        let g_gpu = sp_gt
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&cd_gt.square().unwrap().mean_all().unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        for ((name, pc), (_, pg)) in inj_cpu.named_parameters().into_iter().zip(inj_gpu.named_parameters()) {
+            assert_close(
+                g_gpu.get(&pg).unwrap(),
+                g_cpu.get(&pc).unwrap(),
+                6e-4,
+                6e-4,
+                &format!("bridge gpu f32 grad {name}"),
+            );
+        }
+
+        if folo_core::backend::computes_f16(dev) {
+            // 2. GPU AMP training: F16 ctx into F32 master weights stays F16 end-to-end with F32 grads.
+            let ctx_amp = ctx_to(&ctx_cpu, dev, DType::F16, true);
+            let (sp_amp, cd_amp) = with_autocast(true, || inj_gpu.forward(&ctx_amp).unwrap());
+            assert_eq!(sp_amp.dtype(), DType::F16, "AMP spatial_delta must remain F16");
+            assert_eq!(cd_amp.dtype(), DType::F16, "AMP cond_delta must remain F16");
+            assert_close(&sp_amp, &sp_cpu, 3e-2, 3e-2, "bridge gpu amp spatial");
+            assert_close(&cd_amp, &cd_cpu, 3e-2, 3e-2, "bridge gpu amp cond");
+
+            let amp_loss = sp_amp
+                .to_dtype(DType::F32)
+                .unwrap()
+                .square()
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .add(&cd_amp.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
+                .unwrap()
+                .mul_scalar(65_536.0)
+                .unwrap();
+            let g_amp = amp_loss.backward().unwrap();
+            for (name, p) in inj_gpu.named_parameters() {
+                let g = g_amp.get(&p).unwrap_or_else(|| panic!("bridge amp missing grad {name}"));
+                assert_eq!(g.dtype(), DType::F32, "bridge amp grad dtype {name}");
+                let vals = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+                assert!(vals.iter().all(|v| v.is_finite()), "bridge amp non-finite grad {name}");
+                assert!(vals.iter().any(|v| v.abs() > 0.0), "bridge amp zero grad {name}");
+            }
+
+            // 3. GPU AMP no_grad (validation) returns F16 without F32 leak.
+            let (sp_av, cd_av) = {
+                let _ng = no_grad();
+                with_autocast(true, || inj_gpu.forward(&ctx_to(&ctx_cpu, dev, DType::F16, false)).unwrap())
+            };
+            assert_eq!((sp_av.dtype(), cd_av.dtype()), (DType::F16, DType::F16));
+
+            // 4. F32 model + F16 ctx OUTSIDE autocast still aligns cleanly to F32.
+            let (sp_mix, cd_mix) = {
+                let _ng = no_grad();
+                inj_gpu.forward(&ctx_to(&ctx_cpu, dev, DType::F16, false)).unwrap()
+            };
+            assert_eq!((sp_mix.dtype(), cd_mix.dtype()), (DType::F32, DType::F32));
+
+            // 5. F16 model + F16 ctx AND F16 model + F32 ctx both produce F16 outputs.
+            let mut inj_f16 = ObjectPriorInjector::new(&cfg, &mut Rng::seed(1401)).unwrap();
+            {
+                let _ng = no_grad();
+                for ((_, pc), (_, pf)) in
+                    inj_cpu.named_parameters().into_iter().zip(inj_f16.named_parameters())
+                {
+                    pf.copy_from(&pc).unwrap();
+                }
+            }
+            inj_f16.to_dtype(DType::F16).unwrap();
+            inj_f16.to_device(dev).unwrap();
+            let _ng = no_grad();
+            let (sp_f16, cd_f16) = inj_f16.forward(&ctx_to(&ctx_cpu, dev, DType::F16, false)).unwrap();
+            assert_eq!((sp_f16.dtype(), cd_f16.dtype()), (DType::F16, DType::F16));
+            assert_close(&sp_f16, &sp_cpu, 3e-2, 3e-2, "bridge gpu f16 spatial");
+            assert_close(&cd_f16, &cd_cpu, 3e-2, 3e-2, "bridge gpu f16 cond");
+            let (sp_f16_m, cd_f16_m) = inj_f16.forward(&ctx_to(&ctx_cpu, dev, DType::F32, false)).unwrap();
+            assert_eq!((sp_f16_m.dtype(), cd_f16_m.dtype()), (DType::F16, DType::F16));
+        }
     }
 }
