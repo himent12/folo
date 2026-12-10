@@ -234,7 +234,7 @@ pub(super) fn device_buf(
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation })
 }
 
-pub(super) fn default_vram_soft_limit(dedicated_bytes: u64) -> u64 {
+pub(crate) fn default_vram_soft_limit(dedicated_bytes: u64) -> u64 {
     if dedicated_bytes == 0 {
         return 0;
     }
@@ -550,10 +550,12 @@ impl GpuContext {
     /// Lock-free snapshot of live, pooled, and peak live GPU buffer bytes and VRAM pressure settings.
     pub fn vram_stats(&self) -> VramStats {
         let v = &self.inner.vram;
+        let live_bytes = v.live_bytes.load(Ordering::Acquire);
+        let peak_live_bytes = v.peak_live_bytes.load(Ordering::Acquire);
         VramStats {
-            live_bytes: v.live_bytes.load(Ordering::Relaxed),
+            live_bytes,
             pooled_bytes: v.pooled_bytes.load(Ordering::Relaxed),
-            peak_live_bytes: v.peak_live_bytes.load(Ordering::Relaxed),
+            peak_live_bytes,
             dedicated_bytes: self.inner.summary.memory_bytes,
             soft_limit_bytes: v.soft_limit_bytes.load(Ordering::Relaxed),
             pressure_trims: v.pressure_trims.load(Ordering::Relaxed),

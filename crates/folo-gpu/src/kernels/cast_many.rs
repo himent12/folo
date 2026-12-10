@@ -7,10 +7,12 @@
 //! matching [`crate::kernels::strided::cast`] and `half::f16::from_f32` bit for bit.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
-use crate::context::GpuContext;
+use crate::context::binds::FxMap;
+use crate::context::{GpuContext, buffer_id};
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::strided::{self, Elem};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
@@ -130,14 +132,31 @@ fn check_pair_bufs(it: &CastPair<'_>) -> Result<()> {
     Ok(())
 }
 
-fn check_no_dst_alias(chunk: &[CastPair<'_>]) -> Result<()> {
-    for (i, a) in chunk.iter().enumerate() {
-        for (j, b) in chunk.iter().enumerate() {
-            if a.dst == b.src || (i != j && a.dst == b.dst) {
-                return Err(shape_err(
-                    "cast_many_f32_to_f16: destination buffer aliases another binding in the same batch",
-                ));
+fn check_no_dst_alias(items: &[CastPair<'_>]) -> Result<()> {
+    let mut dsts: FxMap<&wgpu::Buffer> = FxMap::with_capacity_and_hasher(items.len(), Default::default());
+    let mut extra: Vec<&wgpu::Buffer> = Vec::new();
+    for it in items.iter().filter(|it| it.n > 0) {
+        match dsts.entry(buffer_id(it.dst)) {
+            Entry::Vacant(v) => {
+                v.insert(it.dst);
             }
+            Entry::Occupied(o) => {
+                if *o.get() == it.dst || extra.contains(&it.dst) {
+                    return Err(shape_err(
+                        "cast_many_f32_to_f16: destination buffer aliases another destination in the same batch",
+                    ));
+                }
+                extra.push(it.dst);
+            }
+        }
+    }
+    for it in items.iter().filter(|it| it.n > 0) {
+        if dsts.get(&buffer_id(it.src)).is_some_and(|&d| d == it.src)
+            || (!extra.is_empty() && extra.contains(&it.src))
+        {
+            return Err(shape_err(
+                "cast_many_f32_to_f16: destination buffer aliases a source buffer in the same batch",
+            ));
         }
     }
     Ok(())
@@ -149,7 +168,6 @@ fn item_wgs(n: usize, vec4: bool) -> u64 {
 }
 
 fn dispatch_chunk(ctx: &GpuContext, chunk: &[CastPair<'_>], vec4: bool) -> Result<()> {
-    check_no_dst_alias(chunk)?;
     let mut starts = Vec::with_capacity(chunk.len());
     let mut counts = Vec::with_capacity(chunk.len());
     let mut total_wgs = 0u64;
@@ -201,6 +219,7 @@ pub fn cast_many_f32_to_f16_capped(ctx: &GpuContext, items: &[CastPair<'_>], max
     for it in items {
         check_pair_bufs(it)?;
     }
+    check_no_dst_alias(items)?;
     let j_max = max_pairs.min(MAX_PAIRS).min(ctx.caps().max_storage_buffers as usize / 2);
     if j_max < 2 {
         for it in items {
@@ -211,7 +230,11 @@ pub fn cast_many_f32_to_f16_capped(ctx: &GpuContext, items: &[CastPair<'_>], max
         return Ok(());
     }
     let max_wg = ctx.caps().max_workgroups_per_dim as u64;
-    let max_total_wgs = max_wg.saturating_mul(max_wg).min(u32::MAX as u64);
+    let max_total_wgs = if max_wg > 65535 && max_wg < u32::MAX as u64 {
+        (u32::MAX as u64 / max_wg) * max_wg
+    } else {
+        max_wg.saturating_mul(max_wg).min(u32::MAX as u64)
+    };
 
     let (mut aligned, mut unaligned) = (Vec::new(), Vec::new());
     for &it in items {

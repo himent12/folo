@@ -65,8 +65,16 @@ fn edge_f32_values(len: usize, rng: &mut Rng) -> Vec<f32> {
         -1e10,
         f32::INFINITY,
         f32::NEG_INFINITY,
-        f32::from_bits(0x7fc0_0001), // quiet NaN with payload
-        f32::from_bits(0xffc0_0123), // negative NaN with payload
+        f32::from_bits(0x7fc0_0001), // quiet NaN with low payload
+        f32::from_bits(0xffc0_0123), // negative quiet NaN with low payload
+        f32::from_bits(0x7fc2_4000), // upper-payload quiet NaN
+        f32::from_bits(0xffc0_2000), // negative upper-payload quiet NaN
+        f32::from_bits(0x7f80_0001), // signaling NaN with low payload
+        f32::from_bits(0x7f80_2000), // signaling NaN with upper payload
+        f32::from_bits(0x387f_f000), // subnormal-to-normal RNE boundary
+        f32::from_bits(0x387f_efff), // subnormal-to-normal RNE boundary - 1 ULP
+        f32::from_bits(0x387f_e000), // exact subnormal-to-normal RNE tie (1023.5 * 2^-24)
+        f32::from_bits(0x387f_dfff), // 1 ULP below subnormal-to-normal tie
         2.0f32.powi(-14),            // smallest normal f16
         -2.0f32.powi(-14),
         2.0f32.powi(-15), // subnormal f16
@@ -114,7 +122,13 @@ fn cast_many_bit_exact_aligned_odd_edges_and_webgpu_cap() {
             .map(|((s, d), &n)| CastPair { src: s.raw(), dst: d.raw(), n })
             .collect();
 
-        let (res, ops) = trace_ops(&ctx, || cast_many_f32_to_f16_capped(&ctx, &pairs, cap));
+        let (res, ops) = trace_ops(&ctx, || {
+            if cap == folo_gpu::kernels::cast_many::MAX_PAIRS {
+                cast_many_f32_to_f16(&ctx, &pairs)
+            } else {
+                cast_many_f32_to_f16_capped(&ctx, &pairs, cap)
+            }
+        });
         res.unwrap();
         ctx.sync().unwrap();
 
@@ -151,21 +165,66 @@ fn cast_many_bit_exact_aligned_odd_edges_and_webgpu_cap() {
         }
     }
 
-    // Aliasing destination with source or another destination must fail cleanly before dispatch.
+    // Aliasing destination with source or another destination must fail cleanly BEFORE any dispatch:
+    // covers same-chunk, `j_max = 1` fallback, cross-partition (aligned vs unaligned), and cross-chunk.
     let b0 = ctx.alloc(64).unwrap();
     let b1 = ctx.alloc(64).unwrap();
-    let err_self = cast_many_f32_to_f16(
-        &ctx,
+    let b2 = ctx.alloc(64).unwrap();
+    let b3 = ctx.alloc(64).unwrap();
+    let b4 = ctx.alloc(64).unwrap();
+    let assert_alias_rejected = |label: &str, pairs: &[CastPair<'_>], cap: usize| {
+        let (res, ops) = trace_ops(&ctx, || cast_many_f32_to_f16_capped(&ctx, pairs, cap));
+        let err = res.unwrap_err();
+        assert!(matches!(err, GpuError::Shape(_)), "{label}: expected Shape error on alias, got {err:?}");
+        assert!(
+            ops.is_empty(),
+            "{label}: expected 0 dispatches before alias rejection, got {:?}",
+            ops.iter().map(|o| o.name).collect::<Vec<_>>()
+        );
+    };
+    assert_alias_rejected(
+        "same-chunk self-alias",
         &[CastPair { src: b0.raw(), dst: b0.raw(), n: 8 }, CastPair { src: b1.raw(), dst: b1.raw(), n: 8 }],
-    )
-    .unwrap_err();
-    assert!(matches!(err_self, GpuError::Shape(_)), "expected Shape error on alias, got {err_self:?}");
-    let err_dup = cast_many_f32_to_f16(
-        &ctx,
+        folo_gpu::kernels::cast_many::MAX_PAIRS,
+    );
+    assert_alias_rejected(
+        "same-chunk duplicate dst",
         &[CastPair { src: b0.raw(), dst: b1.raw(), n: 8 }, CastPair { src: b0.raw(), dst: b1.raw(), n: 8 }],
-    )
-    .unwrap_err();
-    assert!(matches!(err_dup, GpuError::Shape(_)), "expected Shape error on dup dst, got {err_dup:?}");
+        folo_gpu::kernels::cast_many::MAX_PAIRS,
+    );
+    assert_alias_rejected(
+        "j_max=1 self-alias after valid item",
+        &[CastPair { src: b0.raw(), dst: b1.raw(), n: 8 }, CastPair { src: b2.raw(), dst: b2.raw(), n: 8 }],
+        1,
+    );
+    assert_alias_rejected(
+        "cross-partition aligned dst == unaligned src",
+        &[CastPair { src: b0.raw(), dst: b1.raw(), n: 8 }, CastPair { src: b1.raw(), dst: b2.raw(), n: 3 }],
+        folo_gpu::kernels::cast_many::MAX_PAIRS,
+    );
+    assert_alias_rejected(
+        "cross-partition aligned dst == unaligned dst",
+        &[CastPair { src: b0.raw(), dst: b1.raw(), n: 8 }, CastPair { src: b2.raw(), dst: b1.raw(), n: 3 }],
+        folo_gpu::kernels::cast_many::MAX_PAIRS,
+    );
+    assert_alias_rejected(
+        "cross-chunk duplicate dst",
+        &[
+            CastPair { src: b0.raw(), dst: b1.raw(), n: 8 },
+            CastPair { src: b2.raw(), dst: b3.raw(), n: 8 },
+            CastPair { src: b4.raw(), dst: b1.raw(), n: 8 },
+        ],
+        2,
+    );
+    assert_alias_rejected(
+        "cross-chunk dst == src",
+        &[
+            CastPair { src: b0.raw(), dst: b1.raw(), n: 8 },
+            CastPair { src: b2.raw(), dst: b3.raw(), n: 8 },
+            CastPair { src: b1.raw(), dst: b4.raw(), n: 8 },
+        ],
+        2,
+    );
 
     // Ensure cast_many_f32_to_f16 is registered in the precompile registry.
     assert!(
@@ -268,6 +327,18 @@ fn prewarm_f16_caches_batches_dispatches_and_invalidates_on_write() {
     assert!(!h2_new.same_storage(&hits.1[2]));
     assert!(h0_new.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 3.5));
     assert!(h2_new.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == -2.25));
+
+    // A contiguous offset-0 prefix subview placed BEFORE the full tensor sharing its storage must
+    // not block prewarming the full tensor.
+    {
+        let _g = no_grad();
+        params[0].mul_scalar_assign(1.0).unwrap();
+    }
+    assert!(!params[0].has_f16_cache());
+    let prefix_sub = params[0].narrow(0, 0, 4).unwrap();
+    assert!(prefix_sub.is_contiguous() && prefix_sub.layout().offset() == 0);
+    assert_eq!(Tensor::prewarm_f16_caches(&[&prefix_sub, &params[0]]).unwrap(), 1);
+    assert!(params[0].has_f16_cache());
 
     // On a `!shader_f16` context (`computes_f16 == false`), `prewarm_f16_caches` must be a strict no-op.
     let no_f16_opts = GpuOptions { enable_f16: false, tensor_cores: false, ..GpuOptions::from_env() };
@@ -551,6 +622,10 @@ fn vram_limits_soft_trim_and_forward_plan_safety() {
 
     let sentinel_vals: Vec<f32> = (0..65_536).map(|i| (i as f32) * 0.01 - 100.0).collect();
     let sentinel = Tensor::from_vec(sentinel_vals.clone(), [65_536]).unwrap().to_device(dev).unwrap();
+
+    // Disable proactive soft-limit trimming while populating idle pool buckets so an external
+    // `FOLO_GPU_VRAM_SOFT_LIMIT_MB` environment variable cannot make this test flaky.
+    ctx.set_vram_soft_limit(Some(0));
 
     // Populate >= 40 MiB of idle pooled buffers across distinct size classes.
     {

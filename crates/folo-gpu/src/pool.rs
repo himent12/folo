@@ -135,9 +135,9 @@ impl BufferPool {
 
     #[inline]
     fn sync_vram(&self) {
-        self.vram.live_bytes.store(self.stats.live_bytes, Ordering::Relaxed);
+        self.vram.peak_live_bytes.store(self.stats.peak_live_bytes, Ordering::Release);
+        self.vram.live_bytes.store(self.stats.live_bytes, Ordering::Release);
         self.vram.pooled_bytes.store(self.stats.cached_bytes, Ordering::Relaxed);
-        self.vram.peak_live_bytes.store(self.stats.peak_live_bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn retired_flag(&self) -> Arc<AtomicBool> {
@@ -444,5 +444,29 @@ mod tests {
             assert!(c >= prev);
             prev = c;
         }
+    }
+
+    #[test]
+    fn cache_cap_for_saturates_under_soft_limit_without_underflow() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let vram = Arc::new(VramCounters::default());
+        let pool = BufferPool::with_vram(2 * GIB, vram.clone());
+
+        // Soft limit disabled (0): unconstrained by soft limit.
+        assert_eq!(pool.cache_cap_for(512 * MIB, 512 * MIB, 1024 * MIB), 2 * GIB);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 6 * GIB), 4 * GIB);
+
+        // Soft limit above live bytes: capped to remaining headroom `soft - live`.
+        vram.soft_limit_bytes.store(3 * GIB, Ordering::Relaxed);
+        assert_eq!(pool.cache_cap_for(GIB, GIB, 2 * GIB), 2 * GIB);
+        assert_eq!(pool.cache_cap_for(2560 * MIB, 2560 * MIB, 3 * GIB), 512 * MIB);
+
+        // Soft limit equal to or below live bytes: saturates cleanly to 0 with no underflow.
+        assert_eq!(pool.cache_cap_for(3 * GIB, 3 * GIB, 4 * GIB), 0);
+        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 8 * GIB), 0);
+        vram.soft_limit_bytes.store(1, Ordering::Relaxed);
+        assert_eq!(pool.cache_cap_for(10 * GIB, 10 * GIB, 20 * GIB), 0);
+        assert_eq!(pool.cache_cap_for(u64::MAX, u64::MAX, u64::MAX), 0);
     }
 }

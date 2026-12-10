@@ -44,11 +44,13 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   and the folo-core backend (`folo_gpu::init()`) use it.
 - **Errors.** Validation and out-of-memory errors are captured, not panicked on. Uncaptured validation/internal errors
   are returned by `sync()` and readbacks as `GpuError::Wgpu`, while `wgpu::Error::OutOfMemory` is classified as
-  `GpuError::OutOfMemory` (recognised on `folo_core::Error` via `folo_gpu::is_out_of_memory`). Fresh driver buffer
-  allocations of `>= 4 MiB`, allocations above the soft VRAM pressure threshold, and staging allocations run inside a
-  synchronous native `ErrorFilter::OutOfMemory` scope (zero overhead on pool hits): on OOM, the invalid handle is
-  dropped immediately, `release_memory()` reclaims all idle caches, and the allocation retries once before returning
-  `GpuError::OutOfMemory` with live/pooled/dedicated VRAM diagnostics. A kernel that fails to compile returns an error
+  `GpuError::OutOfMemory` (recognised on `folo_core::Error` via `folo_gpu::is_out_of_memory`). Every fresh
+  pool-miss, cached-anchor, and staging driver buffer allocation runs inside a synchronous native
+  `ErrorFilter::OutOfMemory` scope (zero overhead on pool hits): on OOM, the invalid handle is dropped immediately,
+  `release_memory()` reclaims all idle caches, and the allocation retries once before returning `GpuError::OutOfMemory`
+  with live/pooled/dedicated VRAM diagnostics; forward-plan intermediate and uniform buffer allocations are also
+  OOM-scoped and cleanly skip plan caching on OOM without invalidating existing caches. A kernel that fails to compile
+  returns an error
   from the call that needed it.
   A lost device (driver reset / TDR, `destroy`) is `GpuError::DeviceLost`: wgpu panics inside `Device::poll` then, so
   FOLO polls under `catch_unwind`, remembers the loss (`lost_reason()`) and fails every later wait; folo-core sees it

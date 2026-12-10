@@ -104,9 +104,8 @@ impl Sgd {
                 update_param(p, g, bufs[gi][pi].as_ref(), grp, scale_of(gi))
             })?;
         }
-        refresh_f16_shadows(groups, &f16_shadows)?;
         self.step += 1;
-        Ok(())
+        refresh_f16_shadows(&self.groups, &f16_shadows)
     }
 }
 

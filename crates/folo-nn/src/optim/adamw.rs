@@ -168,7 +168,6 @@ impl Optimizer for AdamW {
                 update(&grp.params[pi].1, g, m, v, params_for(grp, param_steps[gi][pi]), grp.cautious)
             })?;
         }
-        refresh_f16_shadows(groups, &f16_shadows)?;
         for (gi, g) in self.groups.iter().enumerate() {
             for (pi, (_, p)) in g.params.iter().enumerate() {
                 if grads.grad(p).is_some() {
@@ -177,7 +176,7 @@ impl Optimizer for AdamW {
             }
         }
         self.step += 1;
-        Ok(())
+        refresh_f16_shadows(&self.groups, &f16_shadows)
     }
 
     fn step_count(&self) -> u64 {
