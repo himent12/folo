@@ -16,7 +16,7 @@ use folo_omni::{
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
-use folo_world::{OdeSolver, SampleConfig, WorldValueHead};
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldValueHead};
 use image::{ImageBuffer, Rgb, imageops::FilterType};
 
 use crate::{
@@ -124,7 +124,7 @@ pub struct ImaginedRgb {
 /// Persistent real-time FOLO-Omni live inference session.
 pub struct LiveSession {
     pub(super) td: TemporalDetectEngine<FoloOmniModel>,
-    reflex: OmniReflexRunner,
+    pub(super) reflex: OmniReflexRunner,
     /// Lazily initialized on the first MPC tick so `reflex`/`hybrid`/`fast_actor` avoid 2x VRAM.
     pub(super) batched: Option<BatchedOmniRolloutEngine<FoloOmniModel>>,
     prior_mode: BatchedPriorMode,
@@ -151,7 +151,8 @@ pub struct LiveSession {
     default_fast_actor_only: bool,
     no_imagined_rgb: bool,
     pub(super) td_initialized: bool,
-    td_bootstrapped: bool,
+    pub(super) td_bootstrapped: bool,
+    pub(super) td_in_sync: bool,
     pub(super) tick_idx: u64,
     reset_epoch: u64,
 }
@@ -165,6 +166,9 @@ impl LiveSession {
         opts: LiveSessionOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let cfg = model.config().clone();
+        if let Some(ref ac) = ac_opt {
+            validate_live_discrete_ac(ac)?;
+        }
         let [res_w_usize, res_h_usize] = cfg.image_size;
         let res_w = u32::try_from(res_w_usize)?;
         let res_h = u32::try_from(res_h_usize)?;
@@ -224,10 +228,11 @@ impl LiveSession {
             reflex_stride,
             default_horizon,
             default_sample_steps,
-            default_fast_actor_only: opts.default_fast_actor_only || default_mode == LiveMode::FastActor,
+            default_fast_actor_only: default_mode == LiveMode::FastActor,
             no_imagined_rgb: opts.no_imagined_rgb,
             td_initialized: false,
             td_bootstrapped: false,
+            td_in_sync: true,
             tick_idx: 0,
             reset_epoch: 0,
         })
@@ -280,6 +285,7 @@ impl LiveSession {
         self.cursor.reset();
         self.td_initialized = false;
         self.td_bootstrapped = false;
+        self.td_in_sync = true;
         self.tick_idx = 0;
         self.reset_epoch = self.reset_epoch.wrapping_add(1);
     }
@@ -574,6 +580,25 @@ impl LiveSession {
         self.cursor.reset();
         self.td_initialized = false;
         self.td_bootstrapped = false;
+        self.td_in_sync = true;
+    }
+
+    fn resync_td_from_ring(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let seed = self.reset_epoch.wrapping_mul(1009).wrapping_add(7);
+        self.td.set_emit_anticipated(false);
+        let ring = self.frame_ring.make_contiguous();
+        let acts = self.act_ring.make_contiguous();
+        if ring.is_empty() {
+            return Ok(());
+        }
+        let _ = self.td.reset(&ring[0], seed)?;
+        for (i, ring_frame) in ring.iter().enumerate().skip(1) {
+            let act_opt = acts.get(i - 1);
+            let _ = self.td.detect_next(ring_frame, act_opt)?;
+        }
+        self.td_bootstrapped = true;
+        self.td_in_sync = true;
+        Ok(())
     }
 
     /// Process one live frame and return `(LiveTickResponse, Option<ImaginedRgb>)`.
@@ -619,6 +644,14 @@ impl LiveSession {
             mode_str,
         ) = if use_single_plan_reflex {
             let r_start = Instant::now();
+            if let Some(ref ac) = self.ac_opt
+                && let Err(e) = validate_live_discrete_ac(ac)
+            {
+                if !was_initialized {
+                    self.reset_uninitialized();
+                }
+                return Err(e);
+            }
             let reflex_out = match self.reflex.step(self.td.model(), self.ac_opt.as_ref(), &frame) {
                 Ok(out) => out,
                 Err(e) => {
@@ -659,6 +692,7 @@ impl LiveSession {
             let p_ms = p_start.elapsed().as_secs_f64() * 1000.0;
             self.push_ring_frame(frame, was_initialized.then_some(Action::Discrete(obs_action_id)));
             self.td_initialized = true;
+            self.td_in_sync = false;
             (
                 det_ms,
                 p_ms,
@@ -676,21 +710,45 @@ impl LiveSession {
             )
         } else {
             let want_anticipated = eff_mode == LiveMode::Hybrid;
-            self.td.set_emit_anticipated(want_anticipated);
             let td_start = Instant::now();
-            let td_out = if !self.td_bootstrapped {
-                let seed = self.reset_epoch.wrapping_mul(1009).wrapping_add(7);
-                let out = self.td.reset(&frame, seed)?;
-                self.push_ring_frame(frame, None);
-                self.td_bootstrapped = true;
-                self.td_initialized = true;
-                out
+            let td_out = if eff_mode == LiveMode::Hybrid {
+                self.td.set_emit_anticipated(true);
+                if !self.td_bootstrapped {
+                    let seed = self.reset_epoch.wrapping_mul(1009).wrapping_add(7);
+                    let out = self.td.reset(&frame, seed)?;
+                    self.td_bootstrapped = true;
+                    self.td_in_sync = true;
+                    out
+                } else if !self.td_in_sync {
+                    // Strided Hybrid refresh: advance temporal state without applying a mismatched
+                    // single-frame action from `t-1 -> t` to the previous strided anchor.
+                    let out = self.td.detect_next(&frame, None)?;
+                    self.td_in_sync = true;
+                    out
+                } else {
+                    let prev_act = Action::Discrete(obs_action_id);
+                    self.td.detect_next(&frame, Some(&prev_act))?
+                }
             } else {
-                let prev_act = Action::Discrete(obs_action_id);
-                let out = self.td.detect_next(&frame, Some(&prev_act))?;
-                self.push_ring_frame(frame, Some(prev_act));
-                self.td_initialized = true;
-                out
+                // Non-hybrid System-2 (`mpc` or `vh_opt` fast-actor): if earlier reflex ticks
+                // advanced `frame_ring` ahead of `self.td`, replay the ring so `td` and `frame_ring`
+                // stay 100% causally aligned before stepping `frame`.
+                if (!self.td_bootstrapped || !self.td_in_sync) && !self.frame_ring.is_empty() {
+                    self.resync_td_from_ring()?;
+                }
+                self.td.set_emit_anticipated(want_anticipated);
+                if !self.td_bootstrapped {
+                    let seed = self.reset_epoch.wrapping_mul(1009).wrapping_add(7);
+                    let out = self.td.reset(&frame, seed)?;
+                    self.td_bootstrapped = true;
+                    self.td_in_sync = true;
+                    out
+                } else {
+                    let prev_act = Action::Discrete(obs_action_id);
+                    let out = self.td.detect_next(&frame, Some(&prev_act))?;
+                    self.td_in_sync = true;
+                    out
+                }
             };
             let det_ms = td_start.elapsed().as_secs_f64() * 1000.0;
             let cur_boxes = dets_to_live_boxes(&td_out.detections, wf, hf);
@@ -699,9 +757,15 @@ impl LiveSession {
             if eff_mode == LiveMode::Hybrid {
                 self.reflex
                     .set_world_prior(self.td.pending_prior().cloned(), self.td.latest_memory().cloned());
-                self.reflex.set_prev_n3(self.td.latest_prev_n3().cloned());
+                if let Some(pn3) = self.td.latest_prev_n3() {
+                    self.reflex.set_prev_n3(Some(pn3.clone()));
+                } else if self.context_len >= 2 {
+                    self.reflex.seed_prev_n3_from_frame(self.td.model(), &frame)?;
+                }
                 self.reflex.advance_external_frame();
             }
+            self.push_ring_frame(frame, was_initialized.then_some(Action::Discrete(obs_action_id)));
+            self.td_initialized = true;
 
             let p_start = Instant::now();
             let plan_res = if eff_mode == LiveMode::Mpc {
@@ -805,5 +869,15 @@ impl LiveSession {
         };
         self.tick_idx += 1;
         Ok((resp, imag_rgb))
+    }
+}
+
+fn validate_live_discrete_ac(ac: &OmniActorCritic) -> Result<(), Box<dyn std::error::Error>> {
+    match ac.config().action {
+        WorldActionConfig::Discrete { num_actions } if num_actions == NUM_ACTIONS => Ok(()),
+        ref other => {
+            Err(format!("LiveSession requires a Discrete({NUM_ACTIONS}) OmniActorCritic, got {other:?}")
+                .into())
+        }
     }
 }

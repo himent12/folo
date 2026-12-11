@@ -184,7 +184,7 @@ pub fn parse_live_cli(args: &[String]) -> Result<LiveCliConfig, Box<dyn std::err
         want_f16: has_flag(args, "--f16"),
         full_encode_prior: has_flag(args, "--full-encode-prior"),
         stdin_frames,
-        fast_actor_only: fast_actor_only || mode == LiveMode::FastActor,
+        fast_actor_only: mode == LiveMode::FastActor,
         no_imagined_rgb: has_flag(args, "--no-imagined-rgb"),
     })
 }

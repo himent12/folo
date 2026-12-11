@@ -408,9 +408,11 @@ By default, `omni-poe2 live` loads weights from `<work-dir>/<out-subdir>/`:
 cargo build --release -p folo-omni --example omni-poe2
 
 # 2. Benchmark synthetic live-tick latency (no screen capture or Python needed)
+#    Modes: `--mode reflex` (60+ Hz zero-dynamics single GPU plan), `--mode hybrid --reflex-stride 15`
+#    (dual-rate System-1 reflex + System-2 world-model refresh), `--mode fast`, or `--mode mpc`.
 cargo run --release -p folo-omni --example omni-poe2 -- live \
-  --work-dir work-omni-poe2 --out-subdir out_v2 \
-  --device gpu --tensor-cores --f16 --horizon 2 --sample-steps 2 --benchmark-ticks 20
+  --work-dir work-omni-poe2 --out-subdir out_v3 \
+  --device gpu --tensor-cores --f16 --mode reflex --benchmark-ticks 100 --warmup 5
 
 # 3. Live Co-Pilot HUD attached to the Path of Exile 2 window (default 4 Hz causal cadence, F16 + TC)
 python examples/omni-poe2/scripts/live_poe2_hud.py \
@@ -444,7 +446,10 @@ python examples/omni-poe2/scripts/live_poe2_hud.py \
   `--region <x,y,w,h>`, or `--video <path.mp4>` (loops by default with automatic temporal-memory reset on wrap; pass
   `--no-loop` to stop at EOF, or `--headless-out <out.mp4>` for non-interactive MP4 rendering).
 - **Cadence & planner knobs:** `--model-hz <Hz>` (default `4.0` to match the 4 Hz training step; `0` = uncapped),
-  `--horizon <1..4>`, `--sample-steps <1..8>`, `--fast-actor-only`, `--full-encode-prior`, `--target-fps <N>`.
+  `--mode <reflex|hybrid|fast|mpc>`, `--reflex-stride <N>` (System-2 refresh period in `hybrid` mode, default `15`),
+  `--warmup <N>` (unmeasured benchmark warmup ticks), `--horizon <1..4>`, `--sample-steps <1..8>`, `--fast-actor-only`,
+  `--full-encode-prior`, `--target-fps <N>`, plus `FLV1` per-frame override bit `FLAG_REFLEX_ONLY` (`1 << 2`) and
+  structured `control` telemetry (`aim_x`, `aim_y`, `move_dx`, `move_dy`, `buttons`) on every `FLR1` tick.
 - **Interactive hotkeys:**
 
 | Key | Action |

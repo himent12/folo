@@ -149,6 +149,41 @@ impl OmniReflexRunner {
         self.prev_n3 = prev_n3;
     }
 
+    /// Seed `prev_n3` directly from `frame` using pure perception (`encoder -> neck`), e.g. after a
+    /// System-2 [`super::TemporalDetectEngine`] tick on a model with `object_prior = false`.
+    pub fn seed_prev_n3_from_frame<M: OmniModel>(&mut self, model: &M, frame: &Image) -> Result<()> {
+        let omni = model.omni_model();
+        if omni.config().context_len < 2 {
+            self.prev_n3 = None;
+            return Ok(());
+        }
+        let device = omni.device();
+        let dtype = omni.weight_dtype();
+        let [ew, eh] = omni.config().image_size;
+        if frame.width as usize != ew || frame.height as usize != eh {
+            return Err(OmniError::Invalid(format!(
+                "OmniReflexRunner::seed_prev_n3_from_frame: frame {}x{} != {ew}x{eh}",
+                frame.width, frame.height
+            )));
+        }
+        let frame_latent =
+            encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::seed_prev_n3")?;
+        let _ng = no_grad();
+        let n3 = with_autocast(false, || -> Result<Tensor> {
+            let pyr = omni.encoder.forward_neck_inputs_opt(&frame_latent, false)?;
+            let neck = omni.neck.forward_from_inputs(&pyr)?;
+            ensure_tight_dense(&neck.n3)
+        })?;
+        self.prev_n3 = Some(n3);
+        Ok(())
+    }
+
+    /// Borrow the cached stride-8 `prev_n3` tensor, if populated.
+    #[inline]
+    pub fn prev_n3(&self) -> Option<&Tensor> {
+        self.prev_n3.as_ref()
+    }
+
     /// Advance `frame_index` by 1 without executing reflex inference (used when a System-2 frame
     /// already processed the current tick in dual-rate hybrid mode).
     pub fn advance_external_frame(&mut self) {
@@ -327,11 +362,12 @@ impl OmniReflexRunner {
         let prior_in = self.resolve_prior_input(omni, device, dtype, h_op, w_op)?;
         let used_prior = prior_in.is_some();
         let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_op, w_op)?;
-        let prev_n3_in = self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)?;
         let context_len = omni.config().context_len;
+        let has_ac = ac.is_some();
+        let prev_n3_in =
+            if has_ac { self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)? } else { None };
         let track_prev_n3 = context_len >= 2;
 
-        let has_ac = ac.is_some();
         let ac_is_q = ac.is_some_and(|a| a.config().use_q_critic);
         let ac_is_geo = ac.is_some_and(|a| a.config().feature_mode == OmniRlFeatureMode::GeoSpatial);
         let ac_is_cont =
@@ -491,8 +527,7 @@ impl OmniReflexRunner {
                     let s3 = if !used_prior && !eval_o2o {
                         cls_maps_det[0].sigmoid()?
                     } else {
-                        let [cls3_raw, _, _] = omni.detect_head.forward_cls_maps_only(&neck_raw)?;
-                        cls3_raw.sigmoid()?
+                        omni.detect_head.forward_p3_cls_map(&neck_raw.n3)?.sigmoid()?
                     };
                     let delta_n3 = if let Some(pi) = prev_n3_idx {
                         neck_raw.n3.sub(ins[pi])?
@@ -642,8 +677,7 @@ impl OmniReflexRunner {
                     let s3 = if !used_prior && !eval_o2o {
                         cls_maps_det[0].sigmoid()?
                     } else {
-                        let [cls3_raw, _, _] = omni.detect_head.forward_cls_maps_only(&neck_raw)?;
-                        cls3_raw.sigmoid()?
+                        omni.detect_head.forward_p3_cls_map(&neck_raw.n3)?.sigmoid()?
                     };
                     let delta_n3 = match &prev_n3_in {
                         Some(pn3) => neck_raw.n3.sub(pn3)?,

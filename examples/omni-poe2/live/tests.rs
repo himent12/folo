@@ -558,3 +558,129 @@ fn live_session_reflex_and_hybrid_modes_emit_control_and_keep_batched_lazy() {
     assert_eq!(tick_json.mode, "reflex");
     assert!(tick_json.control.is_some());
 }
+
+#[test]
+fn live_session_reflex_to_mpc_preserves_ring_and_resyncs_temporal_engine() {
+    let action_cfg = WorldActionConfig::from_action_space(&action_space()).unwrap();
+    let mcfg = OmniModelConfig::new(OmniScale::TinyTest, [64, 64], NUM_CLASSES, 2, action_cfg)
+        .with_class_names(CLASS_NAMES.iter().map(|s| (*s).to_string()).collect())
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true)
+        .with_predictive_fusion(true);
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(51)).unwrap();
+    let ac = OmniActorCritic::new(
+        OmniActorCriticConfig::sota_for_model(&mcfg).with_hidden_dim(32).with_num_critics(2),
+        &mut Rng::seed(52),
+    )
+    .unwrap();
+
+    // Start in Reflex mode for 2 ticks (accumulates 2 real frames + 1 action in ring), then switch to MPC.
+    let mut sess = LiveSession::new(
+        model,
+        Some(ac),
+        None,
+        LiveSessionOptions {
+            default_mode: LiveMode::Mpc,
+            default_horizon: 1,
+            default_sample_steps: 1,
+            no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
+        },
+    )
+    .unwrap();
+    let (r0, _) = sess
+        .infer_frame(
+            synthetic_live_frame(64, 64, 0),
+            LiveInferParams { reflex_only: true, obs_action: 0, ..LiveInferParams::default() },
+        )
+        .unwrap();
+    assert_eq!(r0.mode, "reflex");
+    assert!(!sess.td_bootstrapped && !sess.td_in_sync);
+    assert_eq!(sess.frame_ring.len(), 1);
+
+    let (r1, _) = sess
+        .infer_frame(
+            synthetic_live_frame(64, 64, 1),
+            LiveInferParams { reflex_only: true, obs_action: 3, ..LiveInferParams::default() },
+        )
+        .unwrap();
+    assert_eq!(r1.mode, "reflex");
+    assert_eq!(sess.frame_ring.len(), 2);
+    assert_eq!(sess.act_ring.len(), 1);
+
+    // Tick 2 switches to MPC: must preserve prior context ring (len 2) and resync TemporalDetectEngine!
+    let (r2, _) = sess
+        .infer_frame(
+            synthetic_live_frame(64, 64, 2),
+            LiveInferParams { obs_action: 5, ..LiveInferParams::default() },
+        )
+        .unwrap();
+    assert_eq!(r2.mode, "mpc");
+    assert!(sess.td_bootstrapped && sess.td_in_sync);
+    assert_eq!(sess.frame_ring.len(), 2, "switching from reflex to MPC must preserve rolling context ring");
+    assert_eq!(sess.act_ring.len(), 1);
+    assert_eq!(sess.td.rollout_state().step, 2, "TemporalDetectEngine must replay ring frames causally");
+}
+
+#[test]
+fn live_session_hybrid_preserves_prev_n3_when_object_prior_disabled_and_rejects_continuous_ac() {
+    let action_cfg = WorldActionConfig::from_action_space(&action_space()).unwrap();
+    let mcfg = OmniModelConfig::new(OmniScale::TinyTest, [64, 64], NUM_CLASSES, 2, action_cfg)
+        .with_class_names(CLASS_NAMES.iter().map(|s| (*s).to_string()).collect())
+        .with_memory_channels(8)
+        .with_object_prior(false)
+        .with_predictive_fusion(true);
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(61)).unwrap();
+    let ac = OmniActorCritic::new(
+        OmniActorCriticConfig::sota_for_model(&mcfg).with_hidden_dim(32).with_num_critics(2),
+        &mut Rng::seed(62),
+    )
+    .unwrap();
+
+    let mut hybrid = LiveSession::new(
+        model.clone_weights().unwrap(),
+        Some(ac),
+        None,
+        LiveSessionOptions {
+            default_mode: LiveMode::Hybrid,
+            reflex_stride: 3,
+            no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
+        },
+    )
+    .unwrap();
+    // Tick 0 is Hybrid System-2 refresh on a model with `object_prior = false`: prev_n3 must still be seeded!
+    let _ = hybrid.infer_frame(synthetic_live_frame(64, 64, 0), LiveInferParams::default()).unwrap();
+    assert!(
+        hybrid.reflex.prev_n3().is_some(),
+        "Hybrid refresh with object_prior=false must seed reflex prev_n3 for next tick delta_n3"
+    );
+    // Ticks 1..3 run cleanly (including tick 3 strided refresh without stale action mismatch).
+    for i in 1..=3usize {
+        let (resp, _) = hybrid
+            .infer_frame(
+                synthetic_live_frame(64, 64, i),
+                LiveInferParams { obs_action: (i % NUM_ACTIONS) as u32, ..LiveInferParams::default() },
+            )
+            .unwrap();
+        assert_eq!(resp.mode, "hybrid");
+        assert!(hybrid.reflex.prev_n3().is_some());
+    }
+
+    // 8-D Continuous OmniActorCritic must be rejected cleanly by LiveSession (never treated as 8 discrete scores).
+    let mut cont_ac_cfg = OmniActorCriticConfig::for_model(&mcfg).with_hidden_dim(32).with_num_critics(2);
+    cont_ac_cfg.action = WorldActionConfig::Continuous { dim: NUM_ACTIONS };
+    cont_ac_cfg.use_q_critic = false;
+    let cont_ac = OmniActorCritic::new(cont_ac_cfg, &mut Rng::seed(63)).unwrap();
+    assert!(
+        LiveSession::new(
+            model,
+            Some(cont_ac),
+            None,
+            LiveSessionOptions { default_mode: LiveMode::Reflex, ..LiveSessionOptions::default() },
+        )
+        .is_err(),
+        "LiveSession must reject continuous OmniActorCritic policies"
+    );
+}
