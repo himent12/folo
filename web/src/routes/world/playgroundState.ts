@@ -126,6 +126,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   const cfHorizon = signal<number>(4);
   const cfRunning = signal<boolean>(false);
   const cfBranches = signal<CounterfactualBranchView[]>([]);
+  const cfOrigin = signal(0);
   const cfLatencyMs = signal<number | null>(null);
   const cfError = signal<unknown>(null);
 
@@ -666,6 +667,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     const seq = sessionSeq;
     const api = sessionApi ?? hub.api;
 
+    const origin = stepCount.peek();
     cfRunning.set(true);
     cfError.set(null);
     try {
@@ -698,6 +700,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         }
         if (!alive || seq !== sessionSeq) return;
         cfBranches.set(views);
+        cfOrigin.set(origin);
         cfLatencyMs.set(res.latency_ms);
       } else {
         const res = await browser.rollout(branches, { solver: solver.peek(), denoiseSteps: denoiseSteps.peek() });
@@ -714,6 +717,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
             anyDone: b.dones.some((d) => d === true),
           };
         }));
+        cfOrigin.set(origin);
         cfLatencyMs.set(res.latencyMs);
       }
     } catch (e) {
@@ -739,7 +743,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     frame, stepCount, lastReward, lastDone, lastLatencyMs, fps, latencyHistory, rewardHistory,
     continuousValues, busy, error,
     browserDisabledReason, webgpuDisabledReason, cpuDisabledReason,
-    counterfactualChoices, cfSelected, cfHorizon, cfRunning, cfBranches, cfLatencyMs, cfError,
+    counterfactualChoices, cfSelected, cfHorizon, cfRunning, cfBranches, cfOrigin, cfLatencyMs, cfError,
     startSession, reset, step, toggleCounterfactual, runCounterfactuals,
   };
 }

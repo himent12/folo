@@ -148,12 +148,12 @@ export default function World() {
   const facts = computed<string[] | null>(() => {
     if (unsupported.get()) return null;
     const m = models.data, d = datasets.data, r = runs.data;
-    if (!m && !d && !r) return null;
-    const active = (r ?? []).filter((x) => x.status === 'running' || x.status === 'queued').length;
+    if (!m || !d || !r) return null;
+    const active = r.filter((x) => x.status === 'running' || x.status === 'queued').length;
     return [
-      `${num(m?.length ?? 0)} ${(m?.length ?? 0) === 1 ? 'model' : 'models'}`,
-      `${num(d?.length ?? 0)} ${(d?.length ?? 0) === 1 ? 'dataset' : 'datasets'}`,
-      `${num(r?.length ?? 0)} ${(r?.length ?? 0) === 1 ? 'run' : 'runs'}`,
+      `${num(m.length)} ${m.length === 1 ? 'model' : 'models'}`,
+      `${num(d.length)} ${d.length === 1 ? 'dataset' : 'datasets'}`,
+      `${num(r.length)} ${r.length === 1 ? 'run' : 'runs'}`,
       active ? `${active} active` : '',
     ].filter(Boolean);
   });
@@ -184,7 +184,7 @@ export default function World() {
           <EmptyState
             icon={Globe}
             title="World models are not enabled on this server"
-            description="Interactive world models require a `folo serve` build that advertises the `world_models` feature on `/api/system`."
+            description="Connect to a server that supports the `world_models` feature."
             actions={() => <Button icon={ArrowLeft} href={href('/playground')}>Back to Playground</Button>}
           />
         </Panel>

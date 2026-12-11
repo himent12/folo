@@ -1,10 +1,11 @@
 // Interactive World Playground tab: pixelated stage (with Real vs Model split in browser), action controls, ODE sampler, counterfactual branching, and live telemetry.
 import GitBranch from '$icons/git-branch';
-import Keyboard from '$icons/keyboard';
+import ArrowUp from '$icons/arrow-up';
+import Check from '$icons/check';
 import Play from '$icons/play';
 import RotateCcw from '$icons/rotate-ccw';
 import Sparkles from '$icons/sparkles';
-import { computed, css, effect, For, Index, onCleanup } from 'fw';
+import { computed, css, effect, For, Index, onCleanup, signal } from 'fw';
 import type { WorldCheckpointKind, WorldDataset, WorldEnvInfo, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
 import Sparkline from '$lib/charts/Sparkline';
 import { ms, num } from '$lib/format';
@@ -18,7 +19,6 @@ import Field from '$lib/ui/Field';
 import Ident from '$lib/ui/Ident';
 import Input from '$lib/ui/Input';
 import KpiStrip from '$lib/ui/KpiStrip';
-import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
@@ -26,7 +26,7 @@ import Slider from '$lib/ui/Slider';
 import Stat from '$lib/ui/Stat';
 import Switch from '$lib/ui/Switch';
 import { createPlaygroundState, type InitSourceMode, type RunCheckpointTarget, type WorldRunOn } from './playgroundState';
-import { drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyHintForAction, keyToDiscreteAction } from './worldCanvas';
+import { actionKeys, drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyToDiscreteAction } from './worldCanvas';
 
 export interface PlaygroundTabProps {
   models: WorldModel[];
@@ -97,21 +97,32 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     if (f.realRgba) drawRgbaToCanvas(realCanvas, f.realRgba, f.width, f.height);
   });
 
+  const keys = computed(() => {
+    const space = st.actionSpace.get();
+    return space?.kind === 'discrete' ? actionKeys(space.names) : [];
+  });
+  const directional = computed(() => keys.get().length > 1 && keys.get().every((k) => k.slot));
+  const pressing = signal<number | null>(null);
+  async function stepDiscrete(index: number) {
+    if (st.busy.peek() || st.cfRunning.peek()) return;
+    pressing.set(index);
+    try { await st.step(index); } finally { pressing.set(null); }
+  }
+
   // Live keyboard controls for discrete action spaces (disabled while typing, on interactive controls, or while busy/rollout runs)
   effect(() => {
     if (!st.keyboardActive.get()) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTyping(e)) return;
       if (document.querySelector('dialog[open]')) return;
-      const target = e.target as Element | null;
+      const target = e.target instanceof Element ? e.target : null;
       if ((e.key === ' ' || e.key === 'Spacebar' || e.key === 'Enter') && target?.closest(INTERACTIVE_SELECTOR)) return;
-      if (st.busy.peek() || st.cfRunning.peek()) return;
       const space = st.actionSpace.peek();
       if (!space || space.kind !== 'discrete') return;
       const idx = keyToDiscreteAction(e.key, space.names);
       if (idx === null) return;
       e.preventDefault();
-      void st.step(idx);
+      void stepDiscrete(idx);
     };
     window.addEventListener('keydown', onKeyDown);
     onCleanup(() => window.removeEventListener('keydown', onKeyDown));
@@ -140,7 +151,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
   const stageMeta = computed(() => {
     const sz = st.activeSize.get();
     if (!sz) return undefined;
-    return `${sz[0]}×${sz[1]} · ${st.solver.get()} · ${st.denoiseSteps.get()} ${st.denoiseSteps.get() === 1 ? 'step' : 'steps'}`;
+    return `${sz[0]}×${sz[1]}`;
   });
   const frameAspect = computed(() => `${st.frame.get().width} / ${st.frame.get().height}`);
   const hasTarget = computed(() => props.models.length > 0 || st.runTarget.get() !== null);
@@ -171,189 +182,234 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
           <EmptyState
             icon={Sparkles}
             title="No world models available"
-            description="Train a world model in the Runs tab or connect to a server with trained `.folo` world checkpoints to launch the interactive World Playground."
+            description="Train a model in Runs or connect to a server with world checkpoints."
             actions={props.onGoModels ? () => <Button onclick={props.onGoModels}>View models</Button> : undefined}
           />
         </Panel>
       ) : (
         <>
           <div class="pg-grid">
-            {/* Left 8-col Interactive Stage + Live Telemetry */}
-            <div class="stage-col">
-              <Panel
-                title="Interactive Stage"
-                meta={stageMeta.get()}
-                actions={() => (
-                  <div class="stage-acts">
-                    {st.activeArch.get() ? <Ident value={st.activeArch.get()!} /> : null}
-                    {st.activeMemoryChannels.get() > 0 ? <Badge mono>{`mem ${st.activeMemoryChannels.get()}ch`}</Badge> : null}
-                    {st.activeLatentSpace.get() ? <Badge tone="accent">Latent</Badge> : null}
-                    <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>
-                  </div>
-                )}
-              >
+            <Panel
+              title="Live frame"
+              meta={stageMeta.get()}
+              pad="none"
+              actions={() => <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>}
+            >
+              <div class="stage-content">
                 {st.error.get() ? <ErrorState compact error={st.error.get()} title="World session failed" retry={() => void st.startSession()} /> : null}
                 {phaseNote.get() ? <p class="phase-note">{phaseNote.get()}</p> : null}
 
-                <div class="canvas-well" class:split={hasRealSplit.get()}>
-                  {hasRealSplit.get() ? (
-                    <>
-                      <figure class="frame-box">
-                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (realCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Real environment frame" />
-                        <figcaption>Real environment</figcaption>
-                      </figure>
+                <div class="stage">
+                  <div class="canvas-well" class:split={hasRealSplit.get()}>
+                    {hasRealSplit.get() ? (
+                      <>
+                        <figure class="frame-box">
+                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (realCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Real environment frame" />
+                          <figcaption>Real environment</figcaption>
+                        </figure>
+                        <figure class="frame-box">
+                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
+                          <figcaption>World model</figcaption>
+                        </figure>
+                      </>
+                    ) : (
                       <figure class="frame-box">
                         <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
-                        <figcaption>World model</figcaption>
+                        {st.frame.get().url ? (
+                          <img class="sr-frame" src={st.frame.get().url!} alt={`World frame at step ${st.stepCount.get()}`} />
+                        ) : null}
                       </figure>
-                    </>
-                  ) : (
-                    <figure class="frame-box single">
-                      <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
-                      {st.frame.get().url ? (
-                        <img class="sr-frame" src={st.frame.get().url!} alt={`World frame at step ${st.stepCount.get()}`} />
-                      ) : null}
-                    </figure>
-                  )}
-                </div>
+                    )}
+                  </div>
 
-                {/* Live Telemetry KPI Strip + Sparklines */}
-                <div class="telemetry">
-                  <KpiStrip min="112px" label="Live rollout telemetry">
-                    <Stat size="sm" label="Step" value={num(st.stepCount.get())} />
-                    <Stat size="sm" label="FPS" value={st.fps.get() !== null ? num(st.fps.get(), 1) : '—'} unit={st.fps.get() !== null ? 'fps' : undefined} />
-                    <Stat size="sm" label="Latency" value={st.lastLatencyMs.get() !== null ? num(st.lastLatencyMs.get(), 1) : '—'} unit={st.lastLatencyMs.get() !== null ? 'ms' : undefined} />
-                    <Stat size="sm" label="Reward" value={st.lastReward.get() !== null ? num(st.lastReward.get(), 3) : '—'} />
-                    <Stat size="sm" label="Done" value={st.lastDone.get() === null ? '—' : st.lastDone.get() ? 'Yes' : 'No'} />
-                  </KpiStrip>
-
-                  <div class="sparks">
-                    <div class="spark-card">
-                      <div class="spark-head">
-                        <span>Step latency</span>
-                        <span class="num">{st.lastLatencyMs.get() !== null ? ms(st.lastLatencyMs.get()) : '—'}</span>
-                      </div>
-                      <Sparkline values={st.latencyHistory.get()} width={220} height={28} color="var(--chart-1)" />
+                  <div class="controller">
+                    <div class="control-title">
+                      <h3>Actions</h3>
+                      {st.actionSpace.get() ? <span>{formatActionSpace(st.actionSpace.get()!)}</span> : null}
                     </div>
-                    <div class="spark-card">
-                      <div class="spark-head">
-                        <span>Reward trace</span>
-                        <span class="num">{st.lastReward.get() !== null ? num(st.lastReward.get(), 3) : '—'}</span>
+                    {st.actionSpace.get()?.kind === 'discrete' ? (
+                      <>
+                        <div class="action-grid" class:directional={directional.get()} role="group" aria-label="Discrete actions">
+                          <For each={keys.get()} key={(k) => k.index}>
+                            {(k) => (
+                              <button
+                                type="button"
+                                class="act-btn"
+                                class:pressed={pressing.get() === k().index}
+                                data-slot={k().slot}
+                                style:grid-row={directional.get() ? String(k().row) : undefined}
+                                disabled={locked.get() && pressing.get() === null}
+                                aria-disabled={locked.get()}
+                                onclick={() => void stepDiscrete(k().index)}
+                              >
+                                {k().slot && k().slot !== 'center' ? <ArrowUp size={18} aria-hidden="true" /> : null}
+                                <span class="act-name">{k().name}</span>
+                                {k().hint && st.keyboardActive.get() ? <kbd>{k().hint}</kbd> : null}
+                              </button>
+                            )}
+                          </For>
+                        </div>
+                        <div class="kbd-toggle">
+                          <Switch label="Keyboard controls" checked={st.keyboardActive.get()} onchange={(v) => st.keyboardActive.set(v)} />
+                        </div>
+                      </>
+                    ) : st.actionSpace.get()?.kind === 'continuous' ? (
+                      <div class="cont-controls">
+                        <Index each={Array.from({ length: (st.actionSpace.get() as { kind: 'continuous'; dim: number }).dim }, (_, i) => i)}>
+                          {(axisIdx) => {
+                            const sp = () => st.actionSpace.get() as { kind: 'continuous'; dim: number; names?: string[]; low: number[]; high: number[] };
+                            const i = axisIdx();
+                            return (
+                              <Slider
+                                label={sp().names?.[i] ?? `Axis ${i}`}
+                                min={sp().low[i] ?? -1}
+                                max={sp().high[i] ?? 1}
+                                step={0.05}
+                                value={st.continuousValues.get()[i] ?? 0}
+                                oninput={(v) => {
+                                  const next = [...st.continuousValues.peek()];
+                                  next[i] = v;
+                                  st.continuousValues.set(next);
+                                }}
+                              />
+                            );
+                          }}
+                        </Index>
+                        <Button variant="primary" icon={Play} disabled={locked.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>
+                          Step action
+                        </Button>
                       </div>
-                      <Sparkline values={st.rewardHistory.get()} width={220} height={28} color="var(--chart-2)" />
-                    </div>
+                    ) : (
+                      <p class="muted-note">Unknown action space.</p>
+                    )}
                   </div>
                 </div>
-              </Panel>
-            </div>
+              </div>
+              <div class="telemetry">
+                <KpiStrip flush label="Live rollout telemetry">
+                  <Stat size="sm" label="Step" value={num(st.stepCount.get())} sub={st.lastDone.get() === null ? 'Done —' : st.lastDone.get() ? 'Done · Yes' : 'Done · No'} />
+                  <Stat size="sm" label="Frame rate" value={st.fps.get() !== null ? num(st.fps.get(), 1) : '—'} unit={st.fps.get() !== null ? 'fps' : undefined} />
+                  <Stat size="sm" label="Latency" value={st.lastLatencyMs.get() !== null ? num(st.lastLatencyMs.get(), 1) : '—'} unit={st.lastLatencyMs.get() !== null ? 'ms' : undefined}
+                    sub={() => <Sparkline values={st.latencyHistory.get()} width={88} height={16} color="var(--chart-1)" />} />
+                  <Stat size="sm" label="Reward" value={st.lastReward.get() !== null ? num(st.lastReward.get(), 3) : '—'}
+                    sub={() => <Sparkline values={st.rewardHistory.get()} width={88} height={16} color="var(--chart-2)" />} />
+                </KpiStrip>
+              </div>
+            </Panel>
 
-            {/* Right 4-col Controls Rail */}
-            <div class="rail-col">
-              <Panel title="Session & Sampler">
-                <div class="rail-stack">
-                  {st.runTarget.get() ? (
-                    <div class="run-ckpt-banner" data-playground-run-target>
-                      <div class="run-ckpt-head">
-                        <Badge tone="accent">{`${st.runTarget.get()!.checkpoint} checkpoint`}</Badge>
-                        <span class="run-ckpt-name">{st.activeRun.get()?.name ?? st.runTarget.get()!.runId}</span>
-                      </div>
-                      {runHasBothCkpts.get() ? (
-                        <Segmented<WorldCheckpointKind>
-                          label="Active run checkpoint"
-                          size="sm"
-                          value={st.runTarget.get()!.checkpoint}
-                          onchange={(v) => { st.selectRunCheckpoint(v); props.onSelectRunCheckpoint?.(v); }}
-                          options={CHECKPOINT_OPTIONS}
-                        />
-                      ) : null}
+            <Panel title="Session settings">
+              <div class="rail-stack">
+                {st.runTarget.get() ? (
+                  <div class="run-ckpt-banner" data-playground-run-target>
+                    <div class="run-ckpt-head">
+                      <Badge tone="accent">{`${st.runTarget.get()!.checkpoint} checkpoint`}</Badge>
+                      <span class="run-ckpt-name">{st.activeRun.get()?.name ?? st.runTarget.get()!.runId}</span>
                     </div>
-                  ) : null}
-
-                  {props.models.length > 0 ? (
-                    <Field label="World model" for="world-model-select">
-                      <Select
-                        id="world-model-select"
-                        label="World model"
-                        value={st.runTarget.get() ? '' : st.modelId.get()}
-                        options={st.runTarget.get() ? [{ value: '', label: `Run: ${st.activeRun.get()?.name ?? st.runTarget.get()!.runId} (${st.runTarget.get()!.checkpoint})` }, ...modelOptions.get()] : modelOptions.get()}
-                        onchange={(v) => { if (!v) return; st.selectModel(v); props.onSelectModel?.(v); }}
+                    {runHasBothCkpts.get() ? (
+                      <Segmented<WorldCheckpointKind> wrap
+                        label="Active run checkpoint"
+                        size="sm"
+                        value={st.runTarget.get()!.checkpoint}
+                        onchange={(v) => { st.selectRunCheckpoint(v); props.onSelectRunCheckpoint?.(v); }}
+                        options={CHECKPOINT_OPTIONS}
                       />
-                    </Field>
-                  ) : null}
+                    ) : null}
+                  </div>
+                ) : null}
 
-                  <Field label="Run on" hint={runOnNote.get() ?? undefined}>
-                    <Segmented<WorldRunOn>
-                      label="Where to run world model inference"
-                      value={st.runOn.get()}
-                      onchange={(v) => st.runOn.set(v)}
-                      options={[
-                        { value: 'server', label: 'Server' },
-                        { value: 'webgpu', label: 'WebGPU', disabled: !!st.webgpuDisabledReason.get(), tip: st.webgpuDisabledReason.get() ?? undefined },
-                        { value: 'cpu', label: 'CPU', disabled: !!st.cpuDisabledReason.get(), tip: st.cpuDisabledReason.get() ?? undefined },
-                      ]}
+                {props.models.length > 0 ? (
+                  <Field label="World model" for="world-model-select">
+                    <Select
+                      id="world-model-select"
+                      label="World model"
+                      value={st.runTarget.get() ? '' : st.modelId.get()}
+                      options={st.runTarget.get() ? [{ value: '', label: `Run: ${st.activeRun.get()?.name ?? st.runTarget.get()!.runId} (${st.runTarget.get()!.checkpoint})` }, ...modelOptions.get()] : modelOptions.get()}
+                      onchange={(v) => { if (!v) return; st.selectModel(v); props.onSelectModel?.(v); }}
                     />
                   </Field>
+                ) : null}
 
-                  <Field label="Init source">
-                    <div class="init-stack">
-                      <Segmented<InitSourceMode>
-                        label="Session initial state source"
-                        size="sm"
-                        value={st.initMode.get()}
-                        onchange={(v) => st.initMode.set(v)}
-                        options={[
-                          { value: 'env', label: 'Environment' },
-                          { value: 'dataset', label: 'Dataset frame', disabled: props.datasets.length === 0 || st.runOn.get() !== 'server', tip: st.runOn.get() !== 'server' ? 'Dataset frame seeding runs on the server.' : props.datasets.length === 0 ? 'No world datasets registered.' : undefined },
-                        ]}
-                      />
-                      {st.initMode.get() === 'env' ? (
+                <div class="model-facts">
+                  {st.activeArch.get() ? <Ident value={st.activeArch.get()!} /> : null}
+                  <span>{`${st.solver.get()} · ${st.denoiseSteps.get()} ${st.denoiseSteps.get() === 1 ? 'step' : 'steps'}`}</span>
+                  {st.activeMemoryChannels.get() > 0 ? <Badge>{`mem ${st.activeMemoryChannels.get()}ch`}</Badge> : null}
+                  {st.activeLatentSpace.get() ? <Badge tone="accent">Latent</Badge> : null}
+                </div>
+                <Field label="Run on" hint={runOnNote.get() ?? undefined}>
+                  <Segmented<WorldRunOn> wrap
+                    label="Where to run world model inference"
+                    value={st.runOn.get()}
+                    onchange={(v) => st.runOn.set(v)}
+                    options={[
+                      { value: 'server', label: 'Server' },
+                      { value: 'webgpu', label: 'WebGPU', disabled: !!st.webgpuDisabledReason.get(), tip: st.webgpuDisabledReason.get() ?? undefined },
+                      { value: 'cpu', label: 'CPU', disabled: !!st.cpuDisabledReason.get(), tip: st.cpuDisabledReason.get() ?? undefined },
+                    ]}
+                  />
+                </Field>
+
+                <Field label="Start from">
+                  <div class="init-stack">
+                    <Segmented<InitSourceMode> wrap
+                      label="Session initial state source"
+                      size="sm"
+                      value={st.initMode.get()}
+                      onchange={(v) => st.initMode.set(v)}
+                      options={[
+                        { value: 'env', label: 'Environment' },
+                        { value: 'dataset', label: 'Dataset frame', disabled: props.datasets.length === 0 || st.runOn.get() !== 'server', tip: st.runOn.get() !== 'server' ? 'Dataset frame seeding runs on the server.' : props.datasets.length === 0 ? 'No world datasets registered.' : undefined },
+                      ]}
+                    />
+                    {st.initMode.get() === 'env' ? (
+                      <div class="init-row">
+                        <Select
+                          id="world-env-select"
+                          size="sm"
+                          label="Environment"
+                          value={st.envId.get()}
+                          options={envOptions.get()}
+                          onchange={(v) => st.selectEnv(v)}
+                        />
+                        <Input
+                          suffix="seed"
+                          size="sm"
+                          type="number"
+                          aria-label="Seed"
+                          value={st.seed.get()}
+                          oninput={(e) => st.seed.set(Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0))}
+                        />
+                        <Button size="sm" disabled={locked.get()} onclick={() => void st.reset()}>Apply</Button>
+                      </div>
+                    ) : (
+                      <div class="init-ds">
+                        <Select
+                          id="world-init-ds"
+                          size="sm"
+                          label="World dataset"
+                          value={st.datasetId.get()}
+                          options={datasetOptions.get()}
+                          onchange={(v) => st.datasetId.set(v)}
+                        />
                         <div class="init-row">
                           <Select
-                            id="world-env-select"
+                            id="world-init-ep"
                             size="sm"
-                            label="Environment"
-                            value={st.envId.get()}
-                            options={envOptions.get()}
-                            onchange={(v) => st.selectEnv(v)}
+                            label="Episode"
+                            value={st.episodeId.get()}
+                            options={episodeOptions.get()}
+                            disabled={st.episodesLoading.get() || !episodeOptions.get().length}
+                            onchange={(v) => st.episodeId.set(v)}
                           />
-                          <Input
-                            size="sm"
-                            type="number"
-                            aria-label="Seed"
-                            value={st.seed.get()}
-                            oninput={(e) => st.seed.set(Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0))}
-                          />
-                          <Button size="sm" disabled={locked.get()} onclick={() => void st.reset()}>Apply</Button>
+                          <Button size="sm" disabled={locked.get() || !st.canSeedDataset.get()} onclick={() => void st.reset()}>Seed</Button>
                         </div>
-                      ) : (
-                        <div class="init-ds">
-                          <Select
-                            id="world-init-ds"
-                            size="sm"
-                            label="World dataset"
-                            value={st.datasetId.get()}
-                            options={datasetOptions.get()}
-                            onchange={(v) => st.datasetId.set(v)}
-                          />
-                          <div class="init-row">
-                            <Select
-                              id="world-init-ep"
-                              size="sm"
-                              label="Episode"
-                              value={st.episodeId.get()}
-                              options={episodeOptions.get()}
-                              disabled={st.episodesLoading.get() || !episodeOptions.get().length}
-                              onchange={(v) => st.episodeId.set(v)}
-                            />
-                            <Button size="sm" disabled={locked.get() || !st.canSeedDataset.get()} onclick={() => void st.reset()}>Seed</Button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </Field>
+                      </div>
+                    )}
+                  </div>
+                </Field>
 
+                <div class="sampler">
                   <Field label="ODE solver">
-                    <Segmented<WorldOdeSolver>
+                    <Segmented<WorldOdeSolver> wrap
                       label="ODE integrator"
                       size="sm"
                       value={st.solver.get()}
@@ -363,7 +419,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                   </Field>
 
                   <Field label="Denoise steps">
-                    <Segmented<string>
+                    <Segmented<string> wrap
                       label="Denoising steps per frame"
                       size="sm"
                       value={String(st.denoiseSteps.get())}
@@ -372,132 +428,60 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                     />
                   </Field>
                 </div>
-              </Panel>
-
-              <Panel
-                title="Action Controls"
-                meta={st.actionSpace.get() ? formatActionSpace(st.actionSpace.get()!) : undefined}
-              >
-                {st.actionSpace.get()?.kind === 'discrete' ? (
-                  <div class="action-pad-wrap">
-                    <div class="action-grid" role="group" aria-label="Discrete actions">
-                      <For each={(st.actionSpace.get() as { kind: 'discrete'; names: string[] }).names} key={(n) => n}>
-                        {(name, idx) => (
-                          <Button
-                            variant="secondary"
-                            disabled={locked.get()}
-                            onclick={() => void st.step(idx())}
-                          >
-                            <span class="act-btn">
-                              <span>{name()}</span>
-                              <span class="key-hint">{keyHintForAction(name(), idx())}</span>
-                            </span>
-                          </Button>
-                        )}
-                      </For>
-                    </div>
-                    <div class="kbd-toggle">
-                      <Switch
-                        label="Keyboard controls"
-                        hint="Arrow keys, WASD, or Space step the world while active."
-                        checked={st.keyboardActive.get()}
-                        onchange={(v) => st.keyboardActive.set(v)}
-                      />
-                    </div>
-                  </div>
-                ) : st.actionSpace.get()?.kind === 'continuous' ? (
-                  <div class="cont-controls">
-                    <Index each={Array.from({ length: (st.actionSpace.get() as { kind: 'continuous'; dim: number }).dim }, (_, i) => i)}>
-                      {(axisIdx) => {
-                        const sp = () => st.actionSpace.get() as { kind: 'continuous'; dim: number; names?: string[]; low: number[]; high: number[] };
-                        const i = axisIdx();
-                        return (
-                          <Slider
-                            label={sp().names?.[i] ?? `Axis ${i}`}
-                            min={sp().low[i] ?? -1}
-                            max={sp().high[i] ?? 1}
-                            step={0.05}
-                            value={st.continuousValues.get()[i] ?? 0}
-                            oninput={(v) => {
-                              const next = [...st.continuousValues.peek()];
-                              next[i] = v;
-                              st.continuousValues.set(next);
-                            }}
-                          />
-                        );
-                      }}
-                    </Index>
-                    <Button variant="primary" icon={Play} disabled={locked.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>
-                      Step action
-                    </Button>
-                  </div>
-                ) : (
-                  <p class="muted-note">Unknown action space.</p>
-                )}
-              </Panel>
-            </div>
+              </div>
+            </Panel>
           </div>
 
           {/* Counterfactual Branching Panel */}
-          <Panel
-            title="Counterfactual Branching"
-            meta={st.cfLatencyMs.get() !== null ? `rolled out in ${ms(st.cfLatencyMs.get())}` : 'branches without mutating live session'}
-            actions={() => (
-              <div class="cf-head-acts">
-                <Segmented<string>
-                  label="Counterfactual rollout horizon"
-                  size="sm"
-                  value={String(st.cfHorizon.get())}
-                  onchange={(v) => st.cfHorizon.set(Number(v))}
-                  options={HORIZON_OPTIONS}
-                />
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={GitBranch}
-                  loading={st.cfRunning.get()}
-                  disabled={st.busy.get() || st.cfRunning.get()}
-                  onclick={() => void st.runCounterfactuals()}
-                >
-                  Compare Counterfactuals
-                </Button>
-              </div>
-            )}
-          >
+          <Panel title="Counterfactual branches" meta={st.cfBranches.get().length && st.cfLatencyMs.get() !== null ? `From step ${num(st.cfOrigin.get())} · ${ms(st.cfLatencyMs.get())}` : undefined}>
             <div class="cf-body">
-              <div class="cf-picker" role="group" aria-label="Candidate counterfactual actions">
-                <span class="cf-label">Candidate actions:</span>
-                <For each={st.counterfactualChoices.get()} key={(c) => c.id}>
-                  {(c) => {
-                    const active = () => st.cfSelected.get().includes(c().id);
-                    return (
-                      <button
-                        type="button"
-                        class="cf-chip"
-                        class:on={active()}
-                        aria-pressed={active()}
-                        onclick={() => st.toggleCounterfactual(c().id)}
-                      >
-                        {c().label}
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
+              <div class="cf-tools">
+                <div class="cf-picker" role="group" aria-label="Candidate counterfactual actions">
+                  <span class="cf-label">Actions</span>
+                  <For each={st.counterfactualChoices.get()} key={(c) => c.id}>
+                    {(c) => {
+                      const active = () => st.cfSelected.get().includes(c().id);
+                      return (
+                        <button
+                          type="button"
+                          class="cf-chip"
+                          class:on={active()}
+                          aria-pressed={active()}
+                          onclick={() => st.toggleCounterfactual(c().id)}
+                        >
+                          <Check size={14} aria-hidden="true" />
+                          <span>{c().label}</span>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
 
+                <div class="cf-head-acts">
+                  <Segmented<string> wrap
+                    label="Counterfactual rollout horizon"
+                    value={String(st.cfHorizon.get())}
+                    onchange={(v) => st.cfHorizon.set(Number(v))}
+                    options={HORIZON_OPTIONS}
+                  />
+                  <Button variant={st.actionSpace.get()?.kind === 'continuous' ? 'secondary' : 'primary'} icon={GitBranch} loading={st.cfRunning.get()}
+                    disabled={locked.get() || !st.counterfactualChoices.get().length}
+                    onclick={() => void st.runCounterfactuals()}>
+                    Compare branches
+                  </Button>
+                </div>
+              </div>
+              <p class="cf-hint">Pick up to three actions. Each branch repeats one action and leaves the live session unchanged.</p>
               {st.cfError.get() ? <ErrorState compact error={st.cfError.get()} title="Counterfactual rollout failed" retry={() => void st.runCounterfactuals()} /> : null}
 
               {st.cfBranches.get().length ? (
-                <div class="cf-branches" data-counterfactual-branches>
+                <div class="cf-branches" data-counterfactual-branches style={{ '--frames': Math.max(1, ...st.cfBranches.get().map((b) => b.frames.length)) }}>
                   <For each={st.cfBranches.get()} key={(b) => b.index}>
                     {(b) => (
                       <div class="cf-branch">
                         <div class="cf-branch-head">
                           <span class="cf-branch-name">{b().label}</span>
-                          <Meta>
-                            <span>{`${b().frames.length} steps`}</span>
-                            <span>{b().cumulativeReward !== null ? `Σ reward ${num(b().cumulativeReward, 2)}` : 'No reward head'}</span>
-                          </Meta>
+                          <span class="branch-stats num">{`${b().frames.length} steps · ${b().cumulativeReward !== null ? `Total reward ${num(b().cumulativeReward, 2)}` : 'No reward head'}`}</span>
                           {b().anyDone ? <Badge tone="warning">Terminal</Badge> : null}
                         </div>
                         <div class="cf-strip">
@@ -514,12 +498,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                     )}
                   </For>
                 </div>
-              ) : (
-                <p class="cf-hint">
-                  <Keyboard size={14} strokeWidth={1.75} aria-hidden="true" />
-                  <span>Select 2–3 actions and click Compare Counterfactuals to branch from the current state without advancing your live session.</span>
-                </p>
-              )}
+              ) : null}
             </div>
           </Panel>
         </>
@@ -529,50 +508,94 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
 }
 
 css`
-  .world-pg { display: flex; flex-direction: column; gap: var(--space-4); }
-  .pg-grid { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: var(--space-4); align-items: start; }
-  .stage-col, .rail-col { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
-  .stage-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
-  .phase-note { margin-bottom: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .canvas-well { display: grid; place-items: center; padding: var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
-  .canvas-well.split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
-  .frame-box { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); width: 100%; }
-  .frame-box.single { max-width: 360px; }
-  .pixel-canvas { width: 100%; image-rendering: pixelated; border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-app); }
-  .run-ckpt-banner { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
-  .run-ckpt-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-  .run-ckpt-name { font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-primary); }
+  .world-pg, .rail-stack, .sampler, .cf-body { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+  .world-pg { gap: var(--space-4); overflow-wrap: anywhere; }
+  .pg-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(308px, 1fr); gap: var(--space-4); }
+  .stage-content { flex: 1; display: flex; flex-direction: column; container-type: inline-size; }
+  .stage { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(232px, 36%, 300px); }
+  .canvas-well { display: grid; place-items: center; padding: var(--space-4); background: var(--bg-inset); }
+  .canvas-well.split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+  .frame-box { display: grid; justify-items: center; gap: var(--space-2); width: 100%; min-width: 0; }
+  .pixel-canvas { width: 100%; max-height: 420px; object-fit: contain; image-rendering: pixelated; }
+  .phase-note { padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .sr-frame { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
-  figcaption { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .telemetry { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-4); }
-  .sparks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
-  .spark-card { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); min-width: 0; }
-  .spark-head { display: flex; justify-content: space-between; align-items: baseline; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .rail-stack { display: flex; flex-direction: column; gap: var(--space-4); }
-  .init-stack, .init-ds { display: flex; flex-direction: column; gap: var(--space-2); }
-  .init-row { display: grid; grid-template-columns: minmax(0, 1fr) 80px auto; gap: var(--space-2); align-items: center; }
+  figcaption, .muted-note, .cf-hint, .branch-stats { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .controller { display: flex; flex-direction: column; justify-content: center; padding: var(--space-4); gap: var(--space-4); border-left: 1px solid var(--line-subtle); }
+  .control-title, .model-facts, .run-ckpt-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .control-title h3 { font-size: var(--type-md-size); font-weight: var(--weight-semibold); color: var(--text-primary); }
+  .action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 80px), 1fr)); gap: var(--space-2); margin: auto 0; }
+  .action-grid.directional { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .directional .act-btn { grid-column: 2; }
+  .directional [data-slot="left"] { grid-column: 1; }
+  .directional [data-slot="right"] { grid-column: 3; }
+  .act-btn { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-2) var(--space-1); min-height: 64px; background: var(--bg-raised); border: 1px solid var(--line-default); border-radius: var(--radius-md); box-shadow: inset 0 -2px var(--line-subtle), var(--shadow-sm); touch-action: manipulation; user-select: none; }
+  .act-btn :global(svg) { flex-shrink: 0; }
+  [data-slot="left"] :global(svg) { rotate: -90deg; }
+  [data-slot="right"] :global(svg) { rotate: 90deg; }
+  [data-slot="down"] :global(svg) { rotate: 180deg; }
+  .act-name { order: 1; width: 100%; font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
+  .act-name::first-letter, .cf-chip span::first-letter, .cf-branch-name::first-letter { text-transform: uppercase; }
+  .act-btn kbd { font: inherit; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .act-btn[data-slot="center"] .act-name { order: -1; }
+  .act-btn:disabled { color: var(--text-disabled); }
+  .act-btn:active, .act-btn.pressed { background: var(--accent-muted); border-color: var(--accent-line); box-shadow: none; }
+  .kbd-toggle { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
+  .cont-controls { display: grid; gap: var(--space-4); }
+  .telemetry { --kpi-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line-subtle); border-radius: 0 0 var(--radius-lg) var(--radius-lg); overflow: hidden; }
+  .telemetry :global(svg) { max-width: 100%; }
+  .model-facts { margin-top: calc(-1 * var(--space-1)); }
+  .run-ckpt-banner { display: grid; gap: var(--space-2); }
+  .run-ckpt-name { font-weight: var(--weight-medium); color: var(--text-primary); }
+  .rail-stack :global(.seg) { width: 100%; }
+  .rail-stack :global(.seg > :is(button, .tip)), .rail-stack :global(.tip > button) { flex: 1 1 auto; }
+  .sampler { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
+  .init-stack, .init-ds { display: grid; gap: var(--space-2); grid-template-columns: minmax(0, 1fr); }
+  .init-row { display: grid; grid-template-columns: minmax(0, 1fr) 96px auto; gap: var(--space-2); align-items: center; }
   .init-ds .init-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .action-pad-wrap { display: flex; flex-direction: column; gap: var(--space-4); }
-  .action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: var(--space-2); }
-  .act-btn { display: inline-flex; align-items: center; gap: var(--space-2); }
-  .key-hint { font-size: var(--type-sm-size); color: var(--text-tertiary); font-weight: var(--weight-regular); }
-  .kbd-toggle { padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
-  .cont-controls { display: flex; flex-direction: column; gap: var(--space-3); }
-  .muted-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .cf-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
-  .cf-body { display: flex; flex-direction: column; gap: var(--space-3); }
-  .cf-picker { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-  .cf-label { font-size: var(--type-sm-size); color: var(--text-secondary); font-weight: var(--weight-medium); }
-  .cf-chip { height: var(--control-sm); padding: 0 var(--space-3); border-radius: var(--radius-sm); border: 1px solid var(--line-control); background: var(--bg-inset); color: var(--text-secondary); font-size: var(--type-sm-size); cursor: pointer; }
-  .cf-chip.on { background: var(--bg-active); border-color: var(--text-primary); color: var(--text-primary); font-weight: var(--weight-medium); }
-  .cf-branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--space-3); }
-  .cf-branch { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); min-width: 0; }
-  .cf-branch-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
-  .cf-branch-name { font-weight: var(--weight-medium); color: var(--text-primary); }
-  .cf-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(48px, 1fr)); gap: var(--space-2); }
-  .cf-frame { display: flex; flex-direction: column; align-items: center; gap: var(--space-1); }
-  .cf-frame img, .cf-blank { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: var(--radius-xs); border: 1px solid var(--line-default); background: var(--bg-app); }
-  .cf-hint { display: flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); max-inline-size: var(--measure); }
+  .cf-tools, .cf-head-acts, .cf-picker { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+  .cf-tools { justify-content: space-between; gap: var(--space-3); }
+  .cf-label { color: var(--text-secondary); font-weight: var(--weight-medium); }
+  .cf-chip { display: flex; align-items: center; justify-content: center; gap: var(--space-1); min-height: var(--control-md); min-width: 64px; padding: var(--space-1) var(--space-2); border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-inset); color: var(--text-secondary); font-size: var(--type-sm-size); }
+  .cf-chip:not(.on) :global(svg) { visibility: hidden; }
+  .cf-chip.on { background: var(--bg-active); border-color: var(--line-strong); color: var(--text-primary); font-weight: var(--weight-medium); }
+  .cf-branches { display: grid; gap: var(--space-3); }
+  .cf-branch { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); align-items: center; }
+  .cf-branch-head { display: flex; flex-direction: column; align-items: start; gap: var(--space-1); }
+  .cf-branch-name { font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
+  .cf-strip { display: grid; grid-template-columns: repeat(var(--frames), minmax(0, 1fr)); gap: var(--space-2); }
+  .cf-frame { display: grid; justify-items: center; gap: var(--space-1); min-width: 0; }
+  .cf-frame img, .cf-blank { width: 100%; max-height: 160px; object-fit: contain; image-rendering: pixelated; border-radius: var(--radius-sm); background: var(--bg-inset); }
+  @media (hover: hover) { .act-btn:hover:not(:disabled), .cf-chip:hover { border-color: var(--line-control-hover); } }
+  @media (pointer: coarse) {
+    .cont-controls :global(.btn), .cf-head-acts :global(.btn), .cf-chip, .kbd-toggle :global(.switch) { min-height: 44px; }
+    .rail-stack :global(.seg button) { padding-inline: var(--space-2); }
+  }
   @media (max-width: 1023px) { .pg-grid { grid-template-columns: minmax(0, 1fr); } }
-  @media (max-width: 767px) { .sparks { grid-template-columns: minmax(0, 1fr); } .canvas-well.split { grid-template-columns: minmax(0, 1fr); } }
+  @media (min-width: 768px) and (max-width: 1023px) {
+    .rail-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: var(--space-4); }
+    .run-ckpt-banner, .sampler { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .model-facts { align-self: center; margin: 0; }
+  }
+  @container (max-width: 519px) {
+    .stage { grid-template-columns: minmax(0, 1fr); }
+    .controller { padding: var(--space-3); gap: var(--space-2); border: none; }
+    .canvas-well { padding: var(--space-3); }
+    .pixel-canvas { max-height: min(272px, 32dvh); }
+    .action-grid { max-width: 312px; width: 100%; align-self: center; }
+    .act-btn { min-height: 52px; padding-block: var(--space-1); }
+  }
+  @media (max-width: 767px) {
+    .init-stack > .init-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .init-stack > .init-row :global(.select) { grid-column: 1 / -1; }
+    .telemetry { --kpi-columns: repeat(2, minmax(0, 1fr)); }
+    .cf-branch { grid-template-columns: minmax(0, 1fr); }
+    .cf-branch-head { flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+    .cf-strip { gap: var(--space-1); }
+    .cf-head-acts { width: 100%; }
+    .cf-head-acts :global(.btn), .cf-head-acts :global(.seg), .cf-head-acts :global(.seg button) { flex: 1 1 auto; }
+    .cf-label { width: 100%; }
+    .cf-picker { width: 100%; gap: var(--space-1); }
+    .cf-chip { min-width: 44px; flex: 1 1 auto; }
+    .cf-chip:not(.on) :global(svg) { display: none; }
+  }
 `;

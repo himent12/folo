@@ -9,6 +9,7 @@ import {
 } from './routeTestHarness.testing';
 import Playground from './Playground';
 import World from './World';
+import { actionKeys, keyToDiscreteAction } from './world/worldCanvas';
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -20,6 +21,16 @@ function deferred<T>() {
 afterEach(teardownRoute);
 
 describe('World Models route (#/world)', () => {
+  it('maps action-pad hints back to their actual action, including aliases and unmapped actions', () => {
+    const names = ['fire', 'north', 'west', 'steer_right', 'brake', 'jump', 'up', 'test', 'duck', 'dash'];
+    const keys = actionKeys(names);
+    expect(keys.map((k) => k.hint)).toEqual(['Space', 'W', 'A', 'D', 'S', '6', '7', '8', '9', '']);
+    for (const k of keys) {
+      if (k.hint) expect(keyToDiscreteAction(k.hint === 'Space' ? ' ' : k.hint, names)).toBe(k.index);
+    }
+    expect(actionKeys(['noop', 'left', 'right']).map((k) => k.row)).toEqual([1, 1, 1]);
+  });
+
   it('renders clean feature-gated empty state when server lacks world_models', async () => {
     const { target } = openRoute('/world', () => <World />, { api: 'no-world' });
     await until(() => textOf(target).includes('World models are not enabled on this server'), 'unsupported state');
@@ -40,6 +51,8 @@ describe('World Models route (#/world)', () => {
 
     // Step once via clickable discrete action button
     const rightBtn = qa<HTMLButtonElement>('[aria-label="Discrete actions"] button', target).find((b) => textOf(b).startsWith('right'))!;
+    expect(rightBtn.dataset.slot).toBe('right');
+    expect(textOf(q('kbd', rightBtn))).toBe('D');
     click(rightBtn);
     await until(() => stepVal() === '1', 'step 1');
 
@@ -51,19 +64,29 @@ describe('World Models route (#/world)', () => {
     const kbdSwitch = q<HTMLInputElement>('input[role="switch"]', target)!;
     click(kbdSwitch);
     expect(kbdSwitch.checked).toBe(false);
+    expect(q('[aria-label="Discrete actions"] kbd', target)).toBeNull();
     fireKey(window, 'ArrowRight');
     await new Promise((r) => setTimeout(r, 30));
     expect(stepVal()).toBe('2');
 
-    // Compare Counterfactuals renders side-by-side branches WITHOUT advancing live step beyond 2
-    click(btn(target, /Compare Counterfactuals/));
+    // Compare branches renders side-by-side branches WITHOUT advancing live step beyond 2
+    click(btn(target, /Compare branches/));
     await until(() => qa('[data-counterfactual-branches] .cf-branch', target).length >= 2, 'counterfactual branches');
     expect(stepVal()).toBe('2');
+
+    expect(textOf(target)).toContain('From step 2');
+    for (const branch of qa('.cf-branch', target)) {
+      expect(qa('figcaption', branch).map((el) => textOf(el))).toEqual(['t+1', 't+2', 't+3', 't+4']);
+    }
+    click(rightBtn);
+    await until(() => stepVal() === '3', 'advance after comparing');
+    expect(textOf(target)).toContain('From step 2');
 
     // Reset returns step to 0
     click(btn(target, 'Reset'));
     await until(() => stepVal() === '0', 'reset to step 0');
 
+    expect(textOf(target)).not.toContain('From step 2');
     // Switch to continuous model (drive-world-n-best) and verify continuous sliders + Step action button
     const modelSel = q<HTMLSelectElement>('#world-model-select', target)!;
     chooseOpt(modelSel, 'wm_drive_n');
@@ -82,8 +105,8 @@ describe('World Models route (#/world)', () => {
     click(q<HTMLButtonElement>('button[aria-label="Next frame"]', target)!);
     await until(() => textOf(q('[data-episode-inspector]', target)).includes('1 /'), 'frame 1');
 
-    // Open Generate Synthetic dialog and create a new dataset
-    click(btn(target, 'Generate Synthetic'));
+    // Open Generate dataset dialog and create a new dataset
+    click(btn(target, 'Generate dataset'));
     await until(() => q('dialog[open]', target), 'synthetic dialog');
     typeIn(q<HTMLInputElement>('#synth-name', target)!, 'qa-breakout');
     await submitForm(q('dialog[open]', target)!);
@@ -98,7 +121,7 @@ describe('World Models route (#/world)', () => {
     expect(textOf(q('[data-world-run-detail]', target))).toContain('1-step');
 
     // Launch a new world training run
-    click(btn(target, 'New World Run'));
+    click(btn(target, 'New world run'));
     await until(() => q('dialog[open]', target), 'new world run dialog');
     typeIn(q<HTMLInputElement>('#wrun-name', target)!, 'arena-ci-run');
     await submitForm(q('dialog[open]', target)!);
@@ -116,9 +139,17 @@ describe('World Models route (#/world)', () => {
     await until(() => q('[data-world-eval-report]', target), 'model eval report');
     expect(textOf(target)).toContain('arena-world-s-best');
 
-    // Run Evaluate
-    click(btn(target, 'Run Evaluate'));
-    await until(() => textOf(q('[data-world-eval-report]', target)).includes('16-step'), 'horizon decay 16-step');
+    // Evaluate model
+    click(btn(target, 'Evaluate'));
+    await until(() => !btn(target, 'Evaluate').disabled && textOf(q('[data-world-eval-report]', target)).includes('16-step'), 'evaluation completed');
+
+    const horizon = q('[aria-label="Evaluation rollout horizon decay"]', target)!;
+    const first = textOf(q('tbody tr', horizon));
+    const metric = q('[aria-label="Evaluation metric"]', target)!;
+    click(btn(metric, 'SSIM'));
+    await until(() => textOf(target).includes('SSIM by rollout horizon'), 'SSIM rollout chart');
+    expect(textOf(q('tbody tr', horizon))).toBe(first);
+    expect(qa('tbody tr:first-child td', horizon)).toHaveLength(5);
 
     // Open Export dialog and export f16
     click(q<HTMLButtonElement>('button[aria-label="Export arena-world-s-best"]', target)!);
@@ -262,7 +293,7 @@ describe('World Models route (#/world)', () => {
 
     // Create a new run while worldRuns() refresh is held back -> live SSE still updates activeRun!
     holdRefresh = true;
-    click(btn(target, 'New World Run'));
+    click(btn(target, 'New world run'));
     await until(() => q('dialog[open]', target), 'create dialog');
     typeIn(q<HTMLInputElement>('#wrun-name', target)!, 'sse-early-run');
     await submitForm(q('dialog[open]', target)!);
@@ -316,7 +347,7 @@ describe('World Models route (#/world)', () => {
 
     // Synthetic dataset validation rejects < 32 px resolution and > 128 MiB budget without calling API
     const createSpy = vi.spyOn(api, 'createSyntheticWorldDataset');
-    click(btn(target, 'Generate Synthetic'));
+    click(btn(target, 'Generate dataset'));
     await until(() => q('dialog[open]', target), 'synth dialog');
     typeIn(q<HTMLInputElement>('#synth-res', target)!, '16');
     await submitForm(q('dialog[open]', target)!);
@@ -326,8 +357,9 @@ describe('World Models route (#/world)', () => {
     typeIn(q<HTMLInputElement>('#synth-res', target)!, '512');
     typeIn(q<HTMLInputElement>('#synth-eps', target)!, '500');
     typeIn(q<HTMLInputElement>('#synth-steps', target)!, '100');
+    expect(textOf(q('.budget.over', target))).toContain('50,500 frames');
     await submitForm(q('dialog[open]', target)!);
-    expect(textOf(q('dialog[open]', target))).toContain('128 MiB');
+    expect(textOf(q('dialog[open] [role="alert"]', target))).toContain('128 MiB');
     expect(createSpy).not.toHaveBeenCalled();
   });
 
@@ -368,7 +400,7 @@ describe('World Models route (#/world)', () => {
     click(btn(q('dialog[open]', target)!, 'Close'));
 
     click(q<HTMLButtonElement>('button[aria-label="Export breakout-world-n"]', target)!);
-    await until(() => textOf(q('dialog[open]', target)).includes('Export breakout-world-n'), 'export dialog B');
+    await until(() => textOf(q('dialog[open] h3', target)) === 'breakout-world-n', 'export dialog B');
 
     exportA.resolve({ path: 'D:/folo/exports/STALE-MODEL-A.folo', bytes: 9999, format: 'folo-f16' });
     await new Promise((r) => setTimeout(r, 20));
@@ -385,7 +417,7 @@ describe('World Models route (#/world)', () => {
     expect(q('nav[aria-label="Playground and world models"]', noWorldTarget)).toBeNull();
   });
 
-  it('New World Run dialog: submits rectangular WxH preset, SOTA recipe fields, VAE ID input (excluding latent world models), and cloud compute', async () => {
+  it('New world run dialog: submits rectangular WxH preset, SOTA recipe fields, VAE ID input (excluding latent world models), and cloud compute', async () => {
     stubDialogEnv();
     const api = new MockApi('normal', 0);
     const origModels = api.worldModels.bind(api);
@@ -418,7 +450,7 @@ describe('World Models route (#/world)', () => {
     const { target } = openRoute('/world?tab=runs', () => <World />, { api });
     await until(() => q('[data-world-run-detail]', target), 'run detail loaded');
 
-    click(btn(target, 'New World Run'));
+    click(btn(target, 'New world run'));
     await until(() => q('dialog[open]', target), 'new world run dialog');
     const dlg = q('dialog[open]', target)!;
 
@@ -487,7 +519,7 @@ describe('World Models route (#/world)', () => {
     expect(detailText).toContain('Cloud');
 
     // Re-open dialog on This machine -> Spatial VAE is enabled again and submits vae_id without compute
-    click(btn(target, 'New World Run'));
+    click(btn(target, 'New world run'));
     await until(() => q('dialog[open]', target), 'reopen new world run dialog');
     const dlg2 = q('dialog[open]', target)!;
     chooseOpt(q<HTMLSelectElement>('#wrun-runon', dlg2)!, 'local');
@@ -510,15 +542,15 @@ describe('World Models route (#/world)', () => {
     const { target } = openRoute('/world?tab=runs', () => <World />, { api });
     await until(() => q('[data-world-run-detail]', target), 'run detail');
 
-    // Verify Rollout Horizon Decay (PSNR/SSIM toggle) and Action Sensitivity (ACS) charts render
+    // Verify Rollout horizon decay (PSNR/SSIM toggle) and Action sensitivity (ACS) charts render
     const detail = q('[data-world-run-detail]', target)!;
     await until(() => textOf(detail).includes('Per-horizon rollout PSNR decay by epoch'), 'rollout PSNR chart');
-    expect(textOf(detail)).toContain('Rollout Horizon Decay');
-    expect(textOf(detail)).toContain('Action Sensitivity (ACS)');
+    expect(textOf(detail)).toContain('Rollout horizon decay');
+    expect(textOf(detail)).toContain('Action sensitivity (ACS)');
     expect(textOf(detail)).toContain('Action-conditioning sensitivity accuracy over epochs');
     expect(textOf(detail)).toContain('16-step');
 
-    // Toggle Rollout Horizon Decay chart from PSNR to SSIM
+    // Toggle Rollout horizon decay chart from PSNR to SSIM
     const metricToggle = q('[aria-label="Rollout decay metric"]', detail)!;
     click(btn(metricToggle, 'SSIM'));
     await until(() => textOf(detail).includes('Per-horizon rollout SSIM decay by epoch'), 'rollout SSIM chart');
@@ -593,7 +625,7 @@ describe('World Models route (#/world)', () => {
       click(chips[0]!); // toggle first chip off so selection differs from default
 
       // Run counterfactuals so cfBranches is populated
-      click(btn(target, /Compare Counterfactuals/));
+      click(btn(target, /Compare branches/));
       await until(() => qa('[data-counterfactual-branches] .cf-branch', target).length >= 2, 'cf branches populated');
       const branchCountBefore = qa('[data-counterfactual-branches] .cf-branch', target).length;
 

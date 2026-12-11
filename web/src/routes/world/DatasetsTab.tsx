@@ -1,4 +1,4 @@
-// World Datasets tab: dataset table, Generate Synthetic dialog, delete action, and inline Episode Inspector & Frame Scrubber.
+// World Datasets tab: dataset table, Generate dataset dialog, delete action, and inline Episode Inspector & Frame Scrubber.
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import Database from '$icons/database';
@@ -16,7 +16,7 @@ import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field';
 import Input from '$lib/ui/Input';
-import Meta from '$lib/ui/Meta';
+import Ident from '$lib/ui/Ident';
 import Panel from '$lib/ui/Panel';
 import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
@@ -65,6 +65,13 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   const synthSeed = signal('0');
   const synthBusy = signal(false);
   const synthErr = signal<string | null>(null);
+
+  const budget = computed(() => {
+    const episodes = parseWholeInt(synthEpisodes.get()), steps = parseWholeInt(synthSteps.get()), side = parseWholeInt(synthRes.get());
+    if (!episodes || !steps || !side || episodes < 0 || steps < 0 || side < 0) return null;
+    const bytes = episodes * (steps + 1) * side * side * 3;
+    return { bytes, frames: episodes * (steps + 1) };
+  });
 
   let prevDsId: string | null = null;
   let pageSeq = 0;
@@ -180,6 +187,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     const idx = frameIdx.get();
     const raw = detail?.frame_urls[idx];
     if (!raw) { frameSeq++; frameUrl.set(null); return; }
+    frameUrl.set(null);
     const seq = ++frameSeq;
     const api = hub.api;
     let cancelled = false;
@@ -230,7 +238,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     }
     const seedVal = parseWholeInt(synthSeed.peek());
     if (seedVal === null || seedVal < 0) { synthErr.set('Seed must be a non-negative integer.'); return; }
-    const totalBytes = eps * (steps + 1) * resolution * resolution * 3;
+    const totalBytes = budget.peek()!.bytes;
     if (!Number.isFinite(totalBytes) || totalBytes > MAX_SYNTHETIC_WORLD_BYTES) {
       synthErr.set('Dataset exceeds the 128 MiB uncompressed frame budget. Reduce episodes, steps, or resolution.');
       return;
@@ -272,24 +280,23 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   return (
     <div class="world-ds" data-world-tab="datasets">
       <Panel
-        title="World Datasets"
-        meta={props.datasets.length ? `${num(props.datasets.length)} registered` : undefined}
+        title="Episode datasets"
         pad="none"
         actions={() => (
           <Button variant="primary" size="sm" icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>
-            Generate Synthetic
+            Generate dataset
           </Button>
         )}
       >
-        <div class="scroll">
+        <div class="catalog">
           <table class="table" aria-label="World datasets">
             {props.datasets.length > 0 ? (
               <thead>
                 <tr>
                   <th>Name</th>
-                  <th class="hide-sm" style:width="104px">Env</th>
+                  <th class="hide-sm" style:width="104px">Environment</th>
                   <th class="r hide-sm" style:width="96px">Resolution</th>
-                  <th class="hide-md" style:width="136px">Splits</th>
+                  <th class="hide-md" style:width="136px">Train / val / test</th>
                   <th class="r" style:width="84px">Episodes</th>
                   <th class="r hide-md" style:width="104px">Frames</th>
                   <th class="hide-lg" style:width="144px">Action space</th>
@@ -301,13 +308,15 @@ export default function DatasetsTab(props: DatasetsTabProps) {
             <tbody>
               {props.error && !props.datasets.length ? (
                 <TableState cols={9}><ErrorState error={props.error} title="Could not load world datasets" retry={props.onRefresh} /></TableState>
-              ) : !props.loading && props.datasets.length === 0 ? (
+              ) : props.loading && !props.datasets.length ? (
+                <TableState cols={9}><p role="status">Loading datasets…</p></TableState>
+              ) : props.datasets.length === 0 ? (
                 <TableState cols={9}>
                   <EmptyState
                     icon={Database}
                     title="No world datasets yet"
-                    description="Generate synthetic episodes from built-in environments (Arena, Breakout, Drive) to start training an interactive world model."
-                    actions={() => <Button icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate Synthetic</Button>}
+                    description="Generate episodes in Arena, Breakout or Drive to train a world model."
+                    actions={() => <Button icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate dataset</Button>}
                   />
                 </TableState>
               ) : (
@@ -324,7 +333,10 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedId.set(d().id); }
                       }}
                     >
-                      <td><span class="name">{d().name}</span></td>
+                      <td>
+                        <span class="name">{d().name}</span>
+                        <span class="sub compact-facts">{[d().env, `${d().resolution}×${d().resolution}`].filter(Boolean).join(' · ')}</span>
+                      </td>
                       <td class="hide-sm">{d().env ? <Badge>{d().env}</Badge> : <span class="faint">—</span>}</td>
                       <td class="r num hide-sm">{`${d().resolution}×${d().resolution}`}</td>
                       <td class="hide-md num muted">{`${d().splits.train} / ${d().splits.val}${d().splits.test ? ` / ${d().splits.test}` : ''}`}</td>
@@ -349,11 +361,10 @@ export default function DatasetsTab(props: DatasetsTabProps) {
 
       {/* Inline Episode Inspector & Frame Scrubber */}
       {selectedDataset.get() ? (
-        <Panel
-          title={`Episode Inspector · ${selectedDataset.get()!.name}`}
-          meta={epTotal.get() ? `${num(epTotal.get())} episodes` : undefined}
-          actions={() => (
-            episodeOptions.get().length || epTotal.get() > PAGE_SIZE ? (
+        <Panel title="Episode inspector">
+          <div class="ep-controls">
+            <div class="dataset-name">{selectedDataset.get()!.name}</div>
+            {episodeOptions.get().length || epTotal.get() > PAGE_SIZE ? (
               <div class="ep-head-acts">
                 {epTotal.get() > PAGE_SIZE ? (
                   <div class="ep-pager" role="group" aria-label="Episode pages">
@@ -391,9 +402,8 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                   </div>
                 ) : null}
               </div>
-            ) : null
-          )}
-        >
+            ) : null}
+          </div>
           {epError.get() ? (
             <ErrorState compact error={epError.get()} title="Could not load episode" />
           ) : epDetail.get() ? (
@@ -406,6 +416,11 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                 )}
               </div>
               <div class="scrubber-meta">
+                <div class="episode-name">
+                  <Ident value={epDetail.get()!.id} kind="id" />
+                  <Badge>{epDetail.get()!.split}</Badge>
+                  <span class="muted-note">{`${num(epDetail.get()!.frames)} frames`}</span>
+                </div>
                 <div class="scrub-nav">
                   <Button
                     size="sm"
@@ -417,7 +432,6 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                   <div class="scrub-slider">
                     <Slider
                       label="Frame"
-                      inline
                       min={0}
                       max={Math.max(0, epDetail.get()!.frames - 1)}
                       step={1}
@@ -435,27 +449,23 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                   />
                 </div>
 
-                <div class="step-facts">
-                  <Meta>
-                    <span>{`Episode ${epDetail.get()!.id}`}</span>
-                    <span>{`Split ${epDetail.get()!.split}`}</span>
-                    <span>{`Action: ${currentAction.get()}`}</span>
-                    <span>{`Reward: ${currentReward.get() !== null ? num(currentReward.get(), 3) : '—'}`}</span>
-                    {currentDone.get() !== null ? <span>{`Done: ${currentDone.get() ? 'Yes' : 'No'}`}</span> : null}
-                  </Meta>
-                </div>
+                <dl class="step-facts">
+                  <div><dt>Action</dt><dd>{currentAction.get()}</dd></div>
+                  <div><dt>Reward</dt><dd class="num">{currentReward.get() !== null ? num(currentReward.get(), 3) : '—'}</dd></div>
+                  {currentDone.get() !== null ? <div><dt>Done</dt><dd>{currentDone.get() ? 'Yes' : 'No'}</dd></div> : null}
+                </dl>
               </div>
             </div>
           ) : (
-            <p class="muted-note">{epLoading.get() ? 'Loading episodes…' : 'Select an episode to inspect its frames.'}</p>
+            <p class="muted-note">{epLoading.get() || epId.get() ? 'Loading episode…' : 'No episodes available.'}</p>
           )}
         </Panel>
       ) : null}
 
       <Dialog
         bind:open={synthOpen}
-        title="Generate Synthetic World Dataset"
-        description="Create deterministic rollout episodes from a built-in environment."
+        title="Generate synthetic dataset"
+        description="Use the same seed and settings to reproduce these episodes."
         footer={() => (
           <>
             <Button variant="ghost" onclick={() => synthOpen.set(false)}>Cancel</Button>
@@ -464,13 +474,13 @@ export default function DatasetsTab(props: DatasetsTabProps) {
         )}
       >
         <form id="world-synth-form" class="dialog-form" onsubmit={(e) => void submitSynthetic(e)}>
-          <Field label="Dataset name" for="synth-name" error={synthErr.get()}>
+          <Field label="Dataset name" for="synth-name">
             <Input id="synth-name" value={synthName.get()} oninput={(e) => synthName.set((e.currentTarget as HTMLInputElement).value)} />
           </Field>
           <Field label="Environment" for="synth-env">
             <Select id="synth-env" label="Environment" value={synthEnv.get()} options={envOptions.get()} onchange={(v) => { synthEnv.set(v); synthName.set(`${v}-synth`); }} />
           </Field>
-          <div class="two-col">
+          <div class="two-col generation">
             <Field label="Episodes" for="synth-eps" hint="1–10,000">
               <Input id="synth-eps" type="number" min={1} max={10000} value={synthEpisodes.get()} oninput={(e) => synthEpisodes.set((e.currentTarget as HTMLInputElement).value)} />
             </Field>
@@ -486,6 +496,13 @@ export default function DatasetsTab(props: DatasetsTabProps) {
               <Input id="synth-seed" type="number" min={0} value={synthSeed.get()} oninput={(e) => synthSeed.set((e.currentTarget as HTMLInputElement).value)} />
             </Field>
           </div>
+          {budget.get() ? (
+            <div class="budget num" class:over={budget.get()!.bytes > MAX_SYNTHETIC_WORLD_BYTES}>
+              <span>{`${num(budget.get()!.frames)} frames`}</span>
+              <span>{`${num(budget.get()!.bytes / (1024 * 1024), 2)} / 128 MiB`}</span>
+            </div>
+          ) : null}
+          {synthErr.get() ? <p class="error" role="alert">{synthErr.get()}</p> : null}
         </form>
       </Dialog>
     </div>
@@ -494,22 +511,42 @@ export default function DatasetsTab(props: DatasetsTabProps) {
 
 css`
   .world-ds { display: flex; flex-direction: column; gap: var(--space-4); }
-  .scroll { overflow-x: auto; }
+  .catalog td:first-child { white-space: normal; overflow-wrap: anywhere; }
+  .catalog .compact-facts { display: none; }
+  .ep-controls, .episode-name, .budget { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+  .ep-controls { justify-content: space-between; margin-bottom: var(--space-4); }
+  .dataset-name { font-size: var(--type-md-size); font-weight: var(--weight-semibold); overflow-wrap: anywhere; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
   .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); }
   .ep-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
   .ep-pager { display: inline-flex; align-items: center; gap: var(--space-1); }
   .ep-page-num { font-size: var(--type-sm-size); color: var(--text-secondary); padding: 0 var(--space-1); }
-  .ep-pick { min-width: 220px; max-width: 100%; }
-  .inspector { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: var(--space-4); align-items: center; }
+  .ep-pick { min-width: 240px; max-width: 100%; }
+  .inspector { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--space-6); align-items: center; }
   .scrubber-stage { display: grid; place-items: center; padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
-  .ep-frame { width: 160px; height: 160px; image-rendering: pixelated; border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-app); }
-  .scrubber-meta { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
-  .scrub-nav { display: flex; align-items: center; gap: var(--space-2); }
+  .ep-frame { width: min(100%, 256px); aspect-ratio: 1; object-fit: contain; image-rendering: pixelated; border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-app); }
+  .scrubber-meta { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
+  .scrub-nav { display: flex; align-items: flex-end; gap: var(--space-2); }
   .scrub-slider { flex: 1; min-width: 0; }
-  .step-facts { font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .muted-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .dialog-form { display: flex; flex-direction: column; gap: var(--space-3); }
-  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
-  @media (max-width: 767px) { .inspector { grid-template-columns: minmax(0, 1fr); } .two-col { grid-template-columns: minmax(0, 1fr); } .ep-pick { min-width: 0; width: 100%; } }
+  .step-facts { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-2); padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
+  .step-facts dd::first-letter { text-transform: uppercase; }
+  .step-facts dt, .muted-note, .budget, .error { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .step-facts dd { margin: var(--space-1) 0 0; font-weight: var(--weight-medium); font-size: var(--type-md-size); overflow-wrap: anywhere; }
+  .dialog-form { display: flex; flex-direction: column; gap: var(--space-4); }
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); align-items: start; }
+  .generation { padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
+  .budget { padding: var(--space-3); background: var(--bg-inset); border-radius: var(--radius-md); justify-content: space-between; }
+  .budget.over, .error { color: var(--danger-text); }
+  @media (max-width: 767px) {
+    .inspector { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+    .catalog .compact-facts { display: block; }
+    .catalog td:first-child { padding-block: var(--space-2); }
+    .catalog :is(th, td) { padding-inline: var(--space-2); }
+    .ep-frame { width: min(100%, 192px); }
+    .ep-head-acts { display: contents; }
+    .ep-pick { min-width: 0; width: 100%; }
+    .ep-pager { margin-left: auto; }
+    .scrubber-meta { gap: var(--space-3); }
+    .step-facts { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr); }
+  }
 `;

@@ -1,7 +1,7 @@
 // Selected World Run detail view: diagnostics header, mid-run Playground launcher, KPI strip, loss/rollout/ACS charts, horizon table & filmstrips.
 import Cloud from '$icons/cloud';
 import Play from '$icons/play';
-import { computed, css, effect, For, signal, untrack } from 'fw';
+import { computed, css, effect, For, Index, signal, untrack } from 'fw';
 import type { WorldCheckpointKind, WorldEpoch, WorldRun, WorldSample, WorldStep } from '$lib/api/types';
 import LineChart, { type Series } from '$lib/charts/LineChart';
 import { phaseLabel } from '$lib/cloud';
@@ -16,7 +16,7 @@ import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
-import TableState from '$lib/ui/TableState';
+import HorizonTable from './HorizonTable';
 import { formatPsnr, formatWorldSize } from './worldCanvas';
 
 export type WorldPlaygroundTarget =
@@ -137,7 +137,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
 
   const acsSeries = computed<Series[]>(() => [
     {
-      id: 'acs_acc', label: 'ACS Acc (%)', color: 'var(--chart-3)', fill: true,
+      id: 'acs_acc', label: 'ACS accuracy', color: 'var(--chart-3)', fill: true,
       points: evalEpochs.get().map((e) => ({ x: e.epoch, y: e.acs_acc * 100 })),
     },
   ]);
@@ -157,16 +157,17 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
   return (
     <div class="run-detail" data-world-run-detail>
       {/* Selected Run Header + Badges + One-Click Mid-Run Playground */}
-      <Panel>
+      <Panel pad="none">
         <div class="detail-head">
           <div class="head-left">
-            <span class="detail-name">{props.run.name}</span>
+            <h2 class="detail-name">{props.run.name}</h2>
             <StatusBadge run={props.run} />
             <Ident value={props.run.config.arch} />
-            <Badge mono>{sizeLabel.get()}</Badge>
-            {memChannels.get() > 0 ? <Badge mono>{`mem ${memChannels.get()}ch`}</Badge> : null}
-            {bpttSteps.get() > 1 ? <Badge mono>{`BPTT ${bpttSteps.get()}`}</Badge> : null}
+            <Badge>{sizeLabel.get()}</Badge>
+            {memChannels.get() > 0 ? <Badge>{`mem ${memChannels.get()}ch`}</Badge> : null}
+            {bpttSteps.get() > 1 ? <Badge>{`BPTT ${bpttSteps.get()}`}</Badge> : null}
             {isLatent.get() ? <Badge tone="accent">Latent</Badge> : null}
+            <span class="sampler">{`${props.run.config.solver} · ${props.run.config.denoise_steps} steps`}</span>
             {isCloud.get() ? (
               <Badge tone="info">
                 <Cloud size={12} strokeWidth={1.75} aria-hidden="true" />
@@ -189,31 +190,33 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
                   options={CHECKPOINT_OPTIONS}
                 />
               ) : null}
-              <Button variant="primary" size="sm" icon={Play} onclick={openPlayground}>
+              <Button size="sm" icon={Play} onclick={openPlayground}>
                 Test in Playground
               </Button>
             </div>
           ) : null}
         </div>
+        <div class="metrics">
+          <KpiStrip flush label="Selected world run metrics">
+            <Stat label="Epoch" value={`${props.run.epoch} / ${props.run.epochs}`} sub={`Step ${num(props.run.step)}`} />
+            <Stat label="Best 1-step PSNR" value={formatPsnr(props.run.best?.val_psnr_1step)} sub={props.run.best ? `Epoch ${props.run.best.epoch}` : undefined} />
+            <Stat label="1-step SSIM" value={props.run.best ? num(props.run.best.val_ssim_1step, 3) : '—'} sub={props.run.best ? 'At best epoch' : undefined} />
+            <Stat label="ACS accuracy" value={props.run.best ? pct(props.run.best.acs_acc, 1) : '—'} sub={props.run.best ? 'At best epoch' : undefined} />
+          </KpiStrip>
+        </div>
       </Panel>
 
-      <KpiStrip min="144px" label="Selected world run metrics">
-        <Stat label="Epoch" value={`${props.run.epoch} / ${props.run.epochs}`} sub={props.run.status} />
-        <Stat label="Best 1-step PSNR" value={formatPsnr(props.run.best?.val_psnr_1step)} sub={props.run.best ? `ep ${props.run.best.epoch}` : undefined} />
-        <Stat label="Best SSIM" value={props.run.best ? num(props.run.best.val_ssim_1step, 3) : '—'} />
-        <Stat label="ACS Accuracy" value={props.run.best ? pct(props.run.best.acs_acc, 1) : '—'} sub={latestEpoch.get() ? `div ${num(latestEpoch.get()!.acs_div, 3)}` : undefined} />
-        <Stat label="Sampler" value={props.run.config.solver} sub={`${props.run.config.denoise_steps} steps · ${sizeLabel.get()}`} />
-      </KpiStrip>
+      {props.run.error ? <ErrorState compact error={props.run.error} title="Training error" /> : null}
 
       {props.error ? <ErrorState compact error={props.error} title="Could not load run metrics" /> : null}
 
       <div class="charts-grid">
-        <Panel title="Training Loss" meta="by step">
+        <Panel title="Training loss" meta="by step">
           <LineChart label="World training loss by step" series={lossSeries.get()} height={200} xInteger />
         </Panel>
         <Panel
-          title="Rollout Horizon Decay"
-          meta={rolloutMetric.get() === 'psnr' ? 'PSNR (dB) by epoch' : 'SSIM by epoch'}
+          title="Rollout horizon decay"
+          meta="by epoch"
           actions={() => (
             <Segmented<RolloutChartMetric>
               label="Rollout decay metric"
@@ -233,101 +236,83 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
             yFormat={rolloutMetric.get() === 'psnr' ? (v) => `${v.toFixed(1)} dB` : (v) => v.toFixed(2)}
           />
         </Panel>
-      </div>
 
-      <Panel
-        title="Action Sensitivity (ACS)"
-        meta={latestEpoch.get() ? `latest ${pct(latestEpoch.get()!.acs_acc, 1)} · div ${num(latestEpoch.get()!.acs_div, 3)}` : 'by epoch'}
-      >
-        <LineChart
-          label="Action-conditioning sensitivity accuracy over epochs"
-          series={acsSeries.get()}
-          height={180}
-          xInteger
-          yDomain={[0, 100]}
-          yFormat={(v) => `${Math.round(v)}%`}
-        />
-      </Panel>
-
-      <div class="detail-grid">
-        {/* Horizon Decay Table */}
-        <Panel title="Horizon Decay" meta={latestEpoch.get() ? `epoch ${latestEpoch.get()!.epoch}` : undefined} pad="none">
-          <div class="scroll">
-            <table class="table dense" aria-label="Autoregressive rollout horizon decay">
-              <thead>
-                <tr>
-                  <th style:width="80px">Horizon</th>
-                  <th class="r" style:width="96px">PSNR</th>
-                  <th class="r" style:width="80px">SSIM</th>
-                  <th class="r hide-sm" style:width="88px">MSE</th>
-                  <th class="r hide-sm" style:width="88px">ΔL1</th>
-                </tr>
-              </thead>
-              <tbody>
-                {latestEpoch.get()?.rollout.length ? (
-                  <For each={latestEpoch.get()!.rollout} key={(h) => h.horizon}>
-                    {(h) => (
-                      <tr>
-                        <td class="num">{`${h().horizon}-step`}</td>
-                        <td class="r num">{formatPsnr(h().psnr)}</td>
-                        <td class="r num">{num(h().ssim, 3)}</td>
-                        <td class="r num muted hide-sm">{num(h().mse, 4)}</td>
-                        <td class="r num muted hide-sm">{num(h().delta_l1, 4)}</td>
-                      </tr>
-                    )}
-                  </For>
-                ) : (
-                  <TableState cols={5}><p class="muted-note">No validation epochs recorded yet.</p></TableState>
-                )}
-              </tbody>
-            </table>
-          </div>
+        <Panel
+          title="Action sensitivity (ACS)"
+          meta="by epoch"
+        >
+          <LineChart
+            label="Action-conditioning sensitivity accuracy over epochs"
+            series={acsSeries.get()}
+            legendNote={latestEpoch.get() ? `Divergence ${num(latestEpoch.get()!.acs_div, 3)}` : undefined}
+            valueFormat={(v) => `${num(v, 1)}%`}
+            height={180}
+            xInteger
+            yDomain={[0, 100]}
+            yFormat={(v) => `${Math.round(v)}%`}
+          />
         </Panel>
 
-        {/* Epoch Rollout Filmstrip Samples */}
-        <Panel title="Rollout Filmstrip Samples" meta={props.samples.length ? `epoch ${props.samples[0]!.sample.epoch}` : undefined}>
-          {props.samples.length ? (
-            <div class="sample-list">
-              <For each={props.samples} key={(it) => it.sample.sample_id}>
-                {(it) => (
-                  <div class="sample-card">
-                    <div class="sample-head">
-                      <Meta>
-                        <span>{it().sample.episode_id}</span>
-                        <span>{`start f${it().sample.start_frame}`}</span>
-                        <span>{`${it().sample.horizon} steps`}</span>
-                      </Meta>
-                    </div>
-                    <img class="filmstrip" src={it().src} alt={`Rollout filmstrip ${it().sample.sample_id}`} />
-                    <p class="psnr-row num">
-                      {`PSNR: ${it().sample.psnr_per_step.map((v) => (v === null ? '—' : v.toFixed(1))).join(' · ')} dB`}
-                    </p>
+        <Panel title="Rollout metrics" meta={latestEpoch.get() ? `Epoch ${latestEpoch.get()!.epoch}` : undefined} pad="none">
+          <HorizonTable label="Autoregressive rollout horizon decay" rows={latestEpoch.get()?.rollout ?? []} />
+        </Panel>
+      </div>
+
+      {/* Epoch Rollout samples */}
+      <Panel title="Rollout samples" meta={props.samples.length ? `epoch ${props.samples[0]!.sample.epoch}` : undefined}>
+        {props.samples.length ? (
+          <div class="sample-list">
+            <p class="sample-key">Ground truth above, prediction below. PSNR in dB per step.</p>
+            <For each={props.samples} key={(it) => it.sample.sample_id}>
+              {(it) => (
+                <div class="sample-card">
+                  <div class="sample-head">
+                    <Meta>
+                      <Ident kind="id" value={it().sample.episode_id} />
+                      <span>{`From frame ${it().sample.start_frame}`}</span>
+                      <span>{`${it().sample.horizon} steps`}</span>
+                    </Meta>
                   </div>
-                )}
-              </For>
-            </div>
-          ) : (
-            <p class="muted-note">Rollout filmstrips appear after validation epochs.</p>
-          )}
-        </Panel>
-      </div>
+                  <img class="filmstrip" src={it().src} alt={`Rollout filmstrip ${it().sample.sample_id}`} />
+                  <div class="psnr-row num" aria-label="PSNR per step in dB">
+                    <Index each={it().sample.psnr_per_step}>
+                      {(v, i) => <span title={`Step ${i + 1} PSNR`}>{v() === null ? '—' : v()!.toFixed(1)}</span>}
+                    </Index>
+                  </div>
+                </div>
+              )}
+            </For>
+          </div>
+        ) : (
+          <p class="muted-note">Rollout filmstrips appear after validation epochs.</p>
+        )}
+      </Panel>
     </div>
   );
 }
 
 css`
   .run-detail { display: flex; flex-direction: column; gap: var(--space-4); }
-  .detail-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
+  .detail-head { padding: var(--space-4); display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
   .head-left { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
-  .detail-name { font-weight: var(--weight-semibold); color: var(--text-primary); }
+  .metrics { --kpi-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line-subtle); border-radius: 0 0 var(--radius-lg) var(--radius-lg); overflow: hidden; }
+  .head-left :global(.badge) { white-space: normal; height: auto; min-height: 20px; overflow-wrap: anywhere; }
+  .detail-name { font-size: var(--type-lg-size); overflow-wrap: anywhere; font-weight: var(--weight-semibold); color: var(--text-primary); }
   .play-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-  .scroll { overflow-x: auto; }
-  .charts-grid, .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: start; }
-  .sample-list { display: flex; flex-direction: column; gap: var(--space-3); }
-  .sample-card { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
-  .sample-head { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .charts-grid, .sample-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
+  .sample-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); }
+  .sample-key { grid-column: 1 / -1; }
+  .sample-card { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+  .sample-head, .sample-key, .sampler { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .filmstrip { width: 100%; height: auto; image-rendering: pixelated; border-radius: var(--radius-xs); border: 1px solid var(--line-default); }
-  .psnr-row { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .psnr-row { display: flex; flex-wrap: wrap; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .psnr-row span { flex: 1 1 36px; text-align: center; }
   .muted-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  @media (max-width: 1023px) { .charts-grid, .detail-grid { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 1023px) { .charts-grid { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 767px) {
+    .metrics { --kpi-columns: repeat(2, minmax(0, 1fr)); }
+    .metrics :global(.stat) { padding-inline: var(--space-2); }
+    .metrics :global(.value) { font-size: var(--type-xl-size); white-space: normal; height: auto; overflow-wrap: anywhere; }
+    .play-acts { width: 100%; justify-content: space-between; }
+  }
 `;

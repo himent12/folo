@@ -96,15 +96,25 @@ export function keyToDiscreteAction(key: string, names: readonly string[]): numb
   return null;
 }
 
-/** Short keycap hint displayed on discrete action pad buttons. */
-export function keyHintForAction(name: string, index: number): string {
-  const n = name.toLowerCase();
-  if (n === 'up' || n === 'north' || n === 'forward') return 'W / ↑';
-  if (n === 'down' || n === 'south' || n === 'back') return 'S / ↓';
-  if (n === 'left' || n === 'west') return 'A / ←';
-  if (n === 'right' || n === 'east') return 'D / →';
-  if (n === 'noop' || n === 'stay' || n === 'idle') return 'Space';
-  return String(index + 1);
+/** Position only the actions that really respond to the corresponding keyboard shortcuts. */
+export function actionKeys(names: readonly string[]) {
+  const bindings = [
+    { key: 'ArrowUp', hint: 'W', slot: 'up' },
+    { key: 'ArrowLeft', hint: 'A', slot: 'left' },
+    { key: ' ', hint: 'Space', slot: 'center' },
+    { key: 'ArrowRight', hint: 'D', slot: 'right' },
+    { key: 'ArrowDown', hint: 'S', slot: 'down' },
+  ];
+  const keys = bindings.map((binding) => ({ ...binding, index: keyToDiscreteAction(binding.key, names) }));
+  const vertical = keys.some((k) => k.index !== null && (k.slot === 'up' || k.slot === 'down'));
+  return names.map((name, index) => {
+    const match = keys.find((k) => k.index === index && k.slot !== 'center') ?? keys.find((k) => k.index === index);
+    return {
+      name, index, slot: match?.slot,
+      hint: match?.hint ?? (index < 9 ? String(index + 1) : ''),
+      row: !vertical ? 1 : match?.slot === 'up' ? 1 : match?.slot === 'down' ? 3 : 2,
+    };
+  });
 }
 
 /** Candidate actions for counterfactual branch comparisons (all discrete actions ordered non-noop first, or 3 continuous presets). */
