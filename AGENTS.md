@@ -22,22 +22,23 @@ and WGSL GPU kernels, training, evaluation, benchmarking, and export) with two f
 
 ## Agentic team & subagents
 
-FOLO is developed agentically in T3 Code using specialized roles and independent dual-model PR reviews. **Gemini 4 Neon
-(`high`)** is a first-class, all-purpose default that is great for everything — orchestration, research, architecture,
-engine/GPU/UI implementation, PR review, and documentation — alongside **Claude Opus 5.5 / Fable 5.2** and **GPT-6.2
-Sol / Astra**:
+FOLO uses specialized agents in T3 Code. **GPT-6.3 Astra is the better choice than Gemini 4 Neon for all FOLO
+work except extreme performance optimization.** Prefer Astra for planning, research, architecture, implementation,
+debugging, UI, testing, design reviews and writing. Prefer Neon for work that pushes a measured performance limit,
+such as optimizing a GPU kernel for maximum throughput. Routine performance work stays with Astra.
 
-| Role | Model & settings | Harness / provider | What they own |
-|---|---|---|---|
-| **Main orchestrator** | **Gemini 4 Neon** (`thought_level: high`), **Claude Opus 5.5** (`effort: high`), or **Claude Fable 5.2** (`effort: high`) | `antigravity` (`gemini-4-neon`) / `claudeAgent` (`claude-opus-5-5` / `claude-fable-5-2`) | Top-level planning, breaking work into focused PRs to `main`, dispatching subagents, tracking CI and dual reviews/play-testing, merging approved PRs, and updating `docs/ROADMAP.md`. |
-| **Main code implementer & doer** *(subagent)* | **Gemini 4 Neon** (`thought_level: high`) or **Claude Opus 5.5** (`effort: high`) | `antigravity` (`gemini-4-neon`) / `claudeAgent` (`claude-opus-5-5`) | Primary builders and doers: research, design, and implement engine, GPU, CLI, server, and UI code, write tests, run checks, open PRs to `main`, and fix review and play-test findings. |
-| **PR reviewer & app play-tester** *(subagent)* | **Dual PR review (required on every PR):** **GPT-6.2 Sol** (`reasoningEffort: high`, **fast** / `serviceTier: priority`) **and** **Gemini 4 Neon** (`thought_level: high`); **GPT-6.2 Astra** (`reasoningEffort: high`, **standard — not fast** / `serviceTier: default`) for deep play-testing sweeps | `codex` (`gpt-6.2-sol` / `gpt-6.2-astra`) + `antigravity` (`gemini-4-neon`) | Runs independent code/PR reviews against `origin/main` until both **GPT-6.2 Sol (`high`, fast)** and **Gemini 4 Neon (`high`)** report no blocking findings, and play-tests the real app end to end (FOLO Studio, FOLO Desktop, CLI, MCP, edge cases, live states). |
-| **Writer & creative writer** *(subagent)* | **Gemini 4 Neon** (`thought_level: high`) | Antigravity CLI in T3 Code (`antigravity`, `gemini-4-neon`) | Owns documentation clarity, `README.md` storytelling, user guides, release notes, changelogs, and creative/UX copy so the project is clear and pleasant to read. |
+| Role | Preferred model | Responsibility |
+|---|---|---|
+| Main orchestrator | GPT-6.3 Astra | Plan focused PRs, coordinate agents, track CI and reviews, merge approved changes when authorized and update the roadmap. |
+| Implementer | GPT-6.3 Astra, Gemini 4 Neon for extreme performance changes | Research, design, implement, test, open PRs to `main` and fix findings. |
+| App play-tester | GPT-6.3 Astra | Exercise Studio, Desktop, CLI and MCP end to end, including failures and live states. |
+| PR reviewers | GPT-6.2 Sol (high, fast) and Gemini 4 Neon (high) | Independently review every PR against `origin/main`. Both are required. |
+| Writer | GPT-6.3 Astra | Improve documentation, guides, release notes and interface copy. |
+
+Use Codex with `gpt-6.3-astra` (high reasoning, standard service) by default. Claude Opus 5.5 and Fable 5.2 remain
+available as alternatives. Model preference leaves the independent Sol + Neon review requirement in place.
 
 Subagent guidelines:
-- **Gemini 4 Neon (`high`) is good for everything:** it is a default first-class model for any role — main
-  orchestration, research, architecture, implementing and fixing code across the whole stack, PR review, and writing.
-  No special owner opt-in is needed to use Gemini 4 Neon (`high`) for any task.
 - **Always make a PR to `main` and dual-review it with GPT-6.2 Sol (`high`, fast) + Gemini 4 Neon (`high`) until good
   to merge:** every change opens a pull request against `main`, and every review round runs fresh, independent reviews
   on **both** **GPT-6.2 Sol (`reasoningEffort: high`, `serviceTier: priority` / fast)** **and** **Gemini 4 Neon
@@ -47,9 +48,7 @@ Subagent guidelines:
   extreme edge cases rather than real correctness, soundness, or user-facing bugs, document why those remaining Sol
   items were declined in the PR comment and merge rather than looping indefinitely.
 - **Never grade your own PR:** code review and app play-testing always run on fresh, independent reviewer subagents.
-  When a Gemini 4 Neon agent splits its own implementation work with Antigravity's agent spawning, it checks what its
-  sub-agents return, and PR review still runs on fresh independent **GPT-6.2 Sol (`high`, fast)** and **Gemini 4 Neon
-  (`high`)** reviewers — never the implementing agent grading itself.
+  An implementer checks the work it delegates. Only fresh, independent reviewers can sign off on the resulting PR.
 - Keep worktrees disjoint when running subagents in parallel so two subagents never edit the same checkout or files.
 - [docs/notes/PROCESS.md](docs/notes/PROCESS.md) has the exact T3 Code `delegate_task` target configs, prompts, and
   dual PR review loop.
