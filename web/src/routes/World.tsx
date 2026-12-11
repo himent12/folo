@@ -103,6 +103,20 @@ export default function World() {
   const runs = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldRun[]>([]) : hub.api.worldRuns(s)), { poll: 10_000 });
   const models = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldModel[]>([]) : hub.api.worldModels(s)));
 
+  // Empty tabs open the next useful dialog directly. Clear the previous
+  // dialog on tab navigation, including Back, so it cannot reopen on return.
+  const generateOpen = signal(false), trainingOpen = signal(false);
+  effect(() => {
+    if (tab.get() !== 'datasets') generateOpen.set(false);
+    if (tab.get() !== 'runs') trainingOpen.set(false);
+  });
+  const setupAction = () => datasets.error && !datasets.data
+    ? <Button onclick={() => selectTab('datasets')}>Check datasets</Button>
+    : !datasets.data ? null
+      : datasets.data.length
+        ? <Button variant="primary" onclick={() => { selectTab('runs'); trainingOpen.set(true); }}>New world run</Button>
+        : <Button variant="primary" onclick={() => { selectTab('datasets'); generateOpen.set(true); }}>Generate dataset</Button>;
+
   // Refresh the world model catalog whenever a run transitions to terminal or publishes a new model_id
   let seenRuns: Map<string, { status: string; modelId: string | null }> | null = null;
   effect(() => {
@@ -207,10 +221,11 @@ export default function World() {
                 onRefresh={() => { models.refresh(); runs.refresh(); envs.refresh(); datasets.refresh(); }}
                 onSelectModel={onPlaygroundModelSelect}
                 onSelectRunCheckpoint={onPlaygroundRunCheckpointSelect}
-                onGoModels={() => selectTab('models')}
+                setupAction={setupAction}
               />
             ) : tab.get() === 'datasets' ? (
               <DatasetsTab
+                bind:createOpen={generateOpen}
                 datasets={datasets.data ?? []}
                 envs={envs.data ?? []}
                 loading={!datasets.data && !datasets.error}
@@ -219,6 +234,8 @@ export default function World() {
               />
             ) : tab.get() === 'runs' ? (
               <RunsTab
+                bind:createOpen={trainingOpen}
+                setupAction={setupAction}
                 runs={runs.data ?? []}
                 datasets={datasets.data ?? []}
                 models={models.data ?? []}
@@ -230,6 +247,7 @@ export default function World() {
               />
             ) : (
               <ModelsTab
+                setupAction={setupAction}
                 models={models.data ?? []}
                 loading={!models.data && !models.error}
                 error={models.error}

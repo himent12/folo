@@ -43,7 +43,7 @@ export interface PlaygroundTabProps {
   onRefresh: () => void;
   onSelectModel?: (id: string) => void;
   onSelectRunCheckpoint?: (checkpoint: WorldCheckpointKind) => void;
-  onGoModels?: () => void;
+  setupAction?: JSX.Element;
 }
 
 const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
@@ -139,7 +139,14 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     : st.model.get()?.name);
 
   const locked = computed(() => st.busy.get() || st.cfRunning.get());
-  const canReset = computed(() => !locked.get() && (st.initMode.get() !== 'dataset' || st.canSeedDataset.get()));
+  // Keep the last valid value in the session. Other settings can also restart it.
+  const seedDraft = signal(String(st.seed.peek()));
+  const validSeed = computed(() => /^\d+$/.test(seedDraft.get()) && Number.isSafeInteger(Number(seedDraft.get())));
+  const canReset = computed(() => !locked.get() && (st.initMode.get() === 'dataset' ? st.canSeedDataset.get() : validSeed.get()));
+  function editSeed(raw: string) {
+    seedDraft.set(raw);
+    if (validSeed.peek()) st.seed.set(Number(raw));
+  }
 
   const modelOptions = computed(() =>
     props.models.map((m) => ({ value: m.id, label: m.name })),
@@ -192,8 +199,8 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
           <EmptyState
             icon={Sparkles}
             title="No world models available"
-            description="Train a model in Runs or connect to a server with world checkpoints."
-            actions={props.onGoModels ? () => <Button onclick={props.onGoModels}>View models</Button> : undefined}
+            description={props.datasets.length ? 'Train a world model on one of your episode datasets, then try it here.' : 'Generate a dataset of episodes, then train a world model to try here.'}
+            actions={props.setupAction}
           />
         </Panel>
       ) : (
@@ -403,10 +410,14 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                           size="sm"
                           type="number"
                           aria-label="Seed"
-                          value={st.seed.get()}
-                          oninput={(e) => st.seed.set(Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0))}
+                          min={0} max={Number.MAX_SAFE_INTEGER} step={1}
+                          value={seedDraft.get()}
+                          invalid={!validSeed.get()}
+                          aria-describedby={validSeed.get() ? undefined : 'world-seed-error'}
+                          oninput={(e) => editSeed((e.currentTarget as HTMLInputElement).value)}
                         />
-                        <Button size="sm" disabled={locked.get()} onclick={() => void st.reset()}>Apply</Button>
+                        <Button size="sm" disabled={!canReset.get()} onclick={() => void st.reset()}>Apply</Button>
+                        {!validSeed.get() ? <p id="world-seed-error" class="seed-error" role="alert">Use a whole number from 0 to {num(Number.MAX_SAFE_INTEGER)}.</p> : null}
                       </div>
                     ) : (
                       <div class="init-ds">
@@ -587,6 +598,7 @@ css`
   .rail-stack :global(.seg > :is(button, .tip)), .rail-stack :global(.tip > button) { flex: 1 1 auto; }
   .sampler { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
   .init-stack, .init-ds { display: grid; gap: var(--space-2); grid-template-columns: minmax(0, 1fr); }
+  .seed-error { grid-column: 1 / -1; font-size: var(--type-sm-size); color: var(--danger-text); }
   .init-row { display: grid; grid-template-columns: minmax(0, 1fr) 96px auto; gap: var(--space-2); align-items: center; }
   .init-ds .init-row { grid-template-columns: minmax(0, 1fr) auto; }
   .cf-tools, .cf-head-acts, .cf-picker { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }

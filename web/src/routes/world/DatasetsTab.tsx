@@ -5,7 +5,7 @@ import Database from '$icons/database';
 import Eye from '$icons/eye';
 import Plus from '$icons/plus';
 import Trash2 from '$icons/trash-2';
-import { computed, css, effect, For, signal, untrack } from 'fw';
+import { bindable, computed, css, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodeSummary } from '$lib/api/types';
 import { ago, date, num } from '$lib/format';
@@ -25,6 +25,7 @@ import { toast } from '$lib/ui/toast';
 import { formatAction, formatActionSpace } from './worldCanvas';
 
 export interface DatasetsTabProps {
+  createOpen?: boolean;
   datasets: WorldDataset[];
   envs: WorldEnvInfo[];
   loading: boolean;
@@ -56,7 +57,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   const epError = signal<unknown>(null);
 
   // Synthetic dataset dialog state (raw strings so validation reports exact out-of-range inputs without silently clamping)
-  const synthOpen = signal(false);
+  const synthOpen = bindable(props, 'createOpen', false);
   const synthName = signal('arena-synth');
   const synthEnv = signal('arena');
   const synthEpisodes = signal('64');

@@ -74,7 +74,7 @@ css`
     header.inline .actions, header.one-row .actions { flex-wrap: nowrap; flex-shrink: 0; }
     .lead { flex-wrap: wrap; row-gap: var(--space-1); }
     .sub { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-    .sub.phone-only { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub.phone-only { display: block; overflow-wrap: anywhere; }
     h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   }
 `;

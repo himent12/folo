@@ -177,6 +177,8 @@ export function historyTooltip(kind: 'undo' | 'redo', count: number, locked: boo
 export interface EditCanvasProps {
   jobId: string; img: LabelImage; classes: readonly string[]; boxes: Box[];
   selected?: number | null; hovered: number | null; cls: number; disabled: boolean;
+  /** Touch can scroll and tap to select until the user explicitly enables drawing. */
+  touchEdit?: boolean;
   onchange: (boxes: Box[]) => void; scale?: number;
 }
 
@@ -188,7 +190,9 @@ export default function EditCanvas(props: EditCanvasProps) {
   const drag = signal<Drag | null>(null), shown = signal<Box | null>(null);
   let press: [number, number] = [0, 0], dragged = false, pressedOn: Box[] = [], pressedImgId: string | null = null, activePointerId: number | null = null;
 
+  let selecting = false;
   function cancelDrag() {
+    selecting = false;
     if (activePointerId !== null) {
       const id = activePointerId; activePointerId = null;
       try { el?.releasePointerCapture?.(id); } catch { /* already released */ }
@@ -197,7 +201,8 @@ export default function EditCanvas(props: EditCanvasProps) {
   }
   effect(() => {
     const boxes = props.boxes, imgId = props.img.id, off = props.disabled;
-    if (drag.peek() && (off || boxes !== pressedOn || imgId !== pressedImgId)) cancelDrag();
+    const edit = props.touchEdit;
+    if (activePointerId !== null && (off || boxes !== pressedOn || imgId !== pressedImgId || (selecting && edit))) cancelDrag();
   });
   onCleanup(cancelDrag);
   onWindow('blur', cancelDrag);
@@ -216,7 +221,7 @@ export default function EditCanvas(props: EditCanvasProps) {
   const active = computed(() => (drag.get()?.grip.kind === 'draw' && shown.get() ? props.boxes.length : (selected.get() ?? null)));
   const handles = computed(() => {
     const a = active.get(), b = a === null ? undefined : view.get()[a], p = place.get();
-    return !b || !p || props.disabled ? [] : HANDLES.map((h) => toScreen(p, ...handleAt(b, h)));
+    return !b || !p || props.disabled || props.touchEdit === false ? [] : HANDLES.map((h) => toScreen(p, ...handleAt(b, h)));
   });
 
   function point(e: PointerEvent): [number, number] | null {
@@ -230,12 +235,16 @@ export default function EditCanvas(props: EditCanvasProps) {
     if (props.disabled || !p || e.button !== 0 || activePointerId !== null) return;
     const pt = point(e);
     if (!pt) return;
+    press = [e.clientX, e.clientY]; dragged = false; pressedOn = props.boxes; pressedImgId = props.img.id;
+    activePointerId = e.pointerId;
+    // In browse mode let the browser take the gesture for scrolling or pinching.
+    // Commit only a stationary tap on pointerup, never a drag or a canceled swipe.
+    selecting = e.pointerType === 'touch' && props.touchEdit === false;
+    if (selecting) return;
     e.preventDefault();
     const dialog = el!.closest('dialog');
     if (dialog && document.activeElement !== dialog && dialog.contains(document.activeElement)) dialog.focus();
-    activePointerId = e.pointerId;
     try { el!.setPointerCapture?.(e.pointerId); } catch { /* synthetic test pointer */ }
-    press = [e.clientX, e.clientY]; dragged = false; pressedOn = props.boxes; pressedImgId = props.img.id;
     const [x, y] = pt, reach = (e.pointerType === 'touch' ? HANDLE_REACH_TOUCH : HANDLE_REACH) / p.s, boxes = props.boxes;
     const grip = grab(boxes, selected.peek() ?? null, x, y, reach);
     if (grip.kind !== 'draw') selected.set(grip.index);
@@ -243,15 +252,24 @@ export default function EditCanvas(props: EditCanvasProps) {
     drag.set(d); shown.set(dragTo(d, x, y, props.img.width, props.img.height));
   }
   function onpointermove(e: PointerEvent) {
+    if (activePointerId !== e.pointerId) return;
+    dragged ||= !isClick(press, [e.clientX, e.clientY]);
     const d = drag.peek();
-    if (!d || activePointerId !== e.pointerId) return;
+    if (!d) return;
     if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) return void cancelDrag();
     const pt = point(e);
     if (!pt) return;
-    dragged ||= !isClick(press, [e.clientX, e.clientY]);
     shown.set(dragTo(d, pt[0], pt[1], props.img.width, props.img.height));
   }
   function onpointerup(e: PointerEvent) {
+    if (selecting && activePointerId === e.pointerId) {
+      const pt = point(e);
+      if (pt && !dragged && isClick(press, [e.clientX, e.clientY]) && props.boxes === pressedOn && props.img.id === pressedImgId && !props.disabled) {
+        const hit = grab(props.boxes, null, ...pt, 0);
+        selected.set(hit.kind === 'draw' ? null : hit.index);
+      }
+      return void cancelDrag();
+    }
     const d = drag.peek(), s = shown.peek();
     if (!d || !s || activePointerId !== e.pointerId) return;
     const boxes = props.boxes;
@@ -266,7 +284,7 @@ export default function EditCanvas(props: EditCanvasProps) {
 
   return (
     <div
-      class="canvas" class:off={props.disabled} bind:clientWidth={cw} bind:clientHeight={ch} ref={(e) => (el = e)}
+      class="canvas" class:off={props.disabled} class:browse={props.touchEdit === false || props.disabled} class:editing={!!props.touchEdit && !props.disabled} bind:clientWidth={cw} bind:clientHeight={ch} ref={(e) => (el = e)}
       onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={onpointerup}
       onpointercancel={onpointerabort} onlostpointercapture={onpointerabort}
     >
@@ -343,6 +361,8 @@ export function EditorHints(props: EditorHintsProps) {
 css`
   .canvas { position: relative; width: 100%; height: 100%; min-height: 0; border-radius: var(--radius-md); background: var(--bg-inset); overflow: hidden; cursor: crosshair; touch-action: none; }
   .canvas.off { cursor: default; }
+  .canvas.browse { touch-action: pan-y pinch-zoom; }
+  .canvas.editing { outline: 2px solid var(--accent-line); }
   .hit { position: absolute; inset: 0; }
   .grip { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 2px; background: var(--accent-solid); box-shadow: 0 0 0 1px var(--class-halo); pointer-events: none; }
   .ed-hints { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); min-width: 0; }

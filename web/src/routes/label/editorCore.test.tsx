@@ -38,12 +38,12 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     { class: 0, x1: 32, y1: 187.68, x2: 160, y2: 207.68 },
     { class: 1, x1: 224, y1: 141.12, x2: 352, y2: 261.12 },
   ];
-  const mountCanvas = (selected: number | null, boxes = signal<Box[]>(start)) => {
+  const mountCanvas = (selected: number | null, boxes = signal<Box[]>(start), touchEdit?: boolean) => {
     stubClientSize(env, 400, 300);
     vi.spyOn(hub.api, 'labelImageUrl').mockResolvedValue('data:,a');
     const sel = signal<number | null>(selected);
     const onchange = vi.fn<(b: Box[]) => void>();
-    env.mount(() => <EditCanvas jobId="lb_1" img={img} classes={['a', 'b']} boxes={boxes.get()} bind:selected={sel} hovered={null} cls={0} disabled={false} onchange={onchange} />);
+    env.mount(() => <EditCanvas touchEdit={touchEdit} jobId="lb_1" img={img} classes={['a', 'b']} boxes={boxes.get()} bind:selected={sel} hovered={null} cls={0} disabled={false} onchange={onchange} />);
     return { sel, onchange, canvas: q<HTMLElement>('.canvas', env.target) };
   };
   const selectedBox = (canvas: HTMLElement) =>
@@ -57,6 +57,36 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     for (let i = 1; i <= 4; i++) ptr(on, 'pointermove', [from[0] + ((to[0] - from[0]) * i) / 4, from[1] + ((to[1] - from[1]) * i) / 4]);
     ptr(on, 'pointerup', to);
   };
+
+  it('browses by touch without moving, adding or selecting boxes on swipes and canceled taps', async () => {
+    const { sel, onchange, canvas } = mountCanvas(null, undefined, false);
+    await Promise.resolve(); // fw installs the direct pointercancel listener on the next microtask.
+    const touch = { pointerType: 'touch' };
+    const hit = q('.hit', canvas);
+    expect(canvas.classList.contains('browse')).toBe(true);
+    for (const x of [50, 300]) {
+      ptr(hit, 'pointerdown', [x, 220], touch);
+      expect(sel.peek(), 'down').toBeNull();
+      ptr(hit, 'pointermove', [x, 130], touch);
+      ptr(hit, 'pointerup', [x, 220], touch);
+      expect(sel.peek(), 'swipe').toBeNull();
+    }
+    ptr(hit, 'pointerdown', [300, 200], touch);
+    ptr(hit, 'pointercancel', [300, 200], touch);
+    ptr(hit, 'pointerup', [300, 200], touch);
+    expect(sel.peek()).toBeNull();
+    ptr(hit, 'pointerdown', [300, 200], touch);
+    ptr(hit, 'pointerup', [300, 200], touch);
+    expect(sel.peek()).toBe(1);
+    expect(onchange).not.toHaveBeenCalled();
+    expect(canvas.querySelector('.grip')).toBeNull();
+    env.resetSubcase();
+    const edit = mountCanvas(null, undefined, true);
+    ptr(edit.canvas, 'pointerdown', [20, 20], touch);
+    ptr(edit.canvas, 'pointermove', [70, 80], touch);
+    ptr(edit.canvas, 'pointerup', [70, 80], touch);
+    expect(edit.onchange.mock.calls[0]?.[0].at(-1)).toMatchObject({ x1: 20, y1: 20, x2: 70, y2: 80 });
+  });
 
   it('resizes, moves, clicks to select/deselect, draws, drops stale gestures, and transfers dialog focus', async () => {
     const first = mountCanvas(1);

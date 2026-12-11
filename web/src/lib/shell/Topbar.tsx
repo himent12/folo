@@ -132,7 +132,8 @@ css`
   }
   @media (max-width: 1023px) and (pointer: coarse) { .search, .shortcuts { width: 44px; height: 44px; justify-content: center; } }
   @media (max-width: 767px) {
-    .topbar { padding: 0 var(--space-2) 0 var(--space-4); gap: var(--space-3); }
+    .topbar { padding: 0 var(--space-2) 0 var(--space-4); gap: var(--space-2); }
+    .actions { gap: 0; }
     .shortcuts { display: none; }
     .mobile-logo, .mobile-only { display: inline-flex; }
     .mobile-back { display: grid; place-items: center; width: 44px; height: 44px; margin-left: calc(-1 * var(--space-3)); margin-right: calc(-1 * var(--space-2)); border-radius: var(--radius-md); color: var(--text-secondary); }

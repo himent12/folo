@@ -5,7 +5,7 @@ import Cloud from '$icons/cloud';
 import Play from '$icons/play';
 import Plus from '$icons/plus';
 import Trash2 from '$icons/trash-2';
-import { computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
+import { bindable, computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type {
   SystemInfo, WorldDataset, WorldEpoch, WorldModel, WorldRun, WorldSample, WorldStep,
@@ -25,6 +25,8 @@ import WorldRunDetail, { type ResolvedWorldSample, type WorldPlaygroundTarget } 
 import { formatPsnr, formatWorldSize } from './worldCanvas';
 
 export interface RunsTabProps {
+  createOpen?: boolean;
+  setupAction?: JSX.Element;
   runs: WorldRun[];
   datasets: WorldDataset[];
   models: WorldModel[];
@@ -86,7 +88,7 @@ export default function RunsTab(props: RunsTabProps) {
   const epochs = signal<WorldEpoch[]>([]);
   const samples = signal<ResolvedWorldSample[]>([]);
   const detailErr = signal<unknown>(null);
-  const createOpen = signal(false);
+  const createOpen = bindable(props, 'createOpen', false);
 
   // Auto-select first run (without clobbering a freshly created run before list refresh finishes)
   effect(() => {
@@ -319,7 +321,7 @@ export default function RunsTab(props: RunsTabProps) {
                     icon={Activity}
                     title="No world runs yet"
                     description={props.datasets.length ? "Start training to follow loss, validation metrics and predicted frames." : "Generate an episode dataset in Datasets before starting a run."}
-                    actions={props.datasets.length > 0 ? () => <Button icon={Plus} onclick={() => createOpen.set(true)}>New world run</Button> : undefined}
+                    actions={props.setupAction}
                   />
                 </TableState>
               ) : (

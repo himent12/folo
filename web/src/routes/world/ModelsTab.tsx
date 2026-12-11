@@ -28,6 +28,7 @@ import HorizonTable from './HorizonTable';
 import { formatPsnr, formatWorldSize } from './worldCanvas';
 
 export interface ModelsTabProps {
+  setupAction?: JSX.Element;
   models: WorldModel[];
   loading: boolean;
   error: unknown;
@@ -198,6 +199,7 @@ export default function ModelsTab(props: ModelsTabProps) {
                     icon={Box}
                     title="No world models yet"
                     description="Complete a training run to evaluate or export its checkpoint."
+                    actions={props.setupAction}
                   />
                 </TableState>
               ) : (

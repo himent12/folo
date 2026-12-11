@@ -51,6 +51,44 @@ describe('World Models route (#/world)', () => {
     expect(q('[role="tablist"]', target)).toBeNull();
   });
 
+  it.each([
+    ['/world', false, 'Generate dataset', '#synth-name'],
+    ['/world?tab=models', true, 'New world run', '#wrun-name'],
+    ['/world?tab=runs', false, 'Generate dataset', '#synth-name'],
+  ] as const)('opens the next setup step from %s when no models exist', async (path, hasData, action, field) => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    vi.spyOn(api, 'worldModels').mockResolvedValue([]);
+    vi.spyOn(api, 'worldRuns').mockResolvedValue([]);
+    if (!hasData) vi.spyOn(api, 'worldDatasets').mockResolvedValue([]);
+    const { target } = openRoute(path, () => <World />, { api });
+    const next = await until(() => q<HTMLButtonElement>('.empty .actions button', target), 'next setup step');
+    expect(textOf(next)).toBe(action);
+    click(next);
+    await until(() => q('dialog[open] ' + field, target), 'setup form');
+  });
+
+  it('keeps invalid seeds out of reset requests and accepts zero', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    const reset = vi.spyOn(api, 'resetWorldSession');
+    const { target } = openRoute('/world', () => <World />, { api });
+    await until(() => q('[aria-label="Discrete actions"] button:not([disabled])', target), 'enabled action pad');
+    const input = q<HTMLInputElement>('input[aria-label="Seed"]', target)!;
+    for (const bad of ['1.5', '-1', '', '9007199254740992']) {
+      typeIn(input, bad);
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      expect(btn(target, 'Apply').disabled).toBe(true);
+      expect(btn(target, 'Reset').disabled).toBe(true);
+    }
+    expect(reset).not.toHaveBeenCalled();
+    typeIn(input, '0');
+    expect(input.hasAttribute('aria-invalid')).toBe(false);
+    click(btn(target, 'Apply'));
+    await until(() => reset.mock.calls.length === 1, 'reset call');
+    expect(reset.mock.calls[0]![1]?.seed).toBe(0);
+  });
+
   it('Playground tab: steps discrete actions, responds to keyboard when enabled, resets, and compares counterfactuals without mutating live step', async () => {
     stubDialogEnv();
     const { target } = openRoute('/world', () => <World />, { api: 'normal' });

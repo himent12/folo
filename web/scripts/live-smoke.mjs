@@ -48,7 +48,7 @@ try {
   let last = '';
   while (Date.now() - t0 < watchS * 1000) {
     await page.waitForTimeout(8000);
-    const status = (await page.locator('.badge').first().textContent())?.trim() ?? '';
+    const status = (await page.locator('main .badge-slot .badge').first().textContent())?.trim() ?? '';
     await shot(page, `desktop-run-${Math.round((Date.now() - t0) / 1000)}s-${status.toLowerCase()}`);
     if (status !== last) console.log(`  ${Math.round((Date.now() - t0) / 1000)}s: ${status}`);
     last = status;
