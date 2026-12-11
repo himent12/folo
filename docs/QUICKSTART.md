@@ -245,10 +245,8 @@ folo serve                      # http://127.0.0.1:7878
   (`FOLO 0.1.0 … serving the real store on http://127.0.0.1:<port>`), or with `--json` the `listening` record's
   `url`, shows the address.
 
-The desktop app (`apps/desktop`, `cargo run --release` there) shows the main screens natively (Overview, Datasets,
-Runs, Models, Benchmarks, Playground and Settings) and connects to the same server
-([apps/desktop/README.md](../apps/desktop/README.md)); agent labeling, run compare, benchmark compare and
-importing external predictions stay in Studio.
+[FOLO Desktop](../apps/desktop/README.md) connects to the same server. Run `cargo run --release` in `apps/desktop`
+for a native workspace with the same training, labeling, comparison and World Models workflows.
 
 ## 8. Run the model in a browser
 

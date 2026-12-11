@@ -6,9 +6,8 @@ is the one design both apps are built against. For every place where they differ
 and why. `README.md` (this folder) stays the reference for tokens, type and colour; `web/DESIGN_DIRECTION.md` and
 `apps/desktop/DIRECTION.md` keep each app's detail and must not contradict this file.
 
-How the choices were made: the cleaner version wins. Where the two were equally clean, Desktop's wins, because it
-is the denser of the two. A feature only one app has (Studio's run comparison, labeling and phone layouts;
-Desktop's window chrome and local files) stays in that app and takes the shared look.
+Both apps support labeling and comparisons. Studio also has phone layouts and an in-browser runtime. Desktop
+has native window controls and local file access. Use the same type, spacing and colour roles for those features.
 
 Sizes are logical px. "Both" means both apps change; otherwise the app named after the arrow changes.
 
@@ -60,7 +59,7 @@ below the header.
 (32) value outside the live Overview, where the four training figures share a scale. Keep facts visible in full.
 
 **Tables.** Standard single-line rows are 40 px in Studio and 36 px on Desktop. Use `sm` `text.secondary` for
-headers, with a chevron for sortable columns.
+headers, with a chevron for sortable columns. The
 first column is the row's name in `text.primary` 500. Numbers are tabular and right-aligned: the one a list is
 ranked by in `text.primary` 500, the rest in `text.secondary`. A second fact gets its own column, never a second
 line. A name is never cut while a less important column has room: when a table does not fit its width, whole
@@ -193,7 +192,7 @@ panel, as tall as the window allows, its 40 px header holding the file, the timi
 controls. Right, a 320 px rail in this order: Model and Run on; Thresholds (Confidence, and Overlap and Max
 detections where the model uses them, their explanations as tooltips); the Labels / Scores / Ground truth switches;
 Detections (class, size, a confidence bar and its value; Studio's Classes filter and JSON as further tabs of this
-section; selecting a row selects its box); Timing. Zoom controls are Desktop's only. *Arrangement from Desktop →
+section; selecting a row selects its box); Timing. In Studio the zoom controls sit over the image. *Arrangement from Desktop →
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
 long).* Studio's phone layout keeps its bottom sheet.
 

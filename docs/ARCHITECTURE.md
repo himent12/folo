@@ -446,15 +446,16 @@ It talks only to [API.md](API.md); `web/src/lib/api/` holds the typed client and
 screens (each route split into its own chunk, with a single responsive DOM tree on list screens and a lazy-loaded
 `CommandPalette`). Key UX and performance features include `G`-chord navigation and `?` keyboard shortcuts (plus `1`–`4`/`B`
 in Compare, `1`–`9` quick classes and 200-step undo/redo in Labeling, and modal/popover focus return with ARIA live
-regions), URL-synced list/section filters, interactive Dataset class-balance chips with windowed grid preloading and
+regions), URL-synced list views and filters, guided setup in `overview/GettingStarted.tsx`, interactive Dataset
+class-balance chips with windowed grid preloading and
 decode cancellation, persisted Run chart smoothing/log-Y with synced crosshair, CSV/JSON table exports for Models and
 Benchmarks, Web Worker external benchmark prediction parsing, Playground zoom/pan with quick JSON copy, and a Settings
 diagnostics panel with live ping latency and sanitized report copy. See [web/README.md](../web/README.md).
 
 ### FOLO Desktop
 `apps/desktop/`: a native Rust app on folo-ui, its own UI framework (below), with the same design language and main
-screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground, Agent Labeling, World Models, and Settings;
-run compare, benchmark compare and importing external predictions are also in Desktop or Studio). It talks to a local `folo serve` over the same API
+screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground, Agent Labeling, World Models and Settings).
+Both support run and benchmark comparisons and importing external predictions. Desktop talks to a local `folo serve` over the same API
 (it can spawn one), so the engine and the UI stay decoupled, and Settings provides a direct Studio handoff alongside a
 themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K` palette, `Ctrl+1–8` screens (`Ctrl+5`
 Benchmarks, `Ctrl+6` Playground, `Ctrl+7` Agent Labeling, `Ctrl+8` World Models), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.

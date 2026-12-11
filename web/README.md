@@ -1,6 +1,6 @@
 # FOLO Studio
 
-The web app of FOLO: datasets, labeling, training runs, models, vision benchmarks and a detection playground.
+FOLO's web app for datasets, labeling, training, benchmarks, object detection and interactive world models.
 TypeScript + Vite on fw, our own UI framework (`framework/`: JSX compiled to cloned DOM templates and fine-grained
 signals, scoped CSS), with our own design system (no UI kit, no CSS framework). It talks only to the HTTP API in
 [docs/API.md](../docs/API.md), through the typed client in `src/lib/api/`, and has an in-browser mock of that API for
@@ -9,8 +9,8 @@ development, screenshots and tests.
 Related: the [root README](../README.md), [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) (how Studio fits with the
 server and the engine), [framework/README.md](framework/README.md) (fw), [design/README.md](../design/README.md)
 (tokens, type, colour) and [FOLO Desktop](../apps/desktop/README.md), the native app with the same design language
-and main screens (Overview, Datasets, Runs, Models, Benchmarks, Playground and Settings; agent labeling, run compare,
-benchmark compare and importing external predictions stay in Studio).
+and main screens. Both apps support agent labeling, run and benchmark comparisons, external predictions and
+World Models. Studio also adapts to touch and phone layouts.
 
 ## Commands
 
