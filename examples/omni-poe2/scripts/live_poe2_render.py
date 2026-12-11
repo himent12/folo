@@ -119,8 +119,14 @@ def _is_bitmap_font(font) -> bool:
 
 
 def _render_safe_text(txt: str, font) -> str:
-    """Keep text strictly encodable for the target font (ASCII fallback for Pillow bitmap fonts)."""
-    s = sanitize_hud_text(txt)
+    """Keep text strictly encodable for the target font while preserving intentional layout spacing."""
+    s = (
+        str(txt)
+        .replace("\u2014", " - ")
+        .replace("\u2013", " - ")
+        .replace("\u2022", "\u00b7")
+        .replace("\u00a0", " ")
+    )
     if _is_bitmap_font(font):
         s = s.replace("\u2026", "...").replace("\u00b7", "|")
         return s.encode("ascii", "replace").decode("ascii")
@@ -179,10 +185,41 @@ def _parse_class_id(b: dict[str, Any]) -> int | None:
     raw = b.get("class_id")
     if isinstance(raw, bool) or raw is None:
         return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if math.isfinite(raw) and raw.is_integer() else None
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_resolution(raw: Any) -> tuple[int, int] | None:
+    """Validate a `[w, h]` resolution pair with finite positive integer dimensions."""
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
         return None
+    vals: list[int] = []
+    for item in (raw[0], raw[1]):
+        if isinstance(item, bool) or item is None:
+            return None
+        if isinstance(item, int):
+            v = item
+        elif isinstance(item, float):
+            if not (math.isfinite(item) and item.is_integer()):
+                return None
+            v = int(item)
+        else:
+            try:
+                v = int(item)
+            except (TypeError, ValueError, OverflowError):
+                return None
+        if v <= 0:
+            return None
+        vals.append(v)
+    return vals[0], vals[1]
 
 
 def _valid_norm_box(b: Any) -> bool:
@@ -263,7 +300,7 @@ def filter_display_boxes(
     if not boxes or max_boxes <= 0:
         return []
     floor_extra = max(0.0, finite_float(min_score, 0.0))
-    cands: list[dict[str, Any]] = []
+    cands: list[tuple[int, dict[str, Any]]] = []
     for raw in boxes:
         if not _valid_norm_box(raw):
             continue
@@ -276,26 +313,25 @@ def filter_display_boxes(
             continue
         if _is_poe2_static_ui_fp(raw):
             continue
-        cands.append(raw)
+        cands.append((cid, raw))
     cands.sort(
-        key=lambda b: (CLS_PRIORITY.get(_parse_class_id(b) or -1, 0), finite_float(b.get("score"))),
+        key=lambda item: (CLS_PRIORITY.get(item[0], 0), finite_float(item[1].get("score"))),
         reverse=True,
     )
-    kept: list[dict[str, Any]] = []
+    kept: list[tuple[int, dict[str, Any]]] = []
     loot_seen = 0
-    for cand in cands:
-        cid = _parse_class_id(cand)
+    for cid, cand in cands:
         if cid == 4 and loot_seen >= max_loot:
             continue
         # Deduplicate strictly within the same class so overlapping Enemy + AoE + Projectile stay visible.
-        if any(_parse_class_id(prev) == cid and _box_iou_norm(cand, prev) >= 0.62 for prev in kept):
+        if any(prev_cid == cid and _box_iou_norm(cand, prev) >= 0.62 for prev_cid, prev in kept):
             continue
-        kept.append(cand)
+        kept.append((cid, cand))
         if cid == 4:
             loot_seen += 1
         if len(kept) >= max_boxes:
             break
-    return kept
+    return [b for _cid, b in kept]
 
 
 def _pill(d: ImageDraw.ImageDraw, x: int, y: int, txt: str, fill, outline, fg, font=F_TINY, h: int = 22) -> int:
@@ -434,8 +470,9 @@ class HudRenderer:
         branches = [b for b in raw_branches if isinstance(b, dict)]
         valid_mask = [bool(b.get("valid", True)) for b in branches]
         exact_sc = [finite_float(b.get("rl_score")) for b in branches]
-        if tel is not None and int(tel.get("tick_idx", -1)) != self.prev_ti:
-            self.prev_ti = int(tel.get("tick_idx", -1))
+        tick_idx = int(finite_float((tel or {}).get("tick_idx"), -1.0))
+        if tel is not None and tick_idx != self.prev_ti:
+            self.prev_ti = tick_idx
             self.hist_hp.append(hp)
             self.hist_risk.append(risk)
             self.hist_val.append(finite_float(tel.get("chosen_value")))
@@ -477,12 +514,8 @@ class HudRenderer:
         x += text_w(d, "PoE2 Co-Pilot", F_SUB) + 12
         x += _pill(d, x, 12, "READ-ONLY", (14, 34, 26), (34, 96, 70), EMERALD_TXT, font=F_MICRO, h=22) + 12
 
-        res = self._meta_val(tel, "resolution", None)
-        res_s = (
-            f"{int(res[0])}x{int(res[1])}"
-            if isinstance(res, (list, tuple)) and len(res) >= 2 and int(res[0]) > 0 and int(res[1]) > 0
-            else ""
-        )
+        res_pair = _parse_resolution((tel or {}).get("resolution")) or _parse_resolution(self.meta.get("resolution"))
+        res_s = f"{res_pair[0]}x{res_pair[1]}" if res_pair is not None else ""
         mem_ch = int(finite_float(self._meta_val(tel, "memory_channels", 0)))
         spec_parts = [
             str(self._meta_val(tel, "model_arch", "folo-omni")),
@@ -543,7 +576,7 @@ class HudRenderer:
                     if _valid_norm_box(b) and _parse_class_id(b) == 0:
                         cx, cy = float(b["cx"]), float(b["cy"])
                         sc = clamp_unit(b.get("score"), 0.0)
-                        if math.hypot(cx - 0.50, cy - 0.46) < 0.16 and sc > best_hero_sc:
+                        if sc >= CLS_MIN_CONF[0] and math.hypot(cx - 0.50, cy - 0.46) < 0.16 and sc > best_hero_sc:
                             best_hero_sc = sc
                             hx, hy = int(cx * VIEW_W), int(cy * VIEW_H)
             if risk >= 0.95 or hp < 0.35:
@@ -746,7 +779,7 @@ class HudRenderer:
         if show_imag and imag_pil is not None:
             pip = imag_pil.resize((pw, ph), Image.Resampling.BICUBIC)
             pd = ImageDraw.Draw(pip)
-            for fb in fut_disp:
+            for fb in reversed(fut_disp):
                 fcid = _parse_class_id(fb)
                 pd.rectangle(_box_xyxy(fb, pw, ph), outline=CLS_COL.get(fcid if fcid is not None else -1, FG), width=2)
             canvas.paste(pip, (px, py))

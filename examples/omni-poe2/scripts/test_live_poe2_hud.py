@@ -781,26 +781,31 @@ class TestHudInvalidBranchesAndCliWin32(unittest.TestCase):
         self.assertEqual(len(kept_fut), 1)
         self.assertEqual(kept_fut[0]["class_id"], 2)
 
-        # 6. Malformed NaN/Inf/negative/zero-area/missing-class boxes & partial telemetry never crash render()
+        # 6. Malformed NaN/Inf/negative/zero-area/missing/non-integral class_id boxes & partial telemetry never crash render()
         bad_boxes = [
             {"class_id": 1, "cx": float("nan"), "cy": 0.4, "w": 0.1, "h": 0.1, "score": 0.9},
             {"class_id": 2, "cx": 0.5, "cy": 0.5, "w": -0.2, "h": 0.1, "score": 0.9},
             {"class_id": 2, "cx": 0.5, "cy": 0.5, "w": 0.0, "h": 0.1, "score": 0.9},
             {"cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9},  # missing class_id
             {"class_id": True, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9},
+            {"class_id": 1.8, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9},  # non-integral float class_id
+            {"class_id": float("inf"), "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9},  # inf class_id
             {"class_id": 2, "cx": 0.5, "cy": 0.91, "w": 0.14, "h": 0.12, "score": 0.85},  # high-conf bottom-center AoE stays
         ]
         kept_bad = rnd.filter_display_boxes(bad_boxes, max_boxes=8)
         self.assertEqual(len(kept_bad), 1)
         self.assertEqual(kept_bad[0]["score"], 0.85)
+        self.assertEqual(rnd._parse_resolution([256, None]), None)
+        self.assertEqual(rnd._parse_resolution([256, 192]), (256, 192))
 
         hud = rnd.HudRenderer({
             "model_arch": "folo-omni-m", "model_params": 60_200_000, "precision": "F16+TC",
-            "memory_channels": 16, "rl_mode": "GeoSpatial Q-Critic (65b)", "resolution": [256, 256],
+            "memory_channels": 16, "rl_mode": "GeoSpatial Q-Critic (65b)", "resolution": [256, 192],
         })
         fr = Image.fromarray(make_poe2_frame(0.80, 0.70, bg_seed=42))
         partial_tel = {
-            "tick_idx": 0, "hp_pct": 0.8, "mana_pct": 0.7, "cur_threat_risk": 0.6,
+            "tick_idx": None, "hp_pct": 0.8, "mana_pct": 0.7, "cur_threat_risk": 0.6,
+            "resolution": [256, None],  # malformed tick resolution must fall back cleanly to self.meta
             "chosen_action_id": 0, "chosen_action_name": None, "callout_banner": "",
             "cur_boxes": bad_boxes, "fut_boxes": bad_boxes,
             "action_branches": [{"rl_score": 1.0, "valid": True}],  # missing action_id & action_name
@@ -814,15 +819,22 @@ class TestHudInvalidBranchesAndCliWin32(unittest.TestCase):
             partial_tel["cur_threat_risk"] = 1.6
             img_out = hud.render(fr, partial_tel, None, infer_frame_pil=fr, live_hz=2.0)
         arr = np.asarray(img_out, dtype=np.uint8)
-        # Inside sparkline chart area (sx=26..354, sy=530..664), shaded threat area should be translucent (< 150 R), not opaque 255
         chart_crop = arr[595:645, 80:280, :]
         self.assertLess(float(np.median(chart_crop[:, :, 0])), 120.0, "sparkline threat fill must stay translucent")
 
-        # 8. Bitmap fallback font encodes Unicode punctuation safely without UnicodeEncodeError
-        bm = rnd.ImageFont.load_default()
-        if rnd._is_bitmap_font(bm):
-            safe = rnd._render_safe_text("Warming up\u2026 \u00b7 A \u2014 B", bm)
-            safe.encode("ascii")
+        # 8. _render_safe_text preserves intentional layout whitespace and encodes safely on bitmap fallback font
+        self.assertEqual(rnd._render_safe_text("  \u00b7  ", rnd.F_BANNER_SUB), "  \u00b7  ")
+        self.assertEqual(rnd._render_safe_text("SCORE    RISK", rnd.F_TINY), "SCORE    RISK")
+        self.assertEqual(rnd._render_safe_text("  N/A", rnd.F_MONO), "  N/A")
+        bm = (
+            rnd.ImageFont.load_default_imagefont()
+            if hasattr(rnd.ImageFont, "load_default_imagefont")
+            else rnd.ImageFont.load_default()
+        )
+        self.assertTrue(rnd._is_bitmap_font(bm))
+        safe = rnd._render_safe_text("Warming up\u2026  \u00b7  A \u2014 B", bm)
+        self.assertIn("  |  ", safe)
+        safe.encode("ascii")
 
 
 if __name__ == "__main__":
