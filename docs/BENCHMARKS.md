@@ -76,7 +76,7 @@ Terms used below:
 
 ### Charts
 
-The charts on this page, in the README and in [examples/coco](../examples/coco/README.md) are SVG files in
+The charts on this page, in the README and in [examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) are SVG files in
 `docs/img/charts`, one per theme, drawn by `tools/charts/render.mjs` (plain Node, no dependencies) in the colours of
 `design/tokens.json`. Their numbers are in `tools/charts/data.json`, each group with the section of this page it was
 copied from. After changing a number here, change it there and run `node tools/charts/render.mjs`; the `site`
@@ -373,7 +373,7 @@ int8 weights files exist only in the lane's run folder (not published).
 AMP, seed 0, `auto` rule 5 (MuSGD): 64 epochs in 21,439 s (the trainer's "finished 64 epochs in 21438.9 s"; about 6 h)
 on the shared machine, ending 2026-11-18. val2017 of the EMA weights of epoch 64, read once by the lane (`folo val
 --coco`, pycocotools-exact; [notes/hill/r5-accuracy.md](notes/hill/r5-accuracy.md), Long run), and the same to every
-digit at its publication ([examples/coco, Evaluate (v5)](../examples/coco/README.md#evaluate-v5)):
+digit at its publication ([examples/coco, Evaluate (v5)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#evaluate-v5)):
 
 | model | AP | AP50 | AP75 | AP_S | AP_M | AP_L |
 |---|---:|---:|---:|---:|---:|---:|
@@ -1115,7 +1115,7 @@ changed is row 10 in f32: a tie on the trainer-data branch alone, a clear win me
 
 Speed only counts at comparable accuracy, so this section tracks FOLO's accuracy on real data.
 
-**COCO val2017** ([examples/coco](../examples/coco/README.md); `folo val --coco`, pycocotools-exact, cross-checked on
+**COCO val2017** ([examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md); `folo val --coco`, pycocotools-exact, cross-checked on
 the same detections with pycocotools itself, all 12 stats equal to 6e-16). folo-n trained from scratch for 50 epochs
 (8.7 h on the RTX 4080 SUPER), published as `folo-n-coco` (release `weights-v1`). v2 runs the same recipe with
 mixed precision on a 300-epoch schedule; it was **paused after epoch 62** (8.0 h) and its weights at the pause are the
@@ -1133,13 +1133,13 @@ published as `folo-n-coco-v5` (release `weights-v6`). folo-s was trained from sc
 ([notes/hill/r3-fold-in.md](notes/hill/r3-fold-in.md), Accuracy): every file published before hill-climb 4 (folo-n
 v1–v3, folo-s) reads the AP below. The hill-climb 4 rows come from its notebook
 ([notes/hill/r4-distill.md](notes/hill/r4-distill.md), Full scale); v4's two files were measured again at their
-publication on 2026-11-16 ([examples/coco, Evaluate (v4)](../examples/coco/README.md#evaluate-v4)), and v5's at
-theirs on 2026-11-18 ([examples/coco, Evaluate (v5)](../examples/coco/README.md#evaluate-v5)); the lane's own read
+publication on 2026-11-16 ([examples/coco, Evaluate (v4)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#evaluate-v4)), and v5's at
+theirs on 2026-11-18 ([examples/coco, Evaluate (v5)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#evaluate-v5)); the lane's own read
 of the v5 file, the same to every digit, is in its notebook ([notes/hill/r5-accuracy.md](notes/hill/r5-accuracy.md),
 Long run). Release `weights-v7` (2026-12-08 UTC) adds `folo-n-coco-v6` (v5 + 80 cosine epochs with PR #988 defaults and
 BCKD + GT-verified DFL distillation, val2017 AP 0.383) and `folo2-s-plus-coco` (`folo2-s` with `v2_plus=true`, 8.11 M
 fused params, 140 epochs from scratch, val2017 AP 0.430;
-[examples/coco, v6 and folo2-s plus](../examples/coco/README.md#v6-and-folo2-s-plus-weights-v7)).
+[examples/coco, v6 and folo2-s plus](https://github.com/himent12/folo-examples/blob/main/coco/README.md#v6-and-folo2-s-plus-weights-v7)).
 
 *Nano*
 
@@ -1191,7 +1191,7 @@ reads a little lower than the pycocotools-exact AP of the tables):
   was paused at epoch 62, before its learning-rate decay and close-mosaic phases. **It is still paused**: all
   training for this round ran on rented GPUs with a fixed budget of about $9, and the remaining 238 epochs (about
   29 h on the RTX 4080 SUPER, 25–45 h on what $9 rents) did not fit next to folo-s and the fine-tuning benchmark.
-  It can be resumed from its checkpoint ([examples/coco, Resume (v2)](../examples/coco/README.md#resume-v2)); what
+  It can be resumed from its checkpoint ([examples/coco, Resume (v2)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#resume-v2)); what
   the full schedule reaches is not known. v3 (2026-11-13) does not resume it: it gives v2's weights a short ending
   (the learning rate decayed to 1%, mosaic off) and gains 0.023 AP over v2 (0.317 → 0.340). `folo-n` v6 (`weights-v7`,
   0.383 B0 / 0.392 with opt-in `SEBF + DFL-CGR-DIoU`) narrows the gap to **0.012–0.026 AP behind the published nano
@@ -1241,8 +1241,8 @@ above is without it. On the published weights (one deterministic run each, `main
 
 The v1–v3 and folo-s cells match lane fusion's own ([notes/hill/r3-fusion.md](notes/hill/r3-fusion.md), Headline)
 to four digits; the v4 and v5 rows were measured at their publications on 2026-11-16 and 2026-11-18
-([examples/coco, Evaluate (v4)](../examples/coco/README.md#evaluate-v4),
-[Evaluate (v5)](../examples/coco/README.md#evaluate-v5)).
+([examples/coco, Evaluate (v4)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#evaluate-v4),
+[Evaluate (v5)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#evaluate-v5)).
 From its paired bootstrap (not run again here; every interval above zero except the NMS change on folo-s): the NMS
 settings alone give +0.0000 to +0.0009, the DFL weights +0.0003 to +0.0010 over plain score-weighted voting, and
 the rest is voting. What it costs: `folo val` took 4–9 s
@@ -2020,8 +2020,8 @@ the last list):
    80-class proxy, −0.006 on BCCD), `o2o_attached_epochs` with three seeds, an EMA time constant for short fine-tunes;
    BCCD is level with yolo26n (0.625 vs 0.626), likely limited by the pretrained weights it started from (v2, COCO AP
    0.317 vs 0.409; that benchmark's numbers stay v2's; separate two-seed starting-point checks, v3 against v4 and v4 against v5, are
-   in [examples/coco, Publish (v4)](../examples/coco/README.md#publish-v4) and
-   [Publish (v5)](../examples/coco/README.md#publish-v5))
+   in [examples/coco, Publish (v4)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#publish-v4) and
+   [Publish (v5)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#publish-v5))
    ([notes/hill/r2-learn.md](notes/hill/r2-learn.md)). Post-hoc box refinement is not the way (Hill-climb 3, Tried and
    lost): the next accuracy step has to change training (distillation from folo-s, a longer schedule; v3's landing
    still gained 0.0004 in its last epoch), judged first on the top boxes' edge error by object size

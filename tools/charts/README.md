@@ -1,7 +1,7 @@
 # tools/charts: the charts of the README and docs
 
 The benchmark and curve charts in [README.md](../../README.md), [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md) and
-[examples/coco](../../examples/coco/README.md) are static SVG files in `docs/img/charts/`, drawn by this generator.
+[examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) are static SVG files in `docs/img/charts/`, drawn by this generator.
 It is plain Node (no dependencies, no `npm install`) and takes its colours and fonts from `design/tokens.json`. The
 rules for changing a number are in [docs/BENCHMARKS.md, Charts](../../docs/BENCHMARKS.md#charts).
 

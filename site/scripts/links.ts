@@ -130,7 +130,7 @@ const THEMED_PICTURE =
 const themedPictures = (html: string) =>
   html.replace(THEMED_PICTURE, (_m, dark: string, light: string, rest: string) => `<img class="theme-light" src="${light}"${rest}><img class="theme-dark" src="${dark}"${rest}>`);
 
-const PAGE_PAT = '((?:docs\\/[A-Z][A-Z0-9_-]*\\.md)|(?:examples\\/[a-z0-9_-]+\\/README\\.md))(#[a-z0-9_-]+)?';
+const PAGE_PAT = '(docs\\/[A-Z][A-Z0-9_-]*\\.md)(#[a-z0-9_-]+)?';
 const MENTION = new RegExp(`(?<![\\w/.-])${PAGE_PAT}(?![\\w/-])`, 'g');
 const EXACT_MENTION = new RegExp(`^${PAGE_PAT}$`);
 

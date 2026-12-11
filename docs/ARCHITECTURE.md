@@ -78,8 +78,8 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | `apps/desktop/` | FOLO Desktop, its own cargo workspace: the app and `ui/` (folo-ui, its UI framework) | [apps/desktop/README.md](../apps/desktop/README.md) |
 | `design/` | the design system both apps share: `tokens.json` (with the built-in colour themes under `themes`), fonts, the logo, `UNIFIED.md` (screen by screen), `THEMES.md` (themes and the custom theme format, with examples in `themes/` and the shared cases in `theme-cases.json`), `contrast.mjs` (the colour checks) | [design/README.md](../design/README.md) |
 | `docs/` | the documentation; `docs/notes/` holds the engineering notebooks, `docs/img/` the README's images | [docs/README.md](README.md) |
-| `site/` | the docs website, generated from `docs/*.md`, `README.md` and `examples/*/README.md` | [site/README.md](../site/README.md) |
-| `examples/` | the shapes, world-arena and COCO walkthroughs, and `bench_external.py` (any model on a FOLO benchmark) | [examples/README.md](../examples/README.md) |
+| `site/` | the docs website, generated from `docs/*.md` and `README.md` | [site/README.md](../site/README.md) |
+| `examples/` | pointer README to [`himent12/folo-examples`](https://github.com/himent12/folo-examples) (all worked apps, PoE2 60+ Hz Co-Pilot, dashcam, arena, shapes, COCO, Colab, `bench_external.py`) | [examples/README.md](../examples/README.md) |
 | `bench/` | measurement scripts outside cargo: incumbent baselines, fine-tuning comparisons, ONNX parity | [bench/README.md](../bench/README.md), [BENCHMARKS.md](BENCHMARKS.md) |
 | `tools/` | CI and development helpers: `file-size.sh`, `test-tmp.sh`, `ci-retry.sh` (+ `ci-retry-test.sh`), `bench-ab.ps1`, `boat.py`, `charts/` | [tools/README.md](../tools/README.md) |
 | `scripts/` | `build-wasm.sh` / `.ps1` (folo-wasm into `web/public/folo-wasm/`), `install.sh` / `.ps1` (the CLI from a release) | [scripts/README.md](../scripts/README.md) |

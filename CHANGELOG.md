@@ -126,7 +126,7 @@ fixes.
 - **folo-s COCO weights**: `folo-s-coco` and `folo-s-coco-f16` (release `weights-v3`), folo-s trained from scratch
   on COCO train2017 for 56 epochs on one rented GPU, val2017 **AP 0.416 / AP50 0.580** (pycocotools-exact,
   cross-checked with pycocotools; f16 the same), 0.05–0.06 AP behind the published YOLO11s / YOLO26s
-  ([examples/coco](examples/coco/README.md#folo-s-56-epochs-on-a-rented-gpu)). `folo weights pull folo-s-coco`.
+  ([examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md#folo-s-56-epochs-on-a-rented-gpu)). `folo weights pull folo-s-coco`.
 - **MuSGD validated at scale**: that run is the first in which `auto` resolved to MuSGD (rule 3: lr0 0.01,
   momentum 0.9, warmup_bias_lr 0) at full scale; it trained without a non-finite batch. One run with no SGD twin:
   it shows the recipe works, not how much it gains over SGD on full COCO.
@@ -135,12 +135,12 @@ fixes.
 - **folo-n COCO weights v3**: `folo-n-coco-v3` and `folo-n-coco-v3-f16` (release `weights-v4`), `folo-n-coco-v2`
   annealed for 16 more epochs (SGD, learning rate decayed linearly to 1%, mosaic off for the last 8), 78 epochs in
   all: val2017 **AP 0.340 / AP50 0.487** (pycocotools-exact; f16 0.339), the best folo-n weights at that publication
-  ([examples/coco](examples/coco/README.md#v3-v2-annealed-for-16-epochs)). `folo weights pull folo-n-coco-v3`.
+  ([examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md#v3-v2-annealed-for-16-epochs)). `folo weights pull folo-n-coco-v3`.
 - **folo-n COCO weights v4**: `folo-n-coco-v4` and `folo-n-coco-v4-f16` (release `weights-v5`), folo-n from random
   init on COCO train2017 for 64 epochs (`auto` rule 5, MuSGD, AMP), epochs 33–64 distilled from the frozen
   `folo-s-coco` (`folo train --teacher`): val2017 **AP 0.356 / AP50 0.509** (pycocotools-exact), +0.016 over v3 by a
   paired bootstrap, the best folo-n weights at that publication. One seed; no data beyond COCO train2017 in student or teacher
-  ([examples/coco](examples/coco/README.md#v4-64-epochs-the-second-half-distilled-from-folo-s)).
+  ([examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md#v4-64-epochs-the-second-half-distilled-from-folo-s)).
   `folo weights pull folo-n-coco-v4`.
 - **folo-n COCO weights v5**: `folo-n-coco-v5` and `folo-n-coco-v5-f16` (release `weights-v6`), `folo-n-coco-v4`
   continued for 64 more epochs on COCO train2017 with the frozen `folo-s-coco` teacher (`folo train --weights
@@ -148,7 +148,7 @@ fixes.
   val2017 **AP 0.370 / AP50 0.525** (pycocotools-exact; f16 0.370), +0.014 over v4 by a paired bootstrap, the best
   folo-n weights. No teacher-free continuation was run, so the gain is the 64 epochs and the teacher together; one
   seed; no data beyond COCO train2017 in student or teacher
-  ([examples/coco](examples/coco/README.md#v5-v4-continued-for-64-epochs-with-the-folo-s-teacher)).
+  ([examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md#v5-v4-continued-for-64-epochs-with-the-folo-s-teacher)).
   `folo weights pull folo-n-coco-v5`.
 - **Fine-tuning benchmark** (`bench/finetune/`, docs/BENCHMARKS.md, Fine-tuning on small datasets): FOLO's COCO
   weights against Ultralytics' YOLO26 of the same size on four small public datasets, three seeds each, both trained

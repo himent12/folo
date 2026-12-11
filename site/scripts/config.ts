@@ -25,12 +25,6 @@ export const NAV: NavGroup[] = [
   ]),
   group('Guides', [
     ['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks'],
-    ['examples/shapes/README.md', 'Shapes: the convergence gate'], ['examples/world-arena/README.md', 'World Arena: flow world model'],
-    ['examples/omni-arena/README.md', 'Omni Arena: 6-axis Vision + World showdown'],
-    ['examples/omni-dashcam/README.md', 'Omni Dashcam: real-video world model & RL'],
-    ['examples/omni-poe2/README.md', 'Omni PoE2: Path of Exile 2 ARPG bot & sim'],
-    ['examples/world-game-player/README.md', 'World Game Player: 2D & 3D MPC'], ['examples/coco/README.md', 'COCO: pretraining'],
-    ['examples/colab/README.md', 'Google Colab worker'],
   ]),
   group('Reference', [
     ['docs/API.md', 'HTTP API'], ['docs/MCP.md', 'MCP server'], ['docs/SERVER.md', 'Server internals'],
@@ -47,8 +41,6 @@ export const NAV: NavGroup[] = [
 
 export function slugFor(src: string): string {
   if (src === LANDING_SRC) return '';
-  const ex = /^examples\/([^/]+)\/README\.md$/.exec(src);
-  if (ex) return `examples/${ex[1]}/`;
   const doc = /^docs\/([^/]+)\.md$/.exec(src);
   if (doc) return `${doc[1].toLowerCase().replace(/_/g, '-')}/`;
   throw new Error(`no URL scheme for ${src}`);

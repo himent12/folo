@@ -72,4 +72,4 @@ cargo run --release -p folo-world --example world-arena
 - [WORLD.md](../../docs/WORLD.md): architecture, mathematics, training recipe, and measured GPU FPS.
 - [ARCHITECTURE.md](../../docs/ARCHITECTURE.md): crate dependency map and change table.
 - [FORMAT.md](../../docs/FORMAT.md): `.folo` `folo.task = "world"` container layout.
-- [examples/world-arena/README.md](../../examples/world-arena/README.md): end-to-end runnable walkthrough.
+- [examples/world-arena/README.md](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md): end-to-end runnable walkthrough.

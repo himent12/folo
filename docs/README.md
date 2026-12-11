@@ -14,14 +14,14 @@ code's own map is [crates/README.md](../crates/README.md) and the README in each
 | [CLOUD](CLOUD.md) | How do I train on RunPod, Google Colab (compute units), Google Cloud (Compute Engine GPU VMs), or another FOLO server, and how are instances never left behind? |
 | [BENCH](BENCH.md) | How do I build a vision benchmark from my own images and score any model on it? |
 
-The examples are worked runs: [shapes](../examples/shapes/README.md) (the convergence test),
-[world-arena](../examples/world-arena/README.md) (the world-model walkthrough),
-[omni-arena](../examples/omni-arena/README.md) (6-axis Vision + World head-to-head showdown),
-[omni-dashcam](../examples/omni-dashcam/README.md) (real-world urban dashcam perception, 2.0 s imagination, blackout recovery, and TD(λ) RL+MPC HUD),
-[omni-poe2](../examples/omni-poe2/README.md) (Path of Exile 2 ARPG perception, imagination, DreamerV3/TD-MPC2 RL & GPU MPC bot, pure-Rust boss simulator, and Tactical Brain HUD video),
-[world-game-player](../examples/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers), and
-[coco](../examples/coco/README.md) (pretraining on COCO 2017), and
-[colab](../examples/colab/README.md) (one-click Google Colab GPU worker notebook).
+The examples are worked runs: [shapes](https://github.com/himent12/folo-examples/blob/main/shapes/README.md) (the convergence test),
+[world-arena](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md) (the world-model walkthrough),
+[omni-arena](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md) (6-axis Vision + World head-to-head showdown),
+[omni-dashcam](https://github.com/himent12/folo-examples/blob/main/omni-dashcam/README.md) (real-world urban dashcam perception, 2.0 s imagination, blackout recovery, and TD(λ) RL+MPC HUD),
+[omni-poe2](https://github.com/himent12/folo-examples/blob/main/omni-poe2/README.md) (Path of Exile 2 ARPG perception, imagination, DreamerV3/TD-MPC2 RL & GPU MPC bot, pure-Rust boss simulator, and Tactical Brain HUD video),
+[world-game-player](https://github.com/himent12/folo-examples/blob/main/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers), and
+[coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) (pretraining on COCO 2017), and
+[colab](https://github.com/himent12/folo-examples/blob/main/colab/README.md) (one-click Google Colab GPU worker notebook).
 
 ## Drive FOLO from an agent or a program
 

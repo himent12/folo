@@ -414,7 +414,7 @@ JS/TS API reference in [WASM.md](WASM.md#foloomni-unified-vision--world-models).
 
 All tables below are verified measurements from **NVIDIA GeForce RTX 4080 SUPER** (`Vulkan`, `shader_f16 = true`,
 `tensor_cores = true` via `--tensor-cores`, `--release`) reported in
-[examples/omni-arena/README.md](../examples/omni-arena/README.md).
+[examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
 
 Reproducible commands:
 
@@ -608,13 +608,13 @@ Full hill-climb breakdown (Tensor-Core F16 `256×256` detection at **862.6 FPS**
 `adaptive_task_balance` pushing `arena` occlusion recovery to **0.9249 (+0.2209)** and `breakout` PSNR@1 / PSNR@1..16 to
 **52.88 / 38.32 dB**, plus `GeoSpatial + SimNorm-8 + 65-bin Q-Critic` RL lifting `arena` Policy-Guided MPC to **+3.875**
 at **2.21× lower latency** and doubling `breakout` reflex Actor return to **+1.000** at **232.3 Hz**):
-[examples/omni-arena/README.md](../examples/omni-arena/README.md).
+[examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
 
 ## Related docs
 
 - [crates/folo-omni/README.md](../crates/folo-omni/README.md): crate module map and test suites.
-- [examples/omni-arena/README.md](../examples/omni-arena/README.md): full 6-axis showdown flags and hill-climb table.
-- [examples/omni-dashcam/README.md](../examples/omni-dashcam/README.md): real-world urban dashcam perception, 2.0 s open-loop imagination, blackout recovery, TD(λ) RL+MPC, and live telemetry HUD video showcase.
+- [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md): full 6-axis showdown flags and hill-climb table.
+- [examples/omni-dashcam/README.md](https://github.com/himent12/folo-examples/blob/main/omni-dashcam/README.md): real-world urban dashcam perception, 2.0 s open-loop imagination, blackout recovery, TD(λ) RL+MPC, and live telemetry HUD video showcase.
 - [WORLD.md](WORLD.md): standalone Rectified Flow world models (`folo-world`), `WorldVae`, and `WorldValueHead`.
 - [VISION.md](VISION.md): standalone object detectors (`folo-vision`) and `HeadOutputV2`.
 - [FORMAT.md](FORMAT.md): `.folo` v1 container specification including `folo.task = "omni"`.
