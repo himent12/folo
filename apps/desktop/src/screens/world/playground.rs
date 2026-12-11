@@ -108,7 +108,8 @@ impl FoloApp {
         // fields can still wrap when a long seed or the model menu needs more space.
         let content_width = self.content_width(window);
         let compact = content_width < 968.;
-        let model_width = if compact { 156. } else { tsize::SIDEBAR };
+        // Reserve one row for the segmented controls, seed stepper and their gaps.
+        let model_width = (content_width - 704.).clamp(136., tsize::SIDEBAR);
         let model_opts: SelOpts = models
             .iter()
             .map(|m| {
