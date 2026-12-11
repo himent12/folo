@@ -1,6 +1,6 @@
 //! Path of Exile 2 (PoE2) Vision + World + Imagination RL/MPC Bot example for FOLO-Omni.
 //!
-//! Runs the complete five-stage pipeline on real PoE2 boss/endgame gameplay footage (4 Hz, 192×192)
+//! Runs the complete six-stage pipeline on real PoE2 boss/endgame gameplay footage (4 Hz, 192×192)
 //! and/or the built-in deterministic pure-Rust PoE2 Boss Arena Simulator (`sim/`):
 //!
 //! 1. `pack` — Pack real PoE2 extracted frames + GPU-labeled boxes (`train_boxes.json` /
@@ -17,8 +17,13 @@
 //!    Object-Aware GPU MPC), `Scripted Tactical Oracle`, and `Random Policy`.
 //! 5. `video-infer` — Run live 4 Hz `TemporalDetectEngine` + 8-branch `BatchedOmniRolloutEngine` +
 //!    critic inference on held-out PoE2 clips to feed `scripts/render_poe2_hud.py`.
+//! 6. `live` — Run the strictly read-only real-time PoE2 Tactical Co-Pilot RPC engine
+//!    (`--stdin-frames` binary `FLV1`/`FLR1` streaming for `scripts/live_poe2_hud.py`, or
+//!    `--benchmark-ticks <N>` latency benchmarking) with zero OS input injection and zero
+//!    game memory reading.
 
 mod eval;
+mod live;
 mod pack;
 mod sim;
 mod sim_eval;
@@ -629,6 +634,7 @@ fn print_usage() {
          \x20 eval         Evaluate on unseen PoE2 clips (forecasting, occlusion, ACS, RL+MPC)\n\
          \x20 sim-eval     Closed-loop PoE2 Boss Arena Simulator head-to-head RL/MPC stress-test\n\
          \x20 video-infer  Run live 4 Hz TemporalDetect + 8-branch BatchedRollout HUD inference\n\
+         \x20 live         Run real-time read-only Co-Pilot RPC engine (--stdin-frames / --benchmark-ticks)\n\
          \n\
          Common options:\n\
          \x20 --work-dir <DIR>         Working directory outside git (default: work-omni-poe2)\n\
@@ -656,6 +662,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("eval") => eval::run_eval(&args[1..]),
         Some("sim-eval") => sim_eval::run_sim_eval(&args[1..]),
         Some("video-infer") => video_infer::run_video_infer(&args[1..]),
+        Some("live") => live::run_live(&args[1..]),
         Some(other) => {
             print_usage();
             Err(format!("unknown subcommand `{other}`").into())

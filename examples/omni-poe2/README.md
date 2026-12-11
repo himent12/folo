@@ -368,6 +368,99 @@ Simulator surfaced **nine** concrete engineering opportunities, which have since
    Windows builds, while `folo-omni` lacked a `[profile.dev.package]` override. The root `Cargo.toml` now uses
    `lto = "thin"` in `[profile.release]` and compiles `folo-omni` at `opt-level = 3` in `[profile.dev.package]`.
 
+## Live Read-Only PoE2 Tactical Co-Pilot HUD
+
+`omni-poe2 live` + `examples/omni-poe2/scripts/live_poe2_hud.py` run the trained `FoloOmniModel`
+(`TemporalDetectEngine` + 8-action counterfactual `BatchedOmniRolloutEngine` + optional F32 `OmniActorCritic` /
+`WorldValueHead`) in real time as a **1280×720 Dark Tactical Brain Co-Pilot HUD**.
+
+> **Strictly read-only safety guarantee:** Both the Rust engine (`omni-poe2 live`) and the Python HUD
+> (`live_poe2_hud.py`, `live_poe2_capture.py`, `live_poe2_render.py`, `live_poe2_rpc.py`) perform screen/video pixel
+> capture, neural perception/imagination, and visual HUD rendering **only**. They perform **zero OS keyboard/mouse input
+> injection** and **zero game process memory reading**.
+
+### Dependencies
+
+- **Core (required):** Rust stable + Python 3.10+ with `pip install numpy pillow` (pure-NumPy 2D FFT phase correlation
+  and Pillow `ImageGrab` work out of the box).
+- **Optional:**
+  - `mss` (`pip install mss`): fast low-overhead screen/window/multi-monitor capture (recommended on Windows/Linux/macOS;
+    without `mss`, Windows still supports `--monitor N` via Win32 `EnumDisplayMonitors` + `ImageGrab`, while non-Windows
+    multi-monitor capture requires `mss`).
+  - `av` (`pip install av`): PyAV for `--video <clip.mp4>`, `[R]` live H.264 MP4 recording, and `--headless-out`.
+  - `opencv-python-headless` (`pip install opencv-python-headless`): optional faster `cv2.phaseCorrelate` (falls back
+    automatically to pure-NumPy 2D FFT).
+
+### Checkpoint paths
+
+By default, `omni-poe2 live` loads weights from `<work-dir>/<out-subdir>/`:
+
+- World + detection model: `<work-dir>/<out-subdir>/omni_poe2.folo`
+- Terminal critic (auto-discovered in priority order, or passed explicitly via `--actor-critic <path>` /
+  `--value-head <path>`):
+  1. `<work-dir>/<out-subdir>/omni_actor_critic_poe2.folo`
+  2. `<work-dir>/<out-subdir>/value_head_poe2.folo`
+
+### Launch commands
+
+```sh
+# 1. Build the release binary once (avoids `cargo run` startup delay)
+cargo build --release -p folo-omni --example omni-poe2
+
+# 2. Benchmark synthetic live-tick latency (no screen capture or Python needed)
+cargo run --release -p folo-omni --example omni-poe2 -- live \
+  --work-dir work-omni-poe2 --out-subdir out_v2 \
+  --device gpu --tensor-cores --f16 --horizon 2 --sample-steps 2 --benchmark-ticks 20
+
+# 3. Live Co-Pilot HUD attached to the Path of Exile 2 window (default 4 Hz causal cadence, F16 + TC)
+python examples/omni-poe2/scripts/live_poe2_hud.py \
+  --window "Path of Exile 2" \
+  --work-dir work-omni-poe2 --out-subdir out_v2 \
+  --device gpu --tensor-cores --f16 --horizon 2 --sample-steps 2 --model-hz 4.0
+
+# 4. Ultra-low-latency Fast-Actor-Only mode (single Q-critic pass, 20+ Hz uncapped)
+python examples/omni-poe2/scripts/live_poe2_hud.py \
+  --window "Path of Exile 2" \
+  --work-dir work-omni-poe2 --out-subdir out_v2 \
+  --device gpu --tensor-cores --f16 --fast-actor-only --model-hz 0
+
+# 5. Capture a specific monitor or screen region (x,y,w,h)
+python examples/omni-poe2/scripts/live_poe2_hud.py --monitor 1 --work-dir work-omni-poe2 --out-subdir out_v2 --f16 --tensor-cores
+python examples/omni-poe2/scripts/live_poe2_hud.py --region 0,0,1920,1080 --work-dir work-omni-poe2 --out-subdir out_v2 --f16 --tensor-cores
+
+# 6. Replay an MP4 gameplay clip in the interactive HUD or export a headless 1280x720 MP4
+python examples/omni-poe2/scripts/live_poe2_hud.py \
+  --video path/to/poe2_boss.mp4 \
+  --work-dir work-omni-poe2 --out-subdir out_v2 --device gpu --tensor-cores --f16
+
+python examples/omni-poe2/scripts/live_poe2_hud.py \
+  --video path/to/poe2_boss.mp4 --headless-out work-omni-poe2/live_hud_preview.mp4 \
+  --work-dir work-omni-poe2 --out-subdir out_v2 --device gpu --tensor-cores --f16
+```
+
+### Capture options & interactive HUD hotkeys
+
+- **Capture sources (pick one):** `--window <title-substring>` (default `"Path of Exile 2"`), `--monitor <1-based-index>`,
+  `--region <x,y,w,h>`, or `--video <path.mp4>` (loops by default with automatic temporal-memory reset on wrap; pass
+  `--no-loop` to stop at EOF, or `--headless-out <out.mp4>` for non-interactive MP4 rendering).
+- **Cadence & planner knobs:** `--model-hz <Hz>` (default `4.0` to match the 4 Hz training step; `0` = uncapped),
+  `--horizon <1..4>`, `--sample-steps <1..8>`, `--fast-actor-only`, `--full-encode-prior`, `--target-fps <N>`.
+- **Interactive hotkeys:**
+
+| Key | Action |
+|---|---|
+| `Q` / `Esc` | Cleanly shut down the RPC engine and close the HUD |
+| `Space` | Reset `TemporalDetectEngine` recurrent memory, signal extractor, and HUD sparklines |
+| `F` | Toggle between 8-Action Counterfactual MPC and Fast-Actor-Only mode |
+| `H` | Toggle MPC lookahead horizon (`2` = `+0.5 s` / `4` = `+1.0 s`) |
+| `I` | Toggle the imagined future Picture-in-Picture (PIP) preview |
+| `B` | Toggle live & anticipated bounding-box overlays |
+| `S` | Toggle frame-locked viewport sync (lock viewport pixels to the exact inference frame) |
+| `P` | Pause / resume live capture |
+| `R` | Start / stop H.264 MP4 HUD recording (requires `av`) |
+
+---
+
 ## Related docs
 
 - [docs/OMNI.md](../../docs/OMNI.md): FOLO-Omni architecture, bridges, training modes, and inference engines.
