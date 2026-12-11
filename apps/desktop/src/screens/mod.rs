@@ -23,7 +23,7 @@ use crate::api::{ApiError, ImageInfo};
 use crate::app::{FoloApp, act};
 use crate::controls::Btn;
 use crate::store::ImgKind;
-use crate::theme::{Theme, theme, ty};
+use crate::theme::{Theme, size, theme, ty};
 use crate::ui::*;
 use crate::viz::{DrawBox, Fit, paint_image_with_boxes};
 
@@ -41,7 +41,7 @@ pub fn page_header(
     actions: Vec<AnyElement>,
 ) -> Div {
     let title: SharedString = title.into();
-    detail_header(t, text(ty::XL, t.text_primary).child(title), subtitle, actions)
+    detail_header(t, text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(title), subtitle, actions)
 }
 
 /// The page header with any title row (a name plus badges): every page shares its geometry, and the
@@ -53,7 +53,6 @@ pub fn detail_header(
     actions: Vec<AnyElement>,
 ) -> Div {
     div()
-        .w_full()
         .min_w_0()
         .flex()
         .items_start()
@@ -67,14 +66,13 @@ pub fn detail_header(
                 .flex_1()
                 .gap(px(4.))
                 .min_w_0()
-                .child(div().h(px(ty::XL.line)).w_full().flex().items_center().min_w_0().child(title))
-                .child(
-                    div().text_color(t.text_secondary).text_size(px(ty::SM.size)).min_w_0().child(subtitle),
-                ),
+                .child(div().h(px(ty::X2XL.line)).w_full().flex().items_center().min_w_0().child(title))
+                .child(div().text_color(t.text_secondary).step(ty::BASE).min_w_0().child(subtitle)),
         )
         .child(
             div()
-                .min_h(px(ty::XL.line))
+                .ml_auto()
+                .min_h(px(ty::X2XL.line))
                 .min_w_0()
                 .flex()
                 .flex_wrap()
@@ -215,8 +213,14 @@ impl FoloApp {
         );
         panel(&t)
             .child(
-                empty_state(&t, "icons/plug.svg", &e.message, &hint, Tone::Danger)
-                    .child(div().flex().gap(px(8.)).child(settings).child(retry)),
+                empty_state(&t, "icons/plug.svg", &e.message, &hint, Tone::Danger).py(px(48.)).child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .mt(px(4.))
+                        .child(settings.h(px(size::CONTROL_LG)))
+                        .child(retry.h(px(size::CONTROL_LG))),
+                ),
             )
             .into_any_element()
     }

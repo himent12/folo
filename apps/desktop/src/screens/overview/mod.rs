@@ -278,7 +278,7 @@ pub(super) fn ov_panel(t: &Theme) -> Div {
     panel_col(t).grow()
 }
 pub(super) fn ov_table_head(t: &Theme) -> Div {
-    hstack(12.).h(px(28.)).mx(px(4.)).px(px(12.)).rule_b(t)
+    hstack(12.).h(px(32.)).px(px(16.)).bg(t.bg_hover).rule_b(t)
 }
 pub(super) fn ov_table_row(t: &Theme, key: &str, focus_text: Option<String>) -> S {
     hstack(12.)

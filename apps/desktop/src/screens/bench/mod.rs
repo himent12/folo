@@ -105,7 +105,7 @@ pub(super) fn hrow(t: &Theme, g: f32, px_: f32) -> Div {
     hstack(g).px(px(px_)).border_b_1().border_color(t.line_subtle)
 }
 pub(super) fn table_head(t: &Theme, g: f32, px_: f32) -> Div {
-    hrow(t, g, px_).h(px(36.))
+    hrow(t, g, px_).h(px(36.)).bg(t.bg_hover)
 }
 pub(super) fn panel_sub(t: &Theme, title: &str, sub: impl Str) -> Div {
     panel(t).child(panel_header(t, title).child(sm(t.text_tertiary, sub)))

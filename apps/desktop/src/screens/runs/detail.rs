@@ -246,7 +246,7 @@ impl FoloApp {
         let title = hstack(12.)
             .w_full()
             .min_w_0()
-            .child(text(ty::XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()))
+            .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()))
             .child(div().flex_none().child(status_badge(&t, &r, &format!("hdr-{}", r.id))))
             .when_some(spot_badge, |d, (ic, label, tone)| {
                 d.child(div().flex_none().child(badge_icon(&t, ic, label, tone)))
@@ -269,9 +269,11 @@ impl FoloApp {
             });
         let header = detail_header(&t, title, subtitle, actions);
 
-        let mut body = vstack(16.);
+        // Leave room for both chart footers below a failure message on short windows.
+        let short = window.viewport_size().height < px(700.);
+        let mut body = vstack(if short { 10. } else { 16. });
         if r.status == RunStatus::Failed {
-            body = body.child(self.failure_banner(&r, cx));
+            body = body.child(self.failure_banner(&r, short, cx));
         }
         if let Some(c) = r.cloud.clone() {
             body = body.child(self.cloud_run_panel(&r, &c, now, window, cx));
@@ -302,7 +304,6 @@ impl FoloApp {
         match data {
             Some(Ok((d, ips, last, prev))) => {
                 let window_w = f32::from(window.viewport_size().width);
-                let short = window.viewport_size().height < px(700.);
                 body = body
                     .child(self.kpi_strip(&r, &ips, last.as_ref(), prev, now, window_w, short, cx))
                     .child(self.run_charts(&r, &d, window, cx));
@@ -336,7 +337,7 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    fn failure_banner(&self, r: &Run, cx: &mut Context<Self>) -> AnyElement {
+    fn failure_banner(&self, r: &Run, short: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let msg = r.error.clone().unwrap_or_else(|| "The run failed.".into());
         let spot_hint = r.cloud.as_ref().and_then(|c| self.run_spot_recovery(r, c).failure_hint());
@@ -355,7 +356,7 @@ impl FoloApp {
         div()
             .flex()
             .gap(px(12.))
-            .pad(14.)
+            .pad_xy(14., if short { 10. } else { 14. })
             .rounded(px(radius::LG))
             .surface(t.danger_muted, crate::theme::alpha(t.danger_solid, 0.35))
             .child(icon("icons/circle-x.svg", 18., t.danger_solid))

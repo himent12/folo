@@ -18,7 +18,7 @@ use crate::bench::BenchTab;
 use crate::theme::{Mode, Theme, alpha, theme};
 
 const BACKDROP: (f32, f32) = (1200., 700.);
-const SYNTH_BUTTON: (f32, f32) = (1050., 73.);
+const SYNTH_BUTTON: (f32, f32) = (1050., 84.);
 
 fn datasets() -> AppHarness {
     let mut h = AppHarness::open();

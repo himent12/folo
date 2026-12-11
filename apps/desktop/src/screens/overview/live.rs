@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use folo_ui::{
+    AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+};
 
 use super::page::{hero_height, two_columns};
 use super::{ScreenDivExt, col, hstack, mem_meter_data, ov_panel, sm, sm_tnum, vstack};
@@ -77,9 +79,12 @@ impl FoloApp {
                     ..LineChart::new(
                         "ov-map",
                         vec![
-                            Series::new("mAP50-95", t.chart_series[0], d.map50_95.clone()).area().live(true),
+                            Series::new("mAP50-95", t.chart_series[0], d.map50_95.clone())
+                                .area()
+                                .width(2.)
+                                .live(true),
                             Series::new("mAP50", t.chart_series[1], d.map50.clone())
-                                .width(1.25)
+                                .width(1.5)
                                 .dashed()
                                 .end(End::Done),
                         ],
@@ -126,7 +131,10 @@ impl FoloApp {
                 .min_w_0()
                 .pl(px(card_pad))
                 .when(block, |d| {
-                    d.pr(px(card_pad))
+                    d.flex()
+                        .flex_col()
+                        .justify_center()
+                        .pr(px(card_pad))
                         .py(px(card_pad_y))
                         .when(i % 2 == 1, |d| d.border_l_1())
                         .when(i >= 2, |d| d.border_t_1())
@@ -177,10 +185,12 @@ impl FoloApp {
         ov_panel(&t)
             .child(
                 hstack(10.)
-                    .h(px(48.))
+                    .h(px(52.))
+                    .bg(t.bg_hover)
                     .px(px(16.))
                     .child(
                         text(ty::LG, t.text_primary)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .flex_shrink()
                             .min_w(px(80.))
                             .ellipsis()
@@ -197,7 +207,7 @@ impl FoloApp {
                     .child(open),
             )
             .child(
-                div().h(px(2.)).bg(t.bg_inset).child(
+                div().h(px(3.)).bg(t.bg_active).child(
                     div().h_full().w(folo_ui::relative(r.progress().clamp(0., 1.))).bg(t.accent_fill()),
                 ),
             )
@@ -207,7 +217,7 @@ impl FoloApp {
                         div()
                             .w_full()
                             .flex()
-                            .child(col().w(folo_ui::relative(1. / 3.)).flex_none().child(kpis))
+                            .child(col().w(px(self.side_w(window) - 1.)).flex_none().child(kpis))
                             .child(div().grow().rule_l(&t).child(section)),
                     )
                 } else {
@@ -222,15 +232,17 @@ impl FoloApp {
     fn system_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = theme(cx);
         let s = self.store.system.ready()?.clone();
-        let meter = |label: SharedString, value: String, frac: f32, color: Hsla| {
+        let meter = |glyph, label: SharedString, value: String, frac: f32, color: Hsla| {
             hstack(8.)
                 .flex_none()
-                .child(sm(t.text_tertiary, label).nw())
-                .child(div().w(px(48.)).child(progress(&t, frac, color, 3.)))
-                .child(sm_tnum(t.text_secondary, value).nw())
+                .child(icon(glyph, 14., t.text_tertiary))
+                .child(sm(t.text_secondary, label).nw())
+                .child(div().w(px(48.)).child(progress(&t, frac, color, 4.)))
+                .child(sm_tnum(t.text_primary, value).nw())
         };
         let mut row = div()
-            .min_h(px(36.))
+            .min_h(px(40.))
+            .bg(t.bg_hover)
             .pad_xy(16., 8.)
             .flex()
             .flex_wrap()
@@ -241,6 +253,7 @@ impl FoloApp {
         if let Some(g) = s.gpus.first() {
             row = row.child(match g.util {
                 Some(u) => meter(
+                    "icons/microchip.svg",
                     gpu_label(g).into(),
                     format!("{:.0}% load", u * 100.),
                     u,
@@ -253,12 +266,13 @@ impl FoloApp {
         let (mem, mem_text) = mem_meter_data(&s);
         row = row
             .child(meter(
+                "icons/cpu.svg",
                 format!("CPU · {} threads", s.cpu.threads).into(),
                 format!("{:.0}%", s.cpu.util * 100.),
                 s.cpu.util,
                 t.text_tertiary,
             ))
-            .child(meter("Memory".into(), mem_text, mem, t.text_tertiary));
+            .child(meter("icons/layers.svg", "Memory".into(), mem_text, mem, t.text_tertiary));
         Some(row.into_any_element())
     }
 }

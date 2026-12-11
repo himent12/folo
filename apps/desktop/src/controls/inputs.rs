@@ -612,8 +612,9 @@ impl FoloApp {
                     .border_1()
                     .border_color(folo_ui::transparent_black())
                     .when(on, |d| {
-                        let hot = crate::theme::over(t.bg_raised, t.bg_hover);
-                        d.bg(t.bg_raised).border_color(t.line_control).hover(move |s| s.bg(hot))
+                        let fill = crate::theme::over(t.bg_raised, t.bg_selected);
+                        let hot = crate::theme::over(fill, t.bg_hover);
+                        d.bg(fill).border_color(t.line_control).hover(move |s| s.bg(hot))
                     })
                     .when(!dead, |d| {
                         d.cursor_pointer()
@@ -632,7 +633,7 @@ impl FoloApp {
                             .gap(px(6.))
                             .child(
                                 text(ty::SM, ink)
-                                    .font_weight(FontWeight::NORMAL)
+                                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
                                     .whitespace_nowrap()
                                     .tnum()
                                     .child(name.to_string()),

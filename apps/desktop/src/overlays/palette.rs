@@ -453,7 +453,7 @@ impl FoloApp {
                     .px(px(10.))
                     .rounded(px(radius::MD))
                     .cursor_pointer()
-                    .when(on, |d| d.bg(t.bg_active))
+                    .when(on, |d| d.bg(t.accent_muted))
                     .active(|s| s.bg(crate::theme::over(t.bg_active, t.bg_hover)))
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                         if let Some(p) = this.palette.as_mut()
@@ -473,7 +473,7 @@ impl FoloApp {
                         if danger {
                             t.danger_text
                         } else if on {
-                            t.text_primary
+                            t.accent_text
                         } else {
                             t.text_tertiary
                         },

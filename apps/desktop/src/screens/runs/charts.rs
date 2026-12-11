@@ -118,7 +118,7 @@ impl FoloApp {
         };
 
         let short = window.viewport_size().height < px(700.);
-        let (primary_h, secondary_h) = if short { (140., 110.) } else { (220., 140.) };
+        let (primary_h, secondary_h) = if short { (128., 110.) } else { (220., 140.) };
         let (smooth_on, log_on) = (self.run_chart_opts.loss_smooth, self.run_chart_opts.loss_log_y);
         let ema = if smooth_on { LOSS_EMA } else { 0.0 };
         let (names, colors) = (["box", "cls", "dfl", "total"], t.loss_colors());
@@ -153,8 +153,8 @@ impl FoloApp {
         let mut map = base(
             "run-map",
             vec![
-                Series::new("mAP50-95", t.chart_series[0], d.map50_95.clone()).area().end(end).width(1.75),
-                Series::new("mAP50", t.chart_series[1], d.map50.clone()).width(1.25).dashed().end(trail),
+                Series::new("mAP50-95", t.chart_series[0], d.map50_95.clone()).area().end(end).width(2.),
+                Series::new("mAP50", t.chart_series[1], d.map50.clone()).width(1.5).dashed().end(trail),
             ],
             primary_h,
         );

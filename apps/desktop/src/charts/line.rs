@@ -527,6 +527,17 @@ fn paint_line_chart(
         .and_then(|v| ctx.chip_bounds(window, v).map(|(b, _)| (b.left(), b.right())));
     for v in &xt {
         let x = ctx.sx(*v);
+        // Keep the time scale readable through the unobserved part of a live run.
+        if spec.future.is_some() && *v > x0 && *v < x1 {
+            paint_rect(
+                window,
+                x,
+                plot.top(),
+                px(1.),
+                plot.size.height,
+                crate::theme::fade(t.chart_grid, 0.55),
+            );
+        }
         paint_rect(window, x, plot.bottom(), px(1.), px(4.), t.chart_axis);
         let l = (spec.x_fmt)(*v);
         let w = text_width(window, &l, label_size);

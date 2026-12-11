@@ -23,7 +23,7 @@ impl FoloApp {
             let body = if two_columns(window) {
                 div()
                     .flex()
-                    .child(div().w(folo_ui::relative(1. / 3.)).flex_none().grid().grid_cols(2).children(
+                    .child(div().w(px(self.side_w(window) - 1.)).flex_none().grid().grid_cols(2).children(
                         (0..4).map(|c| {
                             div()
                                 .min_w_0()
@@ -55,13 +55,13 @@ impl FoloApp {
                 .flex_col()
                 .child(
                     hstack(0.)
-                        .h(px(48.))
+                        .h(px(52.))
                         .px(px(16.))
                         .child(div().w(px(260.)).h(px(18.)).child(skeleton(&t, "hero-title"))),
                 )
-                .child(div().h(px(2.)).bg(t.bg_inset))
+                .child(div().h(px(3.)).bg(t.bg_active))
                 .child(body)
-                .child(hstack(24.).h(px(36.)).px(px(16.)).rule_t(&t).children(
+                .child(hstack(24.).h(px(40.)).px(px(16.)).rule_t(&t).children(
                     (0..3).map(|i| div().w(px(150.)).h(px(10.)).child(sk(format!("hero-meter-{i}")))),
                 ))
                 .into_any_element();

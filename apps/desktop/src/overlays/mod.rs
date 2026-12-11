@@ -144,7 +144,7 @@ pub(super) fn dialog_footer(t: &Theme) -> Div {
         .px(px(20.))
         .py(px(14.))
         .border_t_1()
-        .border_color(t.line_subtle)
+        .border_color(t.line_default)
         .bg(t.bg_raised)
         .rounded_b(px(radius::XL - 1.))
 }
@@ -453,8 +453,8 @@ impl FoloApp {
                                 .items_start()
                                 .justify_between()
                                 .px(px(20.))
-                                .pt(px(18.))
-                                .pb(px(14.))
+                                .bg(t.bg_raised)
+                                .py(px(16.))
                                 .child(
                                     vstack(4.)
                                         .flex_1()
@@ -466,7 +466,7 @@ impl FoloApp {
                                                 .child(title.into()),
                                         )
                                         .when_some(subtitle, |d, s| {
-                                            d.child(text(ty::SM, t.text_secondary).child(s))
+                                            d.child(text(ty::BASE, t.text_secondary).child(s))
                                         }),
                                 )
                                 .child(close_btn),
@@ -479,11 +479,7 @@ impl FoloApp {
                                 .flex()
                                 .flex_col()
                                 .border_t_1()
-                                .border_color(if scrolled {
-                                    t.line_subtle
-                                } else {
-                                    folo_ui::transparent_black()
-                                })
+                                .border_color(if scrolled { t.line_strong } else { t.line_default })
                                 .child(
                                     div()
                                         .id("dialog-body")
@@ -496,7 +492,7 @@ impl FoloApp {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(body),
+                                        .child(div().pt(px(16.)).child(body)),
                                 )
                                 .children(self.scroll_chrome(
                                     self.dialog_scroll.clone(),

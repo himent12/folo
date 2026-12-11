@@ -62,7 +62,7 @@ impl FoloApp {
         let title = hstack(10.)
             .w_full()
             .min_w_0()
-            .child(text(ty::XL, t.text_primary).min_w_0().ellipsis().child(e.name.clone()))
+            .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(e.name.clone()))
             .child(div().flex_none().child(status_badge_of(
                 &t,
                 StatusKind::of_entry(e.status),

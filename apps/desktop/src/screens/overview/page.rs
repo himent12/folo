@@ -8,7 +8,7 @@ use crate::api::RunStatus;
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::screens::page_header;
-use crate::theme::{theme, ty};
+use crate::theme::{size, theme, ty};
 use crate::ui::*;
 
 impl FoloApp {
@@ -19,6 +19,9 @@ impl FoloApp {
         let n_live =
             self.store.runs.ready().map(|r| r.iter().filter(|r| r.status == RunStatus::Running).count());
         let subtitle = match (n_ds, n_models, n_live) {
+            (Some(0), Some(0), Some(0)) if self.store.runs.ready().is_some_and(Vec::is_empty) => {
+                "Your workspace is ready for its first dataset.".into()
+            }
             (Some(d), Some(m), Some(l)) => {
                 let live = match l {
                     0 => "nothing training".into(),
@@ -72,6 +75,7 @@ impl FoloApp {
                     ("Run a model on an image", Some("Ctrl O")),
                     |this, w, cx| this.pick_image(w, cx),
                 )
+                .h(px(size::CONTROL_LG))
                 .into_any_element();
             let new_run = ui
                 .opt_tip(
@@ -83,14 +87,23 @@ impl FoloApp {
                     ("Start training", Some("Ctrl N")),
                     |this, w, cx| this.open_new_run(None, w, cx),
                 )
+                .h(px(size::CONTROL_LG))
                 .into_any_element();
             vec![open, new_run]
         };
-        let header = page_header(&t, "Overview", text(ty::BASE, t.text_secondary).child(subtitle), actions);
+        let header =
+            page_header(&t, "Overview", text(ty::BASE, t.text_secondary).ellipsis().child(subtitle), actions);
 
         if let Some(e) = self.store.runs.error().cloned() {
             let err = self.error_panel(&e, "ov-retry", window, cx);
-            return self.page_frame(&t, header, err, cx);
+            let body = vstack(16.).max_w(px(1040.)).w_full().mx_auto().child(err).when(
+                e.code == "server_unreachable"
+                    && !e.is_bad_address()
+                    && self.store.unreachable()
+                    && !self.store.bad_address(),
+                |d| d.child(self.server_help(window, cx)),
+            );
+            return self.page_frame(&t, header, body, cx);
         }
         if nothing_yet {
             let body = self.getting_started(window, cx);

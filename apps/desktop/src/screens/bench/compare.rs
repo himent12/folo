@@ -77,7 +77,7 @@ impl FoloApp {
         let back =
             self.bui(t, w, cx).board_btn("bench-cmp-back", "Leaderboard", b.id.clone()).into_any_element();
         let header =
-            detail_header(&t, text(ty::XL, t.text_primary).child("Compare entries"), sub, vec![back]);
+            detail_header(&t, text(ty::X2XL, t.text_primary).child("Compare entries"), sub, vec![back]);
         let chips_bar = self.compare_chips_bar(&t, &b, &shown, &candidates, w, cx);
         if shown.len() < 2 {
             let back_btn =

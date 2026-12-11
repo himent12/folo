@@ -168,6 +168,17 @@ for its second click) or go up · `Ctrl Enter` submit the open dialog or form ·
 `F6` next region. Text fields: `Home` / `End`, `Ctrl ←/→` word, `Ctrl Backspace` / `Ctrl Delete` delete a word,
 `Shift` with any of these moves select, `Ctrl A` all.
 
+## Navigation and Overview
+
+The sidebar groups Overview, Datasets, Runs and Models under Workspace. Tools holds Benchmarks, Playground,
+Labeling and World Models. Below 680 px tall the headings give way to a divider. Below 1120 px wide, or when
+collapsed with `Ctrl B`, the sidebar shows icons with labels on hover or keyboard focus. The live run opens its
+dashboard, and the connection status opens Settings. Search in the title bar opens the same palette as `Ctrl K`.
+
+Overview shows setup steps when the server has no datasets, runs or models. For an unreachable server it offers
+a copyable `folo serve` command alongside the recovery actions. Copying a command leaves execution to you.
+Use `--scenario overview+empty` and `--scenario overview+error` to render these states.
+
 ## Window
 
 The app draws its own title bar (`titlebar()` in `src/app/chrome.rs`) and tells Windows which parts of it are caption

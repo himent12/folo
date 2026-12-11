@@ -63,7 +63,7 @@ impl FoloApp {
         let (e2e, ma) = (self.model_e2e(&m), self.store.model_arch(&m));
         let title = row(10.)
             .full_min0()
-            .child(text(ty::XL, t.text_primary).min_w_0().ellipsis().child(m.name.clone()))
+            .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(m.name.clone()))
             .child(div().flex_none().child(arch_badge(&t, ma)))
             .when(e2e, |d| d.child(div().flex_none().child(e2e_tag(&t, "e2e-model-head"))));
         let mut subtitle = row(6.).child(text(ty::BASE, t.text_secondary).child(format!(

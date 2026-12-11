@@ -205,6 +205,7 @@ impl FoloApp {
             self.sort_th_on(self.runs_sort, |a| &mut a.runs_sort, "rsort", k, label, w, true, window, cx)
         };
         let head = hstack(16.)
+            .bg(t.bg_hover)
             .px(px(16.))
             .h(px(36.))
             .rule_b(&t)
@@ -474,8 +475,7 @@ impl FoloApp {
             .child(fam_seg)
             .child(arch_seg)
             .child(div().flex_1().min_w(px(8.)))
-            .children(select_toggle)
-            .child(search);
+            .child(hstack(12.).flex_none().children(select_toggle).child(search));
         let body = vstack(12.).child(toolbar).children(select_bar).child(table).children(narrowed);
         self.page_frame(&t, header, body, cx)
     }

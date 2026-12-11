@@ -112,7 +112,7 @@ fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla) {
             t.accent_solid_hover,
         ),
         Btn::Secondary => {
-            (t.bg_raised, t.text_primary, Some(t.line_default), crate::theme::over(t.bg_raised, t.bg_hover))
+            (t.bg_raised, t.text_primary, Some(t.line_control), crate::theme::over(t.bg_raised, t.bg_hover))
         }
         Btn::Danger => (t.danger_muted, t.danger_text, None, crate::theme::alpha(t.danger_solid, 0.2)),
         Btn::DangerCommit => {
@@ -413,7 +413,8 @@ impl FoloApp {
                 d.child(div().size(px(12.)).center().child(mark))
             })
             .child(
-                text(ty::SM, if on { t.text_primary } else { t.text_secondary })
+                text(ty::SM, if on { t.accent_text } else { t.text_secondary })
+                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
                     .whitespace_nowrap()
                     .child(label.into()),
             )

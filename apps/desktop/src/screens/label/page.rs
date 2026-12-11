@@ -57,7 +57,7 @@ impl FoloApp {
         let (st_label, st_tone, st_kind) = job_status(&job);
         let title_row = hstack(8.)
             .min_w_0()
-            .child(text(ty::XL, t.text_primary).ellipsis().child(job.name.clone()))
+            .child(text(ty::X2XL, t.text_primary).ellipsis().child(job.name.clone()))
             .child(status_mark(st_kind, st_kind.hue(&t), format!("label-hd-{}", job.id)))
             .child(badge(&t, st_label, st_tone));
 

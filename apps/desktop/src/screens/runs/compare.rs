@@ -177,7 +177,7 @@ impl FoloApp {
             )
         };
         let header =
-            detail_header(&t, text(ty::XL, t.text_primary).child("Compare runs"), subtitle, vec![back]);
+            detail_header(&t, text(ty::X2XL, t.text_primary).child("Compare runs"), subtitle, vec![back]);
         let chips_bar = self.run_compare_chips(&t, &chosen, &candidates, window, cx);
         if chosen.len() < 2 {
             let back_btn = self.ui_ctx(window, cx).sec(
