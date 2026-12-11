@@ -96,7 +96,15 @@ export function keyToDiscreteAction(key: string, names: readonly string[]): numb
   return null;
 }
 
-/** Position only the actions that really respond to the corresponding keyboard shortcuts. */
+const diagonal = /^(up|down)_(left|right)$/;
+
+/** Keep custom action names intact while spelling out the built-in Arena controls. */
+export function actionLabel(name: string): string {
+  if (name === 'noop') return 'No-op';
+  return diagonal.test(name) ? name.replace('_', ' ') : name;
+}
+
+/** Position the pad without changing the action indexes sent to the session. */
 export function actionKeys(names: readonly string[]) {
   const bindings = [
     { key: 'ArrowUp', hint: 'W', slot: 'up' },
@@ -109,10 +117,13 @@ export function actionKeys(names: readonly string[]) {
   const vertical = keys.some((k) => k.index !== null && (k.slot === 'up' || k.slot === 'down'));
   return names.map((name, index) => {
     const match = keys.find((k) => k.index === index && k.slot !== 'center') ?? keys.find((k) => k.index === index);
+    // The nine-action Arena adds diagonals on the number keys. Duplicated names in
+    // custom action sets need separate buttons, so only the first can claim a slot.
+    const slot = match?.slot ?? (vertical && diagonal.test(name) && names.indexOf(name) === index ? name : undefined);
     return {
-      name, index, slot: match?.slot,
+      name: actionLabel(name), index, slot,
       hint: match?.hint ?? (index < 9 ? String(index + 1) : ''),
-      row: !vertical ? 1 : match?.slot === 'up' ? 1 : match?.slot === 'down' ? 3 : 2,
+      row: !vertical || slot?.startsWith('up') ? 1 : slot?.startsWith('down') ? 3 : 2,
     };
   });
 }

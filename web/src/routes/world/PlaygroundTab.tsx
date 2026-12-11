@@ -26,7 +26,7 @@ import Slider from '$lib/ui/Slider';
 import Stat from '$lib/ui/Stat';
 import Switch from '$lib/ui/Switch';
 import { createPlaygroundState, type InitSourceMode, type RunCheckpointTarget, type WorldRunOn } from './playgroundState';
-import { actionKeys, drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyToDiscreteAction } from './worldCanvas';
+import { actionKeys, actionLabel, drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyToDiscreteAction } from './worldCanvas';
 
 export interface PlaygroundTabProps {
   models: WorldModel[];
@@ -450,7 +450,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                           onclick={() => st.toggleCounterfactual(c().id)}
                         >
                           <Check size={14} aria-hidden="true" />
-                          <span>{c().label}</span>
+                          <span>{actionLabel(c().label)}</span>
                         </button>
                       );
                     }}
@@ -480,7 +480,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                     {(b) => (
                       <div class="cf-branch">
                         <div class="cf-branch-head">
-                          <span class="cf-branch-name">{b().label}</span>
+                          <span class="cf-branch-name">{actionLabel(b().label)}</span>
                           <span class="branch-stats num">{`${b().frames.length} steps · ${b().cumulativeReward !== null ? `Total reward ${num(b().cumulativeReward, 2)}` : 'No reward head'}`}</span>
                           {b().anyDone ? <Badge tone="warning">Terminal</Badge> : null}
                         </div>
@@ -526,13 +526,17 @@ css`
   .action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 80px), 1fr)); gap: var(--space-2); margin: auto 0; }
   .action-grid.directional { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .directional .act-btn { grid-column: 2; }
-  .directional [data-slot="left"] { grid-column: 1; }
-  .directional [data-slot="right"] { grid-column: 3; }
+  .directional [data-slot$="left"] { grid-column: 1; }
+  .directional [data-slot$="right"] { grid-column: 3; }
   .act-btn { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-2) var(--space-1); min-height: 64px; background: var(--bg-raised); border: 1px solid var(--line-default); border-radius: var(--radius-md); box-shadow: inset 0 -2px var(--line-subtle), var(--shadow-sm); touch-action: manipulation; user-select: none; }
   .act-btn :global(svg) { flex-shrink: 0; }
   [data-slot="left"] :global(svg) { rotate: -90deg; }
   [data-slot="right"] :global(svg) { rotate: 90deg; }
   [data-slot="down"] :global(svg) { rotate: 180deg; }
+  [data-slot="up_left"] :global(svg) { rotate: -45deg; }
+  [data-slot="up_right"] :global(svg) { rotate: 45deg; }
+  [data-slot="down_left"] :global(svg) { rotate: -135deg; }
+  [data-slot="down_right"] :global(svg) { rotate: 135deg; }
   .act-name { order: 1; width: 100%; font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
   .act-name::first-letter, .cf-chip span::first-letter, .cf-branch-name::first-letter { text-transform: uppercase; }
   .act-btn kbd { font: inherit; font-size: var(--type-sm-size); color: var(--text-secondary); }

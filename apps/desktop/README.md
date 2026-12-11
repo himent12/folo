@@ -179,6 +179,10 @@ Overview shows setup steps when the server has no datasets, runs or models. For 
 a copyable `folo serve` command alongside the recovery actions. Copying a command leaves execution to you.
 Use `--scenario overview+empty` and `--scenario overview+error` to render these states.
 
+In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.
+Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**
+previews different actions from that step without advancing the session. Use `--scenario world` for this layout.
+
 ## Window
 
 The app draws its own title bar (`titlebar()` in `src/app/chrome.rs`) and tells Windows which parts of it are caption

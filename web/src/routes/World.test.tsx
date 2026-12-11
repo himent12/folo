@@ -31,6 +31,20 @@ describe('World Models route (#/world)', () => {
     expect(actionKeys(['noop', 'left', 'right']).map((k) => k.row)).toEqual([1, 1, 1]);
   });
 
+  it('lays out nine Arena directions with the original numeric shortcuts and preserves custom actions', () => {
+    const names = ['noop', 'up', 'down', 'left', 'right', 'up_left', 'up_right', 'down_left', 'down_right'];
+    const pad = actionKeys(names);
+    expect(pad.map((k) => k.row)).toEqual([2, 1, 3, 2, 2, 1, 1, 3, 3]);
+    expect(pad[0]!.name).toBe('No-op');
+    for (const k of pad.slice(5)) {
+      expect(k.slot).toBe(names[k.index]);
+      expect(keyToDiscreteAction(k.hint, names)).toBe(k.index);
+    }
+    const custom = actionKeys([...names, 'up_left', 'jump_high']);
+    expect(custom[9]!.slot).toBeUndefined();
+    expect(custom[10]!.name).toBe('jump_high');
+  });
+
   it('renders clean feature-gated empty state when server lacks world_models', async () => {
     const { target } = openRoute('/world', () => <World />, { api: 'no-world' });
     await until(() => textOf(target).includes('World models are not enabled on this server'), 'unsupported state');
