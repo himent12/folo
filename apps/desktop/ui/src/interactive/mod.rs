@@ -120,6 +120,17 @@ impl InteractiveElementState {
     }
 }
 
+/// Roles for explicitly named, focus-tracked controls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessibleRole {
+    /// A command.
+    Button,
+    /// A navigation destination. The flag marks the current page.
+    Link { current: bool },
+    /// A two-state control.
+    Toggle { on: bool },
+}
+
 /// Everything an interactive element carries. Built by the builder methods, consumed by its phases.
 #[derive(Default)]
 pub struct Interactivity {
@@ -132,6 +143,8 @@ pub struct Interactivity {
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
+    #[cfg(windows)]
+    pub(crate) accessible: Option<(&'static str, AccessibleRole)>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) base_style: StyleRefinement,
@@ -316,6 +329,22 @@ pub trait InteractiveElement: Sized {
     fn id(mut self, id: impl Into<ElementId>) -> Stateful<Self> {
         self.interactivity().element_id = Some(id.into());
         Stateful { element: self }
+    }
+
+    /// Exposes a static, public name and role to Windows UI Automation. Requires a tracked
+    /// focus handle. A single click listener supplies activation, no listener means disabled.
+    fn accessible(self, name: &'static str, role: AccessibleRole) -> Self {
+        #[cfg(windows)]
+        {
+            let mut el = self;
+            el.interactivity().accessible = Some((name, role));
+            el
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (name, role);
+            self
+        }
     }
 
     /// Tracks a focus handle (focus styles, key dispatch, tab stops).

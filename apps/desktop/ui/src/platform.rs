@@ -123,6 +123,12 @@ pub struct RequestFrameOptions {
 
 /// An OS window. The window core owns it and draws by presenting its framebuffer.
 pub trait PlatformWindow: 'static {
+    /// Native UI Automation bridge, when supported.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    fn accessibility(&self) -> Option<&windows::Accessibility> {
+        None
+    }
     /// Outer bounds in screen logical pixels.
     fn bounds(&self) -> Bounds<Pixels>;
     /// Whether the window is maximized.

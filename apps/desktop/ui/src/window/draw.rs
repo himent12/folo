@@ -290,6 +290,8 @@ impl Window {
         self.next_frame.scene.seal_opacity_groups();
 
         std::mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        #[cfg(windows)]
+        self.publish_controls();
         self.next_frame.clear();
         self.frame_styles.clear();
         self.frame_times.primitives = self.rendered_frame.scene.len() as u32;

@@ -120,7 +120,7 @@ Where the tests are:
 | `src/app/tests.rs`, `src/elements/tests/`, `src/window/tests/` | unit tests on the headless platform: the runtime (entities, effects, subscriptions, executors); the elements; the window's layout, frames, keys and mouse (asserting on the `Scene` and on callbacks, never on pixels) |
 | `src/text/tests/`, `src/geometry/tests.rs` | the text front against `FixedTextSystem` (layout cache, wrapping, truncation, painting); the geometry types |
 | `src/raster/quad.rs` | the quads' span decomposition against the shader formula at every pixel |
-| `src/platform/windows/tests.rs` | the Win32 backend on real windows that are never shown, driven by their messages |
+| `src/platform/windows/tests.rs`, `src/platform/windows/tests/accessibility.rs` | hidden Win32 windows, including COM navigation, activation and stale providers |
 | `tests/raster/` | the renderer: the incremental invariant on random scenes, exactness against GPUI's formulas, degenerate input, cache bounds |
 | `tests/style/` | style refinement, the `Styled` methods the app calls (`styled.rs` fails to compile if one is missing), the taffy mapping, painting, paths, SVG icons, images, easing |
 | `tests/portable_text.rs` | the cosmic-text backend with the bundled Geist fonts (off Windows, or with `portable-text`) |
@@ -150,6 +150,25 @@ whose view renders a closure, and its first frame drawn. The app's own tests use
 
 The winit backend's shared code (events, keys, the custom caption, presenting) also runs on Windows through the
 `winit` feature, which is how it is exercised without a Linux or macOS desktop.
+
+## Windows UI Automation
+
+`window/accessibility.rs` records explicitly named controls during paint. The Win32 backend in
+`platform/windows/accessibility/` exposes them in Tab order, including their clipped bounds, keyboard focus,
+enabled state and Invoke or Toggle pattern. Use `.accessible("Public label", AccessibleRole::Button)` with
+`.track_focus` and a single click listener. A disabled button with a Tab stop keeps its name and has no
+click listener. Use static names only. Never pass an element key, path, user content or input value.
+
+Desktop opts in shared buttons with static labels, icon buttons with static tips, named switches,
+sidebar navigation and collapse, the connection link, command search and static breadcrumb links.
+Dynamic labels, text fields, lists, selects, sliders, charts and custom screen controls are outside
+this initial tree. There is no provider on winit, headless or in `FOLO_UI_OFFSCREEN` mode.
+
+Run `ui\examples\uia-smoke.ps1 -Exe "$env:CARGO_TARGET_DIR\debug\folo-desktop.exe"` from
+`apps/desktop` after building Desktop. It runs the demo and a .NET UI Automation client on a private
+desktop via `tools/sandbox-run.ps1`. The client verifies navigation, focus, bounds, opening and closing
+a dialog, rejection of stale and disabled actions, and the state change of a switch. UI Automation clients
+can activate a window even when it is off screen. Use this sandbox for real client checks.
 
 ## System appearance
 

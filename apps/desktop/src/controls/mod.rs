@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnimationExt, AnyElement, AnyView, AppContext, ClickEvent, Context, Div, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Stateful,
+    AccessibleRole, AnimationExt, AnyElement, AnyView, AppContext, ClickEvent, Context, Div, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
@@ -91,6 +91,7 @@ fn button_shell(
 ) -> Stateful<Div> {
     div()
         .id(id.into())
+        .when_some(label.as_static(), |d, name| d.accessible(name, AccessibleRole::Button))
         .h(px(tsize::CONTROL_MD))
         .px(px(if icon_path.is_some() { 10. } else { 12. }))
         .center()
@@ -125,6 +126,22 @@ fn switch_box(id: String) -> Stateful<Div> {
     div().id(SharedString::from(id)).w(px(36.)).h(px(28.)).center().flex_none()
 }
 
+// Switches draw their labels outside the control. Only publish known public labels.
+fn switch_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "set-spawn" => "Start a local server automatically",
+        "set-motion" => "Reduce motion",
+        "ds-boxes" => "Boxes",
+        "label-fast" => "Fast mode",
+        "del-files" => "Also delete the images",
+        "nr-e2e" => "End-to-end (no NMS)",
+        "nr-amp" | "world-run-amp" => "Mixed precision",
+        "world-run-cache-ram" => "RAM Cache",
+        "world-run-flip-augment" => "Flip Augment",
+        _ => return None,
+    })
+}
+
 impl FoloApp {
     /// Make `el` focusable and activatable by click, Enter and Space.
     pub fn bind(
@@ -155,7 +172,10 @@ impl FoloApp {
     ) -> Stateful<Div> {
         let t = theme(cx);
         let ring = self.ring(&self.fh(key.to_string(), cx), window);
-        let el = el.tooltip(tip(tip_text, None)).when(ring, |d| d.child(focus_tip(&t, tip_text, below)));
+        let el = el
+            .accessible(tip_text, AccessibleRole::Button)
+            .tooltip(tip(tip_text, None))
+            .when(ring, |d| d.child(focus_tip(&t, tip_text, below)));
         self.bind(el, key, radius_px, window, cx, action)
     }
 
@@ -487,7 +507,12 @@ impl FoloApp {
             })
             .child(knob);
         self.bind(
-            switch_box(key.to_string()).group(group).rounded(px(radius::SM)).cursor_pointer().child(track),
+            switch_box(key.to_string())
+                .when_some(switch_name(key), |d, name| d.accessible(name, AccessibleRole::Toggle { on }))
+                .group(group)
+                .rounded(px(radius::SM))
+                .cursor_pointer()
+                .child(track),
             key,
             radius::SM,
             window,

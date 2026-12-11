@@ -5,6 +5,8 @@
 //! every callback gets `(&mut Window, &mut App)`. Platform callbacks hold only a weak reference to the app
 //! and the window's handle, and lease the window for each call.
 
+#[cfg(windows)]
+pub(crate) mod accessibility;
 mod dispatch;
 mod draw;
 mod element_api;
@@ -615,6 +617,20 @@ fn wire_callbacks(pw: &dyn PlatformWindow, app: Weak<AppCell>, handle: AnyWindow
         }};
     }
     pw.on_request_frame(cb!((opts) => |w, cx| w.on_request_frame(opts, cx)));
+    #[cfg(windows)]
+    if let Some(bridge) = pw.accessibility() {
+        let app = app.clone();
+        bridge.on_request(move |request| {
+            // A nested message loop must never re-enter the app.
+            if let Some(app) = app.upgrade()
+                && let Some(mut cx) = app.try_borrow_mut()
+            {
+                cx.update(|cx| {
+                    let _ = cx.update_window_id(handle, |_, w, cx| w.accessibility_request(request, cx));
+                });
+            }
+        });
+    }
     pw.on_input(cb!((ev) => ret |w, cx| w.dispatch_event(ev, cx); default Default::default()));
     pw.on_resize(cb!((sz, sc) => |w, cx| w.on_resize(sz, sc, cx)));
     pw.on_moved(cb!(() => |w, cx| w.on_moved(cx)));

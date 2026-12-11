@@ -215,6 +215,10 @@ pub(crate) type ElementIdMap = crate::text::fx_hash::FxHashMap<u64, SmallVec<[Gl
 /// Everything one paint produced (two frames are swapped each draw; `clear` keeps capacity).
 #[derive(Default)]
 pub(crate) struct Frame {
+    #[cfg(windows)]
+    pub(crate) controls: Vec<super::accessibility::Control>,
+    #[cfg(windows)]
+    pub(crate) control_scope: u64,
     pub(crate) focus: Option<FocusId>,
     pub(crate) element_ids: ElementIdMap,
     pub(crate) element_states: ElementStateMap,
@@ -236,6 +240,11 @@ pub(crate) struct Frame {
 
 impl Frame {
     pub(crate) fn clear(&mut self) {
+        #[cfg(windows)]
+        {
+            self.controls.clear();
+            self.control_scope = 0;
+        }
         self.focus = None;
         self.element_ids.clear();
         self.element_states.clear();

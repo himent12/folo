@@ -33,6 +33,17 @@ impl WindowInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
+            // UIA clients can activate the host before calling a provider. The off-screen
+            // harness promises never to take focus. Exercise UIA on a private desktop.
+            WM_GETOBJECT if !self.offscreen => self.accessibility.get_object(wparam, lparam),
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.accessibility.window_focus(msg == WM_SETFOCUS);
+                None
+            }
+            super::WM_FOLO_ACCESSIBILITY => {
+                self.accessibility.dispatch();
+                Some(0)
+            }
             WM_ACTIVATE => self.handle_activate(hwnd, wparam),
             WM_MOUSEACTIVATE => self.offscreen.then_some(MA_NOACTIVATE as isize),
             WM_CREATE => self.hide_title_bar.then(|| {
@@ -264,6 +275,7 @@ impl WindowInner {
 
     fn handle_destroy(&self, hwnd: HWND) -> Option<isize> {
         self.destroyed.set(true);
+        self.accessibility.close();
         super::shell::revoke_drop_target(self);
         let close = self.state.borrow_mut().callbacks.close.take();
         if let Some(close) = close {

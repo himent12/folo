@@ -2,8 +2,8 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
+    AccessibleRole, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
 };
 
 use crate::api::*;
@@ -43,7 +43,37 @@ fn live_pct(r: &Run) -> String {
 }
 
 impl FoloApp {
+    // A focus key such as "stop-confirm" or "model-export" can refer to a different
+    // record after navigation. Keep this context private, including the connection epoch.
+    #[cfg(windows)]
+    fn control_scope(&self) -> u64 {
+        use super::DeleteTarget;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut scope = DefaultHasher::new();
+        self.backend_gen.hash(&mut scope);
+        std::mem::discriminant(&self.route).hash(&mut scope);
+        match &self.route {
+            Route::Dataset(id)
+            | Route::Run(id)
+            | Route::Model(id)
+            | Route::Bench(id)
+            | Route::BenchCompare(id)
+            | Route::LabelJob(id) => id.hash(&mut scope),
+            Route::BenchEntry(b, e) => (b, e).hash(&mut scope),
+            _ => {}
+        }
+        self.confirm_stop.hash(&mut scope);
+        if let Some(target) = &self.confirm_delete {
+            std::mem::discriminant(target).hash(&mut scope);
+            let (DeleteTarget::Dataset(id) | DeleteTarget::Run(id)) = target;
+            id.hash(&mut scope);
+        }
+        scope.finish()
+    }
+
     pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        window.set_accessibility_scope(self.control_scope());
         let t = theme(cx);
         let forced_compact = window.viewport_size().width < px(1120.);
         let compact = self.sidebar_compact(window);
@@ -191,6 +221,7 @@ impl FoloApp {
         let icon_path = if compact { "icons/chevron-right.svg" } else { "icons/chevron-left.svg" };
         let ring = self.ring(&self.fh("nav-sidebar-toggle", cx), window);
         let el = sidebar_row("nav-sidebar-toggle", compact)
+            .accessible(label, AccessibleRole::Button)
             .hover(|s| s.bg(t.bg_hover))
             .active(|s| s.bg(t.bg_active))
             .tooltip(crate::controls::tip(label, Some("Ctrl B")))
@@ -230,6 +261,7 @@ impl FoloApp {
         let ring = self.ring(&self.fh(id, cx), window);
         let tip_text: SharedString = badge.map_or_else(|| label.into(), |b| b.text(label).into());
         let el = sidebar_row(id, compact)
+            .accessible(label, AccessibleRole::Link { current: active })
             .when(active, |d| d.bg(t.accent_muted).child(select_bar(&t).top(px(9.)).bottom(px(9.)).w(px(3.))))
             .when(!active, |d| d.hover(|s| s.bg(t.bg_hover)))
             .active(|s| s.bg(t.bg_active));
@@ -427,7 +459,14 @@ impl FoloApp {
                     .child(text(ty::SM, t.text_secondary).flex_1().min_w_0().ellipsis().child(label))
                     .child(icon("icons/chevron-right.svg", 14., t.text_tertiary))
             });
-        self.bind(el, "connection", 0., window, cx, act(|this, w, cx| this.navigate(Route::Settings, w, cx)))
+        self.bind(
+            el.accessible("Connection settings", AccessibleRole::Link { current: false }),
+            "connection",
+            0.,
+            window,
+            cx,
+            act(|this, w, cx| this.navigate(Route::Settings, w, cx)),
+        )
     }
 
     pub(super) fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -436,6 +475,7 @@ impl FoloApp {
         let (maximized, fullscreen) = (window.is_maximized(), window.is_fullscreen());
         let search = div()
             .id("titlebar-search")
+            .accessible("Search or run a command", AccessibleRole::Button)
             .relative()
             .w(px(320.))
             .h(px(tsize::CONTROL_LG))
@@ -508,6 +548,9 @@ impl FoloApp {
                         let (last, shrinks) = (route.is_none(), i > 0);
                         let crumb = div()
                             .id(("crumb", i))
+                            .when_some(label.as_static(), |d, name| {
+                                d.accessible(name, AccessibleRole::Link { current: false })
+                            })
                             .when(shrinks, |d| d.min_w_0())
                             .px(px(4.))
                             .py(px(2.))

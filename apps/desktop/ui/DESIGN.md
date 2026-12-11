@@ -289,6 +289,17 @@ usually needs a small part); `raster::MaskCache` (the window's glyph and icon ma
   `set_frame_appearance(Option<WindowAppearance>)` (a default no-op; Win32 draws DWM's frame dark or light and keeps
   that override across `WM_SETTINGCHANGE`), and
   `present(&mut self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>])` in place of `draw(scene)`.
+- **Windows UI Automation.** A Win32 window answers `WM_GETOBJECT` for the UIA root. The first query
+  enables publication of a flat snapshot of explicitly named controls in Tab order. The window owns
+  the current frame's click callbacks. Only metadata crosses into COM. Names are static and the
+  provider never reads rendered text. The window clips each control to the content mask and viewport
+  and omits it when a later blocking hitbox covers its center. A retained child is valid only while
+  its slot, scope, focus handle, role, name and enabled state stay the same. Desktop sets the scope
+  from the connection, route and confirmation target to distinguish reused focus keys.
+  Focus, Invoke and Toggle post a wake to that HWND. The UI thread redraws if dirty and resolves
+  the request again before focusing or dispatching `ClickEvent::Accessibility`. Closing invalidates
+  all children and drops queued requests. UIA events run outside paint and the snapshot lock.
+  Off-screen checks disable this provider because a client may activate the window.
 - **A cancelled press.** When a button pressed in the window will never be released there (the mouse
   capture went elsewhere, the window was deactivated), the backend reports a mouse up outside the window,
   where a real release lands when the button comes up elsewhere: it ends drags and selections

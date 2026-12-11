@@ -78,6 +78,7 @@ impl WindowState {
 }
 
 pub(crate) struct WindowInner {
+    pub(crate) accessibility: super::Accessibility,
     pub(crate) hwnd: HWND,
     pub(crate) hdc: HDC,
     pub(crate) state: RefCell<WindowState>,
@@ -452,6 +453,7 @@ impl WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        self.0.accessibility.invalidate();
         self.post_self(|inner| {
             if !inner.destroyed.get() {
                 shell::revoke_drop_target(&inner);
@@ -463,6 +465,9 @@ impl Drop for WindowsWindow {
 }
 
 impl PlatformWindow for WindowsWindow {
+    fn accessibility(&self) -> Option<&super::Accessibility> {
+        Some(&self.0.accessibility)
+    }
     fn bounds(&self) -> Bounds<Pixels> {
         let s = self.0.state.borrow();
         Bounds { origin: s.origin, size: s.logical_size }
@@ -640,6 +645,7 @@ fn new_inner(ctx: &CreateContext, hwnd: HWND, cs: &CREATESTRUCTW) -> Rc<WindowIn
     let origin = logical_point(cs.x as f32, cs.y as f32, scale);
     let logical_size = size(DevicePixels(cs.cx), DevicePixels(cs.cy)).to_pixels(scale);
     Rc::new(WindowInner {
+        accessibility: super::Accessibility::new(hwnd),
         hwnd,
         hdc,
         state: RefCell::new(WindowState {
