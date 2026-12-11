@@ -11,7 +11,7 @@
       "tier": "S-Tier SSF",
       "playstyle": "ranged_dot",
       "summary": "Gear-independent Chaos DoT screen-clear with safe kiting and high Energy Shield scaling.",
-      "preferred_weapons": ["Wand", "Sceptre", "Staff"],
+      "preferred_weapons": ["Wand", "Focus", "Sceptre", "Staff"],
       "weapon_stat_weights": {
         "plus_chaos_skills": 28.0,
         "plus_spell_skills": 26.0,

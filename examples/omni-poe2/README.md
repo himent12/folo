@@ -383,10 +383,12 @@ live keybind strip (`W A S D · LMB · RMB · Q · SPACE · 1`), 60 Hz tactical 
 > - **Dry-run / read-only by default:** OS keyboard/mouse dispatch (`live_poe2_control.py`, standard user-space Win32
 >   `SendInput` only) is **disabled unless explicitly opted in with `--enable-control`** and still starts **DISARMED**
 >   until the user toggles **`F8`**.
-> - **Fail-safe guards when `--enable-control` is armed:** `F9` or `Esc` immediately disarms and releases all held keys;
->   foreground window-focus locking dispatches only while the target game window (never the HUD process itself) is
->   focused; moving the mouse manually (`> 120 px`) triggers `USER OVERRIDE` pause + key release; and `atexit` / `close()`
->   unconditionally releases every held key and mouse button. Video replay (`--video`) always forces dry-run.
+> - **Fail-safe guards when `--enable-control` is armed:** `--enable-control` requires `--window <title>` capture so
+>   both screen capture and `SendInput` focus checks are pinned to the exact same captured `HWND` (excluding our own
+>   HUD PID and rejecting `--monitor`/`--region`); `F9` or `Esc` immediately disarms and releases all held keys (polled
+>   at ~40 Hz even during blocked RPCs, and kill always dominates `F8`); moving the mouse manually (`> 120 px`) triggers
+>   `USER OVERRIDE` pause + key release; failed key-up events stay tracked for retry; and `atexit` / `close()`
+>   unconditionally release held keys. Video replay (`--video`) always forces dry-run.
 
 ### Measured 60+ Hz GPU latency (`folo-omni-m` 60.24 M @ `256×256`, F16 + Tensor Cores, Colab NVIDIA L4)
 

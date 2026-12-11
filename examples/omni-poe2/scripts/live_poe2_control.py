@@ -59,11 +59,11 @@ DEFAULT_KEYBINDS: dict[str, str] = {
 class InputBackend(Protocol):
     """Abstract user-space input backend (real Win32 `SendInput` or mocked test backend)."""
 
-    def move_mouse_abs(self, x: int, y: int) -> None: ...
-    def mouse_button(self, button: str, down: bool) -> None: ...
-    def key_event(self, key: str, down: bool) -> None: ...
+    def move_mouse_abs(self, x: int, y: int) -> Any: ...
+    def mouse_button(self, button: str, down: bool) -> Any: ...
+    def key_event(self, key: str, down: bool) -> Any: ...
     def get_cursor_pos(self) -> tuple[int, int] | None: ...
-    def get_focused_window_rect(self, title_substr: str) -> tuple[int, int, int, int] | None: ...
+    def get_focused_window_rect(self, title_substr: str, target_hwnd: int | None = None) -> tuple[int, int, int, int] | None: ...
     def poll_hotkey_edges(self) -> tuple[bool, bool]: ...
 
 
@@ -82,7 +82,7 @@ class NoOpInputBackend:
     def get_cursor_pos(self) -> tuple[int, int] | None:
         return None
 
-    def get_focused_window_rect(self, title_substr: str) -> tuple[int, int, int, int] | None:
+    def get_focused_window_rect(self, title_substr: str, target_hwnd: int | None = None) -> tuple[int, int, int, int] | None:
         return None
 
     def poll_hotkey_edges(self) -> tuple[bool, bool]:
@@ -97,6 +97,12 @@ class Win32SendInputBackend:
             raise RuntimeError("Win32SendInputBackend is only available on Windows")
         import ctypes
         from ctypes import wintypes
+
+        try:
+            from live_poe2_capture import enable_dpi_awareness
+            enable_dpi_awareness()
+        except Exception:
+            pass
 
         self._ctypes = ctypes
         self._u32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -166,11 +172,16 @@ class Win32SendInputBackend:
         u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         u32.GetWindowThreadProcessId.restype = wintypes.DWORD
         self._own_pid = os.getpid()
+        # Prime GetAsyncKeyState LSB press bits so pre-launch presses do not spuriously fire.
+        self._prev_f8 = bool(u32.GetAsyncKeyState(VK_F8) & 0x8000)
+        _ = u32.GetAsyncKeyState(VK_F9)
+        _ = u32.GetAsyncKeyState(VK_ESCAPE)
 
-    def _send(self, inp: Any) -> None:
-        self._u32.SendInput(1, self._ctypes.byref(inp), self._ctypes.sizeof(self._INPUT))
+    def _send(self, inp: Any) -> bool:
+        sent = int(self._u32.SendInput(1, self._ctypes.byref(inp), self._ctypes.sizeof(self._INPUT)))
+        return sent == 1
 
-    def move_mouse_abs(self, x: int, y: int) -> None:
+    def move_mouse_abs(self, x: int, y: int) -> bool:
         vx = self._u32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
         vy = self._u32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
         vw = max(1, self._u32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
@@ -181,9 +192,9 @@ class Win32SendInputBackend:
         ny = max(0, min(65535, ny))
         # MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
         mi = self._MOUSEINPUT(nx, ny, 0, 0x0001 | 0x8000 | 0x4000, 0, 0)
-        self._send(self._INPUT(0, self._INPUTUNION(mi=mi)))
+        return self._send(self._INPUT(0, self._INPUTUNION(mi=mi)))
 
-    def mouse_button(self, button: str, down: bool) -> None:
+    def mouse_button(self, button: str, down: bool) -> bool:
         b = button.upper()
         if b == "LMB":
             flag = 0x0002 if down else 0x0004
@@ -192,17 +203,17 @@ class Win32SendInputBackend:
         elif b == "MMB":
             flag = 0x0020 if down else 0x0040
         else:
-            return
+            return False
         mi = self._MOUSEINPUT(0, 0, 0, flag, 0, 0)
-        self._send(self._INPUT(0, self._INPUTUNION(mi=mi)))
+        return self._send(self._INPUT(0, self._INPUTUNION(mi=mi)))
 
-    def key_event(self, key: str, down: bool) -> None:
+    def key_event(self, key: str, down: bool) -> bool:
         sc = SCAN_CODES.get(key.lower())
         if sc is None:
-            return
+            return False
         flags = 0x0008 | (0x0000 if down else 0x0002)  # KEYEVENTF_SCANCODE [| KEYEVENTF_KEYUP]
         ki = self._KEYBDINPUT(0, sc, flags, 0, 0)
-        self._send(self._INPUT(1, self._INPUTUNION(ki=ki)))
+        return self._send(self._INPUT(1, self._INPUTUNION(ki=ki)))
 
     def get_cursor_pos(self) -> tuple[int, int] | None:
         pt = self._POINT()
@@ -210,12 +221,12 @@ class Win32SendInputBackend:
             return None
         return (int(pt.x), int(pt.y))
 
-    def get_focused_window_rect(self, title_substr: str) -> tuple[int, int, int, int] | None:
+    def get_focused_window_rect(self, title_substr: str, target_hwnd: int | None = None) -> tuple[int, int, int, int] | None:
         needle = (title_substr or "").strip().lower()
-        if not needle:
+        if not needle or target_hwnd is None:
             return None
         hwnd = self._u32.GetForegroundWindow()
-        if not hwnd:
+        if not hwnd or int(hwnd) != int(target_hwnd):
             return None
         pid = self._ctypes.c_uint32(0)
         self._u32.GetWindowThreadProcessId(hwnd, self._ctypes.byref(pid))
@@ -240,12 +251,20 @@ class Win32SendInputBackend:
         return (int(tl.x), int(tl.y), w, h)
 
     def poll_hotkey_edges(self) -> tuple[bool, bool]:
-        f8 = bool(self._u32.GetAsyncKeyState(VK_F8) & 0x8000)
-        kill = bool((self._u32.GetAsyncKeyState(VK_F9) & 0x8000) or (self._u32.GetAsyncKeyState(VK_ESCAPE) & 0x8000))
-        f8_edge = f8 and not self._prev_f8
-        kill_edge = kill and not self._prev_kill
-        self._prev_f8, self._prev_kill = f8, kill
-        return f8_edge, kill_edge
+        """Return `(f8_rising_edge, kill_active)`.
+
+        `kill_active` checks BOTH `0x8000` (currently held) and `0x0001` (pressed since last poll)
+        on `VK_F9` and `VK_ESCAPE` so even a brief tap during a blocked RPC is never missed and
+        holding a kill key always suppresses `F8` arming.
+        """
+        f8_state = int(self._u32.GetAsyncKeyState(VK_F8))
+        f9_state = int(self._u32.GetAsyncKeyState(VK_F9))
+        esc_state = int(self._u32.GetAsyncKeyState(VK_ESCAPE))
+        f8_down = bool(f8_state & 0x8000)
+        f8_edge = (f8_down and not self._prev_f8) or (not self._prev_f8 and bool(f8_state & 0x0001))
+        self._prev_f8 = f8_down
+        kill_active = bool((f9_state & 0x8001) or (esc_state & 0x8001))
+        return f8_edge, kill_active
 
 
 @dataclass
@@ -292,6 +311,7 @@ class DesktopController:
 
         self._armed = False
         self._closed = False
+        self._target_hwnd: int | None = None
         self._held_keys: set[str] = set()
         self._held_mouse: set[str] = set()
         self._tap_until: dict[str, float] = {}
@@ -334,26 +354,40 @@ class DesktopController:
                 self._status = "CLOSED" if self._closed else "DRY-RUN"
                 return
             want = bool(on)
+            released = True
             if not want and self._armed:
-                self.release_all()
+                released = self.release_all()
             self._armed = want
             self._last_sent_cursor = None
             self._takeover_until = 0.0
-            self._status = "ARMED [F8]" if want else "DISARMED [F8]"
+            if want:
+                self._status = "ARMED [F8]"
+            else:
+                self._status = "DISARMED [F8]" if released else "RELEASE RETRY"
 
     def toggle_armed(self) -> bool:
         with self._lock:
             self.set_armed(not self._armed)
             return self._armed
 
+    def set_target_hwnd(self, hwnd: int | None) -> None:
+        """Bind input focus checks strictly to the exact captured window `HWND`."""
+        with self._lock:
+            if hwnd != self._target_hwnd and self._armed:
+                self.release_all()
+            self._target_hwnd = hwnd
+
     def poll_global_hotkeys(self) -> None:
         with self._lock:
             if not self.cfg.enable_control or self._closed:
                 return
-            f8_edge, kill_edge = self._backend.poll_hotkey_edges()
-            if kill_edge and self._armed:
+            f8_edge, kill_active = self._backend.poll_hotkey_edges()
+            # Kill-switch ALWAYS dominates F8 — even when disarmed or pressed simultaneously.
+            if kill_active:
+                was_armed = self._armed
                 self.set_armed(False)
-                self._status = "KILLED [F9/ESC]"
+                if was_armed and self._status != "RELEASE RETRY":
+                    self._status = "KILLED [F9/ESC]"
             elif f8_edge:
                 self.toggle_armed()
 
@@ -364,48 +398,61 @@ class DesktopController:
         up = b.upper()
         if up in ("LMB", "RMB", "MMB"):
             if down and up not in self._held_mouse:
-                self._backend.mouse_button(up, True)
-                self._held_mouse.add(up)
+                ok = self._backend.mouse_button(up, True)
+                if ok is not False:
+                    self._held_mouse.add(up)
             elif not down and up in self._held_mouse:
-                self._backend.mouse_button(up, False)
-                self._held_mouse.discard(up)
+                ok = self._backend.mouse_button(up, False)
+                if ok is not False:
+                    self._held_mouse.discard(up)
         else:
             kl = b.lower()
             if down and kl not in self._held_keys:
-                self._backend.key_event(kl, True)
-                self._held_keys.add(kl)
+                ok = self._backend.key_event(kl, True)
+                if ok is not False:
+                    self._held_keys.add(kl)
             elif not down and kl in self._held_keys:
-                self._backend.key_event(kl, False)
-                self._held_keys.discard(kl)
+                ok = self._backend.key_event(kl, False)
+                if ok is not False:
+                    self._held_keys.discard(kl)
 
-    def release_all(self) -> None:
-        """Unconditionally release every held keyboard key and mouse button."""
+    def release_all(self) -> bool:
+        """Attempt to release every held keyboard key and mouse button; retain failures for retry."""
+        all_ok = True
         with self._lock:
             for mb in list(self._held_mouse):
                 try:
-                    self._backend.mouse_button(mb, False)
+                    ok = self._backend.mouse_button(mb, False)
+                    if ok is False:
+                        all_ok = False
+                    else:
+                        self._held_mouse.discard(mb)
                 except Exception:
-                    pass
-                self._held_mouse.discard(mb)
+                    all_ok = False
             for k in list(self._held_keys):
                 try:
-                    self._backend.key_event(k, False)
+                    ok = self._backend.key_event(k, False)
+                    if ok is False:
+                        all_ok = False
+                    else:
+                        self._held_keys.discard(k)
                 except Exception:
-                    pass
-                self._held_keys.discard(k)
+                    all_ok = False
             self._tap_until.clear()
             self._last_sent_cursor = None
+        return all_ok
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._armed = False
-            self.release_all()
-            self._status = "CLOSED"
-        try:
-            atexit.unregister(self._atexit_cb)
-        except Exception:
-            pass
+            released = self.release_all()
+            self._status = "CLOSED" if released else "RELEASE RETRY"
+        if released:
+            try:
+                atexit.unregister(self._atexit_cb)
+            except Exception:
+                pass
 
     def apply(self, tel: dict[str, Any] | None) -> str:
         """Apply one 60 Hz telemetry/control tick safely; returns the live controller status label."""
@@ -416,13 +463,14 @@ class DesktopController:
                 self._status = "DRY-RUN"
                 return self._status
             if not self.armed:
-                self.release_all()
+                if not self.release_all():
+                    self._status = "RELEASE RETRY"
                 return self._status
 
-            rect = self._backend.get_focused_window_rect(self.cfg.window_title)
+            rect = self._backend.get_focused_window_rect(self.cfg.window_title, self._target_hwnd)
             if rect is None:
-                self.release_all()
-                self._status = "UNFOCUSED"
+                ok = self.release_all()
+                self._status = "UNFOCUSED" if ok else "RELEASE RETRY"
                 return self._status
 
             # Human mouse-takeover guard: pause immediately if the human physically grabs the mouse.
@@ -430,23 +478,23 @@ class DesktopController:
             if self._last_sent_cursor is not None and cur_pos is not None:
                 moved = math.hypot(cur_pos[0] - self._last_sent_cursor[0], cur_pos[1] - self._last_sent_cursor[1])
                 if moved > self.cfg.takeover_px:
-                    self.release_all()
+                    ok = self.release_all()
                     self._takeover_until = now + self.cfg.takeover_pause_s
-                    self._status = "USER OVERRIDE"
+                    self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
                     return self._status
             if now < self._takeover_until:
-                self.release_all()
-                self._status = "USER OVERRIDE"
+                ok = self.release_all()
+                self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
                 return self._status
 
-            if not tel or not bool(tel.get("recommendation_valid", True)):
-                self.release_all()
-                self._status = "ARMED · WAIT"
+            if not isinstance(tel, dict) or not _strict_bool(tel.get("recommendation_valid", True), False):
+                ok = self.release_all()
+                self._status = "ARMED · WAIT" if ok else "RELEASE RETRY"
                 return self._status
             ctrl = tel.get("control")
             if not isinstance(ctrl, dict):
-                self.release_all()
-                self._status = "ARMED · NO CTRL"
+                ok = self.release_all()
+                self._status = "ARMED · NO CTRL" if ok else "RELEASE RETRY"
                 return self._status
 
             buttons = ctrl.get("buttons") if isinstance(ctrl.get("buttons"), dict) else {}
@@ -456,8 +504,8 @@ class DesktopController:
             tx = int(round(rx + aim_x * max(0, rw - 1)))
             ty = int(round(ry + aim_y * max(0, rh - 1)))
             if self._last_sent_cursor is None or math.hypot(tx - self._last_sent_cursor[0], ty - self._last_sent_cursor[1]) >= self.cfg.cursor_deadzone_px:
-                self._backend.move_mouse_abs(tx, ty)
-                self._last_sent_cursor = (tx, ty)
+                if self._backend.move_mouse_abs(tx, ty) is not False:
+                    self._last_sent_cursor = (tx, ty)
 
             kb = self.cfg.keybinds
             # Edge-triggered cooldown taps (`life_flask`, `dodge_roll`, `skill_burst`).
@@ -467,7 +515,7 @@ class DesktopController:
                 ("skill_burst", self.cfg.burst_cooldown_s),
             ):
                 bind_val = kb.get(slot, "")
-                want = bool(buttons.get(slot, False))
+                want = _strict_bool(buttons.get(slot), False)
                 last_t = self._last_trigger.get(slot)
                 if want and (last_t is None or (now - last_t) >= cd_s):
                     self._last_trigger[slot] = now
@@ -479,19 +527,23 @@ class DesktopController:
             # Continuous held binds (`WASD` movement or click-to-move, plus primary/secondary attack).
             if self.cfg.move_style == "wasd":
                 for slot in ("move_w", "move_a", "move_s", "move_d"):
-                    self._set_bind(kb.get(slot, ""), bool(buttons.get(slot, False)))
-                self._set_bind(kb.get("primary_attack", "LMB"), bool(buttons.get("primary_attack", False)))
-                self._set_bind(kb.get("secondary_skill", "RMB"), bool(buttons.get("secondary_skill", False)))
+                    self._set_bind(kb.get(slot, ""), _strict_bool(buttons.get(slot), False))
+                self._set_bind(kb.get("primary_attack", "LMB"), _strict_bool(buttons.get("primary_attack"), False))
+                self._set_bind(kb.get("secondary_skill", "RMB"), _strict_bool(buttons.get("secondary_skill"), False))
             else:
                 # Click-to-move: hold LMB when moving or primary attacking; release WASD keys.
                 for slot in ("move_w", "move_a", "move_s", "move_d"):
                     self._set_bind(kb.get(slot, ""), False)
-                moving = any(bool(buttons.get(s, False)) for s in ("move_w", "move_a", "move_s", "move_d"))
-                self._set_bind(kb.get("primary_attack", "LMB"), moving or bool(buttons.get("primary_attack", False)))
-                self._set_bind(kb.get("secondary_skill", "RMB"), bool(buttons.get("secondary_skill", False)))
+                moving = any(_strict_bool(buttons.get(s), False) for s in ("move_w", "move_a", "move_s", "move_d"))
+                self._set_bind(kb.get("primary_attack", "LMB"), moving or _strict_bool(buttons.get("primary_attack"), False))
+                self._set_bind(kb.get("secondary_skill", "RMB"), _strict_bool(buttons.get("secondary_skill"), False))
 
             self._status = "ARMED [F8]"
             return self._status
+
+
+def _strict_bool(val: Any, default: bool = False) -> bool:
+    return val if isinstance(val, bool) else default
 
 
 def _unit(val: Any, default: float) -> float:

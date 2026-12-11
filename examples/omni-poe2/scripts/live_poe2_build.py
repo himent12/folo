@@ -194,6 +194,8 @@ def parse_poe2_item_text(raw: str) -> ParsedPoe2Item:
                 energy_shield = _first_float(ln)
             elif low.startswith("block chance:") or low.startswith("chance to block:"):
                 block_pct = _first_float(ln)
+            elif low.startswith("spirit:"):
+                _add_stat(stats, "spirit", _first_float(ln))
             else:
                 _parse_mod_line(low, stats)
 
@@ -236,11 +238,14 @@ def parse_poe2_item_text(raw: str) -> ParsedPoe2Item:
 
 def _parse_mod_line(low: str, stats: dict[str, float]) -> None:
     """Extract numeric build-relevant modifiers from one lowercased PoE2 mod line."""
-    m = re.search(r"\+(\d+)\s+to level of all\s+([a-z ]+?)\s*skills?", low)
+    m = re.search(r"\+(\d+)\s+to level of all(?:\s+([a-z ]+?))?\s+skills?", low)
     if m:
         lvl = float(m.group(1))
-        kind = m.group(2).strip()
-        if "chaos" in kind:
+        kind = (m.group(2) or "").strip()
+        if not kind:
+            for k in ("plus_chaos_skills", "plus_spell_skills", "plus_minion_skills", "plus_projectile_skills", "plus_melee_skills"):
+                _add_stat(stats, k, lvl)
+        elif "chaos" in kind:
             _add_stat(stats, "plus_chaos_skills", lvl)
         elif "minion" in kind:
             _add_stat(stats, "plus_minion_skills", lvl)
@@ -282,6 +287,8 @@ def _parse_mod_line(low: str, stats: dict[str, float]) -> None:
         _add_stat(stats, "mana_regen_pct", _first_float(low))
     elif "increased movement speed" in low:
         _add_stat(stats, "move_speed_pct", _first_float(low))
+    elif "minions have" in low and ("resistance" in low or "resistances" in low):
+        return
     elif "to all elemental resistances" in low:
         v = _first_float(low)
         _add_stat(stats, "fire_res", v)
@@ -396,7 +403,7 @@ def score_item_for_build(raw_or_item: str | ParsedPoe2Item, build: dict[str, Any
     )
 
 
-def read_clipboard_text() -> str | None:
+def read_clipboard_text(tk_root: Any = None) -> str | None:
     """Read plain UTF-8/Unicode text from the OS clipboard safely (returns `None` if unavailable)."""
     if sys.platform == "win32":
         try:
@@ -412,6 +419,8 @@ def read_clipboard_text() -> str | None:
             u32.GetClipboardData.restype = wintypes.HANDLE
             u32.CloseClipboard.argtypes = []
             u32.CloseClipboard.restype = wintypes.BOOL
+            k32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+            k32.GlobalSize.restype = ctypes.c_size_t
             k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
             k32.GlobalLock.restype = wintypes.LPVOID
             k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
@@ -423,15 +432,24 @@ def read_clipboard_text() -> str | None:
                 handle = u32.GetClipboardData(cf_unicodetext)
                 if not handle:
                     return None
+                nbytes = int(k32.GlobalSize(handle))
+                max_chars = nbytes // 2
+                if max_chars <= 0:
+                    return None
                 ptr = k32.GlobalLock(handle)
                 if not ptr:
                     return None
                 try:
-                    return ctypes.wstring_at(ptr)
+                    return ctypes.wstring_at(ptr, max_chars).split("\x00", 1)[0]
                 finally:
                     k32.GlobalUnlock(handle)
             finally:
                 u32.CloseClipboard()
+        except Exception:
+            return None
+    if tk_root is not None:
+        try:
+            return str(tk_root.clipboard_get())
         except Exception:
             return None
     try:

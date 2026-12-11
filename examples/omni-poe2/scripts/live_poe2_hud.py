@@ -175,6 +175,7 @@ class FastControlLoop:
         self._min_dt = (1.0 / model_hz) if model_hz > 0.0 else 0.0
         self._lock = threading.Lock()
         self._stop = False
+        self._stop_done = False
         self._paused = False
         self._reset_req = False
         self._reset_gen = 0
@@ -223,7 +224,7 @@ class FastControlLoop:
             self._src_frame = None
             self._err = None
             self._hz = 0.0
-        self._controller.release_all()
+            self._controller.release_all()
 
     def consume_rewound_gen(self, last_seen: int) -> int:
         with self._lock:
@@ -238,6 +239,9 @@ class FastControlLoop:
 
     def stop(self) -> None:
         with self._lock:
+            if self._stop_done:
+                return
+            self._stop_done = True
             self._stop = True
         self._controller.close()
         self._thread.join(timeout=2.5)
@@ -251,8 +255,18 @@ class FastControlLoop:
         src = None
         ext = LiveSignalExtractor()
         ema_dt = 0.0
+        was_paused = False
+        last_video_frame: Any = None
         try:
-            src = self._source_factory()
+            try:
+                src = self._source_factory()
+            except Exception as exc:
+                msg = f"Capture init failed: {exc}"
+                with self._lock:
+                    self._err = msg
+                    self._status_note = msg
+                    self._eof = True
+                return
             while True:
                 t_loop = time.perf_counter()
                 with self._lock:
@@ -267,31 +281,40 @@ class FastControlLoop:
                     steps = self._sample_steps
                     want_imag = self._want_imag
 
+                self._controller.poll_global_hotkeys()
                 if do_reset:
                     ext.reset()
                     ema_dt = 0.0
+                    last_video_frame = None
                     self._controller.release_all()
                     with contextlib.suppress(Exception):
                         self._client.reset()
                 if paused:
-                    self._controller.poll_global_hotkeys()
+                    was_paused = True
+                    self._controller.release_all()
                     time.sleep(0.015)
                     continue
+                if was_paused:
+                    was_paused = False
+                    if isinstance(src, VideoFrameSource):
+                        src.reset_clock()
 
                 try:
                     fr = src.read_frame_realtime() if isinstance(src, VideoFrameSource) else src.read_frame()
                     note = src.status_note
                 except Exception as exc:
                     fr, note = None, f"Capture error: {exc}"
+                self._controller.set_target_hwnd(getattr(src, "target_hwnd", None))
                 if isinstance(src, VideoFrameSource) and src.consume_rewound():
                     ext.reset()
                     ema_dt = 0.0
-                    self._controller.release_all()
+                    last_video_frame = None
                     with self._lock:
                         self._rewound_gen += 1
                         self._tel = None
                         self._imag = None
                         self._src_frame = None
+                        self._controller.release_all()
                     with contextlib.suppress(Exception):
                         self._client.reset()
                 if fr is None:
@@ -304,6 +327,12 @@ class FastControlLoop:
                         self._status_note = note
                     time.sleep(0.01)
                     continue
+                # Do not advance model state or re-infer on duplicate cached frames from real-time video replay.
+                if isinstance(src, VideoFrameSource) and fr is last_video_frame:
+                    time.sleep(0.004)
+                    continue
+                if isinstance(src, VideoFrameSource):
+                    last_video_frame = fr
 
                 try:
                     hp, mana, act, flow, _ = ext.update(np.asarray(fr, dtype=np.uint8))
@@ -334,8 +363,7 @@ class FastControlLoop:
                             self._err = None
                             self._hz = 1.0 / ema_dt
                             self._status_note = note
-                    if not stale:
-                        self._controller.apply(tel)
+                            self._controller.apply(tel)
                 except Exception as exc:
                     self._controller.release_all()
                     with self._lock:
@@ -386,7 +414,7 @@ def run_headless(
         if rec is None:
             rec = Mp4Recorder(args.headless_out, fps=out_fps)
         tel, imag, infer_frame, live_hz = None, None, None, 0.0
-        fa, rx = _infer_flags_for_mode(mode, bool(getattr(args, "fast_actor_only", False)))
+        fa, rx = _infer_flags_for_mode(mode, mode == "fast")
         max_f = args.max_frames if args.max_frames and args.max_frames > 0 else 10**9
         for fi in range(max_f):
             frame = src.read_frame()
@@ -443,6 +471,7 @@ def run_headless(
 
 def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
     """Ultra-low-latency 60+ Hz headless terminal control loop (zero Pillow/Tkinter overhead)."""
+    enable_dpi_awareness()
     build = get_build(args.build) if args.build else None
     controller = build_controller_from_args(args, build)
     mode = args.mode or ("fast" if args.fast_actor_only else "hybrid")
@@ -461,22 +490,30 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
         f"(F8=Arm/Disarm, F9/Esc=Kill, Ctrl+C=Quit)",
         flush=True,
     )
+    last_print = 0.0
     try:
         while True:
-            time.sleep(0.5)
+            # Poll global F8/F9/Esc at ~40 Hz on the main thread even if RPC is temporarily blocked.
+            controller.poll_global_hotkeys()
             _, tel, _, _, err, hz, _, eof = runner.snapshot()
+            now = time.monotonic()
             if eof:
+                if err:
+                    print(f"[error] {err}", file=sys.stderr, flush=True)
                 break
-            if err:
-                print(f"[warn] {err}", flush=True)
-            elif tel:
-                ctrl = tel.get("control") or {}
-                print(
-                    f"[tick {tel.get('tick_idx', 0):5d}] {hz:5.1f} Hz | DET {tel.get('detect_ms', 0.0):4.1f}ms | "
-                    f"{tel.get('chosen_action_name', '-'):15s} | aim=({ctrl.get('aim_x', 0.5):.2f},{ctrl.get('aim_y', 0.46):.2f}) | "
-                    f"{controller.status_label}",
-                    flush=True,
-                )
+            if (now - last_print) >= 0.5:
+                last_print = now
+                if err:
+                    print(f"[warn] {err}", flush=True)
+                elif tel:
+                    ctrl = tel.get("control") if isinstance(tel.get("control"), dict) else {}
+                    print(
+                        f"[tick {tel.get('tick_idx', 0):5d}] {hz:5.1f} Hz | DET {tel.get('detect_ms', 0.0):4.1f}ms | "
+                        f"{tel.get('chosen_action_name', '-'):15s} | aim=({ctrl.get('aim_x', 0.5):.2f},{ctrl.get('aim_y', 0.46):.2f}) | "
+                        f"{controller.status_label}",
+                        flush=True,
+                    )
+            time.sleep(0.025)
     except KeyboardInterrupt:
         pass
     finally:
@@ -485,6 +522,7 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
 
 def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
     """Launch the interactive 1280x720 Tkinter Live Co-Pilot HUD with decoupled 60+ Hz worker."""
+    enable_dpi_awareness()
     import tkinter as tk
     from PIL import ImageTk
 
@@ -528,6 +566,9 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
         if runner is not None:
             with contextlib.suppress(Exception):
                 runner.stop()
+        else:
+            with contextlib.suppress(Exception):
+                controller.close()
         if root is not None:
             with contextlib.suppress(Exception):
                 root.quit()
@@ -578,7 +619,7 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                 if runner is not None:
                     runner.set_options(horizon=st["horizon"])
             elif k == "c":
-                raw = read_clipboard_text()
+                raw = read_clipboard_text(tk_root=root)
                 active_b = build if build is not None else get_build(None)
                 if raw and "rarity:" in raw.lower():
                     ev_item = score_item_for_build(raw, active_b)
@@ -626,6 +667,8 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                     hud.reset_history()
                 fr, tel, imag, src_frame, err, hz, note, eof = runner.snapshot()
                 if eof:
+                    if err:
+                        print(f"[error] {err}", file=sys.stderr, flush=True)
                     shutdown()
                     return
                 display_note = st["rec_note"] or note
@@ -760,6 +803,8 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             parse_region_arg(args.region)
         except ValueError as exc:
             ap.error(str(exc))
+    if args.enable_control and (args.monitor is not None or args.region is not None):
+        ap.error("--enable-control requires --window <title> capture so inputs are bound strictly to the captured window")
     if args.monitor is not None and args.monitor < 1:
         ap.error(f"--monitor must be >= 1 (got {args.monitor})")
     if not math.isfinite(args.model_hz) or args.model_hz < 0.0:

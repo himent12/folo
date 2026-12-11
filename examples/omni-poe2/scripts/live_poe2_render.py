@@ -242,10 +242,10 @@ def _valid_norm_box(b: Any) -> bool:
 
 
 def _box_xyxy(b: dict[str, Any], w: int, h: int) -> tuple[int, int, int, int]:
-    cx = finite_float(b.get("cx"), 0.5)
-    cy = finite_float(b.get("cy"), 0.5)
-    bw = max(0.0, finite_float(b.get("w"), 0.0))
-    bh = max(0.0, finite_float(b.get("h"), 0.0))
+    cx = max(-2.0, min(3.0, finite_float(b.get("cx"), 0.5)))
+    cy = max(-2.0, min(3.0, finite_float(b.get("cy"), 0.5)))
+    bw = max(0.0, min(4.0, finite_float(b.get("w"), 0.0)))
+    bh = max(0.0, min(4.0, finite_float(b.get("h"), 0.0)))
     x1, x2 = int((cx - 0.5 * bw) * w), int((cx + 0.5 * bw) * w)
     y1, y2 = int((cy - 0.5 * bh) * h), int((cy + 0.5 * bh) * h)
     return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
@@ -298,7 +298,7 @@ def filter_display_boxes(
     min_score: float = 0.0,
 ) -> list[dict[str, Any]]:
     """De-clutter raw detections for HUD display (geometry validation, UI suppression, per-class IoU dedup, cap)."""
-    if not boxes or max_boxes <= 0:
+    if not isinstance(boxes, (list, tuple)) or not boxes or max_boxes <= 0:
         return []
     floor_extra = max(0.0, finite_float(min_score, 0.0))
     cands: list[tuple[int, dict[str, Any]]] = []
@@ -520,7 +520,7 @@ class HudRenderer:
         x += text_w(d, "PoE2 Co-Pilot", F_SUB) + 12
         st_lbl = str(control_status or "READ-ONLY").upper()
         is_armed = "ARMED" in st_lbl and "DISARMED" not in st_lbl
-        is_warn = any(k in st_lbl for k in ("OVERRIDE", "KILLED", "UNFOCUSED"))
+        is_warn = any(k in st_lbl for k in ("OVERRIDE", "KILLED", "UNFOCUSED", "RETRY"))
         st_bg = (52, 18, 22) if is_armed else ((46, 30, 12) if is_warn else (14, 34, 26))
         st_bd = CRIMSON if is_armed else (AMBER if is_warn else (34, 96, 70))
         st_fg = (254, 202, 202) if is_armed else (AMBER if is_warn else EMERALD_TXT)
@@ -776,7 +776,12 @@ class HudRenderer:
                 _draw_text(d, (tx, yt), ln, fill=col, font=F_BODY)
                 yt += 17
             yt += 4
-        _draw_text(d, (tx, CONS_Y + 150), truncate_ellipsis(obs_s, 58), fill=DIM, font=F_TINY)
+        note_col = EMERALD_TXT if item_note else DIM
+        note_lines = textwrap.wrap(sanitize_hud_text(obs_s), width=64)[:2]
+        ny = CONS_Y + 136 if len(note_lines) > 1 else CONS_Y + 148
+        for ln in note_lines:
+            _draw_text(d, (tx, ny), ln, fill=note_col, font=F_TINY)
+            ny += 14
 
         # Clean keycap strip at bottom of console
         ky = CONS_Y + CONS_H - 28
@@ -816,7 +821,7 @@ class HudRenderer:
         elif show_imag and t_mode in ("reflex", "hybrid"):
             tag = "HYBRID · 4Hz MEM" if t_mode == "hybrid" else "REFLEX · 60Hz+"
             draw_tactical_radar_pip(
-                d, px, py, pw, ph, cur_disp, fut_disp,
+                canvas, px, py, pw, ph, cur_disp, fut_disp,
                 (tel or {}).get("control") if isinstance(tel, dict) else None,
                 tag, _draw_text, F_MICRO,
             )

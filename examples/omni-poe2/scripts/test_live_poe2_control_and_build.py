@@ -38,23 +38,36 @@ class DummyInputBackend:
         self.events: list[tuple[str, Any]] = []
         self.cursor: tuple[int, int] = (640, 360)
         self.focused_rect: tuple[int, int, int, int] | None = (100, 50, 1280, 720)
+        self.focused_hwnd: int | None = 12345
         self.next_hotkeys: tuple[bool, bool] = (False, False)
+        self.fail_release_once: bool = False
 
-    def move_mouse_abs(self, x: int, y: int) -> None:
+    def move_mouse_abs(self, x: int, y: int) -> bool:
         self.events.append(("move", (x, y)))
         self.cursor = (x, y)
+        return True
 
-    def mouse_button(self, button: str, down: bool) -> None:
+    def mouse_button(self, button: str, down: bool) -> bool:
+        if not down and self.fail_release_once:
+            self.fail_release_once = False
+            return False
         self.events.append(("mouse", (button, down)))
+        return True
 
-    def key_event(self, key: str, down: bool) -> None:
+    def key_event(self, key: str, down: bool) -> bool:
+        if not down and self.fail_release_once:
+            self.fail_release_once = False
+            return False
         self.events.append(("key", (key, down)))
+        return True
 
     def get_cursor_pos(self) -> tuple[int, int] | None:
         return self.cursor
 
-    def get_focused_window_rect(self, title_substr: str) -> tuple[int, int, int, int] | None:
+    def get_focused_window_rect(self, title_substr: str, target_hwnd: int | None = None) -> tuple[int, int, int, int] | None:
         if not (title_substr or "").strip():
+            return None
+        if target_hwnd is not None and self.focused_hwnd != target_hwnd:
             return None
         return self.focused_rect
 
@@ -238,6 +251,34 @@ Attacks per Second: 1.20
         self.assertEqual(ev_trash.tier, "D")
         self.assertEqual(ev_trash.verdict, "VENDOR")
 
+    def test_sceptre_base_spirit_all_skills_minion_res_and_focus_match(self) -> None:
+        sceptre = """Item Class: Sceptres
+Rarity: Normal
+Rattling Sceptre
+--------
+Spirit: 100
+--------
+Minions have +25% to all Elemental Resistances
++2 to Level of all Skills
+"""
+        parsed = lb.parse_poe2_item_text(sceptre)
+        self.assertEqual(parsed.stats["spirit"], 100.0)
+        self.assertEqual(parsed.stats["plus_minion_skills"], 2.0)
+        self.assertNotIn("total_ele_res", parsed.stats)
+        ev = lb.score_item_for_build(parsed, lb.get_build("minion_infernalist"))
+        self.assertGreater(ev.score, 40.0)
+
+        focus = """Item Class: Foci
+Rarity: Rare
+Void Mirror
+Crystal Focus
+--------
++2 to Level of all Spell Skills
+65% increased Spell Damage
+"""
+        ev_focus = lb.score_item_for_build(focus, lb.get_build("ed_contagion_lich"))
+        self.assertTrue(ev_focus.weapon_match)
+
 
 class TestDesktopControllerSafety(unittest.TestCase):
     def test_dry_run_default_emits_zero_events(self) -> None:
@@ -334,6 +375,43 @@ class TestDesktopControllerSafety(unittest.TestCase):
         ctrl.set_armed(True)
         self.assertFalse(ctrl.armed)
 
+    def test_kill_dominates_f8_hwnd_mismatch_strict_bool_and_release_retry(self) -> None:
+        be = DummyInputBackend()
+        ctrl = lc.DesktopController(lc.ControllerConfig(enable_control=True), backend=be)
+        # Simultaneous F8 + kill while disarmed MUST NOT arm.
+        be.next_hotkeys = (True, True)
+        ctrl.poll_global_hotkeys()
+        self.assertFalse(ctrl.armed)
+
+        # Arm, bind target HWND, verify mismatched foreground HWND blocks input.
+        ctrl.set_armed(True)
+        ctrl.set_target_hwnd(99999)
+        self.assertEqual(ctrl.apply(_sample_tel()), "UNFOCUSED")
+        self.assertEqual(be.events, [])
+
+        # Match HWND and test strict bool rejection ("false" must NOT trigger key-down).
+        ctrl.set_target_hwnd(12345)
+        bad_tel = _sample_tel()
+        bad_tel["recommendation_valid"] = "false"
+        self.assertEqual(ctrl.apply(bad_tel), "ARMED · WAIT")
+        bad_tel["recommendation_valid"] = True
+        bad_tel["control"]["buttons"] = {"move_d": "false", "primary_attack": "false"}
+        self.assertEqual(ctrl.apply(bad_tel), "ARMED [F8]")
+        self.assertNotIn(("key", ("d", True)), be.events)
+        self.assertNotIn(("mouse", ("LMB", True)), be.events)
+
+        # Press D, fail key-up once, verify D stays tracked and retries cleanly on close().
+        ctrl.apply(_sample_tel(buttons={"move_d": True, "primary_attack": False}))
+        self.assertIn(("key", ("d", True)), be.events)
+        be.events.clear()
+        be.fail_release_once = True
+        ctrl.set_armed(False)
+        self.assertEqual(ctrl.status_label, "RELEASE RETRY")
+        self.assertNotIn(("key", ("d", False)), be.events)
+        ctrl.close()
+        self.assertIn(("key", ("d", False)), be.events)
+        self.assertEqual(ctrl.status_label, "CLOSED")
+
 
 class TestOverlayRenderRpcAndFastLoop(unittest.TestCase):
     def test_hud_render_with_60hz_radar_cursor_keybinds_and_malformed_boxes(self) -> None:
@@ -364,6 +442,14 @@ class TestOverlayRenderRpcAndFastLoop(unittest.TestCase):
             )
             self.assertEqual(out.size, (1280, 720))
 
+        # Extreme finite coordinates, non-dict control, and non-list fut_boxes must never raise.
+        malformed = _sample_tel(mode="hybrid", target_box=[1e308, 0.5, 0.25, 0.25])
+        malformed["fut_boxes"] = 7
+        malformed["cur_boxes"] = [{"class_id": 1, "cx": 1e308, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9}]
+        self.assertEqual(hud.render(frame, malformed, None, mode_ui="hybrid").size, (1280, 720))
+        malformed["control"] = "bad"
+        self.assertEqual(hud.render(frame, malformed, None, mode_ui="hybrid").size, (1280, 720))
+
     def test_cli_validation_and_rpc_flag_forwarding(self) -> None:
         ap = lhud.build_arg_parser()
         # Default with --enable-control picks hybrid @ 60 Hz.
@@ -381,11 +467,14 @@ class TestOverlayRenderRpcAndFastLoop(unittest.TestCase):
         self.assertEqual(args_def.mode, "mpc")
         self.assertEqual(args_def.model_hz, 4.0)
 
-        # Early-exit flags still validate --level, --build, and --score-item path.
+        # Early-exit flags still validate --level, --build, and --score-item path;
+        # --enable-control rejects --monitor and --region so inputs stay HWND-pinned.
         for bad_argv in (
             ["--list-builds", "--level", "999"],
             ["--list-builds", "--build", "bogus_build"],
             ["--score-item", "definitely_missing_item_12345.txt"],
+            ["--enable-control", "--monitor", "1"],
+            ["--enable-control", "--region", "0,0,640,360"],
         ):
             with redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -462,6 +551,77 @@ class TestOverlayRenderRpcAndFastLoop(unittest.TestCase):
             self.assertNotIn(1, seen_ticks, "pre-reset tick 1 must not be republished")
         finally:
             loop.stop()
+
+    def test_fast_control_loop_pause_atomicity_and_init_failure_eof(self) -> None:
+        # 1. Source factory failure sets err + eof immediately instead of hanging forever.
+        class DummyClient:
+            def shutdown_rpc(self) -> None:
+                pass
+
+        ctrl = lc.DesktopController(lc.ControllerConfig(enable_control=False), backend=DummyInputBackend())
+        bad_loop = lhud.FastControlLoop(
+            lambda: (_ for _ in ()).throw(ValueError("monitor out of range")),
+            DummyClient(),
+            ctrl,
+            model_hz=60.0,
+            mode="reflex",
+            horizon=2,
+            sample_steps=2,
+            want_imagined_rgb=False,
+        )
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                _, _, _, _, err, _, _, eof = bad_loop.snapshot()
+                if eof:
+                    break
+                time.sleep(0.01)
+            _, _, _, _, err, _, _, eof = bad_loop.snapshot()
+            self.assertTrue(eof)
+            self.assertIn("monitor out of range", err or "")
+        finally:
+            bad_loop.stop()
+            bad_loop.stop()  # idempotent stop
+
+        # 2. Pause during in-flight infer prevents stale key-down from remaining held.
+        entered = threading.Event()
+        release = threading.Event()
+
+        class Src:
+            status_note = "ok"
+            target_hwnd = 12345
+
+            def read_frame(self):
+                return Image.new("RGB", (32, 32), (10, 10, 10))
+
+            def close(self) -> None:
+                pass
+
+        class SlowClient:
+            def infer(self, _frame, **_kw):
+                entered.set()
+                release.wait(timeout=2.0)
+                return _sample_tel(mode="reflex", buttons={"move_d": True, "primary_attack": True}), None
+
+            def shutdown_rpc(self) -> None:
+                pass
+
+        be = DummyInputBackend()
+        ctrl2 = lc.DesktopController(lc.ControllerConfig(enable_control=True), backend=be)
+        ctrl2.set_armed(True)
+        loop2 = lhud.FastControlLoop(
+            Src, SlowClient(), ctrl2,
+            model_hz=60.0, mode="reflex", horizon=2, sample_steps=2, want_imagined_rgb=False,
+        )
+        try:
+            self.assertTrue(entered.wait(timeout=2.0))
+            loop2.set_options(paused=True)
+            release.set()
+            time.sleep(0.05)
+            self.assertNotIn(("key", ("d", True)), be.events)
+            self.assertNotIn(("mouse", ("LMB", True)), be.events)
+        finally:
+            loop2.stop()
 
 
 if __name__ == "__main__":
