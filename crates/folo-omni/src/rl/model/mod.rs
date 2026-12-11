@@ -136,6 +136,12 @@ impl OmniActorCritic {
         self.actor.weight_dtype()
     }
 
+    /// Cached device-resident `[1, num_bins]` `F32` symlog two-hot bin centers (for GPU plan externals).
+    #[inline]
+    pub(crate) fn bins_f32(&self) -> &Tensor {
+        &self.bins_f32
+    }
+
     /// Borrow the active live critic ensemble as `&dyn Module` (`q_critics` when `use_q_critic`,
     /// otherwise `critics`).
     pub fn active_critics_module(&self) -> &dyn Module {

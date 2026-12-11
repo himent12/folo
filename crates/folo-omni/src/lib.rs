@@ -30,8 +30,8 @@ pub mod train;
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
     AnticipatedStep, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode,
-    OmniModel, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, TemporalDetectEngine,
-    TemporalDetectOutput, sample_next_frame_omni,
+    OmniModel, OmniReflexRunner, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput,
+    ReflexOutput, TemporalDetectEngine, TemporalDetectOutput, sample_next_frame_omni,
 };
 pub use error::{OmniError, Result};
 pub use io::{

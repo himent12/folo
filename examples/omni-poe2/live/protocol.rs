@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use crate::NUM_ACTIONS;
 
+use super::control::LiveControlOutput;
+
 /// Request magic header bytes (`FLV1` = FOLO Live Video v1).
 pub const REQ_MAGIC: [u8; 4] = *b"FLV1";
 /// Response magic header bytes (`FLR1` = FOLO Live Response v1).
@@ -32,6 +34,8 @@ pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const FLAG_WANT_IMAGINED_RGB: u8 = 1 << 0;
 /// Per-frame flag bit 1: run ultra-low-latency Fast-Actor-Only path (skip 8-action rollout).
 pub const FLAG_FAST_ACTOR_ONLY: u8 = 1 << 1;
+/// Per-frame flag bit 2: run zero-dynamics single-plan 60+ Hz Reflex path (`OmniReflexRunner`).
+pub const FLAG_REFLEX_ONLY: u8 = 1 << 2;
 
 /// Maximum valid lookahead horizon (`1..=4`, `0` = CLI default).
 pub const MAX_HORIZON: u8 = 4;
@@ -97,6 +101,11 @@ impl LiveRequest {
     pub fn fast_actor_only(&self) -> bool {
         (self.flags & FLAG_FAST_ACTOR_ONLY) != 0
     }
+
+    #[inline]
+    pub fn reflex_only(&self) -> bool {
+        (self.flags & FLAG_REFLEX_ONLY) != 0
+    }
 }
 
 /// Decoded `FLR1` server response frame (used for framing & round-trip tests).
@@ -157,6 +166,10 @@ pub struct LiveReadyResponse {
     pub default_sample_steps: usize,
     pub default_fast_actor_only: bool,
     pub default_want_imagined_rgb: bool,
+    #[serde(default)]
+    pub default_mode: String,
+    #[serde(default)]
+    pub reflex_stride: usize,
 }
 
 /// Per-tick live inference response payload (`FLR1` JSON body).
@@ -196,6 +209,8 @@ pub struct LiveTickResponse {
     pub sample_steps: usize,
     pub lookahead_sec: f64,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<LiveControlOutput>,
 }
 
 /// Acknowledgement JSON for `cmd == 1` (reset) or `cmd == 2` (shutdown).

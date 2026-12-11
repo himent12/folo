@@ -10,11 +10,11 @@ use folo_world::WorldActionConfig;
 
 use super::bench::synthetic_live_frame;
 use super::protocol::{
-    FLAG_FAST_ACTOR_ONLY, FLAG_WANT_IMAGINED_RGB, LiveActionBranch, LiveCommand, LiveControlResponse,
-    LiveReadyResponse, LiveRequest, LiveTickResponse, read_response, write_request,
+    FLAG_FAST_ACTOR_ONLY, FLAG_REFLEX_ONLY, FLAG_WANT_IMAGINED_RGB, LiveActionBranch, LiveCommand,
+    LiveControlResponse, LiveReadyResponse, LiveRequest, LiveTickResponse, read_response, write_request,
 };
 use super::scoring::{build_live_callout_banner, score_mpc_branches};
-use super::{LiveInferParams, LiveSession, LiveSessionOptions, parse_live_cli, serve_stdin_rpc};
+use super::{LiveInferParams, LiveMode, LiveSession, LiveSessionOptions, parse_live_cli, serve_stdin_rpc};
 use crate::{CLASS_NAMES, NUM_ACTIONS, NUM_CLASSES, action_space};
 
 #[test]
@@ -56,6 +56,36 @@ fn live_cli_flag_validation_accepts_valid_and_rejects_bad_ranges_or_unknown() {
     assert_eq!(pb.benchmark_ticks, 5);
     assert_eq!(pb.horizon, 4);
     assert_eq!(pb.sample_steps, 8);
+    assert_eq!(pb.mode, LiveMode::Mpc);
+
+    let ok_reflex: Vec<String> =
+        ["--device", "cpu", "--mode", "reflex", "--benchmark-ticks", "4", "--warmup", "1"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    let pr = parse_live_cli(&ok_reflex).unwrap();
+    assert_eq!(pr.mode, LiveMode::Reflex);
+    assert_eq!(pr.warmup_ticks, 1);
+
+    let ok_hybrid: Vec<String> =
+        ["--device", "cpu", "--mode", "hybrid", "--reflex-stride", "6", "--stdin-frames"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    let ph = parse_live_cli(&ok_hybrid).unwrap();
+    assert_eq!(ph.mode, LiveMode::Hybrid);
+    assert_eq!(ph.reflex_stride, 6);
+    assert!(
+        parse_live_cli(&[
+            "--stdin-frames".into(),
+            "--mode".into(),
+            "hybrid".into(),
+            "--reflex-stride".into(),
+            "1".into()
+        ])
+        .is_err()
+    );
+    assert!(parse_live_cli(&["--stdin-frames".into(), "--mode".into(), "turbo".into()]).is_err());
 
     // Neither --stdin-frames nor --benchmark-ticks > 0
     assert!(parse_live_cli(&["--device".into(), "cpu".into()]).is_err());
@@ -98,6 +128,7 @@ fn live_session_cpu_tinytest_64_mem8_infer_reset_fast_actor_and_rpc() {
             default_sample_steps: 1,
             default_fast_actor_only: false,
             no_imagined_rgb: false,
+            ..LiveSessionOptions::default()
         },
     )
     .unwrap();
@@ -254,6 +285,7 @@ fn live_session_cpu_tinytest_64_mem8_infer_reset_fast_actor_and_rpc() {
             default_sample_steps: 1,
             default_fast_actor_only: true,
             no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
         },
     )
     .unwrap();
@@ -336,6 +368,7 @@ fn live_session_fast_actor_v_critic_and_tick0_error_rollback_and_shutdown_broken
             default_sample_steps: 1,
             default_fast_actor_only: true,
             no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
         },
     )
     .unwrap();
@@ -364,6 +397,7 @@ fn live_session_fast_actor_v_critic_and_tick0_error_rollback_and_shutdown_broken
             default_sample_steps: 1,
             default_fast_actor_only: true,
             no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
         },
     )
     .unwrap();
@@ -426,4 +460,101 @@ fn live_session_fast_actor_v_critic_and_tick0_error_rollback_and_shutdown_broken
     let mut wtr = BrokenPipeAfterReady { writes: 0 };
     let processed = serve_stdin_rpc(&mut err_session, &mut rdr, &mut wtr).unwrap();
     assert_eq!(processed, 0);
+}
+
+#[test]
+fn live_session_reflex_and_hybrid_modes_emit_control_and_keep_batched_lazy() {
+    let action_cfg = WorldActionConfig::from_action_space(&action_space()).unwrap();
+    let mcfg = OmniModelConfig::new(OmniScale::TinyTest, [64, 64], NUM_CLASSES, 2, action_cfg)
+        .with_class_names(CLASS_NAMES.iter().map(|s| (*s).to_string()).collect())
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_iou_head(true)
+        .with_object_prior(true)
+        .with_predictive_fusion(true);
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(41)).unwrap();
+    let ac = OmniActorCritic::new(
+        OmniActorCriticConfig::sota_for_model(&mcfg).with_hidden_dim(32).with_num_critics(2),
+        &mut Rng::seed(42),
+    )
+    .unwrap();
+
+    // Pure Reflex mode: never allocates BatchedOmniRolloutEngine and emits valid cursor control.
+    let mut reflex_sess = LiveSession::new(
+        model.clone_weights().unwrap(),
+        Some(ac.clone_weights().unwrap()),
+        None,
+        LiveSessionOptions {
+            default_mode: LiveMode::Reflex,
+            no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(reflex_sess.batched.is_none());
+    let (r0, imag0) =
+        reflex_sess.infer_frame(synthetic_live_frame(64, 64, 0), LiveInferParams::default()).unwrap();
+    assert_eq!(r0.mode, "reflex");
+    assert!(imag0.is_none());
+    assert!(reflex_sess.batched.is_none());
+    let ctrl0 = r0.control.as_ref().expect("control emitted");
+    assert!((0.0..=1.0).contains(&ctrl0.aim_x) && (0.0..=1.0).contains(&ctrl0.aim_y));
+
+    // Hybrid dual-rate mode (stride = 3): tick 0 refreshes System-2 prior, ticks 1..2 reuse prior on Reflex.
+    let mut hybrid_sess = LiveSession::new(
+        model,
+        Some(ac),
+        None,
+        LiveSessionOptions {
+            default_mode: LiveMode::Hybrid,
+            reflex_stride: 3,
+            no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
+        },
+    )
+    .unwrap();
+    for i in 0..4usize {
+        let (resp, _) = hybrid_sess
+            .infer_frame(
+                synthetic_live_frame(64, 64, i),
+                LiveInferParams { obs_action: (i % NUM_ACTIONS) as u32, ..LiveInferParams::default() },
+            )
+            .unwrap();
+        assert_eq!(resp.mode, "hybrid");
+        assert!(resp.control.is_some());
+        if i == 1 || i == 2 {
+            assert!(resp.used_prior, "hybrid reflex tick {i} must fuse cached System-2 FuturePyramid prior");
+        }
+    }
+    assert!(hybrid_sess.batched.is_none());
+
+    // FLAG_REFLEX_ONLY on FLV1 request overrides default mode dynamically.
+    let mut req_bytes = Vec::new();
+    let f = synthetic_live_frame(64, 64, 7);
+    write_request(
+        &mut req_bytes,
+        &LiveRequest {
+            cmd: LiveCommand::Infer,
+            flags: FLAG_REFLEX_ONLY,
+            horizon: 0,
+            sample_steps: 0,
+            width: 64,
+            height: 64,
+            hp_pct: 0.70,
+            mana_pct: 0.60,
+            obs_action: 1,
+            obs_flow: 0.2,
+            rgb_payload: f.data,
+        },
+    )
+    .unwrap();
+    let mut resp_bytes = Vec::new();
+    let n = serve_stdin_rpc(&mut hybrid_sess, &mut Cursor::new(req_bytes), &mut resp_bytes).unwrap();
+    assert_eq!(n, 1);
+    let mut rcur = Cursor::new(resp_bytes);
+    let _ready = read_response(&mut rcur).unwrap();
+    let r_inf = read_response(&mut rcur).unwrap();
+    let tick_json: LiveTickResponse = serde_json::from_slice(&r_inf.json_bytes).unwrap();
+    assert_eq!(tick_json.mode, "reflex");
+    assert!(tick_json.control.is_some());
 }

@@ -34,6 +34,10 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `emit_reward_done` A/B toggles), decoder-skipping action transitions (and memory-only bottleneck early exit when
     `use_predictive_fusion = false` or `emit_reward_done = false`), unified single-plan GPU
     `ForwardPlans::run_many` + single `download_many` execution, and O(1)-forked multi-step `anticipate()`.
+  - **`OmniReflexRunner`**: zero-weight-duplication, single-plan 60+ Hz reflex runtime (System-1) compiling
+    `u8 RGB -> [-1,1] -> encoder -> neck -> optional cached PredictiveFusionGate -> detect_head + GPU candidates ->
+    GeoSpatial RL features -> OmniActorCritic` into one cached `ForwardPlans::run_many` command list and one
+    `download_many` readback with zero dynamics UNet compute and zero duplicate encoder passes.
   - **`BatchedOmniRolloutEngine`**: evaluates `B` parallel counterfactual trajectories in split cached GPU
     `ForwardPlans` (`perception_plans` + dynamics `plans` + `future_head_plans` so F32 `B = 16` stays well under the
     256 MiB plan cap with 100% replays), sharing `B = 1` root-step perception across all `B` branches after broadcast
@@ -115,6 +119,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/mod.rs](src/engine/mod.rs) | `OmniModel` trait (`FoloOmniModel` & `LatentOmniModel`) and engine re-exports |
 | [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |
 | [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (hoisted `PreparedObjectPrior` + last-step reward/done + Euler/Midpoint/Heun + CFG + rescale + calibrated `t <= 0.5` `FuturePyramid`) |
+| [src/engine/reflex.rs](src/engine/reflex.rs) | `OmniReflexRunner`, `ReflexOutput` (zero-dynamics single-plan 60+ Hz System-1 perception + fused `OmniActorCritic` evaluation) |
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + planned `anticipated_detections` + packed reward/done readback) |
 | [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, `emit_anticipated` & `emit_reward_done` toggles, and eager/CPU execution |
 | [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Unified single-plan GPU `ForwardPlans::run_many` + single `download_many` execution for `TemporalDetectEngine::detect_next` |

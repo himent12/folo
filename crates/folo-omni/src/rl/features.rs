@@ -343,6 +343,39 @@ fn pool_rl_features(
     OmniRlFeatures::new(tensor)
 }
 
+/// Return all cached GPU/CPU static tensors read by [`geospatial_extension_parts`] so
+/// `folo_gpu::ForwardPlans::run_many` can declare them in `list_ext` cleanly.
+pub(crate) fn geospatial_static_externals(
+    h3: usize,
+    w3: usize,
+    nc: usize,
+    device: Device,
+) -> Result<Vec<Tensor>> {
+    let mut out = Vec::with_capacity(4);
+    out.push(cached_coord_grid_1d(w3, [1, 1, 1, w3], device)?);
+    out.push(cached_coord_grid_1d(h3, [1, 1, h3, 1], device)?);
+    let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES);
+    if k >= 2 {
+        let (ti, tj) = cached_pairwise_indices(k, device)?;
+        out.push(ti);
+        out.push(tj);
+    }
+    Ok(out)
+}
+
+/// Extract compact `[B, feature_dim]` RL state features directly from pre-computed pyramid parts
+/// without allocating a temporary [`OmniPerceptionContext`] wrapper.
+pub(crate) fn extract_rl_features_from_parts(
+    n3: &Tensor,
+    s3: &Tensor,
+    delta_n3: &Tensor,
+    n5: &Tensor,
+    memory: Option<&Tensor>,
+    mode: OmniRlFeatureMode,
+) -> Result<OmniRlFeatures> {
+    pool_rl_features(n3, s3, delta_n3, n5, memory, mode)
+}
+
 /// Extract compact `[B, feature_dim]` object- and memory-aware RL state features directly from an
 /// [`OmniPerceptionContext`] and optional recurrent spatial `memory` (`[B, C_mem, H/8, W/8]`) using
 /// [`OmniRlFeatureMode::LegacyPool`].

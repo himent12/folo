@@ -170,6 +170,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.rollout.state()
     }
 
+    /// Latest recurrent spatial memory tensor (`[1, C_mem, H_op/8, W_op/8]`), if stateful.
+    pub fn latest_memory(&self) -> Option<&Tensor> {
+        self.rollout.state().memory.as_ref()
+    }
+
+    /// Latest cached stride-8 neck feature map (`[1, neck_c3, H/8, W/8]`), if tracked.
+    pub fn latest_prev_n3(&self) -> Option<&Tensor> {
+        self.prev_n3.as_ref()
+    }
+
     /// Active NMS post-processing config.
     pub fn nms_config(&self) -> &NmsConfig {
         &self.nms
