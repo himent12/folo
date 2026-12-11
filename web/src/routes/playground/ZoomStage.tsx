@@ -112,7 +112,7 @@ export function ZoomHud(props: ZoomHudProps) {
     <div class="zoom-hud" class:elevated={!!props.elevated} ref={hud} role="group" aria-label="Image zoom">
       <span use:tooltip={'Zoom out'}><Button size="sm" variant="ghost" icon={Minus} data-zoom="out" aria-label="Zoom out" disabled={!zoomed.get()} onclick={() => step(1 / ZOOM_STEP)} /></span>
       <span class="zoom-tip" use:tooltip={zoomed.get() ? 'Reset zoom (double-click)' : 'Double-click image to zoom'}>
-        <button type="button" class="zoom-pct num" disabled={!zoomed.get()} aria-label={zoomed.get() ? `Zoom ${Math.round(props.zoom.z.get() * 100)}%, reset to fit` : 'Zoom 100%, fitted'} onclick={reset}>
+        <button type="button" class="zoom-pct num" disabled={!zoomed.get()} aria-label={zoomed.get() ? `Zoom ${Math.round(props.zoom.z.get() * 100)}%, reset to fit` : 'Fit · Zoom 100%'} onclick={reset}>
           {zoomLabel.get()}
         </button>
       </span>

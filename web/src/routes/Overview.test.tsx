@@ -58,7 +58,7 @@ describe('Overview', () => {
     expect([link.origin, link.searchParams.get('mock'), link.searchParams.has('scenario')]).toEqual([location.origin, '1', false]);
     expect(txt('.err .cmd code', offline)).toBe('folo serve');
     expect(q('header a[href="#/runs/new"]', offline)).toBeNull();
-    expect(q('.err a[href="#/settings"]', offline)).not.toBeNull();
+    expect(q('.err a[href="#/settings?section=connection"]', offline)).not.toBeNull();
   });
 
   it('shows watched running/starting/only-run states, idle loading skeleton, and dataset names without raw ids', async () => {
@@ -389,7 +389,9 @@ describe('Overview', () => {
       hub.mode, hub.refused, Boolean(q('.live .err', tTok)), q('#recent-runs', tTok), q('#best-models', tTok),
       txt('.live .err .msg', tTok).includes('folo serve --token'), txt('.page .facts', tTok),
       qa('.live .err .acts button, .live .err .acts a', tTok).map((el) => el.textContent?.trim()),
-    ]).toEqual(['connecting', TOKEN_WALL, true, null, null, true, 'Not connected', ['Retry', 'Connection settings']]);
+    ]).toEqual(['connecting', TOKEN_WALL, true, null, null, true, 'Not connected', ['Connection settings', 'Retry']]);
+    expect(q('.live .err .acts a.primary', tTok)?.getAttribute('href')).toBe('#/settings?section=connection');
+    expect(txt('.live .err .hint', tTok)).toContain('allows access from Studio');
     expect(q('.live .err .cmd', tTok)).toBeNull();
     needsToken = false;
     const retryBtn = q<HTMLButtonElement>('.live .err .acts button', tTok)!;

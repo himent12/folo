@@ -70,17 +70,26 @@ describe('World Models route (#/world)', () => {
     click(rightBtn);
     await until(() => stepVal() === '1', 'step 1');
 
-    // Keyboard shortcut (ArrowUp / w) triggers another step when keyboard capture is on
-    fireKey(window, 'ArrowUp');
+    const frame = q<HTMLElement>('.canvas-well', target)!;
+    expect(fireKey(window, 'ArrowUp').defaultPrevented).toBe(false);
+    expect(fireKey(document.body, ' ').defaultPrevented).toBe(false);
+    expect(fireKey(rightBtn, 'w').defaultPrevented).toBe(false);
+    expect(fireKey(frame, 'ArrowLeft').defaultPrevented).toBe(false);
+    frame.focus();
+    expect(fireKey(frame, 'ArrowUp').defaultPrevented).toBe(true);
     await until(() => stepVal() === '2', 'step 2 via keyboard');
 
-    // Toggle keyboard capture off: ArrowRight should NOT advance step
+    expect(fireKey(frame, 'Escape').defaultPrevented).toBe(true);
+    expect(document.activeElement).not.toBe(frame);
+    expect(fireKey(frame, 'ArrowDown').defaultPrevented).toBe(false);
+
+    // Disable keyboard controls altogether, including when a frame is clicked.
     const kbdSwitch = q<HTMLInputElement>('input[role="switch"]', target)!;
     click(kbdSwitch);
     expect(kbdSwitch.checked).toBe(false);
     expect(q('[aria-label="Discrete actions"] kbd', target)).toBeNull();
-    fireKey(window, 'ArrowRight');
-    await new Promise((r) => setTimeout(r, 30));
+    expect(frame.hasAttribute('tabindex')).toBe(false);
+    expect(fireKey(frame, 'ArrowRight').defaultPrevented).toBe(false);
     expect(stepVal()).toBe('2');
 
     // Compare branches renders side-by-side branches WITHOUT advancing live step beyond 2

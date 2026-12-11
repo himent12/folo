@@ -285,7 +285,7 @@ export const themes: Readonly<Record<ThemeId, BuiltinTheme>> = {
       bg: {"app":"#F3F5F8","panel":"#FFFFFF","raised":"#F8F9FC","overlay":"#FFFFFF","inset":"#EBEFF4","hover":"#0A0E140A","active":"#0A0E1412","selected":"#7AA80014","scrim":"#0A0E1466"},
       line: {"subtle":"#15223914","default":"#15223922","strong":"#15223938","control":"#0A0E1474"},
       text: {"primary":"#0C0E12","secondary":"#485362","tertiary":"#5E6979","disabled":"#929CAB","inverse":"#FFFFFF"},
-      accent: {"solid":"#BEF01E","solid_hover":"#B0E50A","on":"#0B0E03","text":"#4A7500","line":"#679400","muted":"#86B80024"},
+      accent: {"solid":"#BEF01E","solid_hover":"#B0E50A","on":"#0B0E03","text":"#456E00","line":"#679400","muted":"#86B80024"},
       success: {"solid":"#0F9B6B","text":"#0A724F","muted":"#0F9B6B1A"},
       warning: {"solid":"#BD7800","text":"#8C5800","muted":"#BD78001F"},
       danger: {"solid":"#E0383E","text":"#BB282E","muted":"#E0383E1A","fill":"#D52F36","fill_hover":"#BE222B"},

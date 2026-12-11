@@ -340,7 +340,7 @@ describe('entry section panels, zero-F1 gallery captions, and leaderboard rankin
     vi.spyOn(hub.api, 'benchEntryImages').mockImplementation(async (id, eid, query) => gallery(await images(id, eid, query)));
     await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
     await settle(40);
-    return { accuracy: q('#accuracy p.cap').textContent ?? '', images: q('#images .what').textContent ?? '', tiles: qa('#images .tile:not(.sk)').map((t) => t.getAttribute('aria-label')) };
+    return { accuracy: q('#accuracy p.cap').textContent ?? '', images: q('#images .what').textContent ?? '', tiles: qa('#images .tile:not(.sk)').map((t) => q('.image-description', t).textContent) };
   }
 
   it('renders calibration outlier tone, partial-entry missing size, and unscored self-labeling labels', () => {

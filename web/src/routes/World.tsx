@@ -12,7 +12,6 @@ import {
 import { num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
-import PhoneSections from '$lib/shell/PhoneSections';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -171,14 +170,7 @@ export default function World() {
       sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
       subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
     >
-      <PhoneSections
-        label="Playground and world models"
-        items={[
-          { label: 'Playground', path: '/playground', current: false },
-          { label: 'World Models', path: '/world', current: true },
-        ]}
-      />
-
+      {/* The phone tab bar already links back to Playground. Keep one row of local tabs here. */}
       {unsupported.get() ? (
         <Panel pad="none">
           <EmptyState

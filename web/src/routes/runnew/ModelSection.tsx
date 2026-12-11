@@ -62,7 +62,7 @@ export function DatasetSection(props: DatasetSectionProps) {
                       </span>
                       <span class="c-meta num"><Meta><span>{compact(d().splits.train)} train</span><span>{compact(d().splits.val)} val</span><span>{count(d().classes.length, 'class')}</span></Meta></span>
                     </label>
-                    {d().stats ? <span class="c-strip"><ClassStrip counts={d().stats!.class_counts} classes={d().classes} height={4} named /></span> : null}
+                    {d().stats ? <span class="c-strip"><ClassStrip dataset={d().name} counts={d().stats!.class_counts} classes={d().classes} height={4} named /></span> : null}
                   </div>
                 );
               }}
@@ -130,7 +130,9 @@ export default function ModelSection(props: { s: ModelSectionState }) {
         <Segmented id="arch-family" label="Architecture family" size="sm" value={family.get()} onchange={switchFamily} describedby="arch-family-note"
           options={[{ value: 'folo' as const, label: 'FOLO v1' }, { value: 'folo2' as const, label: 'FOLO v2', disabled: !folo2Ok(), tip: folo2Ok() ? undefined : 'This server does not advertise folo2_arch support yet.' }]} />
         <p class="family-note" id="arch-family-note">
-          {!folo2Ok() ? 'FOLO v2 requires a server with folo2_arch support.' : family.get() === 'folo2' ? 'SPD stem · Rep-block backbone · HyperACE-Lite · IoU-aware head.' : 'Classic C3k2 + C2PSA detector family.'}
+          {!folo2Ok() ? 'This server supports FOLO v1. Connect to a server with folo2_arch support to use v2.'
+            : family.get() === 'folo2' ? 'Use v2 weights or start from scratch. Compare sizes to check compute and latency.'
+            : 'Choose v1 to reuse v1 weights. For a first run, try the smallest size to keep compute low.'}
         </p>
       </div>
       {s.pickedPublished.get() ? (

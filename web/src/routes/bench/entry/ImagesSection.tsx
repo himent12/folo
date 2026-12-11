@@ -271,9 +271,9 @@ export default function ImagesSection(props: ImagesSectionProps) {
     <>
       {showErrors.get() ? (
         <>
-          <span class="err-pill tp">TP {d().tp}</span>
-          {d().fp ? <span class="err-pill fp">FP {d().fp}</span> : null}
-          {d().fn ? <span class="err-pill fn">FN {d().fn}</span> : null}
+          <span class="err-pill tp">TP {d().tp}</span>{' '}
+          {d().fp ? <span class="err-pill fp">FP {d().fp}</span> : null}{' '}
+          {d().fn ? <span class="err-pill fn">FN {d().fn}</span> : null}{' '}
           {!d().fp && !d().fn ? <span class="ok">{d().truthCount ? 'Clean' : 'Empty'}</span> : null}
           {showIou && d().meanIou !== null ? <span class="t-item faint">mIoU {num(d().meanIou, 2)}</span> : null}
         </>
@@ -332,7 +332,8 @@ export default function ImagesSection(props: ImagesSectionProps) {
                     const im = () => entry().item, d = () => entry().diag;
                     return (
                       <li>
-                        <button type="button" class="tile" aria-label={`${im().image.file}: ${d().tp} of ${d().truthCount} found, ${d().fn} missed, ${d().fp} wrong. Open`} onclick={() => openId.set(im().image.id)}>
+                        <button type="button" class="tile" onclick={() => openId.set(im().image.id)}>
+                          <span class="sr-only image-description">{`${im().image.file}: ${d().tp} of ${d().truthCount} found, ${d().fn} missed, ${d().fp} wrong. Open`}</span>
                           <span class="img" style:aspect-ratio={ratio.get()}>
                             <MatchView src={urls.get()[im().image.id] ?? null} width={im().image.width} height={im().image.height} truth={im().image.boxes} detections={im().detections} classes={props.bench.classes} showTruth={showTruth.get()} showPred={showPred.get()} showErrors={showErrors.get()} alt="" />
                           </span>

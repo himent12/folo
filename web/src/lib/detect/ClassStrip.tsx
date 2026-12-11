@@ -5,7 +5,7 @@ import { classInk } from '$lib/design/classInk';
 import { num } from '$lib/format';
 import InfoButton from '$lib/ui/InfoButton';
 
-export interface ClassStripProps { counts: number[]; classes: readonly string[]; height?: number; named?: boolean }
+export interface ClassStripProps { dataset: string; counts: number[]; classes: readonly string[]; height?: number; named?: boolean }
 
 const BREAKDOWN_MAX = 10;
 
@@ -32,7 +32,7 @@ export default function ClassStrip(props: ClassStripProps) {
 
   return (
     <span class="cs" onclick={(e) => e.stopPropagation()}>
-      <InfoButton label="Class balance" class="cs-btn" trigger={strip}>
+      <InfoButton label={`Class balance for ${p.dataset}`} class="cs-btn" trigger={strip} decorativeTrigger>
         <span class="bd">
           <span class="bd-h">Class balance <span class="bd-sub num">{num(total.get())} boxes</span></span>{' '}
           {total.get() ? (

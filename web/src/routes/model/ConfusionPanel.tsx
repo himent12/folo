@@ -169,14 +169,14 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
                                   class="rl-row"
                                   disabled={!at()}
                                   title={at() ? 'Show in the matrix' : undefined}
-                                  aria-label={`${e().kind === 'missed' ? `${name(e().r)} missed` : `${name(e().r)} taken for ${name(e().c)}`}: ${num(e().count)} of ${num(e().total)}, ${sharePct(e().v)}%${at() ? '. Show in the matrix' : ''}`}
+                                  aria-label={`${e().kind === 'missed' ? name(e().r) : `${name(e().r)} → ${name(e().c)}`} ${num(e().count)} of ${num(e().total)} ${sharePct(e().v)}% ${e().kind === 'missed' ? 'missed' : 'misclassified'}${at() ? '. Show in the matrix' : ''}`}
                                   onclick={() => reveal(at())}
                                 >
                                   <span class="rl-what">
                                     <span class="sw" style:background={classInk(e().r)} aria-hidden="true"></span>
                                     {e().kind === 'missed' ? <b class="truncate">{name(e().r)}</b> : <span class="truncate"><b>{name(e().r)}</b> → <b>{name(e().c)}</b></span>}
-                                  </span>
-                                  <span class="rl-n num">{num(e().count)} of {num(e().total)}</span>
+                                  </span>{' '}
+                                  <span class="rl-n num">{num(e().count)} of {num(e().total)}</span>{' '}
                                   <span class="rl-pct num">{sharePct(e().v)}%</span>
                                 </button>
                               </li>

@@ -510,7 +510,7 @@ export function RobustnessSection(props: { result: BenchResult; entry: BenchEntr
                           <td class="sev">
                             {p() ? (
                               <button type="button" class="cell num" class:on={on()} class:hi={heatShare(p()!.retention, theme()) > flip.get()} style={{ '--s': heatShare(p()!.retention, theme()) }} tabindex={on() ? 0 : -1} aria-pressed={on()} aria-label={`${nameOf(c().condition)}, severity ${s()}: ${keptText(p()!.retention)} kept, mAP50-95 ${metric(p()!.map50_95)}`} onclick={() => chosen.set({ condition: c().condition, severity: s() })} onfocus={() => pointed.set(null)}>{keptText(p()!.retention)}</button>
-                            ) : <span class="nil" aria-label={`Severity ${s()}: not in the plan`} />}
+                            ) : <span class="nil"><span class="sr-only">{`Severity ${s()} is not in the plan`}</span></span>}
                           </td>
                         );
                       }}

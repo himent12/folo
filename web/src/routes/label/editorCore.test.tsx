@@ -247,9 +247,9 @@ describe('Editor keys, focus, scroll, hover, and undo/redo', () => {
     addBox();
     const { width, height } = await firstImage();
     const side = Math.round(Math.min(width, height) / 4);
-    expect(selectedSize()).toBe(`bolt, ${side} by ${side} pixels`);
+    expect(selectedSize()).toBe(`bolt ${side}×${side} pixels`);
     pressKey('ArrowRight'); pressKey('ArrowDown', { shiftKey: true }); pressKey('ArrowRight', { altKey: true }); pressKey('ArrowDown', { altKey: true, shiftKey: true });
-    expect(selectedSize()).toBe(`bolt, ${side + 1} by ${side + 10} pixels`);
+    expect(selectedSize()).toBe(`bolt ${side + 1}×${side + 10} pixels`);
     click(inEditor('Save'));
     await vi.waitFor(() => expect(sent).toHaveBeenCalled());
     const x1 = Math.round((width - side) / 2) + 1, y1 = Math.round((height - side) / 2) + 10;

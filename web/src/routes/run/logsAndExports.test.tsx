@@ -411,7 +411,7 @@ describe('runExport, CheckpointCli & Compare export', () => {
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText.mock.calls[0]![0]).toContain(`baseline: **${runs[0]!.name}**`);
 
-    click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Make ${runs[1]!.name} the baseline"]`, target)!);
+    click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Swap baseline to ${runs[1]!.name}"]`, target)!);
     click(csvBtn);
     expect(dl.clicked).toHaveLength(1);
     expect(dl.created).toHaveLength(1);

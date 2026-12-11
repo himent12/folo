@@ -10,7 +10,7 @@ import { rememberFocus } from './focus';
 import { sheetDrag } from './sheetDrag';
 import SheetHandle from './SheetHandle';
 
-export interface DialogProps { open?: boolean; title: string; description?: string; children?: JSX.Element; footer?: JSX.Element; size?: 'sm' | 'md' | 'lg'; onclose?: () => void; onbeforeclose?: () => boolean; status?: DialogStatus; class?: string; }
+export interface DialogProps { focusableBody?: boolean; open?: boolean; title: string; description?: string; children?: JSX.Element; footer?: JSX.Element; size?: 'sm' | 'md' | 'lg'; onclose?: () => void; onbeforeclose?: () => boolean; status?: DialogStatus; class?: string; }
 
 export default function Dialog(props: DialogProps) {
   const p = defaults(props, { size: 'md', class: '' }), open = bindable(props, 'open', false);
@@ -61,7 +61,7 @@ export default function Dialog(props: DialogProps) {
           <div class="titles"><h2 id={`${uid}-title`}>{p.title}</h2>{p.description ? <p id={`${uid}-desc`}>{p.description}</p> : null}</div>
           <Button variant="ghost" size="sm" icon={X} aria-label="Close" onclick={dismiss} />
         </header>
-        {p.children ? <div class="body scroll-shade">{p.children}</div> : null}
+        {p.children ? <div class="body scroll-shade" tabindex={p.focusableBody ? 0 : undefined}>{p.children}</div> : null}
         <DialogStatusRegion status={status} class="status" />
         {p.footer ? <footer>{p.footer}</footer> : null}
       </div>

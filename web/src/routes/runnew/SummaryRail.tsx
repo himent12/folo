@@ -141,8 +141,8 @@ function ReviewList(props: { withName: boolean; name: string; errors: FormErrors
       <For each={rows()} key={(r) => r.key}>
         {(r) => (
           <li>
-            <button type="button" class="rv" class:warn={!!r().warn} onclick={() => props.jump(r().key)} aria-label={`${r().label}: ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}>
-              <span class="rv-k">{r().label}</span>
+            <button type="button" class="rv" class:warn={!!r().warn} onclick={() => props.jump(r().key)} aria-label={`${r().label} ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}>
+              <span class="rv-k">{r().label}</span>{' '}
               <span class="rv-end">{r().warn ? <CircleAlert class="rv-mark" size={14} strokeWidth={2} aria-hidden="true" /> : null}<span class="rv-v" class:mono={!!r().mono}>{r().value}</span></span>
             </button>
           </li>
@@ -216,7 +216,8 @@ export function StartDock(props: { s: RunNewState }) {
   return (
     <div use:dock data-tip-chrome class="dock cta-row" class:away={s.startVisible.get()} role="region" aria-label="Start training" inert={s.startVisible.get()} style={{ '--dock-left': sidebar.collapsed ? 'var(--size-sidebar-collapsed)' : 'var(--size-sidebar)' }}>
       {s.showWhy.get() && s.why.get() ? <WhyLine id="dock-why" cls="dock-why" why={s.why.get()} jump={s.jump} /> : (
-        <button type="button" class="dock-est num" aria-haspopup="dialog" aria-label="Show the run summary" onclick={() => s.sumOpen.set(true)}>
+        <button type="button" class="dock-est num" aria-haspopup="dialog" onclick={() => s.sumOpen.set(true)}>
+          <span class="sr-only">Show the run summary</span>{' '}
           <Meta>
             <span class:rough={s.shown.get().rough || !s.estReady.get()} class:stale={s.estStale.get()}>
               {s.estReady.get() && s.estStale.get() ? <span class="dock-spin"><Spinner size={12} /></span> : null}

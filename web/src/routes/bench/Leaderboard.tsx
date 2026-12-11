@@ -136,7 +136,8 @@ export default function Leaderboard(props: LeaderboardProps) {
                     <th class="lead">Entry</th>
                     <th class="r score">Score</th>
                     <th class="axes-col">
-                      <span class="axes-key" aria-label={AXES_LABEL}>
+                      <span class="sr-only">{AXES_LABEL}</span>
+                      <span class="axes-key">
                         <For each={AXES} key={(a) => a}>{(a) => <span class="ak" use:tooltip={`${AXIS_NAME[a()]} · ${pct(AXIS_WEIGHT[a()], 0)} of the score`} aria-hidden="true">{AXIS_NAME[a()][0]}</span>}</For>
                       </span>
                     </th>
@@ -276,6 +277,15 @@ export default function Leaderboard(props: LeaderboardProps) {
                             </>
                           ) : <StatusBadge plain state={entryStatus(e())} />}
                         </span>
+                        {done() && e().map50_95 != null ? (
+                          <span class="m-map num">
+                            <span>mAP50-95 <b>{metric(e().map50_95)}</b></span>
+                            {ci(e()) ? (
+                              <span>95% interval <b>{metric(ci(e())![0])}–{metric(ci(e())![1])}</b></span>
+                            ) : <span>No interval reported</span>}
+                            {isStale(e()) ? <span>Earlier version</span> : tied(e()) ? <span>Overlaps the leader’s interval</span> : null}
+                          </span>
+                        ) : null}
                       </a>
                       {e().status === 'running' ? <span class="m-prog" aria-hidden="true" style:transform={`scaleX(${progressShare(e())})`} /> : null}
                     </li>
@@ -373,7 +383,9 @@ css`
     .rows { display: block; }
     .rows li { position: relative; }
     .rows li + li { border-top: 1px solid var(--line-subtle); }
-    .rows a { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
+    .rows a { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: var(--space-1) var(--space-3); min-height: 56px; padding: var(--space-3) var(--space-4); }
+    .m-map { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 2px var(--space-3); color: var(--text-tertiary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+    .m-map b { font-weight: var(--weight-medium); color: var(--text-secondary); white-space: nowrap; }
     .rows a:active { background: var(--bg-hover); }
     .m-rank { flex-shrink: 0; width: 16px; align-self: flex-start; padding-top: 2px; color: var(--text-tertiary); text-align: right; }
     .m-main { flex: 1; min-width: 0; display: grid; gap: 2px; }

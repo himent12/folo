@@ -128,7 +128,7 @@ export default function DatasetCard(props: DatasetCardProps) {
         {d().problem ? (
           <Badge tone="warning">{PROBLEM_LABEL[d().problem!]}</Badge>
         ) : d().stats ? (
-          <ClassStrip counts={d().stats!.class_counts} classes={d().classes} height={4} />
+          <ClassStrip dataset={d().name} counts={d().stats!.class_counts} classes={d().classes} height={4} />
         ) : d().pending ? (
           <Skeleton h="4px" r="999px" />
         ) : (

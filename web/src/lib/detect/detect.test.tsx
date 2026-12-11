@@ -48,7 +48,8 @@ async function until<T>(get: () => T | null | undefined | false, what = 'conditi
 
 describe('ClassStrip', () => {
   it('is one disclosure that opens a name / count / share breakdown, with no native titles', () => {
-    const { host } = mount(() => <ClassStrip counts={[300, 0, 100, 600]} classes={['bolt', 'nut', 'washer', 'screw']} />);
+    const { host } = mount(() => <ClassStrip dataset="Fasteners" counts={[300, 0, 100, 600]} classes={['bolt', 'nut', 'washer', 'screw']} />);
+    expect(host.querySelector('button')!.getAttribute('aria-label')).toBe('Class balance for Fasteners');
     const buttons = host.querySelectorAll('button');
     expect(buttons).toHaveLength(1);
     const b = buttons[0]!;

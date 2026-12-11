@@ -129,7 +129,7 @@ export default function Appearance() {
             <div class="custom">
               {prefs.themesUnsaved ? <p class="unsaved" role="status">Couldn't save to this browser's storage; your custom themes last until you close this tab.</p> : null}
               {results.get().length ? (
-                <ul class="results" aria-label="Import results" role="status">
+                <ul class="results" aria-label="Import results" aria-live="polite">
                   <For each={results.get()} key={(r) => `${r.file}\u0000${resultText(r)}`}>
                     {(r) => <li class="result" class:bad={!r().ok}>{r().ok ? <CircleCheck size={14} strokeWidth={1.75} aria-hidden="true" /> : <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" />}<span>{resultText(r())}</span></li>}
                   </For>

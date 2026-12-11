@@ -167,8 +167,9 @@ css`
     filter: drop-shadow(0 0 1px var(--class-halo)) drop-shadow(0 0 1px var(--class-halo));
   }
   .box.dim { border-color: color-mix(in srgb, var(--c) 55%, transparent); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--class-halo) 50%, transparent); }
-  .box.recede { border-color: color-mix(in srgb, var(--c) 30%, transparent); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--class-halo) 30%, transparent); }
-  .box.recede .chip, .box.recede .leader, .box.truth.fade { opacity: 0.3; }
+  .box.recede { border-color: color-mix(in srgb, var(--c) 78%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--class-halo) 75%, transparent); }
+  .box.recede .chip { filter: saturate(0.8); }
+  .box.truth.fade { opacity: 0.7; }
   @media (pointer: coarse) { .box:not(.truth)::before { content: ''; position: absolute; left: 50%; top: 50%; width: max(100%, 32px); height: max(100%, 32px); transform: translate(-50%, -50%); } }
   .box.truth { margin: -1.5px; /* grid-ok: equals the stroke width */ border: 1.5px dashed var(--c); box-shadow: none; filter: drop-shadow(0 0 0.75px var(--class-halo)) drop-shadow(0 0 0.75px var(--class-halo)); opacity: 0.85; pointer-events: none; }
   .compact .box { margin: -1px; border-width: 1px; box-shadow: 0 0 0 1px var(--class-halo); }
@@ -181,7 +182,7 @@ css`
   .chip.below { border-radius: 3px; }
   .small .chip { height: 14px; padding: 0 4px; gap: 4px; font-size: var(--type-micro-size); /* small: image chip (views under 480 px) */ }
   .small .score { font-size: var(--type-micro-size); /* small: image chip */ }
-  .score { font-variant-numeric: tabular-nums; font-size: var(--type-micro-size); /* small: image chip (the score after the name) */ opacity: 0.8; }
+  .score { font-variant-numeric: tabular-nums; font-size: var(--type-micro-size); /* small: image chip (the score after the name) */ }
 `;
 
 /** Removes `src` on unmount so detached `<img>` elements cancel in-flight fetches (stress s1-datasets-2). */

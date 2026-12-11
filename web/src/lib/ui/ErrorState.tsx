@@ -4,6 +4,7 @@ import RotateCw from '$icons/rotate-cw';
 import Settings from '$icons/settings';
 import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, onMount, signal } from 'fw';
+import { NOT_FOLO, SIGN_IN, TOKEN_WALL } from '$lib/api/handshake';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { sentence } from '$lib/format';
@@ -84,6 +85,12 @@ export default function ErrorState(props: ErrorStateProps) {
     if (offline.get()) return props.featured ? 'Check the server address or start a local server in your terminal.' : 'Start `folo serve`, or check the server URL.';
     if (gone.get()) return undefined;
     if (props.hint) return props.hint;
+    if (connectRefused.get()) {
+      if (raw.get() === NOT_FOLO) return 'Check the server address in Connection settings and test it again.';
+      if (raw.get() === SIGN_IN) return 'Sign in with your server provider, then retry. You can also switch servers in Connection settings.';
+      if (raw.get() === TOKEN_WALL) return 'Choose a FOLO server that allows access from Studio.';
+      return 'Ask the server owner for access or choose another server in Connection settings.';
+    }
     const h = props.error instanceof ApiError ? userHint(props.error) : null;
     return h ? sentence(h) : undefined;
   });
@@ -91,6 +98,9 @@ export default function ErrorState(props: ErrorStateProps) {
   const request = computed(() => (props.error instanceof ApiError ? props.error.request : undefined));
   const detail = computed(() => (oom.get() ? oomDetail(raw.get()) : null));
   const hiddenHint = computed(() => { const s = serverHint.get(); return !offline.get() && !gone.get() && s && (props.hint || forAgents(s)) ? s.replaceAll('`', '') : null; });
+  const settingsLink = () => (
+    <Button size={props.featured ? 'lg' : 'sm'} variant={props.featured ? (connectRefused.get() ? 'primary' : 'secondary') : 'ghost'} icon={Settings} href={href('/settings?section=connection')}>Connection settings</Button>
+  );
   const retry = computed(() => (gone.get() ? undefined : props.retry));
 
   let root!: HTMLElement;
@@ -122,8 +132,9 @@ export default function ErrorState(props: ErrorStateProps) {
           <div class="acts cta-stack">
             {props.actions}
             {list.get() ? <Button size="sm" href={href(list.get()!.path)}>{list.get()!.label}</Button> : null}
-            {retry.get() ? <Button size={props.featured ? 'lg' : 'sm'} variant={props.featured ? 'primary' : 'secondary'} icon={RotateCw} onclick={retry.get()}>Retry</Button> : null}
-            {offline.get() || connectRefused.get() ? <Button size={props.featured ? 'lg' : 'sm'} variant={props.featured ? 'secondary' : 'ghost'} icon={Settings} href={href('/settings')}>Connection settings</Button> : null}
+            {connectRefused.get() ? settingsLink() : null}
+            {retry.get() ? <Button size={props.featured ? 'lg' : 'sm'} variant={props.featured && !connectRefused.get() ? 'primary' : 'secondary'} icon={RotateCw} onclick={retry.get()}>Retry</Button> : null}
+            {offline.get() ? settingsLink() : null}
           </div>
         ) : null}
       </div>

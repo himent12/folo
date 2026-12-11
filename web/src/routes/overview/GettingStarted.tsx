@@ -131,6 +131,6 @@ css`
   @container (max-width: 480px) {
     .layout { padding: var(--space-4); }
     h2 { font-size: var(--type-xl-size); line-height: var(--type-xl-line); }
-    .ob-actions :global(.btn) { flex: 1; }
+    .ob-actions :global(.btn) { flex: 1; --h: 44px; }
   }
 `;

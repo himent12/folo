@@ -100,7 +100,7 @@ describe('first handshake and early token check', () => {
     for (const answer of [() => jsonRes({}), notFolo, () => new Response('<!doctype html><title>404 Not Found</title>', { status: 404, headers: { 'content-type': 'text/html' } })]) {
       const c = await connectTo([answer]);
       const url = hub.serverUrl;
-      expect(c.said()).toEqual({ mode: 'connecting', label: 'Not connected', footer: `${url}: ${NOT_FOLO} Retrying…`, notice: `${NOT_FOLO} Retrying…`, short: 'Not connected', settings: `Not connected | ${url}: ${NOT_FOLO} Retrying…` });
+      expect(c.said()).toEqual({ mode: 'connecting', label: 'Not connected', footer: `${url}: ${NOT_FOLO} Retrying…`, notice: `${NOT_FOLO} Retrying…`, short: 'Wrong URL', settings: `Not connected | ${url}: ${NOT_FOLO} Retrying…` });
       expect([hub.offline, hub.reason, c.checks()]).toEqual([true, null, 1]);
       await tick(PROBE_DELAYS[0]!);
       expect([hub.mode, hub.refused, c.checks()]).toEqual(['connecting', NOT_FOLO, 2]);
@@ -109,13 +109,13 @@ describe('first handshake and early token check', () => {
 
     const c401 = await connectTo([status(401, '')]);
     const s401 = c401.said();
-    expect([s401.mode, s401.label, s401.notice, s401.short]).toEqual(['connecting', 'Not connected', 'This server asks for sign-in (401). Retrying…', 'Not connected']);
+    expect([s401.mode, s401.label, s401.notice, s401.short]).toEqual(['connecting', 'Not connected', 'This server asks for sign-in (401). Retrying…', 'Sign-in']);
     expect(s401.settings).toContain('This server asks for sign-in (401).');
     c401.unmount();
 
     const cWall = await connectTo([okHealth], [unauthorizedRes, opens]);
     const url = hub.serverUrl;
-    expect(cWall.said()).toEqual({ mode: 'connecting', label: 'Not connected', footer: `${url}: ${TOKEN_WALL} Retrying…`, notice: `${TOKEN_WALL} Retrying…`, short: 'Not connected', settings: `Not connected | ${url}: ${TOKEN_WALL} Retrying…` });
+    expect(cWall.said()).toEqual({ mode: 'connecting', label: 'Not connected', footer: `${url}: ${TOKEN_WALL} Retrying…`, notice: `${TOKEN_WALL} Retrying…`, short: 'Blocked', settings: `Not connected | ${url}: ${TOKEN_WALL} Retrying…` });
     expect(hub.offline).toBe(true);
     await tick(PROBE_DELAYS[0]!);
     expect([cWall.said().mode, cWall.said().label, hub.refused, hub.offline]).toEqual(['live', 'Connected', null, false]);

@@ -3,6 +3,7 @@ import TriangleAlert from '$icons/triangle-alert';
 import WifiOff from '$icons/wifi-off';
 import { computed, css, effect, onCleanup, signal } from 'fw';
 import { hub } from '$lib/api/index';
+import { NOT_FOLO, SIGN_IN } from '$lib/api/handshake';
 import { href, router } from '$lib/router';
 
 export default function OfflineNotice() {
@@ -13,6 +14,13 @@ export default function OfflineNotice() {
   const demoReload = computed(() => demoErr.get() || demoSlow.get());
   const visible = computed(() => hub.offline || demoReload.get() || retrying.get());
   const refused = computed(() => hub.refused ?? (retrying.get() ? lastRefused.get() : null));
+
+  const compact = computed(() => {
+    const reason = refused.get();
+    if (reason === NOT_FOLO) return 'Wrong URL';
+    if (reason === SIGN_IN) return 'Sign-in';
+    return reason ? 'Blocked' : 'Offline';
+  });
 
   let slotEl: HTMLDivElement | undefined, retryBtn: HTMLButtonElement | undefined, reloadBtn: HTMLButtonElement | undefined;
   let reloadFocused = false, alive = true;
@@ -45,14 +53,18 @@ export default function OfflineNotice() {
 
   return (
     <div class="slot" ref={(el) => (slotEl = el)}>
-      <div class="notice" class:idle={!visible.get()} class:bad={demoErr.get()}>
+      <div class="notice" class:idle={!visible.get()} class:bad={demoErr.get()} class:refusal={!!refused.get() && !demoReload.get()}>
         <span class="msg" role="status">
           {visible.get() ? (
             demoErr.get()
               ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data failed to load.</span><span class="short">Demo failed</span></>
               : demoSlow.get()
                 ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data is taking a while to load.</span><span class="short">Loading demo…</span></>
-                : <><WifiOff size={14} strokeWidth={2} aria-hidden="true" /><span class="long">{refused.get() ? `${refused.get()} Retrying…` : "Can't reach folo serve. Retrying…"}</span><span class="short">{refused.get() ? 'Not connected' : 'Offline'}</span></>
+                : <><WifiOff size={14} strokeWidth={2} aria-hidden="true" /><span class="long">{refused.get() ? `${refused.get()} Retrying…` : "Can't reach folo serve. Retrying…"}</span>
+                    {refused.get() && !onSettings.get()
+                      ? <a class="short" href={href('/settings?section=connection')} aria-label={`${compact.get()} · Connection settings`}>{compact.get()}</a>
+                      : <span class="short">{compact.get()}</span>}
+                  </>
           ) : null}
         </span>
         {visible.get() ? (
@@ -99,6 +111,9 @@ css`
     .notice:not(.idle) { gap: var(--space-1-5); padding: 0 var(--space-1-5) 0 var(--space-2); }
     .msg { gap: var(--space-1-5); }
     .actions { padding-left: var(--space-1-5); }
+    .refusal .actions { display: none; }
+    .notice.refusal { padding-right: var(--space-3); }
+    .refusal a.short { display: inline-flex; align-items: center; min-height: 44px; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
     .settings-link, .long { display: none; }
     .short { display: inline; }
   }

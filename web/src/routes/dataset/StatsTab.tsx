@@ -364,8 +364,8 @@ export default function StatsTab(props: StatsTabProps) {
       <div class="report-bar" data-dataset-report-bar>
         <span class="report-title">Health &amp; class-balance report</span>
         <div class="report-actions">
-          <Button size="sm" variant="ghost" icon={Download} data-dataset-report-export="csv" aria-label="Export dataset health report CSV" onclick={() => exportDatasetReportCsv(props.dataset, props.stats, props.counts)}>Export CSV</Button>
-          <Button size="sm" variant="ghost" icon={FileJson} data-dataset-report-export="json" aria-label="Export dataset health report JSON" onclick={() => exportDatasetReportJson(props.dataset, props.stats, props.counts)}>Export JSON</Button>
+          <Button size="sm" variant="ghost" icon={Download} data-dataset-report-export="csv" aria-label="Export CSV dataset health report" onclick={() => exportDatasetReportCsv(props.dataset, props.stats, props.counts)}>Export CSV</Button>
+          <Button size="sm" variant="ghost" icon={FileJson} data-dataset-report-export="json" aria-label="Export JSON dataset health report" onclick={() => exportDatasetReportJson(props.dataset, props.stats, props.counts)}>Export JSON</Button>
           <Button size="sm" variant="ghost" aria-expanded={curateOpen.get()} data-stats-curate-toggle onclick={() => curateOpen.set(!curateOpen.peek())}>CLI</Button>
         </div>
         {curateOpen.get() ? <DatasetCurateCli dataset={props.dataset} stats={props.stats} activeClass={props.activeClass} activeSplit={props.activeSplit} /> : null}
@@ -479,12 +479,12 @@ export default function StatsTab(props: StatsTabProps) {
                   <button
                     type="button" class:active={active()} class:absent={b().count === 0} aria-current={active() ? 'true' : undefined}
                     onclick={() => props.onclass(b().cls)}
-                    aria-label={`${b().name}: ${count(b().count, 'box')}, ${share(b().count).toFixed(1)}%. ${active() ? 'Active filter; show images' : 'Show images'}`}
+                    aria-label={`${b().name} ${num(b().count)} ${share(b().count).toFixed(1)}% of all boxes. ${active() ? 'Active filter. Show images' : 'Show images'}`}
                   >
                     <span class="sw" style={swatchStyle(b().cls, b().count === 0)}></span>
-                    <span class="cname truncate">{b().name}</span>
+                    <span class="cname truncate">{b().name}</span>{' '}
                     <span class="track"><span class="fill sw" style:width={`${(b().count / maxCount.get()) * 100}%`} style:background={classInk(b().cls)}></span></span>
-                    <span class="count num">{num(b().count)}</span>
+                    <span class="count num">{num(b().count)}</span>{' '}
                     <span class="pct num">{share(b().count).toFixed(1)}<small>%</small></span>
                     <span class="go" aria-hidden="true"><ArrowRight size={12} /></span>
                   </button>

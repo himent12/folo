@@ -207,7 +207,11 @@ export default function ImagePanel(props: ImagePanelProps) {
     <div class="viewer" class:loaded={hasStageContent()} ondragover={props.ondragover} ondragleave={props.ondragleave} ondrop={props.ondrop}>
       <Panel pad="none">
         <div class="vbar">
-          <span class="seg"><Segmented label="Image source" size="sm" iconOnly={props.phone || !!props.source} bind:value={seg} onchange={props.onSeg} options={SOURCES} /></span>
+          {props.phone && props.source ? (
+            <span class="source-picker"><Select<Seg> label="Image source" size="sm" bind:value={seg} onchange={props.onSeg} options={SOURCES} /></span>
+          ) : (
+            <span class="seg"><Segmented label="Image source" size="sm" iconOnly={props.phone || !!props.source} bind:value={seg} onchange={props.onSeg} options={SOURCES} /></span>
+          )}
           {props.runOnNote && !hasStageContent() ? <span class="vbar-note" aria-hidden="true">{props.runOnNote}</span> : null}
           {props.source ? (
             <>
@@ -232,7 +236,7 @@ export default function ImagePanel(props: ImagePanelProps) {
                   ) : props.notice === 'error' ? <span class="fi truncate" title={whereOn()}>{whereOn()}</span> : <span class="fi">{waitingText()}</span>}
                 </span>
               ) : null}
-              <Button size="sm" variant="ghost" class="replace" aria-label="Replace image" icon={props.source.kind === 'dataset' ? Images : Upload} onclick={() => (props.source?.kind === 'dataset' ? pickerOpen.set(true) : props.browse())}>Replace</Button>
+              <Button size="sm" variant="ghost" class="replace" aria-label="Replace image" icon={props.phone ? undefined : props.source.kind === 'dataset' ? Images : Upload} onclick={() => (props.source?.kind === 'dataset' ? pickerOpen.set(true) : props.browse())}>Replace</Button>
               <Button size="sm" variant="ghost" class="clear" icon={X} aria-label="Clear image" onclick={props.clear} />
             </>
           ) : props.mediaActive ? (
@@ -504,11 +508,13 @@ css`
     .viewer.loaded .vbar, .viewer.loaded .vfoot, .viewer.loaded .notice, .viewer.loaded .pick-line, .viewer.loaded .qconf { padding-left: var(--space-4); padding-right: var(--space-4); }
     .viewer.loaded .vbar { padding-right: var(--space-2); gap: var(--space-2); }
     .viewer.loaded .vfoot { height: auto; min-height: 40px; flex-wrap: wrap; row-gap: var(--space-1); padding-top: var(--space-1); padding-bottom: var(--space-1); padding-right: var(--space-2); }
-    .vfoot .grow, .vbar .src-dims, .vbar-gap, .vbar :global(.replace .label), .vfoot .wide { display: none; }
+    .vfoot .grow, .vbar .src-dims, .vbar-gap, .vfoot .wide { display: none; }
     .vfoot .more-btn { margin-left: auto; }
     .more-btn { display: inline-flex; }
     .vbar .src-name { display: block; flex: 1; }
-    .vbar :global(.replace) { width: var(--control-sm); padding: 0; }
+    .source-picker { flex: none; width: 100px; }
+    .vbar :global(.replace) { --h: 44px; padding-inline: var(--space-1); }
+    .vbar:has(.source-picker) { gap: var(--space-1); }
     .tap { display: inline; color: var(--text-tertiary); }
     .pick-line { display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 var(--space-3); border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); color: var(--text-secondary); white-space: nowrap; overflow: hidden; }
     .pick-line.empty { min-height: 0; border-top: 0; }

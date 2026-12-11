@@ -20,6 +20,7 @@ import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Panel from '$lib/ui/Panel';
+import Menu from '$lib/ui/Menu';
 import { tooltip } from '$lib/ui/tooltip';
 
 import FirstStepAction from './firstStep';
@@ -348,10 +349,15 @@ export default function Playground() {
         actions={() => (
           <>
             {ranked.get().length > 0 ? <Button icon={GitCompareArrows} variant={cmp.compare.get() ? 'primary' : 'secondary'} aria-pressed={cmp.compare.get()} onclick={() => cmp.toggleCompare()}>Compare A/B</Button> : null}
-            {canExport.get() ? (
+            {canExport.get() && phone.current ? (
+              <Menu icon={Download} text="Export" label="Export results" variant="secondary" disabled={exportingPng.get()} items={[
+                { label: 'Annotated PNG', icon: Download, onclick: () => void onExportPng() },
+                { label: 'Detections JSON', icon: FileJson, onclick: onExportJson },
+              ]} />
+            ) : canExport.get() ? (
               <>
-                <span use:tooltip={'Export annotated PNG'}><Button icon={Download} disabled={exportingPng.get()} aria-label="Export annotated PNG" onclick={() => void onExportPng()}>{narrow.current ? 'PNG' : 'Export PNG'}</Button></span>
-                <span use:tooltip={'Export detections JSON'}><Button icon={FileJson} aria-label="Export detections JSON" onclick={onExportJson}>{narrow.current ? 'JSON' : 'Export JSON'}</Button></span>
+                <span use:tooltip={'Export annotated PNG'}><Button icon={Download} disabled={exportingPng.get()} aria-label="Export annotated PNG" onclick={() => void onExportPng()}>{narrow.current ? 'PNG' : 'Annotated PNG'}</Button></span>
+                <span use:tooltip={'Export detections JSON'}><Button icon={FileJson} aria-label="Export detections JSON" onclick={onExportJson}>{narrow.current ? 'JSON' : 'Detections JSON'}</Button></span>
               </>
             ) : null}
             {ranked.get().length > 0 && !phone.current ? <Button icon={ImagePlus} onclick={() => fileInput.click()}>Open image</Button> : null}

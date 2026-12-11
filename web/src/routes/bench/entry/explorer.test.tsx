@@ -76,7 +76,7 @@ describe('bench/entry errorExport & ImagesSection explorer', () => {
 
     env.mount(() => <ImagesSection bench={bench} entry={entry} accuracy={acc} />);
     await waitUntil(() => env.target.querySelectorAll('#images .tile:not(.sk)').length === 3, 'all 3 tiles loaded');
-    const tileFiles = () => [...env.target.querySelectorAll('#images .tile:not(.sk)')].map((t) => t.getAttribute('aria-label')!.split(':')[0]);
+    const tileFiles = () => [...env.target.querySelectorAll('#images .tile:not(.sk)')].map((t) => t.querySelector('.image-description')!.textContent!.split(':')[0]);
     expect(tileFiles()).toEqual(['mismatch_fp.jpg', 'missed_only.jpg', 'clean.jpg']);
 
     const filterGroup = env.target.querySelector('[role="radiogroup"][aria-label="Filter images by error"]')!;

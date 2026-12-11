@@ -1,5 +1,6 @@
 // Settings (`#/settings`): connection, cloud, appearance, units, shortcuts, system capabilities, throughput, diagnostics, and about.
 import ChevronRight from '$icons/chevron-right';
+import Select from '$lib/ui/Select';
 import CircleCheck from '$icons/circle-check';
 import CircleMinus from '$icons/circle-minus';
 import CircleSlash from '$icons/circle-slash';
@@ -83,7 +84,7 @@ export default function Settings() {
     const update = () => {
       raf = 0;
       if (chosen) return void current.set(chosen);
-      const jump = jumpEl.peek(), bounds = jump?.getBoundingClientRect();
+      const bounds = jumpEl.peek()?.parentElement?.getBoundingClientRect();
       const strip = bounds ? (rail.current ? bounds.top : bounds.bottom) : 48;
       const tops = sections.peek().flatMap((x) => { const el = document.getElementById(x.id); return el ? [{ id: x.id, top: el.getBoundingClientRect().top }] : []; });
       current.set(sectionAt(tops, strip + 24) ?? 'connection');
@@ -189,7 +190,15 @@ export default function Settings() {
             )}
           </For>
         </nav>
-        <span class="jump-more" aria-hidden="true"><ChevronRight size={16} strokeWidth={1.75} /></span>
+        <button class="jump-more" type="button" aria-label="Show more sections" onclick={() => {
+          const nav = jumpEl.peek();
+          if (nav) nav.scrollBy({ left: nav.clientWidth / 2 });
+        }}><ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" /></button>
+        <div class="jump-picker">
+          <label for="settings-section">Section</label>
+          <Select id="settings-section" value={current.get()} options={sections.get().map((s) => ({ label: s.label, value: s.id }))}
+            onchange={(id) => jumpTo(id, true)} />
+        </div>
       </div>
 
       <div class="col settings-col">
@@ -274,7 +283,7 @@ css`
   @media (hover: none) and (pointer: coarse) { .col :global(.has-keys) { display: none; } }
   .about dt { color: var(--text-secondary); }
   .about dd { text-align: right; color: var(--text-primary); }
-  .jump-more { display: none; }
+  .jump-more, .jump-picker { display: none; }
   @media (min-width: 1280px) {
     :global(.page:has(.settings-col)) { display: grid; grid-template-columns: 184px minmax(0, 1fr); column-gap: var(--space-8); max-width: calc(1096px + 2 * var(--space-6)); }
     :global(.page:has(.settings-col) > header) { grid-column: 1 / -1; }
@@ -292,7 +301,8 @@ css`
     .jump:global([data-fade='end']) { mask-image: linear-gradient(to right, #000 calc(100% - 80px), transparent calc(100% - 32px)); }
     .jump:global([data-fade='start']) { mask-image: linear-gradient(to left, #000 calc(100% - 48px), transparent); }
     .jump:global([data-fade='both']) { mask-image: linear-gradient(to right, transparent, #000 48px, #000 calc(100% - 80px), transparent calc(100% - 32px)); }
-    .jump-more { position: absolute; top: 0; right: var(--space-2); bottom: 0; display: none; align-items: center; color: var(--text-tertiary); pointer-events: none; }
+    .jump-more { position: absolute; top: 0; right: 0; bottom: 0; width: 44px; align-items: center; justify-content: center; color: var(--text-secondary); }
+    .jump-more:hover { color: var(--text-primary); }
     .jump:global([data-fade='end']) + .jump-more, .jump:global([data-fade='both']) + .jump-more { display: flex; }
     .jump a { position: relative; flex-shrink: 0; display: flex; align-items: center; height: 100%; color: var(--text-secondary); font-weight: var(--weight-medium); white-space: nowrap; transition: color var(--dur-fast) var(--ease-standard); }
     .jump a::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent-line); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
@@ -301,6 +311,13 @@ css`
     @media (hover: hover) { .jump a:hover { color: var(--text-primary); } }
     .col :global(section.panel) { scroll-margin-top: calc(44px + var(--space-1)); }
   }
-  @media (max-width: 767px) { .jump-bar { margin: 0 calc(-1 * var(--space-4)); } .jump { padding: 0 var(--space-4); } }
   @media (max-width: 1279px) and (pointer: coarse) { .jump { height: 52px; } .col :global(section.panel) { scroll-margin-top: calc(52px + var(--space-1)); } }
+  @media (max-width: 767px) {
+    .jump-bar { margin: 0 calc(-1 * var(--space-4)); }
+    .jump, .jump-bar .jump + .jump-more { display: none; }
+    .jump-picker { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-3); padding: var(--space-1) var(--space-4); }
+    .jump-picker label { font-weight: var(--weight-medium); color: var(--text-secondary); }
+    .jump-picker :global(select) { height: 44px; }
+    .col :global(section.panel) { scroll-margin-top: calc(52px + var(--space-1)); }
+  }
 `;

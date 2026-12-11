@@ -29,16 +29,16 @@ export default function Sidebar(props: SidebarProps) {
 
   const item = (n: () => NavItem) => {
     const active = () => current.get() === n().id, runs = () => n().id === 'runs';
-    const named = () => (runs() && badge.get() > 0 ? `${n().label}, ${runsBadgeText()}` : n().label);
+    const named = () => (runs() && badge.get() > 0 ? `${n().label}${collapsed.get() ? '' : ` ${badge.get()}`}, ${runsBadgeText()}` : n().label);
     return (
       <li class:group-start={n().id === 'benchmarks'}>
-        <a href={href(n().path)} class="item" class:active={active()} aria-current={active() ? 'page' : undefined} aria-label={collapsed.get() || (runs() && badge.get() > 0) ? named() : undefined} use:tooltip={collapsed.get() ? { text: named(), keys: keyPrefs.singleKeys ? n().keys : undefined, side: 'right' } : null}>
+        <a href={href(n().path)} class="item" class:active={active()} aria-current={router.route.name === n().id ? 'page' : undefined} aria-label={collapsed.get() || (runs() && badge.get() > 0) ? named() : undefined} use:tooltip={collapsed.get() ? { text: named(), keys: keyPrefs.singleKeys ? n().keys : undefined, side: 'right' } : null}>
           <span class="icon">
             <Dynamic component={n().icon} size={18} strokeWidth={1.75} aria-hidden="true" />
             {runs() && collapsed.get() && activeRuns().live ? <span class="live-dot" aria-hidden="true"></span> : null}
           </span>
-          <span class="label">{n().label}</span>
-          {keyPrefs.singleKeys ? <span class="keys"><Kbd keys={n().keys} subtle /></span> : null}
+          <span class="label">{n().label}</span>{' '}
+          {keyPrefs.singleKeys ? <span class="keys" aria-hidden="true"><Kbd keys={n().keys} subtle /></span> : null}
           {runs() && badge.get() > 0 ? <span class="badge num" class:held={activeRuns().held} aria-hidden="true">{badge.get()}</span> : null}
         </a>
       </li>

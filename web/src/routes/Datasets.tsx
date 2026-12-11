@@ -368,7 +368,7 @@ export default function Datasets() {
                           {d().problem ? (
                             <span class="m-side"><Badge tone="warning">{PROBLEM_LABEL[d().problem!]}</Badge></span>
                           ) : d().stats ? (
-                            <span class="m-side"><span class="m-strip"><ClassStrip counts={d().stats!.class_counts} classes={d().classes} height={4} named /></span></span>
+                            <span class="m-side"><span class="m-strip"><ClassStrip dataset={d().name} counts={d().stats!.class_counts} classes={d().classes} height={4} named /></span></span>
                           ) : d().pending ? (
                             <span class="m-side"><Skeleton w="104px" h="4px" /></span>
                           ) : null}

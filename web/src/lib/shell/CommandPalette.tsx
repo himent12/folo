@@ -219,7 +219,7 @@ export default function CommandPalette(props: CommandPaletteProps) {
           <input ref={input} bind:value={query} onkeydown={onkeydown} placeholder="Search runs, datasets, models, or type a command…" role="combobox" aria-label="Search commands, runs, datasets and models" aria-expanded="true" aria-controls="palette-list" aria-activedescendant={activeId()} aria-autocomplete="list" spellcheck="false" autocomplete="off" />
           {query.get() ? <button class="clear" type="button" aria-label="Clear search" onclick={() => { query.set(''); input.peek()?.focus(); }}><X size={14} aria-hidden="true" /></button> : null}
           {!touchOnly ? <span class="esc"><Kbd keys="Escape" subtle /></span> : null}
-          <button class="close" type="button" aria-label="Close" onclick={closePalette}><X size={18} /></button>
+          <button class="close" type="button" aria-label="Close" onclick={closePalette}>Close</button>
         </div>
         <ul id="palette-list" class="scroll-shade" role="listbox" ref={list} aria-label="Results">
           <For each={grouped.get()} key={(g) => g.group} fallback={
@@ -296,7 +296,7 @@ css`
   }
   @media (max-width: 767px) {
     .esc, footer, .hint.describes { display: none; }
-    .close { display: grid; place-items: center; width: 44px; height: 44px; margin-right: calc(-1 * var(--space-3)); border-radius: var(--radius-md); color: var(--text-secondary); }
+    .close { display: grid; place-items: center; flex-shrink: 0; min-width: 44px; height: 44px; margin-right: calc(-1 * var(--space-2)); border-radius: var(--radius-md); font-size: var(--type-base-size); color: var(--text-primary); font-weight: var(--weight-medium); }
     .palette { margin-top: var(--space-3); }
     .main { flex-direction: column; align-items: stretch; }
     .hint { margin-left: 0; text-align: left; }

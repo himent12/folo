@@ -5,12 +5,12 @@ import Check from '$icons/check';
 import Play from '$icons/play';
 import RotateCcw from '$icons/rotate-ccw';
 import Sparkles from '$icons/sparkles';
-import { computed, css, effect, For, Index, onCleanup, signal } from 'fw';
+import SlidersHorizontal from '$icons/sliders-horizontal';
+import { computed, css, effect, For, Index, signal } from 'fw';
 import type { WorldCheckpointKind, WorldDataset, WorldEnvInfo, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
 import Sparkline from '$lib/charts/Sparkline';
 import { ms, num } from '$lib/format';
 import { PHASE_TEXT } from '$lib/inference/browser';
-import { isTyping } from '$lib/keys';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -45,8 +45,6 @@ export interface PlaygroundTabProps {
   onSelectRunCheckpoint?: (checkpoint: WorldCheckpointKind) => void;
   onGoModels?: () => void;
 }
-
-const INTERACTIVE_SELECTOR = 'button, a, [role="button"], [role="tab"], [role="radio"], [role="checkbox"], [role="switch"], summary';
 
 const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
   { value: 'euler', label: 'Euler' },
@@ -109,24 +107,36 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     try { await st.step(index); } finally { pressing.set(null); }
   }
 
-  // Live keyboard controls for discrete action spaces (disabled while typing, on interactive controls, or while busy/rollout runs)
-  effect(() => {
-    if (!st.keyboardActive.get()) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTyping(e)) return;
-      if (document.querySelector('dialog[open]')) return;
-      const target = e.target instanceof Element ? e.target : null;
-      if ((e.key === ' ' || e.key === 'Spacebar' || e.key === 'Enter') && target?.closest(INTERACTIVE_SELECTOR)) return;
-      const space = st.actionSpace.peek();
-      if (!space || space.kind !== 'discrete') return;
-      const idx = keyToDiscreteAction(e.key, space.names);
-      if (idx === null) return;
+  // Keep action keys local to the focusable frame. Page scrolling, shortcuts and
+  // the native controls in the settings rail retain their normal key behaviour.
+  let frame: HTMLDivElement | undefined;
+  const frameFocused = signal(false);
+  const keyboardEnabled = computed(() => st.keyboardActive.get() && st.actionSpace.get()?.kind === 'discrete');
+  function frameKey(e: KeyboardEvent) {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    if (!keyboardEnabled.peek() || document.activeElement !== frame || e.target !== frame) return;
+    if (e.key === 'Escape') {
       e.preventDefault();
-      void stepDiscrete(idx);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    onCleanup(() => window.removeEventListener('keydown', onKeyDown));
-  });
+      frame?.blur();
+      return;
+    }
+    const space = st.actionSpace.peek();
+    if (space?.kind !== 'discrete') return;
+    const idx = keyToDiscreteAction(e.key, space.names);
+    if (idx === null) return;
+    e.preventDefault();
+    void stepDiscrete(idx);
+  }
+  function showSettings() {
+    const heading = document.getElementById('world-session-title');
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+    document.getElementById('world-session')?.scrollIntoView({ block: 'start' });
+  }
+  const targetName = computed(() => st.runTarget.get()
+    ? (st.activeRun.get()?.name ?? st.runTarget.get()!.runId)
+    : st.model.get()?.name);
 
   const locked = computed(() => st.busy.get() || st.cfRunning.get());
   const canReset = computed(() => !locked.get() && (st.initMode.get() !== 'dataset' || st.canSeedDataset.get()));
@@ -199,8 +209,18 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                 {st.error.get() ? <ErrorState compact error={st.error.get()} title="World session failed" retry={() => void st.startSession()} /> : null}
                 {phaseNote.get() ? <p class="phase-note">{phaseNote.get()}</p> : null}
 
+                <button type="button" class="settings-jump" aria-controls="world-session" onclick={showSettings}>
+                  <span class="current-model">{targetName.get()}</span>
+                  <SlidersHorizontal aria-hidden="true" size={16} />
+                  Session settings
+                </button>
                 <div class="stage">
-                  <div class="canvas-well" class:split={hasRealSplit.get()}>
+                  <div
+                    class="canvas-well" class:split={hasRealSplit.get()} role="group"
+                    aria-label="Simulation frame" aria-describedby={keyboardEnabled.get() ? 'world-key-hint' : undefined}
+                    tabindex={keyboardEnabled.get() ? 0 : undefined} ref={(el) => (frame = el)}
+                    onfocus={() => frameFocused.set(true)} onblur={() => frameFocused.set(false)} onkeydown={frameKey}
+                  >
                     {hasRealSplit.get() ? (
                       <>
                         <figure class="frame-box">
@@ -250,7 +270,15 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                           </For>
                         </div>
                         <div class="kbd-toggle">
-                          <Switch label="Keyboard controls" checked={st.keyboardActive.get()} onchange={(v) => st.keyboardActive.set(v)} />
+                          <Switch label="Keyboard controls" checked={st.keyboardActive.get()} onchange={(enabled) => {
+                            st.keyboardActive.set(enabled);
+                            if (enabled) queueMicrotask(() => frame?.focus());
+                          }} />
+                          {keyboardEnabled.get() ? (
+                            <span id="world-key-hint" class:active={frameFocused.get()}>
+                              {frameFocused.get() ? 'Keys active · Esc to release' : 'Focus the frame to use keys'}
+                            </span>
+                          ) : null}
                         </div>
                       </>
                     ) : st.actionSpace.get()?.kind === 'continuous' ? (
@@ -297,7 +325,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
               </div>
             </Panel>
 
-            <Panel title="Session settings">
+            <Panel title="Session settings" id="world-session">
               <div class="rail-stack">
                 {st.runTarget.get() ? (
                   <div class="run-ckpt-banner" data-playground-run-target>
@@ -511,9 +539,12 @@ css`
   .world-pg, .rail-stack, .sampler, .cf-body { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
   .world-pg { gap: var(--space-4); overflow-wrap: anywhere; }
   .pg-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(308px, 1fr); gap: var(--space-4); }
+  .settings-jump { display: none; }
   .stage-content { flex: 1; display: flex; flex-direction: column; container-type: inline-size; }
   .stage { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(232px, 36%, 300px); }
   .canvas-well { display: grid; place-items: center; padding: var(--space-4); background: var(--bg-inset); }
+  .canvas-well[tabindex] { cursor: pointer; }
+  .canvas-well:focus { outline: 2px solid var(--accent-line); outline-offset: -2px; }
   .canvas-well.split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
   .frame-box { display: grid; justify-items: center; gap: var(--space-2); width: 100%; min-width: 0; }
   .pixel-canvas { width: 100%; max-height: 420px; object-fit: contain; image-rendering: pixelated; }
@@ -543,6 +574,8 @@ css`
   .act-btn[data-slot="center"] .act-name { order: -1; }
   .act-btn:disabled { color: var(--text-disabled); }
   .act-btn:active, .act-btn.pressed { background: var(--accent-muted); border-color: var(--accent-line); box-shadow: none; }
+  #world-key-hint { display: block; font-size: var(--type-sm-size); color: var(--text-tertiary); margin-top: var(--space-1); }
+  #world-key-hint.active { color: var(--accent-text); }
   .kbd-toggle { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
   .cont-controls { display: grid; gap: var(--space-4); }
   .telemetry { --kpi-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line-subtle); border-radius: 0 0 var(--radius-lg) var(--radius-lg); overflow: hidden; }
@@ -574,7 +607,12 @@ css`
     .cont-controls :global(.btn), .cf-head-acts :global(.btn), .cf-chip, .kbd-toggle :global(.switch) { min-height: 44px; }
     .rail-stack :global(.seg button) { padding-inline: var(--space-2); }
   }
-  @media (max-width: 1023px) { .pg-grid { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 1023px) {
+    .pg-grid { grid-template-columns: minmax(0, 1fr); }
+    .settings-jump { display: flex; align-items: center; min-height: 44px; padding: var(--space-2) var(--space-3); gap: var(--space-2); border-bottom: 1px solid var(--line-subtle); color: var(--text-primary); font-weight: var(--weight-medium); }
+    .settings-jump:hover { background: var(--bg-hover); }
+    .current-model { flex: 1; min-width: 0; text-align: left; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  }
   @media (min-width: 768px) and (max-width: 1023px) {
     .rail-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: var(--space-4); }
     .run-ckpt-banner, .sampler { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }

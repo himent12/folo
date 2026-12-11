@@ -181,16 +181,16 @@ export function DetailsList(props: DetailsListProps) {
 
   return (
     <>
-      <dl class="details" id="model-details">
-        <div class="col">
+      <div class="details" id="model-details">
+        <dl class="col">
           <div class="kv"><dt>Architecture</dt><dd><Ident value={m().arch} /></dd></div>
           <div class="kv"><dt>Input size</dt><dd class="num">{m().imgsz} × {m().imgsz} px</dd></div>
           <div class="kv"><dt>Parameters</dt><dd class="num">{compact(m().params)} <span class="faint">({m().params.toLocaleString('en-US')})</span></dd></div>
           <div class="kv"><dt>Compute</dt><dd class="num">{num(m().flops_g, 1)} GFLOPs</dd></div>
           <div class="kv"><dt>Head</dt><dd>{HEAD_LABEL[props.head]}</dd></div>
           {m().trained_with ? <div class="kv"><dt>Trained in</dt><dd>{m().trained_with!.amp ? PRECISION_LABEL.amp : PRECISION_LABEL.f32}</dd></div> : null}
-        </div>
-        <div class="col">
+        </dl>
+        <dl class="col">
           {m().trained_with ? <div class="kv" id="model-trained-for"><dt>Trained for</dt><dd class="num">{trainedFor(m(), props.run, done())}</dd></div> : null}
           {epochLabel() ? <div class="kv"><dt>Weights from</dt><dd class="num">{epochLabel()}</dd></div> : null}
           {props.stored ? <div class="kv"><dt>Stored as</dt><dd>{props.stored}</dd></div> : null}
@@ -234,8 +234,8 @@ export function DetailsList(props: DetailsListProps) {
               ) : <span class="muted">Imported .folo file</span>}
             </dd>
           </div>
-        </div>
-        <div class="col">
+        </dl>
+        <dl class="col">
           <div class="kv">
             <dt>Evaluated on</dt>
             <dd class="evald">
@@ -266,8 +266,8 @@ export function DetailsList(props: DetailsListProps) {
               ) : <span class="faint">Not measured for <Ident value={m().arch} /> yet</span>}
             </dd>
           </div>
-        </div>
-      </dl>
+        </dl>
+      </div>
       {provErrorParts.get().length ? (
         <div class="prov-err" role="status" data-provenance-error>
           <span>Could not load {provErrorParts.get().join(', ')}.</span>{' '}

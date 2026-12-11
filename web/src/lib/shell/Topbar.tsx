@@ -8,6 +8,7 @@ import Search from '$icons/search';
 import Settings from '$icons/settings';
 import Sun from '$icons/sun';
 import { computed, css, defaults, Index } from 'fw';
+import { formatKeys } from '$lib/keys';
 import { prefs } from '$lib/prefs';
 import { href } from '$lib/router';
 import Button from '$lib/ui/Button';
@@ -77,10 +78,10 @@ export default function Topbar(props: { onsearch: () => void }) {
       </ol>
       <OfflineNotice />
       <div class="actions">
-        <button class="search" onclick={() => props.onsearch()} aria-label="Search and commands" aria-keyshortcuts="Control+K Meta+K">
+        <button class="search" onclick={() => props.onsearch()} aria-label={`Search and commands ${formatKeys('Mod+K').join(' ')}`} aria-keyshortcuts="Control+K Meta+K">
           <Search size={16} strokeWidth={1.75} aria-hidden="true" />
-          <span class="search-label">Search or jump to…</span>
-          <span class="search-keys"><Kbd keys="Mod+K" subtle /></span>
+          <span class="search-label">Search and commands</span>{' '}
+          <span class="search-keys" aria-hidden="true"><Kbd keys="Mod+K" subtle /></span>
         </button>
         <button class="shortcuts" type="button" aria-label="Keyboard shortcuts" onclick={showShortcuts} use:tooltip={{ text: 'Keyboard shortcuts', keys: keyPrefs.singleKeys ? '?' : undefined, side: 'bottom' }}>
           <Keyboard size={16} strokeWidth={1.75} aria-hidden="true" />

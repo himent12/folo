@@ -485,7 +485,7 @@ export default function Editor(props: EditorProps) {
                   <span class="seq-wrap" class:off={!canCopyPrev()} use:tooltip={copyPrevTooltip(prevLabeled.get(), isLocked())}>
                     <Button
                       variant="secondary" size="sm" icon={Copy} disabled={!canCopyPrev()} data-copy-prev
-                      aria-label={prevLabeled.get() ? `Copy previous frame boxes (${prevLabeled.get()!.boxes.length} from ${prevLabeled.get()!.file})` : 'Copy previous frame boxes'}
+                      aria-label={prevLabeled.get() ? `Copy prev (${prevLabeled.get()!.boxes.length}) · Copy boxes from ${prevLabeled.get()!.file}` : 'Copy prev · Copy previous frame boxes'}
                       onclick={copyPreviousBoxes}
                     >
                       Copy prev{prevLabeled.get() ? ` (${prevLabeled.get()!.boxes.length})` : ''}
@@ -495,29 +495,8 @@ export default function Editor(props: EditorProps) {
 
                 {undoCount.get() > 0 || redoCount.get() > 0 ? <p class="hist-depth num">History: {undoCount.get()} undo · {redoCount.get()} redo</p> : null}
 
-                {draft.get().length ? (
-                  <ul class="boxes scroll-shade" onpointerleave={() => hovered.set(null)}>
-                    <Index each={draft.get()}>
-                      {(b, i) => (
-                        <li>
-                          <button
-                            type="button" class:on={selected.get() === i} aria-current={selected.get() === i ? 'true' : undefined}
-                            aria-label={`${className(b().class)}, ${Math.round(b().x2 - b().x1)} by ${Math.round(b().y2 - b().y1)} pixels`}
-                            onpointerenter={(e) => e.pointerType !== 'touch' && hovered.set(i)}
-                            onclick={() => selected.set(selected.peek() === i ? null : i)}
-                          >
-                            <span class="sw" style:background={classColor(b().class)}></span>
-                            <span class="cn truncate">{className(b().class)}</span>
-                            <span class="sz num">{boxDimensions(b())}</span>
-                          </button>
-                        </li>
-                      )}
-                    </Index>
-                  </ul>
-                ) : <p class="none">Saving without boxes marks this as a background image.</p>}
-
                 {picked.get() ? (
-                  <div class="sel">
+                  <div class="sel" role="group" aria-label={`Box ${selected.get()! + 1} of ${draft.get().length}`}>
                     <Field label="Class" for={`${uid}-class`} hint={touch.current ? undefined : 'Keys 1–9 set it too.'}>
                       <Select id={`${uid}-class`} value={String(picked.get()!.class)} options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))} disabled={isLocked()} onchange={(v) => setClass(Number(v))} />
                     </Field>
@@ -529,6 +508,28 @@ export default function Editor(props: EditorProps) {
                     </div>
                   </div>
                 ) : null}
+
+                {draft.get().length ? (
+                  <ul class="boxes scroll-shade" onpointerleave={() => hovered.set(null)}>
+                    <Index each={draft.get()}>
+                      {(b, i) => (
+                        <li>
+                          <button
+                            type="button" class:on={selected.get() === i} aria-current={selected.get() === i ? 'true' : undefined}
+                            aria-label={`${className(b().class)} ${boxDimensions(b())} pixels`}
+                            onpointerenter={(e) => e.pointerType !== 'touch' && hovered.set(i)}
+                            onclick={() => selected.set(selected.peek() === i ? null : i)}
+                          >
+                            <span class="sw" style:background={classColor(b().class)}></span>
+                            <span class="cn truncate">{className(b().class)}</span>{' '}
+                            <span class="sz num">{boxDimensions(b())}</span>
+                          </button>
+                        </li>
+                      )}
+                    </Index>
+                  </ul>
+                ) : <p class="none">Saving without boxes marks this as a background image.</p>}
+
               </section>
 
               <section>
@@ -604,13 +605,13 @@ css`
   .sw { width: 8px; height: 8px; border-radius: 2px; }
   .sz { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .why, .state, .none { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .sel { display: grid; gap: var(--space-2); justify-items: start; padding-top: var(--space-1); }
+  .sel { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line-default); border-radius: var(--radius-md); background: var(--bg-inset); }
   .sel :global(.field) { width: 100%; }
   .sel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .foot { justify-items: start; }
   .state { margin-right: auto; align-self: center; }
   @media (hover: hover) { .boxes button:hover:not(.on) { background: var(--bg-hover); } }
-  @media (pointer: coarse) { .boxes button { height: 44px; } }
+  @media (pointer: coarse) { .boxes button, .sel-actions :global(.btn), .seq-row :global(.btn) { --h: 44px; height: 44px; } }
   @media (max-width: 767px) {
     .ed { grid-template-columns: minmax(0, 1fr); }
     .canvas-box { width: 100%; height: auto; aspect-ratio: var(--image-ratio); min-height: 220px; max-height: min(56dvh, 420px); }
