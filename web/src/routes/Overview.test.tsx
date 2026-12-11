@@ -42,6 +42,13 @@ describe('Overview', () => {
   it('offers setup or a reversible demo, keeps boxes optional and survives a missing example image', async () => {
     const { target } = open('empty');
     const toggle = await until(() => q<HTMLInputElement>('figure input[role=switch]', target), 'example');
+    expect(toggle.disabled).toBe(true);
+    expect(q('figure .placeholder', target)).not.toBeNull();
+    expect(q('figure .box', target)).toBeNull();
+    q('figure img', target)!.dispatchEvent(new Event('load'));
+    flush();
+    expect(q('figure .placeholder', target)).toBeNull();
+    expect(toggle.disabled).toBe(false);
     expect(toggle.checked).toBe(true);
     expect(qa<HTMLAnchorElement>('.ob-actions a', target).map((a) => a.hash)).toEqual(['#/datasets?add=folder', '#/datasets?add=synthetic']);
     toggle.click();

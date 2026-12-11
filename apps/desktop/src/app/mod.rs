@@ -326,6 +326,9 @@ pub struct FoloApp {
     pub play_thresh_filter: Entity<TextInput>,
     pub play_thresh_scroll: ScrollHandle,
 
+    // Interactive example on an empty Overview
+    pub(crate) show_example_boxes: bool,
+
     // Settings & connection
     pub server_mode: ServerMode,
     pub server_url: Entity<TextInput>,
@@ -602,6 +605,7 @@ impl FoloApp {
             play_thresh_json,
             play_thresh_filter,
             play_thresh_scroll: ScrollHandle::new(),
+            show_example_boxes: true,
             server_mode: ServerMode::Mock,
             server_url,
             saved_server_url: None,

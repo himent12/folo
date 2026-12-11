@@ -4,7 +4,7 @@ import Plus from '$icons/plus';
 import { css, signal } from 'fw';
 import { hasFeature } from '$lib/api/queue';
 import type { SystemInfo } from '$lib/api/types';
-import DetectionView, { type ViewBox } from '$lib/detect/DetectionView';
+import DetectionView from '$lib/detect/DetectionView';
 import { LABEL_FEATURE } from '$lib/label';
 import { href } from '$lib/router';
 import Button from '$lib/ui/Button';
@@ -12,33 +12,28 @@ import ErrorState from '$lib/ui/ErrorState';
 import { isDisconnected } from '$lib/ui/offline';
 import Panel from '$lib/ui/Panel';
 import Switch from '$lib/ui/Switch';
-import fasteners from './fasteners.webp';
-
-// Hand-marked bounds in the generated example's native 1536 × 1024 coordinates.
-const BOXES: ViewBox[] = [
-  { class: 0, x1: 209, y1: 198, x2: 726, y2: 929 },
-  { class: 1, x1: 972, y1: 237, x2: 1251, y2: 500 },
-  { class: 2, x1: 868, y1: 563, x2: 1222, y2: 922 },
-];
+import example from '../../../../design/fasteners.json';
+import fasteners from '../../../../design/fasteners.webp';
 
 function Guide(props: { children: JSX.Element }) {
-  const show = signal(true), failed = signal(false);
+  const show = signal(true), loaded = signal(false), failed = signal(false);
   return (
     <div class="guide">
       <div class="layout" class:alone={failed.get()}>
         <div class="copy">{props.children}</div>
         {!failed.get() ? (
-          <figure>
+          <figure aria-busy={!loaded.get()}>
             <div class="photo">
+              {!loaded.get() ? <span class="placeholder">Loading example…</span> : null}
               <DetectionView
-                src={fasteners} width={1536} height={1024} alt="A bolt, nut and washer on a work surface"
-                boxes={show.get() ? BOXES : []} classes={['bolt', 'nut', 'washer']} scores={false}
-                onload={(ok) => failed.set(!ok)}
+                src={fasteners} width={example.width} height={example.height} alt="A bolt, nut and washer on a work surface"
+                boxes={loaded.get() && show.get() ? example.boxes : []} classes={example.classes} scores={false}
+                onload={(ok) => { loaded.set(ok); failed.set(!ok); }}
               />
             </div>
-            <figcaption>
+            <figcaption class:pending={!loaded.get()}>
               <span>Example annotations</span>
-              <Switch label="Show boxes" bind:checked={show} />
+              <Switch label="Show boxes" disabled={!loaded.get()} bind:checked={show} />
             </figcaption>
           </figure>
         ) : null}
@@ -123,7 +118,9 @@ css`
   p a { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   p a:hover { text-decoration-color: var(--accent-line); }
   figure { margin: 0; }
-  .photo { aspect-ratio: 3 / 2; overflow: hidden; border-radius: var(--radius-lg); background: var(--bg-inset); }
+  .placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-secondary); }
+  figcaption.pending { visibility: hidden; }
+  .photo { position: relative; aspect-ratio: 3 / 2; overflow: hidden; border-radius: var(--radius-lg); background: var(--bg-inset); }
   figcaption { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-3); color: var(--text-secondary); font-size: var(--type-sm-size); }
   @container (min-width: 800px) {
     .layout:not(.alone) { grid-template-columns: minmax(364px, 1fr) minmax(0, 1.1fr); gap: var(--space-8); padding: var(--space-8); }
