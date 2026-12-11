@@ -413,6 +413,10 @@ describe('Dataset(s) CLI, issues, remove, class-chip, URL state, names, changes,
     const s = { format: 'yolo', sort: 'images', q: 'fasteners v2' } as const;
     expect(writeState(s)).toBe('format=yolo&sort=images&q=fasteners+v2');
     expect(readState(new URLSearchParams(writeState(s)))).toEqual(s);
+    const inList = { ...s, view: 'list' as const };
+    expect(readState(new URLSearchParams(writeState(inList)))).toEqual(inList);
+    expect(writeState({ ...DEFAULT_STATE, view: 'grid' }, new URLSearchParams('view=list&add=folder'))).toBe('add=folder');
+    expect(readState(new URLSearchParams('view=bad'))).toEqual(DEFAULT_STATE);
     expect([writeState(DEFAULT_STATE), readState(new URLSearchParams('format=voc&sort=size')), readState(new URLSearchParams('q=fast%0A%0Deners')).q]).toEqual(['', DEFAULT_STATE, 'fasteners']);
     const existing = new URLSearchParams('add=folder&format=coco&q=old');
     expect([writeState({ format: 'yolo', sort: 'boxes', q: 'new' }, existing), writeState(DEFAULT_STATE, existing)]).toEqual(['add=folder&format=yolo&sort=boxes&q=new', 'add=folder']);

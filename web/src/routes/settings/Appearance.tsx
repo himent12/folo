@@ -80,6 +80,7 @@ export default function Appearance() {
     const id = `appearance-${m}`, value = signal(prefs.slotTheme(m).id), room = signal<{ px: number; font: string } | null>(null);
     effect(() => value.set(prefs.slotTheme(m).id));
     const options = computed(() => prefs.themesFor(m).map((t) => ({ value: t.id, label: t.name, title: t.description || undefined, group: t.custom ? 'Custom' : undefined })));
+    const palette = computed(() => prefs.slotTheme(m).color);
     const pick = (v: string) => { if (v !== prefs.slotTheme(m).id) prefs.useTheme(v); };
     const measured = (node: HTMLElement) => {
       const measure = () => {
@@ -97,7 +98,17 @@ export default function Appearance() {
     const whole = computed(() => { const r = room.get(), name = options.get().find((o) => o.value === value.get())?.label; return r && name && textWidth(name, r.font) > r.px + 1 ? name : null; });
     return (
       <Row name={SLOT[m].name} for={id} desc={whole.get() ? <>{SLOT[m].desc} <span class="whole">Chosen: {whole.get()}</span></> : SLOT[m].desc} descId={`${id}-desc`}
-        control={<span class="pick" use:measured><Select id={id} bind:value={value} options={options.get()} describedby={`${id}-desc`} onchange={pick} /></span>} />
+        control={
+          <span class="pick" use:measured>
+            <span class="palette" aria-hidden="true" style:background-color={palette.get().bg.app}>
+              <span style:background-color={palette.get().accent.solid}></span>
+              <span style:background-color={palette.get().chart.series[0]}></span>
+              <span style:background-color={palette.get().chart.series[1]}></span>
+              <span style:background-color={palette.get().text.primary}></span>
+            </span>
+            <Select id={id} bind:value={value} options={options.get()} describedby={`${id}-desc`} onchange={pick} />
+          </span>
+        } />
     );
   };
 
@@ -148,8 +159,10 @@ export default function Appearance() {
 }
 
 css`
-  .pick { display: flex; width: 200px; max-width: 100%; }
-  .pick > :global(.select) { flex: 1; }
+  .pick { display: flex; align-items: center; gap: var(--space-3); width: 288px; max-width: 100%; }
+  .palette { display: flex; flex: none; align-items: center; gap: var(--space-1); height: var(--control-md); padding: 0 var(--space-2); border-radius: var(--radius-md); border: 1px solid var(--line-default); }
+  .palette > span { height: 12px; width: 12px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--line-subtle); }
+  .pick > :global(.select) { min-width: 0; flex: 1; }
   .whole { display: block; color: var(--text-primary); overflow-wrap: anywhere; }
   .custom { display: grid; gap: var(--space-2); padding-bottom: var(--space-2); }
   .unsaved { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }

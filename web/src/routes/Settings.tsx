@@ -3,10 +3,11 @@ import ChevronRight from '$icons/chevron-right';
 import CircleCheck from '$icons/circle-check';
 import CircleMinus from '$icons/circle-minus';
 import CircleSlash from '$icons/circle-slash';
-import { computed, css, Dynamic, effect, For, Index, onCleanup, signal } from 'fw';
+import { computed, css, Dynamic, effect, For, Index, MediaQuery, onCleanup, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import { hasCloud } from '$lib/cloud';
+import { media } from '$lib/design/tokens';
 import { bytes } from '$lib/format';
 import { isApple } from '$lib/keys';
 import { prefs, type Units } from '$lib/prefs';
@@ -74,6 +75,7 @@ export default function Settings() {
   ]);
   const report = computed(() => { const c = caps.get(), d = sys.data; return c && d ? driverReport(capRows.get(), c.device, deviceSummary(c, d.gpus, d.cpu.name)) : ''; });
 
+  const rail = new MediaQuery(media.desktop, false);
   const current = signal('connection'), jumpEl = signal<HTMLElement>();
   let chosen: string | null = null, spy = () => {};
   effect(() => {
@@ -81,7 +83,8 @@ export default function Settings() {
     const update = () => {
       raf = 0;
       if (chosen) return void current.set(chosen);
-      const jump = jumpEl.peek(), strip = jump?.offsetParent ? jump.getBoundingClientRect().bottom : 48;
+      const jump = jumpEl.peek(), bounds = jump?.getBoundingClientRect();
+      const strip = bounds ? (rail.current ? bounds.top : bounds.bottom) : 48;
       const tops = sections.peek().flatMap((x) => { const el = document.getElementById(x.id); return el ? [{ id: x.id, top: el.getBoundingClientRect().top }] : []; });
       current.set(sectionAt(tops, strip + 24) ?? 'connection');
     };
@@ -102,8 +105,15 @@ export default function Settings() {
 
   effect(() => {
     void current.get();
+    const vertical = rail.current;
     const jump = jumpEl.get(), on = jump?.querySelector<HTMLElement>('a.on');
     if (!jump || !on || !jump.offsetParent) return;
+    if (vertical) {
+      const top = on.offsetTop;
+      if (top < jump.scrollTop || top + on.offsetHeight > jump.scrollTop + jump.clientHeight)
+        jump.scrollTo({ top: Math.max(0, top - (jump.clientHeight - on.offsetHeight) / 2), behavior: 'instant' });
+      return;
+    }
     const left = on.offsetLeft - jump.offsetLeft;
     if (left - 48 < jump.scrollLeft || left + on.offsetWidth + 48 > jump.scrollLeft + jump.clientWidth)
       jump.scrollTo({ left: Math.max(0, left - (jump.clientWidth - on.offsetWidth) / 2), behavior: 'instant' });
@@ -245,7 +255,7 @@ export default function Settings() {
 
 css`
   :global(.page:has(.settings-col)) { max-width: calc(880px + 2 * var(--space-6)); }
-  .col { display: grid; gap: var(--space-4); min-width: 0; }
+  .col { --control-md: var(--control-lg); display: grid; gap: var(--space-5); min-width: 0; }
   .col :global(section.panel) { scroll-margin-top: var(--space-1); }
   .switch-row :global(.switch) { flex: 1; min-width: 0; }
   .switch-row :global(.switch .hint) { max-inline-size: none; }
@@ -264,8 +274,18 @@ css`
   @media (hover: none) and (pointer: coarse) { .col :global(.has-keys) { display: none; } }
   .about dt { color: var(--text-secondary); }
   .about dd { text-align: right; color: var(--text-primary); }
-  .jump-bar { display: none; }
-  @media (max-width: 1023px) {
+  .jump-more { display: none; }
+  @media (min-width: 1280px) {
+    :global(.page:has(.settings-col)) { display: grid; grid-template-columns: 184px minmax(0, 1fr); column-gap: var(--space-8); max-width: calc(1096px + 2 * var(--space-6)); }
+    :global(.page:has(.settings-col) > header) { grid-column: 1 / -1; }
+    .jump-bar { position: sticky; align-self: start; top: calc(var(--size-topbar) + var(--space-4)); }
+    .jump { position: relative; display: grid; gap: var(--space-1); max-height: calc(100dvh - var(--size-topbar) - var(--space-8)); overflow-y: auto; }
+    .jump a { display: flex; align-items: center; min-height: var(--control-xl); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); font-weight: var(--weight-medium); color: var(--text-secondary); }
+    .jump a:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .jump a:focus-visible { outline-offset: -2px; }
+    .jump a.on { background: var(--accent-muted); color: var(--accent-text); font-weight: var(--weight-semibold); }
+  }
+  @media (max-width: 1279px) {
     .jump-bar { position: sticky; top: var(--size-topbar); z-index: var(--z-sticky); display: block; margin: 0 calc(-1 * var(--space-6)); background: var(--bg-app); border-bottom: 1px solid var(--line-subtle); }
     .jump { display: flex; align-items: stretch; gap: var(--space-4); height: 44px; padding: 0 var(--space-6); overflow-x: auto; scrollbar-width: none; }
     .jump::-webkit-scrollbar { display: none; }
@@ -275,12 +295,12 @@ css`
     .jump-more { position: absolute; top: 0; right: var(--space-2); bottom: 0; display: none; align-items: center; color: var(--text-tertiary); pointer-events: none; }
     .jump:global([data-fade='end']) + .jump-more, .jump:global([data-fade='both']) + .jump-more { display: flex; }
     .jump a { position: relative; flex-shrink: 0; display: flex; align-items: center; height: 100%; color: var(--text-secondary); font-weight: var(--weight-medium); white-space: nowrap; transition: color var(--dur-fast) var(--ease-standard); }
-    .jump a::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--text-primary); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
-    .jump a.on { color: var(--text-primary); }
+    .jump a::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent-line); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
+    .jump a.on { color: var(--accent-text); }
     .jump a.on::after { transform: scaleX(1); }
     @media (hover: hover) { .jump a:hover { color: var(--text-primary); } }
     .col :global(section.panel) { scroll-margin-top: calc(44px + var(--space-1)); }
   }
   @media (max-width: 767px) { .jump-bar { margin: 0 calc(-1 * var(--space-4)); } .jump { padding: 0 var(--space-4); } }
-  @media (max-width: 1023px) and (pointer: coarse) { .jump { height: 52px; } .col :global(section.panel) { scroll-margin-top: calc(52px + var(--space-1)); } }
+  @media (max-width: 1279px) and (pointer: coarse) { .jump { height: 52px; } .col :global(section.panel) { scroll-margin-top: calc(52px + var(--space-1)); } }
 `;

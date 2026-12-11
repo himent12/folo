@@ -71,17 +71,19 @@ function DropZone(props: {
           )}
           actions={() => (
             <>
-              <Button variant="primary" icon={Upload} onclick={p.onbrowse}>{touch() ? 'Choose an image' : 'Browse files'}</Button>
-              <Button icon={Images} onclick={p.onpick}>Pick from a dataset</Button>
-              {p.onvideo ? <Button icon={Play} onclick={p.onvideo}>Open video</Button> : null}
-              {p.oncamera ? <Button icon={Scan} onclick={p.oncamera}>Live camera</Button> : null}
+              <div class="sources">
+                <Button size="lg" variant="primary" icon={Upload} onclick={p.onbrowse}>{touch() ? 'Choose an image' : 'Browse files'}</Button>
+                <Button size="lg" icon={Images} onclick={p.onpick}>Pick from a dataset</Button>
+                {p.onvideo ? <Button size="lg" icon={Play} onclick={p.onvideo}>Open video</Button> : null}
+                {p.oncamera ? <Button size="lg" icon={Scan} onclick={p.oncamera}>Live camera</Button> : null}
+              </div>
             </>
           )}
         />
       </div>
       {p.samples === undefined || p.samples.length > 0 ? (
         <div class="samples">
-          <p class="overline">Or try a sample</p>
+          <p class="overline">Try a sample</p>
           <ul>
             {p.samples === undefined ? (
               <Index each={SIX}>{() => <li><Skeleton h="100%" r="var(--radius-sm)" image /></li>}</Index>
@@ -383,13 +385,23 @@ export default function ImagePanel(props: ImagePanelProps) {
 
 css`
   .zone { display: flex; flex-direction: column; align-items: center; gap: var(--space-4); height: 100%; padding: var(--space-4) var(--space-4) var(--space-8); background: var(--bg-inset); transition: background-color var(--dur-fast) var(--ease-standard); }
-  .finder { display: grid; width: 100%; flex: none; height: clamp(280px, calc(100dvh - 420px), 480px); --vf-pad: var(--space-8) var(--space-6); }
+  .finder { display: grid; width: 100%; flex: none; min-height: clamp(280px, calc(100dvh - 420px), 480px); --vf-pad: var(--space-6); container-type: inline-size; }
+  .sources { display: flex; align-items: center; justify-content: center; gap: var(--space-2); flex-wrap: wrap; }
+  @container (max-width: 639px) {
+    .sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(100%, 360px); }
+    .sources :global(.btn) { padding-inline: var(--space-2); }
+  }
+  @container (max-width: 359px) {
+    .sources { grid-template-columns: 1fr; width: min(100%, 240px); }
+  }
   .zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
-  .samples { display: grid; justify-items: center; gap: var(--space-2); width: 100%; max-width: 560px; }
+  .samples { display: grid; justify-items: center; gap: var(--space-3); width: 100%; max-width: 600px; }
+  .samples .overline { display: flex; align-items: center; gap: var(--space-3); width: 100%; color: var(--text-secondary); font-weight: var(--weight-medium); }
+  .samples .overline::before, .samples .overline::after { content: ''; flex: 1; border-top: 1px solid var(--line-default); }
   .samples ul { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2); width: 100%; }
   .samples li { aspect-ratio: 1; }
-  .sample { position: relative; width: 100%; height: 100%; border-radius: var(--radius-sm); overflow: hidden; box-shadow: 0 0 0 1px var(--line-default); transition: box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard); }
-  .sample:hover { box-shadow: 0 0 0 1px var(--text-tertiary); }
+  .sample { position: relative; width: 100%; height: 100%; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-default); transition: box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard); }
+  .sample:hover { box-shadow: 0 0 0 2px var(--accent-line); transform: translateY(-2px); }
   .sample:focus-visible { outline-offset: 2px; }
   .tag { position: absolute; left: 4px; bottom: 4px; max-width: calc(100% - 8px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0 4px; border-radius: var(--radius-xs); background: var(--bg-overlay); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: 16px; }
   .bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); flex-wrap: wrap; }
@@ -464,7 +476,7 @@ css`
   }
   @media (min-width: 768px) and (max-width: 1023px) {
     .zone { padding-bottom: var(--space-4); }
-    .finder { height: auto; --vf-pad: var(--space-6); }
+    .finder { min-height: 0; --vf-pad: var(--space-6); }
     .qconf { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-6); align-items: center; min-height: 48px; padding: 0 var(--space-4); border-top: 1px solid var(--line-subtle); }
     .qconf.single { grid-template-columns: minmax(0, 1fr); }
     .qconf :global(.slider.inline) { grid-template-columns: auto minmax(0, 1fr) 48px; }
@@ -484,7 +496,7 @@ css`
   }
   @media (max-width: 767px) {
     .zone { gap: var(--space-6); padding: var(--space-3) var(--space-3) var(--space-6); }
-    .finder { height: auto; --vf-pad: var(--space-8) var(--space-4); }
+    .finder { min-height: 0; --vf-pad: var(--space-8) var(--space-4); }
     .samples ul, .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .ds-select { width: 100%; }
     .viewer.loaded { margin: 0 calc(-1 * var(--space-4)); }

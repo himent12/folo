@@ -193,7 +193,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                                     return (
                                       <span class="prog">
                                         {e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${e().name} progress`} /> : null}
-                                        <span class="prog-text"><Meta line><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
+                                        <span class="prog-text"><Meta><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
                                       </span>
                                     );
                                   })()
@@ -329,9 +329,9 @@ css`
   .board tr.faded .name { color: var(--text-secondary); }
   .hit { position: absolute; inset: 0; display: flex; align-items: center; padding-left: var(--space-3); cursor: pointer; }
   .hit:has(> input:disabled), .m-check:has(> input:disabled) { cursor: not-allowed; }
-  .board input[type='checkbox'], .m-check input[type='checkbox'] { width: 14px; height: 14px; margin: 0; accent-color: var(--text-primary); cursor: pointer; }
+  .board input[type='checkbox'], .m-check input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
   .board input[type='checkbox']:disabled, .m-check input[type='checkbox']:disabled { cursor: not-allowed; pointer-events: none; }
-  .board .check input { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+  .board .check input { opacity: 0.7; transition: opacity var(--dur-fast) var(--ease-standard); }
   .board tbody tr:is(:hover, :focus-within, .on) .check input, .board:is(.picking, .pickable) .check input, .board .check input:focus-visible { opacity: 1; }
   @media (pointer: coarse) {
     .board .check { width: 44px; }
@@ -356,6 +356,7 @@ css`
   .ran, .cost, .fail-why { color: var(--text-secondary); }
   .prog { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .prog-text { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .prog-text :global(.ui-meta) > span { white-space: normal; overflow-wrap: anywhere; }
   .fail { display: grid; white-space: normal; }
   .fail-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   @media (max-width: 1279px) { .wide-only { display: none; } }

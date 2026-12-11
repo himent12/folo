@@ -244,6 +244,7 @@ export function StartDock(props: { s: RunNewState }) {
 
 css`
   .summary { position: sticky; top: calc(var(--size-topbar) + var(--space-4)); }
+  .start :global(.btn.lg) { --h: var(--control-xl); font-size: var(--type-md-size); }
   .sum, .sum-col { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
   .start .start-tip { display: block; }
   .dock .start-tip { display: inline-flex; }

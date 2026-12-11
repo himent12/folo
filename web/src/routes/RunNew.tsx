@@ -82,8 +82,8 @@ function RunNewForm() {
 }
 
 css`
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: var(--space-4); align-items: start; }
-  .form { display: grid; gap: var(--space-4); min-width: 0; }
+  .layout { --control-md: var(--control-lg); display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: var(--space-5); align-items: start; }
+  .form { display: grid; gap: var(--space-5); min-width: 0; }
   .layout :global([data-jumped]) { outline: 2px solid var(--focus); outline-offset: 4px; border-radius: var(--radius-md); }
   .oom-note { grid-column: 1 / -1; display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); color: var(--text-secondary); }
   .oom-note > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--warning-text); }

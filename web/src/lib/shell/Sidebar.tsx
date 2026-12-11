@@ -31,10 +31,10 @@ export default function Sidebar(props: SidebarProps) {
     const active = () => current.get() === n().id, runs = () => n().id === 'runs';
     const named = () => (runs() && badge.get() > 0 ? `${n().label}, ${runsBadgeText()}` : n().label);
     return (
-      <li>
+      <li class:group-start={n().id === 'benchmarks'}>
         <a href={href(n().path)} class="item" class:active={active()} aria-current={active() ? 'page' : undefined} aria-label={collapsed.get() || (runs() && badge.get() > 0) ? named() : undefined} use:tooltip={collapsed.get() ? { text: named(), keys: keyPrefs.singleKeys ? n().keys : undefined, side: 'right' } : null}>
           <span class="icon">
-            <Dynamic component={n().icon} size={16} strokeWidth={1.75} aria-hidden="true" />
+            <Dynamic component={n().icon} size={18} strokeWidth={1.75} aria-hidden="true" />
             {runs() && collapsed.get() && activeRuns().live ? <span class="live-dot" aria-hidden="true"></span> : null}
           </span>
           <span class="label">{n().label}</span>
@@ -48,7 +48,7 @@ export default function Sidebar(props: SidebarProps) {
   return (
     <div class="shell-rail" class:slim={slim.get()} class:collapsed={collapsed.get()} class:anim-open={anim.get() === 'open'} class:anim-close={anim.get() === 'close'}>
       <nav class="sidebar" aria-label="Main" onanimationend={(e) => e.target === e.currentTarget && anim.set(null)}>
-        <div class="head"><a href={href('/')} class="brand" aria-label="FOLO Studio home"><Logo wordmark={!collapsed.get()} /></a></div>
+        <div class="head"><a href={href('/')} class="brand" aria-label="FOLO Studio home"><Logo size={collapsed.get() ? 24 : 28} wordmark={!collapsed.get()} /></a></div>
         <ul class="nav"><For each={mainNav} key={(n) => n.id}>{(n) => item(n)}</For></ul>
         <div class="spacer"></div>
         {props.live ? <div class="live">{snippet(props.live)}</div> : null}
@@ -65,31 +65,36 @@ export default function Sidebar(props: SidebarProps) {
 }
 
 css`
-  .shell-rail { width: var(--size-sidebar); flex-shrink: 0; background: var(--bg-panel); border-right: 1px solid var(--line-subtle); z-index: var(--z-sidebar); }
+  .shell-rail { width: var(--size-sidebar); flex-shrink: 0; background: var(--bg-panel); border-right: 1px solid var(--line-default); z-index: var(--z-sidebar); }
   .shell-rail.slim { width: var(--size-sidebar-collapsed); }
   .anim-open .sidebar { animation: rail-open var(--dur-slow) var(--ease-standard); }
   .anim-close .sidebar { width: var(--size-sidebar); background: var(--bg-panel); border-right: 1px solid var(--line-subtle); animation: rail-close var(--dur-slow) var(--ease-standard) forwards; }
   @keyframes rail-open { from { clip-path: inset(0 calc(100% - var(--size-sidebar-collapsed)) 0 0); } to { clip-path: inset(0); } }
   @keyframes rail-close { from { clip-path: inset(0); } to { clip-path: inset(0 calc(100% - var(--size-sidebar-collapsed)) 0 0); } }
-  .sidebar { position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; padding: 0 var(--space-2) var(--space-2); }
-  .head { height: var(--size-topbar); display: flex; align-items: center; padding: 0 var(--space-2); margin-bottom: var(--space-2); }
-  .collapsed .head { padding: 0 0 0 8px; }
+  .sidebar { position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; padding: 0 var(--space-3) var(--space-3); overflow-y: auto; overflow-x: hidden; }
+  .sidebar > :not(.spacer) { flex-shrink: 0; }
+  .collapsed .sidebar { padding-inline: var(--space-2); }
+  .head { height: var(--size-topbar); display: flex; align-items: center; padding: 0 var(--space-2); margin-bottom: var(--space-4); }
+  .collapsed .head { justify-content: center; padding: 0; }
   .brand { display: inline-flex; padding: var(--space-1); margin: calc(-1 * var(--space-1)); }
-  .nav { display: grid; gap: 1px; }
-  .item { position: relative; display: flex; align-items: center; gap: var(--space-2); height: var(--control-lg); padding: 0 var(--space-2); border-radius: var(--radius-md); color: var(--text-secondary); font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); white-space: nowrap; overflow: hidden; transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+  .nav { display: grid; gap: var(--space-1); }
+  .group-start { border-top: 1px solid var(--line-subtle); padding-top: var(--space-3); margin-top: var(--space-2); }
+  .collapsed .item { justify-content: center; padding: 0; }
+  .item { position: relative; display: flex; align-items: center; gap: var(--space-3); height: var(--control-xl); padding: 0 var(--space-3); border-radius: var(--radius-md); color: var(--text-secondary); font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); white-space: nowrap; overflow: hidden; transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   .item:hover { background: var(--bg-hover); color: var(--text-primary); }
-  .item.active { background: var(--bg-active); color: var(--text-primary); font-weight: var(--weight-medium); }
+  .item.active { background: var(--accent-muted); color: var(--accent-text); font-weight: var(--weight-semibold); }
+  .active .badge:not(.held) { color: var(--accent-on); background: var(--accent-solid); }
   .icon { position: relative; display: inline-flex; flex-shrink: 0; }
   .live-dot { position: absolute; top: -2px; right: -4px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-line); box-shadow: 0 0 0 2px var(--bg-panel); }
   .badge { display: inline-grid; place-items: center; flex-shrink: 0; min-width: var(--control-xs); height: var(--control-xs); padding: 0 var(--space-1-5); border-radius: var(--radius-full); background: var(--accent-muted); color: var(--accent-text); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); letter-spacing: 0; }
   .label { flex: 1; min-width: 0; }
   .keys { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
-  .item:hover .keys { opacity: 1; }
+  .item:is(:hover, :focus-visible) .keys { opacity: 1; }
   .badge.held { background: var(--bg-active); color: var(--text-secondary); }
   .collapsed .label, .collapsed .keys, .collapsed .badge { display: none; }
-  .live { margin-bottom: 1px; }
+  .live { margin-block: var(--space-3); }
   .spacer { flex: 1; }
-  .foot { display: flex; align-items: center; gap: var(--space-1); margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
+  .foot { display: flex; align-items: center; gap: var(--space-1); margin-top: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--line-default); }
   .collapsed .foot { flex-direction: column; }
   .collapse { display: grid; place-items: center; width: var(--control-md); height: var(--control-md); border-radius: var(--radius-md); color: var(--text-tertiary); margin-left: auto; flex-shrink: 0; }
   .collapsed .collapse { margin: 0 auto; }

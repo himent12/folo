@@ -10,11 +10,9 @@ import { readDatasets } from '$lib/api/datasetReads';
 import { asOf, Now } from '$lib/api/freshness';
 import { hub } from '$lib/api/index';
 import { modelsResource } from '$lib/api/models';
-import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import type { Dataset, Run, SystemInfo } from '$lib/api/types';
+import type { Dataset, Run } from '$lib/api/types';
 import { count } from '$lib/format';
-import { LABEL_FEATURE } from '$lib/label';
 import { href } from '$lib/router';
 import { runDatasetLabel } from '$lib/runDataset';
 import { rankByContext, scoreContext } from '$lib/scoreSummary';
@@ -30,41 +28,11 @@ import DatasetCard, { DatasetCardSkeleton } from './datasets/DatasetCard';
 import type { ListedDataset } from './datasets/problem';
 import FirstStepAction, { refreshOnDatasetChange } from './firstStep';
 import BestModels from './overview/BestModels';
+import { Onboard, Reconnect } from './overview/GettingStarted';
 import LiveRunCard, { AlsoRunning } from './overview/LiveRunCard';
 import { bestNote, followNewDatasets, slotRun, unrankedKinds } from './overview/newDatasets';
 import RecentRuns from './overview/RecentRuns';
 import Callout from './run/Callout';
-
-const LATER_STEPS = [
-  ['2', 'Train', 'Pick a model size; loss, mAP and validation samples stream in live.'],
-  ['3', 'Inspect predictions', 'Drop any image into the Playground and tune confidence and IoU instantly.'],
-] as const;
-
-function Onboard(props: { system: SystemInfo | undefined; systemError: unknown }) {
-  return (
-    <section class="onboard" aria-labelledby="onboard-title">
-      <div class="ob-head"><h2 id="onboard-title">Train your first detector</h2> <p>Three steps from a folder of images to boxes on new ones.</p></div>{' '}
-      <ol class="steps">
-        <li class="on">
-          <span class="n">1</span>{' '}
-          <div><b>Add a dataset</b><span>Register a YOLO or COCO folder, or generate a sample set of shapes in seconds.</span></div>{' '}
-          <div class="ob-actions">
-            <Button variant="primary" icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button>{' '}
-            <Button href={href('/datasets?add=synthetic')}>Generate sample set</Button>
-          </div>
-          {hasFeature(props.system, LABEL_FEATURE) ? (
-            <p class="ob-alt">Have images but no labels? <a class="ob-link" href={href('/datasets/label')}>Label them with an agent</a></p>
-          ) : !props.system && !props.systemError ? (
-            <p class="ob-alt held" aria-hidden="true">Have images but no labels? <span class="ob-link">Label them with an agent</span></p>
-          ) : null}
-        </li>{' '}
-        {LATER_STEPS.map(([n, title, desc]) => (
-          <><li><span class="n">{n}</span>{' '}<div><b>{title}</b><span>{desc}</span></div></li>{' '}</>
-        ))}
-      </ol>
-    </section>
-  );
-}
 
 function DatasetsPanel(props: { datasets: Resource<ListedDataset[]> }) {
   const ds = props.datasets;
@@ -188,13 +156,13 @@ export default function Overview() {
     <Page
       title="Overview"
       sub={facts.get() ? () => <span class="facts num">{facts.get()}</span> : undefined}
-      actions={fresh.get() ? undefined : () => <FirstStepAction noDatasets={noDatasets.get()} primary />}
+      actions={fresh.get() || down.get() ? undefined : () => <FirstStepAction noDatasets={noDatasets.get()} primary />}
     >
       {fresh.get() ? (
-        <><Onboard system={system.data} systemError={system.error} /> <AlsoRunning system={system.data} /></>
+        <><Onboard system={system.data} systemError={system.error} published={!!models.data?.length} /> <AlsoRunning system={system.data} /></>
       ) : down.get() ? (
         <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}>
-          <Panel title="Training"><ErrorState error={runs.error} retry={retryAll} title="Could not load the overview" compact /></Panel>
+          <Reconnect error={runs.error} retry={retryAll} />
         </div>
       ) : (
         <>
@@ -270,24 +238,4 @@ css`
   .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-4); }
   @media (max-width: 1023px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 767px) { .cards { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-3); } }
-  .onboard { container-type: inline-size; display: grid; gap: var(--space-5); padding: var(--space-4); border-radius: var(--radius-lg); background: var(--bg-panel); border: 1px solid var(--line-panel); }
-  .ob-head h2 { font-size: var(--type-lg-size); line-height: var(--type-lg-line); }
-  .ob-head p { color: var(--text-secondary); }
-  .steps { display: grid; gap: var(--space-2); }
-  .steps li { display: grid; grid-template-columns: 28px 1fr; align-items: start; align-content: start; gap: var(--space-3); padding: var(--space-3) var(--space-4) var(--space-3) var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--line-subtle); color: var(--text-tertiary); }
-  .steps li.on { border-color: var(--line-strong); background: var(--bg-raised); color: var(--text-secondary); }
-  .steps li div:not(.ob-actions) { display: grid; gap: 2px; padding-top: var(--space-1); }
-  .steps b { color: var(--text-primary); font-weight: var(--weight-medium); }
-  .n { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--line-strong); font-variant-numeric: tabular-nums; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .on .n { border-color: var(--text-primary); background: var(--text-primary); color: var(--bg-panel); }
-  .ob-actions { grid-column: 2; display: flex; gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-1); }
-  .ob-alt { grid-column: 2; font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .ob-alt.held { visibility: hidden; }
-  .ob-link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
-  .ob-link:hover { text-decoration-color: var(--text-secondary); }
-  @container (min-width: 840px) {
-    .steps { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
-    .steps li { padding: var(--space-4); }
-    .ob-actions { margin-top: var(--space-2); }
-  }
 `;

@@ -184,7 +184,7 @@ export default function Rail(props: {
   detections: () => JSX.Element; timing: () => JSX.Element; where: string | null;
 }) {
   return (
-    <aside class="rail" aria-label="Model and results">
+    <aside class="rail" aria-label="Model and results" data-scrolls>
       <section class="sec" aria-label="Model">{props.pickers}</section>
       {props.inferenceOptions ? <section class="sec inf" aria-label="Inference options">{props.inferenceOptions}</section> : null}
       <section class="sec" aria-labelledby="pg-thresholds">
@@ -315,6 +315,7 @@ css`
   .ab-tools .ab-sides { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
   .rail {
     display: flex; flex-direction: column; max-height: var(--fit-h); overflow-y: auto; overscroll-behavior: contain;
+    scroll-padding-block: var(--space-4); --control-md: var(--control-lg);
     background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg);
   }
   .sec { padding: var(--space-4); }

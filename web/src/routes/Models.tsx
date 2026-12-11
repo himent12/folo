@@ -378,8 +378,9 @@ css`
   @media (pointer: coarse) { .ctl-sk { height: 44px; } }
   .scroll { overflow-x: auto; }
   td.r :global(.sk) { margin-left: auto; }
-  .group th { height: 32px; padding: 0 var(--space-4); background: var(--bg-raised); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); text-align: left; border-bottom: 1px solid var(--line-subtle); }
+  .group th { height: 36px; padding: 0 var(--space-4); background: var(--bg-raised); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); text-align: left; border-bottom: 1px solid var(--line-subtle); }
   .group th .faint { margin-left: var(--space-2); font-weight: var(--weight-regular); }
+  .g-name { font-weight: var(--weight-semibold); color: var(--text-primary); }
   .g-name:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
   .name-cell { max-width: 0; min-width: 160px; }
   .name-cell .name { display: block; }
@@ -387,7 +388,7 @@ css`
   .spec, .score, .src, td :global(.ident.src) { color: var(--text-secondary); }
   .score.strong { color: var(--text-primary); font-weight: var(--weight-medium); }
   .size-unit { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .best { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
+  .best { display: inline-block; margin-right: var(--space-2); padding: 0 var(--space-1-5); font-size: var(--type-sm-size); font-weight: var(--weight-medium); border-radius: var(--radius-sm); background: var(--success-muted); color: var(--success-text); }
   a.src { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: break-word; }
   .bench { min-width: 0; }
   .bench summary { display: flex; align-items: center; gap: var(--space-2); min-height: 40px; padding: var(--space-2) var(--space-4); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); cursor: pointer; list-style: none; transition: border-color var(--dur-fast) var(--ease-standard); }

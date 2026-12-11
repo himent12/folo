@@ -1,4 +1,4 @@
-/** Overview's Recent runs table: single-line rows dropping Architecture · dataset then Created as the panel narrows. */
+/** Overview's Recent runs table: single-line rows dropping Arch · dataset then Created as the panel narrows. */
 import Activity from '$icons/activity';
 import ArrowRight from '$icons/arrow-right';
 import { css, For } from 'fw';
@@ -43,7 +43,7 @@ export default function RecentRuns(props: RecentRunsProps) {
             <thead>
               <tr>
                 <th>Run</th>
-                <th class="hide-sm c-arch">Architecture · dataset</th>
+                <th class="hide-sm c-arch">Arch · dataset</th>
                 <th style:width="112px">Status</th>
                 <th class="hide-sm" style:width="120px">Progress</th>
                 <th class="r" style:width="128px">Best mAP50-95</th>

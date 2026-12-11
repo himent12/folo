@@ -197,7 +197,17 @@ export default function LineChart(props: LineChartProps) {
     else if (hover.get() === null) ptr.pinned.set(false);
   });
 
-  const compact = computed(() => width.get() > 0 && width.get() < 480);
+  // Leave the shared epoch readout in a single-series legend when it fits beside the value.
+  // Multi-series panels and narrow touch views use the axis pill instead.
+  const compact = computed(() => {
+    const w = width.get();
+    if (w <= 0 || w >= 480) return false;
+    const entries = keyed.get();
+    if (phone.current || !p.legendNote || entries.length !== 1 || p.legendBest) return true;
+    const only = entries[0]!, v = latest(only);
+    const item = 26 + legendMeasure(only.label) + legendMeasure(v == null ? '—' : fmtValue.get()(v));
+    return item + Math.max(96, legendMeasure(p.legendNote)) + 12 > w;
+  });
   const pill = computed(() => pillOf(compact.get(), hover.get(), width.get()));
   const summary = computed(() => seriesSummary(keyed.get()));
   const restNote = computed(() => (compact.get() && !phone.current ? undefined : p.legendNote));

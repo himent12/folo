@@ -155,24 +155,25 @@ export function DatasetCardSkeleton(props: { compact?: boolean }) {
 }
 
 css`
-  .card { position: relative; display: flex; flex-direction: column; min-width: 0; overflow: hidden; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); transition: border-color var(--dur-fast) var(--ease-standard); }
-  .card:hover { border-color: var(--line-strong); }
+  .card { position: relative; display: flex; flex-direction: column; min-width: 0; overflow: hidden; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+  .card:hover { border-color: var(--line-control); box-shadow: var(--shadow-sm); }
   .card:has(.name:focus-visible) { outline: var(--size-focus-ring) solid var(--focus); outline-offset: var(--size-focus-offset); }
-  .mosaic { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 1px; height: 136px; background: var(--line-subtle); border-bottom: 1px solid var(--line-subtle); }
+  .mosaic { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 2px; height: auto; aspect-ratio: 1.8; max-height: 240px; background: var(--line-subtle); border-bottom: 1px solid var(--line-subtle); }
   .tile { position: relative; display: flex; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg-inset); }
   .tile > :global(*) { flex: 1; }
   .none { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: var(--space-1); color: var(--text-tertiary); }
   .tile :global(.retry) { position: relative; z-index: 2; }
-  .body { display: grid; gap: var(--space-1); padding: var(--space-3) var(--space-4) var(--space-2); }
-  .name { display: block; font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); font-weight: var(--weight-medium); color: var(--text-primary); }
+  .body { display: grid; gap: var(--space-2); padding: var(--space-4) var(--space-4) var(--space-2); }
+  .name { display: block; font-size: var(--type-lg-size); line-height: var(--type-lg-line); letter-spacing: var(--type-lg-tracking); font-weight: var(--weight-semibold); color: var(--text-primary); }
   .name:focus-visible { outline: none; }
   .name::after { content: ''; position: absolute; inset: 0; z-index: 1; }
   .facts { display: flex; align-items: center; gap: var(--space-2); min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .tag { flex-shrink: 0; margin-left: auto; padding: 0 var(--space-1-5); border-radius: var(--radius-xs); background: var(--bg-active); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--control-xs); font-weight: var(--weight-medium); }
   .foot { position: relative; z-index: 2; pointer-events: none; display: flex; align-items: center; min-height: var(--control-sm); padding: 0 var(--space-4) var(--space-3); }
   .foot > :global(*) { flex: 1; min-width: 0; pointer-events: auto; }
-  .compact .mosaic { height: 112px; }
-  .compact .body { flex: 1; align-content: start; padding: var(--space-2) var(--space-3) var(--space-1); }
+  .compact .mosaic { height: 128px; aspect-ratio: auto; }
+  .compact .name { font-size: var(--type-md-size); line-height: var(--type-md-line); }
+  .compact .body { flex: 1; gap: var(--space-1); align-content: start; padding: var(--space-2) var(--space-3) var(--space-1); }
   .compact .facts { align-items: start; }
   .compact .facts .num { white-space: normal; }
   .compact .foot { padding: 0 var(--space-3) var(--space-2); }

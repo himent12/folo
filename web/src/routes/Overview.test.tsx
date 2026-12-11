@@ -39,6 +39,28 @@ const training = (t: HTMLElement, ready: (text: string) => boolean, what: string
 const txt = (sel: string, t: HTMLElement) => q(sel, t)?.textContent ?? '';
 
 describe('Overview', () => {
+  it('offers setup or a reversible demo, keeps boxes optional and survives a missing example image', async () => {
+    const { target } = open('empty');
+    const toggle = await until(() => q<HTMLInputElement>('figure input[role=switch]', target), 'example');
+    expect(toggle.checked).toBe(true);
+    expect(qa<HTMLAnchorElement>('.ob-actions a', target).map((a) => a.hash)).toEqual(['#/datasets?add=folder', '#/datasets?add=synthetic']);
+    toggle.click();
+    flush();
+    expect(toggle.checked).toBe(false);
+    q('figure img', target)!.dispatchEvent(new Event('error'));
+    flush();
+    expect(q('figure', target)).toBeNull();
+    expect(q('.ob-actions a', target)).not.toBeNull();
+
+    const { target: offline } = open('error');
+    const demo = await until(() => q<HTMLAnchorElement>('.demo a', offline), 'offline help');
+    const link = new URL(demo.href);
+    expect([link.origin, link.searchParams.get('mock'), link.searchParams.has('scenario')]).toEqual([location.origin, '1', false]);
+    expect(txt('.err .cmd code', offline)).toBe('folo serve');
+    expect(q('header a[href="#/runs/new"]', offline)).toBeNull();
+    expect(q('.err a[href="#/settings"]', offline)).not.toBeNull();
+  });
+
   it('shows watched running/starting/only-run states, idle loading skeleton, and dataset names without raw ids', async () => {
     const runs = await idleRuns();
     const run = runs.find((r) => r.status === 'completed')!;
@@ -296,6 +318,11 @@ describe('Overview', () => {
       qa('.legend li .name', card).map((n) => n.textContent),
     ]).toEqual([running.name, true, ['Epoch', 'mAP50-95 · latest', 'Throughput', 'Time left'], true, true, true, ['mAP50-95', 'mAP50', 'best']]);
     expect(q('.kpis .tile .sub', card)?.textContent).toMatch(/^\d+% complete$/);
+    const ranges = qa<HTMLButtonElement>('[aria-label="Chart range"] [role=radio]', card);
+    expect(ranges.map((b) => [b.textContent, b.getAttribute('aria-checked')])).toEqual([['So far', 'true'], [`All ${running.epochs}`, 'false']]);
+    ranges[1]!.click();
+    flush();
+    expect(ranges.map((b) => b.getAttribute('aria-checked'))).toEqual(['false', 'true']);
 
     const clApi = new MockApi('cloud-training', 0);
     const clRuns = await clApi.runs();
@@ -363,6 +390,7 @@ describe('Overview', () => {
       txt('.live .err .msg', tTok).includes('folo serve --token'), txt('.page .facts', tTok),
       qa('.live .err .acts button, .live .err .acts a', tTok).map((el) => el.textContent?.trim()),
     ]).toEqual(['connecting', TOKEN_WALL, true, null, null, true, 'Not connected', ['Retry', 'Connection settings']]);
+    expect(q('.live .err .cmd', tTok)).toBeNull();
     needsToken = false;
     const retryBtn = q<HTMLButtonElement>('.live .err .acts button', tTok)!;
     retryBtn.focus();

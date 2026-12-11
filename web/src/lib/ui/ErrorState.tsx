@@ -11,6 +11,7 @@ import { isOom, oomDetail } from '$lib/oom';
 import { href } from '$lib/router';
 import Button from './Button';
 import CodeText from './CodeText';
+import CommandLine from './CommandLine';
 import { isConnectRefused, isOffline } from './offline';
 import { forAgents, userHint } from './toast';
 
@@ -56,7 +57,7 @@ export function readOf(request: string | undefined): string | null {
   return LISTS[last]?.[0] ?? (before ? LISTS[before]?.[1] : undefined) ?? PARTS[last] ?? `the ${last.replace(/[-_]/g, ' ')}`;
 }
 
-export interface ErrorStateProps { error: unknown; retry?: () => void; title?: string; compact?: boolean; actions?: JSX.Element; hint?: string; }
+export interface ErrorStateProps { error: unknown; retry?: () => void; title?: string; compact?: boolean; featured?: boolean; actions?: JSX.Element; hint?: string; }
 
 export default function ErrorState(props: ErrorStateProps) {
   const offline = computed(() => isOffline(props.error)), connectRefused = computed(() => isConnectRefused(props.error)), gone = computed(() => goneOf(props.error));
@@ -80,7 +81,7 @@ export default function ErrorState(props: ErrorStateProps) {
   );
   const serverHint = computed(() => (props.error instanceof ApiError && props.error.hint ? sentence(props.error.hint) : undefined));
   const hint = computed(() => {
-    if (offline.get()) return 'Start `folo serve`, or check the server URL.';
+    if (offline.get()) return props.featured ? 'Check the server address or start a local server in your terminal.' : 'Start `folo serve`, or check the server URL.';
     if (gone.get()) return undefined;
     if (props.hint) return props.hint;
     const h = props.error instanceof ApiError ? userHint(props.error) : null;
@@ -101,12 +102,13 @@ export default function ErrorState(props: ErrorStateProps) {
   const list = computed(() => (headerHasList.get() ? undefined : gone.get()?.list));
 
   return (
-    <div class="err" class:compact={props.compact ?? false} class:gone={!!gone.get()} role={gone.get() ? 'status' : 'alert'} ref={(e) => (root = e)}>
+    <div class="err" class:compact={props.compact ?? false} class:featured={props.featured} class:gone={!!gone.get()} role={gone.get() ? 'status' : 'alert'} ref={(e) => (root = e)}>
       <div class="icon">{gone.get() ? <Crosshair size={16} strokeWidth={1.75} /> : <TriangleAlert size={16} strokeWidth={1.75} />}</div>
       <div class="text">
-        <p class="title">{heading.get()}</p>
+        {props.featured ? <h2 class="title">{heading.get()}</h2> : <p class="title">{heading.get()}</p>}
         <p class="msg"><CodeText text={message.get()} /></p>
         {hint.get() ? <p class="hint"><CodeText text={hint.get()!} /></p> : null}
+        {props.featured && offline.get() ? <CommandLine command="folo serve" label="Start a local FOLO server" /> : null}
         {code.get() || request.get() || detail.get() || hiddenHint.get() ? (
           <details class="code">
             <summary>Technical details</summary>
@@ -120,8 +122,8 @@ export default function ErrorState(props: ErrorStateProps) {
           <div class="acts cta-stack">
             {props.actions}
             {list.get() ? <Button size="sm" href={href(list.get()!.path)}>{list.get()!.label}</Button> : null}
-            {retry.get() ? <Button size="sm" icon={RotateCw} onclick={retry.get()}>Retry</Button> : null}
-            {offline.get() || connectRefused.get() ? <Button size="sm" variant="ghost" icon={Settings} href={href('/settings')}>Connection settings</Button> : null}
+            {retry.get() ? <Button size={props.featured ? 'lg' : 'sm'} variant={props.featured ? 'primary' : 'secondary'} icon={RotateCw} onclick={retry.get()}>Retry</Button> : null}
+            {offline.get() || connectRefused.get() ? <Button size={props.featured ? 'lg' : 'sm'} variant={props.featured ? 'secondary' : 'ghost'} icon={Settings} href={href('/settings')}>Connection settings</Button> : null}
           </div>
         ) : null}
       </div>
@@ -135,6 +137,11 @@ css`
   :global(.page) > .err { padding: var(--space-1) 0; }
   :global(.pad-md > .body) > .err.compact, :global(.pad-sm > .body) > .err.compact { padding: var(--space-1) 0 0; }
   .icon { color: var(--danger-text); padding-top: 2px; }
+  .featured { padding: 0; }
+  .featured .icon { display: none; }
+  .featured .text { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); overflow-wrap: anywhere; }
+  .featured .title { font-size: var(--type-xl-size); line-height: var(--type-xl-line); letter-spacing: var(--type-xl-tracking); font-weight: var(--weight-semibold); }
+  .featured .hint { color: var(--text-secondary); }
   .gone .icon { color: var(--text-tertiary); }
   .text { flex: 1; min-width: 0; display: grid; gap: 2px; }
   .title { font-weight: var(--weight-medium); color: var(--text-primary); }

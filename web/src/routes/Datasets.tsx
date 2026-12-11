@@ -36,7 +36,7 @@ import { datasetProblem, missingError, PROBLEM_LABEL, readDataset, type ListedDa
 
 export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
-export interface DatasetListState { format: Format; sort: SortKey; q: string; }
+export interface DatasetListState { format: Format; sort: SortKey; q: string; view?: 'grid' | 'list'; }
 
 const FORMATS: readonly Format[] = ['all', 'yolo', 'coco'];
 const SORTS: readonly SortKey[] = ['name', 'images', 'boxes', 'classes'];
@@ -47,6 +47,7 @@ export const DEFAULT_STATE: DatasetListState = { format: 'all', sort: 'name', q:
 export function readState(query: URLSearchParams): DatasetListState {
   const f = query.get('format'), s = query.get('sort');
   return {
+    ...(query.get('view') === 'list' ? { view: 'list' as const } : {}),
     format: f && FORMATS.includes(f as Format) ? (f as Format) : 'all',
     sort: s && SORTS.includes(s as SortKey) ? (s as SortKey) : 'name',
     q: (query.get('q') ?? '').replace(/[\r\n]+/g, ''),
@@ -56,10 +57,11 @@ export function readState(query: URLSearchParams): DatasetListState {
 /** Serializes list view state to a query string with defaults omitted, preserving unrelated params. */
 export function writeState(s: DatasetListState, preserve?: URLSearchParams): string {
   const q = new URLSearchParams();
-  if (preserve) for (const [k, v] of preserve.entries()) if (k !== 'format' && k !== 'sort' && k !== 'q') q.append(k, v);
+  if (preserve) for (const [k, v] of preserve.entries()) if (k !== 'format' && k !== 'sort' && k !== 'q' && k !== 'view') q.append(k, v);
   if (s.format !== 'all') q.set('format', s.format);
   if (s.sort !== 'name') q.set('sort', s.sort);
   if (s.q) q.set('q', s.q);
+  if (s.view === 'list') q.set('view', s.view);
   return q.toString();
 }
 
@@ -231,14 +233,16 @@ export default function Datasets() {
   const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
   const start = readState(startQuery);
   const query = signal(start.q), format = signal<Format>(start.format), sort = signal<SortKey>(start.sort);
+  const view = signal<'grid' | 'list'>(start.view ?? 'grid');
   const norm = (q: URLSearchParams) => writeState(readState(q));
   let written = norm(startQuery);
   onCleanup(() => { if (router.location.name === 'dataset') leftForDataset(router.entry, written); });
   effect(() => {
-    const next = writeState({ format: format.get(), sort: sort.get(), q: query.get() });
+    const state = { format: format.get(), sort: sort.get(), q: query.get(), view: view.get() };
+    const next = writeState(state);
     if (next === written || untrack(() => router.route.name) !== 'datasets' || untrack(() => router.location.name) !== 'datasets') return;
     written = next;
-    const full = writeState({ format: format.peek(), sort: sort.peek(), q: query.peek() }, untrack(() => router.route.query));
+    const full = writeState(state, untrack(() => router.route.query));
     router.go(`/datasets${full ? `?${full}` : ''}`, { replace: true });
   });
   effect(() => {
@@ -246,7 +250,7 @@ export default function Datasets() {
     if (r.name !== 'datasets' || norm(r.query) === written) return;
     const st = readState(r.query);
     written = norm(r.query);
-    format.set(st.format); sort.set(st.sort); query.set(st.q);
+    format.set(st.format); sort.set(st.sort); query.set(st.q); view.set(st.view ?? 'grid');
   });
 
   const searchEl = signal<HTMLInputElement | undefined>(undefined);
@@ -330,6 +334,11 @@ export default function Datasets() {
               options={FORMATS.map((v) => ({ value: v, label: FORMAT_LABELS[v], meta: listed.data?.length ? String(formatCounts.get()[v]) : undefined }))}
             />
           </div>{' '}
+          {!phone.current ? (
+            <div class="lt-view">
+              <Segmented label="Dataset view" bind:value={view} options={[{ value: 'grid', label: 'Grid' }, { value: 'list', label: 'List' }]} />
+            </div>
+          ) : null}
           <div class="lt-sort">
             <label for="datasets-sort">Sort</label>
             <Select id="datasets-sort" label="Sort datasets" bind:value={sort} disabled={!hasData.get()} options={SORT_OPTIONS} />
@@ -339,8 +348,8 @@ export default function Datasets() {
           </div>
         </div>{' '}
         {hasRows.get() ? (
-          phone.current ? (
-            <div class="phone-list">
+          phone.current || view.get() === 'list' ? (
+            <div class="dataset-list" class:phone-list={phone.current}>
               <Panel pad="none">
                 {listed.data ? (
                   <ul class="rows" aria-label="Datasets">
@@ -354,6 +363,7 @@ export default function Datasets() {
                                 <Meta><span>{cardFacts(d())}</span><span>{d().format.toUpperCase()}</span></Meta>
                               </span>
                             </span>
+                            {!phone.current ? <span class="split num">{count(d().splits.train, 'training image')} · {count(d().splits.val, 'validation image')}</span> : null}
                           </a>{' '}
                           {d().problem ? (
                             <span class="m-side"><Badge tone="warning">{PROBLEM_LABEL[d().problem!]}</Badge></span>
@@ -383,7 +393,7 @@ export default function Datasets() {
               </Panel>
             </div>
           ) : (
-            <ul class="cards" aria-label="Datasets" aria-busy={!listed.data && !listed.error}>
+            <ul class="cards" class:pairs={shown.get().length === 4} aria-label="Datasets" aria-busy={!listed.data && !listed.error}>
               {listed.data ? (
                 <For each={shown.get()} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} />}</For>
               ) : (
@@ -441,13 +451,27 @@ css`
   .lt-sort label { flex-shrink: 0; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .lt-sort :global(.select) { width: 160px; }
   .list-toolbar .lt-search { margin-left: 0; }
+  @media (min-width: 1024px) { .list-toolbar .lt-search { flex: 0 1 240px; min-width: 184px; } }
   @media (max-width: 1023px) { .lt-sort { margin-left: 0; } }
   @media (max-width: 767px) { .lt-sort { flex-basis: 100%; } .lt-sort :global(.select) { flex: 1; width: auto; } }
   .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: var(--space-4); }
-  @media (min-width: 768px) { .phone-list { display: none; } }
+  @media (min-width: 768px) {
+    /* Four cards read as two pairs, with enough width to inspect the preview boxes. */
+    .cards.pairs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dataset-list .m-row > a { align-items: center; gap: var(--space-4); }
+    .dataset-list .rows .m-row { min-height: 64px; column-gap: var(--space-6); }
+    .dataset-list .m-row:hover { background: var(--bg-hover); }
+    .dataset-list .m-row:has(> a:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--radius-md); }
+    .dataset-list .m-row > a:focus-visible { outline: 0; }
+    .split { font-size: var(--type-sm-size); color: var(--text-secondary); text-align: right; overflow-wrap: anywhere; max-width: 50%; }
+    .dataset-list .m-strip { width: 164px; }
+    .dataset-list .name { font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
+  }
   @media (max-width: 767px) { .cards { display: none; } }
   .state { display: flex; flex-direction: column; }
-  .rows { display: block; }
+  .rows { display: block; border-radius: inherit; }
+  .rows li:first-child { border-start-start-radius: inherit; border-start-end-radius: inherit; }
+  .rows li:last-child { border-end-start-radius: inherit; border-end-end-radius: inherit; }
   .rows .name { font-weight: var(--weight-medium); }
   .rows li + li { border-top: 1px solid var(--line-subtle); }
   .rows .m-row, .rows .row-sk { position: relative; display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }

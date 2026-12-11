@@ -10,6 +10,23 @@ import {
 /** @type {Scene[]} */
 export const overviewScenes = [
   { name: 'overview', path: '/', advance: 4000, viewports: VP_WIDE },
+  {
+    name: 'overview-all-epochs', path: '/', advance: 4000, viewports: VP_DM,
+    setup: async (page) => {
+      await clickWhen(page, '.live [aria-label="Chart range"] button:last-child');
+      await until(page, '.live [aria-label="Chart range"] button:last-child[aria-checked="true"]');
+      await park(page);
+    },
+  },
+  {
+    name: 'overview-example', path: '/', search: 'scenario=empty', viewports: VP_ALL_S,
+    setup: async (page) => {
+      await until(page, 'figure [data-box]');
+      await clickWhen(page, 'figure .switch');
+      await page.locator('figure [data-box]').first().waitFor({ state: 'detached', timeout: 3000 });
+      await park(page);
+    },
+  },
   { name: 'overview-train-split', path: '/', search: 'scenario=train-split', viewports: VP_ALL },
   { name: 'overview-cloud-upload', path: '/', search: 'scenario=cloud-upload', fullPage: false, advance: 4000, viewports: VP_ALL },
 ];

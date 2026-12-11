@@ -1,6 +1,7 @@
 // Sticky top bar (breadcrumbs, offline notice, command palette trigger, theme toggle) + shared FOLO Studio Logo.
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
+import Keyboard from '$icons/keyboard';
 import Monitor from '$icons/monitor';
 import Moon from '$icons/moon';
 import Search from '$icons/search';
@@ -11,9 +12,11 @@ import { prefs } from '$lib/prefs';
 import { href } from '$lib/router';
 import Button from '$lib/ui/Button';
 import Kbd from '$lib/ui/Kbd';
+import { keyPrefs } from '$lib/ui/keyPrefs';
 import { tooltip } from '$lib/ui/tooltip';
 import { page } from './crumbs';
 import OfflineNotice from './OfflineNotice';
+import { showShortcuts } from './shortcuts';
 
 export interface LogoProps { size?: number; wordmark?: boolean; product?: string }
 
@@ -75,9 +78,13 @@ export default function Topbar(props: { onsearch: () => void }) {
       <OfflineNotice />
       <div class="actions">
         <button class="search" onclick={() => props.onsearch()} aria-label="Search and commands" aria-keyshortcuts="Control+K Meta+K">
-          <Search size={14} strokeWidth={1.75} aria-hidden="true" />
+          <Search size={16} strokeWidth={1.75} aria-hidden="true" />
           <span class="search-label">Search or jump to…</span>
           <span class="search-keys"><Kbd keys="Mod+K" subtle /></span>
+        </button>
+        <button class="shortcuts" type="button" aria-label="Keyboard shortcuts" onclick={showShortcuts} use:tooltip={{ text: 'Keyboard shortcuts', keys: keyPrefs.singleKeys ? '?' : undefined, side: 'bottom' }}>
+          <Keyboard size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span>Shortcuts</span>
         </button>
         <span class="theme-wrap" use:tooltip={{ text: themeTip.get(), side: 'bottom' }}>
           <Button variant="ghost" icon={themeIcon.get()} aria-label={themeAria.get()} onclick={() => prefs.cycleTheme()} />
@@ -92,8 +99,8 @@ css`
   .logo { display: inline-flex; align-items: center; color: var(--text-primary); }
   .lockup { align-items: baseline; gap: var(--space-1-5); }
   .dot { fill: var(--accent-solid); }
-  .product { color: var(--text-tertiary); font-size: var(--type-md-size); font-weight: var(--weight-regular); line-height: 1; white-space: nowrap; }
-  .topbar { position: sticky; top: 0; z-index: var(--z-sticky); height: var(--size-topbar); display: flex; align-items: center; gap: var(--space-4); padding: 0 var(--space-4) 0 var(--space-6); background: color-mix(in srgb, var(--bg-app) 86%, transparent); backdrop-filter: blur(12px) saturate(1.4); border-bottom: 1px solid var(--line-subtle); }
+  .product { color: var(--text-secondary); font-size: var(--type-lg-size); font-weight: var(--weight-medium); letter-spacing: -0.02em; line-height: 1; white-space: nowrap; }
+  .topbar { position: sticky; top: 0; z-index: var(--z-sticky); height: var(--size-topbar); display: flex; align-items: center; gap: var(--space-4); padding: 0 var(--space-4) 0 var(--space-6); background: color-mix(in srgb, var(--bg-panel) 94%, transparent); backdrop-filter: blur(12px) saturate(1.4); border-bottom: 1px solid var(--line-default); }
   .mobile-logo, .mobile-back, .mobile-only { display: none; }
   .crumbs { display: flex; align-items: center; gap: var(--space-1-5); min-width: 0; flex: 1; }
   .crumbs li { display: flex; align-items: center; min-width: 0; color: var(--text-tertiary); }
@@ -106,17 +113,26 @@ css`
   .crumbs li:not(.last):not(.sep) { flex-shrink: 0; }
   .actions { display: flex; align-items: center; gap: var(--space-2); }
   .theme-wrap { display: inline-flex; }
-  .search { display: flex; align-items: center; gap: var(--space-2); height: var(--control-md); width: 280px; padding: 0 var(--space-1) 0 var(--space-2); border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-raised); color: var(--text-tertiary); font-size: var(--type-sm-size); transition: border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+  .shortcuts { display: inline-flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-2); border-radius: var(--radius-md); height: var(--control-lg); font-weight: var(--weight-medium); color: var(--text-secondary); }
+  .shortcuts:hover { background: var(--bg-hover); color: var(--text-primary); }
+  @media (min-width: 1024px) {
+    .crumbs.top ~ .actions { display: contents; }
+    .crumbs.top ~ .actions .search { order: -1; }
+    .crumbs:not(.top) ~ .actions .shortcuts span { display: none; }
+    .theme-wrap { padding-left: var(--space-3); border-left: 1px solid var(--line-default); }
+  }
+  .search { display: flex; align-items: center; gap: var(--space-2); height: var(--size-row); width: clamp(260px, 25vw, 400px); padding: 0 var(--space-2) 0 var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-app); color: var(--text-secondary); font-size: var(--type-base-size); transition: border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   .search:hover { border-color: var(--line-strong); color: var(--text-secondary); }
   .search-label { flex: 1; text-align: left; }
   @media (max-width: 1023px) {
     .search { width: var(--control-md); padding: 0; justify-content: center; border-color: transparent; background: none; }
     .search:hover { background: var(--bg-hover); }
-    .search-label, .search-keys { display: none; }
+    .search-label, .search-keys, .shortcuts span { display: none; }
   }
-  @media (max-width: 1023px) and (pointer: coarse) { .search { width: 44px; height: 44px; } }
+  @media (max-width: 1023px) and (pointer: coarse) { .search, .shortcuts { width: 44px; height: 44px; justify-content: center; } }
   @media (max-width: 767px) {
     .topbar { padding: 0 var(--space-2) 0 var(--space-4); gap: var(--space-3); }
+    .shortcuts { display: none; }
     .mobile-logo, .mobile-only { display: inline-flex; }
     .mobile-back { display: grid; place-items: center; width: 44px; height: 44px; margin-left: calc(-1 * var(--space-3)); margin-right: calc(-1 * var(--space-2)); border-radius: var(--radius-md); color: var(--text-secondary); }
     .mobile-back:hover { background: var(--bg-hover); color: var(--text-primary); }

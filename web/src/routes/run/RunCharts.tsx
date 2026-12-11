@@ -13,6 +13,7 @@ import ErrorState from '$lib/ui/ErrorState';
 import InfoButton from '$lib/ui/InfoButton';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
+import ChartRange from './ChartRange';
 import Skeleton from '$lib/ui/Skeleton';
 import Stat from '$lib/ui/Stat';
 import { tooltip } from '$lib/ui/tooltip';
@@ -190,7 +191,7 @@ export function RunChart(props: RunChartProps) {
       class="run-chart"
       actions={
         kind === 'map' && live.get()
-          ? () => <Segmented size="sm" label="Chart range" bind:value={m.horizon} options={[{ value: 'observed', label: 'So far' }, { value: 'full', label: `All ${m.run().epochs}` }]} />
+          ? () => <ChartRange model={m} />
           : kind === 'loss'
             ? () => (
                 <>

@@ -22,9 +22,9 @@ export default function ConnectionStatus(props: { collapsed: boolean }) {
 
   return (
     <a href={href('/settings')} class={`conn ${demoErr.get() || (!demoSlow.get() && hub.offline) ? 'offline' : hub.mode}`} class:collapsed={props.collapsed} aria-label={props.collapsed ? label.get() : undefined} use:tooltip={{ text: props.collapsed ? `${label.get()}. ${detail.get()}` : detail.get(), side: props.collapsed ? 'right' : 'top' }}>
-      {props.collapsed && demoErr.get() ? <TriangleAlert class="glyph" size={14} strokeWidth={2} aria-hidden="true" />
-        : props.collapsed && !demoSlow.get() && hub.offline ? <WifiOff class="glyph" size={14} strokeWidth={2} aria-hidden="true" />
-        : props.collapsed && !demoSlow.get() && hub.mode === 'mock' && !hub.offline ? <FlaskConical class="glyph" size={14} strokeWidth={2} aria-hidden="true" />
+      {demoErr.get() ? <TriangleAlert class="glyph" size={14} strokeWidth={2} aria-hidden="true" />
+        : !demoSlow.get() && hub.offline ? <WifiOff class="glyph" size={14} strokeWidth={2} aria-hidden="true" />
+        : !demoSlow.get() && hub.mode === 'mock' && !hub.offline ? <FlaskConical class="glyph" size={14} strokeWidth={2} aria-hidden="true" />
         : <span class="dot" aria-hidden="true"></span>}
       {!props.collapsed ? <span class="line"><span class="label">{label.get()}</span>{version.get() ? <span class="ver num">{` · ${version.get()}`}</span> : null}</span> : null}
       <span class="sr-only">{detail.get()}</span>
@@ -34,6 +34,7 @@ export default function ConnectionStatus(props: { collapsed: boolean }) {
 
 css`
   .conn { display: inline-flex; align-items: center; gap: 8px; height: var(--control-md); padding: 0 8px; border-radius: var(--radius-md); color: var(--text-tertiary); font-size: var(--type-sm-size); min-width: 0; flex: 1; }
+  .label { color: var(--text-secondary); font-weight: var(--weight-medium); }
   .conn.collapsed { flex: none; justify-content: center; width: var(--control-md); padding: 0; }
   .conn:hover { background: var(--bg-hover); color: var(--text-secondary); }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-tertiary); flex-shrink: 0; }

@@ -53,11 +53,11 @@ css`
   .title-line { grid-column: 1; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-width: 0; }
   .badge-slot { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
   .lead { display: flex; align-items: center; gap: var(--space-2); margin-bottom: 2px; }
-  h1 { font-size: var(--type-xl-size); line-height: var(--type-xl-line); letter-spacing: var(--type-xl-tracking); font-weight: var(--type-xl-weight); overflow-wrap: anywhere; }
+  h1 { font-size: var(--type-2xl-size); line-height: var(--type-2xl-line); letter-spacing: -0.03em; font-weight: var(--type-2xl-weight); overflow-wrap: anywhere; }
   h1:focus-visible { outline: none; }
-  .sub { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .sub { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-width: 0; font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-secondary); }
   .actions { grid-column: 2; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); flex-wrap: nowrap; min-width: 0; }
-  @media (min-width: 768px) and (pointer: fine) { .actions :global(.btn:not(.sm)) { --h: var(--control-lg); } }
+  @media (min-width: 768px) and (pointer: fine) { .actions :global(.btn:not(.sm)) { --h: var(--size-row); } }
   .actions:empty, .more-phone, .phone-only { display: none; }
   .more-wide { display: contents; }
   @keyframes in { from { opacity: 0; } }
@@ -73,6 +73,7 @@ css`
     header.one-row .titles { flex: 1; }
     header.inline .actions, header.one-row .actions { flex-wrap: nowrap; flex-shrink: 0; }
     .lead { flex-wrap: wrap; row-gap: var(--space-1); }
+    .sub { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
     .sub.phone-only { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   }

@@ -246,9 +246,25 @@ const qaChecks = (/** @type {import('playwright-core').Page} */ page) =>
       if (e.matches('dialog, [popover], [role=menu], [role=dialog], [role=tooltip]')) return true;
       const cs = getComputedStyle(e);
       if (cs.position === 'fixed') return true;
-      if (cs.position === 'sticky') { const top = parseFloat(cs.top); return Number.isFinite(top) && Math.abs(e.getBoundingClientRect().top - top) < 1.5; }
+      if (cs.position === 'sticky') {
+        const top = parseFloat(cs.top);
+        if (!Number.isFinite(top)) return false;
+        // A sticky table header pins to its scrolling container, which can start below the page header.
+        const parent = e.parentElement?.closest('[data-scrolls]');
+        const origin = parent && parent.scrollTop > 0 ? parent.getBoundingClientRect().top + parent.clientTop : 0;
+        return Math.abs(e.getBoundingClientRect().top - origin - top) < 1.5;
+      }
       return false;
     });
+    // A class in a long precision-recall table, for example, can be outside its own scrollport
+    // but inside the page viewport. Only hit-test the visible part. Still report hidden/clip
+    // overflow and controls under a sibling within the scrollport.
+    const outsideScroller = (/** @type {Element} */ el, /** @type {number} */ y) =>
+      anyAncestor(el.parentElement, document.body, (e) => {
+        if (!e.hasAttribute('data-scrolls') || e.scrollHeight <= e.clientHeight || !['auto', 'scroll'].includes(getComputedStyle(e).overflowY)) return false;
+        const top = e.getBoundingClientRect().top + e.clientTop;
+        return y < top || y >= top + e.clientHeight;
+      });
     for (const el of document.querySelectorAll('main button, main select, main input:not([type=hidden]), main [role=tab], main [role=radio], main [role=radiogroup], main a.btn')) {
       if (!shown(el) || getComputedStyle(el).pointerEvents === 'none') continue;
       const r = el.getBoundingClientRect();
@@ -256,7 +272,7 @@ const qaChecks = (/** @type {import('playwright-core').Page} */ page) =>
       for (const [x, y] of [[r.left + r.width / 2, r.top + r.height / 2], [r.left + r.width / 2, r.top + 3], [r.left + r.width / 2, r.bottom - 3], [r.left + 3, r.top + r.height / 2], [r.right - 3, r.top + r.height / 2]]) {
         if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
         const hit = document.elementFromPoint(x, y);
-        if (!hit || hit === el || el.contains(hit) || hit.contains(el) || allowedCover(hit)) continue;
+        if (!hit || hit === el || el.contains(hit) || hit.contains(el) || allowedCover(hit) || outsideScroller(el, y)) continue;
         cover.push({ selector: `covered: ${shortTag(el, 2, false)} "${labelOf(el, 32)}" under ${shortTag(hit, 2, false)} "${labelOf(hit, 32)}"`, text: '' });
         break;
       }

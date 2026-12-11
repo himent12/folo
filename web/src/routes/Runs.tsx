@@ -445,9 +445,9 @@ css`
   .runs :is(th, td):nth-child(2) { padding-left: var(--space-2); }
   .hit { position: absolute; inset: 0; display: flex; align-items: center; padding-left: var(--space-3); cursor: pointer; }
   .hit:has(> input:disabled), .r-check:has(> input:disabled) { cursor: not-allowed; }
-  .runs input[type='checkbox'] { width: 14px; height: 14px; margin: 0; accent-color: var(--text-primary); cursor: pointer; }
+  .runs input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
   .runs input[type='checkbox']:disabled { cursor: not-allowed; pointer-events: none; }
-  .runs .check input { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+  .runs .check input { opacity: 0.7; transition: opacity var(--dur-fast) var(--ease-standard); }
   .runs tbody tr:is(:hover, :focus-within, .on) .check input,
   .runs.picking .check input,
   .runs .check input:focus-visible { opacity: 1; }
