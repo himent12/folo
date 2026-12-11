@@ -165,15 +165,24 @@ class LiveEngineClient:
     """Binary-framed stdin/stdout RPC client driving `omni-poe2 live --stdin-frames`."""
 
     def __init__(self, cmd: list[str]) -> None:
-        self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
-        )
+        popen_kw: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "bufsize": 0,
+        }
+        if sys.platform == "win32":
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kw["start_new_session"] = True
+        self.proc = subprocess.Popen(cmd, **popen_kw)
         assert self.proc.stdin and self.proc.stdout and self.proc.stderr
         self._stderr_lock = threading.Lock()
         self._stderr: deque[str] = deque(maxlen=200)
         self._worker_owned = False
         self._rpc_closed = False
-        threading.Thread(target=self._drain_stderr, name="folo-live-stderr", daemon=True).start()
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, name="folo-live-stderr", daemon=True)
+        self._stderr_thread.start()
         try:
             status, payload, _ = read_response(self.proc.stdout)
         except Exception as exc:
@@ -188,13 +197,33 @@ class LiveEngineClient:
         self.model_res = (int(res[0]), int(res[1]))
 
     def _drain_stderr(self) -> None:
-        """Drain child stderr into a bounded deque without blocking console I/O."""
+        """Drain child stderr in bounded 4 KiB chunks into a bounded deque (no unbounded line alloc)."""
         stderr = self.proc.stderr
         if stderr is None:
             return
+        max_line_bytes = 4096
+        buf = bytearray()
         try:
-            for raw in stderr:
-                line = raw.decode("utf-8", errors="replace").rstrip()
+            while True:
+                chunk = stderr.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl >= 0:
+                        raw_line = bytes(buf[: min(nl, max_line_bytes)])
+                        del buf[: nl + 1]
+                    elif len(buf) >= max_line_bytes:
+                        raw_line = bytes(buf[:max_line_bytes])
+                        del buf[:max_line_bytes]
+                    else:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    with self._stderr_lock:
+                        self._stderr.append(line)
+            if buf:
+                line = bytes(buf[:max_line_bytes]).decode("utf-8", errors="replace").rstrip("\r\n")
                 with self._stderr_lock:
                     self._stderr.append(line)
         except Exception:
@@ -271,24 +300,47 @@ class LiveEngineClient:
                     s.close()
 
     def terminate_process(self, *, wait_timeout: float = 1.0) -> None:
-        """Terminate/kill the subprocess without touching RPC pipes (safe from any thread)."""
+        """Terminate/kill the subprocess tree without touching RPC pipes (safe from any thread)."""
         if self.proc.poll() is None:
+            if sys.platform == "win32":
+                # Kill entire process tree (crucial if launched via `cargo run` wrapper holding pipes open).
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3.0,
+                        check=False,
+                    )
+            else:
+                import signal
+
+                with contextlib.suppress(Exception):
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
             with contextlib.suppress(Exception):
                 self.proc.terminate()
             try:
                 self.proc.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
+                if sys.platform != "win32":
+                    import signal
+
+                    with contextlib.suppress(Exception):
+                        os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
                 with contextlib.suppress(Exception):
                     self.proc.kill()
                 with contextlib.suppress(Exception):
                     self.proc.wait(timeout=1.5)
 
     def wait_or_terminate(self, *, graceful_timeout: float = 2.5) -> None:
-        """Wait for clean subprocess exit after RPC shutdown, escalating to terminate/kill on timeout."""
+        """Wait for clean subprocess exit after RPC shutdown, escalating to process-tree kill on timeout."""
         try:
             self.proc.wait(timeout=graceful_timeout)
         except subprocess.TimeoutExpired:
             self.terminate_process(wait_timeout=1.0)
+        if getattr(self, "_stderr_thread", None) is not None:
+            with contextlib.suppress(Exception):
+                self._stderr_thread.join(timeout=0.3)
         if self.proc.stderr is not None:
             with contextlib.suppress(Exception):
                 self.proc.stderr.close()
@@ -346,13 +398,15 @@ class AsyncInferenceWorker:
             self._reset_gen += 1
             self._reset_req = True
             self._pending = None
+            # Acquire `_lock` strictly inside `_cond` (consistent `_cond` -> `_lock` order) so
+            # `_run()` can never publish pre-reset telemetry after `request_reset()` clears it.
+            with self._lock:
+                self._tel = None
+                self._imag = None
+                self._src_frame = None
+                self._err = None
+                self._hz = 0.0
             self._cond.notify()
-        with self._lock:
-            self._tel = None
-            self._imag = None
-            self._src_frame = None
-            self._err = None
-            self._hz = 0.0
 
     def snapshot(self) -> tuple[dict[str, Any] | None, Image.Image | None, Image.Image | None, str | None, float]:
         """Return `(telemetry, imagined_rgb, source_frame, error_msg, live_hz)`."""
@@ -398,10 +452,13 @@ class AsyncInferenceWorker:
                     if self._stop:
                         break
                     do_reset = self._reset_req
-                    job = None if do_reset else self._pending
                     job_gen = self._reset_gen
-                    self._reset_req = False
-                    self._pending = None
+                    if do_reset:
+                        self._reset_req = False
+                        job = None
+                    else:
+                        job = self._pending
+                        self._pending = None
 
                 try:
                     if do_reset:
@@ -409,12 +466,14 @@ class AsyncInferenceWorker:
                         last_infer_start = None
                         ema_dt = 0.0
                         self.client.reset()
-                        with self._lock:
-                            self._tel = None
-                            self._imag = None
-                            self._src_frame = None
-                            self._err = None
-                            self._hz = 0.0
+                        with self._cond:
+                            if job_gen == self._reset_gen and not self._reset_req:
+                                with self._lock:
+                                    self._tel = None
+                                    self._imag = None
+                                    self._src_frame = None
+                                    self._err = None
+                                    self._hz = 0.0
                     elif job is not None:
                         frame_pil: Image.Image = job["frame_pil"]
                         last_infer_start = time.monotonic()
@@ -435,19 +494,19 @@ class AsyncInferenceWorker:
                         ema_dt = dt if ema_dt <= 0.0 else (0.75 * ema_dt + 0.25 * dt)
                         with self._cond:
                             stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
-                        if not stale:
-                            with self._lock:
-                                self._tel = tel
-                                self._imag = imag
-                                self._src_frame = frame_pil
-                                self._err = None
-                                self._hz = 1.0 / ema_dt
+                            if not stale:
+                                with self._lock:
+                                    self._tel = tel
+                                    self._imag = imag
+                                    self._src_frame = frame_pil
+                                    self._err = None
+                                    self._hz = 1.0 / ema_dt
                 except Exception as exc:
                     with self._cond:
-                        stopping = self._stop
-                    if not stopping:
-                        with self._lock:
-                            self._err = str(exc)
+                        stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
+                        if not stale:
+                            with self._lock:
+                                self._err = str(exc)
         finally:
             if hasattr(self.client, "shutdown_rpc"):
                 self.client.shutdown_rpc()

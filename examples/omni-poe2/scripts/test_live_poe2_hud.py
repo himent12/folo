@@ -8,6 +8,7 @@ import io
 import json
 import struct
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -25,6 +26,7 @@ if _SCRIPT_DIR not in sys.path:
 import live_poe2_capture as cap
 import live_poe2_hud as hud_mod
 import live_poe2_render as rnd
+import live_poe2_rpc as rpc
 
 
 def make_poe2_frame(
@@ -639,6 +641,92 @@ class TestHudInvalidBranchesAndCliWin32(unittest.TestCase):
             self.assertIsNone(cap.find_window_client_rect("__folo_nonexistent_window_99999__"))
             with self.assertRaises(ValueError):
                 cap.ScreenCaptureSource(monitor=99)
+
+    def test_round2_regressions_samefile_blackout_bounded_stderr_and_post_reset_frame0(self):
+        # 1. Same-file guard rejects --headless-out / --record pointing to --video
+        with tempfile.TemporaryDirectory() as td:
+            vid = Path(td) / "clip.mp4"
+            vid.write_bytes(b"fake")
+            ap = hud_mod.build_arg_parser()
+            with self.assertRaises(SystemExit):
+                hud_mod.validate_cli_args(ap, ap.parse_args(["--video", str(vid), "--headless-out", str(vid)]))
+            with self.assertRaises(SystemExit):
+                hud_mod.validate_cli_args(ap, ap.parse_args(["--video", str(vid), "--record", str(vid)]))
+
+        # 2. Blackout transition suppresses false Skill Burst (action 6)
+        ext = cap.LiveSignalExtractor()
+        rng = np.random.default_rng(7)
+        textured = rng.integers(50, 220, size=(360, 640, 3), dtype=np.uint8)
+        black = np.zeros((360, 640, 3), dtype=np.uint8)
+        ext.update(textured)
+        _, _, act_black, _, _ = ext.update(black)
+        self.assertEqual(act_black, 0, "blackout frame must not trigger false Skill Burst (action 6)")
+
+        # 3. Bounded stderr chunk drain caps huge unterminated diagnostic lines
+        class _FakeStderr:
+            def __init__(self, data: bytes) -> None:
+                self._mv = memoryview(data)
+                self._pos = 0
+
+            def read(self, n: int = -1) -> bytes:
+                if self._pos >= len(self._mv):
+                    return b""
+                end = len(self._mv) if n < 0 else min(len(self._mv), self._pos + n)
+                out = bytes(self._mv[self._pos : end])
+                self._pos = end
+                return out
+
+        fake_client = object.__new__(rpc.LiveEngineClient)
+        fake_client.proc = mock.MagicMock(stderr=_FakeStderr(b"X" * 20000 + b"\nshort\n"))
+        fake_client._stderr_lock = threading.Lock()
+        fake_client._stderr = rpc.deque(maxlen=200)
+        fake_client._drain_stderr()
+        lines = fake_client.recent_stderr()
+        self.assertTrue(all(len(ln) <= 4096 for ln in lines))
+        self.assertEqual(lines[-1], "short")
+
+        # 4. Post-reset frame 0 submitted right after request_reset() is preserved (not dropped)
+        #    and stale pre-reset result is never published after request_reset()
+        gate = threading.Event()
+        in_infer = threading.Event()
+        seen_ticks: list[int] = []
+
+        class _SyncClient:
+            def infer(self, frame_pil, **_kw):
+                idx = len(seen_ticks)
+                seen_ticks.append(idx)
+                if idx == 0:
+                    in_infer.set()
+                    gate.wait(timeout=2.0)
+                return {"tick_idx": idx, "chosen_action_id": 0, "action_branches": []}, None
+
+            def reset(self):
+                return {"reset": True}
+
+            def shutdown_rpc(self):
+                pass
+
+        worker = rpc.AsyncInferenceWorker(_SyncClient(), model_hz=0.0)
+        try:
+            f0 = Image.new("RGB", (64, 36), (10, 20, 30))
+            f_post = Image.new("RGB", (64, 36), (40, 50, 60))
+            worker.submit({"frame_pil": f0})
+            self.assertTrue(in_infer.wait(timeout=2.0))
+            worker.request_reset()
+            worker.submit({"frame_pil": f_post})
+            gate.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                tel, _, src_f, _, _ = worker.snapshot()
+                if tel is not None:
+                    self.assertEqual(tel["tick_idx"], 1, "stale pre-reset tick 0 must never be published")
+                    self.assertIs(src_f, f_post, "post-reset frame 0 must be inferred and published")
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("post-reset frame 0 was dropped instead of inferred")
+        finally:
+            worker.stop()
 
 
 if __name__ == "__main__":

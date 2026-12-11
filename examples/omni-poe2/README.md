@@ -290,16 +290,6 @@ Simulator surfaced **nine** concrete engineering opportunities, which have since
    Windows builds, while `folo-omni` lacked a `[profile.dev.package]` override. The root `Cargo.toml` now uses
    `lto = "thin"` in `[profile.release]` and compiles `folo-omni` at `opt-level = 3` in `[profile.dev.package]`.
 
-## Related docs
-
-- [docs/OMNI.md](../../docs/OMNI.md): FOLO-Omni architecture, bridges, training modes, and inference engines.
-- [examples/omni-dashcam/README.md](../omni-dashcam/README.md): real-world urban dashcam Vision + World + RL/MPC pipeline.
-- [examples/omni-arena/README.md](../omni-arena/README.md): synthetic 6-axis Vision + World showdown.
-- [examples/colab/README.md](../colab/README.md): running FOLO training and GPU labeling on Google Colab.
-- [examples/README.md](../README.md): all worked FOLO examples.
-
----
-
 ## Live Read-Only PoE2 Tactical Co-Pilot HUD
 
 `omni-poe2 live` + `examples/omni-poe2/scripts/live_poe2_hud.py` run the trained `FoloOmniModel`
@@ -390,3 +380,13 @@ python examples/omni-poe2/scripts/live_poe2_hud.py \
 | `S` | Toggle frame-locked viewport sync (lock viewport pixels to the exact inference frame) |
 | `P` | Pause / resume live capture |
 | `R` | Start / stop H.264 MP4 HUD recording (requires `av`) |
+
+---
+
+## Related docs
+
+- [docs/OMNI.md](../../docs/OMNI.md): FOLO-Omni architecture, bridges, training modes, and inference engines.
+- [examples/omni-dashcam/README.md](../omni-dashcam/README.md): real-world urban dashcam Vision + World + RL/MPC pipeline.
+- [examples/omni-arena/README.md](../omni-arena/README.md): synthetic 6-axis Vision + World showdown.
+- [examples/colab/README.md](../colab/README.md): running FOLO training and GPU labeling on Google Colab.
+- [examples/README.md](../README.md): all worked FOLO examples.

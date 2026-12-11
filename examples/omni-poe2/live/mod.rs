@@ -371,36 +371,41 @@ impl LiveSession {
                 }
             })?;
             let (scores_vec, v_opt, is_q) = raw_out;
-            if scores_vec.len() == NUM_ACTIONS {
-                let mut branches = Vec::with_capacity(NUM_ACTIONS);
-                let mut argmax_scores = [f64::NEG_INFINITY; NUM_ACTIONS];
-                let mut any_valid = false;
-                for a in 0..NUM_ACTIONS {
-                    let sc_a = f64::from(scores_vec[a]);
-                    let tv = if is_q { sc_a } else { v_opt.unwrap_or(f64::NAN) };
-                    let raw = sc_a + life_flask_gate(a, hp);
-                    let valid = raw.is_finite() && tv.is_finite();
-                    if valid {
-                        argmax_scores[a] = raw;
-                        any_valid = true;
-                    }
-                    branches.push(LiveActionBranch {
-                        action_id: a as u32,
-                        action_name: ACTION_NAMES[a].to_string(),
-                        cum_reward: 0.0,
-                        threat_risk: finite_f64(cur_risk),
-                        max_done_prob: 0.0,
-                        terminal_value: finite_f64(tv),
-                        rl_score: if valid { raw } else { 0.0 },
-                        valid,
-                    });
-                }
-                if any_valid {
-                    return Ok((branches, argmax_finite(&argmax_scores), true));
-                }
-                let (_, fb_best) = score_heuristic_fallback(cur_boxes, cur_risk, hp_pct, mana_pct, 0.0);
-                return Ok((branches, fb_best, false));
+            if scores_vec.len() != NUM_ACTIONS {
+                return Err(format!(
+                    "OmniActorCritic returned {} action scores (expected {NUM_ACTIONS})",
+                    scores_vec.len()
+                )
+                .into());
             }
+            let mut branches = Vec::with_capacity(NUM_ACTIONS);
+            let mut argmax_scores = [f64::NEG_INFINITY; NUM_ACTIONS];
+            let mut any_valid = false;
+            for a in 0..NUM_ACTIONS {
+                let sc_a = f64::from(scores_vec[a]);
+                let tv = if is_q { sc_a } else { v_opt.unwrap_or(f64::NAN) };
+                let raw = sc_a + life_flask_gate(a, hp);
+                let valid = raw.is_finite() && tv.is_finite();
+                if valid {
+                    argmax_scores[a] = raw;
+                    any_valid = true;
+                }
+                branches.push(LiveActionBranch {
+                    action_id: a as u32,
+                    action_name: ACTION_NAMES[a].to_string(),
+                    cum_reward: 0.0,
+                    threat_risk: finite_f64(cur_risk),
+                    max_done_prob: 0.0,
+                    terminal_value: finite_f64(tv),
+                    rl_score: if valid { raw } else { 0.0 },
+                    valid,
+                });
+            }
+            if any_valid {
+                return Ok((branches, argmax_finite(&argmax_scores), true));
+            }
+            let (_, fb_best) = score_heuristic_fallback(cur_boxes, cur_risk, hp_pct, mana_pct, 0.0);
+            return Ok((branches, fb_best, false));
         }
         let base_val = if let Some(ref vh) = self.vh_opt {
             let _ng = no_grad();

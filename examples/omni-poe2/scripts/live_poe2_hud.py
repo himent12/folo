@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -75,6 +76,19 @@ from live_poe2_rpc import (  # noqa: E402
 )
 
 
+def paths_refer_to_same_file(a: Path, b: Path) -> bool:
+    """Return True if two paths resolve to the same existing or target file."""
+    try:
+        if a.exists() and b.exists():
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    try:
+        return a.resolve(strict=False) == b.resolve(strict=False)
+    except OSError:
+        return str(a) == str(b)
+
+
 def run_headless(
     args: argparse.Namespace,
     client: Any,
@@ -85,14 +99,18 @@ def run_headless(
     """Run non-interactive MP4-to-HUD-MP4 rendering through `omni-poe2 live`."""
     if source is None and not args.video:
         raise SystemExit("--headless-out requires --video <path.mp4>")
+    if args.video is not None and args.headless_out is not None and paths_refer_to_same_file(args.video, args.headless_out):
+        raise SystemExit(f"--headless-out cannot overwrite input --video file: {args.headless_out}")
     src = source if source is not None else VideoFrameSource(args.video, loop=False)
-    ext, hud = LiveSignalExtractor(), HudRenderer(client.ready)
-    fps = max(1, int(round(src.fps)))
-    model_hz = finite_float(getattr(args, "model_hz", 4.0), 4.0)
-    stride = max(1, int(round(src.fps / model_hz))) if model_hz > 0.0 else 1
-    rec = recorder if recorder is not None else Mp4Recorder(args.headless_out, fps=fps)
-    tel, imag, infer_frame, live_hz = None, None, None, 0.0
+    rec: Mp4Recorder | None = recorder
     try:
+        ext, hud = LiveSignalExtractor(), HudRenderer(client.ready)
+        fps = max(1, int(round(src.fps)))
+        model_hz = finite_float(getattr(args, "model_hz", 4.0), 4.0)
+        stride = max(1, int(round(src.fps / model_hz))) if model_hz > 0.0 else 1
+        if rec is None:
+            rec = Mp4Recorder(args.headless_out, fps=fps)
+        tel, imag, infer_frame, live_hz = None, None, None, 0.0
         max_f = args.max_frames if args.max_frames and args.max_frames > 0 else 10**9
         for fi in range(max_f):
             frame = src.read_frame()
@@ -132,9 +150,10 @@ def run_headless(
                 )
             )
     finally:
-        rec.close()
+        if rec is not None:
+            rec.close()
         src.close()
-    if recorder is None:
+    if recorder is None and rec is not None:
         print(f"Saved headless live Co-Pilot HUD ({rec.frames} frames @ {fps} FPS) -> {args.headless_out}", flush=True)
 
 
@@ -211,6 +230,8 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
             elif k in ("f", "i", "b", "p", "s"):
                 key_map = {"f": "fast", "i": "imag", "b": "boxes", "p": "paused", "s": "sync"}
                 st[key_map[k]] = not st[key_map[k]]
+                if k == "p" and not st["paused"] and isinstance(source, VideoFrameSource):
+                    source.reset_clock()
             elif k == "r":
                 try:
                     if st["rec"] is not None:
@@ -220,6 +241,8 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                         print(f"Saved live recording -> {rec_path}", flush=True)
                     elif av is not None:
                         p = Path(f"poe2_live_{int(time.time())}.mp4")
+                        if args.video is not None and paths_refer_to_same_file(args.video, p):
+                            raise RuntimeError(f"recording output collides with input --video: {p}")
                         st["rec"] = Mp4Recorder(p, fps=args.target_fps)
                         st["rec_note"] = ""
                         print(f"Started recording -> {p}", flush=True)
@@ -242,7 +265,11 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                 if not st["paused"]:
                     cap_err = False
                     try:
-                        fr = source.read_frame()
+                        fr = (
+                            source.read_frame_realtime()
+                            if isinstance(source, VideoFrameSource)
+                            else source.read_frame()
+                        )
                         note = source.status_note
                     except Exception as exc:
                         fr = None
@@ -349,6 +376,10 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
         ap.error("--headless-out requires --video <path.mp4>")
     if args.video is not None and not args.video.is_file():
         ap.error(f"--video file not found: {args.video}")
+    if args.video is not None and args.headless_out is not None and paths_refer_to_same_file(args.video, args.headless_out):
+        ap.error(f"--headless-out cannot refer to the same file as --video: {args.headless_out}")
+    if args.video is not None and args.record is not None and paths_refer_to_same_file(args.video, args.record):
+        ap.error(f"--record cannot refer to the same file as --video: {args.record}")
     if args.region is not None:
         try:
             parse_region_arg(args.region)

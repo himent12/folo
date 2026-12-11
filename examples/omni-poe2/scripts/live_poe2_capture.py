@@ -10,6 +10,7 @@ import contextlib
 import ctypes
 import math
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -206,21 +207,27 @@ class LiveSignalExtractor:
         small = np.asarray(Image.fromarray(rgb).resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32)
         gray = (0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2]).astype(np.float32)
         act, spd_norm = 0, 0.0
+        cur_mean = float(np.mean(gray))
         if self.prev_gray is not None and self.prev_small is not None:
+            prev_mean = float(np.mean(self.prev_gray))
+            is_blackout = (cur_mean < 6.0) or (prev_mean < 6.0)
             hx, hy, _ = estimate_camera_flow(self.prev_gray, gray)
             spd_px = math.hypot(hx, hy)
             spd_norm = float(np.clip(spd_px / 14.0, 0.0, 1.0))
-            spell = float(np.mean(np.abs(small[23:60, 54:106] - self.prev_small[23:60, 54:106]) > 38.0))
-            dhp, dmana = hp - self.prev_hp, mana - self.prev_mana
-            if dhp >= 0.055 and self.prev_hp < 0.88:
-                act = 7
-            elif dmana <= -0.045 or (spd_px < 2.2 and spell > 0.20):
-                act = 6
-            elif spd_px >= 9.2 or (spd_px >= 6.8 and spd_px - self.prev_spd >= 4.2):
-                act = 5
-            elif spd_px >= 1.65:
-                act = (3 if hx < 0 else 4) if abs(hx) >= abs(hy) * 1.08 else (1 if hy < 0 else 2)
-            self.prev_spd = spd_px
+            if not is_blackout:
+                spell = float(np.mean(np.abs(small[23:60, 54:106] - self.prev_small[23:60, 54:106]) > 38.0))
+                dhp, dmana = hp - self.prev_hp, mana - self.prev_mana
+                if dhp >= 0.055 and self.prev_hp < 0.88:
+                    act = 7
+                elif dmana <= -0.045 or (spd_px < 2.2 and spell > 0.20):
+                    act = 6
+                elif spd_px >= 9.2 or (spd_px >= 6.8 and spd_px - self.prev_spd >= 4.2):
+                    act = 5
+                elif spd_px >= 1.65:
+                    act = (3 if hx < 0 else 4) if abs(hx) >= abs(hy) * 1.08 else (1 if hy < 0 else 2)
+                self.prev_spd = spd_px
+            else:
+                self.prev_spd = 0.0
         self.prev_gray, self.prev_small, self.prev_hp, self.prev_mana = gray, small, hp, mana
         return hp, mana, act, round(spd_norm, 4), vis
 
@@ -498,6 +505,9 @@ class VideoFrameSource:
         self.status_note = f"Video: {path.name}"
         self.rewound = False
         self.loop_count = 0
+        self._last_frame: Image.Image | None = None
+        self._play_t0: float | None = None
+        self._decoded_idx = -1
         self._open()
 
     def _open(self) -> None:
@@ -506,13 +516,22 @@ class VideoFrameSource:
         if self.container.streams.video[0].average_rate:
             self.fps = max(1.0, float(self.container.streams.video[0].average_rate))
         self.decoder = self.container.decode(video=0)
+        self._decoded_idx = -1
+        self._play_t0 = None
+
+    def reset_clock(self) -> None:
+        """Re-anchor real-time playback clock (e.g., when resuming from GUI pause)."""
+        self._play_t0 = None
 
     def read_frame(self) -> Image.Image | None:
         for attempt in range(2 if self.loop else 1):
             if self.decoder is None:
                 return None
             try:
-                return next(self.decoder).to_image().convert("RGB")
+                fr = next(self.decoder).to_image().convert("RGB")
+                self._decoded_idx = getattr(self, "_decoded_idx", -1) + 1
+                self._last_frame = fr
+                return fr
             except StopIteration:
                 if not self.loop or attempt > 0:
                     return None
@@ -520,6 +539,28 @@ class VideoFrameSource:
                 self.rewound = True
                 self.loop_count += 1
         return None
+
+    def read_frame_realtime(self, now: float | None = None) -> Image.Image | None:
+        """Return the video frame matching real-time wall-clock playback at `self.fps`."""
+        ts = time.monotonic() if now is None else float(now)
+        if self._play_t0 is None or self._decoded_idx < 0:
+            self._play_t0 = ts - (max(0, self._decoded_idx) / self.fps if self._decoded_idx >= 0 else 0.0)
+            if self._decoded_idx < 0:
+                return self.read_frame()
+        target_idx = int((ts - self._play_t0) * self.fps)
+        if target_idx <= self._decoded_idx and self._last_frame is not None:
+            return self._last_frame
+        steps = min(max(1, target_idx - self._decoded_idx), max(4, int(round(self.fps))))
+        fr: Image.Image | None = self._last_frame
+        for _ in range(steps):
+            nxt = self.read_frame()
+            if nxt is None:
+                return None
+            fr = nxt
+            if self.rewound:
+                self._play_t0 = ts
+                break
+        return fr
 
     def consume_rewound(self) -> bool:
         """Return True once after the video wrapped from EOF back to frame 0."""
