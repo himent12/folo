@@ -552,12 +552,13 @@ class VideoFrameSource:
             return self._last_frame
         steps = min(max(1, target_idx - self._decoded_idx), max(4, int(round(self.fps))))
         fr: Image.Image | None = self._last_frame
+        prev_loops = self.loop_count
         for _ in range(steps):
             nxt = self.read_frame()
             if nxt is None:
                 return None
             fr = nxt
-            if self.rewound:
+            if self.loop_count != prev_loops:
                 self._play_t0 = ts
                 break
         return fr

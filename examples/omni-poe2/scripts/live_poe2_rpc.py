@@ -161,6 +161,51 @@ def resolve_engine_cmd(args: argparse.Namespace) -> list[str]:
     return cmd
 
 
+def _attach_win32_job(proc: subprocess.Popen) -> int | None:
+    """Attach `proc` to a Win32 Job Object so `TerminateJobObject` kills all descendants even if launcher exits."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
+            k32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _terminate_and_close_win32_job(job: int | None, *, terminate: bool) -> None:
+    if job is None or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        if terminate:
+            k32.TerminateJobObject(wintypes.HANDLE(job), 1)
+        k32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:
+        pass
+
+
 class LiveEngineClient:
     """Binary-framed stdin/stdout RPC client driving `omni-poe2 live --stdin-frames`."""
 
@@ -176,6 +221,7 @@ class LiveEngineClient:
         else:
             popen_kw["start_new_session"] = True
         self.proc = subprocess.Popen(cmd, **popen_kw)
+        self._win_job: int | None = _attach_win32_job(self.proc)
         assert self.proc.stdin and self.proc.stdout and self.proc.stderr
         self._stderr_lock = threading.Lock()
         self._stderr: deque[str] = deque(maxlen=200)
@@ -300,37 +346,47 @@ class LiveEngineClient:
                     s.close()
 
     def terminate_process(self, *, wait_timeout: float = 1.0) -> None:
-        """Terminate/kill the subprocess tree without touching RPC pipes (safe from any thread)."""
-        if self.proc.poll() is None:
-            if sys.platform == "win32":
-                # Kill entire process tree (crucial if launched via `cargo run` wrapper holding pipes open).
-                with contextlib.suppress(Exception):
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=3.0,
-                        check=False,
-                    )
-            else:
-                import signal
+        """Terminate/kill the entire subprocess tree without touching RPC pipes (safe from any thread).
 
-                with contextlib.suppress(Exception):
-                    os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+        Runs tree cleanup unconditionally (even if the launcher wrapper already exited) so descendant
+        processes spawned via `cargo run` cannot remain alive holding the inherited RPC pipes open.
+        """
+        pid = self.proc.pid
+        if sys.platform == "win32":
+            job = getattr(self, "_win_job", None)
+            if job is not None:
+                self._win_job = None
+                _terminate_and_close_win32_job(job, terminate=True)
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+        else:
+            import signal
+
+            # Remember the child is spawned with `start_new_session=True`, so its process group ID is `pid`
+            # even after the launcher itself has exited as a zombie.
+            with contextlib.suppress(Exception):
+                os.killpg(pid, signal.SIGTERM)
+        if self.proc.poll() is None:
             with contextlib.suppress(Exception):
                 self.proc.terminate()
             try:
                 self.proc.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
-                if sys.platform != "win32":
-                    import signal
-
-                    with contextlib.suppress(Exception):
-                        os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
                 with contextlib.suppress(Exception):
                     self.proc.kill()
                 with contextlib.suppress(Exception):
                     self.proc.wait(timeout=1.5)
+        if sys.platform != "win32":
+            import signal
+
+            with contextlib.suppress(Exception):
+                os.killpg(pid, signal.SIGKILL)
 
     def wait_or_terminate(self, *, graceful_timeout: float = 2.5) -> None:
         """Wait for clean subprocess exit after RPC shutdown, escalating to process-tree kill on timeout."""
@@ -338,6 +394,10 @@ class LiveEngineClient:
             self.proc.wait(timeout=graceful_timeout)
         except subprocess.TimeoutExpired:
             self.terminate_process(wait_timeout=1.0)
+        if getattr(self, "_win_job", None) is not None:
+            job = self._win_job
+            self._win_job = None
+            _terminate_and_close_win32_job(job, terminate=False)
         if getattr(self, "_stderr_thread", None) is not None:
             with contextlib.suppress(Exception):
                 self._stderr_thread.join(timeout=0.3)

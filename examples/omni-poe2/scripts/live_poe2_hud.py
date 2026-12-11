@@ -150,9 +150,11 @@ def run_headless(
                 )
             )
     finally:
-        if rec is not None:
-            rec.close()
-        src.close()
+        try:
+            if rec is not None:
+                rec.close()
+        finally:
+            src.close()
     if recorder is None and rec is not None:
         print(f"Saved headless live Co-Pilot HUD ({rec.frames} frames @ {fps} FPS) -> {args.headless_out}", flush=True)
 
@@ -279,14 +281,16 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                         hud.reset_history()
                         worker.request_reset()
                     if fr is not None:
+                        is_fresh_frame = (not isinstance(source, VideoFrameSource)) or (fr is not st["frame"])
                         st["frame"] = fr
-                        worker.submit({
-                            "frame_pil": fr,
-                            "want_imagined_rgb": st["imag"],
-                            "fast_actor_only": st["fast"],
-                            "horizon": st["horizon"],
-                            "sample_steps": st["steps"],
-                        })
+                        if is_fresh_frame:
+                            worker.submit({
+                                "frame_pil": fr,
+                                "want_imagined_rgb": st["imag"],
+                                "fast_actor_only": st["fast"],
+                                "horizon": st["horizon"],
+                                "sample_steps": st["steps"],
+                            })
                     elif isinstance(source, VideoFrameSource) and not source.loop and not cap_err:
                         shutdown()
                         return
