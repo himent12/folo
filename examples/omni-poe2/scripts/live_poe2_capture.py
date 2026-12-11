@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -279,6 +280,8 @@ def _get_user32():
     u32.GetMonitorInfoW.restype = wintypes.BOOL
     u32.GetSystemMetrics.argtypes = [ctypes.c_int]
     u32.GetSystemMetrics.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
     if hasattr(u32, "SetProcessDpiAwarenessContext"):
         u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         u32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
@@ -353,8 +356,11 @@ def enum_monitor_rects() -> list[tuple[int, int, int, int]]:
     return primary + others
 
 
-def find_window_client_rect(title_substr: str) -> tuple[int, int, int, int] | None:
-    """Locate the first visible, non-minimized on-screen Windows client rect matching `title_substr`."""
+def find_window_client_rect_with_hwnd(title_substr: str) -> tuple[int, tuple[int, int, int, int]] | None:
+    """Locate the first visible, non-minimized on-screen Windows `(hwnd, client_rect)` matching `title_substr`.
+
+    Excludes our own process windows (`os.getpid()`) and prefers an exact title match over a substring match.
+    """
     u32 = _get_user32()
     if u32 is None:
         return None
@@ -362,18 +368,26 @@ def find_window_client_rect(title_substr: str) -> tuple[int, int, int, int] | No
 
     enable_dpi_awareness()
     vdesk = get_virtual_desktop_rect()
-    needle = title_substr.lower()
-    found: list[tuple[int, int, int, int]] = []
+    needle = (title_substr or "").strip().lower()
+    if not needle:
+        return None
+    own_pid = os.getpid()
+    exact_matches: list[tuple[int, tuple[int, int, int, int]]] = []
+    sub_matches: list[tuple[int, tuple[int, int, int, int]]] = []
 
     def _cb(hwnd, _lp):
         if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) == own_pid:
             return True
         n = int(u32.GetWindowTextLengthW(hwnd))
         if n <= 0:
             return True
         buf = ctypes.create_unicode_buffer(n + 1)
         u32.GetWindowTextW(hwnd, buf, n + 1)
-        t = buf.value.lower()
+        t = buf.value.strip().lower()
         if WINDOW_TITLE.lower() in t or needle not in t:
             return True
         r = wintypes.RECT()
@@ -384,13 +398,24 @@ def find_window_client_rect(title_substr: str) -> tuple[int, int, int, int] | No
                 if raw[2] - raw[0] >= 64 and raw[3] - raw[1] >= 64:
                     clipped = intersect_rect(raw, vdesk) if vdesk is not None else raw
                     if clipped is not None and clipped[2] - clipped[0] >= 64 and clipped[3] - clipped[1] >= 64:
-                        found.append(clipped)
-                        return False
+                        entry = (int(hwnd), clipped)
+                        if t == needle:
+                            exact_matches.append(entry)
+                            return False
+                        sub_matches.append(entry)
         return True
 
     cb = _WNDENUMPROC(_cb)
     u32.EnumWindows(cb, 0)
-    return found[0] if found else None
+    if exact_matches:
+        return exact_matches[0]
+    return sub_matches[0] if sub_matches else None
+
+
+def find_window_client_rect(title_substr: str) -> tuple[int, int, int, int] | None:
+    """Locate the first visible, non-minimized on-screen Windows client rect matching `title_substr`."""
+    res = find_window_client_rect_with_hwnd(title_substr)
+    return res[1] if res is not None else None
 
 
 def parse_region_arg(raw: str) -> tuple[int, int, int, int]:
@@ -417,6 +442,7 @@ class ScreenCaptureSource:
     ) -> None:
         enable_dpi_awareness()
         self.window, self.monitor, self.region, self.status_note = window, monitor, region, ""
+        self.target_hwnd: int | None = None
         self.sct = mss.mss() if mss is not None else None
         self._win_monitors: list[tuple[int, int, int, int]] = []
         if monitor is not None:
@@ -469,9 +495,11 @@ class ScreenCaptureSource:
 
     def read_frame(self) -> Image.Image | None:
         if self.region is not None:
+            self.target_hwnd = None
             self.status_note = f"Region {self.region[2]-self.region[0]}x{self.region[3]-self.region[1]}"
             return self._grab(self.region)
         if self.monitor is not None:
+            self.target_hwnd = None
             if self.sct is None and sys.platform == "win32":
                 rects = enum_monitor_rects() or self._win_monitors
                 if self.monitor > len(rects):
@@ -482,10 +510,13 @@ class ScreenCaptureSource:
             self.status_note = f"Monitor #{self.monitor}"
             return self._grab(None)
         assert self.window is not None
-        bbox = find_window_client_rect(self.window)
-        if bbox is None:
+        found = find_window_client_rect_with_hwnd(self.window)
+        if found is None:
+            self.target_hwnd = None
             self.status_note = f"Waiting for window matching '{self.window}'..."
             return None
+        hwnd, bbox = found
+        self.target_hwnd = hwnd
         self.status_note = f"Window '{self.window}' ({bbox[2]-bbox[0]}x{bbox[3]-bbox[1]})"
         return self._grab(bbox)
 

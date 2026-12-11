@@ -19,6 +19,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from live_poe2_capture import HUD_H, HUD_W, clamp_unit, finite_float
+from live_poe2_overlay import draw_live_keybind_strip, draw_tactical_radar_pip, draw_virtual_cursor
 
 # ---- 1280x720 Layout (aligned with FOLO design/tokens.json dark surface scale) ----
 HEADER_H = 46
@@ -241,10 +242,10 @@ def _valid_norm_box(b: Any) -> bool:
 
 
 def _box_xyxy(b: dict[str, Any], w: int, h: int) -> tuple[int, int, int, int]:
-    cx = finite_float(b.get("cx"), 0.5)
-    cy = finite_float(b.get("cy"), 0.5)
-    bw = max(0.0, finite_float(b.get("w"), 0.0))
-    bh = max(0.0, finite_float(b.get("h"), 0.0))
+    cx = max(-2.0, min(3.0, finite_float(b.get("cx"), 0.5)))
+    cy = max(-2.0, min(3.0, finite_float(b.get("cy"), 0.5)))
+    bw = max(0.0, min(4.0, finite_float(b.get("w"), 0.0)))
+    bh = max(0.0, min(4.0, finite_float(b.get("h"), 0.0)))
     x1, x2 = int((cx - 0.5 * bw) * w), int((cx + 0.5 * bw) * w)
     y1, y2 = int((cy - 0.5 * bh) * h), int((cy + 0.5 * bh) * h)
     return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
@@ -297,7 +298,7 @@ def filter_display_boxes(
     min_score: float = 0.0,
 ) -> list[dict[str, Any]]:
     """De-clutter raw detections for HUD display (geometry validation, UI suppression, per-class IoU dedup, cap)."""
-    if not boxes or max_boxes <= 0:
+    if not isinstance(boxes, (list, tuple)) or not boxes or max_boxes <= 0:
         return []
     floor_extra = max(0.0, finite_float(min_score, 0.0))
     cands: list[tuple[int, dict[str, Any]]] = []
@@ -456,6 +457,11 @@ class HudRenderer:
         paused: bool = False,
         recording: bool = False,
         fast_actor_ui: bool = False,
+        mode_ui: str = "",
+        control_status: str = "READ-ONLY",
+        show_cursor: bool = True,
+        build_note: str = "",
+        item_note: str = "",
         horizon_ui: int = 2,
         status_note: str = "",
         error_msg: str | None = None,
@@ -497,13 +503,13 @@ class HudRenderer:
         fut_disp = filter_display_boxes(
             (tel or {}).get("fut_boxes"), max_boxes=4, max_loot=0, include_hero=False, min_score=0.34,
         )
-        self._draw_header(d, tel, live_hz, paused, recording, fast_actor_ui, horizon_ui, sync_viewport)
-        self._draw_viewport(canvas, d, vp_frame, tel, cur_disp, fut_disp, hp, risk, show_boxes and not scene_cut, scene_cut, status_note, error_msg)
-        self._draw_console(canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note)
-        self._draw_sidebar(canvas, d, tel, branches, imag_pil, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui)
+        self._draw_header(d, tel, live_hz, paused, recording, fast_actor_ui, mode_ui, control_status, horizon_ui, sync_viewport)
+        self._draw_viewport(canvas, d, vp_frame, tel, cur_disp, fut_disp, hp, risk, show_boxes and not scene_cut, show_cursor and not scene_cut, control_status, scene_cut, status_note, error_msg)
+        self._draw_console(canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note, build_note, item_note, control_status)
+        self._draw_sidebar(canvas, d, tel, branches, imag_pil, cur_disp, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui)
         return canvas
 
-    def _draw_header(self, d, tel, live_hz, paused, recording, fast_actor_ui, horizon_ui, sync_viewport) -> None:
+    def _draw_header(self, d, tel, live_hz, paused, recording, fast_actor_ui, mode_ui, control_status, horizon_ui, sync_viewport) -> None:
         d.rectangle([0, 0, HUD_W, HEADER_H], fill=PANEL)
         d.line([(0, HEADER_H), (HUD_W, HEADER_H)], fill=LINE, width=1)
         pulse = EMERALD if (self.frame_seq // 12) % 2 == 0 else (34, 150, 108)
@@ -512,7 +518,13 @@ class HudRenderer:
         x = 32 + text_w(d, "FOLO-OMNI", F_BRAND) + 8
         _draw_text(d, (x, 16), "PoE2 Co-Pilot", fill=MUTED, font=F_SUB)
         x += text_w(d, "PoE2 Co-Pilot", F_SUB) + 12
-        x += _pill(d, x, 12, "READ-ONLY", (14, 34, 26), (34, 96, 70), EMERALD_TXT, font=F_MICRO, h=22) + 12
+        st_lbl = str(control_status or "READ-ONLY").upper()
+        is_armed = "ARMED" in st_lbl and "DISARMED" not in st_lbl
+        is_warn = any(k in st_lbl for k in ("OVERRIDE", "KILLED", "UNFOCUSED", "RETRY"))
+        st_bg = (52, 18, 22) if is_armed else ((46, 30, 12) if is_warn else (14, 34, 26))
+        st_bd = CRIMSON if is_armed else (AMBER if is_warn else (34, 96, 70))
+        st_fg = (254, 202, 202) if is_armed else (AMBER if is_warn else EMERALD_TXT)
+        x += _pill(d, x, 12, st_lbl, st_bg, st_bd, st_fg, font=F_MICRO, h=22) + 12
 
         res_pair = _parse_resolution((tel or {}).get("resolution")) or _parse_resolution(self.meta.get("resolution"))
         res_s = f"{res_pair[0]}x{res_pair[1]}" if res_pair is not None else ""
@@ -534,17 +546,18 @@ class HudRenderer:
         xr = HUD_W - 14 - (text_w(d, spd, F_MONO) + 14)
         _pill(d, xr, 12, spd, RAISED, LINE_STRONG, FG, font=F_MONO, h=22)
 
-        is_fa = (tel or {}).get("mode") == "fast_actor" or fast_actor_ui
-        mode_lbl = "FAST-ACTOR" if is_fa else f"MPC \u00b7 h={horizon_ui}"
+        eff_mode = str((tel or {}).get("mode") or mode_ui or ("fast_actor" if fast_actor_ui else "mpc")).lower()
+        if eff_mode == "reflex":
+            mode_lbl, m_bg, m_bd, m_fg = "REFLEX \u00b7 60Hz+", (14, 32, 46), CYAN, CYAN
+        elif eff_mode == "hybrid":
+            mode_lbl, m_bg, m_bd, m_fg = "HYBRID \u00b7 60Hz+", (30, 22, 50), VIOLET, VIOLET
+        elif eff_mode == "fast_actor" or fast_actor_ui:
+            mode_lbl, m_bg, m_bd, m_fg = "FAST-ACTOR", (42, 28, 12), AMBER, AMBER
+        else:
+            mode_lbl, m_bg, m_bd, m_fg = f"MPC \u00b7 h={horizon_ui}", (14, 34, 26), (44, 122, 92), EMERALD_TXT
         m_w = text_w(d, mode_lbl, F_MICRO) + 14
         xr -= m_w + 8
-        _pill(
-            d, xr, 12, mode_lbl,
-            (42, 28, 12) if is_fa else (14, 34, 26),
-            AMBER if is_fa else (44, 122, 92),
-            AMBER if is_fa else EMERALD_TXT,
-            font=F_MICRO, h=22,
-        )
+        _pill(d, xr, 12, mode_lbl, m_bg, m_bd, m_fg, font=F_MICRO, h=22)
         for on, lbl, bg_c, bd_c, fg_c in (
             (recording, "REC", (56, 16, 22), CRIMSON, (254, 202, 202)),
             (paused, "PAUSED", (48, 34, 12), AMBER, AMBER),
@@ -557,7 +570,7 @@ class HudRenderer:
         if x + text_w(d, spec_txt, F_TINY) + 14 < xr:
             _draw_text(d, (x, 17), spec_txt, fill=DIM, font=F_TINY)
 
-    def _draw_viewport(self, canvas, d, frame_pil, tel, cur_disp, fut_disp, hp, risk, show_boxes, scene_cut, status_note, error_msg) -> None:
+    def _draw_viewport(self, canvas, d, frame_pil, tel, cur_disp, fut_disp, hp, risk, show_boxes, show_cursor, control_status, scene_cut, status_note, error_msg) -> None:
         if frame_pil is not None:
             vp = frame_pil.convert("RGBA").resize((VIEW_W, VIEW_H), Image.Resampling.BILINEAR)
         else:
@@ -649,6 +662,10 @@ class HudRenderer:
             if detail:
                 _draw_text(od, (tx + w_lead, 17), sep_txt, fill=(*DIM, 230), font=F_BANNER_SUB)
                 _draw_text(od, (tx + w_lead + w_sep, 17), detail, fill=(*FG, 240), font=F_BANNER_SUB)
+            if show_cursor and isinstance(tel.get("control"), dict):
+                draw_virtual_cursor(od, tel["control"], VIEW_W, VIEW_H, _draw_text, text_w, F_MICRO)
+                if not error_msg:
+                    draw_live_keybind_strip(od, tel["control"], control_status, VIEW_W, VIEW_H, _draw_text, text_w, F_MICRO)
         if error_msg:
             es = f"ENGINE WARN: {truncate_ellipsis(error_msg, 84)}"
             ew = min(VIEW_W - 24, text_w(od, es, F_TINY) + 18)
@@ -657,7 +674,7 @@ class HudRenderer:
         canvas.paste(Image.alpha_composite(vp, ov).convert("RGB"), (VIEW_X, VIEW_Y))
         d.rounded_rectangle([VIEW_X, VIEW_Y, VIEW_X + VIEW_W, VIEW_Y + VIEW_H], radius=6, outline=LINE, width=1)
 
-    def _draw_console(self, canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note) -> None:
+    def _draw_console(self, canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note, build_note="", item_note="", control_status="READ-ONLY") -> None:
         _card(d, CONS_X, CONS_Y, CONS_W, CONS_H, "TEMPORAL TELEMETRY")
         split_x = CONS_X + 356
         d.line([(split_x, CONS_Y + 12), (split_x, CONS_Y + CONS_H - 36)], fill=LINE_SUBTLE, width=1)
@@ -738,10 +755,16 @@ class HudRenderer:
             ) or "clear arena"
             l1 = f"Tracking {seen} \u00b7 Prior {'ON' if tel.get('used_prior') else 'INIT'} \u00b7 Mode {str(tel.get('mode') or 'mpc').upper()}"
             if rec_valid:
-                l2 = f"Critic V {val_now:+.2f} \u00b7 Expected risk {finite_float(tel.get('chosen_risk')):.2f} \u00b7 Read-only"
+                ctrl_tag = str(control_status or "READ-ONLY")
+                l2 = f"Critic V {val_now:+.2f} \u00b7 Expected risk {finite_float(tel.get('chosen_risk')):.2f} \u00b7 {ctrl_tag}"
             else:
                 l2 = "Heuristic guard active (non-finite model output suppressed)"
-            obs_s = f"Flow: {tel.get('observed_action') or 'N/A'} ({finite_float(tel.get('observed_flow_speed')):.2f}) \u00b7 {status_note}"
+            if item_note:
+                obs_s = item_note
+            elif build_note:
+                obs_s = build_note
+            else:
+                obs_s = f"Flow: {tel.get('observed_action') or 'N/A'} ({finite_float(tel.get('observed_flow_speed')):.2f}) \u00b7 {status_note}"
         else:
             _draw_text(d, (tx, CONS_Y + 34), "Warming up world model\u2026", fill=FG, font=F_BRAND)
             l1 = "Initializing TemporalDetectEngine + 8-Action MPC"
@@ -753,13 +776,18 @@ class HudRenderer:
                 _draw_text(d, (tx, yt), ln, fill=col, font=F_BODY)
                 yt += 17
             yt += 4
-        _draw_text(d, (tx, CONS_Y + 150), truncate_ellipsis(obs_s, 58), fill=DIM, font=F_TINY)
+        note_col = EMERALD_TXT if item_note else DIM
+        note_lines = textwrap.wrap(sanitize_hud_text(obs_s), width=64)[:2]
+        ny = CONS_Y + 136 if len(note_lines) > 1 else CONS_Y + 148
+        for ln in note_lines:
+            _draw_text(d, (tx, ny), ln, fill=note_col, font=F_TINY)
+            ny += 14
 
         # Clean keycap strip at bottom of console
         ky = CONS_Y + CONS_H - 28
         d.line([(CONS_X + 12, ky - 6), (CONS_X + CONS_W - 12, ky - 6)], fill=LINE_SUBTLE, width=1)
         kx = CONS_X + 14
-        for key, desc in (("F", "Mode"), ("H", "Horiz"), ("I", "PIP"), ("B", "Boxes"), ("S", "Sync"), ("Space", "Reset"), ("P", "Pause"), ("R", "Rec"), ("Q", "Quit")):
+        for key, desc in (("F", "Mode"), ("H", "Horiz"), ("B", "Boxes"), ("C", "Item"), ("Space", "Reset"), ("F8", "Arm"), ("F9", "Kill"), ("R", "Rec"), ("Q", "Quit")):
             kw = text_w(d, key, F_TINY) + 10
             d.rounded_rectangle([kx, ky, kx + kw, ky + 17], radius=3, fill=RAISED, outline=LINE_STRONG, width=1)
             _draw_text(d, (kx + 5, ky + 2), key, fill=FG, font=F_TINY)
@@ -767,11 +795,18 @@ class HudRenderer:
             _draw_text(d, (kx, ky + 2), desc, fill=DIM, font=F_TINY)
             kx += text_w(d, desc, F_TINY) + 12
 
-    def _draw_sidebar(self, canvas, d, tel, branches, imag_pil, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui) -> None:
-        # Card 1: Imagined Future PIP + clean structured metadata
+    def _draw_sidebar(self, canvas, d, tel, branches, imag_pil, cur_disp, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui) -> None:
+        # Card 1: Imagined Future PIP (or 60Hz Tactical Radar in Reflex/Hybrid) + structured metadata
         c1_y, c1_h = SIDE_Y, 198
+        t_mode = str((tel or {}).get("mode") or "").lower()
         la = finite_float((tel or {}).get("lookahead_sec", horizon_ui * 0.25), horizon_ui * 0.25)
-        _card(d, SIDE_X, c1_y, SIDE_W, c1_h, f"+{la:.2g}s IMAGINED FUTURE" if la > 0.01 else "IMAGINED FUTURE (FAST-ACTOR)")
+        if t_mode in ("reflex", "hybrid") and imag_pil is None:
+            c1_title = "60Hz TACTICAL RADAR"
+        elif la > 0.01:
+            c1_title = f"+{la:.2g}s IMAGINED FUTURE"
+        else:
+            c1_title = "IMAGINED FUTURE (FAST-ACTOR)"
+        _card(d, SIDE_X, c1_y, SIDE_W, c1_h, c1_title)
         sim_lbl = truncate_ellipsis(f"Sim: {(tel or {}).get('chosen_action_name') or '-'}", 22)
         _draw_text(d, (SIDE_X + SIDE_W - text_w(d, sim_lbl, F_MONOB) - 14, c1_y + 10), sim_lbl, fill=CYAN, font=F_MONOB)
 
@@ -783,10 +818,17 @@ class HudRenderer:
                 fcid = _parse_class_id(fb)
                 pd.rectangle(_box_xyxy(fb, pw, ph), outline=CLS_COL.get(fcid if fcid is not None else -1, FG), width=2)
             canvas.paste(pip, (px, py))
+        elif show_imag and t_mode in ("reflex", "hybrid"):
+            tag = "HYBRID · 4Hz MEM" if t_mode == "hybrid" else "REFLEX · 60Hz+"
+            draw_tactical_radar_pip(
+                canvas, px, py, pw, ph, cur_disp, fut_disp,
+                (tel or {}).get("control") if isinstance(tel, dict) else None,
+                tag, _draw_text, F_MICRO,
+            )
         else:
             d.rounded_rectangle([px, py, px + pw, py + ph], radius=5, fill=INSET)
             note = "PIP HIDDEN [I]" if not show_imag else (
-                "FAST-ACTOR MODE [F]" if (tel or {}).get("mode") == "fast_actor" else "Awaiting rollout\u2026"
+                "FAST-ACTOR MODE [F]" if t_mode == "fast_actor" else "Awaiting rollout\u2026"
             )
             _draw_text(d, (px + (pw - text_w(d, note, F_TINY)) // 2, py + ph // 2 - 6), note, fill=DIM, font=F_TINY)
         d.rounded_rectangle([px, py, px + pw, py + ph], radius=5, outline=LINE_STRONG, width=1)

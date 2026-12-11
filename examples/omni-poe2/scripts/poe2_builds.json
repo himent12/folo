@@ -1,0 +1,399 @@
+{
+  "schema_version": 1,
+  "game": "Path of Exile 2",
+  "meta_focus": "SSF & Endgame Current Meta",
+  "builds": [
+    {
+      "id": "ed_contagion_lich",
+      "name": "Essence Drain + Contagion",
+      "class": "Witch",
+      "ascendancy": "Lich / Infernalist",
+      "tier": "S-Tier SSF",
+      "playstyle": "ranged_dot",
+      "summary": "Gear-independent Chaos DoT screen-clear with safe kiting and high Energy Shield scaling.",
+      "preferred_weapons": ["Wand", "Focus", "Sceptre", "Staff"],
+      "weapon_stat_weights": {
+        "plus_chaos_skills": 28.0,
+        "plus_spell_skills": 26.0,
+        "chaos_dot_multi": 1.6,
+        "spell_damage_pct": 0.45,
+        "chaos_damage_pct": 0.50,
+        "cast_speed_pct": 0.85,
+        "mana_regen_pct": 0.18,
+        "spirit": 0.25
+      },
+      "armor_stat_weights": {
+        "energy_shield": 0.14,
+        "max_life": 0.28,
+        "total_ele_res": 0.45,
+        "chaos_res": 0.65,
+        "move_speed_pct": 1.40,
+        "spirit": 0.35
+      },
+      "skill_links": [
+        {
+          "slot": "primary_attack",
+          "bind": "LMB",
+          "gem": "Essence Drain",
+          "supports": ["Swift Affliction", "Controlled Destruction", "Efficacy", "Chain"]
+        },
+        {
+          "slot": "secondary_skill",
+          "bind": "RMB",
+          "gem": "Contagion",
+          "supports": ["Magnified Effect", "Unleash", "Persistence", "Hinder"]
+        },
+        {
+          "slot": "skill_burst",
+          "bind": "q",
+          "gem": "Dark Effigy / Despair",
+          "supports": ["Withering Touch", "Overabundance", "Heightened Curse"]
+        }
+      ],
+      "passive_tree_checkpoints": [
+        {"max_level": 20, "focus": "Spell Damage + Chaos Damage start wheels -> Pure Energy (ES)"},
+        {"max_level": 40, "focus": "Lingering Whispers + Chaos DoT Multiplier clusters + Cast Speed"},
+        {"max_level": 65, "focus": "Eternal Youth / Mind Over Matter or high ES recharge + Max Chaos Res"},
+        {"max_level": 100, "focus": "Endgame Wither Effect, Curse Effect, +1 Curse, and ES/Mana defenses"}
+      ],
+      "combat_profile": {
+        "move_style": "wasd",
+        "flask_hp_threshold": 0.42,
+        "dodge_risk_threshold": 0.80,
+        "keybinds": {
+          "primary_attack": "LMB",
+          "secondary_skill": "RMB",
+          "skill_burst": "q",
+          "dodge_roll": "space",
+          "life_flask": "1"
+        }
+      }
+    },
+    {
+      "id": "shield_wall_smith",
+      "name": "Shield Wall / Fire Shield",
+      "class": "Warrior",
+      "ascendancy": "Smith of Kitava",
+      "tier": "S-Tier SSF/HC",
+      "playstyle": "melee_shield",
+      "summary": "Ultra-tanky SSF juggernaut whose Shield Armour directly scales offense while Fire Res caps all resistances.",
+      "preferred_weapons": ["Shield", "One Hand Mace"],
+      "weapon_stat_weights": {
+        "shield_armour": 0.085,
+        "block_chance_pct": 1.45,
+        "plus_melee_skills": 22.0,
+        "pdps": 0.14,
+        "attack_speed_pct": 0.65,
+        "fire_res": 0.55,
+        "max_life": 0.30
+      },
+      "armor_stat_weights": {
+        "armour": 0.06,
+        "max_life": 0.42,
+        "fire_res": 0.85,
+        "total_ele_res": 0.40,
+        "chaos_res": 0.65,
+        "move_speed_pct": 1.30
+      },
+      "skill_links": [
+        {
+          "slot": "primary_attack",
+          "bind": "LMB",
+          "gem": "Shield Wall",
+          "supports": ["Brutality", "Heft", "Magnified Effect", "Fist of War"]
+        },
+        {
+          "slot": "secondary_skill",
+          "bind": "RMB",
+          "gem": "Shield Charge / Boneshatter",
+          "supports": ["Impact Shockwave", "Martial Tempo", "Stomping Ground"]
+        },
+        {
+          "slot": "skill_burst",
+          "bind": "q",
+          "gem": "Hammer of the Gods / Infernal Cry",
+          "supports": ["Heavy Swing", "Premeditation", "Raging Cry"]
+        }
+      ],
+      "passive_tree_checkpoints": [
+        {"max_level": 20, "focus": "Melee Physical + Armour/Life start -> Shield Defence clusters"},
+        {"max_level": 40, "focus": "Giant's Blood / High Block Chance wheels + Maximum Fire Resistance"},
+        {"max_level": 65, "focus": "Smith Fire-to-All-Ele-Res synergy + Stun Threshold + Life Regen"},
+        {"max_level": 100, "focus": "Endgame Shield Armour scaling, Warcry Empower, and 90% Max Res cap"}
+      ],
+      "combat_profile": {
+        "move_style": "wasd",
+        "flask_hp_threshold": 0.38,
+        "dodge_risk_threshold": 0.95,
+        "keybinds": {
+          "primary_attack": "LMB",
+          "secondary_skill": "RMB",
+          "skill_burst": "q",
+          "dodge_roll": "space",
+          "life_flask": "1"
+        }
+      }
+    },
+    {
+      "id": "stormblast_tactician",
+      "name": "Stormblast Bolts + Grenades",
+      "class": "Mercenary",
+      "ascendancy": "Tactician / Witchhunter",
+      "tier": "S-Tier Boss/SSF",
+      "playstyle": "ranged_crossbow",
+      "summary": "Explosive Crossbow single-target boss melter with safe mid-range kiting and shock scaling.",
+      "preferred_weapons": ["Crossbow"],
+      "weapon_stat_weights": {
+        "pdps": 0.20,
+        "edps": 0.18,
+        "plus_projectile_skills": 22.0,
+        "attack_speed_pct": 0.95,
+        "crit_chance_pct": 1.60,
+        "crit_multi_pct": 0.55,
+        "elem_attack_pct": 0.40
+      },
+      "armor_stat_weights": {
+        "evasion": 0.07,
+        "armour": 0.05,
+        "max_life": 0.36,
+        "total_ele_res": 0.48,
+        "chaos_res": 0.60,
+        "move_speed_pct": 1.50
+      },
+      "skill_links": [
+        {
+          "slot": "primary_attack",
+          "bind": "LMB",
+          "gem": "Stormblast Bolts",
+          "supports": ["Martial Tempo", "Lightning Infusion", "Primal Armament", "Scattershot"]
+        },
+        {
+          "slot": "secondary_skill",
+          "bind": "RMB",
+          "gem": "Explosive Grenade",
+          "supports": ["Multishot", "Short Fuse", "Elemental Focus"]
+        },
+        {
+          "slot": "skill_burst",
+          "bind": "q",
+          "gem": "Shockburst Rounds",
+          "supports": ["Concentrated Effect", "Conduction", "Overcharge"]
+        }
+      ],
+      "passive_tree_checkpoints": [
+        {"max_level": 20, "focus": "Projectile Damage + Crossbow Reload Speed wheels"},
+        {"max_level": 40, "focus": "Lightning Penetration / Exposure + Grenade AoE & Cooldown clusters"},
+        {"max_level": 65, "focus": "Armour/Evasion Hybrid + Sorcery Ward / Pin & Crowd Control"},
+        {"max_level": 100, "focus": "Endgame Crit Chance/Multi + Shock Magnitude + Boss Burst scaling"}
+      ],
+      "combat_profile": {
+        "move_style": "wasd",
+        "flask_hp_threshold": 0.42,
+        "dodge_risk_threshold": 0.78,
+        "keybinds": {
+          "primary_attack": "LMB",
+          "secondary_skill": "RMB",
+          "skill_burst": "q",
+          "dodge_roll": "space",
+          "life_flask": "1"
+        }
+      }
+    },
+    {
+      "id": "lightning_arrow_deadeye",
+      "name": "Lightning Arrow / Ice Shot",
+      "class": "Ranger",
+      "ascendancy": "Deadeye",
+      "tier": "S/A-Tier Clear",
+      "playstyle": "ranged_bow",
+      "summary": "High-mobility bow mapper scaling flat Physical/Elemental Bow DPS, Attack Speed, and Evasion.",
+      "preferred_weapons": ["Bow", "Quiver"],
+      "weapon_stat_weights": {
+        "pdps": 0.21,
+        "edps": 0.20,
+        "plus_projectile_skills": 24.0,
+        "attack_speed_pct": 1.00,
+        "crit_chance_pct": 1.75,
+        "crit_multi_pct": 0.60,
+        "elem_attack_pct": 0.45
+      },
+      "armor_stat_weights": {
+        "evasion": 0.09,
+        "energy_shield": 0.08,
+        "max_life": 0.34,
+        "total_ele_res": 0.48,
+        "chaos_res": 0.60,
+        "move_speed_pct": 1.65
+      },
+      "skill_links": [
+        {
+          "slot": "primary_attack",
+          "bind": "LMB",
+          "gem": "Lightning Arrow",
+          "supports": ["Martial Tempo", "Primal Armament", "Lightning Infusion", "Pierce"]
+        },
+        {
+          "slot": "secondary_skill",
+          "bind": "RMB",
+          "gem": "Lightning Rod",
+          "supports": ["Scattershot", "Concentrated Effect", "Conduction"]
+        },
+        {
+          "slot": "skill_burst",
+          "bind": "q",
+          "gem": "Orb of Storms / Barrage",
+          "supports": ["Overabundance", "Chain", "Persistence"]
+        }
+      ],
+      "passive_tree_checkpoints": [
+        {"max_level": 20, "focus": "Projectile Damage + Bow Attack Speed + Movement Speed"},
+        {"max_level": 40, "focus": "Tailwind / Endless Munitions + Lightning Penetration & Shock wheels"},
+        {"max_level": 65, "focus": "High Evasion / Wind Dancer + Acrobatics or Hybrid EV/ES"},
+        {"max_level": 100, "focus": "Endgame Bow Crit scaling, Quiver Bonus nodes, and Mark Effect"}
+      ],
+      "combat_profile": {
+        "move_style": "wasd",
+        "flask_hp_threshold": 0.45,
+        "dodge_risk_threshold": 0.72,
+        "keybinds": {
+          "primary_attack": "LMB",
+          "secondary_skill": "RMB",
+          "skill_burst": "q",
+          "dodge_roll": "space",
+          "life_flask": "1"
+        }
+      }
+    },
+    {
+      "id": "ice_strike_monk",
+      "name": "Ice Strike / Tempest Flurry",
+      "class": "Monk",
+      "ascendancy": "Invoker / Acolyte of Chayula",
+      "tier": "A-Tier Melee",
+      "playstyle": "melee_strike",
+      "summary": "Fast quarterstaff shatter/shock melee striker with freeze safety and EV/ES Ghost Dance.",
+      "preferred_weapons": ["Quarterstaff", "Dagger"],
+      "weapon_stat_weights": {
+        "pdps": 0.20,
+        "edps": 0.19,
+        "plus_melee_skills": 22.0,
+        "attack_speed_pct": 1.10,
+        "crit_chance_pct": 1.90,
+        "crit_multi_pct": 0.65,
+        "elem_attack_pct": 0.40
+      },
+      "armor_stat_weights": {
+        "evasion": 0.08,
+        "energy_shield": 0.12,
+        "max_life": 0.30,
+        "total_ele_res": 0.46,
+        "chaos_res": 0.60,
+        "move_speed_pct": 1.50,
+        "spirit": 0.30
+      },
+      "skill_links": [
+        {
+          "slot": "primary_attack",
+          "bind": "LMB",
+          "gem": "Ice Strike",
+          "supports": ["Martial Tempo", "Primal Armament", "Crescent", "Cold Infusion"]
+        },
+        {
+          "slot": "secondary_skill",
+          "bind": "RMB",
+          "gem": "Tempest Bell",
+          "supports": ["Overabundance", "Ruthless", "Close Combat"]
+        },
+        {
+          "slot": "skill_burst",
+          "bind": "q",
+          "gem": "Charged Staff / Falling Thunder",
+          "supports": ["Persistence", "Lightning Infusion", "Elemental Focus"]
+        }
+      ],
+      "passive_tree_checkpoints": [
+        {"max_level": 20, "focus": "Quarterstaff Attack Speed + Cold/Lightning Attack clusters"},
+        {"max_level": 40, "focus": "Freeze Buildup + Power Charge Generation + EV/ES Mastery"},
+        {"max_level": 65, "focus": "Ghost Dance / Grim Feast + High Crit Chance on Quarterstaves"},
+        {"max_level": 100, "focus": "Endgame Invoker Spirit-from-ES/EV + Elemental Penetration on Crit"}
+      ],
+      "combat_profile": {
+        "move_style": "wasd",
+        "flask_hp_threshold": 0.42,
+        "dodge_risk_threshold": 0.82,
+        "keybinds": {
+          "primary_attack": "LMB",
+          "secondary_skill": "RMB",
+          "skill_burst": "q",
+          "dodge_roll": "space",
+          "life_flask": "1"
+        }
+      }
+    },
+    {
+      "id": "minion_infernalist",
+      "name": "Arsonist Minion Infernalist",
+      "class": "Witch",
+      "ascendancy": "Infernalist",
+      "tier": "A-Tier Safe SSF",
+      "playstyle": "minion_caster",
+      "summary": "Safe SSF minion army scaling +Minion Skill Levels and Spirit while focusing purely on dodging.",
+      "preferred_weapons": ["Sceptre", "Wand", "Shield"],
+      "weapon_stat_weights": {
+        "plus_minion_skills": 30.0,
+        "spirit": 0.65,
+        "minion_damage_pct": 0.65,
+        "minion_life_pct": 0.35,
+        "plus_spell_skills": 12.0,
+        "shield_armour": 0.04,
+        "block_chance_pct": 0.80
+      },
+      "armor_stat_weights": {
+        "energy_shield": 0.14,
+        "max_life": 0.32,
+        "spirit": 0.80,
+        "total_ele_res": 0.48,
+        "chaos_res": 0.65,
+        "move_speed_pct": 1.35
+      },
+      "skill_links": [
+        {
+          "slot": "primary_attack",
+          "bind": "LMB",
+          "gem": "Flame Wall / Raging Spirits",
+          "supports": ["Fortress", "Spell Cascade", "Feeding Frenzy"]
+        },
+        {
+          "slot": "secondary_skill",
+          "bind": "RMB",
+          "gem": "Pain Offering",
+          "supports": ["Persistence", "Ablation", "Font of Rage"]
+        },
+        {
+          "slot": "skill_burst",
+          "bind": "q",
+          "gem": "Flammability",
+          "supports": ["Heightened Curse", "Hex Bloom", "Inspiration"]
+        }
+      ],
+      "passive_tree_checkpoints": [
+        {"max_level": 20, "focus": "Minion Damage + Minion Life + Revive Speed start clusters"},
+        {"max_level": 40, "focus": "Lord of Horrors (Reservation) + Hellhound + Spirit scaling"},
+        {"max_level": 65, "focus": "High Energy Shield + Block Chance + Minion Elemental Resistances"},
+        {"max_level": 100, "focus": "Endgame +Minion Levels, Crit Minions / Offering Effect, and Max ES"}
+      ],
+      "combat_profile": {
+        "move_style": "wasd",
+        "flask_hp_threshold": 0.45,
+        "dodge_risk_threshold": 0.72,
+        "keybinds": {
+          "primary_attack": "LMB",
+          "secondary_skill": "RMB",
+          "skill_burst": "q",
+          "dodge_roll": "space",
+          "life_flask": "1"
+        }
+      }
+    }
+  ]
+}
