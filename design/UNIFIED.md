@@ -120,8 +120,9 @@ palette's ramp for both the matrix and benchmark heatmaps.
 
 ## 4. Screens
 
-**Overview.** An empty workspace offers a first dataset and a guided path to training. Studio includes an
-interactive example with annotations and offers demo data explicitly when the server is unavailable.
+**Overview.** An empty workspace offers a first dataset and a guided path to training. Both apps show the
+same local photo with a **Show boxes** switch for its three example annotations. Keep the next action beside
+the photo on wide screens. Studio offers demo data explicitly when the server is unavailable.
 
 On a live workspace, put the run name, badge, dataset, architecture, device and Open run action in one header
 above a progress rail. The header and rail are 56 and 4 px in Studio, 52 and 3 px on Desktop. Four metrics
@@ -213,7 +214,8 @@ compute target visible while the form scrolls.
 
 **Labeling and World Models.** Keep progress, the selected item and the next action visible while editing boxes
 or inspecting episodes. Use the same horizon measurements in World Models run and evaluation reports, and
-align branch previews to the same step. In Desktop, Shortcuts keeps help near the labeling canvas and
+align branch previews to the same step. On touch screens, Studio lets a swipe scroll until the user chooses
+**Draw**. In Desktop, **Add box** focuses the canvas for arrow-key edits. Shortcuts keeps help nearby and
 compact windows have jumps between review and agent controls. In Studio, the World Playground shows when
 the live frame has keyboard focus. Escape releases it so page scrolling works again.
 

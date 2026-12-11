@@ -36,7 +36,11 @@ images you may not share with them.
    place, not copied). A job holds up to 10000 images; JPEG, PNG, BMP and WebP.
 3. **Pick the agent and press Label.** Images turn from pending to labeled as the calls come back; the panel
    shows progress, the tokens the agent reported, and the log. Stop ends the run at once and keeps what is done.
-4. **Review.** Open an image to move, resize, relabel, delete or draw boxes: press `1`–`9` (or click the quick class
+4. **Review.** On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
+   or resize by dragging, then **Done** to scroll again. **Add box** starts a box in the centre of the image.
+   Use **Next unlabeled** to jump to an image that still needs boxes.
+
+   With a keyboard, press `1`–`9` (or click the quick class
    bar) to switch the active drawing class or reclassify the selected box, `D` to duplicate the selected box, `P` (or
    **Copy prev**) to copy boxes from the nearest preceding labeled image in the current filter (falling back to the
    job's full image order when filtering to unlabeled images), `Delete`/`Backspace` to remove
@@ -47,9 +51,9 @@ images you may not share with them.
    Edited and Reviewed). When the agent's boxes are right, **Looks right** (Enter) marks them reviewed and opens the next
    image to review; the To review and Reviewed filters and the count in the header show how far you are. A save or
    a Looks right is made on the boxes you see: if another tab, the CLI or an agent changed them first, nothing is
-   saved or marked, your edits stay, and the editor shows the new boxes to look at again. If the agent got an image wrong in a way you can describe, ask it again with a note ("the boxes are too
-   loose", "that is a van, not a truck"). If the agent cannot answer, the image keeps the boxes it had, reviewed or
-   not, and the editor says why. Failed images wait for the next run.
+   saved or marked, your edits stay, and the editor shows the new boxes to look at again. To ask the agent for
+   a correction, describe the change in the editor, for example “Tighten the box around the handle.” If the
+   request fails, the editor explains why and keeps the boxes and review status. Failed images wait for the next run.
 5. **Create dataset.** The labeled images become a YOLO dataset under the server's data dir, split into train and
    val, registered and ready for a training run. Images without labels are left out; a labeled image without
    boxes is kept as a background image. The job stays, so you can add images, label them and export again.
@@ -60,6 +64,14 @@ Open **Labeling**, choose a job and filter the images by review status or class.
 buttons to choose a drawing class or reclassify the selected box. For more than three classes, open the
 swatch menu. **Shortcuts** lists the keys for moving between images, editing boxes, saving and approving.
 In compact windows, **Agent** takes you to the labeling controls and **Back to review** returns to the image.
+
+Choose **Add box** to place a box in the centre and focus the canvas. While the canvas has focus, press
+`N` to add another box, `[` or `]` to select a box, the arrow keys to move it and `Ctrl` + arrows to resize it.
+Hold `Shift` to work in ten-pixel steps. Holding down an arrow key counts as one edit for undo.
+
+**Approve & next** marks an image reviewed. On an already reviewed image, **Next** advances without saving
+again. To undo approval without changing the boxes or their source, choose **Mark not reviewed**. Save or
+discard any edits and resolve conflicts first.
 
 ## From a script or an agent
 An agent (Claude Code, Codex, Antigravity, any MCP client) can run the whole loop itself through FOLO's MCP server

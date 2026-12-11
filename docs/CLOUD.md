@@ -482,6 +482,8 @@ folo cloud check cc_9b1c               # re-verify reachability, token and worke
   and launches the cloud run. Desktop keeps the selected model, image size, batch size and compute target in
   view as you scroll through the form. The run detail page tracks `Run.cloud.phase`, upload/download `progress`,
   `unanswered_since` ("Worker not answering"), `ended_in`, instance status and running cost.
+  While the worker is silent, Studio and Desktop identify the last reported throughput and hide the time
+  remaining. The ETA returns when the worker responds and there is enough progress to estimate it.
 - **API**: docs/API.md, *Cloud compute*, *Uploads* and `TrainConfig.compute`.
 - **MCP**: `cloud_connections`, `cloud_offers`, `cloud_instances`, `cloud_terminate`, and `train` takes `compute`
   (docs/MCP.md). Credentials are never entered through MCP.

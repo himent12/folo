@@ -7,7 +7,13 @@ screen (shell, page parts, charts, every screen). `THEMES.md` is the theme syste
 themes of each mode, custom theme files, and how each app picks and applies one.
 
 The folder is the source of truth for the tokens (`tokens.json`), the fonts (`fonts/`), the logo (the `logo*.svg`
-files) and the shared look (`UNIFIED.md`). How the tokens reach each consumer:
+files) and the shared look (`UNIFIED.md`).
+
+Both apps bundle the same first-run example. `fasteners.webp` is a generated image of a bolt, nut and washer.
+`fasteners.json` holds the source dimensions, class names and hand-marked boxes in image pixels. Keep the pair
+together when updating the example. Showing or hiding the boxes is local and creates no training data.
+
+## How the tokens reach each consumer
 
 - Web: `cd web && npm run tokens` (`web/scripts/tokens.mjs`) writes `web/src/lib/design/tokens.css` (CSS custom
   properties, and `@font-face` rules for the `.woff2` files in `fonts/`) and `tokens.ts` (typed values for canvas/SVG

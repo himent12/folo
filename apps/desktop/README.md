@@ -175,16 +175,23 @@ Labeling and World Models. Below 680 px tall the headings give way to a divider.
 collapsed with `Ctrl B`, the sidebar shows icons with labels on hover or keyboard focus. The live run opens its
 dashboard, and the connection status opens Settings. Search in the title bar opens the same palette as `Ctrl K`.
 
-Overview shows setup steps when the server has no datasets, runs or models. For an unreachable server it offers
-a copyable `folo serve` command alongside the recovery actions. Copying a command leaves execution to you.
-If contact drops during training, the dashboard marks the last known progress and withholds the ETA until the
-server responds again. Try `--scenario overview+empty`, `overview+error` and `overview+lost` for these states.
+When the server has no datasets, runs or models, Overview shows how to start and an example from
+`design/fasteners.webp`. Use **Show boxes** to see the annotations in `design/fasteners.json`. For an unreachable
+server, copy `folo serve` to run it in a terminal. During a disconnect or a silent cloud worker, the dashboard
+marks the last known progress and withholds the ETA. Before measurements arrive, the plots explain when
+to expect data. Try `--scenario overview+empty`, `overview+error`, `overview+lost` and `run-cloud+silent`.
 
 In **Settings**, use **Jump to** to reach Connection, Appearance or Shortcuts by keyboard or mouse. Cloud and
 Throughput appear when the server supports them. In **New run**, Model scale and Batch size have separate
-controls. The summary stays visible as you scroll.
+controls. The summary stays visible as you scroll. To check provider setup, use `--scenario cloud-connect+remote`
+for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
 
-In **Labeling**, filter by review status or class and open **Shortcuts** for the editing keys. Small windows
+On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, buttons with static
+labels, icon buttons and named switches to assistive tools. Text fields, selects, charts and controls with
+dynamic labels are outside the current tree.
+
+In **Labeling**, filter by review status or class. **Add box** focuses the canvas for keyboard editing.
+Open **Shortcuts** for movement, resizing and selection keys. Small windows
 let you jump between the image and **Agent** with **Back to review**. See the
 [labeling guide](../../docs/LABELING.md#review-in-folo-desktop) for the class picker and review workflow.
 

@@ -232,15 +232,17 @@ folo serve                      # http://127.0.0.1:7878
   `FOLO_DATA_DIR`, default `$FOLO_HOME` or `~/.folo`.
 - **First run.** On an empty Overview, choose **Add dataset** for a YOLO or COCO folder, or **Generate sample set**
   for labeled shapes. The bolt, nut and washer illustrate how boxes work. Switch **Show boxes** off to see the
-  original image. The example stays in the browser and never becomes training data.
+  original image. Studio and Desktop both keep this example local and separate from your training data.
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
 - **Inspect an image on a phone.** In the Playground, use **Replace** beside the image to switch inputs.
   Open **Export** to save an annotated PNG or the detections as JSON.
-- **World Models.** In Studio, click or tab to the live frame in **World Models → Playground** to use the
-  action keys. Press **Escape** to give the arrow keys back to the page. **Compare branches** previews
-  several choices from the same step without moving the live session forward.
+- **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.
+  Once a dataset is available, choose **New world run**. With a model ready, click or tab to the live frame in
+  **Playground** to use the action keys. Press **Escape** to give the arrow keys back to the page.
+  **Compare branches** previews several choices from the same step without changing the live session.
+  For repeatable starts, enter a nonnegative whole number as the seed in **Session settings**.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
