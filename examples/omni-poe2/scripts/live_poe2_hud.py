@@ -209,9 +209,11 @@ class FastControlLoop:
             if horizon is not None:
                 self._horizon = horizon
             if paused is not None:
-                self._paused = paused
-                if paused:
+                if paused and not self._paused:
+                    # Invalidate any in-flight pre-pause RPC so a fast pause+resume cannot dispatch stale inputs.
+                    self._reset_gen += 1
                     self._controller.release_all()
+                self._paused = paused
             if want_imag is not None:
                 self._want_imag = want_imag
 
@@ -333,6 +335,11 @@ class FastControlLoop:
                     continue
                 if isinstance(src, VideoFrameSource):
                     last_video_frame = fr
+                # Publish captured frame immediately so the HUD viewport renders smoothly even during slow MPC.
+                with self._lock:
+                    if not self._stop:
+                        self._frame = fr
+                        self._status_note = note
 
                 try:
                     hp, mana, act, flow, _ = ext.update(np.asarray(fr, dtype=np.uint8))

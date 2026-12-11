@@ -384,11 +384,12 @@ live keybind strip (`W A S D · LMB · RMB · Q · SPACE · 1`), 60 Hz tactical 
 >   `SendInput` only) is **disabled unless explicitly opted in with `--enable-control`** and still starts **DISARMED**
 >   until the user toggles **`F8`**.
 > - **Fail-safe guards when `--enable-control` is armed:** `--enable-control` requires `--window <title>` capture so
->   both screen capture and `SendInput` focus checks are pinned to the exact same captured `HWND` (excluding our own
->   HUD PID and rejecting `--monitor`/`--region`); `F9` or `Esc` immediately disarms and releases all held keys (polled
->   at ~40 Hz even during blocked RPCs, and kill always dominates `F8`); moving the mouse manually (`> 120 px`) triggers
->   `USER OVERRIDE` pause + key release; failed key-up events stay tracked for retry; and `atexit` / `close()`
->   unconditionally release held keys. Video replay (`--video`) always forces dry-run.
+>   both screen capture and `SendInput` focus checks are pinned to the exact same captured `HWND` and desktop-clipped
+>   client rect (excluding our own HUD PID and rejecting `--monitor`/`--region`); `F9` or `Esc` disarms and releases
+>   all held keys (polled at ~40 Hz via standard `GetAsyncKeyState` with zero global keyboard hooks, and kill always
+>   dominates `F8`); moving the mouse manually (`> 120 px`) triggers `USER OVERRIDE` pause + key release; failed key-up
+>   events stay tracked and are retried on every poll/tick (`RELEASE RETRY`); and `atexit` / `close()` release held keys.
+>   Video replay (`--video`) always forces dry-run.
 
 ### Measured 60+ Hz GPU latency (`folo-omni-m` 60.24 M @ `256×256`, F16 + Tensor Cores, Colab NVIDIA L4)
 

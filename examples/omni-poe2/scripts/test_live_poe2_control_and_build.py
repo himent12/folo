@@ -400,7 +400,7 @@ class TestDesktopControllerSafety(unittest.TestCase):
         self.assertNotIn(("key", ("d", True)), be.events)
         self.assertNotIn(("mouse", ("LMB", True)), be.events)
 
-        # Press D, fail key-up once, verify D stays tracked and retries cleanly on close().
+        # Press D, fail key-up once, verify D stays tracked and retries cleanly on next poll_global_hotkeys().
         ctrl.apply(_sample_tel(buttons={"move_d": True, "primary_attack": False}))
         self.assertIn(("key", ("d", True)), be.events)
         be.events.clear()
@@ -408,8 +408,10 @@ class TestDesktopControllerSafety(unittest.TestCase):
         ctrl.set_armed(False)
         self.assertEqual(ctrl.status_label, "RELEASE RETRY")
         self.assertNotIn(("key", ("d", False)), be.events)
-        ctrl.close()
+        ctrl.poll_global_hotkeys()
         self.assertIn(("key", ("d", False)), be.events)
+        self.assertEqual(ctrl.status_label, "DISARMED [F8]")
+        ctrl.close()
         self.assertEqual(ctrl.status_label, "CLOSED")
 
 
@@ -615,6 +617,12 @@ class TestOverlayRenderRpcAndFastLoop(unittest.TestCase):
         )
         try:
             self.assertTrue(entered.wait(timeout=2.0))
+            # Captured frame is already published to viewport even while infer() is blocked.
+            fr_live, *_ = loop2.snapshot()
+            self.assertIsNotNone(fr_live)
+            # Quick pause + resume invalidates the in-flight pre-pause RPC so D/LMB are not sent.
+            loop2.set_options(paused=True)
+            loop2.set_options(paused=False)
             loop2.set_options(paused=True)
             release.set()
             time.sleep(0.05)
