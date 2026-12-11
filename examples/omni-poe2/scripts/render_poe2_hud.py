@@ -2,8 +2,8 @@
 """Render a 1280x720 @ 20 FPS H.264 PoE2 Tactical Brain HUD video from live `omni-poe2 video-infer` output.
 
 Layout (1280x720, zero widescreen cropping so Life & Mana orbs stay fully visible):
-  - Top bar (1280x44): live model badge, precision & RL mode badges, scenario tag, timestamp,
-    and batched GPU MPC latency.
+  - Top bar (1280x44): live model & dynamic resolution title, precision, recurrent memory (`MEM <n>`)
+    & RL mode badges, scenario tag, timestamp, and batched GPU MPC latency.
   - Left-top (768x432, exact 16:9): HD PoE2 gameplay with 5-class entity boxes (de-overlapped
     tag pills), pulsing hero danger ring, dashed +0.5s/+1.0s anticipated threat trajectories,
     and tactical callout banner.
@@ -131,6 +131,73 @@ def fmt_mmss(sec: float) -> str:
     whole_sec, tenths = divmod(total_tenths, 10)
     mins, rem_sec = divmod(whole_sec, 60)
     return f"{mins:02d}:{rem_sec:02d}.{tenths}"
+
+
+def _parse_positive_int(val) -> int | None:
+    """Parse a finite positive integer, rejecting bools, NaN/Inf, fractional floats, and <= 0."""
+    if val is None or isinstance(val, bool) or type(val).__name__ == "bool_":
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        iv = int(val)
+        return iv if iv > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            iv = int(s)
+        except ValueError:
+            return None
+        return iv if iv > 0 else None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or not f.is_integer():
+        return None
+    try:
+        iv = int(f)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return iv if iv > 0 else None
+
+
+def format_resolution_label(tel: dict) -> str:
+    """Format telemetry `resolution: [w, h]` cleanly (e.g. `256×256`, `192×192`) without hardcoded sizes."""
+    res = tel.get("resolution")
+    if isinstance(res, (list, tuple)) and len(res) == 2:
+        rw = _parse_positive_int(res[0])
+        rh = _parse_positive_int(res[1])
+        if rw is not None and rh is not None:
+            return f"{rw}×{rh}"
+    return ""
+
+
+def format_memory_badge(tel: dict) -> str:
+    """Return `MEM <n>` badge text when recurrent SpatialMemory (`memory_channels > 0`) is active."""
+    mem_ch = _parse_positive_int(tel.get("memory_channels", 0))
+    return f"MEM {mem_ch}" if mem_ch is not None else ""
+
+
+def format_header_title(tel: dict) -> str:
+    """Build the top-bar model title including dynamic resolution when reported."""
+    params_m = finite_float(tel.get("model_params", 0), 0.0) / 1e6
+    arch_lbl = str(tel.get("model_arch") or "folo-omni").strip()
+    res_lbl = format_resolution_label(tel)
+    parts = [arch_lbl, f"{params_m:.1f}M"]
+    if res_lbl:
+        parts.append(res_lbl)
+    meta_str = " · ".join(parts)
+    has_badges = bool(
+        str(tel.get("precision") or "").strip()
+        or format_memory_badge(tel)
+        or str(tel.get("rl_mode") or "").strip()
+    )
+    return f"FOLO-OMNI POE2 ({meta_str})" if has_badges else f"FOLO-OMNI POE2 TACTICAL BRAIN ({meta_str})"
 
 
 F_TITLE = load_font(True, False, 15)
@@ -383,9 +450,9 @@ def main():
     tel = json.loads((demo_dir / "telemetry.json").read_text(encoding="utf-8"))
     fps = max(1, int(tel["video_fps"]))
     clips = tel["clips"]
-    params_m = tel.get("model_params", 0) / 1e6
-    arch_lbl = tel.get("model_arch", "folo-omni")
+    title_txt = format_header_title(tel)
     precision_badge = str(tel.get("precision") or "").strip().upper()
+    mem_badge = format_memory_badge(tel)
     rl_mode_badge = str(tel.get("rl_mode") or "").strip()
     prior_mode_raw = str(tel.get("prior_mode") or "").strip()
     prior_tag = (
@@ -497,12 +564,7 @@ def main():
                 d.rounded_rectangle([x_clip, 9, x_clip + clip_w, 33], radius=5, fill=CARD_ALT, outline=BORDER, width=1)
                 d.text((x_clip + 9, 14), clip_txt, fill=GOLD, font=F_MONOB)
 
-                # Left title + optional precision & rl_mode badges
-                title_txt = (
-                    f"FOLO-OMNI POE2 ({arch_lbl} · {params_m:.1f}M)"
-                    if (precision_badge or rl_mode_badge)
-                    else f"FOLO-OMNI POE2 TACTICAL BRAIN ({arch_lbl} · {params_m:.1f}M)"
-                )
+                # Left title + optional precision, memory_channels & rl_mode badges
                 d.text((30, 12), title_txt, fill=FG, font=F_TITLE)
                 bx = 30 + text_width(d, title_txt, F_TITLE) + 10
                 if precision_badge:
@@ -511,6 +573,12 @@ def main():
                         d.rounded_rectangle([bx, 10, bx + pw, 32], radius=5, fill=(14, 42, 58), outline=CYAN, width=1)
                         d.text((bx + 7, 15), precision_badge, fill=(165, 243, 252), font=F_TINY)
                         bx += pw + 6
+                if mem_badge:
+                    mw = text_width(d, mem_badge, F_TINY) + 14
+                    if bx + mw + 6 < x_clip:
+                        d.rounded_rectangle([bx, 10, bx + mw, 32], radius=5, fill=(54, 38, 12), outline=GOLD, width=1)
+                        d.text((bx + 7, 15), mem_badge, fill=(254, 240, 138), font=F_TINY)
+                        bx += mw + 6
                 if rl_mode_badge:
                     badge_txt = rl_mode_badge
                     avail_w = x_clip - bx - 8

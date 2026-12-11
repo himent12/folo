@@ -4,11 +4,12 @@
 **`FoloOmniModel`** (`crates/folo-omni/`). It exercises the unified pure-Rust + WGSL Vision + World + DreamerV3/TD-MPC2
 RL stack on **both**:
 
-1. **Real, high-action Path of Exile 2 combat footage** (`192×192` @ 4 Hz, 260 train clips + 32 held-out validation
-   clips from temporally disjoint held-out segments (40 s–70 min gap) + 1 fully unseen video (`youtube-hZMpdgHb75U`) +
+1. **Real, high-action Path of Exile 2 combat footage** (`192×192` or `256×256` @ 4 Hz, 260–700+ train clips + 32–64+
+   held-out validation clips from temporally disjoint held-out segments + 1 fully unseen video (`youtube-hZMpdgHb75U`) +
    7 held-out `1280×720` @ 20 FPS boss/map-clear HUD demo clips), with causal **PoE2 HUD Life/Mana orb
-   parsing**, **inverse isometric optical-flow action extraction**, **Colab GPU open-vocabulary (GroundingDINO-Tiny) +
-   domain-fused entity auto-labeling**, and a **`1280×720` @ 20 FPS Tactical Brain HUD video renderer**.
+   parsing**, **inverse isometric optical-flow action extraction**, **Colab GPU open-vocabulary (GroundingDINO-Tiny /
+   v3 GroundingDINO-Base split-prompt) + domain-fused entity auto-labeling**, and a **`1280×720` @ 20 FPS Tactical
+   Brain HUD video renderer**.
 2. **A deterministic pure-Rust PoE2 Boss Arena Tactical Simulator** (`sim/`), implementing
    `folo_data::world::Environment` with zero external downloads — enabling reproducible closed-loop RL + GPU MPC
    stress-tests across boss AoE slam telegraphs, aimed projectile volleys, melee adds, Dodge Roll i-frames, boss stagger
@@ -171,7 +172,8 @@ Wave 3 defaults in `omni-poe2`:
 - **`render_poe2_hud.py`**: prints exact current-tick numeric telemetry everywhere (banner, vitals, KPIs, narrative,
   and all 8 action rows), resets sparklines and animation-only bar-fill smoothing (`lerp = 0.55`) cleanly at every clip
   boundary with guaranteed chosen-bar monotonicity, de-overlaps viewport tag pills (`HERO`/`ENEMY`/`AOE`/`PROJ`/`LOOT`),
-  and displays `precision` and `rl_mode` badges in the top header.
+  and displays dynamic resolution (`192×192` / `256×256`), `precision`, active `SpatialMemory` (`MEM <n>`), and
+  `rl_mode` badges in the top header.
 
 ```sh
 # Pack 192x192 @ 4 Hz real PoE2 .fep shards from v2 labels without clobbering Phase 1
@@ -203,6 +205,82 @@ cargo run --release -p folo-omni --example omni-poe2 -- video-infer \
 # Render the 1280x720 @ 20 FPS H.264 PoE2 Tactical Brain HUD MP4
 python examples/omni-poe2/scripts/render_poe2_hud.py \
   --work-dir work-omni-poe2 --demo-subdir video_demo_v2
+```
+
+### 4. v3 High-Resolution (`256×256`) + GroundingDINO-Base + `folo-omni-m` + `SpatialMemoryCell` Workflow
+
+The v3 pipeline upgrades resolution, data scale, label precision, and model capacity without breaking or overwriting
+existing `192×192` Phase-1/v2 artifacts:
+
+- **Expanded clean dataset (`download_poe2.py --v3-expanded --img-size 256`)**: extracts from an expanded set of
+  verified 100% zero-webcam Archive.org PoE2 segments across the same three held-out validation sources with expanded
+  Jerma validation windows (`450 s × 2` vs `320 s`): a `50 s` train/val gap on `youtube-6-NcZw_Rh1Q` (`1,490 s` →
+  `1,540..1,770 s`), an exact `1,180 s` train/val gap on `jerma-streams-path-of-exile-2-with-ster` (`12,620 s` →
+  `13,800 s`), plus the 100% unseen `youtube-hZMpdgHb75U` validation video. Uses bounded-RAM two-pass streaming
+  extraction (scanning with a 20-frame window and decoding only final selected clips per MP4), writes `frames_256/`,
+  `frames_640_v3/` (configurable via `--frames-640-subdir`, recorded as `"frames_640_subdir"` in `<meta_name>` so
+  Phase-1/v2 `frames_640/` is never clobbered), `<demo_subdir>/model_256/` (recorded as `"model_frames_subdir"` in
+  `clips_manifest.json`), and `"img_size": 256` into `<meta_name>`, reuses cached segments by default (pass
+  `--redownload` to force re-fetch; `--keep-segments` retains newly downloaded files), and scopes cleanup strictly to
+  segments freshly downloaded by the current run.
+- **High-precision v3 auto-labeler (`label_poe2_colab.py --v3` + `label_poe2_post.py`)**: defaults to
+  `IDEA-Research/grounding-dino-base` at `--img-short-edge 640`, reads `"frames_640_subdir"` from `<meta_name>`
+  automatically (falling back to `frames_640` for legacy v1/v2 metadata, or overriding via `--frames-640-subdir`),
+  probes the selected CUDA device's native compute capability (`SM >= 8.0`) for `torch.bfloat16` autocast (strictly
+  `torch.float16` on T4) and casts outputs to FP32 before post-processing, splits GroundingDINO into two focused passes
+  per batch (`--split-prompts`: entities vs hazards/projectiles/loot), and runs `--temporal-persist` (with symmetric
+  GDINO/motion corroboration) before per-class capping via `scripts/label_poe2_post.py` (unit-tested in
+  `scripts/test_poe2_scripts.py`).
+- **Dynamic resolution packing & inference**: `omni-poe2 pack` reads `--img-size` (or infers `"img_size"` from
+  `--meta-name`) for any multiple of 32 (`>= 32`), validates `frames_<size>/`, writes `[size, size]` into `.fep`
+  headers and `WorldManifest`, and atomically stages `dataset_meta.json` inside `<dataset_subdir>/` (which
+  `omni-poe2 eval` prefers first). `omni-poe2 video-infer` supports `--sample-steps <N>`, resolves `clips_manifest.json`
+  and `model_<res>/` atomically within a single demo directory (preferring the manifest's `"model_frames_subdir"` hint
+  first, then `model_<res_w>/`, then `model_192/`, then any existing `model_*` inside that manifest directory, resizing
+  cleanly with Catmull-Rom), and records
+  `memory_channels` in `telemetry.json` so `render_poe2_hud.py` renders `MEM <n>` and `256×256` badges in the HUD header.
+
+```sh
+# 1. Extract expanded 256x256 @ 4 Hz clean v3 clips + frames_640_v3/ + 256px HUD demo ticks
+python examples/omni-poe2/scripts/download_poe2.py \
+  --work-dir work-omni-poe2 --v3-expanded --img-size 256 \
+  --meta-name dataset_v3_meta.json --demo-subdir video_demo_v3 \
+  --max-train 700 --max-val 64 --demo-clips 7 \
+  --keep-segments --skip-existing-segments
+
+# 2. High-precision v3 GPU auto-labeling (auto-reads frames_640_v3 from dataset_v3_meta.json;
+#    GroundingDINO-Base @ 640px, split prompts, temporal persistence, native SM>=8 bf16 / T4 fp16)
+python examples/omni-poe2/scripts/label_poe2_colab.py \
+  --work-dir work-omni-poe2 --v3 \
+  --meta-name dataset_v3_meta.json --out-labels-subdir labels_v3 \
+  --batch-size 4 --device cuda:0
+
+# 3. Pack 256x256 @ 4 Hz .fep shards (infers img_size=256 from dataset_v3_meta.json and stages dataset_meta.json)
+cargo run --release -p folo-omni --example omni-poe2 -- pack \
+  --work-dir work-omni-poe2 --meta-name dataset_v3_meta.json \
+  --boxes-dir work-omni-poe2/labels_v3 --dataset-subdir dataset_v3 --img-size 256
+
+# 4. Train folo-omni-m @ 256x256 with recurrent SpatialMemoryCell (16 channels, BPTT=2) + GeoSpatial Q-Critic RL
+# (recommended on A100/H100 40-80 GB GPUs; tune --batch / --grad-accum for smaller VRAM)
+cargo run --release -p folo-omni --example omni-poe2 -- train \
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v3 --out-subdir out_v3 \
+  --scale m --memory-channels 16 --bptt 2 \
+  --epochs 20 --batch 8 --grad-accum 2 --lr 3e-4 --sf 0.30 --sf-steps 1 \
+  --amp --tensor-cores --rl-iters 250 --rl-batch 16 --vh-epochs 0 --workers 4
+
+# 5. Evaluate unseen v3 validation clips (eval automatically prefers dataset_v3/dataset_meta.json)
+cargo run --release -p folo-omni --example omni-poe2 -- eval \
+  --work-dir work-omni-poe2 --dataset-subdir dataset_v3 --out-subdir out_v3 \
+  --sample-steps 4 --tensor-cores --f16
+
+# 6. Run live 4 Hz inference on unseen HD clips (resolves video_demo_v3/clips_manifest.json + model_256 atomically)
+cargo run --release -p folo-omni --example omni-poe2 -- video-infer \
+  --work-dir work-omni-poe2 --out-subdir out_v3 --demo-subdir video_demo_v3 \
+  --sample-steps 4 --tensor-cores --f16
+
+# 7. Render the 1280x720 @ 20 FPS PoE2 Tactical Brain HUD MP4 (shows 256x256 + MEM 16 + precision + RL badges)
+python examples/omni-poe2/scripts/render_poe2_hud.py \
+  --work-dir work-omni-poe2 --demo-subdir video_demo_v3
 ```
 
 ### Measured real Path of Exile 2 results (Phase-1 Nano, RTX 4080 SUPER)
