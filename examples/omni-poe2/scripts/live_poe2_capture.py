@@ -588,7 +588,7 @@ class Mp4Recorder:
         self.container = av.open(str(path), mode="w", options={"movflags": "+faststart"})
         self.stream = self.container.add_stream("libx264", rate=max(1, int(fps)))
         self.stream.width, self.stream.height, self.stream.pix_fmt = HUD_W, HUD_H, "yuv420p"
-        self.stream.options = {"crf": "19", "preset": "veryfast"}
+        self.stream.options = {"crf": "18", "preset": "fast"}
 
     def write(self, img: Image.Image) -> None:
         im = img if img.size == (HUD_W, HUD_H) else img.resize((HUD_W, HUD_H), Image.Resampling.BILINEAR)

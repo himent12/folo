@@ -728,6 +728,39 @@ class TestHudInvalidBranchesAndCliWin32(unittest.TestCase):
         finally:
             worker.stop()
 
+    def test_clean_hud_display_filters_text_helpers_and_geist_fonts(self) -> None:
+        # 1. Punctuation normalization & callout banner splitting eliminate missing-glyph tofu boxes
+        self.assertEqual(rnd.sanitize_hud_text("DODGE ROLL \u2014 BOSS SLAM!"), "DODGE ROLL - BOSS SLAM!")
+        self.assertEqual(rnd.split_callout_banner("DODGE ROLL \u2014 BOSS AOE SLAM IN +0.50s!"), ("DODGE ROLL", "BOSS AOE SLAM IN +0.50s"))
+        self.assertEqual(rnd.split_callout_banner("HOLD POSITION!"), ("HOLD POSITION", ""))
+        self.assertEqual(rnd.truncate_ellipsis("raw_unseen_clip.mp4", 12), "raw_unseen…")
+        self.assertEqual(rnd.truncate_ellipsis("short.mp4", 20), "short.mp4")
+
+        # 2. Static PoE2 HUD chrome false positives (party portrait, bottom orb bar, low-conf minimap) suppressed,
+        #    high-priority combat threats preserved, duplicate IoU boxes deduped, and loot capped.
+        boxes = [
+            {"class_id": 0, "cx": 0.50, "cy": 0.46, "w": 0.08, "h": 0.14, "score": 0.98},  # hero (rendered as reticle)
+            {"class_id": 4, "cx": 0.05, "cy": 0.20, "w": 0.08, "h": 0.06, "score": 0.90},  # party portrait FP
+            {"class_id": 2, "cx": 0.05, "cy": 0.22, "w": 0.09, "h": 0.07, "score": 0.88},  # party portrait FP
+            {"class_id": 2, "cx": 0.10, "cy": 0.92, "w": 0.10, "h": 0.12, "score": 0.70},  # bottom orb bar FP
+            {"class_id": 4, "cx": 0.90, "cy": 0.18, "w": 0.12, "h": 0.08, "score": 0.55},  # minimap low-conf FP
+            {"class_id": 1, "cx": 0.42, "cy": 0.36, "w": 0.12, "h": 0.18, "score": 0.82},  # real boss
+            {"class_id": 2, "cx": 0.48, "cy": 0.62, "w": 0.20, "h": 0.18, "score": 0.65},  # real AoE
+            {"class_id": 2, "cx": 0.485, "cy": 0.625, "w": 0.19, "h": 0.17, "score": 0.52},  # overlapping duplicate AoE
+            {"class_id": 3, "cx": 0.62, "cy": 0.44, "w": 0.04, "h": 0.04, "score": 0.50},  # real projectile
+            {"class_id": 4, "cx": 0.50, "cy": 0.35, "w": 0.09, "h": 0.04, "score": 0.72},  # real loot 1
+            {"class_id": 4, "cx": 0.66, "cy": 0.38, "w": 0.09, "h": 0.04, "score": 0.68},  # real loot 2
+            {"class_id": 4, "cx": 0.30, "cy": 0.58, "w": 0.09, "h": 0.04, "score": 0.55},  # real loot 3 (capped at 2)
+        ]
+        filtered = rnd.filter_display_boxes(boxes, max_boxes=8, max_loot=2, include_hero=False)
+        self.assertEqual([b["class_id"] for b in filtered], [1, 2, 3, 4, 4])
+        self.assertAlmostEqual(filtered[1]["score"], 0.65, places=3)
+
+        # 3. Repo design/fonts/ Geist font directory discovered cleanly
+        fonts_dir = rnd._repo_fonts_dir()
+        self.assertIsNotNone(fonts_dir)
+        self.assertTrue((fonts_dir / "Geist-Regular.ttf").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
