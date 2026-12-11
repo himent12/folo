@@ -901,7 +901,6 @@ name = "folo-omni"
 version = "0.1.0"
 dependencies = [
  "folo-api",
- "folo-bench",
  "folo-core",
  "folo-data",
  "folo-gpu",
@@ -909,7 +908,6 @@ dependencies = [
  "folo-test-support",
  "folo-vision",
  "folo-world",
- "image",
  "rayon",
  "serde",
  "serde_json",

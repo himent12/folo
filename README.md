@@ -212,7 +212,7 @@ folo world eval --model runs/arena-world/weights/best.folo --env arena --horizon
 folo world rollout --model runs/arena-world/weights/best.folo --env arena --actions up,right,down --out strip.png
 ```
 
-Or run the zero-download CPU walkthrough in ~5 s: `cargo run --release -p folo-world --example world-arena`.
+Or run the zero-download CPU walkthrough in ~5 s from [`folo-examples`](https://github.com/himent12/folo-examples): `cargo run --release --bin world-arena`.
 
 ### Launch Studio
 

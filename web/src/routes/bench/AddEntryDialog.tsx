@@ -390,8 +390,8 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
             <details class="how">
               <summary><span class="chev" aria-hidden="true" />How to make the file</summary>
               <div class="how-body">
-                <p>For anything but a small benchmark, use the example script <span class="mono">examples/bench_external.py</span> from the FOLO repository: put your model behind its one Python function, and it fetches every image under every condition, runs the model and sends the predictions in parts.</p>
-                <CommandLine command={`python examples/bench_external.py --server ${hub.serverUrl.replace(/\/$/, '')} --bench ${props.bench.id} --name my-detector`} label="Run the example script" />
+                <p>For anything but a small benchmark, use the example script <a href="https://github.com/himent12/folo-examples/blob/main/bench_external.py" target="_blank" rel="noreferrer"><span class="mono">bench_external.py</span></a> from the <span class="mono">folo-examples</span> repository: put your model behind its one Python function, and it fetches every image under every condition, runs the model and sends the predictions in parts.</p>
+                <CommandLine command={`python bench_external.py --server ${hub.serverUrl.replace(/\/$/, '')} --bench ${props.bench.id} --name my-detector`} label="Run the example script from folo-examples" />
                 <p>By hand: list the images and fetch each one, unchanged and under the plan's conditions; run your model on them and save its boxes, in pixels, to choose above. In a shell:</p>
                 <CommandLine command={`api=${api.get()}`} label="This benchmark's address" />
                 <CommandLine command={`curl -s "$api/images?limit=1000"`} label="List the images" />

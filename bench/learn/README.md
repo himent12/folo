@@ -15,7 +15,7 @@ box statistics of Ultralytics' training augmentation.
 ## What it needs
 
 - A COCO 2017 folder for `--coco`: `annotations/instances_{train,val}2017.json` next to `train2017/` and `val2017/`,
-  the layout of [examples/coco](../../examples/coco/README.md#data).
+  the layout of [examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md#data).
 - `make_coco_proxy.py`: `numpy` and `opencv-python`.
 - `ultra_train.py` and `ultra_aug_stats.py`: `ultralytics` (and torch). `ultra_train.py` trains and validates on CUDA
   device 0, which is hard-coded.

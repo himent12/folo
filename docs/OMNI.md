@@ -426,8 +426,8 @@ cargo bench -p folo-omni --bench omni_speed -- --tensor-cores
 # GPU training & in-loop validation throughput microbenchmarks (Joint F32/AMP, sota(), sota_v2(), BPTT, Self-Forcing)
 cargo bench -p folo-omni --bench omni_train_speed -- --tensor-cores
 
-# Full 6-axis + 5-way RL/MPC head-to-head showdown on arena and breakout (64×64, Nano, 200 train eps, 12 epochs, 200 SOTA RL iters)
-cargo run --release -p folo-omni --example omni-arena -- --device gpu --env both --tensor-cores
+# Full 6-axis + 5-way RL/MPC head-to-head showdown on arena and breakout (run from https://github.com/himent12/folo-examples)
+cargo run --release --bin omni-arena -- --device gpu --env both --tensor-cores
 ```
 
 ### GPU speed microbenchmarks (`omni_speed -- --tensor-cores`, Nano)

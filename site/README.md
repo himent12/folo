@@ -71,7 +71,7 @@ vite.config.ts        runs the generator; .gen/ is Vite's root, dist/ the output
 `.gen/`, `dist/` and `shots/` are generated and ignored by git.
 
 CI's `site` workflow (`.github/workflows/site.yml`, docs/CI.md) runs `npm ci && npm run check && npm run build`
-when the site, a Markdown file or an example changes.
+when the site or a Markdown file changes.
 
 ## Adding a page
 1. Write the Markdown file under `docs/`. Its H1 is the page title and its first

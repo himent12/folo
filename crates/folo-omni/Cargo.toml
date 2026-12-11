@@ -27,9 +27,7 @@ thiserror.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
-folo-bench.workspace = true
 folo-test-support.workspace = true
-image.workspace = true
 
 [[bench]]
 name = "omni_speed"

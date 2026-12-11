@@ -51,10 +51,8 @@ impl FoloApp {
         let name_val = name_ent.read(cx).text().trim().to_string();
         let raw_url = self.server_url.read(cx).text().trim().trim_end_matches('/').to_string();
         let server_url = if raw_url.is_empty() { "http://127.0.0.1:7878".into() } else { raw_url };
-        let helper_cmd = format!(
-            "python examples/bench_external.py --server {server_url} --bench {} --name my-detector",
-            b.id
-        );
+        let helper_cmd =
+            format!("python bench_external.py --server {server_url} --bench {} --name my-detector", b.id);
 
         let busy = reading || submitting;
         let mut u = self.bui(t, w, cx);
@@ -169,7 +167,7 @@ impl FoloApp {
                 .bg(t.bg_inset)
                 .border_1()
                 .border_color(t.line_subtle)
-                .child(sm(t.text_secondary, "Wrap any model behind examples/bench_external.py to fetch images under every condition and upload predictions in parts:").whitespace_normal())
+                .child(sm(t.text_secondary, "Wrap any model behind bench_external.py (from github.com/himent12/folo-examples) to fetch images under every condition and upload predictions in parts:").whitespace_normal())
                 .child(hstack(8.).child(sm(t.text_primary, helper_cmd).font_family(crate::theme::MONO).flex_1().min_w_0().ellipsis()).child(copy))
         });
 
