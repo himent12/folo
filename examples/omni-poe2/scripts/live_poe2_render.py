@@ -39,7 +39,6 @@ FG = (237, 239, 242)        # text.primary #EDEFF2
 MUTED = (161, 167, 176)     # text.secondary #A1A7B0
 DIM = (118, 125, 136)       # text.tertiary #80868F
 
-LIME = (197, 248, 42)       # accent.solid #C5F82A
 EMERALD = (52, 211, 153)    # success.solid #34D399
 EMERALD_TXT = (110, 231, 183)
 AMBER = (255, 181, 71)      # warning.solid #FFB547
@@ -58,7 +57,10 @@ CLS_PRIORITY = {1: 4, 2: 3, 3: 3, 4: 1, 0: 0}
 
 def _repo_fonts_dir() -> Path | None:
     """Locate FOLO's bundled Geist / GeistMono TTF fonts in `<repo>/design/fonts`."""
-    cand = Path(__file__).resolve().parents[3] / "design" / "fonts"
+    parents = Path(__file__).resolve().parents
+    if len(parents) <= 3:
+        return None
+    cand = parents[3] / "design" / "fonts"
     return cand if cand.is_dir() else None
 
 
@@ -82,7 +84,6 @@ def load_font(bold: bool, mono: bool, size: int, medium: bool = False):
         Path(r"C:\Windows\Fonts"),
         Path("/usr/share/fonts/truetype/dejavu"),
         Path("/usr/share/fonts/truetype/liberation"),
-        Path("/usr/share/fonts/truetype/noto"),
         Path("/System/Library/Fonts/Supplemental"),
     ])
     for d in dirs:
@@ -95,7 +96,7 @@ def load_font(bold: bool, mono: bool, size: int, medium: bool = False):
                     return ImageFont.truetype(str(fp), size)
     try:
         return ImageFont.load_default(size=size)
-    except TypeError:
+    except (TypeError, ImportError, OSError):
         return ImageFont.load_default()
 
 
@@ -112,13 +113,27 @@ F_TINY = load_font(False, True, 10)
 F_MICRO = load_font(True, False, 10)
 
 
+def _is_bitmap_font(font) -> bool:
+    """Return True when `font` is Pillow's legacy Latin-1 bitmap fallback (lacks Unicode glyphs)."""
+    return type(font) is ImageFont.ImageFont
+
+
+def _render_safe_text(txt: str, font) -> str:
+    """Keep text strictly encodable for the target font (ASCII fallback for Pillow bitmap fonts)."""
+    s = sanitize_hud_text(txt)
+    if _is_bitmap_font(font):
+        s = s.replace("\u2026", "...").replace("\u00b7", "|")
+        return s.encode("ascii", "replace").decode("ascii")
+    return s
+
+
 def sanitize_hud_text(txt: str) -> str:
     """Normalize punctuation so no fallback font ever renders missing-glyph tofu boxes."""
     out = (
         str(txt)
         .replace("\u2014", " - ")
         .replace("\u2013", " - ")
-        .replace("\u2022", "·")
+        .replace("\u2022", "\u00b7")
         .replace("\u00a0", " ")
     )
     return " ".join(out.split())
@@ -127,9 +142,13 @@ def sanitize_hud_text(txt: str) -> str:
 def truncate_ellipsis(txt: str, max_chars: int) -> str:
     """Truncate text cleanly with an ellipsis instead of chopping mid-word/extension."""
     s = sanitize_hud_text(txt)
-    if max_chars <= 1 or len(s) <= max_chars:
-        return s[:max(0, max_chars)]
-    return s[: max_chars - 1].rstrip(" .:-_/") + "…"
+    if max_chars <= 0:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    if max_chars == 1:
+        return s[:1]
+    return s[: max_chars - 1].rstrip(" .:-_/") + "\u2026"
 
 
 def split_callout_banner(banner: str) -> tuple[str, str]:
@@ -142,52 +161,92 @@ def split_callout_banner(banner: str) -> tuple[str, str]:
     return clean.rstrip("!"), ""
 
 
+def _draw_text(d: ImageDraw.ImageDraw, pos: tuple[int, int], txt: str, *, fill, font) -> None:
+    d.text(pos, _render_safe_text(txt, font), fill=fill, font=font)
+
+
 def text_w(draw: ImageDraw.ImageDraw, txt: str, font) -> int:
-    bb = draw.textbbox((0, 0), txt, font=font)
+    bb = draw.textbbox((0, 0), _render_safe_text(txt, font), font=font)
     return int(bb[2] - bb[0])
 
 
 def text_h(draw: ImageDraw.ImageDraw, txt: str, font) -> int:
-    bb = draw.textbbox((0, 0), txt, font=font)
+    bb = draw.textbbox((0, 0), _render_safe_text(txt, font), font=font)
     return int(bb[3] - bb[1])
 
 
-def _box_xyxy(b: dict[str, Any], w: int, h: int) -> tuple[int, int, int, int]:
+def _parse_class_id(b: dict[str, Any]) -> int | None:
+    raw = b.get("class_id")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _valid_norm_box(b: Any) -> bool:
+    """Return True iff `b` is a dict with finite `cx, cy, w, h`, positive area (`w > 0, h > 0`), and valid `class_id`."""
+    if not isinstance(b, dict) or _parse_class_id(b) is None:
+        return False
+    try:
+        cx, cy, w, h = float(b["cx"]), float(b["cy"]), float(b["w"]), float(b["h"])
+    except (KeyError, TypeError, ValueError):
+        return False
     return (
-        int((b["cx"] - 0.5 * b["w"]) * w),
-        int((b["cy"] - 0.5 * b["h"]) * h),
-        int((b["cx"] + 0.5 * b["w"]) * w),
-        int((b["cy"] + 0.5 * b["h"]) * h),
+        math.isfinite(cx)
+        and math.isfinite(cy)
+        and math.isfinite(w)
+        and math.isfinite(h)
+        and w > 0.0
+        and h > 0.0
     )
 
 
+def _box_xyxy(b: dict[str, Any], w: int, h: int) -> tuple[int, int, int, int]:
+    cx = finite_float(b.get("cx"), 0.5)
+    cy = finite_float(b.get("cy"), 0.5)
+    bw = max(0.0, finite_float(b.get("w"), 0.0))
+    bh = max(0.0, finite_float(b.get("h"), 0.0))
+    x1, x2 = int((cx - 0.5 * bw) * w), int((cx + 0.5 * bw) * w)
+    y1, y2 = int((cy - 0.5 * bh) * h), int((cy + 0.5 * bh) * h)
+    return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+
 def _box_iou_norm(a: dict[str, Any], b: dict[str, Any]) -> float:
-    ax1, ay1 = a["cx"] - 0.5 * a["w"], a["cy"] - 0.5 * a["h"]
-    ax2, ay2 = a["cx"] + 0.5 * a["w"], a["cy"] + 0.5 * a["h"]
-    bx1, by1 = b["cx"] - 0.5 * b["w"], b["cy"] - 0.5 * b["h"]
-    bx2, by2 = b["cx"] + 0.5 * b["w"], b["cy"] + 0.5 * b["h"]
+    acx, acy = finite_float(a.get("cx")), finite_float(a.get("cy"))
+    aw, ah = max(0.0, finite_float(a.get("w"))), max(0.0, finite_float(a.get("h")))
+    bcx, bcy = finite_float(b.get("cx")), finite_float(b.get("cy"))
+    bw, bh = max(0.0, finite_float(b.get("w"))), max(0.0, finite_float(b.get("h")))
+    if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+        return 0.0
+    ax1, ay1, ax2, ay2 = acx - 0.5 * aw, acy - 0.5 * ah, acx + 0.5 * aw, acy + 0.5 * ah
+    bx1, by1, bx2, by2 = bcx - 0.5 * bw, bcy - 0.5 * bh, bcx + 0.5 * bw, bcy + 0.5 * bh
     iw, ih = max(0.0, min(ax2, bx2) - max(ax1, bx1)), max(0.0, min(ay2, by2) - max(ay1, by1))
     inter = iw * ih
-    union = max(1e-9, a["w"] * a["h"] + b["w"] * b["h"] - inter)
+    union = max(1e-9, aw * ah + bw * bh - inter)
     return inter / union
 
 
 def _is_poe2_static_ui_fp(b: dict[str, Any]) -> bool:
-    """Filter static PoE2 HUD chrome false positives (party portrait, bottom orb/skill bar, minimap)."""
-    cid = int(b.get("class_id", -1))
-    if cid == 0:
+    """Filter static PoE2 HUD chrome false positives (party portrait, bottom orb/flask chrome, minimap)."""
+    cid = _parse_class_id(b)
+    if cid is None or cid == 0:
         return False
     cx, cy = finite_float(b.get("cx")), finite_float(b.get("cy"))
     w, h = max(0.0, finite_float(b.get("w"))), max(0.0, finite_float(b.get("h")))
+    sc = clamp_unit(b.get("score"), 0.0)
     x1, y1, x2, y2 = cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h
     # Top-left co-op party portrait frame (green HP bar + orange portrait border)
     if x2 <= 0.145 and y1 >= 0.08 and y2 <= 0.34:
         return True
-    # Bottom HUD Life/Mana orbs & flask/skill strip
-    if cy >= 0.855 and y1 >= 0.78:
-        return True
+    # Bottom Life/Mana orb bezels (left/right corners) and low-conf bottom flask/skill strip FPs
+    if cy >= 0.87 and y1 >= 0.80:
+        in_orb_corners = x2 <= 0.16 or x1 >= 0.84
+        if in_orb_corners or (cid == 4) or sc < 0.72:
+            return True
     # Top-right minimap / quest text false loot & AoE triggers
-    if cid in (2, 4) and x1 >= 0.80 and y2 <= 0.32 and finite_float(b.get("score")) < 0.75:
+    if cid in (2, 4) and x1 >= 0.80 and y2 <= 0.32 and sc < 0.75:
         return True
     return False
 
@@ -198,29 +257,38 @@ def filter_display_boxes(
     max_boxes: int = 8,
     max_loot: int = 2,
     include_hero: bool = False,
+    min_score: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """De-clutter raw detections for HUD display (static UI suppression, conf floors, dedup, cap)."""
-    if not boxes:
+    """De-clutter raw detections for HUD display (geometry validation, UI suppression, per-class IoU dedup, cap)."""
+    if not boxes or max_boxes <= 0:
         return []
+    floor_extra = max(0.0, finite_float(min_score, 0.0))
     cands: list[dict[str, Any]] = []
     for raw in boxes:
-        cid = int(raw.get("class_id", -1))
+        if not _valid_norm_box(raw):
+            continue
+        cid = _parse_class_id(raw)
+        assert cid is not None
         if cid == 0 and not include_hero:
             continue
         sc = clamp_unit(raw.get("score"), 0.0)
-        if sc < CLS_MIN_CONF.get(cid, 0.25):
+        if sc < max(CLS_MIN_CONF.get(cid, 0.25), floor_extra):
             continue
         if _is_poe2_static_ui_fp(raw):
             continue
         cands.append(raw)
-    cands.sort(key=lambda b: (CLS_PRIORITY.get(int(b.get("class_id", -1)), 0), finite_float(b.get("score"))), reverse=True)
+    cands.sort(
+        key=lambda b: (CLS_PRIORITY.get(_parse_class_id(b) or -1, 0), finite_float(b.get("score"))),
+        reverse=True,
+    )
     kept: list[dict[str, Any]] = []
     loot_seen = 0
     for cand in cands:
-        cid = int(cand.get("class_id", -1))
+        cid = _parse_class_id(cand)
         if cid == 4 and loot_seen >= max_loot:
             continue
-        if any(_box_iou_norm(cand, prev) >= 0.62 for prev in kept):
+        # Deduplicate strictly within the same class so overlapping Enemy + AoE + Projectile stay visible.
+        if any(_parse_class_id(prev) == cid and _box_iou_norm(cand, prev) >= 0.62 for prev in kept):
             continue
         kept.append(cand)
         if cid == 4:
@@ -235,7 +303,7 @@ def _pill(d: ImageDraw.ImageDraw, x: int, y: int, txt: str, fill, outline, fg, f
     th = text_h(d, txt, font)
     w = tw + 14
     d.rounded_rectangle([x, y, x + w, y + h], radius=5, fill=fill, outline=outline, width=1)
-    d.text((x + 7, y + max(1, (h - th) // 2 - 1)), txt, fill=fg, font=font)
+    _draw_text(d, (x + 7, y + max(1, (h - th) // 2 - 1)), txt, fill=fg, font=font)
     return w
 
 
@@ -257,6 +325,8 @@ def place_pill(x1: int, y1: int, tw: int, placed: list[tuple[int, int, int, int]
 
 
 def draw_corner_box(d: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, col, width: int = 2) -> None:
+    x1, x2 = min(x1, x2), max(x1, x2)
+    y1, y2 = min(y1, y2), max(y1, y2)
     cl = max(6, min(14, (x2 - x1) // 3, (y2 - y1) // 3))
     for seg in (
         [(x1, y1), (x1 + cl, y1)], [(x1, y1), (x1, y1 + cl)],
@@ -268,6 +338,8 @@ def draw_corner_box(d: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, 
 
 
 def draw_dashed_rect(d: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, col) -> None:
+    x1, x2 = min(x1, x2), max(x1, x2)
+    y1, y2 = min(y1, y2), max(y1, y2)
     for x in range(x1, x2, 10):
         d.line([(x, y1), (min(x + 5, x2), y1)], fill=col, width=1)
         d.line([(x, y2), (min(x + 5, x2), y2)], fill=col, width=1)
@@ -307,15 +379,23 @@ def is_hard_scene_cut(frame_a: Image.Image | None, frame_b: Image.Image | None, 
 def _card(d: ImageDraw.ImageDraw, x: int, y: int, w: int, h: int, title: str = "") -> None:
     d.rounded_rectangle([x, y, x + w, y + h], radius=8, fill=PANEL, outline=LINE, width=1)
     if title:
-        d.text((x + 14, y + 10), title, fill=MUTED, font=F_HEAD)
+        _draw_text(d, (x + 14, y + 10), title, fill=MUTED, font=F_HEAD)
 
 
 class HudRenderer:
     """PIL-based 1280x720 FOLO Dark Tactical Co-Pilot HUD shared by GUI and headless MP4."""
 
     def __init__(self, ready_meta: dict[str, Any]) -> None:
-        self.meta, self.frame_seq = ready_meta, 0
+        self.meta, self.frame_seq = dict(ready_meta or {}), 0
         self.reset_history()
+
+    def _meta_val(self, tel: dict[str, Any] | None, key: str, default: Any) -> Any:
+        """Read `key` from `tel` first (if present & not None), falling back to `self.meta` then `default`."""
+        if tel is not None and tel.get(key) is not None:
+            return tel[key]
+        if self.meta.get(key) is not None:
+            return self.meta[key]
+        return default
 
     def reset_history(self) -> None:
         self.hist_hp: deque[float] = deque(maxlen=48)
@@ -350,7 +430,8 @@ class HudRenderer:
         hp = clamp_unit((tel or {}).get("hp_pct", 0.85), 0.85)
         mana = clamp_unit((tel or {}).get("mana_pct", 0.80), 0.80)
         risk = max(0.0, finite_float((tel or {}).get("cur_threat_risk")))
-        branches = (tel or {}).get("action_branches") or []
+        raw_branches = (tel or {}).get("action_branches") or []
+        branches = [b for b in raw_branches if isinstance(b, dict)]
         valid_mask = [bool(b.get("valid", True)) for b in branches]
         exact_sc = [finite_float(b.get("rl_score")) for b in branches]
         if tel is not None and int(tel.get("tick_idx", -1)) != self.prev_ti:
@@ -376,14 +457,13 @@ class HudRenderer:
         )
         scene_cut = (not sync_viewport) and is_hard_scene_cut(frame_pil, infer_frame_pil)
         cur_disp = filter_display_boxes((tel or {}).get("cur_boxes"), max_boxes=8, max_loot=2, include_hero=False)
-        fut_disp = [
-            b for b in filter_display_boxes((tel or {}).get("fut_boxes"), max_boxes=4, max_loot=0, include_hero=False)
-            if finite_float(b.get("score")) >= 0.34
-        ]
+        fut_disp = filter_display_boxes(
+            (tel or {}).get("fut_boxes"), max_boxes=4, max_loot=0, include_hero=False, min_score=0.34,
+        )
         self._draw_header(d, tel, live_hz, paused, recording, fast_actor_ui, horizon_ui, sync_viewport)
         self._draw_viewport(canvas, d, vp_frame, tel, cur_disp, fut_disp, hp, risk, show_boxes and not scene_cut, scene_cut, status_note, error_msg)
-        self._draw_console(canvas, d, tel, cur_disp, hp, risk, exact_sc, valid_mask, status_note)
-        self._draw_sidebar(canvas, d, tel, imag_pil, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui)
+        self._draw_console(canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note)
+        self._draw_sidebar(canvas, d, tel, branches, imag_pil, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui)
         return canvas
 
     def _draw_header(self, d, tel, live_hz, paused, recording, fast_actor_ui, horizon_ui, sync_viewport) -> None:
@@ -391,31 +471,38 @@ class HudRenderer:
         d.line([(0, HEADER_H), (HUD_W, HEADER_H)], fill=LINE, width=1)
         pulse = EMERALD if (self.frame_seq // 12) % 2 == 0 else (34, 150, 108)
         d.ellipse([16, 19, 24, 27], fill=pulse)
-        d.text((32, 15), "FOLO-OMNI", fill=FG, font=F_BRAND)
+        _draw_text(d, (32, 15), "FOLO-OMNI", fill=FG, font=F_BRAND)
         x = 32 + text_w(d, "FOLO-OMNI", F_BRAND) + 8
-        d.text((x, 16), "PoE2 Co-Pilot", fill=MUTED, font=F_SUB)
+        _draw_text(d, (x, 16), "PoE2 Co-Pilot", fill=MUTED, font=F_SUB)
         x += text_w(d, "PoE2 Co-Pilot", F_SUB) + 12
         x += _pill(d, x, 12, "READ-ONLY", (14, 34, 26), (34, 96, 70), EMERALD_TXT, font=F_MICRO, h=22) + 12
 
-        meta = tel or self.meta
-        res = meta.get("resolution") or self.meta.get("resolution") or [256, 256]
-        res_s = f"{int(res[0])}²" if isinstance(res, list) and len(res) >= 2 and res[0] == res[1] else ""
-        mem_ch = int(meta.get("memory_channels") or 0)
+        res = self._meta_val(tel, "resolution", None)
+        res_s = (
+            f"{int(res[0])}x{int(res[1])}"
+            if isinstance(res, (list, tuple)) and len(res) >= 2 and int(res[0]) > 0 and int(res[1]) > 0
+            else ""
+        )
+        mem_ch = int(finite_float(self._meta_val(tel, "memory_channels", 0)))
         spec_parts = [
-            str(meta.get("model_arch", "folo-omni")),
-            f"{finite_float(meta.get('model_params')) / 1e6:.1f}M",
-            *(p for p in (res_s, str(meta.get("precision", "F32")), f"MEM {mem_ch}ch" if mem_ch else "") if p),
+            str(self._meta_val(tel, "model_arch", "folo-omni")),
+            f"{finite_float(self._meta_val(tel, 'model_params', 0.0)) / 1e6:.1f}M",
+            *(
+                p
+                for p in (res_s, str(self._meta_val(tel, "precision", "F32")), f"MEM {mem_ch}ch" if mem_ch else "")
+                if p
+            ),
         ]
-        spec_txt = " · ".join(spec_parts)
+        spec_txt = " \u00b7 ".join(spec_parts)
 
         det_ms = finite_float((tel or {}).get("detect_ms"))
         hz_val = max(0.0, finite_float(live_hz))
-        spd = f"DET {det_ms:.1f}ms · {hz_val:.1f} Hz"
+        spd = f"DET {det_ms:.1f}ms \u00b7 {hz_val:.1f} Hz"
         xr = HUD_W - 14 - (text_w(d, spd, F_MONO) + 14)
         _pill(d, xr, 12, spd, RAISED, LINE_STRONG, FG, font=F_MONO, h=22)
 
         is_fa = (tel or {}).get("mode") == "fast_actor" or fast_actor_ui
-        mode_lbl = "FAST-ACTOR" if is_fa else f"MPC · h={horizon_ui}"
+        mode_lbl = "FAST-ACTOR" if is_fa else f"MPC \u00b7 h={horizon_ui}"
         m_w = text_w(d, mode_lbl, F_MICRO) + 14
         xr -= m_w + 8
         _pill(
@@ -435,27 +522,30 @@ class HudRenderer:
                 xr -= pw + 6
                 _pill(d, xr, 12, lbl, bg_c, bd_c, fg_c, font=F_MICRO, h=22)
         if x + text_w(d, spec_txt, F_TINY) + 14 < xr:
-            d.text((x, 17), spec_txt, fill=DIM, font=F_TINY)
+            _draw_text(d, (x, 17), spec_txt, fill=DIM, font=F_TINY)
 
     def _draw_viewport(self, canvas, d, frame_pil, tel, cur_disp, fut_disp, hp, risk, show_boxes, scene_cut, status_note, error_msg) -> None:
         if frame_pil is not None:
             vp = frame_pil.convert("RGBA").resize((VIEW_W, VIEW_H), Image.Resampling.BILINEAR)
         else:
             vp = Image.new("RGBA", (VIEW_W, VIEW_H), (12, 14, 19, 255))
-            vd, msg = ImageDraw.Draw(vp), sanitize_hud_text(status_note or "Waiting for video / PoE2 window capture...")
-            vd.text(((VIEW_W - text_w(vd, msg, F_SUB)) // 2, VIEW_H // 2 - 8), msg, fill=MUTED, font=F_SUB)
+            vd, msg = ImageDraw.Draw(vp), status_note or "Waiting for video / PoE2 window capture..."
+            _draw_text(vd, ((VIEW_W - text_w(vd, msg, F_SUB)) // 2, VIEW_H // 2 - 8), msg, fill=MUTED, font=F_SUB)
         ov = Image.new("RGBA", (VIEW_W, VIEW_H), (0, 0, 0, 0))
         od = ImageDraw.Draw(ov)
         if tel is not None:
             rec_valid = bool(tel.get("recommendation_valid", True))
-            # Subtle hero anchor reticle & whisper-clean threat halo (never covers hero sprite with a solid pill)
+            # Subtle hero anchor reticle (highest-confidence nearby player box; stays centered during scene cuts)
             hx, hy = int(0.50 * VIEW_W), int(0.46 * VIEW_H)
-            for b in (tel.get("cur_boxes") or []):
-                if int(b.get("class_id", -1)) == 0:
-                    cx, cy = finite_float(b.get("cx"), 0.50), finite_float(b.get("cy"), 0.46)
-                    if math.hypot(cx - 0.50, cy - 0.46) < 0.16:
-                        hx, hy = int(cx * VIEW_W), int(cy * VIEW_H)
-                        break
+            if not scene_cut:
+                best_hero_sc = -1.0
+                for b in (tel.get("cur_boxes") or []):
+                    if _valid_norm_box(b) and _parse_class_id(b) == 0:
+                        cx, cy = float(b["cx"]), float(b["cy"])
+                        sc = clamp_unit(b.get("score"), 0.0)
+                        if math.hypot(cx - 0.50, cy - 0.46) < 0.16 and sc > best_hero_sc:
+                            best_hero_sc = sc
+                            hx, hy = int(cx * VIEW_W), int(cy * VIEW_H)
             if risk >= 0.95 or hp < 0.35:
                 pulse_a = int(28 + 16 * math.sin(self.frame_seq * 0.42))
                 ring_fill, ring_out, ring_w = (*CRIMSON, pulse_a), (*CRIMSON, 190), 2
@@ -468,28 +558,33 @@ class HudRenderer:
 
             if show_boxes:
                 for fb in fut_disp:
-                    draw_dashed_rect(od, *_box_xyxy(fb, VIEW_W, VIEW_H), (*CLS_COL.get(int(fb["class_id"]), FG), 125))
+                    fcid = _parse_class_id(fb)
+                    draw_dashed_rect(od, *_box_xyxy(fb, VIEW_W, VIEW_H), (*CLS_COL.get(fcid if fcid is not None else -1, FG), 125))
                 placed: list[tuple[int, int, int, int]] = [(0, 0, VIEW_W, 44)]
                 for cb in cur_disp:
-                    cid = int(cb["class_id"])
-                    col = CLS_COL.get(cid, FG)
+                    cid = _parse_class_id(cb)
+                    cid_i = cid if cid is not None else -1
+                    col = CLS_COL.get(cid_i, FG)
                     x1, y1, x2, y2 = _box_xyxy(cb, VIEW_W, VIEW_H)
-                    fill_a = 26 if cid == 2 else (14 if cid in (1, 3) else 8)
+                    fill_a = 26 if cid_i == 2 else (14 if cid_i in (1, 3) else 8)
                     od.rectangle([x1, y1, x2, y2], fill=(*col, fill_a))
-                    draw_corner_box(od, x1, y1, x2, y2, (*col, 225), width=2 if cid != 4 else 1)
-                    lbl = f"{CLS_TAG.get(cid, 'OBJ')} {int(round(clamp_unit(cb.get('score')) * 100))}%"
+                    draw_corner_box(od, x1, y1, x2, y2, (*col, 225), width=2 if cid_i != 4 else 1)
+                    lbl = f"{CLS_TAG.get(cid_i, 'OBJ')} {int(round(clamp_unit(cb.get('score')) * 100))}%"
                     tw = text_w(od, lbl, F_MICRO) + 14
                     px1, ly = place_pill(x1, y1, tw, placed)
                     od.rounded_rectangle([px1, ly, px1 + tw, ly + 17], radius=4, fill=(10, 12, 17, 215), outline=(*col, 130), width=1)
                     od.rectangle([px1 + 1, ly + 2, px1 + 4, ly + 15], fill=(*col, 240))
-                    od.text((px1 + 8, ly + 2), lbl, fill=(*FG, 245), font=F_MICRO)
+                    _draw_text(od, (px1 + 8, ly + 2), lbl, fill=(*FG, 245), font=F_MICRO)
             elif scene_cut:
-                _pill(od, 12, 48, "SCENE CUT · SYNCING", (14, 18, 26, 220), (*AMBER, 180), AMBER, font=F_MICRO, h=20)
+                _pill(od, 12, 48, "SCENE CUT \u00b7 SYNCING", (14, 18, 26, 220), (*AMBER, 180), AMBER, font=F_MICRO, h=20)
 
-            # Floating dark-glass tactical callout banner (dual-weight, zero tofu glyphs)
-            raw_banner = str(tel.get("callout_banner") or f"RECOMMEND: {tel.get('chosen_action_name', 'HOLD').upper()}")
+            # Floating dark-glass tactical callout banner (pre-truncated before measuring so text never overflows)
+            fallback_act = str(tel.get("chosen_action_name") or "HOLD").upper()
+            raw_banner = str(tel.get("callout_banner") or f"RECOMMEND: {fallback_act}")
             lead, detail = split_callout_banner(raw_banner)
-            aid = int(tel.get("chosen_action_id", 0))
+            lead = truncate_ellipsis(lead, 28)
+            detail = truncate_ellipsis(detail, 46) if detail else ""
+            aid = int(finite_float(tel.get("chosen_action_id"), 0.0))
             if not rec_valid:
                 acc = AMBER
             elif aid == 7 or hp < 0.35:
@@ -500,32 +595,41 @@ class HudRenderer:
                 acc = VIOLET
             else:
                 acc = EMERALD
+            max_inner_w = VIEW_W - 66
+            sep_txt = "  \u00b7  "
             w_lead = text_w(od, lead, F_BANNER)
-            w_sep = text_w(od, "  ·  ", F_BANNER_SUB) if detail else 0
+            w_sep = text_w(od, sep_txt, F_BANNER_SUB) if detail else 0
+            while detail and (w_lead + w_sep + text_w(od, detail, F_BANNER_SUB) > max_inner_w):
+                detail = truncate_ellipsis(detail, len(detail) - 3) if len(detail) > 6 else ""
+                if not detail:
+                    w_sep = 0
+            while w_lead > max_inner_w and len(lead) > 6:
+                lead = truncate_ellipsis(lead, len(lead) - 3)
+                w_lead = text_w(od, lead, F_BANNER)
             w_det = text_w(od, detail, F_BANNER_SUB) if detail else 0
             bw = min(VIEW_W - 32, w_lead + w_sep + w_det + 34)
             bx0 = (VIEW_W - bw) // 2
             od.rounded_rectangle([bx0, 10, bx0 + bw, 38], radius=7, fill=(10, 12, 17, 224), outline=(*acc, 165), width=1)
             od.rounded_rectangle([bx0 + 2, 14, bx0 + 6, 34], radius=2, fill=(*acc, 245))
             tx = bx0 + 16
-            od.text((tx, 16), lead, fill=(*acc, 255), font=F_BANNER)
+            _draw_text(od, (tx, 16), lead, fill=(*acc, 255), font=F_BANNER)
             if detail:
-                od.text((tx + w_lead, 17), "  ·  ", fill=(*DIM, 230), font=F_BANNER_SUB)
-                od.text((tx + w_lead + w_sep, 17), truncate_ellipsis(detail, 46), fill=(*FG, 240), font=F_BANNER_SUB)
+                _draw_text(od, (tx + w_lead, 17), sep_txt, fill=(*DIM, 230), font=F_BANNER_SUB)
+                _draw_text(od, (tx + w_lead + w_sep, 17), detail, fill=(*FG, 240), font=F_BANNER_SUB)
         if error_msg:
             es = f"ENGINE WARN: {truncate_ellipsis(error_msg, 84)}"
             ew = min(VIEW_W - 24, text_w(od, es, F_TINY) + 18)
             od.rounded_rectangle([12, VIEW_H - 28, 12 + ew, VIEW_H - 8], radius=4, fill=(56, 14, 20, 230), outline=(*CRIMSON, 200))
-            od.text((20, VIEW_H - 23), es, fill=(254, 202, 202, 255), font=F_TINY)
+            _draw_text(od, (20, VIEW_H - 23), es, fill=(254, 202, 202, 255), font=F_TINY)
         canvas.paste(Image.alpha_composite(vp, ov).convert("RGB"), (VIEW_X, VIEW_Y))
         d.rounded_rectangle([VIEW_X, VIEW_Y, VIEW_X + VIEW_W, VIEW_Y + VIEW_H], radius=6, outline=LINE, width=1)
 
-    def _draw_console(self, canvas, d, tel, cur_disp, hp, risk, exact_sc, valid_mask, status_note) -> None:
+    def _draw_console(self, canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note) -> None:
         _card(d, CONS_X, CONS_Y, CONS_W, CONS_H, "TEMPORAL TELEMETRY")
         split_x = CONS_X + 356
         d.line([(split_x, CONS_Y + 12), (split_x, CONS_Y + CONS_H - 36)], fill=LINE_SUBTLE, width=1)
 
-        # Left pane: sparkline with gridlines + translucent threat fill + live value chips
+        # Left pane: true RGBA alpha-composited sparkline with whisper gridlines & translucent threat fill
         sx, sy, sw, sh = CONS_X + 14, CONS_Y + 32, 328, 134
         val_now = finite_float((tel or {}).get("chosen_value"))
         vx = CONS_X + 342
@@ -536,57 +640,61 @@ class HudRenderer:
         )):
             tw = text_w(d, txt, F_TINY)
             vx -= tw
-            d.text((vx, CONS_Y + 11), txt, fill=col, font=F_TINY)
+            _draw_text(d, (vx, CONS_Y + 11), txt, fill=col, font=F_TINY)
             vx -= 10
-        chart = Image.new("RGBA", (sw, sh), (*INSET, 255))
-        cd = ImageDraw.Draw(chart)
+        chart_bg = Image.new("RGBA", (sw, sh), (*INSET, 255))
+        chart_ov = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(chart_ov)
         for frac in (0.25, 0.50, 0.75):
             gy = int(sh - 10 - (sh - 20) * frac)
-            cd.line([(6, gy), (sw - 6, gy)], fill=(255, 255, 255, 14), width=1)
+            cd.line([(6, gy), (sw - 6, gy)], fill=(255, 255, 255, 22), width=1)
         n = min(len(self.hist_hp), len(self.hist_risk), len(self.hist_val))
         if n >= 2:
             r_pts = [(8 + int((sw - 16) * i / (n - 1)), sh - 10 - int((sh - 20) * min(1.0, self.hist_risk[i] / 2.2))) for i in range(n)]
             poly = [(r_pts[0][0], sh - 8)] + r_pts + [(r_pts[-1][0], sh - 8)]
-            cd.polygon(poly, fill=(*AMBER, 28))
+            cd.polygon(poly, fill=(*AMBER, 44))
             for series, fn, col in (
                 (self.hist_hp, clamp_unit, CRIMSON),
                 (self.hist_risk, lambda v: min(1.0, v / 2.2), AMBER),
                 (self.hist_val, lambda v: clamp_unit((v + 2.0) / 4.0), CYAN),
             ):
                 pts = [(8 + int((sw - 16) * i / (n - 1)), sh - 10 - int((sh - 20) * fn(series[i]))) for i in range(n)]
-                cd.line(pts, fill=(*col, 235), width=2)
+                cd.line(pts, fill=(*col, 240), width=2)
                 lx, ly = pts[-1]
                 cd.ellipse([lx - 3, ly - 3, lx + 3, ly + 3], fill=(*col, 255))
-        canvas.paste(chart.convert("RGB"), (sx, sy))
+        canvas.paste(Image.alpha_composite(chart_bg, chart_ov).convert("RGB"), (sx, sy))
         d.rounded_rectangle([sx, sy, sx + sw, sy + sh], radius=6, outline=LINE, width=1)
 
         # Right pane: structured tactical readout
         tx = split_x + 16
-        d.text((tx, CONS_Y + 10), "TACTICAL ASSESSMENT", fill=MUTED, font=F_HEAD)
+        _draw_text(d, (tx, CONS_Y + 10), "TACTICAL ASSESSMENT", fill=MUTED, font=F_HEAD)
         if tel is not None:
             rec_valid = bool(tel.get("recommendation_valid", True))
-            chosen_name = str(tel.get("chosen_action_name", "Hold/Attack"))
-            chosen_id = int(tel.get("chosen_action_id", 0))
-            branches = tel.get("action_branches") or []
+            chosen_name = str(tel.get("chosen_action_name") or "Hold/Attack")
+            chosen_id = int(finite_float(tel.get("chosen_action_id"), 0.0))
             margin_s = ""
             if rec_valid and branches:
                 others = [
-                    (exact_sc[i], str(branches[i].get("action_name", "")))
+                    (exact_sc[i], str(branches[i].get("action_name") or f"Action {i}"))
                     for i in range(len(branches))
-                    if valid_mask[i] and int(branches[i].get("action_id", -1)) != chosen_id
+                    if valid_mask[i] and int(finite_float(branches[i].get("action_id"), float(i))) != chosen_id
                 ]
-                c_bi = next((i for i, b in enumerate(branches) if int(b.get("action_id", -1)) == chosen_id), -1)
+                c_bi = next(
+                    (i for i, b in enumerate(branches) if int(finite_float(b.get("action_id"), float(i))) == chosen_id),
+                    -1,
+                )
                 if others and 0 <= c_bi < len(exact_sc) and valid_mask[c_bi]:
                     ru_sc, ru_name = max(others, key=lambda t: t[0])
                     margin_s = f"+{max(0.0, exact_sc[c_bi] - ru_sc):.2f} over {ru_name}"
-            d.text((tx, CONS_Y + 34), chosen_name, fill=EMERALD_TXT if rec_valid else AMBER, font=F_BRAND)
+            _draw_text(d, (tx, CONS_Y + 34), chosen_name, fill=EMERALD_TXT if rec_valid else AMBER, font=F_BRAND)
             if margin_s:
                 mx = tx + text_w(d, chosen_name, F_BRAND) + 10
                 _pill(d, mx, CONS_Y + 32, truncate_ellipsis(margin_s, 28), (14, 34, 26), (34, 96, 70), EMERALD_TXT, font=F_TINY, h=20)
             cnt = [0] * 5
             for b in cur_disp:
-                if 0 <= int(b["class_id"]) < 5:
-                    cnt[int(b["class_id"])] += 1
+                cid = _parse_class_id(b)
+                if cid is not None and 0 <= cid < 5:
+                    cnt[cid] += 1
             seen = ", ".join(
                 p for p in (
                     f"{cnt[1]} enemy" if cnt[1] == 1 else (f"{cnt[1]} enemies" if cnt[1] else ""),
@@ -595,24 +703,24 @@ class HudRenderer:
                     f"{cnt[4]} loot" if cnt[4] else "",
                 ) if p
             ) or "clear arena"
-            l1 = f"Tracking {seen} · Prior {'ON' if tel.get('used_prior') else 'INIT'} · Mode {str(tel.get('mode', 'mpc')).upper()}"
+            l1 = f"Tracking {seen} \u00b7 Prior {'ON' if tel.get('used_prior') else 'INIT'} \u00b7 Mode {str(tel.get('mode') or 'mpc').upper()}"
             if rec_valid:
-                l2 = f"Critic V {val_now:+.2f} · Expected risk {finite_float(tel.get('chosen_risk')):.2f} · Read-only"
+                l2 = f"Critic V {val_now:+.2f} \u00b7 Expected risk {finite_float(tel.get('chosen_risk')):.2f} \u00b7 Read-only"
             else:
                 l2 = "Heuristic guard active (non-finite model output suppressed)"
-            obs_s = f"Flow: {tel.get('observed_action', 'N/A')} ({finite_float(tel.get('observed_flow_speed')):.2f}) · {status_note}"
+            obs_s = f"Flow: {tel.get('observed_action') or 'N/A'} ({finite_float(tel.get('observed_flow_speed')):.2f}) \u00b7 {status_note}"
         else:
-            d.text((tx, CONS_Y + 34), "Warming up world model…", fill=FG, font=F_BRAND)
+            _draw_text(d, (tx, CONS_Y + 34), "Warming up world model\u2026", fill=FG, font=F_BRAND)
             l1 = "Initializing TemporalDetectEngine + 8-Action MPC"
-            l2 = status_note or "Read-only capture active · zero OS inputs"
+            l2 = status_note or "Read-only capture active \u00b7 zero OS inputs"
             obs_s = "Read-only observation mode"
         yt = CONS_Y + 62
         for txt, col in ((l1, FG), (l2, MUTED)):
             for ln in textwrap.wrap(sanitize_hud_text(txt), width=54)[:2]:
-                d.text((tx, yt), ln, fill=col, font=F_BODY)
+                _draw_text(d, (tx, yt), ln, fill=col, font=F_BODY)
                 yt += 17
             yt += 4
-        d.text((tx, CONS_Y + 150), truncate_ellipsis(obs_s, 58), fill=DIM, font=F_TINY)
+        _draw_text(d, (tx, CONS_Y + 150), truncate_ellipsis(obs_s, 58), fill=DIM, font=F_TINY)
 
         # Clean keycap strip at bottom of console
         ky = CONS_Y + CONS_H - 28
@@ -621,53 +729,52 @@ class HudRenderer:
         for key, desc in (("F", "Mode"), ("H", "Horiz"), ("I", "PIP"), ("B", "Boxes"), ("S", "Sync"), ("Space", "Reset"), ("P", "Pause"), ("R", "Rec"), ("Q", "Quit")):
             kw = text_w(d, key, F_TINY) + 10
             d.rounded_rectangle([kx, ky, kx + kw, ky + 17], radius=3, fill=RAISED, outline=LINE_STRONG, width=1)
-            d.text((kx + 5, ky + 2), key, fill=FG, font=F_TINY)
+            _draw_text(d, (kx + 5, ky + 2), key, fill=FG, font=F_TINY)
             kx += kw + 4
-            d.text((kx, ky + 2), desc, fill=DIM, font=F_TINY)
+            _draw_text(d, (kx, ky + 2), desc, fill=DIM, font=F_TINY)
             kx += text_w(d, desc, F_TINY) + 12
 
-    def _draw_sidebar(self, canvas, d, tel, imag_pil, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui) -> None:
+    def _draw_sidebar(self, canvas, d, tel, branches, imag_pil, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui) -> None:
         # Card 1: Imagined Future PIP + clean structured metadata
         c1_y, c1_h = SIDE_Y, 198
         la = finite_float((tel or {}).get("lookahead_sec", horizon_ui * 0.25), horizon_ui * 0.25)
         _card(d, SIDE_X, c1_y, SIDE_W, c1_h, f"+{la:.2g}s IMAGINED FUTURE" if la > 0.01 else "IMAGINED FUTURE (FAST-ACTOR)")
-        sim_lbl = truncate_ellipsis(f"Sim: {(tel or {}).get('chosen_action_name', '-')}", 22)
-        d.text((SIDE_X + SIDE_W - text_w(d, sim_lbl, F_MONOB) - 14, c1_y + 10), sim_lbl, fill=CYAN, font=F_MONOB)
+        sim_lbl = truncate_ellipsis(f"Sim: {(tel or {}).get('chosen_action_name') or '-'}", 22)
+        _draw_text(d, (SIDE_X + SIDE_W - text_w(d, sim_lbl, F_MONOB) - 14, c1_y + 10), sim_lbl, fill=CYAN, font=F_MONOB)
 
         pw, ph, px, py = 264, 148, SIDE_X + 14, c1_y + 34
         if show_imag and imag_pil is not None:
             pip = imag_pil.resize((pw, ph), Image.Resampling.BICUBIC)
             pd = ImageDraw.Draw(pip)
             for fb in fut_disp:
-                pd.rectangle(_box_xyxy(fb, pw, ph), outline=CLS_COL.get(int(fb["class_id"]), FG), width=2)
+                fcid = _parse_class_id(fb)
+                pd.rectangle(_box_xyxy(fb, pw, ph), outline=CLS_COL.get(fcid if fcid is not None else -1, FG), width=2)
             canvas.paste(pip, (px, py))
         else:
             d.rounded_rectangle([px, py, px + pw, py + ph], radius=5, fill=INSET)
             note = "PIP HIDDEN [I]" if not show_imag else (
-                "FAST-ACTOR MODE [F]" if (tel or {}).get("mode") == "fast_actor" else "Awaiting rollout…"
+                "FAST-ACTOR MODE [F]" if (tel or {}).get("mode") == "fast_actor" else "Awaiting rollout\u2026"
             )
-            d.text((px + (pw - text_w(d, note, F_TINY)) // 2, py + ph // 2 - 6), note, fill=DIM, font=F_TINY)
+            _draw_text(d, (px + (pw - text_w(d, note, F_TINY)) // 2, py + ph // 2 - 6), note, fill=DIM, font=F_TINY)
         d.rounded_rectangle([px, py, px + pw, py + ph], radius=5, outline=LINE_STRONG, width=1)
 
         mx = px + pw + 14
-        meta = tel or self.meta
-        mem_ch = int(meta.get("memory_channels") or 0)
-        rl_raw = str(meta.get("rl_mode") or "Reward-Only MPC")
+        mem_ch = int(finite_float(self._meta_val(tel, "memory_channels", 0)))
+        rl_raw = str(self._meta_val(tel, "rl_mode", "Reward-Only MPC"))
         rl_str = truncate_ellipsis(rl_raw.replace("GeoSpatial Q-Critic", "GeoSpatial Q"), 23)
         for ry, k, v, vc in (
             (py + 2, "CRITIC", rl_str, VIOLET),
             (py + 38, "MEMORY", f"{mem_ch}ch Spatial" if mem_ch else "Stateless", FG),
             (py + 74, "ANTICIPATED", f"{len(fut_disp)} hazard{'s' if len(fut_disp) != 1 else ''}", AMBER if fut_disp else MUTED),
         ):
-            d.text((mx, ry), k, fill=DIM, font=F_TINY)
-            d.text((mx, ry + 13), v, fill=vc, font=F_MONOB)
-        # Compact 2x2 entity legend
+            _draw_text(d, (mx, ry), k, fill=DIM, font=F_TINY)
+            _draw_text(d, (mx, ry + 13), v, fill=vc, font=F_MONOB)
         ly0 = py + 114
         for idx, (col, name) in enumerate(CLS_LEGEND):
             lx = mx + (idx % 2) * 82
             ly = ly0 + (idx // 2) * 18
             d.ellipse([lx, ly + 3, lx + 7, ly + 10], fill=col)
-            d.text((lx + 12, ly), name, fill=MUTED, font=F_TINY)
+            _draw_text(d, (lx + 12, ly), name, fill=MUTED, font=F_TINY)
 
         # Card 2: Sleek borderless Vitals & Threat Meters
         c2_y, c2_h = c1_y + c1_h + 10, 102
@@ -675,7 +782,7 @@ class HudRenderer:
         risk_tag, rc = (
             ("HIGH", CRIMSON) if risk >= 0.95 else (("MED", AMBER) if risk >= 0.45 else ("LOW", EMERALD))
         )
-        d.text((SIDE_X + SIDE_W - text_w(d, f"THREAT {risk_tag}", F_MICRO) - 14, c2_y + 10), f"THREAT {risk_tag}", fill=rc, font=F_MICRO)
+        _draw_text(d, (SIDE_X + SIDE_W - text_w(d, f"THREAT {risk_tag}", F_MICRO) - 14, c2_y + 10), f"THREAT {risk_tag}", fill=rc, font=F_MICRO)
         for mi, (ml, mv, mf, mc) in enumerate((
             ("LIFE", f"{hp * 100:.0f}%", clamp_unit(self.anim_hp), CRIMSON),
             ("MANA", f"{mana * 100:.0f}%", clamp_unit(self.anim_mana), BLUE),
@@ -683,24 +790,26 @@ class HudRenderer:
         )):
             my = c2_y + 32 + mi * 22
             bx0, bx1 = SIDE_X + 64, SIDE_X + SIDE_W - 64
-            d.text((SIDE_X + 14, my), ml, fill=DIM, font=F_MONOB)
+            _draw_text(d, (SIDE_X + 14, my), ml, fill=DIM, font=F_MONOB)
             d.rounded_rectangle([bx0, my + 3, bx1, my + 11], radius=4, fill=INSET)
             fw = max(6, int((bx1 - bx0) * max(0.02, mf)))
             d.rounded_rectangle([bx0, my + 3, bx0 + fw, my + 11], radius=4, fill=mc)
-            d.text((SIDE_X + SIDE_W - text_w(d, mv, F_MONOB) - 14, my), mv, fill=FG, font=F_MONOB)
+            _draw_text(d, (SIDE_X + SIDE_W - text_w(d, mv, F_MONOB) - 14, my), mv, fill=FG, font=F_MONOB)
 
         # Card 3: Clean Counterfactual Action Table (highlight ONLY recommended row)
         c3_y, c3_h = c2_y + c2_h + 10, SIDE_Y + SIDE_H - (c2_y + c2_h + 10)
         _card(d, SIDE_X, c3_y, SIDE_W, c3_h, "8-ACTION COUNTERFACTUALS")
         hdr_r = "SCORE    RISK"
-        d.text((SIDE_X + SIDE_W - text_w(d, hdr_r, F_TINY) - 14, c3_y + 11), hdr_r, fill=DIM, font=F_TINY)
-        branches = (tel or {}).get("action_branches") or []
-        chosen_id = int((tel or {}).get("chosen_action_id", 0))
+        _draw_text(d, (SIDE_X + SIDE_W - text_w(d, hdr_r, F_TINY) - 14, c3_y + 11), hdr_r, fill=DIM, font=F_TINY)
+        chosen_id = int(finite_float((tel or {}).get("chosen_action_id"), 0.0))
         rec_valid = bool((tel or {}).get("recommendation_valid", True))
         if not branches:
-            d.text((SIDE_X + 14, c3_y + 42), "Waiting for first inference tick…", fill=DIM, font=F_BODY)
+            _draw_text(d, (SIDE_X + 14, c3_y + 42), "Waiting for first inference tick\u2026", fill=DIM, font=F_BODY)
             return
-        chosen_bi = next((i for i, b in enumerate(branches) if int(b["action_id"]) == chosen_id), 0)
+        chosen_bi = next(
+            (i for i, b in enumerate(branches) if int(finite_float(b.get("action_id"), float(i))) == chosen_id),
+            0,
+        )
         bars = compute_bar_display_scores(self.anim_scores, exact_sc, chosen_bi, valid_mask=valid_mask)
         valid_bars = [bars[i] for i in range(len(bars)) if valid_mask[i]]
         s_min = (min(valid_bars) - 0.15) if valid_bars else -0.15
@@ -709,7 +818,8 @@ class HudRenderer:
         for bi, br in enumerate(branches):
             ry = c3_y + 32 + bi * row_h
             is_valid = valid_mask[bi]
-            is_best = int(br["action_id"]) == chosen_id
+            br_id = int(finite_float(br.get("action_id"), float(bi)))
+            is_best = br_id == chosen_id
             if is_best and rec_valid and is_valid:
                 d.rounded_rectangle([SIDE_X + 8, ry, SIDE_X + SIDE_W - 8, ry + row_h - 3], radius=6, fill=(14, 34, 26), outline=(34, 96, 70), width=1)
                 d.rounded_rectangle([SIDE_X + 9, ry + 5, SIDE_X + 12, ry + row_h - 8], radius=2, fill=EMERALD)
@@ -719,10 +829,9 @@ class HudRenderer:
                 d.line([(SIDE_X + 14, ry), (SIDE_X + SIDE_W - 14, ry)], fill=LINE_SUBTLE, width=1)
 
             name_col = FG if (is_best and is_valid) else (MUTED if is_valid else DIM)
-            nm = str(br["action_name"])
-            d.text((SIDE_X + 18, ry + (row_h - 16) // 2), nm, fill=name_col, font=F_BOLD if is_best else F_BODY)
+            nm = str(br.get("action_name") or f"Action {bi}")
+            _draw_text(d, (SIDE_X + 18, ry + (row_h - 16) // 2), nm, fill=name_col, font=F_BOLD if is_best else F_BODY)
 
-            # Slim bar in middle column
             bx0, bx1 = SIDE_X + 158, SIDE_X + SIDE_W - 118
             by = ry + (row_h - 9) // 2
             d.rounded_rectangle([bx0, by, bx1, by + 6], radius=3, fill=INSET)
@@ -737,5 +846,5 @@ class HudRenderer:
             else:
                 d.rounded_rectangle([bx0, by, bx0 + 8, by + 6], radius=3, fill=(52, 58, 68))
                 sc_s, rk_s, rk_c = "  N/A", " N/A", DIM
-            d.text((bx1 + 12, ry + (row_h - 14) // 2), sc_s, fill=EMERALD_TXT if (is_best and rec_valid) else name_col, font=F_MONOB if is_best else F_MONO)
-            d.text((SIDE_X + SIDE_W - text_w(d, rk_s, F_MONO) - 14, ry + (row_h - 14) // 2), rk_s, fill=rk_c, font=F_MONO)
+            _draw_text(d, (bx1 + 12, ry + (row_h - 14) // 2), sc_s, fill=EMERALD_TXT if (is_best and rec_valid) else name_col, font=F_MONOB if is_best else F_MONO)
+            _draw_text(d, (SIDE_X + SIDE_W - text_w(d, rk_s, F_MONO) - 14, ry + (row_h - 14) // 2), rk_s, fill=rk_c, font=F_MONO)

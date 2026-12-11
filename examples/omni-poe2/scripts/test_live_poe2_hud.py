@@ -761,6 +761,69 @@ class TestHudInvalidBranchesAndCliWin32(unittest.TestCase):
         self.assertIsNotNone(fonts_dir)
         self.assertTrue((fonts_dir / "Geist-Regular.ttf").is_file())
 
+        # 4. Cross-class overlapping threats must NOT deduplicate each other (Sol/Neon R1 regression)
+        overlap_multi = [
+            {"class_id": 1, "cx": 0.50, "cy": 0.45, "w": 0.16, "h": 0.16, "score": 0.85},
+            {"class_id": 2, "cx": 0.50, "cy": 0.45, "w": 0.16, "h": 0.16, "score": 0.80},
+            {"class_id": 3, "cx": 0.50, "cy": 0.45, "w": 0.16, "h": 0.16, "score": 0.75},
+        ]
+        kept_multi = rnd.filter_display_boxes(overlap_multi, max_boxes=8)
+        self.assertEqual(sorted(b["class_id"] for b in kept_multi), [1, 2, 3])
+
+        # 5. Pre-cap min_score floor prevents low-conf enemies from evicting high-conf AoE hazards
+        fut_evict = [
+            {"class_id": 1, "cx": 0.25 + i * 0.12, "cy": 0.40, "w": 0.08, "h": 0.08, "score": 0.31}
+            for i in range(4)
+        ] + [
+            {"class_id": 2, "cx": 0.55, "cy": 0.60, "w": 0.20, "h": 0.18, "score": 0.92},
+        ]
+        kept_fut = rnd.filter_display_boxes(fut_evict, max_boxes=4, max_loot=0, min_score=0.34)
+        self.assertEqual(len(kept_fut), 1)
+        self.assertEqual(kept_fut[0]["class_id"], 2)
+
+        # 6. Malformed NaN/Inf/negative/zero-area/missing-class boxes & partial telemetry never crash render()
+        bad_boxes = [
+            {"class_id": 1, "cx": float("nan"), "cy": 0.4, "w": 0.1, "h": 0.1, "score": 0.9},
+            {"class_id": 2, "cx": 0.5, "cy": 0.5, "w": -0.2, "h": 0.1, "score": 0.9},
+            {"class_id": 2, "cx": 0.5, "cy": 0.5, "w": 0.0, "h": 0.1, "score": 0.9},
+            {"cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9},  # missing class_id
+            {"class_id": True, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9},
+            {"class_id": 2, "cx": 0.5, "cy": 0.91, "w": 0.14, "h": 0.12, "score": 0.85},  # high-conf bottom-center AoE stays
+        ]
+        kept_bad = rnd.filter_display_boxes(bad_boxes, max_boxes=8)
+        self.assertEqual(len(kept_bad), 1)
+        self.assertEqual(kept_bad[0]["score"], 0.85)
+
+        hud = rnd.HudRenderer({
+            "model_arch": "folo-omni-m", "model_params": 60_200_000, "precision": "F16+TC",
+            "memory_channels": 16, "rl_mode": "GeoSpatial Q-Critic (65b)", "resolution": [256, 256],
+        })
+        fr = Image.fromarray(make_poe2_frame(0.80, 0.70, bg_seed=42))
+        partial_tel = {
+            "tick_idx": 0, "hp_pct": 0.8, "mana_pct": 0.7, "cur_threat_risk": 0.6,
+            "chosen_action_id": 0, "chosen_action_name": None, "callout_banner": "",
+            "cur_boxes": bad_boxes, "fut_boxes": bad_boxes,
+            "action_branches": [{"rl_score": 1.0, "valid": True}],  # missing action_id & action_name
+        }
+        img_out = hud.render(fr, partial_tel, fr.resize((64, 64)), infer_frame_pil=fr, live_hz=2.0)
+        self.assertEqual(img_out.size, (cap.HUD_W, cap.HUD_H))
+
+        # 7. Sparkline truly alpha-composites translucent threat fill & gridlines (not solid opaque white/amber)
+        for ti in range(1, 5):
+            partial_tel["tick_idx"] = ti
+            partial_tel["cur_threat_risk"] = 1.6
+            img_out = hud.render(fr, partial_tel, None, infer_frame_pil=fr, live_hz=2.0)
+        arr = np.asarray(img_out, dtype=np.uint8)
+        # Inside sparkline chart area (sx=26..354, sy=530..664), shaded threat area should be translucent (< 150 R), not opaque 255
+        chart_crop = arr[595:645, 80:280, :]
+        self.assertLess(float(np.median(chart_crop[:, :, 0])), 120.0, "sparkline threat fill must stay translucent")
+
+        # 8. Bitmap fallback font encodes Unicode punctuation safely without UnicodeEncodeError
+        bm = rnd.ImageFont.load_default()
+        if rnd._is_bitmap_font(bm):
+            safe = rnd._render_safe_text("Warming up\u2026 \u00b7 A \u2014 B", bm)
+            safe.encode("ascii")
+
 
 if __name__ == "__main__":
     unittest.main()
