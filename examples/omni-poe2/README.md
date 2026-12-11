@@ -368,16 +368,33 @@ Simulator surfaced **nine** concrete engineering opportunities, which have since
    Windows builds, while `folo-omni` lacked a `[profile.dev.package]` override. The root `Cargo.toml` now uses
    `lto = "thin"` in `[profile.release]` and compiles `folo-omni` at `opt-level = 3` in `[profile.dev.package]`.
 
-## Live Read-Only PoE2 Tactical Co-Pilot HUD
+## Live 60+ Hz PoE2 Tactical Co-Pilot HUD, Opt-In Controller & Build Advisor
 
-`omni-poe2 live` + `examples/omni-poe2/scripts/live_poe2_hud.py` run the trained `FoloOmniModel`
-(`TemporalDetectEngine` + 8-action counterfactual `BatchedOmniRolloutEngine` + optional F32 `OmniActorCritic` /
-`WorldValueHead`) in real time as a **1280×720 Dark Tactical Brain Co-Pilot HUD**.
+`omni-poe2 live` + `examples/omni-poe2/scripts/live_poe2_hud.py` run the trained `FoloOmniModel` (`OmniReflexRunner`
+60–220+ Hz single-plan GPU path, dual-rate `Hybrid` mode with strided `TemporalDetectEngine` `SpatialMemoryCell` +
+`FuturePyramid`, or full 8-action counterfactual `BatchedOmniRolloutEngine` MPC + F32 `OmniActorCritic` /
+`WorldValueHead`) in real time as a **1280×720 Dark Tactical Brain Co-Pilot HUD** with virtual mouse-aim crosshair,
+live keybind strip (`W A S D · LMB · RMB · Q · SPACE · 1`), 60 Hz tactical radar PIP, opt-in user-space Windows
+`SendInput` control, and a PoE2 SSF meta build / passive-tree / `Ctrl+C` clipboard weapon & gear scorer.
 
-> **Strictly read-only safety guarantee:** Both the Rust engine (`omni-poe2 live`) and the Python HUD
-> (`live_poe2_hud.py`, `live_poe2_capture.py`, `live_poe2_render.py`, `live_poe2_rpc.py`) perform screen/video pixel
-> capture, neural perception/imagination, and visual HUD rendering **only**. They perform **zero OS keyboard/mouse input
-> injection** and **zero game process memory reading**.
+> **Safety & transparency boundaries:**
+> - **ZERO game memory reading, ZERO DLL injection, ZERO hooking, ZERO anti-cheat bypass.** All perception runs purely
+>   on screen/video pixels, and item scoring parses PoE2's built-in `Ctrl+C` clipboard tooltip text.
+> - **Dry-run / read-only by default:** OS keyboard/mouse dispatch (`live_poe2_control.py`, standard user-space Win32
+>   `SendInput` only) is **disabled unless explicitly opted in with `--enable-control`** and still starts **DISARMED**
+>   until the user toggles **`F8`**.
+> - **Fail-safe guards when `--enable-control` is armed:** `F9` or `Esc` immediately disarms and releases all held keys;
+>   foreground window-focus locking dispatches only while the target game window (never the HUD process itself) is
+>   focused; moving the mouse manually (`> 120 px`) triggers `USER OVERRIDE` pause + key release; and `atexit` / `close()`
+>   unconditionally releases every held key and mouse button. Video replay (`--video`) always forces dry-run.
+
+### Measured 60+ Hz GPU latency (`folo-omni-m` 60.24 M @ `256×256`, F16 + Tensor Cores, Colab NVIDIA L4)
+
+| Mode | Mean Latency | p50 / p95 Latency | Throughput | Peak Live VRAM | Notes |
+|---|---:|---:|---:|---:|---|
+| `mpc` (`h=2, steps=2`) | `661.03 ms` | `661.0 / 676.3 ms` | `1.51 Hz` | `1296.9 MiB` | Full 8-action counterfactual diffusion rollout |
+| **`hybrid` (`stride=15`)** | **`5.64 ms`** | **`4.82 / 16.55 ms`** | **`177.24 Hz`** | **`261.9 MiB`** | **Recommended 60+ Hz**: single-plan reflex + 4 Hz live `SpatialMemoryCell` & `FuturePyramid` |
+| **`reflex`** | **`4.55 ms`** | **`4.55 / 4.59 ms`** | **`219.80 Hz`** | **`261.9 MiB`** | Pure System-1 single-plan GPU reflex (100% plan replays, zero dynamics UNet passes) |
 
 ### Dependencies
 
@@ -408,60 +425,74 @@ By default, `omni-poe2 live` loads weights from `<work-dir>/<out-subdir>/`:
 cargo build --release -p folo-omni --example omni-poe2
 
 # 2. Benchmark synthetic live-tick latency (no screen capture or Python needed)
-#    Modes: `--mode reflex` (60+ Hz zero-dynamics single GPU plan), `--mode hybrid --reflex-stride 15`
-#    (dual-rate System-1 reflex + System-2 world-model refresh), `--mode fast`, or `--mode mpc`.
+#    Modes: `--mode reflex` (200+ Hz single GPU plan), `--mode hybrid --reflex-stride 15`
+#    (170+ Hz dual-rate reflex + 4 Hz SpatialMemoryCell refresh), `--mode fast`, or `--mode mpc`.
 cargo run --release -p folo-omni --example omni-poe2 -- live \
   --work-dir work-omni-poe2 --out-subdir out_v3 \
-  --device gpu --tensor-cores --f16 --mode reflex --benchmark-ticks 100 --warmup 5
+  --device gpu --tensor-cores --f16 --mode hybrid --reflex-stride 15 --benchmark-ticks 60 --warmup 5
 
-# 3. Live Co-Pilot HUD attached to the Path of Exile 2 window (default 4 Hz causal cadence, F16 + TC)
+# 3. 60+ Hz Live Co-Pilot HUD in DRY-RUN mode with PoE2 SSF build advisor + virtual aim cursor
 python examples/omni-poe2/scripts/live_poe2_hud.py \
-  --window "Path of Exile 2" \
-  --work-dir work-omni-poe2 --out-subdir out_v2 \
-  --device gpu --tensor-cores --f16 --horizon 2 --sample-steps 2 --model-hz 4.0
+  --window "Path of Exile 2" --mode hybrid --reflex-stride 15 --model-hz 60 \
+  --build ed_contagion_lich --level 45 \
+  --work-dir work-omni-poe2 --out-subdir out_v3 --device gpu --tensor-cores --f16
 
-# 4. Ultra-low-latency Fast-Actor-Only mode (single Q-critic pass, 20+ Hz uncapped)
+# 4. Opt-in 60+ Hz Win32 SendInput control (starts DISARMED; press F8 in-game to arm, F9/Esc to kill)
 python examples/omni-poe2/scripts/live_poe2_hud.py \
-  --window "Path of Exile 2" \
-  --work-dir work-omni-poe2 --out-subdir out_v2 \
-  --device gpu --tensor-cores --f16 --fast-actor-only --model-hz 0
+  --window "Path of Exile 2" --enable-control --move-style wasd \
+  --build lightning_arrow_deadeye --level 72 \
+  --work-dir work-omni-poe2 --out-subdir out_v3 --device gpu --tensor-cores --f16
 
-# 5. Capture a specific monitor or screen region (x,y,w,h)
-python examples/omni-poe2/scripts/live_poe2_hud.py --monitor 1 --work-dir work-omni-poe2 --out-subdir out_v2 --f16 --tensor-cores
-python examples/omni-poe2/scripts/live_poe2_hud.py --region 0,0,1920,1080 --work-dir work-omni-poe2 --out-subdir out_v2 --f16 --tensor-cores
-
-# 6. Replay an MP4 gameplay clip in the interactive HUD or export a headless 1280x720 MP4
+# 5. Ultra-low-latency headless terminal control loop (zero Pillow/Tkinter GUI overhead)
 python examples/omni-poe2/scripts/live_poe2_hud.py \
-  --video path/to/poe2_boss.mp4 \
-  --work-dir work-omni-poe2 --out-subdir out_v2 --device gpu --tensor-cores --f16
+  --window "Path of Exile 2" --no-gui --enable-control \
+  --mode hybrid --reflex-stride 15 --model-hz 60 \
+  --work-dir work-omni-poe2 --out-subdir out_v3 --device gpu --tensor-cores --f16
 
+# 6. PoE2 SSF meta builds, passive skill tree guide & Ctrl+C weapon/gear upgrade scorer
+python examples/omni-poe2/scripts/live_poe2_hud.py --list-builds --level 45
+python examples/omni-poe2/scripts/live_poe2_hud.py --build lightning_arrow_deadeye --score-item path/to/item.txt
+
+# 7. Replay an MP4 gameplay clip in the HUD or export a headless 1280x720 MP4 (always dry-run)
 python examples/omni-poe2/scripts/live_poe2_hud.py \
-  --video path/to/poe2_boss.mp4 --headless-out work-omni-poe2/live_hud_preview.mp4 \
-  --work-dir work-omni-poe2 --out-subdir out_v2 --device gpu --tensor-cores --f16
+  --video path/to/poe2_boss.mp4 --mode hybrid --reflex-stride 15 --model-hz 60 \
+  --build ed_contagion_lich --headless-out work-omni-poe2/live_copilot_60hz.mp4 \
+  --work-dir work-omni-poe2 --out-subdir out_v3 --device gpu --tensor-cores --f16
 ```
+
+### Curated PoE2 SSF Builds & Weapon/Gear Scorer (`poe2_builds.json` + `live_poe2_build.py`)
+
+Includes six current-meta PoE2 SSF / endgame build profiles (`ed_contagion_lich`, `shield_wall_smith`,
+`stormblast_tactician`, `lightning_arrow_deadeye`, `ice_strike_monk`, `minion_infernalist`), each with preferred
+weapons, weapon/armor stat weights, ordered level 1–100 passive-tree checkpoints, and 60 Hz keybind/movement defaults.
+Hover any item in Path of Exile 2, press `Ctrl+C`, and press **`[C]`** in the HUD (or pass `--score-item <file>`) to
+rate the item `0–100` (`S` UPGRADE → `D` VENDOR) with pDPS/eDPS, `+Skill Levels`, resists, and missing priority mods.
 
 ### Capture options & interactive HUD hotkeys
 
 - **Capture sources (pick one):** `--window <title-substring>` (default `"Path of Exile 2"`), `--monitor <1-based-index>`,
   `--region <x,y,w,h>`, or `--video <path.mp4>` (loops by default with automatic temporal-memory reset on wrap; pass
-  `--no-loop` to stop at EOF, or `--headless-out <out.mp4>` for non-interactive MP4 rendering).
-- **Cadence & planner knobs:** `--model-hz <Hz>` (default `4.0` to match the 4 Hz training step; `0` = uncapped),
-  `--mode <reflex|hybrid|fast|mpc>`, `--reflex-stride <N>` (System-2 refresh period in `hybrid` mode, default `15`),
-  `--warmup <N>` (unmeasured benchmark warmup ticks), `--horizon <1..4>`, `--sample-steps <1..8>`, `--fast-actor-only`,
-  `--full-encode-prior`, `--target-fps <N>`, plus `FLV1` per-frame override bit `FLAG_REFLEX_ONLY` (`1 << 2`) and
-  structured `control` telemetry (`aim_x`, `aim_y`, `move_dx`, `move_dy`, `buttons`) on every `FLR1` tick.
+  `--no-loop` to stop at EOF, or `--headless-out <out.mp4>` with optional `--out-fps <N>`).
+- **Cadence & control knobs:** `--mode <reflex|hybrid|fast|mpc>` (defaults to `hybrid` when `--enable-control` or
+  `--no-gui` is set, else `mpc`), `--reflex-stride <N>` (default `15`), `--model-hz <Hz>` (defaults to `60.0` in
+  `reflex`/`hybrid`, `4.0` in `mpc`; `0` = uncapped), `--enable-control`, `--move-style <wasd|click>`, `--no-gui`,
+  `--no-cursor`, `--build <id>`, `--level <1..100>`, `--list-builds`, `--score-item <path>`, `--horizon <1..4>`,
+  `--sample-steps <1..8>`, `--fast-actor-only`, `--full-encode-prior`, `--target-fps <N>`.
 - **Interactive hotkeys:**
 
 | Key | Action |
 |---|---|
-| `Q` / `Esc` | Cleanly shut down the RPC engine and close the HUD |
+| `F8` | Arm / disarm opt-in Win32 `SendInput` control (global hotkey when `--enable-control` is set) |
+| `F9` / `Esc` | Emergency kill-switch: immediately disarm and release all held keys & mouse buttons (`Esc` also quits when HUD focused) |
+| `Q` | Cleanly shut down the RPC engine, release all inputs, and close the HUD |
+| `C` | Score the PoE2 item currently on your clipboard (`Ctrl+C` in-game) against the active `--build` |
 | `Space` | Reset `TemporalDetectEngine` recurrent memory, signal extractor, and HUD sparklines |
-| `F` | Toggle between 8-Action Counterfactual MPC and Fast-Actor-Only mode |
+| `F` | Cycle runtime engine mode (among modes supported by the active Rust `LiveSession`) |
 | `H` | Toggle MPC lookahead horizon (`2` = `+0.5 s` / `4` = `+1.0 s`) |
-| `I` | Toggle the imagined future Picture-in-Picture (PIP) preview |
+| `I` | Toggle the 60 Hz Tactical Radar / Imagined Future PIP card |
 | `B` | Toggle live & anticipated bounding-box overlays |
-| `S` | Toggle frame-locked viewport sync (lock viewport pixels to the exact inference frame) |
-| `P` | Pause / resume live capture |
+| `S` | Toggle frame-locked viewport sync |
+| `P` | Pause / resume live capture (releases held keys while paused) |
 | `R` | Start / stop H.264 MP4 HUD recording (requires `av`) |
 
 ---

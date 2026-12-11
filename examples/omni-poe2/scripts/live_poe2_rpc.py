@@ -29,7 +29,7 @@ from live_poe2_capture import LiveSignalExtractor, clamp_unit, finite_float  # n
 REQ_MAGIC, RESP_MAGIC = b"FLV1", b"FLR1"
 REQ_HDR, RESP_HDR = struct.Struct("<4sBBBBIIffIf"), struct.Struct("<4sB3sIIII")  # 32B / 24B LE
 CMD_INFER, CMD_RESET, CMD_SHUTDOWN = 0, 1, 2
-FLAG_WANT_IMAGINED_RGB, FLAG_FAST_ACTOR_ONLY = 1 << 0, 1 << 1
+FLAG_WANT_IMAGINED_RGB, FLAG_FAST_ACTOR_ONLY, FLAG_REFLEX_ONLY = 1 << 0, 1 << 1, 1 << 2
 MAX_JSON_BYTES, MAX_PAYLOAD_BYTES = 4 * 1024 * 1024, 32 * 1024 * 1024
 ACTION_NAMES = [
     "Hold/Attack", "Move/Kite North", "Move/Kite South", "Move/Kite West",
@@ -148,11 +148,18 @@ def resolve_engine_cmd(args: argparse.Namespace) -> list[str]:
         "--horizon", str(args.horizon),
         "--sample-steps", str(args.sample_steps),
     ])
+    mode_arg = getattr(args, "mode", None)
+    if mode_arg:
+        cmd.extend(["--mode", str(mode_arg)])
+        if str(mode_arg) == "hybrid":
+            stride_val = int(getattr(args, "reflex_stride", 15) or 15)
+            cmd.extend(["--reflex-stride", str(max(2, stride_val))])
     cmd.extend(
         f for f, on in (
             ("--f16", args.f16),
             ("--tensor-cores", args.tensor_cores),
             ("--full-encode-prior", args.full_encode_prior),
+            ("--no-imagined-rgb", bool(getattr(args, "no_imagined_rgb", False))),
         ) if on
     )
     for flag, val in (("--actor-critic", args.actor_critic), ("--value-head", args.value_head)):
@@ -295,14 +302,17 @@ class LiveEngineClient:
         fast_actor_only: bool,
         horizon: int,
         sample_steps: int,
+        reflex_only: bool = False,
     ) -> tuple[dict[str, Any], Image.Image | None]:
         assert self.proc.stdin and self.proc.stdout
         rw, rh = self.model_res
         im = (
             frame_pil if frame_pil.size == (rw, rh) else frame_pil.resize((rw, rh), Image.Resampling.BILINEAR)
         ).convert("RGB")
-        flags = (FLAG_WANT_IMAGINED_RGB if want_imagined_rgb else 0) | (
-            FLAG_FAST_ACTOR_ONLY if fast_actor_only else 0
+        flags = (
+            (FLAG_WANT_IMAGINED_RGB if want_imagined_rgb else 0)
+            | (FLAG_FAST_ACTOR_ONLY if fast_actor_only else 0)
+            | (FLAG_REFLEX_ONLY if reflex_only else 0)
         )
         pkt = encode_request(
             CMD_INFER,
@@ -424,6 +434,7 @@ class AsyncInferenceWorker:
         *,
         model_hz: float = 4.0,
         extractor: LiveSignalExtractor | None = None,
+        on_result: Any = None,
     ) -> None:
         self.client = client
         if hasattr(client, "mark_worker_owned"):
@@ -431,6 +442,7 @@ class AsyncInferenceWorker:
         self.model_hz = max(0.0, finite_float(model_hz, 4.0))
         self._min_interval = (1.0 / self.model_hz) if self.model_hz > 0.0 else 0.0
         self._ext = extractor if extractor is not None else LiveSignalExtractor()
+        self._on_result = on_result
         self._cond = threading.Condition()
         self._lock = threading.Lock()
         self._stop_lock = threading.Lock()
@@ -539,17 +551,19 @@ class AsyncInferenceWorker:
                         last_infer_start = time.monotonic()
                         hp, mana, act, flow, _ = self._ext.update(np.asarray(frame_pil, dtype=np.uint8))
                         t0 = time.perf_counter()
-                        tel, imag = self.client.infer(
-                            frame_pil,
-                            hp_pct=hp,
-                            mana_pct=mana,
-                            obs_action=act,
-                            obs_flow=flow,
-                            want_imagined_rgb=bool(job.get("want_imagined_rgb", True)),
-                            fast_actor_only=bool(job.get("fast_actor_only", False)),
-                            horizon=int(job.get("horizon", 0)),
-                            sample_steps=int(job.get("sample_steps", 0)),
-                        )
+                        infer_kw: dict[str, Any] = {
+                            "hp_pct": hp,
+                            "mana_pct": mana,
+                            "obs_action": act,
+                            "obs_flow": flow,
+                            "want_imagined_rgb": bool(job.get("want_imagined_rgb", True)),
+                            "fast_actor_only": bool(job.get("fast_actor_only", False)),
+                            "horizon": int(job.get("horizon", 0)),
+                            "sample_steps": int(job.get("sample_steps", 0)),
+                        }
+                        if job.get("reflex_only"):
+                            infer_kw["reflex_only"] = True
+                        tel, imag = self.client.infer(frame_pil, **infer_kw)
                         dt = max(1e-4, time.perf_counter() - t0)
                         ema_dt = dt if ema_dt <= 0.0 else (0.75 * ema_dt + 0.25 * dt)
                         with self._cond:
@@ -561,6 +575,8 @@ class AsyncInferenceWorker:
                                     self._src_frame = frame_pil
                                     self._err = None
                                     self._hz = 1.0 / ema_dt
+                        if not stale and self._on_result is not None:
+                            self._on_result(tel)
                 except Exception as exc:
                     with self._cond:
                         stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
