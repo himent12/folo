@@ -8,7 +8,7 @@ import { bindable, computed, css, effect, For, MediaQuery, untrack } from 'fw';
 import { asOf, lastKnown, Now } from '$lib/api/freshness';
 import { ApiError, hub } from '$lib/api/index';
 import { LiveRun } from '$lib/api/live';
-import { ETA_PENDING, etaSettled, progressText, runProgress, trainingSeconds } from '$lib/api/progress';
+import { ETA_PENDING, etaSettled, progressText, runProgress, trainingSeconds, workerSilent } from '$lib/api/progress';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
 import { abortError } from '$lib/api/share';
@@ -226,7 +226,9 @@ export default function LiveRunCard(props: LiveRunCardProps) {
   const run = computed(() => live.run ?? propRun.get());
   effect(() => lost.set(live.lost));
   const now = new Now(() => live.lost !== null);
-  const quiet = () => live.lost !== null;
+  const silent = () => workerSilent(run.get());
+  const quiet = () => live.lost !== null || silent();
+  const heldLabel = (word: string) => silent() ? 'Worker not answering' : live.lost !== null ? lastKnown(word, live.lost, now.current) : undefined;
 
   const model = new RunModel({ get run() { return run.get(); }, steps: live.stepsLog, epochs: live.epochsLog, get version() { return live.version; } });
   // Fit the dashboard chart to the points available. The run detail still opens on the full schedule.
@@ -244,8 +246,9 @@ export default function LiveRunCard(props: LiveRunCardProps) {
   const r = () => run.get();
   const timeLeft = computed(() => (!etaSettled(r()) || r().eta_s === null ? '—' : quiet() ? `~${eta(r().eta_s!)}` : eta(r().eta_s!)));
   const timeCap = computed(() => {
+    if (silent()) return 'Awaiting worker';
     if (!etaSettled(r())) return ETA_PENDING;
-    if (quiet()) return `as of ${asOf(live.lost!, now.current)}`;
+    if (live.lost !== null) return `as of ${asOf(live.lost, now.current)}`;
     const e = trainingSeconds(r());
     return e !== null ? `${duration(e)} elapsed` : '';
   });
@@ -255,9 +258,9 @@ export default function LiveRunCard(props: LiveRunCardProps) {
       <header>
         <h2 id="live-title" class="truncate"><a href={href(`/runs/${r().id}`)}>{r().name}</a></h2>
         {starting(r()) ? (
-          <StatusBadge state={STARTING} lastKnown={quiet() ? lastKnown(STARTING.label, live.lost!, now.current) : undefined} />
+          <StatusBadge state={STARTING} lastKnown={heldLabel(STARTING.label)} />
         ) : (
-          <StatusBadge run={r()} lastKnown={quiet() ? lastKnown(statusWord(r()), live.lost!, now.current) : undefined} />
+          <StatusBadge run={r()} lastKnown={heldLabel(statusWord(r()))} />
         )}
         <span class="meta">
           <Meta line>
@@ -287,7 +290,7 @@ export default function LiveRunCard(props: LiveRunCardProps) {
             </div>
             <div class="tile">
               <Stat
-                label="Throughput" size={kpiSize.get()} icon={phoneQuery.current ? undefined : Gauge}
+                label={quiet() ? 'Last throughput' : 'Throughput'} size={kpiSize.get()} icon={phoneQuery.current ? undefined : Gauge}
                 value={num(model.lastStep.get()?.imgs_per_s, 0)}
                 unit="img/s"
                 sub={model.ips.get().avg !== null ? `avg ${num(model.ips.get().avg, 0)}` : 'after the first step'}

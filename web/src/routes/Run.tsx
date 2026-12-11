@@ -159,7 +159,7 @@ export default function Run() {
 
   const model = new RunModel({
     get run() { return live.run; }, steps: live.stepsLog, epochs: live.epochsLog,
-    get version() { return live.version; }, get server() { return live.server; }, get shortAnswers() { return live.shortAnswers; },
+    get version() { return live.version; }, get lost() { return live.lost; }, get server() { return live.server; }, get shortAnswers() { return live.shortAnswers; },
   });
 
   const isCloud = computed(() => !!cloud.get());
@@ -329,7 +329,7 @@ export default function Run() {
                   <span class="faint when-phone">{when()}</span>
                   {live.connection === 'reconnecting' ? <Badge tone="warning"><WifiOff size={12} /> Reconnecting</Badge>
                     : spotRecovery.get()?.kind === 'recovering' ? <Badge tone="warning"><RotateCcw size={12} /> {spotRecovery.get()!.badge}</Badge>
-                    : cloud.get()?.unanswered_since ? <Badge tone="warning"><WifiOff size={12} /> Worker not answering</Badge> : null}
+                    : active.get() && cloud.get()?.unanswered_since ? <Badge tone="warning"><WifiOff size={12} /> Worker not answering</Badge> : null}
                 </span>
               )}
               sub={() => (

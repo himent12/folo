@@ -1,6 +1,6 @@
 // Run metrics section: KPI strip (`RunKpis`), metric chart panel (`RunChart`), two-row layout (`RunCharts`), and `RunSkeleton`.
 import { computed, createUniqueId, css, For, Index, MediaQuery } from 'fw';
-import { ETA_PENDING, progressText } from '$lib/api/progress';
+import { ETA_PENDING, progressText, workerSilent } from '$lib/api/progress';
 import ChartSkeleton from '$lib/charts/ChartSkeleton';
 import { UNIT_ZOOM_NOTE, unitZoomed } from '$lib/charts/domain';
 import LineChart from '$lib/charts/LineChart';
@@ -96,6 +96,7 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
     const r = run();
     if (ended()) return r.finished ? `ended ${ago(r.finished)}` : 'ended';
     if (r.status === 'queued') return 'Not started';
+    if (m.held()) return workerSilent(r) ? 'Awaiting worker' : 'Reconnecting';
     if (!m.etaReady.get()) return ETA_PENDING;
     return m.elapsed.get() !== null ? `${duration(m.elapsed.get())} elapsed` : '';
   });
@@ -111,7 +112,7 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
             aria-valuenow={completed() ? 100 : Math.floor(m.progress.get() * 100 + 1e-9)}
             aria-describedby={m.mosaicOff.get() ? closeId : undefined}
           >
-            <div class="fill" class:live={running()} style:transform={`scaleX(${completed() ? 1 : m.progress.get()})`}></div>
+            <div class="fill" class:live={running() && !m.held()} style:transform={`scaleX(${completed() ? 1 : m.progress.get()})`}></div>
             {m.mosaicOff.get() ? (
               <div class="close" class:over={completed() || m.progress.get() >= m.closeFrom.get()} style:left={`${m.closeFrom.get() * 100}%`} use:tooltip={m.closeText.get().full}></div>
             ) : null}
@@ -129,10 +130,10 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
         />
       </div>
       <div class="tile ips">
-        <Stat label={ended() && !waiting() ? 'Final throughput' : 'Throughput'} value={num(m.lastStep.get()?.imgs_per_s, 0)} unit={m.lastStep.get() ? 'img/s' : undefined} sub={ipsCap.get()} loading={props.loading} />
+        <Stat label={ended() && !waiting() ? 'Final throughput' : m.held() ? 'Last throughput' : 'Throughput'} value={num(m.lastStep.get()?.imgs_per_s, 0)} unit={m.lastStep.get() ? 'img/s' : undefined} sub={ipsCap.get()} loading={props.loading} />
         {m.ips.get().trend.length > 2 ? (
           <span class="spark" aria-hidden="true">
-            <Sparkline values={m.ips.get().trend} width={96} height={24} color="var(--text-tertiary)" endColor={running() ? 'var(--accent-line)' : undefined} fill={false} />
+            <Sparkline values={m.ips.get().trend} width={96} height={24} color="var(--text-tertiary)" endColor={running() && !m.held() ? 'var(--accent-line)' : undefined} fill={false} />
           </span>
         ) : null}
       </div>

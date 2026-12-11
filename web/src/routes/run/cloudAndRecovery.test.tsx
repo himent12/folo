@@ -246,8 +246,15 @@ describe('CloudPanel & Run cloud SSE integration', () => {
     expect(badges()).not.toContain('Worker not answering');
     handlers.cloud?.({ ...liveRun.cloud!, unanswered_since: new Date().toISOString() });
     await until(() => badges().includes('Worker not answering'), 'badge shown');
+    const summary = () => textOf(target.querySelector('[aria-label="Run summary"]'));
+    expect(summary()).toContain('Last throughput');
+    expect(summary()).toContain('Awaiting worker');
+    expect(target.querySelector('.status-row .badge.running.held')).not.toBeNull();
     handlers.cloud?.({ ...liveRun.cloud!, unanswered_since: null });
     await until(() => !badges().includes('Worker not answering'), 'badge gone');
+    expect(summary()).not.toContain('Last throughput');
+    expect(summary()).not.toContain('Awaiting worker');
+    expect(target.querySelector('.status-row .badge.running.held')).toBeNull();
 
     handlers.cloud?.({ ...liveRun.cloud!, phase: 'provisioning', instance_id: null, progress: null });
     handlers.log?.(autoLine(5, 1, 3, ' after 5.0s backoff'));

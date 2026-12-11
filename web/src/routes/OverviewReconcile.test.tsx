@@ -13,6 +13,7 @@ import RunWatch from '$lib/shell/RunWatch.tsx';
 import SidebarLive from '$lib/shell/SidebarLive';
 import { activeRuns, effectiveRuns, noteRunEnded, watched } from '$lib/shell/runList';
 import Overview from './Overview';
+import { makeCloud } from './run/testHelpers';
 import { idleRuns, onTeardown, openRoute, q, resetSubcase, teardownRoute, tickFake, unmountViews, until } from './routeTestHarness.testing';
 import RunPage from './Run';
 
@@ -55,6 +56,27 @@ async function setupLiveCase(opts: {
 }
 
 describe('Overview & shell live reconciliation', () => {
+  it('keeps the last measurements without claiming a live ETA while the worker is unreachable', async () => {
+    const ctx = await setupLiveCase({ runsImpl: async (_, list) => list });
+    await ctx.waitLive();
+    const cloud = makeCloud({ phase: 'training', unanswered_since: new Date().toISOString() });
+    ctx.handlers().cloud?.(cloud);
+    const card = () => txt('.live .card', ctx.target);
+    const sidebar = () => q('a.live-run', ctx.target)?.getAttribute('aria-label');
+    await until(() => card().includes('Awaiting worker'), 'worker offline');
+    expect(card()).toContain('Last throughput');
+    expect(card()).toContain('Worker not answering');
+    expect(sidebar()).toContain('Worker not answering');
+    expect(sidebar()).not.toContain(' left');
+    expect(activeRuns()).toMatchObject({ training: 1, live: false, held: true });
+
+    ctx.handlers().cloud?.({ ...cloud, unanswered_since: null });
+    await until(() => !card().includes('Awaiting worker'), 'worker online');
+    expect(card()).not.toContain('Last throughput');
+    expect(sidebar()).not.toContain('Worker not answering');
+    expect(activeRuns()).toMatchObject({ training: 1, live: true, held: false });
+  });
+
   it('reconciles SSE completion without oscillation, advances queued runs on stop, and preserves terminal state on refresh failure/epoch switch', async () => {
     let resolveNext: ((v: Run[]) => void) | null = null;
     const ctx = await setupLiveCase({ runsImpl: (call, list) => (call === 1 ? Promise.resolve(list) : new Promise<Run[]>((res) => (resolveNext = res))) });

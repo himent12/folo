@@ -1,6 +1,7 @@
 /** Run or job status badge (pill or plain table form) with shape-coded marks and cloud handover phases. */
 import { computed, css } from 'fw';
 import { hub } from '$lib/api/index';
+import { workerSilent } from '$lib/api/progress';
 import type { RunCloud, RunStatus } from '$lib/api/types';
 import { inHandover, phaseLabel } from '$lib/cloud';
 
@@ -18,9 +19,11 @@ const LIVE: ReadonlySet<RunStatus> = new Set(['queued', 'running', 'stopping']);
 export default function StatusBadge(props: StatusBadgeProps) {
   const status = computed(() => (props.run ? props.run.status : props.state!.status));
   const word = computed(() => props.lastKnown ?? (props.run ? statusWord(props.run) : props.state!.label));
-  const held = computed(() => !!props.lastKnown || (hub.offline && LIVE.has(status.get())));
+  const silent = () => !!props.run && workerSilent(props.run);
+  const held = computed(() => !!props.lastKnown || silent() || (hub.offline && LIVE.has(status.get())));
+  const reason = () => silent() ? 'Last known status: the worker is not answering' : 'Last known status: the server is not answering';
   return (
-    <span class={`badge ${status.get()} ${props.size ?? 'md'}`} class:plain={props.plain ?? false} class:alone={props.dotOnly ?? false} class:held={held.get()} title={held.get() && !props.lastKnown ? 'Last known status: the server is not answering' : undefined}>
+    <span class={`badge ${status.get()} ${props.size ?? 'md'}`} class:plain={props.plain ?? false} class:alone={props.dotOnly ?? false} class:held={held.get()} title={held.get() && !props.lastKnown ? reason() : undefined}>
       {status.get() === 'completed' ? <svg class="mark" viewBox="0 0 8 8" aria-hidden="true"><path d="M1.2 4.3 3.2 6.2 6.8 1.9" /></svg>
         : status.get() === 'failed' ? <svg class="mark" viewBox="0 0 8 8" aria-hidden="true"><path d="M1.8 1.8 6.2 6.2M6.2 1.8 1.8 6.2" /></svg>
         : <span class="dot" aria-hidden="true"></span>}

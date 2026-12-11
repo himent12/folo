@@ -1,7 +1,7 @@
 // Incremental metric series (`Smoother`, `StepSeries`, `EpochSeries`) and reactive `RunModel` for a run's KPIs and charts.
 import { computed, effect, signal, untrack, type Signal } from 'fw';
 import type { AppendLog, LogCursor } from '$lib/api/appendLog';
-import { etaSettled, heldResults, runProgress, stoppedEarly, trainingSeconds } from '$lib/api/progress';
+import { etaSettled, heldResults, runProgress, stoppedEarly, trainingSeconds, workerSilent } from '$lib/api/progress';
 import type { Epoch, Run, Step } from '$lib/api/types';
 import { BestPulse, CompleteFocus } from '$lib/charts/bestPulse';
 import { holdDomain, logDomain, niceDomain, unitDomain, type Fit, type Held } from '$lib/charts/domain';
@@ -153,7 +153,7 @@ export function liveHorizon(observed: number, planned: number, mode: 'observed' 
   for (let p = 1; ; p *= 10) for (const s of HORIZON_STEPS) if (s * p >= 5 && s * p >= need) return [0, Math.min(planned, s * p)];
 }
 
-export interface RunSource { readonly run: Run | undefined; readonly steps: AppendLog<Step>; readonly epochs: AppendLog<Epoch>; readonly version: number; readonly server?: Run; readonly shortAnswers?: number; }
+export interface RunSource { readonly run: Run | undefined; readonly steps: AppendLog<Step>; readonly epochs: AppendLog<Epoch>; readonly version: number; readonly server?: Run; readonly shortAnswers?: number; readonly lost?: number | null; }
 export type ChartFit = Fit & { log?: boolean };
 
 function held(key: () => string, next: () => ChartFit | null) {
@@ -183,6 +183,8 @@ export class RunModel {
   readonly run: () => Run;
   private readonly server: () => Run;
   private readonly shortAnswers: () => number;
+  /** Keep the run open and its measurements available while suppressing live estimates. */
+  readonly held: () => boolean;
   readonly live = computed(() => ACTIVE.includes(this.run().status));
   readonly progress = computed(() => runProgress(this.run()));
   readonly elapsed = computed(() => trainingSeconds(this.run()));
@@ -211,6 +213,7 @@ export class RunModel {
     this.run = () => src.run!;
     this.server = () => src.server ?? src.run!;
     this.shortAnswers = () => src.shortAnswers ?? 0;
+    this.held = () => workerSilent(this.run()) || (this.live.get() && src.lost != null);
     this.stepData = new StepSeries(untrack(() => src.steps));
     this.epochData = new EpochSeries(untrack(() => src.epochs));
     const stepsRev = computed(() => (void src.version, this.stepData.sync(src.run?.steps_per_epoch ?? 0), this.stepData.rev));
@@ -222,11 +225,13 @@ export class RunModel {
     effect.pre(() => { const r = src.run; if (r) this.focus.set(focuser.see(r.status)); });
   }
 
-  readonly etaReady = computed(() => !!this.lastEpoch.get() || etaSettled(this.run()) || (this.run().epochs === 1 && this.observed.get() >= 0.5));
+  readonly etaReady = computed(() => !this.held() && (
+    !!this.lastEpoch.get() || etaSettled(this.run()) || (this.run().epochs === 1 && this.observed.get() >= 0.5)
+  ));
   readonly xDomain = computed((): [number, number] => (this.live.get() ? liveHorizon(this.observed.get(), this.run().epochs, this.horizon.get()) : runHorizon(this.observed.get(), this.run().epochs, 'observed')), { equals: (a, b) => a[0] === b[0] && a[1] === b[1] });
   readonly future = computed((): Future | undefined => {
     const r = this.run();
-    return r.status === 'running' || r.status === 'stopping' ? { x: this.observed.get(), label: this.etaReady.get() && r.eta_s !== null ? `ETA ${eta(r.eta_s)}` : 'remaining' } : undefined;
+    return r.status === 'running' || r.status === 'stopping' ? { x: this.observed.get(), label: this.held() ? 'last known' : this.etaReady.get() && r.eta_s !== null ? `ETA ${eta(r.eta_s)}` : 'remaining' } : undefined;
   }, { equals: sameObj });
 
   readonly closeN = computed(() => effectiveCloseMosaic(this.run()));
@@ -244,7 +249,7 @@ export class RunModel {
     return e !== null && x > 0 ? { x, label: `failed during epoch ${e}` } : undefined;
   }, { equals: sameObj });
 
-  readonly endMark = computed(() => { const s = this.run().status; return s === 'running' ? ('live' as const) : s === 'stopped' ? ('stopped' as const) : s === 'failed' ? ('failed' as const) : undefined; });
+  readonly endMark = computed(() => { const s = this.run().status; return s === 'running' && !this.held() ? ('live' as const) : s === 'stopped' ? ('stopped' as const) : s === 'failed' ? ('failed' as const) : undefined; });
   readonly trailMark = computed(() => (this.endMark.get() === 'live' ? undefined : this.endMark.get()));
   private ep = (f: EpochField): Pt[] => this.epochData.points(f);
   private alpha = () => Number(this.smoothing.get());
