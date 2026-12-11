@@ -22,20 +22,25 @@ impl FoloApp {
         &self,
         t: &Theme,
         job: &LabelJob,
+        stacked: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        vstack(12.)
-            .child(self.label_agent_card(t, job, window, cx))
-            .child(self.label_info_card(t, job))
-            .child(self.label_logs_card(t, &job.id))
-            .into_any_element()
+        let agent = self.label_agent_card(t, job, stacked, window, cx);
+        let details = vstack(12.).child(self.label_info_card(t, job)).child(self.label_logs_card(t, &job.id));
+        if stacked {
+            super::row(16.).items_start().child(div().grow().child(agent)).child(details.grow())
+        } else {
+            vstack(12.).child(agent).child(details)
+        }
+        .into_any_element()
     }
 
     fn label_agent_card(
         &self,
         t: &Theme,
         job: &LabelJob,
+        stacked: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -245,7 +250,19 @@ impl FoloApp {
             }
             run_col
         };
-        panel_col(t).child(panel_header(t, "Agent")).child(section).into_any_element()
+        let back = stacked.then(|| {
+            self.kit(window, cx).sec(
+                "label-jump-review",
+                "Back to review",
+                Some("icons/chevron-up.svg"),
+                |this, w, cx| {
+                    this.page_scroll.set_offset(Default::default());
+                    this.focus_key("label-jump-agent", w, cx);
+                    cx.notify();
+                },
+            )
+        });
+        panel_col(t).child(panel_header(t, "Agent").children(back)).child(section).into_any_element()
     }
 
     fn label_info_card(&self, t: &Theme, job: &LabelJob) -> AnyElement {

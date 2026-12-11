@@ -64,6 +64,34 @@ fn wheel_settle(h: &mut AppHarness, x: f32, y: f32, dy: f32) {
 }
 
 #[test]
+fn compact_review_keeps_the_stage_visible_and_filter_and_shortcuts_operable() {
+    let (_, mut h) = open_job(960., 620., Mode::Light);
+    h.read(|t| {
+        let stage = t.label.stage_view.get().unwrap();
+        assert!(stage.size.width >= px(560.) && stage.bottom() < t.page_scroll.bounds().bottom());
+    });
+    h.activate_settle("label-shortcuts");
+    h.check_eq(|t| t.menu_open, Some("label-shortcuts"));
+    h.press_settle("escape");
+    assert!(h.is_focused("label-shortcuts"));
+    h.check_eq(|t| t.menu_open, None);
+    h.activate_settle("label-recls-1");
+    h.check_eq(|t| t.label.editor.draw_class, 1);
+    h.activate_settle("label-filter-class");
+    h.press_all(&["down", "enter"]);
+    h.check_eq(|t| t.label.class_filter, Some(0));
+    h.activate_settle("label-filter-class");
+    h.press_all(&["home", "enter"]);
+    h.check_eq(|t| t.label.class_filter, None);
+    h.activate_settle("label-jump-agent");
+    assert!(h.is_focused("label-jump-review"));
+    h.check(|t| t.page_scroll.offset().y < px(-100.));
+    h.press_settle("enter");
+    assert!(h.is_focused("label-jump-agent"));
+    h.check_eq(|t| t.page_scroll.offset().y, px(0.));
+}
+
+#[test]
 fn interactive_draw_relabel_delete_undo_redo_discard_and_save_end_to_end() {
     let (_, mut h) = open_job(1280., 800., Mode::Dark);
     let im = pick_labeled(&mut h);

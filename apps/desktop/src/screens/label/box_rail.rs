@@ -6,7 +6,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ScreenDivExt, cls_name, col, hstack, sm, tip, vstack, xs, xs_tnum};
+use super::{ScreenDivExt, cls_name, col, hstack, sm, vstack, xs, xs_tnum};
 use crate::api::{BBox, LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -88,55 +88,58 @@ impl FoloApp {
                 .and_then(|s| draft_boxes.get(s).map(|b| b.class))
                 .unwrap_or_else(|| self.label.editor.clamped_draw_class(job.classes.len()))
                 as usize;
-            let heading = if sel_box.is_some() { "Reclassify (1–9)" } else { "Draw class (1–9)" };
+            let heading = if sel_box.is_some() { "Reclassify" } else { "Draw class" };
+            // A few classes can keep their one-click controls. Larger jobs use a bounded
+            // menu so the box list stays usable even in the shortest window.
+            if job.classes.len() <= 3 {
+                let rows = job.classes.iter().enumerate().map(|(ci, name)| {
+                    let (j, i) = (jid.clone(), img_id.clone());
+                    let key = format!("label-recls-{ci}");
+                    let on = ci == active_cls;
+                    let row = hstack(8.)
+                        .id(SharedString::from(key.clone()))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(radius::SM))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(t.bg_selected))
+                        .hover(|s| s.bg(t.bg_hover))
+                        .active(|s| s.bg(t.bg_active))
+                        .child(class_swatch(t, ci as u32, 8.))
+                        .child(sm(t.text_primary, name.clone()).grow().ellipsis())
+                        .when(on, |d| d.child(icon("icons/check.svg", 14., t.text_primary)))
+                        .child(kbd(t, (ci + 1).to_string()))
+                        .tooltip(super::tip0(name.clone()));
+                    ui.bind_any(row, &key, radius::SM, move |this, _, cx| {
+                        this.set_label_draw_class(&j, &i, ci as u32, cx)
+                    })
+                });
+                return vstack(4.).flex_none().p(px(8.)).rule_t(t).child(overline(t, heading)).children(rows);
+            }
             let active_key_badge = (active_cls < 9).then(|| kbd(t, format!("{}", active_cls + 1)));
-            let picker_body: AnyElement = if job.classes.len() > 9 {
-                let options = job
-                    .classes
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, name)| {
-                        (
-                            SharedString::from(name.clone()),
-                            (ci < 9).then(|| SharedString::from(format!("Key {}", ci + 1))),
-                        )
-                    })
-                    .collect();
-                let (j, i) = (jid.clone(), img_id.clone());
-                ui.select(
-                    "label-class-picker",
-                    cls_name(&job.classes, active_cls as u32).into(),
-                    options,
-                    active_cls,
-                    move |this, idx, cx| this.set_label_draw_class(&j, &i, idx as u32, cx),
-                )
-            } else {
-                const KEY_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
-                let chips: Vec<AnyElement> = job
-                    .classes
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, name)| {
-                        let (j, i, cls_u32) = (jid.clone(), img_id.clone(), ci as u32);
-                        let tip_msg = if sel_box.is_some() {
-                            format!("Relabel selected box to {name}")
-                        } else {
-                            format!("Switch draw class to {name}")
-                        };
-                        ui.chip(
-                            &format!("label-recls-{ci}"),
-                            format!("[{}] {name}", ci + 1),
-                            active_cls == ci,
-                            Some(cls_u32),
-                            None,
-                            move |this, _, cx| this.set_label_draw_class(&j, &i, cls_u32, cx),
-                        )
-                        .tooltip(tip(tip_msg, KEY_HINTS.get(ci).copied()))
-                        .into_any_element()
-                    })
-                    .collect();
-                div().flex().flex_wrap().gap(px(4.)).children(chips).into_any_element()
-            };
+            let options = job
+                .classes
+                .iter()
+                .enumerate()
+                .map(|(ci, name)| {
+                    (
+                        SharedString::from(name.clone()),
+                        (ci < 9).then(|| SharedString::from(format!("Key {}", ci + 1))),
+                    )
+                })
+                .collect();
+            let (j, i) = (jid.clone(), img_id.clone());
+            let swatches: Vec<_> = (0..job.classes.len()).map(|i| Some(i as u32)).collect();
+            let picker_body = self.class_select(
+                "label-class-picker",
+                cls_name(&job.classes, active_cls as u32).into(),
+                options,
+                &swatches,
+                active_cls,
+                window,
+                ui.cx,
+                std::rc::Rc::new(move |this, idx, _, cx| this.set_label_draw_class(&j, &i, idx as u32, cx)),
+            );
             vstack(6.)
                 .flex_none()
                 .p(px(8.))

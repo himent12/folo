@@ -90,6 +90,10 @@ impl FoloApp {
         };
         let confirming_del = self.label.confirm_delete_job.as_deref() == Some(job.id.as_str());
         let busy_del = self.label.busy.contains(&job.id);
+        // Keep room for a full editor and its tools before adding a third column.
+        let content_w = self.content_width(window);
+        let rail_w = 304.;
+        let stacked = content_w < 864. + rail_w + 16.;
         let mut ui = self.kit(window, cx);
         let made_link = made_ds.map(|(target, label)| {
             ui.sec("label-open-ds", label, Some("icons/database.svg"), move |this, w, cx| {
@@ -138,12 +142,24 @@ impl FoloApp {
             )
         };
         let subtitle = hwrap(8.).child(sm(t.text_secondary, facts.join(" · "))).children(made_link);
-        let header = detail_header(
-            &t,
-            title_row,
-            subtitle,
-            vec![add_btn.into_any_element(), export_btn.into_any_element(), del_btn.into_any_element()],
-        );
+        let mut actions = Vec::new();
+        if stacked {
+            actions.push(
+                ui.sec("label-jump-agent", "Agent", Some("icons/chevron-down.svg"), |this, w, cx| {
+                    // Show the controls below the header, even when the header already peeks
+                    // into the viewport. Focus reveal also handles very long instructions.
+                    this.page_scroll.scroll_to_bottom();
+                    this.focus_key_and_reveal("label-jump-review", w, cx);
+                })
+                .into_any_element(),
+            );
+        }
+        actions.extend([
+            add_btn.into_any_element(),
+            export_btn.into_any_element(),
+            del_btn.into_any_element(),
+        ]);
+        let header = detail_header(&t, title_row, subtitle, actions);
 
         let add_form = self
             .label
@@ -158,12 +174,9 @@ impl FoloApp {
             .is_some_and(|f| f.job == job.id)
             .then(|| self.export_label_dataset_form(&t, &job, window, cx));
 
-        let content_w = self.content_width(window);
-        let stacked = content_w < 920.;
-        let rail_w = if content_w >= 1120. { 320. } else { 288. };
-        let review_w = if stacked { content_w } else { (content_w - rail_w - 16.).max(240.) };
+        let review_w = if stacked { content_w } else { content_w - rail_w - 16. };
         let main = self.label_review_workspace(&t, &job, review_w, window, cx);
-        let rail = self.label_agent_rail(&t, &job, window, cx);
+        let rail = self.label_agent_rail(&t, &job, stacked, window, cx);
         let workspace = if stacked {
             vstack(16.).child(main).child(rail)
         } else {

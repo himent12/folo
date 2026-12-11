@@ -273,6 +273,49 @@ impl FoloApp {
             .into_any_element()
     }
 
+    /// Split the public login example out of provider help. Leave unfamiliar text inline.
+    fn colab_example<'a>(provider: &str, field: &str, help: &'a str) -> Option<(String, &'a str)> {
+        if provider != "colab" || field != "credentials_key" {
+            return None;
+        }
+        let (before, rest) = help.split_once("(`")?;
+        let (command, after) = rest.split_once("`)")?;
+        (command.starts_with("gcloud auth application-default login ")
+            && command.bytes().all(|b| b.is_ascii_alphanumeric() || b" .-_:,=/".contains(&b)))
+        .then(|| (format!("{}{after}", before.trim_end()), command))
+    }
+
+    fn colab_setup(&self, command: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        let line = command.to_owned();
+        let copy = self.button(
+            "cc-copy-command",
+            "Copy command",
+            Btn::Secondary,
+            Some("icons/copy.svg"),
+            window,
+            cx,
+            act(move |this, _, cx| {
+                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(line.clone()));
+                this.toast(Tone::Neutral, "Setup command copied", None, cx);
+            }),
+        );
+        // Break between scopes for display only. The clipboard gets the original single line.
+        let display = command.replace(" --scopes=", "\n--scopes=").replace(",https:", ",\n  https:");
+        vstack(8.)
+            .p(px(12.))
+            .bg(t.bg_inset)
+            .rounded(px(radius::MD))
+            .child(hstack(8.).justify_between().child(field_label(&t, "Colab setup")).child(copy))
+            .child(
+                text(ty::SM, t.text_primary)
+                    .font_family(crate::theme::MONO)
+                    .whitespace_normal()
+                    .child(display),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let providers = self.cloud.providers.ready().cloned().unwrap_or_default();
@@ -331,6 +374,9 @@ impl FoloApp {
                 };
                 let control =
                     input_box(self, input, i, err.is_some(), field.secret || field.key.ends_with("url"), cx);
+                let help = field.help.as_deref().unwrap_or_default();
+                let setup = Self::colab_example(&p.id, &field.key, help);
+                let help = setup.as_ref().map_or(help, |(text, _)| text.as_str());
                 let docs = p.docs_url.clone().filter(|_| Some(i) == first_secret).map(|url| {
                     let tip_url = url.clone();
                     let link = div()
@@ -370,20 +416,11 @@ impl FoloApp {
                                 .items_start()
                                 .justify_between()
                                 .gap(px(12.))
-                                .child(
-                                    rich(
-                                        &t,
-                                        ty::SM,
-                                        t.text_tertiary,
-                                        field.help.as_deref().unwrap_or_default(),
-                                    )
-                                    .text_left()
-                                    .flex_1()
-                                    .min_w_0(),
-                                )
+                                .child(rich(&t, ty::SM, t.text_tertiary, help).text_left().flex_1().min_w_0())
                                 .children(docs),
                         )
                     })
+                    .when_some(setup, |d, (_, command)| d.child(self.colab_setup(command, window, cx)))
                     .into_any_element()
             })
             .collect();
@@ -392,7 +429,7 @@ impl FoloApp {
             Some(crate::cloud::ConnectError::Dialog(e)) => Some(e.clone()),
             _ => None,
         };
-        let body = dialog_body(Some(16.))
+        let body = dialog_body(Some(if window.viewport_size().height < px(760.) { 12. } else { 16. }))
             .when_some(dialog_err, |d, e| d.child(error_note(&t, e.message, e.hint)))
             .child(
                 vstack(6.)
@@ -428,7 +465,7 @@ impl FoloApp {
         self.dialog_frame(
             &t,
             "cloud-connect",
-            520.,
+            624.,
             "Connect a cloud",
             Some("FOLO checks these with the provider, then keeps them on the server.".into()),
             body,
@@ -643,6 +680,32 @@ impl FoloApp {
 mod tests {
     use super::*;
     use crate::api::{Backend, RunStatus};
+
+    #[test]
+    fn colab_setup_copies_only_the_public_command_and_keeps_form_focus() {
+        use crate::app::{Route, test_helpers::AppHarness};
+        let mut h = AppHarness::open_keys(960., 620., crate::theme::Mode::Dark);
+        h.nav(Route::Settings);
+        h.activate_settle("cloud-connect");
+        assert!(!h.is_mounted("cc-copy-command"));
+        let command = h.drive_settle(|t, _, cx| {
+            let providers = t.cloud.providers.ready().unwrap();
+            let index = providers.iter().position(|p| p.id == "colab").unwrap();
+            let command =
+                providers[index].fields[0].help.as_deref().unwrap().split('`').nth(1).unwrap().to_owned();
+            t.set_connect_provider(index, cx);
+            t.set_text(&t.cloud.connect.as_ref().unwrap().fields[0], "test-only input", cx);
+            command
+        });
+        h.focus("cc-docs");
+        h.press_settle("tab");
+        assert!(h.is_focused("cc-copy-command"));
+        h.press_settle("enter");
+        assert_eq!(h.clipboard(), command);
+        assert!(command.contains("--scopes=") && command.ends_with("/colaboratory"));
+        assert!(h.is_focused("cc-copy-command"));
+        assert!(h.read(|t| !t.cloud.connect.as_ref().unwrap().submitting));
+    }
 
     #[test]
     fn confirm_dialog_closing_stops_and_stop_text_logic() {

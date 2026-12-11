@@ -27,6 +27,7 @@ impl FoloApp {
         };
         let show_providers_retry =
             self.cloud.providers.error().is_some() && self.cloud.connections.error().is_none();
+        super::sync_disabled_focus(self, "cloud-connect", connect_off.is_some(), window, cx);
         let providers_retry_anchor = retry_anchor(self, "cloud-providers-retry", show_providers_retry, cx);
         let cloud_retry_anchor =
             retry_anchor(self, "cloud-retry", self.cloud.connections.error().is_some(), cx);

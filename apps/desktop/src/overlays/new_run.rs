@@ -431,17 +431,17 @@ impl FoloApp {
                 );
             }),
         );
+        let scale_seg = self.segmented_fill(
+            "nr-arch",
+            &["n", "s", "m", "l", "x"],
+            arch,
+            window,
+            cx,
+            Rc::new(|this, i, _, cx| this.nr_set_arch(i, cx)),
+        );
         let arch_seg = vstack(6.)
             .w_full()
             .child(arch_fam_seg)
-            .child(div().w_full().font_family(crate::theme::MONO).child(self.segmented_fill(
-                "nr-arch",
-                &["n", "s", "m", "l", "x"],
-                arch,
-                window,
-                cx,
-                Rc::new(|this, i, _, cx| this.nr_set_arch(i, cx)),
-            )))
             .when(arch_probe_pending, |d| {
                 d.child(text(ty::SM, t.text_tertiary).child("Checking model architecture…"))
             })
@@ -497,7 +497,7 @@ impl FoloApp {
         let close_slider = self
             .slider("nr-close", close_mosaic, 0., 30f32.max(close_mosaic), 1., window, cx)
             .into_any_element();
-        let short = window.viewport_size().height < px(700.);
+        let short = window.viewport_size().height < px(760.);
         let gpu_name = self.nr_selected_gpu(&device_val).map(|g| crate::ui::short_gpu(&g.name));
         let section = |title: &'static str| {
             div()
@@ -518,6 +518,14 @@ impl FoloApp {
             (_, Some(idx), Some(g)) if device_gone.is_none() => format!("GPU {idx}: {g}").into(),
             (d, _, _) => device_label(d).into(),
         };
+        let size_col = vstack(8.)
+            .child(hstack(4.).h(px(16.)).child(field_label(&t, "Image size")).child(self.help_icon(
+                "nr-help-size",
+                "Pixels. Images are letterboxed to a square.",
+                window,
+                cx,
+            )))
+            .child(size_seg);
         let mut help_field =
             |name, help_key, tip, long_help: SharedString, control: AnyElement| -> AnyElement {
                 if short {
@@ -532,13 +540,6 @@ impl FoloApp {
                     nr_field(&t, name, control, Some(long_help)).into_any_element()
                 }
             };
-        let size_col = help_field(
-            "Image size",
-            "nr-help-size",
-            "Pixels; images are letterboxed to a square.",
-            "Pixels; images are letterboxed to a square".into(),
-            size_seg,
-        );
         let batch_col = help_field(
             "Batch size",
             "nr-help-batch",
@@ -630,13 +631,19 @@ impl FoloApp {
             .pb(px(36.))
             .when_some(error, |d, e| d.child(error_note(&t, e.message, e.hint)))
             .child(two_col(nr_field(&t, "Name", name_box, None), dataset_col))
-            .when_some(compute_rows, |d, rows| d.child(section("Compute")).child(rows))
-            .child(section("Model"))
+            .when_some(compute_rows, |d, rows| d.when(!short, |d| d.child(section("Compute"))).child(rows))
+            .when(!short, |d| d.child(section("Model")))
+            .when(short, |d| d.child(div().h(px(1.)).bg(t.line_subtle)))
+            .child(two_col(nr_field(&t, "Architecture", arch_seg, None), size_col))
             .child(two_col(
-                nr_field(&t, "Architecture", arch_seg, Some(arch_caption(model_arch, imgsz_val).into())),
-                size_col,
+                nr_field(
+                    &t,
+                    "Model scale",
+                    scale_seg.into_any_element(),
+                    Some(arch_caption(model_arch, imgsz_val).into()),
+                ),
+                batch_col,
             ))
-            .child(two_col(batch_col, device_col))
             .child(two_col(
                 nr_field(
                     &t,
@@ -650,7 +657,7 @@ impl FoloApp {
                         .into_any_element(),
                     weights_gone.is_none().then(|| start_hint.into()),
                 ),
-                div(),
+                device_col,
             ))
             .child(section("Schedule"))
             .child(two_col(

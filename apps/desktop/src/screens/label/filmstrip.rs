@@ -32,6 +32,7 @@ impl FoloApp {
     ) -> AnyElement {
         let cur = shown.iter().position(|im| im.id == active_id).unwrap_or(0);
         let max_tiles = filmstrip_max_tiles(review_w);
+        let tile_h = if window.viewport_size().height < px(700.) { 36. } else { 54. };
         let start = cur.saturating_sub(max_tiles / 2).min(shown.len().saturating_sub(max_tiles));
         let end = (start + max_tiles).min(shown.len());
         let tiles: Vec<AnyElement> = shown[start..end]
@@ -52,7 +53,7 @@ impl FoloApp {
                 let el = div()
                     .id(SharedString::from(key.clone()))
                     .w(px(72.))
-                    .h(px(54.))
+                    .h(px(tile_h))
                     .flex_none()
                     .relative()
                     .rounded(px(radius::SM))
