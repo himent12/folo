@@ -294,6 +294,10 @@ when the run ends.
     --client-id-file=client_secret.json \
     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
   ```
+  In Desktop's Colab connection dialog, **Copy command** copies just the login command above on one line.
+  Enable the API separately, then run the command where you saved `client_secret.json`. Paste the contents
+  of the resulting `application_default_credentials.json` into the credentials field.
+
   Refreshable user credentials (`authorized_user` ADC JSON) are required so FOLO can always refresh its token and
   delete the runtime (`DeleteRuntime`) when a long run finishes; service account keys and short-lived (~1 hour) static
   access tokens are rejected with an actionable hint. Optional `quota_project` sets the `x-goog-user-project` header
@@ -475,7 +479,8 @@ folo cloud check cc_9b1c               # re-verify reachability, token and worke
 - **Studio / Desktop**: **Settings → Cloud** adds connections (with masked secret inputs, live balance/status and any
   connection `note`) and lists live/recent instances with a manual Terminate button. **New run → Run on** lets you
   pick a connection and offer, shows the reference-based cost estimate (`est_usd` and `max_usd` from `max_hours`),
-  and launches the cloud run. The run detail page tracks `Run.cloud.phase`, upload/download `progress`,
+  and launches the cloud run. Desktop keeps the selected model, image size, batch size and compute target in
+  view as you scroll through the form. The run detail page tracks `Run.cloud.phase`, upload/download `progress`,
   `unanswered_since` ("Worker not answering"), `ended_in`, instance status and running cost.
 - **API**: docs/API.md, *Cloud compute*, *Uploads* and `TrainConfig.compute`.
 - **MCP**: `cloud_connections`, `cloud_offers`, `cloud_instances`, `cloud_terminate`, and `train` takes `compute`

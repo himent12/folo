@@ -177,7 +177,16 @@ dashboard, and the connection status opens Settings. Search in the title bar ope
 
 Overview shows setup steps when the server has no datasets, runs or models. For an unreachable server it offers
 a copyable `folo serve` command alongside the recovery actions. Copying a command leaves execution to you.
-Use `--scenario overview+empty` and `--scenario overview+error` to render these states.
+If contact drops during training, the dashboard marks the last known progress and withholds the ETA until the
+server responds again. Try `--scenario overview+empty`, `overview+error` and `overview+lost` for these states.
+
+In **Settings**, use **Jump to** to reach Connection, Appearance or Shortcuts by keyboard or mouse. Cloud and
+Throughput appear when the server supports them. In **New run**, Model scale and Batch size have separate
+controls. The summary stays visible as you scroll.
+
+In **Labeling**, filter by review status or class and open **Shortcuts** for the editing keys. Small windows
+let you jump between the image and **Agent** with **Back to review**. See the
+[labeling guide](../../docs/LABELING.md#review-in-folo-desktop) for the class picker and review workflow.
 
 In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.
 Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**

@@ -282,7 +282,9 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
    validates external prediction files off the UI thread in a Web Worker, transferring bounded upload parts on demand
    so large files stay responsive, falling back to UI-thread parsing when a worker is unavailable or its transport
    fails). The **leaderboard** ranks the entries by score, with the five axes and each entry's mAP interval on one
-   scale, so an overlap is visible as an overlap. The Benchmarks list, leaderboard, and Compare views each export to
+   scale. On phones, Studio shows mAP50–95 and its 95% interval below each scored entry when available.
+   Desktop puts them together in a column. An overlap warns you to take small accuracy differences with care.
+   The Benchmarks list, leaderboard, and Compare views each export to
    CSV and JSON (with RFC-4180 quoting and spreadsheet formula neutralization).
 4. **Open an entry** for the whole result: where the score comes from, accuracy per class and object size, the
    accuracy kept under each condition and severity (and what that condition looks like), the reliability of its

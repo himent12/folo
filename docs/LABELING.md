@@ -54,6 +54,13 @@ images you may not share with them.
    val, registered and ready for a training run. Images without labels are left out; a labeled image without
    boxes is kept as a background image. The job stays, so you can add images, label them and export again.
 
+## Review in FOLO Desktop
+
+Open **Labeling**, choose a job and filter the images by review status or class. Use the numbered colour
+buttons to choose a drawing class or reclassify the selected box. For more than three classes, open the
+swatch menu. **Shortcuts** lists the keys for moving between images, editing boxes, saving and approving.
+In compact windows, **Agent** takes you to the labeling controls and **Back to review** returns to the image.
+
 ## From a script or an agent
 An agent (Claude Code, Codex, Antigravity, any MCP client) can run the whole loop itself through FOLO's MCP server
 ([MCP.md](MCP.md), Labeling): `create_label_job` on a folder, `start_labeling` (a sample of about 20 images first,
@@ -293,7 +300,6 @@ own images, and prints what the agent reported using.
 - Boxes only (no masks or keypoints), up to 80 classes and 10000 images per job.
 - One agent run per job at a time; several jobs can run side by side.
 - `folo serve --mock` has no agent labeling. Studio's own demo mode (`?mock=1`) simulates it for a look around.
-- Not yet in FOLO Desktop: use Studio, `folo label`, the MCP tools or the HTTP API.
 - A run lives in the process that started it: `folo label start` without a `folo serve` on the data dir, and
   `folo mcp` in embedded mode, keep running until it ends (the MCP server stops it when the client disconnects).
 - An agent reviewing through MCP sees each image at 1024 px on the long side by default (`size` goes up to 1568):

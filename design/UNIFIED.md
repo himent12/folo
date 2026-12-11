@@ -185,7 +185,8 @@ wider class table, the curve colours, the matrix and the Details facts from Stud
 **Benchmarks.** The list shows the benchmark, image source, image and class counts, conditions, entries,
 leader and date. Studio keeps the source name and kind together in the Images from column and omits a redundant
 kind for generated scenes. In compact rows the source can wrap. The leaderboard aligns confidence intervals on
-one scale, and comparison plots support pointer, touch and keyboard readouts.
+one scale. Phones retain a numeric mAP50–95 and 95% interval. Desktop pairs them in one column.
+Comparison plots support pointer, touch and keyboard readouts.
 
 **Playground.** One screen without scrolling at 1280 × 800. Header: title, one line, Open image. Left: the image
 panel, as tall as the window allows, its 40 px header holding the file, the timing, the count shown and the zoom
@@ -194,10 +195,12 @@ detections where the model uses them, their explanations as tooltips); the Label
 Detections (class, size, a confidence bar and its value; Studio's Classes filter and JSON as further tabs of this
 section; selecting a row selects its box); Timing. In Studio the zoom controls sit over the image. *Arrangement from Desktop →
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
-long).* Studio's phone layout keeps its bottom sheet.
+long).* Studio's phone layout keeps the bottom sheet, a labeled Replace action by the image and one Export
+menu for PNG and JSON. Selected boxes have handles and a halo so adjacent labels can stay legible.
 
 **Settings.** Keep the settings themselves in a centred column up to 880 px wide. In Studio, sticky section links
-sit in a left rail at 1280 px and above or in a scrollable strip at smaller widths. Each section is a panel with
+sit in a left rail at 1280 px and above, a scrollable strip on tablets and a section picker on phones.
+Desktop pins a Jump to row above the sections offered by the server. Each section is a panel with
 row labels and descriptions opposite their controls. Appearance includes Dark / Light / System, a theme per mode
 with colour swatches in Studio, and custom themes (Studio imports files, Desktop reads a folder).
 Measured throughput is a table (Device, Architecture,
@@ -205,11 +208,14 @@ Image size, Batch, Precision, the figure, its range where measured, Source, Upda
 in the panel's header.
 
 **New run.** Each app keeps its own container: Studio a page with the sticky summary rail, Desktop a dialog.
-Both take the shared fields, segmented controls and buttons. No structural change.
+Both use the shared fields, segmented controls and buttons. Desktop keeps the model, image size, batch and
+compute target visible while the form scrolls.
 
 **Labeling and World Models.** Keep progress, the selected item and the next action visible while editing boxes
 or inspecting episodes. Use the same horizon measurements in World Models run and evaluation reports, and
-align branch previews to the same step.
+align branch previews to the same step. In Desktop, Shortcuts keeps help near the labeling canvas and
+compact windows have jumps between review and agent controls. In Studio, the World Playground shows when
+the live frame has keyboard focus. Escape releases it so page scrolling works again.
 
 ## 5. What does not change
 

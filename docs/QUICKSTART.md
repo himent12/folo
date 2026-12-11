@@ -236,6 +236,11 @@ folo serve                      # http://127.0.0.1:7878
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
+- **Inspect an image on a phone.** In the Playground, use **Replace** beside the image to switch inputs.
+  Open **Export** to save an annotated PNG or the detections as JSON.
+- **World Models.** In Studio, click or tab to the live frame in **World Models → Playground** to use the
+  action keys. Press **Escape** to give the arrow keys back to the page. **Compare branches** previews
+  several choices from the same step without moving the live session forward.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
