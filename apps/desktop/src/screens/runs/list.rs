@@ -225,16 +225,21 @@ impl FoloApp {
             .enumerate()
             .map(|(i, r)| {
                 let ds = self.store.run_dataset_name(r);
-                let dur = duration_of(r, now).map_or("–".into(), time::duration);
+                let stale = self.store.run_is_stale(r.status);
+                let dur = if stale {
+                    "–".into()
+                } else {
+                    duration_of(r, now).map_or("–".into(), time::duration)
+                };
                 let created_at = time::parse(&r.created);
                 let created = created_at.map_or(String::new(), |ts| time::ago(ts, now));
                 let progress_cell = match r.status {
                     RunStatus::Queued => text(ty::SM, t.text_tertiary)
                         .whitespace_nowrap()
                         .ellipsis()
-                        .child(waiting_text(r))
+                        .child(if stale { "Queued".into() } else { waiting_text(r) })
                         .into_any_element(),
-                    _ => run_progress_cell(&t, r, true, 56.).into_any_element(),
+                    _ => run_progress_cell(&t, r, stale, 56.).into_any_element(),
                 };
                 let trend = c.trend.then(|| {
                     if r.epoch > 0 {
@@ -244,7 +249,7 @@ impl FoloApp {
                         .ready_run_data(&r.id)
                         .map(|d| d.metrics.epochs.iter().map(|e| e.val.map50_95).collect())
                         .unwrap_or_default();
-                    run_trend(&t, vals, r.epochs, r.status == RunStatus::Running)
+                    run_trend(&t, vals, r.epochs, !stale && r.status == RunStatus::Running)
                 });
                 let best = r.best.as_ref().map_or(text(ty::SM, t.text_tertiary).child("–"), |b| {
                     text(ty::SM, t.text_primary).med().tnum().child(f3(b.map50_95))
@@ -333,7 +338,7 @@ impl FoloApp {
                             .whitespace_nowrap(),
                     )
                 })
-                .child(div().w_fix(96.).child(status_dot(&t, r, &format!("row-{}", r.id))))
+                .child(div().w_fix(96.).child(status_dot(&t, r, &format!("row-{}", r.id), stale)))
                 .child(div().w_fix(120.).child(progress_cell))
                 .child(div().w_fix(96.).flex().justify_end().child(best))
                 .children(trend.map(|el| div().w_fix(TREND_W).child(el)))

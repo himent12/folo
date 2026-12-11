@@ -17,6 +17,8 @@ use crate::ui::*;
 
 impl FoloApp {
     pub(super) fn live_panel(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let stale = self.store.run_is_stale(r.status);
+        let eta = if stale { None } else { r.eta_s };
         let hero_h = hero_height(window);
         let (card_pad, card_pad_y) = (16., if hero_h < 120. { 12. } else { 16. });
         let t = theme(cx);
@@ -36,8 +38,12 @@ impl FoloApp {
         let ips_avg =
             (!recent_ips.is_empty()).then(|| recent_ips.iter().sum::<f32>() / recent_ips.len() as f32);
         let ips_latest = recent_ips.last().copied();
-        let elapsed = crate::screens::runs::duration_of(r, self.store.api.now())
-            .map(|d| format!("{} elapsed", time::duration(d)));
+        let elapsed = if stale {
+            Some("Awaiting update".to_owned())
+        } else {
+            crate::screens::runs::duration_of(r, self.store.api.now())
+                .map(|d| format!("{} elapsed", time::duration(d)))
+        };
         let (chart, legend_el, ips, map_now) = match data {
             Some((d, step, epoch)) => {
                 let (hover, view, total) = (self.chart_hover, cx.entity().downgrade(), r.epochs as f32);
@@ -70,11 +76,14 @@ impl FoloApp {
                     on_hover: Some(on_hover),
                     x_name: "epoch",
                     readout: false,
-                    future: Some((
-                        r.epoch as f32,
-                        r.eta_s
-                            .map_or(SharedString::default(), |s| format!("ETA {}", time::duration(s)).into()),
-                    )),
+                    future: (!stale).then(|| {
+                        (
+                            r.epoch as f32,
+                            eta.map_or(SharedString::default(), |s| {
+                                format!("ETA {}", time::duration(s)).into()
+                            }),
+                        )
+                    }),
                     best: best.as_ref().map(|b| (b.epoch as f32, b.map50_95)),
                     ..LineChart::new(
                         "ov-map",
@@ -82,7 +91,7 @@ impl FoloApp {
                             Series::new("mAP50-95", t.chart_series[0], d.map50_95.clone())
                                 .area()
                                 .width(2.)
-                                .live(true),
+                                .live(!stale),
                             Series::new("mAP50", t.chart_series[1], d.map50.clone())
                                 .width(1.5)
                                 .dashed()
@@ -163,13 +172,13 @@ impl FoloApp {
             ))
             .child(tile(
                 1,
-                "mAP50-95 · latest",
+                if stale { "mAP50-95 · last" } else { "mAP50-95 · latest" },
                 text(KPI_VALUE, t.text_primary).tnum().child(latest_score(map_now)).into_any_element(),
                 Some(best_line),
             ))
             .child(tile(
                 2,
-                "Throughput",
+                if stale { "Last throughput" } else { "Throughput" },
                 metric(&t, ips.map_or("–".into(), |v| format!("{v:.0}")), "img/s", KPI_VALUE, KPI_UNIT)
                     .into_any_element(),
                 ips_avg.map(|a| format!("avg {a:.0}")),
@@ -177,10 +186,10 @@ impl FoloApp {
             .child(tile(
                 3,
                 "Time left",
-                duration_metric(&t, r.eta_s, KPI_VALUE, KPI_UNIT).into_any_element(),
+                duration_metric(&t, eta, KPI_VALUE, KPI_UNIT).into_any_element(),
                 elapsed,
             ));
-        let footer = self.system_footer(cx);
+        let footer = if stale { None } else { self.system_footer(cx) };
         let section = chart_section(&t, self.map_title(r), "per epoch", legend_el, chart, hero_h < 120.);
         ov_panel(&t)
             .child(
@@ -196,7 +205,7 @@ impl FoloApp {
                             .ellipsis()
                             .child(r.name.clone()),
                     )
-                    .child(status_badge(&t, r, &r.id))
+                    .child(status_badge(&t, r, &r.id, stale))
                     .child(div().grow().overflow_hidden().child(self.run_subtitle(
                         &t,
                         r,
@@ -206,11 +215,13 @@ impl FoloApp {
                     )))
                     .child(open),
             )
-            .child(
-                div().h(px(3.)).bg(t.bg_active).child(
-                    div().h_full().w(folo_ui::relative(r.progress().clamp(0., 1.))).bg(t.accent_fill()),
-                ),
-            )
+            .child(div().h(px(3.)).bg(t.bg_active).child(
+                div().h_full().w(folo_ui::relative(r.progress().clamp(0., 1.))).bg(if stale {
+                    t.text_tertiary
+                } else {
+                    t.accent_fill()
+                }),
+            ))
             .map(|d| {
                 if block {
                     d.child(

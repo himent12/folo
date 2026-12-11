@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::api::*;
 use crate::arch::ModelArch;
 
+pub(crate) use images::world_frame_image;
 pub use images::{
     ImageCache, ImgKey, ImgKind, ImgSlot, LoadQueue, decode_upright, to_render_image, to_render_image_within,
 };
@@ -299,6 +300,12 @@ impl Store {
         written_by_server(&d.path, self.data_dir.as_deref())
     }
 
+    /// The last poll cannot confirm that an active run is still in the same state.
+    /// Completed and failed runs retain their final status when we go offline.
+    pub fn run_is_stale(&self, status: RunStatus) -> bool {
+        status.is_active() && self.health.error().is_some()
+    }
+
     pub fn unreachable(&self) -> bool {
         matches!(&self.health, Load::Failed(e) if e.code == "server_unreachable")
     }
@@ -346,9 +353,13 @@ mod tests {
         let down = ApiError::new("server_unreachable", "Could not reach folo serve at 127.0.0.1:7911");
         store.note_reachability(Some(&down));
         assert!(store.unreachable());
+        assert!(store.run_is_stale(RunStatus::Running));
+        assert!(store.run_is_stale(RunStatus::Queued));
+        assert!(!store.run_is_stale(RunStatus::Completed));
         store.note_reachability(None);
         assert!(store.health.needs_fetch() && !store.unreachable());
         store.health = api.health().into();
+        assert!(!store.run_is_stale(RunStatus::Running));
         store.note_reachability(None);
         store.note_reachability(Some(&ApiError::new("http_error", "folo serve answered HTTP 500")));
         assert!(store.health.ready().is_some());

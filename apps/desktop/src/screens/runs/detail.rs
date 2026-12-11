@@ -247,7 +247,12 @@ impl FoloApp {
             .w_full()
             .min_w_0()
             .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()))
-            .child(div().flex_none().child(status_badge(&t, &r, &format!("hdr-{}", r.id))))
+            .child(div().flex_none().child(status_badge(
+                &t,
+                &r,
+                &format!("hdr-{}", r.id),
+                self.store.run_is_stale(r.status),
+            )))
             .when_some(spot_badge, |d, (ic, label, tone)| {
                 d.child(div().flex_none().child(badge_icon(&t, ic, label, tone)))
             })
@@ -277,7 +282,7 @@ impl FoloApp {
         }
         if let Some(c) = r.cloud.clone() {
             body = body.child(self.cloud_run_panel(&r, &c, now, window, cx));
-        } else if r.status == RunStatus::Queued {
+        } else if r.status == RunStatus::Queued && !self.store.run_is_stale(r.status) {
             let runs = self.store.runs.ready().map_or(&[][..], Vec::as_slice);
             let ahead = crate::api::training_now(runs, &r.id).map(|a| (a.name.as_str(), a.eta_s));
             body = body.child(notice_panel(
@@ -393,7 +398,8 @@ impl FoloApp {
         let t = theme(cx);
         let (narrow, compact) = (window_w < 1000., short);
         let big = if narrow { ty::XL } else { KPI_VALUE };
-        let live = r.status == RunStatus::Running;
+        let stale = self.store.run_is_stale(r.status);
+        let live = !stale && r.status == RunStatus::Running;
         let unstarted = r.status == RunStatus::Queued && r.epoch == 0;
         let delta = match (last, prev) {
             (Some(l), Some(p)) if live => {
@@ -413,7 +419,9 @@ impl FoloApp {
         let ips_avg = (!ips.is_empty()).then(|| ips.iter().sum::<f32>() / ips.len() as f32);
         let pts: Vec<(f32, f32)> = ips.iter().enumerate().map(|(i, v)| (i as f32, *v)).collect();
         let smooth: Vec<f32> = crate::charts::ema(&pts, 0.85).into_iter().map(|p| p.1).collect();
-        let (time_label, time_secs, time_detail) = if live || r.status == RunStatus::Queued {
+        let (time_label, time_secs, time_detail) = if stale {
+            ("Time left", None, "Awaiting update".to_owned())
+        } else if live || r.status == RunStatus::Queued {
             (
                 "Time left",
                 r.eta_s,
@@ -474,7 +482,16 @@ impl FoloApp {
                     false,
                 ))),
             vstack(6.)
-                .child(kpi_label(&t, if live || unstarted { "Throughput" } else { "Final throughput" }))
+                .child(kpi_label(
+                    &t,
+                    if stale {
+                        "Last throughput"
+                    } else if live || unstarted {
+                        "Throughput"
+                    } else {
+                        "Final throughput"
+                    },
+                ))
                 .child(
                     div()
                         .flex()

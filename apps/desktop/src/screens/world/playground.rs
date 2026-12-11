@@ -492,8 +492,8 @@ impl FoloApp {
 
         vstack(space::S_4)
             .child(controls_panel)
-            .child(kpi_strip)
             .child(stage_panel)
+            .child(kpi_strip)
             .children(rollout_panel)
             .into_any_element()
     }

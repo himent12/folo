@@ -24,6 +24,17 @@ use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, ty};
 use crate::ui::*;
 
+// Keep the interval beside its estimate. It applies to mAP, not the weighted score.
+const MAP_W: f32 = 92.;
+
+fn measured_map(entry: &BenchEntry) -> Option<(f32, Option<[f32; 2]>)> {
+    if entry.status != BenchEntryStatus::Done {
+        return None;
+    }
+    let map = entry.map50_95?;
+    Some((map, entry.ci95))
+}
+
 #[derive(Clone, Copy)]
 struct BoardCols {
     rank_w: f32,
@@ -38,7 +49,10 @@ struct BoardCols {
 
 impl BoardCols {
     fn for_width(content_width: f32, confirming: bool) -> Self {
-        let (compact, actions_w) = (content_width < 870., if confirming { 132. } else { 68. });
+        let (compact, actions_w) = (
+            content_width < 870. + MAP_W + if confirming { 76. } else { 12. },
+            if confirming { 132. } else { 68. },
+        );
         let (rank_w, entry_min_w, score_w, axis_w, gap, pad_x) = if compact {
             (20., if confirming { 112. } else { 176. }, 52., [48., 48., 46., 44., 44.], 6., 12.)
         } else {
@@ -276,10 +290,14 @@ impl FoloApp {
                     sort_col(axis_key(*a), if bc.compact { axis_compact(*a) } else { axis_short(*a) }, cw)
                 })
                 .collect();
+            let map_head =
+                vstack(0.).items_end().child(th(&t, "mAP50–95")).child(sm(t.text_tertiary, "95% interval"));
             let head = table_head(&t, bc.gap, bc.pad_x)
+                .h(px(42.))
                 .child(num_cell(bc.rank_w, th(&t, "#")))
                 .child(th(&t, "Entry").flex_1().min_w(px(bc.entry_min_w)))
                 .child(score_th)
+                .child(num_cell(MAP_W, map_head))
                 .children(axis_ths)
                 .child(w_fix(bc.actions_w));
             (panel_header(&t, "Leaderboard").child(run_controls), head)
@@ -354,7 +372,9 @@ impl FoloApp {
                             .px(px(16.))
                             .py(px(10.))
                             .justify_between()
-                            .child(sm(t.text_tertiary, "Axes on the score's 0–100 scale. Partial entries ran a part of the benchmark or missed an axis; they rank after complete ones.").flex_1().min_w(px(220.)).whitespace_normal())
+                            .child(vstack(4.).flex_1().min_w(px(220.))
+                                .child(sm(t.text_secondary, "Score axes (0–100) · Accuracy · Robustness · Self-labeling · Calibration · Localization").whitespace_normal())
+                                .child(sm(t.text_tertiary, "Intervals describe mAP on unchanged images. Overlap can make close results hard to distinguish. Partial entries rank after complete ones.").whitespace_normal()))
                             .children(footer_actions),
                     )
                     .into_any_element()
@@ -385,9 +405,9 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *t;
-        let fixed_w = bc.rank_w + bc.score_w + bc.axis_w.iter().sum::<f32>() + bc.actions_w;
+        let fixed_w = bc.rank_w + bc.score_w + MAP_W + bc.axis_w.iter().sum::<f32>() + bc.actions_w;
         let name_w =
-            (self.content_width(w) - fixed_w - 8. * bc.gap - 2. * bc.pad_x - 10.).clamp(bc.entry_min_w, 640.);
+            (self.content_width(w) - fixed_w - 9. * bc.gap - 2. * bc.pad_x - 10.).clamp(bc.entry_min_w, 640.);
         let key = format!("bench-entry-{}", e.id);
         let (done, failed) = (e.status == BenchEntryStatus::Done, e.status == BenchEntryStatus::Failed);
         let (stale, busy, confirming) = (
@@ -522,6 +542,22 @@ impl FoloApp {
             hstack(4.).children(pin_btn).children(err_btn).child(del_btn).into_any_element()
         };
         let faded = !done || stale;
+        let map_cell = match measured_map(e) {
+            Some((map, ci)) => num_cell(
+                MAP_W,
+                vstack(2.)
+                    .items_end()
+                    .child(sm_tnum(if stale { t.text_tertiary } else { t.text_primary }, fmt_score(map)))
+                    .child(sm_tnum(
+                        t.text_tertiary,
+                        ci.map_or_else(
+                            || "—".into(),
+                            |[lo, hi]| format!("{}–{}", fmt_score(lo), fmt_score(hi)),
+                        ),
+                    )),
+            ),
+            None => tnum_cell(MAP_W, t.text_tertiary, "–"),
+        };
         let clickable = done || (failed && has_err_detail && !confirming && !busy);
         let row = hstack(bc.gap)
             .id(SharedString::from(key.clone()))
@@ -532,6 +568,7 @@ impl FoloApp {
             .child(tnum_cell(bc.rank_w, t.text_tertiary, rank.map_or_else(|| "–".into(), |r| r.to_string())))
             .child(vstack(2.).flex_1().min_w(px(bc.entry_min_w)).child(name_line).child(detail))
             .child(num_cell(bc.score_w, score))
+            .child(map_cell)
             .children(BenchAxis::ALL.iter().zip(bc.axis_w).map(|(a, cw)| {
                 let v = axis_val(e, *a);
                 let main = sm_tnum(
@@ -624,6 +661,18 @@ mod tests {
             error: (status == BenchEntryStatus::Failed).then(|| "worker OOM".into()),
             ..base
         }
+    }
+
+    #[test]
+    fn map_and_interval_are_independent_of_the_weighted_score_and_require_a_finished_entry() {
+        let mut e = dummy_entry("e", BenchEntryStatus::Done, Some(67.1), None, None);
+        e.map50_95 = Some(0.64);
+        e.ci95 = Some([0.61, 0.67]);
+        assert_eq!(measured_map(&e), Some((0.64, Some([0.61, 0.67]))));
+        e.ci95 = None;
+        assert_eq!(measured_map(&e), Some((0.64, None)));
+        e.status = BenchEntryStatus::Running;
+        assert_eq!(measured_map(&e), None);
     }
 
     #[test]

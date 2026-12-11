@@ -226,7 +226,12 @@ impl FoloApp {
             .into_any_element()
     }
 
-    pub(super) fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn stage(
+        &mut self,
+        comparison: Option<&super::compare::CompareSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = theme(cx);
         let no_models = self.store.models.ready().is_some_and(|m| m.is_empty());
         if self.play_image.is_none() {
@@ -268,8 +273,8 @@ impl FoloApp {
                 .child(batch_strip)
                 .into_any_element();
         }
-        if self.play_compare.enabled && !no_models {
-            return self.compare_stage(window, cx);
+        if let Some(summary) = comparison {
+            return self.compare_stage(summary, window, cx);
         }
 
         let active = self.play_active(window, cx);

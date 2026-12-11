@@ -49,11 +49,18 @@ impl FoloApp {
                     .child(heads)
                     .children(runs.into_iter().map(|r| {
                         let created_at = time::parse(&r.created);
+                        let stale = self.store.run_is_stale(r.status);
                         let progress_el = w_fix(PROG_W).map(|d| {
                             if r.status == crate::api::RunStatus::Queued {
-                                d.child(sm(t.text_tertiary, waiting_text(&r)).nw())
+                                d.child(
+                                    sm(
+                                        t.text_tertiary,
+                                        if stale { "Queued".into() } else { waiting_text(&r) },
+                                    )
+                                    .nw(),
+                                )
                             } else {
-                                d.child(run_progress_cell(&t, &r, true, 56.))
+                                d.child(run_progress_cell(&t, &r, stale, 56.))
                             }
                         });
                         let best = r_cell(
@@ -102,7 +109,7 @@ impl FoloApp {
                                     std::slice::from_ref(&ds_name),
                                 )))
                             })
-                            .child(w_fix(STATUS_W).child(status_dot(&t, &r, &format!("ov-{}", r.id))))
+                            .child(w_fix(STATUS_W).child(status_dot(&t, &r, &format!("ov-{}", r.id), stale)))
                             .child(progress_el)
                             .child(div().flex_1())
                             .child(best)

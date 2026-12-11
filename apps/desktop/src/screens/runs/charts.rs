@@ -45,8 +45,9 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        let live = r.status == RunStatus::Running;
-        let end = run_end(r.status);
+        let stale = self.store.run_is_stale(r.status);
+        let live = !stale && r.status == RunStatus::Running;
+        let end = run_end(r.status, stale);
         let trail = end.trailing();
         let (cursor, hover_on) = (self.chart_hover, self.chart_hover_on);
         let hover_of = move |id: &str| cursor_on(cursor, hover_on, id);

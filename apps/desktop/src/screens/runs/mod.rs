@@ -171,7 +171,10 @@ pub(super) fn linear_top(hi: f32, ticks: usize) -> f32 {
     if !step.is_finite() || step <= 0. { top } else { (top / step).ceil() * step }
 }
 
-pub(super) fn run_end(status: RunStatus) -> End {
+pub(super) fn run_end(status: RunStatus, stale: bool) -> End {
+    if stale {
+        return End::None;
+    }
     match status {
         RunStatus::Running | RunStatus::Stopping => End::Live,
         RunStatus::Completed => End::Done,

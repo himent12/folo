@@ -660,25 +660,27 @@ pub fn status_label(r: &Run) -> &'static str {
     r.cloud_pending().map_or(r.status.label(), |c| c.phase.label())
 }
 
-pub fn status_dot(t: &Theme, r: &Run, id: &str) -> Div {
+pub fn status_dot(t: &Theme, r: &Run, id: &str, stale: bool) -> Div {
+    if stale {
+        return text(ty::SM, t.text_secondary).whitespace_nowrap().child("Last known");
+    }
     status_cell(t, StatusKind::of_run(r.status), status_label(r), format!("sd-{id}"))
 }
 
-pub fn status_badge(t: &Theme, r: &Run, id: &str) -> Div {
+pub fn status_badge(t: &Theme, r: &Run, id: &str, stale: bool) -> Div {
+    if stale {
+        return badge(t, format!("Last known · {}", status_label(r)), Tone::Warning);
+    }
     status_badge_of(t, StatusKind::of_run(r.status), status_label(r), format!("badge-{id}"))
 }
 
-pub fn run_progress_cell(t: &Theme, r: &Run, rail: bool, num_w: f32) -> Div {
-    let bar = if rail {
-        div().flex_1().min_w_0().child(progress(
-            t,
-            r.progress(),
-            if r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary },
-            3.,
-        ))
-    } else {
-        div().flex_1()
-    };
+pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div {
+    let bar = div().flex_1().min_w_0().child(progress(
+        t,
+        r.progress(),
+        if !stale && r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary },
+        3.,
+    ));
     div().row().gap(px(8.)).child(bar).child(
         text(ty::SM, t.text_secondary)
             .tnum()

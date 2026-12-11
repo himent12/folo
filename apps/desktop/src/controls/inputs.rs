@@ -101,6 +101,7 @@ impl FoloApp {
     pub fn scrollbar(&self, handle: folo_ui::ScrollHandle, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let paint = handle.clone();
+        let persistent = handle.ptr_eq(&self.dialog_scroll);
         let hot = self.scroll_drag.as_ref().is_some_and(|(h, _, _)| h.ptr_eq(&handle));
         div()
             .absolute()
@@ -128,7 +129,10 @@ impl FoloApp {
                     cx.notify();
                 }),
             )
-            .child(canvas(|_, _, _| (), move |_, _, w, cx| paint_thumb(&t, &paint, hot, w, cx)).size_full())
+            .child(
+                canvas(|_, _, _| (), move |_, _, w, cx| paint_thumb(&t, &paint, hot, persistent, w, cx))
+                    .size_full(),
+            )
             .into_any_element()
     }
 

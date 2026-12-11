@@ -170,7 +170,12 @@ impl FoloApp {
             .into_any_element()
     }
 
-    pub(super) fn play_side(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn play_side(
+        &mut self,
+        comparison: Option<&super::compare::CompareSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = theme(cx);
         let models = self.store.models.ready().cloned().unwrap_or_default();
         let model = self.play_shown_model().cloned();
@@ -223,7 +228,7 @@ impl FoloApp {
                 )
         };
         let no_models = models.is_empty() && self.store.models.ready().is_some();
-        let compare_on = self.play_compare.enabled && !no_models;
+        let compare_on = comparison.is_some();
         let model_b_block = compare_on.then(|| self.play_model_b_controls(&t, &models, window, cx));
         let e2e_b = self.play_shown_model_b().is_some_and(|m| self.model_e2e(m));
         let e2e_controls = if compare_on { e2e && e2e_b } else { e2e };
@@ -306,8 +311,8 @@ impl FoloApp {
                 window,
                 cx,
             )
-        } else if compare_on {
-            self.play_compare_results(&t, window, cx)
+        } else if let Some(summary) = comparison {
+            self.play_compare_results(&t, summary, window, cx)
         } else {
             match &self.play_pred {
                 Load::Ready(p) => {

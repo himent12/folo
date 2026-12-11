@@ -220,10 +220,12 @@ impl FoloApp {
             "Run a model on any image or folder batch. Drop files or a folder anywhere in the window."
         };
         let header = page_header(&t, "Playground", subtitle, actions);
-        let stage = self.stage(window, cx);
+        // The fitted canvas and side rail must use the same filtered, current results.
+        let summary = self.play_compare_on().then(|| self.play_comparison());
+        let stage = self.stage(summary.as_ref(), window, cx);
         self.probe_local_gpu(cx);
-        let side =
-            (!self.store.models.ready().is_some_and(|m| m.is_empty())).then(|| self.play_side(window, cx));
+        let side = (!self.store.models.ready().is_some_and(|m| m.is_empty()))
+            .then(|| self.play_side(summary.as_ref(), window, cx));
         col(16.)
             .size_full()
             .px(px(self.gutter()))

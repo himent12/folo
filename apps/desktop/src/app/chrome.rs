@@ -34,8 +34,9 @@ fn titlebar_row() -> folo_ui::Div {
     div().h(px(TITLEBAR)).flex_none().flex().items_center().border_b_1()
 }
 
-fn live_tip(r: &Run) -> String {
-    format!("{} · epoch {} / {}", r.name, r.epoch, r.epochs)
+fn live_tip(r: &Run, stale: bool) -> String {
+    let prefix = if stale { "Last known · " } else { "" };
+    format!("{prefix}{} · epoch {} / {}", r.name, r.epoch, r.epochs)
 }
 fn live_pct(r: &Run) -> String {
     format!("{:.0}%", r.progress() * 100.0)
@@ -48,7 +49,11 @@ impl FoloApp {
         let compact = self.sidebar_compact(window);
         let section = self.route.section();
         let live = self.store.live_run().cloned();
-        let counts = self.store.runs.ready().map_or(RunsBadge::default(), |r| RunsBadge::of(r));
+        let counts = if self.store.health.error().is_some() {
+            RunsBadge::default()
+        } else {
+            self.store.runs.ready().map_or(RunsBadge::default(), |r| RunsBadge::of(r))
+        };
         let nav = [
             (Section::Overview, "Overview", "icons/layout-dashboard.svg", Route::Overview, "Ctrl 1"),
             (Section::Datasets, "Datasets", "icons/images.svg", Route::Datasets, "Ctrl 2"),
@@ -280,6 +285,8 @@ impl FoloApp {
 
     fn live_mini(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (t, id) = (theme(cx), r.id.clone());
+        let stale = self.store.run_is_stale(r.status);
+        let ink = if stale { t.text_tertiary } else { t.accent_fill() };
         let el = div()
             .id("live-mini")
             .relative()
@@ -299,7 +306,7 @@ impl FoloApp {
             .cursor_pointer()
             .hover(|s| s.bg(t.bg_hover))
             .active(|s| s.bg(t.bg_active))
-            .tooltip(crate::controls::tip(live_tip(r), None));
+            .tooltip(crate::controls::tip(live_tip(r, stale), None));
         self.bind_activate(
             el,
             "live-mini",
@@ -313,8 +320,13 @@ impl FoloApp {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(status_mark(StatusKind::Running, t.accent_fill(), "nav-live"))
-                .child(text(ty::SM, t.accent_text).font_weight(FontWeight::MEDIUM).flex_1().child("Training"))
+                .when(!stale, |d| d.child(status_mark(StatusKind::Running, ink, "nav-live")))
+                .child(
+                    text(ty::SM, if stale { t.text_secondary } else { t.accent_text })
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_1()
+                        .child(if stale { "Last known" } else { "Training" }),
+                )
                 .child(text(ty::SM, t.text_secondary).tnum().child(live_pct(r))),
         )
         .child(
@@ -324,12 +336,14 @@ impl FoloApp {
                 .ellipsis()
                 .child(r.name.clone()),
         )
-        .child(progress(&t, r.progress(), t.accent_fill(), 4.))
+        .child(progress(&t, r.progress(), ink, 4.))
         .into_any_element()
     }
 
     fn live_rail(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (t, id) = (theme(cx), r.id.clone());
+        let stale = self.store.run_is_stale(r.status);
+        let ink = if stale { t.text_tertiary } else { t.accent_fill() };
         let el = div()
             .id("live-rail")
             .mx(px(10.))
@@ -347,9 +361,9 @@ impl FoloApp {
             .cursor_pointer()
             .hover(|s| s.border_color(t.line_default))
             .active(|s| s.bg(t.bg_active))
-            .tooltip(crate::controls::tip(live_tip(r), None))
+            .tooltip(crate::controls::tip(live_tip(r, stale), None))
             .child(text(ty::SM, t.text_secondary).tnum().child(live_pct(r)))
-            .child(div().w(px(24.)).child(progress(&t, r.progress(), t.accent_fill(), 2.)));
+            .child(div().w(px(24.)).child(progress(&t, r.progress(), ink, 2.)));
         self.bind(
             el,
             "live-rail",

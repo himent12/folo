@@ -309,12 +309,32 @@ pub fn to_render_image(data: ImageData) -> Option<Arc<RenderImage>> {
     to_render_image_within(data, None)
 }
 
+fn decode_image(data: ImageData) -> Option<image::RgbaImage> {
+    match data {
+        ImageData::Rgba { width, height, pixels } => image::RgbaImage::from_raw(width, height, pixels),
+        ImageData::Encoded(bytes) => decode_upright(&bytes),
+    }
+}
+
+/// Give low-resolution world pixels crisp edges through the renderer's linear sampler.
+/// Integer expansion is limited to a 256 px texture and never alters the session data.
+pub(crate) fn world_frame_image(data: ImageData) -> Option<Arc<RenderImage>> {
+    let img = decode_image(data)?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scale = (256 / w.max(h)).min(8);
+    render_rgba(if scale > 1 {
+        image::imageops::resize(&img, w * scale, h * scale, image::imageops::FilterType::Nearest)
+    } else {
+        img
+    })
+}
+
 /// [`to_render_image`], downscaled proportionally so the long side is at most `max_side`.
 pub fn to_render_image_within(data: ImageData, max_side: Option<u32>) -> Option<Arc<RenderImage>> {
-    let mut img = match data {
-        ImageData::Rgba { width, height, pixels } => image::RgbaImage::from_raw(width, height, pixels)?,
-        ImageData::Encoded(bytes) => decode_upright(&bytes)?,
-    };
+    let mut img = decode_image(data)?;
     if let Some(m) = max_side {
         let (w, h) = img.dimensions();
         let long = w.max(h);
@@ -323,6 +343,10 @@ pub fn to_render_image_within(data: ImageData, max_side: Option<u32>) -> Option<
             img = image::imageops::thumbnail(&img, side(w), side(h));
         }
     }
+    render_rgba(img)
+}
+
+fn render_rgba(img: image::RgbaImage) -> Option<Arc<RenderImage>> {
     let (w, h) = img.dimensions();
     let mut px = img.into_raw();
     for p in px.as_chunks_mut::<4>().0 {
@@ -517,6 +541,24 @@ mod tests {
         put(&mut c, t.clone(), None);
         assert_eq!(c.retry_delay(&t).unwrap().0.as_secs(), 2);
         assert!(matches!(c.get(&f), Some(ImgSlot::Ready(_))));
+    }
+
+    #[test]
+    fn tiny_world_frames_keep_pixel_boundaries_and_aspect_ratio() {
+        let img = world_frame_image(ImageData::Rgba {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        })
+        .unwrap();
+        let size = img.size(0);
+        assert_eq!((size.width.0, size.height.0), (16, 8));
+        let pixels = img.as_bytes(0).unwrap();
+        assert_eq!(&pixels[28..36], &[0, 0, 255, 255, 255, 0, 0, 255]);
+        let large =
+            world_frame_image(ImageData::Rgba { width: 384, height: 192, pixels: vec![0; 384 * 192 * 4] })
+                .unwrap();
+        assert_eq!(large.size(0).width.0, 384);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use folo_ui::{BackgroundExecutor, Context, RenderImage};
 
 use crate::api::*;
 use crate::app::{FoloApp, Route};
-use crate::store::{Load, to_render_image};
+use crate::store::{Load, world_frame_image};
 use crate::ui::Tone;
 
 use super::state::{WorldBranchPreview, WorldRolloutView, WorldTab, is_world_vae};
@@ -127,7 +127,7 @@ fn decode_session_frame(
             ApiError::new("bad_response", "World session response did not include a frame URL")
         })?;
     let data = api.world_session_frame(session_id, &key)?;
-    to_render_image(data)
+    world_frame_image(data)
         .ok_or_else(|| ApiError::new("bad_response", "Could not decode world session frame image"))
 }
 

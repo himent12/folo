@@ -31,18 +31,19 @@ impl ThumbGeo {
     }
 }
 
-/// Paint the overlay scroll thumb while dragged, hovered, or recently scrolled.
+/// Paint the overlay scroll thumb. Overflowing dialogs keep a quieter thumb at rest.
 pub fn paint_thumb(
     t: &Theme,
     handle: &ScrollHandle,
     hot: bool,
+    persistent: bool,
     window: &mut folo_ui::Window,
     cx: &folo_ui::App,
 ) {
     let Some(g) = ThumbGeo::of(handle) else { return };
     let scrolled = recently_scrolled(handle, cx.background_executor().now());
     let over = handle.bounds().contains(&window.mouse_position());
-    if !(hot || over || scrolled) {
+    if !(persistent || hot || over || scrolled) {
         return;
     }
     let bounds = Bounds::new(point(g.right - px(6.), g.y + px(2.)), size(px(4.), g.thumb - px(4.)));
@@ -52,7 +53,14 @@ pub fn paint_thumb(
     if scrolled && !hot && !over {
         window.request_animation_frame();
     }
-    let color = crate::theme::alpha(t.text_tertiary, if hot { 1.0 } else { 0.8 });
+    let opacity = if hot {
+        1.0
+    } else if over || scrolled {
+        0.8
+    } else {
+        0.55
+    };
+    let color = crate::theme::alpha(t.text_tertiary, opacity);
     window.paint_quad(fill(bounds, color).corner_radii(px(2.)));
 }
 
@@ -145,11 +153,12 @@ mod tests {
     struct View {
         scroll: ScrollHandle,
         clip: f32,
+        persistent: bool,
     }
 
     impl Render for View {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let (t, paint) = (crate::theme::theme(cx), self.scroll.clone());
+            let (t, paint, persistent) = (crate::theme::theme(cx), self.scroll.clone(), self.persistent);
             div().size_full().bg(t.bg_app).child(
                 div().w_full().h(px(self.clip)).overflow_hidden().child(
                     div()
@@ -169,7 +178,7 @@ mod tests {
                         .child(
                             folo_ui::canvas(
                                 |_, _, _| (),
-                                move |_, _, w, cx| paint_thumb(&t, &paint, false, w, cx),
+                                move |_, _, w, cx| paint_thumb(&t, &paint, false, persistent, w, cx),
                             )
                             .absolute()
                             .size_full(),
@@ -193,11 +202,23 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_dialog_keeps_a_thumb_without_an_animation_loop() {
+        let (mut app, window, _) = super::super::open_headless(1.0, false, |_| View {
+            scroll: ScrollHandle::new(),
+            clip: 120.,
+            persistent: true,
+        });
+        step_frames(&mut app, window, 20);
+        assert!(thumb_shown(app.frame(window)));
+        assert!(!app.wants_frame(window));
+    }
+
+    #[test]
     fn thumb_hides_on_clock_and_idles_when_clipped() {
         let scroll = ScrollHandle::new();
         let h = scroll.clone();
         let (mut app, window, _) =
-            super::super::open_headless(1.0, false, |_| View { scroll: h, clip: 120. });
+            super::super::open_headless(1.0, false, |_| View { scroll: h, clip: 120., persistent: false });
         assert!(!thumb_shown(app.frame(window)));
         scroll.set_offset(point(px(0.), px(-120.)));
         app.update(|cx| cx.update_window(window, |_, w, _| w.refresh())).unwrap();
@@ -210,7 +231,7 @@ mod tests {
         let scroll2 = ScrollHandle::new();
         let h2 = scroll2.clone();
         let (mut app2, w2, view) =
-            super::super::open_headless(1.0, false, |_| View { scroll: h2, clip: 20. });
+            super::super::open_headless(1.0, false, |_| View { scroll: h2, clip: 20., persistent: false });
         app2.frame(w2);
         scroll2.set_offset(point(px(0.), px(-120.)));
         app2.update(|cx| cx.update_window(w2, |_, w, _| w.refresh())).unwrap();

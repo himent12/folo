@@ -19,6 +19,9 @@ impl FoloApp {
         let n_live =
             self.store.runs.ready().map(|r| r.iter().filter(|r| r.status == RunStatus::Running).count());
         let subtitle = match (n_ds, n_models, n_live) {
+            (Some(d), Some(m), _) if self.store.health.error().is_some() => {
+                format!("Last known · {} · {}", plural(d, "dataset"), plural(m, "model"))
+            }
             (Some(0), Some(0), Some(0)) if self.store.runs.ready().is_some_and(Vec::is_empty) => {
                 "Your workspace is ready for its first dataset.".into()
             }

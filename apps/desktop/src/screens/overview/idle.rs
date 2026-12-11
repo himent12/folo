@@ -130,11 +130,15 @@ impl FoloApp {
                 .child(sm(t.text_secondary, what))
                 .into_any_element();
         };
+        if self.store.health.error().is_some() {
+            return sm(t.text_tertiary, "Hardware readings unavailable while disconnected")
+                .into_any_element();
+        }
         let cell_base = || hstack(10.).grow().px(px(16.));
         let cell = |label: SharedString, value: String, frac: f32, color: Hsla| {
             cell_base()
-                .child(sm(t.text_secondary, label).flex_none().nw())
-                .child(div().flex_1().min_w(px(80.)).child(progress(&t, frac, color, 4.)))
+                .child(sm(t.text_secondary, label).min_w_0().ellipsis())
+                .child(div().flex_1().min_w(px(36.)).child(progress(&t, frac, color, 4.)))
                 .child(sm_tnum(t.text_primary, value).flex_none().nw())
         };
         let mut row = hstack(0.).h(px(48.));
@@ -148,8 +152,8 @@ impl FoloApp {
                         if u > 0.95 { t.warning_solid } else { t.text_tertiary },
                     ),
                     None => cell_base()
-                        .child(sm(t.text_secondary, gpu_label(g)).flex_none().nw())
-                        .child(sm(t.text_tertiary, "load unknown").min_w_0().ellipsis()),
+                        .child(sm(t.text_secondary, gpu_label(g)).min_w_0().ellipsis().flex_1())
+                        .child(sm(t.text_tertiary, "Load —").flex_none().nw()),
                 })
                 .child(vline(&t));
         }
