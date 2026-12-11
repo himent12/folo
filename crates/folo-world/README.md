@@ -61,8 +61,9 @@ cargo bench -p folo-world --bench batched_rollout
 cargo bench -p folo-world --bench dit_rollout
 cargo bench -p folo-world --bench planner
 cargo bench -p folo-world --bench eval_batched
-cargo run --release -p folo-world --example world-arena
 ```
+
+The runnable `world-arena` and `world-game-player` binaries live in [`himent12/folo-examples`](https://github.com/himent12/folo-examples) (`cargo run --release --bin world-arena`).
 
 `tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/planner/`, `tests/eval_batched.rs`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
@@ -72,4 +73,4 @@ cargo run --release -p folo-world --example world-arena
 - [WORLD.md](../../docs/WORLD.md): architecture, mathematics, training recipe, and measured GPU FPS.
 - [ARCHITECTURE.md](../../docs/ARCHITECTURE.md): crate dependency map and change table.
 - [FORMAT.md](../../docs/FORMAT.md): `.folo` `folo.task = "world"` container layout.
-- [examples/world-arena/README.md](../../examples/world-arena/README.md): end-to-end runnable walkthrough.
+- [examples/world-arena/README.md](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md): end-to-end runnable walkthrough.

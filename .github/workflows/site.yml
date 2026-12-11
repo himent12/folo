@@ -1,5 +1,5 @@
 name: site
-# The docs site (site/README.md), generated from docs/, README.md and examples/*/README.md: `npm run check`
+# The docs site (site/README.md), generated from docs/ and README.md: `npm run check`
 # type-checks it and fails on a broken link, anchor or image; `npm run build` builds it (the same checks again).
 # It runs for every pull request, whatever it touches: the Markdown links to files all over the repository, and a
 # link to a file that was deleted or renamed is a broken link. It also checks that the charts in docs/img/charts

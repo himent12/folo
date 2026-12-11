@@ -414,7 +414,7 @@ latent-only (`decode_frames = false`) terminal-aligned probes over `BatchedRollo
 while preserving exact per-episode Philox noise parity with `eval_batch_size = 1`.
 
 For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `folo_bench::world::WorldEntry`
-(as shown in [examples/world-arena/main.rs](../examples/world-arena/main.rs) and
+(as shown in [examples/world-arena/main.rs](https://github.com/himent12/folo-examples/blob/main/world-arena/main.rs) and
 `crates/folo-world/tests/convergence.rs`).
 
 ## Benchmarks (RTX 4080 SUPER)
@@ -665,6 +665,6 @@ probes; 3-run medians), comparing the pre-#977 branch of PR #976 against post-fu
 ## Further reading
 
 - [crates/folo-world/README.md](../crates/folo-world/README.md): file-by-file module map.
-- [examples/world-arena/README.md](../examples/world-arena/README.md): runnable synth → train → rollout → eval walkthrough.
+- [examples/world-arena/README.md](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md): runnable synth → train → rollout → eval walkthrough.
 - [FORMAT.md](FORMAT.md): `.folo` `TaskKind::World` container spec.
 - [ARCHITECTURE.md](ARCHITECTURE.md): crate graph and dependency rules.

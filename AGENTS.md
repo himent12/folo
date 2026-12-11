@@ -147,8 +147,8 @@ web/                 FOLO Studio (TypeScript + Vite on fw, our own UI framework 
 apps/desktop/        FOLO Desktop (Rust, its own cargo workspace: the app and ui/ = folo-ui, its UI framework;
                      talks to folo-server over docs/API.md)
 design/              the design system both apps share: tokens.json, fonts, the logo
-examples/            shapes (the convergence test), coco (COCO pretraining), bench_external.py (an external
-                     benchmark entry, docs/BENCH.md)
+examples/            pointer README to https://github.com/himent12/folo-examples (worked apps, PoE2 60+ Hz Co-Pilot,
+                     dashcam, arena, shapes, COCO, Colab)
 bench/               Python harnesses outside cargo; bench/README.md says what each folder holds:
 bench/baselines/     incumbent (Ultralytics) benchmark scripts + raw results; numbers and FOLO targets in docs/BENCHMARKS.md
 bench/finetune/      fine-tuning accuracy: folo-n vs yolo26n and folo-s vs yolo26s on small public datasets, one
@@ -156,7 +156,7 @@ bench/finetune/      fine-tuning accuracy: folo-n vs yolo26n and folo-s vs yolo2
 bench/...            fusion/, learn/, parity/, refine/, trainer/
 tools/               CI and development helpers; tools/charts draws the charts of the README and docs
 scripts/             build-wasm.sh / build-wasm.ps1 (the browser module), install.sh / install.ps1 (the release installers)
-site/                the docs website, generated from docs/, README.md and the examples
+site/                the docs website, generated from docs/ and README.md
 .github/             the CI workflows (docs/CI.md), the issue and pull request templates
 docs/                README (the index), QUICKSTART, ARCHITECTURE, CORE, VISION, SERVER, MODEL (detector spec), API (HTTP
                      contract), CLI, MCP, FORMAT (.folo), ROADMAP, BENCHMARKS, WASM, CLOUD (training on rented or

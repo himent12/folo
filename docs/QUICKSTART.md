@@ -138,8 +138,8 @@ Things to know:
   records). Each `epoch` record carries the validation metrics, and the run ends with a `done` record that names the
   weights.
 
-Two complete recipes with their results: [examples/shapes](../examples/shapes/README.md) (the convergence gate, CPU
-vs GPU) and [examples/coco](../examples/coco/README.md) (folo-n and folo-s pretrained from scratch on COCO 2017). The
+Two complete recipes with their results: [examples/shapes](https://github.com/himent12/folo-examples/blob/main/shapes/README.md) (the convergence gate, CPU
+vs GPU) and [examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) (folo-n and folo-s pretrained from scratch on COCO 2017). The
 convergence gate is FOLO's convergence test: a synthetic shapes dataset that a correct trainer must learn to a fixed
 mAP bar.
 
@@ -157,7 +157,7 @@ are re-initialised, and everything else is kept. As a check: fine-tuning the sha
 
 ### Fine-tune from pretrained weights
 
-`folo-n-coco-v6` is `folo-n` trained on COCO alone ([examples/coco](../examples/coco/README.md)): val2017 AP 0.383
+`folo-n-coco-v6` is `folo-n` trained on COCO alone ([examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md)): val2017 AP 0.383
 (0.392 with opt-in `SEBF + DFL-CGR-DIoU`) after 208 cumulative epochs with BCKD + GT-verified DFL distillation
 (`folo-n-coco` through `folo-n-coco-v5` are the earlier checkpoints). `folo2-s-plus-coco` is `folo2-s` plus (`8.11 M`
 fused params), trained from scratch on COCO for 140 epochs: val2017 AP 0.430 (0.438 with `SEBF + DFL-CGR-DIoU`), and
@@ -172,7 +172,7 @@ folo train --data my-data --weights folo2-s-plus-coco --epochs 20     # takes th
 
 For a smaller nano model, substitute `folo-n-coco-v6`. Note that on the earlier fine-tuning suite, no single nano
 checkpoint won every small dataset (for instance, on brain-tumor MRI `folo-n-coco-v2` occasionally edged out newer
-distilled checkpoints; see [examples/coco](../examples/coco/README.md#publish-v5) and [BENCHMARKS.md](BENCHMARKS.md#fine-tuning-on-small-datasets)). If a nano fine-tune falls short, you can also compare `folo-n-coco-v2`:
+distilled checkpoints; see [examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md#publish-v5) and [BENCHMARKS.md](BENCHMARKS.md#fine-tuning-on-small-datasets)). If a nano fine-tune falls short, you can also compare `folo-n-coco-v2`:
 
 ```sh
 folo weights pull folo-n-coco-v2

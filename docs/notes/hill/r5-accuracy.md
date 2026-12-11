@@ -226,5 +226,5 @@ The target (0.364) is met, and the gain shows in every AP column.
 **Published (2026-11-18).** The owner approved publishing: this file is `folo-n-coco-v5` (release `weights-v6`,
 byte for byte), with its fused f16 export `folo-n-coco-v5-f16`. At the publication the f32 file read the table's
 numbers again to every digit (AP 0.370076, the same 814,520 detections), the f16 file 0.370103 with `--half`, and
-the f32 file 0.3730 with the box fusion flags ([examples/coco, v5](../../../examples/coco/README.md#evaluate-v5),
+the f32 file 0.3730 with the box fusion flags ([examples/coco, v5](https://github.com/himent12/folo-examples/blob/main/coco/README.md#evaluate-v5),
 which also has the fine-tuning check against v4). docs/BENCHMARKS.md's headline folo-n numbers are now v5's 0.370.

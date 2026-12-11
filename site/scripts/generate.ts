@@ -24,11 +24,7 @@ const read = (src: string) => readFileSync(resolve(REPO_DIR, src), 'utf8').repla
 const writeFile = (path: string, data: string | Buffer) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, data); };
 
 function expectedSources(): string[] {
-  const docs = readdirSync(resolve(REPO_DIR, 'docs')).filter((f) => f.endsWith('.md')).map((f) => `docs/${f}`);
-  const examples = readdirSync(resolve(REPO_DIR, 'examples'), { withFileTypes: true })
-    .filter((d) => d.isDirectory() && readdirSync(resolve(REPO_DIR, 'examples', d.name)).includes('README.md'))
-    .map((d) => `examples/${d.name}/README.md`);
-  return [...docs, ...examples];
+  return readdirSync(resolve(REPO_DIR, 'docs')).filter((f) => f.endsWith('.md')).map((f) => `docs/${f}`);
 }
 
 function eachLinkHref(tokens: Token[], cb: (href: string, where: string) => void): void {

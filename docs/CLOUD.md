@@ -27,7 +27,7 @@ be a worker, and a provider only has to start one.
   [RunPod](https://www.runpod.io); `colab` provisions GPU runtimes through the Google Colaboratory API using your
   Colab Pro / Pro+ / Google AI Ultra compute units; `gcp` launches on-demand or Spot GPU VMs on Google Compute Engine
   using your GCP project and credits; `remote` uses a `folo serve` that already runs somewhere (a workstation, a VM,
-  or a browser Colab notebook started with [examples/colab/folo_worker.ipynb](../examples/colab/README.md)). A
+  or a browser Colab notebook started with [examples/colab/folo_worker.ipynb](https://github.com/himent12/folo-examples/blob/main/colab/README.md)). A
   provider that *provisions* launches an instance per run and terminates it afterwards; `remote` does not.
 - **Connection**: a provider plus your credentials for it (`/api/cloud/connections`): an API key for RunPod, a URL
   and token for a remote server. Credentials are checked when the connection is made, kept in the data dir
@@ -317,7 +317,7 @@ when the run ends.
   deletes the runtime.
 - **Browser notebook option (zero OAuth setup)**: if you prefer launching Colab from the browser UI (including building
   unreleased dev branches from source directly on the Colab GPU), run
-  [`examples/colab/folo_worker.ipynb`](../examples/colab/README.md) and connect the printed HTTPS URL and token with
+  [`examples/colab/folo_worker.ipynb`](https://github.com/himent12/folo-examples/blob/main/colab/README.md) and connect the printed HTTPS URL and token with
   the `remote` provider.
 
 ### `gcp`

@@ -277,7 +277,7 @@ impl Colab {
                  auth application-default login --client-id-file=client_secret.json \
                  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
                  https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory`, \
-                 or use examples/colab/folo_worker.ipynb with the `remote` provider",
+                 or use colab/folo_worker.ipynb from https://github.com/himent12/folo-examples with the `remote` provider",
             ));
         }
         let quota_project =

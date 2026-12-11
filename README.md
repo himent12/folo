@@ -87,7 +87,7 @@ params — 15% smaller than `yolo26s`, 140 epochs from scratch) reaches **0.430*
 `SEBF + DFL-CGR-DIoU`). Out of the box on four small-dataset fine-tuning benchmarks (3-seed pycocotools means, 640 px,
 100 epochs, AMP, against the archived A40 `yolo26s` baselines), `folo-s` averages **+0.018** AP (non-overlapping wins on
 three datasets, level at `+0.004` on medical pills) and `folo2-s-plus-coco` averages **+0.016** AP with higher mean AP
-on all four ([examples/coco](examples/coco/README.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
+on all four ([examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
 [bench/finetune](bench/finetune/README.md)).
 
 <p align="center">
@@ -155,7 +155,7 @@ encoders, and optional symlog reward & done heads):
 | `Medium` | `folo-world-m` | `[96, 192, 256, 384]` | 2 | 2 | 6 | 35.25M |
 
 Architecture, Rectified Flow objective, full RTX 4080 SUPER benchmarks, and CPU CI convergence gate:
-[docs/WORLD.md](docs/WORLD.md) · runnable walkthrough: [examples/world-arena](examples/world-arena/README.md).
+[docs/WORLD.md](docs/WORLD.md) · runnable walkthrough: [examples/world-arena](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md).
 
 </details>
 
@@ -212,7 +212,7 @@ folo world eval --model runs/arena-world/weights/best.folo --env arena --horizon
 folo world rollout --model runs/arena-world/weights/best.folo --env arena --actions up,right,down --out strip.png
 ```
 
-Or run the zero-download CPU walkthrough in ~5 s: `cargo run --release -p folo-world --example world-arena`.
+Or run the zero-download CPU walkthrough in ~5 s from [`folo-examples`](https://github.com/himent12/folo-examples): `cargo run --release --bin world-arena`.
 
 ### Launch Studio
 
@@ -326,7 +326,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (including **"Where do I change
 | [apps/desktop/](apps/desktop/README.md) | FOLO Desktop and `folo-ui` (`ui/`), custom native CPU-rendered UI framework |
 | [design/](design/README.md) | Shared design tokens, fonts, themes, contrast checks, and logos |
 | [docs/](docs/README.md) | User guides, specs, and `docs/notes/` engineering notebooks |
-| [examples/](examples/README.md) | Worked runs: shapes convergence test, world-arena walkthrough, COCO pretraining, external bench entry |
+| [examples/](examples/README.md) | Pointer to [`himent12/folo-examples`](https://github.com/himent12/folo-examples) (PoE2 60+ Hz Co-Pilot, dashcam, arena, shapes, COCO, Colab, external bench entry) |
 | [bench/](bench/README.md) | Python harnesses: Ultralytics baselines, fine-tuning accuracy, parity |
 | [tools/](tools/README.md) | CI/dev helpers and the zero-dep SVG chart generator (`tools/charts/`) |
 | [scripts/](scripts/README.md) | WebAssembly build scripts and release installers |
@@ -365,8 +365,8 @@ Live checklist: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Docs
 
-Browse by task in [docs/README.md](docs/README.md), try the examples ([shapes](examples/shapes/README.md),
-[world-arena](examples/world-arena/README.md), [coco](examples/coco/README.md)), or run the docs site locally
+Browse by task in [docs/README.md](docs/README.md), try the examples ([shapes](https://github.com/himent12/folo-examples/blob/main/shapes/README.md),
+[world-arena](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md), [coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md)), or run the docs site locally
 (`cd site && npm ci && npm run dev`).
 
 <details>

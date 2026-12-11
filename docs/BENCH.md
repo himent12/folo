@@ -188,7 +188,7 @@ in and keeps only the unchanged images' boxes until the end. A part with a wrong
 be sent again, and a part sent again as it was (after a lost answer) is simply taken again, nothing added;
 `finish` says what is missing, and the entry stays open until it is whole. An open entry that gets no part for
 30 minutes expires (`failed`), and one holds at most 20 million boxes at once (sending pass by pass never comes
-near). A small entry can also be sent in one request (without `open`). `examples/bench_external.py` does all of this for a model behind one
+near). A small entry can also be sent in one request (without `open`). [`bench_external.py`](https://github.com/himent12/folo-examples/blob/main/bench_external.py) in `folo-examples` does all of this for a model behind one
 Python function.
 
 ## Designing a plan with an agent

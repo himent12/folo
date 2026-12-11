@@ -122,7 +122,7 @@ Fastest path for an agent:
   [folo-cloud](crates/folo-cloud/README.md), [folo-server](crates/folo-server/README.md),
   [folo-mcp](crates/folo-mcp/README.md), [folo-cli](crates/folo-cli/README.md),
   [folo-test-support](crates/folo-test-support/README.md)
-- [Examples folder](examples/README.md): the shapes and COCO runs and `bench_external.py`, an external benchmark entry
+- [Examples folder](examples/README.md): pointer to [`himent12/folo-examples`](https://github.com/himent12/folo-examples) (all worked FOLO apps, PoE2 60+ Hz Co-Pilot, dashcam, arena, shapes, COCO, Colab, and `bench_external.py`)
 - [Bench harnesses](bench/README.md): the Python scripts outside cargo (Ultralytics baselines, fine-tuning accuracy
   and the other folders under `bench/`)
 - [Tools](tools/README.md): CI and development helpers, including `file-size.sh`, `test-tmp.sh` and the chart
@@ -130,16 +130,16 @@ Fastest path for an agent:
 - [Scripts](scripts/README.md): `build-wasm.sh` / `build-wasm.ps1` and the install scripts
 
 ## Examples
-- [Shapes](examples/shapes/README.md): the convergence test (folo-n on synthetic shapes at 320 px). It has the
+- [Shapes](https://github.com/himent12/folo-examples/blob/main/shapes/README.md): the convergence test (folo-n on synthetic shapes at 320 px). It has the
   commands and per-epoch results on CPU (72 min) and GPU (169 s)
-- [World Arena](examples/world-arena/README.md): end-to-end `folo-world` synth → train → rollout → eval walkthrough on `arena`
-- [Omni Arena](examples/omni-arena/README.md): end-to-end 6-axis Vision + World showdown pitting `FoloOmniModel` against standalone `FlowWorldModel` and `FoloV2Model` on `arena` and `breakout`
-- [Omni Dashcam](examples/omni-dashcam/README.md): real-world urban dashcam Vision + World + TD(λ) RL/MPC showcase (`folo-omni-s`, 28.31 M @ 192×192 on `roadscapes-video`: 2.0 s open-loop imagination, zero-reencode `FuturePyramid` box anticipation, blackout recovery, and 1280×720 live telemetry HUD renderer)
-- [Omni PoE2](examples/omni-poe2/README.md): Path of Exile 2 (PoE2) real-gameplay & deterministic Boss Arena simulator Vision + World + Imagination Actor-Critic RL & 8-action GPU MPC bot (`player/enemy/aoe_hazard/projectile/loot`, HUD Life/Mana orb + inverse isometric flow, Colab GPU auto-labeling, closed-loop boss showdown, and 1280×720 Tactical Brain HUD video renderer)
-- [World Game Player](examples/world-game-player/README.md): unified 2D & 3D game-playing world model runner across all 9 built-in games (`train`, closed-loop GPU MPC `play`, pure neural `dream`, HTML5 viewers)
-- [Google Colab worker](examples/colab/README.md): one-click Google Colab GPU worker notebook (`folo_worker.ipynb`)
+- [World Arena](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md): end-to-end `folo-world` synth → train → rollout → eval walkthrough on `arena`
+- [Omni Arena](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md): end-to-end 6-axis Vision + World showdown pitting `FoloOmniModel` against standalone `FlowWorldModel` and `FoloV2Model` on `arena` and `breakout`
+- [Omni Dashcam](https://github.com/himent12/folo-examples/blob/main/omni-dashcam/README.md): real-world urban dashcam Vision + World + TD(λ) RL/MPC showcase (`folo-omni-s`, 28.31 M @ 192×192 on `roadscapes-video`: 2.0 s open-loop imagination, zero-reencode `FuturePyramid` box anticipation, blackout recovery, and 1280×720 live telemetry HUD renderer)
+- [Omni PoE2](https://github.com/himent12/folo-examples/blob/main/omni-poe2/README.md): Path of Exile 2 (PoE2) real-gameplay & deterministic Boss Arena simulator Vision + World + Imagination Actor-Critic RL & 8-action GPU MPC bot (`player/enemy/aoe_hazard/projectile/loot`, HUD Life/Mana orb + inverse isometric flow, Colab GPU auto-labeling, closed-loop boss showdown, and 1280×720 Tactical Brain HUD video renderer)
+- [World Game Player](https://github.com/himent12/folo-examples/blob/main/world-game-player/README.md): unified 2D & 3D game-playing world model runner across all 9 built-in games (`train`, closed-loop GPU MPC `play`, pure neural `dream`, HTML5 viewers)
+- [Google Colab worker](https://github.com/himent12/folo-examples/blob/main/colab/README.md): one-click Google Colab GPU worker notebook (`folo_worker.ipynb`)
   to run `folo serve` on T4/L4/A100/H100 runtimes using Google AI Ultra / Colab Pro+ compute units over an HTTPS tunnel
-- [COCO](examples/coco/README.md): folo-n and folo-s pretrained from scratch on COCO 2017 at 640 px (val2017
+- [COCO](https://github.com/himent12/folo-examples/blob/main/coco/README.md): folo-n and folo-s pretrained from scratch on COCO 2017 at 640 px (val2017
   `folo-n-coco-v5` AP 0.370 / AP50 0.525 — 0.373 with DFL fusion, 0.3776 with SEBF + DFL-CGR — and `folo-s-coco` AP
   0.416 / AP50 0.580), with pycocotools parity and `folo weights`
 

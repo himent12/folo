@@ -1,7 +1,7 @@
 # FOLO docs site
 
-A static documentation site generated from the repository's Markdown: `docs/*.md`, `README.md` (the landing page)
-and `examples/*/README.md`. The Markdown stays the single source of truth; nothing here is copied by hand, and the
+A static documentation site generated from the repository's Markdown: `docs/*.md` and `README.md` (the landing page).
+The Markdown stays the single source of truth; nothing here is copied by hand, and the
 site is rebuilt from it on every build. It is not deployed anywhere yet: build it and serve it locally.
 
 ```sh
@@ -18,9 +18,8 @@ npm run shoot      # screenshots of the built site into site/shots (installed Ch
 `python -m http.server -d dist`), from any folder or subpath.
 
 ## What it does
-- **Pages.** Every `docs/*.md` and `examples/*/README.md` becomes a page at `<name>/` (`docs/AGENT_COOKBOOK.md` →
-  `agent-cookbook/`, `examples/shapes/README.md` → `examples/shapes/`). The sidebar groups and labels are in
-  `scripts/config.ts` (`NAV`); a doc missing from `NAV` fails the build.
+- **Pages.** Every `docs/*.md` becomes a page at `<name>/` (`docs/AGENT_COOKBOOK.md` → `agent-cookbook/`). The sidebar
+  groups and labels are in `scripts/config.ts` (`NAV`); a doc missing from `NAV` fails the build.
 - **Landing page.** Built from `README.md` by heading: the pitch and highlights, "Why FOLO: the numbers" (the headline
   comparison, whose every number comes from docs/BENCHMARKS.md), "World models", the quickstart, Studio and Desktop
   with their screenshots, agent setup, the docs index (with the README's docs table as blurbs) and project status.
@@ -72,10 +71,10 @@ vite.config.ts        runs the generator; .gen/ is Vite's root, dist/ the output
 `.gen/`, `dist/` and `shots/` are generated and ignored by git.
 
 CI's `site` workflow (`.github/workflows/site.yml`, docs/CI.md) runs `npm ci && npm run check && npm run build`
-when the site, a Markdown file or an example changes.
+when the site or a Markdown file changes.
 
 ## Adding a page
-1. Write the Markdown file under `docs/` (or an `examples/<name>/README.md`). Its H1 is the page title and its first
+1. Write the Markdown file under `docs/`. Its H1 is the page title and its first
    paragraph the page description. Links are relative, GitHub-style, with the exact path case.
 2. Add it to `NAV` in `scripts/config.ts` under the right group with a short sidebar label; the build fails while a
    doc is missing from `NAV`.
