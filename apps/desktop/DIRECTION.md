@@ -32,7 +32,8 @@ The components are fine; the page structure is not.
   - Compact lists 32–36 px.
   - Toolbars and panel headers 40 px.
   - Settings rows 56 px.
-- **Panel:** 40 px header (title `base`/500, subtitle `sm` tertiary, controls right), hairline, 16 px body.
+- **Panels** have a 40 px header with a semibold `md` title, a tertiary `sm` qualifier and controls on the right.
+  A hairline separates the header from the padded body.
 - **Numbers:**
   - Geist with tabular figures everywhere, chart ticks included; Mono only for paths, ids, code and logs.
   - Metrics 3 decimals.
@@ -59,7 +60,7 @@ The components are fine; the page structure is not.
   - Fixed y gutter. Primary plots 220 px, secondary 140 px.
 - **Lime:**
   - At most one lime-filled button per screen.
-  - The live run's dot, rail and badge.
+  - The live run's dot, rail and badge, and the bar on the current navigation item.
   - Focus rings and the live end of a chart's first line (one per chart).
   - Running in a table is a ringed lime dot with plain text.
 - **Status:** one glyph per state, the same for runs, benchmark entries and loops and cloud instances: a hollow ring
@@ -75,11 +76,12 @@ The components are fine; the page structure is not.
 
 ## Screens
 
-- **Sidebar:** the live card becomes one 36 px row (name, %) over a 2 px rail, on every page while a run trains.
+- **Sidebar** groups Workspace and Tools. A live shortcut shows the run name and percentage above a 4 px rail.
+  Its compact version keeps the percentage above a 2 px rail.
 - **Overview:**
-  - The live panel shows a 48 px header with a 2 px progress rail, then from 1280 px a 2×2 KPI block on the left third
+  - The live panel shows a 52 px header with a 3 px progress rail, then from 1280 px a 2×2 KPI block on the left third
     beside the validation-mAP chart (one row of four tiles over the chart below 1280).
-  - The machine is a 36 px footer of meters.
+  - Machine meters wrap in a footer at least 40 px high.
   - From 1280 px Recent runs (two thirds) sits beside Best models (one third, at least 380 px, so its three columns
     fit at 1280), both single-line rows above the fold; Recent runs drops whole columns by its own width. Narrower
     they stack. The Datasets cards come under them.

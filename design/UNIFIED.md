@@ -17,24 +17,22 @@ Sizes are logical px. "Both" means both apps change; otherwise the app named aft
 | Part | The one look | From | Changes |
 |---|---|---|---|
 | Sidebar | 232 wide, `bg.panel`, the logo lockup at the top | both | none |
-| Nav rows | 32 high, `md` (14) regular in `text.secondary`; the current row `text.primary` 500 on `bg.active`; 16 px icons | Desktop | → Studio (rows were 28 high, 13 px, 500 / 600) |
+| Nav rows | 40 high in Studio, 36 on Desktop. Use `text.secondary`, with a semibold label on `accent.muted` for the current page | both | Desktop adds a short bar and Studio colours the active label |
 | Nav icons | Overview `layout-dashboard`, Datasets `images`, Runs `activity`, Models `box`, Benchmarks `target`, Playground `scan-eye`, Settings `settings` | Desktop | → Studio (Overview was `gauge`, Playground `scan-search`) |
 | Runs badge | The number of training and queued runs at the right end of the Runs row: lime text on `accent.muted`, 20 high | Desktop | → Studio |
-| Live run | One 36 px row pinned above Settings: the run's name, its percent at the right, a 2 px progress rail under it; it opens the run. No card, no second copy of the epoch and the score. It is there on every page while a run trains, the run's own page included, so the sidebar does not change as you move | Desktop | → Studio (its Training card goes; "+N queued" is the Runs badge) |
+| Live run | A shortcut above Settings shows the run name, percentage and progress rail, plus time remaining where available. The collapsed sidebar keeps the percentage and rail | both | Opens the run from any screen |
 | Foot | One status line: a status dot, the data source, the version ("Demo data · v0.1.0"). Studio keeps its collapse button at the line's right end | Desktop | → Studio |
-| Top bar | 40 high from 768 px. Left: breadcrumbs on a nested page, nothing on a top-level page (the page's own title says where you are). Right: the search field (280 wide, the Ctrl K keycaps), then Studio's theme button or Desktop's window buttons | Desktop | → Studio (was 48 high, repeated the page title, and showed New run on some pages) |
+| Top bar | Studio uses 56 px from the tablet tier up and 48 on phones. Desktop uses a 48 px title bar. Keep command search prominent, with breadcrumbs on nested pages | both | Studio adds keyboard shortcuts and theme controls, Desktop keeps the window controls |
 | New run | The lime primary of Overview and Runs, and a palette command. Never in the top bar | Desktop | → Studio |
 
-Studio's icon sidebar (768–1279 px), phone top bar and tab bar keep their structure and take the same type, icons,
-badge and live rail (the rail is a lime dot on the Runs icon where there is no room for a row).
+Studio uses an icon sidebar at 768–1279 px. Phones keep the title and back action in the top bar and use a
+bottom tab bar for navigation.
 
 ## 2. Parts every screen uses
 
-**Page header.** Title `xl` 600. Under it one line of facts in `sm` `text.secondary`, separated by " · ": what the
-page holds right now ("9 runs · 2 active · 1 failed", "5 datasets · 9,400 images"), not a sentence describing the
-page. Actions at the right: at most one lime primary. *From Desktop → Studio* (its static descriptions go; help
-that mattered moves to an info button or the empty state). A list page shows no totals line under its table; when
-a filter or search narrows the list, a line under the table says what is shown ("3 of 10 runs").
+**Page header.** Use a semibold title and a single line of current facts in `text.secondary`, separated by " · ".
+Studio uses `2xl` type for the title. Place actions at the right, with at most one lime primary. When a filter or
+search narrows a list, show the count under the table ("3 of 10 runs").
 
 **Detail header.** The name, then its status badge on the same line, then one meta line. Actions at the right.
 *From Desktop → Studio* (its badge sat on a row above the title). A server id (`run_7d1e`) is not in the header:
@@ -42,28 +40,27 @@ it is in the Config panel's header. Rare or destructive actions sit in a "…" m
 (Studio); Desktop keeps them as secondary buttons.
 
 **Status.** One glyph per state, the shape carrying the meaning so colour is never the only cue: queued a hollow
-ring, running a ringed lime dot, completed a check, failed a cross, stopped a square. In a table the glyph takes
-the status hue and the word is plain ink (`text.primary`; `text.secondary` for queued and stopped). On a detail
-header the same glyph and word sit in a badge: the status's `muted` fill, its `text` ink, radius `sm`, 20 high.
-*From Studio → Desktop* (its tables used a dot for every state and coloured the word).
+ring, running a ringed lime dot, completed a check, failed a cross, stopped a square. Use the status hue on the
+glyph and a medium-weight label beside it. Studio also colours live, completed and failed labels. Detail headers
+put the pair in a 20 px pill with the corresponding muted fill.
 
 **Outcome line.** A run or entry that failed, was stopped, or finished with a warning explains itself in one
 callout under the header: the cause, the server's words, what to do. A run that completed without a problem shows
 no callout: its facts are the KPI tiles and its next steps are the header's buttons (Open model is the primary).
 *Callout from both; no completed banner from Desktop → Studio.*
 
-**Panel.** `bg.panel`, a 1 px `line` edge, radius `lg`. A 40 px header: the title in `base` (13) 500, a qualifier
-in `sm` `text.tertiary` after it or at the right, controls at the right; a hairline under the header; a 16 px
-body. *Header band from Desktop → Studio* (its titles were 14 / 600 with no hairline).
+**Panel.** Use `bg.panel`, a 1 px edge, radius `lg` and a 16 px body. The header is at least 44 px in Studio and
+40 px on Desktop. Use a semibold `md` title, an optional `sm` qualifier, controls at the right and a hairline
+below the header.
 
 **KPI strip.** One panel cut into tiles by hairlines. A tile: its label in `sm` `text.secondary`, the value in
 `2xl` (24) 600, its unit and the secondary part of the value ("img/s", "/ 100", the "m" and "s" of a duration) in
 `sm` `text.tertiary` on the value's baseline, one caption line in `sm` `text.secondary`. The slash of a pair
 ("0.849 / 0.762") sits between two full-size values, in `text.tertiary`. At most one tile per page holds a `3xl`
-(32) value. A tile is not a button, and no fact in a tile is ever cut. *From Desktop → Studio* (Run's tabs go, §4;
-its units were one step under the value, which made the same tile heavier).
+(32) value outside the live Overview, where the four training figures share a scale. Keep facts visible in full.
 
-**Tables.** 36 px single-line rows; the head row in `sm` `text.secondary`, sortable heads with a chevron. The
+**Tables.** Standard single-line rows are 40 px in Studio and 36 px on Desktop. Use `sm` `text.secondary` for
+headers, with a chevron for sortable columns.
 first column is the row's name in `text.primary` 500. Numbers are tabular and right-aligned: the one a list is
 ranked by in `text.primary` 500, the rest in `text.secondary`. A second fact gets its own column, never a second
 line. A name is never cut while a less important column has room: when a table does not fit its width, whole
@@ -79,8 +76,8 @@ label in `text.tertiary`. *From Desktop → Studio.* A page's sections (Images /
 Loops) are underline tabs with their counts. *From Studio → Desktop* (its benchmark page used a segmented
 control for sections).
 
-**Buttons.** 28 high (32 in a page header), labels 500. Secondary: `bg.raised` with a `line` edge. Primary:
-`accent.solid` with `accent.on`. *Weights from Desktop → Studio.*
+**Buttons.** Use 28 px height by default and larger targets for page actions and touch. Secondary actions use a
+raised fill and a hairline. The primary uses `accent.solid` with `accent.on` for its label.
 
 **Names and identifiers.** An architecture (`folo-s`) is a name: sans, like a run's or a model's name. Mono is
 for paths, file names, server ids, commands and logs. *From Desktop → Studio* (it set architectures in mono, which
@@ -104,10 +101,10 @@ now. *From Studio → Desktop* (it drew the best as a lime dot, which read as th
 fixed 0–1 with the top third empty; an axis zoomed under 0.25 says so. *From Studio → Desktop.* Ticks are `xs`
 Geist, tabular.
 
-**X axis.** A run's charts share one x axis; the cursor shows on the chart under the pointer only (or, with the keys, on the chart they read: in Desktop the four charts are one Tab stop, ← / → step the epochs and ↑ / ↓ take the cursor to the chart before or after), and the other charts and their legends keep their latest values. While a run is live the axis is the planned run, the
-part not trained yet shaded, with the ETA over the boundary; "So far / All N" in the first chart's header fits
-the axis to the epochs trained, for all of the page's charts. *Planned axis from Desktop → Studio (its default
-was So far); the switch from Studio → Desktop.*
+**X axis.** Studio links the epoch across the run charts so the same inspection point updates all readouts.
+Desktop keeps the cursor in one chart. The four charts form one Tab stop, with ← / → for epochs and ↑ / ↓ for
+charts. During training, **All N** shows the planned schedule with the remaining region shaded. **So far** fits
+the available measurements. Studio starts on So far in Overview and All N on the run page.
 
 **Frame.** The panel header holds the title and, at the right, a qualifier ("per epoch", "log scale"). The legend
 row under it is the readout: the latest values at rest, the cursor's while inspecting. Events ("close mosaic",
@@ -118,27 +115,24 @@ where there is room (Studio's direct labels). *Both.*
 **Precision-recall.** Every class a thin context line, the mean in ink, a hovered or pinned class in its class
 hue. One rule at 3 classes and at 80. *From Studio → Desktop* (it drew every class in its hue).
 
-**Confusion matrix.** One luminance ramp, the share in each cell, "Most confused" and "Most missed" lists beside
-it, a Row % / Counts switch in the header. *Ramp and lists from Studio → Desktop (its cells were green and red);
-the switch from Desktop → Studio.*
+**Confusion matrix.** Use one luminance ramp, the share in each cell, "Most confused" and "Most missed" lists
+beside it, and a Row % / Counts switch in the header. Studio chooses light or dark label ink against the active
+palette's ramp for both the matrix and benchmark heatmaps.
 
 ## 4. Screens
 
-**Overview.** Header: facts line; Open image (Desktop) and the New run primary. The live run is one panel: a
-48 px header (name, badge, a meta line that names the dataset, the architecture and the device, Open run) whose
-bottom edge is the 2 px progress rail; under it four KPI tiles (Epoch, mAP50-95, Throughput, Time left) in a
-2 × 2 block on the left third and the validation chart on the right two thirds, the two flush and divided by
-hairlines (one row of four tiles over the chart below 1280 px); a 36 px foot with the machine's meters (GPU
-load, CPU, memory) where the server reports them. Under it Recent runs (two thirds: Run, Architecture · dataset
-where it fits, Status, Progress, Best mAP50-95, Created) beside Best models (one third, at least 380 px: Dataset, Best model,
-mAP50-95, one row per evaluation dataset), both single-line rows, then Datasets as the cards below. A panel's
-link to its full list is quiet text that names where it goes ("All runs →", "Open run →"), not a button.
-*Header rail, machine foot and the Best models table from Desktop; the side-by-side body, the lower grid and the
-links from Studio. Both change.*
+**Overview.** An empty workspace offers a first dataset and a guided path to training. Studio includes an
+interactive example with annotations and offers demo data explicitly when the server is unavailable.
+
+On a live workspace, put the run name, badge, dataset, architecture, device and Open run action in one header
+above a progress rail. The header and rail are 56 and 4 px in Studio, 52 and 3 px on Desktop. Four metrics
+(Epoch, mAP50-95, Throughput, Time left) form a 2 × 2 block beside the validation chart, or a row above it
+at smaller widths. Place machine meters where the server provides them. Studio also shows active labeling,
+benchmark and loop jobs. Below, pair Recent runs with Best models by evaluation dataset, followed by Datasets.
 
 **Runs.** Columns: Run, Architecture, Dataset, Status, Progress, Best mAP50-95, Trend, Duration, Created. The
 trend is a 96 × 20 sparkline of mAP50-95, neutral, with a lime end dot while live. Studio's compare checkboxes
-appear on a hovered or focused row and stay once one is ticked. On a narrow window whole columns leave before a
+remain visible and brighten on hover, focus or selection. On a narrow window whole columns leave before a
 name is cut (§2, Tables): Trend and Duration first, then Created, the architecture and dataset last. *Single-line
 rows and columns from Desktop → Studio; the trend from Studio → Desktop.*
 
@@ -160,11 +154,10 @@ the KPI tiles, Validation mAP and Training loss, then Studio's section picker wi
 Desktop → Studio (its KPI tabs and single chart go); rows 4 and 5 from Studio → Desktop (it had a samples strip, a
 full-width log and a three-column config, and no per-class table).*
 
-**Datasets.** A grid of cards, at least 300 wide. A card: a 2 × 2 mosaic of the dataset's first images with their
-boxes drawn (each tile 16 : 9), then the name, "2,400 images · 8 classes", the format as a small tag, and the
-class-balance strip along the card's bottom edge. *Cards from Desktop → Studio (its table goes; the path, the splits
-and the box count are on the dataset's page); the class-balance strip from Studio → Desktop.* Studio keeps its
-format filter and search field above the grid.
+**Datasets.** A card shows a 2 × 2 mosaic with boxes, name, image and class counts, format and a class-balance
+strip. In Studio, a four-card grid uses pairs when space permits. A Grid / List selector on tablets and larger
+screens offers a compact table without downloading the mosaics. Keep search, format filters and the chosen view
+when returning from a dataset.
 
 **Dataset.** Header: the name, the format tag, one meta line (path, splits, classes, when added). Then the tabs
 with their counts ("Images 2,400", "Statistics · 3 findings"). Images: one toolbar (the split filter with
@@ -174,7 +167,7 @@ under it. Statistics: the health line, the KPI strip, class balance, the two his
 size slider becomes S / M / L). Desktop keeps Fit / Fill.
 
 **Models.** Rows grouped under a 32 px head per evaluation dataset, since scores rank only on the same data; the
-best of a group says "best" in `text.tertiary` before its score. Columns: Model, Architecture, Classes, Size,
+best of a group carries a "best" or "joint best" label before its score. Columns include Model, Architecture, Classes, Size,
 mAP50-95, mAP50, Source run, Created. *Grouping and single-line rows from Studio → Desktop (its rows were two
 lines, ungrouped); the shorter column list from Desktop → Studio (Params, GFLOPs and Started from are on the
 model's page).*
@@ -190,10 +183,10 @@ weights came from, what it was evaluated on, its id, its measured and reference 
 plot-with-its-legend panel from Desktop → Studio (its separate Per class panel and sticky Details rail go); the
 wider class table, the curve colours, the matrix and the Details facts from Studio → Desktop.*
 
-**Benchmarks.** Single-line rows: Benchmark (a ringed lime dot after the name while an entry is running), Images
-from, Images, Classes, Conditions, Entries, Leader (the score in `text.primary` 500, then the entry's name),
-Created. *Rows from Studio → Desktop; the leader cell from Desktop → Studio.* A benchmark's page: its sections
-are underline tabs (§2); everything else keeps each app's content and takes the shared parts.
+**Benchmarks.** The list shows the benchmark, image source, image and class counts, conditions, entries,
+leader and date. Studio keeps the source name and kind together in the Images from column and omits a redundant
+kind for generated scenes. In compact rows the source can wrap. The leaderboard aligns confidence intervals on
+one scale, and comparison plots support pointer, touch and keyboard readouts.
 
 **Playground.** One screen without scrolling at 1280 × 800. Header: title, one line, Open image. Left: the image
 panel, as tall as the window allows, its 40 px header holding the file, the timing, the count shown and the zoom
@@ -204,24 +197,24 @@ section; selecting a row selects its box); Timing. Zoom controls are Desktop's o
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
 long).* Studio's phone layout keeps its bottom sheet.
 
-**Settings.** One column of at most 880 px, centred with its header. Each section a panel; each setting a row at
-least 56 high: its name and one line of description on the left, its control or its fact on the right.
-Appearance has four rows (`THEMES.md`, Choosing a theme): Theme (a Dark / Light / System segmented control), Dark
-theme and Light theme (selects of that mode's themes), Custom themes (Studio imports files, Desktop reads a folder).
+**Settings.** Keep the settings themselves in a centred column up to 880 px wide. In Studio, sticky section links
+sit in a left rail at 1280 px and above or in a scrollable strip at smaller widths. Each section is a panel with
+row labels and descriptions opposite their controls. Appearance includes Dark / Light / System, a theme per mode
+with colour swatches in Studio, and custom themes (Studio imports files, Desktop reads a folder).
 Measured throughput is a table (Device, Architecture,
 Image size, Batch, Precision, the figure, its range where measured, Source, Updated) with Training / Inference
 in the panel's header.
-*From Desktop → Studio* (its section rail, theme preview cards and two-line throughput lists go).
 
 **New run.** Each app keeps its own container: Studio a page with the sticky summary rail, Desktop a dialog.
 Both take the shared fields, segmented controls and buttons. No structural change.
 
-**Everything else** (Compare, labeling, benchmark entries and loops, cloud panels, dialogs, the palette, empty
-and error states) keeps its structure and takes the parts of §2 and §3.
+**Labeling and World Models.** Keep progress, the selected item and the next action visible while editing boxes
+or inspecting episodes. Use the same horizon measurements in World Models run and evaluation reports, and
+align branch previews to the same step.
 
 ## 5. What does not change
 
-- `tokens.json`: no colour, size or duration changes for this.
+- Both apps read their palette and radii from `tokens.json`. Detection geometry stays square.
 - Studio's tiers (`README.md`, Layout tiers) and its phone concepts.
 - What each screen can do. This is a change of look and arrangement; no action, field or fact is removed from
   an app except where §4 says where it moved.

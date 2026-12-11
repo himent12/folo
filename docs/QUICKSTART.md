@@ -230,12 +230,17 @@ folo serve                      # http://127.0.0.1:7878
 
 - **Data dir.** `folo serve` keeps its datasets, runs, models and exports in the data dir: `--data-dir`, or
   `FOLO_DATA_DIR`, default `$FOLO_HOME` or `~/.folo`.
-- **In Studio.** Register a dataset folder, or generate a synthetic one. Start a run and follow it live, with
-  metrics, validation samples, per-class mAP and logs.
+- **First run.** On an empty Overview, choose **Add dataset** for a YOLO or COCO folder, or **Generate sample set**
+  for labeled shapes. The bolt, nut and washer illustrate how boxes work. Switch **Show boxes** off to see the
+  original image. The example stays in the browser and never becomes training data.
+- **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
+  **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
+  per-class mAP and logs, then try a saved model on a new image in the Playground.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
-- **Mock mode.** `folo serve --mock` serves deterministic demo data instead, which is handy for a look around.
+- **Mock mode.** `folo serve --mock` serves deterministic demo data. If Studio cannot reach the server, choose
+  **Use demo data** on Overview to explore the app locally. Return with **Settings → Connection → Leave demo data**.
 - **Ports.** If port 7878 is taken, `folo serve` says so and exits; `--port 0` picks a free one. Its first line
   (`FOLO 0.1.0 … serving the real store on http://127.0.0.1:<port>`), or with `--json` the `listening` record's
   `url`, shows the address.
