@@ -19,7 +19,7 @@ export const FOCUS = 0.1;
 export const TICK_GAP = 36;
 export const LOST_FULL = 0.6;
 const STEPS = [0.05, 0.1, 0.2, 0.25, 0.5, 1];
-const RAMP = { dark: { from: 0.1, end: 0.9, flip: 0.5 }, light: { from: 0.07, end: 0.9, flip: 0.52 } } as const;
+const RAMP = { dark: { from: 0.1, end: 0.9 }, light: { from: 0.07, end: 0.9 } } as const;
 
 export const finished = (e: BenchEntry) => e.status === 'done' && !!e.score;
 export const stale = (e: Pick<BenchEntry, 'fingerprint'>, fingerprint: string) => !!e.fingerprint && e.fingerprint !== fingerprint;
@@ -36,7 +36,6 @@ export function heatShare(kept: number, theme: 'dark' | 'light'): number {
   const r = RAMP[theme];
   return r.from + Math.min(1, lost / LOST_FULL) * (r.end - r.from);
 }
-export const heatLabelHigh = (kept: number, theme: 'dark' | 'light') => heatShare(kept, theme) > RAMP[theme].flip;
 
 // ---------- leaderboard ranking, selection & interval scale ----------
 

@@ -6,7 +6,8 @@ import ChevronsRight from '$icons/chevrons-right';
 import { computed, createUniqueId, css, defaults, effect, Index, onCleanup, signal, tick } from 'fw';
 import { classColor } from '$lib/design/tokens';
 import { prefs } from '$lib/prefs';
-import { FLOOR, labelHigh, rampShare, sharePct } from './confusionInk';
+import { FLOOR, rampShare, sharePct } from './confusionInk';
+import { rampFlip } from './rampInk';
 import { canDismissChartOnEscape } from './pin';
 
 export interface OverviewGeometry { cell: number; gap: number; size: number; }
@@ -52,6 +53,7 @@ const countText = (n: number) => (n < 1000 ? String(n) : n < 9950 ? `${(n / 1000
 /** Accessible confusion matrix grid with stepped luminance shading, roving tabindex, and horizontal column paging. */
 export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   const p = defaults(props, { label: 'Confusion matrix', maxCell: 72, scale: false });
+  const flip = computed(() => rampFlip(prefs.activeTheme));
   const theme = computed(() => prefs.resolvedTheme), uid = createUniqueId();
   const hovered = signal<At | null>(null), pinned = signal<At | null>(null), focus = signal<At>({ r: 0, c: 0 });
   const moreRight = signal(false), range = signal<{ first: number; last: number } | null>(null), fit = signal<{ cols: number; cell: number } | null>(null), labelH = signal<number | null>(null);
@@ -85,11 +87,11 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   const rowSums = computed(() => p.matrix.map((row) => row.reduce((a, b) => a + b, 0)));
   const norm = (r: number, c: number) => { const s = rowSums.get()[r] ?? 0; return s ? (p.matrix[r]?.[c] ?? 0) / s : 0; };
   const cells = computed(() => {
-    const t = theme.get(), nm = names.get(), sums = rowSums.get();
+    const t = theme.get(), cutoff = flip.get(), nm = names.get(), sums = rowSums.get();
     return nm.map((rname, r) => nm.map((cname, c) => {
-      const count = p.matrix[r]?.[c] ?? 0, v = norm(r, c), share = sharePct(v);
+      const count = p.matrix[r]?.[c] ?? 0, v = norm(r, c), share = sharePct(v), s = rampShare(v, t);
       return {
-        zero: !count, v, t: p.values === 'count' ? countText(count) : share, hi: labelHigh(v, t), s: rampShare(v, t),
+        zero: !count, v, t: p.values === 'count' ? countText(count) : share, hi: s > cutoff, s,
         label: `${rname} predicted as ${cname}: ${count.toLocaleString('en-US')} of ${(sums[r] ?? 0).toLocaleString('en-US')}, ${share || '0'}%`,
       };
     }));

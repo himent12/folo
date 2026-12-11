@@ -543,8 +543,8 @@ css`
     font-size: var(--type-xs-size); /* small: chart tick */
     font-variant-numeric: tabular-nums;
   }
-  .line { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; transition: stroke-width var(--dur-fast) var(--ease-standard); }
-  .line.dashed { stroke-width: 1.5; }
+  .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; transition: stroke-width var(--dur-fast) var(--ease-standard); }
+  .line.dashed { stroke-width: 1.75; }
   :global([data-theme='light']) .line.dashed:not(.thin) { stroke-width: 2; }
   .line.dotted { stroke-width: 2.25; }
   .line.thin { stroke-width: 1; }
@@ -555,7 +555,7 @@ css`
   .line.context { stroke: var(--chart-context); stroke-width: 1; }
   .band { stroke: none; opacity: 0.16; }
   .area { stroke: none; }
-  .area-top { stop-opacity: calc(var(--chart-area-opacity) / var(--chart-area-opacity-default) * 0.08); }
+  .area-top { stop-opacity: calc(var(--chart-area-opacity) / var(--chart-area-opacity-default) * 0.16); }
   .cursor { stroke: var(--chart-cursor); stroke-width: 1; stroke-dasharray: 2 2; shape-rendering: crispEdges; }
   .cursor.pinned { stroke-dasharray: none; }
   .dot { stroke: var(--plot-bg); stroke-width: 2; }

@@ -76,7 +76,7 @@ test('the checks catch a low-contrast pair, a broken elevation and the high-cont
   const dim = (color, base = 'dark') => validateTheme({ folo_theme: 1, id: 'z', name: 'Z', mode: 'dark', base, color }).theme;
   const low = checkTheme(dim({ text: { tertiary: '#4A4F57' } }));
   assert.ok(low.failures.some((f) => f.startsWith('text.tertiary') && f.includes('(min 4.5)')), low.failures.join('\n'));
-  const flat = checkTheme(dim({ bg: { inset: '#0E1013' } }));
+  const flat = checkTheme(dim({ bg: { inset: builtInPalette('dark').bg.panel } }));
   assert.ok(flat.failures.some((f) => f.startsWith('elevation: bg.inset')), flat.failures.join('\n'));
   const hc = checkTheme({ mode: 'dark', palette: builtInPalette('dark'), highContrast: true });
   assert.ok(hc.failures.some((f) => f.startsWith('text.tertiary') && f.includes('(min 7)')));

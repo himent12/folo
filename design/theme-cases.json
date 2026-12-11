@@ -93,7 +93,7 @@
     {
       "what": "minimal dark: base defaults to the mode's default",
       "theme": { "folo_theme": 1, "id": "a", "name": "A", "mode": "dark" },
-      "expect": { "base": "dark", "name": "A", "color": { "bg.app": "#08090B", "chart.area_opacity": 0.14 } }
+      "expect": { "base": "dark", "name": "A", "color": { "bg.app": "#0C0E12", "chart.area_opacity": 0.14 } }
     },
     {
       "what": "minimal light, name trimmed",
@@ -130,9 +130,9 @@
       },
       "expect": { "base": "contrast-light", "name": "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "color": { "text.primary": "#000000", "chart.area_opacity": 1 } }
     },
-    {"what": "raw: folo_theme 1.0", "text": "{\"folo_theme\": 1.0, \"id\": \"x\", \"name\": \"A\", \"mode\": \"dark\"}", "expect": {"base": "dark", "name": "A", "color": {"bg.app": "#08090B"}}},
+    {"what": "raw: folo_theme 1.0", "text": "{\"folo_theme\": 1.0, \"id\": \"x\", \"name\": \"A\", \"mode\": \"dark\"}", "expect": {"base": "dark", "name": "A", "color": {"bg.app": "#0C0E12"}}},
     {"what": "raw: folo_theme 1e0", "text": "{\"folo_theme\": 1e0, \"id\": \"x\", \"name\": \"A\", \"mode\": \"light\"}", "expect": {"base": "light", "name": "A", "color": {"bg.panel": "#FFFFFF"}}},
-    {"what": "raw: folo_theme 10e-1", "text": "{\"folo_theme\": 10e-1, \"id\": \"x\", \"name\": \"A\", \"mode\": \"dark\"}", "expect": {"base": "dark", "name": "A", "color": {"bg.app": "#08090B"}}},
+    {"what": "raw: folo_theme 10e-1", "text": "{\"folo_theme\": 10e-1, \"id\": \"x\", \"name\": \"A\", \"mode\": \"dark\"}", "expect": {"base": "dark", "name": "A", "color": {"bg.app": "#0C0E12"}}},
     {"what": "raw: a UTF-8 byte order mark before the JSON", "text": "\ufeff{\"folo_theme\": 1, \"id\": \"x\", \"name\": \"Bom\", \"mode\": \"dark\", \"color\": {\"bg\": {\"app\": \"#0A0B0C\"}}}", "expect": {"base": "dark", "name": "Bom", "color": {"bg.app": "#0A0B0C"}}},
     {"what": "raw: 40 code points of name, 120 of description (astral)", "text": "{\"folo_theme\": 1, \"id\": \"x\", \"name\": \"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\", \"mode\": \"dark\", \"description\": \"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\"}", "expect": {"base": "dark", "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", "description": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", "color": {}}},
     {"what": "raw: name and description trimmed of Unicode white space", "text": "{\"folo_theme\": 1, \"id\": \"x\", \"name\": \"\u3000 Bee\u00a0\u2003\", \"mode\": \"dark\", \"description\": \"\u0085 Hi \u2028\"}", "expect": {"base": "dark", "name": "Bee", "description": "Hi", "color": {}}},

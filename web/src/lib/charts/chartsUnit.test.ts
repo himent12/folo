@@ -2,11 +2,11 @@
 // Consolidated pure-unit tests for charts: domain, endLabels/textWidth, lineAxes/endMarks/layers/ink, confusionInk, areaOpacity, downsample, runAxis, pin/hint, bestPulse, cmOverview, legendColumns.
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import rawTokens from '../../../../design/tokens.json?raw';
 import { customTheme } from '../design/themes';
 import { themeIds, themes } from '../design/tokens';
 import { BestPulse, CompleteFocus } from './bestPulse';
-import { labelHigh, rampShare, sharePct } from './confusionInk';
+import { rampShare, sharePct } from './confusionInk';
+import { rampFlip } from './rampInk';
 import { overviewGeometry, overviewHit, overviewWindow, pageFit, pageRange } from './ConfusionMatrix';
 import { capTicks, FIT_BELOW, fitFloorNote, holdDomain, logDomain, logMinors, logTicks, MAX_TICKS, niceDomain, prDomain, PR_ZOOM, stepDecimals, unitDomain, unitFitDomain, unitTop, unitZoomed, withLabelRow } from './domain';
 import { downsample, nearest, smooth, ticks } from './downsample';
@@ -438,8 +438,7 @@ describe('placeEndLabels & textMeasurer', () => {
 });
 
 describe('confusionInk, areaOpacity, endMarks, and chart helpers', () => {
-  it('enforces confusion-matrix contrast >= 4.5:1 across dark/light themes and sharePct formatting', () => {
-    const tokens = JSON.parse(rawTokens);
+  it('enforces confusion-matrix contrast >= 4.5:1 across all built-in themes and sharePct formatting', () => {
     const rgb = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
     const lin = (c: number) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
     const gam = (c: number) => (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055);
@@ -454,13 +453,14 @@ describe('confusionInk, areaOpacity, endMarks, and chart helpers', () => {
     };
     const lum = (c: number[]) => { const [r, g, b] = c.map(lin) as [number, number, number]; return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
     const contrast = (a: number[], b: number[]) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
-    for (const theme of ['dark', 'light'] as const) {
-      const ink = toOklab(rgb(tokens.color[theme].text.primary)), panel = rgb(tokens.color[theme].bg.panel), base = toOklab(panel);
+    for (const id of themeIds) {
+      const { mode: theme, color } = themes[id], cutoff = rampFlip(themes[id]);
+      const ink = toOklab(rgb(color.text.primary)), panel = rgb(color.bg.panel), base = toOklab(panel);
       const cell = (v: number) => fromOklab(ink.map((x, k) => x * rampShare(v, theme) + base[k]! * (1 - rampShare(v, theme))));
       const [lo, hi] = theme === 'dark' ? [[1, 1, 1], [0, 0, 0]] : [[0, 0, 0], [1, 1, 1]];
       let worst = Infinity;
-      for (let i = 1; i <= 1000; i++) worst = Math.min(worst, contrast(labelHigh(i / 1000, theme) ? hi! : lo!, cell(i / 1000)));
-      expect(worst).toBeGreaterThanOrEqual(4.5);
+      for (let i = 1; i <= 1000; i++) worst = Math.min(worst, contrast(rampShare(i / 1000, theme) > cutoff ? hi! : lo!, cell(i / 1000)));
+      expect(worst, id).toBeGreaterThanOrEqual(4.5);
       const tones = [0.005, 0.02, 0.07, 0.1].map(cell);
       for (let i = 1; i < tones.length; i++) expect(contrast(tones[i]!, tones[i - 1]!)).toBeGreaterThanOrEqual(1.15);
       expect(rampShare(0.02, theme)).toBe(rampShare(0.04, theme));
@@ -489,7 +489,7 @@ describe('confusionInk, areaOpacity, endMarks, and chart helpers', () => {
       expect(modeValue(mode, '--chart-area-opacity-default')).toBe(themes[mode].color.chart.area_opacity);
       expect(modeValue(mode, '--chart-area-opacity')).toBe(themes[mode].color.chart.area_opacity);
     }
-    for (const [file, selector, property, before] of [['./LineChart.tsx', '.area-top', 'stop-opacity', 0.08], ['./Sparkline.tsx', '.a', 'opacity', 0.12]] as const) {
+    for (const [file, selector, property, before] of [['./LineChart.tsx', '.area-top', 'stop-opacity', 0.16], ['./Sparkline.tsx', '.a', 'opacity', 0.12]] as const) {
       const calc = new RegExp(`\\${selector} \\{[^}]*?${property}: (calc\\([^;]*\\));`).exec(read(file))![1]!;
       for (const id of themeIds) {
         const t = themes[id], vars = { '--chart-area-opacity': t.color.chart.area_opacity, '--chart-area-opacity-default': themes[t.mode].color.chart.area_opacity };

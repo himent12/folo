@@ -18,7 +18,8 @@ import Panel from '$lib/ui/Panel';
 import Progress from '$lib/ui/Progress';
 import Skeleton from '$lib/ui/Skeleton';
 import { tooltip } from '$lib/ui/tooltip';
-import { binAtConfidence, byWorstKept, heatLabelHigh, heatShare, labelCurves, labelPointAt, RELIABILITY_X, reliabilityPoints, reliabilityStrip, severityDomain, severityPoints } from '../charts';
+import { rampFlip } from '$lib/charts/rampInk';
+import { binAtConfidence, byWorstKept, heatShare, labelCurves, labelPointAt, RELIABILITY_X, reliabilityPoints, reliabilityStrip, severityDomain, severityPoints } from '../charts';
 import { unitTick } from '../dialogForm';
 import Preview from '../Preview';
 import {
@@ -407,6 +408,7 @@ export function RobustnessSection(props: { result: BenchResult; entry: BenchEntr
   const nameOf = (id: string) => condMeta(id)?.name ?? id;
   const groupOf = (id: string) => { const g = condMeta(id)?.group; return g ? GROUP_NAME[g] : ''; };
   const theme = () => prefs.resolvedTheme;
+  const flip = computed(() => rampFlip(prefs.activeTheme));
 
   const worst = computed(() => {
     const c = rows.get()[0], p = c?.points.reduce((a, b) => (b.retention < a.retention ? b : a), c.points[0]!);
@@ -507,7 +509,7 @@ export function RobustnessSection(props: { result: BenchResult; entry: BenchEntr
                         return (
                           <td class="sev">
                             {p() ? (
-                              <button type="button" class="cell num" class:on={on()} class:hi={heatLabelHigh(p()!.retention, theme())} style={{ '--s': heatShare(p()!.retention, theme()) }} tabindex={on() ? 0 : -1} aria-pressed={on()} aria-label={`${nameOf(c().condition)}, severity ${s()}: ${keptText(p()!.retention)} kept, mAP50-95 ${metric(p()!.map50_95)}`} onclick={() => chosen.set({ condition: c().condition, severity: s() })} onfocus={() => pointed.set(null)}>{keptText(p()!.retention)}</button>
+                              <button type="button" class="cell num" class:on={on()} class:hi={heatShare(p()!.retention, theme()) > flip.get()} style={{ '--s': heatShare(p()!.retention, theme()) }} tabindex={on() ? 0 : -1} aria-pressed={on()} aria-label={`${nameOf(c().condition)}, severity ${s()}: ${keptText(p()!.retention)} kept, mAP50-95 ${metric(p()!.map50_95)}`} onclick={() => chosen.set({ condition: c().condition, severity: s() })} onfocus={() => pointed.set(null)}>{keptText(p()!.retention)}</button>
                             ) : <span class="nil" aria-label={`Severity ${s()}: not in the plan`} />}
                           </td>
                         );
