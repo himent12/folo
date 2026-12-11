@@ -195,8 +195,10 @@ impl FoloApp {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let Some(b) = view_click.get() else { return };
+                    this.focus_key("label-stage", window, cx);
+                    this.label.editor.end_nudge();
                     let (ix, iy) =
                         to_image(b, dims, Fit::Contain, this.label.zoom, this.label.pan, ev.position);
                     let px_pos = (f32::from(ev.position.x), f32::from(ev.position.y));

@@ -6,7 +6,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ScreenDivExt, cls_name, col, hstack, sm, vstack, xs, xs_tnum};
+use super::{ScreenDivExt, cls_name, col, hstack, sm, sync_disabled_focus, vstack, xs, xs_tnum};
 use crate::api::{BBox, LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -23,14 +23,27 @@ impl FoloApp {
         draft_boxes: &[BBox],
         draft_rev: &str,
         sel_box: Option<usize>,
-        dirty: bool,
         disabled: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (jid, img_id) = (job.id.clone(), active.id.clone());
         let confirming_img = self.label.confirm_delete_image.as_ref() == Some(&(jid.clone(), img_id.clone()));
+        let add_off = self.label_add_box_blocked(&jid, active);
+        sync_disabled_focus(self, "label-add-box", add_off.is_some(), window, cx);
         let mut ui = self.kit(window, cx);
+        let add_box = ui.opt_tip(
+            "label-add-box",
+            "Add box",
+            Btn::Secondary,
+            Some("icons/plus.svg"),
+            add_off,
+            (
+                "Add a box in the centre of the view. Move with arrows, resize with Ctrl + arrows.",
+                Some("N on canvas"),
+            ),
+            FoloApp::add_label_box,
+        );
         let remove_img_btn = if disabled {
             ui.dis("label-rm-img", "Remove image", Btn::Secondary, None, "Busy")
         } else {
@@ -76,8 +89,13 @@ impl FoloApp {
                     )
                     .child(xs_tnum(t.text_tertiary, coords));
                 let (img_for_row, rev_for_row) = (img_id.clone(), draft_rev.to_string());
-                ui.bind_any(row, &format!("label-box-{i}"), radius::SM, move |this, _, cx| {
+                ui.bind_any(row, &format!("label-box-{i}"), radius::SM, move |this, w, cx| {
                     this.toggle_label_box(img_for_row.clone(), i, rev_for_row.clone());
+                    if this.label.selected_box.is_some() {
+                        this.label.show_boxes = true;
+                        this.label.editor.tool = crate::label::EditTool::Select;
+                        this.focus_key_and_reveal("label-stage", w, cx);
+                    }
                     cx.notify();
                 })
             })
@@ -158,14 +176,18 @@ impl FoloApp {
             .child(
                 div()
                     .px(px(10.))
-                    .h(px(32.))
+                    .h(px(40.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
                     .rule_b(t)
-                    .child(overline(t, if dirty { "Boxes · edited" } else { "Boxes" }))
-                    .child(xs_tnum(t.text_tertiary, draft_boxes.len().to_string())),
+                    .child(
+                        hstack(6.)
+                            .child(overline(t, "Boxes"))
+                            .child(xs_tnum(t.text_tertiary, draft_boxes.len().to_string())),
+                    )
+                    .child(add_box),
             )
             .child(
                 vstack(2.)

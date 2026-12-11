@@ -329,10 +329,13 @@ pub struct LabelEditor {
     pub hover_move: bool,
     pub changed_elsewhere: bool,
     pub pending_switch: Option<PendingImageSwitch>,
+    // Only OS repeats of the same gesture may reuse the last undo snapshot.
+    repeat: Option<(usize, TransformKind, i8, i8)>,
 }
 
 impl LabelEditor {
     pub(super) fn clear_drag(&mut self) {
+        self.end_nudge();
         (self.drawing, self.transforming, self.hover_handle, self.hover_move) = (None, None, None, false);
     }
 
@@ -480,6 +483,54 @@ impl LabelEditor {
     /// Replaces `draft[index]` with `next_box` (used by Move and Resize), pushing one undo step.
     pub fn update_box(&mut self, index: usize, next_box: BBox) -> bool {
         index < self.draft.len() && self.edit_draft(|next| next[index] = next_box)
+    }
+
+    /// End the current key gesture when focus, selection, or editability changes.
+    pub(crate) fn end_nudge(&mut self) {
+        self.repeat = None;
+    }
+
+    /// Move or resize one selected box. A held arrow is a single undoable gesture.
+    pub(super) fn nudge(
+        &mut self,
+        index: usize,
+        delta: (i8, i8),
+        resize: bool,
+        held: bool,
+        dims: (f32, f32),
+    ) -> bool {
+        let Some(&orig) = self.draft.get(index) else { return false };
+        let (dx, dy) = delta;
+        let kind = if resize {
+            TransformKind::Resize(if dx != 0 { ResizeHandle::E } else { ResizeHandle::S })
+        } else {
+            TransformKind::Move
+        };
+        let gesture = (index, kind, dx, dy);
+        if held && self.repeat != Some(gesture) {
+            return false;
+        }
+        if !held {
+            self.end_nudge();
+        }
+        let (w, h) = dims;
+        let (x, y) = (f32::from(dx), f32::from(dy));
+        let next = match kind {
+            TransformKind::Move => apply_box_move(orig, x, y, w, h),
+            TransformKind::Resize(edge) => apply_box_resize(orig, edge, (x, y), w, h),
+        };
+        if next == orig {
+            return false;
+        }
+        if held {
+            self.draft[index] = next;
+            self.draft_gen += 1;
+            self.reconcile_clean(false);
+        } else {
+            self.update_box(index, next);
+            self.repeat = Some(gesture);
+        }
+        true
     }
 
     /// Deletes `draft[index]`. Returns `true` if a box was removed.
@@ -640,6 +691,27 @@ mod tests {
             error: None,
             reviewed: false,
         }
+    }
+
+    #[test]
+    fn nudges_at_edges_do_not_create_history_or_join_an_unrelated_edit() {
+        let mut ed = LabelEditor::default();
+        let b = bb(1, 0., 0., 6., 7.);
+        ed.sync_image("job", &sample_image("img", vec![b]), 2, false);
+        let dims = (12., 12.);
+        assert!(!ed.nudge(0, (-10, 0), false, false, dims));
+        assert!(!ed.nudge(0, (10, 0), false, true, dims));
+        assert!(!ed.can_undo());
+        assert!(ed.nudge(0, (10, 0), false, false, dims));
+        assert_eq!(ed.draft[0], bb(1, 6., 0., 12., 7.));
+        assert!(!ed.nudge(0, (10, 0), false, true, dims));
+        assert!(ed.nudge(0, (0, 10), true, false, dims));
+        assert!(ed.nudge(0, (-10, 0), true, false, dims));
+        assert_eq!(ed.draft[0], bb(1, 6., 0., 10., 12.));
+        assert_eq!(ed.undo.len(), 3);
+        assert!(ed.undo());
+        assert!(!ed.nudge(0, (-10, 0), true, true, dims));
+        assert!(ed.redo());
     }
 
     #[test]

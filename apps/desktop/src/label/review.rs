@@ -1,7 +1,7 @@
 //! Interactive review actions, keyboard shortcuts, guarded navigation, stage drag handlers,
 //! and sequence accelerators (`U` next unlabeled, `Ctrl+D` duplicate box, `P` copy previous frame).
 
-use folo_ui::Context;
+use folo_ui::{Context, KeyDownEvent, Window};
 
 use super::editor::{
     EditTool, LabelEditor, MIN_BOX_PX, PendingImageSwitch, PendingRouteNav, clamp_box_coords,
@@ -154,6 +154,148 @@ impl FoloApp {
         Some((sel, im))
     }
 
+    /// Guard both activation and rendering so a stale control cannot rebind a dirty editor.
+    pub(crate) fn label_edit_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
+        let ed = &self.label.editor;
+        if !ed.is_for(job_id, &im.id) || self.label.selected_image.as_deref() != Some(&im.id) {
+            Some("Select an image first")
+        } else if im.status == LabelImageStatus::Labeling {
+            Some("Agent is labeling this image")
+        } else if self.label.mutating {
+            Some("Saving…")
+        } else if ed.changed_elsewhere {
+            Some("Resolve the server changes first")
+        } else if ed.pending_switch.is_some() {
+            Some("Choose whether to stay on this image first")
+        } else if ed.drawing.is_some() || ed.transforming.is_some() {
+            Some("Finish the current drag first")
+        } else if self.label.confirm_delete_job.is_some() || self.label.confirm_delete_image.is_some() {
+            Some("Finish or cancel deletion first")
+        } else if self.label.add_folder.is_some()
+            || self.label.export_ds.is_some()
+            || self.label.new_job.is_some()
+        {
+            Some("Finish or cancel the open form first")
+        } else {
+            None
+        }
+    }
+
+    /// Additional constraints for inserting a new, minimum-size box.
+    pub(crate) fn label_add_box_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
+        self.label_edit_blocked(job_id, im).or_else(|| {
+            if im.width.min(im.height) < MIN_BOX_PX as u32 {
+                Some("Image is too small for a box")
+            } else if self.label_job_by_id(job_id).is_none_or(|j| j.classes.is_empty()) {
+                Some("No drawing classes available")
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Insert an editable box at the centre of the current view, even when zoomed.
+    pub(crate) fn add_label_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let crate::app::Route::LabelJob(job_id) = &self.route else { return };
+        let Some(image_id) = self.label.selected_image.clone() else { return };
+        let Some(im) = self.label_image_by_id(job_id, &image_id) else { return };
+        if self.label_add_box_blocked(job_id, im).is_some() {
+            return;
+        }
+        let (w, h) = (im.width as f32, im.height as f32);
+        let (x, y) = self
+            .label
+            .stage_view
+            .get()
+            .and_then(|b| self.stage_image_point(b.center()))
+            .unwrap_or((w * 0.5, h * 0.5));
+        let span = |centre: f32, limit: f32| {
+            let size = (limit * 0.25 / self.label.zoom).round().clamp(MIN_BOX_PX, limit);
+            let start = (centre - size * 0.5).round().clamp(0., limit - size);
+            (start, start + size)
+        };
+        let ((x1, x2), (y1, y2)) = (span(x, w), span(y, h));
+        let class = self.label.editor.draw_class;
+        let index = self.label.editor.add_box(BBox { class, x1, y1, x2, y2 });
+        self.focus_label_box(&image_id, index, window, cx);
+    }
+
+    fn focus_label_box(&mut self, image: &str, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.label.show_boxes = true;
+        self.label.editor.tool = EditTool::Select;
+        self.label.editor.end_nudge();
+        self.label.boxes_scroll.scroll_to_item(index);
+        self.select_draft_box(image, index, cx);
+        self.focus_key_and_reveal("label-stage", window, cx);
+    }
+
+    /// Only the focused canvas owns box keys. Unselected horizontal arrows still step images.
+    pub(crate) fn label_canvas_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        let m = ev.keystroke.modifiers;
+        if m.alt
+            || m.platform
+            || self.modal_open()
+            || self.palette.is_some()
+            || self.menu_open.is_some()
+            || self.any_text_input_focused(window, cx)
+        {
+            return;
+        }
+        let crate::app::Route::LabelJob(job_id) = &self.route else { return };
+        let Some(image_id) = self.label.selected_image.clone() else { return };
+        let Some(im) = self.label_image_by_id(job_id, &image_id) else { return };
+        if !m.control && !m.shift && matches!(key, "n" | "N" | "[" | "]") {
+            cx.stop_propagation();
+            if ev.is_held || self.label_edit_blocked(job_id, im).is_some() {
+                return;
+            }
+            let n = self.label.editor.draft.len();
+            if matches!(key, "n" | "N") {
+                self.add_label_box(window, cx);
+            } else if n > 0 {
+                let idx = self.label.selected_box.as_ref().map(|s| s.index);
+                let next =
+                    if key == "[" { (idx.unwrap_or(0) + n - 1) % n } else { idx.map_or(0, |i| (i + 1) % n) };
+                self.focus_label_box(&image_id, next, window, cx);
+            }
+            return;
+        }
+        let step = if m.shift { 10 } else { 1 };
+        let delta = match key {
+            "left" => (-step, 0),
+            "right" => (step, 0),
+            "up" => (0, -step),
+            "down" => (0, step),
+            _ => return,
+        };
+        if self.label.selected_box.is_none()
+            && !ev.is_held
+            && !m.shift
+            && !m.control
+            && self.label.editor.drawing.is_none()
+            && self.label.editor.pending_switch.is_none()
+        {
+            return;
+        }
+        cx.stop_propagation();
+        if !self.label.show_boxes || self.label_edit_blocked(job_id, im).is_some() {
+            self.label.editor.end_nudge();
+            return;
+        }
+        let job_id = job_id.clone();
+        let Some((sel, im)) = self.prepare_selected_box(&job_id, &image_id, "editing", cx) else { return };
+        let dims = (im.width as f32, im.height as f32);
+        if self.label.editor.nudge(sel.index, delta, m.control, ev.is_held, dims) {
+            self.select_draft_box(&image_id, sel.index, cx);
+        }
+    }
+
     fn guard_dirty_switch(&mut self, switch: PendingImageSwitch, cx: &mut Context<Self>) -> bool {
         if self.label.editor.is_dirty() {
             self.label.editor.pending_switch = Some(switch);
@@ -254,7 +396,7 @@ impl FoloApp {
             "left" => self.request_step_label_image(job_id, -1, cx),
             "right" | "s" | "S" => self.request_step_label_image(job_id, 1, cx),
             "p" | "P" => self.copy_prev_frame_label_boxes(job_id, &active_id, cx),
-            "a" | "A" => self.approve_label_image(job_id, &active_id, true, cx),
+            "a" | "A" => self.approve_label_image(job_id, &active_id, cx),
             "d" | "D" => {
                 self.label.editor.cancel_draw();
                 self.label.editor.cancel_transform();

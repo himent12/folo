@@ -56,10 +56,10 @@ impl FoloApp {
                     .child(group(
                         "Review",
                         &[
-                            ("Step", "← / →"),
+                            ("Step without selection", "← / →"),
                             ("Skip", "S"),
                             ("Next unlabeled", "U"),
-                            ("Approve & next", "A"),
+                            ("Approve, save or next", "A"),
                             ("Show boxes", "B"),
                             ("Show labels", "L"),
                             ("Zoom", "− / +"),
@@ -78,6 +78,17 @@ impl FoloApp {
                             ("Redo", "Ctrl Shift Z"),
                             ("Save", "Ctrl S"),
                         ],
+                    ))
+                    .child(group(
+                        "Focused canvas",
+                        &[
+                            ("Add box", "N"),
+                            ("Select previous / next", "[ / ]"),
+                            ("Clear selection", "Esc"),
+                            ("Move box", "Arrows"),
+                            ("Resize box", "Ctrl + arrows"),
+                            ("Step by 10 pixels", "Hold Shift"),
+                        ],
                     ));
                 button
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -87,7 +98,7 @@ impl FoloApp {
                         }
                     }))
                     .child(
-                        div().absolute().right_0().top(px(36.)).w(px(474.)).child(
+                        div().absolute().right_0().top(px(36.)).w(px(706.)).child(
                             folo_ui::deferred(
                                 folo_ui::anchored().snap_to_window_with_margin(px(8.)).child(help),
                             )
@@ -305,6 +316,20 @@ impl FoloApp {
             None => "Outside filter".into(),
         };
         let (locked, busy) = (active.status == LabelImageStatus::Labeling, self.label.mutating);
+        let reviewed = active.reviewed && active.status == LabelImageStatus::Labeled;
+        let advance_off = self.label_edit_blocked(&jid, &active);
+        let unreview_off =
+            advance_off.or(dirty.then_some("Save or discard edits before changing review status"));
+        if reviewed {
+            sync_disabled_focus(self, "label-unreview", unreview_off.is_some(), window, cx);
+            if self.fh("label-skip", cx).is_focused(window) {
+                window.focus(&self.fh("label-stage", cx));
+            }
+        } else if self.fh("label-unreview", cx).is_focused(window)
+            || self.fh("label-unreview-disabled", cx).is_focused(window)
+        {
+            window.focus(&self.fh("label-stage", cx));
+        }
         let prev_labeled = previous_labeled_frame(&all_images, &active.id);
         let (undo_dis, redo_dis, dup_dis, copy_prev_dis, discard_dis, save_dis) = (
             !can_undo || locked || busy,
@@ -323,7 +348,7 @@ impl FoloApp {
             ("label-discard", discard_dis),
             ("label-save", save_dis),
             ("label-del-box", dup_dis),
-            ("label-approve", locked || busy),
+            ("label-approve", advance_off.is_some()),
         ] {
             sync_disabled_focus(self, key, disabled, window, cx);
         }
@@ -332,7 +357,13 @@ impl FoloApp {
         let (tool_idx, show_boxes) =
             (usize::from(self.label.editor.tool == EditTool::Draw), self.label.show_boxes);
         let prev_file = prev_labeled.map(|p| p.file.clone()).unwrap_or_default();
-        let approve_label = if dirty { "Save & next" } else { "Approve & next" };
+        let approve_label = if dirty {
+            "Save & next"
+        } else if reviewed {
+            "Next"
+        } else {
+            "Approve & next"
+        };
         let locked_why = |other: &'static str| if locked { "Agent is labeling this image" } else { other };
         let locked_busy_why = |other: &'static str| {
             if locked {
@@ -345,7 +376,7 @@ impl FoloApp {
         };
         let iid: SharedString = active.id.clone().into();
         let review_header = {
-            let compact = review_w < 960.;
+            let compact = review_w < 1024.;
             let mut ui = self.kit(window, cx);
             type ImgFn = fn(&mut FoloApp, &str, &str, &mut Context<FoloApp>);
             let mut img_opt = |k: &str,
@@ -422,28 +453,31 @@ impl FoloApp {
             );
             let approve_tip = if dirty {
                 "Save edits, mark reviewed, and open next image"
+            } else if reviewed {
+                "Open next image"
             } else {
                 "Mark reviewed and open next image"
             };
-            let approve_btn = if locked || busy {
-                ui.dis(
-                    "label-approve",
-                    approve_label,
-                    if dirty || !active.reviewed { Btn::Primary } else { Btn::Secondary },
-                    Some("icons/check.svg"),
-                    locked_why("Saving…"),
-                )
-            } else {
+            let unreview_btn = reviewed.then(|| {
                 img_opt(
-                    "label-approve",
-                    approve_label,
-                    if !dirty && !active.reviewed { Btn::Primary } else { Btn::Secondary },
-                    Some("icons/check.svg"),
+                    "label-unreview",
+                    "Mark not reviewed",
+                    Btn::Secondary,
                     None,
-                    (approve_tip.into(), Some("A")),
-                    |this, j, i, cx| this.approve_label_image(j, i, true, cx),
+                    unreview_off,
+                    ("Return this image to the review queue without changing boxes".into(), None),
+                    FoloApp::mark_label_not_reviewed,
                 )
-            };
+            });
+            let approve_btn = img_opt(
+                "label-approve",
+                approve_label,
+                if !dirty { Btn::Primary } else { Btn::Secondary },
+                Some(if reviewed && !dirty { "icons/arrow-right.svg" } else { "icons/check.svg" }),
+                advance_off,
+                (approve_tip.into(), Some("A")),
+                FoloApp::approve_label_image,
+            );
             let step_ico = |ui: &mut super::ScreenUi<'_, '_, '_, '_>, k, ic, h, d| {
                 let j = jid.clone();
                 ui.ico(k, ic, h, move |this, _, cx| this.request_step_label_image(&j, d, cx))
@@ -469,8 +503,10 @@ impl FoloApp {
                 ("Jump to the next pending or failed image in sequence", Some("U")),
                 move |this, _, cx| this.request_jump_next_unlabeled(&j_unlab, cx),
             );
-            let skip_btn = ui.sec("label-skip", "Skip", Some("icons/arrow-right.svg"), move |this, _, cx| {
-                this.request_step_label_image(&j_skip, 1, cx)
+            let skip_btn = (!reviewed).then(|| {
+                ui.sec("label-skip", "Skip", Some("icons/arrow-right.svg"), move |this, _, cx| {
+                    this.request_step_label_image(&j_skip, 1, cx)
+                })
             });
             let boxes_btn = ui.ico(
                 "label-toggle-boxes",
@@ -553,7 +589,8 @@ impl FoloApp {
                             hstack(6.)
                                 .flex_none()
                                 .child(next_unlabeled_btn)
-                                .child(skip_btn)
+                                .children(skip_btn)
+                                .children(unreview_btn)
                                 .child(approve_btn),
                         ),
                 )
@@ -591,7 +628,6 @@ impl FoloApp {
             &draft_boxes,
             &draft_rev,
             sel_box,
-            dirty,
             locked || busy,
             window,
             cx,
@@ -600,6 +636,18 @@ impl FoloApp {
         let height = f32::from(window.viewport_size().height);
         let inset = if height < 700. { 8. } else { 12. };
         let stage_h = (height - 368.).clamp(280., 640.);
+        let stage_focus = self.fh("label-stage", cx);
+        if !stage_focus.is_focused(window) || sel_box.is_none() || advance_off.is_some() || !show_boxes {
+            self.label.editor.end_nudge();
+        }
+        let canvas = div()
+            .grow()
+            .relative()
+            .h(px(stage_h))
+            .track_focus(&stage_focus)
+            .on_key_down(cx.listener(Self::label_canvas_key))
+            .child(stage)
+            .when(self.ring(&stage_focus, window), |d| d.child(crate::app::focus_ring(t, radius::MD)));
         let stage_area = vstack(inset)
             .pad_xy(12., inset)
             .child(
@@ -607,12 +655,24 @@ impl FoloApp {
                     .flex()
                     .items_start()
                     .gap(px(12.))
-                    .child(div().grow().h(px(stage_h)).child(stage))
+                    .child(canvas)
                     .child(w_fix(216.).h(px(stage_h)).child(box_rail)),
             )
             .child(filmstrip);
-        let stage_panel =
-            panel_col(t).id("label-review-panel").child(review_header).children(notices).child(stage_area);
+        let stage_panel = panel_col(t)
+            .id("label-review-panel")
+            .capture_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
+                // Holding a button or A must not approve the next frame after a save completes.
+                if ev.is_held
+                    && this.menu_open.is_none()
+                    && matches!(ev.keystroke.key.as_str(), "enter" | "space" | "a" | "A")
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(review_header)
+            .children(notices)
+            .child(stage_area);
         vstack(12.).child(filter_bar).child(stage_panel).into_any_element()
     }
 }
