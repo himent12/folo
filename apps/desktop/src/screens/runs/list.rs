@@ -225,7 +225,7 @@ impl FoloApp {
             .enumerate()
             .map(|(i, r)| {
                 let ds = self.store.run_dataset_name(r);
-                let stale = self.store.run_is_stale(r.status);
+                let stale = self.store.run_is_stale(r);
                 let dur = if stale {
                     "–".into()
                 } else {

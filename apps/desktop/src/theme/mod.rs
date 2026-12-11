@@ -147,6 +147,11 @@ impl Theme {
         self.mode == Mode::Dark
     }
 
+    /// Subtle shading past the latest sample. Preserve the theme's translucent hover tint.
+    pub fn chart_future(&self) -> Hsla {
+        fade(self.bg_hover, 0.42)
+    }
+
     /// Class `i`'s colour for `surface`: raw palette on photos, darkened stroke on light panels.
     pub fn class_on(&self, i: u32, surface: Surface) -> Hsla {
         match surface {
@@ -552,6 +557,17 @@ mod tests {
 
     fn write_file(folder: &Path, name: &str, body: impl AsRef<[u8]>) {
         std::fs::write(folder.join(name), body).unwrap();
+    }
+
+    #[test]
+    fn planned_epochs_keep_series_labels_legible() {
+        for t in all_builtin() {
+            let background = over(t.bg_inset, t.chart_future());
+            for ink in [t.chart_text[1], t.chart_text[4], t.chart_text[3], t.text_primary] {
+                let ratio = contrast(ink, background);
+                assert!(ratio >= 4.5, "{:?} loss labels on planned epochs: {ratio}", t.id);
+            }
+        }
     }
 
     #[test]

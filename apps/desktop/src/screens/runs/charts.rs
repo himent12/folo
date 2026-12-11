@@ -45,7 +45,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        let stale = self.store.run_is_stale(r.status);
+        let stale = self.store.run_is_stale(r);
         let live = !stale && r.status == RunStatus::Running;
         let end = run_end(r.status, stale);
         let trail = end.trailing();
@@ -278,6 +278,24 @@ impl FoloApp {
             })
             .collect();
 
+        let plot = |spec: LineChart, validation: bool| {
+            if spec.series.iter().any(|s| !s.points.is_empty()) {
+                return line_chart(&t, spec);
+            }
+            let message = match (r.status.is_active(), validation) {
+                (true, true) => "Waiting for the first validation.",
+                (true, false) => "Waiting for training steps.",
+                (false, true) => "No validation results recorded.",
+                (false, false) => "No steps recorded for this metric.",
+            };
+            div()
+                .h(px(spec.height))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(text(ty::BASE, t.text_secondary).child(message))
+                .into_any_element()
+        };
         let card = |title: &str, sub: &str, extra: AnyElement, chart: AnyElement| {
             panel(&t).grow_min0().child(chart_section(&t, title, sub, extra, chart, short))
         };
@@ -404,14 +422,14 @@ impl FoloApp {
                     .children(x_switch),
             ),
             map_legend,
-            line_chart(&t, map),
+            plot(map, true),
             if map_footer { 4. } else { 6. },
             map_footer.then(|| text(ty::SM, t.text_tertiary).ellipsis().child(map_caption)),
         );
         let loss_card = custom_card(
             panel_header(&t, "Training loss").child(hstack(6.).child(loss_smooth_seg).child(loss_scale_seg)),
             loss_legend,
-            line_chart(&t, loss),
+            plot(loss, false),
             4.,
             Some(text(ty::SM, t.text_tertiary).tnum().ellipsis().child(loss_caption)),
         );
@@ -428,15 +446,15 @@ impl FoloApp {
                     "Precision / Recall",
                     &zoom(&pr_caption(pr_conf, split, true), pr_max),
                     pr_legend,
-                    line_chart(&t, pr),
+                    plot(pr, true),
                 )
                 .into_any_element(),
-                card("Learning rate", &lr_caption, lr_legend, line_chart(&t, lr)).into_any_element(),
+                card("Learning rate", &lr_caption, lr_legend, plot(lr, false)).into_any_element(),
                 0.6,
                 0.4,
             ))
             .child(
-                card("Throughput", "per step · images / sec", ips_legend, line_chart(&t, ips))
+                card("Throughput", "per step · images / sec", ips_legend, plot(ips, false))
                     .into_any_element(),
             );
 

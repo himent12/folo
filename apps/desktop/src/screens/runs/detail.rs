@@ -251,7 +251,7 @@ impl FoloApp {
                 &t,
                 &r,
                 &format!("hdr-{}", r.id),
-                self.store.run_is_stale(r.status),
+                self.store.run_is_stale(&r),
             )))
             .when_some(spot_badge, |d, (ic, label, tone)| {
                 d.child(div().flex_none().child(badge_icon(&t, ic, label, tone)))
@@ -282,7 +282,7 @@ impl FoloApp {
         }
         if let Some(c) = r.cloud.clone() {
             body = body.child(self.cloud_run_panel(&r, &c, now, window, cx));
-        } else if r.status == RunStatus::Queued && !self.store.run_is_stale(r.status) {
+        } else if r.status == RunStatus::Queued && !self.store.run_is_stale(&r) {
             let runs = self.store.runs.ready().map_or(&[][..], Vec::as_slice);
             let ahead = crate::api::training_now(runs, &r.id).map(|a| (a.name.as_str(), a.eta_s));
             body = body.child(notice_panel(
@@ -307,6 +307,28 @@ impl FoloApp {
             _ => Err(None),
         });
         match data {
+            Some(Ok((d, _, _, _)))
+                if d.loss.iter().all(|points| points.is_empty())
+                    && d.ips.is_empty()
+                    && d.lr.is_empty()
+                    && d.map50_95.is_empty()
+                    && d.map50.is_empty()
+                    && d.precision.is_empty()
+                    && d.recall.is_empty() =>
+            {
+                let (title, detail) = if r.status.is_active() {
+                    (
+                        "Waiting for metrics",
+                        "Loss and throughput appear after the first training step. Accuracy follows the first validation.",
+                    )
+                } else {
+                    (
+                        "No metrics recorded",
+                        "This run ended without reporting a training step or validation result.",
+                    )
+                };
+                body = body.child(notice_panel(&t, "icons/activity.svg", title.into(), detail.into()));
+            }
             Some(Ok((d, ips, last, prev))) => {
                 let window_w = f32::from(window.viewport_size().width);
                 body = body
@@ -398,7 +420,7 @@ impl FoloApp {
         let t = theme(cx);
         let (narrow, compact) = (window_w < 1000., short);
         let big = if narrow { ty::XL } else { KPI_VALUE };
-        let stale = self.store.run_is_stale(r.status);
+        let stale = self.store.run_is_stale(r);
         let live = !stale && r.status == RunStatus::Running;
         let unstarted = r.status == RunStatus::Queued && r.epoch == 0;
         let delta = match (last, prev) {

@@ -426,7 +426,7 @@ impl FoloApp {
             }
             s = s
                 .width(if slot == 0 { 2.0 } else { 1.6 })
-                .end(run_end(run.status, self.store.run_is_stale(run.status)));
+                .end(run_end(run.status, self.store.run_is_stale(run)));
             match slot {
                 1 => s.dashed(),
                 2 => s.dotted(),
@@ -670,8 +670,7 @@ impl FoloApp {
             |f: &dyn Fn(usize, &Run) -> AnyElement| chosen.iter().enumerate().map(|(i, r)| f(i, r)).collect();
 
         let status_cells = map_cells(&|_, r| {
-            status_dot(&t, r, &format!("cmp-st-{}", r.id), self.store.run_is_stale(r.status))
-                .into_any_element()
+            status_dot(&t, r, &format!("cmp-st-{}", r.id), self.store.run_is_stale(r)).into_any_element()
         });
         let best_cells = map_cells(&|i, r| match &r.best {
             None => dash(),
@@ -724,7 +723,7 @@ impl FoloApp {
         let dur_cells = map_cells(&|_, r| {
             tnum_sm(
                 t.text_secondary,
-                if self.store.run_is_stale(r.status) {
+                if self.store.run_is_stale(r) {
                     "–".into()
                 } else {
                     duration_of(r, now).map_or_else(|| "–".into(), time::duration)

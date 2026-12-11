@@ -77,13 +77,24 @@ fn inspection_rows(height: f32, width: f32, (iw, ih): (f32, f32)) -> usize {
     ((height - chrome - fitted - 44.) / 32.).clamp(0., 5.) as usize
 }
 
-fn comparison_preview(t: &Theme, summary: &CompareSummary, limit: usize) -> Option<AnyElement> {
+fn comparison_preview(
+    t: &Theme,
+    summary: &CompareSummary,
+    limit: usize,
+    delta_link: impl FnOnce() -> AnyElement,
+) -> Option<AnyElement> {
     if limit == 0 || summary.count_a.is_none() || summary.count_b.is_none() || summary.classes.is_empty() {
         return None;
     }
+    let total = summary.classes.len();
+    let heading = if total > limit {
+        format!("Top changes · {limit} of {total}")
+    } else {
+        "Detections by class".into()
+    };
     let titles = row(12.)
         .h(px(36.))
-        .child(label_med(t, "Detections by class").flex_1())
+        .child(row(8.).grow_min0().child(label_med(t, heading).min_w_0().ellipsis()).child(delta_link()))
         .child(right_tnum(t.text_tertiary, 72., "Model A"))
         .child(right_tnum(t.text_tertiary, 72., "Model B"))
         .child(right_tnum(t.text_tertiary, 70., "Change"));
@@ -202,7 +213,12 @@ impl FoloApp {
             if self.play_zoom <= 1.0 && batch_strip.is_none() && self.store.health.error().is_none() {
                 let available = f32::from(window.viewport_size().height);
                 let rows = inspection_rows(available, stage_w, dims);
-                comparison_preview(&t, summary, rows)
+                comparison_preview(&t, summary, rows, || {
+                    self.play_ctx(window, cx).link(&t, "play-all-deltas", "View Delta", 0., |a, w, cx| {
+                        a.play_compare.side_tab = CompareSideTab::Summary;
+                        a.focus_key_and_reveal("play-compare-tab", w, cx);
+                    })
+                })
             } else {
                 None
             };

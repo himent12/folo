@@ -17,7 +17,7 @@ use crate::ui::*;
 
 impl FoloApp {
     pub(super) fn live_panel(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let stale = self.store.run_is_stale(r.status);
+        let stale = self.store.run_is_stale(r);
         let eta = if stale { None } else { r.eta_s };
         let hero_h = hero_height(window);
         let (card_pad, card_pad_y) = (16., if hero_h < 120. { 12. } else { 16. });
@@ -45,6 +45,21 @@ impl FoloApp {
                 .map(|d| format!("{} elapsed", time::duration(d)))
         };
         let (chart, legend_el, ips, map_now) = match data {
+            Some((d, step, _)) if d.map50_95.is_empty() && d.map50.is_empty() => (
+                div()
+                    .h(px(hero_h + 16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(ty::BASE, t.text_secondary)
+                            .child("Accuracy appears after the first validation."),
+                    )
+                    .into_any_element(),
+                div().into_any_element(),
+                step.map(|s| s.imgs_per_s).filter(|v| v.is_finite()).or(ips_latest),
+                None,
+            ),
             Some((d, step, epoch)) => {
                 let (hover, view, total) = (self.chart_hover, cx.entity().downgrade(), r.epochs as f32);
                 let on_hover: crate::charts::HoverFn = Rc::new(move |f, _, cx| {

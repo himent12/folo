@@ -317,6 +317,7 @@ pub const ALL: &[&str] = &[
     "label-job+light", "world", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
+    "cloud-connect+colab", "cloud-connect+colab+light",
     "cloud-disconnect", "cloud-disconnect+light", "cloud-terminate", "cloud-terminate+light",
     "new-run+cloud", "new-run+cloud+light", "run-cloud+syncing", "run-cloud+training",
     "run-cloud+training+light", "run-cloud+released", "run-cloud+silent", "run-cloud+preempted",
@@ -340,7 +341,7 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("settings", &["reference", "bottom"]),
     ("bench-design", &["proposal"]),
     ("bench-entry", &["bottom"]),
-    ("cloud-connect", &["remote", "rejected"]),
+    ("cloud-connect", &["remote", "colab", "rejected"]),
     ("run-cloud", &["syncing", "training", "released", "no-history"]),
 ];
 
@@ -560,8 +561,11 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
     match screen {
         "cloud-connect" => {
             app.open_connect(window, cx);
-            if s.has("remote") {
-                app.set_connect_provider(1, cx);
+            if let Some(provider) = ["remote", "colab"].into_iter().find(|name| s.has(name))
+                && let Some(index) =
+                    app.cloud.providers.ready().and_then(|ps| ps.iter().position(|p| p.id == provider))
+            {
+                app.set_connect_provider(index, cx);
             }
             if s.has("rejected") {
                 if let Some(f) = app.cloud.connect.as_ref() {

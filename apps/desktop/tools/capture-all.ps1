@@ -23,7 +23,7 @@ $capture = Join-Path $PSScriptRoot "capture.ps1"
 $scenarios = @(& $Exe --list-scenarios | Where-Object { $_ })
 if ($Only.Count -gt 0) { $scenarios = @($scenarios | Where-Object { $Only -contains $_ }) }
 # The extra sizes, as in shoot-all.ps1.
-$minSet = @("overview", "overview+empty", "run-live", "run-live+charts-focus", "dataset", "playground", "models", "new-run", "settings+cloud", "settings+cloud+trouble", "cloud-connect", "cloud-connect+remote", "new-run+cloud", "run-cloud+syncing", "run-cloud+training")
+$minSet = @("overview", "overview+empty", "run-live", "run-live+charts-focus", "dataset", "playground", "models", "new-run", "settings+cloud", "settings+cloud+trouble", "cloud-connect", "cloud-connect+remote", "cloud-connect+colab", "new-run+cloud", "run-cloud+syncing", "run-cloud+training")
 $wideSet = @("overview", "overview+empty", "run-live", "model", "settings+cloud", "run-cloud+training")
 $jobs = New-Object System.Collections.Generic.List[object]
 foreach ($s in $scenarios) { $jobs.Add(@($s, 1280, 800)) }

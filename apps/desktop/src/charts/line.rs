@@ -496,7 +496,7 @@ fn paint_line_chart(
     {
         let now = last_x(&spec.series);
         let fx = ctx.sx(if now.is_finite() { now.clamp(x0, x1) } else { *from }).max(plot.left());
-        paint_rect(window, fx, plot.top(), plot.right() - fx, plot.size.height, alpha(t.bg_hover, 0.42));
+        paint_rect(window, fx, plot.top(), plot.right() - fx, plot.size.height, t.chart_future());
         paint_rect(window, fx, plot.top(), px(1.), plot.size.height, t.line_default);
         if let Some(fitted) = elide_text(window, label, annot_size, (plot.size.width - px(10.)).max(px(0.))) {
             let w = text_width(window, &fitted, annot_size);

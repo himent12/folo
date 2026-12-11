@@ -49,7 +49,7 @@ impl FoloApp {
                     .child(heads)
                     .children(runs.into_iter().map(|r| {
                         let created_at = time::parse(&r.created);
-                        let stale = self.store.run_is_stale(r.status);
+                        let stale = self.store.run_is_stale(&r);
                         let progress_el = w_fix(PROG_W).map(|d| {
                             if r.status == crate::api::RunStatus::Queued {
                                 d.child(

@@ -189,6 +189,10 @@ fn cloud_phases_billing_warnings_silent_worker_ledger_and_spot_preemption() {
     h.read(|t| {
         let c = cloud_run(t);
         assert_eq!(c.phase, CP::Training);
+        let mut run = t.store.run("run_c2e1").unwrap().clone();
+        assert!(t.store.run_is_stale(&run));
+        run.cloud.as_mut().unwrap().unanswered_since = None;
+        assert!(!t.store.run_is_stale(&run));
         let since = c.unanswered_since.as_deref().and_then(crate::api::time::parse).unwrap();
         let (mark, words, to_settings) = panel_warning(&c, false, false, since).unwrap();
         let at = crate::api::time::local_deadline(since, since);

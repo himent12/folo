@@ -285,7 +285,7 @@ impl FoloApp {
 
     fn live_mini(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (t, id) = (theme(cx), r.id.clone());
-        let stale = self.store.run_is_stale(r.status);
+        let stale = self.store.run_is_stale(r);
         let ink = if stale { t.text_tertiary } else { t.accent_fill() };
         let el = div()
             .id("live-mini")
@@ -342,7 +342,7 @@ impl FoloApp {
 
     fn live_rail(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (t, id) = (theme(cx), r.id.clone());
-        let stale = self.store.run_is_stale(r.status);
+        let stale = self.store.run_is_stale(r);
         let ink = if stale { t.text_tertiary } else { t.accent_fill() };
         let el = div()
             .id("live-rail")

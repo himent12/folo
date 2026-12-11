@@ -300,10 +300,12 @@ impl Store {
         written_by_server(&d.path, self.data_dir.as_deref())
     }
 
-    /// The last poll cannot confirm that an active run is still in the same state.
-    /// Completed and failed runs retain their final status when we go offline.
-    pub fn run_is_stale(&self, status: RunStatus) -> bool {
-        status.is_active() && self.health.error().is_some()
+    /// A healthy server may still have lost contact with the worker. Only
+    /// ongoing runs have live estimates to withhold while either is silent.
+    pub fn run_is_stale(&self, run: &Run) -> bool {
+        run.status.is_active()
+            && (self.health.error().is_some()
+                || run.cloud.as_ref().is_some_and(|cloud| cloud.unanswered_since.is_some()))
     }
 
     pub fn unreachable(&self) -> bool {
@@ -353,13 +355,16 @@ mod tests {
         let down = ApiError::new("server_unreachable", "Could not reach folo serve at 127.0.0.1:7911");
         store.note_reachability(Some(&down));
         assert!(store.unreachable());
-        assert!(store.run_is_stale(RunStatus::Running));
-        assert!(store.run_is_stale(RunStatus::Queued));
-        assert!(!store.run_is_stale(RunStatus::Completed));
+        let mut run = api.runs().unwrap().pop().unwrap();
+        for status in [RunStatus::Running, RunStatus::Queued, RunStatus::Completed] {
+            run.status = status;
+            assert_eq!(store.run_is_stale(&run), status != RunStatus::Completed);
+        }
         store.note_reachability(None);
         assert!(store.health.needs_fetch() && !store.unreachable());
         store.health = api.health().into();
-        assert!(!store.run_is_stale(RunStatus::Running));
+        run.status = RunStatus::Running;
+        assert!(!store.run_is_stale(&run));
         store.note_reachability(None);
         store.note_reachability(Some(&ApiError::new("http_error", "folo serve answered HTTP 500")));
         assert!(store.health.ready().is_some());
