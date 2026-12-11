@@ -282,7 +282,7 @@ export default function BenchCompare() {
                   </div>
                 ) : null}
                 {caveats.get().length ? <Callout tone="neutral" icon={Scale} title="Not like for like" role="note"><ul class="cav"><Index each={caveats.get()}>{(c) => <li>{c().text}</li>}</Index></ul></Callout> : null}{' '}
-                <SideBySide benchId={bench()?.id} shown={shown.get()} rows={rows.get()} old={old.get()} labelOf={labelOf} best={best} makeBaseline={setBaseline} keyMark={key} onCopyMarkdown={() => void copyComparisonMarkdown()} onDownloadCsv={() => exportComparison('csv')} copiedMd={copiedMd.get()} exportDisabled={!exportReady.get()} />{' '}
+                <SideBySide benchId={bench()?.id} shown={shown.get()} rows={rows.get()} old={old.get()} labelOf={labelOf} best={best} makeBaseline={setBaseline} keyMark={key} color={color} onCopyMarkdown={() => void copyComparisonMarkdown()} onDownloadCsv={() => exportComparison('csv')} copiedMd={copiedMd.get()} exportDisabled={!exportReady.get()} />{' '}
                 <Panel title="mAP50-95 with 95% intervals" meta="unchanged images">
                   {ivDomain.get() ? (
                     <>
@@ -290,7 +290,7 @@ export default function BenchCompare() {
                         <For each={shown.get()} key={(e) => e.id}>
                           {(e) => (
                             <li class:dim={highlight.get() !== null && highlight.get() !== e().id}>
-                              <span class="iv-n">{key(e().id)}<span class="truncate">{e().name}</span></span>{' '}
+                              <span class="iv-n">{key(e().id)}<span>{labelOf(e())}</span></span>{' '}
                               <span class="iv-v num">{metric(e().map50_95)}</span>{' '}
                               <span class="iv-plot">{e().ci95 ? <IntervalPlot value={e().map50_95 ?? 0} ci={e().ci95!} domain={ivDomain.get()!} height={28} color={color(e().id)} /> : null}</span>{' '}
                               <span class="iv-ci num">{e().ci95 ? intervalText(e().ci95!) : ''}</span>
@@ -348,9 +348,9 @@ css`
   .iv li { display: grid; grid-template-columns: minmax(120px, 220px) 56px minmax(0, 1fr) 112px; align-items: center; gap: var(--space-3); min-height: 36px; border-top: 1px solid var(--line-subtle); }
   .iv li.dim { opacity: 0.45; }
   .iv li.iv-axis { min-height: 20px; border-top: 0; }
-  .iv-n { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+  .iv-n { display: flex; align-items: center; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
   .iv-v { text-align: right; font-weight: var(--weight-medium); }
-  .iv-ci { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .iv-ci { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .iv-ticks { position: relative; display: block; height: 16px; color: var(--chart-label); /* small: chart tick */ font-size: var(--type-xs-size); }
   .iv-ticks span { position: absolute; top: 0; transform: translateX(-50%); }
   .verdict { margin-top: var(--space-3); max-inline-size: var(--measure-dialog); }
@@ -365,12 +365,12 @@ css`
   @media (max-width: 1023px) { .pair { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 767px) {
     .chips > :global(*) { flex-basis: 100%; }
-    .iv li { grid-template-columns: minmax(0, 1fr) 48px; grid-template-areas: 'n v' 'p p'; row-gap: 0; padding: var(--space-1) 0; }
+    .iv li { grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: 'n ci v' 'p p p'; row-gap: 0; padding: var(--space-2) 0; }
     .iv-n { grid-area: n; }
     .iv-v { grid-area: v; }
-    .iv-plot, .iv-ticks { grid-area: p; }
-    .iv-ci { display: none; }
-    .iv li.iv-axis { grid-template-areas: 'p p'; }
+    .iv-plot, .iv-ticks { grid-area: p; margin-inline: var(--space-2); }
+    .iv-ci { grid-area: ci; }
+    .iv li.iv-axis { grid-template-areas: 'p p p'; }
     .iv li.iv-axis > span:not(.iv-ticks) { display: none; }
   }
 `;

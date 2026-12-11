@@ -19,7 +19,7 @@ import Progress from '$lib/ui/Progress';
 import Skeleton from '$lib/ui/Skeleton';
 import { tooltip } from '$lib/ui/tooltip';
 import { rampFlip } from '$lib/charts/rampInk';
-import { binAtConfidence, byWorstKept, heatShare, labelCurves, labelPointAt, RELIABILITY_X, reliabilityPoints, reliabilityStrip, severityDomain, severityPoints } from '../charts';
+import { axisColor, binAtConfidence, byWorstKept, heatShare, labelCurves, labelPointAt, RELIABILITY_X, reliabilityPoints, reliabilityStrip, severityDomain, severityPoints } from '../charts';
 import { unitTick } from '../dialogForm';
 import Preview from '../Preview';
 import {
@@ -56,7 +56,7 @@ export function ScoreSection(props: { entry: BenchEntry; bench: Bench; result: B
           <p class="total num"><span class="big">{scoreText(score.get().total)}</span><span class="of">of 100</span></p>
           <span class="stack" aria-hidden="true">
             <For each={score.get().axes} key={(a) => a.axis}>
-              {(a, i) => <>{points.get()[a().axis] ? <span class="seg" style={{ width: `${points.get()[a().axis]}%`, '--k': 1 - i() * 0.16 }} use:tooltip={`${AXIS_NAME[a().axis]} +${num(points.get()[a().axis], 1)}`} /> : null}</>}
+              {(a) => <>{points.get()[a().axis] ? <span class="seg" style:width={`${points.get()[a().axis]}%`} style:background={axisColor(a().axis)} use:tooltip={`${AXIS_NAME[a().axis]} +${num(points.get()[a().axis], 1)}`} /> : null}</>}
             </For>
           </span>
           {props.rank ? <p class="rank num">{ordinal(props.rank.at)} of {props.rank.of} on this benchmark</p> : null}
@@ -77,7 +77,7 @@ export function ScoreSection(props: { entry: BenchEntry; bench: Bench; result: B
                   {measured() ? (
                     <>
                       <span class="c-bar" role="cell">
-                        <span class="bar" aria-hidden="true"><span class="fill" style:width={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} /></span>
+                        <span class="bar" aria-hidden="true"><span class="fill" style:background={axisColor(a().axis)} style:width={clampPct(a().value!)} /></span>
                         <span class="c-v num">{num(a().value, 2)}</span>
                       </span>
                       <span class="c-raw" role="cell">{props.result ? axisRaw(a().axis, props.result, props.entry.scored) : <Skeleton w="120px" h="12px" />}</span>
@@ -587,8 +587,8 @@ css`
   .total, .hv { display: flex; align-items: baseline; gap: var(--space-2); }
   .big { font-size: var(--type-3xl-size); line-height: var(--type-3xl-line); letter-spacing: var(--type-3xl-tracking); font-weight: var(--type-3xl-weight); font-variant-numeric: proportional-nums; }
   .of { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .stack { display: flex; gap: 2px; height: 8px; margin-bottom: var(--space-1); border-radius: 4px; background: var(--bg-active); overflow: hidden; }
-  .seg { height: 100%; background: color-mix(in oklab, var(--text-primary) calc(var(--k) * 100%), var(--bg-panel)); }
+  .stack { display: flex; height: 12px; margin-bottom: var(--space-1); border-radius: var(--radius-sm); background: var(--bg-active); overflow: hidden; }
+  .seg + .seg { box-shadow: inset 1px 0 var(--bg-panel); }
   .rank, .run-lead, .p-name, .unit, .ci { color: var(--text-secondary); }
   .partial, .complete, .means, .next-h, .next-why { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); max-inline-size: var(--measure); }
   .p-word, .nm { font-weight: var(--weight-medium); }
@@ -609,7 +609,7 @@ css`
   .base { display: block; white-space: nowrap; }
   .r.sum { border-top: 1px solid var(--line-default); }
   .c-sumline { grid-column: 2 / span 3; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
-  .r.sum .c-pts { font-weight: var(--weight-semibold); }
+  .r.sum .c-pts { font-size: var(--type-lg-size); font-weight: var(--weight-semibold); }
   .acc { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: var(--space-6) var(--space-8); align-items: start; }
   .left, .right { display: grid; gap: var(--space-3); min-width: 0; align-content: start; }
   .acc-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-4); }

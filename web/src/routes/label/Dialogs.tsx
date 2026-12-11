@@ -299,7 +299,7 @@ export function JobDialog(props: JobDialogProps) {
   return (
     <Dialog
       bind:open={open} title={editing.get() ? 'Edit job' : 'New labeling job'}
-      description={editing.get() ? undefined : 'Name the job and the classes to find; you add the images next. An agent draws the boxes, and you review them.'}
+      description={editing.get() ? undefined : 'Name the job and list the classes to find. You’ll add images and choose an agent next.'}
       footer={() => (
         <>
           {missing.get() ? <p class="why" data-gate-why>{missing.get()}</p> : null}
@@ -340,7 +340,7 @@ export function JobDialog(props: JobDialogProps) {
             <Field label="Classes" for={`${uid}-classes`} error={show(errs.get().classes)} hint={leftOut.get().length ? leftOutText(leftOut.get()) : `Press Enter or comma to add. Up to ${CLASSES_MAX}.`}>
               <ClassChips id={`${uid}-classes`} bind:classes={classes} bind:draft={draft} max={CLASSES_MAX} onleftout={(names) => leftOut.set(names)} placeholder="car, person, …" invalid={!!show(errs.get().classes)} />
             </Field>
-            <Field label="Instructions for the agent" for={`${uid}-instructions`} error={show(errs.get().instructions)} hint="Optional. What counts as each class and what to leave out, in your own words.">
+            <Field label="Instructions for the agent" for={`${uid}-instructions`} error={show(errs.get().instructions)} hint="Optional. Specify what to include or ignore.">
               <TextArea id={`${uid}-instructions`} bind:value={instructions} rows={4} placeholder="e.g. Label every car and pedestrian, also partly hidden ones. Ignore reflections and posters." invalid={!!show(errs.get().instructions)} />
             </Field>
           </>

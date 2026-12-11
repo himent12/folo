@@ -1,6 +1,6 @@
 // Pure chart geometry, domains, leaderboard ranking/selection, interval scales, comparison alignment, and heat ramp.
-import type { BenchCalibration, BenchConditionResult, BenchEntry, BenchGeneration, BenchLabelPoint, BenchResult } from '$lib/api/types';
-import { rankEntries } from '$lib/bench/rules';
+import type { BenchAxis, BenchCalibration, BenchConditionResult, BenchEntry, BenchGeneration, BenchLabelPoint, BenchResult } from '$lib/api/types';
+import { AXES, rankEntries } from '$lib/bench/rules';
 import { unitDomain, unitFitDomain, type Fit } from '$lib/charts/domain';
 import type { XYPoint } from '$lib/charts/xy';
 
@@ -11,6 +11,9 @@ export const RELIABILITY_X: [number, number] = [0.1, 1];
 /** Palette slot indices (1–4) and dash patterns for up to four compared entries. */
 export const SLOTS = [1, 2, 3, 4] as const;
 export const SLOT_PATTERN = [undefined, undefined, 'dash', 'dot'] as const;
+
+/** One theme color per score axis across the board, the points breakdown and its total. */
+export const axisColor = (axis: BenchAxis) => `var(--chart-${AXES.indexOf(axis) + 1})`;
 
 export const COMPARE_MIN = 2;
 export const COMPARE_MAX = 4;

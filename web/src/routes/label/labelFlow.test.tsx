@@ -374,6 +374,7 @@ describe('LabelJob page states and LabelJobs list/?new=1', () => {
   it('lists/filters jobs, handles singular image count, ?new=1 reopen, feature gates, and connecting guards', async () => {
     router.route = parse('#/datasets/label'); env.open(LabelJobs);
     await until(() => qa('tr[data-row]').length === 4, '4 job rows');
+    expect(qa<HTMLTableRowElement>('tr[data-row]')[0]!.cells.length).toBe(qa('table.jobs thead th').length);
     expect(qa('tr[data-row]').map((r) => r.querySelector('.badge')?.textContent?.trim())).toEqual(['Idle', 'Labeling', 'Idle', 'Last run failed']);
     const failed = qa<HTMLButtonElement>('[role="radiogroup"] button, [role="radio"]').find((b) => b.textContent?.startsWith('Failed'));
     expect(failed?.textContent).toBe('Failed1'); click(failed);

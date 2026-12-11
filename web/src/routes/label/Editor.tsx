@@ -460,7 +460,7 @@ export default function Editor(props: EditorProps) {
                 {locked.get() ? <p class="lock" role="status"><span class="dot" aria-hidden="true"></span>{locked.get()}</p>
                   : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
-              <div class="canvas-box">
+              <div class="canvas-box" style={{ '--image-ratio': `${img.get()!.width} / ${img.get()!.height}` }}>
                 <EditCanvas jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} bind:scale={scale} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
               <EditorHints classes={props.job.classes} activeClass={activeClass.get()} hasSelection={selected.get() !== null} disabled={isLocked()} touch={touch.current} onselectclass={setClass} />
@@ -514,11 +514,11 @@ export default function Editor(props: EditorProps) {
                       )}
                     </Index>
                   </ul>
-                ) : <p class="none">No boxes. Saved like this, the image is a background image: no objects.</p>}
+                ) : <p class="none">Saving without boxes marks this as a background image.</p>}
 
                 {picked.get() ? (
                   <div class="sel">
-                    <Field label="Class" for={`${uid}-class`} hint="Keys 1–9 set it too.">
+                    <Field label="Class" for={`${uid}-class`} hint={touch.current ? undefined : 'Keys 1–9 set it too.'}>
                       <Select id={`${uid}-class`} value={String(picked.get()!.class)} options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))} disabled={isLocked()} onchange={(v) => setClass(Number(v))} />
                     </Field>
                     <div class="sel-actions">
@@ -532,7 +532,7 @@ export default function Editor(props: EditorProps) {
               </section>
 
               <section>
-                <Field label="Ask the agent again" for={`${uid}-note`} hint="It labels this image alone; its new boxes replace these.">
+                <Field label="Ask the agent again" for={`${uid}-note`} hint="New boxes replace the labels on this image only.">
                   <Input id={`${uid}-note`} bind:value={note} placeholder="What should it do differently?" autocomplete="off" />
                 </Field>
                 <Gate reason={askWhy.get()}>
@@ -588,7 +588,7 @@ css`
   .side { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
   .side section { display: grid; gap: var(--space-2); }
   .side section + section { padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
-  h3 { font-size: var(--type-base-size); font-weight: var(--weight-medium); }
+  h3 { font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
   .head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
   .tools { display: flex; align-items: center; gap: var(--space-1); }
   .tools > span, .seq-wrap { display: inline-flex; }
@@ -597,13 +597,14 @@ css`
   .seq-row { display: flex; align-items: center; gap: var(--space-2); }
   .hist-depth { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .meta { margin-left: var(--space-1); color: var(--text-tertiary); font-weight: var(--weight-regular); }
-  .boxes { max-height: 220px; overflow-y: auto; }
+  .boxes { max-height: 224px; overflow-y: auto; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-md); }
+  .boxes button:focus-visible { outline-offset: -2px; }
   .boxes button { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); width: 100%; height: 28px; padding: 0 var(--space-2); border-radius: var(--radius-sm); text-align: left; }
-  .boxes button.on { background: var(--bg-active); box-shadow: var(--select-bar); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
+  .boxes button.on { background: var(--bg-selected); box-shadow: inset 3px 0 var(--accent-line); border-radius: 0; font-weight: var(--weight-medium); }
   .sw { width: 8px; height: 8px; border-radius: 2px; }
-  .sz { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .sz { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .why, .state, .none { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .sel { display: grid; gap: var(--space-2); justify-items: start; }
+  .sel { display: grid; gap: var(--space-2); justify-items: start; padding-top: var(--space-1); }
   .sel :global(.field) { width: 100%; }
   .sel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .foot { justify-items: start; }
@@ -612,7 +613,10 @@ css`
   @media (pointer: coarse) { .boxes button { height: 44px; } }
   @media (max-width: 767px) {
     .ed { grid-template-columns: minmax(0, 1fr); }
-    .canvas-box { height: min(56dvh, 420px); min-height: 220px; }
+    .canvas-box { width: 100%; height: auto; aspect-ratio: var(--image-ratio); min-height: 220px; max-height: min(56dvh, 420px); }
+    .nav { justify-content: center; gap: var(--space-3); }
+    .nav :global(.btn) { min-width: 44px; min-height: 40px; }
+    .lock { margin-left: 0; }
     .tip { display: none; }
     .state { flex-basis: 100%; }
   }

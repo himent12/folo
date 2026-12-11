@@ -22,6 +22,7 @@ export interface SideBySideProps {
   best: (key: string, values: (number | null)[], d: number) => Set<number>;
   makeBaseline: (eid: string) => void;
   keyMark: (eid: string) => JSX.Element;
+  color: (eid: string) => string;
   onCopyMarkdown?: () => void;
   onDownloadCsv?: () => void;
   copiedMd?: boolean;
@@ -43,10 +44,17 @@ export default function SideBySide(props: SideBySideProps) {
     });
   }
   const showExport = computed(() => props.shown.length >= 2 && !!(props.onCopyMarkdown || props.onDownloadCsv));
+  // Keep scores from different benchmark versions off a shared visual scale.
+  const comparable = computed(() => !props.old.some(Boolean));
+  const scoreBar = (entry: () => BenchEntry | undefined) => (
+    <span class="score-track" aria-hidden="true">
+      <span style:width={`${Math.max(0, Math.min(100, entry()?.score?.total ?? 0))}%`} style:background={entry() ? props.color(entry()!.id) : undefined} />
+    </span>
+  );
 
   return (
     <Panel
-      title="Side by side" meta="against the first, the baseline" pad="none"
+      title="Side by side" meta="change from baseline" pad="none"
       actions={showExport.get() ? () => (
         <span class="sbs-export-actions" data-compare-export-actions>
           {props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} disabled={props.exportDisabled} data-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}
@@ -62,7 +70,7 @@ export default function SideBySide(props: SideBySideProps) {
               <For each={props.shown} key={(e) => e.id}>
                 {(e, i) => (
                   <th scope="col" class="r e-col">
-                    <span class="eh">{props.keyMark(e().id)}<span class="eh-n">{e().name}</span></span>{' '}
+                    <span class="eh">{props.keyMark(e().id)}<span class="eh-n">{props.labelOf(e())}</span></span>{' '}
                     <span class="role">{i() === 0 ? 'Baseline' : <button type="button" class="swap" aria-label={`Make baseline: ${props.labelOf(e())}`} onclick={() => swapBaseline(e().id)}>Make baseline</button>}</span>
                   </th>
                 )}
@@ -84,6 +92,7 @@ export default function SideBySide(props: SideBySideProps) {
                               {b.get().has(i) ? <span class="best">best</span> : null}
                               {row().fmt(v()!)}{' '}
                               {i > 0 && diffOf(row, v as () => number, i) ? <span class="dd">{diffOf(row, v as () => number, i)}</span> : null}
+                              {row().key === 'score' && comparable.get() ? scoreBar(() => props.shown[i]) : null}
                             </>
                           )}
                         </td>
@@ -107,7 +116,7 @@ export default function SideBySide(props: SideBySideProps) {
           {(row) => {
             const b = computed(() => props.best(row().key, row().values, row().d));
             return (
-              <li>
+              <li class:total={row().key === 'score'}>
                 <span class="sbs-h">{row().label}</span>{' '}
                 <span class="sbs-g">
                   <For each={props.shown} key={(e) => e.id}>
@@ -115,7 +124,7 @@ export default function SideBySide(props: SideBySideProps) {
                       const v = () => row().values[i()] ?? null;
                       return (
                         <span class="sbs-v" class:top={b.get().has(i())}>
-                          <span class="sbs-n">{props.keyMark(e().id)}<span class="truncate">{e().name}</span></span>{' '}
+                          <span class="sbs-n">{props.keyMark(e().id)}<span>{props.labelOf(e())}</span></span>{' '}
                           <span class="num">
                             {v() === null ? <NoValue label="not measured" /> : (
                               <>
@@ -125,6 +134,7 @@ export default function SideBySide(props: SideBySideProps) {
                               </>
                             )}
                           </span>
+                          {row().key === 'score' && comparable.get() && v() !== null ? scoreBar(e) : null}
                         </span>
                       );
                     }}
@@ -171,6 +181,11 @@ export function DotRows(props: DotRowsProps) {
   const read = computed(() => props.rows.find((r) => r.key === pointed.get()));
   let listEl: HTMLUListElement | undefined;
 
+  function readRow(row: DotRow) {
+    pointed.set(row.key);
+    spoken.set(`${row.name}: ${props.keys.map((k, idx) => `${k.name} ${row.values[idx] == null ? 'not run' : props.format(row.values[idx]!)}`).join(', ')}`);
+  }
+
   function onkeydown(e: KeyboardEvent) {
     const rows = props.rows;
     if (!rows.length) return;
@@ -183,9 +198,7 @@ export function DotRows(props: DotRowsProps) {
     else if (e.key === 'Escape') { if (i >= 0) e.preventDefault(); pointed.set(null); spoken.set(''); return; }
     else return;
     e.preventDefault();
-    const row = rows[j]!;
-    pointed.set(row.key);
-    spoken.set(`${row.name}: ${props.keys.map((k, idx) => `${k.name} ${row.values[idx] == null ? 'not run' : props.format(row.values[idx]!)}`).join(', ')}`);
+    readRow(rows[j]!);
     listEl?.children[j]?.scrollIntoView?.({ block: 'nearest' });
   }
 
@@ -195,6 +208,11 @@ export function DotRows(props: DotRowsProps) {
 
   return (
     <div class="dots" role="group" aria-roledescription="chart" aria-label={`${props.label}. Focus and use the up and down arrow keys to read each row.`} tabindex={0} onkeydown={onkeydown} onblur={() => pointed.set(null)}>
+      <div class="legend" aria-hidden="true">
+        <For each={props.keys} key={(k) => k.id}>
+          {(k) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12">{dotShape(k)}</svg>{k().name}</span>}
+        </For>
+      </div>
       <div class="row axis" aria-hidden="true">
         <span />
         <span class="scale"><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={pos(t())}>{tickText(t())}</span>}</For></span>
@@ -202,7 +220,12 @@ export function DotRows(props: DotRowsProps) {
       <ul ref={(el) => (listEl = el)}>
         <For each={props.rows} key={(r) => r.key}>
           {(r) => (
-            <li class="row" class:on={pointed.get() === r().key} onpointerenter={() => pointed.set(r().key)} onpointerleave={() => pointed.set(null)}>
+            <li
+              class="row" class:on={pointed.get() === r().key}
+              onpointerenter={(e) => e.pointerType !== 'touch' && pointed.set(r().key)}
+              onpointerleave={(e) => e.pointerType !== 'touch' && pointed.set(null)}
+              onclick={() => readRow(r())}
+            >
               <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
               <span class="track">
                 <For each={ticks.get()} key={(t) => t}>{(t) => <span class="grid" style:left={pos(t())} />}</For>
@@ -224,7 +247,7 @@ export function DotRows(props: DotRowsProps) {
             <span class="t">{read.get()?.name}</span>
             <For each={props.keys} key={(k) => k.id}>{(k, i) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>{readText(i())}</span>}</For>
           </>
-        ) : <span class="t">Point at a row to read it.</span>}
+        ) : <span class="t">Tap or point at a row to read its values.</span>}
       </p>
     </div>
   );
@@ -242,17 +265,22 @@ css`
   .cmp tbody th.lead { font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-primary); }
   .cmp tbody tr:last-child th { border-bottom: 0; }
   .cmp tr.total :is(th, td), .top { font-weight: var(--weight-semibold); }
+  .cmp tr.total td, .sbs .total .num { font-size: var(--type-lg-size); font-weight: var(--weight-semibold); }
+  .cmp tr.total td { padding: var(--space-3); vertical-align: bottom; }
+  .score-track { display: block; height: 6px; margin-top: var(--space-2); overflow: hidden; border-radius: var(--radius-full); background: var(--bg-active); }
+  .score-track > span { display: block; height: 100%; border-radius: inherit; }
   .best { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .dd { display: inline-block; min-width: 4.5em; margin-left: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); text-align: right; }
   .sbs-export-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .sbs, .sbs-base { display: none; }
   .dots { display: grid; min-width: 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin-bottom: var(--space-3); padding-inline: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); overflow-wrap: anywhere; }
   .dots .row { display: grid; grid-template-columns: minmax(120px, 200px) minmax(0, 1fr); align-items: center; gap: var(--space-4); min-height: 32px; padding: 0 var(--space-2); border-radius: var(--radius-sm); }
   .dots li.row { border-top: 1px solid var(--line-subtle); border-radius: 0; }
   .dots li.row.on { background: var(--bg-hover); }
   .dots .row.axis { min-height: 20px; }
   .dots .name { display: grid; min-width: 0; }
-  .dots .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dots .nm, .dots .t { overflow-wrap: anywhere; }
   .dots .sub { font-size: var(--type-sm-size); line-height: 14px; color: var(--text-tertiary); }
   .dots .scale, .dots .track { position: relative; display: block; margin: 0 8px; }
   .dots .scale { height: 16px; }
@@ -278,9 +306,12 @@ css`
     .sbs li:first-child { border-top: 0; }
     .sbs-h { font-weight: var(--weight-medium); }
     .sbs-g { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2) var(--space-4); }
-    .sbs-v { display: grid; min-width: 0; }
-    .sbs-n { display: flex; align-items: center; gap: var(--space-2); min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+    .sbs-v { display: grid; grid-template-rows: 1fr auto; min-width: 0; row-gap: var(--space-1); }
+    .sbs-n { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); overflow-wrap: anywhere; }
+    .sbs-v .score-track { margin-top: var(--space-1); }
     .sbs-v .dd { min-width: 0; }
     .dots .row { grid-template-columns: minmax(84px, 112px) minmax(0, 1fr); gap: var(--space-2); }
+    .dots li.row { min-height: 40px; }
+    .dots .row.axis .tk:nth-child(even):not(:last-child) { display: none; }
   }
 `;

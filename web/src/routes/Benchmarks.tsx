@@ -202,7 +202,7 @@ export default function Benchmarks() {
         <PhoneSections label="Models and benchmarks" items={[{ label: 'Models', path: '/models', current: false }, { label: 'Benchmarks', path: '/benchmarks', current: true }]} />{' '}
         {unsupported.get() ? <Unsupported /> : (
           <>
-            <div class="list-toolbar">
+            <div class="list-toolbar" hidden={benches.data?.length === 0}>
               <div class="lt-filter">
                 <Segmented
                   label="Filter benchmarks by where their images came from, or by what runs now"
@@ -237,13 +237,13 @@ export default function Benchmarks() {
                         <li>
                           <a href={href(`/benchmarks/${b().id}`)}>
                             <span class="m-main">
-                              <span class="nm-row"><span class="name truncate">{b().name}</span>{b().active ? <StatusBadge plain dotOnly state={entryStatus({ status: 'running' })} /> : null}</span>{' '}
-                              <span class="m-meta num"><Meta><span>{b().source_name}</span><span>{imagesText(b().images)}</span><span>{entriesText(b().entries)}</span></Meta></span>
+                              <span class="nm-row"><span class="name">{b().name}</span>{b().active ? <StatusBadge plain dotOnly state={entryStatus({ status: 'running' })} /> : null}</span>{' '}
+                              <span class="m-meta num"><Meta><span class="m-source">{b().source_name}</span><span>{imagesText(b().images)}</span><span>{entriesText(b().entries)}</span></Meta></span>
                             </span>{' '}
                             <span class="m-side">
                               {b().best ? (
-                                <><span class="num m-score"><span class="sr-only">Leader's score</span>{b().best!.partial ? <span class="partial">partial</span> : null}{scoreText(b().best!.score)}</span><span class="m-who truncate">{b().best!.name}</span></>
-                              ) : <NoValue label="no entries yet" />}
+                                <><span class="num m-score"><span class="sr-only">Leader's score</span>{b().best!.partial ? <span class="partial">partial</span> : null}{scoreText(b().best!.score)}</span><span class="m-who">{b().best!.name}</span></>
+                              ) : <NoValue label={b().entries ? 'no finished entry yet' : 'no entries yet'} />}
                             </span>
                           </a>
                         </li>
@@ -264,7 +264,7 @@ export default function Benchmarks() {
                         <TableState cols={cols.length}><ErrorState error={benches.error} title="Could not load benchmarks" retry={() => benches.refresh()} /></TableState>
                       ) : benches.data?.length === 0 ? (
                         <TableState cols={cols.length}>
-                          <EmptyState icon={Target} title="No benchmarks yet" description="A benchmark freezes a set of your labeled images and grades any model on them: unchanged, and under haze, low light, blur or whatever your camera meets. Make one to see how a model holds up before you rely on it." actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New benchmark</Button>} />
+                          <EmptyState icon={Target} title="No benchmarks yet" description="Compare models on the same labeled images, then see how they handle low light, blur and other conditions." actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New benchmark</Button>} />
                         </TableState>
                       ) : benches.data && shown.get().length === 0 ? (
                         <TableState cols={cols.length}><EmptyState icon={Search} title="No benchmarks match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} /></TableState>
@@ -285,7 +285,7 @@ export default function Benchmarks() {
                               <td class="hide-md src">
                                 <span class="src-row" title={`${b().source_name} · ${sourceKind(b().source)}`}>
                                   <span class="src-name truncate">{b().source_name}</span>
-                                  {!isGeneratedBenchSource(b().source) ? <><span class="src-sep" aria-hidden="true">·</span><span class="src-kind">{sourceKind(b().source)}</span></> : null}
+                                  {!isGeneratedBenchSource(b().source) ? <span class="src-kind">{sourceKind(b().source)}</span> : null}
                                 </span>
                               </td>
                               <td class="r num muted">{num(b().images)}</td>
@@ -296,7 +296,7 @@ export default function Benchmarks() {
                                 {b().best ? (
                                   <span class="lead-row">
                                     <span class="l-score num">{b().best!.partial ? <span class="partial" use:tooltip={'The leader’s score is partial: it compares only loosely with complete entries'}>partial</span> : null}{scoreText(b().best!.score)}</span>
-                                    <span class="l-name truncate" title={b().best!.name}>{b().best!.name}</span>
+                                    <span class="l-name">{b().best!.name}</span>
                                   </span>
                                 ) : <NoValue label={b().entries ? 'no finished entry yet' : 'no entries yet'} />}
                               </td>
@@ -323,19 +323,22 @@ export default function Benchmarks() {
 
 css`
   .scroll { overflow-x: auto; }
+  .list-toolbar[hidden] { display: none; }
   .name-cell { max-width: 0; min-width: 160px; }
   .name { display: block; }
   .src { max-width: 0; color: var(--text-secondary); }
-  .src-row { display: flex; align-items: baseline; gap: var(--space-1); min-width: 0; }
+  .src-row { display: grid; min-width: 0; padding-block: var(--space-1); }
   .src-name { min-width: 0; }
-  .src-sep, .src-kind { flex-shrink: 0; font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .src-kind { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .lt-sort { display: flex; align-items: center; gap: var(--space-2); flex-basis: 100%; }
   .lt-sort label { flex-shrink: 0; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .lt-sort :global(.select) { flex: 1; width: auto; }
   .leader { max-width: 0; }
   .lead-row { display: flex; align-items: baseline; gap: var(--space-3); }
-  .l-name { flex: 1; min-width: 0; color: var(--text-secondary); }
-  .l-score { flex-shrink: 0; color: var(--text-primary); font-weight: var(--weight-medium); }
+  .l-name { flex: 1; min-width: 0; color: var(--text-secondary); white-space: normal; overflow-wrap: anywhere; }
+  .l-score, .m-score { flex-shrink: 0; color: var(--text-primary); font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
+  @media (max-width: 1279px) { .leader { min-width: 252px; } }
+  @media (min-width: 1280px) { .leader { min-width: clamp(192px, calc(100vw - 1100px), 252px); } }
   .partial { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .nm-row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .run { flex-shrink: 0; display: inline-flex; }
@@ -344,14 +347,14 @@ css`
     .scroll:not(.state) { display: none; }
     .rows { display: block; }
     .rows li + li { border-top: 1px solid var(--line-subtle); }
-    .rows .name { font-weight: var(--weight-medium); }
-    .rows li > a, .row-sk { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
+    .rows .name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+    .rows li > a, .row-sk { display: flex; align-items: baseline; gap: var(--space-3); min-height: 64px; padding: var(--space-3) var(--space-4); }
     .rows li > a:active { background: var(--bg-hover); }
-    .m-main { flex: 1; min-width: 0; display: grid; }
+    .m-main { flex: 1; min-width: 0; display: grid; gap: var(--space-1); }
     .row-sk .m-main { gap: var(--space-2); }
     .m-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-    .m-side { flex-shrink: 0; display: grid; justify-items: end; max-width: 40%; }
-    .m-score { font-weight: var(--weight-medium); }
-    .m-who { max-width: 100%; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+    .m-meta .m-source { white-space: normal; overflow-wrap: anywhere; }
+    .m-side { flex-shrink: 0; display: grid; justify-items: end; gap: var(--space-1); max-width: 40%; }
+    .m-who { text-align: right; overflow-wrap: anywhere; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   }
 `;

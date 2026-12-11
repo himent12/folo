@@ -88,6 +88,10 @@ describe('BenchCompare page & keyboard shortcuts', () => {
     await settle(40);
     expect(text()).toContain('ran no conditions: it has no dots here.');
     const chips = () => qa<HTMLButtonElement>('.chips .chip button.ck');
+    const bars = () => qa<HTMLElement>('.cmp .score-track > span').map((bar) => bar.style.width);
+    const initial = bars();
+    expect(initial).toHaveLength(3);
+    expect(qa<HTMLElement>('.sbs .score-track > span').map((bar) => bar.style.width)).toEqual(initial);
     expect(chips().map((b) => b.getAttribute('aria-keyshortcuts'))).toEqual(['1', '2', '3']);
 
     pressKey(window, '2');
@@ -100,6 +104,7 @@ describe('BenchCompare page & keyboard shortcuts', () => {
     const go = stubRouterGo();
     click(q<HTMLButtonElement>('.chip button.rm[aria-label="Remove Claude Code (sonnet)"]'));
     expect(chips()).toHaveLength(2);
+    expect(bars()).toEqual(initial.slice(0, 2));
     pressKey(document.body, 'Escape');
     expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90');
 
@@ -107,6 +112,7 @@ describe('BenchCompare page & keyboard shortcuts', () => {
     go.mockClear();
     pressKey(window, 'b');
     expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90/compare?entries=be_f102,be_f104,be_f101', { replace: true });
+    expect(bars()).toEqual([initial[1], initial[2], initial[0]]);
     pressKey(window, 'b');
     expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90/compare?entries=be_f104,be_f101,be_f102', { replace: true });
 
@@ -280,6 +286,11 @@ describe('Export, Markdown/CSV, and a11y', () => {
     expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
     expect([pressKey(dots, 'Escape').defaultPrevented, firstDotRow.classList.contains('on'), firstPin.getAttribute('aria-pressed')]).toEqual([true, false, 'true']);
     expect([pressKey(dots, 'Escape').defaultPrevented, firstPin.getAttribute('aria-pressed')]).toEqual([true, 'false']);
+    click(firstDotRow);
+    firstDotRow.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'touch' }));
+    flushSync();
+    expect(q('.readout .t', dots).textContent).toBe(q('.nm', firstDotRow).textContent);
+    expect(qa('.readout .rv', dots)).toHaveLength(qa('.chips .chip', env.target).length);
 
     const win = window as unknown as { happyDOM?: { setViewport(v: { width: number }): void } };
     const prevWidth = window.innerWidth;
@@ -414,6 +425,7 @@ describe('Export, Markdown/CSV, and a11y', () => {
     expect(['be_1', 'be_2', 'be_3', 'be_4'].map((id) => uLabels.get(id))).toEqual(['dup · score 82.4 (be_1)', 'dup · score 82.4 (be_2)', 'dup · earlier version · score 79.1', 'solo']);
 
     await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f100,be_f102', 18);
+    expect(qa('.score-track')).toHaveLength(0);
     const pinLabels = qa<HTMLButtonElement>('.chips .chip button.ck', env.target).map((x) => x.getAttribute('aria-label') ?? x.textContent?.trim());
     expect([
       new Set(pinLabels).size,

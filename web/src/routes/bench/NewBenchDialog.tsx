@@ -206,7 +206,7 @@ export default function NewBenchDialog(props: { open?: boolean }) {
       bind:open={open}
       onbeforeclose={() => !form.busy.peek()}
       title="New benchmark"
-      description="Freeze a set of labeled images to grade models on. It starts with the default plan of conditions, which you can change until the first entry."
+      description="Choose a fixed set of labeled images. You can adjust the test conditions until you add the first entry."
       footer={() => (
         <DialogFooter
           why={missing.get()} reason={reason.get()} busy={form.busy.get()} cancelDisabled={form.busy.get()}
@@ -219,21 +219,23 @@ export default function NewBenchDialog(props: { open?: boolean }) {
         <NameDescFields
           uid={uid} name={name} description={description}
           nameErr={form.show(errs.get().name)} descErr={form.show(errs.get().description)}
-          descHint="Where the camera is and what makes the job hard. An agent reads it when it designs the plan, so the plan fits the camera."
+          descHint="Describe the camera position and challenges to help the agent plan realistic tests."
           rows={3} namePlaceholder="e.g. Pond fish"
           descPlaceholder="A camera over a garden pond, looking down through murky green water at koi and goldfish."
         />
-        <Field label="Images from">
-          <Segmented
-            label="Images from"
-            bind:value={kind}
-            options={[
-              { value: 'dataset', label: 'A dataset split' },
-              { value: 'label_job', label: 'A labeling job', disabled: labelOff.get(), tip: labelOff.get() ? 'This server does not label images' : undefined },
-              { value: 'generated', label: 'Generated scenes', disabled: generatedOff.get(), tip: generatedOff.get() ? 'This server does not support generated benchmarks' : undefined },
-            ]}
-          />
-        </Field>
+        <div class="source">
+          <Field label="Images from">
+            <Segmented
+              label="Images from"
+              bind:value={kind}
+              options={[
+                { value: 'dataset', label: 'A dataset split' },
+                { value: 'label_job', label: 'A labeling job', disabled: labelOff.get(), tip: labelOff.get() ? 'This server does not label images' : undefined },
+                { value: 'generated', label: 'Generated scenes', disabled: generatedOff.get(), tip: generatedOff.get() ? 'This server does not support generated benchmarks' : undefined },
+              ]}
+            />
+          </Field>
+        </div>
         {kind.get() === 'dataset' ? (
           <>
             <div class="pair">
@@ -335,6 +337,7 @@ export function EditBenchDialog(props: EditBenchDialogProps) {
 css`
   .form { display: grid; gap: var(--space-4); }
   .form :global(.seg) { justify-self: start; }
+  .source { min-width: 0; padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
   .pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-4); align-items: start; }
   .pair :global(.field:last-child .msg) { width: 0; min-width: 100%; }
   .form :global(.max) { max-width: 160px; }

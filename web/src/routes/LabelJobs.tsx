@@ -35,6 +35,17 @@ const COLS = 7;
 const STATUS_FILTERS: readonly [Filter, string][] = [['all', 'All'], ['active', 'Labeling'], ['failed', 'Failed'], ['idle', 'Idle']];
 const filterOf = (j: LabelJob): Exclude<Filter, 'all'> => (j.status !== 'idle' ? 'active' : jobStatus(j).status === 'failed' ? 'failed' : 'idle');
 
+function JobProgress(props: { job: LabelJob }) {
+  const counts = () => props.job.counts;
+  return (
+    <Progress
+      value={counts().images ? counts().labeled / counts().images : 0}
+      tone={filterOf(props.job) === 'active' ? 'accent' : 'neutral'}
+      label={`${num(counts().labeled)} of ${counted(counts().images, 'image')} labeled`}
+    />
+  );
+}
+
 export default function LabelJobs() {
   setCrumbs({ label: 'Datasets', path: '/datasets' }, { label: 'Label images' });
   ownCreateAction();
@@ -137,8 +148,8 @@ export default function LabelJobs() {
     <>
       <Page
         title="Label images"
-        sub={() => <span>Unlabeled images, boxed by Claude Code, Codex or Antigravity, reviewed by you, then a dataset.</span>}
-        subPhone={() => <span>Agent-drawn boxes.</span>}
+        sub={() => <span>Review boxes drawn by Claude Code, Codex or Antigravity and turn your images into a dataset.</span>}
+        subPhone={() => <span>Review agent labels</span>}
         actions={() => (
           <>
             {!unsupported.get() ? (
@@ -151,7 +162,7 @@ export default function LabelJobs() {
       >
         {unsupported.get() ? <Unsupported /> : (
           <>
-            <div class="list-toolbar">
+            <div class="list-toolbar" hidden={jobs.data?.length === 0}>
               <div class="lt-filter">
                 <Segmented
                   label="Filter labeling jobs by status" bind:value={filter} disabled={!hasData.get()}
@@ -172,10 +183,11 @@ export default function LabelJobs() {
                         <li class="m-row">
                           <a href={href(`/datasets/label/${j().id}`)}>
                             <span class="m-main">
-                              <span class="name truncate">{j().name}</span>
+                              <span class="name">{j().name}</span>
                               <span class="m-meta num"><Meta><span>{num(j().counts.labeled)} of {num(j().counts.images)} labeled</span><span>{ago(j().created)}</span></Meta></span>
                             </span>
                             <span class="m-side"><StatusBadge plain state={jobStatus(j())} /></span>
+                            <JobProgress job={j()} />
                           </a>
                         </li>
                       )}
@@ -196,13 +208,13 @@ export default function LabelJobs() {
                     {hasRows.get() ? (
                       <thead>
                         <tr>
-                          <th scope="col" class="name-col">Name</th>
+                          <th scope="col">Name</th>
+                          <th scope="col" class="r hide-lg" style:width="88px">Classes</th>
                           <th scope="col" class="r" style:width="88px">Images</th>
                           <th scope="col" style:width="176px">Labeled</th>
                           <th scope="col" style:width="136px">Status</th>
                           <th scope="col" class="hide-md" style:width="184px">Agent</th>
                           <th scope="col" class="r hide-md" style:width="104px">Created</th>
-                          <th class="hide-lg rest" aria-hidden="true"></th>
                         </tr>
                       </thead>
                     ) : null}
@@ -211,7 +223,7 @@ export default function LabelJobs() {
                         <TableState cols={COLS}><ErrorState error={jobs.error} title="Could not load labeling jobs" retry={() => jobs.refresh()} /></TableState>
                       ) : jobs.data?.length === 0 ? (
                         <TableState cols={COLS}>
-                          <EmptyState icon={Tags} title="No labeling jobs yet" description="Add images, name the classes, and Claude Code, Codex or Antigravity draws the boxes for you to review." actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New labeling job</Button>} />
+                          <EmptyState icon={Tags} title="No labeling jobs yet" description="Name the classes to find, then add your images. An agent draws the boxes for you to review." actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New labeling job</Button>} />
                         </TableState>
                       ) : jobs.data && shown.get().length === 0 ? (
                         <TableState cols={COLS}>
@@ -222,12 +234,12 @@ export default function LabelJobs() {
                           {() => (
                             <tr aria-hidden="true">
                               <td><Skeleton w="120px" h="12px" /></td>
+                              <td class="r hide-lg"><Skeleton w="28px" h="12px" /></td>
                               <td class="r"><Skeleton w="28px" h="12px" /></td>
                               <td><span class="lab"><Skeleton w="28px" h="12px" /><Skeleton h="4px" r="999px" /></span></td>
                               <td><Skeleton w="64px" h="12px" /></td>
                               <td class="hide-md"><Skeleton w="120px" h="12px" /></td>
                               <td class="r hide-md"><Skeleton w="44px" h="12px" /></td>
-                              <td class="hide-lg rest"></td>
                             </tr>
                           )}
                         </For>
@@ -236,11 +248,12 @@ export default function LabelJobs() {
                           {(j) => (
                             <tr class="link" data-row data-id={j().id} aria-label={j().name} onclick={() => router.go(`/datasets/label/${j().id}`)}>
                               <td class="name-cell"><a class="name truncate" href={href(`/datasets/label/${j().id}`)} onclick={(e) => e.stopPropagation()} title={j().name}>{j().name}</a></td>
+                              <td class="r num muted hide-lg">{num(j().classes.length)}</td>
                               <td class="r num muted">{num(j().counts.images)}</td>
                               <td>
                                 <span class="lab">
                                   <span class="num">{num(j().counts.labeled)}</span>
-                                  <Progress value={j().counts.images ? j().counts.labeled / j().counts.images : 0} tone={filterOf(j()) === 'active' ? 'accent' : 'neutral'} label={`${num(j().counts.labeled)} of ${counted(j().counts.images, 'image')} labeled`} />
+                                  <JobProgress job={j()} />
                                 </span>
                               </td>
                               <td><StatusBadge plain state={jobStatus(j())} /></td>
@@ -252,7 +265,6 @@ export default function LabelJobs() {
                                 ) : <NoValue label="no run yet" />}
                               </td>
                               <td class="r faint hide-md">{ago(j().created)}</td>
-                              <td class="hide-lg rest" aria-hidden="true"></td>
                             </tr>
                           )}
                         </For>
@@ -282,22 +294,22 @@ export default function LabelJobs() {
 
 css`
   .scroll { overflow-x: auto; }
+  .list-toolbar[hidden] { display: none; }
   .name-cell, .agent-cell { max-width: 0; }
   .name { display: block; }
-  .rest { padding: 0; }
-  .lab { display: grid; grid-template-columns: 40px minmax(0, 1fr); align-items: center; gap: var(--space-2); }
+  .lab { display: grid; grid-template-columns: minmax(40px, max-content) minmax(0, 1fr); align-items: center; gap: var(--space-2); }
   .rows { display: none; }
-  @media (min-width: 1280px) { .name-col { width: 240px; } }
   @media (max-width: 767px) {
     .scroll:not(.state) { display: none; }
     .rows { display: block; }
     .rows li + li { border-top: 1px solid var(--line-subtle); }
-    .rows .name { font-weight: var(--weight-medium); }
-    .m-row > a, .row-sk { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
+    .rows .name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+    .m-row > a, .row-sk { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2) var(--space-3); min-height: 72px; padding: var(--space-3) var(--space-4); }
+    .m-row :global([role="progressbar"]) { grid-column: 1 / -1; }
     .m-row > a:active { background: var(--bg-hover); }
-    .m-main { flex: 1; min-width: 0; display: grid; }
+    .m-main { min-width: 0; display: grid; gap: var(--space-1); }
     .row-sk .m-main { gap: var(--space-2); }
     .m-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-    .m-side { flex-shrink: 0; }
+    .m-side { align-self: start; }
   }
 `;

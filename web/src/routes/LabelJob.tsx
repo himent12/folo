@@ -273,7 +273,7 @@ export default function LabelJob() {
               </>
             )}
           >
-            <div class="work" class:review-first={datasetNext.get()}>
+            <div class="work" class:review-first={datasetNext.get() || j().counts.images === 0}>
               <div class="main">
                 <ImagesArea
                   jobId={j().id} classes={j().classes} images={live.images} show={show.get()} uploads={uploads}
