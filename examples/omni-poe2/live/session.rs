@@ -721,10 +721,10 @@ impl LiveSession {
                     out
                 } else if !self.td_in_sync {
                     // Strided Hybrid refresh: advance temporal state without applying a mismatched
-                    // single-frame action from `t-1 -> t` to the previous strided anchor.
-                    let out = self.td.detect_next(&frame, None)?;
-                    self.td_in_sync = true;
-                    out
+                    // single-frame action from `t-1 -> t` to the previous strided anchor. Keep
+                    // `td_in_sync = false` because intervening reflex frames were skipped, so a
+                    // subsequent non-hybrid MPC/ValueHead tick replays the contiguous ring.
+                    self.td.detect_next(&frame, None)?
                 } else {
                     let prev_act = Action::Discrete(obs_action_id);
                     self.td.detect_next(&frame, Some(&prev_act))?
@@ -754,16 +754,20 @@ impl LiveSession {
             let cur_boxes = dets_to_live_boxes(&td_out.detections, wf, hf);
             let cur_risk = dets_threat_risk(&td_out.detections, wf, hf, hp_pct);
 
-            if eff_mode == LiveMode::Hybrid {
-                self.reflex
-                    .set_world_prior(self.td.pending_prior().cloned(), self.td.latest_memory().cloned());
-                if let Some(pn3) = self.td.latest_prev_n3() {
-                    self.reflex.set_prev_n3(Some(pn3.clone()));
-                } else if self.context_len >= 2 {
-                    self.reflex.seed_prev_n3_from_frame(self.td.model(), &frame)?;
+            // Keep Reflex prior, memory, and `prev_n3` synced after ANY System-2 temporal tick so
+            // switching from Hybrid or MPC back to Reflex preserves exact `delta_n3` continuity.
+            self.reflex.set_world_prior(self.td.pending_prior().cloned(), self.td.latest_memory().cloned());
+            if let Some(pn3) = self.td.latest_prev_n3() {
+                self.reflex.set_prev_n3(Some(pn3.clone()));
+            } else if self.context_len >= 2
+                && let Err(e) = self.reflex.seed_prev_n3_from_frame(self.td.model(), &frame)
+            {
+                if !was_initialized {
+                    self.reset_uninitialized();
                 }
-                self.reflex.advance_external_frame();
+                return Err(e.into());
             }
+            self.reflex.advance_external_frame();
             self.push_ring_frame(frame, was_initialized.then_some(Action::Discrete(obs_action_id)));
             self.td_initialized = true;
 

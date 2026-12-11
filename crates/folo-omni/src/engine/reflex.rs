@@ -654,7 +654,8 @@ impl OmniReflexRunner {
         let prior_in = self.resolve_prior_input(omni, device, dtype, h_op, w_op)?;
         let used_prior = prior_in.is_some();
         let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_op, w_op)?;
-        let prev_n3_in = self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)?;
+        let prev_n3_in =
+            if ac.is_some() { self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)? } else { None };
         let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
 
         let _ng = no_grad();

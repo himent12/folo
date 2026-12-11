@@ -621,6 +621,62 @@ fn live_session_reflex_to_mpc_preserves_ring_and_resyncs_temporal_engine() {
     assert_eq!(sess.frame_ring.len(), 2, "switching from reflex to MPC must preserve rolling context ring");
     assert_eq!(sess.act_ring.len(), 1);
     assert_eq!(sess.td.rollout_state().step, 2, "TemporalDetectEngine must replay ring frames causally");
+    let mpc_n3 = sess.reflex.prev_n3().expect("MPC tick must sync reflex prev_n3").clone();
+    assert_eq!(
+        mpc_n3.id(),
+        sess.td.latest_prev_n3().expect("td latest prev_n3").id(),
+        "MPC -> Reflex handoff must seed reflex prev_n3 from the MPC frame"
+    );
+
+    // Tick 3 switches back to Reflex: runs cleanly with freshly synced prev_n3.
+    let (r3, _) = sess
+        .infer_frame(
+            synthetic_live_frame(64, 64, 3),
+            LiveInferParams { reflex_only: true, obs_action: 1, ..LiveInferParams::default() },
+        )
+        .unwrap();
+    assert_eq!(r3.mode, "reflex");
+}
+
+#[test]
+fn live_session_hybrid_strided_refresh_keeps_td_out_of_sync_for_contiguous_handoff() {
+    let action_cfg = WorldActionConfig::from_action_space(&action_space()).unwrap();
+    let mcfg = OmniModelConfig::new(OmniScale::TinyTest, [64, 64], NUM_CLASSES, 3, action_cfg)
+        .with_class_names(CLASS_NAMES.iter().map(|s| (*s).to_string()).collect())
+        .with_memory_channels(8)
+        .with_object_prior(true)
+        .with_predictive_fusion(true);
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(71)).unwrap();
+    let ac = OmniActorCritic::new(
+        OmniActorCriticConfig::sota_for_model(&mcfg).with_hidden_dim(32).with_num_critics(2),
+        &mut Rng::seed(72),
+    )
+    .unwrap();
+    let mut sess = LiveSession::new(
+        model,
+        Some(ac),
+        None,
+        LiveSessionOptions {
+            default_mode: LiveMode::Hybrid,
+            reflex_stride: 3,
+            no_imagined_rgb: true,
+            ..LiveSessionOptions::default()
+        },
+    )
+    .unwrap();
+    // Tick 0 (System-2), Tick 1 (Reflex), Tick 2 (Reflex), Tick 3 (Strided System-2 refresh).
+    for i in 0..=3usize {
+        let _ = sess
+            .infer_frame(
+                synthetic_live_frame(64, 64, i),
+                LiveInferParams { obs_action: (i % NUM_ACTIONS) as u32, ..LiveInferParams::default() },
+            )
+            .unwrap();
+    }
+    assert!(
+        !sess.td_in_sync,
+        "strided Hybrid refresh skips intervening frames so td_in_sync must remain false for contiguous handoffs"
+    );
 }
 
 #[test]
