@@ -7,6 +7,7 @@ const ok = (x: number | null | undefined): x is number => x !== null && x !== un
 const parseDate = (iso: string | null | undefined): Date | null => { if (!iso) return null; const d = new Date(iso); return Number.isNaN(d.getTime()) ? null : d; };
 const trimSig = (x: number) => { const a = Math.abs(x); return String(Number(nf(a >= 100 ? 0 : a >= 10 ? 1 : 2).format(x).replace(/,/g, ''))); };
 const SUP: Record<string, string> = { '-': '⁻', '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹' };
+const SIZE_UNITS = { binary: [1024, ['B', 'KiB', 'MiB', 'GiB', 'TiB']], metric: [1000, ['B', 'kB', 'MB', 'GB', 'TB']] } as const;
 
 export const num = (x: number | null | undefined, digits = 0): string => (ok(x) ? nf(digits).format(x) : '—');
 export const metric = (x: number | null | undefined): string => num(x, 3);
@@ -37,15 +38,15 @@ export function compact(x: number | null | undefined): string {
 
 export function bytes(x: number | null | undefined, units: 'binary' | 'metric' = 'binary'): string {
   if (!ok(x)) return '—';
-  const k = units === 'binary' ? 1024 : 1000, names = units === 'binary' ? ['B', 'KiB', 'MiB', 'GiB', 'TiB'] : ['B', 'kB', 'MB', 'GB', 'TB'];
+  const [k, names] = SIZE_UNITS[units];
   let i = 0, v = x;
-  while (Math.abs(v) >= k - 0.05 && i < names.length - 1) { v /= k; i++; }
+  while (Math.abs(v) >= k - 0.05 && i < names.length - 1) (v /= k, i++);
   return `${nf(i === 0 ? 0 : 1).format(v)} ${names[i]}`;
 }
 
 export function sizeParts(x: number | null | undefined, units: 'binary' | 'metric' = 'binary'): [value: string, unit: string] {
   if (!ok(x)) return ['—', ''];
-  const k = units === 'binary' ? 1024 : 1000, [kb, mb, gb] = units === 'binary' ? ['KiB', 'MiB', 'GiB'] : ['kB', 'MB', 'GB'];
+  const [k, [, kb, mb, gb]] = SIZE_UNITS[units];
   return x >= k ** 3 ? [nf(1).format(x / k ** 3), gb] : x >= k ** 2 ? [nf(1).format(x / k ** 2), mb] : x >= k ? [nf(0).format(x / k), kb] : [nf(0).format(x), 'B'];
 }
 
@@ -98,15 +99,9 @@ export function sentence(s: string, plain = false): string {
   return /[.!?]$/.test(cap) ? cap : `${cap}.`;
 }
 
-export function usd(x: number | null | undefined): string {
-  if (!ok(x)) return '—';
-  return x > 0 && x < 0.005 ? '<$0.01' : `$${nf(Math.abs(x) >= 100 ? 0 : 2).format(x)}`;
-}
-
+export const usd = (x: number | null | undefined): string => (!ok(x) ? '—' : x > 0 && x < 0.005 ? '<$0.01' : `$${nf(Math.abs(x) >= 100 ? 0 : 2).format(x)}`);
 export const usdRange = (lo: number, hi: number): string => { const a = usd(Math.min(lo, hi)), b = usd(Math.max(lo, hi)); return a === b ? a : `${a}–${b}`; };
-
 export function timeOfDay(iso: string | null | undefined, now = Date.now()): string {
   const d = parseDate(iso);
-  if (!d) return '—';
-  return d.toDateString() === new Date(now).toDateString() ? d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }) : date(iso);
+  return !d ? '—' : d.toDateString() === new Date(now).toDateString() ? d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }) : date(iso);
 }

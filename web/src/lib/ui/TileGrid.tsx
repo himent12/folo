@@ -1,10 +1,9 @@
 /** Virtualised grid of image tiles over window scroll with roving focus and directional overscan. */
 import { batch, computed, css, effect, For, Index, signal, tick, untrack } from 'fw';
-import { on } from './internal';
+import { offAll, on } from './internal';
 
 export type Density = 's' | 'm' | 'l';
 
-/** Most common width/height aspect ratio among `images`, clamped to [3/4, 16/9] (default 4/3). */
 export function dominantAspect(images: Iterable<{ width: number; height: number } | undefined>): number {
   const seen = new Map<number, number>();
   for (const im of images) {
@@ -18,16 +17,10 @@ export function dominantAspect(images: Iterable<{ width: number; height: number 
 }
 
 export interface TileGridProps {
-  total: number;
-  density: Density;
-  aspect: number;
-  label: (i: number) => string;
-  onopen: (i: number) => void;
-  onrange?: (lo: number, hi: number, visLo: number, visHi: number) => void;
-  toolbar: string;
+  total: number; density: Density; aspect: number; label: (i: number) => string; onopen: (i: number) => void;
+  onrange?: (lo: number, hi: number, visLo: number, visHi: number) => void; toolbar: string;
   tile: (i: () => number, inView: () => boolean, scrollSeq: () => number) => JSX.Element;
-  directional?: boolean;
-  reveal?: { i: number } | null;
+  directional?: boolean; reveal?: { i: number } | null;
 }
 
 const MIN = { s: 112, m: 172, l: 248 } as const, GAP = 8;
@@ -88,11 +81,11 @@ export default function TileGrid(props: TileGridProps) {
     const ro = typeof ResizeObserver === 'undefined' || !el ? null : new ResizeObserver(() => el && el.clientWidth !== width.peek() && schedule(false));
     measure(false);
     if (el) ro?.observe(el);
-    const off = [on(window, 'scroll', () => schedule(true), { passive: true }), on(window, 'resize', () => schedule(false))];
+    const off = offAll([on(window, 'scroll', () => schedule(true), { passive: true }), on(window, 'resize', () => schedule(false))]);
     return () => {
       disposed = true;
       if (raf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
-      raf = 0; ro?.disconnect(); off.forEach((f) => f());
+      raf = 0; ro?.disconnect(); off();
     };
   });
 

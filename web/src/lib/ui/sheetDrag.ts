@@ -1,11 +1,9 @@
 // Pointer drag-to-dismiss action (`use:sheetDrag`) for phone bottom sheets (`ui/Dialog` and Playground sheets).
-import { on } from './internal';
+import { offAll, on } from './internal';
 
-/** Pull distance (px) required before releasing closes the sheet. */
 export const SHEET_CLOSE_PX = 48;
 export interface SheetDragOptions { sheet: () => HTMLElement | null | undefined; close: () => void; enabled?: () => boolean; }
 
-/** Action (`use:sheetDrag`) for a sheet's grab area; presses on interactive controls inside stay clicks. */
 export function sheetDrag(node: HTMLElement, opts: SheetDragOptions) {
   let o = opts, from: number | null = null, dy = 0, pointer = -1;
   const move = (y: number) => {
@@ -24,18 +22,17 @@ export function sheetDrag(node: HTMLElement, opts: SheetDragOptions) {
     move(0); dy = 0;
     return pulled;
   };
-  const off = [
+  const destroy = offAll([
     on<PointerEvent>(node, 'pointerdown', (e) => {
       if ((o.enabled && !o.enabled()) || e.button !== 0 || (e.target as Element).closest('button, a, input, select, textarea, [role="tab"]')) return;
-      from = e.clientY; pointer = e.pointerId;
-      node.setPointerCapture?.(e.pointerId);
+      from = e.clientY; pointer = e.pointerId; node.setPointerCapture?.(e.pointerId);
       const el = o.sheet();
       if (el) el.style.transition = 'none';
     }),
     on<PointerEvent>(node, 'pointermove', (e) => { if (from !== null && e.pointerId === pointer) move(e.clientY - from); }),
     on<PointerEvent>(node, 'pointerup', (e) => { const pulled = end(e); if (pulled !== null && pulled > SHEET_CLOSE_PX) o.close(); }),
-    on<PointerEvent>(node, 'pointercancel', (e) => { end(e); }),
-    on<PointerEvent>(node, 'lostpointercapture', (e) => { end(e); }),
-  ];
-  return { update(next: SheetDragOptions) { o = next; }, destroy() { off.forEach((f) => f()); } };
+    on<PointerEvent>(node, 'pointercancel', end),
+    on<PointerEvent>(node, 'lostpointercapture', end),
+  ]);
+  return { update(next: SheetDragOptions) { o = next; }, destroy };
 }

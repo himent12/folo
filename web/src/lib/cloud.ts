@@ -18,12 +18,7 @@ export type PhaseState = 'done' | 'now' | 'next' | 'failed' | 'skipped';
 export type PhaseRun = Pick<Run, 'status' | 'error_code'>;
 
 const COLLECT_FAILURES: readonly string[] = ['cloud_sync_failed', 'cloud_instance_lost'];
-const KNOWN_PROVIDERS: Record<string, string> = {
-  runpod: 'RunPod',
-  colab: 'Google Colab',
-  gcp: 'Google Cloud',
-  remote: 'Remote FOLO server',
-};
+const KNOWN_PROVIDERS: Record<string, string> = { runpod: 'RunPod', colab: 'Google Colab', gcp: 'Google Cloud', remote: 'Remote FOLO server' };
 const known = (phase: string): phase is CloudPhase => (PHASES as readonly string[]).includes(phase);
 
 export const hasCloud = (sys: SystemInfo | null | undefined): boolean => !!sys?.features?.includes('cloud');
@@ -34,14 +29,13 @@ export const phaseIndex = (phase: string): number => (known(phase) ? PHASES.inde
 export const beforeTraining = (phase: string): boolean => { const i = phaseIndex(phase); return i >= 0 && i < PHASES.indexOf('training'); };
 export const inHandover = <R extends { status: Run['status']; cloud?: RunCloud | null }>(run: R): run is R & { cloud: RunCloud } =>
   run.status === 'queued' && !!run.cloud && beforeTraining(run.cloud.phase);
-export const transferShare = (p: TransferProgress | null | undefined): number | null =>
-  p && p.total_bytes > 0 ? Math.min(1, p.done_bytes / p.total_bytes) : null;
+export const transferShare = (p: TransferProgress | null | undefined): number | null => (p && p.total_bytes > 0 ? Math.min(1, p.done_bytes / p.total_bytes) : null);
 
 export function transferText(p: TransferProgress, units: 'binary' | 'metric' = 'binary'): string {
   const done = bytes(p.done_bytes, units);
   if (p.total_bytes <= 0) return done;
   const total = bytes(p.total_bytes, units), split = done.lastIndexOf(' ');
-  return done.slice(split + 1) === total.slice(total.lastIndexOf(' ') + 1) ? `${done.slice(0, split)} of ${total}` : `${done} of ${total}`;
+  return `${done.slice(split + 1) === total.slice(total.lastIndexOf(' ') + 1) ? done.slice(0, split) : done} of ${total}`;
 }
 
 export const article = (name: string): 'a' | 'an' => ((/^[A-Z][A-Z0-9]/.test(name) ? /^[AEFHILMNORSX]/ : /^[aeiou]/i).test(name) ? 'an' : 'a');
@@ -60,10 +54,11 @@ export function phaseStates(cloud: RunCloud, run: PhaseRun | undefined, provisio
   const endState: PhaseState = run?.status === 'failed' ? 'failed' : run?.status === 'stopped' && ended < PHASES.indexOf('training') ? 'skipped' : 'done';
   return shown.map((p) => {
     const i = PHASES.indexOf(p);
-    if (unconfirmed && p === 'releasing') return { phase: p, state: 'now' };
-    if (unconfirmed && p === 'released') return { phase: p, state: 'next' };
-    if (i >= releasing || ended < 0 || i < ended || (collected && p === 'collecting')) return { phase: p, state: 'done' };
-    return { phase: p, state: i === ended ? endState : 'skipped' };
+    const state: PhaseState = unconfirmed && p === 'releasing' ? 'now'
+      : unconfirmed && p === 'released' ? 'next'
+      : i >= releasing || ended < 0 || i < ended || (collected && p === 'collecting') ? 'done'
+      : i === ended ? endState : 'skipped';
+    return { phase: p, state };
   });
 }
 
@@ -108,20 +103,14 @@ export function pickOffer(offers: readonly CloudOffer[], needBytes: number | nul
   const cheapest = (list: CloudOffer[]) => list.reduce((a, b) => ((b.price_per_hour ?? 0) < (a.price_per_hour ?? 0) ? b : a));
   if (needBytes === null) return cheapest(open).id;
   const fit = open.filter((o) => o.vram_bytes >= needBytes);
-  if (fit.length) return cheapest(fit).id;
-  const most = Math.max(...open.map((o) => o.vram_bytes));
-  return cheapest(open.filter((o) => o.vram_bytes === most)).id;
+  return cheapest(fit.length ? fit : open.filter((o) => o.vram_bytes === Math.max(...open.map((x) => x.vram_bytes)))).id;
 }
 
 export const defaultMaxHours = (highSeconds: number | null | undefined): number =>
   highSeconds == null || !Number.isFinite(highSeconds) ? DEFAULT_HOURS : Math.min(MAX_HOURS, Math.max(1, Math.ceil((highSeconds * 1.5) / 3600 + 0.5)));
 export const maxCost = (price: number | null, hours: number): number | null => (price === null ? null : price * hours);
-/** The deadline triggers a stop request. Provider billing can continue during release. */
-export function stopAfterHint(provisions: boolean, estimate: number | null): string {
-  if (!provisions) return 'FOLO requests a stop at this time. You manage the remote server.';
-  const cost = estimate === null ? '' : ` (estimated cost ${usd(estimate)})`;
-  return `At this limit, FOLO requests shutdown and release${cost}. Billing can continue until release is confirmed.`;
-}
-
+export const stopAfterHint = (provisions: boolean, estimate: number | null): string =>
+  !provisions ? 'FOLO requests a stop at this time. You manage the remote server.'
+    : `At this limit, FOLO requests shutdown and release${estimate === null ? '' : ` (estimated cost ${usd(estimate)})`}. Billing can continue until release is confirmed.`;
 export const limitText = (price: number | null, hours: number): string => { const most = maxCost(price, hours); return most === null ? hoursText(hours) : `${usd(most)} at ${hoursText(hours)}`; };
 export const isAlive = (s: CloudInstanceStatus): boolean => s !== 'terminated' && s !== 'lost';

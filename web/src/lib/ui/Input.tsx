@@ -3,15 +3,8 @@ import { bindable, css, defaults, Dynamic, splitProps, type ElementProps } from 
 import { describedBy, getField } from './internal';
 import type { IconType } from './types';
 
-/** `V` is inferred from `value` / `bind:value`. */
 export interface InputProps<V extends string | number | null = string | number | null> extends Omit<ElementProps<'input'>, 'value' | 'size'> {
-  value?: V;
-  icon?: IconType;
-  /** Unit/suffix shown inside the right edge. */
-  suffix?: string;
-  invalid?: boolean;
-  size?: 'sm' | 'md';
-  el?: HTMLInputElement;
+  value?: V; icon?: IconType; suffix?: string; invalid?: boolean; size?: 'sm' | 'md'; el?: HTMLInputElement;
 }
 
 export default function Input<V extends string | number | null = string | number | null>(props: InputProps<V>) {

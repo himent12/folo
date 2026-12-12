@@ -5,17 +5,8 @@ import CodeText from './CodeText';
 import { setField } from './internal';
 
 export interface FieldProps {
-  label: string;
-  for?: string;
-  /** Helper text; backticked spans render as mono code (`ui/CodeText`). */
-  hint?: string;
-  error?: string | null;
-  children: JSX.Element;
-  aside?: JSX.Element;
-  /** Inline one-click correction shown after an error message. */
-  fix?: { label: string; apply: () => void } | null;
-  /** Marks the field with a subtle "Optional" label suffix. */
-  optional?: boolean;
+  label: string; for?: string; hint?: string; error?: string | null; children: JSX.Element;
+  aside?: JSX.Element; fix?: { label: string; apply: () => void } | null; optional?: boolean;
 }
 
 export default function Field(props: FieldProps) {

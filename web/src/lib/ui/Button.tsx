@@ -5,13 +5,7 @@ import type { IconType } from './types';
 
 export interface ButtonProps extends Omit<ElementProps<'button'>, 'children'> {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger' | 'destructive';
-  size?: 'sm' | 'md' | 'lg';
-  icon?: IconType;
-  iconRight?: IconType;
-  href?: string;
-  loading?: boolean;
-  block?: boolean;
-  children?: JSX.Element;
+  size?: 'sm' | 'md' | 'lg'; icon?: IconType; iconRight?: IconType; href?: string; loading?: boolean; block?: boolean; children?: JSX.Element;
 }
 
 export default function Button(props: ButtonProps) {
@@ -45,12 +39,11 @@ css`
   .block { width: 100%; }
   .primary { font-weight: var(--weight-semibold); background: var(--accent-solid); color: var(--accent-on); box-shadow: inset 0 1px 0 #ffffff40, var(--shadow-sm); }
   .primary:hover:not(:disabled) { background: var(--accent-solid-hover); box-shadow: 0 0 0 3px var(--accent-muted); }
-  .secondary { background: var(--bg-raised); border-color: var(--line-default); color: var(--text-primary); box-shadow: var(--shadow-sm); }
+  .secondary, .danger { background: var(--bg-raised); border-color: var(--line-default); color: var(--text-primary); box-shadow: var(--shadow-sm); }
   .secondary:hover:not(:disabled) { border-color: var(--line-strong); background: color-mix(in srgb, var(--bg-raised), var(--text-primary) 4%); }
   .ghost { color: var(--text-secondary); }
   .ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
   .ghost:active:not(:disabled) { background: var(--bg-active); }
-  .danger { background: var(--bg-raised); border-color: var(--line-default); color: var(--text-primary); box-shadow: var(--shadow-sm); }
   .danger :global(svg) { color: var(--danger-text); }
   .danger:hover:not(:disabled) { border-color: color-mix(in srgb, var(--danger-solid) 45%, var(--line-default)); background: color-mix(in srgb, var(--bg-raised), var(--danger-solid) 6%); }
   .destructive { background: var(--danger-fill); color: var(--text-inverse); font-weight: var(--weight-medium); }
@@ -61,9 +54,9 @@ css`
   @media (pointer: coarse) { .btn { position: relative; } .btn::after { content: ''; position: absolute; inset: min(0px, calc((100% - 44px) / 2)) auto; left: 50%; width: max(100%, 44px); translate: -50% 0; } .btn.square { --h: 44px; } .btn.square::after { display: none; } }
   .label { display: inline-flex; align-items: center; gap: var(--space-1-5); }
   @media (max-width: 767px) {
-    :global(.cta-row) .btn { --h: 44px; padding: 0 var(--space-4); font-size: var(--type-lg-size); border-radius: var(--radius-md); }
+    :global(.cta-row) .btn, :global(.cta-stack) > .btn { --h: 44px; padding: 0 var(--space-4); font-size: var(--type-lg-size); border-radius: var(--radius-md); }
     :global(.cta-row) .btn.square { padding: 0; }
-    :global(.cta-stack) > .btn { --h: 44px; flex: 1 0 100%; padding: 0 var(--space-4); font-size: var(--type-lg-size); border-radius: var(--radius-md); }
+    :global(.cta-stack) > .btn { flex: 1 0 100%; }
     :global(.cta-stack) > .primary { order: -1; }
     :global(.cta-stack) > .ghost { background: var(--bg-raised); border-color: var(--line-default); box-shadow: var(--shadow-sm); color: var(--text-primary); }
   }

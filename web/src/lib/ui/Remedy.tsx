@@ -4,23 +4,13 @@ import { codeParts } from './CodeText';
 import CommandLine from './CommandLine';
 import DriverReport from './DriverReport';
 
-export interface RemedyProps {
-  cause: string;
-  /** Element id on the cause paragraph for `aria-describedby`. */
-  id?: string;
-  shell?: string;
-  command?: string;
-  report?: string | null;
-  compact?: boolean;
-}
+export interface RemedyProps { cause: string; id?: string; shell?: string; command?: string; report?: string | null; compact?: boolean; }
 
 export default function Remedy(props: RemedyProps) {
   const parts = computed(() => codeParts(props.cause));
   return (
     <div class="remedy" class:compact={props.compact ?? false}>
-      <p class="cause" id={props.id}>
-        <Index each={parts.get()}>{(p) => <>{p().code ? <code>{p().text}</code> : p().text}</>}</Index>
-      </p>
+      <p class="cause" id={props.id}><Index each={parts.get()}>{(p) => <>{p().code ? <code>{p().text}</code> : p().text}</>}</Index></p>
       {props.command ? (
         <div class="run">
           {props.shell ? <p class="shell">{`In ${props.shell}:`}</p> : null}

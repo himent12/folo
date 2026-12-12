@@ -4,7 +4,7 @@ import { computed, createUniqueId, css, defaults, Dynamic, effect, For, MediaQue
 import { media } from '$lib/design/tokens';
 import Button from './Button';
 import Dialog from './Dialog';
-import { isOccludedByDialog, on } from './internal';
+import { isOccludedByDialog, offAll, on } from './internal';
 import type { IconType } from './types';
 
 export interface MenuItem { label: string; icon?: IconType; href?: string; onclick?: () => void; danger?: boolean; }
@@ -68,8 +68,7 @@ export default function Menu(props: MenuProps) {
     else if (e.key.length === 1 && e.key !== ' ' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       const now = Date.now(), k = e.key.toLowerCase();
-      typed = now - typedAt < 500 && typed !== k ? typed + k : k;
-      typedAt = now;
+      typed = now - typedAt < 500 && typed !== k ? typed + k : k; typedAt = now;
       const start = typed.length > 1 ? Math.max(0, i) : i + 1;
       [...all.slice(start), ...all.slice(0, start)].find((el) => el.textContent?.trim().toLowerCase().startsWith(typed))?.focus();
     }
@@ -94,18 +93,16 @@ export default function Menu(props: MenuProps) {
   effect(() => {
     if (!open.get() || phone.current) return;
     if (p.fixed) (place(), void tick().then(() => alive && open.peek() && !phone.current && p.fixed && place()));
-    const off = [
+    return offAll([
       on<PointerEvent>(document, 'pointerdown', (e) => { const r = root.get(); if (r && !r.contains(e.target as Node)) hide(false); }),
       on<KeyboardEvent>(document, 'keydown', (e) => {
-        if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || isOccludedByDialog(root.get())) return;
-        e.preventDefault(); e.stopPropagation(); hide(true);
+        if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && !isOccludedByDialog(root.get())) (e.preventDefault(), e.stopPropagation(), hide(true));
       }),
       ...(p.fixed ? [
         on(window, 'scroll', (e) => !list.get()?.contains(e.target as Node) && hide(false), true),
         on(window, 'resize', (e) => !list.get()?.contains(e.target as Node) && hide(false)),
       ] : []),
-    ];
-    return () => off.forEach((f) => f());
+    ]);
   });
 
   const entriesList = () => (

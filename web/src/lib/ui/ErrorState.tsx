@@ -16,24 +16,20 @@ import CommandLine from './CommandLine';
 import { isConnectRefused, isOffline } from './offline';
 import { forAgents, userHint } from './toast';
 
+const BENCH_LIST = { label: 'All benchmarks', path: '/benchmarks' };
 const GONE: Record<string, { noun: string; list?: { label: string; path: string } }> = {
   run_not_found: { noun: 'run', list: { label: 'All runs', path: '/runs' } },
   model_not_found: { noun: 'model', list: { label: 'All models', path: '/models' } },
   dataset_not_found: { noun: 'dataset', list: { label: 'All datasets', path: '/datasets' } },
   label_job_not_found: { noun: 'labeling job', list: { label: 'All labeling jobs', path: '/datasets/label' } },
-  bench_not_found: { noun: 'benchmark', list: { label: 'All benchmarks', path: '/benchmarks' } },
-  bench_entry_not_found: { noun: 'entry', list: { label: 'All benchmarks', path: '/benchmarks' } },
-  bench_loop_not_found: { noun: 'loop', list: { label: 'All benchmarks', path: '/benchmarks' } },
+  bench_not_found: { noun: 'benchmark', list: BENCH_LIST }, bench_entry_not_found: { noun: 'entry', list: BENCH_LIST }, bench_loop_not_found: { noun: 'loop', list: BENCH_LIST },
   image_not_found: { noun: 'image' }, bench_image_not_found: { noun: 'image' }, label_image_not_found: { noun: 'image' },
   world_dataset_not_found: { noun: 'world dataset', list: { label: 'World Models', path: '/world?tab=datasets' } },
-  world_episode_not_found: { noun: 'episode' },
   world_run_not_found: { noun: 'world run', list: { label: 'World Models', path: '/world?tab=runs' } },
   world_model_not_found: { noun: 'world model', list: { label: 'World Models', path: '/world?tab=models' } },
-  world_session_not_found: { noun: 'world session' },
-  world_env_not_found: { noun: 'environment' },
+  world_episode_not_found: { noun: 'episode' }, world_session_not_found: { noun: 'world session' }, world_env_not_found: { noun: 'environment' },
 };
 
-/** Deleted-resource descriptor when `error` is a 404 for a known entity, else null. */
 export const goneOf = (error: unknown): (typeof GONE)[string] | null =>
   error instanceof ApiError && error.status === 404 ? (GONE[error.code] ?? null) : null;
 
@@ -49,8 +45,12 @@ const PARTS: Record<string, string> = {
   issues: 'the dataset check', system: 'the system information', throughput: 'the throughput table',
   cli: 'the command', catalog: 'the conditions', result: 'the result', estimate: 'the estimate',
 };
+const REFUSED_HINT: Record<string, string> = {
+  [NOT_FOLO]: 'Check the server address in Connection settings and test it again.',
+  [SIGN_IN]: 'Sign in with your server provider, then retry. You can also switch servers in Connection settings.',
+  [TOKEN_WALL]: 'Choose a FOLO server that allows access from Studio.',
+};
 
-/** Human label for a failed `GET /api/...` request, or null for non-read requests. */
 export function readOf(request: string | undefined): string | null {
   const m = /^GET \/api\/(.+)$/.exec(request ?? '');
   if (!m) return null;
@@ -69,8 +69,7 @@ export default function ErrorState(props: ErrorStateProps) {
     if (props.title) return props.title;
     if (connectRefused.get()) return 'Not connected to the FOLO server';
     const what = props.error instanceof ApiError ? readOf(props.error.request) : null;
-    if (what) return `Could not load ${what}`;
-    return props.error instanceof ApiError && props.error.status >= 500 ? 'The server ran into a problem' : 'Something went wrong';
+    return what ? `Could not load ${what}` : props.error instanceof ApiError && props.error.status >= 500 ? 'The server ran into a problem' : 'Something went wrong';
   });
   const oom = computed(() => !offline.get() && isOom(props.error));
   const raw = computed(() => (props.error instanceof Error ? props.error.message : String(props.error)));
@@ -85,12 +84,7 @@ export default function ErrorState(props: ErrorStateProps) {
     if (offline.get()) return props.featured ? 'Check the server address or start a local server in your terminal.' : 'Start `folo serve`, or check the server URL.';
     if (gone.get()) return undefined;
     if (props.hint) return props.hint;
-    if (connectRefused.get()) {
-      if (raw.get() === NOT_FOLO) return 'Check the server address in Connection settings and test it again.';
-      if (raw.get() === SIGN_IN) return 'Sign in with your server provider, then retry. You can also switch servers in Connection settings.';
-      if (raw.get() === TOKEN_WALL) return 'Choose a FOLO server that allows access from Studio.';
-      return 'Ask the server owner for access or choose another server in Connection settings.';
-    }
+    if (connectRefused.get()) return REFUSED_HINT[raw.get()] ?? 'Ask the server owner for access or choose another server in Connection settings.';
     const h = props.error instanceof ApiError ? userHint(props.error) : null;
     return h ? sentence(h) : undefined;
   });

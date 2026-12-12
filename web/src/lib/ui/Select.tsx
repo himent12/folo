@@ -3,42 +3,17 @@ import ChevronDown from '$icons/chevron-down';
 import { bindable, computed, css, defaults, For, Index } from 'fw';
 import { describedBy, getField } from './internal';
 
-export interface SelectOption<T extends string> {
-  value: T;
-  label: string;
-  disabled?: boolean;
-  /** Consecutive options sharing `group` render inside an `<optgroup>`. */
-  group?: string;
-  /** Option tooltip text. */
-  title?: string;
-  /** Compact text displayed while closed; the open menu keeps `label`. */
-  short?: string;
-}
-
-export interface SelectProps<T extends string> {
-  value: T;
-  options: SelectOption<T>[];
-  id?: string;
-  size?: 'sm' | 'md';
-  label?: string;
-  onchange?: (v: T) => void;
-  disabled?: boolean;
-  invalid?: boolean;
-  describedby?: string;
-}
+export interface SelectOption<T extends string> { value: T; label: string; disabled?: boolean; group?: string; title?: string; short?: string; }
+export interface SelectProps<T extends string> { value: T; options: SelectOption<T>[]; id?: string; size?: 'sm' | 'md'; label?: string; onchange?: (v: T) => void; disabled?: boolean; invalid?: boolean; describedby?: string; }
 
 export default function Select<T extends string>(props: SelectProps<T>) {
-  const p = defaults(props, { size: 'md', disabled: false, invalid: false });
-  const value = bindable(props, 'value'), field = getField();
+  const p = defaults(props, { size: 'md', disabled: false, invalid: false }), value = bindable(props, 'value'), field = getField();
   const shown = computed(() => p.options.find((o) => o.value === value.get())?.short);
-  const runs = computed(() =>
-    p.options.reduce<{ group?: string; options: SelectOption<T>[] }[]>((out, o) => {
-      const last = out.at(-1);
-      if (last && last.group === o.group) last.options.push(o);
-      else out.push({ group: o.group, options: [o] });
-      return out;
-    }, []),
-  );
+  const runs = computed(() => p.options.reduce<{ group?: string; options: SelectOption<T>[] }[]>((out, o) => {
+    const last = out.at(-1);
+    if (last && last.group === o.group) last.options.push(o); else out.push({ group: o.group, options: [o] });
+    return out;
+  }, []));
   const list = (r: () => { options: SelectOption<T>[] }) => (
     <For each={r().options} key={(o) => o.value}>{(o) => <option value={o().value} disabled={o().disabled} title={o().title}>{o().label}</option>}</For>
   );
@@ -65,8 +40,7 @@ css`
   .shown { position: absolute; inset: 0 28px 0 12px; padding-inline-start: 1px; overflow: hidden; color: var(--text-primary); line-height: var(--control-md); white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
   .select:has(select:disabled) .shown { opacity: 0.5; }
   .sm .shown { inset-inline-start: 8px; font-size: var(--type-sm-size); line-height: var(--control-sm); }
-  @media (pointer: coarse) { .shown, .sm .shown { line-height: 44px; font-size: var(--type-lg-size); } }
   .chev { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; color: var(--text-tertiary); pointer-events: none; }
   .sm .chev { right: 6px; }
-  @media (pointer: coarse) { select, .sm select { height: 44px; font-size: var(--type-lg-size); } }
+  @media (pointer: coarse) { select, .sm select { height: 44px; font-size: var(--type-lg-size); } .shown, .sm .shown { line-height: 44px; font-size: var(--type-lg-size); } }
 `;

@@ -3,8 +3,7 @@ import { ApiError } from '../api/client';
 import type { BenchEntry, BenchPlan, BenchPrediction, StartBenchEntry } from '../api/types';
 import { MAX_SEVERITY } from './rules';
 
-export const MAX_BOXES_PER_RECORD = 1000;
-export const PART_BYTES = 8 * 1024 * 1024;
+export const MAX_BOXES_PER_RECORD = 1000, PART_BYTES = 8 * 1024 * 1024;
 export interface PredictionSummary { images: number; conditions: string[]; missing: string[]; boxes: number; scores: boolean }
 export type PredictionCheck = { ok: true; predictions: BenchPrediction[]; summary: PredictionSummary } | { ok: false; error: string };
 export interface PredictionContext { imageIds: readonly string[] | null; classes: number; plan: BenchPlan; catalog: readonly string[]; names?: Record<string, string>; scored?: boolean }
@@ -35,8 +34,8 @@ const num = (n: number) => n.toLocaleString('en-US');
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const f32 = (v: unknown) => { if (typeof v !== 'number') return `${JSON.stringify(v)}`; const f = Math.fround(v); return Object.is(f, -0) ? '-0' : String(f); };
+const getOr = <K, V>(m: Map<K, V>, k: K, init: () => V): V => { let v = m.get(k); if (v === undefined) m.set(k, (v = init())); return v; };
 
-/** Canonical f32 box fingerprint matching server duplicate-record comparison (`crates/folo-server/src/bench/external.rs`). */
 export const boxesKey = (boxes: unknown, scored = true): string =>
   !Array.isArray(boxes) ? `${JSON.stringify(boxes)}`
   : boxes.map((b) => (isObj(b) ? [b.class, scored ? (b.score === undefined ? 1 : b.score) : 0, b.x1, b.y1, b.x2, b.y2].map(f32).join(',') : JSON.stringify(b))).join(';');
@@ -55,15 +54,12 @@ export function parseAndCheckPredictions(text: string, ctx: PredictionContext): 
   return 'error' in parsed ? { ok: false, error: parsed.error } : checkPredictions(parsed.records, ctx);
 }
 
-/** Validates prediction records against `ctx`, returning the first rule violation or deduplicated records + summary. */
 export function checkPredictions(records: readonly unknown[], ctx: PredictionContext, o: { part?: boolean; seen?: Set<string> } = {}): PredictionCheck {
-  const name = (id: string) => ctx.names?.[id] ?? id;
-  const at = (i: number, msg: string): PredictionCheck => ({ ok: false, error: `Record ${i + 1}: ${msg}` });
-  if (!records.length && !o.part) return { ok: false, error: 'The file has no records.' };
-  const known = ctx.imageIds ? new Set(ctx.imageIds) : null;
-  const planned = new Map(ctx.plan.conditions.map((c) => [c.condition, c.severities]));
-  const seen = o.seen ?? new Set<string>(), here = new Map<string, string>();
-  const under = new Map<string, Map<number, Set<string>>>(), clean = new Set<string>(), out: BenchPrediction[] = [];
+  const name = (id: string) => ctx.names?.[id] ?? id, fail = (error: string): PredictionCheck => ({ ok: false, error });
+  const at = (i: number, msg: string) => fail(`Record ${i + 1}: ${msg}`);
+  if (!records.length && !o.part) return fail('The file has no records.');
+  const known = ctx.imageIds ? new Set(ctx.imageIds) : null, planned = new Map(ctx.plan.conditions.map((c) => [c.condition, c.severities]));
+  const seen = o.seen ?? new Set<string>(), here = new Map<string, string>(), under = new Map<string, Map<number, Set<string>>>(), clean = new Set<string>(), out: BenchPrediction[] = [];
   let boxes = 0, scores = false;
 
   for (let i = 0; i < records.length; i++) {
@@ -76,13 +72,13 @@ export function checkPredictions(records: readonly unknown[], ctx: PredictionCon
     if (cond === null && sev !== null) return at(i, '"severity" without a "condition".');
     if (cond !== null) {
       if (!ctx.catalog.includes(cond)) return at(i, `unknown condition "${cond}".`);
-      if (!planned.has(cond)) return at(i, `${name(cond)} is not in this benchmark's plan.`);
+      const sevs = planned.get(cond);
+      if (!sevs) return at(i, `${name(cond)} is not in this benchmark's plan.`);
       if (sev === null) return at(i, `${name(cond)} needs a "severity".`);
       if (typeof sev !== 'number' || !Number.isInteger(sev) || sev < 1 || sev > MAX_SEVERITY) return at(i, `"severity" must be a whole number from 1 to ${MAX_SEVERITY}.`);
-      if (!planned.get(cond)!.includes(sev)) return at(i, `${name(cond)} runs at severities ${planned.get(cond)!.join(', ')}, not ${sev}.`);
+      if (!sevs.includes(sev)) return at(i, `${name(cond)} runs at severities ${sevs.join(', ')}, not ${sev}.`);
     }
-    const key = predictionKey(r.image, cond as string | null, sev as number | null);
-    const content = boxesKey(r.boxes, ctx.scored ?? true);
+    const key = predictionKey(r.image, cond as string | null, sev as number | null), content = boxesKey(r.boxes, ctx.scored ?? true);
     if (here.get(key) === content) continue;
     here.set(key, content);
     if (seen.has(key)) return at(i, `image "${r.image}"${cond ? ` under ${name(cond)} ${sev}` : ''} is answered twice.`);
@@ -92,10 +88,8 @@ export function checkPredictions(records: readonly unknown[], ctx: PredictionCon
     for (let k = 0; k < r.boxes.length; k++) {
       const b: unknown = r.boxes[k];
       if (!isObj(b)) return at(i, `box ${k + 1} is not an object.`);
-      if (!isNum(b.class) || !Number.isInteger(b.class) || b.class < 0 || b.class >= ctx.classes)
-        return at(i, `box ${k + 1}: "class" must be a class index from 0 to ${ctx.classes - 1}.`);
-      if (![b.x1, b.y1, b.x2, b.y2].every((v) => isNum(v) && Number.isFinite(Math.fround(v))))
-        return at(i, `box ${k + 1}: "x1", "y1", "x2" and "y2" must be numbers (pixels).`);
+      if (!isNum(b.class) || !Number.isInteger(b.class) || b.class < 0 || b.class >= ctx.classes) return at(i, `box ${k + 1}: "class" must be a class index from 0 to ${ctx.classes - 1}.`);
+      if (![b.x1, b.y1, b.x2, b.y2].every((v) => isNum(v) && Number.isFinite(Math.fround(v)))) return at(i, `box ${k + 1}: "x1", "y1", "x2" and "y2" must be numbers (pixels).`);
       if (Math.fround(b.x2 as number) < Math.fround(b.x1 as number) || Math.fround(b.y2 as number) < Math.fround(b.y1 as number))
         return at(i, `box ${k + 1}: "x2" or "y2" is less than "x1" or "y1". A box is its corners in pixels, top-left (x1, y1) and bottom-right (x2, y2), not x, y, width, height.`);
       if (b.score !== undefined) {
@@ -105,27 +99,19 @@ export function checkPredictions(records: readonly unknown[], ctx: PredictionCon
     }
     boxes += r.boxes.length;
     if (cond === null) clean.add(r.image);
-    else {
-      const m = under.get(cond) ?? (under.set(cond, new Map()), under.get(cond)!);
-      (m.get(sev as number) ?? (m.set(sev as number, new Set()), m.get(sev as number)!)).add(r.image);
-    }
+    else getOr(getOr(under, cond, () => new Map()), sev as number, () => new Set()).add(r.image);
     out.push(r as unknown as BenchPrediction);
   }
   if (o.part) return { ok: true, predictions: out, summary: { images: clean.size, conditions: [...under.keys()], missing: [], boxes, scores } };
 
-  const images = ctx.imageIds ?? [...clean];
-  const missingImage = images.find((id) => !clean.has(id));
-  if (missingImage !== undefined) {
-    const n = images.filter((id) => !clean.has(id)).length;
-    return { ok: false, error: `Image "${missingImage}" has no record without a condition${n > 1 ? ` (and ${n - 1} more)` : ''}: every unchanged image must be answered, with empty "boxes" when nothing was found.` };
-  }
-  for (const [cond, bySev] of under) {
+  const images = ctx.imageIds ?? [...clean], missingClean = images.filter((id) => !clean.has(id));
+  if (missingClean.length)
+    return fail(`Image "${missingClean[0]}" has no record without a condition${missingClean.length > 1 ? ` (and ${missingClean.length - 1} more)` : ''}: every unchanged image must be answered, with empty "boxes" when nothing was found.`);
+  for (const [cond, bySev] of under)
     for (const s of planned.get(cond)!) {
       const gap = images.find((id) => !bySev.get(s)?.has(id));
-      if (gap !== undefined)
-        return { ok: false, error: `${name(cond)} is answered in part: image "${gap}" at severity ${s} is missing. A condition is answered for every image at every planned severity, or left out.` };
+      if (gap !== undefined) return fail(`${name(cond)} is answered in part: image "${gap}" at severity ${s} is missing. A condition is answered for every image at every planned severity, or left out.`);
     }
-  }
   const plannedIds = ctx.plan.conditions.map((c) => c.condition);
   return { ok: true, predictions: out, summary: { images: images.length, conditions: plannedIds.filter((c) => under.has(c)), missing: plannedIds.filter((c) => !under.has(c)), boxes, scores } };
 }
@@ -137,16 +123,13 @@ export function partsOf(predictions: readonly BenchPrediction[], plan: BenchPlan
   const order = new Map<string, number>([['|', 0]]);
   for (const c of plan.conditions) for (const s of c.severities) order.set(`${c.condition}|${s}`, order.size);
   const passes = new Map<string, BenchPrediction[]>();
-  for (const p of predictions) {
-    const k = `${p.condition ?? ''}|${p.condition ? (p.severity ?? '') : ''}`;
-    (passes.get(k) ?? (passes.set(k, []), passes.get(k)!)).push(p);
-  }
+  for (const p of predictions) getOr(passes, `${p.condition ?? ''}|${p.condition ? (p.severity ?? '') : ''}`, () => []).push(p);
   const out: BenchPrediction[][] = [];
   for (const k of [...passes.keys()].sort((a, b) => (order.get(a) ?? order.size) - (order.get(b) ?? order.size) || a.localeCompare(b))) {
     let part: BenchPrediction[] = [], size = 32;
     for (const p of passes.get(k)!) {
       const b = recordBytes(p);
-      if (part.length && size + b > maxBytes) ((out.push(part)), (part = []), (size = 32));
+      if (part.length && size + b > maxBytes) (out.push(part), (part = []), (size = 32));
       part.push(p); size += b;
     }
     if (part.length) out.push(part);
@@ -157,7 +140,7 @@ export function partsOf(predictions: readonly BenchPrediction[], plan: BenchPlan
 export const partitionPredictions = (predictions: BenchPrediction[], plan: BenchPlan, maxBytes = PART_BYTES) =>
   estimateBytes(predictions) > maxBytes ? { small: null, parts: partsOf(predictions, plan, maxBytes) } : { small: predictions, parts: null };
 
-export const abortError = (signal: AbortSignal): Error => signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
+export const abortError = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
 const stopReason = (signal: AbortSignal): unknown => signal.reason ?? new DOMException('Stopped', 'AbortError');
 const retryable = (e: unknown) => !(e instanceof ApiError) || e.status === 0 || e.status >= 500;
 
@@ -171,37 +154,35 @@ export function raceAbort<T>(p: Promise<T>, signal?: AbortSignal, onAbortReason:
   });
 }
 
-/** Sends an external entry in one request (<= `maxBytes`) or as a multi-part open entry with idempotent retries and cleanup. */
 export async function sendExternal(
   api: ExternalSender, o: SendExternalInput, progress: (p: SendProgress) => void = () => {}, signal?: AbortSignal, maxBytes = PART_BYTES,
 ): Promise<BenchEntry> {
+  const race = <T>(p: Promise<T>) => raceAbort(p, signal, stopReason);
   const source: ExternalPartSource = 'source' in o ? o.source : (() => {
     const { parts } = partitionPredictions(o.predictions, o.plan, maxBytes);
     return { total: o.predictions.length, partsCount: parts?.length ?? 0, getPredictions: async () => o.predictions, getPart: async (i: number) => parts![i]! };
   })();
   const { total } = source;
   if (source.partsCount === 0) {
-    const predictions = await raceAbort(source.getPredictions(signal), signal, stopReason);
+    const predictions = await race(source.getPredictions(signal));
     const entry = await api.start({ name: o.name, contestant: { kind: 'external', scored: o.scored, predictions } });
     if (signal?.aborted) {
       let left: string | null = null;
       try { await api.remove(entry.id); } catch { left = `an entry “${o.name}” is still on the leaderboard: delete it there.`; }
       throw new ExternalSendError(stopReason(signal), left);
     }
-    progress({ sent: total, total, entry });
-    return entry;
+    return (progress({ sent: total, total, entry }), entry);
   }
 
-  let entry = await api.start({ name: o.name, contestant: { kind: 'external', scored: o.scored, open: true, predictions: [] } });
-  let sent = 0;
+  let entry = await api.start({ name: o.name, contestant: { kind: 'external', scored: o.scored, open: true, predictions: [] } }), sent = 0;
   progress({ sent, total, entry });
   const once = async <T>(call: () => Promise<T>): Promise<T> => {
-    try { return await raceAbort(call(), signal, stopReason); }
-    catch (e) { if (signal?.aborted || !retryable(e)) throw e; return await raceAbort(call(), signal, stopReason); }
+    try { return await race(call()); }
+    catch (e) { if (signal?.aborted || !retryable(e)) throw e; return await race(call()); }
   };
   try {
     for (let i = 0; i < source.partsCount; i++) {
-      const part = await raceAbort(source.getPart(i, signal), signal, stopReason);
+      const part = await race(source.getPart(i, signal));
       entry = await once(() => api.send(entry.id, part));
       progress({ sent: (sent += part.length), total, entry });
     }

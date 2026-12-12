@@ -15,8 +15,9 @@ export interface ExternalPredictionSession extends ExternalPartSource { readonly
 export type ExternalParseResult = { ok: true; session: ExternalPredictionSession } | { ok: false; error: string };
 export interface ParseExternalOptions { signal?: AbortSignal; createWorker?: () => ExternalParseWorker | null; yieldOnFallback?: boolean; maxPartBytes?: number }
 
-const READ_ERR = 'The file could not be read.';
+const READ_ERR = 'The file could not be read.', CLOSED_ERR = 'The predictions file session was closed.';
 const parseErr = (msg?: string) => (msg ? `The file could not be parsed: ${msg}.` : READ_ERR);
+const checkAbort = (signal?: AbortSignal) => { if (signal?.aborted) throw abortError(signal); };
 export const isAbortError = (err: unknown): boolean => err instanceof Error && err.name === 'AbortError';
 
 function yieldPaint(signal?: AbortSignal): Promise<void> {
@@ -42,11 +43,13 @@ function sendWorkerRequest(worker: ExternalParseWorker, req: ExternalWorkerReque
   if (signal?.aborted) { if (terminateOnAbort) worker.terminate(); return Promise.reject(abortError(signal)); }
   return new Promise<ExternalWorkerResponse>((resolve, reject) => {
     let settled = false;
-    const cleanup = () => {
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
       worker.removeEventListener('message', onMessage); worker.removeEventListener('error', onError);
       worker.removeEventListener('messageerror', onError); signal?.removeEventListener('abort', onAbort);
+      fn();
     };
-    const settle = (fn: () => void) => { if (!settled) ((settled = true), cleanup(), fn()); };
     const transportErr = () => settle(() => resolve({ type: 'error', id: req.id, kind: 'transport' }));
     const onAbort = () => settle(() => { if (terminateOnAbort) worker.terminate(); reject(abortError(signal!)); });
     const onError = (ev: Event) => { ev.preventDefault?.(); if (signal?.aborted) onAbort(); else transportErr(); };
@@ -65,7 +68,7 @@ function createWorkerSession(worker: ExternalParseWorker, summary: PredictionSum
   let disposed = false, nextReqId = 2;
   const disposeCtl = new AbortController();
   const fetchList = async (req: ExternalWorkerRequest, signal?: AbortSignal): Promise<BenchPrediction[]> => {
-    if (disposed) throw new Error('The predictions file session was closed.');
+    if (disposed) throw new Error(CLOSED_ERR);
     const res = await sendWorkerRequest(worker, req, signal ? AbortSignal.any([signal, disposeCtl.signal]) : disposeCtl.signal);
     if (res.type === 'predictions') return res.predictions;
     throw new Error(res.type === 'error' && res.message ? res.message : 'Could not read predictions from worker.');
@@ -74,25 +77,23 @@ function createWorkerSession(worker: ExternalParseWorker, summary: PredictionSum
     summary, total, partsCount,
     getPredictions: (signal) => fetchList({ type: 'get-all', id: nextReqId++ }, signal),
     getPart: (index, signal) => fetchList({ type: 'get-part', id: nextReqId++, index }, signal),
-    dispose() { if (!disposed) ((disposed = true), disposeCtl.abort(new Error('The predictions file session was closed.')), worker.terminate()); },
+    dispose() { if (!disposed) (disposed = true, disposeCtl.abort(new Error(CLOSED_ERR)), worker.terminate()); },
   };
 }
 
 function createMemorySession(predictions: BenchPrediction[], summary: PredictionSummary, ctx: PredictionContext, maxPartBytes: number): ExternalPredictionSession {
   let { small, parts } = partitionPredictions(predictions, ctx.plan, maxPartBytes);
-  const check = (signal?: AbortSignal) => { if (signal?.aborted) throw abortError(signal); };
   return {
     summary, total: predictions.length, partsCount: parts?.length ?? 0,
-    getPredictions: async (signal) => { check(signal); if (!small) throw new Error('The predictions file session was closed.'); return small; },
-    getPart: async (index, signal) => { check(signal); const part = parts?.[index]; if (!part) throw new Error('The predictions file session was closed.'); return part; },
-    dispose: () => { small = null; parts = null; },
+    getPredictions: async (signal) => { checkAbort(signal); if (!small) throw new Error(CLOSED_ERR); return small; },
+    getPart: async (index, signal) => { checkAbort(signal); const part = parts?.[index]; if (!part) throw new Error(CLOSED_ERR); return part; },
+    dispose: () => { small = parts = null; },
   };
 }
 
-/** Reads, parses, and validates an external predictions file in a Web Worker (with main-thread fallback and abort support). */
 export async function parseExternalPredictionsFile(file: File, ctx: PredictionContext, options: ParseExternalOptions = {}): Promise<ExternalParseResult> {
   const { signal, createWorker = defaultCreateWorker, yieldOnFallback = true, maxPartBytes = PART_BYTES } = options;
-  if (signal?.aborted) throw abortError(signal);
+  checkAbort(signal);
   let worker: ExternalParseWorker | null = null;
   try { worker = createWorker(); } catch { worker = null; }
   if (worker) {
@@ -105,16 +106,15 @@ export async function parseExternalPredictionsFile(file: File, ctx: PredictionCo
       return { ok: true, session: createWorkerSession(worker, res.summary, res.totalRecords, res.partsCount) };
     }
     worker.terminate();
-    if (res.type === 'error' && (res.kind === 'read' || res.kind === 'parse'))
-      return { ok: false, error: res.kind === 'read' ? READ_ERR : parseErr(res.message) };
-    if (signal?.aborted) throw abortError(signal);
+    if (res.type === 'error' && (res.kind === 'read' || res.kind === 'parse')) return { ok: false, error: res.kind === 'read' ? READ_ERR : parseErr(res.message) };
+    checkAbort(signal);
   }
   if (yieldOnFallback) await yieldPaint(signal);
-  if (signal?.aborted) throw abortError(signal);
+  checkAbort(signal);
   let text: string;
   try { text = await raceAbort(file.text(), signal); }
-  catch { if (signal?.aborted) throw abortError(signal); return { ok: false, error: READ_ERR }; }
-  if (signal?.aborted) throw abortError(signal);
+  catch { checkAbort(signal); return { ok: false, error: READ_ERR }; }
+  checkAbort(signal);
   try {
     const check = parseAndCheckPredictions(text, ctx);
     return check.ok ? { ok: true, session: createMemorySession(check.predictions, check.summary, ctx, maxPartBytes) } : { ok: false, error: check.error };

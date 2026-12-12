@@ -35,19 +35,15 @@ css`
   .bl { bottom: 0; left: 0; border-bottom-width: 2px; border-left-width: 2px; }
   .br { bottom: 0; right: 0; border-bottom-width: 2px; border-right-width: 2px; }
   .dragging .corner { border-color: var(--accent-line); }
-  .dragging .tl { top: var(--space-3); left: var(--space-3); }
-  .dragging .tr { top: var(--space-3); right: var(--space-3); }
-  .dragging .bl { bottom: var(--space-3); left: var(--space-3); }
-  .dragging .br { bottom: var(--space-3); right: var(--space-3); }
+  .dragging .tl, .dragging .tr { top: var(--space-3); }
+  .dragging .bl, .dragging .br { bottom: var(--space-3); }
+  .dragging .tl, .dragging .bl { left: var(--space-3); }
+  .dragging .tr, .dragging .br { right: var(--space-3); }
   .center { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; justify-items: center; gap: var(--space-2); text-align: center; }
   .example { max-height: 56px; margin-bottom: var(--space-2); transition: transform var(--dur-base) var(--ease-out); }
   .dragging .example { transform: translateY(-4px) scale(1.06); }
   .title { font-size: var(--type-xl-size); line-height: var(--type-xl-line); letter-spacing: var(--type-xl-tracking); font-weight: var(--weight-semibold); text-wrap: balance; }
   .desc { color: var(--text-secondary); max-width: 54ch; text-wrap: balance; }
   .actions { width: 100%; display: flex; gap: var(--space-2); margin-top: var(--space-3); flex-wrap: wrap; justify-content: center; }
-  @media (max-width: 767px) {
-    .corner { width: 20px; height: 20px; }
-    .title { font-size: var(--type-lg-size); line-height: var(--type-lg-line); }
-    .example { max-height: 44px; }
-  }
+  @media (max-width: 767px) { .corner { width: 20px; height: 20px; } .title { font-size: var(--type-lg-size); line-height: var(--type-lg-line); } .example { max-height: 44px; } }
 `;

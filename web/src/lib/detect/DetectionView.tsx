@@ -8,7 +8,6 @@ export interface ViewTrail { track_id: number; class: number; points: readonly {
 export interface DetectionViewProps {
   src: string | null; width: number; height: number; boxes?: ViewBox[]; truth?: ViewBox[]; trails?: readonly ViewTrail[];
   classes: readonly string[]; labels?: boolean; scores?: boolean; only?: ReadonlySet<number> | null; truthOnly?: ReadonlySet<number> | null;
-  /** Visible left, right and optionally top and bottom edges, in percent of the source image. */
   labelSlice?: readonly [number, number, number?, number?];
   active?: number | null; onhover?: (i: number | null) => void; selected?: number | null; onselect?: (i: number) => void;
   fit?: 'contain' | 'cover'; compact?: boolean; priority?: 'high' | 'low' | 'auto'; keepPrevious?: boolean; alt?: string; onload?: (ok: boolean) => void;
@@ -34,8 +33,7 @@ export default function DetectionView(props: DetectionViewProps) {
   const chipH = computed(() => (small.get() ? 14 : CHIP_H));
   const underPx = (b: ViewBox, px: number) => { const g = geo.get(); return !!g && Math.min(b.x2 - b.x1, b.y2 - b.y1) * g.s < px; };
   const tiny = (b: ViewBox) => underPx(b, 20), small32 = (b: ViewBox) => underPx(b, 32);
-  const name = (c: number) => p.classes[c] ?? `class ${c}`;
-  const chipLabel = (b: ViewBox) => (b.track_id !== undefined ? `#${b.track_id} ${name(b.class)}` : name(b.class));
+  const chipLabel = (b: ViewBox) => `${b.track_id !== undefined ? `#${b.track_id} ` : ''}${p.classes[b.class] ?? `class ${b.class}`}`;
   const boxStyle = (b: ViewBox) => {
     const g = geo.get()!;
     return { '--c': classColor(b.class), left: `${g.ox + b.x1 * g.s}px`, top: `${g.oy + b.y1 * g.s}px`, width: `${(b.x2 - b.x1) * g.s}px`, height: `${(b.y2 - b.y1) * g.s}px` };
@@ -44,8 +42,8 @@ export default function DetectionView(props: DetectionViewProps) {
   const chips = computed(() => {
     const g = geo.get();
     if (!g || !p.labels || p.compact) return [];
-    const sm = small.get(), { scores, width, height } = p, w = cw.get(), h = ch.get();
-    const slice = p.labelSlice, from = (slice?.[0] ?? 0) * width / 100, to = (slice?.[1] ?? 100) * width / 100;
+    const sm = small.get(), { scores, width, height, labelSlice: slice } = p, w = cw.get(), h = ch.get();
+    const from = (slice?.[0] ?? 0) * width / 100, to = (slice?.[1] ?? 100) * width / 100;
     const top = (slice?.[2] ?? 0) * height / 100, bottom = (slice?.[3] ?? 100) * height / 100;
     const minY = Math.max(0, g.oy + top * g.s) + 2, maxY = Math.min(h, g.oy + bottom * g.s) - 2;
     const minX = Math.max(0, g.ox + from * g.s) + 4, maxX = Math.min(w, g.ox + to * g.s) - 4;
@@ -53,10 +51,8 @@ export default function DetectionView(props: DetectionViewProps) {
       p.boxes.map((b) => {
         if (!shown(b) || (slice && (b.x2 <= from || b.x1 >= to || b.y2 <= top || b.y1 >= bottom))) return null;
         const chipW = Math.ceil(chipLabel(b).length * (sm ? 5.8 : 6.4) + (sm ? 10 : 12) + (scores && b.score !== undefined ? (sm ? 28 : 32) : 0));
-        // Keep the box interactive when the visible slice has no room for its label.
         if (slice && (chipW > maxX - minX || chipH.get() > maxY - minY)) return null;
-        return { x: g.ox + b.x1 * g.s, y: g.oy + b.y1 * g.s, w: chipW,
-          bw: (b.x2 - b.x1) * g.s, bh: (b.y2 - b.y1) * g.s, reserve: !tiny(b) };
+        return { x: g.ox + b.x1 * g.s, y: g.oy + b.y1 * g.s, w: chipW, bw: (b.x2 - b.x1) * g.s, bh: (b.y2 - b.y1) * g.s, reserve: !tiny(b) };
       }),
       { minX, maxX, minY, maxY },
       chipH.get(), { small: sm },
@@ -71,17 +67,15 @@ export default function DetectionView(props: DetectionViewProps) {
   function onImgLoad(e: Event) {
     const el = e.currentTarget as HTMLImageElement, seq = loadSeq;
     const active = () => seq === loadSeq && el.hasAttribute('src');
-    const finish = () => { if (!active()) return; loaded.set(true); p.onload?.(true); };
-    if (el.naturalWidth > 0 && typeof el.decode === 'function') void el.decode().then(finish, () => { if (active()) p.onload?.(false); });
+    const finish = () => active() && (loaded.set(true), p.onload?.(true));
+    if (el.naturalWidth > 0 && typeof el.decode === 'function') void el.decode().then(finish, () => active() && p.onload?.(false));
     else finish();
   }
   function onImgError(e: Event) {
-    if (!(e.currentTarget as HTMLImageElement).hasAttribute('src')) return;
-    loadSeq++; loaded.set(false); p.onload?.(false);
+    if ((e.currentTarget as HTMLImageElement).hasAttribute('src')) (loadSeq++, loaded.set(false), p.onload?.(false));
   }
   function boxIndex(el: EventTarget | null): number | null {
-    const node = el instanceof Element ? el : el instanceof Node ? el.parentElement : null;
-    const box = node?.closest<HTMLElement>('[data-box]');
+    const box = (el instanceof Element ? el : el instanceof Node ? el.parentElement : null)?.closest<HTMLElement>('[data-box]');
     if (!box || (layerEl && !layerEl.contains(box))) return null;
     const i = Number(box.dataset.box);
     return Number.isInteger(i) ? i : null;
@@ -166,15 +160,7 @@ css`
   .box.active, .box.selected { background: color-mix(in srgb, var(--c) calc(var(--class-fill-opacity) * 100%), transparent); z-index: 2; }
   .box.selected { margin: -3px; /* grid-ok: equals the stroke width */ border: 3px solid var(--accent-solid); box-shadow: 0 0 0 1px var(--class-halo), 0 0 0 3px color-mix(in srgb, var(--class-halo) 50%, transparent); z-index: 5; }
   .box.selected .chip { z-index: 6; box-shadow: 0 0 0 1.5px var(--accent-solid), 0 0 0 2.5px var(--class-halo); }
-  .vf {
-    position: absolute; inset: -8px; pointer-events: none; --arm: 6px;
-    background:
-      linear-gradient(var(--accent-solid) 0 0) left top / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) left top / 2px var(--arm) no-repeat,
-      linear-gradient(var(--accent-solid) 0 0) right top / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) right top / 2px var(--arm) no-repeat,
-      linear-gradient(var(--accent-solid) 0 0) left bottom / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) left bottom / 2px var(--arm) no-repeat,
-      linear-gradient(var(--accent-solid) 0 0) right bottom / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) right bottom / 2px var(--arm) no-repeat;
-    filter: drop-shadow(0 0 1px var(--class-halo)) drop-shadow(0 0 1px var(--class-halo));
-  }
+  .vf { position: absolute; inset: -8px; pointer-events: none; --arm: 6px; background: linear-gradient(var(--accent-solid) 0 0) left top / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) left top / 2px var(--arm) no-repeat, linear-gradient(var(--accent-solid) 0 0) right top / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) right top / 2px var(--arm) no-repeat, linear-gradient(var(--accent-solid) 0 0) left bottom / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) left bottom / 2px var(--arm) no-repeat, linear-gradient(var(--accent-solid) 0 0) right bottom / var(--arm) 2px no-repeat, linear-gradient(var(--accent-solid) 0 0) right bottom / 2px var(--arm) no-repeat; filter: drop-shadow(0 0 1px var(--class-halo)) drop-shadow(0 0 1px var(--class-halo)); }
   .box.dim { border-color: color-mix(in srgb, var(--c) 55%, transparent); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--class-halo) 50%, transparent); }
   .box.recede { border-color: color-mix(in srgb, var(--c) 78%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--class-halo) 75%, transparent); }
   .box.recede .chip { filter: saturate(0.8); }
@@ -190,9 +176,8 @@ css`
   .chip.inside { border-radius: 0 0 3px 0; }
   .chip.below { border-radius: 3px; }
   .small .chip { height: 14px; padding: 0 4px; gap: 4px; font-size: var(--type-micro-size); /* small: image chip (views under 480 px) */ }
-  .small .score { font-size: var(--type-micro-size); /* small: image chip */ }
-  .score { font-variant-numeric: tabular-nums; font-size: var(--type-micro-size); /* small: image chip (the score after the name) */ }
+  .small .score, .score { font-size: var(--type-micro-size); /* small: image chip */ }
+  .score { font-variant-numeric: tabular-nums; }
 `;
 
-/** Removes `src` on unmount so detached `<img>` elements cancel in-flight fetches (stress s1-datasets-2). */
 export function cancelOnRemove(el: HTMLImageElement): void { onCleanup(() => el.removeAttribute('src')); }

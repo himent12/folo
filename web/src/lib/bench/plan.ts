@@ -37,8 +37,7 @@ export function planError(plan: BenchPlan, catalog?: readonly Pick<BenchConditio
 }
 
 export function samePlan(a: BenchPlan, b: BenchPlan): boolean {
-  if (kept(a.rationale) !== kept(b.rationale)) return false;
-  if ((a.designed_by?.agent ?? null) !== (b.designed_by?.agent ?? null) || (a.designed_by?.model ?? null) !== (b.designed_by?.model ?? null)) return false;
+  if (kept(a.rationale) !== kept(b.rationale) || (a.designed_by?.agent ?? null) !== (b.designed_by?.agent ?? null) || (a.designed_by?.model ?? null) !== (b.designed_by?.model ?? null)) return false;
   return a.conditions.length === b.conditions.length && a.conditions.every((c, i) => {
     const d = b.conditions[i];
     return !!d && d.condition === c.condition && Math.fround(d.weight) === Math.fround(c.weight) && kept(d.why) === kept(c.why) && d.severities.join() === c.severities.join();
@@ -59,8 +58,7 @@ export const toggleSeverity = (plan: BenchPlan, id: string, s: number): BenchPla
   conditions: plan.conditions.map((c) => {
     if (c.condition !== id) return c;
     const has = c.severities.includes(s);
-    if (has && c.severities.length === 1) return c;
-    return { ...c, severities: has ? c.severities.filter((x) => x !== s) : [...c.severities, s].sort((a, b) => a - b) };
+    return has && c.severities.length === 1 ? c : { ...c, severities: has ? c.severities.filter((x) => x !== s) : [...c.severities, s].sort((a, b) => a - b) };
   }),
 });
 
@@ -73,12 +71,8 @@ export function diffPlans(from: BenchPlan, to: BenchPlan, catalog: readonly Pick
   for (const id of new Set([...catalog.map((c) => c.id), ...from.conditions.map((c) => c.condition), ...to.conditions.map((c) => c.condition)])) {
     const a = planCondition(from, id) ?? null, b = planCondition(to, id) ?? null;
     if (!a && !b) continue;
-    if (!a) out.added.push({ condition: id, from: null, to: b, parts: [] });
-    else if (!b) out.removed.push({ condition: id, from: a, to: null, parts: [] });
-    else {
-      const parts: PlanChange['parts'] = [...(a.severities.join() !== b.severities.join() ? ['severities' as const] : []), ...(a.weight !== b.weight ? ['weight' as const] : [])];
-      (parts.length ? out.changed : out.kept).push({ condition: id, from: a, to: b, parts });
-    }
+    const parts: PlanChange['parts'] = a && b ? [...(a.severities.join() !== b.severities.join() ? ['severities' as const] : []), ...(a.weight !== b.weight ? ['weight' as const] : [])] : [];
+    (!a ? out.added : !b ? out.removed : parts.length ? out.changed : out.kept).push({ condition: id, from: a, to: b, parts });
   }
   return out;
 }

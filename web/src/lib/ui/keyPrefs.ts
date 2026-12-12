@@ -2,16 +2,10 @@
 import { signal } from 'fw';
 import { readStorage, writeStorage } from './internal';
 
-const KEY = 'folo.singleKeys';
-const load = () => readStorage(KEY) !== 'off';
+const KEY = 'folo.singleKeys', load = () => readStorage(KEY) !== 'off', on = signal(load());
+if (typeof window !== 'undefined') window.addEventListener('storage', (e) => (e.key === KEY || e.key === null) && on.set(load()));
 
-class KeyPrefs {
-  #on = signal(load());
-  constructor() {
-    if (typeof window !== 'undefined') window.addEventListener('storage', (e) => (e.key === KEY || e.key === null) && this.#on.set(load()));
-  }
-  get singleKeys() { return this.#on.get(); }
-  set singleKeys(v: boolean) { this.#on.set(v); writeStorage(KEY, v ? 'on' : 'off'); }
-}
-
-export const keyPrefs = new KeyPrefs();
+export const keyPrefs = {
+  get singleKeys() { return on.get(); },
+  set singleKeys(v: boolean) { on.set(v); writeStorage(KEY, v ? 'on' : 'off'); },
+};

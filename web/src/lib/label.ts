@@ -1,26 +1,17 @@
 // Agent labeling validation and box revision rules (docs/API.md), shared by forms and the mock API.
 import type { Box, LabelAgentId } from './api/types';
 
-export const LABEL_FEATURE = 'agent_labeling';
+export const LABEL_FEATURE = 'agent_labeling', JOB_NAME_MAX = 100, CLASSES_MAX = 80, CLASS_NAME_MAX = 64, INSTRUCTIONS_MAX = 4000, NOTE_MAX = 2000;
 export const AGENT_NAME: Record<LabelAgentId, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
-export const JOB_NAME_MAX = 100;
-export const CLASSES_MAX = 80;
-export const CLASS_NAME_MAX = 64;
-export const INSTRUCTIONS_MAX = 4000;
-export const NOTE_MAX = 2000;
 
-/** Strips surrounding whitespace and one matching pair of quotes from a pasted folder path. */
 export function folderPath(raw: string): string {
-  const p = raw.trim();
-  const q = p[0];
+  const p = raw.trim(), q = p[0];
   return p.length >= 2 && (q === '"' || q === "'") && p.at(-1) === q ? p.slice(1, -1).trim() : p;
 }
 
-/** Returns an error if `path` is relative, or null when empty or absolute. */
 export const folderPathError = (path: string): string | null =>
   !path || /^([A-Za-z]:[\\/]|[\\/])/.test(path) ? null : 'Give the full path, such as D:/photos: a relative one would be read from wherever folo serve was started.';
 
-/** Validates a single class name (1–64 chars, no comma, colon, or line break). */
 export function classNameError(name: string): string | null {
   const n = name.trim();
   if (!n) return 'A class needs a name.';
@@ -28,7 +19,6 @@ export function classNameError(name: string): string | null {
   return /[,:\r\n]/.test(n) ? `"${n}" has a comma, a colon or a line break.` : null;
 }
 
-/** Validates 1–80 case-insensitively distinct class names. */
 export function classesError(classes: readonly string[]): string | null {
   if (!classes.length) return 'Add at least one class.';
   if (classes.length > CLASSES_MAX) return `At most ${CLASSES_MAX} classes.`;
@@ -43,11 +33,9 @@ export function classesError(classes: readonly string[]): string | null {
   return null;
 }
 
-/** Prevents removing classes once boxes exist (boxes reference classes by index). */
 export const classChangeError = (prev: readonly string[], next: readonly string[], hasBoxes: boolean): string | null =>
   hasBoxes && next.length < prev.length ? 'Labels refer to classes by their place in the list, so classes can be renamed or added, not removed.' : null;
 
-/** Box revision `"<count>-<fnv1a32>"` matching `folo_api::label_box_revision` for optimistic concurrency (`expect`). */
 export function boxRevision(boxes: readonly Box[]): string {
   const dv = new DataView(new ArrayBuffer(20));
   let h = 0x811c9dc5;

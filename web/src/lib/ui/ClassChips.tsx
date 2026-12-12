@@ -6,21 +6,14 @@ import { describedBy, getField } from './internal';
 
 const newClasses = (classes: readonly string[], raw: string) =>
   raw.split(/[,\n]/).map((c) => c.trim()).filter((c, i, all) => c && !classes.includes(c) && all.indexOf(c) === i);
-
-/** Appends unique class names from `raw` (comma/newline-delimited) to `classes`, capped at `max`. */
 export const addClasses = (classes: readonly string[], raw: string, max: number): string[] => [...classes, ...newClasses(classes, raw)].slice(0, max);
-/** New class names in `raw` dropped because `max` was reached. */
 export const classesLeftOut = (classes: readonly string[], raw: string, max: number): string[] => newClasses(classes, raw).slice(Math.max(0, max - classes.length));
 
 export interface ClassChipsProps { id: string; classes: string[]; draft?: string; max: number; placeholder: string; invalid?: boolean; onleftout?: (names: string[]) => void; }
 
 export default function ClassChips(props: ClassChipsProps) {
   const classes = bindable(props, 'classes'), draft = bindable(props, 'draft', ''), field = getField();
-  const add = () => {
-    props.onleftout?.(classesLeftOut(classes.get(), draft.get(), props.max));
-    classes.set(addClasses(classes.get(), draft.get(), props.max));
-    draft.set('');
-  };
+  const add = () => (props.onleftout?.(classesLeftOut(classes.get(), draft.get(), props.max)), classes.set(addClasses(classes.get(), draft.get(), props.max)), draft.set(''));
   const onkeydown = (e: KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ',') { if (draft.get().trim()) (e.preventDefault(), add()); }
     else if (e.key === 'Backspace' && !draft.get() && classes.get().length) classes.set(classes.get().slice(0, -1));
@@ -31,8 +24,7 @@ export default function ClassChips(props: ClassChipsProps) {
       <For each={classes.get()} key={(c) => c}>
         {(c, i) => (
           <span class="chip">
-            <span class="sw" style:background={classColor(i())}></span>
-            {` ${c()} `}
+            <span class="sw" style:background={classColor(i())}></span>{` ${c()} `}
             <button type="button" aria-label={`Remove ${c()}`} onclick={() => classes.set(classes.get().filter((x) => x !== c()))}><X size={12} /></button>
           </span>
         )}
@@ -53,8 +45,7 @@ css`
   :global([data-theme='light']) .sw { box-shadow: inset 0 0 0 1px #0a0e1433; }
   .chip button { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 2px; color: var(--text-tertiary); }
   .chip button:hover { color: var(--text-primary); background: var(--bg-hover); }
-  @media (pointer: coarse) { .chip button { position: relative; } .chip button::after { content: ''; position: absolute; inset: -12px; } }
   .chips input { flex: 1; min-width: 80px; height: 20px; padding: 0 4px; border: 0; background: none; outline: none; }
-  @media (pointer: coarse) { .chips input { height: 24px; font-size: var(--type-lg-size); } }
   .chips input::placeholder { color: var(--text-tertiary); }
+  @media (pointer: coarse) { .chip button { position: relative; } .chip button::after { content: ''; position: absolute; inset: -12px; } .chips input { height: 24px; font-size: var(--type-lg-size); } }
 `;
