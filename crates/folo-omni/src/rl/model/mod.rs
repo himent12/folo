@@ -7,6 +7,7 @@
 //! `wasm32-unknown-unknown`.
 
 mod nets;
+mod offline;
 
 pub use nets::{
     MlpLayer, OmniCriticEnsemble, OmniCriticNet, OmniPolicyHead, OmniQCriticEnsemble, OmniQCriticNet, simnorm,

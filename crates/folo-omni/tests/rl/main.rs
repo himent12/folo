@@ -5,6 +5,7 @@ mod geospatial_and_q;
 mod geospatial_planner;
 mod imagination_and_mpc;
 mod model_and_grad;
+mod offline;
 mod r2_regressions;
 mod r3_regressions;
 mod regressions;

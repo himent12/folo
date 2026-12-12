@@ -363,6 +363,24 @@ encoders:
   (`offline_critic_weight`), optional behavior-cloning anchor (`bc_weight`), fast SOTA LRs (`critic_lr = 2e-3`,
   `actor_lr = 5e-4`, `critic_ema_tau = 0.05`), and Dyna-style online rollouts via `collect_env_episodes` (Actor or
   Policy-Guided `OmniPlanner` across both `LegacyPool` and `GeoSpatial` policies).
+- **Offline action values.** When a teacher can score every discrete action in each state, use
+  `OmniActorCritic::distill_action_values(&features, &values, temperature, weights)` to warm-start a
+  Q policy. Pass `[B, D]` features and a finite `[B, A]` table in reward units on the model device.
+  Each row must cover the whole action space in checkpoint order. A logged choice and reward alone
+  give no information about untried actions. Use the existing behavior cloning or offline TD path
+  for those logs. Never fill the unknown columns with zeros.
+  - The method returns two differentiable losses. The actor learns the distribution
+    `softmax(values / temperature)`. Each live critic learns a symlog two-hot target for each action,
+    averaged across actions and ensemble members. Choose a positive temperature in reward units.
+  - Optional finite, nonnegative weights of shape `[B]` multiply each example before the batch mean.
+    Validate returns and weights when preparing data. The teacher and weights are detached, while
+    gradients can reach the feature extractor. Detach features for a frozen encoder. Combine the
+    losses, step the live actor and critics, then call `ema_update_targets` for the slow critics.
+  - If you train on standardized features, fit the means and positive, floored scales **only on
+    training episodes**. On CPU in F32, call `with_folded_input_normalization(&mean, &std)` once
+    before export. It returns an independent copy with each first projection changed to
+    `W' = W / std` (columnwise) and `b' = b - W' mean`. The copy accepts raw features in the
+    existing checkpoint format. Keep the original model and statistics to continue training.
 - **Unified `.folo` persistence (`folo.task = "omni-rl"`):** `wasm32`-clean byte IO (`write_omni_actor_critic_to_bytes`
   / `load_omni_actor_critic_from_bytes`) and native atomic save/load/inspect persisting live actor, live `V`/`Q`
   critics, slow-EMA target critics, `feature_mode`, `simnorm_groups`, `twohot` bin config, `ActionSpace`, and
