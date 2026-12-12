@@ -143,7 +143,9 @@ impl GpuContext {
         for (buf, generation) in b.pending_staging_remap.drain(..) {
             self.recycle_staging(buf, generation);
         }
-        if let (Some(p), Some(bytes)) = (prof.as_mut(), timed) {
+        if let (Some(p), Some(bytes)) = (prof.as_mut(), timed)
+            && let Ok(_access) = self.mapped_access()
+        {
             p.collect(bytes, || self.poll_checked(wgpu::PollType::wait_indefinitely()).is_ok());
         }
         b.dispatches = 0;

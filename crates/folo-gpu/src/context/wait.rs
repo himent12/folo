@@ -6,6 +6,28 @@ use super::{FIRST_DISPATCHES_PER_BATCH, GpuContext};
 use crate::error::{GpuError, Result};
 use crate::lock_unpoison;
 
+/// Coordinates explicit destruction with host access to mapped buffers.
+/// Keep the counter and the loss check under the same lock, never the callback.
+#[derive(Default)]
+pub(super) struct DeviceLoss {
+    pub(super) reason: Option<String>,
+    views: usize,
+    destroy_requested: bool,
+}
+
+pub(super) struct MappedAccess<'a>(&'a GpuContext);
+
+impl Drop for MappedAccess<'_> {
+    fn drop(&mut self) {
+        let mut loss = lock_unpoison(&self.0.inner.lost);
+        loss.views -= 1;
+        if loss.views == 0 && loss.destroy_requested {
+            drop(loss);
+            self.0.finish_destroy();
+        }
+    }
+}
+
 impl GpuContext {
     /// Submits the open batch, waits until the GPU is idle (no-op wait in browser), and reports captured errors.
     pub fn sync(&self) -> Result<()> {
@@ -15,12 +37,32 @@ impl GpuContext {
     }
 
     /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
-    /// Clones see the loss immediately. On native targets this drains submitted work callbacks.
+    /// Clones see the loss immediately. Teardown and the native callback drain
+    /// wait for any mapped FOLO read or write callbacks to return.
     pub fn destroy_device(&self) {
-        // A successful map can be signalled before wgpu delivers its loss callback.
-        // Publish the first reason now and release the lock before invoking the driver.
-        lock_unpoison(&self.inner.lost)
-            .get_or_insert_with(|| "Destroyed: explicit device destruction".into());
+        let mut loss = lock_unpoison(&self.inner.lost);
+        if loss.destroy_requested {
+            return;
+        }
+        loss.destroy_requested = true;
+        loss.reason.get_or_insert_with(|| "Destroyed: explicit device destruction".into());
+        if loss.views == 0 {
+            drop(loss);
+            self.finish_destroy();
+        }
+    }
+
+    /// Protect a mapped byte slice even if its consumer destroys a clone of the context.
+    pub(super) fn mapped_access(&self) -> Result<MappedAccess<'_>> {
+        let mut loss = lock_unpoison(&self.inner.lost);
+        if let Some(why) = &loss.reason {
+            return Err(GpuError::DeviceLost(why.clone()));
+        }
+        loss.views += 1;
+        Ok(MappedAccess(self))
+    }
+
+    fn finish_destroy(&self) {
         self.inner.device.destroy();
         // Later waits short-circuit on loss. Give wgpu a chance to release resources
         // and run pending callbacks here, with the normal panic guard still in place.
@@ -119,7 +161,7 @@ impl GpuContext {
                     .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_else(|| "Device::poll panicked".into());
                 let mut lost = lock_unpoison(&self.inner.lost);
-                return Err(GpuError::DeviceLost(lost.get_or_insert(msg).clone()));
+                return Err(GpuError::DeviceLost(lost.reason.get_or_insert(msg).clone()));
             }
         };
         match self.lost_reason() {
@@ -129,12 +171,12 @@ impl GpuContext {
     }
 
     pub(crate) fn is_lost(&self) -> bool {
-        self.inner.lost.lock().map_or(true, |l| l.is_some())
+        self.inner.lost.lock().map_or(true, |l| l.reason.is_some())
     }
 
     /// Why the device was lost, if it was.
     pub fn lost_reason(&self) -> Option<String> {
-        lock_unpoison(&self.inner.lost).clone()
+        lock_unpoison(&self.inner.lost).reason.clone()
     }
 
     pub(super) fn or_lost(&self, e: GpuError) -> GpuError {

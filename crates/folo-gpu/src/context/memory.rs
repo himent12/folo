@@ -557,12 +557,17 @@ impl GpuContext {
             self.record_taint("an upload");
         }
         let (buf, generation) = self.take_staging(class, label)?;
+        let access = self.mapped_access()?;
         let written = buf
             .slice(..size)
             .get_mapped_range_mut()
             .map(|view| fill(view, size))
             .map_err(|e| self.or_lost(GpuError::Map(e.to_string())));
         buf.unmap();
+        drop(access);
+        if let Some(why) = self.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
         Ok((buf, size, generation, written?))
     }
 

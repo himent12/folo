@@ -275,7 +275,7 @@ struct Inner {
     oom_error: Arc<Mutex<Option<String>>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     oom_alloc_lock: Mutex<()>,
-    lost: Arc<Mutex<Option<String>>>,
+    lost: Arc<Mutex<wait::DeviceLoss>>,
     dummy: wgpu::Buffer,
     stats: Counters,
     tensor_cores: AtomicBool,

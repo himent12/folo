@@ -126,6 +126,66 @@ fn destroy_device_drives_submitted_callbacks() {
 }
 
 #[test]
+fn destroy_device_waits_for_mapped_callbacks() {
+    let ctx = private_gpu!();
+    let buf = ctx.upload(&[7u8; 64]).unwrap();
+    let other = ctx.clone();
+    let (done, check) = std::sync::mpsc::channel();
+    let result = ctx.read_with(buf.raw(), 0, 64, |bytes| {
+        other.queue().on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        other.destroy_device();
+        assert!(other.lost_reason().is_some());
+        assert!(check.try_recv().is_err(), "teardown ran inside the mapped callback");
+        assert_eq!(bytes, [7u8; 64]);
+    });
+    assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_ok(), "teardown did not resume after the last view");
+}
+
+#[test]
+fn destroy_device_defers_until_the_outermost_read() {
+    let ctx = private_gpu!();
+    let buf = ctx.upload(&[7u8; 64]).unwrap();
+    let outer = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
+    let inner = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
+    ctx.sync().unwrap();
+    let (done, check) = std::sync::mpsc::channel();
+    let result = outer.finish(|outer_bytes| {
+        let nested = pollster::block_on(inner.finish_async(|bytes| {
+            ctx.queue().on_submitted_work_done(move || {
+                let _ = done.send(());
+            });
+            ctx.destroy_device();
+            assert_eq!(bytes, outer_bytes);
+        }));
+        assert!(matches!(nested, Err(GpuError::DeviceLost(_))));
+        ctx.destroy_device();
+        assert!(check.try_recv().is_err());
+        assert_eq!(outer_bytes, [7u8; 64]);
+    });
+    assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_ok());
+}
+
+#[test]
+fn destroy_device_keeps_upload_bytes_valid() {
+    let ctx = private_gpu!();
+    let (done, check) = std::sync::mpsc::channel();
+    let result = ctx.upload_with(64, |mut bytes| {
+        ctx.queue().on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        ctx.destroy_device();
+        assert!(check.try_recv().is_err());
+        bytes.fill(7);
+    });
+    assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_ok());
+}
+
+#[test]
 fn deferred_readback_reports_device_loss() {
     let ctx = private_gpu!();
     let buf = ctx.upload(&[7u8; 64]).unwrap();

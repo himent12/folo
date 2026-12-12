@@ -293,15 +293,22 @@ impl PendingRead {
     }
 
     pub(crate) fn finish<R>(self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        let out = self
+        let ctx = self.ctx.clone();
+        let access = ctx.mapped_access()?;
+        // Also unmap before releasing the guard if the callback unwinds.
+        let read = self;
+        let out = read
             .staging
             .raw()
-            .slice(..self.len4)
+            .slice(..read.len4)
             .get_mapped_range()
-            .map(|view| f(&view[..self.len as usize]))
+            .map(|view| f(&view[..read.len as usize]))
             .map_err(|e| GpuError::Map(e.to_string()));
-        let ctx = self.ctx.clone();
-        drop(self);
+        drop(read);
+        drop(access);
+        if let Some(why) = ctx.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
         ctx.take_error()?;
         out
     }

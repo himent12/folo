@@ -358,11 +358,11 @@ impl GpuContext {
                 }
             }
         }));
-        let lost: Arc<Mutex<Option<String>>> = Arc::default();
+        let lost: Arc<Mutex<super::wait::DeviceLoss>> = Arc::default();
         let flag = lost.clone();
         device.set_device_lost_callback(move |reason, msg| {
             if let Ok(mut l) = flag.lock() {
-                l.get_or_insert_with(|| format!("{reason:?}: {msg}"));
+                l.reason.get_or_insert_with(|| format!("{reason:?}: {msg}"));
             }
         });
         let dl = device.limits();
