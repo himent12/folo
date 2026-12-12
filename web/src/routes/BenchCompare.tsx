@@ -8,6 +8,7 @@ import Plus from '$icons/plus';
 import Scale from '$icons/scale';
 import X from '$icons/x';
 import { css, effect, For, Index, MediaQuery, onCleanup, onDocument, signal, untrack } from 'fw';
+import type { BenchEntry } from '$lib/api/types';
 import { TARGET_PRECISION } from '$lib/bench/rules';
 import { capTicks } from '$lib/charts/domain';
 import XYChart from '$lib/charts/XYChart';
@@ -47,6 +48,9 @@ export default function BenchCompare() {
   } = s;
 
   const key = (eid: string) => <i class="key" style={{ '--c': fill(eid) }} data-pattern={SLOT_PATTERN[slotOf(eid)]} aria-hidden="true" />;
+  const entryKey = (entry: () => BenchEntry) => (
+    <>{key(entry().id)}<span class="series-name">{labelOf(entry())}</span></>
+  );
   const { liveNote, announce, isAlive } = useAnnounce();
   const copiedMd = signal(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined, chipsEl: HTMLDivElement | undefined, lastAnnouncedDropped = '';
@@ -141,7 +145,7 @@ export default function BenchCompare() {
   const calRead = (c: () => number | null, hint: () => string | null) => (
     <>
       {hint() ? <span class="hint">{hint()}</span> : c() === null ? (
-        <span class="lr">Each line one entry’s bins: the share right against what it said; the dashed line is said = right.</span>
+        <span class="lr">Each line shows how often an entry is right at each confidence level. The dashed line marks a perfect match.</span>
       ) : (
         <>
           <span class="t">Bin {num(c()! - 0.05, 1)}–{num(c()! + 0.05, 1)}</span>{' '}
@@ -159,7 +163,7 @@ export default function BenchCompare() {
   const resultsView = () => (
     <>
       <Panel title="Robustness by condition" meta="accuracy kept">
-        {condRows.get().length ? <DotRows rows={condRows.get().map((r) => ({ ...r, name: nameOf(r.key) }))} keys={keys.get()} domain={condDomain.get()} format={keptText} label="Accuracy kept per condition, one dot per entry" highlight={highlight.get()} /> : null}{' '}
+        {condRows.get().length ? <DotRows inline={phone.current} rows={condRows.get().map((r) => ({ ...r, name: nameOf(r.key) }))} keys={keys.get()} domain={condDomain.get()} format={keptText} label="Accuracy kept per condition, one dot per entry" highlight={highlight.get()} /> : null}{' '}
         {noRobust.get().length ? <p class="note">{noRobust.get().map((e) => e.name).join(', ')} ran no conditions: {noRobust.get().length === 1 ? 'it has' : 'they have'} no dots here.</p> : null}
       </Panel>{' '}
       <div class="pair">
@@ -174,7 +178,7 @@ export default function BenchCompare() {
             />
           ) : null}{' '}
           <p class="note">
-            <For each={shown.get()} key={(e) => e.id}>{(e, i) => <>{res.get()[i()]?.calibration ? <span class="ece">{key(e().id)}{`ECE ${num(res.get()[i()]!.calibration!.ece, 2)}`}</span> : null}</>}</For>{' '}
+            <For each={shown.get()} key={(e) => e.id}>{(e, i) => <>{res.get()[i()]?.calibration ? <span class="ece">{entryKey(e)}{`ECE ${num(res.get()[i()]!.calibration!.ece, 2)}`}</span> : null}</>}</For>{' '}
             <For each={noCal.get()} key={(e) => e.id}>{(e) => <span>{e().name}: {calibrationNone(e())}, not measured.</span>}</For>
           </p>
         </Panel>{' '}
@@ -184,17 +188,17 @@ export default function BenchCompare() {
             xDomain={[0, 1]} yDomain={[0, 1]} xTicks={UNIT_TICKS} yTicks={UNIT_TICKS} xFormat={unitTick} yFormat={unitTick}
             xLabel="Objects found (recall)" yLabel="Labels right" height={phone.current ? 240 : 280}
             refs={[{ axis: 'y', value: TARGET_PRECISION, label: '90% right' }]} marks={slMarks.get()} stops={[]}
-            readout={(_c, hint) => <>{hint() ? <span class="hint">{hint()}</span> : <span class="lr">The entries’ hues and names are the chips above.</span>}</>}
+            readout={(_c, hint) => <>{hint() ? <span class="hint">{hint()}</span> : <span class="lr">Each line follows one entry as its threshold changes.</span>}</>}
             table={{ caption: 'Self-labeling per entry', head: ['Entry', 'Threshold t*', 'Objects at 90%', 'Labels right'], rows: shown.get().flatMap((e, i) => { const sl = res.get()[i]?.self_labeling; return sl ? [[labelOf(e), sl.threshold !== null ? conf(sl.threshold) : '—', pct(sl.recall, 0), pct(sl.precision, 0)]] : []; }) }}
           />{' '}
           <p class="note">
             The furthest right a line gets above 90% is its self-labeling axis (ringed).{' '}
-            <For each={shown.get()} key={(e) => e.id}>{(e, i) => { const sl = () => res.get()[i()]?.self_labeling; return <>{sl() ? <span class="ece">{key(e().id)}{pct(sl()!.recall, 0)}{sl()!.threshold !== null ? ` from ${conf(sl()!.threshold!)}` : ''}</span> : null}</>; }}</For>
+            <For each={shown.get()} key={(e) => e.id}>{(e, i) => { const sl = () => res.get()[i()]?.self_labeling; return <>{sl() ? <span class="ece">{entryKey(e)}{pct(sl()!.recall, 0)}{sl()!.threshold !== null ? ` from ${conf(sl()!.threshold!)}` : ''}</span> : null}</>; }}</For>
           </p>
         </Panel>
       </div>{' '}
       <Panel title="AP50-95 per class" meta={clsRows.get().length > CLS_SHOWN && !allClasses.get() ? `the ${CLS_SHOWN} hardest of ${clsRows.get().length}` : `${clsRows.get().length} classes, hardest first`}>
-        <DotRows
+        <DotRows inline={phone.current}
           rows={clsShown.get().map((r) => ({ key: r.key, name: r.name, values: r.values }))} keys={keys.get()} domain={clsDomain.get()}
           format={metric} tickFormat={(v) => v.toFixed(2)} label="AP50-95 per class, one dot per entry" highlight={highlight.get()}
           sub={(k) => {
@@ -357,6 +361,8 @@ css`
   .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: start; }
   .note { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); margin-top: var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .ece, .rv { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .series-name { color: var(--text-primary); font-weight: var(--weight-medium); overflow-wrap: anywhere; white-space: normal; }
+  .ece { max-width: 100%; flex-wrap: wrap; white-space: normal; }
   .rv { margin-left: var(--space-3); color: var(--text-primary); }
   .t, .lr { color: var(--text-tertiary); }
   .hint { color: var(--text-secondary); }

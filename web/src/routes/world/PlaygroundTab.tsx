@@ -242,7 +242,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
         <>
           <div class="pg-grid">
             <Panel
-              title={frameTitle.get()}
+              id="world-stage" title={frameTitle.get()}
               meta={stageMeta.get()}
               pad="none"
               actions={() => <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>}
@@ -372,7 +372,12 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
               </div>
             </Panel>
 
-            <Panel title="Session settings" id="world-session">
+            <Panel title="Session settings" id="world-session" actions={() => (
+              <button type="button" class="frame-jump" aria-controls="world-stage" onclick={() => {
+                frame?.focus({ preventScroll: true });
+                document.getElementById('world-stage')?.scrollIntoView({ block: 'start' });
+              }}><ArrowUp size={16} aria-hidden="true" />Back to frame</button>
+            )}>
               <div class="rail-stack">
                 {st.runTarget.get() ? (
                   <div class="run-ckpt-banner" data-playground-run-target>
@@ -590,7 +595,7 @@ css`
   .world-pg, .rail-stack, .sampler, .cf-body { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
   .world-pg { gap: var(--space-4); overflow-wrap: anywhere; }
   .pg-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(308px, 1fr); gap: var(--space-4); }
-  .settings-jump { display: none; }
+  .settings-jump, .frame-jump { display: none; }
   .stage-content { flex: 1; display: flex; flex-direction: column; container-type: inline-size; }
   .stage { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(232px, 36%, 300px); }
   .canvas-well { display: grid; place-items: center; padding: var(--space-4); background: var(--bg-inset); }
@@ -662,7 +667,8 @@ css`
   @media (max-width: 1023px) {
     .pg-grid { grid-template-columns: minmax(0, 1fr); }
     .settings-jump { display: flex; align-items: center; min-height: 44px; padding: var(--space-2) var(--space-3); gap: var(--space-2); border-bottom: 1px solid var(--line-subtle); color: var(--text-primary); font-weight: var(--weight-medium); }
-    .settings-jump:hover { background: var(--bg-hover); }
+    .frame-jump { display: inline-flex; align-items: center; min-height: 44px; gap: var(--space-1); padding: 0 var(--space-2); color: var(--text-secondary); font-size: var(--type-sm-size); border-radius: var(--radius-sm); }
+    .settings-jump:hover, .frame-jump:hover { background: var(--bg-hover); color: var(--text-primary); }
     .current-model { flex: 1; min-width: 0; text-align: left; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   }
   @media (min-width: 768px) and (max-width: 1023px) {

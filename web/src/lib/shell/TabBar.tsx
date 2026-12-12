@@ -18,7 +18,7 @@ export default function TabBar() {
             return undefined;
           };
           return (
-            <a href={href(n().path)} class:active={active()} aria-current={router.route.name === n().id ? 'page' : undefined} aria-label={label()}>
+            <a href={href(n().path)} class:active={active()} aria-current={router.route.name === n().id ? 'page' : active() ? 'location' : undefined} aria-label={label()}>
               <span class="icon">
                 <Dynamic component={n().icon} size={20} strokeWidth={1.75} aria-hidden="true" />
                 {n().id === 'runs' && activeRuns().live ? <span class="live-dot" aria-hidden="true"></span> : null}

@@ -154,6 +154,7 @@ export interface DotKey { id: string; name: string; color: string; shape: 'circl
 export interface DotRow { key: string; name: string; values: (number | null)[]; note?: string; }
 export interface DotRowsProps {
   rows: DotRow[];
+  inline?: boolean;
   keys: DotKey[];
   domain: [number, number];
   format: (v: number) => string;
@@ -183,6 +184,10 @@ export function DotRows(props: DotRowsProps) {
 
   function readRow(row: DotRow) {
     pointed.set(row.key);
+    // Put handheld values with the chosen mark, and reveal the entire row above the fixed dock.
+    if (props.inline) queueMicrotask(() => {
+      if (pointed.peek() === row.key) listEl?.querySelector('.row.on')?.scrollIntoView?.({ block: 'nearest' });
+    });
     spoken.set(`${row.name}: ${props.keys.map((k, idx) => `${k.name} ${row.values[idx] == null ? 'not run' : props.format(row.values[idx]!)}`).join(', ')}`);
   }
 
@@ -199,12 +204,22 @@ export function DotRows(props: DotRowsProps) {
     else return;
     e.preventDefault();
     readRow(rows[j]!);
-    listEl?.children[j]?.scrollIntoView?.({ block: 'nearest' });
+    if (!props.inline) listEl?.children[j]?.scrollIntoView?.({ block: 'nearest' });
   }
 
   const order = computed(() => { const h = highlight(); return props.keys.map((k, i) => ({ k, i })).sort((a, b) => Number(a.k.id === h) - Number(b.k.id === h)); });
   const readText = (i: number) => (!read.get() ? '' : read.get()!.values[i] === null ? 'not run' : props.format(read.get()!.values[i]!));
   const tickText = (t: number) => (props.tickFormat ?? props.format)(t);
+  const readout = () => (
+    <p class="readout num" aria-hidden="true">
+      {read.get() ? (
+        <>
+          <span class="t">{read.get()?.name}</span>
+          <For each={props.keys} key={(k) => k.id}>{(k, i) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>{readText(i())}</span>}</For>
+        </>
+      ) : <span class="t">Tap or point at a row to read its values.</span>}
+    </p>
+  );
 
   return (
     <div class="dots" role="group" aria-roledescription="chart" aria-label={`${props.label}. Focus and use the up and down arrow keys to read each row.`} tabindex={0} onkeydown={onkeydown} onblur={() => pointed.set(null)}>
@@ -222,8 +237,8 @@ export function DotRows(props: DotRowsProps) {
           {(r) => (
             <li
               class="row" class:on={pointed.get() === r().key}
-              onpointerenter={(e) => e.pointerType !== 'touch' && pointed.set(r().key)}
-              onpointerleave={(e) => e.pointerType !== 'touch' && pointed.set(null)}
+              onpointerenter={(e) => !props.inline && e.pointerType !== 'touch' && pointed.set(r().key)}
+              onpointerleave={(e) => !props.inline && e.pointerType !== 'touch' && pointed.set(null)}
               onclick={() => readRow(r())}
             >
               <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
@@ -236,19 +251,13 @@ export function DotRows(props: DotRowsProps) {
                   }}
                 </For>
               </span>
+              {props.inline && pointed.get() === r().key ? readout() : null}
             </li>
           )}
         </For>
       </ul>
       <p class="sr-only" aria-live="polite">{spoken.get()}</p>
-      <p class="readout num" aria-hidden="true">
-        {read.get() ? (
-          <>
-            <span class="t">{read.get()?.name}</span>
-            <For each={props.keys} key={(k) => k.id}>{(k, i) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>{readText(i())}</span>}</For>
-          </>
-        ) : <span class="t">Tap or point at a row to read its values.</span>}
-      </p>
+      {!props.inline || !read.get() ? readout() : null}
     </div>
   );
 }
@@ -312,7 +321,10 @@ css`
     .sbs-v .score-track { margin-top: var(--space-1); }
     .sbs-v .dd { min-width: 0; }
     .dots .row { grid-template-columns: minmax(84px, 112px) minmax(0, 1fr); gap: var(--space-2); }
-    .dots li.row { min-height: 40px; }
+    .dots li.row { min-height: 44px; }
+    .dots li.on { padding-block: var(--space-2); }
+    .dots .row .readout { grid-column: 1 / -1; padding: 0; border-top: none; min-height: 0; }
+    .dots .row .readout .t { display: none; }
     .dots .row.axis .tk:nth-child(even):not(:last-child) { display: none; }
   }
 `;

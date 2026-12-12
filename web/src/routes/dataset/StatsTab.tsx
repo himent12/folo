@@ -615,6 +615,7 @@ css`
   .haction:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
   .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--line-subtle); background-clip: padding-box; border: 1px solid var(--line-panel); border-radius: var(--radius-lg); overflow: hidden; }
   .kpi { display: grid; grid-template-rows: 16px 32px minmax(16px, auto); gap: 6px; padding: var(--space-4); background: var(--bg-panel); min-width: 0; }
+  .kpi .k-sub:not(.splits) { white-space: normal; text-wrap: pretty; }
   .k-label, .k-sub { font-size: var(--type-sm-size); line-height: 16px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .k-value { font-size: var(--type-2xl-size); line-height: 32px; letter-spacing: var(--type-2xl-tracking); font-weight: var(--weight-semibold); }
   .stats .splits:global(.wrap) { white-space: normal; }

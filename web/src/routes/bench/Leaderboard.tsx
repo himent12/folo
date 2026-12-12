@@ -238,7 +238,7 @@ export default function Leaderboard(props: LeaderboardProps) {
               </table>
             </div>
             {doneCount.get() >= 2 ? (
-              <div class="phone-pick">
+              <div class="phone-pick" class:selecting={phonePicking.get()}>
                 {phonePicking.get() ? (
                   <>
                     <span class="pick-why" data-gate-why>{compareHint(selected.get().length)}</span>
@@ -265,7 +265,6 @@ export default function Leaderboard(props: LeaderboardProps) {
                         <span class="m-main">
                           <span class="name">{e().name}</span>
                           <span class="m-meta">{who(e)}</span>
-                          {done() && f.get().length ? <span class="m-meta"><Meta><For each={f.get()} key={(x) => x}>{(x) => <span>{x()}</span>}</For></Meta></span> : null}
                           {isEntryActive(e()) ? <span class="m-meta"><Meta><span>{progressFacts(e(), props.catalog).where}</span>{e().status === 'running' ? <span class="num">{progressFacts(e(), props.catalog).pct}</span> : null}</Meta></span> : null}
                           {e().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span> : null}
                         </span>
@@ -277,13 +276,14 @@ export default function Leaderboard(props: LeaderboardProps) {
                             </>
                           ) : <StatusBadge plain state={entryStatus(e())} />}
                         </span>
+                        {done() && f.get().length ? <span class="m-meta m-coverage">{f.get().join(' · ')}</span> : null}
                         {done() && e().map50_95 != null ? (
                           <span class="m-map num">
                             <span>mAP50-95 <b>{metric(e().map50_95)}</b></span>
                             {ci(e()) ? (
                               <span>95% interval <b>{metric(ci(e())![0])}–{metric(ci(e())![1])}</b></span>
                             ) : <span>No interval reported</span>}
-                            {isStale(e()) ? <span>Earlier version</span> : tied(e()) ? <span>Overlaps the leader’s interval</span> : null}
+                            {!isStale(e()) && tied(e()) ? <span>Overlaps the leader’s interval</span> : null}
                           </span>
                         ) : null}
                       </a>
@@ -373,6 +373,9 @@ css`
   @media (min-width: 768px) and (max-width: 1023px) { .tablet-only { display: inline; } }
   @media (max-width: 767px) {
     .axis-legend { gap: var(--space-1) var(--space-3); }
+    .phone-pick.selecting { position: sticky; top: var(--size-topbar); z-index: 3; background: var(--bg-panel); box-shadow: var(--shadow-sm); }
+    .phone-pick :global(.btn) { min-height: 44px; }
+    .rows.picking li { scroll-margin-top: 64px; }
     .phone-pick { display: flex; align-items: center; gap: var(--space-2); min-height: 52px; padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .pick-why { flex: 1; min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .rows.picking .m-check { position: absolute; left: var(--space-1); top: 0; bottom: 0; z-index: 1; display: grid; place-items: center; width: 44px; }
@@ -388,7 +391,12 @@ css`
     .m-map b { font-weight: var(--weight-medium); color: var(--text-secondary); white-space: nowrap; }
     .rows a:active { background: var(--bg-hover); }
     .m-rank { flex-shrink: 0; width: 16px; align-self: flex-start; padding-top: 2px; color: var(--text-tertiary); text-align: right; }
-    .m-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
+    .m-main { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .m-main .m-meta :global(.ui-meta) { display: block; clip-path: none; margin: 0; }
+    .m-main .m-meta :global(.ui-meta > *) { white-space: normal; overflow-wrap: anywhere; }
+    .m-main .m-meta :global(.ui-meta > *::before) { display: inline; content: ' · '; width: auto; }
+    .m-main .m-meta :global(.ui-meta > *:first-child::before) { content: none; }
+    .m-coverage { grid-column: 2 / -1; overflow-wrap: anywhere; }
     .rows .name { font-weight: var(--weight-medium); white-space: normal; overflow-wrap: anywhere; }
     .rows li.faded .name { color: var(--text-secondary); }
     .m-meta, .m-cause { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }

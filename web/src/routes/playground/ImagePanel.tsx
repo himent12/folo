@@ -175,7 +175,7 @@ export interface ImagePanelProps {
   result: { boxes: Det[]; ms: number } | null; rows: { b: Det; i: number }[]; hidden: Set<number>; maxDet: number; weightsMissing: boolean;
   moreBtn?: HTMLElement | undefined; closeSheet: () => void; moreOpen?: boolean; sheetTitle: string; sheetEl?: HTMLElement | undefined;
   resetButton: () => JSX.Element; moreBody: () => JSX.Element; compareStage?: (() => JSX.Element) | null;
-  compareFacts?: { countA: number | null; countB: number | null; deltaText: string | null } | null;
+  compareFacts?: { countA: number | null; countB: number | null; deltaText: string | null; side: string; selected: Det | undefined } | null;
   phone?: boolean; mediaActive?: boolean; mediaLabel?: string; liveStage?: (() => JSX.Element) | null;
   mediaBar?: (() => JSX.Element) | null; batchBar?: (() => JSX.Element) | null; zoomResetKey?: string; keepPrevious?: boolean;
   onOpenVideo?: () => void; onStartWebcam?: () => void;
@@ -188,7 +188,7 @@ export default function ImagePanel(props: ImagePanelProps) {
   const moreBtn = bindable(props, 'moreBtn') as Signal<HTMLElement | undefined>, moreOpen = bindable(props, 'moreOpen', false);
   const sheetEl = bindable(props, 'sheetEl') as Signal<HTMLElement | undefined>;
 
-  const sel = () => (props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined);
+  const sel = () => props.compareStage ? props.compareFacts?.selected : props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined;
   const hasStageContent = () => !!props.source || !!props.mediaActive;
   let viewer: HTMLDivElement | undefined;
   // Replacing a tall sample picker can leave the new image above the phone viewport.
@@ -350,16 +350,22 @@ export default function ImagePanel(props: ImagePanelProps) {
           </div>
         ) : null}
 
-        {props.source && props.result ? (
+        {props.source && (props.result || props.compareFacts) ? (
           <p class="pick-line num" class:empty={!sel()} aria-live="polite">
-            <Show when={sel()}>{(s) => <><Swatch color={classColor(s().class)} /><b>{s().name}</b> {score(s().score)}<span class="sep" aria-hidden="true">·</span>{px(s().x2 - s().x1)}×{px(s().y2 - s().y1)} px</>}</Show>
+            <Show when={sel()}>{(s) => <>{props.compareFacts ? <b>{props.compareFacts.side}</b> : null}<Swatch color={classColor(s().class)} /><b>{s().name}</b> {score(s().score)}<span class="sep" aria-hidden="true">·</span>{px(s().x2 - s().x1)}×{px(s().y2 - s().y1)} px</>}</Show>
           </p>
         ) : null}
 
         {props.source && !props.rail ? (
           <>
             <div class="vfoot num">
-              {props.result ? (
+              {props.compareFacts ? (
+                <>
+                  <span class="fi">A <b>{props.compareFacts.countA ?? '—'}</b> · B <b>{props.compareFacts.countB ?? '—'}</b></span>
+                  <span class="fi wide">conf ≥ {conf.get().toFixed(2)}</span>
+                  <span class="grow"></span>
+                </>
+              ) : props.result ? (
                 <>
                   <span class="fi"><b>{props.rows.length}</b> shown <span class="wide">of {num(props.pred?.boxes.length)}{props.cut ? '+' : ''} candidates</span></span>
                   <span class="fi wide">conf ≥ {conf.get().toFixed(2)}</span>

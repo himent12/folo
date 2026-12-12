@@ -317,8 +317,16 @@ export default function Playground() {
   const batchBar = () => <BatchFilmstrip batch={batch} hasModel={!!modelId.get()} compare={cmp.compare.get()} />;
   const intro = () => <span>Run a model on any image, video, or live camera. Thresholds re-filter instantly in the browser.</span>;
 
+  const comparisonReadout = computed(() => {
+    if (!cmp.compare.get() || isUnsyncedVideoFn() || (!predAMatches.get() && !predBMatches.get())) return null;
+    const b = showingB.get(), i = tableSelectedIdx.get();
+    const { countA, countB, countDelta } = cmp.summary.get();
+    const selected = i === null || !(b ? predBMatches.get() : predAMatches.get()) ? undefined
+      : (b ? cmp.keptB.get() : kept.get())[i];
+    return { countA, countB, deltaText: countDelta === null ? null : formatSignedDelta(countDelta), side: b ? 'B' : 'A', selected };
+  });
   const pickers = (inRail: boolean) => (
-    <ModelPickers compare={cmp.compare.get()} inRail={inRail} compact={phone.current && !!source.get() && !!dims.get()} ranked={ranked.get()} choices={choices.get()} modelAId={modelId.get()} modelBId={cmp.modelBId.get()} modelA={model.get()} modelB={cmp.modelB.get()} metaA={pickedMeta.get()} metaB={cmp.metaB.get()} chooseModelA={chooseModel} chooseModelB={(id) => cmp.pickedModelB.set(id)} swapModels={cmp.swapModels} runOnA={runOn} runOnB={cmp.runOnB} compareView={cmp.compareView} webgpu={webgpu} browserOff={browserOff.get()} runOnNote={runOnNote.get()} />
+    <ModelPickers compare={cmp.compare.get()} inRail={inRail} phone={phone.current} compact={phone.current && !!source.get() && !!dims.get()} ranked={ranked.get()} choices={choices.get()} modelAId={modelId.get()} modelBId={cmp.modelBId.get()} modelA={model.get()} modelB={cmp.modelB.get()} metaA={pickedMeta.get()} metaB={cmp.metaB.get()} chooseModelA={chooseModel} chooseModelB={(id) => cmp.pickedModelB.set(id)} swapModels={cmp.swapModels} runOnA={runOn} runOnB={cmp.runOnB} compareView={cmp.compareView} webgpu={webgpu} browserOff={browserOff.get()} runOnNote={runOnNote.get()} />
   );
   const compareSummary = (inRail: boolean) => (
     <CompareSummaryPanel rail={inRail} summary={cmp.summary.get()} modelAName={model.get()?.name ?? 'Model A'} modelBName={cmp.modelB.get()?.name ?? 'Model B'} hasAnyResult={!isUnsyncedVideoFn() && (predAMatches.get() || predBMatches.get())} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} inspectSide={cmp.inspectSide.get()} onInspectSide={(side) => cmp.inspectSide.set(side)} canExport={canExport.get()} exportingPng={exportingPng.get()} onExportSideBySidePng={() => void onExportCompareSideBySidePng()} onExportCompareJson={onExportJson} />
@@ -406,7 +414,7 @@ export default function Playground() {
                 result={isUnsyncedVideoFn() ? null : result.get()} rows={isUnsyncedVideoFn() ? [] : rows.get()} hidden={hidden.get()}
                 maxDet={maxDet.get()} weightsMissing={weightsMissing.get()} bind:moreBtn={moreBtn} closeSheet={closeSheet}
                 bind:moreOpen={moreOpen} sheetTitle={sheetTitle.get()} bind:sheetEl={sheetEl} resetButton={resetButton} moreBody={moreBody}
-                compareFacts={cmp.compare.get() && !isUnsyncedVideoFn() && (predAMatches.get() || predBMatches.get()) ? { countA: cmp.summary.get().countA, countB: cmp.summary.get().countB, deltaText: cmp.summary.get().countDelta !== null ? formatSignedDelta(cmp.summary.get().countDelta) : null } : null}
+                compareFacts={comparisonReadout.get()}
                 compareStage={cmp.compare.get() && !!source.get() && !!dims.get() ? compareStage : null}
               />
 
@@ -420,7 +428,13 @@ export default function Playground() {
             {narrow.current ? (
               <SidePanels source={source.get()} result={sideResult()} counts={sideCounts()} pred={sidePred()} where={sideWhere()} bind:conf={conf} resetButton={resetButton} secondarySliders={secondarySliders} perClassThresholds={() => perClassThresholds(true)} inferenceOptions={() => inferenceOpts(true)} displayToggles={displayToggles} showAllButton={showAllButton} classList={classList} timingBody={timingBody} />
             ) : (
-              <Rail pickers={() => pickers(true)} inferenceOptions={() => inferenceOpts(false)} thresholds={railThresholds} resetButton={resetButton} toggles={source.get() ? displayToggles : null} compareSummary={cmp.compare.get() ? () => compareSummary(true) : null} detections={() => results(true)} timing={timingBody} where={cmp.compare.get() || isUnsyncedVideoFn() ? null : pred.get() ? where.get() : null} />
+              <Rail
+                inspecting={sideResult() && source.get() ? {
+                  model: (showingB.get() ? cmp.modelB.get() : model.get())?.name ?? 'Model',
+                  side: cmp.compare.get() ? (showingB.get() ? 'B' : 'A') : null, conf: conf.get(),
+                  perClass: hasPerClassConf(showingB.get() ? cmp.perClassConfB.get() : perClassConf.get()),
+                } : null}
+                pickers={() => pickers(true)} inferenceOptions={() => inferenceOpts(false)} thresholds={railThresholds} resetButton={resetButton} toggles={source.get() ? displayToggles : null} compareSummary={cmp.compare.get() ? () => compareSummary(true) : null} detections={() => results(true)} timing={timingBody} where={cmp.compare.get() || isUnsyncedVideoFn() ? null : pred.get() ? where.get() : null} />
             )}
           </div>
         )}

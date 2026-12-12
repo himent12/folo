@@ -184,7 +184,8 @@ describe('Shell chrome: Runs badge, scroll padding, Topbar, ConnectionStatus, Pa
       const active = target.querySelector('.active')!;
       expect(active.getAttribute('href')).toBe('#/' + parent);
       expect(active.getAttribute('aria-label')).toContain('current section ' + section);
-      expect(target.querySelector('[aria-current]')).toBeNull();
+      expect(active.getAttribute('aria-current')).toBe('location');
+      expect(target.querySelectorAll('[aria-current]')).toHaveLength(1);
       router.route = parse('#/' + parent); flush();
       expect(active.getAttribute('aria-current')).toBe('page');
     }

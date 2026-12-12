@@ -112,6 +112,7 @@ export default function RecentRuns(props: RecentRunsProps) {
 
 css`
   .scroll { overflow-x: auto; container-type: inline-size; }
+  @container (min-width: 760px) { th.c-arch { width: clamp(156px, 23%, 216px); } }
   @container (max-width: 719.98px) { .c-arch { display: none; } }
   @container (max-width: 559.98px) { .c-created { display: none; } }
   .scroll :global(table) { table-layout: fixed; }

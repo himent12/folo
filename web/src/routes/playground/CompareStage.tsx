@@ -186,7 +186,6 @@ export function CompareSummaryPanel(props: {
   predictingA: boolean; predictingB: boolean; inspectSide: 'a' | 'b'; onInspectSide: (side: 'a' | 'b') => void;
   canExport?: boolean; exportingPng?: boolean; onExportSideBySidePng?: () => void; onExportCompareJson?: () => void;
 }) {
-  const deltaTone = (d: number | null) => (d === null || d === 0 ? 'zero' : d > 0 ? 'pos' : 'neg');
   const countText = (n: number | null) => (n === null ? '—' : String(n));
   const diffFilter = signal<'all' | CompareClassPresence>('all');
 
@@ -218,7 +217,7 @@ export function CompareSummaryPanel(props: {
               <div class="k-vals">
                 <span><span class="tag-a">A</span> <b>{countText(props.summary.countA)}</b></span><span class="vs">vs</span>
                 <span><span class="tag-b">B</span> <b>{countText(props.summary.countB)}</b></span>
-                {props.summary.countDelta !== null ? <span class={`delta ${deltaTone(props.summary.countDelta)}`} data-fact>Δ {formatSignedDelta(props.summary.countDelta)}</span> : null}
+                {props.summary.countDelta !== null ? <span class="delta" class:zero={props.summary.countDelta === 0} data-fact>Δ {formatSignedDelta(props.summary.countDelta)}</span> : null}
               </div>
             </div>
             <div class="kpi">
@@ -254,7 +253,7 @@ export function CompareSummaryPanel(props: {
                           </span>
                         </td>
                         <td class="r num">{countText(r().countA)}</td><td class="r num">{countText(r().countB)}</td>
-                        <td class={`r num d-cell ${deltaTone(r().delta)}`}>{formatSignedDelta(r().delta)}</td>
+                        <td class="r num d-cell" class:zero={!r().delta}>{formatSignedDelta(r().delta)}</td>
                       </tr>
                     )}
                   </For>
@@ -345,8 +344,7 @@ css`
   .tag-a { color: var(--accent-text); }
   .tag-b { color: var(--info-text); }
   .delta { margin-left: auto; padding: 0 6px; border-radius: var(--radius-xs); font-weight: var(--weight-medium); background: var(--bg-raised); color: var(--text-secondary); }
-  .delta.pos, .d-cell.pos { color: var(--success-text); }
-  .delta.neg, .d-cell.neg { color: var(--warning-text); }
+  .d-cell { color: var(--text-primary); }
   .delta.zero, .d-cell.zero { color: var(--text-tertiary); }
   .cls-wrap { margin: 0 calc(-1 * var(--space-2)); max-height: 200px; overflow-y: auto; }
   .cls-table .cls { display: flex; align-items: center; gap: var(--space-2); max-width: 140px; }
@@ -370,6 +368,8 @@ css`
     .diff-pill, .b-veil-actions :global(.btn), .exp-row :global(.btn) { min-height: 44px; }
   }
   @media (max-width: 767px) {
+    /* Keep the drag affordance clear of the centre of the sample and its labels. */
+    .split-handle { top: max(0px, 50% - 28px); }
     .compare-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)) auto; }
     .split-captions .pane-badge { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 0; }
     .split-captions .pane-stat { grid-column: 2; margin-left: 0; }
