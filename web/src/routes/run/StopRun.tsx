@@ -29,9 +29,12 @@ export function stopDescription(r: Pick<Run, 'status' | 'cloud'>, done: number):
 /** Shows the appropriate post-stop toast for the server's returned run state. */
 export function stoppedToast(r: Pick<Run, 'name' | 'cloud' | 'epoch' | 'status'>, done: number): void {
   if (r.status === 'queued' || r.status === 'running') return;
+  // page-level: called after the stop dialog closes, or directly from a page button.
   if (r.status === 'completed') return void toast.info(`${r.name} completed`, 'It finished before the stop took effect, with all its results.');
+  // page-level: called after the stop dialog closes, or directly from a page button.
   if (r.status === 'failed') return void toast.info(`${r.name} failed`, 'Its page has the error and the log.');
   const stopped = r.status === 'stopped';
+  // page-level: called after the stop dialog closes, or directly from a page button.
   toast.info(
     `${stopped ? 'Stopped' : 'Stopping'} ${r.name}`,
     r.cloud && r.epoch === 0 ? 'Its instance is released; nothing had trained yet.'
@@ -72,7 +75,10 @@ function RunConfirmDialog<T extends Pick<Run, 'id' | 'name'>>(props: {
     } catch (e) {
       const msg = props.errorMsg(cur);
       if (mounted && props.run?.id === targetId) status.error(e, msg);
-      else toast.error(e, msg);
+      else {
+        // page-level: the confirmation dialog is no longer showing this run.
+        toast.error(e, msg);
+      }
     } finally { busy.set(false); }
   }
 
@@ -136,6 +142,7 @@ export function DeleteRun(props: { run: Pick<Run, 'id' | 'name'> | null; onclose
         const startPath = router.location.path, known = models.peek(), gone = known ? runModels(r, known).length : undefined;
         await hub.api.deleteRun(r.id);
         runsChanged(); modelsChanged(); close();
+        // page-level: the delete dialog has already closed.
         toast.success(`Deleted ${r.name}`, gone ? `Its weights and ${gone === 1 ? 'model are' : `${gone} models are`} gone too.` : undefined);
         if (isMounted() && router.location.path === startPath) props.ondeleted?.(r);
       }}

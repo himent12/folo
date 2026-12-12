@@ -239,13 +239,14 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     } catch (err) { form.error.set(err); } finally { form.busy.set(false); }
   }
 
-  const imagesField = (id: string, val: Signal<string>, hint: () => string, placeholder?: string) => (
+  const imagesField = (id: string, val: Signal<string>, hint: () => string, placeholder?: () => string) => (
     <Field label="Images" for={`${uid}-${id}`} error={imagesShown.get()} hint={hint()}>
-      <div class="narrow"><Input id={`${uid}-${id}`} bind:value={val} inputmode="numeric" placeholder={placeholder} invalid={!!imagesShown.get()} /></div>
+      <div class="narrow"><Input id={`${uid}-${id}`} bind:value={val} inputmode="numeric" placeholder={placeholder?.()} invalid={!!imagesShown.get()} /></div>
     </Field>
   );
-  const condSwitch = (label: string, val: Signal<boolean>, hint: () => string) =>
-    props.bench.plan.conditions.length ? <Switch label={label} bind:checked={val} hint={hint()} /> : null;
+  const condSwitch = (label: string, val: Signal<boolean>, hint: () => string) => (
+    <>{props.bench.plan.conditions.length ? <Switch label={label} bind:checked={val} hint={hint()} /> : null}</>
+  );
 
   return (
     <Dialog
@@ -304,7 +305,7 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
                 </ul>
               </div>
             ) : null}
-            {imagesField('mimages', modelImages, () => "Empty runs all of them. Fewer runs the first of the benchmark's seeded order, a fair sample, but the entry is partial.", `All ${num(props.bench.images)}`)}
+            {imagesField('mimages', modelImages, () => "Empty runs all of them. Fewer runs the first of the benchmark's seeded order, a fair sample, but the entry is partial.", () => `All ${num(props.bench.images)}`)}
             {condSwitch("Run the plan's conditions", modelConditions, () => modelConditions.get() ? `${passes.get()} more passes over each image: ${props.bench.plan.conditions.length} conditions at their severities.` : 'Off: the unchanged images only. There is no robustness axis, and the entry is partial.')}
             {ahead.get() ? <p class="note">Model entries run one at a time: it waits for {ahead.get()!.name}.</p> : null}
           </>

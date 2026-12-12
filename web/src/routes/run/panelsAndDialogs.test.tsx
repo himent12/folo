@@ -151,7 +151,7 @@ describe('Outcome callouts', () => {
       r.labels, r.buttons[0]?.getAttribute('href'), r.more(), detail.hidden, r.raw(),
     ]).toEqual(['Ran out of GPU memory', true, true, false, ['Review with batch 16', 'More fixes'], '#/runs/new?from=run_a2f0&batch=16', ['Review at 640 px', 'Review with folo-s'], true, 'wgpu backend: Out of Memory']);
     r.buttons[1]!.click(); flushSync();
-    expect([detail.hidden, r.buttons[1]!.getAttribute('aria-expanded'), detail.querySelector('a')?.getAttribute('href'), r.labels.includes('Resume')]).toEqual([false, 'true', '#/runs/new?from=run_a2f0&imgsz=640', false]);
+    expect([detail.hidden, r.buttons[1]!.getAttribute('aria-expanded'), detail.querySelector('a')?.getAttribute('href'), r.labels.includes('Resume'), r.msg().includes('wgpu')]).toEqual([false, 'true', '#/runs/new?from=run_a2f0&imgsz=640', false, false]);
 
     expect(show({ ...failed(OOM), step: 2900 }).msg()).toContain('did not fit, at epoch 24.');
     const small = show(failed(OOM, { batch: 2 }));

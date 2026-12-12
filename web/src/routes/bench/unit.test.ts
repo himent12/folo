@@ -109,8 +109,8 @@ describe('charts, heat ramp, and leaderboard', () => {
     const selBoard = [e('a', 70), e('b', 60), e('c', 55), e('d', 50), e('g', 40), e('x', null)];
     let s: string[] = [];
     for (const id of ['a', 'x', 'b', 'c', 'd', 'g']) s = toggleSelection(s, id, selBoard);
-    expect([s, toggleSelection(s, 'b', selBoard), keepSelection(['a', 'gone', 'x'], selBoard), comparePath('bn_1', ['c', 'a'], selBoard), compareIds(new URLSearchParams('entries=a,%20c,,d')), [0, 1, 2, 4].map((n) => compareReason(n) === null)]).toEqual([
-      ['a', 'b', 'c', 'd'], ['a', 'c', 'd'], ['a'], '/benchmarks/bn_1/compare?entries=a,c', ['a', 'c', 'd'], [false, false, true, true],
+    expect([s, toggleSelection(s, 'b', selBoard), keepSelection(['a', 'gone', 'x'], selBoard), comparePath('bn_1', ['c', 'a'], selBoard), compareIds(new URLSearchParams('entries=a,%20c,,d')), [0, 1, 2, 4].map((n) => { const r = compareReason(n); return r === null ? null : r.length > 0; })]).toEqual([
+      ['a', 'b', 'c', 'd'], ['a', 'c', 'd'], ['a'], '/benchmarks/bn_1/compare?entries=a,c', ['a', 'c', 'd'], [true, true, null, null],
     ]);
 
     expect([intervalDomain([]), intervalDomain([[0.56, 0.62], [0.6, 0.67]]), intervalDomain([[0.601, 0.62]]), intervalDomain([[0, 0.03]]), intervalDomain([[0.97, 0.995]])]).toEqual([null, [0.55, 0.7], [0.55, 0.65], [0, 0.1], [0.9, 1]]);

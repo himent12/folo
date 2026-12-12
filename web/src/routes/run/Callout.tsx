@@ -113,12 +113,14 @@ export function Outcome(props: OutcomeProps) {
   const summary = computed(() => (props.run.status === 'failed' ? failureSummary(props.run.error_code, props.datasetName ?? 'this run', failedEpoch(props.run) !== null) : null));
   const status = () => props.run.status;
 
-  const retryBtn = (label: string, path = retryPath(props.run.id), primary = false) => (
-    <Button size="sm" variant={primary ? 'primary' : undefined} icon={RotateCcw} href={href(path)}>{label}</Button>
+  const retryBtn = (label: () => string, path = () => retryPath(props.run.id), primary = false) => (
+    <Button size="sm" variant={primary ? 'primary' : undefined} icon={RotateCcw} href={href(path())}>{label()}</Button>
   );
-  const scheduleFix = () => suggested.get() && suggested.get()! > props.run.config.epochs
-    ? retryBtn(`Train ${suggested.get()} epochs`, `${retryPath(props.run.id)}&epochs=${suggested.get()}`)
-    : retryBtn('New run like this');
+  const scheduleFix = () => (
+    <>{suggested.get() && suggested.get()! > props.run.config.epochs
+      ? retryBtn(() => `Train ${suggested.get()} epochs`, () => `${retryPath(props.run.id)}&epochs=${suggested.get()}`)
+      : retryBtn(() => 'New run like this')}</>
+  );
   const why = () => <For each={warnings()} key={(w) => w}>{(w) => <p class="why">{plain(w(), learned.get())}</p>}</For>;
   const bestFact = () => <span>{props.run.best && props.run.best.map50_95 > 0 ? <>best mAP50-95 <span class="num">{score(props.run.best.map50_95)}</span> at epoch {props.run.best.epoch}</> : 'no detections'}</span>;
   const earlyFact = () => stoppedEarly(props.run) ? <span>stopped early at epoch {props.run.epoch} of {props.run.epochs}{props.run.best ? `: no better score after epoch ${props.run.best.epoch}` : ''}</span> : null;
@@ -139,11 +141,13 @@ export function Outcome(props: OutcomeProps) {
       {status() === 'failed' && oom.get() ? (
         <Callout
           tone="danger" icon={TriangleAlert} title="Ran out of GPU memory" role="alert" stack moreLabel="More fixes" also={short.get()}
-          actions={() =>
-            fixes.get() === null ? <Button size="sm" variant="primary" icon={RotateCcw} loading>Review with smaller settings</Button>
-              : fixes.get()![0] ? retryBtn(fixLabel(fixes.get()![0]!), retryPath(props.run.id, fixes.get()![0]), true)
-                : retryBtn('New run like this')
-          }
+          actions={() => (
+            <>
+              {fixes.get() === null ? <Button size="sm" variant="primary" icon={RotateCcw} loading>Review with smaller settings</Button>
+                : fixes.get()![0] ? retryBtn(() => fixLabel(fixes.get()![0]!), () => retryPath(props.run.id, fixes.get()![0]), true)
+                  : retryBtn(() => 'New run like this')}
+            </>
+          )}
           more={() => (
             <>
               {others.get().length > 0 || short.get() ? (
@@ -171,7 +175,7 @@ export function Outcome(props: OutcomeProps) {
           more={() => (
             <>
               {summary.get() && props.run.error ? <><p class="d-head first">Error message</p><code class="mono raw">{props.run.error}</code></> : null}
-              <div class="alts cta-row">{retryBtn('New run like this')}</div>
+              <div class="alts cta-row">{retryBtn(() => 'New run like this')}</div>
               {short.get() ? <><p class="d-head">{short.get()!.title.replace(/:$/, '')}</p>{why()}<div class="alts cta-row">{scheduleFix()}</div></> : null}
             </>
           )}

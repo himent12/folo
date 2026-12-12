@@ -228,8 +228,9 @@ export default function CloudPanel(props: CloudPanelProps) {
     const n = props.preemption.max_retries;
     return n === 0 ? 'Disabled' : `Up to ${n} ${n === 1 ? 'retry' : 'retries'}`;
   });
-  const recIcon = (size: number, strokeWidth?: number) =>
-    recFail() ? <TriangleAlert size={size} strokeWidth={strokeWidth} aria-hidden="true" /> : <RotateCcw size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
+  const recIcon = (size: number, strokeWidth?: number) => (
+    <>{recFail() ? <TriangleAlert size={size} strokeWidth={strokeWidth} aria-hidden="true" /> : <RotateCcw size={size} strokeWidth={strokeWidth} aria-hidden="true" />}</>
+  );
 
   return (
     <Panel

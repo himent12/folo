@@ -91,13 +91,17 @@ export default function Leaderboard(props: LeaderboardProps) {
     </label>
   );
   const plotCell = (e: () => BenchEntry) => {
-    if (isStale(e())) return <span class="plot stale-note" use:tooltip={STALE_HELP}>not on this scale</span>;
-    if (!domain.get() || !ci(e())) return <span class="plot" />;
     const off = () => scale.get()?.below.has(e().id) ?? false;
     return (
-      <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${leader.get()?.name}’s, so not clearly different from it` : ''}`}>
-        <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} />
-      </span>
+      <>
+        {isStale(e()) ? (
+          <span class="plot stale-note" use:tooltip={STALE_HELP}>not on this scale</span>
+        ) : domain.get() && ci(e()) ? (
+          <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${leader.get()?.name}’s, so not clearly different from it` : ''}`}>
+            <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} />
+          </span>
+        ) : <span class="plot" />}
+      </>
     );
   };
   const activeProg = (e: () => BenchEntry) => {

@@ -44,8 +44,9 @@ class BenchResults {
         let next = 0;
         const worker = async () => {
           for (let e = todo[next++]; e; e = todo[next++]) {
-            try { const res = await api.benchResult(id, e.id); if (myGen === this.#gen) (this.#results.set(e.id, res), this.#errors.delete(e.id)); }
-            catch (err) { if (myGen === this.#gen) this.#errors.set(e.id, err); }
+            if (myGen !== this.#gen) return;
+            try { const res = await api.benchResult(id, e.id); if (myGen !== this.#gen) return; this.#results.set(e.id, res); this.#errors.delete(e.id); }
+            catch (err) { if (myGen !== this.#gen) return; this.#errors.set(e.id, err); }
           }
         };
         for (let k = 0; k < Math.min(4, todo.length); k++) void worker();
