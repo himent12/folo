@@ -466,6 +466,8 @@ fn bit_exact_cpu_resume_optimizers_sota_v2_perceptual_and_vision_only() {
             assert_eq!(la.total.to_bits(), lb.total.to_bits(), "{tag} ep {}", 3 + idx);
             assert_eq!(la.flow.to_bits(), lb.flow.to_bits());
             assert_eq!(la.det.to_bits(), lb.det.to_bits());
+            assert_eq!(la.future_det.to_bits(), lb.future_det.to_bits());
+            assert_eq!(la.temporal_det.to_bits(), lb.temporal_det.to_bits());
             assert_eq!(la.perceptual.to_bits(), lb.perceptual.to_bits());
             assert_eq!(la.straightness.to_bits(), lb.straightness.to_bits());
         }

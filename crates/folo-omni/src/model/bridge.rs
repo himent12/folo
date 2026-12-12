@@ -379,9 +379,6 @@ mod tests {
             return;
         }
         let Ok(dev) = folo_gpu::init() else { return };
-        if !folo_core::backend::computes_f16(dev) {
-            return;
-        }
 
         let mut inj_g = ObjectPriorInjector::new(&cfg, &mut Rng::seed(1401)).unwrap();
         {
@@ -405,9 +402,51 @@ mod tests {
             delta_n3: mv(&ctx_cpu.delta_n3, dt, req),
             scene_vec: mv(&ctx_cpu.scene_vec, dt, req),
         };
+        let close = |got: &Tensor, want: &Tensor, tol: f32, tag: &str| {
+            let g =
+                got.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            let w =
+                want.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(g.len(), w.len(), "{tag} len");
+            for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+                assert!(a.is_finite() && (a - b).abs() <= tol * (1.0 + b.abs()), "{tag}[{i}]: {a} vs {b}");
+            }
+        };
 
+        // F32 forward & backward parity against CPU (runs on all GPUs, even without shader_f16).
+        let (sp_c, cd_c) = inj_cpu.forward(&ctx_cpu).unwrap();
+        let g_c = sp_c
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&cd_c.square().unwrap().mean_all().unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let (sp_g32, cd_g32) = inj_g.forward(&ctx_to(DType::F32, true)).unwrap();
+        close(&sp_g32, &sp_c, 1e-4, "gpu f32 sp");
+        close(&cd_g32, &cd_c, 1e-4, "gpu f32 cd");
+        let g_g32 = sp_g32
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&cd_g32.square().unwrap().mean_all().unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        for ((name, pc), (_, pg)) in inj_cpu.named_parameters().into_iter().zip(inj_g.named_parameters()) {
+            close(g_g32.get(&pg).unwrap(), g_c.get(&pc).unwrap(), 1e-3, &format!("gpu f32 grad {name}"));
+        }
+
+        if !folo_core::backend::computes_f16(dev) {
+            return;
+        }
         let (sp_amp, cd_amp) = with_autocast(true, || inj_g.forward(&ctx_to(DType::F16, true)).unwrap());
         assert_eq!((sp_amp.dtype(), cd_amp.dtype()), (DType::F16, DType::F16));
+        close(&sp_amp, &sp_c, 3e-2, "gpu amp sp");
+        close(&cd_amp, &cd_c, 3e-2, "gpu amp cd");
         let g_amp = sp_amp
             .to_dtype(DType::F32)
             .unwrap()
@@ -421,11 +460,15 @@ mod tests {
             .unwrap()
             .backward()
             .unwrap();
+        let mut any_nonzero = false;
         for (_, p) in inj_g.named_parameters() {
             let g = g_amp.get(&p).unwrap();
             assert_eq!(g.dtype(), DType::F32);
-            assert!(g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+            let vals = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            assert!(vals.iter().all(|v| v.is_finite()));
+            any_nonzero |= vals.iter().any(|v| v.abs() > 0.0);
         }
+        assert!(any_nonzero, "AMP object-prior gradients must not all be zero");
         let (sp_mix, cd_mix) = {
             let _ng = no_grad();
             inj_g.forward(&ctx_to(DType::F16, false)).unwrap()
@@ -437,5 +480,7 @@ mod tests {
             inj_g.forward(&ctx_to(DType::F32, false)).unwrap()
         };
         assert_eq!((sp_f16.dtype(), cd_f16.dtype()), (DType::F16, DType::F16));
+        close(&sp_f16, &sp_c, 3e-2, "gpu f16 sp");
+        close(&cd_f16, &cd_c, 3e-2, "gpu f16 cd");
     }
 }

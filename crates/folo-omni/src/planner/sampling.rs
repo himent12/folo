@@ -305,12 +305,20 @@ fn run_sampling_loop<M: OmniModel, S>(
         run.imagined_steps = run.imagined_steps.saturating_add(steps);
         run.branches_evaluated = run.branches_evaluated.saturating_add(sequences.len());
 
+        let mut best_iter_idx: Option<usize> = None;
         for (idx, &ret) in returns.iter().enumerate() {
-            if run.best_seq.is_empty() || ret > run.best_return {
-                run.best_return = ret;
-                run.best_survival = survivals[idx];
-                run.best_seq = sequences[idx].clone();
+            let best_so_far = match best_iter_idx {
+                Some(i) => returns[i],
+                None => run.best_return,
+            };
+            if (run.best_seq.is_empty() && best_iter_idx.is_none()) || ret > best_so_far {
+                best_iter_idx = Some(idx);
             }
+        }
+        if let Some(idx) = best_iter_idx {
+            run.best_return = returns[idx];
+            run.best_survival = survivals[idx];
+            run.best_seq = sequences[idx].clone();
         }
         update_dist(state, iter, &sequences, &returns);
         if keep_last && iter + 1 == pcfg.iterations {

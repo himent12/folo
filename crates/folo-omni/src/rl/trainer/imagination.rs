@@ -15,8 +15,7 @@ use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
 use crate::planner::OmniPlanner;
 use crate::planner::scoring::{
-    cat_optional_step_tensors, decode_done_alive_probs, decode_symexp_rewards, download_many_to_host,
-    extract_step_score_tensors,
+    cat_optional_step_tensors, decode_symexp_rewards, download_many_to_host, extract_step_score_tensors,
 };
 
 use super::super::episodes::{
@@ -296,8 +295,24 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     let slice = &done_vals.as_ref().expect("done downloaded")
                         [done_row_cursor * 2 * b..(done_row_cursor + 1) * 2 * b];
                     done_row_cursor += 1;
-                    let (_, alive_f64) = decode_done_alive_probs(slice, b)?;
-                    alive_f64.into_iter().map(|pa| (pa as f32).clamp(0.0, 1.0)).collect()
+                    let mut out = Vec::with_capacity(b);
+                    for bi in 0..b {
+                        let (l0, l1) = (slice[2 * bi] as f64, slice[2 * bi + 1] as f64);
+                        if !l0.is_finite() || !l1.is_finite() {
+                            return Err(OmniError::Invalid(format!(
+                                "done logits must be finite at lane {bi}: [{l0}, {l1}]"
+                            )));
+                        }
+                        let diff = l1 - l0;
+                        let p_alive = if diff >= 0.0 {
+                            let e = (-diff).exp();
+                            e / (1.0 + e)
+                        } else {
+                            1.0 / (1.0 + diff.exp())
+                        };
+                        out.push((p_alive as f32).clamp(0.0, 1.0));
+                    }
+                    out
                 } else {
                     vec![1.0f32; b]
                 };

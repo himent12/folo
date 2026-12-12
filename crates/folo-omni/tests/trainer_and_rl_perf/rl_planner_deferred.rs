@@ -117,20 +117,9 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
     let init_frames = [ds.get_frame(0, 0).unwrap(), ds.get_frame(0, 1).unwrap()];
     let action_space = ds.action_space().clone();
 
-    let cases: &[(
-        &str,
-        PlannerKind,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        bool,
-        bool,
-        f32,
-        Option<f32>,
-        bool,
-    )] = &[
+    type DeferredCase =
+        (&'static str, PlannerKind, usize, usize, usize, usize, usize, bool, bool, f32, Option<f32>, bool);
+    let cases: &[DeferredCase] = &[
         ("CEM+VH", PlannerKind::Cem, 3, 1, 6, 2, 6, true, false, 0.5, None, false),
         ("CEM+AC", PlannerKind::Cem, 3, 1, 6, 2, 6, false, true, 0.5, None, false),
         ("Beam+AC", PlannerKind::BeamSearch, 3, 1, 6, 2, 6, false, true, 0.5, None, false),

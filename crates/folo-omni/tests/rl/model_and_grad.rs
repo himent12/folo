@@ -15,12 +15,12 @@ use folo_omni::rl::{
     extract_rl_features_from_future_mode, extract_rl_features_from_state_mode, simnorm,
 };
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OMNI_RL_FAMILY, OMNI_RL_FORMAT_SPEC,
-    OMNI_RL_TASK, OmniActorCritic, OmniActorCriticConfig, OmniActorCriticMeta, OmniCriticAgg,
-    OmniModelConfig, OmniRolloutEngine, OmniScale, ReturnNormalizer, compute_imagination_lambda_returns,
-    compute_survival_weights, extract_rl_features_from_batched_state, extract_rl_features_from_ctx,
-    extract_rl_features_from_future, extract_rl_features_from_state, inspect_omni_actor_critic_meta,
-    load_omni_actor_critic, load_omni_actor_critic_from_bytes, omni_rl_task_kind, save_omni_actor_critic,
+    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OMNI_RL_FAMILY, OMNI_RL_TASK, OmniActorCritic,
+    OmniActorCriticConfig, OmniActorCriticMeta, OmniCriticAgg, OmniModelConfig, OmniRolloutEngine, OmniScale,
+    ReturnNormalizer, compute_imagination_lambda_returns, compute_survival_weights,
+    extract_rl_features_from_batched_state, extract_rl_features_from_ctx, extract_rl_features_from_future,
+    extract_rl_features_from_state, inspect_omni_actor_critic_meta, load_omni_actor_critic,
+    load_omni_actor_critic_from_bytes, omni_rl_task_kind, save_omni_actor_critic,
     write_omni_actor_critic_to_bytes,
 };
 
@@ -661,7 +661,7 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
                 ..Default::default()
             },
             d_space.clone(),
-            OMNI_RL_FORMAT_SPEC,
+            2,
             "v2_q.folo",
         ),
     ];
@@ -747,6 +747,17 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
             && v1.validate().is_ok()
     );
     let sp3 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
+    assert!(
+        OmniActorCriticMeta {
+            family: OMNI_RL_FAMILY.into(),
+            spec: 2,
+            config: v1.clone(),
+            action_space: sp3.clone(),
+            return_normalizer: ReturnNormalizer::default()
+        }
+        .validate()
+        .is_ok()
+    );
     for v2_cfg in [
         v1.clone().with_feature_mode(OmniRlFeatureMode::GeoSpatial),
         v1.clone().with_simnorm_groups(4),

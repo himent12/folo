@@ -94,6 +94,13 @@ pub(crate) fn each_module_tensor(m: &dyn Module, f: &mut dyn FnMut(&Tensor)) {
     m.visit_children(&mut |_, child| each_module_tensor(child, f));
 }
 
+#[derive(Default)]
+struct ObjectPriorEval {
+    spatial: Option<Tensor>,
+    cond: Option<Tensor>,
+    grounding: Option<(Tensor, Tensor)>,
+}
+
 impl FoloOmniModel {
     /// Construct and validate a new [`FoloOmniModel`] deterministically from `rng`.
     pub fn new(config: OmniModelConfig, rng: &mut Rng) -> Result<Self> {
@@ -494,9 +501,9 @@ impl FoloOmniModel {
         context: &Tensor,
         cached_ctx: Option<&OmniPerceptionContext>,
         want_grounding: bool,
-    ) -> Result<(Option<Tensor>, Option<Tensor>, Option<(Tensor, Tensor)>)> {
+    ) -> Result<ObjectPriorEval> {
         let Some(injector) = &self.object_prior else {
-            return Ok((None, None, None));
+            return Ok(ObjectPriorEval::default());
         };
         let owned;
         let ctx = match cached_ctx {
@@ -508,7 +515,7 @@ impl FoloOmniModel {
         };
         let (sp, cd) = injector.forward(ctx)?;
         let grounding = want_grounding.then(|| (ctx.s3.clone(), ctx.delta_n3.clone()));
-        Ok((Some(sp), Some(cd), grounding))
+        Ok(ObjectPriorEval { spatial: Some(sp), cond: Some(cd), grounding })
     }
 
     /// Internal velocity-field evaluation with fine-grained [`OmniVelocityOpts`] (allowing callers
@@ -525,7 +532,7 @@ impl FoloOmniModel {
         cached_ctx: Option<&OmniPerceptionContext>,
         opts: OmniVelocityOpts,
     ) -> Result<OmniVelocityOutput> {
-        let (prior_spatial, prior_cond, grounding) =
+        let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, grounding } =
             self.eval_object_prior(context, cached_ctx, opts.compute_reward_done)?;
         let dyn_out = self.dynamics.forward_opts(
             x_t,
@@ -578,7 +585,8 @@ impl FoloOmniModel {
             )));
         }
 
-        let (prior_spatial, prior_cond, _) = self.eval_object_prior(context, cached_ctx, false)?;
+        let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, .. } =
+            self.eval_object_prior(context, cached_ctx, false)?;
         let enc = self.dynamics.forward_encoder_mid(
             x_t,
             context,
@@ -652,7 +660,8 @@ impl FoloOmniModel {
         memory: Option<&Tensor>,
         cached_ctx: Option<&OmniPerceptionContext>,
     ) -> Result<FuturePyramid> {
-        let (prior_spatial, prior_cond, _) = self.eval_object_prior(context, cached_ctx, false)?;
+        let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, .. } =
+            self.eval_object_prior(context, cached_ctx, false)?;
         let (d3, cond_eff) = self.dynamics.forward_bottleneck(
             x_t,
             context,

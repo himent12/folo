@@ -158,6 +158,11 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
         r4.mean_imagined_returns[25..].iter().sum::<f32>() / 5.0
             > r4.mean_imagined_returns[..4].iter().sum::<f32>() / 4.0 + 0.15
     );
+    assert!(
+        r4.critic_losses[25..].iter().sum::<f32>() / 5.0 < r4.critic_losses[..4].iter().sum::<f32>() / 4.0,
+        "pure-imagination critic loss should decrease: {:?}",
+        r4.critic_losses
+    );
     let (wm4, tac4) = tr4.into_parts();
     let dist = tac4
         .forward_actor(
