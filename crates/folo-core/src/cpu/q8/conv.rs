@@ -653,8 +653,9 @@ fn conv_inner(
                         },
                     }
                 };
-                let part_slices: smallvec::SmallVec<[super::fused::PartSlice<'_>; 8]> =
-                    (0..cv.parts.len()).map(make_slice).collect();
+                let mut part_slices =
+                    smallvec::SmallVec::<[super::fused::PartSlice<'_>; 8]>::with_capacity(cv.parts.len());
+                part_slices.extend((0..cv.parts.len()).map(make_slice));
                 let task = super::fused::MultiPartTask {
                     c: common,
                     parts: &part_slices,

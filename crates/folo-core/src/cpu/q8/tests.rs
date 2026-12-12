@@ -193,15 +193,10 @@ fn case<'a>(
 }
 
 fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
-    let ((h, w), (k, stride, pad), c) = (s.hw, s.ksp, s.parts.iter().sum::<usize>());
-    let (silu, has_res, u8_out, pc_out, decouple) = (
-        s.flags & F_SILU != 0,
-        s.flags & F_RES != 0,
-        s.flags & F_U8 != 0,
-        s.flags & F_PC != 0,
-        s.flags & F_DEC != 0,
-    );
-    let hw = h * w;
+    let ((h, w), (k, stride, pad), c, hw) = (s.hw, s.ksp, s.parts.iter().sum::<usize>(), s.hw.0 * s.hw.1);
+    let has = |bit| s.flags & bit != 0;
+    let (silu, has_res, u8_out, pc_out, decouple) =
+        (has(F_SILU), has(F_RES), has(F_U8), has(F_PC), has(F_DEC));
     let p_grids: Vec<Vec<Grid>> =
         s.parts
             .iter()
@@ -219,16 +214,14 @@ fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
     let p_grefs: Vec<&[Grid]> = p_grids.iter().map(Vec::as_slice).collect();
     let p_zeros: Vec<Vec<u8>> = p_grids.iter().map(|pg| pg.iter().map(|g| g.zero).collect()).collect();
     let p_zrefs: Vec<&[u8]> = p_zeros.iter().map(Vec::as_slice).collect();
+    let mk_buf = |rng: &mut Rng, cnt: usize| {
+        let d = codes(rng, cnt);
+        if s.gap > 0 { spread(rng, &d, s.n, cnt / s.n, s.gap) } else { d }
+    };
     let x_bufs: Vec<Vec<u32>> = s
         .parts
         .iter()
-        .map(|&pc| {
-            if pc == 0 {
-                return vec![0u32; SLACK];
-            }
-            let d = codes(rng, s.n * (pc / 4) * hw);
-            if s.gap > 0 { spread(rng, &d, s.n, (pc / 4) * hw, s.gap) } else { d }
-        })
+        .map(|&pc| if pc == 0 { vec![0u32; SLACK] } else { mk_buf(rng, s.n * (pc / 4) * hw) })
         .collect();
     let xvs: Vec<C4<'_>> = x_bufs
         .iter()
@@ -243,16 +236,37 @@ fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
         .collect();
     let (wf, bias) = (rand_f32(rng, s.o * c * k * k, -0.6, 0.6), rand_f32(rng, s.o, -1.5, 1.5));
     let cv = QConv::new_parts(&wf, &bias, (s.o, c, k), stride, pad, silu, &p_grefs, decouple);
-    let (oh, ow) = cv.out_hw(h, w);
-    let ohw = oh * ow;
-    let res_grid = Grid { scale: 0.03, zero: 17 };
-    let res_grids = vec![res_grid; s.o];
-    let rb = if has_res {
-        let d = codes(rng, s.n * (s.o / 4) * ohw);
-        if s.gap > 0 { spread(rng, &d, s.n, (s.o / 4) * ohw, s.gap) } else { d }
-    } else {
-        Vec::new()
-    };
+    let flat_grids: Vec<Grid> = p_grids.iter().flatten().copied().collect();
+    assert_eq!(cv.zeros, flat_grids.iter().map(|g| g.zero).collect::<Vec<_>>(), "{tag} zeros");
+    let parts_g: Vec<&[Grid]> =
+        if decouple && p_grefs.len() > 1 { p_grefs.clone() } else { vec![&flat_grids] };
+    assert_eq!(cv.parts.len(), parts_g.len(), "{tag} parts");
+    let (mut ch0, taps, wf_s) = (0usize, k * k, wf.as_slice());
+    for (part, pg) in cv.parts.iter().zip(parts_g) {
+        let pc = pg.len();
+        let mut folded = Vec::with_capacity(s.o * pc * taps);
+        for oc in 0..s.o {
+            for (ic, g) in pg.iter().enumerate() {
+                folded.extend(wf_s[(oc * c + ch0 + ic) * taps..][..taps].iter().map(|&v| v * g.scale));
+            }
+        }
+        let (q, sc) = quantize_weights(&folded, s.o);
+        assert_eq!(part.scale, sc, "{tag} scale");
+        assert!(
+            (0..s.o).all(|oc| part.corr[oc]
+                == q[oc * pc * taps..(oc + 1) * pc * taps]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| v as i32 * pg[i / taps].zero as i32)
+                    .sum::<i32>()),
+            "{tag} corr"
+        );
+        ch0 += pc;
+    }
+    let ((oh, ow), res_grid, out_grid) =
+        (cv.out_hw(h, w), Grid { scale: 0.03, zero: 17 }, Grid { scale: 0.05, zero: 40 });
+    let (ohw, res_grids) = (oh * ow, vec![res_grid; s.o]);
+    let rb = if has_res { mk_buf(rng, s.n * (s.o / 4) * ohw) } else { Vec::new() };
     let rv = has_res.then(|| C4 {
         data: &rb,
         offset: s.gap,
@@ -260,7 +274,6 @@ fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
         c: s.o,
         zero: res_grid.zero,
     });
-    let out_grid = Grid { scale: 0.05, zero: 40 };
     let out_grids: Vec<Grid> = if pc_out {
         (0..s.o).map(|i| Grid::from_range(-2.0 - 0.1 * i as f32, 3.0)).collect()
     } else {
@@ -455,6 +468,7 @@ fn conv_matches_integer_reference_across_threads_and_tails() {
         (5, 98, 8, 8, 3, 2, 1),
         (9, 17, 12, 8, 3, 1, 1),
         (9, 49, 8, 8, 3, 1, 1),
+        (15, 55, 8, 8, 3, 2, 0),
         (7, 25, 8, 8, 5, 1, 2),
         (7, 51, 8, 8, 5, 1, 2),
     ] {

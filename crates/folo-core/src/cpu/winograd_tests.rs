@@ -150,7 +150,8 @@ fn winograd_dispatch_cache_and_edge_cases() {
         );
         assert_eq!(c4, [1, 1]);
         assert!(
-            got.iter().all(|v| v.is_finite())
+            direct.iter().all(|v| v.is_finite())
+                && got.iter().all(|v| v.is_finite())
                 && direct.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 2e-4
         );
     }

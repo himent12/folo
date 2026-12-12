@@ -935,7 +935,7 @@ fn avx2_binary_and_where3_bit_exact_across_all_layouts() {
 }
 
 #[test]
-fn strided_update_copy_into_and_transpose_2d_exact() {
+fn strided_update_and_copy_into_exact() {
     let ref_upd = |dst: &[f32], dl: &Layout, src: &[f32], sl: &Layout, f: fn(f32, f32) -> f32| {
         let mut out = dst.to_vec();
         let p = RowPlan::<2>::new(dl.dims(), [dl.strides(), sl.strides()], [dl.offset(), sl.offset()]);

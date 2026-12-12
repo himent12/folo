@@ -289,7 +289,7 @@ these kernels:
   and per-worker pooled `ScratchWords` via `for_each_init` on the parallel path), and AVX2 nearest 2× upsampling, all
   with serial fast paths below `PAR_MIN`.
 
-Tests (`cpu/q8/tests.rs` and `cpu/q8/vnni_tests.rs`) check convs against an i64 reference at 1, 3 and 8 threads, with the real task size and
+Tests (`cpu/q8/tests.rs` and `tests/q8_fast/`) check convs against an i64 reference at 1, 3 and 8 threads, with the real task size and
 with one-MAC tasks (every split): 3×3 stride 1 and 2, 1×1, several input parts on different grids, residuals, `f32`
 outputs, two images, and offset views with a longer image stride. They also check the task plan's bounds, the
 refusals (zero points, long reductions, wrapping views, kernels larger than the input), `supports`, `out_size` and

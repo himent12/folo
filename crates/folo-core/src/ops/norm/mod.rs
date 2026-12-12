@@ -11,8 +11,7 @@ mod tests;
 use smallvec::SmallVec;
 
 use super::{
-    cast_dtype, check_bwd_grad_f16, check_f16_or_same, opt_unsupported_f16, push_opt, to_f32_detached,
-    with_views_dyn,
+    cast_dtype, check_bwd_grad_f16, check_f16_or_same, opt_unsupported_f16, push_opt, with_views_dyn,
 };
 use crate::{DType, Error, Result, Shape, Storage, Tensor};
 
@@ -340,8 +339,8 @@ fn norm_backward_composite(
     rstd: &Tensor,
     (need_w, need_b): (bool, bool),
 ) -> Result<SmallVec<[Option<Tensor>; 2]>> {
-    let (x32, g32) = (to_f32_detached(x)?, to_f32_detached(g)?);
-    let w32 = w.map(to_f32_detached).transpose()?;
+    let (x32, g32) = (cast_dtype(x.clone(), DType::F32)?, cast_dtype(g.clone(), DType::F32)?);
+    let w32 = w.map(|t| cast_dtype(t.clone(), DType::F32)).transpose()?;
     let stat_shape = x32.shape().with_dim(x32.rank() - 1, 1);
     let r = rstd.reshape(&stat_shape)?;
     let xh = match mean {
@@ -387,10 +386,10 @@ pub(super) fn group_norm_backward_composite(
     if let Some(early) = empty_or_unused_norm_grads(x, &[w, b], &[need_x, need_w, need_b], n == 0)? {
         return Ok(early);
     }
-    let g32 = to_f32_detached(g)?;
+    let g32 = cast_dtype(g.clone(), DType::F32)?;
     let group_size = (c / num_groups) * h * wi;
     let xh_g = if need_x || need_w {
-        let x32 = to_f32_detached(x)?;
+        let x32 = cast_dtype(x.clone(), DType::F32)?;
         let (mean, rstd_s, scale) = (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
         Some(x32.reshape([n * num_groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)?)
     } else {
@@ -424,7 +423,7 @@ pub(super) fn gn_dx_from_du(
 ) -> Result<Tensor> {
     let group_size = (c / num_groups) * h * wi;
     let (rstd_s, scale) = (stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
-    let w32 = w.map(to_f32_detached).transpose()?;
+    let w32 = w.map(|t| cast_dtype(t.clone(), DType::F32)).transpose()?;
     let gw = match &w32 {
         Some(wt) => du.mul(&wt.reshape([1, c, 1, 1])?)?,
         None => du.clone(),

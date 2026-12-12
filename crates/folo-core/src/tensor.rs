@@ -202,7 +202,6 @@ impl Tensor {
     fn philox_on(
         op: &'static str,
         shape: Shape,
-        dtype: DType,
         device: Device,
         rng: &mut Rng,
         gpu: impl FnOnce(&dyn Backend, usize, u64, u64) -> Result<Storage>,
@@ -217,7 +216,6 @@ impl Tensor {
             }
             Err(e) => return Err(e),
         };
-        let _ = dtype;
         Ok(Self::make(s, shape))
     }
 
@@ -238,7 +236,6 @@ impl Tensor {
         Self::philox_on(
             op,
             shape.into(),
-            dtype,
             device,
             rng,
             |b, n, k, o| b.rand_uniform_philox(device, dtype, n, lo, hi, k, o),
@@ -265,7 +262,6 @@ impl Tensor {
         Self::philox_on(
             op,
             shape.into(),
-            dtype,
             device,
             rng,
             |b, n, k, o| b.rand_normal_philox(device, dtype, n, mean, std, k, o),
