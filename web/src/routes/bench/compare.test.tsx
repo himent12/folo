@@ -125,6 +125,7 @@ describe('BenchCompare page, coordination & keyboard shortcuts', () => {
     env.route(BenchCompare, cmpPath([done[0]!.id, done[1]!.id, 'be_gone']));
     const notice = await until(() => (chips().length === 2 ? q('[data-missing-entries]', env.target) : null), 'missing notice');
     expect([notice.textContent?.includes('be_gone'), notice.textContent?.includes('Omitted unavailable entry')]).toEqual([true, true]);
+    expect(go).toHaveBeenCalledWith(cmpPath([done[0]!.id, done[1]!.id]), { replace: true });
     const dismiss = q<HTMLButtonElement>('button', notice)!; dismiss.focus(); click(dismiss); await Promise.resolve();
     expect([q('[data-missing-entries]', env.target), q('.chips', env.target)?.contains(document.activeElement)]).toEqual([null, true]);
 

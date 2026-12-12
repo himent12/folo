@@ -35,9 +35,9 @@ const fallbackEnvForSpace = (s: WorldActionSpace) =>
 
 function pickCompatibleEnvForSpace(space: WorldActionSpace, datasetId: string | null | undefined, envList: readonly WorldEnvInfo[], dsList: readonly WorldDataset[]): string | null {
   if (!envList.length) return null;
-  const dsEnv = datasetId ? dsList.find((d) => d.id === datasetId)?.env : undefined;
+  const dsEnv = datasetId ? dsList.find((d) => d.id === datasetId)?.env?.trim() : undefined;
   const compat = (e: WorldEnvInfo) => actionSpacesCompatible(e.action_space, space);
-  return (dsEnv && envList.find((e) => e.id === dsEnv && compat(e))?.id)
+  return (dsEnv ? envList.find((e) => e.id === dsEnv && compat(e))?.id : undefined)
     ?? envList.find((e) => e.id === fallbackEnvForSpace(space) && compat(e))?.id
     ?? envList.find(compat)?.id ?? envList[0]!.id;
 }

@@ -68,7 +68,8 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
     }));
   });
   const ssimDomain = computed<[number, number]>(() => {
-    const min = Math.min(0, ...rolloutSeries.get().flatMap((s) => s.points.map((p) => p.y)));
+    let min = 0;
+    for (const s of rolloutSeries.get()) for (const p of s.points) if (p.y < min) min = p.y;
     return min < 0 ? [Math.max(-1, Math.floor(min * 10) / 10), 1] : [0, 1];
   });
   const acsSeries = computed<Series[]>(() => [

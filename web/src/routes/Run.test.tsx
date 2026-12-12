@@ -331,7 +331,7 @@ describe('Run watched to completion while final results arrive (#327)', () => {
     return { target, steps, epoch, end, wait, text: () => target.textContent ?? '', answer: (m: () => Promise<RunMetrics>) => (metrics = m), stream: () => handlers, serve: (r: Partial<RunT>) => (server = { ...server, ...r }) };
   }
 
-  it('keeps streamed epoch, holds loading on missed/lagging history, shows Retry on error, and reports truly unvalidated failure', async () => {
+  it('keeps streamed epoch and holds loading on missed history until final results arrive', async () => {
     // 1. Stream delivered epoch before final history
     const w1 = await watch(), final1 = deferred<RunMetrics>();
     w1.answer(() => final1.promise); w1.end('completed', true);
@@ -347,11 +347,10 @@ describe('Run watched to completion while final results arrive (#327)', () => {
     final2.resolve({ steps: w2.steps, epochs: [w2.epoch] });
     await w2.wait(() => (q('#chart-map', w2.target)?.textContent ?? '').includes('Latest · ep 1'));
     expect([NEVER.test(w2.text()), q('#per-class .sk', w2.target), q('#chart-map .cs', w2.target)]).toEqual([false, null, null]);
-
-    // 3. Reconnect with lagging single & multi-epoch history
   });
 
   it('holds loading on lagging reconnect history, shows Retry on error, and reports unvalidated failure', async () => {
+    // 3. Reconnect with lagging single & multi-epoch history
     const w3 = await watch(), h3 = w3.stream();
     w3.serve({ status: 'running', queue_position: null, started: '2026-11-19T07:53:25Z', steps_per_epoch: 4 });
     h3.status?.({ status: 'running', error: null, steps_per_epoch: 4, epochs: 1 });
