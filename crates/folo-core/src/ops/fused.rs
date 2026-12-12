@@ -5,8 +5,8 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use super::{
-    all_unique_cells, check_inplace_grad, check_shape_eq, dedup_read_guards, opt_unsupported,
-    push_unique_cell, unsupported, with_views_dyn, with_views_of, with_write_unversioned,
+    all_unique_cells, check_inplace_grad, check_shape_eq, conv_bias_grad, dedup_read_guards, opt_unsupported,
+    push_opt, push_unique_cell, unsupported, with_views_dyn, with_views_of, with_write_unversioned,
 };
 use crate::autograd::is_grad_enabled;
 use crate::backend::{Conv2dParams, NormReduce, OptimItem, OptimStep, RunningUpdate, UnaryOp, View};
@@ -89,6 +89,18 @@ fn cast_conv_f16(
     ))
 }
 
+fn cat_dims4(xs: &[&Tensor]) -> Option<(usize, usize, usize, usize)> {
+    let (n, mut c, h, w) = xs.first()?.dims4().ok()?;
+    for &x in &xs[1..] {
+        let (n2, c2, h2, w2) = x.dims4().ok()?;
+        if (n2, h2, w2) != (n, h, w) {
+            return None;
+        }
+        c = c.checked_add(c2)?;
+    }
+    Some((n, c, h, w))
+}
+
 fn conv_views_opt(
     xs: &[&Tensor],
     w: &Tensor,
@@ -100,14 +112,7 @@ fn conv_views_opt(
     let mut ts: SmallVec<[&Tensor; 8]> = SmallVec::with_capacity(k + 3);
     ts.extend_from_slice(xs);
     ts.push(w);
-    let ei = extra.map(|e| {
-        ts.push(e);
-        ts.len() - 1
-    });
-    let bi = bias.map(|b| {
-        ts.push(b);
-        ts.len() - 1
-    });
+    let (ei, bi) = (push_opt(&mut ts, extra), push_opt(&mut ts, bias));
     opt_unsupported(with_views_dyn(&ts, |v| f(&v[..k], v[k], bi.map(|i| v[i]), ei.map(|i| v[i]))))
 }
 
@@ -175,21 +180,9 @@ fn conv2d_act_cat_train_try(
 ) -> Result<Option<Tensor>> {
     const OP: &str = "conv2d_act_cat";
     let first = xs[0];
-    let Some((n, c_total, h, wi)) = first.dims4().ok().and_then(|(n, mut c, h, w)| {
-        for &x in &xs[1..] {
-            let (n2, c2, h2, w2) = x.dims4().ok()?;
-            if (n2, h2, w2) != (n, h, w) {
-                return None;
-            }
-            c = c.checked_add(c2)?;
-        }
-        Some((n, c, h, w))
-    }) else {
+    let Some((n, c_total, h, wi)) = cat_dims4(xs).filter(|d| d.1 > 0) else {
         return Ok(None);
     };
-    if c_total == 0 {
-        return Ok(None);
-    }
     let Some(out_shape) = conv_out_shape_dims((n, c_total, h, wi), w_run, b_run, p) else {
         return Ok(None);
     };
@@ -306,18 +299,7 @@ fn conv2d_act_cat_train_try(
         };
         gs.push(gw);
         if let Some((b_req, bd)) = bias_info {
-            let gb = b_req
-                .then(|| {
-                    if dz.numel() == 0 {
-                        Tensor::zeros_with([w_shape.dims()[0]], bd, dz.device())
-                    } else if autocast {
-                        dz.reduce_sum_as([0, 2, 3], false, bd)
-                    } else {
-                        dz.sum([0, 2, 3], false)
-                    }
-                })
-                .transpose()?;
-            gs.push(gb);
+            gs.push(conv_bias_grad(&dz, w_shape.dims()[0], b_req, bd, autocast)?);
         }
         Ok(gs)
     })))
@@ -414,18 +396,8 @@ impl Tensor {
             let refs: SmallVec<[&Tensor; 8]> = xs16.iter().collect();
             return Self::conv2d_act_cat(&refs, &w16, b16.as_ref(), p, act);
         }
-        let cat_dims = first.dims4().ok().and_then(|(n, mut c, h, w)| {
-            for &x in &xs[1..] {
-                let (n2, c2, h2, w2) = x.dims4().ok()?;
-                if (n2, h2, w2) != (n, h, w) {
-                    return None;
-                }
-                c = c.checked_add(c2)?;
-            }
-            Some((n, c, h, w))
-        });
         if conv_uniform(xs, weight, bias, "conv2d_act_cat")
-            && let Some(shape) = cat_dims.and_then(|d| conv_out_shape_dims(d, weight, bias, p))
+            && let Some(shape) = cat_dims4(xs).and_then(|d| conv_out_shape_dims(d, weight, bias, p))
         {
             let b = first.backend()?;
             if let Some(s) =

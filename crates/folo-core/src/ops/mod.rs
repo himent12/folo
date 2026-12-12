@@ -136,6 +136,109 @@ pub(crate) fn opt_unsupported<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Maps `NotSupported` (and, for already-validated `F16` calls, `UnsupportedDType`/`DTypeMismatch`) to `Ok(None)`.
+#[inline]
+pub(super) fn opt_unsupported_f16<T>(has_f16: bool, r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::NotSupported { .. }) => Ok(None),
+        Err(Error::UnsupportedDType { .. } | Error::DTypeMismatch { .. }) if has_f16 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[inline]
+pub(super) fn cast_dtype(t: Tensor, dt: DType) -> Result<Tensor> {
+    if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
+}
+
+#[inline]
+pub(super) fn to_f32_detached(t: &Tensor) -> Result<Tensor> {
+    cast_dtype(t.detach(), DType::F32)
+}
+
+#[inline]
+pub(super) fn push_opt<'a, const N: usize>(
+    ts: &mut SmallVec<[&'a Tensor; N]>,
+    t: Option<&'a Tensor>,
+) -> Option<usize> {
+    t.map(|x| {
+        ts.push(x);
+        ts.len() - 1
+    })
+}
+
+/// Check `param` matches `x`'s device and float dtype (allowing `F32` params on `F16` `x`).
+#[inline]
+pub(super) fn check_f16_or_same(x: &Tensor, param: &Tensor, op: &'static str) -> Result<()> {
+    x.check_same_device(param, op)?;
+    if !(x.dtype() == DType::F16 && param.dtype() == DType::F32) {
+        param.check_float_like(x, op)?;
+    }
+    Ok(())
+}
+
+/// Validate backward upstream gradient `g` against `x`; returns `true` if `x` is `F16` and `g` is `F32`.
+#[inline]
+pub(super) fn check_bwd_grad_f16(x: &Tensor, g: &Tensor, op: &'static str) -> Result<bool> {
+    x.check_same_device(g, op)?;
+    let f32_on_f16 = x.dtype() == DType::F16 && g.dtype() == DType::F32;
+    if !f32_on_f16 {
+        g.check_float_like(x, op)?;
+    }
+    Ok(f32_on_f16)
+}
+
+/// Compute optional bias gradient over `[0, 2, 3]` for NCHW conv backwards (empty-safe and autocast-aware).
+pub(super) fn conv_bias_grad(
+    g: &Tensor,
+    out_ch: usize,
+    b_req: bool,
+    bd: DType,
+    autocast: bool,
+) -> Result<Option<Tensor>> {
+    b_req
+        .then(|| {
+            if g.numel() == 0 {
+                Tensor::zeros_with([out_ch], bd, g.device())
+            } else if autocast {
+                g.reduce_sum_as([0, 2, 3], false, bd)
+            } else {
+                g.sum([0, 2, 3], false)
+            }
+        })
+        .transpose()
+}
+
+pub(super) type SavedCells = SmallVec<[(Arc<StorageCell>, u64); 2]>;
+
+/// Save `x` (when `w_req`) and `w16`/`weight` (when `x_req`) for conv2d-family backward closures.
+pub(super) fn save_conv_inputs(
+    x: &Tensor,
+    w16: Option<Tensor>,
+    weight: &Tensor,
+    x_req: bool,
+    w_req: bool,
+    save_weight_on_autocast: bool,
+) -> (SavedCells, Option<Tensor>, Option<Tensor>) {
+    let autocast = w16.is_some();
+    let mut saved = SmallVec::new();
+    let xs = w_req.then(|| {
+        let d = x.detach();
+        push_unique_cell(&mut saved, &d);
+        d
+    });
+    let w_in = x_req.then(|| {
+        let d = w16.unwrap_or_else(|| weight.detach());
+        push_unique_cell(&mut saved, &d);
+        if autocast && save_weight_on_autocast {
+            push_unique_cell(&mut saved, weight);
+        }
+        d
+    });
+    (saved, xs, w_in)
+}
+
 #[inline]
 pub(crate) fn bool_unsupported(r: Result<()>) -> Result<bool> {
     Ok(opt_unsupported(r)?.is_some())
@@ -225,5 +328,156 @@ impl Tensor {
         pub(crate) fn check_nchw(&self, op: &'static str) -> Result<(usize, usize, usize, usize)> { self.dims4().map_err(|_| Error::invalid_shape(op, self.shape(), "input must be NCHW")) }
         #[inline] pub(crate) fn is_dense_f32(&self, dev: Device) -> bool { self.dtype() == DType::F32 && self.device() == dev && self.layout().contiguous_range() == Some(0..self.numel()) }
         pub(crate) fn wrap(storage: Storage, shape: Shape, op: &'static str) -> Result<Tensor> { if storage.len() != shape.numel() { Err(Error::Backend { backend: "?", msg: format!("{op}: backend returned {} elements for shape {shape}", storage.len()) }) } else { Ok(Tensor::make(storage, shape)) } }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_mock {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::backend::{
+        Backend, BinaryOp, Conv2dParams, NormAct, ReduceOp, UnaryOp, View, register_backend,
+    };
+    use crate::cpu::CpuBackend;
+    use crate::storage::{CpuStorage, DeviceStorage};
+    use crate::{DType, Device, Error, Layout, Result, Shape, Storage, Tensor};
+
+    /// Shared test backend claiming `computes_f16() == true` over `CpuBackend`:
+    /// emulates F16 on elementwise/reduce/conv ops, rejects F16 on fused norm/swiglu hooks
+    /// (exercising F32 fallback paths), and counts `F32 -> F16` casts.
+    pub(crate) struct MockF16Backend {
+        dev: Device,
+        casts_to_f16: Arc<AtomicUsize>,
+    }
+
+    impl MockF16Backend {
+        pub(crate) fn register(dev: Device) -> Result<Arc<AtomicUsize>> {
+            let casts = Arc::new(AtomicUsize::new(0));
+            let _ = register_backend(dev, Arc::new(Self { dev, casts_to_f16: casts.clone() }));
+            Ok(casts)
+        }
+        fn unwrap(&self, s: &Storage) -> Storage {
+            match s {
+                Storage::Device(d) => Storage::Cpu(d.downcast_ref::<CpuStorage>().unwrap().clone()),
+                Storage::Cpu(c) => Storage::Cpu(c.clone()),
+            }
+        }
+        fn wrap(&self, s: Storage) -> Storage {
+            let Storage::Cpu(c) = s else { unreachable!() };
+            Storage::Device(DeviceStorage::new(self.dev, c.dtype(), c.len(), c))
+        }
+        fn run(
+            &self,
+            out_dt: DType,
+            views: &[View<'_>],
+            f: impl FnOnce(&[View<'_>]) -> Result<Storage>,
+        ) -> Result<Storage> {
+            let mut ss = Vec::with_capacity(views.len());
+            let mut ls = Vec::with_capacity(views.len());
+            for v in views {
+                let s = self.unwrap(v.storage);
+                if s.dtype() == DType::F16 {
+                    ss.push(CpuBackend.cast(View::new(&s, v.layout), DType::F32)?);
+                    ls.push(Layout::contiguous(v.shape().clone()));
+                } else {
+                    ls.push(v.layout.clone());
+                    ss.push(s);
+                }
+            }
+            let cvs: Vec<View<'_>> = ss.iter().zip(&ls).map(|(s, l)| View::new(s, l)).collect();
+            let res = f(&cvs)?;
+            if res.dtype() == out_dt {
+                Ok(self.wrap(res))
+            } else {
+                let l = Layout::contiguous(Shape::new(&[res.len()]));
+                Ok(self.wrap(CpuBackend.cast(View::new(&res, &l), out_dt)?))
+            }
+        }
+        fn reject_f16<T>(&self, v: View<'_>, op: &'static str) -> Result<T> {
+            if v.storage.dtype() != DType::F32 {
+                Err(Error::UnsupportedDType { op, dtype: v.storage.dtype() })
+            } else {
+                Err(Error::NotSupported { op, backend: self.name() })
+            }
+        }
+    }
+
+    macro_rules! mock_methods {
+        ($(fn $m:ident(&$self:ident $(, $a:ident : $t:ty)*) -> $r:ty { $($body:tt)* })*) => {
+            $(fn $m(&$self $(, $a: $t)*) -> $r { $($body)* })*
+        };
+    }
+
+    impl Backend for MockF16Backend {
+        mock_methods! {
+            fn name(&self) -> &'static str { "mock-f16" }
+            fn computes_f16(&self) -> bool { true }
+            fn full(&self, _d: Device, dt: DType, len: usize, v: f64) -> Result<Storage> { Ok(self.wrap(CpuBackend.full(Device::Cpu, dt, len, v)?)) }
+            fn alloc_uninit(&self, _d: Device, dt: DType, len: usize) -> Result<Storage> { Ok(self.wrap(CpuBackend.alloc_uninit(Device::Cpu, dt, len)?)) }
+            fn upload(&self, _d: Device, data: &CpuStorage) -> Result<Storage> { Ok(self.wrap(Storage::Cpu(data.clone()))) }
+            fn download(&self, src: View<'_>) -> Result<CpuStorage> { let s = self.unwrap(src.storage); CpuBackend.download(View::new(&s, src.layout)) }
+            fn copy_strided(&self, src: View<'_>) -> Result<Storage> { let s = self.unwrap(src.storage); Ok(self.wrap(CpuBackend.copy_strided(View::new(&s, src.layout))?)) }
+            fn copy_into(&self, dst: &mut Storage, dl: &Layout, src: View<'_>) -> Result<()> {
+                let (mut d, s) = (self.unwrap(dst), self.unwrap(src.storage));
+                CpuBackend.copy_into(&mut d, dl, View::new(&s, src.layout))?;
+                *dst = self.wrap(d);
+                Ok(())
+            }
+            fn cast(&self, src: View<'_>, dtype: DType) -> Result<Storage> {
+                if src.storage.dtype() == DType::F32 && dtype == DType::F16 { self.casts_to_f16.fetch_add(1, Ordering::Relaxed); }
+                let s = self.unwrap(src.storage);
+                Ok(self.wrap(CpuBackend.cast(View::new(&s, src.layout), dtype)?))
+            }
+            fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> { self.run(x.storage.dtype(), &[x], |v| CpuBackend.unary(op, v[0])) }
+            fn unary_backward(&self, op: UnaryOp, x: View<'_>, g: View<'_>) -> Result<Storage> { self.run(g.storage.dtype(), &[x, g], |v| CpuBackend.unary_backward(op, v[0], v[1])) }
+            fn binary(&self, op: BinaryOp, a: View<'_>, b: View<'_>) -> Result<Storage> { self.run(a.storage.dtype(), &[a, b], |v| CpuBackend.binary(op, v[0], v[1])) }
+            fn reduce(&self, op: ReduceOp, x: View<'_>, dim: usize) -> Result<Storage> { self.run(x.storage.dtype(), &[x], |v| CpuBackend.reduce(op, v[0], dim)) }
+            fn conv2d(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams) -> Result<Storage> {
+                let mut vs = vec![x, w];
+                if let Some(b) = bias { vs.push(b); }
+                self.run(x.storage.dtype(), &vs, |v| CpuBackend.conv2d(v[0], v[1], (v.len() == 3).then(|| v[2]), p))
+            }
+            fn conv2d_backward_input(&self, g: View<'_>, w: View<'_>, s: &Shape, p: &Conv2dParams) -> Result<Storage> { self.run(g.storage.dtype(), &[g, w], |v| CpuBackend.conv2d_backward_input(v[0], v[1], s, p)) }
+            fn conv2d_backward_weight(&self, x: View<'_>, g: View<'_>, s: &Shape, p: &Conv2dParams) -> Result<Storage> { self.run(x.storage.dtype(), &[x, g], |v| CpuBackend.conv2d_backward_weight(v[0], v[1], s, p)) }
+            fn layer_norm(&self, x: View<'_>, w: Option<View<'_>>, b: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage, Storage)> {
+                if x.storage.dtype() != DType::F32 { return Err(Error::UnsupportedDType { op: "layer_norm", dtype: x.storage.dtype() }); }
+                let (xs, ws, bs) = (self.unwrap(x.storage), w.map(|v| (self.unwrap(v.storage), v.layout)), b.map(|v| (self.unwrap(v.storage), v.layout)));
+                let (y, m, r) = CpuBackend.layer_norm(View::new(&xs, x.layout), ws.as_ref().map(|(s, l)| View::new(s, l)), bs.as_ref().map(|(s, l)| View::new(s, l)), eps)?;
+                Ok((self.wrap(y), self.wrap(m), self.wrap(r)))
+            }
+            fn layer_norm_backward(&self, x: View<'_>, g: View<'_>, w: Option<View<'_>>, m: View<'_>, r: View<'_>, nw: bool, nb: bool) -> Result<(Storage, Option<Storage>, Option<Storage>)> {
+                if x.storage.dtype() != DType::F32 { return Err(Error::UnsupportedDType { op: "layer_norm_backward", dtype: x.storage.dtype() }); }
+                let (xs, gs, ms, rs, ws) = (self.unwrap(x.storage), self.unwrap(g.storage), self.unwrap(m.storage), self.unwrap(r.storage), w.map(|v| (self.unwrap(v.storage), v.layout)));
+                let (dx, dw, db) = CpuBackend.layer_norm_backward(View::new(&xs, x.layout), View::new(&gs, g.layout), ws.as_ref().map(|(s, l)| View::new(s, l)), View::new(&ms, m.layout), View::new(&rs, r.layout), nw, nb)?;
+                Ok((self.wrap(dx), dw.map(|s| self.wrap(s)), db.map(|s| self.wrap(s))))
+            }
+            fn rms_norm(&self, x: View<'_>, w: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage)> {
+                if x.storage.dtype() != DType::F32 { return Err(Error::DTypeMismatch { op: "rms_norm", expected: DType::F32, got: x.storage.dtype() }); }
+                let (xs, ws) = (self.unwrap(x.storage), w.map(|v| (self.unwrap(v.storage), v.layout)));
+                let (y, r) = CpuBackend.rms_norm(View::new(&xs, x.layout), ws.as_ref().map(|(s, l)| View::new(s, l)), eps)?;
+                Ok((self.wrap(y), self.wrap(r)))
+            }
+            fn rms_norm_backward(&self, x: View<'_>, g: View<'_>, w: Option<View<'_>>, r: View<'_>, nw: bool) -> Result<(Storage, Option<Storage>)> {
+                if x.storage.dtype() != DType::F32 { return Err(Error::DTypeMismatch { op: "rms_norm_backward", expected: DType::F32, got: x.storage.dtype() }); }
+                let (xs, gs, rs, ws) = (self.unwrap(x.storage), self.unwrap(g.storage), self.unwrap(r.storage), w.map(|v| (self.unwrap(v.storage), v.layout)));
+                let (dx, dw) = CpuBackend.rms_norm_backward(View::new(&xs, x.layout), View::new(&gs, g.layout), ws.as_ref().map(|(s, l)| View::new(s, l)), View::new(&rs, r.layout), nw)?;
+                Ok((self.wrap(dx), dw.map(|s| self.wrap(s))))
+            }
+            fn group_norm(&self, x: View<'_>, _g: usize, _w: Option<View<'_>>, _b: Option<View<'_>>, _e: f32) -> Result<(Storage, Storage)> { self.reject_f16(x, "group_norm") }
+            fn group_norm_film_act(&self, x: View<'_>, _g: usize, _w: Option<View<'_>>, _b: Option<View<'_>>, _s: Option<View<'_>>, _sh: Option<View<'_>>, _e: f32, _a: NormAct) -> Result<(Storage, Storage)> { self.reject_f16(x, "group_norm_film_act") }
+            fn layer_norm_adaln(&self, x: View<'_>, _w: Option<View<'_>>, _b: Option<View<'_>>, _s: Option<View<'_>>, _sh: Option<View<'_>>, _e: f32) -> Result<(Storage, Storage)> { self.reject_f16(x, "layer_norm_adaln") }
+            fn swiglu(&self, g: View<'_>, _u: View<'_>) -> Result<Storage> { self.reject_f16(g, "swiglu") }
+            fn swiglu_split(&self, x: View<'_>) -> Result<Storage> { self.reject_f16(x, "swiglu_split") }
+        }
+    }
+
+    pub(crate) fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
+        let g = got.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let w = want.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        assert_eq!(g.len(), w.len(), "{label}: len mismatch");
+        for (i, (&a, &e)) in g.iter().zip(&w).enumerate() {
+            assert!((a - e).abs() <= tol, "{label}[{i}]: {a} vs {e}");
+        }
     }
 }

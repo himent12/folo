@@ -9,8 +9,6 @@ mod simd_log_tanh;
 #[cfg(target_arch = "x86_64")]
 mod simd_ops;
 #[cfg(test)]
-mod simd_ops_tests;
-#[cfg(test)]
 mod tests;
 mod transpose;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

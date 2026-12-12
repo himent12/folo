@@ -199,6 +199,28 @@ impl Tensor {
         Self::make(Storage::Cpu(CpuStorage::F32(v)), shape)
     }
 
+    fn philox_on(
+        op: &'static str,
+        shape: Shape,
+        dtype: DType,
+        device: Device,
+        rng: &mut Rng,
+        gpu: impl FnOnce(&dyn Backend, usize, u64, u64) -> Result<Storage>,
+        cpu: impl FnOnce(usize, u64, u64) -> Result<Storage>,
+    ) -> Result<Tensor> {
+        let b = backend::backend(device)?;
+        let (key, offset) = (rng.next_u64(), rng.next_u64());
+        let s = match gpu(&*b, shape.numel(), key, offset) {
+            Ok(s) => s,
+            Err(Error::NotSupported { .. }) => {
+                b.upload(device, cpu(shape.numel(), key, offset)?.as_cpu(op)?)?
+            }
+            Err(e) => return Err(e),
+        };
+        let _ = dtype;
+        Ok(Self::make(s, shape))
+    }
+
     /// Deterministic Philox-4x32-10 uniform samples in `[lo, hi)` of `dtype` (`F32` or `F16`) on `device`.
     pub fn rand_uniform_on(
         shape: impl Into<Shape>,
@@ -213,18 +235,15 @@ impl Tensor {
             return Err(Error::UnsupportedDType { op, dtype });
         }
         crate::rng::philox::uniform_clamp_bounds(dtype, lo, hi)?;
-        let shape = shape.into();
-        let b = backend::backend(device)?;
-        let (key, offset) = (rng.next_u64(), rng.next_u64());
-        let s = match b.rand_uniform_philox(device, dtype, shape.numel(), lo, hi, key, offset) {
-            Ok(s) => s,
-            Err(Error::NotSupported { .. }) => {
-                let cpu = crate::rng::philox::cpu_rand_uniform(dtype, shape.numel(), lo, hi, key, offset)?;
-                b.upload(device, cpu.as_cpu(op)?)?
-            }
-            Err(e) => return Err(e),
-        };
-        Ok(Self::make(s, shape))
+        Self::philox_on(
+            op,
+            shape.into(),
+            dtype,
+            device,
+            rng,
+            |b, n, k, o| b.rand_uniform_philox(device, dtype, n, lo, hi, k, o),
+            |n, k, o| crate::rng::philox::cpu_rand_uniform(dtype, n, lo, hi, k, o),
+        )
     }
 
     /// Deterministic Philox-4x32-10 normal samples `(mean, std)` of `dtype` (`F32` or `F16`) on `device`.
@@ -243,18 +262,15 @@ impl Tensor {
         if !mean.is_finite() || !std.is_finite() || std < 0.0 {
             return Err(Error::invalid_arg(op, format!("bad normal params mean={mean}, std={std}")));
         }
-        let shape = shape.into();
-        let b = backend::backend(device)?;
-        let (key, offset) = (rng.next_u64(), rng.next_u64());
-        let s = match b.rand_normal_philox(device, dtype, shape.numel(), mean, std, key, offset) {
-            Ok(s) => s,
-            Err(Error::NotSupported { .. }) => {
-                let cpu = crate::rng::philox::cpu_rand_normal(dtype, shape.numel(), mean, std, key, offset)?;
-                b.upload(device, cpu.as_cpu(op)?)?
-            }
-            Err(e) => return Err(e),
-        };
-        Ok(Self::make(s, shape))
+        Self::philox_on(
+            op,
+            shape.into(),
+            dtype,
+            device,
+            rng,
+            |b, n, k, o| b.rand_normal_philox(device, dtype, n, mean, std, k, o),
+            |n, k, o| crate::rng::philox::cpu_rand_normal(dtype, n, mean, std, k, o),
+        )
     }
 
     inline_getters! {
@@ -750,95 +766,20 @@ mod tests {
 
     #[test]
     fn prewarm_f16_caches_replaces_prefix_subview_with_full_tensor() -> Result<()> {
-        use crate::backend::{Backend, BinaryOp, ReduceOp, UnaryOp, register_backend};
-        use crate::cpu::CpuBackend;
-        use crate::storage::{CpuStorage, DeviceStorage};
-
-        struct MockF16Backend(Device);
-        impl MockF16Backend {
-            fn unwrap(&self, s: &Storage) -> Storage {
-                match s {
-                    Storage::Device(d) => Storage::Cpu(d.downcast_ref::<CpuStorage>().unwrap().clone()),
-                    Storage::Cpu(c) => Storage::Cpu(c.clone()),
-                }
-            }
-            fn wrap(&self, s: Storage) -> Storage {
-                let Storage::Cpu(c) = s else { unreachable!() };
-                Storage::Device(DeviceStorage::new(self.0, c.dtype(), c.len(), c))
-            }
-        }
-        impl Backend for MockF16Backend {
-            fn name(&self) -> &'static str {
-                "mock-f16-prewarm"
-            }
-            fn computes_f16(&self) -> bool {
-                true
-            }
-            fn full(&self, _: Device, dt: DType, len: usize, v: f64) -> Result<Storage> {
-                Ok(self.wrap(CpuBackend.full(Device::Cpu, dt, len, v)?))
-            }
-            fn upload(&self, _: Device, data: &CpuStorage) -> Result<Storage> {
-                Ok(self.wrap(Storage::Cpu(data.clone())))
-            }
-            fn download(&self, src: View<'_>) -> Result<CpuStorage> {
-                let s = self.unwrap(src.storage);
-                CpuBackend.download(View::new(&s, src.layout))
-            }
-            fn copy_strided(&self, src: View<'_>) -> Result<Storage> {
-                let s = self.unwrap(src.storage);
-                Ok(self.wrap(CpuBackend.copy_strided(View::new(&s, src.layout))?))
-            }
-            fn copy_into(&self, dst: &mut Storage, dl: &Layout, src: View<'_>) -> Result<()> {
-                let (mut d, s) = (self.unwrap(dst), self.unwrap(src.storage));
-                CpuBackend.copy_into(&mut d, dl, View::new(&s, src.layout))?;
-                *dst = self.wrap(d);
-                Ok(())
-            }
-            fn cast(&self, src: View<'_>, dtype: DType) -> Result<Storage> {
-                let s = self.unwrap(src.storage);
-                Ok(self.wrap(CpuBackend.cast(View::new(&s, src.layout), dtype)?))
-            }
-            fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
-                let s = self.unwrap(x.storage);
-                Ok(self.wrap(CpuBackend.unary(op, View::new(&s, x.layout))?))
-            }
-            fn unary_backward(&self, op: UnaryOp, x: View<'_>, grad: View<'_>) -> Result<Storage> {
-                let (xs, gs) = (self.unwrap(x.storage), self.unwrap(grad.storage));
-                Ok(self.wrap(CpuBackend.unary_backward(
-                    op,
-                    View::new(&xs, x.layout),
-                    View::new(&gs, grad.layout),
-                )?))
-            }
-            fn binary(&self, op: BinaryOp, a: View<'_>, b: View<'_>) -> Result<Storage> {
-                let (as_, bs) = (self.unwrap(a.storage), self.unwrap(b.storage));
-                Ok(self.wrap(CpuBackend.binary(op, View::new(&as_, a.layout), View::new(&bs, b.layout))?))
-            }
-            fn reduce(&self, op: ReduceOp, x: View<'_>, dim: usize) -> Result<Storage> {
-                let s = self.unwrap(x.storage);
-                Ok(self.wrap(CpuBackend.reduce(op, View::new(&s, x.layout), dim)?))
-            }
-        }
-
         let dev = Device::Gpu(49);
-        let _ = register_backend(dev, Arc::new(MockF16Backend(dev)));
+        crate::ops::test_mock::MockF16Backend::register(dev)?;
         let data: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
         let full = Tensor::from_vec(data.clone(), [4, 4])?.to_device(dev)?;
-        let sub_small = full.narrow(0, 0, 1)?;
-        let sub_med = full.narrow(0, 0, 2)?;
+        let (sub_small, sub_med) = (full.narrow(0, 0, 1)?, full.narrow(0, 0, 2)?);
         assert!(sub_small.is_contiguous() && sub_small.layout().offset() == 0);
         assert!(sub_med.is_contiguous() && sub_med.layout().offset() == 0);
 
-        // Prefix subviews alone are ineligible (not full storage).
         assert_eq!(Tensor::prewarm_f16_caches(&[&sub_small, &sub_med])?, 0);
         assert!(!full.has_f16_cache());
-
-        // Passing prefix subview(s) BEFORE `full` must replace the slot with `full` and populate its cache.
         assert_eq!(Tensor::prewarm_f16_caches(&[&sub_small, &sub_med, &full])?, 1);
         assert!(full.has_f16_cache());
         assert_eq!(full.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()?, data);
 
-        // Invalidate and check reverse order `[&full, &sub_med]` too.
         crate::with_no_grad(|| full.fill_assign(2.0))?;
         assert!(!full.has_f16_cache());
         assert_eq!(Tensor::prewarm_f16_caches(&[&full, &sub_med])?, 1);
