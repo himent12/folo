@@ -10,20 +10,12 @@ import { FLOOR, rampShare, sharePct } from './confusionInk';
 import { rampFlip } from './rampInk';
 import { canDismissChartOnEscape } from './pin';
 
-export interface OverviewGeometry { cell: number; gap: number; size: number; }
+interface OverviewGeometry { cell: number; gap: number; size: number }
 /** Imperative API exposed via the `expose` prop. */
-export interface ConfusionMatrixApi { reveal(r: number, c: number, block?: ScrollLogicalPosition): void; }
+export interface ConfusionMatrixApi { reveal(r: number, c: number, block?: ScrollLogicalPosition): void }
 export interface ConfusionMatrixProps {
-  classes: string[];
-  matrix: number[][];
-  label?: string;
-  minCell?: number;
-  maxCell?: number;
-  scale?: boolean;
-  values?: 'share' | 'count';
-  classIds?: number[];
-  /** Correct matches in the original classes combined into the synthetic (-1) row. */
-  groupedCorrect?: number;
+  classes: string[]; matrix: number[][]; label?: string; minCell?: number; maxCell?: number;
+  scale?: boolean; values?: 'share' | 'count'; classIds?: number[]; groupedCorrect?: number;
   expose?: (api: ConfusionMatrixApi) => void;
 }
 
@@ -50,13 +42,13 @@ export function pageRange(scrollLeft: number, step: number, cols: number, n: num
 
 type At = { r: number; c: number };
 const HEAD = 98;
+const ARROWS: Record<string, readonly [number, number]> = { ArrowRight: [0, 1], ArrowLeft: [0, -1], ArrowDown: [1, 0], ArrowUp: [-1, 0] };
 const countText = (n: number) => (n < 1000 ? String(n) : n < 9950 ? `${(n / 1000).toFixed(1)}k` : `${Math.round(n / 1000)}k`);
 
 /** Accessible confusion matrix grid with stepped luminance shading, roving tabindex, and horizontal column paging. */
 export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   const p = defaults(props, { label: 'Confusion matrix', maxCell: 72, scale: false });
-  const flip = computed(() => rampFlip(prefs.activeTheme));
-  const theme = computed(() => prefs.resolvedTheme), uid = createUniqueId();
+  const flip = computed(() => rampFlip(prefs.activeTheme)), theme = computed(() => prefs.resolvedTheme), uid = createUniqueId();
   const hovered = signal<At | null>(null), pinned = signal<At | null>(null), focus = signal<At>({ r: 0, c: 0 });
   const moreRight = signal(false), range = signal<{ first: number; last: number } | null>(null), fit = signal<{ cols: number; cell: number } | null>(null);
   const readoutH = signal(0), headerH = signal(0);
@@ -88,21 +80,18 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   });
 
   const rowSums = computed(() => p.matrix.map((row) => row.reduce((a, b) => a + b, 0)));
-  const norm = (r: number, c: number) => { const s = rowSums.get()[r] ?? 0; return s ? (p.matrix[r]?.[c] ?? 0) / s : 0; };
   const cells = computed(() => {
-    const t = theme.get(), cutoff = flip.get(), nm = names.get(), sums = rowSums.get();
+    const t = theme.get(), cutoff = flip.get(), nm = names.get(), sums = rowSums.get(), last = nm.length - 1;
     return nm.map((rname, r) => nm.map((cname, c) => {
-      const count = p.matrix[r]?.[c] ?? 0, v = norm(r, c), share = sharePct(v), s = rampShare(v, t);
-      const total = (sums[r] ?? 0).toLocaleString('en-US') + (r !== nm.length - 1 ? '' : sums[r] === 1 ? ' false detection' : ' false detections');
+      const count = p.matrix[r]?.[c] ?? 0, sum = sums[r] ?? 0, v = sum ? count / sum : 0, share = sharePct(v), s = rampShare(v, t);
+      const total = sum.toLocaleString('en-US') + (r !== last ? '' : sum === 1 ? ' false detection' : ' false detections');
       const tally = `${count.toLocaleString('en-US')} of ${total}`;
       const breakdown = r === c && p.classIds?.[r] === -1 && p.groupedCorrect != null
-        ? `${p.groupedCorrect.toLocaleString('en-US')} correct · ${(count - p.groupedCorrect).toLocaleString('en-US')} confused with another grouped class`
-        : '';
+        ? `${p.groupedCorrect.toLocaleString('en-US')} correct · ${(count - p.groupedCorrect).toLocaleString('en-US')} confused with another grouped class` : '';
       return {
-        zero: !count, v, t: p.values === 'count' ? countText(count) : share, hi: s > cutoff, s,
-        tally, breakdown, percent: `${share || '0'}%`,
-        label: r === nm.length - 1 && c === nm.length - 1 ? 'Background to background, not applicable'
-          : `${r === nm.length - 1 ? `False detection of ${cname}` : c === nm.length - 1 ? `${rname} missed` : `${rname} predicted as ${cname}`}: ${tally}, ${share || '0'}%${breakdown ? '. ' + breakdown : ''}`,
+        zero: !count, v, t: p.values === 'count' ? countText(count) : share, hi: s > cutoff, s, tally, breakdown, percent: `${share || '0'}%`,
+        label: r === last && c === last ? 'Background to background, not applicable'
+          : `${r === last ? `False detection of ${cname}` : c === last ? `${rname} missed` : `${rname} predicted as ${cname}`}: ${tally}, ${share || '0'}%${breakdown ? '. ' + breakdown : ''}`,
       };
     }));
   });
@@ -117,63 +106,42 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     header.scrollLeft = root.scrollLeft;
     const f = fit.peek();
     if (!f) return (moreRight.set(root.scrollLeft + root.clientWidth < root.scrollWidth - 1), range.set(null));
-    const count = n.peek(), step = f.cell + 2, next = pageRange(root.scrollLeft, step, f.cols, count), cur = range.peek();
+    const next = pageRange(root.scrollLeft, f.cell + 2, f.cols, n.peek()), cur = range.peek();
     moreRight.set(false);
     if (!cur || cur.first !== next.first || cur.last !== next.last) {
       range.set(next);
-      // After paging, Tab enters a visible cell instead of scrolling back to
-      // the old column. Never move an already-focused cell during a pan.
       const at = focus.peek();
-      if (!root.contains(document.activeElement) && (at.c < next.first - 1 || at.c >= next.last)) {
-        focus.set({ r: at.r, c: next.first - 1 });
-      }
+      if (!root.contains(document.activeElement) && (at.c < next.first - 1 || at.c >= next.last)) focus.set({ r: at.r, c: next.first - 1 });
     }
   }
   onCleanup(() => scrollRaf && cancelAnimationFrame(scrollRaf));
-  const onscroll = () => {
-    header.scrollLeft = root.scrollLeft;
-    if (!scrollRaf) scrollRaf = requestAnimationFrame(() => ((scrollRaf = 0), measureScroll()));
-  };
+  const onscroll = () => { header.scrollLeft = root.scrollLeft; if (!scrollRaf) scrollRaf = requestAnimationFrame(() => ((scrollRaf = 0), measureScroll())); };
   const behavior = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
-  function scrollColumns(left: number) {
-    // Commit the page and its Tab stop together. An animated jump would
-    // temporarily move the stop onto columns that are passing through.
-    root.scrollTo({ left, behavior: 'instant' });
-    measureScroll();
-  }
+  const scrollColumns = (left: number) => { root.scrollTo({ left, behavior: 'instant' }); measureScroll(); };
   const page = (dir: 1 | -1) => {
     const f = fit.peek(), r = range.peek();
-    if (!f || !r || (dir < 0 ? r.first <= 1 : r.last >= n.peek())) return;
-    scrollColumns(Math.max(0, (r.first - 1 + dir * f.cols) * (f.cell + 2)));
+    if (f && r && !(dir < 0 ? r.first <= 1 : r.last >= n.peek())) scrollColumns(Math.max(0, (r.first - 1 + dir * f.cols) * (f.cell + 2)));
   };
-  const toEdge = (dir: 1 | -1) => {
-    focus.set({ r: focus.peek().r, c: dir > 0 ? n.peek() - 1 : 0 });
-    scrollColumns(dir > 0 ? root.scrollWidth : 0);
-  };
+  const toEdge = (dir: 1 | -1) => { focus.set({ r: focus.peek().r, c: dir > 0 ? n.peek() - 1 : 0 }); scrollColumns(dir > 0 ? root.scrollWidth : 0); };
   const activate = (at: At) => { focus.set(at); hovered.set(at); pinned.set(at); };
   props.expose?.({
     reveal(r: number, c: number, block: ScrollLogicalPosition = 'center') {
       const cell = root?.querySelector<HTMLElement>(`[data-r="${r}"][data-c="${c}"]`);
       if (!cell) return;
-      activate({ r, c });
-      cell.focus({ preventScroll: true });
-      cell.scrollIntoView({ block, inline: 'nearest', behavior: behavior() });
+      activate({ r, c }); cell.focus({ preventScroll: true }); cell.scrollIntoView({ block, inline: 'nearest', behavior: behavior() });
     },
   });
 
   effect(() => {
     if (!fixed.get()) return;
-    void n.get();
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(root);
+    void n.get(); measure();
+    const ro = new ResizeObserver(measure); ro.observe(root);
     return () => ro.disconnect();
   });
   effect(() => {
     if (!fixed.get()) return;
     void fit.get(); void n.get();
-    let live = true;
-    void tick().then(() => live && measureScroll());
+    let live = true; void tick().then(() => live && measureScroll());
     return () => (live = false);
   });
 
@@ -184,8 +152,6 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     const r = Number(cell.dataset.r), c = Number(cell.dataset.c);
     return Number.isInteger(r) && Number.isInteger(c) ? { r, c } : null;
   }
-  // Scrolling a cell under a stationary pointer fires pointerover. Only
-  // actual movement or a click may override the keyboard's pinned reading.
   let pointerX = NaN, pointerY = NaN;
   const rememberPointer = (e: PointerEvent) => { pointerX = e.clientX; pointerY = e.clientY; };
   const onpointermove = (e: PointerEvent) => {
@@ -207,10 +173,8 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
       if ((pinned.peek() === null && hovered.peek() === null) || !canDismissChartOnEscape(e)) return;
       return (e.preventDefault(), pinned.set(null), hovered.set(null));
     }
-    if (!mod && e.key === 'ArrowRight') c = Math.min(max, c + 1);
-    else if (!mod && e.key === 'ArrowLeft') c = Math.max(0, c - 1);
-    else if (!mod && e.key === 'ArrowDown') r = Math.min(max, r + 1);
-    else if (!mod && e.key === 'ArrowUp') r = Math.max(0, r - 1);
+    const delta = !mod ? ARROWS[e.key] : undefined;
+    if (delta) { r = Math.min(max, Math.max(0, r + delta[0])); c = Math.min(max, Math.max(0, c + delta[1])); }
     else if (e.key === 'Home') (c = 0, mod && (r = 0));
     else if (e.key === 'End') (c = max, mod && (r = max));
     else return;
@@ -218,11 +182,7 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     const at = { r, c };
     focus.set(at);
     const next = root.querySelector<HTMLElement>(`[data-r="${r}"][data-c="${c}"]`);
-    if (next) {
-      if (document.activeElement === next) activate(at);
-      else next.focus({ preventScroll: true });
-      next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }
+    if (next) { if (document.activeElement === next) activate(at); else next.focus({ preventScroll: true }); next.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
   }
 
   const dotColor = (i: number) => { const id = i < p.classes.length ? (p.classIds?.[i] ?? i) : -1; return id >= 0 ? classColor(id) : 'var(--text-tertiary)'; };
@@ -238,15 +198,11 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     root.scrollTo({ left: root.scrollLeft + at.left - box.left - (box.width - at.width) / 2, behavior: behavior() });
   }
 
-  const reading = computed(() => {
-    const at = activeHovered.get();
-    return at && cells.get()[at.r]?.[at.c];
-  });
+  const reading = computed(() => { const at = activeHovered.get(); return at && cells.get()[at.r]?.[at.c]; });
   const readout = () => (
     <p class="readout" class:faint={!activeHovered.get()} class:tracker={fixed.get()} id={`${uid}-readout`} bind:offsetHeight={readoutH}>
       {activeHovered.get() ? (
-        activeHovered.get()!.r === n.get() - 1 && activeHovered.get()!.c === n.get() - 1 ?
-          'Background to background · not applicable' :
+        activeHovered.get()!.r === n.get() - 1 && activeHovered.get()!.c === n.get() - 1 ? 'Background to background · not applicable' :
         <>
           {activeHovered.get()!.r === n.get() - 1 ? <>False detection of <b>{names.get()[activeHovered.get()!.c]}</b></> :
             activeHovered.get()!.c === n.get() - 1 ? <><b>{names.get()[activeHovered.get()!.r]}</b> missed</> :
@@ -263,16 +219,10 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     const on = () => { const h = activeHovered.get(); return !!h && (h.r === r || h.c === c); };
     return (
       <div
-        class="cell"
-        class:zero={!!cell()?.zero}
-        class:hl={on()}
+        class="cell" class:zero={!!cell()?.zero} class:hl={on()}
         class:pin={activePinned.get() !== null && activePinned.get()!.r === r && activePinned.get()!.c === c}
-        role="gridcell"
-        tabindex={focus.get().r === r && focus.get().c === c ? 0 : -1}
-        data-r={r}
-        data-c={c}
-        aria-label={cell()?.label}
-        style={{ '--s': cell()?.s }}
+        role="gridcell" tabindex={focus.get().r === r && focus.get().c === c ? 0 : -1}
+        data-r={r} data-c={c} aria-label={cell()?.label} style={{ '--s': cell()?.s }}
       >
         {(cell()?.v ?? 0) > 0 ? (
           <>
@@ -290,18 +240,10 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
         <div class="ov">
           <svg class="ov-map" width={geo.get().size} height={geo.get().size} viewBox={`0 0 ${geo.get().size} ${geo.get().size}`} aria-hidden="true" onclick={onmap}>
             <Index each={names.get()}>
-              {(_, r) => (
-                <Index each={names.get()}>
-                  {(_c, c) => (
-                    <rect class="ov-cell" class:zero={!p.matrix[r]?.[c]} x={c * (geo.get().cell + geo.get().gap)} y={r * (geo.get().cell + geo.get().gap)} width={geo.get().cell} height={geo.get().cell} rx="1" style={{ '--s': cells.get()[r]?.[c]?.s }} />
-                  )}
-                </Index>
-              )}
+              {(_, r) => <Index each={names.get()}>{(_c, c) => <rect class="ov-cell" class:zero={!p.matrix[r]?.[c]} x={c * (geo.get().cell + geo.get().gap)} y={r * (geo.get().cell + geo.get().gap)} width={geo.get().cell} height={geo.get().cell} rx="1" style={{ '--s': cells.get()[r]?.[c]?.s }} />}</Index>}
             </Index>
             <rect class="ov-band" x={band.get()!.x - 1.5} y="-1.5" width={band.get()!.w + 3} height={geo.get().size + 3} rx="2" />
-            {activePinned.get() ? (
-              <rect class="ov-pin" x={activePinned.get()!.c * (geo.get().cell + geo.get().gap) - 1} y={activePinned.get()!.r * (geo.get().cell + geo.get().gap) - 1} width={geo.get().cell + 2} height={geo.get().cell + 2} rx="2" />
-            ) : null}
+            {activePinned.get() ? <rect class="ov-pin" x={activePinned.get()!.c * (geo.get().cell + geo.get().gap) - 1} y={activePinned.get()!.r * (geo.get().cell + geo.get().gap) - 1} width={geo.get().cell + 2} height={geo.get().cell + 2} rx="2" /> : null}
           </svg>
           <div class="ov-side">
             <div class="range num" role="group" aria-label="Columns in view">
@@ -309,11 +251,7 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
               <span aria-live="polite"><span class="col-caption">Columns </span>{`${range.get()!.first}–${range.get()!.last} of ${n.get()}`}</span>
               <button type="button" class="pg" aria-label={`Next columns${range.get()!.last < n.get() ? ', up to background' : ''}`} aria-disabled={range.get()!.last >= n.get()} onclick={() => page(1)}><ChevronRight size={16} aria-hidden="true" /></button>
             </div>
-            <button
-              type="button" class="jump"
-              aria-label={range.get()!.last < n.get() ? 'Jump to the background column (misses)' : 'First columns'}
-              onclick={() => toEdge(range.get()!.last < n.get() ? 1 : -1)}
-            >
+            <button type="button" class="jump" aria-label={range.get()!.last < n.get() ? 'Jump to the background column (misses)' : 'First columns'} onclick={() => toEdge(range.get()!.last < n.get() ? 1 : -1)}>
               {range.get()!.last < n.get() ? <>Background<ChevronsRight size={14} aria-hidden="true" /></> : <><ChevronsLeft size={14} aria-hidden="true" />First columns</>}
             </button>
           </div>
@@ -321,30 +259,15 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
       ) : null}
       {fixed.get() ? readout() : null}
       <div
-        class="matrix"
-        class:fixed={fixed.get()}
-        class:paged={!!fit.get()}
+        class="matrix" class:fixed={fixed.get()} class:paged={!!fit.get()} role="grid" aria-label={p.label} aria-describedby={`${uid}-readout`}
         style={{ '--readout-h': `${readoutH.get()}px`, '--header-h': `${headerH.get()}px`, '--fit': fit.get() ? `${fit.get()!.cell}px` : undefined, '--n': n.get(), '--min-cell': p.minCell !== undefined ? `${p.minCell}px` : undefined, '--max-cell': `${p.maxCell}px` }}
-        role="grid"
-        aria-label={p.label}
-        aria-describedby={`${uid}-readout`}
       >
-        <div class="tracks headers" role="row" data-scrolls={fit.get() ? true : undefined}
-          ref={(el) => (header = el)} bind:offsetHeight={headerH}>
+        <div class="tracks headers" role="row" data-scrolls={fit.get() ? true : undefined} ref={(el) => (header = el)} bind:offsetHeight={headerH}>
           <div class="corner" role="columnheader"><span>Predicted →</span><span>True ↓ · row %</span></div>
           <Index each={names.get()}>{(name, c) => <div class="colhead" role="columnheader" title={name()}><span class="dot" style:background={dotColor(c)}></span><span class="lbl">{name()}</span></div>}</Index>
         </div>
-        <div class="tracks cm" data-scrolls={fit.get() ? true : undefined} class:more-r={moreRight.get()}
-          ref={(e) => (root = e)}
-          onkeydown={onkeydown}
-          onscroll={onscroll}
-          onpointerdown={rememberPointer}
-          onpointermove={onpointermove}
-          onpointerout={onpointerout}
-          onfocusin={onfocusin}
-          onfocusout={onfocusout}
-          onclick={onclick}
-        >
+        <div class="tracks cm" data-scrolls={fit.get() ? true : undefined} class:more-r={moreRight.get()} ref={(e) => (root = e)}
+          onkeydown={onkeydown} onscroll={onscroll} onpointerdown={rememberPointer} onpointermove={onpointermove} onpointerout={onpointerout} onfocusin={onfocusin} onfocusout={onfocusout} onclick={onclick}>
           <Index each={names.get()}>
             {(rname, r) => (
               <div class="row" role="row">
@@ -415,15 +338,10 @@ css`
   .pg[aria-disabled='true'] { cursor: default; color: var(--text-disabled); }
   .readout { margin-top: var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .ov { display: flex; align-items: center; gap: var(--space-2); container: matrix-nav / inline-size; margin-bottom: var(--space-3); }
-  .readout.tracker {
-    position: sticky; top: var(--size-topbar); z-index: 3; margin: 0; padding-block: var(--space-2);
-    background: var(--bg-panel); border-bottom: 1px solid var(--line-subtle); overflow-wrap: anywhere;
-  }
+  .readout.tracker { position: sticky; top: var(--size-topbar); z-index: 3; margin: 0; padding-block: var(--space-2); background: var(--bg-panel); border-bottom: 1px solid var(--line-subtle); overflow-wrap: anywhere; }
   .fixed .cell { scroll-margin-top: calc(var(--pick-height, 0px) + var(--readout-h) + var(--header-h) + 2px); }
   .matrix .cell:focus-visible { outline-offset: -3px; box-shadow: inset 0 0 0 4px var(--bg-panel); }
-  @media (max-width: 767px) {
-    .readout.tracker { top: calc(var(--size-topbar) + var(--pick-height, 0px)); min-height: calc(2 * var(--type-sm-line) + var(--space-4) + 1px); }
-  }
+  @media (max-width: 767px) { .readout.tracker { top: calc(var(--size-topbar) + var(--pick-height, 0px)); min-height: calc(2 * var(--type-sm-line) + var(--space-4) + 1px); } }
   .measure { display: inline-block; max-width: 100%; white-space: normal; color: var(--text-primary); }
   .breakdown { display: block; }
   .jump { position: relative; display: inline-flex; align-items: center; gap: var(--space-1); justify-self: start; min-height: 28px; margin-left: calc(var(--space-2) * -1); padding: 0 var(--space-2); border-radius: var(--radius-sm); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
@@ -432,14 +350,8 @@ css`
   @media (pointer: coarse) { .jump { min-height: 44px; } .jump::after { content: none; } }
   .ov-side { display: grid; grid-template-columns: 232px 120px; align-items: center; gap: 0 var(--space-2); min-width: 0; }
   .ov-side .jump { justify-self: stretch; justify-content: center; margin-left: 0; padding: 0 var(--space-1); }
-  @container matrix-nav (max-width: 424px) {
-    .ov-side { grid-template-columns: 1fr; flex: 1; }
-    .ov-side .jump { min-height: 44px; }
-    .ov-side .jump::after { content: none; }
-  }
-  @container matrix-nav (max-width: 292px) {
-    .col-caption { display: block; }
-  }
+  @container matrix-nav (max-width: 424px) { .ov-side { grid-template-columns: 1fr; flex: 1; } .ov-side .jump { min-height: 44px; } .ov-side .jump::after { content: none; } }
+  @container matrix-nav (max-width: 292px) { .col-caption { display: block; } }
   .ov-map { display: block; overflow: visible; cursor: pointer; touch-action: manipulation; }
   .ov-cell { fill: color-mix(in oklab, var(--text-primary) calc(var(--s) * 100%), var(--bg-panel)); }
   .ov-cell.zero { fill: var(--bg-panel); stroke: var(--line-subtle); stroke-width: 1; }

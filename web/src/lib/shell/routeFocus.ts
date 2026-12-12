@@ -27,15 +27,16 @@ export function focusRoute(main: HTMLElement): HTMLElement {
 /** Focuses the route and tracks DOM swaps while loading until the user moves focus, `ms` elapses, or cleanup runs. */
 export function holdRouteFocus(main: HTMLElement, ms = 15000): () => void {
   let target = focusRoute(main);
-  const lost = () => {
+  const observer = new MutationObserver(() => {
     const a = document.activeElement;
-    return (a === null || a === document.body || a === main) && (!target.isConnected || (target === main && routeFocusTarget(main) !== main));
-  };
-  const observer = new MutationObserver(() => { if (lost()) focusTarget((target = routeFocusTarget(main))); });
+    if ((a === null || a === document.body || a === main) && (!target.isConnected || (target === main && routeFocusTarget(main) !== main))) {
+      focusTarget((target = routeFocusTarget(main)));
+    }
+  });
   observer.observe(main, { childList: true, subtree: true });
   const onFocus = (e: FocusEvent) => { if (e.target !== target && e.target !== main) stop(); };
   document.addEventListener('focusin', onFocus);
-  const timer = setTimeout(() => stop(), ms);
+  const timer = setTimeout(stop, ms);
   function stop() { observer.disconnect(); document.removeEventListener('focusin', onFocus); clearTimeout(timer); }
   return stop;
 }

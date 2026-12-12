@@ -4,61 +4,26 @@ import { downsample, ticks as niceTicks, type Pt } from './downsample';
 import { capTicks, logTicks, MAX_TICKS, stepDecimals } from './domain';
 import { KEY_W, LABEL_GAP, labelWidth, leaderOf, type memoPlaceEndLabels } from './endLabels';
 
-/** Plot margins (px) around the data area for ticks, captions, and the end-label gutter. */
-export interface Margin { top: number; right: number; bottom: number; left: number; }
+interface Margin { top: number; right: number; bottom: number; left: number }
 /** Scale mapping data values to SVG pixel coordinates. */
 export type Scale = (v: number) => number;
-export type EndKind = 'live' | 'stopped' | 'failed' | undefined;
+type EndKind = 'live' | 'stopped' | 'failed' | undefined;
+type Pattern = 'dash' | 'dot' | 'dashdot';
 
 export interface Series {
-  id: string;
-  label: string;
-  color: string;
-  points: Pt[];
-  dashed?: boolean;
-  pattern?: 'dash' | 'dot' | 'dashdot';
-  area?: boolean;
-  thin?: boolean;
-  ghost?: boolean;
-  context?: boolean;
-  emphasis?: boolean;
-  front?: boolean;
-  endLabel?: string | false;
-  end?: 'live' | 'stopped' | 'failed';
-  lower?: Pt[];
-  rev?: number;
-  bounds?: { lo: number; hi: number };
+  id: string; label: string; color: string; points: Pt[];
+  dashed?: boolean; pattern?: Pattern; area?: boolean; thin?: boolean; ghost?: boolean;
+  context?: boolean; emphasis?: boolean; front?: boolean; endLabel?: string | false;
+  end?: 'live' | 'stopped' | 'failed'; lower?: Pt[]; rev?: number; bounds?: { lo: number; hi: number };
 }
-/** Best-epoch ring marker with optional one-shot pulse and completion-focus animations. */
-export interface Marker { x: number; y: number; label: string; quiet?: boolean; pulse?: number; focus?: number; }
-/** Phase-change or event annotation on the x axis. */
-export interface XMark { x: number; label: string; }
-/** Shaded untrained future region on a live run's planned x axis. */
-export interface Future { x: number; label?: string; }
-export interface EndAt { id: string; end: EndKind; x: number; y: number; r: number; }
-export interface Layered {
-  points: readonly { x: number }[];
-  ghost?: boolean;
-  context?: boolean;
-  emphasis?: boolean;
-  front?: boolean;
-  dashed?: boolean;
-  pattern?: 'dash' | 'dot' | 'dashdot';
-  end?: 'live' | 'stopped' | 'failed';
-}
+export interface Marker { x: number; y: number; label: string; quiet?: boolean; pulse?: number; focus?: number }
+export interface XMark { x: number; label: string }
+export interface Future { x: number; label?: string }
+interface EndAt { id: string; end: EndKind; x: number; y: number; r: number }
+interface Layered { points: readonly { x: number }[]; ghost?: boolean; context?: boolean; emphasis?: boolean; front?: boolean; dashed?: boolean; pattern?: Pattern; end?: 'live' | 'stopped' | 'failed' }
 
-/** Horizontal leader offset (px) when gutter labels fan out. */
-export const LEAD = 14;
-/** Maximum gutter width (px) reserved for direct end labels. */
-export const GUTTER_MAX = 196;
-/** Clear edge-to-edge space (px) below which a best ring merges around its line's end mark. */
-export const MERGE_PX = 2;
-/** Outer radius of the best-epoch ring (px). */
-export const BEST_R = 5.25;
-/** Extra radius (px) of a live run's filled lime dot over the 3 px end dot. */
-export const LIVE_GROW = 1;
-/** Live run end-dot ink. */
-export const LIVE_INK = 'var(--accent-line)';
+const LEAD = 14, GUTTER_MAX = 196;
+export const MERGE_PX = 2, BEST_R = 5.25, LIVE_GROW = 1, LIVE_INK = 'var(--accent-line)';
 
 const SERIES_TOKEN = /^var\(--chart-(?:fill-)?([1-6])\)$/;
 const SERIES_HUE = /^var\(--chart-(?:(?:fill-|text-)?[1-6]|context)\)$/;
@@ -86,10 +51,7 @@ export function paintOrder<T>(items: readonly T[], of: (t: T) => Layered): T[] {
 export function mergedEnds(markers: readonly { x: number; y: number }[], ends: readonly EndAt[], within = MERGE_PX): (string | null)[] {
   return markers.map((m) => {
     let best: string | null = null, d = within;
-    for (const e of ends) {
-      const k = Math.hypot(e.x - m.x, e.y - m.y) - BEST_R - e.r;
-      if (k < d) (d = k, best = e.id);
-    }
+    for (const e of ends) { const k = Math.hypot(e.x - m.x, e.y - m.y) - BEST_R - e.r; if (k < d) (d = k, best = e.id); }
     return best;
   });
 }
@@ -98,28 +60,23 @@ export function mergedEnds(markers: readonly { x: number; y: number }[], ends: r
 export const endMarkInk = (end: EndKind, line: string): string =>
   end === 'live' ? LIVE_INK : end === 'failed' && !SERIES_HUE.test(line.trim()) ? 'var(--danger-text)' : line;
 
-/** Direct end label text for a series, or null when suppressed. */
-export const endText = (s: Series) => (s.ghost || s.context || s.endLabel === false ? null : (s.endLabel ?? s.label));
-/** Formatted end label (name truncated to 18 chars plus full status suffix). */
-export const endShown = (s: Series) => {
+const endText = (s: Series) => (s.ghost || s.context || s.endLabel === false ? null : (s.endLabel ?? s.label));
+const endShown = (s: Series) => {
   const t = endText(s);
   if (t === null) return null;
   const name = t.length > 18 ? `${t.slice(0, 17)}…` : t;
   return s.end ? `${name} · ${s.end}` : name;
 };
 
-export const patternOf = (s: Series) => s.pattern ?? (s.dashed ? 'dash' : null);
+export const patternOf = (s: { pattern?: Pattern; dashed?: boolean }) => s.pattern ?? (s.dashed ? 'dash' : null);
 /** Series ink: patterned series use their 4.5:1 text token so dashes/dots stay legible in light themes. */
-export const inkOf = (s: Series) => (patternOf(s) ? seriesText(s.color) : s.color);
+export const inkOf = (s: { color: string; pattern?: Pattern; dashed?: boolean }) => (patternOf(s) ? seriesText(s.color) : s.color);
 /** SVG `stroke-dasharray` for a series, optionally scaled by `k` when highlighted. */
-export const dashOf = (s: Series, k = 1): string | undefined => {
+export const dashOf = (s: { pattern?: Pattern; dashed?: boolean }, k = 1): string | undefined => {
   const p = patternOf(s);
-  return p ? PATTERNS[p].map((v) => +(v * k).toFixed(3)).join(' ') : undefined;
+  return p ? (k === 1 ? PATTERNS[p].join(' ') : PATTERNS[p].map((v) => +(v * k).toFixed(3)).join(' ')) : undefined;
 };
-export const swatchDash = (s: Series) => {
-  const p = patternOf(s);
-  return p ? SWATCH[p].join(' ') : undefined;
-};
+export const swatchDash = (s: Series) => { const p = patternOf(s); return p ? SWATCH[p].join(' ') : undefined; };
 
 /** Last finite y value in `s`, or null. */
 export const latest = (s: Series) => {
@@ -157,8 +114,7 @@ export function pathsOf(visible: Series[], curve: 'linear' | 'monotone', width: 
   const ar = d3area<Pt>().defined(ok).x((p) => x(p.x)).y0(height - margin.bottom).y1((p) => y(p.y)).curve(c);
   return visible.map((s) => {
     if (s.lower) {
-      const lo = s.lower;
-      const zipped = s.points.map((p, i) => ({ x: p.x, y: p.y, y0: lo[i]?.y ?? p.y }));
+      const lo = s.lower, zipped = s.points.map((p, i) => ({ x: p.x, y: p.y, y0: lo[i]?.y ?? p.y }));
       const band = d3area<{ x: number; y: number; y0: number }>()
         .defined((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.y0) && (!yLog || (p.y > 0 && p.y0 > 0)))
         .x((p) => x(p.x)).y0((p) => y(p.y0)).y1((p) => y(p.y)).curve(c);
@@ -169,8 +125,7 @@ export function pathsOf(visible: Series[], curve: 'linear' | 'monotone', width: 
   });
 }
 
-/** Value equality for point arrays (`Object.is` per coordinate). */
-export function samePoints(a: readonly Pt[] | undefined, b: readonly Pt[] | undefined): boolean {
+function samePoints(a: readonly Pt[] | undefined, b: readonly Pt[] | undefined): boolean {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (!Object.is(a[i]!.x, b[i]!.x) || !Object.is(a[i]!.y, b[i]!.y)) return false;
@@ -285,9 +240,7 @@ export function xTicksOf(width: number, xTicks: number, xExtent: [number, number
     for (let v = Math.ceil(lo); v <= Math.floor(hi); v++) out.push(v);
     if (out.length >= 2) return out;
   }
-  if (xDomain) {
-    for (let c = want; c >= 2; c--) { const t = niceTicks(lo, hi, c); if (t[t.length - 1] === hi) return t; }
-  }
+  if (xDomain) for (let c = want; c >= 2; c--) { const t = niceTicks(lo, hi, c); if (t[t.length - 1] === hi) return t; }
   return niceTicks(lo, hi, want);
 }
 
@@ -296,19 +249,23 @@ const bandClearOfMark = (x0: number, w: number, mark: { tx: number; anchor: stri
   const mw = labelWidth(mark.label), m0 = mark.anchor === 'end' ? mark.tx - mw : mark.tx;
   return x0 + w + 6 <= m0 || m0 + mw + 6 <= x0;
 };
+const anchorX = (px: number, w: number, end: number) => {
+  const before = px + 4 + w > end;
+  return { tx: before ? px - 4 : px + 4, anchor: (before ? 'end' : 'start') as 'start' | 'end', before };
+};
 
 /** X phase mark geometry (e.g. "mosaic off") when strictly inside `xExtent`. */
 export function markOf(xMark: XMark | undefined, xExtent: [number, number], x: Scale, width: number, margin: Margin) {
   if (!xMark || !(xMark.x > xExtent[0] && xMark.x < xExtent[1])) return null;
-  const px = x(xMark.x), end = width - margin.right, before = px + 4 + labelWidth(xMark.label) > end;
-  return { px, end, label: xMark.label, tx: before ? px - 4 : px + 4, anchor: before ? 'end' : 'start' };
+  const px = x(xMark.x), end = width - margin.right, { tx, anchor } = anchorX(px, labelWidth(xMark.label), end);
+  return { px, end, label: xMark.label, tx, anchor };
 }
 
 /** X event annotation geometry (e.g. failed epoch), dropping inside the plot top if it would collide with `mark`. */
 export function eventOf(xEvent: XMark | undefined, mark: { tx: number; anchor: string; label: string } | null, xExtent: [number, number], x: Scale, width: number, margin: Margin) {
   if (!xEvent || !(xEvent.x > xExtent[0] && xEvent.x <= xExtent[1])) return null;
-  const px = x(xEvent.x), w = labelWidth(xEvent.label), before = px + 4 + w > width - margin.right, tx = before ? px - 4 : px + 4;
-  return { px, label: xEvent.label, tx, anchor: before ? 'end' : 'start', ty: bandClearOfMark(before ? tx - w : tx, w, mark) ? margin.top - 8 : margin.top + 14 };
+  const px = x(xEvent.x), w = labelWidth(xEvent.label), { tx, anchor, before } = anchorX(px, w, width - margin.right);
+  return { px, label: xEvent.label, tx, anchor, ty: bandClearOfMark(before ? tx - w : tx, w, mark) ? margin.top - 8 : margin.top + 14 };
 }
 
 /** Untrained future region geometry and ETA label position. */

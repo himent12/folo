@@ -14,13 +14,7 @@ export default function OfflineNotice() {
   const demoReload = computed(() => demoErr.get() || demoSlow.get());
   const visible = computed(() => hub.offline || demoReload.get() || retrying.get());
   const refused = computed(() => hub.refused ?? (retrying.get() ? lastRefused.get() : null));
-
-  const compact = computed(() => {
-    const reason = refused.get();
-    if (reason === NOT_FOLO) return 'Wrong URL';
-    if (reason === SIGN_IN) return 'Sign-in';
-    return reason ? 'Blocked' : 'Offline';
-  });
+  const compact = computed(() => { const r = refused.get(); return r === NOT_FOLO ? 'Wrong URL' : r === SIGN_IN ? 'Sign-in' : r ? 'Blocked' : 'Offline'; });
 
   let slotEl: HTMLDivElement | undefined, retryBtn: HTMLButtonElement | undefined, reloadBtn: HTMLButtonElement | undefined;
   let reloadFocused = false, alive = true;
@@ -56,15 +50,13 @@ export default function OfflineNotice() {
       <div class="notice" class:idle={!visible.get()} class:bad={demoErr.get()} class:refusal={!!refused.get() && !demoReload.get()}>
         <span class="msg" role="status">
           {visible.get() ? (
-            demoErr.get()
-              ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data failed to load.</span><span class="short">Demo failed</span></>
-              : demoSlow.get()
-                ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data is taking a while to load.</span><span class="short">Loading demo…</span></>
-                : <><WifiOff size={14} strokeWidth={2} aria-hidden="true" /><span class="long">{refused.get() ? `${refused.get()} Retrying…` : "Can't reach folo serve. Retrying…"}</span>
-                    {refused.get() && !onSettings.get()
-                      ? <a class="short" href={href('/settings?section=connection')} aria-label={`${compact.get()} · Connection settings`}>{compact.get()}</a>
-                      : <span class="short">{compact.get()}</span>}
-                  </>
+            demoErr.get() ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data failed to load.</span><span class="short">Demo failed</span></>
+            : demoSlow.get() ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data is taking a while to load.</span><span class="short">Loading demo…</span></>
+            : <><WifiOff size={14} strokeWidth={2} aria-hidden="true" /><span class="long">{refused.get() ? `${refused.get()} Retrying…` : "Can't reach folo serve. Retrying…"}</span>
+                {refused.get() && !onSettings.get()
+                  ? <a class="short" href={href('/settings?section=connection')} aria-label={`${compact.get()} · Connection settings`}>{compact.get()}</a>
+                  : <span class="short">{compact.get()}</span>}
+              </>
           ) : null}
         </span>
         {visible.get() ? (
@@ -107,8 +99,6 @@ css`
     .action { height: var(--control-sm); padding: 0 var(--space-2); }
     .action::after { content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); min-width: 44px; min-height: 44px; width: 100%; height: 100%; }
   }
-  /* Leave the title and recovery action visible together on small phones.
-     Keep the spoken status, including during a failed or slow demo load. */
   @container toolbar (max-width: 376px) {
     .notice:not(.refusal) .msg .short { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
     .notice:not(.refusal) .actions { padding-left: var(--space-1); }

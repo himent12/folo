@@ -19,7 +19,7 @@ import { page } from './crumbs';
 import OfflineNotice from './OfflineNotice';
 import { showShortcuts } from './shortcuts';
 
-export interface LogoProps { size?: number; wordmark?: boolean; product?: string }
+interface LogoProps { size?: number; wordmark?: boolean; product?: string }
 
 /** Renders the FOLO wordmark lockup (`wordmark: true`) or standalone square mark (`wordmark: false`). */
 export function Logo(props: LogoProps) {
@@ -84,8 +84,7 @@ export default function Topbar(props: { onsearch: () => void }) {
           <span class="search-keys" aria-hidden="true"><Kbd keys="Mod+K" subtle /></span>
         </button>
         <button class="shortcuts" type="button" aria-label="Keyboard shortcuts" onclick={showShortcuts} use:tooltip={{ text: 'Keyboard shortcuts', keys: keyPrefs.singleKeys ? '?' : undefined, side: 'bottom' }}>
-          <Keyboard size={16} strokeWidth={1.75} aria-hidden="true" />
-          <span>Shortcuts</span>
+          <Keyboard size={16} strokeWidth={1.75} aria-hidden="true" /><span>Shortcuts</span>
         </button>
         <span class="theme-wrap" use:tooltip={{ text: themeTip.get(), side: 'bottom' }}>
           <Button variant="ghost" icon={themeIcon.get()} aria-label={themeAria.get()} onclick={() => prefs.cycleTheme()} />
@@ -143,7 +142,6 @@ css`
     .crumbs li { display: none; }
     .crumbs li.last { display: flex; font-size: var(--type-lg-size); line-height: 20px; font-weight: var(--weight-semibold); letter-spacing: -0.005em; }
   }
-  /* On narrow phones Appearance stays available in Settings. Reserve room for the destination. */
   @container toolbar (max-width: 332px) { .theme-wrap { display: none; } }
   @container toolbar (max-width: 376px) { :global(.slot:has(.notice:not(.idle))) ~ .actions .theme-wrap { display: none; } }
 `;

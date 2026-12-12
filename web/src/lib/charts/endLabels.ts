@@ -1,26 +1,11 @@
 // Direct end-label placement (near ends, gutter column, bounded obstacle search) and shared canvas text width measurement.
 
-export interface EndPoint { id: string; label: string; x: number; y: number; curve?: number; w?: number; }
-export interface Placed { id: string; label: string; x: number; y: number; ax: number; ay: number; w: number; detached?: boolean; more?: string[]; }
-export interface PlaceOptions { gap?: number; lead?: number; clear?: number; }
+export interface EndPoint { id: string; label: string; x: number; y: number; curve?: number; w?: number }
+export interface Placed { id: string; label: string; x: number; y: number; ax: number; ay: number; w: number; detached?: boolean; more?: string[] }
+export interface PlaceOptions { gap?: number; lead?: number; clear?: number }
 
-/** Minimum clear space between two in-plot end labels (px). */
-export const LABEL_GAP = 12;
-/** Label box height (px) for 12 px label text. */
-export const LABEL_H = 16;
-/** Minimum plot width (px) that renders direct end labels. */
-export const END_LABELS_MIN = 560;
-/** Minimum clear space between a label box and another series' curve (px). */
-export const CLEAR = 6;
-/** Vertical slot pitch in the gutter column (px). */
-export const GUTTER_SLOT = 16;
-/** Swatch prefix width (px) for keyed (`detached`) gutter labels. */
-export const KEY_W = 18;
-/** Id of the folded "+N more" entry when a gutter column exceeds plot height. */
-export const MORE_ID = '…more';
-/** Maximum reach (px) for near-end placement before falling back to `lastResort`. */
-export const MAX_REACH = 64;
-
+export const LABEL_GAP = 12, LABEL_H = 16, END_LABELS_MIN = 560, CLEAR = 6;
+export const GUTTER_SLOT = 16, KEY_W = 18, MORE_ID = '…more', MAX_REACH = 64;
 const [H, BESIDE, COL, CELL, NEAR, SPOTS, TRIES] = [LABEL_H, 8, 16, 2, 96, 6000, 400];
 
 /** Number of gutter-column label slots that fit inside `px` vertical pixels. */
@@ -40,12 +25,12 @@ export function leaderOf(p: Placed, r = 5): { x1: number; y1: number; x2: number
 /** Whether a placed label needs a leader line to its end marker. */
 export const needsLeader = (p: Placed) => leaderOf(p) !== null;
 
-interface Box { x0: number; y0: number; x1: number; y1: number; }
+interface Box { x0: number; y0: number; x1: number; y1: number }
 type Pt = { x: number; y: number };
+const makeBox = (x0: number, cy: number, w: number): Box => ({ x0, y0: cy - H / 2, x1: x0 + w, y1: cy + H / 2 });
 const expand = (b: Box, m: number): Box => ({ x0: b.x0 - m, y0: b.y0 - m, x1: b.x1 + m, y1: b.y1 + m });
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 
-/** Liang–Barsky segment-box intersection test. */
 function segmentHits(a: Pt, b: Pt, r: Box): boolean {
   const dx = b.x - a.x, dy = b.y - a.y;
   let t0 = 0, t1 = 1;
@@ -67,7 +52,6 @@ function segmentsCross(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
   return o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b);
 }
 
-/** X-bucketed segment index with lazy summed-area table for fast O(1) rejection in `lastResort`. */
 class Obstacles {
   private readonly n: number;
   private readonly segs: (number[] | undefined)[][];
@@ -88,8 +72,7 @@ class Obstacles {
         for (let j = this.col(ax); j <= this.col(bx); j++) {
           (segs[j] ??= []).push(i);
           const edge = j === 0 || j === this.n - 1;
-          const y0 = edge ? NaN : yAt(Math.max(ax, this.x0 + j * COL));
-          const y1 = edge ? NaN : yAt(Math.min(bx, this.x0 + (j + 1) * COL));
+          const y0 = edge ? NaN : yAt(Math.max(ax, this.x0 + j * COL)), y1 = edge ? NaN : yAt(Math.min(bx, this.x0 + (j + 1) * COL));
           const nan = Number.isNaN(y0 + y1);
           lo[j] = Math.min(lo[j]!, (nan ? Math.min(a.y, b.y) : Math.min(y0, y1)) - 1e-6);
           hi[j] = Math.max(hi[j]!, (nan ? Math.max(a.y, b.y) : Math.max(y0, y1)) + 1e-6);
@@ -143,12 +126,7 @@ class Obstacles {
 
 /** Places direct end labels in priority rounds (near ends, gutter column, or bounded obstacle search). */
 export function placeEndLabels(
-  ends: readonly EndPoint[],
-  curves: readonly (readonly Pt[])[],
-  bounds: Box,
-  pad = 2,
-  gutter?: number,
-  opts: PlaceOptions = {},
+  ends: readonly EndPoint[], curves: readonly (readonly Pt[])[], bounds: Box, pad = 2, gutter?: number, opts: PlaceOptions = {},
 ): Placed[] {
   const gap = Math.max(opts.gap ?? LABEL_GAP, LABEL_GAP), clear = Math.max(opts.clear ?? CLEAR, pad);
   const taken: Box[] = [], spots = new Map<number, Box>(), placed = new Map<number, Placed>();
@@ -168,17 +146,14 @@ export function placeEndLabels(
     if (lead && gutter !== undefined && b.x0 < gutter) return false;
     for (let k = 0; k < curves.length; k++) {
       if (k === own && overOwn) continue;
-      const m = k === own || (gutter !== undefined && b.x0 >= gutter) ? pad : clear;
-      if (obstacles.hitsBox(k, expand(b, m))) return false;
+      if (obstacles.hitsBox(k, expand(b, k === own || (gutter !== undefined && b.x0 >= gutter) ? pad : clear))) return false;
       if (lead && k !== own && obstacles.crosses(k, { x: lead.x1, y: lead.y1 }, { x: lead.x2, y: lead.y2 })) return false;
     }
     return true;
   };
   const ring = (e: EndPoint, w: number, level: number): Box[] => {
-    const d = level * (H + 2);
-    const out: Box[] = level ? [] : [{ x0: e.x + 6, y0: e.y - H / 2, x1: e.x + 6 + w, y1: e.y + H / 2 }];
-    for (const x0 of [e.x + 4, e.x - 4 - w, e.x - w / 2])
-      out.push({ x0, y0: e.y - 6 - H - d, x1: x0 + w, y1: e.y - 6 - d }, { x0, y0: e.y + 6 + d, x1: x0 + w, y1: e.y + 6 + H + d });
+    const d = level * (H + 2), out: Box[] = level ? [] : [makeBox(e.x + 6, e.y, w)];
+    for (const x0 of [e.x + 4, e.x - 4 - w, e.x - w / 2]) out.push(makeBox(x0, e.y - 6 - H / 2 - d, w), makeBox(x0, e.y + 6 + H / 2 + d, w));
     return out;
   };
   const toColumn = (e: EndPoint) => gutter !== undefined && e.x >= gutter - 1;
@@ -205,10 +180,7 @@ export function placeEndLabels(
     const x0 = Math.max(bounds.x0, Math.min(bounds.x1 - w, e.x + 6));
     if (x0 - e.x > MAX_REACH) return undefined;
     for (let d = 0; d <= Math.min(MAX_REACH, bounds.y1 - bounds.y0); d += 2)
-      for (const y of d ? [e.y - d, e.y + d] : [e.y]) {
-        const b = { x0, y0: y - H / 2, x1: x0 + w, y1: y + H / 2 };
-        if (fits(b, e)) return b;
-      }
+      for (const y of d ? [e.y - d, e.y + d] : [e.y]) { const b = makeBox(x0, y, w); if (fits(b, e)) return b; }
     return undefined;
   });
   run(lastResort);
@@ -248,8 +220,7 @@ export function placeEndLabels(
       for (let i = 0; i < n; i++) order[starts[dist[i]!]!++] = at[i]!;
       for (const k of order) {
         if (left-- <= 0) return best?.b;
-        const x0 = bounds.x0 + (k % cols) * step, cy = bounds.y0 + H / 2 + Math.floor(k / cols) * step;
-        const b = { x0, y0: cy - H / 2, x1: x0 + w, y1: cy + H / 2 };
+        const x0 = bounds.x0 + (k % cols) * step, cy = bounds.y0 + H / 2 + Math.floor(k / cols) * step, b = makeBox(x0, cy, w);
         if (!clearOf(b, e)) continue;
         const lead = leaderOf({ id: e.id, label: e.label, x: b.x0, y: cy, ax: e.x, ay: e.y, w });
         let crossed = 0;
@@ -272,10 +243,8 @@ export function placeEndLabels(
     const width = (i: number) => (i < 0 ? labelWidth(`+${members.size} more`) : (ends[i]!.w ?? labelWidth(ends[i]!.label)) + (edge(i) ? 0 : KEY_W));
     for (;;) {
       const byPriority = [...members].sort((a, b) => a - b);
-      const kept = byPriority.length > cap ? byPriority.slice(0, Math.max(0, cap - 1)) : byPriority;
-      const folded = byPriority.slice(kept.length);
-      const yOf = (i: number) => (i < 0 ? hi : ends[i]!.y);
-      const order = [...kept].sort((a, b) => yOf(a) - yOf(b) || a - b);
+      const kept = byPriority.length > cap ? byPriority.slice(0, Math.max(0, cap - 1)) : byPriority, folded = byPriority.slice(kept.length);
+      const yOf = (i: number) => (i < 0 ? hi : ends[i]!.y), order = [...kept].sort((a, b) => yOf(a) - yOf(b) || a - b);
       if (folded.length && cap > 0) order.push(-1);
       type Group = { items: number[]; sum: number };
       const top = (g: Group) => Math.max(lo, Math.min(Math.max(g.sum / g.items.length - ((g.items.length - 1) * GUTTER_SLOT) / 2, lo), hi - (g.items.length - 1) * GUTTER_SLOT));
@@ -290,11 +259,9 @@ export function placeEndLabels(
       }
       const ys = new Map<number, number>();
       for (const g of groups) g.items.forEach((i, k) => ys.set(i, top(g) + k * GUTTER_SLOT));
-      const near = (i: number) => leaderOf({ id: '', label: '', x: x + 6, y: ys.get(i)!, ax: ends[i]!.x, ay: ends[i]!.y, w: width(i) }) === null;
-      const lead = [...ys.keys()].some((i) => edge(i) && !near(i));
+      const lead = [...ys.keys()].some((i) => edge(i) && leaderOf({ id: '', label: '', x: x + 6, y: ys.get(i)!, ax: ends[i]!.x, ay: ends[i]!.y, w: width(i) }) !== null);
       const x0 = Math.max(x, Math.min(x + (lead ? (opts.lead ?? 6) : 6), bounds.x1 - Math.max(...[...ys.keys()].map(width))));
-      const boxes = new Map<number, Box>();
-      for (const [i, y] of ys) boxes.set(i, { x0, y0: y - H / 2, x1: x0 + width(i), y1: y + H / 2 });
+      const boxes = new Map<number, Box>([...ys].map(([i, y]) => [i, makeBox(x0, y, width(i))]));
       const clash = [...placed.keys()].filter((i) => [...boxes.values()].some((c) => overlaps(expand(spots.get(i)!, gap), c)));
       if (clash.length) {
         for (const i of clash) (taken.splice(taken.indexOf(spots.get(i)!), 1), spots.delete(i), placed.delete(i), members.add(i));
@@ -324,33 +291,25 @@ export function memoPlaceEndLabels(): typeof placeEndLabels {
   return (...args) => (last && same(last.args, args) ? last.out : (last = { args, out: placeEndLabels(...args) }).out);
 }
 
-// Shared canvas text-width measurement with bounded per-font caching.
 const MAX_CACHE = 512;
-let sharedCtx: CanvasRenderingContext2D | null | undefined;
-let cachedTheme: string | undefined;
-let fontsBound = false;
-const fontByWeight: Partial<Record<'semibold' | 'regular', string>> = {};
-const widthsByFont = new Map<string, Map<string, number>>();
+let sharedCtx: CanvasRenderingContext2D | null | undefined, cachedTheme: string | undefined, fontsBound = false;
+const fontByWeight: Partial<Record<'semibold' | 'regular', string>> = {}, widthsByFont = new Map<string, Map<string, number>>();
 const clearWidths = () => widthsByFont.clear();
 
 function getCtx(): CanvasRenderingContext2D | null {
-  if (sharedCtx === undefined) {
-    try { sharedCtx = document.createElement('canvas').getContext('2d'); } catch { sharedCtx = null; }
-  }
+  if (sharedCtx === undefined) try { sharedCtx = document.createElement('canvas').getContext('2d'); } catch { sharedCtx = null; }
   return sharedCtx;
 }
 
 function resolveFont(weight: 'semibold' | 'regular'): string {
-  const root = document.documentElement;
-  const theme = `${root.dataset.theme ?? ''}|${root.dataset.themeId ?? ''}|${root.style.cssText}`;
+  const root = document.documentElement, theme = `${root.dataset.theme ?? ''}|${root.dataset.themeId ?? ''}|${root.style.cssText}`;
   if (theme !== cachedTheme) (cachedTheme = theme, (fontByWeight.semibold = fontByWeight.regular = undefined));
-  let font = fontByWeight[weight];
-  if (!font) {
+  if (!fontByWeight[weight]) {
     const cs = getComputedStyle(root);
     const wt = weight === 'regular' ? cs.getPropertyValue('--weight-regular').trim() || 400 : cs.getPropertyValue('--weight-semibold').trim() || 600;
-    font = fontByWeight[weight] = `${wt} ${cs.getPropertyValue('--type-sm-size').trim()} ${cs.getPropertyValue('--font-sans')}`;
+    fontByWeight[weight] = `${wt} ${cs.getPropertyValue('--type-sm-size').trim()} ${cs.getPropertyValue('--font-sans')}`;
   }
-  return font;
+  return fontByWeight[weight]!;
 }
 
 /** Resets shared canvas, font, and width caches (tests). */

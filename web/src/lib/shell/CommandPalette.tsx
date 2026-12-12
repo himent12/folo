@@ -35,15 +35,11 @@ function createPaletteData(opts: { open: () => boolean; isDialogOpen: () => bool
   const runs = signal<Run[]>([]), datasets = signal<Dataset[]>([]), models = signal<Model[]>([]), benches = signal<Bench[]>([]);
   const benchesOk = signal(false), labelJobs = signal<LabelJob[]>([]), loops = signal<BenchLoop[]>([]), cloud = signal(false);
   const pending = signal<Set<string>>(new Set()), failed = signal<Set<string>>(new Set()), benchesSeq = signal(-1);
-  const loadingEntities = computed(() => pending.get().size > 0);
-  const failedEntityList = computed(() => [...failed.get()]);
+  const loadingEntities = computed(() => pending.get().size > 0), failedEntityList = computed(() => [...failed.get()]);
   let listed: number | null = null, openSeq = 0, activeEpoch = -1, activeApi: typeof hub.api | null = null;
   let fetchCtrl: AbortController | null = null, loopsCtrl: AbortController | null = null, loopsFetchedSeq = -1;
 
-  const cancelFetches = () => {
-    openSeq++; fetchCtrl?.abort(); loopsCtrl?.abort();
-    fetchCtrl = loopsCtrl = null; loopsFetchedSeq = -1; benchesSeq.set(-1);
-  };
+  const cancelFetches = () => { openSeq++; fetchCtrl?.abort(); loopsCtrl?.abort(); fetchCtrl = loopsCtrl = null; loopsFetchedSeq = -1; benchesSeq.set(-1); };
   onCleanup(cancelFetches);
   const markPending = (key: string) => (editSet(pending, key, true), editSet(failed, key, false));
   const settlePending = (key: string, bad: boolean) => (editSet(pending, key, false), bad && editSet(failed, key, true));
@@ -51,8 +47,7 @@ function createPaletteData(opts: { open: () => boolean; isDialogOpen: () => bool
   function startFetch(epoch: number) {
     cancelFetches();
     const seq = ++openSeq, ctrl = (fetchCtrl = new AbortController()), api = (activeApi = hub.api);
-    activeEpoch = epoch;
-    pending.set(new Set()); failed.set(new Set());
+    activeEpoch = epoch; pending.set(new Set()); failed.set(new Set());
     if (epoch !== listed) {
       listed = epoch;
       runs.set([]); datasets.set([]); models.set([]); benches.set([]); benchesOk.set(false); labelJobs.set([]); loops.set([]); cloud.set(false);
@@ -69,7 +64,7 @@ function createPaletteData(opts: { open: () => boolean; isDialogOpen: () => bool
     load('models', () => api.models(ctrl.signal), (m) => models.set(m));
     load('benchmarks', () => api.benches(ctrl.signal),
       (b) => { benches.set(b); benchesOk.set(true); if (!b.length) loops.set([]); benchesSeq.set(seq); },
-      (err) => { benches.set([]); benchesOk.set(false); loops.set([]); return !isUnsupported(err); },
+      (err) => (benches.set([]), benchesOk.set(false), loops.set([]), !isUnsupported(err)),
     );
     if (untrack(() => hub.lacks(LABEL_FEATURE))) labelJobs.set([]);
     else load('labeling jobs', () => api.labelJobs(ctrl.signal), (j) => labelJobs.set(j), (err) => (labelJobs.set([]), !isUnsupported(err)));
@@ -80,8 +75,7 @@ function createPaletteData(opts: { open: () => boolean; isDialogOpen: () => bool
     if (!opts.open()) return;
     const ok = benchesOk.get(), bSeq = benchesSeq.get(), list = benches.get();
     const wantsLoops = opts.query.get().trim().length > 0 || opts.recent.get().some((id) => id.startsWith('loop-'));
-    if (!opts.isDialogOpen() || !ok || !list.length || !wantsLoops) return;
-    if (hub.epoch !== activeEpoch || bSeq !== openSeq || !activeApi || loopsFetchedSeq === openSeq) return;
+    if (!opts.isDialogOpen() || !ok || !list.length || !wantsLoops || hub.epoch !== activeEpoch || bSeq !== openSeq || !activeApi || loopsFetchedSeq === openSeq) return;
     const seq = (loopsFetchedSeq = openSeq), epoch = activeEpoch, api = activeApi;
     loopsCtrl?.abort();
     const ctrl = (loopsCtrl = new AbortController());
@@ -96,9 +90,7 @@ function createPaletteData(opts: { open: () => boolean; isDialogOpen: () => bool
           catch (err) { if (!ctrl.signal.aborted && !isUnsupported(err)) anyFailed = true; }
         }
       })).then(() => {
-        if (!opts.isDialogOpen() || hub.epoch !== epoch || openSeq !== seq || ctrl.signal.aborted) return;
-        loops.set(perBench.flat());
-        settlePending('loops', anyFailed);
+        if (opts.isDialogOpen() && hub.epoch === epoch && openSeq === seq && !ctrl.signal.aborted) (loops.set(perBench.flat()), settlePending('loops', anyFailed));
       });
     });
   });
@@ -117,18 +109,17 @@ export default function CommandPalette(props: CommandPaletteProps) {
   const data = createPaletteData({ open: () => open.get(), isDialogOpen: () => !!el?.open, query, recent });
 
   const takeRestore = () => { const fn = restore; restore = null; return fn; };
+  const closeDialog = () => { const fn = takeRestore(); shown = false; if (el?.open) el.close(); return fn; };
   const closePalette = () => {
     data.cancelFetches(); data.clearPending();
-    const wasShown = shown, fn = takeRestore();
-    shown = false;
-    if (el?.open) el.close();
+    const wasShown = shown, fn = closeDialog();
     if (wasShown) closedTick.set((n) => n + 1);
     if (open.peek()) open.set(false);
     fn?.();
   };
 
   const backdrop = backdropClose(() => el, closePalette);
-  onCleanup(() => { shown = false; const fn = takeRestore(); if (el?.open) el.close(); fn?.(); });
+  onCleanup(() => closeDialog()?.());
 
   effect(() => {
     void closedTick.get();
@@ -195,13 +186,11 @@ export default function CommandPalette(props: CommandPaletteProps) {
     const hadPointer = lastPointer !== null;
     lastPointer = { x: e.clientX, y: e.clientY };
     if (!hadPointer && keyboardNav) return;
-    keyboardNav = false;
-    selected.set(id);
+    keyboardNav = false; selected.set(id);
   }
 
   function onkeydown(e: KeyboardEvent) {
-    const all = flat.peek();
-    const to = (n: number) => { keyboardNav = true; selected.set(all[n]?.id ?? null); };
+    const all = flat.peek(), to = (n: number) => { keyboardNav = true; selected.set(all[n]?.id ?? null); };
     if (e.key === 'ArrowDown' || (e.key === 'n' && e.ctrlKey)) (e.preventDefault(), to(all.length ? (index.peek() + 1) % all.length : 0));
     else if (e.key === 'ArrowUp' || (e.key === 'p' && e.ctrlKey)) (e.preventDefault(), to(all.length ? (index.peek() - 1 + all.length) % all.length : 0));
     else if (e.key === 'Enter') (e.preventDefault(), choose(all[index.peek()]));
@@ -234,8 +223,7 @@ export default function CommandPalette(props: CommandPaletteProps) {
                 <li role="presentation" class="group group-label">{g().group}</li>
                 <For each={g().items} key={(x) => x.item.id}>
                   {(x) => {
-                    const on = () => x().n === index.get();
-                    const h = () => x().item.hint;
+                    const on = () => x().n === index.get(), h = () => x().item.hint;
                     return (
                       <li id={`pi-${x().item.id}`} role="option" aria-selected={on()} class="item" class:on={on()} data-n={x().n} onpointermove={(e) => onItemPointerMove(e, x().item.id)} onclick={() => choose(x().item)}>
                         <Dynamic component={x().item.icon} size={16} strokeWidth={1.75} aria-hidden="true" />
@@ -289,11 +277,7 @@ css`
   footer span { display: inline-flex; align-items: center; gap: 6px; }
   @keyframes enter { from { opacity: 0; transform: translateY(-6px) scale(0.985); } }
   .close { display: none; }
-  @media (pointer: coarse) {
-    input { font-size: var(--type-lg-size); }
-    .item { min-height: 44px; }
-    .clear { width: 44px; height: 44px; }
-  }
+  @media (pointer: coarse) { input { font-size: var(--type-lg-size); } .item { min-height: 44px; } .clear { width: 44px; height: 44px; } }
   @media (max-width: 767px) {
     .esc, footer, .hint.describes { display: none; }
     .close { display: grid; place-items: center; flex-shrink: 0; min-width: 44px; height: 44px; margin-right: calc(-1 * var(--space-2)); border-radius: var(--radius-md); font-size: var(--type-base-size); color: var(--text-primary); font-weight: var(--weight-medium); }

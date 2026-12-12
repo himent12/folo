@@ -2,11 +2,7 @@
 import { css, defaults, Index } from 'fw';
 import Skeleton from '$lib/ui/Skeleton';
 
-export interface ChartSkeletonProps {
-  height?: number;
-  legend?: boolean;
-  legendRows?: number;
-}
+interface ChartSkeletonProps { height?: number; legend?: boolean; legendRows?: number }
 
 /** Structural chart loading placeholder that avoids layout shift when data arrives. */
 export default function ChartSkeleton(props: ChartSkeletonProps) {
@@ -15,9 +11,7 @@ export default function ChartSkeleton(props: ChartSkeletonProps) {
     <div class="cs" aria-hidden="true">
       {p.legend ? (
         <div class="legend" style:height={`${p.legendRows * 16 + (p.legendRows - 1) * 4}px`}>
-          <Skeleton w="48px" h="12px" />
-          <Skeleton w="96px" h="12px" />
-          <Skeleton w="80px" h="12px" />
+          <Skeleton w="48px" h="12px" /><Skeleton w="96px" h="12px" /><Skeleton w="80px" h="12px" />
         </div>
       ) : null}
       <div class="plot" style:height={`${p.height}px`}>

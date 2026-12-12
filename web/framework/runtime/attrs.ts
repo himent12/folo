@@ -8,23 +8,15 @@ import { eventOf } from './names';
 
 const UNSET = {};
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Attributes & Properties
+const HTML_NS = 'http://www.w3.org/1999/xhtml';
+const isXlink = (k: string) => k.startsWith('xlink:');
+const isEventKey = (k: string) => k.length > 2 && k[0] === 'o' && k[1] === 'n';
 
 const ALIASES: Record<string, string> = {
-  formnovalidate: 'formNoValidate',
-  ismap: 'isMap',
-  nomodule: 'noModule',
-  playsinline: 'playsInline',
-  readonly: 'readOnly',
-  defaultvalue: 'defaultValue',
-  defaultchecked: 'defaultChecked',
-  srcobject: 'srcObject',
-  novalidate: 'noValidate',
-  allowfullscreen: 'allowFullscreen',
-  disablepictureinpicture: 'disablePictureInPicture',
-  disableremoteplayback: 'disableRemotePlayback',
+  formnovalidate: 'formNoValidate', ismap: 'isMap', nomodule: 'noModule', playsinline: 'playsInline',
+  readonly: 'readOnly', defaultvalue: 'defaultValue', defaultchecked: 'defaultChecked', srcobject: 'srcObject',
+  novalidate: 'noValidate', allowfullscreen: 'allowFullscreen',
+  disablepictureinpicture: 'disablePictureInPicture', disableremoteplayback: 'disableRemotePlayback',
 };
 
 const settersCache = new Map<string, Set<string>>();
@@ -34,8 +26,8 @@ function setters(el: Element): Set<string> {
   if (set !== undefined) return set;
   settersCache.set(key, (set = new Set()));
   for (let proto: object | null = el; proto !== null && proto !== Element.prototype; proto = Object.getPrototypeOf(proto)) {
-    const descriptors = Object.getOwnPropertyDescriptors(proto);
-    for (const k in descriptors) if (descriptors[k]!.set && k !== 'innerHTML' && k !== 'textContent' && k !== 'innerText') set.add(k);
+    const desc = Object.getOwnPropertyDescriptors(proto);
+    for (const k in desc) if (desc[k]!.set && k !== 'innerHTML' && k !== 'textContent' && k !== 'innerText') set.add(k);
   }
   return set;
 }
@@ -43,10 +35,10 @@ function setters(el: Element): Set<string> {
 /** Sets an attribute as Svelte does: `null`/`undefined` remove it; a non-string with a DOM setter is a property. */
 export function setAttribute(el: Element, name: string, value: unknown): void {
   if (value == null) {
-    if (name.startsWith('xlink:')) el.removeAttributeNS(XLINK_NS, name.slice(6));
+    if (isXlink(name)) el.removeAttributeNS(XLINK_NS, name.slice(6));
     else el.removeAttribute(name);
   } else if (typeof value !== 'string' && setters(el).has(name)) (el as any)[name] = value;
-  else if (name.startsWith('xlink:')) el.setAttributeNS(XLINK_NS, name, String(value));
+  else if (isXlink(name)) el.setAttributeNS(XLINK_NS, name, String(value));
   else el.setAttribute(name, value as string);
 }
 
@@ -85,15 +77,12 @@ export function prop(el: Element, name: string, fn: () => unknown): void {
   }, UNSET);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Classes
-
 /** `class` values as Svelte 5 takes them: strings, numbers, arrays, and clsx-style objects. */
 export type ClassValue = string | number | bigint | boolean | null | undefined | ClassValue[] | Record<string, unknown>;
 
 /** Joins class values (clsx). */
 export function clsx(value: ClassValue): string {
-  if (typeof value !== 'object' || value === null) return value == null || value === false || value === true ? '' : String(value);
+  if (typeof value !== 'object' || value === null) return value == null || typeof value === 'boolean' ? '' : String(value);
   let out = '';
   if (Array.isArray(value)) {
     for (const v of value) { const s = clsx(v); if (s) out = out ? out + ' ' + s : s; }
@@ -115,8 +104,7 @@ export function toClass(value: unknown, scope: string | undefined, directives?: 
       if (directives[key]) c = c ? c + ' ' + key : key;
       else if (c.length) {
         const len = key.length;
-        let a = 0;
-        while ((a = c.indexOf(key, a)) >= 0) {
+        for (let a = 0; (a = c.indexOf(key, a)) >= 0; ) {
           const b = a + len;
           if ((a === 0 || WS.includes(c[a - 1]!)) && (b === c.length || WS.includes(c[b]!))) c = (a === 0 ? '' : c.substring(0, a)) + c.substring(b + 1);
           else a = b;
@@ -127,37 +115,29 @@ export function toClass(value: unknown, scope: string | undefined, directives?: 
   return c === '' ? null : c;
 }
 
-function applyClass(
-  el: Element,
-  value: string,
-  scope: string | undefined,
-  d: Record<string, unknown> | undefined,
-  prevValue: string | undefined,
-  prevDirs: Record<string, unknown> | undefined,
-): void {
-  let dropped = false;
-  if (prevDirs !== undefined) for (const k in prevDirs) if (d === undefined || !(k in d)) { dropped = true; break; }
-  if (value !== prevValue || dropped) {
-    const c = toClass(value, scope, d);
-    if (c === null) el.removeAttribute('class');
-    else if (el.namespaceURI === 'http://www.w3.org/1999/xhtml') (el as HTMLElement).className = c;
-    else el.setAttribute('class', c);
-  } else if (d !== undefined) {
-    for (const k in d) if (prevDirs === undefined || !(k in prevDirs) || !d[k] !== !prevDirs[k]) el.classList.toggle(k, !!d[k]);
-  }
+function classUpdater(el: Element, scope: string | undefined) {
+  let prevValue: string | undefined, prevDirs: Record<string, unknown> | undefined;
+  return (raw: unknown, d: Record<string, unknown> | undefined) => {
+    const value = clsx(raw as ClassValue);
+    let dropped = false;
+    if (prevDirs !== undefined) for (const k in prevDirs) if (d === undefined || !(k in d)) { dropped = true; break; }
+    if (value !== prevValue || dropped) {
+      const c = toClass(value, scope, d);
+      if (c === null) el.removeAttribute('class');
+      else if (el.namespaceURI === HTML_NS) (el as HTMLElement).className = c;
+      else el.setAttribute('class', c);
+    } else if (d !== undefined) {
+      for (const k in d) if (prevDirs === undefined || !(k in prevDirs) || !d[k] !== !prevDirs[k]) el.classList.toggle(k, !!d[k]);
+    }
+    prevValue = value;
+    prevDirs = d;
+  };
 }
 
 /** Internal: a reactive `class` with optional scope class and `class:` directives. */
 export function className(el: Element, fn: () => unknown, scope?: string, dirs?: () => Record<string, unknown>): void {
-  let prevValue: string | undefined;
-  let prevDirs: Record<string, unknown> | undefined;
-  renderEffect(() => {
-    const value = clsx(fn() as ClassValue);
-    const d = dirs?.();
-    applyClass(el, value, scope, d, prevValue, prevDirs);
-    prevValue = value;
-    prevDirs = d;
-  });
+  const apply = classUpdater(el, scope);
+  renderEffect(() => apply(fn(), dirs?.()));
 }
 
 /** Internal: a `class:name={on}` directive on an element with an otherwise static class. */
@@ -165,26 +145,19 @@ export function toggleClass(el: Element, name: string, fn: () => unknown): void 
   renderEffect<unknown>((prev) => { const on = !!fn(); if (on !== prev) el.classList.toggle(name, on); return on; }, UNSET);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Styles (Svelte 5 `set_style` / `to_style` semantics)
-
 /** `style` as a string (`cssText`) or an object of properties (`{ color: 'red', '--x': '2px' }`). */
 export type StyleValue = string | null | undefined | false | Record<string, string | number | null | undefined | false>;
 type Styles = Record<string, unknown>;
 type StyleCached = HTMLElement & { $$style?: unknown };
 
 const kebab = new Map<string, string>();
-function cssName(k: string): string {
-  if (k.charCodeAt(0) === 45 || !/[A-Z]/.test(k)) return k;
-  let n = kebab.get(k);
-  if (n === undefined) kebab.set(k, (n = k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())));
-  return n;
-}
-
+const cssName = (k: string) =>
+  k.charCodeAt(0) === 45 || !/[A-Z]/.test(k) ? k : (kebab.get(k) ?? (kebab.set(k, k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())), kebab.get(k)!));
 const hasStyleValue = (v: unknown) => v != null && v !== '';
 const toCssName = (name: string) => (name[0] !== '-' || name[1] !== '-' ? name.toLowerCase() : name);
 
-function appendStyles(styles: Styles, important: boolean): string {
+function appendStyles(styles: Styles | undefined, important: boolean): string {
+  if (!styles) return '';
   const sep = important ? ' !important;' : ';';
   let css = '';
   for (const key of Object.keys(styles)) {
@@ -194,15 +167,15 @@ function appendStyles(styles: Styles, important: boolean): string {
   return css;
 }
 
-/** Svelte's `to_style`: attribute declarations minus directive overrides, then directives. */
-export function toStyle(value: unknown, styles?: Styles, important?: Styles): string | null {
+function toStyle(value: unknown, styles?: Styles, important?: Styles): string | null {
   if (!styles && !important) return value == null ? null : String(value);
   let out = '';
   if (value) {
     const text = String(value).replaceAll(/\/\*.*?\*\//g, '').trim();
-    const reserved: string[] = [];
-    if (styles) reserved.push(...Object.keys(styles).map(toCssName));
-    if (important) reserved.push(...Object.keys(important).map(toCssName));
+    const reserved = new Set<string>([
+      ...(styles ? Object.keys(styles).map(toCssName) : []),
+      ...(important ? Object.keys(important).map(toCssName) : []),
+    ]);
     let inStr: false | string = false, inApo = 0, inComment = false, start = 0, nameAt = -1;
     for (let i = 0, len = text.length; i < len; i++) {
       const c = text[i]!;
@@ -215,12 +188,9 @@ export function toStyle(value: unknown, styles?: Styles, important?: Styles): st
       if (!inComment && inStr === false && inApo === 0) {
         if (c === ':' && nameAt === -1) nameAt = i;
         else if (c === ';' || i === len - 1) {
-          if (nameAt !== -1) {
-            const name = toCssName(text.substring(start, nameAt).trim());
-            if (!reserved.includes(name)) {
-              if (c !== ';') i++;
-              out += ' ' + text.substring(start, i).trim() + ';';
-            }
+          if (nameAt !== -1 && !reserved.has(toCssName(text.substring(start, nameAt).trim()))) {
+            if (c !== ';') i++;
+            out += ' ' + text.substring(start, i).trim() + ';';
           }
           start = i + 1;
           nameAt = -1;
@@ -228,47 +198,25 @@ export function toStyle(value: unknown, styles?: Styles, important?: Styles): st
       }
     }
   }
-  if (styles) out += appendStyles(styles, false);
-  if (important) out += appendStyles(important, true);
-  out = out.trim();
+  out = (out + appendStyles(styles, false) + appendStyles(important, true)).trim();
   return out === '' ? null : out;
 }
 
-function updateStyles(el: HTMLElement, prev: Styles | undefined, next: Styles | undefined, priority?: string): void {
-  if (next !== undefined) {
-    for (const key in next) {
-      const value = next[key];
-      if ((prev === undefined ? undefined : prev[key]) !== value) {
-        if (!hasStyleValue(value)) el.style.removeProperty(key);
-        else el.style.setProperty(key, String(value), priority);
-      }
-    }
+function updateStyles(el: HTMLElement, prev?: Styles, next?: Styles, prevImp?: Styles, nextImp?: Styles): void {
+  const s = el.style;
+  const drop = (k: string) => { if (!hasStyleValue(next?.[k]) && !hasStyleValue(nextImp?.[k])) s.removeProperty(k); };
+  if (prevImp) for (const k in prevImp) if (hasStyleValue(prevImp[k])) drop(k);
+  if (next) for (const k in next) {
+    const v = next[k];
+    if (hasStyleValue(nextImp?.[k])) continue;
+    if (!hasStyleValue(v)) { if (prev?.[k] !== v) drop(k); continue; }
+    if (hasStyleValue(prevImp?.[k]) || !hasStyleValue(prev?.[k]) || prev![k] !== v) s.setProperty(k, String(v), undefined);
   }
-  if (prev !== undefined) {
-    for (const key in prev) if ((next === undefined || !(key in next)) && hasStyleValue(prev[key])) el.style.removeProperty(key);
+  if (nextImp) for (const k in nextImp) {
+    const v = nextImp[k];
+    if (hasStyleValue(v) && (!hasStyleValue(prevImp?.[k]) || prevImp![k] !== v)) s.setProperty(k, String(v), 'important');
   }
-}
-
-function updateStyleMap(el: HTMLElement, prev: Styles | undefined, next: Styles | undefined, prevImportant: Styles | undefined, nextImportant: Styles | undefined): void {
-  const removeIfGone = (key: string) => { if (!hasStyleValue(next?.[key]) && !hasStyleValue(nextImportant?.[key])) el.style.removeProperty(key); };
-  if (prev !== undefined) for (const k in prev) if (hasStyleValue(prev[k])) removeIfGone(k);
-  if (prevImportant !== undefined) for (const k in prevImportant) if (hasStyleValue(prevImportant[k])) removeIfGone(k);
-  if (next !== undefined) {
-    for (const k in next) {
-      const nVal = next[k];
-      if (!hasStyleValue(nVal) || hasStyleValue(nextImportant?.[k])) continue;
-      const wasImp = hasStyleValue(prevImportant?.[k]);
-      const pVal = wasImp ? prevImportant![k] : prev?.[k];
-      if (wasImp || !hasStyleValue(pVal) || pVal !== nVal) el.style.setProperty(k, String(nVal));
-    }
-  }
-  if (nextImportant !== undefined) {
-    for (const k in nextImportant) {
-      const nVal = nextImportant[k];
-      if (!hasStyleValue(nVal)) continue;
-      if (!hasStyleValue(prevImportant?.[k]) || prevImportant![k] !== nVal) el.style.setProperty(k, String(nVal), 'important');
-    }
-  }
+  if (prev) for (const k in prev) if ((next === undefined || !(k in next)) && hasStyleValue(prev[k])) drop(k);
 }
 
 /** Svelte's `set_style`: writes `cssText` on first apply or base change, `setProperty` for directive updates. */
@@ -281,8 +229,7 @@ export function setStyle(el: Element, value: unknown, prev: Styles | undefined, 
     e.$$style = value;
     return;
   }
-  if (!prevImportant && !nextImportant) { if (next || prev) updateStyles(e, prev, next); }
-  else updateStyleMap(e, prev, next, prevImportant, nextImportant);
+  if (prev || next || prevImportant || nextImportant) updateStyles(e, prev, next, prevImportant, nextImportant);
 }
 
 /** Internal: sets one static `style:prop={value}` directive without an effect. */
@@ -292,45 +239,35 @@ export function setStyleProp(el: Element, prop: string, value: unknown, importan
 
 /** Internal: a single reactive `style:prop={fn}` directive without `style` attribute or spread. */
 export function styleProp(el: Element, prop: string, fn: () => unknown, important?: boolean): void {
-  const style = (el as HTMLElement).style;
-  const priority = important ? 'important' : undefined;
+  const style = (el as HTMLElement).style, priority = important ? 'important' : undefined;
   renderEffect<string | null>((prev) => {
-    const raw = fn();
-    const v = !hasStyleValue(raw) ? null : String(raw);
-    if (v !== prev) {
-      if (v === null) style.removeProperty(prop);
-      else style.setProperty(prop, v, priority);
-    }
+    const raw = fn(), v = !hasStyleValue(raw) ? null : String(raw);
+    if (v !== prev) { if (v === null) style.removeProperty(prop); else style.setProperty(prop, v, priority); }
     return v;
   }, null);
 }
 
-function styleParts(value: unknown, dirs: Styles | undefined): [unknown, Styles | undefined] {
-  if (value !== null && typeof value === 'object') {
-    const o: Styles = {};
-    for (const k in value as Record<string, unknown>) {
-      const v = (value as Record<string, unknown>)[k];
-      o[cssName(k)] = v === false ? undefined : v;
+function styleUpdater(el: Element) {
+  let prev: Styles | undefined, prevImp: Styles | undefined;
+  return (raw: unknown, dirs: Styles | undefined, imp: Styles | undefined) => {
+    let value: unknown = raw === false ? null : raw, next = dirs;
+    if (raw !== null && typeof raw === 'object') {
+      const o: Styles = {};
+      for (const k in raw as Styles) { const v = (raw as Styles)[k]; o[cssName(k)] = v === false ? undefined : v; }
+      value = '';
+      next = dirs === undefined ? o : Object.assign(o, dirs);
     }
-    return ['', dirs === undefined ? o : Object.assign(o, dirs)];
-  }
-  return [value === false ? null : value, dirs];
+    setStyle(el, value, prev, next, prevImp, imp);
+    prev = next;
+    prevImp = imp;
+  };
 }
 
 /** Internal: binds `style` with optional `style:` and `style:...|important` directives in one effect. */
 export function bindStyle(el: Element, value: (() => StyleValue) | string | null, dirs?: () => Styles, important?: () => Styles): void {
-  let prev: Styles | undefined, prevImportant: Styles | undefined;
-  renderEffect(() => {
-    const [v, next] = styleParts(typeof value === 'function' ? value() : value, dirs?.());
-    const nextImportant = important?.();
-    setStyle(el, v, prev, next, prevImportant, nextImportant);
-    prev = next;
-    prevImportant = nextImportant;
-  });
+  const apply = styleUpdater(el);
+  renderEffect(() => apply(typeof value === 'function' ? value() : value, dirs?.(), important?.()));
 }
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Spread (`{...props}`)
 
 const SKIP = new Set(['children', 'ref', '$$scope']);
 const STANDARD_EVENTS = new Set(
@@ -338,17 +275,16 @@ const STANDARD_EVENTS = new Set(
 );
 
 function normalizePropKey(el: Element, key: string): string {
-  if (key.length > 2 && key[0] === 'o' && key[1] === 'n') {
-    const low = key.slice(2).toLowerCase();
-    const ev = eventOf(low);
+  if (isEventKey(key)) {
+    const low = key.slice(2).toLowerCase(), ev = eventOf(low);
     if (DELEGATED.has(ev.type) || STANDARD_EVENTS.has(ev.type) || 'on' + ev.type in el) return 'on' + low;
   }
   return key;
 }
 
-function clearDelegated(el: Element, type: string, handler: unknown): void {
+const clearDelegated = (el: Element, type: string, handler: unknown) => {
   if (handler !== undefined && (el as unknown as Record<string, unknown>)['$$' + type] === handler) setDelegated(el, type, undefined);
-}
+};
 
 /** Internal: reactively applies `{...props}` to `el`, preserving scope class and `class:`/`style:` directives. */
 export function spread(
@@ -359,11 +295,9 @@ export function spread(
   styleDirs?: () => Record<string, unknown>,
   styleImportant?: () => Record<string, unknown>,
 ): void {
-  let prevStyles: Styles | undefined, prevImportant: Styles | undefined, prevClass: string | undefined, prevDirs: Record<string, unknown> | undefined;
-  let prev: Record<string, unknown> = {};
-  const handlers: Record<string, unknown> = {};
-  const listeners = new Map<string, () => void>();
-  const delegated = new Map<string, unknown>();
+  const applyClass = classUpdater(el, scope), applyStyle = styleUpdater(el);
+  let hasClass = false, hadDirs = false, prev: Record<string, unknown> = {};
+  const handlers: Record<string, unknown> = {}, listeners = new Map<string, () => void>(), delegated = new Map<string, unknown>();
   onCleanup(() => {
     for (const off of listeners.values()) off();
     listeners.clear();
@@ -376,30 +310,27 @@ export function spread(
     for (const rawKey in src) if (!SKIP.has(rawKey)) next[normalizePropKey(el, rawKey)] = src[rawKey];
     for (const key in prev) if (!(key in next)) next[key] = undefined;
     const d = dirs?.();
-    if (prevClass === undefined || 'class' in next || d !== undefined || prevDirs !== undefined) {
-      const cls = clsx(next.class as ClassValue);
-      applyClass(el, cls, scope, d, prevClass, prevDirs);
-      prevClass = cls;
-      prevDirs = d;
+    if (!hasClass || 'class' in next || d !== undefined || hadDirs) {
+      applyClass(next.class, d);
+      hasClass = true;
+      hadDirs = d !== undefined;
     }
     for (const key in next) {
       if (key === 'class' || key === 'style') continue;
       const value = next[key];
-      const hasAttr = key.startsWith('xlink:') ? el.hasAttributeNS(XLINK_NS, key.slice(6)) : el.hasAttribute(key);
+      const hasAttr = isXlink(key) ? el.hasAttributeNS(XLINK_NS, key.slice(6)) : el.hasAttribute(key);
       if (value === prev[key] && !(value === undefined && hasAttr)) continue;
-      if (key.length > 2 && key[0] === 'o' && key[1] === 'n') {
+      if (isEventKey(key)) {
         const { type, capture } = eventOf(key.slice(2));
         if (!capture && DELEGATED.has(type)) {
-          if (value == null) { clearDelegated(el, type, delegated.get(type)); delegated.delete(type); }
-          else { setDelegated(el, type, value); delegated.set(type, value); }
+          if (value == null) (clearDelegated(el, type, delegated.get(type)), delegated.delete(type));
+          else (setDelegated(el, type, value), delegated.set(type, value));
         } else {
           handlers[key] = value;
           const off = listeners.get(key);
-          if (value == null) { if (off !== undefined) { off(); listeners.delete(key); } }
+          if (value == null) { if (off !== undefined) (off(), listeners.delete(key)); }
           else if (off === undefined) {
-            const listener = function (this: EventTarget, e: Event) {
-              (handlers[key] as ((this: EventTarget, e: Event) => unknown) | undefined)?.call(this, e);
-            };
+            const listener = function (this: EventTarget, e: Event) { (handlers[key] as ((this: EventTarget, e: Event) => unknown) | undefined)?.call(this, e); };
             listeners.set(key, runWithOwner(null, () => on(el, type, listener, capture ? { capture: true } : undefined)));
           }
         }
@@ -407,8 +338,7 @@ export function spread(
       }
       if (key === 'value') {
         if (value == null && el.nodeName !== 'OPTION') {
-          const input = el as HTMLInputElement & { __value?: unknown };
-          const dv = input.defaultValue;
+          const input = el as HTMLInputElement & { __value?: unknown }, dv = input.defaultValue;
           input.removeAttribute('value');
           input.defaultValue = dv;
           input.value = prev[key] === undefined ? dv : '';
@@ -426,7 +356,7 @@ export function spread(
         } else input.checked = !!value;
         continue;
       }
-      const name = el.namespaceURI === 'http://www.w3.org/1999/xhtml' ? (ALIASES[key.toLowerCase()] ?? key) : key;
+      const name = el.namespaceURI === HTML_NS ? (ALIASES[key.toLowerCase()] ?? key) : key;
       if (value == null) {
         if (typeof prev[key] === 'boolean' && setters(el).has(name)) (el as any)[name] = false;
         setAttribute(el, key, null);
@@ -436,16 +366,10 @@ export function spread(
     prev = next;
     const sd = styleDirs?.(), si = styleImportant?.();
     if ('style' in next || sd !== undefined || si !== undefined) {
-      const [value, styles] = styleParts(next.style === undefined && !(src != null && 'style' in src) ? null : next.style, sd);
-      setStyle(el, value, prevStyles, styles, prevImportant, si);
-      prevStyles = styles;
-      prevImportant = si;
+      applyStyle(next.style === undefined && !(src != null && 'style' in src) ? null : next.style, sd, si);
     }
   });
 }
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Refs, Actions (`use:`), and Two-Way Bindings (`bind:`)
 
 /** Something `bind:` can read and write: a signal, a `bindable` prop, or `field(obj, key)`. */
 export interface Bindable<T> { get(): T; set(v: T): void }
@@ -456,10 +380,7 @@ export type Ref<T> = ((el: T) => void) | { set(v: T | undefined): void; peek?():
 /** Internal: `ref={r}` / `bind:this={r}`. */
 export function ref<T>(el: T, r: Ref<T>): void {
   if (typeof r === 'function') r(el);
-  else if (r != null) {
-    r.set(el);
-    onCleanup(() => { if (r.peek === undefined || r.peek() === el) r.set(undefined); });
-  }
+  else if (r != null) { r.set(el); onCleanup(() => { if (r.peek === undefined || r.peek() === el) r.set(undefined); }); }
 }
 
 /** A Svelte action: `(node, param) => { update?(param), destroy?() }`. */
@@ -500,7 +421,6 @@ const isNumberLike = (input: HTMLInputElement) => input.type === 'number' || inp
 const toNumber = (value: string) => (value === '' ? null : +value);
 const readInput = (input: HTMLInputElement) => (isNumberLike(input) ? toNumber(input.value) : input.value);
 const optionValue = (o: HTMLOptionElement) => ('__value' in o ? (o as HTMLOptionElement & { __value: unknown }).__value : o.value);
-
 type SelectEl = HTMLSelectElement & { __value?: unknown };
 
 function selectOption(select: HTMLSelectElement, value: unknown, mounting = false): void {
@@ -509,9 +429,7 @@ function selectOption(select: HTMLSelectElement, value: unknown, mounting = fals
     for (const option of select.options) option.selected = value.includes(optionValue(option));
     return;
   }
-  for (const option of select.options) {
-    if (Object.is(optionValue(option), value)) { option.selected = true; return; }
-  }
+  for (const option of select.options) if (Object.is(optionValue(option), value)) { option.selected = true; return; }
   if (!mounting || value !== undefined) select.selectedIndex = -1;
 }
 
@@ -528,12 +446,8 @@ export function bindValue(el: Element, sig: Bindable<unknown>): void {
     const select = el as SelectEl;
     let mounting = true;
     on(select, 'change', () => {
-      const value = select.multiple
-        ? [...select.selectedOptions].map(optionValue)
-        : (() => {
-            const o = select.options[select.selectedIndex] ?? select.querySelector<HTMLOptionElement>('option:not([disabled])');
-            return o ? optionValue(o) : null;
-          })();
+      const o = select.multiple ? null : (select.options[select.selectedIndex] ?? select.querySelector<HTMLOptionElement>('option:not([disabled])'));
+      const value = select.multiple ? [...select.selectedOptions].map(optionValue) : o ? optionValue(o) : null;
       sig.set(value);
       select.__value = value;
     });
@@ -555,8 +469,7 @@ export function bindValue(el: Element, sig: Bindable<unknown>): void {
   if (untrack(() => sig.get()) == null && input.value) sig.set(readInput(input));
   renderEffect(() => {
     const value = sig.get();
-    if (isNumberLike(input) && value === toNumber(input.value)) return;
-    if (input.type === 'date' && !value && !input.value) return;
+    if ((isNumberLike(input) && value === toNumber(input.value)) || (input.type === 'date' && !value && !input.value)) return;
     const next = value == null ? '' : String(value);
     if (next !== input.value) input.value = next;
   });
@@ -586,8 +499,7 @@ export function bindChecked(el: Element, sig: Bindable<boolean>): void {
 
 /** Internal: `bind:group={sig}` on a radio or checkbox with `value={...}`. */
 export function bindGroup(el: Element, sig: Bindable<unknown>, value: () => unknown): void {
-  const input = el as HTMLInputElement;
-  const isCheckbox = input.type === 'checkbox';
+  const input = el as HTMLInputElement, isCheckbox = input.type === 'checkbox';
   on(input, 'change', () => {
     const v = value();
     if (!isCheckbox) { if (input.checked) sig.set(v); return; }
@@ -610,10 +522,7 @@ export function bindOpen(el: Element, sig: Bindable<boolean>): void {
 type SizeKey = 'clientWidth' | 'clientHeight' | 'offsetWidth' | 'offsetHeight';
 let resizeObserver: ResizeObserver | undefined;
 const sizeWatchers = new WeakMap<Element, Set<() => void>>();
-
-function notifySize(entries: ResizeObserverEntry[]): void {
-  for (const entry of entries) for (const fn of sizeWatchers.get(entry.target) ?? []) fn();
-}
+const notifySize = (entries: ResizeObserverEntry[]) => { for (const e of entries) for (const fn of sizeWatchers.get(e.target) ?? []) fn(); };
 
 /** Internal: read-only `bind:clientWidth` and co. via a shared ResizeObserver. */
 export function bindSize(el: Element, key: SizeKey, sig: { set(v: number): void }): void {
@@ -625,9 +534,6 @@ export function bindSize(el: Element, key: SizeKey, sig: { set(v: number): void 
     let set = sizeWatchers.get(el);
     if (set === undefined) { sizeWatchers.set(el, (set = new Set())); resizeObserver.observe(el); }
     set.add(update);
-    return () => {
-      set!.delete(update);
-      if (set!.size === 0) { sizeWatchers.delete(el); resizeObserver!.unobserve(el); }
-    };
+    return () => { set!.delete(update); if (set!.size === 0) { sizeWatchers.delete(el); resizeObserver!.unobserve(el); } };
   });
 }

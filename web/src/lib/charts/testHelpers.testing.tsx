@@ -19,8 +19,7 @@ export function createChartEnv() {
   }
 
   function mount(fn: () => JSX.Element, o: { width?: number; plotSelector?: string; protoWidth?: boolean } = {}) {
-    const target = document.createElement('div');
-    document.body.appendChild(target);
+    const target = document.body.appendChild(document.createElement('div'));
     targets.push(target);
     const runMount = () => {
       views.push(render(fn, target));
@@ -47,10 +46,7 @@ export function createChartEnv() {
     return { target, view: views[views.length - 1]!, svg: target.querySelector<SVGSVGElement>('svg[aria-roledescription=chart]')! };
   }
 
-  function withBlocker(el: HTMLElement, fn: () => void) {
-    document.body.appendChild(el);
-    try { fn(); } finally { el.remove(); }
-  }
+  function withBlocker(el: HTMLElement, fn: () => void) { document.body.appendChild(el); try { fn(); } finally { el.remove(); } }
 
   function teardown() {
     let firstErr: unknown;
@@ -74,8 +70,7 @@ export const sendKey = (el: EventTarget, key: string, init: KeyboardEventInit = 
 };
 export const sendKeyAsync = async (el: EventTarget, key: string, init: KeyboardEventInit = {}) => {
   const ev = sendKey(el, key, init);
-  await tick();
-  await tick();
+  await tick(); await tick();
   return ev;
 };
 export const sendPtr = (el: EventTarget, type: string, init: PointerEventInit = {}) => {

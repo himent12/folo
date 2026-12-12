@@ -2,9 +2,8 @@
 import { hub } from '$lib/api/index';
 import { parse, router, type EntryChange } from '$lib/router';
 
-const KEY = 'folo.entries', SETTLE_MS = 400;
+const KEY = 'folo.entries', SETTLE_MS = 400, RESTORE_MS = 3000;
 const INPUT_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
-export const RESTORE_MS = 3000;
 
 type Kept = { y?: number; state?: Record<string, unknown>; server?: string };
 let kept = new Map<number, Kept>(), restoring: { until: number; frame: number } | null = null, returned: number | null = null;
@@ -40,7 +39,7 @@ function restore(y: number, path: string) {
       r.until = now + RESTORE_MS;
     }
     const h = document.documentElement.scrollHeight;
-    if (h !== height) ((height = h), (steady = now));
+    if (h !== height) (height = h, steady = now);
     const max = Math.max(0, h - window.innerHeight);
     if (Math.abs(window.scrollY - Math.min(y, max)) > 1) window.scrollTo(0, Math.min(y, max));
     if (now >= r.until || (max >= y && now - steady >= SETTLE_MS)) stopRestoring();
@@ -68,20 +67,18 @@ export function installEntryMemory(shown: () => string | null = () => router.rou
   const onInput = () => stopRestoring();
   const onHide = () => { if (document.visibilityState === 'hidden') persist(); };
   const offEntry = router.onEntry(onEntry);
-  window.addEventListener('scroll', onScroll, { passive: true });
-  for (const ev of INPUT_EVENTS) window.addEventListener(ev, onInput, { passive: true, capture: true });
-  document.addEventListener('visibilitychange', onHide);
-  window.addEventListener('pagehide', persist);
+  const toggle = (on: boolean) => {
+    const fn = on ? 'addEventListener' : 'removeEventListener';
+    window[fn]('scroll', onScroll, on ? { passive: true } : false);
+    for (const ev of INPUT_EVENTS) window[fn](ev, onInput, on ? { passive: true, capture: true } : { capture: true });
+    document[fn]('visibilitychange', onHide);
+    window[fn]('pagehide', persist);
+  };
+  toggle(true);
   const y = kept.get(router.entry)?.y;
   returned = y ? router.entry : null;
   if (y) restore(y, router.location.path);
-  return () => {
-    stopRestoring(); offEntry();
-    window.removeEventListener('scroll', onScroll);
-    for (const ev of INPUT_EVENTS) window.removeEventListener(ev, onInput, { capture: true });
-    document.removeEventListener('visibilitychange', onHide);
-    window.removeEventListener('pagehide', persist);
-  };
+  return () => { stopRestoring(); offEntry(); toggle(false); };
 }
 
 /** Scoped per-history-entry value tied to the active server (`hub.server`). */
@@ -90,7 +87,7 @@ export function entryState<T>(key: string): { get(): T | undefined; set(v: T | u
     get: () => { const k = kept.get(router.entry); return k?.server === hub.server ? (k.state?.[key] as T | undefined) : undefined; },
     set: (v) => {
       const k = entry(router.entry);
-      if (k.server !== hub.server) ((k.server = hub.server), (k.state = undefined));
+      if (k.server !== hub.server) (k.server = hub.server, k.state = undefined);
       k.state = { ...k.state, [key]: v };
       if (v === undefined) delete k.state[key];
     },

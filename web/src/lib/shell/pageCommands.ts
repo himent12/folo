@@ -45,10 +45,8 @@ export async function copyText(text: string, what: string) {
 const RECENT_KEY = 'folo.palette.recent', RECENT_MAX = 5;
 
 export function recentIds(): string[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, RECENT_MAX) : [];
-  } catch { return []; }
+  try { const v = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, RECENT_MAX) : []; }
+  catch { return []; }
 }
 
 export function rememberRecent(id: string) {

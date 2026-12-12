@@ -9,10 +9,12 @@ import type { Run } from '$lib/api/types';
 const ACTIVE = new Set(['queued', 'running', 'stopping']);
 interface EndedOverride { run: Run; epoch: number; minSeq: number }
 
-const runs = signal<{ v: Run[] | undefined; epoch: number }>({ v: undefined, epoch: -1 });
-const since = signal<{ v: number | null; epoch: number }>({ v: null, epoch: -1 });
-const publishedSeq = signal<{ v: number; epoch: number }>({ v: 0, epoch: -1 });
+const epochSig = <T>(v: T) => signal<{ v: T; epoch: number }>({ v, epoch: -1 });
+const runs = epochSig<Run[] | undefined>(undefined), since = epochSig<number | null>(null), publishedSeq = epochSig(0);
 const ended = signal<ReadonlyMap<string, EndedOverride>>(new Map());
+
+const stillLive = (entry: EndedOverride, epoch: number, seq?: number) =>
+  entry.epoch === epoch && !(seq !== undefined && seq >= entry.minSeq);
 
 const isRetired = (entry: EndedOverride, epoch: number, source?: Resource<Run[]>): boolean => {
   if (entry.epoch !== epoch) return true;
@@ -28,7 +30,7 @@ function pruneEnded(list: readonly Run[] | undefined, epoch: number, pubSeq?: nu
   const byId = new Map(list.map((r) => [r.id, r])), next = new Map<string, EndedOverride>();
   for (const [id, entry] of cur) {
     const listed = byId.get(id);
-    if (entry.epoch === epoch && !(pubSeq !== undefined && pubSeq >= entry.minSeq) && listed && ACTIVE.has(listed.status)) next.set(id, entry);
+    if (stillLive(entry, epoch, pubSeq) && listed && ACTIVE.has(listed.status)) next.set(id, entry);
   }
   if (next.size !== cur.size) ended.set(next);
 }
@@ -56,8 +58,8 @@ export function noteRunEnded(run: Run, fallback?: Resource<Run[]>): void {
     void (src ? src.invalidate() : target.refresh());
     if (target.requestSeq > before) minSeq = target.requestSeq;
   }
-  const pub = publishedSeq.peek(), next = new Map<string, EndedOverride>();
-  for (const [id, entry] of ended.peek()) if (entry.epoch === epoch && !(pub.epoch === epoch && pub.v >= entry.minSeq)) next.set(id, entry);
+  const pub = publishedSeq.peek(), pubSeq = pub.epoch === epoch ? pub.v : undefined, next = new Map<string, EndedOverride>();
+  for (const [id, entry] of ended.peek()) if (stillLive(entry, epoch, pubSeq)) next.set(id, entry);
   next.set(run.id, { run, epoch, minSeq });
   ended.set(next);
 }
