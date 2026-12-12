@@ -540,7 +540,10 @@ css`
     .qconf.covered { visibility: hidden; }
     .qconf { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: 0 var(--space-3); border-top: 1px solid var(--line-subtle); }
     .stage, :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar, 4 / 3); max-height: 70vh; }
-    .stage.compare:not(.empty), :global(.layout.fit) .stage.compare:not(.empty) { aspect-ratio: auto; max-height: none; height: clamp(392px, 62dvh, 608px); }
+    /* Keep both panes above the phone dock on short portrait displays. */
+    .stage.compare:not(.empty), :global(.layout.fit) .stage.compare:not(.empty) {
+      aspect-ratio: auto; max-height: none; height: clamp(360px, min(62dvh, 100dvh - 308px - env(safe-area-inset-bottom)), 608px);
+    }
     .stage.single-view, :global(.layout.fit) .stage.single-view { aspect-ratio: auto; max-height: none; }
     .stage.single-view :global(.zoom-stage) { aspect-ratio: var(--ar); height: auto; max-height: 65dvh; }
     .stage:not(.empty) { padding: var(--space-1); }

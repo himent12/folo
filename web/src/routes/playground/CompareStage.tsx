@@ -20,7 +20,7 @@ import { errorDetail } from '$lib/ui/toast';
 import { sourceImageKey, type Det, type RunOn, type Source } from './predict';
 import { Swatch } from './Rail';
 import { formatLatencyComparison, formatSignedDelta, type CompareClassPresence, type CompareSummary, type CompareViewMode } from './useCompare';
-import ZoomStage, { ZoomHud, type ZoomState } from './ZoomStage';
+import ZoomStage, { panWithKeys, splitGeometry, ZoomHud, type ZoomState } from './ZoomStage';
 
 export interface ComparePaneData {
   model: Model | null; pred: Prediction | null; kept: Det[]; visibleCount: number; classes: string[];
@@ -41,6 +41,10 @@ const clampPct = (v: number) => Math.max(0, Math.min(100, Math.round(v * 10) / 1
 
 export default function CompareStage(props: CompareStageProps) {
   const splitPct = bindable(props, 'splitPct', 50);
+  const split = computed(() => splitGeometry({
+    splitPct: splitPct.get(), viewportW: props.zoom.viewportW.get(), viewportH: props.zoom.viewportH.get(),
+    imgW: props.dims.width, imgH: props.dims.height, z: props.zoom.z.get(), nx: props.zoom.nx.get(),
+  }));
   const splitRoot = signal<HTMLDivElement | undefined>(undefined), draggingSplit = signal(false);
   let dragPointer: number | null = null, dragTarget: HTMLElement | null = null, windowMoveCleanup: (() => void) | null = null;
 
@@ -61,12 +65,13 @@ export default function CompareStage(props: CompareStageProps) {
     // The grip stays inset at each extreme. Anchor the drag where it was
     // grabbed, then map each remaining distance to the corresponding edge.
     const start = splitPct.peek(), x = e.clientX, bounds = splitRoot.peek()?.getBoundingClientRect();
+    const { left, right } = split.peek();
     dragTarget?.focus({ preventScroll: true });
     try { dragTarget?.setPointerCapture?.(e.pointerId); } catch {}
     const onMove = (ev: PointerEvent) => {
       if (ev.pointerId !== dragPointer || !bounds?.width) return;
       const dx = ev.clientX - x;
-      const reach = dx < 0 ? x - bounds.left : bounds.right - x;
+      const reach = dx < 0 ? x - (bounds.left + left * bounds.width / 100) : bounds.left + right * bounds.width / 100 - x;
       splitPct.set(clampPct(start + (dx / Math.max(1, reach)) * (dx < 0 ? start : 100 - start)));
     };
     const onUp = (ev: PointerEvent) => { if (ev.pointerId === dragPointer) stopSplitDrag(); };
@@ -98,7 +103,7 @@ export default function CompareStage(props: CompareStageProps) {
   const renderPane = (side: 'A' | 'B') => {
     const isB = side === 'B', d = () => dataOf(side);
     return (
-      <ZoomStage resetKey={resetKey()} imageWidth={props.dims.width} imageHeight={props.dims.height} zoom={props.zoom} hideHud>
+      <ZoomStage resetKey={resetKey()} imageWidth={props.dims.width} imageHeight={props.dims.height} zoom={props.zoom} hideHud panLabel={props.view === 'split' ? false : `Pan linked images from Model ${side}`}>
         <DetectionView
           src={props.src} width={props.dims.width} height={props.dims.height} boxes={d().pred ? d().kept : []}
           truth={props.truthBoxes} truthOnly={props.truthOnly} classes={d().classes} labels={props.labels} scores={props.scores}
@@ -157,11 +162,14 @@ export default function CompareStage(props: CompareStageProps) {
       ) : (
         <div class="split-root" data-compare-view="split">
           <div class="split-captions">{paneCaption('A')}{paneCaption('B')}</div>
-          <div class="split-scene" class:dragging={draggingSplit.get()} ref={splitRoot}>
+          <div class="split-scene" class:dragging={draggingSplit.get()} ref={splitRoot}
+            role="group" aria-label="Split comparison" tabindex={props.zoom.z.get() > 1.001 ? 0 : undefined}
+            aria-description={props.zoom.z.get() > 1.001 ? 'Arrow keys pan both images, Shift moves farther, Home centers them.' : undefined}
+            onkeydown={(e) => { if (!draggingSplit.get()) panWithKeys(e, props.zoom, props.dims.width, props.dims.height); }}>
             <div class="split-layer back" data-compare-side="b">{renderPane('B')}</div>
-            <div class="split-layer front" data-compare-side="a" style={{ clipPath: `inset(0 ${100 - splitPct.get()}% 0 0)` }}>{renderPane('A')}</div>
-            <span class="split-line" aria-hidden="true" style={{ left: `${splitPct.get()}%` }}></span>
-            <div class="split-divider" role="slider" tabindex={0} aria-label="Compare split position" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(splitPct.get())} aria-valuetext={`${Math.round(splitPct.get())}% Model A, ${100 - Math.round(splitPct.get())}% Model B`} style={{ left: `clamp(var(--grip-inset), ${splitPct.get()}%, 100% - var(--grip-inset))` }} onpointerdown={onDividerDown} onlostpointercapture={stopSplitDrag} onkeydown={onDividerKey}>
+            <div class="split-layer front" data-compare-side="a" style={{ clipPath: `inset(0 ${100 - split.get().divider}% 0 0)` }}>{renderPane('A')}</div>
+            <span class="split-line" aria-hidden="true" style={{ left: `${split.get().divider}%` }}></span>
+            <div class="split-divider" role="slider" tabindex={0} aria-label="Compare split position" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(splitPct.get())} aria-valuetext={`${Math.round(splitPct.get())}% Model A, ${100 - Math.round(splitPct.get())}% Model B`} style={{ left: `clamp(var(--grip-inset), ${split.get().divider}%, 100% - var(--grip-inset))` }} onpointerdown={onDividerDown} onlostpointercapture={stopSplitDrag} onkeydown={onDividerKey}>
               <span class="split-handle" aria-hidden="true"><ArrowLeftRight size={14} strokeWidth={2} /></span>
             </div>
             {bStatusOverlay(true)}
@@ -300,13 +308,14 @@ css`
     display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--radius-xs);
     background: var(--accent-solid); color: var(--accent-on); font-weight: var(--weight-semibold); flex-shrink: 0;
   }
-  .side-dot.b { background: var(--info-solid); color: var(--text-inverse); }
+  .side-dot.b { background: var(--info-muted); color: var(--info-text); }
   .pane-model { min-width: 0; font-weight: var(--weight-medium); }
   .pane-stat { margin-left: auto; color: var(--text-secondary); white-space: nowrap; flex-shrink: 0; }
   .split-root { grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden; }
   .split-captions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .split-captions .pane-badge.b { border-left: 1px solid var(--line-default); }
   .split-scene { position: relative; min-height: 0; overflow: hidden; }
+  .split-scene:focus-visible::after { content: ''; position: absolute; inset: 0; z-index: 4; border: 2px solid var(--focus); box-shadow: inset 0 0 0 1px var(--bg-inset); pointer-events: none; }
   .split-scene.dragging { user-select: none; cursor: ew-resize; }
   .split-layer { position: absolute; inset: 0; width: 100%; height: 100%; }
   .split-layer.front { z-index: 1; }

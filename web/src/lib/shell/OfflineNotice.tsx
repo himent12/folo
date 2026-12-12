@@ -107,6 +107,12 @@ css`
     .action { height: var(--control-sm); padding: 0 var(--space-2); }
     .action::after { content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); min-width: 44px; min-height: 44px; width: 100%; height: 100%; }
   }
+  /* Leave the title and recovery action visible together on small phones.
+     Keep the spoken status, including during a failed or slow demo load. */
+  @container toolbar (max-width: 376px) {
+    .notice:not(.refusal) .msg .short { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+    .notice:not(.refusal) .actions { padding-left: var(--space-1); }
+  }
   @media (max-width: 767px) {
     .notice:not(.idle) { gap: var(--space-1-5); padding: 0 var(--space-1-5) 0 var(--space-2); }
     .msg { gap: var(--space-1-5); }

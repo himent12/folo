@@ -58,7 +58,7 @@ export default function SideBySide(props: SideBySideProps) {
       actions={showExport.get() ? () => (
         <span class="sbs-export-actions" data-compare-export-actions>
           {props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} disabled={props.exportDisabled} data-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}
-          {props.onDownloadCsv ? <Button size="sm" variant="ghost" icon={Download} disabled={props.exportDisabled} data-compare-download-csv onclick={props.onDownloadCsv}>Download CSV</Button> : null}
+          {props.onDownloadCsv ? <Button size="sm" variant="ghost" icon={Download} disabled={props.exportDisabled} data-compare-download-csv onclick={props.onDownloadCsv} aria-label="Download CSV"><span class="csv-label">Download </span>CSV</Button> : null}
         </span>
       ) : undefined}
     >
@@ -296,7 +296,8 @@ css`
   .dots .g { flex-shrink: 0; }
   @media (max-width: 1279px) { .cmp .dd { display: block; min-width: 0; margin-left: 0; } }
   @media (max-width: 767px) {
-    .sbs-export-actions :global(.btn) { --h: 44px; padding: 0 var(--space-3); }
+    .sbs-export-actions :global(.btn) { --h: 44px; padding: 0 var(--space-2); }
+    .csv-label { display: none; }
     .scroll:has(.cmp) { display: none; }
     .sbs-base { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .sbs-base-lbl { flex-shrink: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }

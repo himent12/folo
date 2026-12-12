@@ -7,7 +7,7 @@ import ArrowLeftRight from '$icons/arrow-left-right';
 import ArrowUpRight from '$icons/arrow-up-right';
 import Check from '$icons/check';
 import ChevronRight from '$icons/chevron-right';
-import { bindable, computed, css, type Signal } from 'fw';
+import { bindable, computed, css, signal, type Signal } from 'fw';
 import type { Model, Prediction } from '$lib/api/types';
 import { ms } from '$lib/format';
 import { href } from '$lib/router';
@@ -125,12 +125,15 @@ function CompareSide(p: {
 }
 
 export function ModelPickers(props: {
-  compare: boolean; inRail: boolean; ranked: Model[]; choices: ModelChoice<Model>[];
+  compare: boolean; inRail: boolean; compact?: boolean; ranked: Model[]; choices: ModelChoice<Model>[];
   modelAId: string | null; modelBId: string | null; modelA: Model | null; modelB: Model | null;
   metaA: string | null; metaB: string | null; chooseModelA: (id: string) => void; chooseModelB: (id: string) => void;
   swapModels: () => void; runOnA: Signal<RunOn>; runOnB: Signal<RunOn>; compareView: Signal<CompareViewMode>;
   webgpu: boolean; browserOff: string | null; runOnNote: string | null;
 }) {
+  const expanded = signal(false);
+  const compact = computed(() => !!props.compact && !!props.modelA && !!props.modelB);
+  const layout = () => <Segmented label="Compare layout" size="sm" bind:value={props.compareView} options={VIEW_MODES} />;
   const options = computed(() => props.choices.map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short })));
   const backendOptions = computed(() => [
     { value: 'server' as const, label: 'Server' },
@@ -141,15 +144,23 @@ export function ModelPickers(props: {
   return (
     <>
       {props.compare ? (
-        <div class={props.inRail ? 'ab-rail' : 'ab-tools'}>
-          <div class="ab-sides">
+        <div class={props.inRail ? 'ab-rail' : 'ab-tools'} class:compact={compact.get()}>
+          {compact.get() ? (
+            <div class="ab-view">
+              <Button variant="ghost" aria-expanded={expanded.get()} aria-controls="compare-models" iconRight={ChevronRight} onclick={() => expanded.set((v) => !v)}>Models</Button>
+              {layout()}
+            </div>
+          ) : null}
+          <div id="compare-models" class="ab-sides" hidden={compact.get() && !expanded.get()}>
             <CompareSide badge="A" label="Model A" id={props.modelAId} model={props.modelA} meta={props.metaA} options={options.get()} backendOptions={backendOptions.get()} choose={props.chooseModelA} runOn={props.runOnA} browserOff={props.browserOff} swapDisabled={props.modelAId === props.modelBId && props.runOnA.get() === props.runOnB.get()} swapModels={props.swapModels} />
             <CompareSide badge="B" label="Model B" id={props.modelBId} model={props.modelB} meta={props.metaB} options={options.get()} backendOptions={backendOptions.get()} choose={props.chooseModelB} runOn={props.runOnB} browserOff={props.browserOff} />
           </div>
-          <div class="ab-view" role="group" aria-label="Compare layout">
-            <span class="ab-label">Layout</span>
-            <Segmented label="Compare layout" size="sm" bind:value={props.compareView} options={VIEW_MODES} />
-          </div>
+          {compact.get() ? null : (
+            <div class="ab-view">
+              <span class="ab-label">Layout</span>
+              {layout()}
+            </div>
+          )}
         </div>
       ) : (
         <div class={props.inRail ? 'pg-rail' : 'pg-tools'}>
@@ -299,6 +310,7 @@ css`
   .pick-label { color: var(--text-tertiary); font-size: var(--type-sm-size); }
   .runon-seg { display: flex; }
   .ab-sides { display: grid; gap: var(--space-3); }
+  .ab-sides[hidden] { display: none; }
   .ab-side { display: grid; gap: var(--space-1); min-width: 0; }
   .ab-head { display: flex; align-items: center; gap: var(--space-2); min-height: 24px; }
   .ab-tag {
@@ -360,6 +372,11 @@ css`
     .pg-tools .model-pick { flex: none; }
     .pg-tools .runon { justify-content: space-between; }
     .ab-tools { padding: var(--space-3); }
+    .ab-tools.compact { padding: var(--space-1) var(--space-2); }
+    .ab-tools.compact .ab-view { padding-top: 0; border: 0; }
+    .ab-tools.compact .ab-sides { padding: 0 var(--space-1) var(--space-2); }
+    .ab-view :global(.btn) { min-height: 44px; }
+    .ab-view :global(.btn[aria-expanded='true'] svg) { transform: rotate(90deg); }
     .ab-tools .ab-sides { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
     .aside.tucked { display: none; }
   }

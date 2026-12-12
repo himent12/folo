@@ -9,7 +9,7 @@ import { toast } from '$lib/ui/toast';
 import { imageBlob, sourceImageKey, type Det, type Source } from './predict';
 import { buildTrackExportCsvRows, formatBoxChipText, TRACK_CSV_HEADERS, type TrackExportPayload, type TrackObservation, type TrackTrail } from './tracking';
 import type { CompareViewMode } from './useCompare';
-import { viewportSplitToImagePct, type ZoomState } from './ZoomStage';
+import { splitGeometry, type ZoomState } from './ZoomStage';
 
 export interface AnnotatedLayer { boxes: readonly ViewBox[]; truth?: readonly ViewBox[]; trails?: readonly TrackTrail[]; classes: readonly string[]; labels: boolean; scores: boolean; caption?: string }
 export interface ExportSinglePngOptions { source: Source; src: string | null; width: number; height: number; layer: AnnotatedLayer; filenameBase: string }
@@ -221,7 +221,7 @@ export function usePlaygroundExport(o: {
     const truth = visibleTruthBoxes(o.truthBoxes(), o.truthOnly()), labels = o.labels.peek(), scores = o.scores.peek();
     const filenameBase = buildExportBase(o.shortName(), compare, o.modelA()?.name, o.modelB()?.name);
     const splitPct = compare && view === 'split'
-      ? viewportSplitToImagePct({ splitPct: o.splitPct.peek(), viewportW: o.zoom.viewportW.peek(), viewportH: o.zoom.viewportH.peek(), imgW: d.width, imgH: d.height, z: o.zoom.z.peek(), nx: o.zoom.nx.peek() })
+      ? splitGeometry({ splitPct: o.splitPct.peek(), viewportW: o.zoom.viewportW.peek(), viewportH: o.zoom.viewportH.peek(), imgW: d.width, imgH: d.height, z: o.zoom.z.peek(), nx: o.zoom.nx.peek() }).imagePct
       : o.splitPct.peek();
     exportingPng.set(true);
     try {

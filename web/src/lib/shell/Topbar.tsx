@@ -143,4 +143,5 @@ css`
   }
   /* On narrow phones Appearance stays available in Settings. Reserve room for the destination. */
   @container toolbar (max-width: 332px) { .theme-wrap { display: none; } }
+  @container toolbar (max-width: 376px) { :global(.slot:has(.notice:not(.idle))) ~ .actions .theme-wrap { display: none; } }
 `;
