@@ -67,7 +67,9 @@ export function prEnvelope(curves: readonly (readonly { x: number; y: number }[]
 export const classMetrics = (c: ClassEvaluation) => [{ label: 'Precision', value: metric(c.precision) }, { label: 'Recall', value: metric(c.recall) }];
 
 /** Operating point caption naming `bestF1Conf` when reported; `iou` appends ", IoU 0.50". */
-export function prContext(bestF1Conf: number | null | undefined, iou = true): string {
+export function prContext(ev: Evaluation, iou = true): string | null {
+  const { bestF1Conf } = ev;
+  if (bestF1Conf != null && !buildModelOperatingPoint(ev)) return null;
   const at = bestF1Conf != null && Number.isFinite(bestF1Conf) ? atBestF1(bestF1Conf) : 'at the confidence that maximises mean F1';
   return iou ? `${at}, IoU 0.50` : at;
 }
@@ -229,6 +231,8 @@ export function formatServerCalibration(cal: ThresholdCalibration | undefined | 
   if (!cal || !isUnit(cal.global?.best_conf) || !isUnit(cal.global.best_f1) || cal.global.best_f1 === 0) return null;
   const byClass = new Map<number, (typeof cal.per_class)[number]>();
   for (const c of cal.per_class ?? []) {
+    // A zero-F1 class has no measured optimum. Leave it on the global cutoff.
+    if (!isUnit(c.best_f1) || c.best_f1 === 0) continue;
     if (Number.isInteger(c.class) && c.class >= 0 && isUnit(c.best_conf) && !byClass.has(c.class)) byClass.set(c.class, c);
   }
   const sorted = [...byClass.values()].sort((a, b) => a.class - b.class);

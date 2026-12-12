@@ -58,5 +58,5 @@ export const matrixCounted = (s: EvalSource, images: number, m: MatrixAt | null)
   const at = matrixAtText(m);
   return at ? `Counted ${at} on ${imagesOf(s, images)}.` : `Counted on ${imagesOf(s, images)}, at thresholds this server does not report.`;
 };
-export const matrixVsPr = (m: MatrixAt | null, prAt: string): string =>
-  `${m ? `A predicted box counts when its confidence is above ${conf(m.conf)}, and finds a true box when they overlap by IoU above ${conf(m.iou)}: the matrix's own thresholds.` : 'The matrix counts at its own confidence and IoU thresholds, which this server does not report.'} Precision and recall are read ${prAt}, IoU 0.50, so the diagonal can differ from the per-class recall.`;
+export const matrixVsPr = (m: MatrixAt | null, prAt: string | null): string =>
+  `${m ? `A predicted box counts when its confidence is above ${conf(m.conf)}, and finds a true box when they overlap by IoU above ${conf(m.iou)}: the matrix's own thresholds.` : 'The matrix counts at its own confidence and IoU thresholds, which this server does not report.'} ${prAt ? `Precision and recall are read ${prAt}, IoU 0.50, so the diagonal can differ from the per-class recall.` : 'Validation found no useful confidence threshold at IoU 0.50.'}`;

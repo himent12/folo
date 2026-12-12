@@ -18,7 +18,7 @@ use crate::api::{Model, ModelEval, PrCurve, Split};
 use crate::app::FoloApp;
 use crate::charts::{HoverFn, LineChart, Series, line_chart};
 use crate::controls::{Btn, tip};
-use crate::screens::playground::fmt_threshold;
+use crate::screens::playground::{calibrated_classes, fmt_threshold};
 use crate::store::Load;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
@@ -290,8 +290,9 @@ impl FoloApp {
                     Some("icons/copy.svg"),
                     move |t, _, cx| t.copy_model_calibration_json(&mid_copy, cx),
                 );
-                let extra = cal.per_class.len().saturating_sub(6);
-                let chips = cal.per_class.iter().take(6).map(|ct| {
+                let count = calibrated_classes(&cal).count();
+                let extra = count.saturating_sub(6);
+                let chips = calibrated_classes(&cal).take(6).map(|ct| {
                     row(4.)
                         .pad_xy(6., 2.)
                         .surface(t.bg_inset, t.line_subtle, radius::SM)
@@ -315,6 +316,12 @@ impl FoloApp {
                                     .med(),
                                 )
                                 .children(chips)
+                                .when(count < cal.per_class.len(), |d| {
+                                    d.child(sm_wrap(
+                                        t.text_secondary,
+                                        "Classes with zero F1 use the global cutoff.",
+                                    ))
+                                })
                                 .when(extra > 0, |d| {
                                     d.child(text(ty::XS, t.text_tertiary).child(format!("+{extra} more")))
                                 }),

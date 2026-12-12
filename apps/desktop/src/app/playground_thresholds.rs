@@ -7,8 +7,9 @@ use folo_ui::{Context, Window};
 use crate::api::*;
 use crate::screens::models::{recommended_conf, useful_calibration};
 use crate::screens::playground::{
-    MAX_THRESHOLDS_JSON_BYTES, calibration_to_overrides, export_calibration_json, export_filename,
-    export_thresholds_json, fmt_threshold, map_per_class_to_classes, parse_thresholds_json, round_conf,
+    MAX_THRESHOLDS_JSON_BYTES, calibrated_classes, calibration_to_overrides, export_calibration_json,
+    export_filename, export_thresholds_json, fmt_threshold, map_per_class_to_classes, parse_thresholds_json,
+    round_conf,
 };
 use crate::store::Load;
 use crate::ui::*;
@@ -340,7 +341,11 @@ impl FoloApp {
                             "Global {} · macro F1 {:.3} · {}",
                             fmt_threshold(cal.global.best_conf),
                             cal.macro_f1,
-                            counted(cal.per_class.len() as u64, "class", "classes"),
+                            counted(
+                                calibrated_classes(&cal).count() as u64,
+                                "class override",
+                                "class overrides"
+                            ),
                         );
                         this.store.calibrations.insert(model_id, Load::Ready(cal));
                         if empty {
@@ -388,7 +393,7 @@ impl FoloApp {
         let note = format!(
             "global {} · {}",
             fmt_threshold(cal.global.best_conf),
-            counted(cal.per_class.len() as u64, "class", "classes")
+            counted(calibrated_classes(&cal).count() as u64, "class override", "class overrides")
         );
         let res = export_calibration_json(&cal, classes).map(|json| (json, note));
         self.copy_json_toast(res, "Copied calibrated thresholds JSON", "Threshold copy failed", cx);

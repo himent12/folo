@@ -51,6 +51,7 @@ export function KpiSummary(props: KpiSummaryProps) {
   const kpiOpen = bindable(props, 'kpiOpen');
   const helpOpen = bindable(props, 'helpOpen');
   const fromFile = () => !p.m.run_id;
+  const noCutoff = () => p.m.metrics?.best_f1_conf != null && p.m.metrics.precision === 0 && p.m.metrics.recall === 0;
   const label = () => (fromFile() ? 'Metrics stored with the file' : metricsLabel(p.source));
   const tiles = () => {
     const [m, mm] = [p.m, p.m.metrics];
@@ -60,7 +61,7 @@ export function KpiSummary(props: KpiSummaryProps) {
     return [
       { key: 'map', label: 'mAP50-95', value: metric(mm?.map50_95), sub: where ? `IoU 0.50–0.95 · ${where}` : 'IoU 0.50–0.95' },
       { key: 'map50', label: 'mAP50', value: metric(mm?.map50), sub: 'IoU 0.50' },
-      { key: 'pr', label: 'Precision / Recall', pair: [metric(mm?.precision), metric(mm?.recall)] as const, sub: atBestF1(mm?.best_f1_conf) },
+      { key: 'pr', label: 'Precision / Recall', pair: [metric(mm?.precision), metric(mm?.recall)] as const, sub: noCutoff() ? 'No useful threshold' : atBestF1(mm?.best_f1_conf) },
       { key: 'params', label: 'Parameters', value: pv, unit: pu, sub: `${num(m.flops_g, 1)} GFLOPs` },
       { key: 'size', label: 'File size', value: bv, unit: bu, sub: ['.folo', dtype].filter(Boolean).join(' · ') },
     ] as { key: string; label: string; value?: string; unit?: string; pair?: readonly [string, string]; sub: string }[];
@@ -74,7 +75,7 @@ export function KpiSummary(props: KpiSummaryProps) {
         <dt>Precision, recall</dt>
         <dd>
           Measured at the confidence that gives the best F1 (precision and recall balanced, averaged over classes, at IoU 0.50): the model's best trade-off between missed objects and false boxes.{' '}
-          {p.m.metrics?.best_f1_conf != null ? <>Here conf {conf(p.m.metrics.best_f1_conf)}, from the epoch that wrote these weights.</> : <>This model's file does not say which threshold that was.</>}
+          {noCutoff() ? <>These weights had no correct detections at that point.</> : p.m.metrics?.best_f1_conf != null ? <>Here conf {conf(p.m.metrics.best_f1_conf)}, from the epoch that wrote these weights.</> : <>This model's file does not say which threshold that was.</>}
         </dd>
       </div>
       <div>
@@ -144,7 +145,7 @@ export function ThresholdsBar(props: ThresholdsBarProps) {
         <span class="thr-title">{cal() ? 'Calibrated thresholds' : 'Operating point'}</span>
         <span class="thr-meta num">{cal() ? 'global conf' : 'best-F1 conf'} {formatConfThreshold(globalConf())} · macro-F1 {metric(macroF1())} · {n()} {n() === 1 ? 'class' : 'classes'}</span>
         <span class="thr-hint">
-          {cal() ? 'Server-calibrated 0.001-grid per-class F1 thresholds ready for folo predict --thresholds or Playground.'
+          {cal() ? 'Only classes with a positive F1 get an override. All other classes use the global confidence threshold.'
             : props.canCalibrate ? 'Calibrate via validation for per-class thresholds.json download and Playground overrides, or apply the global threshold now.'
               : <>Measured global best-F1 threshold; run <span class="mono">folo val --save-thresholds</span> for per-class thresholds.json.</>}
         </span>

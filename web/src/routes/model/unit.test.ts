@@ -159,7 +159,7 @@ describe('CLI builders & threshold formatting', () => {
     const raw: ThresholdCalibration = {
       global: { best_conf: 0.38, best_f1: 0.84, precision: 0.86, recall: 0.82 }, macro_f1: 0.87,
       per_class: [
-        { class: 1, best_conf: 0.52, best_f1: 0, precision: 0, recall: 0, truths: 10, preds: 142 },
+        { class: 1, best_conf: 0.52, best_f1: 0.83, precision: 0.85, recall: 0.81, truths: 10, preds: 142 },
         { class: 0, best_conf: 0.28, best_f1: 0.91, precision: 0.92, recall: 0.9, truths: 20, preds: 35 },
       ],
     };
@@ -168,6 +168,13 @@ describe('CLI builders & threshold formatting', () => {
     expect([cal.payload.global.best_conf, cal.payload.macro_f1]).toEqual([0.38, 0.87]);
     expect(cal.payload.per_class.map((c) => [c.class, c.name, c.best_conf, c.preds])).toEqual([[0, 'bolt', 0.28, 35], [1, 'nut', 0.52, 142]]);
     expect(cal.perClassConf).toEqual({ 0: 0.28, 1: 0.52 });
+    const mixed = formatServerCalibration({
+      ...raw, per_class: raw.per_class.map((c) => c.class === 1 ? { ...c, best_conf: 1, best_f1: 0, precision: 0, recall: 0 } : c),
+    }, ['bolt', 'nut'])!;
+    expect(mixed.perClassConf).toEqual({ 0: 0.28 });
+    expect(mixed.payload.per_class.map((c) => c.name)).toEqual(['bolt']);
+    const restored = parseThresholdsJson(JSON.stringify(mixed.payload), ['bolt', 'nut']);
+    expect(restored.ok && [restored.globalConf, restored.perClassConf]).toEqual([0.38, { 0: 0.28 }]);
     const parsed = parseThresholdsJson(JSON.stringify(cal.payload), ['bolt', 'nut']);
     expect(parsed.ok && parsed.globalConf).toBe(0.38);
     expect(parsed.ok && parsed.perClassConf).toEqual({ 0: 0.28, 1: 0.52 });

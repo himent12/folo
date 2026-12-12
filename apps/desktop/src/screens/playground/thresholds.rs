@@ -198,11 +198,17 @@ pub fn export_thresholds_json(
     serialize_thresholds(OperatingPoint { best_conf: g, ..Default::default() }, 0.0, entries)
 }
 
-/// Exports a full calibrated `ThresholdCalibration` with human-readable class names.
+/// Classes with no correct detections tie at every cutoff. They inherit the global
+/// setting instead of getting the evaluator's arbitrary tie-break value.
+pub(crate) fn calibrated_classes(
+    cal: &ThresholdCalibration,
+) -> impl Iterator<Item = &folo_vision::ClassThreshold> {
+    cal.per_class.iter().filter(|c| valid_unit(c.best_conf) && valid_unit(c.best_f1) && c.best_f1 > 0.)
+}
+
+/// Exports measured global and per-class thresholds with human-readable class names.
 pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -> anyhow::Result<String> {
-    let entries = cal
-        .per_class
-        .iter()
+    let entries = calibrated_classes(cal)
         .map(|c| ClassExport {
             class: c.class,
             name: classes.get(c.class as usize).map(String::as_str),
@@ -483,10 +489,8 @@ pub fn calibration_to_overrides(
         return (None, BTreeMap::new());
     }
     let global = valid_unit(cal.global.best_conf).then(|| round_conf(cal.global.best_conf));
-    let map = cal
-        .per_class
-        .iter()
-        .filter(|c| valid_unit(c.best_conf) && (classes.is_empty() || (c.class as usize) < classes.len()))
+    let map = calibrated_classes(cal)
+        .filter(|c| classes.is_empty() || (c.class as usize) < classes.len())
         .map(|c| (c.class, round_conf(c.best_conf)))
         .collect();
     (global, map)
@@ -779,6 +783,26 @@ impl FoloApp {
 mod tests {
     use super::super::test_util::sbox;
     use super::*;
+
+    #[test]
+    fn zero_f1_classes_use_the_global_cutoff_in_playground_and_json() {
+        use folo_vision::ClassThreshold;
+        let classes = ["bolt".into(), "nut".into()];
+        let cal = ThresholdCalibration {
+            global: OperatingPoint { best_conf: 0.38, best_f1: 0.45, ..Default::default() },
+            macro_f1: 0.45,
+            per_class: vec![
+                ClassThreshold { class: 0, best_conf: 0.28, best_f1: 0.9, truths: 10, ..Default::default() },
+                ClassThreshold { class: 1, best_conf: 1., best_f1: 0., truths: 10, ..Default::default() },
+            ],
+        };
+        let (global, overrides) = calibration_to_overrides(&cal, &classes);
+        assert_eq!(overrides, BTreeMap::from([(0, 0.28)]));
+        assert_eq!(effective_conf(global.unwrap(), &overrides, 1), 0.38);
+        let json = export_calibration_json(&cal, &classes).unwrap();
+        let restored = parse_thresholds_json(&json, &classes).unwrap();
+        assert_eq!((restored.global_conf, restored.per_class), (global, overrides));
+    }
 
     #[test]
     fn overrides_remapping_round_trip_parsing_and_formatting() {

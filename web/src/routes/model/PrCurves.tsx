@@ -36,6 +36,7 @@ export default function PrCurves(props: PrCurvesProps) {
   const phoneQuery = new MediaQuery(media.phone, false);
   const narrow = () => phoneQuery.current;
   const side = () => p.view === 'all' && width.get() >= SIDE_MIN;
+  const context = computed(() => prContext(p.ev, false));
   const many = computed(() => p.classes.length > 10);
   const order = computed(() => [...p.ev.perClass].sort((a, b) => (many.get() ? b.instances - a.instances : b.ap50 - a.ap50)));
   const toggle = (i: number) => selected.set((s) => (s.includes(i) ? s.filter((x) => x !== i) : [...s, i]));
@@ -212,7 +213,7 @@ export default function PrCurves(props: PrCurvesProps) {
                           <tr class="detail" class:on={on()} id={`pr-detail-${c().class}`}>
                             <td colspan={COLS_NARROW}>
                               <dl><For each={classMetrics(c())} key={(d) => d.label}>{(d) => <div><dt>{d().label}</dt><dd class="num">{d().value}</dd></div>}</For></dl>
-                              <p class="ctx">{prContext(p.ev.bestF1Conf)}</p>
+                              <p class="ctx">{prContext(p.ev) ?? 'No useful confidence threshold at IoU 0.50'}</p>
                             </td>
                           </tr>
                         ) : null}
@@ -226,7 +227,7 @@ export default function PrCurves(props: PrCurvesProps) {
           {!query.get() && !side() && listed.get().length > ROWS_MAX ? (
             <button type="button" class="more" aria-expanded={all.get()} onclick={() => all.set(!all.get())}>{all.get() ? `Show the first ${ROWS_MAX}` : `Show all ${listed.get().length}`}</button>
           ) : null}
-          <p class="foot">Evaluated on {imagesOf(p.ev.source, p.ev.images)} at IoU 0.50. Precision and recall {prContext(p.ev.bestF1Conf, false)}; instances are ground-truth boxes per class.</p>
+          <p class="foot">Evaluated on {imagesOf(p.ev.source, p.ev.images)} at IoU 0.50. {context.get() ? <>Precision and recall {context.get()}. </> : null}Instances are ground-truth boxes per class.</p>
         </div>
       </div>
     </div>

@@ -53,7 +53,10 @@ pub(crate) fn recommended_conf(m: &Model, ev: Option<&ModelEval>) -> Option<f32>
 
 /// A calibration must have measured a useful point before we offer it for inference.
 pub(crate) fn useful_calibration(cal: &folo_vision::ThresholdCalibration) -> bool {
-    !cal.is_empty() && cal.global.best_f1 > 0.
+    (0.0..=1.0).contains(&cal.global.best_conf)
+        && (0.0..=1.0).contains(&cal.global.best_f1)
+        && cal.global.best_f1 > 0.
+        && crate::screens::playground::calibrated_classes(cal).next().is_some()
 }
 
 /// Concise zero-wrapper layout/border shorthands over `folo_ui::Styled`.
