@@ -13,6 +13,8 @@ pub(super) struct DeviceLoss {
     pub(super) reason: Option<String>,
     active: usize,
     destroy_requested: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    drain_pending: bool,
 }
 
 pub(super) struct DeviceUse<'a>(&'a GpuContext);
@@ -32,13 +34,26 @@ impl GpuContext {
     /// Submits the open batch, waits until the GPU is idle (no-op wait in browser), and reports captured errors.
     pub fn sync(&self) -> Result<()> {
         self.flush();
-        self.wait_idle()?;
+        let idle = self.wait_idle();
+        // Like a normal sync, drive submitted-work callbacks even if the
+        // device was explicitly destroyed. Never start this poll from
+        // destroy_device or a guard's destructor: callers can be inside
+        // a raw wgpu callback and hold locks that the next callback needs.
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(idle, Err(GpuError::DeviceLost(_))) {
+            let drain = std::mem::take(&mut lock_unpoison(&self.inner.lost).drain_pending);
+            if drain {
+                let _ = self.poll_driver(wgpu::PollType::wait_indefinitely());
+            }
+        }
+        idle?;
         self.take_error()
     }
 
     /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
-    /// Clones see the loss immediately. Teardown and the native callback drain
-    /// wait for active queue work, polls and mapped FOLO callbacks to return.
+    /// Clones see the loss immediately. Teardown waits for active queue work,
+    /// polls and mapped FOLO callbacks to return. Destruction does not poll.
+    /// On native targets, call [`Self::sync`] afterwards to drain submitted-work callbacks.
     pub fn destroy_device(&self) {
         let mut loss = lock_unpoison(&self.inner.lost);
         if loss.destroy_requested {
@@ -64,10 +79,10 @@ impl GpuContext {
 
     fn finish_destroy(&self) {
         self.inner.device.destroy();
-        // Later waits short-circuit on loss. Give wgpu a chance to release resources
-        // and run pending callbacks here, with the normal panic guard still in place.
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.poll_driver(wgpu::PollType::wait_indefinitely());
+        {
+            lock_unpoison(&self.inner.lost).drain_pending = true;
+        }
     }
 
     pub(super) fn wait_idle(&self) -> Result<()> {
@@ -145,7 +160,7 @@ impl GpuContext {
 
     fn poll_status(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> {
         // An ordinary poll can drive callbacks that request destruction.
-        // Wait for those callbacks to unwind before the final native drain.
+        // Let those callbacks unwind before telling wgpu to destroy the device.
         let _poll = self.device_use()?;
         self.poll_driver(how)
     }

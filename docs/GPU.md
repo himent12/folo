@@ -59,8 +59,9 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   the mapping succeeded before destruction. A callback using a mapped FOLO read or upload can request
   destruction through another clone. FOLO keeps the bytes valid while any mapped view is in use. It defers
   teardown until mapped views, queue writes, submissions and callbacks driven by FOLO polls have finished.
-  New writes fail after loss, even when a callback requested destruction during a flush. On native targets, teardown
-  drains callbacks for work already submitted. In folo-core, `folo_gpu::is_device_lost` recognises the backend error.
+  New writes fail after loss, even when a callback requested destruction during a flush. Destruction itself never
+  polls the device. On native targets, `ctx.sync()` after teardown drains callbacks for work already submitted
+  before returning the loss. In folo-core, `folo_gpu::is_device_lost` recognises the backend error.
 
 ### Buffer pool
 

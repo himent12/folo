@@ -255,6 +255,8 @@ fn destroy_device_drains_after_profile_locks_are_released() {
     ctx.clear(buf.raw(), 256);
     ctx.flush();
     assert!(ctx.lost_reason().is_some());
+    assert!(check.try_recv().is_err(), "flush must not recurse into the second callback");
+    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
     assert_eq!(check.try_recv(), Ok(true), "teardown callback needs both locks");
 }
 

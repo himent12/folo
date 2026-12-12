@@ -127,6 +127,15 @@ fn destroy_device_drives_submitted_callbacks() {
 
 #[test]
 fn destroy_device_waits_for_poll_callbacks() {
+    check_poll_callback(false);
+}
+
+#[test]
+fn destroy_device_inside_raw_poll_does_not_reenter_wgpu() {
+    check_poll_callback(true);
+}
+
+fn check_poll_callback(raw_poll: bool) {
     let ctx = private_gpu!();
     ctx.sync().unwrap();
     let other = ctx.clone();
@@ -140,6 +149,11 @@ fn destroy_device_waits_for_poll_callbacks() {
         });
         other.destroy_device();
     });
+    if raw_poll {
+        let _ = ctx.wgpu_device().poll(wgpu::PollType::wait_indefinitely());
+        assert!(ctx.lost_reason().is_some());
+        assert!(check.try_recv().is_err(), "destruction started another poll");
+    }
     assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
     assert_eq!(check.try_recv(), Ok(true), "teardown re-entered a running callback");
 }
@@ -156,10 +170,13 @@ fn destroy_device_waits_for_mapped_callbacks() {
         });
         other.destroy_device();
         assert!(other.lost_reason().is_some());
+        assert!(matches!(other.sync(), Err(GpuError::DeviceLost(_))));
         assert!(check.try_recv().is_err(), "teardown ran inside the mapped callback");
         assert_eq!(bytes, [7u8; 64]);
     });
     assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_err(), "releasing a mapped view must not drive callbacks");
+    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
     assert!(check.try_recv().is_ok(), "teardown did not resume after the last view");
 }
 
@@ -186,6 +203,8 @@ fn destroy_device_discards_work_during_a_mapped_read() {
         assert_eq!(bytes, [7u8; 64]);
     });
     assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_err());
+    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
     assert_eq!(check.try_recv(), Ok(true));
 }
 
@@ -211,6 +230,8 @@ fn destroy_device_defers_until_the_outermost_read() {
         assert_eq!(outer_bytes, [7u8; 64]);
     });
     assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_err(), "releasing a mapped view must not drive callbacks");
+    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
     assert!(check.try_recv().is_ok());
 }
 
@@ -227,6 +248,8 @@ fn destroy_device_keeps_upload_bytes_valid() {
         bytes.fill(7);
     });
     assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_err(), "releasing a mapped view must not drive callbacks");
+    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
     assert!(check.try_recv().is_ok());
 }
 
