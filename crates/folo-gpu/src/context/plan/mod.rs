@@ -467,6 +467,7 @@ impl GpuContext {
             });
         }
         if let Some(u) = &uniform {
+            let _write = self.device_use()?;
             self.inner.queue.write_buffer(u, 0, &bytes);
         }
         Ok(Frozen { steps, dynamic, uniform })

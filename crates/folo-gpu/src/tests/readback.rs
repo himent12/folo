@@ -126,6 +126,25 @@ fn destroy_device_drives_submitted_callbacks() {
 }
 
 #[test]
+fn destroy_device_waits_for_poll_callbacks() {
+    let ctx = private_gpu!();
+    ctx.sync().unwrap();
+    let other = ctx.clone();
+    let (done, check) = std::sync::mpsc::channel();
+    ctx.queue().on_submitted_work_done(move || {
+        let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let _held = lock.lock().unwrap();
+        let probe = lock.clone();
+        other.queue().on_submitted_work_done(move || {
+            let _ = done.send(probe.try_lock().is_ok());
+        });
+        other.destroy_device();
+    });
+    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert_eq!(check.try_recv(), Ok(true), "teardown re-entered a running callback");
+}
+
+#[test]
 fn destroy_device_waits_for_mapped_callbacks() {
     let ctx = private_gpu!();
     let buf = ctx.upload(&[7u8; 64]).unwrap();
@@ -159,6 +178,7 @@ fn destroy_device_discards_work_during_a_mapped_read() {
             let _ = done.send(probe.profile_idle());
         });
         ctx.destroy_device();
+        assert!(matches!(ctx.write(&buf, 0, &[8u8; 64]), Err(GpuError::DeviceLost(_))));
         ctx.clear(buf.raw(), 64);
         ctx.flush();
         assert_eq!(ctx.work_stats().submissions, before);

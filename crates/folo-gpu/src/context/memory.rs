@@ -276,6 +276,7 @@ impl GpuContext {
             false,
         )?;
         if !words.is_empty() {
+            let _write = self.device_use()?;
             self.inner.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&words));
         }
         let mut cache = lock_unpoison(&self.inner.anchors);
@@ -613,6 +614,9 @@ impl GpuContext {
         let out = self.alloc(len4)?;
         let captured = self.copy_recorded(&buf, 0, out.raw(), 0, len4);
         self.flush();
+        if let Some(why) = self.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
         if !captured {
             self.recycle_staging(buf, generation);
         }
@@ -622,6 +626,9 @@ impl GpuContext {
     /// Copies `staged` into a new pooled storage buffer in stream order (no submission, no wait).
     pub fn upload_staged(&self, staged: &Staged) -> Result<GpuBuffer> {
         self.record_taint("an upload");
+        if let Some(why) = self.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
         let out = self.alloc(staged.len.max(1))?;
         let len = staged.len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         let buf = staged.buf.as_ref().expect("live Staged holds its buffer");
@@ -650,6 +657,9 @@ impl GpuContext {
         self.record_taint("an upload");
         // Flush first so `write_buffer` cannot overtake unsubmitted commands reading `buf`.
         self.flush();
+        // A flush can run a callback which requests destruction. Check
+        // after it returns and before queuing any bytes on the device.
+        let _write = self.device_use()?;
         if data.len().is_multiple_of(4) {
             self.inner.queue.write_buffer(buf.raw(), offset, data);
         } else {

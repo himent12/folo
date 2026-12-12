@@ -6,7 +6,7 @@ use super::{FIRST_DISPATCHES_PER_BATCH, GpuContext};
 use crate::error::{GpuError, Result};
 use crate::lock_unpoison;
 
-/// Coordinates explicit destruction with submissions and host access to mapped buffers.
+/// Coordinates explicit destruction with queue writes, submissions, polls and mapped buffers.
 /// Keep the counter and the loss check under the same lock, never the callback.
 #[derive(Default)]
 pub(super) struct DeviceLoss {
@@ -38,7 +38,7 @@ impl GpuContext {
 
     /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
     /// Clones see the loss immediately. Teardown and the native callback drain
-    /// wait for active submissions and mapped FOLO callbacks to return.
+    /// wait for active queue work, polls and mapped FOLO callbacks to return.
     pub fn destroy_device(&self) {
         let mut loss = lock_unpoison(&self.inner.lost);
         if loss.destroy_requested {
@@ -52,7 +52,7 @@ impl GpuContext {
         }
     }
 
-    /// Delay teardown while submitting or borrowing a mapped byte slice.
+    /// Delay teardown while using the queue, running callbacks or borrowing a mapped byte slice.
     pub(super) fn device_use(&self) -> Result<DeviceUse<'_>> {
         let mut loss = lock_unpoison(&self.inner.lost);
         if let Some(why) = &loss.reason {
@@ -144,9 +144,9 @@ impl GpuContext {
     }
 
     fn poll_status(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> {
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        // An ordinary poll can drive callbacks that request destruction.
+        // Wait for those callbacks to unwind before the final native drain.
+        let _poll = self.device_use()?;
         self.poll_driver(how)
     }
 

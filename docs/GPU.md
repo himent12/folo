@@ -58,7 +58,8 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   profiling labels, including during plan replay. Later waits and attempts to collect pending readbacks fail even if
   the mapping succeeded before destruction. A callback using a mapped FOLO read or upload can request
   destruction through another clone. FOLO keeps the bytes valid while any mapped view is in use. It defers
-  teardown until those views and active submissions have released their locks. On native targets, teardown
+  teardown until mapped views, queue writes, submissions and callbacks driven by FOLO polls have finished.
+  New writes fail after loss, even when a callback requested destruction during a flush. On native targets, teardown
   drains callbacks for work already submitted. In folo-core, `folo_gpu::is_device_lost` recognises the backend error.
 
 ### Buffer pool
