@@ -215,14 +215,25 @@ impl Exec {
 
     // Even a cancellable provider can have a request in flight. Release the rest of
     // the group independently of that request, before the launch threads are joined.
-    fn watch_launch(&self, done: mpsc::Receiver<()>) {
+    fn watch_launch(&self, done: mpsc::Receiver<()>) -> Vec<String> {
+        let mut claimed = Vec::new();
         while let Err(RecvTimeoutError::Timeout) = done.recv_timeout(Duration::from_millis(100)) {
+            if self.phase_now() == folo_api::CloudPhase::Training {
+                break;
+            }
             if let Err(halt) = self.interrupted() {
-                let _ = self.launch_error.as_ref().expect("preparing group").set(halt);
+                let reason = self.launch_error.as_ref().expect("preparing group").get_or_init(|| halt);
                 let members = self.core.ledger.list_without_pruning();
                 thread::scope(|scope| {
                     for record in &members {
                         if record.run_id.as_deref() == Some(self.entry.id()) && record.status.is_alive() {
+                            // Claim atomically before deletion. A manual termination
+                            // that won the race must still block automatic replacement.
+                            if matches!(reason, Halt::Preempted(_))
+                                && self.core.ledger.begin_release(&record.id).unwrap_or(false)
+                            {
+                                claimed.push(record.id.clone());
+                            }
                             scope.spawn(|| {
                                 // Release and the reaper retry unconfirmed or late allocations.
                                 let _ = self.core.terminate_once(&record.id);
@@ -230,9 +241,10 @@ impl Exec {
                         }
                     }
                 });
-                return;
+                break;
             }
         }
+        claimed
     }
 
     fn configure(&self, client: &Client, assignment: &Assignment) -> Result<(), Halt> {
@@ -264,19 +276,44 @@ impl Exec {
         self.ensure_deadline()?;
         self.info(format!("starting {size} paid Colab GPU runtimes for one model, {images} training images per epoch, {} total wall time", self.hours()));
         self.launch_error = Some(Arc::new(OnceLock::new()));
-        let prepared = thread::scope(|scope| {
+        // Keep watching through the last balance check and the launch of every
+        // trainer. A slow provider call must not keep the group alive on shutdown.
+        let (started, claimed) = thread::scope(|scope| {
             let monitor = self.follower();
             let (completion, done) = mpsc::channel();
-            scope.spawn(move || monitor.watch_launch(done));
+            let watcher = scope.spawn(move || monitor.watch_launch(done));
+            let started = self.launch_group(release, ds, size, images);
+            drop(completion);
+            (started, watcher.join().expect("swarm launch supervisor"))
+        });
+        // Release still owns cleanup and accounting. Recovery checks for manual
+        // termination only on instances the supervisor did not release itself.
+        self.private.instance_id.take_if(|id| claimed.contains(id));
+        self.private.swarm_instances.retain(|id| !claimed.contains(id));
+        if let Some(halt) = self.launch_error.take().and_then(|first| first.get().cloned()) {
+            // The final POST can return successfully after the watcher cancelled
+            // startup. Never hand that already-released group to restart recovery.
+            return Err(match halt {
+                Halt::LetGo => Halt::Stopped("server shutdown during Colab swarm startup".into()),
+                other => other,
+            });
+        }
+        self.train(&started?)
+    }
+
+    fn launch_group(
+        &mut self,
+        release: &mut Release,
+        ds: LoadedDataset,
+        size: usize,
+        images: usize,
+    ) -> Result<Client, Halt> {
+        let ((client, synced), others) = thread::scope(|scope| {
             let dataset = &ds;
             let followers: Vec<_> = (1..size)
                 .map(|_| {
                     let mut worker = self.follower();
-                    // Keep supervision alive if the leader or an earlier join exits with
-                    // an error while this worker is still inside its provider request.
-                    let guard = completion.clone();
                     scope.spawn(move || {
-                        let _pending = guard;
                         let (client, synced) = worker.prepare_worker(dataset, None)?;
                         Ok((worker, client, synced))
                     })
@@ -287,15 +324,12 @@ impl Exec {
                 .into_iter()
                 .map(|h| h.join().expect("swarm worker launch"))
                 .collect::<Result<Vec<_>, Halt>>()?;
-            Ok((lead, others))
-        });
-        if let Some(halt) = self.launch_error.take().and_then(|first| first.get().cloned()) {
-            return Err(halt);
-        }
+            Ok::<_, Halt>((lead, others))
+        })?;
         drop(ds);
-        let ((client, synced), others) = prepared?;
         self.interrupted()?;
         self.check_balance()?;
+        self.interrupted()?;
         let remaining = self.ensure_deadline()?.as_secs_f64().ceil() as u64;
         let budget_s = remaining.clamp(1, folo_api::MAX_MAX_HOURS as u64 * 3600);
         let run = self.entry.run();
@@ -322,7 +356,7 @@ impl Exec {
             "all {size} GPUs ready. Each trains a distinct shard, GPU 1 validates and checkpoints"
         ));
         self.start_worker_run(&client, synced)?;
-        self.train(&client)
+        Ok(client)
     }
 
     /// Only replace a failed group when Colab confirms a peer disappeared. Configuration

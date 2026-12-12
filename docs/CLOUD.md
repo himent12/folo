@@ -360,10 +360,11 @@ additional time. An absent USD price does not mean free compute. FOLO checks the
 before allocating, again before training and about once a minute while following training. A missing or
 empty balance blocks startup. During training FOLO retries temporary errors up to three times while still
 following the run. These checks continue even if a metrics download stalls. If the balance stays unknown
-or is empty, FOLO asks the leader to stop and tries to save both `last.folo` and `best.folo` independently
-before releasing the group. Keep the controller online to enforce
-the limit and confirm deletion. If the controller
-goes offline, the workers can keep training. Restart it on the same data directory to resume supervision.
+or is empty, FOLO asks the leader to stop. Once the leader stops, FOLO queues the followers for deletion
+and tries to save both `last.folo` and `best.folo` independently, even if final metrics are unavailable.
+Each file has a 90-second download budget including retries. Stop, collection and deletion can extend
+billing past the training limit. Keep the controller online to enforce that limit and confirm deletion.
+If it goes offline, the workers can keep training. Restart it on the same data directory to resume supervision.
 Check Colab's runtime manager if the controller cannot reconnect.
 
 The fastest startup uses a tagged Linux release or a trusted `worker_base_url` mirror of a matching release.

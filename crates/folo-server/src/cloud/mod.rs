@@ -52,6 +52,8 @@ pub struct Tuning {
     pub checkpoint_every: Duration,
     /// Interval between paid Colab balance and follower checks during training.
     pub swarm_check_every: Duration,
+    /// Whole-transfer budget for each of the leader's two final checkpoint downloads.
+    pub swarm_checkpoint_timeout: Duration,
     pub reaper_every: Duration,
     pub unseen_every: Duration,
     pub unseen_late_every: Duration,
@@ -73,6 +75,7 @@ impl Default for Tuning {
             remote_boot_timeout: s(60),
             checkpoint_every: s(600),
             swarm_check_every: s(60),
+            swarm_checkpoint_timeout: s(90),
             reaper_every: s(30),
             unseen_every: s(600),
             unseen_late_every: s(3600),

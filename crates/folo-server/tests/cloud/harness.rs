@@ -73,6 +73,7 @@ pub(super) struct Gates {
     pub(super) weights_held: AtomicU32,
     pub(super) metrics: AtomicBool,
     pub(super) metrics_held: AtomicU32,
+    pub(super) metrics_down: AtomicBool,
     pub(super) stop_requests: AtomicU32,
 }
 
@@ -93,6 +94,9 @@ async fn proxy_gate(
     let path = req.uri().path().to_string();
     if path.ends_with("/metrics") {
         hold_while(&g.metrics, &g.metrics_held).await;
+        if g.metrics_down.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
     if path.ends_with("/stop") {
         g.stop_requests.fetch_add(1, Ordering::SeqCst);

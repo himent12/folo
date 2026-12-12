@@ -555,7 +555,7 @@ impl Exec {
             return Err(failed("cloud_instance_lost", format!("{why}; {reason}")));
         };
         if let Some(id) = self.private.instance_id.as_deref()
-            && !self.core.ledger.begin_preemption_release(id).unwrap_or(false)
+            && !self.core.ledger.begin_release(id).unwrap_or(false)
         {
             return Err(self.lost_by_hand());
         }
@@ -643,15 +643,15 @@ mod tests {
     }
 
     #[test]
-    fn begin_preemption_release_detects_manual_termination_race() {
+    fn begin_release_detects_manual_termination_race() {
         let dir = folo_test_support::TestDir::new("cloud-begin-preemption-release");
         let cloud = dir.join("cloud");
         let l = crate::cloud::ledger::Ledger::new(&cloud, cloud.join(".lock"), vec![]);
         let a = l.create("cc_1", "p", "run_1", &test_offer(Some(1.0)), None, None).unwrap();
         l.update(&a.id, |i| i.status = folo_api::CloudInstanceStatus::Running).unwrap();
-        assert!(l.begin_preemption_release(&a.id).unwrap());
+        assert!(l.begin_release(&a.id).unwrap());
         assert_eq!(l.get(&a.id).unwrap().status, folo_api::CloudInstanceStatus::Terminating);
-        assert!(!l.begin_preemption_release(&a.id).unwrap());
+        assert!(!l.begin_release(&a.id).unwrap());
     }
 
     #[test]

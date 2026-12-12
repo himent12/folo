@@ -91,7 +91,9 @@ impl Exec {
             if let Some(requested_at) = stop_requested_at {
                 let stop_deadline = requested_at + t.lost_grace;
                 if Instant::now() >= stop_deadline {
-                    if unreachable.is_some_and(|u| u.elapsed() >= t.lost_grace / 2) {
+                    if unreachable.is_some_and(|u| u.elapsed() >= t.lost_grace / 2)
+                        && !(stop_acked && self.swarm_size() > 1)
+                    {
                         return Err(failed(
                             "cloud_instance_lost",
                             "the worker stopped answering before the run could be stopped and collected; the \
@@ -179,12 +181,15 @@ impl Exec {
             }
             self.wait(wait)?;
         };
-        let outcome = self.collect(client, &run_id, end, time_up)?;
-        if outcome.status == folo_api::RunStatus::Failed && reason.get().is_none() && self.follower_lost()? {
+        // Confirm provider loss before releasing followers for final collection.
+        if end.as_ref().is_some_and(|r| r.status == folo_api::RunStatus::Failed)
+            && reason.get().is_none()
+            && self.follower_lost()?
+        {
             let msg = "a Colab swarm worker disappeared";
-            return Err(self.preempt_or_lost(stop_requested_at.is_none(), msg.into(), msg.into()));
+            let _ = reason.set(self.preempt_or_lost(stop_requested_at.is_none(), msg.into(), msg.into()));
         }
-        Ok(outcome)
+        self.collect(client, &run_id, end, time_up)
     }
 
     pub(super) fn instance_state(&self) -> Option<InstanceState> {

@@ -80,6 +80,26 @@ fn stopping_releases_the_ready_gpu_while_another_allocation_is_still_in_flight()
 }
 
 #[test]
+fn swarm_shutdown_releases_the_group_while_the_second_balance_check_is_held() {
+    let e = Env::new("cloud-swarm-shutdown-before-training");
+    e.cloud.swarm.store(true, Ordering::SeqCst);
+    e.cloud.hold_after(Call::Balance, 1);
+    let run = e.store.create_run(config(&e, 2)).unwrap();
+    until("second balance check", || (e.cloud.calls(Call::Balance) == 2).then_some(()));
+    assert_eq!(e.cloud.live(), 2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| e.store.shutdown());
+        super::harness::wait_sync("release before balance reply", Duration::from_secs(15), || {
+            (e.cloud.live() == 0).then_some(())
+        });
+        e.cloud.release(Call::Balance);
+    });
+    let done = e.finish(&run.id);
+    assert_eq!((done.status, phase(&done)), (RunStatus::Stopped, CloudPhase::Released));
+    assert!(e.metrics(&run.id).steps.is_empty());
+}
+
+#[test]
 fn exhausted_balance_after_provisioning_releases_the_group_before_training() {
     let e = Env::new("cloud-swarm-balance");
     e.cloud.swarm.store(true, Ordering::SeqCst);
@@ -230,8 +250,11 @@ fn swarm_stops_during_a_stalled_mirror_and_recovers_best_when_last_cannot_publis
     std::fs::create_dir(weights.join(".last.folo.final.download")).unwrap();
     e.cloud.fail(Call::Balance, Fault::Fail(ErrorKind::Refused), 1);
     until("independent stop request", || (gates.stop_requests.load(Ordering::SeqCst) > 0).then_some(()));
+    // Even the terminal status poll will now fail to fetch telemetry.
+    gates.metrics_down.store(true, Ordering::SeqCst);
     gates.metrics.store(false, Ordering::SeqCst);
     let done = e.finish(&id);
+    assert!(e.logged(&id, "final metrics or logs were unavailable"));
     assert_eq!((done.status, done.error_code.as_deref()), (RunStatus::Failed, Some("cloud_refused")));
     let error = done.error.unwrap();
     assert!(error.contains("Balance") && error.contains("last.folo"), "{error}");
@@ -239,6 +262,33 @@ fn swarm_stops_during_a_stalled_mirror_and_recovers_best_when_last_cannot_publis
         folo_nn::io::ModelFile::open(weights.join(file)).unwrap();
     }
     assert_eq!(e.cloud.live(), 0);
+}
+
+#[test]
+#[ignore = "manual multi-runtime balance and checkpoint acceptance (docs/CLOUD.md)"]
+fn swarm_releases_followers_during_bounded_final_downloads() {
+    let e = Env::tuning("cloud-swarm-slow-weights", |t| {
+        t.swarm_checkpoint_timeout = Duration::from_millis(750);
+    });
+    let id = held_pair(&e);
+    let gates = &e.cloud.gates;
+    gates.weights.store(true, Ordering::SeqCst);
+    e.store.stop_run(&id).unwrap();
+    super::harness::wait_sync("leader collecting alone", Duration::from_secs(15), || {
+        (gates.weights_held.load(Ordering::SeqCst) > 0 && e.cloud.live() == 1).then_some(())
+    });
+    super::harness::wait_sync("both downloads expired", Duration::from_secs(15), || {
+        (e.cloud.live() == 0).then_some(())
+    });
+    gates.weights.store(false, Ordering::SeqCst);
+    let done = e.finish(&id);
+    assert_eq!(done.error_code.as_deref(), Some("cloud_sync_failed"));
+    let error = done.error.unwrap();
+    assert!(
+        error.contains("last.folo") && error.contains("best.folo") && error.contains("timed out"),
+        "{error}"
+    );
+    assert!(e.weights(&id).join("last.folo").is_file());
 }
 
 #[test]
@@ -295,6 +345,35 @@ fn swarm_recovers_when_the_leader_also_disappears_while_draining() {
     let done = e.finish(&id);
     assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&e.store, &id));
     assert_eq!((epochs(&e.metrics(&id)), e.cloud.live(), e.instances().len()), (vec![1, 2], 0, 4));
+}
+
+#[test]
+#[ignore = "manual multi-runtime lifecycle acceptance (docs/CLOUD.md)"]
+fn swarm_startup_cleanup_during_preemption_does_not_cancel_checkpoint_recovery() {
+    let e = Env::new("cloud-swarm-preempt-on-resume");
+    let id = held_pair(&e);
+    e.store.stop_run(&id).unwrap();
+    assert_eq!(e.finish(&id).status, RunStatus::Stopped);
+    e.cloud.hold_epochs(false);
+    // On resume hold one allocation and lose the other GPU during its upload.
+    // The launch supervisor must release both even if the leader is the held rank.
+    e.cloud.hold_after(Call::Launch, 3);
+    e.cloud.gates.uploads.store(true, Ordering::SeqCst);
+    e.store.resume_run(&id, &Default::default()).unwrap();
+    until("one allocation and one upload pending", || {
+        (e.cloud.calls(Call::Launch) == 4 && e.cloud.gates.uploads_held.load(Ordering::SeqCst) > 0)
+            .then_some(())
+    });
+    e.cloud.kill(2);
+    e.cloud.gates.uploads.store(false, Ordering::SeqCst);
+    super::harness::wait_sync("launch watcher released the lost rank", Duration::from_secs(15), || {
+        (e.cloud.calls_with(Call::Terminate, "pod-3") > 0).then_some(())
+    });
+    e.cloud.release(Call::Launch);
+    let done = e.finish(&id);
+    assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&e.store, &id));
+    assert!(e.logged(&id, "auto-resuming from synced checkpoint"));
+    assert_eq!((epochs(&e.metrics(&id)), e.cloud.live(), e.instances().len()), (vec![1, 2], 0, 6));
 }
 
 #[test]
