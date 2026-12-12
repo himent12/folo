@@ -515,7 +515,8 @@ describe('ExportDialog', () => {
     expect(predPre.textContent).toContain('--tile 640 --tile-overlap 0.2');
     for (const [label, want] of [['TTA', 'folo predict --model D:/folo/models/shapes-n-best.folo <images> --tta'], ['ByteTrack', 'folo predict --model D:/folo/models/shapes-n-best.folo <frames_dir> --track']] as const) { click(radio(label, predGroup)); expect(predPre.textContent).toBe(want); }
     expect(quantPre.textContent).toBe('folo quantize --model D:/folo/models/shapes-n-best.folo --data <dataset> --f32-policy auto --max-f32-macs 0.05 --sqnr-threshold 35');
-    for (const [label, want] of [['10% f32', '--max-f32-macs 0.10 --sqnr-threshold 40'], ['P5 tail', 'folo quantize --model D:/folo/models/shapes-n-best.folo --data <dataset> --f32-policy p5-tail'], ['Full int8', 'folo quantize --model D:/folo/models/shapes-n-best.folo --data <dataset> --f32-policy none']] as const) { click(radio(label, quantGroup)); expect(quantPre.textContent).toContain(want); }
+    click(radio('10% f32', quantGroup)); expect(quantPre.textContent).toContain('--max-f32-macs 0.10 --sqnr-threshold 40');
+    for (const [label, want] of [['P5 tail', 'folo quantize --model D:/folo/models/shapes-n-best.folo --data <dataset> --f32-policy p5-tail'], ['Full int8', 'folo quantize --model D:/folo/models/shapes-n-best.folo --data <dataset> --f32-policy none']] as const) { click(radio(label, quantGroup)); expect(quantPre.textContent).toBe(want); }
   });
 });
 

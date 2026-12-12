@@ -240,19 +240,21 @@ export default function ExportDialog(props: { model: Model; open?: boolean; data
 
   return (
     <Dialog bind:open={open} title="Export model" description={`Write ${model().name} to a file you can deploy.`} onclose={() => { if (phase.peek() !== 'running') reset(); }} status={status} footer={() => (
-      phase.get() === 'done' ? (
-        <>
-          <button type="button" class="another" onclick={exportAnother}>Export another</button>
-          {demo.get() ? <><Button onclick={close}>Done</Button><Button variant="primary" icon={Plug} href={href('/settings')} onclick={close}>Connect to a server</Button></> : <Button variant="primary" onclick={close}>Done</Button>}
-        </>
-      ) : (
-        <>
-          <Button variant="ghost" onclick={close}>Cancel</Button>
-          <Button variant="primary" icon={Download} loading={phase.get() === 'running' || checkingOnnx.get()} disabled={onnxCapsFailed.get()} onclick={start}>
-            {checkingOnnx.get() ? 'Checking server…' : phase.get() === 'error' ? 'Retry' : direct.get() ? <>Download <span class="mono file">{directName.get()}</span></> : 'Export'}
-          </Button>
-        </>
-      )
+      <>
+        {phase.get() === 'done' ? (
+          <>
+            <button type="button" class="another" onclick={exportAnother}>Export another</button>
+            {demo.get() ? <><Button onclick={close}>Done</Button><Button variant="primary" icon={Plug} href={href('/settings')} onclick={close}>Connect to a server</Button></> : <Button variant="primary" onclick={close}>Done</Button>}
+          </>
+        ) : (
+          <>
+            <Button variant="ghost" onclick={close}>Cancel</Button>
+            <Button variant="primary" icon={Download} loading={phase.get() === 'running' || checkingOnnx.get()} disabled={onnxCapsFailed.get()} onclick={start}>
+              {checkingOnnx.get() ? 'Checking server…' : phase.get() === 'error' ? 'Retry' : direct.get() ? <>Download <span class="mono file">{directName.get()}</span></> : 'Export'}
+            </Button>
+          </>
+        )}
+      </>
     )}>
       <p class="sr-only" role="status" ref={(e) => (statusEl = e)}>{announcement.get()}</p>
       {phase.get() === 'done' && (demo.get() || file.get() || result.get()) ? (

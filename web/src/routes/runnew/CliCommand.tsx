@@ -18,7 +18,7 @@ export default function CliCommand(props: CliCommandProps) {
   const autoActive = computed(() => autoBatch.get() && !autoDisabled.get());
   const shown = computed(() => (autoActive.get() ? withAutoBatch(props.cliParts, props.cli) : { parts: props.cliParts, line: props.cli }));
   const copy = async (text: string, done: string) => { try { await navigator.clipboard.writeText(text); toast.success(done); } catch (err) { toast.error(err, 'Could not copy'); } };
-  const blocked = () => props.pending ?? (props.seedMissing ? 'Enter a seed first: the command needs one.' : props.cloudBlocked ?? null);
+  const blocked = () => props.pending || (props.seedMissing ? 'Enter a seed first: the command needs one.' : props.cloudBlocked ?? null);
   const copyLabel = () => (props.cliPlaceholder ? 'Copy template' : 'Copy command');
 
   return (

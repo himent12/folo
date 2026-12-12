@@ -136,7 +136,11 @@ export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; k
   const reason = computed(() => (connecting() ? 'Connecting to server' : (missing.get() ?? (shownError.get() ? (FIX[shownError.get()!] ?? null) : null))));
 
   const reset = () => { error.set(undefined); touched.set(false); };
-  const onclose = () => { const w = work.peek(); if (w) toast.info(`Still ${w.what[0]!.toLowerCase()}${w.what.slice(1)}`, 'It goes on in the background. A note here will say when it is done.'); };
+  const onclose = () => {
+    const w = work.peek();
+    // page-level: the dialog has just closed; the toast tells the user the background work continues.
+    if (w) toast.info(`Still ${w.what[0]!.toLowerCase()}${w.what.slice(1)}`, 'It goes on in the background. A note here will say when it is done.');
+  };
   effect(() => { if (!open.get()) { reset(); detach(); } });
 
   function focusFirstInvalid() {
@@ -189,7 +193,10 @@ export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; k
         if (hub.epoch !== epoch || connecting()) return;
         if (here()) error.set(err);
         else if (showing()) status.error(err, failTitle);
-        else toast.error(err, failTitle);
+        else {
+          // page-level: the dialog is closed so only the page toaster is visible.
+          toast.error(err, failTitle);
+        }
       };
       if (pageLeaving()) whenStaying(failed); else failed();
     }

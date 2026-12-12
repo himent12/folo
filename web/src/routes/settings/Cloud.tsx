@@ -178,7 +178,10 @@ export default function Cloud() {
     try {
       const next = await hub.api.checkCloudConnection(c.id);
       if (!stale(gen, epoch)) connections.set((connections.data ?? []).map((x) => (x.id === next.id ? next : x)));
-    } catch (e) { if (!stale(gen, epoch)) toast.error(e, `Could not check ${c.name}`); }
+    } catch (e) {
+      // page-level: row action outside any modal dialog.
+      if (!stale(gen, epoch)) toast.error(e, `Could not check ${c.name}`);
+    }
     finally { if (alive && gen === serverGen && hub.epoch === epoch) checking.delete(c.id); }
   }
 

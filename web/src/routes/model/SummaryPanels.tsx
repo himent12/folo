@@ -82,7 +82,7 @@ export function KpiSummary(props: { m: Model; source: EvalSource; ev: Evaluation
     </dl>
   );
 
-  return p.grid ? (
+  return <>{p.grid ? (
     <section class="kpi-grid num" class:folded={p.kpiFolded} aria-label={label()}>
       {p.kpiFolded ? (
         <button type="button" class="kpi-line" aria-expanded={kpiOpen.get()} aria-controls="kpi-cells" onclick={() => kpiOpen.set(!kpiOpen.get())}>
@@ -114,7 +114,7 @@ export function KpiSummary(props: { m: Model; source: EvalSource; ev: Evaluation
         {helpOpen.get() ? metricHelp() : null}
       </KpiStrip>
     </section>
-  );
+  )}</>;
 }
 
 /** Operating point and server-calibrated threshold bar inside Model Detail (`#pr`). */

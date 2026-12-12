@@ -316,13 +316,17 @@ export function compareState() {
   const plotPx = computed(() => (narrow() ? 210 : 360));
   const yChoice = signal<YAxis | null>(null), yAxis = computed<YAxis>(() => yChoice.get() ?? (narrow() && x.get() === 'progress' ? 'zero' : 'fit'));
   const setY = (v: YAxis) => yChoice.set(v);
+  const fitInputs = computed(() => {
+    const all = series.get();
+    return { ys: all.flatMap((s) => s.points.map((p) => p.y)), ends: all.map((s) => s.points.at(-1)?.y ?? NaN) };
+  });
   const fit = computed(() => {
     const e = extent.get();
     if (!e) return undefined;
     if (!metricDef.get().unit) return niceDomain(yAxis.get() === 'zero' ? Math.min(0, e[0]) : e[0], e[1]);
     if (yAxis.get() !== 'fit') return unitDomain(narrow() ? e[1] : withLabelRow(e[1], plotPx.get()), plotPx.get());
-    const all = series.get();
-    return unitFitDomain(all.flatMap((s) => s.points.map((p) => p.y)), all.map((s) => s.points.at(-1)?.y ?? NaN), e[1], plotPx.get(), !narrow());
+    const { ys, ends } = fitInputs.get();
+    return unitFitDomain(ys, ends, e[1], plotPx.get(), !narrow());
   });
   const floorNote = computed(() => fitFloorNote(fit.get(), metricDef.get().unit ? 2 : 0));
   const yCaption = computed(() => [zoomed.get() ? UNIT_ZOOM_NOTE : '', narrow() && floorNote.get() ? floorNote.get() : ''].filter(Boolean).join(' · ') || undefined);
@@ -341,9 +345,13 @@ export function compareState() {
   const highlight = computed(() => [hovered.get(), pinned.get()].find((v) => v !== null && ids.get().includes(v)) ?? null);
   const lastEps = computed(() => new Set(chosen.get().map((r) => metrics.data?.get(r.id)?.epochs.at(-1)?.epoch ?? null)));
   const readoutAt = computed(() => {
-    const c = cursor.get(), m = metricId.get(), [only] = lastEps.get();
-    const latest = lastEps.get().size === 1 && only != null ? `Latest · ep ${only}` : "Latest · each run's last epoch";
-    return (c === null ? latest : x.get() === 'epoch' ? `Epoch ${Math.round(c)}` : `${Math.round(c)}% through`) + (m === 'prec' || m === 'rec' ? ' · at best-F1 conf' : '');
+    const c = cursor.get(), m = metricId.get();
+    let head: string;
+    if (c === null) {
+      const eps = lastEps.get(), [only] = eps;
+      head = eps.size === 1 && only != null ? `Latest · ep ${only}` : "Latest · each run's last epoch";
+    } else head = x.get() === 'epoch' ? `Epoch ${Math.round(c)}` : `${Math.round(c)}% through`;
+    return head + (m === 'prec' || m === 'rec' ? ' · at best-F1 conf' : '');
   });
   const xDomain = computed<[number, number]>(() => (x.get() === 'epoch' ? [0, Math.max(1, ...chosen.get().map((r) => r.epochs))] : [0, 100]), { equals: (a, b) => a[0] === b[0] && a[1] === b[1] });
   const sameData = computed(() => new Set(chosen.get().map((r) => r.config.dataset_id)).size <= 1);
