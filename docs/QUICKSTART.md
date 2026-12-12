@@ -236,11 +236,16 @@ folo serve                      # http://127.0.0.1:7878
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
-- **Inspect an image on a phone.** In the Playground, use **Replace** beside the image to switch inputs.
-  Open **Export** to save an annotated PNG or the detections as JSON.
+- **Inspect an image.** In the Playground, use **Replace** beside the image to switch inputs. Open **Export**
+  on a phone to save an annotated PNG or the detections as JSON. In **Compare A/B**, open **Models** to
+  change either model or its compute location. After zooming in, focus the image and use the arrow keys to
+  pan. Hold **Shift** for larger steps or press **Home** to centre the view. The two images move together.
+  Focus the split handle to adjust how much of the image each model covers.
 - **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.
   Once a dataset is available, choose **New world run**. With a model ready, click or tab to the live frame in
-  **Playground** to use the action keys. Press **Escape** to give the arrow keys back to the page.
+  **Playground** to use the action keys. Press **Escape** to return focus to **Keyboard controls**.
+  If **Previous frame** appears, the image is from the step shown in the warning. **Retry frame** tries
+  to display the current step again without advancing the simulation.
   **Compare branches** previews several choices from the same step without changing the live session.
   For repeatable starts, enter a nonnegative whole number as the seed in **Session settings**.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in

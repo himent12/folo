@@ -198,8 +198,10 @@ panel, as tall as the window allows, its 40 px header holding the file, the timi
 controls. Right, a 320 px rail in this order: Model and Run on; Thresholds (Confidence, and Overlap and Max
 detections where the model uses them, their explanations as tooltips); the Labels / Scores / Ground truth switches;
 Detections (class, size, a confidence bar and its value; Studio's Classes filter and JSON as further tabs of this
-section; selecting a row selects its box); Timing. Studio docks zoom below the image on phones and below both images in comparison mode. Keep A/B
-captions outside the image and the split handle inside its bounds, even at 0% and 100%. *Arrangement from Desktop →
+section; selecting a row selects its box); Timing. Studio docks zoom below the image on phones and below both
+images in comparison mode. Keep A/B captions outside the image and the split handle inside the stage, even
+at 0% and 100%. Measure the split across the visible image, excluding the gutters. Keep both panes aligned
+when panning by keyboard or pointer. *Arrangement from Desktop →
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
 long).* Studio's phone layout keeps the bottom sheet, a labeled Replace action by the image and one Export
 menu for PNG and JSON. Selected boxes have handles and a halo so adjacent labels can stay legible.
@@ -222,8 +224,9 @@ or inspecting episodes. Use the same horizon measurements in World Models run an
 align branch previews to the same step. On touch screens, Studio lets a swipe scroll until the user chooses
 **Draw**. In Desktop, **Add box** focuses the canvas for arrow-key edits. Shortcuts keeps help nearby and
 compact windows have jumps between review and agent controls. In Studio, the World Playground shows when
-the live frame has keyboard focus. Escape moves focus to Keyboard controls. On Desktop, a frame that fails to
-load leaves the last good image labeled with its own step until the next image arrives or the session resets.
+the live frame has keyboard focus. Escape moves focus to Keyboard controls. Both apps label the last good
+image with its own step if the next frame fails to load. Reset clears the image. Studio can retry the same
+frame without sending another action.
 
 ## 5. What does not change
 
