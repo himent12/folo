@@ -454,5 +454,57 @@ mod tests {
             sort_benches(&mut refs, Some(sort));
             assert_eq!(bench_ids(&refs), want);
         }
+        let (wide, narrow) = (super::BenchCols::fit(1200.), super::BenchCols::fit(500.));
+        assert!(wide.created && !narrow.created && wide.fixed() > narrow.fixed());
+    }
+
+    #[test]
+    fn bench_rows_navigate_with_up_and_down_arrow_keys() {
+        use crate::app::Route;
+        use crate::app::test_helpers::AppHarness;
+        use crate::store::Load;
+        let mut h = AppHarness::open();
+        h.nav(Route::Benches);
+        let (first, second) = h.drive_frame(|this, _, cx| {
+            let mut list = this.bench.list.ready().cloned().unwrap();
+            assert!(!list.is_empty());
+            if list.len() < 2 {
+                list.push(Bench {
+                    id: "bn_second".into(),
+                    name: "Second benchmark".into(),
+                    ..list[0].clone()
+                });
+            }
+            let ids = (list[0].id.clone(), list[1].id.clone());
+            this.bench.list = Load::Ready(list);
+            cx.notify();
+            ids
+        });
+        h.focus(&format!("bench-row-{first}"));
+        h.key_down("down");
+        assert!(h.is_focused(&format!("bench-row-{second}")));
+        h.key_down("up");
+        assert!(h.is_focused(&format!("bench-row-{first}")));
+
+        let last_id = h.drive_frame(|this, _, cx| {
+            let base = this.bench.list.ready().unwrap()[0].clone();
+            let list: Vec<Bench> = (0..30)
+                .map(|i| Bench {
+                    id: format!("bn_tall_{i:02}"),
+                    name: format!("Benchmark {i:02}"),
+                    ..base.clone()
+                })
+                .collect();
+            let last = list.last().unwrap().id.clone();
+            this.bench.list = Load::Ready(list);
+            cx.notify();
+            last
+        });
+        h.focus("bench-row-bn_tall_00");
+        for _ in 0..29 {
+            h.key_down("down");
+        }
+        assert!(h.is_focused(&format!("bench-row-{last_id}")));
+        assert!(h.read(|t| t.page_scroll.offset().y < folo_ui::px(0.)));
     }
 }

@@ -644,6 +644,31 @@ mod tests {
             (by.agent, by.model.as_deref(), design.usage.cost_usd),
             (LabelAgentId::Antigravity, Some("gemini-4-neon"), None)
         );
+        let agy_entry = MockBackend::new(0, true)
+            .start_bench_entry(
+                "bn_7a04",
+                &StartBenchEntry {
+                    contestant: BenchContestantSpec::Agent {
+                        agent: LabelAgentId::Antigravity,
+                        model: Some("gemini-4-neon".into()),
+                        effort: None,
+                    },
+                    name: None,
+                    max_images: Some(16),
+                    conditions: Some(false),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            agy_entry.contestant,
+            BenchContestant::Agent {
+                agent: LabelAgentId::Antigravity,
+                model: Some("gemini-4-neon".into()),
+                effort: LabelEffort::Low,
+            }
+        );
+        let agy_usage = agy_entry.usage.unwrap();
+        assert_eq!((agy_usage.calls, agy_usage.cost_usd), (2, None));
 
         // Plan updates succeed until an entry runs, then bench_frozen refuses edits without mutating.
         let before = m.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap();

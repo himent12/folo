@@ -356,29 +356,27 @@ mod tests {
             "ws_1"
         );
         assert_req_line(&reqs, "POST /api/world/sessions HTTP/1.1");
-        assert_eq!(api.world_step_session("ws_1", &mk_step(1)).unwrap().step, 1);
+        let step = api.world_step_session("ws_1", &mk_step(1)).unwrap();
+        assert_eq!((step.step, step.reward, step.done), (1, Some(0.5), Some(false)));
         assert_req_line(&reqs, "POST /api/world/sessions/ws_1/step HTTP/1.1");
         let bad = api.world_step_session("ws_1", &mk_step(99)).unwrap_err();
         assert_eq!((bad.code.as_str(), bad.status), ("invalid_action", Some(400)));
         assert_req_line(&reqs, "POST /api/world/sessions/ws_1/step HTTP/1.1");
         assert_eq!(api.world_reset_session("ws_1", &WorldResetRequest::default()).unwrap().step, 0);
         assert_req_line(&reqs, "POST /api/world/sessions/ws_1/reset HTTP/1.1");
-        assert_eq!(
-            api.world_rollout_session(
+        let ro = api
+            .world_rollout_session(
                 "ws_1",
                 &WorldRolloutRequest {
                     branches: vec![vec![WorldAction::Discrete(1)]],
                     denoise_steps: Some(4),
                     solver: Some(WorldOdeSolver::Euler),
                     seed: Some(42),
-                    format: WorldStepFormat::Url
-                }
+                    format: WorldStepFormat::Url,
+                },
             )
-            .unwrap()
-            .branches
-            .len(),
-            1
-        );
+            .unwrap();
+        assert_eq!((ro.start_step, ro.branches.len()), (1, 1));
         assert_req_line(&reqs, "POST /api/world/sessions/ws_1/rollout HTTP/1.1");
         assert!(
             matches!(api.world_session_frame("ws_1", "1").unwrap(), ImageData::Encoded(b) if b == fake_png)

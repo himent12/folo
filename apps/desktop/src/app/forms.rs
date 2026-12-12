@@ -721,6 +721,12 @@ mod tests {
                     && !super::super::new_run::recount_dataset(list, stale)
                     && list[0].splits.train == 50
             );
+            ds_mut(this, "ds_8f2c").splits.train = 0;
+            this.open_new_run(Some("ds_8f2c"), w, cx);
+        });
+        app.run_until_idle();
+        drive(&mut app, window, |this, _, _| {
+            assert!(ds_mut(this, "ds_8f2c").splits.train > 0 && this.dataset_blocked().is_none());
         });
 
         // Empty training split blocks starting a run; previously empty count triggers recount.

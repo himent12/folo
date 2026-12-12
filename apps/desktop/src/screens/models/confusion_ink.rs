@@ -205,11 +205,11 @@ mod tests {
         for t in [Theme::new(Mode::Dark), Theme::new(Mode::Light)] {
             assert_eq!(cell_fill(&t, 0.), t.bg_panel);
             let mut prev = contrast(cell_fill(&t, 0.), t.bg_panel);
-            for i in 0..=100 {
-                let fill = cell_fill(&t, i as f32 / 100.);
-                assert!(contrast(label_ink(fill), fill) >= 4.5, "{:?} @ {i}%", t.mode);
+            for i in 0..=1000 {
+                let fill = cell_fill(&t, i as f32 / 1000.);
+                assert!(contrast(label_ink(fill), fill) >= 4.5, "{:?} @ {:.1}%", t.mode, i as f32 / 10.);
                 let d = contrast(fill, t.bg_panel);
-                assert!(d >= prev - 1e-3, "{:?} @ {i}%", t.mode);
+                assert!(d >= prev - 1e-3, "{:?} @ {:.1}%", t.mode, i as f32 / 10.);
                 prev = d;
             }
         }

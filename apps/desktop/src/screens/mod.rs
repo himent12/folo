@@ -860,4 +860,25 @@ pub(crate) mod kit {
             self.page_frame(t, header, body, cx)
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{fit_prefix, fixed_cols_width};
+
+        #[test]
+        fn fit_prefix_and_fixed_cols_width_respect_breakpoints() {
+            let base = [100., 80.];
+            let opt = [60., 70., 90.];
+            let base_w = fixed_cols_width(&base, &[]);
+            assert_eq!(base_w, 212.);
+            assert_eq!(fit_prefix(base_w + 100., &base, &opt, 100.), 0);
+            assert_eq!(fit_prefix(base_w + 176., &base, &opt, 100.), 1);
+            assert_eq!(fit_prefix(base_w + 262., &base, &opt, 100.), 2);
+            assert_eq!(fit_prefix(base_w + 368., &base, &opt, 100.), 3);
+            assert_eq!(
+                fixed_cols_width(&base, &[(true, 60.), (false, 70.), (true, 90.)]),
+                base_w + 76. + 106.
+            );
+        }
+    }
 }

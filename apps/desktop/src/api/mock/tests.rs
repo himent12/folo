@@ -93,6 +93,37 @@ fn resolve_matches_trainer_v1_and_v2_defaults() {
 #[test]
 fn mock_eval_operating_points_images_and_stream_stop_flush() {
     let m = MockBackend::new(4200, true);
+    let m2 = MockBackend::new(4200, true);
+    assert_eq!(
+        serde_json::to_string(&m.runs().unwrap()).unwrap(),
+        serde_json::to_string(&m2.runs().unwrap()).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&m.models().unwrap()).unwrap(),
+        serde_json::to_string(&m2.models().unwrap()).unwrap()
+    );
+    let mut cfg: TrainConfig = serde_json::from_value(
+        serde_json::json!({ "dataset_id": "ds_8f2c", "name": "no-cm", "batch": 8, "epochs": 5, "close_mosaic": 0 }),
+    )
+    .unwrap();
+    let cm_run = m.create_run(cfg.clone()).unwrap();
+    let cm_eps = m.metrics(&cm_run.id).unwrap().epochs;
+    assert!(cm_eps.iter().all(|e| e.train_loss.total.is_finite() && e.val.map50.is_finite()));
+    let _ = &mut cfg;
+    let model_id = m.models().unwrap()[0].id.clone();
+    let img_id =
+        m.images("ds_8f2c", &ImageQuery { limit: 1, ..Default::default() }).unwrap().images[0].id.clone();
+    let req = |conf| PredictRequest {
+        model_id: model_id.clone(),
+        input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.clone() },
+        conf,
+        iou: 0.45,
+        max_det: 100,
+        per_class_conf: None,
+        conf_inclusive: false,
+    };
+    let (lo, hi) = (m.predict(&req(0.1)).unwrap().boxes, m.predict(&req(0.6)).unwrap().boxes);
+    assert!(hi.len() <= lo.len() && lo.iter().all(|b| b.score >= 0.1) && hi.iter().all(|b| b.score >= 0.6));
     for r in m.runs().unwrap() {
         for e in m.metrics(&r.id).unwrap().epochs {
             let c = e.val.best_f1_conf.unwrap_or_else(|| panic!("{} ep {}", r.id, e.epoch));
@@ -365,8 +396,12 @@ fn cloud_lifecycle_end_lines_stop_preservation_dedupe_and_phase_stream() {
         store.apply(&run.id, ev);
     }
     store.install_logs(&run.id, history);
-    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(60)) {
-        store.apply(&run.id, ev);
+    loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(ev) => store.apply(&run.id, ev),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("cloud log stream did not close"),
+        }
     }
     let log: Vec<&str> =
         store.logs[&run.id].ready().unwrap().lines.iter().map(|l| l.message.as_str()).collect();
