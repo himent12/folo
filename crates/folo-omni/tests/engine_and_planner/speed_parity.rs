@@ -29,6 +29,95 @@ fn gpu_supports_f16(dev: Device) -> bool {
     folo_gpu::context_for(dev).is_some_and(|ctx| ctx.caps().shader_f16)
 }
 
+#[test]
+fn reflex_replay_tracks_changes_to_the_class_extraction_floor() {
+    let Some(dev) = gpu() else { return };
+    let _lock = gpu_plan_lock();
+    let mut model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 79);
+    model.to_device(dev).unwrap();
+    model.eval();
+    let frame = make_test_image(32, 32, 1);
+    let mut nms = NmsConfig { conf: 0.99, ..NmsConfig::default() };
+    let mut planned = folo_omni::OmniReflexRunner::new(nms.clone(), 0.0).unwrap();
+    let mut reference = folo_omni::OmniReflexRunner::new(nms.clone(), 0.0).unwrap();
+    reference.set_plans_enabled(false);
+    let mut counts = Vec::new();
+    for cutoff in [0.95, 0.000001, 0.95] {
+        nms.per_class_conf = Some([(0, cutoff), (1, cutoff), (2, cutoff)].into());
+        planned.set_nms_config(nms.clone());
+        reference.set_nms_config(nms.clone());
+        let expected = reference.step(&model, None, &frame).unwrap();
+        // First sighting runs eagerly, the second records, the third can replay.
+        let before = planned.plan_replays();
+        for _ in 0..3 {
+            let got = planned.step(&model, None, &frame).unwrap();
+            assert_dets_close(&got.detections, &expected.detections, 1e-4, 1e-4, "class cutoff");
+        }
+        assert!(planned.plan_replays() > before, "refusal: {:?}", planned.plan_refusal());
+        counts.push(expected.detections.len());
+    }
+    assert!(counts[0] < counts[1] && counts[0] == counts[2]);
+}
+
+#[test]
+fn reflex_preserves_eager_quality_scores_at_class_boundaries() {
+    use folo_vision::nms::NmsKind;
+    let Some(dev) = gpu() else { return };
+    let _lock = gpu_plan_lock();
+    let _ng = no_grad();
+    let frame = make_test_image(32, 32, 1);
+    // The first case lifts a subnormal IoU probability past the class floor.
+    // The second equals the inclusive cutoff using the validation sigmoid.
+    // Soft NMS ignores a NaN in the first class when a later class is valid.
+    for (iou_bias, alpha, cutoff, kind, inclusive, expected_score) in [
+        (-90.0, 0.01, 0.15, NmsKind::Standard, false, 0.2047),
+        (f32::from_bits(0xbff9_1396), 1.0, 0.125, NmsKind::Standard, true, 0.125),
+        (0.0, 0.5, 0.4, NmsKind::SoftLinear, false, 0.5),
+    ] {
+        // Removing the public O2o branch must also switch plan selection to
+        // the O2m finite-winner rules, even if O2o was selected at creation.
+        let mut model =
+            make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, kind.is_soft(), 79);
+        if kind.is_soft() {
+            assert!(model.detect_head.o2o_cls.take().is_some());
+            assert_eq!(model.detect_head.head_mode(), folo_vision::model::HeadMode::O2m);
+        }
+        let class = u32::from(kind.is_soft());
+        for level in &model.detect_head.levels {
+            let cls = &level.cls_branch.out;
+            let iou = level.box_branch.iou_out.as_ref().unwrap();
+            folo_nn::init::constant_(&cls.weight, 0.0).unwrap();
+            let mut logits = vec![0.0, 0.0, -5.0];
+            if kind.is_soft() {
+                logits[0] = f32::NAN;
+            }
+            let bias = cls.bias.as_ref().unwrap();
+            bias.copy_from(&Tensor::from_vec(logits, bias.dims()).unwrap()).unwrap();
+            folo_nn::init::constant_(&iou.weight, 0.0).unwrap();
+            folo_nn::init::constant_(iou.bias.as_ref().unwrap(), iou_bias).unwrap();
+        }
+        model.to_device(dev).unwrap();
+        let nms = NmsConfig {
+            conf: 0.7,
+            per_class_conf: Some([(class, cutoff)].into()),
+            nms_kind: kind,
+            conf_inclusive: inclusive,
+            ..Default::default()
+        };
+        let mut planned = folo_omni::OmniReflexRunner::new(nms.clone(), alpha).unwrap();
+        let mut reference = folo_omni::OmniReflexRunner::new(nms, alpha).unwrap();
+        reference.set_plans_enabled(false);
+        let expected = reference.step(&model, None, &frame).unwrap();
+        assert!(!expected.detections.is_empty(), "class boundary at alpha={alpha}");
+        assert_eq!(expected.detections[0].class, class);
+        assert!((expected.detections[0].score - expected_score).abs() < 0.0001);
+        for _ in 0..3 {
+            let got = planned.step(&model, None, &frame).unwrap();
+            assert_dets_close(&got.detections, &expected.detections, 0.0, 0.0, "quality boundary");
+        }
+    }
+}
+
 pub(crate) fn assert_dets_close(
     got: &[Detection],
     want: &[Detection],

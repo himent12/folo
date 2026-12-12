@@ -88,8 +88,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let reg_max = omni.detect_head.reg_max;
             let num_classes = omni.detect_head.num_classes;
             let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-            let eval_o2o =
-                omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+            let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
             let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
             let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
             let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
@@ -251,8 +250,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
             let strides_01 = (strides[0] as u64) | ((strides[1] as u64) << 32);
             let strides_2 = strides[2] as u64;
+            let floor = self.nms.candidate_conf_for(head_mode);
             let conf_alpha_bits =
-                (self.nms.conf.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
+                (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
             let plan_key: TemporalPlanKey = [
                 flags,
                 dt_tag,
@@ -391,7 +391,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     &anchors_t,
                     reg_max,
                     num_classes,
-                    self.nms.conf,
+                    floor,
                     eff_iou_alpha,
                 )?
                 else {
@@ -532,7 +532,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             &anchors_t,
                             reg_max,
                             num_classes,
-                            self.nms.conf,
+                            floor,
                             eff_iou_alpha,
                         )?
                         else {

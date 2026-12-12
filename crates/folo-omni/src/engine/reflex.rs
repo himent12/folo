@@ -214,7 +214,7 @@ impl OmniReflexRunner {
 
         if !device.is_cpu()
             && self.plans_enabled.load(Ordering::Relaxed)
-            && can_use_gpu_candidate_decode(device, &self.nms, self.iou_alpha)
+            && can_use_gpu_candidate_decode(device, &self.nms, self.iou_alpha, &omni.detect_head)
             && let Some(out) = self.step_gpu_planned(model, ac, frame)?
         {
             return Ok(out);
@@ -353,7 +353,7 @@ impl OmniReflexRunner {
         let reg_max = omni.detect_head.reg_max;
         let num_classes = omni.detect_head.num_classes;
         let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
         let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
         let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
@@ -426,8 +426,8 @@ impl OmniReflexRunner {
             Some(_) => 2u64,
             None => 0u64,
         };
-        let conf_alpha_bits =
-            (self.nms.conf.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
+        let floor = self.nms.candidate_conf_for(head_mode);
+        let conf_alpha_bits = (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
         let strides_01 = (strides[0] as u64) | ((strides[1] as u64) << 32);
         let ac_meta_a =
             ac.map_or(0u64, |a| (a.config().feature_dim as u64) | ((a.config().action.size() as u64) << 32));
@@ -508,7 +508,7 @@ impl OmniReflexRunner {
                     &anchors_t,
                     reg_max,
                     num_classes,
-                    self.nms.conf,
+                    floor,
                     eff_iou_alpha,
                 )?
                 else {
@@ -656,7 +656,7 @@ impl OmniReflexRunner {
         let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_op, w_op)?;
         let prev_n3_in =
             if ac.is_some() { self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)? } else { None };
-        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
 
         let _ng = no_grad();
         let (detections, next_n3, policy_scores, state_value, is_q_values) =

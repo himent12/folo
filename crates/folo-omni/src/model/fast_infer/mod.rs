@@ -476,7 +476,7 @@ impl FoloOmniModel {
         let [px_h, px_w] = pixel_hw;
         let strides = self.detect_head.strides;
         let _ = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o;
         let has_iou_head = self.detect_head.has_iou_head;
         let reg_max = self.detect_head.reg_max;
         let num_classes = self.detect_head.num_classes;
@@ -542,13 +542,13 @@ impl FoloOmniModel {
         iou_alpha: f32,
     ) -> Result<Option<Vec<Detection>>> {
         let dev = u8_img.device();
-        if !can_use_gpu_candidate_decode(dev, nms, iou_alpha) {
+        if !can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             return Ok(None);
         }
         let [px_h, px_w] = pixel_hw;
         let strides = self.detect_head.strides;
         let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o;
         let mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let use_iou = self.detect_head.has_iou_head && iou_alpha > 0.0;
         let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
@@ -561,7 +561,8 @@ impl FoloOmniModel {
         };
         let anchors_t = cached_omni_anchors_tensor(dev, pixel_hw, strides)?;
         let (s01, s2) = pack_strides_key(strides);
-        let conf_alpha_bits = (nms.conf.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
+        let floor = nms.candidate_conf_for(mode);
+        let conf_alpha_bits = (floor.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
         let plan_key = [
             VISION_PLAN_DETECT_CANDS_TAG,
             eval_o2o as u64,
@@ -593,7 +594,7 @@ impl FoloOmniModel {
                 &anchors_t,
                 reg_max,
                 num_classes,
-                nms.conf,
+                floor,
                 eff_iou_alpha,
             )?
             else {
@@ -632,7 +633,7 @@ impl FoloOmniModel {
         let num_anchors = validated_total_anchors_for_hw(input_hw, strides)?;
         let plans = plans_override.unwrap_or(&self.future_head_plans);
         let [px_h, px_w] = input_hw;
-        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o;
         let mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let has_iou_head = self.detect_head.has_iou_head;
         let reg_max = self.detect_head.reg_max;
@@ -644,11 +645,12 @@ impl FoloOmniModel {
         let (s01, s2) = pack_strides_key(strides);
         let inputs = [&future.f3, &future.f4, &future.f5];
 
-        if can_use_gpu_candidate_decode(dev, nms, iou_alpha) {
+        if can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             let use_iou = has_iou_head && iou_alpha > 0.0;
             let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
             let anchors_t = cached_omni_anchors_tensor(dev, input_hw, strides)?;
-            let conf_alpha_bits = (nms.conf.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
+            let floor = nms.candidate_conf_for(mode);
+            let conf_alpha_bits = (floor.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
             let plan_key = [
                 FUTURE_PLAN_CANDS_TAG,
                 eval_o2o as u64,
@@ -676,7 +678,7 @@ impl FoloOmniModel {
                     &anchors_t,
                     reg_max,
                     num_classes,
-                    nms.conf,
+                    floor,
                     eff_iou_alpha,
                 )?
                 else {

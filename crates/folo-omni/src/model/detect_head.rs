@@ -246,9 +246,10 @@ impl OmniDetectHead {
         Ok(())
     }
 
-    /// Active evaluation head mode.
+    /// Active evaluation head mode. If the optional one-to-one classifiers
+    /// have been removed, both eager and planned evaluation use one-to-many.
     pub fn head_mode(&self) -> HeadMode {
-        self.head_mode
+        if self.o2o_cls.is_some() { self.head_mode } else { HeadMode::O2m }
     }
 
     /// Select evaluation head mode (`O2o` requires `o2o_head = true`).
@@ -364,7 +365,7 @@ impl OmniDetectHead {
         let mut cls_flat = Vec::with_capacity(3);
 
         let training = !eval_mode && self.mode.is_training();
-        let eval_o2o = !training && self.head_mode == HeadMode::O2o && self.o2o_cls.is_some();
+        let eval_o2o = !training && self.head_mode() == HeadMode::O2o;
 
         for (i, &feat) in arr.iter().enumerate() {
             let (b, h, w) = level_shapes[i];
