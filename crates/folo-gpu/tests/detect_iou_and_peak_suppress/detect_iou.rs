@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use folo_core::backend::{Backend, DETECT_RECORD_WORDS};
 use folo_core::rng::Rng;
-use folo_core::{DType, DetectDecode, Device, Error as CoreError, Tensor, with_no_grad};
+use folo_core::{ClassSites, DType, DetectDecode, Device, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::{ForwardPlans, GpuBackend, GpuOptions};
 
 use super::{TEST_LOCK, f32s, private_dev, private_dev_opts, quant_f16, trace_ops};
@@ -627,4 +627,297 @@ fn detect_iou_backend_validation_and_broadcast_overflow() {
     let cl_big =
         Tensor::zeros_with([1, 1, 1], DType::F32, dev).unwrap().broadcast_to([b_u32_over, 1, 1]).unwrap();
     assert!(matches!(call(&bx_big, &cl_big, None, &anc_1, &p_tiny, 0.0), Err(CoreError::Backend { .. })));
+}
+
+#[test]
+fn detect_decode_sites_with_iou_api_parity_plans_and_validation() {
+    let _guard = TEST_LOCK.read().unwrap();
+    let Some((dev, ctx)) = private_dev(51) else { return };
+    if ctx.caps().max_storage_buffers < 6 {
+        return;
+    }
+    let levels = [(8usize, 8usize, 8.0f32), (4, 4, 16.0), (2, 2, 32.0)];
+    let (anc_cpu, _, a) = make_anchors_tensor(&levels);
+    let anc_g = anc_cpu.to_device(dev).unwrap();
+    let (b, nc, rm, conf, alpha) = (2usize, 6usize, 16usize, 0.30f32, 0.5f32);
+    let pre_conf = ((f64::from(conf)).powf(1.0 / (1.0 - f64::from(alpha))) as f32 * (1.0 - 1e-5)).max(0.0);
+
+    let mut dtypes = vec![DType::F32];
+    if ctx.caps().shader_f16 {
+        dtypes.push(DType::F16);
+    }
+
+    let unpack_site_bits = |words: &[u32], b: usize, slots: usize| -> Vec<Vec<[u32; 7]>> {
+        let stride = 2 + DETECT_RECORD_WORDS * slots;
+        (0..b)
+            .map(|img| {
+                let row = &words[img * stride..(img + 1) * stride];
+                assert_eq!(row[1], 0, "unexpected site overflow bit");
+                let n = row[0] as usize;
+                let mut v: Vec<[u32; 7]> = row[2..2 + DETECT_RECORD_WORDS * n].as_chunks::<7>().0.to_vec();
+                v.sort_unstable();
+                v
+            })
+            .collect()
+    };
+    let unpack_dense_bits = |words: &[u32], b: usize, a: usize| -> Vec<Vec<[u32; 7]>> {
+        let stride = 1 + DETECT_RECORD_WORDS * a;
+        (0..b)
+            .map(|img| {
+                let row = &words[img * stride..(img + 1) * stride];
+                let n = row[0] as usize;
+                let mut v: Vec<[u32; 7]> = row[1..1 + DETECT_RECORD_WORDS * n].as_chunks::<7>().0.to_vec();
+                v.sort_unstable();
+                v
+            })
+            .collect()
+    };
+
+    for &dt in &dtypes {
+        let mut rng = Rng::seed(777 + u64::from(dt == DType::F16) * 19);
+        let mut cls_lv = Vec::new();
+        let mut box_lv = Vec::new();
+        let mut iou_lv = Vec::new();
+        for &(h, w, _) in &levels {
+            let hw = h * w;
+            let cl = Tensor::rand_uniform([b, nc, h, w], -4.5, 2.0, &mut rng)
+                .to_device(dev)
+                .unwrap()
+                .to_dtype(dt)
+                .unwrap();
+            let bx = Tensor::rand_uniform([b, 4 * rm, hw], -3.0, 3.0, &mut rng)
+                .to_device(dev)
+                .unwrap()
+                .to_dtype(dt)
+                .unwrap();
+            let io = Tensor::rand_uniform([b, 1, hw], -3.0, 2.5, &mut rng)
+                .to_device(dev)
+                .unwrap()
+                .to_dtype(dt)
+                .unwrap();
+            cls_lv.push(cl);
+            box_lv.push(bx);
+            iou_lv.push(io);
+        }
+        let cls_3d: Vec<Tensor> =
+            cls_lv.iter().zip(&levels).map(|(c, &(h, w, _))| c.reshape([b, nc, h * w]).unwrap()).collect();
+        let box_cat = Tensor::cat(&box_lv.iter().collect::<Vec<_>>(), 2).unwrap();
+        let cls_cat = Tensor::cat(&cls_3d.iter().collect::<Vec<_>>(), 2).unwrap();
+        let iou_cat = Tensor::cat(&iou_lv.iter().collect::<Vec<_>>(), 2).unwrap();
+        let p = DetectDecode { reg_max: rm, num_classes: nc, conf };
+        let dense_w =
+            Tensor::detect_candidates_with_iou(&box_cat, &cls_cat, Some(&iou_cat), &anc_g, &p, alpha)
+                .unwrap()
+                .unwrap()
+                .to_vec::<u32>()
+                .unwrap();
+        let want = unpack_dense_bits(&dense_w, b, a);
+
+        let mut parts_owned = Vec::new();
+        let mut iou_sites = Vec::new();
+        let mut start = 0usize;
+        let mut total_slots = 0usize;
+        for (l, &(h, w, stride)) in levels.iter().enumerate() {
+            let hw = h * w;
+            let cap = hw;
+            let (sites, recs, _) =
+                cls_lv[l].detect_class_sites(&ClassSites { conf: pre_conf, cap }).unwrap().unwrap();
+            let sv = sites.to_vec::<u32>().unwrap();
+            let bx_f = box_lv[l].to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            let io_f = iou_lv[l].to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            let mut raw_s = vec![0.0f32; b * 4 * rm * cap];
+            let mut iou_s = vec![0.0f32; b * cap];
+            for img in 0..b {
+                let row = &sv[img * (cap + 1)..(img + 1) * (cap + 1)];
+                for s in 0..(row[0] as usize).min(cap) {
+                    let j = row[1 + s] as usize;
+                    for r in 0..4 * rm {
+                        raw_s[(img * 4 * rm + r) * cap + s] = bx_f[(img * 4 * rm + r) * hw + j];
+                    }
+                    iou_s[img * cap + s] = io_f[img * hw + j];
+                }
+            }
+            let raw_t = Tensor::from_vec(raw_s, [b, 4 * rm, cap])
+                .unwrap()
+                .to_device(dev)
+                .unwrap()
+                .to_dtype(dt)
+                .unwrap();
+            let iou_t =
+                Tensor::from_vec(iou_s, [b, 1, cap]).unwrap().to_device(dev).unwrap().to_dtype(dt).unwrap();
+            parts_owned.push((raw_t, sites, recs, w, stride, start));
+            iou_sites.push(iou_t);
+            start += hw;
+            total_slots += cap;
+        }
+        let parts_ref: Vec<_> =
+            parts_owned.iter().map(|(r, s, c, w, st, a0)| (r, s, c, *w, *st, *a0)).collect();
+        let iou_ref: Vec<&Tensor> = iou_sites.iter().collect();
+        let cls4_ref: Vec<&Tensor> = cls_lv.iter().collect();
+        let cls3_ref: Vec<&Tensor> = cls_3d.iter().collect();
+
+        // 1. 4D `[B, NC, H, W]` classes (zero reshape/duplication) + traced dispatch check.
+        let (out_4d, ops) = trace_ops(&ctx, || {
+            folo_gpu::detect_decode_sites_with_iou(&parts_ref, &iou_ref, &cls4_ref, rm, conf, alpha)
+                .unwrap()
+                .expect("GPU detect_decode_sites_with_iou")
+        });
+        let op_names: Vec<&str> = ops.iter().map(|o| o.name).collect();
+        assert_eq!(
+            op_names,
+            vec!["clear", "sites_decode_iou", "sites_decode_iou", "sites_decode_iou"],
+            "dt={dt:?}: unexpected extra dispatches: {op_names:?}"
+        );
+        let got_4d = unpack_site_bits(&out_4d.to_vec::<u32>().unwrap(), b, total_slots);
+        assert_eq!(got_4d, want, "dt={dt:?}: 4D classes bit-exact parity failed");
+
+        // 2. 3D `[B, NC, H*W]` classes also accepted identically.
+        let out_3d = folo_gpu::detect_decode_sites_with_iou(&parts_ref, &iou_ref, &cls3_ref, rm, conf, alpha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unpack_site_bits(&out_3d.to_vec::<u32>().unwrap(), b, total_slots), want);
+
+        // 3. ForwardPlans replay (on F32 pass).
+        if dt == DType::F32 {
+            let plans = ForwardPlans::new();
+            plans.set_enabled(true);
+            let ext = |f: &mut dyn FnMut(&Tensor)| {
+                for (r, s, c, ..) in &parts_owned {
+                    f(r);
+                    f(s);
+                    f(c);
+                }
+                for io in &iou_sites {
+                    f(io);
+                }
+            };
+            let run_once = || {
+                with_no_grad(|| {
+                    plans
+                        .run_many::<CoreError>(&[9u64], &cls4_ref, &ext, |ins| {
+                            let o = folo_gpu::detect_decode_sites_with_iou(
+                                &parts_ref, &iou_ref, ins, rm, conf, alpha,
+                            )?
+                            .expect("planned detect_decode_sites_with_iou");
+                            Ok(vec![o])
+                        })
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                })
+            };
+            let _w = run_once();
+            let rec = run_once();
+            assert!(plans.refusal().is_none(), "unexpected plan refusal: {:?}", plans.refusal());
+            assert_eq!(unpack_site_bits(&rec.to_vec::<u32>().unwrap(), b, total_slots), want);
+            ctx.sync().unwrap();
+            let rep0 = plans.replays();
+            let d0 = ctx.work_stats().dispatches;
+            let rep = run_once();
+            ctx.sync().unwrap();
+            assert_eq!(plans.replays(), rep0 + 1, "expected ForwardPlans replay");
+            assert_eq!(ctx.work_stats().dispatches - d0, 3, "expected 3 sites_decode_iou dispatches");
+            assert_eq!(unpack_site_bits(&rep.to_vec::<u32>().unwrap(), b, total_slots), want);
+        }
+
+        // 4. `alpha == 1.0` returns `Ok(None)` so callers route to dense `detect.wgsl`.
+        assert!(
+            folo_gpu::detect_decode_sites_with_iou(&parts_ref, &iou_ref, &cls4_ref, rm, conf, 1.0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 5. Validation, CPU `Ok(None)` fallback, and `b == 0` empty batch.
+    let raw_cpu = Tensor::zeros([1, 4 * 4, 4]);
+    let sites_cpu = Tensor::zeros_with([1, 5], DType::U32, Device::Cpu).unwrap();
+    let recs_cpu = Tensor::zeros_with([1, 8], DType::U32, Device::Cpu).unwrap();
+    let iou_cpu = Tensor::zeros([1, 1, 4]);
+    let cls_cpu = Tensor::zeros([1, 3, 2, 2]);
+    assert!(
+        folo_gpu::detect_decode_sites_with_iou(
+            &[(&raw_cpu, &sites_cpu, &recs_cpu, 2, 8.0, 0)],
+            &[&iou_cpu],
+            &[&cls_cpu],
+            4,
+            0.25,
+            0.5,
+        )
+        .unwrap()
+        .is_none()
+    );
+    for bad_alpha in [-0.1f32, 1.1, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            folo_gpu::detect_decode_sites_with_iou(
+                &[(&raw_cpu, &sites_cpu, &recs_cpu, 2, 8.0, 0)],
+                &[&iou_cpu],
+                &[&cls_cpu],
+                4,
+                0.25,
+                bad_alpha,
+            ),
+            Err(CoreError::InvalidArgument { op: "detect_decode_sites_with_iou", .. })
+        ));
+    }
+    assert!(matches!(
+        folo_gpu::detect_decode_sites_with_iou(&[], &[], &[], 4, 0.25, 0.5),
+        Err(CoreError::InvalidArgument { op: "detect_decode_sites_with_iou", .. })
+    ));
+    assert!(matches!(
+        folo_gpu::detect_decode_sites_with_iou(
+            &[(&raw_cpu, &sites_cpu, &recs_cpu, 2, 8.0, 0)],
+            &[],
+            &[&cls_cpu],
+            4,
+            0.25,
+            0.5,
+        ),
+        Err(CoreError::InvalidArgument { op: "detect_decode_sites_with_iou", .. })
+    ));
+    let raw_z = Tensor::zeros_with([0, 16, 4], DType::F32, dev).unwrap();
+    let sites_z = Tensor::zeros_with([0, 5], DType::U32, dev).unwrap();
+    let recs_z = Tensor::zeros_with([0, 8], DType::U32, dev).unwrap();
+    let iou_z = Tensor::zeros_with([0, 1, 4], DType::F32, dev).unwrap();
+    let cls_z = Tensor::zeros_with([0, 3, 2, 2], DType::F32, dev).unwrap();
+    let out_z = folo_gpu::detect_decode_sites_with_iou(
+        &[(&raw_z, &sites_z, &recs_z, 2, 8.0, 0)],
+        &[&iou_z],
+        &[&cls_z],
+        4,
+        0.25,
+        0.5,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out_z.dims(), &[0, 2 + 7 * 4]);
+}
+
+#[test]
+fn site_quality_decode_checks_indices_and_gathers_views() {
+    let _guard = TEST_LOCK.read().unwrap();
+    let Some((dev, ctx)) = private_dev(52) else { return };
+    if ctx.caps().max_storage_buffers < 6 {
+        return;
+    }
+    let gpu_u32 = |v: &[u32]| Tensor::from_slice(v, [1, v.len()]).unwrap().to_device(dev).unwrap();
+    let half = 0.5f32.to_bits();
+    // First slot has a valid tie. Next two contain a bad class index and a bad pixel respectively.
+    let sites = gpu_u32(&[3, 2, 0, u32::MAX]);
+    let recs = gpu_u32(&[1, half, u32::MAX, half, 1, half]);
+    let raw = Tensor::zeros_with([1, 16, 4], DType::F32, dev).unwrap().narrow(2, 1, 3).unwrap();
+    let iou = Tensor::zeros_with([1, 1, 4], DType::F32, dev).unwrap().narrow(2, 1, 3).unwrap();
+    let cls = Tensor::zeros_with([1, 2, 4], DType::F32, dev).unwrap().narrow(2, 1, 3).unwrap();
+    let decode = |start| {
+        folo_gpu::detect_decode_sites_with_iou(
+            &[(&raw, &sites, &recs, 3, 8.0, start)],
+            &[&iou],
+            &[&cls],
+            4,
+            0.25,
+            0.5,
+        )
+    };
+    let words = decode(8).unwrap().unwrap().to_vec::<u32>().unwrap();
+    assert_eq!(&words[..5], &[1, 0, 10, 0, half]);
+    assert!(decode(u32::MAX as usize).is_err());
 }

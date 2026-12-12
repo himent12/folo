@@ -1554,6 +1554,25 @@ has candidates). With forward plans on (§9.1), the GPU path from the input to t
 one recorded plan; the readbacks follow the replay (cutting warm `folo predict --half --tensor-cores` `folo-n`
 inference latency with DFL fusion + scoring by 16–23%, to `1.56 ms` inference / `0.026 ms` postprocess).
 
+For the optional FOLO v2 IoU head, the GPU first screens class probabilities with a
+conservative lower bound derived from the final confidence floor. The default geometric
+mean uses a bound just below the square of that floor. The site decoder then fuses the
+class and quality scores, applies the strict extraction floor and decodes only surviving
+boxes. It selects the first maximum of the computed scores, including when adjacent
+logits change order after rounding. Dense GPU prediction
+and the WebGPU detector share the same score and box arithmetic. Without DFL statistics
+the result uses seven 32-bit words per slot and two header words per image. A level that
+overflows its slots or a device without the six storage bindings uses the dense path.
+Quality heads use the reference score calculation for inclusive cutoffs (which may
+equal exact validation scores), non-default exponents, multi-label output, soft or
+matrix suppression on one-to-many heads, and cutoffs at or below the square root of
+the smallest positive normal float. One-to-many output filters the compact records
+by class and per-class threshold before returning candidates, including their parallel
+DFL evidence. One-to-one heads apply those filters after top-k selection.
+
+Run `cargo bench -p folo-vision --bench candidates -- --iou-replay` to time a 256×256
+four-class predictor with seeded weights on a GPU.
+
 ### 9.6 int8 inference (opt-in, CPU)
 Post-training quantisation of the backbone and neck (layers 0–22); the head (§6) stays `f32`. Opt-in:
 `folo quantize` calibrates a fused `f32` model and stores the ranges with the weights (`folo.quant`,

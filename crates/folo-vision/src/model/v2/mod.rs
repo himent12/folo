@@ -126,6 +126,20 @@ pub struct HeadOutputV2 {
 type DecodedBatch = Vec<(Vec<Xyxy>, Vec<f32>)>;
 
 impl HeadOutputV2 {
+    /// Whether compact GPU quality fusion preserves the requested selection semantics.
+    ///
+    /// Soft and Matrix NMS skip non-finite classes before selecting an O2m winner. A
+    /// GPU can also flush a tiny sigmoid/product before the square root lifts it
+    /// above a very small cutoff. Inclusive thresholds can be the exact scores
+    /// returned by validation. Preserve reference arithmetic in all three cases.
+    pub fn gpu_iou_candidates_apply(mode: HeadMode, nms: &NmsConfig, alpha: f32) -> bool {
+        alpha == DEFAULT_IOU_FUSION_ALPHA
+            && !nms.multi_label
+            && !nms.conf_inclusive
+            && !(mode == HeadMode::O2m && nms.nms_kind.is_soft())
+            && nms.candidate_conf_for(mode) > f32::MIN_POSITIVE.sqrt()
+    }
+
     /// Batch size `B`.
     pub fn batch(&self) -> usize {
         self.box_raw.dims()[0]
@@ -269,6 +283,13 @@ impl HeadOutputV2 {
             return head.detections(nms);
         };
         let (mode, dev) = (self.mode, self.box_raw.device());
+        let _g = no_grad();
+        if !dev.is_cpu()
+            && Self::gpu_iou_candidates_apply(mode, nms, iou_alpha)
+            && let Some(imgs) = head.candidates_on_device_with_iou(nms, Some(iou_raw), iou_alpha)?
+        {
+            return Ok(imgs.into_par_iter().map(|c| c.finish(mode, nms)).collect());
+        }
         let aux_out = head.dfl_aux_outputs(nms)?;
         let stats_t = aux_out.device_stats_tensor().filter(|s| s.device() == dev);
         let (aux, decoded) = if let Some((decoded, stats_raw)) =

@@ -349,7 +349,8 @@ mod tests {
     fn make_iou_v2(mode: HeadMode, seed: u64) -> FoloV2Model {
         let mut rng = Rng::seed(seed);
         let mut m = FoloV2Model::with_rng(
-            FoloV2Config::new("n", 4).unwrap().with_head(mode).with_iou_head(true),
+            // Cover a larger class set than the four-class replay tests.
+            FoloV2Config::new("n", 5).unwrap().with_head(mode).with_iou_head(true),
             &mut rng,
         )
         .unwrap();

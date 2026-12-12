@@ -27,6 +27,7 @@ use self::convert::{Core, elem, strided_of};
 #[cfg(test)]
 pub(crate) use self::encode::conv_input;
 pub use self::plan::{ForwardPlans, Tensors};
+pub use self::sites::detect_decode_sites_with_iou;
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::strided;

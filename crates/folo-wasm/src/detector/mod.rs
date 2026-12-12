@@ -5,7 +5,7 @@
 //!
 //! - [`Detector::detect`] runs single-pass inference (`folo_vision::Predictor` pipeline):
 //!   - on WebGPU, RGBA pixels are stripped into a reusable RGB scratch buffer, uploaded, and decoded on the
-//!     device (`Tensor::detect_candidates`) so only compact candidate records come back via an awaited
+//!     device (`Tensor::detect_candidates_with_iou`) so only compact candidate records come back via an awaited
 //!     [`folo_gpu::download_async`] (~28 KiB per frame instead of ~2.8 MiB for the dense `[B, A, 4 + nc]` head),
 //!     falling back to dense readback only when a backend lacks the candidate kernel;
 //!   - on the CPU, RGBA pixels are letterboxed directly into planar `f32` using reusable scratch buffers (and
@@ -37,7 +37,7 @@ use folo_nn::io::{ModelFile, Purpose};
 use folo_vision::boxes::Xyxy;
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant;
-use folo_vision::model::v2::fuse_cls_iou_scores;
+use folo_vision::model::v2::{HeadOutputV2, fuse_cls_iou_scores};
 use folo_vision::nms::{Candidate, Detection, NmsConfig, nms_candidates, postprocess, topk_candidates};
 use folo_vision::{
     Detector as VisionDetector, DetectorOutput, HeadOutput, Precision as VisionPrecision, PredictConfig,
@@ -611,12 +611,8 @@ impl Detector {
             (batch, pre, t1, det_out, canvas)
         };
 
-        // Prefer device-side candidate extraction when no `iou_raw` score-fusion branch is active (~28 KiB/img
-        // instead of ~2.8 MiB/img for the dense head).
-        let gpu_cands = match det_out.iou_raw {
-            None => self.try_gpu_candidates(ctx, &det_out.head, canvas, nms)?,
-            Some(_) => None,
-        };
+        // Keep quality fusion, thresholding and DFL decoding on the same path as native prediction.
+        let gpu_cands = self.try_gpu_candidates(&det_out.head, det_out.iou_raw.as_ref(), canvas, nms)?;
         let (dets, inf, t2) = match gpu_cands {
             Some((cands_tensor, mode, b, a)) => {
                 drop(det_out);
@@ -695,14 +691,17 @@ impl Detector {
 
     fn try_gpu_candidates(
         &self,
-        _ctx: &GpuContext,
         out: &HeadOutput,
+        iou_raw: Option<&Tensor>,
         canvas: [usize; 2],
         nms: &NmsConfig,
     ) -> Result<Option<(Tensor, HeadMode, usize, usize)>, BatchError> {
         let _g = no_grad();
         let (b, a, nc, rm) = (out.batch(), out.num_anchors(), out.num_classes, out.reg_max);
-        if b == 0
+        let alpha = DetectorOutput::default_iou_alpha();
+        if nms.multi_label
+            || (iou_raw.is_some() && !HeadOutputV2::gpu_iou_candidates_apply(out.mode, nms, alpha))
+            || b == 0
             || a == 0
             || nc == 0
             || out.box_raw.dims() != [b, 4 * rm, a]
@@ -712,8 +711,9 @@ impl Detector {
         }
         let anchors = self.gpu_anchors(out, canvas, out.box_raw.device())?;
         let params = DetectDecode { reg_max: rm, num_classes: nc, conf: nms.candidate_conf_for(out.mode) };
-        let cands = Tensor::detect_candidates(&out.box_raw, &out.cls_raw, &anchors, &params)
-            .map_err(BatchError::from_core)?;
+        let cands =
+            Tensor::detect_candidates_with_iou(&out.box_raw, &out.cls_raw, iou_raw, &anchors, &params, alpha)
+                .map_err(BatchError::from_core)?;
         Ok(cands.map(|c| (c, out.mode, b, a)))
     }
 

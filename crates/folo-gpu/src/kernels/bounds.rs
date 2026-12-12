@@ -134,7 +134,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && matches!(spec.get("MOMENTS"), Some(SpecVal::Bool(_)))
                 && matches!(spec.get("ENT"), Some(SpecVal::Bool(_)))
         }
-        "detect" | "sites_decode" => {
+        "detect" | "sites_decode" | "sites_decode_iou" => {
             matches!(spec.get("R"), Some(SpecVal::U32(r)) if (r as usize) <= MAX_REG_MAX)
         }
         _ if name.starts_with("tal_") || name.starts_with("det_") => {
@@ -485,6 +485,8 @@ mod tests {
             ("det_dfl_stats", sp!(f16, R = 16, MOMENTS = true, ENT = true)),
             ("detect", sp!(f16, R = 16)),
             ("sites_decode", sp!(R = 16)),
+            ("sites_decode_iou", sp!(R = 16)),
+            ("sites_decode_iou", sp!(f16, R = 0)),
             ("det_bce_fwd", sp!(sg)),
             ("det_combine", sp!(sg)),
             ("reduce_rows", sp!(OP = 0, VEC4 = true, sg)),
@@ -570,6 +572,8 @@ mod tests {
             ("detect", sp!(R = 33)),
             ("sites_decode", sp!()),
             ("sites_decode", sp!(R = 33)),
+            ("sites_decode_iou", sp!()),
+            ("sites_decode_iou", sp!(R = 33)),
             ("muon_gemm", sp!(MODE = 3)),
             ("muon_gemm", sp!(MODE = 0, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S8 = true)),
             ("muon_gemm", sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S4 = true, S8 = true)),

@@ -132,7 +132,7 @@ and `train_step`.
 | `dispatch_ab` | Host cost of a fused GPU forward with the bind-group cache on and off | GPU |
 | `plan_gate` | A fused GPU forward against replays of its recorded trace | GPU |
 | `gpu_trained` | GPU prediction with trained weights on real images | GPU, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES` |
-| `candidates` | Candidate-first prediction with trained weights on real images | `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES` |
+| `candidates` | Candidate-first prediction with trained weights on real images, or a seeded four-class GPU IoU head with `--iou-replay` | `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES` or `FOLO_BENCH_ROUNDS` for replay |
 | `head` | The `o2o` head (top-k) against the one-to-many head with NMS | an `o2o` model in `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES` |
 
 ## Further reading

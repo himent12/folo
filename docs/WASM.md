@@ -91,7 +91,7 @@ Boxes are in image pixels, highest score first, with the same letterbox, decode 
 Timings use `performance.now()` (coarsened by browsers to 0.1 ms, or 5 µs on cross-origin isolated pages).
 `preprocess_ms` is RGBA → RGB (SIMD128 `rgba_to_rgb`), letterbox and upload on WebGPU, or direct zero-intermediate-RGB
 SIMD128 RGBA → planar-`f32` letterboxing on the CPU; on WebGPU `inference_ms` is the forward pass, device-side candidate
-extraction (`Tensor::detect_candidates`, or dense decode fallback) and the awaited compact readback (the forward pass is
+extraction (`Tensor::detect_candidates_with_iou`, or dense decode fallback) and the awaited compact readback (the forward pass is
 queued work, the readback is where the GPU time shows), and `postprocess_ms` is NMS and rescaling. On the CPU the split
 matches the native predictor: on the candidate-first path (`predict_candidates`), forward, candidate selection, and
 sparse box decode count in `inference_ms` while `finish_candidates` (NMS / top-k) and rescaling count in
@@ -483,13 +483,16 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
 - **WebGPU.** The browser creates adapters and devices asynchronously and never lets the page's thread block, so
   folo-gpu has async entry points used on every target: `GpuContext::new_async` / `shared_async`,
   `folo_gpu::init_async()`, `folo_gpu::download_async(ctx, tensor)`, and `folo_gpu::download_many_async(ctx, tensors)` (readbacks that resolve when WebGPU has
-  mapped the staging buffers; `download_many_async` batches FOLO v2 `iou_head`'s decoded head + `iou_raw` tensors and any candidate-overflow rows into a single GPU submission and awaited round-trip). The blocking ones (`GpuContext::new`, `sync`'s wait, `Tensor::to_vec` of a GPU
+  mapped the staging buffers). `download_many_async` batches candidate-overflow rows or, on the dense fallback,
+  the decoded FOLO v2 head and its `iou_raw` tensor into one awaited round trip. The blocking ones (`GpuContext::new`, `sync`'s wait, `Tensor::to_vec` of a GPU
   tensor) return a "use the async variant" error in the browser instead of hanging. To avoid downloading the full
   `~2.8 MiB` decoded head on every frame, `Detector::detect` runs device-side candidate extraction
-  (`Tensor::detect_candidates`, reusing a cached `[3, A]` device anchors tensor per canvas shape) and awaits a compact
+  (`Tensor::detect_candidates_with_iou`, including quality fusion for `iou_head` models and a cached `[3, A]`
+  device anchors tensor per canvas shape) and awaits a compact
   async readback (`download_candidate_records_batch`: `~28 KiB` per image for the count plus up to
   `CANDIDATE_READBACK` = 1,024 7-word records, issuing a second readback only on overflow and falling back to dense `decoded_on_device()` when candidate
-  extraction is unavailable). Shader compile errors are
+  extraction is unavailable). Quality heads use the same [reference score cases](MODEL.md#95-candidate-first-evaluation)
+  as native prediction, including thresholds calibrated with inclusive validation scores. Shader compile errors are
   reported through the device's error sink at the next readback (natively they still come from an error scope at
   pipeline creation). The kernels are the native WGSL unchanged; Chrome's compiler (Tint) is stricter than Naga in
   places (it rejects `-3.4028235e38` as out of `f32` range, so `softmax` spells `-f32::MAX` by its bits).

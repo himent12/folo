@@ -6,7 +6,7 @@ use super::{
     Rng, conv_desc, draw, empty, f16_dtypes, f16_round, gpu, shuffle, sq, tensor, upload_tensor, zeros,
 };
 use crate::kernels::conv::{self, Conv2dDesc, ConvInput};
-use crate::kernels::detect_sites::{self, DecodeLevel, SiteLists};
+use crate::kernels::detect_sites::{self, DecodeIouLevel, DecodeLevel, SiteLists};
 use crate::kernels::vision;
 use crate::{DType, GpuContext as Ctx, GpuTensor as T, UnaryOp};
 
@@ -344,4 +344,263 @@ fn conv_sites_retired_workgroups_and_zero_live() {
         let d = conv_desc((4, c_in, 16, 16, 32, 1, sq(3, 1, 1)), UnaryOp::Silu, DType::F32);
         check_sites_with(&ctx, &d, (96, true, 918 + i as u64), &[0, 11, 64, 96]);
     }
+}
+
+fn iou_pre_conf_ref(conf: f32, alpha: f32) -> f32 {
+    if !conf.is_finite() || conf <= 0.0 || conf >= 1.0 || alpha <= 0.0 {
+        return conf;
+    }
+    let bound = (f64::from(conf)).powf(1.0 / (1.0 - f64::from(alpha))) as f32;
+    (bound * (1.0 - 1e-5)).min(bound.next_down()).max(0.0)
+}
+
+type DetIouCfg = (usize, usize, usize, f32, f32, DType);
+fn detect_dense_iou(
+    ctx: &Ctx,
+    (gb, gc, gi): (&T, &T, &T),
+    lv: &[(usize, usize, f32)],
+    (b, nc, rm, conf, alpha, dt): DetIouCfg,
+) -> Vec<Vec<[u32; 7]>> {
+    let a: usize = lv.iter().map(|l| l.0 * l.1).sum();
+    let mut anc = Vec::with_capacity(3 * a);
+    for k in 0..3 {
+        for &(h, w, s) in lv {
+            anc.extend((0..h * w).map(|p| [(p % w) as f32 + 0.5, (p / w) as f32 + 0.5, s][k]));
+        }
+    }
+    let (out, ganc) = (empty(ctx, b * (1 + 7 * a), DType::F32), upload_tensor(ctx, &anc, DType::F32));
+    vision::detect_candidates_with_iou(
+        ctx,
+        gb.raw(),
+        gc.raw(),
+        Some(gi.raw()),
+        ganc.raw(),
+        out.raw(),
+        b,
+        a,
+        nc,
+        rm,
+        conf,
+        alpha,
+        dt,
+    )
+    .unwrap();
+    let dense = bits(&out, DType::F32);
+    (0..b)
+        .map(|i| {
+            let row = &dense[i * (1 + 7 * a)..(i + 1) * (1 + 7 * a)];
+            sorted_records(&row[1..], row[0] as usize)
+        })
+        .collect()
+}
+
+fn check_decode_iou(ctx: &Ctx, dt: DType, rm: usize, seed: u64) {
+    let (levels, b, nc, conf) = ([(16usize, 12usize, 8.0f32), (8, 6, 16.0), (4, 3, 32.0)], 3, 5, 0.25f32);
+    let mut rng = Rng::new(seed);
+    let rnd = |rng: &mut Rng, n, lo, hi| {
+        let v = rng.vec(n, lo, hi);
+        if dt == DType::F16 { f16_round(&v) } else { v }
+    };
+    let mut cls_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * nc * l.0 * l.1, -10.0, 1.5)).collect();
+    let p5 = levels[2].0 * levels[2].1;
+    // Keep images 0..2 safely below P5's `cap = 8` even at `alpha = 0.8`, while overflowing image 2.
+    for img in 0..2 {
+        for c in 0..nc {
+            cls_l[2][(img * nc + c) * p5 + 6..(img * nc + c + 1) * p5].fill(-14.0);
+        }
+    }
+    cls_l[2][2 * nc * p5..2 * nc * p5 + p5].fill(3.0);
+    let box_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * 4 * rm * l.0 * l.1, -4.0, 4.0)).collect();
+    let iou_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * l.0 * l.1, -3.5, 2.5)).collect();
+    let cat = |parts: &[Vec<f32>], rows: usize| {
+        let mut v = Vec::new();
+        for (img, r) in (0..b).flat_map(|i| (0..rows).map(move |r| (i, r))) {
+            for (l, p) in parts.iter().enumerate() {
+                let hw = levels[l].0 * levels[l].1;
+                v.extend_from_slice(&p[(img * rows + r) * hw..(img * rows + r + 1) * hw]);
+            }
+        }
+        v
+    };
+    let gcls_all = upload_tensor(ctx, &cat(&cls_l, nc), dt);
+    let gbox_all = upload_tensor(ctx, &cat(&box_l, 4 * rm), dt);
+    let giou_all = upload_tensor(ctx, &cat(&iou_l, 1), dt);
+    let gcls_levels: Vec<_> = cls_l.iter().map(|c| upload_tensor(ctx, c, dt)).collect();
+
+    for &alpha in &[0.0f32, 0.3, 0.5, 0.8] {
+        let want =
+            detect_dense_iou(ctx, (&gbox_all, &gcls_all, &giou_all), &levels, (b, nc, rm, conf, alpha, dt));
+        let pre_conf = iou_pre_conf_ref(conf, alpha);
+        let (caps, mut lists, mut start) = ([192, 48, 8], Vec::new(), 0);
+        for (l, &(h, w, stride)) in levels.iter().enumerate() {
+            let (cap, hw) = (caps[l], h * w);
+            let sl = SiteLists { b, h, w, nc, cap, fcap: (9 * cap).min(hw) };
+            let (sites, recs, _) = run_class(ctx, &gcls_levels[l], &sl, pre_conf, dt);
+            let sv = bits(&sites, DType::F32);
+            let mut raw = vec![0f32; b * 4 * rm * cap];
+            let mut iou_s = vec![0f32; b * cap];
+            for img in 0..b {
+                let row = &sv[img * (cap + 1)..(img + 1) * (cap + 1)];
+                for s in 0..(row[0] as usize).min(cap) {
+                    let j = row[1 + s] as usize;
+                    for r in 0..4 * rm {
+                        raw[(img * 4 * rm + r) * cap + s] = box_l[l][(img * 4 * rm + r) * hw + j];
+                    }
+                    iou_s[img * cap + s] = iou_l[l][img * hw + j];
+                }
+            }
+            lists.push((
+                sites,
+                recs,
+                upload_tensor(ctx, &raw, dt),
+                upload_tensor(ctx, &iou_s, dt),
+                (cap, w, hw, stride, start),
+            ));
+            start += hw;
+        }
+        let total = detect_sites::HEADER_WORDS + 7 * caps.iter().sum::<usize>();
+        let out = empty(ctx, b * total, DType::F32);
+        let dl: Vec<DecodeIouLevel<'_>> = lists
+            .iter()
+            .enumerate()
+            .map(|(l, (sites, recs, raw, iou_s, (cap, w, hw, stride, start)))| DecodeIouLevel {
+                raw: raw.raw(),
+                sites: sites.raw(),
+                recs: recs.raw(),
+                iou: iou_s.raw(),
+                cls: gcls_levels[l].raw(),
+                cap: *cap,
+                w: *w,
+                hw: *hw,
+                nc,
+                stride: *stride,
+                start: *start,
+            })
+            .collect();
+        detect_sites::decode_sites_with_iou(ctx, &dl, b, rm, conf, alpha, dt, out.raw()).unwrap();
+        let got = bits(&out, DType::F32);
+        for img in 0..b {
+            let row = &got[img * total..(img + 1) * total];
+            if img == 2 {
+                assert_eq!(row[1], 1 << 2, "dt={dt:?} rm={rm} alpha={alpha}: expected P5 overflow bit");
+            } else {
+                assert_eq!(row[1], 0, "dt={dt:?} rm={rm} alpha={alpha} img={img}: unexpected overflow");
+                assert!(!want[img].is_empty(), "dt={dt:?} rm={rm} alpha={alpha} img={img}: expected hits");
+                assert_eq!(
+                    sorted_records(&row[2..], row[0] as usize),
+                    want[img],
+                    "dt={dt:?} rm={rm} alpha={alpha} img={img}: sites_decode_iou diverged from detect.wgsl"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn class_pass_and_decode_iou_match_detect_candidates_with_iou() {
+    let ctx = gpu!();
+    if ctx.caps().max_storage_buffers < 6 {
+        return;
+    }
+    for (i, &dt) in f16_dtypes(&ctx).iter().enumerate() {
+        check_decode_iou(&ctx, dt, 16, 101 + i as u64);
+    }
+    // Also exercise the dynamic `R == 0` loop (`rm > MAX_REG_MAX`).
+    check_decode_iou(&ctx, DType::F32, 34, 202);
+}
+
+fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
+    let (inf, ninf, nan) = (f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+    let cls_rows: [[f32; 4]; 11] = [
+        [0.0, 2.0f32.powi(-22), -5.0, -5.0],
+        [20.0, 25.0, -5.0, -5.0],
+        [nan, 5.0, 1.0, 0.0],
+        [-5.0, nan, 0.0, 2.0f32.powi(-22)],
+        [3.0, 4.0, -1.0, -1.0],
+        [-1.0, 2.0, 2.0, -1.0],
+        [2.0, 5.0, -1.0, -1.0],
+        [inf, inf, -5.0, -5.0],
+        [ninf, -100.0, -90.0, -100.0],
+        [0.0, 2.0f32.powi(-25), -5.0, -5.0],
+        // Adjacent logits can tie across an intervening lower rounded sigmoid.
+        [f32::from_bits(0xbe6f463b), f32::from_bits(0xbe6f463a), f32::from_bits(0xbe6f4636), -5.0],
+    ];
+    let iou_vals = [0.0f32, 2.0, 2.0, 0.0, nan, inf, ninf, 0.0, 0.0, 0.0, 0.0];
+    let (a, nc, rm) = (cls_rows.len(), 4usize, 4usize);
+    let mut cls = vec![0.0f32; nc * a];
+    for (p, row) in cls_rows.iter().enumerate() {
+        for (c, &v) in row.iter().enumerate() {
+            cls[c * a + p] = v;
+        }
+    }
+    let mut box_v = vec![0.0f32; 4 * rm * a];
+    box_v[rm + 1] = nan;
+    let gcls = upload_tensor(ctx, &cls, dt);
+    let gbox = upload_tensor(ctx, &box_v, dt);
+    let giou = upload_tensor(ctx, &iou_vals, dt);
+    let sl = SiteLists { b: 1, h: 1, w: a, nc, cap: a, fcap: a };
+
+    for &conf in &[0.25f32, 0.4, -0.1, nan] {
+        for &alpha in &[0.0f32, 0.5, 0.7] {
+            let want =
+                detect_dense_iou(ctx, (&gbox, &gcls, &giou), &[(1, a, 8.0)], (1, nc, rm, conf, alpha, dt))
+                    .pop()
+                    .unwrap();
+            let pre_conf = if conf.is_nan() { -0.1 } else { iou_pre_conf_ref(conf, alpha) };
+            let (sites, recs, _) = run_class(ctx, &gcls, &sl, pre_conf, dt);
+            let sv = bits(&sites, DType::F32);
+            let mut raw = vec![0.0f32; 4 * rm * a];
+            let mut iou_s = vec![0.0f32; a];
+            for s in 0..(sv[0] as usize).min(a) {
+                let j = sv[1 + s] as usize;
+                for r in 0..4 * rm {
+                    raw[r * a + s] = box_v[r * a + j];
+                }
+                iou_s[s] = iou_vals[j];
+            }
+            let graw = upload_tensor(ctx, &raw, dt);
+            let giou_s = upload_tensor(ctx, &iou_s, dt);
+            let out = empty(ctx, detect_sites::HEADER_WORDS + 7 * a, DType::F32);
+            let dl = [DecodeIouLevel {
+                raw: graw.raw(),
+                sites: sites.raw(),
+                recs: recs.raw(),
+                iou: giou_s.raw(),
+                cls: gcls.raw(),
+                cap: a,
+                w: a,
+                hw: a,
+                nc,
+                stride: 8.0,
+                start: 0,
+            }];
+            detect_sites::decode_sites_with_iou(ctx, &dl, 1, rm, conf, alpha, dt, out.raw()).unwrap();
+            let sb = bits(&out, DType::F32);
+            assert_eq!(sb[1], 0);
+            let got = sorted_records(&sb[2..], sb[0] as usize);
+            assert_eq!(
+                got, want,
+                "edge dt={dt:?} conf={conf} alpha={alpha}: sites_decode_iou diverged from detect.wgsl"
+            );
+            if dt == DType::F32 && conf == 0.25 && alpha == 0.5 {
+                let r0 = got.iter().find(|r| r[0] == 0).expect("anchor 0");
+                assert_eq!(r0[1], 0, "post-fusion sqrt tie must resolve to class 0");
+                let r3 = got.iter().find(|r| r[0] == 3).expect("anchor 3");
+                assert_eq!(r3[1], 2, "post-fusion sqrt tie past NaN at c=1 must resolve to class 2");
+            }
+            if conf == -0.1 && alpha == 0.5 {
+                let r6 = got.iter().find(|r| r[0] == 6).expect("anchor 6 with p_iou == 0.0");
+                assert_eq!((r6[1], r6[2]), (0, 0.0f32.to_bits()));
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_sites_iou_edge_cases_match_detect_candidates_with_iou() {
+    let ctx = gpu!();
+    if ctx.caps().max_storage_buffers < 6 {
+        return;
+    }
+    f16_dtypes(&ctx).iter().for_each(|&dt| check_iou_edge_cases(&ctx, dt));
 }
