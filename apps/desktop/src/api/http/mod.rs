@@ -791,24 +791,32 @@ impl Backend for HttpBackend {
         let per_class = req.per_class_conf.as_ref().filter(|m| !m.is_empty());
         match &req.input {
             PredictInput::Dataset { dataset_id, image_id } => {
-                let mut body = serde_json::to_value(folo_api::PredictRequest {
-                    model_id: req.model_id.clone(),
-                    dataset_id: dataset_id.clone(),
-                    image_id: image_id.clone(),
-                    conf: req.conf,
-                    iou: req.iou,
-                    max_det: req.max_det,
-                })
-                .map_err(|e| ApiError::new("bad_request", e.to_string()))?;
-                if let Some(obj) = body.as_object_mut() {
-                    if let Some(m) = per_class {
-                        obj.insert("per_class_conf".into(), serde_json::json!(m));
-                    }
-                    if req.conf_inclusive {
-                        obj.insert("conf_inclusive".into(), true.into());
-                    }
+                #[derive(serde::Serialize)]
+                struct Body<'a, P: serde::Serialize> {
+                    model_id: &'a str,
+                    dataset_id: &'a str,
+                    image_id: &'a str,
+                    conf: f32,
+                    iou: f32,
+                    max_det: u32,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    per_class_conf: Option<&'a P>,
+                    #[serde(skip_serializing_if = "std::ops::Not::not")]
+                    conf_inclusive: bool,
                 }
-                self.post("/predict", &body)
+                self.post(
+                    "/predict",
+                    &Body {
+                        model_id: &req.model_id,
+                        dataset_id,
+                        image_id,
+                        conf: req.conf,
+                        iou: req.iou,
+                        max_det: req.max_det,
+                        per_class_conf: per_class,
+                        conf_inclusive: req.conf_inclusive,
+                    },
+                )
             }
             PredictInput::File { name, bytes } => {
                 use std::io::Write;

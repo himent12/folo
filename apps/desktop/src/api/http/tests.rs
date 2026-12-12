@@ -14,9 +14,8 @@ fn tcp_once(f: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, st
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        if let Ok((sock, _)) = listener.accept() {
-            f(sock);
-        }
+        let (sock, _) = listener.accept().unwrap();
+        f(sock);
     });
     (format!("http://{addr}"), handle)
 }
