@@ -8,7 +8,8 @@
 .search-field { display: flex; align-items: center; gap: var(--space-3); height: 52px; padding: 0 var(--space-4); border-bottom: var(--size-hairline) solid var(--line-default); color: var(--text-tertiary); }
 .search-field input { flex: 1; min-width: 0; height: 100%; border: 0; background: none; color: var(--text-primary); font-size: var(--type-lg-size); outline: none; }
 .search-field input::placeholder { color: var(--text-tertiary); }
-.search-field input::-webkit-search-cancel-button, .search-close-icon, .search-results:empty, .search-retry[hidden] { display: none; }
+.search-field input::-webkit-search-cancel-button { display: none; }
+.search-close-icon, .search-results:empty, .search-retry[hidden] { display: none; }
 .search-close { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-md); height: var(--control-md); border-radius: var(--radius-md); color: var(--text-secondary); }
 .search-close:hover .kbd { border-color: var(--line-control); color: var(--text-primary); }
 .search-field:focus-within { box-shadow: inset 0 -2px 0 var(--focus); }

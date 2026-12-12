@@ -203,7 +203,8 @@ def sc_crowd_regions(seed):
             for _ in range(int(g.rng.integers(1, 6))):
                 w, h = g.rng.uniform(10, 80, 2)
                 x, y = g.rng.uniform(crowd[0], max(crowd[2] - w, crowd[0])), g.rng.uniform(crowd[1], max(crowd[3] - h, crowd[1]))
-                preds.append(g.fix([x, y, x + w, y + h]) + [g.score(), c if g.rng.random() < 0.8 else int(g.rng.integers(3))])
+                cls = c if g.rng.random() < 0.8 else int(g.rng.integers(3))
+                preds.append(g.fix([x, y, x + w, y + h]) + [g.score(), cls])
         g.rng.shuffle(truths)
         return _img(truths, preds)
     return _gen(seed, 40, one)

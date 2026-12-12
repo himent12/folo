@@ -34,7 +34,8 @@ def _time_loop(fn, batch: int, warmup: int, iters: int, sync=None) -> tuple[dict
         if sync:
             sync()
         ms.append((time.perf_counter() - t0) * 1e3)
-    return summarize(ms, batch), time.perf_counter() - t_all
+    elapsed = time.perf_counter() - t_all
+    return summarize(ms, batch), elapsed
 
 
 def time_cuda(fn, batch: int, warmup: int, iters: int, tp_iters: int) -> dict:

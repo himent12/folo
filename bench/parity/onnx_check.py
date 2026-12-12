@@ -5,12 +5,8 @@ Validates each ONNX model (`onnx.checker.check_model`), compares outputs under `
 (or row-wise matching with optional `"pool"` for `"match": "rows"`), and prints `{"ok": bool, "versions": ..., "cases": [...]}`.
 """
 
-import json, os, statistics, sys, time
-from pathlib import Path
+import argparse, json, os, statistics, sys, time
 import numpy as np
-
-sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
-from _common import cli, read_json  # noqa: E402
 
 
 def load(base, spec):
@@ -109,8 +105,14 @@ def check_case(base, case, bench):
 def main():
     import onnx, onnxruntime as ort
 
-    args = cli(("manifest", ("--bench", {"type": int, "default": 0, "help": "time N onnxruntime CPU runs per case"})), __doc__.split("\n\n")[0])
-    base, manifest, cases = os.path.dirname(os.path.abspath(args.manifest)), read_json(args.manifest), []
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("manifest")
+    ap.add_argument("--bench", type=int, default=0, help="time N onnxruntime CPU runs per case")
+    args = ap.parse_args()
+    base = os.path.dirname(os.path.abspath(args.manifest))
+    with open(args.manifest, encoding="utf-8") as f:
+        manifest = json.load(f)
+    cases = []
     for case in manifest["cases"]:
         try:
             cases.append(check_case(base, case, args.bench))

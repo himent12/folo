@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-import argparse, ctypes, json, shutil, subprocess, sys, time
+import ctypes, json, shutil, subprocess, sys, time
 from pathlib import Path
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
@@ -78,7 +78,7 @@ def main() -> int:
         ("--out", {"type": Path, "default": Path("runs-bench"), "help": "scratch folder for runs and logs"}),
         ("--keep", {"action": "store_true", "help": "keep the run folders (default: only logs and metrics)"}),
         ("--json", {"type": Path, "help": "also write every row to this JSON file"}),
-    ), args=head, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ), __doc__, head, raw=True)
     bins = [b.split("=", 1) for b in args.bin]
     args.out.mkdir(parents=True, exist_ok=True)
     rows = []

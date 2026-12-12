@@ -11,7 +11,6 @@
 .h-anchor { margin-left: var(--space-2); padding: 0 var(--space-1); color: var(--text-tertiary); font-weight: var(--weight-regular); opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
 :is(h2, h3, h4, h5, h6):hover .h-anchor, .h-anchor:focus-visible, .h-anchor[data-copy-state], .code:hover .copy, .copy:focus-visible, .copy[data-copy-state] { opacity: 1; }
 .h-anchor:hover { color: var(--text-primary); }
-@media (hover: none) { .h-anchor, .copy { opacity: 1; } }
 
 .prose strong { color: var(--text-primary); font-weight: var(--weight-semibold); }
 .prose a { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-control); text-decoration-thickness: 1px; text-underline-offset: 3px; transition: text-decoration-color var(--dur-fast) var(--ease-standard); }
@@ -66,6 +65,7 @@ img.theme-light, :root[data-theme='light'] img.theme-dark { display: none; }
 .code-lang { display: inline-block; min-width: 0; height: var(--control-md); padding: 0 var(--space-2); overflow: hidden; border: var(--size-hairline) solid var(--line-default); border-radius: var(--radius-md); background: var(--code-tool-bg); color: var(--text-secondary); font-family: var(--font-mono); font-size: var(--type-sm-size); line-height: calc(var(--control-md) - 2 * var(--size-hairline)); text-overflow: ellipsis; white-space: nowrap; user-select: none; pointer-events: none; }
 .copy { display: inline-flex; flex-shrink: 0; align-items: center; gap: var(--space-1); height: var(--control-md); padding: 0 var(--space-2); border: var(--size-hairline) solid var(--line-default); border-radius: var(--radius-md); background: var(--code-tool-bg); color: var(--text-secondary); font-size: var(--type-sm-size); opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard); }
 .copy:hover { border-color: var(--line-control); color: var(--text-primary); }
+@media (hover: none) { .h-anchor, .copy { opacity: 1; } }
 .copy[data-copy-state='copied'], .copy[data-copy-state='copied']:hover { border-color: var(--success-solid); color: var(--text-primary); }
 .copy[data-copy-state='failed'], .copy[data-copy-state='failed']:hover { border-color: var(--danger-solid); color: var(--danger-text); }
 .copy .i-check, .copy[data-copy-state='copied'] .i-copy { display: none; }

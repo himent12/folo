@@ -243,11 +243,12 @@ def section_train_step(weights_dir: Path, quick: bool) -> list[dict]:
                 p.requires_grad_(True)
             m.args, per_img = get_cfg(), 8
             n = batch * per_img
+            bboxes = torch.cat([torch.rand(n, 2, generator=g) * 0.8 + 0.1, torch.rand(n, 2, generator=g) * 0.15 + 0.03], 1).cuda()
             targets = {
                 "img": torch.rand(batch, 3, IMGSZ, IMGSZ, generator=g).cuda(),
                 "batch_idx": torch.arange(batch).repeat_interleave(per_img).float().cuda(),
                 "cls": torch.randint(0, len(m.names), (n, 1), generator=g).float().cuda(),
-                "bboxes": torch.cat([torch.rand(n, 2, generator=g) * 0.8 + 0.1, torch.rand(n, 2, generator=g) * 0.15 + 0.03], 1).cuda(),
+                "bboxes": bboxes,
             }
             opt, scaler = torch.optim.SGD(m.parameters(), lr=1e-3, momentum=0.937, nesterov=True, weight_decay=5e-4), torch.amp.GradScaler("cuda", enabled=amp)
             torch.cuda.reset_peak_memory_stats()
@@ -300,10 +301,11 @@ def train_one(weights: Path, data_yaml: Path, work_dir: Path, amp: bool, epochs:
     model.train(data=str(data_yaml), imgsz=IMGSZ, epochs=epochs, batch=batch, workers=8, amp=amp, device=0,
                 optimizer="MuSGD", close_mosaic=0, val=False, plots=False, save=False,
                 project=str(work_dir / "runs"), name=f"{weights.stem}-amp{int(amp)}", exist_ok=True, verbose=False, seed=0)
+    total_train_call_s = round(time.perf_counter() - t0, 2)
     write_json(out_json, {
         "model": weights.stem, "amp": amp, "batch": batch, "effective_batch": state.get("batch_size", batch),
         "imgsz": IMGSZ, "workers": 8, **summarize_training(stamps, counts, epoch_wall, epoch_cpu),
-        "total_train_call_s": round(time.perf_counter() - t0, 2), **mem, **WATCH.tag({}),
+        "total_train_call_s": total_train_call_s, **mem, **WATCH.tag({}),
     }, indent=2)
 
 

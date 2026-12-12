@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import argparse, json, shutil, subprocess, sys, threading, time
+import json, shutil, subprocess, sys, threading, time
 from pathlib import Path
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
@@ -62,7 +62,7 @@ def main() -> int:
         ("--clear", {"action": "append", "default": [], "type": Path, "help": "delete this path before every run"}),
         ("--timeout", {"type": float, "default": 600.0, "help": "seconds before a run is killed"}),
         ("--out", {"type": Path, "default": Path("runs-bench"), "help": "scratch folder for runs and logs"}),
-    ), args=head, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ), __doc__, head, raw=True)
     bins = [b.split("=", 1) for b in args.bin]
     args.out.mkdir(parents=True, exist_ok=True)
     rows = []

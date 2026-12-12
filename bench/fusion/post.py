@@ -189,8 +189,9 @@ def _lattice(im, p, k_anchor, ma, base):
 def postprocess(im, cfg):
     conf, iou, max_det, max_cand = cfg.get("conf", 0.001), cfg.get("iou", 0.7), cfg.get("max_det", 300), cfg.get("max_cand", 30000)
     box_net, box_orig = im.box_net, im.box_orig
-    if (T := cfg.get("dfl_T", 1.0)) != 1.0 or (win := cfg.get("dfl_window")):
-        box_net, box_orig = boxes_from_dist(im, window_expectation(im.logits, cfg.get("dfl_window")) if cfg.get("dfl_window") else side_stats(im.logits, T)[1]), None
+    T, win = cfg.get("dfl_T", 1.0), cfg.get("dfl_window")
+    if T != 1.0 or win:
+        box_net, box_orig = boxes_from_dist(im, window_expectation(im.logits, win) if win else side_stats(im.logits, T)[1]), None
     ca, cc, cs = im.pair_anchor, im.pair_class, im.pair_score
     if cfg.get("single_label"):
         order = np.lexsort((cc, -cs.astype(np.float64), ca))

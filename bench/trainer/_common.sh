@@ -5,7 +5,7 @@ parse_compile_text() { # text [metrics_jsonl] -> sets trace, first, dur
   trace=$(printf '%s\n' "$1" | grep '^folo-gpu: compiled' | tail -1 | sed 's/^folo-gpu: //')
   first=$(printf '%s\n' "$1" | grep '^folo-gpu: .* first uses' | tail -1 | sed 's/^folo-gpu: //')
   dur=""
-  [ -n "${2:-}" ] && dur=$(grep -s '"event":"epoch"' "$2" | grep -o '"duration_s":[0-9.]*' | cut -d: -f2 | head -1)
+  if [ -n "${2:-}" ]; then dur=$(grep -s '"event":"epoch"' "$2" | grep -o '"duration_s":[0-9.]*' | cut -d: -f2 | head -1); fi
 }
 parse_compile_log() { parse_compile_text "$(cat "$1")" "${2:-}"; }
 

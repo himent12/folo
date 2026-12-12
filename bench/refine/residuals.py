@@ -23,9 +23,9 @@ def main():
         print("   mean residual / size:      ", np.round((r / size).mean(0), 4), "\n   mean |residual| px:        ", np.round(np.abs(r).mean(0), 3))
         ims = read_jsonl(os.path.join(d, "images.jsonl"))
         if "zoom" in ims[0]:
-            img = img_of_row(t, m)
+            img = img_of_row(t)[m]
             flip, zoom = np.array([im["flip"] for im in ims])[img], np.array([im["zoom"] for im in ims])[img]
-            for lab, sel in (("flip", flip), ("no flip", ~flip), ("zoom < 0.9", zoom < 0.9), ("zoom 0.9-1.1", (zoom >= 0.9) & (zoom < 1.1)), ("zoom > 1.1", zoom > 1.1)):
+            for lab, sel in (("flip", flip), ("no flip", ~flip), ("zoom < 0.9", zoom < 0.9), ("zoom 0.9-1.1", (zoom >= 0.9) & (zoom < 1.1)), ("zoom > 1.1", zoom >= 1.1)):
                 print(f"   {lab:<13} n {sel.sum():>6} mean residual px", np.round(r[sel].mean(0), 3))
 
 
