@@ -319,6 +319,7 @@ fn http_upload_races_lost_starts_interrupts_and_error_lines() {
             &submit(&via_fin.url, id, "raced-fin", &file).unwrap_err(),
             &["'raced-fin'", "it is done"],
         );
+        assert_eq!(http(url).entries(id).unwrap()[0].status, folo_api::BenchEntryStatus::Done);
         clear_entries(url, id);
         for (name, fate) in [("raced-stop", Fate::Pass), ("raced-lost-409", Fate::LoseAnswer)] {
             let (other, bench) = (http(url), id.to_string());
@@ -333,6 +334,7 @@ fn http_upload_races_lost_starts_interrupts_and_error_lines() {
                 &submit(&via.url, id, name, &file).unwrap_err(),
                 &[&format!("'{name}'"), "it is stopped"],
             );
+            assert_eq!(http(url).entries(id).unwrap()[0].status, folo_api::BenchEntryStatus::Stopped);
             clear_entries(url, id);
         }
 

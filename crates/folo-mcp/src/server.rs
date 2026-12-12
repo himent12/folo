@@ -260,14 +260,7 @@ impl FoloMcp {
     /// Stops active runs and closes interactive world sessions started by this session, and aborts any legacy subscriptions.
     pub async fn stop_session_runs(&self) {
         let ids = std::mem::take(&mut *self.inner.created_runs.lock().unwrap());
-        let world_runs =
-            std::mem::take(&mut *self.inner.created_world_runs.lock().unwrap_or_else(|e| e.into_inner()));
-        let world_sessions = {
-            let mut tracker = self.inner.world_sessions.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.shutting_down = true;
-            std::mem::take(&mut tracker.sessions)
-        };
-        if !ids.is_empty() || !world_runs.is_empty() || !world_sessions.is_empty() {
+        if !ids.is_empty() {
             let _ = self
                 .inner
                 .blocking(move |s| {
@@ -279,9 +272,22 @@ impl FoloMcp {
                             }
                         }
                     }
-                    if (!world_runs.is_empty() || !world_sessions.is_empty())
-                        && let Ok(w) = s.worlds()
-                    {
+                    Ok(())
+                })
+                .await;
+        }
+        let world_runs =
+            std::mem::take(&mut *self.inner.created_world_runs.lock().unwrap_or_else(|e| e.into_inner()));
+        let world_sessions = {
+            let mut tracker = self.inner.world_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.shutting_down = true;
+            std::mem::take(&mut tracker.sessions)
+        };
+        if !world_runs.is_empty() || !world_sessions.is_empty() {
+            let _ = self
+                .inner
+                .blocking(move |s| {
+                    if let Ok(w) = s.worlds() {
                         for id in world_runs {
                             if w.get_run(&id).is_ok_and(|r| r.status.is_active()) {
                                 match w.stop_run(&id) {

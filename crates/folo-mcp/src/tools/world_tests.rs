@@ -542,9 +542,11 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
     let typo = format!("{}x", &outside_ds.id[..outside_ds.id.len().saturating_sub(1)]);
     for probe in [typo.as_str(), "outside-arena"] {
         let e = call_err(&emb, "world_datasets", json!({ "dataset_id": probe })).await;
+        let hint = e.body.hint.as_deref().unwrap_or("");
         assert!(
             e.body.code == "world_dataset_not_found"
-                && !e.body.hint.as_deref().unwrap_or("").contains(&outside_ds.id)
+                && !hint.contains(&outside_ds.id)
+                && !hint.contains("outside-arena")
         );
     }
 
@@ -627,6 +629,7 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     let open = call_raw(&proxy, "world_session_open", json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": 1 }, "include_image": true })).await.unwrap();
     assert!(
         open.value["session_id"] == "ws_canned"
+            && open.value["frame_uri"] == "folo://world/sessions/ws_canned/frame/0"
             && open.links.is_empty()
             && open.summary.contains("inline image unavailable")
     );
@@ -638,7 +641,10 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     .await
     .unwrap();
     assert!(
-        step.value["step"] == 1 && step.links.is_empty() && step.summary.contains("inline image unavailable")
+        step.value["step"] == 1
+            && step.value["frame_uri"] == "folo://world/sessions/ws_canned/frame/1"
+            && step.links.is_empty()
+            && step.summary.contains("inline image unavailable")
     );
     let big = call_raw(&proxy, "world_session_open", json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": 1 }, "include_image": true })).await.unwrap();
     assert!(
@@ -663,18 +669,25 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     assert_eq!(listener.hits(), 0);
     listener.stop().await;
 
-    // Stalled proxy wait_seconds bound + proxy session_frame 4 MiB Content-Length cap.
+    // Stalled proxy wait_seconds bound + proxy session_frame 4 MiB Content-Length cap (dispatched by request line).
     let raw_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", raw_listener.local_addr().unwrap());
+    let raw_addr = raw_listener.local_addr().unwrap();
+    let url = format!("http://{raw_addr}");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let mut stub_run = folo_server::MockStore::new().worlds().unwrap().get_run("wrun_a101").unwrap();
     (stub_run.id, stub_run.status) = ("wrun_stall".into(), folo_api::RunStatus::Running);
     let created_run = serde_json::to_string(&stub_run).unwrap();
     let th = std::thread::spawn(move || {
-        let drain = |s: &std::net::TcpStream| {
-            let (mut r, mut cl, mut line) =
-                (std::io::BufReader::new(s.try_clone().unwrap()), 0usize, String::new());
+        while let Ok((mut s, _)) = raw_listener.accept() {
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let (mut r, mut req_line, mut cl, mut line) =
+                (std::io::BufReader::new(s.try_clone().unwrap()), String::new(), 0usize, String::new());
+            if r.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
             while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" && line != "\n" {
                 if let Some((k, v)) = line.split_once(':')
                     && k.trim().eq_ignore_ascii_case("content-length")
@@ -686,27 +699,35 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
             if cl > 0 {
                 let _ = r.read_exact(&mut vec![0u8; cl]);
             }
-        };
-        if let Ok((mut s, _)) = raw_listener.accept() {
-            drain(&s);
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{created_run}",
-                created_run.len()
-            );
-        }
-        if let Ok((_stalled, _)) = raw_listener.accept() {
-            while !stop_bg.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(25));
+            if req_line.starts_with("POST /api/world/runs") {
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{created_run}",
+                    created_run.len()
+                );
+            } else if req_line.starts_with("GET /api/world/sessions/ws_big/frames/0") {
+                let over = crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES + 1024;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n"
+                );
+            } else {
+                // Stall GET /api/world/runs/wrun_stall until shutdown or client drop.
+                let mut buf = [0u8; 1];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                while !stop_bg.load(Ordering::SeqCst) {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
             }
-        }
-        if let Ok((mut s, _)) = raw_listener.accept() {
-            drain(&s);
-            let over = crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES + 1024;
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n"
-            );
         }
     });
     let p_stall = proxy_mcp_features(&url, home.path(), false, &[FEATURE_WORLD_MODELS]);
@@ -717,7 +738,6 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
         json!({ "dataset_id": "wds_arena", "wait": true, "wait_seconds": 1 }),
     )
     .await;
-    stop.store(true, Ordering::SeqCst);
     assert!(
         res["run_id"] == "wrun_stall" && res["status"] == "running" && t0.elapsed() < Duration::from_secs(4)
     );
@@ -732,6 +752,8 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     .await
     .unwrap();
     assert_eq!(frame_err.body.code, "payload_too_large");
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect_timeout(&raw_addr, Duration::from_millis(200));
     let _ = th.join();
 
     // folo://world/runs/{id} tail-caps metrics history.
@@ -783,6 +805,7 @@ async fn world_input_schemas_and_non_finite_rewards() {
             vec![
                 json!({ "env": "arena", "name": "ok-synth" }),
                 json!({ "env": "arena", "name": "ok-synth", "episodes": 4, "steps": 6, "resolution": 32 }),
+                json!({ "path": "some-folder" }),
                 json!({ "path": "some-folder", "name": "ok-reg", "format": "packed" }),
             ],
             vec![
@@ -815,8 +838,10 @@ async fn world_input_schemas_and_non_finite_rewards() {
             "world_session_open",
             vec![
                 json!({ "model_id": "wm_arena", "init": env_init, "denoise_steps": 4, "solver": "euler", "include_image": true }),
+                json!({ "run_id": "wrun_a101", "init": env_init }),
                 json!({ "run_id": "wrun_a101", "checkpoint": "best", "init": env_init }),
                 json!({ "run_id": "wrun_a101", "checkpoint": "last", "init": env_init, "denoise_steps": 2 }),
+                json!({ "reset_session_id": "ws_1" }),
                 json!({ "reset_session_id": "ws_1", "init": env_init, "seed": 2, "include_image": true }),
                 json!({ "close_session_id": "ws_1" }),
             ],

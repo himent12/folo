@@ -85,6 +85,7 @@ fn jsonl_parsing_limits_and_blank_line_interrupts() {
     for bad in [
         format!("{over}\r\n"),
         format!("\u{FEFF}{over}"),
+        format!("\u{FEFF}{over}\n"),
         format!("\u{FEFF}{over}\r\n"),
         format!("{}{{\"image\":\"1\",\"boxes\":[]}}\n", " ".repeat(MAX_RECORD_BYTES + 2)),
         format!("\u{FEFF}{}{{\"image\":\"1\",\"boxes\":[]}}\n", " ".repeat(MAX_RECORD_BYTES)),

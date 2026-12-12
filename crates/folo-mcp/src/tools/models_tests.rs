@@ -40,10 +40,8 @@ async fn tools_validate_paging_and_args_before_proxy_access() {
     }
 
     let embedded = mock_mcp(home.path(), false);
-    assert_eq!(
-        call_ok(&embedded, "list_datasets", json!({ "cursor": format!("o{}", u64::MAX) })).await["items"],
-        json!([])
-    );
+    let max_page = call_ok(&embedded, "list_datasets", json!({ "cursor": format!("o{}", u64::MAX) })).await;
+    assert_eq!((&max_page["items"], &max_page["next_cursor"]), (&json!([]), &json!(null)));
     for backend in [&server, &embedded] {
         for args in [
             json!({ "model_id": "   ", "image_base64": "AAAA" }),
