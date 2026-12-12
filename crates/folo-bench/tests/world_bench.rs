@@ -449,9 +449,9 @@ fn benchmark_edge_cases_and_regression_guards() {
         |pred| {
             let (w, h) = (pred.frame.width as usize, pred.frame.height as usize);
             let top_y = ((h as f32 * 0.09).max((w.min(h) as f32 * 0.04).max(3.0) + 4.0) as usize).min(h);
-            for px in pred.frame.data[top_y * w * 3..].chunks_exact_mut(3) {
+            for px in pred.frame.data[top_y * w * 3..].as_chunks_mut::<3>().0 {
                 if px[0].abs_diff(250) <= 45 && px[1].abs_diff(210) <= 45 && px[2].abs_diff(35) <= 45 {
-                    px.copy_from_slice(&[28, 33, 43]);
+                    *px = [28, 33, 43];
                 }
             }
         },
@@ -467,8 +467,8 @@ fn benchmark_edge_cases_and_regression_guards() {
         |pred| {
             let (w, h) = (pred.frame.width as usize, pred.frame.height as usize);
             let top_y = ((h as f32 * 0.09).max((w.min(h) as f32 * 0.04).max(3.0) + 4.0) as usize).min(h);
-            for px in pred.frame.data[..top_y * w * 3].chunks_exact_mut(3) {
-                px.copy_from_slice(&[115, 130, 150]);
+            for px in pred.frame.data[..top_y * w * 3].as_chunks_mut::<3>().0 {
+                *px = [115, 130, 150];
             }
         },
     );

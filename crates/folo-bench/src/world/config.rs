@@ -115,14 +115,16 @@ impl WorldBenchConfig {
                 "counterfactual_horizon must be at least 1 when counterfactual_pairs > 0".into(),
             ));
         }
-        if (self.context_len - 1).checked_add(self.horizon).and_then(|s| s.checked_add(64)).is_none()
-            || (self.counterfactual_pairs > 0
-                && (self.context_len - 1)
-                    .checked_add(self.counterfactual_horizon)
-                    .and_then(|s| s.checked_add(64))
-                    .is_none())
-        {
+        if (self.context_len - 1).checked_add(self.horizon).and_then(|s| s.checked_add(64)).is_none() {
             return Err(WorldBenchError::Config("context_len + horizon overflows u32".into()));
+        }
+        if self.counterfactual_pairs > 0
+            && (self.context_len - 1)
+                .checked_add(self.counterfactual_horizon)
+                .and_then(|s| s.checked_add(64))
+                .is_none()
+        {
+            return Err(WorldBenchError::Config("context_len + counterfactual_horizon overflows u32".into()));
         }
         validate_frame_budget_counts(
             self.resolution,

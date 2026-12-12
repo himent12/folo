@@ -92,12 +92,17 @@ fn catalog_sizes_seeds_and_boxes() {
     assert_eq!(moved_boxes(Condition::Distance, 0, 10, 10, &[]), Err(Error::Severity(0)));
     assert!(render(&[], Condition::Haze, 0, &[], 0).is_err());
 
-    // Seeds, box preservation (except Distance), and oversized backing buffers.
+    // Seeds, box preservation (except Distance), and oversized backing buffers (non-3-aligned + full extra row).
     let img = scene(96, 64);
     let boxes = [bx(5.0, 5.0, 60.0, 40.0), bx(f32::NAN, 0.0, 3.0, 3.0)];
-    let mut padded = img.as_raw().to_vec();
-    padded.extend((0..39).map(|i| (i * 37) as u8));
-    let oversized = RgbImage::from_raw(96, 64, padded).unwrap();
+    let oversized: Vec<RgbImage> = [1usize, 96 * 3]
+        .into_iter()
+        .map(|extra| {
+            let mut padded = img.as_raw().to_vec();
+            padded.extend((0..extra).map(|i| (i * 37) as u8));
+            RgbImage::from_raw(96, 64, padded).unwrap()
+        })
+        .collect();
     for c in Condition::ALL {
         let a = apply(c, 3, &img, &boxes, 11).unwrap();
         let b = apply(c, 3, &img, &boxes, 12).unwrap();
@@ -108,8 +113,11 @@ fn catalog_sizes_seeds_and_boxes() {
         assert_eq!(a.0 != b.0, seeded, "{}", c.id());
         assert_eq!(a.1[0] != boxes[0], c.moves_boxes(), "{}", c.id());
         assert!(a.1[1].x1.is_nan());
-        let (ov, _) = apply(c, 3, &oversized, &[boxes[0]], 11).unwrap();
-        assert_eq!(ov.as_raw(), apply(c, 3, &img, &[boxes[0]], 11).unwrap().0.as_raw());
+        let expected = apply(c, 3, &img, &[boxes[0]], 11).unwrap();
+        for ov_img in &oversized {
+            let (ov, ov_boxes) = apply(c, 3, ov_img, &[boxes[0]], 11).unwrap();
+            assert_eq!((ov.as_raw(), &ov_boxes), (expected.0.as_raw(), &expected.1));
+        }
     }
     let s = variant_seed(0, "img_1", Condition::Haze, 3);
     assert_eq!(s, variant_seed(0, "img_1", Condition::Haze, 3));

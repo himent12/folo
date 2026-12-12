@@ -163,6 +163,17 @@ fn self_labeling_support_and_calibration_boundaries() {
         (Some(0.0), 10, BenchReadiness::Ready, 0)
     );
     assert!(close(sl.precision, 0.9) && close(sl.recall, 0.9));
+    // Scored contestant that never reaches 0.9 precision at any threshold -> NotReady.
+    let mut low_dets: Vec<_> =
+        (0..10).map(|i| d(0, 0.9, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
+    low_dets
+        .extend((0..10).map(|i| d(0, 0.9, 500.0 + i as f32 * 20.0, 500.0, 510.0 + i as f32 * 20.0, 510.0)));
+    let low_truths = (0..10).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
+    let low = evaluate(&[Sample { truths: low_truths, detections: low_dets }], 1, true, 0).self_labeling;
+    assert_eq!(
+        (low.threshold, low.recall, low.readiness, low.labels),
+        (None, 0.0, BenchReadiness::NotReady, 20)
+    );
 
     // Calibration floor boundaries & extremes.
     let one_gt = |dets| [Sample { truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)], detections: dets }];
@@ -426,16 +437,18 @@ fn random_samples(n: usize, classes: u64, seed: u64) -> Vec<Sample> {
             let mut detections: Vec<BenchDetection> = truths
                 .iter()
                 .filter_map(|gt| {
-                    rng.bernoulli(0.75).then(|| {
-                        d(
+                    if rng.bernoulli(0.75) {
+                        Some(d(
                             gt.class,
                             rng.uniform(0.15, 0.99),
                             gt.x1 + rng.uniform(-3.0, 3.0),
                             gt.y1 + rng.uniform(-3.0, 3.0),
                             gt.x2 + rng.uniform(-3.0, 3.0),
                             gt.y2 + rng.uniform(-3.0, 3.0),
-                        )
-                    })
+                        ))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             for _ in 0..8 {

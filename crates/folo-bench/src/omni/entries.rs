@@ -110,10 +110,9 @@ impl OracleVisionCore {
         Self { name: name.into(), env: None, clean_cache: HashMap::new(), last_observed: None }
     }
 
-    fn cache_current(&mut self, env: &dyn Environment, frame: &Image) -> Vec<Detection> {
+    fn cache_current(&mut self, env: &dyn Environment, frame: &Image) {
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
-        self.clean_cache.insert(frame_digest_128(frame), dets.clone());
-        dets
+        self.clean_cache.insert(frame_digest_128(frame), dets);
     }
 
     fn detect_static(&self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
@@ -162,16 +161,27 @@ impl OracleVisionCore {
         Ok(if stateless { visible } else { dets })
     }
 
-    fn step_sim(&mut self, action: &Action, label: &str) -> Result<(StepOut, Vec<Detection>)> {
+    fn step_sim(
+        &mut self,
+        action: &Action,
+        label: &str,
+        return_dets: bool,
+    ) -> Result<(StepOut, Vec<Detection>)> {
         let env = self
             .env
             .as_mut()
             .ok_or_else(|| OmniBenchError::Entry(format!("{label}::step_rollout called before reset")))?;
         let out = env.step(action);
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
-        self.clean_cache.insert(frame_digest_128(&out.frame), dets.clone());
+        let returned = if return_dets {
+            self.clean_cache.insert(frame_digest_128(&out.frame), dets.clone());
+            dets
+        } else {
+            self.clean_cache.insert(frame_digest_128(&out.frame), dets);
+            Vec::new()
+        };
         self.last_observed = None;
-        Ok((out, dets))
+        Ok((out, returned))
     }
 
     fn fork_core(&self) -> Option<Self> {
@@ -227,7 +237,7 @@ impl OmniEntry for OmniOracleEntry {
     }
 
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
-        let (out, dets) = self.0.step_sim(action, "OmniOracleEntry")?;
+        let (out, dets) = self.0.step_sim(action, "OmniOracleEntry", true)?;
         Ok(OmniStepOut {
             frame: Some(out.frame),
             detections: dets.clone(),
@@ -363,7 +373,7 @@ impl OmniEntry for StatelessOracleVisionEntry {
     }
 
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
-        let _ = self.0.step_sim(action, "StatelessOracleVisionEntry")?;
+        let _ = self.0.step_sim(action, "StatelessOracleVisionEntry", false)?;
         Ok(OmniStepOut {
             frame: None,
             detections: Vec::new(),
