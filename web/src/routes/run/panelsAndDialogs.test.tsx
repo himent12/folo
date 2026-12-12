@@ -162,20 +162,20 @@ describe('Outcome callouts', () => {
 
   it('forecasts OOM fixes, falls back when unforecast, and handles non-OOM failures + Resume/Check dataset visibility', async () => {
     const rF = show(failed(OOM), { system: SYSTEM });
-    expect(textOf(rF.acts()[0])).toBe('Retry with smaller settings');
+    expect(textOf(rF.acts()[0])).toBe('Review with smaller settings');
     await until(() => !rF.acts()[0]?.getAttribute('aria-busy'), 'forecast');
-    expect(textOf(rF.acts()[0])).toMatch(/^Retry with batch 8 · ~13\.6 GiB$/);
+    expect(textOf(rF.acts()[0])).toMatch(/^Review with batch 8 · ~13\.6 GiB$/);
     expect(rF.acts()[0]?.getAttribute('href')).toBe('#/runs/new?from=run_a2f0&batch=8');
-    expect(rF.more()).toEqual([expect.stringMatching(/^Retry at 640 px, batch 19 · ~\d+\.\d GiB$/), expect.stringMatching(/^Retry with folo-s, batch 16 · ~\d+\.\d GiB$/)]);
+    expect(rF.more()).toEqual([expect.stringMatching(/^Review at 640 px, batch 19 · ~\d+\.\d GiB$/), expect.stringMatching(/^Review with folo-s, batch 16 · ~\d+\.\d GiB$/)]);
 
     resetSubcase();
     const r = show(failed(OOM));
     expect(r.target.querySelector('.c-title')?.textContent).toBe('Ran out of GPU memory');
     expect(r.target.querySelector('.c-msg')?.textContent).toContain('Batch 32 at 960 px');
     expect(r.target.querySelector('.c-msg')?.textContent).toContain('did not fit, at epoch 23.');
-    expect(r.labels).toEqual(['Retry with batch 16', 'More fixes']);
+    expect(r.labels).toEqual(['Review with batch 16', 'More fixes']);
     expect(r.buttons[0]?.getAttribute('href')).toBe('#/runs/new?from=run_a2f0&batch=16');
-    expect(r.more()).toEqual(['Retry at 640 px', 'Retry with folo-s']);
+    expect(r.more()).toEqual(['Review at 640 px', 'Review with folo-s']);
     const detail = r.target.querySelector<HTMLElement>('.c-detail')!;
     expect(detail.hidden).toBe(true);
     r.buttons[1]!.click(); flushSync();
@@ -186,7 +186,7 @@ describe('Outcome callouts', () => {
 
     expect(show({ ...failed(OOM), step: 2900 }).target.querySelector('.c-msg')?.textContent).toContain('did not fit, at epoch 24.');
     const small = show(failed(OOM, { batch: 2 }));
-    expect([small.labels, small.more(), small.buttons[0]?.getAttribute('href')]).toEqual([['Retry at 640 px', 'More fixes'], ['Retry with folo-s', 'Retry with batch 1'], '#/runs/new?from=run_a2f0&imgsz=640']);
+    expect([small.labels, small.more(), small.buttons[0]?.getAttribute('href')]).toEqual([['Review at 640 px', 'More fixes'], ['Review with folo-s', 'Review with batch 1'], '#/runs/new?from=run_a2f0&imgsz=640']);
     const oldOom = show(failed('gpu:0 out of memory: tried to allocate 2.25 GiB (15.21 GiB of 15.99 GiB in use)'));
     expect(oldOom.target.querySelector('.c-title')?.textContent).toBe('Ran out of GPU memory');
     expect(oldOom.target.querySelector('.c-detail code')?.textContent).toContain('tried to allocate 2.25 GiB');

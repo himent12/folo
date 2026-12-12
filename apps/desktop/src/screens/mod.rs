@@ -177,6 +177,18 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.error_panel_for(None, e, retry_key, window, cx)
+    }
+
+    /// Give a failed section its own title while retaining the connection diagnosis.
+    fn error_panel_for(
+        &self,
+        title: Option<&str>,
+        e: &ApiError,
+        retry_key: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = theme(cx);
         // The address answered, but not as folo serve: the health check says so, and what a page's
         // own call got back (a web page, another answer) would only say it couldn't read it.
@@ -211,16 +223,23 @@ impl FoloApp {
             cx,
             act(|this, w, cx| this.navigate(crate::app::Route::Settings, w, cx)),
         );
+        let hint = match title {
+            None => hint,
+            Some(_) if e.hint.is_none() && self.start_error.is_none() => e.message.clone(),
+            Some(_) => format!("{}\n{hint}", e.message),
+        };
         panel(&t)
             .child(
-                empty_state(&t, "icons/plug.svg", &e.message, &hint, Tone::Danger).py(px(48.)).child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .mt(px(4.))
-                        .child(settings.h(px(size::CONTROL_LG)))
-                        .child(retry.h(px(size::CONTROL_LG))),
-                ),
+                empty_state(&t, "icons/plug.svg", title.unwrap_or(&e.message), &hint, Tone::Danger)
+                    .py(px(48.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .mt(px(4.))
+                            .child(settings.h(px(size::CONTROL_LG)))
+                            .child(retry.h(px(size::CONTROL_LG))),
+                    ),
             )
             .into_any_element()
     }

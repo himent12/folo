@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
 
 use super::{
     RunDivExt, delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, hstack, mono_sm,
@@ -172,7 +172,7 @@ impl FoloApp {
             }
             RunStatus::Failed => {
                 let mut cfg = r.config.clone();
-                let oom = r.error.as_deref().is_some_and(is_gpu_oom);
+                let oom = is_gpu_oom(r.error_code.as_deref(), r.error.as_deref());
                 let no_amp = r.error_code.as_deref() == Some("not_supported") && cfg.amp;
                 if !oom && !no_amp {
                     actions.push(self.resume_button(&r, window, cx));
@@ -187,6 +187,11 @@ impl FoloApp {
                         format!("Batch reduced from {from} to {to} to use less GPU memory. Review the settings before starting.")
                     })
                 };
+                let retry_name = if cfg.batch < r.config.batch {
+                    "Review with smaller batch"
+                } else {
+                    "New run from this config"
+                };
                 let run_retry = r.clone();
                 let mut ui = self.ui_ctx(window, cx);
                 actions.push(
@@ -197,6 +202,7 @@ impl FoloApp {
                         Some("icons/refresh-cw.svg"),
                         move |this, w, cx| this.open_new_run_from_run(&run_retry, &cfg, note.clone(), w, cx),
                     )
+                    .accessible(retry_name, folo_ui::AccessibleRole::Button)
                     .into_any_element(),
                 );
             }
@@ -344,7 +350,15 @@ impl FoloApp {
                     .child(self.kpi_strip(&r, &ips, last.as_ref(), prev, now, window_w, short, cx))
                     .child(self.run_charts(&r, &d, window, cx));
             }
-            Some(Err(Some(e))) => body = body.child(self.error_panel(&e, "run-data-retry", window, cx)),
+            Some(Err(Some(e))) => {
+                body = body.child(self.error_panel_for(
+                    Some("Training history unavailable"),
+                    &e,
+                    "run-data-retry",
+                    window,
+                    cx,
+                ));
+            }
             _ => {
                 body = body
                     .child(panel(&t).h(px(96.)).child(loading_rows(&t, "kpi", 2)))
@@ -379,7 +393,7 @@ impl FoloApp {
             "This device cannot use mixed precision. New run from this config opens the settings with mixed precision turned off.".into()
         } else if let Some(h) = spot_hint {
             h
-        } else if is_gpu_oom(&msg) {
+        } else if is_gpu_oom(r.error_code.as_deref(), r.error.as_deref()) {
             match crate::app::retry_batch(r.config.batch) {
                 Some(to) => format!("Batch {} exceeded GPU memory. Review a new run with batch {to} before starting, or choose a smaller image size or model.", r.config.batch),
                 None => "The smallest batch exceeded GPU memory. Choose a smaller image size or model in New run from this config.".into(),
@@ -712,8 +726,12 @@ fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: Strin
         .into_any_element()
 }
 
-fn is_gpu_oom(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
+fn is_gpu_oom(code: Option<&str>, message: Option<&str>) -> bool {
+    if code == Some("gpu_out_of_memory") {
+        return true;
+    }
+    // Older runs may carry only the driver's failure message.
+    let m = message.unwrap_or_default().to_ascii_lowercase();
     m.contains("out of memory") || m.contains("outofmemory")
 }
 
@@ -741,8 +759,13 @@ mod tests {
         assert_eq!(super::retry_label(1, 1), "New run from this config");
         assert_eq!(super::failed_title(0, 2), "Failed before training started");
         assert_eq!(super::failed_title(2, 3), "Failed in epoch 2 of 3");
-        assert!(super::is_gpu_oom("the GPU ran out of memory (Out of Memory: tried to allocate 2.1 GiB)"));
-        assert!(super::is_gpu_oom("wgpu: OutOfMemory"));
-        assert!(!super::is_gpu_oom("invalid dataset: no training images"));
+        assert!(super::is_gpu_oom(Some("gpu_out_of_memory"), Some("Allocation failed")));
+        assert!(super::is_gpu_oom(Some("gpu_out_of_memory"), None));
+        assert!(super::is_gpu_oom(
+            None,
+            Some("the GPU ran out of memory (Out of Memory: tried to allocate 2.1 GiB)")
+        ));
+        assert!(super::is_gpu_oom(None, Some("wgpu: OutOfMemory")));
+        assert!(!super::is_gpu_oom(None, Some("invalid dataset: no training images")));
     }
 }

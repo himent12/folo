@@ -375,7 +375,7 @@ export function runNewState() {
   const memShown = computed(() => (onCloud.get() ? !!cloudPick.offer.get() : !onCpu.get() && !!gpu.get()));
   effect(() => { if (onCloud.get()) cloudPick.preselect(dataset.get() ? est.get().vramBytes : null); });
 
-  const oomRun = computed(() => (source.data?.status === 'failed' && isOom(source.data.error) ? source.data : null));
+  const oomRun = computed(() => (source.data?.status === 'failed' && isOom(source.data.error, source.data.error_code) ? source.data : null));
   const oomChanges = computed(() => {
     const c = oomRun.get()?.config;
     if (!c) return [];

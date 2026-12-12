@@ -120,7 +120,7 @@ const rn = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra = {}
 /** @type {Scene[]} */
 export const runNewScenes = [
   rn('run-new', { viewports: VP_ALL }),
-  rn('run-new-oom-retry', { path: '/runs/run_a2f0', viewports: VP_ALL, setup: async (page) => (await clickWhen(page, 'a.btn.primary:has-text("Retry with")'), await until(page, '.oom-note'), await until(page, '.summary .est-how > summary'), park(page, 500)) }),
+  rn('run-new-oom-retry', { path: '/runs/run_a2f0', viewports: VP_ALL, setup: async (page) => (await clickWhen(page, 'a.btn.primary:has-text("Review with")'), await until(page, '.oom-note'), await until(page, '.summary .est-how > summary'), park(page, 500)) }),
   rn('run-new-oom-still-over', { path: '/runs/new?from=run_a2f0&batch=16', viewports: VP_DM, setup: wait('.start .btn.primary:has-text("Use batch")') }),
   rn('run-new-device-not-found', { search: 'scenario=gpu-unplugged', fullPage: true, viewports: VP_DLM, setup: unplugGpu }),
   rn('run-new-device-details', { search: 'scenario=gpu-unplugged', fullPage: false, viewports: ['laptop'], setup: async (page) => (await unplugGpu(page), await page.locator('.dev-detail summary').click(), page.locator('#device').scrollIntoViewIfNeeded()) }),

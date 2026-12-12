@@ -273,7 +273,7 @@ export default function Run() {
     if (!r) return [];
     const out: PageCommand[] = [];
     if (r.status === 'running' || (r.cloud && r.status === 'queued')) out.push({ id: 'run-stop', label: `Stop ${r.name}`, match: ['Stop run'], icon: CircleStop, run: () => stopOpen.set(true) });
-    if ((r.status === 'stopped' || (r.status === 'failed' && !isOom(r.error))) && canResume()) {
+    if ((r.status === 'stopped' || (r.status === 'failed' && !isOom(r.error, r.error_code))) && canResume()) {
       out.push(canContinue(r)
         ? { id: 'run-resume', label: `Resume ${r.name}`, match: ['Resume run'], icon: Play, run: () => void resume() }
         : { id: 'run-resume', label: `Start ${r.name} again`, match: ['Start again', 'Resume run'], icon: RotateCcw, run: () => void resume() });
