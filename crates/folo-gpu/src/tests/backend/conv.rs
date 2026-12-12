@@ -192,7 +192,8 @@ fn conv2d_many_groups_run_one_image_at_a_time() {
 
 #[test]
 fn depthwise_grad_vx4_and_subgroup_vec4_parity() {
-    let (dev, has_f16) = (dev!(), folo_core::backend::computes_f16(dev!()));
+    let dev = dev!();
+    let has_f16 = folo_core::backend::computes_f16(dev);
     let cases = [
         ([2, 8, 9, 16], [8, 1, 3, 3], 1, 1, 1, 8),
         ([2, 6, 7, 5], [6, 1, 3, 3], 1, 1, 1, 6),

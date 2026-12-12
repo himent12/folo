@@ -71,11 +71,12 @@ impl GpuBackend {
             let (wd, bd) = (self.dense(&w)?, self.dense_opt(&bias)?);
             let bias_raw = bd.as_ref().map(Dense::raw);
             let u = Up2xDesc { n, c_in, h, w: wi, c_out, dtype: kdt(dtype) };
-            let (x_per, y_per) = (c_in * h * wi, c_out * h * wi * 4);
+            let x_per = c_in * h * wi;
             if n <= 16_383 {
                 let (xd, at) = self.conv_input_or_dense(&x, x_per)?;
                 return conv::conv2d_up2x(&self.ctx, u, (xd.raw(), at), wd.raw(), bias_raw, out).core();
             }
+            let y_per = c_out * h * wi * 4;
             let xd = self.dense(&x)?;
             self.run_chunked_batch(dtype, n, 16_382, (x_per, y_per), xd.raw(), out, |pn, tx, to| {
                 conv::conv2d_up2x(

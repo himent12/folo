@@ -13,7 +13,7 @@ use crate::backend::storage_buffer;
 use crate::kernels::gemm::{BatchStrides, GemmBias, GemmDesc, TileConfig};
 use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, CatPart, gemm_cat};
 use crate::tests::gemm::cpu_gemm;
-use crate::tests::{Rng, assert_close, dev16, gpu, on_dev, tensor, zeros};
+use crate::tests::{Rng, assert_close, gpu, on_dev, tensor, zeros};
 
 /// One test traces at a time: [`crate::GpuContext::trace_begin`] restarts the shared context's trace.
 static TRACE: Mutex<()> = Mutex::new(());
@@ -282,7 +282,11 @@ fn gemm_cat_tile_multiples_bias_strides_and_misuse() {
 fn conv2d_act_and_cat_non_recording_autocast() {
     use folo_core::autocast;
 
-    let dev = dev16!();
+    let dev = dev!();
+    if !folo_core::backend::computes_f16(dev) {
+        eprintln!("skipping conv2d_act_and_cat_non_recording_autocast: GPU does not support shader f16");
+        return;
+    }
     let (p, act) = (Conv2dParams::default(), Some(UnaryOp::Silu));
     let (a, b) = (on_dev(randn(&[1, 4, 6, 6], 61), dev), on_dev(randn(&[1, 4, 6, 6], 62), dev));
     let x = Tensor::cat(&[&a, &b], 1).unwrap();

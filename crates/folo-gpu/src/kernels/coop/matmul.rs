@@ -158,6 +158,7 @@ pub(crate) fn encode_gemm_cat(
     let spec = matmul_spec(base_spec(d, DType::F16, cfg), d, (cfg.bm, cfg.bn, cfg.bk), (va, vec_b, vc), 0)
         .u32("CAT", parts);
     let Some(k) = build_def(ctx, &COOP_CAT, spec) else { return Ok(false) };
+    debug_assert!(rest.len() <= 3);
     let mut all = [ctx.dummy(); 7];
     all[..4].copy_from_slice(&[a, b0, bias, c]);
     all[4..4 + rest.len()].copy_from_slice(rest);
