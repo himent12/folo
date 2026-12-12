@@ -14,59 +14,35 @@ import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
 
 export interface VersusReportRow {
-  source: 'reference' | 'server';
-  id?: string;
-  metric: string;
-  unit: string;
-  folo: string;
-  yolo: string;
-  foloCsv: number;
-  yoloCsv: number | string;
-  comparison: string;
-  note: string;
+  source: 'reference' | 'server'; id?: string; metric: string; unit: string;
+  folo: string; yolo: string; foloCsv: number; yoloCsv: number | string; comparison: string; note: string;
 }
-
 export interface VersusProps { table?: ThroughputTable | null; }
 
-const fmtVersusVal = (v: VersusRow, x: number) => num(x, v.unit === 'ms' ? (x < 10 ? 2 : 1) : 0);
+const fmtVal = (v: VersusRow, x: number) => num(x, v.unit === 'ms' ? (x < 10 ? 2 : 1) : 0);
 const versusLead = (v: VersusRow): string => {
   const a = advantage(v);
-  if (v.unit === 'MiB') return `${Math.round(Math.abs(1 - v.folo / v.yolo) * 100)}% ${a >= 1 ? 'less' : 'more'} memory`;
-  return a >= 1 ? `${a.toFixed(2)}× faster` : `${(1 / a).toFixed(2)}× slower`;
+  return v.unit === 'MiB' ? `${Math.round(Math.abs(1 - v.folo / v.yolo) * 100)}% ${a >= 1 ? 'less' : 'more'} memory`
+    : a >= 1 ? `${a.toFixed(2)}× faster` : `${(1 / a).toFixed(2)}× slower`;
 };
-const latencyMetricLabel = (device: string) => (device === 'cpu' ? 'CPU end to end, batch 1' : 'GPU end to end, batch 1');
 const escMd = (s: string) => s.replaceAll('|', '\\|').replace(/[\r\n]+/g, ' ');
+const mdRow = (cols: string[]) => `| ${cols.map(escMd).join(' | ')} |`;
 
 /** Builds this server's live folo-n rows from `GET /api/system/throughput`. */
 export function serverVersusRows(table?: ThroughputTable | null): VersusReportRow[] {
-  const lat = measuredLatency(table ?? null, 'folo-n');
-  const train = measuredTraining(table ?? null, 'folo-n');
-  const rows: VersusReportRow[] = [];
-  if (lat) {
-    rows.push({
-      source: 'server', id: 'lat', metric: latencyMetricLabel(lat.device), unit: 'ms',
-      folo: latencyMs(lat.latency_ms), yolo: 'not run here', foloCsv: lat.latency_ms, yoloCsv: 'not run here', comparison: 'Measured here',
-      note: `${latencyRange(lat.latency_ms_low, lat.latency_ms_high)} · ${num(lat.samples)} predictions${lat.precision === 'f32' ? '' : ` · ${lat.precision}`}`,
-    });
-  }
-  if (train) {
-    rows.push({
-      source: 'server', id: 'train', metric: `Training, batch ${train.batch}`, unit: 'img/s',
-      folo: `${num(train.imgs_per_s)} img/s`, yolo: 'not run here', foloCsv: train.imgs_per_s, yoloCsv: 'not run here', comparison: 'Measured here',
-      note: `${train.mosaic ? `${num(train.mosaic.low)}–${num(train.mosaic.high)} img/s · ` : ''}${num(train.samples)} samples · whole trainer`,
-    });
-  }
-  return rows;
+  const lat = measuredLatency(table ?? null, 'folo-n'), train = measuredTraining(table ?? null, 'folo-n');
+  const base = { source: 'server' as const, yolo: 'not run here', yoloCsv: 'not run here', comparison: 'Measured here' };
+  return [
+    ...(lat ? [{ ...base, id: 'lat', metric: `${lat.device === 'cpu' ? 'CPU' : 'GPU'} end to end, batch 1`, unit: 'ms', folo: latencyMs(lat.latency_ms), foloCsv: lat.latency_ms, note: `${latencyRange(lat.latency_ms_low, lat.latency_ms_high)} · ${num(lat.samples)} predictions${lat.precision === 'f32' ? '' : ` · ${lat.precision}`}` }] : []),
+    ...(train ? [{ ...base, id: 'train', metric: `Training, batch ${train.batch}`, unit: 'img/s', folo: `${num(train.imgs_per_s)} img/s`, foloCsv: train.imgs_per_s, note: `${train.mosaic ? `${num(train.mosaic.low)}–${num(train.mosaic.high)} img/s · ` : ''}${num(train.samples)} samples · whole trainer` }] : []),
+  ];
 }
 
 /** Builds the flat list of `Versus` rows (reference + optional live server rows). */
 export function buildVersusReport(table?: ThroughputTable | null): { rows: VersusReportRow[]; serverDevice: string | null } {
   const refRows: VersusReportRow[] = versusYolo26n.map((v) => {
     const diff = unlike[v.metric];
-    return {
-      source: 'reference', metric: v.metric, unit: v.unit, folo: fmtVersusVal(v, v.folo), yolo: fmtVersusVal(v, v.yolo),
-      foloCsv: v.folo, yoloCsv: v.yolo, comparison: diff ? `— (${unlikeCondition(diff)})` : versusLead(v), note: v.note ?? '',
-    };
+    return { source: 'reference', metric: v.metric, unit: v.unit, folo: fmtVal(v, v.folo), yolo: fmtVal(v, v.yolo), foloCsv: v.folo, yoloCsv: v.yolo, comparison: diff ? `— (${unlikeCondition(diff)})` : versusLead(v), note: v.note ?? '' };
   });
   const serverRows = serverVersusRows(table);
   return { rows: [...refRows, ...serverRows], serverDevice: table && serverRows.length ? deviceName(table.device_name) : null };
@@ -80,15 +56,11 @@ export function versusMarkdown(table?: ThroughputTable | null): string {
     `# Engine speed (${BENCH_SOURCE})`, '',
     '| Measured | folo-n | YOLO26n | folo-n vs YOLO26n | Notes |',
     '| --- | ---: | ---: | --- | --- |',
-    ...refRows.map((r) => `| ${escMd(`${r.metric} (${r.unit})`)} | ${escMd(r.folo)} | ${escMd(r.yolo)} | ${escMd(r.comparison)} | ${escMd(r.note)} |`),
+    ...refRows.map((r) => mdRow([`${r.metric} (${r.unit})`, r.folo, r.yolo, r.comparison, r.note])),
   ];
   if (serverRows.length) {
-    lines.push(
-      '', `## Measured on this server (${escMd(serverDevice ?? 'local')})`, '',
-      '| Measured | folo-n | YOLO26n | Status | Notes |',
-      '| --- | ---: | ---: | --- | --- |',
-      ...serverRows.map((r) => `| ${escMd(r.metric)} | ${escMd(r.folo)} | ${escMd(r.yolo)} | ${escMd(r.comparison)} | ${escMd(r.note)} |`),
-    );
+    lines.push('', `## Measured on this server (${escMd(serverDevice ?? 'local')})`, '', '| Measured | folo-n | YOLO26n | Status | Notes |', '| --- | ---: | ---: | --- | --- |',
+      ...serverRows.map((r) => mdRow([r.metric, r.folo, r.yolo, r.comparison, r.note])));
   }
   return `${lines.join('\n')}\n`;
 }
@@ -119,51 +91,38 @@ const HOW_FACTS: readonly { dt: string; dd: string; num?: boolean }[] = [
 export default function Versus(props: VersusProps) {
   const table = () => props.table ?? null;
   const hereRows = computed(() => serverVersusRows(table()));
-  let how: HTMLDetailsElement | undefined;
-  let alive = true;
-  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  let how: HTMLDetailsElement | undefined, alive = true, copiedTimer: ReturnType<typeof setTimeout> | undefined;
   const copiedMd = signal(false);
   onCleanup(() => { alive = false; clearTimeout(copiedTimer); copiedTimer = undefined; });
 
   async function showHow() {
     if (!how) return;
-    how.open = true;
-    await tick();
+    how.open = true; await tick();
     const s = how.querySelector('summary');
     s?.focus({ preventScroll: true });
     s?.scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }
-
   async function copyMarkdown() {
     try {
       await navigator.clipboard.writeText(versusMarkdown(table()));
       if (!alive) return;
-      copiedMd.set(true);
-      clearTimeout(copiedTimer);
+      copiedMd.set(true); clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => { copiedTimer = undefined; if (alive) copiedMd.set(false); }, 1600);
       toast.success('Markdown copied', 'Engine speed comparison table copied to clipboard.', undefined, { key: 'versus-export' });
-    } catch {
-      if (alive) toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' });
-    }
+    } catch { if (alive) toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' }); }
   }
-
   function downloadCsv() {
     const csv = versusCsv(table());
-    if (exportTableCsv(csv.filenameBase, csv.headers, csv.rows, 'versus-export')) {
+    if (exportTableCsv(csv.filenameBase, csv.headers, csv.rows, 'versus-export'))
       toast.success('CSV downloaded', `${csv.rows.length} benchmark rows saved.`, undefined, { key: 'versus-export' });
-    }
   }
 
   return (
     <Panel
-      title="Engine speed"
-      pad="none"
-      id="engine-speed"
+      title="Engine speed" pad="none" id="engine-speed"
       actions={
         <>
-          <Button size="sm" variant="ghost" icon={copiedMd.get() ? Check : Copy} onclick={() => void copyMarkdown()}>
-            {copiedMd.get() ? 'Copied' : 'Copy Markdown'}
-          </Button>
+          <Button size="sm" variant="ghost" icon={copiedMd.get() ? Check : Copy} onclick={() => void copyMarkdown()}>{copiedMd.get() ? 'Copied' : 'Copy Markdown'}</Button>
           <Button size="sm" variant="ghost" icon={Download} onclick={downloadCsv}>Download CSV</Button>
         </>
       }
@@ -191,23 +150,18 @@ export default function Versus(props: VersusProps) {
         <tbody>
           <For each={versusYolo26n} key={(v) => v.metric}>
             {(v, i) => {
-              const ahead = () => advantage(v()) >= 1;
-              const diff = () => unlike[v().metric];
+              const ahead = () => advantage(v()) >= 1, diff = () => unlike[v().metric];
               return (
                 <tr class:behind={!diff() && !ahead()} class:unlike={!!diff()}>
                   <th scope="row" role="rowheader" id={`vs-r-${i()}`} headers="vs-h-m">
                     <span class="m">{v().metric}<span class="unit">, {v().unit}</span></span>{' '}
                     {v().note ? <span class="note">{v().note}</span> : null}
                   </th>
-                  <td role="cell" class="r num v" headers={`vs-r-${i()} vs-h-folo`}>{fmtVersusVal(v(), v().folo)}</td>
-                  <td role="cell" class="r num v yolo" headers={`vs-r-${i()} vs-h-yolo`}>{fmtVersusVal(v(), v().yolo)}</td>
+                  <td role="cell" class="r num v" headers={`vs-r-${i()} vs-h-folo`}>{fmtVal(v(), v().folo)}</td>
+                  <td role="cell" class="r num v yolo" headers={`vs-r-${i()} vs-h-yolo`}>{fmtVal(v(), v().yolo)}</td>
                   <td role="cell" class="r lead" headers={`vs-r-${i()} vs-h-lead`}>
                     {diff() ? (
-                      <>
-                        <span class="dc" aria-label="No winner: different conditions">—</span>
-                        <span class="why">{diff()!.differs}</span>
-                        <span class="cond" data-fact><span aria-hidden="true">—&nbsp;</span>{unlikeCondition(diff()!)}</span>
-                      </>
+                      <><span class="dc" aria-label="No winner: different conditions">—</span><span class="why">{diff()!.differs}</span><span class="cond" data-fact><span aria-hidden="true">—&nbsp;</span>{unlikeCondition(diff()!)}</span></>
                     ) : versusLead(v())}
                   </td>
                 </tr>
@@ -217,17 +171,12 @@ export default function Versus(props: VersusProps) {
         </tbody>
         {table() && hereRows.get().length ? (
           <tbody class="here">
-            <tr class="here-h">
-              <th scope="colgroup" colspan={4} role="rowheader" id="vs-here">
-                Measured on this server <span class="here-dev">{deviceName(table()!.device_name)}</span>
-              </th>
-            </tr>
+            <tr class="here-h"><th scope="colgroup" colspan={4} role="rowheader" id="vs-here">Measured on this server <span class="here-dev">{deviceName(table()!.device_name)}</span></th></tr>
             <For each={hereRows.get()} key={(h) => h.id ?? h.metric}>
               {(h) => (
                 <tr>
                   <th scope="row" role="rowheader" id={`vs-here-${h().id}`} headers="vs-h-m vs-here">
-                    <span class="m">{h().metric}</span>{' '}
-                    <span class="note num">{h().note}</span>
+                    <span class="m">{h().metric}</span>{' '}<span class="note num">{h().note}</span>
                   </th>
                   <td role="cell" class="r num v" headers={`vs-here-${h().id} vs-h-folo`}>{h().folo}</td>
                   <td role="cell" class="r yolo nr" headers={`vs-here-${h().id} vs-h-yolo`}>{h().yolo}</td>
@@ -241,9 +190,7 @@ export default function Versus(props: VersusProps) {
       <details class="how" ref={(e) => (how = e)}>
         <summary><ChevronDown size={14} aria-hidden="true" />How this was measured</summary>{' '}
         <div class="how-body">
-          <dl class="facts">
-            <For each={HOW_FACTS} key={(f) => f.dt}>{(f) => <div><dt>{f().dt}</dt><dd class:num={!!f().num}>{f().dd}</dd></div>}</For>
-          </dl>{' '}
+          <dl class="facts"><For each={HOW_FACTS} key={(f) => f.dt}>{(f) => <div><dt>{f().dt}</dt><dd class:num={!!f().num}>{f().dd}</dd></div>}</For></dl>{' '}
           <div class="caveats">
             <p><span class="cv-m">Untrained weights:</span> almost no FOLO candidates pass the confidence threshold, so its end-to-end times include less NMS work than a trained model's (about 0.1–0.3 ms per image).</p>{' '}
             <p><span class="cv-m">Rows marked —:</span> the engines ran at different numeric precision (f32, TensorFloat-32, f16), did different work, or ran under different load. Those rows keep both measurements and name the difference, but no winner: the ratio would mix the engine with its conditions.</p>{' '}
@@ -307,8 +254,7 @@ css`
     .vs .r { text-align: left; }
     .vs .lead { white-space: normal; }
     .vs tbody tr.unlike .lead { grid-column: 1 / -1; }
-    .unlike .lead :is(.dc, .why) { display: none; }
+    .unlike .lead :is(.dc, .why), .lg-n { display: none; }
     .cond { display: block; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-    .lg-n { display: none; }
   }
 `;

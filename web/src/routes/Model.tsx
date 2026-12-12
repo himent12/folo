@@ -63,8 +63,7 @@ export default function Model() {
   const model = new Resource((s) => hub.api.model(id.get(), s));
   refreshOnModelsChange(model);
   const gone = computed(() => (model.stale instanceof ApiError && model.stale.status === 404 ? model.stale : null));
-  const crumbLabel = computed(() => model.data?.name ?? id.get());
-  effect(() => setCrumbs({ label: 'Models', path: '/models' }, { label: crumbLabel.get() }));
+  effect(() => setCrumbs({ label: 'Models', path: '/models' }, { label: model.data?.name ?? id.get() }));
 
   const runId = computed(() => model.data?.run_id ?? null);
   const finetunePath = (mid: string) => `/runs/new?weights=${encodeURIComponent(mid)}`;
@@ -88,7 +87,7 @@ export default function Model() {
   const context = new Resource<ModelContext>(async (s) => {
     const rid = runId.get();
     if (!rid) return { runId: null, run: null, dataset: null, parent: null, epochs: null, errors: {} };
-    let run: Run | null = null;
+    let run: Run;
     try { run = await hub.api.run(rid, s); }
     catch (e) {
       if (s.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
@@ -103,12 +102,14 @@ export default function Model() {
     ]);
     if (s.aborted) throw new DOMException('Aborted', 'AbortError');
     const errors: ProvenanceErrors = {};
-    const epochs = metricsRes.status === 'fulfilled' ? finishedEpochs(run, metricsRes.value.epochs) : finishedEpochs(run, null);
-    if (metricsRes.status === 'rejected' && !isNotFound(metricsRes.reason) && run.status !== 'completed' && run.status !== 'stopped') errors.metrics = metricsRes.reason;
-    const dataset: Dataset | null = datasetRes.status === 'fulfilled' ? datasetRes.value : null;
-    if (datasetRes.status === 'rejected' && !isNotFound(datasetRes.reason)) errors.dataset = datasetRes.reason;
-    const parent: ModelT | null = parentRes.status === 'fulfilled' ? parentRes.value : null;
-    if (parentRes.status === 'rejected' && !isNotFound(parentRes.reason)) errors.parent = parentRes.reason;
+    const take = <T,>(res: PromiseSettledResult<T>, key: keyof ProvenanceErrors, record = true): T | null => {
+      if (res.status === 'fulfilled') return res.value;
+      if (record && !isNotFound(res.reason)) errors[key] = res.reason;
+      return null;
+    };
+    const epochs = finishedEpochs(run, take(metricsRes, 'metrics', run.status !== 'completed' && run.status !== 'stopped')?.epochs ?? null);
+    const dataset: Dataset | null = take(datasetRes, 'dataset');
+    const parent: ModelT | null = take(parentRes, 'parent');
     return { runId: rid, run, dataset, parent, epochs, errors };
   });
   refreshOnModelsChange(context);
@@ -118,37 +119,28 @@ export default function Model() {
   const sys = new Resource((s) => hub.api.system(s));
   const tp = new Resource((s) => loadThroughput(hub.api, s));
   const unevaluable = computed(() => evaluation.error instanceof ApiError && evaluation.error.code === 'no_matching_dataset');
-  const evalHint = computed(() =>
-    evaluation.error instanceof ApiError && evaluation.error.code === 'path_not_found' && /\bis gone\b/.test(evaluation.error.message)
-      ? 'Move the dataset’s folder back where it was, then Retry.' : undefined,
-  );
+  const evalHint = computed(() => (evaluation.error instanceof ApiError && evaluation.error.code === 'path_not_found' && /\bis gone\b/.test(evaluation.error.message) ? 'Move the dataset’s folder back where it was, then Retry.' : undefined));
   const ev = computed(() => {
     if (!evaluation.data) return null;
-    const e = fromModelEval(evaluation.data);
-    const ds = context.data?.dataset;
+    const e = fromModelEval(evaluation.data), ds = context.data?.dataset;
     if (ds && e.source.datasetId === null && e.source.datasetName === null) e.source = { ...e.source, datasetId: ds.id, datasetName: ds.name };
     return e;
   });
 
   const operatingPoint = computed(() => (ev.get() ? buildModelOperatingPoint(ev.get()!) : null));
-  const [serverCal, calibrating] = [signal<ServerModelCalibration | null>(null), signal(false)];
-  let calAbort: AbortController | null = null;
-  let calSeq = 0;
-  effect(() => { void id.get(); void hub.epoch; calAbort?.abort(); calAbort = null; calSeq++; serverCal.set(null); calibrating.set(false); });
+  const serverCal = signal<ServerModelCalibration | null>(null), calibrating = signal(false);
+  let calAbort: AbortController | null = null, calSeq = 0;
+  effect(() => { void [id.get(), hub.epoch]; calAbort?.abort(); calAbort = null; calSeq++; serverCal.set(null); calibrating.set(false); });
   onCleanup(() => calAbort?.abort());
 
-  const canCalibrate = computed(() => {
-    const e = ev.get();
-    return Boolean(hub.api.valModel && e?.source.datasetId && e?.source.split && (sys.data?.features ?? []).includes(THRESHOLD_CALIBRATION_FEATURE));
-  });
+  const canCalibrate = computed(() => { const e = ev.get(); return Boolean(hub.api.valModel && e?.source.datasetId && e?.source.split && (sys.data?.features ?? []).includes(THRESHOLD_CALIBRATION_FEATURE)); });
 
   async function fetchServerCalibration(): Promise<ServerModelCalibration | null> {
     if (serverCal.peek()) return serverCal.peek();
-    const [mData, e] = [model.data, ev.peek()];
+    const mData = model.data, e = ev.peek();
     if (!mData || !e?.source.datasetId || !e.source.split || !hub.api.valModel) return null;
     calAbort?.abort();
-    const ctrl = (calAbort = new AbortController());
-    const seq = ++calSeq;
+    const ctrl = (calAbort = new AbortController()), seq = ++calSeq;
     calibrating.set(true);
     try {
       const res = await hub.api.valModel({ model_id: mData.id, dataset_id: e.source.datasetId, split: e.source.split }, ctrl.signal);
@@ -164,9 +156,7 @@ export default function Model() {
     } catch (err) {
       if (!ctrl.signal.aborted && seq === calSeq) toast.error(err, 'Could not calibrate thresholds', { key: 'model-thresholds' });
       return null;
-    } finally {
-      if (seq === calSeq) { calAbort = null; calibrating.set(false); }
-    }
+    } finally { if (seq === calSeq) { calAbort = null; calibrating.set(false); } }
   }
 
   const calSummary = (cal: ServerModelCalibration) => {
@@ -178,18 +168,14 @@ export default function Model() {
     if (cal) toast.success('Thresholds calibrated', `G${calSummary(cal).slice(1)} ready for download or Playground.`, undefined, { key: 'model-thresholds' });
   }
   async function downloadThresholds() {
-    const mData = model.data;
-    if (!mData) return;
-    const cal = await fetchServerCalibration();
-    if (cal && downloadModelThresholds(mData.name, cal)) {
+    const mData = model.data, cal = mData ? await fetchServerCalibration() : null;
+    if (mData && cal && downloadModelThresholds(mData.name, cal))
       toast.success('Thresholds downloaded', `Saved ${calSummary(cal)} (ready for folo predict --thresholds or Playground).`, undefined, { key: 'model-thresholds' });
-    }
   }
   function applyThresholdsInPlayground() {
-    const [mData, op] = [model.data, operatingPoint.peek()];
+    const mData = model.data, op = operatingPoint.peek();
     if (!mData || !op) return;
-    const cal = serverCal.peek();
-    const [globalConf, perClassConf] = [cal?.payload.global.best_conf ?? op.globalConf, cal?.perClassConf ?? {}];
+    const cal = serverCal.peek(), globalConf = cal?.payload.global.best_conf ?? op.globalConf, perClassConf = cal?.perClassConf ?? {};
     stageThresholdHandoff({ modelId: mData.id, modelName: mData.name, globalConf, perClassConf, classes: mData.classes });
     router.go(playgroundPath({ model: mData.id, source: null, conf: globalConf, iou: PLAYGROUND_DEFAULTS.iou, maxDet: PLAYGROUND_DEFAULTS.maxDet, perClassConf, explicitConf: true, explicitPerClass: true }));
   }
@@ -211,36 +197,26 @@ export default function Model() {
   });
 
   const phone = new MediaQuery(media.phone, false);
-  const [allCurves, exportOpen, section, pickH, backTo, prSelected, prHovered, kpiOpen, helpOpen, aboutOpen, metaOpen] = [
-    signal(false), signal(false), signal<ModelSection>('curves'), signal(0), signal<number | null>(null),
-    signal<number[]>([]), signal<number | null>(null), signal(false), signal(false), signal(false), signal(false),
-  ];
+  const allCurves = signal(false), exportOpen = signal(false), section = signal<ModelSection>('curves'), pickH = signal(0), backTo = signal<number | null>(null);
+  const prSelected = signal<number[]>([]), prHovered = signal<number | null>(null), kpiOpen = signal(false), helpOpen = signal(false), aboutOpen = signal(false), metaOpen = signal(false);
   const showing = (part: ModelSection) => sectionShown(phone.current, section.get(), part);
   const smooth = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
   effect(() => { if (section.get() !== 'curves') backTo.set(null); });
 
-  async function viewCurve(cls: number) {
-    section.set('curves'); backTo.set(cls); await tick();
-    document.getElementById('pr')?.scrollIntoView({ block: 'start', behavior: smooth() });
-    document.querySelector<HTMLElement>('#pr .back')?.focus({ preventScroll: true });
+  async function jumpSection(to: ModelSection, scrollSel: string, focusSel: string, block: ScrollLogicalPosition) {
+    section.set(to); await tick();
+    document.querySelector<HTMLElement>(focusSel)?.focus({ preventScroll: true });
+    document.querySelector<HTMLElement>(scrollSel)?.scrollIntoView({ block, behavior: smooth() });
   }
-  async function backToClasses() {
-    const cls = backTo.peek();
-    section.set('classes'); await tick();
-    const row = document.querySelector<HTMLElement>(`#per-class .disc[data-cls="${cls}"]`);
-    row?.focus({ preventScroll: true }); row?.scrollIntoView({ block: 'center', behavior: smooth() });
-  }
+  const viewCurve = (cls: number) => (backTo.set(cls), jumpSection('curves', '#pr', '#pr .back', 'start'));
+  const backToClasses = () => { const sel = `#per-class .disc[data-cls="${backTo.peek()}"]`; return jumpSection('classes', sel, sel, 'center'); };
 
   const stored = computed(() => {
-    const md = model.data;
-    const p = md?.precision === 'f32' || md?.precision === 'f16' ? md.precision : null;
+    const md = model.data, p = md?.precision === 'f32' || md?.precision === 'f16' ? md.precision : null;
     return !p && md?.fused !== true ? null : [p, md?.fused === true ? 'fused, inference only' : null].filter(Boolean).join(' · ');
   });
   const curvesMode = { get: () => (allCurves.get() ? 'all' : 'band') as 'all' | 'band', set: (v: 'all' | 'band') => allCurves.set(v === 'all') };
-  const [m, run, done, head, map50] = [
-    () => model.data!, () => context.data?.run, () => context.data?.epochs ?? null,
-    () => model.data!.head ?? 'o2m', () => (model.data!.run_id ? (model.data!.metrics?.map50 ?? null) : null),
-  ];
+  const m = () => model.data!, run = () => context.data?.run, done = () => context.data?.epochs ?? null, head = () => model.data!.head ?? 'o2m', map50 = () => (model.data!.run_id ? (model.data!.metrics?.map50 ?? null) : null);
 
   const provenance = () => (
     <>
@@ -274,35 +250,26 @@ export default function Model() {
       ) : (
         <>
           <Page
-            title={m().name}
-            inlineActions={phone.current}
-            sub={() => (
+            title={m().name} inlineActions={phone.current}
+            sub={() => phone.current ? (
               <>
-                {phone.current ? (
-                  <>
-                    <button type="button" class="meta-line num" aria-expanded={metaOpen.get()} aria-controls="model-meta" onclick={() => metaOpen.set(!metaOpen.get())}>
-                      <Meta line><Ident value={m().arch} /><span>{m().classes.length} classes</span><span>{m().imgsz} px</span></Meta>
-                      <ChevronDown size={14} aria-hidden="true" />
-                    </button>{' '}
-                    {metaOpen.get() ? <div class="meta-more" id="model-meta"><Meta><span class="num">{bytes(m().bytes, prefs.units)}</span>{provenance()}</Meta></div> : null}
-                  </>
-                ) : <Meta><Ident value={m().arch} /><span class="num">{m().classes.length} classes</span><span class="num">{m().imgsz} px</span>{provenance()}</Meta>}
+                <button type="button" class="meta-line num" aria-expanded={metaOpen.get()} aria-controls="model-meta" onclick={() => metaOpen.set(!metaOpen.get())}>
+                  <Meta line><Ident value={m().arch} /><span>{m().classes.length} classes</span><span>{m().imgsz} px</span></Meta>
+                  <ChevronDown size={14} aria-hidden="true" />
+                </button>{' '}
+                {metaOpen.get() ? <div class="meta-more" id="model-meta"><Meta><span class="num">{bytes(m().bytes, prefs.units)}</span>{provenance()}</Meta></div> : null}
               </>
-            )}
-            actions={() => (
+            ) : <Meta><Ident value={m().arch} /><span class="num">{m().classes.length} classes</span><span class="num">{m().imgsz} px</span>{provenance()}</Meta>}
+            actions={() => phone.current ? (
               <>
-                {phone.current ? (
-                  <>
-                    <Button variant="primary" icon={ScanSearch} aria-label="Try in Playground" href={href(tryPath(m().id))}>Try</Button>
-                    <Menu label="More model actions" items={[...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(finetunePath(m().id)) }] : []), { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) }]} />
-                  </>
-                ) : (
-                  <>
-                    {m().fused !== true ? <Button icon={Play} href={href(finetunePath(m().id))}>Fine-tune</Button> : null}
-                    <Button icon={Download} onclick={() => exportOpen.set(true)}>Export</Button>
-                    <Button variant="primary" icon={ScanSearch} href={href(tryPath(m().id))}>Try in Playground</Button>
-                  </>
-                )}
+                <Button variant="primary" icon={ScanSearch} aria-label="Try in Playground" href={href(tryPath(m().id))}>Try</Button>
+                <Menu label="More model actions" items={[...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(finetunePath(m().id)) }] : []), { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) }]} />
+              </>
+            ) : (
+              <>
+                {m().fused !== true ? <Button icon={Play} href={href(finetunePath(m().id))}>Fine-tune</Button> : null}
+                <Button icon={Download} onclick={() => exportOpen.set(true)}>Export</Button>
+                <Button variant="primary" icon={ScanSearch} href={href(tryPath(m().id))}>Try in Playground</Button>
               </>
             )}
           >
@@ -336,14 +303,8 @@ export default function Model() {
                   </Panel>
                 </div>
               ) : null}
-              <div class="part" class:off={!showing('confusion')}>
-                <ConfusionPanel m={m()} ev={ev.get()} source={source.get()} phone={phone} bind:section={section} evaluation={evaluation} />
-              </div>
-              <div class="part" class:off={!showing('details')}>
-                <Panel title={phone.current ? undefined : 'Details'} id="details">
-                  <DetailsList m={m()} tp={tp} run={run()} context={context} source={source.get()} ev={ev.get()} lineage={lineage.get()} unevaluated={unevaluable.get()} stored={stored.get()} head={head()} removed={removed} bind:aboutOpen={aboutOpen} />
-                </Panel>
-              </div>
+              <div class="part" class:off={!showing('confusion')}><ConfusionPanel m={m()} ev={ev.get()} source={source.get()} phone={phone} bind:section={section} evaluation={evaluation} /></div>
+              <div class="part" class:off={!showing('details')}><Panel title={phone.current ? undefined : 'Details'} id="details"><DetailsList m={m()} tp={tp} run={run()} context={context} source={source.get()} ev={ev.get()} lineage={lineage.get()} unevaluated={unevaluable.get()} stored={stored.get()} head={head()} removed={removed} bind:aboutOpen={aboutOpen} /></Panel></div>
             </div>
           </Page>
           <ExportDialog model={m()} bind:open={exportOpen} datasetPath={context.data?.dataset?.path ?? null} evalSplit={source.get().split ?? null} />
@@ -368,8 +329,5 @@ css`
   .parts { display: flex; flex-direction: column; gap: inherit; min-width: 0; }
   .sk { display: grid; gap: var(--space-2); padding: 0 var(--space-4) var(--space-4); }
   .no-threshold { padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-subtle); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  @media (max-width: 767px) {
-    .parts { --pick-bottom: calc(var(--size-topbar) + var(--pick-height, 0px) + var(--space-2)); }
-    .part :global(#pr), .part :global(#cm) { scroll-margin-top: var(--pick-height, 0px); }
-  }
+  @media (max-width: 767px) { .parts { --pick-bottom: calc(var(--size-topbar) + var(--pick-height, 0px) + var(--space-2)); } .part :global(#pr), .part :global(#cm) { scroll-margin-top: var(--pick-height, 0px); } }
 `;

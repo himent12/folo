@@ -16,7 +16,6 @@ import { ago, compact, count, num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
-import { entryState } from '$lib/shell/entryMemory';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -41,6 +40,7 @@ import Inspector from './dataset/Inspector';
 import StatsTab, { DatasetInsights } from './dataset/StatsTab';
 import { ClassFilterStrip, ClassPicker, DisplayMenu } from './dataset/ToolbarControls';
 import { datasetProblem, missingError, readDataset } from './datasets/problem';
+import { useQueryPatch } from './firstStep';
 
 type Tab = 'images' | 'stats';
 type SplitFilter = 'all' | Split;
@@ -51,15 +51,10 @@ export default function Dataset() {
   const id = computed(() => router.route.params.id ?? '');
   const tab = computed<Tab>(() => (router.route.query.get('tab') === 'stats' ? 'stats' : 'images'));
   const split = computed<SplitFilter>(() => { const s = router.route.query.get('split'); return s === 'train' || s === 'val' || s === 'test' ? s : 'all'; });
-  const clsParam = computed(() => router.route.query.get('class'));
-  const imageParam = computed(() => router.route.query.get('image'));
+  const clsParam = computed(() => router.route.query.get('class')), imageParam = computed(() => router.route.query.get('image'));
 
   let again = false;
-  const ds = new Resource((s) => {
-    const api = hub.api, key = id.get(), fresh = again;
-    again = false;
-    return readDataset(api, key, () => api.dataset(key, s), fresh);
-  });
+  const ds = new Resource((s) => { const api = hub.api, key = id.get(), fresh = again; again = false; return readDataset(api, key, () => api.dataset(key, s), fresh); });
   const retry = () => { again = true; void ds.refresh(); };
   const d = () => ds.data;
   const failure = computed(() => (ds.error && !d() ? ds.error : undefined));
@@ -76,23 +71,7 @@ export default function Dataset() {
   effect(() => { setCrumbs({ label: 'Datasets', path: '/datasets' }, { label: target()?.name ?? id.get() }); });
   ownCreateAction();
 
-  const from = entryState<string>('dataset.from');
-  const view = (path: string, q: URLSearchParams | string) => `${path}?${q}`;
-  function setQuery(patch: Record<string, string | null>, push = false) {
-    if (router.location.name !== 'dataset' || router.location.params.id !== id.peek()) return;
-    const before = router.route.query.toString(), q = new URLSearchParams(router.route.query);
-    for (const [k, v] of Object.entries(patch)) v === null ? q.delete(k) : q.set(k, v);
-    const s = q.toString();
-    if (s === before) return;
-    const at = router.route.path, path = `/datasets/${encodeURIComponent(id.peek())}${s ? `?${s}` : ''}`;
-    if (push) {
-      const was = router.entry;
-      router.go(path);
-      if (router.entry !== was) from.set(view(at, before));
-    } else if (from.get() === view(at, s)) history.back();
-    else router.go(path, { replace: true });
-  }
-
+  const { setQuery } = useQueryPatch('dataset', () => id.peek(), (x) => `/datasets/${encodeURIComponent(x)}`, 'dataset.from');
   const toolbarEl = signal<HTMLDivElement | undefined>(undefined);
   const filtered = computed(() => cls.get() !== undefined || split.get() !== 'all');
   const setFilter = (patch: Record<string, string | null>) => setQuery({ ...patch, image: null }, !filtered.peek());
@@ -129,15 +108,13 @@ export default function Dataset() {
 
   const confirmDelete = signal(false);
   const total = computed(() => (d() ? imageCount(d()!) : 0));
-  const check = new Resource((s) =>
-    failure.get() || missingError(hub.api, id.get()) !== undefined ? Promise.resolve(null) : hub.api.datasetIssues(id.get(), { limit: 0 }, s),
-  );
+  const check = new Resource((s) => (failure.get() || missingError(hub.api, id.get()) !== undefined ? Promise.resolve(null) : hub.api.datasetIssues(id.get(), { limit: 0 }, s)));
   const counts = computed(() => check.data?.counts);
 
   effect(() => {
     const refresh = () => {
-      if (document.visibilityState !== 'visible' || hub.mode === 'connecting' || !d() || ds.loading || ds.refreshing) return;
-      void ds.refresh().then(() => check.refresh());
+      if (document.visibilityState === 'visible' && hub.mode !== 'connecting' && d() && !ds.loading && !ds.refreshing)
+        void ds.refresh().then(() => check.refresh());
     };
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
@@ -149,17 +126,14 @@ export default function Dataset() {
   effect(() => {
     const now = d(), c = counts.get(), before = seen;
     seen = now ? { d: now, counts: c } : undefined;
-    if (!before || !now || before.d.id !== now.id) return;
-    if (before.d !== now || (before.counts !== undefined && before.counts !== c)) {
+    if (before && now && before.d.id === now.id && (before.d !== now || (before.counts !== undefined && before.counts !== c))) {
       untrack(() => pager.get()?.reload());
       changed.set((n) => n + 1);
     }
   });
-
   effect(() => {
     const e = ds.stale;
-    if (datasetProblem(e) === undefined && !(e instanceof ApiError && e.status === 404)) return;
-    untrack(() => { ds.data = undefined; ds.error = e; });
+    if (datasetProblem(e) !== undefined || (e instanceof ApiError && e.status === 404)) untrack(() => { ds.data = undefined; ds.error = e; });
   });
 
   const findings = computed(() => { const dd = d(); return dd?.stats ? findingCount(healthChecks(dd, dd.stats, counts.get())) : 0; });
@@ -176,10 +150,7 @@ export default function Dataset() {
   let lastImage: string | null = null;
   effect(() => {
     const im = imageParam.get();
-    if (im === null && lastImage !== null) {
-      const i = untrack(() => pager.get()?.indexOf(lastImage!) ?? -1);
-      if (i >= 0) reveal.set({ i });
-    }
+    if (im === null && lastImage !== null) { const i = untrack(() => pager.get()?.indexOf(lastImage!) ?? -1); if (i >= 0) reveal.set({ i }); }
     lastImage = im;
   });
 
@@ -196,12 +167,7 @@ export default function Dataset() {
       {failure.get() ? (
         <Page
           title={listed.data?.name ?? 'Dataset'}
-          actions={() => (
-            <>
-              <Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>
-              {listed.data ? <Menu label="More dataset actions" items={moreItems} /> : null}
-            </>
-          )}
+          actions={() => (<><Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>{listed.data ? <Menu label="More dataset actions" items={moreItems} /> : null}</>)}
         >
           <ErrorState
             error={failure.get()}
@@ -262,9 +228,7 @@ export default function Dataset() {
               {untrainable.get() ? (
                 <p class="no-train">
                   <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-                  <span>
-                    No training images: {untrainable.get()!.where}. Training needs a train split, such as <span class="mono">images/train/</span> in a YOLO folder or a COCO <span class="mono">instances_train.json</span>.
-                  </span>
+                  <span>No training images: {untrainable.get()!.where}. Training needs a train split, such as <span class="mono">images/train/</span> in a YOLO folder or a COCO <span class="mono">instances_train.json</span>.</span>
                 </p>
               ) : null}
               {tab.get() === 'stats' ? (
@@ -290,9 +254,7 @@ export default function Dataset() {
                       {phone() ? (filtered.get() ? <>{matched()} of {num(total.get())}<span class="sr-only"> images</span></> : null)
                         : filtered.get() ? <>{matched()} of {count(total.get(), 'image')}</> : <>{count(total.get(), 'image')}</>}
                     </span>
-                    {filtered.get() ? (
-                      <button type="button" class="clear" aria-label="Clear filters" onclick={() => clearFilters({ split: null, class: null })}><X size={12} strokeWidth={2} aria-hidden="true" />Clear</button>
-                    ) : null}
+                    {filtered.get() ? <button type="button" class="clear" aria-label="Clear filters" onclick={() => clearFilters({ split: null, class: null })}><X size={12} strokeWidth={2} aria-hidden="true" />Clear</button> : null}
                     <span class="spacer"></span>
                     {phone() ? <DisplayMenu boxes={boxes()} density={density()} onboxes={setBoxes} ondensity={setDensity} /> : (
                       <><ToggleButton pressed={boxes()} label="Boxes" icon={Scan} onchange={setBoxes} /><Segmented label="Thumbnail size" size="sm" options={DENSITIES} value={density()} onchange={setDensity} /></>
@@ -375,10 +337,5 @@ css`
   .sk-head { display: grid; gap: var(--space-2); }
   .sk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: var(--space-2); }
   .sk-grid :global(.sk-cell) { aspect-ratio: 4 / 3; }
-  @media (max-width: 767px) {
-    .ds-toolbar { margin-inline: calc(var(--space-4) * -1); padding-inline: var(--space-4); }
-    .meta-sm { display: flex; align-items: center; min-width: 0; min-height: var(--control-md); }
-    .sk-page { padding: var(--space-4); }
-    .sk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
+  @media (max-width: 767px) { .ds-toolbar { margin-inline: calc(var(--space-4) * -1); padding-inline: var(--space-4); } .meta-sm { display: flex; align-items: center; min-width: 0; min-height: var(--control-md); } .sk-page { padding: var(--space-4); } .sk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 `;

@@ -123,8 +123,7 @@ export default function Run() {
 
   const datasets = new Resource((s) => hub.api.datasets(s), { poll: 5000 });
   const others = new Resource((s) => hub.api.runs(s), { poll: 5000, startFrom: () => watched.source });
-  const system = new Resource((s) => hub.api.system(s));
-  const models = modelsResource();
+  const system = new Resource((s) => hub.api.system(s)), models = modelsResource();
   const cli = new Resource(async (s) => {
     const rid = id.get();
     if (!rid || !hasFeature(system.data, 'run_cli')) return null;
@@ -134,10 +133,7 @@ export default function Run() {
   const runCli = computed(() => (cli.data?.id === id.get() ? cli.data.cli : null));
   const cliArch = computed(() => (cli.data?.id === id.get() ? cli.data.arch : null));
 
-  const run = computed(() => {
-    const r = live.run, a = cliArch.get();
-    return r && a && isFolo2Arch(a) && a !== r.config.arch ? { ...r, config: { ...r.config, arch: a } } : r;
-  });
+  const run = computed(() => { const r = live.run, a = cliArch.get(); return r && a && isFolo2Arch(a) && a !== r.config.arch ? { ...r, config: { ...r.config, arch: a } } : r; });
   const config = computed(() => run.get()?.config), resolved = computed(() => run.get()?.resolved), cloud = computed(() => run.get()?.cloud), status = computed(() => run.get()?.status);
   const dataset = computed(() => (config.get() ? datasets.data?.find((d) => d.id === config.get()!.dataset_id) : undefined));
   const recorded = computed(() => run.get()?.dataset), datasetGone = computed(() => !!datasets.data && !dataset.get());
@@ -147,14 +143,12 @@ export default function Run() {
   const classes = computed(() => dataset.get()?.classes ?? (recorded.get()?.classes.length ? recorded.get()!.classes : runModel.get()?.classes) ?? NO_CLASSES);
   const evalOn = computed(() => (!datasetGone.get() ? runEvalSource(dataset.get()) : (void live.version, goneEvalOn(datasetName.get() ?? null, live.logs))));
   const splitNotice = computed(() => (evalOn.get() ? fallbackNotice(evalOn.get()!) : null));
-  const crumbName = computed(() => run.get()?.name ?? id.get());
-  effect(() => setCrumbs({ label: 'Runs', path: '/runs' }, { label: crumbName.get() }));
+  effect(() => setCrumbs({ label: 'Runs', path: '/runs' }, { label: run.get()?.name ?? id.get() }));
 
   const stepCount = computed(() => (void live.version, live.steps.length));
   const epochsDone = computed(() => (void live.version, live.epochs.length));
   const queuedOnly = computed(() => status.get() === 'queued' && stepCount.get() === 0);
   const historyError = computed(() => (run.get() ? live.error : undefined));
-  const retryHistory = () => live.retry();
 
   const model = new RunModel({
     get run() { return live.run; }, steps: live.stepsLog, epochs: live.epochsLog,
@@ -271,22 +265,19 @@ export default function Run() {
   pageCommands((): PageCommand[] => {
     const r = run.get();
     if (!r) return [];
-    const out: PageCommand[] = [];
-    if (r.status === 'running' || (r.cloud && r.status === 'queued')) out.push({ id: 'run-stop', label: `Stop ${r.name}`, match: ['Stop run'], icon: CircleStop, run: () => stopOpen.set(true) });
-    if ((r.status === 'stopped' || (r.status === 'failed' && !isOom(r.error, r.error_code))) && canResume()) {
-      out.push(canContinue(r)
-        ? { id: 'run-resume', label: `Resume ${r.name}`, match: ['Resume run'], icon: Play, run: () => void resume() }
-        : { id: 'run-resume', label: `Start ${r.name} again`, match: ['Start again', 'Resume run'], icon: RotateCcw, run: () => void resume() });
-    }
-    out.push(
+    const line = runCli.get();
+    return [
+      ...(r.status === 'running' || (r.cloud && r.status === 'queued') ? [{ id: 'run-stop', label: `Stop ${r.name}`, match: ['Stop run'], icon: CircleStop, run: () => stopOpen.set(true) }] : []),
+      ...((r.status === 'stopped' || (r.status === 'failed' && !isOom(r.error, r.error_code))) && canResume() ? [
+        canContinue(r) ? { id: 'run-resume', label: `Resume ${r.name}`, match: ['Resume run'], icon: Play, run: () => void resume() }
+          : { id: 'run-resume', label: `Start ${r.name} again`, match: ['Start again', 'Resume run'], icon: RotateCcw, run: () => void resume() },
+      ] : []),
       { id: 'run-compare', label: `Compare ${r.name}`, match: ['Compare run'], icon: GitCompare, run: () => router.go(`/runs/compare?ids=${r.id}`) },
       { id: 'run-clone', label: 'New run like this', match: ['Clone run', 'Duplicate run', 'Copy settings', r.name], icon: Copy, run: () => router.go(`/runs/new?from=${r.id}`) },
       { id: 'run-copy-id', label: 'Copy run id', match: [r.id], icon: Copy, run: () => void copyText(r.id, 'run id') },
-    );
-    const line = runCli.get();
-    if (line) out.push({ id: 'run-copy-cli', label: 'Copy CLI command', match: ['folo train', 'PowerShell'], icon: Copy, run: () => void copyText(line, 'CLI command') });
-    out.push(...runExportPageCommands(() => run.peek(), () => live.epochs, () => classes.get(), () => datasetName.get(), checkpointCli.get(), epochsDone.get() > 0, hasPerClass.get()));
-    return out;
+      ...(line ? [{ id: 'run-copy-cli', label: 'Copy CLI command', match: ['folo train', 'PowerShell'], icon: Copy, run: () => void copyText(line, 'CLI command') }] : []),
+      ...runExportPageCommands(() => run.peek(), () => live.epochs, () => classes.get(), () => datasetName.get(), checkpointCli.get(), epochsDone.get() > 0, hasPerClass.get()),
+    ];
   });
 
   const R = () => run.get()!;
@@ -305,7 +296,7 @@ export default function Run() {
       ) : 'Starts as soon as the device is free.'}
     </>
   );
-  const startNext = () => canStart.get() ? <span class="start" use:tooltip={startHint(ahead.get())}><Button size="sm" icon={ChevronsUp} onclick={() => move({ action: 'start' })}>{startLabel(ahead.get())}</Button></span> : null;
+  const startNext = () => (canStart.get() ? <span class="start" use:tooltip={startHint(ahead.get())}><Button size="sm" icon={ChevronsUp} onclick={() => move({ action: 'start' })}>{startLabel(ahead.get())}</Button></span> : null);
   const when = () => <time datetime={R().created} title={`Created ${exactTime(R().created)}${R().started ? ` · started ${exactTime(R().started)}` : ''}`}>created {ago(R().created)}</time>;
 
   return (
@@ -320,8 +311,7 @@ export default function Run() {
         <>
           <div class="run-page">
             <Page
-              title={R().name}
-              inlineActions
+              title={R().name} inlineActions
               badge={() => (
                 <span class="status-row">
                   <StatusBadge run={R()} />
@@ -390,7 +380,7 @@ export default function Run() {
                 </div>
               ) : (
                 <>
-                  <RunCharts model={model} loading={live.loading} evalOn={evalOn.get()} error={historyError.get()} retry={retryHistory} never={neverTrained.get()} phone={phone.current} />
+                  <RunCharts model={model} loading={live.loading} evalOn={evalOn.get()} error={historyError.get()} retry={() => live.retry()} never={neverTrained.get()} phone={phone.current} />
                   <div class="phone-pick" data-scrolls>
                     <Tabs
                       label="Run sections" idPrefix="run-sec" value={section.get()} onchange={(v) => picked.set(v)}
@@ -412,19 +402,13 @@ export default function Run() {
                     ) : null}
                     {!neverTrained.get() ? (
                       <>
-                        <div class="part" data-part="samples">
-                          <Samples runId={R().id} classes={classes.get()} datasetGone={datasetGone.get()} epochsDone={epochsDone.get()} ended={model.unvalidated.get()} pending={model.pending.get()} title={`${scoresTitle(evalOn.get())} samples`} unavailable={historyError.get() !== undefined} />
-                        </div>
-                        <div class="part" data-part="classes">
-                          <PerClass classes={classes.get()} epochs={live.epochs} version={live.version} loading={live.loading || model.pending.get()} compact unavailable={historyError.get() !== undefined} ended={model.unvalidated.get()} exportItems={exportItems.get()} />
-                        </div>
+                        <div class="part" data-part="samples"><Samples runId={R().id} classes={classes.get()} datasetGone={datasetGone.get()} epochsDone={epochsDone.get()} ended={model.unvalidated.get()} pending={model.pending.get()} title={`${scoresTitle(evalOn.get())} samples`} unavailable={historyError.get() !== undefined} /></div>
+                        <div class="part" data-part="classes"><PerClass classes={classes.get()} epochs={live.epochs} version={live.version} loading={live.loading || model.pending.get()} compact unavailable={historyError.get() !== undefined} ended={model.unvalidated.get()} exportItems={exportItems.get()} /></div>
                       </>
                     ) : null}
                     <div class="part" data-part="logs"><Logs log={live.logsLog} version={live.version} live={active.get()} earlier={live.logsEarlier} /></div>
                     {cloud.get() ? <div class="part" data-part="cloud">{cloudPanel()}</div> : null}
-                    <div class="part" data-part="config">
-                      <ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} compact={!stacked.current || phone.current} cli={runCli.get()} checkpointCli={checkpointCli.get()} runId={R().id} />
-                    </div>
+                    <div class="part" data-part="config"><ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} compact={!stacked.current || phone.current} cli={runCli.get()} checkpointCli={checkpointCli.get()} runId={R().id} /></div>
                   </div>
                 </>
               )}
@@ -432,10 +416,9 @@ export default function Run() {
           </div>
 
           <Dialog
-            bind:open={stopOpen} onbeforeclose={() => !busy.peek()}
+            bind:open={stopOpen} onbeforeclose={() => !busy.peek()} size="sm" status={stopStatus}
             title={removing.get() ? removeTitle(R().name) : `Stop ${R().name}?`}
             description={removing.get() ? removeDescription(R()) : stopDescription(R(), epochsDone.get())}
-            size="sm" status={stopStatus}
             footer={() => (
               <>
                 <Button disabled={busy.get()} onclick={() => !busy.peek() && stopOpen.set(false)}>{removing.get() ? 'Keep it queued' : handover.get() ? 'Keep going' : 'Keep training'}</Button>
@@ -494,9 +477,8 @@ css`
     .phone-pick { display: flex; position: sticky; top: var(--size-topbar); z-index: var(--z-sticky); margin-top: calc(-1 * var(--space-2)); background: var(--bg-app); margin-bottom: calc(var(--space-3) - var(--space-4)); }
     .phone-pick :global([role='tab']) { flex: 1; justify-content: center; }
     .detail { gap: 0; --log-h: 300px; }
-    .detail:not([data-show='pr']) [data-part='pr'], .detail:not([data-show='lr']) [data-part='lr'],
-    .detail:not([data-show='samples']) [data-part='samples'], .detail:not([data-show='classes']) [data-part='classes'],
-    .detail:not([data-show='logs']) [data-part='logs'], .detail:not([data-show='cloud']) [data-part='cloud'],
+    .detail:not([data-show='pr']) [data-part='pr'], .detail:not([data-show='lr']) [data-part='lr'], .detail:not([data-show='samples']) [data-part='samples'],
+    .detail:not([data-show='classes']) [data-part='classes'], .detail:not([data-show='logs']) [data-part='logs'], .detail:not([data-show='cloud']) [data-part='cloud'],
     .detail:not([data-show='config']) [data-part='config'] { display: none; }
   }
 `;

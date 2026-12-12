@@ -1,6 +1,5 @@
 // Settings (`#/settings`): connection, cloud, appearance, units, shortcuts, system capabilities, throughput, diagnostics, and about.
 import ChevronRight from '$icons/chevron-right';
-import Select from '$lib/ui/Select';
 import CircleCheck from '$icons/circle-check';
 import CircleMinus from '$icons/circle-minus';
 import CircleSlash from '$icons/circle-slash';
@@ -29,16 +28,17 @@ import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Remedy from '$lib/ui/Remedy';
 import Segmented from '$lib/ui/Segmented';
+import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
 import type { IconType } from '$lib/ui/types';
 import pkg from '../../package.json';
+import { useScrollSpy } from './firstStep';
 import Appearance from './settings/Appearance';
 import { capabilityRows, deviceSummary, driverReport, isSystemInfo, type CapState } from './settings/capabilities';
 import Cloud from './settings/Cloud';
 import ConnectionPanel, { Row } from './settings/ConnectionPanel';
 import DiagnosticsPanel from './settings/DiagnosticsPanel';
 import { isHubConnecting, watchHubReset } from './settings/hubReset';
-import { SCROLL_KEYS, sectionAt } from './settings/spy';
 import Throughput from './settings/Throughput';
 
 const capMarks: Record<CapState, IconType> = { on: CircleCheck, off: CircleMinus, none: CircleSlash };
@@ -77,59 +77,13 @@ export default function Settings() {
   const report = computed(() => { const c = caps.get(), d = sys.data; return c && d ? driverReport(capRows.get(), c.device, deviceSummary(c, d.gpus, d.cpu.name)) : ''; });
 
   const rail = new MediaQuery(media.desktop, false);
-  const current = signal('connection'), jumpEl = signal<HTMLElement>();
-  let chosen: string | null = null, spy = () => {};
-  effect(() => {
-    let raf = 0;
-    const update = () => {
-      raf = 0;
-      if (chosen) return void current.set(chosen);
-      const bounds = jumpEl.peek()?.parentElement?.getBoundingClientRect();
-      const strip = bounds ? (rail.current ? bounds.top : bounds.bottom) : 48;
-      const tops = sections.peek().flatMap((x) => { const el = document.getElementById(x.id); return el ? [{ id: x.id, top: el.getBoundingClientRect().top }] : []; });
-      current.set(sectionAt(tops, strip + 24) ?? 'connection');
-    };
-    void sections.get(); void jumpEl.get();
-    spy = update;
-    const onscroll = () => { if (!raf) raf = requestAnimationFrame(update); };
-    const release = () => { if (chosen !== null) { chosen = null; onscroll(); } };
-    const onkey = (e: KeyboardEvent) => { if (SCROLL_KEYS.has(e.key) && !(e.target as HTMLElement | null)?.closest('input, textarea, select, [role=slider], [role=radiogroup]')) release(); };
-    const onpointer = (e: PointerEvent) => e.target === document.documentElement && release();
-    const listeners: [string, EventListener, AddEventListenerOptions?][] = [
-      ['scroll', onscroll, { passive: true }], ['resize', onscroll], ['wheel', release, { passive: true }],
-      ['touchmove', release, { passive: true }], ['keydown', onkey as EventListener], ['pointerdown', onpointer as EventListener],
-    ];
-    update();
-    for (const [ev, fn, opts] of listeners) window.addEventListener(ev, fn, opts);
-    return () => { cancelAnimationFrame(raf); for (const [ev, fn] of listeners) window.removeEventListener(ev, fn); };
+  const { current, el: jumpEl, goTo, isChosen, clearChosen } = useScrollSpy<string>({
+    sections: () => sections.get(), initial: 'connection', fallback: 'connection',
+    line: (nav) => { const b = nav?.parentElement?.getBoundingClientRect(); return b ? (rail.current ? b.top : b.bottom) : 48; },
+    ignoreKey: 'input, textarea, select, [role=slider], [role=radiogroup]',
+    vertical: () => rail.current, requireVisible: true,
+    focusTarget: (id, el) => document.getElementById(`${id}-title`) ?? el,
   });
-
-  effect(() => {
-    void current.get();
-    const vertical = rail.current;
-    const jump = jumpEl.get(), on = jump?.querySelector<HTMLElement>('a.on');
-    if (!jump || !on || !jump.offsetParent) return;
-    if (vertical) {
-      const top = on.offsetTop;
-      if (top < jump.scrollTop || top + on.offsetHeight > jump.scrollTop + jump.clientHeight)
-        jump.scrollTo({ top: Math.max(0, top - (jump.clientHeight - on.offsetHeight) / 2), behavior: 'instant' });
-      return;
-    }
-    const left = on.offsetLeft - jump.offsetLeft;
-    if (left - 48 < jump.scrollLeft || left + on.offsetWidth + 48 > jump.scrollLeft + jump.clientWidth)
-      jump.scrollTo({ left: Math.max(0, left - (jump.clientWidth - on.offsetWidth) / 2), behavior: 'instant' });
-  });
-
-  function goTo(id: string, keyboard = false) {
-    chosen = id; current.set(id);
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.scrollIntoView({ block: 'start' });
-    const target = document.getElementById(`${id}-title`) ?? el;
-    if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
-    target.focus({ preventScroll: true, ...(keyboard ? {} : { focusVisible: false }) });
-    spy();
-  }
 
   const asked = computed(() => (router.route.name === 'settings' ? router.route.query.get('section') : null));
   let opened: string | null = null, jumping = 0, unhold = () => {};
@@ -137,17 +91,18 @@ export default function Settings() {
     unhold();
     const el = document.getElementById(id), col = el?.parentElement;
     if (!el || !col || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => (chosen === id ? el.scrollIntoView({ block: 'start' }) : unhold()));
+    const ro = new ResizeObserver(() => (isChosen(id) ? el.scrollIntoView({ block: 'start' }) : unhold()));
     ro.observe(col);
     const t = setTimeout(() => unhold(), HOLD_MS);
     unhold = () => { ro.disconnect(); clearTimeout(t); unhold = () => {}; };
   }
+  const scheduleJump = (id: string) => { cancelAnimationFrame(jumping); unhold(); opened = id; jumping = requestAnimationFrame(() => (goTo(id), hold(id))); };
   effect(() => {
     const a = asked.get();
     if (!a) opened = null;
     if (!a || a === opened || !sections.get().some((s) => s.id === a)) return;
     opened = a;
-    if (returnedToPosition()) { cancelAnimationFrame(jumping); chosen = null; return; }
+    if (returnedToPosition()) { cancelAnimationFrame(jumping); clearChosen(); return; }
     const heading = document.getElementById(`${a}-title`) ?? document.getElementById(a);
     if (heading) { if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1'); landOn(heading); }
     jumping = requestAnimationFrame(() => (goTo(a), hold(a)));
@@ -155,12 +110,7 @@ export default function Settings() {
   onCleanup(() => { cancelAnimationFrame(jumping); unhold(); });
 
   effect(() => {
-    const onSection = (e: Event) => {
-      const id = (e as CustomEvent<unknown>).detail;
-      if (typeof id !== 'string' || !sections.peek().some((s) => s.id === id)) return;
-      cancelAnimationFrame(jumping); unhold(); opened = id;
-      jumping = requestAnimationFrame(() => (goTo(id), hold(id)));
-    };
+    const onSection = (e: Event) => { const id = (e as CustomEvent<unknown>).detail; if (typeof id === 'string' && sections.peek().some((s) => s.id === id)) scheduleJump(id); };
     window.addEventListener('folo:settings-section', onSection);
     return () => window.removeEventListener('folo:settings-section', onSection);
   });
@@ -190,14 +140,12 @@ export default function Settings() {
             )}
           </For>
         </nav>
-        <button class="jump-more" type="button" aria-label="Show more sections" onclick={() => {
-          const nav = jumpEl.peek();
-          if (nav) nav.scrollBy({ left: nav.clientWidth / 2 });
-        }}><ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" /></button>
+        <button class="jump-more" type="button" aria-label="Show more sections" onclick={() => { const nav = jumpEl.peek(); if (nav) nav.scrollBy({ left: nav.clientWidth / 2 }); }}>
+          <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" />
+        </button>
         <div class="jump-picker">
           <label for="settings-section">Section</label>
-          <Select id="settings-section" value={current.get()} options={sections.get().map((s) => ({ label: s.label, value: s.id }))}
-            onchange={(id) => jumpTo(id, true)} />
+          <Select id="settings-section" value={current.get()} options={sections.get().map((s) => ({ label: s.label, value: s.id }))} onchange={(id) => jumpTo(id, true)} />
         </div>
       </div>
 

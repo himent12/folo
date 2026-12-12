@@ -26,20 +26,16 @@ export class Screens {
   readonly #states = new Map<ScreenName, Signal<{ comp?: ScreenComponent; failed?: { error: unknown } }>>();
   readonly #loading = new Map<ScreenName, Promise<ScreenComponent | null>>();
 
-  constructor(loaderOf: (name: ScreenName) => (() => Promise<ScreenModule>) | undefined) {
-    this.#loaderOf = loaderOf;
-  }
+  constructor(loaderOf: (name: ScreenName) => (() => Promise<ScreenModule>) | undefined) { this.#loaderOf = loaderOf; }
 
   #state(name: ScreenName) {
     let s = this.#states.get(name);
-    if (s === undefined) this.#states.set(name, (s = signal({})));
+    if (!s) this.#states.set(name, (s = signal({})));
     return s;
   }
 
   /** Loaded screen component, null when unported, or undefined while not yet loaded. Reactive. */
-  screenOf(name: ScreenName): ScreenComponent | null | undefined {
-    return this.#loaderOf(name) ? this.#state(name).get().comp : null;
-  }
+  screenOf(name: ScreenName): ScreenComponent | null | undefined { return this.#loaderOf(name) ? this.#state(name).get().comp : null; }
 
   /** Last load failure while the chunk remains unloaded. Reactive. */
   failure(name: ScreenName): { error: unknown } | undefined {
@@ -75,9 +71,7 @@ export class Screens {
   }
 
   /** Preloads every screen (for keyboard jumps or command palette). */
-  preloadAll(): void {
-    for (const name of Object.keys(ROUTES) as ScreenName[]) void this.preload(name).catch(() => {});
-  }
+  preloadAll(): void { for (const name of Object.keys(ROUTES) as ScreenName[]) void this.preload(name).catch(() => {}); }
 
   /** Preloads remaining screens in small idle batches (nav screens first). Returns a cancel function. */
   preloadStaggered(opts: StaggerOptions = {}): () => void {
@@ -85,7 +79,6 @@ export class Screens {
     const queue = (opts.order ?? STAGGER_ORDER).filter((name) => !!this.#loaderOf(name));
     let i = 0, cancelled = false, timer: ReturnType<typeof setTimeout> | undefined, idleId: number | undefined;
     const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
-
     const nextIdle = () => {
       if (cancelled || i >= queue.length) return;
       if (g.requestIdleCallback) idleId = g.requestIdleCallback(() => ((idleId = undefined), step()), { timeout: 2000 });
@@ -96,18 +89,12 @@ export class Screens {
       const pending: Promise<unknown>[] = [];
       while (i < queue.length && pending.length < batch) {
         const name = queue[i++]!;
-        if (this.#loading.has(name) || untrack(() => this.#state(name).get().comp) !== undefined) continue;
-        pending.push(this.preload(name).catch(() => {}));
+        if (!this.#loading.has(name) && untrack(() => this.#state(name).get().comp) === undefined) pending.push(this.preload(name).catch(() => {}));
       }
       if (i < queue.length) void Promise.allSettled(pending).then(() => { if (!cancelled) timer = setTimeout(() => ((timer = undefined), nextIdle()), delayMs); });
     };
-
     nextIdle();
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) clearTimeout(timer);
-      if (idleId !== undefined) g.cancelIdleCallback?.(idleId);
-    };
+    return () => { cancelled = true; clearTimeout(timer); if (idleId !== undefined) g.cancelIdleCallback?.(idleId); };
   }
 }
 

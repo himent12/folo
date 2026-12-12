@@ -40,10 +40,10 @@ import ImagesSection from './bench/entry/ImagesSection';
 import { AccuracySection, CalibrationSection, LocalizationSection, RobustnessSection, RunningPanel, ScoreSection, SelfLabelSection } from './bench/entry/Sections';
 import NewLoopDialog from './bench/NewLoopDialog';
 import { axisWhyNot, costFacts, coverageFacts, entryStatus, hintText, scoreText, SPEED_HELP, teacherEligibility } from './bench/words';
+import { useScrollSpy } from './firstStep';
 import { modelLabel } from './label/words';
 import Callout from './run/Callout';
 import { tickingNow } from './runs/when';
-import { SCROLL_KEYS, sectionAt } from './settings/spy';
 
 const SECTIONS = [
   { id: 'score', label: 'Score' }, { id: 'accuracy', label: 'Accuracy' }, { id: 'robustness', label: 'Robustness' },
@@ -55,61 +55,12 @@ type ModelContestant = Extract<BenchEntry['contestant'], { kind: 'model' }>;
 type AgentContestant = Extract<BenchEntry['contestant'], { kind: 'agent' }>;
 
 function JumpNav(props: { sections: { id: string; label: string }[]; label: string }) {
-  const current = signal<string | undefined>(undefined), el = signal<HTMLElement>();
-  let chosen: string | null = null, spy = () => {};
-  effect(() => {
-    const list = props.sections;
-    let raf = 0;
-    const update = () => {
-      raf = 0;
-      if (chosen) { current.set(chosen); return; }
-      const line = el.peek()?.getBoundingClientRect().bottom ?? 100;
-      const tops = list.flatMap((x) => { const s = document.getElementById(x.id); return s ? [{ id: x.id, top: s.getBoundingClientRect().top }] : []; });
-      current.set(sectionAt(tops, line + 24));
-    };
-    spy = update;
-    const onscroll = () => { if (!raf) raf = requestAnimationFrame(update); };
-    const release = () => { if (chosen !== null) { chosen = null; onscroll(); } };
-    const onkey = (e: KeyboardEvent) => { if (SCROLL_KEYS.has(e.key) && !(e.target as HTMLElement | null)?.closest('input, textarea, select, [role=slider], [role=radiogroup], [role=group], [role=grid]')) release(); };
-    const onpointer = (e: PointerEvent) => e.target === document.documentElement && release();
-    update();
-    window.addEventListener('scroll', onscroll, { passive: true });
-    window.addEventListener('resize', onscroll);
-    window.addEventListener('wheel', release, { passive: true });
-    window.addEventListener('touchmove', release, { passive: true });
-    window.addEventListener('keydown', onkey);
-    window.addEventListener('pointerdown', onpointer);
-    return () => {
-      cancelAnimationFrame(raf);
-      window.removeEventListener('scroll', onscroll);
-      window.removeEventListener('resize', onscroll);
-      window.removeEventListener('wheel', release);
-      window.removeEventListener('touchmove', release);
-      window.removeEventListener('keydown', onkey);
-      window.removeEventListener('pointerdown', onpointer);
-    };
+  const { current, el, goTo, reveal } = useScrollSpy<string | undefined>({
+    sections: () => props.sections, initial: undefined,
+    line: (nav) => nav?.getBoundingClientRect().bottom ?? 100,
+    ignoreKey: 'input, textarea, select, [role=slider], [role=radiogroup], [role=group], [role=grid]',
+    focusTarget: (_id, target) => target.querySelector<HTMLElement>('h2, h3') ?? target,
   });
-  function reveal(on?: HTMLElement | null) {
-    const nav = el.get();
-    if (!nav || !on) return;
-    const left = on.offsetLeft - nav.offsetLeft;
-    if (left - 48 < nav.scrollLeft || left + on.offsetWidth + 48 > nav.scrollLeft + nav.clientWidth)
-      nav.scrollTo({ left: Math.max(0, left - (nav.clientWidth - on.offsetWidth) / 2), behavior: 'instant' });
-  }
-  effect(() => {
-    void current.get();
-    reveal(el.get()?.querySelector<HTMLElement>('a.on'));
-  });
-  function goTo(id: string, keyboard: boolean) {
-    chosen = id; current.set(id);
-    const target = document.getElementById(id);
-    if (!target) return;
-    target.scrollIntoView({ block: 'start' });
-    const heading = target.querySelector<HTMLElement>('h2, h3') ?? target;
-    if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
-    heading.focus({ preventScroll: true, ...(keyboard ? {} : { focusVisible: false }) });
-    spy();
-  }
   return (
     <div class="jump-bar" data-tip-chrome>
       <nav class="jump" aria-label={props.label} data-scrolls use:fadeScroll ref={el}>
@@ -165,38 +116,25 @@ export default function BenchEntryPage() {
   }
 
   const ctx = () => `${id.peek()}:${entryId.peek()}`;
-  const stopAct = useConfirmAction(false, ctx);
-  const removeAct = useConfirmAction(false, ctx);
+  const stopAct = useConfirmAction(false, ctx), removeAct = useConfirmAction(false, ctx);
   effect(() => { void [id.get(), entryId.get(), hub.epoch]; stopAct.reset(); removeAct.reset(); });
 
-  const stop = () => {
+  const runAct = (act: typeof stopAct, errTitle: string, fn: (bid: string, e: BenchEntry) => Promise<(same: boolean, startPath: string) => void>) => {
     const e = entry.peek();
-    if (!e) return;
-    const bid = id.peek(), mark = live.mark();
-    void stopAct.run({
-      errTitle: 'Could not stop the entry', checkPath: true, isOpen: () => stopAct.open.peek(),
-      task: async () => {
-        const stopped = await hub.api.stopBenchEntry(bid, e.id);
-        return (same) => { if (same) { live.putEntry(stopped, mark); stopAct.open.set(false); } };
-      },
-    });
+    if (e) void act.run({ errTitle, checkPath: true, isOpen: () => act.open.peek(), task: () => fn(id.peek(), e) });
   };
-  const remove = () => {
-    const e = entry.peek();
-    if (!e) return;
-    const bid = id.peek();
-    void removeAct.run({
-      errTitle: 'Could not delete the entry', checkPath: true, isOpen: () => removeAct.open.peek(),
-      task: async () => {
-        await hub.api.deleteBenchEntry(bid, e.id);
-        return (same, startPath) => {
-          if (same) { live.dropEntry(e.id); removeAct.open.set(false); }
-          toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
-          if (same && router.location.path === startPath) router.go(`/benchmarks/${bid}`, { replace: true });
-        };
-      },
-    });
-  };
+  const stop = () => runAct(stopAct, 'Could not stop the entry', async (bid, e) => {
+    const mark = live.mark(), stopped = await hub.api.stopBenchEntry(bid, e.id);
+    return (same) => { if (same) { live.putEntry(stopped, mark); stopAct.open.set(false); } };
+  });
+  const remove = () => runAct(removeAct, 'Could not delete the entry', async (bid, e) => {
+    await hub.api.deleteBenchEntry(bid, e.id);
+    return (same, startPath) => {
+      if (same) { live.dropEntry(e.id); removeAct.open.set(false); }
+      toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
+      if (same && router.location.path === startPath) router.go(`/benchmarks/${bid}`, { replace: true });
+    };
+  });
 
   const menu = computed((): MenuItem[] => {
     const e = entry.get();
@@ -357,8 +295,7 @@ css`
   .jump-more { position: absolute; inset-block: 0; width: 44px; display: none; place-items: center; color: var(--text-secondary); }
   .jump-more.prev { left: 0; transform: rotate(180deg); }
   .jump-more.next { right: 0; }
-  .jump:global([data-fade='start']) ~ .prev, .jump:global([data-fade='end']) ~ .next,
-  .jump:global([data-fade='both']) ~ .jump-more { display: grid; }
+  .jump:global([data-fade='start']) ~ .prev, .jump:global([data-fade='end']) ~ .next, .jump:global([data-fade='both']) ~ .jump-more { display: grid; }
   .jump a { position: relative; flex-shrink: 0; display: flex; align-items: center; height: 100%; color: var(--text-secondary); font-weight: var(--weight-medium); white-space: nowrap; transition: color var(--dur-fast) var(--ease-standard); }
   .jump a::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--text-primary); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
   .jump a.on { color: var(--text-primary); }
@@ -383,9 +320,5 @@ css`
   .sk-score { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); gap: var(--space-8); padding: 0 var(--space-4) var(--space-4); }
   .sk-hero, .sk-rows { display: grid; gap: var(--space-4); align-content: start; }
   @media (max-width: 1023px) { .sk-score { grid-template-columns: minmax(0, 1fr); } }
-  @media (max-width: 767px) {
-    .jump-bar { margin-inline: calc(-1 * var(--space-4)); }
-    .jump { padding: 0 var(--space-4); }
-    .sk-jump { overflow: hidden; }
-  }
+  @media (max-width: 767px) { .jump-bar { margin-inline: calc(-1 * var(--space-4)); } .jump { padding: 0 var(--space-4); } .sk-jump { overflow: hidden; } }
 `;

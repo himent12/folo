@@ -22,6 +22,9 @@ afterEach(teardownRoute);
 
 const waitTable = (t: HTMLElement, sel: string, ready: (el: HTMLTableElement) => boolean, what: string) =>
   until(() => { const el = q<HTMLTableElement>(sel, t); return el && ready(el) ? el : null; }, what);
+const clickCol = (root: HTMLElement, sel: string, label: string) =>
+  click(qa(`${sel} thead th`, root).find((x) => x.textContent?.trim() === label)!.querySelector('button')!);
+const rowNames = (root: HTMLElement, sel: string) => qa<HTMLAnchorElement>(`${sel} tbody tr[data-row] a.name`, root).map((a) => a.textContent!);
 
 function expectAligned(table: HTMLTableElement) {
   const heads = WIDTHS.map((w) => {
@@ -35,8 +38,7 @@ function expectAligned(table: HTMLTableElement) {
 }
 
 function ownRules(file: string, el: Element): string[] {
-  const src = readSource(file);
-  const css = src.slice(src.lastIndexOf('css`')).replace(/\/\*[\s\S]*?\*\//g, '');
+  const src = readSource(file), css = src.slice(src.lastIndexOf('css`')).replace(/\/\*[\s\S]*?\*\//g, '');
   const matches = (sel: string) => { try { return el.matches(sel.trim()); } catch { return false; } };
   return [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel]) => sel!.split(',').some(matches)).map(([, , body]) => body!);
 }
@@ -48,8 +50,7 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
     expectAligned(loaded);
     expect([qa<HTMLElement>('tr[data-row]', loaded).filter((r) => !r.dataset.id), looseHeaders(loaded)]).toEqual([[], ['Model']]);
     for (const row of qa<HTMLElement>('tr[data-row]', loaded)) {
-      const cell = q('td.name-cell', row)!;
-      const link = q('a.name.truncate', cell)!;
+      const cell = q('td.name-cell', row)!, link = q('a.name.truncate', cell)!;
       expect(link.getAttribute('title'), `name of ${row.dataset.id}`).toBeTruthy();
       expect([
         link.getAttribute('title')!.startsWith(row.getAttribute('aria-label')!),
@@ -58,8 +59,7 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
       ]).toEqual([true, true, true]);
     }
 
-    const { target: tLoad } = openRoute('/models', () => <Models />, { api: 'loading' });
-    const sk = q<HTMLTableElement>('table.models', tLoad)!;
+    const { target: tLoad } = openRoute('/models', () => <Models />, { api: 'loading' }), sk = q<HTMLTableElement>('table.models', tLoad)!;
     expectAligned(sk);
     expect([looseHeaders(sk), q<HTMLInputElement>('.list-toolbar .lt-search input', tLoad)!.disabled]).toEqual([['Model'], false]);
 
@@ -75,23 +75,16 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
     lastUnmount(); flushSync();
     expect(pageMeta.ownsCreate).toBe(false);
 
-    // Datasets cards, mosaics, search footer counts, loading skeletons, and empty/error toolbars.
     vi.stubGlobal('IntersectionObserver', undefined);
     const cards = (t: HTMLElement) => qa<HTMLElement>('.cards > .card', t);
-    const api = new MockApi('normal', 0);
-    const list = await api.datasets();
-    const asked = vi.spyOn(api, 'datasetImages');
+    const api = new MockApi('normal', 0), list = await api.datasets(), asked = vi.spyOn(api, 'datasetImages');
     const { target: tDs } = openRoute('/datasets', () => <Datasets />, { api });
     await until(() => cards(tDs).length === list.length && q('.cards .mosaic .dsimg', tDs), 'cards and mosaics');
     expect(asked.mock.calls.every(([, qOpts]) => qOpts.limit === 4 && qOpts.offset === undefined)).toBe(true);
     for (const card of cards(tDs)) {
-      const d = list.find((x) => x.id === card.dataset.id)!;
-      const link = q<HTMLAnchorElement>('a.name', card)!;
-      expect([
-        link.getAttribute('href'), link.getAttribute('title'), q('.tag', card)?.textContent,
-        card.textContent?.includes(`${d.classes.length} ${d.classes.length === 1 ? 'class' : 'classes'}`),
-        card.textContent?.includes(d.path), qa('.mosaic .tile', card).length,
-      ]).toEqual([`#/datasets/${d.id}`, d.name, d.format.toUpperCase(), true, false, 4]);
+      const d = list.find((x) => x.id === card.dataset.id)!, link = q<HTMLAnchorElement>('a.name', card)!;
+      expect([link.getAttribute('href'), link.getAttribute('title'), q('.tag', card)?.textContent, card.textContent?.includes(`${d.classes.length} ${d.classes.length === 1 ? 'class' : 'classes'}`), card.textContent?.includes(d.path), qa('.mosaic .tile', card).length])
+        .toEqual([`#/datasets/${d.id}`, d.name, d.format.toUpperCase(), true, false, 4]);
     }
     expect([q('header .sub', tDs)?.textContent?.includes(`${list.length} datasets`), q('.list-foot', tDs)]).toEqual([true, null]);
 
@@ -120,11 +113,9 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
 
   it('ranks score groups with joint-best/same-as-best marks, sorts Size bytes & missing/NaN last, and shows data_dir import guidance', async () => {
     const groups = (t: HTMLElement) => qa('table.models tr.group th', t);
-    const markOf = (t: HTMLElement, name: string) =>
-      qa('table.models tbody tr', t).find((tr) => q('a.name', tr)?.textContent === name)!.querySelector('.best')?.textContent ?? null;
+    const markOf = (t: HTMLElement, name: string) => qa('table.models tbody tr', t).find((tr) => q('a.name', tr)?.textContent === name)!.querySelector('.best')?.textContent ?? null;
 
-    const api = new MockApi('normal', 0);
-    const bytesOf = new Map((await api.models()).map((m) => [m.name, m.bytes]));
+    const api = new MockApi('normal', 0), bytesOf = new Map((await api.models()).map((m) => [m.name, m.bytes]));
     const { target } = openRoute('/models', () => <Models />, { api });
     await waitTable(target, 'table.models', () => !!groups(target)[0]?.textContent?.includes('split of'), 'the groups');
     expect(groups(target).map((th) => th.firstElementChild?.textContent)).toEqual([
@@ -133,16 +124,12 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
     ]);
     expect(groups(target).map((th) => th.textContent!.includes('not ranked'))).toEqual([false, false, false, true, true]);
     const published = qa('table.models tbody', target).find((b) => q('tr.group', b)?.textContent?.includes('Published weights'))!;
-    expect([q('a.name', published)?.textContent, q('.best', published), markOf(target, 'fasteners-n-best'), markOf(target, 'fasteners-n-f16')]).toEqual([
-      'folo-n-coco', null, 'joint best', 'joint best',
-    ]);
+    expect([q('a.name', published)?.textContent, q('.best', published), markOf(target, 'fasteners-n-best'), markOf(target, 'fasteners-n-f16')]).toEqual(['folo-n-coco', null, 'joint best', 'joint best']);
 
-    const heads = qa('table.models thead th', target);
-    const at = heads.findIndex((th) => th.textContent?.trim() === 'Size');
+    const heads = qa('table.models thead th', target), at = heads.findIndex((th) => th.textContent?.trim() === 'Size');
     expect(at).toBeGreaterThan(0);
     for (const tr of qa<HTMLTableRowElement>('table.models tbody tr[data-row]', target)) {
-      const cell = tr.cells[at]!;
-      const unit = q('.size-unit', cell)?.textContent;
+      const cell = tr.cells[at]!, unit = q('.size-unit', cell)?.textContent;
       expect(['B', 'KiB', 'MiB', 'GiB']).toContain(unit);
       expect(cell.textContent!.trim()).toMatch(new RegExp(`^[0-9,.]+ ${unit}$`));
     }
@@ -157,16 +144,13 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
     await waitTable(tTrain, 'table.models', () => !!groups(tTrain)[0]?.textContent?.includes('split of'), 'train-split groups');
     expect(groups(tTrain).map((th) => th.firstElementChild?.textContent)).toContain('Training split of fasteners-mini');
 
-    // Empty data_dir import guidance + last===best "same as best".
-    const emptyApi = new MockApi('empty', 0);
-    const sys = emptyApi.system.bind(emptyApi);
+    const emptyApi = new MockApi('empty', 0), sys = emptyApi.system.bind(emptyApi);
     emptyApi.system = async () => ({ ...(await sys()), data_dir: 'D:/folo-data' });
     const { target: tEmp } = openRoute('/models', () => <Models />, { api: emptyApi });
     const state = await waitTable(tEmp, 'table.models', (t) => !!q('tr.state', t)?.textContent?.includes('D:/folo-data'), 'empty state');
     expect([q('tr.state', state)!.textContent?.includes('To import a .folo file, copy it into D:/folo-data/models on the server'), q('header', tEmp)?.textContent?.includes('To import a .folo file')]).toEqual([true, false]);
 
-    const sameApi = new MockApi('normal', 0);
-    const [models, runs] = [sameApi.models.bind(sameApi), sameApi.runs.bind(sameApi)];
+    const sameApi = new MockApi('normal', 0), [models, runs] = [sameApi.models.bind(sameApi), sameApi.runs.bind(sameApi)];
     const best = (await models()).find((m) => m.id === 'm_fast_n')!;
     sameApi.models = async () => [...(await models()), { ...best, id: 'm_fast_n-last', name: 'fasteners-n-last' }];
     sameApi.runs = async () => (await runs()).map((r) => (r.id === best.run_id ? { ...r, status: 'completed', best: { epoch: r.epochs, map50_95: best.metrics!.map50_95 } } : r));
@@ -174,32 +158,23 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
     await waitTable(tSame, 'table.models', (t) => !!t.textContent?.includes('fasteners-n-last') && !!t.textContent?.includes('same as best'), 'same as best');
     expect([markOf(tSame, 'fasteners-n-last'), markOf(tSame, 'fasteners-n-best')]).toEqual(['same as best', 'joint best']);
 
-    // Missing/NaN values stay last in both asc and desc on Models and Benchmarks.
-    const nanApi = new MockApi('normal', 0);
-    const runBase = (await nanApi.runs())[0]!;
+    const nanApi = new MockApi('normal', 0), runBase = (await nanApi.runs())[0]!;
     const mk = (id: string, name: string, m95: number | null, m50: number | null, runId: string | null) => ({
       ...best, id, name, run_id: runId, dataset_id: null, source: 'file' as const,
       metrics: m95 === null || m50 === null ? null : { ...best.metrics!, map50_95: m95, map50: m50 },
     });
     nanApi.runs = async () => [{ ...runBase, id: 'run_a', name: 'run-alpha' }, { ...runBase, id: 'run_z', name: 'run-zebra' }];
-    nanApi.models = async () => [
-      mk('m_none', 'alpha-missing', null, null, null), mk('m_nan', 'bravo-nan', Number.NaN, Number.NaN, null),
-      mk('m_zero', 'charlie-zero', 0, 0, 'run_z'), mk('m_high', 'delta-high', 0.9, 0.95, 'run_a'),
-    ];
+    nanApi.models = async () => [mk('m_none', 'alpha-missing', null, null, null), mk('m_nan', 'bravo-nan', Number.NaN, Number.NaN, null), mk('m_zero', 'charlie-zero', 0, 0, 'run_z'), mk('m_high', 'delta-high', 0.9, 0.95, 'run_a')];
     const { target: tNan } = openRoute('/models', () => <Models />, { api: nanApi });
     await waitTable(tNan, 'table.models', (t) => qa('tbody tr[data-row]', t).length === 4, 'four models');
-    const names = () => qa<HTMLAnchorElement>('table.models tbody tr[data-row] a.name', tNan).map((a) => a.textContent!);
-    const clickCol = (label: string) => click(qa('table.models thead th', tNan).find((x) => x.textContent?.trim() === label)!.querySelector('button')!);
     const [desc, asc] = [['delta-high', 'charlie-zero', 'alpha-missing', 'bravo-nan'], ['charlie-zero', 'delta-high', 'alpha-missing', 'bravo-nan']];
-    expect(names()).toEqual(desc);
-    clickCol('mAP50-95'); expect(names()).toEqual(asc);
-    clickCol('mAP50'); expect(names()).toEqual(desc);
-    clickCol('mAP50'); expect(names()).toEqual(asc);
-    clickCol('Source run'); expect(names()).toEqual(desc);
-    clickCol('Source run'); expect(names()).toEqual(asc);
+    expect(rowNames(tNan, 'table.models')).toEqual(desc);
+    for (const [col, want] of [['mAP50-95', asc], ['mAP50', desc], ['mAP50', asc], ['Source run', desc], ['Source run', asc]] as const) {
+      clickCol(tNan, 'table.models', col);
+      expect(rowNames(tNan, 'table.models')).toEqual(want);
+    }
 
-    const bApi = new MockApi('normal', 0);
-    const b0 = (await bApi.benches())[0]!;
+    const bApi = new MockApi('normal', 0), b0 = (await bApi.benches())[0]!;
     bApi.benches = async () => [
       { ...b0, id: 'bn_none', name: 'alpha-no-leader', best: null },
       { ...b0, id: 'bn_nan', name: 'bravo-nan', best: { entry_id: 'e0', name: 'nan', score: Number.NaN, partial: false } },
@@ -208,19 +183,17 @@ describe('Models & Datasets list geometry, cards, score groups, and sort order',
     ];
     const { target: tB } = openRoute('/benchmarks', () => <Benchmarks />, { api: bApi });
     await waitTable(tB, 'table', (t) => qa('tbody tr[data-row]', t).length === 4, 'four benchmarks');
-    const bNames = () => qa<HTMLAnchorElement>('table tbody tr[data-row] a.name', tB).map((a) => a.textContent!);
-    const clickLeader = () => click(qa('table thead th', tB).find((x) => x.textContent?.trim() === 'Leader')!.querySelector('button')!);
-    clickLeader(); expect(bNames()).toEqual(['delta-high', 'charlie-zero', 'alpha-no-leader', 'bravo-nan']);
-    clickLeader(); expect(bNames()).toEqual(['charlie-zero', 'delta-high', 'alpha-no-leader', 'bravo-nan']);
+    for (const want of [['delta-high', 'charlie-zero', 'alpha-no-leader', 'bravo-nan'], ['charlie-zero', 'delta-high', 'alpha-no-leader', 'bravo-nan']]) {
+      clickCol(tB, 'table', 'Leader');
+      expect(rowNames(tB, 'table')).toEqual(want);
+    }
   });
 });
 
 describe('Failed list tables clear aria-busy (playtest R4) and RecentRuns Created width (playtest R13)', () => {
   it.each([
-    ['Runs', () => <Runs />, '/runs', 'table.runs'],
-    ['Models', () => <Models />, '/models', 'table.models'],
-    ['Benchmarks', () => <Benchmarks />, '/benchmarks', 'table.benches'],
-    ['LabelJobs', () => <LabelJobs />, '/datasets/label', 'table.jobs'],
+    ['Runs', () => <Runs />, '/runs', 'table.runs'], ['Models', () => <Models />, '/models', 'table.models'],
+    ['Benchmarks', () => <Benchmarks />, '/benchmarks', 'table.benches'], ['LabelJobs', () => <LabelJobs />, '/datasets/label', 'table.jobs'],
   ] as [string, () => JSX.Element, string, string][])('%s clears aria-busy on initial error and after failed Retry', async (name, renderPage, path, sel) => {
     setViewportWidth(390);
     const { target } = openRoute(path, renderPage, { api: 'error' });

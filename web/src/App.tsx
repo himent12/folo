@@ -30,6 +30,7 @@ type ShortcutsDialogModule = { default: Component<{ open?: boolean }> };
 
 const NONE: Screen = { path: null, comp: null };
 const IDLE_PRELOAD_MS = 1000;
+const INTENT_EVENTS: readonly [string, AddEventListenerOptions?][] = [['pointerover', { passive: true }], ['focusin'], ['touchstart', { passive: true }]];
 
 export interface AppProps {
   /** The screens' chunks (tests pass their own); default: the app's (./routes.ts). */
@@ -45,88 +46,59 @@ export default function App(props: AppProps) {
   const paletteOpen = signal(false), paletteComp = signal<Component<CommandPaletteProps> | null>(null);
   const shortcutsOpen = signal(false), shortcutsComp = signal<Component<{ open?: boolean }> | null>(null);
   let pendingQuery = '', mounted = true;
-  const clearPendingQuery = () => (pendingQuery = '');
-  const takePendingQuery = () => { const q = pendingQuery; pendingQuery = ''; return q; };
+  const clearQuery = () => (pendingQuery = '');
+  const takeQuery = () => { const q = pendingQuery; pendingQuery = ''; return q; };
   onCleanup(() => (mounted = false));
 
   const closeOverlay = (open: Signal<boolean>, sync = false, onClose?: () => void) => {
     if (!open.peek()) return;
-    onClose?.();
-    open.set(false);
-    if (sync) flush();
+    onClose?.(); open.set(false); if (sync) flush();
   };
-  const isStalePaletteOpen = () => {
-    const el = document.querySelector<HTMLDialogElement>('dialog.palette');
-    return paletteOpen.peek() && !!el && !el.open;
-  };
-  const openPalette = () => {
-    closeOverlay(shortcutsOpen, true);
-    if (isStalePaletteOpen()) closeOverlay(paletteOpen, true);
-    paletteOpen.set(true);
-    if (paletteComp.peek()) flush();
-  };
-  const openShortcuts = () => (closeOverlay(paletteOpen, true, clearPendingQuery), shortcutsOpen.set(true));
-  const closeShellOverlays = () => (closeOverlay(shortcutsOpen), closeOverlay(paletteOpen, false, clearPendingQuery));
+  const isStalePalette = () => { const el = document.querySelector<HTMLDialogElement>('dialog.palette'); return paletteOpen.peek() && !!el && !el.open; };
+  const openPalette = () => { closeOverlay(shortcutsOpen, true); if (isStalePalette()) closeOverlay(paletteOpen, true); paletteOpen.set(true); if (paletteComp.peek()) flush(); };
+  const openShortcuts = () => (closeOverlay(paletteOpen, true, clearQuery), shortcutsOpen.set(true));
+  const closeShellOverlays = () => (closeOverlay(shortcutsOpen), closeOverlay(paletteOpen, false, clearQuery));
 
   effect(() => applyTheme(document.documentElement, prefs.activeTheme));
-
-  // Close overlays on path changes and real history entry moves, not same-path `replace: true` URL syncs.
   let prevPath = router.location.path;
-  effect(() => {
-    const path = router.location.path;
-    if (path === prevPath) return;
-    prevPath = path;
-    closeShellOverlays();
-  });
+  effect(() => { const p = router.location.path; if (p !== prevPath) { prevPath = p; closeShellOverlays(); } });
   onCleanup(router.onEntry(closeShellOverlays));
 
-  /** Lazily imports an overlay chunk on first open, guarding against unmount, stacked modals, and eval errors. */
-  function lazyOverlay<P>(opts: {
-    open: Signal<boolean>; comp: Signal<Component<P> | null>; key: string; title: string;
-    blockedSelector: string; load: () => Promise<{ default: Component<P> }>; onClose?: () => void;
-  }) {
+  function lazyOverlay<P>(open: Signal<boolean>, comp: Signal<Component<P> | null>, key: string, title: string, blocked: string, load: () => Promise<{ default: Component<P> }>, onClose?: () => void) {
     let inflight: Promise<void> | null = null;
     effect(() => {
-      if (!opts.open.get()) return void opts.onClose?.();
-      if (opts.comp.peek() || inflight) return;
-      inflight = opts.load().then(
+      if (!open.get()) return void onClose?.();
+      if (comp.peek() || inflight) return;
+      inflight = load().then(
         (m) => {
           inflight = null;
           if (!mounted) return;
-          toast.clear(opts.key);
-          if (opts.open.peek() && document.querySelector(opts.blockedSelector)) (opts.onClose?.(), opts.open.set(false));
-          opts.comp.set(() => m.default);
+          toast.clear(key);
+          if (open.peek() && document.querySelector(blocked)) (onClose?.(), open.set(false));
+          comp.set(() => m.default);
         },
         (e: unknown) => {
           inflight = null;
-          if (!mounted || !opts.open.peek()) return;
-          opts.onClose?.();
-          opts.open.set(false);
-          if (isChunkEvalError(e))
-            toast.show({ tone: 'error', title: opts.title, detail: errorDetail(e), action: { label: 'Reload', run: () => location.reload() }, key: opts.key });
-          else toast.error(e, opts.title, { key: opts.key });
+          if (!mounted || !open.peek()) return;
+          onClose?.(); open.set(false);
+          if (isChunkEvalError(e)) toast.show({ tone: 'error', title, detail: errorDetail(e), action: { label: 'Reload', run: () => location.reload() }, key });
+          else toast.error(e, title, { key });
         },
       );
     });
   }
 
-  lazyOverlay({
-    open: paletteOpen, comp: paletteComp, key: 'palette', title: 'Could not load command palette',
-    blockedSelector: 'dialog[open]:not(.palette):not(.shortcuts)', onClose: clearPendingQuery,
-    load: () => (untrack(() => props.loadPalette) ?? (() => (void retryFailedStyles(), import('$lib/shell/CommandPalette'))))(),
-  });
-  lazyOverlay({
-    open: shortcutsOpen, comp: shortcutsComp, key: 'shortcuts', title: 'Could not load keyboard shortcuts',
-    blockedSelector: 'dialog[open]:not(.shortcuts)',
-    load: () => (untrack(() => props.loadShortcuts) ?? (() => (void retryFailedStyles(), import('$lib/shell/ShortcutsDialog'))))(),
-  });
+  lazyOverlay(paletteOpen, paletteComp, 'palette', 'Could not load command palette', 'dialog[open]:not(.palette):not(.shortcuts)',
+    () => (untrack(() => props.loadPalette) ?? (() => (void retryFailedStyles(), import('$lib/shell/CommandPalette'))))(), clearQuery);
+  lazyOverlay(shortcutsOpen, shortcutsComp, 'shortcuts', 'Could not load keyboard shortcuts', 'dialog[open]:not(.shortcuts)',
+    () => (untrack(() => props.loadShortcuts) ?? (() => (void retryFailedStyles(), import('$lib/shell/ShortcutsDialog'))))());
 
   // Buffer keystrokes typed after Ctrl/Cmd+K while the CommandPalette chunk is still loading.
   effect(() => {
     if (!paletteOpen.get() || paletteComp.get()) return;
     const capture = (e: KeyboardEvent) => {
       if (e.isComposing || ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k')) return;
-      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeOverlay(paletteOpen, false, clearPendingQuery); return; }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeOverlay(paletteOpen, false, clearQuery); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Enter' || e.key === 'Backspace' || e.key.length === 1) {
         e.preventDefault(); e.stopPropagation();
@@ -137,32 +109,24 @@ export default function App(props: AppProps) {
     window.addEventListener('keydown', capture, true);
     return () => window.removeEventListener('keydown', capture, true);
   });
-
   effect(() => { if (paletteOpen.get()) screens.preloadAll(); });
 
   onMount(() => {
     void hub.connect();
     const forget = installEntryMemory(() => screen.peek().path);
     const uninstall = installShortcuts({
-      palette: () => (isStalePaletteOpen() || !paletteOpen.peek() ? openPalette() : closeOverlay(paletteOpen, false, clearPendingQuery)),
+      palette: () => (isStalePalette() || !paletteOpen.peek() ? openPalette() : closeOverlay(paletteOpen, false, clearQuery)),
       shortcuts: openShortcuts,
       gChord: () => screens.preloadAll(),
       escape: () => {
-        if (paletteOpen.peek() && !paletteComp.peek()) return (closeOverlay(paletteOpen, false, clearPendingQuery), true);
+        if (paletteOpen.peek() && !paletteComp.peek()) return (closeOverlay(paletteOpen, false, clearQuery), true);
         if (shortcutsOpen.peek() && !shortcutsComp.peek()) return (shortcutsOpen.set(false), true);
         return false;
       },
     });
     const intent = (e: Event) => screens.preloadHref((e.target as Element | null)?.closest?.('a[href^="#/"]')?.getAttribute('href'));
-    document.addEventListener('pointerover', intent, { passive: true });
-    document.addEventListener('focusin', intent);
-    document.addEventListener('touchstart', intent, { passive: true });
-    return () => {
-      forget(); uninstall();
-      document.removeEventListener('pointerover', intent);
-      document.removeEventListener('focusin', intent);
-      document.removeEventListener('touchstart', intent);
-    };
+    for (const [ev, opt] of INTENT_EVENTS) document.addEventListener(ev, intent, opt);
+    return () => { forget(); uninstall(); for (const [ev] of INTENT_EVENTS) document.removeEventListener(ev, intent); };
   });
 
   const waiting = (to: Route) => to.name !== 'not-found' && screens.screenOf(to.name) === undefined && !screens.failure(to.name);
@@ -186,8 +150,7 @@ export default function App(props: AppProps) {
       if (r.name === 'not-found') return (last = { path: r.path, comp: NotFound });
       const comp = screens.screenOf(r.name);
       if (comp !== undefined) return (last = { path: r.path, comp });
-      if (screens.failure(r.name)) return (last = { path: r.path, comp: failed });
-      return last;
+      return screens.failure(r.name) ? (last = { path: r.path, comp: failed }) : last;
     },
     { equals: (a, b) => a.path === b.path && a.comp === b.comp },
   );
@@ -227,12 +190,12 @@ export default function App(props: AppProps) {
     return () => { cancelled = true; if (rafId) cancelAnimationFrame(rafId); };
   });
 
-  function skipToContent(e: MouseEvent) {
+  const skipToContent = (e: MouseEvent) => {
     e.preventDefault();
     if (!mainEl?.isConnected) return;
     mainEl.focus();
     mainEl.scrollIntoView?.({ block: 'start' });
-  }
+  };
 
   return (
     <>
@@ -247,7 +210,7 @@ export default function App(props: AppProps) {
         </div>
         <TabBar />
       </div>
-      {paletteComp.get() ? <Dynamic component={paletteComp.get()!} bind:open={paletteOpen} onshortcuts={openShortcuts} takeInitialQuery={takePendingQuery} /> : null}
+      {paletteComp.get() ? <Dynamic component={paletteComp.get()!} bind:open={paletteOpen} onshortcuts={openShortcuts} takeInitialQuery={takeQuery} /> : null}
       {shortcutsComp.get() ? <Dynamic component={shortcutsComp.get()!} bind:open={shortcutsOpen} /> : null}
       <GChordIndicator />
       <Toaster />
