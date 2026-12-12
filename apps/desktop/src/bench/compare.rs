@@ -226,7 +226,8 @@ pub struct CompareClassRow {
     pub class: u32,
     pub name: String,
     pub truths: u64,
-    pub values: Vec<Option<f32>>,
+    /// Each measured AP with the number of objects graded for that entry.
+    pub values: Vec<Option<(f32, u64)>>,
 }
 
 /// Builds per-class AP50-95 rows sorted hardest-first (lowest mean AP across measured entries).
@@ -237,14 +238,15 @@ pub fn compare_class_rows(bench: &Bench, results: &[Option<&BenchResult>]) -> Ve
         .enumerate()
         .filter_map(|(idx, name)| {
             let (class, truths) = (idx as u32, bench.class_boxes.get(idx).copied().unwrap_or(0));
-            let values: Vec<Option<f32>> = results
+            let values: Vec<Option<(f32, u64)>> = results
                 .iter()
                 .map(|r| {
                     r.and_then(|res| res.accuracy.per_class.iter().find(|c| c.class == class))
-                        .map(|c| c.map50_95)
+                        .map(|c| (c.map50_95, c.truths))
                 })
                 .collect();
-            let measured: Vec<f32> = values.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+            let measured: Vec<f32> =
+                values.iter().flatten().map(|(ap, _)| *ap).filter(|v| v.is_finite()).collect();
             if truths == 0 && measured.is_empty() {
                 return None;
             }

@@ -342,7 +342,7 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("settings", &["reference", "bottom"]),
     ("bench-design", &["proposal"]),
     ("bench-entry", &["bottom"]),
-    ("bench-compare", &["bottom"]),
+    ("bench-compare", &["bottom", "partial"]),
     ("bench", &["score-key"]),
     ("label-job", &["review", "image-error"]),
     ("world", &["frame-error"]),
@@ -558,7 +558,7 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
     }
     if !s.fail && !app.hold_loading {
         if screen.starts_with("bench") || screen == "benchmarks" {
-            preload_bench(app, &app.route.clone());
+            preload_bench(app, &app.route.clone(), s.has("partial"));
         } else if screen == "labeling" || screen == "label-job" {
             preload_label(app, &app.route.clone());
             if (s.has("review") || s.has("image-error"))
@@ -770,7 +770,7 @@ fn preload_system(app: &mut FoloApp) {
     }
 }
 
-fn preload_bench(app: &mut FoloApp, route: &Route) {
+fn preload_bench(app: &mut FoloApp, route: &Route, partial: bool) {
     preload_system(app);
     let api = app.store.api.clone();
     app.store.models = api
@@ -794,7 +794,9 @@ fn preload_bench(app: &mut FoloApp, route: &Route) {
         _ => return,
     };
     let entries_res = api.bench_entries(&bench);
-    let compare_ids = if compare {
+    let compare_ids = if compare && partial {
+        ["be_3c01", "be_3c02", "be_3c03", "be_3c05"].map(String::from).to_vec()
+    } else if compare {
         entries_res.as_ref().map(|l| crate::bench::default_compare_entries(l, None)).unwrap_or_default()
     } else {
         Vec::new()

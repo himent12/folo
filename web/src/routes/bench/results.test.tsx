@@ -451,7 +451,9 @@ describe('entry section panels, zero-F1 gallery captions, and leaderboard rankin
     ]);
 
     await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f100');
-    expect(qa('.chips .chip').map((x) => /earlier version/.test(x.textContent ?? ''))).toEqual([false, true]);
+    const chips = qa('.chips .chip');
+    expect(chips.map((x) => q('.st', x)?.textContent ?? '')).toEqual(['', 'Earlier version']);
+    expect(chips.map((x) => q('.nm', x)?.textContent)).toEqual(['fasteners-s-v1', 'fasteners-s-v1']);
     expect(qa('.cmp tbody .dd').map((x) => x.textContent)).not.toContain('±0');
   });
 });

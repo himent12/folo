@@ -1,6 +1,7 @@
 // Compare 2–4 finished entries of one benchmark: caveats, side-by-side table, intervals, robustness, calibration, self-labeling, and per-class AP.
 import ArrowLeft from '$icons/arrow-left';
 import ArrowUpRight from '$icons/arrow-up-right';
+import ChevronDown from '$icons/chevron-down';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
 import GitCompare from '$icons/git-compare-arrows';
@@ -218,6 +219,14 @@ export default function BenchCompare() {
     </>
   );
 
+  function jumpToCharts() {
+    const title = document.getElementById('comparison-intervals-title');
+    if (!title) return;
+    title.tabIndex = -1;
+    title.focus({ preventScroll: true });
+    title.scrollIntoView({ block: 'start' });
+  }
+
   return (
     <>
       <p class="sr-only" role="status" aria-live="polite">{liveNote.get()}</p>
@@ -238,6 +247,7 @@ export default function BenchCompare() {
             subPhone={() => <span>Benchmark · {bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}</span>}
             actions={() => (
               <>
+                {canCompare.get() && phone.current ? <Button icon={ChevronDown} style={{ minHeight: '44px' }} aria-label="Jump to charts" onclick={jumpToCharts}>Charts</Button> : null}
                 {canCompare.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export comparison" disabled={!exportReady.get()} items={exportItems} /> : null}
                 {!phone.current ? <Button icon={ArrowLeft} href={href(`/benchmarks/${bench()?.id}`)}>Leaderboard</Button> : null}
               </>
@@ -248,9 +258,15 @@ export default function BenchCompare() {
                 {(e, i) => (
                   <span class="chip" class:pinned={pinned.get() === e().id} style={{ '--c': fill(e().id) }} onpointerenter={() => hovered.set(e().id)} onpointerleave={() => hovered.set(null)} onfocusin={() => hovered.set(e().id)} onfocusout={() => hovered.set(null)}>
                     <button type="button" class="ck" data-entry-id={e().id} aria-label={labelOf(e()) !== e().name ? labelOf(e()) : undefined} aria-pressed={pinned.get() === e().id} aria-keyshortcuts={keyPrefs.singleKeys && shown.get().length >= 2 ? String(i() + 1) : undefined} title={pinned.get() === e().id ? 'Let it fall back' : 'Keep it in front'} onclick={() => togglePin(e().id)}>
-                      {key(e().id)}<span class="nm">{e().name}</span>
+                      {key(e().id)}
+                      <span class="identity">
+                        <span class="nm">{e().name}</span>
+                        {e().score!.partial || (bench() && stale(e(), bench()!.fingerprint)) ? (
+                          <span class="st">{[e().score!.partial && 'Partial', bench() && stale(e(), bench()!.fingerprint) && 'Earlier version'].filter(Boolean).join(' · ')}</span>
+                        ) : null}
+                      </span>
                     </button>{' '}
-                    <span class="v num">{scoreText(e().score!.total)}{e().score!.partial ? <span class="st">{' · partial'}</span> : null}{bench() && stale(e(), bench()!.fingerprint) ? <span class="st">{' · earlier version'}</span> : null}</span>{' '}
+                    <span class="v num">{scoreText(e().score!.total)}</span>{' '}
                     <a class="act" href={href(`/benchmarks/${bench()?.id}/entries/${e().id}`)} aria-label={`Open ${labelOf(e())}`} title="Open its result"><ArrowUpRight size={14} /></a>{' '}
                     <button type="button" class="act rm" aria-label={`Remove ${labelOf(e())}`} title="Remove from the comparison" onclick={() => removeEntry(e().id, i())}><X size={14} /></button>
                   </span>
@@ -293,7 +309,7 @@ export default function BenchCompare() {
                 ) : null}
                 {caveats.get().length ? <Callout tone="neutral" icon={Scale} title="Not like for like" role="note"><ul class="cav"><Index each={caveats.get()}>{(c) => <li>{c().text}</li>}</Index></ul></Callout> : null}{' '}
                 <SideBySide benchId={bench()?.id} shown={shown.get()} rows={rows.get()} old={old.get()} labelOf={labelOf} best={best} makeBaseline={setBaseline} keyMark={key} color={color} onCopyMarkdown={() => void copyComparisonMarkdown()} onDownloadCsv={() => exportComparison('csv')} copiedMd={copiedMd.get()} exportDisabled={!exportReady.get()} />{' '}
-                <Panel title="mAP50-95 with 95% intervals" meta="unchanged images">
+                <Panel id="comparison-intervals" title="mAP50-95 with 95% intervals" meta="unchanged images">
                   {ivDomain.get() ? (
                     <>
                       <ul class="iv" aria-label="mAP50-95 and its 95% interval per entry, on one scale">
@@ -339,12 +355,13 @@ css`
   .chip:hover { border-color: var(--line-strong); }
   .chip.pinned { background: var(--bg-active); box-shadow: var(--select-bar); }
   .ck { display: flex; align-items: center; gap: var(--space-2); min-width: 0; min-height: 32px; padding: 0 var(--space-1); border-radius: var(--radius-sm); text-align: left; }
-  .nm { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+  .identity { min-width: 0; overflow-wrap: anywhere; }
+  .nm { font-weight: var(--weight-medium); }
   .v { padding: 0 var(--space-1); font-weight: var(--weight-medium); white-space: nowrap; }
-  .st { font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
+  .st { display: block; font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .act { position: relative; display: grid; place-items: center; width: 28px; height: 28px; border-radius: var(--radius-sm); color: var(--text-tertiary); }
   @media (hover: hover) { .ck:hover, .act:hover { background: var(--bg-hover); color: var(--text-primary); } }
-  @media (pointer: coarse) { .act { width: 40px; height: 40px; } }
+  @media (pointer: coarse) { .ck { min-height: 44px; } .act { width: 44px; height: 44px; } }
   .key { flex-shrink: 0; display: inline-block; width: 16px; height: 4px; border-radius: 2px; background: var(--c); box-shadow: inset 0 0 0 1px var(--chart-swatch-edge); }
   .key[data-pattern='dash'] { mask-image: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px); border-radius: 0; }
   .key[data-pattern='dot'] { mask-image: repeating-linear-gradient(90deg, #000 0 3px, transparent 3px 5px); border-radius: 0; }

@@ -300,7 +300,11 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
    on the leaderboard. **Compare** stays in reach as you scroll. The values in a comparison dot plot appear
    immediately below the selected row. When entries cover different numbers of boxes, the per-class row
    summarizes the range. Tap it to see each entry’s score and how many boxes it was graded on.
-   Desktop repeats the entry names next to the bars for each condition and class.
+   **Charts** on a phone jumps from the entry list to the confidence intervals.
+   Desktop repeats entry names beside the bars for each condition and class. If entries cover different
+   samples, check the object count beside each per-class AP. Only the graded objects contribute to that
+   entry’s score. A shorter calibration error bar means the reported confidence is closer to the measured
+   accuracy. Try `--scenario bench-compare+partial+bottom` to see a partial entry beside full entries.
    From the command line or CI, `folo bench compare BENCH BASELINE CANDIDATE [--format table|markdown|csv] [--out PATH] [--fail-on-regression [--min-delta POINTS]]`
    (and MCP `compare_bench_entries`) computes head-to-head overall score, per-axis, clean accuracy (with 95% CI
    overlap), calibration, localization, speed, and per-condition deltas across both local stores and `--server`.

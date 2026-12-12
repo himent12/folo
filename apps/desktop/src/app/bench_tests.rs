@@ -53,6 +53,25 @@ fn check_band_unclipped(h: &mut AppHarness, min_y: f32, min_x_any: f32, max_x: f
 }
 
 #[test]
+fn compare_grades_only_objects_from_the_submitted_images() {
+    let api = mock();
+    let bench = api.benches().unwrap().into_iter().find(|b| b.id == B_CMP).unwrap();
+    let full = api.bench_result(B_CMP, "be_3c01").unwrap();
+    let part = api.bench_result(B_CMP, "be_3c05").unwrap();
+    assert!(part.entry.images < bench.images);
+    let rows = compare_class_rows(&bench, &[Some(&full), Some(&part), None]);
+    assert_eq!(rows.len(), bench.classes.len());
+    for row in rows {
+        let (_, graded) = row.values[1].unwrap();
+        let result = part.accuracy.per_class.iter().find(|c| c.class == row.class).unwrap();
+        assert_eq!(row.values[0].unwrap().1, row.truths);
+        assert_eq!(graded, result.truths);
+        assert!(graded > 0 && graded < row.truths);
+        assert!(row.values[2].is_none());
+    }
+}
+
+#[test]
 fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
     let api = mock();
     let benches = api.benches().unwrap();

@@ -25,6 +25,17 @@ use crate::store::Load;
 use crate::theme::{Theme, alpha, radius, theme, ty};
 use crate::ui::*;
 
+// Prefix the whole set on collisions so that repeated names remain
+// distinct even when truncated. Slots follow entries across baseline changes.
+fn distinguish_names(shown: &mut [BenchEntry], slots: &crate::charts::ComparisonSlots) {
+    if shown.iter().enumerate().any(|(i, e)| shown[..i].iter().any(|other| e.name == other.name)) {
+        for e in shown {
+            let mark = char::from(b'A' + slots.slot(&e.id) as u8);
+            e.name = format!("{mark} · {}", e.name);
+        }
+    }
+}
+
 fn slot_color(t: &Theme, slot: usize) -> Hsla {
     t.chart_series[COMPARE_SLOTS[slot % COMPARE_SLOTS.len()]]
 }
@@ -66,7 +77,8 @@ impl FoloApp {
             );
         };
 
-        let shown = self.resolved_compare_entries(id, &all_entries);
+        let mut shown = self.resolved_compare_entries(id, &all_entries);
+        distinguish_names(&mut shown, &self.bench.styles[id]);
         let stale: Vec<bool> = shown.iter().map(|e| e.fingerprint != b.fingerprint).collect();
         let candidates: Vec<BenchEntry> = all_entries
             .iter()
@@ -566,12 +578,15 @@ impl FoloApp {
             panel_sub(&t, "Robustness by condition", "accuracy kept").child(body)
         });
 
+        let max_ece =
+            results.iter().flatten().filter_map(|r| r.calibration.as_ref()).map(|c| c.ece).fold(0., f32::max);
+        let ece_limit = [0.1, 0.25, 0.5].into_iter().find(|limit| *limit >= max_ece).unwrap_or(1.);
         let cal_body = vpad(8., 16., 10.).children(shown.iter().enumerate().map(|(slot, e)| {
             let (color, cal) =
                 (self.entry_color(&t, b, e), results[slot].and_then(|r| r.calibration.as_ref()));
             let right = match (results[slot], cal) {
                 (None, _) => "–".into(),
-                (Some(_), Some(c)) => format!("ECE {} · {} dets", f3(c.ece), int(c.detections)),
+                (Some(_), Some(c)) => format!("ECE {} · {} boxes", f3(c.ece), int(c.detections)),
                 (Some(_), None) => calibration_none(e),
             };
             hstack(8.)
@@ -579,7 +594,7 @@ impl FoloApp {
                 .child(sm(t.text_primary, e.name.clone()).w(px(136.)).flex_none().ellipsis())
                 .child(div().flex_1().min_w(px(60.)).child(progress(
                     &t,
-                    cal.map_or(0., |c| (1. - c.ece).clamp(0., 1.)),
+                    cal.map_or(0., |c| (c.ece / ece_limit).clamp(0., 1.)),
                     if cal.is_some() { color } else { t.line_subtle },
                     5.,
                 )))
@@ -594,21 +609,38 @@ impl FoloApp {
                     let thr = if !e.scored {
                         "no confidences".into()
                     } else {
-                        sl.threshold.map_or_else(|| "no t*".into(), |c| format!("t* {}", fmt_conf(c)))
+                        sl.threshold.map_or_else(
+                            || "90% precision not reached".into(),
+                            |c| format!("cutoff {}", fmt_conf(c)),
+                        )
                     };
-                    row.child(badge(&t, sl.readiness.label(), readiness_tone(sl.readiness)))
-                        .child(sm_tnum(t.text_secondary, format!("{} recall · {thr}", pct(sl.recall))))
+                    row.child(badge(&t, sl.readiness.label(), readiness_tone(sl.readiness))).child(
+                        sm_tnum(t.text_secondary, format!("{} recall · {thr}", pct(sl.recall)))
+                            .max_w(px(212.))
+                            .whitespace_normal(),
+                    )
                 }
                 None => row.child(sm(t.text_tertiary, "–")),
             }
         }));
         let pair = wrap_gap(16.)
-            .child(panel_card_sub(&t, 400., "Calibration", "lower ECE is better").child(cal_body))
+            .child(
+                panel_card_sub(
+                    &t,
+                    400.,
+                    "Calibration error",
+                    format!("ECE 0–{ece_limit:.2} · lower is better"),
+                )
+                .child(cal_body),
+            )
             .child(
                 panel_card_sub(&t, 400., "Self-labeling", "objects labeled at 90% precision").child(sl_body),
             );
 
         let cls_rows = compare_class_rows(b, &results);
+        let coverage =
+            cls_rows.iter().any(|row| row.values.iter().flatten().any(|(_, graded)| *graded != row.truths))
+                || shown.iter().any(|e| e.images != b.images);
         let (total_cls, show_all) = (cls_rows.len(), u.app.bench.compare_all_classes);
         let visible_cls = if show_all { total_cls } else { total_cls.min(COMPARE_CLS_SHOWN) };
         let cls_meta = if total_cls > COMPARE_CLS_SHOWN && !show_all {
@@ -616,25 +648,35 @@ impl FoloApp {
         } else {
             format!("{total_cls} classes, hardest first")
         };
-        let mut cls_body =
-            vpad(10., 16., 10.).children(cls_rows.iter().take(visible_cls).map(|row| {
-                bar_group_row(
-                    hstack(6.).w(px(152.)).flex_none().child(class_swatch(&t, row.class, 9.)).child(
-                        sm(t.text_secondary, format!("{} · {}", row.name, int(row.truths))).ellipsis(),
-                    ),
-                    row.values.iter().enumerate().map(|(slot, val)| {
-                        hstack(8.)
-                            .h(px(16.))
-                            .child(bar_name(format!("bench-class-{}-{slot}", row.class), slot))
-                            .child(bar_track(&t, *val, self.entry_color(&t, b, &shown[slot])))
-                            .child(tnum_right(
-                                46.,
-                                if val.is_some() { t.text_primary } else { t.text_tertiary },
-                                val.map_or_else(|| "–".into(), f3),
-                            ))
-                    }),
-                )
-            }));
+        let mut cls_body = vpad(10., 16., 10.).children(cls_rows.iter().take(visible_cls).map(|row| {
+            bar_group_row(
+                hstack(6.).w(px(152.)).flex_none().child(class_swatch(&t, row.class, 9.)).child(
+                    sm(t.text_secondary, format!("{} · {} boxes", row.name, int(row.truths))).ellipsis(),
+                ),
+                row.values.iter().enumerate().map(|(slot, result)| {
+                    let ap = result.map(|(ap, _)| ap);
+                    hstack(8.)
+                        .h(px(16.))
+                        .child(bar_name(format!("bench-class-{}-{slot}", row.class), slot))
+                        .child(bar_track(&t, ap, self.entry_color(&t, b, &shown[slot])))
+                        .child(tnum_right(
+                            46.,
+                            if ap.is_some() { t.text_primary } else { t.text_tertiary },
+                            ap.map_or_else(|| "–".into(), f3),
+                        ))
+                        .when(coverage, |d| {
+                            let graded = match result {
+                                Some((_, n)) if !stale[slot] && *n < row.truths => {
+                                    format!("{} of {} graded", int(*n), int(row.truths))
+                                }
+                                Some((_, n)) => format!("{} graded", int(*n)),
+                                None => "–".into(),
+                            };
+                            d.child(tnum_right(144., t.text_secondary, graded))
+                        })
+                }),
+            )
+        }));
         if total_cls > COMPARE_CLS_SHOWN {
             let label = if show_all {
                 format!("Show {COMPARE_CLS_SHOWN} hardest")
@@ -659,4 +701,22 @@ impl FoloApp {
             .children(cls_panel)
             .into_any_element()
     }
+}
+
+#[test]
+fn duplicate_benchmark_names_remain_distinct_when_rebased() {
+    use crate::api::{Backend, mock::MockBackend};
+    let mut entries = MockBackend::new(4200, true).bench_entries("bn_3c90").unwrap();
+    entries.truncate(2);
+    let mut slots = crate::charts::ComparisonSlots::default();
+    slots.sync(&[entries[0].id.clone(), entries[1].id.clone()]);
+    entries[0].name = "Detector".into();
+    entries[1].name = "Detector".into();
+    let mut original = entries.clone();
+    distinguish_names(&mut original, &slots);
+    entries.reverse();
+    distinguish_names(&mut entries, &slots);
+    assert_ne!(original[0].name, original[1].name);
+    assert_eq!(original[0].name, entries[1].name);
+    assert_eq!(original[1].name, entries[0].name);
 }
