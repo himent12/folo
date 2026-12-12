@@ -36,7 +36,11 @@ export const handleAt = (b: Box, h: Handle): [number, number] => [
 export type Grip = { kind: 'resize'; index: number; handle: Handle } | { kind: 'move'; index: number } | { kind: 'draw' };
 export function grab(boxes: readonly Box[], selected: number | null, x: number, y: number, reach: number): Grip {
   const sel = selected === null ? undefined : boxes[selected];
-  if (sel && selected !== null) {
+  // Keep the middle half draggable at any zoom. Only shrink the inward
+  // reach of the handles, preserving the full target on the outside.
+  const interior = sel && Math.abs(x - (sel.x1 + sel.x2) / 2) < (sel.x2 - sel.x1) / 4
+    && Math.abs(y - (sel.y1 + sel.y2) / 2) < (sel.y2 - sel.y1) / 4;
+  if (sel && selected !== null && !interior) {
     let best: { handle: Handle; d: number } | null = null;
     for (const handle of HANDLES) {
       const [hx, hy] = handleAt(sel, handle), d = Math.max(Math.abs(hx - x), Math.abs(hy - y));
@@ -79,7 +83,6 @@ export function settle(boxes: readonly Box[], d: Drag, shown: Box, click = false
   return { boxes: boxes.map((b, k) => (k === i ? shown : b)), selected: i };
 }
 
-export const keyStep = (scale: number): number => (scale > 0 ? Math.max(1, Math.round(1 / scale)) : 1);
 export function newBox(width: number, height: number, cls: number): Box {
   const short = Math.max(0, Math.min(width, height)), side = Math.min(short, Math.max(MIN_SIDE, Math.round(short / 4)));
   const x1 = Math.max(0, Math.round((width - side) / 2)), y1 = Math.max(0, Math.round((height - side) / 2));
@@ -179,12 +182,12 @@ export interface EditCanvasProps {
   selected?: number | null; hovered: number | null; cls: number; disabled: boolean;
   /** Touch can scroll and tap to select until the user explicitly enables drawing. */
   touchEdit?: boolean;
-  onchange: (boxes: Box[]) => void; scale?: number;
+  onchange: (boxes: Box[]) => void;
 }
 
 export default function EditCanvas(props: EditCanvasProps) {
   const selected = bindable(props, 'selected');
-  const scale = bindable(props, 'scale', 0);
+  const precisePointer = signal(false);
   const cw = signal(0), ch = signal(0);
   let el: HTMLDivElement | undefined;
   const drag = signal<Drag | null>(null), shown = signal<Box | null>(null);
@@ -211,7 +214,6 @@ export default function EditCanvas(props: EditCanvasProps) {
   onCleanup(() => window.removeEventListener('keydown', onKeyDown, { capture: true }));
 
   const place = computed(() => (cw.get() > 0 && ch.get() > 0 && props.img.width > 0 && props.img.height > 0 ? fit(props.img.width, props.img.height, cw.get(), ch.get()) : null));
-  effect(() => { scale.set(place.get()?.s ?? 0); });
   const view = computed(() => {
     const d = drag.get(), s = shown.get();
     if (!d || !s) return props.boxes;
@@ -221,7 +223,7 @@ export default function EditCanvas(props: EditCanvasProps) {
   const active = computed(() => (drag.get()?.grip.kind === 'draw' && shown.get() ? props.boxes.length : (selected.get() ?? null)));
   const handles = computed(() => {
     const a = active.get(), b = a === null ? undefined : view.get()[a], p = place.get();
-    return !b || !p || props.disabled || props.touchEdit === false ? [] : HANDLES.map((h) => toScreen(p, ...handleAt(b, h)));
+    return !b || !p || props.disabled || (props.touchEdit === false && !precisePointer.get()) ? [] : HANDLES.map((h) => toScreen(p, ...handleAt(b, h)));
   });
 
   function point(e: PointerEvent): [number, number] | null {
@@ -239,6 +241,7 @@ export default function EditCanvas(props: EditCanvasProps) {
     activePointerId = e.pointerId;
     // In browse mode let the browser take the gesture for scrolling or pinching.
     // Commit only a stationary tap on pointerup, never a drag or a canceled swipe.
+    precisePointer.set(e.pointerType === 'mouse' || e.pointerType === 'pen');
     selecting = e.pointerType === 'touch' && props.touchEdit === false;
     if (selecting) return;
     e.preventDefault();
@@ -252,6 +255,9 @@ export default function EditCanvas(props: EditCanvasProps) {
     drag.set(d); shown.set(dragTo(d, x, y, props.img.width, props.img.height));
   }
   function onpointermove(e: PointerEvent) {
+    if (activePointerId === null && props.touchEdit === false) {
+      precisePointer.set(e.pointerType === 'mouse' || e.pointerType === 'pen');
+    }
     if (activePointerId !== e.pointerId) return;
     dragged ||= !isClick(press, [e.clientX, e.clientY]);
     const d = drag.peek();

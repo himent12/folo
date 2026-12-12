@@ -298,7 +298,17 @@ pub fn hit_resize_handle(
         return None;
     }
     let (r2, px_, py_) = (radius_px * radius_px, f32::from(pos.x), f32::from(pos.y));
-    handle_points(bbox, rect, dims)
+    let handles = handle_points(bbox, rect, dims);
+    // A small box still needs a draggable centre. Keep the full resize
+    // radius outside the bounds, even on an image fitted to a small pane.
+    let (_, nw) = handles[0];
+    let (_, se) = handles[2];
+    let centre_x = (nw.x + se.x) * 0.5;
+    let centre_y = (nw.y + se.y) * 0.5;
+    if (pos.x - centre_x).abs() < (se.x - nw.x) * 0.25 && (pos.y - centre_y).abs() < (se.y - nw.y) * 0.25 {
+        return None;
+    }
+    handles
         .into_iter()
         .enumerate()
         .filter_map(|(i, (handle, pt))| {
@@ -785,6 +795,11 @@ mod tests {
         );
 
         let rect = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.)));
+        let small = bb(0, 50., 50., 62., 62.);
+        let at = |x, y| hit_resize_handle(small, rect, (640., 480.), point(px(x), px(y)), 8.);
+        assert_eq!(at(56., 56.), None);
+        assert_eq!(at(54., 58.), None);
+        assert_eq!(at(63., 56.), Some(ResizeHandle::E));
         let hb = bb(0, 100.0, 100.0, 300.0, 200.0);
         for (p, want) in [
             ((101., 99.), Some(ResizeHandle::Nw)),

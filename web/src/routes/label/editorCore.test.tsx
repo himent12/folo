@@ -80,6 +80,11 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     expect(sel.peek()).toBe(1);
     expect(onchange).not.toHaveBeenCalled();
     expect(canvas.querySelector('.grip')).toBeNull();
+    ptr(canvas, 'pointermove', [300, 200], { pointerType: 'mouse' });
+    expect(canvas.querySelectorAll('.grip')).toHaveLength(8);
+    ptr(canvas, 'pointerdown', [300, 200], touch);
+    ptr(canvas, 'pointerup', [300, 200], touch);
+    expect(canvas.querySelector('.grip')).toBeNull();
     env.resetSubcase();
     const edit = mountCanvas(null, undefined, true);
     ptr(edit.canvas, 'pointerdown', [20, 20], touch);
@@ -274,7 +279,10 @@ describe('Editor keys, focus, scroll, hover, and undo/redo', () => {
     env.resetSubcase();
     await openEditor(env, '1');
     const sent = vi.spyOn(hub.api, 'updateLabelImage');
+    q<HTMLButtonElement>('[data-add-box]', editor()!).focus();
     addBox();
+    expect(document.activeElement).toBe(q('.canvas-box', editor()!));
+    expect(editor()!.textContent).toContain('1 box · unsaved draft');
     const { width, height } = await firstImage();
     const side = Math.round(Math.min(width, height) / 4);
     expect(selectedSize()).toBe(`bolt ${side}×${side} pixels`);
