@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use folo_nn::Result;
-use folo_nn::io::{FloatDType, LoadOptions, LoadReport, Metadata, ModelFile, Purpose, export_module};
+use folo_nn::io::{FloatDType, LoadReport, Metadata, ModelFile, export_module};
 
 use super::{FoloV2Config, FoloV2Model};
-use crate::model::io::{build_metadata, copy_o2o_transfer, impl_model_io};
+use crate::model::io::{build_metadata, impl_model_io, transfer_from_with_ema_impl};
 use crate::model::quant;
 
 impl_model_io!(
@@ -44,13 +44,23 @@ impl FoloV2Model {
     /// Transfer learning: partial loading for training (copies loaded `head.cls.*` weights into `head.o2o.*.cls`
     /// when initialising a dual-head `o2o` model from an `o2m` checkpoint).
     pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport> {
-        let mut report = self.load(file, LoadOptions::partial(Purpose::Training))?;
-        if self.has_o2o() && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
-            copy_o2o_transfer(self.state(), &mut report, |name| {
+        self.transfer_from_with_ema(file, false)
+    }
+
+    pub(crate) fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
+        transfer_from_with_ema_impl(
+            self.fused.then_some(
+                "this model is fused (WS-QARep + Conv+BN folded) and can only be loaded for inference; build an unfused model to train",
+            ),
+            self.has_o2o(),
+            file,
+            load_ema,
+            |opts| self.load(file, opts),
+            || self.state(),
+            |name| {
                 let (level, suffix) = name.strip_prefix("head.cls.")?.split_once('.')?;
                 Some(format!("head.o2o.{level}.cls.{suffix}"))
-            })?;
-        }
-        Ok(report)
+            },
+        )
     }
 }

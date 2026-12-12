@@ -7,14 +7,7 @@ use folo_nn::{BatchNorm2d, DecayKind, Module, RunningStats, WsdTail};
 use folo_test_support::TestDir;
 
 use super::super::*;
-use super::{assert_bit_exact_resume, small_cfg, synthetic_data};
-
-fn detector_bytes(det: &crate::model::Detector) -> Vec<(String, Vec<u8>)> {
-    det.named_tensors()
-        .into_iter()
-        .map(|nt| (nt.name, nt.tensor.to_cpu_storage().unwrap().as_bytes().to_vec()))
-        .collect()
-}
+use super::{assert_bit_exact_resume, small_cfg, snap_bytes, synthetic_data};
 
 fn detector_param_bytes(det: &crate::model::Detector) -> Vec<(String, Vec<u8>)> {
     det.named_parameters()
@@ -23,108 +16,101 @@ fn detector_param_bytes(det: &crate::model::Detector) -> Vec<(String, Vec<u8>)> 
         .collect()
 }
 
+fn tiny_v2_cfg() -> TrainConfig {
+    let mut cfg = TrainConfig::for_arch("folo2-n");
+    (cfg.epochs, cfg.batch, cfg.nbs, cfg.imgsz, cfg.device, cfg.workers, cfg.warmup_epochs) =
+        (1, 2, 2, 64, "cpu".into(), 0, 0.0);
+    cfg.augment = folo_data::AugmentConfig::none();
+    cfg
+}
+
 #[test]
 fn wsd_onecycle_and_cosine_restarts_build_and_resume_bit_exact() {
     let data = synthetic_data(6, &["circle", "square"], 23, 0.34);
-
-    // 1. WSD (Warmup-Stable-Decay) with custom decay fraction and sqrt tail.
-    let wsd_cfg = TrainConfig {
-        epochs: 2,
-        lr_schedule: LrScheduleKind::Wsd,
-        wsd_decay_fraction: 0.25,
-        wsd_tail: WsdTailKind::Sqrt,
-        warmup_epochs: 0.5,
-        ..small_cfg(OptimizerChoice::Musgd)
-    };
-    let res_wsd = assert_bit_exact_resume(wsd_cfg, data.clone(), "train-wsd-resume", |mid| {
-        let c = mid.schedule().contract();
-        assert_eq!(c.kind, DecayKind::Wsd);
-        assert_eq!(c.decay_fraction, Some(0.25));
-        assert_eq!(c.wsd_tail, Some(WsdTail::Sqrt));
-    });
-    assert_eq!(res_wsd.schedule().contract().kind, DecayKind::Wsd);
-    assert_eq!(res_wsd.schedule().contract().wsd_tail, Some(WsdTail::Sqrt));
-
-    // 2. OneCycle (warmup_iters must be 0 even with warmup_epochs > 0).
-    let oc_cfg = TrainConfig {
-        epochs: 2,
-        lr_schedule: LrScheduleKind::OneCycle,
-        warmup_epochs: 3.0,
-        ..small_cfg(OptimizerChoice::Sgd)
-    };
-    let res_oc = assert_bit_exact_resume(oc_cfg, data.clone(), "train-onecycle-resume", |mid| {
-        let c = mid.schedule().contract();
-        assert_eq!(c.kind, DecayKind::OneCycle);
-        assert_eq!(c.warmup_iters, 0);
-        assert_eq!(c.one_cycle_pct_start, Some(folo_nn::DEFAULT_ONE_CYCLE_PCT_START));
-        assert_eq!(c.one_cycle_div_factor, Some(folo_nn::DEFAULT_ONE_CYCLE_DIV_FACTOR));
-    });
-    assert_eq!(res_oc.schedule().contract().kind, DecayKind::OneCycle);
-
-    // 3. CosineRestarts (SGDR) with explicit restarts_cycles.
-    let sgdr_cfg = TrainConfig {
-        epochs: 2,
-        lr_schedule: LrScheduleKind::CosineRestarts,
-        restarts_cycles: 2,
-        warmup_epochs: 0.0,
-        ..small_cfg(OptimizerChoice::Adamw)
-    };
-    let res_sgdr = assert_bit_exact_resume(sgdr_cfg, data, "train-sgdr-resume", |mid| {
-        let c = mid.schedule().contract();
-        assert_eq!(c.kind, DecayKind::CosineRestarts);
-        assert_eq!(c.restart_mult, Some(1));
-        assert!(c.restart_period.unwrap() >= 1);
-    });
-    assert_eq!(res_sgdr.schedule().contract().kind, DecayKind::CosineRestarts);
+    type SchedCheck = fn(&folo_nn::SchedContract);
+    let cases: [(&str, TrainConfig, SchedCheck); 3] = [
+        (
+            "train-wsd-resume",
+            TrainConfig {
+                epochs: 2,
+                lr_schedule: LrScheduleKind::Wsd,
+                wsd_decay_fraction: 0.25,
+                wsd_tail: WsdTailKind::Sqrt,
+                warmup_epochs: 0.5,
+                ..small_cfg(OptimizerChoice::Musgd)
+            },
+            |c| {
+                assert_eq!(
+                    (c.kind, c.decay_fraction, c.wsd_tail),
+                    (DecayKind::Wsd, Some(0.25), Some(WsdTail::Sqrt))
+                )
+            },
+        ),
+        (
+            "train-onecycle-resume",
+            TrainConfig {
+                epochs: 2,
+                lr_schedule: LrScheduleKind::OneCycle,
+                warmup_epochs: 3.0,
+                ..small_cfg(OptimizerChoice::Sgd)
+            },
+            |c| {
+                assert_eq!(
+                    (c.kind, c.warmup_iters, c.one_cycle_pct_start, c.one_cycle_div_factor),
+                    (
+                        DecayKind::OneCycle,
+                        0,
+                        Some(folo_nn::DEFAULT_ONE_CYCLE_PCT_START),
+                        Some(folo_nn::DEFAULT_ONE_CYCLE_DIV_FACTOR),
+                    )
+                );
+            },
+        ),
+        (
+            "train-sgdr-resume",
+            TrainConfig {
+                epochs: 2,
+                lr_schedule: LrScheduleKind::CosineRestarts,
+                restarts_cycles: 2,
+                warmup_epochs: 0.0,
+                ..small_cfg(OptimizerChoice::Adamw)
+            },
+            |c| {
+                assert!(
+                    c.kind == DecayKind::CosineRestarts
+                        && c.restart_mult == Some(1)
+                        && c.restart_period.unwrap() >= 1
+                )
+            },
+        ),
+    ];
+    for (tag, cfg, check) in cases {
+        let res = assert_bit_exact_resume(cfg, data.clone(), tag, |mid| check(mid.schedule().contract()));
+        check(res.schedule().contract());
+    }
 }
 
 #[test]
 fn v2_arch_overrides_and_iou_loss_gain_build_and_train() {
     let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    (cfg.epochs, cfg.batch, cfg.nbs, cfg.imgsz, cfg.device, cfg.workers, cfg.warmup_epochs) =
-        (1, 2, 2, 64, "cpu".into(), 0, 0.0);
-    cfg.augment = folo_data::AugmentConfig::none();
-    cfg.v2_plus = Some(true);
-    cfg.v2_iou_head = Some(true);
-    cfg.v2_spd_stem = Some(false);
-    cfg.v2_fullpad = Some(false);
-    cfg.iou_loss_gain = 1.5;
-
+    let mut cfg = tiny_v2_cfg();
+    (cfg.v2_plus, cfg.v2_iou_head, cfg.v2_spd_stem, cfg.v2_fullpad, cfg.iou_loss_gain) =
+        (Some(true), Some(true), Some(false), Some(false), 1.5);
     let mut t = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
     let v2c = t.model_v2().expect("folo2").config();
     assert!(v2c.plus && v2c.iou_head && !v2c.spd_stem && !v2c.fullpad);
-    let ema_c = t.ema_model_v2().expect("ema folo2").config();
-    assert_eq!(ema_c, v2c);
-
-    let iou_before: Vec<(String, Vec<u8>)> = t
-        .detector()
-        .named_parameters()
-        .into_iter()
-        .filter(|(n, _)| n.contains("iou_out"))
-        .map(|(n, p)| (n, p.to_cpu_storage().unwrap().as_bytes().to_vec()))
-        .collect();
-    assert!(!iou_before.is_empty(), "v2_iou_head=Some(true) must create iou_out params");
-
+    assert_eq!(t.ema_model_v2().expect("ema folo2").config(), v2c);
+    assert!(t.detector().named_parameters().iter().any(|(n, _)| n.contains("iou_out")));
     let summary = t.run().unwrap();
-    assert_eq!(summary.epochs_completed, 1);
-    assert!(summary.epochs[0].train_loss.total.is_finite());
+    assert!(summary.epochs_completed == 1 && summary.epochs[0].train_loss.total.is_finite());
 
-    // Transfer from a base v2 checkpoint (iou_head = false) while enabling v2_iou_head = Some(true).
     let dir = TestDir::new("v2-override-transfer");
     let base_ckpt = dir.join("base.folo");
-    let mut base_cfg = TrainConfig::for_arch("folo2-n");
-    (base_cfg.epochs, base_cfg.batch, base_cfg.nbs, base_cfg.imgsz, base_cfg.device, base_cfg.workers) =
-        (1, 2, 2, 64, "cpu".into(), 0);
-    base_cfg.augment = folo_data::AugmentConfig::none();
-    let base_t = Trainer::new(base_cfg, data.clone(), TrainOptions::default()).unwrap();
+    let base_t = Trainer::new(tiny_v2_cfg(), data.clone(), TrainOptions::default()).unwrap();
     assert!(!base_t.model_v2().unwrap().config().iou_head);
     base_t.save_checkpoint(&base_ckpt).unwrap();
 
-    let mut xfer_cfg = TrainConfig::for_arch("folo2-n");
-    (xfer_cfg.epochs, xfer_cfg.batch, xfer_cfg.nbs, xfer_cfg.imgsz, xfer_cfg.device, xfer_cfg.workers) =
-        (1, 2, 2, 64, "cpu".into(), 0);
-    xfer_cfg.augment = folo_data::AugmentConfig::none();
+    let mut xfer_cfg = tiny_v2_cfg();
     xfer_cfg.v2_iou_head = Some(true);
     let xfer_t =
         Trainer::new(xfer_cfg, data, TrainOptions { weights: Some(base_ckpt), ..TrainOptions::default() })
@@ -235,7 +221,7 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
         });
 
         // Non-finite guard: corrupt a conv weight with NaN and verify snapshot rollback preserves finite BN stats.
-        let before_nan = detector_bytes(&det);
+        let before_nan = snap_bytes(&det, "");
         let first_conv_weight = det
             .named_parameters()
             .into_iter()
@@ -247,11 +233,10 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
             folo_nn::init::constant_(&first_conv_weight, f32::NAN).unwrap();
         }
         let nan_rep = recalibrate_bn_stats(&det, data.train.clone(), 64, 2, 0, 123, 1).unwrap();
-        assert!(nan_rep.restored_on_nonfinite);
-        assert!(!det.is_training());
-        assert!(RunningStats::all_finite(&det).unwrap());
-        // All BN buffer tensors must match their exact pre-NaN bytes.
-        let after_nan: std::collections::HashMap<_, _> = detector_bytes(&det).into_iter().collect();
+        assert!(
+            nan_rep.restored_on_nonfinite && !det.is_training() && RunningStats::all_finite(&det).unwrap()
+        );
+        let after_nan: std::collections::HashMap<_, _> = snap_bytes(&det, "").into_iter().collect();
         for (name, bytes) in before_nan {
             if name.ends_with(".running_mean") || name.ends_with(".running_var") {
                 assert_eq!(after_nan[&name], bytes, "BN buffer {name} was not restored");

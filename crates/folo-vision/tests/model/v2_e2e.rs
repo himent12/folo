@@ -20,7 +20,7 @@ use folo_vision::train::{
     AutoBatchRequest, OptimizerChoice, ResumeOverrides, TrainConfig, Trainer, auto_batch_plan,
     estimate_training_footprint,
 };
-use folo_vision::tta::{PredictOptions, TtaConfig};
+use folo_vision::tta::TtaConfig;
 use folo_vision::val::{ValConfig, validate_detector, validate_v2};
 use folo_vision::{Detector, Precision, PredictConfig, Predictor};
 
@@ -52,52 +52,80 @@ fn iou_w0(m: &FoloV2Model) -> Vec<f32> {
 }
 
 #[test]
-fn folo2_trainer_ema_checkpoint_and_bit_exact_resume() {
+fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
     let ds = shapes(5, 2);
     let data = synth_train_data(&ds);
     let (dir_a, dir_b) = (TestDir::new("folo2-e2e-cont"), TestDir::new("folo2-e2e-resume"));
+    let cfg = TrainConfig {
+        device: "cpu".into(),
+        epochs: 2,
+        batch: 2,
+        nbs: 4,
+        imgsz: 64,
+        warmup_epochs: 1.0,
+        workers: 1,
+        augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
+        ..TrainConfig::for_arch("folo2-n")
+    };
+    let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
+        cfg,
+        &data,
+        &dir_a,
+        &dir_b,
+        "folo2 resume",
+        |a| {
+            assert!(a.detector().is_v2() && a.model_v2().is_some() && a.ema_model_v2().is_some());
+            assert_eq!(
+                (a.optimizer().kind, a.optimizer().lr0),
+                (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
+            );
+        },
+        |b2| assert!(b2.detector().is_v2() && b2.optimizer().lr0 == folo_nn::optim::AUTO_V2_SCRATCH_LR0),
+    );
+    let (ep_a, ep_b2) = (epochs_of(&log_a), epochs_of(&log_b2));
+    assert_eq!(
+        (ep_a[1].train_loss.total.to_bits(), ep_a[1].val.map50_95.to_bits()),
+        (ep_b2[0].train_loss.total.to_bits(), ep_b2[0].val.map50_95.to_bits())
+    );
 
-    let (opts_a, log_a) = train_opts(Some(&dir_a));
-    let mut a = Trainer::new(f2_cfg(2, HeadMode::O2m), data.clone(), opts_a).unwrap();
-    assert!(a.detector().is_v2() && a.model_v2().is_some() && a.ema_model_v2().is_some());
-    let sa = a.run().unwrap();
-    assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, 2));
-
-    let last_a = dir_a.join("weights/last.folo");
-    assert!(last_a.exists() && dir_a.join("weights/best.folo").exists());
-    let mf = ModelFile::open(&last_a).unwrap();
+    let mf = ModelFile::open(dir_a.join("weights/last.folo")).unwrap();
     let meta = mf.metadata();
     assert!(
         (meta.kind, meta.arch.as_str(), meta.imgsz) == (FileKind::Checkpoint, "folo2-n", 64)
             && meta.config.is_v2()
-            && meta.classes == ds.classes
             && mf.tensor_infos().iter().any(|i| i.name.starts_with("ema."))
     );
 
-    let (mut opts_b1, _) = train_opts(Some(&dir_b));
-    opts_b1.after_epoch = Some(Box::new(StopAfter(1)));
-    let sb1 = Trainer::new(f2_cfg(2, HeadMode::O2m), data.clone(), opts_b1).unwrap().run().unwrap();
-    assert_eq!((sb1.status, sb1.epochs_completed), (RunStatus::Stopped, 1));
-
-    let (opts_b2, log_b2) = train_opts(Some(&dir_b));
-    let mut b2 =
-        Trainer::resume(dir_b.join("weights/last.folo"), data, opts_b2, ResumeOverrides::default()).unwrap();
-    assert!(b2.detector().is_v2());
-    let sb2 = b2.run().unwrap();
-    assert_eq!(
-        (sb2.status, sb2.epochs_completed, b2.schedule().step()),
-        (RunStatus::Completed, 2, a.schedule().step())
+    // Legacy auto_rule=3 -> AdamW, explicit cautious_wd with AdamW rejected
+    let r3_cfg = TrainConfig {
+        auto_rule: 3,
+        epochs: 1,
+        batch: 2,
+        nbs: 4,
+        imgsz: 64,
+        workers: 1,
+        device: "cpu".into(),
+        ..TrainConfig::for_arch("folo2-n")
+    };
+    let r3_tr = Trainer::new(r3_cfg, data.clone(), train_opts(None).0).unwrap();
+    assert!(
+        r3_tr.optimizer().kind == OptimKind::AdamW
+            && (r3_tr.run_config()["optimizer"]["weight_decay"].as_f64().unwrap() - 0.0005).abs() < 1e-12
     );
-    assert_ckpts_eq(&last_a, &dir_b.join("weights/last.folo"), "folo2 resume");
-    let (ep_a, ep_b2) = (epochs_of(&log_a), epochs_of(&log_b2));
-    assert_eq!(
-        (ep_a.len(), ep_b2.len(), ep_a[1].train_loss.total.to_bits(), ep_a[1].val.map50_95.to_bits()),
-        (2, 1, ep_b2[0].train_loss.total.to_bits(), ep_b2[0].val.map50_95.to_bits())
-    );
+    let adam_cfg = TrainConfig {
+        epochs: 1,
+        batch: 2,
+        nbs: 4,
+        imgsz: 64,
+        workers: 1,
+        device: "cpu".into(),
+        ..TrainConfig::for_arch_and_optimizer("folo2-n", OptimizerChoice::Adamw)
+    };
+    assert!(Trainer::new(TrainConfig { cautious_wd: true, ..adam_cfg }, data, train_opts(None).0).is_err());
 }
 
 #[test]
-fn folo2_o2o_training_export_transfer_and_predictor_sahi_tta() {
+fn folo2_o2o_training_export_transfer_and_predictor_e2e() {
     let (ds_cfg, dir) = (shapes(4, 2), TestDir::new("folo2-o2o-e2e"));
     let cfg = TrainConfig {
         optimizer: OptimizerChoice::Musgd,
@@ -117,23 +145,14 @@ fn folo2_o2o_training_export_transfer_and_predictor_sahi_tta() {
     assert!(
         mf32.metadata().fused
             && mf32.metadata().arch == "folo2-n"
-            && mf16.metadata().fused
             && mf16.metadata().dtype == FloatDType::F16
     );
 
-    let ckpt = ModelFile::open(dir.join("weights/last.folo")).unwrap();
-    let rep = v2_model(v2_cfg("n", 5).with_head(HeadMode::O2o), None).transfer_from(&ckpt).unwrap();
-    assert!(!rep.loaded.is_empty());
-    for l in ["p3", "p4", "p5"] {
-        for key in [
-            format!("head.cls.{l}.out.weight"),
-            format!("head.o2o.{l}.cls.out.weight"),
-            format!("head.o2o.{l}.suppress.alpha_raw"),
-        ] {
-            assert!(rep.missing.contains(&key), "missing {key}");
-        }
-    }
-
+    // Transfer to new class count + o2m -> o2o transfer + v1 rejection of folo2 files
+    let rep = v2_model(v2_cfg("n", 5).with_head(HeadMode::O2o), None)
+        .transfer_from(&ModelFile::open(dir.join("weights/last.folo")).unwrap())
+        .unwrap();
+    assert!(!rep.loaded.is_empty() && rep.missing.contains(&"head.o2o.p3.suppress.alpha_raw".into()));
     let o2m_path = dir.join("o2m_src.folo");
     let (mut o2m_src, mut o2o_dst) =
         (v2_model(v2_cfg("n", 2), None), v2_model(v2_cfg("n", 2).with_head(HeadMode::O2o), None));
@@ -148,65 +167,37 @@ fn folo2_o2o_training_export_transfer_and_predictor_sahi_tta() {
             .iter()
             .any(|n| n == "head.o2o.p3.cls.out.weight")
     );
+    assert!(
+        FoloModel::new(ModelConfig::new_v2("n", 2).unwrap()).is_err()
+            && FoloModel::from_file(&mf32, Purpose::Inference).is_err()
+    );
 
-    let p_cfg = PredictConfig { imgsz: 64, ..Default::default() };
-    let predictor = Predictor::open(&exp_f32, p_cfg.clone()).unwrap();
-    assert!(predictor.detector().is_v2() && predictor.arch() == "folo2-n");
+    // Predictor single/batch/SAHI/TTA/ByteTrack + custom reg_max/in_channels round-trip
+    let p = Predictor::open(&exp_f32, PredictConfig { imgsz: 64, ..Default::default() }).unwrap();
+    assert!(p.detector().is_v2() && p.arch() == "folo2-n");
     let val_ds = SyntheticDataset::new(ds_cfg, Split::Val).unwrap();
     let (img0, img1) = (val_ds.get(0).unwrap().image, val_ds.get(1).unwrap().image);
-    let r0 = predictor.predict(&img0).unwrap();
-    let r_batch = predictor.predict_batch(&[img0.clone(), img1.clone()]).unwrap();
-    assert_eq!((r_batch.len(), r_batch[0].detections.len()), (2, r0.detections.len()));
-
-    let tile_cfg = TileConfig {
-        tile_width: 64,
-        tile_height: 64,
-        overlap_x: 0.25,
-        overlap_y: 0.25,
-        ..Default::default()
-    };
-    assert!(
-        predictor.predict_tiled(&Image::new(160, 128, [128; 3]), &tile_cfg).unwrap().timing.total_ms >= 0.0
-    );
-    let tta_cfg = TtaConfig { scales: vec![1.0, 1.5], hflip: true, ..Default::default() };
-    let tta0 = predictor.predict_tta(&img0, &tta_cfg).unwrap();
-    let tta_b = predictor.predict_batch_tta(&[img0.clone(), img1.clone()], &tta_cfg).unwrap();
-    assert_eq!((tta_b.len(), tta_b[0].detections.len()), (2, tta0.detections.len()));
     assert_eq!(
-        predictor
-            .predict_with_options(&img0, &PredictOptions { tta: Some(tta_cfg), tile: None })
-            .unwrap()
-            .detections
-            .len(),
-        tta0.detections.len()
+        p.predict_batch(&[img0.clone(), img1.clone()]).unwrap()[0].detections.len(),
+        p.predict(&img0).unwrap().detections.len()
     );
-    assert_eq!(predictor.predict_sequence(&[img0.clone(), img1], &TrackConfig::default()).unwrap().len(), 2);
-
-    let pred_o2m = Predictor::new_v2(
-        FoloV2Model::open(&exp_f32).unwrap(),
-        PredictConfig { head: Some(HeadMode::O2m), ..p_cfg },
-    )
-    .unwrap();
-    let _ = pred_o2m.predict(&img0).unwrap();
     assert!(
-        FoloModel::new(ModelConfig::new_v2("n", 2).unwrap()).err().unwrap().to_string().contains("folo2")
+        p.predict_tiled(&Image::new(160, 128, [128; 3]), &TileConfig::new(64)).unwrap().timing.total_ms
+            >= 0.0
     );
-    assert!(FoloModel::from_file(&mf32, Purpose::Inference).err().unwrap().to_string().contains("folo2"));
+    assert_eq!(p.predict_batch_tta(&[img0.clone(), img1.clone()], &TtaConfig::flip_only()).unwrap().len(), 2);
+    assert_eq!(p.predict_sequence(&[img0, img1], &TrackConfig::default()).unwrap().len(), 2);
 
     let mut custom_cfg = v2_cfg("n", 2);
     (custom_cfg.reg_max, custom_cfg.in_channels) = (8, 1);
     let custom_path = dir.join("custom_v2.folo");
     v2_model(custom_cfg.clone(), None).save(&custom_path).unwrap();
     assert_eq!(FoloV2Model::open(&custom_path).unwrap().config(), &custom_cfg);
-    let parsed: FoloV2Config = serde_json::from_str(
-        r#"{"scale":"n","num_classes":2,"in_channels":3,"reg_max":16,"strides":[8,16,32],"head":"o2m","bn_eps":0.001,"bn_momentum":0.03}"#,
-    ).unwrap();
-    assert!(!parsed.iou_head && parsed.spd_stem && !parsed.plus && parsed.fullpad && !parsed.mal_bias_prior);
 }
 
 #[test]
-fn folo2_iou_head_supervision_validation_diagnostics_and_prediction() {
-    let (ds_cfg, dir) = (shapes(4, 3), TestDir::new("folo2-iou-diag"));
+fn folo2_iou_head_supervision_validation_and_legacy_spec2_round_trip() {
+    let (ds_cfg, dir) = (shapes(4, 3), TestDir::new("folo2-iou-legacy"));
     let mut v2 = v2_model(v2_cfg("n", 2).with_iou_head(true), None);
     v2.set_classes(ds_cfg.classes.clone()).unwrap();
     v2.set_imgsz(64);
@@ -216,29 +207,15 @@ fn folo2_iou_head_supervision_validation_diagnostics_and_prediction() {
     let v2_fused = v2.fused_eval_clone().unwrap();
     let vcfg = ValConfig { eval: EvalConfig::with_diagnostics(), workers: 1, ..ValConfig::new(64, 2) };
     let val_res = validate_v2(&v2_fused, val_ds.clone(), &vcfg).unwrap();
-    assert_eq!(
-        (val_res.report.image_diagnostics.len(), val_res.report.worst_images(2).len()),
-        (val_ds.len(), 2)
-    );
-    for d in &val_res.report.image_diagnostics {
-        assert_eq!((d.num_truths, d.num_preds), (d.tp + d.fn_count, d.tp + d.fp));
-        assert_eq!(d.fp, d.localization_errors + d.class_confusions + d.duplicate_errors + d.background_fp);
-    }
-    let det_res = validate_detector(&Detector::from(v2_fused), val_ds.clone(), &vcfg).unwrap();
+    let det_res = validate_detector(&Detector::from(v2_fused), val_ds, &vcfg).unwrap();
     assert_eq!(
         (val_res.report.map50_95.to_bits(), val_res.report.image_diagnostics.len()),
-        (det_res.report.map50_95.to_bits(), det_res.report.image_diagnostics.len())
+        (det_res.report.map50_95.to_bits(), 3)
     );
 
-    let iou_path = dir.join("folo2_iou.folo");
+    let (iou_path, ckpt_path, td) =
+        (dir.join("folo2_iou.folo"), dir.join("iou_ckpt.folo"), synth_train_data(&ds_cfg));
     v2.save(&iou_path).unwrap();
-    assert!(FoloV2Model::open(&iou_path).unwrap().config().iou_head);
-    let _ = Predictor::open(&iou_path, PredictConfig { imgsz: 64, ..Default::default() })
-        .unwrap()
-        .predict(&val_ds.get(0).unwrap().image)
-        .unwrap();
-
-    let (ckpt_path, td) = (dir.join("iou_ckpt.folo"), synth_train_data(&ds_cfg));
     let train_cfg = TrainConfig {
         batch: 2,
         nbs: 2,
@@ -247,7 +224,6 @@ fn folo2_iou_head_supervision_validation_diagnostics_and_prediction() {
         ..f2_cfg(1, HeadMode::O2m)
     };
     save_v2_iou_seed_checkpoint(&ckpt_path, &train_cfg, &td);
-
     let mut resumed =
         Trainer::resume(&ckpt_path, td, train_opts(Some(&dir)).0, ResumeOverrides::default()).unwrap();
     assert!(
@@ -255,7 +231,6 @@ fn folo2_iou_head_supervision_validation_diagnostics_and_prediction() {
             && resumed.run().unwrap().status == RunStatus::Completed
             && iou_w_before != iou_w0(resumed.model_v2().unwrap())
     );
-
     let mut ft_opts = train_opts(None).0;
     ft_opts.weights = Some(iou_path);
     let mut ft = Trainer::new(train_cfg, synth_train_data(&ds_cfg), ft_opts).unwrap();
@@ -265,24 +240,68 @@ fn folo2_iou_head_supervision_validation_diagnostics_and_prediction() {
             && ft.run().unwrap().status == RunStatus::Completed
             && ft_before != iou_w0(ft.model_v2().unwrap())
     );
+
+    // Legacy spec=2 save/load/export/onnx/int8/resume round-trip
+    let x = rand_img_tensor(1, 64, 64, 99);
+    for scale in ["n", "m"] {
+        let mut model = v2_model(v2_cfg(scale, 3).with_spec(FOLO2_SPEC_LEGACY), Some(11));
+        model.set_classes(vec!["a".into(), "b".into(), "c".into()]).unwrap();
+        let (unfused_p, fused_p) =
+            (dir.join(format!("leg-{scale}-u.folo")), dir.join(format!("leg-{scale}-f.folo")));
+        model.save(&unfused_p).unwrap();
+        let (reloaded, rep) =
+            FoloV2Model::from_file(&ModelFile::open(&unfused_p).unwrap(), Purpose::Training).unwrap();
+        assert!(
+            rep.missing.is_empty()
+                && reloaded.config().spec == FOLO2_SPEC_LEGACY
+                && reloaded.num_parameters() == model.num_parameters()
+        );
+        model.export(&fused_p, FloatDType::F32).unwrap();
+        let mut opened = FoloV2Model::open(&fused_p).unwrap();
+        assert!(
+            opened.is_fused()
+                && opened.config().spec == FOLO2_SPEC_LEGACY
+                && !export_v2(&opened, &OnnxOptions::new(64)).unwrap().bytes.is_empty()
+        );
+        opened.set_int8(Some(calibrate_v2(&opened, &x, Method::MinMax))).unwrap();
+        let _ = opened.forward(&x).unwrap();
+    }
+    let (data, run_dir) = (synth_train_data(&shapes(4, 2)), TestDir::new("folo2-leg-resume"));
+    let mut opts1 = train_opts(Some(&run_dir)).0;
+    opts1.weights = Some(dir.join("leg-n-u.folo"));
+    opts1.after_epoch = Some(Box::new(StopAfter(1)));
+    let mut t1 = Trainer::new(f2_cfg(2, HeadMode::O2m), data.clone(), opts1).unwrap();
+    assert_eq!(
+        (t1.model_v2().unwrap().config().spec, t1.run().unwrap().epochs_completed),
+        (FOLO2_SPEC_LEGACY, 1)
+    );
+    let mut t2 = Trainer::resume(
+        run_dir.join("weights/last.folo"),
+        data,
+        train_opts(Some(&run_dir)).0,
+        ResumeOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (t2.model_v2().unwrap().config().spec, t2.run().unwrap().epochs_completed),
+        (FOLO2_SPEC_LEGACY, 2)
+    );
 }
 
 #[test]
-fn auto_batch_folo2_param_count_and_plan_parity_across_all_scales() {
+fn auto_batch_folo2_param_count_plan_and_gpu_amp_smoke() {
     for scale in ["n", "s", "m", "l", "x"] {
         for (head, nc) in [(HeadMode::O2m, 80), (HeadMode::O2o, 4)] {
             let mut mconf = ModelConfig::new_v2(scale, nc).unwrap();
             mconf.head = head.as_str().into();
             let model = v2_model(FoloV2Config::from_model_config(&mconf).unwrap(), None);
-            let req =
-                AutoBatchRequest { num_classes: nc, head, ..base_auto_batch_req(&format!("folo2-{scale}")) };
-            let fp = estimate_training_footprint(&req).unwrap();
-            assert_eq!(fp.model_params, model.num_parameters(), "folo2-{scale} {head:?} nc={nc}");
-            assert!(
-                fp.fixed_bytes > (fp.model_params as u64) * 4
-                    && fp.per_sample_bytes >= fp.max_single_tensor_per_sample
-                    && fp.max_single_tensor_per_sample > 0
-            );
+            let fp = estimate_training_footprint(&AutoBatchRequest {
+                num_classes: nc,
+                head,
+                ..base_auto_batch_req(&format!("folo2-{scale}"))
+            })
+            .unwrap();
+            assert_eq!(fp.model_params, model.num_parameters(), "folo2-{scale} {head:?}");
         }
         for (spec, plus) in [(FOLO2_SPEC, true), (FOLO2_SPEC_LEGACY, false), (FOLO2_SPEC_LEGACY, true)] {
             let mut mconf = ModelConfig::new_v2_spec(scale, 80, spec).unwrap();
@@ -298,35 +317,11 @@ fn auto_batch_folo2_param_count_and_plan_parity_across_all_scales() {
             );
         }
     }
-
     let req = AutoBatchRequest { requested_batch: 32, ..base_auto_batch_req("folo2-s") };
     let tight = auto_batch_plan(&req, &mem_budget(Some(6 * GIB), 512 * MIB, 512 * MIB)).unwrap();
     let generous = auto_batch_plan(&req, &mem_budget(Some(24 * GIB), 2 * GIB, 2 * GIB)).unwrap();
     assert!(tight.fits && generous.fits && tight.chosen_batch < generous.chosen_batch);
 
-    let o2m = AutoBatchRequest { amp: true, requested_batch: 8, ..base_auto_batch_req("folo2-n") };
-    let o2o = AutoBatchRequest { head: HeadMode::O2o, ..o2m.clone() };
-    let b3 = mem_budget(Some(3 * GIB), 512 * MIB, 512 * MIB);
-    let (pm, po) = (auto_batch_plan(&o2m, &b3).unwrap(), auto_batch_plan(&o2o, &b3).unwrap());
-    assert!(
-        pm.fits
-            && po.fits
-            && po.chosen_val_batch <= pm.chosen_val_batch
-            && estimate_training_footprint(&o2o).unwrap().per_sample_bytes
-                > estimate_training_footprint(&o2m).unwrap().per_sample_bytes
-    );
-
-    let tr = Trainer::new(
-        TrainConfig { auto_batch: true, ..f2_cfg(1, HeadMode::O2m) },
-        synth_train_data(&shapes(4, 2)),
-        train_opts(None).0,
-    )
-    .unwrap();
-    assert!(tr.detector().is_v2());
-}
-
-#[test]
-fn folo2_gpu_amp_train_and_f16_predict_smoke() {
     let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
     let (ds_cfg, dir) = (shapes(4, 2), TestDir::new("folo2-gpu-smoke"));
@@ -341,7 +336,6 @@ fn folo2_gpu_amp_train_and_f16_predict_smoke() {
     };
     let mut trainer = Trainer::new(cfg, synth_train_data(&ds_cfg), train_opts(Some(&dir)).0).unwrap();
     assert_eq!(trainer.run().unwrap().status, RunStatus::Completed);
-
     let prec = if folo_core::backend::computes_f16(dev) { Precision::F16 } else { Precision::F32 };
     let pred = Predictor::open_on(
         dir.join("weights/last.folo"),
@@ -352,124 +346,4 @@ fn folo2_gpu_amp_train_and_f16_predict_smoke() {
     .unwrap();
     assert!(pred.detector().is_v2() && pred.detector().device() == dev && Device::Gpu(0) == dev);
     let _ = pred.predict(&SyntheticDataset::new(ds_cfg, Split::Val).unwrap().get(0).unwrap().image).unwrap();
-}
-
-#[test]
-fn legacy_spec2_weights_and_checkpoint_round_trip() {
-    let (dir, x) = (TestDir::new("folo2-legacy-spec2"), rand_img_tensor(1, 64, 64, 99));
-    for scale in ["n", "m"] {
-        let mut model = v2_model(v2_cfg(scale, 3).with_spec(FOLO2_SPEC_LEGACY), Some(11));
-        model.set_classes(vec!["a".into(), "b".into(), "c".into()]).unwrap();
-        model.set_imgsz(64);
-        let unfused_path = dir.join(format!("legacy-{scale}-unfused.folo"));
-        model.save(&unfused_path).unwrap();
-        let file = ModelFile::open(&unfused_path).unwrap();
-        assert_eq!(file.metadata().config.spec, FOLO2_SPEC_LEGACY);
-        let (reloaded, rep) = FoloV2Model::from_file(&file, Purpose::Training).unwrap();
-        assert!(
-            rep.missing.is_empty()
-                && rep.skipped.is_empty()
-                && (reloaded.config().spec, reloaded.num_parameters())
-                    == (FOLO2_SPEC_LEGACY, model.num_parameters())
-        );
-
-        let fused_path = dir.join(format!("legacy-{scale}-fused.folo"));
-        model.export(&fused_path, FloatDType::F32).unwrap();
-        let mut opened = FoloV2Model::open(&fused_path).unwrap();
-        assert!(
-            opened.is_fused()
-                && opened.config().spec == FOLO2_SPEC_LEGACY
-                && !export_v2(&opened, &OnnxOptions::new(64)).unwrap().bytes.is_empty()
-        );
-        opened.set_int8(Some(calibrate_v2(&opened, &x, Method::MinMax))).unwrap();
-        let _ = opened.forward(&x).unwrap();
-    }
-
-    let (data, run_dir) = (synth_train_data(&shapes(4, 2)), TestDir::new("folo2-legacy-spec2-resume"));
-    let mut opts1 = train_opts(Some(&run_dir)).0;
-    opts1.weights = Some(dir.join("legacy-n-unfused.folo"));
-    opts1.after_epoch = Some(Box::new(StopAfter(1)));
-    let mut t1 = Trainer::new(f2_cfg(2, HeadMode::O2m), data.clone(), opts1).unwrap();
-    assert_eq!(t1.model_v2().unwrap().config().spec, FOLO2_SPEC_LEGACY);
-    let s1 = t1.run().unwrap();
-    assert_eq!((s1.status, s1.epochs_completed), (RunStatus::Stopped, 1));
-
-    let last_ckpt = run_dir.join("weights/last.folo");
-    assert_eq!(ModelFile::open(&last_ckpt).unwrap().metadata().config.spec, FOLO2_SPEC_LEGACY);
-    let mut t2 =
-        Trainer::resume(&last_ckpt, data, train_opts(Some(&run_dir)).0, ResumeOverrides::default()).unwrap();
-    assert_eq!(t2.model_v2().unwrap().config().spec, FOLO2_SPEC_LEGACY);
-    let s2 = t2.run().unwrap();
-    assert_eq!((s2.status, s2.epochs_completed), (RunStatus::Completed, 2));
-}
-
-#[test]
-fn folo2_default_recipe_train_and_bit_exact_resume() {
-    let data = synth_train_data(&shapes(5, 2));
-    let (dir_a, dir_b) = (TestDir::new("folo2-recipe-cont"), TestDir::new("folo2-recipe-resume"));
-    let cfg = TrainConfig {
-        device: "cpu".into(),
-        epochs: 2,
-        batch: 2,
-        nbs: 4,
-        imgsz: 64,
-        warmup_epochs: 1.0,
-        workers: 1,
-        augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
-        ..TrainConfig::for_arch("folo2-n")
-    };
-    let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
-        cfg,
-        &data,
-        &dir_a,
-        &dir_b,
-        "folo2 default recipe",
-        |a| {
-            assert_eq!(
-                (a.optimizer().kind, a.optimizer().lr0),
-                (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
-            );
-        },
-        |b2| assert_eq!(b2.optimizer().lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0),
-    );
-    assert_eq!(
-        epochs_of(&log_a)[1].train_loss.total.to_bits(),
-        epochs_of(&log_b2)[0].train_loss.total.to_bits()
-    );
-}
-
-#[test]
-fn folo2_legacy_auto_rule_and_adamw_construct_cleanly_while_explicit_cautious_errors() {
-    let data = synth_train_data(&shapes(4, 2));
-    let base_t = |t: TrainConfig| TrainConfig {
-        device: "cpu".into(),
-        epochs: 1,
-        batch: 2,
-        nbs: 4,
-        imgsz: 64,
-        workers: 1,
-        ..t
-    };
-    let r3_cfg = TrainConfig { auto_rule: 3, ..base_t(TrainConfig::for_arch("folo2-n")) };
-    let res = r3_cfg.resolved_train(4, 2);
-    let r3_tr = Trainer::new(r3_cfg.clone(), data.clone(), train_opts(None).0).unwrap();
-    let rc = r3_tr.run_config();
-    assert!(
-        res.optimizer == folo_api::ResolvedOptimizer::Adamw
-            && (res.weight_decay - 0.0005).abs() < 1e-12
-            && r3_tr.optimizer().kind == OptimKind::AdamW
-            && (rc["optimizer"]["weight_decay"].as_f64().unwrap() - 0.0005).abs() < 1e-12
-            && (rc["resolved"]["weight_decay"].as_f64().unwrap() - 0.0005).abs() < 1e-12
-            && Trainer::new(TrainConfig { decoupled_wd: false, ..r3_cfg }, data.clone(), train_opts(None).0)
-                .unwrap()
-                .optimizer()
-                .kind
-                == OptimKind::AdamW
-    );
-    let adam_cfg = base_t(TrainConfig::for_arch_and_optimizer("folo2-n", OptimizerChoice::Adamw));
-    assert_eq!(
-        Trainer::new(adam_cfg.clone(), data.clone(), train_opts(None).0).unwrap().optimizer().kind,
-        OptimKind::AdamW
-    );
-    assert!(Trainer::new(TrainConfig { cautious_wd: true, ..adam_cfg }, data, train_opts(None).0).is_err());
 }

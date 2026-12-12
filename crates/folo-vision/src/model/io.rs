@@ -256,6 +256,37 @@ impl_model_io!(
     build: |meta| FoloModel::new(meta.config.clone())
 );
 
+pub(crate) fn transfer_from_with_ema_impl(
+    fused_err: Option<&str>,
+    has_o2o: bool,
+    file: &ModelFile,
+    load_ema: bool,
+    load: impl FnOnce(LoadOptions) -> Result<LoadReport>,
+    state: impl FnOnce() -> Vec<(String, Tensor)>,
+    map_o2o: impl Fn(&str) -> Option<String>,
+) -> Result<LoadReport> {
+    let opts = if load_ema && file.has_ema() {
+        if file.metadata().fused {
+            return Err(Error::Load(
+                "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
+                 inference; load an unfused weights file or a checkpoint to train"
+                    .into(),
+            ));
+        }
+        if let Some(msg) = fused_err {
+            return Err(Error::Load(msg.into()));
+        }
+        LoadOptions::partial(Purpose::Inference)
+    } else {
+        LoadOptions::partial(Purpose::Training)
+    };
+    let mut report = load(opts)?;
+    if has_o2o && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
+        copy_o2o_transfer(state(), &mut report, map_o2o)?;
+    }
+    Ok(report)
+}
+
 impl FoloModel {
     /// The metadata of a weights file of this model (`folo.arch`, `folo.config`, `folo.classes`, `folo.imgsz`,
     /// `folo.fused`, and `folo.quant` when an int8 plan is active).
@@ -283,37 +314,18 @@ impl FoloModel {
     /// `ema.*` tensors (for example a full training checkpoint), loads from the `ema.*` namespace instead
     /// of the raw live model weights; otherwise falls back to loading the model namespace.
     pub fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
-        let opts = if load_ema && file.has_ema() {
-            ensure_unfused_for_transfer_v1(self.fused, file)?;
-            LoadOptions::partial(Purpose::Inference)
-        } else {
-            LoadOptions::partial(Purpose::Training)
-        };
-        let mut report = self.load(file, opts)?;
-        if self.has_o2o() && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
-            copy_o2o_transfer(self.state(), &mut report, |name| {
-                name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}"))
-            })?;
-        }
-        Ok(report)
+        transfer_from_with_ema_impl(
+            self.fused.then_some(
+                "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train",
+            ),
+            self.has_o2o(),
+            file,
+            load_ema,
+            |opts| self.load(file, opts),
+            || self.state(),
+            |name| name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}")),
+        )
     }
-}
-
-fn ensure_unfused_for_transfer_v1(model_fused: bool, file: &ModelFile) -> Result<()> {
-    if file.metadata().fused {
-        return Err(Error::Load(
-            "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
-             inference; load an unfused weights file or a checkpoint to train"
-                .into(),
-        ));
-    }
-    if model_fused {
-        return Err(Error::Load(
-            "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 impl crate::model::Detector {
@@ -321,45 +333,9 @@ impl crate::model::Detector {
     /// `ema.*` tensors (for example a full training checkpoint), loads from the `ema.*` namespace instead
     /// of the raw live model weights; otherwise falls back to [`Self::transfer_from`].
     pub fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
-        if !load_ema || !file.has_ema() {
-            return self.transfer_from(file);
+        match self {
+            Self::V1(m) => m.transfer_from_with_ema(file, load_ema),
+            Self::V2(m) => m.transfer_from_with_ema(file, load_ema),
         }
-        if file.metadata().fused {
-            return Err(Error::Load(
-                "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
-                 inference; load an unfused weights file or a checkpoint to train"
-                    .into(),
-            ));
-        }
-        if self.is_fused() {
-            return Err(Error::Load(
-                match self {
-                    Self::V1(_) => {
-                        "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train"
-                    }
-                    Self::V2(_) => {
-                        "this model is fused (WS-QARep + Conv+BN folded) and can only be loaded for inference; build an unfused model to train"
-                    }
-                }
-                .into(),
-            ));
-        }
-        let opts = LoadOptions::partial(Purpose::Inference);
-        let mut report = match self {
-            Self::V1(m) => m.load(file, opts)?,
-            Self::V2(m) => m.load(file, opts)?,
-        };
-        if self.has_o2o() && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
-            match self {
-                Self::V1(m) => copy_o2o_transfer(m.state(), &mut report, |name| {
-                    name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}"))
-                })?,
-                Self::V2(m) => copy_o2o_transfer(m.state(), &mut report, |name| {
-                    let (level, suffix) = name.strip_prefix("head.cls.")?.split_once('.')?;
-                    Some(format!("head.o2o.{level}.cls.{suffix}"))
-                })?,
-            }
-        }
-        Ok(report)
     }
 }

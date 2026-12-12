@@ -48,7 +48,7 @@ pub(super) fn gpu_device_or_skip() -> Option<Device> {
     Some(folo_gpu::init().unwrap())
 }
 
-pub(super) fn snap_bytes(m: &crate::model::FoloModel, prefix: &str) -> Vec<(String, Vec<u8>)> {
+pub(super) fn snap_bytes(m: &dyn Module, prefix: &str) -> Vec<(String, Vec<u8>)> {
     m.named_tensors()
         .into_iter()
         .filter(|nt| nt.name.starts_with(prefix))

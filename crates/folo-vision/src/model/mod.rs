@@ -910,81 +910,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scaling_rules() {
+    fn scaling_rules_fused_eval_clone_and_int8_in_channels() {
         let row = |s: &str| Scaling::of(&ModelConfig::new(s, 80).unwrap());
-        let n = row("n");
-        assert_eq!([n.ch(64), n.ch(256), n.ch(1024)], [16, 64, 256]);
-        assert_eq!([n.rep(1), n.rep(2), n.rep(3)], [1, 1, 2]);
-        assert!(!n.c3k(false) && n.c3k(true));
-        let m = row("m");
-        assert_eq!([m.ch(1024), m.ch(256)], [512, 256]);
-        assert!(m.c3k(false));
-        let x = row("x");
-        assert_eq!([x.ch(64), x.ch(1024), x.rep(2)], [96, 768, 2]);
-    }
+        let (n, m, x) = (row("n"), row("m"), row("x"));
+        assert_eq!([n.ch(64), n.ch(256), n.ch(1024), n.rep(1), n.rep(2), n.rep(3)], [16, 64, 256, 1, 1, 2]);
+        assert!(!n.c3k(false) && n.c3k(true) && m.c3k(false));
+        assert_eq!([m.ch(1024), m.ch(256), x.ch(64), x.ch(1024), x.rep(2)], [512, 256, 96, 768, 2]);
 
-    #[test]
-    fn fused_eval_clone_matches_unfused_and_leaves_source_untouched() {
         let model = FoloModel::new(ModelConfig::new("n", 3).unwrap()).unwrap();
         model.train();
-        let x = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(17));
-        // Run one train step so BN running stats are non-trivial, then compare eval outputs.
-        let _ = model.forward(&x).unwrap();
+        let inp = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(17));
+        let _ = model.forward(&inp).unwrap();
         model.eval();
         let ref_out = {
             let _g = folo_core::no_grad();
-            model.forward(&x).unwrap()
+            model.forward(&inp).unwrap()
         };
         model.train();
-        assert!(!model.is_fused());
-        assert!(model.is_training());
-
         let fused = model.fused_eval_clone().unwrap();
-        assert!(fused.is_fused());
-        assert!(!fused.is_training());
-        // Source model remains unfused and in training mode.
-        assert!(!model.is_fused());
-        assert!(model.is_training());
-
+        assert!(fused.is_fused() && !fused.is_training() && !model.is_fused() && model.is_training());
         let fused_out = {
             let _g = folo_core::no_grad();
-            fused.forward(&x).unwrap()
+            fused.forward(&inp).unwrap()
         };
-        for (a, b) in
-            ref_out.box_raw.to_vec::<f32>().unwrap().iter().zip(fused_out.box_raw.to_vec::<f32>().unwrap())
-        {
-            assert!((a - b).abs() < 1e-4, "box_raw mismatch: {a} vs {b}");
+        for (a, b) in [(&ref_out.box_raw, &fused_out.box_raw), (&ref_out.cls_raw, &fused_out.cls_raw)] {
+            assert!(
+                a.to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .zip(b.to_vec::<f32>().unwrap())
+                    .all(|(u, v)| (u - v).abs() < 1e-4)
+            );
         }
-        for (a, b) in
-            ref_out.cls_raw.to_vec::<f32>().unwrap().iter().zip(fused_out.cls_raw.to_vec::<f32>().unwrap())
-        {
-            assert!((a - b).abs() < 1e-4, "cls_raw mismatch: {a} vs {b}");
-        }
-
-        // Cloning an already-fused model also produces matching outputs.
         let fused2 = fused.fused_eval_clone().unwrap();
-        assert!(fused2.is_fused());
         let fused2_out = {
             let _g = folo_core::no_grad();
-            fused2.forward(&x).unwrap()
+            fused2.forward(&inp).unwrap()
         };
         assert_eq!(fused_out.box_raw.to_vec::<f32>().unwrap(), fused2_out.box_raw.to_vec::<f32>().unwrap());
         assert_eq!(fused_out.cls_raw.to_vec::<f32>().unwrap(), fused2_out.cls_raw.to_vec::<f32>().unwrap());
-    }
 
-    #[test]
-    fn set_int8_respects_config_in_channels() {
-        let mut m = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
-        let c0 = m.backbone.stem.conv.config().out_channels;
-        let mut rng = Rng::seed(55);
-        m.config.in_channels = 4;
-        m.backbone.stem = Init::new(&mut rng).conv(4, c0, 3, 2);
-        m.fuse().unwrap();
-        let x = Tensor::zeros([1, 4, 64, 64]);
-        let cal = quant::calibrate(&m, || std::iter::once(Ok(x.clone())), quant::Method::MinMax).unwrap();
-        m.set_int8(Some(cal)).unwrap();
+        let mut m4 = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
+        let c0 = m4.backbone.stem.conv.config().out_channels;
+        m4.config.in_channels = 4;
+        m4.backbone.stem = Init::new(&mut Rng::seed(55)).conv(4, c0, 3, 2);
+        m4.fuse().unwrap();
+        let x4 = Tensor::zeros([1, 4, 64, 64]);
+        let cal = quant::calibrate(&m4, || std::iter::once(Ok(x4.clone())), quant::Method::MinMax).unwrap();
+        m4.set_int8(Some(cal)).unwrap();
         let _g = folo_core::no_grad();
-        let out = m.forward(&x).unwrap();
-        assert_eq!(out.cls_raw.dims(), [1, 2, 8 * 8 + 4 * 4 + 2 * 2]);
+        assert_eq!(m4.forward(&x4).unwrap().cls_raw.dims(), [1, 2, 8 * 8 + 4 * 4 + 2 * 2]);
     }
 }

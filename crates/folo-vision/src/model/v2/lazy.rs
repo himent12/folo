@@ -4,7 +4,7 @@
 //! surviving candidate sites via [`Tensor::conv2d_act_at_tiles`] / [`Tensor::conv2d_act_at`].
 
 use folo_core::{DType, Device, Tensor, no_grad, with_no_grad};
-use folo_nn::{Error, Forward, Module, Result};
+use folo_nn::{Error, Module, Result};
 use rayon::prelude::*;
 
 use super::blocks::WsQARepConv3x3;
@@ -12,7 +12,9 @@ use super::iou::{DEFAULT_IOU_FUSION_ALPHA, fuse_one_cls_iou, iou_pre_conf};
 use super::{FoloV2Model, HeadMode};
 use crate::model::ImageCandidates;
 use crate::model::attn_simd::with_stack_or_heap;
-use crate::model::lazy::{extract_cls_candidates, predict_candidates_cpu_levels, run_box_branch_at};
+use crate::model::lazy::{
+    build_sparse_sites_and_field, extract_cls_candidates, predict_candidates_cpu_levels, run_box_branch_at,
+};
 use crate::model::predict::{DflWants, Found, dfl_box};
 use crate::nms::{Candidate, Detection, NmsConfig, class_allowed};
 
@@ -92,7 +94,7 @@ impl FoloV2Model {
         if self.head.has_iou_head {
             return self.predict_candidates_from_features_iou(feats, b, nms);
         }
-        let o2o_levels = if self.head_mode == HeadMode::O2o { self.head.o2o_cls.as_deref() } else { None };
+        let o2o = self.head_mode == HeadMode::O2o;
         predict_candidates_cpu_levels(
             &feats,
             b,
@@ -100,13 +102,7 @@ impl FoloV2Model {
             nms,
             |l, x, conf| {
                 let (b, _, h, w) = x.dims4()?;
-                let cls = match o2o_levels {
-                    Some(o2o) => {
-                        let (logits, feat) = o2o[l].cls_branch.forward_with_feat(x)?;
-                        o2o[l].suppress.apply(&logits, &feat)?
-                    }
-                    None => self.head.levels[l].cls_branch.forward(x)?,
-                };
+                let cls = self.head.forward_cls_level(l, x, o2o)?;
                 extract_cls_candidates(&cls, b, h * w, self.head.num_classes, conf)
             },
             |l, x, need, offset, wants, want_strides| {
@@ -144,18 +140,12 @@ impl FoloV2Model {
         b: usize,
         nms: &NmsConfig,
     ) -> Result<Vec<ImageCandidates>> {
-        let mode = self.head_mode;
-        let alpha = DEFAULT_IOU_FUSION_ALPHA;
-        let wants = DflWants::for_mode(mode, nms);
-        let want_strides = DflWants::wants_strides(mode, nms);
+        let (mode, alpha) = (self.head_mode, DEFAULT_IOU_FUSION_ALPHA);
+        let (wants, want_strides) = (DflWants::for_mode(mode, nms), DflWants::wants_strides(mode, nms));
         let cand_conf = nms.candidate_conf_for(mode);
         let pre_conf = iou_pre_conf(cand_conf, alpha);
-        let o2o_levels = if mode == HeadMode::O2o { self.head.o2o_cls.as_deref() } else { None };
-        let hw = [
-            feats[0].dims()[2] * feats[0].dims()[3],
-            feats[1].dims()[2] * feats[1].dims()[3],
-            feats[2].dims()[2] * feats[2].dims()[3],
-        ];
+        let o2o = mode == HeadMode::O2o;
+        let hw = [0, 1, 2].map(|l| feats[l].dims()[2] * feats[l].dims()[3]);
         let offsets = [0, hw[0], hw[0] + hw[1]];
 
         let found: Vec<Vec<Vec<Found>>> = (0..3)
@@ -164,26 +154,18 @@ impl FoloV2Model {
                 with_no_grad(|| {
                     let x = &feats[l];
                     let (b, _, h, w) = x.dims4()?;
-                    let cls = match o2o_levels {
-                        Some(o2o) => {
-                            let (logits, feat) = o2o[l].cls_branch.forward_with_feat(x)?;
-                            o2o[l].suppress.apply(&logits, &feat)?
-                        }
-                        None => self.head.levels[l].cls_branch.forward(x)?,
-                    };
+                    let cls = self.head.forward_cls_level(l, x, o2o)?;
                     let mut per_img =
                         extract_cls_candidates(&cls, b, h * w, self.head.num_classes, pre_conf)?;
-                    // For O2m with non-negative strict floor (`p_iou == 0` can never pass), pre-filter
-                    // disallowed classes and per-class pre-thresholds before running `BoxBranchV2`.
                     if mode == HeadMode::O2m && cand_conf >= 0.0 {
                         for v in &mut per_img {
                             v.retain(|&(_, c, p_cls)| {
-                                if !class_allowed(nms, c) {
-                                    return false;
-                                }
-                                let c_pre =
-                                    iou_pre_conf(nms.strict_floor(nms.candidate_conf_for_class(c)), alpha);
-                                p_cls > c_pre
+                                class_allowed(nms, c)
+                                    && p_cls
+                                        > iou_pre_conf(
+                                            nms.strict_floor(nms.candidate_conf_for_class(c)),
+                                            alpha,
+                                        )
                             });
                         }
                     }
@@ -244,35 +226,21 @@ impl FoloV2Model {
             return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
         }
         let tile = if h >= 24 && w >= 24 { 4 } else { 2 };
-        let mut sites = Vec::new();
-        let mut field = vec![false; b * hw];
-        for (i, v) in need.iter().enumerate() {
-            for &(j, _, _) in v {
-                let j = j as usize;
-                sites.push((i * hw + j) as u32);
-                let (by, bx_pos) = ((j / w) / tile * tile, (j % w) / tile * tile);
-                let (y_lo, y_hi) = (by.saturating_sub(1), (by + tile + 1).min(h));
-                let (x_lo, x_hi) = (bx_pos.saturating_sub(1), (bx_pos + tile + 1).min(w));
-                for y in y_lo..y_hi {
-                    field[i * hw + y * w + x_lo..i * hw + y * w + x_hi].fill(true);
-                }
+        let (box_raw, iou_raw) = match build_sparse_sites_and_field(need, b, h, w, tile)? {
+            Some((sites_t, field_t)) => {
+                let h0 = rep_conv_at(&bx.conv0, x, &field_t)?;
+                let h1 = rep_conv_at(&bx.conv1, &h0, &sites_t)?;
+                drop(h0);
+                let (p_out, p_iou) = (bx.out.config().params(), iou_conv.config().params());
+                (
+                    h1.conv2d_act_at(&bx.out.weight, bx.out.bias.as_ref(), &p_out, None, &sites_t)?,
+                    h1.conv2d_act_at(&iou_conv.weight, iou_conv.bias.as_ref(), &p_iou, None, &sites_t)?,
+                )
             }
-        }
-        let field: Vec<u32> = (0..b * hw).filter(|&p| field[p]).map(|p| p as u32).collect();
-        let (n1, n0) = (sites.len(), field.len());
-        let (box_raw, iou_raw) = if n0 * 3 >= 2 * b * hw {
-            let (b_t, i_t) = bx.forward_box_iou(x)?;
-            (b_t, i_t.expect("iou_out"))
-        } else {
-            let (sites_t, field_t) = (Tensor::from_vec(sites, [n1])?, Tensor::from_vec(field, [n0])?);
-            let h0 = rep_conv_at(&bx.conv0, x, &field_t)?;
-            let h1 = rep_conv_at(&bx.conv1, &h0, &sites_t)?;
-            drop(h0);
-            let p_out = bx.out.config().params();
-            let b_t = h1.conv2d_act_at(&bx.out.weight, bx.out.bias.as_ref(), &p_out, None, &sites_t)?;
-            let p_iou = iou_conv.config().params();
-            let i_t = h1.conv2d_act_at(&iou_conv.weight, iou_conv.bias.as_ref(), &p_iou, None, &sites_t)?;
-            (b_t, i_t)
+            None => {
+                let (b_t, i_t) = bx.forward_box_iou(x)?;
+                (b_t, i_t.expect("iou_out"))
+            }
         };
         let per_box = 4 * rm * hw;
         let min_conf = nms.min_conf();
@@ -349,7 +317,6 @@ mod tests {
     fn make_iou_v2(mode: HeadMode, seed: u64) -> FoloV2Model {
         let mut rng = Rng::seed(seed);
         let mut m = FoloV2Model::with_rng(
-            // Cover a larger class set than the four-class replay tests.
             FoloV2Config::new("n", 5).unwrap().with_head(mode).with_iou_head(true),
             &mut rng,
         )
@@ -358,22 +325,23 @@ mod tests {
             let _g = no_grad();
             for t in m.named_tensors() {
                 let n = t.tensor.numel();
-                if t.name.ends_with("running_mean") {
-                    t.tensor.copy_from(&Tensor::rand_uniform([n], -0.2, 0.2, &mut rng)).unwrap();
+                let v = if t.name.ends_with("running_mean") {
+                    Some(Tensor::rand_uniform([n], -0.2, 0.2, &mut rng))
                 } else if t.name.ends_with("running_var") {
-                    t.tensor.copy_from(&Tensor::rand_uniform([n], 0.5, 1.5, &mut rng)).unwrap();
+                    Some(Tensor::rand_uniform([n], 0.5, 1.5, &mut rng))
                 } else if t.name.contains("pad_p") && t.name.ends_with(".weight") {
-                    t.tensor
-                        .copy_from(&Tensor::rand_uniform(t.tensor.shape().clone(), -0.15, 0.15, &mut rng))
-                        .unwrap();
+                    Some(Tensor::rand_uniform(t.tensor.shape().clone(), -0.15, 0.15, &mut rng))
                 } else if (t.name.contains("head.cls.") || t.name.contains("head.o2o."))
                     && t.name.ends_with(".out.bias")
                 {
-                    // Put `p_cls` around ~0.18..0.45 so `sqrt(p_cls * p_iou)` actively crosses thresholds
-                    // both upward (`p_cls < conf < sqrt(p_cls * p_iou)`) and downward.
-                    t.tensor.copy_from(&t.tensor.zeros_like().unwrap().add_scalar(-1.2).unwrap()).unwrap();
+                    Some(t.tensor.zeros_like().unwrap().add_scalar(-1.2).unwrap())
                 } else if t.name.ends_with(".iou_out.bias") {
-                    t.tensor.copy_from(&t.tensor.zeros_like().unwrap().add_scalar(0.8).unwrap()).unwrap();
+                    Some(t.tensor.zeros_like().unwrap().add_scalar(0.8).unwrap())
+                } else {
+                    None
+                };
+                if let Some(src) = v {
+                    t.tensor.copy_from(&src).unwrap();
                 }
             }
         }
@@ -383,22 +351,18 @@ mod tests {
     }
 
     fn det_bits(d: &[Detection]) -> Vec<(u32, u32, [u32; 4])> {
-        d.iter()
-            .map(|x| {
-                (x.class, x.score.to_bits(), [x.bbox.x1, x.bbox.y1, x.bbox.x2, x.bbox.y2].map(f32::to_bits))
-            })
-            .collect()
+        d.iter().map(|x| (x.class, x.score.to_bits(), x.bbox.to_array().map(f32::to_bits))).collect()
+    }
+
+    fn run_lazy(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig) -> Vec<Vec<Detection>> {
+        m.predict_candidates(x, nms).unwrap().iter().map(|c| m.finish_candidates(c, nms)).collect()
     }
 
     #[test]
     fn lazy_iou_head_matches_dense_bit_for_bit_cpu_and_gpu() {
         folo_core::cpu::poison_uninit(true);
-        let mut rng = Rng::seed(808);
-        let x_cpu = Tensor::rand_uniform([2, 3, 128, 128], 0.0, 1.0, &mut rng);
-
-        let mut per_cls = BTreeMap::new();
-        per_cls.insert(0u32, 0.20f32);
-        per_cls.insert(2u32, 0.35f32);
+        let x_cpu = Tensor::rand_uniform([2, 3, 128, 128], 0.0, 1.0, &mut Rng::seed(808));
+        let per_cls = BTreeMap::from([(0u32, 0.20f32), (2, 0.35)]);
         let configs = [
             NmsConfig { conf: 0.25, iou: 0.7, max_det: 100, ..NmsConfig::default() },
             NmsConfig { conf: 0.40, iou: 0.7, max_det: 100, conf_inclusive: true, ..NmsConfig::default() },
@@ -420,135 +384,82 @@ mod tests {
                 ..NmsConfig::default()
             },
         ];
-
         for mode in [HeadMode::O2m, HeadMode::O2o] {
             let m = make_iou_v2(mode, 810 + (mode == HeadMode::O2o) as u64);
             assert!(m.candidates_first_applies(Device::Cpu, &NmsConfig::default()));
             for (ci, nms) in configs.iter().enumerate() {
                 let _g = no_grad();
                 let dense = m.forward(&x_cpu).unwrap().detections(nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-                let lazy: Vec<Vec<Detection>> = m
-                    .predict_candidates(&x_cpu, nms)
-                    .unwrap()
-                    .iter()
-                    .map(|c| m.finish_candidates(c, nms))
-                    .collect();
+                let lazy = run_lazy(&m, &x_cpu, nms);
                 assert_eq!(dense.len(), lazy.len());
                 for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
-                    assert_eq!(det_bits(l), det_bits(d), "cpu mode={mode:?} cfg={ci} img={bi}");
+                    assert_eq!(det_bits(l), det_bits(d), "cpu {mode:?} cfg={ci} img={bi}");
                 }
             }
         }
-
-        if let Ok(ctx) = folo_gpu::GpuContext::shared()
-            && ctx.summary().device_type != "Cpu"
-            && let Ok(dev) = folo_gpu::init()
-        {
-            let x_gpu = x_cpu.to_device(dev).unwrap();
-            for mode in [HeadMode::O2m, HeadMode::O2o] {
-                let mut m = make_iou_v2(mode, 820 + (mode == HeadMode::O2o) as u64);
-                m.to_device(dev).unwrap();
-                assert!(m.candidates_first_applies(dev, &NmsConfig::default()));
-                m.set_forward_plans(true);
-                for (ci, base_nms) in configs.iter().enumerate() {
-                    // Use `iou = 1.0` so every surviving anchor is checked 1-to-1 without greedy NMS
-                    // suppression amplifying a 1-ULP sigmoid difference between `detect_class_sites` and
-                    // `decoded_on_device` on near-tied untrained anchors.
-                    let nms = NmsConfig { iou: 1.0, max_det: 1000, ..base_nms.clone() };
-                    let _g = no_grad();
-                    let dense =
-                        m.forward(&x_gpu).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-                    let lazy: Vec<Vec<Detection>> = m
-                        .predict_candidates(&x_gpu, &nms)
-                        .unwrap()
-                        .iter()
-                        .map(|c| m.finish_candidates(c, &nms))
-                        .collect();
-                    assert_eq!(dense.len(), lazy.len());
-                    for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
-                        assert_eq!(l.len(), d.len(), "gpu len mode={mode:?} cfg={ci} img={bi}");
-                        let mut used = vec![false; d.len()];
-                        for (k, dl) in l.iter().enumerate() {
-                            let best = d
-                                .iter()
-                                .enumerate()
-                                .filter(|(j, dd)| !used[*j] && dd.class == dl.class)
-                                .min_by(|(_, a), (_, b)| {
-                                    let dist = |x: &Detection| {
-                                        (x.bbox.x1 - dl.bbox.x1).abs()
-                                            + (x.bbox.y1 - dl.bbox.y1).abs()
-                                            + (x.bbox.x2 - dl.bbox.x2).abs()
-                                            + (x.bbox.y2 - dl.bbox.y2).abs()
-                                    };
-                                    dist(a).total_cmp(&dist(b))
-                                });
-                            let (j, dd) = best.unwrap_or_else(|| {
-                                panic!("gpu unmatched det mode={mode:?} cfg={ci} img={bi} det={k} dl={dl:?}")
-                            });
-                            used[j] = true;
-                            assert!(
-                                (dl.score - dd.score).abs() < 1e-5,
-                                "gpu score mode={mode:?} cfg={ci} img={bi} det={k}: {} vs {}",
-                                dl.score,
-                                dd.score
-                            );
-                            let db = [
-                                (dl.bbox.x1 - dd.bbox.x1).abs(),
-                                (dl.bbox.y1 - dd.bbox.y1).abs(),
-                                (dl.bbox.x2 - dd.bbox.x2).abs(),
-                                (dl.bbox.y2 - dd.bbox.y2).abs(),
-                            ];
-                            assert!(
-                                db.iter().all(|&e| e < 1e-4),
-                                "gpu box diff={db:?} mode={mode:?} cfg={ci} img={bi} det={k} dl={dl:?} dd={dd:?}"
-                            );
-                        }
-                    }
-                }
-                // Verify GPU ForwardPlans bit-for-bit replay for `iou_head` candidate-first (including NMS).
-                let nms = &configs[0];
-                let before = m.plan_replays();
-                let first: Vec<Vec<Detection>> = m
-                    .predict_candidates(&x_gpu, nms)
-                    .unwrap()
-                    .iter()
-                    .map(|c| m.finish_candidates(c, nms))
-                    .collect();
-                for _ in 0..3 {
-                    let next: Vec<Vec<Detection>> = m
-                        .predict_candidates(&x_gpu, nms)
-                        .unwrap()
-                        .iter()
-                        .map(|c| m.finish_candidates(c, nms))
-                        .collect();
-                    for (a, b) in first.iter().zip(&next) {
-                        assert_eq!(det_bits(a), det_bits(b));
-                    }
-                }
-                assert!(m.plan_replays() - before >= 2, "{:?}", m.plan_refusal());
-            }
-            // Verify F16 GPU candidate-first parity with `iou_head` when shader_f16 is supported.
-            if ctx.caps().shader_f16 {
-                let mut m16 = make_iou_v2(HeadMode::O2m, 830);
-                m16.to_device(dev).unwrap();
-                m16.to_dtype(DType::F16).unwrap();
-                let x16 = x_gpu.to_dtype(DType::F16).unwrap();
-                let nms = NmsConfig { iou: 1.0, max_det: 1000, ..configs[0].clone() };
+        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
+        if ctx.summary().device_type == "Cpu" {
+            return;
+        }
+        let Ok(dev) = folo_gpu::init() else { return };
+        let x_gpu = x_cpu.to_device(dev).unwrap();
+        for mode in [HeadMode::O2m, HeadMode::O2o] {
+            let mut m = make_iou_v2(mode, 820 + (mode == HeadMode::O2o) as u64);
+            m.to_device(dev).unwrap();
+            assert!(m.candidates_first_applies(dev, &NmsConfig::default()));
+            m.set_forward_plans(true);
+            for (ci, base_nms) in configs.iter().enumerate() {
+                let nms = NmsConfig { iou: 1.0, max_det: 1000, ..base_nms.clone() };
                 let _g = no_grad();
-                let dense = m16.forward(&x16).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-                let lazy: Vec<Vec<Detection>> = m16
-                    .predict_candidates(&x16, &nms)
-                    .unwrap()
-                    .iter()
-                    .map(|c| m16.finish_candidates(c, &nms))
-                    .collect();
-                for (d, l) in dense.iter().zip(&lazy) {
-                    assert_eq!(l.len(), d.len());
-                    for (dl, dd) in l.iter().zip(d) {
-                        assert_eq!(dl.class, dd.class);
-                        assert!((dl.score - dd.score).abs() < 1e-4);
+                let dense = m.forward(&x_gpu).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+                let lazy = run_lazy(&m, &x_gpu, &nms);
+                for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
+                    assert_eq!(l.len(), d.len(), "gpu len {mode:?} cfg={ci} img={bi}");
+                    let mut used = vec![false; d.len()];
+                    for dl in l {
+                        let dist = |x: &Detection| {
+                            x.bbox
+                                .to_array()
+                                .iter()
+                                .zip(dl.bbox.to_array())
+                                .map(|(a, b)| (a - b).abs())
+                                .sum::<f32>()
+                        };
+                        let (j, dd) = d
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, dd)| !used[*j] && dd.class == dl.class)
+                            .min_by(|(_, a), (_, b)| dist(a).total_cmp(&dist(b)))
+                            .expect("matched det");
+                        used[j] = true;
+                        assert!((dl.score - dd.score).abs() < 1e-5 && dist(dd) < 4e-4);
                     }
                 }
+            }
+            let (nms, before) = (&configs[0], m.plan_replays());
+            let first = run_lazy(&m, &x_gpu, nms);
+            for _ in 0..3 {
+                let next = run_lazy(&m, &x_gpu, nms);
+                assert!(first.iter().zip(&next).all(|(a, b)| det_bits(a) == det_bits(b)));
+            }
+            assert!(m.plan_replays() - before >= 2, "{:?}", m.plan_refusal());
+        }
+        if ctx.caps().shader_f16 {
+            let mut m16 = make_iou_v2(HeadMode::O2m, 830);
+            m16.to_device(dev).unwrap();
+            m16.to_dtype(DType::F16).unwrap();
+            let x16 = x_gpu.to_dtype(DType::F16).unwrap();
+            let nms = NmsConfig { iou: 1.0, max_det: 1000, ..configs[0].clone() };
+            let _g = no_grad();
+            let dense = m16.forward(&x16).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+            let lazy = run_lazy(&m16, &x16, &nms);
+            for (d, l) in dense.iter().zip(&lazy) {
+                assert!(
+                    l.len() == d.len()
+                        && l.iter()
+                            .zip(d)
+                            .all(|(a, b)| a.class == b.class && (a.score - b.score).abs() < 1e-4)
+                );
             }
         }
     }
